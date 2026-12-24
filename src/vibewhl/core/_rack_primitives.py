@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from vibewhl.core.errors import ParameterValidationError, TypeValidationError
+
 if TYPE_CHECKING:
     from vibewhl.core.modulation import MacroRoute
 
@@ -19,12 +21,16 @@ _MACRO_NAME_SET: frozenset[str] = frozenset(MACRO_NAMES)
 def _normalize_macro_name(macro: str | int) -> str:
     """Normalize ``1..8`` or ``'macro_1'..'macro_8'`` to canonical macro slot name."""
     if isinstance(macro, bool):
-        raise TypeError(f"Invalid macro slot {macro!r}; expected macro_1..macro_8")
+        raise TypeValidationError(
+            f"Invalid macro slot {macro!r}; expected macro_1..macro_8"
+        )
     if isinstance(macro, (int, np.integer)):
         idx = int(macro)
         if 1 <= idx <= 8:
             return f"macro_{idx}"
-        raise ValueError(f"Macro index out of range: {idx} (expected 1..8)")
+        raise ParameterValidationError(
+            f"Macro index out of range: {idx} (expected 1..8)"
+        )
     raw = str(macro).strip().lower()
     if raw in _MACRO_NAME_SET:
         return raw
@@ -32,7 +38,7 @@ def _normalize_macro_name(macro: str | int) -> str:
         idx = int(raw)
         if 1 <= idx <= 8:
             return f"macro_{idx}"
-    raise ValueError(
+    raise ParameterValidationError(
         f"Invalid macro slot {macro!r}; expected one of {', '.join(MACRO_NAMES)}"
     )
 
@@ -43,18 +49,24 @@ def _normalize_midi_range(
 ) -> tuple[int, int]:
     """Validate and normalize an inclusive ``(low, high)`` MIDI range in ``0..127``."""
     if not isinstance(value, (tuple, list)) or len(value) != 2:
-        raise ValueError(f"{field_name} must be a 2-tuple (low, high), got {value!r}")
+        raise ParameterValidationError(
+            f"{field_name} must be a 2-tuple (low, high), got {value!r}"
+        )
     lo_raw, hi_raw = value
     if isinstance(lo_raw, bool) or isinstance(hi_raw, bool):
-        raise TypeError(
+        raise TypeValidationError(
             f"{field_name} bounds must be integers in 0..127, got {value!r}"
         )
     lo = int(lo_raw)
     hi = int(hi_raw)
     if not (0 <= lo <= 127 and 0 <= hi <= 127):
-        raise ValueError(f"{field_name} bounds must be in 0..127, got ({lo}, {hi})")
+        raise ParameterValidationError(
+            f"{field_name} bounds must be in 0..127, got ({lo}, {hi})"
+        )
     if lo > hi:
-        raise ValueError(f"{field_name} low ({lo}) must be <= high ({hi})")
+        raise ParameterValidationError(
+            f"{field_name} low ({lo}) must be <= high ({hi})"
+        )
     return (lo, hi)
 
 
@@ -66,26 +78,30 @@ def _normalize_fade_margin(
     if value is None:
         return (0.0, 0.0)
     if isinstance(value, bool):
-        raise TypeError(
+        raise TypeValidationError(
             f"{field_name} must be a non-negative number or 2-tuple, got {value!r}"
         )
     if isinstance(value, (int, float, np.integer, np.floating)):
         v = float(value)
         if not math.isfinite(v) or v < 0.0:
-            raise ValueError(f"{field_name} must be finite and >= 0, got {value!r}")
+            raise ParameterValidationError(
+                f"{field_name} must be finite and >= 0, got {value!r}"
+            )
         return (v, v)
     if isinstance(value, (tuple, list)) and len(value) == 2:
         lo_raw, hi_raw = value
         if isinstance(lo_raw, bool) or isinstance(hi_raw, bool):
-            raise ValueError(f"{field_name} must contain numbers, got {value!r}")
+            raise ParameterValidationError(
+                f"{field_name} must contain numbers, got {value!r}"
+            )
         lo = float(lo_raw)
         hi = float(hi_raw)
         if not (math.isfinite(lo) and math.isfinite(hi)) or lo < 0.0 or hi < 0.0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"{field_name} values must be finite and >= 0, got {value!r}"
             )
         return (lo, hi)
-    raise ValueError(
+    raise ParameterValidationError(
         f"{field_name} must be a non-negative number or 2-tuple, got {value!r}"
     )
 
@@ -141,14 +157,16 @@ def _split_fx_target(rest: str) -> tuple[str, str]:
     if low.startswith(("fx:", "fx.")):
         tail = raw[3:].strip()
     else:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Invalid FX target {rest!r}; expected 'fx:<stage>:<param>' or 'fx.<stage>.<param>'"
         )
     if not tail:
-        raise ValueError(f"FX target {rest!r} is missing stage and parameter names")
+        raise ParameterValidationError(
+            f"FX target {rest!r} is missing stage and parameter names"
+        )
     sep_indices = [idx for idx, ch in enumerate(tail) if ch in ".:"]
     if not sep_indices:
-        raise ValueError(
+        raise ParameterValidationError(
             f"FX target {rest!r} must include both stage and parameter "
             "(e.g. 'fx:delay:mix' or 'fx.0.cutoff_hz')"
         )
@@ -156,7 +174,7 @@ def _split_fx_target(rest: str) -> tuple[str, str]:
     stage_spec = tail[:pos].strip()
     param_spec = tail[pos + 1 :].strip()
     if not stage_spec or not param_spec:
-        raise ValueError(
+        raise ParameterValidationError(
             f"FX target {rest!r} must include both stage and parameter "
             "(e.g. 'fx:delay:mix' or 'fx.0.cutoff_hz')"
         )
@@ -195,7 +213,9 @@ class MacroBinding:
         self.macro = _normalize_macro_name(macro)
         target_str = str(target).strip()
         if not target_str:
-            raise ValueError("MacroBinding target must be a non-empty string")
+            raise ParameterValidationError(
+                "MacroBinding target must be a non-empty string"
+            )
         lo = (
             min
             if min_value is None and min is not None

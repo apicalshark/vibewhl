@@ -303,6 +303,7 @@ def _build_vocal_cleanup(_bpm: float) -> FXChain:
         FXChain()
         .de_hum(base_hz=60.0, harmonics=4, q=35.0, depth_db=24.0)
         .de_plosive(cutoff_hz=120.0, threshold_db=-18.0, max_cut_db=12.0)
+        .de_breath(threshold_db=-28.0, reduction_db=10.0)
         .spectral_denoise(reduction_db=10.0, floor_db=-24.0, smoothing=0.65)
         .de_reverb(amount=0.35, decay_ms=220.0, floor_db=-16.0)
         .highpass(80.0)
@@ -314,6 +315,7 @@ def _build_vocal_cleanup(_bpm: float) -> FXChain:
 def _build_field_restore(_bpm: float) -> FXChain:
     return (
         FXChain()
+        .de_clip(threshold=0.98, max_clip_samples=64)
         .de_hum(base_hz=60.0, harmonics=5, q=40.0, depth_db=24.0)
         .de_click(sensitivity=0.55, max_click_ms=2.0)
         .spectral_denoise(reduction_db=12.0, floor_db=-24.0, smoothing=0.6)

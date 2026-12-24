@@ -110,14 +110,27 @@ class _Float32STFTPlan:
         z_frame *= self.scale
         return z_frame.astype(np.complex64, copy=False)
 
-    def stft_frames(self, x: np.ndarray) -> np.ndarray:
+    def stft_frames(
+        self,
+        x: np.ndarray,
+        *,
+        x_pad_buf: np.ndarray | None = None,
+        win_blk_buf: np.ndarray | None = None,
+        z_out_buf: np.ndarray | None = None,
+    ) -> np.ndarray:
         """Compute float32->complex64 STFT in C-contiguous `(..., n_frames, n_bins)` layout."""
         from scipy import fft as sp_fft
 
         arr = np.asarray(x, dtype=np.float32)
         batch_shape = arr.shape[:-1]
         n_in = min(arr.shape[-1], self.effective_samples)
-        x_pad = np.zeros((*batch_shape, self.padded_len), dtype=np.float32)
+        pad_shape = (*batch_shape, self.padded_len)
+        if x_pad_buf is not None and x_pad_buf.shape == pad_shape:
+            x_pad = x_pad_buf
+            x_pad[..., : self.pad_left] = 0.0
+            x_pad[..., self.pad_left + n_in :] = 0.0
+        else:
+            x_pad = np.zeros(pad_shape, dtype=np.float32)
         if n_in > 0:
             x_pad[..., self.pad_left : self.pad_left + n_in] = arr[..., :n_in]
         frames = np.lib.stride_tricks.sliding_window_view(x_pad, self.n_fft, axis=-1)[
@@ -126,15 +139,53 @@ class _Float32STFTPlan:
         n_frames = frames.shape[-2]
         n_bins = self.n_fft // 2 + 1
         chunk = self._FRAME_CHUNK_SIZE
+        out_shape = (*batch_shape, n_frames, n_bins)
+        use_out = z_out_buf is not None and z_out_buf.shape == out_shape
+
         if n_frames <= chunk:
-            z = sp_fft.rfft(frames * self.win, n=self.n_fft, axis=-1)
+            if (
+                win_blk_buf is not None
+                and win_blk_buf.shape[:-2] == batch_shape
+                and win_blk_buf.shape[-2] >= n_frames
+                and win_blk_buf.shape[-1] == self.n_fft
+            ):
+                w_buf = win_blk_buf[..., :n_frames, :]
+                np.multiply(frames, self.win, out=w_buf)
+                z = sp_fft.rfft(w_buf, n=self.n_fft, axis=-1, overwrite_x=True)
+            else:
+                z = sp_fft.rfft(
+                    frames * self.win, n=self.n_fft, axis=-1, overwrite_x=True
+                )
             z *= self.scale
+            if use_out and z_out_buf is not None:
+                z_out_buf[...] = z
+                return z_out_buf
             return z.astype(np.complex64, copy=False)
 
-        z_out = np.empty((*batch_shape, n_frames, n_bins), dtype=np.complex64)
+        z_out = (
+            z_out_buf
+            if (use_out and z_out_buf is not None)
+            else np.empty(out_shape, dtype=np.complex64)
+        )
+        can_reuse_win = (
+            win_blk_buf is not None
+            and win_blk_buf.shape[:-2] == batch_shape
+            and win_blk_buf.shape[-2] >= chunk
+            and win_blk_buf.shape[-1] == self.n_fft
+        )
         for f0 in range(0, n_frames, chunk):
             f1 = min(f0 + chunk, n_frames)
-            z_blk = sp_fft.rfft(frames[..., f0:f1, :] * self.win, n=self.n_fft, axis=-1)
+            if can_reuse_win and win_blk_buf is not None:
+                w_buf = win_blk_buf[..., : f1 - f0, :]
+                np.multiply(frames[..., f0:f1, :], self.win, out=w_buf)
+                z_blk = sp_fft.rfft(w_buf, n=self.n_fft, axis=-1, overwrite_x=True)
+            else:
+                z_blk = sp_fft.rfft(
+                    frames[..., f0:f1, :] * self.win,
+                    n=self.n_fft,
+                    axis=-1,
+                    overwrite_x=True,
+                )
             z_blk *= self.scale
             z_out[..., f0:f1, :] = z_blk
         return z_out
@@ -145,7 +196,12 @@ class _Float32STFTPlan:
             np.swapaxes(self.stft_frames(x), -1, -2), dtype=np.complex64
         )
 
-    def istft_frames(self, spec_frames: np.ndarray) -> np.ndarray:
+    def istft_frames(
+        self,
+        spec_frames: np.ndarray,
+        *,
+        y_acc_buf: np.ndarray | None = None,
+    ) -> np.ndarray:
         """Compute complex64->float32 ISTFT from `(..., n_frames, n_bins)` to `(..., n_samples)`."""
         from scipy import fft as sp_fft
 
@@ -156,7 +212,12 @@ class _Float32STFTPlan:
         hop = self.hop_length
         out_len = self.n_fft + (n_frames - 1) * hop
         alloc_len = (n_frames + k - 1) * hop
-        y_acc = np.zeros((*batch_shape, alloc_len), dtype=np.float32)
+        acc_shape = (*batch_shape, alloc_len)
+        if y_acc_buf is not None and y_acc_buf.shape == acc_shape:
+            y_acc = y_acc_buf
+            y_acc.fill(0.0)
+        else:
+            y_acc = np.zeros(acc_shape, dtype=np.float32)
         y_blocks = y_acc.reshape(*batch_shape, n_frames + k - 1, hop)
 
         chunk = self._FRAME_CHUNK_SIZE
@@ -403,42 +464,83 @@ def _fast_griffin_lim(
     seed: int,
     momentum: float = 0.99,
 ) -> np.ndarray:
-    """Fast Griffin-Lim (Perraudin et al., 2013) in float32 from fresh PRNG initial phase."""
+    """Fast Griffin-Lim (Perraudin et al., 2013) in float32 from fresh PRNG initial phase.
+
+    Supports both mono `(n_bins, n_frames)` and batched `(..., n_bins, n_frames)` magnitude arrays
+    sharing identical PRNG initial phases across batch channels.
+    """
     _ = sample_rate
     rng = np.random.default_rng(seed)
     plan = _Float32STFTPlan(n_fft=n_fft, hop_length=hop_length, n_samples=n_samples)
     mag32 = target_mag.astype(np.float32, copy=False)
+    batch_shape = mag32.shape[:-2]
+    n_bins, n_frames = mag32.shape[-2], mag32.shape[-1]
     angles = np.exp(
-        1j * rng.uniform(-np.pi, np.pi, size=mag32.shape).astype(np.float32)
+        1j * rng.uniform(-np.pi, np.pi, size=(n_bins, n_frames)).astype(np.float32)
     ).astype(np.complex64)
-    mag_tf = np.ascontiguousarray(mag32.T, dtype=np.float32)
-    spec_tf = np.ascontiguousarray((mag32 * angles).T, dtype=np.complex64)
+    mag_tf = np.ascontiguousarray(np.swapaxes(mag32, -1, -2), dtype=np.float32)
+    spec_tf = np.ascontiguousarray(
+        np.swapaxes(mag32 * angles, -1, -2), dtype=np.complex64
+    )
     t_prev = np.zeros_like(spec_tf)
     mom = np.float32(momentum)
     eps = np.float32(1e-10)
 
+    # Preallocate reusable STFT/ISTFT and Griffin-Lim scratch buffers
+    alloc_len = (n_frames + plan._blocks_per_frame - 1) * plan.hop_length
+    y_acc_buf = np.zeros((*batch_shape, alloc_len), dtype=np.float32)
+    x_pad_buf = np.zeros((*batch_shape, plan.padded_len), dtype=np.float32)
+    win_blk_buf = np.empty(
+        (*batch_shape, min(plan._FRAME_CHUNK_SIZE, plan.n_frames), plan.n_fft),
+        dtype=np.float32,
+    )
+    rebuilt_buf = np.empty(
+        (*batch_shape, plan.n_frames, plan.n_bins), dtype=np.complex64
+    )
+
+    min_t = min(plan.n_frames, n_frames)
+    c_buf = np.empty((*batch_shape, min_t, n_bins), dtype=np.complex64)
+    abs_c_buf = np.empty((*batch_shape, min_t, n_bins), dtype=np.float32)
+    can_swap = rebuilt_buf.shape == t_prev.shape == spec_tf.shape
+
     for _ in range(max(1, n_iter)):
-        y = plan.istft_frames(spec_tf)
-        rebuilt = plan.stft_frames(y)
-        min_t = min(rebuilt.shape[0], mag_tf.shape[0])
-        r = rebuilt[:min_t, :]
-        tp = t_prev[:min_t, :]
-        c = r + mom * (r - tp)
-        spec_tf = c * (mag_tf[:min_t, :] / (np.abs(c) + eps))
-        t_prev[:min_t, :] = r
+        y = plan.istft_frames(spec_tf, y_acc_buf=y_acc_buf)
+        rebuilt = plan.stft_frames(
+            y, x_pad_buf=x_pad_buf, win_blk_buf=win_blk_buf, z_out_buf=rebuilt_buf
+        )
+        cur_min_t = min(rebuilt.shape[-2], mag_tf.shape[-2])
+        if cur_min_t != min_t:
+            min_t = cur_min_t
+            c_buf = np.empty((*batch_shape, min_t, n_bins), dtype=np.complex64)
+            abs_c_buf = np.empty((*batch_shape, min_t, n_bins), dtype=np.float32)
+        r = rebuilt[..., :min_t, :]
+        tp = t_prev[..., :min_t, :]
+        np.subtract(r, tp, out=c_buf)
+        c_buf *= mom
+        c_buf += r
+        np.abs(c_buf, out=abs_c_buf)
+        abs_c_buf += eps
+        np.divide(mag_tf[..., :min_t, :], abs_c_buf, out=abs_c_buf)
+        if spec_tf.shape[-2] != min_t:
+            spec_tf = np.empty((*batch_shape, min_t, n_bins), dtype=np.complex64)
+            can_swap = False
+        np.multiply(c_buf, abs_c_buf, out=spec_tf)
+        if can_swap:
+            t_prev, rebuilt_buf = rebuilt_buf, t_prev
+        else:
+            t_prev[..., :min_t, :] = r
 
-    y_out = plan.istft_frames(spec_tf)
-    return y_out[:n_samples].astype(np.float64)
+    y_out = plan.istft_frames(spec_tf, y_acc_buf=y_acc_buf)
+    # Copy final output to avoid aliasing with y_acc_buf
+    return np.array(y_out[..., :n_samples], dtype=np.float64, copy=True)
 
 
-def _synthesize_channel(
+def _channel_total_mag(
     ch: SMSChannelModel,
     *,
     sample_rate: int,
-    seed: int,
     harmonic_gain: float = 1.0,
     noise_gain: float = 1.0,
-    gl_iters: int = 28,
 ) -> np.ndarray:
     n_frames = ch.peak_bins.shape[0]
     n_bins = ch.n_fft // 2 + 1
@@ -463,7 +565,24 @@ def _synthesize_channel(
                 noise_gain
             )
 
-    total_mag = np.sqrt(harm_mag**2 + noise_mag**2)
+    return np.sqrt(harm_mag**2 + noise_mag**2)
+
+
+def _synthesize_channel(
+    ch: SMSChannelModel,
+    *,
+    sample_rate: int,
+    seed: int,
+    harmonic_gain: float = 1.0,
+    noise_gain: float = 1.0,
+    gl_iters: int = 28,
+) -> np.ndarray:
+    total_mag = _channel_total_mag(
+        ch,
+        sample_rate=sample_rate,
+        harmonic_gain=harmonic_gain,
+        noise_gain=noise_gain,
+    )
     y = _fast_griffin_lim(
         total_mag,
         n_samples=ch.n_samples,
@@ -477,6 +596,71 @@ def _synthesize_channel(
         cur_rms = float(np.sqrt(np.mean(y**2)) + 1e-12)
         y *= ch.target_rms / cur_rms
     return y
+
+
+def _synthesize_stereo_ms(
+    mid_ch: SMSChannelModel,
+    side_ch: SMSChannelModel,
+    *,
+    sample_rate: int,
+    seed: int,
+    harmonic_gain: float = 1.0,
+    noise_gain: float = 1.0,
+    gl_iters: int = 28,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Synthesize Mid and Side channels in a single batched Fast Griffin-Lim pass when shapes match."""
+    if (
+        mid_ch.n_samples == side_ch.n_samples
+        and mid_ch.n_fft == side_ch.n_fft
+        and mid_ch.hop_length == side_ch.hop_length
+        and mid_ch.peak_bins.shape[0] == side_ch.peak_bins.shape[0]
+    ):
+        mag_mid = _channel_total_mag(
+            mid_ch,
+            sample_rate=sample_rate,
+            harmonic_gain=harmonic_gain,
+            noise_gain=noise_gain,
+        )
+        mag_side = _channel_total_mag(
+            side_ch,
+            sample_rate=sample_rate,
+            harmonic_gain=harmonic_gain,
+            noise_gain=noise_gain,
+        )
+        y_ms = _fast_griffin_lim(
+            np.stack([mag_mid, mag_side], axis=0),
+            n_samples=mid_ch.n_samples,
+            n_fft=mid_ch.n_fft,
+            hop_length=mid_ch.hop_length,
+            sample_rate=sample_rate,
+            n_iter=gl_iters,
+            seed=seed,
+        )
+        y_mid = y_ms[0].copy()
+        y_side = y_ms[1].copy()
+        if mid_ch.target_rms > 1e-8:
+            y_mid *= mid_ch.target_rms / float(np.sqrt(np.mean(y_mid**2)) + 1e-12)
+        if side_ch.target_rms > 1e-8:
+            y_side *= side_ch.target_rms / float(np.sqrt(np.mean(y_side**2)) + 1e-12)
+        return y_mid, y_side
+
+    y_mid = _synthesize_channel(
+        mid_ch,
+        sample_rate=sample_rate,
+        seed=seed,
+        harmonic_gain=harmonic_gain,
+        noise_gain=noise_gain,
+        gl_iters=gl_iters,
+    )
+    y_side = _synthesize_channel(
+        side_ch,
+        sample_rate=sample_rate,
+        seed=seed,
+        harmonic_gain=harmonic_gain,
+        noise_gain=noise_gain,
+        gl_iters=gl_iters,
+    )
+    return y_mid, y_side
 
 
 def analyze_sms(
@@ -557,16 +741,9 @@ def synthesize_sms(
     """Resynthesize a stereo 48 kHz `AudioBuffer` purely from an `SMSModel` via shared-seed Fast Griffin-Lim."""
     if model.mid.n_samples <= 0 or model.side.n_samples <= 0:
         return AudioBuffer.silence(0)
-    y_mid = _synthesize_channel(
-        model.mid,
-        sample_rate=model.sample_rate,
-        seed=seed,
-        harmonic_gain=harmonic_gain,
-        noise_gain=noise_gain,
-        gl_iters=gl_iters,
-    )
     # Shared PRNG seed keeps Mid/Side phase-coherent for stereo panning and mono sub-bass lock
-    y_side = _synthesize_channel(
+    y_mid, y_side = _synthesize_stereo_ms(
+        model.mid,
         model.side,
         sample_rate=model.sample_rate,
         seed=seed,
@@ -680,19 +857,15 @@ def synthesize_multires_sms(
 
     # Synthesize raw band channels at model.sample_rate so the crossover filter
     # runs at fs=model.sample_rate and AudioBuffer.from_array resamples once.
-    y_low_m = _synthesize_channel(
-        model.low.mid, sample_rate=model.sample_rate, seed=seed, gl_iters=low_gl_iters
-    )
-    y_low_s = _synthesize_channel(
-        model.low.side, sample_rate=model.sample_rate, seed=seed, gl_iters=low_gl_iters
-    )
-    y_hi_m = _synthesize_channel(
-        model.high.mid,
+    y_low_m, y_low_s = _synthesize_stereo_ms(
+        model.low.mid,
+        model.low.side,
         sample_rate=model.sample_rate,
-        seed=seed + 503,
-        gl_iters=high_gl_iters,
+        seed=seed,
+        gl_iters=low_gl_iters,
     )
-    y_hi_s = _synthesize_channel(
+    y_hi_m, y_hi_s = _synthesize_stereo_ms(
+        model.high.mid,
         model.high.side,
         sample_rate=model.sample_rate,
         seed=seed + 503,

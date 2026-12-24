@@ -6,13 +6,14 @@ import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import soundfile as sf
 
 from vibewhl.assembly._session_models import MixVariant
 from vibewhl.core.buffer import ClipGuard
 from vibewhl.core.dither import DitherMode, normalize_dither_mode
+from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.validation import ValidationReport
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.master import (
@@ -24,6 +25,8 @@ from vibewhl.fx.master import (
 from vibewhl.fx.reverb import _validate_tail_sec
 
 _SAFE_VARIANT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+TailMode = Literal["cut", "leave", "wrap"]
+_VALID_TAIL_MODES: tuple[str, ...] = ("cut", "leave", "wrap")
 
 
 @dataclass(frozen=True)
@@ -46,6 +49,9 @@ class RenderPlan:
     preserve_tail: bool
     tail_sec: float | None
     variants: tuple[MixVariant, ...]
+    tail_mode: TailMode = "cut"
+    sections: tuple[str, ...] | None = None
+    section_preroll_beats: float = 0.0
 
 
 def validate_session_preflight_fields(
@@ -61,8 +67,12 @@ def validate_session_preflight_fields(
     dither: DitherMode = "auto",
     clip_guard: ClipGuard = "warn",
     save_bus_stems: bool | Sequence[str] = False,
+    preserve_tail: bool = False,
+    tail_mode: TailMode | None = None,
     tail_sec: float | None = None,
     variants: Sequence[MixVariant] | None = None,
+    sections: bool | Sequence[str] | None = None,
+    section_preroll_beats: float = 0.0,
 ) -> tuple[DeliveryPreset | None, float, float]:
     """Run shared preflight checks and append structured issues to ``report``.
 
@@ -217,7 +227,7 @@ def validate_session_preflight_fields(
             hint="Pass a finite ceiling in dBTP (e.g. -1.0).",
         )
 
-    # 7. tail_sec
+    # 7. tail_sec & tail_mode
     if tail_sec is not None:
         try:
             _validate_tail_sec(tail_sec)
@@ -227,6 +237,71 @@ def validate_session_preflight_fields(
                 location="render.tail_sec",
                 message=str(exc),
                 hint="Pass a non-negative finite tail duration in seconds.",
+            )
+    if tail_mode is not None:
+        if not isinstance(tail_mode, str) or tail_mode not in _VALID_TAIL_MODES:
+            report.add_error(
+                code="invalid_tail_mode",
+                location="render.tail_mode",
+                message=f"Unsupported tail_mode {tail_mode!r}; expected one of {_VALID_TAIL_MODES}.",
+                hint="Use 'cut', 'leave', or 'wrap'.",
+            )
+        elif preserve_tail and tail_mode == "cut":
+            report.add_error(
+                code="conflicting_tail_mode",
+                location="render.tail_mode",
+                message="Conflicting options: preserve_tail=True cannot be combined with tail_mode='cut'.",
+                hint="Set tail_mode='leave' or 'wrap', or omit preserve_tail=True.",
+            )
+
+    # 7b. sections & section_preroll_beats
+    try:
+        preroll_f = float(section_preroll_beats)
+    except (TypeError, ValueError):
+        preroll_f = float("nan")
+    if not math.isfinite(preroll_f) or preroll_f < 0.0:
+        report.add_error(
+            code="invalid_section_preroll_beats",
+            location="render.section_preroll_beats",
+            message=f"section_preroll_beats must be finite and >= 0, got {section_preroll_beats!r}.",
+            hint="Pass a non-negative finite preroll duration in beats (e.g. 0.0 or 4.0).",
+        )
+    if sections is not None and sections is not False:
+        defined_sections = [
+            s.name for s in getattr(session.playlist.sections, "sections", ())
+        ]
+        defined_set = set(defined_sections)
+        if sections is True:
+            if not defined_sections:
+                report.add_error(
+                    code="no_sections_defined",
+                    location="render.sections",
+                    message="sections=True requested, but the session has no playlist sections defined.",
+                    hint="Add sections via session.add_section(...) or omit sections=True.",
+                )
+        elif isinstance(sections, str):
+            if sections not in defined_set:
+                report.add_error(
+                    code="unknown_section",
+                    location="render.sections",
+                    message=f"Unknown section '{sections}'. Defined sections: {defined_sections}.",
+                    hint="Pass section names registered on session.playlist.sections.",
+                )
+        elif isinstance(sections, Sequence) and not isinstance(sections, bytes):
+            for sec_name in sections:
+                if str(sec_name) not in defined_set:
+                    report.add_error(
+                        code="unknown_section",
+                        location="render.sections",
+                        message=f"Unknown section '{sec_name}'. Defined sections: {defined_sections}.",
+                        hint="Pass section names registered on session.playlist.sections.",
+                    )
+        else:
+            report.add_error(
+                code="invalid_sections",
+                location="render.sections",
+                message=f"sections must be bool, sequence of section names, or None; got {type(sections).__name__}.",
+                hint="Pass True, False, None, or a sequence of section names.",
             )
 
     # 8. variants
@@ -346,8 +421,11 @@ def resolve_render_plan(
     dither: DitherMode = "auto",
     clip_guard: ClipGuard = "warn",
     preserve_tail: bool = False,
+    tail_mode: TailMode | None = None,
     tail_sec: float | None = None,
     variants: Sequence[MixVariant] | None = None,
+    sections: bool | Sequence[str] | None = None,
+    section_preroll_beats: float = 0.0,
 ) -> RenderPlan:
     """Resolve validated render options into an immutable :class:`RenderPlan`."""
     resolved_preset = (
@@ -386,6 +464,38 @@ def resolve_render_plan(
     else:
         norm_bus_stems = bool(save_bus_stems)
     val_tail = _validate_tail_sec(tail_sec)
+    resolved_tail_mode: TailMode
+    if tail_mode is not None:
+        if tail_mode not in _VALID_TAIL_MODES:
+            raise ParameterValidationError(
+                f"Unsupported tail_mode {tail_mode!r}; expected one of {_VALID_TAIL_MODES}.",
+                parameter="tail_mode",
+                value=tail_mode,
+            )
+        if preserve_tail and tail_mode == "cut":
+            raise ParameterValidationError(
+                "Conflicting options: preserve_tail=True cannot be combined with tail_mode='cut'.",
+                parameter="tail_mode",
+                value=tail_mode,
+            )
+        resolved_tail_mode = tail_mode
+    elif preserve_tail or (val_tail is not None and val_tail > 0.0):
+        resolved_tail_mode = "leave"
+    else:
+        resolved_tail_mode = "cut"
+
+    resolved_sections: tuple[str, ...] | None
+    if sections is None or sections is False:
+        resolved_sections = None
+    elif sections is True:
+        resolved_sections = tuple(
+            s.name for s in getattr(session.playlist.sections, "sections", ())
+        )
+    elif isinstance(sections, str):
+        resolved_sections = (sections,)
+    else:
+        resolved_sections = tuple(str(s) for s in sections)
+
     return RenderPlan(
         target_lufs=eff_lufs,
         ceiling_dbtp=eff_ceil,
@@ -400,9 +510,12 @@ def resolve_render_plan(
         norm_dither=norm_dither,
         clip_guard=clip_guard,
         save_bus_stems=norm_bus_stems,
-        preserve_tail=bool(preserve_tail),
+        preserve_tail=bool(preserve_tail or resolved_tail_mode == "leave"),
         tail_sec=val_tail,
         variants=tuple(variants) if variants is not None else (),
+        tail_mode=resolved_tail_mode,
+        sections=resolved_sections,
+        section_preroll_beats=float(section_preroll_beats),
     )
 
 

@@ -2159,3 +2159,105 @@ class ModulationGraph:
             gates=gates,
             note_contexts=note_contexts,
         )
+
+
+def emit_midi_cc(
+    modulator: Any,
+    timeline: Timeline | None = None,
+    *,
+    controller: int = 1,
+    start_beat: float = 0.0,
+    end_beat: float = 4.0,
+    step_beats: float = 0.25,
+    min_value: int = 0,
+    max_value: int = 127,
+    channel: int = 0,
+    dedupe: bool = True,
+    trigger: AudioBuffer | None = None,
+    gate: np.ndarray | Sequence[float] | None = None,
+    notes: Sequence[NoteEvent] | None = None,
+) -> list[CCEvent]:
+    """Sample ``modulator`` on a beat grid and emit MIDI :class:`CCEvent` messages."""
+    tl = _coerce_timeline(timeline)
+    start_b = max(0.0, float(start_beat))
+    end_b = float(end_beat)
+    step_b = float(step_beats)
+    if step_b <= 0.0:
+        raise ValueError(f"step_beats must be > 0, got {step_beats}")
+    if end_b <= start_b:
+        return []
+    cc_num = max(0, min(127, int(controller)))
+    lo = max(0, min(127, int(min_value)))
+    hi = max(0, min(127, int(max_value)))
+    if lo > hi:
+        lo, hi = hi, lo
+    ch = max(0, min(15, int(channel)))
+
+    n_samples = max(1, int(tl.beats_to_samples(end_b)) + 1)
+    curve = evaluate_modulator(
+        modulator, tl, n_samples, trigger=trigger, gate=gate, notes=notes
+    )
+    bipolar = bool(getattr(modulator, "bipolar", False))
+    events: list[CCEvent] = []
+    prev_val: int | None = None
+    beat = start_b
+    while beat <= end_b + 1e-9:
+        idx = min(n_samples - 1, max(0, int(tl.beats_to_samples(beat))))
+        raw = float(curve[idx])
+        norm = 0.5 * (raw + 1.0) if bipolar else raw
+        norm = float(np.clip(norm, 0.0, 1.0))
+        val = round(lo + (hi - lo) * norm)
+        val = max(0, min(127, val))
+        if not dedupe or val != prev_val:
+            events.append(
+                CCEvent(controller=cc_num, value=val, beat=float(beat), channel=ch)
+            )
+            prev_val = val
+        beat += step_b
+    return events
+
+
+def emit_midi_pitch_bend(
+    modulator: Any,
+    timeline: Timeline | None = None,
+    *,
+    start_beat: float = 0.0,
+    end_beat: float = 4.0,
+    step_beats: float = 0.25,
+    semitone_range: float = 2.0,
+    channel: int = 0,
+    dedupe: bool = True,
+    trigger: AudioBuffer | None = None,
+    gate: np.ndarray | Sequence[float] | None = None,
+    notes: Sequence[NoteEvent] | None = None,
+) -> list[PitchBendEvent]:
+    """Sample ``modulator`` on a beat grid and emit :class:`PitchBendEvent` messages."""
+    tl = _coerce_timeline(timeline)
+    start_b = max(0.0, float(start_beat))
+    end_b = float(end_beat)
+    step_b = float(step_beats)
+    if step_b <= 0.0:
+        raise ValueError(f"step_beats must be > 0, got {step_beats}")
+    if end_b <= start_b:
+        return []
+    semi_rng = float(semitone_range)
+    ch = max(0, min(15, int(channel)))
+
+    n_samples = max(1, int(tl.beats_to_samples(end_b)) + 1)
+    curve = evaluate_modulator(
+        modulator, tl, n_samples, trigger=trigger, gate=gate, notes=notes
+    )
+    bipolar = bool(getattr(modulator, "bipolar", True))
+    events: list[PitchBendEvent] = []
+    prev_st: float | None = None
+    beat = start_b
+    while beat <= end_b + 1e-9:
+        idx = min(n_samples - 1, max(0, int(tl.beats_to_samples(beat))))
+        raw = float(curve[idx])
+        signed = raw if bipolar else (2.0 * raw - 1.0)
+        st = round(float(np.clip(signed, -1.0, 1.0)) * semi_rng, 4)
+        if not dedupe or prev_st is None or abs(st - prev_st) > 1e-4:
+            events.append(PitchBendEvent(semitones=st, beat=float(beat), channel=ch))
+            prev_st = st
+        beat += step_b
+    return events

@@ -495,13 +495,12 @@ def test_export_catalog_formats_dither_metadata_and_functions() -> None:
     assert formats_meta["mp3"]["supported_pcm_subtypes"] == []
     assert formats_meta["aiff"]["extensions"] == [".aif", ".aiff"]
 
-    assert xc["ExportMetadata"]["allowed_keys"] == [
-        "album",
-        "artist",
-        "bpm",
-        "comment",
-        "title",
-    ]
+    assert {"album", "artist", "bpm", "comment", "title"}.issubset(
+        set(xc["ExportMetadata"]["allowed_keys"])
+    )
+    assert {"album_artist", "bwf", "cover_art", "cue_markers", "isrc", "key"}.issubset(
+        set(xc["ExportMetadata"]["allowed_keys"])
+    )
     assert xc["ExportConfig"]["parameters"]
     assert xc["export_buffer"]["parameters"]
     assert xc["read_audio_metadata"]["parameters"]
@@ -634,8 +633,8 @@ def test_pr96_instruments_and_fx_stages_bound_coverage() -> None:
         "SubtractiveSynth": {"mod_routes"},
         "FMSynth": {"op1", "op2", "op3", "op4", "mod_routes"},
         "DrawbarOrgan": set(),
-        "GranularSynth": {"source"},
-        "MultiZoneSampler": {"zones"},
+        "GranularSynth": {"source", "mod_routes"},
+        "MultiZoneSampler": {"zones", "mod_routes"},
     }
     for name, allowed_unbounded in unbounded_instrument_params.items():
         actual_unbounded = {
@@ -727,3 +726,70 @@ def test_cli_catalog_effect_kinds_parity() -> None:
         res = runner.invoke(cli_app, ["catalog", "--kind", kind])
         assert res.exit_code == 0, res.output
         assert "Effects (" in res.output
+
+
+def test_catalog_no_leading_underscore_params_and_bounds_ratchet() -> None:
+    from vibewhl.assembly.catalog import subsystem_catalog
+
+    ic = instrument_catalog()
+    ec = effect_catalog()
+    total = 0
+    bounded = 0
+    leaked: list[str] = []
+    for kind, cat in (("instrument", ic), ("effect", ec)):
+        for name, entry in cat.items():
+            for p in entry.get("parameters", []):
+                pname = str(p["name"])
+                if pname.startswith("_"):
+                    leaked.append(f"{kind}:{name}.{pname}")
+                total += 1
+                ann = p.get("annotation") or ""
+                if (
+                    p.get("range") is not None
+                    or p.get("choices") is not None
+                    or ann.startswith("bool")
+                ):
+                    bounded += 1
+    assert leaked == [], f"Private underscore params leaked into catalog: {leaked}"
+    pct = 100.0 * bounded / max(1, total)
+    assert pct >= 80.0, f"Catalog parameter bounds coverage {pct:.1f}% < 80.0%"
+
+    # AudioEffectRack and 5 PR #196 subsystems registered
+    assert "AudioEffectRack" in ec
+    sc = subsystem_catalog()
+    for subsys in (
+        "comping",
+        "multiout_routing",
+        "musical_analysis",
+        "stereo_pan_modes",
+        "per_note_expression",
+    ):
+        assert subsys in sc, f"Missing subsystem '{subsys}' in subsystem_catalog()"
+
+
+def test_shared_sound_families_physical_spectral_and_disambiguation() -> None:
+    from vibewhl.cli_preview import (
+        SOUND_FAMILIES,
+        SOUND_FAMILY_CATEGORIES,
+        render_preview,
+    )
+
+    by_cat = {f.category: f for f in SOUND_FAMILIES}
+    assert "physical" in by_cat
+    assert "spectral" in by_cat
+    assert len(by_cat["physical"].list_presets()) == 10
+    assert len(by_cat["spectral"].list_presets()) == 8
+    assert "physical" in SOUND_FAMILY_CATEGORIES
+    assert "spectral" in SOUND_FAMILY_CATEGORIES
+
+    runner = CliRunner()
+    res = runner.invoke(cli_app, ["sounds", "--json"])
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.output)
+    assert len(data["physical"]) == 10
+    assert len(data["spectral"]) == 8
+
+    # Overlapping bare names emit disambiguation hint
+    for overlapping in ("marimba", "glass_pad", "metallic_bell"):
+        prev = render_preview(overlapping, duration=0.1)
+        assert prev.hint is not None and "Also available as:" in prev.hint

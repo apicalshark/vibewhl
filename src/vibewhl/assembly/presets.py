@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, TypeAlias
+from typing import TypeAlias
 
 from vibewhl.core.presets import (
     ALLOWED_MIDI_FX_STAGES,
@@ -15,6 +15,7 @@ from vibewhl.core.presets import (
     PitchBendSpec,
     Preset,
     PresetKind,
+    build_midi_fx_chain_from_preset,
     load_preset,
     notes_from_preset,
     pattern_from_preset,
@@ -31,6 +32,7 @@ from vibewhl.fx.presets import (
     preset_from_fx_chain,
 )
 from vibewhl.instruments.drum_kit import DrumKit
+from vibewhl.instruments.drum_synth import DrumSynth
 from vibewhl.instruments.faust_synths import Synth
 from vibewhl.instruments.granular import GranularSynth
 from vibewhl.instruments.parameterized_synths import (
@@ -62,6 +64,7 @@ PlayableInstrument: TypeAlias = (
     | DrawbarOrgan
     | PhysicalSynth
     | SpectralSynth
+    | DrumSynth
 )
 
 __all__ = [
@@ -94,13 +97,6 @@ __all__ = [
 
 
 _FALLBACK_PATH_KEYS: tuple[str, ...] = ("path", "sfz_path", "sf2_path", "source")
-
-
-def build_midi_fx_chain_from_preset(preset: Preset) -> Any:
-    """Instantiate a ``MidiFXChain`` from a ``kind='midi_fx_chain'`` Preset."""
-    from vibewhl.core.midi_fx import MidiFXChain
-
-    return MidiFXChain.from_preset(preset)
 
 
 def _looks_like_filesystem_path(source: str) -> bool:
@@ -252,7 +248,14 @@ def _validate_preset_paths(
     ):
         return
 
-    if kind not in ("drum_kit", "multi_zone_sampler") and preset.instrument:
+    if (
+        kind not in ("drum_kit", "multi_zone_sampler")
+        and preset.instrument
+        and not (
+            kind in ("spectral_synth", "spectral")
+            and preset.instrument.strip().lower() in ("spectral_synth", "spectral")
+        )
+    ):
         _validate_preset_source(
             preset.instrument,
             kind=kind,
@@ -384,6 +387,7 @@ def _wrap_path_gated_builder(
 _INSTRUMENT_PRESET_BUILDERS: dict[str, _InstrumentPresetBuilder] = {
     "synth": lambda p, dsp, _ext, _root: Synth.from_preset(p, allow_custom_dsp=dsp),
     "drum_kit": _wrap_path_gated_builder(DrumKit.from_preset),
+    "drum_synth": _wrap_simple_builder(DrumSynth.from_preset),
     "sampler": _wrap_path_gated_builder(SampleInstrument.from_preset),
     "beat_slicer": _wrap_path_gated_builder(BeatSlicer.from_preset),
     "wavetable": _wrap_path_gated_builder(WavetableSynth.from_preset),

@@ -34,6 +34,7 @@ from vibewhl.assembly._session_models import (
     RenderBundle,
     RenderProgressEvent,
     SendRoute,
+    SendTap,
     SidechainRoute,
     Track,
     VCAGroup,
@@ -49,6 +50,11 @@ from vibewhl.assembly._session_models import (
     _track_set_gain_db,
 )
 from vibewhl.assembly._session_modulation import _SessionModulationMixin
+from vibewhl.assembly._session_monitor import (
+    ControlRoomConfig,
+    ReferenceABResult,
+    _SessionMonitorMixin,
+)
 from vibewhl.assembly._session_preview import _SessionPreviewMixin
 from vibewhl.assembly._session_preview_window import _SessionPreviewWindowMixin
 from vibewhl.assembly._session_render import _SessionRenderMixin
@@ -87,6 +93,7 @@ class Session(
     _SessionTargetsMixin,
     _SessionModulationMixin,
     _SessionRoutingMixin,
+    _SessionMonitorMixin,
     _SessionInspectMixin,
     _SessionInspectViewsMixin,
     _SessionValidationMixin,
@@ -123,6 +130,13 @@ class Session(
     _render_midi_cache: (
         dict[tuple[str, float], tuple[list[Any], list[Any], list[Any]]] | None
     ) = field(default=None, init=False, repr=False, compare=False)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in ("master_fx", "post_master_fx") and value is not None:
+            from vibewhl.fx.effect_rack import normalize_fx_chain
+
+            value = normalize_fx_chain(value)
+        object.__setattr__(self, name, value)
 
     def __post_init__(self, tuning_system: Any | None) -> None:
         self.pan_law = validate_pan_law(self.pan_law)
@@ -244,6 +258,44 @@ class Session(
             f"{type(self).__name__!r} object has no attribute {name!r}"
         )
 
+    def collect_assets(
+        self,
+        out_dir: str | Path,
+        *,
+        script_path: str | Path | None = None,
+        include_types: Any = None,
+        copy_script: bool = True,
+        traced_records: Any = None,
+    ) -> dict[str, Any]:
+        """Collect referenced filesystem assets into a portable bundle with ``vibewhl.assets.json``."""
+        from vibewhl.assembly.asset_bundle import collect_session_assets
+
+        return collect_session_assets(
+            self,
+            out_dir,
+            script_path=script_path,
+            include_types=include_types,
+            copy_script=copy_script,
+            traced_records=traced_records,
+        )
+
+    def relink_assets(
+        self,
+        search_dirs: Any,
+        *,
+        dry_run: bool = False,
+        manifest_path: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Relink missing filesystem assets by searching ``search_dirs`` (SHA-256 then filename)."""
+        from vibewhl.assembly.asset_bundle import relink_session_assets
+
+        return relink_session_assets(
+            self,
+            search_dirs,
+            dry_run=dry_run,
+            manifest_path=manifest_path,
+        )
+
     def __dir__(self) -> list[str]:
         return sorted(set(super().__dir__()) - _DEPRECATED_SESSION_ALIASES)
 
@@ -269,13 +321,16 @@ Session.tuning_system = property(_session_get_tuning_system, _session_set_tuning
 __all__ = [
     "_DEFAULT_MASTER_BUS",
     "Bus",
+    "ControlRoomConfig",
     "MixVariant",
     "ModulationRoute",
     "PreviewResult",
+    "ReferenceABResult",
     "RenderBundle",
     "RenderPlan",
     "RenderProgressEvent",
     "SendRoute",
+    "SendTap",
     "Session",
     "SidechainRoute",
     "Track",

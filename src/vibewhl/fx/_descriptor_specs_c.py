@@ -436,6 +436,11 @@ _BUILTIN_STAGE_SPECS_C: tuple[dict[str, Any], ...] = (
             "attack_ms": 1.0,
             "release_ms": 100.0,
             "stereo_link": 1.0,
+            "range_db": -120.0,
+            "hold_ms": 0.0,
+            "hysteresis_db": 0.0,
+            "sc_hpf_hz": 0.0,
+            "sc_lpf_hz": 0.0,
         },
         "param_ranges": {
             "threshold_db": (-80.0, 0.0),
@@ -443,6 +448,11 @@ _BUILTIN_STAGE_SPECS_C: tuple[dict[str, Any], ...] = (
             "attack_ms": (0.1, 200.0),
             "release_ms": (5.0, 2000.0),
             "stereo_link": (0.0, 1.0),
+            "range_db": (-120.0, 0.0),
+            "hold_ms": (0.0, 2000.0),
+            "hysteresis_db": (0.0, 24.0),
+            "sc_hpf_hz": (0.0, 20000.0),
+            "sc_lpf_hz": (0.0, 20000.0),
         },
         "param_aliases": {
             "threshold": "threshold_db",

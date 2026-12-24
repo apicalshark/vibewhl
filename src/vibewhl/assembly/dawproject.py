@@ -34,8 +34,15 @@ from pedalboard import (
     Reverb as PbReverb,
 )
 
+from vibewhl.assembly._session_models import SendRoute as _SessionSendRoute
+from vibewhl.assembly._session_models import _normalize_sends
 from vibewhl.core.automation import AutomationLane, AutomationPoint
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.errors import (
+    AssetNotFoundError,
+    ParameterValidationError,
+    TypeValidationError,
+)
 from vibewhl.core.interchange import InterchangeReport
 from vibewhl.core.meter import MeterChange, MeterMap, default_accent_grouping
 from vibewhl.core.pattern import Pattern
@@ -60,7 +67,8 @@ __all__ = [
 
 DAWPROJECT_VERSION = "1.0"
 _VIBEWHL_SIDECAR_PATH = "vibewhl/extensions.json"
-_VIBEWHL_SIDECAR_SCHEMA_VERSION = 1
+_VIBEWHL_SIDECAR_SCHEMA_VERSION = 2
+_SUPPORTED_SIDECAR_VERSIONS: tuple[int, ...] = (1, 2)
 _BAR_BEAT_EPS = 1e-5
 
 # Security limits for untrusted .dawproject ZIP/XML archives
@@ -196,20 +204,20 @@ def _safe_audio_filename(name: str, index: int, used: set[str]) -> str:
 def _validate_zip_member_path(member_path: str) -> str:
     """Validate an archive member path to reject directory traversal and absolute paths."""
     if not member_path or "\x00" in member_path:
-        raise ValueError(f"Invalid archive entry path: {member_path!r}")
+        raise ParameterValidationError(f"Invalid archive entry path: {member_path!r}")
     normalized = member_path.replace("\\", "/")
     if normalized.startswith("/") or _WINDOWS_DRIVE_RE.match(normalized):
-        raise ValueError(
+        raise ParameterValidationError(
             f"Absolute archive entry path rejected for security: {member_path!r}"
         )
     parts = PurePosixPath(normalized).parts
     if ".." in parts:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Directory traversal in archive entry path rejected: {member_path!r}"
         )
     canon = PurePosixPath(normalized).as_posix()
     if canon in ("", "."):
-        raise ValueError(f"Invalid archive entry path: {member_path!r}")
+        raise ParameterValidationError(f"Invalid archive entry path: {member_path!r}")
     return canon
 
 
@@ -223,12 +231,12 @@ def _read_zip_member_bounded(
     """Stream-read a ZIP member with strict per-entry and cumulative byte caps."""
     limit = min(max_bytes, total_budget_remaining)
     if info.file_size > max_bytes:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Archive entry {info.filename!r} exceeds maximum allowed size "
             f"({info.file_size} > {max_bytes} bytes)."
         )
     if info.file_size > total_budget_remaining:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Archive cumulative uncompressed size exceeds maximum allowed limit "
             f"({_MAX_ZIP_TOTAL_BYTES} bytes)."
         )
@@ -241,7 +249,7 @@ def _read_zip_member_bounded(
                 break
             read_total += len(chunk)
             if read_total > limit:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Archive entry {info.filename!r} exceeded uncompressed size limit "
                     f"({limit} bytes) while reading."
                 )
@@ -252,7 +260,7 @@ def _read_zip_member_bounded(
 def _parse_xml_bytes_safe(data: bytes, *, context: str) -> ET.Element:
     """Reject oversized XML and parser-level DTD/ENTITY/NOTATION declarations."""
     if len(data) > _MAX_XML_BYTES:
-        raise ValueError(
+        raise ParameterValidationError(
             f"XML document {context!r} exceeds maximum allowed size "
             f"({len(data)} > {_MAX_XML_BYTES} bytes)."
         )
@@ -260,22 +268,22 @@ def _parse_xml_bytes_safe(data: bytes, *, context: str) -> ET.Element:
     expat_parser = expat.ParserCreate(namespace_separator="}")
 
     def _reject_doctype(*_args: object) -> None:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Disallowed XML <!DOCTYPE declaration rejected in {context!r}."
         )
 
     def _reject_entity(*_args: object) -> None:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Disallowed XML <!ENTITY declaration rejected in {context!r}."
         )
 
     def _reject_external_entity(*_args: object) -> int:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Disallowed external XML ENTITY reference rejected in {context!r}."
         )
 
     def _reject_notation(*_args: object) -> None:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Disallowed XML <!NOTATION declaration (DOCTYPE/ENTITY) rejected in {context!r}."
         )
 
@@ -320,14 +328,28 @@ def _export_fx_chain(
     owner: str,
     ids: _IdGenerator,
     report: InterchangeReport,
+    *,
+    param_registry: dict[tuple[Any, ...], tuple[str, str, Any]] | None = None,
+    owner_kind: str = "",
+    raw_owner_name: str = "",
 ) -> ET.Element | None:
     """Map supported FXChain stages to .dawproject <Devices> elements."""
     if fx is None or not fx.stages:
         return None
 
     devices_el = ET.Element("Devices")
-    eq_bands: list[tuple[str, float, float | None, float | None, bool]] = []
+    eq_bands: list[tuple[int, str, float, float | None, float | None, bool]] = []
     any_emitted = False
+
+    def _reg(
+        stage_idx: int, pname: str, pid: str, unit: str, xform: Any = None
+    ) -> None:
+        if param_registry is not None and owner_kind and raw_owner_name:
+            param_registry[(owner_kind, raw_owner_name, "fx", (stage_idx, pname))] = (
+                pid,
+                unit,
+                xform,
+            )
 
     def _flush_eq() -> None:
         nonlocal any_emitted
@@ -345,33 +367,40 @@ def _export_fx_chain(
             },
         )
         ET.SubElement(eq_el, "Enabled", {"id": ids.next("par"), "value": "true"})
-        for band_type, freq_hz, gain_db, q_val, enabled in eq_bands:
+        for st_idx, band_type, freq_hz, gain_db, q_val, enabled in eq_bands:
             band_el = ET.SubElement(eq_el, "Band", {"type": band_type})
+            freq_id = ids.next("par")
             ET.SubElement(
                 band_el,
                 "Freq",
-                {"id": ids.next("par"), "unit": "hertz", "value": _fmt_float(freq_hz)},
+                {"id": freq_id, "unit": "hertz", "value": _fmt_float(freq_hz)},
             )
+            _reg(st_idx, "cutoff_hz", freq_id, "hertz")
+            _reg(st_idx, "cutoff_frequency_hz", freq_id, "hertz")
             if gain_db is not None:
+                gain_id = ids.next("par")
                 ET.SubElement(
                     band_el,
                     "Gain",
                     {
-                        "id": ids.next("par"),
+                        "id": gain_id,
                         "unit": "decibel",
                         "value": _fmt_float(gain_db),
                     },
                 )
+                _reg(st_idx, "gain_db", gain_id, "decibel")
             if q_val is not None:
+                q_id = ids.next("par")
                 ET.SubElement(
                     band_el,
                     "Q",
                     {
-                        "id": ids.next("par"),
+                        "id": q_id,
                         "unit": "linear",
                         "value": _fmt_float(q_val),
                     },
                 )
+                _reg(st_idx, "q", q_id, "linear")
             ET.SubElement(
                 band_el,
                 "Enabled",
@@ -380,11 +409,18 @@ def _export_fx_chain(
         eq_bands.clear()
         any_emitted = True
 
-    for stage in fx.stages:
+    for stage_idx, stage in enumerate(fx.stages):
         proc = stage.processor
         if isinstance(proc, HighpassFilter):
             eq_bands.append(
-                ("highPass", float(proc.cutoff_frequency_hz), None, None, stage.enabled)
+                (
+                    stage_idx,
+                    "highPass",
+                    float(proc.cutoff_frequency_hz),
+                    None,
+                    None,
+                    stage.enabled,
+                )
             )
             report.add_approximated(
                 "effects",
@@ -393,7 +429,14 @@ def _export_fx_chain(
             )
         elif isinstance(proc, LowpassFilter):
             eq_bands.append(
-                ("lowPass", float(proc.cutoff_frequency_hz), None, None, stage.enabled)
+                (
+                    stage_idx,
+                    "lowPass",
+                    float(proc.cutoff_frequency_hz),
+                    None,
+                    None,
+                    stage.enabled,
+                )
             )
             report.add_approximated(
                 "effects",
@@ -403,6 +446,7 @@ def _export_fx_chain(
         elif isinstance(proc, PeakFilter):
             eq_bands.append(
                 (
+                    stage_idx,
                     "bell",
                     float(proc.cutoff_frequency_hz),
                     float(proc.gain_db),
@@ -418,6 +462,7 @@ def _export_fx_chain(
         elif isinstance(proc, LowShelfFilter):
             eq_bands.append(
                 (
+                    stage_idx,
                     "lowShelf",
                     float(proc.cutoff_frequency_hz),
                     float(proc.gain_db),
@@ -433,6 +478,7 @@ def _export_fx_chain(
         elif isinstance(proc, HighShelfFilter):
             eq_bands.append(
                 (
+                    stage_idx,
                     "highShelf",
                     float(proc.cutoff_frequency_hz),
                     float(proc.gain_db),
@@ -467,42 +513,52 @@ def _export_fx_chain(
                 {"id": ids.next("par"), "value": _fmt_bool(stage.enabled)},
             )
             # Compressor sequence order: Attack, AutoMakeup, InputGain, OutputGain, Ratio, Release, Threshold
+            att_id = ids.next("par")
             ET.SubElement(
                 comp_el,
                 "Attack",
                 {
-                    "id": ids.next("par"),
+                    "id": att_id,
                     "unit": "seconds",
                     "value": _fmt_float(float(proc.attack_ms) / 1000.0),
                 },
             )
+            _reg(stage_idx, "attack_ms", att_id, "seconds", lambda v: float(v) / 1000.0)
+            ratio_id = ids.next("par")
             ET.SubElement(
                 comp_el,
                 "Ratio",
                 {
-                    "id": ids.next("par"),
+                    "id": ratio_id,
                     "unit": "linear",
                     "value": _fmt_float(float(proc.ratio)),
                 },
             )
+            _reg(stage_idx, "ratio", ratio_id, "linear")
+            rel_id = ids.next("par")
             ET.SubElement(
                 comp_el,
                 "Release",
                 {
-                    "id": ids.next("par"),
+                    "id": rel_id,
                     "unit": "seconds",
                     "value": _fmt_float(float(proc.release_ms) / 1000.0),
                 },
             )
+            _reg(
+                stage_idx, "release_ms", rel_id, "seconds", lambda v: float(v) / 1000.0
+            )
+            thresh_id = ids.next("par")
             ET.SubElement(
                 comp_el,
                 "Threshold",
                 {
-                    "id": ids.next("par"),
+                    "id": thresh_id,
                     "unit": "decibel",
                     "value": _fmt_float(float(proc.threshold_db)),
                 },
             )
+            _reg(stage_idx, "threshold_db", thresh_id, "decibel")
             any_emitted = True
             report.add_approximated(
                 "effects",
@@ -530,11 +586,12 @@ def _export_fx_chain(
                 ("dry_level", float(proc.dry_level)),
                 ("width", float(proc.width)),
             ):
+                pid = ids.next("par")
                 ET.SubElement(
                     params_el,
                     "RealParameter",
                     {
-                        "id": ids.next("par"),
+                        "id": pid,
                         "name": pname,
                         "unit": "normalized",
                         "min": "0",
@@ -542,6 +599,7 @@ def _export_fx_chain(
                         "value": _fmt_float(pval),
                     },
                 )
+                _reg(stage_idx, pname, pid, "normalized")
             ET.SubElement(
                 rev_el,
                 "Enabled",
@@ -569,10 +627,41 @@ def _import_fx_chain(
     devices_el: ET.Element | None,
     owner: str,
     report: InterchangeReport,
+    *,
+    param_registry: dict[str, tuple[Any, ...]] | None = None,
+    owner_kind: str = "",
+    raw_owner_name: str = "",
 ) -> FXChain | None:
     """Reconstruct supported FXChain stages from .dawproject <Devices>."""
     if devices_el is None:
         return None
+
+    def _reg_fx(
+        el: ET.Element | None,
+        stage_idx: int,
+        param_name: str,
+        default_unit: str | None = None,
+    ) -> None:
+        if (
+            param_registry is None
+            or el is None
+            or "id" not in el.attrib
+            or not owner_kind
+            or not raw_owner_name
+        ):
+            return
+        unit = el.attrib.get("unit") or default_unit
+        p_min = _parse_float(el.attrib.get("min"), 0.0) if "min" in el.attrib else None
+        p_max = _parse_float(el.attrib.get("max"), 1.0) if "max" in el.attrib else None
+        param_registry[el.attrib["id"]] = (
+            owner_kind,
+            raw_owner_name,
+            "fx",
+            unit,
+            p_min,
+            p_max,
+            (stage_idx, param_name),
+        )
 
     chain = FXChain()
     for dev in list(devices_el):
@@ -628,7 +717,12 @@ def _import_fx_chain(
                         f"Unsupported EQ band type '{btype}' dropped on import.",
                     )
                     continue
-                chain.stages[-1].set_enabled(b_enabled)
+                stage_idx = len(chain.stages) - 1
+                chain.stages[stage_idx].set_enabled(b_enabled)
+                _reg_fx(freq_el, stage_idx, "cutoff_hz", "hertz")
+                if btype in ("bell", "lowShelf", "highShelf"):
+                    _reg_fx(gain_el, stage_idx, "gain_db", "decibel")
+                    _reg_fx(q_el, stage_idx, "q", "linear")
                 band_count += 1
             if band_count > 0:
                 report.add_approximated(
@@ -662,7 +756,12 @@ def _import_fx_chain(
                 attack_ms=max(0.1, att_sec * 1000.0),
                 release_ms=max(1.0, rel_sec * 1000.0),
             )
-            chain.stages[-1].set_enabled(enabled)
+            stage_idx = len(chain.stages) - 1
+            chain.stages[stage_idx].set_enabled(enabled)
+            _reg_fx(att_el, stage_idx, "attack_ms", "seconds")
+            _reg_fx(rel_el, stage_idx, "release_ms", "seconds")
+            _reg_fx(ratio_el, stage_idx, "ratio", "linear")
+            _reg_fx(thresh_el, stage_idx, "threshold_db", "decibel")
             report.add_approximated(
                 "effects",
                 f"{owner}.{dev_name}",
@@ -670,12 +769,14 @@ def _import_fx_chain(
             )
         elif tag == "BuiltinDevice" and dev_name.lower() == "reverb":
             params: dict[str, float] = {}
+            param_els: dict[str, ET.Element] = {}
             params_el = dev.find("Parameters")
             if params_el is not None:
                 for p in params_el.findall("RealParameter"):
                     pname = p.attrib.get("name", "")
                     if pname:
                         params[pname] = _parse_float(p.attrib.get("value"), 0.5)
+                        param_els[pname] = p
             chain.reverb(
                 room_size=max(0.0, min(1.0, params.get("room_size", 0.5))),
                 damping=max(0.0, min(1.0, params.get("damping", 0.5))),
@@ -683,7 +784,11 @@ def _import_fx_chain(
                 dry_level=max(0.0, min(1.0, params.get("dry_level", 0.85))),
                 width=max(0.0, min(1.0, params.get("width", 1.0))),
             )
-            chain.stages[-1].set_enabled(enabled)
+            stage_idx = len(chain.stages) - 1
+            chain.stages[stage_idx].set_enabled(enabled)
+            for pname, pel in param_els.items():
+                if pname in ("room_size", "damping", "wet_level", "dry_level", "width"):
+                    _reg_fx(pel, stage_idx, pname, "normalized")
             report.add_approximated(
                 "effects",
                 f"{owner}.{dev_name}",
@@ -732,43 +837,54 @@ def _export_automation_points(
     owner_label: str,
     report: InterchangeReport,
     value_transform: Any = None,
+    is_boolean: bool = False,
 ) -> None:
     if not lane.points:
         return
     sorted_pts = sorted(lane.points, key=lambda p: p.beat)
-    has_curved_or_tensioned = False
-    for pt in sorted_pts:
-        eff_curve = pt.curve if pt.curve is not None else lane.curve
-        if eff_curve in ("smooth", "exp", "log") or (
-            eff_curve != "step" and abs(float(pt.tension)) > 1e-9
-        ):
-            has_curved_or_tensioned = True
-            break
-    if has_curved_or_tensioned:
-        report.add_approximated(
-            "automation",
-            owner_label,
-            "Curved or tensioned automation segments approximated as linear breakpoints in .dawproject.",
-        )
-    pts_el = ET.SubElement(
-        parent,
-        "Points",
-        {"id": ids.next("pts"), "timeUnit": "beats", "unit": unit},
-    )
+    if not is_boolean:
+        has_curved_or_tensioned = False
+        for pt in sorted_pts:
+            eff_curve = pt.curve if pt.curve is not None else lane.curve
+            if eff_curve in ("smooth", "exp", "log") or (
+                eff_curve != "step" and abs(float(pt.tension)) > 1e-9
+            ):
+                has_curved_or_tensioned = True
+                break
+        if has_curved_or_tensioned:
+            report.add_approximated(
+                "automation",
+                owner_label,
+                "Curved or tensioned automation segments approximated as linear breakpoints in .dawproject.",
+            )
+    pts_attrs: dict[str, str] = {"id": ids.next("pts"), "timeUnit": "beats"}
+    if not is_boolean:
+        pts_attrs["unit"] = unit
+    pts_el = ET.SubElement(parent, "Points", pts_attrs)
     ET.SubElement(pts_el, "Target", {"parameter": target_param_id})
     for pt in sorted_pts:
-        eff_curve = pt.curve if pt.curve is not None else lane.curve
-        interp = "hold" if eff_curve == "step" else "linear"
-        val = value_transform(pt.value) if value_transform is not None else pt.value
-        ET.SubElement(
-            pts_el,
-            "RealPoint",
-            {
-                "time": _fmt_float(pt.beat),
-                "value": _fmt_float(val),
-                "interpolation": interp,
-            },
-        )
+        if is_boolean:
+            ET.SubElement(
+                pts_el,
+                "BoolPoint",
+                {
+                    "time": _fmt_float(pt.beat),
+                    "value": _fmt_bool(float(pt.value) >= 0.5),
+                },
+            )
+        else:
+            eff_curve = pt.curve if pt.curve is not None else lane.curve
+            interp = "hold" if eff_curve == "step" else "linear"
+            val = value_transform(pt.value) if value_transform is not None else pt.value
+            ET.SubElement(
+                pts_el,
+                "RealPoint",
+                {
+                    "time": _fmt_float(pt.beat),
+                    "value": _fmt_float(val),
+                    "interpolation": interp,
+                },
+            )
     report.add_converted(f"automation:{owner_label}")
 
 
@@ -778,6 +894,8 @@ def _export_pattern_clip(
     track_name: str,
     ids: _IdGenerator,
     report: InterchangeReport,
+    *,
+    start_beat_offset: float = 0.0,
 ) -> None:
     pat = clip.pattern
     if clip.track_lane is not None and pat.tracks and clip.track_lane in pat.tracks:
@@ -787,41 +905,18 @@ def _export_pattern_clip(
 
     offset = float(clip.offset_beats)
     clip_len = clip.effective_length_beats
-    window_end = offset + clip_len if clip.length_beats is not None else None
+    non_destructive_trim = offset > 0.0 or clip.length_beats is not None
 
     export_notes: list[NoteEvent] = []
     for n in raw_notes:
-        n_start = float(n.start_beat)
-        n_end = n_start + float(n.duration_beats)
-        if n_end <= offset:
-            continue
-        if window_end is not None and n_start >= window_end:
-            continue
-        rel_start = max(0.0, n_start - offset)
-        rel_end = (
-            (min(n_end, window_end) - offset)
-            if window_end is not None
-            else (n_end - offset)
-        )
-        dur = rel_end - rel_start
-        if dur <= 0.0:
-            continue
         pitch = max(0, min(127, int(n.pitch) + int(clip.transpose)))
-        export_notes.append(
-            n.model_copy(
-                update={
-                    "pitch": pitch,
-                    "start_beat": rel_start,
-                    "duration_beats": dur,
-                }
-            )
-        )
+        export_notes.append(n.model_copy(update={"pitch": pitch}))
 
         # Report expressive note features that .dawproject v1.0 does not preserve natively
         if n.slide or n.porta:
             report.add_dropped(
                 "notes",
-                f"{track_name}:note@{clip.start_beat + rel_start:.2f}",
+                f"{track_name}:note@{clip.start_beat + float(n.start_beat):.2f}",
                 "Per-note slide/portamento flag is not supported in .dawproject v1.0.",
             )
         if n.expression is not None and (
@@ -829,37 +924,24 @@ def _export_pattern_clip(
         ):
             report.add_dropped(
                 "notes",
-                f"{track_name}:note@{clip.start_beat + rel_start:.2f}",
+                f"{track_name}:note@{clip.start_beat + float(n.start_beat):.2f}",
                 "Per-note MPE expression curves dropped during .dawproject export.",
             )
         if n.chance < 1.0 or n.velocity_range > 0:
             report.add_dropped(
                 "notes",
-                f"{track_name}:note@{clip.start_beat + rel_start:.2f}",
+                f"{track_name}:note@{clip.start_beat + float(n.start_beat):.2f}",
                 "Per-note probability (chance) or velocity_range dropped during .dawproject export.",
             )
         if abs(n.fine_pitch_cents) > 1e-6 or abs(n.pan) > 1e-6:
             report.add_dropped(
                 "notes",
-                f"{track_name}:note@{clip.start_beat + rel_start:.2f}",
+                f"{track_name}:note@{clip.start_beat + float(n.start_beat):.2f}",
                 "Per-note fine_pitch_cents/pan offsets dropped during .dawproject export.",
             )
 
-    export_ccs: list[CCEvent] = []
-    for cc in pat.cc_events:
-        if cc.beat < offset:
-            continue
-        if window_end is not None and cc.beat > window_end:
-            continue
-        export_ccs.append(cc.model_copy(update={"beat": float(cc.beat) - offset}))
-
-    export_bends: list[PitchBendEvent] = []
-    for pb in pat.pitch_bends:
-        if pb.beat < offset:
-            continue
-        if window_end is not None and pb.beat > window_end:
-            continue
-        export_bends.append(pb.model_copy(update={"beat": float(pb.beat) - offset}))
+    export_ccs: list[CCEvent] = list(pat.cc_events)
+    export_bends: list[PitchBendEvent] = list(pat.pitch_bends)
 
     if clip.groove is not None:
         report.add_dropped(
@@ -890,13 +972,17 @@ def _export_pattern_clip(
         )
         duration = max(1.0, max_end)
 
+    eff_start_beat = max(0.0, float(clip.start_beat) + float(start_beat_offset))
     clip_attrs: dict[str, str] = {
         "name": pat.name or track_name,
-        "time": _fmt_float(clip.start_beat),
+        "time": _fmt_float(eff_start_beat),
         "duration": _fmt_float(duration),
         "contentTimeUnit": "beats",
         "enable": _fmt_bool(not clip.mute),
     }
+    if non_destructive_trim:
+        clip_attrs["playStart"] = _fmt_float(offset)
+        clip_attrs["playStop"] = _fmt_float(offset + duration)
     clip_el = ET.SubElement(clips_el, "Clip", clip_attrs)
 
     def _populate_notes(parent: ET.Element) -> None:
@@ -995,6 +1081,9 @@ def _export_audio_clip(
     mute: bool,
     warp_markers: list[tuple[float, float]] | None,
     warp_time_unit: str = "seconds",
+    loop: bool = False,
+    loop_start_sec: float | None = None,
+    loop_end_sec: float | None = None,
     audio_arc_path: str,
     audio_entries: list[tuple[str, AudioBuffer]],
     ids: _IdGenerator,
@@ -1006,7 +1095,7 @@ def _export_audio_clip(
 
     clip_attrs: dict[str, str] = {
         "name": name,
-        "time": _fmt_float(start_beat),
+        "time": _fmt_float(max(0.0, start_beat)),
         "duration": _fmt_float(max(0.0, duration_beats)),
         "contentTimeUnit": "seconds",
         "playStart": _fmt_float(max(0.0, trim_start_sec)),
@@ -1016,6 +1105,20 @@ def _export_audio_clip(
         "fadeOutTime": _fmt_float(max(0.0, fade_out_ms / 1000.0)),
         "enable": _fmt_bool(not mute),
     }
+    if loop:
+        lp_start = (
+            max(0.0, float(loop_start_sec))
+            if loop_start_sec is not None
+            else max(0.0, trim_start_sec)
+        )
+        lp_end = (
+            min(src_dur, float(loop_end_sec))
+            if loop_end_sec is not None
+            else max(lp_start, play_stop)
+        )
+        if lp_end > lp_start:
+            clip_attrs["loopStart"] = _fmt_float(lp_start)
+            clip_attrs["loopEnd"] = _fmt_float(lp_end)
     clip_el = ET.SubElement(clips_el, "Clip", clip_attrs)
 
     def _add_audio_el(parent: ET.Element) -> ET.Element:
@@ -1062,6 +1165,10 @@ def _export_sends(
     bus_channel_ids: dict[str, str],
     ids: _IdGenerator,
     report: InterchangeReport,
+    *,
+    param_registry: dict[tuple[Any, ...], tuple[str, str, Any]] | None = None,
+    owner_kind: str = "",
+    raw_owner_name: str = "",
 ) -> None:
     from vibewhl.assembly.session import _normalize_sends
 
@@ -1101,15 +1208,22 @@ def _export_sends(
                 "type": "pre" if route.pre_fader else "post",
             },
         )
+        send_vol_id = ids.next("par")
         ET.SubElement(
             send_el,
             "Volume",
             {
-                "id": ids.next("par"),
+                "id": send_vol_id,
                 "unit": "decibel",
                 "value": _fmt_float(route.gain_db),
             },
         )
+        if param_registry is not None and owner_kind and raw_owner_name:
+            param_registry[(owner_kind, raw_owner_name, "send", route.target)] = (
+                send_vol_id,
+                "decibel",
+                None,
+            )
         if route.pan is not None:
             report.add_dropped(
                 "routing",
@@ -1123,12 +1237,14 @@ def _export_sends(
 
 def _require_finite_float(value: Any, field_name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(
+        raise TypeValidationError(
             f"Expected finite number for {field_name}, got {type(value).__name__}."
         )
     out = float(value)
     if not math.isfinite(out):
-        raise ValueError(f"Expected finite number for {field_name}, got {value!r}.")
+        raise ParameterValidationError(
+            f"Expected finite number for {field_name}, got {value!r}."
+        )
     return out
 
 
@@ -1183,8 +1299,127 @@ def _build_vibewhl_sidecar(session: Session) -> bytes:
             }
             for bus_name, bus in session.buses.items()
         },
+        "vca_groups": [
+            {
+                "name": str(vca.name),
+                "members": [str(m) for m in vca.members],
+                "fader_db": float(vca.fader_db),
+                "mute": bool(vca.mute),
+                "solo": bool(vca.solo),
+            }
+            for vca in session.vca_groups.values()
+        ],
+        "take_lanes": {
+            t_name: {
+                "name": str(ln.name),
+                "mute": bool(ln.mute),
+                "default_crossfade_ms": float(ln.default_crossfade_ms),
+                "comp_regions": [
+                    {
+                        "start_beat": float(cr.start_beat),
+                        "end_beat": float(cr.end_beat),
+                        "take_index": int(cr.take_index),
+                        "crossfade_ms": None
+                        if cr.crossfade_ms is None
+                        else float(cr.crossfade_ms),
+                        "gain_db": float(cr.gain_db),
+                        "mute": bool(cr.mute),
+                    }
+                    for cr in ln.comp_regions
+                ],
+            }
+            for t_name, ln in getattr(session.playlist, "take_lanes", {}).items()
+        },
+        "send_options": {
+            "tracks": {
+                t_name: {
+                    s_tgt: {
+                        "tap": str(route.tap),
+                        "mute": bool(route.mute),
+                    }
+                    for s_tgt, route in _normalize_sends(track.sends).items()
+                }
+                for t_name, track in session.tracks.items()
+                if track.sends
+            },
+            "buses": {
+                b_name: {
+                    s_tgt: {
+                        "tap": str(route.tap),
+                        "mute": bool(route.mute),
+                    }
+                    for s_tgt, route in _normalize_sends(bus.sends).items()
+                }
+                for b_name, bus in session.buses.items()
+                if bus.sends
+            },
+        },
+        "fx_racks": _serialize_sidecar_fx_racks(session),
+        "drum_kit_multi_out": _serialize_sidecar_drum_kit_multi_out(session),
     }
     return (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _serialize_sidecar_fx_racks(session: Session) -> dict[str, Any]:
+    """Serialize FXChains containing AudioEffectRack stages for v2 sidecar round-trip."""
+    from vibewhl.fx.presets import preset_from_fx_chain
+
+    def _maybe_chain(chain: Any, label: str) -> dict[str, Any] | None:
+        if chain is None or not hasattr(chain, "stages"):
+            return None
+        has_rack = any(
+            getattr(st, "method_name", None) == "effect_rack"
+            or getattr(getattr(st, "processor", None), "_is_fx_container_stage", False)
+            for st in chain.stages
+        )
+        if not has_rack:
+            return None
+        try:
+            return preset_from_fx_chain(chain, name=label).model_dump(mode="json")
+        except (ValueError, TypeError, KeyError, RuntimeError):
+            return None
+
+    out: dict[str, Any] = {"tracks": {}, "buses": {}}
+    for t_name, trk in session.tracks.items():
+        p = _maybe_chain(trk.fx, f"track_{t_name}_fx")
+        if p is not None:
+            out["tracks"][t_name] = p
+    for b_name, bus in session.buses.items():
+        p = _maybe_chain(bus.fx, f"bus_{b_name}_fx")
+        if p is not None:
+            out["buses"][b_name] = p
+    mf = _maybe_chain(session.master_fx, "master_fx")
+    if mf is not None:
+        out["master_fx"] = mf
+    pmf = _maybe_chain(session.post_master_fx, "post_master_fx")
+    if pmf is not None:
+        out["post_master_fx"] = pmf
+    return out
+
+
+def _serialize_sidecar_drum_kit_multi_out(session: Session) -> dict[str, Any]:
+    """Serialize DrumKit per-pad output_bus multi-out mappings for v2 sidecar round-trip."""
+    out: dict[str, Any] = {}
+    for t_name, trk in session.tracks.items():
+        inst = trk.instrument
+        if inst is None or type(inst).__name__ != "DrumKit":
+            continue
+        pads = getattr(inst, "pads", None)
+        if not isinstance(pads, Mapping):
+            continue
+        pad_routes: dict[str, dict[str, Any]] = {}
+        for note_key, pad in pads.items():
+            bus_name = getattr(pad, "output_bus", None)
+            if bus_name:
+                pad_routes[str(int(note_key))] = {
+                    "name": str(getattr(pad, "name", f"pad_{note_key}")),
+                    "output_bus": str(bus_name),
+                    "gain_db": float(getattr(pad, "gain_db", 0.0)),
+                    "pan": float(getattr(pad, "pan", 0.0)),
+                }
+        if pad_routes:
+            out[t_name] = pad_routes
+    return out
 
 
 def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
@@ -1193,47 +1428,53 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
         decoded = raw_bytes.decode("utf-8")
         data = json.loads(decoded)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Malformed JSON in '{_VIBEWHL_SIDECAR_PATH}': {exc}") from exc
+        raise ParameterValidationError(
+            f"Malformed JSON in '{_VIBEWHL_SIDECAR_PATH}': {exc}"
+        ) from exc
 
     if not isinstance(data, dict):
-        raise TypeError(f"Expected JSON object in '{_VIBEWHL_SIDECAR_PATH}'.")
+        raise TypeValidationError(f"Expected JSON object in '{_VIBEWHL_SIDECAR_PATH}'.")
 
     version = data.get("schema_version")
     if isinstance(version, bool) or not isinstance(version, int):
-        raise TypeError(
+        raise TypeValidationError(
             f"Missing or invalid 'schema_version' in '{_VIBEWHL_SIDECAR_PATH}'."
         )
-    if version != _VIBEWHL_SIDECAR_SCHEMA_VERSION:
-        raise ValueError(
+    if version not in _SUPPORTED_SIDECAR_VERSIONS:
+        raise ParameterValidationError(
             f"Unsupported sidecar schema_version {version} in '{_VIBEWHL_SIDECAR_PATH}' "
-            f"(supported: {_VIBEWHL_SIDECAR_SCHEMA_VERSION})."
+            f"(supported: {_SUPPORTED_SIDECAR_VERSIONS})."
         )
 
     bars: float | None = None
     session_meta = data.get("session")
     if session_meta is not None:
         if not isinstance(session_meta, dict):
-            raise TypeError("Sidecar 'session' field must be an object.")
+            raise TypeValidationError("Sidecar 'session' field must be an object.")
         if "bars" in session_meta:
             bars = _require_finite_float(session_meta["bars"], "session.bars")
             if bars <= 0.0:
-                raise ValueError(f"Sidecar 'session.bars' must be > 0, got {bars}.")
+                raise ParameterValidationError(
+                    f"Sidecar 'session.bars' must be > 0, got {bars}."
+                )
 
     sections: list[Section] = []
     raw_sections = data.get("sections", [])
     if not isinstance(raw_sections, list):
-        raise TypeError("Sidecar 'sections' field must be a list.")
+        raise TypeValidationError("Sidecar 'sections' field must be a list.")
     seen_section_names: set[str] = set()
     for idx, item in enumerate(raw_sections):
         if not isinstance(item, dict):
-            raise TypeError(f"Sidecar sections[{idx}] must be an object.")
+            raise TypeValidationError(f"Sidecar sections[{idx}] must be an object.")
         name = item.get("name")
         if not isinstance(name, str) or not name:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Sidecar sections[{idx}].name must be a non-empty string."
             )
         if name in seen_section_names:
-            raise ValueError(f"Duplicate section name {name!r} in sidecar.")
+            raise ParameterValidationError(
+                f"Duplicate section name {name!r} in sidecar."
+            )
         seen_section_names.add(name)
         start_beat = _require_finite_float(
             item.get("start_beat"), f"sections[{idx}].start_beat"
@@ -1243,7 +1484,9 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
         )
         mute = item.get("mute", False)
         if not isinstance(mute, bool):
-            raise TypeError(f"Sidecar sections[{idx}].mute must be a boolean.")
+            raise TypeValidationError(
+                f"Sidecar sections[{idx}].mute must be a boolean."
+            )
         sections.append(
             Section(
                 name=name,
@@ -1257,10 +1500,10 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
     chord_blocks: list[ChordBlock] = []
     raw_chords = data.get("chord_lane", [])
     if not isinstance(raw_chords, list):
-        raise TypeError("Sidecar 'chord_lane' field must be a list.")
+        raise TypeValidationError("Sidecar 'chord_lane' field must be a list.")
     for idx, item in enumerate(raw_chords):
         if not isinstance(item, dict):
-            raise TypeError(f"Sidecar chord_lane[{idx}] must be an object.")
+            raise TypeValidationError(f"Sidecar chord_lane[{idx}] must be an object.")
         start_beat = _require_finite_float(
             item.get("start_beat"), f"chord_lane[{idx}].start_beat"
         )
@@ -1269,7 +1512,7 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
         )
         chord_sym = item.get("chord")
         if not isinstance(chord_sym, str) or not chord_sym.strip():
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Sidecar chord_lane[{idx}].chord must be a non-empty string."
             )
         chord_blocks.append(
@@ -1284,10 +1527,10 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
     key_markers: list[KeyMarker] = []
     raw_keys = data.get("key_map", [])
     if not isinstance(raw_keys, list):
-        raise TypeError("Sidecar 'key_map' field must be a list.")
+        raise TypeValidationError("Sidecar 'key_map' field must be a list.")
     for idx, item in enumerate(raw_keys):
         if not isinstance(item, dict):
-            raise TypeError(f"Sidecar key_map[{idx}] must be an object.")
+            raise TypeValidationError(f"Sidecar key_map[{idx}] must be an object.")
         start_beat = _require_finite_float(
             item.get("start_beat"), f"key_map[{idx}].start_beat"
         )
@@ -1295,13 +1538,15 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
         mode = item.get("mode", "major")
         label = item.get("label", "")
         if not isinstance(tonic, str) or not tonic.strip():
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Sidecar key_map[{idx}].tonic must be a non-empty string."
             )
         if not isinstance(mode, str) or not mode.strip():
-            raise ValueError(f"Sidecar key_map[{idx}].mode must be a non-empty string.")
+            raise ParameterValidationError(
+                f"Sidecar key_map[{idx}].mode must be a non-empty string."
+            )
         if not isinstance(label, str):
-            raise TypeError(f"Sidecar key_map[{idx}].label must be a string.")
+            raise TypeValidationError(f"Sidecar key_map[{idx}].label must be a string.")
         key_markers.append(
             KeyMarker(
                 start_beat=start_beat,
@@ -1316,11 +1561,15 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
         raw_map: Any, field_name: str
     ) -> dict[str, tuple[float, float]]:
         if not isinstance(raw_map, dict):
-            raise TypeError(f"Sidecar '{field_name}' field must be an object.")
+            raise TypeValidationError(
+                f"Sidecar '{field_name}' field must be an object."
+            )
         parsed: dict[str, tuple[float, float]] = {}
         for name, entry in raw_map.items():
             if not isinstance(name, str) or not isinstance(entry, dict):
-                raise TypeError(f"Sidecar {field_name}[{name!r}] must be an object.")
+                raise TypeValidationError(
+                    f"Sidecar {field_name}[{name!r}] must be an object."
+                )
             trim_db = _require_finite_float(
                 entry.get("trim_db"), f"{field_name}[{name!r}].trim_db"
             )
@@ -1334,12 +1583,28 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
     buses = _parse_gain_map(data.get("buses", {}), "buses")
 
     return {
+        "schema_version": version,
         "bars": bars,
         "sections": sections,
         "chord_blocks": chord_blocks,
         "key_markers": key_markers,
         "tracks": tracks,
         "buses": buses,
+        "vca_groups": data.get("vca_groups", [])
+        if isinstance(data.get("vca_groups"), list)
+        else [],
+        "take_lanes": data.get("take_lanes", {})
+        if isinstance(data.get("take_lanes"), dict)
+        else {},
+        "send_options": data.get("send_options", {})
+        if isinstance(data.get("send_options"), dict)
+        else {},
+        "fx_racks": data.get("fx_racks", {})
+        if isinstance(data.get("fx_racks"), dict)
+        else {},
+        "drum_kit_multi_out": data.get("drum_kit_multi_out", {})
+        if isinstance(data.get("drum_kit_multi_out"), dict)
+        else {},
     }
 
 
@@ -1412,26 +1677,69 @@ def export_dawproject(
     # Pre-assign IDs for master, buses, and tracks so destinations/sends can reference them
     master_track_id = ids.next("trk")
     master_ch_id = ids.next("ch")
+    master_vol_id = ids.next("vol")
+
+    # Unified export parameter registry:
+    # (owner_kind, owner_name, category, extra) -> (param_id, unit, value_transform)
+    export_param_registry: dict[tuple[Any, ...], tuple[str, str, Any]] = {
+        ("master", "master", "gain_db", None): (master_vol_id, "decibel", None),
+    }
 
     bus_track_ids: dict[str, str] = {}
     bus_ch_ids: dict[str, str] = {}
     bus_vol_ids: dict[str, str] = {}
     bus_pan_ids: dict[str, str] = {}
+    bus_mute_ids: dict[str, str] = {}
     for bus_name in session.buses:
         bus_track_ids[bus_name] = ids.next("trk")
         bus_ch_ids[bus_name] = ids.next("ch")
         bus_vol_ids[bus_name] = ids.next("vol")
         bus_pan_ids[bus_name] = ids.next("pan")
+        bus_mute_ids[bus_name] = ids.next("mute")
+        for cat in ("gain_db", "fader_db", "trim_db"):
+            export_param_registry[("bus", bus_name, cat, None)] = (
+                bus_vol_ids[bus_name],
+                "decibel",
+                None,
+            )
+        export_param_registry[("bus", bus_name, "pan", None)] = (
+            bus_pan_ids[bus_name],
+            "normalized",
+            _pan_to_normalized,
+        )
+        export_param_registry[("bus", bus_name, "mute", None)] = (
+            bus_mute_ids[bus_name],
+            "boolean",
+            None,
+        )
 
     track_ids: dict[str, str] = {}
     track_ch_ids: dict[str, str] = {}
     track_vol_ids: dict[str, str] = {}
     track_pan_ids: dict[str, str] = {}
+    track_mute_ids: dict[str, str] = {}
     for track_name in session.tracks:
         track_ids[track_name] = ids.next("trk")
         track_ch_ids[track_name] = ids.next("ch")
         track_vol_ids[track_name] = ids.next("vol")
         track_pan_ids[track_name] = ids.next("pan")
+        track_mute_ids[track_name] = ids.next("mute")
+        for cat in ("gain_db", "fader_db", "trim_db"):
+            export_param_registry[("track", track_name, cat, None)] = (
+                track_vol_ids[track_name],
+                "decibel",
+                None,
+            )
+        export_param_registry[("track", track_name, "pan", None)] = (
+            track_pan_ids[track_name],
+            "normalized",
+            _pan_to_normalized,
+        )
+        export_param_registry[("track", track_name, "mute", None)] = (
+            track_mute_ids[track_name],
+            "boolean",
+            None,
+        )
 
     # Master track/channel
     master_track_el = ET.SubElement(
@@ -1454,7 +1762,15 @@ def export_dawproject(
             "audioChannels": "2",
         },
     )
-    master_devs = _export_fx_chain(session.master_fx, "master", ids, report)
+    master_devs = _export_fx_chain(
+        session.master_fx,
+        "master",
+        ids,
+        report,
+        param_registry=export_param_registry,
+        owner_kind="master",
+        raw_owner_name="master",
+    )
     if master_devs is not None:
         master_ch_el.append(master_devs)
     if session.post_master_fx is not None and len(session.post_master_fx) > 0:
@@ -1467,7 +1783,7 @@ def export_dawproject(
         master_ch_el,
         "Volume",
         {
-            "id": ids.next("vol"),
+            "id": master_vol_id,
             "unit": "decibel",
             "value": _fmt_float(session.master_gain_db),
         },
@@ -1513,13 +1829,21 @@ def export_dawproject(
             },
         )
         # Project.xsd Channel sequence: Devices, Mute, Pan, Sends, Volume
-        bus_devs = _export_fx_chain(bus.fx, f"bus:{bus_name}", ids, report)
+        bus_devs = _export_fx_chain(
+            bus.fx,
+            f"bus:{bus_name}",
+            ids,
+            report,
+            param_registry=export_param_registry,
+            owner_kind="bus",
+            raw_owner_name=bus_name,
+        )
         if bus_devs is not None:
             bus_ch_el.append(bus_devs)
         ET.SubElement(
             bus_ch_el,
             "Mute",
-            {"id": ids.next("mute"), "value": _fmt_bool(bus.mute)},
+            {"id": bus_mute_ids[bus_name], "value": _fmt_bool(bus.mute)},
         )
         ET.SubElement(
             bus_ch_el,
@@ -1532,7 +1856,17 @@ def export_dawproject(
                 "value": _fmt_float(_pan_to_normalized(bus.pan)),
             },
         )
-        _export_sends(bus_ch_el, bus.sends, f"bus:{bus_name}", bus_ch_ids, ids, report)
+        _export_sends(
+            bus_ch_el,
+            bus.sends,
+            f"bus:{bus_name}",
+            bus_ch_ids,
+            ids,
+            report,
+            param_registry=export_param_registry,
+            owner_kind="bus",
+            raw_owner_name=bus_name,
+        )
         total_bus_gain_db = float(bus.trim_db) + float(bus.fader_db)
         if abs(float(bus.trim_db)) > 1e-6:
             report.add_approximated(
@@ -1580,17 +1914,17 @@ def export_dawproject(
                 f"bus:{bus_name}.phase_invert",
                 "Bus phase invert flag has no .dawproject v1.0 channel attribute.",
             )
+        if abs(float(getattr(bus, "delay_ms", 0.0))) > 1e-9:
+            report.add_dropped(
+                "mixer",
+                f"bus:{bus_name}.delay_ms",
+                f"Post-strip channel delay ({bus.delay_ms:g} ms) has no .dawproject v1.0 channel attribute.",
+            )
         if bus.width_automation is not None and bus.width_automation.points:
             report.add_dropped(
                 "automation",
                 f"bus:{bus_name}.width_automation",
                 "Stereo width automation is not supported in .dawproject v1.0.",
-            )
-        for mod in bus.modulations:
-            report.add_dropped(
-                "modulation",
-                f"bus:{bus_name}->{mod.target}",
-                "vibewhl ModulationRoute is not supported in .dawproject v1.0.",
             )
         report.add_converted(f"bus:{bus_name}({role})")
 
@@ -1635,7 +1969,15 @@ def export_dawproject(
             },
         )
         # Project.xsd Channel sequence: Devices, Mute, Pan, Sends, Volume
-        track_devs = _export_fx_chain(track.fx, track_name, ids, report)
+        track_devs = _export_fx_chain(
+            track.fx,
+            track_name,
+            ids,
+            report,
+            param_registry=export_param_registry,
+            owner_kind="track",
+            raw_owner_name=track_name,
+        )
         if track_devs is not None:
             ch_el.append(track_devs)
 
@@ -1655,7 +1997,7 @@ def export_dawproject(
         ET.SubElement(
             ch_el,
             "Mute",
-            {"id": ids.next("mute"), "value": _fmt_bool(track.mute)},
+            {"id": track_mute_ids[track_name], "value": _fmt_bool(track.mute)},
         )
         ET.SubElement(
             ch_el,
@@ -1668,7 +2010,17 @@ def export_dawproject(
                 "value": _fmt_float(_pan_to_normalized(track.pan)),
             },
         )
-        _export_sends(ch_el, track.sends, track_name, bus_ch_ids, ids, report)
+        _export_sends(
+            ch_el,
+            track.sends,
+            track_name,
+            bus_ch_ids,
+            ids,
+            report,
+            param_registry=export_param_registry,
+            owner_kind="track",
+            raw_owner_name=track_name,
+        )
         total_gain_db = float(track.trim_db) + float(track.fader_db)
         if abs(float(track.trim_db)) > 1e-6:
             report.add_approximated(
@@ -1716,6 +2068,12 @@ def export_dawproject(
                 f"{track_name}.phase_invert",
                 "Channel phase invert flag has no .dawproject v1.0 channel attribute.",
             )
+        if abs(float(getattr(track, "delay_ms", 0.0))) > 1e-9:
+            report.add_dropped(
+                "mixer",
+                f"{track_name}.delay_ms",
+                f"Post-strip channel delay ({track.delay_ms:g} ms) has no .dawproject v1.0 channel attribute.",
+            )
         if track.midi_fx is not None and len(track.midi_fx) > 0:
             report.add_dropped(
                 "midi_fx",
@@ -1734,27 +2092,173 @@ def export_dawproject(
                 f"{track_name}.follow_chords",
                 "Track follow_chords mode is not supported in .dawproject v1.0.",
             )
-        for mod in track.modulations:
-            report.add_dropped(
-                "modulation",
-                f"{track_name}->{mod.target}",
-                "vibewhl ModulationRoute is not supported in .dawproject v1.0.",
-            )
         report.add_converted(f"track:{track_name}")
 
-    # Session-level sidechains & modulations
+    # Session-level sidechains
     for sc in session.sidechains:
         report.add_dropped(
             "sidechain",
             f"{sc.trigger}->{sc.target}",
             f"SidechainRoute (threshold={sc.threshold_db}dB, ratio={sc.ratio}) is not supported in .dawproject v1.0.",
         )
-    for mod in session.modulations:
-        report.add_dropped(
-            "modulation",
-            f"session->{mod.target}",
-            "Session ModulationRoute is not supported in .dawproject v1.0.",
+
+    # Collect flattened AutomationClip and AutomationLane-backed ModulationRoute lanes
+    # keyed by owner (owner_kind, owner_name) -> list of (param_id, unit, xform, is_bool, lane, label)
+    extra_auto_lanes: dict[
+        tuple[str, str],
+        list[tuple[str, str, Any, bool, AutomationLane, str]],
+    ] = defaultdict(list)
+
+    def _try_register_export_lane(
+        raw_target: str,
+        lane: AutomationLane,
+        *,
+        default_owner_kind: str | None,
+        default_owner: str | None,
+        label: str,
+        drop_category: str,
+        drop_reason_prefix: str,
+    ) -> bool:
+        if not lane.points:
+            return True
+        try:
+            okind, oname, cat, extra = session._resolve_target(
+                raw_target,
+                default_owner_kind=default_owner_kind,
+                default_owner=default_owner,
+                allow_faust_compile=False,
+            )
+        except ValueError:
+            report.add_dropped(
+                drop_category,
+                label,
+                f"{drop_reason_prefix} target '{raw_target}' could not be resolved for .dawproject export.",
+            )
+            return False
+        reg_entry = export_param_registry.get((okind, oname, cat, extra))
+        if reg_entry is None:
+            report.add_dropped(
+                drop_category,
+                label,
+                f"{drop_reason_prefix} target '{raw_target}' has no .dawproject v1.0 parameter equivalent.",
+            )
+            return False
+        pid, punit, pxform = reg_entry
+        is_bool = punit == "boolean"
+        extra_auto_lanes[(okind, oname)].append(
+            (pid, punit, pxform, is_bool, lane, label)
         )
+        return True
+
+    def _flatten_mod_route(
+        mod: Any,
+        *,
+        default_owner_kind: str | None,
+        default_owner: str | None,
+        owner_prefix: str,
+    ) -> None:
+        if not getattr(mod, "enabled", True):
+            return
+        src = getattr(mod, "source", None)
+        if not isinstance(src, AutomationLane):
+            report.add_dropped(
+                "modulation",
+                f"{owner_prefix}->{mod.target}",
+                "vibewhl ModulationRoute is not supported in .dawproject v1.0.",
+            )
+            return
+        # Apply route depth/base/mode onto the AutomationLane breakpoints
+        depth = float(getattr(mod, "depth", 1.0))
+        mode = getattr(mod, "mode", None) or "replace"
+        base_override = getattr(mod, "base", None)
+        eff_lane = src
+        if mode == "replace":
+            if abs(depth - 1.0) > 1e-9:
+                eff_lane = eff_lane.scale(depth)
+        elif mode == "add":
+            try:
+                okind, oname, cat, extra = session._resolve_target(
+                    mod.target,
+                    default_owner_kind=default_owner_kind,
+                    default_owner=default_owner,
+                    allow_faust_compile=False,
+                )
+                base_val = (
+                    float(base_override)
+                    if base_override is not None
+                    else session._target_base(okind, oname, cat, extra)
+                )
+                eff_lane = eff_lane.scale(depth).offset(base_val)
+            except ValueError:
+                pass
+        elif mode == "multiply":
+            try:
+                okind, oname, cat, extra = session._resolve_target(
+                    mod.target,
+                    default_owner_kind=default_owner_kind,
+                    default_owner=default_owner,
+                    allow_faust_compile=False,
+                )
+                base_val = (
+                    float(base_override)
+                    if base_override is not None
+                    else session._target_base(okind, oname, cat, extra)
+                )
+                eff_lane = eff_lane.scale(base_val * depth)
+            except ValueError:
+                pass
+        min_v = getattr(mod, "min_value", None)
+        max_v = getattr(mod, "max_value", None)
+        if min_v is not None or max_v is not None:
+            eff_lane = eff_lane.clamp(min_v, max_v)
+        _try_register_export_lane(
+            mod.target,
+            eff_lane,
+            default_owner_kind=default_owner_kind,
+            default_owner=default_owner,
+            label=f"{owner_prefix}->{mod.target}",
+            drop_category="modulation",
+            drop_reason_prefix="ModulationRoute",
+        )
+
+    for bus_name, bus in session.buses.items():
+        for mod in bus.modulations:
+            _flatten_mod_route(
+                mod,
+                default_owner_kind="bus",
+                default_owner=bus_name,
+                owner_prefix=f"bus:{bus_name}",
+            )
+    for track_name, track in session.tracks.items():
+        for mod in track.modulations:
+            _flatten_mod_route(
+                mod,
+                default_owner_kind="track",
+                default_owner=track_name,
+                owner_prefix=track_name,
+            )
+    for mod in session.modulations:
+        _flatten_mod_route(
+            mod,
+            default_owner_kind=None,
+            default_owner=None,
+            owner_prefix="session",
+        )
+
+    # Flatten active AutomationClips across all tracks into extra_auto_lanes
+    for track_name, track in session.tracks.items():
+        for clip in session._merged_clips(track):
+            if isinstance(clip, AutomationClip) and not clip.mute:
+                resolved_lane = clip.resolve_lane(tl).shift(float(clip.start_beat))
+                _try_register_export_lane(
+                    clip.target,
+                    resolved_lane,
+                    default_owner_kind="track",
+                    default_owner=track_name,
+                    label=f"{track_name}:AutomationClip({clip.target})@{clip.start_beat}",
+                    drop_category="automation",
+                    drop_reason_prefix="AutomationClip",
+                )
 
     # <Arrangement>
     arrangement_el = ET.SubElement(project_el, "Arrangement", {"id": ids.next("arr")})
@@ -1768,17 +2272,31 @@ def export_dawproject(
 
     for track_name, track in session.tracks.items():
         merged_clips = session._merged_clips(track)
+        track_offset_beats = (
+            tl.samples_to_beats(track.offset_samples)
+            if track.offset_samples > 0
+            else 0.0
+        )
         has_vol_auto = track.volume_automation is not None and bool(
             track.volume_automation.points
         )
         has_pan_auto = track.pan_automation is not None and bool(
             track.pan_automation.points
         )
+        has_mute_auto = track.mute_automation is not None and bool(
+            track.mute_automation.points
+        )
+        track_extra_lanes = extra_auto_lanes.get(("track", track_name), [])
+        has_playable_clips = any(
+            isinstance(c, (PatternClip, AudioClip)) for c in merged_clips
+        )
         if (
             track.audio is None
-            and not merged_clips
+            and not has_playable_clips
             and not has_vol_auto
             and not has_pan_auto
+            and not has_mute_auto
+            and not track_extra_lanes
         ):
             continue
 
@@ -1792,9 +2310,7 @@ def export_dawproject(
             },
         )
 
-        if track.audio is not None or any(
-            isinstance(c, (PatternClip, AudioClip)) for c in merged_clips
-        ):
+        if track.audio is not None or has_playable_clips:
             clips_el = ET.SubElement(
                 track_lanes_el,
                 "Clips",
@@ -1805,7 +2321,7 @@ def export_dawproject(
                 arc_path = _safe_audio_filename(
                     f"{track_name}_audio", audio_counter, used_audio_paths
                 )
-                start_beat = tl.samples_to_beats(track.offset_samples)
+                start_beat = track_offset_beats
                 end_beat = tl.seconds_to_beats(
                     tl.beats_to_seconds(start_beat) + track.audio.duration_seconds
                 )
@@ -1829,7 +2345,14 @@ def export_dawproject(
 
             for clip in merged_clips:
                 if isinstance(clip, PatternClip):
-                    _export_pattern_clip(clips_el, clip, track_name, ids, report)
+                    _export_pattern_clip(
+                        clips_el,
+                        clip,
+                        track_name,
+                        ids,
+                        report,
+                        start_beat_offset=track_offset_beats,
+                    )
                 elif isinstance(clip, AudioClip):
                     assert isinstance(clip.source, AudioBuffer)
                     audio_counter += 1
@@ -1865,11 +2388,32 @@ def export_dawproject(
                         if trimmed_sec > 0.0 and stretched_beats > 0.0:
                             export_warps = [(0.0, 0.0), (trimmed_sec, stretched_beats)]
                             warp_unit = "beats"
+                    loop_start_sec: float | None = None
+                    loop_end_sec: float | None = None
+                    if clip.loop:
+                        c_start_sec = tl.beats_to_seconds(float(clip.start_beat))
+                        if clip.loop_start_beats is not None:
+                            loop_start_sec = float(clip.trim_start_sec) + max(
+                                0.0,
+                                tl.beats_to_seconds(
+                                    float(clip.start_beat)
+                                    + float(clip.loop_start_beats)
+                                )
+                                - c_start_sec,
+                            )
+                        if clip.loop_end_beats is not None:
+                            loop_end_sec = float(clip.trim_start_sec) + max(
+                                0.0,
+                                tl.beats_to_seconds(
+                                    float(clip.start_beat) + float(clip.loop_end_beats)
+                                )
+                                - c_start_sec,
+                            )
                     _export_audio_clip(
                         clips_el,
                         buf=clip.source,
                         name=f"{track_name}_clip_{audio_counter}",
-                        start_beat=float(clip.start_beat),
+                        start_beat=float(clip.start_beat) + track_offset_beats,
                         duration_beats=dur_beats,
                         trim_start_sec=float(clip.trim_start_sec),
                         trim_end_sec=clip.trim_end_sec,
@@ -1878,6 +2422,9 @@ def export_dawproject(
                         mute=clip.mute,
                         warp_markers=export_warps,
                         warp_time_unit=warp_unit,
+                        loop=bool(clip.loop),
+                        loop_start_sec=loop_start_sec,
+                        loop_end_sec=loop_end_sec,
                         audio_arc_path=arc_path,
                         audio_entries=audio_entries,
                         ids=ids,
@@ -1895,12 +2442,6 @@ def export_dawproject(
                             f"{track_name}:AudioClip@{clip.start_beat}.gain_pan",
                             "Per-clip gain_db/pan offsets are not supported in .dawproject v1.0.",
                         )
-                elif isinstance(clip, AutomationClip):
-                    report.add_dropped(
-                        "automation",
-                        f"{track_name}:AutomationClip({clip.target})@{clip.start_beat}",
-                        "Playlist AutomationClip is not exported directly; use track volume/pan automation lanes.",
-                    )
 
         if has_vol_auto and track.volume_automation is not None:
             _export_automation_points(
@@ -1923,6 +2464,29 @@ def export_dawproject(
                 report=report,
                 value_transform=_pan_to_normalized,
             )
+        if has_mute_auto and track.mute_automation is not None:
+            _export_automation_points(
+                track_lanes_el,
+                track.mute_automation,
+                track_mute_ids[track_name],
+                unit="boolean",
+                ids=ids,
+                owner_label=f"{track_name}.mute_automation",
+                report=report,
+                is_boolean=True,
+            )
+        for pid, punit, pxform, is_bool, lane, lbl in track_extra_lanes:
+            _export_automation_points(
+                track_lanes_el,
+                lane,
+                pid,
+                unit=punit,
+                ids=ids,
+                owner_label=lbl,
+                report=report,
+                value_transform=pxform,
+                is_boolean=is_bool,
+            )
 
     # Bus automation lanes
     for bus_name, bus in session.buses.items():
@@ -1930,7 +2494,9 @@ def export_dawproject(
             bus.volume_automation.points
         )
         has_pan = bus.pan_automation is not None and bool(bus.pan_automation.points)
-        if not has_vol and not has_pan:
+        has_mute = bus.mute_automation is not None and bool(bus.mute_automation.points)
+        bus_extra_lanes = extra_auto_lanes.get(("bus", bus_name), [])
+        if not has_vol and not has_pan and not has_mute and not bus_extra_lanes:
             continue
         bus_lanes_el = ET.SubElement(
             root_lanes_el,
@@ -1961,6 +2527,54 @@ def export_dawproject(
                 owner_label=f"bus:{bus_name}.pan_automation",
                 report=report,
                 value_transform=_pan_to_normalized,
+            )
+        if has_mute and bus.mute_automation is not None:
+            _export_automation_points(
+                bus_lanes_el,
+                bus.mute_automation,
+                bus_mute_ids[bus_name],
+                unit="boolean",
+                ids=ids,
+                owner_label=f"bus:{bus_name}.mute_automation",
+                report=report,
+                is_boolean=True,
+            )
+        for pid, punit, pxform, is_bool, lane, lbl in bus_extra_lanes:
+            _export_automation_points(
+                bus_lanes_el,
+                lane,
+                pid,
+                unit=punit,
+                ids=ids,
+                owner_label=lbl,
+                report=report,
+                value_transform=pxform,
+                is_boolean=is_bool,
+            )
+
+    # Master automation lanes (e.g. master gain or master_fx)
+    master_extra_lanes = extra_auto_lanes.get(("master", "master"), [])
+    if master_extra_lanes:
+        master_lanes_el = ET.SubElement(
+            root_lanes_el,
+            "Lanes",
+            {
+                "id": ids.next("lanes"),
+                "track": master_track_id,
+                "timeUnit": "beats",
+            },
+        )
+        for pid, punit, pxform, is_bool, lane, lbl in master_extra_lanes:
+            _export_automation_points(
+                master_lanes_el,
+                lane,
+                pid,
+                unit=punit,
+                ids=ids,
+                owner_label=lbl,
+                report=report,
+                value_transform=pxform,
+                is_boolean=is_bool,
             )
 
     # <Markers> (optional, only if sections exist — Project.xsd requires maxOccurs="unbounded" minOccurs=1)
@@ -2115,7 +2729,7 @@ def export_dawproject(
                 local_wav = tmp_root / Path(arc_path).name
                 subtype = "FLOAT" if buf.peak_dbfs() > 0.0 else "PCM_24"
                 buf.save_wav(local_wav, subtype=subtype)
-                zf.write(local_wav, arcname=arc_path)
+                zf.write(local_wav, arcname=arc_path, compress_type=zipfile.ZIP_STORED)
 
     return report
 
@@ -2127,7 +2741,7 @@ def export_dawproject(
 
 def _validate_beat_bound(beat: float, context: str) -> float:
     if not math.isfinite(beat) or beat < 0.0 or beat > _MAX_TIMELINE_BEATS:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Imported timeline position ({beat} beats) in {context} exceeds "
             f"maximum allowed limit ({_MAX_TIMELINE_BEATS} beats)."
         )
@@ -2136,7 +2750,7 @@ def _validate_beat_bound(beat: float, context: str) -> float:
 
 def _validate_seconds_bound(seconds: float, context: str) -> float:
     if not math.isfinite(seconds) or seconds < 0.0 or seconds > _MAX_SESSION_SECONDS:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Imported timestamp ({seconds}s) in {context} exceeds "
             f"maximum allowed limit ({_MAX_SESSION_SECONDS}s)."
         )
@@ -2145,7 +2759,7 @@ def _validate_seconds_bound(seconds: float, context: str) -> float:
 
 def _validate_bpm(bpm: float, context: str) -> float:
     if not math.isfinite(bpm) or bpm < _MIN_BPM or bpm > _MAX_BPM:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Imported BPM ({bpm}) in {context} is outside allowed range "
             f"[{_MIN_BPM}, {_MAX_BPM}]."
         )
@@ -2203,7 +2817,7 @@ def _parse_time_signature_automation(
         _validate_beat_bound(beat, "TimeSignatureAutomation")
         num = max(1, _parse_int(pt.attrib.get("numerator"), init_num))
         if num > _MAX_METER_NUMERATOR:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Time signature numerator ({num}) exceeds maximum allowed limit "
                 f"({_MAX_METER_NUMERATOR})."
             )
@@ -2246,7 +2860,7 @@ def _parse_time_signature_automation(
             else:
                 cur_bar += bars_elapsed
                 if cur_bar > _MAX_SESSION_BARS:
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Time signature change bar ({cur_bar}) exceeds maximum "
                         f"allowed limit ({_MAX_SESSION_BARS} bars)."
                     )
@@ -2378,7 +2992,7 @@ def import_dawproject(
     from vibewhl.assembly.session import Bus, SendRoute, Session, Track
 
     if placeholder_instrument is not None and not callable(placeholder_instrument):
-        raise TypeError(
+        raise TypeValidationError(
             f"placeholder_instrument must be a callable factory or None, got {type(placeholder_instrument).__name__}"
         )
     inst_factory = (
@@ -2389,21 +3003,23 @@ def import_dawproject(
 
     archive_path = Path(path)
     if not archive_path.exists():
-        raise FileNotFoundError(f".dawproject archive not found: {archive_path}")
+        raise AssetNotFoundError(f".dawproject archive not found: {archive_path}")
 
     report = InterchangeReport(format="dawproject", direction="import")
 
     try:
         zf_ctx = zipfile.ZipFile(archive_path, "r")
     except zipfile.BadZipFile as exc:
-        raise ValueError(f"Invalid .dawproject ZIP archive: {archive_path}") from exc
+        raise ParameterValidationError(
+            f"Invalid .dawproject ZIP archive: {archive_path}"
+        ) from exc
 
     with zf_ctx as zf:
         # Security guardrail: validate EVERY member path, symlink mode, count,
         # duplicate normalized path, and uncompressed size before reading anything
         infos = zf.infolist()
         if len(infos) > _MAX_ZIP_MEMBERS:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Archive '{archive_path}' contains too many entries "
                 f"({len(infos)} > {_MAX_ZIP_MEMBERS})."
             )
@@ -2412,22 +3028,22 @@ def import_dawproject(
         for info in infos:
             unix_mode = info.external_attr >> 16
             if stat.S_ISLNK(unix_mode):
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Symlink archive entry rejected for security: {info.filename!r}"
                 )
             norm = _validate_zip_member_path(info.filename)
             if norm in validated_members:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Duplicate normalized archive entry path rejected: {norm!r}"
                 )
             if info.file_size > _MAX_ZIP_ENTRY_BYTES:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Archive entry {info.filename!r} exceeds maximum allowed size "
                     f"({info.file_size} > {_MAX_ZIP_ENTRY_BYTES} bytes)."
                 )
             declared_total_bytes += info.file_size
             if declared_total_bytes > _MAX_ZIP_TOTAL_BYTES:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Archive '{archive_path}' cumulative uncompressed size exceeds "
                     f"maximum allowed limit ({_MAX_ZIP_TOTAL_BYTES} bytes)."
                 )
@@ -2450,7 +3066,7 @@ def import_dawproject(
             return raw
 
         if "project.xml" not in validated_members:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Malformed .dawproject archive '{archive_path}': missing 'project.xml'."
             )
 
@@ -2473,12 +3089,12 @@ def import_dawproject(
             proj_bytes = _safe_read("project.xml", max_bytes=_MAX_XML_BYTES)
             proj_root = _parse_xml_bytes_safe(proj_bytes, context="project.xml")
         except ET.ParseError as exc:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Malformed XML in 'project.xml' of '{archive_path}': {exc}"
             ) from exc
 
         if proj_root.tag != "Project":
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Unexpected root element <{proj_root.tag}> in project.xml; expected <Project>."
             )
 
@@ -2498,7 +3114,7 @@ def import_dawproject(
             if ts_el is not None:
                 init_num = max(1, _parse_int(ts_el.attrib.get("numerator"), 4))
                 if init_num > _MAX_METER_NUMERATOR:
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Transport time signature numerator ({init_num}) exceeds "
                         f"maximum allowed limit ({_MAX_METER_NUMERATOR})."
                     )
@@ -2542,10 +3158,10 @@ def import_dawproject(
         # <Structure>: first pass collects tracks/channels and IDs
         channel_id_to_target: dict[str, tuple[str, str]] = {}
         track_id_to_target: dict[str, tuple[str, str]] = {}
-        param_id_to_meta: dict[
-            str, tuple[str, str, str, str | None, float | None, float | None]
-        ] = {}
-        pending_sends: list[tuple[str, str, list[tuple[str, float, bool]]]] = []
+        param_id_to_meta: dict[str, tuple[Any, ...]] = {}
+        pending_sends: list[
+            tuple[str, str, list[tuple[str, float, bool, str | None, str | None]]]
+        ] = []
         pending_destinations: list[tuple[str, str, str | None, str | None]] = []
 
         used_track_names: set[str] = set()
@@ -2588,6 +3204,7 @@ def import_dawproject(
                         v_unit,
                         None,
                         None,
+                        None,
                     )
 
             pan_el = ch_el.find("Pan")
@@ -2619,15 +3236,26 @@ def import_dawproject(
                         p_unit,
                         p_min,
                         p_max,
+                        None,
                     )
 
             mute_el = ch_el.find("Mute")
             if mute_el is not None:
                 mute = _parse_bool(mute_el.attrib.get("value"), False)
+                if "id" in mute_el.attrib:
+                    param_id_to_meta[mute_el.attrib["id"]] = (
+                        kind,
+                        name,
+                        "mute",
+                        "boolean",
+                        None,
+                        None,
+                        None,
+                    )
 
             sends_el = ch_el.find("Sends")
             if sends_el is not None:
-                s_list: list[tuple[str, float, bool]] = []
+                s_list: list[tuple[str, float, bool, str | None, str | None]] = []
                 for s_el in sends_el.findall("Send"):
                     dest_ref = s_el.attrib.get("destination", "")
                     s_type = s_el.attrib.get("type", "post")
@@ -2636,6 +3264,9 @@ def import_dawproject(
                         s_vol_el.attrib.get("unit")
                         if s_vol_el is not None
                         else "decibel"
+                    )
+                    s_vol_id = (
+                        s_vol_el.attrib.get("id") if s_vol_el is not None else None
                     )
                     s_db = _volume_to_db(
                         _parse_float(
@@ -2647,7 +3278,9 @@ def import_dawproject(
                         s_unit,
                     )
                     if dest_ref:
-                        s_list.append((dest_ref, s_db, s_type == "pre"))
+                        s_list.append(
+                            (dest_ref, s_db, s_type == "pre", s_vol_id, s_unit)
+                        )
                 if s_list:
                     pending_sends.append((kind, name, s_list))
 
@@ -2680,8 +3313,24 @@ def import_dawproject(
                     master_vol_db = _parse_channel_volume_db(ch_el)
                     if master_vol_db is not None:
                         session.master_gain_db = master_vol_db
+                    m_vol_el = ch_el.find("Volume")
+                    if m_vol_el is not None and "id" in m_vol_el.attrib:
+                        param_id_to_meta[m_vol_el.attrib["id"]] = (
+                            "master",
+                            "master",
+                            "volume",
+                            m_vol_el.attrib.get("unit"),
+                            None,
+                            None,
+                            None,
+                        )
                     session.master_fx = _import_fx_chain(
-                        ch_el.find("Devices"), "master", report
+                        ch_el.find("Devices"),
+                        "master",
+                        report,
+                        param_registry=param_id_to_meta,
+                        owner_kind="master",
+                        raw_owner_name="master",
                     )
                     return
                 if role in ("submix", "effect"):
@@ -2689,7 +3338,14 @@ def import_dawproject(
                     vol_db, pan_val, mute, solo = _register_channel_params(
                         ch_el, "bus", bname
                     )
-                    fx = _import_fx_chain(ch_el.find("Devices"), f"bus:{bname}", report)
+                    fx = _import_fx_chain(
+                        ch_el.find("Devices"),
+                        f"bus:{bname}",
+                        report,
+                        param_registry=param_id_to_meta,
+                        owner_kind="bus",
+                        raw_owner_name=bname,
+                    )
                     session.buses[bname] = Bus(
                         name=bname,
                         fx=fx,
@@ -2733,8 +3389,24 @@ def import_dawproject(
                     master_vol_db = _parse_channel_volume_db(track_ch_el)
                     if master_vol_db is not None:
                         session.master_gain_db = master_vol_db
+                    m_vol_el = track_ch_el.find("Volume")
+                    if m_vol_el is not None and "id" in m_vol_el.attrib:
+                        param_id_to_meta[m_vol_el.attrib["id"]] = (
+                            "master",
+                            "master",
+                            "volume",
+                            m_vol_el.attrib.get("unit"),
+                            None,
+                            None,
+                            None,
+                        )
                     session.master_fx = _import_fx_chain(
-                        track_ch_el.find("Devices"), "master", report
+                        track_ch_el.find("Devices"),
+                        "master",
+                        report,
+                        param_registry=param_id_to_meta,
+                        owner_kind="master",
+                        raw_owner_name="master",
                     )
                 for child_track in el.findall("Track"):
                     _visit_structure_node(child_track, parent_bus_name=None)
@@ -2749,7 +3421,12 @@ def import_dawproject(
                 )
                 fx = (
                     _import_fx_chain(
-                        track_ch_el.find("Devices"), f"bus:{bname}", report
+                        track_ch_el.find("Devices"),
+                        f"bus:{bname}",
+                        report,
+                        param_registry=param_id_to_meta,
+                        owner_kind="bus",
+                        raw_owner_name=bname,
                     )
                     if track_ch_el is not None
                     else None
@@ -2790,7 +3467,14 @@ def import_dawproject(
                 else (0.0, 0.0, False, False)
             )
             fx = (
-                _import_fx_chain(track_ch_el.find("Devices"), tname, report)
+                _import_fx_chain(
+                    track_ch_el.find("Devices"),
+                    tname,
+                    report,
+                    param_registry=param_id_to_meta,
+                    owner_kind="track",
+                    raw_owner_name=tname,
+                )
                 if track_ch_el is not None
                 else None
             )
@@ -2848,13 +3532,23 @@ def import_dawproject(
                 session.tracks[name] if kind == "track" else session.buses[name]
             )
             routes: dict[str, SendRoute] = {}
-            for dest_ref, s_db, pre_fader in s_list:
+            for dest_ref, s_db, pre_fader, s_vol_id, s_unit in s_list:
                 if dest_ref in channel_id_to_target:
                     d_kind, d_name = channel_id_to_target[dest_ref]
                     if d_kind == "bus":
                         routes[d_name] = SendRoute(
                             target=d_name, gain_db=s_db, pre_fader=pre_fader
                         )
+                        if s_vol_id:
+                            param_id_to_meta[s_vol_id] = (
+                                kind,
+                                name,
+                                "send",
+                                s_unit,
+                                None,
+                                None,
+                                d_name,
+                            )
                         report.add_converted(
                             f"send:{name}->{d_name}({'pre' if pre_fader else 'post'})"
                         )
@@ -2888,7 +3582,7 @@ def import_dawproject(
                 try:
                     norm_path = _validate_zip_member_path(raw_path)
                 except ValueError as exc:
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Unsafe audio file reference in project.xml ({context}): {exc}"
                     ) from exc
                 if norm_path in extracted_audio_cache:
@@ -2902,7 +3596,7 @@ def import_dawproject(
                     return None
                 remaining_samples = _MAX_AUDIO_TOTAL_SAMPLES - cumulative_audio_samples
                 if remaining_samples <= 0:
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Archive '{archive_path}' cumulative decoded audio exceeds "
                         f"maximum allowed limit ({_MAX_AUDIO_TOTAL_SAMPLES} samples at "
                         f"{SAMPLE_RATE} Hz)."
@@ -2913,7 +3607,7 @@ def import_dawproject(
                 buf = AudioBuffer.load_wav(local_path, max_samples=per_clip_limit)
                 cumulative_audio_samples += buf.num_samples
                 if cumulative_audio_samples > _MAX_AUDIO_TOTAL_SAMPLES:
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Archive '{archive_path}' cumulative decoded audio exceeds "
                         f"maximum allowed limit ({_MAX_AUDIO_TOTAL_SAMPLES} samples at "
                         f"{SAMPLE_RATE} Hz)."
@@ -2971,17 +3665,43 @@ def import_dawproject(
                     )
                     if not notes and not ccs and not bends:
                         return
+                    play_start_attr = clip_el.attrib.get("playStart")
+                    play_stop_attr = clip_el.attrib.get("playStop")
+                    offset_beats = 0.0
+                    eff_len_beats = dur_beats
+                    if play_start_attr is not None:
+                        ps_raw = max(0.0, _parse_float(play_start_attr, 0.0))
+                        offset_beats = _time_to_beats(
+                            ps_raw,
+                            content_unit,
+                            tl,
+                            context=f"Clip({clip_name}).playStart",
+                        )
+                    if play_stop_attr is not None:
+                        pe_raw = max(0.0, _parse_float(play_stop_attr, 0.0))
+                        pe_beats = _time_to_beats(
+                            pe_raw,
+                            content_unit,
+                            tl,
+                            context=f"Clip({clip_name}).playStop",
+                        )
+                        if pe_beats > offset_beats:
+                            eff_len_beats = pe_beats - offset_beats
+                    pat_len: float | None = None
+                    if offset_beats <= 0.0 and play_stop_attr is None:
+                        pat_len = dur_beats
                     pat = Pattern(
                         notes=notes,
                         cc_events=ccs,
                         pitch_bends=bends,
                         name=clip_name,
-                        length_beats=dur_beats,
+                        length_beats=pat_len,
                     )
                     pclip = PatternClip(
                         pattern=pat,
                         start_beat=start_beat,
-                        length_beats=dur_beats,
+                        offset_beats=offset_beats,
+                        length_beats=eff_len_beats,
                         mute=mute,
                     )
                     _validate_beat_bound(
@@ -3019,7 +3739,7 @@ def import_dawproject(
                                 or c_time > _MAX_WARP_SECONDS
                                 or d_sec > _MAX_WARP_SECONDS
                             ):
-                                raise ValueError(
+                                raise ParameterValidationError(
                                     f"Warp marker ({c_time}s -> {d_time}) in clip "
                                     f"'{clip_name}' exceeds maximum allowed warp duration "
                                     f"({_MAX_WARP_SECONDS}s)."
@@ -3078,6 +3798,57 @@ def import_dawproject(
                         fin_ms = fin_raw * 1000.0
                         fout_ms = fout_raw * 1000.0
 
+                    loop_start_attr = clip_el.attrib.get("loopStart")
+                    loop_end_attr = clip_el.attrib.get("loopEnd")
+                    loop_enabled = False
+                    loop_start_beats: float | None = None
+                    loop_end_beats: float | None = None
+                    if loop_start_attr is not None or loop_end_attr is not None:
+                        ls_raw = max(
+                            0.0,
+                            _parse_float(loop_start_attr, play_start)
+                            if loop_start_attr is not None
+                            else play_start,
+                        )
+                        le_default = (
+                            play_stop if play_stop is not None else buf.duration_seconds
+                        )
+                        le_raw = max(
+                            0.0,
+                            _parse_float(loop_end_attr, le_default)
+                            if loop_end_attr is not None
+                            else le_default,
+                        )
+                        if content_unit == "beats":
+                            _validate_beat_bound(ls_raw, f"Clip({clip_name}).loopStart")
+                            _validate_beat_bound(le_raw, f"Clip({clip_name}).loopEnd")
+                            if le_raw > ls_raw:
+                                loop_enabled = True
+                                loop_start_beats = ls_raw
+                                loop_end_beats = le_raw
+                        else:
+                            _validate_seconds_bound(
+                                ls_raw, f"Clip({clip_name}).loopStart"
+                            )
+                            _validate_seconds_bound(
+                                le_raw, f"Clip({clip_name}).loopEnd"
+                            )
+                            if le_raw > ls_raw:
+                                loop_enabled = True
+                                c_start_sec = tl.beats_to_seconds(start_beat)
+                                ls_rel = max(0.0, ls_raw - play_start)
+                                le_rel = max(ls_rel, le_raw - play_start)
+                                loop_start_beats = max(
+                                    0.0,
+                                    tl.seconds_to_beats(c_start_sec + ls_rel)
+                                    - start_beat,
+                                )
+                                loop_end_beats = max(
+                                    loop_start_beats,
+                                    tl.seconds_to_beats(c_start_sec + le_rel)
+                                    - start_beat,
+                                )
+
                     aclip = AudioClip(
                         source=buf,
                         start_beat=start_beat,
@@ -3087,6 +3858,9 @@ def import_dawproject(
                         fade_out_ms=fout_ms,
                         mute=mute,
                         length_beats=dur_beats,
+                        loop=loop_enabled,
+                        loop_start_beats=loop_start_beats,
+                        loop_end_beats=loop_end_beats,
                         warp_markers=warp_markers,
                         beat_warp_markers=beat_warp_markers,
                         follow_tempo=follow_tempo,
@@ -3103,6 +3877,8 @@ def import_dawproject(
                 pts_el: ET.Element, inherited_unit: str | None
             ) -> None:
                 nonlocal max_beat
+                from vibewhl.assembly._session_models import ModulationRoute
+
                 target_el = pts_el.find("Target")
                 if target_el is None:
                     return
@@ -3114,7 +3890,7 @@ def import_dawproject(
                         "Automation lane targets an unmapped parameter.",
                     )
                     return
-                kind, owner_name, ptype, p_unit, p_min, p_max = param_id_to_meta[
+                kind, owner_name, ptype, p_unit, p_min, p_max, extra = param_id_to_meta[
                     param_ref
                 ]
                 lane_unit = pts_el.attrib.get("timeUnit") or inherited_unit or "beats"
@@ -3122,40 +3898,121 @@ def import_dawproject(
 
                 points: list[AutomationPoint] = []
                 interps: set[str] = set()
+                for bp in pts_el.findall("BoolPoint"):
+                    t_raw = max(0.0, _parse_float(bp.attrib.get("time"), 0.0))
+                    beat = _time_to_beats(t_raw, lane_unit, tl)
+                    bval = 1.0 if _parse_bool(bp.attrib.get("value"), False) else 0.0
+                    points.append(AutomationPoint(beat=beat, value=bval, curve="step"))
+                    interps.add("hold")
+                    max_beat = max(max_beat, beat)
+
                 for rp in pts_el.findall("RealPoint"):
                     t_raw = max(0.0, _parse_float(rp.attrib.get("time"), 0.0))
                     beat = _time_to_beats(t_raw, lane_unit, tl)
                     v_raw = _parse_float(rp.attrib.get("value"), 0.0)
-                    if ptype == "volume":
+                    if ptype in ("volume", "send"):
                         val = _volume_to_db(v_raw, val_unit)
-                    else:
+                    elif ptype == "pan":
                         val = _normalized_to_pan(v_raw, val_unit, p_min, p_max)
+                    elif ptype == "mute":
+                        val = 1.0 if v_raw >= 0.5 else 0.0
+                    elif ptype == "fx":
+                        _st_idx, pname = extra
+                        if (
+                            pname in ("attack_ms", "release_ms")
+                            and val_unit == "seconds"
+                        ):
+                            val = v_raw * 1000.0
+                        else:
+                            val = v_raw
+                    else:
+                        val = v_raw
                     interp_raw = (
                         (rp.attrib.get("interpolation") or "linear").strip().lower()
                     )
                     pt_curve: Literal["step", "linear"] = (
-                        "step" if interp_raw == "hold" else "linear"
+                        "step"
+                        if (interp_raw == "hold" or ptype == "mute")
+                        else "linear"
                     )
                     points.append(AutomationPoint(beat=beat, value=val, curve=pt_curve))
-                    interps.add(interp_raw)
+                    interps.add("hold" if pt_curve == "step" else interp_raw)
                     max_beat = max(max_beat, beat)
 
                 if not points:
                     return
+                points.sort(key=lambda p: p.beat)
                 curve: Literal["step", "linear"] = (
                     "step" if interps == {"hold"} else "linear"
                 )
                 lane = AutomationLane(points=points, curve=curve)
-                owner_obj: Track | Bus = (
-                    session.tracks[owner_name]
-                    if kind == "track"
-                    else session.buses[owner_name]
-                )
-                if ptype == "volume":
+                if ptype == "volume" and kind in ("track", "bus"):
+                    owner_obj: Track | Bus = (
+                        session.tracks[owner_name]
+                        if kind == "track"
+                        else session.buses[owner_name]
+                    )
                     owner_obj.volume_automation = lane
-                elif ptype == "pan":
+                    report.add_converted(f"automation:{owner_name}.volume_automation")
+                elif ptype == "volume" and kind == "master":
+                    session.modulations.append(
+                        ModulationRoute(
+                            target="master.gain_db",
+                            source=lane,
+                            depth=1.0,
+                            mode="replace",
+                        )
+                    )
+                    report.add_converted("automation:master.gain_db")
+                elif ptype == "pan" and kind in ("track", "bus"):
+                    owner_obj = (
+                        session.tracks[owner_name]
+                        if kind == "track"
+                        else session.buses[owner_name]
+                    )
                     owner_obj.pan_automation = lane
-                report.add_converted(f"automation:{owner_name}.{ptype}_automation")
+                    report.add_converted(f"automation:{owner_name}.pan_automation")
+                elif ptype == "mute" and kind in ("track", "bus"):
+                    owner_obj = (
+                        session.tracks[owner_name]
+                        if kind == "track"
+                        else session.buses[owner_name]
+                    )
+                    owner_obj.mute_automation = lane
+                    report.add_converted(f"automation:{owner_name}.mute_automation")
+                elif ptype == "send" and kind in ("track", "bus"):
+                    dest_bus = str(extra)
+                    prefix = (
+                        f"track:{owner_name}"
+                        if kind == "track"
+                        else f"bus:{owner_name}"
+                    )
+                    session.modulations.append(
+                        ModulationRoute(
+                            target=f"{prefix}.send:{dest_bus}",
+                            source=lane,
+                            depth=1.0,
+                            mode="replace",
+                        )
+                    )
+                    report.add_converted(f"automation:{prefix}.send:{dest_bus}")
+                elif ptype == "fx":
+                    st_idx, pname = extra
+                    if kind == "master":
+                        target_str = f"master.fx:{st_idx}.{pname}"
+                    elif kind == "bus":
+                        target_str = f"bus:{owner_name}.fx:{st_idx}.{pname}"
+                    else:
+                        target_str = f"track:{owner_name}.fx:{st_idx}.{pname}"
+                    session.modulations.append(
+                        ModulationRoute(
+                            target=target_str,
+                            source=lane,
+                            depth=1.0,
+                            mode="replace",
+                        )
+                    )
+                    report.add_converted(f"automation:{target_str}")
 
             def _walk_lanes(
                 el: ET.Element,
@@ -3246,7 +4103,7 @@ def import_dawproject(
                 )
             session.bars = max(1.0, session.bars)
         if session.bars > _MAX_SESSION_BARS:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Imported session length ({session.bars} bars) exceeds maximum "
                 f"allowed limit ({_MAX_SESSION_BARS} bars)."
             )
@@ -3254,7 +4111,7 @@ def import_dawproject(
             _MAX_SESSION_SAMPLES, round(_MAX_SESSION_SECONDS * SAMPLE_RATE)
         )
         if session.total_samples > effective_max_samples:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Imported session duration ({session.total_samples} samples / "
                 f"{session.total_samples / SAMPLE_RATE:.1f}s) exceeds maximum "
                 f"allowed limit ({effective_max_samples} samples / "
@@ -3309,6 +4166,146 @@ def import_dawproject(
                 if parsed_sidecar["bars"] is not None:
                     session.bars = float(parsed_sidecar["bars"])
                     report.add_converted(f"sidecar:bars:{session.bars:g}")
+                # Restore v2 sidecar extensions (vca_groups, take_lanes, send_options, fx_racks, drum_kit_multi_out)
+                for vca_entry in parsed_sidecar.get("vca_groups", []):
+                    if isinstance(vca_entry, dict) and vca_entry.get("name"):
+                        members = [
+                            m
+                            for m in vca_entry.get("members", [])
+                            if m in session.tracks or m in session.buses
+                        ]
+                        if members:
+                            session.add_vca_group(
+                                str(vca_entry["name"]),
+                                members,
+                                fader_db=float(vca_entry.get("fader_db", 0.0)),
+                                mute=bool(vca_entry.get("mute", False)),
+                                solo=bool(vca_entry.get("solo", False)),
+                            )
+                            report.add_converted(
+                                f"sidecar:vca_group:{vca_entry['name']}"
+                            )
+                from vibewhl.core.comping import CompRegion, TakeLane
+
+                for t_name, tl_data in parsed_sidecar.get("take_lanes", {}).items():
+                    if t_name in session.tracks and isinstance(tl_data, dict):
+                        regions = [
+                            CompRegion(
+                                start_beat=float(cr["start_beat"]),
+                                end_beat=float(cr["end_beat"]),
+                                take_index=int(cr["take_index"]),
+                                crossfade_ms=None
+                                if cr.get("crossfade_ms") is None
+                                else float(cr["crossfade_ms"]),
+                                gain_db=float(cr.get("gain_db", 0.0)),
+                                mute=bool(cr.get("mute", False)),
+                            )
+                            for cr in tl_data.get("comp_regions", [])
+                            if isinstance(cr, dict)
+                            and "start_beat" in cr
+                            and "end_beat" in cr
+                            and "take_index" in cr
+                        ]
+                        lane = TakeLane(
+                            name=str(tl_data.get("name", t_name)),
+                            comp_regions=regions,
+                            default_crossfade_ms=float(
+                                tl_data.get("default_crossfade_ms", 10.0)
+                            ),
+                            mute=bool(tl_data.get("mute", False)),
+                        )
+                        session.playlist.take_lanes[t_name] = lane
+                        report.add_converted(f"sidecar:take_lanes:{t_name}")
+                send_opts = parsed_sidecar.get("send_options", {})
+                if isinstance(send_opts, dict):
+                    for t_name, s_map in send_opts.get("tracks", {}).items():
+                        if t_name in session.tracks and isinstance(s_map, dict):
+                            t_sends = session.tracks[t_name].sends
+                            if isinstance(t_sends, dict):
+                                for s_tgt, opts in s_map.items():
+                                    sr_obj = t_sends.get(s_tgt)
+                                    if isinstance(
+                                        sr_obj, _SessionSendRoute
+                                    ) and isinstance(opts, dict):
+                                        tap_val = opts.get("tap")
+                                        if tap_val in (
+                                            "pre_fx",
+                                            "pre_fader",
+                                            "post_fader",
+                                        ):
+                                            sr_obj.tap = tap_val
+                                            sr_obj.pre_fader = tap_val in (
+                                                "pre_fx",
+                                                "pre_fader",
+                                            )
+                                        if "mute" in opts:
+                                            sr_obj.mute = bool(opts["mute"])
+                    for b_name, s_map in send_opts.get("buses", {}).items():
+                        if b_name in session.buses and isinstance(s_map, dict):
+                            b_sends = session.buses[b_name].sends
+                            if isinstance(b_sends, dict):
+                                for s_tgt, opts in s_map.items():
+                                    sr_obj = b_sends.get(s_tgt)
+                                    if isinstance(
+                                        sr_obj, _SessionSendRoute
+                                    ) and isinstance(opts, dict):
+                                        tap_val = opts.get("tap")
+                                        if tap_val in (
+                                            "pre_fx",
+                                            "pre_fader",
+                                            "post_fader",
+                                        ):
+                                            sr_obj.tap = tap_val
+                                            sr_obj.pre_fader = tap_val in (
+                                                "pre_fx",
+                                                "pre_fader",
+                                            )
+                                        if "mute" in opts:
+                                            sr_obj.mute = bool(opts["mute"])
+                fx_racks = parsed_sidecar.get("fx_racks", {})
+                if isinstance(fx_racks, dict) and fx_racks:
+                    from vibewhl.core.presets import Preset
+                    from vibewhl.fx.presets import build_fx_chain_from_preset
+
+                    for t_name, p_dict in fx_racks.get("tracks", {}).items():
+                        if t_name in session.tracks and isinstance(p_dict, dict):
+                            session.tracks[t_name].fx = build_fx_chain_from_preset(
+                                Preset.model_validate(p_dict)
+                            )
+                            report.add_converted(f"sidecar:fx_rack:track:{t_name}")
+                    for b_name, p_dict in fx_racks.get("buses", {}).items():
+                        if b_name in session.buses and isinstance(p_dict, dict):
+                            session.buses[b_name].fx = build_fx_chain_from_preset(
+                                Preset.model_validate(p_dict)
+                            )
+                            report.add_converted(f"sidecar:fx_rack:bus:{b_name}")
+                    if isinstance(fx_racks.get("master_fx"), dict):
+                        session.master_fx = build_fx_chain_from_preset(
+                            Preset.model_validate(fx_racks["master_fx"])
+                        )
+                        report.add_converted("sidecar:fx_rack:master_fx")
+                    if isinstance(fx_racks.get("post_master_fx"), dict):
+                        session.post_master_fx = build_fx_chain_from_preset(
+                            Preset.model_validate(fx_racks["post_master_fx"])
+                        )
+                        report.add_converted("sidecar:fx_rack:post_master_fx")
+                dk_mo = parsed_sidecar.get("drum_kit_multi_out", {})
+                if isinstance(dk_mo, dict):
+                    for t_name, pad_routes in dk_mo.items():
+                        if t_name in session.tracks and isinstance(pad_routes, dict):
+                            trk = session.tracks[t_name]
+                            inst = trk.instrument
+                            if inst is not None and isinstance(
+                                getattr(inst, "pads", None), dict
+                            ):
+                                for note_s, p_info in pad_routes.items():
+                                    pad = inst.pads.get(int(note_s))
+                                    if pad is not None and isinstance(p_info, dict):
+                                        pad.output_bus = (
+                                            str(p_info.get("output_bus", "")) or None
+                                        )
+                            trk._drum_kit_multi_out_sidecar = dict(pad_routes)  # type: ignore[attr-defined]
+                            report.add_converted(f"sidecar:drum_kit_multi_out:{t_name}")
                 report.add_converted(f"sidecar:{_VIBEWHL_SIDECAR_PATH}")
 
         # Attach fallback placeholder instrument to tracks with live PatternClip notes

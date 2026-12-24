@@ -53,6 +53,7 @@ from vibewhl.assets import (
     plan_assets,
     summarize_asset_plan,
 )
+from vibewhl.core.errors import ParameterValidationError, VibewhlError
 from vibewhl.instruments.genres import (
     GENRE_PALETTES,
     ensure_genre_banks,
@@ -161,6 +162,7 @@ class _CLIState:
 
 
 _CAUGHT_CLI_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    VibewhlError,
     FileNotFoundError,
     zipfile.BadZipFile,
     ValueError,
@@ -319,6 +321,18 @@ def _map_script_error_to_cli_error(exc: CLIScriptError) -> tuple[CLIError, CLIEx
             CLIExitCode.RUNTIME_ERROR,
         )
 
+    if isinstance(orig, VibewhlError):
+        base_err, exit_code = _map_exception_to_cli_error(orig)
+        return (
+            replace(
+                base_err,
+                exception_type=exc_type,
+                file=err_file,
+                line=err_line,
+            ),
+            exit_code,
+        )
+
     if isinstance(orig, TypeError):
         detail = _single_line(str(orig) or "type error")
         return (
@@ -353,7 +367,8 @@ def _map_script_error_to_cli_error(exc: CLIScriptError) -> tuple[CLIError, CLIEx
         )
 
     if isinstance(
-        orig, (FileNotFoundError, ValueError, KeyError, OSError, RuntimeError)
+        orig,
+        (VibewhlError, FileNotFoundError, ValueError, KeyError, OSError, RuntimeError),
     ):
         base_err, exit_code = _map_exception_to_cli_error(orig)
         return (
@@ -388,6 +403,52 @@ def _map_exception_to_cli_error(exc: Exception) -> tuple[CLIError, CLIExitCode]:
     """Translate a caught domain or I/O exception into a CLIError and semantic exit code."""
     if isinstance(exc, CLIScriptError):
         return _map_script_error_to_cli_error(exc)
+
+    from vibewhl.core.errors import (
+        AssetNotFoundError,
+        MissingDependencyError,
+        SessionValidationError,
+    )
+
+    if isinstance(exc, VibewhlError):
+        msg = _single_line(exc.message or str(exc)) or exc.__class__.__name__
+        err_code = (exc.code or "INVALID_ARGUMENT").upper()
+        issues_payload: list[dict[str, Any]] | None = None
+        if isinstance(exc, SessionValidationError):
+            issues_payload = exc.to_dict().get("issues") or None
+        if isinstance(exc, AssetNotFoundError):
+            category: Literal[
+                "invalid_argument",
+                "file_not_found",
+                "file_exists",
+                "corrupt_audio",
+                "io_error",
+                "runtime_error",
+            ] = "file_not_found"
+            exit_code = CLIExitCode.FILE_NOT_FOUND
+        elif isinstance(exc, MissingDependencyError) or (
+            isinstance(exc, RuntimeError) and not isinstance(exc, ValueError)
+        ):
+            category = "runtime_error"
+            exit_code = CLIExitCode.RUNTIME_ERROR
+        else:
+            category = "invalid_argument"
+            exit_code = CLIExitCode.INVALID_ARGUMENT
+        valid_vals = getattr(exc, "valid_values", None) or _extract_available_values(
+            msg
+        )
+        return (
+            CLIError(
+                error_code=err_code,
+                category=category,
+                message=msg,
+                hint=exc.hint or "Check command arguments and retry.",
+                valid_values=valid_vals,
+                file=exc.location if exc.location else None,
+                issues=issues_payload,
+            ),
+            exit_code,
+        )
 
     if isinstance(exc, FileNotFoundError):
         raw = str(exc) or getattr(exc, "filename", "") or "File not found."
@@ -424,45 +485,6 @@ def _map_exception_to_cli_error(exc: Exception) -> tuple[CLIError, CLIExitCode]:
                 valid_values=exc.valid_values,
             ),
             CLIExitCode.INVALID_ARGUMENT,
-        )
-
-    from vibewhl.core.errors import (
-        MissingDependencyError,
-        SessionValidationError,
-        VibewhlError,
-    )
-
-    if isinstance(exc, VibewhlError):
-        msg = _single_line(exc.message or str(exc)) or exc.__class__.__name__
-        err_code = (exc.code or "INVALID_ARGUMENT").upper()
-        issues_payload: list[dict[str, Any]] | None = None
-        if isinstance(exc, SessionValidationError):
-            issues_payload = exc.to_dict().get("issues") or None
-        if isinstance(exc, MissingDependencyError) or (
-            isinstance(exc, RuntimeError) and not isinstance(exc, ValueError)
-        ):
-            category: Literal[
-                "invalid_argument",
-                "file_not_found",
-                "file_exists",
-                "corrupt_audio",
-                "io_error",
-                "runtime_error",
-            ] = "runtime_error"
-            exit_code = CLIExitCode.RUNTIME_ERROR
-        else:
-            category = "invalid_argument"
-            exit_code = CLIExitCode.INVALID_ARGUMENT
-        return (
-            CLIError(
-                error_code=err_code,
-                category=category,
-                message=msg,
-                hint=exc.hint or "Check command arguments and retry.",
-                valid_values=_extract_available_values(msg),
-                issues=issues_payload,
-            ),
-            exit_code,
         )
 
     if isinstance(exc, ValueError):
@@ -702,9 +724,20 @@ class VibewhlGroup(TyperGroup):
             typer.echo(cli_error.to_json())
             raise typer.Exit(code=int(exit_code)) from None
         except Exception as exc:
-            if not _is_cli_handled_exception(exc):
-                raise
             state = ctx.obj if isinstance(ctx.obj, _CLIState) else _CLIState()
+            if not _is_cli_handled_exception(exc):
+                if (state.json_out or self._json_requested) and not (
+                    state.debug or _env_debug_enabled()
+                ):
+                    fallback_error = CLIError(
+                        error_code="INTERNAL_ERROR",
+                        category="runtime_error",
+                        message=f"{type(exc).__name__}: {exc}",
+                        hint="Re-run with --debug or VIBEWHL_DEBUG=1 for a full traceback.",
+                    )
+                    typer.echo(fallback_error.to_json())
+                    raise typer.Exit(code=int(CLIExitCode.RUNTIME_ERROR)) from None
+                raise
             if state.debug or _env_debug_enabled():
                 if isinstance(exc, CLIScriptError):
                     raise exc.original
@@ -1276,9 +1309,25 @@ def init(
     template: Annotated[
         str,
         typer.Option(
-            "-t", "--template", help="Starter template: house, ambient, or sfx."
+            "-t",
+            "--template",
+            help="Starter or genre template (use --list-templates to see all).",
         ),
     ] = "house",
+    from_source: Annotated[
+        Path | None,
+        typer.Option(
+            "--from",
+            help="Import source (.mid/.midi, .dawproject, or audio stem directory) to scaffold from.",
+        ),
+    ] = None,
+    list_templates_flag: Annotated[
+        bool,
+        typer.Option(
+            "--list-templates",
+            help="List all available offline starter and genre templates.",
+        ),
+    ] = False,
     force: Annotated[
         bool, typer.Option("-f", "--force", help="Overwrite existing files if present.")
     ] = False,
@@ -1286,10 +1335,44 @@ def init(
         bool, typer.Option("--json", help="Print structured JSON output.")
     ] = False,
 ) -> None:
-    """Scaffold an offline starter Session script."""
-    from vibewhl.cli_templates import scaffold_session
+    """Scaffold an offline starter Session script or import from MIDI/DAWproject/stems."""
+    from vibewhl.cli_templates import (
+        list_templates,
+        scaffold_from_source,
+        scaffold_session,
+    )
 
     use_json = _enable_json_if_requested(ctx, json_out)
+    if list_templates_flag:
+        entries = list_templates()
+        if use_json:
+            _emit_json({"templates": entries})
+            return
+        typer.echo("Available templates:")
+        for entry in entries:
+            typer.echo(
+                f"  {entry['name']:<15} [{entry['category']}] "
+                f"{entry['bpm']:g} BPM - {entry['description']}"
+            )
+        return
+
+    if from_source is not None:
+        info = scaffold_from_source(
+            from_source, directory, force=force, filename="song.py"
+        )
+        if use_json:
+            _emit_json(info)
+            return
+        typer.echo(
+            f"Scaffolded Session from {info['source_kind']} ({from_source}): {info['script_path']}"
+        )
+        for asset in info["assets"]:
+            typer.echo(f"  Asset: {asset}")
+        for warn in info["warnings"]:
+            typer.echo(f"  Warning: {warn}")
+        typer.echo(f"Next step: vibewhl render {info['script_path']}")
+        return
+
     script_path = scaffold_session(
         directory, template=template, force=force, filename="song.py"
     )
@@ -1380,6 +1463,28 @@ class _CLIRenderProgressReporter:
         self._stream.flush()
 
 
+def _script_asset_resolver_ctx(
+    script_resolved: Path,
+) -> contextlib.AbstractContextManager[Any]:
+    """Return an asset resolver context for *script_resolved* if none is active."""
+    from vibewhl.core._asset_resolver import (
+        MANIFEST_FILENAME,
+        asset_resolver_context,
+        get_active_asset_resolver,
+    )
+
+    if get_active_asset_resolver() is not None:
+        return contextlib.nullcontext()
+    adjacent_manifest = script_resolved.parent / MANIFEST_FILENAME
+    manifest_arg: Path | None = (
+        adjacent_manifest if adjacent_manifest.is_file() else None
+    )
+    return asset_resolver_context(
+        manifest_path=manifest_arg,
+        base_dir=script_resolved.parent,
+    )
+
+
 def _run_user_script(
     script: Path,
     *,
@@ -1402,7 +1507,7 @@ def _run_user_script(
     )
     ns: dict[str, Any] = {}
     try:
-        with stdout_ctx:
+        with _script_asset_resolver_ctx(script_resolved), stdout_ctx:
             try:
                 ns = runpy.run_path(str(script_resolved), run_name=run_name)
             except _DryRunComplete:
@@ -1436,9 +1541,11 @@ def _run_user_script(
 @app.command()
 def render(
     ctx: typer.Context,
-    script: Annotated[
-        Path,
-        typer.Argument(help="Path to a Python Session script to execute and render."),
+    scripts: Annotated[
+        list[Path],
+        typer.Argument(
+            help="Path(s) to one or more Python Session scripts to execute and render."
+        ),
     ],
     out: Annotated[
         Path | None,
@@ -1468,6 +1575,27 @@ def render(
     section: Annotated[
         str | None,
         typer.Option("--section", help="Named section to render."),
+    ] = None,
+    sections: Annotated[
+        str | None,
+        typer.Option(
+            "--sections",
+            help="Comma-separated section names to batch-render into sections/<name>/.",
+        ),
+    ] = None,
+    all_sections: Annotated[
+        bool,
+        typer.Option(
+            "--all-sections",
+            help="Batch-render all defined playlist sections into sections/<name>/.",
+        ),
+    ] = False,
+    tail_mode: Annotated[
+        str | None,
+        typer.Option(
+            "--tail-mode",
+            help="Tail handling mode: cut, leave, or wrap.",
+        ),
     ] = None,
     tracks: Annotated[
         str | None,
@@ -1534,6 +1662,62 @@ def render(
     state = _get_cli_state(ctx)
     debug_active = state.debug or _env_debug_enabled()
 
+    if len(scripts) > 1:
+        from vibewhl.assembly.render_queue import RenderJob, RenderQueue
+        from vibewhl.core.errors import AssetNotFoundError
+
+        jobs: list[RenderJob] = []
+        for idx, sc in enumerate(scripts):
+            if not sc.exists() or not sc.is_file():
+                raise AssetNotFoundError(
+                    f"Script not found: {sc}",
+                    path=str(sc),
+                )
+            job_out: Path | None = None
+            if out is not None:
+                job_out = out / f"{idx:02d}_{sc.stem}"
+            jobs.append(
+                RenderJob(
+                    script=sc,
+                    out=job_out,
+                    format=fmt or "wav",
+                    delivery_preset=delivery_preset,
+                    master_look=master_look,
+                    target_lufs=target_lufs,
+                    ceiling_dbtp=ceiling_dbtp,
+                    bypass_mastering=bypass_mastering,
+                    bus_stems=bus_stems,
+                    report=report,
+                    stem_diagnostics=stem_diagnostics,
+                    tail_mode=tail_mode,  # type: ignore[arg-type]
+                    sections=(
+                        True
+                        if all_sections
+                        else (
+                            tuple(s.strip() for s in sections.split(",") if s.strip())
+                            if sections is not None
+                            else None
+                        )
+                    ),
+                    dry_run=dry_run,
+                )
+            )
+        summary = RenderQueue(jobs).run(max_workers=1, dry_run=dry_run)
+        if use_json:
+            _emit_json(summary.to_dict())
+        else:
+            typer.echo(
+                f"Batch render complete: {summary.succeeded}/{summary.total} succeeded, {summary.failed} failed."
+            )
+            for res_item in summary.results:
+                typer.echo(
+                    f"  [{res_item.status}] {res_item.name}: {', '.join(res_item.outputs) or res_item.error or 'ok'}"
+                )
+        if not summary.ok:
+            raise typer.Exit(code=int(CLIExitCode.RUNTIME_ERROR))
+        return
+
+    script = scripts[0]
     if not script.exists() or not script.is_file():
         raise FileNotFoundError(f"Script not found: {script}")
 
@@ -1542,6 +1726,27 @@ def render(
             "Cannot combine --section and --bars.",
             hint="Pass either --section or --bars, not both.",
         )
+    if sections is not None and all_sections:
+        raise CLIInvalidArgumentError(
+            "Cannot combine --sections and --all-sections.",
+            hint="Pass either --sections or --all-sections, not both.",
+        )
+    if tail_mode is not None and tail_mode not in ("cut", "leave", "wrap"):
+        raise CLIInvalidArgumentError(
+            f"Unsupported --tail-mode '{tail_mode}'.",
+            hint="Choose one of cut, leave, or wrap.",
+            valid_values=["cut", "leave", "wrap"],
+        )
+    parsed_sections: bool | list[str] | None = None
+    if all_sections:
+        parsed_sections = True
+    elif sections is not None:
+        parsed_sections = [s.strip() for s in sections.split(",") if s.strip()]
+        if not parsed_sections:
+            raise CLIInvalidArgumentError(
+                "--sections must contain at least one section name.",
+                hint="Pass comma-separated section names, e.g. --sections intro,chorus.",
+            )
 
     valid_formats = [f.value for f in ExportFormat]
     out_suffix = out.suffix.lower() if out is not None else ""
@@ -1609,12 +1814,17 @@ def render(
             merged["write_report"] = report
         if stem_diagnostics is not None:
             merged["write_stem_diagnostics"] = stem_diagnostics
+        if tail_mode is not None:
+            merged["tail_mode"] = tail_mode
+        if parsed_sections is not None:
+            merged["sections"] = parsed_sections
         if progress_cb is not None and "on_progress" not in merged:
             merged["on_progress"] = progress_cb
         return merged
 
     captured_bundles: list[RenderBundle] = []
     captured_reports: list[ValidationReport] = []
+    captured_dry_paths: list[str] = []
     original_render = Session.render
 
     def _validate_requested_tracks(session_obj: Session) -> None:
@@ -1637,13 +1847,25 @@ def render(
             bundle.mix_m4a_path = exported_path
         return exported_path
 
+    def _preflight_render_options(session_obj: Session) -> None:
+        _validate_requested_tracks(session_obj)
+        if section is not None or parsed_bars is not None:
+            session_obj._resolve_preview_range(
+                section=section,
+                bars=parsed_bars,
+                beats=None,
+                tl=session_obj.timeline,
+            )
+
     def _render_partial(
         session_obj: Session,
         target_dir: str | Path,
         render_kwargs: dict[str, Any],
     ) -> RenderBundle:
-        _validate_requested_tracks(session_obj)
+        _preflight_render_options(session_obj)
         merged = _apply_cli_overrides(render_kwargs)
+        if norm_fmt == ExportFormat.M4A:
+            session_obj.validate(export_m4a=True).raise_for_errors()
         preview_kwargs: dict[str, Any] = {
             "section": section,
             "bars": parsed_bars,
@@ -1666,8 +1888,23 @@ def render(
         if out is not None and out_is_file:
             target_file = out
         else:
+            from vibewhl.core._wildcards import sanitize_token_value
+
             base_dir = Path(out) if out is not None else Path(target_dir)
-            target_file = base_dir / f"mix.{norm_fmt.value}"
+            suffix_parts: list[str] = []
+            if section is not None:
+                suffix_parts.append(sanitize_token_value(section, default="section"))
+            if parsed_bars is not None:
+                b0 = f"{parsed_bars[0]:g}"
+                b1 = f"{parsed_bars[1]:g}"
+                suffix_parts.append(f"bars_{b0}-{b1}")
+            if parsed_tracks is not None:
+                t_slug = "_".join(
+                    sanitize_token_value(t, default="track") for t in parsed_tracks
+                )
+                suffix_parts.append(t_slug)
+            stem_label = f"mix_{'_'.join(suffix_parts)}" if suffix_parts else "mix"
+            target_file = base_dir / f"{stem_label}.{norm_fmt.value}"
         exported = export_buffer(preview_res.audio, target_file, format=norm_fmt)
         exported_path = Path(exported)
         bundle = RenderBundle(
@@ -1710,13 +1947,43 @@ def render(
         render_kwargs: dict[str, Any],
     ) -> RenderBundle | ValidationReport:
         if dry_run or render_kwargs.get("dry_run"):
-            _validate_requested_tracks(session_obj)
+            _preflight_render_options(session_obj)
             dry_kwargs = _apply_cli_overrides(render_kwargs)
+            if norm_fmt == ExportFormat.M4A:
+                dry_kwargs["export_m4a"] = True
             dry_kwargs["dry_run"] = True
             dry_kwargs.pop("on_progress", None)
             report_obj = original_render(session_obj, target_dir, **dry_kwargs)
             assert isinstance(report_obj, ValidationReport)
             captured_reports.append(report_obj)
+            # Compute resolved output paths for --dry-run preview (#41)
+            dest_root = Path(out) if out is not None else Path(target_dir)
+            if out is not None and out_is_file:
+                captured_dry_paths.append(str(out))
+            else:
+                captured_dry_paths.append(str(dest_root / f"mix.{norm_fmt.value}"))
+                for tname in session_obj.tracks:
+                    captured_dry_paths.append(str(dest_root / "stems" / f"{tname}.wav"))
+                if dry_kwargs.get("save_bus_stems"):
+                    for bname in session_obj.buses:
+                        captured_dry_paths.append(
+                            str(dest_root / "bus_stems" / f"{bname}.wav")
+                        )
+                if dry_kwargs.get("write_report"):
+                    captured_dry_paths.append(str(dest_root / "report.json"))
+                sec_opt = dry_kwargs.get("sections")
+                if sec_opt:
+                    sec_names = (
+                        [s.name for s in session_obj.playlist.sections.sections]
+                        if sec_opt is True
+                        else ([sec_opt] if isinstance(sec_opt, str) else list(sec_opt))
+                    )
+                    for sname in sec_names:
+                        captured_dry_paths.append(
+                            str(
+                                dest_root / "sections" / sname / f"mix.{norm_fmt.value}"
+                            )
+                        )
             return report_obj
 
         if is_partial:
@@ -1765,49 +2032,37 @@ def render(
     captured_stdout = ""
     standalone_buf: AudioBuffer | None = None
     try:
-        ns, captured_stdout = _run_user_script(
-            script_resolved,
-            run_name="__main__",
-            capture_stdout=use_json,
-            debug=debug_active,
-        )
+        with _script_asset_resolver_ctx(script_resolved):
+            ns, captured_stdout = _run_user_script(
+                script_resolved,
+                run_name="__main__",
+                capture_stdout=use_json,
+                debug=debug_active,
+            )
 
-        if not captured_bundles and not captured_reports and isinstance(ns, dict):
-            try:
-                if use_json:
-                    _factory_buf = io.StringIO()
-                    with contextlib.redirect_stdout(_factory_buf):
-                        session_obj = _discover_session_from_namespace(ns)
-                    captured_stdout += _factory_buf.getvalue()
+            if not captured_bundles and not captured_reports and isinstance(ns, dict):
+                session_obj, extra_stdout = _discover_session_safely(
+                    ns,
+                    script_resolved,
+                    capture_stdout=use_json,
+                    debug=debug_active,
+                )
+                captured_stdout += extra_stdout
+
+                if session_obj is not None:
+                    fallback_dir = (
+                        out if out is not None else (script_resolved.parent / "outputs")
+                    )
+                    _render_session(session_obj, fallback_dir, {})
                 else:
-                    session_obj = _discover_session_from_namespace(ns)
-            except CLIInvalidArgumentError:
-                raise
-            except Exception as exc:
-                if debug_active:
-                    raise
-                err_file, err_line = _extract_script_location(exc, script_resolved)
-                raise CLIScriptError(
-                    exc,
-                    script_path=script_resolved,
-                    file=err_file,
-                    line=err_line,
-                ) from exc
-
-            if session_obj is not None:
-                fallback_dir = (
-                    out if out is not None else (script_resolved.parent / "outputs")
-                )
-                _render_session(session_obj, fallback_dir, {})
-            else:
-                buf_obj = next(
-                    (v for v in ns.values() if isinstance(v, AudioBuffer)), None
-                )
-                if buf_obj is not None:
-                    if dry_run:
-                        captured_reports.append(ValidationReport())
-                    else:
-                        standalone_buf = buf_obj
+                    buf_obj = next(
+                        (v for v in ns.values() if isinstance(v, AudioBuffer)), None
+                    )
+                    if buf_obj is not None:
+                        if dry_run:
+                            captured_reports.append(ValidationReport())
+                        else:
+                            standalone_buf = buf_obj
     finally:
         Session.render = original_render  # type: ignore[method-assign]
 
@@ -1853,21 +2108,48 @@ def render(
                     "or call `session.render(...)` in the script."
                 ),
             )
+        dry_exit_code = CLIExitCode.OK
+        dry_error_fields: dict[str, Any] = {}
+        if not dry_report.ok:
+            errs = dry_report.errors
+            if errs and all(e.code == "missing_ffmpeg" for e in errs):
+                dry_exit_code = CLIExitCode.RUNTIME_ERROR
+                err_code = "MISSING_DEPENDENCY"
+                err_cat = "dependency"
+            else:
+                dry_exit_code = CLIExitCode.INVALID_ARGUMENT
+                err_code = "VALIDATION_ERROR"
+                err_cat = "validation"
+            first_err = errs[0] if errs else None
+            dry_error_fields = {
+                "error_code": err_code,
+                "category": err_cat,
+                "message": (
+                    first_err.message if first_err is not None else dry_report.summary()
+                ),
+                "hint": first_err.hint if first_err is not None else None,
+            }
         if use_json:
             if captured_stdout:
                 sys.stderr.write(captured_stdout)
             dry_payload: dict[str, Any] = {
                 "script": str(script),
                 "dry_run": True,
+                "resolved_paths": captured_dry_paths,
                 **dry_report.to_dict(),
+                **dry_error_fields,
             }
             if captured_stdout:
                 dry_payload["script_stdout"] = captured_stdout
             _emit_json(dry_payload)
         else:
             typer.echo(dry_report.summary())
+            if captured_dry_paths:
+                typer.echo("Resolved output paths:")
+                for rp in captured_dry_paths:
+                    typer.echo(f"  {rp}")
         if not dry_report.ok:
-            raise typer.Exit(code=int(CLIExitCode.RUNTIME_ERROR))
+            raise typer.Exit(code=int(dry_exit_code))
         return
 
     if use_json:
@@ -2380,8 +2662,10 @@ _SOUND_FAMILY_CATEGORIES: tuple[str, ...] = (
     "subtractive",
     "fm",
     "organ",
-    "kits",
     "wavetables",
+    "physical",
+    "spectral",
+    "kits",
     "sfx",
     "foley",
 )
@@ -2665,25 +2949,16 @@ def sounds(
         bool, typer.Option("--json", help="Print JSON output instead of text.")
     ] = False,
 ) -> None:
-    """Browse bundled samples/DrumSynth patches, vibewhl kits, synths, and wavetables."""
-    from vibewhl.instruments.drum_kit import DRUM_PRESETS
-    from vibewhl.instruments.faust_sfx import SFX_PRESETS
-    from vibewhl.instruments.faust_synths import SYNTH_PRESETS
-    from vibewhl.instruments.foley import FOLEY_PRESETS
-    from vibewhl.instruments.parameterized_synths import (
-        FM_PRESETS,
-        ORGAN_PRESETS,
-        SUBTRACTIVE_PRESETS,
-    )
+    """Browse bundled samples/DrumSynth patches, vibewhl kits, synths, physical/spectral models, and wavetables."""
+    from vibewhl.cli_preview import SOUND_FAMILIES, SOUND_FAMILY_CATEGORIES
     from vibewhl.instruments.sample_library import (
         list_sample_categories,
         list_samples,
-        list_wavetables,
     )
 
     use_json = _enable_json_if_requested(ctx, json_out)
     cats = list_sample_categories()
-    valid_categories = [*_SOUND_FAMILY_CATEGORIES, *cats.keys()]
+    valid_categories = [*SOUND_FAMILY_CATEGORIES, *cats.keys()]
     cat_norm: str | None = None
     if category is not None:
         cat_norm = category.strip().lower()
@@ -2702,84 +2977,20 @@ def sounds(
 
     if q is None and cat_norm is None and offset == 0 and not use_json:
         total_bundled = sum(cats.values())
-        typer.echo(f"Synths ({len(SYNTH_PRESETS)}): {', '.join(sorted(SYNTH_PRESETS))}")
-        typer.echo(
-            f"Subtractive Synths ({len(SUBTRACTIVE_PRESETS)}): {', '.join(sorted(SUBTRACTIVE_PRESETS))}"
-        )
-        typer.echo(f"FM Synths ({len(FM_PRESETS)}): {', '.join(sorted(FM_PRESETS))}")
-        typer.echo(
-            f"Drawbar Organs ({len(ORGAN_PRESETS)}): {', '.join(sorted(ORGAN_PRESETS))}"
-        )
-        typer.echo(
-            f"vibewhl Procedural Kits ({len(DRUM_PRESETS)}): {', '.join(sorted(DRUM_PRESETS))}"
-        )
-        typer.echo(
-            f"Bundled Wavetables ({len(list_wavetables())}): {', '.join(list_wavetables())}"
-        )
-        typer.echo(f"Faust SFX ({len(SFX_PRESETS)}): {', '.join(sorted(SFX_PRESETS))}")
-        typer.echo(
-            f"Procedural Foley ({len(FOLEY_PRESETS)}): {', '.join(sorted(FOLEY_PRESETS))}"
-        )
+        for fam in SOUND_FAMILIES:
+            names = fam.list_presets()
+            typer.echo(f"{fam.label} ({len(names)}): {', '.join(names)}")
         typer.echo(f"Bundled Sounds ({total_bundled}):")
         for cat, cnt in cats.items():
             typer.echo(f"  - {cat:16s} {cnt:4d}")
         return
 
-    include_synths = cat_norm in (None, "synths")
-    include_subtractive = cat_norm in (None, "subtractive")
-    include_fm = cat_norm in (None, "fm")
-    include_organ = cat_norm in (None, "organ")
-    include_kits = cat_norm in (None, "kits")
-    include_wavetables = cat_norm in (None, "wavetables")
-    include_sfx = cat_norm in (None, "sfx")
-    include_foley = cat_norm in (None, "foley")
-    include_samples = cat_norm is None or cat_norm in cats
+    family_results: dict[str, list[str]] = {}
+    for fam in SOUND_FAMILIES:
+        include_fam = cat_norm in (None, fam.category)
+        family_results[fam.category] = fam.match(q) if include_fam else []
 
-    synths = (
-        sorted(name for name in SYNTH_PRESETS if q is None or q in name.lower())
-        if include_synths
-        else []
-    )
-    subtractive = (
-        sorted(name for name in SUBTRACTIVE_PRESETS if q is None or q in name.lower())
-        if include_subtractive
-        else []
-    )
-    fm = (
-        sorted(name for name in FM_PRESETS if q is None or q in name.lower())
-        if include_fm
-        else []
-    )
-    organ = (
-        sorted(name for name in ORGAN_PRESETS if q is None or q in name.lower())
-        if include_organ
-        else []
-    )
-    kits = (
-        sorted(
-            name
-            for name, meta in DRUM_PRESETS.items()
-            if q is None
-            or q in f"{name} {meta.name} {meta.category} {' '.join(meta.tags)}".lower()
-        )
-        if include_kits
-        else []
-    )
-    wavetables = (
-        sorted(wt for wt in list_wavetables() if q is None or q in wt.lower())
-        if include_wavetables
-        else []
-    )
-    sfx = (
-        sorted(name for name in SFX_PRESETS if q is None or q in name.lower())
-        if include_sfx
-        else []
-    )
-    foley = (
-        sorted(name for name in FOLEY_PRESETS if q is None or q in name.lower())
-        if include_foley
-        else []
-    )
+    include_samples = cat_norm is None or cat_norm in cats
     sample_category = cat_norm if cat_norm in cats else None
     matches = list_samples(category=sample_category, query=q) if include_samples else []
     total = len(matches)
@@ -2802,14 +3013,7 @@ def sounds(
             "limit": limit,
             "has_more": (offset + len(page)) < total,
             "items": sample_items,
-            "synths": synths,
-            "subtractive": subtractive,
-            "fm": fm,
-            "organ": organ,
-            "kits": kits,
-            "wavetables": wavetables,
-            "sfx": sfx,
-            "foley": foley,
+            **family_results,
         }
         if q is None and cat_norm is None:
             payload["categories"] = cats
@@ -2819,32 +3023,13 @@ def sounds(
         _emit_json(payload)
         return
 
-    if include_synths and offset == 0:
-        typer.echo(f"Synths ({len(synths)}): {', '.join(synths) if synths else 'none'}")
-    if include_subtractive and offset == 0:
-        typer.echo(
-            f"Subtractive Synths ({len(subtractive)}): {', '.join(subtractive) if subtractive else 'none'}"
-        )
-    if include_fm and offset == 0:
-        typer.echo(f"FM Synths ({len(fm)}): {', '.join(fm) if fm else 'none'}")
-    if include_organ and offset == 0:
-        typer.echo(
-            f"Drawbar Organs ({len(organ)}): {', '.join(organ) if organ else 'none'}"
-        )
-    if include_kits and offset == 0:
-        typer.echo(
-            f"vibewhl Procedural Kits ({len(kits)}): {', '.join(kits) if kits else 'none'}"
-        )
-    if include_wavetables and offset == 0:
-        typer.echo(
-            f"Bundled Wavetables ({len(wavetables)}): {', '.join(wavetables) if wavetables else 'none'}"
-        )
-    if include_sfx and offset == 0:
-        typer.echo(f"Faust SFX ({len(sfx)}): {', '.join(sfx) if sfx else 'none'}")
-    if include_foley and offset == 0:
-        typer.echo(
-            f"Procedural Foley ({len(foley)}): {', '.join(foley) if foley else 'none'}"
-        )
+    if offset == 0:
+        for fam in SOUND_FAMILIES:
+            if cat_norm in (None, fam.category):
+                items = family_results[fam.category]
+                typer.echo(
+                    f"{fam.label} ({len(items)}): {', '.join(items) if items else 'none'}"
+                )
     if include_samples:
         if offset == 0:
             typer.echo(f"Sample matches ({total} total, showing up to {limit}):")
@@ -3174,9 +3359,37 @@ def analyze(
         bool,
         typer.Option(
             "--pitch",
-            help="Enable opt-in pitch/tuner, musical key, and BPM analysis.",
+            help=(
+                "Enable lightweight pitch/tuner (f0/cents) and coarse key/BPM estimation "
+                "(no librosa); use --musical for full beat/onset/key analysis."
+            ),
         ),
     ] = False,
+    musical: Annotated[
+        bool,
+        typer.Option(
+            "--musical",
+            help=(
+                "Enable full musical analysis (tempo/BPM, beat grid, key/mode, and onsets "
+                "via lazily imported librosa)."
+            ),
+        ),
+    ] = False,
+    musical_events: Annotated[
+        str,
+        typer.Option(
+            "--musical-events",
+            help="Event array serialization for --musical JSON: full, summary, or none.",
+        ),
+    ] = "summary",
+    max_events: Annotated[
+        int,
+        typer.Option(
+            "--max-events",
+            min=0,
+            help="Maximum beats/onsets to emit when --musical-events=summary.",
+        ),
+    ] = 64,
 ) -> None:
     """Run deterministic AudioAnalyzer metering on a WAV file."""
     from vibewhl.core.analysis import (
@@ -3196,6 +3409,14 @@ def analyze(
             valid_values=["full", "downsampled", "none"],
         ) from exc
 
+    musical_events_norm = musical_events.strip().lower()
+    if musical_events_norm not in ("full", "summary", "none"):
+        raise CLIInvalidArgumentError(
+            f"Invalid --musical-events value '{musical_events}'.",
+            hint="Use --musical-events with one of: full, summary, none.",
+            valid_values=["full", "summary", "none"],
+        )
+
     active_modes = sum(x is not None for x in (compare, reference, genre))
     if active_modes > 1:
         raise CLIInvalidArgumentError(
@@ -3212,6 +3433,11 @@ def analyze(
         raise FileNotFoundError(f"Reference file not found: {reference}")
 
     report = analyze_audio(wav_path, include_pitch=pitch)
+    musical_report = None
+    if musical:
+        from vibewhl.core.musical_analysis import analyze_musical
+
+        musical_report = analyze_musical(wav_path)
 
     compact_json = _is_compact(ctx)
     if reference is not None or genre is not None:
@@ -3226,6 +3452,11 @@ def analyze(
                 "musical_key": report.musical_key,
                 "estimated_bpm": report.estimated_bpm,
             }
+        if musical_report is not None:
+            comp_dict["musical"] = musical_report.to_dict(
+                event_mode=musical_events_norm,  # type: ignore[arg-type]
+                max_events=max_events,
+            )
         comp_json = (
             json.dumps(comp_dict, separators=(",", ":"), allow_nan=False)
             if compact_json
@@ -3250,6 +3481,8 @@ def analyze(
                 ]
                 if pitch_line:
                     text = text + "\n" + pitch_line[0]
+            if musical_report is not None:
+                text = text + "\n" + musical_report.summary_text()
             typer.echo(text)
         return
 
@@ -3272,22 +3505,78 @@ def analyze(
             baseline_report = analyze_audio(compare)
             diff = compare_reports(baseline_report, report)
 
+        diff_dict = diff.to_dict()
+        if musical_report is not None:
+            diff_dict["musical"] = musical_report.to_dict(
+                event_mode=musical_events_norm,  # type: ignore[arg-type]
+                max_events=max_events,
+            )
         diff_json = (
-            json.dumps(diff.to_dict(), separators=(",", ":"), allow_nan=False)
+            json.dumps(diff_dict, separators=(",", ":"), allow_nan=False)
             if compact_json
-            else diff.to_json()
+            else json.dumps(diff_dict, indent=2, allow_nan=False)
         )
         if output is not None:
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(diff_json + "\n", encoding="utf-8")
-        typer.echo(diff_json if use_json else diff.summary_text())
+        text_out = diff.summary_text()
+        if musical_report is not None:
+            text_out = text_out + "\n" + musical_report.summary_text()
+        typer.echo(diff_json if use_json else text_out)
         return
 
-    report_json = report.to_json(curve_mode=curve_mode, compact=compact_json)  # type: ignore[arg-type]
+    if musical_report is not None:
+        report_dict = report.to_dict(curve_mode=curve_mode)  # type: ignore[arg-type]
+        report_dict["musical"] = musical_report.to_dict(
+            event_mode=musical_events_norm,  # type: ignore[arg-type]
+            max_events=max_events,
+        )
+        report_json = (
+            json.dumps(report_dict, separators=(",", ":"), allow_nan=False)
+            if compact_json
+            else json.dumps(report_dict, indent=2, allow_nan=False)
+        )
+        text_out = report.summary_text() + "\n" + musical_report.summary_text()
+    else:
+        report_json = report.to_json(curve_mode=curve_mode, compact=compact_json)  # type: ignore[arg-type]
+        text_out = report.summary_text()
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(report_json + "\n", encoding="utf-8")
-    typer.echo(report_json if use_json else report.summary_text())
+    typer.echo(report_json if use_json else text_out)
+
+
+def _discover_session_safely(
+    ns: dict[str, Any],
+    script_resolved: Path,
+    *,
+    capture_stdout: bool = False,
+    debug: bool = False,
+) -> tuple[Any, str]:
+    """Discover a Session from a script namespace, wrapping factory errors in CLIScriptError."""
+    captured = ""
+    try:
+        with _script_asset_resolver_ctx(script_resolved):
+            if capture_stdout:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    session = _discover_session_from_namespace(ns)
+                captured = buf.getvalue()
+            else:
+                session = _discover_session_from_namespace(ns)
+    except CLIInvalidArgumentError:
+        raise
+    except Exception as exc:
+        if debug:
+            raise
+        err_file, err_line = _extract_script_location(exc, script_resolved)
+        raise CLIScriptError(
+            exc,
+            script_path=script_resolved,
+            file=err_file,
+            line=err_line,
+        ) from exc
+    return session, captured
 
 
 def _load_session_from_script_with_stdout(
@@ -3295,24 +3584,45 @@ def _load_session_from_script_with_stdout(
     *,
     capture_stdout: bool = False,
     debug: bool = False,
+    trace_assets: bool = False,
+    audit_assets: bool = False,
+    asset_records_out: list[Any] | None = None,
 ) -> tuple[Any, str]:
     """Load a vibewhl.Session from a Python script and return ``(session, captured_stdout)``."""
-    ns, captured_stdout = _run_user_script(
-        script_path,
-        run_name="_vibewhl_user_session",
-        capture_stdout=capture_stdout,
-        debug=debug,
+    from vibewhl.core._asset_resolver import (
+        MANIFEST_FILENAME,
+        asset_resolver_context,
     )
-    if capture_stdout:
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            session = _discover_session_from_namespace(ns)
-        captured_stdout += buf.getvalue()
-    else:
-        session = _discover_session_from_namespace(ns)
+
+    script_resolved = script_path.resolve()
+    adjacent_manifest = script_resolved.parent / MANIFEST_FILENAME
+    manifest_arg: Path | None = (
+        adjacent_manifest if adjacent_manifest.is_file() else None
+    )
+    with asset_resolver_context(
+        manifest_path=manifest_arg,
+        base_dir=script_resolved.parent,
+        trace=trace_assets,
+        audit=audit_assets,
+    ) as resolver_state:
+        ns, captured_stdout = _run_user_script(
+            script_resolved,
+            run_name="_vibewhl_user_session",
+            capture_stdout=capture_stdout,
+            debug=debug,
+        )
+        session, extra_stdout = _discover_session_safely(
+            ns,
+            script_resolved,
+            capture_stdout=capture_stdout,
+            debug=debug,
+        )
+        if asset_records_out is not None:
+            asset_records_out.extend(resolver_state.records)
+    captured_stdout += extra_stdout
     if session is not None:
         return session, captured_stdout
-    raise ValueError(
+    raise ParameterValidationError(
         f"Script '{script_path}' must define a `session` Session instance or a "
         "`build_session()` / `create_session()` function returning a Session."
     )
@@ -3390,6 +3700,51 @@ def export_dawproject_cmd(
     typer.echo(report.summary())
 
 
+@app.command("render-queue")
+def render_queue_cmd(
+    ctx: typer.Context,
+    manifest: Annotated[
+        Path,
+        typer.Argument(help="Path to a YAML or JSON render queue manifest file."),
+    ],
+    workers: Annotated[
+        int,
+        typer.Option("--workers", "-w", help="Number of isolated worker processes."),
+    ] = 1,
+    fail_fast: Annotated[
+        bool,
+        typer.Option("--fail-fast", help="Stop on first failed job."),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Validate all queued jobs without rendering."),
+    ] = False,
+    json_out: Annotated[
+        bool,
+        typer.Option("--json", help="Print structured JSON summary."),
+    ] = False,
+) -> None:
+    """Execute a declarative YAML/JSON batch render queue with isolated workers."""
+    from vibewhl.assembly.render_queue import RenderQueue
+
+    use_json = _enable_json_if_requested(ctx, json_out)
+    queue = RenderQueue.from_manifest(manifest)
+    summary = queue.run(max_workers=workers, fail_fast=fail_fast, dry_run=dry_run)
+    if use_json:
+        _emit_json(summary.to_dict())
+    else:
+        typer.echo(
+            f"Render queue complete: {summary.succeeded}/{summary.total} succeeded, {summary.failed} failed."
+        )
+        for item in summary.results:
+            detail = ", ".join(item.outputs) if item.outputs else (item.error or "ok")
+            typer.echo(
+                f"  [{item.status}] {item.name} ({item.duration_sec:.2f}s): {detail}"
+            )
+    if not summary.ok:
+        raise typer.Exit(code=int(CLIExitCode.RUNTIME_ERROR))
+
+
 @app.command("import-dawproject")
 def import_dawproject_cmd(
     ctx: typer.Context,
@@ -3405,6 +3760,19 @@ def import_dawproject_cmd(
             help="Optional path to write the imported Session inspection JSON.",
         ),
     ] = None,
+    scaffold: Annotated[
+        Path | None,
+        typer.Option(
+            "--scaffold",
+            help="Optional directory to scaffold a runnable offline song.py project referencing the archive.",
+        ),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "-f", "--force", help="Overwrite existing scaffold files if present."
+        ),
+    ] = False,
     json_out: Annotated[
         bool,
         typer.Option("--json", help="Print structured JSON output."),
@@ -3417,7 +3785,20 @@ def import_dawproject_cmd(
     if not archive.exists():
         raise FileNotFoundError(f"Archive not found: {archive}")
 
-    session, report = import_dawproject(archive)
+    try:
+        session, report = import_dawproject(archive)
+    except ValueError as exc:
+        raise ValueError(str(exc)) from exc
+
+    scaffold_info: dict[str, Any] | None = None
+    if scaffold is not None:
+        from vibewhl.cli_templates import scaffold_from_source
+
+        scaffold_info = scaffold_from_source(
+            archive, scaffold, force=force, filename="song.py"
+        )
+        if not use_json:
+            typer.echo(f"Scaffolded project: {scaffold_info['script_path']}")
 
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -3428,18 +3809,19 @@ def import_dawproject_cmd(
             typer.echo(f"Wrote session inspection: {output}")
 
     if use_json:
-        _emit_json(
-            {
-                "archive": str(archive),
-                "output": str(output) if output is not None else None,
-                "title": session.title,
-                "bpm": session.bpm,
-                "bars": session.bars,
-                "track_count": len(session.tracks),
-                "bus_count": len(session.buses),
-                "report": _serialize_interchange_report(report),
-            }
-        )
+        payload: dict[str, Any] = {
+            "archive": str(archive),
+            "output": str(output) if output is not None else None,
+            "title": session.title,
+            "bpm": session.bpm,
+            "bars": session.bars,
+            "track_count": len(session.tracks),
+            "bus_count": len(session.buses),
+            "report": _serialize_interchange_report(report),
+        }
+        if scaffold_info is not None:
+            payload["scaffold"] = scaffold_info
+        _emit_json(payload)
         return
 
     typer.echo(
@@ -3447,6 +3829,131 @@ def import_dawproject_cmd(
         f"{len(session.buses)} buses, {session.bpm:g} BPM, {session.bars:g} bars"
     )
     typer.echo(report.summary())
+
+
+@app.command("collect")
+def collect_cmd(
+    ctx: typer.Context,
+    script: Annotated[
+        Path,
+        typer.Argument(
+            help="Path to a Python script defining `session` or `build_session()`."
+        ),
+    ],
+    out: Annotated[
+        Path,
+        typer.Option(
+            "--out",
+            "-o",
+            help="Output directory for the portable project bundle.",
+        ),
+    ],
+    asset_types: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--type",
+            help="Filter collected asset types (repeatable, e.g. --type audio --type ir).",
+        ),
+    ] = None,
+    no_copy_script: Annotated[
+        bool,
+        typer.Option(
+            "--no-copy-script",
+            help="Do not copy the session script into the bundle directory.",
+        ),
+    ] = False,
+    json_out: Annotated[
+        bool,
+        typer.Option("--json", help="Print structured JSON output."),
+    ] = False,
+) -> None:
+    """Collect a session script and all referenced external assets into a portable bundle."""
+    from vibewhl.assembly.asset_bundle import collect_session_assets
+    from vibewhl.core.errors import AssetNotFoundError
+
+    use_json = _enable_json_if_requested(ctx, json_out)
+    if not script.is_file():
+        raise AssetNotFoundError(f"Script not found: {script}", path=str(script))
+
+    traced_records: list[Any] = []
+    session, _ = _load_session_from_script_with_stdout(
+        script,
+        capture_stdout=use_json,
+        debug=_get_cli_state(ctx).debug,
+        trace_assets=True,
+        audit_assets=True,
+        asset_records_out=traced_records,
+    )
+    result = collect_session_assets(
+        session,
+        out,
+        script_path=script,
+        include_types=asset_types or None,
+        copy_script=not no_copy_script,
+        traced_records=traced_records,
+    )
+    if use_json:
+        _emit_json(result)
+        return
+    typer.echo(
+        f"Collected {len(result['collected'])} asset(s) into {result['out_dir']} "
+        f"(manifest: {result['manifest_path']})"
+    )
+    if result["missing"]:
+        typer.echo(f"Missing assets ({len(result['missing'])}):")
+        for m in result["missing"]:
+            typer.echo(f"  - {m['original_path']} ({m['type']})")
+
+
+@app.command("relink")
+def relink_cmd(
+    ctx: typer.Context,
+    target: Annotated[
+        Path,
+        typer.Argument(
+            help="Path to vibewhl.assets.json or a project directory containing it."
+        ),
+    ],
+    search_dir: Annotated[
+        list[Path],
+        typer.Option(
+            "--search-dir",
+            "-s",
+            help="Directory to scan recursively for moved assets (repeatable).",
+        ),
+    ],
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Preview relinked paths without modifying vibewhl.assets.json.",
+        ),
+    ] = False,
+    json_out: Annotated[
+        bool,
+        typer.Option("--json", help="Print structured JSON output."),
+    ] = False,
+) -> None:
+    """Relink missing assets in vibewhl.assets.json by SHA-256 hash or filename."""
+    from vibewhl.assembly.asset_bundle import relink_session_assets
+
+    use_json = _enable_json_if_requested(ctx, json_out)
+    result = relink_session_assets(target, search_dir, dry_run=dry_run)
+    if use_json:
+        _emit_json(result)
+        return
+    prefix = "[dry-run] " if dry_run else ""
+    typer.echo(
+        f"{prefix}Relink summary: {len(result['already_ok'])} ok, "
+        f"{len(result['relinked'])} relinked, "
+        f"{len(result['still_missing'])} missing"
+    )
+    for item in result["relinked"]:
+        typer.echo(
+            f"  [relinked:{item['match_method']}] {item['original_path']} -> {item['new_path']}"
+        )
+    for item in result["still_missing"]:
+        typer.echo(f"  [missing] {item['original_path']}")
 
 
 if __name__ == "__main__":

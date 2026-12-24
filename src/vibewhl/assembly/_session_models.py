@@ -16,9 +16,7 @@ from vibewhl.core.analysis import (
     StemDiagnostics,
     StemMaskingEntry,
 )
-from vibewhl.core.automation import (
-    AutomationLane,
-)
+from vibewhl.core.automation import AutomationLane
 from vibewhl.core.buffer import (
     AudioBuffer,
     PanLaw,
@@ -31,10 +29,7 @@ from vibewhl.core.errors import (
     validate_finite_float,
     validate_optional_finite_float,
 )
-from vibewhl.core.freeze import (
-    FreezeMode,
-    TrackFreezeState,
-)
+from vibewhl.core.freeze import FreezeMode, TrackFreezeState
 from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.playlist import (
     Clip,
@@ -46,28 +41,25 @@ from vibewhl.core.playlist import (
 )
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
-from vibewhl.fx.master import (
-    master_bus,
-)
+from vibewhl.fx.master import master_bus
 from vibewhl.instruments._tuning import TuningProtocol, validate_tuning
 
 _DEFAULT_MASTER_BUS = master_bus
 
 
+SendTap = Literal["pre_fx", "pre_fader", "post_fader"]
+_VALID_SEND_TAPS: frozenset[str] = frozenset({"pre_fx", "pre_fader", "post_fader"})
+
+
 @dataclass
 class SendRoute:
-    """A Send from a Track/Bus to another Bus/Aux with routing options.
-
-    - ``pre_fader=True`` taps the channel before its fader (gain/width/pan and
-      volume automation), so fader moves do not change the send level.
-    - ``sidechain_only=True`` routes the signal only into the target's
-      sidechain/trigger path (level-0) without adding audible signal to the
-      target bus.
-    """
+    """Send from a Track/Bus to another Bus/Aux with 3-point tap, mute, and sidechain_only."""
 
     target: str = ""
     gain_db: float = 0.0
     pre_fader: bool = False
+    tap: SendTap | None = None
+    mute: bool = False
     sidechain_only: bool = False
     pan: float | None = None
     pan_mode: PanMode = "balance"
@@ -78,7 +70,18 @@ class SendRoute:
     def __post_init__(self) -> None:
         self.target = str(self.target)
         self.gain_db = validate_finite_float("SendRoute.gain_db", self.gain_db)
-        self.pre_fader = bool(self.pre_fader)
+        self.mute = bool(self.mute)
+        if self.tap is None:
+            self.pre_fader = bool(self.pre_fader)
+            self.tap = "pre_fader" if self.pre_fader else "post_fader"
+        else:
+            tap_norm = str(self.tap).strip().lower()
+            if tap_norm not in _VALID_SEND_TAPS:
+                raise ParameterValidationError(
+                    f"SendRoute.tap must be one of {sorted(_VALID_SEND_TAPS)}, got {self.tap!r}"
+                )
+            self.tap = tap_norm  # type: ignore[assignment]
+            self.pre_fader = tap_norm in ("pre_fx", "pre_fader")
         self.sidechain_only = bool(self.sidechain_only)
         self.pan_mode = validate_pan_mode(self.pan_mode)
         if self.pan_law is not None:
@@ -124,12 +127,7 @@ _SAFE_STEM_NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
 def _safe_stem_filename_map(
     names: Sequence[str], fallback_prefix: str
 ) -> dict[str, str]:
-    """Map arbitrary stem or bus names to safe, collision-free ``.wav`` filenames.
-
-    Names matching ``[A-Za-z0-9_-]+`` that do not collide case-insensitively and
-    do not start with ``fallback_prefix`` keep their readable ``<name>.wav``
-    filename. All other names are encoded as ``<fallback_prefix><utf8_hex>.wav``.
-    """
+    """Map stem/bus names to safe, collision-free ``.wav`` filenames."""
     if not _SAFE_STEM_NAME_RE.fullmatch(fallback_prefix):
         raise ValueError(f"Invalid stem fallback_prefix: {fallback_prefix!r}")
     unique_names = list(dict.fromkeys(names))
@@ -173,14 +171,19 @@ def _normalize_sends(sends: SendsSpec) -> dict[str, SendRoute]:
         for key, value in sends.items():
             key_s = str(key)
             if isinstance(value, SendRoute):
-                route = SendRoute(
+                out[value.target or key_s] = SendRoute(
                     target=value.target or key_s,
                     gain_db=value.gain_db,
                     pre_fader=value.pre_fader,
+                    tap=value.tap,
+                    mute=value.mute,
                     sidechain_only=value.sidechain_only,
                     pan=value.pan,
+                    pan_mode=value.pan_mode,
+                    pan_law=value.pan_law,
+                    pan_l=value.pan_l,
+                    pan_r=value.pan_r,
                 )
-                out[route.target] = route
             elif isinstance(value, (int, float, np.floating)):
                 out[key_s] = SendRoute(target=key_s, gain_db=float(value))
             elif isinstance(value, (tuple, list)) and len(value) >= 1:
@@ -200,14 +203,22 @@ def _normalize_sends(sends: SendsSpec) -> dict[str, SendRoute]:
                 )
             elif isinstance(value, Mapping):
                 raw_pan = value.get("pan")
+                raw_pan_l = value.get("pan_l")
+                raw_pan_r = value.get("pan_r")
                 route = SendRoute(
                     target=str(value.get("target", key_s) or key_s),
                     gain_db=float(value.get("gain_db", value.get("gain", 0.0))),
                     pre_fader=bool(value.get("pre_fader", value.get("pre", False))),
+                    tap=value.get("tap"),
+                    mute=bool(value.get("mute", False)),
                     sidechain_only=bool(
                         value.get("sidechain_only", value.get("sidechain", False))
                     ),
                     pan=None if raw_pan is None else float(raw_pan),
+                    pan_mode=value.get("pan_mode", "balance"),
+                    pan_law=value.get("pan_law"),
+                    pan_l=None if raw_pan_l is None else float(raw_pan_l),
+                    pan_r=None if raw_pan_r is None else float(raw_pan_r),
                 )
                 out[route.target] = route
             else:
@@ -224,8 +235,14 @@ def _normalize_sends(sends: SendsSpec) -> dict[str, SendRoute]:
             target=item.target,
             gain_db=item.gain_db,
             pre_fader=item.pre_fader,
+            tap=item.tap,
+            mute=item.mute,
             sidechain_only=item.sidechain_only,
             pan=item.pan,
+            pan_mode=item.pan_mode,
+            pan_law=item.pan_law,
+            pan_l=item.pan_l,
+            pan_r=item.pan_r,
         )
         out[route.target] = route
     return out
@@ -326,6 +343,7 @@ class Track:
     width: float = 1.0
     phase_invert: bool = False
     offset_samples: int = 0
+    delay_ms: float = 0.0
     fx: FXChain | None = None
     bus: str = "master"
     sends: dict[str, float | SendRoute] | list[SendRoute] = field(default_factory=dict)
@@ -334,6 +352,7 @@ class Track:
     mute: bool = False
     solo: bool = False
     width_automation: AutomationLane | None = None
+    mute_automation: AutomationLane | None = None
     modulations: list[ModulationRoute] = field(default_factory=list)
     instrument: Any | None = None
     clips: list[Clip] = field(default_factory=list)
@@ -390,6 +409,10 @@ class Track:
         return self.freeze_state.cache_path if self.freeze_state is not None else None
 
     def __post_init__(self, gain_db: float | None) -> None:
+        if self.fx is not None:
+            from vibewhl.fx.effect_rack import normalize_fx_chain
+
+            self.fx = normalize_fx_chain(self.fx)
         validate_tuning(self.tuning)
         self.overlap_mode = _validate_overlap_mode(self.overlap_mode)
         self.key_mode = _validate_key_mode(self.key_mode)
@@ -399,6 +422,7 @@ class Track:
         self.trim_db = validate_finite_float("Track.trim_db", self.trim_db)
         self.fader_db = validate_finite_float("Track.fader_db", self.fader_db)
         self.width = validate_finite_float("Track.width", self.width, min_value=0.0)
+        self.delay_ms = validate_finite_float("Track.delay_ms", self.delay_ms)
         for attr in ("pan", "pan_l", "pan_r"):
             val = validate_finite_float(
                 f"Track.{attr}",
@@ -535,19 +559,26 @@ class Bus:
     mute: bool = False
     pan_automation: AutomationLane | None = None
     width_automation: AutomationLane | None = None
+    mute_automation: AutomationLane | None = None
     output_bus: str | None = None
     modulations: list[ModulationRoute] = field(default_factory=list)
     phase_invert: bool = False
+    delay_ms: float = 0.0
     solo: bool = False
     gain_db: InitVar[float | None] = None
 
     def __post_init__(self, gain_db: float | None) -> None:
+        if self.fx is not None:
+            from vibewhl.fx.effect_rack import normalize_fx_chain
+
+            self.fx = normalize_fx_chain(self.fx)
         self.pan_mode = validate_pan_mode(self.pan_mode)
         if self.pan_law is not None:
             self.pan_law = validate_pan_law(self.pan_law)
         self.trim_db = validate_finite_float("Bus.trim_db", self.trim_db)
         self.fader_db = validate_finite_float("Bus.fader_db", self.fader_db)
         self.width = validate_finite_float("Bus.width", self.width, min_value=0.0)
+        self.delay_ms = validate_finite_float("Bus.delay_ms", self.delay_ms)
         for attr in ("pan", "pan_l", "pan_r"):
             val = validate_finite_float(
                 f"Bus.{attr}",
@@ -698,6 +729,7 @@ class MixVariant:
     master_chain: Any | None = None
     post_master_fx: Any | None = None
     bypass_mastering: bool | None = None
+    filename_template: str | None = None
 
 
 @dataclass(frozen=True)
@@ -733,6 +765,7 @@ class RenderBundle:
     masking_matrix: list[StemMaskingEntry] = field(default_factory=list)
     stem_diagnostics_path: Path | None = None
     variants: dict[str, "RenderBundle"] = field(default_factory=dict)
+    sections: dict[str, "RenderBundle"] = field(default_factory=dict)
 
 
 @dataclass

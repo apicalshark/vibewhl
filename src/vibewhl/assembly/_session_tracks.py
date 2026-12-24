@@ -14,14 +14,8 @@ from vibewhl.assembly._session_models import (
     Track,
     _snapshot_sends,
 )
-from vibewhl.core.automation import (
-    AutomationLane,
-)
-from vibewhl.core.buffer import (
-    AudioBuffer,
-    PanLaw,
-    PanMode,
-)
+from vibewhl.core.automation import AutomationLane
+from vibewhl.core.buffer import AudioBuffer, PanLaw, PanMode
 from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.playlist import (
@@ -74,6 +68,7 @@ class _SessionTracksMixin(_SessionMixinHost):
         width: float = 1.0,
         phase_invert: bool = False,
         offset_beats: float = 0.0,
+        delay_ms: float = 0.0,
         fx: FXChain | None = None,
         midi_fx: MidiFXChain | None = None,
         tuning: TuningProtocol | Callable[[int], float] | None = None,
@@ -82,6 +77,7 @@ class _SessionTracksMixin(_SessionMixinHost):
         volume_automation: AutomationLane | None = None,
         pan_automation: AutomationLane | None = None,
         width_automation: AutomationLane | None = None,
+        mute_automation: AutomationLane | None = None,
         modulations: Sequence[ModulationRoute] | None = None,
         mute: bool = False,
         solo: bool = False,
@@ -174,6 +170,8 @@ class _SessionTracksMixin(_SessionMixinHost):
                 pan_automation = copy.deepcopy(pan_automation)
             if width_automation is not None:
                 width_automation = copy.deepcopy(width_automation)
+            if mute_automation is not None:
+                mute_automation = copy.deepcopy(mute_automation)
         track = Track(
             name=name,
             audio=audio,
@@ -186,12 +184,14 @@ class _SessionTracksMixin(_SessionMixinHost):
             width=width,
             phase_invert=phase_invert,
             offset_samples=offset_samples,
+            delay_ms=delay_ms,
             fx=fx,
             bus=bus,
             sends=_snapshot_sends(sends),
             volume_automation=volume_automation,
             pan_automation=pan_automation,
             width_automation=width_automation,
+            mute_automation=mute_automation,
             modulations=list(modulations or []),
             mute=mute,
             solo=solo,
@@ -235,6 +235,7 @@ class _SessionTracksMixin(_SessionMixinHost):
         width: float = 1.0,
         phase_invert: bool = False,
         offset_beats: float = 0.0,
+        delay_ms: float = 0.0,
         fx: FXChain | None = None,
         midi_fx: MidiFXChain | None = None,
         tuning: TuningProtocol | Callable[[int], float] | None = None,
@@ -243,6 +244,7 @@ class _SessionTracksMixin(_SessionMixinHost):
         volume_automation: AutomationLane | None = None,
         pan_automation: AutomationLane | None = None,
         width_automation: AutomationLane | None = None,
+        mute_automation: AutomationLane | None = None,
         modulations: Sequence[ModulationRoute] | None = None,
         mute: bool = False,
         solo: bool = False,
@@ -265,6 +267,7 @@ class _SessionTracksMixin(_SessionMixinHost):
             width=width,
             phase_invert=phase_invert,
             offset_beats=offset_beats,
+            delay_ms=delay_ms,
             fx=fx,
             midi_fx=midi_fx,
             tuning=tuning,
@@ -273,6 +276,7 @@ class _SessionTracksMixin(_SessionMixinHost):
             volume_automation=volume_automation,
             pan_automation=pan_automation,
             width_automation=width_automation,
+            mute_automation=mute_automation,
             modulations=modulations,
             mute=mute,
             solo=solo,
@@ -706,28 +710,21 @@ class _SessionTracksMixin(_SessionMixinHost):
         )
         acc = np.zeros((2, total), dtype=np.float32)
 
-        def _accumulate(src_buf: AudioBuffer, offset_samples: int = 0) -> None:
-            _mix_h.accumulate_buffer_into(acc, total, src_buf, offset_samples)
-
         if track.audio is not None:
-            _accumulate(track.audio, track.offset_samples)
+            _mix_h.accumulate_buffer_into(acc, total, track.audio, track.offset_samples)
 
-        total_beats_eff = (
-            float(total_beats)
-            if total_beats is not None
-            else tl.bars_to_beats(self.bars)
+        total_beats_eff = float(
+            total_beats if total_beats is not None else tl.bars_to_beats(self.bars)
         )
         sections = self.playlist.sections
-        live_pattern_clips = [
-            c
-            for c in pattern_clips
-            if not c.mute
+        if any(
+            not c.mute
             and float(c.start_beat) < total_beats_eff
             and sections.has_unmuted_overlap(
                 float(c.start_beat), min(float(c.end_beat), total_beats_eff)
             )
-        ]
-        if live_pattern_clips:
+            for c in pattern_clips
+        ):
             if track.instrument is None:
                 raise ValueError(
                     f"Track '{track.name}' has PatternClips but no instrument; "
@@ -753,26 +750,24 @@ class _SessionTracksMixin(_SessionMixinHost):
                 ):
                     session_tuning = self.tuning_system
 
-                from vibewhl.assembly._session_mix_helpers import (
-                    split_notes_by_keymap_tuning,
-                )
-
-                tuning_spans = split_notes_by_keymap_tuning(
+                for span_tuning, span_notes in _mix_h.split_notes_by_keymap_tuning(
                     notes, track.tuning, session_tuning, self.playlist.key_map
-                )
-
-                for span_tuning, span_notes in tuning_spans:
-                    rendered = render_instrument_notes(
-                        track.instrument,
-                        span_notes,
-                        tl,
-                        total_beats_eff,
-                        cc_events=cc_events,
-                        pitch_bends=pitch_bends,
-                        param_automation=synth_automation or None,
-                        tuning=span_tuning,
+                ):
+                    _mix_h.accumulate_buffer_into(
+                        acc,
+                        total,
+                        render_instrument_notes(
+                            track.instrument,
+                            span_notes,
+                            tl,
+                            total_beats_eff,
+                            cc_events=cc_events,
+                            pitch_bends=pitch_bends,
+                            param_automation=synth_automation or None,
+                            tuning=span_tuning,
+                        ),
+                        track.offset_samples,
                     )
-                    _accumulate(rendered, 0)
 
         if audio_clips:
             clips_buf = assemble_audio_clips(
@@ -787,12 +782,13 @@ class _SessionTracksMixin(_SessionMixinHost):
                     )
                 ),
             )
-            clips_buf = mask_audio_for_muted_sections(
-                clips_buf,
-                clip_start_beat=0.0,
-                sections=sections,
-                timeline=tl,
+            _mix_h.accumulate_buffer_into(
+                acc,
+                total,
+                mask_audio_for_muted_sections(
+                    clips_buf, clip_start_beat=0.0, sections=sections, timeline=tl
+                ),
+                track.offset_samples,
             )
-            _accumulate(clips_buf, 0)
 
         return AudioBuffer(acc)

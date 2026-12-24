@@ -62,6 +62,8 @@ class _SessionMixinHost:
     _PARAM_FADER: ClassVar[Any]
     _PARAM_GAIN: ClassVar[Any]
     _PARAM_PAN: ClassVar[Any]
+    _PARAM_PAN_L: ClassVar[Any]
+    _PARAM_PAN_R: ClassVar[Any]
     _PARAM_TRIM: ClassVar[Any]
     _PARAM_WIDTH: ClassVar[Any]
     _apply_sidechain_route: Any
@@ -78,8 +80,10 @@ class _SessionMixinHost:
     _fx_stage_details: Any
     _fx_stage_names: Any
     _format_automation_flags_text: Any
+    _format_bus_line_text: Any
     _format_instrument_text: Any
     _format_sends_text: Any
+    _format_track_line_text: Any
     _instrument_details: Any
     _invalidate_track_freeze: Any
     _is_effectively_muted: Any
@@ -117,4 +121,8 @@ class _SessionMixinHost:
     _window_modulation_route: Any
     add_bus: Any
     add_track: Any
+    control_room: Any
+    reference_audio: Any
+    reference_name: Any
+    render_preview: Any
     validate: Any

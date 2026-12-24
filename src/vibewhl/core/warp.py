@@ -97,21 +97,23 @@ AnyVal = object
 
 
 def _compute_stft_cached(
-    data: np.ndarray, n_fft: int, hop: int
+    data: np.ndarray, n_fft: int, hop: int, *, use_cache: bool = True
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute and cache stereo STFT ``(S_left, S_right)`` via ``scipy.signal.stft``."""
-    fp = _buffer_fingerprint(data)
-    key = (fp, int(n_fft), int(hop), int(data.shape[1]))
-    cached = _STFT_CACHE.get(key)
-    if cached is not None:
-        _STFT_CACHE.move_to_end(key)
-        return cached
+    """Compute and optionally cache stereo float32/complex64 STFT ``(S_left, S_right)``."""
+    key: tuple[bytes, int, int, int] | None = None
+    if use_cache:
+        fp = _buffer_fingerprint(data)
+        key = (fp, int(n_fft), int(hop), int(data.shape[1]))
+        cached = _STFT_CACHE.get(key)
+        if cached is not None:
+            _STFT_CACHE.move_to_end(key)
+            return cached
 
     import scipy.signal
 
     noverlap = n_fft - hop
     _, _, s_l = scipy.signal.stft(
-        data[0].astype(np.float64, copy=False),
+        data[0].astype(np.float32, copy=False),
         fs=SAMPLE_RATE,
         window="hann",
         nperseg=n_fft,
@@ -120,7 +122,7 @@ def _compute_stft_cached(
         padded=True,
     )
     _, _, s_r = scipy.signal.stft(
-        data[1].astype(np.float64, copy=False),
+        data[1].astype(np.float32, copy=False),
         fs=SAMPLE_RATE,
         window="hann",
         nperseg=n_fft,
@@ -128,11 +130,15 @@ def _compute_stft_cached(
         boundary="zeros",
         padded=True,
     )
-    result = (s_l, s_r)
-    _STFT_CACHE[key] = result
-    _STFT_CACHE.move_to_end(key)
-    while len(_STFT_CACHE) > _ANALYSIS_CACHE_MAX:
-        _STFT_CACHE.popitem(last=False)
+    result = (
+        s_l.astype(np.complex64, copy=False),
+        s_r.astype(np.complex64, copy=False),
+    )
+    if key is not None:
+        _STFT_CACHE[key] = result
+        _STFT_CACHE.move_to_end(key)
+        while len(_STFT_CACHE) > _ANALYSIS_CACHE_MAX:
+            _STFT_CACHE.popitem(last=False)
     return result
 
 
@@ -190,12 +196,196 @@ def _choose_fft_params(
     return n_fft, hop
 
 
+def _stretch_stft_phase_locked(
+    s_l: np.ndarray,
+    s_r: np.ndarray,
+    n_fft: int,
+    hop: int,
+    rate: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized stereo phase-locked STFT time-stretching in float32/complex64."""
+    n_bins, n_frames = s_l.shape
+    out_frames = max(2, math.ceil((n_frames - 1) / float(rate)) + 1)
+    t_steps = np.linspace(0.0, float(n_frames - 1), num=out_frames, dtype=np.float64)
+    i0 = np.floor(t_steps).astype(np.intp)
+    i1 = np.minimum(i0 + 1, n_frames - 1)
+    alpha = (t_steps - i0).astype(np.float32)[np.newaxis, :]
+    one_minus_alpha = np.float32(1.0) - alpha
+
+    omega = (2.0 * np.pi / float(n_fft)) * np.arange(n_bins, dtype=np.float64)
+    expected_advance = omega * float(hop)
+
+    mag_l = np.abs(s_l).astype(np.float32, copy=False)
+    mag_r = np.abs(s_r).astype(np.float32, copy=False)
+    ang_l = np.angle(s_l).astype(np.float64, copy=False)
+    ang_r = np.angle(s_r).astype(np.float64, copy=False)
+
+    ml = one_minus_alpha * mag_l[:, i0] + alpha * mag_l[:, i1]
+    mr = one_minus_alpha * mag_r[:, i0] + alpha * mag_r[:, i1]
+
+    # Vectorized shared stereo phase step for frames 1..out_frames-1
+    i0_s = i0[1:]
+    i1_s = i1[1:]
+    adv_mask = (i1_s > i0_s)[np.newaxis, :]
+    two_pi = 2.0 * np.pi
+
+    dphi_l = ang_l[:, i1_s] - ang_l[:, i0_s] - expected_advance[:, np.newaxis]
+    dphi_l = (dphi_l + np.pi) % two_pi - np.pi
+    dphi_r = ang_r[:, i1_s] - ang_r[:, i0_s] - expected_advance[:, np.newaxis]
+    dphi_r = (dphi_r + np.pi) % two_pi - np.pi
+
+    w_l = (mag_l[:, i0_s] * mag_l[:, i1_s]).astype(np.float64)
+    w_r = (mag_r[:, i0_s] * mag_r[:, i1_s]).astype(np.float64)
+    comb_re = w_l * np.cos(dphi_l) + w_r * np.cos(dphi_r)
+    comb_im = w_l * np.sin(dphi_l) + w_r * np.sin(dphi_r)
+    dphi_shared = np.where((w_l + w_r) > 1e-18, np.arctan2(comb_im, comb_re), 0.0)
+    phase_step = np.where(
+        adv_mask,
+        expected_advance[:, np.newaxis] + dphi_shared,
+        expected_advance[:, np.newaxis],
+    )
+
+    phi_l = np.empty((n_bins, out_frames), dtype=np.float64)
+    phi_l[:, 0] = ang_l[:, 0]
+    phi_l[:, 1:] = ang_l[:, 0:1] + np.cumsum(phase_step, axis=1)
+
+    # Vectorized inter-channel phase difference forward-fill via maximum.accumulate + take_along_axis
+    cross = one_minus_alpha * (s_r[:, i0] * np.conj(s_l[:, i0])) + alpha * (
+        s_r[:, i1] * np.conj(s_l[:, i1])
+    )
+    has_both = np.abs(cross) > np.float32(1e-12)
+    has_both[:, 0] = True
+    ipd_vals = np.angle(cross).astype(np.float64, copy=False)
+    ipd_vals[:, 0] = ang_r[:, 0] - ang_l[:, 0]
+    frame_idx = np.broadcast_to(
+        np.arange(out_frames, dtype=np.intp)[np.newaxis, :], has_both.shape
+    )
+    last_valid = np.maximum.accumulate(np.where(has_both, frame_idx, 0), axis=1)
+    ipd = np.take_along_axis(ipd_vals, last_valid, axis=1)
+    phi_r = phi_l + ipd
+
+    phi_l_f32 = phi_l.astype(np.float32)
+    phi_r_f32 = phi_r.astype(np.float32)
+    out_l = (ml * np.cos(phi_l_f32) + 1j * (ml * np.sin(phi_l_f32))).astype(
+        np.complex64
+    )
+    out_r = (mr * np.cos(phi_r_f32) + 1j * (mr * np.sin(phi_r_f32))).astype(
+        np.complex64
+    )
+    return out_l, out_r
+
+
+def _apply_cepstral_formant_envelope_stft(
+    x_l: np.ndarray,
+    x_r: np.ndarray,
+    y_l: np.ndarray,
+    y_r: np.ndarray,
+    fft_n: int,
+    *,
+    formant_shift_semitones: float = 0.0,
+    lifter_order: int = 44,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply cepstral formant envelope transfer directly in the STFT domain."""
+    eps = np.float32(1e-7)
+    order = min(int(lifter_order), fft_n // 4)
+    lifter = np.zeros(fft_n, dtype=np.float32)
+    lifter[0] = np.float32(1.0)
+    if order > 1:
+        taper = (
+            0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, order, dtype=np.float64)))
+        ).astype(np.float32)
+        lifter[1 : 1 + order] = taper
+        lifter[fft_n - order :] = taper[::-1]
+
+    f_ratio = float(2.0 ** (float(formant_shift_semitones) / 12.0))
+    n_bins = fft_n // 2 + 1
+
+    mag_x = np.sqrt(np.float32(0.5) * (np.abs(x_l) ** 2 + np.abs(x_r) ** 2)) + eps
+    mag_y = np.sqrt(np.float32(0.5) * (np.abs(y_l) ** 2 + np.abs(y_r) ** 2)) + eps
+
+    cep_x = np.fft.irfft(np.log(mag_x), n=fft_n, axis=0)
+    cep_y = np.fft.irfft(np.log(mag_y), n=fft_n, axis=0)
+
+    env_x = np.fft.rfft(cep_x * lifter[:, np.newaxis], n=fft_n, axis=0).real.astype(
+        np.float32
+    )
+    env_y = np.fft.rfft(cep_y * lifter[:, np.newaxis], n=fft_n, axis=0).real.astype(
+        np.float32
+    )
+
+    n_x_frames = env_x.shape[1]
+    n_y_frames = env_y.shape[1]
+    if n_x_frames != n_y_frames and n_y_frames > 0:
+        if n_x_frames <= 1:
+            env_x = np.repeat(env_x, n_y_frames, axis=1)
+        else:
+            src_pos = np.linspace(
+                0.0, float(n_x_frames - 1), n_y_frames, dtype=np.float64
+            )
+            lo_t = np.floor(src_pos).astype(np.int64)
+            hi_t = np.minimum(lo_t + 1, n_x_frames - 1)
+            frac_t = (src_pos - lo_t).astype(np.float32)[np.newaxis, :]
+            env_x = (np.float32(1.0) - frac_t) * env_x[:, lo_t] + frac_t * env_x[
+                :, hi_t
+            ]
+
+    if abs(f_ratio - 1.0) > 1e-4:
+        bin_idx = np.arange(n_bins, dtype=np.float64)
+        src_bins = np.clip(bin_idx / f_ratio, 0.0, float(n_bins - 1))
+        lo = np.floor(src_bins).astype(np.int64)
+        hi = np.minimum(lo + 1, n_bins - 1)
+        frac = (src_bins - lo).astype(np.float32)[:, np.newaxis]
+        target_env = (np.float32(1.0) - frac) * env_x[lo, :] + frac * env_x[hi, :]
+    else:
+        target_env = env_x
+
+    gain_log = np.clip(target_env - env_y, np.float32(-3.2), np.float32(3.2))
+    gain = np.exp(gain_log).astype(np.float32)
+    return (y_l * gain).astype(np.complex64, copy=False), (y_r * gain).astype(
+        np.complex64, copy=False
+    )
+
+
+def _istft_stereo_float32(
+    out_l: np.ndarray, out_r: np.ndarray, n_fft: int, hop: int
+) -> np.ndarray:
+    """Invert a stereo complex64 STFT pair to a ``(2, M)`` float32 array."""
+    import scipy.signal
+
+    noverlap = n_fft - hop
+    _, y_l = scipy.signal.istft(
+        out_l.astype(np.complex64, copy=False),
+        fs=SAMPLE_RATE,
+        window="hann",
+        nperseg=n_fft,
+        noverlap=noverlap,
+        boundary=True,
+    )
+    _, y_r = scipy.signal.istft(
+        out_r.astype(np.complex64, copy=False),
+        fs=SAMPLE_RATE,
+        window="hann",
+        nperseg=n_fft,
+        noverlap=noverlap,
+        boundary=True,
+    )
+    synth_len = min(len(y_l), len(y_r))
+    return np.vstack(
+        [
+            y_l[:synth_len].astype(np.float32, copy=False),
+            y_r[:synth_len].astype(np.float32, copy=False),
+        ]
+    )
+
+
 def _stretch_complex_data(
     data: np.ndarray,
     rate: float,
     *,
     target_samples: int | None = None,
     preferred_n_fft: int = 2048,
+    preserve_formants: bool = False,
+    use_cache: bool = True,
 ) -> np.ndarray:
     """Stereo phase-locked STFT phase vocoder time-stretcher on ``(2, N)`` float32."""
     n = int(data.shape[1])
@@ -223,8 +413,8 @@ def _stretch_complex_data(
         work = np.pad(data, ((0, 0), (pad_left, pad_right)), mode=pad_mode)
 
     n_fft, hop = _choose_fft_params(work.shape[1], preferred_n_fft=preferred_n_fft)
-    s_l, s_r = _compute_stft_cached(work, n_fft, hop)
-    n_bins, n_frames = s_l.shape
+    s_l, s_r = _compute_stft_cached(work, n_fft, hop, use_cache=use_cache)
+    _n_bins, n_frames = s_l.shape
     if n_frames <= 1:
         # Degenerate single-frame case: pad/trim safely
         out = np.zeros((2, dst_len), dtype=np.float32)
@@ -232,86 +422,14 @@ def _stretch_complex_data(
         out[:, :copy_n] = data[:, :copy_n]
         return out
 
-    # Effective stretch rate matching the desired output length
     work_dst_len = max(1, round(work.shape[1] / float(rate)))
-    out_frames = max(2, math.ceil((n_frames - 1) / float(rate)) + 1)
-    t_steps = np.linspace(0.0, float(n_frames - 1), num=out_frames, dtype=np.float64)
-
-    omega = 2.0 * np.pi * np.arange(n_bins, dtype=np.float64) / float(n_fft)
-    expected_advance = omega * float(hop)
-
-    mag_l = np.abs(s_l)
-    mag_r = np.abs(s_r)
-    ang_l = np.angle(s_l)
-    ang_r = np.angle(s_r)
-
-    out_l = np.empty((n_bins, out_frames), dtype=np.complex128)
-    out_r = np.empty((n_bins, out_frames), dtype=np.complex128)
-
-    phi_l = ang_l[:, 0].copy()
-    phi_r = ang_r[:, 0].copy()
-    out_l[:, 0] = mag_l[:, 0] * np.exp(1j * phi_l)
-    out_r[:, 0] = mag_r[:, 0] * np.exp(1j * phi_r)
-
-    two_pi = 2.0 * np.pi
-    for m in range(1, out_frames):
-        t = t_steps[m]
-        i0 = math.floor(t)
-        i1 = min(i0 + 1, n_frames - 1)
-        alpha = t - float(i0)
-
-        ml = (1.0 - alpha) * mag_l[:, i0] + alpha * mag_l[:, i1]
-        mr = (1.0 - alpha) * mag_r[:, i0] + alpha * mag_r[:, i1]
-
-        if i1 > i0:
-            dphi_l = ang_l[:, i1] - ang_l[:, i0] - expected_advance
-            dphi_l = (dphi_l + np.pi) % two_pi - np.pi
-            dphi_r = ang_r[:, i1] - ang_r[:, i0] - expected_advance
-            dphi_r = (dphi_r + np.pi) % two_pi - np.pi
-
-            w_l = mag_l[:, i0] * mag_l[:, i1]
-            w_r = mag_r[:, i0] * mag_r[:, i1]
-            comb = w_l * np.exp(1j * dphi_l) + w_r * np.exp(1j * dphi_r)
-            dphi_shared = np.where((w_l + w_r) > 1e-18, np.angle(comb), 0.0)
-            phase_step = expected_advance + dphi_shared
-        else:
-            phase_step = expected_advance
-
-        # Advance both channels by the identical shared phase step
-        phi_l = phi_l + phase_step
-        phi_r_free = phi_r + phase_step
-
-        # Lock inter-channel phase difference to analysis cross-spectrum where both channels have energy
-        cross = (1.0 - alpha) * (s_r[:, i0] * np.conj(s_l[:, i0])) + alpha * (
-            s_r[:, i1] * np.conj(s_l[:, i1])
+    out_l, out_r = _stretch_stft_phase_locked(s_l, s_r, n_fft, hop, rate)
+    if preserve_formants:
+        out_l, out_r = _apply_cepstral_formant_envelope_stft(
+            s_l, s_r, out_l, out_r, n_fft
         )
-        has_both = np.abs(cross) > 1e-12
-        phi_r = np.where(has_both, phi_l + np.angle(cross), phi_r_free)
 
-        out_l[:, m] = ml * np.exp(1j * phi_l)
-        out_r[:, m] = mr * np.exp(1j * phi_r)
-
-    import scipy.signal
-
-    noverlap = n_fft - hop
-    _, y_l = scipy.signal.istft(
-        out_l,
-        fs=SAMPLE_RATE,
-        window="hann",
-        nperseg=n_fft,
-        noverlap=noverlap,
-        boundary=True,
-    )
-    _, y_r = scipy.signal.istft(
-        out_r,
-        fs=SAMPLE_RATE,
-        window="hann",
-        nperseg=n_fft,
-        noverlap=noverlap,
-        boundary=True,
-    )
-    synth_len = min(len(y_l), len(y_r))
-    y = np.vstack([y_l[:synth_len], y_r[:synth_len]])
+    y = _istft_stereo_float32(out_l, out_r, n_fft, hop)
 
     # Remove symmetric padding scaled by stretch factor
     if pad_left > 0 or pad_right > 0:
@@ -325,7 +443,9 @@ def _stretch_complex_data(
         y = y[:, :work_dst_len]
 
     out = _pad_or_trim_array(y, dst_len)
-    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(
+        np.float32, copy=False
+    )
 
 
 def _pad_or_trim_array(arr: np.ndarray, target_len: int) -> np.ndarray:
@@ -457,6 +577,7 @@ def _stretch_beats_data(
                     src_piece.shape[1] / float(core_dst_len),
                     target_samples=core_dst_len,
                     preferred_n_fft=1024,
+                    use_cache=False,
                 ).astype(np.float64)
         else:
             base_tail_dst = max(1, seg_dst_len - t_len)
@@ -469,6 +590,7 @@ def _stretch_beats_data(
                 tail_rate,
                 target_samples=tail_dst_total,
                 preferred_n_fft=1024,
+                use_cache=False,
             ).astype(np.float64)
             # Short crossfade between unstretched transient and stretched tail
             join_xf = min(64, t_len // 2, tail_dst_total // 2)
@@ -540,35 +662,40 @@ def _stretch_tones_data(
     n_fft = 2048
     hop = 512
     s_l, s_r = _compute_stft_cached(data, n_fft, hop)
-    # Shared stereo soft HPSS mask keeps stereo balance coherent
-    mag_ref = np.sqrt(0.5 * (np.abs(s_l) ** 2 + np.abs(s_r) ** 2))
+    # Shared stereo soft float32 HPSS mask keeps stereo balance coherent
+    mag_ref = np.sqrt(np.float32(0.5) * (np.abs(s_l) ** 2 + np.abs(s_r) ** 2)).astype(
+        np.float32
+    )
     mask_h, mask_p = librosa.decompose.hpss(mag_ref, mask=True)
+    mask_h_f32 = np.asarray(mask_h, dtype=np.float32)
+    mask_p_f32 = np.asarray(mask_p, dtype=np.float32)
 
-    import scipy.signal
-
-    noverlap = n_fft - hop
-    _, h_l = scipy.signal.istft(
-        s_l * mask_h, fs=SAMPLE_RATE, window="hann", nperseg=n_fft, noverlap=noverlap
+    # Stretch harmonic component directly in the STFT domain (avoids harmonic ISTFT + re-STFT).
+    h_out_l, h_out_r = _stretch_stft_phase_locked(
+        (s_l * mask_h_f32).astype(np.complex64, copy=False),
+        (s_r * mask_h_f32).astype(np.complex64, copy=False),
+        n_fft,
+        hop,
+        rate,
     )
-    _, h_r = scipy.signal.istft(
-        s_r * mask_h, fs=SAMPLE_RATE, window="hann", nperseg=n_fft, noverlap=noverlap
-    )
-    _, p_l = scipy.signal.istft(
-        s_l * mask_p, fs=SAMPLE_RATE, window="hann", nperseg=n_fft, noverlap=noverlap
-    )
-    _, p_r = scipy.signal.istft(
-        s_r * mask_p, fs=SAMPLE_RATE, window="hann", nperseg=n_fft, noverlap=noverlap
+    harm_s = _pad_or_trim_array(
+        _istft_stereo_float32(h_out_l, h_out_r, n_fft, hop), dst_len
     )
 
-    harm = _pad_or_trim_array(np.vstack([h_l, h_r]), n).astype(np.float32)
-    perc = _pad_or_trim_array(np.vstack([p_l, p_r]), n).astype(np.float32)
-
-    harm_s = _stretch_complex_data(
-        harm, rate, target_samples=dst_len, preferred_n_fft=4096
+    perc = _pad_or_trim_array(
+        _istft_stereo_float32(
+            (s_l * mask_p_f32).astype(np.complex64, copy=False),
+            (s_r * mask_p_f32).astype(np.complex64, copy=False),
+            n_fft,
+            hop,
+        ),
+        n,
     )
     perc_s = _stretch_beats_data(perc, rate, target_samples=dst_len)
     out = harm_s + perc_s
-    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(
+        np.float32, copy=False
+    )
 
 
 def time_stretch_buffer(
@@ -608,8 +735,9 @@ def time_stretch_buffer(
     elif warp_mode == "tones":
         out = _stretch_tones_data(buf.data, r, target_samples=dst_len)
     elif warp_mode == "complex_pro":
-        stretched = _stretch_complex_data(buf.data, r, target_samples=dst_len)
-        out = _apply_cepstral_formant_envelope(buf.data, stretched)
+        out = _stretch_complex_data(
+            buf.data, r, target_samples=dst_len, preserve_formants=True
+        )
     else:
         out = _stretch_complex_data(buf.data, r, target_samples=dst_len)
     return AudioBuffer(out)
@@ -638,117 +766,24 @@ def _apply_cepstral_formant_envelope(
         orig_data = np.pad(orig_data, ((0, 0), (0, fft_n - n_orig)))
     if out_n < fft_n:
         shifted_data = np.pad(shifted_data, ((0, 0), (0, fft_n - out_n)))
-    noverlap = fft_n - hop
-    eps = 1e-7
 
-    # Smooth cosine-tapered low-quefrency lifter window
-    order = min(int(lifter_order), fft_n // 4)
-    lifter = np.zeros(fft_n, dtype=np.float64)
-    lifter[0] = 1.0
-    if order > 1:
-        taper = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, order, dtype=np.float64)))
-        lifter[1 : 1 + order] = taper
-        lifter[fft_n - order :] = taper[::-1]
-
-    f_ratio = float(2.0 ** (float(formant_shift_semitones) / 12.0))
-    n_bins = fft_n // 2 + 1
-    bin_idx = np.arange(n_bins, dtype=np.float64)
-
-    import scipy.signal
-
-    _, _, x_l = scipy.signal.stft(
-        orig_data[0].astype(np.float64, copy=False),
-        fs=SAMPLE_RATE,
-        window="hann",
-        nperseg=fft_n,
-        noverlap=noverlap,
-        boundary="zeros",
-        padded=True,
+    x_l, x_r = _compute_stft_cached(orig_data, fft_n, hop, use_cache=False)
+    y_l, y_r = _compute_stft_cached(shifted_data, fft_n, hop, use_cache=False)
+    out_l_stft, out_r_stft = _apply_cepstral_formant_envelope_stft(
+        x_l,
+        x_r,
+        y_l,
+        y_r,
+        fft_n,
+        formant_shift_semitones=formant_shift_semitones,
+        lifter_order=lifter_order,
     )
-    _, _, x_r = scipy.signal.stft(
-        orig_data[1].astype(np.float64, copy=False),
-        fs=SAMPLE_RATE,
-        window="hann",
-        nperseg=fft_n,
-        noverlap=noverlap,
-        boundary="zeros",
-        padded=True,
+    out = _pad_or_trim_array(
+        _istft_stereo_float32(out_l_stft, out_r_stft, fft_n, hop), out_n
     )
-    _, _, y_l = scipy.signal.stft(
-        shifted_data[0].astype(np.float64, copy=False),
-        fs=SAMPLE_RATE,
-        window="hann",
-        nperseg=fft_n,
-        noverlap=noverlap,
-        boundary="zeros",
-        padded=True,
+    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(
+        np.float32, copy=False
     )
-    _, _, y_r = scipy.signal.stft(
-        shifted_data[1].astype(np.float64, copy=False),
-        fs=SAMPLE_RATE,
-        window="hann",
-        nperseg=fft_n,
-        noverlap=noverlap,
-        boundary="zeros",
-        padded=True,
-    )
-
-    # Shared stereo RMS magnitude for envelope extraction keeps stereo balance stable
-    mag_x = np.sqrt(0.5 * (np.abs(x_l) ** 2 + np.abs(x_r) ** 2)) + eps
-    mag_y = np.sqrt(0.5 * (np.abs(y_l) ** 2 + np.abs(y_r) ** 2)) + eps
-
-    cep_x = np.fft.irfft(np.log(mag_x), n=fft_n, axis=0)
-    cep_y = np.fft.irfft(np.log(mag_y), n=fft_n, axis=0)
-
-    env_x = np.fft.rfft(cep_x * lifter[:, np.newaxis], n=fft_n, axis=0).real
-    env_y = np.fft.rfft(cep_y * lifter[:, np.newaxis], n=fft_n, axis=0).real
-
-    # Align source formant envelope along time axis when lengths differ (e.g. complex_pro stretch)
-    n_x_frames = env_x.shape[1]
-    n_y_frames = env_y.shape[1]
-    if n_x_frames != n_y_frames and n_y_frames > 0:
-        if n_x_frames <= 1:
-            env_x = np.repeat(env_x, n_y_frames, axis=1)
-        else:
-            src_pos = np.linspace(
-                0.0, float(n_x_frames - 1), n_y_frames, dtype=np.float64
-            )
-            lo_t = np.floor(src_pos).astype(np.int64)
-            hi_t = np.minimum(lo_t + 1, n_x_frames - 1)
-            frac_t = (src_pos - lo_t)[np.newaxis, :]
-            env_x = (1.0 - frac_t) * env_x[:, lo_t] + frac_t * env_x[:, hi_t]
-
-    if abs(f_ratio - 1.0) > 1e-4:
-        src_bins = np.clip(bin_idx / f_ratio, 0.0, float(n_bins - 1))
-        lo = np.floor(src_bins).astype(np.int64)
-        hi = np.minimum(lo + 1, n_bins - 1)
-        frac = (src_bins - lo)[:, np.newaxis]
-        target_env = (1.0 - frac) * env_x[lo, :] + frac * env_x[hi, :]
-    else:
-        target_env = env_x
-
-    # Clamp correction to +/- 28 dB to prevent noise amplification in silent bins
-    gain_log = np.clip(target_env - env_y, -3.2, 3.2)
-    gain = np.exp(gain_log)
-
-    _, out_l = scipy.signal.istft(
-        y_l * gain,
-        fs=SAMPLE_RATE,
-        window="hann",
-        nperseg=fft_n,
-        noverlap=noverlap,
-        boundary=True,
-    )
-    _, out_r = scipy.signal.istft(
-        y_r * gain,
-        fs=SAMPLE_RATE,
-        window="hann",
-        nperseg=fft_n,
-        noverlap=noverlap,
-        boundary=True,
-    )
-    out = _pad_or_trim_array(np.vstack([out_l, out_r]), out_n)
-    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
 
 def pitch_shift_buffer(

@@ -48,6 +48,7 @@ dependencies = [
     "httpx>=0.27.0",
     "platformdirs>=4.2.0",
     "mido>=1.3.3",
+    "mutagen>=1.47.0",
 ]
 
 [project.optional-dependencies]
@@ -169,6 +170,8 @@ module = [
     "librosa.*",
     "mido",
     "mido.*",
+    "mutagen",
+    "mutagen.*",
     "numba",
     "numba.*",
     "pedalboard",

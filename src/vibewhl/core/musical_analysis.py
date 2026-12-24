@@ -15,15 +15,19 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
-import soxr
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.transcription import (
     _compute_safe_chroma,
     _normalize_mono_audio,
+    _resample_for_analysis,
 )
 from vibewhl.theory.harmony import Key
+
+MusicalEventMode = Literal["full", "summary", "none"]
+_VALID_MUSICAL_EVENT_MODES: tuple[str, ...] = ("full", "summary", "none")
 
 __all__ = [
     "KeyEstimate",
@@ -75,7 +79,6 @@ for _idx, _tonic in enumerate(_NOTE_NAMES):
     _min = (_min - np.mean(_min)) / float(np.linalg.norm(_min - np.mean(_min)))
     _KEY_TEMPLATES.append((_tonic, "minor", _min))
 
-_ANALYSIS_SR = 22050
 _SILENCE_RMS_FLOOR = 1e-5
 
 
@@ -159,18 +162,77 @@ class MusicalAnalysisReport:
     def key_label(self) -> str:
         return self.key.label
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(
+        self,
+        *,
+        event_mode: MusicalEventMode = "full",
+        max_events: int = 64,
+    ) -> dict[str, Any]:
+        if event_mode not in _VALID_MUSICAL_EVENT_MODES:
+            raise ParameterValidationError(
+                f"Invalid event_mode {event_mode!r}; expected one of: full, summary, none.",
+                parameter="event_mode",
+                value=event_mode,
+                valid_range="full, summary, none",
+            )
+        if (
+            isinstance(max_events, bool)
+            or not isinstance(max_events, int)
+            or max_events < 0
+        ):
+            raise ParameterValidationError(
+                f"max_events must be an integer >= 0, got {max_events!r}.",
+                parameter="max_events",
+                value=max_events,
+                valid_range=">= 0",
+            )
+        beat_count = len(self.tempo.beat_times)
+        onset_count = len(self.onsets.onset_times)
+        tempo_dict = self.tempo.to_dict()
+        onsets_dict = self.onsets.to_dict()
+        if event_mode == "none":
+            tempo_dict["beat_times"] = []
+            tempo_dict["beat_frames"] = []
+            onsets_dict["onset_times"] = []
+            onsets_dict["onset_frames"] = []
+            onsets_dict["onset_strengths"] = []
+            events_truncated = (beat_count > 0) or (onset_count > 0)
+        elif event_mode == "summary":
+            tempo_dict["beat_times"] = tempo_dict["beat_times"][:max_events]
+            tempo_dict["beat_frames"] = tempo_dict["beat_frames"][:max_events]
+            onsets_dict["onset_times"] = onsets_dict["onset_times"][:max_events]
+            onsets_dict["onset_frames"] = onsets_dict["onset_frames"][:max_events]
+            onsets_dict["onset_strengths"] = onsets_dict["onset_strengths"][:max_events]
+            events_truncated = (beat_count > max_events) or (onset_count > max_events)
+        else:
+            events_truncated = False
+        tempo_dict["beat_count"] = beat_count
+        onsets_dict["onset_count"] = onset_count
         return {
             "sample_rate": self.sample_rate,
             "duration_seconds": self.duration_seconds,
             "duration_analyzed_sec": self.duration_analyzed_sec,
-            "tempo": self.tempo.to_dict(),
+            "event_mode": event_mode,
+            "beat_count": beat_count,
+            "onset_count": onset_count,
+            "events_truncated": events_truncated,
+            "tempo": tempo_dict,
             "key": self.key.to_dict(),
-            "onsets": self.onsets.to_dict(),
+            "onsets": onsets_dict,
         }
 
-    def to_json(self, *, indent: int = 2) -> str:
-        return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
+    def to_json(
+        self,
+        *,
+        indent: int = 2,
+        event_mode: MusicalEventMode = "full",
+        max_events: int = 64,
+        compact: bool = False,
+    ) -> str:
+        payload = self.to_dict(event_mode=event_mode, max_events=max_events)
+        if compact:
+            return json.dumps(payload, separators=(",", ":"), allow_nan=False)
+        return json.dumps(payload, indent=indent, allow_nan=False)
 
     def summary_text(self) -> str:
         return "\n".join(
@@ -204,18 +266,6 @@ def _prepare_mono_audio(
         audio, sample_rate=sample_rate, max_duration_sec=max_duration_sec
     )
     return mono, sr, total_sec, analyzed_sec
-
-
-def _resample_for_analysis(
-    mono: np.ndarray, sr: int, target_sr: int = _ANALYSIS_SR
-) -> tuple[np.ndarray, int]:
-    """Resample mono float32 signal to ``target_sr`` when higher for fast/accurate librosa DSP."""
-    if mono.size == 0 or sr <= target_sr:
-        return mono, sr
-    resampled = soxr.resample(mono, sr, target_sr, quality="HQ").astype(
-        np.float32, copy=False
-    )
-    return resampled, target_sr
 
 
 def _is_silent(mono: np.ndarray) -> bool:

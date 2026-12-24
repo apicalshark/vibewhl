@@ -33,21 +33,39 @@ class _SessionInspectMixin(_SessionMixinHost):
             out: dict[str, Any] = {}
             for key, val in sends.items():
                 if isinstance(val, SendRoute):
-                    out[str(key)] = {
+                    entry: dict[str, Any] = {
                         "target": val.target or str(key),
                         "gain_db": val.gain_db,
                         "pre_fader": val.pre_fader,
                         "sidechain_only": val.sidechain_only,
                         "pan": val.pan,
                     }
+                    if getattr(val, "pan_mode", "balance") != "balance":
+                        entry["pan_mode"] = val.pan_mode
+                    if getattr(val, "pan_law", None) is not None:
+                        entry["pan_law"] = val.pan_law
+                    if getattr(val, "pan_l", None) is not None:
+                        entry["pan_l"] = val.pan_l
+                    if getattr(val, "pan_r", None) is not None:
+                        entry["pan_r"] = val.pan_r
+                    out[str(key)] = entry
                 elif hasattr(val, "target") and hasattr(val, "gain_db"):
-                    out[str(key)] = {
+                    entry = {
                         "target": str(val.target),
                         "gain_db": float(val.gain_db),
                         "pre_fader": bool(getattr(val, "pre_fader", False)),
                         "sidechain_only": bool(getattr(val, "sidechain_only", False)),
                         "pan": getattr(val, "pan", None),
                     }
+                    if getattr(val, "pan_mode", "balance") != "balance":
+                        entry["pan_mode"] = val.pan_mode
+                    if getattr(val, "pan_law", None) is not None:
+                        entry["pan_law"] = val.pan_law
+                    if getattr(val, "pan_l", None) is not None:
+                        entry["pan_l"] = val.pan_l
+                    if getattr(val, "pan_r", None) is not None:
+                        entry["pan_r"] = val.pan_r
+                    out[str(key)] = entry
                 else:
                     out[str(key)] = copy.deepcopy(val)
             return out
@@ -131,7 +149,120 @@ class _SessionInspectMixin(_SessionMixinHost):
             auto_flags.append("pan")
         if entry.get("has_width_automation"):
             auto_flags.append("width")
+        if entry.get("has_mute_automation"):
+            auto_flags.append("mute")
         return f" auto=[{','.join(auto_flags)}]" if auto_flags else ""
+
+    @staticmethod
+    def _format_pan_text(entry: Mapping[str, Any]) -> str:
+        pan_mode = entry.get("pan_mode", "balance")
+        if pan_mode == "dual":
+            pan_s = f"pan=dual({entry.get('pan_l', -1.0):+.2f},{entry.get('pan_r', 1.0):+.2f})"
+        elif pan_mode != "balance":
+            pan_s = f"pan={entry['pan']:+.2f}({pan_mode})"
+        else:
+            pan_s = f"pan={entry['pan']:+.2f}"
+        if entry.get("pan_law"):
+            pan_s += f" pan_law={entry['pan_law']}"
+        return pan_s
+
+    @classmethod
+    def _format_track_line_text(
+        cls, name: str, t: Mapping[str, Any], fx_fmt: Any
+    ) -> str:
+        flags = [
+            lbl
+            for cond, lbl in (
+                (t["mute"], "M"),
+                (t["solo"], "S"),
+                (t.get("phase_invert"), "phase_inv"),
+                (
+                    t.get("is_frozen"),
+                    "F:pre" if t.get("freeze_mode") == "pre_fader" else "F",
+                ),
+            )
+            if cond
+        ]
+        flag_s = f" [{','.join(flags)}]" if flags else ""
+        w = t.get("width", 1.0)
+        width_s = (
+            f" width={float(w):.2f}"
+            if w is not None and abs(float(w) - 1.0) > 1e-6
+            else ""
+        )
+        dly = t.get("delay_ms", 0.0)
+        delay_s = (
+            f" delay={float(dly):+.2f}ms"
+            if dly is not None and abs(float(dly)) > 1e-6
+            else ""
+        )
+        inst_s = cls._format_instrument_text(t)
+        sends_s = cls._format_sends_text(t.get("sends"))
+        auto_s = cls._format_automation_flags_text(t)
+        fx_labels = fx_fmt(t["fx_stages"], t.get("fx_stage_details", []))
+        fx_s = f" fx={fx_labels}" if fx_labels else ""
+        tuning_s = f" tuning={t['tuning']}" if t.get("tuning") else ""
+        mfx = fx_fmt(t.get("midi_fx_stages", []), t.get("midi_fx_stage_details", []))
+        mfx_s = f" midi_fx={mfx}" if mfx else ""
+        pan_s = cls._format_pan_text(t)
+        key_s = (
+            f" follow_key({t.get('key_mode', 'transpose')})"
+            if t.get("follow_key")
+            else ""
+        )
+        ov_s = (
+            f" overlap={t['overlap_mode']}"
+            if t.get("overlap_mode") and t["overlap_mode"] != "overlap"
+            else ""
+        )
+        mo = t.get("multiout")
+        mo_s = (
+            f" multiout={mo['targets']}"
+            if isinstance(mo, dict) and mo.get("targets")
+            else ""
+        )
+        return (
+            f"  - {name}: bus={t['bus']} trim={t['trim_db']:+.1f}dB "
+            f"fader={t['fader_db']:+.1f}dB {pan_s}{width_s}{delay_s}"
+            f"{flag_s}{inst_s}{mo_s}{sends_s}{auto_s}{key_s}{ov_s}{tuning_s}{fx_s}{mfx_s}"
+        )
+
+    @classmethod
+    def _format_bus_line_text(cls, name: str, b: Mapping[str, Any], fx_fmt: Any) -> str:
+        kind = "aux" if b["is_aux"] else "bus"
+        out_b = b["output_bus"] or "master"
+        bflags = [
+            lbl
+            for cond, lbl in (
+                (b.get("mute"), "M"),
+                (b.get("solo"), "S"),
+                (b.get("phase_invert"), "phase_inv"),
+            )
+            if cond
+        ]
+        bflag_s = f" [{','.join(bflags)}]" if bflags else ""
+        bw = b.get("width", 1.0)
+        bwidth_s = (
+            f" width={float(bw):.2f}"
+            if bw is not None and abs(float(bw) - 1.0) > 1e-6
+            else ""
+        )
+        bdly = b.get("delay_ms", 0.0)
+        bdelay_s = (
+            f" delay={float(bdly):+.2f}ms"
+            if bdly is not None and abs(float(bdly)) > 1e-6
+            else ""
+        )
+        bsends_s = cls._format_sends_text(b.get("sends"))
+        bauto_s = cls._format_automation_flags_text(b)
+        fx_labels = fx_fmt(b["fx_stages"], b.get("fx_stage_details", []))
+        fx_s = f" fx={fx_labels}" if fx_labels else ""
+        bpan_s = cls._format_pan_text(b)
+        return (
+            f"  - {name} ({kind} -> {out_b}): trim={b['trim_db']:+.1f}dB "
+            f"fader={b['fader_db']:+.1f}dB {bpan_s}{bwidth_s}{bdelay_s}"
+            f"{bflag_s}{bsends_s}{bauto_s}{fx_s}"
+        )
 
     @staticmethod
     def _format_instrument_text(entry: Mapping[str, Any]) -> str:

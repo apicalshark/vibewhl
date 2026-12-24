@@ -46,6 +46,11 @@ ALLOWED_MIDI_FX_STAGES: frozenset[str] = frozenset(
         "note_filter",
         "cc_mapper",
         "euclidean_generator",
+        "strum",
+        "melody_generator",
+        "chord_stacks",
+        "rhythm_generator",
+        "cc_modulator",
     }
 )
 
@@ -1023,6 +1028,323 @@ def _validate_euclidean_generator_params(
     return errors
 
 
+def _validate_strum_params(
+    *,
+    spread_beats: float = 0.06,
+    direction: str = "down",
+    velocity_ramp: float = -0.08,
+    chord_window_beats: float = 0.02,
+    preserve_end: bool = True,
+) -> list[tuple[str, str, str]]:
+    errors: list[tuple[str, str, str]] = []
+    if float(spread_beats) < 0.0 or not math.isfinite(float(spread_beats)):
+        errors.append(
+            (
+                "spread_beats",
+                f"spread_beats must be >= 0, got {spread_beats}",
+                "Pass spread_beats >= 0.",
+            )
+        )
+    if str(direction).strip().lower() not in ("down", "up", "alternate", "random"):
+        errors.append(
+            (
+                "direction",
+                f"direction must be one of down, up, alternate, random; got {direction!r}",
+                "Use a valid strum direction.",
+            )
+        )
+    if float(chord_window_beats) < 0.0 or not math.isfinite(float(chord_window_beats)):
+        errors.append(
+            (
+                "chord_window_beats",
+                f"chord_window_beats must be >= 0, got {chord_window_beats}",
+                "Pass chord_window_beats >= 0.",
+            )
+        )
+    del velocity_ramp, preserve_end
+    return errors
+
+
+def _validate_melody_generator_params(
+    *,
+    key: Key | str = "C",
+    mode: str = "minor",
+    bars: float = 2.0,
+    beats_per_bar: float = 4.0,
+    step_beats: float = 0.5,
+    density: float = 0.7,
+    low_pitch: int = 60,
+    high_pitch: int = 79,
+    max_leap: int = 5,
+    velocity: int = 96,
+    gate: float = 0.85,
+    channel: int = 0,
+    merge: bool = False,
+) -> list[tuple[str, str, str]]:
+    errors: list[tuple[str, str, str]] = []
+    try:
+        _resolve_key(key, mode)
+    except (ValueError, TypeError, KeyError) as exc:
+        errors.append(("key", str(exc), "Provide a valid musical key and mode."))
+    if float(bars) <= 0.0:
+        errors.append(("bars", f"bars must be > 0, got {bars}", "Pass bars > 0."))
+    if float(beats_per_bar) <= 0.0:
+        errors.append(
+            (
+                "beats_per_bar",
+                f"beats_per_bar must be > 0, got {beats_per_bar}",
+                "Pass beats_per_bar > 0.",
+            )
+        )
+    if float(step_beats) <= 0.0:
+        errors.append(
+            (
+                "step_beats",
+                f"step_beats must be > 0, got {step_beats}",
+                "Pass step_beats > 0.",
+            )
+        )
+    if not (0.0 <= float(density) <= 1.0):
+        errors.append(
+            (
+                "density",
+                f"density must be in 0..1, got {density}",
+                "Pass density between 0.0 and 1.0.",
+            )
+        )
+    if not (0 <= int(low_pitch) <= int(high_pitch) <= 127):
+        errors.append(
+            (
+                "low_pitch",
+                f"pitch range invalid: {low_pitch}..{high_pitch}",
+                "Ensure 0 <= low_pitch <= high_pitch <= 127.",
+            )
+        )
+    if int(max_leap) < 1:
+        errors.append(
+            (
+                "max_leap",
+                f"max_leap must be >= 1, got {max_leap}",
+                "Pass max_leap >= 1.",
+            )
+        )
+    if not (1 <= int(velocity) <= 127):
+        errors.append(
+            (
+                "velocity",
+                f"velocity must be in 1..127, got {velocity}",
+                "Pass velocity in 1..127.",
+            )
+        )
+    if not (0.05 <= float(gate) <= 1.0):
+        errors.append(
+            (
+                "gate",
+                f"gate must be in 0.05..1.0, got {gate}",
+                "Pass gate in 0.05..1.0.",
+            )
+        )
+    if not (0 <= int(channel) <= 15):
+        errors.append(
+            (
+                "channel",
+                f"channel must be in 0..15, got {channel}",
+                "Pass channel in 0..15.",
+            )
+        )
+    del merge
+    return errors
+
+
+def _validate_chord_stacks_params(
+    *,
+    intervals: Sequence[int] | None = None,
+    scale_degrees: Sequence[int] | None = None,
+    key: Key | str = "C",
+    mode: str = "major",
+    spread_octaves: int = 0,
+    drop_voicing: int = 0,
+    velocity_scale: float = 0.9,
+    include_root: bool = True,
+) -> list[tuple[str, str, str]]:
+    errors: list[tuple[str, str, str]] = []
+    if scale_degrees is not None:
+        try:
+            _resolve_key(key, mode)
+        except (ValueError, TypeError, KeyError) as exc:
+            errors.append(
+                ("key", str(exc), "Provide a valid key and mode for diatonic stacking.")
+            )
+    if int(drop_voicing) not in (0, 2, 3):
+        errors.append(
+            (
+                "drop_voicing",
+                f"drop_voicing must be 0, 2, or 3; got {drop_voicing}",
+                "Use 0, 2, or 3.",
+            )
+        )
+    if float(velocity_scale) <= 0.0:
+        errors.append(
+            (
+                "velocity_scale",
+                f"velocity_scale must be > 0, got {velocity_scale}",
+                "Pass velocity_scale > 0.",
+            )
+        )
+    del intervals, spread_octaves, include_root
+    return errors
+
+
+def _validate_rhythm_generator_params(
+    *,
+    pattern: Sequence[int | float] | str | None = None,
+    steps: int = 16,
+    pulses: int = 5,
+    step_beats: float = 0.25,
+    bars: float = 1.0,
+    beats_per_bar: float = 4.0,
+    pitch: int = 36,
+    velocity: int = 100,
+    accent_velocity: int = 120,
+    gate: float = 0.8,
+    density: float = 1.0,
+    channel: int = 0,
+    merge: bool = False,
+) -> list[tuple[str, str, str]]:
+    errors: list[tuple[str, str, str]] = []
+    if int(steps) < 1:
+        errors.append(("steps", f"steps must be >= 1, got {steps}", "Pass steps >= 1."))
+    if int(pulses) < 0:
+        errors.append(
+            ("pulses", f"pulses must be >= 0, got {pulses}", "Pass pulses >= 0.")
+        )
+    if float(step_beats) <= 0.0:
+        errors.append(
+            (
+                "step_beats",
+                f"step_beats must be > 0, got {step_beats}",
+                "Pass step_beats > 0.",
+            )
+        )
+    if float(bars) <= 0.0:
+        errors.append(("bars", f"bars must be > 0, got {bars}", "Pass bars > 0."))
+    if not (0.0 <= float(density) <= 1.0):
+        errors.append(
+            (
+                "density",
+                f"density must be in 0..1, got {density}",
+                "Pass density in 0..1.",
+            )
+        )
+    if not (0 <= int(pitch) <= 127):
+        errors.append(
+            ("pitch", f"pitch must be in 0..127, got {pitch}", "Pass pitch in 0..127.")
+        )
+    if not (1 <= int(velocity) <= 127):
+        errors.append(
+            (
+                "velocity",
+                f"velocity must be in 1..127, got {velocity}",
+                "Pass velocity in 1..127.",
+            )
+        )
+    if not (1 <= int(accent_velocity) <= 127):
+        errors.append(
+            (
+                "accent_velocity",
+                f"accent_velocity must be in 1..127, got {accent_velocity}",
+                "Pass accent_velocity in 1..127.",
+            )
+        )
+    if not (0.05 <= float(gate) <= 1.0):
+        errors.append(
+            (
+                "gate",
+                f"gate must be in 0.05..1.0, got {gate}",
+                "Pass gate in 0.05..1.0.",
+            )
+        )
+    if not (0 <= int(channel) <= 15):
+        errors.append(
+            (
+                "channel",
+                f"channel must be in 0..15, got {channel}",
+                "Pass channel in 0..15.",
+            )
+        )
+    del pattern, beats_per_bar, merge
+    return errors
+
+
+def _validate_cc_modulator_params(
+    *,
+    controller: int = 1,
+    waveform: str = "sine",
+    rate_beats: float = 4.0,
+    min_value: int = 0,
+    max_value: int = 127,
+    step_beats: float = 0.25,
+    start_beat: float = 0.0,
+    end_beat: float | None = None,
+    phase: float = 0.0,
+    channel: int = 0,
+    emit_pitch_bend: bool = False,
+    semitone_range: float = 2.0,
+    merge: bool = True,
+) -> list[tuple[str, str, str]]:
+    errors: list[tuple[str, str, str]] = []
+    if not (0 <= int(controller) <= 127):
+        errors.append(
+            (
+                "controller",
+                f"controller must be in 0..127, got {controller}",
+                "Pass controller in 0..127.",
+            )
+        )
+    if str(waveform).strip().lower() not in ("sine", "tri", "saw", "square", "sh"):
+        errors.append(
+            (
+                "waveform",
+                f"waveform must be sine/tri/saw/square/sh, got {waveform!r}",
+                "Use a valid LFO waveform.",
+            )
+        )
+    if float(rate_beats) <= 0.0:
+        errors.append(
+            (
+                "rate_beats",
+                f"rate_beats must be > 0, got {rate_beats}",
+                "Pass rate_beats > 0.",
+            )
+        )
+    if float(step_beats) <= 0.0:
+        errors.append(
+            (
+                "step_beats",
+                f"step_beats must be > 0, got {step_beats}",
+                "Pass step_beats > 0.",
+            )
+        )
+    if not (0 <= int(min_value) <= 127 and 0 <= int(max_value) <= 127):
+        errors.append(
+            (
+                "min_value",
+                "min_value and max_value must be in 0..127",
+                "Pass values in 0..127.",
+            )
+        )
+    if not (0 <= int(channel) <= 15):
+        errors.append(
+            (
+                "channel",
+                f"channel must be in 0..15, got {channel}",
+                "Pass channel in 0..15.",
+            )
+        )
+    del start_beat, end_beat, phase, emit_pitch_bend, semitone_range, merge
+    return errors
+
+
 _BUILTIN_MIDI_FX_VALIDATORS: dict[str, Callable[..., list[tuple[str, str, str]]]] = {
     "arpeggiator": _validate_arpeggiator_params,
     "chord_generator": _validate_chord_generator_params,
@@ -1038,6 +1360,11 @@ _BUILTIN_MIDI_FX_VALIDATORS: dict[str, Callable[..., list[tuple[str, str, str]]]
     "note_filter": _validate_note_filter_params,
     "cc_mapper": _validate_cc_mapper_params,
     "euclidean_generator": _validate_euclidean_generator_params,
+    "strum": _validate_strum_params,
+    "melody_generator": _validate_melody_generator_params,
+    "chord_stacks": _validate_chord_stacks_params,
+    "rhythm_generator": _validate_rhythm_generator_params,
+    "cc_modulator": _validate_cc_modulator_params,
 }
 
 
@@ -1640,6 +1967,398 @@ def _apply_euclidean_generator(
     if merge:
         return [n.model_copy(deep=True) for n in notes] + generated
     return generated
+
+
+def _apply_strum(
+    notes: list[NoteEvent],
+    *,
+    spread_beats: float = 0.06,
+    direction: str = "down",
+    velocity_ramp: float = -0.08,
+    chord_window_beats: float = 0.02,
+    preserve_end: bool = True,
+    seed: int = 0,
+) -> list[NoteEvent]:
+    errs = _validate_strum_params(
+        spread_beats=spread_beats,
+        direction=direction,
+        velocity_ramp=velocity_ramp,
+        chord_window_beats=chord_window_beats,
+        preserve_end=preserve_end,
+    )
+    if errs:
+        raise ValueError(errs[0][1])
+    if not notes:
+        return []
+    ordered = sorted(notes, key=lambda e: (e.start_beat, e.pitch))
+    groups: list[list[NoteEvent]] = []
+    for n in ordered:
+        if not groups or (
+            float(n.start_beat) - float(groups[-1][0].start_beat)
+        ) > float(chord_window_beats):
+            groups.append([n])
+        else:
+            groups[-1].append(n)
+
+    rng = np.random.default_rng(seed)
+    dir_key = str(direction).strip().lower()
+    out: list[NoteEvent] = []
+    for g_idx, grp in enumerate(groups):
+        if len(grp) <= 1 or spread_beats <= 0.0:
+            out.extend(n.model_copy(deep=True) for n in grp)
+            continue
+        if dir_key == "down":
+            seq = sorted(grp, key=lambda e: e.pitch)
+        elif dir_key == "up":
+            seq = sorted(grp, key=lambda e: e.pitch, reverse=True)
+        elif dir_key == "alternate":
+            seq = sorted(grp, key=lambda e: e.pitch, reverse=(g_idx % 2 == 1))
+        else:
+            seq = list(grp)
+            rng.shuffle(seq)
+        step = float(spread_beats) / max(1, len(seq) - 1)
+        for i, n in enumerate(seq):
+            dt = i * step
+            frac = i / max(1, len(seq) - 1)
+            vel = _clamp_velocity(n.velocity * (1.0 + float(velocity_ramp) * frac))
+            new_dur = (
+                max(0.02, float(n.duration_beats) - dt)
+                if preserve_end
+                else float(n.duration_beats)
+            )
+            out.append(
+                n.model_copy(
+                    deep=True,
+                    update={
+                        "start_beat": float(n.start_beat) + dt,
+                        "duration_beats": new_dur,
+                        "velocity": vel,
+                    },
+                )
+            )
+    return _sanitize_notes(out)
+
+
+def _apply_melody_generator(
+    notes: list[NoteEvent],
+    *,
+    key: Key | str = "C",
+    mode: str = "minor",
+    bars: float = 2.0,
+    beats_per_bar: float = 4.0,
+    step_beats: float = 0.5,
+    density: float = 0.7,
+    low_pitch: int = 60,
+    high_pitch: int = 79,
+    max_leap: int = 5,
+    velocity: int = 96,
+    gate: float = 0.85,
+    channel: int = 0,
+    merge: bool = False,
+    seed: int = 0,
+) -> list[NoteEvent]:
+    errs = _validate_melody_generator_params(
+        key=key,
+        mode=mode,
+        bars=bars,
+        beats_per_bar=beats_per_bar,
+        step_beats=step_beats,
+        density=density,
+        low_pitch=low_pitch,
+        high_pitch=high_pitch,
+        max_leap=max_leap,
+        velocity=velocity,
+        gate=gate,
+        channel=channel,
+        merge=merge,
+    )
+    if errs:
+        raise ValueError(errs[0][1])
+    resolved_key = _resolve_key(key, mode)
+    pcs = set(resolved_key.pitch_classes)
+    scale_pitches = [
+        p for p in range(int(low_pitch), int(high_pitch) + 1) if (p % 12) in pcs
+    ]
+    if not scale_pitches:
+        scale_pitches = [int(low_pitch)]
+
+    rng = np.random.default_rng(seed)
+    total_beats = float(bars) * float(beats_per_bar)
+    step_len = float(step_beats)
+    dur = step_len * float(gate)
+    ch = max(0, min(15, int(channel)))
+    cur_idx = len(scale_pitches) // 2
+    generated: list[NoteEvent] = []
+    t = 0.0
+    step_i = 0
+    while t < total_beats - 1e-9:
+        if float(rng.random()) <= float(density):
+            leap = int(rng.integers(-int(max_leap), int(max_leap) + 1))
+            cur_idx = max(0, min(len(scale_pitches) - 1, cur_idx + leap))
+            vel_jit = int(rng.integers(-8, 9))
+            vel = _clamp_velocity(int(velocity) + vel_jit)
+            note_dur = min(dur, total_beats - t)
+            if note_dur > 1e-6:
+                generated.append(
+                    NoteEvent(
+                        pitch=scale_pitches[cur_idx],
+                        start_beat=t,
+                        duration_beats=note_dur,
+                        velocity=vel,
+                        channel=ch,
+                    )
+                )
+        step_i += 1
+        t = step_i * step_len
+    if merge:
+        return _sanitize_notes([n.model_copy(deep=True) for n in notes] + generated)
+    return _sanitize_notes(generated)
+
+
+def _apply_chord_stacks(
+    notes: list[NoteEvent],
+    *,
+    intervals: Sequence[int] | None = None,
+    scale_degrees: Sequence[int] | None = None,
+    key: Key | str = "C",
+    mode: str = "major",
+    spread_octaves: int = 0,
+    drop_voicing: int = 0,
+    velocity_scale: float = 0.9,
+    include_root: bool = True,
+    seed: int = 0,
+) -> list[NoteEvent]:
+    del seed
+    errs = _validate_chord_stacks_params(
+        intervals=intervals,
+        scale_degrees=scale_degrees,
+        key=key,
+        mode=mode,
+        spread_octaves=spread_octaves,
+        drop_voicing=drop_voicing,
+        velocity_scale=velocity_scale,
+        include_root=include_root,
+    )
+    if errs:
+        raise ValueError(errs[0][1])
+
+    scale_all: list[int] | None = None
+    if scale_degrees is not None:
+        resolved_key = _resolve_key(key, mode)
+        pcs = set(resolved_key.pitch_classes)
+        scale_all = [p for p in range(128) if (p % 12) in pcs]
+    semitone_offsets = [
+        int(i) for i in (intervals if intervals is not None else (4, 7))
+    ]
+
+    out: list[NoteEvent] = []
+    for n in notes:
+        voicing: list[int] = [int(n.pitch)] if include_root else []
+        if scale_degrees is not None and scale_all:
+            nearest_idx = min(
+                range(len(scale_all)), key=lambda i: abs(scale_all[i] - int(n.pitch))
+            )
+            for deg in scale_degrees:
+                idx = nearest_idx + int(deg)
+                if 0 <= idx < len(scale_all):
+                    voicing.append(scale_all[idx])
+        else:
+            for iv in semitone_offsets:
+                p = int(n.pitch) + iv
+                if 0 <= p <= 127:
+                    voicing.append(p)
+        voicing = sorted(set(voicing))
+        if int(spread_octaves) > 0 and len(voicing) > 1:
+            for i in range(1, len(voicing)):
+                if i % 2 == 1:
+                    voicing[i] = _clamp_pitch(voicing[i] + 12 * int(spread_octaves))
+            voicing.sort()
+        if int(drop_voicing) == 2 and len(voicing) >= 3:
+            voicing[-2] = _clamp_pitch(voicing[-2] - 12)
+            voicing.sort()
+        elif int(drop_voicing) == 3 and len(voicing) >= 4:
+            voicing[-3] = _clamp_pitch(voicing[-3] - 12)
+            voicing.sort()
+        for p in voicing:
+            vel = (
+                int(n.velocity)
+                if p == int(n.pitch)
+                else _clamp_velocity(n.velocity * float(velocity_scale))
+            )
+            out.append(
+                n.model_copy(
+                    deep=True, update={"pitch": _clamp_pitch(p), "velocity": vel}
+                )
+            )
+    return _sanitize_notes(out)
+
+
+def _apply_rhythm_generator(
+    notes: list[NoteEvent],
+    *,
+    pattern: Sequence[int | float] | str | None = None,
+    steps: int = 16,
+    pulses: int = 5,
+    step_beats: float = 0.25,
+    bars: float = 1.0,
+    beats_per_bar: float = 4.0,
+    pitch: int = 36,
+    velocity: int = 100,
+    accent_velocity: int = 120,
+    gate: float = 0.8,
+    density: float = 1.0,
+    channel: int = 0,
+    merge: bool = False,
+    seed: int = 0,
+) -> list[NoteEvent]:
+    errs = _validate_rhythm_generator_params(
+        pattern=pattern,
+        steps=steps,
+        pulses=pulses,
+        step_beats=step_beats,
+        bars=bars,
+        beats_per_bar=beats_per_bar,
+        pitch=pitch,
+        velocity=velocity,
+        accent_velocity=accent_velocity,
+        gate=gate,
+        density=density,
+        channel=channel,
+        merge=merge,
+    )
+    if errs:
+        raise ValueError(errs[0][1])
+
+    grid: list[int] = []
+    if isinstance(pattern, str):
+        for ch_sym in pattern:
+            if ch_sym in ("X", "2", "!"):
+                grid.append(2)
+            elif ch_sym in ("x", "1", "*"):
+                grid.append(1)
+            elif ch_sym in (".", "-", "0", "_"):
+                grid.append(0)
+    elif pattern is not None:
+        grid = [int(v) for v in pattern]
+    if not grid:
+        mask = _bjorklund_pattern(int(pulses), int(steps), 0)
+        grid = [2 if (m and i == 0) else (1 if m else 0) for i, m in enumerate(mask)]
+
+    rng = np.random.default_rng(seed)
+    step_len = float(step_beats)
+    dur = step_len * float(gate)
+    total_beats = float(bars) * float(beats_per_bar)
+    p = _clamp_pitch(pitch)
+    ch = max(0, min(15, int(channel)))
+
+    generated: list[NoteEvent] = []
+    idx = 0
+    t = 0.0
+    while t < total_beats - 1e-9:
+        cell = grid[idx % len(grid)]
+        if cell > 0 and float(rng.random()) <= float(density):
+            vel = _clamp_velocity(accent_velocity if cell >= 2 else velocity)
+            note_dur = min(dur, total_beats - t)
+            if note_dur > 1e-6:
+                generated.append(
+                    NoteEvent(
+                        pitch=p,
+                        start_beat=t,
+                        duration_beats=note_dur,
+                        velocity=vel,
+                        channel=ch,
+                    )
+                )
+        idx += 1
+        t = idx * step_len
+    if merge:
+        return _sanitize_notes([n.model_copy(deep=True) for n in notes] + generated)
+    return _sanitize_notes(generated)
+
+
+def _apply_cc_modulator(
+    notes: list[NoteEvent],
+    cc_events: list[CCEvent],
+    pitch_bends: list[PitchBendEvent],
+    *,
+    controller: int = 1,
+    waveform: str = "sine",
+    rate_beats: float = 4.0,
+    min_value: int = 0,
+    max_value: int = 127,
+    step_beats: float = 0.25,
+    start_beat: float = 0.0,
+    end_beat: float | None = None,
+    phase: float = 0.0,
+    channel: int = 0,
+    emit_pitch_bend: bool = False,
+    semitone_range: float = 2.0,
+    merge: bool = True,
+    seed: int = 0,
+) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
+    errs = _validate_cc_modulator_params(
+        controller=controller,
+        waveform=waveform,
+        rate_beats=rate_beats,
+        min_value=min_value,
+        max_value=max_value,
+        step_beats=step_beats,
+        start_beat=start_beat,
+        end_beat=end_beat,
+        phase=phase,
+        channel=channel,
+        emit_pitch_bend=emit_pitch_bend,
+        semitone_range=semitone_range,
+        merge=merge,
+    )
+    if errs:
+        raise ValueError(errs[0][1])
+
+    from vibewhl.core.modulation import LFO, emit_midi_cc, emit_midi_pitch_bend
+    from vibewhl.core.timeline import Timeline
+
+    tl = Timeline(bpm=120.0)
+    # 120 BPM = 2 beats/sec -> rate_hz = 2.0 / rate_beats
+    rate_hz = 2.0 / max(1e-4, float(rate_beats))
+    lfo = LFO(
+        rate_hz=rate_hz,
+        waveform=str(waveform).strip().lower(),  # type: ignore[arg-type]
+        phase=float(phase),
+        bipolar=True,
+        seed=int(seed),
+    )
+    inferred_end = (
+        max((float(n.start_beat) + float(n.duration_beats) for n in notes), default=4.0)
+        if end_beat is None
+        else float(end_beat)
+    )
+    out_notes = [n.model_copy(deep=True) for n in notes]
+    if emit_pitch_bend:
+        new_bends = emit_midi_pitch_bend(
+            lfo,
+            tl,
+            start_beat=float(start_beat),
+            end_beat=inferred_end,
+            step_beats=float(step_beats),
+            semitone_range=float(semitone_range),
+            channel=int(channel),
+        )
+        out_bends = (_copy_bends(pitch_bends) + new_bends) if merge else new_bends
+        return out_notes, _copy_cc(cc_events), _sanitize_bends(out_bends)
+
+    new_ccs = emit_midi_cc(
+        lfo,
+        tl,
+        controller=int(controller),
+        start_beat=float(start_beat),
+        end_beat=inferred_end,
+        step_beats=float(step_beats),
+        min_value=int(min_value),
+        max_value=int(max_value),
+        channel=int(channel),
+    )
+    out_cc = (_copy_cc(cc_events) + new_ccs) if merge else new_ccs
+    return out_notes, _sanitize_cc(out_cc), _copy_bends(pitch_bends)
 
 
 # ------------------------------------------------------------------ MidiFXStage & MidiFXChain
@@ -3036,6 +3755,280 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         )
 
     euclidean = euclidean_generator
+
+    def strum(
+        self,
+        *,
+        spread_beats: float = 0.06,
+        direction: Literal["down", "up", "alternate", "random"] = "down",
+        velocity_ramp: float = -0.08,
+        chord_window_beats: float = 0.02,
+        preserve_end: bool = True,
+        seed: int | None = None,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Stagger simultaneous chord notes into realistic strums."""
+        errs = _validate_strum_params(
+            spread_beats=spread_beats,
+            direction=direction,
+            velocity_ramp=velocity_ramp,
+            chord_window_beats=chord_window_beats,
+            preserve_end=preserve_end,
+        )
+        if errs:
+            raise ValueError(errs[0][1])
+        return self._add_builtin(
+            _apply_strum,
+            "strum",
+            {
+                "spread_beats": float(spread_beats),
+                "direction": str(direction).strip().lower(),
+                "velocity_ramp": float(velocity_ramp),
+                "chord_window_beats": float(chord_window_beats),
+                "preserve_end": bool(preserve_end),
+            },
+            enabled=enabled,
+            name=name,
+            seed=seed,
+        )
+
+    def melody_generator(
+        self,
+        *,
+        key: Key | str = "C",
+        mode: str = "minor",
+        bars: float = 2.0,
+        beats_per_bar: float = 4.0,
+        step_beats: float = 0.5,
+        density: float = 0.7,
+        low_pitch: int = 60,
+        high_pitch: int = 79,
+        max_leap: int = 5,
+        velocity: int = 96,
+        gate: float = 0.85,
+        channel: int = 0,
+        merge: bool = False,
+        seed: int | None = None,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Generate a deterministic scale-aware melodic phrase."""
+        errs = _validate_melody_generator_params(
+            key=key,
+            mode=mode,
+            bars=bars,
+            beats_per_bar=beats_per_bar,
+            step_beats=step_beats,
+            density=density,
+            low_pitch=low_pitch,
+            high_pitch=high_pitch,
+            max_leap=max_leap,
+            velocity=velocity,
+            gate=gate,
+            channel=channel,
+            merge=merge,
+        )
+        if errs:
+            raise ValueError(errs[0][1])
+        return self._add_builtin(
+            _apply_melody_generator,
+            "melody_generator",
+            {
+                "key": key,
+                "mode": str(mode),
+                "bars": float(bars),
+                "beats_per_bar": float(beats_per_bar),
+                "step_beats": float(step_beats),
+                "density": float(density),
+                "low_pitch": int(low_pitch),
+                "high_pitch": int(high_pitch),
+                "max_leap": int(max_leap),
+                "velocity": int(velocity),
+                "gate": float(gate),
+                "channel": int(channel),
+                "merge": bool(merge),
+            },
+            enabled=enabled,
+            name=name,
+            seed=seed,
+        )
+
+    def chord_stacks(
+        self,
+        *,
+        intervals: Sequence[int] | None = None,
+        scale_degrees: Sequence[int] | None = None,
+        key: Key | str = "C",
+        mode: str = "major",
+        spread_octaves: int = 0,
+        drop_voicing: int = 0,
+        velocity_scale: float = 0.9,
+        include_root: bool = True,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Stack chromatic intervals or diatonic scale degrees onto incoming notes."""
+        errs = _validate_chord_stacks_params(
+            intervals=intervals,
+            scale_degrees=scale_degrees,
+            key=key,
+            mode=mode,
+            spread_octaves=spread_octaves,
+            drop_voicing=drop_voicing,
+            velocity_scale=velocity_scale,
+            include_root=include_root,
+        )
+        if errs:
+            raise ValueError(errs[0][1])
+        return self._add_builtin(
+            _apply_chord_stacks,
+            "chord_stacks",
+            {
+                "intervals": None if intervals is None else [int(i) for i in intervals],
+                "scale_degrees": None
+                if scale_degrees is None
+                else [int(d) for d in scale_degrees],
+                "key": key,
+                "mode": str(mode),
+                "spread_octaves": int(spread_octaves),
+                "drop_voicing": int(drop_voicing),
+                "velocity_scale": float(velocity_scale),
+                "include_root": bool(include_root),
+            },
+            enabled=enabled,
+            name=name,
+        )
+
+    def rhythm_generator(
+        self,
+        *,
+        pattern: Sequence[int | float] | str | None = None,
+        steps: int = 16,
+        pulses: int = 5,
+        step_beats: float = 0.25,
+        bars: float = 1.0,
+        beats_per_bar: float = 4.0,
+        pitch: int = 36,
+        velocity: int = 100,
+        accent_velocity: int = 120,
+        gate: float = 0.8,
+        density: float = 1.0,
+        channel: int = 0,
+        merge: bool = False,
+        seed: int | None = None,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Generate a deterministic rhythmic grid or accented Euclidean pattern."""
+        errs = _validate_rhythm_generator_params(
+            pattern=pattern,
+            steps=steps,
+            pulses=pulses,
+            step_beats=step_beats,
+            bars=bars,
+            beats_per_bar=beats_per_bar,
+            pitch=pitch,
+            velocity=velocity,
+            accent_velocity=accent_velocity,
+            gate=gate,
+            density=density,
+            channel=channel,
+            merge=merge,
+        )
+        if errs:
+            raise ValueError(errs[0][1])
+        pat_val: list[int] | str | None
+        if isinstance(pattern, str):
+            pat_val = pattern
+        elif pattern is not None:
+            pat_val = [int(v) for v in pattern]
+        else:
+            pat_val = None
+        return self._add_builtin(
+            _apply_rhythm_generator,
+            "rhythm_generator",
+            {
+                "pattern": pat_val,
+                "steps": int(steps),
+                "pulses": int(pulses),
+                "step_beats": float(step_beats),
+                "bars": float(bars),
+                "beats_per_bar": float(beats_per_bar),
+                "pitch": int(pitch),
+                "velocity": int(velocity),
+                "accent_velocity": int(accent_velocity),
+                "gate": float(gate),
+                "density": float(density),
+                "channel": int(channel),
+                "merge": bool(merge),
+            },
+            enabled=enabled,
+            name=name,
+            seed=seed,
+        )
+
+    def cc_modulator(
+        self,
+        *,
+        controller: int = 1,
+        waveform: Literal["sine", "tri", "saw", "square", "sh"] = "sine",
+        rate_beats: float = 4.0,
+        min_value: int = 0,
+        max_value: int = 127,
+        step_beats: float = 0.25,
+        start_beat: float = 0.0,
+        end_beat: float | None = None,
+        phase: float = 0.0,
+        channel: int = 0,
+        emit_pitch_bend: bool = False,
+        semitone_range: float = 2.0,
+        merge: bool = True,
+        seed: int | None = None,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Emit beat-grid MIDI CC or pitch-bend modulation events from an LFO."""
+        errs = _validate_cc_modulator_params(
+            controller=controller,
+            waveform=waveform,
+            rate_beats=rate_beats,
+            min_value=min_value,
+            max_value=max_value,
+            step_beats=step_beats,
+            start_beat=start_beat,
+            end_beat=end_beat,
+            phase=phase,
+            channel=channel,
+            emit_pitch_bend=emit_pitch_bend,
+            semitone_range=semitone_range,
+            merge=merge,
+        )
+        if errs:
+            raise ValueError(errs[0][1])
+        return self._add_builtin(
+            _apply_cc_modulator,
+            "cc_modulator",
+            {
+                "controller": int(controller),
+                "waveform": str(waveform).strip().lower(),
+                "rate_beats": float(rate_beats),
+                "min_value": int(min_value),
+                "max_value": int(max_value),
+                "step_beats": float(step_beats),
+                "start_beat": float(start_beat),
+                "end_beat": None if end_beat is None else float(end_beat),
+                "phase": float(phase),
+                "channel": int(channel),
+                "emit_pitch_bend": bool(emit_pitch_bend),
+                "semitone_range": float(semitone_range),
+                "merge": bool(merge),
+            },
+            enabled=enabled,
+            name=name,
+            seed=seed,
+            stream_aware=True,
+        )
 
     # -------------------------------------------------------------- Execution
 

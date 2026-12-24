@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 from vibewhl.core.catalog import Param, parse_faust_hsliders
 from vibewhl.instruments._faust_stereo import FAUST_MS_WIDEN_DEF
+from vibewhl.instruments._voice_mod import VALID_VOICE_MODES, SynthModRoute
 from vibewhl.instruments.faust_synths import Synth
 from vibewhl.instruments.protocol import ParameterSpec
 
@@ -45,7 +46,9 @@ _SOFT_LIM_FAUST = (
 )
 
 VALID_OSC_WAVEFORMS = ("saw", "square", "pwm", "tri", "sine")
+VALID_FM_OP_WAVEFORMS = ("sine", "tri", "saw", "square")
 VALID_FILTER_MODES = ("lp12", "lp24", "hp12", "bp12")
+VALID_FM_FILTER_MODES = ("off", "lp12", "lp24", "hp12", "bp12")
 VALID_LFO_WAVEFORMS = ("sine", "tri", "saw", "square")
 VALID_NOISE_TYPES = ("white", "pink")
 VALID_VIBRATO_MODES = ("off", "vibrato", "chorus")
@@ -72,6 +75,10 @@ _SOURCE_ALIASES: dict[str, str] = {
     "brightness": "cc74",
     "cc11": "cc11",
     "expression": "cc11",
+    "pressure": "pressure",
+    "aftertouch": "pressure",
+    "timbre": "timbre",
+    "slide": "timbre",
 }
 
 _SUBTRACTIVE_SOURCES = frozenset(
@@ -85,6 +92,8 @@ _SUBTRACTIVE_SOURCES = frozenset(
         "cc1",
         "cc74",
         "cc11",
+        "pressure",
+        "timbre",
     }
 )
 _SUBTRACTIVE_TARGETS: dict[str, str] = {
@@ -112,6 +121,8 @@ _FM_SOURCES = frozenset(
         "cc1",
         "cc74",
         "cc11",
+        "pressure",
+        "timbre",
     }
 )
 _FM_TARGETS: dict[str, str] = {
@@ -122,6 +133,7 @@ _FM_TARGETS: dict[str, str] = {
     "op2_level": "op2_level",
     "op3_level": "op3_level",
     "op4_level": "op4_level",
+    "cutoff": "cutoff",
     "level": "level",
     "amp": "level",
 }
@@ -154,27 +166,6 @@ DRAWBAR_RATIOS: tuple[float, ...] = (0.5, 1.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0
 
 
 @dataclass(frozen=True)
-class SynthModRoute:
-    """Declarative modulation matrix route for `SubtractiveSynth` and `FMSynth`.
-
-    Attributes:
-        source: Modulation source name (e.g. ``"velocity"``, ``"keytrack"``,
-            ``"filter_env"``, ``"lfo1"``, ``"lfo2"``, ``"cc1"``, ``"cc74"``).
-        target: Modulation destination name (e.g. ``"pitch"``, ``"pw"``,
-            ``"cutoff"``, ``"resonance"``, ``"op2_level"``).
-        amount: Bipolar modulation depth (typically ``-1.0..1.0``). Exposed as
-            an automatable Faust slider ``mod_<index>_amt``.
-        via: Optional secondary scaling source (e.g. ``"cc1"`` for mod-wheel
-            scaled LFO vibrato).
-    """
-
-    source: str
-    target: str
-    amount: float = 0.0
-    via: str | None = None
-
-
-@dataclass(frozen=True)
 class FMOperator:
     """Configuration for a single FM phase-modulation operator."""
 
@@ -187,6 +178,7 @@ class FMOperator:
     sustain: float = 0.6
     release: float = 0.25
     feedback: float = 0.0
+    waveform: str = "sine"
 
 
 def _normalize_mod_routes(
@@ -283,10 +275,11 @@ def _build_mod_matrix_faust(
     cc_used: set[str] = set()
     target_terms: dict[str, list[str]] = {t: [] for t in targets}
 
+    _expressive_sliders = ("cc1", "cc74", "cc11", "pressure", "timbre")
     for idx, (src, tgt, via) in enumerate(route_topology):
-        if src in ("cc1", "cc74", "cc11"):
+        if src in _expressive_sliders:
             cc_used.add(src)
-        if via in ("cc1", "cc74", "cc11"):
+        if via in _expressive_sliders:
             cc_used.add(via)
         amt_var = f"mod_{idx}_amt"
         sliders.append(f'{amt_var} = hslider("{amt_var}", 0.0, -2.0, 2.0, 0.001);')
@@ -298,7 +291,11 @@ def _build_mod_matrix_faust(
 
     cc_sliders: list[str] = []
     for cc_name in sorted(cc_used):
-        default_val = 1.0 if cc_name == "cc11" else (0.5 if cc_name == "cc74" else 0.0)
+        default_val = (
+            1.0
+            if cc_name == "cc11"
+            else (0.5 if cc_name in ("cc74", "timbre") else 0.0)
+        )
         cc_sliders.append(
             f'{cc_name} = hslider("{cc_name}", {default_val}, 0.0, 1.0, 0.001) : si.smooth(ba.tau2pole(0.005));'
         )
@@ -418,9 +415,28 @@ def _build_subtractive_dsp(topology_key: tuple[Any, ...]) -> str:
         det_expr = f"pow(2.0, ({pos:.6f} * unison_detune_cents) / 1200.0)"
         f1_expr = f"(base_freq * {det_expr})"
         f2_expr = f"(osc2_base_freq * {det_expr})"
-        o1 = _faust_osc_expr(osc1_wf, f1_expr, "eff_pw1")
-        o2 = _faust_osc_expr(osc2_wf, f2_expr, "eff_pw2")
-        unison_lines.append(f"u_{u} = ({o1} * osc1_level + {o2} * osc2_level);")
+        o2_raw = _faust_osc_expr(osc2_wf, f2_expr, "eff_pw2")
+        unison_lines.append(
+            f"p1_{u} = os.phasor(1.0, max(20.0, min(0.42 * ma.SR, {f1_expr})));"
+        )
+        unison_lines.append(
+            f"sync_r_{u} = max(1.0, min(16.0, {f2_expr} / max(20.0, {f1_expr})));"
+        )
+        unison_lines.append(
+            f"sync_ph_{u} = (p1_{u} * sync_r_{u}) - floor(p1_{u} * sync_r_{u});"
+        )
+        unison_lines.append(
+            f"o2_sync_{u} = (2.0 * sync_ph_{u} - 1.0) * (0.5 - 0.5 * cos(2.0 * ma.PI * p1_{u}));"
+        )
+        unison_lines.append(
+            f"o2_{u} = ({o2_raw}) * (1.0 - osc_sync) + o2_sync_{u} * osc_sync;"
+        )
+        f1_fm_expr = f"({f1_expr} * (1.0 + o2_{u} * osc_fm_amount * 2.5))"
+        o1 = _faust_osc_expr(osc1_wf, f1_fm_expr, "eff_pw1")
+        unison_lines.append(f"o1_{u} = {o1};")
+        unison_lines.append(
+            f"u_{u} = (o1_{u} * osc1_level + o2_{u} * osc2_level + o1_{u} * o2_{u} * ring_mod_amount);"
+        )
         if u_count == 1:
             l_terms.append(f"u_{u}")
             r_terms.append(f"u_{u}")
@@ -465,6 +481,9 @@ def _build_subtractive_dsp(topology_key: tuple[Any, ...]) -> str:
         'osc2_detune_cents = hslider("osc2_detune_cents", 7.0, -100.0, 100.0, 0.1);',
         'osc1_pw = hslider("osc1_pw", 0.5, 0.05, 0.95, 0.001) : si.smooth(ba.tau2pole(0.005));',
         'osc2_pw = hslider("osc2_pw", 0.5, 0.05, 0.95, 0.001) : si.smooth(ba.tau2pole(0.005));',
+        'osc_sync = hslider("osc_sync", 0.0, 0.0, 1.0, 0.001) : si.smooth(ba.tau2pole(0.005));',
+        'osc_fm_amount = hslider("osc_fm_amount", 0.0, 0.0, 1.0, 0.001) : si.smooth(ba.tau2pole(0.005));',
+        'ring_mod_amount = hslider("ring_mod_amount", 0.0, 0.0, 1.0, 0.001) : si.smooth(ba.tau2pole(0.005));',
         'sub_level = hslider("sub_level", 0.25, 0.0, 1.5, 0.001);',
         'noise_level = hslider("noise_level", 0.0, 0.0, 1.0, 0.001);',
         'unison_detune_cents = hslider("unison_detune_cents", 10.0, 0.0, 60.0, 0.1);',
@@ -766,6 +785,36 @@ class SubtractiveSynth(_ParameterizedFaustSynth):
                 description="Oscillator 2 pulse width",
             ),
         ] = _UNSET,
+        osc_sync: Annotated[
+            float,
+            Param(
+                min=0.0,
+                max=1.0,
+                step=0.001,
+                unit="ratio",
+                description="Oscillator 2 hard-sync blend to Oscillator 1",
+            ),
+        ] = _UNSET,
+        osc_fm_amount: Annotated[
+            float,
+            Param(
+                min=0.0,
+                max=1.0,
+                step=0.001,
+                unit="ratio",
+                description="Linear FM depth from Oscillator 2 to Oscillator 1",
+            ),
+        ] = _UNSET,
+        ring_mod_amount: Annotated[
+            float,
+            Param(
+                min=0.0,
+                max=1.0,
+                step=0.001,
+                unit="ratio",
+                description="Ring modulation blend between Oscillator 1 and Oscillator 2",
+            ),
+        ] = _UNSET,
         sub_waveform: Annotated[
             str,
             Param(choices=VALID_OSC_WAVEFORMS, description="Sub-oscillator waveform"),
@@ -1012,6 +1061,23 @@ class SubtractiveSynth(_ParameterizedFaustSynth):
                 description="Oversampling factor",
             ),
         ] = 4,
+        voice_mode: Annotated[
+            str,
+            Param(
+                choices=VALID_VOICE_MODES,
+                description="Voice allocation mode (poly, mono, legato, retrigger)",
+            ),
+        ] = "poly",
+        glide_ms: Annotated[
+            float,
+            Param(
+                min=0.0,
+                max=5000.0,
+                step=1.0,
+                unit="ms",
+                description="Portamento glide time in milliseconds",
+            ),
+        ] = 0.0,
     ) -> None:
         raw_cfg: dict[str, Any] = {
             "osc1_waveform": osc1_waveform,
@@ -1022,6 +1088,9 @@ class SubtractiveSynth(_ParameterizedFaustSynth):
             "osc2_detune_cents": osc2_detune_cents,
             "osc1_pw": osc1_pw,
             "osc2_pw": osc2_pw,
+            "osc_sync": osc_sync,
+            "osc_fm_amount": osc_fm_amount,
+            "ring_mod_amount": ring_mod_amount,
             "sub_waveform": sub_waveform,
             "sub_level": sub_level,
             "sub_octave": sub_octave,
@@ -1134,6 +1203,9 @@ class SubtractiveSynth(_ParameterizedFaustSynth):
             "osc2_detune_cents": float(cfg["osc2_detune_cents"]),
             "osc1_pw": float(cfg["osc1_pw"]),
             "osc2_pw": float(cfg["osc2_pw"]),
+            "osc_sync": float(cfg["osc_sync"]),
+            "osc_fm_amount": float(cfg["osc_fm_amount"]),
+            "ring_mod_amount": float(cfg["ring_mod_amount"]),
             "sub_level": float(cfg["sub_level"]),
             "noise_level": float(cfg["noise_level"]),
             "unison_detune_cents": float(cfg["unison_detune_cents"]),
@@ -1164,6 +1236,8 @@ class SubtractiveSynth(_ParameterizedFaustSynth):
             params=slider_params,
             num_voices=num_voices,
             oversample=oversample,
+            voice_mode=voice_mode,
+            glide_ms=glide_ms,
         )
 
     def inspect(self) -> dict[str, Any]:
@@ -1191,6 +1265,8 @@ class SubtractiveSynth(_ParameterizedFaustSynth):
             "filter_mode": str(filter_mode),
             "lfo1_waveform": str(lfo1_wf),
             "lfo2_waveform": str(lfo2_wf),
+            "voice_mode": str(self.voice_mode),
+            "glide_ms": float(self.glide_ms),
             "mod_routes": self._serialize_mod_routes(self.mod_routes),
         }
 
@@ -1247,6 +1323,8 @@ class SubtractiveSynth(_ParameterizedFaustSynth):
             "mod_routes": _serialize_mod_routes(self.mod_routes, self.params),
             "num_voices": int(self.num_voices),
             "oversample": int(self.oversample),
+            "voice_mode": str(self.voice_mode),
+            "glide_ms": float(self.glide_ms),
         }
         for key, val in self.params.items():
             if not key.startswith("mod_"):
@@ -1303,6 +1381,9 @@ _SUBTRACTIVE_DEFAULTS: dict[str, Any] = {
     "osc2_detune_cents": 7.0,
     "osc1_pw": 0.5,
     "osc2_pw": 0.5,
+    "osc_sync": 0.0,
+    "osc_fm_amount": 0.0,
+    "ring_mod_amount": 0.0,
     "sub_waveform": "sine",
     "sub_level": 0.25,
     "sub_octave": -1,
@@ -1339,14 +1420,38 @@ _SUBTRACTIVE_DEFAULTS: dict[str, Any] = {
 # ===========================================================================
 
 
+def _fm_op_wave_expr(waveform: str, phase_expr: str) -> str:
+    wf = str(waveform).strip().lower()
+    if wf == "sine":
+        return f"sin(2.0 * ma.PI * ({phase_expr}))"
+    if wf == "tri":
+        return f"_fm_tri({phase_expr})"
+    if wf == "saw":
+        return f"_fm_saw({phase_expr})"
+    if wf == "square":
+        return f"_fm_sq({phase_expr})"
+    raise ValueError(
+        f"Unsupported FM operator waveform '{waveform}'. Valid: {VALID_FM_OP_WAVEFORMS}"
+    )
+
+
 def _build_fm_dsp(topology_key: tuple[Any, ...]) -> str:
     with _TOPOLOGY_DSP_CACHE_LOCK:
         cached = _TOPOLOGY_DSP_CACHE.get(topology_key)
         if cached is not None:
             return cached
 
-    (_kind, algorithm, lfo1_wf, lfo2_wf, route_topology) = topology_key
+    (
+        _kind,
+        algorithm,
+        lfo1_wf,
+        lfo2_wf,
+        op_waveforms,
+        filter_mode,
+        route_topology,
+    ) = topology_key
     algo_id = int(algorithm)
+    op1_wf, op2_wf, op3_wf, op4_wf = op_waveforms
 
     mod_sliders, mod_exprs = _build_mod_matrix_faust(
         route_topology,
@@ -1358,6 +1463,7 @@ def _build_fm_dsp(topology_key: tuple[Any, ...]) -> str:
             "op2_level",
             "op3_level",
             "op4_level",
+            "cutoff",
             "level",
         ),
     )
@@ -1400,89 +1506,131 @@ def _build_fm_dsp(topology_key: tuple[Any, ...]) -> str:
             ]
         )
 
+    op4_wave_chain = {
+        "sine": "*(2.0 * ma.PI) : sin",
+        "tri": "_fm_tri",
+        "saw": "_fm_saw",
+        "square": "_fm_sq",
+    }[op4_wf]
+
     # Operator 4 self-feedback (2-sample averaged to suppress Nyquist bifurcation;
-    # bounded in [-1, 1] by sin, fb_amt clamped <= 0.92)
+    # bounded in [-1, 1], fb_amt clamped <= 0.92)
     routing_lines: list[str] = [
+        "_fm_wrap(p) = p - floor(p);",
+        "_fm_tri(p) = 1.0 - 4.0 * abs(_fm_wrap(p) - 0.5);",
+        "_fm_saw(p) = 2.0 * _fm_wrap(p) - 1.0;",
+        "_fm_sq(p) = ma.tanh(4.0 * sin(2.0 * ma.PI * p));",
         "fb_clamped = max(0.0, min(0.92, feedback + mod_feedback));",
         "mod_scale = max(0.0, min(8.0, mod_index + mod_mod_index * 4.0)) * 0.5;",
-        "op4_raw = (+(op4_ph) : *(2.0 * ma.PI) : sin) ~ ((_ <: _, mem) : + : *(0.5) : *(fb_clamped * 0.45));",
+        f"op4_raw = (+(op4_ph) : {op4_wave_chain}) ~ ((_ <: _, mem) : + : *(0.5) : *(fb_clamped * 0.45));",
         "op4 = op4_raw * op4_amp;",
     ]
 
     if algo_id == 1:  # 4 -> 3 -> 2 -> 1
         routing_lines.extend(
             [
-                "op3 = sin(2.0 * ma.PI * (op3_ph + op4 * mod_scale)) * op3_amp;",
-                "op2 = sin(2.0 * ma.PI * (op2_ph + op3 * mod_scale)) * op2_amp;",
-                "op1 = sin(2.0 * ma.PI * (op1_ph + op2 * mod_scale)) * op1_amp;",
+                f"op3 = {_fm_op_wave_expr(op3_wf, 'op3_ph + op4 * mod_scale')} * op3_amp;",
+                f"op2 = {_fm_op_wave_expr(op2_wf, 'op2_ph + op3 * mod_scale')} * op2_amp;",
+                f"op1 = {_fm_op_wave_expr(op1_wf, 'op1_ph + op2 * mod_scale')} * op1_amp;",
                 "carrier_sum = op1;",
             ]
         )
     elif algo_id == 2:  # (4 + 3) -> 2 -> 1
         routing_lines.extend(
             [
-                "op3 = sin(2.0 * ma.PI * op3_ph) * op3_amp;",
-                "op2 = sin(2.0 * ma.PI * (op2_ph + (op4 + op3) * mod_scale)) * op2_amp;",
-                "op1 = sin(2.0 * ma.PI * (op1_ph + op2 * mod_scale)) * op1_amp;",
+                f"op3 = {_fm_op_wave_expr(op3_wf, 'op3_ph')} * op3_amp;",
+                f"op2 = {_fm_op_wave_expr(op2_wf, 'op2_ph + (op4 + op3) * mod_scale')} * op2_amp;",
+                f"op1 = {_fm_op_wave_expr(op1_wf, 'op1_ph + op2 * mod_scale')} * op1_amp;",
                 "carrier_sum = op1;",
             ]
         )
     elif algo_id == 3:  # (3 -> 2) + 4 -> 1
         routing_lines.extend(
             [
-                "op3 = sin(2.0 * ma.PI * op3_ph) * op3_amp;",
-                "op2 = sin(2.0 * ma.PI * (op2_ph + op3 * mod_scale)) * op2_amp;",
-                "op1 = sin(2.0 * ma.PI * (op1_ph + (op2 + op4) * mod_scale)) * op1_amp;",
+                f"op3 = {_fm_op_wave_expr(op3_wf, 'op3_ph')} * op3_amp;",
+                f"op2 = {_fm_op_wave_expr(op2_wf, 'op2_ph + op3 * mod_scale')} * op2_amp;",
+                f"op1 = {_fm_op_wave_expr(op1_wf, 'op1_ph + (op2 + op4) * mod_scale')} * op1_amp;",
                 "carrier_sum = op1;",
             ]
         )
     elif algo_id == 4:  # 4 -> (3, 2) -> 1
         routing_lines.extend(
             [
-                "op3 = sin(2.0 * ma.PI * (op3_ph + op4 * mod_scale)) * op3_amp;",
-                "op2 = sin(2.0 * ma.PI * (op2_ph + op4 * mod_scale)) * op2_amp;",
-                "op1 = sin(2.0 * ma.PI * (op1_ph + (op3 + op2) * mod_scale)) * op1_amp;",
+                f"op3 = {_fm_op_wave_expr(op3_wf, 'op3_ph + op4 * mod_scale')} * op3_amp;",
+                f"op2 = {_fm_op_wave_expr(op2_wf, 'op2_ph + op4 * mod_scale')} * op2_amp;",
+                f"op1 = {_fm_op_wave_expr(op1_wf, 'op1_ph + (op3 + op2) * mod_scale')} * op1_amp;",
                 "carrier_sum = op1;",
             ]
         )
     elif algo_id == 5:  # 4 -> 3, 2 -> 1 (dual pairs)
         routing_lines.extend(
             [
-                "op3 = sin(2.0 * ma.PI * (op3_ph + op4 * mod_scale)) * op3_amp;",
-                "op2 = sin(2.0 * ma.PI * op2_ph) * op2_amp;",
-                "op1 = sin(2.0 * ma.PI * (op1_ph + op2 * mod_scale)) * op1_amp;",
+                f"op3 = {_fm_op_wave_expr(op3_wf, 'op3_ph + op4 * mod_scale')} * op3_amp;",
+                f"op2 = {_fm_op_wave_expr(op2_wf, 'op2_ph')} * op2_amp;",
+                f"op1 = {_fm_op_wave_expr(op1_wf, 'op1_ph + op2 * mod_scale')} * op1_amp;",
                 "carrier_sum = (op1 + op3) * 0.65;",
             ]
         )
     elif algo_id == 6:  # 4 -> (1, 2, 3)
         routing_lines.extend(
             [
-                "op3 = sin(2.0 * ma.PI * (op3_ph + op4 * mod_scale)) * op3_amp;",
-                "op2 = sin(2.0 * ma.PI * (op2_ph + op4 * mod_scale)) * op2_amp;",
-                "op1 = sin(2.0 * ma.PI * (op1_ph + op4 * mod_scale)) * op1_amp;",
+                f"op3 = {_fm_op_wave_expr(op3_wf, 'op3_ph + op4 * mod_scale')} * op3_amp;",
+                f"op2 = {_fm_op_wave_expr(op2_wf, 'op2_ph + op4 * mod_scale')} * op2_amp;",
+                f"op1 = {_fm_op_wave_expr(op1_wf, 'op1_ph + op4 * mod_scale')} * op1_amp;",
                 "carrier_sum = (op1 + op2 + op3) * 0.5;",
             ]
         )
     elif algo_id == 7:  # 4 -> 3, 2, 1
         routing_lines.extend(
             [
-                "op3 = sin(2.0 * ma.PI * (op3_ph + op4 * mod_scale)) * op3_amp;",
-                "op2 = sin(2.0 * ma.PI * op2_ph) * op2_amp;",
-                "op1 = sin(2.0 * ma.PI * op1_ph) * op1_amp;",
+                f"op3 = {_fm_op_wave_expr(op3_wf, 'op3_ph + op4 * mod_scale')} * op3_amp;",
+                f"op2 = {_fm_op_wave_expr(op2_wf, 'op2_ph')} * op2_amp;",
+                f"op1 = {_fm_op_wave_expr(op1_wf, 'op1_ph')} * op1_amp;",
                 "carrier_sum = (op1 + op2 + op3) * 0.5;",
             ]
         )
     elif algo_id == 8:  # 4, 3, 2, 1 (additive parallel)
         routing_lines.extend(
             [
-                "op3 = sin(2.0 * ma.PI * op3_ph) * op3_amp;",
-                "op2 = sin(2.0 * ma.PI * op2_ph) * op2_amp;",
-                "op1 = sin(2.0 * ma.PI * op1_ph) * op1_amp;",
+                f"op3 = {_fm_op_wave_expr(op3_wf, 'op3_ph')} * op3_amp;",
+                f"op2 = {_fm_op_wave_expr(op2_wf, 'op2_ph')} * op2_amp;",
+                f"op1 = {_fm_op_wave_expr(op1_wf, 'op1_ph')} * op1_amp;",
                 "carrier_sum = (op1 + op2 + op3 + op4) * 0.4;",
             ]
         )
     else:
         raise ValueError(f"Unsupported FM algorithm {algo_id}. Valid: 1..8")
+
+    filter_sliders: list[str] = []
+    filter_lines: list[str] = []
+    if filter_mode == "off":
+        mono_post_filter = "mono_raw"
+    else:
+        filter_sliders = [
+            'cutoff = hslider("cutoff", 16000.0, 40.0, 16000.0, 1.0) : si.smooth(ba.tau2pole(0.005));',
+            'resonance = hslider("resonance", 0.15, 0.0, 0.92, 0.001) : si.smooth(ba.tau2pole(0.005));',
+        ]
+        if filter_mode == "lp12":
+            fm_filt_fn = "fi.resonlp(fm_fc, fm_q, 1.0)"
+        elif filter_mode == "lp24":
+            fm_filt_fn = (
+                "fi.resonlp(fm_fc, fm_q24, 1.0) : fi.resonlp(fm_fc, fm_q24, 1.0)"
+            )
+        elif filter_mode == "hp12":
+            fm_filt_fn = "fi.resonhp(fm_fc, fm_q, 1.0)"
+        elif filter_mode == "bp12":
+            fm_filt_fn = "fi.resonbp(fm_fc, fm_q, 1.0)"
+        else:
+            raise ValueError(
+                f"Unsupported FMSynth filter_mode '{filter_mode}'. Valid: {VALID_FM_FILTER_MODES}"
+            )
+        filter_lines = [
+            "fm_fc = max(35.0, min(16000.0, cutoff * pow(2.0, max(-6.0, min(6.0, mod_cutoff * 4.0)))));",
+            "fm_q = 0.707 + max(0.0, min(0.92, resonance)) * 7.2;",
+            "fm_q24 = 0.707 + max(0.0, min(0.92, resonance)) * 3.2;",
+            f"mono_filt = mono_raw : {fm_filt_fn};",
+        ]
+        mono_post_filter = "mono_filt"
 
     lines = [
         'declare name "fm_synth";',
@@ -1499,6 +1647,7 @@ def _build_fm_dsp(topology_key: tuple[Any, ...]) -> str:
         'lfo1_rate = hslider("lfo1_rate", 5.0, 0.05, 30.0, 0.01);',
         'lfo2_rate = hslider("lfo2_rate", 0.7, 0.05, 30.0, 0.01);',
         'master_level = hslider("master_level", 0.5, 0.0, 1.5, 0.001);',
+        *filter_sliders,
         *mod_sliders,
         "",
         *op_defs,
@@ -1513,9 +1662,10 @@ def _build_fm_dsp(topology_key: tuple[Any, ...]) -> str:
         *routing_lines,
         "",
         "lvl_mod = max(0.0, min(2.0, 1.0 + mod_level));",
-        "mono_out = carrier_sum * master_level * lvl_mod : fi.dcblocker;",
+        "mono_raw = carrier_sum * master_level * lvl_mod : fi.dcblocker;",
+        *filter_lines,
         FAUST_MS_WIDEN_DEF,
-        "process = _ms_widen(mono_out, stereo_spread * 0.45);",
+        f"process = _ms_widen({mono_post_filter}, stereo_spread * 0.45);",
         _SOFT_LIM_FAUST,
         "effect = _soft_lim, _soft_lim;",
     ]
@@ -1793,9 +1943,27 @@ def _coerce_fm_operator(
     if op is None:
         return fallback
     if isinstance(op, FMOperator):
+        wf = str(op.waveform).strip().lower()
+        if wf not in VALID_FM_OP_WAVEFORMS:
+            raise ValueError(
+                f"Invalid FMOperator waveform '{op.waveform}'. Valid: {VALID_FM_OP_WAVEFORMS}"
+            )
+        if wf != op.waveform:
+            return FMOperator(
+                ratio=op.ratio,
+                detune_cents=op.detune_cents,
+                level=op.level,
+                velocity_sens=op.velocity_sens,
+                attack=op.attack,
+                decay=op.decay,
+                sustain=op.sustain,
+                release=op.release,
+                feedback=op.feedback,
+                waveform=wf,
+            )
         return op
     if isinstance(op, Mapping):
-        base = {
+        base: dict[str, Any] = {
             "ratio": fallback.ratio,
             "detune_cents": fallback.detune_cents,
             "level": fallback.level,
@@ -1805,8 +1973,18 @@ def _coerce_fm_operator(
             "sustain": fallback.sustain,
             "release": fallback.release,
             "feedback": fallback.feedback,
+            "waveform": fallback.waveform,
         }
-        base.update({k: float(v) for k, v in op.items()})
+        for k, v in op.items():
+            if k == "waveform":
+                wf = str(v).strip().lower()
+                if wf not in VALID_FM_OP_WAVEFORMS:
+                    raise ValueError(
+                        f"Invalid FMOperator waveform '{v}'. Valid: {VALID_FM_OP_WAVEFORMS}"
+                    )
+                base[k] = wf
+            else:
+                base[k] = float(v)
         return FMOperator(**base)
     raise TypeError(f"FM operator must be FMOperator or dict, got {type(op)}")
 
@@ -1915,6 +2093,33 @@ class FMSynth(_ParameterizedFaustSynth):
                 description="Master output gain",
             ),
         ] = _UNSET,
+        filter_mode: Annotated[
+            str,
+            Param(
+                choices=VALID_FM_FILTER_MODES,
+                description="Optional post-FM multimode filter (off, lp12, lp24, hp12, bp12)",
+            ),
+        ] = _UNSET,
+        cutoff: Annotated[
+            float,
+            Param(
+                min=40.0,
+                max=16000.0,
+                step=1.0,
+                unit="Hz",
+                description="Optional post-FM filter cutoff frequency",
+            ),
+        ] = _UNSET,
+        resonance: Annotated[
+            float,
+            Param(
+                min=0.0,
+                max=0.92,
+                step=0.001,
+                unit="ratio",
+                description="Optional post-FM filter resonance",
+            ),
+        ] = _UNSET,
         mod_routes: Sequence[SynthModRoute | Mapping[str, Any]] | None = _UNSET,
         num_voices: Annotated[
             int,
@@ -1936,6 +2141,23 @@ class FMSynth(_ParameterizedFaustSynth):
                 description="Oversampling factor",
             ),
         ] = 4,
+        voice_mode: Annotated[
+            str,
+            Param(
+                choices=VALID_VOICE_MODES,
+                description="Voice allocation mode (poly, mono, legato, retrigger)",
+            ),
+        ] = "poly",
+        glide_ms: Annotated[
+            float,
+            Param(
+                min=0.0,
+                max=5000.0,
+                step=1.0,
+                unit="ms",
+                description="Portamento glide time in milliseconds",
+            ),
+        ] = 0.0,
     ) -> None:
         base_ops = (
             FMOperator(
@@ -2043,6 +2265,25 @@ class FMSynth(_ParameterizedFaustSynth):
             if master_level is not _UNSET
             else preset_cfg.get("master_level", 0.5)
         )
+        eff_filter_mode = (
+            str(
+                filter_mode
+                if filter_mode is not _UNSET
+                else preset_cfg.get("filter_mode", "off")
+            )
+            .strip()
+            .lower()
+        )
+        if eff_filter_mode not in VALID_FM_FILTER_MODES:
+            raise ValueError(
+                f"Invalid FMSynth filter_mode '{eff_filter_mode}'. Valid: {VALID_FM_FILTER_MODES}"
+            )
+        eff_cutoff = float(
+            cutoff if cutoff is not _UNSET else preset_cfg.get("cutoff", 16000.0)
+        )
+        eff_resonance = float(
+            resonance if resonance is not _UNSET else preset_cfg.get("resonance", 0.15)
+        )
         eff_routes_raw = (
             mod_routes if mod_routes is not _UNSET else preset_cfg.get("mod_routes")
         )
@@ -2063,6 +2304,7 @@ class FMSynth(_ParameterizedFaustSynth):
 
         self.algorithm: int = eff_algo
         self.algorithm_name: str = FM_ALGORITHMS[eff_algo]
+        self.filter_mode: str = eff_filter_mode
         self.operators: tuple[FMOperator, FMOperator, FMOperator, FMOperator] = (
             eff_op1,
             eff_op2,
@@ -2070,7 +2312,16 @@ class FMSynth(_ParameterizedFaustSynth):
             eff_op4,
         )
         self.mod_routes: tuple[SynthModRoute, ...] = routes
-        self.topology_key = ("fm", eff_algo, eff_lfo1_wf, eff_lfo2_wf, route_topology)
+        op_waveforms = tuple(op.waveform for op in self.operators)
+        self.topology_key = (
+            "fm",
+            eff_algo,
+            eff_lfo1_wf,
+            eff_lfo2_wf,
+            op_waveforms,
+            eff_filter_mode,
+            route_topology,
+        )
         dsp_code = _build_fm_dsp(self.topology_key)
 
         slider_params: dict[str, float] = {
@@ -2081,6 +2332,9 @@ class FMSynth(_ParameterizedFaustSynth):
             "lfo2_rate": float(eff_lfo2_rate),
             "master_level": float(eff_master),
         }
+        if eff_filter_mode != "off":
+            slider_params["cutoff"] = float(eff_cutoff)
+            slider_params["resonance"] = float(eff_resonance)
         for idx, op in enumerate(self.operators, start=1):
             slider_params[f"op{idx}_ratio"] = float(op.ratio)
             slider_params[f"op{idx}_detune"] = float(op.detune_cents)
@@ -2099,19 +2353,33 @@ class FMSynth(_ParameterizedFaustSynth):
             params=slider_params,
             num_voices=num_voices,
             oversample=oversample,
+            voice_mode=voice_mode,
+            glide_ms=glide_ms,
         )
 
     def inspect(self) -> dict[str, Any]:
         """Return read-only FM algorithm, operator topology, and modulation routes."""
-        (_kind, _algo, lfo1_wf, lfo2_wf, _route_topology) = self.topology_key
+        (
+            _kind,
+            _algo,
+            lfo1_wf,
+            lfo2_wf,
+            _op_waveforms,
+            filter_mode,
+            _route_topology,
+        ) = self.topology_key
         return {
             "algorithm": int(self.algorithm),
             "algorithm_name": str(self.algorithm_name),
+            "filter_mode": str(filter_mode),
             "lfo1_waveform": str(lfo1_wf),
             "lfo2_waveform": str(lfo2_wf),
+            "voice_mode": str(self.voice_mode),
+            "glide_ms": float(self.glide_ms),
             "operators": [
                 {
                     "index": idx,
+                    "waveform": str(op.waveform),
                     "ratio": float(op.ratio),
                     "detune_cents": float(op.detune_cents),
                     "level": float(op.level),
@@ -2132,7 +2400,15 @@ class FMSynth(_ParameterizedFaustSynth):
         cls, preset: str | None = None
     ) -> dict[str, ParameterSpec]:
         """Return static parameter specs for ``FMSynth`` without Faust JIT compilation."""
-        default_key = ("fm", 1, "sine", "tri", ())
+        default_key = (
+            "fm",
+            1,
+            "sine",
+            "tri",
+            ("sine", "sine", "sine", "sine"),
+            "off",
+            (),
+        )
         return _specs_from_faust_dsp(_build_fm_dsp(default_key))
 
     def to_preset(
@@ -2141,7 +2417,15 @@ class FMSynth(_ParameterizedFaustSynth):
         """Serialize this FMSynth declaratively without raw Faust ``dsp_code``."""
         from vibewhl.core.presets import Preset
 
-        (_kind, algo, lfo1_wf, lfo2_wf, _route_topology) = self.topology_key
+        (
+            _kind,
+            algo,
+            lfo1_wf,
+            lfo2_wf,
+            _op_waveforms,
+            filter_mode,
+            _route_topology,
+        ) = self.topology_key
         params: dict[str, Any] = {
             "algorithm": int(algo),
             "feedback": float(self.params.get("feedback", self.operators[3].feedback)),
@@ -2152,12 +2436,19 @@ class FMSynth(_ParameterizedFaustSynth):
             "lfo2_rate": float(self.params.get("lfo2_rate", 0.7)),
             "lfo2_waveform": lfo2_wf,
             "master_level": float(self.params.get("master_level", 0.5)),
+            "filter_mode": str(filter_mode),
             "mod_routes": _serialize_mod_routes(self.mod_routes, self.params),
             "num_voices": int(self.num_voices),
             "oversample": int(self.oversample),
+            "voice_mode": str(self.voice_mode),
+            "glide_ms": float(self.glide_ms),
         }
+        if filter_mode != "off":
+            params["cutoff"] = float(self.params.get("cutoff", 16000.0))
+            params["resonance"] = float(self.params.get("resonance", 0.15))
         for idx, op in enumerate(self.operators, start=1):
             params[f"op{idx}"] = {
+                "waveform": str(op.waveform),
                 "ratio": float(self.params.get(f"op{idx}_ratio", op.ratio)),
                 "detune_cents": float(
                     self.params.get(f"op{idx}_detune", op.detune_cents)
@@ -2576,6 +2867,23 @@ class DrawbarOrgan(_ParameterizedFaustSynth):
                 description="Oversampling factor",
             ),
         ] = 1,
+        voice_mode: Annotated[
+            str,
+            Param(
+                choices=VALID_VOICE_MODES,
+                description="Voice allocation mode (poly, mono, legato, retrigger)",
+            ),
+        ] = "poly",
+        glide_ms: Annotated[
+            float,
+            Param(
+                min=0.0,
+                max=5000.0,
+                step=1.0,
+                unit="ms",
+                description="Portamento glide time in milliseconds",
+            ),
+        ] = 0.0,
     ) -> None:
         raw_cfg: dict[str, Any] = {
             "drawbars": tuple(float(x) for x in drawbars)
@@ -2651,6 +2959,8 @@ class DrawbarOrgan(_ParameterizedFaustSynth):
             params=slider_params,
             num_voices=num_voices,
             oversample=oversample,
+            voice_mode=voice_mode,
+            glide_ms=glide_ms,
         )
 
     def inspect(self) -> dict[str, Any]:
@@ -2659,6 +2969,8 @@ class DrawbarOrgan(_ParameterizedFaustSynth):
             "drawbars": [float(x) for x in self.drawbars],
             "percussion_harmonic": int(self.percussion_harmonic),
             "vibrato_mode": str(self.vibrato_mode),
+            "voice_mode": str(self.voice_mode),
+            "glide_ms": float(self.glide_ms),
         }
 
     @classmethod
@@ -2716,6 +3028,8 @@ class DrawbarOrgan(_ParameterizedFaustSynth):
             ),
             "num_voices": int(self.num_voices),
             "oversample": int(self.oversample),
+            "voice_mode": str(self.voice_mode),
+            "glide_ms": float(self.glide_ms),
         }
 
         return Preset(
@@ -2768,6 +3082,8 @@ __all__ = [
     "ORGAN_PRESETS",
     "SUBTRACTIVE_PRESETS",
     "VALID_FILTER_MODES",
+    "VALID_FM_FILTER_MODES",
+    "VALID_FM_OP_WAVEFORMS",
     "VALID_LFO_WAVEFORMS",
     "VALID_NOISE_TYPES",
     "VALID_OSC_WAVEFORMS",

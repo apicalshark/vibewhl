@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -16,8 +16,11 @@ from vibewhl.core._biquad import (
     rbj_peaking_coeffs,
 )
 from vibewhl.core.analysis import (
+    ISO_THIRD_OCTAVE_CENTERS_HZ,
     AudioAnalysisReport,
     ReferenceComparison,
+    _normalize_third_octave_curve,
+    analyze_audio,
     compare_to_reference,
 )
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
@@ -399,10 +402,34 @@ def _apply_band_taper(
     return corr_db * mask
 
 
+def extract_match_eq_profile(reference: AudioBuffer) -> dict[str, Any]:
+    """Extract a JSON-serializable 31-band ISO 1/3-octave spectral profile from ``reference``."""
+    rep = analyze_audio(reference)
+    return {
+        "kind": "spectral_profile_31",
+        "third_octave_centers_hz": list(ISO_THIRD_OCTAVE_CENTERS_HZ),
+        "third_octave_mean_db": [round(float(v), 4) for v in rep.third_octave_mean_db],
+    }
+
+
+def _is_spectral_profile_dict(obj: Any) -> bool:
+    return (
+        isinstance(obj, Mapping)
+        and obj.get("kind") == "spectral_profile_31"
+        and "third_octave_centers_hz" in obj
+        and "third_octave_mean_db" in obj
+    )
+
+
 def match_eq(
     buf: AudioBuffer,
     *,
-    reference: AudioAnalysisReport | AudioBuffer | str | Path | None = None,
+    reference: AudioAnalysisReport
+    | AudioBuffer
+    | Mapping[str, Any]
+    | str
+    | Path
+    | None = None,
     genre: str | None = None,
     comparison: ReferenceComparison | None = None,
     amount: float = 0.65,
@@ -449,12 +476,23 @@ def match_eq(
             raise TypeError(
                 f"comparison must be a ReferenceComparison, got {type(comparison).__name__}"
             )
-        comp = comparison
+        centers = np.asarray(comparison.third_octave_centers_hz, dtype=np.float64)
+        deltas = np.asarray(comparison.third_octave_deltas_db, dtype=np.float64)
+    elif _is_spectral_profile_dict(reference):
+        assert isinstance(reference, Mapping)
+        ref_centers = np.asarray(reference["third_octave_centers_hz"], dtype=np.float64)
+        ref_db = [float(v) for v in reference["third_octave_mean_db"]]
+        if ref_centers.size != len(ref_db) or ref_centers.size == 0:
+            return AudioBuffer(buf.data.copy())
+        mix_rep = analyze_audio(buf)
+        mix_rel = _normalize_third_octave_curve(mix_rep.third_octave_mean_db)
+        ref_rel = _normalize_third_octave_curve(ref_db)
+        centers = ref_centers
+        deltas = mix_rel - ref_rel
     else:
-        comp = compare_to_reference(buf, reference=reference, genre=genre)
-
-    centers = np.asarray(comp.third_octave_centers_hz, dtype=np.float64)
-    deltas = np.asarray(comp.third_octave_deltas_db, dtype=np.float64)
+        comp = compare_to_reference(buf, reference=reference, genre=genre)  # type: ignore[arg-type]
+        centers = np.asarray(comp.third_octave_centers_hz, dtype=np.float64)
+        deltas = np.asarray(comp.third_octave_deltas_db, dtype=np.float64)
     if centers.size == 0 or deltas.size != centers.size:
         return AudioBuffer(buf.data.copy())
 
@@ -486,6 +524,7 @@ def match_eq(
 
 
 __all__ = [
+    "extract_match_eq_profile",
     "linear_phase_eq",
     "match_eq",
 ]

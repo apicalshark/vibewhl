@@ -262,12 +262,14 @@ from vibewhl.fx._descriptor_specs_a import _BUILTIN_STAGE_SPECS_A
 from vibewhl.fx._descriptor_specs_b import _BUILTIN_STAGE_SPECS_B
 from vibewhl.fx._descriptor_specs_c import _BUILTIN_STAGE_SPECS_C
 from vibewhl.fx._descriptor_specs_d import _BUILTIN_STAGE_SPECS_D
+from vibewhl.fx._descriptor_specs_e import _BUILTIN_STAGE_SPECS_E
 
 _BUILTIN_STAGE_SPECS: tuple[dict[str, Any], ...] = (
     _BUILTIN_STAGE_SPECS_A
     + _BUILTIN_STAGE_SPECS_B
     + _BUILTIN_STAGE_SPECS_C
     + _BUILTIN_STAGE_SPECS_D
+    + _BUILTIN_STAGE_SPECS_E
 )
 
 
@@ -436,6 +438,34 @@ def _validate_fx_stage_spec(spec: Any) -> None:
             raise ValueError(
                 f"Invalid parameters for FXChain stage '{spec.type}': {exc}"
             ) from exc
+        return
+    if (
+        spec.type == "effect_rack"
+        and isinstance(spec.params, dict)
+        and ("rack" in spec.params or "rack_preset" in spec.params)
+    ):
+        from vibewhl.core.presets import Preset
+
+        raw_rack = spec.params.get("rack", spec.params.get("rack_preset"))
+        if getattr(raw_rack, "_is_audio_effect_rack", False):
+            return
+        rack_preset = (
+            raw_rack
+            if isinstance(raw_rack, Preset)
+            else Preset.model_validate(raw_rack)
+        )
+        if rack_preset.kind != "audio_effect_rack":
+            raise ValueError(
+                f"Invalid parameters for FXChain stage 'effect_rack': "
+                f"embedded rack preset must have kind='audio_effect_rack', got '{rack_preset.kind}'."
+            )
+        # Recursively validate nested chain/post_fx presets (including nested racks)
+        rack_params = rack_preset.params or {}
+        for ch_entry in rack_params.get("chains", []) or []:
+            if isinstance(ch_entry, dict) and ch_entry.get("fx") is not None:
+                Preset.model_validate(ch_entry["fx"])
+        if rack_params.get("post_fx") is not None:
+            Preset.model_validate(rack_params["post_fx"])
         return
     _check_disallowed_preset_stage_params(spec.type, spec.params)
     chain = FXChain()

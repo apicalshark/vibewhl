@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import numpy as np
 
@@ -20,11 +21,11 @@ from vibewhl.core._rack_primitives import (
     _zone_gain_array,
 )
 from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.errors import LookupValidationError, ParameterValidationError
 from vibewhl.core.validation import ValidationIssue
 from vibewhl.fx.modular import (
     _inspect_branch,
     _run_branch,
-    _serialize_fx_branch,
     _validate_branch,
     _validate_branch_issues,
     _validate_finite_float,
@@ -95,7 +96,9 @@ class EffectChain:
     def __post_init__(self) -> None:
         self.name = str(self.name).strip()
         if not self.name:
-            raise ValueError("EffectChain.name must be a non-empty string")
+            raise ParameterValidationError(
+                "EffectChain.name must be a non-empty string"
+            )
         self.fx = _validate_branch(self.fx)
         self.selector_range = _normalize_midi_range(
             self.selector_range, "selector_range"
@@ -104,10 +107,42 @@ class EffectChain:
         self.gain_db = _validate_finite_float("gain_db", self.gain_db)
         pan_val = _validate_finite_float("pan", self.pan)
         if not (-1.0 <= pan_val <= 1.0):
-            raise ValueError(f"EffectChain.pan must be in [-1.0, 1.0], got {self.pan}")
+            raise ParameterValidationError(
+                f"EffectChain.pan must be in [-1.0, 1.0], got {self.pan}"
+            )
         self.pan = pan_val
         self.mute = bool(self.mute)
         self.solo = bool(self.solo)
+
+
+@runtime_checkable
+class ContainerStageProtocol(Protocol):
+    """Unified protocol for stateful FX container stages (e.g. AudioEffectRack)."""
+
+    _is_fx_container_stage: bool
+
+    def process(self, buf: AudioBuffer) -> AudioBuffer: ...
+
+    def clone(self) -> Any: ...
+
+    def validate(self, *, location: str = ...) -> list[ValidationIssue]: ...
+
+    def inspect(self) -> dict[str, Any]: ...
+
+    def to_preset(
+        self, name: str = ..., *, tags: list[str] | None = None
+    ) -> Preset: ...
+
+
+def normalize_fx_chain(fx: Any) -> FXChain | None:
+    """Wrap a bare :class:`AudioEffectRack` in an ``FXChain``; pass ``FXChain``/``None`` through."""
+    if fx is None:
+        return None
+    if getattr(fx, "_is_audio_effect_rack", False) or isinstance(fx, AudioEffectRack):
+        from vibewhl.fx._preset_hooks import _wrap_effect_rack_in_chain
+
+        return _wrap_effect_rack_in_chain(fx)
+    return fx
 
 
 class AudioEffectRack:
@@ -125,6 +160,7 @@ class AudioEffectRack:
     """
 
     _is_audio_effect_rack: bool = True
+    _is_fx_container_stage: bool = True
 
     def __init__(
         self,
@@ -223,7 +259,7 @@ class AudioEffectRack:
                 solo=solo,
             )
         if any(existing.name == entry.name for existing in self._chains):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Duplicate EffectChain name '{entry.name}' in AudioEffectRack"
             )
         self._chains.append(entry)
@@ -299,7 +335,7 @@ class AudioEffectRack:
         if binding.layer is not None:
             idx = self._resolve_chain_index(binding.layer)
             if idx is None:
-                raise KeyError(
+                raise LookupValidationError(
                     f"AudioEffectRack has no chain matching layer={binding.layer!r}"
                 )
             if tgt.lower().startswith(("fx:", "fx.")):
@@ -315,7 +351,7 @@ class AudioEffectRack:
                     stage, param = _split_fx_target(rest)
                     return ("chain_fx", idx, stage, param)
                 return ("chain_param", idx, None, rest.strip())
-        raise ValueError(
+        raise ParameterValidationError(
             f"Unrecognized AudioEffectRack MacroBinding target {binding.target!r}"
         )
 
@@ -542,7 +578,6 @@ class AudioEffectRack:
                     "mute": bool(ch.mute),
                     "solo": bool(ch.solo),
                     "fx": _inspect_branch(ch.fx),
-                    **_serialize_fx_branch(ch.fx),
                 }
                 for ch in self._chains
             ],
@@ -611,7 +646,7 @@ class AudioEffectRack:
     def from_preset(cls, preset: Preset) -> AudioEffectRack:
         """Reconstruct an ``AudioEffectRack`` from a ``kind='audio_effect_rack'`` ``Preset``."""
         if preset.kind != "audio_effect_rack":
-            raise ValueError(
+            raise ParameterValidationError(
                 f"AudioEffectRack.from_preset() requires kind='audio_effect_rack', got '{preset.kind}'."
             )
         raw = dict(preset.params)
@@ -651,6 +686,66 @@ class AudioEffectRack:
             mix=float(raw.get("mix", 1.0)),
         )
 
+    def clone(self) -> AudioEffectRack:
+        """Return an independent deep copy of this AudioEffectRack with isolated chain DSP state."""
+        return copy.deepcopy(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> AudioEffectRack:
+        def _clone_fx(fx_obj: Any) -> Any:
+            clone_fn = getattr(fx_obj, "clone", None)
+            if callable(clone_fn):
+                return clone_fn()
+            return copy.deepcopy(fx_obj, memo)
+
+        cloned_chains = [
+            EffectChain(
+                name=ch.name,
+                fx=_clone_fx(ch.fx),
+                selector_range=ch.selector_range,
+                selector_fade=ch.selector_fade,
+                gain_db=ch.gain_db,
+                pan=ch.pan,
+                mute=ch.mute,
+                solo=ch.solo,
+            )
+            for ch in self._chains
+        ]
+        post_fx_copy = (
+            self._post_fx.clone()
+            if hasattr(self._post_fx, "clone") and callable(self._post_fx.clone)
+            else copy.deepcopy(self._post_fx, memo)
+        )
+        cloned = AudioEffectRack(
+            chains=cloned_chains,
+            post_fx=post_fx_copy,
+            macros=dict(self._macros),
+            macro_bindings=[copy.deepcopy(b, memo) for b in self._macro_bindings],
+            chain_selector=self._chain_selector,
+            enabled=self._enabled,
+            mix=self._mix,
+        )
+        memo[id(self)] = cloned
+        return cloned
+
+    def with_overrides(
+        self, overrides: Mapping[str, float] | None = None
+    ) -> AudioEffectRack:
+        """Return a cloned rack with scalar macro/chain_selector/mix overrides applied."""
+        cloned = self.clone()
+        if not overrides:
+            return cloned
+        for raw_key, val in overrides.items():
+            key = str(raw_key).strip()
+            if key == "chain_selector":
+                cloned.chain_selector = float(val)
+            elif key == "mix":
+                cloned.mix = float(val)
+            elif key == "enabled":
+                cloned.enabled = bool(float(val) >= 0.5)
+            elif key in MACRO_NAMES:
+                cloned.set_macro(key, float(val))
+        return cloned
+
     def __call__(
         self,
         buf: AudioBuffer,
@@ -663,6 +758,8 @@ class AudioEffectRack:
 __all__ = [
     "MACRO_NAMES",
     "AudioEffectRack",
+    "ContainerStageProtocol",
     "EffectChain",
     "MacroBinding",
+    "normalize_fx_chain",
 ]

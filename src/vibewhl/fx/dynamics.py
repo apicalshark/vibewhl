@@ -220,3 +220,198 @@ def optical_leveler(
     if not np.all(np.isfinite(out)):
         out = np.nan_to_num(out, nan=0.0, posinf=1.0, neginf=-1.0)
     return AudioBuffer(out.astype(np.float32))
+
+
+MAXIMIZER_CHARACTERS: frozenset[str] = frozenset({"transparent", "punchy", "modern"})
+
+
+def upward_compressor(
+    buf: AudioBuffer,
+    *,
+    threshold_db: float = -30.0,
+    ratio: float = 2.0,
+    attack_ms: float = 10.0,
+    release_ms: float = 120.0,
+    max_boost_db: float = 12.0,
+    floor_db: float = -72.0,
+    knee_db: float = 4.0,
+    mix: float = 1.0,
+) -> AudioBuffer:
+    """Upward compressor that lifts quiet passages below ``threshold_db`` up to ``max_boost_db``."""
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+    m = float(np.clip(float(mix), 0.0, 1.0))
+    if m <= 0.0 or float(ratio) <= 1.0 or float(max_boost_db) <= 0.0:
+        return AudioBuffer(buf.data.copy())
+
+    dry = buf.data.astype(np.float64)
+    n = buf.num_samples
+    hop = 48
+    n_blocks = (n + hop - 1) // hop
+    pad = n_blocks * hop - n
+    sig = np.maximum(np.abs(dry[0]), np.abs(dry[1]))
+    if pad:
+        sig = np.pad(sig, (0, pad))
+    blk_rms = np.sqrt(np.mean(sig.reshape(n_blocks, hop) ** 2, axis=1))
+
+    dt = hop / float(SAMPLE_RATE)
+    att_c = float(np.exp(-dt / max(1e-6, float(attack_ms) * 1e-3)))
+    rel_c = float(np.exp(-dt / max(1e-6, float(release_ms) * 1e-3)))
+    slope = 1.0 - 1.0 / max(1.0, float(ratio))
+    thresh = float(threshold_db)
+    floor = float(floor_db)
+    cap = float(max_boost_db)
+    knee = max(0.0, float(knee_db))
+    half_k = 0.5 * knee
+
+    env = 0.0
+    boost_db = np.zeros(n_blocks, dtype=np.float64)
+    for i in range(n_blocks):
+        v = float(blk_rms[i])
+        env = (
+            att_c * env + (1.0 - att_c) * v
+            if v > env
+            else rel_c * env + (1.0 - rel_c) * v
+        )
+        lvl_db = 20.0 * float(np.log10(max(env, 1e-12)))
+        if lvl_db <= floor:
+            g = 0.0
+        else:
+            under = thresh - lvl_db
+            if knee > 1e-9:
+                if under <= -half_k:
+                    g = 0.0
+                elif under < half_k:
+                    g = slope * ((under + half_k) ** 2) / (2.0 * knee)
+                else:
+                    g = slope * under
+            else:
+                g = slope * under if under > 0.0 else 0.0
+            # Fade boost smoothly near noise floor to avoid lifting silence
+            floor_fade = float(np.clip((lvl_db - floor) / 12.0, 0.0, 1.0))
+            g = min(cap, g) * floor_fade
+        boost_db[i] = g
+
+    centers = (np.arange(n_blocks, dtype=np.float64) + 0.5) * hop
+    gain = np.power(
+        10.0, np.interp(np.arange(n, dtype=np.float64), centers, boost_db) / 20.0
+    )
+    wet = dry * gain[np.newaxis, :]
+    out = (1.0 - m) * dry + m * wet
+    if not np.all(np.isfinite(out)):
+        out = np.nan_to_num(out, nan=0.0, posinf=1.0, neginf=-1.0)
+    return AudioBuffer(out.astype(np.float32))
+
+
+def adaptive_maximizer(
+    buf: AudioBuffer,
+    *,
+    threshold_db: float = -1.0,
+    ceiling_db: float = -1.0,
+    release_ms: float = 80.0,
+    lookahead_ms: float = 4.0,
+    character: Literal["transparent", "punchy", "modern"] = "transparent",
+    transient_emphasis: float = 0.0,
+    true_peak: bool = True,
+    stereo_link: float = 1.0,
+) -> AudioBuffer:
+    """Lookahead adaptive brickwall maximizer with program-dependent dual-stage release."""
+    from scipy.ndimage import maximum_filter1d
+
+    char = str(character).strip().lower()
+    if char not in MAXIMIZER_CHARACTERS:
+        raise ValueError(
+            f"maximizer character must be one of {sorted(MAXIMIZER_CHARACTERS)}, got {character!r}"
+        )
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+
+    n = buf.num_samples
+    x = buf.data.astype(np.float64)
+    drive_db = float(ceiling_db) - float(threshold_db)
+    if drive_db > 0.0:
+        x = x * (10.0 ** (drive_db / 20.0))
+
+    ceil_lin = float(10.0 ** (float(ceiling_db) / 20.0))
+    la_samples = max(
+        1, round(float(np.clip(lookahead_ms, 0.5, 20.0)) * 1e-3 * SAMPLE_RATE)
+    )
+
+    # Optional transient emphasis before limiting
+    te = float(np.clip(transient_emphasis, 0.0, 1.0))
+    if te > 1e-6:
+        fast_env = maximum_filter1d(
+            np.maximum(np.abs(x[0]), np.abs(x[1])), size=min(n, 48)
+        )
+        slow_env = maximum_filter1d(
+            np.maximum(np.abs(x[0]), np.abs(x[1])), size=min(n, 480)
+        )
+        crest = np.clip((fast_env - slow_env) / np.maximum(slow_env, 1e-6), 0.0, 2.0)
+        x = x * (1.0 + 0.35 * te * crest)[np.newaxis, :]
+
+    link = float(np.clip(stereo_link, 0.0, 1.0))
+    al = np.abs(x[0])
+    ar = np.abs(x[1])
+    linked_abs = np.maximum(al, ar)
+    det_l = link * linked_abs + (1.0 - link) * al
+    det_r = link * linked_abs + (1.0 - link) * ar
+
+    # Centered lookahead peak window
+    win = max(3, la_samples * 2 + 1)
+    peak_l = maximum_filter1d(det_l, size=min(n, win))
+    peak_r = maximum_filter1d(det_r, size=min(n, win))
+
+    # Character-tuned dual-stage release constants
+    rel_scale = {"transparent": 1.0, "punchy": 0.55, "modern": 0.75}[char]
+    eff_rel_ms = max(5.0, float(release_ms) * rel_scale)
+    hop = 16
+    n_blocks = (n + hop - 1) // hop
+    pad = n_blocks * hop - n
+    dt = hop / float(SAMPLE_RATE)
+    fast_rel = float(np.exp(-dt / (eff_rel_ms * 0.35 * 1e-3)))
+    slow_rel = float(np.exp(-dt / (eff_rel_ms * 2.2 * 1e-3)))
+    att_c = float(np.exp(-dt / max(1e-5, la_samples / float(SAMPLE_RATE) * 0.5)))
+
+    out = np.empty_like(x)
+    centers = (np.arange(n_blocks, dtype=np.float64) + 0.5) * hop
+    idx_arr = np.arange(n, dtype=np.float64)
+
+    gain_ch: np.ndarray | None = None
+    for ch_idx, peak_ch in ((0, peak_l), (1, peak_r)):
+        if ch_idx == 1 and link >= 1.0 and gain_ch is not None:
+            inst_cap_1 = np.minimum(1.0, ceil_lin / np.maximum(np.abs(x[1]), 1e-12))
+            out[1] = x[1] * np.minimum(gain_ch, inst_cap_1)
+            continue
+        p_pad = np.pad(peak_ch, (0, pad), mode="edge") if pad else peak_ch
+        p_blk = p_pad.reshape(n_blocks, hop).max(axis=1)
+        req_gr = np.minimum(1.0, ceil_lin / np.maximum(p_blk, 1e-12))
+
+        g_fast = 1.0
+        g_slow = 1.0
+        g_blk = np.empty(n_blocks, dtype=np.float64)
+        for i in range(n_blocks):
+            tgt = float(req_gr[i])
+            if tgt < g_fast:
+                g_fast = att_c * g_fast + (1.0 - att_c) * tgt
+            else:
+                g_fast = fast_rel * g_fast + (1.0 - fast_rel) * tgt
+            if tgt < g_slow:
+                g_slow = att_c * g_slow + (1.0 - att_c) * tgt
+            else:
+                g_slow = slow_rel * g_slow + (1.0 - slow_rel) * tgt
+            g_blk[i] = min(tgt, 0.7 * g_fast + 0.3 * g_slow)
+
+        gain_ch = np.interp(idx_arr, centers, g_blk)
+        # Hard instantaneous safety cap so sample peaks never exceed ceiling
+        inst_cap = np.minimum(1.0, ceil_lin / np.maximum(np.abs(x[ch_idx]), 1e-12))
+        gain_ch = np.minimum(gain_ch, inst_cap)
+        out[ch_idx] = x[ch_idx] * gain_ch
+
+    res = AudioBuffer(out.astype(np.float32))
+    if true_peak:
+        from vibewhl.core.dsp import measure_true_peak_dbtp
+
+        tp = measure_true_peak_dbtp(res, oversample=4, quality="HQ")
+        if np.isfinite(tp) and tp > float(ceiling_db):
+            res = res.apply_gain_db((float(ceiling_db) - 0.02) - tp)
+    return res

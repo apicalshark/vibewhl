@@ -1414,3 +1414,80 @@ def channel_utility(
         invert_right=invert_right,
         gain_db=gain_db,
     )
+
+
+def phase_align(
+    buf: AudioBuffer,
+    *,
+    reference: AudioBuffer | None = None,
+    max_shift_ms: float = 20.0,
+    polarity_check: bool = True,
+    sub_sample: bool = True,
+    mix: float = 1.0,
+) -> AudioBuffer:
+    """Time- and polarity-align ``buf`` to a ``reference`` AudioBuffer via GCC-PHAT cross-correlation."""
+    from scipy.fft import irfft, next_fast_len, rfft, rfftfreq
+
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+    m = float(np.clip(float(mix), 0.0, 1.0))
+    if reference is None or reference.num_samples == 0 or m <= 0.0:
+        return AudioBuffer(buf.data.copy())
+    max_ms = float(np.clip(float(max_shift_ms), 0.1, 100.0))
+    max_lag = min(buf.num_samples - 1, max(1, round(max_ms * 1e-3 * SAMPLE_RATE)))
+
+    n = buf.num_samples
+    dry = buf.data.astype(np.float64)
+    ref_n = min(n, reference.num_samples)
+    sig_m = 0.5 * (dry[0, :ref_n] + dry[1, :ref_n])
+    ref_m = 0.5 * (
+        reference.data[0, :ref_n].astype(np.float64)
+        + reference.data[1, :ref_n].astype(np.float64)
+    )
+    if (
+        float(np.sqrt(np.mean(sig_m**2))) <= 1e-12
+        or float(np.sqrt(np.mean(ref_m**2))) <= 1e-12
+    ):
+        return AudioBuffer(buf.data.copy())
+
+    nfft = int(next_fast_len(ref_n * 2))
+    s_fft = rfft(sig_m, n=nfft)
+    r_fft = rfft(ref_m, n=nfft)
+    cross = r_fft * np.conj(s_fft)
+    # Mild PHAT weighting keeps sharp transient peaks without amplifying silent bins
+    denom = np.maximum(np.abs(cross), 1e-9 * np.max(np.abs(cross)) + 1e-15)
+    cc = irfft(cross / np.sqrt(denom), n=nfft)
+
+    # Extract lag window [-max_lag, +max_lag]
+    pos = cc[: max_lag + 1]
+    neg = cc[nfft - max_lag :]
+    window = np.concatenate([neg, pos])  # index k corresponds to lag = k - max_lag
+
+    if polarity_check:
+        idx = int(np.argmax(np.abs(window)))
+        invert = bool(window[idx] < 0.0)
+    else:
+        idx = int(np.argmax(window))
+        invert = False
+
+    lag = float(idx - max_lag)
+    if sub_sample and 0 < idx < window.size - 1:
+        y_m1 = abs(float(window[idx - 1]))
+        y_0 = abs(float(window[idx]))
+        y_p1 = abs(float(window[idx + 1]))
+        denom_p = y_m1 - 2.0 * y_0 + y_p1
+        if abs(denom_p) > 1e-12:
+            delta = float(np.clip(0.5 * (y_m1 - y_p1) / denom_p, -0.5, 0.5))
+            lag += delta
+
+    # Shift dry by +lag samples (positive lag means buf was early relative to reference -> delay it)
+    nfft_shift = int(next_fast_len(n + max_lag + 64))
+    freqs = rfftfreq(nfft_shift, d=1.0)
+    phase_ramp = np.exp(-2j * np.pi * freqs * lag)
+    wet = np.empty_like(dry)
+    for ch in range(2):
+        shifted = irfft(rfft(dry[ch], n=nfft_shift) * phase_ramp, n=nfft_shift)[:n]
+        wet[ch] = -shifted if invert else shifted
+
+    out = (1.0 - m) * dry + m * wet
+    return AudioBuffer(out.astype(np.float32))

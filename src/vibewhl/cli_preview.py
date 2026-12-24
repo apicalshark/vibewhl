@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.errors import LookupValidationError, ParameterValidationError
 from vibewhl.core.timeline import NoteEvent, Timeline
 from vibewhl.instruments.drum_kit import DRUM_PRESETS, render_drum_preset
 from vibewhl.instruments.faust_sfx import SFX, SFX_PRESETS
@@ -19,11 +21,13 @@ from vibewhl.instruments.parameterized_synths import (
     FMSynth,
     SubtractiveSynth,
 )
+from vibewhl.instruments.physical_synth import PHYSICAL_PRESETS, PhysicalSynth
 from vibewhl.instruments.sample_library import (
     list_wavetables,
     load_sample,
     resolve_sample,
 )
+from vibewhl.instruments.spectral_synth import SPECTRAL_PRESETS, SpectralSynth
 from vibewhl.instruments.wavetable import WavetableSynth
 from vibewhl.theory import note_to_midi
 
@@ -35,6 +39,8 @@ PreviewKind = Literal[
     "fm",
     "organ",
     "wavetable",
+    "physical",
+    "spectral",
     "drum",
     "faust_sfx",
     "foley",
@@ -42,18 +48,80 @@ PreviewKind = Literal[
     "drumsynth",
 ]
 
-_VALID_PREVIEW_NAMESPACES: frozenset[str] = frozenset(
-    {
-        "synth",
+
+@dataclass(frozen=True)
+class SoundFamilySpec:
+    """Declarative specification for a sound family shared by `sounds` and `preview`."""
+
+    namespace: str
+    category: str
+    label: str
+    list_presets: Callable[[], list[str]]
+    search_presets: Callable[[str | None], list[str]] | None = None
+
+    def match(self, query: str | None) -> list[str]:
+        if self.search_presets is not None:
+            return self.search_presets(query)
+        names = sorted(self.list_presets())
+        if query is None:
+            return names
+        return [n for n in names if query in n.lower()]
+
+
+def _search_drum_presets(query: str | None) -> list[str]:
+    return sorted(
+        name
+        for name, meta in DRUM_PRESETS.items()
+        if query is None
+        or query in f"{name} {meta.name} {meta.category} {' '.join(meta.tags)}".lower()
+    )
+
+
+SOUND_FAMILIES: tuple[SoundFamilySpec, ...] = (
+    SoundFamilySpec("synth", "synths", "Synths", lambda: sorted(SYNTH_PRESETS)),
+    SoundFamilySpec(
         "subtractive",
-        "fm",
-        "organ",
+        "subtractive",
+        "Subtractive Synths",
+        lambda: sorted(SUBTRACTIVE_PRESETS),
+    ),
+    SoundFamilySpec("fm", "fm", "FM Synths", lambda: sorted(FM_PRESETS)),
+    SoundFamilySpec("organ", "organ", "Drawbar Organs", lambda: sorted(ORGAN_PRESETS)),
+    SoundFamilySpec(
         "wavetable",
+        "wavetables",
+        "Bundled Wavetables",
+        lambda: list(list_wavetables()),
+    ),
+    SoundFamilySpec(
+        "physical",
+        "physical",
+        "Physical Synths",
+        lambda: sorted(PHYSICAL_PRESETS),
+    ),
+    SoundFamilySpec(
+        "spectral",
+        "spectral",
+        "Spectral Synths",
+        lambda: sorted(SPECTRAL_PRESETS),
+    ),
+    SoundFamilySpec(
         "drum",
-        "faust_sfx",
-        "foley",
-        "sample",
-    }
+        "kits",
+        "vibewhl Procedural Kits",
+        lambda: sorted(DRUM_PRESETS),
+        search_presets=_search_drum_presets,
+    ),
+    SoundFamilySpec("faust_sfx", "sfx", "Faust SFX", lambda: sorted(SFX_PRESETS)),
+    SoundFamilySpec(
+        "foley", "foley", "Procedural Foley", lambda: sorted(FOLEY_PRESETS)
+    ),
+)
+
+SOUND_FAMILY_CATEGORIES: tuple[str, ...] = tuple(f.category for f in SOUND_FAMILIES)
+
+_VALID_PREVIEW_NAMESPACES: frozenset[str] = frozenset(
+    {*(f.namespace for f in SOUND_FAMILIES), "sample"}
 )
 
 
@@ -71,14 +139,14 @@ def parse_preview_notes(note_spec: str) -> list[int]:
     """Parse a note name (``C4``), MIDI number (``60``), or comma-separated chord (``C4,E4,G4``)."""
     raw_tokens = [tok.strip() for tok in note_spec.split(",") if tok.strip()]
     if not raw_tokens:
-        raise ValueError("Note specification cannot be empty.")
+        raise ParameterValidationError("Note specification cannot be empty.")
 
     pitches: list[int] = []
     for tok in raw_tokens:
         if tok.isdigit():
             midi = int(tok)
             if not 0 <= midi <= 127:
-                raise ValueError(f"MIDI note out of range 0..127: {midi}")
+                raise ParameterValidationError(f"MIDI note out of range 0..127: {midi}")
             pitches.append(midi)
         else:
             pitches.append(note_to_midi(tok))
@@ -113,14 +181,8 @@ def _trim_to_duration(buf: AudioBuffer, duration: float | None) -> AudioBuffer:
 
 def _all_family_maps() -> list[tuple[str, dict[str, str]]]:
     return [
-        ("synth", {k.lower(): k for k in SYNTH_PRESETS}),
-        ("subtractive", {k.lower(): k for k in SUBTRACTIVE_PRESETS}),
-        ("fm", {k.lower(): k for k in FM_PRESETS}),
-        ("organ", {k.lower(): k for k in ORGAN_PRESETS}),
-        ("wavetable", {k.lower(): k for k in list_wavetables()}),
-        ("drum", {k.lower(): k for k in DRUM_PRESETS}),
-        ("faust_sfx", {k.lower(): k for k in SFX_PRESETS}),
-        ("foley", {k.lower(): k for k in FOLEY_PRESETS}),
+        (fam.namespace, {k.lower(): k for k in fam.list_presets()})
+        for fam in SOUND_FAMILIES
     ]
 
 
@@ -185,6 +247,28 @@ def _render_family(
             buffer=buf.pad_or_trim(round(dur * SAMPLE_RATE)),
             hint=hint,
         )
+    if namespace == "physical":
+        notes, tl, dur = _build_preview_notes(note, duration)
+        buf = PhysicalSynth(preset_name).render(
+            notes, timeline=tl, duration_seconds=dur
+        )
+        return PreviewResult(
+            sound_id=preset_name,
+            kind="physical",
+            buffer=buf.pad_or_trim(round(dur * SAMPLE_RATE)),
+            hint=hint,
+        )
+    if namespace == "spectral":
+        notes, tl, dur = _build_preview_notes(note, duration)
+        buf = SpectralSynth(preset_name).render(
+            notes, timeline=tl, duration_seconds=dur
+        )
+        return PreviewResult(
+            sound_id=preset_name,
+            kind="spectral",
+            buffer=buf.pad_or_trim(round(dur * SAMPLE_RATE)),
+            hint=hint,
+        )
     if namespace == "drum":
         buf = _trim_to_duration(render_drum_preset(preset_name), duration)
         return PreviewResult(sound_id=preset_name, kind="drum", buffer=buf, hint=hint)
@@ -200,7 +284,7 @@ def _render_family(
     if namespace == "foley":
         buf = _trim_to_duration(render_foley(preset_name), duration)
         return PreviewResult(sound_id=preset_name, kind="foley", buffer=buf, hint=hint)
-    raise KeyError(f"Unsupported preview namespace '{namespace}'")
+    raise LookupValidationError(f"Unsupported preview namespace '{namespace}'")
 
 
 def _render_sample_query(
@@ -223,9 +307,9 @@ def _render_sample_query(
                     f"Ambiguous sample query '{query}'. "
                     f"Use `vibewhl sounds --query {query}` to inspect matches."
                 )
-        raise ValueError(msg) from exc
+        raise ParameterValidationError(msg) from exc
     except KeyError as exc:
-        raise KeyError(
+        raise LookupValidationError(
             f"Unknown sound '{original_id}'. Not found in Faust synths ({len(SYNTH_PRESETS)}), "
             f"parameterized synths, wavetables, drums ({len(DRUM_PRESETS)}), "
             f"SFX ({len(SFX_PRESETS)}), Foley ({len(FOLEY_PRESETS)}), or bundled samples. "
@@ -248,14 +332,15 @@ def render_preview(
     """Render a short audition clip for any registry sound family or bundled sample.
 
     Supports explicit namespace prefixes (``synth:``, ``subtractive:``, ``fm:``,
-    ``organ:``, ``wavetable:``, ``drum:``, ``faust_sfx:``, ``foley:``, ``sample:``)
+    ``organ:``, ``wavetable:``, ``physical:``, ``spectral:``, ``drum:``,
+    ``faust_sfx:``, ``foley:``, ``sample:``)
     and deterministic bare-name resolution across all sound families.
     """
     query = sound_id.strip()
     if not query:
-        raise KeyError("Sound ID cannot be empty.")
+        raise LookupValidationError("Sound ID cannot be empty.")
     if duration is not None and duration <= 0.0:
-        raise ValueError(f"duration must be > 0, got {duration}")
+        raise ParameterValidationError(f"duration must be > 0, got {duration}")
 
     family_maps = _all_family_maps()
 
@@ -266,7 +351,9 @@ def render_preview(
         key = key_raw.strip()
         if ns in _VALID_PREVIEW_NAMESPACES:
             if not key:
-                raise KeyError(f"Missing sound name after namespace '{ns}:'.")
+                raise LookupValidationError(
+                    f"Missing sound name after namespace '{ns}:'."
+                )
             if ns == "sample":
                 return _render_sample_query(
                     key, original_id=sound_id, duration=duration
@@ -274,7 +361,7 @@ def render_preview(
             fmap = dict(family_maps)[ns]
             key_lower = key.lower()
             if key_lower not in fmap:
-                raise KeyError(
+                raise LookupValidationError(
                     f"Unknown {ns} sound '{key}'. Use `vibewhl sounds --query {key}` to search."
                 )
             return _render_family(ns, fmap[key_lower], duration=duration, note=note)

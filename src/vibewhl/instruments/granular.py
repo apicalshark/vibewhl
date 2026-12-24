@@ -10,6 +10,7 @@ scan position, position spray, pitch jitter, window shapes (``hann``, ``tukey``,
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -61,6 +62,8 @@ _VALID_FILTER_TYPES: tuple[str, ...] = (
 _OLA_WEIGHT_FLOOR: float = 0.01
 _SINC_FC_SCALE: float = 0.85
 _SINC_BLOCK_SIZE: int = 2048
+_GRANULAR_PITCH_CACHE_MAXSIZE: int = 64
+_SOXR_GRAIN_PAD: int = 64
 
 
 def _pitch_resample_padded(stereo: np.ndarray, semitones: float) -> np.ndarray:
@@ -217,6 +220,61 @@ def _sinc_resample_grain(
         out[0, start:end] = np.sum(seg[0, tap_idx] * weights, axis=1).astype(np.float32)
         out[1, start:end] = np.sum(seg[1, tap_idx] * weights, axis=1).astype(np.float32)
 
+    return out
+
+
+def _soxr_resample_grain(
+    padded_src_cl: np.ndarray,
+    pad: int,
+    src_len: int,
+    src_start: float,
+    eff_len: int,
+    pitch_ratio: float,
+) -> np.ndarray:
+    """Resample a single grain from channel-last reflection-padded float32 audio via `soxr` HQ."""
+    if src_len < 2 or eff_len <= 0:
+        return np.zeros((2, max(0, eff_len)), dtype=np.float32)
+
+    padded_len = padded_src_cl.shape[0]
+    p_start = float(pad) + float(src_start)
+
+    # Unity-pitch fast path: direct slice or 2-tap fractional linear interpolation
+    if abs(pitch_ratio - 1.0) < 1e-4:
+        i0 = math.floor(p_start)
+        frac = p_start - i0
+        i0 = max(0, min(i0, max(0, padded_len - eff_len)))
+        if frac < 1e-4 or i0 + eff_len >= padded_len:
+            seg = padded_src_cl[i0 : i0 + eff_len]
+            out = np.ascontiguousarray(seg.T, dtype=np.float32)
+        else:
+            s0 = padded_src_cl[i0 : i0 + eff_len]
+            s1 = padded_src_cl[i0 + 1 : i0 + 1 + eff_len]
+            w0 = np.float32(1.0 - frac)
+            w1 = np.float32(frac)
+            out = np.ascontiguousarray((s0 * w0 + s1 * w1).T, dtype=np.float32)
+        if out.shape[1] < eff_len:
+            out = np.pad(out, ((0, 0), (0, eff_len - out.shape[1])), mode="edge")
+        return out
+
+    guard = min(pad, max(16, math.ceil(32.0 * pitch_ratio)))
+    in_span = eff_len * pitch_ratio
+    seg_start = max(0, math.floor(p_start) - guard)
+    seg_end = min(padded_len, math.ceil(p_start + in_span) + guard + 2)
+    seg_cl = padded_src_cl[seg_start:seg_end]
+    if seg_cl.shape[0] < 2:
+        return np.zeros((2, eff_len), dtype=np.float32)
+
+    src_rate = max(1.0, float(SAMPLE_RATE) * pitch_ratio)
+    out_cl = soxr.resample(seg_cl, src_rate, float(SAMPLE_RATE), quality="HQ")
+    out_offset = max(0, round((p_start - seg_start) / pitch_ratio))
+    if out_cl.shape[0] == 0:
+        return np.zeros((2, eff_len), dtype=np.float32)
+    if out_offset >= out_cl.shape[0]:
+        out_offset = max(0, out_cl.shape[0] - eff_len)
+    sliced = out_cl[out_offset : out_offset + eff_len]
+    out = np.ascontiguousarray(sliced.T, dtype=np.float32)
+    if out.shape[1] < eff_len:
+        out = np.pad(out, ((0, 0), (0, eff_len - out.shape[1])), mode="edge")
     return out
 
 
@@ -424,7 +482,35 @@ class GranularSynth(ExpressiveInstrumentMixin):
                 description="Deterministic PRNG seed for grain scatter",
             ),
         ] = 42,
+        reverse_prob: Annotated[
+            float,
+            Param(
+                min=0.0,
+                max=1.0,
+                unit="ratio",
+                description="Probability that an individual grain plays in reverse",
+            ),
+        ] = 0.0,
+        grain_rate_note: str | None = None,
+        grain_size_note: str | None = None,
+        lfo1_rate: float = 4.0,
+        lfo1_waveform: str = "sine",
+        lfo2_rate: float = 0.8,
+        lfo2_waveform: str = "tri",
+        aux_attack_s: float = 0.01,
+        aux_decay_s: float = 0.25,
+        aux_sustain: float = 0.0,
+        aux_release_s: float = 0.2,
+        mod_routes: Sequence[Any] | None = None,
+        voice_mode: str = "poly",
+        glide_ms: float = 0.0,
     ) -> None:
+        from vibewhl.instruments._voice_mod import (
+            parse_mod_routes,
+            resolve_tempo_sync_beats,
+            validate_voice_mode,
+        )
+
         wt = str(window).lower()
         if wt not in ("hann", "tukey", "gaussian"):
             raise ValueError(
@@ -453,6 +539,61 @@ class GranularSynth(ExpressiveInstrumentMixin):
         self.sustain: float = float(np.clip(sustain, 0.0, 1.0))
         self.release_s: float = max(0.005, float(release_s))
         self.seed: int = int(seed)
+        self.reverse_prob: float = float(np.clip(reverse_prob, 0.0, 1.0))
+        if grain_rate_note is not None:
+            resolve_tempo_sync_beats(grain_rate_note)
+        if grain_size_note is not None:
+            resolve_tempo_sync_beats(grain_size_note)
+        self.grain_rate_note: str | None = grain_rate_note
+        self.grain_size_note: str | None = grain_size_note
+        self.lfo1_rate: float = max(0.01, float(lfo1_rate))
+        self.lfo1_waveform: str = str(lfo1_waveform).strip().lower()
+        self.lfo2_rate: float = max(0.01, float(lfo2_rate))
+        self.lfo2_waveform: str = str(lfo2_waveform).strip().lower()
+        self.aux_attack_s: float = max(0.0005, float(aux_attack_s))
+        self.aux_decay_s: float = max(0.001, float(aux_decay_s))
+        self.aux_sustain: float = float(np.clip(aux_sustain, 0.0, 1.0))
+        self.aux_release_s: float = max(0.002, float(aux_release_s))
+        self.mod_routes = parse_mod_routes(mod_routes)
+        self.voice_mode = validate_voice_mode(voice_mode)
+        self.glide_ms: float = max(0.0, float(glide_ms))
+        self._pitch_cache: OrderedDict[float, np.ndarray] = OrderedDict()
+        self._pitch_cache_source_ref: np.ndarray | None = self.buffer.data
+        self._padded_src_cl: np.ndarray | None = None
+        self._padded_src_pad: int = 0
+        self._padded_src_ref: np.ndarray | None = None
+
+    def _ensure_source_caches_valid(self) -> None:
+        """Invalidate cached pitched/padded views if `self.buffer.data` changed."""
+        cur_data = self.buffer.data
+        if self._pitch_cache_source_ref is not cur_data:
+            self._pitch_cache.clear()
+            self._pitch_cache_source_ref = cur_data
+        if self._padded_src_ref is not cur_data:
+            self._padded_src_cl = None
+            self._padded_src_pad = 0
+            self._padded_src_ref = cur_data
+
+    def _get_padded_source_cl(
+        self, min_pad: int = _SOXR_GRAIN_PAD
+    ) -> tuple[np.ndarray, int]:
+        """Return lazy channel-last reflection-padded float32 source `(M + 2*pad, 2)`."""
+        self._ensure_source_caches_valid()
+        src = self.buffer.data
+        target_pad = min(max(min_pad, _SOXR_GRAIN_PAD), max(0, src.shape[1] - 1))
+        if self._padded_src_cl is None or self._padded_src_pad < target_pad:
+            if target_pad > 0:
+                padded = np.pad(
+                    src,
+                    ((0, 0), (target_pad, target_pad)),
+                    mode="reflect",
+                    reflect_type="odd",
+                )
+            else:
+                padded = src
+            self._padded_src_cl = np.ascontiguousarray(padded.T, dtype=np.float32)
+            self._padded_src_pad = target_pad
+        return self._padded_src_cl, self._padded_src_pad
 
     @classmethod
     def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
@@ -541,6 +682,103 @@ class GranularSynth(ExpressiveInstrumentMixin):
             name: float(spec.default) for name, spec in self.parameter_specs().items()
         }
 
+    def validate(self, *, location: str = "granular_synth") -> list[Any]:
+        """Preflight-validate GranularSynth configuration without synthesizing audio."""
+        import math
+
+        from vibewhl.core.validation import ValidationIssue
+
+        issues: list[ValidationIssue] = []
+        if self.buffer.num_samples <= 0:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="empty_granular_source",
+                    location=f"{location}.buffer",
+                    message="GranularSynth source buffer has zero samples.",
+                    hint="Provide a non-empty AudioBuffer or audio file.",
+                )
+            )
+        if not (isinstance(self.root_note, int) and 0 <= self.root_note <= 127):
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="invalid_instrument_parameter",
+                    location=f"{location}.root_note",
+                    message=f"GranularSynth.root_note must be in [0, 127], got {self.root_note!r}.",
+                    hint="Set root_note to an integer MIDI note 0..127.",
+                )
+            )
+        for attr, lo, hi, strict_pos in (
+            ("grain_ms", 0.0, None, True),
+            ("density", 0.0, None, True),
+            ("position", 0.0, 1.0, False),
+            ("spray", 0.0, None, False),
+            ("pitch_jitter", 0.0, None, False),
+            ("stereo_spread", 0.0, 1.0, False),
+            ("reverse_prob", 0.0, 1.0, False),
+            ("attack_s", 0.0, None, False),
+            ("decay_s", 0.0, None, False),
+            ("sustain", 0.0, 1.0, False),
+            ("release_s", 0.0, None, False),
+        ):
+            val = getattr(self, attr)
+            try:
+                fv = float(val)
+            except (TypeError, ValueError):
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_instrument_parameter",
+                        location=f"{location}.{attr}",
+                        message=f"GranularSynth.{attr} must be numeric, got {val!r}.",
+                        hint=f"Set {attr} to a finite number.",
+                    )
+                )
+                continue
+            if not math.isfinite(fv):
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_instrument_parameter",
+                        location=f"{location}.{attr}",
+                        message=f"GranularSynth.{attr} must be finite, got {val!r}.",
+                        hint=f"Set {attr} to a finite number.",
+                    )
+                )
+                continue
+            if strict_pos and fv <= lo:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_instrument_parameter",
+                        location=f"{location}.{attr}",
+                        message=f"GranularSynth.{attr} must be > {lo}, got {fv}.",
+                        hint=f"Set {attr} > {lo}.",
+                    )
+                )
+            elif not strict_pos and fv < lo:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_instrument_parameter",
+                        location=f"{location}.{attr}",
+                        message=f"GranularSynth.{attr} must be >= {lo}, got {fv}.",
+                        hint=f"Set {attr} >= {lo}.",
+                    )
+                )
+            if hi is not None and fv > hi:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_instrument_parameter",
+                        location=f"{location}.{attr}",
+                        message=f"GranularSynth.{attr} must be <= {hi}, got {fv}.",
+                        hint=f"Set {attr} <= {hi}.",
+                    )
+                )
+        return issues
+
     def inspect(self) -> dict[str, Any]:
         """Return read-only structural metadata for GranularSynth."""
         return {
@@ -561,6 +799,16 @@ class GranularSynth(ExpressiveInstrumentMixin):
             "sustain": float(self.sustain),
             "release_s": float(self.release_s),
             "seed": int(self.seed),
+            "reverse_prob": float(self.reverse_prob),
+            "grain_rate_note": self.grain_rate_note,
+            "grain_size_note": self.grain_size_note,
+            "lfo1_rate": float(self.lfo1_rate),
+            "lfo1_waveform": str(self.lfo1_waveform),
+            "lfo2_rate": float(self.lfo2_rate),
+            "lfo2_waveform": str(self.lfo2_waveform),
+            "mod_route_count": len(self.mod_routes),
+            "voice_mode": str(self.voice_mode),
+            "glide_ms": float(self.glide_ms),
         }
 
     def to_preset(
@@ -590,7 +838,26 @@ class GranularSynth(ExpressiveInstrumentMixin):
             "sustain": self.sustain,
             "release_s": self.release_s,
             "seed": self.seed,
+            "reverse_prob": self.reverse_prob,
+            "lfo1_rate": self.lfo1_rate,
+            "lfo1_waveform": self.lfo1_waveform,
+            "lfo2_rate": self.lfo2_rate,
+            "lfo2_waveform": self.lfo2_waveform,
+            "aux_attack_s": self.aux_attack_s,
+            "aux_decay_s": self.aux_decay_s,
+            "aux_sustain": self.aux_sustain,
+            "aux_release_s": self.aux_release_s,
+            "voice_mode": self.voice_mode,
+            "glide_ms": self.glide_ms,
         }
+        if self.grain_rate_note is not None:
+            params["grain_rate_note"] = self.grain_rate_note
+        if self.grain_size_note is not None:
+            params["grain_size_note"] = self.grain_size_note
+        if self.mod_routes:
+            from vibewhl.instruments._voice_mod import serialize_mod_routes
+
+            params["mod_routes"] = serialize_mod_routes(self.mod_routes)
         if self.cutoff_hz is not None:
             params["cutoff_hz"] = self.cutoff_hz
         return Preset(
@@ -671,11 +938,20 @@ class GranularSynth(ExpressiveInstrumentMixin):
         cc74_curve: np.ndarray | None,
         pitch_cache: dict[float, np.ndarray] | None = None,
         src_f64_cache: list[np.ndarray | None] | None = None,
+        base_density: float | None = None,
+        base_grain_ms: float | None = None,
     ) -> np.ndarray:
         src = self.buffer.data
         src_len = src.shape[1]
         if src_len < 2 or voice_n <= 0:
             return np.zeros((2, max(0, voice_n)), dtype=np.float32)
+
+        eff_base_density = (
+            float(base_density) if base_density is not None else self.density
+        )
+        eff_base_grain_ms = (
+            float(base_grain_ms) if base_grain_ms is not None else self.grain_ms
+        )
 
         voice = np.zeros((2, voice_n), dtype=np.float64)
         w_sum = np.zeros(voice_n, dtype=np.float64)
@@ -695,25 +971,31 @@ class GranularSynth(ExpressiveInstrumentMixin):
 
         use_constant_pitch = self.pitch_jitter <= 1e-6 and pb_is_constant
         pitched_src: np.ndarray | None = None
+        self._ensure_source_caches_valid()
         if use_constant_pitch:
             total_semis = base_semis + const_pb_semis
+            pitch_key = round(total_semis, 6)
             if pitch_cache is not None:
-                pitch_key = round(total_semis, 6)
                 pitched_src = pitch_cache.get(pitch_key)
                 if pitched_src is None:
                     pitched_src = _pitch_resample_padded(src, total_semis)
                     pitch_cache[pitch_key] = pitched_src
             else:
-                pitched_src = _pitch_resample_padded(src, total_semis)
+                pitched_src = self._pitch_cache.get(pitch_key)
+                if pitched_src is not None:
+                    self._pitch_cache.move_to_end(pitch_key)
+                else:
+                    pitched_src = _pitch_resample_padded(src, total_semis)
+                    self._pitch_cache[pitch_key] = pitched_src
+                    self._pitch_cache.move_to_end(pitch_key)
+                    while len(self._pitch_cache) > _GRANULAR_PITCH_CACHE_MAXSIZE:
+                        self._pitch_cache.popitem(last=False)
 
-        src_f64: np.ndarray | None = None
+        padded_src_cl: np.ndarray | None = None
+        padded_src_pad: int = 0
         if not use_constant_pitch:
-            if src_f64_cache is not None:
-                if src_f64_cache[0] is None:
-                    src_f64_cache[0] = np.ascontiguousarray(src, dtype=np.float64)
-                src_f64 = src_f64_cache[0]
-            else:
-                src_f64 = src.astype(np.float64)
+            padded_src_cl, padded_src_pad = self._get_padded_source_cl()
+        _ = src_f64_cache  # retained in signature for backwards compatibility
 
         t_pos = 0.0
         while t_pos < voice_n:
@@ -723,12 +1005,12 @@ class GranularSynth(ExpressiveInstrumentMixin):
             cur_grain_ms = (
                 max(2.0, float(grain_ms_curve[idx_local]))
                 if grain_ms_curve is not None
-                else self.grain_ms
+                else eff_base_grain_ms
             )
             cur_density = (
                 max(0.5, float(density_curve[idx_local]))
                 if density_curve is not None
-                else self.density
+                else eff_base_density
             )
             cur_spray = (
                 float(np.clip(spray_curve[idx_local], 0.0, 1.0))
@@ -763,8 +1045,13 @@ class GranularSynth(ExpressiveInstrumentMixin):
 
                 max_p_start = max(0, pitched_len - eff_len)
                 p_start = min(max_p_start, round(norm_pos * max_p_start))
-                g_l = pitched_src[0, p_start : p_start + eff_len] * win
-                g_r = pitched_src[1, p_start : p_start + eff_len] * win
+                raw_l = pitched_src[0, p_start : p_start + eff_len]
+                raw_r = pitched_src[1, p_start : p_start + eff_len]
+                if self.reverse_prob > 1e-6 and float(rng.random()) < self.reverse_prob:
+                    raw_l = raw_l[::-1]
+                    raw_r = raw_r[::-1]
+                g_l = raw_l * win
+                g_r = raw_r * win
             else:
                 # Pitch ratio for this grain (varying via pitch_jitter or pb_curve)
                 grain_semis = base_semis
@@ -786,14 +1073,23 @@ class GranularSynth(ExpressiveInstrumentMixin):
                 src_span = max(0.0, (eff_len - 1) * pitch_ratio)
                 max_src_start = max(0.0, float(src_len - 1) - src_span)
                 src_start = norm_pos * max_src_start
-                read_pos = (
-                    src_start + np.arange(eff_len, dtype=np.float64) * pitch_ratio
-                )
 
-                assert src_f64 is not None
-                grain = _sinc_resample_grain(src_f64, read_pos, pitch_ratio)
-                g_l = grain[0] * win
-                g_r = grain[1] * win
+                assert padded_src_cl is not None
+                grain = _soxr_resample_grain(
+                    padded_src_cl,
+                    padded_src_pad,
+                    src_len,
+                    src_start,
+                    eff_len,
+                    pitch_ratio,
+                )
+                raw_l = grain[0]
+                raw_r = grain[1]
+                if self.reverse_prob > 1e-6 and float(rng.random()) < self.reverse_prob:
+                    raw_l = raw_l[::-1]
+                    raw_r = raw_r[::-1]
+                g_l = raw_l * win
+                g_r = raw_r * win
 
             # Per-grain stereo spread pan
             if cur_spread > 1e-4:
@@ -905,15 +1201,30 @@ class GranularSynth(ExpressiveInstrumentMixin):
 
         midi_cache = ChannelMidiCache(cc_events, pitch_bends, tl, total_samples)
 
+        from vibewhl.instruments._voice_mod import (
+            allocate_voices,
+            build_glide_semitones_ms,
+            compute_tempo_synced_grain_params,
+            evaluate_voice_mod_matrix,
+        )
+
+        sync_density, sync_grain_ms = compute_tempo_synced_grain_params(
+            tl,
+            grain_rate_note=self.grain_rate_note,
+            grain_size_note=self.grain_size_note,
+            default_density=self.density,
+            default_grain_ms=self.grain_ms,
+        )
+        allocated = allocate_voices(
+            notes, voice_mode=self.voice_mode, glide_ms=self.glide_ms
+        )
+
         render_seed = self.seed if seed is None else int(seed)
         rng = np.random.default_rng(render_seed)
         out = np.zeros((2, total_samples), dtype=np.float32)
-        prev_pitch_by_ch: dict[int, float] = {}
-        pitch_cache: dict[float, np.ndarray] = {}
-        src_f64_cache: list[np.ndarray | None] = [None]
         rel_n = round(self.release_s * SAMPLE_RATE)
 
-        for note in sorted(notes, key=lambda n: (n.start_beat, n.pitch)):
+        for note, prev_pitch_alloc, _is_tie in allocated:
             start_idx = tl.beats_to_samples(note.start_beat)
             if start_idx >= total_samples:
                 continue
@@ -935,12 +1246,15 @@ class GranularSynth(ExpressiveInstrumentMixin):
                 base_semis = float(note.pitch - self.root_note)
 
             # CC1 modulates scan position per channel when no explicit position automation is given
-            eff_pos_full = pos_full if pos_full is not None else midi_cache.cc1(ch)
+            cc1_ch = midi_cache.cc1(ch)
+            eff_pos_full = pos_full if pos_full is not None else cc1_ch
             cc74_full = midi_cache.cc74(ch)
             cc11_full = midi_cache.cc11(ch)
             pb_ch, _ = midi_cache.pitch_bend(ch)
             pb_seg = (
-                pb_ch[start_idx : start_idx + voice_n] if pb_ch is not None else None
+                pb_ch[start_idx : start_idx + voice_n].copy()
+                if pb_ch is not None
+                else None
             )
             (
                 expr_pb,
@@ -950,14 +1264,131 @@ class GranularSynth(ExpressiveInstrumentMixin):
                 mod_y_off,
             ) = build_note_expression_curves(
                 note,
-                prev_pitch=prev_pitch_by_ch.get(ch),
+                prev_pitch=prev_pitch_alloc,
                 start_idx=start_idx,
                 voice_len=voice_n,
                 tl=tl,
             )
-            prev_pitch_by_ch[ch] = float(note.pitch)
             if expr_pb is not None:
                 pb_seg = expr_pb if pb_seg is None else (pb_seg + expr_pb)
+            elif prev_pitch_alloc is not None and self.glide_ms > 1e-3:
+                g_curve = build_glide_semitones_ms(
+                    prev_pitch_alloc, float(note.pitch), self.glide_ms, voice_n
+                )
+                if g_curve is not None:
+                    pb_seg = g_curve if pb_seg is None else (pb_seg + g_curve)
+
+            v_pos_curve = (
+                eff_pos_full[start_idx : start_idx + voice_n].copy()
+                if eff_pos_full is not None
+                else None
+            )
+            v_grain_ms_curve = (
+                grain_ms_full[start_idx : start_idx + voice_n].copy()
+                if grain_ms_full is not None
+                else None
+            )
+            v_density_curve = (
+                density_full[start_idx : start_idx + voice_n].copy()
+                if density_full is not None
+                else None
+            )
+            v_spray_curve = (
+                spray_full[start_idx : start_idx + voice_n].copy()
+                if spray_full is not None
+                else None
+            )
+            v_cutoff_curve = (
+                cutoff_full[start_idx : start_idx + voice_n].copy()
+                if cutoff_full is not None
+                else None
+            )
+            v_amp_mod: np.ndarray | None = None
+            v_pan_mod: np.ndarray | None = None
+            if self.mod_routes:
+                mods = evaluate_voice_mod_matrix(
+                    self.mod_routes,
+                    num_samples=voice_n,
+                    note_n=note_n,
+                    velocity=float(np.clip(note.velocity, 1, 127)) / 127.0,
+                    pitch_midi=int(note.pitch),
+                    lfo1_rate=self.lfo1_rate,
+                    lfo1_waveform=self.lfo1_waveform,
+                    lfo2_rate=self.lfo2_rate,
+                    lfo2_waveform=self.lfo2_waveform,
+                    aux_attack_s=self.aux_attack_s,
+                    aux_decay_s=self.aux_decay_s,
+                    aux_sustain=self.aux_sustain,
+                    aux_release_s=self.aux_release_s,
+                    pressure_curve=expr_pres,
+                    timbre_curve=expr_timbre,
+                    cc1_curve=cc1_ch[start_idx : start_idx + voice_n]
+                    if cc1_ch is not None
+                    else None,
+                    cc74_curve=cc74_full[start_idx : start_idx + voice_n]
+                    if cc74_full is not None
+                    else None,
+                    cc11_curve=cc11_full[start_idx : start_idx + voice_n]
+                    if cc11_full is not None
+                    else None,
+                    seed=render_seed,
+                )
+                if "position" in mods:
+                    base_p = (
+                        v_pos_curve
+                        if v_pos_curve is not None
+                        else np.full(voice_n, self.position, dtype=np.float32)
+                    )
+                    v_pos_curve = np.clip(base_p + mods["position"], 0.0, 1.0)
+                if "grain_ms" in mods or "grain_size" in mods:
+                    gm_m = mods.get("grain_ms", mods.get("grain_size"))
+                    assert gm_m is not None
+                    base_gm = (
+                        v_grain_ms_curve
+                        if v_grain_ms_curve is not None
+                        else np.full(voice_n, sync_grain_ms, dtype=np.float32)
+                    )
+                    v_grain_ms_curve = np.clip(
+                        base_gm * np.power(2.0, gm_m.astype(np.float64)), 2.0, 1000.0
+                    ).astype(np.float32)
+                if "density" in mods:
+                    base_d = (
+                        v_density_curve
+                        if v_density_curve is not None
+                        else np.full(voice_n, sync_density, dtype=np.float32)
+                    )
+                    v_density_curve = np.clip(
+                        base_d * np.power(2.0, mods["density"].astype(np.float64)),
+                        0.5,
+                        200.0,
+                    ).astype(np.float32)
+                if "spray" in mods:
+                    base_sp = (
+                        v_spray_curve
+                        if v_spray_curve is not None
+                        else np.full(voice_n, self.spray, dtype=np.float32)
+                    )
+                    v_spray_curve = np.clip(base_sp + mods["spray"], 0.0, 1.0)
+                if "pitch" in mods:
+                    p_semi = mods["pitch"] * np.float32(12.0)
+                    pb_seg = p_semi if pb_seg is None else (pb_seg + p_semi)
+                if "cutoff" in mods:
+                    base_c = (
+                        v_cutoff_curve
+                        if v_cutoff_curve is not None
+                        else np.full(
+                            voice_n,
+                            self.cutoff_hz if self.cutoff_hz is not None else 12000.0,
+                            dtype=np.float32,
+                        )
+                    )
+                    v_cutoff_curve = np.clip(
+                        base_c * np.power(2.0, mods["cutoff"].astype(np.float64) * 3.0),
+                        25.0,
+                        SAMPLE_RATE * 0.45,
+                    ).astype(np.float32)
+                v_amp_mod = mods.get("amp", mods.get("level"))
+                v_pan_mod = mods.get("pan")
 
             voice = self._render_voice(
                 base_semis=base_semis,
@@ -965,46 +1396,30 @@ class GranularSynth(ExpressiveInstrumentMixin):
                 voice_n=voice_n,
                 start_idx=start_idx,
                 rng=rng,
-                pos_curve=eff_pos_full[start_idx : start_idx + voice_n]
-                if eff_pos_full is not None
-                else None,
-                grain_ms_curve=(
-                    grain_ms_full[start_idx : start_idx + voice_n]
-                    if grain_ms_full is not None
-                    else None
-                ),
-                density_curve=(
-                    density_full[start_idx : start_idx + voice_n]
-                    if density_full is not None
-                    else None
-                ),
-                spray_curve=(
-                    spray_full[start_idx : start_idx + voice_n]
-                    if spray_full is not None
-                    else None
-                ),
+                pos_curve=v_pos_curve,
+                grain_ms_curve=v_grain_ms_curve,
+                density_curve=v_density_curve,
+                spray_curve=v_spray_curve,
                 spread_curve=(
                     spread_full[start_idx : start_idx + voice_n]
                     if spread_full is not None
                     else None
                 ),
                 pb_curve=pb_seg,
-                cutoff_curve=(
-                    cutoff_full[start_idx : start_idx + voice_n]
-                    if cutoff_full is not None
-                    else None
-                ),
+                cutoff_curve=v_cutoff_curve,
                 cc74_curve=(
                     cc74_full[start_idx : start_idx + voice_n]
                     if cc74_full is not None
                     else None
                 ),
-                pitch_cache=pitch_cache,
-                src_f64_cache=src_f64_cache,
+                base_density=sync_density,
+                base_grain_ms=sync_grain_ms,
             )
 
             vel_gain = float(np.clip(note.velocity, 1, 127)) / 127.0
             voice *= vel_gain
+            if v_amp_mod is not None:
+                voice *= np.clip(1.0 + v_amp_mod, 0.0, 2.5)[np.newaxis, :]
             voice = apply_note_expression_post(
                 voice,
                 timbre_curve=expr_timbre,
@@ -1015,7 +1430,12 @@ class GranularSynth(ExpressiveInstrumentMixin):
             )
             if cc11_full is not None:
                 voice *= cc11_full[start_idx : start_idx + voice_n][np.newaxis, :]
-            if abs(note.pan) > 1e-3:
+            if v_pan_mod is not None:
+                p_arr = np.clip(float(note.pan) + v_pan_mod, -1.0, 1.0)
+                angle_arr = (p_arr + 1.0) * (np.pi / 4.0)
+                voice[0] *= np.cos(angle_arr) * np.float32(math.sqrt(2.0))
+                voice[1] *= np.sin(angle_arr) * np.float32(math.sqrt(2.0))
+            elif abs(note.pan) > 1e-3:
                 p_norm = float(np.clip(note.pan, -1.0, 1.0))
                 angle = (p_norm + 1.0) * (np.pi / 4.0)
                 voice[0] *= float(np.cos(angle)) * math.sqrt(2.0)

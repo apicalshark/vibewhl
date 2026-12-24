@@ -335,7 +335,7 @@ def test_scaffold_session_and_scaffold_project_deprecation_alias(
         warnings.simplefilter("always", DeprecationWarning)
         session_path = scaffold_session(canonical_dir, template="sfx")
     assert not caught
-    assert session_path == canonical_dir / "session.py"
+    assert session_path == canonical_dir / "song.py"
     assert session_path.is_file()
 
     legacy_dir = tmp_path / "legacy"

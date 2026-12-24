@@ -963,6 +963,10 @@ class DrumPad:
     filter_cutoff_hz: float | None = None
     filter_q: float = 0.707
     filter_mode: Literal["lowpass", "highpass", "bandpass"] = "lowpass"
+    vel_to_pitch_st: float = 0.0
+    vel_to_filter_hz: float = 0.0
+    vel_to_decay: float = 0.0
+    vel_to_gain_db: float = 0.0
 
     @property
     def primary_buffer(self) -> AudioBuffer:
@@ -1094,15 +1098,44 @@ def _resolve_pad_buffer(
     if isinstance(source, AudioBuffer):
         return source
     if allow_filesystem:
-        p = Path(source)
-        if p.exists() and p.is_file():
-            return AudioBuffer.load_wav(p)
+        from vibewhl.core._asset_resolver import looks_like_filesystem_path
+        from vibewhl.core._hooks import get_asset_resolver_handlers
+        from vibewhl.core.errors import AssetNotFoundError
+
+        resolve_asset, _, is_audit = get_asset_resolver_handlers()
+        resolved = resolve_asset(
+            source,
+            asset_type="drums",
+            source_surface="DrumKit",
+            must_exist=False,
+        )
+        if resolved is not None and resolved.is_file():
+            return AudioBuffer.load_wav(resolved)
+        if is_audit() and looks_like_filesystem_path(source):
+            return AudioBuffer.silence(256)
     key = str(source)
     if key in DRUM_PRESETS:
         return render_drum_preset(key)
     from vibewhl.instruments.sample_library import load_sample
 
-    return load_sample(key)
+    try:
+        return load_sample(key)
+    except (KeyError, LookupError, FileNotFoundError, ValueError):
+        if allow_filesystem:
+            from vibewhl.core._asset_resolver import looks_like_filesystem_path
+            from vibewhl.core.errors import AssetNotFoundError
+
+            if looks_like_filesystem_path(source):
+                raise AssetNotFoundError(
+                    f"DrumKit pad asset file not found: '{source}'",
+                    path=str(source),
+                    hint=(
+                        "Check the file path, set VIBEWHL_ASSET_DIRS, or run "
+                        "`vibewhl relink` to locate moved assets."
+                    ),
+                    location="DrumKit",
+                ) from None
+        raise
 
 
 def _process_pad_buffer(
@@ -1960,8 +1993,72 @@ class DrumKit(ExpressiveInstrumentMixin):
             if max_len <= 0:
                 continue
 
-            tuning_semis = self._resolve_semitone_offset(
-                pitch, pitch, note.fine_pitch_cents, tuning
+            # Per-pad velocity modulation + pad_<note>.* automation keys
+            vel_norm = (float(vel) - 64.0) / 63.0
+            pad_auto_gain_db = 0.0
+            pad_auto_pan = 0.0
+            pad_auto_tune_st = float(pad_cfg.vel_to_pitch_st) * vel_norm
+            pad_auto_cutoff_hz = pad_cfg.filter_cutoff_hz
+            if (
+                pad_auto_cutoff_hz is not None
+                and abs(float(pad_cfg.vel_to_filter_hz)) > 1e-4
+            ):
+                pad_auto_cutoff_hz = float(
+                    np.clip(
+                        float(pad_auto_cutoff_hz)
+                        + float(pad_cfg.vel_to_filter_hz) * vel_norm,
+                        40.0,
+                        SAMPLE_RATE * 0.45,
+                    )
+                )
+            pad_auto_decay_ms = pad_cfg.decay_ms
+            if (
+                pad_auto_decay_ms is not None
+                and abs(float(pad_cfg.vel_to_decay)) > 1e-4
+            ):
+                pad_auto_decay_ms = max(
+                    5.0,
+                    float(pad_auto_decay_ms)
+                    * (1.0 + float(pad_cfg.vel_to_decay) * vel_norm),
+                )
+            if abs(float(pad_cfg.vel_to_gain_db)) > 1e-4:
+                pad_auto_gain_db += float(pad_cfg.vel_to_gain_db) * vel_norm
+            if param_automation:
+                pad_prefix = f"pad_{pitch}."
+                for a_key, a_val in param_automation.items():
+                    if not str(a_key).startswith(pad_prefix):
+                        continue
+                    sub_key = str(a_key)[len(pad_prefix) :]
+                    if isinstance(a_val, (int, float)):
+                        v_at = float(a_val)
+                    elif hasattr(a_val, "evaluate"):
+                        arr_v = a_val.evaluate(tl, total_samples, default=0.0)
+                        v_at = float(arr_v[min(start_idx, len(arr_v) - 1)])
+                    else:
+                        arr_v = np.asarray(a_val, dtype=np.float32).reshape(-1)
+                        v_at = (
+                            float(arr_v[min(start_idx, arr_v.size - 1)])
+                            if arr_v.size
+                            else 0.0
+                        )
+                    if sub_key == "gain_db":
+                        pad_auto_gain_db += v_at
+                    elif sub_key == "pan":
+                        pad_auto_pan += v_at
+                    elif sub_key in ("tune_semitones", "tune_st", "pitch_st"):
+                        pad_auto_tune_st += v_at
+                    elif sub_key in ("filter_cutoff_hz", "cutoff_hz", "filter_hz"):
+                        pad_auto_cutoff_hz = float(
+                            np.clip(v_at, 40.0, SAMPLE_RATE * 0.45)
+                        )
+                    elif sub_key == "decay_ms":
+                        pad_auto_decay_ms = max(1.0, v_at)
+
+            tuning_semis = (
+                self._resolve_semitone_offset(
+                    pitch, pitch, note.fine_pitch_cents, tuning
+                )
+                + pad_auto_tune_st
             )
             ch = int(note.channel)
             pb_curve = pb_by_ch.get(ch)
@@ -2024,21 +2121,23 @@ class DrumKit(ExpressiveInstrumentMixin):
                 seg[:, :att_n] *= np.linspace(0.0, 1.0, att_n, dtype=np.float32)[
                     np.newaxis, :
                 ]
+            if abs(pad_auto_gain_db) > 1e-4:
+                seg *= float(10.0 ** (pad_auto_gain_db / 20.0))
             if (
-                pad_cfg.decay_ms is not None
-                and float(pad_cfg.decay_ms) > 0.0
+                pad_auto_decay_ms is not None
+                and float(pad_auto_decay_ms) > 0.0
                 and seg_len > 1
             ):
-                dec_tau = max(1.0, float(pad_cfg.decay_ms) * 1e-3 * SAMPLE_RATE)
+                dec_tau = max(1.0, float(pad_auto_decay_ms) * 1e-3 * SAMPLE_RATE)
                 env_dec = np.exp(
                     -np.arange(seg_len, dtype=np.float32) / np.float32(dec_tau)
                 )
                 seg *= env_dec[np.newaxis, :]
             # Per-pad resonant biquad filter
-            if pad_cfg.filter_cutoff_hz is not None and seg_len > 1:
+            if pad_auto_cutoff_hz is not None and seg_len > 1:
                 from scipy import signal as _sp_sig
 
-                fc = float(np.clip(pad_cfg.filter_cutoff_hz, 20.0, SAMPLE_RATE * 0.45))
+                fc = float(np.clip(pad_auto_cutoff_hz, 20.0, SAMPLE_RATE * 0.45))
                 w0 = 2.0 * np.pi * fc / float(SAMPLE_RATE)
                 cw, sw = float(np.cos(w0)), float(np.sin(w0))
                 alpha = sw / (2.0 * max(0.1, float(pad_cfg.filter_q)))
@@ -2065,8 +2164,9 @@ class DrumKit(ExpressiveInstrumentMixin):
                 mod_y_offset=mod_y_off,
                 resample_pitch=False,
             )
-            if abs(note.pan) > 1e-3:
-                p_norm = float(np.clip(note.pan, -1.0, 1.0))
+            eff_pan = float(note.pan) + pad_auto_pan
+            if abs(eff_pan) > 1e-3:
+                p_norm = float(np.clip(eff_pan, -1.0, 1.0))
                 angle = (p_norm + 1.0) * (np.pi / 4.0)
                 seg[0] *= float(np.cos(angle)) * np.sqrt(2.0)
                 seg[1] *= float(np.sin(angle)) * np.sqrt(2.0)

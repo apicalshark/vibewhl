@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.presets import FXStageSpec, Preset
 from vibewhl.fx._descriptors import _check_disallowed_preset_stage_params
 from vibewhl.fx.chain import (
@@ -151,6 +152,14 @@ def _serialize_stage_value(value: Any, stage_name: str, key: str) -> Any:
         return str(value)
     if isinstance(value, MasterLook):
         return value.name
+    if isinstance(value, AudioBuffer):
+        if stage_name == "match_eq" and key == "reference":
+            from vibewhl.fx.linear_eq import extract_match_eq_profile
+
+            return extract_match_eq_profile(value)
+        raise ValueError(
+            f"Cannot serialize AudioBuffer parameter '{key}' of FXChain stage '{stage_name}' to JSON preset."
+        )
     if isinstance(value, FXChain):
         return [spec.model_dump() for spec in _fx_chain_to_specs(value)]
     if isinstance(value, (list, tuple)):
@@ -176,9 +185,18 @@ def _fx_chain_to_specs(chain: FXChain) -> list[FXStageSpec]:
                 f"Cannot serialize unregistered FXChain stage '{stage.name}' to Preset. "
                 "Use registered declarative FXChain stage methods."
             )
-        serialized_params = {
-            k: _serialize_stage_value(v, stage_type, k) for k, v in stage.params.items()
-        }
+        if getattr(stage.processor, "_is_fx_container_stage", False) and hasattr(
+            stage.processor, "to_preset"
+        ):
+            rack_preset = stage.processor.to_preset(name=stage.name)
+            serialized_params: dict[str, Any] = {
+                "rack": rack_preset.model_dump(mode="json")
+            }
+        else:
+            serialized_params = {
+                k: _serialize_stage_value(v, stage_type, k)
+                for k, v in stage.params.items()
+            }
         specs.append(
             FXStageSpec(
                 type=stage_type,
@@ -225,54 +243,71 @@ def _build_chain_from_specs(specs: list[FXStageSpec], preset_name: str) -> FXCha
                 f"Supported stages: {valid}"
             )
         method = getattr(chain, stage_type)
-        branch_fields = _NESTED_BRANCH_STAGE_FIELDS.get(stage_type)
-        if branch_fields is not None:
-            if not isinstance(stage.params, Mapping):
-                raise TypeError(
-                    f"Invalid params for FXChain stage '{stage_type}' in preset '{preset_name}': expected a mapping."
-                )
-            sanitized_for_validation = dict(stage.params)
-            rebuilt_branch_values: dict[str, Any] = {}
-            for field_name, field_spec in branch_fields.items():
-                if field_name not in stage.params:
-                    continue
-                raw_val = stage.params[field_name]
-                sanitized_for_validation[field_name] = None
-                if field_spec.kind == "list":
-                    if raw_val is None:
-                        if field_spec.required_non_empty:
-                            raise ValueError(
-                                f"Invalid parameters for FXChain stage '{stage_type}' in preset '{preset_name}': "
-                                f"'{field_name}' must be a non-empty list."
-                            )
-                        rebuilt_branch_values[field_name] = None
-                    elif isinstance(raw_val, list):
-                        if field_spec.required_non_empty and not raw_val:
-                            raise ValueError(
-                                f"Invalid parameters for FXChain stage '{stage_type}' in preset '{preset_name}': "
-                                f"'{field_name}' must be a non-empty list."
-                            )
-                        rebuilt_branch_values[field_name] = [
-                            _rebuild_branch_entry(branch, preset_name, stage_type)
-                            for branch in raw_val
-                        ]
-                    else:
-                        raise ValueError(
-                            f"Invalid parameters for FXChain stage '{stage_type}' in preset '{preset_name}': "
-                            f"'{field_name}' must be a list."
-                        )
-                else:
-                    rebuilt_branch_values[field_name] = _rebuild_branch_entry(
-                        raw_val, preset_name, stage_type
-                    )
-            params = _validate_stage_params(
-                stage_type, method, sanitized_for_validation, preset_name
-            )
-            params.update(rebuilt_branch_values)
+        if (
+            stage_type == "effect_rack"
+            and isinstance(stage.params, Mapping)
+            and ("rack" in stage.params or "rack_preset" in stage.params)
+        ):
+            from vibewhl.fx.effect_rack import AudioEffectRack as _AudioEffectRack
+
+            raw_rack = stage.params.get("rack", stage.params.get("rack_preset"))
+            if isinstance(raw_rack, _AudioEffectRack):
+                rack_inst = raw_rack.clone()
+            elif isinstance(raw_rack, Preset):
+                rack_inst = _AudioEffectRack.from_preset(raw_rack)
+            else:
+                rack_preset_obj = Preset.model_validate(raw_rack)
+                rack_inst = _AudioEffectRack.from_preset(rack_preset_obj)
+            params: dict[str, Any] = {"rack": rack_inst}
         else:
-            params = _validate_stage_params(
-                stage_type, method, stage.params, preset_name
-            )
+            branch_fields = _NESTED_BRANCH_STAGE_FIELDS.get(stage_type)
+            if branch_fields is not None:
+                if not isinstance(stage.params, Mapping):
+                    raise TypeError(
+                        f"Invalid params for FXChain stage '{stage_type}' in preset '{preset_name}': expected a mapping."
+                    )
+                sanitized_for_validation = dict(stage.params)
+                rebuilt_branch_values: dict[str, Any] = {}
+                for field_name, field_spec in branch_fields.items():
+                    if field_name not in stage.params:
+                        continue
+                    raw_val = stage.params[field_name]
+                    sanitized_for_validation[field_name] = None
+                    if field_spec.kind == "list":
+                        if raw_val is None:
+                            if field_spec.required_non_empty:
+                                raise ValueError(
+                                    f"Invalid parameters for FXChain stage '{stage_type}' in preset '{preset_name}': "
+                                    f"'{field_name}' must be a non-empty list."
+                                )
+                            rebuilt_branch_values[field_name] = None
+                        elif isinstance(raw_val, list):
+                            if field_spec.required_non_empty and not raw_val:
+                                raise ValueError(
+                                    f"Invalid parameters for FXChain stage '{stage_type}' in preset '{preset_name}': "
+                                    f"'{field_name}' must be a non-empty list."
+                                )
+                            rebuilt_branch_values[field_name] = [
+                                _rebuild_branch_entry(branch, preset_name, stage_type)
+                                for branch in raw_val
+                            ]
+                        else:
+                            raise ValueError(
+                                f"Invalid parameters for FXChain stage '{stage_type}' in preset '{preset_name}': "
+                                f"'{field_name}' must be a list."
+                            )
+                    else:
+                        rebuilt_branch_values[field_name] = _rebuild_branch_entry(
+                            raw_val, preset_name, stage_type
+                        )
+                params = _validate_stage_params(
+                    stage_type, method, sanitized_for_validation, preset_name
+                )
+                params.update(rebuilt_branch_values)
+            else:
+                params = _validate_stage_params(
+                    stage_type, method, stage.params, preset_name
+                )
         before = len(chain.stages)
         try:
             method(**params)

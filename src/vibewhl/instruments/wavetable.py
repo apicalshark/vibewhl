@@ -157,13 +157,28 @@ def _load_wavetable_source(
 
     cand: Path | None = None
     if allow_filesystem:
-        cand = Path(source).expanduser()
-        if not cand.exists() and isinstance(source, str):
+        from vibewhl.core._hooks import get_asset_resolver_handlers
+
+        resolve_asset, _, is_audit = get_asset_resolver_handlers()
+        resolved_wt = resolve_asset(
+            source,
+            asset_type="wavetable",
+            source_surface="WavetableSynth",
+            must_exist=False,
+        )
+        if resolved_wt is not None and resolved_wt.is_file():
+            cand = resolved_wt
+        elif isinstance(source, str):
             # Try resolving against bundled sample library (e.g. "shapes/additive.wav")
             try:
                 cand = resolve_sample(source).path
             except (FileNotFoundError, KeyError, ValueError):
                 pass
+        if cand is None and is_audit():
+            from vibewhl.core._asset_resolver import looks_like_filesystem_path
+
+            if looks_like_filesystem_path(source):
+                return _load_builtin_oversampled("moog")
     elif isinstance(source, str):
         # Registry/bundled lookup only without probing arbitrary filesystem paths
         try:
@@ -178,11 +193,15 @@ def _load_wavetable_source(
     if allow_filesystem and isinstance(source, str) and source.strip():
         try:
             return _load_builtin_oversampled(source)
-        except (FileNotFoundError, ValueError):
+        except (FileNotFoundError, KeyError, ValueError):
             pass
 
-    raise FileNotFoundError(
-        f"Wavetable '{source}' not found as a built-in mipmap, audio file, or bundled sample."
+    from vibewhl.core.errors import AssetNotFoundError
+
+    raise AssetNotFoundError(
+        f"Wavetable '{source}' not found as a built-in mipmap, audio file, or bundled sample.",
+        path=str(source),
+        location="WavetableSynth",
     )
 
 
@@ -214,12 +233,31 @@ def _load_wavetable_bank(
 
     cand: Path | None = None
     if allow_filesystem:
-        cand = Path(source).expanduser()
-        if not cand.exists() and isinstance(source, str):
+        from vibewhl.core._hooks import get_asset_resolver_handlers
+
+        resolve_asset, _, is_audit = get_asset_resolver_handlers()
+        resolved_wt = resolve_asset(
+            source,
+            asset_type="wavetable",
+            source_surface="WavetableSynth",
+            must_exist=False,
+        )
+        if resolved_wt is not None and resolved_wt.is_file():
+            cand = resolved_wt
+        elif isinstance(source, str):
             try:
                 cand = resolve_sample(source).path
             except (FileNotFoundError, KeyError, ValueError):
                 pass
+        if cand is None and is_audit():
+            from vibewhl.core._asset_resolver import looks_like_filesystem_path
+
+            if looks_like_filesystem_path(source):
+                return WavetableBank(
+                    [_load_builtin_oversampled("moog")],
+                    name="audit_placeholder",
+                    source_ref=str(source),
+                )
     elif isinstance(source, str):
         try:
             cand = resolve_sample(source).path
@@ -241,11 +279,15 @@ def _load_wavetable_bank(
                 name=source.lower(),
                 source_ref=source,
             )
-        except (FileNotFoundError, ValueError):
+        except (FileNotFoundError, KeyError, ValueError):
             pass
 
-    raise FileNotFoundError(
-        f"Wavetable '{source}' not found as a built-in mipmap, audio file, or bundled sample."
+    from vibewhl.core.errors import AssetNotFoundError
+
+    raise AssetNotFoundError(
+        f"Wavetable '{source}' not found as a built-in mipmap, audio file, or bundled sample.",
+        path=str(source),
+        location="WavetableSynth",
     )
 
 
@@ -434,7 +476,12 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         ] = 0.707,
         env_amount: Annotated[
             float,
-            Param(unit="Hz", description="Filter envelope cutoff modulation depth"),
+            Param(
+                min=-20000.0,
+                max=20000.0,
+                unit="Hz",
+                description="Filter envelope cutoff modulation depth",
+            ),
         ] = 0.0,
         attack_s: Annotated[
             float, Param(min=0.0, unit="s", description="Amp envelope attack time")
@@ -475,29 +522,134 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         morph_mod: Any | None = None,
         cutoff_mod: Any | None = None,
         position: float | None = None,
-        warp_mode: str = "none",
-        warp_amount: float = 0.0,
-        unison_voices: int = 3,
-        unison_spread: float = 0.8,
+        warp_mode: Annotated[
+            str,
+            Param(
+                choices=(
+                    "none",
+                    "sync",
+                    "bend_plus",
+                    "bend_minus",
+                    "pwm",
+                    "fold",
+                    "fm",
+                ),
+                description="Oscillator 1 phase warp mode",
+            ),
+        ] = "none",
+        warp_amount: Annotated[
+            float, Param(min=0.0, max=1.0, description="Oscillator 1 warp amount")
+        ] = 0.0,
+        unison_voices: Annotated[
+            int, Param(min=1, max=8, unit="voices", description="Unison voice count")
+        ] = 3,
+        unison_spread: Annotated[
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Unison stereo spread"),
+        ] = 0.8,
         osc2_wavetable: WavetableSource | None = None,
-        osc2_level: float = 0.0,
-        osc2_semitones: float = 0.0,
-        osc2_detune_cents: float = 0.0,
-        osc2_position: float = 0.0,
-        osc2_warp_mode: str = "none",
-        osc2_warp_amount: float = 0.0,
-        sub_level: float = 0.0,
-        sub_octave: int = -1,
-        sub_waveform: str = "sine",
-        filter_mode: str = "lp12",
-        filter_drive: float = 0.0,
-        lfo1_rate: float = 2.0,
-        lfo1_waveform: str = "sine",
-        lfo2_rate: float = 0.5,
-        lfo2_waveform: str = "tri",
+        osc2_level: Annotated[
+            float, Param(min=0.0, max=1.0, description="Oscillator 2 mix level")
+        ] = 0.0,
+        osc2_semitones: Annotated[
+            float,
+            Param(
+                min=-48.0,
+                max=48.0,
+                unit="semitones",
+                description="Oscillator 2 pitch offset",
+            ),
+        ] = 0.0,
+        osc2_detune_cents: Annotated[
+            float,
+            Param(
+                min=-100.0,
+                max=100.0,
+                unit="cents",
+                description="Oscillator 2 fine detune",
+            ),
+        ] = 0.0,
+        osc2_position: Annotated[
+            float,
+            Param(min=0.0, max=1.0, description="Oscillator 2 wavetable position"),
+        ] = 0.0,
+        osc2_warp_mode: Annotated[
+            str,
+            Param(
+                choices=(
+                    "none",
+                    "sync",
+                    "bend_plus",
+                    "bend_minus",
+                    "pwm",
+                    "fold",
+                    "fm",
+                ),
+                description="Oscillator 2 phase warp mode",
+            ),
+        ] = "none",
+        osc2_warp_amount: Annotated[
+            float, Param(min=0.0, max=1.0, description="Oscillator 2 warp amount")
+        ] = 0.0,
+        sub_level: Annotated[
+            float, Param(min=0.0, max=1.0, description="Sub oscillator mix level")
+        ] = 0.0,
+        sub_octave: Annotated[
+            int,
+            Param(min=-2, max=0, unit="octaves", description="Sub oscillator octave"),
+        ] = -1,
+        sub_waveform: Annotated[
+            str,
+            Param(
+                choices=("sine", "tri", "square", "saw"),
+                description="Sub oscillator waveform",
+            ),
+        ] = "sine",
+        filter_mode: Annotated[
+            str,
+            Param(
+                choices=("lp12", "lp24", "bp12", "hp12", "notch"),
+                description="Filter topology mode",
+            ),
+        ] = "lp12",
+        filter_drive: Annotated[
+            float, Param(min=0.0, max=1.0, description="Filter input drive")
+        ] = 0.0,
+        lfo1_rate: Annotated[
+            float, Param(min=0.01, max=40.0, unit="Hz", description="LFO 1 rate")
+        ] = 2.0,
+        lfo1_waveform: Annotated[
+            str,
+            Param(
+                choices=("sine", "tri", "saw", "square", "s_h"),
+                description="LFO 1 waveform",
+            ),
+        ] = "sine",
+        lfo2_rate: Annotated[
+            float, Param(min=0.01, max=40.0, unit="Hz", description="LFO 2 rate")
+        ] = 0.5,
+        lfo2_waveform: Annotated[
+            str,
+            Param(
+                choices=("sine", "tri", "saw", "square", "s_h"),
+                description="LFO 2 waveform",
+            ),
+        ] = "tri",
         mod_routes: Sequence[SynthModRoute | Mapping[str, Any]] | None = None,
-        frame_size: int = 2048,
+        frame_size: Annotated[
+            int,
+            Param(
+                min=64,
+                max=16384,
+                unit="samples",
+                description="Wavetable frame size in samples",
+            ),
+        ] = 2048,
+        voice_mode: str = "poly",
+        glide_ms: float = 0.0,
     ) -> None:
+        from vibewhl.instruments._voice_mod import validate_voice_mode
+
         has_b = wavetable_b is not None and not (
             isinstance(wavetable_b, str) and not wavetable_b.strip()
         )
@@ -592,6 +744,8 @@ class WavetableSynth(ExpressiveInstrumentMixin):
 
         self.mod_routes: tuple[SynthModRoute, ...] = self._parse_mod_routes(mod_routes)
         self.frame_size = max(64, int(frame_size))
+        self.voice_mode = validate_voice_mode(voice_mode)
+        self.glide_ms = max(0.0, float(glide_ms))
 
         self.cutoff_hz = float(cutoff_hz)
         self.resonance = float(np.clip(resonance, 0.5, 14.0))
@@ -715,6 +869,8 @@ class WavetableSynth(ExpressiveInstrumentMixin):
             "mod_route_count": len(self.mod_routes),
             "has_morph_mod": self.morph_mod is not None,
             "has_cutoff_mod": self.cutoff_mod is not None,
+            "voice_mode": str(self.voice_mode),
+            "glide_ms": float(self.glide_ms),
         }
 
     def supported_note_expressions(self) -> frozenset[str]:
@@ -866,6 +1022,8 @@ class WavetableSynth(ExpressiveInstrumentMixin):
             "lfo2_rate": self.lfo2_rate,
             "lfo2_waveform": self.lfo2_waveform,
             "frame_size": self.frame_size,
+            "voice_mode": self.voice_mode,
+            "glide_ms": self.glide_ms,
         }
         if self.mod_routes:
             params["mod_routes"] = [
@@ -1003,6 +1161,8 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         osc2_lvl_curve: np.ndarray | None = None,
         sub_lvl_curve: np.ndarray | None = None,
         drive_curve: np.ndarray | None = None,
+        pressure_curve: np.ndarray | None = None,
+        timbre_curve: np.ndarray | None = None,
     ) -> np.ndarray:
         amp_env = _adsr_curve(
             note_n,
@@ -1062,6 +1222,13 @@ class WavetableSynth(ExpressiveInstrumentMixin):
                     return cc74_curve
                 if name == "cc11" and cc11_curve is not None:
                     return cc11_curve
+                if name in ("pressure", "aftertouch") and pressure_curve is not None:
+                    return pressure_curve[:voice_n].astype(np.float32, copy=False)
+                if name in ("timbre", "slide") and timbre_curve is not None:
+                    return (
+                        timbre_curve[:voice_n].astype(np.float32, copy=False) * 2.0
+                        - 1.0
+                    )
                 return np.zeros(voice_n, dtype=np.float32)
 
             for route in self.mod_routes:
@@ -1520,8 +1687,15 @@ class WavetableSynth(ExpressiveInstrumentMixin):
             def _get_cc_gain_curve(channel: int) -> np.ndarray | None:
                 return None
 
+        from vibewhl.instruments._voice_mod import (
+            allocate_voices,
+            build_glide_semitones_ms,
+        )
+
+        allocated = allocate_voices(
+            notes, voice_mode=self.voice_mode, glide_ms=self.glide_ms
+        )
         out = np.zeros((2, total_samples), dtype=np.float32)
-        prev_pitch_by_ch: dict[int, float] = {}
         orig_res = self.resonance
         orig_det = self.unison_detune_cents
         orig_env = self.env_amount
@@ -1531,7 +1705,7 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         orig_rel = self.release_s
 
         try:
-            for note in notes:
+            for note, prev_pitch_alloc, _is_tie in allocated:
                 start_idx = tl.beats_to_samples(note.start_beat)
                 if start_idx >= total_samples:
                     continue
@@ -1595,14 +1769,19 @@ class WavetableSynth(ExpressiveInstrumentMixin):
                     mod_y_off,
                 ) = build_note_expression_curves(
                     note,
-                    prev_pitch=prev_pitch_by_ch.get(ch),
+                    prev_pitch=prev_pitch_alloc,
                     start_idx=start_idx,
                     voice_len=voice_n,
                     tl=tl,
                 )
-                prev_pitch_by_ch[ch] = float(note.pitch)
                 if expr_pb is not None:
                     pb_seg = expr_pb if pb_seg is None else (pb_seg + expr_pb)
+                elif prev_pitch_alloc is not None and self.glide_ms > 1e-3:
+                    g_curve = build_glide_semitones_ms(
+                        prev_pitch_alloc, float(note.pitch), self.glide_ms, voice_n
+                    )
+                    if g_curve is not None:
+                        pb_seg = g_curve if pb_seg is None else (pb_seg + g_curve)
 
                 voice = (
                     self._render_voice(
@@ -1654,6 +1833,8 @@ class WavetableSynth(ExpressiveInstrumentMixin):
                             if drive_full is not None
                             else None
                         ),
+                        pressure_curve=expr_pres,
+                        timbre_curve=expr_timbre,
                     )
                     * vel
                 )

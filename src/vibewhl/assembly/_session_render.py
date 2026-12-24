@@ -8,12 +8,13 @@ from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import numpy as np
 
-from vibewhl.assembly._render_plan import resolve_render_plan
+from vibewhl.assembly._render_plan import TailMode, resolve_render_plan
 from vibewhl.assembly._session_models import (
     _DEFAULT_MASTER_BUS,
     MixVariant,
     RenderBundle,
     RenderProgressEvent,
+    _safe_stem_filename_map,
 )
 from vibewhl.assembly._session_render_export import _stage_and_publish_render_outputs
 from vibewhl.core.analysis import CurveMode
@@ -111,6 +112,21 @@ def _trim_tail_silence(
     return min(n, min_samples + int(active[-1]) + 1)
 
 
+def _fold_tail_wrap(buf: AudioBuffer, total: int) -> AudioBuffer:
+    """Fold samples beyond ``total`` modulo ``total`` back into ``[0, total)``."""
+    if total <= 0 or buf.num_samples <= total:
+        return buf.pad_or_trim(max(0, total))
+    base = np.array(buf.data[:, :total], dtype=np.float32, copy=True)
+    tail = buf.data[:, total:]
+    tail_len = int(tail.shape[1])
+    pos = 0
+    while pos < tail_len:
+        chunk = min(total, tail_len - pos)
+        base[:, :chunk] += tail[:, pos : pos + chunk]
+        pos += chunk
+    return AudioBuffer(base, sample_rate=buf.sample_rate)
+
+
 class _SessionRenderMixin(_SessionMixinHost):
     """Internal Session mixin."""
 
@@ -144,8 +160,13 @@ class _SessionRenderMixin(_SessionMixinHost):
         metadata: ExportMetadata | Mapping[str, Any] | None = None,
         include_metadata: bool = True,
         preserve_tail: bool = False,
+        tail_mode: TailMode | None = None,
         tail_sec: float | None = None,
         variants: Sequence[MixVariant] | None = None,
+        sections: bool | Sequence[str] | None = None,
+        section_preroll_beats: float = 0.0,
+        stem_template: str | None = None,
+        bus_stem_template: str | None = None,
         on_progress: Callable[[RenderProgressEvent], Any] | None = None,
         dry_run: Literal[False] = False,
     ) -> RenderBundle: ...
@@ -180,8 +201,13 @@ class _SessionRenderMixin(_SessionMixinHost):
         metadata: ExportMetadata | Mapping[str, Any] | None = None,
         include_metadata: bool = True,
         preserve_tail: bool = False,
+        tail_mode: TailMode | None = None,
         tail_sec: float | None = None,
         variants: Sequence[MixVariant] | None = None,
+        sections: bool | Sequence[str] | None = None,
+        section_preroll_beats: float = 0.0,
+        stem_template: str | None = None,
+        bus_stem_template: str | None = None,
         on_progress: Callable[[RenderProgressEvent], Any] | None = None,
         dry_run: Literal[True],
     ) -> ValidationReport: ...
@@ -215,8 +241,13 @@ class _SessionRenderMixin(_SessionMixinHost):
         metadata: ExportMetadata | Mapping[str, Any] | None = None,
         include_metadata: bool = True,
         preserve_tail: bool = False,
+        tail_mode: TailMode | None = None,
         tail_sec: float | None = None,
         variants: Sequence[MixVariant] | None = None,
+        sections: bool | Sequence[str] | None = None,
+        section_preroll_beats: float = 0.0,
+        stem_template: str | None = None,
+        bus_stem_template: str | None = None,
         on_progress: Callable[[RenderProgressEvent], Any] | None = None,
         dry_run: bool = False,
     ) -> RenderBundle | ValidationReport:
@@ -298,8 +329,12 @@ class _SessionRenderMixin(_SessionMixinHost):
                 exports=exports,
                 metadata=metadata,
                 include_metadata=include_metadata,
+                preserve_tail=preserve_tail,
+                tail_mode=tail_mode,
                 tail_sec=tail_sec,
                 variants=variants,
+                sections=sections,
+                section_preroll_beats=section_preroll_beats,
             )
         finally:
             self._last_validated_freeze_fingerprints = prev_validated_fps
@@ -325,8 +360,11 @@ class _SessionRenderMixin(_SessionMixinHost):
             dither=dither,
             clip_guard=clip_guard,
             preserve_tail=preserve_tail,
+            tail_mode=tail_mode,
             tail_sec=tail_sec,
             variants=variants,
+            sections=sections,
+            section_preroll_beats=section_preroll_beats,
         )
         effective_mix_subtype = plan.effective_mix_subtype
         norm_dither = plan.norm_dither
@@ -376,10 +414,12 @@ class _SessionRenderMixin(_SessionMixinHost):
         self._ensure_frozen_tracks_fresh()
         total = self.total_samples
 
-        # Compute optional tail duration (#7)
-        if plan.tail_sec is not None:
+        # Compute optional tail duration (#7, #42)
+        if plan.tail_mode == "cut":
+            resolved_tail_sec = 0.0
+        elif plan.tail_sec is not None:
             resolved_tail_sec = float(plan.tail_sec)
-        elif plan.preserve_tail:
+        elif plan.tail_mode in ("leave", "wrap") or plan.preserve_tail:
             track_tail = max(
                 (_estimate_chain_tail_sec(t.fx) for t in self.tracks.values()),
                 default=0.0,
@@ -425,6 +465,44 @@ class _SessionRenderMixin(_SessionMixinHost):
             captured_curves.get("fx", {})
         )
 
+        # Optional leading preroll trim for windowed section renders (#42)
+        trim_lead = int(getattr(self, "_render_trim_leading_samples", 0) or 0)
+        if trim_lead > 0 and trim_lead < total:
+            active_total = total - trim_lead
+            mix_raw = AudioBuffer(
+                mix_raw.data[:, trim_lead:].copy(), sample_rate=mix_raw.sample_rate
+            )
+            rendered_stems = {
+                k: AudioBuffer(v.data[:, trim_lead:].copy(), sample_rate=v.sample_rate)
+                for k, v in rendered_stems.items()
+            }
+            rendered_buses = {
+                k: AudioBuffer(v.data[:, trim_lead:].copy(), sample_rate=v.sample_rate)
+                for k, v in rendered_buses.items()
+            }
+            param_curves = {k: arr[trim_lead:] for k, arr in param_curves.items()}
+            fx_curves = {
+                k: {pk: arr[trim_lead:] for pk, arr in pmap.items()}
+                for k, pmap in fx_curves.items()
+            }
+        else:
+            active_total = total
+
+        # Pre-master modulo tail folding for loop-ready tail_mode='wrap' (#42)
+        if plan.tail_mode == "wrap" and tail_samples > 0:
+            mix_raw = _fold_tail_wrap(mix_raw, active_total)
+            rendered_stems = {
+                k: _fold_tail_wrap(v, active_total) for k, v in rendered_stems.items()
+            }
+            rendered_buses = {
+                k: _fold_tail_wrap(v, active_total) for k, v in rendered_buses.items()
+            }
+            param_curves = {k: arr[:active_total] for k, arr in param_curves.items()}
+            fx_curves = {
+                k: {pk: arr[:active_total] for pk, arr in pmap.items()}
+                for k, pmap in fx_curves.items()
+            }
+
         # 5b. Iterative LUFS & 8x True-Peak Mastering + Master Strip + Post-Master FX
         _emit("mastering", 2, total_stages, "Mastering mix")
         pipeline = MasterPipeline(
@@ -448,12 +526,18 @@ class _SessionRenderMixin(_SessionMixinHost):
             timeline=tl,
             master_bus_fn=custom_master_bus,
             warning_stacklevel=4,
-            lufs_measure_samples=total if tail_samples > 0 else None,
+            lufs_measure_samples=(
+                active_total
+                if (tail_samples > 0 and plan.tail_mode != "wrap")
+                else None
+            ),
         )
 
-        # Trim trailing digital silence below -80 dBFS when preserve_tail=True without explicit tail_sec
-        if plan.preserve_tail and plan.tail_sec is None and tail_samples > 0:
-            trimmed_len = _trim_tail_silence(mix_mastered, total, threshold_db=-80.0)
+        # Trim trailing digital silence below -80 dBFS when tail_mode='leave' without explicit tail_sec
+        if plan.tail_mode == "leave" and plan.tail_sec is None and tail_samples > 0:
+            trimmed_len = _trim_tail_silence(
+                mix_mastered, active_total, threshold_db=-80.0
+            )
             if trimmed_len < mix_mastered.num_samples:
                 mix_mastered = mix_mastered.pad_or_trim(trimmed_len)
                 rendered_stems = {
@@ -489,6 +573,10 @@ class _SessionRenderMixin(_SessionMixinHost):
             mix_export_plan=mix_export_plan,
             stem_export_plan=stem_export_plan,
             bus_export_plan=bus_export_plan,
+            stem_template=stem_template,
+            bus_stem_template=bus_stem_template,
+            wildcard_project=self.title or "mix",
+            wildcard_tempo=self.bpm,
         )
         mix_mastered = published.mix_mastered
         mix_path = published.mix_path
@@ -503,6 +591,37 @@ class _SessionRenderMixin(_SessionMixinHost):
         stem_reports_obj = published.stem_reports
         masking_matrix_obj = published.masking_matrix
         final_stem_diag_path = published.stem_diagnostics_path
+
+        # Auto-embed key tag and section cue markers onto default mix.wav (#46)
+        if (
+            not use_multi_export
+            and include_metadata
+            and mix_path.suffix.lower() == ".wav"
+            and mix_path.exists()
+        ):
+            auto_key: str | None = None
+            km = getattr(self.playlist, "key_map", None)
+            if km is not None and getattr(km, "markers", None):
+                first_km = km.markers[0]
+                auto_key = f"{first_km.tonic} {first_km.mode}".strip()
+            auto_cues = []
+            sec_lane = getattr(self.playlist, "sections", None)
+            if sec_lane is not None and getattr(sec_lane, "sections", None):
+                from vibewhl.core._wav_chunks import CueMarker
+
+                for sec_obj in sec_lane.sections:
+                    s_pos = max(0, int(tl.beats_to_samples(float(sec_obj.start_beat))))
+                    auto_cues.append(
+                        CueMarker(position_samples=s_pos, label=sec_obj.name)
+                    )
+            if auto_key:
+                from vibewhl.core._tagging import write_container_tags
+
+                write_container_tags(mix_path, "wav", {"key": auto_key})
+            if auto_cues:
+                from vibewhl.core._wav_chunks import append_wav_riff_chunks
+
+                append_wav_riff_chunks(mix_path, cue_markers=auto_cues)
 
         variant_bundles: dict[str, RenderBundle] = {}
         if plan.variants:
@@ -562,6 +681,77 @@ class _SessionRenderMixin(_SessionMixinHost):
                 trim_tail_silence=_trim_tail_silence,
             )
 
+        section_bundles: dict[str, RenderBundle] = {}
+        if plan.sections:
+            sec_by_name = {
+                s.name: s for s in getattr(self.playlist.sections, "sections", ())
+            }
+            safe_sec_names = _safe_stem_filename_map(list(plan.sections), "section-")
+            sections_root = out_root / "sections"
+            sections_root.mkdir(parents=True, exist_ok=True)
+            for sec_name in plan.sections:
+                sec_obj = sec_by_name[sec_name]
+                sec_start_beat = float(sec_obj.start_beat)
+                sec_end_beat = float(sec_obj.end_beat)
+                preroll = min(float(plan.section_preroll_beats), sec_start_beat)
+                render_start_beat = sec_start_beat - preroll
+                render_start_sample = int(tl.beats_to_samples(render_start_beat))
+                req_start_sample = int(tl.beats_to_samples(sec_start_beat))
+                req_end_sample = int(tl.beats_to_samples(sec_end_beat))
+                window_total_samples = max(1, req_end_sample - render_start_sample)
+                win_sess = self._build_preview_session(  # type: ignore[attr-defined]
+                    tl_orig=tl,
+                    render_start_beat=render_start_beat,
+                    render_end_beat=sec_end_beat,
+                    render_start_sample=render_start_sample,
+                    req_end_sample=req_end_sample,
+                    window_total_samples=window_total_samples,
+                    needed_tracks=set(self.tracks),
+                    needed_buses=set(self.buses),
+                    clear_solo=False,
+                    post_master_fx=effective_post,
+                )
+                preroll_samples = max(0, req_start_sample - render_start_sample)
+                if preroll_samples > 0:
+                    win_sess._render_trim_leading_samples = preroll_samples
+                safe_dir_name = Path(safe_sec_names[sec_name]).stem
+                sec_out_dir = sections_root / safe_dir_name
+                sec_bundle = win_sess.render(
+                    sec_out_dir,
+                    target_lufs=target_lufs,
+                    ceiling_dbtp=ceiling_dbtp,
+                    delivery_preset=delivery_preset,
+                    master_look=master_look,
+                    master_chain=master_chain,
+                    bypass_mastering=bypass_mastering,
+                    post_master_fx=effective_post,
+                    save_bus_stems=save_bus_stems,
+                    write_report=write_report,
+                    write_stem_diagnostics=write_stem_diagnostics,
+                    report_curve_mode=report_curve_mode,
+                    export_m4a=export_m4a,
+                    m4a_bitrate=m4a_bitrate,
+                    m4a_codec=m4a_codec,
+                    m4a_max_peak_dbfs=m4a_max_peak_dbfs,
+                    mix_subtype=mix_subtype,
+                    stem_subtype=stem_subtype,
+                    wav_subtype=wav_subtype,
+                    dither=dither,
+                    dither_seed=dither_seed,
+                    clip_guard=clip_guard,
+                    exports=exports,
+                    metadata=metadata,
+                    include_metadata=include_metadata,
+                    preserve_tail=preserve_tail,
+                    tail_mode=tail_mode,
+                    tail_sec=tail_sec,
+                    variants=None,
+                    sections=None,
+                    on_progress=None,
+                    dry_run=False,
+                )
+                section_bundles[sec_name] = sec_bundle
+
         _emit("complete", total_stages, total_stages, "Render complete")
 
         return RenderBundle(
@@ -582,4 +772,5 @@ class _SessionRenderMixin(_SessionMixinHost):
             masking_matrix=masking_matrix_obj,
             stem_diagnostics_path=final_stem_diag_path,
             variants=variant_bundles,
+            sections=section_bundles,
         )

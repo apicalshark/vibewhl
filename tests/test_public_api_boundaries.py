@@ -290,3 +290,84 @@ def test_core_exports_playback_and_stream_default_48000() -> None:
 
     sig = inspect.signature(core_pkg._lazy_stream_read_all)
     assert sig.parameters["target_sample_rate"].default == 48000
+
+
+def test_backfilled_facade_exports_and_spectral_preset_contract() -> None:
+    """Item #30: verify backfilled fx/core/theory/assembly exports and additive SpectralSynth preset."""
+    for sym in (
+        "bitcrusher",
+        "tremolo",
+        "flanger",
+        "lofi",
+        "resonant_filter",
+        "bass_booster",
+        "waveshaper",
+        "slew_distortion",
+        "lomm",
+        "dispersion",
+        "frequency_shifter",
+        "stereo_matrix",
+        "multitap_echo",
+        "preset_from_fx_chain",
+        "build_fx_chain_from_preset",
+    ):
+        assert sym in fx_pkg.__all__, f"{sym} missing from vibewhl.fx.__all__"
+        assert hasattr(fx_pkg, sym), f"{sym} not resolvable on vibewhl.fx"
+
+    for sym in (
+        "MidiFXStageSpec",
+        "MacroBindingSpec",
+        "RackLayerSpec",
+        "export_buffer",
+        "MidiExportResult",
+        "StreamingDitherer",
+        "MacroRouteDisabledError",
+        "preset_from_midi_fx_chain",
+        "build_midi_fx_chain_from_preset",
+        "AssetNotFoundError",
+        "DSPExecutionError",
+        "LookupValidationError",
+        "TypeValidationError",
+    ):
+        assert sym in core_pkg.__all__, f"{sym} missing from vibewhl.core.__all__"
+        assert hasattr(core_pkg, sym), f"{sym} not resolvable on vibewhl.core"
+
+    for sym in ("preset_from_midi_fx_chain", "build_midi_fx_chain_from_preset"):
+        assert sym in assembly_pkg.__all__, (
+            f"{sym} missing from vibewhl.assembly.__all__"
+        )
+        assert hasattr(assembly_pkg, sym), f"{sym} not resolvable on vibewhl.assembly"
+
+    for sym in ("NoteEvent", "NoteExpression"):
+        assert sym in theory_pkg.__all__, f"{sym} missing from vibewhl.theory.__all__"
+        assert hasattr(theory_pkg, sym), f"{sym} not resolvable on vibewhl.theory"
+
+    from vibewhl.assembly.presets import build_instrument_from_preset
+    from vibewhl.instruments.spectral_synth import SpectralSynth
+
+    # Default additive SpectralSynth must round-trip with allow_external_paths=False
+    synth = SpectralSynth()
+    preset = synth.to_preset(name="additive_default")
+    rebuilt = build_instrument_from_preset(preset, allow_external_paths=False)
+    assert isinstance(rebuilt, SpectralSynth)
+
+    # Non-empty external params["source"] remains strictly path-gated
+    bad_preset = preset.model_copy(
+        update={"params": {**preset.params, "source": "/etc/passwd"}}
+    )
+    with pytest.raises(ValueError, match="external or unknown"):
+        build_instrument_from_preset(bad_preset, allow_external_paths=False)
+
+
+def test_sfx_template_and_scaffold_session_default_filename(tmp_path: Path) -> None:
+    """Item #30: _SFX_TEMPLATE imports from vibewhl.instruments and scaffold_session defaults to song.py."""
+    from vibewhl.cli_templates import _SFX_TEMPLATE, scaffold_session
+
+    assert "from vibewhl.instruments import render_drum_preset" in _SFX_TEMPLATE
+    assert (
+        "from vibewhl.instruments.drum_kit import render_drum_preset"
+        not in _SFX_TEMPLATE
+    )
+    out = scaffold_session(tmp_path, template="sfx")
+    assert out.name == "song.py"
+    assert out.is_file()

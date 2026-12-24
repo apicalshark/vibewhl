@@ -9,6 +9,7 @@ import numpy as np
 
 from vibewhl.core._suggestions import format_unknown_name_error
 from vibewhl.core.buffer import CHANNELS, SAMPLE_RATE, AudioBuffer
+from vibewhl.core.errors import ParameterValidationError, TypeValidationError
 from vibewhl.core.playlist import Pattern
 from vibewhl.core.timeline import NoteEvent, Timeline
 from vibewhl.core.validation import ValidationReport
@@ -55,6 +56,23 @@ def validate_multiout_tracks(
         inst = getattr(track, "instrument", None)
         if inst is None or not isinstance(inst, MultiOutInstrumentProtocol):
             continue
+        if (
+            is_live_multiout_track(track)
+            and track.fx is not None
+            and getattr(track.fx, "_stages", None)
+        ):
+            report.add_warning(
+                code="multiout_track_insert_fx",
+                location=f"track:{name}.fx",
+                message=(
+                    f"Live multi-out track '{name}' has insert FX; each routed stem "
+                    "will be processed independently through the track insert chain."
+                ),
+                hint=(
+                    "For bus-level glue across all stems, place insert FX on the "
+                    "destination buses instead of the multi-out track."
+                ),
+            )
         for target in inst.multiout_targets():
             if target == "master":
                 continue
@@ -184,7 +202,7 @@ def route_live_multiout_stems(
                 accum_inplace(mix_raw_arr, aligned_stem)
         elif target_bus in session.buses:
             if session.buses[target_bus].is_aux:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Multi-out track '{node_name}' cannot route main output to Aux bus '{target_bus}'."
                 )
             if target_bus in active_buses and (
@@ -193,7 +211,7 @@ def route_live_multiout_stems(
             ):
                 accum_inplace(bus_accum[target_bus], aligned_stem)
         else:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Multi-out track '{node_name}' routes a stem to unknown Bus '{target_bus}'."
             )
 
@@ -215,23 +233,58 @@ def try_render_and_route_multiout(
     rendered_post_fx: dict[str, AudioBuffer],
     rendered_stems: dict[str, AudioBuffer],
     accum_inplace: Callable[[np.ndarray, AudioBuffer], None],
+    apply_channel_strip: Callable[
+        [AudioBuffer],
+        tuple[
+            AudioBuffer,
+            AudioBuffer,
+            AudioBuffer,
+            AudioBuffer | None,
+            AudioBuffer | None,
+        ],
+    ]
+    | None = None,
+    route_track_sends: Callable[
+        [AudioBuffer, AudioBuffer | None, AudioBuffer | None, AudioBuffer], None
+    ]
+    | None = None,
 ) -> bool:
     """If ``track`` is a live multi-out instrument, render & route its stems and return True."""
     stems = render_live_multiout_stems(session, track, tl, total, param_curves)
     if stems is None:
         return False
+    processed_stems: dict[str, AudioBuffer] = {}
     summed = np.zeros((CHANNELS, total), dtype=np.float32)
-    for s_buf in stems.values():
-        accum_inplace(summed, s_buf)
+    summed_post_fx = np.zeros((CHANNELS, total), dtype=np.float32)
+    for target_bus, s_buf in stems.items():
+        if apply_channel_strip is not None:
+            (
+                stem_aligned,
+                stem_post_fx,
+                stem_pre_fx,
+                stem_pre_fader,
+                stem_unpanned,
+            ) = apply_channel_strip(s_buf)
+            processed_stems[target_bus] = stem_aligned
+            accum_inplace(summed, stem_aligned)
+            accum_inplace(summed_post_fx, stem_post_fx)
+            if route_track_sends is not None:
+                route_track_sends(
+                    stem_aligned, stem_pre_fader, stem_unpanned, stem_pre_fx
+                )
+        else:
+            processed_stems[target_bus] = s_buf
+            accum_inplace(summed, s_buf)
+            accum_inplace(summed_post_fx, s_buf)
     sum_buf = AudioBuffer(summed)
-    rendered_post_fx[node_name] = sum_buf
+    rendered_post_fx[node_name] = AudioBuffer(summed_post_fx)
     rendered_stems[node_name] = sum_buf
     is_audible = audible_tracks is None or node_name in audible_tracks
     route_live_multiout_stems(
         session,
         track,
         node_name,
-        stems,
+        processed_stems,
         total=total,
         is_audible=is_audible,
         active_buses=active_buses,
@@ -262,7 +315,7 @@ def add_drum_kit_impl(
     """Attach a ``DrumKit`` to ``Session`` in live PatternClip mode (``notes=None``) or static stem mode."""
     render_stems = getattr(kit, "render_stems", None)
     if not callable(render_stems):
-        raise TypeError(
+        raise TypeValidationError(
             f"add_drum_kit() expects a DrumKit with render_stems(), got {type(kit).__name__}"
         )
 

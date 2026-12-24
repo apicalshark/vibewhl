@@ -74,9 +74,21 @@ class SoundFont(ExpressiveInstrumentMixin):
         banks: dict[int, int] | None = None,
         gain: float = 0.65,
     ) -> None:
-        self.sf2_path = Path(sf2_path).expanduser().resolve()
-        if not self.sf2_path.exists():
-            raise FileNotFoundError(f"SoundFont file not found: {self.sf2_path}")
+        self.source_path: str = str(sf2_path)
+        from vibewhl.core._hooks import get_asset_resolver_handlers
+
+        resolve_asset, _, _ = get_asset_resolver_handlers()
+        resolved_sf2 = resolve_asset(
+            sf2_path,
+            asset_type="sf2",
+            source_surface="SoundFont",
+            must_exist=True,
+        )
+        self.sf2_path = (
+            resolved_sf2.resolve()
+            if resolved_sf2 is not None
+            else Path(sf2_path).expanduser()
+        )
         if backend not in ("auto", "fluidsynth", "meltysynth"):
             raise ValueError(f"Unknown SoundFont backend '{backend}'")
         if backend == "auto":
@@ -122,6 +134,7 @@ class SoundFont(ExpressiveInstrumentMixin):
         cls = type(self)
         cloned = cls.__new__(cls)
         memo[id(self)] = cloned
+        cloned.source_path = getattr(self, "source_path", str(self.sf2_path))
         cloned.sf2_path = Path(self.sf2_path)
         cloned.backend = self.backend
         cloned.programs = {int(k): int(v) for k, v in self.programs.items()}

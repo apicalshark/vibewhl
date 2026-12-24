@@ -10,7 +10,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from vibewhl.instruments._faust_stereo import FAUST_MS_WIDEN_DEF
+from vibewhl.core.errors import LookupValidationError, ParameterValidationError
+from vibewhl.instruments._faust_stereo import FAUST_TRUE_STEREO_WIDTH_DEF
 from vibewhl.instruments.parameterized_synths import (
     _SOFT_LIM_FAUST,
     _TOPOLOGY_DSP_CACHE,
@@ -41,7 +42,17 @@ VALID_RESONATORS: tuple[str, ...] = (
 )
 
 _PHYSICAL_SOURCES = frozenset(
-    {"velocity", "keytrack", "lfo1", "lfo2", "cc1", "cc74", "cc11"}
+    {
+        "velocity",
+        "keytrack",
+        "lfo1",
+        "lfo2",
+        "cc1",
+        "cc74",
+        "cc11",
+        "pressure",
+        "timbre",
+    }
 )
 _PHYSICAL_TARGETS: dict[str, str] = {
     "pitch": "pitch",
@@ -192,7 +203,9 @@ def _exciter_faust_expr(exciter: str) -> str:
             "(en.adsr(0.004, 0.12, 0.45, 0.15, gate) * "
             "(no.noise : fi.lowpass(2, max(300.0, min(15000.0, 500.0 + eff_hard * 11000.0)))))"
         )
-    raise ValueError(f"Unsupported exciter '{exciter}'. Valid: {VALID_EXCITERS}")
+    raise ParameterValidationError(
+        f"Unsupported exciter '{exciter}'. Valid: {VALID_EXCITERS}"
+    )
 
 
 def _modal_bank_lines(
@@ -270,7 +283,9 @@ def _resonator_faust_lines(resonator: str) -> list[str]:
             (1.0, 0.68, 0.48, 0.35, 0.26, 0.19, 0.14, 0.1),
             0.025,
         )
-    raise ValueError(f"Unsupported resonator '{resonator}'. Valid: {VALID_RESONATORS}")
+    raise ParameterValidationError(
+        f"Unsupported resonator '{resonator}'. Valid: {VALID_RESONATORS}"
+    )
 
 
 def _generate_physical_dsp(
@@ -305,7 +320,7 @@ def _generate_physical_dsp(
     lines = [
         'import("stdfaust.lib");',
         _SOFT_LIM_FAUST,
-        FAUST_MS_WIDEN_DEF,
+        FAUST_TRUE_STEREO_WIDTH_DEF,
         "",
         'freq = hslider("freq", 220.0, 20.0, 12000.0, 0.01);',
         'gain = hslider("gain", 0.8, 0.0, 2.0, 0.001);',
@@ -340,7 +355,7 @@ def _generate_physical_dsp(
         "_tone_cut = max(300.0, min(18000.0, 600.0 + eff_bright * 15000.0));",
         "_out_l = res_l : fi.dcblockerat(20.0) : fi.lowpass(2, _tone_cut) : *(gain * eff_level) : _soft_lim;",
         "_out_r = res_r : fi.dcblockerat(20.0) : fi.lowpass(2, _tone_cut) : *(gain * eff_level) : _soft_lim;",
-        "process = _ms_widen(0.5 * (_out_l + _out_r), stereo_width);",
+        "process = _ms_width_stereo(_out_l, _out_r, stereo_width);",
         "effect = _, _;",
     ]
     dsp = "\n".join(lines) + "\n"
@@ -372,6 +387,8 @@ class PhysicalSynth(_ParameterizedFaustSynth):
         mod_routes: Sequence[SynthModRoute | Mapping[str, Any]] | None = _UNSET,
         num_voices: int = 8,
         oversample: int = 1,
+        voice_mode: str = "poly",
+        glide_ms: float = 0.0,
     ) -> None:
         base: dict[str, Any] = {}
         self.preset_name: str | None = None
@@ -379,7 +396,7 @@ class PhysicalSynth(_ParameterizedFaustSynth):
             p_key = str(preset).strip().lower()
             if p_key not in PHYSICAL_PRESETS:
                 avail = ", ".join(sorted(PHYSICAL_PRESETS))
-                raise KeyError(
+                raise LookupValidationError(
                     f"Unknown PhysicalSynth preset '{preset}'. Available: {avail}"
                 )
             base = dict(PHYSICAL_PRESETS[p_key])
@@ -392,12 +409,12 @@ class PhysicalSynth(_ParameterizedFaustSynth):
 
         self.exciter = str(_pick("exciter", exciter, "mallet")).strip().lower()
         if self.exciter not in VALID_EXCITERS:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Unsupported exciter '{self.exciter}'. Valid: {VALID_EXCITERS}"
             )
         self.resonator = str(_pick("resonator", resonator, "beam")).strip().lower()
         if self.resonator not in VALID_RESONATORS:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Unsupported resonator '{self.resonator}'. Valid: {VALID_RESONATORS}"
             )
         self.lfo1_waveform = (
@@ -408,7 +425,7 @@ class PhysicalSynth(_ParameterizedFaustSynth):
         )
         for wf in (self.lfo1_waveform, self.lfo2_waveform):
             if wf not in VALID_LFO_WAVEFORMS:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Unsupported LFO waveform '{wf}'. Valid: {VALID_LFO_WAVEFORMS}"
                 )
 
@@ -455,6 +472,8 @@ class PhysicalSynth(_ParameterizedFaustSynth):
             num_voices=num_voices,
             params=params,
             oversample=oversample,
+            voice_mode=voice_mode,
+            glide_ms=glide_ms,
         )
 
     @classmethod
@@ -479,9 +498,114 @@ class PhysicalSynth(_ParameterizedFaustSynth):
             "resonator": self.resonator,
             "num_voices": int(self.num_voices),
             "oversample": int(self.oversample),
+            "voice_mode": str(self.voice_mode),
+            "glide_ms": float(self.glide_ms),
             "mod_routes": _serialize_mod_routes(self.mod_routes, self.params),
             "params": {k: float(v) for k, v in self.params.items()},
         }
+
+    def validate(self, *, location: str = "physical_synth") -> list[Any]:
+        """Preflight-validate PhysicalSynth configuration without compiling Faust DSP."""
+        import math
+
+        from vibewhl.core.validation import ValidationIssue
+
+        issues: list[ValidationIssue] = []
+        if self.exciter not in VALID_EXCITERS:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="invalid_physical_exciter",
+                    location=f"{location}.exciter",
+                    message=f"Unknown PhysicalSynth exciter {self.exciter!r}.",
+                    hint=f"Use one of: {', '.join(sorted(VALID_EXCITERS))}.",
+                )
+            )
+        if self.resonator not in VALID_RESONATORS:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="invalid_physical_resonator",
+                    location=f"{location}.resonator",
+                    message=f"Unknown PhysicalSynth resonator {self.resonator!r}.",
+                    hint=f"Use one of: {', '.join(sorted(VALID_RESONATORS))}.",
+                )
+            )
+        if not isinstance(self.num_voices, int) or self.num_voices < 1:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="invalid_instrument_parameter",
+                    location=f"{location}.num_voices",
+                    message=f"PhysicalSynth.num_voices must be >= 1, got {self.num_voices!r}.",
+                    hint="Set num_voices to a positive integer.",
+                )
+            )
+        if self.oversample not in (1, 2, 4):
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="invalid_instrument_parameter",
+                    location=f"{location}.oversample",
+                    message=f"PhysicalSynth.oversample must be 1, 2, or 4, got {self.oversample!r}.",
+                    hint="Set oversample to 1, 2, or 4.",
+                )
+            )
+        specs = self.default_parameter_specs()
+        for k, v in self.params.items():
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_instrument_parameter",
+                        location=f"{location}.params.{k}",
+                        message=f"PhysicalSynth parameter '{k}' must be numeric, got {v!r}.",
+                        hint=f"Set '{k}' to a finite float.",
+                    )
+                )
+                continue
+            if not math.isfinite(fv):
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_instrument_parameter",
+                        location=f"{location}.params.{k}",
+                        message=f"PhysicalSynth parameter '{k}' must be finite, got {v!r}.",
+                        hint=f"Set '{k}' to a finite float.",
+                    )
+                )
+                continue
+            spec = specs.get(k)
+            if spec is not None:
+                if spec.min_value is not None and fv < spec.min_value:
+                    issues.append(
+                        ValidationIssue(
+                            severity="error",
+                            code="invalid_instrument_parameter",
+                            location=f"{location}.params.{k}",
+                            message=(
+                                f"PhysicalSynth parameter '{k}' ({fv}) is below minimum "
+                                f"{spec.min_value}."
+                            ),
+                            hint=f"Set '{k}' >= {spec.min_value}.",
+                        )
+                    )
+                if spec.max_value is not None and fv > spec.max_value:
+                    issues.append(
+                        ValidationIssue(
+                            severity="error",
+                            code="invalid_instrument_parameter",
+                            location=f"{location}.params.{k}",
+                            message=(
+                                f"PhysicalSynth parameter '{k}' ({fv}) exceeds maximum "
+                                f"{spec.max_value}."
+                            ),
+                            hint=f"Set '{k}' <= {spec.max_value}.",
+                        )
+                    )
+        return issues
 
     def supported_note_expressions(self) -> frozenset[str]:
         return frozenset(
@@ -500,6 +624,8 @@ class PhysicalSynth(_ParameterizedFaustSynth):
             "lfo2_waveform": self.lfo2_waveform,
             "num_voices": int(self.num_voices),
             "oversample": int(self.oversample),
+            "voice_mode": str(self.voice_mode),
+            "glide_ms": float(self.glide_ms),
             "mod_routes": _serialize_mod_routes(self.mod_routes, self.params),
         }
         for k, v in self.params.items():
@@ -521,7 +647,7 @@ class PhysicalSynth(_ParameterizedFaustSynth):
     ) -> PhysicalSynth:
         _ = allow_custom_dsp
         if preset.kind not in ("physical_synth", "physical"):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"PhysicalSynth.from_preset() requires kind='physical_synth', got '{preset.kind}'"
             )
         p = dict(preset.params)
@@ -542,4 +668,6 @@ class PhysicalSynth(_ParameterizedFaustSynth):
             mod_routes=p.get("mod_routes"),
             num_voices=int(p.get("num_voices", p.get("voices", 8))),
             oversample=int(p.get("oversample", 1)),
+            voice_mode=str(p.get("voice_mode", "poly")),
+            glide_ms=float(p.get("glide_ms", 0.0)),
         )

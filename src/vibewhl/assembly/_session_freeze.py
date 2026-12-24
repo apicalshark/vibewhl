@@ -1,3 +1,5 @@
+from vibewhl.core.errors import LookupValidationError, ParameterValidationError
+
 """Session mixin: _SessionFreezeMixin."""
 
 import heapq
@@ -273,7 +275,7 @@ def _order_tracks_for_freeze(
                 unfrozen_ext = find_unfrozen_pre_fader_trigger_deps(session, name)
                 if unfrozen_ext:
                     deps_s = ", ".join(repr(d) for d in unfrozen_ext)
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Cannot {operation}() track '{name}' in 'pre_fader' mode because its FX/trim "
                         f"chain depends on trigger audio from unfrozen external track(s): {deps_s}. "
                         "Include or freeze the trigger track(s) first or use mode='source_only'."
@@ -295,7 +297,7 @@ def _order_tracks_for_freeze(
         ]
         if external_unfrozen:
             deps_s = ", ".join(repr(d) for d in external_unfrozen)
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Cannot {operation}() track '{name}' in 'pre_fader' mode because its FX/trim "
                 f"chain depends on trigger audio from unfrozen external track(s): {deps_s}. "
                 "Include or freeze the trigger track(s) first or use mode='source_only'."
@@ -322,7 +324,7 @@ def _order_tracks_for_freeze(
     if len(result) != len(ordered):
         cyclic = [name for name, deg in indegree.items() if deg > 0]
         cycle_s = ", ".join(repr(n) for n in cyclic)
-        raise ValueError(
+        raise ParameterValidationError(
             f"Cannot {operation}() in 'pre_fader' mode due to a cyclic pre-fader "
             f"trigger dependency involving track(s): {cycle_s}."
         )
@@ -577,12 +579,12 @@ class _SessionFreezeMixin(_SessionMixinHost):
             When ``True``, bypass any existing disk cache and re-render the frozen stem.
         """
         if name not in self.tracks:
-            raise KeyError(f"Unknown track '{name}'")
+            raise LookupValidationError(f"Unknown track '{name}'")
         if mode is not None and include_fx is not None:
             norm_mode = validate_freeze_mode(mode)
             expected = "pre_fader" if include_fx else "source_only"
             if norm_mode != expected:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Conflicting freeze_track() arguments: mode={mode!r} vs include_fx={include_fx!r}"
                 )
         elif include_fx is not None:
@@ -592,12 +594,23 @@ class _SessionFreezeMixin(_SessionMixinHost):
                 mode if mode is not None else "source_only"
             )
         track = self.tracks[name]
+        from vibewhl.assembly._session_multiout import is_live_multiout_track
+
+        if is_live_multiout_track(track):
+            raise ParameterValidationError(
+                f"Cannot freeze live multi-out track '{name}': freezing collapses "
+                "per-stem multi-out bus routing into a single stereo buffer.",
+                parameter="track",
+                value=name,
+                location=f"track:{name}",
+                hint="Freeze individual destination buses or disable per-pad/layer multi-out routing first.",
+            )
 
         if norm_mode == "pre_fader":
             unfrozen_deps = find_unfrozen_pre_fader_trigger_deps(self, name)
             if unfrozen_deps:
                 deps_s = ", ".join(repr(d) for d in unfrozen_deps)
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Cannot freeze track '{name}' in 'pre_fader' mode because its FX/trim "
                     f"chain depends on trigger audio from unfrozen track(s): {deps_s}. "
                     "Freeze the trigger track(s) first or use mode='source_only'."
@@ -662,7 +675,7 @@ class _SessionFreezeMixin(_SessionMixinHost):
         target_names = list(self.tracks.keys()) if names is None else list(names)
         for n in target_names:
             if n not in self.tracks:
-                raise KeyError(f"Unknown track '{n}'")
+                raise LookupValidationError(f"Unknown track '{n}'")
         ordered = _order_tracks_for_freeze(
             self,
             [(n, norm_mode) for n in target_names],
@@ -677,7 +690,7 @@ class _SessionFreezeMixin(_SessionMixinHost):
     def unfreeze_track(self, name: str) -> Track:
         """Clear frozen audio state on ``name`` and restore live synthesis/FX processing."""
         if name not in self.tracks:
-            raise KeyError(f"Unknown track '{name}'")
+            raise LookupValidationError(f"Unknown track '{name}'")
         track = self.tracks[name]
         track.freeze_state = None
         return track
@@ -690,7 +703,7 @@ class _SessionFreezeMixin(_SessionMixinHost):
         target_names = list(self.tracks.keys()) if names is None else list(names)
         for n in target_names:
             if n not in self.tracks:
-                raise KeyError(f"Unknown track '{n}'")
+                raise LookupValidationError(f"Unknown track '{n}'")
         return [self.unfreeze_track(n) for n in target_names]
 
     @classmethod

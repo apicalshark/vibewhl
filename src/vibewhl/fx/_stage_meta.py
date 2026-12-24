@@ -431,6 +431,14 @@ def clone_stage_processor_helper(
             enabled=stage.processor.enabled,
             mix=stage.processor.mix,
         )
+    if getattr(stage.processor, "_is_fx_container_stage", False):
+        if overrides and hasattr(stage.processor, "with_overrides"):
+            return stage.processor.with_overrides(overrides)
+        if memo is not None:
+            return copy.deepcopy(stage.processor, memo)
+        if hasattr(stage.processor, "clone") and callable(stage.processor.clone):
+            return stage.processor.clone()
+        return copy.deepcopy(stage.processor)
     if overrides:
         return stage.make_processor(overrides)
     if stage.method_name is not None and stage.method_name in original_methods:

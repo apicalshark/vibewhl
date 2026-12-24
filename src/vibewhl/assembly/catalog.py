@@ -258,6 +258,7 @@ def effect_catalog(
     from vibewhl.fx.chain import FX_STAGE_REGISTRY, FXChain
     from vibewhl.fx.console import console_strip
     from vibewhl.fx.dynamics import optical_leveler
+    from vibewhl.fx.effect_rack import AudioEffectRack
     from vibewhl.fx.effects import (
         future_bass_wobble,
         multiband_compressor,
@@ -377,6 +378,7 @@ def effect_catalog(
         ("FrequencySplitFX", "routing", FrequencySplitFX, []),
         ("MidSideFX", "routing", MidSideFX, []),
         ("ParallelFX", "routing", ParallelFX, []),
+        ("AudioEffectRack", "routing", AudioEffectRack, []),
         ("MasterPipeline", "mastering", MasterPipeline, sorted(MASTER_LOOKS)),
         ("build_master_chain", "mastering", build_master_chain, sorted(MASTER_LOOKS)),
         (
@@ -938,6 +940,78 @@ def subsystem_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             ],
             "parameters": [],
             "description": "Platform delivery loudness presets (Spotify, Apple Music, YouTube, Club, EBU R128, ATSC A/85, Podcast, CD) and atomic MixVariant renders.",
+        },
+        "comping": {
+            "name": "comping",
+            "kind": "subsystem",
+            "category": "workflow",
+            "tags": ["comping", "takes", "take-lane", "crossfade", "playlist"],
+            "presets": [],
+            "symbols": [
+                "vibewhl.core.comping.TakeLane",
+                "vibewhl.core.comping.CompRegion",
+            ],
+            "parameters": [],
+            "description": "Non-destructive multi-take comping lanes with equal-power boundary crossfades.",
+        },
+        "multiout_routing": {
+            "name": "multiout_routing",
+            "kind": "subsystem",
+            "category": "routing",
+            "tags": ["multiout", "routing", "buses", "drums", "instrument-rack"],
+            "presets": [],
+            "symbols": [
+                "vibewhl.instruments.DrumKit.set_pad",
+                "vibewhl.instruments.InstrumentRack",
+                "vibewhl.instruments.RackLayer",
+            ],
+            "parameters": [],
+            "description": "Per-pad and per-layer multi-out bus routing with track channel-strip and send parity.",
+        },
+        "musical_analysis": {
+            "name": "musical_analysis",
+            "kind": "subsystem",
+            "category": "analysis",
+            "tags": ["musical", "bpm", "key", "chords", "beats", "onsets", "analysis"],
+            "presets": ["full", "summary", "none"],
+            "symbols": [
+                "vibewhl.core.musical_analysis.analyze_musical",
+                "vibewhl.core.musical_analysis.MusicalAnalysisReport",
+                "vibewhl.core.musical_analysis.detect_tempo",
+                "vibewhl.core.musical_analysis.detect_key",
+                "vibewhl.core.musical_analysis.detect_onsets",
+            ],
+            "parameters": [],
+            "description": "Offline BPM, key, beat, onset, and chord progression analysis with compact JSON serialization.",
+        },
+        "stereo_pan_modes": {
+            "name": "stereo_pan_modes",
+            "kind": "subsystem",
+            "category": "mixing",
+            "tags": ["pan", "stereo", "dual-pan", "pan-law", "balance", "mixing"],
+            "presets": ["balance", "stereo", "dual"],
+            "symbols": [
+                "vibewhl.core.buffer.PanMode",
+                "vibewhl.core.buffer.PanLaw",
+                "vibewhl.core.buffer.apply_stereo_pan",
+                "vibewhl.core.buffer.apply_stereo_pan_array",
+            ],
+            "parameters": [],
+            "description": "Balance, stereo combined, and independent dual L/R pan modes with selectable pan laws and pan_l/pan_r automation.",
+        },
+        "per_note_expression": {
+            "name": "per_note_expression",
+            "kind": "subsystem",
+            "category": "midi",
+            "tags": ["mpe", "expression", "per-note", "pitch", "timbre", "pressure"],
+            "presets": [],
+            "symbols": [
+                "vibewhl.theory.NoteEvent",
+                "vibewhl.theory.NoteExpression",
+                "vibewhl.core.modulation.ExpressionModulator",
+            ],
+            "parameters": [],
+            "description": "Per-note expression envelopes (pitch, timbre, pressure, gain, pan) and ExpressionModulator routing.",
         },
     }
 

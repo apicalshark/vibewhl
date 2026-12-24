@@ -19,6 +19,7 @@ from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import _get_jit_kernel
 from vibewhl.core.dsp import rbj_section_coeffs as _rbj_section_coeffs
 from vibewhl.core.dsp import timevarying_biquad_run as _timevarying_biquad_run
+from vibewhl.core.errors import ParameterValidationError, TypeValidationError
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import resolve_note_hz
 from vibewhl.instruments.protocol import (
@@ -39,6 +40,16 @@ SpectralSource = Any  # str | Path | AudioBuffer | SMSModel | None
 _STEREO_PHASE_OFFSET: float = 0.08
 _STEREO_COS_OFF: float = math.cos(_STEREO_PHASE_OFFSET)
 _STEREO_SIN_OFF: float = math.sin(_STEREO_PHASE_OFFSET)
+_SPECTRAL_FILTER_MODES: dict[str, int] = {
+    "lowpass": 0,
+    "lp": 0,
+    "highpass": 1,
+    "hp": 1,
+    "bandpass": 2,
+    "bp": 2,
+    "notch": 3,
+}
+_SPECTRAL_BLOCK_SIZE: int = 128
 
 
 def _additive_bank_const_kernel(
@@ -385,10 +396,26 @@ class SpectralSynth(ExpressiveInstrumentMixin):
         decay_s: float | None = None,
         sustain: float | None = None,
         release_s: float | None = None,
+        filter_mode: str = "lowpass",
+        filter_env_amount: float = 0.0,
+        filter_attack_s: float = 0.01,
+        filter_decay_s: float = 0.25,
+        filter_sustain: float = 0.3,
+        filter_release_s: float = 0.25,
+        lfo1_rate: float = 4.0,
+        lfo1_waveform: str = "sine",
+        lfo2_rate: float = 0.8,
+        lfo2_waveform: str = "tri",
+        mod_routes: Sequence[Any] | None = None,
+        scan_speed: float = 0.35,
+        voice_mode: str = "poly",
+        glide_ms: float = 0.0,
         seed: int = 0,
         preset: str | None = None,
         _allow_filesystem: bool = True,
     ) -> None:
+        from vibewhl.instruments._voice_mod import parse_mod_routes, validate_voice_mode
+
         if preset is not None and source is None:
             source = preset
         self.num_partials = max(4, min(64, int(num_partials)))
@@ -432,7 +459,7 @@ class SpectralSynth(ExpressiveInstrumentMixin):
                     buf, self.num_partials
                 )
         else:
-            raise TypeError(
+            raise TypeValidationError(
                 f"SpectralSynth source must be preset name, AudioBuffer, SMSModel, path, or None; got {type(source).__name__}"
             )
 
@@ -469,6 +496,26 @@ class SpectralSynth(ExpressiveInstrumentMixin):
         self.decay_s = max(0.001, _pick("decay_s", decay_s, 0.35))
         self.sustain = float(np.clip(_pick("sustain", sustain, 0.78), 0.0, 1.0))
         self.release_s = max(0.002, _pick("release_s", release_s, 0.35))
+        fm = str(filter_mode).strip().lower()
+        if fm not in _SPECTRAL_FILTER_MODES:
+            raise ParameterValidationError(
+                f"Unsupported SpectralSynth filter_mode '{filter_mode}'. "
+                "Valid: lowpass, highpass, bandpass, notch."
+            )
+        self.filter_mode = fm
+        self.filter_env_amount = float(filter_env_amount)
+        self.filter_attack_s = max(0.0005, float(filter_attack_s))
+        self.filter_decay_s = max(0.001, float(filter_decay_s))
+        self.filter_sustain = float(np.clip(filter_sustain, 0.0, 1.0))
+        self.filter_release_s = max(0.002, float(filter_release_s))
+        self.lfo1_rate = max(0.01, float(lfo1_rate))
+        self.lfo1_waveform = str(lfo1_waveform).strip().lower()
+        self.lfo2_rate = max(0.01, float(lfo2_rate))
+        self.lfo2_waveform = str(lfo2_waveform).strip().lower()
+        self.mod_routes = parse_mod_routes(mod_routes)
+        self.scan_speed = float(np.clip(scan_speed, -4.0, 4.0))
+        self.voice_mode = validate_voice_mode(voice_mode)
+        self.glide_ms = max(0.0, float(glide_ms))
 
     def inspect(self) -> dict[str, Any]:
         return {
@@ -476,17 +523,119 @@ class SpectralSynth(ExpressiveInstrumentMixin):
             "source": self._source_ref,
             "num_partials": self.num_partials,
             "num_frames": int(self._frames.shape[0]),
-            "harmonic_gain": self.harmonic_gain,
-            "noise_gain": self.noise_gain,
-            "spectral_tilt": self.spectral_tilt,
-            "odd_even_balance": self.odd_even_balance,
-            "inharmonicity": self.inharmonicity,
-            "formant_shift": self.formant_shift,
-            "time_scan": self.time_scan,
             "freeze": self.freeze,
-            "cutoff_hz": self.cutoff_hz,
-            "resonance": self.resonance,
+            "filter_mode": self.filter_mode,
+            "lfo1_waveform": self.lfo1_waveform,
+            "lfo2_waveform": self.lfo2_waveform,
+            "mod_route_count": len(self.mod_routes),
+            "voice_mode": self.voice_mode,
+            "params": {
+                "harmonic_gain": self.harmonic_gain,
+                "noise_gain": self.noise_gain,
+                "spectral_tilt": self.spectral_tilt,
+                "odd_even_balance": self.odd_even_balance,
+                "inharmonicity": self.inharmonicity,
+                "formant_shift": self.formant_shift,
+                "time_scan": self.time_scan,
+                "scan_speed": self.scan_speed,
+                "cutoff_hz": self.cutoff_hz,
+                "resonance": self.resonance,
+                "filter_env_amount": self.filter_env_amount,
+                "lfo1_rate": self.lfo1_rate,
+                "lfo2_rate": self.lfo2_rate,
+                "glide_ms": self.glide_ms,
+            },
         }
+
+    def validate(self, *, location: str = "spectral_synth") -> list[Any]:
+        """Preflight-validate SpectralSynth configuration without synthesizing audio."""
+        from vibewhl.core.validation import ValidationIssue
+
+        issues: list[ValidationIssue] = []
+        if self._frames.size == 0 or int(self._frames.shape[0]) == 0:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="empty_spectral_frames",
+                    location=f"{location}.frames",
+                    message="SpectralSynth has zero spectral frames and cannot render.",
+                    hint="Provide a non-empty preset or audio source.",
+                )
+            )
+        if not isinstance(self.num_partials, int) or self.num_partials < 1:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="invalid_instrument_parameter",
+                    location=f"{location}.num_partials",
+                    message=f"SpectralSynth.num_partials must be >= 1, got {self.num_partials!r}.",
+                    hint="Set num_partials to a positive integer.",
+                )
+            )
+        if self.filter_mode not in ("lowpass", "bandpass", "highpass", "off", "none"):
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="invalid_instrument_parameter",
+                    location=f"{location}.filter_mode",
+                    message=f"Unknown SpectralSynth filter_mode {self.filter_mode!r}.",
+                    hint="Use one of: lowpass, bandpass, highpass, off.",
+                )
+            )
+        specs = self.default_parameter_specs()
+        for k, spec in specs.items():
+            if not hasattr(self, k):
+                continue
+            val = getattr(self, k)
+            try:
+                fv = float(val)
+            except (TypeError, ValueError):
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_instrument_parameter",
+                        location=f"{location}.{k}",
+                        message=f"SpectralSynth.{k} must be numeric, got {val!r}.",
+                        hint=f"Set {k} to a finite float.",
+                    )
+                )
+                continue
+            if not math.isfinite(fv):
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_instrument_parameter",
+                        location=f"{location}.{k}",
+                        message=f"SpectralSynth.{k} must be finite, got {val!r}.",
+                        hint=f"Set {k} to a finite float.",
+                    )
+                )
+                continue
+            if spec.min_value is not None and fv < spec.min_value:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_instrument_parameter",
+                        location=f"{location}.{k}",
+                        message=(
+                            f"SpectralSynth.{k} ({fv}) is below minimum {spec.min_value}."
+                        ),
+                        hint=f"Set {k} >= {spec.min_value}.",
+                    )
+                )
+            if spec.max_value is not None and fv > spec.max_value:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_instrument_parameter",
+                        location=f"{location}.{k}",
+                        message=(
+                            f"SpectralSynth.{k} ({fv}) exceeds maximum {spec.max_value}."
+                        ),
+                        hint=f"Set {k} <= {spec.max_value}.",
+                    )
+                )
+        return issues
 
     def supported_note_expressions(self) -> frozenset[str]:
         return frozenset(
@@ -662,11 +811,19 @@ class SpectralSynth(ExpressiveInstrumentMixin):
                         sustain_downs_s.append(ev_s)
                     else:
                         sustain_ups_s.append(ev_s)
-        prev_pitch_by_ch: dict[int, float] = {}
 
+        from vibewhl.instruments._voice_mod import (
+            allocate_voices,
+            build_glide_semitones_ms,
+            evaluate_voice_mod_matrix,
+        )
+
+        allocated = allocate_voices(
+            note_list, voice_mode=self.voice_mode, glide_ms=self.glide_ms
+        )
         k_idx = np.arange(1, self.num_partials + 1, dtype=np.float64)
 
-        for note in sorted(note_list, key=lambda n: n.start_beat):
+        for note, prev_pitch_alloc, _is_tie in allocated:
             start_s = tl.note_start_seconds(note)
             start_idx = tl.seconds_to_samples(start_s)
             if start_idx >= total_samples:
@@ -692,15 +849,51 @@ class SpectralSynth(ExpressiveInstrumentMixin):
             expr_pb, expr_timbre, expr_pres, mod_x_off, mod_y_off = (
                 build_note_expression_curves(
                     note,
-                    prev_pitch=prev_pitch_by_ch.get(ch),
+                    prev_pitch=prev_pitch_alloc,
                     start_idx=start_idx,
                     voice_len=voice_n,
                     tl=tl,
                 )
             )
-            prev_pitch_by_ch[ch] = float(note.pitch)
+            if (
+                expr_pb is None
+                and prev_pitch_alloc is not None
+                and self.glide_ms > 1e-3
+            ):
+                expr_pb = build_glide_semitones_ms(
+                    prev_pitch_alloc, float(note.pitch), self.glide_ms, voice_n
+                )
 
-            # Sample automation curves at voice midpoint (and continuous where needed)
+            mods = (
+                evaluate_voice_mod_matrix(
+                    self.mod_routes,
+                    num_samples=voice_n,
+                    note_n=note_n,
+                    velocity=vel,
+                    pitch_midi=int(note.pitch),
+                    lfo1_rate=self.lfo1_rate,
+                    lfo1_waveform=self.lfo1_waveform,
+                    lfo2_rate=self.lfo2_rate,
+                    lfo2_waveform=self.lfo2_waveform,
+                    aux_attack_s=self.filter_attack_s,
+                    aux_decay_s=self.filter_decay_s,
+                    aux_sustain=self.filter_sustain,
+                    aux_release_s=self.filter_release_s,
+                    pressure_curve=expr_pres,
+                    timbre_curve=expr_timbre,
+                    cc1_curve=cc1_curve[start_idx : start_idx + voice_n]
+                    if cc1_curve is not None
+                    else None,
+                    cc74_curve=cc74_curve[start_idx : start_idx + voice_n]
+                    if cc74_curve is not None
+                    else None,
+                    seed=self.seed,
+                )
+                if self.mod_routes
+                else {}
+            )
+
+            # Sample automation curves at voice midpoint (and block-rate where evolving)
             mid_idx = min(total_samples - 1, start_idx + voice_n // 2)
             harm_g = (
                 float(auto["harmonic_gain"][mid_idx])
@@ -740,73 +933,42 @@ class SpectralSynth(ExpressiveInstrumentMixin):
                 if "time_scan" in auto
                 else self.time_scan
             )
-            if freeze_v < 0.5 and "time_scan" not in auto:
-                scan_v = float(
-                    np.clip(scan_v + 0.35 * (voice_n / float(SAMPLE_RATE)), 0.0, 1.0)
-                )
 
-            amps, noise_lvl = self._sample_frame_amps(scan_v, tilt, odd_even, formant)
+            pos_mod = mods.get("position", mods.get("time_scan"))
+            tilt_mod = mods.get("tilt", mods.get("spectral_tilt"))
+            formant_mod = mods.get("formant", mods.get("formant_shift"))
+            needs_block_evolution = (
+                (self._frames.shape[0] > 1 and freeze_v < 0.5)
+                or ("time_scan" in auto)
+                or (pos_mod is not None)
+                or (tilt_mod is not None)
+                or (formant_mod is not None)
+            )
 
-            # Additive bank with subtle L/R stereo phase spread
             ratios = k_idx * np.sqrt(1.0 + (inharm * 0.08) * (k_idx**2))
             nyquist = SAMPLE_RATE * 0.45
             voice_l = np.zeros(voice_n, dtype=np.float64)
             voice_r = np.zeros(voice_n, dtype=np.float64)
-            if harm_g > 1e-6:
-                act_amps_list: list[float] = []
-                act_ratios_list: list[float] = []
-                act_signs_list: list[float] = []
-                for p_i in range(self.num_partials):
-                    a = float(amps[p_i])
-                    if a < 1e-4:
-                        continue
-                    r = float(ratios[p_i])
-                    if f0 * r >= nyquist:
-                        break
-                    act_amps_list.append(a)
-                    act_ratios_list.append(r)
-                    act_signs_list.append(1.0 if (p_i & 1) == 0 else -1.0)
+            noise_lvl = float(self._noise_env[0]) if self._noise_env.size else 0.0
 
-                if act_amps_list:
-                    act_amps = np.asarray(act_amps_list, dtype=np.float64)
-                    act_ratios = np.asarray(act_ratios_list, dtype=np.float64)
-                    act_signs = np.asarray(act_signs_list, dtype=np.float64)
-                    has_pitch_mod = (
-                        (ch in pb_by_ch)
-                        or (expr_pb is not None)
-                        or (cc1_curve is not None)
-                    )
-                    if not has_pitch_mod:
-                        dphi_base = 2.0 * np.pi * f0 / float(SAMPLE_RATE)
-                        const_kernel = _get_jit_kernel(_additive_bank_const_kernel)
-                        if hasattr(const_kernel, "signatures"):
-                            const_kernel(
-                                voice_l,
-                                voice_r,
-                                act_amps,
-                                act_ratios,
-                                act_signs,
-                                dphi_base,
-                                voice_n,
-                            )
-                        else:
-                            phase_base = (
-                                np.arange(1, voice_n + 1, dtype=np.float64) * dphi_base
-                            )
-                            _additive_bank_numpy_fallback(
-                                voice_l,
-                                voice_r,
-                                phase_base,
-                                act_amps,
-                                act_ratios,
-                                act_signs,
-                            )
-                    else:
+            has_pitch_mod = (
+                (ch in pb_by_ch)
+                or (expr_pb is not None)
+                or (cc1_curve is not None)
+                or ("pitch" in mods)
+            )
+
+            if harm_g > 1e-6:
+                if needs_block_evolution:
+                    # Vectorized block-rate spectral evolution (128-sample blocks)
+                    if has_pitch_mod:
                         pb_semi = np.zeros(voice_n, dtype=np.float64)
                         if ch in pb_by_ch:
                             pb_semi += pb_by_ch[ch][start_idx : start_idx + voice_n]
                         if expr_pb is not None:
                             pb_semi += expr_pb[:voice_n]
+                        if "pitch" in mods:
+                            pb_semi += mods["pitch"].astype(np.float64) * 12.0
                         if cc1_curve is not None:
                             vib_depth = (
                                 cc1_curve[start_idx : start_idx + voice_n].astype(
@@ -818,32 +980,167 @@ class SpectralSynth(ExpressiveInstrumentMixin):
                                 SAMPLE_RATE
                             )
                             pb_semi += vib_depth * np.sin(2.0 * np.pi * 5.2 * t_vec)
-
                         f_curve = f0 * np.power(2.0, pb_semi / 12.0)
                         phase_base = np.cumsum(
                             2.0 * np.pi * f_curve / float(SAMPLE_RATE)
                         )
-                        mod_kernel = _get_jit_kernel(_additive_bank_mod_kernel)
-                        if hasattr(mod_kernel, "signatures"):
-                            mod_kernel(
-                                voice_l,
-                                voice_r,
-                                phase_base,
-                                act_amps,
-                                act_ratios,
-                                act_signs,
+                    else:
+                        dphi_base = 2.0 * np.pi * f0 / float(SAMPLE_RATE)
+                        phase_base = (
+                            np.arange(1, voice_n + 1, dtype=np.float64) * dphi_base
+                        )
+
+                    valid_mask = (f0 * ratios) < nyquist
+                    valid_ratios = ratios[valid_mask]
+                    n_valid = int(valid_ratios.size)
+                    if n_valid > 0:
+                        signs = (
+                            np.where((np.arange(n_valid) & 1) == 0, 1.0, -1.0)
+                            * _STEREO_SIN_OFF
+                        )
+                        noise_acc = 0.0
+                        n_blocks = 0
+                        for b0 in range(0, voice_n, _SPECTRAL_BLOCK_SIZE):
+                            b1 = min(voice_n, b0 + _SPECTRAL_BLOCK_SIZE)
+                            bm = (b0 + b1) // 2
+                            if "time_scan" in auto:
+                                b_scan = float(auto["time_scan"][start_idx + bm])
+                            elif freeze_v < 0.5:
+                                b_scan = float(
+                                    np.clip(
+                                        self.time_scan
+                                        + self.scan_speed * (bm / float(SAMPLE_RATE)),
+                                        0.0,
+                                        1.0,
+                                    )
+                                )
+                            else:
+                                b_scan = scan_v
+                            if pos_mod is not None:
+                                b_scan = float(
+                                    np.clip(b_scan + float(pos_mod[bm]), 0.0, 1.0)
+                                )
+                            b_tilt = tilt + (
+                                float(tilt_mod[bm]) * 6.0
+                                if tilt_mod is not None
+                                else 0.0
                             )
-                        else:
-                            _additive_bank_numpy_fallback(
-                                voice_l,
-                                voice_r,
-                                phase_base,
-                                act_amps,
-                                act_ratios,
-                                act_signs,
+                            b_formant = formant + (
+                                float(formant_mod[bm]) * 6.0
+                                if formant_mod is not None
+                                else 0.0
                             )
+                            b_amps, b_noise = self._sample_frame_amps(
+                                b_scan, b_tilt, odd_even, b_formant
+                            )
+                            noise_acc += b_noise
+                            n_blocks += 1
+                            a_vec = b_amps[valid_mask].astype(np.float64)
+                            ph_blk = (
+                                phase_base[b0:b1, np.newaxis]
+                                * valid_ratios[np.newaxis, :]
+                            )
+                            s_blk = np.sin(ph_blk) @ (a_vec * _STEREO_COS_OFF)
+                            c_blk = np.cos(ph_blk) @ (a_vec * signs)
+                            voice_l[b0:b1] = s_blk + c_blk
+                            voice_r[b0:b1] = s_blk - c_blk
+                        if n_blocks > 0:
+                            noise_lvl = noise_acc / float(n_blocks)
                     voice_l *= harm_g
                     voice_r *= harm_g
+                else:
+                    amps, noise_lvl = self._sample_frame_amps(
+                        scan_v, tilt, odd_even, formant
+                    )
+                    act_amps_list: list[float] = []
+                    act_ratios_list: list[float] = []
+                    act_signs_list: list[float] = []
+                    for p_i in range(self.num_partials):
+                        a = float(amps[p_i])
+                        if a < 1e-4:
+                            continue
+                        r = float(ratios[p_i])
+                        if f0 * r >= nyquist:
+                            break
+                        act_amps_list.append(a)
+                        act_ratios_list.append(r)
+                        act_signs_list.append(1.0 if (p_i & 1) == 0 else -1.0)
+
+                    if act_amps_list:
+                        act_amps = np.asarray(act_amps_list, dtype=np.float64)
+                        act_ratios = np.asarray(act_ratios_list, dtype=np.float64)
+                        act_signs = np.asarray(act_signs_list, dtype=np.float64)
+                        if not has_pitch_mod:
+                            dphi_base = 2.0 * np.pi * f0 / float(SAMPLE_RATE)
+                            const_kernel = _get_jit_kernel(_additive_bank_const_kernel)
+                            if hasattr(const_kernel, "signatures"):
+                                const_kernel(
+                                    voice_l,
+                                    voice_r,
+                                    act_amps,
+                                    act_ratios,
+                                    act_signs,
+                                    dphi_base,
+                                    voice_n,
+                                )
+                            else:
+                                phase_base = (
+                                    np.arange(1, voice_n + 1, dtype=np.float64)
+                                    * dphi_base
+                                )
+                                _additive_bank_numpy_fallback(
+                                    voice_l,
+                                    voice_r,
+                                    phase_base,
+                                    act_amps,
+                                    act_ratios,
+                                    act_signs,
+                                )
+                        else:
+                            pb_semi = np.zeros(voice_n, dtype=np.float64)
+                            if ch in pb_by_ch:
+                                pb_semi += pb_by_ch[ch][start_idx : start_idx + voice_n]
+                            if expr_pb is not None:
+                                pb_semi += expr_pb[:voice_n]
+                            if "pitch" in mods:
+                                pb_semi += mods["pitch"].astype(np.float64) * 12.0
+                            if cc1_curve is not None:
+                                vib_depth = (
+                                    cc1_curve[start_idx : start_idx + voice_n].astype(
+                                        np.float64
+                                    )
+                                    * 0.35
+                                )
+                                t_vec = np.arange(voice_n, dtype=np.float64) / float(
+                                    SAMPLE_RATE
+                                )
+                                pb_semi += vib_depth * np.sin(2.0 * np.pi * 5.2 * t_vec)
+
+                            f_curve = f0 * np.power(2.0, pb_semi / 12.0)
+                            phase_base = np.cumsum(
+                                2.0 * np.pi * f_curve / float(SAMPLE_RATE)
+                            )
+                            mod_kernel = _get_jit_kernel(_additive_bank_mod_kernel)
+                            if hasattr(mod_kernel, "signatures"):
+                                mod_kernel(
+                                    voice_l,
+                                    voice_r,
+                                    phase_base,
+                                    act_amps,
+                                    act_ratios,
+                                    act_signs,
+                                )
+                            else:
+                                _additive_bank_numpy_fallback(
+                                    voice_l,
+                                    voice_r,
+                                    phase_base,
+                                    act_amps,
+                                    act_ratios,
+                                    act_signs,
+                                )
+                        voice_l *= harm_g
+                        voice_r *= harm_g
 
             # Residual noise component
             if noise_g > 1e-6 and noise_lvl > 1e-5:
@@ -869,34 +1166,60 @@ class SpectralSynth(ExpressiveInstrumentMixin):
                 axis=0,
             )
 
-            # Post resonant lowpass filter
+            # Post resonant multimode filter with filter ADSR & mod matrix
             cut_curve = (
                 auto["cutoff_hz"][start_idx : start_idx + voice_n].astype(np.float64)
                 if "cutoff_hz" in auto
                 else np.full(voice_n, self.cutoff_hz, dtype=np.float64)
             )
+            if abs(self.filter_env_amount) > 1e-4:
+                f_env = _adsr_envelope(
+                    note_n,
+                    voice_n,
+                    attack_s=self.filter_attack_s,
+                    decay_s=self.filter_decay_s,
+                    sustain=self.filter_sustain,
+                    release_s=self.filter_release_s,
+                ).astype(np.float64)
+                cut_curve = cut_curve * np.power(
+                    2.0, self.filter_env_amount * 4.0 * f_env
+                )
+            if "cutoff" in mods:
+                cut_curve = cut_curve * np.power(
+                    2.0, mods["cutoff"].astype(np.float64) * 3.0
+                )
             if cc74_curve is not None:
                 cc_mult = np.power(
                     2.0, (cc74_curve[start_idx : start_idx + voice_n] - 0.5) * 4.0
                 )
-                cut_curve = np.clip(cut_curve * cc_mult, 40.0, SAMPLE_RATE * 0.45)
+                cut_curve = cut_curve * cc_mult
+            cut_curve = np.clip(cut_curve, 40.0, SAMPLE_RATE * 0.45)
             res_val = (
                 float(auto["resonance"][mid_idx])
                 if "resonance" in auto
                 else self.resonance
             )
-            if float(np.min(cut_curve)) < SAMPLE_RATE * 0.42 or res_val > 0.8:
-                b0, b1, b2, a1, a2 = _rbj_section_coeffs(
-                    cut_curve, 0, float(np.clip(res_val, 0.5, 10.0))
+            rbj_mode = _SPECTRAL_FILTER_MODES[self.filter_mode]
+            if (
+                rbj_mode != 0
+                or float(np.min(cut_curve)) < SAMPLE_RATE * 0.42
+                or res_val > 0.8
+            ):
+                cb0, cb1, cb2, ca1, ca2 = _rbj_section_coeffs(
+                    cut_curve, rbj_mode, float(np.clip(res_val, 0.5, 10.0))
                 )
                 coeffs = (
-                    b0[None, :],
-                    b1[None, :],
-                    b2[None, :],
-                    a1[None, :],
-                    a2[None, :],
+                    cb0[None, :],
+                    cb1[None, :],
+                    cb2[None, :],
+                    ca1[None, :],
+                    ca2[None, :],
                 )
                 seg = _timevarying_biquad_run(seg, coeffs).astype(np.float32)
+
+            amp_mod = mods.get("amp", mods.get("level"))
+            if amp_mod is not None:
+                seg *= np.clip(1.0 + amp_mod, 0.0, 2.5)[np.newaxis, :]
 
             seg = apply_note_expression_post(
                 seg,
@@ -941,8 +1264,25 @@ class SpectralSynth(ExpressiveInstrumentMixin):
             "decay_s": self.decay_s,
             "sustain": self.sustain,
             "release_s": self.release_s,
+            "filter_mode": self.filter_mode,
+            "filter_env_amount": self.filter_env_amount,
+            "filter_attack_s": self.filter_attack_s,
+            "filter_decay_s": self.filter_decay_s,
+            "filter_sustain": self.filter_sustain,
+            "filter_release_s": self.filter_release_s,
+            "lfo1_rate": self.lfo1_rate,
+            "lfo1_waveform": self.lfo1_waveform,
+            "lfo2_rate": self.lfo2_rate,
+            "lfo2_waveform": self.lfo2_waveform,
+            "scan_speed": self.scan_speed,
+            "voice_mode": self.voice_mode,
+            "glide_ms": self.glide_ms,
             "seed": self.seed,
         }
+        if self.mod_routes:
+            from vibewhl.instruments._voice_mod import serialize_mod_routes
+
+            params["mod_routes"] = serialize_mod_routes(self.mod_routes)
         if self._source_ref is not None:
             params["source"] = self._source_ref
         return Preset(
@@ -964,7 +1304,7 @@ class SpectralSynth(ExpressiveInstrumentMixin):
         from vibewhl.core.presets import _validate_preset_paths, _validate_preset_source
 
         if preset.kind not in ("spectral_synth", "spectral"):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"SpectralSynth.from_preset() requires kind='spectral_synth', got '{preset.kind}'"
             )
         _validate_preset_paths(
@@ -1006,6 +1346,20 @@ class SpectralSynth(ExpressiveInstrumentMixin):
             decay_s=float(p.get("decay_s", 0.35)),
             sustain=float(p.get("sustain", 0.78)),
             release_s=float(p.get("release_s", 0.35)),
+            filter_mode=str(p.get("filter_mode", "lowpass")),
+            filter_env_amount=float(p.get("filter_env_amount", 0.0)),
+            filter_attack_s=float(p.get("filter_attack_s", 0.01)),
+            filter_decay_s=float(p.get("filter_decay_s", 0.25)),
+            filter_sustain=float(p.get("filter_sustain", 0.3)),
+            filter_release_s=float(p.get("filter_release_s", 0.25)),
+            lfo1_rate=float(p.get("lfo1_rate", 4.0)),
+            lfo1_waveform=str(p.get("lfo1_waveform", "sine")),
+            lfo2_rate=float(p.get("lfo2_rate", 0.8)),
+            lfo2_waveform=str(p.get("lfo2_waveform", "tri")),
+            mod_routes=p.get("mod_routes"),
+            scan_speed=float(p.get("scan_speed", 0.35)),
+            voice_mode=str(p.get("voice_mode", "poly")),
+            glide_ms=float(p.get("glide_ms", 0.0)),
             seed=int(p.get("seed", 0)),
             _allow_filesystem=allow_fs,
         )

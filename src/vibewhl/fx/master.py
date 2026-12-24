@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import warnings
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, Literal
 
 import numpy as np
 from pedalboard import (
@@ -543,6 +543,8 @@ def _master_bus_with_true_peak(
     warn_on_tolerance_miss: bool = False,
     warning_stacklevel: int = 2,
     lufs_measure_samples: int | None = None,
+    limiter_backend: Literal["brickwall", "maximizer"] = "brickwall",
+    maximizer_character: Literal["transparent", "punchy", "modern"] = "transparent",
 ) -> tuple[AudioBuffer, float | None]:
     """Master `buf` and also return the final verified true peak in dBTP (or None for silence)."""
     from vibewhl.fx.chain import FXChain
@@ -594,20 +596,15 @@ def _master_bus_with_true_peak(
 
     work_buf = pre_chain.process(base_buf).pad_or_trim(buf.num_samples)
 
-    # DeMan filter class = exact BS.1770 K-weighting (the "K-weighting" default is an
-    # RBJ approximation with a ~-0.04 LU systematic offset).
-    import pyloudnorm as pyln
-
-    meter = pyln.Meter(SAMPLE_RATE, filter_class="DeMan")
-
+    # Native vectorized ITU-R BS.1770-4 DeMan K-weighting via _measure_integrated_lufs.
     def _lufs_of(candidate: AudioBuffer) -> float:
         if (
             lufs_measure_samples is not None
             and 0 < lufs_measure_samples < candidate.num_samples
         ):
             body = AudioBuffer._from_trusted(candidate.data[:, :lufs_measure_samples])
-            return _measure_integrated_lufs(body, meter=meter)
-        return _measure_integrated_lufs(candidate, meter=meter)
+            return _measure_integrated_lufs(body)
+        return _measure_integrated_lufs(candidate)
 
     initial_lufs = _lufs_of(work_buf)
     if not np.isfinite(initial_lufs):
@@ -624,24 +621,44 @@ def _master_bus_with_true_peak(
     release_ms = 35.0 if is_hyper_loud else 80.0
     lookahead_ms = 4.0 if is_hyper_loud else 5.0
 
-    gain_plugin = Gain(gain_db=0.0)
-    lim_only_board = Pedalboard(
-        [
-            BrickwallLimiter(
-                ceiling_db=float(limiter_ceiling),
-                release_ms=release_ms,
-                lookahead_ms=lookahead_ms,
-                true_peak=True,
-            ),
-        ]
-    )
-    glue_board: Pedalboard | None = None
-    if (
-        trailing_glue is not None
+    use_maximizer = str(limiter_backend).strip().lower() == "maximizer"
+    if str(limiter_backend).strip().lower() not in ("brickwall", "maximizer"):
+        raise ValueError(
+            f"limiter_backend must be 'brickwall' or 'maximizer', got {limiter_backend!r}"
+        )
+
+    use_glue_board = (
+        not use_maximizer
+        and trailing_clipper is None
+        and trailing_glue is not None
         and trailing_glue.is_plugin
         and trailing_glue.mix >= 1.0 - 1e-6
-    ):
-        glue_board = Pedalboard(
+    )
+    use_lim_only_board = not use_maximizer and (
+        trailing_clipper is not None
+        or (trailing_glue is not None and not use_glue_board)
+    )
+    use_plain_board = (
+        not use_maximizer and trailing_clipper is None and trailing_glue is None
+    )
+
+    gain_plugin = Gain(gain_db=0.0) if (use_glue_board or use_plain_board) else None
+    lim_only_board: Pedalboard | None = (
+        Pedalboard(
+            [
+                BrickwallLimiter(
+                    ceiling_db=float(limiter_ceiling),
+                    release_ms=release_ms,
+                    lookahead_ms=lookahead_ms,
+                    true_peak=True,
+                ),
+            ]
+        )
+        if use_lim_only_board
+        else None
+    )
+    glue_board: Pedalboard | None = (
+        Pedalboard(
             [
                 gain_plugin,
                 trailing_glue.processor,
@@ -653,16 +670,23 @@ def _master_bus_with_true_peak(
                 ),
             ]
         )
-    plain_board = Pedalboard(
-        [
-            gain_plugin,
-            BrickwallLimiter(
-                ceiling_db=float(limiter_ceiling),
-                release_ms=release_ms,
-                lookahead_ms=lookahead_ms,
-                true_peak=True,
-            ),
-        ]
+        if (use_glue_board and trailing_glue is not None and gain_plugin is not None)
+        else None
+    )
+    plain_board: Pedalboard | None = (
+        Pedalboard(
+            [
+                gain_plugin,
+                BrickwallLimiter(
+                    ceiling_db=float(limiter_ceiling),
+                    release_ms=release_ms,
+                    lookahead_ms=lookahead_ms,
+                    true_peak=True,
+                ),
+            ]
+        )
+        if (use_plain_board and gain_plugin is not None)
+        else None
     )
 
     use_coarse_clipper = (
@@ -692,6 +716,23 @@ def _master_bus_with_true_peak(
         if use_coarse_clipper and trailing_clipper is not None
         else 1.0
     )
+
+    def _run_limiter(sig_buf: AudioBuffer) -> np.ndarray:
+        if use_maximizer:
+            from vibewhl.fx.dynamics import adaptive_maximizer
+
+            return adaptive_maximizer(
+                sig_buf,
+                threshold_db=float(limiter_ceiling),
+                ceiling_db=float(limiter_ceiling),
+                release_ms=release_ms,
+                lookahead_ms=lookahead_ms,
+                character=maximizer_character,
+                true_peak=False,
+            ).data
+        assert lim_only_board is not None
+        lim_only_board.reset()
+        return run_pedalboard(lim_only_board, sig_buf.data, SAMPLE_RATE, reset=True)
 
     def _apply(
         gain_db: float,
@@ -723,21 +764,21 @@ def _master_bus_with_true_peak(
                 )
             else:
                 clipped = trailing_clipper.process(driven).pad_or_trim(buf.num_samples)
-            lim_only_board.reset()
-            out = run_pedalboard(lim_only_board, clipped.data, SAMPLE_RATE, reset=True)
+            out = _run_limiter(clipped)
         elif trailing_glue is not None:
-            if glue_board is not None:
+            if glue_board is not None and gain_plugin is not None and not use_maximizer:
                 glue_board.reset()
                 gain_plugin.gain_db = float(gain_db)
                 out = run_pedalboard(glue_board, work_buf.data, SAMPLE_RATE, reset=True)
             else:
                 driven = work_buf.apply_gain_db(float(gain_db))
                 glued = trailing_glue.process(driven).pad_or_trim(buf.num_samples)
-                lim_only_board.reset()
-                out = run_pedalboard(
-                    lim_only_board, glued.data, SAMPLE_RATE, reset=True
-                )
+                out = _run_limiter(glued)
+        elif use_maximizer:
+            driven = work_buf.apply_gain_db(float(gain_db))
+            out = _run_limiter(driven)
         else:
+            assert plain_board is not None and gain_plugin is not None
             plain_board.reset()
             gain_plugin.gain_db = float(gain_db)
             out = run_pedalboard(plain_board, work_buf.data, SAMPLE_RATE, reset=True)
@@ -982,13 +1023,16 @@ def master_bus(
     look: str | MasterLook | FXChain | None = None,
     master_chain: FXChain | None = None,
     warn_on_tolerance_miss: bool = False,
+    limiter_backend: Literal["brickwall", "maximizer"] = "brickwall",
+    maximizer_character: Literal["transparent", "punchy", "modern"] = "transparent",
 ) -> AudioBuffer:
     """Master `buf` to `target_lufs` (±tolerance) while strictly enforcing `<= ceiling_dbtp`.
 
     Uses a modular pre-limiter ``FXChain`` (either user-supplied via ``master_chain``
     / ``look=FXChain`` or built via :func:`build_master_chain`), followed by
-    ``pedalboard.BrickwallLimiter(true_peak=True)`` inside a bracketed monotone solver
-    (ADR 0003) verified with 4x/8x ``soxr`` oversampled true-peak measurement.
+    ``pedalboard.BrickwallLimiter(true_peak=True)`` (or optional ``limiter_backend='maximizer'``)
+    inside a bracketed monotone solver (ADR 0003) verified with 4x/8x ``soxr``
+    oversampled true-peak measurement.
     """
     mastered, _ = _master_bus_with_true_peak(
         buf,
@@ -1000,6 +1044,8 @@ def master_bus(
         master_chain=master_chain,
         warn_on_tolerance_miss=warn_on_tolerance_miss,
         warning_stacklevel=3,
+        limiter_backend=limiter_backend,
+        maximizer_character=maximizer_character,
     )
     return mastered
 

@@ -2,13 +2,30 @@
 
 from __future__ import annotations
 
+import functools
 import math
-from typing import Literal
+from collections.abc import Iterator
+from typing import Any, Literal
 
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import (
+    ANTI_DENORMAL_OFFSET,
+    SILENCE_FLUSH_THRESHOLD,
+    _get_jit_kernel,
+)
 from vibewhl.theory.harmony import SCALES, pitch_class
+
+_ENV_HOP: int = 16
+_ENV_HOP_WEIGHTS_F64: np.ndarray = np.arange(_ENV_HOP, dtype=np.float64) / float(
+    _ENV_HOP
+)
+_ENV_HOP_WEIGHTS_F32: np.ndarray = np.arange(_ENV_HOP, dtype=np.float32) / np.float32(
+    _ENV_HOP
+)
+_SAW_TABLE_SIZE: int = 8192
+_SAW_TABLE_MASK: int = _SAW_TABLE_SIZE - 1
 
 
 def _soft_ceiling(out: np.ndarray) -> AudioBuffer:
@@ -20,6 +37,67 @@ def _soft_ceiling(out: np.ndarray) -> AudioBuffer:
     return AudioBuffer(out.astype(np.float32))
 
 
+def _attack_release_envelope_blocks(
+    rectified: np.ndarray, attack_ms: float, release_ms: float
+) -> np.ndarray:
+    """Compute `(2, n_blocks)` block-rate asymmetric attack/release envelope at `hop = 16`."""
+    n = rectified.shape[1]
+    if n == 0:
+        return np.zeros((rectified.shape[0], 0), dtype=np.float64)
+
+    hop = _ENV_HOP
+    n_full, rem = divmod(n, hop)
+    n_blocks = n_full + (1 if rem > 0 else 0)
+    n_ch = rectified.shape[0]
+    blocks = np.empty((n_ch, n_blocks), dtype=np.float64)
+    if n_full > 0:
+        blocks[:, :n_full] = (
+            rectified[:, : n_full * hop]
+            .reshape(n_ch, n_full, hop)
+            .mean(axis=2, dtype=np.float64)
+        )
+    if rem > 0:
+        pad_len = hop - rem
+        tail = rectified[:, n_full * hop :]
+        blocks[:, n_full] = (
+            tail.sum(axis=1, dtype=np.float64)
+            + float(pad_len) * tail[:, -1].astype(np.float64)
+        ) / float(hop)
+
+    fs_blk = SAMPLE_RATE / float(hop)
+    a_att = float(np.exp(-1.0 / max(1e-3, (max(0.2, attack_ms) * 1e-3) * fs_blk)))
+    a_rel = float(np.exp(-1.0 / max(1e-3, (max(1.0, release_ms) * 1e-3) * fs_blk)))
+
+    from vibewhl.core.dsp import _asymmetric_ar_envelope_blocks
+
+    return _asymmetric_ar_envelope_blocks(blocks, a_att, a_rel)
+
+
+def _upsample_block_envelope(
+    env_blk: np.ndarray, n: int, *, dtype: Any = np.float64
+) -> np.ndarray:
+    """Vectorized uniform-grid linear upsampling over `hop = 16`, matching `np.interp`."""
+    n_ch = env_blk.shape[0]
+    if n == 0:
+        return np.zeros((n_ch, 0), dtype=dtype)
+
+    n_blocks = env_blk.shape[1]
+    out = np.empty((n_ch, n), dtype=dtype)
+    full_samples = (n_blocks - 1) * _ENV_HOP
+    if full_samples > 0:
+        eb = env_blk.astype(dtype, copy=False)
+        weights = _ENV_HOP_WEIGHTS_F32 if dtype == np.float32 else _ENV_HOP_WEIGHTS_F64
+        diff = eb[:, 1:] - eb[:, :-1]
+        interp = (
+            eb[:, :-1, np.newaxis]
+            + diff[:, :, np.newaxis] * weights[np.newaxis, np.newaxis, :]
+        )
+        out[:, :full_samples] = interp.reshape(n_ch, full_samples)
+    # Clamp the final partial (or last full) block to the final block value, matching np.interp.
+    out[:, full_samples:] = env_blk[:, -1:].astype(dtype, copy=False)
+    return out
+
+
 def _attack_release_envelope(
     rectified: np.ndarray, attack_ms: float, release_ms: float
 ) -> np.ndarray:
@@ -28,33 +106,8 @@ def _attack_release_envelope(
     if n == 0:
         return np.zeros_like(rectified)
 
-    # Decimate by 16 samples (0.33 ms @ 48 kHz) for fast exact asymmetric 1-pole tracking.
-    hop = 16
-    n_blocks = (n + hop - 1) // hop
-    pad_len = n_blocks * hop - n
-    if pad_len > 0:
-        padded = np.pad(rectified, ((0, 0), (0, pad_len)), mode="edge")
-    else:
-        padded = rectified
-    blocks = padded.reshape(2, n_blocks, hop).mean(axis=2)
-
-    fs_blk = SAMPLE_RATE / float(hop)
-    a_att = float(np.exp(-1.0 / max(1e-3, (max(0.2, attack_ms) * 1e-3) * fs_blk)))
-    a_rel = float(np.exp(-1.0 / max(1e-3, (max(1.0, release_ms) * 1e-3) * fs_blk)))
-
-    from vibewhl.core.dsp import _asymmetric_ar_envelope_blocks
-
-    env_blk = _asymmetric_ar_envelope_blocks(blocks, a_att, a_rel)
-
-    # Linearly upsample back to sample rate.
-    src_x = np.arange(n_blocks, dtype=np.float64) * hop
-    dst_x = np.arange(n, dtype=np.float64)
-    return np.vstack(
-        [
-            np.interp(dst_x, src_x, env_blk[0]),
-            np.interp(dst_x, src_x, env_blk[1]),
-        ]
-    )
+    env_blk = _attack_release_envelope_blocks(rectified, attack_ms, release_ms)
+    return _upsample_block_envelope(env_blk, n, dtype=np.float64)
 
 
 _DEFAULT_CEPSTRAL_ORDER: int = max(32, round(SAMPLE_RATE / 480.0))
@@ -79,40 +132,120 @@ def _cepstral_envelope(
     return np.fft.rfft(cep * lifter, n=fft_size, axis=0).real
 
 
+@functools.lru_cache(maxsize=64)
+def _build_bandlimited_saw_table_cached(freq_key: float) -> np.ndarray:
+    """Synthesize a cached power-of-two bandlimited sawtooth wavetable via `np.fft.irfft`."""
+    nyquist_limit = 0.48 * SAMPLE_RATE
+    k_max = min(int(np.floor(nyquist_limit / freq_key)), _SAW_TABLE_SIZE // 2 - 1)
+    if k_max < 1:
+        return np.zeros(_SAW_TABLE_SIZE + 1, dtype=np.float32)
+
+    k = np.arange(1, k_max + 1, dtype=np.float64)
+    weights = 1.0 / k
+    # Mild raised-cosine roll-off on the top 10% of harmonics reduces Gibbs ringing without aliasing.
+    if k_max >= 8:
+        taper_start = max(1, int(np.floor(k_max * 0.9)))
+        taper_span = max(1, k_max - taper_start + 1)
+        taper_mask = k > taper_start
+        u = (k[taper_mask] - taper_start) / float(taper_span)
+        weights[taper_mask] *= 0.5 * (1.0 + np.cos(np.pi * u))
+
+    spec = np.zeros(_SAW_TABLE_SIZE // 2 + 1, dtype=np.complex128)
+    # irfft(1j * (M / pi) * w)[m] = (-2 / pi) * sum_k w_k * sin(2 * pi * k * m / M)
+    spec[1 : k_max + 1] = 1j * (float(_SAW_TABLE_SIZE) / np.pi) * weights
+    raw_table = np.fft.irfft(spec, n=_SAW_TABLE_SIZE)
+
+    table = np.empty(_SAW_TABLE_SIZE + 1, dtype=np.float32)
+    table[:_SAW_TABLE_SIZE] = raw_table
+    table[_SAW_TABLE_SIZE] = table[0]
+    return table
+
+
+def _build_bandlimited_saw_table(freq_hz: float) -> np.ndarray:
+    """Synthesize a power-of-two bandlimited sawtooth wavetable via `np.fft.irfft`."""
+    return _build_bandlimited_saw_table_cached(round(float(freq_hz), 6))
+
+
+def _synthesize_saw_stack_kernel(
+    tbl_base: np.ndarray,
+    tbl_l1: np.ndarray,
+    tbl_l2: np.ndarray,
+    tbl_r1: np.ndarray,
+    tbl_r2: np.ndarray,
+    inc_base: float,
+    inc_l1: float,
+    inc_l2: float,
+    inc_r1: float,
+    inc_r2: float,
+    num_samples: int,
+) -> np.ndarray:
+    """Synthesize the 6-oscillator detuned stereo sawtooth vocoder carrier in a single pass."""
+    out = np.empty((2, num_samples), dtype=np.float32)
+    size = float(_SAW_TABLE_SIZE)
+    scale = np.float32(1.0 / 3.0)
+    p0 = 0.0
+    p1 = 0.0
+    p2 = 0.0
+    p3 = 0.0
+    p4 = 0.0
+    for i in range(num_samples):
+        i0 = int(p0)
+        f0 = p0 - i0
+        v0 = tbl_base[i0] + f0 * (tbl_base[i0 + 1] - tbl_base[i0])
+
+        i1 = int(p1)
+        f1 = p1 - i1
+        v1 = tbl_l1[i1] + f1 * (tbl_l1[i1 + 1] - tbl_l1[i1])
+
+        i2 = int(p2)
+        f2 = p2 - i2
+        v2 = tbl_l2[i2] + f2 * (tbl_l2[i2 + 1] - tbl_l2[i2])
+
+        i3 = int(p3)
+        f3 = p3 - i3
+        v3 = tbl_r1[i3] + f3 * (tbl_r1[i3 + 1] - tbl_r1[i3])
+
+        i4 = int(p4)
+        f4 = p4 - i4
+        v4 = tbl_r2[i4] + f4 * (tbl_r2[i4 + 1] - tbl_r2[i4])
+
+        out[0, i] = np.float32(v0 + v1 + v2) * scale
+        out[1, i] = np.float32(v3 + v0 + v4) * scale
+
+        p0 += inc_base
+        if p0 >= size:
+            p0 -= size
+        p1 += inc_l1
+        if p1 >= size:
+            p1 -= size
+        p2 += inc_l2
+        if p2 >= size:
+            p2 -= size
+        p3 += inc_r1
+        if p3 >= size:
+            p3 -= size
+        p4 += inc_r2
+        if p4 >= size:
+            p4 -= size
+    return out
+
+
 def _bandlimited_saw(freq_hz: float, t: np.ndarray) -> np.ndarray:
-    """Synthesize an alias-free bandlimited sawtooth wave via additive harmonics below Nyquist."""
+    """Synthesize an alias-free bandlimited sawtooth wave via an `irfft` wavetable."""
     n = t.size
     if n == 0 or freq_hz <= 0.0:
-        return np.zeros(n, dtype=np.float64)
+        return np.zeros(n, dtype=np.float32)
 
     nyquist_limit = 0.48 * SAMPLE_RATE
-    k_max = int(np.floor(nyquist_limit / freq_hz))
-    if k_max < 1:
-        return np.zeros(n, dtype=np.float64)
+    if int(np.floor(nyquist_limit / freq_hz)) < 1:
+        return np.zeros(n, dtype=np.float32)
 
-    theta = 2.0 * np.pi * freq_hz * t
-    c1 = np.cos(theta)
-    s1 = np.sin(theta)
-    ck = c1.copy()
-    sk = s1.copy()
-
-    out = np.zeros(n, dtype=np.float64)
-    # Mild raised-cosine roll-off on the top 10% of harmonics reduces Gibbs ringing without aliasing.
-    taper_start = max(1, int(np.floor(k_max * 0.9)))
-    taper_span = max(1, k_max - taper_start + 1)
-
-    for k in range(1, k_max + 1):
-        weight = 1.0 / float(k)
-        if k > taper_start and k_max >= 8:
-            u = float(k - taper_start) / float(taper_span)
-            weight *= 0.5 * (1.0 + np.cos(np.pi * u))
-        out += weight * sk
-        if k < k_max:
-            ck_next = ck * c1 - sk * s1
-            sk_next = sk * c1 + ck * s1
-            ck, sk = ck_next, sk_next
-
-    return (-2.0 / np.pi) * out
+    table = _build_bandlimited_saw_table(freq_hz)
+    cycles = freq_hz * t
+    phase = (cycles - np.floor(cycles)) * float(_SAW_TABLE_SIZE)
+    idx = np.floor(phase).astype(np.intp) & _SAW_TABLE_MASK
+    frac = (phase - np.floor(phase)).astype(np.float32)
+    return table[idx] + frac * (table[idx + 1] - table[idx])
 
 
 def _synthesize_vocoder_carrier(
@@ -121,27 +254,828 @@ def _synthesize_vocoder_carrier(
     carrier_freq_hz: float,
 ) -> np.ndarray:
     """Synthesize a rich harmonically dense bandlimited internal stereo carrier."""
-    t = np.arange(num_samples, dtype=np.float64) / SAMPLE_RATE
+    if num_samples == 0:
+        return np.zeros((2, 0), dtype=np.float32)
+
     rng = np.random.default_rng(0x70C0DE)
 
     if mode == "noise":
-        return rng.uniform(-0.7, 0.7, size=(2, num_samples))
+        return rng.uniform(-0.7, 0.7, size=(2, num_samples)).astype(np.float32)
 
-    # Rich detuned stereo bandlimited sawtooth stack (octave + detune richness for vocoding)
+    # Rich detuned stereo bandlimited sawtooth stack (octave + detune richness for vocoding).
     f0 = float(np.clip(carrier_freq_hz, 40.0, 2000.0))
-    freqs_l = (f0, f0 * 1.004, f0 * 2.002)
-    freqs_r = (f0 * 0.996, f0 * 1.000, f0 * 1.998)
-    saw_l = np.zeros(num_samples, dtype=np.float64)
-    saw_r = np.zeros(num_samples, dtype=np.float64)
-    for fl, fr in zip(freqs_l, freqs_r, strict=True):
-        saw_l += _bandlimited_saw(fl, t)
-        saw_r += _bandlimited_saw(fr, t)
-    carrier = np.vstack([saw_l, saw_r]) / 3.0
+    f_l1 = f0 * 1.004
+    f_l2 = f0 * 2.002
+    f_r1 = f0 * 0.996
+    f_r2 = f0 * 1.998
+
+    kernel = _get_jit_kernel(_synthesize_saw_stack_kernel)
+    if kernel is not _synthesize_saw_stack_kernel:
+        phase_scale = float(_SAW_TABLE_SIZE) / float(SAMPLE_RATE)
+        carrier = np.asarray(
+            kernel(
+                _build_bandlimited_saw_table(f0),
+                _build_bandlimited_saw_table(f_l1),
+                _build_bandlimited_saw_table(f_l2),
+                _build_bandlimited_saw_table(f_r1),
+                _build_bandlimited_saw_table(f_r2),
+                f0 * phase_scale,
+                f_l1 * phase_scale,
+                f_l2 * phase_scale,
+                f_r1 * phase_scale,
+                f_r2 * phase_scale,
+                int(num_samples),
+            ),
+            dtype=np.float32,
+        )
+    else:
+        t = np.arange(num_samples, dtype=np.float64) / SAMPLE_RATE
+        saw_base = _bandlimited_saw(f0, t)
+        saw_l = saw_base + _bandlimited_saw(f_l1, t) + _bandlimited_saw(f_l2, t)
+        saw_r = _bandlimited_saw(f_r1, t) + saw_base + _bandlimited_saw(f_r2, t)
+        carrier = np.vstack([saw_l, saw_r]) * np.float32(1.0 / 3.0)
 
     if mode == "saw_noise":
-        nz = rng.uniform(-1.0, 1.0, size=(2, num_samples))
-        carrier = 0.85 * carrier + 0.15 * nz
+        nz = rng.uniform(-1.0, 1.0, size=(2, num_samples)).astype(np.float32)
+        carrier = np.float32(0.85) * carrier + np.float32(0.15) * nz
     return carrier
+
+
+_VOCODER_CHUNK_SIZE: int = 65536
+_VOCODER_CHUNK_OVERLAP: int = 2048
+
+
+@functools.lru_cache(maxsize=64)
+def _design_vocoder_filters_f64_cached(
+    edges_key: tuple[float, ...],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Design and cache float64 outer bandpass & interior LR4 lowpass SOS + steady-state zi."""
+    from scipy import signal
+
+    sos_hi = signal.butter(
+        4, float(edges_key[-1]), btype="lowpass", fs=SAMPLE_RATE, output="sos"
+    )
+    sos_lo = signal.butter(
+        4, float(edges_key[0]), btype="highpass", fs=SAMPLE_RATE, output="sos"
+    )
+    sos_bp = np.ascontiguousarray(np.vstack([sos_hi, sos_lo]), dtype=np.float64)
+    zi_bp = np.ascontiguousarray(signal.sosfilt_zi(sos_bp), dtype=np.float64)
+
+    n_lps = max(0, len(edges_key) - 2)
+    sos_lps = np.empty((n_lps, 6), dtype=np.float64)
+    zi_lps = np.empty((n_lps, 2), dtype=np.float64)
+    for k, fc in enumerate(reversed(edges_key[1:-1])):
+        s = signal.butter(2, float(fc), btype="lowpass", fs=SAMPLE_RATE, output="sos")
+        sos_lps[k] = s[0]
+        zi_lps[k] = signal.sosfilt_zi(s)[0]
+    return sos_bp, zi_bp, sos_lps, zi_lps
+
+
+def _design_vocoder_filters(edges: np.ndarray) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Design outer bandpass SOS and interior LR4 lowpass SOS sections in float64, cast to float32."""
+    edges_key = tuple(round(float(e), 6) for e in edges)
+    sos_bp_f64, _zi_bp, sos_lps_f64, _zi_lps = _design_vocoder_filters_f64_cached(
+        edges_key
+    )
+    sos_bp = sos_bp_f64.astype(np.float32)
+    sos_lps = [
+        sos_lps_f64[k : k + 1].astype(np.float32) for k in range(sos_lps_f64.shape[0])
+    ]
+    return sos_bp, sos_lps
+
+
+def _vocoder_mod_chunk_kernel(
+    x_full: np.ndarray,
+    in0: int,
+    chunk_len: int,
+    valid_start: int,
+    valid_len: int,
+    pad_left: int,
+    pad_right: int,
+    sos_bp: np.ndarray,
+    zi_bp: np.ndarray,
+    sos_lps: np.ndarray,
+    zi_lps: np.ndarray,
+    dither: float,
+    flush_thresh: float,
+    blk_offset: int,
+    hop: int,
+    out_rect_blocks: np.ndarray,
+) -> None:
+    """Zero-phase overlapping-chunk LR4 analysis + block-rate envelope accumulation (dual-channel ILP)."""
+    n_bp = sos_bp.shape[0]
+    n_lps = sos_lps.shape[0]
+    n_bands = n_lps + 1
+
+    rem_l = np.empty(chunk_len, dtype=np.float32)
+    rem_r = np.empty(chunk_len, dtype=np.float32)
+    lp_l = np.empty(chunk_len, dtype=np.float32)
+    lp_r = np.empty(chunk_len, dtype=np.float32)
+    rpad_max = max(pad_right, 1)
+    rpad_l = np.empty(rpad_max, dtype=np.float64)
+    rpad_r = np.empty(rpad_max, dtype=np.float64)
+
+    n_full_blk = valid_len // hop
+    rem_samps = valid_len - n_full_blk * hop
+    inv_hop = 1.0 / float(hop)
+    lp_pad_l = min(9, chunk_len - 1) if pad_left > 0 else 0
+    lp_pad_r = min(9, chunk_len - 1) if pad_right > 0 else 0
+
+    x0_l = float(x_full[0, in0]) + dither
+    x0_r = float(x_full[1, in0]) + dither
+    xn_l = float(x_full[0, in0 + chunk_len - 1]) + dither
+    xn_r = float(x_full[1, in0 + chunk_len - 1]) + dither
+    for i in range(chunk_len):
+        rem_l[i] = np.float32(float(x_full[0, in0 + i]) + dither)
+        rem_r[i] = np.float32(float(x_full[1, in0 + i]) + dither)
+
+    # 1. Outer bandpass zero-phase SOS (dual-channel ILP, float64 state, float32 chunk buffers)
+    for s in range(n_bp):
+        b0 = sos_bp[s, 0]
+        b1 = sos_bp[s, 1]
+        b2 = sos_bp[s, 2]
+        a1 = sos_bp[s, 4]
+        a2 = sos_bp[s, 5]
+        zi0 = zi_bp[s, 0]
+        zi1 = zi_bp[s, 1]
+        if s == 0:
+            xs_l = (
+                2.0 * x0_l - (float(x_full[0, in0 + pad_left]) + dither)
+                if pad_left > 0
+                else x0_l
+            )
+            xs_r = (
+                2.0 * x0_r - (float(x_full[1, in0 + pad_left]) + dither)
+                if pad_left > 0
+                else x0_r
+            )
+        else:
+            xs_l = float(rem_l[0])
+            xs_r = float(rem_r[0])
+        z0_l = zi0 * xs_l
+        z1_l = zi1 * xs_l
+        z0_r = zi0 * xs_r
+        z1_r = zi1 * xs_r
+        if pad_left > 0 and s == 0:
+            for p in range(pad_left, 0, -1):
+                xv_l = 2.0 * x0_l - (float(x_full[0, in0 + p]) + dither)
+                yv_l = b0 * xv_l + z0_l
+                z0_l = b1 * xv_l - a1 * yv_l + z1_l
+                z1_l = b2 * xv_l - a2 * yv_l
+                xv_r = 2.0 * x0_r - (float(x_full[1, in0 + p]) + dither)
+                yv_r = b0 * xv_r + z0_r
+                z0_r = b1 * xv_r - a1 * yv_r + z1_r
+                z1_r = b2 * xv_r - a2 * yv_r
+        for i in range(chunk_len):
+            xv_l = float(rem_l[i])
+            yv_l = b0 * xv_l + z0_l
+            z0_l = b1 * xv_l - a1 * yv_l + z1_l
+            z1_l = b2 * xv_l - a2 * yv_l
+            rem_l[i] = np.float32(yv_l)
+            xv_r = float(rem_r[i])
+            yv_r = b0 * xv_r + z0_r
+            z0_r = b1 * xv_r - a1 * yv_r + z1_r
+            z1_r = b2 * xv_r - a2 * yv_r
+            rem_r[i] = np.float32(yv_r)
+        if pad_right > 0:
+            if s == 0:
+                for p in range(pad_right):
+                    xv_l = 2.0 * xn_l - (
+                        float(x_full[0, in0 + chunk_len - 2 - p]) + dither
+                    )
+                    yv_l = b0 * xv_l + z0_l
+                    z0_l = b1 * xv_l - a1 * yv_l + z1_l
+                    z1_l = b2 * xv_l - a2 * yv_l
+                    rpad_l[p] = yv_l
+                    xv_r = 2.0 * xn_r - (
+                        float(x_full[1, in0 + chunk_len - 2 - p]) + dither
+                    )
+                    yv_r = b0 * xv_r + z0_r
+                    z0_r = b1 * xv_r - a1 * yv_r + z1_r
+                    z1_r = b2 * xv_r - a2 * yv_r
+                    rpad_r[p] = yv_r
+            else:
+                for p in range(pad_right):
+                    xv_l = rpad_l[p]
+                    yv_l = b0 * xv_l + z0_l
+                    z0_l = b1 * xv_l - a1 * yv_l + z1_l
+                    z1_l = b2 * xv_l - a2 * yv_l
+                    rpad_l[p] = yv_l
+                    xv_r = rpad_r[p]
+                    yv_r = b0 * xv_r + z0_r
+                    z0_r = b1 * xv_r - a1 * yv_r + z1_r
+                    z1_r = b2 * xv_r - a2 * yv_r
+                    rpad_r[p] = yv_r
+
+    for s in range(n_bp):
+        b0 = sos_bp[s, 0]
+        b1 = sos_bp[s, 1]
+        b2 = sos_bp[s, 2]
+        a1 = sos_bp[s, 4]
+        a2 = sos_bp[s, 5]
+        zi0 = zi_bp[s, 0]
+        zi1 = zi_bp[s, 1]
+        xe_l = (
+            rpad_l[pad_right - 1]
+            if (pad_right > 0 and s == 0)
+            else float(rem_l[chunk_len - 1])
+        )
+        xe_r = (
+            rpad_r[pad_right - 1]
+            if (pad_right > 0 and s == 0)
+            else float(rem_r[chunk_len - 1])
+        )
+        z0_l = zi0 * xe_l
+        z1_l = zi1 * xe_l
+        z0_r = zi0 * xe_r
+        z1_r = zi1 * xe_r
+        if pad_right > 0 and s == 0:
+            for p in range(pad_right - 1, -1, -1):
+                xv_l = rpad_l[p]
+                yv_l = b0 * xv_l + z0_l
+                z0_l = b1 * xv_l - a1 * yv_l + z1_l
+                z1_l = b2 * xv_l - a2 * yv_l
+                xv_r = rpad_r[p]
+                yv_r = b0 * xv_r + z0_r
+                z0_r = b1 * xv_r - a1 * yv_r + z1_r
+                z1_r = b2 * xv_r - a2 * yv_r
+        for i in range(chunk_len - 1, -1, -1):
+            xv_l = float(rem_l[i])
+            yv_l = b0 * xv_l + z0_l
+            z0_l = b1 * xv_l - a1 * yv_l + z1_l
+            z1_l = b2 * xv_l - a2 * yv_l
+            rem_l[i] = np.float32(yv_l)
+            xv_r = float(rem_r[i])
+            yv_r = b0 * xv_r + z0_r
+            z0_r = b1 * xv_r - a1 * yv_r + z1_r
+            z1_r = b2 * xv_r - a2 * yv_r
+            rem_r[i] = np.float32(yv_r)
+
+    for i in range(chunk_len):
+        rem_l[i] = np.float32(float(rem_l[i]) + dither)
+        rem_r[i] = np.float32(float(rem_r[i]) + dither)
+
+    # 2. Telescoping LR4 interior lowpass splits (dual-channel ILP)
+    band_idx = n_bands - 1
+    for k in range(n_lps):
+        b0 = sos_lps[k, 0]
+        b1 = sos_lps[k, 1]
+        b2 = sos_lps[k, 2]
+        a1 = sos_lps[k, 4]
+        a2 = sos_lps[k, 5]
+        zi0 = zi_lps[k, 0]
+        zi1 = zi_lps[k, 1]
+
+        x0_l = float(rem_l[0])
+        x0_r = float(rem_r[0])
+        xn_l = float(rem_l[chunk_len - 1])
+        xn_r = float(rem_r[chunk_len - 1])
+        xs_l = 2.0 * x0_l - float(rem_l[lp_pad_l]) if lp_pad_l > 0 else x0_l
+        xs_r = 2.0 * x0_r - float(rem_r[lp_pad_l]) if lp_pad_l > 0 else x0_r
+        z0_l = zi0 * xs_l
+        z1_l = zi1 * xs_l
+        z0_r = zi0 * xs_r
+        z1_r = zi1 * xs_r
+        if lp_pad_l > 0:
+            for p in range(lp_pad_l, 0, -1):
+                xv_l = 2.0 * x0_l - float(rem_l[p])
+                yv_l = b0 * xv_l + z0_l
+                z0_l = b1 * xv_l - a1 * yv_l + z1_l
+                z1_l = b2 * xv_l - a2 * yv_l
+                xv_r = 2.0 * x0_r - float(rem_r[p])
+                yv_r = b0 * xv_r + z0_r
+                z0_r = b1 * xv_r - a1 * yv_r + z1_r
+                z1_r = b2 * xv_r - a2 * yv_r
+        for i in range(chunk_len):
+            xv_l = float(rem_l[i])
+            yv_l = b0 * xv_l + z0_l
+            z0_l = b1 * xv_l - a1 * yv_l + z1_l
+            z1_l = b2 * xv_l - a2 * yv_l
+            lp_l[i] = np.float32(yv_l)
+            xv_r = float(rem_r[i])
+            yv_r = b0 * xv_r + z0_r
+            z0_r = b1 * xv_r - a1 * yv_r + z1_r
+            z1_r = b2 * xv_r - a2 * yv_r
+            lp_r[i] = np.float32(yv_r)
+        if lp_pad_r > 0:
+            for p in range(lp_pad_r):
+                xv_l = 2.0 * xn_l - float(rem_l[chunk_len - 2 - p])
+                yv_l = b0 * xv_l + z0_l
+                z0_l = b1 * xv_l - a1 * yv_l + z1_l
+                z1_l = b2 * xv_l - a2 * yv_l
+                rpad_l[p] = yv_l
+                xv_r = 2.0 * xn_r - float(rem_r[chunk_len - 2 - p])
+                yv_r = b0 * xv_r + z0_r
+                z0_r = b1 * xv_r - a1 * yv_r + z1_r
+                z1_r = b2 * xv_r - a2 * yv_r
+                rpad_r[p] = yv_r
+            xe_l = rpad_l[lp_pad_r - 1]
+            xe_r = rpad_r[lp_pad_r - 1]
+        else:
+            xe_l = float(lp_l[chunk_len - 1])
+            xe_r = float(lp_r[chunk_len - 1])
+        z0_l = zi0 * xe_l
+        z1_l = zi1 * xe_l
+        z0_r = zi0 * xe_r
+        z1_r = zi1 * xe_r
+        if lp_pad_r > 0:
+            for p in range(lp_pad_r - 1, -1, -1):
+                xv_l = rpad_l[p]
+                yv_l = b0 * xv_l + z0_l
+                z0_l = b1 * xv_l - a1 * yv_l + z1_l
+                z1_l = b2 * xv_l - a2 * yv_l
+                xv_r = rpad_r[p]
+                yv_r = b0 * xv_r + z0_r
+                z0_r = b1 * xv_r - a1 * yv_r + z1_r
+                z1_r = b2 * xv_r - a2 * yv_r
+        for i in range(chunk_len - 1, -1, -1):
+            xv_l = float(lp_l[i])
+            yv_l = b0 * xv_l + z0_l
+            z0_l = b1 * xv_l - a1 * yv_l + z1_l
+            z1_l = b2 * xv_l - a2 * yv_l
+            lp_l[i] = np.float32(yv_l)
+            xv_r = float(lp_r[i])
+            yv_r = b0 * xv_r + z0_r
+            z0_r = b1 * xv_r - a1 * yv_r + z1_r
+            z1_r = b2 * xv_r - a2 * yv_r
+            lp_r[i] = np.float32(yv_r)
+
+        for b in range(n_full_blk):
+            base = valid_start + b * hop
+            acc_l = 0.0
+            acc_r = 0.0
+            for j in range(hop):
+                bl = float(rem_l[base + j]) - float(lp_l[base + j])
+                abl = -bl if bl < 0.0 else bl
+                if abl >= flush_thresh:
+                    acc_l += abl
+                br = float(rem_r[base + j]) - float(lp_r[base + j])
+                abr = -br if br < 0.0 else br
+                if abr >= flush_thresh:
+                    acc_r += abr
+            out_rect_blocks[band_idx, 0, blk_offset + b] = acc_l * inv_hop
+            out_rect_blocks[band_idx, 1, blk_offset + b] = acc_r * inv_hop
+        if rem_samps > 0:
+            base = valid_start + n_full_blk * hop
+            acc_l = 0.0
+            acc_r = 0.0
+            last_l = 0.0
+            last_r = 0.0
+            for j in range(rem_samps):
+                bl = float(rem_l[base + j]) - float(lp_l[base + j])
+                abl = -bl if bl < 0.0 else bl
+                if abl < flush_thresh:
+                    abl = 0.0
+                acc_l += abl
+                last_l = abl
+                br = float(rem_r[base + j]) - float(lp_r[base + j])
+                abr = -br if br < 0.0 else br
+                if abr < flush_thresh:
+                    abr = 0.0
+                acc_r += abr
+                last_r = abr
+            pad_f = float(hop - rem_samps)
+            out_rect_blocks[band_idx, 0, blk_offset + n_full_blk] = (
+                acc_l + pad_f * last_l
+            ) * inv_hop
+            out_rect_blocks[band_idx, 1, blk_offset + n_full_blk] = (
+                acc_r + pad_f * last_r
+            ) * inv_hop
+
+        tmp_l = rem_l
+        rem_l = lp_l
+        lp_l = tmp_l
+        tmp_r = rem_r
+        rem_r = lp_r
+        lp_r = tmp_r
+        band_idx -= 1
+
+    # 3. Lowest band (band_idx == 0)
+    for b in range(n_full_blk):
+        base = valid_start + b * hop
+        acc_l = 0.0
+        acc_r = 0.0
+        for j in range(hop):
+            bl = float(rem_l[base + j])
+            abl = -bl if bl < 0.0 else bl
+            if abl >= flush_thresh:
+                acc_l += abl
+            br = float(rem_r[base + j])
+            abr = -br if br < 0.0 else br
+            if abr >= flush_thresh:
+                acc_r += abr
+        out_rect_blocks[0, 0, blk_offset + b] = acc_l * inv_hop
+        out_rect_blocks[0, 1, blk_offset + b] = acc_r * inv_hop
+    if rem_samps > 0:
+        base = valid_start + n_full_blk * hop
+        acc_l = 0.0
+        acc_r = 0.0
+        last_l = 0.0
+        last_r = 0.0
+        for j in range(rem_samps):
+            bl = float(rem_l[base + j])
+            abl = -bl if bl < 0.0 else bl
+            if abl < flush_thresh:
+                abl = 0.0
+            acc_l += abl
+            last_l = abl
+            br = float(rem_r[base + j])
+            abr = -br if br < 0.0 else br
+            if abr < flush_thresh:
+                abr = 0.0
+            acc_r += abr
+            last_r = abr
+        pad_f = float(hop - rem_samps)
+        out_rect_blocks[0, 0, blk_offset + n_full_blk] = (
+            acc_l + pad_f * last_l
+        ) * inv_hop
+        out_rect_blocks[0, 1, blk_offset + n_full_blk] = (
+            acc_r + pad_f * last_r
+        ) * inv_hop
+
+
+def _vocoder_car_chunk_kernel(
+    x_full: np.ndarray,
+    in0: int,
+    chunk_len: int,
+    valid_start: int,
+    valid_len: int,
+    pad_left: int,
+    pad_right: int,
+    sos_bp: np.ndarray,
+    zi_bp: np.ndarray,
+    sos_lps: np.ndarray,
+    zi_lps: np.ndarray,
+    dither: float,
+    flush_thresh: float,
+    blk_offset: int,
+    hop: int,
+    shifted_env_blocks: np.ndarray,
+    wet_out: np.ndarray,
+    c0: int,
+) -> None:
+    """Zero-phase overlapping-chunk LR4 carrier split + fused block-envelope upsample & accumulate."""
+    n_bp = sos_bp.shape[0]
+    n_lps = sos_lps.shape[0]
+    n_bands = n_lps + 1
+    n_total_blocks = shifted_env_blocks.shape[2]
+
+    rem_l = np.empty(chunk_len, dtype=np.float32)
+    rem_r = np.empty(chunk_len, dtype=np.float32)
+    lp_l = np.empty(chunk_len, dtype=np.float32)
+    lp_r = np.empty(chunk_len, dtype=np.float32)
+    wet_l = np.zeros(valid_len, dtype=np.float32)
+    wet_r = np.zeros(valid_len, dtype=np.float32)
+    rpad_max = max(pad_right, 1)
+    rpad_l = np.empty(rpad_max, dtype=np.float64)
+    rpad_r = np.empty(rpad_max, dtype=np.float64)
+
+    n_full_blk = valid_len // hop
+    rem_samps = valid_len - n_full_blk * hop
+    inv_hop = 1.0 / float(hop)
+    lp_pad_l = min(9, chunk_len - 1) if pad_left > 0 else 0
+    lp_pad_r = min(9, chunk_len - 1) if pad_right > 0 else 0
+
+    x0_l = float(x_full[0, in0]) + dither
+    x0_r = float(x_full[1, in0]) + dither
+    xn_l = float(x_full[0, in0 + chunk_len - 1]) + dither
+    xn_r = float(x_full[1, in0 + chunk_len - 1]) + dither
+    for i in range(chunk_len):
+        rem_l[i] = np.float32(float(x_full[0, in0 + i]) + dither)
+        rem_r[i] = np.float32(float(x_full[1, in0 + i]) + dither)
+
+    # 1. Outer bandpass zero-phase SOS (dual-channel ILP)
+    for s in range(n_bp):
+        b0 = sos_bp[s, 0]
+        b1 = sos_bp[s, 1]
+        b2 = sos_bp[s, 2]
+        a1 = sos_bp[s, 4]
+        a2 = sos_bp[s, 5]
+        zi0 = zi_bp[s, 0]
+        zi1 = zi_bp[s, 1]
+        if s == 0:
+            xs_l = (
+                2.0 * x0_l - (float(x_full[0, in0 + pad_left]) + dither)
+                if pad_left > 0
+                else x0_l
+            )
+            xs_r = (
+                2.0 * x0_r - (float(x_full[1, in0 + pad_left]) + dither)
+                if pad_left > 0
+                else x0_r
+            )
+        else:
+            xs_l = float(rem_l[0])
+            xs_r = float(rem_r[0])
+        z0_l = zi0 * xs_l
+        z1_l = zi1 * xs_l
+        z0_r = zi0 * xs_r
+        z1_r = zi1 * xs_r
+        if pad_left > 0 and s == 0:
+            for p in range(pad_left, 0, -1):
+                xv_l = 2.0 * x0_l - (float(x_full[0, in0 + p]) + dither)
+                yv_l = b0 * xv_l + z0_l
+                z0_l = b1 * xv_l - a1 * yv_l + z1_l
+                z1_l = b2 * xv_l - a2 * yv_l
+                xv_r = 2.0 * x0_r - (float(x_full[1, in0 + p]) + dither)
+                yv_r = b0 * xv_r + z0_r
+                z0_r = b1 * xv_r - a1 * yv_r + z1_r
+                z1_r = b2 * xv_r - a2 * yv_r
+        for i in range(chunk_len):
+            xv_l = float(rem_l[i])
+            yv_l = b0 * xv_l + z0_l
+            z0_l = b1 * xv_l - a1 * yv_l + z1_l
+            z1_l = b2 * xv_l - a2 * yv_l
+            rem_l[i] = np.float32(yv_l)
+            xv_r = float(rem_r[i])
+            yv_r = b0 * xv_r + z0_r
+            z0_r = b1 * xv_r - a1 * yv_r + z1_r
+            z1_r = b2 * xv_r - a2 * yv_r
+            rem_r[i] = np.float32(yv_r)
+        if pad_right > 0:
+            if s == 0:
+                for p in range(pad_right):
+                    xv_l = 2.0 * xn_l - (
+                        float(x_full[0, in0 + chunk_len - 2 - p]) + dither
+                    )
+                    yv_l = b0 * xv_l + z0_l
+                    z0_l = b1 * xv_l - a1 * yv_l + z1_l
+                    z1_l = b2 * xv_l - a2 * yv_l
+                    rpad_l[p] = yv_l
+                    xv_r = 2.0 * xn_r - (
+                        float(x_full[1, in0 + chunk_len - 2 - p]) + dither
+                    )
+                    yv_r = b0 * xv_r + z0_r
+                    z0_r = b1 * xv_r - a1 * yv_r + z1_r
+                    z1_r = b2 * xv_r - a2 * yv_r
+                    rpad_r[p] = yv_r
+            else:
+                for p in range(pad_right):
+                    xv_l = rpad_l[p]
+                    yv_l = b0 * xv_l + z0_l
+                    z0_l = b1 * xv_l - a1 * yv_l + z1_l
+                    z1_l = b2 * xv_l - a2 * yv_l
+                    rpad_l[p] = yv_l
+                    xv_r = rpad_r[p]
+                    yv_r = b0 * xv_r + z0_r
+                    z0_r = b1 * xv_r - a1 * yv_r + z1_r
+                    z1_r = b2 * xv_r - a2 * yv_r
+                    rpad_r[p] = yv_r
+
+    for s in range(n_bp):
+        b0 = sos_bp[s, 0]
+        b1 = sos_bp[s, 1]
+        b2 = sos_bp[s, 2]
+        a1 = sos_bp[s, 4]
+        a2 = sos_bp[s, 5]
+        zi0 = zi_bp[s, 0]
+        zi1 = zi_bp[s, 1]
+        xe_l = (
+            rpad_l[pad_right - 1]
+            if (pad_right > 0 and s == 0)
+            else float(rem_l[chunk_len - 1])
+        )
+        xe_r = (
+            rpad_r[pad_right - 1]
+            if (pad_right > 0 and s == 0)
+            else float(rem_r[chunk_len - 1])
+        )
+        z0_l = zi0 * xe_l
+        z1_l = zi1 * xe_l
+        z0_r = zi0 * xe_r
+        z1_r = zi1 * xe_r
+        if pad_right > 0 and s == 0:
+            for p in range(pad_right - 1, -1, -1):
+                xv_l = rpad_l[p]
+                yv_l = b0 * xv_l + z0_l
+                z0_l = b1 * xv_l - a1 * yv_l + z1_l
+                z1_l = b2 * xv_l - a2 * yv_l
+                xv_r = rpad_r[p]
+                yv_r = b0 * xv_r + z0_r
+                z0_r = b1 * xv_r - a1 * yv_r + z1_r
+                z1_r = b2 * xv_r - a2 * yv_r
+        for i in range(chunk_len - 1, -1, -1):
+            xv_l = float(rem_l[i])
+            yv_l = b0 * xv_l + z0_l
+            z0_l = b1 * xv_l - a1 * yv_l + z1_l
+            z1_l = b2 * xv_l - a2 * yv_l
+            rem_l[i] = np.float32(yv_l)
+            xv_r = float(rem_r[i])
+            yv_r = b0 * xv_r + z0_r
+            z0_r = b1 * xv_r - a1 * yv_r + z1_r
+            z1_r = b2 * xv_r - a2 * yv_r
+            rem_r[i] = np.float32(yv_r)
+
+    for i in range(chunk_len):
+        rem_l[i] = np.float32(float(rem_l[i]) + dither)
+        rem_r[i] = np.float32(float(rem_r[i]) + dither)
+
+    # 2. Telescoping LR4 interior lowpass splits + fused branchless upsample & accumulate
+    band_idx = n_bands - 1
+    for k in range(n_lps):
+        b0 = sos_lps[k, 0]
+        b1 = sos_lps[k, 1]
+        b2 = sos_lps[k, 2]
+        a1 = sos_lps[k, 4]
+        a2 = sos_lps[k, 5]
+        zi0 = zi_lps[k, 0]
+        zi1 = zi_lps[k, 1]
+
+        x0_l = float(rem_l[0])
+        x0_r = float(rem_r[0])
+        xn_l = float(rem_l[chunk_len - 1])
+        xn_r = float(rem_r[chunk_len - 1])
+        xs_l = 2.0 * x0_l - float(rem_l[lp_pad_l]) if lp_pad_l > 0 else x0_l
+        xs_r = 2.0 * x0_r - float(rem_r[lp_pad_l]) if lp_pad_l > 0 else x0_r
+        z0_l = zi0 * xs_l
+        z1_l = zi1 * xs_l
+        z0_r = zi0 * xs_r
+        z1_r = zi1 * xs_r
+        if lp_pad_l > 0:
+            for p in range(lp_pad_l, 0, -1):
+                xv_l = 2.0 * x0_l - float(rem_l[p])
+                yv_l = b0 * xv_l + z0_l
+                z0_l = b1 * xv_l - a1 * yv_l + z1_l
+                z1_l = b2 * xv_l - a2 * yv_l
+                xv_r = 2.0 * x0_r - float(rem_r[p])
+                yv_r = b0 * xv_r + z0_r
+                z0_r = b1 * xv_r - a1 * yv_r + z1_r
+                z1_r = b2 * xv_r - a2 * yv_r
+        for i in range(chunk_len):
+            xv_l = float(rem_l[i])
+            yv_l = b0 * xv_l + z0_l
+            z0_l = b1 * xv_l - a1 * yv_l + z1_l
+            z1_l = b2 * xv_l - a2 * yv_l
+            lp_l[i] = np.float32(yv_l)
+            xv_r = float(rem_r[i])
+            yv_r = b0 * xv_r + z0_r
+            z0_r = b1 * xv_r - a1 * yv_r + z1_r
+            z1_r = b2 * xv_r - a2 * yv_r
+            lp_r[i] = np.float32(yv_r)
+        if lp_pad_r > 0:
+            for p in range(lp_pad_r):
+                xv_l = 2.0 * xn_l - float(rem_l[chunk_len - 2 - p])
+                yv_l = b0 * xv_l + z0_l
+                z0_l = b1 * xv_l - a1 * yv_l + z1_l
+                z1_l = b2 * xv_l - a2 * yv_l
+                rpad_l[p] = yv_l
+                xv_r = 2.0 * xn_r - float(rem_r[chunk_len - 2 - p])
+                yv_r = b0 * xv_r + z0_r
+                z0_r = b1 * xv_r - a1 * yv_r + z1_r
+                z1_r = b2 * xv_r - a2 * yv_r
+                rpad_r[p] = yv_r
+            xe_l = rpad_l[lp_pad_r - 1]
+            xe_r = rpad_r[lp_pad_r - 1]
+        else:
+            xe_l = float(lp_l[chunk_len - 1])
+            xe_r = float(lp_r[chunk_len - 1])
+        z0_l = zi0 * xe_l
+        z1_l = zi1 * xe_l
+        z0_r = zi0 * xe_r
+        z1_r = zi1 * xe_r
+        if lp_pad_r > 0:
+            for p in range(lp_pad_r - 1, -1, -1):
+                xv_l = rpad_l[p]
+                yv_l = b0 * xv_l + z0_l
+                z0_l = b1 * xv_l - a1 * yv_l + z1_l
+                z1_l = b2 * xv_l - a2 * yv_l
+                xv_r = rpad_r[p]
+                yv_r = b0 * xv_r + z0_r
+                z0_r = b1 * xv_r - a1 * yv_r + z1_r
+                z1_r = b2 * xv_r - a2 * yv_r
+        for i in range(chunk_len - 1, -1, -1):
+            xv_l = float(lp_l[i])
+            yv_l = b0 * xv_l + z0_l
+            z0_l = b1 * xv_l - a1 * yv_l + z1_l
+            z1_l = b2 * xv_l - a2 * yv_l
+            lp_l[i] = np.float32(yv_l)
+            xv_r = float(lp_r[i])
+            yv_r = b0 * xv_r + z0_r
+            z0_r = b1 * xv_r - a1 * yv_r + z1_r
+            z1_r = b2 * xv_r - a2 * yv_r
+            lp_r[i] = np.float32(yv_r)
+
+        for b in range(n_full_blk):
+            b_idx = blk_offset + b
+            e0_l = shifted_env_blocks[band_idx, 0, b_idx]
+            e0_r = shifted_env_blocks[band_idx, 1, b_idx]
+            if b_idx < n_total_blocks - 1:
+                de_l = (shifted_env_blocks[band_idx, 0, b_idx + 1] - e0_l) * inv_hop
+                de_r = (shifted_env_blocks[band_idx, 1, b_idx + 1] - e0_r) * inv_hop
+            else:
+                de_l = 0.0
+                de_r = 0.0
+            base = b * hop
+            vbase = valid_start + base
+            ev_l = e0_l
+            ev_r = e0_r
+            for j in range(hop):
+                wet_l[base + j] += np.float32(
+                    (float(rem_l[vbase + j]) - float(lp_l[vbase + j])) * ev_l
+                )
+                wet_r[base + j] += np.float32(
+                    (float(rem_r[vbase + j]) - float(lp_r[vbase + j])) * ev_r
+                )
+                ev_l += de_l
+                ev_r += de_r
+        if rem_samps > 0:
+            e_last_l = shifted_env_blocks[band_idx, 0, n_total_blocks - 1]
+            e_last_r = shifted_env_blocks[band_idx, 1, n_total_blocks - 1]
+            base = n_full_blk * hop
+            vbase = valid_start + base
+            for j in range(rem_samps):
+                wet_l[base + j] += np.float32(
+                    (float(rem_l[vbase + j]) - float(lp_l[vbase + j])) * e_last_l
+                )
+                wet_r[base + j] += np.float32(
+                    (float(rem_r[vbase + j]) - float(lp_r[vbase + j])) * e_last_r
+                )
+
+        tmp_l = rem_l
+        rem_l = lp_l
+        lp_l = tmp_l
+        tmp_r = rem_r
+        rem_r = lp_r
+        lp_r = tmp_r
+        band_idx -= 1
+
+    # 3. Lowest band (band_idx == 0)
+    for b in range(n_full_blk):
+        b_idx = blk_offset + b
+        e0_l = shifted_env_blocks[0, 0, b_idx]
+        e0_r = shifted_env_blocks[0, 1, b_idx]
+        if b_idx < n_total_blocks - 1:
+            de_l = (shifted_env_blocks[0, 0, b_idx + 1] - e0_l) * inv_hop
+            de_r = (shifted_env_blocks[0, 1, b_idx + 1] - e0_r) * inv_hop
+        else:
+            de_l = 0.0
+            de_r = 0.0
+        base = b * hop
+        vbase = valid_start + base
+        ev_l = e0_l
+        ev_r = e0_r
+        for j in range(hop):
+            wet_l[base + j] += np.float32(float(rem_l[vbase + j]) * ev_l)
+            wet_r[base + j] += np.float32(float(rem_r[vbase + j]) * ev_r)
+            ev_l += de_l
+            ev_r += de_r
+    if rem_samps > 0:
+        e_last_l = shifted_env_blocks[0, 0, n_total_blocks - 1]
+        e_last_r = shifted_env_blocks[0, 1, n_total_blocks - 1]
+        base = n_full_blk * hop
+        vbase = valid_start + base
+        for j in range(rem_samps):
+            wet_l[base + j] += np.float32(float(rem_l[vbase + j]) * e_last_l)
+            wet_r[base + j] += np.float32(float(rem_r[vbase + j]) * e_last_r)
+
+    for i in range(valid_len):
+        wl = wet_l[i]
+        wr = wet_r[i]
+        wet_out[0, c0 + i] = (
+            wl if (wl >= flush_thresh or wl <= -flush_thresh) else np.float32(0.0)
+        )
+        wet_out[1, c0 + i] = (
+            wr if (wr >= flush_thresh or wr <= -flush_thresh) else np.float32(0.0)
+        )
+
+
+def _iter_lr4_vocoder_bands_rev(
+    x: np.ndarray,
+    sos_bp: np.ndarray,
+    sos_lps: list[np.ndarray],
+) -> Iterator[tuple[int, np.ndarray]]:
+    """Stream telescoping zero-phase LR4 bands from highest to lowest without retaining all bands."""
+    from scipy import signal
+
+    n_bands = len(sos_lps) + 1
+    use_filtfilt = x.shape[1] > 27
+    dither = np.float32(ANTI_DENORMAL_OFFSET)
+    flush_thresh = np.float32(SILENCE_FLUSH_THRESHOLD)
+
+    def _apply_sos(sig: np.ndarray, sos: np.ndarray) -> np.ndarray:
+        if use_filtfilt:
+            return signal.sosfiltfilt(sos, sig, axis=1)
+        return signal.sosfilt(sos, sig, axis=1)
+
+    # Add anti-denormal DC bias before outer bandpass to prevent float32 subnormal stalls on silent tails.
+    work = np.array(x, dtype=np.float32, copy=True)
+    work += dither
+    rem = _apply_sos(work, sos_bp)
+    # Re-apply tiny DC bias after the HPF stage so all interior LP passes stay subnormal-free;
+    # subtracting rem - lp cancels this bias in every upper band, and the lowest band is flushed below.
+    rem += dither
+
+    band_idx = n_bands - 1
+    for sos_lp in sos_lps:
+        lp = _apply_sos(rem, sos_lp)
+        band = rem - lp
+        np.copyto(band, 0.0, where=np.abs(band) < flush_thresh)
+        yield band_idx, band
+        rem = lp
+        band_idx -= 1
+
+    np.copyto(rem, 0.0, where=np.abs(rem) < flush_thresh)
+    yield 0, rem
 
 
 def _lr4_vocoder_bands(x: np.ndarray, edges: np.ndarray) -> list[np.ndarray]:
@@ -151,36 +1085,11 @@ def _lr4_vocoder_bands(x: np.ndarray, edges: np.ndarray) -> list[np.ndarray]:
     each interior split is ``band = rem - LP4(rem, fc); rem = LP4(rem, fc)`` so the returned bands
     sum identically to the bandlimited signal across ``[edges[0], edges[-1]]`` with flat passband.
     """
-    from scipy import signal
-
-    use_filtfilt = x.shape[1] > 27
-
-    def _apply_sos(sig: np.ndarray, sos: np.ndarray) -> np.ndarray:
-        if use_filtfilt:
-            return signal.sosfiltfilt(sos, sig, axis=1)
-        return signal.sosfilt(sos, sig, axis=1)
-
-    # Outer passband limits (flat inside [f_lo, f_hi], sharp roll-off outside).
-    sos_hi = signal.butter(
-        4, float(edges[-1]), btype="lowpass", fs=SAMPLE_RATE, output="sos"
-    )
-    sos_lo = signal.butter(
-        4, float(edges[0]), btype="highpass", fs=SAMPLE_RATE, output="sos"
-    )
-    rem = _apply_sos(_apply_sos(x, sos_hi), sos_lo)
-
-    # Interior crossovers via telescoping zero-phase LR4 (exact unity sum).
-    bands_rev: list[np.ndarray] = []
-    for fc in reversed(edges[1:-1]):
-        sos_lp = signal.butter(
-            2, float(fc), btype="lowpass", fs=SAMPLE_RATE, output="sos"
-        )
-        lp = _apply_sos(rem, sos_lp)
-        bands_rev.append(rem - lp)
-        rem = lp
-    bands_rev.append(rem)
-    bands_rev.reverse()
-    return bands_rev
+    sos_bp, sos_lps = _design_vocoder_filters(edges)
+    bands: list[np.ndarray | None] = [None] * (len(edges) - 1)
+    for idx, band in _iter_lr4_vocoder_bands_rev(x, sos_bp, sos_lps):
+        bands[idx] = band
+    return [b for b in bands if b is not None]
 
 
 def vocoder(
@@ -226,18 +1135,19 @@ def vocoder(
         return AudioBuffer(buf.data.copy())
 
     n = buf.num_samples
-    mod = buf.data.astype(np.float64)
+    mod = buf.data.astype(np.float32, copy=False)
 
     # Resolve carrier
     if isinstance(carrier, AudioBuffer):
         if carrier.num_samples == 0:
-            car = np.zeros((2, n), dtype=np.float64)
+            car = np.zeros((2, n), dtype=np.float32)
         elif carrier.num_samples < n:
             car = np.pad(
-                carrier.data.astype(np.float64), ((0, 0), (0, n - carrier.num_samples))
+                carrier.data.astype(np.float32, copy=False),
+                ((0, 0), (0, n - carrier.num_samples)),
             )
         else:
-            car = carrier.data[:, :n].astype(np.float64)
+            car = carrier.data[:, :n].astype(np.float32, copy=False)
     elif isinstance(carrier, str):
         car_mode = carrier.strip().lower()
         if car_mode not in ("saw", "noise", "saw_noise"):
@@ -250,40 +1160,160 @@ def vocoder(
             f"vocoder carrier must be an AudioBuffer or str, got {type(carrier).__name__}"
         )
 
-    mod_rms = float(np.sqrt(np.mean(mod**2)))
-    car_rms = float(np.sqrt(np.mean(car**2)))
+    mod_rms = float(np.sqrt(np.mean(mod * mod, dtype=np.float64)))
+    car_rms = float(np.sqrt(np.mean(car * car, dtype=np.float64)))
     if mod_rms <= 1e-12 or car_rms <= 1e-12:
-        wet = np.zeros((2, n), dtype=np.float64)
-        return _soft_ceiling(mod * (1.0 - m) + wet * m)
+        wet = np.zeros((2, n), dtype=np.float32)
+        return _soft_ceiling(mod * np.float32(1.0 - m) + wet * np.float32(m))
 
     edges = np.geomspace(f_lo, f_hi, n_bands + 1)
+    edges_key = tuple(round(float(e), 6) for e in edges)
+    n_blocks = (n + _ENV_HOP - 1) // _ENV_HOP
 
-    mod_bands = _lr4_vocoder_bands(mod, edges)
-    car_bands = _lr4_vocoder_bands(car, edges)
-    mod_envs = [
-        _attack_release_envelope(np.abs(m_band), attack_ms, release_ms)
-        for m_band in mod_bands
-    ]
+    mod_kernel = _get_jit_kernel(_vocoder_mod_chunk_kernel)
+    car_kernel = _get_jit_kernel(_vocoder_car_chunk_kernel)
+    use_jit_streaming = (
+        n > 27
+        and mod_kernel is not _vocoder_mod_chunk_kernel
+        and car_kernel is not _vocoder_car_chunk_kernel
+    )
 
-    wet = np.zeros((2, n), dtype=np.float64)
-    shift = float(formant_shift_bands)
-    for k in range(n_bands):
-        src_idx = k - shift
-        idx0 = int(np.floor(src_idx))
-        frac = src_idx - idx0
-        env_k = np.zeros((2, n), dtype=np.float64)
-        if 0 <= idx0 < n_bands:
-            env_k += (1.0 - frac) * mod_envs[idx0]
-        if 0 <= idx0 + 1 < n_bands:
-            env_k += frac * mod_envs[idx0 + 1]
-        wet += car_bands[k] * env_k
+    if use_jit_streaming:
+        sos_bp_f64, zi_bp_f64, sos_lps_f64, zi_lps_f64 = (
+            _design_vocoder_filters_f64_cached(edges_key)
+        )
+        mod_c = np.ascontiguousarray(mod, dtype=np.float32)
+        car_c = np.ascontiguousarray(car, dtype=np.float32)
+        rect_blocks = np.zeros((n_bands, 2, n_blocks), dtype=np.float64)
+
+        bp_pad = min(3 * (2 * sos_bp_f64.shape[0] + 1), n - 1)
+        chunk_sz = _VOCODER_CHUNK_SIZE
+        ov = _VOCODER_CHUNK_OVERLAP
+
+        # Pass 1: overlapping-chunk LR4 modulator split + block-rate rectified means
+        for c0 in range(0, n, chunk_sz):
+            c1 = min(n, c0 + chunk_sz)
+            in0 = max(0, c0 - ov)
+            in1 = min(n, c1 + ov)
+            valid_start = c0 - in0
+            valid_len = c1 - c0
+            pad_l = min(bp_pad, (in1 - in0) - 1) if in0 == 0 else 0
+            pad_r = min(bp_pad, (in1 - in0) - 1) if in1 == n else 0
+            mod_kernel(
+                mod_c,
+                in0,
+                in1 - in0,
+                valid_start,
+                valid_len,
+                pad_l,
+                pad_r,
+                sos_bp_f64,
+                zi_bp_f64,
+                sos_lps_f64,
+                zi_lps_f64,
+                float(ANTI_DENORMAL_OFFSET),
+                float(SILENCE_FLUSH_THRESHOLD),
+                c0 // _ENV_HOP,
+                _ENV_HOP,
+                rect_blocks,
+            )
+
+        # Asymmetric attack/release envelope per band at block rate
+        fs_blk = SAMPLE_RATE / float(_ENV_HOP)
+        a_att = float(np.exp(-1.0 / max(1e-3, (max(0.2, attack_ms) * 1e-3) * fs_blk)))
+        a_rel = float(np.exp(-1.0 / max(1e-3, (max(1.0, release_ms) * 1e-3) * fs_blk)))
+        from vibewhl.core.dsp import _asymmetric_ar_envelope_blocks
+
+        mod_env_blocks = np.empty((n_bands, 2, n_blocks), dtype=np.float64)
+        for b_idx in range(n_bands):
+            mod_env_blocks[b_idx] = _asymmetric_ar_envelope_blocks(
+                rect_blocks[b_idx], a_att, a_rel
+            )
+
+        shift = float(formant_shift_bands)
+        if shift == 0.0:
+            shifted_env_blocks = mod_env_blocks
+        else:
+            shifted_env_blocks = np.zeros_like(mod_env_blocks)
+            for k in range(n_bands):
+                src_idx = k - shift
+                idx0 = int(np.floor(src_idx))
+                frac = src_idx - idx0
+                if 0 <= idx0 < n_bands:
+                    shifted_env_blocks[k] += (1.0 - frac) * mod_env_blocks[idx0]
+                if 0 <= idx0 + 1 < n_bands:
+                    shifted_env_blocks[k] += frac * mod_env_blocks[idx0 + 1]
+
+        # Pass 2: overlapping-chunk LR4 carrier split + fused upsample & wet accumulation
+        wet = np.zeros((2, n), dtype=np.float32)
+        for c0 in range(0, n, chunk_sz):
+            c1 = min(n, c0 + chunk_sz)
+            in0 = max(0, c0 - ov)
+            in1 = min(n, c1 + ov)
+            valid_start = c0 - in0
+            valid_len = c1 - c0
+            pad_l = min(bp_pad, (in1 - in0) - 1) if in0 == 0 else 0
+            pad_r = min(bp_pad, (in1 - in0) - 1) if in1 == n else 0
+            car_kernel(
+                car_c,
+                in0,
+                in1 - in0,
+                valid_start,
+                valid_len,
+                pad_l,
+                pad_r,
+                sos_bp_f64,
+                zi_bp_f64,
+                sos_lps_f64,
+                zi_lps_f64,
+                float(ANTI_DENORMAL_OFFSET),
+                float(SILENCE_FLUSH_THRESHOLD),
+                c0 // _ENV_HOP,
+                _ENV_HOP,
+                shifted_env_blocks,
+                wet,
+                c0,
+            )
+    else:
+        sos_bp, sos_lps = _design_vocoder_filters(edges)
+
+        # Pass 1: stream modulator bands and store only decimated block-rate envelopes (16x smaller).
+        mod_env_blocks = np.empty((n_bands, 2, n_blocks), dtype=np.float64)
+        for band_idx, m_band in _iter_lr4_vocoder_bands_rev(mod, sos_bp, sos_lps):
+            mod_env_blocks[band_idx] = _attack_release_envelope_blocks(
+                np.abs(m_band), attack_ms, release_ms
+            )
+
+        # Apply fractional formant shift at block rate instead of sample rate.
+        shift = float(formant_shift_bands)
+        if shift == 0.0:
+            shifted_env_blocks = mod_env_blocks
+        else:
+            shifted_env_blocks = np.zeros_like(mod_env_blocks)
+            for k in range(n_bands):
+                src_idx = k - shift
+                idx0 = int(np.floor(src_idx))
+                frac = src_idx - idx0
+                if 0 <= idx0 < n_bands:
+                    shifted_env_blocks[k] += (1.0 - frac) * mod_env_blocks[idx0]
+                if 0 <= idx0 + 1 < n_bands:
+                    shifted_env_blocks[k] += frac * mod_env_blocks[idx0 + 1]
+
+        # Pass 2: stream carrier bands, upsample each band's shifted envelope, and accumulate wet output.
+        wet = np.zeros((2, n), dtype=np.float32)
+        for band_idx, c_band in _iter_lr4_vocoder_bands_rev(car, sos_bp, sos_lps):
+            env_blk = shifted_env_blocks[band_idx]
+            if not np.any(env_blk):
+                continue
+            env_k = _upsample_block_envelope(env_blk, n, dtype=np.float32)
+            wet += c_band * env_k
 
     # Level-match wet output RMS to modulator RMS so vocoded track sits cleanly in the mix.
-    wet_rms = float(np.sqrt(np.mean(wet**2)))
+    wet_rms = float(np.sqrt(np.mean(wet * wet, dtype=np.float64)))
     if wet_rms > 1e-12:
-        wet = wet * (mod_rms / wet_rms)
+        wet *= np.float32(mod_rms / wet_rms)
 
-    return _soft_ceiling(mod * (1.0 - m) + wet * m)
+    return _soft_ceiling(mod * np.float32(1.0 - m) + wet * np.float32(m))
 
 
 def _nearest_scale_midi(midi_val: float, allowed_pcs: set[int]) -> float:
@@ -457,6 +1487,374 @@ def _synthesize_shifted_peaks_frame(
     return out_zp, next_out_zp_phase
 
 
+def _track_f0_downsampled(
+    mono: np.ndarray,
+    *,
+    fmin: float,
+    fmax: float,
+    n_fft: int,
+    hop_length: int,
+    n_frames: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Track F0 with ``librosa.pyin`` on an adaptively downsampled 12-16 kHz signal."""
+    # Lazy imports after vibewhl.__init__ has already imported dawdreamer (ADR 0005).
+    import librosa
+    import soxr
+
+    eff_fmin = float(max(30.0, fmin))
+    eff_fmax = float(min(SAMPLE_RATE * 0.4, fmax))
+
+    # Adaptive 16 kHz analysis rate, scaling up when fmax is high.
+    if eff_fmax <= 2000.0:
+        analysis_sr = 16000
+    else:
+        analysis_sr = min(SAMPLE_RATE, max(16000, math.ceil(eff_fmax * 4.0)))
+
+    mono_f32 = np.ascontiguousarray(mono, dtype=np.float32)
+    if analysis_sr < SAMPLE_RATE:
+        mono_ds = np.ascontiguousarray(
+            soxr.resample(mono_f32, SAMPLE_RATE, analysis_sr, quality="HQ"),
+            dtype=np.float32,
+        )
+    else:
+        mono_ds = mono_f32
+
+    scale_ratio = float(analysis_sr) / float(SAMPLE_RATE)
+    ds_hop = max(64, round(hop_length * scale_ratio))
+    min_frame_for_fmin = math.ceil(3.0 * float(analysis_sr) / eff_fmin)
+    raw_frame = max(round(n_fft * scale_ratio), min_frame_for_fmin)
+    ds_frame = 1024
+    while ds_frame < raw_frame and ds_frame < n_fft:
+        ds_frame <<= 1
+    ds_frame = min(ds_frame, max(512, mono_ds.size))
+
+    f0_ds, voiced_flag_ds, _ = librosa.pyin(
+        mono_ds,
+        fmin=eff_fmin,
+        fmax=min(eff_fmax, analysis_sr * 0.45),
+        sr=analysis_sr,
+        frame_length=ds_frame,
+        hop_length=ds_hop,
+        resolution=0.1,
+    )
+
+    voiced_raw = (
+        np.asarray(voiced_flag_ds, dtype=bool) & np.isfinite(f0_ds) & (f0_ds > 0.0)
+    )
+    if f0_ds.size == 0 or not np.any(voiced_raw):
+        return np.zeros(n_frames, dtype=np.float64), np.zeros(n_frames, dtype=bool)
+
+    # Interpolate back to the 48 kHz STFT frame grid without pulling edge F0s toward zero.
+    voiced_indices = np.flatnonzero(voiced_raw)
+    f0_filled = np.interp(
+        np.arange(f0_ds.size, dtype=np.float64),
+        voiced_indices.astype(np.float64),
+        f0_ds[voiced_indices].astype(np.float64),
+    )
+
+    if f0_ds.size != n_frames:
+        idx_src = np.linspace(0.0, max(0, f0_ds.size - 1), n_frames)
+        f0_aligned = np.interp(
+            idx_src, np.arange(f0_ds.size, dtype=np.float64), f0_filled
+        )
+        voiced = (
+            np.interp(
+                idx_src,
+                np.arange(voiced_raw.size, dtype=np.float64),
+                voiced_raw.astype(np.float64),
+            )
+            >= 0.5
+        )
+    else:
+        f0_aligned = f0_filled
+        voiced = voiced_raw
+
+    f0_aligned = np.where(voiced, f0_aligned, 0.0)
+    return f0_aligned, voiced
+
+
+def _synthesize_shifted_peaks_frames_kernel(
+    stft_re: np.ndarray,
+    stft_im: np.ndarray,
+    mags: np.ndarray,
+    in_zp_phase_all: np.ndarray,
+    inst_omega_all: np.ndarray,
+    env_smooth: np.ndarray,
+    zp_sign: np.ndarray,
+    ratios: np.ndarray,
+    active: np.ndarray,
+    n_fft: int,
+    hop_length: int,
+    lobe_radius: int,
+    suppress_sidelobes: bool,
+    formant_ratio: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """JIT-compiled frame loop for peak detection, IPL, cepstral envelope, and Hann-lobe scatter."""
+    n_bins = stft_re.shape[0]
+    n_frames = stft_re.shape[1]
+    out_re_all = np.zeros((n_bins, n_frames), dtype=np.float64)
+    out_im_all = np.zeros((n_bins, n_frames), dtype=np.float64)
+    if n_frames == 0:
+        return out_re_all, out_im_all
+
+    prev_phase = np.empty(n_bins, dtype=np.float64)
+    next_phase = np.empty(n_bins, dtype=np.float64)
+    for k in range(n_bins):
+        prev_phase[k] = in_zp_phase_all[k, 0]
+    prev_was_shifted = False
+
+    peaks_buf = np.empty(n_bins, dtype=np.int64)
+    frame_re = np.empty(n_bins, dtype=np.float64)
+    frame_im = np.empty(n_bins, dtype=np.float64)
+
+    pi = math.pi
+    two_pi = 2.0 * pi
+    bin_scale = float(n_fft) / two_pi
+    omega_scale = two_pi / float(n_fft)
+    hop_f = float(hop_length)
+    max_bin_f = float(n_bins - 1)
+
+    for t in range(n_frames):
+        r = ratios[t]
+        if (not active[t]) or abs(r - 1.0) < 1e-4:
+            for k in range(n_bins):
+                out_re_all[k, t] = stft_re[k, t]
+                out_im_all[k, t] = stft_im[k, t]
+                prev_phase[k] = in_zp_phase_all[k, t]
+            prev_was_shifted = False
+            continue
+
+        max_mag = 0.0
+        for k in range(n_bins):
+            mv = mags[k, t]
+            max_mag = max(max_mag, mv)
+        if max_mag <= 1e-12:
+            for k in range(n_bins):
+                prev_phase[k] = 0.0
+            prev_was_shifted = False
+            continue
+
+        peak_thresh = max_mag * 1e-4
+        n_peaks = 0
+        for k in range(2, n_bins - 2):
+            c = mags[k, t]
+            if (
+                c > peak_thresh
+                and c >= mags[k - 1, t]
+                and c > mags[k + 1, t]
+                and c >= mags[k - 2, t]
+                and c > mags[k + 2, t]
+            ):
+                if suppress_sidelobes:
+                    lo = k - 3 if k >= 3 else 0
+                    hi = k + 3 if k + 3 < n_bins else n_bins - 1
+                    local_max = c
+                    for j in range(lo, hi + 1):
+                        mj = mags[j, t]
+                        local_max = max(local_max, mj)
+                    if c < 0.05 * local_max:
+                        continue
+                peaks_buf[n_peaks] = k
+                n_peaks += 1
+
+        if n_peaks == 0:
+            for k in range(n_bins):
+                out_re_all[k, t] = stft_re[k, t]
+                out_im_all[k, t] = stft_im[k, t]
+                prev_phase[k] = in_zp_phase_all[k, t]
+            prev_was_shifted = False
+            continue
+
+        for k in range(n_bins):
+            frame_re[k] = 0.0
+            frame_im[k] = 0.0
+            next_phase[k] = prev_phase[k]
+
+        for idx in range(n_peaks):
+            p = peaks_buf[idx]
+            p_f = float(p)
+            k_src_f = inst_omega_all[p, t] * bin_scale
+            if k_src_f < p_f - 0.55:
+                k_src_f = p_f - 0.55
+            elif k_src_f > p_f + 0.55:
+                k_src_f = p_f + 0.55
+
+            k_dst_f = k_src_f * r
+            p_dst = int(np.rint(k_dst_f))
+            if p_dst < 1 or p_dst >= n_bins - 1:
+                continue
+
+            dst_w_p = k_dst_f * omega_scale
+            if (not prev_was_shifted) or t == 0:
+                phi_raw = in_zp_phase_all[p, t]
+            else:
+                phi_raw = prev_phase[p_dst] + dst_w_p * hop_f
+
+            c_phi = math.cos(phi_raw)
+            s_phi = math.sin(phi_raw)
+            phi_dst = math.atan2(s_phi, c_phi)
+
+            u0 = p_f - k_src_f
+            au0 = -u0 if u0 < 0.0 else u0
+            if abs(au0 - 1.0) < 1e-6:
+                w_p = 0.5
+            elif au0 < 1e-12:
+                w_p = 1.0
+            else:
+                w_p = math.sin(pi * u0) / (pi * u0 * (1.0 - u0 * u0))
+            w_p = max(w_p, 0.25)
+            amp_p = mags[p, t] / w_p
+
+            # Linear interpolation of cepstral log-envelope at k_src_f and env_lookup
+            ks_c = k_src_f
+            if ks_c < 0.0:
+                ks_c = 0.0
+            elif ks_c > max_bin_f:
+                ks_c = max_bin_f
+            i0 = int(ks_c)
+            i1 = i0 + 1 if i0 + 1 < n_bins else n_bins - 1
+            fr = ks_c - float(i0)
+            env_src = env_smooth[i0, t] + fr * (env_smooth[i1, t] - env_smooth[i0, t])
+
+            env_lookup = k_dst_f / formant_ratio if formant_ratio != 1.0 else k_dst_f
+            if env_lookup < 0.0:
+                env_lookup = 0.0
+            elif env_lookup > max_bin_f:
+                env_lookup = max_bin_f
+            j0 = int(env_lookup)
+            j1 = j0 + 1 if j0 + 1 < n_bins else n_bins - 1
+            fr2 = env_lookup - float(j0)
+            env_dst = env_smooth[j0, t] + fr2 * (env_smooth[j1, t] - env_smooth[j0, t])
+
+            de = env_dst - env_src
+            if de < -3.5:
+                de = -3.5
+            elif de > 3.5:
+                de = 3.5
+            scale = amp_p * math.exp(de)
+            sc_re = scale * c_phi
+            sc_im = scale * s_phi
+
+            for dk in range(-lobe_radius, lobe_radius + 1):
+                dst_k = p_dst + dk
+                if 1 <= dst_k <= n_bins - 2:
+                    u = float(dst_k) - k_dst_f
+                    au = -u if u < 0.0 else u
+                    if abs(au - 1.0) < 1e-6:
+                        lv = 0.5
+                    elif au < 1e-12:
+                        lv = 1.0
+                    else:
+                        lv = math.sin(pi * u) / (pi * u * (1.0 - u * u))
+                    frame_re[dst_k] += lv * sc_re
+                    frame_im[dst_k] += lv * sc_im
+
+            for off in range(-2, 3):
+                pb = p_dst + off
+                if 1 <= pb < n_bins - 1:
+                    next_phase[pb] = phi_dst
+
+        for k in range(n_bins):
+            zs = zp_sign[k]
+            out_re_all[k, t] = frame_re[k] * zs
+            out_im_all[k, t] = frame_im[k] * zs
+            prev_phase[k] = next_phase[k]
+        prev_was_shifted = True
+
+    return out_re_all, out_im_all
+
+
+def _synthesize_shifted_peaks_frames(
+    stft_mat: np.ndarray,
+    mags: np.ndarray,
+    in_zp_phase_all: np.ndarray,
+    inst_omega_all: np.ndarray,
+    env_smooth: np.ndarray,
+    zp_sign: np.ndarray,
+    bin_indices: np.ndarray,
+    ratios: np.ndarray,
+    active: np.ndarray,
+    *,
+    n_fft: int,
+    hop_length: int,
+    lobe_radius: int,
+    suppress_sidelobes: bool,
+    formant_ratio: float,
+) -> np.ndarray:
+    """Run peak-shifted STFT synthesis via JIT kernel with vectorized NumPy fallback."""
+    kernel = _get_jit_kernel(_synthesize_shifted_peaks_frames_kernel)
+    if kernel is not _synthesize_shifted_peaks_frames_kernel:
+        out_re, out_im = kernel(
+            np.ascontiguousarray(stft_mat.real, dtype=np.float64),
+            np.ascontiguousarray(stft_mat.imag, dtype=np.float64),
+            np.ascontiguousarray(mags, dtype=np.float64),
+            np.ascontiguousarray(in_zp_phase_all, dtype=np.float64),
+            np.ascontiguousarray(inst_omega_all, dtype=np.float64),
+            np.ascontiguousarray(env_smooth, dtype=np.float64),
+            np.ascontiguousarray(zp_sign, dtype=np.float64),
+            np.ascontiguousarray(ratios, dtype=np.float64),
+            np.ascontiguousarray(active, dtype=np.bool_),
+            int(n_fft),
+            int(hop_length),
+            int(lobe_radius),
+            bool(suppress_sidelobes),
+            float(formant_ratio),
+        )
+        return out_re + 1j * out_im
+
+    n_bins, n_frames = stft_mat.shape
+    out_stft = np.zeros_like(stft_mat)
+    prev_out_zp_phase = in_zp_phase_all[:, 0].copy()
+    prev_was_shifted = False
+
+    for t in range(n_frames):
+        frame = stft_mat[:, t]
+        in_mag = mags[:, t]
+        in_zp_phase = in_zp_phase_all[:, t]
+
+        r = float(ratios[t])
+        if (not bool(active[t])) or abs(r - 1.0) < 1e-4:
+            out_stft[:, t] = frame
+            prev_out_zp_phase = in_zp_phase.copy()
+            prev_was_shifted = False
+            continue
+
+        max_mag = float(np.max(in_mag))
+        if max_mag <= 1e-12:
+            out_stft[:, t] = 0.0
+            prev_out_zp_phase = np.zeros(n_bins, dtype=np.float64)
+            prev_was_shifted = False
+            continue
+
+        out_zp, next_out_zp_phase = _synthesize_shifted_peaks_frame(
+            in_mag=in_mag,
+            in_zp_phase=in_zp_phase,
+            inst_omega=inst_omega_all[:, t],
+            env_log=env_smooth[:, t],
+            prev_out_zp_phase=prev_out_zp_phase,
+            r=r,
+            t=t,
+            prev_was_shifted=prev_was_shifted,
+            n_fft=n_fft,
+            hop_length=hop_length,
+            bin_indices=bin_indices,
+            lobe_radius=lobe_radius,
+            suppress_sidelobes=suppress_sidelobes,
+            formant_ratio=formant_ratio,
+        )
+        if out_zp is None:
+            out_stft[:, t] = frame
+            prev_out_zp_phase = in_zp_phase.copy()
+            prev_was_shifted = False
+            continue
+
+        out_stft[:, t] = out_zp * zp_sign
+        prev_out_zp_phase = next_out_zp_phase
+        prev_was_shifted = True
+
+    return out_stft
+
+
 def _phase_vocoder_frame_shift(
     ch_data: np.ndarray,
     shift_ratios: np.ndarray,
@@ -534,7 +1932,6 @@ def _phase_vocoder_frame_shift(
     else:
         env_smooth = env_logs
 
-    out_stft = np.zeros_like(stft_mat)
     in_phases = np.angle(stft_mat)
     inst_omega_all = np.empty_like(mags)
     inst_omega_all[:, 0] = omega_nom
@@ -544,53 +1941,22 @@ def _phase_vocoder_frame_shift(
         inst_omega_all[:, 1:] = omega_nom[:, np.newaxis] + dphi / float(hop_length)
     in_zp_phase_all = np.angle(stft_mat * zp_sign[:, np.newaxis])
 
-    prev_out_zp_phase = in_zp_phase_all[:, 0].copy()
-    prev_was_shifted = False
-
-    for t in range(n_frames):
-        frame = stft_mat[:, t]
-        in_mag = mags[:, t]
-        in_zp_phase = in_zp_phase_all[:, t]
-
-        r = float(ext_ratios[t])
-        if (not bool(active[t])) or abs(r - 1.0) < 1e-4:
-            out_stft[:, t] = frame
-            prev_out_zp_phase = in_zp_phase.copy()
-            prev_was_shifted = False
-            continue
-
-        max_mag = float(np.max(in_mag))
-        if max_mag <= 1e-12:
-            out_stft[:, t] = 0.0
-            prev_out_zp_phase = np.zeros(n_bins, dtype=np.float64)
-            prev_was_shifted = False
-            continue
-
-        out_zp, next_out_zp_phase = _synthesize_shifted_peaks_frame(
-            in_mag=in_mag,
-            in_zp_phase=in_zp_phase,
-            inst_omega=inst_omega_all[:, t],
-            env_log=env_smooth[:, t],
-            prev_out_zp_phase=prev_out_zp_phase,
-            r=r,
-            t=t,
-            prev_was_shifted=prev_was_shifted,
-            n_fft=n_fft,
-            hop_length=hop_length,
-            bin_indices=bin_indices,
-            lobe_radius=8,
-            suppress_sidelobes=True,
-            formant_ratio=1.0,
-        )
-        if out_zp is None:
-            out_stft[:, t] = frame
-            prev_out_zp_phase = in_zp_phase.copy()
-            prev_was_shifted = False
-            continue
-
-        out_stft[:, t] = out_zp * zp_sign
-        prev_out_zp_phase = next_out_zp_phase
-        prev_was_shifted = True
+    out_stft = _synthesize_shifted_peaks_frames(
+        stft_mat,
+        mags,
+        in_zp_phase_all,
+        inst_omega_all,
+        env_smooth,
+        zp_sign,
+        bin_indices,
+        ext_ratios,
+        active,
+        n_fft=n_fft,
+        hop_length=hop_length,
+        lobe_radius=8,
+        suppress_sidelobes=True,
+        formant_ratio=1.0,
+    )
 
     _, recon = signal.istft(
         out_stft,
@@ -670,20 +2036,17 @@ def pitch_correct(
     if float(np.sqrt(np.mean(mono**2))) <= 1e-6:
         return AudioBuffer(buf.data.copy())
 
-    # Lazy import after vibewhl.__init__ has already imported dawdreamer (AGENTS.md Rule 3).
-    import librosa
-
-    f0, voiced_flag, _ = librosa.pyin(
-        mono.astype(np.float32),
-        fmin=float(max(30.0, fmin)),
-        fmax=float(min(SAMPLE_RATE * 0.4, fmax)),
-        sr=SAMPLE_RATE,
-        frame_length=n_fft,
+    expected_frames = n // hop_length + 1
+    f0, voiced = _track_f0_downsampled(
+        mono,
+        fmin=fmin,
+        fmax=fmax,
+        n_fft=n_fft,
         hop_length=hop_length,
+        n_frames=expected_frames,
     )
 
     n_frames = f0.size
-    voiced = np.asarray(voiced_flag, dtype=bool) & np.isfinite(f0) & (f0 > 0.0)
     if not np.any(voiced):
         return AudioBuffer(buf.data.copy())
 
@@ -884,54 +2247,25 @@ def _synthesize_harmonizer_voice(
     """Synthesize one pitch-shifted + formant-shifted voice from a shared STFT/cepstral analysis."""
     from scipy import signal
 
-    _n_bins, n_frames = stft_mat.shape
     formant_ratio = 2.0 ** (float(np.clip(formant_shift_st, -12.0, 12.0)) / 12.0)
 
-    out_stft = np.zeros_like(stft_mat)
     in_zp_phase_all = np.angle(stft_mat * zp_sign[:, np.newaxis])
-    prev_out_zp_phase = in_zp_phase_all[:, 0].copy()
-    prev_was_shifted = False
-
-    for t in range(n_frames):
-        frame = stft_mat[:, t]
-        in_mag = mags[:, t]
-        in_zp_phase = in_zp_phase_all[:, t]
-        r = float(shift_ratios[t])
-        if (not bool(voiced[t])) or abs(r - 1.0) < 1e-4:
-            out_stft[:, t] = frame
-            prev_out_zp_phase = in_zp_phase.copy()
-            prev_was_shifted = False
-            continue
-        max_mag = float(np.max(in_mag))
-        if max_mag <= 1e-12:
-            prev_was_shifted = False
-            continue
-
-        out_zp, next_out_zp_phase = _synthesize_shifted_peaks_frame(
-            in_mag=in_mag,
-            in_zp_phase=in_zp_phase,
-            inst_omega=inst_omega_all[:, t],
-            env_log=env_smooth[:, t],
-            prev_out_zp_phase=prev_out_zp_phase,
-            r=r,
-            t=t,
-            prev_was_shifted=prev_was_shifted,
-            n_fft=n_fft,
-            hop_length=hop_length,
-            bin_indices=bin_indices,
-            lobe_radius=6,
-            suppress_sidelobes=False,
-            formant_ratio=formant_ratio,
-        )
-        if out_zp is None:
-            out_stft[:, t] = frame
-            prev_out_zp_phase = in_zp_phase.copy()
-            prev_was_shifted = False
-            continue
-
-        out_stft[:, t] = out_zp * zp_sign
-        prev_out_zp_phase = next_out_zp_phase
-        prev_was_shifted = True
+    out_stft = _synthesize_shifted_peaks_frames(
+        stft_mat,
+        mags,
+        in_zp_phase_all,
+        inst_omega_all,
+        env_smooth,
+        zp_sign,
+        bin_indices,
+        shift_ratios,
+        voiced,
+        n_fft=n_fft,
+        hop_length=hop_length,
+        lobe_radius=6,
+        suppress_sidelobes=False,
+        formant_ratio=formant_ratio,
+    )
 
     _, recon = signal.istft(
         out_stft,
@@ -1065,31 +2399,14 @@ def vocal_harmonizer(
         inst_omega_all[:, 1:] = omega_nom[:, np.newaxis] + dphi / float(hop_length)
 
     if mode_norm == "diatonic":
-        import librosa
-
-        f0, voiced_flag, _ = librosa.pyin(
-            mono.astype(np.float32),
-            fmin=float(max(30.0, fmin)),
-            fmax=float(min(SAMPLE_RATE * 0.4, fmax)),
-            sr=SAMPLE_RATE,
-            frame_length=n_fft,
+        f0_aligned, voiced = _track_f0_downsampled(
+            mono,
+            fmin=fmin,
+            fmax=fmax,
+            n_fft=n_fft,
             hop_length=hop_length,
+            n_frames=n_frames,
         )
-        voiced_raw = np.asarray(voiced_flag, dtype=bool) & np.isfinite(f0) & (f0 > 0.0)
-        if f0.size != n_frames:
-            idx_src = np.linspace(0.0, max(0, f0.size - 1), n_frames)
-            f0_aligned = np.interp(
-                idx_src, np.arange(f0.size), np.nan_to_num(f0, nan=0.0)
-            )
-            voiced = (
-                np.interp(
-                    idx_src, np.arange(voiced_raw.size), voiced_raw.astype(np.float64)
-                )
-                >= 0.5
-            )
-        else:
-            f0_aligned = np.nan_to_num(f0, nan=0.0)
-            voiced = voiced_raw
         midi_frames = np.where(
             voiced & (f0_aligned > 0.0),
             69.0 + 12.0 * np.log2(np.maximum(f0_aligned, 1e-6) / 440.0),

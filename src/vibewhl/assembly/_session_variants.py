@@ -548,6 +548,40 @@ def render_session_variants(
 
         var_out_root = variants_root / var.name
         var_stems_dir = var_out_root / "stems"
+        var_mix_override: str | None = None
+        if getattr(var, "filename_template", None):
+            from vibewhl.core._wildcards import (
+                WildcardContext,
+                format_bitdepth,
+                resolve_wildcard_template,
+            )
+
+            var_mix_override = resolve_wildcard_template(
+                str(var.filename_template),
+                WildcardContext(
+                    project=session.title or "mix",
+                    variant=var.name,
+                    tempo=session.bpm,
+                    format="wav",
+                    samplerate=var_mix_mastered.sample_rate,
+                    bitdepth=format_bitdepth(var_plan.effective_mix_subtype),
+                ),
+                root_dir=var_out_root,
+                default_ext=".wav",
+            )
+        var_mix_export_plan = (
+            [
+                (
+                    var_mix_override if idx == 0 else k,
+                    var_mix_override if idx == 0 else fn,
+                    cfg,
+                    meta,
+                )
+                for idx, (k, fn, cfg, meta) in enumerate(mix_export_plan)
+            ]
+            if (use_multi_export and var_mix_override is not None)
+            else mix_export_plan
+        )
         var_published = _stage_and_publish_render_outputs(
             out_root=var_out_root,
             stems_dir=var_stems_dir,
@@ -569,9 +603,13 @@ def render_session_variants(
             dither_seed=dither_seed,
             clip_guard=clip_guard,
             use_multi_export=use_multi_export,
-            mix_export_plan=mix_export_plan,
+            mix_export_plan=var_mix_export_plan,
             stem_export_plan=stem_export_plan,
             bus_export_plan=bus_export_plan,
+            mix_filename_override=var_mix_override,
+            wildcard_project=session.title or "mix",
+            wildcard_tempo=session.bpm,
+            wildcard_variant=var.name,
         )
         variant_bundles[var.name] = RenderBundle(
             mix=var_published.mix_mastered,

@@ -99,6 +99,8 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                     sorted(self._PARAM_FADER - {"fader_db"}),
                 ),
                 ("pan", float(track.pan), sorted(self._PARAM_PAN - {"pan"})),
+                ("pan_l", float(track.pan_l), sorted(self._PARAM_PAN_L - {"pan_l"})),
+                ("pan_r", float(track.pan_r), sorted(self._PARAM_PAN_R - {"pan_r"})),
                 ("width", float(track.width), sorted(self._PARAM_WIDTH - {"width"})),
             )
             for cat, base_val, aliases in channel_specs:
@@ -195,6 +197,8 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                     sorted(self._PARAM_FADER - {"fader_db"}),
                 ),
                 ("pan", float(bus.pan), sorted(self._PARAM_PAN - {"pan"})),
+                ("pan_l", float(bus.pan_l), sorted(self._PARAM_PAN_L - {"pan_l"})),
+                ("pan_r", float(bus.pan_r), sorted(self._PARAM_PAN_R - {"pan_r"})),
                 ("width", float(bus.width), sorted(self._PARAM_WIDTH - {"width"})),
             )
             for cat, base_val, aliases in channel_specs:
@@ -347,14 +351,27 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
         Existing keys and types are preserved; pass ``include_targets=True``
         to embed ``self.list_targets()``.
         """
+        from vibewhl.assembly._session_multiout import is_live_multiout_track
+
         tl = self.timeline
         tracks: dict[str, Any] = {}
         for name, t in self.tracks.items():
+            multiout_info: dict[str, Any] | None = None
+            if is_live_multiout_track(t) and t.instrument is not None:
+                inst_mo = t.instrument
+                multiout_info = {
+                    "targets": list(inst_mo.multiout_targets()),
+                    "sends": self._json_safe(inst_mo.multiout_sends()),
+                }
             tracks[name] = {
                 "trim_db": self._json_safe(t.trim_db),
                 "gain_db": self._json_safe(t.gain_db),
                 "fader_db": self._json_safe(t.fader_db),
                 "pan": self._json_safe(t.pan),
+                "pan_mode": t.pan_mode,
+                "pan_law": t.pan_law,
+                "pan_l": self._json_safe(t.pan_l),
+                "pan_r": self._json_safe(t.pan_r),
                 "width": self._json_safe(t.width),
                 "bus": t.bus,
                 "sends": self._json_safe(self._sends_for_inspect(t.sends)),
@@ -363,8 +380,10 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 "has_volume_automation": t.volume_automation is not None,
                 "has_pan_automation": t.pan_automation is not None,
                 "has_width_automation": t.width_automation is not None,
+                "has_mute_automation": t.mute_automation is not None,
                 "has_modulations": bool(t.modulations),
                 "offset_samples": t.offset_samples,
+                "delay_ms": self._json_safe(t.delay_ms),
                 "phase_invert": t.phase_invert,
                 "fx_stages": self._fx_stage_names(t.fx),
                 "fx_stage_details": self._fx_stage_details(t.fx),
@@ -374,9 +393,13 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 if t.instrument is not None
                 else None,
                 "instrument_details": self._instrument_details(t),
+                "multiout": multiout_info,
                 "has_audio": t.audio is not None,
                 "freeze_mode": t.freeze_mode,
                 "follow_chords": t.follow_chords,
+                "follow_key": t.follow_key,
+                "key_mode": t.key_mode,
+                "overlap_mode": t.overlap_mode,
                 "tuning": self._tuning_for_inspect(t.tuning)["name"]
                 if t.tuning is not None
                 else None,
@@ -429,12 +452,22 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
             }
 
         modulators_info = self._modulators_for_inspect(self.modulators)
+        take_lanes_info = {
+            t_name: {
+                "name": ln.name,
+                "mute": bool(ln.mute),
+                "takes": len(ln.takes),
+                "comp_regions": len(ln.comp_regions),
+            }
+            for t_name, ln in getattr(self.playlist, "take_lanes", {}).items()
+        }
 
         summary: dict[str, Any] = {
             "title": self.title,
             "bpm": self._json_safe(self.bpm),
             "bars": self._json_safe(self.bars),
             "beats_per_bar": self.beats_per_bar,
+            "pan_law": self.pan_law,
             "duration_seconds": self._json_safe(tl.bars_to_seconds(self.bars)),
             "tempo_points": [
                 [self._json_safe(p[0]), self._json_safe(p[1])]
@@ -480,8 +513,13 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                     "gain_db": self._json_safe(b.fader_db),
                     "fader_db": self._json_safe(b.fader_db),
                     "pan": self._json_safe(b.pan),
+                    "pan_mode": b.pan_mode,
+                    "pan_law": b.pan_law,
+                    "pan_l": self._json_safe(b.pan_l),
+                    "pan_r": self._json_safe(b.pan_r),
                     "width": self._json_safe(b.width),
                     "phase_invert": b.phase_invert,
+                    "delay_ms": self._json_safe(b.delay_ms),
                     "sends": self._json_safe(self._sends_for_inspect(b.sends)),
                     "output_bus": b.output_bus,
                     "mute": b.mute,
@@ -489,6 +527,7 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                     "has_volume_automation": b.volume_automation is not None,
                     "has_pan_automation": b.pan_automation is not None,
                     "has_width_automation": b.width_automation is not None,
+                    "has_mute_automation": b.mute_automation is not None,
                     "has_modulations": bool(b.modulations),
                     "fx_stages": self._fx_stage_names(b.fx),
                     "fx_stage_details": self._fx_stage_details(b.fx),
@@ -534,8 +573,20 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
             "master_fx_stage_details": self._fx_stage_details(self.master_fx),
             "post_master_fx_stages": self._fx_stage_names(self.post_master_fx),
             "post_master_fx_stage_details": self._fx_stage_details(self.post_master_fx),
+            "control_room": {
+                "enabled": bool(self.control_room.enabled),
+                "dim_db": self._json_safe(self.control_room.dim_db),
+                "mono": bool(self.control_room.mono),
+                "fx_stages": self._fx_stage_names(self.control_room.fx),
+            },
+            "reference": {
+                "loaded": self.reference_audio is not None,
+                "name": self.reference_name,
+            },
+            "take_lanes": take_lanes_info,
             "playlist": {
                 "clips": playlist_clips,
+                "take_lanes": take_lanes_info,
                 "sections": [
                     {
                         "name": s.name,
@@ -591,10 +642,15 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 f"{mc['numerator']}/{mc['denominator']}@bar{mc['bar']}"
                 for mc in meter_changes
             )
+        pan_law_s = (
+            f" | pan_law={info['pan_law']}"
+            if info.get("pan_law") and info["pan_law"] != "-3db_compensated"
+            else ""
+        )
         lines = [
             (
                 f"Session '{info['title']}' | {info['bpm']:.1f} BPM | {info['bars']} bars "
-                f"({meter_s}, {info['duration_seconds']:.2f}s)"
+                f"({meter_s}, {info['duration_seconds']:.2f}s){pan_law_s}"
             )
         ]
         tuning_info = info["tuning_system"]
@@ -618,70 +674,14 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
         if info["tracks"]:
             lines.append(f"Tracks ({len(info['tracks'])}):")
             for name, t in info["tracks"].items():
-                flags = []
-                if t["mute"]:
-                    flags.append("M")
-                if t["solo"]:
-                    flags.append("S")
-                if t.get("phase_invert"):
-                    flags.append("phase_inv")
-                if t.get("is_frozen"):
-                    flags.append(
-                        "F:pre" if t.get("freeze_mode") == "pre_fader" else "F"
-                    )
-                flag_s = f" [{','.join(flags)}]" if flags else ""
-                width_val = t.get("width", 1.0)
-                width_s = (
-                    f" width={float(width_val):.2f}"
-                    if width_val is not None and abs(float(width_val) - 1.0) > 1e-6
-                    else ""
-                )
-                inst_s = self._format_instrument_text(t)
-                sends_s = self._format_sends_text(t.get("sends"))
-                auto_s = self._format_automation_flags_text(t)
-                fx_labels = self._format_fx_stages_text(
-                    t["fx_stages"], t.get("fx_stage_details", [])
-                )
-                fx_s = f" fx={fx_labels}" if fx_labels else ""
-                tuning_s = f" tuning={t['tuning']}" if t.get("tuning") else ""
-                midi_fx_labels = self._format_fx_stages_text(
-                    t.get("midi_fx_stages", []), t.get("midi_fx_stage_details", [])
-                )
-                midi_fx_s = f" midi_fx={midi_fx_labels}" if midi_fx_labels else ""
                 lines.append(
-                    f"  - {name}: bus={t['bus']} trim={t['trim_db']:+.1f}dB "
-                    f"fader={t['fader_db']:+.1f}dB pan={t['pan']:+.2f}{width_s}"
-                    f"{flag_s}{inst_s}{sends_s}{auto_s}{tuning_s}{fx_s}{midi_fx_s}"
+                    self._format_track_line_text(name, t, self._format_fx_stages_text)
                 )
         if info["buses"]:
             lines.append(f"Buses ({len(info['buses'])}):")
             for name, b in info["buses"].items():
-                kind = "aux" if b["is_aux"] else "bus"
-                out_b = b["output_bus"] or "master"
-                bflags = []
-                if b.get("mute"):
-                    bflags.append("M")
-                if b.get("solo"):
-                    bflags.append("S")
-                if b.get("phase_invert"):
-                    bflags.append("phase_inv")
-                bflag_s = f" [{','.join(bflags)}]" if bflags else ""
-                bwidth = b.get("width", 1.0)
-                bwidth_s = (
-                    f" width={float(bwidth):.2f}"
-                    if bwidth is not None and abs(float(bwidth) - 1.0) > 1e-6
-                    else ""
-                )
-                bsends_s = self._format_sends_text(b.get("sends"))
-                bauto_s = self._format_automation_flags_text(b)
-                fx_labels = self._format_fx_stages_text(
-                    b["fx_stages"], b.get("fx_stage_details", [])
-                )
-                fx_s = f" fx={fx_labels}" if fx_labels else ""
                 lines.append(
-                    f"  - {name} ({kind} -> {out_b}): trim={b['trim_db']:+.1f}dB "
-                    f"fader={b['fader_db']:+.1f}dB pan={b['pan']:+.2f}{bwidth_s}"
-                    f"{bflag_s}{bsends_s}{bauto_s}{fx_s}"
+                    self._format_bus_line_text(name, b, self._format_fx_stages_text)
                 )
         if info.get("vca_groups"):
             lines.append(f"VCA Groups ({len(info['vca_groups'])}):")
@@ -732,6 +732,16 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                     f"{s['name']}@{s['start_beat']:.1f}..{s['end_beat']:.1f}"
                     + (" [M]" if s.get("mute") else "")
                     for s in info["playlist"]["sections"]
+                )
+            )
+        if info["playlist"].get("take_lanes"):
+            lines.append(
+                "Take Lanes: "
+                + ", ".join(
+                    f"{tname}({ln['takes']} takes, {ln['comp_regions']} regions"
+                    + (", M" if ln.get("mute") else "")
+                    + ")"
+                    for tname, ln in info["playlist"]["take_lanes"].items()
                 )
             )
         if info["playlist"]["chord_lane"]:

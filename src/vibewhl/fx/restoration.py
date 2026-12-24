@@ -17,6 +17,7 @@ class _LazyScipySignal:
 signal: Any = _LazyScipySignal()
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import asymmetric_smooth_axis1
 from vibewhl.fx.validation import (
     validate_hz,
     validate_int_range,
@@ -213,11 +214,13 @@ def spectral_denoise(
 
         # Temporal smoothing across frames to suppress musical noise.
         if smooth > 0.0 and n_frames > 1:
-            g_time = np.empty_like(g_raw)
-            g_time[:, 0] = g_raw[:, 0]
-            one_minus_s = 1.0 - smooth
-            for t in range(1, n_frames):
-                g_time[:, t] = smooth * g_time[:, t - 1] + one_minus_s * g_raw[:, t]
+            g_time, _ = signal.lfilter(
+                np.array([1.0 - smooth], dtype=np.float64),
+                np.array([1.0, -smooth], dtype=np.float64),
+                g_raw,
+                axis=1,
+                zi=g_raw[:, :1] * smooth,
+            )
         else:
             g_time = g_raw
 
@@ -522,10 +525,12 @@ def de_reverb(
 
         # Track exponential late-reverb energy delayed by early_frames.
         reverb_est = np.zeros_like(power)
-        one_minus_b = 1.0 - beta
-        for t in range(early_frames, n_frames):
-            reverb_est[:, t] = (
-                beta * reverb_est[:, t - 1] + one_minus_b * power[:, t - early_frames]
+        if n_frames > early_frames:
+            reverb_est[:, early_frames:] = signal.lfilter(
+                np.array([1.0 - beta], dtype=np.float64),
+                np.array([1.0, -beta], dtype=np.float64),
+                power[:, : n_frames - early_frames],
+                axis=1,
             )
 
         # Inter-frame second-order phase coherence: stationary sinusoids have
@@ -540,10 +545,13 @@ def de_reverb(
             valid_c = denom > 1e-18
             inst_coh = np.zeros_like(denom)
             inst_coh[valid_c] = np.clip(cross.real[valid_c] / denom[valid_c], 0.0, 1.0)
-            coh[:, 2:] = inst_coh
             # Light temporal smoothing of coherence so steady tones stay locked
-            for t in range(2, n_frames):
-                coh[:, t] = 0.65 * coh[:, t - 1] + 0.35 * coh[:, t]
+            coh[:, 2:] = signal.lfilter(
+                np.array([0.35], dtype=np.float64),
+                np.array([1.0, -0.65], dtype=np.float64),
+                inst_coh,
+                axis=1,
+            )
 
         diffuseness = np.clip(1.0 - coh, 0.0, 1.0)
         # Gate subtraction by decay state and diffuseness:
@@ -561,15 +569,10 @@ def de_reverb(
         g_raw = g_floor + (1.0 - g_floor) * g_mag
 
         # Asymmetric temporal gain smoothing: fast attack for new direct onsets, smooth release for tails.
-        g_smooth = np.empty_like(g_raw)
-        g_smooth[:, 0] = g_raw[:, 0]
-        for t in range(1, n_frames):
-            prev = g_smooth[:, t - 1]
-            curr = g_raw[:, t]
-            rising = curr > prev
-            g_smooth[:, t] = np.where(
-                rising, 0.2 * prev + 0.8 * curr, 0.65 * prev + 0.35 * curr
-            )
+        if n_frames > 1:
+            g_smooth = asymmetric_smooth_axis1(g_raw, 0.2, 0.65)
+        else:
+            g_smooth = g_raw
 
         # Light 3-bin frequency smoothing to avoid narrow-band ringing.
         if n_bins >= 3:
@@ -665,4 +668,168 @@ def de_plosive(
     gain_low = 10.0 ** (-cut_db / 20.0)
 
     wet = low * gain_low[np.newaxis, :] + high
+    return _soft_ceiling(dry * (1.0 - m) + wet * m)
+
+
+def de_clip(
+    buf: AudioBuffer,
+    *,
+    threshold: float = 0.98,
+    max_clip_samples: int = 64,
+    order: int = 12,
+    mix: float = 1.0,
+) -> AudioBuffer:
+    """Reconstruct flat-topped clipped waveform peaks via cubic Hermite interpolation."""
+    thresh = validate_range("threshold", threshold, min_value=0.1, max_value=1.0)
+    max_run = validate_int_range(
+        "max_clip_samples", max_clip_samples, min_value=2, max_value=1024
+    )
+    _ = validate_int_range("order", order, min_value=2, max_value=64)
+    m = validate_range("mix", mix, min_value=0.0, max_value=1.0)
+
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+    if m <= 0.0:
+        return AudioBuffer(buf.data.copy())
+
+    dry = buf.data.astype(np.float64)
+    wet = dry.copy()
+    n = buf.num_samples
+
+    for ch in range(2):
+        x = wet[ch]
+        clipped = np.abs(x) >= thresh
+        if not np.any(clipped):
+            continue
+        # Find contiguous clipped runs of length >= 2 and <= max_run
+        padded = np.concatenate(([False], clipped, [False]))
+        diffs = np.diff(padded.astype(np.int8))
+        starts = np.flatnonzero(diffs == 1)
+        ends = np.flatnonzero(diffs == -1)
+
+        for s, e in zip(starts, ends, strict=True):
+            run_len = int(e - s)
+            if run_len < 2 or run_len > max_run:
+                continue
+            if s < 2 or e > n - 2:
+                continue
+            y0 = float(x[s - 1])
+            y1 = float(x[e])
+            # Estimate boundary slopes from clean adjacent samples
+            m0 = float(x[s - 1] - x[s - 2])
+            m1 = float(x[e + 1] - x[e])
+            span = float(run_len + 1)
+            t = np.arange(1, run_len + 1, dtype=np.float64) / span
+            t2 = t * t
+            t3 = t2 * t
+            h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+            h10 = t3 - 2.0 * t2 + t
+            h01 = -2.0 * t3 + 3.0 * t2
+            h11 = t3 - t2
+            recon = h00 * y0 + h10 * (m0 * span) + h01 * y1 + h11 * (m1 * span)
+            # Clamp extreme overshoots to physical headroom
+            recon = np.clip(recon, -2.5, 2.5)
+            x[s:e] = recon
+
+    return _soft_ceiling(dry * (1.0 - m) + wet * m)
+
+
+def de_breath(
+    buf: AudioBuffer,
+    *,
+    threshold_db: float = -28.0,
+    reduction_db: float = 12.0,
+    min_freq_hz: float = 1200.0,
+    max_freq_hz: float = 8000.0,
+    attack_ms: float = 10.0,
+    release_ms: float = 80.0,
+    mix: float = 1.0,
+) -> AudioBuffer:
+    """Detect unvoiced vocal breath regions via HF/LF ratio + spectral flatness and attenuate smoothly."""
+    thresh = validate_range(
+        "threshold_db", threshold_db, min_value=-72.0, max_value=0.0, unit="dB"
+    )
+    red_db = validate_range(
+        "reduction_db", reduction_db, min_value=0.0, max_value=48.0, unit="dB"
+    )
+    f_lo = validate_hz("min_freq_hz", min_freq_hz)
+    f_hi = validate_hz("max_freq_hz", max_freq_hz)
+    if f_hi <= f_lo:
+        raise ValueError("de_breath max_freq_hz must be greater than min_freq_hz")
+    att = validate_range(
+        "attack_ms", attack_ms, min_value=0.5, max_value=200.0, unit="ms"
+    )
+    rel = validate_range(
+        "release_ms", release_ms, min_value=5.0, max_value=1000.0, unit="ms"
+    )
+    m = validate_range("mix", mix, min_value=0.0, max_value=1.0)
+
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+    if m <= 0.0 or red_db <= 0.0:
+        return AudioBuffer(buf.data.copy())
+
+    dry = buf.data.astype(np.float64)
+    n = buf.num_samples
+    if float(np.sqrt(np.mean(dry**2))) <= 1e-12:
+        return AudioBuffer(buf.data.copy())
+
+    mono = 0.5 * (dry[0] + dry[1])
+    sos_bp = signal.butter(
+        2,
+        [f_lo, min(f_hi, SAMPLE_RATE * 0.48)],
+        btype="bandpass",
+        fs=SAMPLE_RATE,
+        output="sos",
+    )
+    sos_lp = signal.butter(
+        2,
+        max(80.0, min(600.0, f_lo * 0.5)),
+        btype="lowpass",
+        fs=SAMPLE_RATE,
+        output="sos",
+    )
+    if n >= 16:
+        hf = signal.sosfiltfilt(sos_bp, mono)
+        lf = signal.sosfiltfilt(sos_lp, mono)
+    else:
+        hf = signal.sosfilt(sos_bp, mono)
+        lf = signal.sosfilt(sos_lp, mono)
+
+    hop = 128
+    n_blocks = (n + hop - 1) // hop
+    pad = n_blocks * hop - n
+    m_pad = np.pad(mono, (0, pad)) if pad else mono
+    hf_pad = np.pad(hf, (0, pad)) if pad else hf
+    lf_pad = np.pad(lf, (0, pad)) if pad else lf
+
+    m_blk = m_pad.reshape(n_blocks, hop)
+    hf_rms = np.sqrt(np.mean(hf_pad.reshape(n_blocks, hop) ** 2, axis=1))
+    lf_rms = np.sqrt(np.mean(lf_pad.reshape(n_blocks, hop) ** 2, axis=1))
+    tot_rms = np.sqrt(np.mean(m_blk**2, axis=1))
+    tot_db = 20.0 * np.log10(np.maximum(tot_rms, 1e-12))
+
+    # Zero-crossing rate per block distinguishes unvoiced noisy breath from voiced vowels
+    zcr = np.mean(np.abs(np.diff(np.signbit(m_blk).astype(np.float64), axis=1)), axis=1)
+    hf_ratio = hf_rms / np.maximum(hf_rms + lf_rms, 1e-12)
+
+    # Breath detector: audible signal below loud vocal peaks with high HF ratio & ZCR
+    is_breath = (
+        (tot_db > -65.0) & (tot_db < thresh + 14.0) & (hf_ratio > 0.52) & (zcr > 0.06)
+    ).astype(np.float64)
+
+    dt = hop / float(SAMPLE_RATE)
+    att_c = float(np.exp(-dt / max(1e-5, att * 1e-3)))
+    rel_c = float(np.exp(-dt / max(1e-5, rel * 1e-3)))
+    prob = np.empty(n_blocks, dtype=np.float64)
+    y = 0.0
+    for i in range(n_blocks):
+        v = float(is_breath[i])
+        y = att_c * y + (1.0 - att_c) * v if v > y else rel_c * y + (1.0 - rel_c) * v
+        prob[i] = y
+
+    centers = (np.arange(n_blocks, dtype=np.float64) + 0.5) * hop
+    prob_full = np.interp(np.arange(n, dtype=np.float64), centers, prob)
+    gain = np.power(10.0, (-red_db * prob_full) / 20.0)
+    wet = dry * gain[np.newaxis, :]
     return _soft_ceiling(dry * (1.0 - m) + wet * m)

@@ -128,6 +128,36 @@ class GenrePaletteProtocol(Protocol):
 
 GetGenrePaletteFn = Callable[[str], GenrePaletteProtocol]
 
+
+class ResolveAssetPathFn(Protocol):
+    """Typed callback for resolving a filesystem asset path via the runtime resolver."""
+
+    def __call__(
+        self,
+        raw_path: str | Path,
+        *,
+        asset_type: str = "audio",
+        source_surface: str = "",
+        must_exist: bool = True,
+    ) -> Path | None: ...
+
+
+class RecordAssetTraceFn(Protocol):
+    """Typed callback for recording an asset trace/audit event."""
+
+    def __call__(
+        self,
+        original_path: str | Path,
+        resolved_path: str | Path | None,
+        *,
+        asset_type: str = "audio",
+        status: Literal["ok", "remapped", "missing"] = "ok",
+        source_surface: str = "",
+    ) -> None: ...
+
+
+IsAssetAuditModeFn = Callable[[], bool]
+
 _STREAM_READ_ALL: StreamReadAllFn | None = None
 _IS_M4A_OR_AAC: IsM4AOrAACFn | None = None
 _EXPORT_BUFFER: ExportBufferFn | None = None
@@ -138,6 +168,9 @@ _RESOLVE_SAMPLE: ResolveSampleFn | None = None
 _PARSE_BPM_FROM_NAME: ParseBpmFromNameFn | None = None
 _RENDER_DRUMSYNTH: RenderDrumsynthFn | None = None
 _GET_GENRE_PALETTE: GetGenrePaletteFn | None = None
+_RESOLVE_ASSET_PATH: ResolveAssetPathFn | None = None
+_RECORD_ASSET_TRACE: RecordAssetTraceFn | None = None
+_IS_ASSET_AUDIT_MODE: IsAssetAuditModeFn | None = None
 _HOOK_BOOTSTRAPPER: Callable[[str], None] | None = None
 
 
@@ -297,3 +330,45 @@ def get_genre_palette_resolver() -> GetGenrePaletteFn:
             "Genre palette resolver is not registered; import vibewhl.instruments first."
         )
     return _GET_GENRE_PALETTE
+
+
+def register_asset_resolver_handlers(
+    resolve_asset_path: ResolveAssetPathFn,
+    record_asset_trace: RecordAssetTraceFn,
+    is_asset_audit_mode: IsAssetAuditModeFn,
+) -> None:
+    """Register runtime asset resolver callbacks (populated by ``vibewhl.core``)."""
+    global _RESOLVE_ASSET_PATH, _RECORD_ASSET_TRACE, _IS_ASSET_AUDIT_MODE
+    _RESOLVE_ASSET_PATH = resolve_asset_path
+    _RECORD_ASSET_TRACE = record_asset_trace
+    _IS_ASSET_AUDIT_MODE = is_asset_audit_mode
+
+
+def get_asset_resolver_handlers() -> tuple[
+    ResolveAssetPathFn, RecordAssetTraceFn, IsAssetAuditModeFn
+]:
+    """Return ``(resolve_asset_path, record_asset_trace, is_asset_audit_mode)`` callbacks."""
+    if (
+        _RESOLVE_ASSET_PATH is None
+        or _RECORD_ASSET_TRACE is None
+        or _IS_ASSET_AUDIT_MODE is None
+    ):
+        _ensure_hooks_bootstrapped("core")
+    if (
+        _RESOLVE_ASSET_PATH is None
+        or _RECORD_ASSET_TRACE is None
+        or _IS_ASSET_AUDIT_MODE is None
+    ):
+        from vibewhl.core._asset_resolver import (
+            is_asset_audit_mode,
+            record_asset_trace,
+            resolve_asset_path,
+        )
+
+        register_asset_resolver_handlers(
+            resolve_asset_path, record_asset_trace, is_asset_audit_mode
+        )
+    assert _RESOLVE_ASSET_PATH is not None
+    assert _RECORD_ASSET_TRACE is not None
+    assert _IS_ASSET_AUDIT_MODE is not None
+    return _RESOLVE_ASSET_PATH, _RECORD_ASSET_TRACE, _IS_ASSET_AUDIT_MODE
