@@ -338,12 +338,38 @@ class AudioStreamReader:
         if self._target_sample_rate != SAMPLE_RATE:
             raise ValueError(
                 f"AudioStreamReader.read() requires target_sample_rate={SAMPLE_RATE} to return "
-                f"AudioBuffer (got {self._target_sample_rate}); use read_array() instead."
+                f"AudioBuffer (got {self._target_sample_rate}); use read_array(), "
+                "iter_arrays(), or read_all_arrays() instead."
             )
         arr = self.read_array(num_frames)
         if arr.shape[1] == 0:
             return AudioBuffer.silence(0)
         return AudioBuffer(arr)
+
+    def iter_arrays(self, chunk_frames: int = SAMPLE_RATE) -> Iterator[np.ndarray]:
+        """Yield consecutive channel-first ``(2, M)`` float32 array chunks of up to ``chunk_frames``."""
+        if (
+            isinstance(chunk_frames, bool)
+            or not isinstance(chunk_frames, int)
+            or chunk_frames <= 0
+        ):
+            raise ValueError(
+                f"chunk_frames must be a positive integer, got {chunk_frames!r}"
+            )
+        while True:
+            chunk = self.read_array(chunk_frames)
+            if chunk.shape[1] == 0:
+                break
+            yield chunk
+
+    def read_all_arrays(self, chunk_frames: int = SAMPLE_RATE) -> np.ndarray:
+        """Read the entire remaining stream into a single ``(2, N)`` float32 array."""
+        chunks = list(self.iter_arrays(chunk_frames))
+        if not chunks:
+            return np.zeros((CHANNELS, 0), dtype=np.float32)
+        if len(chunks) == 1:
+            return np.ascontiguousarray(chunks[0], dtype=np.float32)
+        return np.ascontiguousarray(np.concatenate(chunks, axis=1), dtype=np.float32)
 
     def iter_chunks(self, chunk_frames: int = SAMPLE_RATE) -> Iterator[AudioBuffer]:
         """Yield consecutive ``AudioBuffer`` chunks of up to ``chunk_frames`` samples."""
@@ -355,6 +381,12 @@ class AudioStreamReader:
             raise ValueError(
                 f"chunk_frames must be a positive integer, got {chunk_frames!r}"
             )
+        if self._target_sample_rate != SAMPLE_RATE:
+            raise ValueError(
+                f"AudioStreamReader.iter_chunks() requires target_sample_rate={SAMPLE_RATE} "
+                f"to return AudioBuffer chunks (got {self._target_sample_rate}); "
+                "use iter_arrays() or read_all_arrays() instead."
+            )
         while True:
             chunk = self.read(chunk_frames)
             if chunk.num_samples == 0:
@@ -363,6 +395,12 @@ class AudioStreamReader:
 
     def read_all(self, chunk_frames: int = SAMPLE_RATE) -> AudioBuffer:
         """Read the entire remaining stream into a single canonical ``AudioBuffer``."""
+        if self._target_sample_rate != SAMPLE_RATE:
+            raise ValueError(
+                f"AudioStreamReader.read_all() requires target_sample_rate={SAMPLE_RATE} "
+                f"to return AudioBuffer (got {self._target_sample_rate}); "
+                "use read_all_arrays() or iter_arrays() instead."
+            )
         chunks = [chunk.data for chunk in self.iter_chunks(chunk_frames)]
         if not chunks:
             return AudioBuffer.silence(0)
@@ -674,10 +712,16 @@ class AudioStreamWriter:
                 arr = arr[np.newaxis, :]
             elif arr.ndim != 2:
                 raise ValueError(f"Expected 1D or 2D audio array, got {arr.ndim}D")
+            if not np.all(np.isfinite(arr)):
+                raise ValueError(
+                    "AudioStreamWriter.write() received non-finite samples (NaN or Inf)."
+                )
 
         if arr.shape[0] != self._num_channels:
             if arr.shape[0] == 1 and self._num_channels == 2:
                 arr = np.vstack([arr, arr])
+            elif arr.shape[0] == 2 and self._num_channels == 1:
+                arr = (0.5 * (arr[0:1, :] + arr[1:2, :])).astype(np.float32, copy=False)
             else:
                 raise ValueError(
                     f"Expected {self._num_channels} channel(s), got {arr.shape[0]}"
@@ -702,9 +746,12 @@ class AudioStreamWriter:
                 resampled = resampled[:, np.newaxis]
             if resampled.shape[0] == 0:
                 return 0
-            return self._write_frames(
-                np.ascontiguousarray(resampled.T, dtype=np.float32)
-            )
+            out_arr = np.ascontiguousarray(resampled.T, dtype=np.float32)
+            if not np.all(np.isfinite(out_arr)):
+                raise ValueError(
+                    "AudioStreamWriter.write() produced non-finite samples after resampling."
+                )
+            return self._write_frames(out_arr)
 
         return self._write_frames(arr)
 
@@ -733,7 +780,12 @@ class AudioStreamWriter:
                 if tail.ndim == 1:
                     tail = tail[:, np.newaxis]
                 if tail.shape[0] > 0:
-                    self._write_frames(np.ascontiguousarray(tail.T, dtype=np.float32))
+                    tail_arr = np.ascontiguousarray(tail.T, dtype=np.float32)
+                    if not np.all(np.isfinite(tail_arr)):
+                        raise ValueError(
+                            "AudioStreamWriter.close() produced non-finite samples during resampler flush."
+                        )
+                    self._write_frames(tail_arr)
         finally:
             self._closed = True
             if self._sf_file is not None:

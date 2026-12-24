@@ -8,6 +8,7 @@ explicit opt-in (`backend="fluidsynth"` or `backend="auto"`).
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import logging
 import threading
@@ -112,6 +113,32 @@ class SoundFont(ExpressiveInstrumentMixin):
             "programs": {str(k): int(v) for k, v in sorted(self.programs.items())},
             "banks": {str(k): int(v) for k, v in sorted(self.banks.items())},
         }
+
+    def clone(self) -> SoundFont:
+        """Return an independent copy of this SoundFont without sharing native handles."""
+        return copy.deepcopy(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> SoundFont:
+        cls = type(self)
+        cloned = cls.__new__(cls)
+        memo[id(self)] = cloned
+        cloned.sf2_path = Path(self.sf2_path)
+        cloned.backend = self.backend
+        cloned.programs = {int(k): int(v) for k, v in self.programs.items()}
+        cloned.banks = {int(k): int(v) for k, v in self.banks.items()}
+        cloned.gain = float(self.gain)
+        cloned._sf = (
+            _load_meltysynth_cached(str(cloned.sf2_path))
+            if self._sf is not None
+            else None
+        )
+        cloned._fs_lock = threading.Lock()
+        cloned._fs_synth = None
+        cloned._fs_sfid = None
+        cloned._fs_finalizer = None
+        cloned._fs_block_offset = 0
+        cloned._fs_dirty = False
+        return cloned
 
     def __enter__(self) -> Self:
         return self

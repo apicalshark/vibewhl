@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 from platformdirs import user_data_dir
 
 from vibewhl.core._suggestions import format_unknown_name_error
+from vibewhl.core.errors import VibewhlError
 
 if TYPE_CHECKING:
     import httpx
@@ -43,8 +44,18 @@ _ASSET_LOCKS: dict[Path, threading.Lock] = {}
 QualityTier = Literal["studio", "standard", "starter", "legacy"]
 
 
-class OfflineAssetError(RuntimeError):
+class OfflineAssetError(VibewhlError, RuntimeError):
     """Raised when an asset is missing from local cache while offline mode is enabled."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = "offline_asset_missing",
+        hint: str | None = None,
+        location: str | None = None,
+    ) -> None:
+        super().__init__(message, code=code, hint=hint, location=location)
 
 
 def _validate_https_url(url: str) -> str:

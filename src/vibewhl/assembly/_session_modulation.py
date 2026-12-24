@@ -25,7 +25,7 @@ from vibewhl.core.modulation import (
     ModulatorRoute,
     NoteRandomModulator,
     VelocityModulator,
-    evaluate_modulation_graph,
+    evaluate_modulation_graph_with_params,
     evaluate_modulator,
     notes_to_gate_array,
 )
@@ -99,6 +99,39 @@ class _SessionModulationMixin(_SessionMixinHost):
         if ctx_kind == "track" and ctx_owner is not None and ctx_owner in self.tracks:
             return ctx_owner
         return None
+
+    def _resolve_gate_for_route(
+        self,
+        route_trigger: Any,
+        owner_kind: str | None,
+        owner: str | None,
+        ctx_kind: str | None,
+        ctx_owner: str | None,
+        tl: Timeline,
+        total: int,
+        *,
+        trigger_tap: str | None = None,
+    ) -> tuple[np.ndarray | None, Any]:
+        """Resolve a gate array and cache identity for ADSR / retriggered LFO routes.
+
+        Precedence: explicit array trigger -> explicit trigger track -> target track -> context track.
+        """
+        trig_kind, trig_val = self._parse_trigger_spec(
+            route_trigger, trigger_tap=trigger_tap
+        )
+        if trig_kind == "array":
+            return np.asarray(trig_val, dtype=np.float64), ("array", id(route_trigger))
+        src_track = self._resolve_note_source_track(
+            route_trigger,
+            owner_kind,
+            owner,
+            ctx_kind,
+            ctx_owner,
+            trigger_tap=trigger_tap,
+        )
+        if src_track is not None:
+            return self._track_note_gate(src_track, tl, total), ("track", src_track)
+        return None, ("none",)
 
     def _parse_trigger_spec(
         self,
@@ -355,6 +388,20 @@ class _SessionModulationMixin(_SessionMixinHost):
             )
             owner_kind, owner, category, extra = resolved
             if owner_kind == "mod":
+                mr_gate: np.ndarray | None = None
+                if isinstance(route.source, ADSRModulator) or (
+                    isinstance(route.source, LFO) and route.source.retrigger
+                ):
+                    mr_gate, _ = self._resolve_gate_for_route(
+                        route.trigger,
+                        None,
+                        None,
+                        ctx_kind,
+                        ctx_owner,
+                        tl,
+                        total,
+                        trigger_tap=route.trigger_tap,
+                    )
                 mod_routes.append(
                     ModulatorRoute(
                         source=route.source,
@@ -378,6 +425,7 @@ class _SessionModulationMixin(_SessionMixinHost):
                             sidechain_trigger_accum=sidechain_trigger_accum,
                             trigger_tap=route.trigger_tap,
                         ),
+                        gate=mr_gate,
                     )
                 )
                 mod_route_meta.append((ctx_kind, ctx_owner, route))
@@ -386,6 +434,7 @@ class _SessionModulationMixin(_SessionMixinHost):
 
         # 2. Evaluate registered modulator graph topologically (with cycle detection).
         mod_curves: dict[str, np.ndarray] = {}
+        mod_param_curves: dict[str, dict[str, np.ndarray]] = {}
         mod_by_id: dict[int, str] = {}
         if self.modulators or mod_routes:
             mod_registry: dict[str, Any] = dict(self.modulators)
@@ -416,24 +465,18 @@ class _SessionModulationMixin(_SessionMixinHost):
                 if not needs_gate and not needs_notes:
                     return
                 if needs_gate and mname not in mod_gates:
-                    trig_kind, trig_val = self._parse_trigger_spec(
-                        route_obj.trigger, trigger_tap=route_obj.trigger_tap
+                    g_arr, _ = self._resolve_gate_for_route(
+                        route_obj.trigger,
+                        okind,
+                        oowner,
+                        ckind,
+                        cowner,
+                        tl,
+                        total,
+                        trigger_tap=route_obj.trigger_tap,
                     )
-                    if trig_kind == "array":
-                        mod_gates[mname] = np.asarray(trig_val, dtype=np.float64)
-                    else:
-                        src_track = self._resolve_note_source_track(
-                            route_obj.trigger,
-                            okind,
-                            oowner,
-                            ckind,
-                            cowner,
-                            trigger_tap=route_obj.trigger_tap,
-                        )
-                        if src_track is not None:
-                            mod_gates[mname] = self._track_note_gate(
-                                src_track, tl, total
-                            )
+                    if g_arr is not None:
+                        mod_gates[mname] = g_arr
                 if needs_notes and mname not in mod_note_contexts:
                     src_track = self._resolve_note_source_track(
                         route_obj.trigger,
@@ -472,6 +515,7 @@ class _SessionModulationMixin(_SessionMixinHost):
                         if (
                             isinstance(mod_obj, EnvelopeFollower)
                             and route.trigger is not None
+                            and mname not in mod_triggers
                         ):
                             mod_triggers[mname] = self._trigger_buffer(
                                 route.trigger,
@@ -487,7 +531,7 @@ class _SessionModulationMixin(_SessionMixinHost):
                         _bind_mod_note_context(
                             mname, mod_obj, route, okind, owner, ckind, cowner
                         )
-            mod_curves = evaluate_modulation_graph(
+            mod_curves, mod_param_curves = evaluate_modulation_graph_with_params(
                 mod_registry,
                 mod_routes,
                 tl,
@@ -498,6 +542,7 @@ class _SessionModulationMixin(_SessionMixinHost):
             )
             mod_by_id = {id(mod_obj): mname for mname, mod_obj in mod_registry.items()}
 
+        per_route_mod_cache: dict[tuple[str, Any], np.ndarray] = {}
         curves: dict[tuple[Any, ...], np.ndarray] = {}
         for ctx_kind, ctx_owner, route, (
             owner_kind,
@@ -530,40 +575,40 @@ class _SessionModulationMixin(_SessionMixinHost):
                 ):
                     continue
             key = (owner_kind, owner, category, extra)
-            trigger_buf = self._trigger_buffer(
-                route.trigger,
-                total,
-                source_cache=cache,
-                tl=tl,
-                rendered_post_fx=rendered_post_fx,
-                rendered_buses=rendered_buses,
-                rendered_stems=rendered_stems,
-                sidechain_trigger_accum=sidechain_trigger_accum,
-                trigger_tap=route.trigger_tap,
-            )
+            trigger_buf: AudioBuffer | None = None
+            if not (
+                isinstance(route.source, (ADSRModulator, *_NOTE_MOD_TYPES))
+                or (isinstance(route.source, LFO) and route.source.retrigger)
+            ):
+                trigger_buf = self._trigger_buffer(
+                    route.trigger,
+                    total,
+                    source_cache=cache,
+                    tl=tl,
+                    rendered_post_fx=rendered_post_fx,
+                    rendered_buses=rendered_buses,
+                    rendered_stems=rendered_stems,
+                    sidechain_trigger_accum=sidechain_trigger_accum,
+                    trigger_tap=route.trigger_tap,
+                )
             gate_arr: np.ndarray | Sequence[float] | None = None
+            gate_key: Any = ("none",)
             note_ev: Sequence[NoteEvent] | None = None
             cc_ev: Sequence[CCEvent] | None = None
             pb_ev: Sequence[PitchBendEvent] | None = None
             if isinstance(route.source, ADSRModulator) or (
                 isinstance(route.source, LFO) and route.source.retrigger
             ):
-                trig_kind, trig_val = self._parse_trigger_spec(
-                    route.trigger, trigger_tap=route.trigger_tap
+                gate_arr, gate_key = self._resolve_gate_for_route(
+                    route.trigger,
+                    owner_kind,
+                    owner,
+                    ctx_kind,
+                    ctx_owner,
+                    tl,
+                    total,
+                    trigger_tap=route.trigger_tap,
                 )
-                if trig_kind == "array":
-                    gate_arr = trig_val
-                else:
-                    src_track = self._resolve_note_source_track(
-                        route.trigger,
-                        owner_kind,
-                        owner,
-                        ctx_kind,
-                        ctx_owner,
-                        trigger_tap=route.trigger_tap,
-                    )
-                    if src_track is not None:
-                        gate_arr = self._track_note_gate(src_track, tl, total)
             if isinstance(route.source, _NOTE_MOD_TYPES):
                 src_track = self._resolve_note_source_track(
                     route.trigger,
@@ -589,28 +634,68 @@ class _SessionModulationMixin(_SessionMixinHost):
                 )
             src_mod_name = mod_by_id.get(id(route.source))
             if src_mod_name is not None and src_mod_name in mod_curves:
-                if isinstance(route.source, MacroKnob):
-                    try:
-                        ctrl = route.source.evaluate(
-                            tl,
-                            total,
-                            target=route.target,
-                            curve=mod_curves[src_mod_name],
-                        )
-                    except MacroRouteDisabledError:
-                        continue
-                    except KeyError:
+                if isinstance(route.source, EnvelopeFollower):
+                    trig_key = (
+                        ("buf", id(trigger_buf))
+                        if trigger_buf is not None
+                        else ("default",)
+                    )
+                    ck = (src_mod_name, trig_key)
+                    if ck not in per_route_mod_cache:
+                        if trigger_buf is not None:
+                            per_route_mod_cache[ck] = route.source.evaluate(
+                                tl,
+                                total,
+                                trigger=trigger_buf,
+                                param_curves=mod_param_curves.get(src_mod_name) or None,
+                            )
+                        else:
+                            per_route_mod_cache[ck] = mod_curves[src_mod_name]
+                    ctrl = per_route_mod_cache[ck]
+                elif isinstance(route.source, ADSRModulator) or (
+                    isinstance(route.source, LFO) and route.source.retrigger
+                ):
+                    ck = (src_mod_name, gate_key)
+                    if ck not in per_route_mod_cache:
+                        if gate_arr is not None:
+                            per_route_mod_cache[ck] = evaluate_modulator(
+                                route.source,
+                                tl,
+                                total,
+                                gate=gate_arr,
+                                param_curves=mod_param_curves.get(src_mod_name) or None,
+                            )
+                        else:
+                            per_route_mod_cache[ck] = mod_curves[src_mod_name]
+                    ctrl = per_route_mod_cache[ck]
+                elif isinstance(route.source, MacroKnob):
+                    if not route.source.routes:
                         ctrl = mod_curves[src_mod_name]
+                    else:
+                        try:
+                            ctrl = route.source.evaluate(
+                                tl,
+                                total,
+                                target=route.target,
+                                curve=mod_curves[src_mod_name],
+                            )
+                        except MacroRouteDisabledError:
+                            continue
                 else:
                     ctrl = mod_curves[src_mod_name]
             else:
+                eval_target = (
+                    None
+                    if isinstance(route.source, MacroKnob) and not route.source.routes
+                    else route.target
+                )
                 try:
                     ctrl = evaluate_modulator(
                         route.source,
                         tl,
                         total,
                         trigger=trigger_buf,
-                        target=route.target,
+                        target=eval_target,
                         gate=gate_arr,
                         notes=note_ev,
                         cc_events=cc_ev,
@@ -619,19 +704,6 @@ class _SessionModulationMixin(_SessionMixinHost):
                 except MacroRouteDisabledError:
                     # Explicit disabled MacroKnob route skips this modulation.
                     continue
-                except KeyError:
-                    # MacroKnob route string may differ from the session target string.
-                    ctrl = evaluate_modulator(
-                        route.source,
-                        tl,
-                        total,
-                        trigger=trigger_buf,
-                        target=None,
-                        gate=gate_arr,
-                        notes=note_ev,
-                        cc_events=cc_ev,
-                        pitch_bends=pb_ev,
-                    )
             ctrl_arr = np.asarray(ctrl, dtype=np.float64).reshape(-1)
             if ctrl_arr.size < total:
                 ctrl_arr = np.pad(ctrl_arr, (0, total - ctrl_arr.size))

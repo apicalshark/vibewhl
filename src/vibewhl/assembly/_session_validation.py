@@ -29,6 +29,7 @@ from vibewhl.core.buffer import (
 )
 from vibewhl.core.dither import DitherMode, normalize_dither_mode
 from vibewhl.core.export import ExportConfig, ExportMetadata
+from vibewhl.core.modulation import MacroKnob, MacroRouteDisabledError
 from vibewhl.core.playlist import (
     AutomationClip,
     PatternClip,
@@ -191,10 +192,14 @@ class _SessionValidationMixin(_SessionMixinHost):
                     hint="Pass an FXChain instance or None for post_master_fx.",
                 )
 
-        # 1b. Tuning validation
-        from vibewhl.assembly._session_mix_helpers import validate_session_tuning
+        # 1b. Tuning & master mix parameter validation
+        from vibewhl.assembly._session_mix_helpers import (
+            validate_session_mix_params_helper,
+            validate_session_tuning,
+        )
 
         validate_session_tuning(report, self.tuning)
+        validate_session_mix_params_helper(self, report)
 
         non_aux_buses = sorted(name for name, b in self.buses.items() if not b.is_aux)
         all_buses = sorted(self.buses.keys())
@@ -237,7 +242,7 @@ class _SessionValidationMixin(_SessionMixinHost):
 
             try:
                 track_sends = _normalize_sends(track.sends)
-            except TypeError as exc:
+            except (TypeError, ValueError) as exc:
                 report.add_error(
                     code="invalid_track_send",
                     location=f"track:{name}.sends",
@@ -415,7 +420,7 @@ class _SessionValidationMixin(_SessionMixinHost):
                 )
             try:
                 bus_sends = _normalize_sends(bus.sends)
-            except TypeError as exc:
+            except (TypeError, ValueError) as exc:
                 report.add_error(
                     code="invalid_bus_send",
                     location=f"bus:{b_name}.sends",
@@ -583,6 +588,22 @@ class _SessionValidationMixin(_SessionMixinHost):
                     hint="Check target owner name, FX stage index/name, and parameter name.",
                 )
                 return
+            if isinstance(route.source, MacroKnob) and route.source.routes:
+                try:
+                    route.source._find_route(route.target)
+                except MacroRouteDisabledError:
+                    pass
+                except KeyError:
+                    defined = ", ".join(r.target for r in route.source.routes)
+                    report.add_error(
+                        code="unmapped_macro_target",
+                        location=f"{location}.target",
+                        message=(
+                            f"MacroKnob '{route.source.name}' has no route matching "
+                            f"target '{route.target}'."
+                        ),
+                        hint=f"Map '{route.target}' on the MacroKnob or target one of: {defined}.",
+                    )
             if cat == "send":
                 send_dst = str(extra)
                 if send_dst not in self.buses:

@@ -8,9 +8,11 @@ from vibewhl.assembly._session_models import (
     ModulationRoute,
     SidechainRoute,
 )
+from vibewhl.assembly._session_targets import _has_universal_target_prefix
 from vibewhl.core.automation import (
     AutomationLane,
 )
+from vibewhl.core.modulation import MacroKnob, MacroRouteDisabledError
 from vibewhl.core.playlist import (
     AutomationClip,
 )
@@ -188,10 +190,7 @@ class _SessionModRoutesMixin(_SessionMixinHost):
             if owner_kind is not None and owner_prefix is not None:
                 # With explicit track=/bus=, attach either a relative param or
                 # an already-qualified target belonging to another owner.
-                low = target.lower()
-                prefixed = low.startswith(
-                    ("track:", "bus:", "aux:", "mod:", "modulator:")
-                )
+                prefixed = _has_universal_target_prefix(target)
                 named = any(
                     target.startswith((nm + ".", nm + ":"))
                     for nm in (*self.tracks.keys(), *self.buses.keys())
@@ -205,6 +204,17 @@ class _SessionModRoutesMixin(_SessionMixinHost):
 
         # Validate the universal target immediately for clear early feedback.
         self._resolve_target(target)
+        if isinstance(source, MacroKnob) and source.routes:
+            try:
+                source._find_route(target)
+            except MacroRouteDisabledError:
+                pass
+            except KeyError as exc:
+                defined = ", ".join(r.target for r in source.routes)
+                raise ValueError(
+                    f"MacroKnob '{source.name}' has no route matching target '{target}'. "
+                    f"Defined routes: [{defined}]"
+                ) from exc
         route = ModulationRoute(
             target=target,
             source=source,
@@ -242,8 +252,7 @@ class _SessionModRoutesMixin(_SessionMixinHost):
             if track is not None or bus is not None:
                 owner = str(track if track is not None else bus)
                 owner_prefix = "track" if track is not None else "bus"
-                low = target.lower()
-                prefixed = low.startswith(("track:", "bus:", "aux:"))
+                prefixed = _has_universal_target_prefix(target)
                 named = any(
                     target.startswith((nm + ".", nm + ":"))
                     for nm in (*self.tracks.keys(), *self.buses.keys())

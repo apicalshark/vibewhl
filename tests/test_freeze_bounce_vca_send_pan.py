@@ -184,6 +184,7 @@ def test_unfreeze_track_lossless_matches_unfrozen_control(tmp_path: Path) -> Non
     t_a = s_frozen.add_track(
         "synth", instrument=inst_a, pattern=pat, fx=fx_a, trim_db=-2.0
     )
+    attached_fx = t_a.fx
 
     s_ctrl = Session(bpm=120.0, bars=1.0)
     inst_b = _CountingSineInstrument(gain=0.35)
@@ -191,14 +192,14 @@ def test_unfreeze_track_lossless_matches_unfrozen_control(tmp_path: Path) -> Non
 
     s_frozen.freeze_track("synth", include_fx=True)
     assert t_a.instrument is inst_a
-    assert t_a.fx is fx_a
+    assert t_a.fx is attached_fx
     assert len(t_a.clips) == 1
 
     s_frozen.unfreeze_track("synth")
     assert not t_a.is_frozen
     assert t_a.freeze_hash is None
     assert t_a.instrument is inst_a
-    assert t_a.fx is fx_a
+    assert t_a.fx is attached_fx
 
     r_unfrozen = s_frozen.render(tmp_path / "unfrozen", bypass_mastering=True)
     r_ctrl = s_ctrl.render(tmp_path / "ctrl", bypass_mastering=True)

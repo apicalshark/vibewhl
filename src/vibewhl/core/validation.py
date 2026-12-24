@@ -12,6 +12,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, computed_field
 
+from vibewhl.core.errors import MissingDependencyError, SessionValidationError
+
 
 class ValidationIssue(BaseModel):
     """A single preflight validation error, warning, or informational finding."""
@@ -103,5 +105,19 @@ class ValidationReport(BaseModel):
         if not errs:
             return
         if all(e.code == "missing_ffmpeg" for e in errs):
-            raise RuntimeError(self.summary())
-        raise ValueError(self.summary())
+            raise MissingDependencyError(
+                self.summary(),
+                report=self,
+                issues=self.issues,
+                code="missing_ffmpeg",
+                hint=errs[0].hint or None,
+                location=errs[0].location or None,
+            )
+        raise SessionValidationError(
+            self.summary(),
+            report=self,
+            issues=self.issues,
+            code=errs[0].code if len(errs) == 1 else "session_validation_failed",
+            hint=errs[0].hint or None,
+            location=errs[0].location or None,
+        )

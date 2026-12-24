@@ -17,6 +17,7 @@ from scipy.signal import lfilter
 
 from vibewhl.core._dag import topological_sort_with_cycle
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.errors import VibewhlError
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 
 # Mirrors the rhythmic note values used by the FX layer (quarter note = 1 beat).
@@ -333,12 +334,12 @@ class LFO:
         depth_curve = None
         if param_curves:
             for k, v in param_curves.items():
-                lk = str(k).lower()
-                if lk in ("rate_hz", "freq_hz", "rate", "freq", "frequency", "hz"):
+                canonical = _resolve_modulator_param(self, k)
+                if canonical == "rate_hz":
                     rate_curve = np.maximum(0.0, _align_curve(v, num_samples))
-                elif lk == "phase":
+                elif canonical == "phase":
                     phase_curve = _align_curve(v, num_samples)
-                elif lk in ("depth", "amount"):
+                elif canonical == "depth":
                     depth_curve = _align_curve(v, num_samples)
 
         phase_offset: float | np.ndarray = (
@@ -613,12 +614,12 @@ class EnvelopeFollower:
             depth_c: float | np.ndarray = float(self.depth)
             offset_c: float | np.ndarray = float(self.offset)
             for k, v in param_curves.items():
-                lk = str(k).lower()
-                if lk in ("sensitivity_db", "sensitivity"):
+                canonical = _resolve_modulator_param(self, k)
+                if canonical == "sensitivity_db":
                     sens_c = _align_curve(v, n)
-                elif lk in ("depth", "amount"):
+                elif canonical == "depth":
                     depth_c = _align_curve(v, n)
-                elif lk == "offset":
+                elif canonical == "offset":
                     offset_c = _align_curve(v, n)
             env = (
                 raw_env
@@ -816,7 +817,8 @@ class ADSRModulator:
         if param_curves:
             depth_curve = None
             for k, v in param_curves.items():
-                if str(k).lower() in ("depth", "amount"):
+                canonical = _resolve_modulator_param(self, k)
+                if canonical == "depth":
                     depth_curve = _align_curve(v, n)
             if depth_curve is not None:
                 out *= depth_curve
@@ -913,13 +915,24 @@ class StepModulator:
         eff_depth: float | np.ndarray = self.depth
         if param_curves:
             for k, v in param_curves.items():
-                if str(k).lower() in ("depth", "amount"):
+                canonical = _resolve_modulator_param(self, k)
+                if canonical == "depth":
                     eff_depth = _align_curve(v, num_samples)
         return (out * eff_depth).astype(np.float32)
 
 
-class MacroRouteDisabledError(KeyError):
+class MacroRouteDisabledError(VibewhlError, KeyError):
     """Raised when a MacroKnob has an explicitly disabled route matching a target."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = "macro_route_disabled",
+        hint: str | None = None,
+        location: str | None = None,
+    ) -> None:
+        super().__init__(message, code=code, hint=hint, location=location)
 
 
 @dataclass(init=False)
@@ -1171,9 +1184,9 @@ class MacroKnob:
         raw_curve: Any = None
         if param_curves:
             for k, v in param_curves.items():
-                if str(k).lower() in ("value", "macro", "knob"):
+                canonical = _resolve_modulator_param(self, k)
+                if canonical == "value":
                     raw_curve = v
-                    break
         if raw_curve is None and curve is not None:
             raw_curve = curve
         if raw_curve is None and self.automation is not None:
@@ -1295,10 +1308,10 @@ class VelocityModulator:
         depth_arr: float | np.ndarray = float(self.depth)
         if param_curves:
             for k, v in param_curves.items():
-                lk = str(k).lower()
-                if lk in ("depth", "amount"):
+                canonical = _resolve_modulator_param(self, k)
+                if canonical == "depth":
                     depth_arr = _align_curve(v, n)
-                elif lk in ("slew_ms", "slew", "smooth_ms"):
+                elif canonical == "slew_ms":
                     arr_s = _align_curve(v, n)
                     eff_slew = max(0.0, float(np.mean(arr_s)))
         out = _apply_slew_ms(out, eff_slew, sr)
@@ -1362,10 +1375,10 @@ class KeytrackModulator:
         depth_arr: float | np.ndarray = float(self.depth)
         if param_curves:
             for k, v in param_curves.items():
-                lk = str(k).lower()
-                if lk in ("depth", "amount"):
+                canonical = _resolve_modulator_param(self, k)
+                if canonical == "depth":
                     depth_arr = _align_curve(v, n)
-                elif lk in ("slew_ms", "slew", "smooth_ms"):
+                elif canonical == "slew_ms":
                     eff_slew = max(0.0, float(np.mean(_align_curve(v, n))))
         out = _apply_slew_ms(out, eff_slew, sr)
         return (out * depth_arr).astype(np.float32)
@@ -1415,10 +1428,10 @@ class NoteRandomModulator:
         depth_arr: float | np.ndarray = float(self.depth)
         if param_curves:
             for k, v in param_curves.items():
-                lk = str(k).lower()
-                if lk in ("depth", "amount"):
+                canonical = _resolve_modulator_param(self, k)
+                if canonical == "depth":
                     depth_arr = _align_curve(v, n)
-                elif lk in ("slew_ms", "slew", "smooth_ms"):
+                elif canonical == "slew_ms":
                     eff_slew = max(0.0, float(np.mean(_align_curve(v, n))))
         out = _apply_slew_ms(out, eff_slew, sr)
         return (out * depth_arr).astype(np.float32)
@@ -1593,10 +1606,10 @@ class ExpressionModulator:
         depth_arr: float | np.ndarray = float(self.depth)
         if param_curves:
             for k, curve in param_curves.items():
-                lk = str(k).lower()
-                if lk in ("depth", "amount"):
+                canonical = _resolve_modulator_param(self, k)
+                if canonical == "depth":
                     depth_arr = _align_curve(curve, n)
-                elif lk in ("slew_ms", "slew", "smooth_ms"):
+                elif canonical == "slew_ms":
                     eff_slew = max(0.0, float(np.mean(_align_curve(curve, n))))
         out = _apply_slew_ms(out, eff_slew, sr)
         return (out * depth_arr).astype(np.float32)
@@ -1704,6 +1717,39 @@ def _modulator_params(mod: Any) -> list[tuple[str, float, list[str]]]:
     return out
 
 
+def _resolve_modulator_param(mod: Any, param: str) -> str:
+    """Validate ``param`` against ``_modulator_params(mod)`` and return canonical name.
+
+    Resolves aliases case-insensitively. Raises :class:`ValueError` listing the
+    supported parameter names and aliases when ``param`` is not recognized.
+    """
+    raw = str(param).strip()
+    if not raw:
+        raise ValueError(
+            f"Modulator parameter name cannot be empty for {type(mod).__name__}."
+        )
+    low = raw.lower()
+    specs = _modulator_params(mod)
+    lookup: dict[str, str] = {}
+    formatted: list[str] = []
+    for canonical, _, aliases in specs:
+        lookup[canonical.lower()] = canonical
+        for alias in aliases:
+            lookup[alias.lower()] = canonical
+        if aliases:
+            formatted.append(f"{canonical} (aliases: {', '.join(aliases)})")
+        else:
+            formatted.append(canonical)
+    resolved = lookup.get(low)
+    if resolved is not None:
+        return resolved
+    supported = ", ".join(formatted) if formatted else "(none)"
+    raise ValueError(
+        f"Unsupported parameter '{raw}' for {type(mod).__name__}. "
+        f"Supported parameters: {supported}"
+    )
+
+
 def evaluate_modulator(
     source: Any,
     timeline: Timeline,
@@ -1797,7 +1843,7 @@ class ModulatorRoute:
     gate: Any = None
 
 
-def evaluate_modulation_graph(
+def evaluate_modulation_graph_with_params(
     modulators: Mapping[str, Any],
     routes: Sequence[ModulatorRoute],
     timeline: Timeline,
@@ -1814,14 +1860,13 @@ def evaluate_modulation_graph(
         ],
     ]
     | None = None,
-) -> dict[str, np.ndarray]:
-    """Topologically evaluate nested modulators with cycle detection.
+) -> tuple[dict[str, np.ndarray], dict[str, dict[str, np.ndarray]]]:
+    """Topologically evaluate nested modulators and return ``(curves, param_curves)``.
 
-    ``modulators`` maps modulator name -> modulator instance.
-    Each :class:`ModulatorRoute` connects an upstream ``source`` (name or
-    registered object, or inline AutomationLane/modulator) to a downstream
-    ``target`` modulator's ``param``. Raises ``ValueError`` if any cyclic
-    dependency is detected (including via ``MacroKnob.automation``).
+    Returns both the evaluated output curves per registered modulator and each
+    modulator's resolved ``param_curves`` dict so downstream callers can
+    re-evaluate trigger-driven modulators per route while preserving upstream
+    parameter modulation.
     """
     from vibewhl.core.automation import AutomationLane
 
@@ -1858,6 +1903,7 @@ def evaluate_modulation_graph(
             raise ValueError(
                 f"Unknown target modulator '{route.target}' in ModulatorRoute"
             )
+        _resolve_modulator_param(modulators[dst_name], route.param)
         src_name = _resolve_name(route.source)
         if src_name is not None:
             _add_edge(src_name, dst_name)
@@ -1873,6 +1919,7 @@ def evaluate_modulation_graph(
     gate_map = gates or {}
     ctx_map = note_contexts or {}
     evaluated: dict[str, np.ndarray] = {}
+    all_param_curves: dict[str, dict[str, np.ndarray]] = {}
 
     for name in order:
         mod = modulators[name]
@@ -1893,7 +1940,32 @@ def evaluate_modulation_graph(
                     curve=evaluated[src_name],
                 )
             elif src_name is not None:
-                ctrl = evaluated[src_name]
+                src_params = all_param_curves.get(src_name) or None
+                if (
+                    isinstance(src_obj, EnvelopeFollower)
+                    and route.trigger is not None
+                    and route.trigger is not trig_map.get(src_name)
+                ):
+                    ctrl = src_obj.evaluate(
+                        timeline, n, trigger=route.trigger, param_curves=src_params
+                    )
+                elif (
+                    (
+                        isinstance(src_obj, ADSRModulator)
+                        or (isinstance(src_obj, LFO) and src_obj.retrigger)
+                    )
+                    and route.gate is not None
+                    and route.gate is not gate_map.get(src_name)
+                ):
+                    ctrl = evaluate_modulator(
+                        src_obj,
+                        timeline,
+                        n,
+                        gate=route.gate,
+                        param_curves=src_params,
+                    )
+                else:
+                    ctrl = evaluated[src_name]
             else:
                 ctrl = evaluate_modulator(
                     src_obj,
@@ -1915,7 +1987,7 @@ def evaluate_modulation_graph(
                 raise ValueError(
                     f"Unknown modulation mode '{mode}'. Valid: add, replace, multiply"
                 )
-            param = str(route.param)
+            param = _resolve_modulator_param(mod, route.param)
             depth = float(route.depth)
             base_default = _modulator_base_param(mod, param)
             if mode == "replace":
@@ -1962,6 +2034,7 @@ def evaluate_modulation_graph(
             if auto_name is not None:
                 param_curves["value"] = evaluated[auto_name]
 
+        all_param_curves[name] = dict(param_curves)
         ctx_notes, ctx_ccs, ctx_pbs = ctx_map.get(name, (None, None, None))
         evaluated[name] = evaluate_modulator(
             mod,
@@ -1975,6 +2048,44 @@ def evaluate_modulation_graph(
             param_curves=param_curves or None,
         )
 
+    return evaluated, all_param_curves
+
+
+def evaluate_modulation_graph(
+    modulators: Mapping[str, Any],
+    routes: Sequence[ModulatorRoute],
+    timeline: Timeline,
+    num_samples: int,
+    *,
+    triggers: Mapping[str, AudioBuffer | None] | None = None,
+    gates: Mapping[str, np.ndarray | Sequence[float] | None] | None = None,
+    note_contexts: Mapping[
+        str,
+        tuple[
+            Sequence[NoteEvent] | None,
+            Sequence[CCEvent] | None,
+            Sequence[PitchBendEvent] | None,
+        ],
+    ]
+    | None = None,
+) -> dict[str, np.ndarray]:
+    """Topologically evaluate nested modulators with cycle detection.
+
+    ``modulators`` maps modulator name -> modulator instance.
+    Each :class:`ModulatorRoute` connects an upstream ``source`` (name or
+    registered object, or inline AutomationLane/modulator) to a downstream
+    ``target`` modulator's ``param``. Raises ``ValueError`` if any cyclic
+    dependency is detected (including via ``MacroKnob.automation``).
+    """
+    evaluated, _ = evaluate_modulation_graph_with_params(
+        modulators,
+        routes,
+        timeline,
+        num_samples,
+        triggers=triggers,
+        gates=gates,
+        note_contexts=note_contexts,
+    )
     return evaluated
 
 

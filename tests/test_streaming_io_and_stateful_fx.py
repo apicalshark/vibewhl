@@ -632,6 +632,68 @@ def test_stream_writer_clip_guard_modes(tmp_path: Path) -> None:
     data, _ = sf.read(str(none_path), dtype="float32")
     assert float(np.max(np.abs(data))) == pytest.approx(1.5, abs=1e-5)
 
+    # Default "warn" emits exactly one UserWarning across multiple hot chunks
+    warn_path = tmp_path / "warn.wav"
+    hot2 = AudioBuffer(np.full((2, 512), 2.5, dtype=np.float32))
+    w = AudioStreamWriter(warn_path)
+    w.write(hot2)
+    w.write(hot2)
+    with pytest.warns(UserWarning, match="clipped") as record:
+        w.close()
+    assert len(record) == 1
+
+
+def test_stream_writer_mono_downmix_and_finite_validation(tmp_path: Path) -> None:
+    # Stereo AudioBuffer -> mono AudioStreamWriter downmixes via (L + R) / 2
+    mono_path = tmp_path / "mono_downmix.wav"
+    left = np.full(1024, 0.2, dtype=np.float32)
+    right = np.full(1024, 0.6, dtype=np.float32)
+    stereo = AudioBuffer(np.vstack([left, right]))
+    with AudioStreamWriter(mono_path, num_channels=1, bit_depth="32f") as w:
+        written = w.write(stereo)
+    assert written == 1024
+    data, sr = sf.read(str(mono_path), dtype="float32", always_2d=True)
+    assert sr == SAMPLE_RATE
+    assert data.shape == (1024, 1)
+    assert np.allclose(data[:, 0], 0.4, atol=1e-5)
+
+    # Rejects NaN / Inf raw np.ndarray before writing any frames
+    bad_path = tmp_path / "nonfinite.wav"
+    nan_arr = np.zeros((2, 256), dtype=np.float32)
+    nan_arr[0, 10] = float("nan")
+    inf_arr = np.zeros((2, 256), dtype=np.float32)
+    inf_arr[1, 5] = float("inf")
+    with AudioStreamWriter(bad_path, clip_guard="none") as w:
+        with pytest.raises(ValueError, match="non-finite"):
+            w.write(nan_arr)
+        with pytest.raises(ValueError, match="non-finite"):
+            w.write(inf_arr)
+        assert w.frames_written == 0
+
+
+def test_stream_reader_non_48k_array_iterators(tmp_path: Path) -> None:
+    src = tmp_path / "src_44100.wav"
+    t = np.arange(4410, dtype=np.float32) / 44100.0
+    sig = (0.3 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    sf.write(str(src), np.column_stack([sig, -sig]), 44100, subtype="FLOAT")
+
+    with AudioStreamReader(src, target_sample_rate=44100) as reader:
+        with pytest.raises(ValueError, match="iter_arrays"):
+            next(reader.iter_chunks(1024))
+        with pytest.raises(ValueError, match="read_all_arrays"):
+            reader.read_all(1024)
+        chunks = list(reader.iter_arrays(1024))
+        assert len(chunks) == 5
+        assert all(c.shape[0] == 2 and c.dtype == np.float32 for c in chunks)
+        assert sum(c.shape[1] for c in chunks) == 4410
+
+    with AudioStreamReader(src, target_sample_rate=44100) as reader:
+        full = reader.read_all_arrays(1024)
+        assert full.shape == (2, 4410)
+        assert full.dtype == np.float32
+        assert np.allclose(full[0], sig, atol=1e-5)
+        assert np.allclose(full[1], -sig, atol=1e-5)
+
 
 def test_stream_reader_soxr_vhq_44100_to_48000_low_aliasing_and_no_clicks(
     tmp_path: Path,

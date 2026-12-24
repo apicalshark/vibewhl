@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -36,6 +37,9 @@ from vibewhl.fx._stage_meta import (
     _OPTIONAL_PARAM_DEFAULTS,
     _PARAM_ALIASES,
     ParallelFX,
+    clone_stage_processor_helper,
+    deepcopy_fx_stage_helper,
+    fresh_stage_helper,
 )
 from vibewhl.fx.validation import (
     MAX_GAIN_DB,
@@ -462,45 +466,32 @@ class FXStage:
             return _rebuild_plugin(self.processor, self.plugin_config, params)
         raise KeyError(f"FX stage '{self.name}' does not expose modulatable parameters")
 
-    def fresh_stage(self, overrides: dict[str, float] | None = None) -> FXStage:
-        params = dict(self.params)
-        next_enabled = self.enabled
-        next_mix = self.mix
-        if isinstance(params.get("weights"), list):
-            params["weights"] = list(params["weights"])
-        for raw_key, value in (overrides or {}).items():
-            key = self.param_name(raw_key)
-            if key == "enabled":
-                next_enabled = bool(float(value) >= 0.5)
-                continue
-            if self._is_stage_mix_param(key):
-                next_mix = float(np.clip(float(value), 0.0, 1.0))
-                continue
-            w_idx = self._parse_parallel_weight_index(key)
-            if w_idx is not None:
-                assert isinstance(self.processor, ParallelFX)
-                if not (0 <= w_idx < len(self.processor.weights)):
-                    raise KeyError(
-                        f"ParallelFX stage '{self.name}' weight index {w_idx} out of range"
-                    )
-                if isinstance(params.get("weights"), list) and w_idx < len(
-                    params["weights"]
-                ):
-                    params["weights"][w_idx] = float(value)
-                continue
-            if key not in params:
-                raise KeyError(f"FX stage '{self.name}' has no parameter '{raw_key}'.")
-            params[key] = self._resolve_value(str(raw_key), key, float(value))
-        return FXStage(
-            processor=self.make_processor(overrides),
-            is_plugin=self.is_plugin,
-            name=self.name,
-            enabled=next_enabled,
-            mix=next_mix,
-            method_name=self.method_name,
-            params=params,
-            plugin_config=dict(self.plugin_config),
+    def _clone_processor(
+        self,
+        params: dict[str, Any],
+        overrides: dict[str, float] | None = None,
+        memo: dict[int, Any] | None = None,
+    ) -> Any:
+        """Build a fresh, state-isolated processor for ``fresh_stage`` / ``__deepcopy__``."""
+        return clone_stage_processor_helper(
+            self,
+            params,
+            overrides,
+            memo,
+            _ORIGINAL_METHODS,
+            _build_method_processor_and_flag,
+            _rebuild_plugin,
         )
+
+    def fresh_stage(self, overrides: dict[str, float] | None = None) -> FXStage:
+        return fresh_stage_helper(self, overrides, _capture_plugin_config)
+
+    def clone(self) -> FXStage:
+        """Return an independent deep copy of this FXStage with isolated DSP state."""
+        return copy.deepcopy(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> FXStage:
+        return deepcopy_fx_stage_helper(self, memo, _capture_plugin_config)
 
     def _validate_lambda_stage_params(self, location: str) -> list[ValidationIssue]:
         """Validate built-in lambda-wrapped stages whose builders defer domain checks."""

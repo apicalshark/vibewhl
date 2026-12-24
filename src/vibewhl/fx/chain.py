@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import warnings
 from collections.abc import Callable
 from typing import Any
@@ -91,6 +92,17 @@ class FXChain(
         # ``_stages`` contains FXStage wrappers around plugins/callables.
         self._stages: list[FXStage] = []
         self._param_modulations: list[dict[str, Any]] = []
+
+    def clone(self) -> FXChain:
+        """Return an independent deep copy of this FXChain with isolated DSP state."""
+        return copy.deepcopy(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> FXChain:
+        cloned = type(self)()
+        memo[id(self)] = cloned
+        cloned._stages = [copy.deepcopy(stage, memo) for stage in self._stages]
+        cloned._param_modulations = copy.deepcopy(self._param_modulations, memo)
+        return cloned
 
     @classmethod
     def stage_method_names(cls) -> frozenset[str]:

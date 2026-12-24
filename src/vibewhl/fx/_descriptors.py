@@ -115,6 +115,7 @@ _NON_STAGE_METHODS = {
     "add_plugin",
     "add_processor",
     "add_stage",
+    "clone",
     "process",
     "validate",
     "process_file",

@@ -1,7 +1,6 @@
 """Data models and send/stem helper functions for Session."""
 
 import copy
-import math
 import re
 import warnings
 from collections.abc import Callable, Mapping, Sequence
@@ -26,6 +25,11 @@ from vibewhl.core.buffer import (
     PanMode,
     validate_pan_law,
     validate_pan_mode,
+)
+from vibewhl.core.errors import (
+    ParameterValidationError,
+    validate_finite_float,
+    validate_optional_finite_float,
 )
 from vibewhl.core.freeze import (
     FreezeMode,
@@ -73,27 +77,21 @@ class SendRoute:
 
     def __post_init__(self) -> None:
         self.target = str(self.target)
-        self.gain_db = float(self.gain_db)
+        self.gain_db = validate_finite_float("SendRoute.gain_db", self.gain_db)
         self.pre_fader = bool(self.pre_fader)
         self.sidechain_only = bool(self.sidechain_only)
         self.pan_mode = validate_pan_mode(self.pan_mode)
         if self.pan_law is not None:
             self.pan_law = validate_pan_law(self.pan_law)
-        if self.pan is not None:
-            p = float(self.pan)
-            if not math.isfinite(p):
-                raise ValueError(f"SendRoute.pan must be finite, got {self.pan!r}")
-            self.pan = float(np.clip(p, -1.0, 1.0))
-        if self.pan_l is not None:
-            pl = float(self.pan_l)
-            if not math.isfinite(pl):
-                raise ValueError(f"SendRoute.pan_l must be finite, got {self.pan_l!r}")
-            self.pan_l = float(np.clip(pl, -1.0, 1.0))
-        if self.pan_r is not None:
-            pr = float(self.pan_r)
-            if not math.isfinite(pr):
-                raise ValueError(f"SendRoute.pan_r must be finite, got {self.pan_r!r}")
-            self.pan_r = float(np.clip(pr, -1.0, 1.0))
+        self.pan = validate_optional_finite_float(
+            "SendRoute.pan", self.pan, min_value=-1.0, max_value=1.0
+        )
+        self.pan_l = validate_optional_finite_float(
+            "SendRoute.pan_l", self.pan_l, min_value=-1.0, max_value=1.0
+        )
+        self.pan_r = validate_optional_finite_float(
+            "SendRoute.pan_r", self.pan_r, min_value=-1.0, max_value=1.0
+        )
 
 
 @dataclass
@@ -398,11 +396,17 @@ class Track:
         self.pan_mode = validate_pan_mode(self.pan_mode)
         if self.pan_law is not None:
             self.pan_law = validate_pan_law(self.pan_law)
+        self.trim_db = validate_finite_float("Track.trim_db", self.trim_db)
+        self.fader_db = validate_finite_float("Track.fader_db", self.fader_db)
+        self.width = validate_finite_float("Track.width", self.width, min_value=0.0)
         for attr in ("pan", "pan_l", "pan_r"):
-            val = float(getattr(self, attr))
-            if not math.isfinite(val):
-                raise ValueError(f"Track.{attr} must be finite, got {val!r}")
-            setattr(self, attr, float(np.clip(val, -1.0, 1.0)))
+            val = validate_finite_float(
+                f"Track.{attr}",
+                getattr(self, attr),
+                min_value=-1.0,
+                max_value=1.0,
+            )
+            setattr(self, attr, val)
         if gain_db is not None:
             warnings.warn(
                 "Track 'gain_db' is deprecated and applies pre-FX (input trim). "
@@ -410,14 +414,43 @@ class Track:
                 DeprecationWarning,
                 stacklevel=3,
             )
+            gain_val = validate_finite_float("Track.gain_db", gain_db)
             if (
                 abs(float(self.trim_db)) > 1e-12
-                and abs(float(self.trim_db) - float(gain_db)) > 1e-12
+                and abs(float(self.trim_db) - gain_val) > 1e-12
             ):
                 raise ValueError(
                     "Track() received both 'trim_db' and deprecated 'gain_db' with different values."
                 )
-            self.trim_db = float(gain_db)
+            self.trim_db = gain_val
+
+    def clone(self) -> "Track":
+        """Return an independent deep copy of this Track."""
+        return copy.deepcopy(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "Track":
+        cls = type(self)
+        cloned = cls.__new__(cls)
+        memo[id(self)] = cloned
+        d = object.__getattribute__(self, "__dict__")
+        src_playlist = d.get("_playlist")
+        cloned_playlist = (
+            memo.get(id(src_playlist)) if src_playlist is not None else None
+        )
+        object.__setattr__(cloned, "_playlist", cloned_playlist)
+        for key, value in d.items():
+            if key == "_playlist":
+                continue
+            if key == "clips":
+                if cloned_playlist is not None:
+                    object.__setattr__(cloned, "clips", [])
+                else:
+                    # Detach from original playlist when cloning a track standalone.
+                    src_clips = list(self.clips)
+                    object.__setattr__(cloned, "clips", copy.deepcopy(src_clips, memo))
+                continue
+            object.__setattr__(cloned, key, copy.deepcopy(value, memo))
+        return cloned
 
     def __getattribute__(self, name: str) -> Any:
         if name == "clips":
@@ -449,7 +482,7 @@ def _track_set_gain_db(self: Track, value: float) -> None:
         DeprecationWarning,
         stacklevel=2,
     )
-    self.trim_db = float(value)
+    self.trim_db = validate_finite_float("Track.gain_db", value)
 
 
 Track.gain_db = property(_track_get_gain_db, _track_set_gain_db)  # type: ignore[attr-defined]
@@ -477,7 +510,7 @@ class VCAGroup:
         if not self.name:
             raise ValueError("VCAGroup name cannot be empty")
         self.members = list(dict.fromkeys(str(m) for m in self.members))
-        self.fader_db = float(self.fader_db)
+        self.fader_db = validate_finite_float("VCAGroup.fader_db", self.fader_db)
         self.mute = bool(self.mute)
         self.solo = bool(self.solo)
 
@@ -512,11 +545,17 @@ class Bus:
         self.pan_mode = validate_pan_mode(self.pan_mode)
         if self.pan_law is not None:
             self.pan_law = validate_pan_law(self.pan_law)
+        self.trim_db = validate_finite_float("Bus.trim_db", self.trim_db)
+        self.fader_db = validate_finite_float("Bus.fader_db", self.fader_db)
+        self.width = validate_finite_float("Bus.width", self.width, min_value=0.0)
         for attr in ("pan", "pan_l", "pan_r"):
-            val = float(getattr(self, attr))
-            if not math.isfinite(val):
-                raise ValueError(f"Bus.{attr} must be finite, got {val!r}")
-            setattr(self, attr, float(np.clip(val, -1.0, 1.0)))
+            val = validate_finite_float(
+                f"Bus.{attr}",
+                getattr(self, attr),
+                min_value=-1.0,
+                max_value=1.0,
+            )
+            setattr(self, attr, val)
         if gain_db is not None:
             warnings.warn(
                 "Bus 'gain_db' is deprecated and applies post-FX (output fader). "
@@ -524,14 +563,27 @@ class Bus:
                 DeprecationWarning,
                 stacklevel=3,
             )
+            gain_val = validate_finite_float("Bus.gain_db", gain_db)
             if (
                 abs(float(self.fader_db)) > 1e-12
-                and abs(float(self.fader_db) - float(gain_db)) > 1e-12
+                and abs(float(self.fader_db) - gain_val) > 1e-12
             ):
                 raise ValueError(
                     "Bus() received both 'fader_db' and deprecated 'gain_db' with different values."
                 )
-            self.fader_db = float(gain_db)
+            self.fader_db = gain_val
+
+    def clone(self) -> "Bus":
+        """Return an independent deep copy of this Bus."""
+        return copy.deepcopy(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "Bus":
+        cls = type(self)
+        cloned = cls.__new__(cls)
+        memo[id(self)] = cloned
+        for key, value in self.__dict__.items():
+            object.__setattr__(cloned, key, copy.deepcopy(value, memo))
+        return cloned
 
 
 def _bus_get_gain_db(self: Bus) -> float:
@@ -545,7 +597,7 @@ def _bus_set_gain_db(self: Bus, value: float) -> None:
         DeprecationWarning,
         stacklevel=2,
     )
-    self.fader_db = float(value)
+    self.fader_db = validate_finite_float("Bus.gain_db", value)
 
 
 Bus.gain_db = property(_bus_get_gain_db, _bus_set_gain_db)  # type: ignore[attr-defined]
@@ -574,19 +626,61 @@ class SidechainRoute:
 
     def __post_init__(self) -> None:
         if self.mode not in ("fullband", "multiband", "dynamic_eq"):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Unknown SidechainRoute mode '{self.mode}'. "
-                "Valid: fullband, multiband, dynamic_eq"
+                "Valid: fullband, multiband, dynamic_eq",
+                parameter="SidechainRoute.mode",
+                value=self.mode,
+                valid_range="fullband, multiband, dynamic_eq",
             )
         if self.trigger_tap is not None and self.trigger_tap not in (
             "pre_fx",
             "post_fx",
             "bus",
         ):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Unknown SidechainRoute trigger_tap '{self.trigger_tap}'. "
-                "Valid: pre_fx, post_fx, bus"
+                "Valid: pre_fx, post_fx, bus",
+                parameter="SidechainRoute.trigger_tap",
+                value=self.trigger_tap,
+                valid_range="pre_fx, post_fx, bus",
             )
+        self.threshold_db = validate_finite_float(
+            "SidechainRoute.threshold_db", self.threshold_db
+        )
+        self.ratio = validate_finite_float(
+            "SidechainRoute.ratio", self.ratio, strictly_positive=True
+        )
+        self.attack_ms = validate_finite_float(
+            "SidechainRoute.attack_ms", self.attack_ms, strictly_positive=True
+        )
+        self.release_ms = validate_finite_float(
+            "SidechainRoute.release_ms", self.release_ms, strictly_positive=True
+        )
+        self.max_depth_db = validate_finite_float(
+            "SidechainRoute.max_depth_db", self.max_depth_db, min_value=0.0
+        )
+        self.freq_hz = validate_finite_float(
+            "SidechainRoute.freq_hz", self.freq_hz, strictly_positive=True
+        )
+        self.q = validate_finite_float(
+            "SidechainRoute.q", self.q, strictly_positive=True
+        )
+        self.max_cut_db = validate_finite_float(
+            "SidechainRoute.max_cut_db", self.max_cut_db, min_value=0.0
+        )
+        self.low_hz = validate_optional_finite_float(
+            "SidechainRoute.low_hz", self.low_hz, strictly_positive=True
+        )
+        self.high_hz = validate_optional_finite_float(
+            "SidechainRoute.high_hz", self.high_hz, strictly_positive=True
+        )
+        self.key_hp_hz = validate_optional_finite_float(
+            "SidechainRoute.key_hp_hz", self.key_hp_hz, strictly_positive=True
+        )
+        self.key_lp_hz = validate_optional_finite_float(
+            "SidechainRoute.key_lp_hz", self.key_lp_hz, strictly_positive=True
+        )
 
 
 @dataclass(frozen=True)

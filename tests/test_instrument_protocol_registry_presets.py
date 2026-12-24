@@ -520,26 +520,32 @@ def test_instrument_registry_and_catalog_completeness() -> None:
         assert "description" in catalog[omitted_gen]
         assert "parameters" in catalog[omitted_gen]
 
-    # Disambiguated SFX namespaces exist across catalog entries and registry.list_sfx_names()
+    # Bare public presets + disambiguated qualified_presets across catalog entries
     sfx_entry = catalog["SFX"]
     foley_entry = catalog["Foley"]
     drum_entry = catalog["DrumKit"]
     sfxr_entry = catalog["render_sfxr"]
+    design_entry = catalog["design_sound"]
     assert sfx_entry["namespace"] == "faust_sfx"
     assert foley_entry["namespace"] == "foley"
-    assert all(p.startswith("faust_sfx:") for p in sfx_entry["presets"])
-    assert all(p.startswith("foley:") for p in foley_entry["presets"])
-    assert any(p.startswith("drum_kit:") for p in drum_entry["presets"])
-    assert all(p.startswith("sfxr:") for p in sfxr_entry["presets"])
+    for entry in (sfx_entry, foley_entry, drum_entry, sfxr_entry, design_entry):
+        assert all(":" not in p for p in entry["presets"])
+    assert all(p.startswith("faust_sfx:") for p in sfx_entry["qualified_presets"])
+    assert all(p.startswith("foley:") for p in foley_entry["qualified_presets"])
+    assert all(p.startswith("drum_kit:") for p in drum_entry["qualified_presets"])
+    assert all(p.startswith("drum_kit:") for p in design_entry["qualified_presets"])
+    assert all(p.startswith("sfxr:") for p in sfxr_entry["qualified_presets"])
 
     sfx_entries = registry.list_entries(category="sfx")
     assert "SFX" in sfx_entries and "render_sfxr" in sfx_entries
 
-    # Every Faust SFX and Foley preset is uniquely addressed under its namespace
+    # Every Faust SFX and Foley preset is exposed bare in presets and qualified in qualified_presets
     for k in SFX_PRESETS:
-        assert f"faust_sfx:{k}" in sfx_entry["presets"]
+        assert k in sfx_entry["presets"]
+        assert f"faust_sfx:{k}" in sfx_entry["qualified_presets"]
     for k in FOLEY_PRESETS:
-        assert f"foley:{k}" in foley_entry["presets"]
+        assert k in foley_entry["presets"]
+        assert f"foley:{k}" in foley_entry["qualified_presets"]
 
     # Resolving namespaced SFX produces valid canonical AudioBuffers
     for ns_name, kwargs in [

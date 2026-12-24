@@ -98,10 +98,14 @@ class CLIError:
     exception_type: str | None = None
     file: str | None = None
     line: int | None = None
+    issues: list[dict[str, Any]] | None = None
 
     def to_json(self) -> str:
         """Serialize the error envelope to a compact JSON string."""
-        return json.dumps(asdict(self), separators=(",", ":"))
+        data = asdict(self)
+        if data.get("issues") is None:
+            data.pop("issues", None)
+        return json.dumps(data, separators=(",", ":"))
 
     def to_plain_text(self) -> str:
         """Format the error as a concise single-line summary for stderr."""
@@ -348,7 +352,9 @@ def _map_script_error_to_cli_error(exc: CLIScriptError) -> tuple[CLIError, CLIEx
             CLIExitCode.RUNTIME_ERROR,
         )
 
-    if isinstance(orig, (FileNotFoundError, ValueError, KeyError, OSError)):
+    if isinstance(
+        orig, (FileNotFoundError, ValueError, KeyError, OSError, RuntimeError)
+    ):
         base_err, exit_code = _map_exception_to_cli_error(orig)
         return (
             replace(
@@ -418,6 +424,45 @@ def _map_exception_to_cli_error(exc: Exception) -> tuple[CLIError, CLIExitCode]:
                 valid_values=exc.valid_values,
             ),
             CLIExitCode.INVALID_ARGUMENT,
+        )
+
+    from vibewhl.core.errors import (
+        MissingDependencyError,
+        SessionValidationError,
+        VibewhlError,
+    )
+
+    if isinstance(exc, VibewhlError):
+        msg = _single_line(exc.message or str(exc)) or exc.__class__.__name__
+        err_code = (exc.code or "INVALID_ARGUMENT").upper()
+        issues_payload: list[dict[str, Any]] | None = None
+        if isinstance(exc, SessionValidationError):
+            issues_payload = exc.to_dict().get("issues") or None
+        if isinstance(exc, MissingDependencyError) or (
+            isinstance(exc, RuntimeError) and not isinstance(exc, ValueError)
+        ):
+            category: Literal[
+                "invalid_argument",
+                "file_not_found",
+                "file_exists",
+                "corrupt_audio",
+                "io_error",
+                "runtime_error",
+            ] = "runtime_error"
+            exit_code = CLIExitCode.RUNTIME_ERROR
+        else:
+            category = "invalid_argument"
+            exit_code = CLIExitCode.INVALID_ARGUMENT
+        return (
+            CLIError(
+                error_code=err_code,
+                category=category,
+                message=msg,
+                hint=exc.hint or "Check command arguments and retry.",
+                valid_values=_extract_available_values(msg),
+                issues=issues_payload,
+            ),
+            exit_code,
         )
 
     if isinstance(exc, ValueError):
@@ -762,16 +807,25 @@ def _run_preview(
         f"Preview [{result.kind}] '{result.sound_id}' "
         f"({buf.duration_seconds:.2f}s, {buf.sample_rate} Hz, peak {buf.peak_dbfs():.1f} dBFS)"
     )
+    if result.hint:
+        info = f"{info} ({result.hint})"
 
     saved_path: Path | None = None
     if out is not None:
-        saved_path = buf.save_wav(out)
+        from vibewhl.core.export import export_buffer
+
+        saved_path = export_buffer(buf, out).path
 
     if play:
         from vibewhl.core.playback import play_audio
 
+        playback_wav = (
+            saved_path
+            if saved_path is not None and saved_path.suffix.lower() == ".wav"
+            else None
+        )
         try:
-            pb_res = play_audio(buf, wav_path=saved_path)
+            pb_res = play_audio(buf, wav_path=playback_wav)
         except KeyboardInterrupt:
             return (
                 {
@@ -2321,7 +2375,16 @@ def fetch_assets(
 
 
 _VALID_BANK_KINDS: tuple[str, ...] = ("starter-sfz", "sf2", "sfz", "ir")
-_SOUND_FAMILY_CATEGORIES: tuple[str, ...] = ("synths", "kits", "wavetables")
+_SOUND_FAMILY_CATEGORIES: tuple[str, ...] = (
+    "synths",
+    "subtractive",
+    "fm",
+    "organ",
+    "kits",
+    "wavetables",
+    "sfx",
+    "foley",
+)
 
 
 def _format_fidelity(info: dict[str, object]) -> str:
@@ -2604,7 +2667,14 @@ def sounds(
 ) -> None:
     """Browse bundled samples/DrumSynth patches, vibewhl kits, synths, and wavetables."""
     from vibewhl.instruments.drum_kit import DRUM_PRESETS
+    from vibewhl.instruments.faust_sfx import SFX_PRESETS
     from vibewhl.instruments.faust_synths import SYNTH_PRESETS
+    from vibewhl.instruments.foley import FOLEY_PRESETS
+    from vibewhl.instruments.parameterized_synths import (
+        FM_PRESETS,
+        ORGAN_PRESETS,
+        SUBTRACTIVE_PRESETS,
+    )
     from vibewhl.instruments.sample_library import (
         list_sample_categories,
         list_samples,
@@ -2634,10 +2704,21 @@ def sounds(
         total_bundled = sum(cats.values())
         typer.echo(f"Synths ({len(SYNTH_PRESETS)}): {', '.join(sorted(SYNTH_PRESETS))}")
         typer.echo(
+            f"Subtractive Synths ({len(SUBTRACTIVE_PRESETS)}): {', '.join(sorted(SUBTRACTIVE_PRESETS))}"
+        )
+        typer.echo(f"FM Synths ({len(FM_PRESETS)}): {', '.join(sorted(FM_PRESETS))}")
+        typer.echo(
+            f"Drawbar Organs ({len(ORGAN_PRESETS)}): {', '.join(sorted(ORGAN_PRESETS))}"
+        )
+        typer.echo(
             f"vibewhl Procedural Kits ({len(DRUM_PRESETS)}): {', '.join(sorted(DRUM_PRESETS))}"
         )
         typer.echo(
             f"Bundled Wavetables ({len(list_wavetables())}): {', '.join(list_wavetables())}"
+        )
+        typer.echo(f"Faust SFX ({len(SFX_PRESETS)}): {', '.join(sorted(SFX_PRESETS))}")
+        typer.echo(
+            f"Procedural Foley ({len(FOLEY_PRESETS)}): {', '.join(sorted(FOLEY_PRESETS))}"
         )
         typer.echo(f"Bundled Sounds ({total_bundled}):")
         for cat, cnt in cats.items():
@@ -2645,13 +2726,33 @@ def sounds(
         return
 
     include_synths = cat_norm in (None, "synths")
+    include_subtractive = cat_norm in (None, "subtractive")
+    include_fm = cat_norm in (None, "fm")
+    include_organ = cat_norm in (None, "organ")
     include_kits = cat_norm in (None, "kits")
     include_wavetables = cat_norm in (None, "wavetables")
+    include_sfx = cat_norm in (None, "sfx")
+    include_foley = cat_norm in (None, "foley")
     include_samples = cat_norm is None or cat_norm in cats
 
     synths = (
         sorted(name for name in SYNTH_PRESETS if q is None or q in name.lower())
         if include_synths
+        else []
+    )
+    subtractive = (
+        sorted(name for name in SUBTRACTIVE_PRESETS if q is None or q in name.lower())
+        if include_subtractive
+        else []
+    )
+    fm = (
+        sorted(name for name in FM_PRESETS if q is None or q in name.lower())
+        if include_fm
+        else []
+    )
+    organ = (
+        sorted(name for name in ORGAN_PRESETS if q is None or q in name.lower())
+        if include_organ
         else []
     )
     kits = (
@@ -2667,6 +2768,16 @@ def sounds(
     wavetables = (
         sorted(wt for wt in list_wavetables() if q is None or q in wt.lower())
         if include_wavetables
+        else []
+    )
+    sfx = (
+        sorted(name for name in SFX_PRESETS if q is None or q in name.lower())
+        if include_sfx
+        else []
+    )
+    foley = (
+        sorted(name for name in FOLEY_PRESETS if q is None or q in name.lower())
+        if include_foley
         else []
     )
     sample_category = cat_norm if cat_norm in cats else None
@@ -2692,8 +2803,13 @@ def sounds(
             "has_more": (offset + len(page)) < total,
             "items": sample_items,
             "synths": synths,
+            "subtractive": subtractive,
+            "fm": fm,
+            "organ": organ,
             "kits": kits,
             "wavetables": wavetables,
+            "sfx": sfx,
+            "foley": foley,
         }
         if q is None and cat_norm is None:
             payload["categories"] = cats
@@ -2705,6 +2821,16 @@ def sounds(
 
     if include_synths and offset == 0:
         typer.echo(f"Synths ({len(synths)}): {', '.join(synths) if synths else 'none'}")
+    if include_subtractive and offset == 0:
+        typer.echo(
+            f"Subtractive Synths ({len(subtractive)}): {', '.join(subtractive) if subtractive else 'none'}"
+        )
+    if include_fm and offset == 0:
+        typer.echo(f"FM Synths ({len(fm)}): {', '.join(fm) if fm else 'none'}")
+    if include_organ and offset == 0:
+        typer.echo(
+            f"Drawbar Organs ({len(organ)}): {', '.join(organ) if organ else 'none'}"
+        )
     if include_kits and offset == 0:
         typer.echo(
             f"vibewhl Procedural Kits ({len(kits)}): {', '.join(kits) if kits else 'none'}"
@@ -2712,6 +2838,12 @@ def sounds(
     if include_wavetables and offset == 0:
         typer.echo(
             f"Bundled Wavetables ({len(wavetables)}): {', '.join(wavetables) if wavetables else 'none'}"
+        )
+    if include_sfx and offset == 0:
+        typer.echo(f"Faust SFX ({len(sfx)}): {', '.join(sfx) if sfx else 'none'}")
+    if include_foley and offset == 0:
+        typer.echo(
+            f"Procedural Foley ({len(foley)}): {', '.join(foley) if foley else 'none'}"
         )
     if include_samples:
         if offset == 0:

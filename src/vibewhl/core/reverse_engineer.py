@@ -21,6 +21,7 @@ import numpy as np
 from scipy import optimize, signal, sparse
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import normalize_stereo_array
 
 _DEFAULT_FFT_SIZES: tuple[int, ...] = (512, 1024, 4096)
 _NOTE_NAMES: tuple[str, ...] = (
@@ -76,32 +77,55 @@ def analyze_reference_timbre(
 
     from vibewhl.core.analysis import estimate_pitch_key_tempo
 
-    data = (
-        buf.data if isinstance(buf, AudioBuffer) else np.asarray(buf, dtype=np.float32)
-    ).astype(np.float32, copy=False)
-    if data.ndim == 1:
-        mono = data
-        mid, side = mono, np.zeros_like(mono)
-    else:
-        mid = 0.5 * (data[0] + data[1])
-        side = 0.5 * (data[0] - data[1])
-        mono = mid
+    data = normalize_stereo_array(buf, dtype=np.float32)
+    if data.shape[1] == 0:
+        return {
+            "estimated_bpm": 0.0,
+            "key_center_pc": _NOTE_NAMES[0],
+            "musical_key": "C major",
+            "f0_hz": None,
+            "nearest_midi_note": None,
+            "cents_deviation": None,
+            "pitch_confidence": 0.0,
+            "hp_ratio_db": 0.0,
+            "spectral_centroid_hz": 0.0,
+            "rolloff_85_hz": 0.0,
+            "sm_db": 0.0,
+        }
+    mid = 0.5 * (data[0] + data[1])
+    side = 0.5 * (data[0] - data[1])
+    mono = mid
 
     # Shared full-clip pitch, key (with major/minor mode), and tempo estimation (no 12 s cap)
     pkt = estimate_pitch_key_tempo(mono, sample_rate=sample_rate)
 
-    # Cap HPSS to 12 s for snappy harmonic/percussive separation
+    # Cap HPSS to 12 s for snappy harmonic/percussive separation; zero-pad very short clips
     max_n = min(mono.size, int(12 * sample_rate))
     seg = mono[:max_n]
-    y_h, y_p = librosa.effects.hpss(seg)
+    n_fft_feat = 2048
+    if seg.size < n_fft_feat:
+        seg_padded = np.pad(seg, (0, n_fft_feat - seg.size))
+    else:
+        seg_padded = seg
+    y_h, y_p = librosa.effects.hpss(seg_padded, n_fft=n_fft_feat)
+    y_h = y_h[: seg.size]
+    y_p = y_p[: seg.size]
     h_rms = float(np.sqrt(np.mean(y_h**2)) + 1e-12)
     p_rms = float(np.sqrt(np.mean(y_p**2)) + 1e-12)
     hp_ratio_db = float(20.0 * np.log10(h_rms / p_rms))
 
-    cent = float(np.mean(librosa.feature.spectral_centroid(y=seg, sr=sample_rate)))
+    cent = float(
+        np.mean(
+            librosa.feature.spectral_centroid(
+                y=seg_padded, sr=sample_rate, n_fft=n_fft_feat
+            )
+        )
+    )
     rolloff = float(
         np.mean(
-            librosa.feature.spectral_rolloff(y=seg, sr=sample_rate, roll_percent=0.85)
+            librosa.feature.spectral_rolloff(
+                y=seg_padded, sr=sample_rate, n_fft=n_fft_feat, roll_percent=0.85
+            )
         )
     )
     sm_db = float(
@@ -199,8 +223,11 @@ def _get_lowpass_sos(crossover_hz: float, sample_rate: int = SAMPLE_RATE) -> np.
 
 def _stft_complex(mono: np.ndarray, n_fft: int) -> np.ndarray:
     hop = max(1, n_fft // 4)
+    x = mono.astype(np.float64, copy=False)
+    if x.size < n_fft:
+        x = np.pad(x, (0, n_fft - x.size))
     _, _, zxx = signal.stft(
-        mono.astype(np.float64, copy=False),
+        x,
         fs=SAMPLE_RATE,
         nperseg=n_fft,
         noverlap=n_fft - hop,
@@ -340,20 +367,8 @@ def mrstft_mel_loss(
     alpha_s: float = 0.25,
 ) -> dict[str, float]:
     """Compute paper Eq. (20-21) A-weighted MRSTFT Mel loss across L/R, Mid, and Side."""
-    p = (
-        pred.data
-        if isinstance(pred, AudioBuffer)
-        else np.asarray(pred, dtype=np.float32)
-    )
-    t = (
-        target.data
-        if isinstance(target, AudioBuffer)
-        else np.asarray(target, dtype=np.float32)
-    )
-    if p.ndim == 1:
-        p = np.vstack([p, p])
-    if t.ndim == 1:
-        t = np.vstack([t, t])
+    p = normalize_stereo_array(pred, dtype=np.float32)
+    t = normalize_stereo_array(target, dtype=np.float32)
     n = min(p.shape[1], t.shape[1])
     if n < 64:
         return {"total": 0.0, "l_lr": 0.0, "l_m": 0.0, "l_s": 0.0}
@@ -374,11 +389,14 @@ def mrstft_mel_loss(
 
 def stereo_metrics(buf: AudioBuffer | np.ndarray) -> dict[str, float]:
     """Compute Side/Mid ratio (dB), phase correlation, sub (<120Hz) correlation, and centroid (Hz)."""
-    data = (
-        buf.data if isinstance(buf, AudioBuffer) else np.asarray(buf, dtype=np.float32)
-    ).astype(np.float64, copy=False)
-    if data.ndim == 1:
-        data = np.vstack([data, data])
+    data = normalize_stereo_array(buf, dtype=np.float64)
+    if data.shape[1] == 0:
+        return {
+            "sm_db": 0.0,
+            "phase_corr": 0.0,
+            "sub_corr": 0.0,
+            "centroid_hz": 0.0,
+        }
     left, right = data[0], data[1]
     mid = 0.5 * (left + right)
     side = 0.5 * (left - right)
@@ -673,12 +691,31 @@ def reverse_engineer_mix(
     if not stems:
         raise ValueError("stems must be non-empty.")
 
-    n_samples = min(target.num_samples, *(s.num_samples for s in stems.values()))
-    tgt = target.data[:, :n_samples].astype(np.float64, copy=False)
-    stem_arrs = {
-        k: v.data[:, :n_samples].astype(np.float64, copy=False)
-        for k, v in stems.items()
+    tgt_full = normalize_stereo_array(target, dtype=np.float64)
+    stems_norm = {
+        k: normalize_stereo_array(v, dtype=np.float64) for k, v in stems.items()
     }
+    n_samples = min(tgt_full.shape[1], *(s.shape[1] for s in stems_norm.values()))
+    if n_samples == 0:
+        neutral_loss = {"total": 0.0, "l_lr": 0.0, "l_m": 0.0, "l_s": 0.0}
+        neutral_metrics = {
+            "sm_db": 0.0,
+            "phase_corr": 0.0,
+            "sub_corr": 0.0,
+            "centroid_hz": 0.0,
+        }
+        return ReverseEngineerResult(
+            nodes=[],
+            mix=AudioBuffer.silence(0),
+            base_loss=dict(neutral_loss),
+            full_loss=dict(neutral_loss),
+            pruned_loss=dict(neutral_loss),
+            pruning_ratio=0.0,
+            target_metrics=dict(neutral_metrics),
+            mix_metrics=dict(neutral_metrics),
+        )
+    tgt = tgt_full[:, :n_samples]
+    stem_arrs = {k: v[:, :n_samples] for k, v in stems_norm.items()}
     names = list(stem_arrs)
 
     # Precompute target STFT spectra once for fast evaluation.
@@ -761,11 +798,18 @@ def reverse_engineer_mix(
     tgt_mid_opt = 0.5 * (tgt[0, :opt_n] + tgt[1, :opt_n])
     env_step = max(64, round(0.02 * SAMPLE_RATE))
     n_env = opt_n // env_step
-    tgt_env = np.sqrt(
-        np.mean(tgt_mid_opt[: n_env * env_step].reshape(n_env, env_step) ** 2, axis=1)
-        + 1e-12
-    )
-    tgt_env_z = (tgt_env - float(np.mean(tgt_env))) / (float(np.std(tgt_env)) + 1e-9)
+    if n_env > 0:
+        tgt_env = np.sqrt(
+            np.mean(
+                tgt_mid_opt[: n_env * env_step].reshape(n_env, env_step) ** 2, axis=1
+            )
+            + 1e-12
+        )
+        tgt_env_z = (tgt_env - float(np.mean(tgt_env))) / (
+            float(np.std(tgt_env)) + 1e-9
+        )
+    else:
+        tgt_env_z = np.zeros(0, dtype=np.float64)
 
     # Precompute per-stem proxy STFTs (L/R) as contiguous float64-viewed 2D matrices so _gain_obj
     # computes weighted sums via fast BLAS dgemv with zero signal.stft calls.
@@ -816,10 +860,15 @@ def reverse_engineer_mix(
         mr = _mrstft_from_lr_stfts(
             lr_stfts, opt_tgt_cache, fft_sizes=opt_fft, n_mels=64, a_weight=True
         )["total"]
-        m_mid = g_lin @ raw_opt_mid_env
-        m_env = np.sqrt(np.mean(m_mid.reshape(n_env, env_step) ** 2, axis=1) + 1e-12)
-        m_env_z = (m_env - float(np.mean(m_env))) / (float(np.std(m_env)) + 1e-9)
-        env_corr = float(np.mean(tgt_env_z * m_env_z))
+        if n_env > 0:
+            m_mid = g_lin @ raw_opt_mid_env
+            m_env = np.sqrt(
+                np.mean(m_mid.reshape(n_env, env_step) ** 2, axis=1) + 1e-12
+            )
+            m_env_z = (m_env - float(np.mean(m_env))) / (float(np.std(m_env)) + 1e-9)
+            env_corr = float(np.mean(tgt_env_z * m_env_z))
+        else:
+            env_corr = 1.0
         # Penalize collapsing groove correlation (keeps drums/staccato bounce upfront!)
         return mr + 0.35 * (1.0 - env_corr)
 

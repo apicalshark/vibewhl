@@ -117,14 +117,23 @@ def test_mixed_curve_and_tension_lane_evaluation() -> None:
 
 
 def test_exp_and_log_safe_fallback_across_zero() -> None:
-    """exp and log segments crossing zero or touching non-positive values never produce NaN/Inf."""
+    """exp and log segments touching zero or negative values use normalized curvature without NaN/Inf."""
     tl = Timeline(bpm=120.0, sample_rate=SAMPLE_RATE)
     n = tl.beats_to_samples(1.0) + 1
+    mid = n // 2
     for curve in ("exp", "log"):
-        for y0, y1 in ((-1.0, 1.0), (0.0, 1.0), (1.0, 0.0), (-12.0, -3.0)):
+        for y0, y1 in (
+            (0.0, 1.0),
+            (1.0, 0.0),
+            (-24.0, 0.0),
+            (0.0, -24.0),
+            (-1.0, 1.0),
+            (1.0, -1.0),
+            (-12.0, -3.0),
+        ):
             lane = AutomationLane(
                 points=[
-                    AutomationPoint(0.0, y0, curve=curve, tension=-0.25),
+                    AutomationPoint(0.0, y0, curve=curve),
                     AutomationPoint(1.0, y1),
                 ],
                 curve="linear",
@@ -136,6 +145,66 @@ def test_exp_and_log_safe_fallback_across_zero() -> None:
             lo, hi = min(y0, y1), max(y0, y1)
             assert float(np.min(out)) >= lo - 1e-5
             assert float(np.max(out)) <= hi + 1e-5
+
+            lin_mid = 0.5 * (y0 + y1)
+            if curve == "exp":
+                if y1 > y0:
+                    assert float(out[mid]) < lin_mid - 1e-2
+                else:
+                    assert float(out[mid]) > lin_mid + 1e-2
+            else:
+                if y1 > y0:
+                    assert float(out[mid]) > lin_mid + 1e-2
+                else:
+                    assert float(out[mid]) < lin_mid - 1e-2
+
+            # Tension warping still produces finite bounded endpoints.
+            lane_t = AutomationLane(
+                points=[
+                    AutomationPoint(0.0, y0, curve=curve, tension=-0.25),
+                    AutomationPoint(1.0, y1),
+                ],
+                curve="linear",
+            )
+            out_t = lane_t.evaluate(tl, n)
+            assert np.all(np.isfinite(out_t))
+            assert float(np.min(out_t)) >= lo - 1e-5
+            assert float(np.max(out_t)) <= hi + 1e-5
+
+    # Exact mathematical inverse on 0.0 -> 1.0 with tension=0.0: s_log(s_exp(u)) == u.
+    from vibewhl.core.automation import _eval_scalar_segment
+
+    u_grid = np.linspace(0.0, 1.0, 21, dtype=np.float64)
+    log_of_exp = np.array(
+        [
+            _eval_scalar_segment(
+                _eval_scalar_segment(float(u), 0.0, 1.0, "exp", 0.0),
+                0.0,
+                1.0,
+                "log",
+                0.0,
+            )
+            for u in u_grid
+        ],
+        dtype=np.float64,
+    )
+    assert np.allclose(log_of_exp, u_grid, atol=1e-12)
+
+    # slice() and shift() on non-positive exp/log lanes match full-lane evaluation.
+    for curve in ("exp", "log"):
+        fade = AutomationLane(
+            points=[
+                AutomationPoint(0.0, -24.0, curve=curve),
+                AutomationPoint(2.0, 0.0),
+            ],
+            curve="linear",
+        )
+        full = fade.evaluate(tl, tl.beats_to_samples(2.0) + 1)
+        sliced = fade.slice(0.5, 1.5, tl)
+        s0 = tl.beats_to_samples(0.5)
+        s1 = tl.beats_to_samples(1.5)
+        sliced_out = sliced.evaluate(tl, s1 - s0)
+        assert np.allclose(sliced_out, full[s0:s1], atol=1e-4)
 
 
 def test_exponential_filter_sweep_through_modulator_fxchain_and_automated_filter() -> (

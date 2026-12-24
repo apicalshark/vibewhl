@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 import numpy as np
@@ -14,7 +15,27 @@ from vibewhl.core.automation import (
     apply_width_curve,
 )
 from vibewhl.core.buffer import AudioBuffer, PanLaw, PanMode
+from vibewhl.core.errors import validate_finite_float
+from vibewhl.core.playlist import Clip, PatternClip
 from vibewhl.core.timeline import NoteEvent, Timeline
+
+
+def _clone_clip_for_attachment(clip: Clip) -> Clip:
+    """Clone a Clip on attachment while preserving FL-style shared Pattern identity."""
+    if isinstance(clip, PatternClip):
+        memo: dict[int, Any] = {id(clip.pattern): clip.pattern}
+        return copy.deepcopy(clip, memo)
+    return copy.deepcopy(clip)
+
+
+def apply_static_gain_db_helper(
+    buf: AudioBuffer, parameter: str, gain_db: float
+) -> AudioBuffer:
+    """Validate finiteness and apply static dB gain when non-zero."""
+    val = validate_finite_float(parameter, gain_db)
+    if abs(val) > 1e-12:
+        return buf.apply_gain_db(val)
+    return buf
 
 
 def apply_width_only_helper(
@@ -30,8 +51,9 @@ def apply_width_only_helper(
         return apply_width_curve(buf, w_curve)
     if width_automation is not None:
         return apply_width_automation(buf, width_automation, tl)
-    if abs(float(static_width) - 1.0) > 1e-6:
-        return buf.apply_width(static_width)
+    width_val = validate_finite_float("width", static_width, min_value=0.0)
+    if abs(width_val - 1.0) > 1e-6:
+        return buf.apply_width(width_val)
     return buf
 
 
@@ -75,13 +97,14 @@ def apply_width_pan_helper(
             pan_l=pan_l,
             pan_r=pan_r,
         )
+    pan_val = validate_finite_float("pan", static_pan, min_value=-1.0, max_value=1.0)
     if (
-        abs(float(static_pan)) > 1e-6
+        abs(pan_val) > 1e-6
         or pan_mode == "dual"
         or (pan_mode == "balance" and eff_law not in ("-3db_compensated", "0db"))
     ):
         return buf.apply_pan(
-            static_pan,
+            pan_val,
             mode=pan_mode,
             pan_law=eff_law,
             pan_l=pan_l,
@@ -187,12 +210,14 @@ def apply_send_gain_helper(
         out = AudioBuffer(
             (src.data.astype(np.float64) * gain[np.newaxis, :]).astype(np.float32)
         )
-    elif not np.isfinite(route.gain_db) or route.gain_db <= -120.0:
-        return AudioBuffer.silence(src.num_samples)
-    elif abs(route.gain_db) > 1e-12:
-        out = src.apply_gain_db(route.gain_db)
-    else:
-        out = src
+    elif curve is None:
+        gain_val = validate_finite_float("SendRoute.gain_db", route.gain_db)
+        if gain_val <= -120.0:
+            return AudioBuffer.silence(src.num_samples)
+        if abs(gain_val) > 1e-12:
+            out = src.apply_gain_db(gain_val)
+        else:
+            out = src
     eff_send_law: PanLaw = (
         route.pan_law if route.pan_law is not None else default_pan_law
     )
@@ -285,3 +310,105 @@ def validate_take_lanes(playlist: Any, report: Any) -> None:
         val_fn = getattr(lane, "validate", None)
         if callable(val_fn):
             report.extend(val_fn(location=f"playlist.take_lanes[{track_name!r}]"))
+
+
+def validate_session_mix_params_helper(session: Any, report: Any) -> None:
+    """Defensively validate finiteness & bounds of Session/Track/Bus/VCA/Send/Sidechain mix params."""
+    from vibewhl.core.errors import (
+        ParameterValidationError,
+        validate_finite_float,
+        validate_optional_finite_float,
+    )
+    from vibewhl.core.routing_types import _normalize_sends
+
+    def _chk(
+        location: str,
+        name: str,
+        value: Any,
+        *,
+        min_value: float | None = None,
+        max_value: float | None = None,
+        strictly_positive: bool = False,
+        optional: bool = False,
+    ) -> None:
+        try:
+            fn = validate_optional_finite_float if optional else validate_finite_float
+            fn(
+                name,
+                value,
+                min_value=min_value,
+                max_value=max_value,
+                strictly_positive=strictly_positive,
+                location=location,
+            )
+        except ParameterValidationError as exc:
+            report.add_error(
+                code="invalid_mix_parameter",
+                location=location,
+                message=str(exc),
+                hint=exc.hint or f"Set {name} to a valid finite number.",
+            )
+
+    _chk("session.master_gain_db", "Session.master_gain_db", session.master_gain_db)
+    _chk(
+        "session.master_width",
+        "Session.master_width",
+        session.master_width,
+        min_value=0.0,
+    )
+    for v_name, vca in session.vca_groups.items():
+        _chk(f"vca:{v_name}.fader_db", "VCAGroup.fader_db", vca.fader_db)
+
+    for kind, mapping in (("track", session.tracks), ("bus", session.buses)):
+        label = "Track" if kind == "track" else "Bus"
+        for name, obj in mapping.items():
+            _chk(f"{kind}:{name}.trim_db", f"{label}.trim_db", obj.trim_db)
+            _chk(f"{kind}:{name}.fader_db", f"{label}.fader_db", obj.fader_db)
+            _chk(f"{kind}:{name}.width", f"{label}.width", obj.width, min_value=0.0)
+            for pan_attr in ("pan", "pan_l", "pan_r"):
+                _chk(
+                    f"{kind}:{name}.{pan_attr}",
+                    f"{label}.{pan_attr}",
+                    getattr(obj, pan_attr),
+                    min_value=-1.0,
+                    max_value=1.0,
+                )
+            try:
+                sends = _normalize_sends(obj.sends)
+            except (TypeError, ValueError):
+                sends = {}
+            for send in sends.values():
+                _chk(
+                    f"{kind}:{name}.sends.{send.target}.gain_db",
+                    "SendRoute.gain_db",
+                    send.gain_db,
+                )
+
+    for idx, route in enumerate(session.sidechains):
+        _chk(
+            f"sidechain[{idx}].threshold_db",
+            "SidechainRoute.threshold_db",
+            route.threshold_db,
+        )
+        for pos_attr in ("ratio", "attack_ms", "release_ms", "freq_hz", "q"):
+            _chk(
+                f"sidechain[{idx}].{pos_attr}",
+                f"SidechainRoute.{pos_attr}",
+                getattr(route, pos_attr),
+                strictly_positive=True,
+            )
+        for nn_attr in ("max_depth_db", "max_cut_db"):
+            _chk(
+                f"sidechain[{idx}].{nn_attr}",
+                f"SidechainRoute.{nn_attr}",
+                getattr(route, nn_attr),
+                min_value=0.0,
+            )
+        for opt_hz in ("low_hz", "high_hz", "key_hp_hz", "key_lp_hz"):
+            _chk(
+                f"sidechain[{idx}].{opt_hz}",
+                f"SidechainRoute.{opt_hz}",
+                getattr(route, opt_hz),
+                strictly_positive=True,
+                optional=True,
+            )

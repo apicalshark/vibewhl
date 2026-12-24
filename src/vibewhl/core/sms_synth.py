@@ -22,6 +22,7 @@ import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
+from vibewhl.core.dsp import normalize_stereo_array, safe_sosfilt
 
 
 class _Float32STFTPlan:
@@ -257,7 +258,9 @@ def _analyze_channel(
     zxx: np.ndarray | None = None,
 ) -> SMSChannelModel:
     n_samples = mono.size
-    target_rms = float(np.sqrt(np.mean(mono.astype(np.float64) ** 2)))
+    target_rms = (
+        float(np.sqrt(np.mean(mono.astype(np.float64) ** 2))) if n_samples > 0 else 0.0
+    )
     # Buffers shorter than one FFT (or hop > n_fft) are zero-padded to one frame
     # and hop is clamped so analysis always proceeds.
     hop_length = int(min(max(1, hop_length), n_fft))
@@ -447,15 +450,9 @@ def analyze_sms(
     f_max_hz: float | None = None,
 ) -> SMSModel:
     """Analyze a stereo audio buffer into a parametric Mid/Side SMS model (zero raw audio/phase stored)."""
-    data = (
-        buf.data if isinstance(buf, AudioBuffer) else np.asarray(buf, dtype=np.float32)
-    ).astype(np.float64, copy=False)
-    if data.ndim == 1:
-        mid = data
-        side = np.zeros_like(data)
-    else:
-        mid = 0.5 * (data[0] + data[1])
-        side = 0.5 * (data[0] - data[1])
+    data = normalize_stereo_array(buf, dtype=np.float64)
+    mid = 0.5 * (data[0] + data[1])
+    side = 0.5 * (data[0] - data[1])
 
     mid_m = _analyze_channel(
         mid,
@@ -517,6 +514,8 @@ def synthesize_sms(
     normalize_peak: bool = True,
 ) -> AudioBuffer:
     """Resynthesize a stereo 48 kHz `AudioBuffer` purely from an `SMSModel` via shared-seed Fast Griffin-Lim."""
+    if model.mid.n_samples <= 0 or model.side.n_samples <= 0:
+        return AudioBuffer.silence(0)
     y_mid = _synthesize_channel(
         model.mid,
         sample_rate=model.sample_rate,
@@ -545,6 +544,33 @@ def synthesize_sms(
     return AudioBuffer.from_array(out.astype(np.float32), sample_rate=model.sample_rate)
 
 
+def _safe_crossover_lowpass(sos_lp: np.ndarray, data: np.ndarray) -> np.ndarray:
+    """Apply zero-phase Butterworth lowpass safely for arbitrarily short arrays."""
+    from scipy import signal
+
+    n = int(data.shape[1])
+    if n == 0:
+        return data.copy()
+    default_padlen = 3 * (2 * int(sos_lp.shape[0]) + 1)
+    if n > default_padlen:
+        return signal.sosfiltfilt(sos_lp, data, axis=1)
+    if n > 1:
+        return signal.sosfiltfilt(sos_lp, data, axis=1, padlen=n - 1)
+    return safe_sosfilt(sos_lp, data, axis=1)
+
+
+def _validate_crossover_hz(crossover_hz: float, sample_rate: int) -> float:
+    sr = int(sample_rate)
+    if sr <= 0:
+        raise ValueError(f"sample_rate must be > 0, got {sample_rate}")
+    fc = float(crossover_hz)
+    if not np.isfinite(fc) or not (0.0 < fc < 0.5 * sr):
+        raise ValueError(
+            f"crossover_hz must satisfy 0 < crossover_hz < {0.5 * sr}, got {crossover_hz}"
+        )
+    return fc
+
+
 def analyze_multires_sms(
     buf: AudioBuffer | np.ndarray,
     *,
@@ -562,16 +588,11 @@ def analyze_multires_sms(
     """Analyze a stereo clip into a 2-band Multi-Resolution SMS model."""
     from scipy import signal
 
-    data = (
-        buf.data if isinstance(buf, AudioBuffer) else np.asarray(buf, dtype=np.float32)
-    ).astype(np.float64, copy=False)
-    if data.ndim == 1:
-        data = np.vstack([data, data])
+    fc = _validate_crossover_hz(crossover_hz, sample_rate)
+    data = normalize_stereo_array(buf, dtype=np.float64)
 
-    sos_lp = signal.butter(
-        4, float(crossover_hz), btype="lowpass", fs=sample_rate, output="sos"
-    )
-    low_sig = signal.sosfiltfilt(sos_lp, data, axis=1)
+    sos_lp = signal.butter(4, fc, btype="lowpass", fs=sample_rate, output="sos")
+    low_sig = _safe_crossover_lowpass(sos_lp, data)
     high_sig = data - low_sig
 
     low_model = analyze_sms(
@@ -612,27 +633,49 @@ def synthesize_multires_sms(
     """Resynthesize a stereo 48 kHz `AudioBuffer` from a 2-band `MultiResSMSModel`."""
     from scipy import signal
 
-    low_buf = synthesize_sms(
-        model.low, seed=seed, gl_iters=low_gl_iters, normalize_peak=False
+    fc = _validate_crossover_hz(model.crossover_hz, model.sample_rate)
+    if model.low.mid.n_samples <= 0 or model.high.mid.n_samples <= 0:
+        return AudioBuffer.silence(0)
+
+    # Synthesize raw band channels at model.sample_rate so the crossover filter
+    # runs at fs=model.sample_rate and AudioBuffer.from_array resamples once.
+    y_low_m = _synthesize_channel(
+        model.low.mid, sample_rate=model.sample_rate, seed=seed, gl_iters=low_gl_iters
     )
-    high_buf = synthesize_sms(
-        model.high, seed=seed + 503, gl_iters=high_gl_iters, normalize_peak=False
+    y_low_s = _synthesize_channel(
+        model.low.side, sample_rate=model.sample_rate, seed=seed, gl_iters=low_gl_iters
     )
-    n = min(low_buf.num_samples, high_buf.num_samples)
-    sos_lp = signal.butter(
-        4, float(model.crossover_hz), btype="lowpass", fs=SAMPLE_RATE, output="sos"
+    y_hi_m = _synthesize_channel(
+        model.high.mid,
+        sample_rate=model.sample_rate,
+        seed=seed + 503,
+        gl_iters=high_gl_iters,
     )
-    low_clean = signal.sosfiltfilt(
-        sos_lp, low_buf.data[:, :n].astype(np.float64), axis=1
+    y_hi_s = _synthesize_channel(
+        model.high.side,
+        sample_rate=model.sample_rate,
+        seed=seed + 503,
+        gl_iters=high_gl_iters,
     )
-    high_raw = high_buf.data[:, :n].astype(np.float64)
-    high_clean = high_raw - signal.sosfiltfilt(sos_lp, high_raw, axis=1)
+    n_raw = min(y_low_m.size, y_low_s.size, y_hi_m.size, y_hi_s.size)
+    if n_raw == 0:
+        return AudioBuffer.silence(0)
+    low_raw = np.vstack(
+        [y_low_m[:n_raw] + y_low_s[:n_raw], y_low_m[:n_raw] - y_low_s[:n_raw]]
+    )
+    high_raw = np.vstack(
+        [y_hi_m[:n_raw] + y_hi_s[:n_raw], y_hi_m[:n_raw] - y_hi_s[:n_raw]]
+    )
+
+    sos_lp = signal.butter(4, fc, btype="lowpass", fs=model.sample_rate, output="sos")
+    low_clean = _safe_crossover_lowpass(sos_lp, low_raw)
+    high_clean = high_raw - _safe_crossover_lowpass(sos_lp, high_raw)
 
     out = low_clean + high_clean
     peak = float(np.max(np.abs(out)))
     if peak > 0.99:
         out *= 0.99 / peak
-    return AudioBuffer(out.astype(np.float32))
+    return AudioBuffer.from_array(out.astype(np.float32), sample_rate=model.sample_rate)
 
 
 @dataclass
@@ -680,13 +723,8 @@ def analyze_joint_stereo_sms(
     sample_rate: int = SAMPLE_RATE,
 ) -> JointStereoSMSModel:
     """Analyze stereo audio into 4-way L/R/M/S SMS models + band-level IPD spatial cues."""
-    data = (
-        buf.data if isinstance(buf, AudioBuffer) else np.asarray(buf, dtype=np.float32)
-    ).astype(np.float64, copy=False)
-    if data.ndim == 1:
-        l_sig, r_sig = data, data
-    else:
-        l_sig, r_sig = data[0], data[1]
+    data = normalize_stereo_array(buf, dtype=np.float64)
+    l_sig, r_sig = data[0], data[1]
     m_sig = 0.5 * (l_sig + r_sig)
     s_sig = 0.5 * (l_sig - r_sig)
 
@@ -774,6 +812,8 @@ def synthesize_joint_stereo_sms(
     n_fft = model.left.n_fft
     hop = model.left.hop_length
     n_samples = model.left.n_samples
+    if n_samples <= 0:
+        return AudioBuffer.silence(0)
     n_bins = n_fft // 2 + 1
     n_frames = model.left.peak_bins.shape[0]
     plan = _Float32STFTPlan(n_fft=n_fft, hop_length=hop, n_samples=n_samples)

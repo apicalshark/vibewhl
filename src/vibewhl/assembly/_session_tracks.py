@@ -1,11 +1,13 @@
 """Session mixin: _SessionTracksMixin."""
 
+import copy
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
+from vibewhl.assembly._session_mix_helpers import _clone_clip_for_attachment
 from vibewhl.assembly._session_models import (
     ModulationRoute,
     SendsSpec,
@@ -85,6 +87,7 @@ class _SessionTracksMixin(_SessionMixinHost):
         solo: bool = False,
         overlap_mode: OverlapMode = "crossfade",
         overwrite: bool = False,
+        isolate: bool = True,
     ) -> Track:
         """Add a Track from a pre-rendered buffer (v1/v2), an instrument, and/or clips.
 
@@ -121,6 +124,8 @@ class _SessionTracksMixin(_SessionMixinHost):
                 raise TypeError(
                     f"add_track() clips must be Clip instances, got {type(c).__name__}"
                 )
+        if isolate:
+            clip_list = [_clone_clip_for_attachment(c) for c in clip_list]
         if pattern is not None:
             pat = (
                 pattern
@@ -154,6 +159,21 @@ class _SessionTracksMixin(_SessionMixinHost):
                 )
             trim_db = float(gain_db)
         offset_samples = self.timeline.beats_to_samples(offset_beats)
+        if isolate:
+            if fx is not None:
+                fx = fx.clone() if hasattr(fx, "clone") else copy.deepcopy(fx)
+            if midi_fx is not None:
+                midi_fx = (
+                    midi_fx.clone()
+                    if hasattr(midi_fx, "clone")
+                    else copy.deepcopy(midi_fx)
+                )
+            if volume_automation is not None:
+                volume_automation = copy.deepcopy(volume_automation)
+            if pan_automation is not None:
+                pan_automation = copy.deepcopy(pan_automation)
+            if width_automation is not None:
+                width_automation = copy.deepcopy(width_automation)
         track = Track(
             name=name,
             audio=audio,
@@ -496,6 +516,7 @@ class _SessionTracksMixin(_SessionMixinHost):
         clip: Clip | str | None = None,
         *,
         track: str | None = None,
+        isolate: bool = True,
     ) -> Clip:
         """Place a clip on a track's Playlist lane (track must exist).
 
@@ -511,6 +532,8 @@ class _SessionTracksMixin(_SessionMixinHost):
             raise KeyError(
                 f"Unknown track '{resolved_track}'. Add it with add_track() first."
             )
+        if isolate:
+            resolved_clip = _clone_clip_for_attachment(resolved_clip)
         return self.playlist.add_clip(resolved_track, resolved_clip)
 
     def remove_clip(self, track_name: str, clip: Clip | int) -> Clip:
@@ -566,8 +589,9 @@ class _SessionTracksMixin(_SessionMixinHost):
                 track_lane=lane_name if pattern.tracks else None,
                 midi_fx=midi_fx,
             )
-            self.add_clip(target_track, clip)
-            placed.append(clip)
+            attached = self.add_clip(target_track, clip)
+            assert isinstance(attached, PatternClip)
+            placed.append(attached)
         return placed
 
     def _merged_clips(self, track: Track) -> list[Clip]:

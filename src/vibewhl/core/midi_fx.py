@@ -9,6 +9,7 @@ Pure-Python, deterministic MIDI event transformers that operate on
 
 from __future__ import annotations
 
+import copy
 import inspect
 import math
 from collections.abc import Callable, Mapping, Sequence
@@ -19,6 +20,7 @@ import numpy as np
 
 from vibewhl.core._chain_protocol import StageChainMixin
 from vibewhl.core.catalog import Param
+from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent
 from vibewhl.core.validation import ValidationIssue
 from vibewhl.theory.harmony import CHORD_INTERVALS, Key
@@ -1718,8 +1720,50 @@ class MidiFXStage:
             raise KeyError(
                 f"MIDI FX stage '{self.name}' has no parameter '{param}'. Available: {avail}"
             )
+        if self._is_builtin and self.method_name is not None:
+            validator = _BUILTIN_MIDI_FX_VALIDATORS.get(self.method_name)
+            if validator is not None:
+                candidate = dict(self.params)
+                candidate[param] = value
+                try:
+                    param_errors = validator(**candidate)
+                except TypeError as exc:
+                    raise ParameterValidationError(
+                        f"MIDI FX stage '{self.name}' invalid parameter '{param}': {exc}",
+                        parameter=f"{self.name}.{param}",
+                        value=value,
+                        hint="Check parameter names and values for this MIDI FX stage.",
+                        location=f"{self.name}.{param}",
+                    ) from exc
+                if param_errors:
+                    err_param, message, hint = param_errors[0]
+                    raise ParameterValidationError(
+                        message,
+                        parameter=f"{self.name}.{err_param}",
+                        value=value,
+                        hint=hint,
+                        location=f"{self.name}.{err_param}",
+                    )
         self.params[param] = value
         return self
+
+    def clone(self) -> MidiFXStage:
+        """Return an independent deep copy of this MIDI FX stage."""
+        return copy.deepcopy(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> MidiFXStage:
+        cls = type(self)
+        cloned = cls.__new__(cls)
+        memo[id(self)] = cloned
+        cloned.processor = copy.deepcopy(self.processor, memo)
+        cloned.name = str(self.name)
+        cloned.enabled = bool(self.enabled)
+        cloned.seed = self.seed
+        cloned.method_name = self.method_name
+        cloned.params = copy.deepcopy(self.params, memo)
+        cloned._is_builtin = bool(self._is_builtin)
+        cloned._stream_aware = bool(self._stream_aware)
+        return cloned
 
     def inspect(self) -> dict[str, Any]:
         """Return a read-only dictionary snapshot of this stage's configuration."""
@@ -1875,6 +1919,16 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
     def __init__(self, *, seed: int = 0) -> None:
         self._stages: list[MidiFXStage] = []
         self.seed: int = int(seed)
+
+    def clone(self) -> MidiFXChain:
+        """Return an independent deep copy of this MIDI FX chain."""
+        return copy.deepcopy(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> MidiFXChain:
+        cloned = type(self)(seed=self.seed)
+        memo[id(self)] = cloned
+        cloned._stages = [copy.deepcopy(stage, memo) for stage in self._stages]
+        return cloned
 
     @classmethod
     def stage_method_names(cls) -> frozenset[str]:

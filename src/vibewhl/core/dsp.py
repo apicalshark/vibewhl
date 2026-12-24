@@ -27,8 +27,15 @@ SILENCE_FLUSH_THRESHOLD: float = 1e-20
 
 _JIT_KERNEL_CACHE: dict[str, Any] = {}
 
-WarpMode = Literal["beats", "tones", "texture", "complex", "repitch"]
-VALID_WARP_MODES: tuple[str, ...] = ("beats", "tones", "texture", "complex", "repitch")
+WarpMode = Literal["beats", "tones", "texture", "complex", "complex_pro", "repitch"]
+VALID_WARP_MODES: tuple[str, ...] = (
+    "beats",
+    "tones",
+    "texture",
+    "complex",
+    "complex_pro",
+    "repitch",
+)
 
 _RUBBERBAND_WARP_PRESETS: dict[str, dict[str, Any]] = {
     "beats": {
@@ -74,6 +81,7 @@ __all__ = [
     "_varispeed_stretch",
     "flush_subnormals",
     "measure_true_peak_dbtp",
+    "normalize_stereo_array",
     "prepare_loudness_frames",
     "rbj_section_coeffs",
     "safe_lfilter",
@@ -82,6 +90,44 @@ __all__ = [
     "time_stretch",
     "timevarying_biquad_run",
 ]
+
+
+def normalize_stereo_array(
+    audio: AudioBuffer | np.ndarray,
+    *,
+    dtype: Any = np.float32,
+) -> np.ndarray:
+    """Normalize ``AudioBuffer`` or 1-D/2-D audio array to stereo ``(2, N)``.
+
+    Matches :meth:`AudioBuffer.from_array` channel-inference rules:
+    - ``AudioBuffer`` -> ``audio.data``
+    - 1-D ``(N,)`` -> duplicated to ``(2, N)``
+    - 2-D ``(2, N)`` -> ``(2, N)``
+    - 2-D ``(N, 2)`` -> transposed to ``(2, N)``
+    - 2-D ``(1, N)`` or ``(N, 1)`` -> duplicated to ``(2, N)``
+    Raises ``ValueError`` for other dimensions or channel counts.
+    """
+    if isinstance(audio, AudioBuffer):
+        return audio.data.astype(dtype, copy=False)
+    arr = np.asarray(audio, dtype=dtype)
+    if arr.ndim == 1:
+        return np.vstack([arr, arr])
+    if arr.ndim == 2:
+        if arr.shape[0] == 2:
+            return arr
+        if arr.shape[1] == 2:
+            return arr.T
+        if arr.shape[0] == 1:
+            return np.vstack([arr[0], arr[0]])
+        if arr.shape[1] == 1:
+            mono = arr[:, 0]
+            return np.vstack([mono, mono])
+        raise ValueError(
+            f"Expected mono or stereo 2-D audio array, got shape {arr.shape}"
+        )
+    raise ValueError(
+        f"Expected 1-D or 2-D audio array, got {arr.ndim}-D array with shape {arr.shape}"
+    )
 
 
 def flush_subnormals(

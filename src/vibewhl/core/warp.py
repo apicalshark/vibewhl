@@ -23,8 +23,14 @@ from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 if TYPE_CHECKING:
     from vibewhl.core.timeline import Timeline
 
-WarpMode = Literal["beats", "tones", "complex", "repitch"]
-VALID_WARP_MODES: tuple[WarpMode, ...] = ("beats", "tones", "complex", "repitch")
+WarpMode = Literal["beats", "tones", "complex", "complex_pro", "repitch"]
+VALID_WARP_MODES: tuple[WarpMode, ...] = (
+    "beats",
+    "tones",
+    "complex",
+    "complex_pro",
+    "repitch",
+)
 
 _ANALYSIS_CACHE_MAX = 32
 _ONSET_CACHE: OrderedDict[tuple[bytes, int, int, int], tuple[int, ...]] = OrderedDict()
@@ -41,12 +47,16 @@ class WarpMarker:
     dest_beat: float
 
     def __post_init__(self) -> None:
-        if float(self.source_sec) < 0.0:
+        src = float(self.source_sec)
+        dst = float(self.dest_beat)
+        if not math.isfinite(src) or src < 0.0:
             raise ValueError(
-                f"WarpMarker.source_sec must be >= 0, got {self.source_sec}"
+                f"WarpMarker.source_sec must be finite and >= 0, got {self.source_sec}"
             )
-        if float(self.dest_beat) < 0.0:
-            raise ValueError(f"WarpMarker.dest_beat must be >= 0, got {self.dest_beat}")
+        if not math.isfinite(dst) or dst < 0.0:
+            raise ValueError(
+                f"WarpMarker.dest_beat must be finite and >= 0, got {self.dest_beat}"
+            )
 
 
 def validate_warp_mode(mode: str) -> WarpMode:
@@ -398,69 +408,107 @@ def _stretch_beats_data(
     weight = np.zeros(dst_len, dtype=np.float64)
 
     n_segs = len(boundaries) - 1
+    seg_bounds: list[tuple[int, int, int, int]] = []
     for i in range(n_segs):
         s0 = boundaries[i]
         s1 = boundaries[i + 1]
         d0 = round(s0 * dst_len / n)
         d1 = round(s1 * dst_len / n) if i < n_segs - 1 else dst_len
+        seg_bounds.append((s0, s1, d0, d1))
+
+    # True interior overlap widths bounded to half the shorter adjacent segment
+    overlaps = [0] * (n_segs + 1)
+    for b in range(1, n_segs):
+        prev_dst = seg_bounds[b - 1][3] - seg_bounds[b - 1][2]
+        next_dst = seg_bounds[b][3] - seg_bounds[b][2]
+        ov = min(xf_max, prev_dst // 2, next_dst // 2)
+        overlaps[b] = ov if ov > 1 else 0
+
+    for i, (s0, s1, d0, d1) in enumerate(seg_bounds):
         seg_src_len = s1 - s0
         seg_dst_len = d1 - d0
         if seg_src_len <= 0 or seg_dst_len <= 0:
             continue
 
+        ov_l = overlaps[i] // 2
+        ov_r = overlaps[i + 1] - (overlaps[i + 1] // 2)
+        ext_d0 = max(0, d0 - ov_l)
+        ext_d1 = min(dst_len, d1 + ov_r)
+        left_pad_dst = d0 - ext_d0
+        right_pad_dst = ext_d1 - d1
+        ext_dst_len = ext_d1 - ext_d0
+
         seg_data = data[:, s0:s1]
-        # Preserve attack transient at 1.0x speed, stretch sustain tail
+        # Preserve attack transient at 1.0x speed anchored at d0, stretch sustain tail
         t_len = min(trans_max, seg_src_len // 2, seg_dst_len)
+        tail_dst_total = (seg_dst_len - t_len) + right_pad_dst
         if seg_dst_len <= t_len or seg_src_len - t_len < 64:
             # Speedup shorter than transient or very short slice: trim/complex cleanly
-            if seg_dst_len <= seg_src_len:
-                rendered = seg_data[:, :seg_dst_len].astype(np.float64, copy=True)
+            core_dst_len = seg_dst_len + right_pad_dst
+            ext_s1 = min(
+                n, s1 + round(right_pad_dst * (seg_src_len / float(seg_dst_len)))
+            )
+            src_piece = data[:, s0:ext_s1]
+            if core_dst_len <= src_piece.shape[1]:
+                core = src_piece[:, :core_dst_len].astype(np.float64, copy=True)
             else:
-                rendered = _stretch_complex_data(
-                    seg_data,
-                    seg_src_len / float(seg_dst_len),
-                    target_samples=seg_dst_len,
+                core = _stretch_complex_data(
+                    src_piece,
+                    src_piece.shape[1] / float(core_dst_len),
+                    target_samples=core_dst_len,
                     preferred_n_fft=1024,
                 ).astype(np.float64)
         else:
-            tail_src = seg_data[:, t_len:]
-            tail_dst_len = seg_dst_len - t_len
-            tail_rate = tail_src.shape[1] / float(tail_dst_len)
+            base_tail_dst = max(1, seg_dst_len - t_len)
+            tail_rate_nom = (seg_src_len - t_len) / float(base_tail_dst)
+            ext_s1 = min(n, s1 + round(right_pad_dst * tail_rate_nom))
+            tail_src = data[:, s0 + t_len : ext_s1]
+            tail_rate = tail_src.shape[1] / float(tail_dst_total)
             tail_stretched = _stretch_complex_data(
                 tail_src,
                 tail_rate,
-                target_samples=tail_dst_len,
+                target_samples=tail_dst_total,
                 preferred_n_fft=1024,
             ).astype(np.float64)
             # Short crossfade between unstretched transient and stretched tail
-            join_xf = min(64, t_len // 2, tail_dst_len // 2)
-            rendered = np.empty((2, seg_dst_len), dtype=np.float64)
-            rendered[:, :t_len] = seg_data[:, :t_len]
-            rendered[:, t_len:] = tail_stretched
+            join_xf = min(64, t_len // 2, tail_dst_total // 2)
+            core = np.empty((2, t_len + tail_dst_total), dtype=np.float64)
+            core[:, :t_len] = seg_data[:, :t_len]
+            core[:, t_len:] = tail_stretched
             if join_xf > 1 and t_len + join_xf <= seg_src_len:
                 ramp = 0.5 * (
                     1.0 - np.cos(np.linspace(0.0, np.pi, join_xf, dtype=np.float64))
                 )
-                rendered[:, t_len : t_len + join_xf] = (
+                core[:, t_len : t_len + join_xf] = (
                     seg_data[:, t_len : t_len + join_xf] * (1.0 - ramp)[np.newaxis, :]
                     + tail_stretched[:, :join_xf] * ramp[np.newaxis, :]
                 )
 
-        # Hann fade edges at interior slice boundaries for click-free overlap-add
-        win = np.ones(seg_dst_len, dtype=np.float64)
-        xf_l = min(xf_max, seg_dst_len // 4) if i > 0 else 0
-        xf_r = min(xf_max, seg_dst_len // 4) if i < n_segs - 1 else 0
-        if xf_l > 1:
-            win[:xf_l] = 0.5 * (
-                1.0 - np.cos(np.linspace(0.0, np.pi, xf_l, dtype=np.float64))
+        if left_pad_dst > 0:
+            pre_s0 = max(0, s0 - left_pad_dst)
+            pre_data = data[:, pre_s0:s0].astype(np.float64, copy=False)
+            rendered = np.zeros((2, ext_dst_len), dtype=np.float64)
+            if pre_data.shape[1] > 0:
+                rendered[:, left_pad_dst - pre_data.shape[1] : left_pad_dst] = pre_data
+            rendered[:, left_pad_dst:] = core[:, : ext_dst_len - left_pad_dst]
+        else:
+            rendered = core[:, :ext_dst_len]
+
+        # Complementary Hann fade-in / fade-out across true overlapping regions
+        win = np.ones(ext_dst_len, dtype=np.float64)
+        fade_in_n = min(overlaps[i], ext_dst_len)
+        fade_out_n = min(overlaps[i + 1], ext_dst_len)
+        if fade_in_n > 1:
+            win[:fade_in_n] *= 0.5 * (
+                1.0 - np.cos(np.linspace(0.0, np.pi, fade_in_n, dtype=np.float64))
             )
-        if xf_r > 1:
-            win[-xf_r:] = 0.5 * (
-                1.0 + np.cos(np.linspace(0.0, np.pi, xf_r, dtype=np.float64))
+        if fade_out_n > 1:
+            win[-fade_out_n:] *= 0.5 * (
+                1.0 + np.cos(np.linspace(0.0, np.pi, fade_out_n, dtype=np.float64))
             )
 
-        out[:, d0:d1] += rendered * win[np.newaxis, :]
-        weight[d0:d1] += win
+        out[:, ext_d0:ext_d1] += rendered * win[np.newaxis, :]
+        weight[ext_d0:ext_d1] += win
 
     nonzero = weight > 1e-8
     out[:, nonzero] /= weight[np.newaxis, nonzero]
@@ -533,7 +581,7 @@ def time_stretch_buffer(
     """Time-stretch ``buf`` using the selected elastic warp mode.
 
     ``rate > 1.0`` plays faster (shorter); ``rate < 1.0`` plays slower (longer).
-    Supported modes: ``'beats'``, ``'tones'``, ``'complex'``, ``'repitch'``.
+    Supported modes: ``'beats'``, ``'tones'``, ``'complex'``, ``'complex_pro'``, ``'repitch'``.
     """
     r = float(rate)
     if r <= 0.0 or not math.isfinite(r):
@@ -559,6 +607,9 @@ def time_stretch_buffer(
         out = _stretch_beats_data(buf.data, r, target_samples=dst_len)
     elif warp_mode == "tones":
         out = _stretch_tones_data(buf.data, r, target_samples=dst_len)
+    elif warp_mode == "complex_pro":
+        stretched = _stretch_complex_data(buf.data, r, target_samples=dst_len)
+        out = _apply_cepstral_formant_envelope(buf.data, stretched)
     else:
         out = _stretch_complex_data(buf.data, r, target_samples=dst_len)
     return AudioBuffer(out)
@@ -577,11 +628,16 @@ def _apply_cepstral_formant_envelope(
     Preserves vocal/melodic formants when ``formant_shift_semitones == 0.0``, or warps
     the formant envelope frequency axis by ``2 ** (formant_shift_semitones / 12.0)``.
     """
-    n = int(orig_data.shape[1])
-    if n == 0:
+    n_orig = int(orig_data.shape[1])
+    out_n = int(shifted_data.shape[1])
+    if n_orig < 16 or out_n < 16:
         return shifted_data.astype(np.float32, copy=True)
 
-    fft_n, hop = _choose_fft_params(n, preferred_n_fft=n_fft)
+    fft_n, hop = _choose_fft_params(min(n_orig, out_n), preferred_n_fft=n_fft)
+    if n_orig < fft_n:
+        orig_data = np.pad(orig_data, ((0, 0), (0, fft_n - n_orig)))
+    if out_n < fft_n:
+        shifted_data = np.pad(shifted_data, ((0, 0), (0, fft_n - out_n)))
     noverlap = fft_n - hop
     eps = 1e-7
 
@@ -637,10 +693,6 @@ def _apply_cepstral_formant_envelope(
         padded=True,
     )
 
-    n_frames = min(x_l.shape[1], y_l.shape[1])
-    x_l, x_r = x_l[:, :n_frames], x_r[:, :n_frames]
-    y_l, y_r = y_l[:, :n_frames], y_r[:, :n_frames]
-
     # Shared stereo RMS magnitude for envelope extraction keeps stereo balance stable
     mag_x = np.sqrt(0.5 * (np.abs(x_l) ** 2 + np.abs(x_r) ** 2)) + eps
     mag_y = np.sqrt(0.5 * (np.abs(y_l) ** 2 + np.abs(y_r) ** 2)) + eps
@@ -650,6 +702,21 @@ def _apply_cepstral_formant_envelope(
 
     env_x = np.fft.rfft(cep_x * lifter[:, np.newaxis], n=fft_n, axis=0).real
     env_y = np.fft.rfft(cep_y * lifter[:, np.newaxis], n=fft_n, axis=0).real
+
+    # Align source formant envelope along time axis when lengths differ (e.g. complex_pro stretch)
+    n_x_frames = env_x.shape[1]
+    n_y_frames = env_y.shape[1]
+    if n_x_frames != n_y_frames and n_y_frames > 0:
+        if n_x_frames <= 1:
+            env_x = np.repeat(env_x, n_y_frames, axis=1)
+        else:
+            src_pos = np.linspace(
+                0.0, float(n_x_frames - 1), n_y_frames, dtype=np.float64
+            )
+            lo_t = np.floor(src_pos).astype(np.int64)
+            hi_t = np.minimum(lo_t + 1, n_x_frames - 1)
+            frac_t = (src_pos - lo_t)[np.newaxis, :]
+            env_x = (1.0 - frac_t) * env_x[:, lo_t] + frac_t * env_x[:, hi_t]
 
     if abs(f_ratio - 1.0) > 1e-4:
         src_bins = np.clip(bin_idx / f_ratio, 0.0, float(n_bins - 1))
@@ -680,7 +747,7 @@ def _apply_cepstral_formant_envelope(
         noverlap=noverlap,
         boundary=True,
     )
-    out = _pad_or_trim_array(np.vstack([out_l, out_r]), n)
+    out = _pad_or_trim_array(np.vstack([out_l, out_r]), out_n)
     return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
 
@@ -760,6 +827,8 @@ def apply_warp_markers(
 
     src_times = np.array([float(m[0]) for m in markers], dtype=np.float64)
     dst_times = np.array([float(m[1]) for m in markers], dtype=np.float64)
+    if not np.all(np.isfinite(src_times)) or not np.all(np.isfinite(dst_times)):
+        raise ValueError("AudioClip warp_markers values must be finite")
     if (
         src_times[0] < 0.0
         or dst_times[0] < 0.0
@@ -952,6 +1021,10 @@ def rebase_warp_markers(
     """
     if len(markers) < 2:
         raise ValueError("rebase_warp_markers requires at least 2 markers")
+    if not math.isfinite(float(window_start_dst)) or not math.isfinite(
+        float(window_end_dst)
+    ):
+        raise ValueError("window_start_dst and window_end_dst must be finite")
     if window_end_dst <= window_start_dst:
         raise ValueError(
             f"window_end_dst ({window_end_dst}) must be > window_start_dst ({window_start_dst})"
@@ -959,6 +1032,8 @@ def rebase_warp_markers(
 
     src_arr = np.array([float(m[0]) for m in markers], dtype=np.float64)
     dst_arr = np.array([float(m[1]) for m in markers], dtype=np.float64)
+    if not np.all(np.isfinite(src_arr)) or not np.all(np.isfinite(dst_arr)):
+        raise ValueError("rebase_warp_markers marker coordinates must be finite")
 
     lo = max(float(window_start_dst), float(dst_arr[0]))
     hi = min(float(window_end_dst), float(dst_arr[-1]))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -175,6 +176,20 @@ class ParallelFX:
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
         return self.process(buf)
+
+    def clone(self) -> ParallelFX:
+        """Return an independent deep copy of this ParallelFX rack."""
+        return copy.deepcopy(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> ParallelFX:
+        cloned = ParallelFX(
+            [copy.deepcopy(branch, memo) for branch in self.chains],
+            list(self.weights),
+            enabled=self.enabled,
+            mix=self.mix,
+        )
+        memo[id(self)] = cloned
+        return cloned
 
 
 _PLUGIN_ATTR_MAP: dict[str, str] = {
@@ -383,3 +398,133 @@ _PARAM_ALIASES: dict[str, dict[str, str]] = {
     "stereo_width": {"stereo_width": "width"},
     "tape_warmth": {"tape_warmth": "warmth", "drive": "warmth"},
 }
+
+
+def clone_stage_processor_helper(
+    stage: Any,
+    params: dict[str, Any],
+    overrides: dict[str, float] | None,
+    memo: dict[int, Any] | None,
+    original_methods: dict[str, Any],
+    build_method_fn: Any,
+    rebuild_plugin_fn: Any,
+) -> Any:
+    """Build a fresh, state-isolated processor for ``FXStage.fresh_stage`` / ``__deepcopy__``."""
+    if isinstance(stage.processor, ParallelFX):
+        cloned_chains = [
+            copy.deepcopy(branch, memo) if memo is not None else copy.deepcopy(branch)
+            for branch in stage.processor.chains
+        ]
+        new_weights = list(stage.processor.weights)
+        for raw_key, val in (overrides or {}).items():
+            key = stage.param_name(raw_key)
+            w_idx = stage._parse_parallel_weight_index(key)
+            if w_idx is not None:
+                if not (0 <= w_idx < len(new_weights)):
+                    raise KeyError(
+                        f"ParallelFX stage '{stage.name}' weight index {w_idx} out of range"
+                    )
+                new_weights[w_idx] = float(val)
+        return ParallelFX(
+            cloned_chains,
+            new_weights,
+            enabled=stage.processor.enabled,
+            mix=stage.processor.mix,
+        )
+    if overrides:
+        return stage.make_processor(overrides)
+    if stage.method_name is not None and stage.method_name in original_methods:
+        return build_method_fn(stage.method_name, dict(params))[0]
+    if stage.is_plugin:
+        return rebuild_plugin_fn(stage.processor, stage.plugin_config, {})
+    if hasattr(stage.processor, "clone") and callable(stage.processor.clone):
+        return stage.processor.clone()
+    try:
+        return (
+            copy.deepcopy(stage.processor, memo)
+            if memo is not None
+            else copy.deepcopy(stage.processor)
+        )
+    except (TypeError, AttributeError):
+        return stage.processor
+
+
+def deepcopy_fx_stage_helper(
+    stage: Any,
+    memo: dict[int, Any],
+    capture_plugin_config_fn: Any,
+) -> Any:
+    """Deep-copy an FXStage while preserving memo registration and isolating DSP state."""
+    cls: Any = type(stage)
+    cloned = cls.__new__(cls)
+    memo[id(stage)] = cloned
+    params = copy.deepcopy(stage.params, memo)
+    processor = stage._clone_processor(params, overrides=None, memo=memo)
+    plugin_cfg = (
+        capture_plugin_config_fn(processor)
+        if stage.is_plugin
+        else copy.deepcopy(stage.plugin_config, memo)
+    )
+    cloned.processor = processor
+    cloned.is_plugin = bool(stage.is_plugin)
+    cloned.name = str(stage.name)
+    cloned.enabled = bool(stage.enabled)
+    cloned.mix = float(stage.mix)
+    cloned.method_name = stage.method_name
+    cloned.params = params
+    cloned.plugin_config = plugin_cfg
+    cloned.stream_safe = bool(stage.stream_safe)
+    return cloned
+
+
+def fresh_stage_helper(
+    stage: Any,
+    overrides: dict[str, float] | None,
+    capture_plugin_config_fn: Any,
+) -> Any:
+    """Build a fresh FXStage with optional parameter overrides and isolated DSP state."""
+    params = copy.deepcopy(stage.params)
+    next_enabled = stage.enabled
+    next_mix = stage.mix
+    if isinstance(params.get("weights"), list):
+        params["weights"] = list(params["weights"])
+    for raw_key, value in (overrides or {}).items():
+        key = stage.param_name(raw_key)
+        if key == "enabled":
+            next_enabled = bool(float(value) >= 0.5)
+            continue
+        if stage._is_stage_mix_param(key):
+            next_mix = float(np.clip(float(value), 0.0, 1.0))
+            continue
+        w_idx = stage._parse_parallel_weight_index(key)
+        if w_idx is not None:
+            assert isinstance(stage.processor, ParallelFX)
+            if not (0 <= w_idx < len(stage.processor.weights)):
+                raise KeyError(
+                    f"ParallelFX stage '{stage.name}' weight index {w_idx} out of range"
+                )
+            if isinstance(params.get("weights"), list) and w_idx < len(
+                params["weights"]
+            ):
+                params["weights"][w_idx] = float(value)
+            continue
+        if key not in params:
+            raise KeyError(f"FX stage '{stage.name}' has no parameter '{raw_key}'.")
+        params[key] = stage._resolve_value(str(raw_key), key, float(value))
+    processor = stage._clone_processor(params, overrides=overrides)
+    plugin_cfg = (
+        capture_plugin_config_fn(processor)
+        if stage.is_plugin
+        else copy.deepcopy(stage.plugin_config)
+    )
+    return type(stage)(
+        processor=processor,
+        is_plugin=stage.is_plugin,
+        name=stage.name,
+        enabled=next_enabled,
+        mix=next_mix,
+        method_name=stage.method_name,
+        params=params,
+        plugin_config=plugin_cfg,
+        stream_safe=stage.stream_safe,
+    )

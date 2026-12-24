@@ -11,6 +11,7 @@ from vibewhl.assembly._session_models import (
 )
 from vibewhl.core.modulation import (
     _modulator_base_param,
+    _resolve_modulator_param,
 )
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
@@ -19,6 +20,35 @@ if TYPE_CHECKING:
     from vibewhl.assembly._session_typing import _SessionMixinHost
 else:
     _SessionMixinHost = object
+
+
+_UNIVERSAL_TARGET_PREFIXES: tuple[str, ...] = (
+    "track:",
+    "bus:",
+    "aux:",
+    "vca:",
+    "post_master_fx:",
+    "post_master:",
+    "master:",
+    "mod:",
+    "modulator:",
+)
+_BARE_UNIVERSAL_OWNERS: tuple[str, ...] = (
+    "master",
+    "post_master",
+    "post_master_fx",
+)
+
+
+def _has_universal_target_prefix(target: str) -> bool:
+    """Return True if ``target`` already carries a universal namespace prefix or bare master owner."""
+    low = str(target).strip().lower()
+    if low.startswith(_UNIVERSAL_TARGET_PREFIXES):
+        return True
+    return any(
+        low == owner or low.startswith((owner + ".", owner + ":"))
+        for owner in _BARE_UNIVERSAL_OWNERS
+    )
 
 
 class _SessionTargetsMixin(_SessionMixinHost):
@@ -281,7 +311,10 @@ class _SessionTargetsMixin(_SessionMixinHost):
                     raise ValueError(
                         f"Modulator target '{raw_target}' is missing a parameter name"
                     )
-                return "mod", mod_name, "param", mod_param
+                canonical_param = _resolve_modulator_param(
+                    self.modulators[mod_name], mod_param
+                )
+                return "mod", mod_name, "param", canonical_param
             else:
                 forced = "bus" if tag == "aux" else tag
                 raw = raw[m.end() :]
