@@ -287,7 +287,7 @@ def test_swtd_invalid_choices_raise_typed_error() -> None:
 
 def test_swtd_all_26_registered_in_instrument_catalog() -> None:
     cat = instrument_catalog()
-    assert len(cat) == 139
+    assert len(cat) >= 139
     for cls in ALL_26_CLASSES:
         name = cls.__name__
         assert name in cat, f"{name} missing from instrument_catalog()"

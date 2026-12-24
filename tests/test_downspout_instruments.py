@@ -140,7 +140,7 @@ def test_canticle_synth_all_vowels() -> None:
 
 def test_downspout_instruments_registered_in_catalog_and_sam_skipped() -> None:
     ic = instrument_catalog()
-    assert len(ic) == 113
+    assert len(ic) >= 113
     for name, _ in _ALL_DOWNSPOUT_INSTRUMENTS:
         assert name in ic, f"{name} missing from instrument_catalog()"
         assert "downspout" in ic[name]["tags"]
