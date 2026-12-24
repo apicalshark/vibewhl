@@ -70,6 +70,7 @@ vibewhl/
 │   │   ├── timeline.py             # BPM, bars/beats <-> exact sample index conversion, `Timeline`, `CCEvent`, `PitchBendEvent`
 │   │   ├── automation.py           # Breakpoint `AutomationLane`, `AutomationPoint`, volume/pan/width curves
 │   │   ├── aquanode_modular.py     # `AquanodeModularPatch` audio/CV/MIDI graph engine (feedback + mutate/breed) & 11 CV/LFO/EG blocks (`SkewLFO`, `DrawLFO`, `RandomSweep`, `DXEnvelope`, `DXPitchEG`, `AnalogEG`, `CurveCV`, `SlewLimiter`, `PitchQuantizer`, `SampleAndHold`, `StateMorph`)
+│   │   ├── downspout_midi.py       # 30 MIT-licensed Downspout generative MIDI, modulation, retuning, SMF scribe & polyphonic audio-to-MIDI processors (`ArpgenMidi`, `BassgenMidi`, `CadenceMidi`, `ConductorMidi`, `CounterpointerMidi`, `DriftMidi`, `DrumgenMidi`, `GhostMidi`, `HarmonicAtlasMidi`, `LifeformMidi`, `MarkovMidi`, `MelevolveMidi`, `MelgenMidi`, `MnemosyneMidi`, `OracleMidi`, `PadseqMidi`, `PolymeterMidi`, `SproutMidi`, `WormsMidi`, `XoxoloMidi`, `GaterMidi`, `GremlinDriverMidi`, `GroundMidi`, `LumaMidi`, `MMixMidi`, `MidiScribe`, `MixgenMidi`, `PolyscribeAudioToMidi`, `RetuneMidi`, `SidecarMidi`)
 │   │   ├── modulation.py           # `LFO`, `ADSRModulator`, `EnvelopeFollower`, `StepModulator`, `MacroKnob`, `ModulationGraph`
 │   │   ├── midi_fx.py              # `MidiFXChain` non-destructive MIDI FX processing
 │   │   ├── midi_fx_rack.py         # `MidiFXRack`, `MidiFXRackChain`, `MidiMacroMapping`, MPE expression & session players
@@ -139,6 +140,8 @@ vibewhl/
 │   │   ├── aquanode_synths_ext.py  # 22 clean-room extended Aquanode VA/hybrid/additive/wavetable synths (`AM20Synth`, `AquaVibrioSynth`, `AquanovaSynth`, `AquatiqueSynth`, `AdditiveKeysSynth`, `PhizmoSynth`, `VitaSynth`, `VirtualK5Synth`, `ReflexSynth`, `SupersawSynth`, `GrowlSynth`, `DualVCOSynth`, `PhaseDistortSynth`, `FormantFMSynth`, `ChordWavetableSynth`, `AdditiveWavetableSynth`, `WavetableMorphSynth`, `WavefoldSynth`, `SyncOscSynth`, `WarpOscSynth`, `SoftPadSynth`, `SummerWindsSynth`)
 │   │   ├── aquanode_physical.py    # 12 clean-room Aquanode physical modeling engines (`AcousticGuitarSynth`, `ElectricGuitarSynth`, `CelloSynth`, `StringsSectionSynth`, `ClarinetSynth`, `WindSynth`, `SitarSynth`, `BowedSynth`, `PluckHarpSynth`, `DrawbarOrganSynth`, `ElectricPianoSynth`, `PianoModelSynth`)
 │   │   ├── aquanode_drums.py       # 15 clean-room Aquanode drum, sampler & resynthesis engines (`Acid303Synth`, `Drum808Synth`, `Drum909Synth`, `AquaDrumkitSynth`, `CoveGrooveSynth`, `DrumResynthesizerSynth`, `DrumMorpherSynth`, `GrainFreezeSynth`, `GranulateSynth`, `FrequencyDrawerSynth`, `SampleFoundrySynth`, `MultipartSamplerSynth`, `RawDataSynth`, `SlicerSynth`, `PhraseMakerSynth`)
+│   │   ├── downspout_physical_drums.py # 14 MIT-licensed Downspout physical-modeling & percussion engines (`BoreSynth`, `BubblesSynth`, `CanticleSynth`, `ClatterSynth`, `DownspoutDrumkitSynth`, `FontanaSynth`, `MokaSynth`, `MonochordSynth`, `PlankSynth`, `QuartetSynth`, `SyrinxSynth`, `ThumperSynth`, `TopsSynth`, `WheelhouseSynth`)
+│   │   ├── downspout_synths.py     # 14 MIT-licensed Downspout synth & sampler engines (`BasilicoSynth`, `CampioneSynth`, `FathomSynth`, `FloozySynth`, `GenieSynth`, `GremlinSynth`, `MagnetoSynth`, `MosaicSynth`, `PaddySynth`, `PrattSynth`, `SnatchSynth`, `StrataSynth`, `TrajectorySynth`, `TuneySynth`)
 │   │   ├── faust_synths.py         # 86 Faust synths (`SYNTH_PRESETS`: `supersaw`, `reese_bass`, `fm_bell`, `pluck`, `acid_303`, etc.; browse via `vibewhl sounds` / `vibewhl catalog`)
 │   │   ├── faust_world.py          # World physical-modeling & modal Faust presets (`WORLD_SYNTH_PRESETS`)
 │   │   ├── faust_sfx.py            # 8 Faust SFX: riser, downlifter, sub_drop, impact, laser, wind, vinyl_crackle, shimmer
@@ -178,7 +181,7 @@ vibewhl/
 │   └── assembly/                   # Layer 3: multi-backend orchestration, discovery catalogs, registry, workflow, and `.dawproject` interchange
 │       ├── session.py              # Session (`trim_db`/`fader_db`, `replace_track`, `remove_track`, `Session.validate()`, `Session.inspect()`, `Session.inspect_text()`, `list_targets()`), Track, Bus -> Render Bundle
 │       ├── dawproject.py           # Pure-Python `.dawproject` v1.0 XML/ZIP import and export
-│       ├── catalog.py              # `instrument_catalog()` (85 instruments), `effect_catalog()` (220 FX stages), `subsystem_catalog()`, `studio_catalog()`, `CatalogRegistry`
+│       ├── catalog.py              # `instrument_catalog()` (113 instruments), `effect_catalog()` (220 FX stages), `subsystem_catalog()`, `studio_catalog()`, `CatalogRegistry`
 │       ├── aquanode_palettes.py    # Curated Aquatic, Ambient, Dub & Colorbass studio palettes (`AQUANODE_PALETTES`, `AquanodePalette`, `get_aquanode_palette`, `list_aquanode_palettes`)
 │       ├── registry.py             # `InstrumentRegistry` & `get_instrument_registry()`
 │       ├── presets.py              # Multi-instrument `build_instrument_from_preset()` and preset assembly helpers

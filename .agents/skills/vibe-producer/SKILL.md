@@ -20,7 +20,7 @@ Use this workflow whenever composing, arranging, mixing, or mastering a track wi
   - Attach real MIDI expression: `sustain_pedal_events(...)` (CC64) on piano and `expression_swell(...)` (CC11) on strings/winds/brass (import both from `vibewhl.core`), and shape MIDI non-destructively with `MidiFXChain` (`from vibewhl.core import MidiFXChain`)!
 
 ## 2. Genre-Matched Sound Banks & Dry Stem Rendering
-- Discover available engines, presets, and FX stages before composing via `uv run vibewhl catalog` (85 instrument engines, 220 FX stages across 117 `FX_STAGE_REGISTRY` stages), `uv run vibewhl sounds` (86 Faust `Synth` presets, 35 procedural drum presets, plus `physical` and `spectral` presets), and `uv run vibewhl banks` (21 offline starter SFZ patches, 69 downloadable SFZ banks).
+- Discover available engines, presets, and FX stages before composing via `uv run vibewhl catalog` (113 instrument engines, 220 FX stages across 117 `FX_STAGE_REGISTRY` stages), `uv run vibewhl sounds` (86 Faust `Synth` presets, 35 procedural drum presets, plus `physical` and `spectral` presets), and `uv run vibewhl banks` (21 offline starter SFZ patches, 69 downloadable SFZ banks).
 - Match the soundbank palette to the genre using the 8 `GENRE_PALETTES` in `vibewhl.instruments` (`uv run vibewhl genres`, preview with `uv run vibewhl fetch-genre <genre> --dry-run` or `uv run vibewhl fetch-assets --dry-run`, or download with `uv run vibewhl fetch-genre <genre>`):
   - **`orchestral`**: `salamander-piano`, `sso`, `vsco2-ce` (pure acoustic film score / classical / anime OST).
   - **`rock`**: `virtuosity-drums`, `karoryfer-black-green-guitars`, `karoryfer-growlybass`, `salamander-piano` (+ optional `warm_lead`/`lush_pad`).
