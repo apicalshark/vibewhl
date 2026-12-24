@@ -17,6 +17,7 @@ class _LazyScipySignal:
 signal: Any = _LazyScipySignal()
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import asymmetric_smooth_axis1
 from vibewhl.fx.validation import (
     validate_hz,
     validate_int_range,
@@ -213,11 +214,13 @@ def spectral_denoise(
 
         # Temporal smoothing across frames to suppress musical noise.
         if smooth > 0.0 and n_frames > 1:
-            g_time = np.empty_like(g_raw)
-            g_time[:, 0] = g_raw[:, 0]
-            one_minus_s = 1.0 - smooth
-            for t in range(1, n_frames):
-                g_time[:, t] = smooth * g_time[:, t - 1] + one_minus_s * g_raw[:, t]
+            g_time, _ = signal.lfilter(
+                np.array([1.0 - smooth], dtype=np.float64),
+                np.array([1.0, -smooth], dtype=np.float64),
+                g_raw,
+                axis=1,
+                zi=g_raw[:, :1] * smooth,
+            )
         else:
             g_time = g_raw
 
@@ -522,10 +525,12 @@ def de_reverb(
 
         # Track exponential late-reverb energy delayed by early_frames.
         reverb_est = np.zeros_like(power)
-        one_minus_b = 1.0 - beta
-        for t in range(early_frames, n_frames):
-            reverb_est[:, t] = (
-                beta * reverb_est[:, t - 1] + one_minus_b * power[:, t - early_frames]
+        if n_frames > early_frames:
+            reverb_est[:, early_frames:] = signal.lfilter(
+                np.array([1.0 - beta], dtype=np.float64),
+                np.array([1.0, -beta], dtype=np.float64),
+                power[:, : n_frames - early_frames],
+                axis=1,
             )
 
         # Inter-frame second-order phase coherence: stationary sinusoids have
@@ -540,10 +545,13 @@ def de_reverb(
             valid_c = denom > 1e-18
             inst_coh = np.zeros_like(denom)
             inst_coh[valid_c] = np.clip(cross.real[valid_c] / denom[valid_c], 0.0, 1.0)
-            coh[:, 2:] = inst_coh
             # Light temporal smoothing of coherence so steady tones stay locked
-            for t in range(2, n_frames):
-                coh[:, t] = 0.65 * coh[:, t - 1] + 0.35 * coh[:, t]
+            coh[:, 2:] = signal.lfilter(
+                np.array([0.35], dtype=np.float64),
+                np.array([1.0, -0.65], dtype=np.float64),
+                inst_coh,
+                axis=1,
+            )
 
         diffuseness = np.clip(1.0 - coh, 0.0, 1.0)
         # Gate subtraction by decay state and diffuseness:
@@ -561,15 +569,10 @@ def de_reverb(
         g_raw = g_floor + (1.0 - g_floor) * g_mag
 
         # Asymmetric temporal gain smoothing: fast attack for new direct onsets, smooth release for tails.
-        g_smooth = np.empty_like(g_raw)
-        g_smooth[:, 0] = g_raw[:, 0]
-        for t in range(1, n_frames):
-            prev = g_smooth[:, t - 1]
-            curr = g_raw[:, t]
-            rising = curr > prev
-            g_smooth[:, t] = np.where(
-                rising, 0.2 * prev + 0.8 * curr, 0.65 * prev + 0.35 * curr
-            )
+        if n_frames > 1:
+            g_smooth = asymmetric_smooth_axis1(g_raw, 0.2, 0.65)
+        else:
+            g_smooth = g_raw
 
         # Light 3-bin frequency smoothing to avoid narrow-band ringing.
         if n_bins >= 3:

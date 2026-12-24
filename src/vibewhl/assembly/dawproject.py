@@ -2729,7 +2729,7 @@ def export_dawproject(
                 local_wav = tmp_root / Path(arc_path).name
                 subtype = "FLOAT" if buf.peak_dbfs() > 0.0 else "PCM_24"
                 buf.save_wav(local_wav, subtype=subtype)
-                zf.write(local_wav, arcname=arc_path)
+                zf.write(local_wav, arcname=arc_path, compress_type=zipfile.ZIP_STORED)
 
     return report
 

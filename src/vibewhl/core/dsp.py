@@ -80,6 +80,7 @@ __all__ = [
     "_timevarying_biquad_kernel",
     "_timevarying_biquad_run",
     "_varispeed_stretch",
+    "asymmetric_smooth_axis1",
     "flush_subnormals",
     "measure_true_peak_dbtp",
     "normalize_stereo_array",
@@ -236,6 +237,50 @@ def _asymmetric_ar_envelope_blocks(
         ),
         dtype=np.float64,
     )
+
+
+def _asymmetric_smooth_axis1_kernel(
+    arr: np.ndarray,
+    a_att: float,
+    a_rel: float,
+) -> np.ndarray:
+    n_rows = arr.shape[0]
+    n_cols = arr.shape[1]
+    out = np.empty((n_rows, n_cols), dtype=np.float64)
+    if n_cols == 0:
+        return out
+    b_att = 1.0 - a_att
+    b_rel = 1.0 - a_rel
+    for r in range(n_rows):
+        prev = arr[r, 0]
+        out[r, 0] = prev
+        for t in range(1, n_cols):
+            curr = arr[r, t]
+            if curr > prev:
+                prev = a_att * prev + b_att * curr
+            else:
+                prev = a_rel * prev + b_rel * curr
+            out[r, t] = prev
+    return out
+
+
+def asymmetric_smooth_axis1(
+    arr: np.ndarray,
+    a_att: float,
+    a_rel: float,
+) -> np.ndarray:
+    """Run 2-D asymmetric 1-pole smoothing along axis 1 (JIT-compiled when available)."""
+    arr_c = np.ascontiguousarray(arr, dtype=np.float64)
+    if arr_c.ndim != 2:
+        from vibewhl.core.errors import ParameterValidationError
+
+        raise ParameterValidationError(
+            f"asymmetric_smooth_axis1 expects 2-D array, got {arr_c.ndim}-D"
+        )
+    if arr_c.shape[1] <= 1:
+        return arr_c.copy()
+    kernel = _get_jit_kernel(_asymmetric_smooth_axis1_kernel)
+    return np.asarray(kernel(arr_c, float(a_att), float(a_rel)), dtype=np.float64)
 
 
 from vibewhl.core._biquad import _rbj_section_coeffs as rbj_section_coeffs

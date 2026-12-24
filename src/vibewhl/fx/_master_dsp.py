@@ -9,6 +9,7 @@ Extracted out of ``vibewhl.fx.master`` so ``vibewhl.fx.chain`` can wrap
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import lru_cache
 
 import numpy as np
 import soxr
@@ -66,6 +67,42 @@ def get_master_bus() -> Callable[..., AudioBuffer]:
     return _MASTER_BUS_FN
 
 
+@lru_cache(maxsize=64)
+def _lr4_lp_sos(fc: float) -> np.ndarray:
+    """Cached 2-section SOS for causal 4th-order Linkwitz-Riley low-pass."""
+    from scipy import signal
+
+    sos = signal.butter(2, float(fc), btype="lowpass", fs=SAMPLE_RATE, output="sos")
+    return np.ascontiguousarray(np.vstack((sos, sos)), dtype=np.float64)
+
+
+@lru_cache(maxsize=64)
+def _lr4_hp_sos(fc: float) -> np.ndarray:
+    """Cached 2-section SOS for causal 4th-order Linkwitz-Riley high-pass."""
+    from scipy import signal
+
+    sos = signal.butter(2, float(fc), btype="highpass", fs=SAMPLE_RATE, output="sos")
+    return np.ascontiguousarray(np.vstack((sos, sos)), dtype=np.float64)
+
+
+@lru_cache(maxsize=64)
+def _lr4_allpass_sos(fc: float) -> np.ndarray:
+    """Cached 1-section SOS for causal LR4 all-pass phase compensator."""
+    from scipy import signal
+
+    sec = signal.butter(2, float(fc), btype="lowpass", fs=SAMPLE_RATE, output="sos")[0]
+    a0, a1, a2 = sec[3], sec[4], sec[5]
+    return np.array([[a2, a1, a0, 1.0, a1, a2]], dtype=np.float64)
+
+
+@lru_cache(maxsize=64)
+def _lr4_lp_allpass_sos(lo_cut: float, hi_cut: float) -> np.ndarray:
+    """Cached fused 3-section SOS combining LR4 low-pass at lo_cut with all-pass at hi_cut."""
+    return np.ascontiguousarray(
+        np.vstack((_lr4_lp_sos(lo_cut), _lr4_allpass_sos(hi_cut))), dtype=np.float64
+    )
+
+
 def _lr4_lp(
     x: np.ndarray,
     fc: float,
@@ -74,11 +111,8 @@ def _lr4_lp(
     flush_threshold: float = SILENCE_FLUSH_THRESHOLD,
 ) -> np.ndarray:
     """Causal 4th-order Linkwitz-Riley low-pass (stacked 2-section SOS)."""
-    from scipy import signal
-
-    sos = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
     return safe_sosfilt(
-        np.vstack((sos, sos)),
+        _lr4_lp_sos(float(fc)),
         x,
         axis=1,
         offset=offset,
@@ -94,11 +128,8 @@ def _lr4_hp(
     flush_threshold: float = SILENCE_FLUSH_THRESHOLD,
 ) -> np.ndarray:
     """Causal 4th-order Linkwitz-Riley high-pass (stacked 2-section SOS)."""
-    from scipy import signal
-
-    sos = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
     return safe_sosfilt(
-        np.vstack((sos, sos)),
+        _lr4_hp_sos(float(fc)),
         x,
         axis=1,
         offset=offset,
@@ -114,13 +145,8 @@ def _lr4_allpass(
     flush_threshold: float = SILENCE_FLUSH_THRESHOLD,
 ) -> np.ndarray:
     """Causal LR4 all-pass phase compensator matching a split at ``fc``."""
-    from scipy import signal
-
-    sec = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")[0]
-    a0, a1, a2 = sec[3], sec[4], sec[5]
-    sos = np.array([[a2, a1, a0, 1.0, a1, a2]], dtype=np.float64)
     return safe_sosfilt(
-        sos,
+        _lr4_allpass_sos(float(fc)),
         x,
         axis=1,
         offset=offset,
@@ -253,21 +279,49 @@ def _apply_3band_mbc(
     ):
         return data.astype(np.float32, copy=True)
 
-    x = data.astype(np.float64, copy=True)
-    # Period-32 impulse train at 1e-200 has spectral energy across DC, mid, and high bands
-    # so float64 LR4 states never decay into subnormals on sparse silent tails, while
-    # rounding to exact 0.0 when cast to float32 on silent prefixes.
-    x[:, 0::32] += 1e-200
+    from scipy import signal
+
+    n = int(data.shape[1])
+    n_ch = int(data.shape[0])
     lo_cut = float(np.clip(low_hz, 30.0, 2000.0))
     hi_cut = float(np.clip(high_hz, max(lo_cut + 100.0, 500.0), 18000.0))
 
-    b_lo_raw = _lr4_lp(x, lo_cut, offset=0.0, flush_threshold=0.0)
-    rest = _lr4_hp(x, lo_cut, offset=0.0, flush_threshold=0.0)
-    b_mid = _lr4_lp(rest, hi_cut, offset=0.0, flush_threshold=0.0).astype(np.float32)
-    b_hi = _lr4_hp(rest, hi_cut, offset=0.0, flush_threshold=0.0).astype(np.float32)
-    b_lo = _lr4_allpass(b_lo_raw, hi_cut, offset=0.0, flush_threshold=0.0).astype(
-        np.float32
-    )
+    # Fused 3-section SOS for low-band LP + hi_cut allpass, processed in 32,768-sample
+    # float64 chunks with carried zi state to keep working set in L2 cache.
+    sos_lo_ap = _lr4_lp_allpass_sos(lo_cut, hi_cut)
+    sos_hp_lo = _lr4_hp_sos(lo_cut)
+    sos_lp_hi = _lr4_lp_sos(hi_cut)
+    sos_hp_hi = _lr4_hp_sos(hi_cut)
+
+    b_lo = np.empty((n_ch, n), dtype=np.float32)
+    b_mid = np.empty((n_ch, n), dtype=np.float32)
+    b_hi = np.empty((n_ch, n), dtype=np.float32)
+
+    zi_lo = np.zeros((sos_lo_ap.shape[0], n_ch, 2), dtype=np.float64)
+    zi_hp = np.zeros((sos_hp_lo.shape[0], n_ch, 2), dtype=np.float64)
+    zi_mid = np.zeros((sos_lp_hi.shape[0], n_ch, 2), dtype=np.float64)
+    zi_hi = np.zeros((sos_hp_hi.shape[0], n_ch, 2), dtype=np.float64)
+
+    chunk = 32768
+    x_buf = np.empty((n_ch, min(chunk, n)), dtype=np.float64)
+    for start in range(0, n, chunk):
+        end = min(start + chunk, n)
+        c_len = end - start
+        x_blk = x_buf[:, :c_len]
+        np.copyto(x_blk, data[:, start:end])
+        # Period-32 impulse train at 1e-200 prevents float64 LR4 subnormals on silent tails
+        # while rounding to exact 0.0 when cast to float32 on silent prefixes.
+        phase = (-start) % 32
+        x_blk[:, phase::32] += 1e-200
+
+        lo_blk, zi_lo = signal.sosfilt(sos_lo_ap, x_blk, axis=1, zi=zi_lo)
+        rest_blk, zi_hp = signal.sosfilt(sos_hp_lo, x_blk, axis=1, zi=zi_hp)
+        mid_blk, zi_mid = signal.sosfilt(sos_lp_hi, rest_blk, axis=1, zi=zi_mid)
+        hi_blk, zi_hi = signal.sosfilt(sos_hp_hi, rest_blk, axis=1, zi=zi_hi)
+
+        b_lo[:, start:end] = lo_blk
+        b_mid[:, start:end] = mid_blk
+        b_hi[:, start:end] = hi_blk
 
     def _comp_band_inplace(
         band: np.ndarray,

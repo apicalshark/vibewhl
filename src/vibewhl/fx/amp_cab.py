@@ -12,7 +12,12 @@ import numpy as np
 
 from vibewhl.core._biquad import coeffs_to_ba, rbj_biquad_coeffs
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.dsp import safe_lfilter, safe_sosfilt
+from vibewhl.core.dsp import (
+    ANTI_DENORMAL_OFFSET,
+    SILENCE_FLUSH_THRESHOLD,
+    safe_lfilter,
+    safe_sosfilt,
+)
 from vibewhl.fx.oversample import (
     oversample_pad_length,
     oversampled_process,
@@ -212,36 +217,107 @@ def _amp_nonlinear_stage(
         else None
     )
 
-    def _process(up: np.ndarray) -> np.ndarray:
-        n_os = up.shape[1]
-        if n_os == env_work.size:
-            rail = env_work[np.newaxis, :]
-        else:
-            t_src = np.linspace(0.0, 1.0, env_work.size, dtype=np.float64)
-            t_dst = np.linspace(0.0, 1.0, n_os, dtype=np.float64)
-            rail = np.interp(t_dst, t_src, env_work)[np.newaxis, :]
+    # Stack adjacent SOS sections into at most 2 contiguous SOS arrays
+    stage1_list = [dc_sos]
+    if couple_sos is not None:
+        stage1_list.append(couple_sos)
+    if miller_sos is not None:
+        stage1_list.append(miller_sos)
+    sos_1 = np.ascontiguousarray(np.vstack(stage1_list), dtype=np.float64)
 
-        # Stage 1: Preamp triode stage(s)
-        y = _asymmetric_triode(up, pre_drive, voicing.asymmetry)
-        y = safe_sosfilt(dc_sos, y, axis=1)
-        if couple_sos is not None:
-            # Interstage coupling filter + Miller capacitance lowpass + second triode stage.
-            y = safe_sosfilt(couple_sos, y, axis=1)
-            if miller_sos is not None:
-                y = safe_sosfilt(miller_sos, y, axis=1)
-            y = _asymmetric_triode(
-                y, 1.0 + 0.35 * math.sqrt(pre_drive), voicing.asymmetry * 0.8
-            )
-            y = safe_sosfilt(dc_sos, y, axis=1)
-
+    sos_2: np.ndarray | None = None
+    if couple_sos is not None:
+        stage2_list = [dc_sos]
         if miller_sos is not None:
-            y = safe_sosfilt(miller_sos, y, axis=1)
+            stage2_list.append(miller_sos)
+        sos_2 = np.ascontiguousarray(np.vstack(stage2_list), dtype=np.float64)
 
-        # Stage 2: Push-pull power amp with dynamic power-supply sag
-        power_in = y * voicing.power_drive
-        return rail * np.tanh(power_in / rail)
+    pre_drive_f32 = np.float32(pre_drive)
+    bias1_f32 = np.float32(voicing.asymmetry * 0.45)
+    tanh_bias1_f32 = np.float32(math.tanh(voicing.asymmetry * 0.45))
+    drive2_f32 = np.float32(1.0 + 0.35 * math.sqrt(pre_drive))
+    bias2_f32 = np.float32(voicing.asymmetry * 0.8 * 0.45)
+    tanh_bias2_f32 = np.float32(math.tanh(voicing.asymmetry * 0.8 * 0.45))
+    power_drive_f32 = np.float32(voicing.power_drive)
 
-    return oversampled_process(x, _process, oversample=os_factor)
+    def _process(up: np.ndarray) -> np.ndarray:
+        n_os = up.shape[0]
+        n_ch = up.shape[1]
+        if n_os == 0:
+            return up
+
+        chunk = 32768
+        zi_1 = np.zeros((sos_1.shape[0], 2, n_ch), dtype=np.float64)
+        zi_2 = (
+            np.zeros((sos_2.shape[0], 2, n_ch), dtype=np.float64)
+            if sos_2 is not None
+            else None
+        )
+        y64_buf = np.empty((min(chunk, n_os), n_ch), dtype=np.float64)
+        abs_buf = np.empty((min(chunk, n_os), n_ch), dtype=np.float64)
+
+        env_n = env_work.size
+        scale = float(env_n - 1) / float(max(1, n_os - 1)) if env_n > 1 else 0.0
+
+        for start in range(0, n_os, chunk):
+            end = min(start + chunk, n_os)
+            c_len = end - start
+            y32 = up[start:end]
+
+            # Chunk-local rail interpolation (avoids full-length linspace/interp)
+            if n_os == env_n:
+                rail = env_work[start:end].astype(np.float32)[:, np.newaxis]
+            elif env_n <= 1:
+                rail_val = np.float32(env_work[0] if env_n == 1 else 1.0)
+                rail = np.full((c_len, 1), rail_val, dtype=np.float32)
+            else:
+                idx_f = np.arange(start, end, dtype=np.float64) * scale
+                i0 = np.floor(idx_f).astype(np.intp)
+                i1 = np.minimum(i0 + 1, env_n - 1)
+                frac = idx_f - i0
+                rail = (env_work[i0] + frac * (env_work[i1] - env_work[i0])).astype(
+                    np.float32
+                )[:, np.newaxis]
+
+            # Stage 1: in-place float32 asymmetric triode waveshaper
+            y32 *= pre_drive_f32
+            y32 += bias1_f32
+            np.tanh(y32, out=y32)
+            y32 -= tanh_bias1_f32
+
+            # Stateful float64 SOS pass 1 with anti-denormal offset & flush
+            y64 = y64_buf[:c_len]
+            ab = abs_buf[:c_len]
+            np.copyto(y64, y32)
+            y64 += ANTI_DENORMAL_OFFSET
+            y64, zi_1 = signal.sosfilt(sos_1, y64, axis=0, zi=zi_1)
+            np.abs(y64, out=ab)
+            np.copyto(y64, 0.0, where=ab < SILENCE_FLUSH_THRESHOLD)
+
+            if sos_2 is not None and zi_2 is not None:
+                # Stage 2: second cascaded triode waveshaper + stateful float64 SOS pass 2
+                y32[...] = y64
+                y32 *= drive2_f32
+                y32 += bias2_f32
+                np.tanh(y32, out=y32)
+                y32 -= tanh_bias2_f32
+
+                np.copyto(y64, y32)
+                y64 += ANTI_DENORMAL_OFFSET
+                y64, zi_2 = signal.sosfilt(sos_2, y64, axis=0, zi=zi_2)
+                np.abs(y64, out=ab)
+                np.copyto(y64, 0.0, where=ab < SILENCE_FLUSH_THRESHOLD)
+
+            # Push-pull power amp with dynamic power-supply sag in-place in float32
+            y32[...] = y64
+            y32 *= power_drive_f32
+            y32 /= rail
+            np.tanh(y32, out=y32)
+            y32 *= rail
+
+        return up
+
+    return oversampled_process(x, _process, oversample=os_factor, frames_first=True)
 
 
 def guitar_amp(

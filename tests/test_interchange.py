@@ -1599,3 +1599,28 @@ def test_dawproject_import_placeholder_instrument_validates_and_renders(
         i.category == "instrument" and "Synth(pluck)" in i.item
         for i in custom_report.approximated
     )
+
+
+def test_dawproject_stores_wav_uncompressed_and_deflates_metadata(
+    tmp_path: Path,
+) -> None:
+    """Embedded WAV entries use ZIP_STORED while XML and JSON sidecar remain ZIP_DEFLATED."""
+    session = Session(bpm=120.0, bars=1.0, title="Compression Check")
+    session.add_track("audio_bed", _sine_buffer(220.0, 0.25))
+
+    archive = tmp_path / "compression_check.dawproject"
+    export_dawproject(session, archive, include_vibewhl_sidecar=True)
+
+    with zipfile.ZipFile(archive, "r") as zf:
+        infos = {info.filename: info for info in zf.infolist()}
+        assert infos["metadata.xml"].compress_type == zipfile.ZIP_DEFLATED
+        assert infos["project.xml"].compress_type == zipfile.ZIP_DEFLATED
+        assert infos["vibewhl/extensions.json"].compress_type == zipfile.ZIP_DEFLATED
+        wav_entries = [
+            info
+            for name, info in infos.items()
+            if name.startswith("audio/") and name.endswith(".wav")
+        ]
+        assert wav_entries, "Expected at least one embedded audio/*.wav entry"
+        for info in wav_entries:
+            assert info.compress_type == zipfile.ZIP_STORED

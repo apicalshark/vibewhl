@@ -6,14 +6,114 @@ share the exact same loudness and true-peak measurement code without circular im
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
 import soxr
 
-from vibewhl.core._denormal import prepare_loudness_frames
+from vibewhl.core._denormal import ANTI_DENORMAL_OFFSET, prepare_loudness_frames
 
 _DEFAULT_SAMPLE_RATE = 48000
+
+
+@lru_cache(maxsize=16)
+def _bs1770_deman_sos(sample_rate: int) -> np.ndarray:
+    """Return exact ITU-R BS.1770-4 DeMan K-weighting 2-section SOS matrix."""
+    sr = float(sample_rate)
+    # Stage 1: high_shelf_DeMan (G=3.99984385397, Q=0.7071752369554193, fc=1681.9744509555319)
+    k1 = float(np.tan(np.pi * 1681.9744509555319 / sr))
+    vh = float(np.power(10.0, 3.99984385397 / 20.0))
+    vb = float(np.power(vh, 0.499666774155))
+    q1 = 0.7071752369554193
+    a0_1 = 1.0 + k1 / q1 + k1 * k1
+    s1 = [
+        (vh + vb * k1 / q1 + k1 * k1) / a0_1,
+        2.0 * (k1 * k1 - vh) / a0_1,
+        (vh - vb * k1 / q1 + k1 * k1) / a0_1,
+        1.0,
+        2.0 * (k1 * k1 - 1.0) / a0_1,
+        (1.0 - k1 / q1 + k1 * k1) / a0_1,
+    ]
+    # Stage 2: high_pass_DeMan (Q=0.5003270373253953, fc=38.13547087613982)
+    k2 = float(np.tan(np.pi * 38.13547087613982 / sr))
+    q2 = 0.5003270373253953
+    a0_2 = 1.0 + k2 / q2 + k2 * k2
+    s2 = [
+        1.0,
+        -2.0,
+        1.0,
+        1.0,
+        2.0 * (k2 * k2 - 1.0) / a0_2,
+        (1.0 - k2 / q2 + k2 * k2) / a0_2,
+    ]
+    return np.array([s1, s2], dtype=np.float64)
+
+
+def _bs1770_integrated_loudness_2d(data: np.ndarray, sample_rate: int) -> float:
+    """Vectorized ITU-R BS.1770-4 DeMan integrated loudness on canonical `(C, N)` arrays."""
+    from scipy import signal
+
+    arr = np.asarray(data, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr[np.newaxis, :]
+    n_ch, n = arr.shape
+    min_frames = max(19200, int(np.ceil(0.4 * sample_rate)))
+    if n < min_frames:
+        padded = np.full((n_ch, min_frames), ANTI_DENORMAL_OFFSET, dtype=np.float64)
+        padded[:, :n] += arr
+        x64 = padded
+        n = min_frames
+    else:
+        x64 = arr + ANTI_DENORMAL_OFFSET
+
+    sos = _bs1770_deman_sos(int(sample_rate))
+    filtered = signal.sosfilt(sos, x64, axis=1)
+
+    t_g = 0.4
+    step = 0.25
+    sr = float(sample_rate)
+    t_sec = n / sr
+    num_blocks = int(np.round((t_sec - t_g) / (t_g * step))) + 1
+    if num_blocks <= 0:
+        return float("-inf")
+
+    j = np.arange(num_blocks, dtype=np.float64)
+    lo = (t_g * (j * step) * sr).astype(np.intp)
+    hi = np.minimum((t_g * (j * step + 1.0) * sr).astype(np.intp), n)
+
+    sq = filtered * filtered
+    cs = np.empty((n_ch, n + 1), dtype=np.float64)
+    cs[:, 0] = 0.0
+    np.cumsum(sq, axis=1, out=cs[:, 1:])
+
+    inv_block = 1.0 / (t_g * sr)
+    z = (cs[:, hi] - cs[:, lo]) * inv_block  # (n_ch, num_blocks)
+
+    gains = np.array([1.0, 1.0, 1.0, 1.41, 1.41][:n_ch], dtype=np.float64)[:, None]
+    z_weighted = z * gains
+    block_sum = np.sum(z_weighted, axis=0)
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        l_j = -0.691 + 10.0 * np.log10(block_sum)
+
+    abs_mask = l_j >= -70.0
+    if not np.any(abs_mask):
+        return float("-inf")
+
+    z_avg_abs = np.mean(z_weighted[:, abs_mask], axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        gamma_r = -0.691 + 10.0 * np.log10(float(np.sum(z_avg_abs))) - 10.0
+
+    rel_mask = (l_j > gamma_r) & (l_j > -70.0)
+    if not np.any(rel_mask):
+        return float("-inf")
+
+    z_avg_rel = np.mean(z_weighted[:, rel_mask], axis=1)
+    total = float(np.sum(z_avg_rel))
+    if total <= 0.0:
+        return float("-inf")
+    return float(-0.691 + 10.0 * np.log10(total))
 
 
 def _extract_stereo_array(buf_or_arr: Any) -> tuple[np.ndarray, int]:
@@ -44,19 +144,26 @@ def measure_integrated_lufs_array(
     peak = float(np.max(np.abs(data)))
     if peak <= 1e-12:
         return float("-inf")
-    if meter is None:
-        import pyloudnorm as pyln
+    if meter is not None:
+        frames = prepare_loudness_frames(_to_frames_channels(data))
+        val = float(meter.integrated_loudness(frames))
+        if np.isfinite(val):
+            return val
+        scale = 0.5 / peak
+        scaled = (data.astype(np.float64) * scale).astype(np.float32)
+        s_frames = prepare_loudness_frames(_to_frames_channels(scaled))
+        val2 = float(meter.integrated_loudness(s_frames))
+        if not np.isfinite(val2):
+            return val2
+        return val2 - 20.0 * float(np.log10(scale))
 
-        meter = pyln.Meter(sample_rate, filter_class="DeMan")
-    frames = prepare_loudness_frames(_to_frames_channels(data))
-    val = float(meter.integrated_loudness(frames))
+    val = _bs1770_integrated_loudness_2d(data, sample_rate)
     if np.isfinite(val):
         return val
     # Sub-gate but non-silent: measure a gained-up copy and subtract the gain.
     scale = 0.5 / peak
     scaled = (data.astype(np.float64) * scale).astype(np.float32)
-    s_frames = prepare_loudness_frames(_to_frames_channels(scaled))
-    val2 = float(meter.integrated_loudness(s_frames))
+    val2 = _bs1770_integrated_loudness_2d(scaled, sample_rate)
     if not np.isfinite(val2):
         return val2
     return val2 - 20.0 * float(np.log10(scale))
