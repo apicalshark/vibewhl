@@ -148,9 +148,7 @@ def test_session_render_caches_trigger_track_assemblies(tmp_path: Path) -> None:
 
     sess.add_bus("drums")
     sess.add_bus("music")
-    sess.add_aux(
-        "verb", fx=FXChain().reverb(room_size=0.3, wet_level=0.2, dry_level=0.8)
-    )
+    sess.add_aux("verb", fx=FXChain().reverb(room_size=0.3, mix=0.2))
 
     sess.add_track("kick", audio=_pulse(dur, 55.0), bus="drums")
     for idx in range(1, 10):

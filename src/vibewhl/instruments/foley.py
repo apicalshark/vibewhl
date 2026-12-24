@@ -261,7 +261,7 @@ def reverse_suck(
 
     dry_buf = AudioBuffer(np.vstack([chord, chord]).astype(np.float32))
     wet_buf = convolve_reverb(
-        dry_buf, preset="concert_hall", wet=1.0, dry=0.15, hp_hz=200.0, lp_hz=3800.0
+        dry_buf, preset="concert_hall", mix=1.0 / 1.15, hp_hz=200.0, lp_hz=3800.0
     )
     rev = wet_buf.data[:, ::-1].astype(np.float64)
     ramp = np.linspace(0.0, 1.0, n, dtype=np.float64)

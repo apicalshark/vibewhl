@@ -154,7 +154,7 @@ vibewhl/
 │   │   ├── amp_cab.py              # `guitar_amp`, `cabinet_ir`, `AMP_MODELS`, `CABINET_PRESETS`
 │   │   ├── vocal_dsp.py            # `pitch_correct`, `formant_shift`, `vocoder`, `vocal_harmonizer`, `vocal_doubler`
 │   │   ├── studio_chains.py        # `goal_knob`, `get_track_chain`, `TRACK_CHAIN_PRESETS`, `de_harsh_eq`, `ducked_dark_echo`, `transient_shaper`
-│   │   ├── oversample.py           # `oversampled_process` reflection-padded soxr oversampling wrapper
+│   │   ├── oversample.py           # Deprecated v0.3.x compatibility shim -> `vibewhl.core.dsp`
 │   │   ├── presets.py              # Lossless `FXChain` <-> `Preset` serialization and allowlisted builders
 │   │   ├── validation.py           # FX parameter & stage validation helpers
 │   │   ├── racks.py                # Deprecated v0.3.x compatibility shim -> `vibewhl.fx.modular`

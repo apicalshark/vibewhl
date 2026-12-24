@@ -63,12 +63,12 @@ from vibewhl.assembly._session_targets import _SessionTargetsMixin
 from vibewhl.assembly._session_tracks import _SessionTracksMixin
 from vibewhl.assembly._session_validation import _SessionValidationMixin
 from vibewhl.core.buffer import PanLaw, validate_pan_law
-from vibewhl.core.meter import MeterMap
 from vibewhl.core.playlist import Playlist
 from vibewhl.core.timeline import Timeline
 from vibewhl.core.validation import ValidationIssue, ValidationReport
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.master import master_bus
+from vibewhl.theory.meter import MeterMap
 
 if TYPE_CHECKING:
     from vibewhl.instruments._tuning import TuningProtocol

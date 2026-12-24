@@ -1483,6 +1483,8 @@ class _CLIRenderProgressReporter:
 
 def _script_asset_resolver_ctx(
     script_resolved: Path,
+    *,
+    allow_external_paths: bool = False,
 ) -> contextlib.AbstractContextManager[Any]:
     """Return an asset resolver context for *script_resolved* if none is active."""
     from vibewhl.core._asset_resolver import (
@@ -1500,6 +1502,7 @@ def _script_asset_resolver_ctx(
     return asset_resolver_context(
         manifest_path=manifest_arg,
         base_dir=script_resolved.parent,
+        allow_external_paths=allow_external_paths,
     )
 
 
@@ -1509,6 +1512,7 @@ def _run_user_script(
     run_name: str = "__main__",
     capture_stdout: bool = False,
     debug: bool = False,
+    allow_external_paths: bool = False,
 ) -> tuple[dict[str, Any], str]:
     """Execute a user Python script with managed sys.path, optional stdout capture, and error wrapping."""
     script_resolved = script.resolve()
@@ -1525,7 +1529,12 @@ def _run_user_script(
     )
     ns: dict[str, Any] = {}
     try:
-        with _script_asset_resolver_ctx(script_resolved), stdout_ctx:
+        with (
+            _script_asset_resolver_ctx(
+                script_resolved, allow_external_paths=allow_external_paths
+            ),
+            stdout_ctx,
+        ):
             try:
                 ns = runpy.run_path(str(script_resolved), run_name=run_name)
             except _DryRunComplete:
@@ -1666,6 +1675,13 @@ def render(
     quiet: Annotated[
         bool,
         typer.Option("--quiet", "-q", help="Suppress stage progress output on stderr."),
+    ] = False,
+    allow_external_paths: Annotated[
+        bool,
+        typer.Option(
+            "--allow-external-paths",
+            help="Allow asset manifest entries that resolve outside the script directory.",
+        ),
     ] = False,
     json_out: Annotated[
         bool, typer.Option("--json", help="Print structured JSON output.")
@@ -1951,10 +1967,41 @@ def render(
             if norm_fmt == ExportFormat.WAV:
                 shutil.move(str(bundle.mix_path), str(target_file))
                 bundle.mix_path = target_file
-                bundle.exports["wav"] = target_file
+                bundle.exports = {"wav": target_file}
             else:
                 exported = _export_bundle_format(bundle, target_file)
                 bundle.mix_path = exported
+                bundle.exports = {norm_fmt.value: exported}
+            sidecar_dir = target_file.parent
+            if bundle.report_path is not None and bundle.report_path.exists():
+                dest_report = sidecar_dir / f"{target_file.stem}.report.json"
+                shutil.move(str(bundle.report_path), str(dest_report))
+                bundle.report_path = dest_report
+            else:
+                bundle.report_path = None
+            if (
+                bundle.stem_diagnostics_path is not None
+                and bundle.stem_diagnostics_path.exists()
+            ):
+                dest_diag = sidecar_dir / f"{target_file.stem}.stem_diagnostics.json"
+                shutil.move(str(bundle.stem_diagnostics_path), str(dest_diag))
+                bundle.stem_diagnostics_path = dest_diag
+            else:
+                bundle.stem_diagnostics_path = None
+            if (
+                bundle.bus_stems_dir is not None
+                and bundle.bus_stems_dir.exists()
+                and bundle.bus_stems
+            ):
+                dest_bus_dir = sidecar_dir / f"{target_file.stem}_bus_stems"
+                dest_bus_dir.mkdir(parents=True, exist_ok=True)
+                for b_file in bundle.bus_stems_dir.iterdir():
+                    if b_file.is_file():
+                        shutil.move(str(b_file), str(dest_bus_dir / b_file.name))
+                bundle.bus_stems_dir = dest_bus_dir
+            else:
+                bundle.bus_stems_dir = None
+                bundle.bus_stems = {}
             bundle.stems = {}
             bundle.stems_dir = None  # type: ignore[assignment]
             return bundle
@@ -2050,12 +2097,15 @@ def render(
     captured_stdout = ""
     standalone_buf: AudioBuffer | None = None
     try:
-        with _script_asset_resolver_ctx(script_resolved):
+        with _script_asset_resolver_ctx(
+            script_resolved, allow_external_paths=allow_external_paths
+        ):
             ns, captured_stdout = _run_user_script(
                 script_resolved,
                 run_name="__main__",
                 capture_stdout=use_json,
                 debug=debug_active,
+                allow_external_paths=allow_external_paths,
             )
 
             if not captured_bundles and not captured_reports and isinstance(ns, dict):

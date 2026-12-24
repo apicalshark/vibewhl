@@ -186,6 +186,47 @@ def extend_for_sustain_seconds(
     return max(note_end_s, next_up) if next_up > note_end_s else note_end_s
 
 
+def max_sustain_end_seconds(
+    notes: Sequence[NoteEvent],
+    cc_events: Sequence[CCEvent] | None,
+    tl: Timeline,
+) -> float:
+    """Return the latest effective note-off time in seconds, accounting for CC64 sustain releases."""
+    if not notes:
+        return 0.0
+    ch_downs: dict[int, list[float]] = {}
+    ch_ups: dict[int, list[float]] = {}
+    if cc_events:
+        for c in cc_events:
+            if int(c.controller) != 64:
+                continue
+            ch = int(c.channel)
+            ev_s = tl.beats_to_seconds(c.beat)
+            if int(c.value) >= 64:
+                ch_downs.setdefault(ch, []).append(ev_s)
+            else:
+                ch_ups.setdefault(ch, []).append(ev_s)
+        for vals in ch_downs.values():
+            vals.sort()
+        for vals in ch_ups.values():
+            vals.sort()
+
+    max_end_s = 0.0
+    for n in notes:
+        n_end_s = tl.beats_to_seconds(n.start_beat + n.duration_beats)
+        ch = int(n.channel)
+        downs = ch_downs.get(ch)
+        if downs:
+            downs_before = [d for d in downs if d <= n_end_s]
+            if downs_before:
+                ups = ch_ups.get(ch, [])
+                ups_after = [u for u in ups if u > downs_before[-1]]
+                if ups_after and ups_after[0] > n_end_s:
+                    n_end_s = ups_after[0]
+        max_end_s = max(max_end_s, n_end_s)
+    return max_end_s
+
+
 def resolve_render_timeline(
     notes: Sequence[NoteEvent],
     *,
@@ -194,6 +235,7 @@ def resolve_render_timeline(
     duration_seconds: float | None = None,
     tail_seconds: float = 0.0,
     release_seconds: float = 0.0,
+    cc_events: Sequence[CCEvent] | None = None,
 ) -> tuple[Timeline, int]:
     """Resolve ``(timeline, total_samples)`` from explicit duration arguments or note span."""
     tl = timeline or Timeline()
@@ -202,10 +244,8 @@ def resolve_render_timeline(
     elif duration_beats is not None:
         total_sec = tl.beats_to_seconds(duration_beats) + float(tail_seconds)
     elif notes:
-        end_beat = max(n.start_beat + n.duration_beats for n in notes)
-        total_sec = tl.beats_to_seconds(end_beat) + max(
-            float(release_seconds), float(tail_seconds)
-        )
+        end_sec = max_sustain_end_seconds(notes, cc_events, tl)
+        total_sec = end_sec + max(float(release_seconds), float(tail_seconds))
     else:
         return tl, 0
     return tl, tl.seconds_to_samples(total_sec)
@@ -573,6 +613,30 @@ class ExpressiveInstrumentMixin:
         return apply_pitch_bend_resample(stereo, pb_semitones, out_len)
 
     @staticmethod
+    def _build_expression_gain_curve(
+        cc_events: Sequence[CCEvent] | None,
+        tl: Timeline,
+        total_samples: int,
+        *,
+        channel: int | None = None,
+    ) -> np.ndarray | None:
+        """Build combined CC11 (Expression) * CC7 (Channel Volume) gain curve for a channel."""
+        if not cc_events or total_samples <= 0:
+            return None
+        scoped = [
+            c for c in cc_events if channel is None or int(c.channel) == int(channel)
+        ]
+        if not scoped:
+            return None
+        gain: np.ndarray | None = None
+        if any(int(c.controller) == 11 for c in scoped):
+            gain = build_cc_curve(scoped, 11, 127, tl, total_samples)
+        if any(int(c.controller) == 7 for c in scoped):
+            cc7 = build_cc_curve(scoped, 7, 100, tl, total_samples)
+            gain = cc7 if gain is None else (gain * cc7).astype(np.float32)
+        return gain
+
+    @staticmethod
     def _apply_expression_ccs(
         stereo: np.ndarray,
         cc_events: Sequence[CCEvent] | None,
@@ -582,21 +646,12 @@ class ExpressiveInstrumentMixin:
         channel: int | None = None,
     ) -> np.ndarray:
         """Apply MIDI CC11 (Expression) and CC7 (Channel Volume) smoothly to ``(2, N)`` audio."""
-        if not cc_events or total_samples <= 0:
+        gain = ExpressiveInstrumentMixin._build_expression_gain_curve(
+            cc_events, tl, total_samples, channel=channel
+        )
+        if gain is None:
             return stereo
-        scoped = [
-            c for c in cc_events if channel is None or int(c.channel) == int(channel)
-        ]
-        if not scoped:
-            return stereo
-        out = stereo
-        if any(int(c.controller) == 11 for c in scoped):
-            cc11 = build_cc_curve(scoped, 11, 127, tl, total_samples)
-            out = out * cc11[np.newaxis, :]
-        if any(int(c.controller) == 7 for c in scoped):
-            cc7 = build_cc_curve(scoped, 7, 100, tl, total_samples)
-            out = out * cc7[np.newaxis, :]
-        return out.astype(np.float32, copy=False)
+        return (stereo * gain[np.newaxis, :]).astype(np.float32, copy=False)
 
     @staticmethod
     def _evaluate_control_source(

@@ -58,13 +58,6 @@ _EXCLUDED_WALK_DIRS = frozenset(
 )
 
 
-def _pkg_name(spec: str) -> str:
-    """Normalize a PEP 508 requirement string to its lowercase distribution name."""
-    match = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)", spec)
-    assert match is not None, f"Could not parse package name from {spec!r}"
-    return match.group(1).lower().replace("_", "-")
-
-
 def _normalize_pep508_spec(spec: str) -> tuple[str, str]:
     """Return ``(normalized_name, normalized_version_specifier)`` from a PEP 508 string."""
     match = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(.*)$", spec.strip())

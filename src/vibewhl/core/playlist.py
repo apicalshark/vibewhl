@@ -33,7 +33,6 @@ from vibewhl.core.buffer import (
     _validate_fade_curve,
     _validate_finite_float,
 )
-from vibewhl.core.meter import MeterMap
 from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.pattern import Pattern, slice_notes_to_window
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
@@ -48,6 +47,7 @@ from vibewhl.core.warp import (
 )
 from vibewhl.theory.groove import GrooveTemplate, apply_groove
 from vibewhl.theory.harmony import Chord, Key
+from vibewhl.theory.meter import MeterMap
 
 if TYPE_CHECKING:
     from vibewhl.instruments._tuning import TuningProtocol
@@ -2177,6 +2177,66 @@ def _resolve_add_clip_args(
     return resolved_track, resolved_clip
 
 
+def _trim_audio_clip_interval(
+    clip: AudioClip,
+    *,
+    start_beat: float,
+    src_lo: float,
+    src_hi: float,
+    **overrides: Any,
+) -> AudioClip | None:
+    """Return a non-destructively trimmed ``AudioClip`` for source interval ``[src_lo, src_hi]``."""
+    assert isinstance(clip.source, AudioBuffer)
+    src_dur = clip.source.duration_seconds
+    base_trim = float(clip.trim_start_sec)
+    trim_end0 = min(src_dur, base_trim + clip._trimmed_seconds)
+    if clip.reverse:
+        trim_start = max(0.0, trim_end0 - src_hi)
+        trim_end = min(src_dur, trim_end0 - src_lo)
+    else:
+        trim_start = max(0.0, base_trim + src_lo)
+        trim_end = min(src_dur, base_trim + src_hi)
+    if trim_end <= trim_start:
+        return None
+    return dataclasses.replace(
+        clip,
+        start_beat=start_beat,
+        trim_start_sec=trim_start,
+        trim_end_sec=trim_end,
+        **overrides,
+    )
+
+
+def _trim_audio_clip_insets(
+    clip: AudioClip,
+    *,
+    start_beat: float,
+    pre_src: float,
+    post_src: float,
+    **overrides: Any,
+) -> AudioClip | None:
+    """Return a non-destructively trimmed ``AudioClip`` inset by ``(pre_src, post_src)`` seconds."""
+    assert isinstance(clip.source, AudioBuffer)
+    src_dur = clip.source.duration_seconds
+    base_trim = float(clip.trim_start_sec)
+    trim_end0 = min(src_dur, base_trim + clip._trimmed_seconds)
+    if clip.reverse:
+        trim_start = max(0.0, base_trim + post_src)
+        trim_end = min(src_dur, trim_end0 - pre_src)
+    else:
+        trim_start = max(0.0, base_trim + pre_src)
+        trim_end = min(src_dur, trim_end0 - post_src)
+    if trim_end <= trim_start:
+        return None
+    return dataclasses.replace(
+        clip,
+        start_beat=start_beat,
+        trim_start_sec=trim_start,
+        trim_end_sec=trim_end,
+        **overrides,
+    )
+
+
 @dataclass
 class Playlist:
     """Arrangement container: clips per Track, a Sections lane, and a Chord Lane."""
@@ -2588,34 +2648,23 @@ class Playlist:
                         rel_hi = audible_hi - cs
                         src_lo = float(np.interp(rel_lo, dst_b, src_t))
                         src_hi = float(np.interp(rel_hi, dst_b, src_t))
-                        src_dur = clip.source.duration_seconds
-                        trim_end0 = min(
-                            src_dur, float(clip.trim_start_sec) + clip._trimmed_seconds
-                        )
-                        if clip.reverse:
-                            trim_start = max(0.0, trim_end0 - src_hi)
-                            trim_end = min(src_dur, trim_end0 - src_lo)
-                        else:
-                            trim_start = max(0.0, float(clip.trim_start_sec) + src_lo)
-                            trim_end = min(src_dur, float(clip.trim_start_sec) + src_hi)
-                        if trim_end <= trim_start:
-                            continue
                         sliced_markers: list[tuple[float, float]] = [(0.0, 0.0)]
                         for s_m, b_m in clip.beat_warp_markers:
                             if rel_lo < b_m < rel_hi:
                                 sliced_markers.append((s_m - src_lo, b_m - rel_lo))
                         sliced_markers.append((src_hi - src_lo, rel_hi - rel_lo))
-                        new_clip = dataclasses.replace(
+                        trimmed = _trim_audio_clip_interval(
                             clip,
                             start_beat=audible_lo - ws,
-                            trim_start_sec=trim_start,
-                            trim_end_sec=trim_end,
+                            src_lo=src_lo,
+                            src_hi=src_hi,
                             beat_warp_markers=sliced_markers,
                             length_beats=hi - audible_lo
                             if clip.length_beats is not None or hi > audible_hi
                             else None,
                         )
-                        out.add_clip(track, new_clip)
+                        if trimmed is not None:
+                            out.add_clip(track, trimmed)
                         continue
                     if clip.follow_tempo and clip.source_bpm is not None:
                         natural_beats = (
@@ -2632,99 +2681,50 @@ class Playlist:
                         )
                         pre_src = (lo - cs) * sec_per_beat_src
                         post_src = (audible_end_beat - audible_hi) * sec_per_beat_src
-                        src_dur = clip.source.duration_seconds
-                        trim_end0 = min(
-                            src_dur, float(clip.trim_start_sec) + clip._trimmed_seconds
-                        )
-                        if clip.reverse:
-                            trim_start = max(0.0, float(clip.trim_start_sec) + post_src)
-                            trim_end = min(src_dur, trim_end0 - pre_src)
-                        else:
-                            trim_start = max(0.0, float(clip.trim_start_sec) + pre_src)
-                            trim_end = min(src_dur, trim_end0 - post_src)
-                        if trim_end <= trim_start:
-                            continue
-                        new_clip = dataclasses.replace(
+                        trimmed = _trim_audio_clip_insets(
                             clip,
                             start_beat=lo - ws,
-                            trim_start_sec=trim_start,
-                            trim_end_sec=trim_end,
+                            pre_src=pre_src,
+                            post_src=post_src,
                             warp_markers=None,
                             length_beats=hi - lo
                             if clip.length_beats is not None or hi > audible_hi
                             else None,
                         )
-                        out.add_clip(track, new_clip)
+                        if trimmed is not None:
+                            out.add_clip(track, trimmed)
                         continue
                     if clip.warp_markers:
-                        if clip.warp_units == "beats":
-                            rel_lo_b = max(0.0, lo - cs)
-                            rel_hi_b = max(rel_lo_b, hi - cs)
+                        if clip.warp_units == "beats" or preserve_warp:
+                            if clip.warp_units == "beats":
+                                rel_start = max(0.0, lo - cs)
+                                rel_end = max(rel_start, hi - cs)
+                                warp_units = "beats"
+                            else:
+                                clip_start_sec = tl.beats_to_seconds(cs)
+                                rel_start = max(
+                                    0.0, tl.beats_to_seconds(lo) - clip_start_sec
+                                )
+                                rel_end = max(
+                                    rel_start, tl.beats_to_seconds(hi) - clip_start_sec
+                                )
+                                warp_units = "seconds"
                             src_lo, src_hi, rebased = rebase_warp_markers(
-                                clip.warp_markers, rel_lo_b, rel_hi_b
+                                clip.warp_markers, rel_start, rel_end
                             )
                             if len(rebased) < 2 or src_hi <= src_lo:
                                 continue
-                            src_dur = clip.source.duration_seconds
-                            base_trim = float(clip.trim_start_sec)
-                            trim_end0 = min(src_dur, base_trim + clip._trimmed_seconds)
-                            if clip.reverse:
-                                new_trim_start = max(0.0, trim_end0 - src_hi)
-                                new_trim_end = min(src_dur, trim_end0 - src_lo)
-                            else:
-                                new_trim_start = max(0.0, base_trim + src_lo)
-                                new_trim_end = min(src_dur, base_trim + src_hi)
-                            if new_trim_end <= new_trim_start:
-                                continue
-                            out.add_clip(
-                                track,
-                                dataclasses.replace(
-                                    clip,
-                                    start_beat=lo - ws,
-                                    trim_start_sec=new_trim_start,
-                                    trim_end_sec=new_trim_end,
-                                    warp_markers=rebased,
-                                    warp_units="beats",
-                                    length_beats=hi - lo,
-                                ),
+                            trimmed = _trim_audio_clip_interval(
+                                clip,
+                                start_beat=lo - ws,
+                                src_lo=src_lo,
+                                src_hi=src_hi,
+                                warp_markers=rebased,
+                                warp_units=warp_units,
+                                length_beats=hi - lo,
                             )
-                            continue
-                        if preserve_warp:
-                            clip_start_sec = tl.beats_to_seconds(cs)
-                            rel_start_sec = max(
-                                0.0, tl.beats_to_seconds(lo) - clip_start_sec
-                            )
-                            rel_end_sec = max(
-                                rel_start_sec, tl.beats_to_seconds(hi) - clip_start_sec
-                            )
-                            src_lo, src_hi, rebased = rebase_warp_markers(
-                                clip.warp_markers, rel_start_sec, rel_end_sec
-                            )
-                            if len(rebased) < 2 or src_hi <= src_lo:
-                                continue
-                            src_dur = clip.source.duration_seconds
-                            base_trim = float(clip.trim_start_sec)
-                            trim_end0 = min(src_dur, base_trim + clip._trimmed_seconds)
-                            if clip.reverse:
-                                new_trim_start = max(0.0, trim_end0 - src_hi)
-                                new_trim_end = min(src_dur, trim_end0 - src_lo)
-                            else:
-                                new_trim_start = max(0.0, base_trim + src_lo)
-                                new_trim_end = min(src_dur, base_trim + src_hi)
-                            if new_trim_end <= new_trim_start:
-                                continue
-                            out.add_clip(
-                                track,
-                                dataclasses.replace(
-                                    clip,
-                                    start_beat=lo - ws,
-                                    trim_start_sec=new_trim_start,
-                                    trim_end_sec=new_trim_end,
-                                    warp_markers=rebased,
-                                    warp_units="seconds",
-                                    length_beats=hi - lo,
-                                ),
-                            )
+                            if trimmed is not None:
+                                out.add_clip(track, trimmed)
                             continue
                         rendered = clip.render_segment(tl)
                         clip_start_sec = tl.beats_to_seconds(cs)
@@ -2785,31 +2785,18 @@ class Playlist:
                         sec_per_src_beat = 60.0 / src_bpm
                         pre_src = (lo - cs) * sec_per_src_beat
                         post_src = (audible_end_beat - audible_hi) * sec_per_src_beat
-                        src_dur = clip.source.duration_seconds
-                        source_end_sec = (
-                            float(clip.trim_start_sec) + clip._trimmed_seconds
-                        )
-                        trim_end0 = min(src_dur, source_end_sec)
-                        if clip.reverse:
-                            trim_start = max(0.0, float(clip.trim_start_sec) + post_src)
-                            trim_end = min(src_dur, trim_end0 - pre_src)
-                        else:
-                            trim_start = max(0.0, float(clip.trim_start_sec) + pre_src)
-                            trim_end = min(src_dur, trim_end0 - post_src)
-                        if trim_end <= trim_start:
-                            continue
-                        new_clip = dataclasses.replace(
+                        trimmed = _trim_audio_clip_insets(
                             clip,
                             start_beat=lo - ws,
-                            trim_start_sec=trim_start,
-                            trim_end_sec=trim_end,
+                            pre_src=pre_src,
+                            post_src=post_src,
                             warp_markers=None,
                             source_bpm=src_bpm,
                             length_beats=hi - lo,
                         )
-                        out.add_clip(track, new_clip)
+                        if trimmed is not None:
+                            out.add_clip(track, trimmed)
                         continue
-                    source_end_sec = float(clip.trim_start_sec) + clip._trimmed_seconds
                     audible_end_sec = tl.beats_to_seconds(
                         cs
                     ) + clip._trimmed_seconds / float(clip.stretch_rate)
@@ -2824,25 +2811,16 @@ class Playlist:
                         tl.beats_to_seconds(audible_end_beat)
                         - tl.beats_to_seconds(audible_hi)
                     ) * float(clip.stretch_rate)
-                    src_dur = clip.source.duration_seconds
-                    trim_end0 = min(src_dur, source_end_sec)
-                    if clip.reverse:
-                        trim_start = max(0.0, float(clip.trim_start_sec) + post_src)
-                        trim_end = min(src_dur, trim_end0 - pre_src)
-                    else:
-                        trim_start = max(0.0, float(clip.trim_start_sec) + pre_src)
-                        trim_end = min(src_dur, trim_end0 - post_src)
-                    if trim_end <= trim_start:
-                        continue
-                    new_clip = dataclasses.replace(
+                    trimmed = _trim_audio_clip_insets(
                         clip,
                         start_beat=lo - ws,
-                        trim_start_sec=trim_start,
-                        trim_end_sec=trim_end,
+                        pre_src=pre_src,
+                        post_src=post_src,
                         warp_markers=None,
                         length_beats=hi - lo,
                     )
-                    out.add_clip(track, new_clip)
+                    if trimmed is not None:
+                        out.add_clip(track, trimmed)
                 elif isinstance(clip, AutomationClip):
                     rel_lo = lo - cs
                     lane = clip.resolve_lane(

@@ -41,7 +41,7 @@ def test_all_expanded_fx_stages_process_cleanly() -> None:
         FXChain().waveshaper(drive=0.6, mode="tanh"),
         FXChain().waveshaper(drive=0.5, mode="fold"),
         FXChain().slew_distortion(max_slew=0.1, drive=1.5),
-        FXChain().lomm(depth=0.6),
+        FXChain().lomm(mix=0.6),
         FXChain().dispersion(freq_hz=700.0, stages=8),
         FXChain().frequency_shifter(shift_hz=12.0, mix=0.5),
         FXChain().stereo_matrix(ll=0.0, lr=1.0, rl=1.0, rr=0.0),

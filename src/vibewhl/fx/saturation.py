@@ -8,9 +8,13 @@ from typing import Annotated, Literal
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.dsp import safe_sosfilt
+from vibewhl.core.dsp import (
+    _rms_float64,
+    oversampled_process,
+    safe_sosfilt,
+    validate_oversample,
+)
 from vibewhl.core.params import Param
-from vibewhl.fx.oversample import _rms_float64, oversampled_process, validate_oversample
 from vibewhl.fx.validation import (
     validate_drive_db,
     validate_finite,
@@ -160,38 +164,6 @@ def _saturate_curve(x: np.ndarray, style: str, *, inplace: bool = False) -> np.n
         return out
     _saturate_curve_block(x, style, out)
     return out
-
-
-def _oversampled_saturate(
-    band: np.ndarray,
-    *,
-    style: str,
-    drive_db: float,
-    oversample: int,
-    auto_gain: bool,
-) -> np.ndarray:
-    drive_db = validate_drive_db("drive_db", drive_db)
-    os_factor = validate_oversample(oversample)
-    n = band.shape[1]
-    if n == 0:
-        return band.astype(np.float32, copy=False)
-    in_rms = _rms_float64(band)
-    if in_rms <= 1e-12:
-        return band.astype(np.float32, copy=True)
-    drive = 10.0 ** (float(drive_db) / 20.0)
-    pre = (band * drive).astype(np.float32)
-    wet = oversampled_process(
-        pre,
-        lambda sig: _saturate_curve(sig, style),
-        oversample=os_factor,
-        frames_first=True,
-    )
-
-    if auto_gain:
-        out_rms = _rms_float64(wet)
-        if out_rms > 1e-12:
-            wet = wet * np.float32(in_rms / out_rms)
-    return wet.astype(np.float32, copy=False)
 
 
 def _oversampled_saturate_bands(

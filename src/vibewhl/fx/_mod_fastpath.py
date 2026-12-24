@@ -248,6 +248,11 @@ def modulate_stage_ola(
     block = 2 * ola_hop
     pad_in = np.zeros((2, ola_hop + n + ola_hop), dtype=np.float32)
     pad_in[:, ola_hop : ola_hop + n] = current.data
+    pad_trig: np.ndarray | None = None
+    if sidechain_trigger is not None:
+        trig_data = sidechain_trigger.pad_or_trim(n).data
+        pad_trig = np.zeros((2, ola_hop + n + ola_hop), dtype=np.float32)
+        pad_trig[:, ola_hop : ola_hop + n] = trig_data
     out_pad = np.zeros_like(pad_in)
     win_acc = np.zeros(pad_in.shape[1], dtype=np.float32)
     k = np.arange(block, dtype=np.float32)
@@ -259,6 +264,12 @@ def modulate_stage_ola(
         seg = pad_in[:, p0 : p0 + block]
         if seg.shape[1] < block:
             seg = np.pad(seg, ((0, 0), (0, block - seg.shape[1])))
+        block_trig: AudioBuffer | None = None
+        if pad_trig is not None:
+            t_seg = pad_trig[:, p0 : p0 + block]
+            if t_seg.shape[1] < block:
+                t_seg = np.pad(t_seg, ((0, 0), (0, block - t_seg.shape[1])))
+            block_trig = AudioBuffer(t_seg.copy())
         sample_idx = min(n - 1, max(0, center))
         overrides = {p: float(v[sample_idx]) for p, v in varying.items()}
         try:
@@ -273,7 +284,7 @@ def modulate_stage_ola(
             wet_buf = process_stage_fn(
                 temp_stage,
                 AudioBuffer(seg.copy()),
-                sidechain_trigger=sidechain_trigger,
+                sidechain_trigger=block_trig,
             )
             wet_arr = wet_buf.data.astype(np.float32)
         except (KeyError, ValueError, TypeError, RuntimeError):
@@ -291,6 +302,52 @@ def modulate_stage_ola(
     denom = np.maximum(win_acc[ola_hop : ola_hop + n], 1e-6)
     result = out_pad[:, ola_hop : ola_hop + n] / denom[np.newaxis, :]
     return AudioBuffer(result.astype(np.float32))
+
+
+def _validate_chain_streaming(
+    chain: Any, *, allow_stateful_callables: bool = False
+) -> None:
+    """Raise ``NotImplementedError`` if any active or modulated stage is unsafe for streaming."""
+    if allow_stateful_callables:
+        return
+    from vibewhl.fx._stage import FXStage
+
+    mod_enabled_indices: set[int] = set()
+    mod_mix_indices: set[int] = set()
+    for entry in chain._param_modulations:
+        stage_ref = entry["stage"]
+        if isinstance(stage_ref, FXStage):
+            try:
+                m_idx = chain._resolve_stage_index(stage_ref)
+            except IndexError:
+                continue
+            m_stage = stage_ref
+        else:
+            m_idx = int(stage_ref)
+            if not (0 <= m_idx < len(chain._stages)):
+                continue
+            m_stage = chain._stages[m_idx]
+        pname = m_stage.param_name(entry["param"])
+        if pname == "enabled":
+            mod_enabled_indices.add(m_idx)
+        elif m_stage._is_stage_mix_param(pname):
+            mod_mix_indices.add(m_idx)
+    incompatible: list[str] = []
+    for idx, stage in enumerate(chain._stages):
+        if not stage.enabled and idx not in mod_enabled_indices:
+            continue
+        if stage.mix <= 0.0 and idx not in mod_mix_indices:
+            continue
+        ok, label = chain._is_stage_stream_safe(stage)
+        if not ok:
+            incompatible.append(label)
+    if incompatible:
+        joined = ", ".join(incompatible)
+        raise NotImplementedError(
+            f"FXChain streaming mode (reset=False / process_file) does not support "
+            f"stateful non-Pedalboard stage(s): {joined}. Use Pedalboard plugin stages, "
+            f"certified memoryless stages, or pass allow_stateful_callables=True to opt out."
+        )
 
 
 def _stream_process_file(
@@ -329,6 +386,7 @@ def _stream_process_file(
 
     out = Path(output_path)
     first_chunk = True
+    sample_offset = 0
     with (
         AudioStreamReader(input_path, target_sample_rate=SAMPLE_RATE) as reader,
         AudioStreamWriter(
@@ -348,8 +406,10 @@ def _stream_process_file(
                     chunk,
                     reset=first_chunk,
                     allow_stateful_callables=allow_stateful_callables,
+                    sample_offset=sample_offset,
                 )
             )
+            sample_offset += chunk.num_samples
             first_chunk = False
 
         remaining_tail = round(tail_sec * SAMPLE_RATE)
@@ -360,8 +420,10 @@ def _stream_process_file(
                     AudioBuffer.silence(n),
                     reset=first_chunk,
                     allow_stateful_callables=allow_stateful_callables,
+                    sample_offset=sample_offset,
                 )
             )
+            sample_offset += n
             first_chunk = False
             remaining_tail -= n
 

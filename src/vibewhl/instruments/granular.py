@@ -1001,6 +1001,7 @@ class GranularSynth(ExpressiveInstrumentMixin):
             duration_seconds=duration_seconds,
             tail_seconds=tail_seconds,
             release_seconds=self.release_s,
+            cc_events=cc_events,
         )
         if total_samples <= 0 or self.buffer.num_samples < 2:
             return AudioBuffer.silence(max(0, total_samples))

@@ -2446,8 +2446,7 @@ def main() -> None:
         "plate",
         fx=FXChain().convolution_reverb(
             "studio_plate",
-            wet=1.0,
-            dry=0.0,
+            mix=1.0,
             pre_delay_ms=16.0,
             hp_hz=350.0,
             lp_hz=8200.0,
@@ -2469,8 +2468,7 @@ def main() -> None:
         "dark_verb",
         fx=FXChain().convolution_reverb(
             "concert_hall",
-            wet=1.0,
-            dry=0.0,
+            mix=1.0,
             pre_delay_ms=30.0,
             hp_hz=260.0,
             lp_hz=2400.0,

@@ -7,13 +7,13 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from vibewhl.core._suggestions import format_unknown_name_error
 from vibewhl.core.buffer import CHANNELS, SAMPLE_RATE, AudioBuffer
 from vibewhl.core.errors import ParameterValidationError, TypeValidationError
 from vibewhl.core.playlist import Pattern
 from vibewhl.core.timeline import NoteEvent, Timeline
 from vibewhl.core.validation import ValidationReport
 from vibewhl.instruments.protocol import MultiOutInstrumentProtocol
+from vibewhl.theory._suggestions import format_unknown_name_error
 
 if TYPE_CHECKING:
     from vibewhl.assembly.session import Session, Track
@@ -198,7 +198,7 @@ def route_live_multiout_stems(
                 accum_inplace(bus_accum[send_target], scaled)
 
         if target_bus == "master":
-            if node_name in tracks_to_master or is_audible:
+            if node_name in tracks_to_master:
                 accum_inplace(mix_raw_arr, aligned_stem)
         elif target_bus in session.buses:
             if session.buses[target_bus].is_aux:

@@ -8,10 +8,10 @@ import numpy as np
 from pedalboard import Distortion
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import _rms_float64, oversampled_process, validate_oversample
 from vibewhl.core.faust_util import acquire_faust_engine
 from vibewhl.core.params import Param
 from vibewhl.fx._pedalboard import run_pedalboard
-from vibewhl.fx.oversample import _rms_float64, oversampled_process, validate_oversample
 from vibewhl.fx.validation import (
     MAX_THRESHOLD_DB,
     MIN_THRESHOLD_DB,

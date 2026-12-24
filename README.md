@@ -107,7 +107,7 @@ session.add_track(
     "pad",
     pad_buf,
     trim_db=-8.0,
-    fx=FXChain().highpass(160.0).reverb(room_size=0.6, wet_level=0.25),
+    fx=FXChain().highpass(160.0).reverb(room_size=0.6, mix=0.25),
 )
 session.add_track("bass", bass_buf, trim_db=-6.0, fx=FXChain().lowpass(240.0))
 session.add_track("riser", riser_buf, trim_db=-10.0, offset_beats=12.0)

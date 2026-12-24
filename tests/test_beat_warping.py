@@ -10,10 +10,10 @@ import librosa
 import numpy as np
 import pytest
 
+from vibewhl.assembly.dawproject import export_dawproject, import_dawproject
+from vibewhl.assembly.session import Session
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.dawproject import export_dawproject, import_dawproject
 from vibewhl.core.playlist import AudioClip, Playlist, clip_summary
-from vibewhl.core.session import Session
 from vibewhl.core.timeline import Timeline
 from vibewhl.instruments.sampler import VALID_WARP_MODES, time_stretch
 

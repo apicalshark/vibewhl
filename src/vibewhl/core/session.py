@@ -9,5 +9,13 @@ from __future__ import annotations
 
 import importlib
 import sys
+import warnings
+
+warnings.warn(
+    "Importing 'vibewhl.core.session' is deprecated and will be removed in v0.4.0; "
+    "import from 'vibewhl.assembly.session' or 'vibewhl.assembly' instead.",
+    DeprecationWarning,
+    stacklevel=2,
+)
 
 sys.modules[__name__] = importlib.import_module("vibewhl.assembly.session")

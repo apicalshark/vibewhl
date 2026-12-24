@@ -8,9 +8,9 @@ import numpy as np
 import pytest
 import scipy.signal
 
+from vibewhl.assembly.session import Session
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.playlist import AudioClip, Playlist
-from vibewhl.core.session import Session
 from vibewhl.core.timeline import NoteEvent, Timeline
 from vibewhl.core.warp import (
     VALID_WARP_MODES,

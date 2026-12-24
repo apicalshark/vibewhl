@@ -7,6 +7,8 @@ module re-exports the public symbols for backward compatibility.
 
 from __future__ import annotations
 
+import warnings
+
 from vibewhl.core.dsp import (
     _DEFAULT_MAX_PAD_SAMPLES,
     _SILENCE_RMS_THRESHOLD,
@@ -15,6 +17,13 @@ from vibewhl.core.dsp import (
     oversample_pad_length,
     oversampled_process,
     validate_oversample,
+)
+
+warnings.warn(
+    "Importing from 'vibewhl.fx.oversample' is deprecated and will be removed in v0.4.0; "
+    "import from 'vibewhl.core.dsp' or 'vibewhl.core' instead.",
+    DeprecationWarning,
+    stacklevel=2,
 )
 
 __all__ = [

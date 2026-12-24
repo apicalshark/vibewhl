@@ -15,7 +15,7 @@ from vibewhl.assembly._session_models import (
 )
 from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
-from vibewhl.fx.chain import _PARAM_ALIASES, FXChain, FXStage, ParallelFX
+from vibewhl.fx.chain import _PARAM_ALIASES, FXChain
 from vibewhl.fx.modular import _is_chain_like_param
 
 if TYPE_CHECKING:
@@ -320,59 +320,6 @@ class _SessionInspectMixin(_SessionMixinHost):
                 nm = raw_nm if raw_nm and raw_nm != "<lambda>" else type(stage).__name__
             names.append(str(nm))
         return names
-
-    @classmethod
-    def _serialize_parallel_branch(
-        cls,
-        branch_index: int,
-        branch: Any,
-        weight: float,
-    ) -> dict[str, Any]:
-        safe_weight = cls._json_safe(float(weight))
-        if branch is None:
-            return {
-                "index": branch_index,
-                "weight": safe_weight,
-                "type": "dry",
-                "stages": [],
-            }
-        if isinstance(branch, FXChain):
-            return {
-                "index": branch_index,
-                "weight": safe_weight,
-                "type": "FXChain",
-                "stages": cls._fx_stage_details(branch),
-            }
-        if isinstance(branch, ParallelFX):
-            return {
-                "index": branch_index,
-                "weight": safe_weight,
-                "type": "ParallelFX",
-                "enabled": bool(branch.enabled),
-                "mix": cls._json_safe(float(branch.mix)),
-                "weights": [cls._json_safe(float(w)) for w in branch.weights],
-                "branches": [
-                    cls._serialize_parallel_branch(idx, sub, w)
-                    for idx, (sub, w) in enumerate(
-                        zip(branch.chains, branch.weights, strict=True)
-                    )
-                ],
-            }
-        if isinstance(branch, FXStage):
-            return {
-                "index": branch_index,
-                "weight": safe_weight,
-                "type": "FXStage",
-                "stages": [cls._serialize_fx_stage(0, branch)],
-            }
-        raw_nm = getattr(branch, "__name__", None)
-        nm = raw_nm if raw_nm and raw_nm != "<lambda>" else type(branch).__name__
-        return {
-            "index": branch_index,
-            "weight": safe_weight,
-            "type": "callable",
-            "name": str(nm),
-        }
 
     @classmethod
     def _serialize_fx_stage(cls, idx: int, stage: Any) -> dict[str, Any]:

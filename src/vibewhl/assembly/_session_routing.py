@@ -10,13 +10,13 @@ from vibewhl.assembly._session_models import (
     _normalize_sends,
 )
 from vibewhl.core._dag import topological_sort_with_cycle
-from vibewhl.core._suggestions import format_unknown_name_error
 from vibewhl.core.modulation import (
     ModulatorRoute,
     evaluate_modulation_graph,
 )
 from vibewhl.core.timeline import Timeline
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
+from vibewhl.theory._suggestions import format_unknown_name_error
 
 if TYPE_CHECKING:
     from vibewhl.assembly._session_typing import _SessionMixinHost
@@ -397,5 +397,92 @@ class _SessionRoutingMixin(_SessionMixinHost):
                 for n in active_buses
                 if n in solo_buses or ("bus", n) in downstream_of_solo
             }
+
+            # Fixed-point closure to keep sidechain triggers and sidechain_only send
+            # sources active for ducking without adding them to tracks_to_master or
+            # buses_to_master.
+            def _pull_bus_upstream(bus_name: str) -> bool:
+                changed_local = False
+                q_up = [("bus", bus_name)]
+                seen_up = {("bus", bus_name)}
+                while q_up:
+                    cur = q_up.pop()
+                    for prev in rev.get(cur, ()):
+                        if prev in seen_up:
+                            continue
+                        seen_up.add(prev)
+                        pk, pn = prev
+                        if pk == "track" and pn not in active_tracks:
+                            active_tracks.add(pn)
+                            changed_local = True
+                        elif pk == "bus" and pn not in active_buses:
+                            active_buses.add(pn)
+                            changed_local = True
+                        q_up.append(prev)
+                return changed_local
+
+            sc_changed = True
+            while sc_changed:
+                sc_changed = False
+                for sc_route in self.sidechains:
+                    resolved_target = self._resolve_sidechain_target_node(
+                        sc_route.target
+                    )
+                    if resolved_target is None:
+                        continue
+                    t_kind, t_name = resolved_target
+                    target_active = (t_kind == "track" and t_name in active_tracks) or (
+                        t_kind == "bus" and t_name in active_buses
+                    )
+                    if not target_active:
+                        continue
+                    trig_kind, trig_val = self._parse_trigger_spec(
+                        sc_route.trigger,
+                        trigger_tap=sc_route.trigger_tap,
+                        default_track_tap="post_fx",
+                    )
+                    if (
+                        trig_kind in ("pre_fx", "post_fx")
+                        and str(trig_val) in self.tracks
+                        and not self._is_effectively_muted("track", str(trig_val))
+                        and str(trig_val) not in active_tracks
+                    ):
+                        active_tracks.add(str(trig_val))
+                        sc_changed = True
+                    elif (
+                        trig_kind == "bus"
+                        and str(trig_val) in self.buses
+                        and not self._is_effectively_muted("bus", str(trig_val))
+                    ):
+                        bn = str(trig_val)
+                        if bn not in active_buses:
+                            active_buses.add(bn)
+                            sc_changed = True
+                        if _pull_bus_upstream(bn):
+                            sc_changed = True
+                for t_name, t in self.tracks.items():
+                    if t_name in active_tracks or self._is_effectively_muted(
+                        "track", t_name
+                    ):
+                        continue
+                    if any(
+                        s.sidechain_only and s.target in active_buses
+                        for s in _normalize_sends(t.sends).values()
+                    ):
+                        active_tracks.add(t_name)
+                        sc_changed = True
+                for b_name, b in self.buses.items():
+                    if b_name in active_buses or self._is_effectively_muted(
+                        "bus", b_name
+                    ):
+                        continue
+                    if any(
+                        s.sidechain_only and s.target in active_buses
+                        for s in _normalize_sends(b.sends).values()
+                    ):
+                        active_buses.add(b_name)
+                        sc_changed = True
+                        if _pull_bus_upstream(b_name):
+                            sc_changed = True
 
         return active_tracks, active_buses, tracks_to_master, buses_to_master

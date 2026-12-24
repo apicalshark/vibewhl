@@ -634,13 +634,14 @@ class _SessionMixGraphMixin(_SessionMixinHost):
 
                 cached_bus = cache.try_reuse_bus(b_name, param_curves, fx_curves)
                 reused_bus = False
+                bus_pre_fx: AudioBuffer | None = None
                 if cached_bus is not None:
                     b_buf = cached_bus["buf"]
                     bus_pre_fader = cached_bus["pre_fader"]
                     bus_post_fader_unpanned = cached_bus["post_fader_unpanned"]
+                    bus_pre_fx = cached_bus.get("pre_fx")
                     reused_bus = True
 
-                bus_pre_fx: AudioBuffer | None = None
                 if not reused_bus:
                     # Bus strip aligned with Track: trim_db -> FX -> phase_invert -> pre-fader tap -> fader_db -> width/pan -> volume automation.
                     b_buf = _apply_trim_param(b_buf, "bus", b_name, bus.trim_db)
@@ -726,6 +727,7 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                     buf=b_buf,
                     pre_fader=bus_pre_fader,
                     post_fader_unpanned=bus_post_fader_unpanned,
+                    pre_fx=bus_pre_fx,
                 )
 
                 rendered_buses[b_name] = b_buf

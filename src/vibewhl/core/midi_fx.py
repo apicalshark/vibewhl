@@ -337,42 +337,218 @@ def _validate_int_param(
     return ival
 
 
+_ValidationErrorList = list[tuple[str, str, str]]
+
+
+def _check_float(
+    errors: _ValidationErrorList,
+    name: str,
+    value: Any,
+    hint: str,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+    strictly_positive: bool = False,
+) -> float | None:
+    try:
+        return _validate_finite_float(
+            name,
+            value,
+            min_value=min_value,
+            max_value=max_value,
+            strictly_positive=strictly_positive,
+        )
+    except (ValueError, TypeError) as exc:
+        errors.append((name, str(exc), hint))
+        return None
+
+
+def _check_int(
+    errors: _ValidationErrorList,
+    name: str,
+    value: Any,
+    hint: str,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int | None:
+    try:
+        return _validate_int_param(
+            name, value, min_value=min_value, max_value=max_value
+        )
+    except (ValueError, TypeError) as exc:
+        errors.append((name, str(exc), hint))
+        return None
+
+
+def _check_bool(
+    errors: _ValidationErrorList,
+    name: str,
+    value: Any,
+    *,
+    prefix: str = "",
+) -> None:
+    if not isinstance(value, bool):
+        errors.append(
+            (
+                name,
+                f"{prefix}{name} must be bool, got {type(value).__name__}",
+                f"Pass {name}=True or False.",
+            )
+        )
+
+
+def _check_choice(
+    errors: _ValidationErrorList,
+    name: str,
+    value: Any,
+    valid_choices: Sequence[str],
+    label: str,
+) -> None:
+    if value not in valid_choices:
+        valid = ", ".join(valid_choices)
+        errors.append(
+            (
+                name,
+                f"Unknown {label} {value!r}. Valid: {valid}",
+                f"Use one of: {valid}.",
+            )
+        )
+
+
+def _check_resolver(
+    errors: _ValidationErrorList,
+    param_name: str,
+    fn: Callable[[], Any],
+    hint: str,
+    *,
+    catch: tuple[type[Exception], ...] = (ValueError, TypeError),
+) -> None:
+    try:
+        fn()
+    except catch as exc:
+        errors.append((param_name, str(exc), hint))
+
+
+def _check_int_order(
+    errors: _ValidationErrorList,
+    lo_name: str,
+    lo_val: Any,
+    hi_name: str,
+    hi_val: Any,
+) -> None:
+    if (
+        isinstance(lo_val, (int, np.integer))
+        and not isinstance(lo_val, bool)
+        and isinstance(hi_val, (int, np.integer))
+        and not isinstance(hi_val, bool)
+        and int(lo_val) > int(hi_val)
+    ):
+        errors.append(
+            (
+                lo_name,
+                f"{lo_name} ({lo_val}) must be <= {hi_name} ({hi_val}).",
+                f"Ensure {lo_name} <= {hi_name}.",
+            )
+        )
+
+
+def _check_cast_float_pos(
+    errors: _ValidationErrorList,
+    name: str,
+    value: Any,
+    *,
+    allow_zero: bool = False,
+    check_finite: bool = False,
+) -> None:
+    fval = float(value)
+    bad = (fval < 0.0) if allow_zero else (fval <= 0.0)
+    if check_finite:
+        bad = bad or not math.isfinite(fval)
+    if bad:
+        op = ">=" if allow_zero else ">"
+        errors.append(
+            (name, f"{name} must be {op} 0, got {value}", f"Pass {name} {op} 0.")
+        )
+
+
+def _check_cast_float_range(
+    errors: _ValidationErrorList,
+    name: str,
+    value: Any,
+    lo: float,
+    hi: float,
+    *,
+    range_label: str | None = None,
+    hint: str | None = None,
+) -> None:
+    if not (lo <= float(value) <= hi):
+        lbl = range_label if range_label is not None else f"{lo}..{hi}"
+        errors.append(
+            (
+                name,
+                f"{name} must be in {lbl}, got {value}",
+                hint if hint is not None else f"Pass {name} in {lbl}.",
+            )
+        )
+
+
+def _check_cast_int_min(
+    errors: _ValidationErrorList,
+    name: str,
+    value: Any,
+    min_val: int,
+) -> None:
+    if int(value) < min_val:
+        errors.append(
+            (
+                name,
+                f"{name} must be >= {min_val}, got {value}",
+                f"Pass {name} >= {min_val}.",
+            )
+        )
+
+
+def _check_cast_int_range(
+    errors: _ValidationErrorList,
+    name: str,
+    value: Any,
+    lo: int,
+    hi: int,
+) -> None:
+    if not (lo <= int(value) <= hi):
+        errors.append(
+            (
+                name,
+                f"{name} must be in {lo}..{hi}, got {value}",
+                f"Pass {name} in {lo}..{hi}.",
+            )
+        )
+
+
 def _validate_scale_quantizer_params(
     *,
     key: Any = "C",
     mode: Any = "major",
     direction: Any = "nearest",
     follow_key_map: Any = False,
-) -> list[tuple[str, str, str]]:
+) -> _ValidationErrorList:
     """Return list of (param_name, message, hint) errors for scale_quantizer."""
-    errors: list[tuple[str, str, str]] = []
-    if not isinstance(follow_key_map, bool):
-        errors.append(
-            (
-                "follow_key_map",
-                f"scale_quantizer follow_key_map must be bool, got {type(follow_key_map).__name__}",
-                "Pass follow_key_map=True or False.",
-            )
-        )
-    if direction not in _VALID_QUANTIZE_DIRECTIONS:
-        valid = ", ".join(_VALID_QUANTIZE_DIRECTIONS)
-        errors.append(
-            (
-                "direction",
-                f"Unknown scale_quantizer direction {direction!r}. Valid: {valid}",
-                f"Use one of: {valid}.",
-            )
-        )
-    try:
-        _resolve_key(key, mode)
-    except (ValueError, TypeError) as exc:
-        errors.append(
-            (
-                "key",
-                str(exc),
-                "Pass a valid Key or root note string (e.g. 'C', 'F#') with a valid scale mode (e.g. 'major', 'minor').",
-            )
-        )
+    errors: _ValidationErrorList = []
+    _check_bool(errors, "follow_key_map", follow_key_map, prefix="scale_quantizer ")
+    _check_choice(
+        errors,
+        "direction",
+        direction,
+        _VALID_QUANTIZE_DIRECTIONS,
+        "scale_quantizer direction",
+    )
+    _check_resolver(
+        errors,
+        "key",
+        lambda: _resolve_key(key, mode),
+        "Pass a valid Key or root note string (e.g. 'C', 'F#') with a valid scale mode (e.g. 'major', 'minor').",
+    )
     return errors
 
 
@@ -382,9 +558,9 @@ def _validate_chord_generator_params(
     quality: Any = None,
     velocity_scale: Any = 1.0,
     strum_beats: Any = 0.0,
-) -> list[tuple[str, str, str]]:
+) -> _ValidationErrorList:
     """Return list of (param_name, message, hint) errors for chord_generator."""
-    errors: list[tuple[str, str, str]] = []
+    errors: _ValidationErrorList = []
     if intervals is not None and isinstance(intervals, (str, bytes)):
         errors.append(
             (
@@ -394,30 +570,27 @@ def _validate_chord_generator_params(
             )
         )
     else:
-        try:
-            _resolve_chord_intervals(intervals, quality)
-        except (ValueError, TypeError) as exc:
-            valid = ", ".join(sorted(k for k in CHORD_INTERVALS if k))
-            param_name = "intervals" if intervals is not None else "quality"
-            errors.append(
-                (
-                    param_name,
-                    str(exc),
-                    f"Use intervals=(0, 4, 7) or a valid chord quality: {valid}.",
-                )
-            )
-    try:
-        _validate_finite_float("velocity_scale", velocity_scale, min_value=0.0)
-    except (ValueError, TypeError) as exc:
-        errors.append(
-            ("velocity_scale", str(exc), "Set velocity_scale to a finite float >= 0.0.")
+        valid = ", ".join(sorted(k for k in CHORD_INTERVALS if k))
+        _check_resolver(
+            errors,
+            "intervals" if intervals is not None else "quality",
+            lambda: _resolve_chord_intervals(intervals, quality),
+            f"Use intervals=(0, 4, 7) or a valid chord quality: {valid}.",
         )
-    try:
-        _validate_finite_float("strum_beats", strum_beats, min_value=0.0)
-    except (ValueError, TypeError) as exc:
-        errors.append(
-            ("strum_beats", str(exc), "Set strum_beats to a finite float >= 0.0.")
-        )
+    _check_float(
+        errors,
+        "velocity_scale",
+        velocity_scale,
+        "Set velocity_scale to a finite float >= 0.0.",
+        min_value=0.0,
+    )
+    _check_float(
+        errors,
+        "strum_beats",
+        strum_beats,
+        "Set strum_beats to a finite float >= 0.0.",
+        min_value=0.0,
+    )
     return errors
 
 
@@ -428,46 +601,34 @@ def _validate_arpeggiator_params(
     octaves: Any = 1,
     gate: Any = 0.85,
     chord_window_beats: Any = 0.05,
-) -> list[tuple[str, str, str]]:
+) -> _ValidationErrorList:
     """Return list of (param_name, message, hint) errors for arpeggiator."""
-    errors: list[tuple[str, str, str]] = []
-    if mode not in _VALID_ARP_MODES:
-        valid = ", ".join(_VALID_ARP_MODES)
-        errors.append(
-            (
-                "mode",
-                f"Unknown arpeggiator mode {mode!r}. Valid: {valid}",
-                f"Use one of: {valid}.",
-            )
-        )
-    try:
-        _validate_finite_float("rate_beats", rate_beats, strictly_positive=True)
-    except (ValueError, TypeError) as exc:
-        errors.append(
-            (
-                "rate_beats",
-                str(exc),
-                "Set rate_beats to a positive finite float (e.g. 0.25).",
-            )
-        )
-    try:
-        _validate_int_param("octaves", octaves, min_value=1)
-    except (ValueError, TypeError) as exc:
-        errors.append(("octaves", str(exc), "Set octaves to an integer >= 1."))
-    try:
-        _validate_finite_float("gate", gate, strictly_positive=True)
-    except (ValueError, TypeError) as exc:
-        errors.append(("gate", str(exc), "Set gate to a finite float in (0.0, 1.0]."))
-    try:
-        _validate_finite_float("chord_window_beats", chord_window_beats, min_value=0.0)
-    except (ValueError, TypeError) as exc:
-        errors.append(
-            (
-                "chord_window_beats",
-                str(exc),
-                "Set chord_window_beats to a finite float >= 0.0.",
-            )
-        )
+    errors: _ValidationErrorList = []
+    _check_choice(errors, "mode", mode, _VALID_ARP_MODES, "arpeggiator mode")
+    _check_float(
+        errors,
+        "rate_beats",
+        rate_beats,
+        "Set rate_beats to a positive finite float (e.g. 0.25).",
+        strictly_positive=True,
+    )
+    _check_int(
+        errors, "octaves", octaves, "Set octaves to an integer >= 1.", min_value=1
+    )
+    _check_float(
+        errors,
+        "gate",
+        gate,
+        "Set gate to a finite float in (0.0, 1.0].",
+        strictly_positive=True,
+    )
+    _check_float(
+        errors,
+        "chord_window_beats",
+        chord_window_beats,
+        "Set chord_window_beats to a finite float >= 0.0.",
+        min_value=0.0,
+    )
     return errors
 
 
@@ -479,41 +640,42 @@ def _validate_velocity_processor_params(
     max_velocity: Any = 127,
     curve: Any = 1.0,
     fixed: Any = None,
-) -> list[tuple[str, str, str]]:
-    errors: list[tuple[str, str, str]] = []
-    try:
-        _validate_finite_float("scale", scale)
-    except (ValueError, TypeError) as exc:
-        errors.append(("scale", str(exc), "Set scale to a finite float."))
-    try:
-        _validate_int_param("offset", offset)
-    except (ValueError, TypeError) as exc:
-        errors.append(("offset", str(exc), "Set offset to an integer."))
-    try:
-        _validate_int_param("min_velocity", min_velocity, min_value=1, max_value=127)
-    except (ValueError, TypeError) as exc:
-        errors.append(
-            ("min_velocity", str(exc), "Set min_velocity to an integer in 1..127.")
-        )
-    try:
-        _validate_int_param("max_velocity", max_velocity, min_value=1, max_value=127)
-    except (ValueError, TypeError) as exc:
-        errors.append(
-            ("max_velocity", str(exc), "Set max_velocity to an integer in 1..127.")
-        )
-    try:
-        _validate_finite_float("curve", curve, strictly_positive=True)
-    except (ValueError, TypeError) as exc:
-        errors.append(
-            ("curve", str(exc), "Set curve to a positive finite float (e.g. 1.0).")
-        )
+) -> _ValidationErrorList:
+    errors: _ValidationErrorList = []
+    _check_float(errors, "scale", scale, "Set scale to a finite float.")
+    _check_int(errors, "offset", offset, "Set offset to an integer.")
+    _check_int(
+        errors,
+        "min_velocity",
+        min_velocity,
+        "Set min_velocity to an integer in 1..127.",
+        min_value=1,
+        max_value=127,
+    )
+    _check_int(
+        errors,
+        "max_velocity",
+        max_velocity,
+        "Set max_velocity to an integer in 1..127.",
+        min_value=1,
+        max_value=127,
+    )
+    _check_float(
+        errors,
+        "curve",
+        curve,
+        "Set curve to a positive finite float (e.g. 1.0).",
+        strictly_positive=True,
+    )
     if fixed is not None:
-        try:
-            _validate_int_param("fixed", fixed, min_value=1, max_value=127)
-        except (ValueError, TypeError) as exc:
-            errors.append(
-                ("fixed", str(exc), "Set fixed to an integer in 1..127 or None.")
-            )
+        _check_int(
+            errors,
+            "fixed",
+            fixed,
+            "Set fixed to an integer in 1..127 or None.",
+            min_value=1,
+            max_value=127,
+        )
     return errors
 
 
@@ -524,25 +686,17 @@ def _validate_note_length_params(
     add_beats: Any = 0.0,
     min_beats: Any = None,
     max_beats: Any = None,
-) -> list[tuple[str, str, str]]:
-    errors: list[tuple[str, str, str]] = []
+) -> _ValidationErrorList:
+    errors: _ValidationErrorList = []
     for pname, val in (("scale", scale), ("add_beats", add_beats)):
-        try:
-            _validate_finite_float(pname, val)
-        except (ValueError, TypeError) as exc:
-            errors.append((pname, str(exc), f"Set {pname} to a finite float."))
+        _check_float(errors, pname, val, f"Set {pname} to a finite float.")
     for pname, val in (
         ("fixed_beats", fixed_beats),
         ("min_beats", min_beats),
         ("max_beats", max_beats),
     ):
         if val is not None:
-            try:
-                _validate_finite_float(pname, val)
-            except (ValueError, TypeError) as exc:
-                errors.append(
-                    (pname, str(exc), f"Set {pname} to a finite float or None.")
-                )
+            _check_float(errors, pname, val, f"Set {pname} to a finite float or None.")
     return errors
 
 
@@ -551,24 +705,23 @@ def _validate_random_probability_params(
     probability: Any = 1.0,
     velocity_jitter: Any = 0,
     pitch_offsets: Any = None,
-) -> list[tuple[str, str, str]]:
-    errors: list[tuple[str, str, str]] = []
-    try:
-        _validate_finite_float("probability", probability, min_value=0.0, max_value=1.0)
-    except (ValueError, TypeError) as exc:
-        errors.append(
-            (
-                "probability",
-                str(exc),
-                "Set probability to a finite float in [0.0, 1.0].",
-            )
-        )
-    try:
-        _validate_int_param("velocity_jitter", velocity_jitter, min_value=0)
-    except (ValueError, TypeError) as exc:
-        errors.append(
-            ("velocity_jitter", str(exc), "Set velocity_jitter to an integer >= 0.")
-        )
+) -> _ValidationErrorList:
+    errors: _ValidationErrorList = []
+    _check_float(
+        errors,
+        "probability",
+        probability,
+        "Set probability to a finite float in [0.0, 1.0].",
+        min_value=0.0,
+        max_value=1.0,
+    )
+    _check_int(
+        errors,
+        "velocity_jitter",
+        velocity_jitter,
+        "Set velocity_jitter to an integer >= 0.",
+        min_value=0,
+    )
     if pitch_offsets is not None:
         if isinstance(pitch_offsets, (str, bytes)) or not isinstance(
             pitch_offsets, Sequence
@@ -582,16 +735,15 @@ def _validate_random_probability_params(
             )
         else:
             for item in pitch_offsets:
-                try:
-                    _validate_int_param("pitch_offsets", item)
-                except (ValueError, TypeError) as exc:
-                    errors.append(
-                        (
-                            "pitch_offsets",
-                            str(exc),
-                            "Ensure all entries in pitch_offsets are integers.",
-                        )
+                if (
+                    _check_int(
+                        errors,
+                        "pitch_offsets",
+                        item,
+                        "Ensure all entries in pitch_offsets are integers.",
                     )
+                    is None
+                ):
                     break
     return errors
 
@@ -600,20 +752,22 @@ def _validate_humanizer_params(
     *,
     timing_beats: Any = 0.015,
     velocity_range: Any = 8,
-) -> list[tuple[str, str, str]]:
-    errors: list[tuple[str, str, str]] = []
-    try:
-        _validate_finite_float("timing_beats", timing_beats, min_value=0.0)
-    except (ValueError, TypeError) as exc:
-        errors.append(
-            ("timing_beats", str(exc), "Set timing_beats to a finite float >= 0.0.")
-        )
-    try:
-        _validate_int_param("velocity_range", velocity_range, min_value=0)
-    except (ValueError, TypeError) as exc:
-        errors.append(
-            ("velocity_range", str(exc), "Set velocity_range to an integer >= 0.")
-        )
+) -> _ValidationErrorList:
+    errors: _ValidationErrorList = []
+    _check_float(
+        errors,
+        "timing_beats",
+        timing_beats,
+        "Set timing_beats to a finite float >= 0.0.",
+        min_value=0.0,
+    )
+    _check_int(
+        errors,
+        "velocity_range",
+        velocity_range,
+        "Set velocity_range to an integer >= 0.",
+        min_value=0,
+    )
     return errors
 
 
@@ -621,20 +775,22 @@ def _validate_note_chop_params(
     *,
     step_beats: Any = 0.25,
     gate: Any = 0.85,
-) -> list[tuple[str, str, str]]:
-    errors: list[tuple[str, str, str]] = []
-    try:
-        _validate_finite_float("step_beats", step_beats, strictly_positive=True)
-    except (ValueError, TypeError) as exc:
-        errors.append(
-            ("step_beats", str(exc), "Set step_beats to a positive finite float.")
-        )
-    try:
-        _validate_finite_float("gate", gate, strictly_positive=True)
-    except (ValueError, TypeError) as exc:
-        errors.append(
-            ("gate", str(exc), "Set gate to a positive finite float in (0.0, 1.0].")
-        )
+) -> _ValidationErrorList:
+    errors: _ValidationErrorList = []
+    _check_float(
+        errors,
+        "step_beats",
+        step_beats,
+        "Set step_beats to a positive finite float.",
+        strictly_positive=True,
+    )
+    _check_float(
+        errors,
+        "gate",
+        gate,
+        "Set gate to a positive finite float in (0.0, 1.0].",
+        strictly_positive=True,
+    )
     return errors
 
 
@@ -642,26 +798,22 @@ def _validate_note_flam_params(
     *,
     offset_beats: Any = 0.04,
     grace_velocity_scale: Any = 0.62,
-) -> list[tuple[str, str, str]]:
-    errors: list[tuple[str, str, str]] = []
-    try:
-        _validate_finite_float("offset_beats", offset_beats, strictly_positive=True)
-    except (ValueError, TypeError) as exc:
-        errors.append(
-            ("offset_beats", str(exc), "Set offset_beats to a positive finite float.")
-        )
-    try:
-        _validate_finite_float(
-            "grace_velocity_scale", grace_velocity_scale, strictly_positive=True
-        )
-    except (ValueError, TypeError) as exc:
-        errors.append(
-            (
-                "grace_velocity_scale",
-                str(exc),
-                "Set grace_velocity_scale to a positive finite float in (0.0, 1.0].",
-            )
-        )
+) -> _ValidationErrorList:
+    errors: _ValidationErrorList = []
+    _check_float(
+        errors,
+        "offset_beats",
+        offset_beats,
+        "Set offset_beats to a positive finite float.",
+        strictly_positive=True,
+    )
+    _check_float(
+        errors,
+        "grace_velocity_scale",
+        grace_velocity_scale,
+        "Set grace_velocity_scale to a positive finite float in (0.0, 1.0].",
+        strictly_positive=True,
+    )
     return errors
 
 
@@ -673,50 +825,48 @@ def _validate_note_echo_params(
     pitch_step: Any = 0,
     include_original: Any = True,
     min_velocity: Any = 1,
-) -> list[tuple[str, str, str]]:
-    errors: list[tuple[str, str, str]] = []
-    try:
-        _validate_finite_float("delay_beats", delay_beats, strictly_positive=True)
-    except (ValueError, TypeError) as exc:
-        errors.append(
-            ("delay_beats", str(exc), "Set delay_beats to a positive finite float.")
-        )
-    try:
-        _validate_int_param("repeats", repeats, min_value=1, max_value=64)
-    except (ValueError, TypeError) as exc:
-        errors.append(("repeats", str(exc), "Set repeats to an integer in 1..64."))
-    try:
-        _validate_finite_float(
-            "velocity_decay", velocity_decay, min_value=0.0, max_value=1.0
-        )
-    except (ValueError, TypeError) as exc:
-        errors.append(
-            (
-                "velocity_decay",
-                str(exc),
-                "Set velocity_decay to a finite float in [0.0, 1.0].",
-            )
-        )
-    try:
-        _validate_int_param("pitch_step", pitch_step, min_value=-48, max_value=48)
-    except (ValueError, TypeError) as exc:
-        errors.append(
-            ("pitch_step", str(exc), "Set pitch_step to an integer in -48..48.")
-        )
-    if not isinstance(include_original, bool):
-        errors.append(
-            (
-                "include_original",
-                f"include_original must be bool, got {type(include_original).__name__}",
-                "Pass include_original=True or False.",
-            )
-        )
-    try:
-        _validate_int_param("min_velocity", min_velocity, min_value=1, max_value=127)
-    except (ValueError, TypeError) as exc:
-        errors.append(
-            ("min_velocity", str(exc), "Set min_velocity to an integer in 1..127.")
-        )
+) -> _ValidationErrorList:
+    errors: _ValidationErrorList = []
+    _check_float(
+        errors,
+        "delay_beats",
+        delay_beats,
+        "Set delay_beats to a positive finite float.",
+        strictly_positive=True,
+    )
+    _check_int(
+        errors,
+        "repeats",
+        repeats,
+        "Set repeats to an integer in 1..64.",
+        min_value=1,
+        max_value=64,
+    )
+    _check_float(
+        errors,
+        "velocity_decay",
+        velocity_decay,
+        "Set velocity_decay to a finite float in [0.0, 1.0].",
+        min_value=0.0,
+        max_value=1.0,
+    )
+    _check_int(
+        errors,
+        "pitch_step",
+        pitch_step,
+        "Set pitch_step to an integer in -48..48.",
+        min_value=-48,
+        max_value=48,
+    )
+    _check_bool(errors, "include_original", include_original)
+    _check_int(
+        errors,
+        "min_velocity",
+        min_velocity,
+        "Set min_velocity to an integer in 1..127.",
+        min_value=1,
+        max_value=127,
+    )
     return errors
 
 
@@ -727,33 +877,41 @@ def _validate_pitch_transpose_params(
     min_pitch: Any = 0,
     max_pitch: Any = 127,
     out_of_range: Any = "clamp",
-) -> list[tuple[str, str, str]]:
-    errors: list[tuple[str, str, str]] = []
-    try:
-        _validate_int_param("semitones", semitones, min_value=-127, max_value=127)
-    except (ValueError, TypeError) as exc:
-        errors.append(
-            ("semitones", str(exc), "Set semitones to an integer in -127..127.")
-        )
-    try:
-        _validate_int_param("octaves", octaves, min_value=-10, max_value=10)
-    except (ValueError, TypeError) as exc:
-        errors.append(("octaves", str(exc), "Set octaves to an integer in -10..10."))
-    lo_ok = True
-    hi_ok = True
-    try:
-        lo = _validate_int_param("min_pitch", min_pitch, min_value=0, max_value=127)
-    except (ValueError, TypeError) as exc:
-        lo_ok = False
-        lo = 0
-        errors.append(("min_pitch", str(exc), "Set min_pitch to an integer in 0..127."))
-    try:
-        hi = _validate_int_param("max_pitch", max_pitch, min_value=0, max_value=127)
-    except (ValueError, TypeError) as exc:
-        hi_ok = False
-        hi = 127
-        errors.append(("max_pitch", str(exc), "Set max_pitch to an integer in 0..127."))
-    if lo_ok and hi_ok and lo > hi:
+) -> _ValidationErrorList:
+    errors: _ValidationErrorList = []
+    _check_int(
+        errors,
+        "semitones",
+        semitones,
+        "Set semitones to an integer in -127..127.",
+        min_value=-127,
+        max_value=127,
+    )
+    _check_int(
+        errors,
+        "octaves",
+        octaves,
+        "Set octaves to an integer in -10..10.",
+        min_value=-10,
+        max_value=10,
+    )
+    lo = _check_int(
+        errors,
+        "min_pitch",
+        min_pitch,
+        "Set min_pitch to an integer in 0..127.",
+        min_value=0,
+        max_value=127,
+    )
+    hi = _check_int(
+        errors,
+        "max_pitch",
+        max_pitch,
+        "Set max_pitch to an integer in 0..127.",
+        min_value=0,
+        max_value=127,
+    )
+    if lo is not None and hi is not None and lo > hi:
         errors.append(
             (
                 "min_pitch",
@@ -761,15 +919,13 @@ def _validate_pitch_transpose_params(
                 "Ensure min_pitch <= max_pitch.",
             )
         )
-    if out_of_range not in _VALID_OUT_OF_RANGE_MODES:
-        valid = ", ".join(_VALID_OUT_OF_RANGE_MODES)
-        errors.append(
-            (
-                "out_of_range",
-                f"Unknown out_of_range mode {out_of_range!r}. Valid: {valid}",
-                f"Use one of: {valid}.",
-            )
-        )
+    _check_choice(
+        errors,
+        "out_of_range",
+        out_of_range,
+        _VALID_OUT_OF_RANGE_MODES,
+        "out_of_range mode",
+    )
     return errors
 
 
@@ -781,48 +937,24 @@ def _validate_note_filter_params(
     max_velocity: Any = 127,
     channels: Any = None,
     invert: Any = False,
-) -> list[tuple[str, str, str]]:
-    errors: list[tuple[str, str, str]] = []
+) -> _ValidationErrorList:
+    errors: _ValidationErrorList = []
     for pname, val, lo_b, hi_b in (
         ("min_pitch", min_pitch, 0, 127),
         ("max_pitch", max_pitch, 0, 127),
         ("min_velocity", min_velocity, 1, 127),
         ("max_velocity", max_velocity, 1, 127),
     ):
-        try:
-            _validate_int_param(pname, val, min_value=lo_b, max_value=hi_b)
-        except (ValueError, TypeError) as exc:
-            errors.append(
-                (pname, str(exc), f"Set {pname} to an integer in {lo_b}..{hi_b}.")
-            )
-    if (
-        isinstance(min_pitch, (int, np.integer))
-        and not isinstance(min_pitch, bool)
-        and isinstance(max_pitch, (int, np.integer))
-        and not isinstance(max_pitch, bool)
-        and int(min_pitch) > int(max_pitch)
-    ):
-        errors.append(
-            (
-                "min_pitch",
-                f"min_pitch ({min_pitch}) must be <= max_pitch ({max_pitch}).",
-                "Ensure min_pitch <= max_pitch.",
-            )
+        _check_int(
+            errors,
+            pname,
+            val,
+            f"Set {pname} to an integer in {lo_b}..{hi_b}.",
+            min_value=lo_b,
+            max_value=hi_b,
         )
-    if (
-        isinstance(min_velocity, (int, np.integer))
-        and not isinstance(min_velocity, bool)
-        and isinstance(max_velocity, (int, np.integer))
-        and not isinstance(max_velocity, bool)
-        and int(min_velocity) > int(max_velocity)
-    ):
-        errors.append(
-            (
-                "min_velocity",
-                f"min_velocity ({min_velocity}) must be <= max_velocity ({max_velocity}).",
-                "Ensure min_velocity <= max_velocity.",
-            )
-        )
+    _check_int_order(errors, "min_pitch", min_pitch, "max_pitch", max_pitch)
+    _check_int_order(errors, "min_velocity", min_velocity, "max_velocity", max_velocity)
     if channels is not None:
         if isinstance(channels, (str, bytes)) or not isinstance(channels, Sequence):
             errors.append(
@@ -834,25 +966,19 @@ def _validate_note_filter_params(
             )
         else:
             for ch in channels:
-                try:
-                    _validate_int_param("channels", ch, min_value=0, max_value=15)
-                except (ValueError, TypeError) as exc:
-                    errors.append(
-                        (
-                            "channels",
-                            str(exc),
-                            "Ensure all channel entries are integers in 0..15.",
-                        )
+                if (
+                    _check_int(
+                        errors,
+                        "channels",
+                        ch,
+                        "Ensure all channel entries are integers in 0..15.",
+                        min_value=0,
+                        max_value=15,
                     )
+                    is None
+                ):
                     break
-    if not isinstance(invert, bool):
-        errors.append(
-            (
-                "invert",
-                f"invert must be bool, got {type(invert).__name__}",
-                "Pass invert=True or False.",
-            )
-        )
+    _check_bool(errors, "invert", invert)
     return errors
 
 
@@ -868,60 +994,50 @@ def _validate_cc_mapper_params(
     curve: Any = 1.0,
     keep_source: Any = False,
     channel: Any = None,
-) -> list[tuple[str, str, str]]:
-    errors: list[tuple[str, str, str]] = []
+) -> _ValidationErrorList:
+    errors: _ValidationErrorList = []
     for pname, val in (
         ("source_cc", source_cc),
         ("target_cc", target_cc),
         ("min_value", min_value),
         ("max_value", max_value),
     ):
-        try:
-            _validate_int_param(pname, val, min_value=0, max_value=127)
-        except (ValueError, TypeError) as exc:
-            errors.append((pname, str(exc), f"Set {pname} to an integer in 0..127."))
-    if (
-        isinstance(min_value, (int, np.integer))
-        and not isinstance(min_value, bool)
-        and isinstance(max_value, (int, np.integer))
-        and not isinstance(max_value, bool)
-        and int(min_value) > int(max_value)
-    ):
-        errors.append(
-            (
-                "min_value",
-                f"min_value ({min_value}) must be <= max_value ({max_value}).",
-                "Ensure min_value <= max_value.",
-            )
+        _check_int(
+            errors,
+            pname,
+            val,
+            f"Set {pname} to an integer in 0..127.",
+            min_value=0,
+            max_value=127,
         )
-    try:
-        _validate_finite_float("scale", scale)
-    except (ValueError, TypeError) as exc:
-        errors.append(("scale", str(exc), "Set scale to a finite float."))
-    try:
-        _validate_int_param("offset", offset, min_value=-127, max_value=127)
-    except (ValueError, TypeError) as exc:
-        errors.append(("offset", str(exc), "Set offset to an integer in -127..127."))
-    try:
-        _validate_finite_float("curve", curve, strictly_positive=True)
-    except (ValueError, TypeError) as exc:
-        errors.append(("curve", str(exc), "Set curve to a positive finite float."))
-    for bname, bval in (("invert", invert), ("keep_source", keep_source)):
-        if not isinstance(bval, bool):
-            errors.append(
-                (
-                    bname,
-                    f"{bname} must be bool, got {type(bval).__name__}",
-                    f"Pass {bname}=True or False.",
-                )
-            )
+    _check_int_order(errors, "min_value", min_value, "max_value", max_value)
+    _check_float(errors, "scale", scale, "Set scale to a finite float.")
+    _check_int(
+        errors,
+        "offset",
+        offset,
+        "Set offset to an integer in -127..127.",
+        min_value=-127,
+        max_value=127,
+    )
+    _check_float(
+        errors,
+        "curve",
+        curve,
+        "Set curve to a positive finite float.",
+        strictly_positive=True,
+    )
+    _check_bool(errors, "invert", invert)
+    _check_bool(errors, "keep_source", keep_source)
     if channel is not None:
-        try:
-            _validate_int_param("channel", channel, min_value=0, max_value=15)
-        except (ValueError, TypeError) as exc:
-            errors.append(
-                ("channel", str(exc), "Set channel to an integer in 0..15 or None.")
-            )
+        _check_int(
+            errors,
+            "channel",
+            channel,
+            "Set channel to an integer in 0..15 or None.",
+            min_value=0,
+            max_value=15,
+        )
     return errors
 
 
@@ -938,18 +1054,24 @@ def _validate_euclidean_generator_params(
     beats_per_bar: Any = 4.0,
     channel: Any = 0,
     merge: Any = False,
-) -> list[tuple[str, str, str]]:
-    errors: list[tuple[str, str, str]] = []
-    try:
-        s_val = _validate_int_param("steps", steps, min_value=1, max_value=256)
-    except (ValueError, TypeError) as exc:
-        s_val = None
-        errors.append(("steps", str(exc), "Set steps to an integer in 1..256."))
-    try:
-        p_val = _validate_int_param("pulses", pulses, min_value=0, max_value=256)
-    except (ValueError, TypeError) as exc:
-        p_val = None
-        errors.append(("pulses", str(exc), "Set pulses to an integer >= 0."))
+) -> _ValidationErrorList:
+    errors: _ValidationErrorList = []
+    s_val = _check_int(
+        errors,
+        "steps",
+        steps,
+        "Set steps to an integer in 1..256.",
+        min_value=1,
+        max_value=256,
+    )
+    p_val = _check_int(
+        errors,
+        "pulses",
+        pulses,
+        "Set pulses to an integer >= 0.",
+        min_value=0,
+        max_value=256,
+    )
     if p_val is not None and s_val is not None and p_val > s_val:
         errors.append(
             (
@@ -958,50 +1080,61 @@ def _validate_euclidean_generator_params(
                 "Ensure 0 <= pulses <= steps.",
             )
         )
-    try:
-        _validate_int_param("rotation", rotation)
-    except (ValueError, TypeError) as exc:
-        errors.append(("rotation", str(exc), "Set rotation to an integer."))
-    try:
-        _validate_finite_float("step_beats", step_beats, strictly_positive=True)
-    except (ValueError, TypeError) as exc:
-        errors.append(
-            ("step_beats", str(exc), "Set step_beats to a positive finite float.")
-        )
-    try:
-        _validate_int_param("pitch", pitch, min_value=0, max_value=127)
-    except (ValueError, TypeError) as exc:
-        errors.append(("pitch", str(exc), "Set pitch to an integer in 0..127."))
-    try:
-        _validate_int_param("velocity", velocity, min_value=1, max_value=127)
-    except (ValueError, TypeError) as exc:
-        errors.append(("velocity", str(exc), "Set velocity to an integer in 1..127."))
-    try:
-        _validate_finite_float("gate", gate, strictly_positive=True, max_value=1.0)
-    except (ValueError, TypeError) as exc:
-        errors.append(("gate", str(exc), "Set gate to a finite float in (0.0, 1.0]."))
-    try:
-        _validate_finite_float("bars", bars, strictly_positive=True)
-    except (ValueError, TypeError) as exc:
-        errors.append(("bars", str(exc), "Set bars to a positive finite float."))
-    try:
-        _validate_finite_float("beats_per_bar", beats_per_bar, strictly_positive=True)
-    except (ValueError, TypeError) as exc:
-        errors.append(
-            ("beats_per_bar", str(exc), "Set beats_per_bar to a positive finite float.")
-        )
-    try:
-        _validate_int_param("channel", channel, min_value=0, max_value=15)
-    except (ValueError, TypeError) as exc:
-        errors.append(("channel", str(exc), "Set channel to an integer in 0..15."))
-    if not isinstance(merge, bool):
-        errors.append(
-            (
-                "merge",
-                f"merge must be bool, got {type(merge).__name__}",
-                "Pass merge=True or False.",
-            )
-        )
+    _check_int(errors, "rotation", rotation, "Set rotation to an integer.")
+    _check_float(
+        errors,
+        "step_beats",
+        step_beats,
+        "Set step_beats to a positive finite float.",
+        strictly_positive=True,
+    )
+    _check_int(
+        errors,
+        "pitch",
+        pitch,
+        "Set pitch to an integer in 0..127.",
+        min_value=0,
+        max_value=127,
+    )
+    _check_int(
+        errors,
+        "velocity",
+        velocity,
+        "Set velocity to an integer in 1..127.",
+        min_value=1,
+        max_value=127,
+    )
+    _check_float(
+        errors,
+        "gate",
+        gate,
+        "Set gate to a finite float in (0.0, 1.0].",
+        strictly_positive=True,
+        max_value=1.0,
+    )
+    _check_float(
+        errors,
+        "bars",
+        bars,
+        "Set bars to a positive finite float.",
+        strictly_positive=True,
+    )
+    _check_float(
+        errors,
+        "beats_per_bar",
+        beats_per_bar,
+        "Set beats_per_bar to a positive finite float.",
+        strictly_positive=True,
+    )
+    _check_int(
+        errors,
+        "channel",
+        channel,
+        "Set channel to an integer in 0..15.",
+        min_value=0,
+        max_value=15,
+    )
+    _check_bool(errors, "merge", merge)
     return errors
 
 
@@ -1012,16 +1145,11 @@ def _validate_strum_params(
     velocity_ramp: float = -0.08,
     chord_window_beats: float = 0.02,
     preserve_end: bool = True,
-) -> list[tuple[str, str, str]]:
-    errors: list[tuple[str, str, str]] = []
-    if float(spread_beats) < 0.0 or not math.isfinite(float(spread_beats)):
-        errors.append(
-            (
-                "spread_beats",
-                f"spread_beats must be >= 0, got {spread_beats}",
-                "Pass spread_beats >= 0.",
-            )
-        )
+) -> _ValidationErrorList:
+    errors: _ValidationErrorList = []
+    _check_cast_float_pos(
+        errors, "spread_beats", spread_beats, allow_zero=True, check_finite=True
+    )
     if str(direction).strip().lower() not in ("down", "up", "alternate", "random"):
         errors.append(
             (
@@ -1030,14 +1158,13 @@ def _validate_strum_params(
                 "Use a valid strum direction.",
             )
         )
-    if float(chord_window_beats) < 0.0 or not math.isfinite(float(chord_window_beats)):
-        errors.append(
-            (
-                "chord_window_beats",
-                f"chord_window_beats must be >= 0, got {chord_window_beats}",
-                "Pass chord_window_beats >= 0.",
-            )
-        )
+    _check_cast_float_pos(
+        errors,
+        "chord_window_beats",
+        chord_window_beats,
+        allow_zero=True,
+        check_finite=True,
+    )
     del velocity_ramp, preserve_end
     return errors
 
@@ -1057,38 +1184,27 @@ def _validate_melody_generator_params(
     gate: float = 0.85,
     channel: int = 0,
     merge: bool = False,
-) -> list[tuple[str, str, str]]:
-    errors: list[tuple[str, str, str]] = []
-    try:
-        _resolve_key(key, mode)
-    except (ValueError, TypeError, KeyError) as exc:
-        errors.append(("key", str(exc), "Provide a valid musical key and mode."))
-    if float(bars) <= 0.0:
-        errors.append(("bars", f"bars must be > 0, got {bars}", "Pass bars > 0."))
-    if float(beats_per_bar) <= 0.0:
-        errors.append(
-            (
-                "beats_per_bar",
-                f"beats_per_bar must be > 0, got {beats_per_bar}",
-                "Pass beats_per_bar > 0.",
-            )
-        )
-    if float(step_beats) <= 0.0:
-        errors.append(
-            (
-                "step_beats",
-                f"step_beats must be > 0, got {step_beats}",
-                "Pass step_beats > 0.",
-            )
-        )
-    if not (0.0 <= float(density) <= 1.0):
-        errors.append(
-            (
-                "density",
-                f"density must be in 0..1, got {density}",
-                "Pass density between 0.0 and 1.0.",
-            )
-        )
+) -> _ValidationErrorList:
+    errors: _ValidationErrorList = []
+    _check_resolver(
+        errors,
+        "key",
+        lambda: _resolve_key(key, mode),
+        "Provide a valid musical key and mode.",
+        catch=(ValueError, TypeError, KeyError),
+    )
+    _check_cast_float_pos(errors, "bars", bars)
+    _check_cast_float_pos(errors, "beats_per_bar", beats_per_bar)
+    _check_cast_float_pos(errors, "step_beats", step_beats)
+    _check_cast_float_range(
+        errors,
+        "density",
+        density,
+        0.0,
+        1.0,
+        range_label="0..1",
+        hint="Pass density between 0.0 and 1.0.",
+    )
     if not (0 <= int(low_pitch) <= int(high_pitch) <= 127):
         errors.append(
             (
@@ -1097,38 +1213,10 @@ def _validate_melody_generator_params(
                 "Ensure 0 <= low_pitch <= high_pitch <= 127.",
             )
         )
-    if int(max_leap) < 1:
-        errors.append(
-            (
-                "max_leap",
-                f"max_leap must be >= 1, got {max_leap}",
-                "Pass max_leap >= 1.",
-            )
-        )
-    if not (1 <= int(velocity) <= 127):
-        errors.append(
-            (
-                "velocity",
-                f"velocity must be in 1..127, got {velocity}",
-                "Pass velocity in 1..127.",
-            )
-        )
-    if not (0.05 <= float(gate) <= 1.0):
-        errors.append(
-            (
-                "gate",
-                f"gate must be in 0.05..1.0, got {gate}",
-                "Pass gate in 0.05..1.0.",
-            )
-        )
-    if not (0 <= int(channel) <= 15):
-        errors.append(
-            (
-                "channel",
-                f"channel must be in 0..15, got {channel}",
-                "Pass channel in 0..15.",
-            )
-        )
+    _check_cast_int_min(errors, "max_leap", max_leap, 1)
+    _check_cast_int_range(errors, "velocity", velocity, 1, 127)
+    _check_cast_float_range(errors, "gate", gate, 0.05, 1.0)
+    _check_cast_int_range(errors, "channel", channel, 0, 15)
     del merge
     return errors
 
@@ -1143,15 +1231,16 @@ def _validate_chord_stacks_params(
     drop_voicing: int = 0,
     velocity_scale: float = 0.9,
     include_root: bool = True,
-) -> list[tuple[str, str, str]]:
-    errors: list[tuple[str, str, str]] = []
+) -> _ValidationErrorList:
+    errors: _ValidationErrorList = []
     if scale_degrees is not None:
-        try:
-            _resolve_key(key, mode)
-        except (ValueError, TypeError, KeyError) as exc:
-            errors.append(
-                ("key", str(exc), "Provide a valid key and mode for diatonic stacking.")
-            )
+        _check_resolver(
+            errors,
+            "key",
+            lambda: _resolve_key(key, mode),
+            "Provide a valid key and mode for diatonic stacking.",
+            catch=(ValueError, TypeError, KeyError),
+        )
     if int(drop_voicing) not in (0, 2, 3):
         errors.append(
             (
@@ -1160,14 +1249,7 @@ def _validate_chord_stacks_params(
                 "Use 0, 2, or 3.",
             )
         )
-    if float(velocity_scale) <= 0.0:
-        errors.append(
-            (
-                "velocity_scale",
-                f"velocity_scale must be > 0, got {velocity_scale}",
-                "Pass velocity_scale > 0.",
-            )
-        )
+    _check_cast_float_pos(errors, "velocity_scale", velocity_scale)
     del intervals, spread_octaves, include_root
     return errors
 
@@ -1187,68 +1269,18 @@ def _validate_rhythm_generator_params(
     density: float = 1.0,
     channel: int = 0,
     merge: bool = False,
-) -> list[tuple[str, str, str]]:
-    errors: list[tuple[str, str, str]] = []
-    if int(steps) < 1:
-        errors.append(("steps", f"steps must be >= 1, got {steps}", "Pass steps >= 1."))
-    if int(pulses) < 0:
-        errors.append(
-            ("pulses", f"pulses must be >= 0, got {pulses}", "Pass pulses >= 0.")
-        )
-    if float(step_beats) <= 0.0:
-        errors.append(
-            (
-                "step_beats",
-                f"step_beats must be > 0, got {step_beats}",
-                "Pass step_beats > 0.",
-            )
-        )
-    if float(bars) <= 0.0:
-        errors.append(("bars", f"bars must be > 0, got {bars}", "Pass bars > 0."))
-    if not (0.0 <= float(density) <= 1.0):
-        errors.append(
-            (
-                "density",
-                f"density must be in 0..1, got {density}",
-                "Pass density in 0..1.",
-            )
-        )
-    if not (0 <= int(pitch) <= 127):
-        errors.append(
-            ("pitch", f"pitch must be in 0..127, got {pitch}", "Pass pitch in 0..127.")
-        )
-    if not (1 <= int(velocity) <= 127):
-        errors.append(
-            (
-                "velocity",
-                f"velocity must be in 1..127, got {velocity}",
-                "Pass velocity in 1..127.",
-            )
-        )
-    if not (1 <= int(accent_velocity) <= 127):
-        errors.append(
-            (
-                "accent_velocity",
-                f"accent_velocity must be in 1..127, got {accent_velocity}",
-                "Pass accent_velocity in 1..127.",
-            )
-        )
-    if not (0.05 <= float(gate) <= 1.0):
-        errors.append(
-            (
-                "gate",
-                f"gate must be in 0.05..1.0, got {gate}",
-                "Pass gate in 0.05..1.0.",
-            )
-        )
-    if not (0 <= int(channel) <= 15):
-        errors.append(
-            (
-                "channel",
-                f"channel must be in 0..15, got {channel}",
-                "Pass channel in 0..15.",
-            )
-        )
+) -> _ValidationErrorList:
+    errors: _ValidationErrorList = []
+    _check_cast_int_min(errors, "steps", steps, 1)
+    _check_cast_int_min(errors, "pulses", pulses, 0)
+    _check_cast_float_pos(errors, "step_beats", step_beats)
+    _check_cast_float_pos(errors, "bars", bars)
+    _check_cast_float_range(errors, "density", density, 0.0, 1.0, range_label="0..1")
+    _check_cast_int_range(errors, "pitch", pitch, 0, 127)
+    _check_cast_int_range(errors, "velocity", velocity, 1, 127)
+    _check_cast_int_range(errors, "accent_velocity", accent_velocity, 1, 127)
+    _check_cast_float_range(errors, "gate", gate, 0.05, 1.0)
+    _check_cast_int_range(errors, "channel", channel, 0, 15)
     del pattern, beats_per_bar, merge
     return errors
 
@@ -1268,16 +1300,9 @@ def _validate_cc_modulator_params(
     emit_pitch_bend: bool = False,
     semitone_range: float = 2.0,
     merge: bool = True,
-) -> list[tuple[str, str, str]]:
-    errors: list[tuple[str, str, str]] = []
-    if not (0 <= int(controller) <= 127):
-        errors.append(
-            (
-                "controller",
-                f"controller must be in 0..127, got {controller}",
-                "Pass controller in 0..127.",
-            )
-        )
+) -> _ValidationErrorList:
+    errors: _ValidationErrorList = []
+    _check_cast_int_range(errors, "controller", controller, 0, 127)
     if str(waveform).strip().lower() not in ("sine", "tri", "saw", "square", "sh"):
         errors.append(
             (
@@ -1286,22 +1311,8 @@ def _validate_cc_modulator_params(
                 "Use a valid LFO waveform.",
             )
         )
-    if float(rate_beats) <= 0.0:
-        errors.append(
-            (
-                "rate_beats",
-                f"rate_beats must be > 0, got {rate_beats}",
-                "Pass rate_beats > 0.",
-            )
-        )
-    if float(step_beats) <= 0.0:
-        errors.append(
-            (
-                "step_beats",
-                f"step_beats must be > 0, got {step_beats}",
-                "Pass step_beats > 0.",
-            )
-        )
+    _check_cast_float_pos(errors, "rate_beats", rate_beats)
+    _check_cast_float_pos(errors, "step_beats", step_beats)
     if not (0 <= int(min_value) <= 127 and 0 <= int(max_value) <= 127):
         errors.append(
             (
@@ -1310,19 +1321,12 @@ def _validate_cc_modulator_params(
                 "Pass values in 0..127.",
             )
         )
-    if not (0 <= int(channel) <= 15):
-        errors.append(
-            (
-                "channel",
-                f"channel must be in 0..15, got {channel}",
-                "Pass channel in 0..15.",
-            )
-        )
+    _check_cast_int_range(errors, "channel", channel, 0, 15)
     del start_beat, end_beat, phase, emit_pitch_bend, semitone_range, merge
     return errors
 
 
-_BUILTIN_MIDI_FX_VALIDATORS: dict[str, Callable[..., list[tuple[str, str, str]]]] = {
+_BUILTIN_MIDI_FX_VALIDATORS: dict[str, Callable[..., _ValidationErrorList]] = {
     "arpeggiator": _validate_arpeggiator_params,
     "chord_generator": _validate_chord_generator_params,
     "scale_quantizer": _validate_scale_quantizer_params,
@@ -1345,6 +1349,13 @@ _BUILTIN_MIDI_FX_VALIDATORS: dict[str, Callable[..., list[tuple[str, str, str]]]
 }
 
 
+def _raise_if_invalid(stage_name: str, **params: Any) -> None:
+    """Validate built-in stage parameters and raise ParameterValidationError on first failure."""
+    errs = _BUILTIN_MIDI_FX_VALIDATORS[stage_name](**params)
+    if errs:
+        raise ParameterValidationError(errs[0][1])
+
+
 def _apply_scale_quantizer(
     notes: list[NoteEvent],
     *,
@@ -1356,11 +1367,13 @@ def _apply_scale_quantizer(
     seed: int = 0,
 ) -> list[NoteEvent]:
     del seed
-    errs = _validate_scale_quantizer_params(
-        key=key, mode=mode, direction=direction, follow_key_map=follow_key_map
+    _raise_if_invalid(
+        "scale_quantizer",
+        key=key,
+        mode=mode,
+        direction=direction,
+        follow_key_map=follow_key_map,
     )
-    if errs:
-        raise ParameterValidationError(errs[0][1])
     fallback_key = _resolve_key(key, mode)
     fallback_pcs = fallback_key.pitch_classes
     out: list[NoteEvent] = []
@@ -1443,15 +1456,14 @@ def _apply_arpeggiator(
     chord_window_beats: float = 0.05,
     seed: int = 0,
 ) -> list[NoteEvent]:
-    errs = _validate_arpeggiator_params(
+    _raise_if_invalid(
+        "arpeggiator",
         rate_beats=rate_beats,
         mode=mode,
         octaves=octaves,
         gate=gate,
         chord_window_beats=chord_window_beats,
     )
-    if errs:
-        raise ParameterValidationError(errs[0][1])
     if not notes:
         return []
     rate = max(1e-4, float(rate_beats))
@@ -1689,7 +1701,8 @@ def _apply_note_echo(
     seed: int = 0,
 ) -> list[NoteEvent]:
     del seed
-    errs = _validate_note_echo_params(
+    _raise_if_invalid(
+        "note_echo",
         delay_beats=delay_beats,
         repeats=repeats,
         velocity_decay=velocity_decay,
@@ -1697,8 +1710,6 @@ def _apply_note_echo(
         include_original=include_original,
         min_velocity=min_velocity,
     )
-    if errs:
-        raise ParameterValidationError(errs[0][1])
     delay = float(delay_beats)
     n_rep = int(repeats)
     decay = float(velocity_decay)
@@ -1736,15 +1747,14 @@ def _apply_pitch_transpose(
     seed: int = 0,
 ) -> list[NoteEvent]:
     del seed
-    errs = _validate_pitch_transpose_params(
+    _raise_if_invalid(
+        "pitch_transpose",
         semitones=semitones,
         octaves=octaves,
         min_pitch=min_pitch,
         max_pitch=max_pitch,
         out_of_range=out_of_range,
     )
-    if errs:
-        raise ParameterValidationError(errs[0][1])
     shift = int(semitones) + 12 * int(octaves)
     lo = int(min_pitch)
     hi = int(max_pitch)
@@ -1779,7 +1789,8 @@ def _apply_note_filter(
     seed: int = 0,
 ) -> list[NoteEvent]:
     del seed
-    errs = _validate_note_filter_params(
+    _raise_if_invalid(
+        "note_filter",
         min_pitch=min_pitch,
         max_pitch=max_pitch,
         min_velocity=min_velocity,
@@ -1787,8 +1798,6 @@ def _apply_note_filter(
         channels=channels,
         invert=invert,
     )
-    if errs:
-        raise ParameterValidationError(errs[0][1])
     lo_p, hi_p = int(min_pitch), int(max_pitch)
     lo_v, hi_v = int(min_velocity), int(max_velocity)
     ch_set = None if channels is None else {int(c) for c in channels}
@@ -1824,7 +1833,8 @@ def _apply_cc_mapper(
     seed: int = 0,
 ) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
     del seed
-    errs = _validate_cc_mapper_params(
+    _raise_if_invalid(
+        "cc_mapper",
         source_cc=source_cc,
         target_cc=target_cc,
         scale=scale,
@@ -1836,8 +1846,6 @@ def _apply_cc_mapper(
         keep_source=keep_source,
         channel=channel,
     )
-    if errs:
-        raise ParameterValidationError(errs[0][1])
     src_cc = int(source_cc)
     dst_cc = int(target_cc)
     sc = float(scale)
@@ -1904,7 +1912,8 @@ def _apply_euclidean_generator(
     seed: int = 0,
 ) -> list[NoteEvent]:
     del seed
-    errs = _validate_euclidean_generator_params(
+    _raise_if_invalid(
+        "euclidean_generator",
         pulses=pulses,
         steps=steps,
         rotation=rotation,
@@ -1917,8 +1926,6 @@ def _apply_euclidean_generator(
         channel=channel,
         merge=merge,
     )
-    if errs:
-        raise ParameterValidationError(errs[0][1])
     mask = _bjorklund_pattern(int(pulses), int(steps), int(rotation))
     step_len = float(step_beats)
     dur = step_len * float(gate)
@@ -1961,15 +1968,14 @@ def _apply_strum(
     preserve_end: bool = True,
     seed: int = 0,
 ) -> list[NoteEvent]:
-    errs = _validate_strum_params(
+    _raise_if_invalid(
+        "strum",
         spread_beats=spread_beats,
         direction=direction,
         velocity_ramp=velocity_ramp,
         chord_window_beats=chord_window_beats,
         preserve_end=preserve_end,
     )
-    if errs:
-        raise ParameterValidationError(errs[0][1])
     if not notes:
         return []
     ordered = sorted(notes, key=lambda e: (e.start_beat, e.pitch))
@@ -2039,7 +2045,8 @@ def _apply_melody_generator(
     merge: bool = False,
     seed: int = 0,
 ) -> list[NoteEvent]:
-    errs = _validate_melody_generator_params(
+    _raise_if_invalid(
+        "melody_generator",
         key=key,
         mode=mode,
         bars=bars,
@@ -2054,8 +2061,6 @@ def _apply_melody_generator(
         channel=channel,
         merge=merge,
     )
-    if errs:
-        raise ParameterValidationError(errs[0][1])
     resolved_key = _resolve_key(key, mode)
     pcs = set(resolved_key.pitch_classes)
     scale_pitches = [
@@ -2111,7 +2116,8 @@ def _apply_chord_stacks(
     seed: int = 0,
 ) -> list[NoteEvent]:
     del seed
-    errs = _validate_chord_stacks_params(
+    _raise_if_invalid(
+        "chord_stacks",
         intervals=intervals,
         scale_degrees=scale_degrees,
         key=key,
@@ -2121,8 +2127,6 @@ def _apply_chord_stacks(
         velocity_scale=velocity_scale,
         include_root=include_root,
     )
-    if errs:
-        raise ParameterValidationError(errs[0][1])
 
     scale_all: list[int] | None = None
     if scale_degrees is not None:
@@ -2193,7 +2197,8 @@ def _apply_rhythm_generator(
     merge: bool = False,
     seed: int = 0,
 ) -> list[NoteEvent]:
-    errs = _validate_rhythm_generator_params(
+    _raise_if_invalid(
+        "rhythm_generator",
         pattern=pattern,
         steps=steps,
         pulses=pulses,
@@ -2208,8 +2213,6 @@ def _apply_rhythm_generator(
         channel=channel,
         merge=merge,
     )
-    if errs:
-        raise ParameterValidationError(errs[0][1])
 
     grid: list[int] = []
     if isinstance(pattern, str):
@@ -2278,7 +2281,8 @@ def _apply_cc_modulator(
     merge: bool = True,
     seed: int = 0,
 ) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
-    errs = _validate_cc_modulator_params(
+    _raise_if_invalid(
+        "cc_modulator",
         controller=controller,
         waveform=waveform,
         rate_beats=rate_beats,
@@ -2293,8 +2297,6 @@ def _apply_cc_modulator(
         semitone_range=semitone_range,
         merge=merge,
     )
-    if errs:
-        raise ParameterValidationError(errs[0][1])
 
     from vibewhl.core.modulation import LFO, emit_midi_cc, emit_midi_pitch_bend
     from vibewhl.core.timeline import Timeline
@@ -3290,7 +3292,8 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         name: str | None = None,
     ) -> MidiFXChain:
         """Repeat notes at ``delay_beats`` intervals with velocity decay and optional pitch stepping."""
-        errs = _validate_note_echo_params(
+        _raise_if_invalid(
+            "note_echo",
             delay_beats=delay_beats,
             repeats=repeats,
             velocity_decay=velocity_decay,
@@ -3298,8 +3301,6 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             include_original=include_original,
             min_velocity=min_velocity,
         )
-        if errs:
-            raise ParameterValidationError(errs[0][1])
         return self._add_builtin(
             _apply_note_echo,
             "note_echo",
@@ -3366,15 +3367,14 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         name: str | None = None,
     ) -> MidiFXChain:
         """Transpose notes by ``semitones`` and ``octaves`` with clamp, drop, or wrap bounds."""
-        errs = _validate_pitch_transpose_params(
+        _raise_if_invalid(
+            "pitch_transpose",
             semitones=semitones,
             octaves=octaves,
             min_pitch=min_pitch,
             max_pitch=max_pitch,
             out_of_range=out_of_range,
         )
-        if errs:
-            raise ParameterValidationError(errs[0][1])
         return self._add_builtin(
             _apply_pitch_transpose,
             "pitch_transpose",
@@ -3438,7 +3438,8 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         name: str | None = None,
     ) -> MidiFXChain:
         """Filter notes by pitch range, velocity range, and MIDI channel allowlist."""
-        errs = _validate_note_filter_params(
+        _raise_if_invalid(
+            "note_filter",
             min_pitch=min_pitch,
             max_pitch=max_pitch,
             min_velocity=min_velocity,
@@ -3446,8 +3447,6 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             channels=channels,
             invert=invert,
         )
-        if errs:
-            raise ParameterValidationError(errs[0][1])
         return self._add_builtin(
             _apply_note_filter,
             "note_filter",
@@ -3538,7 +3537,8 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         name: str | None = None,
     ) -> MidiFXChain:
         """Remap, scale, curve-shape, invert, and clamp MIDI CC event streams."""
-        errs = _validate_cc_mapper_params(
+        _raise_if_invalid(
+            "cc_mapper",
             source_cc=source_cc,
             target_cc=target_cc,
             scale=scale,
@@ -3550,8 +3550,6 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             keep_source=keep_source,
             channel=channel,
         )
-        if errs:
-            raise ParameterValidationError(errs[0][1])
         return self._add_builtin(
             _apply_cc_mapper,
             "cc_mapper",
@@ -3655,7 +3653,8 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         name: str | None = None,
     ) -> MidiFXChain:
         """Generate a deterministic Bjorklund Euclidean rhythm note pattern."""
-        errs = _validate_euclidean_generator_params(
+        _raise_if_invalid(
+            "euclidean_generator",
             pulses=pulses,
             steps=steps,
             rotation=rotation,
@@ -3668,8 +3667,6 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             channel=channel,
             merge=merge,
         )
-        if errs:
-            raise ParameterValidationError(errs[0][1])
         return self._add_builtin(
             _apply_euclidean_generator,
             "euclidean_generator",
@@ -3705,15 +3702,14 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         name: str | None = None,
     ) -> MidiFXChain:
         """Stagger simultaneous chord notes into realistic strums."""
-        errs = _validate_strum_params(
+        _raise_if_invalid(
+            "strum",
             spread_beats=spread_beats,
             direction=direction,
             velocity_ramp=velocity_ramp,
             chord_window_beats=chord_window_beats,
             preserve_end=preserve_end,
         )
-        if errs:
-            raise ParameterValidationError(errs[0][1])
         return self._add_builtin(
             _apply_strum,
             "strum",
@@ -3750,7 +3746,8 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         name: str | None = None,
     ) -> MidiFXChain:
         """Generate a deterministic scale-aware melodic phrase."""
-        errs = _validate_melody_generator_params(
+        _raise_if_invalid(
+            "melody_generator",
             key=key,
             mode=mode,
             bars=bars,
@@ -3765,8 +3762,6 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             channel=channel,
             merge=merge,
         )
-        if errs:
-            raise ParameterValidationError(errs[0][1])
         return self._add_builtin(
             _apply_melody_generator,
             "melody_generator",
@@ -3805,7 +3800,8 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         name: str | None = None,
     ) -> MidiFXChain:
         """Stack chromatic intervals or diatonic scale degrees onto incoming notes."""
-        errs = _validate_chord_stacks_params(
+        _raise_if_invalid(
+            "chord_stacks",
             intervals=intervals,
             scale_degrees=scale_degrees,
             key=key,
@@ -3815,8 +3811,6 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             velocity_scale=velocity_scale,
             include_root=include_root,
         )
-        if errs:
-            raise ParameterValidationError(errs[0][1])
         return self._add_builtin(
             _apply_chord_stacks,
             "chord_stacks",
@@ -3857,7 +3851,8 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         name: str | None = None,
     ) -> MidiFXChain:
         """Generate a deterministic rhythmic grid or accented Euclidean pattern."""
-        errs = _validate_rhythm_generator_params(
+        _raise_if_invalid(
+            "rhythm_generator",
             pattern=pattern,
             steps=steps,
             pulses=pulses,
@@ -3872,8 +3867,6 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             channel=channel,
             merge=merge,
         )
-        if errs:
-            raise ParameterValidationError(errs[0][1])
         pat_val: list[int] | str | None
         if isinstance(pattern, str):
             pat_val = pattern
@@ -3925,7 +3918,8 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         name: str | None = None,
     ) -> MidiFXChain:
         """Emit beat-grid MIDI CC or pitch-bend modulation events from an LFO."""
-        errs = _validate_cc_modulator_params(
+        _raise_if_invalid(
+            "cc_modulator",
             controller=controller,
             waveform=waveform,
             rate_beats=rate_beats,
@@ -3940,8 +3934,6 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             semitone_range=semitone_range,
             merge=merge,
         )
-        if errs:
-            raise ParameterValidationError(errs[0][1])
         return self._add_builtin(
             _apply_cc_modulator,
             "cc_modulator",

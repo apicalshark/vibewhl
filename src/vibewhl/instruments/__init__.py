@@ -123,7 +123,6 @@ if TYPE_CHECKING:
     from vibewhl.instruments.genres import (
         GENRE_PALETTES,
         GenrePalette,
-        configure_genre_console,
         ensure_genre_banks,
         get_genre_palette,
         plan_genre_banks,
@@ -222,7 +221,6 @@ _LAZY_IMPORTS: dict[str, str] = {
     "white_noise_riser": "vibewhl.instruments.foley",
     "GENRE_PALETTES": "vibewhl.instruments.genres",
     "GenrePalette": "vibewhl.instruments.genres",
-    "configure_genre_console": "vibewhl.instruments.genres",
     "ensure_genre_banks": "vibewhl.instruments.genres",
     "get_genre_palette": "vibewhl.instruments.genres",
     "plan_genre_banks": "vibewhl.instruments.genres",
@@ -328,7 +326,6 @@ __all__ = [
     "clear_faust_compile_cache",
     "clock_tick",
     "coin_pendulum",
-    "configure_genre_console",
     "design_sound",
     "ds_patch",
     "ensure_genre_banks",
@@ -366,14 +363,23 @@ __all__ = [
 ]
 
 
+_DEPRECATED_ALIASES: dict[str, str] = {
+    "configure_genre_console": "vibewhl.instruments.genres",
+}
+
+
 def __getattr__(name: str) -> Any:
     module_name = _LAZY_IMPORTS.get(name)
-    if module_name is None:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    module = importlib.import_module(module_name)
-    value = getattr(module, name)
-    globals()[name] = value
-    return value
+    if module_name is not None:
+        module = importlib.import_module(module_name)
+        value = getattr(module, name)
+        globals()[name] = value
+        return value
+    alias_module = _DEPRECATED_ALIASES.get(name)
+    if alias_module is not None:
+        module = importlib.import_module(alias_module)
+        return getattr(module, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:

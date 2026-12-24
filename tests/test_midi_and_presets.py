@@ -54,7 +54,7 @@ def test_json_preset_roundtrip_and_rebuild(tmp_path: Path) -> None:
         instrument="epiano",
         effects=[
             FXStageSpec(type="lofi", params={"wow": 0.4, "tone": 0.5, "noise": 0.15}),
-            FXStageSpec(type="lomm", params={"depth": 0.35}),
+            FXStageSpec(type="lomm", params={"mix": 0.35}),
         ],
         notes=[
             NoteSpec(pitch=60, start_beat=0.0, duration_beats=2.0, velocity=95),
@@ -94,7 +94,7 @@ def test_end_to_end_session_with_sample_and_vibe_daw_stack(tmp_path: Path) -> No
             timeline=sess.timeline,
             duration_beats=8.0,
         ),
-        fx=FXChain().bass_booster(gain_db=3.0).lomm(depth=0.3),
+        fx=FXChain().bass_booster(gain_db=3.0).lomm(mix=0.3),
     )
     sess.add_track(
         "wt_chords",
@@ -611,11 +611,11 @@ def test_build_fx_chain_from_preset_enforces_stage_allowlist(tmp_path: Path) -> 
         effects=[
             FXStageSpec(type="lofi", params={"wow": 0.3, "tone": 0.5, "noise": 0.1}),
             FXStageSpec(
-                type="lomm", params={"depth": 0.4, "enabled": False, "stage_mix": 0.5}
+                type="lomm", params={"mix": 0.4, "enabled": False, "stage_mix": 0.5}
             ),
             FXStageSpec(
                 type="convolution_reverb",
-                params={"preset": "concert_hall", "wet": 0.25},
+                params={"preset": "concert_hall", "mix": 0.25},
             ),
         ],
     )
@@ -1063,7 +1063,7 @@ def test_midi_compound_6_8_and_mixed_3_4_to_7_8_meter_map(tmp_path: Path) -> Non
     import mido
     import pytest
 
-    from vibewhl.core.meter import MeterChange, MeterMap
+    from vibewhl.theory.meter import MeterChange, MeterMap
 
     tpb = 480
 
@@ -1121,11 +1121,11 @@ def test_midi_to_patterns_and_high_level_export_inputs(tmp_path: Path) -> None:
     import pytest
 
     from vibewhl.core.interchange import InterchangeReport
-    from vibewhl.core.meter import MeterChange, MeterMap
     from vibewhl.core.midi_io import MidiExportResult
     from vibewhl.core.pattern import Pattern
     from vibewhl.core.playlist import AudioClip, PatternClip, Playlist
     from vibewhl.core.timeline import CCEvent, PitchBendEvent
+    from vibewhl.theory.meter import MeterChange, MeterMap
 
     # 1. Single-track Pattern export -> import -> to_patterns()
     pat = Pattern(

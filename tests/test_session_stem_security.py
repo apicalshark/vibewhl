@@ -7,13 +7,13 @@ from pathlib import Path
 import mido
 import pytest
 
-from vibewhl.core.buffer import AudioBuffer
-from vibewhl.core.midi_io import import_midi
-from vibewhl.core.session import (
+from vibewhl.assembly.session import (
     Session,
     _resolve_contained_stem_path,
     _safe_stem_filename_map,
 )
+from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.midi_io import import_midi
 
 
 def test_midi_track_name_traversal_confined_to_stems_dir(tmp_path: Path) -> None:

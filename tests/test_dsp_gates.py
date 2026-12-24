@@ -74,8 +74,7 @@ def test_gate_convolution_reverb_rt60_edc_decay() -> None:
         preset="concert_hall",
         rt60_sec=0.8,
         pre_delay_ms=0.0,
-        wet=1.0,
-        dry=0.0,
+        mix=1.0,
         hp_hz=0.0,
         lp_hz=20000.0,
     )
@@ -84,8 +83,7 @@ def test_gate_convolution_reverb_rt60_edc_decay() -> None:
         preset="concert_hall",
         rt60_sec=2.0,
         pre_delay_ms=0.0,
-        wet=1.0,
-        dry=0.0,
+        mix=1.0,
         hp_hz=0.0,
         lp_hz=20000.0,
     )

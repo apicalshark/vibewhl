@@ -11,9 +11,14 @@ from typing import Annotated
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.dsp import safe_lfilter, safe_sosfilt, safe_sosfiltfilt
+from vibewhl.core.dsp import (
+    oversampled_process,
+    safe_lfilter,
+    safe_sosfilt,
+    safe_sosfiltfilt,
+    validate_oversample,
+)
 from vibewhl.core.params import Param
-from vibewhl.fx.oversample import oversampled_process, validate_oversample
 from vibewhl.fx.validation import (
     validate_drive_db,
     validate_finite,
@@ -531,6 +536,12 @@ def _resolve_wet_dry_mix(
             )
         m = float(np.clip(mix, 0.0, 1.0))
         return m, 1.0 - m
+    if wet is not None or dry is not None:
+        warnings.warn(
+            f"{fn_name}: '{wet_name}'/'{dry_name}' parameters are deprecated; use 'mix' instead.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
     return (
         default_wet if wet is None else float(wet),
         default_dry if dry is None else float(dry),

@@ -391,6 +391,23 @@ def read_container_tags(path: str | Path) -> dict[str, str]:
             out["cover_art"] = "present"
 
     try:
+        if suffix not in (".wav", ".aif", ".aiff", ".mp3", ".flac", ".ogg", ".m4a"):
+            with p.open("rb") as fh:
+                hdr = fh.read(12)
+            if hdr.startswith(b"ID3"):
+                suffix = ".mp3"
+            elif hdr.startswith(b"fLaC"):
+                suffix = ".flac"
+            elif hdr.startswith(b"OggS"):
+                suffix = ".ogg"
+            elif len(hdr) >= 12 and hdr[:4] == b"RIFF" and hdr[8:12] == b"WAVE":
+                suffix = ".wav"
+            elif (
+                len(hdr) >= 12
+                and hdr[:4] == b"FORM"
+                and hdr[8:12] in (b"AIFF", b"AIFC")
+            ):
+                suffix = ".aiff"
         if suffix == ".wav":
             _read_id3(WAVE(str(p)).tags)
         elif suffix in (".aif", ".aiff"):
@@ -401,16 +418,30 @@ def read_container_tags(path: str | Path) -> dict[str, str]:
             fl = FLAC(str(p))
             rev_v = {v.lower(): k for k, v in _VORBIS_MAP.items() if k != "year"}
             for k, vals in fl.items():
-                if vals and k.lower() in rev_v:
-                    out[rev_v[k.lower()]] = str(vals[0])
+                if not vals:
+                    continue
+                kl = k.lower()
+                if kl == "metadata_block_picture":
+                    continue
+                if kl in rev_v:
+                    out[rev_v[kl]] = str(vals[0])
+                else:
+                    out[kl] = str(vals[0])
             if fl.pictures:
                 out["cover_art"] = "present"
         elif suffix == ".ogg":
             og = OggVorbis(str(p))
             rev_v = {v.lower(): k for k, v in _VORBIS_MAP.items() if k != "year"}
             for k, vals in og.items():
-                if vals and k.lower() in rev_v:
-                    out[rev_v[k.lower()]] = str(vals[0])
+                if not vals:
+                    continue
+                kl = k.lower()
+                if kl == "metadata_block_picture":
+                    continue
+                if kl in rev_v:
+                    out[rev_v[kl]] = str(vals[0])
+                else:
+                    out[kl] = str(vals[0])
             if "metadata_block_picture" in {k.lower() for k in og}:
                 out["cover_art"] = "present"
         elif suffix == ".m4a":

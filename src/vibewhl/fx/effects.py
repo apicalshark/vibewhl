@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -34,16 +35,14 @@ from vibewhl.core.dsp import (
     _get_jit_kernel,
     _timevarying_biquad_kernel,  # noqa: F401
     _timevarying_biquad_run,
+    oversample_pad_length,
+    oversampled_process,
     safe_lfilter,
     safe_sosfilt,
     safe_sosfiltfilt,
-)
-from vibewhl.core.params import Param
-from vibewhl.fx.oversample import (
-    oversample_pad_length,
-    oversampled_process,
     validate_oversample,
 )
+from vibewhl.core.params import Param
 from vibewhl.fx.validation import validate_bpm, validate_range, validate_time
 
 if TYPE_CHECKING:
@@ -563,6 +562,12 @@ def lomm(
         raise ParameterValidationError(
             "lomm: cannot specify both 'mix' and legacy 'depth' parameters"
         )
+    if depth is not None:
+        warnings.warn(
+            "lomm: 'depth' parameter is deprecated; use 'mix' instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     eff_depth = (
         float(np.clip(mix, 0.0, 1.0))
         if mix is not None
@@ -628,6 +633,12 @@ def dispersion(
     if mix is not None and amount is not None:
         raise ParameterValidationError(
             "dispersion: cannot specify both 'mix' and legacy 'amount' parameters"
+        )
+    if amount is not None:
+        warnings.warn(
+            "dispersion: 'amount' parameter is deprecated; use 'mix' instead.",
+            DeprecationWarning,
+            stacklevel=2,
         )
     eff_amount = (
         float(np.clip(mix, 0.0, 1.0))

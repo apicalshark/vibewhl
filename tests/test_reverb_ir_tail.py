@@ -57,8 +57,7 @@ def test_4ch_ir_pooled_normalization_preserves_20db_stereo_separation(
     out = convolve_reverb(
         _hard_left_impulse(ir_len * 2),
         ir_path=ir_path,
-        wet=1.0,
-        dry=0.0,
+        mix=1.0,
         hp_hz=0.0,
         lp_hz=20000.0,
     )
@@ -90,8 +89,7 @@ def test_4ch_ir_wet_rms_matches_generated_true_stereo_calibration(
         preset="concert_hall",
         rt60_sec=1.2,
         pre_delay_ms=10.0,
-        wet=1.0,
-        dry=0.0,
+        mix=1.0,
         hp_hz=0.0,
         lp_hz=20000.0,
         true_stereo=True,
@@ -99,8 +97,7 @@ def test_4ch_ir_wet_rms_matches_generated_true_stereo_calibration(
     out_loaded = convolve_reverb(
         src,
         ir_path=ir_path,
-        wet=1.0,
-        dry=0.0,
+        mix=1.0,
         hp_hz=0.0,
         lp_hz=20000.0,
     )
@@ -128,8 +125,7 @@ def test_4ch_zero_and_near_zero_ir_do_not_produce_nan_or_inf(tmp_path: Path) -> 
         out = convolve_reverb(
             _short_burst(0.10),
             ir_path=ir_path,
-            wet=1.0,
-            dry=0.0,
+            mix=1.0,
             hp_hz=0.0,
             lp_hz=20000.0,
         )
@@ -176,8 +172,7 @@ def test_preserve_tail_returns_full_convolution_length_and_zero_lost_energy() ->
         buf,
         preset="concert_hall",
         rt60_sec=2.0,
-        wet=1.0,
-        dry=0.0,
+        mix=1.0,
         hp_hz=0.0,
         lp_hz=20000.0,
         preserve_tail=True,
@@ -186,8 +181,7 @@ def test_preserve_tail_returns_full_convolution_length_and_zero_lost_energy() ->
         buf,
         preset="concert_hall",
         rt60_sec=2.0,
-        wet=1.0,
-        dry=0.0,
+        mix=1.0,
         hp_hz=0.0,
         lp_hz=20000.0,
     )
@@ -207,8 +201,7 @@ def test_preserve_tail_returns_full_convolution_length_and_zero_lost_energy() ->
         buf,
         preset="concert_hall",
         rt60_sec=2.0,
-        wet=0.0,
-        dry=1.0,
+        mix=0.0,
         preserve_tail=True,
     )
     assert out_dry_only.num_samples == n + m - 1
@@ -225,8 +218,7 @@ def test_bounded_tail_sec_extends_length_and_applies_smooth_cosine_fadeout() -> 
         buf,
         preset="concert_hall",
         tail_sec=1.0,
-        wet=1.0,
-        dry=0.0,
+        mix=1.0,
         hp_hz=250.0,
         lp_hz=7500.0,
     )
@@ -245,12 +237,8 @@ def test_bounded_tail_sec_extends_length_and_applies_smooth_cosine_fadeout() -> 
     # tail_sec larger than IR length caps at n + m - 1 without truncating
     ir = generate_ir("tight_room", true_stereo=True)
     m = ir.shape[1]
-    out_capped = convolve_reverb(
-        buf, preset="tight_room", tail_sec=10.0, wet=1.0, dry=0.0
-    )
-    out_full = convolve_reverb(
-        buf, preset="tight_room", preserve_tail=True, wet=1.0, dry=0.0
-    )
+    out_capped = convolve_reverb(buf, preset="tight_room", tail_sec=10.0, mix=1.0)
+    out_full = convolve_reverb(buf, preset="tight_room", preserve_tail=True, mix=1.0)
     assert out_capped.num_samples == n + m - 1
     assert np.allclose(out_capped.data, out_full.data, atol=1e-6)
 
@@ -281,20 +269,20 @@ def test_fxchain_convolution_reverb_forwards_preserve_tail_and_tail_sec() -> Non
     m = ir.shape[1]
 
     out_default = (
-        FXChain().convolution_reverb(preset="tight_room", wet=0.5, dry=1.0).process(buf)
+        FXChain().convolution_reverb(preset="tight_room", mix=0.5 / 1.5).process(buf)
     )
     assert out_default.num_samples == n
 
     out_full = (
         FXChain()
-        .convolution_reverb(preset="tight_room", wet=0.5, dry=1.0, preserve_tail=True)
+        .convolution_reverb(preset="tight_room", mix=0.5 / 1.5, preserve_tail=True)
         .process(buf)
     )
     assert out_full.num_samples == n + m - 1
 
     out_bounded = (
         FXChain()
-        .convolution_reverb(preset="concert_hall", wet=0.5, dry=1.0, tail_sec=0.5)
+        .convolution_reverb(preset="concert_hall", mix=0.5 / 1.5, tail_sec=0.5)
         .process(buf)
     )
     assert out_bounded.num_samples == n + SAMPLE_RATE // 2

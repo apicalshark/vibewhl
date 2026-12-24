@@ -7,13 +7,13 @@ from typing import Annotated, Literal
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.dsp import safe_lfilter
-from vibewhl.core.params import Param
-from vibewhl.fx.oversample import (
+from vibewhl.core.dsp import (
     oversample_pad_length,
     oversampled_process,
+    safe_lfilter,
     validate_oversample,
 )
+from vibewhl.core.params import Param
 
 OPTICAL_LEVELER_MODES: frozenset[str] = frozenset({"compress", "limit", "comp"})
 

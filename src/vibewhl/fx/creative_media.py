@@ -10,8 +10,7 @@ import numpy as np
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.dsp import safe_sosfilt
-from vibewhl.fx.oversample import oversampled_process, validate_oversample
+from vibewhl.core.dsp import oversampled_process, safe_sosfilt, validate_oversample
 from vibewhl.fx.validation import validate_hz, validate_range, validate_time
 
 STOMPBOX_DRIVE_MODELS: frozenset[str] = frozenset({"overdrive", "distortion", "fuzz"})

@@ -22,7 +22,6 @@ from vibewhl.assembly._session_validation_helpers import (
     validate_take_lanes,
 )
 from vibewhl.core._dag import topological_sort_with_cycle
-from vibewhl.core._suggestions import format_unknown_name_error
 from vibewhl.core.analysis import CurveMode
 from vibewhl.core.buffer import AudioBuffer, ClipGuard
 from vibewhl.core.dither import DitherMode
@@ -44,6 +43,7 @@ from vibewhl.fx.master import (
     MasterLook,
     resolve_master_look,
 )
+from vibewhl.theory._suggestions import format_unknown_name_error
 
 if TYPE_CHECKING:
     from vibewhl.assembly._session_models import SendRoute

@@ -7,7 +7,6 @@ import io
 import math
 import os
 import re
-import struct
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -925,99 +924,6 @@ def _prepare_frames(
     )
 
 
-# ---------------------------------------------------------------------------
-# Pure-Python container metadata parsers (ID3v2, Vorbis Comment)
-# ---------------------------------------------------------------------------
-
-
-def _parse_id3v2(raw: bytes) -> dict[str, str]:
-    """Parse common text and COMM frames from an ID3v2.3 or ID3v2.4 header."""
-    if len(raw) < 10 or raw[:3] != b"ID3":
-        return {}
-    major_ver = raw[3]
-    tag_size = (
-        ((raw[6] & 0x7F) << 21)
-        | ((raw[7] & 0x7F) << 14)
-        | ((raw[8] & 0x7F) << 7)
-        | (raw[9] & 0x7F)
-    )
-    end = min(len(raw), 10 + tag_size)
-    pos = 10
-    tags: dict[str, str] = {}
-    id_map = {"TIT2": "title", "TPE1": "artist", "TALB": "album", "TBPM": "bpm"}
-
-    def _decode_text(enc: int, payload: bytes) -> str:
-        if enc == 0:
-            return payload.decode("latin-1", errors="replace").rstrip("\x00")
-        if enc == 1:
-            return payload.decode("utf-16", errors="replace").rstrip("\x00")
-        if enc == 2:
-            return payload.decode("utf-16-be", errors="replace").rstrip("\x00")
-        return payload.decode("utf-8", errors="replace").rstrip("\x00")
-
-    while pos + 10 <= end:
-        fid_bytes = raw[pos : pos + 4]
-        if fid_bytes == b"\x00\x00\x00\x00":
-            break
-        fid = fid_bytes.decode("ascii", errors="replace")
-        if major_ver == 4:
-            fsize = (
-                ((raw[pos + 4] & 0x7F) << 21)
-                | ((raw[pos + 5] & 0x7F) << 14)
-                | ((raw[pos + 6] & 0x7F) << 7)
-                | (raw[pos + 7] & 0x7F)
-            )
-        else:
-            fsize = struct.unpack_from(">I", raw, pos + 4)[0]
-        pos += 10
-        if fsize <= 0 or pos + fsize > end:
-            break
-        fdata = raw[pos : pos + fsize]
-        pos += fsize
-        if fid in id_map and len(fdata) >= 1:
-            tags[id_map[fid]] = _decode_text(fdata[0], fdata[1:])
-        elif fid == "COMM" and len(fdata) >= 5:
-            enc = fdata[0]
-            body = fdata[4:]  # skip 3-byte language
-            if enc in (1, 2):
-                # Split on UTF-16 null terminator (2-byte aligned)
-                sep = -1
-                for i in range(0, len(body) - 1, 2):
-                    if body[i : i + 2] == b"\x00\x00":
-                        sep = i
-                        break
-                text_bytes = body[sep + 2 :] if sep >= 0 else body
-            else:
-                sep = body.find(b"\x00")
-                text_bytes = body[sep + 1 :] if sep >= 0 else body
-            tags["comment"] = _decode_text(enc, text_bytes)
-    return tags
-
-
-def _parse_vorbis_comments(payload: bytes) -> dict[str, str]:
-    """Parse a Vorbis Comment payload into lowercase key -> value dict."""
-    if len(payload) < 8:
-        return {}
-    vlen = struct.unpack_from("<I", payload, 0)[0]
-    pos = 4 + vlen
-    if pos + 4 > len(payload):
-        return {}
-    count = struct.unpack_from("<I", payload, pos)[0]
-    pos += 4
-    out: dict[str, str] = {}
-    for _ in range(count):
-        if pos + 4 > len(payload):
-            break
-        clen = struct.unpack_from("<I", payload, pos)[0]
-        pos += 4
-        entry = payload[pos : pos + clen].decode("utf-8", errors="replace")
-        pos += clen
-        if "=" in entry:
-            k, v = entry.split("=", 1)
-            out[k.lower()] = v
-    return out
-
-
 def read_audio_metadata(path: str | Path) -> dict[str, str]:
     """Read standard metadata tags (title, artist, album, comment, bpm) from an audio file."""
     p = Path(path)
@@ -1030,45 +936,6 @@ def read_audio_metadata(path: str | Path) -> dict[str, str]:
             if v:
                 tags[k.lower()] = v
 
-    raw = p.read_bytes()
-    if raw.startswith(b"ID3"):
-        tags.update(_parse_id3v2(raw))
-    elif raw.startswith(b"fLaC"):
-        pos = 4
-        while pos + 4 <= len(raw):
-            header = raw[pos]
-            is_last = bool(header & 0x80)
-            btype = header & 0x7F
-            length = int.from_bytes(raw[pos + 1 : pos + 4], "big")
-            pos += 4
-            if btype == 4:
-                tags.update(_parse_vorbis_comments(raw[pos : pos + length]))
-                break
-            pos += length
-            if is_last:
-                break
-    elif raw.startswith(b"OggS"):
-        idx = raw.find(b"\x03vorbis")
-        if idx >= 0:
-            tags.update(_parse_vorbis_comments(raw[idx + 7 :]))
-    elif len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
-        pos = 12
-        while pos + 8 <= len(raw):
-            cid = raw[pos : pos + 4]
-            csize = struct.unpack_from("<I", raw, pos + 4)[0]
-            pos += 8
-            if cid.lower() == b"id3 ":
-                tags.update(_parse_id3v2(raw[pos : pos + csize]))
-            pos += csize + (csize % 2)
-    elif len(raw) >= 12 and raw[:4] == b"FORM" and raw[8:12] in (b"AIFF", b"AIFC"):
-        pos = 12
-        while pos + 8 <= len(raw):
-            cid = raw[pos : pos + 4]
-            csize = struct.unpack_from(">I", raw, pos + 4)[0]
-            pos += 8
-            if cid.lower() == b"id3 ":
-                tags.update(_parse_id3v2(raw[pos : pos + csize]))
-            pos += csize + (csize % 2)
     tags.update(_read_container_tags(p))
     return tags
 

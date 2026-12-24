@@ -233,7 +233,8 @@ class TakeLane:
             ext_start_sec = max(0.0, reg_start_sec - (half_cf_sec if has_prev else 0.0))
             ext_end_sec = reg_end_sec + (half_cf_sec if has_next else 0.0)
 
-            rel_start_sec = max(0.0, ext_start_sec - take_start_sec)
+            clip_start_sec = max(ext_start_sec, take_start_sec)
+            rel_start_sec = clip_start_sec - take_start_sec
             rel_end_sec = max(rel_start_sec, ext_end_sec - take_start_sec)
 
             src_buf = take.source
@@ -249,12 +250,17 @@ class TakeLane:
             if new_trim_end <= new_trim_start + 1e-6:
                 continue
 
-            # Convert extended start back to beats
-            clip_start_beat = (
-                region.start_beat
-                if not has_prev or half_cf_sec <= 0.0
-                else max(0.0, region.start_beat - half_cf_sec / tl.seconds_per_beat)
-            )
+            # Convert clip start back to beats (tempo-map-aware when tempo points exist)
+            if take_start_sec > ext_start_sec:
+                clip_start_beat = float(take.start_beat)
+            elif not has_prev or half_cf_sec <= 0.0:
+                clip_start_beat = region.start_beat
+            elif tl.tempo_points:
+                from vibewhl.core.playlist import _seconds_to_beats
+
+                clip_start_beat = max(0.0, _seconds_to_beats(tl, clip_start_sec))
+            else:
+                clip_start_beat = max(0.0, clip_start_sec / tl.seconds_per_beat)
             clips.append(
                 AudioClip(
                     source=src_buf,

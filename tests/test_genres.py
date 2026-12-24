@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 
+from vibewhl.assembly.session import Session
 from vibewhl.assets import SFZ_BANK_REGISTRY
-from vibewhl.core.session import Session
 from vibewhl.instruments.genres import (
     GENRE_PALETTES,
     configure_genre_console,

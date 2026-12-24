@@ -7,9 +7,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from vibewhl.assembly.session import Session
 from vibewhl.core.automation import AutomationLane
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.session import Session
 from vibewhl.fx.chain import FXChain
 
 
@@ -28,7 +28,7 @@ def test_session_buses_aux_sends_pan_and_automation(tmp_path: Path) -> None:
     session.add_bus("inst", fx=FXChain().highpass(60.0), fader_db=-1.0)
     session.add_aux(
         "hall",
-        fx=FXChain().convolution_reverb("concert_hall", wet=1.0, dry=0.0, hp_hz=300.0),
+        fx=FXChain().convolution_reverb("concert_hall", mix=1.0, hp_hz=300.0),
         fader_db=-6.0,
     )
 

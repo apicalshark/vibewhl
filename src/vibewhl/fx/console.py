@@ -13,9 +13,13 @@ import numpy as np
 
 from vibewhl.core._biquad import coeffs_to_sos_row, rbj_biquad_coeffs
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.dsp import safe_lfilter, safe_sosfilt
+from vibewhl.core.dsp import (
+    oversampled_process,
+    safe_lfilter,
+    safe_sosfilt,
+    validate_oversample,
+)
 from vibewhl.core.params import Param
-from vibewhl.fx.oversample import oversampled_process, validate_oversample
 from vibewhl.fx.validation import (
     MAX_THRESHOLD_DB,
     MIN_THRESHOLD_DB,

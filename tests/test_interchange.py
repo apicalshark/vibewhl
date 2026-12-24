@@ -28,8 +28,8 @@ from vibewhl import (
     Session,
     Synth,
 )
+from vibewhl.assembly.dawproject import export_dawproject, import_dawproject
 from vibewhl.cli import app as cli_app
-from vibewhl.core.dawproject import export_dawproject, import_dawproject
 from vibewhl.core.interchange import InterchangeReport
 from vibewhl.core.modulation import LFO
 from vibewhl.core.timeline import NoteExpression
@@ -44,7 +44,7 @@ def _sine_buffer(freq_hz: float = 440.0, duration_sec: float = 0.5) -> AudioBuff
 
 
 def test_public_exports_present() -> None:
-    import vibewhl.core.dawproject as dawproject_mod
+    import vibewhl.assembly.dawproject as dawproject_mod
 
     assert hasattr(dawproject_mod, "export_dawproject")
     assert hasattr(dawproject_mod, "import_dawproject")
@@ -332,7 +332,7 @@ def test_lossy_features_reported_truthfully(tmp_path: Path) -> None:
         .highpass(100.0)
         .peak_eq(1200.0, gain_db=3.0, q=1.5)
         .compressor(threshold_db=-16.0, ratio=4.0, attack_ms=5.0, release_ms=80.0)
-        .reverb(room_size=0.6, wet_level=0.3)
+        .reverb(room_size=0.6, mix=0.3)
         .distortion(drive_db=10.0)
     )
     notes = [
@@ -797,7 +797,7 @@ def test_dawproject_rejects_duplicate_normalized_paths(tmp_path: Path) -> None:
 def test_dawproject_rejects_zip_bomb_limits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import vibewhl.core.dawproject as dp
+    import vibewhl.assembly.dawproject as dp
 
     # Exceed member count limit
     archive_many = tmp_path / "many.dawproject"
@@ -828,7 +828,7 @@ def test_dawproject_rejects_oversized_decoded_audio_flac(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Small compressed FLAC exceeding per-clip or cumulative decoded PCM caps fails fast."""
-    import vibewhl.core.dawproject as dp
+    import vibewhl.assembly.dawproject as dp
 
     # Create a tiny compressed 10-second silent FLAC (~a few KB on disk, 480,000 samples decoded)
     flac_path = tmp_path / "silent_10s.flac"
@@ -1340,7 +1340,7 @@ def test_sidecar_security_limits_and_symlink_rejection(
     """Enforce bounded JSON byte limits and symlink rejection on vibewhl/extensions.json."""
     import stat
 
-    import vibewhl.core.dawproject as dp
+    import vibewhl.assembly.dawproject as dp
 
     # Oversized sidecar rejected via _MAX_SIDECAR_BYTES
     big_sidecar_archive = tmp_path / "big_sidecar.dawproject"

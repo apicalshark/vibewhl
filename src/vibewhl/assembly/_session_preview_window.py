@@ -163,23 +163,10 @@ class _SessionPreviewWindowMixin(_SessionMixinHost):
     ) -> tuple[set[str], set[str], set[str], set[str]]:
         """Resolve ``(audible_tracks, needed_tracks, audible_buses, needed_buses)``."""
         if tracks is None:
-            any_solo = any(
-                self._is_effectively_soloed("track", name) for name in self.tracks
+            active_tracks, active_buses, tracks_to_master, buses_to_master = (
+                self._resolve_active_mix_nodes(None, None, None, None)
             )
-            audible_tracks = {
-                name
-                for name in self.tracks
-                if not self._is_effectively_muted("track", name)
-                and (not any_solo or self._is_effectively_soloed("track", name))
-            }
-            needed_tracks = set(audible_tracks)
-            audible_buses = {
-                name
-                for name in self.buses
-                if not self._is_effectively_muted("bus", name)
-            }
-            needed_buses = set(audible_buses)
-            return audible_tracks, needed_tracks, audible_buses, needed_buses
+            return tracks_to_master, active_tracks, buses_to_master, active_buses
 
         selected_list = (
             [tracks] if isinstance(tracks, str) else [str(n) for n in tracks]

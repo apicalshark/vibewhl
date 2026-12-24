@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
@@ -22,10 +23,10 @@ from pedalboard import (
 )
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import oversampled_process
 from vibewhl.core.faust_util import acquire_faust_engine
 from vibewhl.core.params import Param
 from vibewhl.fx import effects as _ext_fx
-from vibewhl.fx.oversample import oversampled_process
 from vibewhl.fx.reverb import (
     convolve_reverb,
     validate_convolution_reverb_params,
@@ -424,6 +425,12 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
             eff_wet = m
             eff_dry = 1.0 - m
         else:
+            if wet_level is not None or dry_level is not None:
+                warnings.warn(
+                    "FXChain.reverb: 'wet_level'/'dry_level' parameters are deprecated; use 'mix' instead.",
+                    DeprecationWarning,
+                    stacklevel=2,
+                )
             eff_wet = (
                 0.25
                 if wet_level is None
@@ -663,6 +670,13 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
             raise ValueError(
                 "FXChain.convolution_reverb: cannot specify both 'mix' and legacy 'wet'/'dry' parameters"
             )
+        has_legacy_blend = wet is not None or dry is not None
+        if has_legacy_blend:
+            warnings.warn(
+                "FXChain.convolution_reverb: 'wet'/'dry' parameters are deprecated; use 'mix' instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         hp_hz = validate_hz("hp_hz", hp_hz, allow_zero=True)
         lp_hz = validate_hz("lp_hz", lp_hz, allow_zero=False)
         if wet is not None:
@@ -688,21 +702,26 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
             ir_path=ir_path,
             ir_name=ir_name,
         )
-        return self.add_stage(
-            lambda b: convolve_reverb(
-                b,
-                preset=preset,
-                wet=wet,
-                dry=dry,
-                mix=mix,
-                rt60_sec=rt60_sec,
-                pre_delay_ms=pre_delay_ms,
-                true_stereo=true_stereo,
-                hp_hz=hp_hz,
-                lp_hz=lp_hz,
-                ir_path=ir_path,
-                ir_name=ir_name,
-                preserve_tail=preserve_tail,
-                tail_sec=tail_sec,
-            )
-        )
+
+        def _apply_conv(b: AudioBuffer) -> AudioBuffer:
+            with warnings.catch_warnings():
+                if has_legacy_blend:
+                    warnings.simplefilter("ignore", DeprecationWarning)
+                return convolve_reverb(
+                    b,
+                    preset=preset,
+                    wet=wet,
+                    dry=dry,
+                    mix=mix,
+                    rt60_sec=rt60_sec,
+                    pre_delay_ms=pre_delay_ms,
+                    true_stereo=true_stereo,
+                    hp_hz=hp_hz,
+                    lp_hz=lp_hz,
+                    ir_path=ir_path,
+                    ir_name=ir_name,
+                    preserve_tail=preserve_tail,
+                    tail_sec=tail_sec,
+                )
+
+        return self.add_stage(_apply_conv)

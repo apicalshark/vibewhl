@@ -336,18 +336,14 @@ class LFO:
         sr = int(getattr(tl, "sample_rate", SAMPLE_RATE) or SAMPLE_RATE)
         t = np.arange(num_samples, dtype=np.float64) / float(sr)
 
-        rate_curve = None
-        phase_curve = None
-        depth_curve = None
-        if param_curves:
-            for k, v in param_curves.items():
-                canonical = _resolve_modulator_param(self, k)
-                if canonical == "rate_hz":
-                    rate_curve = np.maximum(0.0, _align_curve(v, num_samples))
-                elif canonical == "phase":
-                    phase_curve = _align_curve(v, num_samples)
-                elif canonical == "depth":
-                    depth_curve = _align_curve(v, num_samples)
+        resolved_curves = _resolve_aligned_param_curves(self, param_curves, num_samples)
+        rate_curve = (
+            np.maximum(0.0, resolved_curves["rate_hz"])
+            if "rate_hz" in resolved_curves
+            else None
+        )
+        phase_curve = resolved_curves.get("phase")
+        depth_curve = resolved_curves.get("depth")
 
         phase_offset: float | np.ndarray = (
             phase_curve if phase_curve is not None else self.phase
@@ -617,17 +613,16 @@ class EnvelopeFollower:
                 if abs(base_scale) > 1e-12
                 else env.astype(np.float64)
             )
-            sens_c: float | np.ndarray = float(self.sensitivity_db)
-            depth_c: float | np.ndarray = float(self.depth)
-            offset_c: float | np.ndarray = float(self.offset)
-            for k, v in param_curves.items():
-                canonical = _resolve_modulator_param(self, k)
-                if canonical == "sensitivity_db":
-                    sens_c = _align_curve(v, n)
-                elif canonical == "depth":
-                    depth_c = _align_curve(v, n)
-                elif canonical == "offset":
-                    offset_c = _align_curve(v, n)
+            resolved_curves = _resolve_aligned_param_curves(self, param_curves, n)
+            sens_c: float | np.ndarray = resolved_curves.get(
+                "sensitivity_db", float(self.sensitivity_db)
+            )
+            depth_c: float | np.ndarray = resolved_curves.get(
+                "depth", float(self.depth)
+            )
+            offset_c: float | np.ndarray = resolved_curves.get(
+                "offset", float(self.offset)
+            )
             env = (
                 raw_env
                 * np.power(10.0, np.asarray(sens_c, dtype=np.float64) / 20.0)
@@ -825,16 +820,9 @@ class ADSRModulator:
                     if r_end < seg_end:
                         out[r_end:seg_end] = 0.0
 
-        if param_curves:
-            depth_curve = None
-            for k, v in param_curves.items():
-                canonical = _resolve_modulator_param(self, k)
-                if canonical == "depth":
-                    depth_curve = _align_curve(v, n)
-            if depth_curve is not None:
-                out *= depth_curve
-                return out.astype(np.float32)
-        out *= self.depth
+        resolved_curves = _resolve_aligned_param_curves(self, param_curves, n)
+        eff_depth: float | np.ndarray = resolved_curves.get("depth", self.depth)
+        out *= eff_depth
         return out.astype(np.float32)
 
 
@@ -923,12 +911,8 @@ class StepModulator:
             valid &= step_index < n_steps
             if np.any(valid):
                 out[valid] = np.asarray(self.steps, dtype=np.float64)[step_index[valid]]
-        eff_depth: float | np.ndarray = self.depth
-        if param_curves:
-            for k, v in param_curves.items():
-                canonical = _resolve_modulator_param(self, k)
-                if canonical == "depth":
-                    eff_depth = _align_curve(v, num_samples)
+        resolved_curves = _resolve_aligned_param_curves(self, param_curves, num_samples)
+        eff_depth: float | np.ndarray = resolved_curves.get("depth", self.depth)
         return (out * eff_depth).astype(np.float32)
 
 
@@ -1194,12 +1178,8 @@ class MacroKnob:
         if n == 0:
             return np.zeros(0, dtype=np.float32)
 
-        raw_curve: Any = None
-        if param_curves:
-            for k, v in param_curves.items():
-                canonical = _resolve_modulator_param(self, k)
-                if canonical == "value":
-                    raw_curve = v
+        resolved_curves = _resolve_aligned_param_curves(self, param_curves, n)
+        raw_curve: Any = resolved_curves.get("value")
         if raw_curve is None and curve is not None:
             raw_curve = curve
         if raw_curve is None and self.automation is not None:
@@ -1283,12 +1263,8 @@ class VelocityModulator:
     default_value: float = 0.0
 
     def __post_init__(self) -> None:
-        if self.tie_break not in ("last", "highest", "lowest", "max"):
-            raise ParameterValidationError(
-                f"tie_break must be one of ('last', 'highest', 'lowest', 'max'), got {self.tie_break!r}"
-            )
-        if self.slew_ms < 0.0:
-            raise ParameterValidationError(f"slew_ms must be >= 0, got {self.slew_ms}")
+        _validate_tie_break(self.tie_break)
+        _validate_slew_ms(self.slew_ms)
         if self.curve <= 0.0:
             raise ParameterValidationError(f"curve must be > 0, got {self.curve}")
 
@@ -1300,12 +1276,11 @@ class VelocityModulator:
         notes: Sequence[NoteEvent] | None = None,
         param_curves: Mapping[str, np.ndarray] | None = None,
     ) -> np.ndarray:
-        n = max(0, int(num_samples))
-        if n <= 0:
+        ctx = _prepare_note_eval_context(timeline, num_samples, self.default_value)
+        if ctx is None:
             return np.zeros(0, dtype=np.float32)
-        tl = _coerce_timeline(timeline)
-        sr = int(getattr(tl, "sample_rate", SAMPLE_RATE) or SAMPLE_RATE)
-        out = np.full(n, float(self.default_value), dtype=np.float64)
+        tl, sr, out = ctx
+        n = out.shape[0]
         if notes:
             grouped = _group_note_onsets(notes, tl, n)
             for idx_g, (s0, grp) in enumerate(grouped):
@@ -1317,18 +1292,7 @@ class VelocityModulator:
                 val = (2.0 * norm - 1.0) if self.bipolar else norm
                 out[s0:s1] = val
 
-        eff_slew = float(self.slew_ms)
-        depth_arr: float | np.ndarray = float(self.depth)
-        if param_curves:
-            for k, v in param_curves.items():
-                canonical = _resolve_modulator_param(self, k)
-                if canonical == "depth":
-                    depth_arr = _align_curve(v, n)
-                elif canonical == "slew_ms":
-                    arr_s = _align_curve(v, n)
-                    eff_slew = max(0.0, float(np.mean(arr_s)))
-        out = _apply_slew_ms(out, eff_slew, sr)
-        return (out * depth_arr).astype(np.float32)
+        return _finalize_slewed_modulation(self, out, param_curves, n, sr)
 
 
 @dataclass
@@ -1344,16 +1308,12 @@ class KeytrackModulator:
     clamp: bool = True
 
     def __post_init__(self) -> None:
-        if self.tie_break not in ("last", "highest", "lowest", "max"):
-            raise ParameterValidationError(
-                f"tie_break must be one of ('last', 'highest', 'lowest', 'max'), got {self.tie_break!r}"
-            )
+        _validate_tie_break(self.tie_break)
         if self.span_semitones <= 0.0:
             raise ParameterValidationError(
                 f"span_semitones must be > 0, got {self.span_semitones}"
             )
-        if self.slew_ms < 0.0:
-            raise ParameterValidationError(f"slew_ms must be >= 0, got {self.slew_ms}")
+        _validate_slew_ms(self.slew_ms)
 
     def evaluate(
         self,
@@ -1363,16 +1323,13 @@ class KeytrackModulator:
         notes: Sequence[NoteEvent] | None = None,
         param_curves: Mapping[str, np.ndarray] | None = None,
     ) -> np.ndarray:
-        n = max(0, int(num_samples))
-        if n <= 0:
-            return np.zeros(0, dtype=np.float32)
-        tl = _coerce_timeline(timeline)
-        sr = int(getattr(tl, "sample_rate", SAMPLE_RATE) or SAMPLE_RATE)
-        out = (
-            np.zeros(n, dtype=np.float64)
-            if self.bipolar
-            else np.full(n, 0.5, dtype=np.float64)
+        ctx = _prepare_note_eval_context(
+            timeline, num_samples, 0.0 if self.bipolar else 0.5
         )
+        if ctx is None:
+            return np.zeros(0, dtype=np.float32)
+        tl, sr, out = ctx
+        n = out.shape[0]
         if notes:
             grouped = _group_note_onsets(notes, tl, n)
             for idx_g, (s0, grp) in enumerate(grouped):
@@ -1386,17 +1343,7 @@ class KeytrackModulator:
                 val = raw if self.bipolar else 0.5 * (raw + 1.0)
                 out[s0:s1] = val
 
-        eff_slew = float(self.slew_ms)
-        depth_arr: float | np.ndarray = float(self.depth)
-        if param_curves:
-            for k, v in param_curves.items():
-                canonical = _resolve_modulator_param(self, k)
-                if canonical == "depth":
-                    depth_arr = _align_curve(v, n)
-                elif canonical == "slew_ms":
-                    eff_slew = max(0.0, float(np.mean(_align_curve(v, n))))
-        out = _apply_slew_ms(out, eff_slew, sr)
-        return (out * depth_arr).astype(np.float32)
+        return _finalize_slewed_modulation(self, out, param_curves, n, sr)
 
 
 @dataclass
@@ -1410,8 +1357,7 @@ class NoteRandomModulator:
     default_value: float = 0.0
 
     def __post_init__(self) -> None:
-        if self.slew_ms < 0.0:
-            raise ParameterValidationError(f"slew_ms must be >= 0, got {self.slew_ms}")
+        _validate_slew_ms(self.slew_ms)
 
     def evaluate(
         self,
@@ -1421,12 +1367,11 @@ class NoteRandomModulator:
         notes: Sequence[NoteEvent] | None = None,
         param_curves: Mapping[str, np.ndarray] | None = None,
     ) -> np.ndarray:
-        n = max(0, int(num_samples))
-        if n <= 0:
+        ctx = _prepare_note_eval_context(timeline, num_samples, self.default_value)
+        if ctx is None:
             return np.zeros(0, dtype=np.float32)
-        tl = _coerce_timeline(timeline)
-        sr = int(getattr(tl, "sample_rate", SAMPLE_RATE) or SAMPLE_RATE)
-        out = np.full(n, float(self.default_value), dtype=np.float64)
+        tl, sr, out = ctx
+        n = out.shape[0]
         if notes:
             grouped = _group_note_onsets(notes, tl, n)
             rng = np.random.default_rng(int(self.seed))
@@ -1439,17 +1384,7 @@ class NoteRandomModulator:
                 s1 = grouped[idx_g + 1][0] if idx_g + 1 < len(grouped) else n
                 out[s0:s1] = float(draws[idx_g])
 
-        eff_slew = float(self.slew_ms)
-        depth_arr: float | np.ndarray = float(self.depth)
-        if param_curves:
-            for k, v in param_curves.items():
-                canonical = _resolve_modulator_param(self, k)
-                if canonical == "depth":
-                    depth_arr = _align_curve(v, n)
-                elif canonical == "slew_ms":
-                    eff_slew = max(0.0, float(np.mean(_align_curve(v, n))))
-        out = _apply_slew_ms(out, eff_slew, sr)
-        return (out * depth_arr).astype(np.float32)
+        return _finalize_slewed_modulation(self, out, param_curves, n, sr)
 
 
 @dataclass
@@ -1482,8 +1417,7 @@ class ExpressionModulator:
                 "Valid: 'cc:<n>', 'pitch_bend', 'mod_x', 'mod_y', 'timbre', 'pressure'."
             )
         self.source = src
-        if self.slew_ms < 0.0:
-            raise ParameterValidationError(f"slew_ms must be >= 0, got {self.slew_ms}")
+        _validate_slew_ms(self.slew_ms)
         if self.bend_range_semitones <= 0.0:
             raise ParameterValidationError(
                 f"bend_range_semitones must be > 0, got {self.bend_range_semitones}"
@@ -1499,12 +1433,11 @@ class ExpressionModulator:
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         param_curves: Mapping[str, np.ndarray] | None = None,
     ) -> np.ndarray:
-        n = max(0, int(num_samples))
-        if n <= 0:
+        ctx = _prepare_note_eval_context(timeline, num_samples, self.default_value)
+        if ctx is None:
             return np.zeros(0, dtype=np.float32)
-        tl = _coerce_timeline(timeline)
-        sr = int(getattr(tl, "sample_rate", SAMPLE_RATE) or SAMPLE_RATE)
-        out = np.full(n, float(self.default_value), dtype=np.float64)
+        tl, sr, out = ctx
+        n = out.shape[0]
 
         if self.source.startswith("cc:"):
             cc_num = int(self.source.split(":", 1)[1])
@@ -1619,17 +1552,68 @@ class ExpressionModulator:
                 )
                 out[s0:s1] = (2.0 * seg - 1.0) if self.bipolar else seg
 
-        eff_slew: float = float(self.slew_ms)
-        depth_arr: float | np.ndarray = float(self.depth)
-        if param_curves:
-            for k, curve in param_curves.items():
-                canonical = _resolve_modulator_param(self, k)
-                if canonical == "depth":
-                    depth_arr = _align_curve(curve, n)
-                elif canonical == "slew_ms":
-                    eff_slew = max(0.0, float(np.mean(_align_curve(curve, n))))
-        out = _apply_slew_ms(out, eff_slew, sr)
-        return (out * depth_arr).astype(np.float32)
+        return _finalize_slewed_modulation(self, out, param_curves, n, sr)
+
+
+def _validate_slew_ms(slew_ms: float) -> None:
+    if slew_ms < 0.0:
+        raise ParameterValidationError(f"slew_ms must be >= 0, got {slew_ms}")
+
+
+def _validate_tie_break(tie_break: str) -> None:
+    if tie_break not in ("last", "highest", "lowest", "max"):
+        raise ParameterValidationError(
+            f"tie_break must be one of ('last', 'highest', 'lowest', 'max'), got {tie_break!r}"
+        )
+
+
+def _resolve_aligned_param_curves(
+    mod: Any,
+    param_curves: Mapping[str, np.ndarray] | None,
+    n: int,
+) -> dict[str, np.ndarray]:
+    """Resolve and length-align ``param_curves`` keys via ``_resolve_modulator_param``."""
+    resolved: dict[str, np.ndarray] = {}
+    if not param_curves:
+        return resolved
+    for k, v in param_curves.items():
+        canonical = _resolve_modulator_param(mod, k)
+        resolved[canonical] = _align_curve(v, n)
+    return resolved
+
+
+def _prepare_note_eval_context(
+    timeline: Timeline | None,
+    num_samples: int,
+    default_value: float,
+) -> tuple[Timeline, int, np.ndarray] | None:
+    """Validate sample count and initialize note-modulator evaluation buffers."""
+    n = max(0, int(num_samples))
+    if n <= 0:
+        return None
+    tl = _coerce_timeline(timeline)
+    sr = int(getattr(tl, "sample_rate", SAMPLE_RATE) or SAMPLE_RATE)
+    out = np.full(n, float(default_value), dtype=np.float64)
+    return tl, sr, out
+
+
+def _finalize_slewed_modulation(
+    mod: Any,
+    out: np.ndarray,
+    param_curves: Mapping[str, np.ndarray] | None,
+    n: int,
+    sr: int,
+) -> np.ndarray:
+    """Apply optional ``slew_ms``/``depth`` param curves, slew smoothing, and float32 cast."""
+    resolved = _resolve_aligned_param_curves(mod, param_curves, n)
+    eff_slew = (
+        max(0.0, float(np.mean(resolved["slew_ms"])))
+        if "slew_ms" in resolved
+        else float(mod.slew_ms)
+    )
+    depth_arr: float | np.ndarray = resolved.get("depth", float(mod.depth))
+    out = _apply_slew_ms(out, eff_slew, sr)
+    return (out * depth_arr).astype(np.float32)
 
 
 def _modulator_base_param(mod: Any, param: str) -> float:

@@ -67,6 +67,7 @@ _register_fx_preset_handlers(
 )
 
 if TYPE_CHECKING:
+    from vibewhl.core.dsp import oversampled_process
     from vibewhl.fx.amp_cab import (
         AMP_MODELS,
         CABINET_PRESETS,
@@ -162,7 +163,6 @@ if TYPE_CHECKING:
         phase_align,
         track_utility,
     )
-    from vibewhl.fx.oversample import oversampled_process
     from vibewhl.fx.presets import (
         build_fx_chain_from_preset,
         preset_from_fx_chain,
@@ -310,7 +310,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "resolve_delivery_preset": "vibewhl.fx.master",
     "master_bus": "vibewhl.fx.master",
     "measure_true_peak_dbtp": "vibewhl.fx.master",
-    "oversampled_process": "vibewhl.fx.oversample",
+    "oversampled_process": "vibewhl.core.dsp",
     "FrequencySplitFX": "vibewhl.fx.modular",
     "MidSideFX": "vibewhl.fx.modular",
     "haas_delay": "vibewhl.fx.modular",

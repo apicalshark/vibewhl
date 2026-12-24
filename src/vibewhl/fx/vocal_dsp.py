@@ -98,18 +98,6 @@ def _upsample_block_envelope(
     return out
 
 
-def _attack_release_envelope(
-    rectified: np.ndarray, attack_ms: float, release_ms: float
-) -> np.ndarray:
-    """Fast block-rate asymmetric attack/release envelope follower for `(2, N)` rectified audio."""
-    n = rectified.shape[1]
-    if n == 0:
-        return np.zeros_like(rectified)
-
-    env_blk = _attack_release_envelope_blocks(rectified, attack_ms, release_ms)
-    return _upsample_block_envelope(env_blk, n, dtype=np.float64)
-
-
 _DEFAULT_CEPSTRAL_ORDER: int = max(32, round(SAMPLE_RATE / 480.0))
 
 
@@ -814,20 +802,6 @@ def _iter_lr4_vocoder_bands_rev(
 
     np.copyto(rem, 0.0, where=np.abs(rem) < flush_thresh)
     yield 0, rem
-
-
-def _lr4_vocoder_bands(x: np.ndarray, edges: np.ndarray) -> list[np.ndarray]:
-    """Split ``x`` into ``len(edges) - 1`` constant-sum bands via a telescoping zero-phase LR4 tree.
-
-    Matches the O(N_bands) telescoping zero-phase LR4 pattern in ``effects._lr4_split_bands``:
-    each interior split is ``band = rem - LP4(rem, fc); rem = LP4(rem, fc)`` so the returned bands
-    sum identically to the bandlimited signal across ``[edges[0], edges[-1]]`` with flat passband.
-    """
-    sos_bp, sos_lps = _design_vocoder_filters(edges)
-    bands: list[np.ndarray | None] = [None] * (len(edges) - 1)
-    for idx, band in _iter_lr4_vocoder_bands_rev(x, sos_bp, sos_lps):
-        bands[idx] = band
-    return [b for b in bands if b is not None]
 
 
 def vocoder(

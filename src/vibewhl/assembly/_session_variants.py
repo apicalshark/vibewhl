@@ -243,12 +243,14 @@ class MixGraphCacheState:
         buf: AudioBuffer,
         pre_fader: AudioBuffer,
         post_fader_unpanned: AudioBuffer | None,
+        pre_fx: AudioBuffer | None = None,
     ) -> None:
         if self.out_cache is not None:
             self.cur_bus_cache[b_name] = {
                 "buf": buf,
                 "pre_fader": pre_fader,
                 "post_fader_unpanned": post_fader_unpanned,
+                "pre_fx": pre_fx,
             }
 
     def finalize_out_cache(

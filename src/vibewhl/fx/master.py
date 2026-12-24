@@ -23,6 +23,7 @@ from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import (
     _measure_integrated_lufs,
     measure_true_peak_dbtp,
+    validate_oversample,
 )
 from vibewhl.core.errors import DSPExecutionError
 from vibewhl.core.params import Param
@@ -41,7 +42,6 @@ from vibewhl.fx._master_dsp import (  # noqa: F401
     register_soft_clip_resolver,
 )
 from vibewhl.fx._pedalboard import run_pedalboard
-from vibewhl.fx.oversample import validate_oversample
 
 register_soft_clip_resolver(lambda: _oversampled_soft_clip)
 

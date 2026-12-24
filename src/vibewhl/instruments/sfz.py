@@ -26,7 +26,6 @@ import threading
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields
-from functools import lru_cache
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
@@ -824,15 +823,6 @@ def _eval_amp_velcurve(vel: int, velcurve: dict[int, float]) -> float:
     xs = sorted(pts)
     ys = [pts[x] for x in xs]
     return float(np.interp(float(vel), xs, ys))
-
-
-@lru_cache(maxsize=256)
-def _adsr_release_unit_curve(release_samples: int) -> np.ndarray:
-    """Return a cached read-only float32 unit release curve `linspace(1, 0)^1.5`."""
-    lin = np.linspace(1.0, 0.0, release_samples, dtype=np.float32)
-    curve = (lin * np.sqrt(lin)).astype(np.float32)
-    curve.setflags(write=False)
-    return curve
 
 
 def _adsr_envelope(

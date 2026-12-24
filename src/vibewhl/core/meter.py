@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 from vibewhl.theory.meter import (
     VALID_DENOMINATORS,
     AccentLevel,
@@ -10,6 +12,13 @@ from vibewhl.theory.meter import (
     MeterMap,
     PolymeterOverlay,
     default_accent_grouping,
+)
+
+warnings.warn(
+    "Importing from 'vibewhl.core.meter' is deprecated and will be removed in v0.4.0; "
+    "import from 'vibewhl.theory.meter' or 'vibewhl.theory' instead.",
+    DeprecationWarning,
+    stacklevel=2,
 )
 
 __all__ = [

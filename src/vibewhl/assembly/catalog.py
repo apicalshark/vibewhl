@@ -840,8 +840,6 @@ def subsystem_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
                 ("vibewhl.core.transcription", "audio_to_midi"),
                 ("vibewhl.core.transcription", "extract_groove"),
                 ("vibewhl.core.transcription", "extract_groove_from_audio"),
-                ("vibewhl.core.musical_analysis", "transcribe_melody"),
-                ("vibewhl.core.musical_analysis", "transcribe_drums"),
             ),
             description="Audio-to-MIDI note, melody, groove, and drum onset transcription.",
         ),

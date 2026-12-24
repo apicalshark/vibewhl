@@ -35,6 +35,7 @@ from vibewhl.instruments.protocol import (
     build_note_expression_curves,
     build_pitch_bend_curve,
     extend_for_sustain_seconds,
+    max_sustain_end_seconds,
 )
 
 if TYPE_CHECKING:
@@ -768,10 +769,7 @@ class SpectralSynth(ExpressiveInstrumentMixin):
         elif duration_beats is not None:
             total_sec = tl.beats_to_seconds(float(duration_beats)) + float(tail_seconds)
         elif note_list:
-            max_end = max(
-                tl.note_start_seconds(n) + tl.note_duration_seconds(n)
-                for n in note_list
-            )
+            max_end = max_sustain_end_seconds(note_list, cc_events, tl)
             total_sec = max_end + self.release_s + max(0.1, float(tail_seconds))
         else:
             return AudioBuffer.silence(0)
@@ -791,22 +789,36 @@ class SpectralSynth(ExpressiveInstrumentMixin):
                     pitch_bends, tl, total_samples, channel=ch
                 )
 
-        cc1_curve = (
-            build_cc_curve(cc_events, 1, 0, tl, total_samples) if cc_events else None
-        )
-        cc74_curve = (
-            build_cc_curve(cc_events, 74, 64, tl, total_samples) if cc_events else None
-        )
-        sustain_downs_s: list[float] = []
-        sustain_ups_s: list[float] = []
+        cc1_by_ch: dict[int, np.ndarray | None] = {}
+        cc74_by_ch: dict[int, np.ndarray | None] = {}
+        expr_gain_by_ch: dict[int, np.ndarray | None] = {}
+        sustain_by_ch: dict[int, tuple[list[float], list[float]]] = {}
         if cc_events:
-            for ev in sorted(cc_events, key=lambda e: e.beat):
-                if ev.controller == 64:
-                    ev_s = tl.beats_to_seconds(ev.beat)
-                    if ev.value >= 64:
-                        sustain_downs_s.append(ev_s)
-                    else:
-                        sustain_ups_s.append(ev_s)
+            for ch in {int(n.channel) for n in note_list}:
+                ch_cc = [ev for ev in cc_events if int(ev.channel) == ch]
+                cc1_by_ch[ch] = (
+                    build_cc_curve(ch_cc, 1, 0, tl, total_samples, channel=ch)
+                    if any(int(ev.controller) == 1 for ev in ch_cc)
+                    else None
+                )
+                cc74_by_ch[ch] = (
+                    build_cc_curve(ch_cc, 74, 64, tl, total_samples, channel=ch)
+                    if any(int(ev.controller) == 74 for ev in ch_cc)
+                    else None
+                )
+                expr_gain_by_ch[ch] = self._build_expression_gain_curve(
+                    ch_cc, tl, total_samples, channel=ch
+                )
+                s_downs: list[float] = []
+                s_ups: list[float] = []
+                for ev in sorted(ch_cc, key=lambda e: e.beat):
+                    if int(ev.controller) == 64:
+                        ev_s = tl.beats_to_seconds(ev.beat)
+                        if int(ev.value) >= 64:
+                            s_downs.append(ev_s)
+                        else:
+                            s_ups.append(ev_s)
+                sustain_by_ch[ch] = (s_downs, s_ups)
 
         from vibewhl.instruments._voice_mod import (
             allocate_voices,
@@ -824,6 +836,10 @@ class SpectralSynth(ExpressiveInstrumentMixin):
             start_idx = tl.seconds_to_samples(start_s)
             if start_idx >= total_samples:
                 continue
+            ch = int(note.channel)
+            cc1_curve = cc1_by_ch.get(ch)
+            cc74_curve = cc74_by_ch.get(ch)
+            sustain_downs_s, sustain_ups_s = sustain_by_ch.get(ch, ([], []))
             dur_s = (
                 extend_for_sustain_seconds(
                     start_s + tl.note_duration_seconds(note),
@@ -841,7 +857,6 @@ class SpectralSynth(ExpressiveInstrumentMixin):
 
             f0 = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
             vel = float(np.clip(note.velocity, 1, 127)) / 127.0
-            ch = int(note.channel)
             expr_pb, expr_timbre, expr_pres, mod_x_off, mod_y_off = (
                 build_note_expression_curves(
                     note,
@@ -1231,10 +1246,12 @@ class SpectralSynth(ExpressiveInstrumentMixin):
                 seg[0] *= float(np.cos(angle) * np.sqrt(2.0))
                 seg[1] *= float(np.sin(angle) * np.sqrt(2.0))
 
+            expr_gain = expr_gain_by_ch.get(ch)
+            if expr_gain is not None:
+                seg *= expr_gain[start_idx : start_idx + voice_n][np.newaxis, :]
+
             out[:, start_idx : start_idx + voice_n] += seg
 
-        if cc_events:
-            out = self._apply_expression_ccs(out, cc_events, tl, total_samples)
         if "gain" in auto:
             out = (out * auto["gain"][np.newaxis, :]).astype(np.float32)
         return AudioBuffer(out)

@@ -42,6 +42,7 @@ from vibewhl.instruments.protocol import (
     apply_note_expression_post,
     build_note_glide_semitones,
     extend_for_sustain,
+    max_sustain_end_seconds,
     resolve_render_timeline,
 )
 from vibewhl.instruments.sfz import (
@@ -993,6 +994,7 @@ class SampleInstrument(ExpressiveInstrumentMixin):
             duration_seconds=duration_seconds,
             tail_seconds=tail_seconds,
             release_seconds=self.release_s,
+            cc_events=cc_events,
         )
         if total_samples <= 0 or self.buffer.num_samples == 0:
             return AudioBuffer.silence(max(0, total_samples))
@@ -1742,6 +1744,7 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
             duration_seconds=duration_seconds,
             tail_seconds=tail_seconds,
             release_seconds=max_rel,
+            cc_events=cc_events,
         )
         if total_samples <= 0 or not self.zones:
             return AudioBuffer.silence(max(0, total_samples))
@@ -2559,9 +2562,7 @@ class BeatSlicer(ExpressiveInstrumentMixin):
         elif duration_beats is not None:
             total_sec = tl.beats_to_seconds(duration_beats) + float(tail_seconds)
         elif notes:
-            end_sec = max(
-                tl.beats_to_seconds(n.start_beat + n.duration_beats) for n in notes
-            )
+            end_sec = max_sustain_end_seconds(notes, cc_events, tl)
             if self.one_shot and self.slices:
                 for n in notes:
                     idx = int(n.pitch) - self.base_note
@@ -2597,10 +2598,14 @@ class BeatSlicer(ExpressiveInstrumentMixin):
 
         sustain_by_ch: dict[int, tuple[list[int], list[int]]] = {}
         cc10_by_ch: dict[int, np.ndarray | None] = {}
+        expr_gain_by_ch: dict[int, np.ndarray | None] = {}
         if cc_events:
             for ch in {int(n.channel) for n in notes}:
                 sustain_by_ch[ch] = self._extract_sustain_windows(
                     cc_events, tl, channel=ch
+                )
+                expr_gain_by_ch[ch] = self._build_expression_gain_curve(
+                    cc_events, tl, total_samples, channel=ch
                 )
                 ch_cc10 = [
                     c
@@ -2869,6 +2874,10 @@ class BeatSlicer(ExpressiveInstrumentMixin):
             else:
                 _apply_equal_power_pan(seg, float(np.clip(base_pan, -1.0, 1.0)))
 
+            expr_gain = expr_gain_by_ch.get(ch)
+            if expr_gain is not None:
+                seg *= expr_gain[start_idx : start_idx + seg_len][np.newaxis, :]
+
             if self.exclusive or pitch in chokable_pitches:
                 scheduled.append([pitch, start_idx, seg])
             else:
@@ -2877,8 +2886,6 @@ class BeatSlicer(ExpressiveInstrumentMixin):
         for _, v_start, v_seg in scheduled:
             out[:, v_start : v_start + v_seg.shape[1]] += v_seg
 
-        if cc_events:
-            out = self._apply_expression_ccs(out, cc_events, tl, total_samples)
         if "gain" in auto:
             out = (out * auto["gain"][np.newaxis, :]).astype(np.float32)
         if "cutoff_hz" in auto:

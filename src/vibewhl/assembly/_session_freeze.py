@@ -89,6 +89,8 @@ def track_freeze_fingerprint(
     session: Any,
     track: Track,
     mode: FreezeMode,
+    *,
+    _visited: frozenset[str] = frozenset(),
 ) -> str:
     """Compute a deterministic SHA-256 fingerprint for a track's frozen audio."""
     clips = session._merged_clips(track)
@@ -110,6 +112,16 @@ def track_freeze_fingerprint(
         if uses_chords
         else []
     )
+    key_map_markers = [
+        {
+            "start_beat": _serialize_value(m.start_beat),
+            "tonic": str(m.tonic),
+            "mode": str(m.mode),
+            "label": str(getattr(m, "label", "")),
+            "tuning": _serialize_value(getattr(m, "tuning", None)),
+        }
+        for m in getattr(session.playlist.key_map, "markers", ())
+    ]
     muted_sections = [
         {
             "start_beat": _serialize_value(s.start_beat),
@@ -124,6 +136,7 @@ def track_freeze_fingerprint(
         {"synth"} if mode == "source_only" else {"synth", "trim_db", "gain_db", "fx"}
     )
     relevant_mods: list[dict[str, Any]] = []
+    trigger_track_modes: dict[str, FreezeMode] = {}
     for ctx_kind, ctx_owner, route in session._collect_modulation_entries(
         session.timeline
     ):
@@ -153,6 +166,18 @@ def track_freeze_fingerprint(
                     "trigger_tap": route.trigger_tap,
                 }
             )
+            if route.trigger is not None:
+                t_kind, t_val = session._parse_trigger_spec(
+                    route.trigger, trigger_tap=route.trigger_tap
+                )
+                if t_kind in ("pre_fx", "post_fx"):
+                    trig_name = str(t_val)
+                    if trig_name != track.name and trig_name in session.tracks:
+                        dep_mode: FreezeMode = (
+                            "pre_fader" if t_kind == "post_fx" else "source_only"
+                        )
+                        if trigger_track_modes.get(trig_name) != "pre_fader":
+                            trigger_track_modes[trig_name] = dep_mode
 
     relevant_auto_clips = [
         serialize_clip(c) for c in clips if isinstance(c, AutomationClip)
@@ -177,12 +202,40 @@ def track_freeze_fingerprint(
         ),
         "follow_chords": bool(track.follow_chords),
         "chord_lane": chord_lane,
+        "key_map": key_map_markers,
         "muted_sections": muted_sections,
         "midi_fx": serialize_midi_fx(track.midi_fx),
         "clips": source_clips,
         "take_lane": _serialize_value(session.playlist.take_lane_for(track.name)),
         "modulations": relevant_mods,
     }
+    if trigger_track_modes:
+        next_visited = _visited | {track.name}
+        trigger_fps: dict[str, str] = {}
+        for trig_name in sorted(trigger_track_modes):
+            if trig_name in next_visited:
+                trigger_fps[trig_name] = "<cycle>"
+                continue
+            trig_track = session.tracks[trig_name]
+            dep_m = trigger_track_modes[trig_name]
+            if (
+                trig_track.is_frozen
+                and trig_track.frozen_audio is not None
+                and trig_track.freeze_state is not None
+                and (
+                    dep_m == "source_only"
+                    or trig_track.freeze_state.mode == "pre_fader"
+                )
+            ):
+                trigger_fps[trig_name] = (
+                    f"frozen:{_hash_audio_buffer(trig_track.frozen_audio)}:"
+                    f"{track_freeze_fingerprint(session, trig_track, dep_m, _visited=next_visited)}"
+                )
+            else:
+                trigger_fps[trig_name] = track_freeze_fingerprint(
+                    session, trig_track, dep_m, _visited=next_visited
+                )
+        payload["trigger_tracks"] = trigger_fps
     if mode == "pre_fader":
         fx_payload = (
             {

@@ -8,6 +8,7 @@ import mido
 import numpy as np
 
 from vibewhl import Synth
+from vibewhl.assembly.session import Session
 from vibewhl.core.automation import AutomationLane, AutomationPoint
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.modulation import ADSRModulator
@@ -19,7 +20,6 @@ from vibewhl.core.playlist import (
     Playlist,
     SectionsLane,
 )
-from vibewhl.core.session import Session
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.fx.chain import FXChain
 
@@ -285,9 +285,7 @@ def test_render_preview_preserves_reverb_tail_into_muted_section() -> None:
     session.playlist.add_section("A", 0.0, 8.0, mute=False)
     session.playlist.add_section("B", 8.0, 8.0, mute=True)
 
-    session.add_aux(
-        "verb", fx=FXChain().convolution_reverb("concert_hall", wet=1.0, dry=0.0)
-    )
+    session.add_aux("verb", fx=FXChain().convolution_reverb("concert_hall", mix=1.0))
     session.add_track(
         "hit",
         clips=[

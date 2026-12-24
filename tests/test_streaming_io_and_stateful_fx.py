@@ -78,14 +78,10 @@ def _create_fake_ffmpeg(tmp_path: Path, *, fail: bool = False) -> Path:
 
 def test_fxchain_reverb_stateful_chunks_match_full_buffer() -> None:
     buf = _sine_burst(burst_seconds=0.5, total_seconds=2.0)
-    full_chain = FXChain().reverb(
-        room_size=0.8, damping=0.4, wet_level=0.5, dry_level=0.5
-    )
+    full_chain = FXChain().reverb(room_size=0.8, damping=0.4, mix=0.5)
     full_out = full_chain.process(buf, reset=True)
 
-    chunk_chain = FXChain().reverb(
-        room_size=0.8, damping=0.4, wet_level=0.5, dry_level=0.5
-    )
+    chunk_chain = FXChain().reverb(room_size=0.8, damping=0.4, mix=0.5)
     chunk_chain.reset()
     chunk_frames = SAMPLE_RATE // 2  # 0.5-second chunks
     pieces = []
@@ -105,7 +101,7 @@ def test_fxchain_reverb_stateful_chunks_match_full_buffer() -> None:
 
 def test_fxchain_default_reset_true_is_backward_compatible() -> None:
     buf = _sine_burst(burst_seconds=0.5, total_seconds=1.0)
-    chain = FXChain().reverb(room_size=0.8, wet_level=0.5, dry_level=0.5)
+    chain = FXChain().reverb(room_size=0.8, mix=0.5)
 
     first = chain.process(buf)
     second = chain.process(buf)
@@ -118,7 +114,7 @@ def test_fxchain_default_reset_true_is_backward_compatible() -> None:
 
 def test_fxchain_reset_clears_plugin_state() -> None:
     burst = _sine_burst(burst_seconds=0.5, total_seconds=0.5)
-    chain = FXChain().reverb(room_size=0.85, wet_level=0.6, dry_level=0.4)
+    chain = FXChain().reverb(room_size=0.85, mix=0.6)
 
     _ = chain.process(burst, reset=True)
     tail_before_reset = chain.process(AudioBuffer.silence(4096), reset=False)
@@ -132,14 +128,10 @@ def test_fxchain_reset_clears_plugin_state() -> None:
 def test_fxstage_and_partial_mix_preserve_state_with_reset_false() -> None:
     buf = _sine_burst(burst_seconds=0.5, total_seconds=1.5)
 
-    full_chain = FXChain().reverb(
-        room_size=0.7, wet_level=0.6, dry_level=0.4, stage_mix=0.5
-    )
+    full_chain = FXChain().reverb(room_size=0.7, mix=0.6, stage_mix=0.5)
     full_out = full_chain.process(buf, reset=True)
 
-    chunk_chain = FXChain().reverb(
-        room_size=0.7, wet_level=0.6, dry_level=0.4, stage_mix=0.5
-    )
+    chunk_chain = FXChain().reverb(room_size=0.7, mix=0.6, stage_mix=0.5)
     chunk_chain.reset()
     chunk_frames = SAMPLE_RATE // 2
     pieces = [
@@ -317,7 +309,7 @@ def test_fxchain_process_file_matches_full_buffer_with_tail(tmp_path: Path) -> N
         FXChain()
         .highpass(80.0)
         .compressor(threshold_db=-18.0, ratio=3.0)
-        .reverb(room_size=0.75, wet_level=0.4, dry_level=0.6)
+        .reverb(room_size=0.75, mix=0.4)
     )
     written = chain_stream.process_file(
         in_path,
@@ -339,7 +331,7 @@ def test_fxchain_process_file_matches_full_buffer_with_tail(tmp_path: Path) -> N
         FXChain()
         .highpass(80.0)
         .compressor(threshold_db=-18.0, ratio=3.0)
-        .reverb(room_size=0.75, wet_level=0.4, dry_level=0.6)
+        .reverb(room_size=0.75, mix=0.4)
     )
     full_out = chain_full.process(padded, reset=True)
 
@@ -365,9 +357,7 @@ def test_fxchain_process_file_bounded_memory_10_minutes(tmp_path: Path) -> None:
             writer.write(stereo_chunk)
 
     rss_before_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    chain = (
-        FXChain().highpass(100.0).reverb(room_size=0.5, wet_level=0.25, dry_level=0.75)
-    )
+    chain = FXChain().highpass(100.0).reverb(room_size=0.5, mix=0.25)
     chain.process_file(in_path, out_path, chunk_frames=chunk_frames)
     rss_after_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
 

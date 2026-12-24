@@ -187,10 +187,10 @@ def test_restored_parameters_true_stereo_seed_and_mix() -> None:
     imp_buf = AudioBuffer(left_imp)
 
     ch_ts = FXChain().convolution_reverb(
-        preset="tight_room", wet=0.5, dry=0.0, rt60_sec=0.3, true_stereo=True
+        preset="tight_room", mix=1.0, rt60_sec=0.3, true_stereo=True
     )
     ch_dm = FXChain().convolution_reverb(
-        preset="tight_room", wet=0.5, dry=0.0, rt60_sec=0.3, true_stereo=False
+        preset="tight_room", mix=1.0, rt60_sec=0.3, true_stereo=False
     )
     assert ch_ts.stages[0].params["true_stereo"] is True
     assert ch_dm.stages[0].params["true_stereo"] is False
@@ -402,7 +402,7 @@ def test_preset_from_fx_chain_roundtrip_preserves_order_params_enabled_and_mix(
         .highpass(90.0)
         .eq3(low_db=2.0, mid_db=-3.0, high_db=1.5, low_hz=220.0, high_hz=4000.0)
         .dynamic_vocal_pocket(threshold_db=-26.0, ratio=3.5)
-        .convolution_reverb(preset="tight_room", wet=0.25, dry=1.0, true_stereo=True)
+        .convolution_reverb(preset="tight_room", mix=0.25 / 1.25, true_stereo=True)
         .console_strip(low_db=1.5, warmth=0.2, mix=0.75, stage_mix=0.8)
         .lofi(wow=0.2, tone=0.6, noise=0.1, mix=0.5, seed=77, enabled=False)
         .delay(delay_seconds=0.12, feedback=0.3, mix=0.25, stage_mix=0.5)

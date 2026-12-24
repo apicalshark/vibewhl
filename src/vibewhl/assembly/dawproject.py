@@ -43,7 +43,6 @@ from vibewhl.core.errors import (
     TypeValidationError,
 )
 from vibewhl.core.interchange import InterchangeReport
-from vibewhl.core.meter import MeterChange, MeterMap, default_accent_grouping
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.playlist import (
     AudioClip,
@@ -55,6 +54,7 @@ from vibewhl.core.playlist import (
 )
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.fx.chain import FXChain
+from vibewhl.theory.meter import MeterChange, MeterMap, default_accent_grouping
 
 if TYPE_CHECKING:
     from vibewhl.assembly.session import Bus, SendRoute, Session, Track
@@ -720,12 +720,16 @@ def _import_fx_chain(
                     if pname:
                         params[pname] = _parse_float(p.attrib.get("value"), 0.5)
                         param_els[pname] = p
-            chain.reverb(
-                room_size=max(0.0, min(1.0, params.get("room_size", 0.5))),
-                damping=max(0.0, min(1.0, params.get("damping", 0.5))),
-                wet_level=max(0.0, min(1.0, params.get("wet_level", 0.25))),
-                dry_level=max(0.0, min(1.0, params.get("dry_level", 0.85))),
-                width=max(0.0, min(1.0, params.get("width", 1.0))),
+            from pedalboard import Reverb
+
+            chain.add_processor(
+                Reverb(
+                    room_size=max(0.0, min(1.0, params.get("room_size", 0.5))),
+                    damping=max(0.0, min(1.0, params.get("damping", 0.5))),
+                    wet_level=max(0.0, min(1.0, params.get("wet_level", 0.25))),
+                    dry_level=max(0.0, min(1.0, params.get("dry_level", 0.85))),
+                    width=max(0.0, min(1.0, params.get("width", 1.0))),
+                )
             )
             stage_idx = len(chain.stages) - 1
             chain.stages[stage_idx].set_enabled(enabled)
@@ -1409,12 +1413,6 @@ def _build_vibewhl_sidecar_bundle(
         (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"),
         media_entries,
     )
-
-
-def _build_vibewhl_sidecar(session: Session) -> bytes:
-    """Serialize vibewhl-specific arrangement and gain-staging metadata to versioned JSON."""
-    raw, _ = _build_vibewhl_sidecar_bundle(session)
-    return raw
 
 
 def _serialize_sidecar_fx_racks(session: Session) -> dict[str, Any]:

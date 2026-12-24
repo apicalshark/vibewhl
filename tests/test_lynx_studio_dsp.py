@@ -294,7 +294,7 @@ def test_session_aux_volume_automation_and_early_master_look_validation(
     )
     s.add_aux(
         "verb",
-        fx=FXChain().convolution_reverb("concert_hall", wet=1.0, dry=0.0),
+        fx=FXChain().convolution_reverb("concert_hall", mix=1.0),
         volume_automation=mute_lane,
     )
     bundle = s.render(tmp_path / "aux_auto", target_lufs=-14.0)

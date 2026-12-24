@@ -70,7 +70,7 @@ def test_fx_chain_filters_and_preserves_contract() -> None:
         .highpass(300.0)
         .peak_eq(1000.0, gain_db=2.0, q=1.0)
         .compressor(threshold_db=-18.0, ratio=3.0)
-        .reverb(room_size=0.3, wet_level=0.1, dry_level=0.9)
+        .reverb(room_size=0.3, mix=0.1)
     )
     out = chain.process(buf)
 

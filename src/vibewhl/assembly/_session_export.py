@@ -16,14 +16,12 @@ from vibewhl.core.midi_io import (
     KeySignatureEvent,
     MidiExportResult,
     ProgramChangeEvent,
+    _derive_key_signatures,
 )
 from vibewhl.core.midi_io import export_midi as _export_midi_file
 from vibewhl.core.playlist import (
     AudioClip,
     AutomationClip,
-    PatternClip,
-    expand_pattern_clip,
-    filter_events_for_muted_sections,
 )
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
@@ -126,60 +124,17 @@ class _SessionExportMixin(_SessionMixinHost):
                         "Standard MIDI export does not convert AutomationClip parameter curves.",
                     )
 
-            live_pattern_clips = [
-                c
-                for c in clips
-                if isinstance(c, PatternClip)
-                and not c.mute
-                and float(c.start_beat) < total_beats
-                and sections.has_unmuted_overlap(
-                    float(c.start_beat), min(float(c.end_beat), total_beats)
+            raw_notes, raw_cc, raw_bends = self._resolve_track_midi_events(
+                track, tl, total_beats=total_beats, clip_controllers=True
+            )
+            if raw_notes or raw_cc or raw_bends:
+                notes = sorted(
+                    raw_notes, key=lambda e: (e.start_beat, e.pitch, e.channel)
                 )
-            ]
-            if not live_pattern_clips:
-                continue
-
-            notes: list[NoteEvent] = []
-            cc_events: list[CCEvent] = []
-            pitch_bends: list[PitchBendEvent] = []
-            for pc in live_pattern_clips:
-                follow = bool(pc.follow_chords or track.follow_chords)
-                fk = bool(pc.follow_key or track.follow_key)
-                km = pc.key_mode if pc.follow_key else track.key_mode
-                n, cc, bends = expand_pattern_clip(
-                    pc,
-                    chord_lane=self.playlist.chord_lane if follow else None,
-                    follow_chords=follow,
-                    key_map=self.playlist.key_map,
-                    follow_key=fk,
-                    key_mode=km,
-                    track_name=track.name,
-                    meter_map=tl.meter_map,
+                cc_events = sorted(
+                    raw_cc, key=lambda e: (e.beat, e.channel, e.controller)
                 )
-                n, cc, bends = filter_events_for_muted_sections(n, cc, bends, sections)
-                notes.extend(e for e in n if float(e.start_beat) < total_beats)
-                cc_events.extend(e for e in cc if float(e.beat) < total_beats)
-                pitch_bends.extend(e for e in bends if float(e.beat) < total_beats)
-
-            if notes and track.midi_fx is not None:
-                notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
-                notes, cc_events, pitch_bends = track.midi_fx.process(
-                    notes,
-                    cc_events,
-                    pitch_bends,
-                    key_resolver=self.playlist.key_map.key_at,
-                )
-                notes, cc_events, pitch_bends = filter_events_for_muted_sections(
-                    notes, cc_events, pitch_bends, sections
-                )
-                notes = [e for e in notes if float(e.start_beat) < total_beats]
-                cc_events = [e for e in cc_events if float(e.beat) < total_beats]
-                pitch_bends = [e for e in pitch_bends if float(e.beat) < total_beats]
-
-            if notes or cc_events or pitch_bends:
-                notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
-                cc_events.sort(key=lambda e: (e.beat, e.channel, e.controller))
-                pitch_bends.sort(key=lambda e: (e.beat, e.channel))
+                pitch_bends = sorted(raw_bends, key=lambda e: (e.beat, e.channel))
                 tracks_notes[track.name] = notes
                 if cc_events:
                     tracks_cc[track.name] = cc_events
@@ -210,36 +165,9 @@ class _SessionExportMixin(_SessionMixinHost):
             list(key_signatures) if key_signatures is not None else None
         )
         if resolved_keys is None and self.playlist.key_map.markers:
-            import mido
-
-            derived_keys: list[KeySignatureEvent] = []
-            for marker in self.playlist.key_map.markers:
-                if float(marker.start_beat) >= total_beats:
-                    continue
-                mode_l = marker.mode.strip().lower()
-                if mode_l in ("major", "ionian"):
-                    key_str = marker.tonic
-                elif mode_l in ("minor", "aeolian", "natural_minor"):
-                    key_str = f"{marker.tonic}m"
-                else:
-                    active_report.add_dropped(
-                        "key_signature",
-                        f"key_marker:{marker.tonic} {marker.mode}@{float(marker.start_beat):.3f}",
-                        f"MIDI key_signature meta message only supports major/minor, not mode '{marker.mode}'.",
-                    )
-                    continue
-                try:
-                    mido.MetaMessage("key_signature", key=key_str, time=0)
-                except ValueError:
-                    active_report.add_dropped(
-                        "key_signature",
-                        f"key_marker:{key_str}@{float(marker.start_beat):.3f}",
-                        f"Key signature '{key_str}' is not valid in Standard MIDI.",
-                    )
-                    continue
-                derived_keys.append(
-                    KeySignatureEvent(key=key_str, beat=float(marker.start_beat))
-                )
+            derived_keys = _derive_key_signatures(
+                self.playlist.key_map, active_report, max_beat=total_beats
+            )
             if derived_keys:
                 resolved_keys = list(derived_keys)
 

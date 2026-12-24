@@ -201,7 +201,7 @@ def test_track_offset_samples_applies_to_audio_clip_and_pattern_clip(
 
 def test_mute_automation_step_gate_and_dawproject_roundtrip(tmp_path: Path) -> None:
     sess = Session(bpm=120.0, bars=2.0, title="Interchange Full")
-    sess.add_aux("verb", fx=FXChain().reverb(room_size=0.4, wet_level=0.3))
+    sess.add_aux("verb", fx=FXChain().reverb(room_size=0.4, mix=0.3))
     fx = FXChain().lowpass(cutoff_hz=2000.0)
 
     # Track with mute_automation, FX modulation, send modulation, and non-zero delay_ms

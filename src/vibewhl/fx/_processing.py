@@ -501,8 +501,11 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         param_curves: dict[Any, dict[str, Any]] | None,
         timeline: Timeline | None,
         num_samples: int | None = None,
+        *,
+        sample_offset: int = 0,
     ) -> dict[int, dict[str, np.ndarray | float]]:
         compiled: dict[int, dict[str, np.ndarray | float]] = {}
+        offset = max(0, int(sample_offset))
         if param_curves:
             for stage_key, pmap in param_curves.items():
                 if not pmap:
@@ -511,11 +514,17 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                 slot = compiled.setdefault(idx, {})
                 for key, val in pmap.items():
                     if isinstance(val, np.ndarray):
-                        slot[key] = val
+                        arr = val
                     elif isinstance(val, (int, float, np.floating)):
-                        slot[key] = np.full(1, float(val), dtype=np.float32)
+                        arr = np.full(1, float(val), dtype=np.float32)
                     else:
-                        slot[key] = np.asarray(val, dtype=np.float32).reshape(-1)
+                        arr = np.asarray(val, dtype=np.float32).reshape(-1)
+                    if offset > 0 and num_samples is not None and arr.size > 1:
+                        end = offset + int(num_samples)
+                        if arr.size < end:
+                            arr = np.pad(arr, (0, end - arr.size), mode="edge")
+                        arr = arr[offset:end]
+                    slot[key] = arr
         if self._param_modulations:
             from vibewhl.core.modulation import evaluate_modulator
             from vibewhl.core.timeline import Timeline as _TL
@@ -554,9 +563,12 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                         )
                     else:
                         n = max(1, int(tl.bars_to_samples(1.0)))
+                eval_n = offset + n
                 raw = evaluate_modulator(
-                    source, tl, n, trigger=trigger, target=entry["param"]
+                    source, tl, eval_n, trigger=trigger, target=entry["param"]
                 )
+                if offset > 0:
+                    raw = raw[offset : offset + n]
                 curve = raw.astype(np.float64)
                 mode = entry.get("mode", "add")
                 base = entry.get("base")
@@ -607,22 +619,11 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
 
     def validate_streaming(self, *, allow_stateful_callables: bool = False) -> None:
         """Raise ``NotImplementedError`` if any active stage is unsafe for chunked streaming."""
-        if allow_stateful_callables:
-            return
-        incompatible: list[str] = []
-        for stage in self._stages:
-            if not stage.enabled or stage.mix <= 0.0:
-                continue
-            ok, label = self._is_stage_stream_safe(stage)
-            if not ok:
-                incompatible.append(label)
-        if incompatible:
-            joined = ", ".join(incompatible)
-            raise NotImplementedError(
-                f"FXChain streaming mode (reset=False / process_file) does not support "
-                f"stateful non-Pedalboard stage(s): {joined}. Use Pedalboard plugin stages, "
-                f"certified memoryless stages, or pass allow_stateful_callables=True to opt out."
-            )
+        from vibewhl.fx._mod_fastpath import _validate_chain_streaming
+
+        _validate_chain_streaming(
+            self, allow_stateful_callables=allow_stateful_callables
+        )
 
     def process(
         self,
@@ -633,6 +634,7 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         sidechain_trigger: AudioBuffer | None = None,
         reset: bool = True,
         allow_stateful_callables: bool = False,
+        sample_offset: int = 0,
     ) -> AudioBuffer:
         """Process ``buf`` through all active stages in order.
 
@@ -648,7 +650,9 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         if not self._stages:
             return AudioBuffer(buf.data.copy())
 
-        compiled = self._compile_param_curves(param_curves, timeline, buf.num_samples)
+        compiled = self._compile_param_curves(
+            param_curves, timeline, buf.num_samples, sample_offset=sample_offset
+        )
         current = AudioBuffer(buf.data.copy())
         pb_batch: list[Any] = []
         pb_tail_samples = 0

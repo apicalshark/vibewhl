@@ -13,9 +13,9 @@ from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
 import mido
 
 from vibewhl.core.interchange import InterchangeReport
-from vibewhl.core.meter import VALID_DENOMINATORS, MeterChange, MeterMap
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
+from vibewhl.theory.meter import VALID_DENOMINATORS, MeterChange, MeterMap
 
 if TYPE_CHECKING:
     from vibewhl.assembly.session import Session
@@ -824,8 +824,21 @@ def _extract_playlist_midi_data(
                 bend_list.sort(key=lambda e: (e.beat, e.channel))
                 tracks_bends[track_name] = bend_list
 
+    derived_keys = _derive_key_signatures(playlist.key_map, report)
+    return tracks_notes, tracks_cc, tracks_bends, (derived_keys or None)
+
+
+def _derive_key_signatures(
+    key_map: Any,
+    report: InterchangeReport,
+    *,
+    max_beat: float | None = None,
+) -> list[KeySignatureEvent]:
+    """Convert ``KeyMap`` markers into Standard MIDI key-signature events."""
     derived_keys: list[KeySignatureEvent] = []
-    for marker in playlist.key_map.markers:
+    for marker in key_map.markers:
+        if max_beat is not None and float(marker.start_beat) >= max_beat:
+            continue
         mode_l = marker.mode.strip().lower()
         if mode_l in ("major", "ionian"):
             key_str = marker.tonic
@@ -850,8 +863,7 @@ def _extract_playlist_midi_data(
         derived_keys.append(
             KeySignatureEvent(key=key_str, beat=float(marker.start_beat))
         )
-
-    return tracks_notes, tracks_cc, tracks_bends, (derived_keys or None)
+    return derived_keys
 
 
 @runtime_checkable

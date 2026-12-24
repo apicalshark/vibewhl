@@ -8,17 +8,16 @@ import soxr
 from scipy.signal.windows import blackmanharris
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import oversampled_process, validate_oversample
 from vibewhl.fx.amp_cab import guitar_amp
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.console import console_strip
 from vibewhl.fx.dynamics import optical_leveler
 from vibewhl.fx.effects import slew_distortion, soft_clipper, tape_delay, waveshaper
 from vibewhl.fx.master import MasterLook, _apply_master_look
-from vibewhl.fx.oversample import oversampled_process, validate_oversample
 from vibewhl.fx.reverb import analog_saturate
 from vibewhl.fx.routing import parallel_saturate
 from vibewhl.fx.saturation import (
-    _oversampled_saturate,
     _oversampled_saturate_bands,
     _split_lr4,
     multiband_saturator,
@@ -588,13 +587,13 @@ class TestFloat32FramesFirstAndBatchedMultiband:
             auto_gain=auto_gain,
         )
         per_band = [
-            _oversampled_saturate(
-                band,
+            _oversampled_saturate_bands(
+                [band],
                 style=style,
                 drive_db=8.0,
                 oversample=4,
                 auto_gain=auto_gain,
-            )
+            )[0]
             for band in bands
         ]
 

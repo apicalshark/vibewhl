@@ -8,11 +8,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from vibewhl.assembly.session import Bus, SendRoute, Session, Track
 from vibewhl.core.automation import AutomationLane
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.modulation import LFO
 from vibewhl.core.playlist import AudioClip, AutomationClip, ChordLane, Playlist
-from vibewhl.core.session import Bus, SendRoute, Session, Track
 from vibewhl.fx.chain import FXChain
 
 

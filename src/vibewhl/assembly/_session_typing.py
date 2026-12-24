@@ -17,12 +17,12 @@ if TYPE_CHECKING:
     from vibewhl.assembly._session_monitor import ControlRoomConfig
     from vibewhl.core.automation import AutomationLane
     from vibewhl.core.buffer import AudioBuffer, PanLaw
-    from vibewhl.core.meter import MeterMap
     from vibewhl.core.playlist import Clip, Playlist
     from vibewhl.core.timeline import Timeline
     from vibewhl.core.validation import ValidationReport
     from vibewhl.fx.chain import FXChain
     from vibewhl.instruments._tuning import TuningProtocol
+    from vibewhl.theory.meter import MeterMap
 
 
 class _SessionMixinHost:
@@ -321,9 +321,6 @@ class _SessionMixinHost:
         raise NotImplementedError
 
     def validate(self, *args: Any, **kwargs: Any) -> ValidationReport:
-        raise NotImplementedError
-
-    def _vca_gain_db_for(self, *args: Any, **kwargs: Any) -> float:
         raise NotImplementedError
 
     def list_targets(self, *args: Any, **kwargs: Any) -> Sequence[dict[str, Any]]:

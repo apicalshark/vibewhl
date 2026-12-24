@@ -957,7 +957,7 @@ def test_true_stereo_ir_convolution_shimmer_and_chain(tmp_path: Path) -> None:
     lr_path = tmp_path / "true_stereo_ir.wav"
     sf.write(lr_path, ir_lr, SAMPLE_RATE)
     out_lr = convolve_reverb(
-        left_only, ir_path=lr_path, wet=1.0, dry=0.0, hp_hz=0.0, lp_hz=20000.0
+        left_only, ir_path=lr_path, mix=1.0, hp_hz=0.0, lp_hz=20000.0
     )
     assert float(np.sqrt(np.mean(out_lr.data[0] ** 2))) < 1e-8
     assert float(np.sqrt(np.mean(out_lr.data[1] ** 2))) > 0.1
@@ -967,9 +967,7 @@ def test_true_stereo_ir_convolution_shimmer_and_chain(tmp_path: Path) -> None:
     ir_2[0, 0] = 1.0
     path2 = tmp_path / "stereo_ir.wav"
     sf.write(path2, ir_2, SAMPLE_RATE)
-    out2 = convolve_reverb(
-        left_only, ir_path=path2, wet=1.0, dry=0.0, hp_hz=0.0, lp_hz=20000.0
-    )
+    out2 = convolve_reverb(left_only, ir_path=path2, mix=1.0, hp_hz=0.0, lp_hz=20000.0)
     assert float(np.sqrt(np.mean(out2.data[0] ** 2))) > 0.1
     assert float(np.sqrt(np.mean(out2.data[1] ** 2))) < 1e-8
 
@@ -977,7 +975,7 @@ def test_true_stereo_ir_convolution_shimmer_and_chain(tmp_path: Path) -> None:
     mono_path = tmp_path / "mono_ir.wav"
     sf.write(mono_path, np.array([1.0, 0.0, 0.0], dtype=np.float32), SAMPLE_RATE)
     out_mono = convolve_reverb(
-        left_only, ir_path=mono_path, wet=1.0, dry=0.0, hp_hz=0.0, lp_hz=20000.0
+        left_only, ir_path=mono_path, mix=1.0, hp_hz=0.0, lp_hz=20000.0
     )
     assert out_mono.shape == left_only.shape and np.all(np.isfinite(out_mono.data))
 
@@ -995,7 +993,7 @@ def test_true_stereo_ir_convolution_shimmer_and_chain(tmp_path: Path) -> None:
         FXChain()
         .shimmer_reverb(rt60_sec=2.5)
         .supermassive_reverb(rt60_sec=2.5)
-        .convolution_reverb(preset="tight_room", wet=0.2)
+        .convolution_reverb(preset="tight_room", mix=0.2)
     )
     chain_out = chain.process(src)
     assert chain_out.shape == src.shape and np.all(np.isfinite(chain_out.data))
@@ -1052,8 +1050,7 @@ def test_convolve_reverb_shared_rfft_matches_fftconvolve_and_edge_cases() -> Non
     out4_first = convolve_reverb(
         buf,
         preset="concert_hall",
-        wet=1.0,
-        dry=0.0,
+        mix=1.0,
         hp_hz=250.0,
         lp_hz=7500.0,
         true_stereo=True,
@@ -1062,8 +1059,7 @@ def test_convolve_reverb_shared_rfft_matches_fftconvolve_and_edge_cases() -> Non
     out4_second = convolve_reverb(
         buf,
         preset="concert_hall",
-        wet=1.0,
-        dry=0.0,
+        mix=1.0,
         hp_hz=250.0,
         lp_hz=7500.0,
         true_stereo=True,
@@ -1078,8 +1074,7 @@ def test_convolve_reverb_shared_rfft_matches_fftconvolve_and_edge_cases() -> Non
     out2 = convolve_reverb(
         buf,
         preset="concert_hall",
-        wet=1.0,
-        dry=0.0,
+        mix=1.0,
         hp_hz=250.0,
         lp_hz=7500.0,
         true_stereo=False,
@@ -1145,12 +1140,8 @@ def test_load_ir_channels_caches_and_invalidates_on_disk_change(
 
     # convolve_reverb reuses the same cached file IR.
     src = _sine_buffer(440.0, 0.1, 0.25)
-    out_1 = convolve_reverb(
-        src, ir_path=ir_path, wet=1.0, dry=0.0, hp_hz=0.0, lp_hz=20000.0
-    )
-    out_2 = convolve_reverb(
-        src, ir_path=ir_path, wet=1.0, dry=0.0, hp_hz=0.0, lp_hz=20000.0
-    )
+    out_1 = convolve_reverb(src, ir_path=ir_path, mix=1.0, hp_hz=0.0, lp_hz=20000.0)
+    out_2 = convolve_reverb(src, ir_path=ir_path, mix=1.0, hp_hz=0.0, lp_hz=20000.0)
     assert read_calls == 1
     assert np.array_equal(out_1.data, out_2.data)
 
@@ -1602,7 +1593,7 @@ def test_multiband_saturator_lr4_stacked_sos_matches_reference() -> None:
     from vibewhl.fx.saturation import (
         _lr_allpass_sos,
         _lr_sos,
-        _oversampled_saturate,
+        _oversampled_saturate_bands,
         _saturate_curve,
         _split_lr4,
     )
@@ -1664,22 +1655,22 @@ def test_multiband_saturator_lr4_stacked_sos_matches_reference() -> None:
         assert np.all(np.isfinite(curved))
 
     empty = np.zeros((2, 0), dtype=np.float64)
-    assert _oversampled_saturate(
-        empty, style="tube", drive_db=6.0, oversample=2, auto_gain=True
-    ).shape == (2, 0)
+    assert _oversampled_saturate_bands(
+        [empty], style="tube", drive_db=6.0, oversample=2, auto_gain=True
+    )[0].shape == (2, 0)
     silent = np.zeros((2, 128), dtype=np.float64)
-    silent_out = _oversampled_saturate(
-        silent, style="tube", drive_db=6.0, oversample=2, auto_gain=True
-    )
+    silent_out = _oversampled_saturate_bands(
+        [silent], style="tube", drive_db=6.0, oversample=2, auto_gain=True
+    )[0]
     assert silent_out.dtype == np.float32
     assert float(np.max(np.abs(silent_out))) == 0.0
-    os1_out = _oversampled_saturate(
-        sample_f32.astype(np.float64),
+    os1_out = _oversampled_saturate_bands(
+        [sample_f32.astype(np.float64)],
         style="tube",
         drive_db=6.0,
         oversample=1,
         auto_gain=True,
-    )
+    )[0]
     assert os1_out.dtype == np.float32
     assert np.all(np.isfinite(os1_out))
 
@@ -2372,15 +2363,11 @@ def test_modulated_reverb_preserves_tail_state_and_short_final_chunks() -> None:
     burst[:, :480] = (0.5 * np.sin(2.0 * np.pi * 440.0 * t_burst)).astype(np.float32)
     src = AudioBuffer(burst)
 
-    static_out = (
-        FXChain()
-        .reverb(room_size=0.8, damping=0.4, wet_level=0.7, dry_level=0.0)
-        .process(src)
-    )
+    static_out = FXChain().reverb(room_size=0.8, damping=0.4, mix=0.7).process(src)
     mod_curve = np.linspace(0.78, 0.82, n, dtype=np.float32)
     mod_out = (
         FXChain()
-        .reverb(room_size=0.8, damping=0.4, wet_level=0.7, dry_level=0.0)
+        .reverb(room_size=0.8, damping=0.4, mix=0.7)
         .modulate_param(0, "room_size", mod_curve, mode="replace")
         .process(src)
     )
@@ -2398,7 +2385,7 @@ def test_modulated_reverb_preserves_tail_state_and_short_final_chunks() -> None:
         curve = np.linspace(0.5, 0.7, length, dtype=np.float32)
         out = (
             FXChain()
-            .reverb(room_size=0.5, wet_level=0.5, dry_level=0.5)
+            .reverb(room_size=0.5, mix=0.5)
             .modulate_param(0, "room_size", curve, mode="replace")
             .process(short_src)
         )

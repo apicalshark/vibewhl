@@ -229,15 +229,6 @@ if TYPE_CHECKING:
         InterchangeIssue,
         InterchangeReport,
     )
-    from vibewhl.core.meter import (
-        VALID_DENOMINATORS,
-        AccentLevel,
-        MeterChange,
-        MeterChangeInput,
-        MeterMap,
-        PolymeterOverlay,
-        default_accent_grouping,
-    )
     from vibewhl.core.midi_fx import (
         MidiFXChain,
         MidiFXStage,
@@ -280,9 +271,6 @@ if TYPE_CHECKING:
         detect_key,
         detect_onsets,
         detect_tempo,
-        transcribe_drums,
-        transcribe_harmony,
-        transcribe_melody,
     )
     from vibewhl.core.params import ParameterSpec
     from vibewhl.core.pattern import Pattern
@@ -406,8 +394,16 @@ if TYPE_CHECKING:
         RoleSpec,
         chop_notes,
         flam_notes,
-        humanize_notes,
         preset_for_role,
+    )
+    from vibewhl.theory.meter import (
+        VALID_DENOMINATORS,
+        AccentLevel,
+        MeterChange,
+        MeterChangeInput,
+        MeterMap,
+        PolymeterOverlay,
+        default_accent_grouping,
     )
 
 _LAZY_IMPORTS: dict[str, str] = {
@@ -437,7 +433,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "record_asset_trace": "vibewhl.core._asset_resolver",
     "resolve_asset_path": "vibewhl.core._asset_resolver",
     "ANTI_DENORMAL_OFFSET": "vibewhl.core.dsp",
-    "AccentLevel": "vibewhl.core.meter",
+    "AccentLevel": "vibewhl.theory.meter",
     "AssetNotFoundError": "vibewhl.core.errors",
     "AudioAnalysisReport": "vibewhl.core.analysis",
     "AudioAnalyzer": "vibewhl.core.analysis",
@@ -478,9 +474,9 @@ _LAZY_IMPORTS: dict[str, str] = {
     "MacroKnob": "vibewhl.core.modulation",
     "MacroRoute": "vibewhl.core.modulation",
     "MacroRouteDisabledError": "vibewhl.core.modulation",
-    "MeterChange": "vibewhl.core.meter",
-    "MeterChangeInput": "vibewhl.core.meter",
-    "MeterMap": "vibewhl.core.meter",
+    "MeterChange": "vibewhl.theory.meter",
+    "MeterChangeInput": "vibewhl.theory.meter",
+    "MeterMap": "vibewhl.theory.meter",
     "MidiData": "vibewhl.core.midi_io",
     "MidiExportResult": "vibewhl.core.midi_io",
     "MidiFXChain": "vibewhl.core.midi_fx",
@@ -505,7 +501,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "PitchBendSpec": "vibewhl.core.presets",
     "PlaybackResult": "vibewhl.core.playback",
     "Playlist": "vibewhl.core.playlist",
-    "PolymeterOverlay": "vibewhl.core.meter",
+    "PolymeterOverlay": "vibewhl.theory.meter",
     "Preset": "vibewhl.core.presets",
     "ProcessorNode": "vibewhl.core.reverse_engineer",
     "ProgramChangeEvent": "vibewhl.core.midi_io",
@@ -541,7 +537,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "TempoResult": "vibewhl.core.musical_analysis",
     "Timeline": "vibewhl.core.timeline",
     "TrackFreezeState": "vibewhl.core.freeze",
-    "VALID_DENOMINATORS": "vibewhl.core.meter",
+    "VALID_DENOMINATORS": "vibewhl.theory.meter",
     "VALID_WARP_MODES": "vibewhl.core.warp",
     "ValidationIssue": "vibewhl.core.validation",
     "ValidationReport": "vibewhl.core.validation",
@@ -570,7 +566,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "chop_notes": "vibewhl.core.workflow",
     "compare_reports": "vibewhl.core.analysis",
     "compare_to_reference": "vibewhl.core.analysis",
-    "default_accent_grouping": "vibewhl.core.meter",
+    "default_accent_grouping": "vibewhl.theory.meter",
     "detect_key": "vibewhl.core.musical_analysis",
     "detect_onsets": "vibewhl.core.musical_analysis",
     "detect_playback_backends": "vibewhl.core.playback",
@@ -593,7 +589,6 @@ _LAZY_IMPORTS: dict[str, str] = {
     "format_musicxml": "vibewhl.core.score_io",
     "get_stem_backend": "vibewhl.core.stems",
     "has_wildcards": "vibewhl.core._wildcards",
-    "humanize_notes": "vibewhl.core.workflow",
     "import_abc": "vibewhl.core.score_io",
     "import_midi": "vibewhl.core.midi_io",
     "import_musicxml": "vibewhl.core.score_io",
@@ -633,9 +628,6 @@ _LAZY_IMPORTS: dict[str, str] = {
     "synthesize_multires_sms": "vibewhl.core.sms_synth",
     "synthesize_sms": "vibewhl.core.sms_synth",
     "time_stretch_buffer": "vibewhl.core.warp",
-    "transcribe_drums": "vibewhl.core.musical_analysis",
-    "transcribe_harmony": "vibewhl.core.musical_analysis",
-    "transcribe_melody": "vibewhl.core.musical_analysis",
     "validate_m4a_export": "vibewhl.core.buffer",
     "validate_m4a_export_options": "vibewhl.core.buffer",
 }
@@ -816,7 +808,6 @@ __all__ = [
     "get_active_asset_resolver",
     "get_stem_backend",
     "has_wildcards",
-    "humanize_notes",
     "import_abc",
     "import_midi",
     "import_musicxml",
@@ -863,13 +854,17 @@ __all__ = [
     "synthesize_multires_sms",
     "synthesize_sms",
     "time_stretch_buffer",
-    "transcribe_drums",
-    "transcribe_harmony",
-    "transcribe_melody",
     "validate_m4a_export",
     "validate_m4a_export_options",
 ]
 
+
+_DEPRECATED_ALIASES: dict[str, str] = {
+    "humanize_notes": "vibewhl.core.workflow",
+    "transcribe_drums": "vibewhl.core.musical_analysis",
+    "transcribe_harmony": "vibewhl.core.musical_analysis",
+    "transcribe_melody": "vibewhl.core.musical_analysis",
+}
 
 _DEPRECATED_EXPORTS: dict[str, str] = {
     "Bus": "vibewhl.assembly",
@@ -899,6 +894,10 @@ def __getattr__(name: str) -> Any:
         value = getattr(module, name)
         globals()[name] = value
         return value
+    alias_module = _DEPRECATED_ALIASES.get(name)
+    if alias_module is not None:
+        module = importlib.import_module(alias_module)
+        return getattr(module, name)
     target_facade = _DEPRECATED_EXPORTS.get(name)
     if target_facade is not None:
         warnings.warn(

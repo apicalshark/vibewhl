@@ -103,15 +103,6 @@ __all__ = [
 ]
 
 
-def _preset_path(preset: Preset) -> str | None:
-    if preset.instrument:
-        return preset.instrument
-    for key in ("path", "sfz_path", "sf2_path", "source"):
-        if preset.params.get(key):
-            return str(preset.params[key])
-    return None
-
-
 _InstrumentPresetBuilder = Callable[
     [Preset, bool, bool, str | Path | None], PlayableInstrument
 ]

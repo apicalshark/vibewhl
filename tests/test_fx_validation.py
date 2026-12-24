@@ -14,7 +14,7 @@ from vibewhl.fx.console import console_strip
 from vibewhl.fx.effects import auto_pan, note_value_to_seconds, trance_gate
 from vibewhl.fx.reverb import analog_saturate, convolve_reverb, ping_pong_delay
 from vibewhl.fx.routing import sidechain_duck
-from vibewhl.fx.saturation import _oversampled_saturate, multiband_saturator
+from vibewhl.fx.saturation import _oversampled_saturate_bands, multiband_saturator
 from vibewhl.fx.validation import NYQUIST_HZ
 
 NON_FINITE = [math.nan, math.inf, -math.inf]
@@ -223,8 +223,8 @@ def test_multiband_saturator_and_analog_saturate_drive_validation(
     _assert_validation_error(exc_info, "drive_db", bad_drive)
 
     with pytest.raises(ValueError) as exc_info:
-        _oversampled_saturate(
-            sine.data, style="tube", drive_db=bad_drive, oversample=2, auto_gain=True
+        _oversampled_saturate_bands(
+            [sine.data], style="tube", drive_db=bad_drive, oversample=2, auto_gain=True
         )
     _assert_validation_error(exc_info, "drive_db", bad_drive)
 
@@ -241,8 +241,8 @@ def test_multiband_saturator_oversample_validation(bad_os: object) -> None:
     _assert_validation_error(exc_info, "oversample", bad_os)
 
     with pytest.raises(ValueError) as exc_info:
-        _oversampled_saturate(
-            sine.data,
+        _oversampled_saturate_bands(
+            [sine.data],
             style="tube",
             drive_db=6.0,
             oversample=bad_os,

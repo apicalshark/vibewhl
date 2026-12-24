@@ -690,10 +690,9 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         elif duration_beats is not None:
             total_sec = tl.beats_to_seconds(float(duration_beats)) + float(tail_seconds)
         elif note_list:
-            max_end_s = max(
-                tl.note_start_seconds(n) + tl.note_duration_seconds(n)
-                for n in note_list
-            )
+            from vibewhl.instruments.protocol import max_sustain_end_seconds
+
+            max_end_s = max_sustain_end_seconds(note_list, cc_events, tl)
             total_sec = max_end_s + max(0.5, float(tail_seconds))
         else:
             key = default_bus if collect_stems else "mix"

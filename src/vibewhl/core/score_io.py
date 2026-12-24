@@ -18,11 +18,11 @@ from pathlib import Path
 from typing import Any
 
 from vibewhl.core.interchange import InterchangeReport
-from vibewhl.core.meter import VALID_DENOMINATORS, MeterChange, MeterMap
 from vibewhl.core.midi_io import KeySignatureEvent, MidiData
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.timeline import NoteEvent, Timeline
 from vibewhl.theory.harmony import Key
+from vibewhl.theory.meter import VALID_DENOMINATORS, MeterChange, MeterMap
 
 __all__ = [
     "ScoreData",
