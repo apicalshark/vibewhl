@@ -66,7 +66,9 @@ class _SessionExportMixin(_SessionMixinHost):
         )
         tl = self.timeline
         total_beats = tl._bars_to_beats(self.bars)
-        any_solo = any(t.solo for t in self.tracks.values())
+        any_solo = any(
+            self._is_effectively_soloed("track", name) for name in self.tracks
+        )
 
         sections = self.playlist.sections
 
@@ -75,8 +77,10 @@ class _SessionExportMixin(_SessionMixinHost):
         tracks_bends: dict[str, list[PitchBendEvent]] = {}
 
         for track in self.tracks.values():
+            eff_muted = self._is_effectively_muted("track", track.name)
+            eff_soloed = self._is_effectively_soloed("track", track.name)
             if not include_muted_tracks and (
-                track.mute or (any_solo and not track.solo)
+                eff_muted or (any_solo and not eff_soloed and not track.solo_safe)
             ):
                 continue
             if track.fx is not None and len(track.fx) > 0:
@@ -171,6 +175,12 @@ class _SessionExportMixin(_SessionMixinHost):
             if derived_keys:
                 resolved_keys = list(derived_keys)
 
+        pl_markers: list[tuple[float, str]] = [
+            (float(m.beat), str(m.name))
+            for m in getattr(getattr(self.playlist, "markers", None), "markers", ())
+            if float(m.beat) <= total_beats + 1e-6
+        ]
+
         out_path = _export_midi_file(
             tracks_notes,
             path,
@@ -184,6 +194,7 @@ class _SessionExportMixin(_SessionMixinHost):
             program_changes=program_changes,
             key_signatures=resolved_keys,
             meter_map=self.meter_map,
+            markers=pl_markers or None,
             report=active_report,
         )
         return MidiExportResult(out_path, report=active_report)
@@ -225,16 +236,18 @@ class _SessionExportMixin(_SessionMixinHost):
                 ).strip()
 
             default_cues: list[CueMarker] = []
+            tl = self.timeline
             sec_list = getattr(getattr(self.playlist, "sections", None), "sections", ())
-            if sec_list:
-                tl = self.timeline
-                for sec in sec_list:
-                    pos_samples = max(
-                        0, int(tl.beats_to_samples(float(sec.start_beat)))
-                    )
-                    default_cues.append(
-                        CueMarker(position_samples=pos_samples, label=str(sec.name))
-                    )
+            for sec in sec_list:
+                pos_samples = max(0, int(tl.beats_to_samples(float(sec.start_beat))))
+                default_cues.append(
+                    CueMarker(position_samples=pos_samples, label=str(sec.name))
+                )
+            for mk in getattr(getattr(self.playlist, "markers", None), "markers", ()):
+                pos_samples = max(0, int(tl.beats_to_samples(float(mk.beat))))
+                default_cues.append(
+                    CueMarker(position_samples=pos_samples, label=str(mk.name))
+                )
 
             base_meta = (
                 base_meta.merged_with_defaults(

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 if TYPE_CHECKING:
     from vibewhl.assembly._session_models import (
         Bus,
+        MixLinkGroup,
         ModulationRoute,
         SidechainRoute,
         Track,
@@ -39,6 +40,7 @@ class _SessionMixinHost:
     tracks: dict[str, Track]
     buses: dict[str, Bus]
     vca_groups: dict[str, VCAGroup]
+    link_groups: dict[str, MixLinkGroup]
     sidechains: list[SidechainRoute]
     master_fx: FXChain | None
     master_gain_db: float

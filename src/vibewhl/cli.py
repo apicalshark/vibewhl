@@ -1672,6 +1672,28 @@ def render(
             help="Write stem_diagnostics.json.",
         ),
     ] = None,
+    click_track: Annotated[
+        bool | None,
+        typer.Option(
+            "--click-track/--no-click-track",
+            help="Mix a beat-synced metronome click track into the rendered mix.",
+        ),
+    ] = None,
+    click_gain_db: Annotated[
+        float | None,
+        typer.Option(
+            "--click-gain-db",
+            help="Gain in dB for the metronome click track (default: -12.0).",
+        ),
+    ] = None,
+    count_in_bars: Annotated[
+        int | None,
+        typer.Option(
+            "--count-in-bars",
+            min=0,
+            help="Number of count-in click bars to prepend before bar 0.",
+        ),
+    ] = None,
     quiet: Annotated[
         bool,
         typer.Option("--quiet", "-q", help="Suppress stage progress output on stderr."),
@@ -1848,6 +1870,12 @@ def render(
             merged["write_report"] = report
         if stem_diagnostics is not None:
             merged["write_stem_diagnostics"] = stem_diagnostics
+        if click_track is not None:
+            merged["click_track"] = click_track
+        if click_gain_db is not None:
+            merged["click_gain_db"] = click_gain_db
+        if count_in_bars is not None:
+            merged["count_in_bars"] = count_in_bars
         if tail_mode is not None:
             merged["tail_mode"] = tail_mode
         if parsed_sections is not None:
@@ -1913,6 +1941,9 @@ def render(
             "post_master_fx",
             "master_look",
             "master_chain",
+            "click_track",
+            "click_gain_db",
+            "count_in_bars",
             "on_progress",
         ):
             if key in merged and merged[key] is not None:
@@ -4025,6 +4056,130 @@ def relink_cmd(
         )
     for item in result["still_missing"]:
         typer.echo(f"  [missing] {item['original_path']}")
+
+
+@app.command(name="separate-stems")
+def separate_stems_cmd(
+    ctx: typer.Context,
+    audio_path: Annotated[
+        Path,
+        typer.Argument(help="Path to input WAV/audio file to separate into stems."),
+    ],
+    out_dir: Annotated[
+        Path,
+        typer.Option("--out-dir", "-o", help="Directory to write separated stem WAVs."),
+    ] = Path("stems_out"),
+    mode: Annotated[
+        str,
+        typer.Option("--mode", "-m", help="Stem mode: 2stem, 4stem, or 6stem."),
+    ] = "4stem",
+    backend: Annotated[
+        str,
+        typer.Option("--backend", "-b", help="Backend: dsp, librosa, or neural."),
+    ] = "dsp",
+    json_out: Annotated[
+        bool,
+        typer.Option("--json", help="Print structured JSON output."),
+    ] = False,
+) -> None:
+    """Separate an audio file into 2, 4, or 6 stereo WAV stems."""
+    from vibewhl.core.buffer import AudioBuffer
+    from vibewhl.core.stems import separate_stems
+
+    use_json = _enable_json_if_requested(ctx, json_out)
+    buf = AudioBuffer.load_wav(audio_path)
+    res = separate_stems(buf, mode=cast(Any, mode), backend=backend)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written: dict[str, str] = {}
+    for stem_name, stem_buf in res.stems.items():
+        p = out_dir / f"{stem_name}.wav"
+        stem_buf.save_wav(p)
+        written[stem_name] = str(p)
+    payload = {
+        "input": str(audio_path),
+        "out_dir": str(out_dir),
+        "mode": res.mode,
+        "backend": res.backend,
+        "stems": written,
+    }
+    if use_json:
+        _emit_json(payload)
+        return
+    typer.echo(
+        f"Separated {len(written)} stems ({res.mode}, backend={res.backend}) into {out_dir}"
+    )
+
+
+@app.command(name="replace-drums")
+def replace_drums_cmd(
+    ctx: typer.Context,
+    audio_path: Annotated[
+        Path,
+        typer.Argument(help="Path to input drum WAV file."),
+    ],
+    out_path: Annotated[
+        Path,
+        typer.Option("--out", "-o", help="Output WAV file path."),
+    ] = Path("drums_replaced.wav"),
+    kit: Annotated[
+        str,
+        typer.Option("--kit", "-k", help="DrumSynth kit preset name."),
+    ] = "808",
+    bpm: Annotated[
+        float,
+        typer.Option("--bpm", help="Tempo in BPM."),
+    ] = 120.0,
+    dry_wet: Annotated[
+        float,
+        typer.Option("--dry-wet", help="Dry/wet blend (0.0=dry, 1.0=100% replaced)."),
+    ] = 1.0,
+    phase_align: Annotated[
+        bool,
+        typer.Option(
+            "--phase-align", help="Phase-align replacement hits against dry hits."
+        ),
+    ] = False,
+    json_out: Annotated[
+        bool,
+        typer.Option("--json", help="Print structured JSON output."),
+    ] = False,
+) -> None:
+    """Detect drum transients and replace/double them using a DrumSynth kit."""
+    from vibewhl.assembly.drum_replace import replace_drums
+    from vibewhl.core.buffer import AudioBuffer
+    from vibewhl.instruments.drum_synth import DrumSynth
+
+    use_json = _enable_json_if_requested(ctx, json_out)
+    buf = AudioBuffer.load_wav(audio_path)
+    inst = DrumSynth(name=kit)
+    res = replace_drums(
+        buf,
+        inst,
+        bpm=bpm,
+        dry_wet=dry_wet,
+        phase_align=phase_align,
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_audio = res.audio
+    if out_audio.peak_dbfs() > -0.1:
+        out_audio = out_audio.normalize(target_dbfs=-0.5)
+    out_audio.save_wav(out_path)
+    payload = {
+        "input": str(audio_path),
+        "output": str(out_path),
+        "kit": kit,
+        "bpm": bpm,
+        "dry_wet": dry_wet,
+        "phase_align": phase_align,
+        "hits_detected": len(res.analysis.hits),
+        "counts_by_class": dict(res.analysis.counts_by_class()),
+    }
+    if use_json:
+        _emit_json(payload)
+        return
+    typer.echo(
+        f"Replaced {len(res.analysis.hits)} drum hits using kit '{kit}' -> {out_path}"
+    )
 
 
 if __name__ == "__main__":

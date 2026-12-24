@@ -517,6 +517,9 @@ class _SessionPreviewMixin(_SessionMixinHost):
         master_look: str | MasterLook | FXChain | None = None,
         master_chain: FXChain | None = None,
         post_master_fx: FXChain | None = None,
+        click_track: bool = False,
+        click_gain_db: float = -6.0,
+        count_in_bars: int = 0,
         on_progress: Callable[[RenderProgressEvent], Any] | None = None,
     ) -> PreviewResult:
         """Render a fast windowed preview with optional pre-roll and track subsetting.
@@ -741,6 +744,19 @@ class _SessionPreviewMixin(_SessionMixinHost):
                 post_fx_curves=post_fx_curves,
                 timeline=tl_post,
                 master_bus_fn=custom_master_bus,
+            )
+
+        if click_track or int(count_in_bars) > 0:
+            from vibewhl.core.metronome import mix_click_track_into_audio
+
+            preview_audio, _ = mix_click_track_into_audio(
+                preview_audio,
+                tl_post if tl_post is not None else self.timeline,
+                max(0.0, float(req_end_beat) - float(req_start_beat)),
+                meter_map=self.meter_map,
+                click_track=bool(click_track),
+                click_gain_db=float(click_gain_db),
+                count_in_bars=int(count_in_bars),
             )
 
         final_out_path: Path | None = None

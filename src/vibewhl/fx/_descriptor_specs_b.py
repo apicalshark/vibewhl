@@ -236,6 +236,32 @@ _BUILTIN_STAGE_SPECS_B: tuple[dict[str, Any], ...] = (
         "sidechain_param": "trigger",
     },
     {
+        "name": "parametric_eq",
+        "defaults": {
+            "bands": (),
+            "phase_mode": "zero_latency",
+            "taps": 1025,
+            "output_gain_db": 0.0,
+            "mix": 1.0,
+            "sidechain": None,
+        },
+        "param_ranges": {
+            "taps": (33, 32769),
+            "output_gain_db": (-36.0, 36.0),
+            "mix": (0.0, 1.0),
+        },
+        "param_aliases": {
+            "gain_db": "output_gain_db",
+            "wet": "mix",
+            "trigger": "sidechain",
+        },
+        "category": "eq",
+        "tags": ("eq", "parametric", "dynamic", "linear_phase", "mid_side"),
+        "description": "Unified multi-band parametric EQ with 9 shapes, M/S/L/R routing, bidirectional dynamic bands, and selectable phase modes.",
+        "supports_sidechain_context": True,
+        "sidechain_param": "sidechain",
+    },
+    {
         "name": "transient_shaper",
         "defaults": {"attack": 0.35, "sustain": 0.0, "ceiling_db": None},
         "param_ranges": {
@@ -330,6 +356,8 @@ _BUILTIN_STAGE_SPECS_B: tuple[dict[str, Any], ...] = (
         "tags": ("compressor", "limiter", "optical", "program-dependent"),
         "description": "Program-dependent LA-2A-style optical leveler.",
         "has_internal_mix": True,
+        "supports_sidechain_context": True,
+        "sidechain_param": "sidechain",
     },
     {
         "name": "multiband_saturator",

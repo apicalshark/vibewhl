@@ -416,6 +416,7 @@ class AudioClip(Clip):
     fx_tail_sec: float = 0.0
     gain_envelope: AutomationLane | None = None
     pan_envelope: AutomationLane | None = None
+    pitch_map: Any | None = None
     source_path: str | None = field(default=None, init=False, repr=False)
 
     if TYPE_CHECKING:
@@ -455,6 +456,7 @@ class AudioClip(Clip):
             fx_tail_sec: float = 0.0,
             gain_envelope: AutomationLane | None = None,
             pan_envelope: AutomationLane | None = None,
+            pitch_map: Any | None = None,
         ) -> None: ...
 
     def __post_init__(self) -> None:
@@ -846,6 +848,8 @@ class AudioClip(Clip):
                     seg = seg.pad_or_trim(target_samples)
             else:
                 seg = seg.pad_or_trim(target_samples)
+        if self.pitch_map is not None and seg.num_samples > 0:
+            seg = self.pitch_map.render(seg)
         if abs(float(self.pitch_semitones)) > 1e-9 and seg.num_samples > 0:
             from pedalboard import PitchShift
 
@@ -878,6 +882,72 @@ class AudioClip(Clip):
             elif callable(self.fx):
                 seg = self.fx(seg)
         return _apply_declick_fades(seg, self)
+
+    def analyze_pitch_map(
+        self,
+        *,
+        fmin_hz: float = 65.0,
+        fmax_hz: float = 1200.0,
+        min_note_sec: float = 0.05,
+    ) -> Any:
+        """Analyze this clip's audio into a non-destructive :class:`AudioPitchMap`."""
+        from vibewhl.core.pitch_map import AudioPitchMap
+
+        assert isinstance(self.source, AudioBuffer)
+        return AudioPitchMap.analyze(
+            self.source,
+            fmin_hz=fmin_hz,
+            fmax_hz=fmax_hz,
+            min_note_sec=min_note_sec,
+        )
+
+    def quantize(
+        self,
+        *,
+        grid: float | str = 0.25,
+        bpm: float | None = None,
+        timeline: Timeline | None = None,
+        amount: float = 1.0,
+        groove: Any | None = None,
+        swing: float = 0.0,
+        sensitivity: float = 0.5,
+        min_gap_ms: float = 45.0,
+        threshold_db: float = -34.0,
+        warp_mode: str | None = None,
+    ) -> AudioClip:
+        """Return a new :class:`AudioClip` quantized via inspectable beat-anchored warp markers."""
+        from vibewhl.core.warp import quantize_audio_warp_markers
+
+        assert isinstance(self.source, AudioBuffer)
+        eff_bpm = (
+            float(bpm)
+            if bpm is not None
+            else (
+                float(timeline.bpm)
+                if timeline is not None
+                else float(self.source_bpm or 120.0)
+            )
+        )
+        markers = quantize_audio_warp_markers(
+            self.source,
+            grid=grid,
+            bpm=eff_bpm,
+            timeline=timeline,
+            amount=amount,
+            groove=groove,
+            swing=swing,
+            sensitivity=sensitivity,
+            min_gap_ms=min_gap_ms,
+            threshold_db=threshold_db,
+            start_beat=float(self.start_beat),
+        )
+        from dataclasses import replace as _dc_replace
+
+        return _dc_replace(
+            self,
+            beat_warp_markers=[(m.source_sec, m.dest_beat) for m in markers],
+            warp_mode=warp_mode if warp_mode is not None else self.warp_mode,
+        )
 
     def to_pattern(
         self,
@@ -1675,15 +1745,6 @@ def expand_pattern_clip(
         for e in resolved.pitch_bends
         if lo <= e.beat < hi or (clip.length_beats is None and lo <= e.beat <= hi)
     ]
-    if clip.groove is not None and out:
-        out = apply_groove(
-            out,
-            clip.groove,
-            meter_map=meter_map,
-            quantize=clip.groove_quantize,
-            global_amount=clip.groove_amount,
-            seed=clip.seed,
-        )
     out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
     if clip.midi_fx is not None:
         effective_seed = (
@@ -1698,6 +1759,16 @@ def expand_pattern_clip(
             seed=effective_seed,
             key_resolver=key_map.key_at if key_map is not None else None,
         )
+    if clip.groove is not None and out:
+        out = apply_groove(
+            out,
+            clip.groove,
+            meter_map=meter_map,
+            quantize=clip.groove_quantize,
+            global_amount=clip.groove_amount,
+            seed=clip.seed,
+        )
+        out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
     return out, cc, bends
 
 
@@ -2238,11 +2309,89 @@ def _trim_audio_clip_insets(
 
 
 @dataclass
+class Marker:
+    """Standalone point marker on a Playlist arrangement timeline."""
+
+    beat: float
+    name: str
+    color: str = ""
+    comment: str = ""
+
+    def __post_init__(self) -> None:
+        self.beat = float(self.beat)
+        if self.beat < 0.0:
+            from vibewhl.core.errors import ParameterValidationError
+
+            raise ParameterValidationError(f"Marker.beat must be >= 0, got {self.beat}")
+        self.name = str(self.name).strip() or "Marker"
+        self.color = str(self.color)
+        self.comment = str(self.comment)
+
+
+@dataclass
+class MarkerLane:
+    """Sorted timeline lane of standalone point :class:`Marker` items."""
+
+    markers: list[Marker] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.markers.sort(key=lambda m: float(m.beat))
+
+    def add(
+        self,
+        beat: float | Marker,
+        name: str = "Marker",
+        *,
+        color: str = "",
+        comment: str = "",
+    ) -> Marker:
+        """Append a point marker and keep the lane sorted by beat."""
+        m = (
+            beat
+            if isinstance(beat, Marker)
+            else Marker(beat=beat, name=name, color=color, comment=comment)
+        )
+        self.markers.append(m)
+        self.markers.sort(key=lambda item: float(item.beat))
+        return m
+
+    def insert_time(self, at_beat: float, delta_beats: float) -> MarkerLane:
+        at_b = float(at_beat)
+        delta_b = float(delta_beats)
+        if delta_b <= 0.0:
+            return self
+        for m in self.markers:
+            if float(m.beat) >= at_b - 1e-9:
+                m.beat = float(m.beat) + delta_b
+        self.markers.sort(key=lambda item: float(item.beat))
+        return self
+
+    def delete_range(self, start_beat: float, end_beat: float) -> MarkerLane:
+        s_b = float(start_beat)
+        e_b = float(end_beat)
+        delta_b = e_b - s_b
+        if delta_b <= 0.0:
+            return self
+        kept: list[Marker] = []
+        for m in self.markers:
+            b = float(m.beat)
+            if s_b <= b < e_b:
+                continue
+            if b >= e_b - 1e-9:
+                m.beat = max(0.0, b - delta_b)
+            kept.append(m)
+        self.markers = kept
+        self.markers.sort(key=lambda item: float(item.beat))
+        return self
+
+
+@dataclass
 class Playlist:
-    """Arrangement container: clips per Track, a Sections lane, and a Chord Lane."""
+    """Arrangement container: clips per Track, a Sections lane, a Marker lane, and a Chord Lane."""
 
     clips_by_track: dict[str, list[Clip]] = field(default_factory=dict)
     sections: SectionsLane = field(default_factory=SectionsLane)
+    markers: MarkerLane = field(default_factory=MarkerLane)
     chord_lane: ChordLane = field(default_factory=ChordLane)
     key_map: KeyMap = field(default_factory=KeyMap)
     take_lanes: dict[str, Any] = field(default_factory=dict)
@@ -2253,6 +2402,7 @@ class Playlist:
             self,
             clips_by_track: dict[str, list[Clip]] = ...,
             sections: SectionsLane | list[Section] = ...,
+            markers: MarkerLane | list[Marker] = ...,
             chord_lane: ChordLane | list[ChordBlock] = ...,
             key_map: KeyMap | list[KeyMarker] = ...,
             take_lanes: dict[str, Any] = ...,
@@ -2261,6 +2411,8 @@ class Playlist:
     def __post_init__(self) -> None:
         if isinstance(self.sections, list):
             self.sections = SectionsLane(sections=list(self.sections))
+        if isinstance(self.markers, list):
+            self.markers = MarkerLane(markers=list(self.markers))
         if isinstance(self.chord_lane, list):
             self.chord_lane = ChordLane(blocks=list(self.chord_lane))
         if isinstance(self.key_map, list):
@@ -2278,10 +2430,121 @@ class Playlist:
         memo[id(self)] = cloned
         cloned.clips_by_track = copy.deepcopy(self.clips_by_track, memo)
         cloned.sections = copy.deepcopy(self.sections, memo)
+        cloned.markers = copy.deepcopy(self.markers, memo)
         cloned.chord_lane = copy.deepcopy(self.chord_lane, memo)
         cloned.key_map = copy.deepcopy(self.key_map, memo)
         cloned.take_lanes = copy.deepcopy(self.take_lanes, memo)
         return cloned
+
+    def insert_time(
+        self,
+        at_beat: float,
+        delta_beats: float,
+        *,
+        tracks: set[str] | None = None,
+    ) -> Playlist:
+        """Shift clips (and global lanes when ``tracks is None``) forward by ``delta_beats`` at ``at_beat``."""
+        at_b = float(at_beat)
+        delta_b = float(delta_beats)
+        if delta_b <= 0.0:
+            return self
+        for t_name, clips in self.clips_by_track.items():
+            if tracks is not None and t_name not in tracks:
+                continue
+            for clip in clips:
+                if float(clip.start_beat) >= at_b - 1e-9:
+                    clip.start_beat = float(clip.start_beat) + delta_b
+            clips.sort(key=lambda c: float(c.start_beat))
+        if tracks is None:
+            for sec in self.sections.sections:
+                if float(sec.start_beat) >= at_b - 1e-9:
+                    sec.start_beat = float(sec.start_beat) + delta_b
+            self.markers.insert_time(at_b, delta_b)
+            for blk in self.chord_lane.blocks:
+                if float(blk.start_beat) >= at_b - 1e-9:
+                    blk.start_beat = float(blk.start_beat) + delta_b
+            from dataclasses import replace as _dc_replace
+
+            self.key_map.markers = [
+                _dc_replace(km, start_beat=float(km.start_beat) + delta_b)
+                if float(km.start_beat) >= at_b - 1e-9
+                else km
+                for km in self.key_map.markers
+            ]
+        return self
+
+    def delete_range(
+        self,
+        start_beat: float,
+        end_beat: float,
+        *,
+        tracks: set[str] | None = None,
+    ) -> Playlist:
+        """Delete ``[start_beat, end_beat)`` from clips (and global lanes when ``tracks is None``) and close the gap."""
+        s_b = float(start_beat)
+        e_b = float(end_beat)
+        delta_b = e_b - s_b
+        if delta_b <= 0.0:
+            return self
+        for t_name, clips in list(self.clips_by_track.items()):
+            if tracks is not None and t_name not in tracks:
+                continue
+            kept: list[Clip] = []
+            for clip in clips:
+                c_start = float(clip.start_beat)
+                c_end = float(getattr(clip, "end_beat", c_start))
+                if c_start >= s_b - 1e-9 and c_end <= e_b + 1e-9:
+                    continue
+                if c_start >= e_b - 1e-9:
+                    clip.start_beat = max(0.0, c_start - delta_b)
+                elif (
+                    c_start < s_b
+                    and c_end > s_b
+                    and isinstance(clip, (PatternClip, AudioClip))
+                    and clip.length_beats is not None
+                ):
+                    cut = min(c_end, e_b) - s_b
+                    clip.length_beats = max(1e-4, float(clip.length_beats) - cut)
+                kept.append(clip)
+            kept.sort(key=lambda c: float(c.start_beat))
+            self.clips_by_track[t_name] = kept
+        if tracks is None:
+            kept_secs: list[Section] = []
+            for sec in self.sections.sections:
+                ss = float(sec.start_beat)
+                se = ss + float(sec.length_beats)
+                if ss >= s_b - 1e-9 and se <= e_b + 1e-9:
+                    continue
+                if ss >= e_b - 1e-9:
+                    sec.start_beat = max(0.0, ss - delta_b)
+                elif ss < s_b and se > s_b:
+                    cut = min(se, e_b) - s_b
+                    sec.length_beats = max(1e-4, float(sec.length_beats) - cut)
+                kept_secs.append(sec)
+            self.sections.sections = kept_secs
+            self.markers.delete_range(s_b, e_b)
+            kept_chords: list[ChordBlock] = []
+            for blk in self.chord_lane.blocks:
+                bs = float(blk.start_beat)
+                be = bs + float(blk.duration_beats)
+                if bs >= s_b - 1e-9 and be <= e_b + 1e-9:
+                    continue
+                if bs >= e_b - 1e-9:
+                    blk.start_beat = max(0.0, bs - delta_b)
+                kept_chords.append(blk)
+            self.chord_lane.blocks = kept_chords
+            from dataclasses import replace as _dc_replace
+
+            kept_keys: list[KeyMarker] = []
+            for km in self.key_map.markers:
+                ks = float(km.start_beat)
+                if s_b <= ks < e_b:
+                    continue
+                if ks >= e_b - 1e-9:
+                    km = _dc_replace(km, start_beat=max(0.0, ks - delta_b))
+                kept_keys.append(km)
+            self.key_map.markers = kept_keys
+        return self
 
     @property
     def chordlane(self) -> ChordLane:  # deprecated alias spelling

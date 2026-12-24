@@ -816,6 +816,7 @@ def vocoder(
     formant_shift_bands: float = 0.0,
     carrier_freq_hz: float = 110.0,
     mix: float = 1.0,
+    sidechain: AudioBuffer | None = None,
 ) -> AudioBuffer:
     """16-to-32-band Linkwitz-Riley (LR4) channel vocoder with per-band attack/release followers.
 
@@ -849,27 +850,30 @@ def vocoder(
     n = buf.num_samples
     mod = buf.data.astype(np.float32, copy=False)
 
+    eff_carrier: AudioBuffer | Literal["saw", "noise", "saw_noise"] = (
+        sidechain if sidechain is not None else carrier
+    )
     # Resolve carrier
-    if isinstance(carrier, AudioBuffer):
-        if carrier.num_samples == 0:
+    if isinstance(eff_carrier, AudioBuffer):
+        if eff_carrier.num_samples == 0:
             car = np.zeros((2, n), dtype=np.float32)
-        elif carrier.num_samples < n:
+        elif eff_carrier.num_samples < n:
             car = np.pad(
-                carrier.data.astype(np.float32, copy=False),
-                ((0, 0), (0, n - carrier.num_samples)),
+                eff_carrier.data.astype(np.float32, copy=False),
+                ((0, 0), (0, n - eff_carrier.num_samples)),
             )
         else:
-            car = carrier.data[:, :n].astype(np.float32, copy=False)
-    elif isinstance(carrier, str):
-        car_mode = carrier.strip().lower()
+            car = eff_carrier.data[:, :n].astype(np.float32, copy=False)
+    elif isinstance(eff_carrier, str):
+        car_mode = eff_carrier.strip().lower()
         if car_mode not in ("saw", "noise", "saw_noise"):
             raise ValueError(
-                f"Unknown vocoder carrier '{carrier}'. Valid: AudioBuffer, 'saw', 'noise', 'saw_noise'"
+                f"Unknown vocoder carrier '{eff_carrier}'. Valid: AudioBuffer, 'saw', 'noise', 'saw_noise'"
             )
         car = _synthesize_vocoder_carrier(car_mode, n, carrier_freq_hz)  # type: ignore[arg-type]
     else:
         raise TypeError(
-            f"vocoder carrier must be an AudioBuffer or str, got {type(carrier).__name__}"
+            f"vocoder carrier must be an AudioBuffer or str, got {type(eff_carrier).__name__}"
         )
 
     mod_rms = float(np.sqrt(np.mean(mod * mod, dtype=np.float64)))

@@ -306,6 +306,7 @@ class MidiData:
     program_changes: dict[str, list[ProgramChangeEvent]] = field(default_factory=dict)
     key_signatures: list[KeySignatureEvent] = field(default_factory=list)
     meter_map: MeterMap | None = None
+    markers: list[tuple[float, str]] = field(default_factory=list)
     report: InterchangeReport = field(
         default_factory=lambda: InterchangeReport(format="midi", direction="import")
     )
@@ -482,9 +483,11 @@ def import_midi(
     raw_tempos: list[tuple[int, int, float, float]] = []
     raw_meters: list[tuple[int, int, float, int, int]] = []
     raw_keys: list[tuple[int, int, float, str]] = []
+    raw_markers: list[tuple[int, int, float, str]] = []
     tempo_seq = 0
     meter_seq = 0
     key_seq = 0
+    marker_seq = 0
 
     tracks: dict[str, list[NoteEvent]] = {}
     cc_events: dict[str, list[CCEvent]] = {}
@@ -525,6 +528,9 @@ def import_midi(
                 elif msg.type == "key_signature":
                     raw_keys.append((abs_ticks, key_seq, beat, str(msg.key)))
                     key_seq += 1
+                elif msg.type == "marker":
+                    raw_markers.append((abs_ticks, marker_seq, beat, str(msg.text)))
+                    marker_seq += 1
                 elif msg.type == "track_name":
                     if msg.name.strip():
                         track_name = msg.name.strip()
@@ -682,6 +688,11 @@ def import_midi(
     if key_signatures:
         report.add_converted(f"key_signatures:{len(key_signatures)}")
 
+    raw_markers.sort(key=lambda item: (item[0], item[1]))
+    markers = [(b, lbl) for _, _, b, lbl in raw_markers]
+    if markers:
+        report.add_converted(f"markers:{len(markers)}")
+
     return MidiData(
         bpm=bpm,
         beats_per_bar=beats_per_bar,
@@ -692,6 +703,7 @@ def import_midi(
         program_changes=program_changes,
         key_signatures=key_signatures,
         meter_map=meter_map,
+        markers=markers,
         report=report,
     )
 
@@ -907,6 +919,7 @@ def export_midi(
     | None = None,
     key_signatures: Sequence[KeySignatureEvent | tuple[float, str]] | None = None,
     meter_map: MeterMap | None = None,
+    markers: Sequence[tuple[float, str]] | None = None,
     report: InterchangeReport | None = None,
 ) -> Path:
     """Export notes, Patterns, a Playlist, or a Session to a Type-1 MIDI file."""
@@ -1086,6 +1099,20 @@ def export_midi(
         meta_seq += 1
     if tick_tempos:
         active_report.add_converted(f"tempo_map:{len(tick_tempos)}_events")
+
+    if markers:
+        for m_beat, m_label in markers:
+            tick = max(0, round(float(m_beat) * tpb))
+            meta_events.append(
+                (
+                    tick,
+                    3,
+                    meta_seq,
+                    mido.MetaMessage("marker", text=str(m_label), time=0),
+                )
+            )
+            meta_seq += 1
+        active_report.add_converted(f"markers:{len(markers)}")
 
     meta_events.sort(key=lambda item: (item[0], item[1], item[2]))
     prev_meta_tick = 0

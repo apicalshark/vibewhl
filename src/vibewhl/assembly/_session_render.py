@@ -15,7 +15,10 @@ from vibewhl.assembly._session_models import (
     RenderBundle,
     RenderProgressEvent,
 )
-from vibewhl.assembly._session_render_export import _stage_and_publish_render_outputs
+from vibewhl.assembly._session_render_export import (
+    _embed_auto_wav_metadata_and_cues,
+    _stage_and_publish_render_outputs,
+)
 from vibewhl.core.analysis import CurveMode
 from vibewhl.core.buffer import (
     SAMPLE_RATE,
@@ -139,6 +142,11 @@ class _SessionRenderMixin(_SessionMixinHost):
         delivery_preset: str | DeliveryPreset | None = None,
         master_look: str | MasterLook | FXChain | None = None,
         master_chain: FXChain | None = None,
+        limiter_backend: Literal["brickwall", "maximizer"] = "brickwall",
+        maximizer_character: Literal["transparent", "punchy", "modern"] = "transparent",
+        click_track: bool = False,
+        click_gain_db: float = -6.0,
+        count_in_bars: int = 0,
         bypass_mastering: bool = False,
         post_master_fx: FXChain | None = None,
         save_bus_stems: bool | Sequence[str] = False,
@@ -181,6 +189,11 @@ class _SessionRenderMixin(_SessionMixinHost):
         delivery_preset: str | DeliveryPreset | None = None,
         master_look: str | MasterLook | FXChain | None = None,
         master_chain: FXChain | None = None,
+        limiter_backend: Literal["brickwall", "maximizer"] = "brickwall",
+        maximizer_character: Literal["transparent", "punchy", "modern"] = "transparent",
+        click_track: bool = False,
+        click_gain_db: float = -6.0,
+        count_in_bars: int = 0,
         bypass_mastering: bool = False,
         post_master_fx: FXChain | None = None,
         save_bus_stems: bool | Sequence[str] = False,
@@ -222,6 +235,11 @@ class _SessionRenderMixin(_SessionMixinHost):
         delivery_preset: str | DeliveryPreset | None = None,
         master_look: str | MasterLook | FXChain | None = None,
         master_chain: FXChain | None = None,
+        limiter_backend: Literal["brickwall", "maximizer"] = "brickwall",
+        maximizer_character: Literal["transparent", "punchy", "modern"] = "transparent",
+        click_track: bool = False,
+        click_gain_db: float = -6.0,
+        count_in_bars: int = 0,
         bypass_mastering: bool = False,
         post_master_fx: FXChain | None = None,
         save_bus_stems: bool | Sequence[str] = False,
@@ -519,6 +537,8 @@ class _SessionRenderMixin(_SessionMixinHost):
             master_gain_db=self.master_gain_db,
             post_master_fx=effective_post,
             bypass_mastering=plan.bypass_mastering,
+            limiter_backend=limiter_backend,
+            maximizer_character=maximizer_character,
         )
         custom_master_bus = (
             master_bus if master_bus is not _DEFAULT_MASTER_BUS else None
@@ -551,6 +571,19 @@ class _SessionRenderMixin(_SessionMixinHost):
                 rendered_buses = {
                     k: v.pad_or_trim(trimmed_len) for k, v in rendered_buses.items()
                 }
+
+        if click_track or int(count_in_bars) > 0:
+            from vibewhl.core.metronome import mix_click_track_into_audio
+
+            mix_mastered, _ = mix_click_track_into_audio(
+                mix_mastered,
+                tl,
+                float(self.bars) * float(self.beats_per_bar),
+                meter_map=self.meter_map,
+                click_track=bool(click_track),
+                click_gain_db=float(click_gain_db),
+                count_in_bars=int(count_in_bars),
+            )
 
         _emit("export", 3, total_stages, "Exporting audio and reports")
 
@@ -599,35 +632,8 @@ class _SessionRenderMixin(_SessionMixinHost):
         final_stem_diag_path = published.stem_diagnostics_path
 
         # Auto-embed key tag and section cue markers onto default mix.wav (#46)
-        if (
-            not use_multi_export
-            and include_metadata
-            and mix_path.suffix.lower() == ".wav"
-            and mix_path.exists()
-        ):
-            auto_key: str | None = None
-            km = getattr(self.playlist, "key_map", None)
-            if km is not None and getattr(km, "markers", None):
-                first_km = km.markers[0]
-                auto_key = f"{first_km.tonic} {first_km.mode}".strip()
-            auto_cues = []
-            sec_lane = getattr(self.playlist, "sections", None)
-            if sec_lane is not None and getattr(sec_lane, "sections", None):
-                from vibewhl.core._wav_chunks import CueMarker
-
-                for sec_obj in sec_lane.sections:
-                    s_pos = max(0, int(tl.beats_to_samples(float(sec_obj.start_beat))))
-                    auto_cues.append(
-                        CueMarker(position_samples=s_pos, label=sec_obj.name)
-                    )
-            if auto_key:
-                from vibewhl.core._tagging import write_container_tags
-
-                write_container_tags(mix_path, "wav", {"key": auto_key})
-            if auto_cues:
-                from vibewhl.core._wav_chunks import append_wav_riff_chunks
-
-                append_wav_riff_chunks(mix_path, cue_markers=auto_cues)
+        if not use_multi_export and include_metadata:
+            _embed_auto_wav_metadata_and_cues(mix_path, self.playlist, tl)
 
         variant_bundles: dict[str, RenderBundle] = {}
         if plan.variants:

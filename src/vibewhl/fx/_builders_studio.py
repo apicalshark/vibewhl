@@ -233,6 +233,7 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
             int,
             Param(min=1, max=8, unit="x", description="Nonlinear oversampling factor"),
         ] = 4,
+        sidechain: AudioBuffer | None = None,
     ) -> FXChain:
         """Program-dependent LA-2A-style optical leveler."""
         from vibewhl.fx.dynamics import optical_leveler, validate_optical_leveler_params
@@ -251,6 +252,7 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
                 mix=mix,
                 harmonics=harmonics,
                 oversample=oversample,
+                sidechain=sidechain,
             ),
             name="optical_leveler",
         )
@@ -635,8 +637,11 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
         tolerance_lufs: float = 0.15,
         max_iters: int = 16,
         look: str | Any | None = None,
+        limiter_backend: Literal["brickwall", "maximizer"] = "brickwall",
+        maximizer_character: Literal["transparent", "punchy", "modern"] = "transparent",
+        delivery_preset: str | Any | None = None,
     ) -> FXChain:
-        """Iterative LUFS + 4x oversampled true-peak mastering bus."""
+        """Iterative LUFS + 8x oversampled true-peak mastering bus."""
         from vibewhl.fx._master_dsp import get_master_bus
 
         _master_bus = get_master_bus()
@@ -649,6 +654,9 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
                 tolerance_lufs=float(tolerance_lufs),
                 max_iters=int(max_iters),
                 look=look,
+                limiter_backend=limiter_backend,
+                maximizer_character=maximizer_character,
+                delivery_preset=delivery_preset,
             ),
             name="master_bus",
         )

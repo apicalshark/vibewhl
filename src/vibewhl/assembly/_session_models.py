@@ -217,6 +217,7 @@ class Track:
     pan_automation: AutomationLane | None = None
     mute: bool = False
     solo: bool = False
+    solo_safe: bool = False
     width_automation: AutomationLane | None = None
     mute_automation: AutomationLane | None = None
     modulations: list[ModulationRoute] = field(default_factory=list)
@@ -406,6 +407,36 @@ class VCAGroup:
 
 
 @dataclass
+class MixLinkGroup:
+    """Mixer link group synchronizing pan, width, phase, mute, solo, and sends across tracks/buses."""
+
+    name: str
+    members: list[str] = field(default_factory=list)
+    link_pan: bool = True
+    link_width: bool = True
+    link_phase: bool = True
+    link_mute: bool = True
+    link_solo: bool = True
+    link_sends: bool = True
+    enabled: bool = True
+
+    def __post_init__(self) -> None:
+        self.name = str(self.name).strip()
+        if not self.name:
+            raise ParameterValidationError("MixLinkGroup name cannot be empty")
+        self.members = list(
+            dict.fromkeys(str(m).strip() for m in self.members if str(m).strip())
+        )
+        self.link_pan = bool(self.link_pan)
+        self.link_width = bool(self.link_width)
+        self.link_phase = bool(self.link_phase)
+        self.link_mute = bool(self.link_mute)
+        self.link_solo = bool(self.link_solo)
+        self.link_sends = bool(self.link_sends)
+        self.enabled = bool(self.enabled)
+
+
+@dataclass
 class Bus:
     """A shared audio path that sums Tracks (submix) or Aux sends for collective processing."""
 
@@ -431,6 +462,7 @@ class Bus:
     phase_invert: bool = False
     delay_ms: float = 0.0
     solo: bool = False
+    solo_safe: bool = False
     gain_db: InitVar[float | None] = None
 
     def __post_init__(self, gain_db: float | None) -> None:

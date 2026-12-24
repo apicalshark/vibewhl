@@ -192,7 +192,10 @@ def param_meta(
             choices = list(param_spec.choices)
         required = param.default is inspect.Parameter.empty
         default: Any = None if required else param.default
-        if type(default).__name__ == "_UnsetType" or type(default) is object:
+        if (
+            type(default).__name__ in ("_UnsetType", "_HAS_DEFAULT_FACTORY_CLASS")
+            or type(default) is object
+        ):
             default = None
         elif isinstance(default, Enum):
             default = default.value

@@ -173,6 +173,26 @@ _ENGINE_CAPABILITY_DETAILS: dict[str, dict[str, Any]] = {
         "supports_round_robin": False,
         "supports_layering": False,
     },
+    "ElectricPianoEngine": {
+        "polyphonic": True,
+        "jit_compiled": True,
+        "external_assets": False,
+        "per_note_expression": True,
+        "supports_microtuning": True,
+        "supports_velocity_layers": False,
+        "supports_round_robin": False,
+        "supports_layering": False,
+    },
+    "DrumSynth": {
+        "polyphonic": True,
+        "jit_compiled": False,
+        "external_assets": False,
+        "per_note_expression": True,
+        "supports_microtuning": True,
+        "supports_velocity_layers": False,
+        "supports_round_robin": False,
+        "supports_layering": False,
+    },
     "SoundFont": {
         "polyphonic": True,
         "jit_compiled": False,
@@ -479,7 +499,12 @@ class InstrumentRegistry:
             render_kicker,
             render_sfxr,
         )
+        from vibewhl.instruments.drum_synth import DRUM_SYNTH_MODELS, DrumSynth
         from vibewhl.instruments.drumsynth import render_drumsynth
+        from vibewhl.instruments.electric_piano import (
+            ELECTRIC_PIANO_PRESETS,
+            ElectricPianoEngine,
+        )
         from vibewhl.instruments.faust_sfx import SFX, SFX_PRESETS
         from vibewhl.instruments.faust_synths import SYNTH_PRESETS, Synth
         from vibewhl.instruments.faust_world import WORLD_SYNTH_PRESETS
@@ -517,6 +542,8 @@ class InstrumentRegistry:
         organ_specs = DrawbarOrgan.default_parameter_specs()
         phys_specs = PhysicalSynth.default_parameter_specs()
         spec_specs = SpectralSynth.default_parameter_specs()
+        ep_specs = ElectricPianoEngine.default_parameter_specs()
+        ds_specs = DrumSynth.default_parameter_specs()
         sf2_specs = SoundFont.default_parameter_specs()
         sfz_specs = SFZInstrument.default_parameter_specs()
         drum_specs = DrumKit.default_parameter_specs()
@@ -775,6 +802,71 @@ class InstrumentRegistry:
                 "parameter_specs": _serialize_specs(spec_specs),
                 "render_kind": "notes",
                 "description": "Polyphonic additive / SMS spectral resynthesis instrument with harmonic/noise mix, tilt, odd/even balance, inharmonicity, formant shift, and time freeze.",
+            },
+            "ElectricPianoEngine": {
+                "name": "ElectricPianoEngine",
+                "kind": "instrument",
+                "engine": "faust",
+                "category": "keys",
+                "tags": [
+                    "keys",
+                    "electric_piano",
+                    "rhodes",
+                    "wurlitzer",
+                    "clavinet",
+                    "piano",
+                    "faust",
+                ],
+                "presets": sorted(ELECTRIC_PIANO_PRESETS),
+                "capabilities": _derive_capabilities(ElectricPianoEngine.render),
+                "parameters": param_meta(
+                    ElectricPianoEngine.__init__,
+                    specs=ep_specs,
+                    extra_choices={
+                        "model": ("tine", "reed", "clavinet", "acoustic_piano"),
+                    },
+                ),
+                "render_parameters": param_meta(
+                    ElectricPianoEngine.render,
+                    specs=ep_specs,
+                    extra_ranges={
+                        "duration_beats": (0.0, None),
+                        "duration_seconds": (0.0, None),
+                        "tail_seconds": (0.0, None),
+                    },
+                ),
+                "parameter_specs": _serialize_specs(ep_specs),
+                "render_kind": "notes",
+                "description": "Dedicated Faust JIT electric and acoustic piano engine (tine/reed/clavinet/acoustic_piano) with tine_bell, bark, key_click, damper_noise, and stereo tremolo.",
+            },
+            "DrumSynth": {
+                "name": "DrumSynth",
+                "kind": "instrument",
+                "engine": "python",
+                "category": "drums",
+                "tags": [
+                    "drums",
+                    "drum_synth",
+                    "percussion",
+                    "synthesized",
+                    "choke",
+                    "ds",
+                ],
+                "presets": list(DRUM_SYNTH_MODELS),
+                "capabilities": _derive_capabilities(DrumSynth.render),
+                "parameters": param_meta(DrumSynth.__init__, specs=ds_specs),
+                "render_parameters": param_meta(
+                    DrumSynth.render,
+                    specs=ds_specs,
+                    extra_ranges={
+                        "duration_beats": (0.0, None),
+                        "duration_seconds": (0.0, None),
+                        "tail_seconds": (0.0, None),
+                    },
+                ),
+                "parameter_specs": _serialize_specs(ds_specs),
+                "render_kind": "notes",
+                "description": "Modular pure-Python drum synthesizer with 7 voice models, .ds patch loader, choke groups, per-pad FX, automation, and multi-out render_stems().",
             },
             "SoundFont": {
                 "name": "SoundFont",

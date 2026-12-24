@@ -1753,7 +1753,12 @@ def _lr4_split_bands(x: np.ndarray, crossover_hz: Sequence[float]) -> list[np.nd
     return bands_rev
 
 
-def _compress_mbc_band(band: np.ndarray, cfg: MultibandBand) -> np.ndarray:
+def _compress_mbc_band(
+    band: np.ndarray,
+    cfg: MultibandBand,
+    *,
+    detector_band: np.ndarray | None = None,
+) -> np.ndarray:
     """Apply stereo-linked downward compression and makeup gain to a single band."""
     if cfg.bypass:
         return band
@@ -1767,6 +1772,7 @@ def _compress_mbc_band(band: np.ndarray, cfg: MultibandBand) -> np.ndarray:
         makeup_lin = float(10.0 ** (cfg.makeup_db / 20.0))
         return band * makeup_lin
 
+    det = detector_band if detector_band is not None else band
     # Stereo-linked 1 ms block envelope follower with asymmetric attack/release ballistics.
     hop = 48  # 1.0 ms @ 48 kHz
     n_blocks = (n + hop - 1) // hop
@@ -1774,10 +1780,10 @@ def _compress_mbc_band(band: np.ndarray, cfg: MultibandBand) -> np.ndarray:
     rem = n - full_blocks * hop
     blk_level = np.empty(n_blocks, dtype=np.float64)
     if full_blocks > 0:
-        head = np.abs(band[:, : full_blocks * hop]).reshape(2, full_blocks, hop)
+        head = np.abs(det[:, : full_blocks * hop]).reshape(2, full_blocks, hop)
         blk_level[:full_blocks] = head.mean(axis=0).max(axis=1)
     if rem > 0:
-        tail = np.abs(band[:, full_blocks * hop :])
+        tail = np.abs(det[:, full_blocks * hop :])
         blk_level[full_blocks] = float(np.max(tail.mean(axis=0)))
 
     dt = hop / float(SAMPLE_RATE)
@@ -1818,6 +1824,7 @@ def multiband_compressor(
     makeup_db: float | Sequence[float] = 0.0,
     bypass: bool | Sequence[bool] = False,
     mix: float = 1.0,
+    sidechain: AudioBuffer | None = None,
 ) -> AudioBuffer:
     """Parametric 2-to-4-band Linkwitz-Riley (LR4) multiband compressor.
 
@@ -1848,9 +1855,18 @@ def multiband_compressor(
 
     x = buf.data.astype(np.float64)
     split = _lr4_split_bands(x, freqs)
+    sc_split = (
+        _lr4_split_bands(
+            sidechain.pad_or_trim(buf.num_samples).data.astype(np.float64), freqs
+        )
+        if sidechain is not None
+        else None
+    )
     wet = np.zeros_like(x)
-    for band, cfg in zip(split, band_cfgs, strict=True):
-        wet += _compress_mbc_band(band, cfg)
+    for idx, (band, cfg) in enumerate(zip(split, band_cfgs, strict=True)):
+        wet += _compress_mbc_band(
+            band, cfg, detector_band=sc_split[idx] if sc_split is not None else None
+        )
 
     if m >= 1.0:
         return AudioBuffer(wet.astype(np.float32))

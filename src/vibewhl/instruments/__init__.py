@@ -90,6 +90,11 @@ if TYPE_CHECKING:
         ds_patch,
     )
     from vibewhl.instruments.drumsynth import render_drumsynth
+    from vibewhl.instruments.electric_piano import (
+        ELECTRIC_PIANO_PRESETS,
+        VALID_ELECTRIC_PIANO_MODELS,
+        ElectricPianoEngine,
+    )
     from vibewhl.instruments.faust_sfx import SFX, SFX_PRESETS
     from vibewhl.instruments.faust_synths import (
         SYNTH_PRESETS,
@@ -192,6 +197,9 @@ _LAZY_IMPORTS: dict[str, str] = {
     "render_sfxr": "vibewhl.instruments.drum_kit",
     "synth_hardcore_kick": "vibewhl.instruments.drum_kit",
     "render_drumsynth": "vibewhl.instruments.drumsynth",
+    "ELECTRIC_PIANO_PRESETS": "vibewhl.instruments.electric_piano",
+    "VALID_ELECTRIC_PIANO_MODELS": "vibewhl.instruments.electric_piano",
+    "ElectricPianoEngine": "vibewhl.instruments.electric_piano",
     "SFX": "vibewhl.instruments.faust_sfx",
     "SFX_PRESETS": "vibewhl.instruments.faust_sfx",
     "SYNTH_PRESETS": "vibewhl.instruments.faust_synths",
@@ -275,6 +283,7 @@ __all__ = [
     "DRAWBAR_RATIOS",
     "DRUM_PRESETS",
     "DRUM_SYNTH_MODELS",
+    "ELECTRIC_PIANO_PRESETS",
     "FM_ALGORITHMS",
     "FM_PRESETS",
     "FOLEY_PRESETS",
@@ -286,6 +295,7 @@ __all__ = [
     "SPECTRAL_PRESETS",
     "SUBTRACTIVE_PRESETS",
     "SYNTH_PRESETS",
+    "VALID_ELECTRIC_PIANO_MODELS",
     "WORLD_SYNTH_PRESETS",
     "BeatSlicer",
     "DrawbarOrgan",
@@ -294,6 +304,7 @@ __all__ = [
     "DrumPadLayer",
     "DrumSynth",
     "DrumSynthPatch",
+    "ElectricPianoEngine",
     "ExpressiveInstrumentMixin",
     "FMOperator",
     "FMSynth",

@@ -415,6 +415,8 @@ _BUILTIN_STAGE_SPECS_C: tuple[dict[str, Any], ...] = (
         "tags": ("compressor", "multiband", "dynamics"),
         "description": "Parametric 2-to-4-band LR4 multiband compressor with per-band controls.",
         "has_internal_mix": True,
+        "supports_sidechain_context": True,
+        "sidechain_param": "sidechain",
     },
     {
         "name": "multiband_imager",
@@ -462,6 +464,8 @@ _BUILTIN_STAGE_SPECS_C: tuple[dict[str, Any], ...] = (
         "category": "dynamics",
         "tags": ("gate", "noise-gate", "dynamics"),
         "description": "Pedalboard NoiseGate attenuating signal segments below ``threshold_db``.",
+        "supports_sidechain_context": True,
+        "sidechain_param": "sidechain",
     },
     {
         "name": "pitch_correct",
@@ -618,5 +622,7 @@ _BUILTIN_STAGE_SPECS_C: tuple[dict[str, Any], ...] = (
         "tags": ("vocal", "vocoder", "synth"),
         "description": "16-to-32-band Butterworth channel vocoder with external or internal carrier.",
         "has_internal_mix": True,
+        "supports_sidechain_context": True,
+        "sidechain_param": "sidechain",
     },
 )

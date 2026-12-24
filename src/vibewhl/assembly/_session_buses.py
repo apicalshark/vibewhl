@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from vibewhl.assembly._session_models import (
     Bus,
+    MixLinkGroup,
     ModulationRoute,
     SendsSpec,
     VCAGroup,
@@ -18,6 +19,7 @@ from vibewhl.core.automation import (
     AutomationLane,
 )
 from vibewhl.core.buffer import PanLaw, PanMode
+from vibewhl.core.errors import LookupValidationError, ParameterValidationError
 from vibewhl.core.playlist import (
     AutomationClip,
 )
@@ -58,6 +60,7 @@ class _SessionBusesMixin(_SessionMixinHost):
         modulations: Sequence[ModulationRoute] | None = None,
         mute: bool = False,
         solo: bool = False,
+        solo_safe: bool = False,
         overwrite: bool = False,
         isolate: bool = True,
     ) -> Bus:
@@ -121,6 +124,7 @@ class _SessionBusesMixin(_SessionMixinHost):
             is_aux=False,
             mute=mute,
             solo=solo,
+            solo_safe=solo_safe,
         )
         self.buses[name] = bus
         if existed:
@@ -152,6 +156,7 @@ class _SessionBusesMixin(_SessionMixinHost):
         modulations: Sequence[ModulationRoute] | None = None,
         mute: bool = False,
         solo: bool = False,
+        solo_safe: bool = False,
         overwrite: bool = False,
         isolate: bool = True,
     ) -> Bus:
@@ -213,6 +218,7 @@ class _SessionBusesMixin(_SessionMixinHost):
             is_aux=True,
             mute=mute,
             solo=solo,
+            solo_safe=solo_safe,
         )
         self.buses[name] = aux
         if existed:
@@ -558,6 +564,109 @@ class _SessionBusesMixin(_SessionMixinHost):
                 out.append(vca)
         return out
 
+    def add_link_group(
+        self,
+        name: str,
+        members: Sequence[str] = (),
+        *,
+        link_pan: bool = True,
+        link_width: bool = True,
+        link_phase: bool = True,
+        link_mute: bool = True,
+        link_solo: bool = True,
+        link_sends: bool = True,
+        enabled: bool = True,
+        overwrite: bool = False,
+    ) -> MixLinkGroup:
+        """Register a :class:`MixLinkGroup` linking mixer controls across tracks/buses."""
+        grp_name = str(name).strip()
+        if not grp_name:
+            raise ParameterValidationError("MixLinkGroup name cannot be empty")
+        if grp_name in self.link_groups and not overwrite:
+            raise ParameterValidationError(
+                f"MixLinkGroup '{grp_name}' already exists; pass overwrite=True to replace."
+            )
+        validated = [self._validate_vca_member(m) for m in members]
+        group = MixLinkGroup(
+            name=grp_name,
+            members=validated,
+            link_pan=link_pan,
+            link_width=link_width,
+            link_phase=link_phase,
+            link_mute=link_mute,
+            link_solo=link_solo,
+            link_sends=link_sends,
+            enabled=enabled,
+        )
+        self.link_groups[grp_name] = group
+        return group
+
+    def remove_link_group(self, name: str) -> MixLinkGroup:
+        """Remove and return a registered :class:`MixLinkGroup`."""
+        if name not in self.link_groups:
+            raise LookupValidationError(f"Unknown MixLinkGroup '{name}'")
+        return self.link_groups.pop(name)
+
+    def _resolve_link_member_obj(self, member: str) -> tuple[str, str, object] | None:
+        raw = str(member).strip()
+        if raw.startswith("track:"):
+            tn = raw[6:].strip()
+            return ("track", tn, self.tracks[tn]) if tn in self.tracks else None
+        if raw.startswith("bus:"):
+            bn = raw[4:].strip()
+            return ("bus", bn, self.buses[bn]) if bn in self.buses else None
+        if raw in self.tracks:
+            return ("track", raw, self.tracks[raw])
+        if raw in self.buses:
+            return ("bus", raw, self.buses[raw])
+        return None
+
+    def _link_groups_for(self, owner_kind: str, owner: str) -> list[MixLinkGroup]:
+        if not self.link_groups:
+            return []
+        qualified = f"{owner_kind}:{owner}"
+        return [
+            g
+            for g in self.link_groups.values()
+            if g.enabled and (qualified in g.members or owner in g.members)
+        ]
+
+    def apply_link_group(
+        self,
+        name: str,
+        *,
+        pan: float | None = None,
+        width: float | None = None,
+        phase_invert: bool | None = None,
+        mute: bool | None = None,
+        solo: bool | None = None,
+        sends: SendsSpec = None,
+    ) -> MixLinkGroup:
+        """Propagate linked mixer parameters to all members of a :class:`MixLinkGroup`."""
+        if name not in self.link_groups:
+            raise LookupValidationError(f"Unknown MixLinkGroup '{name}'")
+        group = self.link_groups[name]
+        if not group.enabled:
+            return group
+        for member in group.members:
+            resolved = self._resolve_link_member_obj(member)
+            if resolved is None:
+                continue
+            _, _, obj = resolved
+            if pan is not None and group.link_pan:
+                obj.pan = float(pan)  # type: ignore[attr-defined]
+            if width is not None and group.link_width:
+                obj.width = float(width)  # type: ignore[attr-defined]
+            if phase_invert is not None and group.link_phase:
+                obj.phase_invert = bool(phase_invert)  # type: ignore[attr-defined]
+            if mute is not None and group.link_mute:
+                obj.mute = bool(mute)  # type: ignore[attr-defined]
+            if solo is not None and group.link_solo:
+                obj.solo = bool(solo)  # type: ignore[attr-defined]
+            if sends is not None and group.link_sends:
+                obj.sends = _snapshot_sends(sends)  # type: ignore[attr-defined]
+        return group
+
     def _is_effectively_muted(self, owner_kind: str, owner: str) -> bool:
         overrides = getattr(self, "_mute_overrides", None)
         if overrides is not None:
@@ -569,10 +678,28 @@ class _SessionBusesMixin(_SessionMixinHost):
         obj = self.tracks[owner] if owner_kind == "track" else self.buses[owner]
         if obj.mute:
             return True
-        return any(vca.mute for vca in self._vca_groups_for(owner_kind, owner))
+        if any(vca.mute for vca in self._vca_groups_for(owner_kind, owner)):
+            return True
+        for grp in self._link_groups_for(owner_kind, owner):
+            if not grp.link_mute:
+                continue
+            for member in grp.members:
+                res = self._resolve_link_member_obj(member)
+                if res is not None and bool(getattr(res[2], "mute", False)):
+                    return True
+        return False
 
     def _is_effectively_soloed(self, owner_kind: str, owner: str) -> bool:
         obj = self.tracks[owner] if owner_kind == "track" else self.buses[owner]
         if obj.solo:
             return True
-        return any(vca.solo for vca in self._vca_groups_for(owner_kind, owner))
+        if any(vca.solo for vca in self._vca_groups_for(owner_kind, owner)):
+            return True
+        for grp in self._link_groups_for(owner_kind, owner):
+            if not grp.link_solo:
+                continue
+            for member in grp.members:
+                res = self._resolve_link_member_obj(member)
+                if res is not None and bool(getattr(res[2], "solo", False)):
+                    return True
+        return False

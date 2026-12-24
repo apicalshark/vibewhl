@@ -324,6 +324,14 @@ def test_midi_fx_catalog_builders_aliases_presets_and_param_bounds() -> None:
         "note_filter": ["filter_notes"],
         "cc_mapper": ["cc_map"],
         "euclidean_generator": ["euclidean"],
+        "cc_modulator": [],
+        "chord_stacks": [],
+        "groove": [],
+        "melody_generator": [],
+        "mpe_expression": [],
+        "quantize": [],
+        "rhythm_generator": [],
+        "strum": [],
     }
     assert set(mc) == set(expected_aliases)
     for name, aliases in expected_aliases.items():
@@ -548,7 +556,7 @@ def test_cli_catalog_midi_fx_and_export_kinds() -> None:
 
     res_mfx_text = runner.invoke(cli_app, ["catalog", "--kind", "midi_fx"])
     assert res_mfx_text.exit_code == 0, res_mfx_text.output
-    assert "MIDI FX (14):" in res_mfx_text.output
+    assert "MIDI FX (22):" in res_mfx_text.output
     assert "arpeggiator" in res_mfx_text.output
     assert "Instruments (" not in res_mfx_text.output
     assert "Effects (" not in res_mfx_text.output
@@ -664,9 +672,9 @@ def test_pr96_instruments_and_fx_stages_bound_coverage() -> None:
         "mid_side": {"mid_chain", "side_chain"},
         "mid_side_eq": set(),
         "multiband_comp": set(),
-        "multiband_compressor": {"crossover_hz", "bands", "bypass"},
+        "multiband_compressor": {"crossover_hz", "bands", "bypass", "sidechain"},
         "multiband_imager": {"linear_phase"},
-        "noise_gate": set(),
+        "noise_gate": {"sidechain"},
         "parallel": {"chains", "weights"},
         "pitch_correct": {"key", "scale"},
         "rotary_speaker": set(),
@@ -675,7 +683,7 @@ def test_pr96_instruments_and_fx_stages_bound_coverage() -> None:
         "tape_warmth": set(),
         "ultrasonic_lowpass": set(),
         "vibrato": set(),
-        "vocoder": set(),
+        "vocoder": {"sidechain"},
     }
     for stage, allowed_unbounded in pr96_fx_stages.items():
         assert FX_STAGE_REGISTRY[stage].param_ranges, (

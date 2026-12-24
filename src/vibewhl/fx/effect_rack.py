@@ -37,6 +37,7 @@ from vibewhl.fx.modular import (
 
 if TYPE_CHECKING:
     from vibewhl.core.presets import Preset
+    from vibewhl.core.timeline import Timeline
     from vibewhl.fx.chain import FXChain
 
 
@@ -164,6 +165,7 @@ class AudioEffectRack:
 
     _is_audio_effect_rack: bool = True
     _is_fx_container_stage: bool = True
+    _accepts_fx_context: bool = True
 
     def __init__(
         self,
@@ -189,6 +191,8 @@ class AudioEffectRack:
         self.chain_selector = chain_selector
         self._enabled: bool = bool(enabled)
         self._mix: float = _validate_mix(mix)
+        self._modulators: dict[str, Any] = {}
+        self._mod_routes: list[dict[str, Any]] = []
 
     @property
     def chains(self) -> list[EffectChain]:
@@ -234,6 +238,48 @@ class AudioEffectRack:
     @mix.setter
     def mix(self, value: float) -> None:
         self._mix = _validate_mix(value)
+
+    @property
+    def modulators(self) -> dict[str, Any]:
+        return self._modulators
+
+    @property
+    def mod_routes(self) -> list[dict[str, Any]]:
+        return self._mod_routes
+
+    def add_modulator(self, name: str, modulator: Any) -> AudioEffectRack:
+        """Attach a device-scoped modulator slot to this AudioEffectRack."""
+        key = str(name).strip()
+        if not key:
+            raise ParameterValidationError("Modulator name must be non-empty")
+        self._modulators[key] = modulator
+        return self
+
+    def route_modulator(
+        self,
+        source: str,
+        target: str,
+        *,
+        amount: float = 1.0,
+        offset: float = 0.0,
+        enabled: bool = True,
+    ) -> AudioEffectRack:
+        """Route a device-scoped modulator to a rack macro or chain_selector."""
+        src = str(source).strip()
+        if src not in self._modulators:
+            raise LookupValidationError(
+                f"Unknown rack modulator '{src}'. Call add_modulator() first."
+            )
+        self._mod_routes.append(
+            {
+                "source": src,
+                "target": str(target).strip(),
+                "amount": float(amount),
+                "offset": float(offset),
+                "enabled": bool(enabled),
+            }
+        )
+        return self
 
     def add_chain(
         self,
@@ -382,6 +428,9 @@ class AudioEffectRack:
         buf: AudioBuffer,
         n: int,
         fx_curves: dict[tuple[str, str], np.ndarray],
+        *,
+        timeline: Timeline | None = None,
+        sidechain_trigger: AudioBuffer | None = None,
     ) -> np.ndarray:
         if branch is None:
             return _pad_min_length(buf.data.astype(np.float64, copy=False), n)
@@ -390,15 +439,28 @@ class AudioEffectRack:
             resolved: dict[int | str, dict[str, np.ndarray]] = {}
             for (stage_spec, param_name), curve in fx_curves.items():
                 resolved.setdefault(stage_spec, {})[param_name] = curve
-            out = branch.process(AudioBuffer(buf.data.copy()), param_curves=resolved)
+            out = branch.process(
+                AudioBuffer(buf.data.copy()),
+                param_curves=resolved,
+                timeline=timeline,
+                sidechain_trigger=sidechain_trigger,
+            )
             return _pad_min_length(out.data.astype(np.float64, copy=False), n)
-        return _run_branch(branch, buf, n)
+        return _run_branch(
+            branch,
+            buf,
+            n,
+            timeline=timeline,
+            sidechain_trigger=sidechain_trigger,
+        )
 
     def process(
         self,
         buf: AudioBuffer,
         *,
         param_curves: Mapping[str, np.ndarray | float] | None = None,
+        timeline: Timeline | None = None,
+        sidechain_trigger: AudioBuffer | None = None,
     ) -> AudioBuffer:
         """Process stereo audio through active chains, macro bindings, and post_fx."""
         if buf.num_samples == 0:
@@ -448,6 +510,49 @@ class AudioEffectRack:
                             selector_curve = arr
                     else:
                         selector_scalar = float(np.clip(float(raw_v), 0.0, 127.0))
+
+        # Evaluate device-scoped rack modulators targeting macros or chain_selector.
+        if self._modulators and self._mod_routes:
+            from vibewhl.core.modulation import evaluate_modulator
+            from vibewhl.core.timeline import Timeline
+
+            eff_tl = timeline if timeline is not None else Timeline(bpm=120.0)
+            mod_cache: dict[str, np.ndarray] = {}
+            for route in self._mod_routes:
+                if not route.get("enabled", True):
+                    continue
+                src_name = str(route["source"])
+                if src_name not in self._modulators:
+                    continue
+                if src_name not in mod_cache:
+                    mod_cache[src_name] = evaluate_modulator(
+                        self._modulators[src_name],
+                        eff_tl,
+                        n,
+                        trigger=sidechain_trigger
+                        if sidechain_trigger is not None
+                        else buf,
+                    )
+                sig = mod_cache[src_name].astype(np.float64) * float(
+                    route.get("amount", 1.0)
+                ) + float(route.get("offset", 0.0))
+                tgt = str(route["target"]).strip().lower()
+                if tgt in macro_scalars:
+                    base = (
+                        macro_curves[tgt].astype(np.float64)
+                        if tgt in macro_curves
+                        else np.full(n, macro_scalars[tgt], dtype=np.float64)
+                    )
+                    macro_curves[tgt] = np.clip(base + sig, 0.0, 1.0).astype(np.float32)
+                elif tgt == "chain_selector":
+                    base_sel = (
+                        selector_curve.astype(np.float64)
+                        if selector_curve is not None
+                        else np.full(n, selector_scalar, dtype=np.float64)
+                    )
+                    selector_curve = np.clip(base_sel + sig, 0.0, 127.0).astype(
+                        np.float32
+                    )
 
         # Evaluate active MacroBindings.
         chain_gain_override: dict[int, float | np.ndarray] = {}
@@ -529,7 +634,12 @@ class AudioEffectRack:
                     z_gain = z_val
 
                 proc = self._run_fx_with_curves(
-                    ch.fx, buf, n, chain_fx_curves.get(idx, {})
+                    ch.fx,
+                    buf,
+                    n,
+                    chain_fx_curves.get(idx, {}),
+                    timeline=timeline,
+                    sidechain_trigger=sidechain_trigger,
                 )
                 eff_gain = chain_gain_override.get(idx, ch.gain_db)
                 eff_pan = chain_pan_override.get(idx, ch.pan)
@@ -583,7 +693,12 @@ class AudioEffectRack:
             else:
                 ext_curves = post_fx_curves
             wet = self._run_fx_with_curves(
-                self._post_fx, wet_buf, wet.shape[1], ext_curves
+                self._post_fx,
+                wet_buf,
+                wet.shape[1],
+                ext_curves,
+                timeline=timeline,
+                sidechain_trigger=sidechain_trigger,
             )
 
         if self._mix < 1.0:
@@ -694,6 +809,12 @@ class AudioEffectRack:
             )
             for b in self._macro_bindings
         ]
+        from vibewhl.core.modulation import serialize_modulator
+
+        serialized_mods = {
+            m_name: serialize_modulator(m_obj)
+            for m_name, m_obj in self._modulators.items()
+        }
         return Preset(
             name=name,
             kind="audio_effect_rack",
@@ -701,6 +822,8 @@ class AudioEffectRack:
             macros={k: float(v) for k, v in self._macros.items()},
             macro_bindings=bindings,
             chain_selector=float(self._chain_selector),
+            modulators=serialized_mods,
+            mod_routes=[dict(r) for r in self._mod_routes],
             params={
                 "rack_type": "audio_effect_rack",
                 "enabled": bool(self._enabled),
@@ -746,7 +869,7 @@ class AudioEffectRack:
             )
             for b in preset.macro_bindings
         ]
-        return cls(
+        rack = cls(
             chains=chains,
             post_fx=_deserialize_fx_chain_or_none(raw.get("post_fx")),
             macros=dict(preset.macros),
@@ -755,6 +878,21 @@ class AudioEffectRack:
             enabled=bool(raw.get("enabled", True)),
             mix=float(raw.get("mix", 1.0)),
         )
+        if preset.modulators:
+            from vibewhl.core.modulation import deserialize_modulator
+
+            for m_name, m_data in preset.modulators.items():
+                rack.add_modulator(m_name, deserialize_modulator(m_data))
+        for r in preset.mod_routes:
+            if r.get("source") in rack.modulators:
+                rack.route_modulator(
+                    str(r["source"]),
+                    str(r["target"]),
+                    amount=float(r.get("amount", 1.0)),
+                    offset=float(r.get("offset", 0.0)),
+                    enabled=bool(r.get("enabled", True)),
+                )
+        return rack
 
     def clone(self) -> AudioEffectRack:
         """Return an independent deep copy of this AudioEffectRack with isolated chain DSP state."""
@@ -794,6 +932,8 @@ class AudioEffectRack:
             enabled=self._enabled,
             mix=self._mix,
         )
+        cloned._modulators = copy.deepcopy(self._modulators, memo)
+        cloned._mod_routes = [dict(r) for r in self._mod_routes]
         memo[id(self)] = cloned
         return cloned
 

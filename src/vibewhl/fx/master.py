@@ -1026,6 +1026,7 @@ def master_bus(
     warn_on_tolerance_miss: bool = False,
     limiter_backend: Literal["brickwall", "maximizer"] = "brickwall",
     maximizer_character: Literal["transparent", "punchy", "modern"] = "transparent",
+    delivery_preset: str | DeliveryPreset | None = None,
 ) -> AudioBuffer:
     """Master `buf` to `target_lufs` (±tolerance) while strictly enforcing `<= ceiling_dbtp`.
 
@@ -1035,11 +1036,22 @@ def master_bus(
     inside a bracketed monotone solver (ADR 0003) verified with 4x/8x ``soxr``
     oversampled true-peak measurement.
     """
+    eff_target_lufs = target_lufs
+    eff_ceiling_dbtp = ceiling_dbtp
+    eff_tolerance_lufs = tolerance_lufs
+    if delivery_preset is not None:
+        dp = resolve_delivery_preset(delivery_preset)
+        if target_lufs == -10.5:
+            eff_target_lufs = dp.target_lufs
+        if ceiling_dbtp == -1.0:
+            eff_ceiling_dbtp = dp.ceiling_dbtp
+        if tolerance_lufs == 0.15:
+            eff_tolerance_lufs = dp.tolerance_lufs
     mastered, _ = _master_bus_with_true_peak(
         buf,
-        target_lufs=target_lufs,
-        ceiling_dbtp=ceiling_dbtp,
-        tolerance_lufs=tolerance_lufs,
+        target_lufs=eff_target_lufs,
+        ceiling_dbtp=eff_ceiling_dbtp,
+        tolerance_lufs=eff_tolerance_lufs,
         max_iters=max_iters,
         look=look,
         master_chain=master_chain,
@@ -1073,6 +1085,23 @@ class MasterPipeline:
     mono_below_hz: float | None = 120.0
     post_master_fx: FXChain | None = None
     bypass_mastering: bool = False
+    limiter_backend: Literal["brickwall", "maximizer"] = "brickwall"
+    maximizer_character: Literal["transparent", "punchy", "modern"] = "transparent"
+    delivery_preset: str | DeliveryPreset | None = None
+
+    def _effective_targets(self) -> tuple[float, float, float]:
+        t_lufs = float(self.target_lufs)
+        c_dbtp = float(self.ceiling_dbtp)
+        tol = float(self.tolerance_lufs)
+        if self.delivery_preset is not None:
+            dp = resolve_delivery_preset(self.delivery_preset)
+            if abs(t_lufs - (-10.5)) < 1e-9:
+                t_lufs = dp.target_lufs
+            if abs(c_dbtp - (-1.0)) < 1e-9:
+                c_dbtp = dp.ceiling_dbtp
+            if abs(tol - 0.15) < 1e-9:
+                tol = dp.tolerance_lufs
+        return t_lufs, c_dbtp, tol
 
     def process_with_true_peak(
         self,
@@ -1106,6 +1135,9 @@ class MasterPipeline:
         if total == 0:
             return AudioBuffer.silence(0), None
 
+        eff_target_lufs, eff_ceiling_dbtp, eff_tolerance_lufs = (
+            self._effective_targets()
+        )
         master_true_peak: float | None = None
         use_default_master = master_bus_fn is None or master_bus_fn is master_bus
         if self.bypass_mastering:
@@ -1113,21 +1145,23 @@ class MasterPipeline:
         elif use_default_master:
             work, master_true_peak = _master_bus_with_true_peak(
                 buf,
-                target_lufs=self.target_lufs,
-                ceiling_dbtp=self.ceiling_dbtp,
-                tolerance_lufs=self.tolerance_lufs,
+                target_lufs=eff_target_lufs,
+                ceiling_dbtp=eff_ceiling_dbtp,
+                tolerance_lufs=eff_tolerance_lufs,
                 max_iters=self.max_iters,
                 look=resolved_look,
                 master_chain=effective_master_chain,
                 warning_stacklevel=warning_stacklevel,
                 lufs_measure_samples=lufs_measure_samples,
+                limiter_backend=self.limiter_backend,
+                maximizer_character=self.maximizer_character,
             )
         elif effective_master_chain is not None:
             assert master_bus_fn is not None
             work = master_bus_fn(
                 buf,
-                target_lufs=self.target_lufs,
-                ceiling_dbtp=self.ceiling_dbtp,
+                target_lufs=eff_target_lufs,
+                ceiling_dbtp=eff_ceiling_dbtp,
                 look=resolved_look,
                 master_chain=effective_master_chain,
             )
@@ -1135,8 +1169,8 @@ class MasterPipeline:
             assert master_bus_fn is not None
             work = master_bus_fn(
                 buf,
-                target_lufs=self.target_lufs,
-                ceiling_dbtp=self.ceiling_dbtp,
+                target_lufs=eff_target_lufs,
+                ceiling_dbtp=eff_ceiling_dbtp,
                 look=resolved_look,
             )
 
@@ -1185,22 +1219,24 @@ class MasterPipeline:
                         else work
                     )
                     post_lufs = _measure_integrated_lufs(post_lufs_buf)
-                    needs_relimit = post_peak > self.ceiling_dbtp or (
+                    needs_relimit = post_peak > eff_ceiling_dbtp or (
                         np.isfinite(post_lufs)
-                        and abs(post_lufs - self.target_lufs) > self.tolerance_lufs
+                        and abs(post_lufs - eff_target_lufs) > eff_tolerance_lufs
                     )
                     if needs_relimit:
                         if use_default_master:
                             work, _ = _master_bus_with_true_peak(
                                 work,
-                                target_lufs=self.target_lufs,
-                                ceiling_dbtp=self.ceiling_dbtp,
-                                tolerance_lufs=self.tolerance_lufs,
+                                target_lufs=eff_target_lufs,
+                                ceiling_dbtp=eff_ceiling_dbtp,
+                                tolerance_lufs=eff_tolerance_lufs,
                                 max_iters=self.max_iters,
                                 look=None,
                                 master_chain=None,
                                 warning_stacklevel=warning_stacklevel,
                                 lufs_measure_samples=lufs_measure_samples,
+                                limiter_backend=self.limiter_backend,
+                                maximizer_character=self.maximizer_character,
                             )
                             work = work.pad_or_trim(total)
                             if tail_start < total:
@@ -1211,8 +1247,8 @@ class MasterPipeline:
                             assert master_bus_fn is not None
                             work = master_bus_fn(
                                 work,
-                                target_lufs=self.target_lufs,
-                                ceiling_dbtp=self.ceiling_dbtp,
+                                target_lufs=eff_target_lufs,
+                                ceiling_dbtp=eff_ceiling_dbtp,
                                 look=None,
                             ).pad_or_trim(total)
                             if tail_start < total:

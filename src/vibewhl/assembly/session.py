@@ -28,6 +28,7 @@ from vibewhl.assembly._session_mod_routes import _SessionModRoutesMixin
 from vibewhl.assembly._session_models import (
     _DEFAULT_MASTER_BUS,
     Bus,
+    MixLinkGroup,
     MixVariant,
     ModulationRoute,
     PreviewResult,
@@ -58,7 +59,10 @@ from vibewhl.assembly._session_monitor import (
 from vibewhl.assembly._session_preview import _SessionPreviewMixin
 from vibewhl.assembly._session_preview_window import _SessionPreviewWindowMixin
 from vibewhl.assembly._session_render import _SessionRenderMixin
+from vibewhl.assembly._session_ripple import _SessionRippleMixin
 from vibewhl.assembly._session_routing import _SessionRoutingMixin
+from vibewhl.assembly._session_snapshots import MixSnapshot, _SessionSnapshotMixin
+from vibewhl.assembly._session_strips import _SessionStripsMixin
 from vibewhl.assembly._session_targets import _SessionTargetsMixin
 from vibewhl.assembly._session_tracks import _SessionTracksMixin
 from vibewhl.assembly._session_validation import _SessionValidationMixin
@@ -89,6 +93,9 @@ class Session(
     _SessionBounceMixin,
     _SessionFreezeMixin,
     _SessionBusesMixin,
+    _SessionStripsMixin,
+    _SessionSnapshotMixin,
+    _SessionRippleMixin,
     _SessionModRoutesMixin,
     _SessionTargetsMixin,
     _SessionModulationMixin,
@@ -116,6 +123,7 @@ class Session(
     tracks: dict[str, Track] = field(default_factory=dict)
     buses: dict[str, Bus] = field(default_factory=dict)
     vca_groups: dict[str, VCAGroup] = field(default_factory=dict)
+    link_groups: dict[str, MixLinkGroup] = field(default_factory=dict)
     sidechains: list[SidechainRoute] = field(default_factory=list)
     master_fx: FXChain | None = None
     master_gain_db: float = 0.0
@@ -348,6 +356,8 @@ __all__ = [
     "_DEFAULT_MASTER_BUS",
     "Bus",
     "ControlRoomConfig",
+    "MixLinkGroup",
+    "MixSnapshot",
     "MixVariant",
     "ModulationRoute",
     "PreviewResult",

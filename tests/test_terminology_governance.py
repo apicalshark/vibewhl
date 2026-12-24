@@ -205,6 +205,7 @@ def test_glossary_defines_all_audited_subsystems() -> None:
         "instruments/drum_kit.py": "Drum Kit",
         "instruments/drum_synth.py": "DrumSynth",
         "instruments/drumsynth.py": "DrumSynth",
+        "instruments/electric_piano.py": "Instrument",
         "instruments/foley.py": "Foley Engine",
         "instruments/genres.py": "Session",
         "instruments/parameterized_synths.py": "Parameterized Synths",
@@ -222,6 +223,7 @@ def test_glossary_defines_all_audited_subsystems() -> None:
         "fx/creative_media.py": "Creative & Media FX",
         "fx/spectral.py": "Spectral FX",
         "fx/linear_eq.py": "Linear-Phase & Match EQ",
+        "fx/parametric_eq.py": "FX Chain",
         "fx/routing.py": "Sidechain Route",
         "fx/master.py": "Mix",
         "fx/restoration.py": "Audio Restoration FX",
@@ -246,6 +248,11 @@ def test_glossary_defines_all_audited_subsystems() -> None:
         "assembly/drum_replace.py": "Stem Separation & Drum Replacement",
         "assembly/asset_bundle.py": "Asset Bundle",
         "assembly/render_queue.py": "Render Queue",
+        "assembly/track_template.py": "Preset",
+        "core/metronome.py": "Timeline",
+        "core/midi_fx_rack.py": "MIDI FX Chain",
+        "core/pitch_map.py": "Elastic Warp",
+        "core/scene_matrix.py": "Playlist",
     }
     src_root = REPO_ROOT / "src" / "vibewhl"
     live_public_modules: set[str] = set()
@@ -404,7 +411,9 @@ def test_public_exports_avoid_unaliased_forbidden_synonyms() -> None:
     # - SMSChannelModel (stereo L/R audio channel model, distinct from mixer Tracks)
     intentional_exceptions: dict[str, frozenset[str]] = {
         "vibewhl": frozenset(),
-        "vibewhl.core": frozenset({"RackLayerSpec", "SMSChannelModel"}),
+        "vibewhl.core": frozenset(
+            {"MidiFXRack", "MidiFXRackChain", "RackLayerSpec", "SMSChannelModel"}
+        ),
         "vibewhl.fx": frozenset({"AudioEffectRack"}),
         "vibewhl.instruments": frozenset({"InstrumentRack", "RackLayer"}),
         "vibewhl.assembly": frozenset(),

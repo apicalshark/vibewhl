@@ -2266,3 +2266,372 @@ def emit_midi_pitch_bend(
             prev_st = st
         beat += step_b
     return events
+
+
+# ------------------------------------------------------------------ E3 Extended Modulators
+
+
+@dataclass
+class MSEGModulator:
+    """Multi-Segment Envelope Generator (MSEG) with curved segments and loop modes."""
+
+    points: list[tuple[float, float]] = field(
+        default_factory=lambda: [(0.0, 0.0), (0.5, 1.0), (1.0, 0.0)]
+    )
+    curves: list[float] = field(default_factory=list)
+    length_beats: float = 4.0
+    loop: bool = True
+    bipolar: bool = False
+    depth: float = 1.0
+
+    def evaluate(
+        self,
+        timeline: Timeline | None,
+        num_samples: int,
+        **kwargs: Any,
+    ) -> np.ndarray:
+        n = max(0, int(num_samples))
+        if n == 0 or not self.points:
+            return np.zeros(n, dtype=np.float32)
+        tl = _coerce_timeline(timeline)
+        pts = sorted((float(b), float(v)) for b, v in self.points)
+        span = max(1e-6, float(self.length_beats))
+        beats = (
+            np.array([tl.samples_to_beats(i) for i in range(n)], dtype=np.float64)
+            if getattr(tl, "tempo_points", None)
+            else (
+                np.arange(n, dtype=np.float64)
+                * (float(tl.bpm) / (60.0 * float(SAMPLE_RATE)))
+            )
+        )
+        pos = np.mod(beats, span) if self.loop else np.clip(beats, 0.0, span)
+        out = np.full(n, pts[0][1], dtype=np.float64)
+        for seg_idx in range(len(pts) - 1):
+            b0, v0 = pts[seg_idx]
+            b1, v1 = pts[seg_idx + 1]
+            if b1 <= b0 + 1e-12:
+                continue
+            mask = (pos >= b0) & (pos <= b1)
+            if not np.any(mask):
+                continue
+            t = (pos[mask] - b0) / (b1 - b0)
+            c = float(self.curves[seg_idx]) if seg_idx < len(self.curves) else 0.0
+            if abs(c) > 1e-6:
+                t = np.power(np.clip(t, 0.0, 1.0), 2.0 ** (-c))
+            out[mask] = v0 + t * (v1 - v0)
+        out[pos > pts[-1][0]] = pts[-1][1]
+        if self.bipolar:
+            out = 2.0 * out - 1.0
+        return (out * float(self.depth)).astype(np.float32)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": "MSEGModulator",
+            "points": [[float(b), float(v)] for b, v in self.points],
+            "curves": [float(c) for c in self.curves],
+            "length_beats": float(self.length_beats),
+            "loop": bool(self.loop),
+            "bipolar": bool(self.bipolar),
+            "depth": float(self.depth),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> MSEGModulator:
+        return cls(
+            points=[
+                (float(p[0]), float(p[1]))
+                for p in data.get("points", [(0.0, 0.0), (1.0, 1.0)])
+            ],
+            curves=[float(c) for c in data.get("curves", [])],
+            length_beats=float(data.get("length_beats", 4.0)),
+            loop=bool(data.get("loop", True)),
+            bipolar=bool(data.get("bipolar", False)),
+            depth=float(data.get("depth", 1.0)),
+        )
+
+
+@dataclass
+class SmoothRandomModulator:
+    """Deterministic cubic-interpolated smooth random wander / drift modulator."""
+
+    rate_hz: float = 1.0
+    note: str | None = None
+    bipolar: bool = True
+    depth: float = 1.0
+    seed: int = 0
+
+    def evaluate(
+        self,
+        timeline: Timeline | None,
+        num_samples: int,
+        **kwargs: Any,
+    ) -> np.ndarray:
+        n = max(0, int(num_samples))
+        if n == 0:
+            return np.zeros(n, dtype=np.float32)
+        tl = _coerce_timeline(timeline)
+        if self.note is not None:
+            beats_per_cycle = note_value_to_beats(self.note)
+            hz = float(tl.bpm) / (60.0 * beats_per_cycle)
+        else:
+            hz = max(1e-4, float(self.rate_hz))
+        dur_sec = n / float(SAMPLE_RATE)
+        n_knots = max(4, int(np.ceil(dur_sec * hz)) + 3)
+        rng = np.random.default_rng(int(self.seed))
+        knots = rng.uniform(-1.0 if self.bipolar else 0.0, 1.0, size=n_knots)
+        t_samples = np.arange(n, dtype=np.float64) * (hz / float(SAMPLE_RATE))
+        idx = np.floor(t_samples).astype(np.intp)
+        frac = t_samples - idx
+        # Smoothstep interpolation between deterministic knots
+        u = frac * frac * (3.0 - 2.0 * frac)
+        i0 = np.clip(idx, 0, n_knots - 1)
+        i1 = np.clip(idx + 1, 0, n_knots - 1)
+        out = knots[i0] * (1.0 - u) + knots[i1] * u
+        return (out * float(self.depth)).astype(np.float32)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": "SmoothRandomModulator",
+            "rate_hz": float(self.rate_hz),
+            "note": self.note,
+            "bipolar": bool(self.bipolar),
+            "depth": float(self.depth),
+            "seed": int(self.seed),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SmoothRandomModulator:
+        return cls(
+            rate_hz=float(data.get("rate_hz", 1.0)),
+            note=data.get("note"),
+            bipolar=bool(data.get("bipolar", True)),
+            depth=float(data.get("depth", 1.0)),
+            seed=int(data.get("seed", 0)),
+        )
+
+
+@dataclass
+class MathCombinerModulator:
+    """Combine two modulation sources via add, subtract, multiply, min, max, or mix."""
+
+    source_a: Any
+    source_b: Any
+    op: Literal["add", "sub", "mul", "min", "max", "avg"] = "add"
+    weight_a: float = 1.0
+    weight_b: float = 1.0
+    offset: float = 0.0
+    bipolar: bool = True
+
+    def evaluate(
+        self,
+        timeline: Timeline | None,
+        num_samples: int,
+        **kwargs: Any,
+    ) -> np.ndarray:
+        n = max(0, int(num_samples))
+        if n == 0:
+            return np.zeros(n, dtype=np.float32)
+        tl = _coerce_timeline(timeline)
+        a = evaluate_modulator(self.source_a, tl, n, **kwargs).astype(
+            np.float64
+        ) * float(self.weight_a)
+        b = evaluate_modulator(self.source_b, tl, n, **kwargs).astype(
+            np.float64
+        ) * float(self.weight_b)
+        if self.op == "add":
+            out = a + b
+        elif self.op == "sub":
+            out = a - b
+        elif self.op == "mul":
+            out = a * b
+        elif self.op == "min":
+            out = np.minimum(a, b)
+        elif self.op == "max":
+            out = np.maximum(a, b)
+        elif self.op == "avg":
+            out = 0.5 * (a + b)
+        else:
+            raise ParameterValidationError(
+                f"Unknown MathCombinerModulator op {self.op!r}"
+            )
+        return (out + float(self.offset)).astype(np.float32)
+
+
+@dataclass
+class SlewModulator:
+    """Asymmetric rise/fall slew-rate limiter (portamento/lag) wrapping a modulation source."""
+
+    source: Any
+    rise_ms: float = 20.0
+    fall_ms: float = 80.0
+    bipolar: bool = True
+
+    def evaluate(
+        self,
+        timeline: Timeline | None,
+        num_samples: int,
+        **kwargs: Any,
+    ) -> np.ndarray:
+        n = max(0, int(num_samples))
+        if n == 0:
+            return np.zeros(n, dtype=np.float32)
+        tl = _coerce_timeline(timeline)
+        src = evaluate_modulator(self.source, tl, n, **kwargs).astype(np.float64)
+        r_a = float(np.exp(-1.0 / max(1.0, float(self.rise_ms) * 0.001 * SAMPLE_RATE)))
+        f_a = float(np.exp(-1.0 / max(1.0, float(self.fall_ms) * 0.001 * SAMPLE_RATE)))
+        out = np.empty(n, dtype=np.float64)
+        st = float(src[0])
+        for i in range(n):
+            x = float(src[i])
+            c = r_a if x > st else f_a
+            st = c * st + (1.0 - c) * x
+            out[i] = st
+        return out.astype(np.float32)
+
+
+@dataclass
+class QuantizeModulator:
+    """Step-quantize a modulation source in amplitude (levels) and/or time (sample-and-hold)."""
+
+    source: Any
+    steps: int = 8
+    hold_beats: float = 0.0
+    bipolar: bool = True
+
+    def evaluate(
+        self,
+        timeline: Timeline | None,
+        num_samples: int,
+        **kwargs: Any,
+    ) -> np.ndarray:
+        n = max(0, int(num_samples))
+        if n == 0:
+            return np.zeros(n, dtype=np.float32)
+        tl = _coerce_timeline(timeline)
+        src = evaluate_modulator(self.source, tl, n, **kwargs).astype(np.float64)
+        if float(self.hold_beats) > 0.0:
+            hold_samps = max(
+                1,
+                round(float(self.hold_beats) * 60.0 / float(tl.bpm) * SAMPLE_RATE),
+            )
+            idx = (np.arange(n) // hold_samps) * hold_samps
+            src = src[np.minimum(idx, n - 1)]
+        lv = max(2, int(self.steps))
+        out = np.round(src * lv) / float(lv)
+        return out.astype(np.float32)
+
+
+def serialize_modulator(mod: Any) -> dict[str, Any]:
+    """Serialize a built-in modulator instance to a JSON-safe dictionary."""
+    if hasattr(mod, "to_dict") and callable(mod.to_dict):
+        return dict(mod.to_dict())
+    cls_name = type(mod).__name__
+    if isinstance(mod, LFO):
+        return {
+            "type": "LFO",
+            "rate_hz": getattr(mod, "rate_hz", None),
+            "note": getattr(mod, "note", None),
+            "shape": str(getattr(mod, "shape", "sine")),
+            "depth": float(getattr(mod, "depth", 1.0)),
+            "phase": float(getattr(mod, "phase", 0.0)),
+            "bipolar": bool(getattr(mod, "bipolar", True)),
+            "seed": int(getattr(mod, "seed", 0)),
+        }
+    if isinstance(mod, StepModulator):
+        return {
+            "type": "StepModulator",
+            "steps": [float(v) for v in mod.steps],
+            "step_beats": float(mod.step_beats),
+            "note": mod.note,
+            "offset_beat": float(mod.offset_beat),
+            "loop": bool(mod.loop),
+            "depth": float(mod.depth),
+            "default": float(mod.default),
+        }
+    if isinstance(mod, MathCombinerModulator):
+        return {
+            "type": "MathCombinerModulator",
+            "source_a": serialize_modulator(mod.source_a),
+            "source_b": serialize_modulator(mod.source_b),
+            "op": str(mod.op),
+            "weight_a": float(mod.weight_a),
+            "weight_b": float(mod.weight_b),
+            "offset": float(mod.offset),
+            "bipolar": bool(mod.bipolar),
+        }
+    if isinstance(mod, SlewModulator):
+        return {
+            "type": "SlewModulator",
+            "source": serialize_modulator(mod.source),
+            "rise_ms": float(mod.rise_ms),
+            "fall_ms": float(mod.fall_ms),
+            "bipolar": bool(mod.bipolar),
+        }
+    if isinstance(mod, QuantizeModulator):
+        return {
+            "type": "QuantizeModulator",
+            "source": serialize_modulator(mod.source),
+            "steps": int(mod.steps),
+            "hold_beats": float(mod.hold_beats),
+            "bipolar": bool(mod.bipolar),
+        }
+    raise ParameterValidationError(
+        f"Cannot serialize modulator of type '{cls_name}' to JSON."
+    )
+
+
+def deserialize_modulator(data: Mapping[str, Any]) -> Any:
+    """Reconstruct a built-in modulator instance from a serialized dictionary."""
+    mtype = str(data.get("type", "")).strip()
+    if mtype == "MSEGModulator":
+        return MSEGModulator.from_dict(data)
+    if mtype == "SmoothRandomModulator":
+        return SmoothRandomModulator.from_dict(data)
+    if mtype == "LFO":
+        kwargs: dict[str, Any] = {
+            "shape": str(data.get("shape", "sine")),
+            "depth": float(data.get("depth", 1.0)),
+            "phase": float(data.get("phase", 0.0)),
+            "bipolar": bool(data.get("bipolar", True)),
+            "seed": int(data.get("seed", 0)),
+        }
+        if data.get("note") is not None:
+            kwargs["note"] = str(data["note"])
+        elif data.get("rate_hz") is not None:
+            kwargs["rate_hz"] = float(data["rate_hz"])
+        return LFO(**kwargs)
+    if mtype == "StepModulator":
+        return StepModulator(
+            steps=[float(v) for v in data.get("steps", [])],
+            step_beats=float(data.get("step_beats", 0.25)),
+            note=data.get("note"),
+            offset_beat=float(data.get("offset_beat", 0.0)),
+            loop=bool(data.get("loop", True)),
+            depth=float(data.get("depth", 1.0)),
+            default=float(data.get("default", 0.0)),
+        )
+    if mtype == "MathCombinerModulator":
+        return MathCombinerModulator(
+            source_a=deserialize_modulator(data["source_a"]),
+            source_b=deserialize_modulator(data["source_b"]),
+            op=data.get("op", "add"),
+            weight_a=float(data.get("weight_a", 1.0)),
+            weight_b=float(data.get("weight_b", 1.0)),
+            offset=float(data.get("offset", 0.0)),
+            bipolar=bool(data.get("bipolar", True)),
+        )
+    if mtype == "SlewModulator":
+        return SlewModulator(
+            source=deserialize_modulator(data["source"]),
+            rise_ms=float(data.get("rise_ms", 20.0)),
+            fall_ms=float(data.get("fall_ms", 80.0)),
+            bipolar=bool(data.get("bipolar", True)),
+        )
+    if mtype == "QuantizeModulator":
+        return QuantizeModulator(
+            source=deserialize_modulator(data["source"]),
+            steps=int(data.get("steps", 8)),
+            hold_beats=float(data.get("hold_beats", 0.0)),
+            bipolar=bool(data.get("bipolar", True)),
+        )
+    raise ParameterValidationError(f"Unknown serialized modulator type '{mtype}'.")

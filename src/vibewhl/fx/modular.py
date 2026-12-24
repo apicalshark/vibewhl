@@ -5,7 +5,7 @@ from __future__ import annotations
 import itertools
 import warnings
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, runtime_checkable
 
 import numpy as np
 from pedalboard import (
@@ -26,7 +26,24 @@ from vibewhl.fx.routing import _smooth_band_mask
 
 if TYPE_CHECKING:
     from vibewhl.core.presets import Preset
+    from vibewhl.core.timeline import Timeline
     from vibewhl.fx.chain import FXChain
+
+
+@runtime_checkable
+class FXContainerContextProtocol(Protocol):
+    """Protocol for FX containers that accept and forward render context."""
+
+    _accepts_fx_context: bool
+
+    def process(
+        self,
+        buf: AudioBuffer,
+        *,
+        timeline: Timeline | None = None,
+        sidechain_trigger: AudioBuffer | None = None,
+    ) -> AudioBuffer: ...
+
 
 _MIN_CROSSOVER_HZ = 20.0
 _MAX_CROSSOVER_HZ = 20000.0
@@ -339,12 +356,26 @@ def _pad_min_length(data: np.ndarray, min_len: int) -> np.ndarray:
     return np.pad(data, ((0, 0), (0, pad)), mode="constant")
 
 
-def _run_branch(branch: Any, buf: AudioBuffer, n: int) -> np.ndarray:
-    """Execute a branch processor (`None`, `FXChain`, or callable) and return (2, >=n) float64."""
+def _run_branch(
+    branch: Any,
+    buf: AudioBuffer,
+    n: int,
+    *,
+    timeline: Timeline | None = None,
+    sidechain_trigger: AudioBuffer | None = None,
+) -> np.ndarray:
+    """Execute a branch processor (`None`, `FXChain`, container, or callable) and return (2, >=n) float64."""
     if branch is None:
         return _pad_min_length(buf.data.astype(np.float64, copy=False), n)
     if hasattr(branch, "process") and callable(branch.process):
-        out = branch.process(AudioBuffer(buf.data.copy()))
+        if getattr(branch, "_accepts_fx_context", False) or hasattr(branch, "_stages"):
+            out = branch.process(
+                AudioBuffer(buf.data.copy()),
+                timeline=timeline,
+                sidechain_trigger=sidechain_trigger,
+            )
+        else:
+            out = branch.process(AudioBuffer(buf.data.copy()))
         return _pad_min_length(out.data.astype(np.float64, copy=False), n)
     if callable(branch):
         out = branch(AudioBuffer(buf.data.copy()))
@@ -442,6 +473,8 @@ class FrequencySplitFX:
     IIR crossovers or zero-phase FFT masks (``linear_phase=True``), processes each
     band with an independent ``FXChain`` or callable, and sums the active bands.
     """
+
+    _accepts_fx_context: bool = True
 
     def __init__(
         self,
@@ -853,7 +886,13 @@ class FrequencySplitFX:
 
         return issues
 
-    def process(self, buf: AudioBuffer) -> AudioBuffer:
+    def process(
+        self,
+        buf: AudioBuffer,
+        *,
+        timeline: Timeline | None = None,
+        sidechain_trigger: AudioBuffer | None = None,
+    ) -> AudioBuffer:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         if not self._enabled or self._mix <= 0.0:
@@ -885,7 +924,13 @@ class FrequencySplitFX:
                 processed = band_data
             else:
                 band_buf = AudioBuffer(band_data.astype(np.float32))
-                processed = _run_branch(branch, band_buf, n)
+                processed = _run_branch(
+                    branch,
+                    band_buf,
+                    n,
+                    timeline=timeline,
+                    sidechain_trigger=sidechain_trigger,
+                )
             out_len = max(out_len, processed.shape[1])
             band_outputs.append((weight, processed))
 
@@ -1162,7 +1207,15 @@ class MidSideFX:
         )
         return issues
 
-    def process(self, buf: AudioBuffer) -> AudioBuffer:
+    _accepts_fx_context: bool = True
+
+    def process(
+        self,
+        buf: AudioBuffer,
+        *,
+        timeline: Timeline | None = None,
+        sidechain_trigger: AudioBuffer | None = None,
+    ) -> AudioBuffer:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         if not self._enabled or self._mix <= 0.0:
@@ -1175,12 +1228,24 @@ class MidSideFX:
 
         if self._mid_chain is not None:
             mid_in = AudioBuffer(np.vstack([mid, mid]).astype(np.float32))
-            mid_proc = _run_branch(self._mid_chain, mid_in, n)
+            mid_proc = _run_branch(
+                self._mid_chain,
+                mid_in,
+                n,
+                timeline=timeline,
+                sidechain_trigger=sidechain_trigger,
+            )
             mid = 0.5 * (mid_proc[0] + mid_proc[1])
 
         if self._side_chain is not None:
             side_in = AudioBuffer(np.vstack([side, side]).astype(np.float32))
-            side_proc = _run_branch(self._side_chain, side_in, n)
+            side_proc = _run_branch(
+                self._side_chain,
+                side_in,
+                n,
+                timeline=timeline,
+                sidechain_trigger=sidechain_trigger,
+            )
             side = 0.5 * (side_proc[0] + side_proc[1])
 
         out_len = max(n, mid.size, side.size)

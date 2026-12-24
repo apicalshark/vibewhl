@@ -9,7 +9,59 @@ import numpy as np
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 
 if TYPE_CHECKING:
+    from vibewhl.core.timeline import Timeline
     from vibewhl.fx._stage import FXStage
+
+
+def _smooth_enabled_mask(on_mask: np.ndarray, ramp_samples: int = 32) -> np.ndarray:
+    """Convert a boolean enable curve into a click-free [0, 1] float32 blend mask."""
+    mask = on_mask.astype(np.float32)
+    n = mask.size
+    r = min(max(0, int(ramp_samples)), n // 2)
+    if r <= 1 or n < 4 or bool(np.all(on_mask)) or not bool(np.any(on_mask)):
+        return mask
+    transitions = np.flatnonzero(on_mask[1:] != on_mask[:-1]) + 1
+    out = mask.copy()
+    for t in transitions:
+        start = max(0, int(t) - r // 2)
+        end = min(n, start + r)
+        span = end - start
+        if span <= 1:
+            continue
+        out[start:end] = np.linspace(
+            0.0 if on_mask[t] else 1.0,
+            1.0 if on_mask[t] else 0.0,
+            span,
+            dtype=np.float32,
+        )
+    return out
+
+
+def _apply_stage_mix_curve(
+    dry: AudioBuffer,
+    wet: AudioBuffer,
+    mix_curve: np.ndarray,
+    *,
+    stage: FXStage | None = None,
+) -> AudioBuffer:
+    dry_src = (
+        stage.processor.align_dry(dry)
+        if stage is not None
+        and hasattr(stage.processor, "align_dry")
+        and callable(stage.processor.align_dry)
+        else dry
+    )
+    length = max(dry_src.num_samples, wet.num_samples)
+    dry_aligned = dry_src.pad_or_trim(length)
+    wet_aligned = wet.pad_or_trim(length)
+    m = np.asarray(mix_curve, dtype=np.float32).reshape(-1)
+    m = np.pad(m, (0, length - m.size), mode="edge") if m.size < length else m[:length]
+    m = np.clip(m, 0.0, 1.0)[np.newaxis, :]
+    out = (
+        dry_aligned.data.astype(np.float32) * (1.0 - m)
+        + wet_aligned.data.astype(np.float32) * m
+    )
+    return AudioBuffer(out.astype(np.float32))
 
 
 def try_modulate_stage_fastpath(
@@ -18,6 +70,9 @@ def try_modulate_stage_fastpath(
     varying: dict[str, np.ndarray],
     const_overrides: dict[str, float],
     n: int,
+    *,
+    timeline: Timeline | None = None,
+    sidechain_trigger: AudioBuffer | None = None,
 ) -> AudioBuffer | None:
     """Apply per-sample gain or DF-I biquad modulation when supported.
 
@@ -38,7 +93,12 @@ def try_modulate_stage_fastpath(
         for k, val in const_overrides.items():
             if k not in rack_curves:
                 rack_curves[k] = np.full(n, float(val), dtype=np.float64)
-        return stage.processor.process(current, param_curves=rack_curves)
+        return stage.processor.process(
+            current,
+            param_curves=rack_curves,
+            timeline=timeline,
+            sidechain_trigger=sidechain_trigger,
+        )
 
     if stage_kind == "binaural_pan" and set(varying) <= {
         "azimuth_deg",
@@ -242,6 +302,7 @@ def modulate_stage_ola(
     n: int,
     process_stage_fn: Any,
     sidechain_trigger: AudioBuffer | None = None,
+    timeline: Timeline | None = None,
 ) -> AudioBuffer:
     """Overlap-add sub-block fallback for stateless modulated callable stages."""
     ola_hop = min(1024, max(64, n // 4 if n >= 256 else 64))
@@ -284,6 +345,7 @@ def modulate_stage_ola(
             wet_buf = process_stage_fn(
                 temp_stage,
                 AudioBuffer(seg.copy()),
+                timeline=timeline,
                 sidechain_trigger=block_trig,
             )
             wet_arr = wet_buf.data.astype(np.float32)

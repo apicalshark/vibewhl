@@ -80,6 +80,7 @@ class _SessionTracksMixin(_SessionMixinHost):
         modulations: Sequence[ModulationRoute] | None = None,
         mute: bool = False,
         solo: bool = False,
+        solo_safe: bool = False,
         overlap_mode: OverlapMode = "crossfade",
         overwrite: bool = False,
         isolate: bool = True,
@@ -194,6 +195,7 @@ class _SessionTracksMixin(_SessionMixinHost):
             modulations=list(modulations or []),
             mute=mute,
             solo=solo,
+            solo_safe=solo_safe,
             instrument=instrument,
             clips=[],
             follow_chords=follow_chords,
@@ -669,20 +671,20 @@ class _SessionTracksMixin(_SessionMixinHost):
             )
         if notes:
             notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
-            if track.midi_fx is not None:
-                notes, cc_events, pitch_bends = track.midi_fx.process(
-                    notes,
-                    cc_events,
-                    pitch_bends,
-                    key_resolver=self.playlist.key_map.key_at,
-                )
-                notes, cc_events, pitch_bends = filter_events_for_muted_sections(
-                    notes, cc_events, pitch_bends, sections
-                )
-                notes = [e for e in notes if float(e.start_beat) < limit]
-                if clip_ctrl:
-                    cc_events = [e for e in cc_events if float(e.beat) < limit]
-                    pitch_bends = [e for e in pitch_bends if float(e.beat) < limit]
+        if track.midi_fx is not None:
+            notes, cc_events, pitch_bends = track.midi_fx.process(
+                notes,
+                cc_events,
+                pitch_bends,
+                key_resolver=self.playlist.key_map.key_at,
+            )
+            notes, cc_events, pitch_bends = filter_events_for_muted_sections(
+                notes, cc_events, pitch_bends, sections
+            )
+            notes = [e for e in notes if float(e.start_beat) < limit]
+            if clip_ctrl:
+                cc_events = [e for e in cc_events if float(e.beat) < limit]
+                pitch_bends = [e for e in pitch_bends if float(e.beat) < limit]
         result = (notes, cc_events, pitch_bends)
         if cache is not None:
             cache[cache_key] = result

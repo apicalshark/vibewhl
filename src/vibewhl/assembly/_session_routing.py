@@ -96,6 +96,8 @@ class _SessionRoutingMixin(_SessionMixinHost):
             for send in _normalize_sends(track.sends).values():
                 if send.target in self.buses:
                     add_edge(t_node, ("bus", send.target))
+                elif send.sidechain_only and send.target in self.tracks:
+                    add_edge(t_node, ("track", send.target))
         from vibewhl.assembly._session_multiout import collect_multiout_dag_edges
 
         for t_name, target_bus in collect_multiout_dag_edges(cast("Session", self)):
@@ -119,6 +121,8 @@ class _SessionRoutingMixin(_SessionMixinHost):
             for send in _normalize_sends(bus.sends).values():
                 if send.target in self.buses:
                     add_edge(b_node, ("bus", send.target))
+                elif send.sidechain_only and send.target in self.tracks:
+                    add_edge(b_node, ("track", send.target))
                 elif send.target == "master":
                     continue
                 else:
@@ -255,14 +259,14 @@ class _SessionRoutingMixin(_SessionMixinHost):
                 out[stage_idx] = pmap
         return out or None
 
-    def _resolve_active_mix_nodes(
+    def _resolve_mix_graph_nodes(
         self,
         needed_tracks: set[str] | None,
         needed_buses: set[str] | None,
         audible_tracks: set[str] | None,
         audible_buses: set[str] | None,
-    ) -> tuple[set[str], set[str], set[str], set[str]]:
-        # Solo-in-Place across both Tracks and Buses (including VCA mute/solo).
+    ) -> tuple[set[str], set[str], set[str], set[str], set[str], set[str]]:
+        """Resolve rendered (active) vs audible vs master-routed tracks and buses."""
         solo_tracks = {
             name for name in self.tracks if self._is_effectively_soloed("track", name)
         }
@@ -270,10 +274,50 @@ class _SessionRoutingMixin(_SessionMixinHost):
             name for name in self.buses if self._is_effectively_soloed("bus", name)
         }
         any_solo = bool(solo_tracks or solo_buses)
+        eff_audible_tracks: set[str]
+        eff_audible_buses: set[str]
         active_tracks: set[str]
         active_buses: set[str]
         tracks_to_master: set[str]
         buses_to_master: set[str]
+
+        fwd: dict[tuple[str, str], set[tuple[str, str]]] = {}
+        rev: dict[tuple[str, str], set[tuple[str, str]]] = {}
+
+        def _add_flow(u: tuple[str, str], v: tuple[str, str]) -> None:
+            fwd.setdefault(u, set()).add(v)
+            rev.setdefault(v, set()).add(u)
+
+        for t_name, t in self.tracks.items():
+            if self._is_effectively_muted("track", t_name):
+                continue
+            if (
+                t.bus != "master"
+                and t.bus in self.buses
+                and not self.buses[t.bus].is_aux
+            ):
+                _add_flow(("track", t_name), ("bus", t.bus))
+            for send in _normalize_sends(t.sends).values():
+                if not send.sidechain_only and send.target in self.buses:
+                    _add_flow(("track", t_name), ("bus", send.target))
+        from vibewhl.assembly._session_multiout import collect_multiout_dag_edges
+
+        for t_name, target_bus in collect_multiout_dag_edges(cast("Session", self)):
+            if not self._is_effectively_muted("track", t_name):
+                _add_flow(("track", t_name), ("bus", target_bus))
+        for b_name, b in self.buses.items():
+            if self._is_effectively_muted("bus", b_name):
+                continue
+            if (
+                b.output_bus is not None
+                and b.output_bus != "master"
+                and b.output_bus in self.buses
+            ):
+                _add_flow(("bus", b_name), ("bus", b.output_bus))
+            for send in _normalize_sends(b.sends).values():
+                if not send.sidechain_only and send.target in self.buses:
+                    _add_flow(("bus", b_name), ("bus", send.target))
+
         if needed_tracks is not None or needed_buses is not None:
             active_tracks = (
                 set(needed_tracks)
@@ -287,14 +331,16 @@ class _SessionRoutingMixin(_SessionMixinHost):
                 if needed_buses is not None
                 else {n for n in self.buses if not self._is_effectively_muted("bus", n)}
             )
-            tracks_to_master = (
+            eff_audible_tracks = (
                 set(audible_tracks)
                 if audible_tracks is not None
                 else set(active_tracks)
             )
-            buses_to_master = (
+            eff_audible_buses = (
                 set(audible_buses) if audible_buses is not None else set(active_buses)
             )
+            tracks_to_master = set(eff_audible_tracks)
+            buses_to_master = set(eff_audible_buses)
         elif not any_solo:
             active_tracks = {
                 n for n in self.tracks if not self._is_effectively_muted("track", n)
@@ -302,50 +348,28 @@ class _SessionRoutingMixin(_SessionMixinHost):
             active_buses = {
                 n for n in self.buses if not self._is_effectively_muted("bus", n)
             }
+            eff_audible_tracks = set(active_tracks)
+            eff_audible_buses = set(active_buses)
             tracks_to_master = set(active_tracks)
             buses_to_master = set(active_buses)
         else:
-            fwd: dict[tuple[str, str], set[tuple[str, str]]] = {}
-            rev: dict[tuple[str, str], set[tuple[str, str]]] = {}
-
-            def _add_flow(u: tuple[str, str], v: tuple[str, str]) -> None:
-                fwd.setdefault(u, set()).add(v)
-                rev.setdefault(v, set()).add(u)
-
-            for t_name, t in self.tracks.items():
-                if self._is_effectively_muted("track", t_name):
-                    continue
-                if (
-                    t.bus != "master"
-                    and t.bus in self.buses
-                    and not self.buses[t.bus].is_aux
-                ):
-                    _add_flow(("track", t_name), ("bus", t.bus))
-                for send in _normalize_sends(t.sends).values():
-                    if not send.sidechain_only and send.target in self.buses:
-                        _add_flow(("track", t_name), ("bus", send.target))
-            from vibewhl.assembly._session_multiout import collect_multiout_dag_edges
-
-            for t_name, target_bus in collect_multiout_dag_edges(cast("Session", self)):
-                if not self._is_effectively_muted("track", t_name):
-                    _add_flow(("track", t_name), ("bus", target_bus))
-            for b_name, b in self.buses.items():
-                if self._is_effectively_muted("bus", b_name):
-                    continue
-                if (
-                    b.output_bus is not None
-                    and b.output_bus != "master"
-                    and b.output_bus in self.buses
-                ):
-                    _add_flow(("bus", b_name), ("bus", b.output_bus))
-                for send in _normalize_sends(b.sends).values():
-                    if not send.sidechain_only and send.target in self.buses:
-                        _add_flow(("bus", b_name), ("bus", send.target))
+            solo_safe_tracks = {
+                n
+                for n, t in self.tracks.items()
+                if t.solo_safe and not self._is_effectively_muted("track", n)
+            }
+            solo_safe_buses = {
+                n
+                for n, b in self.buses.items()
+                if b.solo_safe and not self._is_effectively_muted("bus", n)
+            }
+            eff_solo_tracks = solo_tracks | solo_safe_tracks
+            eff_solo_buses = solo_buses | solo_safe_buses
 
             upstream_of_solo_bus: set[tuple[str, str]] = set()
             q = [
                 ("bus", bn)
-                for bn in solo_buses
+                for bn in eff_solo_buses
                 if not self._is_effectively_muted("bus", bn)
             ]
             while q:
@@ -359,12 +383,12 @@ class _SessionRoutingMixin(_SessionMixinHost):
             q2 = [
                 *(
                     ("track", tn)
-                    for tn in solo_tracks
+                    for tn in eff_solo_tracks
                     if not self._is_effectively_muted("track", tn)
                 ),
                 *(
                     ("bus", bn)
-                    for bn in solo_buses
+                    for bn in eff_solo_buses
                     if not self._is_effectively_muted("bus", bn)
                 ),
             ]
@@ -379,28 +403,32 @@ class _SessionRoutingMixin(_SessionMixinHost):
                 n
                 for n in self.tracks
                 if not self._is_effectively_muted("track", n)
-                and (n in solo_tracks or ("track", n) in upstream_of_solo_bus)
+                and (n in eff_solo_tracks or ("track", n) in upstream_of_solo_bus)
             }
             active_buses = {
                 n
                 for n in self.buses
                 if not self._is_effectively_muted("bus", n)
                 and (
-                    n in solo_buses
+                    n in eff_solo_buses
                     or ("bus", n) in upstream_of_solo_bus
                     or ("bus", n) in downstream_of_solo
                 )
             }
-            tracks_to_master = {n for n in active_tracks if n in solo_tracks}
+            eff_audible_tracks = set(active_tracks)
+            eff_audible_buses = set(active_buses)
+            tracks_to_master = {n for n in active_tracks if n in eff_solo_tracks}
             buses_to_master = {
                 n
                 for n in active_buses
-                if n in solo_buses or ("bus", n) in downstream_of_solo
+                if n in eff_solo_buses or ("bus", n) in downstream_of_solo
             }
 
-            # Fixed-point closure to keep sidechain triggers and sidechain_only send
-            # sources active for ducking without adding them to tracks_to_master or
-            # buses_to_master.
+        # Fixed-point closure: keep sidechain triggers and sidechain_only send
+        # sources (including muted ghost triggers and unsoloed sources) active
+        # for keying without adding them to audible or master sets.
+        if needed_tracks is None and needed_buses is None:
+
             def _pull_bus_upstream(bus_name: str) -> bool:
                 changed_local = False
                 q_up = [("bus", bus_name)]
@@ -444,16 +472,11 @@ class _SessionRoutingMixin(_SessionMixinHost):
                     if (
                         trig_kind in ("pre_fx", "post_fx")
                         and str(trig_val) in self.tracks
-                        and not self._is_effectively_muted("track", str(trig_val))
                         and str(trig_val) not in active_tracks
                     ):
                         active_tracks.add(str(trig_val))
                         sc_changed = True
-                    elif (
-                        trig_kind == "bus"
-                        and str(trig_val) in self.buses
-                        and not self._is_effectively_muted("bus", str(trig_val))
-                    ):
+                    elif trig_kind == "bus" and str(trig_val) in self.buses:
                         bn = str(trig_val)
                         if bn not in active_buses:
                             active_buses.add(bn)
@@ -461,23 +484,21 @@ class _SessionRoutingMixin(_SessionMixinHost):
                         if _pull_bus_upstream(bn):
                             sc_changed = True
                 for t_name, t in self.tracks.items():
-                    if t_name in active_tracks or self._is_effectively_muted(
-                        "track", t_name
-                    ):
+                    if t_name in active_tracks:
                         continue
                     if any(
-                        s.sidechain_only and s.target in active_buses
+                        s.sidechain_only
+                        and (s.target in active_buses or s.target in active_tracks)
                         for s in _normalize_sends(t.sends).values()
                     ):
                         active_tracks.add(t_name)
                         sc_changed = True
                 for b_name, b in self.buses.items():
-                    if b_name in active_buses or self._is_effectively_muted(
-                        "bus", b_name
-                    ):
+                    if b_name in active_buses:
                         continue
                     if any(
-                        s.sidechain_only and s.target in active_buses
+                        s.sidechain_only
+                        and (s.target in active_buses or s.target in active_tracks)
                         for s in _normalize_sends(b.sends).values()
                     ):
                         active_buses.add(b_name)
@@ -485,4 +506,25 @@ class _SessionRoutingMixin(_SessionMixinHost):
                         if _pull_bus_upstream(b_name):
                             sc_changed = True
 
-        return active_tracks, active_buses, tracks_to_master, buses_to_master
+        return (
+            active_tracks,
+            active_buses,
+            eff_audible_tracks,
+            eff_audible_buses,
+            tracks_to_master,
+            buses_to_master,
+        )
+
+    def _resolve_active_mix_nodes(
+        self,
+        needed_tracks: set[str] | None,
+        needed_buses: set[str] | None,
+        audible_tracks: set[str] | None,
+        audible_buses: set[str] | None,
+    ) -> tuple[set[str], set[str], set[str], set[str]]:
+        active_t, active_b, _, _, to_master_t, to_master_b = (
+            self._resolve_mix_graph_nodes(
+                needed_tracks, needed_buses, audible_tracks, audible_buses
+            )
+        )
+        return active_t, active_b, to_master_t, to_master_b

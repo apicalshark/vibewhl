@@ -406,3 +406,36 @@ class Timeline(BaseModel):
 
     def note_duration_samples(self, note: NoteEvent) -> int:
         return self.seconds_to_samples(self.note_duration_seconds(note))
+
+    def insert_time(self, at_beat: float, delta_beats: float) -> Timeline:
+        """Shift tempo points and meter changes at or after ``at_beat`` forward by ``delta_beats``."""
+        at_b = float(at_beat)
+        delta_b = float(delta_beats)
+        if delta_b <= 0.0:
+            return self
+        if self.tempo_points:
+            shifted: list[tuple[float, float]] = []
+            for b, val in self.tempo_points:
+                shifted.append((b + delta_b if b >= at_b - 1e-9 else b, val))
+            self.tempo_points = shifted
+        if self.meter_map is not None:
+            self.meter_map = self.meter_map.insert_time(at_b, delta_b)
+        return self
+
+    def delete_range(self, start_beat: float, end_beat: float) -> Timeline:
+        """Remove tempo points inside ``(start_beat, end_beat)`` and shift later points earlier."""
+        s_b = float(start_beat)
+        e_b = float(end_beat)
+        delta_b = e_b - s_b
+        if delta_b <= 0.0:
+            return self
+        if self.tempo_points:
+            kept: list[tuple[float, float]] = []
+            for b, val in self.tempo_points:
+                if s_b < b < e_b:
+                    continue
+                kept.append((max(0.0, b - delta_b) if b >= e_b - 1e-9 else b, val))
+            self.tempo_points = kept
+        if self.meter_map is not None:
+            self.meter_map = self.meter_map.delete_range(s_b, e_b)
+        return self

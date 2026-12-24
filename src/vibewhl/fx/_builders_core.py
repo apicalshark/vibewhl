@@ -76,12 +76,60 @@ def _run_faust_de_esser(
     ratio: float,
     attack_ms: float,
     release_ms: float,
+    *,
+    sidechain: AudioBuffer | None = None,
 ) -> AudioBuffer:
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
 
     # Set crossover slightly below target sibilance frequency so target sits cleanly in high band.
     split_hz = float(np.clip(freq_hz * 0.65, 2000.0, 10000.0))
+
+    if sidechain is not None:
+        from scipy import signal
+
+        from vibewhl.core.dsp import safe_sosfilt
+
+        x = buf.data.astype(np.float64)
+        sc_x = sidechain.pad_or_trim(buf.num_samples).data.astype(np.float64)
+        lp_sos = signal.butter(
+            2, split_hz, btype="lowpass", fs=SAMPLE_RATE, output="sos"
+        )
+        hp_sos = signal.butter(
+            2, split_hz, btype="highpass", fs=SAMPLE_RATE, output="sos"
+        )
+        lr_lp = np.vstack((lp_sos, lp_sos))
+        lr_hp = np.vstack((hp_sos, hp_sos))
+        lo = safe_sosfilt(lr_lp, x, axis=1)
+        hi = safe_sosfilt(lr_hp, x, axis=1)
+        sc_hi = safe_sosfilt(lr_hp, sc_x, axis=1)
+        n = buf.num_samples
+        hop = 32
+        n_blocks = (n + hop - 1) // hop
+        pad = n_blocks * hop - n
+        sc_pad = np.pad(sc_hi, ((0, 0), (0, pad))) if pad else sc_hi
+        blk_peak = np.max(np.abs(sc_pad).reshape(2, n_blocks, hop), axis=(0, 2))
+        dt = hop / float(SAMPLE_RATE)
+        att_c = float(np.exp(-dt / max(1e-5, attack_ms * 1e-3)))
+        rel_c = float(np.exp(-dt / max(1e-5, release_ms * 1e-3)))
+        env = np.empty(n_blocks, dtype=np.float64)
+        cur = 0.0
+        for i in range(n_blocks):
+            v = float(blk_peak[i])
+            cur = (
+                att_c * cur + (1.0 - att_c) * v
+                if v > cur
+                else rel_c * cur + (1.0 - rel_c) * v
+            )
+            env[i] = cur
+        env_db = 20.0 * np.log10(np.maximum(env, 1e-12))
+        over_db = np.maximum(0.0, env_db - float(threshold_db))
+        gr_db = -over_db * (1.0 - 1.0 / max(1.0, float(ratio)))
+        centers = (np.arange(n_blocks, dtype=np.float64) + 0.5) * hop
+        gain = np.power(
+            10.0, np.interp(np.arange(n, dtype=np.float64), centers, gr_db) / 20.0
+        )
+        return AudioBuffer((lo + hi * gain[np.newaxis, :]).astype(np.float32))
 
     params = {
         "split_hz": split_hz,
@@ -267,6 +315,7 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
         makeup_db: float | Sequence[float] = 0.0,
         bypass: bool | Sequence[bool] = False,
         mix: float = 1.0,
+        sidechain: AudioBuffer | None = None,
     ) -> FXChain:
         """Parametric 2-to-4-band LR4 multiband compressor with per-band controls."""
         _ext_fx._resolve_mbc_config(
@@ -292,6 +341,7 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
                 makeup_db=makeup_db,
                 bypass=bypass,
                 mix=mix,
+                sidechain=sidechain,
             )
         )
 
@@ -591,6 +641,8 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
             float,
             Param(min=5.0, max=500.0, unit="ms", description="De-esser release time"),
         ] = 40.0,
+        *,
+        sidechain: AudioBuffer | None = None,
     ) -> FXChain:
         """Split-band Faust de-esser attenuating sibilance while preserving low/mid body."""
         freq_hz = validate_hz("freq_hz", freq_hz)
@@ -613,6 +665,7 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
                 ratio=ratio,
                 attack_ms=attack_ms,
                 release_ms=release_ms,
+                sidechain=sidechain,
             )
         )
 

@@ -57,6 +57,9 @@ ALLOWED_MIDI_FX_STAGES: frozenset[str] = frozenset(
         "chord_stacks",
         "rhythm_generator",
         "cc_modulator",
+        "quantize",
+        "groove",
+        "mpe_expression",
     }
 )
 
@@ -3692,10 +3695,12 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
     def strum(
         self,
         *,
-        spread_beats: float = 0.06,
+        spread_beats: Annotated[float, Param(min=0.0, max=4.0, unit="beats")] = 0.06,
         direction: Literal["down", "up", "alternate", "random"] = "down",
-        velocity_ramp: float = -0.08,
-        chord_window_beats: float = 0.02,
+        velocity_ramp: Annotated[float, Param(min=-1.0, max=1.0)] = -0.08,
+        chord_window_beats: Annotated[
+            float, Param(min=0.0, max=1.0, unit="beats")
+        ] = 0.02,
         preserve_end: bool = True,
         seed: int | None = None,
         enabled: bool = True,
@@ -3730,16 +3735,16 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         *,
         key: Key | str = "C",
         mode: str = "minor",
-        bars: float = 2.0,
-        beats_per_bar: float = 4.0,
-        step_beats: float = 0.5,
-        density: float = 0.7,
-        low_pitch: int = 60,
-        high_pitch: int = 79,
-        max_leap: int = 5,
-        velocity: int = 96,
-        gate: float = 0.85,
-        channel: int = 0,
+        bars: Annotated[float, Param(min=0.25, unit="bars")] = 2.0,
+        beats_per_bar: Annotated[float, Param(min=1.0, max=32.0)] = 4.0,
+        step_beats: Annotated[float, Param(min=1e-4, unit="beats")] = 0.5,
+        density: Annotated[float, Param(min=0.0, max=1.0)] = 0.7,
+        low_pitch: Annotated[int, Param(min=0, max=127, unit="midi")] = 60,
+        high_pitch: Annotated[int, Param(min=0, max=127, unit="midi")] = 79,
+        max_leap: Annotated[int, Param(min=1, max=48, unit="semitones")] = 5,
+        velocity: Annotated[int, Param(min=1, max=127)] = 96,
+        gate: Annotated[float, Param(min=0.05, max=2.0, unit="ratio")] = 0.85,
+        channel: Annotated[int, Param(min=0, max=15)] = 0,
         merge: bool = False,
         seed: int | None = None,
         enabled: bool = True,
@@ -3792,9 +3797,9 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         scale_degrees: Sequence[int] | None = None,
         key: Key | str = "C",
         mode: str = "major",
-        spread_octaves: int = 0,
-        drop_voicing: int = 0,
-        velocity_scale: float = 0.9,
+        spread_octaves: Annotated[int, Param(min=0, max=4)] = 0,
+        drop_voicing: Annotated[int, Param(min=0, max=4)] = 0,
+        velocity_scale: Annotated[float, Param(min=0.0, max=2.0)] = 0.9,
         include_root: bool = True,
         enabled: bool = True,
         name: str | None = None,
@@ -3834,17 +3839,17 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         self,
         *,
         pattern: Sequence[int | float] | str | None = None,
-        steps: int = 16,
-        pulses: int = 5,
-        step_beats: float = 0.25,
-        bars: float = 1.0,
-        beats_per_bar: float = 4.0,
-        pitch: int = 36,
-        velocity: int = 100,
-        accent_velocity: int = 120,
-        gate: float = 0.8,
-        density: float = 1.0,
-        channel: int = 0,
+        steps: Annotated[int, Param(min=1, max=256)] = 16,
+        pulses: Annotated[int, Param(min=0, max=256)] = 5,
+        step_beats: Annotated[float, Param(min=1e-4, unit="beats")] = 0.25,
+        bars: Annotated[float, Param(min=0.25, unit="bars")] = 1.0,
+        beats_per_bar: Annotated[float, Param(min=1.0, max=32.0)] = 4.0,
+        pitch: Annotated[int, Param(min=0, max=127, unit="midi")] = 36,
+        velocity: Annotated[int, Param(min=1, max=127)] = 100,
+        accent_velocity: Annotated[int, Param(min=1, max=127)] = 120,
+        gate: Annotated[float, Param(min=0.05, max=2.0, unit="ratio")] = 0.8,
+        density: Annotated[float, Param(min=0.0, max=1.0)] = 1.0,
+        channel: Annotated[int, Param(min=0, max=15)] = 0,
         merge: bool = False,
         seed: int | None = None,
         enabled: bool = True,
@@ -3900,18 +3905,18 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
     def cc_modulator(
         self,
         *,
-        controller: int = 1,
+        controller: Annotated[int, Param(min=0, max=127)] = 1,
         waveform: Literal["sine", "tri", "saw", "square", "sh"] = "sine",
-        rate_beats: float = 4.0,
-        min_value: int = 0,
-        max_value: int = 127,
-        step_beats: float = 0.25,
-        start_beat: float = 0.0,
-        end_beat: float | None = None,
-        phase: float = 0.0,
-        channel: int = 0,
+        rate_beats: Annotated[float, Param(min=1e-4, unit="beats")] = 4.0,
+        min_value: Annotated[int, Param(min=0, max=127)] = 0,
+        max_value: Annotated[int, Param(min=0, max=127)] = 127,
+        step_beats: Annotated[float, Param(min=1e-4, unit="beats")] = 0.25,
+        start_beat: Annotated[float, Param(min=0.0, unit="beats")] = 0.0,
+        end_beat: Annotated[float | None, Param(min=0.0, unit="beats")] = None,
+        phase: Annotated[float, Param(min=0.0, max=1.0)] = 0.0,
+        channel: Annotated[int, Param(min=0, max=15)] = 0,
         emit_pitch_bend: bool = False,
-        semitone_range: float = 2.0,
+        semitone_range: Annotated[float, Param(min=0.0, max=48.0)] = 2.0,
         merge: bool = True,
         seed: int | None = None,
         enabled: bool = True,
@@ -4171,3 +4176,155 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             if "seed" not in sig.parameters and stage_seed is not None:
                 chain.stages[-1].set_seed(int(stage_seed))
         return chain
+
+    def quantize(
+        self,
+        *,
+        grid_beats: Annotated[float, Param(min=1e-4, unit="beats")] = 0.25,
+        strength: Annotated[float, Param(min=0.0, max=1.0)] = 1.0,
+        swing: Annotated[float, Param(min=-1.0, max=1.0)] = 0.0,
+        quantize_end: bool = False,
+        sensitivity: Annotated[float, Param(min=0.0, max=1.0)] = 1.0,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Quantize note timing with swing, note-end snapping, and sensitivity window."""
+        from vibewhl.theory.groove import quantize_notes
+
+        g_val = float(grid_beats)
+        if g_val <= 0.0:
+            raise ParameterValidationError(
+                f"quantize grid_beats must be > 0, got {grid_beats}"
+            )
+        params: dict[str, Any] = {
+            "grid_beats": g_val,
+            "strength": float(np.clip(strength, 0.0, 1.0)),
+            "swing": float(np.clip(swing, -1.0, 1.0)),
+            "quantize_end": bool(quantize_end),
+            "sensitivity": float(np.clip(sensitivity, 0.0, 1.0)),
+        }
+
+        def _fn(
+            notes: list[NoteEvent],
+            *,
+            grid_beats: float,
+            strength: float,
+            swing: float,
+            quantize_end: bool,
+            sensitivity: float,
+            seed: int = 0,
+        ) -> list[NoteEvent]:
+            _ = seed
+            return quantize_notes(
+                notes,
+                grid_beats=float(grid_beats),
+                strength=float(strength),
+                swing=float(swing),
+                quantize_end=bool(quantize_end),
+                sensitivity=float(sensitivity),
+            )
+
+        return self._add_builtin(_fn, "quantize", params, enabled=enabled, name=name)
+
+    def groove(
+        self,
+        *,
+        groove: str = "mpc_swing",
+        quantize: Annotated[float, Param(min=0.0, max=1.0)] = 0.0,
+        global_amount: Annotated[float, Param(min=0.0, max=2.0)] = 1.0,
+        beats_per_bar: Annotated[int, Param(min=1, max=32)] = 4,
+        seed: int | None = None,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Apply a named :class:`GrooveTemplate` preset to incoming MIDI notes."""
+        from vibewhl.theory.groove import apply_groove
+
+        params: dict[str, Any] = {
+            "groove": str(groove),
+            "quantize": float(np.clip(quantize, 0.0, 1.0)),
+            "global_amount": float(np.clip(global_amount, 0.0, 2.0)),
+            "beats_per_bar": max(1, int(beats_per_bar)),
+        }
+
+        def _fn(
+            notes: list[NoteEvent],
+            *,
+            groove: str,
+            quantize: float,
+            global_amount: float,
+            beats_per_bar: int,
+            seed: int = 0,
+        ) -> list[NoteEvent]:
+            if not notes:
+                return notes
+            return apply_groove(
+                notes,
+                str(groove),
+                beats_per_bar=int(beats_per_bar),
+                quantize=float(quantize),
+                global_amount=float(global_amount),
+                seed=int(seed),
+            )
+
+        return self._add_builtin(
+            _fn, "groove", params, enabled=enabled, name=name, seed=seed
+        )
+
+    def mpe_expression(
+        self,
+        *,
+        pitch_bend_scale: Annotated[float, Param(min=0.0, max=4.0)] = 1.0,
+        pitch_bend_offset: Annotated[float, Param(min=-24.0, max=24.0)] = 0.0,
+        timbre_scale: Annotated[float, Param(min=0.0, max=4.0)] = 1.0,
+        timbre_offset: Annotated[float, Param(min=-1.0, max=1.0)] = 0.0,
+        pressure_scale: Annotated[float, Param(min=0.0, max=4.0)] = 1.0,
+        pressure_offset: Annotated[float, Param(min=-1.0, max=1.0)] = 0.0,
+        pan_spread: Annotated[float, Param(min=0.0, max=1.0)] = 0.0,
+        assign_mpe_channels: bool = False,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Transform per-note MPE expression fields and optionally assign MPE member channels."""
+        from vibewhl.core.midi_fx_rack import apply_mpe_expression
+
+        params: dict[str, Any] = {
+            "pitch_bend_scale": float(pitch_bend_scale),
+            "pitch_bend_offset": float(pitch_bend_offset),
+            "timbre_scale": float(timbre_scale),
+            "timbre_offset": float(timbre_offset),
+            "pressure_scale": float(pressure_scale),
+            "pressure_offset": float(pressure_offset),
+            "pan_spread": float(pan_spread),
+            "assign_mpe_channels": bool(assign_mpe_channels),
+        }
+
+        def _fn(
+            notes: list[NoteEvent],
+            *,
+            pitch_bend_scale: float,
+            pitch_bend_offset: float,
+            timbre_scale: float,
+            timbre_offset: float,
+            pressure_scale: float,
+            pressure_offset: float,
+            pan_spread: float,
+            assign_mpe_channels: bool,
+            seed: int = 0,
+        ) -> list[NoteEvent]:
+            _ = seed
+            return apply_mpe_expression(
+                notes,
+                pitch_bend_scale=pitch_bend_scale,
+                pitch_bend_offset=pitch_bend_offset,
+                timbre_scale=timbre_scale,
+                timbre_offset=timbre_offset,
+                pressure_scale=pressure_scale,
+                pressure_offset=pressure_offset,
+                pan_spread=pan_spread,
+                assign_mpe_channels=assign_mpe_channels,
+            )
+
+        return self._add_builtin(
+            _fn, "mpe_expression", params, enabled=enabled, name=name
+        )

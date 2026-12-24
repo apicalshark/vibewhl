@@ -1251,3 +1251,139 @@ def rebase_warp_markers(
             rebased.append((max(0.0, float(s - src_lo)), float(d - lo)))
     rebased.append((max(0.0, float(src_hi - src_lo)), float(hi - lo)))
     return src_lo, src_hi, rebased
+
+
+_GRID_DIVISION_BEATS: dict[str, float] = {
+    "1/1": 4.0,
+    "1/2": 2.0,
+    "1/4": 1.0,
+    "1/8": 0.5,
+    "1/16": 0.25,
+    "1/32": 0.125,
+    "1/64": 0.0625,
+    "1/2t": 4.0 / 3.0,
+    "1/4t": 2.0 / 3.0,
+    "1/8t": 1.0 / 3.0,
+    "1/16t": 1.0 / 6.0,
+    "1/32t": 1.0 / 12.0,
+}
+
+
+def parse_quantize_grid(grid: float | str) -> float:
+    """Resolve a numeric beat grid or division string (e.g. ``'1/16'``, ``'1/8T'``) into beats."""
+    if isinstance(grid, str):
+        key = grid.strip().lower().replace(" ", "")
+        if key in _GRID_DIVISION_BEATS:
+            return _GRID_DIVISION_BEATS[key]
+        from vibewhl.core.errors import ParameterValidationError
+
+        raise ParameterValidationError(
+            f"Unknown quantize grid {grid!r}. Expected a positive float or one of: "
+            f"{', '.join(sorted(_GRID_DIVISION_BEATS))}"
+        )
+    val = float(grid)
+    if not math.isfinite(val) or val <= 0.0:
+        from vibewhl.core.errors import ParameterValidationError
+
+        raise ParameterValidationError(
+            f"Quantize grid must be finite and > 0, got {grid!r}"
+        )
+    return val
+
+
+def quantize_audio_warp_markers(
+    buf: AudioBuffer,
+    *,
+    grid: float | str = 0.25,
+    bpm: float = 120.0,
+    timeline: Timeline | None = None,
+    amount: float = 1.0,
+    groove: object | None = None,
+    swing: float = 0.0,
+    sensitivity: float = 0.5,
+    min_gap_ms: float = 45.0,
+    threshold_db: float = -34.0,
+    start_beat: float = 0.0,
+) -> list[WarpMarker]:
+    """Generate beat-anchored :class:`WarpMarker` points quantizing transients in ``buf`` to ``grid``.
+
+    Supports straight and triplet grid divisions (e.g. ``0.25``, ``'1/16'``, ``'1/8T'``),
+    quantization ``amount`` in ``[0.0, 1.0]``, ``swing`` in ``[-1.0, 1.0]``, and optional
+    :class:`~vibewhl.theory.groove.GrooveTemplate` timing offsets.
+    """
+    from vibewhl.core.errors import ParameterValidationError
+    from vibewhl.core.stems import analyze_drum_transients
+
+    grid_beats = parse_quantize_grid(grid)
+    amt = float(amount)
+    if not math.isfinite(amt) or amt < 0.0 or amt > 1.0:
+        raise ParameterValidationError(f"amount must be in [0.0, 1.0], got {amount!r}")
+    sw = float(swing)
+    if not math.isfinite(sw) or sw < -1.0 or sw > 1.0:
+        raise ParameterValidationError(f"swing must be in [-1.0, 1.0], got {swing!r}")
+
+    sr = int(buf.sample_rate)
+    dur_sec = buf.num_samples / float(sr) if sr > 0 else 0.0
+    bpm_f = float(timeline.bpm) if timeline is not None else max(20.0, float(bpm))
+    if dur_sec <= 1e-6:
+        return [WarpMarker(0.0, 0.0), WarpMarker(1e-4, 1e-4)]
+
+    def _sec_to_rel_beat(t_sec: float) -> float:
+        if timeline is not None:
+            t0 = float(timeline.beats_to_seconds(float(start_beat)))
+            return max(
+                0.0, float(timeline.seconds_to_beats(t0 + t_sec)) - float(start_beat)
+            )
+        return max(0.0, t_sec * bpm_f / 60.0)
+
+    total_beats = max(1e-4, _sec_to_rel_beat(dur_sec))
+    analysis = analyze_drum_transients(
+        buf,
+        bpm=bpm_f,
+        threshold_db=threshold_db,
+        min_gap_ms=min_gap_ms,
+        sensitivity=sensitivity,
+    )
+
+    groove_offsets: Sequence[float] | None = None
+    groove_grid = grid_beats
+    if groove is not None:
+        raw_offs = getattr(groove, "timing_offsets", None) or getattr(
+            groove, "offsets", None
+        )
+        if raw_offs is not None:
+            groove_offsets = [float(x) for x in raw_offs]
+        g_grid = getattr(groove, "grid_beats", None) or getattr(groove, "grid", None)
+        if g_grid is not None and float(g_grid) > 0:
+            groove_grid = float(g_grid)
+
+    markers: list[WarpMarker] = [WarpMarker(0.0, 0.0)]
+    min_step_sec = 0.005
+    min_step_beat = 0.01
+
+    for hit in analysis.hits:
+        src_s = float(hit.time_sec)
+        if (
+            src_s <= markers[-1].source_sec + min_step_sec
+            or src_s >= dur_sec - min_step_sec
+        ):
+            continue
+        cur_beat = _sec_to_rel_beat(src_s)
+        step_idx = round(cur_beat / grid_beats)
+        snapped = float(step_idx) * grid_beats
+        if abs(sw) > 1e-9 and (step_idx % 2 == 1):
+            snapped += sw * (grid_beats * 0.5)
+        if groove_offsets:
+            g_idx = round(snapped / groove_grid) % len(groove_offsets)
+            snapped += groove_offsets[g_idx]
+        target_beat = cur_beat + amt * (snapped - cur_beat)
+        target_beat = max(
+            markers[-1].dest_beat + min_step_beat,
+            min(total_beats - min_step_beat, target_beat),
+        )
+        if target_beat > markers[-1].dest_beat + 1e-6:
+            markers.append(WarpMarker(round(src_s, 6), round(target_beat, 6)))
+
+    end_beat = max(markers[-1].dest_beat + min_step_beat, total_beats)
+    markers.append(WarpMarker(round(dur_sec, 6), round(end_beat, 6)))
+    return markers

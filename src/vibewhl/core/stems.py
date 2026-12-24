@@ -18,8 +18,9 @@ from scipy.ndimage import median_filter
 from scipy.signal import istft, stft
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.errors import MissingDependencyError, ParameterValidationError
 
-StemMode = Literal["2stem", "4stem"]
+StemMode = Literal["2stem", "4stem", "6stem"]
 DrumClass = Literal["kick", "snare", "hat", "perc"]
 
 DRUM_CLASS_MIDI_NOTES: dict[DrumClass, int] = {
@@ -58,6 +59,14 @@ class StemSeparationResult:
     @property
     def other(self) -> AudioBuffer | None:
         return self.stems.get("other")
+
+    @property
+    def guitar(self) -> AudioBuffer | None:
+        return self.stems.get("guitar")
+
+    @property
+    def piano(self) -> AudioBuffer | None:
+        return self.stems.get("piano")
 
 
 @runtime_checkable
@@ -111,18 +120,21 @@ def _dsp_separate_stems(
 
     Guaranteed exact energy-preserving sum: ``sum(stems.values()) ≈ buf``.
     """
-    if mode not in ("2stem", "4stem"):
-        raise ValueError(f"mode must be '2stem' or '4stem', got {mode!r}")
+    if mode not in ("2stem", "4stem", "6stem"):
+        raise ParameterValidationError(
+            f"mode must be '2stem', '4stem', or '6stem', got {mode!r}"
+        )
 
     sr = int(buf.sample_rate)
     stereo = _ensure_stereo(buf.data)
     n_samples = stereo.shape[1]
     if n_samples == 0:
-        keys = (
-            ("vocals", "accompaniment")
-            if mode == "2stem"
-            else ("drums", "bass", "vocals", "other")
-        )
+        if mode == "2stem":
+            keys: tuple[str, ...] = ("vocals", "accompaniment")
+        elif mode == "6stem":
+            keys = ("drums", "bass", "vocals", "guitar", "piano", "other")
+        else:
+            keys = ("drums", "bass", "vocals", "other")
         return StemSeparationResult(
             stems={
                 k: AudioBuffer(np.zeros((2, 0), dtype=np.float32), sr) for k in keys
@@ -191,8 +203,11 @@ def _dsp_separate_stems(
         out[:, :ln] = x[:, :ln]
         return AudioBuffer(out, sr)
 
+    # Tightened center-coherence (squared) suppresses stereo accompaniment bleed in vocals
+    vocal_center = center_ratio * center_ratio
+
     if mode == "2stem":
-        mask_voc = np.clip(mask_harm * center_ratio * vocal_band, f32_zero, f32_one)
+        mask_voc = np.clip(mask_harm * vocal_center * vocal_band, f32_zero, f32_one)
         vocals_buf = _reconstruct(mask_voc)
         acc_data = (stereo - vocals_buf.data).astype(np.float32, copy=False)
         return StemSeparationResult(
@@ -205,11 +220,60 @@ def _dsp_separate_stems(
             sample_rate=sr,
         )
 
-    # 4-stem: normalize weights so masks sum strictly to 1.0 at every TF bin,
-    # then derive "other" via exact time-domain subtraction (25% fewer ISTFTs).
     w_drums = mask_perc
     w_bass = mask_harm * bass_band * (f32_half + f32_half * center_ratio)
-    w_vocals = mask_harm * (f32_one - bass_band) * vocal_band * center_ratio
+    w_vocals = mask_harm * (f32_one - bass_band) * vocal_band * vocal_center
+
+    if mode == "6stem":
+        # Spectral-spatial partition of non-vocal harmonic accompaniment into guitar / piano / other
+        rem_harm = np.maximum(
+            f32_zero, mask_harm * (f32_one - bass_band) * (f32_one - vocal_center)
+        )
+        guitar_band = np.clip(
+            (f - np.float32(220.0)) / np.float32(180.0), f32_zero, f32_one
+        ) * np.clip((np.float32(4800.0) - f) / np.float32(1200.0), f32_zero, f32_one)
+        piano_band = np.clip(
+            (f - np.float32(120.0)) / np.float32(140.0), f32_zero, f32_one
+        ) * np.clip((np.float32(3600.0) - f) / np.float32(1200.0), f32_zero, f32_one)
+        side_ratio = np.clip(f32_one - center_ratio, f32_zero, f32_one)
+        w_guitar = rem_harm * guitar_band * side_ratio
+        w_piano = rem_harm * piano_band * (f32_one - side_ratio)
+        w_other = np.maximum(
+            f32_zero, f32_one - w_drums - w_bass - w_vocals - w_guitar - w_piano
+        )
+        inv_w_sum = f32_one / (
+            w_drums + w_bass + w_vocals + w_guitar + w_piano + w_other + f32_eps
+        )
+
+        drums_buf = _reconstruct(w_drums * inv_w_sum)
+        bass_buf = _reconstruct(w_bass * inv_w_sum)
+        vocals_buf = _reconstruct(w_vocals * inv_w_sum)
+        guitar_buf = _reconstruct(w_guitar * inv_w_sum)
+        piano_buf = _reconstruct(w_piano * inv_w_sum)
+        other_data = (
+            stereo
+            - drums_buf.data
+            - bass_buf.data
+            - vocals_buf.data
+            - guitar_buf.data
+            - piano_buf.data
+        ).astype(np.float32, copy=False)
+        return StemSeparationResult(
+            stems={
+                "drums": drums_buf,
+                "bass": bass_buf,
+                "vocals": vocals_buf,
+                "guitar": guitar_buf,
+                "piano": piano_buf,
+                "other": AudioBuffer(other_data, sr),
+            },
+            mode="6stem",
+            backend="dsp",
+            sample_rate=sr,
+        )
+
+    # 4-stem: normalize weights so masks sum strictly to 1.0 at every TF bin,
+    # then derive "other" via exact time-domain subtraction (25% fewer ISTFTs).
     w_other = np.maximum(f32_zero, f32_one - w_drums - w_bass - w_vocals)
     inv_w_sum = f32_one / (w_drums + w_bass + w_vocals + w_other + f32_eps)
 
@@ -256,17 +320,182 @@ class _LibrosaHPSSStemBackend:
         buf: AudioBuffer,
         *,
         mode: StemMode = "4stem",
+        n_fft: int = 2048,
+        hop_length: int = 512,
+        margin: float = 2.0,
         **kwargs: Any,
     ) -> StemSeparationResult:
-        # Lazy import librosa only when explicitly requested
-        import librosa  # noqa: F401
+        if mode not in ("2stem", "4stem", "6stem"):
+            raise ParameterValidationError(
+                f"mode must be '2stem', '4stem', or '6stem', got {mode!r}"
+            )
+        import librosa
 
-        return _dsp_separate_stems(buf, mode=mode, **kwargs)
+        sr = int(buf.sample_rate)
+        stereo = _ensure_stereo(buf.data)
+        n_samples = stereo.shape[1]
+        if n_samples == 0:
+            res = _dsp_separate_stems(buf, mode=mode)
+            return StemSeparationResult(
+                stems=res.stems, mode=mode, backend="librosa", sample_rate=sr
+            )
+
+        nperseg = min(int(n_fft), max(64, n_samples))
+        hop = min(int(hop_length), max(1, nperseg // 2))
+        s_l = librosa.stft(stereo[0], n_fft=nperseg, hop_length=hop)
+        s_r = librosa.stft(stereo[1], n_fft=nperseg, hop_length=hop)
+        mag = 0.5 * (np.abs(s_l) + np.abs(s_r))
+        h_mask, p_mask = librosa.decompose.hpss(
+            mag, margin=max(1.0, float(margin)), mask=True
+        )
+        h_mask = h_mask.astype(np.float32, copy=False)
+        p_mask = p_mask.astype(np.float32, copy=False)
+
+        def _inv(mask: np.ndarray) -> AudioBuffer:
+            xl = librosa.istft(s_l * mask, hop_length=hop, length=n_samples)
+            xr = librosa.istft(s_r * mask, hop_length=hop, length=n_samples)
+            return AudioBuffer(np.stack([xl, xr], axis=0).astype(np.float32), sr)
+
+        freqs = librosa.fft_frequencies(sr=sr, n_fft=nperseg).astype(np.float32)[
+            :, None
+        ]
+        z_mid = 0.5 * (s_l + s_r)
+        z_side = 0.5 * (s_l - s_r)
+        center = np.clip(
+            (np.abs(z_mid) ** 2) / ((np.abs(z_mid) + np.abs(z_side)) ** 2 + 1e-10),
+            0.0,
+            1.0,
+        ).astype(np.float32)
+        vocal_band = np.clip((freqs - 160.0) / 140.0, 0.0, 1.0) * np.clip(
+            (7500.0 - freqs) / 2000.0, 0.0, 1.0
+        )
+        bass_band = np.clip((260.0 - freqs) / 120.0, 0.0, 1.0)
+        voc_center = center * center
+
+        if mode == "2stem":
+            vocals_buf = _inv(np.clip(h_mask * voc_center * vocal_band, 0.0, 1.0))
+            acc_data = (stereo - vocals_buf.data).astype(np.float32, copy=False)
+            return StemSeparationResult(
+                stems={
+                    "vocals": vocals_buf,
+                    "accompaniment": AudioBuffer(acc_data, sr),
+                },
+                mode="2stem",
+                backend="librosa",
+                sample_rate=sr,
+            )
+
+        w_drums = p_mask
+        w_bass = h_mask * bass_band * (0.5 + 0.5 * center)
+        w_vocals = h_mask * (1.0 - bass_band) * vocal_band * voc_center
+        if mode == "6stem":
+            rem_h = np.maximum(0.0, h_mask * (1.0 - bass_band) * (1.0 - voc_center))
+            w_guitar = rem_h * (1.0 - center)
+            w_piano = rem_h * center
+            w_other = np.maximum(
+                0.0, 1.0 - w_drums - w_bass - w_vocals - w_guitar - w_piano
+            )
+            inv_s = 1.0 / (
+                w_drums + w_bass + w_vocals + w_guitar + w_piano + w_other + 1e-10
+            )
+            drums_b = _inv(w_drums * inv_s)
+            bass_b = _inv(w_bass * inv_s)
+            vocals_b = _inv(w_vocals * inv_s)
+            guitar_b = _inv(w_guitar * inv_s)
+            piano_b = _inv(w_piano * inv_s)
+            other_d = (
+                stereo
+                - drums_b.data
+                - bass_b.data
+                - vocals_b.data
+                - guitar_b.data
+                - piano_b.data
+            ).astype(np.float32, copy=False)
+            return StemSeparationResult(
+                stems={
+                    "drums": drums_b,
+                    "bass": bass_b,
+                    "vocals": vocals_b,
+                    "guitar": guitar_b,
+                    "piano": piano_b,
+                    "other": AudioBuffer(other_d, sr),
+                },
+                mode="6stem",
+                backend="librosa",
+                sample_rate=sr,
+            )
+
+        w_other = np.maximum(0.0, 1.0 - w_drums - w_bass - w_vocals)
+        inv_s = 1.0 / (w_drums + w_bass + w_vocals + w_other + 1e-10)
+        drums_b = _inv(w_drums * inv_s)
+        bass_b = _inv(w_bass * inv_s)
+        vocals_b = _inv(w_vocals * inv_s)
+        other_d = (stereo - drums_b.data - bass_b.data - vocals_b.data).astype(
+            np.float32, copy=False
+        )
+        return StemSeparationResult(
+            stems={
+                "drums": drums_b,
+                "bass": bass_b,
+                "vocals": vocals_b,
+                "other": AudioBuffer(other_d, sr),
+            },
+            mode="4stem",
+            backend="librosa",
+            sample_rate=sr,
+        )
+
+
+class _NeuralSixStemBackend:
+    """Optional on-demand neural 6-stem backend (requires optional ``demucs`` + ``torch``)."""
+
+    name = "neural"
+
+    def separate(
+        self,
+        buf: AudioBuffer,
+        *,
+        mode: StemMode = "6stem",
+        model: str = "htdemucs_6s",
+        device: str = "cpu",
+        **kwargs: Any,
+    ) -> StemSeparationResult:
+        try:
+            import torch  # type: ignore[import-not-found]
+            from demucs.apply import apply_model  # type: ignore[import-not-found]
+            from demucs.pretrained import get_model  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise MissingDependencyError(
+                "Neural 6-stem separation requires optional 'demucs' and 'torch' packages. "
+                "Install them (e.g. `uv pip install demucs torch`) or use backend='dsp' / backend='librosa'."
+            ) from exc
+
+        net = get_model(model)
+        net.to(device)
+        net.eval()
+        stereo = _ensure_stereo(buf.data)
+        wav = torch.from_numpy(stereo).unsqueeze(0).to(device)
+        with torch.no_grad():
+            est = apply_model(net, wav, device=device)[0].cpu().numpy()
+        stems = {
+            name: AudioBuffer(
+                np.ascontiguousarray(est[idx], dtype=np.float32), int(buf.sample_rate)
+            )
+            for idx, name in enumerate(net.sources)
+        }
+        return StemSeparationResult(
+            stems=stems,
+            mode=mode,
+            backend="neural",
+            sample_rate=int(buf.sample_rate),
+        )
 
 
 _STEM_BACKENDS: dict[str, StemSeparationBackend] = {
     "dsp": _BuiltinDSPStemBackend(),
     "librosa": _LibrosaHPSSStemBackend(),
+    "neural": _NeuralSixStemBackend(),
+    "htdemucs_6s": _NeuralSixStemBackend(),
 }
 
 

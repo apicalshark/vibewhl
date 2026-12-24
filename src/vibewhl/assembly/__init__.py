@@ -26,7 +26,9 @@ if TYPE_CHECKING:
         get_catalog_registry,
         instrument_catalog,
         midi_fx_catalog,
+        modulator_catalog,
         soundbank_catalog,
+        studio_catalog,
         subsystem_catalog,
     )
     from vibewhl.assembly.dawproject import (
@@ -60,6 +62,8 @@ if TYPE_CHECKING:
     from vibewhl.assembly.session import (
         Bus,
         ControlRoomConfig,
+        MixLinkGroup,
+        MixSnapshot,
         MixVariant,
         ModulationRoute,
         PreviewResult,
@@ -76,6 +80,7 @@ if TYPE_CHECKING:
         ValidationReport,
         VCAGroup,
     )
+    from vibewhl.assembly.track_template import TrackTemplate
     from vibewhl.assembly.workflow import create_studio_session
 
 
@@ -106,6 +111,8 @@ _LAZY_IMPORTS: dict[str, str] = {
     "ControlRoomConfig": "vibewhl.assembly.session",
     "DrumReplaceResult": "vibewhl.assembly.drum_replace",
     "InstrumentRegistry": "vibewhl.assembly.registry",
+    "MixLinkGroup": "vibewhl.assembly.session",
+    "MixSnapshot": "vibewhl.assembly.session",
     "MixVariant": "vibewhl.assembly.session",
     "ModulationRoute": "vibewhl.assembly.session",
     "PreviewResult": "vibewhl.assembly.session",
@@ -122,6 +129,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "Session": "vibewhl.assembly.session",
     "SidechainRoute": "vibewhl.assembly.session",
     "Track": "vibewhl.assembly.session",
+    "TrackTemplate": "vibewhl.assembly.track_template",
     "VCAGroup": "vibewhl.assembly.session",
     "ValidationIssue": "vibewhl.assembly.session",
     "ValidationReport": "vibewhl.assembly.session",
@@ -140,6 +148,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "import_dawproject": "vibewhl.assembly.dawproject",
     "instrument_catalog": "vibewhl.assembly.catalog",
     "midi_fx_catalog": "vibewhl.assembly.catalog",
+    "modulator_catalog": "vibewhl.assembly.catalog",
     "preset_from_fx_chain": "vibewhl.assembly.presets",
     "preset_from_instrument": "vibewhl.assembly.presets",
     "preset_from_midi_fx_chain": "vibewhl.assembly.presets",
@@ -147,6 +156,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "replace_session_drums": "vibewhl.assembly.drum_replace",
     "separate_session_stems": "vibewhl.assembly.drum_replace",
     "soundbank_catalog": "vibewhl.assembly.catalog",
+    "studio_catalog": "vibewhl.assembly.catalog",
     "subsystem_catalog": "vibewhl.assembly.catalog",
 }
 
@@ -156,6 +166,8 @@ __all__ = [
     "ControlRoomConfig",
     "DrumReplaceResult",
     "InstrumentRegistry",
+    "MixLinkGroup",
+    "MixSnapshot",
     "MixVariant",
     "ModulationRoute",
     "PreviewResult",
@@ -172,6 +184,7 @@ __all__ = [
     "Session",
     "SidechainRoute",
     "Track",
+    "TrackTemplate",
     "VCAGroup",
     "ValidationIssue",
     "ValidationReport",
@@ -189,6 +202,7 @@ __all__ = [
     "import_dawproject",
     "instrument_catalog",
     "midi_fx_catalog",
+    "modulator_catalog",
     "preset_from_fx_chain",
     "preset_from_instrument",
     "preset_from_midi_fx_chain",
@@ -197,6 +211,7 @@ __all__ = [
     "replace_session_drums",
     "separate_session_stems",
     "soundbank_catalog",
+    "studio_catalog",
     "subsystem_catalog",
 ]
 

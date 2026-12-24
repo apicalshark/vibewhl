@@ -7,6 +7,7 @@ import numpy as np
 from vibewhl.assembly._session_freeze import track_freeze_fingerprint
 from vibewhl.assembly._session_mix_helpers import (
     accum_inplace_helper,
+    accumulate_buffer_into,
     apply_fader_param_helper,
     apply_legacy_automation_clips_helper,
     apply_mute_gate_helper,
@@ -121,10 +122,15 @@ class _SessionMixGraphMixin(_SessionMixinHost):
         # Validate sidechain targets/triggers up front.
         validate_sidechain_routes_helper(self)
 
-        active_tracks, active_buses, tracks_to_master, buses_to_master = (
-            self._resolve_active_mix_nodes(
-                needed_tracks, needed_buses, audible_tracks, audible_buses
-            )
+        (
+            active_tracks,
+            active_buses,
+            audible_tracks,
+            audible_buses,
+            tracks_to_master,
+            buses_to_master,
+        ) = cast(Any, self)._resolve_mix_graph_nodes(
+            needed_tracks, needed_buses, audible_tracks, audible_buses
         )
 
         rendered_stems: dict[str, AudioBuffer] = {}
@@ -221,25 +227,6 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                 pan_r=pan_r_c if pan_r_c is not None else pan_r,
             )
 
-        def _send_pan_curve(
-            owner_kind: str, owner: str, target: str
-        ) -> np.ndarray | None:
-            return lookup_send_curve(
-                param_curves, owner_kind, owner, "send_pan", target
-            )
-
-        def _effective_sends(
-            owner_kind: str, owner: str, configured: Any
-        ) -> dict[str, SendRoute]:
-            return effective_sends_helper(param_curves, owner_kind, owner, configured)
-
-        def _apply_trim_param(
-            buf: AudioBuffer, owner_kind: str, owner: str, static_trim_db: float
-        ) -> AudioBuffer:
-            return apply_trim_param_helper(
-                buf, param_curves, owner_kind, owner, static_trim_db
-            )
-
         def _apply_fader_param(
             buf: AudioBuffer, owner_kind: str, owner: str, static_fader_db: float
         ) -> AudioBuffer:
@@ -305,22 +292,24 @@ class _SessionMixGraphMixin(_SessionMixinHost):
         ]:
             aligned = raw_buf
             if apply_offset and track.offset_samples != 0:
-                from vibewhl.assembly._session_mix_helpers import (
-                    accumulate_buffer_into,
-                )
-
                 shifted = np.zeros((2, total), dtype=np.float32)
                 accumulate_buffer_into(shifted, total, aligned, track.offset_samples)
                 aligned = AudioBuffer(shifted)
             pre_fx_buf = aligned
             if not used_frozen_fx:
-                aligned = _apply_trim_param(aligned, "track", node_name, track.trim_db)
+                aligned = apply_trim_param_helper(
+                    aligned, param_curves, "track", node_name, track.trim_db
+                )
                 pre_fx_buf = aligned
                 if track.fx is not None:
+                    sc_trig = sidechain_trigger_accum.get(
+                        f"track:{node_name}"
+                    ) or sidechain_trigger_accum.get(node_name)
                     aligned = track.fx.process(
                         aligned,
                         param_curves=self._fx_curves_for(fx_curves, "track", node_name),
                         timeline=tl,
+                        sidechain_trigger=sc_trig,
                     ).pad_or_trim(total)
                 if track.phase_invert:
                     aligned = AudioBuffer(-aligned.data)
@@ -330,7 +319,10 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                 (not s.pre_fader)
                 and (
                     s.pan is not None
-                    or _send_pan_curve("track", node_name, s.target) is not None
+                    or lookup_send_curve(
+                        param_curves, "track", node_name, "send_pan", s.target
+                    )
+                    is not None
                 )
                 for s in track_sends.values()
             )
@@ -412,7 +404,9 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                     k == "track" and o == node_name and cat == "synth"
                     for (k, o, cat, _) in param_curves
                 )
-                track_sends = _effective_sends("track", node_name, track.sends)
+                track_sends = effective_sends_helper(
+                    param_curves, "track", node_name, track.sends
+                )
                 from vibewhl.assembly._session_multiout import (
                     try_render_and_route_multiout,
                 )
@@ -565,8 +559,9 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                     post_fader_unpanned=post_fader_unpanned,
                 )
 
-                rendered_stems[node_name] = aligned
                 is_audible = audible_tracks is None or node_name in audible_tracks
+                if is_audible:
+                    rendered_stems[node_name] = aligned
 
                 route_node_sends_helper(
                     cast("Session", self),
@@ -624,13 +619,13 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                 b_name = node_name
                 bus = self.buses[b_name]
                 b_buf = AudioBuffer._from_trusted(bus_accum.pop(b_name))
-                if b_name not in active_buses or self._is_effectively_muted(
-                    "bus", b_name
-                ):
+                if b_name not in active_buses:
                     continue
                 b_is_audible = audible_buses is None or b_name in audible_buses
                 _refresh_curves_for({("bus", b_name)})
-                bus_sends = _effective_sends("bus", b_name, bus.sends)
+                bus_sends = effective_sends_helper(
+                    param_curves, "bus", b_name, bus.sends
+                )
 
                 cached_bus = cache.try_reuse_bus(b_name, param_curves, fx_curves)
                 reused_bus = False
@@ -644,14 +639,19 @@ class _SessionMixGraphMixin(_SessionMixinHost):
 
                 if not reused_bus:
                     # Bus strip aligned with Track: trim_db -> FX -> phase_invert -> pre-fader tap -> fader_db -> width/pan -> volume automation.
-                    b_buf = _apply_trim_param(b_buf, "bus", b_name, bus.trim_db)
+                    b_buf = apply_trim_param_helper(
+                        b_buf, param_curves, "bus", b_name, bus.trim_db
+                    )
                     bus_pre_fx = b_buf
                     if bus.fx is not None:
+                        b_sc = sidechain_trigger_accum.get(
+                            f"bus:{b_name}"
+                        ) or sidechain_trigger_accum.get(b_name)
                         b_buf = bus.fx.process(
                             b_buf,
                             param_curves=self._fx_curves_for(fx_curves, "bus", b_name),
                             timeline=tl,
-                            sidechain_trigger=sidechain_trigger_accum.get(b_name),
+                            sidechain_trigger=b_sc,
                         ).pad_or_trim(total)
                     if bus.phase_invert:
                         b_buf = AudioBuffer(-b_buf.data)
@@ -660,7 +660,10 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                         (not s.pre_fader)
                         and (
                             s.pan is not None
-                            or _send_pan_curve("bus", b_name, s.target) is not None
+                            or lookup_send_curve(
+                                param_curves, "bus", b_name, "send_pan", s.target
+                            )
+                            is not None
                         )
                         for s in bus_sends.values()
                     )

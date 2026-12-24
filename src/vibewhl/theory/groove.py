@@ -946,3 +946,124 @@ def tuplet_events(
         )
         for idx, p in enumerate(pitches)
     ]
+
+
+def quantize_notes(
+    notes: Sequence[NoteEvent],
+    *,
+    grid_beats: float = 0.25,
+    strength: float = 1.0,
+    swing: float = 0.0,
+    quantize_end: bool = False,
+    sensitivity: float = 1.0,
+) -> list[NoteEvent]:
+    """Shared rhythmic quantization engine supporting swing, note-end snapping, and sensitivity window.
+
+    ``sensitivity`` in ``(0.0, 1.0]`` restricts quantization to notes within
+    ``sensitivity * (grid_beats / 2)`` of a grid line (notes further away are left
+    untouched, matching Logic/Cubase/Live Q-range behavior).
+    """
+    step = float(grid_beats)
+    if step <= 0.0:
+        from vibewhl.theory._errors import ParameterValidationError
+
+        raise ParameterValidationError(f"grid_beats must be > 0, got {grid_beats}")
+    s = float(np.clip(strength, 0.0, 1.0))
+    sw = float(np.clip(swing, -1.0, 1.0))
+    sens = float(np.clip(sensitivity, 0.0, 1.0))
+    max_dist = sens * (step * 0.5)
+
+    def _snap_pos(pos: float) -> float:
+        idx = round(pos / step)
+        target = float(idx) * step
+        if abs(sw) > 1e-9 and (idx % 2 == 1):
+            target += sw * (step * 0.5)
+        if abs(pos - target) > max_dist + 1e-9:
+            return pos
+        return max(0.0, pos + (target - pos) * s)
+
+    out: list[NoteEvent] = []
+    for n in notes:
+        new_start = _snap_pos(float(n.start_beat))
+        new_dur = float(n.duration_beats)
+        if quantize_end:
+            old_end = float(n.start_beat) + new_dur
+            snapped_end = _snap_pos(old_end)
+            new_dur = max(0.02, snapped_end - new_start)
+        out.append(
+            n.model_copy(
+                deep=True,
+                update={
+                    "start_beat": float(new_start),
+                    "duration_beats": float(new_dur),
+                },
+            )
+        )
+    out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+    return out
+
+
+def humanize_notes_grouped(
+    notes: Sequence[NoteEvent],
+    *,
+    timing_beats: float = 0.015,
+    velocity_range: int = 8,
+    duration_jitter_beats: float = 0.0,
+    preserve_chords: bool = False,
+    chord_window_beats: float = 0.02,
+    seed: int = 42,
+) -> list[NoteEvent]:
+    """Shared deterministic humanizer with optional chord-onset preservation."""
+    rng = np.random.default_rng(int(seed))
+    tb = max(0.0, float(timing_beats))
+    vr = max(0, int(velocity_range))
+    dj = max(0.0, float(duration_jitter_beats))
+
+    if not preserve_chords:
+        out: list[NoteEvent] = []
+        for n in notes:
+            dt = float(rng.uniform(-tb, tb)) if tb > 0.0 else 0.0
+            dv = int(rng.integers(-vr, vr + 1)) if vr > 0 else 0
+            dd = float(rng.uniform(-dj, dj)) if dj > 0.0 else 0.0
+            out.append(
+                n.model_copy(
+                    deep=True,
+                    update={
+                        "start_beat": max(0.0, float(n.start_beat) + dt),
+                        "duration_beats": max(0.02, float(n.duration_beats) + dd),
+                        "velocity": int(np.clip(int(n.velocity) + dv, 1, 127)),
+                    },
+                )
+            )
+        return out
+
+    # Group near-simultaneous notes into chords so they share a common timing offset
+    indexed = sorted(enumerate(notes), key=lambda pair: float(pair[1].start_beat))
+    results: list[tuple[int, NoteEvent]] = []
+    i = 0
+    win = max(1e-6, float(chord_window_beats))
+    while i < len(indexed):
+        base_t = float(indexed[i][1].start_beat)
+        j = i + 1
+        while j < len(indexed) and float(indexed[j][1].start_beat) - base_t <= win:
+            j += 1
+        group_dt = float(rng.uniform(-tb, tb)) if tb > 0.0 else 0.0
+        for orig_idx, n in indexed[i:j]:
+            dv = int(rng.integers(-vr, vr + 1)) if vr > 0 else 0
+            dd = float(rng.uniform(-dj, dj)) if dj > 0.0 else 0.0
+            results.append(
+                (
+                    orig_idx,
+                    n.model_copy(
+                        deep=True,
+                        update={
+                            "start_beat": max(0.0, float(n.start_beat) + group_dt),
+                            "duration_beats": max(0.02, float(n.duration_beats) + dd),
+                            "velocity": int(np.clip(int(n.velocity) + dv, 1, 127)),
+                        },
+                    ),
+                )
+            )
+        i = j
+    results.sort(key=lambda pair: pair[0])
+    return [ev for _, ev in results]

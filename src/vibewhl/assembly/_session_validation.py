@@ -258,7 +258,9 @@ class _SessionValidationMixin(_SessionMixinHost):
                 )
                 track_sends = {}
             for send in track_sends.values():
-                if send.target not in self.buses:
+                if send.target not in self.buses and not (
+                    send.sidechain_only and send.target in self.tracks
+                ):
                     avail = ", ".join(all_buses) or "(none)"
                     report.add_error(
                         code="unknown_track_send",

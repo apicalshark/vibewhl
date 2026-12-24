@@ -640,3 +640,48 @@ def _stage_and_publish_render_outputs(
         masking_matrix=masking_matrix_obj,
         stem_diagnostics_path=final_stem_diag_path,
     )
+
+
+def _embed_auto_wav_metadata_and_cues(mix_path: Path, playlist: Any, tl: Any) -> None:
+    """Auto-embed key tag and section/marker RIFF cue points onto default mix.wav."""
+    if mix_path.suffix.lower() != ".wav" or not mix_path.exists():
+        return
+    auto_key: str | None = None
+    km = getattr(playlist, "key_map", None)
+    if km is not None and getattr(km, "markers", None):
+        first_km = km.markers[0]
+        auto_key = f"{first_km.tonic} {first_km.mode}".strip()
+    auto_cues = []
+    sec_lane = getattr(playlist, "sections", None)
+    mk_lane = getattr(playlist, "markers", None)
+    if (sec_lane and getattr(sec_lane, "sections", None)) or (
+        mk_lane and getattr(mk_lane, "markers", None)
+    ):
+        from vibewhl.core._wav_chunks import CueMarker
+
+        for sec_obj in getattr(sec_lane, "sections", ()):
+            auto_cues.append(
+                CueMarker(
+                    position_samples=max(
+                        0, int(tl.beats_to_samples(float(sec_obj.start_beat)))
+                    ),
+                    label=sec_obj.name,
+                )
+            )
+        for mk_obj in getattr(mk_lane, "markers", ()):
+            auto_cues.append(
+                CueMarker(
+                    position_samples=max(
+                        0, int(tl.beats_to_samples(float(mk_obj.beat)))
+                    ),
+                    label=mk_obj.name,
+                )
+            )
+    if auto_key:
+        from vibewhl.core._tagging import write_container_tags
+
+        write_container_tags(mix_path, "wav", {"key": auto_key})
+    if auto_cues:
+        from vibewhl.core._wav_chunks import append_wav_riff_chunks
+
+        append_wav_riff_chunks(mix_path, cue_markers=auto_cues)

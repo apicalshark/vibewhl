@@ -1335,6 +1335,15 @@ def _build_vibewhl_sidecar_bundle(
             }
             for sec in session.playlist.sections.sections
         ],
+        "markers": [
+            {
+                "beat": float(mk.beat),
+                "name": str(mk.name),
+                "color": str(mk.color),
+                "comment": str(mk.comment),
+            }
+            for mk in getattr(getattr(session.playlist, "markers", None), "markers", ())
+        ],
         "chord_lane": [
             {
                 "start_beat": float(block.start_beat),
@@ -1408,11 +1417,52 @@ def _build_vibewhl_sidecar_bundle(
         "fx_racks": _serialize_sidecar_fx_racks(session),
         "instruments": _serialize_sidecar_instruments(session, media_entries),
         "drum_kit_multi_out": _serialize_sidecar_drum_kit_multi_out(session),
+        "midi_fx": _serialize_sidecar_midi_fx(session),
     }
     return (
         (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"),
         media_entries,
     )
+
+
+def _serialize_sidecar_midi_fx(session: Session) -> dict[str, Any]:
+    """Serialize track-level and pattern-clip-level MidiFXChain specs for sidecar round-trip."""
+    from vibewhl.core.presets import _midi_fx_chain_to_specs
+
+    track_chains: dict[str, Any] = {}
+    clip_chains: dict[str, list[dict[str, Any]]] = {}
+    for t_name, trk in session.tracks.items():
+        if trk.midi_fx is not None and len(trk.midi_fx) > 0:
+            try:
+                specs = _midi_fx_chain_to_specs(trk.midi_fx)
+                track_chains[t_name] = {
+                    "seed": int(getattr(trk.midi_fx, "seed", 0)),
+                    "stages": [s.model_dump() for s in specs],
+                }
+            except Exception:  # noqa: BLE001, S110 - skip custom non-serializable callables
+                pass
+        c_entries: list[dict[str, Any]] = []
+        for c_idx, clip in enumerate(session._merged_clips(trk)):
+            if (
+                isinstance(clip, PatternClip)
+                and clip.midi_fx is not None
+                and len(clip.midi_fx) > 0
+            ):
+                try:
+                    specs = _midi_fx_chain_to_specs(clip.midi_fx)
+                    c_entries.append(
+                        {
+                            "clip_index": c_idx,
+                            "start_beat": float(clip.start_beat),
+                            "seed": int(getattr(clip.midi_fx, "seed", 0)),
+                            "stages": [s.model_dump() for s in specs],
+                        }
+                    )
+                except Exception:  # noqa: BLE001, S110 - skip custom non-serializable callables
+                    pass
+        if c_entries:
+            clip_chains[t_name] = c_entries
+    return {"tracks": track_chains, "clips": clip_chains}
 
 
 def _serialize_sidecar_fx_racks(session: Session) -> dict[str, Any]:
@@ -1650,6 +1700,9 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
         "schema_version": version,
         "bars": bars,
         "sections": sections,
+        "markers": data.get("markers", [])
+        if isinstance(data.get("markers"), list)
+        else [],
         "chord_blocks": chord_blocks,
         "key_markers": key_markers,
         "tracks": tracks,
@@ -1671,6 +1724,9 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
         else {},
         "drum_kit_multi_out": data.get("drum_kit_multi_out", {})
         if isinstance(data.get("drum_kit_multi_out"), dict)
+        else {},
+        "midi_fx": data.get("midi_fx", {})
+        if isinstance(data.get("midi_fx"), dict)
         else {},
     }
 
@@ -4239,6 +4295,24 @@ def import_dawproject(
                     report.add_converted(
                         f"sidecar:key_map:{len(parsed_sidecar['key_markers'])}"
                     )
+                sidecar_markers = parsed_sidecar.get("markers", [])
+                if isinstance(sidecar_markers, list) and sidecar_markers:
+                    from vibewhl.core.playlist import Marker
+
+                    session.playlist.markers.markers = [
+                        Marker(
+                            beat=float(m["beat"]),
+                            name=str(m.get("name", "Marker")),
+                            color=str(m.get("color", "")),
+                            comment=str(m.get("comment", "")),
+                        )
+                        for m in sidecar_markers
+                        if isinstance(m, dict) and "beat" in m
+                    ]
+                    session.playlist.markers.markers.sort(key=lambda m: float(m.beat))
+                    report.add_converted(
+                        f"sidecar:markers:{len(session.playlist.markers.markers)}"
+                    )
                 if parsed_sidecar["bars"] is not None:
                     session.bars = float(parsed_sidecar["bars"])
                     report.add_converted(f"sidecar:bars:{session.bars:g}")
@@ -4530,6 +4604,59 @@ def import_dawproject(
                                                 for k, v in p_info["sends"].items()
                                             }
                             report.add_converted(f"sidecar:drum_kit_multi_out:{t_name}")
+                midi_fx_sidecar = parsed_sidecar.get("midi_fx", {})
+                if isinstance(midi_fx_sidecar, dict) and midi_fx_sidecar:
+                    from vibewhl.core.presets import (
+                        MidiFXStageSpec,
+                        _build_midi_fx_chain_from_specs,
+                    )
+
+                    for t_name, m_info in midi_fx_sidecar.get("tracks", {}).items():
+                        if t_name in session.tracks and isinstance(m_info, dict):
+                            specs = [
+                                MidiFXStageSpec.model_validate(s)
+                                for s in m_info.get("stages", [])
+                            ]
+                            session.tracks[
+                                t_name
+                            ].midi_fx = _build_midi_fx_chain_from_specs(
+                                specs, t_name, seed=int(m_info.get("seed", 0))
+                            )
+                            report.add_converted(f"sidecar:midi_fx:track:{t_name}")
+                    for t_name, c_list in midi_fx_sidecar.get("clips", {}).items():
+                        if t_name in session.tracks and isinstance(c_list, list):
+                            trk_clips = [
+                                c
+                                for c in session.playlist.clips_by_track.get(t_name, [])
+                                if isinstance(c, PatternClip)
+                            ]
+                            for c_info in c_list:
+                                if not isinstance(c_info, dict):
+                                    continue
+                                start_b = float(c_info.get("start_beat", -1.0))
+                                target_clip = next(
+                                    (
+                                        c
+                                        for c in trk_clips
+                                        if abs(float(c.start_beat) - start_b) < 1e-4
+                                    ),
+                                    None,
+                                )
+                                if target_clip is not None:
+                                    specs = [
+                                        MidiFXStageSpec.model_validate(s)
+                                        for s in c_info.get("stages", [])
+                                    ]
+                                    target_clip.midi_fx = (
+                                        _build_midi_fx_chain_from_specs(
+                                            specs,
+                                            f"{t_name}:clip",
+                                            seed=int(c_info.get("seed", 0)),
+                                        )
+                                    )
+                                    report.add_converted(
+                                        f"sidecar:midi_fx:clip:{t_name}"
+                                    )
                 report.add_converted(f"sidecar:{_VIBEWHL_SIDECAR_PATH}")
 
         # Attach fallback placeholder instrument to tracks with live PatternClip notes
