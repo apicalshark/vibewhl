@@ -98,6 +98,13 @@ ALLOWED_MIDI_FX_STAGES: frozenset[str] = frozenset(
         "groove",
         "mpe_expression",
         "note_adder",
+        "midi_bloom",
+        "midi_rain",
+        "midi_stamp",
+        "note_random",
+        "super_midi",
+        "euclid_seq",
+        "step_seq",
     }
 )
 

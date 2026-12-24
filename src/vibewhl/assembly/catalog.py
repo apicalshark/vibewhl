@@ -628,6 +628,48 @@ def midi_fx_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             [],
             ["scale", "manual", "cluster"],
         ),
+        "midi_bloom": (
+            "generative",
+            ["midi", "midi_fx", "bloom", "harmony", "arpeggio", "aquanode"],
+            [],
+            [],
+        ),
+        "midi_rain": (
+            "generative",
+            ["midi", "midi_fx", "rain", "stochastic", "scale", "aquanode"],
+            [],
+            [],
+        ),
+        "midi_stamp": (
+            "rhythm",
+            ["midi", "midi_fx", "stamp", "pattern", "rhythm", "aquanode"],
+            [],
+            [],
+        ),
+        "note_random": (
+            "generative",
+            ["midi", "midi_fx", "random", "mutation", "probability", "aquanode"],
+            [],
+            [],
+        ),
+        "super_midi": (
+            "harmony",
+            ["midi", "midi_fx", "chord", "strum", "echo", "arp", "aquanode"],
+            [],
+            [],
+        ),
+        "euclid_seq": (
+            "sequencer",
+            ["midi", "midi_fx", "euclidean", "sequencer", "rhythm", "aquanode"],
+            [],
+            [],
+        ),
+        "step_seq": (
+            "sequencer",
+            ["midi", "midi_fx", "step", "sequencer", "melody", "aquanode"],
+            [],
+            [],
+        ),
     }
 
     entries: dict[str, dict[str, Any]] = {}

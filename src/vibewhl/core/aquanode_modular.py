@@ -1,0 +1,1079 @@
+"""Aquanode Modular Patch Engine and deterministic Control/LFO/EG/CV blocks.
+
+Provides:
+- :class:`AquanodeModularPatch`: directed audio/CV/MIDI node-and-cable graph with
+  automatic topological scheduling, 1-block feedback-loop handling with DC-blocking
+  and soft-limiting, and deterministic ``mutate()`` / ``breed()`` patch genetics.
+- 11 pure-NumPy deterministic modulation & CV processors:
+  :class:`SkewLFO`, :class:`DrawLFO`, :class:`RandomSweep`, :class:`DXEnvelope`,
+  :class:`DXPitchEG`, :class:`AnalogEG`, :class:`CurveCV`, :class:`SlewLimiter`,
+  :class:`PitchQuantizer`, :class:`SampleAndHold`, :class:`StateMorph`.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+import numpy as np
+
+from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.errors import LookupValidationError, ParameterValidationError
+from vibewhl.core.timeline import NoteEvent
+
+SignalKind = Literal["audio", "cv", "midi"]
+_VALID_SIGNAL_KINDS: tuple[str, ...] = ("audio", "cv", "midi")
+
+_SCALE_INTERVALS: dict[str, tuple[int, ...]] = {
+    "chromatic": tuple(range(12)),
+    "major": (0, 2, 4, 5, 7, 9, 11),
+    "minor": (0, 2, 3, 5, 7, 8, 10),
+    "dorian": (0, 2, 3, 5, 7, 9, 10),
+    "phrygian": (0, 1, 3, 5, 7, 8, 10),
+    "lydian": (0, 2, 4, 6, 7, 9, 11),
+    "mixolydian": (0, 2, 4, 5, 7, 9, 10),
+    "pentatonic_major": (0, 2, 4, 7, 9),
+    "pentatonic_minor": (0, 3, 5, 7, 10),
+    "blues": (0, 3, 5, 6, 7, 10),
+    "whole_tone": (0, 2, 4, 6, 8, 10),
+}
+
+
+# ------------------------------------------------------------------ Control / LFO / EG / CV Blocks
+
+
+class SkewLFO:
+    """Skewed-symmetry LFO supporting ``triangle``, ``sine``, ``saw``, and ``square`` shapes."""
+
+    def __init__(
+        self,
+        *,
+        rate_hz: float = 1.5,
+        skew: float = 0.5,
+        shape: Literal["triangle", "sine", "saw", "square"] = "triangle",
+        phase: float = 0.0,
+        depth: float = 1.0,
+        bipolar: bool = True,
+        sample_rate: int = SAMPLE_RATE,
+    ) -> None:
+        if float(rate_hz) < 0.0:
+            raise ParameterValidationError(
+                f"SkewLFO rate_hz must be >= 0, got {rate_hz!r}"
+            )
+        sh = str(shape).strip().lower()
+        if sh not in ("triangle", "sine", "saw", "square"):
+            raise ParameterValidationError(
+                f"SkewLFO shape must be triangle/sine/saw/square, got {shape!r}"
+            )
+        self.rate_hz: float = float(rate_hz)
+        self.skew: float = float(np.clip(skew, 0.02, 0.98))
+        self.shape: Literal["triangle", "sine", "saw", "square"] = sh  # type: ignore[assignment]
+        self.phase: float = float(phase)
+        self.depth: float = float(depth)
+        self.bipolar: bool = bool(bipolar)
+        self.sample_rate: int = max(1, int(sample_rate))
+
+    def generate(self, num_samples: int, *, start_sample: int = 0) -> np.ndarray:
+        """Evaluate ``num_samples`` of float32 CV."""
+        n = max(0, int(num_samples))
+        if n == 0:
+            return np.zeros(0, dtype=np.float32)
+        t = (np.arange(n, dtype=np.float64) + float(start_sample)) / float(
+            self.sample_rate
+        )
+        frac = np.remainder(t * self.rate_hz + self.phase, 1.0)
+        sk = self.skew
+        warped = np.where(
+            frac < sk,
+            0.5 * (frac / sk),
+            0.5 + 0.5 * ((frac - sk) / (1.0 - sk)),
+        )
+        if self.shape == "sine":
+            sig = np.sin(2.0 * np.pi * warped)
+        elif self.shape == "saw":
+            sig = 2.0 * warped - 1.0
+        elif self.shape == "square":
+            sig = np.where(frac < sk, 1.0, -1.0)
+        else:
+            sig = 1.0 - 4.0 * np.abs(warped - 0.5)
+        if not self.bipolar:
+            sig = 0.5 * (sig + 1.0)
+        return (sig * self.depth).astype(np.float32)
+
+
+class DrawLFO:
+    """User-drawn multi-point wavetable LFO with linear or cosine smoothing."""
+
+    def __init__(
+        self,
+        points: Sequence[float] = (0.0, 1.0, 0.25, -0.8, 0.0),
+        *,
+        rate_hz: float = 1.0,
+        phase: float = 0.0,
+        depth: float = 1.0,
+        bipolar: bool = True,
+        smooth: bool = True,
+        sample_rate: int = SAMPLE_RATE,
+    ) -> None:
+        pts = np.asarray(points, dtype=np.float64).reshape(-1)
+        if pts.size < 2:
+            raise ParameterValidationError("DrawLFO requires at least 2 points.")
+        self.points: np.ndarray = pts
+        self.rate_hz: float = max(0.0, float(rate_hz))
+        self.phase: float = float(phase)
+        self.depth: float = float(depth)
+        self.bipolar: bool = bool(bipolar)
+        self.smooth: bool = bool(smooth)
+        self.sample_rate: int = max(1, int(sample_rate))
+
+    def generate(self, num_samples: int, *, start_sample: int = 0) -> np.ndarray:
+        """Evaluate ``num_samples`` of float32 CV."""
+        n = max(0, int(num_samples))
+        if n == 0:
+            return np.zeros(0, dtype=np.float32)
+        t = (np.arange(n, dtype=np.float64) + float(start_sample)) / float(
+            self.sample_rate
+        )
+        frac = np.remainder(t * self.rate_hz + self.phase, 1.0)
+        m = self.points.size
+        pos = frac * float(m - 1)
+        idx0 = np.floor(pos).astype(np.int64)
+        idx1 = np.minimum(idx0 + 1, m - 1)
+        alpha = pos - idx0
+        if self.smooth:
+            alpha = 0.5 - 0.5 * np.cos(np.pi * alpha)
+        sig = (1.0 - alpha) * self.points[idx0] + alpha * self.points[idx1]
+        if not self.bipolar:
+            sig = np.clip(0.5 * (sig + 1.0), 0.0, 1.0)
+        return (sig * self.depth).astype(np.float32)
+
+
+class RandomSweep:
+    """Deterministic smooth random wandering CV generator."""
+
+    def __init__(
+        self,
+        *,
+        rate_hz: float = 2.0,
+        smoothness: float = 0.85,
+        depth: float = 1.0,
+        bipolar: bool = True,
+        seed: int = 42,
+        sample_rate: int = SAMPLE_RATE,
+    ) -> None:
+        self.rate_hz: float = max(0.01, float(rate_hz))
+        self.smoothness: float = float(np.clip(smoothness, 0.0, 1.0))
+        self.depth: float = float(depth)
+        self.bipolar: bool = bool(bipolar)
+        self.seed: int = int(seed)
+        self.sample_rate: int = max(1, int(sample_rate))
+
+    def generate(self, num_samples: int, *, start_sample: int = 0) -> np.ndarray:
+        """Evaluate ``num_samples`` of smooth deterministic random CV."""
+        n = max(0, int(num_samples))
+        if n == 0:
+            return np.zeros(0, dtype=np.float32)
+        total_span = n + max(0, int(start_sample))
+        step_samples = max(1.0, float(self.sample_rate) / self.rate_hz)
+        num_knots = math.ceil(total_span / step_samples) + 3
+        rng = np.random.default_rng(self.seed)
+        knots = rng.uniform(-1.0, 1.0, size=num_knots)
+        pos = (np.arange(n, dtype=np.float64) + float(start_sample)) / step_samples
+        i0 = np.floor(pos).astype(np.int64)
+        i1 = np.minimum(i0 + 1, num_knots - 1)
+        frac = pos - i0
+        cos_f = 0.5 - 0.5 * np.cos(np.pi * frac)
+        interp_f = (1.0 - self.smoothness) * frac + self.smoothness * cos_f
+        sig = (1.0 - interp_f) * knots[i0] + interp_f * knots[i1]
+        if not self.bipolar:
+            sig = 0.5 * (sig + 1.0)
+        return (sig * self.depth).astype(np.float32)
+
+
+class DXEnvelope:
+    """4-stage DX7-style rate/level envelope generator (rates & levels in ``0..99``)."""
+
+    def __init__(
+        self,
+        rates: Sequence[int] = (92, 48, 30, 58),
+        levels: Sequence[int] = (99, 78, 55, 0),
+        *,
+        sample_rate: int = SAMPLE_RATE,
+    ) -> None:
+        if len(rates) != 4 or len(levels) != 4:
+            raise ParameterValidationError(
+                "DXEnvelope requires 4 rates and 4 levels (0..99)."
+            )
+        self.rates: tuple[int, int, int, int] = (
+            int(np.clip(rates[0], 0, 99)),
+            int(np.clip(rates[1], 0, 99)),
+            int(np.clip(rates[2], 0, 99)),
+            int(np.clip(rates[3], 0, 99)),
+        )
+        self.levels: tuple[int, int, int, int] = (
+            int(np.clip(levels[0], 0, 99)),
+            int(np.clip(levels[1], 0, 99)),
+            int(np.clip(levels[2], 0, 99)),
+            int(np.clip(levels[3], 0, 99)),
+        )
+        self.sample_rate: int = max(1, int(sample_rate))
+
+    @staticmethod
+    def _rate_to_seconds(rate: int) -> float:
+        # DX7-inspired exponential time mapping: 99 -> ~0.002s, 0 -> ~4.5s
+        return float(0.002 * (2250.0 ** ((99.0 - float(rate)) / 99.0)))
+
+    def generate(
+        self, num_samples: int, *, gate_samples: int | None = None
+    ) -> np.ndarray:
+        """Generate a 4-stage DX envelope in ``[0, 1]``."""
+        n = max(0, int(num_samples))
+        if n == 0:
+            return np.zeros(0, dtype=np.float32)
+        gate = n if gate_samples is None else int(np.clip(gate_samples, 1, n))
+        lv = [x / 99.0 for x in self.levels]
+        d1 = max(1, int(self._rate_to_seconds(self.rates[0]) * self.sample_rate))
+        d2 = max(1, int(self._rate_to_seconds(self.rates[1]) * self.sample_rate))
+        d3 = max(1, int(self._rate_to_seconds(self.rates[2]) * self.sample_rate))
+        d4 = max(1, int(self._rate_to_seconds(self.rates[3]) * self.sample_rate))
+
+        env = np.empty(n, dtype=np.float64)
+        cur = lv[3]
+        idx = 0
+        for dur, target in ((d1, lv[0]), (d2, lv[1]), (d3, lv[2])):
+            if idx >= gate:
+                break
+            seg_end = min(gate, idx + dur)
+            seg_len = seg_end - idx
+            env[idx:seg_end] = np.linspace(cur, target, seg_len, endpoint=False)
+            cur = cur + (target - cur) * (seg_len / float(dur))
+            idx = seg_end
+        if idx < gate:
+            env[idx:gate] = lv[2]
+            cur = lv[2]
+        if gate < n:
+            rel_len = n - gate
+            rel_seg = min(rel_len, d4)
+            env[gate : gate + rel_seg] = np.linspace(
+                cur, lv[3], rel_seg, endpoint=False
+            )
+            if gate + rel_seg < n:
+                env[gate + rel_seg :] = lv[3]
+        return env.astype(np.float32)
+
+
+class DXPitchEG(DXEnvelope):
+    """4-stage DX7-style pitch envelope outputting semitone offsets (level 50 = 0 st)."""
+
+    def __init__(
+        self,
+        rates: Sequence[int] = (95, 70, 50, 60),
+        levels: Sequence[int] = (62, 50, 50, 48),
+        *,
+        range_semitones: float = 12.0,
+        sample_rate: int = SAMPLE_RATE,
+    ) -> None:
+        super().__init__(rates=rates, levels=levels, sample_rate=sample_rate)
+        self.range_semitones: float = float(range_semitones)
+
+    def generate(
+        self, num_samples: int, *, gate_samples: int | None = None
+    ) -> np.ndarray:
+        """Generate pitch offsets in semitones."""
+        raw = super().generate(num_samples, gate_samples=gate_samples)
+        centered = (raw.astype(np.float64) - (50.0 / 99.0)) * 2.0
+        return (centered * self.range_semitones).astype(np.float32)
+
+
+class AnalogEG:
+    """Analog-modeled ADSR envelope generator with exponential RC curvature."""
+
+    def __init__(
+        self,
+        *,
+        attack_s: float = 0.01,
+        decay_s: float = 0.25,
+        sustain: float = 0.65,
+        release_s: float = 0.3,
+        curve: float = 2.2,
+        sample_rate: int = SAMPLE_RATE,
+    ) -> None:
+        self.attack_s: float = max(0.001, float(attack_s))
+        self.decay_s: float = max(0.001, float(decay_s))
+        self.sustain: float = float(np.clip(sustain, 0.0, 1.0))
+        self.release_s: float = max(0.002, float(release_s))
+        self.curve: float = float(np.clip(curve, 0.5, 8.0))
+        self.sample_rate: int = max(1, int(sample_rate))
+
+    def generate(
+        self, num_samples: int, *, gate_samples: int | None = None
+    ) -> np.ndarray:
+        """Generate an exponential ADSR envelope in ``[0, 1]``."""
+        n = max(0, int(num_samples))
+        if n == 0:
+            return np.zeros(0, dtype=np.float32)
+        gate = n if gate_samples is None else int(np.clip(gate_samples, 1, n))
+        a_n = max(1, int(self.attack_s * self.sample_rate))
+        d_n = max(1, int(self.decay_s * self.sample_rate))
+        r_n = max(1, int(self.release_s * self.sample_rate))
+
+        env = np.zeros(n, dtype=np.float64)
+        # Attack: concave RC rise 1 - exp(-k*t)
+        a_end = min(gate, a_n)
+        u_a = np.linspace(0.0, 1.0, a_end, endpoint=False)
+        denom_a = 1.0 - math.exp(-self.curve)
+        env[:a_end] = (1.0 - np.exp(-self.curve * u_a)) / denom_a
+        cur = float(env[a_end - 1]) if a_end > 0 else 1.0
+
+        # Decay
+        if a_end < gate:
+            d_end = min(gate, a_end + d_n)
+            u_d = np.linspace(0.0, 1.0, d_end - a_end, endpoint=False)
+            dec = np.exp(-self.curve * u_d)
+            dec = (dec - math.exp(-self.curve)) / denom_a
+            env[a_end:d_end] = self.sustain + (cur - self.sustain) * dec
+            cur = float(env[d_end - 1]) if d_end > a_end else self.sustain
+            if d_end < gate:
+                env[d_end:gate] = self.sustain
+                cur = self.sustain
+
+        # Release
+        if gate < n:
+            r_end = min(n, gate + r_n)
+            u_r = np.linspace(0.0, 1.0, r_end - gate, endpoint=False)
+            rel = np.exp(-self.curve * u_r)
+            rel = (rel - math.exp(-self.curve)) / denom_a
+            env[gate:r_end] = cur * rel
+        return env.astype(np.float32)
+
+
+class CurveCV:
+    """Multi-segment breakpoint CV generator with per-segment curve tension."""
+
+    def __init__(
+        self,
+        points: Sequence[tuple[float, float]] = ((0.0, 0.0), (0.35, 1.0), (1.0, 0.0)),
+        curves: Sequence[float] | None = None,
+        *,
+        sample_rate: int = SAMPLE_RATE,
+    ) -> None:
+        if len(points) < 2:
+            raise ParameterValidationError("CurveCV requires at least 2 (t, v) points.")
+        pts = sorted((float(t), float(v)) for t, v in points)
+        self.points: tuple[tuple[float, float], ...] = tuple(pts)
+        n_segs = len(pts) - 1
+        if curves is None:
+            self.curves: tuple[float, ...] = tuple(0.0 for _ in range(n_segs))
+        else:
+            c_list = [float(c) for c in curves]
+            while len(c_list) < n_segs:
+                c_list.append(0.0)
+            self.curves = tuple(c_list[:n_segs])
+        self.sample_rate: int = max(1, int(sample_rate))
+
+    def generate(self, num_samples: int) -> np.ndarray:
+        """Render the normalized ``[0, 1]`` curve across ``num_samples``."""
+        n = max(0, int(num_samples))
+        if n == 0:
+            return np.zeros(0, dtype=np.float32)
+        t_axis = np.linspace(0.0, 1.0, n, endpoint=False, dtype=np.float64)
+        out = np.full(n, self.points[-1][1], dtype=np.float64)
+        for seg_idx in range(len(self.points) - 1):
+            t0, v0 = self.points[seg_idx]
+            t1, v1 = self.points[seg_idx + 1]
+            mask = (t_axis >= t0) & (
+                t_axis <= t1 if seg_idx == len(self.points) - 2 else t_axis < t1
+            )
+            if not np.any(mask):
+                continue
+            span = max(1e-9, t1 - t0)
+            u = np.clip((t_axis[mask] - t0) / span, 0.0, 1.0)
+            c = self.curves[seg_idx]
+            if abs(c) > 1e-4:
+                shaped = (np.exp(c * u) - 1.0) / (math.exp(c) - 1.0)
+            else:
+                shaped = u
+            out[mask] = v0 + (v1 - v0) * shaped
+        return out.astype(np.float32)
+
+
+class SlewLimiter:
+    """Asymmetric rise/fall portamento and slew-rate limiter for 1D CV signals."""
+
+    def __init__(
+        self,
+        *,
+        rise_s: float = 0.02,
+        fall_s: float = 0.05,
+        sample_rate: int = SAMPLE_RATE,
+    ) -> None:
+        self.rise_s: float = max(0.0, float(rise_s))
+        self.fall_s: float = max(0.0, float(fall_s))
+        self.sample_rate: int = max(1, int(sample_rate))
+        self._state: float = 0.0
+
+    def reset(self, value: float = 0.0) -> None:
+        self._state = float(value)
+
+    def process(self, cv: np.ndarray) -> np.ndarray:
+        """Smooth a 1D CV signal with separate rise and fall time constants."""
+        arr = np.asarray(cv, dtype=np.float64).reshape(-1)
+        n = arr.size
+        if n == 0:
+            return np.zeros(0, dtype=np.float32)
+        a_up = (
+            1.0
+            if self.rise_s <= 1e-6
+            else 1.0 - math.exp(-1.0 / (self.rise_s * self.sample_rate))
+        )
+        a_dn = (
+            1.0
+            if self.fall_s <= 1e-6
+            else 1.0 - math.exp(-1.0 / (self.fall_s * self.sample_rate))
+        )
+        out = np.empty(n, dtype=np.float64)
+        y = self._state
+        for i in range(n):
+            x = float(arr[i])
+            coeff = a_up if x >= y else a_dn
+            y += coeff * (x - y)
+            out[i] = y
+        self._state = y
+        return out.astype(np.float32)
+
+
+class PitchQuantizer:
+    """Quantizes continuous semitone or 1V/oct CV signals to a musical scale."""
+
+    def __init__(
+        self,
+        *,
+        root: int = 0,
+        scale: str = "minor",
+        volts_per_octave: bool = False,
+    ) -> None:
+        sc = str(scale).strip().lower()
+        if sc not in _SCALE_INTERVALS:
+            valid = ", ".join(sorted(_SCALE_INTERVALS))
+            raise ParameterValidationError(
+                f"PitchQuantizer unknown scale {scale!r}. Valid: {valid}"
+            )
+        self.root: int = int(root) % 12
+        self.scale: str = sc
+        self.volts_per_octave: bool = bool(volts_per_octave)
+        self._pcs: np.ndarray = np.array(
+            sorted({(self.root + iv) % 12 for iv in _SCALE_INTERVALS[sc]}),
+            dtype=np.float64,
+        )
+
+    def process(self, cv: np.ndarray) -> np.ndarray:
+        """Quantize pitch CV values to nearest scale tone."""
+        arr = np.asarray(cv, dtype=np.float64)
+        semitones = arr * 12.0 if self.volts_per_octave else arr
+        octaves = np.floor(semitones / 12.0)
+        rem = semitones - octaves * 12.0
+        # Build candidate offsets across adjacent octaves to handle wraparound cleanly
+        candidates = np.concatenate([self._pcs - 12.0, self._pcs, self._pcs + 12.0])
+        diffs = np.abs(rem[..., np.newaxis] - candidates)
+        best_idx = np.argmin(diffs, axis=-1)
+        quant_semi = octaves * 12.0 + candidates[best_idx]
+        res = quant_semi / 12.0 if self.volts_per_octave else quant_semi
+        return res.astype(np.float32)
+
+
+class SampleAndHold:
+    """Clocked or trigger-driven Sample-and-Hold CV processor."""
+
+    def __init__(
+        self,
+        *,
+        rate_hz: float = 8.0,
+        seed: int = 42,
+        sample_rate: int = SAMPLE_RATE,
+    ) -> None:
+        self.rate_hz: float = max(0.01, float(rate_hz))
+        self.seed: int = int(seed)
+        self.sample_rate: int = max(1, int(sample_rate))
+
+    def process(
+        self,
+        cv: np.ndarray | None = None,
+        *,
+        num_samples: int | None = None,
+        trigger: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Hold sampled values on rising trigger edges or internal clock ticks."""
+        if cv is None:
+            n = max(0, int(num_samples or 0))
+            rng = np.random.default_rng(self.seed)
+            src = rng.uniform(-1.0, 1.0, size=n)
+        else:
+            src = np.asarray(cv, dtype=np.float64).reshape(-1)
+            n = src.size if num_samples is None else max(0, int(num_samples))
+            if src.size < n:
+                src = np.pad(src, (0, n - src.size), mode="edge")
+            else:
+                src = src[:n]
+        if n == 0:
+            return np.zeros(0, dtype=np.float32)
+
+        if trigger is not None:
+            trig = np.asarray(trigger, dtype=np.float64).reshape(-1)[:n]
+            if trig.size < n:
+                trig = np.pad(trig, (0, n - trig.size), mode="constant")
+            edges = np.zeros(n, dtype=bool)
+            edges[0] = True
+            edges[1:] = (trig[1:] >= 0.5) & (trig[:-1] < 0.5)
+        else:
+            period = max(1, round(float(self.sample_rate) / self.rate_hz))
+            edges = np.zeros(n, dtype=bool)
+            edges[::period] = True
+
+        out = np.empty(n, dtype=np.float64)
+        held = float(src[0])
+        for i in range(n):
+            if edges[i]:
+                held = float(src[i])
+            out[i] = held
+        return out.astype(np.float32)
+
+
+class StateMorph:
+    """Interpolates smoothly across N named/indexed parameter state dictionaries."""
+
+    def __init__(
+        self,
+        states: Sequence[Mapping[str, float]],
+        *,
+        morph: float = 0.0,
+        smoothstep: bool = True,
+    ) -> None:
+        if len(states) < 2:
+            raise ParameterValidationError(
+                "StateMorph requires at least 2 parameter state dicts."
+            )
+        self.states: tuple[dict[str, float], ...] = tuple(
+            {str(k): float(v) for k, v in st.items()} for st in states
+        )
+        self.morph: float = float(np.clip(morph, 0.0, 1.0))
+        self.smoothstep: bool = bool(smoothstep)
+
+    def evaluate(self, morph: float | None = None) -> dict[str, float]:
+        """Return interpolated parameter dictionary at ``morph`` in ``[0, 1]``."""
+        m = self.morph if morph is None else float(np.clip(morph, 0.0, 1.0))
+        scaled = m * float(len(self.states) - 1)
+        idx0 = min(len(self.states) - 2, math.floor(scaled))
+        idx1 = idx0 + 1
+        alpha = scaled - float(idx0)
+        if self.smoothstep:
+            alpha = alpha * alpha * (3.0 - 2.0 * alpha)
+        s0 = self.states[idx0]
+        s1 = self.states[idx1]
+        keys = sorted(set(s0) | set(s1))
+        return {
+            k: (1.0 - alpha) * s0.get(k, s1.get(k, 0.0))
+            + alpha * s1.get(k, s0.get(k, 0.0))
+            for k in keys
+        }
+
+
+# ------------------------------------------------------------------ AquanodeModularPatch
+
+
+@dataclass
+class ModularNode:
+    """One processing node inside an :class:`AquanodeModularPatch`."""
+
+    node_id: str
+    processor: Callable[..., Any]
+    params: dict[str, Any] = field(default_factory=dict)
+    signal_kind: SignalKind = "audio"
+
+    def __post_init__(self) -> None:
+        if not self.node_id or not str(self.node_id).strip():
+            raise ParameterValidationError("ModularNode node_id must be non-empty.")
+        if not callable(self.processor):
+            raise ParameterValidationError(
+                f"ModularNode '{self.node_id}' processor must be callable."
+            )
+        if self.signal_kind not in _VALID_SIGNAL_KINDS:
+            raise ParameterValidationError(
+                f"ModularNode signal_kind must be one of {_VALID_SIGNAL_KINDS}, got {self.signal_kind!r}"
+            )
+
+
+@dataclass
+class ModularCable:
+    """Directed connection between two nodes in an :class:`AquanodeModularPatch`."""
+
+    src_node: str
+    dst_node: str
+    src_port: str = "out"
+    dst_port: str = "in"
+    signal_kind: SignalKind = "audio"
+    gain: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.signal_kind not in _VALID_SIGNAL_KINDS:
+            raise ParameterValidationError(
+                f"ModularCable signal_kind must be one of {_VALID_SIGNAL_KINDS}, got {self.signal_kind!r}"
+            )
+
+
+class _FeedbackStabilizer:
+    """1-pole DC-blocker + soft tanh limiter for feedback-loop cables."""
+
+    def __init__(self, *, r: float = 0.995, ceiling: float = 0.95) -> None:
+        self.r: float = float(r)
+        self.ceiling: float = float(ceiling)
+        self._x_prev: np.ndarray | None = None
+        self._y_prev: np.ndarray | None = None
+
+    def process(self, sig: np.ndarray) -> np.ndarray:
+        arr = np.nan_to_num(
+            np.asarray(sig, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0
+        )
+        if arr.size == 0:
+            return arr.astype(np.float32)
+        if arr.ndim == 1:
+            x_prev = 0.0 if self._x_prev is None else float(self._x_prev[0])
+            y_prev = 0.0 if self._y_prev is None else float(self._y_prev[0])
+            out = np.empty_like(arr)
+            for i in range(arr.size):
+                x = float(arr[i])
+                y = x - x_prev + self.r * y_prev
+                x_prev = x
+                y_prev = y
+                out[i] = math.tanh(y / self.ceiling) * self.ceiling
+            self._x_prev = np.array([x_prev], dtype=np.float64)
+            self._y_prev = np.array([y_prev], dtype=np.float64)
+            return out.astype(np.float32)
+
+        ch, n = arr.shape
+        if self._x_prev is None or self._x_prev.size != ch:
+            self._x_prev = np.zeros(ch, dtype=np.float64)
+            self._y_prev = np.zeros(ch, dtype=np.float64)
+        assert self._y_prev is not None
+        out = np.empty_like(arr)
+        for c in range(ch):
+            xp = float(self._x_prev[c])
+            yp = float(self._y_prev[c])
+            for i in range(n):
+                x = float(arr[c, i])
+                y = x - xp + self.r * yp
+                xp = x
+                yp = y
+                out[c, i] = math.tanh(y / self.ceiling) * self.ceiling
+            self._x_prev[c] = xp
+            self._y_prev[c] = yp
+        return out.astype(np.float32)
+
+
+class AquanodeModularPatch:
+    """Directed audio + CV + MIDI modular patch graph with feedback and genetics.
+
+    Nodes are scheduled in topological order; cycles are broken automatically by
+    marking back-edges as 1-block feedback cables protected by a DC-blocker and
+    soft-limiter. Supports deterministic :meth:`mutate` and :meth:`breed`.
+    """
+
+    def __init__(
+        self,
+        *,
+        name: str = "aquanode_patch",
+        block_size: int = 256,
+        sample_rate: int = SAMPLE_RATE,
+        output_node: str | None = None,
+    ) -> None:
+        if int(block_size) < 1:
+            raise ParameterValidationError(
+                f"block_size must be >= 1, got {block_size!r}"
+            )
+        self.name: str = str(name)
+        self.block_size: int = int(block_size)
+        self.sample_rate: int = max(1, int(sample_rate))
+        self.output_node: str | None = output_node
+        self._nodes: dict[str, ModularNode] = {}
+        self._cables: list[ModularCable] = []
+
+    @property
+    def nodes(self) -> dict[str, ModularNode]:
+        return dict(self._nodes)
+
+    @property
+    def cables(self) -> tuple[ModularCable, ...]:
+        return tuple(self._cables)
+
+    def add_node(
+        self,
+        node_id: str,
+        processor: Callable[..., Any],
+        *,
+        params: Mapping[str, Any] | None = None,
+        signal_kind: SignalKind = "audio",
+    ) -> AquanodeModularPatch:
+        """Register a node in the patch."""
+        node = ModularNode(
+            node_id=node_id,
+            processor=processor,
+            params=dict(params or {}),
+            signal_kind=signal_kind,
+        )
+        self._nodes[node_id] = node
+        if self.output_node is None and signal_kind == "audio":
+            self.output_node = node_id
+        return self
+
+    def connect(
+        self,
+        src_node: str,
+        dst_node: str,
+        *,
+        src_port: str = "out",
+        dst_port: str = "in",
+        signal_kind: SignalKind | None = None,
+        gain: float = 1.0,
+    ) -> AquanodeModularPatch:
+        """Connect ``src_node`` -> ``dst_node`` via a typed cable."""
+        if src_node not in self._nodes:
+            raise LookupValidationError(f"Unknown source node '{src_node}'.")
+        if dst_node not in self._nodes:
+            raise LookupValidationError(f"Unknown destination node '{dst_node}'.")
+        kind = self._nodes[src_node].signal_kind if signal_kind is None else signal_kind
+        self._cables.append(
+            ModularCable(
+                src_node=src_node,
+                dst_node=dst_node,
+                src_port=src_port,
+                dst_port=dst_port,
+                signal_kind=kind,
+                gain=float(gain),
+            )
+        )
+        return self
+
+    def schedule(self) -> tuple[list[str], set[int]]:
+        """Compute topological execution order and identify feedback cable indices.
+
+        Uses Kahn's algorithm; if cycles remain, greedily breaks cycles by marking
+        incoming cables to the earliest remaining node as 1-block feedback edges.
+        """
+        node_ids = list(self._nodes)
+        adj: dict[str, list[tuple[int, str]]] = {nid: [] for nid in node_ids}
+        indeg: dict[str, int] = dict.fromkeys(node_ids, 0)
+        feedback_indices: set[int] = set()
+
+        for idx, cab in enumerate(self._cables):
+            if cab.src_node == cab.dst_node:
+                feedback_indices.add(idx)
+                continue
+            adj[cab.src_node].append((idx, cab.dst_node))
+            indeg[cab.dst_node] += 1
+
+        order: list[str] = []
+        remaining = set(node_ids)
+        while remaining:
+            q: deque[str] = deque(
+                nid for nid in node_ids if nid in remaining and indeg[nid] == 0
+            )
+            if not q:
+                # Cycle detected: pick earliest remaining node and mark its incoming
+                # edges from remaining nodes as 1-block feedback cables.
+                chosen = next(nid for nid in node_ids if nid in remaining)
+                for idx, cab in enumerate(self._cables):
+                    if (
+                        idx not in feedback_indices
+                        and cab.dst_node == chosen
+                        and cab.src_node in remaining
+                    ):
+                        feedback_indices.add(idx)
+                        indeg[chosen] = max(0, indeg[chosen] - 1)
+                q.append(chosen)
+            while q:
+                cur = q.popleft()
+                if cur not in remaining:
+                    continue
+                remaining.remove(cur)
+                order.append(cur)
+                for idx, nxt in adj[cur]:
+                    if idx in feedback_indices or nxt not in remaining:
+                        continue
+                    indeg[nxt] -= 1
+                    if indeg[nxt] == 0:
+                        q.append(nxt)
+        return order, feedback_indices
+
+    def process(
+        self,
+        num_samples: int,
+        *,
+        midi_notes: Sequence[NoteEvent] | None = None,
+    ) -> dict[str, Any]:
+        """Execute the modular graph block-by-block and return outputs per node."""
+        total = max(0, int(num_samples))
+        order, feedback_indices = self.schedule()
+        if total == 0:
+            return {
+                nid: (
+                    np.zeros((2, 0), dtype=np.float32)
+                    if self._nodes[nid].signal_kind == "audio"
+                    else (
+                        np.zeros(0, dtype=np.float32)
+                        if self._nodes[nid].signal_kind == "cv"
+                        else []
+                    )
+                )
+                for nid in order
+            }
+
+        incoming: dict[str, list[tuple[int, ModularCable]]] = {nid: [] for nid in order}
+        for idx, cab in enumerate(self._cables):
+            incoming[cab.dst_node].append((idx, cab))
+
+        stabilizers: dict[int, _FeedbackStabilizer] = {
+            idx: _FeedbackStabilizer() for idx in feedback_indices
+        }
+        prev_block: dict[str, Any] = {}
+        full_audio_cv: dict[str, list[np.ndarray]] = {
+            nid: [] for nid in order if self._nodes[nid].signal_kind in ("audio", "cv")
+        }
+        midi_outputs: dict[str, list[NoteEvent]] = {
+            nid: [] for nid in order if self._nodes[nid].signal_kind == "midi"
+        }
+
+        base_midi = list(midi_notes or ())
+        bs = self.block_size
+        pos = 0
+        while pos < total:
+            cur_bs = min(bs, total - pos)
+            cur_block: dict[str, Any] = {}
+            for nid in order:
+                node = self._nodes[nid]
+                inputs: dict[str, Any] = {}
+                for idx, cab in incoming[nid]:
+                    if idx in feedback_indices:
+                        raw_src = prev_block.get(cab.src_node)
+                        if raw_src is None:
+                            if cab.signal_kind == "audio":
+                                val: Any = np.zeros((2, cur_bs), dtype=np.float32)
+                            elif cab.signal_kind == "cv":
+                                val = np.zeros(cur_bs, dtype=np.float32)
+                            else:
+                                val = []
+                        elif cab.signal_kind in ("audio", "cv"):
+                            arr = np.asarray(raw_src, dtype=np.float32)
+                            if arr.ndim == 2 and arr.shape[1] != cur_bs:
+                                arr = (
+                                    arr[:, :cur_bs]
+                                    if arr.shape[1] > cur_bs
+                                    else np.pad(
+                                        arr, ((0, 0), (0, cur_bs - arr.shape[1]))
+                                    )
+                                )
+                            elif arr.ndim == 1 and arr.size != cur_bs:
+                                arr = (
+                                    arr[:cur_bs]
+                                    if arr.size > cur_bs
+                                    else np.pad(arr, (0, cur_bs - arr.size))
+                                )
+                            val = stabilizers[idx].process(arr * np.float32(cab.gain))
+                        else:
+                            val = list(raw_src)
+                    else:
+                        raw_src = cur_block.get(cab.src_node)
+                        if cab.signal_kind in ("audio", "cv") and raw_src is not None:
+                            val = np.asarray(raw_src, dtype=np.float32) * np.float32(
+                                cab.gain
+                            )
+                        else:
+                            val = raw_src
+
+                    if cab.dst_port in inputs and cab.signal_kind in ("audio", "cv"):
+                        inputs[cab.dst_port] = inputs[cab.dst_port] + val
+                    elif cab.dst_port in inputs and cab.signal_kind == "midi":
+                        inputs[cab.dst_port] = list(inputs[cab.dst_port]) + list(
+                            val or ()
+                        )
+                    else:
+                        inputs[cab.dst_port] = val
+
+                if node.signal_kind == "midi" and "in" not in inputs:
+                    inputs["in"] = base_midi
+
+                res = node.processor(
+                    inputs,
+                    cur_bs,
+                    pos,
+                    self.sample_rate,
+                    node.params,
+                )
+                if node.signal_kind == "audio":
+                    arr = np.nan_to_num(
+                        np.asarray(res, dtype=np.float32),
+                        nan=0.0,
+                        posinf=0.0,
+                        neginf=0.0,
+                    )
+                    if arr.ndim == 1:
+                        arr = np.vstack([arr, arr])
+                    cur_block[nid] = arr[:, :cur_bs]
+                    full_audio_cv[nid].append(cur_block[nid])
+                elif node.signal_kind == "cv":
+                    arr = np.nan_to_num(
+                        np.asarray(res, dtype=np.float32).reshape(-1),
+                        nan=0.0,
+                        posinf=0.0,
+                        neginf=0.0,
+                    )
+                    cur_block[nid] = arr[:cur_bs]
+                    full_audio_cv[nid].append(cur_block[nid])
+                else:
+                    cur_block[nid] = list(res) if res is not None else []
+                    if pos == 0:
+                        midi_outputs[nid] = list(cur_block[nid])
+            prev_block = cur_block
+            pos += cur_bs
+
+        outputs: dict[str, Any] = {}
+        for nid in order:
+            kind = self._nodes[nid].signal_kind
+            if kind == "audio":
+                outputs[nid] = np.concatenate(full_audio_cv[nid], axis=1)
+            elif kind == "cv":
+                outputs[nid] = np.concatenate(full_audio_cv[nid], axis=0)
+            else:
+                outputs[nid] = midi_outputs[nid]
+        return outputs
+
+    def render(
+        self,
+        num_samples: int,
+        *,
+        output_node: str | None = None,
+        midi_notes: Sequence[NoteEvent] | None = None,
+        ceiling: float = 0.95,
+    ) -> AudioBuffer:
+        """Render the patch graph and return the designated audio node as ``AudioBuffer``."""
+        target = output_node or self.output_node
+        if target is None or target not in self._nodes:
+            raise LookupValidationError(
+                f"Output node {target!r} is not registered in patch '{self.name}'."
+            )
+        outputs = self.process(num_samples, midi_notes=midi_notes)
+        raw = np.asarray(outputs[target], dtype=np.float32)
+        if raw.ndim == 1:
+            raw = np.vstack([raw, raw])
+        raw = np.nan_to_num(raw, nan=0.0, posinf=0.0, neginf=0.0)
+        peak = float(np.max(np.abs(raw))) if raw.size else 0.0
+        if peak > ceiling:
+            raw = (np.tanh(raw / float(ceiling)) * float(ceiling)).astype(np.float32)
+        return AudioBuffer(raw, sample_rate=self.sample_rate)
+
+    def clone(self) -> AquanodeModularPatch:
+        """Return an independent copy of this patch."""
+        cloned = AquanodeModularPatch(
+            name=self.name,
+            block_size=self.block_size,
+            sample_rate=self.sample_rate,
+            output_node=self.output_node,
+        )
+        for nid, node in self._nodes.items():
+            cloned._nodes[nid] = ModularNode(
+                node_id=node.node_id,
+                processor=node.processor,
+                params=copy.deepcopy(node.params),
+                signal_kind=node.signal_kind,
+            )
+        cloned._cables = [copy.deepcopy(c) for c in self._cables]
+        return cloned
+
+    def mutate(self, *, amount: float = 0.15, seed: int = 0) -> AquanodeModularPatch:
+        """Return a deterministically mutated variant of this patch."""
+        amt = float(np.clip(amount, 0.0, 1.0))
+        rng = np.random.default_rng(int(seed))
+        child = self.clone()
+        child.name = f"{self.name}_mut{int(seed)}"
+        for node in child._nodes.values():
+            for k, v in list(node.params.items()):
+                if isinstance(v, bool):
+                    continue
+                if isinstance(v, (int, float)):
+                    scale = max(abs(float(v)), 0.5)
+                    delta = float(rng.uniform(-amt, amt)) * scale
+                    new_v = float(v) + delta
+                    if isinstance(v, int):
+                        node.params[k] = round(new_v)
+                    else:
+                        node.params[k] = new_v
+        for cab in child._cables:
+            delta = float(rng.uniform(-amt, amt)) * max(abs(cab.gain), 0.25)
+            cab.gain = float(np.clip(cab.gain + delta, -2.0, 2.0))
+        return child
+
+    @classmethod
+    def breed(
+        cls,
+        patch_a: AquanodeModularPatch,
+        patch_b: AquanodeModularPatch,
+        *,
+        ratio: float = 0.5,
+        seed: int = 0,
+    ) -> AquanodeModularPatch:
+        """Breed two patches by interpolating shared node parameters and cable gains."""
+        r = float(np.clip(ratio, 0.0, 1.0))
+        rng = np.random.default_rng(int(seed))
+        child = patch_a.clone()
+        child.name = f"{patch_a.name}_x_{patch_b.name}"
+        for nid, node_a in child._nodes.items():
+            node_b = patch_b._nodes.get(nid)
+            if node_b is None:
+                continue
+            for k in sorted(set(node_a.params) | set(node_b.params)):
+                va = node_a.params.get(k)
+                vb = node_b.params.get(k)
+                if (
+                    isinstance(va, (int, float))
+                    and not isinstance(va, bool)
+                    and isinstance(vb, (int, float))
+                    and not isinstance(vb, bool)
+                ):
+                    interp = (1.0 - r) * float(va) + r * float(vb)
+                    node_a.params[k] = (
+                        round(interp)
+                        if isinstance(va, int) and isinstance(vb, int)
+                        else interp
+                    )
+                elif va is None or (vb is not None and float(rng.random()) < r):
+                    node_a.params[k] = copy.deepcopy(vb)
+
+        b_cables = {
+            (c.src_node, c.dst_node, c.src_port, c.dst_port): c for c in patch_b._cables
+        }
+        for cab in child._cables:
+            key = (cab.src_node, cab.dst_node, cab.src_port, cab.dst_port)
+            if key in b_cables:
+                cab.gain = (1.0 - r) * cab.gain + r * b_cables[key].gain
+        return child
+
+
+__all__ = [
+    "AnalogEG",
+    "AquanodeModularPatch",
+    "CurveCV",
+    "DXEnvelope",
+    "DXPitchEG",
+    "DrawLFO",
+    "ModularCable",
+    "ModularNode",
+    "PitchQuantizer",
+    "RandomSweep",
+    "SampleAndHold",
+    "SignalKind",
+    "SkewLFO",
+    "SlewLimiter",
+    "StateMorph",
+]
