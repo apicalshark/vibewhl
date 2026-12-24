@@ -297,170 +297,128 @@ def serialize_instrument_state(
     return payload
 
 
+_IGNORED_CLIP_FIELDS: dict[str, frozenset[str]] = {}
+
+
+def _serialize_pattern_note(n: Any) -> dict[str, Any]:
+    return {
+        "pitch": int(n.pitch),
+        "start_beat": _serialize_value(n.start_beat),
+        "duration_beats": _serialize_value(n.duration_beats),
+        "velocity": int(n.velocity),
+        "channel": int(getattr(n, "channel", 0)),
+        "fine_pitch_cents": _serialize_value(getattr(n, "fine_pitch_cents", 0.0)),
+        "pan": _serialize_value(getattr(n, "pan", 0.0)),
+        "slide": bool(getattr(n, "slide", False)),
+        "porta": bool(getattr(n, "porta", False)),
+        "chance": _serialize_value(getattr(n, "chance", 1.0)),
+        "velocity_range": int(getattr(n, "velocity_range", 0)),
+        "mod_x": _serialize_value(getattr(n, "mod_x", 0.5)),
+        "mod_y": _serialize_value(getattr(n, "mod_y", 0.5)),
+        "expression": _serialize_value(getattr(n, "expression", None)),
+    }
+
+
+def _serialize_pattern_for_freeze(pat: Any) -> dict[str, Any]:
+    if pat is None:
+        return {}
+    pat_tracks = getattr(pat, "tracks", None) or {}
+    return {
+        "pattern_length_beats": _serialize_value(getattr(pat, "length_beats", None)),
+        "notes": [_serialize_pattern_note(n) for n in getattr(pat, "notes", [])],
+        "tracks": {
+            str(lane): [_serialize_pattern_note(n) for n in lane_notes]
+            for lane, lane_notes in sorted(pat_tracks.items())
+        }
+        if pat_tracks
+        else {},
+        "cc_events": [
+            {
+                "cc": int(getattr(e, "cc", getattr(e, "controller", 0))),
+                "value": _serialize_value(getattr(e, "value", 0)),
+                "beat": _serialize_value(
+                    getattr(e, "beat", getattr(e, "start_beat", 0.0))
+                ),
+                "channel": int(getattr(e, "channel", 0)),
+            }
+            for e in getattr(pat, "cc_events", [])
+        ],
+        "pitch_bends": [
+            {
+                "semitones": _serialize_value(
+                    getattr(b, "semitones", getattr(b, "value", 0.0))
+                ),
+                "bend_range": _serialize_value(getattr(b, "bend_range", 2.0)),
+                "beat": _serialize_value(
+                    getattr(b, "beat", getattr(b, "start_beat", 0.0))
+                ),
+                "channel": int(getattr(b, "channel", 0)),
+            }
+            for b in getattr(pat, "pitch_bends", [])
+        ],
+    }
+
+
+def _serialize_clip_source(source: Any) -> Any:
+    if isinstance(source, str) and Path(source).is_file():
+        return _serialize_path(Path(source))
+    if isinstance(source, Path):
+        return _serialize_path(source)
+    if isinstance(source, AudioBuffer):
+        return _hash_audio_buffer(source)
+    return _serialize_value(source)
+
+
+def _serialize_automation_lane(lane: Any) -> dict[str, Any]:
+    if lane is None:
+        return {"curve": None, "points": []}
+    return {
+        "curve": _serialize_value(getattr(lane, "curve", None)),
+        "points": [
+            {
+                "beat": _serialize_value(p.beat),
+                "value": _serialize_value(p.value),
+                "curve": _serialize_value(getattr(p, "curve", None)),
+                "tension": _serialize_value(getattr(p, "tension", 0.0)),
+            }
+            for p in getattr(lane, "points", [])
+        ],
+    }
+
+
 def serialize_clip(clip: Any) -> dict[str, Any]:
-    """Serialize a ``PatternClip``, ``AudioClip``, or ``AutomationClip`` for freeze hashing."""
+    """Serialize a ``PatternClip``, ``AudioClip``, or ``AutomationClip`` for freeze hashing.
+
+    Introspects all public dataclass fields via :func:`dataclasses.fields` so future clip
+    fields automatically participate in cache invalidation, while applying custom canonical
+    handlers for audio sources, patterns, MIDI FX chains, and automation lanes.
+    """
     from vibewhl.core.playlist import AudioClip, AutomationClip, PatternClip
 
-    base: dict[str, Any] = {
-        "type": type(clip).__name__,
-        "start_beat": _serialize_value(getattr(clip, "start_beat", 0.0)),
-        "length_beats": _serialize_value(getattr(clip, "length_beats", None)),
-        "mute": bool(getattr(clip, "mute", False)),
-    }
-    if isinstance(clip, PatternClip):
-        pat = clip.pattern
+    cls_name = type(clip).__name__
+    ignored = _IGNORED_CLIP_FIELDS.get(cls_name, frozenset())
+    payload: dict[str, Any] = {"type": cls_name}
 
-        def _serialize_note(n: Any) -> dict[str, Any]:
-            return {
-                "pitch": int(n.pitch),
-                "start_beat": _serialize_value(n.start_beat),
-                "duration_beats": _serialize_value(n.duration_beats),
-                "velocity": int(n.velocity),
-                "channel": int(getattr(n, "channel", 0)),
-                "fine_pitch_cents": _serialize_value(
-                    getattr(n, "fine_pitch_cents", 0.0)
-                ),
-                "pan": _serialize_value(getattr(n, "pan", 0.0)),
-                "slide": bool(getattr(n, "slide", False)),
-                "porta": bool(getattr(n, "porta", False)),
-                "chance": _serialize_value(getattr(n, "chance", 1.0)),
-                "velocity_range": int(getattr(n, "velocity_range", 0)),
-                "mod_x": _serialize_value(getattr(n, "mod_x", 0.5)),
-                "mod_y": _serialize_value(getattr(n, "mod_y", 0.5)),
-                "expression": _serialize_value(getattr(n, "expression", None)),
-            }
+    if dataclasses.is_dataclass(clip) and not isinstance(clip, type):
+        for f in sorted(dataclasses.fields(clip), key=lambda item: item.name):
+            name = f.name
+            if _is_ignored_field_name(name) or name in ignored:
+                continue
+            val = getattr(clip, name)
+            if isinstance(clip, PatternClip) and name == "pattern":
+                payload.update(_serialize_pattern_for_freeze(val))
+            elif isinstance(clip, PatternClip) and name == "midi_fx":
+                payload["midi_fx"] = serialize_midi_fx(val)
+            elif isinstance(clip, AudioClip) and name == "source":
+                payload["source"] = _serialize_clip_source(val)
+            elif isinstance(clip, AutomationClip) and name == "lane":
+                payload.update(_serialize_automation_lane(val))
+            else:
+                payload[name] = _serialize_value(val)
+        return payload
 
-        pat_tracks = getattr(pat, "tracks", None) or {}
-        base.update(
-            {
-                "offset_beats": _serialize_value(getattr(clip, "offset_beats", 0.0)),
-                "follow_chords": bool(getattr(clip, "follow_chords", False)),
-                "follow_key": bool(getattr(clip, "follow_key", False)),
-                "key_mode": str(getattr(clip, "key_mode", "snap")),
-                "loop": bool(getattr(clip, "loop", False)),
-                "transpose": int(getattr(clip, "transpose", 0)),
-                "velocity_scale": _serialize_value(
-                    getattr(clip, "velocity_scale", 1.0)
-                ),
-                "gain_db": _serialize_value(getattr(clip, "gain_db", 0.0)),
-                "seed": int(getattr(clip, "seed", 0)),
-                "track_lane": _serialize_value(getattr(clip, "track_lane", None)),
-                "groove": _serialize_value(getattr(clip, "groove", None)),
-                "groove_amount": _serialize_value(getattr(clip, "groove_amount", 1.0)),
-                "groove_quantize": _serialize_value(
-                    getattr(clip, "groove_quantize", 0.0)
-                ),
-                "midi_fx": serialize_midi_fx(getattr(clip, "midi_fx", None)),
-                "pattern_length_beats": _serialize_value(
-                    getattr(pat, "length_beats", None)
-                ),
-                "notes": [_serialize_note(n) for n in getattr(pat, "notes", [])],
-                "tracks": {
-                    str(lane): [_serialize_note(n) for n in lane_notes]
-                    for lane, lane_notes in sorted(pat_tracks.items())
-                }
-                if pat_tracks
-                else {},
-                "cc_events": [
-                    {
-                        "cc": int(getattr(e, "cc", getattr(e, "controller", 0))),
-                        "value": _serialize_value(getattr(e, "value", 0)),
-                        "beat": _serialize_value(
-                            getattr(e, "beat", getattr(e, "start_beat", 0.0))
-                        ),
-                        "channel": int(getattr(e, "channel", 0)),
-                    }
-                    for e in getattr(pat, "cc_events", [])
-                ],
-                "pitch_bends": [
-                    {
-                        "semitones": _serialize_value(
-                            getattr(b, "semitones", getattr(b, "value", 0.0))
-                        ),
-                        "bend_range": _serialize_value(getattr(b, "bend_range", 2.0)),
-                        "beat": _serialize_value(
-                            getattr(b, "beat", getattr(b, "start_beat", 0.0))
-                        ),
-                        "channel": int(getattr(b, "channel", 0)),
-                    }
-                    for b in getattr(pat, "pitch_bends", [])
-                ],
-            }
-        )
-    elif isinstance(clip, AudioClip):
-        source = getattr(clip, "source", None)
-        if isinstance(source, str) and Path(source).is_file():
-            source_serialized: Any = _serialize_path(Path(source))
-        elif isinstance(source, Path):
-            source_serialized = _serialize_path(source)
-        elif isinstance(source, AudioBuffer):
-            source_serialized = _hash_audio_buffer(source)
-        else:
-            source_serialized = _serialize_value(source)
-        base.update(
-            {
-                "trim_start_sec": _serialize_value(
-                    getattr(clip, "trim_start_sec", 0.0)
-                ),
-                "trim_end_sec": _serialize_value(getattr(clip, "trim_end_sec", None)),
-                "gain_db": _serialize_value(getattr(clip, "gain_db", 0.0)),
-                "pan": _serialize_value(getattr(clip, "pan", 0.0)),
-                "fade_in_ms": _serialize_value(getattr(clip, "fade_in_ms", 2.0)),
-                "fade_out_ms": _serialize_value(getattr(clip, "fade_out_ms", 4.0)),
-                "declick": bool(getattr(clip, "declick", True)),
-                "fade_curve": _serialize_value(getattr(clip, "fade_curve", "cosine")),
-                "stretch_rate": _serialize_value(getattr(clip, "stretch_rate", 1.0)),
-                "reverse": bool(getattr(clip, "reverse", False)),
-                "loop": bool(getattr(clip, "loop", False)),
-                "loop_start_beats": _serialize_value(
-                    getattr(clip, "loop_start_beats", None)
-                ),
-                "loop_end_beats": _serialize_value(
-                    getattr(clip, "loop_end_beats", None)
-                ),
-                "loop_crossfade_ms": _serialize_value(
-                    getattr(clip, "loop_crossfade_ms", 2.0)
-                ),
-                "pitch_semitones": _serialize_value(
-                    getattr(clip, "pitch_semitones", 0.0)
-                ),
-                "source_bpm": _serialize_value(getattr(clip, "source_bpm", None)),
-                "tempo_sync": bool(getattr(clip, "tempo_sync", False)),
-                "beat_warp_markers": _serialize_value(
-                    getattr(clip, "beat_warp_markers", None)
-                ),
-                "follow_tempo": bool(getattr(clip, "follow_tempo", False)),
-                "warp_mode": _serialize_value(getattr(clip, "warp_mode", "complex")),
-                "warp_markers": _serialize_value(getattr(clip, "warp_markers", None)),
-                "warp_units": _serialize_value(getattr(clip, "warp_units", "seconds")),
-                "transpose_semitones": _serialize_value(
-                    getattr(clip, "transpose_semitones", 0.0)
-                ),
-                "detune_cents": _serialize_value(getattr(clip, "detune_cents", 0.0)),
-                "formant_shift": _serialize_value(getattr(clip, "formant_shift", None)),
-                "fx": _serialize_value(getattr(clip, "fx", None)),
-                "fx_tail_sec": _serialize_value(getattr(clip, "fx_tail_sec", 0.0)),
-                "gain_envelope": _serialize_value(getattr(clip, "gain_envelope", None)),
-                "pan_envelope": _serialize_value(getattr(clip, "pan_envelope", None)),
-                "source": source_serialized,
-            }
-        )
-    elif isinstance(clip, AutomationClip):
-        lane = getattr(clip, "lane", None)
-        base.update(
-            {
-                "target": str(getattr(clip, "target", "")),
-                "curve": getattr(lane, "curve", None),
-                "points": [
-                    {
-                        "beat": _serialize_value(p.beat),
-                        "value": _serialize_value(p.value),
-                    }
-                    for p in getattr(lane, "points", [])
-                ],
-            }
-        )
-    return base
+    payload["value"] = _serialize_value(clip)
+    return payload
 
 
 def serialize_midi_fx(chain: Any) -> list[dict[str, Any]] | None:

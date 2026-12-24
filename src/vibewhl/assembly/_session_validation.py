@@ -29,6 +29,7 @@ from vibewhl.core.buffer import (
 )
 from vibewhl.core.dither import DitherMode, normalize_dither_mode
 from vibewhl.core.export import ExportConfig, ExportMetadata
+from vibewhl.core.modulation import MacroKnob, MacroRouteDisabledError
 from vibewhl.core.playlist import (
     AutomationClip,
     PatternClip,
@@ -583,6 +584,22 @@ class _SessionValidationMixin(_SessionMixinHost):
                     hint="Check target owner name, FX stage index/name, and parameter name.",
                 )
                 return
+            if isinstance(route.source, MacroKnob) and route.source.routes:
+                try:
+                    route.source._find_route(route.target)
+                except MacroRouteDisabledError:
+                    pass
+                except KeyError:
+                    defined = ", ".join(r.target for r in route.source.routes)
+                    report.add_error(
+                        code="unmapped_macro_target",
+                        location=f"{location}.target",
+                        message=(
+                            f"MacroKnob '{route.source.name}' has no route matching "
+                            f"target '{route.target}'."
+                        ),
+                        hint=f"Map '{route.target}' on the MacroKnob or target one of: {defined}.",
+                    )
             if cat == "send":
                 send_dst = str(extra)
                 if send_dst not in self.buses:

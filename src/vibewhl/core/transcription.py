@@ -11,6 +11,7 @@ has initialized ``dawdreamer`` to prevent Linux LLVM symbol collisions.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal
@@ -68,6 +69,109 @@ def to_mono_float32(buf: AudioBuffer) -> np.ndarray:
     return (0.5 * (buf.data[0] + buf.data[1])).astype(np.float32, copy=False)
 
 
+def _normalize_mono_audio(
+    source: AudioBuffer | np.ndarray | str | Path,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+    max_duration_sec: float | None = None,
+) -> tuple[np.ndarray, int, float, float, str]:
+    """Normalize ``AudioBuffer``, 1D/2D ``ndarray``, path, or sample key to mono ``float32``.
+
+    Returns ``(mono, sr, total_sec, analyzed_sec, label)`` with explicit empty-buffer
+    handling (``0.0`` duration, zero warnings) and optional ``max_duration_sec``
+    truncation applied after resolving paths/sample keys.
+    """
+    sr_in = int(sample_rate)
+    if sr_in <= 0:
+        raise ValueError(f"sample_rate must be positive, got {sample_rate!r}")
+    if max_duration_sec is not None and (
+        not math.isfinite(float(max_duration_sec)) or float(max_duration_sec) <= 0.0
+    ):
+        raise ValueError(
+            f"max_duration_sec must be finite and > 0, got {max_duration_sec!r}"
+        )
+
+    label = ""
+    if isinstance(source, AudioBuffer):
+        sr = int(source.sample_rate)
+        mono = to_mono_float32(source)
+    elif isinstance(source, (str, Path)):
+        buf, label = resolve_audio_source(source)
+        sr = int(buf.sample_rate)
+        mono = to_mono_float32(buf)
+    elif isinstance(source, np.ndarray):
+        sr = sr_in
+        arr = np.asarray(source, dtype=np.float32)
+        if arr.size == 0:
+            if arr.ndim not in (1, 2):
+                raise ValueError(
+                    f"Expected 1D or 2D audio array, got shape {arr.shape}"
+                )
+            mono = np.empty(0, dtype=np.float32)
+        elif arr.ndim == 1:
+            mono = arr.astype(np.float32, copy=False)
+        elif arr.ndim == 2:
+            if arr.shape[0] <= arr.shape[1] and arr.shape[0] <= 8:
+                mono = np.mean(arr, axis=0, dtype=np.float32)
+            else:
+                mono = np.mean(arr, axis=1, dtype=np.float32)
+        else:
+            raise ValueError(f"Expected 1D or 2D audio array, got shape {arr.shape}")
+    else:
+        raise TypeError(
+            f"source must be an AudioBuffer, ndarray, str, or Path, got {type(source).__name__}"
+        )
+
+    if mono.size == 0:
+        return np.empty(0, dtype=np.float32), sr, 0.0, 0.0, label
+
+    mono = np.nan_to_num(mono, nan=0.0, posinf=0.0, neginf=0.0).astype(
+        np.float32, copy=False
+    )
+    total_sec = float(mono.size) / float(sr)
+    if max_duration_sec is not None:
+        max_samples = min(mono.size, round(float(max_duration_sec) * sr))
+        mono = mono[:max_samples]
+    analyzed_sec = float(mono.size) / float(sr)
+    return mono, sr, total_sec, analyzed_sec, label
+
+
+def _compute_safe_chroma(
+    y: np.ndarray,
+    *,
+    sample_rate: int,
+    hop_length: int = 512,
+) -> np.ndarray:
+    """Compute 12-bin chroma using bounded-octave CQT with safe STFT fallback.
+
+    Avoids librosa's ``n_fft=1024 is too large`` CQT ``UserWarning`` on short clips.
+    Lazily imports ``librosa`` per ADR 0005.
+    """
+    import librosa
+
+    c1_hz = float(librosa.note_to_hz("C1"))
+    fmin_hz = c1_hz
+    n_octaves = 7
+    min_cqt_samples = 1024
+    while n_octaves > 2 and (y.size >> n_octaves) < min_cqt_samples:
+        fmin_hz *= 2.0
+        n_octaves -= 1
+    if (y.size >> n_octaves) < min_cqt_samples:
+        n_fft = min(2048, 1 << max(0, y.size.bit_length() - 1))
+        n_fft = max(256, n_fft)
+        y_in = np.pad(y, (0, n_fft - y.size)) if y.size < n_fft else y
+        return librosa.feature.chroma_stft(
+            y=y_in, sr=sample_rate, n_fft=n_fft, hop_length=hop_length
+        )
+    return librosa.feature.chroma_cqt(
+        y=y,
+        sr=sample_rate,
+        hop_length=hop_length,
+        fmin=fmin_hz,
+        n_octaves=n_octaves,
+    )
+
+
 def resolve_analysis_timeline(
     mono: np.ndarray,
     *,
@@ -82,13 +186,13 @@ def resolve_analysis_timeline(
         bpm_val = float(bpm)
         if not np.isfinite(bpm_val) or bpm_val <= 0.0:
             raise ValueError(f"bpm must be finite and > 0, got {bpm}")
-        return Timeline(bpm=bpm_val, sample_rate=sample_rate)
+        return Timeline(bpm=bpm_val)
 
     if (
         mono.size < _MIN_ANALYSIS_SAMPLES
         or float(np.sqrt(np.mean(mono.astype(np.float64) ** 2))) <= _SILENCE_RMS
     ):
-        return Timeline(bpm=120.0, sample_rate=sample_rate)
+        return Timeline(bpm=120.0)
 
     import librosa
 
@@ -98,7 +202,7 @@ def resolve_analysis_timeline(
     if not np.isfinite(est_bpm) or est_bpm <= 0.0:
         est_bpm = 120.0
     est_bpm = float(np.clip(est_bpm, 30.0, 300.0))
-    return Timeline(bpm=est_bpm, sample_rate=sample_rate)
+    return Timeline(bpm=est_bpm)
 
 
 def _energy_to_velocity(
@@ -398,28 +502,9 @@ def _transcribe_harmony(
     if harm_rms <= _SILENCE_RMS:
         return []
 
-    # Choose fmin/n_octaves so CQT octave decimation stays >= 1024 samples
-    # without emitting librosa's "n_fft=1024 is too large" UserWarning.
-    c1_hz = float(librosa.note_to_hz("C1"))
-    fmin_hz = c1_hz
-    n_octaves = 7
-    min_cqt_samples = 1024
-    while n_octaves > 2 and (y_harm.size >> n_octaves) < min_cqt_samples:
-        fmin_hz *= 2.0
-        n_octaves -= 1
-    if (y_harm.size >> n_octaves) < min_cqt_samples:
-        n_fft = min(2048, 1 << (y_harm.size.bit_length() - 1))
-        chroma = librosa.feature.chroma_stft(
-            y=y_harm, sr=sample_rate, n_fft=max(256, n_fft), hop_length=hop_length
-        )
-    else:
-        chroma = librosa.feature.chroma_cqt(
-            y=y_harm,
-            sr=sample_rate,
-            hop_length=hop_length,
-            fmin=fmin_hz,
-            n_octaves=n_octaves,
-        )
+    chroma = _compute_safe_chroma(
+        y_harm, sample_rate=sample_rate, hop_length=hop_length
+    )
     n_frames = chroma.shape[1]
     if n_frames == 0:
         return []
@@ -522,11 +607,13 @@ def _transcribe_harmony(
 
 
 def audio_to_midi(
-    source: AudioBuffer | str | Path,
+    source: AudioBuffer | np.ndarray | str | Path,
     *,
     mode: TranscriptionMode = "melody",
     timeline: Timeline | None = None,
     bpm: float | None = None,
+    sample_rate: int = SAMPLE_RATE,
+    max_duration_sec: float | None = None,
     name: str | None = None,
     fmin: float = 65.41,
     fmax: float = 2093.0,
@@ -541,13 +628,13 @@ def audio_to_midi(
     channel: int | None = None,
     quantize_beats: float | None = None,
 ) -> Pattern:
-    """Transcribe an audio buffer or file into a MIDI ``Pattern``.
+    """Transcribe an audio buffer, array, or file into a MIDI ``Pattern``.
 
     Parameters
     ----------
     source:
-        An ``AudioBuffer``, path to an audio file (``.wav``, ``.ogg``, ``.flac``),
-        or bundled sample library key.
+        An ``AudioBuffer``, 1D/2D ``np.ndarray``, path to an audio file
+        (``.wav``, ``.ogg``, ``.flac``), or bundled sample library key.
     mode:
         Transcription mode: ``"melody"`` (monophonic ``librosa.pyin``),
         ``"drums"`` (percussive HPSS + onset + 3-band GM drum classification), or
@@ -558,6 +645,10 @@ def audio_to_midi(
         Optional constant tempo in BPM when ``timeline`` is not provided. If both
         ``timeline`` and ``bpm`` are omitted, tempo is estimated via
         ``librosa.beat.beat_track``.
+    sample_rate:
+        Sample rate for raw ``np.ndarray`` inputs (defaults to ``48000``).
+    max_duration_sec:
+        Optional positive duration cap applied after resolving paths/sample keys.
     name:
         Optional pattern name. Defaults to the source stem or ``f"transcribed_{mode}"``.
     """
@@ -567,38 +658,43 @@ def audio_to_midi(
         raise ValueError(
             f"Invalid transcription mode {mode!r}; expected one of: {valid}"
         )
+    if bpm is not None:
+        bpm_val = float(bpm)
+        if not math.isfinite(bpm_val) or bpm_val <= 0.0:
+            raise ValueError(f"bpm must be finite and > 0, got {bpm}")
+    if quantize_beats is not None and (
+        not math.isfinite(float(quantize_beats)) or float(quantize_beats) <= 0.0
+    ):
+        raise ValueError(f"quantize_beats must be finite and > 0, got {quantize_beats}")
 
-    buf, default_label = resolve_audio_source(source)
+    mono, sr, _total_sec, _analyzed_sec, default_label = _normalize_mono_audio(
+        source, sample_rate=sample_rate, max_duration_sec=max_duration_sec
+    )
     pat_name = (
         name if name is not None else (default_label or f"transcribed_{mode_norm}")
     )
-    mono = to_mono_float32(buf)
 
     if (
         mono.size == 0
         or float(np.sqrt(np.mean(mono.astype(np.float64) ** 2))) <= _SILENCE_RMS
     ):
         tl_empty = resolve_analysis_timeline(
-            mono, sample_rate=buf.sample_rate, timeline=timeline, bpm=bpm
+            mono, sample_rate=sr, timeline=timeline, bpm=bpm
         )
         return Pattern(
             notes=[],
             name=pat_name,
-            length_beats=tl_empty.samples_to_beats(buf.num_samples)
-            if buf.num_samples > 0
-            else 0.0,
+            length_beats=tl_empty.samples_to_beats(mono.size) if mono.size > 0 else 0.0,
         )
 
-    tl = resolve_analysis_timeline(
-        mono, sample_rate=buf.sample_rate, timeline=timeline, bpm=bpm
-    )
-    length_beats = tl.samples_to_beats(buf.num_samples)
+    tl = resolve_analysis_timeline(mono, sample_rate=sr, timeline=timeline, bpm=bpm)
+    length_beats = tl.samples_to_beats(mono.size)
 
     if mode_norm == "melody":
         notes = _transcribe_melody(
             mono,
             tl,
-            sample_rate=buf.sample_rate,
+            sample_rate=sr,
             fmin=fmin,
             fmax=fmax,
             min_note_beats=min_note_beats,
@@ -608,7 +704,7 @@ def audio_to_midi(
         notes = _transcribe_drums(
             mono,
             tl,
-            sample_rate=buf.sample_rate,
+            sample_rate=sr,
             drum_pitches=drum_pitches,
             note_duration_beats=note_duration_beats,
             channel=9 if channel is None else int(channel),
@@ -617,7 +713,7 @@ def audio_to_midi(
         notes = _transcribe_harmony(
             mono,
             tl,
-            sample_rate=buf.sample_rate,
+            sample_rate=sr,
             segment_by=segment_by,
             step_beats=step_beats,
             chroma_threshold=chroma_threshold,
@@ -635,8 +731,6 @@ def audio_to_midi(
         ),
     )
     if quantize_beats is not None:
-        if quantize_beats <= 0.0:
-            raise ValueError(f"quantize_beats must be > 0, got {quantize_beats}")
         pattern = pattern.quantize(float(quantize_beats))
     return pattern
 

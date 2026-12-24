@@ -18,6 +18,8 @@ from vibewhl.core.timeline import Timeline
 
 CurveType = Literal["linear", "smooth", "step", "exp", "log"]
 _VALID_CURVES = frozenset({"linear", "smooth", "step", "exp", "log"})
+_NORM_CURVE_K: float = 4.0
+_NORM_CURVE_EXP_K_MINUS_1: float = float(np.expm1(_NORM_CURVE_K))
 
 
 def _warp_tension(t: np.ndarray, tension: float) -> np.ndarray:
@@ -39,7 +41,18 @@ def _eval_segment_values(
     curve: CurveType,
     tension: float,
 ) -> np.ndarray:
-    """Evaluate a single curve/tension mode over normalized progress ``t`` in ``[0, 1]``."""
+    """Evaluate a single curve/tension mode over normalized progress ``t`` in ``[0, 1]``.
+
+    For ``"exp"`` and ``"log"`` segments:
+    - When both endpoints are strictly positive (``y0 > 0`` and ``y1 > 0``, plus
+      ``y0 != y1`` for ``"log"``), exact positive-ratio exponential / logarithmic
+      interpolation is used (preserving geometric midpoints for filter sweeps).
+    - When either endpoint is ``<= 0``, normalized exponential shaping
+      ``s_exp(u) = (exp(k * u) - 1) / (exp(k) - 1)`` and its exact inverse
+      ``s_log(u) = log(1 + (exp(k) - 1) * u) / k`` are mapped onto
+      ``y0 + s(u) * (y1 - y0)`` so dB fades, 0..1 mixes, and -1..+1 pan moves retain
+      smooth non-linear curvature without NaN/Inf.
+    """
     if curve == "step":
         return np.broadcast_to(np.asarray(y0, dtype=np.float64), t.shape).copy()
 
@@ -57,13 +70,15 @@ def _eval_segment_values(
             y1_f = float(y1_arr)
             if y0_f > 0.0 and y1_f > 0.0:
                 return y0_f * np.power(y1_f / y0_f, u)
-            return y0_f + u * (y1_f - y0_f)
+            s_exp = np.expm1(_NORM_CURVE_K * u) / _NORM_CURVE_EXP_K_MINUS_1
+            return y0_f + s_exp * (y1_f - y0_f)
         pos = (y0_arr > 0.0) & (y1_arr > 0.0)
         safe_y0 = np.where(pos, y0_arr, 1.0)
         safe_y1 = np.where(pos, y1_arr, 1.0)
         exp_vals = safe_y0 * np.power(safe_y1 / safe_y0, u)
-        lin_vals = y0_arr + u * (y1_arr - y0_arr)
-        return np.where(pos, exp_vals, lin_vals)
+        s_exp = np.expm1(_NORM_CURVE_K * u) / _NORM_CURVE_EXP_K_MINUS_1
+        norm_vals = y0_arr + s_exp * (y1_arr - y0_arr)
+        return np.where(pos, exp_vals, norm_vals)
     if curve == "log":
         y0_arr = np.asarray(y0, dtype=np.float64)
         y1_arr = np.asarray(y1, dtype=np.float64)
@@ -74,15 +89,17 @@ def _eval_segment_values(
                 lin = y0_f + u * (y1_f - y0_f)
                 s = (np.log(lin) - np.log(y0_f)) / (np.log(y1_f) - np.log(y0_f))
                 return y0_f + s * (y1_f - y0_f)
-            return y0_f + u * (y1_f - y0_f)
+            s_log = np.log1p(_NORM_CURVE_EXP_K_MINUS_1 * u) / _NORM_CURVE_K
+            return y0_f + s_log * (y1_f - y0_f)
         pos = (y0_arr > 0.0) & (y1_arr > 0.0) & (y0_arr != y1_arr)
         safe_y0 = np.where(pos, y0_arr, 1.0)
         safe_y1 = np.where(pos, y1_arr, 2.0)
         lin_safe = safe_y0 + u * (safe_y1 - safe_y0)
         s = (np.log(lin_safe) - np.log(safe_y0)) / (np.log(safe_y1) - np.log(safe_y0))
         log_vals = safe_y0 + s * (safe_y1 - safe_y0)
-        lin_vals = y0_arr + u * (y1_arr - y0_arr)
-        return np.where(pos, log_vals, lin_vals)
+        s_log = np.log1p(_NORM_CURVE_EXP_K_MINUS_1 * u) / _NORM_CURVE_K
+        norm_vals = y0_arr + s_log * (y1_arr - y0_arr)
+        return np.where(pos, log_vals, norm_vals)
     return y0 + u * (y1 - y0)
 
 
@@ -105,7 +122,10 @@ class AutomationPoint:
     """A single breakpoint `(beat, value)` on an AutomationLane.
 
     Optional ``curve`` overrides the owning lane's fallback ``curve`` for the
-    outgoing segment ``[beat, next_beat]``. Optional ``tension`` in
+    outgoing segment ``[beat, next_beat]``. For ``"exp"`` and ``"log"`` curves,
+    strictly positive endpoint pairs use exact positive-ratio interpolation,
+    while ranges touching zero or negative values use normalized exponential /
+    logarithmic shaping mapped onto ``[y0, y1]``. Optional ``tension`` in
     ``[-1.0, 1.0]`` bends non-step outgoing segments (``0.0`` = neutral).
     """
 

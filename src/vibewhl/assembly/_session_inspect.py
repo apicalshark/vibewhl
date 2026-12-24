@@ -64,6 +64,87 @@ class _SessionInspectMixin(_SessionMixinHost):
             ]
         return sends
 
+    @classmethod
+    def _modulators_for_inspect(
+        cls, modulators: Mapping[str, Any]
+    ) -> dict[str, dict[str, Any]]:
+        """Serialize registered modulators with class name and JSON-safe parameter defaults."""
+        from vibewhl.core.modulation import _modulator_params
+
+        out: dict[str, dict[str, Any]] = {}
+        for mname, mod in modulators.items():
+            entry: dict[str, Any] = {"class": type(mod).__name__}
+            params: dict[str, Any] = {}
+            for param_name, base_val, _aliases in _modulator_params(mod):
+                params[param_name] = cls._json_safe(base_val)
+            if params:
+                entry["params"] = params
+            for attr in (
+                "rate_hz",
+                "rate_beats",
+                "shape",
+                "value",
+                "steps",
+                "attack_ms",
+                "release_ms",
+            ):
+                if hasattr(mod, attr):
+                    entry[attr] = cls._json_safe(getattr(mod, attr))
+            out[mname] = entry
+        return out
+
+    @staticmethod
+    def _format_sends_text(sends: Any) -> str:
+        """Format track/bus sends for ``inspect_text()``."""
+        if not sends:
+            return ""
+        parts: list[str] = []
+        if isinstance(sends, Mapping):
+            for key, val in sends.items():
+                if isinstance(val, Mapping):
+                    tgt = val.get("target") or str(key)
+                    gain = val.get("gain_db", 0.0)
+                    tags: list[str] = []
+                    if val.get("pre_fader"):
+                        tags.append("pre")
+                    if val.get("sidechain_only"):
+                        tags.append("sc")
+                    tag_s = f"({','.join(tags)})" if tags else ""
+                    parts.append(f"{tgt}:{float(gain):+.1f}dB{tag_s}")
+                else:
+                    parts.append(f"{key}:{float(val):+.1f}dB")
+        elif isinstance(sends, Sequence) and not isinstance(sends, (str, bytes)):
+            for val in sends:
+                if isinstance(val, Mapping):
+                    tgt = val.get("target", "")
+                    gain = val.get("gain_db", 0.0)
+                    parts.append(f"{tgt}:{float(gain):+.1f}dB")
+        return f" sends=[{', '.join(parts)}]" if parts else ""
+
+    @staticmethod
+    def _format_automation_flags_text(entry: Mapping[str, Any]) -> str:
+        """Format attached volume/pan/width automation indicators for ``inspect_text()``."""
+        auto_flags: list[str] = []
+        if entry.get("has_volume_automation"):
+            auto_flags.append("vol")
+        if entry.get("has_pan_automation"):
+            auto_flags.append("pan")
+        if entry.get("has_width_automation"):
+            auto_flags.append("width")
+        return f" auto=[{','.join(auto_flags)}]" if auto_flags else ""
+
+    @staticmethod
+    def _format_instrument_text(entry: Mapping[str, Any]) -> str:
+        """Format track instrument name and preset when present."""
+        inst = entry.get("instrument")
+        if not inst:
+            return ""
+        details = entry.get("instrument_details")
+        preset = details.get("preset") if isinstance(details, Mapping) else None
+        if preset:
+            return f" inst={inst}({preset})"
+        return f" inst={inst}"
+
     @staticmethod
     def _json_safe(value: Any) -> Any:
         """Convert arbitrary Python/NumPy values into strict JSON-safe primitives."""

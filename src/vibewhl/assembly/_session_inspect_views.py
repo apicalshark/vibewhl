@@ -428,21 +428,7 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 "enabled": r.enabled,
             }
 
-        modulators_info: dict[str, dict[str, Any]] = {}
-        for mname, mod in self.modulators.items():
-            m_entry: dict[str, Any] = {"class": type(mod).__name__}
-            for attr in (
-                "rate_hz",
-                "rate_beats",
-                "shape",
-                "value",
-                "steps",
-                "attack_ms",
-                "release_ms",
-            ):
-                if hasattr(mod, attr):
-                    m_entry[attr] = self._json_safe(getattr(mod, attr))
-            modulators_info[mname] = m_entry
+        modulators_info = self._modulators_for_inspect(self.modulators)
 
         summary: dict[str, Any] = {
             "title": self.title,
@@ -620,6 +606,15 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 details.append(f"ref={tuning_info['reference_hz']:.1f}Hz")
             detail_s = f" ({', '.join(details)})" if details else ""
             lines.append(f"Tuning: {tuning_info['name']}{detail_s}")
+        tempo_pts = info.get("tempo_points") or []
+        if len(tempo_pts) > 1 or (
+            len(tempo_pts) == 1
+            and abs(float(tempo_pts[0][1]) - float(info["bpm"])) > 1e-6
+        ):
+            tempo_s = ", ".join(
+                f"{float(b):.1f}->{float(bpm_v):.1f}" for b, bpm_v in tempo_pts
+            )
+            lines.append(f"Tempo changes: {tempo_s}")
         if info["tracks"]:
             lines.append(f"Tracks ({len(info['tracks'])}):")
             for name, t in info["tracks"].items():
@@ -628,11 +623,22 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                     flags.append("M")
                 if t["solo"]:
                     flags.append("S")
+                if t.get("phase_invert"):
+                    flags.append("phase_inv")
                 if t.get("is_frozen"):
                     flags.append(
                         "F:pre" if t.get("freeze_mode") == "pre_fader" else "F"
                     )
                 flag_s = f" [{','.join(flags)}]" if flags else ""
+                width_val = t.get("width", 1.0)
+                width_s = (
+                    f" width={float(width_val):.2f}"
+                    if width_val is not None and abs(float(width_val) - 1.0) > 1e-6
+                    else ""
+                )
+                inst_s = self._format_instrument_text(t)
+                sends_s = self._format_sends_text(t.get("sends"))
+                auto_s = self._format_automation_flags_text(t)
                 fx_labels = self._format_fx_stages_text(
                     t["fx_stages"], t.get("fx_stage_details", [])
                 )
@@ -644,20 +650,38 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 midi_fx_s = f" midi_fx={midi_fx_labels}" if midi_fx_labels else ""
                 lines.append(
                     f"  - {name}: bus={t['bus']} trim={t['trim_db']:+.1f}dB "
-                    f"fader={t['fader_db']:+.1f}dB pan={t['pan']:+.2f}{flag_s}{tuning_s}{fx_s}{midi_fx_s}"
+                    f"fader={t['fader_db']:+.1f}dB pan={t['pan']:+.2f}{width_s}"
+                    f"{flag_s}{inst_s}{sends_s}{auto_s}{tuning_s}{fx_s}{midi_fx_s}"
                 )
         if info["buses"]:
             lines.append(f"Buses ({len(info['buses'])}):")
             for name, b in info["buses"].items():
                 kind = "aux" if b["is_aux"] else "bus"
                 out_b = b["output_bus"] or "master"
+                bflags = []
+                if b.get("mute"):
+                    bflags.append("M")
+                if b.get("solo"):
+                    bflags.append("S")
+                if b.get("phase_invert"):
+                    bflags.append("phase_inv")
+                bflag_s = f" [{','.join(bflags)}]" if bflags else ""
+                bwidth = b.get("width", 1.0)
+                bwidth_s = (
+                    f" width={float(bwidth):.2f}"
+                    if bwidth is not None and abs(float(bwidth) - 1.0) > 1e-6
+                    else ""
+                )
+                bsends_s = self._format_sends_text(b.get("sends"))
+                bauto_s = self._format_automation_flags_text(b)
                 fx_labels = self._format_fx_stages_text(
                     b["fx_stages"], b.get("fx_stage_details", [])
                 )
                 fx_s = f" fx={fx_labels}" if fx_labels else ""
                 lines.append(
                     f"  - {name} ({kind} -> {out_b}): trim={b['trim_db']:+.1f}dB "
-                    f"fader={b['fader_db']:+.1f}dB pan={b['pan']:+.2f}{fx_s}"
+                    f"fader={b['fader_db']:+.1f}dB pan={b['pan']:+.2f}{bwidth_s}"
+                    f"{bflag_s}{bsends_s}{bauto_s}{fx_s}"
                 )
         if info.get("vca_groups"):
             lines.append(f"VCA Groups ({len(info['vca_groups'])}):")
@@ -696,16 +720,26 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                     if m.get("source_name")
                     else str(m["source"])
                 )
+                dis_s = " [disabled]" if not m.get("enabled", True) else ""
                 lines.append(
                     f"  - [{m['owner']}] {src_lbl} -> {m['target']} "
-                    f"(depth={m['depth']}, mode={m['mode']})"
+                    f"(depth={m['depth']}, mode={m['mode']}){dis_s}"
                 )
         if info["playlist"]["sections"]:
             lines.append(
                 "Sections: "
                 + ", ".join(
                     f"{s['name']}@{s['start_beat']:.1f}..{s['end_beat']:.1f}"
+                    + (" [M]" if s.get("mute") else "")
                     for s in info["playlist"]["sections"]
+                )
+            )
+        if info["playlist"]["chord_lane"]:
+            lines.append(
+                "Chords: "
+                + ", ".join(
+                    f"{c['chord']}@{c['start_beat']:.1f}..{c['end_beat']:.1f}"
+                    for c in info["playlist"]["chord_lane"]
                 )
             )
         lines.append(

@@ -17,6 +17,7 @@ from vibewhl.core.buffer import (
     AudioBuffer,
 )
 from vibewhl.core.modulation import (
+    LFO,
     ADSRModulator,
     EnvelopeFollower,
     MacroKnob,
@@ -534,6 +535,7 @@ class _SessionPreviewWindowMixin(_SessionMixinHost):
             nm
             for nm, m in self.modulators.items()
             if isinstance(m, (EnvelopeFollower, ADSRModulator, MacroKnob))
+            or (isinstance(m, LFO) and m.retrigger)
         }
 
         all_mod_routes: list[ModulatorRoute] = []
@@ -575,7 +577,9 @@ class _SessionPreviewWindowMixin(_SessionMixinHost):
                     target_key=route.target,
                 )
             )
-            if isinstance(route.source, (EnvelopeFollower, ADSRModulator, MacroKnob)):
+            if isinstance(
+                route.source, (EnvelopeFollower, ADSRModulator, MacroKnob)
+            ) or (isinstance(route.source, LFO) and route.source.retrigger):
                 dynamic_mods.add(owner)
 
         # Propagate dynamic status downstream through mod-to-mod routes.
