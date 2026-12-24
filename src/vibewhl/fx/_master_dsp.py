@@ -14,7 +14,12 @@ import numpy as np
 import soxr
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.dsp import safe_lfilter, safe_sosfilt
+from vibewhl.core.dsp import (
+    ANTI_DENORMAL_OFFSET,
+    SILENCE_FLUSH_THRESHOLD,
+    safe_lfilter,
+    safe_sosfilt,
+)
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
 
 _MASTER_BUS_FN: Callable[..., AudioBuffer] | None = None
@@ -61,30 +66,66 @@ def get_master_bus() -> Callable[..., AudioBuffer]:
     return _MASTER_BUS_FN
 
 
-def _lr4_lp(x: np.ndarray, fc: float) -> np.ndarray:
+def _lr4_lp(
+    x: np.ndarray,
+    fc: float,
+    *,
+    offset: float = ANTI_DENORMAL_OFFSET,
+    flush_threshold: float = SILENCE_FLUSH_THRESHOLD,
+) -> np.ndarray:
     """Causal 4th-order Linkwitz-Riley low-pass (stacked 2-section SOS)."""
     from scipy import signal
 
     sos = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-    return safe_sosfilt(np.vstack((sos, sos)), x, axis=1)
+    return safe_sosfilt(
+        np.vstack((sos, sos)),
+        x,
+        axis=1,
+        offset=offset,
+        flush_threshold=flush_threshold,
+    )
 
 
-def _lr4_hp(x: np.ndarray, fc: float) -> np.ndarray:
+def _lr4_hp(
+    x: np.ndarray,
+    fc: float,
+    *,
+    offset: float = ANTI_DENORMAL_OFFSET,
+    flush_threshold: float = SILENCE_FLUSH_THRESHOLD,
+) -> np.ndarray:
     """Causal 4th-order Linkwitz-Riley high-pass (stacked 2-section SOS)."""
     from scipy import signal
 
     sos = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
-    return safe_sosfilt(np.vstack((sos, sos)), x, axis=1)
+    return safe_sosfilt(
+        np.vstack((sos, sos)),
+        x,
+        axis=1,
+        offset=offset,
+        flush_threshold=flush_threshold,
+    )
 
 
-def _lr4_allpass(x: np.ndarray, fc: float) -> np.ndarray:
+def _lr4_allpass(
+    x: np.ndarray,
+    fc: float,
+    *,
+    offset: float = ANTI_DENORMAL_OFFSET,
+    flush_threshold: float = SILENCE_FLUSH_THRESHOLD,
+) -> np.ndarray:
     """Causal LR4 all-pass phase compensator matching a split at ``fc``."""
     from scipy import signal
 
     sec = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")[0]
     a0, a1, a2 = sec[3], sec[4], sec[5]
     sos = np.array([[a2, a1, a0, 1.0, a1, a2]], dtype=np.float64)
-    return safe_sosfilt(sos, x, axis=1)
+    return safe_sosfilt(
+        sos,
+        x,
+        axis=1,
+        offset=offset,
+        flush_threshold=flush_threshold,
+    )
 
 
 def _causal_ar_envelope(
@@ -120,15 +161,9 @@ def _causal_ar_envelope(
 
     # Smooth decoupled peak detector (Giannoulis et al., JAES 2012):
     # y1 tracks peaks with instant attack and smooth release; yl smooths y1 at attack_ms.
-    env_blk = np.empty(n_blocks, dtype=np.float64)
-    y1 = 0.0
-    yl = 0.0
-    for i in range(n_blocks):
-        v = float(blk[i])
-        y1_rel = a_rel * y1 + b_rel * v
-        y1 = max(y1_rel, v)
-        yl = a_att * yl + b_att * y1
-        env_blk[i] = yl
+    from vibewhl.core.dsp import _decoupled_ar_envelope_blocks
+
+    env_blk = _decoupled_ar_envelope_blocks(blk, a_att, b_att, a_rel, b_rel)
 
     # Strictly causal piecewise-linear reconstruction: block b ramps from env_blk[b-2]
     # to env_blk[b-1] so sample k depends only on samples < (k // hop) * hop <= k.
@@ -137,9 +172,19 @@ def _causal_ar_envelope(
     knots[1] = 0.0
     if n_blocks >= 2:
         knots[2:] = env_blk[:-1]
-    knot_x = np.arange(n_blocks + 1, dtype=np.float64) * hop
-    dst_x = np.arange(n, dtype=np.float64)
-    return np.interp(dst_x, knot_x, knots)
+    out = np.empty(n, dtype=np.float64)
+    ramp = np.arange(hop, dtype=np.float64) * (1.0 / hop)
+    if full_blocks > 0:
+        out_2d = out[: full_blocks * hop].reshape(full_blocks, hop)
+        k0 = knots[:full_blocks, None]
+        k1 = knots[1 : full_blocks + 1, None]
+        np.subtract(k1, k0, out=out_2d[:, :1])
+        out_2d[:] = k0 + out_2d[:, :1] * ramp[None, :]
+    if rem > 0:
+        k0_r = knots[full_blocks]
+        k1_r = knots[full_blocks + 1]
+        out[full_blocks * hop :] = k0_r + (k1_r - k0_r) * ramp[:rem]
+    return out
 
 
 def _gated_band_rms(band: np.ndarray) -> float:
@@ -216,11 +261,13 @@ def _apply_3band_mbc(
     lo_cut = float(np.clip(low_hz, 30.0, 2000.0))
     hi_cut = float(np.clip(high_hz, max(lo_cut + 100.0, 500.0), 18000.0))
 
-    b_lo_raw = _lr4_lp(x, lo_cut)
-    rest = _lr4_hp(x, lo_cut)
-    b_mid = _lr4_lp(rest, hi_cut).astype(np.float32)
-    b_hi = _lr4_hp(rest, hi_cut).astype(np.float32)
-    b_lo = _lr4_allpass(b_lo_raw, hi_cut).astype(np.float32)
+    b_lo_raw = _lr4_lp(x, lo_cut, offset=0.0, flush_threshold=0.0)
+    rest = _lr4_hp(x, lo_cut, offset=0.0, flush_threshold=0.0)
+    b_mid = _lr4_lp(rest, hi_cut, offset=0.0, flush_threshold=0.0).astype(np.float32)
+    b_hi = _lr4_hp(rest, hi_cut, offset=0.0, flush_threshold=0.0).astype(np.float32)
+    b_lo = _lr4_allpass(b_lo_raw, hi_cut, offset=0.0, flush_threshold=0.0).astype(
+        np.float32
+    )
 
     def _comp_band_inplace(
         band: np.ndarray,

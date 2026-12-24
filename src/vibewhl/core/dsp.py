@@ -9,8 +9,7 @@ pitch-preserving time-stretching without upward or private cross-layer imports.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
-from typing import Any, Literal, overload
+from typing import Any, Literal
 
 import numpy as np
 import soxr
@@ -73,6 +72,8 @@ __all__ = [
     "SILENCE_FLUSH_THRESHOLD",
     "VALID_WARP_MODES",
     "WarpMode",
+    "_asymmetric_ar_envelope_blocks",
+    "_decoupled_ar_envelope_blocks",
     "_get_jit_kernel",
     "_measure_integrated_lufs",
     "_rbj_section_coeffs",
@@ -130,180 +131,13 @@ def normalize_stereo_array(
     )
 
 
-def flush_subnormals(
-    x: np.ndarray,
-    *,
-    threshold: float = SILENCE_FLUSH_THRESHOLD,
-    in_place: bool = False,
-) -> np.ndarray:
-    """Zero out tiny residual values with ``|x| < threshold``.
-
-    Preserves ``NaN`` and ``Inf`` values and avoids mutating caller-owned
-    arrays unless ``in_place=True``.
-    """
-    arr = np.asarray(x)
-    if threshold <= 0.0 or arr.size == 0:
-        return arr if in_place else arr.copy()
-    if in_place:
-        np.copyto(arr, 0.0, where=np.abs(arr) < threshold)
-        return arr
-    return np.where(np.abs(arr) < threshold, 0.0, arr)
-
-
-@overload
-def safe_sosfilt(
-    sos: np.ndarray,
-    x: np.ndarray,
-    axis: int = -1,
-    zi: None = None,
-    *,
-    offset: float = ANTI_DENORMAL_OFFSET,
-    flush_threshold: float = SILENCE_FLUSH_THRESHOLD,
-) -> np.ndarray: ...
-
-
-@overload
-def safe_sosfilt(
-    sos: np.ndarray,
-    x: np.ndarray,
-    axis: int = -1,
-    zi: np.ndarray = ...,
-    *,
-    offset: float = ANTI_DENORMAL_OFFSET,
-    flush_threshold: float = SILENCE_FLUSH_THRESHOLD,
-) -> tuple[np.ndarray, np.ndarray]: ...
-
-
-def safe_sosfilt(
-    sos: np.ndarray,
-    x: np.ndarray,
-    axis: int = -1,
-    zi: np.ndarray | None = None,
-    *,
-    offset: float = ANTI_DENORMAL_OFFSET,
-    flush_threshold: float = SILENCE_FLUSH_THRESHOLD,
-) -> Any:
-    """Anti-denormal wrapper around ``scipy.signal.sosfilt``.
-
-    Does not mutate ``x``. Returns ``y`` when ``zi is None`` or ``(y, zf)``
-    when ``zi`` is provided, matching ``scipy.signal.sosfilt``.
-    """
-    from scipy import signal
-
-    x64 = np.asarray(x, dtype=np.float64) + offset
-    if zi is None:
-        y = signal.sosfilt(sos, x64, axis=axis)
-        if flush_threshold > 0.0 and y.size > 0:
-            y = np.where(np.abs(y) < flush_threshold, 0.0, y)
-        return y
-
-    y, zf = signal.sosfilt(sos, x64, axis=axis, zi=zi)
-    if flush_threshold > 0.0 and y.size > 0:
-        y = np.where(np.abs(y) < flush_threshold, 0.0, y)
-    return y, zf
-
-
-@overload
-def safe_lfilter(
-    b: np.ndarray | Sequence[float],
-    a: np.ndarray | Sequence[float],
-    x: np.ndarray,
-    axis: int = -1,
-    zi: None = None,
-    *,
-    offset: float = ANTI_DENORMAL_OFFSET,
-    flush_threshold: float = SILENCE_FLUSH_THRESHOLD,
-) -> np.ndarray: ...
-
-
-@overload
-def safe_lfilter(
-    b: np.ndarray | Sequence[float],
-    a: np.ndarray | Sequence[float],
-    x: np.ndarray,
-    axis: int = -1,
-    zi: np.ndarray = ...,
-    *,
-    offset: float = ANTI_DENORMAL_OFFSET,
-    flush_threshold: float = SILENCE_FLUSH_THRESHOLD,
-) -> tuple[np.ndarray, np.ndarray]: ...
-
-
-def safe_lfilter(
-    b: np.ndarray | Sequence[float],
-    a: np.ndarray | Sequence[float],
-    x: np.ndarray,
-    axis: int = -1,
-    zi: np.ndarray | None = None,
-    *,
-    offset: float = ANTI_DENORMAL_OFFSET,
-    flush_threshold: float = SILENCE_FLUSH_THRESHOLD,
-) -> Any:
-    """Anti-denormal wrapper around ``scipy.signal.lfilter``.
-
-    Does not mutate ``x``. Returns ``y`` when ``zi is None`` or ``(y, zf)``
-    when ``zi`` is provided, matching ``scipy.signal.lfilter``.
-    """
-    from scipy import signal
-
-    x64 = np.asarray(x, dtype=np.float64) + offset
-    if zi is None:
-        y = signal.lfilter(b, a, x64, axis=axis)
-        if flush_threshold > 0.0 and y.size > 0:
-            y = np.where(np.abs(y) < flush_threshold, 0.0, y)
-        return y
-
-    y, zf = signal.lfilter(b, a, x64, axis=axis, zi=zi)
-    if flush_threshold > 0.0 and y.size > 0:
-        y = np.where(np.abs(y) < flush_threshold, 0.0, y)
-    return y, zf
-
-
-def safe_sosfiltfilt(
-    sos: np.ndarray,
-    x: np.ndarray,
-    axis: int = -1,
-    padtype: str | None = "odd",
-    padlen: int | None = None,
-    *,
-    offset: float = ANTI_DENORMAL_OFFSET,
-    flush_threshold: float = SILENCE_FLUSH_THRESHOLD,
-) -> np.ndarray:
-    """Anti-denormal wrapper around ``scipy.signal.sosfiltfilt``.
-
-    Does not mutate ``x``.
-    """
-    from scipy import signal
-
-    x64 = np.asarray(x, dtype=np.float64) + offset
-    y = signal.sosfiltfilt(sos, x64, axis=axis, padtype=padtype, padlen=padlen)
-    if flush_threshold > 0.0 and y.size > 0:
-        y = np.where(np.abs(y) < flush_threshold, 0.0, y)
-    return y
-
-
-def prepare_loudness_frames(
-    frames: np.ndarray,
-    *,
-    min_frames: int = 19200,
-    offset: float = ANTI_DENORMAL_OFFSET,
-) -> np.ndarray:
-    """Prepare ``(N, C)`` frames for ``pyloudnorm`` without subnormal stalls.
-
-    Converts frames to ``float64`` (without mutating the caller's array),
-    zero-pads to ``min_frames`` (default 400 ms at 48 kHz) when shorter than
-    the BS.1770 gating block size, and adds a tiny anti-denormal offset
-    (``1e-24``, ``-480 dBFS``) so ``pyloudnorm``'s internal K-weighting
-    filters stay in normal IEEE 754 range during silent tails.
-
-    Callers should perform any true-silence checks (e.g. ``peak <= 1e-12``)
-    before calling this helper.
-    """
-    arr = np.asarray(frames, dtype=np.float64)
-    if min_frames > 0 and arr.shape[0] < min_frames:
-        pad_width = [(0, min_frames - arr.shape[0])] + [(0, 0)] * (arr.ndim - 1)
-        arr = np.pad(arr, pad_width)
-    return arr + offset
+from vibewhl.core._denormal import (
+    flush_subnormals,
+    prepare_loudness_frames,
+    safe_lfilter,
+    safe_sosfilt,
+    safe_sosfiltfilt,
+)
 
 
 def _get_jit_kernel(fn: Any) -> Any:
@@ -320,6 +154,86 @@ def _get_jit_kernel(fn: Any) -> Any:
     compiled = numba.njit(cache=True)(fn)
     _JIT_KERNEL_CACHE[key] = compiled
     return compiled
+
+
+def _decoupled_ar_envelope_kernel(
+    blk: np.ndarray,
+    a_att: float,
+    b_att: float,
+    a_rel: float,
+    b_rel: float,
+) -> np.ndarray:
+    n_blocks = blk.shape[0]
+    env_blk = np.empty(n_blocks, dtype=np.float64)
+    y1 = 0.0
+    yl = 0.0
+    for i in range(n_blocks):
+        v = blk[i]
+        y1_rel = a_rel * y1 + b_rel * v
+        y1 = max(v, y1_rel)
+        yl = a_att * yl + b_att * y1
+        env_blk[i] = yl
+    return env_blk
+
+
+def _decoupled_ar_envelope_blocks(
+    blk: np.ndarray,
+    a_att: float,
+    b_att: float,
+    a_rel: float,
+    b_rel: float,
+) -> np.ndarray:
+    """Run decoupled peak/attack-release block-rate envelope loop (JIT-compiled when available)."""
+    kernel = _get_jit_kernel(_decoupled_ar_envelope_kernel)
+    return np.asarray(
+        kernel(
+            np.ascontiguousarray(blk, dtype=np.float64),
+            float(a_att),
+            float(b_att),
+            float(a_rel),
+            float(b_rel),
+        ),
+        dtype=np.float64,
+    )
+
+
+def _asymmetric_ar_envelope_kernel(
+    blocks: np.ndarray,
+    a_att: float,
+    a_rel: float,
+) -> np.ndarray:
+    n_ch = blocks.shape[0]
+    n_blocks = blocks.shape[1]
+    b_att = 1.0 - a_att
+    b_rel = 1.0 - a_rel
+    env_blk = np.empty((n_ch, n_blocks), dtype=np.float64)
+    for ch in range(n_ch):
+        y = 0.0
+        for i in range(n_blocks):
+            v = blocks[ch, i]
+            if v > y:
+                y = a_att * y + b_att * v
+            else:
+                y = a_rel * y + b_rel * v
+            env_blk[ch, i] = y
+    return env_blk
+
+
+def _asymmetric_ar_envelope_blocks(
+    blocks: np.ndarray,
+    a_att: float,
+    a_rel: float,
+) -> np.ndarray:
+    """Run stereo asymmetric 1-pole block-rate envelope loop (JIT-compiled when available)."""
+    kernel = _get_jit_kernel(_asymmetric_ar_envelope_kernel)
+    return np.asarray(
+        kernel(
+            np.ascontiguousarray(blocks, dtype=np.float64),
+            float(a_att),
+            float(a_rel),
+        ),
+        dtype=np.float64,
+    )
 
 
 from vibewhl.core._biquad import _rbj_section_coeffs as rbj_section_coeffs

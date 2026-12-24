@@ -486,6 +486,105 @@ def test_build_fx_chain_from_preset_enforces_stage_allowlist(tmp_path: Path) -> 
     with pytest.raises(ValueError, match="ir_path"):
         build_fx_chain_from_preset(bypassed_ir_preset)
 
+    # Mirror ir_path rejection for cabinet_ir at parse-time (top-level & nested) and build-time.
+    for canary in (existing_canary, missing_canary):
+        with pytest.raises(ValidationError) as exc_info:
+            FXStageSpec(type="cabinet_ir", params={"ir_path": str(canary)})
+        assert "ir_path" in str(exc_info.value)
+        assert "not found" not in str(exc_info.value).lower()
+
+        cab_json = tmp_path / "cab_ir_probe.json"
+        cab_json.write_text(
+            json.dumps(
+                {
+                    "name": "cab-probe",
+                    "kind": "fx_chain",
+                    "effects": [
+                        {"type": "cabinet_ir", "params": {"ir_path": str(canary)}}
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValidationError) as exc_info:
+            load_preset(cab_json)
+        assert "ir_path" in str(exc_info.value)
+
+        for nested_stage in (
+            {
+                "type": "parallel",
+                "params": {
+                    "chains": [
+                        [{"type": "cabinet_ir", "params": {"ir_path": str(canary)}}]
+                    ]
+                },
+            },
+            {
+                "type": "frequency_split",
+                "params": {
+                    "chains": [
+                        [{"type": "cabinet_ir", "params": {"ir_path": str(canary)}}],
+                        [],
+                    ],
+                    "crossovers": [200.0],
+                },
+            },
+            {
+                "type": "mid_side",
+                "params": {
+                    "mid_chain": [
+                        {"type": "cabinet_ir", "params": {"ir_path": str(canary)}}
+                    ]
+                },
+            },
+        ):
+            nested_json = tmp_path / f"cab_nested_{nested_stage['type']}.json"
+            nested_json.write_text(
+                json.dumps(
+                    {
+                        "name": "cab-nested",
+                        "kind": "fx_chain",
+                        "effects": [nested_stage],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with pytest.raises(ValidationError) as exc_info:
+                load_preset(nested_json)
+            assert "ir_path" in str(exc_info.value)
+
+    bypassed_cab_preset = Preset.model_construct(
+        name="bad-cab-ir-path",
+        kind="fx_chain",
+        effects=[
+            FXStageSpec.model_construct(
+                type="cabinet_ir", params={"ir_path": str(existing_canary)}
+            )
+        ],
+    )
+    with pytest.raises(ValueError, match="ir_path"):
+        build_fx_chain_from_preset(bypassed_cab_preset)
+
+    # Registry invariant: every FXChain stage method with a Path-typed parameter must be
+    # explicitly listed in DISALLOWED_PRESET_STAGE_PARAMS.
+    import inspect
+
+    from vibewhl.fx._descriptors import DISALLOWED_PRESET_STAGE_PARAMS
+    from vibewhl.fx.chain import FX_STAGE_REGISTRY
+
+    for stage_name in FX_STAGE_REGISTRY:
+        method = getattr(FXChain, stage_name)
+        sig = inspect.signature(method)
+        for pname, param in sig.parameters.items():
+            if pname == "self":
+                continue
+            ann = str(param.annotation)
+            if "Path" in ann or pname.endswith("_path"):
+                assert pname in DISALLOWED_PRESET_STAGE_PARAMS.get(stage_name, {}), (
+                    f"FX stage {stage_name!r} parameter {pname!r} ({ann}) is not in "
+                    "DISALLOWED_PRESET_STAGE_PARAMS"
+                )
+
     # Disallow non-JSON-safe arguments and unexpected keyword arguments.
     with pytest.raises(ValueError, match="gain_db|Non-JSON-safe"):
         non_json_preset = Preset(

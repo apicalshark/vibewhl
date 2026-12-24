@@ -1038,6 +1038,13 @@ def test_instrument_presets_do_not_leak_file_existence(tmp_path: Path) -> None:
             ),
             Preset(name="z", kind="sfz", instrument=str(target)),
             Preset(name="f", kind="soundfont", instrument=str(target)),
+            Preset(name="g", kind="granular", instrument=str(target)),
+            Preset(
+                name="mz",
+                kind="multi_zone_sampler",
+                instrument="multi_zone_sampler",
+                params={"zones": [{"source": str(target), "root_note": 60}]},
+            ),
         ):
             with pytest.raises(ValueError, match="allow_external_paths"):
                 build_instrument_from_preset(preset)
@@ -1079,6 +1086,40 @@ def test_instrument_presets_allowed_root_containment_and_symlink_escape(
     )
     assert isinstance(wt, WavetableSynth)
 
+    gran_in = build_instrument_from_preset(
+        Preset(name="g_in", kind="granular", instrument=str(in_wav)),
+        allowed_root=project_dir,
+    )
+    assert isinstance(gran_in, GranularSynth)
+
+    mz_in = build_instrument_from_preset(
+        Preset(
+            name="mz_in",
+            kind="multi_zone_sampler",
+            instrument="multi_zone_sampler",
+            params={"zones": [{"source": str(in_wav), "root_note": 60}]},
+        ),
+        allowed_root=project_dir,
+    )
+    assert isinstance(mz_in, MultiZoneSampler)
+
+    # allow_external_paths=True succeeds for trusted presets
+    gran_ext = GranularSynth.from_preset(
+        Preset(name="g_ext", kind="granular", instrument=str(out_wav)),
+        allow_external_paths=True,
+    )
+    assert isinstance(gran_ext, GranularSynth)
+    mz_ext = MultiZoneSampler.from_preset(
+        Preset(
+            name="mz_ext",
+            kind="multi_zone_sampler",
+            instrument="multi_zone_sampler",
+            params={"zones": [{"source": str(out_wav), "root_note": 60}]},
+        ),
+        allow_external_paths=True,
+    )
+    assert isinstance(mz_ext, MultiZoneSampler)
+
     # Traversal and symlink escapes outside allowed_root are rejected with ValueError
     for bad_path in (str(out_wav), traversal_str, str(symlink_wav)):
         for preset in (
@@ -1098,6 +1139,44 @@ def test_instrument_presets_allowed_root_containment_and_symlink_escape(
             ),
             Preset(name="z", kind="sfz", instrument=bad_path),
             Preset(name="f", kind="soundfont", instrument=bad_path),
+            Preset(name="g", kind="granular", instrument=bad_path),
+            Preset(
+                name="mz",
+                kind="multi_zone_sampler",
+                instrument="multi_zone_sampler",
+                params={"zones": [{"source": bad_path, "root_note": 60}]},
+            ),
+            Preset(
+                name="rack_nested_g",
+                kind="instrument_rack",
+                layers=[
+                    {
+                        "name": "g_layer",
+                        "instrument": {
+                            "name": "g_sub",
+                            "kind": "granular",
+                            "instrument": bad_path,
+                        },
+                    },
+                ],
+            ),
+            Preset(
+                name="rack_nested_mz",
+                kind="instrument_rack",
+                layers=[
+                    {
+                        "name": "mz_layer",
+                        "instrument": {
+                            "name": "mz_sub",
+                            "kind": "multi_zone_sampler",
+                            "instrument": "multi_zone_sampler",
+                            "params": {
+                                "zones": [{"source": bad_path, "root_note": 60}]
+                            },
+                        },
+                    },
+                ],
+            ),
         ):
             with pytest.raises(ValueError, match="allowed_root"):
                 build_instrument_from_preset(preset, allowed_root=project_dir)
@@ -1426,7 +1505,9 @@ def test_lossless_preset_round_trip_five_new_engines(tmp_path: Path) -> None:
     gran_p = preset_from_instrument(gran, name="gran_rt")
     assert gran_p.kind == "granular"
     save_preset(gran_p, tmp_path / "gran_rt.json")
-    gran_rebuilt = build_instrument_from_preset(load_preset(tmp_path / "gran_rt.json"))
+    gran_rebuilt = build_instrument_from_preset(
+        load_preset(tmp_path / "gran_rt.json"), allowed_root=tmp_path
+    )
     assert type(gran_rebuilt) is GranularSynth
     assert gran_rebuilt.source == str(tone_wav)
     assert gran_rebuilt.root_note == 62
@@ -1473,7 +1554,9 @@ def test_lossless_preset_round_trip_five_new_engines(tmp_path: Path) -> None:
     mz_p = preset_from_instrument(mz, name="mz_rt")
     assert mz_p.kind == "multi_zone_sampler"
     save_preset(mz_p, tmp_path / "mz_rt.json")
-    mz_rebuilt = build_instrument_from_preset(load_preset(tmp_path / "mz_rt.json"))
+    mz_rebuilt = build_instrument_from_preset(
+        load_preset(tmp_path / "mz_rt.json"), allowed_root=tmp_path
+    )
     assert type(mz_rebuilt) is MultiZoneSampler
     assert len(mz_rebuilt.zones) == 2
     assert mz_rebuilt.zones[0].gain_db == pytest.approx(-1.0)

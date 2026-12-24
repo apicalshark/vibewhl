@@ -236,7 +236,7 @@ def test_save_m4a_true_peak_trim_and_bitrate_adaptive_cutoff(
         check: bool,
     ) -> subprocess.CompletedProcess[bytes]:
         captured.append((list(cmd), input))
-        Path(cmd[-1]).write_bytes(b"fake-m4a")
+        Path(cmd[-1].removeprefix("file:")).write_bytes(b"fake-m4a")
         return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
     monkeypatch.setattr(
@@ -339,7 +339,7 @@ def test_export_buffer_clip_guard_across_all_formats(
         check: bool,
     ) -> subprocess.CompletedProcess[bytes]:
         captured_pcm.append(input)
-        Path(cmd[-1]).write_bytes(b"fake-m4a")
+        Path(cmd[-1].removeprefix("file:")).write_bytes(b"fake-m4a")
         return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
     if ext == ".m4a":
@@ -548,7 +548,7 @@ def test_session_render_multi_export_preserves_fidelity_and_metadata(
         check: bool,
     ) -> subprocess.CompletedProcess[bytes]:
         captured_cmds.append((list(cmd), input))
-        Path(cmd[-1]).write_bytes(b"fake-m4a")
+        Path(cmd[-1].removeprefix("file:")).write_bytes(b"fake-m4a")
         return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
     monkeypatch.setattr(
@@ -601,7 +601,7 @@ def test_compute_m4a_peak_trim_db_matches_encode_m4a_frames_true_peak(
         check: bool,
     ) -> subprocess.CompletedProcess[bytes]:
         captured_pcm.append(input)
-        Path(cmd[-1]).write_bytes(b"fake-m4a")
+        Path(cmd[-1].removeprefix("file:")).write_bytes(b"fake-m4a")
         return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
     monkeypatch.setattr(

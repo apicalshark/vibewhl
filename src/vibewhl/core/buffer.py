@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import warnings
 from collections.abc import Mapping
@@ -371,7 +372,7 @@ def prepare_export_frames(
 class AudioBuffer:
     """Canonical stereo audio buffer enforcing shape (2, N), float32, and 48000 Hz."""
 
-    __slots__ = ("_data", "_frames_channels")
+    __slots__ = ("_data", "_frames_channels", "_sha256_hex")
 
     def __init__(self, data: np.ndarray, sample_rate: int = SAMPLE_RATE) -> None:
         if sample_rate != SAMPLE_RATE:
@@ -391,6 +392,7 @@ class AudioBuffer:
         buf.setflags(write=False)
         self._data: np.ndarray = buf
         self._frames_channels: np.ndarray | None = None
+        self._sha256_hex: str | None = None
 
     @classmethod
     def _from_trusted(cls, data: np.ndarray) -> AudioBuffer:
@@ -410,7 +412,18 @@ class AudioBuffer:
         obj = cls.__new__(cls)
         obj._data = buf
         obj._frames_channels = None
+        obj._sha256_hex = None
         return obj
+
+    def content_sha256(self) -> str:
+        """Return the SHA-256 hex digest of the buffer's float32 sample data (memoized)."""
+        if self._sha256_hex is not None and not self._data.flags.writeable:
+            return self._sha256_hex
+        arr = np.ascontiguousarray(self._data, dtype=np.float32)
+        digest = hashlib.sha256(memoryview(arr)).hexdigest()
+        if not self._data.flags.writeable:
+            self._sha256_hex = digest
+        return digest
 
     @property
     def sample_rate(self) -> int:

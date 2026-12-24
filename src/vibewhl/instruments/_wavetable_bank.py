@@ -190,9 +190,45 @@ class WavetableBank:
         self.frames: tuple[tuple[np.ndarray, ...], ...] = tuple(frames)
         self.name = name
         self.source_ref = source_ref
-        self._padded: tuple[dict[int, np.ndarray], ...] = tuple(
-            {id(tbl): _pad_cyclic(tbl) for tbl in mipmaps} for mipmaps in self.frames
-        )
+
+        n_frames = len(self.frames)
+        n_levels = len(self.frames[0])
+        uniform = n_levels > 0 and all(len(m) == n_levels for m in self.frames)
+        level_lens: list[int] = []
+        if uniform:
+            for li in range(n_levels):
+                first_len = int(np.asarray(self.frames[0][li]).size)
+                if first_len <= 0 or any(
+                    int(np.asarray(m[li]).size) != first_len for m in self.frames
+                ):
+                    uniform = False
+                    break
+                level_lens.append(first_len)
+
+        self._level_tables: tuple[np.ndarray, ...] | None = None
+        self._table_level_idx: dict[int, int] = {}
+
+        if uniform:
+            level_tables: list[np.ndarray] = []
+            padded_dicts: list[dict[int, np.ndarray]] = [{} for _ in range(n_frames)]
+            for li, tbl_len in enumerate(level_lens):
+                lvl = np.empty((n_frames, tbl_len + 1), dtype=np.float32)
+                for fi, mipmaps in enumerate(self.frames):
+                    tbl = mipmaps[li]
+                    arr = np.asarray(tbl, dtype=np.float32).reshape(-1)
+                    lvl[fi, :-1] = arr
+                    lvl[fi, -1] = arr[0]
+                    padded_dicts[fi][id(tbl)] = lvl[fi]
+                    if fi == 0:
+                        self._table_level_idx[id(tbl)] = li
+                level_tables.append(lvl)
+            self._level_tables = tuple(level_tables)
+            self._padded: tuple[dict[int, np.ndarray], ...] = tuple(padded_dicts)
+        else:
+            self._padded = tuple(
+                {id(tbl): _pad_cyclic(tbl) for tbl in mipmaps}
+                for mipmaps in self.frames
+            )
 
     @property
     def num_frames(self) -> int:
@@ -207,6 +243,9 @@ class WavetableBank:
         sample_table_fn: Any,
     ) -> np.ndarray:
         """Sample this bank at ``phase`` with continuous frame scanning via ``position in [0, 1]``."""
+        if phase.size == 0:
+            return np.empty(0, dtype=np.float32)
+
         n_f = len(self.frames)
         if n_f == 1:
             tbl = select_mipmap_fn(self.frames[0], max_freq_hz)
@@ -243,24 +282,59 @@ class WavetableBank:
         idx1 = np.minimum(n_f - 1, idx0 + 1)
         frac_arr = (pos_arr - idx0).astype(np.float32)
 
+        # O(N) 2D bilinear fast path for uniform mipmap banks with standard periodic lookup
+        if self._level_tables is not None and getattr(
+            sample_table_fn, "_is_standard_periodic_linear", False
+        ):
+            t0 = select_mipmap_fn(self.frames[0], max_freq_hz)
+            li = self._table_level_idx.get(id(t0))
+            if li is not None:
+                level_tbl = self._level_tables[li]
+                n = level_tbl.shape[1] - 1
+                p_pos = np.remainder(phase, 1.0)
+                p_pos *= n
+                p_floor = np.floor(p_pos)
+                p_pos -= p_floor
+                p_frac = p_pos.astype(np.float32)
+                p_idx0 = p_floor.astype(np.int32)
+                p_idx0[p_idx0 >= n] = 0
+                p_idx1 = p_idx0 + 1
+
+                s00 = level_tbl[idx0, p_idx0]
+                s01 = level_tbl[idx0, p_idx1]
+                s01 -= s00
+                s01 *= p_frac
+                s01 += s00
+
+                s10 = level_tbl[idx1, p_idx0]
+                s11 = level_tbl[idx1, p_idx1]
+                s11 -= s10
+                s11 *= p_frac
+                s11 += s10
+
+                s11 -= s01
+                s11 *= frac_arr
+                s11 += s01
+                return s11
+
+        # Masked-slice fallback for heterogeneous mipmap tables or custom sample_table_fn
+        out = np.zeros(phase.shape[0], dtype=np.float32)
         used = sorted(set(idx0.tolist()) | set(idx1.tolist()))
-        frame_sigs: dict[int, np.ndarray] = {}
         for fi in used:
+            m0 = idx0 == fi
+            m1 = idx1 == fi
+            m_any = m0 | m1
+            if not np.any(m_any):
+                continue
             tf = select_mipmap_fn(self.frames[fi], max_freq_hz)
             pf = self._padded[fi].get(id(tf))
             if pf is None:
                 pf = _pad_cyclic(tf)
-            frame_sigs[fi] = sample_table_fn(pf, phase, padded=True)
-
-        out = np.empty(phase.shape[0], dtype=np.float32)
-        for fi in used:
-            m0 = idx0 == fi
+            sig = sample_table_fn(pf, phase[m_any], padded=True)
             if np.any(m0):
-                out[m0] = frame_sigs[fi][m0] * (1.0 - frac_arr[m0])
-        for fi in used:
-            m1 = idx1 == fi
+                out[m0] += sig[m0[m_any]] * (np.float32(1.0) - frac_arr[m0])
             if np.any(m1):
-                out[m1] += frame_sigs[fi][m1] * frac_arr[m1]
+                out[m1] += sig[m1[m_any]] * frac_arr[m1]
         return out
 
 

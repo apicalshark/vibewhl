@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path, PurePosixPath
 from typing import Any
+from xml.parsers import expat
 
 from vibewhl.core.interchange import InterchangeReport
 from vibewhl.core.meter import VALID_DENOMINATORS, MeterChange, MeterMap
@@ -45,11 +46,6 @@ _MAX_MXL_TOTAL_BYTES = 64 * 1024 * 1024  # 64 MiB cumulative uncompressed
 _MAX_XML_BYTES = 16 * 1024 * 1024  # 16 MiB per XML document
 
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
-_XML_ENTITY_DECL_RE = re.compile(rb"<!\s*ENTITY\b", re.IGNORECASE)
-_XML_ENTITY_TEXT_RE = re.compile(r"<!\s*ENTITY\b", re.IGNORECASE)
-_XML_DOCTYPE_SUBSET_RE = re.compile(rb"<!\s*DOCTYPE\b[^>]*\[", re.IGNORECASE)
-_XML_DOCTYPE_SUBSET_TEXT_RE = re.compile(r"<!\s*DOCTYPE\b[^>]*\[", re.IGNORECASE)
-_XML_SAFE_DOCTYPE_RE = re.compile(rb"<!\s*DOCTYPE\b[^>\[]*>", re.IGNORECASE)
 
 _STEP_TO_SEMITONE: dict[str, int] = {
     "C": 0,
@@ -823,29 +819,54 @@ def _read_zip_member_bounded(
 
 
 def _parse_xml_bytes_safe(data: bytes, *, context: str) -> ET.Element:
-    """Reject oversized XML and entity/internal-DTD declarations before calling ElementTree."""
+    """Reject oversized XML and parser-level internal DTD/ENTITY/NOTATION declarations."""
     if len(data) > _MAX_XML_BYTES:
         raise ValueError(
             f"XML document {context!r} exceeds maximum allowed size "
             f"({len(data)} > {_MAX_XML_BYTES} bytes)."
         )
-    if _XML_ENTITY_DECL_RE.search(data) or _XML_DOCTYPE_SUBSET_RE.search(data):
-        raise ValueError(
-            f"Disallowed XML <!ENTITY or internal <!DOCTYPE subset rejected in {context!r}."
-        )
-    for encoding in ("utf-8", "utf-16"):
-        try:
-            text = data.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-        if _XML_ENTITY_TEXT_RE.search(text) or _XML_DOCTYPE_SUBSET_TEXT_RE.search(text):
+
+    expat_parser = expat.ParserCreate(namespace_separator="}")
+
+    def _check_doctype(
+        _doctype_name: str,
+        _system_id: str | None,
+        _public_id: str | None,
+        has_internal_subset: int,
+    ) -> None:
+        if has_internal_subset:
             raise ValueError(
-                f"Disallowed XML <!ENTITY or internal <!DOCTYPE subset rejected in {context!r}."
+                f"Disallowed XML internal <!DOCTYPE subset rejected in {context!r}."
             )
-    # Strip benign external MusicXML <!DOCTYPE score-partwise ...> declarations.
-    sanitized = _XML_SAFE_DOCTYPE_RE.sub(b"", data)
+
+    def _reject_entity(*_args: object) -> None:
+        raise ValueError(
+            f"Disallowed XML <!ENTITY declaration rejected in {context!r}."
+        )
+
+    def _reject_external_entity(*_args: object) -> int:
+        raise ValueError(
+            f"Disallowed external XML ENTITY reference rejected in {context!r}."
+        )
+
+    def _reject_notation(*_args: object) -> None:
+        raise ValueError(
+            f"Disallowed XML <!NOTATION declaration rejected in {context!r}."
+        )
+
+    expat_parser.StartDoctypeDeclHandler = _check_doctype
+    expat_parser.EntityDeclHandler = _reject_entity
+    expat_parser.UnparsedEntityDeclHandler = _reject_entity
+    expat_parser.ExternalEntityRefHandler = _reject_external_entity
+    expat_parser.NotationDeclHandler = _reject_notation
+
     try:
-        return ET.fromstring(sanitized)
+        expat_parser.Parse(data, True)
+    except expat.ExpatError as exc:
+        raise ValueError(f"Malformed XML in {context!r}: {exc}") from exc
+
+    try:
+        return ET.fromstring(data)
     except ET.ParseError as exc:
         raise ValueError(f"Malformed XML in {context!r}: {exc}") from exc
 

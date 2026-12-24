@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import _get_jit_kernel
 from vibewhl.core.dsp import rbj_section_coeffs as _rbj_section_coeffs
 from vibewhl.core.dsp import timevarying_biquad_run as _timevarying_biquad_run
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
@@ -34,6 +35,98 @@ if TYPE_CHECKING:
     from vibewhl.core.presets import Preset
 
 SpectralSource = Any  # str | Path | AudioBuffer | SMSModel | None
+
+_STEREO_PHASE_OFFSET: float = 0.08
+_STEREO_COS_OFF: float = math.cos(_STEREO_PHASE_OFFSET)
+_STEREO_SIN_OFF: float = math.sin(_STEREO_PHASE_OFFSET)
+
+
+def _additive_bank_const_kernel(
+    voice_l: np.ndarray,
+    voice_r: np.ndarray,
+    act_amps: np.ndarray,
+    act_ratios: np.ndarray,
+    act_signs: np.ndarray,
+    dphi_base: float,
+    voice_n: int,
+) -> None:
+    """Synthesize constant-pitch additive partials via float64 complex-phasor recurrence."""
+    cos_p = _STEREO_COS_OFF
+    sin_p_abs = _STEREO_SIN_OFF
+    n_partials = act_amps.shape[0]
+    for p in range(n_partials):
+        a = act_amps[p]
+        dphi = dphi_base * act_ratios[p]
+        step_c = math.cos(dphi)
+        step_s = math.sin(dphi)
+        cr = step_c
+        sr = step_s
+        sin_p = sin_p_abs * act_signs[p]
+        w_s = a * cos_p
+        w_c = a * sin_p
+        for i in range(voice_n):
+            s_term = w_s * sr
+            c_term = w_c * cr
+            voice_l[i] += s_term + c_term
+            voice_r[i] += s_term - c_term
+            next_c = cr * step_c - sr * step_s
+            next_s = sr * step_c + cr * step_s
+            cr = next_c
+            sr = next_s
+            if (i & 4095) == 4095:
+                inv_r = 1.0 / math.sqrt(cr * cr + sr * sr)
+                cr *= inv_r
+                sr *= inv_r
+
+
+def _additive_bank_mod_kernel(
+    voice_l: np.ndarray,
+    voice_r: np.ndarray,
+    phase_base: np.ndarray,
+    act_amps: np.ndarray,
+    act_ratios: np.ndarray,
+    act_signs: np.ndarray,
+) -> None:
+    """Synthesize pitch-modulated additive partials with single sin/cos evaluation per partial."""
+    cos_p = _STEREO_COS_OFF
+    sin_p_abs = _STEREO_SIN_OFF
+    n_partials = act_amps.shape[0]
+    voice_n = phase_base.shape[0]
+    for p in range(n_partials):
+        a = act_amps[p]
+        r = act_ratios[p]
+        sin_p = sin_p_abs * act_signs[p]
+        w_s = a * cos_p
+        w_c = a * sin_p
+        for i in range(voice_n):
+            ph = phase_base[i] * r
+            s_term = w_s * math.sin(ph)
+            c_term = w_c * math.cos(ph)
+            voice_l[i] += s_term + c_term
+            voice_r[i] += s_term - c_term
+
+
+def _additive_bank_numpy_fallback(
+    voice_l: np.ndarray,
+    voice_r: np.ndarray,
+    phase_base: np.ndarray,
+    act_amps: np.ndarray,
+    act_ratios: np.ndarray,
+    act_signs: np.ndarray,
+) -> None:
+    """Pure-NumPy fallback when numba is unavailable."""
+    cos_p = _STEREO_COS_OFF
+    sin_p_abs = _STEREO_SIN_OFF
+    for p in range(act_amps.shape[0]):
+        a = float(act_amps[p])
+        r = float(act_ratios[p])
+        sin_p = sin_p_abs * float(act_signs[p])
+        ph = phase_base * r
+        s_term = (a * cos_p) * np.sin(ph)
+        c_term = (a * sin_p) * np.cos(ph)
+        voice_l += s_term + c_term
+        voice_r += s_term - c_term
+
 
 SPECTRAL_PRESETS: dict[str, dict[str, Any]] = {
     "glass_pad": {
@@ -654,28 +747,15 @@ class SpectralSynth(ExpressiveInstrumentMixin):
 
             amps, noise_lvl = self._sample_frame_amps(scan_v, tilt, odd_even, formant)
 
-            # Instantaneous fundamental frequency curve (with pitch bend & MPE slide)
-            pb_semi = np.zeros(voice_n, dtype=np.float64)
-            if ch in pb_by_ch:
-                pb_semi += pb_by_ch[ch][start_idx : start_idx + voice_n]
-            if expr_pb is not None:
-                pb_semi += expr_pb[:voice_n]
-            if cc1_curve is not None:
-                vib_depth = (
-                    cc1_curve[start_idx : start_idx + voice_n].astype(np.float64) * 0.35
-                )
-                t_vec = np.arange(voice_n, dtype=np.float64) / float(SAMPLE_RATE)
-                pb_semi += vib_depth * np.sin(2.0 * np.pi * 5.2 * t_vec)
-
-            f_curve = f0 * np.power(2.0, pb_semi / 12.0)
-            phase_base = np.cumsum(2.0 * np.pi * f_curve / float(SAMPLE_RATE))
-
             # Additive bank with subtle L/R stereo phase spread
             ratios = k_idx * np.sqrt(1.0 + (inharm * 0.08) * (k_idx**2))
             nyquist = SAMPLE_RATE * 0.45
             voice_l = np.zeros(voice_n, dtype=np.float64)
             voice_r = np.zeros(voice_n, dtype=np.float64)
             if harm_g > 1e-6:
+                act_amps_list: list[float] = []
+                act_ratios_list: list[float] = []
+                act_signs_list: list[float] = []
                 for p_i in range(self.num_partials):
                     a = float(amps[p_i])
                     if a < 1e-4:
@@ -683,14 +763,87 @@ class SpectralSynth(ExpressiveInstrumentMixin):
                     r = float(ratios[p_i])
                     if f0 * r >= nyquist:
                         break
-                    ph = phase_base * r
-                    pan_off = 0.08 * ((-1) ** p_i)
-                    s_l = np.sin(ph + pan_off)
-                    s_r = np.sin(ph - pan_off)
-                    voice_l += a * s_l
-                    voice_r += a * s_r
-                voice_l *= harm_g
-                voice_r *= harm_g
+                    act_amps_list.append(a)
+                    act_ratios_list.append(r)
+                    act_signs_list.append(1.0 if (p_i & 1) == 0 else -1.0)
+
+                if act_amps_list:
+                    act_amps = np.asarray(act_amps_list, dtype=np.float64)
+                    act_ratios = np.asarray(act_ratios_list, dtype=np.float64)
+                    act_signs = np.asarray(act_signs_list, dtype=np.float64)
+                    has_pitch_mod = (
+                        (ch in pb_by_ch)
+                        or (expr_pb is not None)
+                        or (cc1_curve is not None)
+                    )
+                    if not has_pitch_mod:
+                        dphi_base = 2.0 * np.pi * f0 / float(SAMPLE_RATE)
+                        const_kernel = _get_jit_kernel(_additive_bank_const_kernel)
+                        if hasattr(const_kernel, "signatures"):
+                            const_kernel(
+                                voice_l,
+                                voice_r,
+                                act_amps,
+                                act_ratios,
+                                act_signs,
+                                dphi_base,
+                                voice_n,
+                            )
+                        else:
+                            phase_base = (
+                                np.arange(1, voice_n + 1, dtype=np.float64) * dphi_base
+                            )
+                            _additive_bank_numpy_fallback(
+                                voice_l,
+                                voice_r,
+                                phase_base,
+                                act_amps,
+                                act_ratios,
+                                act_signs,
+                            )
+                    else:
+                        pb_semi = np.zeros(voice_n, dtype=np.float64)
+                        if ch in pb_by_ch:
+                            pb_semi += pb_by_ch[ch][start_idx : start_idx + voice_n]
+                        if expr_pb is not None:
+                            pb_semi += expr_pb[:voice_n]
+                        if cc1_curve is not None:
+                            vib_depth = (
+                                cc1_curve[start_idx : start_idx + voice_n].astype(
+                                    np.float64
+                                )
+                                * 0.35
+                            )
+                            t_vec = np.arange(voice_n, dtype=np.float64) / float(
+                                SAMPLE_RATE
+                            )
+                            pb_semi += vib_depth * np.sin(2.0 * np.pi * 5.2 * t_vec)
+
+                        f_curve = f0 * np.power(2.0, pb_semi / 12.0)
+                        phase_base = np.cumsum(
+                            2.0 * np.pi * f_curve / float(SAMPLE_RATE)
+                        )
+                        mod_kernel = _get_jit_kernel(_additive_bank_mod_kernel)
+                        if hasattr(mod_kernel, "signatures"):
+                            mod_kernel(
+                                voice_l,
+                                voice_r,
+                                phase_base,
+                                act_amps,
+                                act_ratios,
+                                act_signs,
+                            )
+                        else:
+                            _additive_bank_numpy_fallback(
+                                voice_l,
+                                voice_r,
+                                phase_base,
+                                act_amps,
+                                act_ratios,
+                                act_signs,
+                            )
+                    voice_l *= harm_g
+                    voice_r *= harm_g
 
             # Residual noise component
             if noise_g > 1e-6 and noise_lvl > 1e-5:

@@ -51,6 +51,15 @@ def flush_subnormals(
     return np.where(np.abs(arr) < threshold, 0.0, arr)
 
 
+_DENORMAL_CHUNK_SIZE: int = 32768
+
+
+def _axis_slice(ndim: int, axis: int, start: int, stop: int) -> tuple[slice, ...]:
+    sl = [slice(None)] * ndim
+    sl[axis] = slice(start, stop)
+    return tuple(sl)
+
+
 @overload
 def safe_sosfilt(
     sos: np.ndarray,
@@ -87,17 +96,71 @@ def safe_sosfilt(
     """Anti-denormal wrapper around ``scipy.signal.sosfilt``."""
     from scipy import signal
 
-    x64 = np.asarray(x, dtype=np.float64) + offset
-    if zi is None:
-        y = signal.sosfilt(sos, x64, axis=axis)
-        if flush_threshold > 0.0 and y.size > 0:
-            y = np.where(np.abs(y) < flush_threshold, 0.0, y)
-        return y
+    x_arr = np.asarray(x)
+    if offset == 0.0 and flush_threshold <= 0.0:
+        x64 = np.asarray(x_arr, dtype=np.float64)
+        if zi is None:
+            return signal.sosfilt(sos, x64, axis=axis)
+        return signal.sosfilt(sos, x64, axis=axis, zi=zi)
 
-    y, zf = signal.sosfilt(sos, x64, axis=axis, zi=zi)
-    if flush_threshold > 0.0 and y.size > 0:
-        y = np.where(np.abs(y) < flush_threshold, 0.0, y)
-    return y, zf
+    if x_arr.size == 0:
+        x64 = np.asarray(x_arr, dtype=np.float64)
+        if zi is None:
+            return signal.sosfilt(sos, x64, axis=axis)
+        return signal.sosfilt(sos, x64, axis=axis, zi=zi)
+
+    axis_norm = axis % x_arr.ndim
+    n = x_arr.shape[axis_norm]
+    if n <= _DENORMAL_CHUNK_SIZE:
+        x64 = np.array(x_arr, dtype=np.float64, copy=True)
+        if offset != 0.0:
+            x64 += offset
+        if zi is None:
+            y = signal.sosfilt(sos, x64, axis=axis_norm)
+            if flush_threshold > 0.0:
+                np.copyto(y, 0.0, where=np.abs(y) < flush_threshold)
+            return y
+        y, zf = signal.sosfilt(sos, x64, axis=axis_norm, zi=zi)
+        if flush_threshold > 0.0:
+            np.copyto(y, 0.0, where=np.abs(y) < flush_threshold)
+        return y, zf
+
+    sos_arr = np.asarray(sos)
+    out_dtype = np.result_type(np.float64, x_arr.dtype, sos_arr.dtype)
+    out = np.empty(x_arr.shape, dtype=out_dtype)
+
+    if zi is None:
+        zi_shape = list(x_arr.shape)
+        zi_shape[axis_norm] = 2
+        state: np.ndarray = np.zeros([sos_arr.shape[0], *zi_shape], dtype=out_dtype)
+    else:
+        state = np.array(zi, dtype=out_dtype, copy=True)
+
+    chunk_shape = list(x_arr.shape)
+    chunk_shape[axis_norm] = _DENORMAL_CHUNK_SIZE
+    chunk_buf = np.empty(chunk_shape, dtype=out_dtype)
+    abs_buf = np.empty(chunk_shape, dtype=np.float64) if flush_threshold > 0.0 else None
+
+    ndim = x_arr.ndim
+    for start in range(0, n, _DENORMAL_CHUNK_SIZE):
+        stop = min(start + _DENORMAL_CHUNK_SIZE, n)
+        c_len = stop - start
+        src_sl = _axis_slice(ndim, axis_norm, start, stop)
+        dst_sl = _axis_slice(ndim, axis_norm, 0, c_len)
+        cb = chunk_buf[dst_sl]
+        np.copyto(cb, x_arr[src_sl])
+        if offset != 0.0:
+            cb += offset
+        y_chunk, state = signal.sosfilt(sos_arr, cb, axis=axis_norm, zi=state)
+        if abs_buf is not None:
+            ab = abs_buf[dst_sl]
+            np.abs(y_chunk, out=ab)
+            np.copyto(y_chunk, 0.0, where=ab < flush_threshold)
+        out[src_sl] = y_chunk
+
+    if zi is None:
+        return out
+    return out, state
 
 
 @overload
@@ -139,17 +202,79 @@ def safe_lfilter(
     """Anti-denormal wrapper around ``scipy.signal.lfilter``."""
     from scipy import signal
 
-    x64 = np.asarray(x, dtype=np.float64) + offset
-    if zi is None:
-        y = signal.lfilter(b, a, x64, axis=axis)
-        if flush_threshold > 0.0 and y.size > 0:
-            y = np.where(np.abs(y) < flush_threshold, 0.0, y)
-        return y
+    x_arr = np.asarray(x)
+    if offset == 0.0 and flush_threshold <= 0.0:
+        x64 = np.asarray(x_arr, dtype=np.float64)
+        if zi is None:
+            return signal.lfilter(b, a, x64, axis=axis)
+        return signal.lfilter(b, a, x64, axis=axis, zi=zi)
 
-    y, zf = signal.lfilter(b, a, x64, axis=axis, zi=zi)
-    if flush_threshold > 0.0 and y.size > 0:
-        y = np.where(np.abs(y) < flush_threshold, 0.0, y)
-    return y, zf
+    if x_arr.size == 0:
+        x64 = np.asarray(x_arr, dtype=np.float64)
+        if zi is None:
+            return signal.lfilter(b, a, x64, axis=axis)
+        return signal.lfilter(b, a, x64, axis=axis, zi=zi)
+
+    axis_norm = axis % x_arr.ndim
+    n = x_arr.shape[axis_norm]
+    if n <= _DENORMAL_CHUNK_SIZE:
+        x64 = np.array(x_arr, dtype=np.float64, copy=True)
+        if offset != 0.0:
+            x64 += offset
+        if zi is None:
+            y = signal.lfilter(b, a, x64, axis=axis_norm)
+            if flush_threshold > 0.0:
+                np.copyto(y, 0.0, where=np.abs(y) < flush_threshold)
+            return y
+        y, zf = signal.lfilter(b, a, x64, axis=axis_norm, zi=zi)
+        if flush_threshold > 0.0:
+            np.copyto(y, 0.0, where=np.abs(y) < flush_threshold)
+        return y, zf
+
+    b_arr = np.asarray(b)
+    a_arr = np.asarray(a)
+    order = max(len(a_arr), len(b_arr)) - 1
+    out_dtype = np.result_type(np.float64, x_arr.dtype, b_arr.dtype, a_arr.dtype)
+    out = np.empty(x_arr.shape, dtype=out_dtype)
+
+    if zi is None:
+        if order > 0:
+            zi_shape = list(x_arr.shape)
+            zi_shape[axis_norm] = order
+            state: np.ndarray | None = np.zeros(zi_shape, dtype=out_dtype)
+        else:
+            state = None
+    else:
+        state = np.array(zi, dtype=out_dtype, copy=True)
+
+    chunk_shape = list(x_arr.shape)
+    chunk_shape[axis_norm] = _DENORMAL_CHUNK_SIZE
+    chunk_buf = np.empty(chunk_shape, dtype=out_dtype)
+    abs_buf = np.empty(chunk_shape, dtype=np.float64) if flush_threshold > 0.0 else None
+
+    ndim = x_arr.ndim
+    for start in range(0, n, _DENORMAL_CHUNK_SIZE):
+        stop = min(start + _DENORMAL_CHUNK_SIZE, n)
+        c_len = stop - start
+        src_sl = _axis_slice(ndim, axis_norm, start, stop)
+        dst_sl = _axis_slice(ndim, axis_norm, 0, c_len)
+        cb = chunk_buf[dst_sl]
+        np.copyto(cb, x_arr[src_sl])
+        if offset != 0.0:
+            cb += offset
+        if state is not None:
+            y_chunk, state = signal.lfilter(b_arr, a_arr, cb, axis=axis_norm, zi=state)
+        else:
+            y_chunk = signal.lfilter(b_arr, a_arr, cb, axis=axis_norm)
+        if abs_buf is not None:
+            ab = abs_buf[dst_sl]
+            np.abs(y_chunk, out=ab)
+            np.copyto(y_chunk, 0.0, where=ab < flush_threshold)
+        out[src_sl] = y_chunk
+
+    if zi is None:
+        return out
+    return out, state
 
 
 def safe_sosfiltfilt(

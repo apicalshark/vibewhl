@@ -6,6 +6,7 @@ form a strictly one-way dependency (``buffer -> export -> _m4a`` and ``buffer ->
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -29,10 +30,25 @@ __all__ = [
     "_measure_true_peak_linear",
     "_parse_bitrate_kbps",
     "_resolve_aac_cutoff_hz",
+    "_safe_ffmpeg_file_arg",
+    "_safe_player_file_arg",
     "compute_m4a_peak_trim_db",
     "validate_m4a_export",
     "validate_m4a_export_options",
 ]
+
+
+def _safe_player_file_arg(path: str | Path) -> str:
+    """Validate and resolve a local file path to an absolute string safe for CLI players."""
+    raw = os.fspath(path)
+    if not isinstance(raw, str) or "\x00" in raw or not raw.strip():
+        raise ValueError(f"Invalid local file path: {path!r}")
+    return str(Path(raw).expanduser().resolve())
+
+
+def _safe_ffmpeg_file_arg(path: str | Path) -> str:
+    """Format a local file path with an explicit ``file:`` protocol for ffmpeg/ffplay."""
+    return f"file:{_safe_player_file_arg(path)}"
 
 
 def _measure_true_peak_linear(
@@ -168,7 +184,8 @@ def _encode_m4a_frames(
             ff_key = meta_key_map.get(key)
             if ff_key is not None:
                 cmd.extend(["-metadata", f"{ff_key}={value}"])
-    cmd.extend(["-movflags", "+faststart", "-f", "ipod", str(out)])
+    safe_out = _safe_ffmpeg_file_arg(out)
+    cmd.extend(["-movflags", "+faststart", "-f", "ipod", safe_out])
     proc = subprocess.run(cmd, input=pcm, capture_output=True, check=False)
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()

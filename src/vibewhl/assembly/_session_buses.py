@@ -543,6 +543,13 @@ class _SessionBusesMixin(_SessionMixinHost):
         return out
 
     def _is_effectively_muted(self, owner_kind: str, owner: str) -> bool:
+        overrides = getattr(self, "_mute_overrides", None)
+        if overrides is not None:
+            key = (owner_kind, owner)
+            if key in overrides:
+                if overrides[key]:
+                    return True
+                return any(vca.mute for vca in self._vca_groups_for(owner_kind, owner))
         obj = self.tracks[owner] if owner_kind == "track" else self.buses[owner]
         if obj.mute:
             return True

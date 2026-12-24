@@ -16,6 +16,8 @@ from vibewhl.core.dsp import safe_sosfilt
 from vibewhl.fx.validation import validate_range
 
 _SPEED_OF_SOUND_MPS = 343.0
+_SPATIAL_BLOCK_SIZE = 4096
+_LN10_OVER_20 = np.float32(math.log(10.0) / 20.0)
 
 
 def _validate_binaural_params(
@@ -62,10 +64,37 @@ def _woodworth_itd_samples(
 def _fractional_delay_1d(
     x: np.ndarray, delay_samples: float | np.ndarray
 ) -> np.ndarray:
-    """Apply fractional-sample delay (linear + cubic Lagrange-4 when static) to 1-D float64 audio."""
+    """Apply fractional-sample linear delay to 1-D audio with zero-allocation scalar slicing."""
     n = x.size
     if n == 0:
         return x.copy()
+    if np.ndim(delay_samples) == 0:
+        d = float(delay_samples)
+        if d == 0.0:
+            return x.copy()
+        d_int = math.floor(d)
+        d_frac = d - d_int
+        out = np.zeros(n, dtype=x.dtype)
+        # pos = idx - d = (idx - d_int - 1) + (1 - d_frac)
+        # => (1 - d_frac) * x[idx - d_int] + d_frac * x[idx - d_int - 1]
+        if d_frac == 0.0:
+            dst_s = max(0, d_int)
+            dst_e = min(n, n + d_int)
+            if dst_s < dst_e:
+                out[dst_s:dst_e] = x[dst_s - d_int : dst_e - d_int]
+            return out
+        w1 = 1.0 - d_frac
+        dst_s1 = max(0, d_int)
+        dst_e1 = min(n, n + d_int)
+        if dst_s1 < dst_e1:
+            out[dst_s1:dst_e1] = w1 * x[dst_s1 - d_int : dst_e1 - d_int]
+        k0 = d_int + 1
+        dst_s0 = max(0, k0)
+        dst_e0 = min(n, n + k0)
+        if dst_s0 < dst_e0:
+            out[dst_s0:dst_e0] += d_frac * x[dst_s0 - k0 : dst_e0 - k0]
+        return out
+
     idx = np.arange(n, dtype=np.float64)
     pos = idx - delay_samples
     i0 = np.floor(pos).astype(np.int64)
@@ -140,20 +169,19 @@ def _apply_binaural_static(
     cos_az = math.cos(az_rad) * math.cos(el_rad)  # +1 (front) .. -1 (back)
     sin_el = math.sin(el_rad)  # -1 (below) .. +1 (above)
 
-    # 1. Inverse-distance attenuation + air absorption LPF
+    # 1. Inverse-distance attenuation + merged air absorption & pinna cue SOS pass
     dist = max(0.1, float(distance_m))
     dist_gain = 1.0 / max(1.0, dist)
     src = mono * dist_gain
+    sos_list: list[np.ndarray] = []
     if dist > 1.5:
         air_fc = float(
             np.clip(20000.0 * math.exp(-0.045 * (dist - 1.0)), 1800.0, 20000.0)
         )
-        sos_air = _biquad_shelf_or_peak_sos("lowpass", air_fc, 0.0, q=0.70710678)
-        src = safe_sosfilt(sos_air, src, axis=0)
+        sos_list.append(_biquad_shelf_or_peak_sos("lowpass", air_fc, 0.0, q=0.70710678))
 
     # 2. Parametric pinna cues (front/back + elevation notches/peaks)
     # Front/back cue: subtle presence reduction behind the head (~4-6 kHz)
-    sos_list: list[np.ndarray] = []
     if cos_az < 0.0:
         back_amount = -cos_az
         sos_list.append(
@@ -209,9 +237,9 @@ def _apply_mono_below_split(
     lr4_lp = np.vstack((sos_lp, sos_lp))
     lr4_hp = np.vstack((sos_hp, sos_hp))
     dry_mono = 0.5 * (dry[0] + dry[1])
-    low = safe_sosfilt(lr4_lp, np.vstack([dry_mono, dry_mono]), axis=1)
+    low = safe_sosfilt(lr4_lp, dry_mono, axis=0)
     high = safe_sosfilt(lr4_hp, wet, axis=1)
-    return low + high
+    return high + low[None, :]
 
 
 def binaural_pan(
@@ -252,6 +280,211 @@ def binaural_pan(
     return AudioBuffer(out.astype(np.float32))
 
 
+def _binaural_pan_chunked(
+    buf: AudioBuffer,
+    *,
+    azimuth_curve: np.ndarray | None = None,
+    elevation_curve: np.ndarray | None = None,
+    distance_curve: np.ndarray | None = None,
+    orbit_params: tuple[float, float, float, float, float, float, float] | None = None,
+    head_radius_m: float = 0.0875,
+    mono_below_hz: float = 120.0,
+    mix: float = 1.0,
+) -> AudioBuffer:
+    """Cache-sized float32 block processor with continuous float64 filter state and delay tail."""
+    n = buf.num_samples
+    if n == 0:
+        return AudioBuffer.silence(0)
+    m = float(np.clip(mix, 0.0, 1.0))
+    if m <= 0.0:
+        return AudioBuffer(buf.data.copy())
+    m32 = np.float32(m)
+    dry_m32 = np.float32(1.0 - m)
+
+    dry_f32 = buf.data
+    out = np.empty((2, n), dtype=np.float32)
+
+    sos_dark = _biquad_shelf_or_peak_sos("highshelf", 1800.0, -10.0, q=0.707)
+    sos_sh = _biquad_shelf_or_peak_sos("highshelf", 1200.0, -8.5, q=0.707)
+    zi_dark = np.zeros((sos_dark.shape[0], 2), dtype=np.float64)
+    zi_sh = np.zeros((sos_sh.shape[0], 2, 2), dtype=np.float64)
+
+    use_mono_below = mono_below_hz > 0.0 and n >= 16
+    if use_mono_below:
+        from scipy import signal
+
+        fc = float(np.clip(mono_below_hz, 20.0, 500.0))
+        sos_lp = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+        sos_hp = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
+        lr4_lp = np.vstack((sos_lp, sos_lp))
+        lr4_hp = np.vstack((sos_hp, sos_hp))
+        zi_lp = np.zeros((lr4_lp.shape[0], 2), dtype=np.float64)
+        zi_hp = np.zeros((lr4_hp.shape[0], 2, 2), dtype=np.float64)
+    else:
+        lr4_lp = None
+        lr4_hp = None
+        zi_lp = None
+        zi_hp = None
+
+    hr_scale = np.float32(
+        (float(head_radius_m) / _SPEED_OF_SOUND_MPS) * float(SAMPLE_RATE)
+    )
+    max_itd = (
+        math.ceil(
+            (float(head_radius_m) / _SPEED_OF_SOUND_MPS)
+            * (math.pi * 0.5 + 1.0)
+            * float(SAMPLE_RATE)
+        )
+        + 2
+    )
+    src_hist = np.zeros(max_itd, dtype=np.float32)
+    blk_idx_full = np.arange(_SPATIAL_BLOCK_SIZE, dtype=np.float32)
+    deg2rad32 = np.float32(math.pi / 180.0)
+    f32_zero = np.float32(0.0)
+    f32_one = np.float32(1.0)
+    inv_sr = 1.0 / float(SAMPLE_RATE)
+
+    for start in range(0, n, _SPATIAL_BLOCK_SIZE):
+        stop = min(start + _SPATIAL_BLOCK_SIZE, n)
+        blen = stop - start
+        dry_blk = dry_f32[:, start:stop]
+        mono_blk = np.float32(0.5) * (dry_blk[0] + dry_blk[1])
+
+        if orbit_params is not None:
+            omega, phase_rad, rx, ry, el_base, el_depth, _unused = orbit_params
+            t_blk = (start + np.arange(blen, dtype=np.float64)) * inv_sr
+            theta = (omega * t_blk + phase_rad).astype(np.float32)
+            sin_th = np.sin(theta)
+            cos_th = np.cos(theta)
+            x_orb = np.float32(rx) * sin_th
+            y_orb = np.float32(ry) * cos_th
+            az_rad = np.arctan2(x_orb, y_orb)
+            el_deg = np.clip(
+                np.float32(el_base) + np.float32(el_depth) * sin_th,
+                np.float32(-90.0),
+                np.float32(90.0),
+            )
+            el_rad = el_deg * deg2rad32
+            dist = np.clip(
+                np.sqrt(x_orb * x_orb + y_orb * y_orb),
+                np.float32(0.1),
+                np.float32(100.0),
+            )
+        else:
+            assert (
+                azimuth_curve is not None
+                and elevation_curve is not None
+                and distance_curve is not None
+            )
+            az_rad = (
+                np.clip(
+                    np.asarray(azimuth_curve[start:stop], dtype=np.float32),
+                    np.float32(-180.0),
+                    np.float32(180.0),
+                )
+                * deg2rad32
+            )
+            el_rad = (
+                np.clip(
+                    np.asarray(elevation_curve[start:stop], dtype=np.float32),
+                    np.float32(-90.0),
+                    np.float32(90.0),
+                )
+                * deg2rad32
+            )
+            dist = np.clip(
+                np.asarray(distance_curve[start:stop], dtype=np.float32),
+                np.float32(0.1),
+                np.float32(100.0),
+            )
+
+        cos_el = np.cos(el_rad)
+        sin_lat = np.sin(az_rad) * cos_el
+        cos_az = np.cos(az_rad) * cos_el
+
+        dist_gain = f32_one / np.maximum(f32_one, dist)
+        dark_mono_64, zi_dark = safe_sosfilt(sos_dark, mono_blk, axis=0, zi=zi_dark)
+        dark_mono = dark_mono_64.astype(np.float32, copy=False)
+
+        air_dark = np.clip(
+            f32_one - np.exp(np.float32(-0.08) * np.maximum(f32_zero, dist - f32_one)),
+            f32_zero,
+            np.float32(0.85),
+        )
+        rear_dark = np.clip(cos_az * np.float32(-0.45), f32_zero, np.float32(0.45))
+        dark_blend = np.clip(air_dark + rear_dark, f32_zero, np.float32(0.9))
+        src_blk = (
+            (f32_one - dark_blend) * mono_blk + dark_blend * dark_mono
+        ) * dist_gain
+
+        # Continuous Woodworth ITD with history tail across block boundaries
+        lat = np.arcsin(np.clip(sin_lat, np.float32(-1.0), f32_one))
+        itd = hr_scale * (lat + np.sin(lat))
+        delay_l = np.maximum(f32_zero, itd)
+        delay_r = np.maximum(f32_zero, -itd)
+
+        src_ext = np.empty(max_itd + blen, dtype=np.float32)
+        src_ext[:max_itd] = src_hist
+        src_ext[max_itd:] = src_blk
+        src_hist[:] = src_ext[-max_itd:]
+
+        base_pos = blk_idx_full[:blen] + np.float32(max_itd)
+        max_idx = max_itd + blen - 1
+
+        pos_l = base_pos - delay_l
+        i0_l = np.floor(pos_l).astype(np.int32)
+        frac_l = pos_l - i0_l
+        i0_l_c = np.clip(i0_l, 0, max_idx)
+        i1_l_c = np.clip(i0_l + 1, 0, max_idx)
+        sig_l = (f32_one - frac_l) * src_ext[i0_l_c] + frac_l * src_ext[i1_l_c]
+
+        pos_r = base_pos - delay_r
+        i0_r = np.floor(pos_r).astype(np.int32)
+        frac_r = pos_r - i0_r
+        i0_r_c = np.clip(i0_r, 0, max_idx)
+        i1_r_c = np.clip(i0_r + 1, 0, max_idx)
+        sig_r = (f32_one - frac_r) * src_ext[i0_r_c] + frac_r * src_ext[i1_r_c]
+
+        sig_lr = np.empty((2, blen), dtype=np.float32)
+        sig_lr[0] = sig_l
+        sig_lr[1] = sig_r
+
+        # Batched 2-channel head-shadow shelf filter
+        sig_sh_64, zi_sh = safe_sosfilt(sos_sh, sig_lr, axis=1, zi=zi_sh)
+        sig_sh = sig_sh_64.astype(np.float32, copy=False)
+
+        shadow_l = np.clip(sin_lat, f32_zero, f32_one)
+        shadow_r = np.clip(-sin_lat, f32_zero, f32_one)
+        gain_l = np.exp(
+            (np.float32(-6.0) * shadow_l + np.float32(1.5) * shadow_r) * _LN10_OVER_20
+        )
+        gain_r = np.exp(
+            (np.float32(-6.0) * shadow_r + np.float32(1.5) * shadow_l) * _LN10_OVER_20
+        )
+        sig_lr[0] = ((f32_one - shadow_l) * sig_lr[0] + shadow_l * sig_sh[0]) * gain_l
+        sig_lr[1] = ((f32_one - shadow_r) * sig_lr[1] + shadow_r * sig_sh[1]) * gain_r
+
+        if use_mono_below:
+            assert (
+                lr4_lp is not None
+                and lr4_hp is not None
+                and zi_lp is not None
+                and zi_hp is not None
+            )
+            low_64, zi_lp = safe_sosfilt(lr4_lp, mono_blk, axis=0, zi=zi_lp)
+            high_64, zi_hp = safe_sosfilt(lr4_hp, sig_lr, axis=1, zi=zi_hp)
+            wet_blk = (high_64 + low_64[None, :]).astype(np.float32, copy=False)
+        else:
+            wet_blk = sig_lr
+
+        if m >= 1.0:
+            out[:, start:stop] = wet_blk
+        else:
+            out[:, start:stop] = dry_m32 * dry_blk + m32 * wet_blk
+
+    return AudioBuffer(out)
+
+
 def _binaural_pan_modulated(
     buf: AudioBuffer,
     *,
@@ -263,59 +496,15 @@ def _binaural_pan_modulated(
     mix: float = 1.0,
 ) -> AudioBuffer:
     """Click-free per-sample modulated binaural panner for ``FXChain.modulate_param`` and ``binaural_orbit``."""
-    n = buf.num_samples
-    if n == 0:
-        return AudioBuffer.silence(0)
-    m = float(np.clip(mix, 0.0, 1.0))
-    if m <= 0.0:
-        return AudioBuffer(buf.data.copy())
-
-    dry = buf.data.astype(np.float64)
-    mono = 0.5 * (dry[0] + dry[1])
-    az_rad = np.deg2rad(np.clip(azimuth_curve[:n].astype(np.float64), -180.0, 180.0))
-    el_rad = np.deg2rad(np.clip(elevation_curve[:n].astype(np.float64), -90.0, 90.0))
-    dist = np.clip(distance_curve[:n].astype(np.float64), 0.1, 100.0)
-
-    sin_lat = np.sin(az_rad) * np.cos(el_rad)
-    cos_az = np.cos(az_rad) * np.cos(el_rad)
-
-    # Distance gain + smooth air/rear dark-layer blend (continuous, zero clicks)
-    dist_gain = 1.0 / np.maximum(1.0, dist)
-    sos_dark = _biquad_shelf_or_peak_sos("highshelf", 1800.0, -10.0, q=0.707)
-    dark_mono = safe_sosfilt(sos_dark, mono, axis=0)
-
-    # Rear + distance HF darkening factor
-    air_dark = np.clip(1.0 - np.exp(-0.08 * np.maximum(0.0, dist - 1.0)), 0.0, 0.85)
-    rear_dark = np.clip(-cos_az * 0.45, 0.0, 0.45)
-    dark_blend = np.clip(air_dark + rear_dark, 0.0, 0.9)
-    src = ((1.0 - dark_blend) * mono + dark_blend * dark_mono) * dist_gain
-
-    # Continuous Woodworth ITD via per-sample fractional delay
-    itd = np.asarray(
-        _woodworth_itd_samples(az_rad, el_rad, head_radius_m), dtype=np.float64
+    return _binaural_pan_chunked(
+        buf,
+        azimuth_curve=azimuth_curve,
+        elevation_curve=elevation_curve,
+        distance_curve=distance_curve,
+        head_radius_m=head_radius_m,
+        mono_below_hz=mono_below_hz,
+        mix=mix,
     )
-    delay_l = np.maximum(0.0, itd)
-    delay_r = np.maximum(0.0, -itd)
-    sig_l = _fractional_delay_1d(src, delay_l)
-    sig_r = _fractional_delay_1d(src, delay_r)
-
-    # Continuous head-shadow ILD + HF shelf blend on contralateral ear
-    sos_sh = _biquad_shelf_or_peak_sos("highshelf", 1200.0, -8.5, q=0.707)
-    sig_l_sh = safe_sosfilt(sos_sh, sig_l, axis=0)
-    sig_r_sh = safe_sosfilt(sos_sh, sig_r, axis=0)
-
-    shadow_l = np.clip(sin_lat, 0.0, 1.0)
-    shadow_r = np.clip(-sin_lat, 0.0, 1.0)
-    sig_l = ((1.0 - shadow_l) * sig_l + shadow_l * sig_l_sh) * np.power(
-        10.0, (-6.0 * shadow_l + 1.5 * shadow_r) / 20.0
-    )
-    sig_r = ((1.0 - shadow_r) * sig_r + shadow_r * sig_r_sh) * np.power(
-        10.0, (-6.0 * shadow_r + 1.5 * shadow_l) / 20.0
-    )
-
-    wet = _apply_mono_below_split(dry, np.vstack([sig_l, sig_r]), mono_below_hz)
-    out = (1.0 - m) * dry + m * wet
-    return AudioBuffer(out.astype(np.float32))
 
 
 def spatial_room(
@@ -466,18 +655,11 @@ def binaural_orbit(
     if m <= 0.0:
         return AudioBuffer(buf.data.copy())
 
-    t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
-    theta = sign * 2.0 * np.pi * freq * t + math.radians(float(phase_deg))
-    x = rx * np.sin(theta)
-    y = ry * np.cos(theta)
-    az_curve = np.rad2deg(np.arctan2(x, y))
-    el_curve = np.clip(el_base + el_depth * np.sin(theta), -90.0, 90.0)
-    dist_curve = np.sqrt(x * x + y * y)
-    return _binaural_pan_modulated(
+    omega = sign * 2.0 * math.pi * freq
+    phase_rad = math.radians(float(phase_deg))
+    return _binaural_pan_chunked(
         buf,
-        azimuth_curve=az_curve,
-        elevation_curve=el_curve,
-        distance_curve=dist_curve,
+        orbit_params=(omega, phase_rad, rx, ry, el_base, el_depth, 0.0),
         head_radius_m=hr,
         mono_below_hz=mb,
         mix=m,

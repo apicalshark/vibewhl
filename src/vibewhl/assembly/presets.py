@@ -129,7 +129,7 @@ def _is_known_bundled_source(source: str, *, kind: PresetKind) -> bool:
     from vibewhl.instruments.drum_kit import DRUM_PRESETS
     from vibewhl.instruments.sample_library import list_wavetables, resolve_sample
 
-    if kind in ("sampler", "beat_slicer", "drum_kit"):
+    if kind in ("sampler", "beat_slicer", "drum_kit", "granular", "multi_zone_sampler"):
         if _looks_like_filesystem_path(source):
             return False
         if source in DRUM_PRESETS:
@@ -201,6 +201,8 @@ def _validate_preset_source(
             "beat_slicer",
             "drum_kit",
             "wavetable",
+            "granular",
+            "multi_zone_sampler",
         ):
             return source, False
         return source, True
@@ -245,10 +247,12 @@ def _validate_preset_paths(
         "soundfont",
         "spectral_synth",
         "spectral",
+        "granular",
+        "multi_zone_sampler",
     ):
         return
 
-    if kind != "drum_kit" and preset.instrument:
+    if kind not in ("drum_kit", "multi_zone_sampler") and preset.instrument:
         _validate_preset_source(
             preset.instrument,
             kind=kind,
@@ -310,6 +314,25 @@ def _validate_preset_paths(
                             allow_external_paths=allow_external_paths,
                             allowed_root=allowed_root,
                         )
+
+    if kind == "multi_zone_sampler":
+        from vibewhl.core.buffer import AudioBuffer
+
+        zones_raw = preset.params.get("zones")
+        if isinstance(zones_raw, list):
+            for idx, item in enumerate(zones_raw):
+                if not isinstance(item, Mapping):
+                    continue
+                zone_src = item.get("source")
+                if zone_src is not None and not isinstance(zone_src, AudioBuffer):
+                    _validate_preset_source(
+                        str(zone_src),
+                        kind=kind,
+                        preset_name=preset.name,
+                        field_name=f"params.zones[{idx}].source",
+                        allow_external_paths=allow_external_paths,
+                        allowed_root=allowed_root,
+                    )
 
 
 def _preset_path(preset: Preset) -> str | None:
@@ -373,8 +396,8 @@ _INSTRUMENT_PRESET_BUILDERS: dict[str, _InstrumentPresetBuilder] = {
         allow_external_paths=ext,
         allowed_root=root,
     ),
-    "granular": _wrap_simple_builder(GranularSynth.from_preset),
-    "multi_zone_sampler": _wrap_simple_builder(MultiZoneSampler.from_preset),
+    "granular": _wrap_path_gated_builder(GranularSynth.from_preset),
+    "multi_zone_sampler": _wrap_path_gated_builder(MultiZoneSampler.from_preset),
     "subtractive_synth": _wrap_simple_builder(SubtractiveSynth.from_preset),
     "subtractive": _wrap_simple_builder(SubtractiveSynth.from_preset),
     "fm_synth": _wrap_simple_builder(FMSynth.from_preset),

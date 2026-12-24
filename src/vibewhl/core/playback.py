@@ -15,6 +15,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from vibewhl.core._m4a import _safe_ffmpeg_file_arg, _safe_player_file_arg
 from vibewhl.core.buffer import AudioBuffer
 
 
@@ -61,14 +62,14 @@ def _build_player_command(backend: str, wav_path: Path) -> list[str]:
             "-autoexit",
             "-loglevel",
             "quiet",
-            str(wav_path),
+            _safe_ffmpeg_file_arg(wav_path),
         ]
     if backend == "afplay":
-        return ["afplay", str(wav_path)]
+        return ["afplay", _safe_player_file_arg(wav_path)]
     if backend == "paplay":
-        return ["paplay", str(wav_path)]
+        return ["paplay", "--", _safe_player_file_arg(wav_path)]
     if backend == "aplay":
-        return ["aplay", "-q", str(wav_path)]
+        return ["aplay", "-q", "--", _safe_player_file_arg(wav_path)]
     raise ValueError(f"Unsupported subprocess playback backend: {backend}")
 
 

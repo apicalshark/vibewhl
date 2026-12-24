@@ -4,7 +4,7 @@ import math
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, overload
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import numpy as np
 
@@ -41,6 +41,7 @@ from vibewhl.fx.reverb import (
 
 if TYPE_CHECKING:
     from vibewhl.assembly._session_typing import _SessionMixinHost
+    from vibewhl.assembly.session import Session
 else:
     _SessionMixinHost = object
 
@@ -270,30 +271,38 @@ class _SessionRenderMixin(_SessionMixinHost):
             post_master_fx if post_master_fx is not None else self.post_master_fx
         )
 
-        validation = self.validate(
-            target_lufs=target_lufs,
-            ceiling_dbtp=ceiling_dbtp,
-            delivery_preset=delivery_preset,
-            master_look=master_look,
-            master_chain=master_chain,
-            post_master_fx=effective_post,
-            save_bus_stems=save_bus_stems,
-            report_curve_mode=report_curve_mode,
-            export_m4a=export_m4a,
-            m4a_bitrate=m4a_bitrate,
-            m4a_codec=m4a_codec,
-            m4a_max_peak_dbfs=m4a_max_peak_dbfs,
-            mix_subtype=mix_subtype,
-            stem_subtype=stem_subtype,
-            wav_subtype=wav_subtype,
-            dither=dither,
-            clip_guard=clip_guard,
-            exports=exports,
-            metadata=metadata,
-            include_metadata=include_metadata,
-            tail_sec=tail_sec,
-            variants=variants,
+        validated_fps: dict[str, tuple[int, str]] = {}
+        prev_validated_fps: Any = getattr(
+            self, "_last_validated_freeze_fingerprints", None
         )
+        self._last_validated_freeze_fingerprints: Any = validated_fps
+        try:
+            validation = self.validate(
+                target_lufs=target_lufs,
+                ceiling_dbtp=ceiling_dbtp,
+                delivery_preset=delivery_preset,
+                master_look=master_look,
+                master_chain=master_chain,
+                post_master_fx=effective_post,
+                save_bus_stems=save_bus_stems,
+                report_curve_mode=report_curve_mode,
+                export_m4a=export_m4a,
+                m4a_bitrate=m4a_bitrate,
+                m4a_codec=m4a_codec,
+                m4a_max_peak_dbfs=m4a_max_peak_dbfs,
+                mix_subtype=mix_subtype,
+                stem_subtype=stem_subtype,
+                wav_subtype=wav_subtype,
+                dither=dither,
+                clip_guard=clip_guard,
+                exports=exports,
+                metadata=metadata,
+                include_metadata=include_metadata,
+                tail_sec=tail_sec,
+                variants=variants,
+            )
+        finally:
+            self._last_validated_freeze_fingerprints = prev_validated_fps
         if dry_run:
             return validation
         validation.raise_for_errors()
@@ -394,6 +403,7 @@ class _SessionRenderMixin(_SessionMixinHost):
 
         _emit("mix_graph", 1, total_stages, "Rendering mix graph")
         captured_curves: dict[str, Any] = {}
+        base_graph_cache: dict[str, Any] | None = {} if plan.variants else None
         mix_raw, rendered_stems, rendered_buses = self._render_mix_graph(
             tl,
             render_total,
@@ -401,7 +411,13 @@ class _SessionRenderMixin(_SessionMixinHost):
             mod_entries=mod_entries,
             post_master_fx=effective_post,
             out_curves=captured_curves,
+            validated_fingerprints=validated_fps or None,
+            out_cache=base_graph_cache,
         )
+        # Preserve untrimmed references for variant reuse before silence trimming.
+        base_mix_raw_untrimmed = mix_raw
+        base_stems_untrimmed = rendered_stems
+        base_buses_untrimmed = rendered_buses
         param_curves: dict[tuple[Any, ...], np.ndarray] = captured_curves.get(
             "param", {}
         )
@@ -490,96 +506,61 @@ class _SessionRenderMixin(_SessionMixinHost):
 
         variant_bundles: dict[str, RenderBundle] = {}
         if plan.variants:
+            from vibewhl.assembly._session_variants import render_session_variants
+
             _emit(
                 "variants",
                 4,
                 total_stages,
                 f"Rendering {len(plan.variants)} mix variant(s)",
             )
-            variants_root = out_root / "variants"
-            for var in plan.variants:
-                orig_track_mutes = {k: t.mute for k, t in self.tracks.items()}
-                orig_bus_mutes = {k: b.mute for k, b in self.buses.items()}
-                try:
-                    if var.include_tracks is not None:
-                        inc = set(var.include_tracks)
-                        for k, t in self.tracks.items():
-                            if k not in inc:
-                                t.mute = True
-                    if var.exclude_tracks is not None:
-                        for k in var.exclude_tracks:
-                            if k in self.tracks:
-                                self.tracks[k].mute = True
-                    if var.mute_buses is not None:
-                        for b in var.mute_buses:
-                            if b in self.buses:
-                                self.buses[b].mute = True
-                    var_look = (
-                        var.master_look if var.master_look is not None else master_look
-                    )
-                    var_chain = (
-                        var.master_chain
-                        if var.master_chain is not None
-                        else master_chain
-                    )
-                    if var.master_chain is not None and var.master_look is None:
-                        var_look = None
-                    elif var.master_look is not None and var.master_chain is None:
-                        var_chain = None
-                    var_bundle = self.render(
-                        variants_root / var.name,
-                        target_lufs=var.target_lufs
-                        if var.target_lufs is not None
-                        else target_lufs,
-                        ceiling_dbtp=var.ceiling_dbtp
-                        if var.ceiling_dbtp is not None
-                        else ceiling_dbtp,
-                        delivery_preset=(
-                            var.delivery_preset
-                            if var.delivery_preset is not None
-                            else delivery_preset
-                        ),
-                        master_look=var_look,
-                        master_chain=var_chain,
-                        bypass_mastering=(
-                            var.bypass_mastering
-                            if var.bypass_mastering is not None
-                            else bypass_mastering
-                        ),
-                        post_master_fx=(
-                            var.post_master_fx
-                            if var.post_master_fx is not None
-                            else effective_post
-                        ),
-                        save_bus_stems=save_bus_stems,
-                        write_report=write_report,
-                        write_stem_diagnostics=write_stem_diagnostics,
-                        report_curve_mode=report_curve_mode,
-                        export_m4a=export_m4a,
-                        m4a_bitrate=m4a_bitrate,
-                        m4a_codec=m4a_codec,
-                        m4a_max_peak_dbfs=m4a_max_peak_dbfs,
-                        mix_subtype=mix_subtype,
-                        stem_subtype=stem_subtype,
-                        wav_subtype=wav_subtype,
-                        dither=dither,
-                        dither_seed=dither_seed,
-                        clip_guard=clip_guard,
-                        exports=exports,
-                        metadata=metadata,
-                        include_metadata=include_metadata,
-                        preserve_tail=preserve_tail,
-                        tail_sec=tail_sec,
-                        variants=None,
-                        on_progress=None,
-                        dry_run=False,
-                    )
-                    variant_bundles[var.name] = var_bundle
-                finally:
-                    for k, m in orig_track_mutes.items():
-                        self.tracks[k].mute = m
-                    for k, m in orig_bus_mutes.items():
-                        self.buses[k].mute = m
+            variant_bundles = render_session_variants(
+                cast("Session", self),
+                plan=plan,
+                tl=tl,
+                total=total,
+                render_total=render_total,
+                out_root=out_root,
+                mod_entries=mod_entries,
+                bus_order=bus_order,
+                effective_post=effective_post,
+                base_mix_raw_untrimmed=base_mix_raw_untrimmed,
+                base_stems_untrimmed=base_stems_untrimmed,
+                base_buses_untrimmed=base_buses_untrimmed,
+                base_graph_cache=base_graph_cache,
+                param_curves=param_curves,
+                fx_curves=fx_curves,
+                validated_fps=validated_fps,
+                custom_master_bus=custom_master_bus,
+                target_lufs=target_lufs,
+                ceiling_dbtp=ceiling_dbtp,
+                delivery_preset=delivery_preset,
+                master_look=master_look,
+                master_chain=master_chain,
+                bypass_mastering=bypass_mastering,
+                save_bus_stems=save_bus_stems,
+                write_report=write_report,
+                write_stem_diagnostics=write_stem_diagnostics,
+                report_curve_mode=report_curve_mode,
+                export_m4a=export_m4a,
+                m4a_bitrate=m4a_bitrate,
+                m4a_codec=m4a_codec,
+                m4a_max_peak_dbfs=m4a_max_peak_dbfs,
+                mix_subtype=mix_subtype,
+                stem_subtype=stem_subtype,
+                wav_subtype=wav_subtype,
+                dither=dither,
+                dither_seed=dither_seed,
+                clip_guard=clip_guard,
+                preserve_tail=preserve_tail,
+                tail_sec=tail_sec,
+                use_multi_export=use_multi_export,
+                mix_export_plan=mix_export_plan,
+                stem_export_plan=stem_export_plan,
+                bus_export_plan=bus_export_plan,
+                estimate_chain_tail_sec=_estimate_chain_tail_sec,
+                trim_tail_silence=_trim_tail_silence,
+            )
 
         _emit("complete", total_stages, total_stages, "Render complete")
 

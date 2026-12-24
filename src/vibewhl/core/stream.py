@@ -16,6 +16,7 @@ import pedalboard.io as pb_io
 import soundfile as sf
 import soxr
 
+from vibewhl.core._m4a import _safe_ffmpeg_file_arg
 from vibewhl.core.buffer import CHANNELS, SAMPLE_RATE, AudioBuffer, validate_m4a_export
 from vibewhl.core.dither import DitherMode, StreamingDitherer
 from vibewhl.core.export import ExportFormat, _resolve_bit_depth_subtype
@@ -171,7 +172,7 @@ class AudioStreamReader:
             "-loglevel",
             "error",
             "-i",
-            str(self._path),
+            _safe_ffmpeg_file_arg(self._path),
             "-f",
             "f32le",
             "-acodec",
@@ -555,7 +556,7 @@ class AudioStreamWriter:
                 "+faststart",
                 "-f",
                 "ipod",
-                str(self._path),
+                _safe_ffmpeg_file_arg(self._path),
             ]
             self._proc = subprocess.Popen(
                 cmd,

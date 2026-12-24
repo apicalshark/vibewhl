@@ -19,6 +19,7 @@ import soxr
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
+from vibewhl.core.dsp import _get_jit_kernel
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.fx.oversample import oversampled_process
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
@@ -98,6 +99,49 @@ def _pitch_resample_padded(stereo: np.ndarray, semitones: float) -> np.ndarray:
     return out
 
 
+def _sinc_resample_grain_kernel(
+    seg: np.ndarray,
+    read_pos: np.ndarray,
+    base_offset: int,
+    eff_half: int,
+    fc: float,
+    sinc_lut: np.ndarray,
+    sinc_oversample: float,
+    sinc_lut_max: int,
+) -> np.ndarray:
+    """Numba-jittable stereo 32-tap Kaiser-windowed sinc resampler."""
+    n_out = read_pos.size
+    out = np.zeros((2, n_out), dtype=np.float32)
+    t_start = -eff_half + 1
+    t_end = eff_half + 1
+    for i in range(n_out):
+        p = read_pos[i]
+        idx0 = int(math.floor(p))  # noqa: RUF046
+        acc_l = 0.0
+        acc_r = 0.0
+        w_sum = 0.0
+        for off in range(t_start, t_end):
+            tap = idx0 + off
+            dt = abs(p - tap) * fc
+            scaled = dt * sinc_oversample
+            if scaled < sinc_lut_max:
+                li = int(scaled)
+                lf = scaled - li
+                w = (sinc_lut[li] + lf * (sinc_lut[li + 1] - sinc_lut[li])) * fc
+                seg_i = tap - base_offset
+                acc_l += seg[0, seg_i] * w
+                acc_r += seg[1, seg_i] * w
+                w_sum += w
+        if abs(w_sum) > 1e-12:
+            inv_w = 1.0 / w_sum
+            out[0, i] = np.float32(acc_l * inv_w)
+            out[1, i] = np.float32(acc_r * inv_w)
+        else:
+            out[0, i] = np.float32(acc_l)
+            out[1, i] = np.float32(acc_r)
+    return out
+
+
 def _sinc_resample_grain(
     src_f64: np.ndarray,
     read_pos: np.ndarray,
@@ -111,7 +155,6 @@ def _sinc_resample_grain(
 
     fc = min(1.0, _SINC_FC_SCALE / max(1.0, pitch_ratio))
     eff_half = math.ceil(_SINC_HALF_WIDTH / max(fc, 0.25))
-    offsets = np.arange(-eff_half + 1, eff_half + 1, dtype=np.int64)
 
     min_idx = math.floor(float(read_pos[0])) - eff_half + 1
     max_idx = math.floor(float(read_pos[-1])) + eff_half
@@ -129,8 +172,23 @@ def _sinc_resample_grain(
             seg = np.pad(seg, ((0, 0), (pad_left, pad_right)), mode="edge")
 
     base_offset = slice_start - pad_left
-    out = np.zeros((2, n_out), dtype=np.float32)
     sinc_lut = _get_kaiser_sinc_lut()
+
+    kernel = _get_jit_kernel(_sinc_resample_grain_kernel)
+    if hasattr(kernel, "signatures"):
+        return kernel(
+            seg,
+            read_pos,
+            base_offset,
+            eff_half,
+            fc,
+            sinc_lut,
+            float(_SINC_OVERSAMPLE),
+            _SINC_LUT_MAX,
+        )
+
+    offsets = np.arange(-eff_half + 1, eff_half + 1, dtype=np.int64)
+    out = np.zeros((2, n_out), dtype=np.float32)
 
     for start in range(0, n_out, _SINC_BLOCK_SIZE):
         end = min(n_out, start + _SINC_BLOCK_SIZE)
@@ -544,17 +602,56 @@ class GranularSynth(ExpressiveInstrumentMixin):
         )
 
     @classmethod
-    def from_preset(cls, preset: Preset) -> GranularSynth:
+    def from_preset(
+        cls,
+        preset: Preset,
+        *,
+        allow_external_paths: bool = False,
+        allowed_root: str | Path | None = None,
+    ) -> GranularSynth:
         """Reconstruct a ``GranularSynth`` from a ``Preset`` preserving all settings."""
         if preset.kind != "granular":
             raise ValueError(
                 f"GranularSynth.from_preset() requires kind='granular', got '{preset.kind}'."
             )
-        if not preset.instrument:
+        from vibewhl.core.presets import _validate_preset_paths, _validate_preset_source
+
+        _validate_preset_paths(
+            preset,
+            allow_external_paths=allow_external_paths,
+            allowed_root=allowed_root,
+        )
+        source = preset.instrument
+        source_field = "instrument"
+        if not source:
+            for key in ("path", "sfz_path", "sf2_path", "source"):
+                if preset.params.get(key):
+                    source = str(preset.params[key])
+                    source_field = f"params.{key}"
+                    break
+        if not source:
             raise ValueError(
                 f"Granular preset '{preset.name}' requires `instrument` sample ID/path."
             )
-        return cls(preset.instrument, **preset.params)
+        validated_source, is_bundled = _validate_preset_source(
+            source,
+            kind=preset.kind,
+            preset_name=preset.name,
+            field_name=source_field,
+            allow_external_paths=allow_external_paths,
+            allowed_root=allowed_root,
+        )
+        granular_params = {
+            k: v
+            for k, v in preset.params.items()
+            if k not in ("path", "sfz_path", "sf2_path", "source")
+        }
+        if is_bundled:
+            buf = _resolve_audio_source(validated_source, allow_filesystem=False)
+            inst = cls(buf, **granular_params)
+            inst.source = validated_source
+            return inst
+        return cls(validated_source, **granular_params)
 
     def _render_voice(
         self,
@@ -572,6 +669,8 @@ class GranularSynth(ExpressiveInstrumentMixin):
         pb_curve: np.ndarray | None,
         cutoff_curve: np.ndarray | None,
         cc74_curve: np.ndarray | None,
+        pitch_cache: dict[float, np.ndarray] | None = None,
+        src_f64_cache: list[np.ndarray | None] | None = None,
     ) -> np.ndarray:
         src = self.buffer.data
         src_len = src.shape[1]
@@ -582,7 +681,7 @@ class GranularSynth(ExpressiveInstrumentMixin):
         w_sum = np.zeros(voice_n, dtype=np.float64)
         window_cache: dict[int, np.ndarray] = {}
 
-        # Use studio-grade soxr VHQ resampling once per voice when pitch is constant;
+        # Use studio-grade soxr VHQ resampling once per unique pitch when pitch is constant;
         # fall back to per-grain 32-tap Kaiser-windowed sinc LUT for varying pitch.
         pb_is_constant = True
         const_pb_semis = 0.0
@@ -595,14 +694,26 @@ class GranularSynth(ExpressiveInstrumentMixin):
                 pb_is_constant = False
 
         use_constant_pitch = self.pitch_jitter <= 1e-6 and pb_is_constant
-        pitched_src: np.ndarray | None = (
-            _pitch_resample_padded(src, base_semis + const_pb_semis)
-            if use_constant_pitch
-            else None
-        )
-        src_f64: np.ndarray | None = (
-            None if use_constant_pitch else src.astype(np.float64)
-        )
+        pitched_src: np.ndarray | None = None
+        if use_constant_pitch:
+            total_semis = base_semis + const_pb_semis
+            if pitch_cache is not None:
+                pitch_key = round(total_semis, 6)
+                pitched_src = pitch_cache.get(pitch_key)
+                if pitched_src is None:
+                    pitched_src = _pitch_resample_padded(src, total_semis)
+                    pitch_cache[pitch_key] = pitched_src
+            else:
+                pitched_src = _pitch_resample_padded(src, total_semis)
+
+        src_f64: np.ndarray | None = None
+        if not use_constant_pitch:
+            if src_f64_cache is not None:
+                if src_f64_cache[0] is None:
+                    src_f64_cache[0] = np.ascontiguousarray(src, dtype=np.float64)
+                src_f64 = src_f64_cache[0]
+            else:
+                src_f64 = src.astype(np.float64)
 
         t_pos = 0.0
         while t_pos < voice_n:
@@ -798,6 +909,8 @@ class GranularSynth(ExpressiveInstrumentMixin):
         rng = np.random.default_rng(render_seed)
         out = np.zeros((2, total_samples), dtype=np.float32)
         prev_pitch_by_ch: dict[int, float] = {}
+        pitch_cache: dict[float, np.ndarray] = {}
+        src_f64_cache: list[np.ndarray | None] = [None]
         rel_n = round(self.release_s * SAMPLE_RATE)
 
         for note in sorted(notes, key=lambda n: (n.start_beat, n.pitch)):
@@ -886,6 +999,8 @@ class GranularSynth(ExpressiveInstrumentMixin):
                     if cc74_full is not None
                     else None
                 ),
+                pitch_cache=pitch_cache,
+                src_f64_cache=src_f64_cache,
             )
 
             vel_gain = float(np.clip(note.velocity, 1, 127)) / 127.0
@@ -914,9 +1029,9 @@ class GranularSynth(ExpressiveInstrumentMixin):
         # 4x oversampled soft-knee ceiling for dense polyphonic grain clouds
         peak = float(np.max(np.abs(out))) if out.size else 0.0
         if peak > 0.8:
-            out = oversampled_process(out, _soft_knee_ceiling, oversample=4).astype(
-                np.float32
-            )
+            out = oversampled_process(
+                out, _soft_knee_ceiling, oversample=4, frames_first=True
+            ).astype(np.float32)
             post_peak = float(np.max(np.abs(out)))
             if post_peak > 1.0:
                 out *= np.float32(1.0 / post_peak)
