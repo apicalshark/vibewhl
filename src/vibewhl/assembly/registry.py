@@ -1630,6 +1630,127 @@ class InstrumentRegistry:
             TrauerklossSynth,
             WuestenwindSynth,
         )
+        from vibewhl.instruments.swtd_synths_analog import (
+            AR5CH_PRESETS,
+            BA55_FILTER_MODES,
+            BA55_PRESETS,
+            BRUTKASTEN_PRESETS,
+            DIGGATONI_FILTERS,
+            DIGGATONI_MACHINES,
+            DIGGATONI_PRESETS,
+            DOPPELKOPF_MODES,
+            DOPPELKOPF_PRESETS,
+            FR4NKY_PRESETS,
+            GARGOYLE_CHIPS,
+            GELENKBUSFAHRER_PRESETS,
+            HEULSUSE_PRESETS,
+            MATRATZE_FILTER_MODES,
+            MATRATZE_PRESETS,
+            OBERBUERGERMEISTER_PRESETS,
+            PAPAGEI_PRESETS,
+            PONYHOF_PRESETS,
+            PROBLEM6_PRESETS,
+            STABLO9000_PRESETS,
+            VORSPIEL_MULTI_MODES,
+            VORSPIEL_PRESETS,
+            Ar5chSynth,
+            Ba55Synth,
+            BrutkastenSynth,
+            DiggatoniSynth,
+            DoppelkopfSynth,
+            Fr4nkySynth,
+            GargoyleSynth,
+            GelenkbusfahrerSynth,
+            HeulsuseSynth,
+            MatratzeSynth,
+            OberbuergermeisterSynth,
+            PapageiSynth,
+            PonyhofSynth,
+            Problem6Synth,
+            Stablo9000Synth,
+            SzpiegSynth,
+            VorspielSynth,
+        )
+        from vibewhl.instruments.swtd_synths_digital import (
+            CHORD_RUN_SOUNDS,
+            DR34MLESS_PRESETS,
+            FIKH_ALGORITHMS,
+            INSERT_COIN_SOUNDS,
+            JD_NEIN_PRESETS,
+            KIRRE_PRESETS,
+            MONSUN_PRESETS,
+            OASE_PRESETS,
+            OFFWORLD_PRESETS,
+            PROBLEM10_PRESETS,
+            PROBLEM10_REVS,
+            PROBLEM12_PRESETS,
+            SCHULTZ_PRESETS,
+            STRANGER_PRESETS,
+            SUPER_GEMEIN_PRESETS,
+            SUPERLOVA_PRESETS,
+            UNFASSBAR_MODES,
+            UNFASSBAR_PRESETS,
+            YR1998_PRESETS,
+            ChordRunSynth,
+            Dr34mlessSynth,
+            FikhStSynth,
+            InsertCoinSynth,
+            JdNeinSynth,
+            KirreSynth,
+            MonsunSynth,
+            OaseSynth,
+            OffworldSynth,
+            Problem10Synth,
+            Problem12Synth,
+            SchultzSynth,
+            StrangerSynth,
+            SuperGemeinSynth,
+            SuperlovaSynth,
+            UnfassbarMSynth,
+            Yr1998Synth,
+        )
+        from vibewhl.instruments.swtd_synths_poly import (
+            CRUISE_PRESETS,
+            CRUISE_ROUTINGS,
+            DROHNE_MODES,
+            DROHNE_PRESETS,
+            F1VE_PRESETS,
+            GALA_SH1T_PRESETS,
+            HARTERMIST_PRESETS,
+            HOLYMOLY_PRESETS,
+            HOLZWEG_ORDERS,
+            HOLZWEG_PRESETS,
+            HYDRATE_MUTATORS,
+            HYDRATE_PRESETS,
+            KONSEQUENT37_PRESETS,
+            PIPAPO_PRESETS,
+            REEVES_PRESETS,
+            SAUNA_PRESETS,
+            SOLARIUM23A_PRESETS,
+            SUEDPOL1A_CONFIGS,
+            SUEDPOL1A_PRESETS,
+            TREEGONE_FILTERS,
+            TREEGONE_PRESETS,
+            UBOOT_PRESETS,
+            ULIS_DMNA_PRESETS,
+            CruiseSynth,
+            DrohneSynth,
+            F1veSynth,
+            GalaSh1tSynth,
+            HartermistSynth,
+            HolymolySynth,
+            HolzwegSynth,
+            HydrateSynth,
+            Konsequent37Synth,
+            PipapoSynth,
+            ReevesSynth,
+            SaunaSynth,
+            Solarium23ASynth,
+            Suedpol1ASynth,
+            TreegoneSynth,
+            UBootSynth,
+            UlisDmnaSynth,
+        )
 
         aquanode_specs: tuple[
             tuple[str, type[Any], str, list[str], list[str], str], ...
@@ -2568,6 +2689,417 @@ class InstrumentRegistry:
                 list(SIX_MACHINES_SAT_MODES),
                 "SWTD SIX_MACHINES 6 macro-driven drum machines with wavefolder kick, warm/grit saturation & DJ filter.",
             ),
+            # Wave 7: 17 SWTD Analog / Classic / Bass / Lead Synths
+            (
+                "PapageiSynth",
+                PapageiSynth,
+                "synth",
+                ["swtd", "synth", "analog", "poly", "korg", "polysix", "vintage"],
+                list(PAPAGEI_PRESETS),
+                "SWTD PAPAGEI dual-oscillator analog poly synth with sub, ring mod, hard sync, ZDF ladder filter & analog drift.",
+            ),
+            (
+                "VorspielSynth",
+                VorspielSynth,
+                "synth",
+                ["swtd", "synth", "hybrid", "prologue", "vpm", "analog"],
+                list(VORSPIEL_PRESETS),
+                "SWTD VORSPIEL dual-VCO + digital multi-engine (noise/VPM/user) hybrid poly synth with drive & chorus.",
+            ),
+            (
+                "Ar5chSynth",
+                Ar5chSynth,
+                "synth",
+                ["swtd", "synth", "analog", "bass", "lead", "mono", "polymoog"],
+                list(AR5CH_PRESETS),
+                "SWTD AR5CH punchy mono/poly analog synth with sub, poly-mod, resonant LP+HP filters, drive, phaser & delay.",
+            ),
+            (
+                "HeulsuseSynth",
+                HeulsuseSynth,
+                "synth",
+                ["swtd", "synth", "lofi", "tape", "nostalgic", "pad", "ambient"],
+                list(HEULSUSE_PRESETS),
+                "SWTD HEULSUSE melancholic tape-aged synth with wow/flutter wobble, dust aging, distance room & 12 moody presets.",
+            ),
+            (
+                "GargoyleSynth",
+                GargoyleSynth,
+                "synth",
+                ["swtd", "synth", "chiptune", "dungeon-synth", "lofi", "retro"],
+                list(GARGOYLE_CHIPS),
+                "SWTD GARGOYLE dual-chip dungeon-synth workstation with 16 retro chip voices, bitcrush, tape melt & crypt reverb.",
+            ),
+            (
+                "Ba55Synth",
+                Ba55Synth,
+                "synth",
+                ["swtd", "synth", "bass", "acid", "analog", "mono"],
+                list(BA55_PRESETS),
+                "SWTD BA55 / BA-55 acid & sub bass synthesizer with dual-mode LP/BP filter, detune, drive & envelope sweep.",
+            ),
+            (
+                "OberbuergermeisterSynth",
+                OberbuergermeisterSynth,
+                "synth",
+                ["swtd", "synth", "analog", "oberheim", "brass", "poly"],
+                list(OBERBUERGERMEISTER_PRESETS),
+                "SWTD OBERBUERGERMEISTER Oberheim OB-6-inspired poly synth with X-mod, SEM state-variable morph & vintage drift.",
+            ),
+            (
+                "DoppelkopfSynth",
+                DoppelkopfSynth,
+                "synth",
+                ["swtd", "synth", "analog", "paraphonic", "4-voice", "lead"],
+                list(DOPPELKOPF_PRESETS),
+                "SWTD DOPPELKOPF 4-voice paraphonic/unison/round-robin analog synth with cross-FM & resonant ladder filter.",
+            ),
+            (
+                "BrutkastenSynth",
+                BrutkastenSynth,
+                "synth",
+                ["swtd", "synth", "analog", "polybrute", "morph", "poly"],
+                list(BRUTKASTEN_PRESETS),
+                "SWTD BRUTKASTEN PolyBrute-inspired dual-filter (Steiner + Ladder) morphing poly synth with metalizer & Brute factor.",
+            ),
+            (
+                "PonyhofSynth",
+                PonyhofSynth,
+                "synth",
+                ["swtd", "synth", "analog", "vintage", "warm", "poly"],
+                list(PONYHOF_PRESETS),
+                "SWTD PONYHOF warm detuned vintage analog poly synth with tape drive, stereo chorus & smooth ladder filter.",
+            ),
+            (
+                "Stablo9000Synth",
+                Stablo9000Synth,
+                "synth",
+                ["swtd", "synth", "additive", "physics", "harmonic", "pad"],
+                list(STABLO9000_PRESETS),
+                "SWTD STABLO-9000 physics-driven additive harmonic synthesizer with odd/even partial control & spectral tilt.",
+            ),
+            (
+                "DiggatoniSynth",
+                DiggatoniSynth,
+                "synth",
+                ["swtd", "synth", "fm", "digitone", "wavetone", "digital"],
+                list(DIGGATONI_PRESETS),
+                "SWTD DIGGATONI Digitone-II-inspired multi-machine FM/wavetone/swarmer synth with 6 filter machines & overdrive.",
+            ),
+            (
+                "SzpiegSynth",
+                SzpiegSynth,
+                "synth",
+                ["swtd", "synth", "lofi", "experimental", "radio", "spy"],
+                [],
+                "SWTD SZPIEG dying-battery espionage radio-bug synthesizer with sagging voltage, jack crackle & tinny speaker.",
+            ),
+            (
+                "GelenkbusfahrerSynth",
+                GelenkbusfahrerSynth,
+                "synth",
+                ["swtd", "synth", "analog", "sh-101", "bass", "lead", "mono"],
+                list(GELENKBUSFAHRER_PRESETS),
+                "SWTD GELENKBUSFAHRER SH-101-inspired saw/pulse/sub mono synth with PWM, snappy envelope & space reverb.",
+            ),
+            (
+                "Fr4nkySynth",
+                Fr4nkySynth,
+                "synth",
+                ["swtd", "synth", "hybrid", "experimental", "shimmer", "pad"],
+                list(FR4NKY_PRESETS),
+                "SWTD FR4NKY stitched-together hybrid synth with continuous osc morph, diffusion network & octave shimmer.",
+            ),
+            (
+                "MatratzeSynth",
+                MatratzeSynth,
+                "synth",
+                ["swtd", "synth", "analog", "matriarch", "bbd", "paraphonic"],
+                list(MATRATZE_PRESETS),
+                "SWTD MATRATZE Matriarch-inspired dual-filter (stereo/parallel/series) paraphonic synth with stereo BBD delay.",
+            ),
+            (
+                "Problem6Synth",
+                Problem6Synth,
+                "synth",
+                ["swtd", "synth", "analog", "prophet-6", "poly", "vintage"],
+                list(PROBLEM6_PRESETS),
+                "SWTD PROBLEM6 / PROBLEM-6 Prophet-6-inspired poly synth with Poly-Mod, LP+HP filters, vintage slop & chorus.",
+            ),
+            # Wave 7: 17 SWTD Poly / Hybrid / Vintage / West-Coast / Pad Synths
+            (
+                "CruiseSynth",
+                CruiseSynth,
+                "synth",
+                ["swtd", "synth", "analog", "poly", "dual-filter", "pad"],
+                list(CRUISE_PRESETS),
+                "SWTD CRUISE dual-filter (series/stereo/parallel) analog poly synth with wave-mix, mod osc & stereo delay.",
+            ),
+            (
+                "Solarium23ASynth",
+                Solarium23ASynth,
+                "synth",
+                ["swtd", "synth", "ambient", "solar", "drone", "pad"],
+                list(SOLARIUM23A_PRESETS),
+                "SWTD SOLARIUM-23A orbiting multi-oscillator ambient/drone synthesizer with stereo swirl, drive & lush reverb.",
+            ),
+            (
+                "SaunaSynth",
+                SaunaSynth,
+                "synth",
+                ["swtd", "synth", "physical", "steam", "pipe", "ambient"],
+                list(SAUNA_PRESETS),
+                "SWTD SAUNA thermal steam-pipe physical-modeling synthesizer with filtered steam hiss, push pressure & hall.",
+            ),
+            (
+                "DrohneSynth",
+                DrohneSynth,
+                "synth",
+                ["swtd", "synth", "drone", "experimental", "tube", "ambient"],
+                list(DROHNE_PRESETS),
+                "SWTD DROHNE 6-mode (wave/fm/reso/chord/supersaw/noise) tube-driven drone synthesizer with dark reverb.",
+            ),
+            (
+                "HolzwegSynth",
+                HolzwegSynth,
+                "synth",
+                ["swtd", "synth", "west-coast", "wavefolder", "buchla", "analog"],
+                list(HOLZWEG_PRESETS),
+                "SWTD HOLZWEG West-Coast wavefolder + resonant filter synth with parallel/VCW->VCF/VCF->VCW routing orders.",
+            ),
+            (
+                "UBootSynth",
+                UBootSynth,
+                "synth",
+                ["swtd", "synth", "subharmonic", "bass", "analog", "subharmonicon"],
+                list(UBOOT_PRESETS),
+                "SWTD U-BOOT Subharmonicon-inspired dual subharmonic integer-divider bass & polyrhythmic synth.",
+            ),
+            (
+                "Suedpol1ASynth",
+                Suedpol1ASynth,
+                "synth",
+                ["swtd", "synth", "analog", "lead", "supersaw", "sync", "fm"],
+                list(SUEDPOL1A_PRESETS),
+                "SWTD SUEDPOL-1A 5-configuration (detune/sync/fm/am/supersaw) lead & bass synth with ensemble chorus.",
+            ),
+            (
+                "ReevesSynth",
+                ReevesSynth,
+                "synth",
+                ["swtd", "synth", "analog", "rev2", "prophet", "poly"],
+                list(REEVES_PRESETS),
+                "SWTD REEVES Prophet Rev2-inspired DCO poly synth with selectable 2/4-pole Curtis filter, shape-mod & pan spread.",
+            ),
+            (
+                "F1veSynth",
+                F1veSynth,
+                "synth",
+                ["swtd", "synth", "analog", "prophet-5", "vintage", "poly"],
+                list(F1VE_PRESETS),
+                "SWTD F1VE Prophet-5-inspired classic poly synth with VCO2->VCO1 FM, vintage voice drift, drive & plate reverb.",
+            ),
+            (
+                "PipapoSynth",
+                PipapoSynth,
+                "synth",
+                ["swtd", "synth", "hybrid", "peak", "summit", "oxford", "poly"],
+                list(PIPAPO_PRESETS),
+                "SWTD PIPAPO Novation Peak/Summit-inspired dense Oxford-oscillator poly synth with pre-filter drive & lush FX.",
+            ),
+            (
+                "GalaSh1tSynth",
+                GalaSh1tSynth,
+                "synth",
+                ["swtd", "synth", "trance", "supersaw", "lead", "anthem"],
+                list(GALA_SH1T_PRESETS),
+                "SWTD GALA-SH1T euphoric trance supersaw & sync-scream anthem synthesizer with drive, chorus & stereo delay.",
+            ),
+            (
+                "HolymolySynth",
+                HolymolySynth,
+                "synth",
+                ["swtd", "synth", "hybrid", "tuned-feedback", "digital", "pad"],
+                list(HOLYMOLY_PRESETS),
+                "SWTD HOLYMOLY hybrid analog/digital synthesizer with tuned Karplus-style feedback comb & bit-hack grit.",
+            ),
+            (
+                "TreegoneSynth",
+                TreegoneSynth,
+                "synth",
+                ["swtd", "synth", "analog", "trigon-6", "ladder", "poly"],
+                list(TREEGONE_PRESETS),
+                "SWTD TREEGONE Trigon-6-inspired 3-VCO poly synth with selectable OTA/Ladder/SVF filter & feedback drive.",
+            ),
+            (
+                "HydrateSynth",
+                HydrateSynth,
+                "synth",
+                ["swtd", "synth", "wavetable", "hydrasynth", "mutator", "digital"],
+                list(HYDRATE_PRESETS),
+                "SWTD HYDRATE Hydrasynth-inspired wave-scanning synthesizer with 8 mutant operators (FM/stack/sync/PW/harm/phaz).",
+            ),
+            (
+                "HartermistSynth",
+                HartermistSynth,
+                "synth",
+                ["swtd", "synth", "analog", "artemis", "wavefold", "pad"],
+                list(HARTERMIST_PRESETS),
+                "SWTD HARTERMIST Dreadbox Artemis-inspired lush poly synth with wavefolder, LP+HP filters, chorus & reverb.",
+            ),
+            (
+                "Konsequent37Synth",
+                Konsequent37Synth,
+                "synth",
+                ["swtd", "synth", "analog", "subsequent-37", "bass", "mono"],
+                list(KONSEQUENT37_PRESETS),
+                "SWTD KONSEQUENT-37 Subsequent-37-inspired paraphonic bass/lead synth with feedback loop & Multidrive ladder.",
+            ),
+            (
+                "UlisDmnaSynth",
+                UlisDmnaSynth,
+                "synth",
+                ["swtd", "synth", "binaural", "analog", "pad", "wide"],
+                list(ULIS_DMNA_PRESETS),
+                "SWTD ULIS-DMNA binaural true-stereo analog poly synth with L/R oscillator & filter spread, chorus & hall.",
+            ),
+            # Wave 7: 17 SWTD Digital / FM / Wavetable / Experimental / FM-1 Synths
+            (
+                "FikhStSynth",
+                FikhStSynth,
+                "synth",
+                ["swtd", "synth", "fm", "experimental", "granular", "ambient"],
+                list(FIKH_ALGORITHMS),
+                "SWTD FIKH-ST / FIKH-S 8-algorithm experimental FM/wave-quad/comb synthesizer with warp, span, morph & fuse.",
+            ),
+            (
+                "JdNeinSynth",
+                JdNeinSynth,
+                "synth",
+                ["swtd", "synth", "digital", "jd-800", "90s", "pad", "strings"],
+                list(JD_NEIN_PRESETS),
+                "SWTD JD-NEIN Roland JD-800-inspired 4-tone layered digital synthesizer with phaser, chorus & lush reverb.",
+            ),
+            (
+                "Dr34mlessSynth",
+                Dr34mlessSynth,
+                "synth",
+                ["swtd", "synth", "analog", "cs-80", "vangelis", "brass", "pad"],
+                list(DR34MLESS_PRESETS),
+                "SWTD DR34MLESS CS-80-inspired dual-layer cinema synthesizer with brilliance filter, sine blend & wide chorus.",
+            ),
+            (
+                "SchultzSynth",
+                SchultzSynth,
+                "synth",
+                ["swtd", "synth", "analog", "bass", "acid", "xmod", "mono"],
+                list(SCHULTZ_PRESETS),
+                "SWTD SCHULTZ gritty Berlin-school mono bass & lead synth with cross-modulation, overdrive & resonant filter.",
+            ),
+            (
+                "Problem10Synth",
+                Problem10Synth,
+                "synth",
+                ["swtd", "synth", "analog", "prophet-10", "vintage", "poly"],
+                list(PROBLEM10_PRESETS),
+                "SWTD PROBLEM10 Prophet-10-inspired 10-voice dual-revision (Rev2 SSM / Rev3 CEM) analog poly with Poly-Mod.",
+            ),
+            (
+                "Problem12Synth",
+                Problem12Synth,
+                "synth",
+                ["swtd", "synth", "hybrid", "prophet-12", "fm", "digital"],
+                list(PROBLEM12_PRESETS),
+                "SWTD PROBLEM12 Prophet-12-inspired 4-oscillator hybrid synth with linear FM, girth low-shelf, hack crush & delay.",
+            ),
+            (
+                "UnfassbarMSynth",
+                UnfassbarMSynth,
+                "synth",
+                ["swtd", "synth", "wavetable", "microwave", "waldorf", "hybrid"],
+                list(UNFASSBAR_PRESETS),
+                "SWTD UNFASSBAR-M Waldorf M-inspired classic 8-bit / modern wavetable synthesizer with analog saturation & LP.",
+            ),
+            (
+                "SuperGemeinSynth",
+                SuperGemeinSynth,
+                "synth",
+                ["swtd", "synth", "binaural", "super-gemini", "hybrid", "pad"],
+                list(SUPER_GEMEIN_PRESETS),
+                "SWTD SUPER-GEMEIN UDO Super Gemini-inspired binaural super-detuned hybrid poly synth with cross-mod & chorus.",
+            ),
+            (
+                "SuperlovaSynth",
+                SuperlovaSynth,
+                "synth",
+                ["swtd", "synth", "va", "supernova", "90s", "ring-mod", "lead"],
+                list(SUPERLOVA_PRESETS),
+                "SWTD SUPERLOVA Novation Supernova-inspired virtual-analog synth with hardness waveshaping & 1x3 ring mod.",
+            ),
+            (
+                "KirreSynth",
+                KirreSynth,
+                "synth",
+                ["swtd", "synth", "va", "kyra", "hypersaw", "poly"],
+                list(KIRRE_PRESETS),
+                "SWTD KIRRE Waldorf Kyra-inspired hypersaw virtual-analog poly synth with sub oscillator, chorus & reverb.",
+            ),
+            (
+                "Yr1998Synth",
+                Yr1998Synth,
+                "synth",
+                ["swtd", "synth", "trance", "jp-8000", "supersaw", "90s"],
+                list(YR1998_PRESETS),
+                "SWTD 1998 Roland JP-8000-inspired 7-oscillator supersaw trance & feedback lead synth with chorus & delay.",
+            ),
+            (
+                "OaseSynth",
+                OaseSynth,
+                "synth",
+                ["swtd", "synth", "dual-filter", "ring-mod", "poly", "pad"],
+                list(OASE_PRESETS),
+                "SWTD OASE dual-filter morphing (LP/notch/BP) poly synthesizer with ring modulation & stereo chorus.",
+            ),
+            (
+                "MonsunSynth",
+                MonsunSynth,
+                "synth",
+                ["swtd", "synth", "fm", "acid", "industrial", "crush", "bass"],
+                list(MONSUN_PRESETS),
+                "SWTD MONSUN stormy FM/acid/bitcrush synthesizer with aggressive drive, resonant filter & wet ambience.",
+            ),
+            (
+                "OffworldSynth",
+                OffworldSynth,
+                "synth",
+                ["swtd", "synth", "cinematic", "cyberpunk", "blade-runner", "brass"],
+                list(OFFWORLD_PRESETS),
+                "SWTD OFFWORLD Blade Runner-inspired cyberpunk brass & pad synthesizer with ambient neon rain & huge hall.",
+            ),
+            (
+                "StrangerSynth",
+                StrangerSynth,
+                "synth",
+                ["swtd", "synth", "synthwave", "80s", "tape", "arpeggio"],
+                list(STRANGER_PRESETS),
+                "SWTD STRANGER 80s dark-synthwave analog poly synth with tape warp wobble, Juno chorus & vintage reverb.",
+            ),
+            (
+                "InsertCoinSynth",
+                InsertCoinSynth,
+                "synth",
+                ["swtd", "synth", "chiptune", "arcade", "8-bit", "nes", "fm"],
+                list(INSERT_COIN_SOUNDS),
+                "SWTD INSERT-COIN 12-sound arcade chiptune & 2-op FM synthesizer with duty cycle, bitcrush & fast arp shimmer.",
+            ),
+            (
+                "ChordRunSynth",
+                ChordRunSynth,
+                "synth",
+                ["swtd", "synth", "chords", "keys", "pad", "strings", "brass"],
+                list(CHORD_RUN_SOUNDS),
+                "SWTD CHORD-RUN 13-sound chord & keys workstation (paper strings, velvet tape, e-piano, kalimba, 80s brass).",
+            ),
         )
         _aq_extra_ranges: dict[str, tuple[float | None, float | None]] = {
             "attack_s": (0.001, 5.0),
@@ -2603,6 +3135,7 @@ class InstrumentRegistry:
         for aq_name, aq_cls, aq_cat, aq_tags, aq_presets, aq_desc in aquanode_specs:
             aq_pspecs = aq_cls().parameter_specs()
             engine_choices = dict(_aq_extra_choices)
+            engine_ranges = dict(_aq_extra_ranges)
             if aq_name == "TuneySynth":
                 engine_choices["waveform"] = (
                     "pulse12",
@@ -2621,6 +3154,44 @@ class InstrumentRegistry:
                 engine_choices["mode"] = SANDMAN_MODES
             elif aq_name == "T000RDrumSynth":
                 engine_choices["mode"] = T000R_MODES
+            elif aq_name == "VorspielSynth":
+                engine_choices["multi_mode"] = VORSPIEL_MULTI_MODES
+            elif aq_name == "GargoyleSynth":
+                engine_choices["chip_a"] = GARGOYLE_CHIPS
+                engine_choices["chip_b"] = GARGOYLE_CHIPS
+            elif aq_name == "Ba55Synth":
+                engine_choices["filter_mode"] = BA55_FILTER_MODES
+            elif aq_name == "DoppelkopfSynth":
+                engine_choices["mode"] = DOPPELKOPF_MODES
+            elif aq_name == "DiggatoniSynth":
+                engine_choices["machine"] = DIGGATONI_MACHINES
+                engine_choices["filter_machine"] = DIGGATONI_FILTERS
+            elif aq_name == "MatratzeSynth":
+                engine_choices.pop("spacing", None)
+                engine_choices["filter_mode"] = MATRATZE_FILTER_MODES
+            elif aq_name == "CruiseSynth":
+                engine_choices["routing"] = CRUISE_ROUTINGS
+            elif aq_name == "DrohneSynth":
+                engine_choices["mode"] = DROHNE_MODES
+            elif aq_name == "HolzwegSynth":
+                engine_choices["order"] = HOLZWEG_ORDERS
+            elif aq_name == "Suedpol1ASynth":
+                engine_choices["config"] = SUEDPOL1A_CONFIGS
+            elif aq_name == "TreegoneSynth":
+                engine_choices["filter_type"] = TREEGONE_FILTERS
+            elif aq_name == "HydrateSynth":
+                engine_choices["mutator"] = HYDRATE_MUTATORS
+            elif aq_name == "FikhStSynth":
+                engine_ranges.pop("algorithm", None)
+                engine_choices["algorithm"] = FIKH_ALGORITHMS
+            elif aq_name == "Problem10Synth":
+                engine_choices["rev"] = PROBLEM10_REVS
+            elif aq_name == "UnfassbarMSynth":
+                engine_choices["mode"] = UNFASSBAR_MODES
+            elif aq_name == "InsertCoinSynth":
+                engine_choices["sound"] = INSERT_COIN_SOUNDS
+            elif aq_name == "ChordRunSynth":
+                engine_choices["sound"] = CHORD_RUN_SOUNDS
             entries[aq_name] = {
                 "name": aq_name,
                 "kind": "instrument",
@@ -2632,7 +3203,7 @@ class InstrumentRegistry:
                 "parameters": param_meta(
                     aq_cls.__init__,
                     specs=aq_pspecs,
-                    extra_ranges=_aq_extra_ranges,
+                    extra_ranges=engine_ranges,
                     extra_choices=engine_choices,
                 ),
                 "render_parameters": param_meta(
