@@ -332,6 +332,40 @@ def _register_builtin_stages() -> None:
         )
 
 
+DISALLOWED_PRESET_STAGE_PARAMS: dict[str, dict[str, str]] = {
+    "convolution_reverb": {
+        "ir_path": "use 'preset' or 'ir_name' instead.",
+    },
+    "cabinet_ir": {
+        "ir_path": (
+            "use 'preset' ('1x12_open', '2x12_combo', '4x12_vintage', '8x10_bass') instead."
+        ),
+    },
+}
+
+
+def _check_disallowed_preset_stage_params(
+    stage_type: str,
+    params: dict[str, Any],
+    *,
+    preset_name: str | None = None,
+) -> None:
+    disallowed = DISALLOWED_PRESET_STAGE_PARAMS.get(stage_type)
+    if not disallowed:
+        return
+    for param_name, guidance in disallowed.items():
+        if params.get(param_name) is not None:
+            if preset_name is not None:
+                raise ValueError(
+                    f"Disallowed parameter '{param_name}' for FXChain stage '{stage_type}' "
+                    f"in preset '{preset_name}'; {guidance}"
+                )
+            raise ValueError(
+                f"Invalid parameters for FXChain stage '{stage_type}': "
+                f"Disallowed parameter '{param_name}'; {guidance}"
+            )
+
+
 def _validate_fx_stage_spec(spec: Any) -> None:
     """Validate an FXStageSpec against FX_STAGE_REGISTRY and FXChain stage signatures."""
     FXChain = _get_fx_chain_cls()
@@ -403,11 +437,7 @@ def _validate_fx_stage_spec(spec: Any) -> None:
                 f"Invalid parameters for FXChain stage '{spec.type}': {exc}"
             ) from exc
         return
-    if spec.type == "convolution_reverb" and spec.params.get("ir_path") is not None:
-        raise ValueError(
-            "Invalid parameters for FXChain stage 'convolution_reverb': "
-            "Disallowed parameter 'ir_path'; use 'preset' or 'ir_name' instead."
-        )
+    _check_disallowed_preset_stage_params(spec.type, spec.params)
     chain = FXChain()
     method = getattr(chain, spec.type)
     try:

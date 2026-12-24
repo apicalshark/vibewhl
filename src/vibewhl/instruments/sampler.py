@@ -1458,12 +1458,25 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
         )
 
     @classmethod
-    def from_preset(cls, preset: Preset) -> MultiZoneSampler:
+    def from_preset(
+        cls,
+        preset: Preset,
+        *,
+        allow_external_paths: bool = False,
+        allowed_root: str | Path | None = None,
+    ) -> MultiZoneSampler:
         """Reconstruct a ``MultiZoneSampler`` from a ``Preset`` preserving all zones and settings."""
         if preset.kind != "multi_zone_sampler":
             raise ValueError(
                 f"MultiZoneSampler.from_preset() requires kind='multi_zone_sampler', got '{preset.kind}'."
             )
+        from vibewhl.core.presets import _validate_preset_paths, _validate_preset_source
+
+        _validate_preset_paths(
+            preset,
+            allow_external_paths=allow_external_paths,
+            allowed_root=allowed_root,
+        )
         raw = dict(preset.params)
         zones_raw = raw.pop("zones", [])
         if not isinstance(zones_raw, list):
@@ -1476,7 +1489,28 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                 raise TypeError(
                     f"MultiZoneSampler preset '{preset.name}' zone {idx} must be a mapping."
                 )
-            zones.append(SampleZone(**dict(item)))
+            zone_kwargs = dict(item)
+            src = zone_kwargs.get("source")
+            if src is not None and not isinstance(src, AudioBuffer):
+                validated_source, is_bundled = _validate_preset_source(
+                    str(src),
+                    kind=preset.kind,
+                    preset_name=preset.name,
+                    field_name=f"params.zones[{idx}].source",
+                    allow_external_paths=allow_external_paths,
+                    allowed_root=allowed_root,
+                )
+                if is_bundled:
+                    buf = _resolve_audio_source(
+                        validated_source, allow_filesystem=False
+                    )
+                    zone_kwargs["source"] = buf
+                    zone = SampleZone(**zone_kwargs)
+                    zone.source = validated_source
+                    zones.append(zone)
+                    continue
+                zone_kwargs["source"] = validated_source
+            zones.append(SampleZone(**zone_kwargs))
         return cls(zones, **raw)
 
     def add_zone(self, zone: SampleZone) -> MultiZoneSampler:

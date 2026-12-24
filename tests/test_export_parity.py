@@ -49,7 +49,7 @@ def _install_mock_ffmpeg(
         check: bool = False,
     ) -> subprocess.CompletedProcess[bytes]:
         captured.append((list(cmd), input))
-        Path(cmd[-1]).write_bytes(b"mock-m4a")
+        Path(cmd[-1].removeprefix("file:")).write_bytes(b"mock-m4a")
         return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
     monkeypatch.setattr(

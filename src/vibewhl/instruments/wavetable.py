@@ -322,6 +322,9 @@ def _sample_table(
     return s1
 
 
+_sample_table._is_standard_periodic_linear = True  # type: ignore[attr-defined]
+
+
 def _adsr_curve(
     note_n: int,
     voice_n: int,

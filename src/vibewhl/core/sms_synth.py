@@ -84,6 +84,32 @@ class _Float32STFTPlan:
             np.float32(0.0),
         ).astype(np.float32)
 
+    _FRAME_CHUNK_SIZE: int = 256
+
+    def stft_single_frame(self, x: np.ndarray, frame_idx: int) -> np.ndarray:
+        """Compute a single float32->complex64 STFT frame `(..., n_bins)` without full-buffer FFT."""
+        from scipy import fft as sp_fft
+
+        arr = np.asarray(x, dtype=np.float32)
+        batch_shape = arr.shape[:-1]
+        n_in = min(arr.shape[-1], self.effective_samples)
+        f_idx = min(self.n_frames - 1, max(0, int(frame_idx)))
+        start_pad = f_idx * self.hop_length
+        frame_buf = np.zeros((*batch_shape, self.n_fft), dtype=np.float32)
+        src_start = start_pad - self.pad_left
+        src_end = src_start + self.n_fft
+        valid_s = max(0, src_start)
+        valid_e = min(n_in, src_end)
+        if valid_s < valid_e:
+            dst_s = valid_s - src_start
+            frame_buf[..., dst_s : dst_s + (valid_e - valid_s)] = arr[
+                ..., valid_s:valid_e
+            ]
+        frame_buf *= self.win
+        z_frame = sp_fft.rfft(frame_buf, n=self.n_fft, axis=-1)
+        z_frame *= self.scale
+        return z_frame.astype(np.complex64, copy=False)
+
     def stft_frames(self, x: np.ndarray) -> np.ndarray:
         """Compute float32->complex64 STFT in C-contiguous `(..., n_frames, n_bins)` layout."""
         from scipy import fft as sp_fft
@@ -97,9 +123,21 @@ class _Float32STFTPlan:
         frames = np.lib.stride_tricks.sliding_window_view(x_pad, self.n_fft, axis=-1)[
             ..., :: self.hop_length, :
         ]
-        z = sp_fft.rfft(frames * self.win, n=self.n_fft, axis=-1)
-        z *= self.scale
-        return z.astype(np.complex64, copy=False)
+        n_frames = frames.shape[-2]
+        n_bins = self.n_fft // 2 + 1
+        chunk = self._FRAME_CHUNK_SIZE
+        if n_frames <= chunk:
+            z = sp_fft.rfft(frames * self.win, n=self.n_fft, axis=-1)
+            z *= self.scale
+            return z.astype(np.complex64, copy=False)
+
+        z_out = np.empty((*batch_shape, n_frames, n_bins), dtype=np.complex64)
+        for f0 in range(0, n_frames, chunk):
+            f1 = min(f0 + chunk, n_frames)
+            z_blk = sp_fft.rfft(frames[..., f0:f1, :] * self.win, n=self.n_fft, axis=-1)
+            z_blk *= self.scale
+            z_out[..., f0:f1, :] = z_blk
+        return z_out
 
     def stft(self, x: np.ndarray) -> np.ndarray:
         """Compute float32->complex64 STFT in C-contiguous `(..., n_bins, n_frames)` layout."""
@@ -114,23 +152,26 @@ class _Float32STFTPlan:
         z = np.asarray(spec_frames, dtype=np.complex64)
         batch_shape = z.shape[:-2]
         n_frames = z.shape[-2]
-        inv_frames = sp_fft.irfft(z, n=self.n_fft, axis=-1).astype(
-            np.float32, copy=False
-        )
-        inv_frames *= self.synth_win
-        if self._pad_extra > 0:
-            pad_width = [(0, 0)] * (inv_frames.ndim - 1) + [(0, self._pad_extra)]
-            inv_frames = np.pad(inv_frames, pad_width)
-
         k = self._blocks_per_frame
         hop = self.hop_length
         out_len = self.n_fft + (n_frames - 1) * hop
         alloc_len = (n_frames + k - 1) * hop
         y_acc = np.zeros((*batch_shape, alloc_len), dtype=np.float32)
         y_blocks = y_acc.reshape(*batch_shape, n_frames + k - 1, hop)
-        inv_blocks = inv_frames.reshape(*batch_shape, n_frames, k, hop)
-        for j in range(k):
-            y_blocks[..., j : j + n_frames, :] += inv_blocks[..., :, j, :]
+
+        chunk = self._FRAME_CHUNK_SIZE
+        for f0 in range(0, n_frames, chunk):
+            f1 = min(f0 + chunk, n_frames)
+            inv_blk = sp_fft.irfft(z[..., f0:f1, :], n=self.n_fft, axis=-1).astype(
+                np.float32, copy=False
+            )
+            inv_blk *= self.synth_win
+            if self._pad_extra > 0:
+                pad_width = [(0, 0)] * (inv_blk.ndim - 1) + [(0, self._pad_extra)]
+                inv_blk = np.pad(inv_blk, pad_width)
+            inv_blocks = inv_blk.reshape(*batch_shape, f1 - f0, k, hop)
+            for j in range(k):
+                y_blocks[..., f0 + j : f1 + j, :] += inv_blocks[..., :, j, :]
 
         y_valid = y_acc[..., :out_len]
         inv_norm = (

@@ -3,21 +3,26 @@
 from __future__ import annotations
 
 import copy
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from vibewhl.assembly._session_models import SendRoute, _normalize_sends
 from vibewhl.core.automation import (
     AutomationLane,
+    apply_gain_db_curve,
     apply_pan_automation,
     apply_pan_curve,
     apply_width_automation,
     apply_width_curve,
 )
-from vibewhl.core.buffer import AudioBuffer, PanLaw, PanMode
+from vibewhl.core.buffer import CHANNELS, AudioBuffer, PanLaw, PanMode
 from vibewhl.core.errors import validate_finite_float
 from vibewhl.core.playlist import Clip, PatternClip
 from vibewhl.core.timeline import NoteEvent, Timeline
+
+if TYPE_CHECKING:
+    from vibewhl.assembly.session import Session
 
 
 def _clone_clip_for_attachment(clip: Clip) -> Clip:
@@ -412,3 +417,179 @@ def validate_session_mix_params_helper(session: Any, report: Any) -> None:
                 strictly_positive=True,
                 optional=True,
             )
+
+
+def lookup_send_curve(
+    param_curves: dict[tuple[Any, ...], np.ndarray],
+    owner_kind: str,
+    owner: str,
+    category: str,
+    target: str,
+) -> np.ndarray | None:
+    """Look up a send or send_pan modulation curve with case-insensitive target fallback."""
+    curve = param_curves.get((owner_kind, owner, category, target))
+    if curve is not None:
+        return curve
+    low = str(target).lower()
+    for (k, o, cat, extra), arr in param_curves.items():
+        if (
+            k == owner_kind
+            and o == owner
+            and cat == category
+            and str(extra).lower() == low
+        ):
+            return arr
+    return None
+
+
+def effective_sends_helper(
+    param_curves: dict[tuple[Any, ...], np.ndarray],
+    owner_kind: str,
+    owner: str,
+    configured: Any,
+) -> dict[str, SendRoute]:
+    """Merge configured sends with any implicit send targets referenced by modulation curves."""
+    out = _normalize_sends(configured)
+    existing_lower = {k.lower(): k for k in out}
+    for k, o, category, extra in param_curves:
+        if k == owner_kind and o == owner and category in ("send", "send_pan"):
+            target = str(extra)
+            if target.lower() not in existing_lower:
+                out[target] = SendRoute(target=target, gain_db=0.0)
+                existing_lower[target.lower()] = target
+    return out
+
+
+def apply_trim_param_helper(
+    buf: AudioBuffer,
+    param_curves: dict[tuple[Any, ...], np.ndarray],
+    owner_kind: str,
+    owner: str,
+    static_trim_db: float,
+) -> AudioBuffer:
+    """Apply pre-insert trim_db (or modulated curve) to a Track or Bus buffer."""
+    curve = param_curves.get((owner_kind, owner, "trim_db", None))
+    if curve is None and owner_kind == "track":
+        curve = param_curves.get(("track", owner, "gain_db", None))
+    if curve is not None:
+        return apply_gain_db_curve(buf, curve)
+    return apply_static_gain_db_helper(
+        buf, f"{owner_kind}:{owner}.trim_db", static_trim_db
+    )
+
+
+def apply_fader_param_helper(
+    buf: AudioBuffer,
+    param_curves: dict[tuple[Any, ...], np.ndarray],
+    owner_kind: str,
+    owner: str,
+    static_fader_db: float,
+    vcas: list[Any],
+    tl: Timeline,
+    total: int,
+) -> AudioBuffer:
+    """Apply post-insert fader_db plus any assigned VCA group fader/automation offsets."""
+    curve = param_curves.get((owner_kind, owner, "fader_db", None))
+    if curve is None and owner_kind == "bus":
+        curve = param_curves.get(("bus", owner, "gain_db", None))
+    loc = f"{owner_kind}:{owner}.fader_db"
+    if not vcas:
+        if curve is not None:
+            return apply_gain_db_curve(buf, curve)
+        return apply_static_gain_db_helper(buf, loc, static_fader_db)
+    combined: float | np.ndarray = (
+        curve.astype(np.float64)
+        if curve is not None
+        else validate_finite_float(loc, static_fader_db)
+    )
+    for vca in vcas:
+        v_curve = param_curves.get(("vca", vca.name, "fader_db", None))
+        v_val: float | np.ndarray = (
+            v_curve.astype(np.float64)
+            if v_curve is not None
+            else validate_finite_float(f"vca:{vca.name}.fader_db", vca.fader_db)
+        )
+        if vca.volume_automation is not None and vca.volume_automation.points:
+            v_val = v_val + vca.volume_automation.evaluate(
+                tl, total, default=0.0
+            ).astype(np.float64)
+        combined = combined + v_val
+    if isinstance(combined, np.ndarray):
+        return apply_gain_db_curve(buf, combined)
+    return apply_static_gain_db_helper(buf, loc, combined)
+
+
+def accum_inplace_helper(dst: np.ndarray, src: AudioBuffer) -> None:
+    """Accumulate `src` into `dst` in place up to their shared frame count."""
+    n = min(dst.shape[1], src.num_samples)
+    if n > 0:
+        dst[:, :n] += src.data[:, :n]
+
+
+def route_node_sends_helper(
+    session: Session,
+    *,
+    owner_kind: str,
+    owner_name: str,
+    sends: dict[str, SendRoute],
+    main_buf: AudioBuffer,
+    pre_fader_buf: AudioBuffer | None,
+    post_fader_unpanned: AudioBuffer | None,
+    is_audible: bool,
+    active_buses: set[str],
+    audible_buses: set[str] | None,
+    bus_accum: dict[str, np.ndarray],
+    sidechain_trigger_accum_arr: dict[str, np.ndarray],
+    sidechain_trigger_accum: dict[str, AudioBuffer],
+    cur_bus_contributors: dict[str, set[tuple[str, str]]],
+    cur_sc_contributors: dict[str, set[tuple[str, str]]],
+    param_curves: dict[tuple[Any, ...], np.ndarray],
+    total: int,
+) -> None:
+    """Route all post-fader, pre-fader, and sidechain-only sends for a track or bus."""
+    label = "Track" if owner_kind == "track" else "Bus"
+    for send in sends.values():
+        if owner_kind == "bus" and send.target == "master":
+            continue
+        if session.buses.get(send.target) is None:
+            raise ValueError(
+                f"{label} '{owner_name}' sends to unknown Bus '{send.target}'."
+            )
+        if session._is_effectively_muted("bus", send.target):
+            continue
+        pan_curve = lookup_send_curve(
+            param_curves, owner_kind, owner_name, "send_pan", send.target
+        )
+        has_indep_pan = send.pan is not None or pan_curve is not None
+        if send.pre_fader:
+            assert pre_fader_buf is not None
+            src = pre_fader_buf
+        elif has_indep_pan and post_fader_unpanned is not None:
+            src = post_fader_unpanned
+        else:
+            src = main_buf
+        scaled = apply_send_gain_helper(
+            src,
+            lookup_send_curve(
+                param_curves, owner_kind, owner_name, "send", send.target
+            ),
+            pan_curve,
+            send,
+            session.pan_law,
+        )
+        if send.sidechain_only:
+            cur = sidechain_trigger_accum_arr.get(send.target)
+            if cur is None:
+                cur = np.zeros((CHANNELS, total), dtype=np.float32)
+                sidechain_trigger_accum_arr[send.target] = cur
+            accum_inplace_helper(cur, scaled)
+            sidechain_trigger_accum[send.target] = AudioBuffer(cur)
+            cur_sc_contributors.setdefault(send.target, set()).add(
+                (owner_kind, owner_name)
+            )
+        elif send.target in active_buses and (
+            is_audible
+            or (audible_buses is not None and send.target not in audible_buses)
+        ):
+            accum_inplace_helper(bus_accum[send.target], scaled)
+            cur_bus_contributors[send.target].add((owner_kind, owner_name))

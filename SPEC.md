@@ -155,7 +155,7 @@ vibewhl/
 │       ├── workflow.py             # `create_studio_session()` 4-bus + 2-aux studio console template
 │       ├── _hooks.py               # Typed hook storage breaking `assembly.session` <-> `assembly.dawproject` cycle
 │       ├── _render_plan.py         # Pure-Python `RenderPlan` preflight planner & `MixVariant` descriptors
-│       └── _session_{bounce,buses,export,freeze,inspect,inspect_views,mix_graph,mix_helpers,mod_routes,models,modulation,multiout,preview,preview_window,render,render_export,routing,targets,tracks,typing,validation}.py  # Modular Session mixin decomposition (21 internal modules)
+│       └── _session_{bounce,buses,export,freeze,inspect,inspect_views,mix_graph,mix_helpers,mod_routes,models,modulation,multiout,preview,preview_window,render,render_export,routing,targets,tracks,typing,validation,variants}.py  # Modular Session mixin decomposition (22 internal modules)
 └── tests/
     ├── test_core_fx.py
     ├── test_instruments.py

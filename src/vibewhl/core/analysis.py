@@ -1729,22 +1729,11 @@ def _compute_single_stem_diagnostics(
     )
 
 
-def analyze_stems(
-    stems: Mapping[str, AudioBuffer],
-    *,
-    bus_stems: Mapping[str, AudioBuffer] | None = None,
-) -> tuple[dict[str, StemDiagnostics], list[StemMaskingEntry]]:
-    """Compute per-track/per-bus headroom diagnostics and pairwise 1/3-octave masking matrix."""
-    reports: dict[str, StemDiagnostics] = {}
-    track_names = list(stems.keys())
-    for name, buf in stems.items():
-        reports[name] = _compute_single_stem_diagnostics(name, buf, kind="track")
-    if bus_stems:
-        for b_name, b_buf in bus_stems.items():
-            key = f"bus:{b_name}" if b_name in reports else b_name
-            reports[key] = _compute_single_stem_diagnostics(b_name, b_buf, kind="bus")
-
-    # Pairwise 1/3-octave spectral masking between track stems
+def _compute_stem_masking_matrix(
+    track_names: list[str],
+    reports: Mapping[str, StemDiagnostics],
+) -> list[StemMaskingEntry]:
+    """Compute pairwise 1/3-octave spectral masking between track stems."""
     masking: list[StemMaskingEntry] = []
     pow_vecs: dict[str, np.ndarray] = {}
     db_vecs: dict[str, np.ndarray] = {}
@@ -1801,6 +1790,59 @@ def analyze_stems(
                     max_clash_band_hz=max_clash,
                 )
             )
+    return masking
+
+
+def analyze_stems(
+    stems: Mapping[str, AudioBuffer],
+    *,
+    bus_stems: Mapping[str, AudioBuffer] | None = None,
+    max_workers: int | None = None,
+) -> tuple[dict[str, StemDiagnostics], list[StemMaskingEntry]]:
+    """Compute per-track/per-bus headroom diagnostics and pairwise 1/3-octave masking matrix."""
+    import os
+    from concurrent.futures import Future, ThreadPoolExecutor
+
+    track_names = list(stems.keys())
+    work_items: list[tuple[str, str, AudioBuffer, Literal["track", "bus"]]] = [
+        (name, name, buf, "track") for name, buf in stems.items()
+    ]
+    if bus_stems:
+        seen_track_keys = set(stems.keys())
+        for b_name, b_buf in bus_stems.items():
+            key = f"bus:{b_name}" if b_name in seen_track_keys else b_name
+            work_items.append((key, b_name, b_buf, "bus"))
+
+    workers = (
+        min(len(work_items), min(8, os.cpu_count() or 4))
+        if max_workers is None
+        else max(1, int(max_workers))
+    )
+
+    reports: dict[str, StemDiagnostics] = {}
+    if len(work_items) <= 1 or workers <= 1:
+        for key, stem_name, buf, kind in work_items:
+            reports[key] = _compute_single_stem_diagnostics(stem_name, buf, kind=kind)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            submitted: list[tuple[str, Future[StemDiagnostics]]] = [
+                (
+                    key,
+                    pool.submit(
+                        _compute_single_stem_diagnostics, stem_name, buf, kind=kind
+                    ),
+                )
+                for key, stem_name, buf, kind in work_items
+            ]
+            try:
+                for key, fut in submitted:
+                    reports[key] = fut.result()
+            except BaseException:
+                for _, fut in submitted:
+                    fut.cancel()
+                raise
+
+    masking = _compute_stem_masking_matrix(track_names, reports)
     return reports, masking
 
 

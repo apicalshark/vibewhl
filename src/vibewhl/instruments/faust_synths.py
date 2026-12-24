@@ -2717,9 +2717,14 @@ class Synth(ExpressiveInstrumentMixin):
         render_sr = SAMPLE_RATE * os_factor
         render_samples = total_samples * os_factor
 
+        use_mono_lanes_for_high_sr = bool(render_sr > 96000 and self.num_voices > 0)
         has_global_fx = _has_non_identity_effect(self.dsp_code)
         use_unified_engine = False
-        if has_global_fx and len(channels_present) == 1:
+        if (
+            has_global_fx
+            and len(channels_present) == 1
+            and not use_mono_lanes_for_high_sr
+        ):
             only_ch = channels_present[0]
             only_notes = (
                 [n for n in notes if int(n.channel) == only_ch] if notes else []
@@ -2759,7 +2764,10 @@ class Synth(ExpressiveInstrumentMixin):
             sustain_downs_s = ch_sustain_downs[ch]
             sustain_ups_s = ch_sustain_ups[ch]
 
-            if ch_notes and self._needs_expressive_lanes(ch_notes, ch_pb, tuning):
+            if ch_notes and (
+                use_mono_lanes_for_high_sr
+                or self._needs_expressive_lanes(ch_notes, ch_pb, tuning)
+            ):
                 used_expressive = True
                 audio = self._render_expressive_lanes(
                     ch_notes,

@@ -15,6 +15,8 @@ import os
 import re
 import stat
 import tempfile
+import threading
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -32,6 +34,11 @@ FREEZE_CACHE_VERSION = 3
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _FILE_HASH_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming chunks
+_FILE_HASH_CACHE_MAX_SIZE = 512
+_FILE_HASH_CACHE: OrderedDict[tuple[str, int, int, int, int, int], dict[str, Any]] = (
+    OrderedDict()
+)
+_FILE_HASH_CACHE_LOCK = threading.RLock()
 _IGNORED_COUNTER_NAMES: frozenset[str] = frozenset(
     {
         "calls",
@@ -85,12 +92,34 @@ def _hash_json(payload: Any) -> str:
     return _hash_bytes(encoded)
 
 
+def clear_file_hash_cache() -> None:
+    """Clear the bounded in-process stat-keyed file content hash cache."""
+    with _FILE_HASH_CACHE_LOCK:
+        _FILE_HASH_CACHE.clear()
+
+
 def _hash_file_content(
     path: Path,
     *,
     chunk_size: int = _FILE_HASH_CHUNK_BYTES,
 ) -> dict[str, Any]:
-    """Compute a streaming SHA-256 content hash and byte size for ``path``."""
+    """Compute a streaming SHA-256 content hash and byte size for ``path`` (stat-cached)."""
+    resolved = str(path.resolve())
+    st = path.stat()
+    cache_key = (
+        resolved,
+        int(st.st_dev),
+        int(st.st_ino),
+        int(st.st_size),
+        int(st.st_mtime_ns),
+        int(st.st_ctime_ns),
+    )
+    with _FILE_HASH_CACHE_LOCK:
+        cached = _FILE_HASH_CACHE.get(cache_key)
+        if cached is not None:
+            _FILE_HASH_CACHE.move_to_end(cache_key)
+            return dict(cached)
+
     hasher = hashlib.sha256()
     total_bytes = 0
     with path.open("rb") as handle:
@@ -100,10 +129,16 @@ def _hash_file_content(
                 break
             hasher.update(chunk)
             total_bytes += len(chunk)
-    return {
+    result: dict[str, Any] = {
         "size": total_bytes,
         "sha256": hasher.hexdigest(),
     }
+    with _FILE_HASH_CACHE_LOCK:
+        _FILE_HASH_CACHE[cache_key] = result
+        _FILE_HASH_CACHE.move_to_end(cache_key)
+        while len(_FILE_HASH_CACHE) > _FILE_HASH_CACHE_MAX_SIZE:
+            _FILE_HASH_CACHE.popitem(last=False)
+    return dict(result)
 
 
 def _serialize_path(path: Path) -> dict[str, Any]:
@@ -116,11 +151,10 @@ def _serialize_path(path: Path) -> dict[str, Any]:
 def _hash_audio_buffer(buf: AudioBuffer | None) -> dict[str, Any] | None:
     if buf is None:
         return None
-    arr = np.ascontiguousarray(buf.data, dtype=np.float32)
     return {
-        "shape": list(arr.shape),
+        "shape": [int(buf.data.shape[0]), int(buf.data.shape[1])],
         "sample_rate": int(buf.sample_rate),
-        "sha256": _hash_bytes(arr.tobytes()),
+        "sha256": buf.content_sha256(),
     }
 
 
@@ -169,7 +203,7 @@ def _serialize_value(value: Any, *, _depth: int = 0) -> Any:
         return {
             "ndarray_shape": list(arr.shape),
             "ndarray_dtype": str(arr.dtype),
-            "ndarray_sha256": _hash_bytes(arr.tobytes()),
+            "ndarray_sha256": hashlib.sha256(memoryview(arr)).hexdigest(),
         }
     if isinstance(value, Mapping):
         return {
@@ -291,9 +325,20 @@ def serialize_instrument_state(
     for path_attr in ("sf2_path", "sfz_path", "sample_path", "path"):
         p_val = getattr(inst, path_attr, None)
         if isinstance(p_val, (str, Path)):
-            p = Path(p_val)
-            if p.exists() and p.is_file():
-                payload[f"{path_attr}_content"] = _hash_file_content(p)
+            prev_serialized = attrs.get(path_attr)
+            if (
+                isinstance(prev_serialized, dict)
+                and "size" in prev_serialized
+                and "sha256" in prev_serialized
+            ):
+                payload[f"{path_attr}_content"] = {
+                    "size": prev_serialized["size"],
+                    "sha256": prev_serialized["sha256"],
+                }
+            else:
+                p = Path(p_val)
+                if p.exists() and p.is_file():
+                    payload[f"{path_attr}_content"] = _hash_file_content(p)
     return payload
 
 

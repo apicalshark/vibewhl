@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from vibewhl.core.presets import FXStageSpec, Preset
+from vibewhl.fx._descriptors import _check_disallowed_preset_stage_params
 from vibewhl.fx.chain import (
     ALLOWED_PRESET_STAGES,
     FX_STAGE_REGISTRY,
@@ -125,11 +126,9 @@ def _validate_stage_params(
             )
         validated[key] = value
 
-    if stage_type == "convolution_reverb" and validated.get("ir_path") is not None:
-        raise ValueError(
-            f"Disallowed parameter 'ir_path' for FXChain stage 'convolution_reverb' in preset '{preset_name}'; "
-            "use 'preset' or 'ir_name' instead."
-        )
+    _check_disallowed_preset_stage_params(
+        stage_type, validated, preset_name=preset_name
+    )
 
     sig = inspect.signature(method)
     has_var_kw = any(

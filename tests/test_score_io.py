@@ -330,6 +330,47 @@ def test_mxl_security_limits_and_malformed_archives(
     with pytest.raises(ValueError, match="Disallowed XML"):
         import_musicxml(entity_zip)
 
+    # 5b. BOM-less UTF-16-BE, UTF-16-LE, UTF-16 with BOM, and UTF-8 internal DTD entities rejected
+    entity_xml = (
+        '<?xml version="1.0" encoding="{enc}"?>\n'
+        "<!DOCTYPE score-partwise [\n"
+        '  <!ENTITY marker "INERT_ENTITY_EXPANDED">\n'
+        "]>\n"
+        '<score-partwise version="3.1">\n'
+        "  <work><work-title>&marker;</work-title></work>\n"
+        '  <part-list><score-part id="P1"><part-name>P1</part-name></score-part></part-list>\n'
+        '  <part id="P1"><measure number="1"/></part>\n'
+        "</score-partwise>\n"
+    )
+    for enc_label, py_enc in (
+        ("UTF-16BE", "utf-16-be"),
+        ("UTF-16LE", "utf-16-le"),
+        ("UTF-16", "utf-16"),
+        ("UTF-8", "utf-8"),
+    ):
+        payload = entity_xml.format(enc=enc_label).encode(py_enc)
+        sample_path = tmp_path / f"entity_{py_enc}.musicxml"
+        sample_path.write_bytes(payload)
+        with pytest.raises(ValueError, match="Disallowed XML"):
+            score_io.import_score(sample_path)
+        with pytest.raises(ValueError, match="Disallowed XML"):
+            import_musicxml(sample_path)
+    with pytest.raises(ValueError, match="Disallowed XML"):
+        parse_musicxml(entity_xml.format(enc="UTF-8"))
+
+    # 5c. .mxl META-INF/container.xml with BOM-less UTF-16-BE internal DTD rejected
+    bad_container_zip = tmp_path / "bad_container.mxl"
+    bad_container_xml = (
+        '<?xml version="1.0" encoding="UTF-16BE"?>'
+        '<!DOCTYPE container [<!ENTITY x "y">]>'
+        '<container><rootfiles><rootfile full-path="score.musicxml"/></rootfiles></container>'
+    ).encode("utf-16-be")
+    with zipfile.ZipFile(bad_container_zip, "w") as zf:
+        zf.writestr("META-INF/container.xml", bad_container_xml)
+        zf.writestr("score.musicxml", "<score-partwise/>")
+    with pytest.raises(ValueError, match="Disallowed XML"):
+        import_musicxml(bad_container_zip)
+
     # 6. Member count limit exceeded
     monkeypatch.setattr(score_io, "_MAX_MXL_MEMBERS", 3)
     many_zip = tmp_path / "many.mxl"

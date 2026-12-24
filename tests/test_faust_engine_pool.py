@@ -363,8 +363,11 @@ def test_single_channel_cold_render_incurs_one_pool_miss(factory) -> None:
     buf = synth.render(notes, duration_seconds=0.5)
     assert buf.data.shape == (2, SAMPLE_RATE // 2)
     stats = get_faust_engine_pool_stats()
-    assert stats["misses"] == 1
-    assert stats["size"] == 1
+    # Synths defaulting to 4x oversampling (>96 kHz) route polyphonic voices through
+    # pooled monophonic lanes + a single global effect engine (2 pool entries).
+    expected_entries = 2 if synth.oversample >= 4 else 1
+    assert stats["misses"] == expected_entries
+    assert stats["size"] == expected_entries
 
 
 @pytest.mark.parametrize(
@@ -391,10 +394,11 @@ def test_unified_single_channel_matches_split_engine_reference(factory) -> None:
         NoteEvent(pitch=67, start_beat=0.25, duration_beats=0.5, velocity=90),
     ]
 
-    # Unified single-channel render (1 miss)
+    # Unified single-channel render (1 miss at <=96 kHz; 2 misses at 4x via mono lanes + global FX)
     clear_faust_engine_pool()
     unified = synth.render(notes, duration_seconds=0.75)
-    assert get_faust_engine_pool_stats()["misses"] == 1
+    expected_misses = 2 if synth.oversample >= 4 else 1
+    assert get_faust_engine_pool_stats()["misses"] == expected_misses
 
     # Split-engine reference forced via neutral CC11=127 (scaling factor 1.0) on DSP without cc11 hslider
     clear_faust_engine_pool()
@@ -484,8 +488,9 @@ def test_release_length_changes_reuse_pool_and_preserve_tails() -> None:
         tail_rms_values.append(float(np.sqrt(np.mean(seg**2))))
 
     stats = get_faust_engine_pool_stats()
-    assert stats["misses"] == 1
-    assert stats["hits"] == 3
+    # Default 4x SubtractiveSynth uses 1 pooled mono voice engine + 1 pooled global effect engine
+    assert stats["misses"] == 2
+    assert stats["hits"] == 6
     # Strictly increasing release tail energy as amp_release grows from 0.1s to 0.4s
     assert (
         tail_rms_values[0]

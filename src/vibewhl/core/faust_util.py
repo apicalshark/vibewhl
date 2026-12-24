@@ -192,6 +192,8 @@ class FaustEnginePool:
             proc.group_voices = key.group_voices
             if key.sample_rate > 96000:
                 proc.dynamic_voices = False
+        if hasattr(proc, "compile_flags"):
+            proc.compile_flags = ["-ftz", "2"]
         proc.compile()
         raw_descs = proc.get_parameters_description()
         params_desc = tuple(dict(d) for d in raw_descs)

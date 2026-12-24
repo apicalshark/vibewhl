@@ -377,20 +377,25 @@ class _SessionValidationMixin(_SessionMixinHost):
                         ),
                         hint=f"Call freeze_track('{name}') to refresh or unfreeze_track('{name}').",
                     )
-                elif (
-                    fs.fingerprint is not None
-                    and fs.fingerprint
-                    != track_freeze_fingerprint(cast("Session", self), track, fs.mode)
-                ):
-                    report.add_warning(
-                        code="stale_frozen_track",
-                        location=f"track:{name}",
-                        message=(
-                            f"Frozen track '{name}' (mode={fs.mode!r}) has modified source/FX "
-                            "inputs since it was frozen."
-                        ),
-                        hint=f"Call freeze_track('{name}') to refresh or unfreeze_track('{name}').",
+                elif fs.fingerprint is not None:
+                    cur_fp = track_freeze_fingerprint(
+                        cast("Session", self), track, fs.mode
                     )
+                    validated_fps = getattr(
+                        self, "_last_validated_freeze_fingerprints", None
+                    )
+                    if isinstance(validated_fps, dict):
+                        validated_fps[name] = (id(fs), cur_fp)
+                    if fs.fingerprint != cur_fp:
+                        report.add_warning(
+                            code="stale_frozen_track",
+                            location=f"track:{name}",
+                            message=(
+                                f"Frozen track '{name}' (mode={fs.mode!r}) has modified source/FX "
+                                "inputs since it was frozen."
+                            ),
+                            hint=f"Call freeze_track('{name}') to refresh or unfreeze_track('{name}').",
+                        )
                 if fs.cache_path is not None and not fs.cache_path.is_file():
                     report.add_warning(
                         code="missing_freeze_cache",

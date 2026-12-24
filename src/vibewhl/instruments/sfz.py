@@ -1305,13 +1305,15 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                 raise RuntimeError(
                     f"Cannot decode SFZ sample '{resolved_sample}' with soundfile and 'ffmpeg' was not found on PATH."
                 ) from None
+            from vibewhl.core._m4a import _safe_ffmpeg_file_arg
+
             proc = subprocess.run(
                 [
                     ffmpeg_bin,
                     "-v",
                     "error",
                     "-i",
-                    str(resolved_sample),
+                    _safe_ffmpeg_file_arg(resolved_sample),
                     "-f",
                     "f32le",
                     "-acodec",

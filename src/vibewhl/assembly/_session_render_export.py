@@ -12,7 +12,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from vibewhl.assembly._session_models import (
     _resolve_contained_stem_path,
@@ -25,8 +25,9 @@ from vibewhl.core.analysis import (
     ReportDiff,
     StemDiagnostics,
     StemMaskingEntry,
+    _compute_single_stem_diagnostics,
+    _compute_stem_masking_matrix,
     analyze_audio,
-    analyze_stems,
     compare_reports,
 )
 from vibewhl.core.buffer import (
@@ -342,10 +343,22 @@ def _stage_and_publish_render_outputs(
                     diff_stage_path = None
             return rep, diff_obj, diff_stage_path
 
-        def _stage_stem_diagnostics() -> tuple[
-            dict[str, StemDiagnostics], list[StemMaskingEntry]
-        ]:
-            s_reps, m_mat = analyze_stems(rendered_stems, bus_stems=rendered_buses)
+        stem_diag_items: list[
+            tuple[str, str, AudioBuffer, Literal["track", "bus"]]
+        ] = []
+        if staged_stem_diag is not None:
+            stem_diag_items.extend(
+                (name, name, buf, "track") for name, buf in rendered_stems.items()
+            )
+            seen_track_keys = set(rendered_stems.keys())
+            for b_name, b_buf in rendered_buses.items():
+                key = f"bus:{b_name}" if b_name in seen_track_keys else b_name
+                stem_diag_items.append((key, b_name, b_buf, "bus"))
+
+        def _write_staged_stem_diagnostics(
+            s_reps: dict[str, StemDiagnostics],
+        ) -> tuple[dict[str, StemDiagnostics], list[StemMaskingEntry]]:
+            m_mat = _compute_stem_masking_matrix(list(rendered_stems.keys()), s_reps)
             payload = {
                 "third_octave_centers_hz": list(ISO_THIRD_OCTAVE_CENTERS_HZ),
                 "stems": {k: v.to_dict() for k, v in s_reps.items()},
@@ -362,7 +375,7 @@ def _stage_and_publish_render_outputs(
             total_tasks = (
                 len(export_tasks)
                 + (1 if staged_report is not None else 0)
-                + (1 if staged_stem_diag is not None else 0)
+                + len(stem_diag_items)
             )
             if total_tasks <= 1:
                 for task in export_tasks:
@@ -370,7 +383,13 @@ def _stage_and_publish_render_outputs(
                 if staged_report is not None:
                     report_obj, report_diff_obj, staged_report_diff = _stage_report()
                 if staged_stem_diag is not None:
-                    stem_reports_obj, masking_matrix_obj = _stage_stem_diagnostics()
+                    s_reps: dict[str, StemDiagnostics] = {
+                        key: _compute_single_stem_diagnostics(stem_name, buf, kind=kind)
+                        for key, stem_name, buf, kind in stem_diag_items
+                    }
+                    stem_reports_obj, masking_matrix_obj = (
+                        _write_staged_stem_diagnostics(s_reps)
+                    )
             else:
                 max_workers = min(total_tasks, min(8, os.cpu_count() or 4))
                 with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -391,24 +410,22 @@ def _stage_and_publish_render_outputs(
                         if staged_report is not None
                         else None
                     )
-                    stem_diag_future: (
-                        Future[
-                            tuple[
-                                dict[str, StemDiagnostics],
-                                list[StemMaskingEntry],
-                            ]
-                        ]
-                        | None
-                    ) = (
-                        pool.submit(_stage_stem_diagnostics)
-                        if staged_stem_diag is not None
-                        else None
-                    )
+                    stem_diag_futures: list[tuple[str, Future[StemDiagnostics]]] = [
+                        (
+                            key,
+                            pool.submit(
+                                _compute_single_stem_diagnostics,
+                                stem_name,
+                                buf,
+                                kind=kind,
+                            ),
+                        )
+                        for key, stem_name, buf, kind in stem_diag_items
+                    ]
                     all_futures: list[Future[Any]] = list(futures)
                     if report_future is not None:
                         all_futures.append(report_future)
-                    if stem_diag_future is not None:
-                        all_futures.append(stem_diag_future)
+                    all_futures.extend(fut for _, fut in stem_diag_futures)
                     try:
                         for fut in futures:
                             fut.result()
@@ -418,11 +435,13 @@ def _stage_and_publish_render_outputs(
                                 report_diff_obj,
                                 staged_report_diff,
                             ) = report_future.result()
-                        if stem_diag_future is not None:
-                            (
-                                stem_reports_obj,
-                                masking_matrix_obj,
-                            ) = stem_diag_future.result()
+                        if staged_stem_diag is not None:
+                            s_reps = {
+                                key: fut.result() for key, fut in stem_diag_futures
+                            }
+                            stem_reports_obj, masking_matrix_obj = (
+                                _write_staged_stem_diagnostics(s_reps)
+                            )
                     except BaseException:
                         for fut in all_futures:
                             fut.cancel()

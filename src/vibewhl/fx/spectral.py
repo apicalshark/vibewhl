@@ -45,13 +45,13 @@ def spectral_freeze(
 
     dry = buf.data.astype(np.float32, copy=False)
     plan = _Float32STFTPlan(n_fft=fft_size, hop_length=hop, n_samples=buf.num_samples)
-    z = plan.stft_frames(dry)  # (2, n_frames, n_bins)
-    n_frames = z.shape[1]
-    n_bins = z.shape[2]
+    n_frames = plan.n_frames
+    n_bins = fft_size // 2 + 1
     frame_idx = min(n_frames - 1, max(0, round(pos * (n_frames - 1))))
 
-    frozen_mag = np.abs(z[:, frame_idx, :])[:, np.newaxis, :]  # (2, 1, n_bins)
-    base_phase = np.angle(z[:, frame_idx, :])[:, np.newaxis, :]
+    z_frame = plan.stft_single_frame(dry, frame_idx)  # (2, n_bins)
+    frozen_mag = np.abs(z_frame)[:, np.newaxis, :]  # (2, 1, n_bins)
+    base_phase = np.angle(z_frame)[:, np.newaxis, :]
     omega = (2.0 * np.pi * np.arange(n_bins, dtype=np.float32) * float(hop)) / float(
         fft_size
     )
@@ -62,9 +62,13 @@ def spectral_freeze(
         jitter = rng.uniform(-np.pi, np.pi, size=(2, n_frames, n_bins)).astype(
             np.float32
         )
-        phase = phase + np.float32(prand) * jitter
+        phase += np.float32(prand) * jitter
 
-    z_out = (frozen_mag * np.exp(1j * phase)).astype(np.complex64)
+    z_out = np.empty((2, n_frames, n_bins), dtype=np.complex64)
+    np.cos(phase, out=z_out.real)
+    np.sin(phase, out=z_out.imag)
+    z_out.real *= frozen_mag
+    z_out.imag *= frozen_mag
     wet = plan.istft_frames(z_out)
     return _blend(dry, wet, m)
 
@@ -95,31 +99,37 @@ def spectral_blur(
     dry = buf.data.astype(np.float32, copy=False)
     plan = _Float32STFTPlan(n_fft=fft_size, hop_length=hop, n_samples=buf.num_samples)
     z = plan.stft_frames(dry)  # (2, n_frames, n_bins)
-    mag = np.abs(z)
-    phase = np.angle(z)
+    orig_mag = np.abs(z)
+    mag = orig_mag
 
-    # Time-axis exponential smoothing (forward + backward average for symmetric blur)
+    # Time-axis exponential smoothing via SciPy C lfilter matching exact y[:, 0, :] = mag[:, 0, :]
     if t_blur > 0.0 and z.shape[1] > 1:
-        alpha = float(np.clip(0.15 + 0.83 * t_blur, 0.0, 0.985))
-        sm = mag.copy()
-        for t in range(1, sm.shape[1]):
-            sm[:, t, :] = alpha * sm[:, t - 1, :] + (1.0 - alpha) * sm[:, t, :]
-        mag = sm
+        from scipy import signal
 
-    # Frequency-axis box/triangular smoothing
+        alpha = float(np.clip(0.15 + 0.83 * t_blur, 0.0, 0.985))
+        b_iir = np.array([1.0 - alpha], dtype=np.float32)
+        a_iir = np.array([1.0, -alpha], dtype=np.float32)
+        zi = np.float32(alpha) * mag[:, 0:1, :]
+        mag, _ = signal.lfilter(b_iir, a_iir, mag, axis=1, zi=zi)
+
+    # Frequency-axis Hann smoothing via SciPy C convolve1d (nearest == edge padding)
     if f_blur > 0.0 and z.shape[2] > 3:
+        from scipy import ndimage
+
         radius = max(1, round(f_blur * 12.0))
         k_size = 2 * radius + 1
         kernel = np.hanning(k_size + 2)[1:-1].astype(np.float32)
         kernel /= float(np.sum(kernel))
-        pad_mag = np.pad(mag, ((0, 0), (0, 0), (radius, radius)), mode="edge")
-        blurred = np.zeros_like(mag)
-        for i in range(k_size):
-            blurred += kernel[i] * pad_mag[:, :, i : i + mag.shape[2]]
-        mag = blurred
+        mag = ndimage.convolve1d(mag, kernel, axis=-1, mode="nearest")
 
-    z_out = (mag * np.exp(1j * phase)).astype(np.complex64)
-    wet = plan.istft_frames(z_out)
+    # Direct Cartesian magnitude rescaling (preserves exact phase without angle/exp round-trip)
+    zero_mask = orig_mag <= np.float32(1e-12)
+    safe_denom = np.where(zero_mask, np.float32(1.0), orig_mag)
+    scale = np.where(zero_mask, np.float32(0.0), mag / safe_denom)
+    z *= scale
+    if np.any(zero_mask):
+        z.real[zero_mask] = mag[zero_mask]
+    wet = plan.istft_frames(z)
     return _blend(dry, wet, m)
 
 
@@ -166,18 +176,19 @@ def spectral_resonator(
         weight = np.float32(1.0 / (k**0.35))
         mask = np.maximum(mask, peak * weight)
 
-    z_res = z * mask[np.newaxis, np.newaxis, :]
-    if dec > 0.0 and z_res.shape[1] > 1:
-        fb = np.float32(dec * 0.92)
-        out = z_res.copy()
-        for t in range(1, out.shape[1]):
-            out[:, t, :] = out[:, t, :] + fb * out[:, t - 1, :]
-        z_res = out
+    z *= mask[np.newaxis, np.newaxis, :]
+    if dec > 0.0 and z.shape[1] > 1:
+        from scipy import signal
 
-    wet = plan.istft_frames(z_res.astype(np.complex64))
-    # Gentle RMS normalization so resonance doesn't explode
-    dry_rms = float(np.sqrt(np.mean(dry.astype(np.float64) ** 2)))
-    wet_rms = float(np.sqrt(np.mean(wet.astype(np.float64) ** 2)))
+        fb = np.float32(dec * 0.92)
+        b_iir = np.array([1.0], dtype=np.float32)
+        a_iir = np.array([1.0, -fb], dtype=np.float32)
+        z = signal.lfilter(b_iir, a_iir, z, axis=1).astype(np.complex64, copy=False)
+
+    wet = plan.istft_frames(z)
+    # Gentle RMS normalization accumulating squared float32 samples in float64 without full float64 copy
+    dry_rms = float(np.sqrt(np.mean(np.square(dry), dtype=np.float64)))
+    wet_rms = float(np.sqrt(np.mean(np.square(wet), dtype=np.float64)))
     if dry_rms > 1e-8 and wet_rms > dry_rms * 2.0:
         wet = wet * np.float32((dry_rms * 2.0) / wet_rms)
     return _blend(dry, wet, m)
@@ -214,18 +225,26 @@ def spectral_gate(
     plan = _Float32STFTPlan(n_fft=fft_size, hop_length=hop, n_samples=buf.num_samples)
     z = plan.stft_frames(dry)
     mag = np.abs(z)
-    mag_db = 20.0 * np.log10(np.maximum(mag, np.float32(1e-7)))
-    below = np.maximum(np.float32(0.0), np.float32(thresh_db) - mag_db)
-    atten_db = below * np.float32(1.0 - 1.0 / rat)
-    gain = np.power(np.float32(10.0), -atten_db / np.float32(20.0)).astype(np.float32)
+    thresh_lin = np.float32(10.0 ** (thresh_db / 20.0))
+    exp_p = np.float32(1.0 - 1.0 / rat)
+    gain = np.ones_like(mag)
+    if thresh_lin > np.float32(1e-7) and exp_p > np.float32(0.0):
+        below_mask = mag < thresh_lin
+        if np.any(below_mask):
+            ratio_lin = np.maximum(mag[below_mask], np.float32(1e-7)) / thresh_lin
+            gain[below_mask] = np.power(ratio_lin, exp_p)
 
     if sm > 0.0 and gain.shape[1] > 1:
-        a = np.float32(sm)
-        one_m_a = np.float32(1.0 - sm)
-        for t in range(1, gain.shape[1]):
-            gain[:, t, :] = a * gain[:, t - 1, :] + one_m_a * gain[:, t, :]
+        from scipy import signal
 
-    wet = plan.istft_frames((z * gain).astype(np.complex64))
+        a = np.float32(sm)
+        b_iir = np.array([1.0 - sm], dtype=np.float32)
+        a_iir = np.array([1.0, -sm], dtype=np.float32)
+        zi = a * gain[:, 0:1, :]
+        gain, _ = signal.lfilter(b_iir, a_iir, gain, axis=1, zi=zi)
+
+    z *= gain
+    wet = plan.istft_frames(z)
     return _blend(dry, wet, m)
 
 

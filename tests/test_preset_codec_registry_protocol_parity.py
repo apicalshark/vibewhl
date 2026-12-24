@@ -430,7 +430,9 @@ def test_granular_synth_roundtrip_and_protocol_parity(tmp_path: Path) -> None:
     p = preset_from_instrument(gran, name="my_grain")
     assert p.kind == "granular"
     saved = save_preset(p, tmp_path / "my_grain.json")
-    reloaded = build_instrument_from_preset(load_preset(saved), allow_custom_dsp=False)
+    reloaded = build_instrument_from_preset(
+        load_preset(saved), allow_custom_dsp=False, allowed_root=tmp_path
+    )
     assert type(reloaded) is GranularSynth
     assert reloaded.source == str(wav_path)
     assert reloaded.root_note == 62
@@ -555,7 +557,9 @@ def test_multizone_sampler_roundtrip_and_session_targets(tmp_path: Path) -> None
     p = preset_from_instrument(mz, name="my_multizone")
     assert p.kind == "multi_zone_sampler"
     saved = save_preset(p, tmp_path / "my_multizone.json")
-    reloaded = build_instrument_from_preset(load_preset(saved), allow_custom_dsp=False)
+    reloaded = build_instrument_from_preset(
+        load_preset(saved), allow_custom_dsp=False, allowed_root=tmp_path
+    )
     assert type(reloaded) is MultiZoneSampler
     assert len(reloaded.zones) == 3
     assert reloaded.zones[0].lokey == 0

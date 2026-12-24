@@ -151,7 +151,8 @@ def test_save_m4a_default_no_trim_and_explicit_trim_warns(
 
     def _mock_run(cmd, *, input=b"", **_kwargs) -> subprocess.CompletedProcess[bytes]:
         captured_pcm.append(input)
-        Path(cmd[-1]).write_bytes(b"mock-m4a")
+        assert cmd[-1].startswith("file:")
+        Path(cmd[-1].removeprefix("file:")).write_bytes(b"mock-m4a")
         return subprocess.CompletedProcess(
             args=cmd, returncode=0, stdout=b"", stderr=b""
         )
@@ -199,7 +200,8 @@ def test_session_render_m4a_default_preserves_loudness_and_explicit_trim_reports
 
     def _mock_run(cmd, *, input=b"", **_kwargs) -> subprocess.CompletedProcess[bytes]:
         captured_pcm.append(input)
-        Path(cmd[-1]).write_bytes(b"mock-m4a")
+        assert cmd[-1].startswith("file:")
+        Path(cmd[-1].removeprefix("file:")).write_bytes(b"mock-m4a")
         return subprocess.CompletedProcess(
             args=cmd, returncode=0, stdout=b"", stderr=b""
         )
@@ -301,3 +303,104 @@ def test_session_render_export_m4a(tmp_path: Path) -> None:
     assert bundle.mix_m4a_path.exists()
     assert bundle.mix_m4a_path.name == "mix.m4a"
     assert bundle.mix_m4a_path.stat().st_size > 0
+
+
+def test_media_subprocess_path_normalization_blocks_flag_and_protocol_injection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Security (CWE-88): leading-hyphen and protocol-like paths never reach ffmpeg/players raw."""
+    import io
+
+    from vibewhl.core._m4a import _safe_ffmpeg_file_arg, _safe_player_file_arg
+    from vibewhl.core.playback import _build_player_command
+    from vibewhl.core.stream import AudioStreamReader, AudioStreamWriter
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    # NUL bytes are always rejected
+    with pytest.raises(ValueError, match="Invalid local file path"):
+        _safe_player_file_arg("bad\x00.wav")
+    with pytest.raises(ValueError, match="Invalid local file path"):
+        _safe_ffmpeg_file_arg("bad\x00.m4a")
+
+    buf = AudioBuffer(np.zeros((2, 480), dtype=np.float32), sample_rate=SAMPLE_RATE)
+
+    # 1. AudioBuffer.save_m4a with -version.m4a and pipe:1
+    seen_run_cmds: list[list[str]] = []
+
+    def _mock_run(cmd, **_kwargs) -> subprocess.CompletedProcess[bytes]:
+        seen_run_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout=b"", stderr=b""
+        )
+
+    monkeypatch.setattr(subprocess, "run", _mock_run)
+    for tricky in ("-version.m4a", "pipe:1"):
+        buf.save_m4a(Path(tricky))
+        cmd = seen_run_cmds[-1]
+        assert tricky not in cmd
+        assert cmd[-1] == f"file:{(tmp_path / tricky).resolve()}"
+
+    # 2. AudioStreamWriter and AudioStreamReader with tricky filenames
+    seen_popen_cmds: list[list[str]] = []
+
+    class _DummyProc:
+        def __init__(self, cmd: list[str]) -> None:
+            self.cmd = cmd
+            self.stdin = io.BytesIO()
+            self.stdout = io.BytesIO(b"")
+            self.stderr = io.BytesIO(b"")
+            self.returncode = 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+        def poll(self) -> int:
+            return 0
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            pass
+
+    def _mock_popen(cmd, **_kwargs) -> _DummyProc:
+        seen_popen_cmds.append(list(cmd))
+        return _DummyProc(list(cmd))
+
+    monkeypatch.setattr(subprocess, "Popen", _mock_popen)
+
+    for tricky in ("-version.m4a", "pipe:1"):
+        with AudioStreamWriter(Path(tricky), format="m4a") as w:
+            w.write(buf)
+        cmd = seen_popen_cmds[-1]
+        assert tricky not in cmd
+        assert cmd[-1] == f"file:{(tmp_path / tricky).resolve()}"
+
+    concat_file = tmp_path / "concat:demo.m4a"
+    concat_file.write_bytes(b"not-a-valid-native-audio")
+    with AudioStreamReader(Path("concat:demo.m4a"), allow_ffmpeg=True) as r:
+        r.read_array(64)
+    reader_cmd = seen_popen_cmds[-1]
+    assert "concat:demo.m4a" not in reader_cmd
+    idx_i = reader_cmd.index("-i")
+    assert reader_cmd[idx_i + 1] == f"file:{concat_file.resolve()}"
+
+    # 3. _build_player_command for ffplay, afplay, paplay, aplay
+    tricky_wav = Path("-version.wav")
+    expected_abs = str((tmp_path / tricky_wav).resolve())
+
+    ffplay_cmd = _build_player_command("ffplay", tricky_wav)
+    assert "-version.wav" not in ffplay_cmd
+    assert ffplay_cmd[-1] == f"file:{expected_abs}"
+
+    afplay_cmd = _build_player_command("afplay", tricky_wav)
+    assert "-version.wav" not in afplay_cmd
+    assert afplay_cmd[-1] == expected_abs
+
+    for backend in ("paplay", "aplay"):
+        cmd = _build_player_command(backend, tricky_wav)
+        assert "-version.wav" not in cmd
+        assert "--" in cmd
+        assert cmd[cmd.index("--") + 1] == expected_abs
