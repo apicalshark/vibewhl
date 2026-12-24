@@ -37,6 +37,7 @@ if TYPE_CHECKING:
         build_midi_fx_chain_from_preset,
         preset_from_fx_chain,
         preset_from_instrument,
+        preset_from_midi_fx_chain,
     )
     from vibewhl.assembly.registry import (
         InstrumentRegistry,
@@ -113,6 +114,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "midi_fx_catalog": "vibewhl.assembly.catalog",
     "preset_from_fx_chain": "vibewhl.assembly.presets",
     "preset_from_instrument": "vibewhl.assembly.presets",
+    "preset_from_midi_fx_chain": "vibewhl.assembly.presets",
     "replace_drums": "vibewhl.assembly.drum_replace",
     "replace_session_drums": "vibewhl.assembly.drum_replace",
     "separate_session_stems": "vibewhl.assembly.drum_replace",
@@ -155,6 +157,7 @@ __all__ = [
     "midi_fx_catalog",
     "preset_from_fx_chain",
     "preset_from_instrument",
+    "preset_from_midi_fx_chain",
     "replace_drums",
     "replace_session_drums",
     "separate_session_stems",

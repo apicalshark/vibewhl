@@ -33,21 +33,39 @@ class _SessionInspectMixin(_SessionMixinHost):
             out: dict[str, Any] = {}
             for key, val in sends.items():
                 if isinstance(val, SendRoute):
-                    out[str(key)] = {
+                    entry: dict[str, Any] = {
                         "target": val.target or str(key),
                         "gain_db": val.gain_db,
                         "pre_fader": val.pre_fader,
                         "sidechain_only": val.sidechain_only,
                         "pan": val.pan,
                     }
+                    if getattr(val, "pan_mode", "balance") != "balance":
+                        entry["pan_mode"] = val.pan_mode
+                    if getattr(val, "pan_law", None) is not None:
+                        entry["pan_law"] = val.pan_law
+                    if getattr(val, "pan_l", None) is not None:
+                        entry["pan_l"] = val.pan_l
+                    if getattr(val, "pan_r", None) is not None:
+                        entry["pan_r"] = val.pan_r
+                    out[str(key)] = entry
                 elif hasattr(val, "target") and hasattr(val, "gain_db"):
-                    out[str(key)] = {
+                    entry = {
                         "target": str(val.target),
                         "gain_db": float(val.gain_db),
                         "pre_fader": bool(getattr(val, "pre_fader", False)),
                         "sidechain_only": bool(getattr(val, "sidechain_only", False)),
                         "pan": getattr(val, "pan", None),
                     }
+                    if getattr(val, "pan_mode", "balance") != "balance":
+                        entry["pan_mode"] = val.pan_mode
+                    if getattr(val, "pan_law", None) is not None:
+                        entry["pan_law"] = val.pan_law
+                    if getattr(val, "pan_l", None) is not None:
+                        entry["pan_l"] = val.pan_l
+                    if getattr(val, "pan_r", None) is not None:
+                        entry["pan_r"] = val.pan_r
+                    out[str(key)] = entry
                 else:
                     out[str(key)] = copy.deepcopy(val)
             return out

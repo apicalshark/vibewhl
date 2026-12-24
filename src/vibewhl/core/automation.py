@@ -512,8 +512,8 @@ def apply_pan_automation(
     *,
     mode: PanMode = "balance",
     pan_law: PanLaw = "-3db_compensated",
-    pan_l: float | None = None,
-    pan_r: float | None = None,
+    pan_l: float | np.ndarray | None = None,
+    pan_r: float | np.ndarray | None = None,
 ) -> AudioBuffer:
     """Apply a pan automation lane (`-1.0..+1.0`) sample-accurately to `buf`."""
     if buf.num_samples == 0 or not lane.points:
@@ -572,8 +572,8 @@ def apply_pan_curve(
     *,
     mode: PanMode = "balance",
     pan_law: PanLaw = "-3db_compensated",
-    pan_l: float | None = None,
-    pan_r: float | None = None,
+    pan_l: float | np.ndarray | None = None,
+    pan_r: float | np.ndarray | None = None,
 ) -> AudioBuffer:
     """Apply a sample-rate pan curve to `buf` with configurable mode and pan law."""
     if buf.num_samples == 0:

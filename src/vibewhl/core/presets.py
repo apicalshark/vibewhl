@@ -393,6 +393,23 @@ def preset_from_midi_fx_chain(
     return chain.to_preset(name=name, tags=tags)
 
 
+def build_midi_fx_chain_from_preset(preset: Preset) -> MidiFXChain:
+    """Instantiate a ``MidiFXChain`` from a ``kind='midi_fx_chain'`` Preset."""
+    if preset.kind != "midi_fx_chain":
+        from vibewhl.core.errors import ParameterValidationError
+
+        raise ParameterValidationError(
+            f"Expected kind='midi_fx_chain' Preset, got kind={preset.kind!r}.",
+            parameter="kind",
+            value=preset.kind,
+        )
+    from vibewhl.core._hooks import get_midi_fx_factory
+
+    factory: Any = get_midi_fx_factory()
+    chain: MidiFXChain = factory.from_preset(preset)
+    return chain
+
+
 def preset_from_instrument(
     instrument: Any,
     name: str | None = None,
@@ -455,7 +472,6 @@ _COMPAT_ASSEMBLY_EXPORTS: frozenset[str] = frozenset(
         "_fx_chain_to_specs",
         "build_fx_chain_from_preset",
         "build_instrument_from_preset",
-        "build_midi_fx_chain_from_preset",
         "fx_chain_to_specs",
         "preset_from_fx_chain",
     }

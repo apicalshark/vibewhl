@@ -190,7 +190,7 @@ def _fx_chain_to_specs(chain: FXChain) -> list[FXStageSpec]:
         ):
             rack_preset = stage.processor.to_preset(name=stage.name)
             serialized_params: dict[str, Any] = {
-                "rack_preset": rack_preset.model_dump(mode="json")
+                "rack": rack_preset.model_dump(mode="json")
             }
         else:
             serialized_params = {
@@ -246,12 +246,18 @@ def _build_chain_from_specs(specs: list[FXStageSpec], preset_name: str) -> FXCha
         if (
             stage_type == "effect_rack"
             and isinstance(stage.params, Mapping)
-            and "rack_preset" in stage.params
+            and ("rack" in stage.params or "rack_preset" in stage.params)
         ):
             from vibewhl.fx.effect_rack import AudioEffectRack as _AudioEffectRack
 
-            rack_preset_obj = Preset.model_validate(stage.params["rack_preset"])
-            rack_inst = _AudioEffectRack.from_preset(rack_preset_obj)
+            raw_rack = stage.params.get("rack", stage.params.get("rack_preset"))
+            if isinstance(raw_rack, _AudioEffectRack):
+                rack_inst = raw_rack.clone()
+            elif isinstance(raw_rack, Preset):
+                rack_inst = _AudioEffectRack.from_preset(raw_rack)
+            else:
+                rack_preset_obj = Preset.model_validate(raw_rack)
+                rack_inst = _AudioEffectRack.from_preset(rack_preset_obj)
             params: dict[str, Any] = {"rack": rack_inst}
         else:
             branch_fields = _NESTED_BRANCH_STAGE_FIELDS.get(stage_type)

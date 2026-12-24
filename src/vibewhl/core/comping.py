@@ -8,6 +8,7 @@ from typing import Any
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.errors import ParameterValidationError, TypeValidationError
 from vibewhl.core.playlist import AudioClip
 from vibewhl.core.timeline import Timeline
 from vibewhl.core.validation import ValidationIssue
@@ -29,31 +30,33 @@ class CompRegion:
         self.start_beat = float(self.start_beat)
         self.end_beat = float(self.end_beat)
         if not np.isfinite(self.start_beat) or self.start_beat < 0.0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"CompRegion.start_beat must be finite and >= 0, got {self.start_beat}"
             )
         if not np.isfinite(self.end_beat) or self.end_beat <= self.start_beat:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"CompRegion.end_beat ({self.end_beat}) must be > start_beat ({self.start_beat})"
             )
         if isinstance(self.take_index, bool) or not isinstance(self.take_index, int):
-            raise TypeError(
+            raise TypeValidationError(
                 f"CompRegion.take_index must be an int, got {type(self.take_index).__name__}"
             )
         if self.take_index < 0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"CompRegion.take_index must be >= 0, got {self.take_index}"
             )
         if self.crossfade_ms is not None:
             cf = float(self.crossfade_ms)
             if not np.isfinite(cf) or cf < 0.0:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"CompRegion.crossfade_ms must be finite and >= 0, got {self.crossfade_ms}"
                 )
             self.crossfade_ms = cf
         self.gain_db = float(self.gain_db)
         if not np.isfinite(self.gain_db):
-            raise ValueError(f"CompRegion.gain_db must be finite, got {self.gain_db}")
+            raise ParameterValidationError(
+                f"CompRegion.gain_db must be finite, got {self.gain_db}"
+            )
         self.mute = bool(self.mute)
 
 
@@ -71,7 +74,7 @@ class TakeLane:
         self.name = str(self.name)
         cf = float(self.default_crossfade_ms)
         if not np.isfinite(cf) or cf < 0.0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"TakeLane.default_crossfade_ms must be >= 0, got {self.default_crossfade_ms}"
             )
         self.default_crossfade_ms = cf
@@ -84,7 +87,7 @@ class TakeLane:
     def add_take(self, clip: AudioClip) -> int:
         """Append an :class:`AudioClip` take and return its 0-based take index."""
         if not isinstance(clip, AudioClip):
-            raise TypeError(
+            raise TypeValidationError(
                 f"TakeLane.add_take expects an AudioClip, got {type(clip).__name__}"
             )
         self.takes.append(clip)
@@ -301,7 +304,7 @@ def strip_silence(
         seg = src_buf
         extra_kwargs = {}
     else:
-        raise TypeError(
+        raise TypeValidationError(
             f"strip_silence expects AudioClip or AudioBuffer, got {type(clip_or_buf).__name__}"
         )
 
@@ -449,7 +452,7 @@ def split_on_transients(
         seg = src_buf
         extra_kwargs = {}
     else:
-        raise TypeError(
+        raise TypeValidationError(
             f"split_on_transients expects AudioClip or AudioBuffer, got {type(clip_or_buf).__name__}"
         )
 

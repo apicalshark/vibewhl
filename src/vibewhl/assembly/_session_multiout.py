@@ -9,6 +9,7 @@ import numpy as np
 
 from vibewhl.core._suggestions import format_unknown_name_error
 from vibewhl.core.buffer import CHANNELS, SAMPLE_RATE, AudioBuffer
+from vibewhl.core.errors import ParameterValidationError, TypeValidationError
 from vibewhl.core.playlist import Pattern
 from vibewhl.core.timeline import NoteEvent, Timeline
 from vibewhl.core.validation import ValidationReport
@@ -184,7 +185,7 @@ def route_live_multiout_stems(
                 accum_inplace(mix_raw_arr, aligned_stem)
         elif target_bus in session.buses:
             if session.buses[target_bus].is_aux:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Multi-out track '{node_name}' cannot route main output to Aux bus '{target_bus}'."
                 )
             if target_bus in active_buses and (
@@ -193,7 +194,7 @@ def route_live_multiout_stems(
             ):
                 accum_inplace(bus_accum[target_bus], aligned_stem)
         else:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Multi-out track '{node_name}' routes a stem to unknown Bus '{target_bus}'."
             )
 
@@ -262,7 +263,7 @@ def add_drum_kit_impl(
     """Attach a ``DrumKit`` to ``Session`` in live PatternClip mode (``notes=None``) or static stem mode."""
     render_stems = getattr(kit, "render_stems", None)
     if not callable(render_stems):
-        raise TypeError(
+        raise TypeValidationError(
             f"add_drum_kit() expects a DrumKit with render_stems(), got {type(kit).__name__}"
         )
 

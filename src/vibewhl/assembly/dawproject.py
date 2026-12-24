@@ -38,6 +38,11 @@ from vibewhl.assembly._session_models import SendRoute as _SessionSendRoute
 from vibewhl.assembly._session_models import _normalize_sends
 from vibewhl.core.automation import AutomationLane, AutomationPoint
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.errors import (
+    AssetNotFoundError,
+    ParameterValidationError,
+    TypeValidationError,
+)
 from vibewhl.core.interchange import InterchangeReport
 from vibewhl.core.meter import MeterChange, MeterMap, default_accent_grouping
 from vibewhl.core.pattern import Pattern
@@ -199,20 +204,20 @@ def _safe_audio_filename(name: str, index: int, used: set[str]) -> str:
 def _validate_zip_member_path(member_path: str) -> str:
     """Validate an archive member path to reject directory traversal and absolute paths."""
     if not member_path or "\x00" in member_path:
-        raise ValueError(f"Invalid archive entry path: {member_path!r}")
+        raise ParameterValidationError(f"Invalid archive entry path: {member_path!r}")
     normalized = member_path.replace("\\", "/")
     if normalized.startswith("/") or _WINDOWS_DRIVE_RE.match(normalized):
-        raise ValueError(
+        raise ParameterValidationError(
             f"Absolute archive entry path rejected for security: {member_path!r}"
         )
     parts = PurePosixPath(normalized).parts
     if ".." in parts:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Directory traversal in archive entry path rejected: {member_path!r}"
         )
     canon = PurePosixPath(normalized).as_posix()
     if canon in ("", "."):
-        raise ValueError(f"Invalid archive entry path: {member_path!r}")
+        raise ParameterValidationError(f"Invalid archive entry path: {member_path!r}")
     return canon
 
 
@@ -226,12 +231,12 @@ def _read_zip_member_bounded(
     """Stream-read a ZIP member with strict per-entry and cumulative byte caps."""
     limit = min(max_bytes, total_budget_remaining)
     if info.file_size > max_bytes:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Archive entry {info.filename!r} exceeds maximum allowed size "
             f"({info.file_size} > {max_bytes} bytes)."
         )
     if info.file_size > total_budget_remaining:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Archive cumulative uncompressed size exceeds maximum allowed limit "
             f"({_MAX_ZIP_TOTAL_BYTES} bytes)."
         )
@@ -244,7 +249,7 @@ def _read_zip_member_bounded(
                 break
             read_total += len(chunk)
             if read_total > limit:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Archive entry {info.filename!r} exceeded uncompressed size limit "
                     f"({limit} bytes) while reading."
                 )
@@ -255,7 +260,7 @@ def _read_zip_member_bounded(
 def _parse_xml_bytes_safe(data: bytes, *, context: str) -> ET.Element:
     """Reject oversized XML and parser-level DTD/ENTITY/NOTATION declarations."""
     if len(data) > _MAX_XML_BYTES:
-        raise ValueError(
+        raise ParameterValidationError(
             f"XML document {context!r} exceeds maximum allowed size "
             f"({len(data)} > {_MAX_XML_BYTES} bytes)."
         )
@@ -263,22 +268,22 @@ def _parse_xml_bytes_safe(data: bytes, *, context: str) -> ET.Element:
     expat_parser = expat.ParserCreate(namespace_separator="}")
 
     def _reject_doctype(*_args: object) -> None:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Disallowed XML <!DOCTYPE declaration rejected in {context!r}."
         )
 
     def _reject_entity(*_args: object) -> None:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Disallowed XML <!ENTITY declaration rejected in {context!r}."
         )
 
     def _reject_external_entity(*_args: object) -> int:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Disallowed external XML ENTITY reference rejected in {context!r}."
         )
 
     def _reject_notation(*_args: object) -> None:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Disallowed XML <!NOTATION declaration (DOCTYPE/ENTITY) rejected in {context!r}."
         )
 
@@ -1126,12 +1131,14 @@ def _export_sends(
 
 def _require_finite_float(value: Any, field_name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(
+        raise TypeValidationError(
             f"Expected finite number for {field_name}, got {type(value).__name__}."
         )
     out = float(value)
     if not math.isfinite(out):
-        raise ValueError(f"Expected finite number for {field_name}, got {value!r}.")
+        raise ParameterValidationError(
+            f"Expected finite number for {field_name}, got {value!r}."
+        )
     return out
 
 
@@ -1315,18 +1322,20 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
         decoded = raw_bytes.decode("utf-8")
         data = json.loads(decoded)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Malformed JSON in '{_VIBEWHL_SIDECAR_PATH}': {exc}") from exc
+        raise ParameterValidationError(
+            f"Malformed JSON in '{_VIBEWHL_SIDECAR_PATH}': {exc}"
+        ) from exc
 
     if not isinstance(data, dict):
-        raise TypeError(f"Expected JSON object in '{_VIBEWHL_SIDECAR_PATH}'.")
+        raise TypeValidationError(f"Expected JSON object in '{_VIBEWHL_SIDECAR_PATH}'.")
 
     version = data.get("schema_version")
     if isinstance(version, bool) or not isinstance(version, int):
-        raise TypeError(
+        raise TypeValidationError(
             f"Missing or invalid 'schema_version' in '{_VIBEWHL_SIDECAR_PATH}'."
         )
     if version not in _SUPPORTED_SIDECAR_VERSIONS:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Unsupported sidecar schema_version {version} in '{_VIBEWHL_SIDECAR_PATH}' "
             f"(supported: {_SUPPORTED_SIDECAR_VERSIONS})."
         )
@@ -1335,27 +1344,31 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
     session_meta = data.get("session")
     if session_meta is not None:
         if not isinstance(session_meta, dict):
-            raise TypeError("Sidecar 'session' field must be an object.")
+            raise TypeValidationError("Sidecar 'session' field must be an object.")
         if "bars" in session_meta:
             bars = _require_finite_float(session_meta["bars"], "session.bars")
             if bars <= 0.0:
-                raise ValueError(f"Sidecar 'session.bars' must be > 0, got {bars}.")
+                raise ParameterValidationError(
+                    f"Sidecar 'session.bars' must be > 0, got {bars}."
+                )
 
     sections: list[Section] = []
     raw_sections = data.get("sections", [])
     if not isinstance(raw_sections, list):
-        raise TypeError("Sidecar 'sections' field must be a list.")
+        raise TypeValidationError("Sidecar 'sections' field must be a list.")
     seen_section_names: set[str] = set()
     for idx, item in enumerate(raw_sections):
         if not isinstance(item, dict):
-            raise TypeError(f"Sidecar sections[{idx}] must be an object.")
+            raise TypeValidationError(f"Sidecar sections[{idx}] must be an object.")
         name = item.get("name")
         if not isinstance(name, str) or not name:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Sidecar sections[{idx}].name must be a non-empty string."
             )
         if name in seen_section_names:
-            raise ValueError(f"Duplicate section name {name!r} in sidecar.")
+            raise ParameterValidationError(
+                f"Duplicate section name {name!r} in sidecar."
+            )
         seen_section_names.add(name)
         start_beat = _require_finite_float(
             item.get("start_beat"), f"sections[{idx}].start_beat"
@@ -1365,7 +1378,9 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
         )
         mute = item.get("mute", False)
         if not isinstance(mute, bool):
-            raise TypeError(f"Sidecar sections[{idx}].mute must be a boolean.")
+            raise TypeValidationError(
+                f"Sidecar sections[{idx}].mute must be a boolean."
+            )
         sections.append(
             Section(
                 name=name,
@@ -1379,10 +1394,10 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
     chord_blocks: list[ChordBlock] = []
     raw_chords = data.get("chord_lane", [])
     if not isinstance(raw_chords, list):
-        raise TypeError("Sidecar 'chord_lane' field must be a list.")
+        raise TypeValidationError("Sidecar 'chord_lane' field must be a list.")
     for idx, item in enumerate(raw_chords):
         if not isinstance(item, dict):
-            raise TypeError(f"Sidecar chord_lane[{idx}] must be an object.")
+            raise TypeValidationError(f"Sidecar chord_lane[{idx}] must be an object.")
         start_beat = _require_finite_float(
             item.get("start_beat"), f"chord_lane[{idx}].start_beat"
         )
@@ -1391,7 +1406,7 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
         )
         chord_sym = item.get("chord")
         if not isinstance(chord_sym, str) or not chord_sym.strip():
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Sidecar chord_lane[{idx}].chord must be a non-empty string."
             )
         chord_blocks.append(
@@ -1406,10 +1421,10 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
     key_markers: list[KeyMarker] = []
     raw_keys = data.get("key_map", [])
     if not isinstance(raw_keys, list):
-        raise TypeError("Sidecar 'key_map' field must be a list.")
+        raise TypeValidationError("Sidecar 'key_map' field must be a list.")
     for idx, item in enumerate(raw_keys):
         if not isinstance(item, dict):
-            raise TypeError(f"Sidecar key_map[{idx}] must be an object.")
+            raise TypeValidationError(f"Sidecar key_map[{idx}] must be an object.")
         start_beat = _require_finite_float(
             item.get("start_beat"), f"key_map[{idx}].start_beat"
         )
@@ -1417,13 +1432,15 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
         mode = item.get("mode", "major")
         label = item.get("label", "")
         if not isinstance(tonic, str) or not tonic.strip():
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Sidecar key_map[{idx}].tonic must be a non-empty string."
             )
         if not isinstance(mode, str) or not mode.strip():
-            raise ValueError(f"Sidecar key_map[{idx}].mode must be a non-empty string.")
+            raise ParameterValidationError(
+                f"Sidecar key_map[{idx}].mode must be a non-empty string."
+            )
         if not isinstance(label, str):
-            raise TypeError(f"Sidecar key_map[{idx}].label must be a string.")
+            raise TypeValidationError(f"Sidecar key_map[{idx}].label must be a string.")
         key_markers.append(
             KeyMarker(
                 start_beat=start_beat,
@@ -1438,11 +1455,15 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
         raw_map: Any, field_name: str
     ) -> dict[str, tuple[float, float]]:
         if not isinstance(raw_map, dict):
-            raise TypeError(f"Sidecar '{field_name}' field must be an object.")
+            raise TypeValidationError(
+                f"Sidecar '{field_name}' field must be an object."
+            )
         parsed: dict[str, tuple[float, float]] = {}
         for name, entry in raw_map.items():
             if not isinstance(name, str) or not isinstance(entry, dict):
-                raise TypeError(f"Sidecar {field_name}[{name!r}] must be an object.")
+                raise TypeValidationError(
+                    f"Sidecar {field_name}[{name!r}] must be an object."
+                )
             trim_db = _require_finite_float(
                 entry.get("trim_db"), f"{field_name}[{name!r}].trim_db"
             )
@@ -2265,7 +2286,7 @@ def export_dawproject(
 
 def _validate_beat_bound(beat: float, context: str) -> float:
     if not math.isfinite(beat) or beat < 0.0 or beat > _MAX_TIMELINE_BEATS:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Imported timeline position ({beat} beats) in {context} exceeds "
             f"maximum allowed limit ({_MAX_TIMELINE_BEATS} beats)."
         )
@@ -2274,7 +2295,7 @@ def _validate_beat_bound(beat: float, context: str) -> float:
 
 def _validate_seconds_bound(seconds: float, context: str) -> float:
     if not math.isfinite(seconds) or seconds < 0.0 or seconds > _MAX_SESSION_SECONDS:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Imported timestamp ({seconds}s) in {context} exceeds "
             f"maximum allowed limit ({_MAX_SESSION_SECONDS}s)."
         )
@@ -2283,7 +2304,7 @@ def _validate_seconds_bound(seconds: float, context: str) -> float:
 
 def _validate_bpm(bpm: float, context: str) -> float:
     if not math.isfinite(bpm) or bpm < _MIN_BPM or bpm > _MAX_BPM:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Imported BPM ({bpm}) in {context} is outside allowed range "
             f"[{_MIN_BPM}, {_MAX_BPM}]."
         )
@@ -2341,7 +2362,7 @@ def _parse_time_signature_automation(
         _validate_beat_bound(beat, "TimeSignatureAutomation")
         num = max(1, _parse_int(pt.attrib.get("numerator"), init_num))
         if num > _MAX_METER_NUMERATOR:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Time signature numerator ({num}) exceeds maximum allowed limit "
                 f"({_MAX_METER_NUMERATOR})."
             )
@@ -2384,7 +2405,7 @@ def _parse_time_signature_automation(
             else:
                 cur_bar += bars_elapsed
                 if cur_bar > _MAX_SESSION_BARS:
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Time signature change bar ({cur_bar}) exceeds maximum "
                         f"allowed limit ({_MAX_SESSION_BARS} bars)."
                     )
@@ -2516,7 +2537,7 @@ def import_dawproject(
     from vibewhl.assembly.session import Bus, SendRoute, Session, Track
 
     if placeholder_instrument is not None and not callable(placeholder_instrument):
-        raise TypeError(
+        raise TypeValidationError(
             f"placeholder_instrument must be a callable factory or None, got {type(placeholder_instrument).__name__}"
         )
     inst_factory = (
@@ -2527,21 +2548,23 @@ def import_dawproject(
 
     archive_path = Path(path)
     if not archive_path.exists():
-        raise FileNotFoundError(f".dawproject archive not found: {archive_path}")
+        raise AssetNotFoundError(f".dawproject archive not found: {archive_path}")
 
     report = InterchangeReport(format="dawproject", direction="import")
 
     try:
         zf_ctx = zipfile.ZipFile(archive_path, "r")
     except zipfile.BadZipFile as exc:
-        raise ValueError(f"Invalid .dawproject ZIP archive: {archive_path}") from exc
+        raise ParameterValidationError(
+            f"Invalid .dawproject ZIP archive: {archive_path}"
+        ) from exc
 
     with zf_ctx as zf:
         # Security guardrail: validate EVERY member path, symlink mode, count,
         # duplicate normalized path, and uncompressed size before reading anything
         infos = zf.infolist()
         if len(infos) > _MAX_ZIP_MEMBERS:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Archive '{archive_path}' contains too many entries "
                 f"({len(infos)} > {_MAX_ZIP_MEMBERS})."
             )
@@ -2550,22 +2573,22 @@ def import_dawproject(
         for info in infos:
             unix_mode = info.external_attr >> 16
             if stat.S_ISLNK(unix_mode):
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Symlink archive entry rejected for security: {info.filename!r}"
                 )
             norm = _validate_zip_member_path(info.filename)
             if norm in validated_members:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Duplicate normalized archive entry path rejected: {norm!r}"
                 )
             if info.file_size > _MAX_ZIP_ENTRY_BYTES:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Archive entry {info.filename!r} exceeds maximum allowed size "
                     f"({info.file_size} > {_MAX_ZIP_ENTRY_BYTES} bytes)."
                 )
             declared_total_bytes += info.file_size
             if declared_total_bytes > _MAX_ZIP_TOTAL_BYTES:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Archive '{archive_path}' cumulative uncompressed size exceeds "
                     f"maximum allowed limit ({_MAX_ZIP_TOTAL_BYTES} bytes)."
                 )
@@ -2588,7 +2611,7 @@ def import_dawproject(
             return raw
 
         if "project.xml" not in validated_members:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Malformed .dawproject archive '{archive_path}': missing 'project.xml'."
             )
 
@@ -2611,12 +2634,12 @@ def import_dawproject(
             proj_bytes = _safe_read("project.xml", max_bytes=_MAX_XML_BYTES)
             proj_root = _parse_xml_bytes_safe(proj_bytes, context="project.xml")
         except ET.ParseError as exc:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Malformed XML in 'project.xml' of '{archive_path}': {exc}"
             ) from exc
 
         if proj_root.tag != "Project":
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Unexpected root element <{proj_root.tag}> in project.xml; expected <Project>."
             )
 
@@ -2636,7 +2659,7 @@ def import_dawproject(
             if ts_el is not None:
                 init_num = max(1, _parse_int(ts_el.attrib.get("numerator"), 4))
                 if init_num > _MAX_METER_NUMERATOR:
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Transport time signature numerator ({init_num}) exceeds "
                         f"maximum allowed limit ({_MAX_METER_NUMERATOR})."
                     )
@@ -3026,7 +3049,7 @@ def import_dawproject(
                 try:
                     norm_path = _validate_zip_member_path(raw_path)
                 except ValueError as exc:
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Unsafe audio file reference in project.xml ({context}): {exc}"
                     ) from exc
                 if norm_path in extracted_audio_cache:
@@ -3040,7 +3063,7 @@ def import_dawproject(
                     return None
                 remaining_samples = _MAX_AUDIO_TOTAL_SAMPLES - cumulative_audio_samples
                 if remaining_samples <= 0:
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Archive '{archive_path}' cumulative decoded audio exceeds "
                         f"maximum allowed limit ({_MAX_AUDIO_TOTAL_SAMPLES} samples at "
                         f"{SAMPLE_RATE} Hz)."
@@ -3051,7 +3074,7 @@ def import_dawproject(
                 buf = AudioBuffer.load_wav(local_path, max_samples=per_clip_limit)
                 cumulative_audio_samples += buf.num_samples
                 if cumulative_audio_samples > _MAX_AUDIO_TOTAL_SAMPLES:
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Archive '{archive_path}' cumulative decoded audio exceeds "
                         f"maximum allowed limit ({_MAX_AUDIO_TOTAL_SAMPLES} samples at "
                         f"{SAMPLE_RATE} Hz)."
@@ -3157,7 +3180,7 @@ def import_dawproject(
                                 or c_time > _MAX_WARP_SECONDS
                                 or d_sec > _MAX_WARP_SECONDS
                             ):
-                                raise ValueError(
+                                raise ParameterValidationError(
                                     f"Warp marker ({c_time}s -> {d_time}) in clip "
                                     f"'{clip_name}' exceeds maximum allowed warp duration "
                                     f"({_MAX_WARP_SECONDS}s)."
@@ -3384,7 +3407,7 @@ def import_dawproject(
                 )
             session.bars = max(1.0, session.bars)
         if session.bars > _MAX_SESSION_BARS:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Imported session length ({session.bars} bars) exceeds maximum "
                 f"allowed limit ({_MAX_SESSION_BARS} bars)."
             )
@@ -3392,7 +3415,7 @@ def import_dawproject(
             _MAX_SESSION_SAMPLES, round(_MAX_SESSION_SECONDS * SAMPLE_RATE)
         )
         if session.total_samples > effective_max_samples:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Imported session duration ({session.total_samples} samples / "
                 f"{session.total_samples / SAMPLE_RATE:.1f}s) exceeds maximum "
                 f"allowed limit ({effective_max_samples} samples / "

@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
+from vibewhl.core.errors import LookupValidationError, ParameterValidationError
 from vibewhl.instruments._faust_stereo import FAUST_TRUE_STEREO_WIDTH_DEF
 from vibewhl.instruments.parameterized_synths import (
     _SOFT_LIM_FAUST,
@@ -202,7 +203,9 @@ def _exciter_faust_expr(exciter: str) -> str:
             "(en.adsr(0.004, 0.12, 0.45, 0.15, gate) * "
             "(no.noise : fi.lowpass(2, max(300.0, min(15000.0, 500.0 + eff_hard * 11000.0)))))"
         )
-    raise ValueError(f"Unsupported exciter '{exciter}'. Valid: {VALID_EXCITERS}")
+    raise ParameterValidationError(
+        f"Unsupported exciter '{exciter}'. Valid: {VALID_EXCITERS}"
+    )
 
 
 def _modal_bank_lines(
@@ -280,7 +283,9 @@ def _resonator_faust_lines(resonator: str) -> list[str]:
             (1.0, 0.68, 0.48, 0.35, 0.26, 0.19, 0.14, 0.1),
             0.025,
         )
-    raise ValueError(f"Unsupported resonator '{resonator}'. Valid: {VALID_RESONATORS}")
+    raise ParameterValidationError(
+        f"Unsupported resonator '{resonator}'. Valid: {VALID_RESONATORS}"
+    )
 
 
 def _generate_physical_dsp(
@@ -391,7 +396,7 @@ class PhysicalSynth(_ParameterizedFaustSynth):
             p_key = str(preset).strip().lower()
             if p_key not in PHYSICAL_PRESETS:
                 avail = ", ".join(sorted(PHYSICAL_PRESETS))
-                raise KeyError(
+                raise LookupValidationError(
                     f"Unknown PhysicalSynth preset '{preset}'. Available: {avail}"
                 )
             base = dict(PHYSICAL_PRESETS[p_key])
@@ -404,12 +409,12 @@ class PhysicalSynth(_ParameterizedFaustSynth):
 
         self.exciter = str(_pick("exciter", exciter, "mallet")).strip().lower()
         if self.exciter not in VALID_EXCITERS:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Unsupported exciter '{self.exciter}'. Valid: {VALID_EXCITERS}"
             )
         self.resonator = str(_pick("resonator", resonator, "beam")).strip().lower()
         if self.resonator not in VALID_RESONATORS:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Unsupported resonator '{self.resonator}'. Valid: {VALID_RESONATORS}"
             )
         self.lfo1_waveform = (
@@ -420,7 +425,7 @@ class PhysicalSynth(_ParameterizedFaustSynth):
         )
         for wf in (self.lfo1_waveform, self.lfo2_waveform):
             if wf not in VALID_LFO_WAVEFORMS:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Unsupported LFO waveform '{wf}'. Valid: {VALID_LFO_WAVEFORMS}"
                 )
 
@@ -539,7 +544,7 @@ class PhysicalSynth(_ParameterizedFaustSynth):
     ) -> PhysicalSynth:
         _ = allow_custom_dsp
         if preset.kind not in ("physical_synth", "physical"):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"PhysicalSynth.from_preset() requires kind='physical_synth', got '{preset.kind}'"
             )
         p = dict(preset.params)

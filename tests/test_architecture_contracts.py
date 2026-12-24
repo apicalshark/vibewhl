@@ -524,3 +524,149 @@ def test_adr0005_dawdreamer_loaded_before_librosa_or_numba(
         f"ADR 0005 subprocess check failed for {module_name}:\n"
         f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     )
+
+
+_RAW_BUILTIN_EXCEPTION_NAMES: frozenset[str] = frozenset(
+    {"ValueError", "KeyError", "TypeError", "FileNotFoundError", "RuntimeError"}
+)
+
+# Per-file ratchet ceiling for raw built-in exception raises (Item #29).
+# New modules and already-migrated modules are NOT listed here and MUST have 0
+# raw built-in raises (use VibewhlError subclasses from vibewhl.core.errors or
+# vibewhl.theory._errors instead).
+_RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
+    "vibewhl/assembly/_hooks.py": 1,
+    "vibewhl/assembly/_session_bounce.py": 8,
+    "vibewhl/assembly/_session_buses.py": 16,
+    "vibewhl/assembly/_session_export.py": 6,
+    "vibewhl/assembly/_session_mix_graph.py": 4,
+    "vibewhl/assembly/_session_mix_helpers.py": 1,
+    "vibewhl/assembly/_session_mod_routes.py": 34,
+    "vibewhl/assembly/_session_models.py": 7,
+    "vibewhl/assembly/_session_modulation.py": 2,
+    "vibewhl/assembly/_session_monitor.py": 1,
+    "vibewhl/assembly/_session_preview.py": 3,
+    "vibewhl/assembly/_session_preview_window.py": 9,
+    "vibewhl/assembly/_session_render.py": 1,
+    "vibewhl/assembly/_session_routing.py": 6,
+    "vibewhl/assembly/_session_targets.py": 31,
+    "vibewhl/assembly/_session_tracks.py": 18,
+    "vibewhl/assembly/catalog.py": 1,
+    "vibewhl/assembly/drum_replace.py": 1,
+    "vibewhl/assembly/presets.py": 3,
+    "vibewhl/assembly/registry.py": 3,
+    "vibewhl/assembly/session.py": 1,
+    "vibewhl/assets.py": 24,
+    "vibewhl/cli.py": 11,
+    "vibewhl/cli_templates.py": 1,
+    "vibewhl/core/_biquad.py": 1,
+    "vibewhl/core/_chain_protocol.py": 1,
+    "vibewhl/core/_hooks.py": 7,
+    "vibewhl/core/_m4a.py": 8,
+    "vibewhl/core/analysis.py": 16,
+    "vibewhl/core/automation.py": 1,
+    "vibewhl/core/buffer.py": 43,
+    "vibewhl/core/dither.py": 3,
+    "vibewhl/core/dsp.py": 6,
+    "vibewhl/core/export.py": 44,
+    "vibewhl/core/faust_util.py": 1,
+    "vibewhl/core/freeze.py": 1,
+    "vibewhl/core/midi_fx.py": 51,
+    "vibewhl/core/midi_io.py": 17,
+    "vibewhl/core/modulation.py": 40,
+    "vibewhl/core/params.py": 1,
+    "vibewhl/core/pattern.py": 44,
+    "vibewhl/core/playback.py": 1,
+    "vibewhl/core/playlist.py": 63,
+    "vibewhl/core/presets.py": 13,
+    "vibewhl/core/reverse_engineer.py": 1,
+    "vibewhl/core/routing_types.py": 2,
+    "vibewhl/core/score_io.py": 30,
+    "vibewhl/core/sms_synth.py": 2,
+    "vibewhl/core/stems.py": 3,
+    "vibewhl/core/stream.py": 32,
+    "vibewhl/core/timeline.py": 2,
+    "vibewhl/core/transcription.py": 12,
+    "vibewhl/core/warp.py": 14,
+    "vibewhl/fx/__init__.py": 1,
+    "vibewhl/fx/_builders_core.py": 3,
+    "vibewhl/fx/_builders_creative.py": 3,
+    "vibewhl/fx/_builders_phase3.py": 2,
+    "vibewhl/fx/_builders_phase3_b.py": 4,
+    "vibewhl/fx/_builders_phase4.py": 3,
+    "vibewhl/fx/_builders_studio.py": 2,
+    "vibewhl/fx/_builders_temporal.py": 1,
+    "vibewhl/fx/_descriptors.py": 14,
+    "vibewhl/fx/_dynamics.py": 2,
+    "vibewhl/fx/_master_dsp.py": 1,
+    "vibewhl/fx/_mod_fastpath.py": 1,
+    "vibewhl/fx/_preset_hooks.py": 3,
+    "vibewhl/fx/_stage.py": 13,
+    "vibewhl/fx/_stage_meta.py": 7,
+    "vibewhl/fx/_stage_ops.py": 5,
+    "vibewhl/fx/amp_cab.py": 2,
+    "vibewhl/fx/chain.py": 2,
+    "vibewhl/fx/creative_media.py": 7,
+    "vibewhl/fx/dynamics.py": 2,
+    "vibewhl/fx/effects.py": 38,
+    "vibewhl/fx/linear_eq.py": 11,
+    "vibewhl/fx/master.py": 9,
+    "vibewhl/fx/modular.py": 27,
+    "vibewhl/fx/oversample.py": 3,
+    "vibewhl/fx/presets.py": 16,
+    "vibewhl/fx/restoration.py": 1,
+    "vibewhl/fx/reverb.py": 14,
+    "vibewhl/fx/saturation.py": 10,
+    "vibewhl/fx/spatial.py": 2,
+    "vibewhl/fx/spectral.py": 1,
+    "vibewhl/fx/studio_chains.py": 2,
+    "vibewhl/fx/studio_reverb.py": 1,
+    "vibewhl/fx/validation.py": 12,
+    "vibewhl/fx/vocal_dsp.py": 9,
+    "vibewhl/instruments/_sample_index.py": 4,
+    "vibewhl/instruments/_tuning.py": 3,
+    "vibewhl/instruments/_voice_mod.py": 5,
+    "vibewhl/instruments/_wavetable_bank.py": 2,
+    "vibewhl/instruments/drum_kit.py": 12,
+    "vibewhl/instruments/drum_synth.py": 4,
+    "vibewhl/instruments/faust_sfx.py": 4,
+    "vibewhl/instruments/faust_synths.py": 7,
+    "vibewhl/instruments/foley.py": 3,
+    "vibewhl/instruments/genres.py": 2,
+    "vibewhl/instruments/granular.py": 5,
+    "vibewhl/instruments/parameterized_synths.py": 42,
+    "vibewhl/instruments/protocol.py": 1,
+    "vibewhl/instruments/rack.py": 23,
+    "vibewhl/instruments/sampler.py": 10,
+    "vibewhl/instruments/sfz.py": 18,
+    "vibewhl/instruments/soundfont.py": 6,
+    "vibewhl/instruments/studio.py": 5,
+    "vibewhl/instruments/wavetable.py": 10,
+    "vibewhl/theory/groove.py": 13,
+    "vibewhl/theory/harmony.py": 13,
+    "vibewhl/theory/meter.py": 13,
+    "vibewhl/theory/tuning.py": 39,
+}
+
+
+def test_raw_builtin_raise_ast_ratchet() -> None:
+    """Enforce per-file AST raw-raise ratchet: zero new raw built-in raises in any module."""
+    violations: list[str] = []
+    for path in _non_vendor_python_files():
+        rel = str(path.relative_to(SRC_ROOT))
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        raw_count = 0
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
+                fn = node.exc.func
+                if isinstance(fn, ast.Name) and fn.id in _RAW_BUILTIN_EXCEPTION_NAMES:
+                    raw_count += 1
+        ceiling = _RAW_RAISE_RATCHET_BASELINE.get(rel, 0)
+        if raw_count > ceiling:
+            violations.append(
+                f"{rel}: {raw_count} raw built-in raises exceeds ratchet ceiling {ceiling}"
+            )
+    assert not violations, (
+        "Raw built-in exception ratchet violated (use typed VibewhlError subclasses "
+        "from vibewhl.core.errors / vibewhl.theory._errors):\n" + "\n".join(violations)
+    )

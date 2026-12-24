@@ -6,6 +6,10 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from vibewhl.theory.events import (
+        NoteEvent,
+        NoteExpression,
+    )
     from vibewhl.theory.groove import (
         GROOVE_PRESETS,
         RHYTHM_PATTERNS,
@@ -59,6 +63,8 @@ if TYPE_CHECKING:
     )
 
 _LAZY_IMPORTS: dict[str, str] = {
+    "NoteEvent": "vibewhl.theory.events",
+    "NoteExpression": "vibewhl.theory.events",
     "GROOVE_PRESETS": "vibewhl.theory.groove",
     "RHYTHM_PATTERNS": "vibewhl.theory.groove",
     "GrooveTemplate": "vibewhl.theory.groove",
@@ -121,6 +127,8 @@ __all__ = [
     "MeterChange",
     "MeterChangeInput",
     "MeterMap",
+    "NoteEvent",
+    "NoteExpression",
     "ParsedSCL",
     "PolymeterOverlay",
     "ProgressionPreset",

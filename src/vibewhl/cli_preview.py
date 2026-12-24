@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.errors import LookupValidationError, ParameterValidationError
 from vibewhl.core.timeline import NoteEvent, Timeline
 from vibewhl.instruments.drum_kit import DRUM_PRESETS, render_drum_preset
 from vibewhl.instruments.faust_sfx import SFX, SFX_PRESETS
@@ -77,14 +78,14 @@ def parse_preview_notes(note_spec: str) -> list[int]:
     """Parse a note name (``C4``), MIDI number (``60``), or comma-separated chord (``C4,E4,G4``)."""
     raw_tokens = [tok.strip() for tok in note_spec.split(",") if tok.strip()]
     if not raw_tokens:
-        raise ValueError("Note specification cannot be empty.")
+        raise ParameterValidationError("Note specification cannot be empty.")
 
     pitches: list[int] = []
     for tok in raw_tokens:
         if tok.isdigit():
             midi = int(tok)
             if not 0 <= midi <= 127:
-                raise ValueError(f"MIDI note out of range 0..127: {midi}")
+                raise ParameterValidationError(f"MIDI note out of range 0..127: {midi}")
             pitches.append(midi)
         else:
             pitches.append(note_to_midi(tok))
@@ -230,7 +231,7 @@ def _render_family(
     if namespace == "foley":
         buf = _trim_to_duration(render_foley(preset_name), duration)
         return PreviewResult(sound_id=preset_name, kind="foley", buffer=buf, hint=hint)
-    raise KeyError(f"Unsupported preview namespace '{namespace}'")
+    raise LookupValidationError(f"Unsupported preview namespace '{namespace}'")
 
 
 def _render_sample_query(
@@ -253,9 +254,9 @@ def _render_sample_query(
                     f"Ambiguous sample query '{query}'. "
                     f"Use `vibewhl sounds --query {query}` to inspect matches."
                 )
-        raise ValueError(msg) from exc
+        raise ParameterValidationError(msg) from exc
     except KeyError as exc:
-        raise KeyError(
+        raise LookupValidationError(
             f"Unknown sound '{original_id}'. Not found in Faust synths ({len(SYNTH_PRESETS)}), "
             f"parameterized synths, wavetables, drums ({len(DRUM_PRESETS)}), "
             f"SFX ({len(SFX_PRESETS)}), Foley ({len(FOLEY_PRESETS)}), or bundled samples. "
@@ -284,9 +285,9 @@ def render_preview(
     """
     query = sound_id.strip()
     if not query:
-        raise KeyError("Sound ID cannot be empty.")
+        raise LookupValidationError("Sound ID cannot be empty.")
     if duration is not None and duration <= 0.0:
-        raise ValueError(f"duration must be > 0, got {duration}")
+        raise ParameterValidationError(f"duration must be > 0, got {duration}")
 
     family_maps = _all_family_maps()
 
@@ -297,7 +298,9 @@ def render_preview(
         key = key_raw.strip()
         if ns in _VALID_PREVIEW_NAMESPACES:
             if not key:
-                raise KeyError(f"Missing sound name after namespace '{ns}:'.")
+                raise LookupValidationError(
+                    f"Missing sound name after namespace '{ns}:'."
+                )
             if ns == "sample":
                 return _render_sample_query(
                     key, original_id=sound_id, duration=duration
@@ -305,7 +308,7 @@ def render_preview(
             fmap = dict(family_maps)[ns]
             key_lower = key.lower()
             if key_lower not in fmap:
-                raise KeyError(
+                raise LookupValidationError(
                     f"Unknown {ns} sound '{key}'. Use `vibewhl sounds --query {key}` to search."
                 )
             return _render_family(ns, fmap[key_lower], duration=duration, note=note)

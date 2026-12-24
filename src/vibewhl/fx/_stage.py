@@ -327,6 +327,23 @@ class FXStage:
                     f"(0..{len(self.processor.weights) - 1})"
                 )
             return float(self.processor.weights[w_idx])
+        if getattr(self.processor, "_is_fx_container_stage", False):
+            if key == "chain_selector":
+                return float(self.processor.chain_selector)
+            macros = getattr(self.processor, "macros", None)
+            if isinstance(macros, dict) and key in macros:
+                return float(macros[key])
+            avail = [
+                "enabled",
+                "stage_mix",
+                "mix",
+                "chain_selector",
+                *sorted(macros or ()),
+            ]
+            raise KeyError(
+                f"FX container stage '{self.name}' has no parameter '{param}'. "
+                f"Available: {', '.join(avail)}"
+            )
         if key not in self.params:
             raise KeyError(
                 f"FX stage '{self.name}' (index method '{self.method_name}') has no parameter "
@@ -377,6 +394,26 @@ class FXStage:
             ):
                 self.params["weights"][w_idx] = float(value)
             return self
+        if getattr(self.processor, "_is_fx_container_stage", False):
+            val_f = validate_finite(str(param), value)
+            if key == "chain_selector":
+                self.processor.chain_selector = val_f
+                return self
+            macros = getattr(self.processor, "macros", None)
+            if isinstance(macros, dict) and key in macros:
+                self.processor.set_macro(key, val_f)
+                return self
+            avail = [
+                "enabled",
+                "stage_mix",
+                "mix",
+                "chain_selector",
+                *sorted(macros or ()),
+            ]
+            raise KeyError(
+                f"FX container stage '{self.name}' has no parameter '{param}'. "
+                f"Available: {', '.join(avail)}"
+            )
         if key not in self.params:
             raise KeyError(
                 f"FX stage '{self.name}' has no parameter '{param}'. "
@@ -442,6 +479,21 @@ class FXStage:
             )
         if not inner_overrides:
             return self.processor
+        if getattr(self.processor, "_is_fx_container_stage", False):
+            macros = getattr(self.processor, "macros", None)
+            valid_keys = {"chain_selector", *(macros or ())}
+            resolved_overrides: dict[str, float] = {}
+            for raw_key, val in inner_overrides.items():
+                key = self.param_name(raw_key)
+                if key not in valid_keys:
+                    raise KeyError(
+                        f"FX container stage '{self.name}' has no parameter '{raw_key}'. "
+                        f"Available: {', '.join(sorted(valid_keys))}"
+                    )
+                resolved_overrides[key] = float(val)
+            if hasattr(self.processor, "with_overrides"):
+                return self.processor.with_overrides(resolved_overrides)
+            return self.processor.clone()
         if self.method_name is not None and self.params:
             new_params = dict(self.params)
             for raw_key, val in inner_overrides.items():

@@ -19,6 +19,7 @@ from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import _get_jit_kernel
 from vibewhl.core.dsp import rbj_section_coeffs as _rbj_section_coeffs
 from vibewhl.core.dsp import timevarying_biquad_run as _timevarying_biquad_run
+from vibewhl.core.errors import ParameterValidationError, TypeValidationError
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import resolve_note_hz
 from vibewhl.instruments.protocol import (
@@ -458,7 +459,7 @@ class SpectralSynth(ExpressiveInstrumentMixin):
                     buf, self.num_partials
                 )
         else:
-            raise TypeError(
+            raise TypeValidationError(
                 f"SpectralSynth source must be preset name, AudioBuffer, SMSModel, path, or None; got {type(source).__name__}"
             )
 
@@ -497,7 +498,7 @@ class SpectralSynth(ExpressiveInstrumentMixin):
         self.release_s = max(0.002, _pick("release_s", release_s, 0.35))
         fm = str(filter_mode).strip().lower()
         if fm not in _SPECTRAL_FILTER_MODES:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Unsupported SpectralSynth filter_mode '{filter_mode}'. "
                 "Valid: lowpass, highpass, bandpass, notch."
             )
@@ -1211,7 +1212,7 @@ class SpectralSynth(ExpressiveInstrumentMixin):
         from vibewhl.core.presets import _validate_preset_paths, _validate_preset_source
 
         if preset.kind not in ("spectral_synth", "spectral"):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"SpectralSynth.from_preset() requires kind='spectral_synth', got '{preset.kind}'"
             )
         _validate_preset_paths(

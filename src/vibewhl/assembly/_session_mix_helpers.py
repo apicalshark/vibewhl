@@ -75,14 +75,15 @@ def apply_width_pan_helper(
     width_automation: AutomationLane | None = None,
     pan_mode: PanMode = "balance",
     pan_law: PanLaw | None = None,
-    pan_l: float = -1.0,
-    pan_r: float = 1.0,
+    pan_l: float | np.ndarray = -1.0,
+    pan_r: float | np.ndarray = 1.0,
 ) -> AudioBuffer:
     """Apply width followed by pan modulation, automation, or static pan."""
     buf = apply_width_only_helper(
         buf, w_curve, static_width, tl, width_automation=width_automation
     )
     eff_law: PanLaw = pan_law if pan_law is not None else default_pan_law
+    has_dual_curves = isinstance(pan_l, np.ndarray) or isinstance(pan_r, np.ndarray)
     if p_curve is not None:
         return apply_pan_curve(
             buf,
@@ -103,6 +104,19 @@ def apply_width_pan_helper(
             pan_r=pan_r,
         )
     pan_val = validate_finite_float("pan", static_pan, min_value=-1.0, max_value=1.0)
+    if has_dual_curves:
+        from vibewhl.core.buffer import apply_stereo_pan_array
+
+        return AudioBuffer(
+            apply_stereo_pan_array(
+                buf.data,
+                pan_val,
+                mode=pan_mode,
+                pan_law=eff_law,
+                pan_l=pan_l,
+                pan_r=pan_r,
+            )
+        )
     if (
         abs(pan_val) > 1e-6
         or pan_mode == "dual"
@@ -112,8 +126,8 @@ def apply_width_pan_helper(
             pan_val,
             mode=pan_mode,
             pan_law=eff_law,
-            pan_l=pan_l,
-            pan_r=pan_r,
+            pan_l=float(pan_l),
+            pan_r=float(pan_r),
         )
     return buf
 

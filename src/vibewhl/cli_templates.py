@@ -195,7 +195,7 @@ from vibewhl import (
     SFX,
     Session,
 )
-from vibewhl.instruments.drum_kit import render_drum_preset
+from vibewhl.instruments import render_drum_preset
 
 
 def build_session() -> Session:
@@ -261,7 +261,7 @@ def scaffold_session(
     *,
     template: str = "house",
     force: bool = False,
-    filename: str = "session.py",
+    filename: str = "song.py",
 ) -> Path:
     """Create a starter Session script inside ``directory`` from an offline template."""
     key = template.strip().lower()

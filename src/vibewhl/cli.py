@@ -53,6 +53,7 @@ from vibewhl.assets import (
     plan_assets,
     summarize_asset_plan,
 )
+from vibewhl.core.errors import VibewhlError
 from vibewhl.instruments.genres import (
     GENRE_PALETTES,
     ensure_genre_banks,
@@ -161,6 +162,7 @@ class _CLIState:
 
 
 _CAUGHT_CLI_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    VibewhlError,
     FileNotFoundError,
     zipfile.BadZipFile,
     ValueError,
@@ -319,6 +321,18 @@ def _map_script_error_to_cli_error(exc: CLIScriptError) -> tuple[CLIError, CLIEx
             CLIExitCode.RUNTIME_ERROR,
         )
 
+    if isinstance(orig, VibewhlError):
+        base_err, exit_code = _map_exception_to_cli_error(orig)
+        return (
+            replace(
+                base_err,
+                exception_type=exc_type,
+                file=err_file,
+                line=err_line,
+            ),
+            exit_code,
+        )
+
     if isinstance(orig, TypeError):
         detail = _single_line(str(orig) or "type error")
         return (
@@ -353,7 +367,8 @@ def _map_script_error_to_cli_error(exc: CLIScriptError) -> tuple[CLIError, CLIEx
         )
 
     if isinstance(
-        orig, (FileNotFoundError, ValueError, KeyError, OSError, RuntimeError)
+        orig,
+        (VibewhlError, FileNotFoundError, ValueError, KeyError, OSError, RuntimeError),
     ):
         base_err, exit_code = _map_exception_to_cli_error(orig)
         return (
@@ -388,6 +403,52 @@ def _map_exception_to_cli_error(exc: Exception) -> tuple[CLIError, CLIExitCode]:
     """Translate a caught domain or I/O exception into a CLIError and semantic exit code."""
     if isinstance(exc, CLIScriptError):
         return _map_script_error_to_cli_error(exc)
+
+    from vibewhl.core.errors import (
+        AssetNotFoundError,
+        MissingDependencyError,
+        SessionValidationError,
+    )
+
+    if isinstance(exc, VibewhlError):
+        msg = _single_line(exc.message or str(exc)) or exc.__class__.__name__
+        err_code = (exc.code or "INVALID_ARGUMENT").upper()
+        issues_payload: list[dict[str, Any]] | None = None
+        if isinstance(exc, SessionValidationError):
+            issues_payload = exc.to_dict().get("issues") or None
+        if isinstance(exc, AssetNotFoundError):
+            category: Literal[
+                "invalid_argument",
+                "file_not_found",
+                "file_exists",
+                "corrupt_audio",
+                "io_error",
+                "runtime_error",
+            ] = "file_not_found"
+            exit_code = CLIExitCode.FILE_NOT_FOUND
+        elif isinstance(exc, MissingDependencyError) or (
+            isinstance(exc, RuntimeError) and not isinstance(exc, ValueError)
+        ):
+            category = "runtime_error"
+            exit_code = CLIExitCode.RUNTIME_ERROR
+        else:
+            category = "invalid_argument"
+            exit_code = CLIExitCode.INVALID_ARGUMENT
+        valid_vals = getattr(exc, "valid_values", None) or _extract_available_values(
+            msg
+        )
+        return (
+            CLIError(
+                error_code=err_code,
+                category=category,
+                message=msg,
+                hint=exc.hint or "Check command arguments and retry.",
+                valid_values=valid_vals,
+                file=exc.location if exc.location else None,
+                issues=issues_payload,
+            ),
+            exit_code,
+        )
 
     if isinstance(exc, FileNotFoundError):
         raw = str(exc) or getattr(exc, "filename", "") or "File not found."
@@ -424,45 +485,6 @@ def _map_exception_to_cli_error(exc: Exception) -> tuple[CLIError, CLIExitCode]:
                 valid_values=exc.valid_values,
             ),
             CLIExitCode.INVALID_ARGUMENT,
-        )
-
-    from vibewhl.core.errors import (
-        MissingDependencyError,
-        SessionValidationError,
-        VibewhlError,
-    )
-
-    if isinstance(exc, VibewhlError):
-        msg = _single_line(exc.message or str(exc)) or exc.__class__.__name__
-        err_code = (exc.code or "INVALID_ARGUMENT").upper()
-        issues_payload: list[dict[str, Any]] | None = None
-        if isinstance(exc, SessionValidationError):
-            issues_payload = exc.to_dict().get("issues") or None
-        if isinstance(exc, MissingDependencyError) or (
-            isinstance(exc, RuntimeError) and not isinstance(exc, ValueError)
-        ):
-            category: Literal[
-                "invalid_argument",
-                "file_not_found",
-                "file_exists",
-                "corrupt_audio",
-                "io_error",
-                "runtime_error",
-            ] = "runtime_error"
-            exit_code = CLIExitCode.RUNTIME_ERROR
-        else:
-            category = "invalid_argument"
-            exit_code = CLIExitCode.INVALID_ARGUMENT
-        return (
-            CLIError(
-                error_code=err_code,
-                category=category,
-                message=msg,
-                hint=exc.hint or "Check command arguments and retry.",
-                valid_values=_extract_available_values(msg),
-                issues=issues_payload,
-            ),
-            exit_code,
         )
 
     if isinstance(exc, ValueError):

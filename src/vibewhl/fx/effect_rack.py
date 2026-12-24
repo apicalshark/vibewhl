@@ -21,11 +21,11 @@ from vibewhl.core._rack_primitives import (
     _zone_gain_array,
 )
 from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.errors import LookupValidationError, ParameterValidationError
 from vibewhl.core.validation import ValidationIssue
 from vibewhl.fx.modular import (
     _inspect_branch,
     _run_branch,
-    _serialize_fx_branch,
     _validate_branch,
     _validate_branch_issues,
     _validate_finite_float,
@@ -96,7 +96,9 @@ class EffectChain:
     def __post_init__(self) -> None:
         self.name = str(self.name).strip()
         if not self.name:
-            raise ValueError("EffectChain.name must be a non-empty string")
+            raise ParameterValidationError(
+                "EffectChain.name must be a non-empty string"
+            )
         self.fx = _validate_branch(self.fx)
         self.selector_range = _normalize_midi_range(
             self.selector_range, "selector_range"
@@ -105,7 +107,9 @@ class EffectChain:
         self.gain_db = _validate_finite_float("gain_db", self.gain_db)
         pan_val = _validate_finite_float("pan", self.pan)
         if not (-1.0 <= pan_val <= 1.0):
-            raise ValueError(f"EffectChain.pan must be in [-1.0, 1.0], got {self.pan}")
+            raise ParameterValidationError(
+                f"EffectChain.pan must be in [-1.0, 1.0], got {self.pan}"
+            )
         self.pan = pan_val
         self.mute = bool(self.mute)
         self.solo = bool(self.solo)
@@ -255,7 +259,7 @@ class AudioEffectRack:
                 solo=solo,
             )
         if any(existing.name == entry.name for existing in self._chains):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Duplicate EffectChain name '{entry.name}' in AudioEffectRack"
             )
         self._chains.append(entry)
@@ -331,7 +335,7 @@ class AudioEffectRack:
         if binding.layer is not None:
             idx = self._resolve_chain_index(binding.layer)
             if idx is None:
-                raise KeyError(
+                raise LookupValidationError(
                     f"AudioEffectRack has no chain matching layer={binding.layer!r}"
                 )
             if tgt.lower().startswith(("fx:", "fx.")):
@@ -347,7 +351,7 @@ class AudioEffectRack:
                     stage, param = _split_fx_target(rest)
                     return ("chain_fx", idx, stage, param)
                 return ("chain_param", idx, None, rest.strip())
-        raise ValueError(
+        raise ParameterValidationError(
             f"Unrecognized AudioEffectRack MacroBinding target {binding.target!r}"
         )
 
@@ -574,7 +578,6 @@ class AudioEffectRack:
                     "mute": bool(ch.mute),
                     "solo": bool(ch.solo),
                     "fx": _inspect_branch(ch.fx),
-                    **_serialize_fx_branch(ch.fx),
                 }
                 for ch in self._chains
             ],
@@ -643,7 +646,7 @@ class AudioEffectRack:
     def from_preset(cls, preset: Preset) -> AudioEffectRack:
         """Reconstruct an ``AudioEffectRack`` from a ``kind='audio_effect_rack'`` ``Preset``."""
         if preset.kind != "audio_effect_rack":
-            raise ValueError(
+            raise ParameterValidationError(
                 f"AudioEffectRack.from_preset() requires kind='audio_effect_rack', got '{preset.kind}'."
             )
         raw = dict(preset.params)

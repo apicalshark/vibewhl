@@ -60,6 +60,8 @@ class _SessionTargetsMixin(_SessionMixinHost):
         {"fader_db", "fader", "volume", "volume_db", "level"}
     )
     _PARAM_PAN: ClassVar[frozenset[str]] = frozenset({"pan"})
+    _PARAM_PAN_L: ClassVar[frozenset[str]] = frozenset({"pan_l", "pan_left"})
+    _PARAM_PAN_R: ClassVar[frozenset[str]] = frozenset({"pan_r", "pan_right"})
     _PARAM_WIDTH: ClassVar[frozenset[str]] = frozenset({"width", "stereo_width"})
 
     def _stage_names(
@@ -474,6 +476,10 @@ class _SessionTargetsMixin(_SessionMixinHost):
             return owner_kind, owner, "fader_db", None
         if low in self._PARAM_PAN:
             return owner_kind, owner, "pan", None
+        if low in self._PARAM_PAN_L:
+            return owner_kind, owner, "pan_l", None
+        if low in self._PARAM_PAN_R:
+            return owner_kind, owner, "pan_r", None
         if low in self._PARAM_WIDTH:
             return owner_kind, owner, "width", None
         if low.startswith(("send_pan:", "send_pan.")):
@@ -621,7 +627,15 @@ class _SessionTargetsMixin(_SessionMixinHost):
         obj = self.tracks.get(owner) if owner_kind == "track" else self.buses.get(owner)
         if obj is None:
             raise ValueError(f"Unknown {owner_kind} '{owner}'")
-        if category in ("gain_db", "trim_db", "fader_db", "pan", "width"):
+        if category in (
+            "gain_db",
+            "trim_db",
+            "fader_db",
+            "pan",
+            "pan_l",
+            "pan_r",
+            "width",
+        ):
             return float(getattr(obj, category))
         if category == "send":
             sends = _normalize_sends(obj.sends)
