@@ -6,6 +6,7 @@ share the exact same loudness and true-peak measurement code without circular im
 
 from __future__ import annotations
 
+import sys
 from functools import lru_cache
 from typing import Any
 
@@ -144,6 +145,21 @@ def measure_integrated_lufs_array(
     peak = float(np.max(np.abs(data)))
     if peak <= 1e-12:
         return float("-inf")
+    if meter is None:
+        pyln_mod = sys.modules.get("pyloudnorm")
+        if pyln_mod is not None:
+            meter_cls = getattr(pyln_mod, "Meter", None)
+            il_fn = (
+                getattr(meter_cls, "integrated_loudness", None)
+                if meter_cls is not None
+                else None
+            )
+            if (
+                meter_cls is not None
+                and il_fn is not None
+                and getattr(il_fn, "__module__", "") != "pyloudnorm.meter"
+            ):
+                meter = meter_cls(sample_rate)
     if meter is not None:
         frames = prepare_loudness_frames(_to_frames_channels(data))
         val = float(meter.integrated_loudness(frames))
