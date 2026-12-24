@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Literal
 
 import numpy as np
+import soxr
 from scipy.ndimage import median_filter
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
@@ -34,6 +35,19 @@ _DEFAULT_DRUM_PITCHES: dict[str, int] = {
 }
 _SILENCE_RMS: float = 1e-6
 _MIN_ANALYSIS_SAMPLES: int = 1024
+_ANALYSIS_SR: int = 22050
+
+
+def _resample_for_analysis(
+    mono: np.ndarray, sr: int, target_sr: int = _ANALYSIS_SR
+) -> tuple[np.ndarray, int]:
+    """Resample mono float32 signal to ``target_sr`` when higher for fast/accurate librosa DSP."""
+    if mono.size == 0 or sr <= target_sr:
+        return mono, sr
+    resampled = soxr.resample(mono, sr, target_sr, quality="HQ").astype(
+        np.float32, copy=False
+    )
+    return resampled, target_sr
 
 
 def resolve_audio_source(source: AudioBuffer | str | Path) -> tuple[AudioBuffer, str]:
@@ -223,10 +237,11 @@ def _transcribe_melody(
     sample_rate: int = SAMPLE_RATE,
     fmin: float = 65.41,
     fmax: float = 2093.0,
-    hop_length: int = 512,
-    frame_length: int = 2048,
+    hop_length: int = 256,
+    frame_length: int = 1024,
     min_note_beats: float = 0.06,
     channel: int = 0,
+    total_sec: float | None = None,
 ) -> list[NoteEvent]:
     if mono.size < frame_length:
         return []
@@ -240,6 +255,7 @@ def _transcribe_melody(
         sr=sample_rate,
         frame_length=frame_length,
         hop_length=hop_length,
+        resolution=0.5,
     )
     n_frames = int(f0.size)
     if n_frames == 0:
@@ -300,7 +316,9 @@ def _transcribe_melody(
     frame_times = librosa.frames_to_time(
         np.arange(n_frames + 1), sr=sample_rate, hop_length=hop_length
     )
-    total_sec = mono.size / float(sample_rate)
+    eff_total_sec = (
+        float(total_sec) if total_sec is not None else mono.size / float(sample_rate)
+    )
 
     notes: list[NoteEvent] = []
     seg_start: int | None = None
@@ -309,8 +327,8 @@ def _transcribe_melody(
     def _flush(start_idx: int, end_idx: int, pitch: int) -> None:
         if pitch < 0 or end_idx <= start_idx:
             return
-        t0 = float(min(frame_times[start_idx], total_sec))
-        t1 = float(min(frame_times[end_idx], total_sec))
+        t0 = float(min(frame_times[start_idx], eff_total_sec))
+        t1 = float(min(frame_times[end_idx], eff_total_sec))
         b0 = tl.seconds_to_beats(t0)
         b1 = tl.seconds_to_beats(t1)
         dur = b1 - b0
@@ -411,6 +429,8 @@ def _transcribe_drums(
     drum_pitches: Mapping[str, int] | None = None,
     note_duration_beats: float = 0.25,
     channel: int = 9,
+    analysis_mono: np.ndarray | None = None,
+    analysis_sr: int | None = None,
 ) -> list[NoteEvent]:
     if mono.size < _MIN_ANALYSIS_SAMPLES:
         return []
@@ -422,30 +442,41 @@ def _transcribe_drums(
         for k, v in drum_pitches.items():
             pitches_map[str(k).lower()] = int(v)
 
-    _, y_perc = librosa.effects.hpss(mono)
-    perc_rms = float(np.sqrt(np.mean(y_perc.astype(np.float64) ** 2)))
-    analysis_sig = y_perc if perc_rms > _SILENCE_RMS else mono
+    y_ana = analysis_mono if analysis_mono is not None else mono
+    sr_ana = int(analysis_sr) if analysis_sr is not None else int(sample_rate)
+    ana_hop = (
+        max(64, round(hop_length * (float(sr_ana) / float(sample_rate))))
+        if sr_ana != sample_rate
+        else hop_length
+    )
+    n_fft = 1024 if sr_ana <= _ANALYSIS_SR else 2048
 
+    # Spectrogram-domain HPSS avoids ISTFT + re-STFT round-trips.
+    stft_mag = np.abs(librosa.stft(y_ana, n_fft=n_fft, hop_length=ana_hop))
+    _, s_perc = librosa.decompose.hpss(stft_mag)
+    s_use = s_perc if float(np.sqrt(np.mean(s_perc**2))) > _SILENCE_RMS else stft_mag
+    mel_s = librosa.feature.melspectrogram(S=s_use**2, sr=sr_ana)
     onset_env = librosa.onset.onset_strength(
-        y=analysis_sig, sr=sample_rate, hop_length=hop_length
+        S=librosa.power_to_db(mel_s, ref=np.max), sr=sr_ana, hop_length=ana_hop
     )
     if onset_env.size == 0 or float(np.max(onset_env)) <= 1e-9:
         return []
 
     onset_frames = librosa.onset.onset_detect(
         onset_envelope=onset_env,
-        sr=sample_rate,
-        hop_length=hop_length,
+        sr=sr_ana,
+        hop_length=ana_hop,
         units="frames",
     )
     if onset_frames.size == 0:
         return []
 
-    onset_samples = librosa.frames_to_samples(onset_frames, hop_length=hop_length)
+    onset_times = librosa.frames_to_time(onset_frames, sr=sr_ana, hop_length=ana_hop)
+    onset_samples = np.rint(onset_times * float(sample_rate)).astype(np.int64)
     strengths = onset_env[np.clip(onset_frames, 0, onset_env.size - 1)]
     ref_strength = float(np.max(strengths)) if strengths.size > 0 else 1.0
 
-    # Classify using original mono window at each detected percussive onset so kick sub-bass
+    # Classify using full-rate original mono window at each detected percussive onset so kick sub-bass
     # fundamentals remain intact while HPSS prevents sustained harmonic pads from false-triggering.
     hits: list[tuple[int, int, float]] = []
     for sample_idx, strength in zip(onset_samples, strengths, strict=False):
@@ -463,7 +494,7 @@ def _transcribe_drums(
     notes: list[NoteEvent] = []
     dur = max(0.05, float(note_duration_beats))
     for s_idx, pitch, strength in hits:
-        beat = tl.samples_to_beats(s_idx)
+        beat = tl.seconds_to_beats(float(s_idx) / float(sample_rate))
         vel = _energy_to_velocity(strength, ref_strength, min_vel=32, max_vel=127)
         notes.append(
             NoteEvent(
@@ -491,25 +522,31 @@ def _transcribe_harmony(
     max_chord_notes: int = 4,
     chord_octave: int = 4,
     channel: int = 0,
+    total_sec: float | None = None,
 ) -> list[NoteEvent]:
-    if mono.size < 2048:
+    if mono.size < 1024:
         return []
 
     import librosa
 
-    y_harm, _ = librosa.effects.hpss(mono)
-    harm_rms = float(np.sqrt(np.mean(y_harm.astype(np.float64) ** 2)))
-    if harm_rms <= _SILENCE_RMS:
+    n_fft = 2048 if mono.size >= 2048 else 1024
+    # Spectrogram-domain HPSS avoids ISTFT + re-STFT round-trips.
+    stft_mag = np.abs(librosa.stft(mono, n_fft=n_fft, hop_length=hop_length))
+    s_harm, _ = librosa.decompose.hpss(stft_mag)
+    rms = librosa.feature.rms(S=s_harm, frame_length=n_fft, hop_length=hop_length)[0]
+    if (
+        rms.size == 0
+        or float(np.sqrt(np.mean(rms.astype(np.float64) ** 2))) <= _SILENCE_RMS
+    ):
         return []
 
-    chroma = _compute_safe_chroma(
-        y_harm, sample_rate=sample_rate, hop_length=hop_length
+    chroma = librosa.feature.chroma_stft(
+        S=s_harm**2, sr=sample_rate, n_fft=n_fft, hop_length=hop_length
     )
     n_frames = chroma.shape[1]
     if n_frames == 0:
         return []
 
-    rms = librosa.feature.rms(y=y_harm, hop_length=hop_length)[0]
     if rms.size < n_frames:
         rms = np.pad(rms, (0, n_frames - rms.size), mode="edge")
     rms = rms[:n_frames]
@@ -521,15 +558,27 @@ def _transcribe_harmony(
         np.arange(n_frames), sr=sample_rate, hop_length=hop_length
     )
     frame_beats = tl.seconds_to_beats_array(frame_times)
-    total_beats = tl.samples_to_beats(mono.size)
+    eff_total_sec = (
+        float(total_sec) if total_sec is not None else mono.size / float(sample_rate)
+    )
+    total_beats = tl.seconds_to_beats(eff_total_sec)
     if total_beats <= 0.0:
         return []
 
     # Build segmentation boundaries in beats.
     boundaries_beats: list[float] = []
     if segment_by == "onset":
+        mel_h = librosa.feature.melspectrogram(S=s_harm**2, sr=sample_rate)
+        onset_env_h = librosa.onset.onset_strength(
+            S=librosa.power_to_db(mel_h, ref=np.max),
+            sr=sample_rate,
+            hop_length=hop_length,
+        )
         onset_times = librosa.onset.onset_detect(
-            y=y_harm, sr=sample_rate, hop_length=hop_length, units="time"
+            onset_envelope=onset_env_h,
+            sr=sample_rate,
+            hop_length=hop_length,
+            units="time",
         )
         pts = sorted(
             {
@@ -537,7 +586,7 @@ def _transcribe_harmony(
                 *(
                     float(tl.seconds_to_beats(float(t)))
                     for t in onset_times
-                    if 0.0 < float(t) < mono.size / float(sample_rate)
+                    if 0.0 < float(t) < eff_total_sec
                 ),
                 float(total_beats),
             }
@@ -667,7 +716,7 @@ def audio_to_midi(
     ):
         raise ValueError(f"quantize_beats must be finite and > 0, got {quantize_beats}")
 
-    mono, sr, _total_sec, _analyzed_sec, default_label = _normalize_mono_audio(
+    mono, sr, _total_sec, analyzed_sec, default_label = _normalize_mono_audio(
         source, sample_rate=sample_rate, max_duration_sec=max_duration_sec
     )
     pat_name = (
@@ -684,21 +733,30 @@ def audio_to_midi(
         return Pattern(
             notes=[],
             name=pat_name,
-            length_beats=tl_empty.samples_to_beats(mono.size) if mono.size > 0 else 0.0,
+            length_beats=tl_empty.seconds_to_beats(analyzed_sec)
+            if mono.size > 0
+            else 0.0,
         )
 
-    tl = resolve_analysis_timeline(mono, sample_rate=sr, timeline=timeline, bpm=bpm)
-    length_beats = tl.samples_to_beats(mono.size)
+    # Downsample >22,050 Hz once for fast librosa analysis while keeping full-rate mono/sr/duration.
+    ana_mono, ana_sr = _resample_for_analysis(mono, sr, _ANALYSIS_SR)
+    tl = resolve_analysis_timeline(
+        ana_mono, sample_rate=ana_sr, timeline=timeline, bpm=bpm
+    )
+    length_beats = tl.seconds_to_beats(analyzed_sec)
 
     if mode_norm == "melody":
         notes = _transcribe_melody(
-            mono,
+            ana_mono,
             tl,
-            sample_rate=sr,
+            sample_rate=ana_sr,
             fmin=fmin,
             fmax=fmax,
+            hop_length=256,
+            frame_length=1024,
             min_note_beats=min_note_beats,
             channel=0 if channel is None else int(channel),
+            total_sec=analyzed_sec,
         )
     elif mode_norm == "drums":
         notes = _transcribe_drums(
@@ -708,18 +766,22 @@ def audio_to_midi(
             drum_pitches=drum_pitches,
             note_duration_beats=note_duration_beats,
             channel=9 if channel is None else int(channel),
+            analysis_mono=ana_mono,
+            analysis_sr=ana_sr,
         )
     else:
         notes = _transcribe_harmony(
-            mono,
+            ana_mono,
             tl,
-            sample_rate=sr,
+            sample_rate=ana_sr,
+            hop_length=256 if ana_sr <= _ANALYSIS_SR else 512,
             segment_by=segment_by,
             step_beats=step_beats,
             chroma_threshold=chroma_threshold,
             max_chord_notes=max_chord_notes,
             chord_octave=chord_octave,
             channel=0 if channel is None else int(channel),
+            total_sec=analyzed_sec,
         )
 
     pattern = Pattern(

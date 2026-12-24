@@ -15,19 +15,19 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
-import soxr
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.pattern import Pattern
-
-MusicalEventMode = Literal["full", "summary", "none"]
-_VALID_MUSICAL_EVENT_MODES: tuple[str, ...] = ("full", "summary", "none")
 from vibewhl.core.transcription import (
     _compute_safe_chroma,
     _normalize_mono_audio,
+    _resample_for_analysis,
 )
 from vibewhl.theory.harmony import Key
+
+MusicalEventMode = Literal["full", "summary", "none"]
+_VALID_MUSICAL_EVENT_MODES: tuple[str, ...] = ("full", "summary", "none")
 
 __all__ = [
     "KeyEstimate",
@@ -79,7 +79,6 @@ for _idx, _tonic in enumerate(_NOTE_NAMES):
     _min = (_min - np.mean(_min)) / float(np.linalg.norm(_min - np.mean(_min)))
     _KEY_TEMPLATES.append((_tonic, "minor", _min))
 
-_ANALYSIS_SR = 22050
 _SILENCE_RMS_FLOOR = 1e-5
 
 
@@ -267,18 +266,6 @@ def _prepare_mono_audio(
         audio, sample_rate=sample_rate, max_duration_sec=max_duration_sec
     )
     return mono, sr, total_sec, analyzed_sec
-
-
-def _resample_for_analysis(
-    mono: np.ndarray, sr: int, target_sr: int = _ANALYSIS_SR
-) -> tuple[np.ndarray, int]:
-    """Resample mono float32 signal to ``target_sr`` when higher for fast/accurate librosa DSP."""
-    if mono.size == 0 or sr <= target_sr:
-        return mono, sr
-    resampled = soxr.resample(mono, sr, target_sr, quality="HQ").astype(
-        np.float32, copy=False
-    )
-    return resampled, target_sr
 
 
 def _is_silent(mono: np.ndarray) -> bool:
