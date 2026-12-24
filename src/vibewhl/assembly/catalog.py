@@ -622,6 +622,12 @@ def midi_fx_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             [],
             [],
         ),
+        "note_adder": (
+            "harmony",
+            ["midi", "midi_fx", "chord", "cluster", "harmony", "aquanode"],
+            [],
+            ["scale", "manual", "cluster"],
+        ),
     }
 
     entries: dict[str, dict[str, Any]] = {}

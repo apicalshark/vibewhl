@@ -239,6 +239,8 @@ if TYPE_CHECKING:
     from vibewhl.core.midi_fx import (
         MidiFXChain,
         MidiFXStage,
+        NoteAdder,
+        note_adder,
     )
     from vibewhl.core.midi_fx_rack import (
         MidiFXRack,
@@ -530,6 +532,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "MidiFXRack": "vibewhl.core.midi_fx_rack",
     "MidiFXRackChain": "vibewhl.core.midi_fx_rack",
     "MidiFXStage": "vibewhl.core.midi_fx",
+    "NoteAdder": "vibewhl.core.midi_fx",
     "MidiFXStageSpec": "vibewhl.core.presets",
     "MidiMacroMapping": "vibewhl.core.midi_fx_rack",
     "MissingDependencyError": "vibewhl.core.errors",
@@ -660,6 +663,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "load_preset": "vibewhl.core.presets",
     "mix_click_track_into_audio": "vibewhl.core.metronome",
     "mrstft_mel_loss": "vibewhl.core.reverse_engineer",
+    "note_adder": "vibewhl.core.midi_fx",
     "note_value_to_beats": "vibewhl.core.modulation",
     "notes_from_preset": "vibewhl.core.presets",
     "notes_to_gate_array": "vibewhl.core.modulation",
@@ -793,6 +797,7 @@ __all__ = [
     "ModulatorRoute",
     "MultiResSMSModel",
     "MusicalAnalysisReport",
+    "NoteAdder",
     "NoteEvent",
     "NoteExpression",
     "NoteRandomModulator",
@@ -915,6 +920,7 @@ __all__ = [
     "looks_like_filesystem_path",
     "mix_click_track_into_audio",
     "mrstft_mel_loss",
+    "note_adder",
     "note_value_to_beats",
     "notes_from_preset",
     "notes_to_gate_array",

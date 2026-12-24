@@ -46,7 +46,7 @@ def test_banks_text_and_json(tmp_path: Path) -> None:
     res_json = runner.invoke(cli.app, ["banks", "--dir", str(tmp_path), "--json"])
     assert res_json.exit_code == 0, res_json.output
     data = json.loads(res_json.output)
-    assert len(data) == 102
+    assert len(data) == 103
 
     required_fields = {"kind", "version", "cached", "license", "path"}
     for key, entry in data.items():

@@ -363,6 +363,31 @@ _ENGINE_CAPABILITY_DETAILS: dict[str, dict[str, Any]] = {
         "supports_round_robin": False,
         "supports_layering": False,
     },
+    **{
+        _aq_name: {
+            "polyphonic": True,
+            "jit_compiled": False,
+            "external_assets": False,
+            "per_note_expression": False,
+            "supports_microtuning": True,
+            "supports_velocity_layers": False,
+            "supports_round_robin": False,
+            "supports_layering": False,
+        }
+        for _aq_name in (
+            "DX7Synth",
+            "AliasSynth",
+            "AlphaBetaSynth",
+            "CombWeaveSynth",
+            "DropletsSynth",
+            "FM12Synth",
+            "PhizmOscSynth",
+            "SampleFieldSynth",
+            "SoundscapeEcologySynth",
+            "TidebreezeSynth",
+            "TablaSynth",
+        )
+    },
 }
 
 
@@ -1330,6 +1355,183 @@ class InstrumentRegistry:
                 "description": "Composite multi-layer instrument rack with key/velocity splits, chain selector, and per-layer FX.",
             },
         }
+        from vibewhl.instruments.aquanode_synths import (
+            DX7_FACTORY_PATCHES,
+            PHIZM_ARCHETYPES,
+            TABLA_BOLS,
+            TIDEBREEZE_WAVES,
+            AliasSynth,
+            AlphaBetaSynth,
+            CombWeaveSynth,
+            DropletsSynth,
+            DX7Synth,
+            FM12Synth,
+            PhizmOscSynth,
+            SampleFieldSynth,
+            SoundscapeEcologySynth,
+            TablaSynth,
+            TidebreezeSynth,
+        )
+
+        aquanode_specs: tuple[
+            tuple[str, type[Any], str, list[str], list[str], str], ...
+        ] = (
+            (
+                "DX7Synth",
+                DX7Synth,
+                "synth",
+                ["aquanode", "fm", "dx7", "6op", "syx", "polyphonic", "synth"],
+                sorted(DX7_FACTORY_PATCHES),
+                "Clean-room 6-operator PM/FM synthesizer supporting all 32 Yamaha DX7 algorithms, feedback, per-op EG, and .syx bank loading.",
+            ),
+            (
+                "AliasSynth",
+                AliasSynth,
+                "synth",
+                ["aquanode", "aliasing", "nyquist", "lofi", "wavefold", "synth"],
+                [],
+                "Deliberately non-anti-aliased Nyquist-folding synthesizer with sine FM modulator, wavefolder, and bit-depth reduction.",
+            ),
+            (
+                "AlphaBetaSynth",
+                AlphaBetaSynth,
+                "synth",
+                ["aquanode", "va", "liquid-filter", "chorus", "fxp", "synth"],
+                [],
+                "Smooth liquid-filter virtual-analog synthesizer with Classic/Native filter character, stereo BBD chorus, and .fxp preset support.",
+            ),
+            (
+                "CombWeaveSynth",
+                CombWeaveSynth,
+                "synth",
+                ["aquanode", "additive", "partials", "comb", "experimental", "synth"],
+                ["equidistant", "exponential", "harmonic"],
+                "Experimental dual-bank additive synthesizer with up to 128 sine partials, equidistant/exponential/harmonic spacing, note-lock, and mirroring.",
+            ),
+            (
+                "DropletsSynth",
+                DropletsSynth,
+                "synth",
+                ["aquanode", "water", "droplets", "bubbles", "physical", "ambient"],
+                ["droplet", "stream", "river"],
+                "Physical water-droplet and Minnaert bubble acoustics synthesizer with splash density and droplet/stream/river modes.",
+            ),
+            (
+                "FM12Synth",
+                FM12Synth,
+                "synth",
+                ["aquanode", "fm", "12op", "matrix", "polyphonic", "synth"],
+                ["parallel_pairs", "cascade", "oceanic_cluster", "metallic_bell"],
+                "12-operator PM/FM synthesizer with configurable modulation matrix, selectable waveforms, and integrated stereo chorus.",
+            ),
+            (
+                "PhizmOscSynth",
+                PhizmOscSynth,
+                "synth",
+                ["aquanode", "wavetable", "transwave", "vital", "polyphonic", "synth"],
+                list(PHIZM_ARCHETYPES),
+                "Dual-oscillator transwave wavetable synthesizer with 12 seeded archetypes, position envelopes, filter, chorus, and .vital wavetable import.",
+            ),
+            (
+                "SampleFieldSynth",
+                SampleFieldSynth,
+                "sampler",
+                ["aquanode", "generative", "sampler", "sample-pool", "ambient"],
+                [],
+                "Polyphonic generative sample-pool synthesizer chaining random buffers with randomized pan, rate, level, and per-voice echo.",
+            ),
+            (
+                "SoundscapeEcologySynth",
+                SoundscapeEcologySynth,
+                "ambient",
+                [
+                    "aquanode",
+                    "soundscape",
+                    "biophony",
+                    "geophony",
+                    "anthrophony",
+                    "ecology",
+                ],
+                [],
+                "Procedural soundscape ecology synthesizer blending Biophony (crickets/frogs/birds), Geophony (rain/wind), and Anthrophony (drones).",
+            ),
+            (
+                "TidebreezeSynth",
+                TidebreezeSynth,
+                "synth",
+                ["aquanode", "rompler", "spectral", "pad", "aquatic", "synth"],
+                list(TIDEBREEZE_WAVES),
+                "Dual-layer spectral-recipe ROMpler synthesizer with 8 built-in factory waves, filter, and stereo chorus.",
+            ),
+            (
+                "TablaSynth",
+                TablaSynth,
+                "drums",
+                ["aquanode", "tabla", "percussion", "physical", "world", "drums"],
+                list(TABLA_BOLS),
+                "Physically modelled dual-drum (bayan + dayan) tabla synthesizer with bol articulations, velocity pitch slide, and sympathetic ring.",
+            ),
+        )
+        _aq_extra_ranges: dict[str, tuple[float | None, float | None]] = {
+            "attack_s": (0.001, 5.0),
+            "decay_s": (0.001, 10.0),
+            "sustain": (0.0, 1.0),
+            "release_s": (0.002, 10.0),
+            "seed": (0.0, 2147483647.0),
+            "algorithm": (1.0, 32.0),
+            "feedback": (0.0, 7.0),
+            "detune_cents": (-100.0, 100.0),
+            "pos_env_s": (0.01, 10.0),
+            "chain_count": (1.0, 16.0),
+        }
+        _aq_extra_choices: dict[str, tuple[str, ...]] = {
+            "osc1_wave": ("saw", "square", "triangle", "sine"),
+            "osc2_wave": ("saw", "square", "triangle", "sine"),
+            "character": ("classic", "native"),
+            "spacing": ("equidistant", "exponential", "harmonic"),
+            "mode": ("droplet", "stream", "river"),
+            "topology": (
+                "parallel_pairs",
+                "cascade",
+                "oceanic_cluster",
+                "metallic_bell",
+            ),
+            "waveform": ("sine", "triangle", "saw", "square"),
+            "archetype": PHIZM_ARCHETYPES,
+            "archetype_b": PHIZM_ARCHETYPES,
+            "layer_a": TIDEBREEZE_WAVES,
+            "layer_b": TIDEBREEZE_WAVES,
+            "default_bol": TABLA_BOLS,
+        }
+        for aq_name, aq_cls, aq_cat, aq_tags, aq_presets, aq_desc in aquanode_specs:
+            aq_pspecs = aq_cls().parameter_specs()
+            entries[aq_name] = {
+                "name": aq_name,
+                "kind": "instrument",
+                "engine": "python",
+                "category": aq_cat,
+                "tags": aq_tags,
+                "presets": aq_presets,
+                "capabilities": _derive_capabilities(aq_cls.render),
+                "parameters": param_meta(
+                    aq_cls.__init__,
+                    specs=aq_pspecs,
+                    extra_ranges=_aq_extra_ranges,
+                    extra_choices=_aq_extra_choices,
+                ),
+                "render_parameters": param_meta(
+                    aq_cls.render,
+                    specs=aq_pspecs,
+                    extra_ranges={
+                        "duration_beats": (0.0, None),
+                        "duration_seconds": (0.0, None),
+                        "tail_seconds": (0.0, None),
+                    },
+                ),
+                "parameter_specs": _serialize_specs(aq_pspecs),
+                "render_kind": "notes",
+                "description": aq_desc,
+            }
         for key, entry in entries.items():
             entry["capability_details"] = dict(_ENGINE_CAPABILITY_DETAILS.get(key, {}))
         if query:

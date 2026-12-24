@@ -329,6 +329,7 @@ def test_midi_fx_catalog_builders_aliases_presets_and_param_bounds() -> None:
         "groove": [],
         "melody_generator": [],
         "mpe_expression": [],
+        "note_adder": [],
         "quantize": [],
         "rhythm_generator": [],
         "strum": [],
@@ -557,7 +558,7 @@ def test_cli_catalog_midi_fx_and_export_kinds() -> None:
 
     res_mfx_text = runner.invoke(cli_app, ["catalog", "--kind", "midi_fx"])
     assert res_mfx_text.exit_code == 0, res_mfx_text.output
-    assert "MIDI FX (22):" in res_mfx_text.output
+    assert "MIDI FX (23):" in res_mfx_text.output
     assert "arpeggiator" in res_mfx_text.output
     assert "Instruments (" not in res_mfx_text.output
     assert "Effects (" not in res_mfx_text.output

@@ -60,6 +60,7 @@ ALLOWED_MIDI_FX_STAGES: frozenset[str] = frozenset(
         "quantize",
         "groove",
         "mpe_expression",
+        "note_adder",
     }
 )
 
@@ -4342,3 +4343,336 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         return self._add_builtin(
             _fn, "mpe_expression", params, enabled=enabled, name=name
         )
+
+    def note_adder(
+        self,
+        *,
+        mode: Literal["scale", "manual", "cluster"] = "scale",
+        key: Key | str = "C",
+        scale_mode: str = "minor",
+        intervals: Sequence[int] | None = None,
+        cluster_size: Annotated[int, Param(min=2, max=8)] = 4,
+        cluster_spread: Annotated[int, Param(min=1, max=4)] = 2,
+        animate_beats: Annotated[float, Param(min=0.0, max=4.0, unit="beats")] = 0.0,
+        animate_mode: Literal["up", "down", "spread", "random"] = "up",
+        velocity_decay: Annotated[float, Param(min=0.2, max=1.0)] = 0.9,
+        humanize_beats: Annotated[float, Param(min=0.0, max=0.25, unit="beats")] = 0.0,
+        humanize_velocity: Annotated[int, Param(min=0, max=40)] = 0,
+        include_root: bool = True,
+        seed: int | None = None,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Expand incoming MIDI notes into chords or clusters (Aquanode NoteAdder-inspired)."""
+        adder = NoteAdder(
+            mode=mode,
+            key=key,
+            scale_mode=scale_mode,
+            intervals=intervals,
+            cluster_size=cluster_size,
+            cluster_spread=cluster_spread,
+            animate_beats=animate_beats,
+            animate_mode=animate_mode,
+            velocity_decay=velocity_decay,
+            humanize_beats=humanize_beats,
+            humanize_velocity=humanize_velocity,
+            include_root=include_root,
+            seed=0 if seed is None else int(seed),
+        )
+        key_str = f"{key.tonic} {key.mode}" if isinstance(key, Key) else str(key)
+        params: dict[str, Any] = {
+            "mode": adder.mode,
+            "key": key_str,
+            "scale_mode": adder.scale_mode,
+            "intervals": list(adder.intervals) if adder.intervals is not None else None,
+            "cluster_size": int(adder.cluster_size),
+            "cluster_spread": int(adder.cluster_spread),
+            "animate_beats": float(adder.animate_beats),
+            "animate_mode": adder.animate_mode,
+            "velocity_decay": float(adder.velocity_decay),
+            "humanize_beats": float(adder.humanize_beats),
+            "humanize_velocity": int(adder.humanize_velocity),
+            "include_root": bool(adder.include_root),
+        }
+
+        def _fn(
+            notes: list[NoteEvent],
+            *,
+            mode: Literal["scale", "manual", "cluster"],
+            key: str,
+            scale_mode: str,
+            intervals: Sequence[int] | None,
+            cluster_size: int,
+            cluster_spread: int,
+            animate_beats: float,
+            animate_mode: Literal["up", "down", "spread", "random"],
+            velocity_decay: float,
+            humanize_beats: float,
+            humanize_velocity: int,
+            include_root: bool,
+            seed: int = 0,
+        ) -> list[NoteEvent]:
+            return note_adder(
+                notes,
+                mode=mode,
+                key=key,
+                scale_mode=scale_mode,
+                intervals=intervals,
+                cluster_size=cluster_size,
+                cluster_spread=cluster_spread,
+                animate_beats=animate_beats,
+                animate_mode=animate_mode,
+                velocity_decay=velocity_decay,
+                humanize_beats=humanize_beats,
+                humanize_velocity=humanize_velocity,
+                include_root=include_root,
+                seed=seed,
+            )
+
+        return self._add_builtin(
+            _fn, "note_adder", params, enabled=enabled, name=name, seed=seed
+        )
+
+
+# ------------------------------------------------------------------ NoteAdder MIDI FX
+
+
+_VALID_NOTE_ADDER_MODES: tuple[str, ...] = ("scale", "manual", "cluster")
+_VALID_NOTE_ADDER_ANIMATE_MODES: tuple[str, ...] = ("up", "down", "spread", "random")
+
+
+def _scale_degree_pitch(
+    root_pitch: int,
+    degree_step: int,
+    pitch_classes: tuple[int, ...],
+) -> int:
+    """Shift ``root_pitch`` by ``degree_step`` diatonic steps within ``pitch_classes``."""
+    scale_notes = [p for p in range(128) if (p % 12) in pitch_classes]
+    if not scale_notes:
+        return _clamp_pitch(root_pitch + degree_step)
+    base_idx = min(
+        range(len(scale_notes)),
+        key=lambda i: (abs(scale_notes[i] - root_pitch), scale_notes[i]),
+    )
+    target_idx = max(0, min(len(scale_notes) - 1, base_idx + int(degree_step)))
+    return scale_notes[target_idx]
+
+
+class NoteAdder:
+    """Aquanode-inspired MIDI chord/cluster expander supporting ``scale``, ``manual``, and ``cluster`` modes.
+
+    Expands incoming :class:`NoteEvent` streams into diatonic voicings, manual interval
+    stacks, or dense tone clusters with optional arpeggiation/animation timing,
+    per-voice velocity decay, and deterministic humanization.
+    """
+
+    def __init__(
+        self,
+        *,
+        mode: Literal["scale", "manual", "cluster"] = "scale",
+        key: Key | str = "C",
+        scale_mode: str = "minor",
+        intervals: Sequence[int] | None = None,
+        cluster_size: int = 4,
+        cluster_spread: int = 2,
+        animate_beats: float = 0.0,
+        animate_mode: Literal["up", "down", "spread", "random"] = "up",
+        velocity_decay: float = 0.9,
+        humanize_beats: float = 0.0,
+        humanize_velocity: int = 0,
+        include_root: bool = True,
+        seed: int = 42,
+    ) -> None:
+        m = str(mode).strip().lower()
+        if m not in _VALID_NOTE_ADDER_MODES:
+            valid = ", ".join(_VALID_NOTE_ADDER_MODES)
+            raise ParameterValidationError(
+                f"NoteAdder mode must be one of ({valid}), got {mode!r}"
+            )
+        am = str(animate_mode).strip().lower()
+        if am not in _VALID_NOTE_ADDER_ANIMATE_MODES:
+            valid_am = ", ".join(_VALID_NOTE_ADDER_ANIMATE_MODES)
+            raise ParameterValidationError(
+                f"NoteAdder animate_mode must be one of ({valid_am}), got {animate_mode!r}"
+            )
+        if not math.isfinite(float(animate_beats)) or float(animate_beats) < 0.0:
+            raise ParameterValidationError(
+                f"NoteAdder animate_beats must be finite and >= 0, got {animate_beats!r}"
+            )
+        if not math.isfinite(float(humanize_beats)) or float(humanize_beats) < 0.0:
+            raise ParameterValidationError(
+                f"NoteAdder humanize_beats must be finite and >= 0, got {humanize_beats!r}"
+            )
+        if int(cluster_size) < 1:
+            raise ParameterValidationError(
+                f"NoteAdder cluster_size must be >= 1, got {cluster_size!r}"
+            )
+        if int(cluster_spread) < 1:
+            raise ParameterValidationError(
+                f"NoteAdder cluster_spread must be >= 1, got {cluster_spread!r}"
+            )
+
+        self.mode: Literal["scale", "manual", "cluster"] = m  # type: ignore[assignment]
+        self.key: Key = _resolve_key(key, scale_mode)
+        self.scale_mode: str = self.key.mode
+        self.intervals: tuple[int, ...] | None = (
+            tuple(int(i) for i in intervals) if intervals is not None else None
+        )
+        self.cluster_size: int = int(cluster_size)
+        self.cluster_spread: int = int(cluster_spread)
+        self.animate_beats: float = float(animate_beats)
+        self.animate_mode: Literal["up", "down", "spread", "random"] = am  # type: ignore[assignment]
+        self.velocity_decay: float = float(np.clip(velocity_decay, 0.1, 1.0))
+        self.humanize_beats: float = float(humanize_beats)
+        self.humanize_velocity: int = max(0, int(humanize_velocity))
+        self.include_root: bool = bool(include_root)
+        self.seed: int = int(seed)
+
+    def _expand_pitches(self, root_pitch: int) -> list[int]:
+        if self.mode == "manual":
+            offsets = self.intervals if self.intervals is not None else (0, 4, 7)
+            pitches = [_clamp_pitch(root_pitch + off) for off in offsets]
+            if self.include_root and root_pitch not in pitches:
+                pitches.insert(0, _clamp_pitch(root_pitch))
+            return list(dict.fromkeys(pitches))
+
+        if self.mode == "cluster":
+            pitches = [_clamp_pitch(root_pitch)] if self.include_root else []
+            step = 1
+            while len(pitches) < self.cluster_size:
+                up = _clamp_pitch(root_pitch + step * self.cluster_spread)
+                if up not in pitches:
+                    pitches.append(up)
+                if len(pitches) >= self.cluster_size:
+                    break
+                dn = _clamp_pitch(root_pitch - step * self.cluster_spread)
+                if dn not in pitches:
+                    pitches.append(dn)
+                step += 1
+                if step > 24:
+                    break
+            return sorted(pitches)
+
+        # mode == "scale"
+        degree_steps = self.intervals if self.intervals is not None else (0, 2, 4)
+        pcs = self.key.pitch_classes
+        pitches = [_scale_degree_pitch(root_pitch, deg, pcs) for deg in degree_steps]
+        if self.include_root:
+            snapped = _scale_degree_pitch(root_pitch, 0, pcs)
+            if snapped not in pitches:
+                pitches.insert(0, snapped)
+        return list(dict.fromkeys(pitches))
+
+    def process_notes(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        seed: int | None = None,
+    ) -> list[NoteEvent]:
+        """Expand ``notes`` into chords/clusters without mutating inputs."""
+        clean = _sanitize_notes(notes)
+        if not clean:
+            return []
+        rng = np.random.default_rng(self.seed if seed is None else int(seed))
+        out: list[NoteEvent] = []
+
+        for n in clean:
+            pitches = self._expand_pitches(int(n.pitch))
+            if self.animate_mode == "down":
+                ordered = list(reversed(pitches))
+            elif self.animate_mode == "spread":
+                # Center-outward ordering
+                mid = len(pitches) // 2
+                ordered = sorted(pitches, key=lambda p: abs(p - pitches[mid]))
+            elif self.animate_mode == "random":
+                perm = rng.permutation(len(pitches))
+                ordered = [pitches[int(i)] for i in perm]
+            else:
+                ordered = pitches
+
+            for voice_idx, pitch in enumerate(ordered):
+                t_off = float(voice_idx) * self.animate_beats
+                if self.humanize_beats > 0.0:
+                    t_off += float(
+                        rng.uniform(-self.humanize_beats, self.humanize_beats)
+                    )
+                start_beat = max(0.0, float(n.start_beat) + t_off)
+                dur = max(0.01, float(n.duration_beats) - max(0.0, t_off * 0.5))
+                vel_f = float(n.velocity) * (self.velocity_decay**voice_idx)
+                if self.humanize_velocity > 0:
+                    vel_f += float(
+                        rng.integers(
+                            -self.humanize_velocity, self.humanize_velocity + 1
+                        )
+                    )
+                out.append(
+                    n.model_copy(
+                        deep=True,
+                        update={
+                            "pitch": _clamp_pitch(pitch),
+                            "start_beat": start_beat,
+                            "duration_beats": dur,
+                            "velocity": _clamp_velocity(vel_f),
+                        },
+                    )
+                )
+        out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+        return out
+
+    def process(
+        self,
+        notes: Sequence[NoteEvent],
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+        *,
+        seed: int | None = None,
+    ) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
+        """Process a full MIDI stream tuple ``(notes, cc_events, pitch_bends)``."""
+        return (
+            self.process_notes(notes, seed=seed),
+            _copy_cc(cc_events),
+            _copy_bends(pitch_bends),
+        )
+
+    def __call__(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        seed: int | None = None,
+    ) -> list[NoteEvent]:
+        return self.process_notes(notes, seed=seed)
+
+
+def note_adder(
+    notes: Sequence[NoteEvent],
+    *,
+    mode: Literal["scale", "manual", "cluster"] = "scale",
+    key: Key | str = "C",
+    scale_mode: str = "minor",
+    intervals: Sequence[int] | None = None,
+    cluster_size: int = 4,
+    cluster_spread: int = 2,
+    animate_beats: float = 0.0,
+    animate_mode: Literal["up", "down", "spread", "random"] = "up",
+    velocity_decay: float = 0.9,
+    humanize_beats: float = 0.0,
+    humanize_velocity: int = 0,
+    include_root: bool = True,
+    seed: int = 42,
+) -> list[NoteEvent]:
+    """Expand ``notes`` into chords or clusters using :class:`NoteAdder`."""
+    return NoteAdder(
+        mode=mode,
+        key=key,
+        scale_mode=scale_mode,
+        intervals=intervals,
+        cluster_size=cluster_size,
+        cluster_spread=cluster_spread,
+        animate_beats=animate_beats,
+        animate_mode=animate_mode,
+        velocity_decay=velocity_decay,
+        humanize_beats=humanize_beats,
+        humanize_velocity=humanize_velocity,
+        include_root=include_root,
+        seed=seed,
+    ).process_notes(notes)

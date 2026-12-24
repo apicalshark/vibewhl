@@ -1,0 +1,2688 @@
+"""Clean-room Aquanode synthesizer suite (11 deterministic pure-Python/NumPy/SciPy instruments).
+
+All instruments inherit from :class:`ExpressiveInstrumentMixin`, conform to
+:class:`InstrumentProtocol`, and return canonical ``AudioBuffer`` instances of shape
+``(2, N)``, dtype ``float32``, sample rate ``48000`` Hz with zero external plugin binaries
+and zero Faust JIT overhead.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from scipy import signal
+
+from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import _rbj_lowpass_sos, adsr_envelope
+from vibewhl.core.errors import ParameterValidationError
+from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
+from vibewhl.instruments._tuning import resolve_note_hz
+from vibewhl.instruments._wavetable_bank import WavetableBank
+from vibewhl.instruments.aquanode_presets import (
+    AlphaPreset,
+    DX7Operator,
+    DX7Patch,
+    load_alpha_fxp,
+    load_dx7_bank,
+    load_vital_preset,
+    vital_preset_to_synth_config,
+)
+from vibewhl.instruments.protocol import (
+    ExpressiveInstrumentMixin,
+    ParameterSpec,
+    resolve_render_timeline,
+)
+
+# ------------------------------------------------------------------ Shared DSP helpers
+
+
+def _adsr(
+    n_samples: int,
+    gate_samples: int,
+    attack_s: float,
+    decay_s: float,
+    sustain: float,
+    release_s: float,
+) -> np.ndarray:
+    if n_samples <= 0:
+        return np.zeros(0, dtype=np.float32)
+    env = adsr_envelope(
+        n_samples,
+        max(1, int(gate_samples)),
+        attack_s=max(0.001, float(attack_s)),
+        decay_s=max(0.001, float(decay_s)),
+        sustain=float(np.clip(sustain, 0.0, 1.0)),
+        release_s=max(0.002, float(release_s)),
+    )
+    return env.astype(np.float32, copy=False)
+
+
+def _apply_stereo_chorus(
+    stereo: np.ndarray,
+    *,
+    rate_hz: float = 0.65,
+    depth_ms: float = 4.5,
+    mix: float = 0.3,
+) -> np.ndarray:
+    """Clean-room stereo BBD-style modulated delay chorus on ``(2, N)`` float32 audio."""
+    wet_mix = float(np.clip(mix, 0.0, 1.0))
+    n = stereo.shape[1]
+    if wet_mix <= 1e-4 or n < 16:
+        return stereo
+    t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
+    base_delay = 0.012 * float(SAMPLE_RATE)
+    depth_samp = float(np.clip(depth_ms, 0.2, 20.0)) * 0.001 * float(SAMPLE_RATE)
+    lfo_l = np.sin(2.0 * np.pi * float(rate_hz) * t)
+    lfo_r = np.sin(2.0 * np.pi * float(rate_hz) * t + 0.5 * np.pi)
+    idx = np.arange(n, dtype=np.float64)
+    pos_l = np.clip(idx - (base_delay + depth_samp * lfo_l), 0.0, float(n - 1))
+    pos_r = np.clip(idx - (base_delay + depth_samp * lfo_r), 0.0, float(n - 1))
+    wet_l = np.interp(pos_l, idx, stereo[0].astype(np.float64))
+    wet_r = np.interp(pos_r, idx, stereo[1].astype(np.float64))
+    dry_gain = 1.0 - 0.5 * wet_mix
+    out = np.empty_like(stereo, dtype=np.float32)
+    out[0] = (dry_gain * stereo[0] + wet_mix * wet_l).astype(np.float32)
+    out[1] = (dry_gain * stereo[1] + wet_mix * wet_r).astype(np.float32)
+    return out
+
+
+def _apply_liquid_lowpass(
+    stereo: np.ndarray,
+    cutoff_hz: float,
+    resonance: float,
+    *,
+    poles: int = 4,
+    drive: float = 1.0,
+) -> np.ndarray:
+    """Apply a smooth 2-pole or 4-pole resonant lowpass filter with optional saturation."""
+    n = stereo.shape[1]
+    if n < 8:
+        return stereo
+    fc = float(np.clip(cutoff_hz, 35.0, SAMPLE_RATE * 0.44))
+    if fc >= SAMPLE_RATE * 0.43 and resonance <= 0.05 and drive <= 1.01:
+        return stereo
+    q = float(0.65 + 7.5 * (np.clip(resonance, 0.0, 0.95) ** 1.6))
+    sos = _rbj_lowpass_sos(fc, q)
+    y = signal.sosfilt(sos, stereo.astype(np.float64), axis=1)
+    if poles >= 4:
+        if drive > 1.01:
+            y = np.tanh(y * drive) / math.tanh(drive)
+        sos2 = _rbj_lowpass_sos(fc, max(0.707, q * 0.65))
+        y = signal.sosfilt(sos2, y, axis=1)
+    return y.astype(np.float32)
+
+
+def _soft_limit_stereo(stereo: np.ndarray, *, ceiling: float = 0.92) -> AudioBuffer:
+    """Sanitize NaNs/Infs and smoothly bound peaks within ``[-ceiling, +ceiling]``."""
+    arr = np.nan_to_num(
+        np.asarray(stereo, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0
+    )
+    if arr.ndim == 1:
+        arr = np.stack([arr, arr], axis=0)
+    peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+    if peak > ceiling:
+        arr = (np.tanh(arr / float(ceiling)) * float(ceiling)).astype(np.float32)
+    return AudioBuffer(arr.astype(np.float32, copy=False), sample_rate=SAMPLE_RATE)
+
+
+def _pan_gains(pan: float) -> tuple[float, float]:
+    angle = (float(np.clip(pan, -1.0, 1.0)) + 1.0) * 0.25 * math.pi
+    return math.cos(angle), math.sin(angle)
+
+
+def _osc_wave(phase_rad: np.ndarray, waveform: str) -> np.ndarray:
+    """Evaluate a periodic oscillator waveform from phase in radians."""
+    wf = waveform.lower()
+    if wf == "sine":
+        return np.sin(phase_rad)
+    frac = np.remainder(phase_rad / (2.0 * np.pi), 1.0)
+    if wf in ("tri", "triangle"):
+        return 1.0 - 4.0 * np.abs(frac - 0.5)
+    if wf == "saw":
+        return 2.0 * frac - 1.0
+    if wf == "square":
+        return np.where(frac < 0.5, 1.0, -1.0)
+    return np.sin(phase_rad)
+
+
+def _mix_voice(
+    out: np.ndarray,
+    voice: np.ndarray,
+    start_idx: int,
+    pan: float = 0.0,
+) -> None:
+    total = out.shape[1]
+    if start_idx >= total or voice.size == 0:
+        return
+    if voice.ndim == 1:
+        gl, gr = _pan_gains(pan)
+        end_idx = min(total, start_idx + voice.shape[0])
+        seg = voice[: end_idx - start_idx]
+        out[0, start_idx:end_idx] += (seg * gl).astype(np.float32)
+        out[1, start_idx:end_idx] += (seg * gr).astype(np.float32)
+    else:
+        end_idx = min(total, start_idx + voice.shape[1])
+        seg = voice[:, : end_idx - start_idx]
+        out[:, start_idx:end_idx] += seg.astype(np.float32)
+
+
+class _AquanodeBaseSynth(ExpressiveInstrumentMixin):
+    """Base mixin providing canonical timeline/output handling for Aquanode synths."""
+
+    _default_release_s: float = 0.35
+
+    def _prepare_buffer(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None,
+        duration_beats: float | None,
+        duration_seconds: float | None,
+        tail_seconds: float,
+        cc_events: Sequence[CCEvent] | None,
+        release_seconds: float | None = None,
+    ) -> tuple[Timeline, np.ndarray, int]:
+        rel = self._default_release_s if release_seconds is None else release_seconds
+        tl, total_samples = resolve_render_timeline(
+            notes,
+            timeline=timeline,
+            duration_beats=duration_beats,
+            duration_seconds=duration_seconds,
+            tail_seconds=tail_seconds,
+            release_seconds=rel,
+            cc_events=cc_events,
+        )
+        out = np.zeros((2, total_samples), dtype=np.float32)
+        return tl, out, total_samples
+
+    def _finalize(
+        self,
+        out: np.ndarray,
+        cc_events: Sequence[CCEvent] | None,
+        tl: Timeline,
+        total_samples: int,
+    ) -> AudioBuffer:
+        if total_samples == 0:
+            return AudioBuffer.silence(0)
+        out = self._apply_expression_ccs(out, cc_events, tl, total_samples)
+        return _soft_limit_stereo(out)
+
+
+# ------------------------------------------------------------------ 1. DX7Synth
+
+# All 32 Yamaha DX7 algorithms:
+# (carriers_0based, {target_op: (source_ops...)}, feedback_op_0based)
+# Operators are 0-based: 0=OP1 .. 5=OP6.
+DX7_ALGORITHMS: dict[int, tuple[tuple[int, ...], dict[int, tuple[int, ...]], int]] = {
+    1: ((0, 2), {0: (1,), 2: (3,), 3: (4,), 4: (5,)}, 5),
+    2: ((0, 2), {0: (1,), 2: (3,), 3: (4,), 4: (5,)}, 1),
+    3: ((0, 3), {0: (1,), 1: (2,), 3: (4,), 4: (5,)}, 5),
+    4: ((0, 3), {0: (1,), 1: (2,), 3: (4,), 4: (5,)}, 3),
+    5: ((0, 2, 4), {0: (1,), 2: (3,), 4: (5,)}, 5),
+    6: ((0, 2, 4), {0: (1,), 2: (3,), 4: (5,)}, 4),
+    7: ((0, 2), {0: (1,), 2: (3, 4), 4: (5,)}, 5),
+    8: ((0, 2), {0: (1,), 2: (3, 4), 4: (5,)}, 3),
+    9: ((0, 2), {0: (1,), 2: (3, 4), 4: (5,)}, 1),
+    10: ((0, 3), {0: (1,), 1: (2,), 3: (4, 5)}, 2),
+    11: ((0, 3), {0: (1,), 1: (2,), 3: (4, 5)}, 5),
+    12: ((0, 2), {0: (1,), 2: (3, 4, 5)}, 1),
+    13: ((0, 2), {0: (1,), 2: (3, 4, 5)}, 5),
+    14: ((0, 2), {0: (1,), 2: (3,), 3: (4, 5)}, 5),
+    15: ((0, 2), {0: (1,), 2: (3,), 3: (4, 5)}, 1),
+    16: ((0,), {0: (1, 2, 4), 2: (3,), 4: (5,)}, 5),
+    17: ((0,), {0: (1, 2, 4), 2: (3,), 4: (5,)}, 1),
+    18: ((0,), {0: (1, 2, 3), 3: (4,), 4: (5,)}, 2),
+    19: ((0, 3, 4), {0: (1,), 1: (2,), 3: (5,), 4: (5,)}, 5),
+    20: ((0, 1, 3), {0: (2,), 1: (2,), 3: (4, 5)}, 2),
+    21: ((0, 1, 3, 4), {0: (2,), 1: (2,), 3: (5,), 4: (5,)}, 2),
+    22: ((0, 2, 3, 4), {0: (1,), 2: (5,), 3: (5,), 4: (5,)}, 5),
+    23: ((0, 1, 3, 4), {1: (2,), 3: (5,), 4: (5,)}, 5),
+    24: ((0, 1, 2, 3, 4), {2: (5,), 3: (5,), 4: (5,)}, 5),
+    25: ((0, 1, 2, 3, 4), {3: (5,), 4: (5,)}, 5),
+    26: ((0, 1, 3), {1: (2,), 3: (4, 5)}, 5),
+    27: ((0, 1, 3), {1: (2,), 3: (4, 5)}, 2),
+    28: ((0, 2, 5), {0: (1,), 2: (3,), 3: (4,)}, 4),
+    29: ((0, 1, 2, 4), {2: (3,), 4: (5,)}, 5),
+    30: ((0, 1, 2, 5), {2: (3,), 3: (4,)}, 4),
+    31: ((0, 1, 2, 3, 4), {4: (5,)}, 5),
+    32: ((0, 1, 2, 3, 4, 5), {}, 5),
+}
+
+
+def _make_dx7_factory_patches() -> dict[str, DX7Patch]:
+    return {
+        "aquatic_epiano": DX7Patch(
+            name="AQUA EPIANO",
+            algorithm=5,
+            feedback=4,
+            operators=(
+                DX7Operator(
+                    eg_rates=(96, 32, 22, 58),
+                    eg_levels=(99, 86, 62, 0),
+                    output_level=98,
+                    freq_coarse=1,
+                    key_vel_sens=3,
+                ),
+                DX7Operator(
+                    eg_rates=(98, 48, 30, 62),
+                    eg_levels=(99, 70, 25, 0),
+                    output_level=78,
+                    freq_coarse=14,
+                    key_vel_sens=5,
+                ),
+                DX7Operator(
+                    eg_rates=(94, 28, 20, 52),
+                    eg_levels=(99, 82, 55, 0),
+                    output_level=92,
+                    freq_coarse=1,
+                    detune=2,
+                    key_vel_sens=3,
+                ),
+                DX7Operator(
+                    eg_rates=(95, 55, 38, 65),
+                    eg_levels=(99, 60, 18, 0),
+                    output_level=72,
+                    freq_coarse=2,
+                    key_vel_sens=4,
+                ),
+                DX7Operator(
+                    eg_rates=(88, 25, 18, 45),
+                    eg_levels=(99, 78, 48, 0),
+                    output_level=84,
+                    freq_coarse=1,
+                    detune=-2,
+                    key_vel_sens=2,
+                ),
+                DX7Operator(
+                    eg_rates=(92, 62, 44, 70),
+                    eg_levels=(99, 55, 10, 0),
+                    output_level=66,
+                    freq_coarse=7,
+                    key_vel_sens=5,
+                ),
+            ),
+        ),
+        "glass_marimba": DX7Patch(
+            name="GLASS MRMB",
+            algorithm=16,
+            feedback=3,
+            operators=(
+                DX7Operator(
+                    eg_rates=(99, 55, 42, 68),
+                    eg_levels=(99, 65, 15, 0),
+                    output_level=99,
+                    freq_coarse=1,
+                    key_vel_sens=4,
+                ),
+                DX7Operator(
+                    eg_rates=(99, 72, 55, 78),
+                    eg_levels=(99, 40, 0, 0),
+                    output_level=74,
+                    freq_coarse=4,
+                    key_vel_sens=6,
+                ),
+                DX7Operator(
+                    eg_rates=(99, 65, 48, 72),
+                    eg_levels=(99, 50, 5, 0),
+                    output_level=68,
+                    freq_coarse=3,
+                    freq_fine=12,
+                    key_vel_sens=5,
+                ),
+                DX7Operator(
+                    eg_rates=(99, 80, 60, 82),
+                    eg_levels=(99, 30, 0, 0),
+                    output_level=62,
+                    freq_coarse=9,
+                    key_vel_sens=6,
+                ),
+                DX7Operator(
+                    eg_rates=(98, 58, 42, 70),
+                    eg_levels=(99, 45, 0, 0),
+                    output_level=58,
+                    freq_coarse=2,
+                    detune=3,
+                    key_vel_sens=4,
+                ),
+                DX7Operator(
+                    eg_rates=(99, 84, 65, 85),
+                    eg_levels=(99, 25, 0, 0),
+                    output_level=55,
+                    freq_coarse=11,
+                    key_vel_sens=5,
+                ),
+            ),
+        ),
+        "deep_sub_bass": DX7Patch(
+            name="DEEP SUB",
+            algorithm=1,
+            feedback=5,
+            operators=(
+                DX7Operator(
+                    eg_rates=(99, 45, 30, 66),
+                    eg_levels=(99, 90, 78, 0),
+                    output_level=99,
+                    freq_coarse=1,
+                    key_vel_sens=2,
+                ),
+                DX7Operator(
+                    eg_rates=(99, 65, 45, 72),
+                    eg_levels=(99, 58, 22, 0),
+                    output_level=76,
+                    freq_coarse=1,
+                    key_vel_sens=5,
+                ),
+                DX7Operator(
+                    eg_rates=(99, 42, 28, 64),
+                    eg_levels=(99, 86, 70, 0),
+                    output_level=84,
+                    freq_coarse=0,
+                    key_vel_sens=2,
+                ),
+                DX7Operator(
+                    eg_rates=(99, 70, 52, 76),
+                    eg_levels=(99, 45, 10, 0),
+                    output_level=68,
+                    freq_coarse=2,
+                    key_vel_sens=4,
+                ),
+                DX7Operator(
+                    eg_rates=(96, 62, 44, 72),
+                    eg_levels=(99, 50, 12, 0),
+                    output_level=60,
+                    freq_coarse=3,
+                    key_vel_sens=3,
+                ),
+                DX7Operator(
+                    eg_rates=(98, 74, 58, 78),
+                    eg_levels=(99, 40, 8, 0),
+                    output_level=55,
+                    freq_coarse=1,
+                    key_vel_sens=4,
+                ),
+            ),
+        ),
+        "coral_pad": DX7Patch(
+            name="CORAL PAD",
+            algorithm=32,
+            feedback=4,
+            operators=(
+                DX7Operator(
+                    eg_rates=(32, 22, 18, 28),
+                    eg_levels=(99, 90, 85, 0),
+                    output_level=90,
+                    freq_coarse=1,
+                    detune=-3,
+                    key_vel_sens=2,
+                ),
+                DX7Operator(
+                    eg_rates=(28, 20, 16, 26),
+                    eg_levels=(99, 88, 82, 0),
+                    output_level=86,
+                    freq_coarse=1,
+                    detune=3,
+                    key_vel_sens=2,
+                ),
+                DX7Operator(
+                    eg_rates=(24, 18, 15, 24),
+                    eg_levels=(99, 84, 78, 0),
+                    output_level=78,
+                    freq_coarse=2,
+                    detune=-2,
+                    key_vel_sens=3,
+                ),
+                DX7Operator(
+                    eg_rates=(22, 18, 14, 24),
+                    eg_levels=(99, 80, 74, 0),
+                    output_level=74,
+                    freq_coarse=3,
+                    detune=2,
+                    key_vel_sens=3,
+                ),
+                DX7Operator(
+                    eg_rates=(20, 16, 14, 22),
+                    eg_levels=(99, 76, 68, 0),
+                    output_level=68,
+                    freq_coarse=4,
+                    freq_fine=2,
+                    key_vel_sens=3,
+                ),
+                DX7Operator(
+                    eg_rates=(18, 16, 12, 20),
+                    eg_levels=(99, 72, 64, 0),
+                    output_level=64,
+                    freq_coarse=0,
+                    detune=1,
+                    key_vel_sens=2,
+                ),
+            ),
+        ),
+        "dub_chord_bell": DX7Patch(
+            name="DUB BELL",
+            algorithm=7,
+            feedback=5,
+            operators=(
+                DX7Operator(
+                    eg_rates=(98, 42, 30, 52),
+                    eg_levels=(99, 80, 48, 0),
+                    output_level=95,
+                    freq_coarse=1,
+                    key_vel_sens=3,
+                ),
+                DX7Operator(
+                    eg_rates=(99, 64, 48, 66),
+                    eg_levels=(99, 50, 12, 0),
+                    output_level=82,
+                    freq_coarse=3,
+                    key_vel_sens=5,
+                ),
+                DX7Operator(
+                    eg_rates=(95, 38, 26, 48),
+                    eg_levels=(99, 76, 42, 0),
+                    output_level=88,
+                    freq_coarse=2,
+                    detune=2,
+                    key_vel_sens=3,
+                ),
+                DX7Operator(
+                    eg_rates=(98, 60, 42, 64),
+                    eg_levels=(99, 55, 16, 0),
+                    output_level=74,
+                    freq_coarse=5,
+                    key_vel_sens=5,
+                ),
+                DX7Operator(
+                    eg_rates=(96, 54, 36, 58),
+                    eg_levels=(99, 60, 18, 0),
+                    output_level=70,
+                    freq_coarse=7,
+                    key_vel_sens=4,
+                ),
+                DX7Operator(
+                    eg_rates=(99, 70, 52, 70),
+                    eg_levels=(99, 45, 10, 0),
+                    output_level=66,
+                    freq_coarse=1,
+                    key_vel_sens=5,
+                ),
+            ),
+        ),
+        "abyssal_brass": DX7Patch(
+            name="ABYSS BRASS",
+            algorithm=22,
+            feedback=6,
+            operators=(
+                DX7Operator(
+                    eg_rates=(72, 38, 26, 52),
+                    eg_levels=(99, 88, 76, 0),
+                    output_level=94,
+                    freq_coarse=1,
+                    key_vel_sens=3,
+                ),
+                DX7Operator(
+                    eg_rates=(68, 42, 30, 56),
+                    eg_levels=(99, 80, 62, 0),
+                    output_level=84,
+                    freq_coarse=1,
+                    detune=2,
+                    key_vel_sens=5,
+                ),
+                DX7Operator(
+                    eg_rates=(65, 36, 26, 50),
+                    eg_levels=(99, 86, 72, 0),
+                    output_level=86,
+                    freq_coarse=1,
+                    detune=-2,
+                    key_vel_sens=3,
+                ),
+                DX7Operator(
+                    eg_rates=(62, 34, 24, 48),
+                    eg_levels=(99, 84, 70, 0),
+                    output_level=82,
+                    freq_coarse=2,
+                    key_vel_sens=3,
+                ),
+                DX7Operator(
+                    eg_rates=(60, 32, 22, 46),
+                    eg_levels=(99, 82, 68, 0),
+                    output_level=78,
+                    freq_coarse=0,
+                    key_vel_sens=2,
+                ),
+                DX7Operator(
+                    eg_rates=(58, 45, 35, 58),
+                    eg_levels=(99, 78, 58, 0),
+                    output_level=82,
+                    freq_coarse=1,
+                    key_vel_sens=5,
+                ),
+            ),
+        ),
+    }
+
+
+DX7_FACTORY_PATCHES: dict[str, DX7Patch] = _make_dx7_factory_patches()
+
+
+def _dx7_rate_to_seconds(
+    rate: int, *, min_s: float = 0.002, max_s: float = 3.5
+) -> float:
+    r = float(np.clip(rate, 0, 99)) / 99.0
+    return float(min_s * ((max_s / min_s) ** (1.0 - r)))
+
+
+def _dx7_level_to_gain(level: int) -> float:
+    lv = float(np.clip(level, 0, 99))
+    if lv <= 0.0:
+        return 0.0
+    # DX7 output level: roughly 0.75 dB per step below 99
+    return float(10.0 ** ((lv - 99.0) * 0.032))
+
+
+class DX7Synth(_AquanodeBaseSynth):
+    """6-operator PM/FM synthesizer supporting all 32 Yamaha DX7 algorithms and ``.syx`` banks."""
+
+    def __init__(
+        self,
+        patch: DX7Patch | str = "aquatic_epiano",
+        *,
+        algorithm: int | None = None,
+        feedback: int | None = None,
+        mod_depth: float = 1.0,
+        brightness: float = 1.0,
+        chorus_mix: float = 0.15,
+        output_gain: float = 0.72,
+    ) -> None:
+        if isinstance(patch, str):
+            key = patch.strip().lower()
+            if key not in DX7_FACTORY_PATCHES:
+                valid = ", ".join(sorted(DX7_FACTORY_PATCHES))
+                raise ParameterValidationError(
+                    f"Unknown DX7 factory patch '{patch}'. Available: {valid}"
+                )
+            resolved_patch = DX7_FACTORY_PATCHES[key]
+        elif isinstance(patch, DX7Patch):
+            resolved_patch = patch
+        else:
+            raise ParameterValidationError(
+                f"DX7Synth patch must be DX7Patch or preset name str, got {type(patch).__name__}"
+            )
+        self.patch = resolved_patch
+        self.algorithm = (
+            int(algorithm) if algorithm is not None else int(resolved_patch.algorithm)
+        )
+        if not (1 <= self.algorithm <= 32):
+            raise ParameterValidationError(
+                f"DX7 algorithm must be in 1..32, got {self.algorithm}"
+            )
+        self.feedback = (
+            int(np.clip(feedback, 0, 7))
+            if feedback is not None
+            else int(np.clip(resolved_patch.feedback, 0, 7))
+        )
+        self.mod_depth = float(np.clip(mod_depth, 0.0, 4.0))
+        self.brightness = float(np.clip(brightness, 0.1, 3.0))
+        self.chorus_mix = float(np.clip(chorus_mix, 0.0, 1.0))
+        self.output_gain = float(np.clip(output_gain, 0.05, 2.0))
+
+    @classmethod
+    def from_syx(
+        cls,
+        path: str | Path,
+        *,
+        index: int = 0,
+        **kwargs: Any,
+    ) -> DX7Synth:
+        """Load a patch by index from a DX7 ``.syx`` bank file."""
+        patches = load_dx7_bank(path)
+        if not (0 <= index < len(patches)):
+            raise ParameterValidationError(
+                f"DX7 patch index {index} out of range (bank has {len(patches)} patches)."
+            )
+        return cls(patches[index], **kwargs)
+
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        return {
+            "mod_depth": ParameterSpec(
+                name="mod_depth", default=self.mod_depth, min_value=0.0, max_value=4.0
+            ),
+            "brightness": ParameterSpec(
+                name="brightness", default=self.brightness, min_value=0.1, max_value=3.0
+            ),
+            "chorus_mix": ParameterSpec(
+                name="chorus_mix", default=self.chorus_mix, min_value=0.0, max_value=1.0
+            ),
+            "output_gain": ParameterSpec(
+                name="output_gain",
+                default=self.output_gain,
+                min_value=0.05,
+                max_value=2.0,
+            ),
+        }
+
+    def render(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_beats: float | None = None,
+        duration_seconds: float | None = None,
+        tail_seconds: float = 0.0,
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+        tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+    ) -> AudioBuffer:
+        _ = (pitch_bends, param_automation)
+        max_rel = max(
+            _dx7_rate_to_seconds(op.eg_rates[3], min_s=0.015, max_s=2.2)
+            for op in self.patch.operators
+        )
+        tl, out, total_samples = self._prepare_buffer(
+            notes,
+            timeline=timeline,
+            duration_beats=duration_beats,
+            duration_seconds=duration_seconds,
+            tail_seconds=tail_seconds,
+            cc_events=cc_events,
+            release_seconds=max_rel,
+        )
+        if total_samples == 0 or not notes:
+            return self._finalize(out, cc_events, tl, total_samples)
+
+        carriers, mod_map, fb_op = DX7_ALGORITHMS[self.algorithm]
+        # Compute topological evaluation order (modulators before targets)
+        eval_order: list[int] = []
+        visited: set[int] = set()
+
+        def _visit(op_idx: int) -> None:
+            if op_idx in visited:
+                return
+            visited.add(op_idx)
+            for src in mod_map.get(op_idx, ()):
+                _visit(src)
+            eval_order.append(op_idx)
+
+        for c in carriers:
+            _visit(c)
+        for op_idx in range(6):
+            _visit(op_idx)
+
+        transpose_semi = int(self.patch.transpose) - 24
+        fb_amount = (
+            float(2.0 ** (self.feedback - 7)) * 2.2 if self.feedback > 0 else 0.0
+        )
+
+        for note in notes:
+            start_idx = tl.beats_to_samples(note.start_beat)
+            if start_idx >= total_samples:
+                continue
+            gate_samp = max(
+                1,
+                tl.beats_to_samples(note.start_beat + note.duration_beats) - start_idx,
+            )
+            rel_samp = round(max_rel * SAMPLE_RATE)
+            voice_n = min(total_samples - start_idx, gate_samp + rel_samp)
+            if voice_n <= 0:
+                continue
+
+            base_hz = resolve_note_hz(
+                int(np.clip(note.pitch + transpose_semi, 0, 127)),
+                note.fine_pitch_cents,
+                tuning,
+            )
+            vel_norm = float(np.clip(note.velocity, 1, 127)) / 127.0
+            t = np.arange(voice_n, dtype=np.float64) / float(SAMPLE_RATE)
+
+            op_outputs: dict[int, np.ndarray] = {}
+            for op_idx in eval_order:
+                op = self.patch.operators[op_idx]
+                if op.osc_mode == 1:
+                    freq_hz = op.frequency_ratio
+                else:
+                    detune_mult = 2.0 ** (float(op.detune) * 1.5 / 1200.0)
+                    freq_hz = base_hz * op.frequency_ratio * detune_mult
+
+                att_s = _dx7_rate_to_seconds(op.eg_rates[0], min_s=0.002, max_s=1.8)
+                dec_s = _dx7_rate_to_seconds(op.eg_rates[1], min_s=0.015, max_s=2.4)
+                sus = float(np.clip(op.eg_levels[2], 0, 99)) / 99.0
+                rel_s = _dx7_rate_to_seconds(op.eg_rates[3], min_s=0.015, max_s=2.2)
+                env = _adsr(voice_n, gate_samp, att_s, dec_s, sus, rel_s).astype(
+                    np.float64
+                )
+
+                vel_curve = 1.0 - (float(op.key_vel_sens) / 7.0) * (1.0 - vel_norm)
+                level = _dx7_level_to_gain(op.output_level) * vel_curve
+
+                phase = 2.0 * np.pi * freq_hz * t
+                mod_sig = np.zeros(voice_n, dtype=np.float64)
+                for src in mod_map.get(op_idx, ()):
+                    mod_sig += op_outputs[src]
+
+                if op_idx == fb_op and fb_amount > 0.0:
+                    # 2-pass self-phase-modulation approximation (stable & fast)
+                    pre = np.sin(phase + mod_sig)
+                    sig = np.sin(phase + mod_sig + fb_amount * pre)
+                else:
+                    sig = np.sin(phase + mod_sig)
+
+                if op_idx in carriers:
+                    op_outputs[op_idx] = sig * env * level
+                else:
+                    op_outputs[op_idx] = (
+                        sig * env * level * (3.8 * self.mod_depth * self.brightness)
+                    )
+
+            mix = np.zeros(voice_n, dtype=np.float64)
+            for c in carriers:
+                mix += op_outputs[c]
+            mix /= max(1.0, math.sqrt(float(len(carriers))))
+            mix *= self.output_gain * (0.45 + 0.55 * vel_norm)
+            _mix_voice(out, mix.astype(np.float32), start_idx, pan=float(note.pan))
+
+        if self.chorus_mix > 1e-4:
+            out = _apply_stereo_chorus(
+                out, rate_hz=0.55, depth_ms=3.8, mix=self.chorus_mix
+            )
+        return self._finalize(out, cc_events, tl, total_samples)
+
+
+# ------------------------------------------------------------------ 2. AliasSynth
+
+
+class AliasSynth(_AquanodeBaseSynth):
+    """Deliberately non-anti-aliased Nyquist-folding synth with FM, wavefolder, and bitcrusher."""
+
+    def __init__(
+        self,
+        *,
+        fold_rate_hz: float = 9500.0,
+        fm_ratio: float = 2.5,
+        fm_index: float = 1.6,
+        wavefold: float = 0.45,
+        bit_depth: float = 10.0,
+        attack_s: float = 0.008,
+        decay_s: float = 0.28,
+        sustain: float = 0.65,
+        release_s: float = 0.25,
+        output_gain: float = 0.68,
+    ) -> None:
+        self.fold_rate_hz = float(np.clip(fold_rate_hz, 400.0, SAMPLE_RATE))
+        self.fm_ratio = float(np.clip(fm_ratio, 0.25, 16.0))
+        self.fm_index = float(np.clip(fm_index, 0.0, 12.0))
+        self.wavefold = float(np.clip(wavefold, 0.0, 1.0))
+        self.bit_depth = float(np.clip(bit_depth, 2.0, 16.0))
+        self.attack_s = float(np.clip(attack_s, 0.001, 5.0))
+        self.decay_s = float(np.clip(decay_s, 0.005, 8.0))
+        self.sustain = float(np.clip(sustain, 0.0, 1.0))
+        self.release_s = float(np.clip(release_s, 0.005, 8.0))
+        self.output_gain = float(np.clip(output_gain, 0.05, 2.0))
+
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        return {
+            "fold_rate_hz": ParameterSpec(
+                name="fold_rate_hz",
+                default=self.fold_rate_hz,
+                min_value=400.0,
+                max_value=float(SAMPLE_RATE),
+                unit="Hz",
+            ),
+            "fm_ratio": ParameterSpec(
+                name="fm_ratio", default=self.fm_ratio, min_value=0.25, max_value=16.0
+            ),
+            "fm_index": ParameterSpec(
+                name="fm_index", default=self.fm_index, min_value=0.0, max_value=12.0
+            ),
+            "wavefold": ParameterSpec(
+                name="wavefold", default=self.wavefold, min_value=0.0, max_value=1.0
+            ),
+            "bit_depth": ParameterSpec(
+                name="bit_depth",
+                default=self.bit_depth,
+                min_value=2.0,
+                max_value=16.0,
+                unit="bits",
+            ),
+            "output_gain": ParameterSpec(
+                name="output_gain",
+                default=self.output_gain,
+                min_value=0.05,
+                max_value=2.0,
+            ),
+        }
+
+    def render(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_beats: float | None = None,
+        duration_seconds: float | None = None,
+        tail_seconds: float = 0.0,
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+        tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+    ) -> AudioBuffer:
+        _ = (pitch_bends, param_automation)
+        tl, out, total_samples = self._prepare_buffer(
+            notes,
+            timeline=timeline,
+            duration_beats=duration_beats,
+            duration_seconds=duration_seconds,
+            tail_seconds=tail_seconds,
+            cc_events=cc_events,
+            release_seconds=self.release_s,
+        )
+        if total_samples == 0 or not notes:
+            return self._finalize(out, cc_events, tl, total_samples)
+
+        step_samples = max(1, round(float(SAMPLE_RATE) / self.fold_rate_hz))
+        levels = float(2.0 ** (self.bit_depth - 1.0))
+        fold_drive = 1.0 + 4.5 * self.wavefold
+
+        for note in notes:
+            start_idx = tl.beats_to_samples(note.start_beat)
+            if start_idx >= total_samples:
+                continue
+            gate_samp = max(
+                1,
+                tl.beats_to_samples(note.start_beat + note.duration_beats) - start_idx,
+            )
+            rel_samp = round(self.release_s * SAMPLE_RATE)
+            voice_n = min(total_samples - start_idx, gate_samp + rel_samp)
+            if voice_n <= 0:
+                continue
+
+            hz = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
+            vel = float(np.clip(note.velocity, 1, 127)) / 127.0
+            # Deliberate sample-and-hold time grid for authentic Nyquist folding
+            n_idx = (np.arange(voice_n, dtype=np.int64) // step_samples) * step_samples
+            t_q = n_idx.astype(np.float64) / float(SAMPLE_RATE)
+
+            mod = np.sin(2.0 * np.pi * (hz * self.fm_ratio) * t_q) * self.fm_index
+            raw_sig = np.sin(2.0 * np.pi * hz * t_q + mod)
+            if self.wavefold > 1e-4:
+                raw_sig = np.sin(raw_sig * fold_drive * (0.5 * np.pi))
+            if self.bit_depth < 15.9:
+                raw_sig = np.round(raw_sig * levels) / levels
+
+            env = _adsr(
+                voice_n,
+                gate_samp,
+                self.attack_s,
+                self.decay_s,
+                self.sustain,
+                self.release_s,
+            )
+            voice = (
+                raw_sig.astype(np.float32)
+                * env
+                * np.float32(self.output_gain * (0.35 + 0.65 * vel))
+            )
+            _mix_voice(out, voice, start_idx, pan=float(note.pan))
+
+        return self._finalize(out, cc_events, tl, total_samples)
+
+
+# ------------------------------------------------------------------ 3. AlphaBetaSynth
+
+
+class AlphaBetaSynth(_AquanodeBaseSynth):
+    """Smooth liquid-filter VA synth inspired by AlphaBeta / LinPlug Alpha 3 with ``.fxp`` support."""
+
+    def __init__(
+        self,
+        *,
+        osc1_wave: str = "saw",
+        osc2_wave: str = "square",
+        osc_mix: float = 0.5,
+        detune_cents: float = 10.0,
+        cutoff_hz: float = 2800.0,
+        resonance: float = 0.35,
+        character: str = "classic",
+        chorus_mix: float = 0.3,
+        attack_s: float = 0.015,
+        decay_s: float = 0.35,
+        sustain: float = 0.72,
+        release_s: float = 0.35,
+        output_gain: float = 0.7,
+        preset: AlphaPreset | None = None,
+    ) -> None:
+        char = character.strip().lower()
+        if char not in ("classic", "native"):
+            raise ParameterValidationError(
+                f"AlphaBetaSynth character must be 'classic' or 'native', got {character!r}"
+            )
+        self.osc1_wave = osc1_wave.strip().lower()
+        self.osc2_wave = osc2_wave.strip().lower()
+        self.character = char
+        mp = preset.mapped_params if preset is not None else {}
+        self.osc_mix = float(np.clip(mp.get("osc_mix", osc_mix), 0.0, 1.0))
+        self.detune_cents = float(
+            np.clip(mp.get("detune_cents", detune_cents), 0.0, 100.0)
+        )
+        self.cutoff_hz = float(np.clip(mp.get("cutoff_hz", cutoff_hz), 60.0, 18000.0))
+        self.resonance = float(np.clip(mp.get("resonance", resonance), 0.0, 0.92))
+        self.chorus_mix = float(np.clip(mp.get("chorus_mix", chorus_mix), 0.0, 1.0))
+        self.attack_s = float(np.clip(mp.get("attack_s", attack_s), 0.001, 5.0))
+        self.decay_s = float(np.clip(mp.get("decay_s", decay_s), 0.005, 8.0))
+        self.sustain = float(np.clip(mp.get("sustain", sustain), 0.0, 1.0))
+        self.release_s = float(np.clip(mp.get("release_s", release_s), 0.005, 8.0))
+        self.output_gain = float(np.clip(output_gain, 0.05, 2.0))
+        self.preset = preset
+
+    @classmethod
+    def from_fxp(cls, path: str | Path, **kwargs: Any) -> AlphaBetaSynth:
+        """Instantiate an ``AlphaBetaSynth`` from a LinPlug Alpha 3 ``.fxp`` preset file."""
+        return cls(preset=load_alpha_fxp(path), **kwargs)
+
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        return {
+            "cutoff_hz": ParameterSpec(
+                name="cutoff_hz",
+                default=self.cutoff_hz,
+                min_value=60.0,
+                max_value=18000.0,
+                unit="Hz",
+            ),
+            "resonance": ParameterSpec(
+                name="resonance", default=self.resonance, min_value=0.0, max_value=0.92
+            ),
+            "detune_cents": ParameterSpec(
+                name="detune_cents",
+                default=self.detune_cents,
+                min_value=0.0,
+                max_value=100.0,
+                unit="cents",
+            ),
+            "osc_mix": ParameterSpec(
+                name="osc_mix", default=self.osc_mix, min_value=0.0, max_value=1.0
+            ),
+            "chorus_mix": ParameterSpec(
+                name="chorus_mix", default=self.chorus_mix, min_value=0.0, max_value=1.0
+            ),
+            "output_gain": ParameterSpec(
+                name="output_gain",
+                default=self.output_gain,
+                min_value=0.05,
+                max_value=2.0,
+            ),
+        }
+
+    def render(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_beats: float | None = None,
+        duration_seconds: float | None = None,
+        tail_seconds: float = 0.0,
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+        tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+    ) -> AudioBuffer:
+        _ = (pitch_bends, param_automation)
+        tl, out, total_samples = self._prepare_buffer(
+            notes,
+            timeline=timeline,
+            duration_beats=duration_beats,
+            duration_seconds=duration_seconds,
+            tail_seconds=tail_seconds,
+            cc_events=cc_events,
+            release_seconds=self.release_s,
+        )
+        if total_samples == 0 or not notes:
+            return self._finalize(out, cc_events, tl, total_samples)
+
+        detune_ratio = 2.0 ** (self.detune_cents / 1200.0)
+        for note in notes:
+            start_idx = tl.beats_to_samples(note.start_beat)
+            if start_idx >= total_samples:
+                continue
+            gate_samp = max(
+                1,
+                tl.beats_to_samples(note.start_beat + note.duration_beats) - start_idx,
+            )
+            rel_samp = round(self.release_s * SAMPLE_RATE)
+            voice_n = min(total_samples - start_idx, gate_samp + rel_samp)
+            if voice_n <= 0:
+                continue
+
+            hz = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
+            vel = float(np.clip(note.velocity, 1, 127)) / 127.0
+            t = np.arange(voice_n, dtype=np.float64) / float(SAMPLE_RATE)
+            o1 = _osc_wave(2.0 * np.pi * hz * t, self.osc1_wave)
+            o2 = _osc_wave(2.0 * np.pi * (hz * detune_ratio) * t + 0.35, self.osc2_wave)
+            raw = (1.0 - self.osc_mix) * o1 + self.osc_mix * o2
+            env = _adsr(
+                voice_n,
+                gate_samp,
+                self.attack_s,
+                self.decay_s,
+                self.sustain,
+                self.release_s,
+            )
+            voice = (
+                raw.astype(np.float32)
+                * env
+                * np.float32(self.output_gain * (0.35 + 0.65 * vel))
+            )
+            _mix_voice(out, voice, start_idx, pan=float(note.pan))
+
+        poles = 4 if self.character == "classic" else 2
+        drive = 1.45 if self.character == "classic" else 1.0
+        out = _apply_liquid_lowpass(
+            out, self.cutoff_hz, self.resonance, poles=poles, drive=drive
+        )
+        if self.chorus_mix > 1e-4:
+            out = _apply_stereo_chorus(
+                out, rate_hz=0.72, depth_ms=5.2, mix=self.chorus_mix
+            )
+        return self._finalize(out, cc_events, tl, total_samples)
+
+
+# ------------------------------------------------------------------ 4. CombWeaveSynth
+
+
+class CombWeaveSynth(_AquanodeBaseSynth):
+    """Dual-bank experimental additive synth (up to 128 sine partials, equidistant/exponential/harmonic)."""
+
+    def __init__(
+        self,
+        *,
+        num_partials: int = 32,
+        spacing: str = "harmonic",
+        spread: float = 1.0,
+        rolloff: float = 1.15,
+        note_lock: bool = True,
+        mirror: bool = True,
+        bank_detune_cents: float = 7.5,
+        attack_s: float = 0.04,
+        decay_s: float = 0.45,
+        sustain: float = 0.72,
+        release_s: float = 0.55,
+        output_gain: float = 0.72,
+    ) -> None:
+        sp = spacing.strip().lower()
+        if sp not in ("equidistant", "exponential", "harmonic"):
+            raise ParameterValidationError(
+                f"CombWeaveSynth spacing must be 'equidistant', 'exponential', or 'harmonic', got {spacing!r}"
+            )
+        self.num_partials = int(np.clip(num_partials, 1, 128))
+        self.spacing = sp
+        self.spread = float(np.clip(spread, 0.1, 4.0))
+        self.rolloff = float(np.clip(rolloff, 0.2, 4.0))
+        self.note_lock = bool(note_lock)
+        self.mirror = bool(mirror)
+        self.bank_detune_cents = float(np.clip(bank_detune_cents, 0.0, 50.0))
+        self.attack_s = float(np.clip(attack_s, 0.001, 5.0))
+        self.decay_s = float(np.clip(decay_s, 0.005, 8.0))
+        self.sustain = float(np.clip(sustain, 0.0, 1.0))
+        self.release_s = float(np.clip(release_s, 0.005, 8.0))
+        self.output_gain = float(np.clip(output_gain, 0.05, 2.0))
+
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        return {
+            "num_partials": ParameterSpec(
+                name="num_partials",
+                default=float(self.num_partials),
+                min_value=1.0,
+                max_value=128.0,
+                step=1.0,
+            ),
+            "spread": ParameterSpec(
+                name="spread", default=self.spread, min_value=0.1, max_value=4.0
+            ),
+            "rolloff": ParameterSpec(
+                name="rolloff", default=self.rolloff, min_value=0.2, max_value=4.0
+            ),
+            "bank_detune_cents": ParameterSpec(
+                name="bank_detune_cents",
+                default=self.bank_detune_cents,
+                min_value=0.0,
+                max_value=50.0,
+                unit="cents",
+            ),
+            "output_gain": ParameterSpec(
+                name="output_gain",
+                default=self.output_gain,
+                min_value=0.05,
+                max_value=2.0,
+            ),
+        }
+
+    def _partial_freqs_and_amps(self, base_hz: float) -> tuple[np.ndarray, np.ndarray]:
+        k = np.arange(1, self.num_partials + 1, dtype=np.float64)
+        if self.spacing == "harmonic":
+            freqs = base_hz * (1.0 + (k - 1.0) * self.spread)
+        elif self.spacing == "equidistant":
+            step_hz = (base_hz if self.note_lock else 110.0) * 0.5 * self.spread
+            freqs = base_hz + (k - 1.0) * step_hz
+        else:  # exponential
+            ratio = 1.0 + 0.12 * self.spread
+            freqs = base_hz * (ratio ** (k - 1.0))
+        amps = 1.0 / (k**self.rolloff)
+        if self.mirror:
+            # Bidirectional mirror adds subtle sub-mirror partials folded around base_hz
+            mirror_freqs = np.maximum(28.0, 2.0 * base_hz - freqs * 0.5)
+            freqs = np.concatenate([freqs, mirror_freqs[: min(16, self.num_partials)]])
+            amps = np.concatenate([amps, amps[: min(16, self.num_partials)] * 0.35])
+        valid = freqs < (SAMPLE_RATE * 0.44)
+        freqs = freqs[valid]
+        amps = amps[valid]
+        if amps.size > 0:
+            amps = amps / float(np.sum(amps))
+        return freqs, amps
+
+    def render(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_beats: float | None = None,
+        duration_seconds: float | None = None,
+        tail_seconds: float = 0.0,
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+        tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+    ) -> AudioBuffer:
+        _ = (pitch_bends, param_automation)
+        tl, out, total_samples = self._prepare_buffer(
+            notes,
+            timeline=timeline,
+            duration_beats=duration_beats,
+            duration_seconds=duration_seconds,
+            tail_seconds=tail_seconds,
+            cc_events=cc_events,
+            release_seconds=self.release_s,
+        )
+        if total_samples == 0 or not notes:
+            return self._finalize(out, cc_events, tl, total_samples)
+
+        detune_up = 2.0 ** (self.bank_detune_cents / 1200.0)
+        detune_dn = 2.0 ** (-self.bank_detune_cents / 1200.0)
+
+        for note in notes:
+            start_idx = tl.beats_to_samples(note.start_beat)
+            if start_idx >= total_samples:
+                continue
+            gate_samp = max(
+                1,
+                tl.beats_to_samples(note.start_beat + note.duration_beats) - start_idx,
+            )
+            rel_samp = round(self.release_s * SAMPLE_RATE)
+            voice_n = min(total_samples - start_idx, gate_samp + rel_samp)
+            if voice_n <= 0:
+                continue
+
+            hz = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
+            vel = float(np.clip(note.velocity, 1, 127)) / 127.0
+            freqs, amps = self._partial_freqs_and_amps(hz)
+            if freqs.size == 0:
+                continue
+            t = np.arange(voice_n, dtype=np.float64) / float(SAMPLE_RATE)
+            bank_l = np.zeros(voice_n, dtype=np.float64)
+            bank_r = np.zeros(voice_n, dtype=np.float64)
+            for f_p, a_p in zip(freqs, amps, strict=True):
+                bank_l += a_p * np.sin(2.0 * np.pi * (f_p * detune_dn) * t)
+                bank_r += a_p * np.sin(2.0 * np.pi * (f_p * detune_up) * t + 0.4)
+
+            env = _adsr(
+                voice_n,
+                gate_samp,
+                self.attack_s,
+                self.decay_s,
+                self.sustain,
+                self.release_s,
+            ).astype(np.float64)
+            scale = self.output_gain * (0.4 + 0.6 * vel) * 2.2
+            stereo_v = np.stack(
+                [bank_l * env * scale, bank_r * env * scale], axis=0
+            ).astype(np.float32)
+            _mix_voice(out, stereo_v, start_idx)
+
+        return self._finalize(out, cc_events, tl, total_samples)
+
+
+# ------------------------------------------------------------------ 5. DropletsSynth
+
+
+class DropletsSynth(_AquanodeBaseSynth):
+    """Physical water-droplet / Minnaert bubble acoustics synthesizer."""
+
+    def __init__(
+        self,
+        *,
+        mode: str = "droplet",
+        droplet_size: float = 0.45,
+        splash_density: float = 0.55,
+        key_track: bool = True,
+        chirp_amount: float = 0.55,
+        seed: int = 42,
+        output_gain: float = 0.78,
+    ) -> None:
+        m = mode.strip().lower()
+        if m not in ("droplet", "stream", "river"):
+            raise ParameterValidationError(
+                f"DropletsSynth mode must be 'droplet', 'stream', or 'river', got {mode!r}"
+            )
+        self.mode = m
+        self.droplet_size = float(np.clip(droplet_size, 0.05, 1.0))
+        self.splash_density = float(np.clip(splash_density, 0.0, 1.0))
+        self.key_track = bool(key_track)
+        self.chirp_amount = float(np.clip(chirp_amount, 0.0, 2.0))
+        self.seed = int(seed)
+        self.output_gain = float(np.clip(output_gain, 0.05, 2.0))
+
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        return {
+            "droplet_size": ParameterSpec(
+                name="droplet_size",
+                default=self.droplet_size,
+                min_value=0.05,
+                max_value=1.0,
+            ),
+            "splash_density": ParameterSpec(
+                name="splash_density",
+                default=self.splash_density,
+                min_value=0.0,
+                max_value=1.0,
+            ),
+            "chirp_amount": ParameterSpec(
+                name="chirp_amount",
+                default=self.chirp_amount,
+                min_value=0.0,
+                max_value=2.0,
+            ),
+            "output_gain": ParameterSpec(
+                name="output_gain",
+                default=self.output_gain,
+                min_value=0.05,
+                max_value=2.0,
+            ),
+        }
+
+    def _render_bubble(
+        self,
+        f0_hz: float,
+        amp: float,
+        rng: np.random.Generator,
+    ) -> np.ndarray:
+        """Synthesize a single Minnaert rising-chirp damped sine bubble."""
+        dur_s = float(np.clip(0.035 + 0.14 * self.droplet_size, 0.02, 0.25))
+        n = max(64, round(dur_s * SAMPLE_RATE))
+        t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
+        # Minnaert bubble rises in frequency as it nears the water surface
+        xi = float(rng.uniform(0.18, 0.42)) * (0.5 + self.chirp_amount)
+        inst_phase = 2.0 * np.pi * f0_hz * (t + 0.5 * xi * (t**2) / max(0.02, dur_s))
+        tau = max(0.004, dur_s * 0.24)
+        env = np.exp(-t / tau) * (1.0 - np.exp(-t / 0.0012))
+        return (np.sin(inst_phase) * env * amp).astype(np.float32)
+
+    def render(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_beats: float | None = None,
+        duration_seconds: float | None = None,
+        tail_seconds: float = 0.0,
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+        tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+    ) -> AudioBuffer:
+        _ = (pitch_bends, param_automation)
+        tl, out, total_samples = self._prepare_buffer(
+            notes,
+            timeline=timeline,
+            duration_beats=duration_beats,
+            duration_seconds=duration_seconds,
+            tail_seconds=tail_seconds,
+            cc_events=cc_events,
+            release_seconds=0.35,
+        )
+        if total_samples == 0:
+            return self._finalize(out, cc_events, tl, total_samples)
+
+        rng = np.random.default_rng(self.seed)
+
+        for note in notes:
+            start_idx = tl.beats_to_samples(note.start_beat)
+            if start_idx >= total_samples:
+                continue
+            vel = float(np.clip(note.velocity, 1, 127)) / 127.0
+            if self.key_track:
+                f0 = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
+            else:
+                # Minnaert resonance inversely proportional to bubble radius
+                f0 = float(300.0 + 1800.0 * (1.0 - self.droplet_size))
+
+            main_bubble = self._render_bubble(
+                f0, self.output_gain * (0.45 + 0.55 * vel), rng
+            )
+            _mix_voice(out, main_bubble, start_idx, pan=float(note.pan))
+
+            # Secondary splash / stream / river micro-bubbles
+            span_s = max(0.08, tl.beats_to_seconds(note.duration_beats))
+            base_count = {"droplet": 3, "stream": 14, "river": 28}[self.mode]
+            n_splashes = max(1, round(base_count * (0.25 + self.splash_density)))
+            for _ in range(n_splashes):
+                off = start_idx + int(
+                    rng.integers(0, max(1, int(span_s * SAMPLE_RATE)))
+                )
+                if off >= total_samples:
+                    continue
+                sub_f0 = float(np.clip(f0 * rng.uniform(0.75, 2.3), 180.0, 6500.0))
+                sub_amp = self.output_gain * vel * float(rng.uniform(0.15, 0.45))
+                sub_pan = float(np.clip(note.pan + rng.uniform(-0.7, 0.7), -1.0, 1.0))
+                _mix_voice(
+                    out, self._render_bubble(sub_f0, sub_amp, rng), off, pan=sub_pan
+                )
+
+        # Gentle stream/river water-bed texture noise in stream/river modes
+        if self.mode in ("stream", "river") and total_samples > 64:
+            bed_level = 0.04 if self.mode == "stream" else 0.085
+            noise = rng.standard_normal((2, total_samples)).astype(np.float64)
+            sos = _rbj_lowpass_sos(2400.0 if self.mode == "stream" else 1600.0, 0.85)
+            bed = signal.sosfilt(sos, noise, axis=1).astype(np.float32)
+            out += bed * np.float32(bed_level * self.output_gain)
+
+        return self._finalize(out, cc_events, tl, total_samples)
+
+
+# ------------------------------------------------------------------ 6. FM12Synth
+
+
+class FM12Synth(_AquanodeBaseSynth):
+    """12-operator PM/FM synthesizer with configurable modulation matrix, waveforms, and stereo chorus."""
+
+    def __init__(
+        self,
+        *,
+        topology: str = "parallel_pairs",
+        mod_matrix: np.ndarray | Sequence[Sequence[float]] | None = None,
+        waveform: str = "sine",
+        fm_index: float = 1.4,
+        ratios: Sequence[float] | None = None,
+        chorus_mix: float = 0.25,
+        attack_s: float = 0.015,
+        decay_s: float = 0.4,
+        sustain: float = 0.68,
+        release_s: float = 0.42,
+        output_gain: float = 0.72,
+    ) -> None:
+        topo = topology.strip().lower()
+        if topo not in (
+            "parallel_pairs",
+            "cascade",
+            "oceanic_cluster",
+            "metallic_bell",
+        ):
+            raise ParameterValidationError(
+                f"FM12Synth topology must be 'parallel_pairs', 'cascade', 'oceanic_cluster', or 'metallic_bell', got {topology!r}"
+            )
+        self.topology = topo
+        self.waveform = waveform.strip().lower()
+        self.fm_index = float(np.clip(fm_index, 0.0, 8.0))
+        self.chorus_mix = float(np.clip(chorus_mix, 0.0, 1.0))
+        self.attack_s = float(np.clip(attack_s, 0.001, 5.0))
+        self.decay_s = float(np.clip(decay_s, 0.005, 8.0))
+        self.sustain = float(np.clip(sustain, 0.0, 1.0))
+        self.release_s = float(np.clip(release_s, 0.005, 8.0))
+        self.output_gain = float(np.clip(output_gain, 0.05, 2.0))
+
+        default_ratios = (
+            1.0,
+            2.0,
+            1.003,
+            3.0,
+            0.5,
+            4.0,
+            1.5,
+            5.0,
+            2.005,
+            7.0,
+            3.01,
+            9.0,
+        )
+        if ratios is not None:
+            r_list = [float(x) for x in ratios]
+            if len(r_list) != 12:
+                raise ParameterValidationError(
+                    f"FM12Synth ratios must have length 12, got {len(r_list)}"
+                )
+            self.ratios = tuple(r_list)
+        else:
+            self.ratios = default_ratios
+
+        if mod_matrix is not None:
+            mat = np.asarray(mod_matrix, dtype=np.float64)
+            if mat.shape != (12, 12):
+                raise ParameterValidationError(
+                    f"FM12Synth mod_matrix must have shape (12, 12), got {mat.shape}"
+                )
+            self.mod_matrix = mat
+        else:
+            self.mod_matrix = self._build_topology_matrix(topo)
+
+    @staticmethod
+    def _build_topology_matrix(topo: str) -> np.ndarray:
+        mat = np.zeros((12, 12), dtype=np.float64)
+        if topo == "parallel_pairs":
+            for c in range(0, 12, 2):
+                mat[c, c + 1] = 1.0
+        elif topo == "cascade":
+            for i in range(11):
+                mat[i, i + 1] = 0.65
+        elif topo == "oceanic_cluster":
+            for c in (0, 2, 4, 6):
+                mat[c, c + 1] = 0.85
+                mat[c, 8 + (c // 2)] = 0.45
+        else:  # metallic_bell
+            for c in (0, 3, 6, 9):
+                mat[c, c + 1] = 1.1
+                mat[c, c + 2] = 0.7
+        return mat
+
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        return {
+            "fm_index": ParameterSpec(
+                name="fm_index", default=self.fm_index, min_value=0.0, max_value=8.0
+            ),
+            "chorus_mix": ParameterSpec(
+                name="chorus_mix", default=self.chorus_mix, min_value=0.0, max_value=1.0
+            ),
+            "output_gain": ParameterSpec(
+                name="output_gain",
+                default=self.output_gain,
+                min_value=0.05,
+                max_value=2.0,
+            ),
+        }
+
+    def render(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_beats: float | None = None,
+        duration_seconds: float | None = None,
+        tail_seconds: float = 0.0,
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+        tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+    ) -> AudioBuffer:
+        _ = (pitch_bends, param_automation)
+        tl, out, total_samples = self._prepare_buffer(
+            notes,
+            timeline=timeline,
+            duration_beats=duration_beats,
+            duration_seconds=duration_seconds,
+            tail_seconds=tail_seconds,
+            cc_events=cc_events,
+            release_seconds=self.release_s,
+        )
+        if total_samples == 0 or not notes:
+            return self._finalize(out, cc_events, tl, total_samples)
+
+        carriers = [i for i in range(12) if not np.any(self.mod_matrix[:, i] > 0)]
+        if not carriers:
+            carriers = [0, 2, 4, 6]
+
+        for note in notes:
+            start_idx = tl.beats_to_samples(note.start_beat)
+            if start_idx >= total_samples:
+                continue
+            gate_samp = max(
+                1,
+                tl.beats_to_samples(note.start_beat + note.duration_beats) - start_idx,
+            )
+            rel_samp = round(self.release_s * SAMPLE_RATE)
+            voice_n = min(total_samples - start_idx, gate_samp + rel_samp)
+            if voice_n <= 0:
+                continue
+
+            hz = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
+            vel = float(np.clip(note.velocity, 1, 127)) / 127.0
+            t = np.arange(voice_n, dtype=np.float64) / float(SAMPLE_RATE)
+            env_c = _adsr(
+                voice_n,
+                gate_samp,
+                self.attack_s,
+                self.decay_s,
+                self.sustain,
+                self.release_s,
+            ).astype(np.float64)
+            env_m = _adsr(
+                voice_n,
+                gate_samp,
+                self.attack_s * 0.6,
+                self.decay_s * 0.7,
+                self.sustain * 0.55,
+                self.release_s * 0.7,
+            ).astype(np.float64)
+
+            op_sigs = np.zeros((12, voice_n), dtype=np.float64)
+            # Evaluate from OP12 (11) down to OP1 (0) so higher-indexed modulators feed lower carriers
+            for op in range(11, -1, -1):
+                mod = np.zeros(voice_n, dtype=np.float64)
+                for src in range(op + 1, 12):
+                    w = self.mod_matrix[op, src]
+                    if abs(w) > 1e-6:
+                        mod += w * op_sigs[src]
+                phase = 2.0 * np.pi * (hz * self.ratios[op]) * t + self.fm_index * mod
+                sig = _osc_wave(phase, self.waveform)
+                op_sigs[op] = sig * (env_c if op in carriers else env_m)
+
+            mix = np.sum(op_sigs[carriers], axis=0) / max(
+                1.0, math.sqrt(float(len(carriers)))
+            )
+            voice = (mix * self.output_gain * (0.4 + 0.6 * vel)).astype(np.float32)
+            _mix_voice(out, voice, start_idx, pan=float(note.pan))
+
+        if self.chorus_mix > 1e-4:
+            out = _apply_stereo_chorus(
+                out, rate_hz=0.6, depth_ms=4.2, mix=self.chorus_mix
+            )
+        return self._finalize(out, cc_events, tl, total_samples)
+
+
+# ------------------------------------------------------------------ 7. PhizmOscSynth
+
+PHIZM_ARCHETYPES: tuple[str, ...] = (
+    "aquatic_glass",
+    "coral_bell",
+    "abyssal_choir",
+    "kelp_reed",
+    "tide_brass",
+    "bioluminescent",
+    "sonar_pulse",
+    "drift_pad",
+    "plankton_pluck",
+    "thermocline",
+    "crystalline",
+    "sub_current",
+)
+
+
+def _generate_phizm_frames(
+    archetype: str, *, n_frames: int = 8, frame_size: int = 512
+) -> np.ndarray:
+    """Deterministically generate a 2D ``(n_frames, frame_size)`` transwave table for an archetype."""
+    idx = PHIZM_ARCHETYPES.index(archetype)
+    rng = np.random.default_rng(7001 + idx * 131)
+    x = np.linspace(0.0, 2.0 * np.pi, frame_size, endpoint=False)
+    frames = np.zeros((n_frames, frame_size), dtype=np.float32)
+    harmonics = np.arange(1, 20, dtype=np.float64)
+    base_weights = rng.uniform(0.15, 1.0, size=harmonics.size) / (
+        harmonics ** (0.8 + 0.12 * (idx % 4))
+    )
+    target_weights = rng.uniform(0.1, 1.0, size=harmonics.size) / (
+        harmonics ** (0.55 + 0.15 * ((idx + 2) % 4))
+    )
+    phases = rng.uniform(0.0, 2.0 * np.pi, size=harmonics.size)
+    for fi in range(n_frames):
+        alpha = float(fi) / float(max(1, n_frames - 1))
+        w = (1.0 - alpha) * base_weights + alpha * target_weights
+        sig = np.zeros(frame_size, dtype=np.float64)
+        for h, amp, ph in zip(harmonics, w, phases, strict=True):
+            sig += amp * np.sin(h * x + ph * (1.0 + 0.25 * alpha))
+        peak = float(np.max(np.abs(sig)))
+        if peak > 1e-8:
+            sig /= peak
+        frames[fi] = sig.astype(np.float32)
+    return frames
+
+
+class PhizmOscSynth(_AquanodeBaseSynth):
+    """Dual-oscillator transwave wavetable synth with 12 seeded archetypes and ``.vital`` import."""
+
+    def __init__(
+        self,
+        *,
+        archetype: str = "aquatic_glass",
+        archetype_b: str | None = None,
+        osc_mix: float = 0.45,
+        detune_cents: float = 8.0,
+        pos_start: float = 0.05,
+        pos_end: float = 0.85,
+        pos_env_s: float = 0.65,
+        cutoff_hz: float = 5200.0,
+        resonance: float = 0.25,
+        chorus_mix: float = 0.28,
+        attack_s: float = 0.02,
+        decay_s: float = 0.4,
+        sustain: float = 0.72,
+        release_s: float = 0.45,
+        output_gain: float = 0.72,
+        wavetable_bank: WavetableBank | np.ndarray | None = None,
+    ) -> None:
+        arch = archetype.strip().lower()
+        if arch not in PHIZM_ARCHETYPES:
+            valid = ", ".join(PHIZM_ARCHETYPES)
+            raise ParameterValidationError(
+                f"Unknown PhizmOscSynth archetype '{archetype}'. Available: {valid}"
+            )
+        arch_b = archetype_b.strip().lower() if archetype_b is not None else arch
+        if arch_b not in PHIZM_ARCHETYPES:
+            valid = ", ".join(PHIZM_ARCHETYPES)
+            raise ParameterValidationError(
+                f"Unknown PhizmOscSynth archetype_b '{archetype_b}'. Available: {valid}"
+            )
+        self.archetype = arch
+        self.archetype_b = arch_b
+        self.osc_mix = float(np.clip(osc_mix, 0.0, 1.0))
+        self.detune_cents = float(np.clip(detune_cents, 0.0, 100.0))
+        self.pos_start = float(np.clip(pos_start, 0.0, 1.0))
+        self.pos_end = float(np.clip(pos_end, 0.0, 1.0))
+        self.pos_env_s = float(np.clip(pos_env_s, 0.02, 8.0))
+        self.cutoff_hz = float(np.clip(cutoff_hz, 80.0, 18000.0))
+        self.resonance = float(np.clip(resonance, 0.0, 0.92))
+        self.chorus_mix = float(np.clip(chorus_mix, 0.0, 1.0))
+        self.attack_s = float(np.clip(attack_s, 0.001, 5.0))
+        self.decay_s = float(np.clip(decay_s, 0.005, 8.0))
+        self.sustain = float(np.clip(sustain, 0.0, 1.0))
+        self.release_s = float(np.clip(release_s, 0.005, 8.0))
+        self.output_gain = float(np.clip(output_gain, 0.05, 2.0))
+
+        if isinstance(wavetable_bank, WavetableBank) and wavetable_bank.frames:
+            # Extract finest mipmap from each WavetableBank frame
+            self._frames_a = np.stack(
+                [f[-1] for f in wavetable_bank.frames], axis=0
+            ).astype(np.float32)
+        elif isinstance(wavetable_bank, np.ndarray) and wavetable_bank.size >= 4:
+            arr = np.asarray(wavetable_bank, dtype=np.float32)
+            self._frames_a = arr if arr.ndim == 2 else arr.reshape(1, -1)
+        else:
+            self._frames_a = _generate_phizm_frames(arch)
+        self._frames_b = _generate_phizm_frames(arch_b)
+
+    @classmethod
+    def from_vital(cls, path: str | Path, **kwargs: Any) -> PhizmOscSynth:
+        """Instantiate a ``PhizmOscSynth`` directly from a ``.vital`` preset file."""
+        preset = load_vital_preset(path)
+        cfg = vital_preset_to_synth_config(preset)
+        banks = cfg["wavetable_banks"]
+        init_kwargs: dict[str, Any] = {
+            "attack_s": cfg["attack_s"],
+            "decay_s": cfg["decay_s"],
+            "sustain": cfg["sustain"],
+            "release_s": cfg["release_s"],
+            "cutoff_hz": cfg["cutoff_hz"],
+            "resonance": cfg["resonance"],
+            "chorus_mix": cfg["chorus_mix"],
+            "wavetable_bank": banks[0] if banks else None,
+        }
+        init_kwargs.update(kwargs)
+        return cls(**init_kwargs)
+
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        return {
+            "osc_mix": ParameterSpec(
+                name="osc_mix", default=self.osc_mix, min_value=0.0, max_value=1.0
+            ),
+            "pos_start": ParameterSpec(
+                name="pos_start", default=self.pos_start, min_value=0.0, max_value=1.0
+            ),
+            "pos_end": ParameterSpec(
+                name="pos_end", default=self.pos_end, min_value=0.0, max_value=1.0
+            ),
+            "cutoff_hz": ParameterSpec(
+                name="cutoff_hz",
+                default=self.cutoff_hz,
+                min_value=80.0,
+                max_value=18000.0,
+                unit="Hz",
+            ),
+            "resonance": ParameterSpec(
+                name="resonance", default=self.resonance, min_value=0.0, max_value=0.92
+            ),
+            "chorus_mix": ParameterSpec(
+                name="chorus_mix", default=self.chorus_mix, min_value=0.0, max_value=1.0
+            ),
+            "output_gain": ParameterSpec(
+                name="output_gain",
+                default=self.output_gain,
+                min_value=0.05,
+                max_value=2.0,
+            ),
+        }
+
+    @staticmethod
+    def _eval_transwave(
+        frames: np.ndarray, phase_01: np.ndarray, pos_01: np.ndarray
+    ) -> np.ndarray:
+        n_frames, f_len = frames.shape
+        sample_pos = np.remainder(phase_01, 1.0) * float(f_len)
+        i0 = np.floor(sample_pos).astype(np.int64) % f_len
+        i1 = (i0 + 1) % f_len
+        frac = (sample_pos - np.floor(sample_pos)).astype(np.float64)
+
+        if n_frames == 1:
+            row = frames[0]
+            return (1.0 - frac) * row[i0] + frac * row[i1]
+
+        f_pos = np.clip(pos_01, 0.0, 1.0) * float(n_frames - 1)
+        f0 = np.floor(f_pos).astype(np.int64)
+        f1 = np.minimum(n_frames - 1, f0 + 1)
+        f_frac = f_pos - f0
+        v0 = (1.0 - frac) * frames[f0, i0] + frac * frames[f0, i1]
+        v1 = (1.0 - frac) * frames[f1, i0] + frac * frames[f1, i1]
+        return (1.0 - f_frac) * v0 + f_frac * v1
+
+    def render(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_beats: float | None = None,
+        duration_seconds: float | None = None,
+        tail_seconds: float = 0.0,
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+        tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+    ) -> AudioBuffer:
+        _ = (pitch_bends, param_automation)
+        tl, out, total_samples = self._prepare_buffer(
+            notes,
+            timeline=timeline,
+            duration_beats=duration_beats,
+            duration_seconds=duration_seconds,
+            tail_seconds=tail_seconds,
+            cc_events=cc_events,
+            release_seconds=self.release_s,
+        )
+        if total_samples == 0 or not notes:
+            return self._finalize(out, cc_events, tl, total_samples)
+
+        detune_ratio = 2.0 ** (self.detune_cents / 1200.0)
+        for note in notes:
+            start_idx = tl.beats_to_samples(note.start_beat)
+            if start_idx >= total_samples:
+                continue
+            gate_samp = max(
+                1,
+                tl.beats_to_samples(note.start_beat + note.duration_beats) - start_idx,
+            )
+            rel_samp = round(self.release_s * SAMPLE_RATE)
+            voice_n = min(total_samples - start_idx, gate_samp + rel_samp)
+            if voice_n <= 0:
+                continue
+
+            hz = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
+            vel = float(np.clip(note.velocity, 1, 127)) / 127.0
+            t = np.arange(voice_n, dtype=np.float64) / float(SAMPLE_RATE)
+            pos_curve = self.pos_start + (self.pos_end - self.pos_start) * np.clip(
+                t / self.pos_env_s, 0.0, 1.0
+            )
+            s_a = self._eval_transwave(self._frames_a, hz * t, pos_curve)
+            s_b = self._eval_transwave(
+                self._frames_b, hz * detune_ratio * t + 0.17, 1.0 - pos_curve
+            )
+            mix = (1.0 - self.osc_mix) * s_a + self.osc_mix * s_b
+            env = _adsr(
+                voice_n,
+                gate_samp,
+                self.attack_s,
+                self.decay_s,
+                self.sustain,
+                self.release_s,
+            )
+            voice = (
+                mix.astype(np.float32)
+                * env
+                * np.float32(self.output_gain * (0.35 + 0.65 * vel))
+            )
+            _mix_voice(out, voice, start_idx, pan=float(note.pan))
+
+        out = _apply_liquid_lowpass(out, self.cutoff_hz, self.resonance, poles=2)
+        if self.chorus_mix > 1e-4:
+            out = _apply_stereo_chorus(
+                out, rate_hz=0.58, depth_ms=4.5, mix=self.chorus_mix
+            )
+        return self._finalize(out, cc_events, tl, total_samples)
+
+
+# ------------------------------------------------------------------ 8. SampleFieldSynth
+
+
+def _build_procedural_sample_pool(seed: int) -> list[np.ndarray]:
+    """Build a deterministic 6-sample procedural fallback pool (mono float32 arrays at 48 kHz)."""
+    rng = np.random.default_rng(seed + 101)
+    pool: list[np.ndarray] = []
+    n = int(0.32 * SAMPLE_RATE)
+    t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
+    # 1. Glass chime, 2. Woody pluck, 3. Airy swell, 4. Bell ping, 5. Watery resonant click, 6. Harmonic hum
+    recipes = [
+        np.sin(2.0 * np.pi * 523.25 * t) * np.exp(-t * 9.0)
+        + 0.4 * np.sin(2.0 * np.pi * 1318.5 * t) * np.exp(-t * 14.0),
+        np.sin(2.0 * np.pi * 220.0 * (t + 0.04 * np.exp(-t * 25.0)))
+        * np.exp(-t * 12.0),
+        (np.sin(2.0 * np.pi * 329.63 * t) + 0.5 * np.sin(2.0 * np.pi * 493.88 * t))
+        * np.sin(np.pi * t / 0.32),
+        np.sin(
+            2.0 * np.pi * 880.0 * t
+            + 0.9 * np.sin(2.0 * np.pi * 2420.0 * t) * np.exp(-t * 18.0)
+        )
+        * np.exp(-t * 7.5),
+        (rng.standard_normal(n) * 0.25 + np.sin(2.0 * np.pi * 640.0 * t))
+        * np.exp(-t * 24.0),
+        (np.sin(2.0 * np.pi * 261.63 * t) + 0.35 * np.sin(2.0 * np.pi * 392.0 * t))
+        * np.exp(-t * 5.0),
+    ]
+    for arr in recipes:
+        peak = float(np.max(np.abs(arr)))
+        if peak > 1e-8:
+            arr = arr / peak
+        pool.append(arr.astype(np.float32))
+    return pool
+
+
+class SampleFieldSynth(_AquanodeBaseSynth):
+    """Polyphonic generative sample-pool synth with randomized pan/rate/level and per-voice echo."""
+
+    def __init__(
+        self,
+        *,
+        samples: Sequence[AudioBuffer | np.ndarray] | None = None,
+        chain_count: int = 3,
+        pan_spread: float = 0.75,
+        rate_jitter: float = 0.15,
+        level_jitter: float = 0.3,
+        echo_ms: float = 180.0,
+        echo_feedback: float = 0.38,
+        echo_mix: float = 0.32,
+        seed: int = 42,
+        output_gain: float = 0.75,
+    ) -> None:
+        self.chain_count = int(np.clip(chain_count, 1, 12))
+        self.pan_spread = float(np.clip(pan_spread, 0.0, 1.0))
+        self.rate_jitter = float(np.clip(rate_jitter, 0.0, 0.5))
+        self.level_jitter = float(np.clip(level_jitter, 0.0, 0.8))
+        self.echo_ms = float(np.clip(echo_ms, 15.0, 1200.0))
+        self.echo_feedback = float(np.clip(echo_feedback, 0.0, 0.85))
+        self.echo_mix = float(np.clip(echo_mix, 0.0, 1.0))
+        self.seed = int(seed)
+        self.output_gain = float(np.clip(output_gain, 0.05, 2.0))
+
+        pool: list[np.ndarray] = []
+        if samples:
+            for item in samples:
+                if isinstance(item, AudioBuffer):
+                    mono = np.mean(item.data, axis=0, dtype=np.float32)
+                else:
+                    arr = np.asarray(item, dtype=np.float32)
+                    mono = (
+                        np.mean(arr, axis=0, dtype=np.float32)
+                        if arr.ndim == 2
+                        else arr.reshape(-1)
+                    )
+                if mono.size >= 8:
+                    pool.append(mono.astype(np.float32))
+        self._pool = pool if pool else _build_procedural_sample_pool(self.seed)
+
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        return {
+            "pan_spread": ParameterSpec(
+                name="pan_spread", default=self.pan_spread, min_value=0.0, max_value=1.0
+            ),
+            "rate_jitter": ParameterSpec(
+                name="rate_jitter",
+                default=self.rate_jitter,
+                min_value=0.0,
+                max_value=0.5,
+            ),
+            "level_jitter": ParameterSpec(
+                name="level_jitter",
+                default=self.level_jitter,
+                min_value=0.0,
+                max_value=0.8,
+            ),
+            "echo_ms": ParameterSpec(
+                name="echo_ms",
+                default=self.echo_ms,
+                min_value=15.0,
+                max_value=1200.0,
+                unit="ms",
+            ),
+            "echo_feedback": ParameterSpec(
+                name="echo_feedback",
+                default=self.echo_feedback,
+                min_value=0.0,
+                max_value=0.85,
+            ),
+            "echo_mix": ParameterSpec(
+                name="echo_mix", default=self.echo_mix, min_value=0.0, max_value=1.0
+            ),
+            "output_gain": ParameterSpec(
+                name="output_gain",
+                default=self.output_gain,
+                min_value=0.05,
+                max_value=2.0,
+            ),
+        }
+
+    @staticmethod
+    def _resample_rate(mono: np.ndarray, rate: float) -> np.ndarray:
+        n_in = mono.size
+        n_out = max(8, round(float(n_in) / max(0.15, rate)))
+        x_old = np.linspace(0.0, 1.0, n_in, endpoint=False)
+        x_new = np.linspace(0.0, 1.0, n_out, endpoint=False)
+        return np.interp(x_new, x_old, mono).astype(np.float32)
+
+    def render(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_beats: float | None = None,
+        duration_seconds: float | None = None,
+        tail_seconds: float = 0.0,
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+        tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+    ) -> AudioBuffer:
+        _ = (pitch_bends, param_automation)
+        echo_tail = (self.echo_ms * 0.001) * 3.0 if self.echo_mix > 0.0 else 0.0
+        tl, out, total_samples = self._prepare_buffer(
+            notes,
+            timeline=timeline,
+            duration_beats=duration_beats,
+            duration_seconds=duration_seconds,
+            tail_seconds=tail_seconds,
+            cc_events=cc_events,
+            release_seconds=0.4 + echo_tail,
+        )
+        if total_samples == 0 or not notes:
+            return self._finalize(out, cc_events, tl, total_samples)
+
+        rng = np.random.default_rng(self.seed)
+        delay_samp = max(1, round(self.echo_ms * 0.001 * SAMPLE_RATE))
+
+        for note in notes:
+            start_idx = tl.beats_to_samples(note.start_beat)
+            if start_idx >= total_samples:
+                continue
+            vel = float(np.clip(note.velocity, 1, 127)) / 127.0
+            hz = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
+            base_rate = hz / 261.625565
+            cursor = start_idx
+            for _ in range(self.chain_count):
+                if cursor >= total_samples:
+                    break
+                buf = self._pool[int(rng.integers(0, len(self._pool)))]
+                rate = base_rate * float(
+                    rng.uniform(1.0 - self.rate_jitter, 1.0 + self.rate_jitter)
+                )
+                grain = self._resample_rate(buf, rate)
+                lvl = (
+                    self.output_gain
+                    * (0.4 + 0.6 * vel)
+                    * float(rng.uniform(1.0 - self.level_jitter, 1.0))
+                )
+                pan = float(
+                    np.clip(
+                        note.pan + rng.uniform(-self.pan_spread, self.pan_spread),
+                        -1.0,
+                        1.0,
+                    )
+                )
+                _mix_voice(out, grain * np.float32(lvl), cursor, pan=pan)
+
+                # Per-voice stereo echo taps
+                if self.echo_mix > 1e-4:
+                    tap_gain = lvl * self.echo_mix
+                    tap_pan = -pan * 0.85
+                    for tap in range(1, 4):
+                        tap_idx = cursor + tap * delay_samp
+                        if tap_idx >= total_samples or tap_gain < 0.01:
+                            break
+                        _mix_voice(
+                            out, grain * np.float32(tap_gain), tap_idx, pan=tap_pan
+                        )
+                        tap_gain *= self.echo_feedback
+                        tap_pan = -tap_pan
+
+                cursor += max(256, int(grain.size * 0.65))
+
+        return self._finalize(out, cc_events, tl, total_samples)
+
+
+# ------------------------------------------------------------------ 9. SoundscapeEcologySynth
+
+
+class SoundscapeEcologySynth(_AquanodeBaseSynth):
+    """Procedural Biophony (crickets/frogs/birds), Geophony (rain/wind), and Anthrophony (drones) synth."""
+
+    def __init__(
+        self,
+        *,
+        biophony: float = 0.65,
+        geophony: float = 0.75,
+        anthrophony: float = 0.25,
+        weather: float = 0.45,
+        climate: float = 0.5,
+        stereo_width: float = 0.85,
+        seed: int = 42,
+        output_gain: float = 0.75,
+    ) -> None:
+        self.biophony = float(np.clip(biophony, 0.0, 1.0))
+        self.geophony = float(np.clip(geophony, 0.0, 1.0))
+        self.anthrophony = float(np.clip(anthrophony, 0.0, 1.0))
+        self.weather = float(np.clip(weather, 0.0, 1.0))
+        self.climate = float(np.clip(climate, 0.0, 1.0))
+        self.stereo_width = float(np.clip(stereo_width, 0.0, 1.0))
+        self.seed = int(seed)
+        self.output_gain = float(np.clip(output_gain, 0.05, 2.0))
+
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        return {
+            "biophony": ParameterSpec(
+                name="biophony", default=self.biophony, min_value=0.0, max_value=1.0
+            ),
+            "geophony": ParameterSpec(
+                name="geophony", default=self.geophony, min_value=0.0, max_value=1.0
+            ),
+            "anthrophony": ParameterSpec(
+                name="anthrophony",
+                default=self.anthrophony,
+                min_value=0.0,
+                max_value=1.0,
+            ),
+            "weather": ParameterSpec(
+                name="weather", default=self.weather, min_value=0.0, max_value=1.0
+            ),
+            "climate": ParameterSpec(
+                name="climate", default=self.climate, min_value=0.0, max_value=1.0
+            ),
+            "stereo_width": ParameterSpec(
+                name="stereo_width",
+                default=self.stereo_width,
+                min_value=0.0,
+                max_value=1.0,
+            ),
+            "output_gain": ParameterSpec(
+                name="output_gain",
+                default=self.output_gain,
+                min_value=0.05,
+                max_value=2.0,
+            ),
+        }
+
+    def render(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_beats: float | None = None,
+        duration_seconds: float | None = None,
+        tail_seconds: float = 0.0,
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+        tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+    ) -> AudioBuffer:
+        _ = (pitch_bends, param_automation)
+        tl, out, total_samples = self._prepare_buffer(
+            notes,
+            timeline=timeline,
+            duration_beats=duration_beats,
+            duration_seconds=duration_seconds,
+            tail_seconds=tail_seconds,
+            cc_events=cc_events,
+            release_seconds=0.4,
+        )
+        if total_samples == 0:
+            return self._finalize(out, cc_events, tl, total_samples)
+
+        rng = np.random.default_rng(self.seed)
+        t = np.arange(total_samples, dtype=np.float64) / float(SAMPLE_RATE)
+        dur_s = float(total_samples) / float(SAMPLE_RATE)
+        root_hz = (
+            resolve_note_hz(notes[0].pitch, notes[0].fine_pitch_cents, tuning)
+            if notes
+            else 110.0
+        )
+
+        # 1. Geophony: wind gusts + rain texture
+        if self.geophony > 1e-4:
+            noise = rng.standard_normal((2, total_samples))
+            wind_fc = float(280.0 + 1600.0 * self.weather)
+            wind = signal.sosfilt(_rbj_lowpass_sos(wind_fc, 1.4), noise, axis=1)
+            gust = 0.55 + 0.45 * np.sin(2.0 * np.pi * (0.22 + 0.35 * self.weather) * t)
+            out += (wind * gust[np.newaxis, :] * (0.22 * self.geophony)).astype(
+                np.float32
+            )
+
+        # 2. Biophony: crickets, frogs, and bird chirps
+        if self.biophony > 1e-4:
+            # Crickets: high-frequency AM pulse train (warmer climate -> faster chirp)
+            cricket_hz = 4200.0 + 1200.0 * self.climate
+            chirp_rate = 3.5 + 4.5 * self.climate
+            cricket_gate = np.maximum(0.0, np.sin(2.0 * np.pi * chirp_rate * t)) ** 4
+            cricket = (
+                np.sin(2.0 * np.pi * cricket_hz * t)
+                * cricket_gate
+                * (0.14 * self.biophony)
+            )
+            _mix_voice(
+                out, cricket.astype(np.float32), 0, pan=-0.55 * self.stereo_width
+            )
+
+            # Bird / frog vocalizations scattered deterministically
+            n_calls = max(2, round(dur_s * (2.5 + 4.0 * self.biophony)))
+            for _ in range(n_calls):
+                pos = int(rng.integers(0, max(1, total_samples - 2048)))
+                call_n = min(
+                    total_samples - pos, int(rng.uniform(0.08, 0.24) * SAMPLE_RATE)
+                )
+                if call_n < 64:
+                    continue
+                ct = np.arange(call_n, dtype=np.float64) / float(SAMPLE_RATE)
+                if rng.random() < 0.55:
+                    # Bird chirp: descending/arched FM whistle
+                    f_start = float(rng.uniform(1800.0, 3800.0))
+                    f_end = f_start * float(rng.uniform(0.65, 1.35))
+                    freq = np.linspace(f_start, f_end, call_n)
+                    ph = np.cumsum(2.0 * np.pi * freq / float(SAMPLE_RATE))
+                    call = np.sin(ph) * np.sin(
+                        np.pi * ct / (call_n / float(SAMPLE_RATE))
+                    )
+                else:
+                    # Frog croak: low resonant FM pulse
+                    f_frog = float(rng.uniform(140.0, 340.0))
+                    call = np.sin(
+                        2.0 * np.pi * f_frog * ct
+                        + 2.2 * np.sin(2.0 * np.pi * 28.0 * ct)
+                    )
+                    call *= np.sin(np.pi * ct / (call_n / float(SAMPLE_RATE)))
+                pan = float(rng.uniform(-self.stereo_width, self.stereo_width))
+                _mix_voice(
+                    out, (call * 0.24 * self.biophony).astype(np.float32), pos, pan=pan
+                )
+
+        # 3. Anthrophony: subtle metallic drone / machinery hum tuned to root_hz
+        if self.anthrophony > 1e-4:
+            drone_f = max(45.0, min(220.0, root_hz * 0.5))
+            drone = (
+                0.55 * np.sin(2.0 * np.pi * drone_f * t)
+                + 0.3 * np.sin(2.0 * np.pi * (drone_f * 2.01) * t)
+                + 0.15 * np.sin(2.0 * np.pi * (drone_f * 3.97) * t)
+            )
+            lfo = 0.75 + 0.25 * np.sin(2.0 * np.pi * 0.17 * t)
+            _mix_voice(
+                out,
+                (drone * lfo * (0.28 * self.anthrophony)).astype(np.float32),
+                0,
+                pan=0.2 * self.stereo_width,
+            )
+
+        # Smooth fade-in/out to avoid clicks
+        fade_n = min(total_samples // 8, int(0.025 * SAMPLE_RATE))
+        if fade_n > 1:
+            ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+            out[:, :fade_n] *= ramp[np.newaxis, :]
+            out[:, -fade_n:] *= ramp[::-1][np.newaxis, :]
+
+        out *= np.float32(self.output_gain)
+        return self._finalize(out, cc_events, tl, total_samples)
+
+
+# ------------------------------------------------------------------ 10. TidebreezeSynth
+
+TIDEBREEZE_WAVES: tuple[str, ...] = (
+    "airy_voice",
+    "flute",
+    "strings",
+    "bell",
+    "organ",
+    "surf",
+    "whale_song",
+    "aquatic_pad",
+)
+
+
+def _render_tidebreeze_layer(
+    wave_name: str,
+    hz: float,
+    t: np.ndarray,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Generate a single spectral-recipe ROMpler layer."""
+    n = t.size
+    if wave_name == "airy_voice":
+        # Vowel-formant harmonic stack + airy breath
+        sig = (
+            1.0 * np.sin(2.0 * np.pi * hz * t)
+            + 0.55 * np.sin(2.0 * np.pi * 2.0 * hz * t)
+            + 0.38 * np.sin(2.0 * np.pi * 3.0 * hz * t)
+            + 0.22 * np.sin(2.0 * np.pi * 5.0 * hz * t)
+        )
+        breath = rng.standard_normal(n) * 0.08
+        return sig * 0.45 + breath
+    if wave_name == "flute":
+        vib = 1.0 + 0.004 * np.sin(2.0 * np.pi * 5.2 * t)
+        ph = np.cumsum(2.0 * np.pi * hz * vib / float(SAMPLE_RATE))
+        return (
+            0.78 * np.sin(ph) + 0.22 * np.sin(2.0 * ph) + rng.standard_normal(n) * 0.04
+        )
+    if wave_name == "strings":
+        sig = np.zeros(n, dtype=np.float64)
+        for det in (-0.006, 0.0, 0.006):
+            f = hz * (1.0 + det)
+            for h in range(1, 8):
+                sig += (1.0 / h) * np.sin(2.0 * np.pi * f * h * t + h * 0.3)
+        return sig * 0.22
+    if wave_name == "bell":
+        ratios = (1.0, 2.0, 2.756, 4.07, 5.404)
+        decays = (1.8, 2.6, 3.8, 5.5, 7.2)
+        sig = np.zeros(n, dtype=np.float64)
+        for r, d in zip(ratios, decays, strict=True):
+            sig += (1.0 / r) * np.sin(2.0 * np.pi * hz * r * t) * np.exp(-t * d)
+        return sig * 0.6
+    if wave_name == "organ":
+        drawbars = (
+            (0.5, 0.5),
+            (1.0, 1.0),
+            (1.5, 0.45),
+            (2.0, 0.7),
+            (3.0, 0.35),
+            (4.0, 0.3),
+        )
+        sig = np.zeros(n, dtype=np.float64)
+        for r, a in drawbars:
+            sig += a * np.sin(2.0 * np.pi * hz * r * t)
+        return sig * 0.32
+    if wave_name == "surf":
+        noise = rng.standard_normal(n)
+        swell = 0.5 + 0.5 * np.sin(2.0 * np.pi * 0.25 * t)
+        tone = 0.35 * np.sin(2.0 * np.pi * hz * t)
+        return (noise * 0.35 * swell) + tone
+    if wave_name == "whale_song":
+        glide = hz * (
+            1.0
+            + 0.14 * np.sin(2.0 * np.pi * 0.65 * t)
+            - 0.08 * np.clip(t / 1.5, 0.0, 1.0)
+        )
+        ph = np.cumsum(2.0 * np.pi * glide / float(SAMPLE_RATE))
+        return 0.72 * np.sin(ph) + 0.28 * np.sin(2.0 * ph + 0.4)
+    # aquatic_pad
+    sig = np.zeros(n, dtype=np.float64)
+    for h_mult, amp in ((1.0, 0.7), (1.5, 0.35), (2.0, 0.42), (3.0, 0.22), (4.0, 0.14)):
+        mod = 0.003 * np.sin(2.0 * np.pi * (0.3 * h_mult) * t)
+        sig += amp * np.sin(2.0 * np.pi * hz * h_mult * (1.0 + mod) * t)
+    return sig * 0.52
+
+
+class TidebreezeSynth(_AquanodeBaseSynth):
+    """Dual-layer spectral-recipe ROMpler synth with 8 built-in waves, filter, and stereo chorus."""
+
+    def __init__(
+        self,
+        *,
+        layer_a: str = "aquatic_pad",
+        layer_b: str = "airy_voice",
+        layer_mix: float = 0.45,
+        cutoff_hz: float = 6500.0,
+        resonance: float = 0.22,
+        chorus_mix: float = 0.32,
+        attack_s: float = 0.04,
+        decay_s: float = 0.45,
+        sustain: float = 0.75,
+        release_s: float = 0.55,
+        seed: int = 42,
+        output_gain: float = 0.74,
+    ) -> None:
+        la = layer_a.strip().lower()
+        lb = layer_b.strip().lower()
+        for label, val in (("layer_a", la), ("layer_b", lb)):
+            if val not in TIDEBREEZE_WAVES:
+                valid = ", ".join(TIDEBREEZE_WAVES)
+                raise ParameterValidationError(
+                    f"Unknown TidebreezeSynth {label} '{val}'. Available: {valid}"
+                )
+        self.layer_a = la
+        self.layer_b = lb
+        self.layer_mix = float(np.clip(layer_mix, 0.0, 1.0))
+        self.cutoff_hz = float(np.clip(cutoff_hz, 80.0, 18000.0))
+        self.resonance = float(np.clip(resonance, 0.0, 0.92))
+        self.chorus_mix = float(np.clip(chorus_mix, 0.0, 1.0))
+        self.attack_s = float(np.clip(attack_s, 0.001, 5.0))
+        self.decay_s = float(np.clip(decay_s, 0.005, 8.0))
+        self.sustain = float(np.clip(sustain, 0.0, 1.0))
+        self.release_s = float(np.clip(release_s, 0.005, 8.0))
+        self.seed = int(seed)
+        self.output_gain = float(np.clip(output_gain, 0.05, 2.0))
+
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        return {
+            "layer_mix": ParameterSpec(
+                name="layer_mix", default=self.layer_mix, min_value=0.0, max_value=1.0
+            ),
+            "cutoff_hz": ParameterSpec(
+                name="cutoff_hz",
+                default=self.cutoff_hz,
+                min_value=80.0,
+                max_value=18000.0,
+                unit="Hz",
+            ),
+            "resonance": ParameterSpec(
+                name="resonance", default=self.resonance, min_value=0.0, max_value=0.92
+            ),
+            "chorus_mix": ParameterSpec(
+                name="chorus_mix", default=self.chorus_mix, min_value=0.0, max_value=1.0
+            ),
+            "output_gain": ParameterSpec(
+                name="output_gain",
+                default=self.output_gain,
+                min_value=0.05,
+                max_value=2.0,
+            ),
+        }
+
+    def render(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_beats: float | None = None,
+        duration_seconds: float | None = None,
+        tail_seconds: float = 0.0,
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+        tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+    ) -> AudioBuffer:
+        _ = (pitch_bends, param_automation)
+        tl, out, total_samples = self._prepare_buffer(
+            notes,
+            timeline=timeline,
+            duration_beats=duration_beats,
+            duration_seconds=duration_seconds,
+            tail_seconds=tail_seconds,
+            cc_events=cc_events,
+            release_seconds=self.release_s,
+        )
+        if total_samples == 0 or not notes:
+            return self._finalize(out, cc_events, tl, total_samples)
+
+        rng = np.random.default_rng(self.seed)
+        for note in notes:
+            start_idx = tl.beats_to_samples(note.start_beat)
+            if start_idx >= total_samples:
+                continue
+            gate_samp = max(
+                1,
+                tl.beats_to_samples(note.start_beat + note.duration_beats) - start_idx,
+            )
+            rel_samp = round(self.release_s * SAMPLE_RATE)
+            voice_n = min(total_samples - start_idx, gate_samp + rel_samp)
+            if voice_n <= 0:
+                continue
+
+            hz = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
+            vel = float(np.clip(note.velocity, 1, 127)) / 127.0
+            t = np.arange(voice_n, dtype=np.float64) / float(SAMPLE_RATE)
+            sig_a = _render_tidebreeze_layer(self.layer_a, hz, t, rng)
+            sig_b = _render_tidebreeze_layer(self.layer_b, hz, t, rng)
+            mix = (1.0 - self.layer_mix) * sig_a + self.layer_mix * sig_b
+            env = _adsr(
+                voice_n,
+                gate_samp,
+                self.attack_s,
+                self.decay_s,
+                self.sustain,
+                self.release_s,
+            )
+            voice = (
+                mix.astype(np.float32)
+                * env
+                * np.float32(self.output_gain * (0.35 + 0.65 * vel))
+            )
+            _mix_voice(out, voice, start_idx, pan=float(note.pan))
+
+        out = _apply_liquid_lowpass(out, self.cutoff_hz, self.resonance, poles=2)
+        if self.chorus_mix > 1e-4:
+            out = _apply_stereo_chorus(
+                out, rate_hz=0.52, depth_ms=5.0, mix=self.chorus_mix
+            )
+        return self._finalize(out, cc_events, tl, total_samples)
+
+
+# ------------------------------------------------------------------ 11. TablaSynth
+
+TABLA_BOLS: tuple[str, ...] = ("ghe", "na", "ta", "tin", "taka", "dha", "dhin")
+
+
+class TablaSynth(_AquanodeBaseSynth):
+    """Physically modelled dual-drum (bayan + dayan) tabla synthesizer with bol articulations."""
+
+    def __init__(
+        self,
+        *,
+        dayan_pitch_hz: float = 293.66,  # D4
+        bayan_pitch_hz: float = 98.0,  # G2
+        default_bol: str = "dha",
+        pitch_slide: float = 0.55,
+        sympathetic_ring: float = 0.45,
+        seed: int = 42,
+        output_gain: float = 0.82,
+    ) -> None:
+        bol = default_bol.strip().lower()
+        if bol not in TABLA_BOLS:
+            valid = ", ".join(TABLA_BOLS)
+            raise ParameterValidationError(
+                f"Unknown TablaSynth bol '{default_bol}'. Available: {valid}"
+            )
+        self.dayan_pitch_hz = float(np.clip(dayan_pitch_hz, 140.0, 650.0))
+        self.bayan_pitch_hz = float(np.clip(bayan_pitch_hz, 55.0, 220.0))
+        self.default_bol = bol
+        self.pitch_slide = float(np.clip(pitch_slide, 0.0, 1.0))
+        self.sympathetic_ring = float(np.clip(sympathetic_ring, 0.0, 1.0))
+        self.seed = int(seed)
+        self.output_gain = float(np.clip(output_gain, 0.05, 2.0))
+
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        return {
+            "dayan_pitch_hz": ParameterSpec(
+                name="dayan_pitch_hz",
+                default=self.dayan_pitch_hz,
+                min_value=140.0,
+                max_value=650.0,
+                unit="Hz",
+            ),
+            "bayan_pitch_hz": ParameterSpec(
+                name="bayan_pitch_hz",
+                default=self.bayan_pitch_hz,
+                min_value=55.0,
+                max_value=220.0,
+                unit="Hz",
+            ),
+            "pitch_slide": ParameterSpec(
+                name="pitch_slide",
+                default=self.pitch_slide,
+                min_value=0.0,
+                max_value=1.0,
+            ),
+            "sympathetic_ring": ParameterSpec(
+                name="sympathetic_ring",
+                default=self.sympathetic_ring,
+                min_value=0.0,
+                max_value=1.0,
+            ),
+            "output_gain": ParameterSpec(
+                name="output_gain",
+                default=self.output_gain,
+                min_value=0.05,
+                max_value=2.0,
+            ),
+        }
+
+    def _bol_for_pitch(self, midi_pitch: int) -> str:
+        # Map standard MIDI notes around C3 (48..54) or pitch-class cycling to all 7 bols
+        idx = (int(midi_pitch) - 48) % len(TABLA_BOLS)
+        return TABLA_BOLS[idx]
+
+    def _synth_bayan(
+        self, t: np.ndarray, vel: float, *, damped: bool = False
+    ) -> np.ndarray:
+        """Synthesize bass bayan drum with velocity-responsive palm pitch slide."""
+        slide_depth = self.pitch_slide * (0.25 + 0.55 * vel)
+        freq = self.bayan_pitch_hz * (
+            1.0
+            + 0.35 * np.exp(-t * 32.0)
+            + slide_depth * np.sin(np.pi * np.clip(t / 0.28, 0.0, 1.0))
+        )
+        ph = np.cumsum(2.0 * np.pi * freq / float(SAMPLE_RATE))
+        decay = 16.0 if damped else 4.2
+        body = np.sin(ph) * np.exp(-t * decay) + 0.28 * np.sin(2.0 * ph) * np.exp(
+            -t * (decay * 1.8)
+        )
+        return body
+
+    def _synth_dayan(
+        self,
+        t: np.ndarray,
+        vel: float,
+        rng: np.random.Generator,
+        *,
+        ring_mode: str = "na",
+    ) -> np.ndarray:
+        """Synthesize treble dayan drum with syahi harmonic membrane modes."""
+        f0 = self.dayan_pitch_hz
+        # Loaded circular membrane (syahi) creates near-harmonic overtones (1, 2, 3, 4)
+        if ring_mode == "taka":
+            decay = 28.0
+            modes = ((1.0, 0.4), (2.12, 0.55), (3.35, 0.45), (4.8, 0.35))
+        elif ring_mode == "tin":
+            decay = 4.0
+            modes = ((1.0, 0.9), (1.99, 0.48), (2.98, 0.24), (3.97, 0.12))
+        elif ring_mode == "ta":
+            decay = 8.5
+            modes = ((1.0, 0.65), (2.0, 0.72), (3.01, 0.42), (4.03, 0.25))
+        else:  # "na"
+            decay = 5.5
+            modes = ((1.0, 0.8), (2.0, 0.68), (3.0, 0.35), (4.01, 0.18))
+
+        sig = np.zeros(t.size, dtype=np.float64)
+        for idx, (ratio, amp) in enumerate(modes):
+            sig += (
+                amp
+                * np.sin(2.0 * np.pi * f0 * ratio * t)
+                * np.exp(-t * decay * (1.0 + 0.4 * idx))
+            )
+        # Crisp finger-slap transient
+        slap = rng.standard_normal(t.size) * np.exp(-t * 140.0) * (0.28 + 0.25 * vel)
+        # Sympathetic ring
+        if self.sympathetic_ring > 1e-4:
+            sym = (
+                np.sin(2.0 * np.pi * f0 * 2.0 * t + 0.5)
+                * np.exp(-t * 2.6)
+                * (0.16 * self.sympathetic_ring)
+            )
+            sig += sym
+        return sig + slap
+
+    def render(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_beats: float | None = None,
+        duration_seconds: float | None = None,
+        tail_seconds: float = 0.0,
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+        tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+    ) -> AudioBuffer:
+        _ = (pitch_bends, tuning, param_automation)
+        tl, out, total_samples = self._prepare_buffer(
+            notes,
+            timeline=timeline,
+            duration_beats=duration_beats,
+            duration_seconds=duration_seconds,
+            tail_seconds=tail_seconds,
+            cc_events=cc_events,
+            release_seconds=0.75,
+        )
+        if total_samples == 0 or not notes:
+            return self._finalize(out, cc_events, tl, total_samples)
+
+        rng = np.random.default_rng(self.seed)
+        hit_n = round(0.72 * SAMPLE_RATE)
+
+        for note in notes:
+            start_idx = tl.beats_to_samples(note.start_beat)
+            if start_idx >= total_samples:
+                continue
+            voice_n = min(total_samples - start_idx, hit_n)
+            if voice_n <= 0:
+                continue
+            vel = float(np.clip(note.velocity, 1, 127)) / 127.0
+            t = np.arange(voice_n, dtype=np.float64) / float(SAMPLE_RATE)
+            bol = (
+                self._bol_for_pitch(note.pitch)
+                if len(notes) > 1 or note.pitch != 60
+                else self.default_bol
+            )
+
+            bayan = np.zeros(voice_n, dtype=np.float64)
+            dayan = np.zeros(voice_n, dtype=np.float64)
+            if bol == "ghe":
+                bayan = self._synth_bayan(t, vel, damped=False)
+            elif bol == "na":
+                dayan = self._synth_dayan(t, vel, rng, ring_mode="na")
+            elif bol == "ta":
+                dayan = self._synth_dayan(t, vel, rng, ring_mode="ta")
+            elif bol == "tin":
+                dayan = self._synth_dayan(t, vel, rng, ring_mode="tin")
+            elif bol == "taka":
+                dayan = self._synth_dayan(t, vel, rng, ring_mode="taka")
+                bayan = self._synth_bayan(t, vel, damped=True) * 0.45
+            elif bol == "dha":
+                bayan = self._synth_bayan(t, vel, damped=False)
+                dayan = self._synth_dayan(t, vel, rng, ring_mode="na")
+            else:  # dhin
+                bayan = self._synth_bayan(t, vel, damped=False)
+                dayan = self._synth_dayan(t, vel, rng, ring_mode="tin")
+
+            # Natural stereo placement: bayan slightly left, dayan slightly right
+            gain = self.output_gain * (0.35 + 0.65 * vel)
+            stereo_v = np.zeros((2, voice_n), dtype=np.float32)
+            stereo_v[0] = ((bayan * 0.78 + dayan * 0.45) * gain).astype(np.float32)
+            stereo_v[1] = ((bayan * 0.45 + dayan * 0.78) * gain).astype(np.float32)
+            _mix_voice(out, stereo_v, start_idx)
+
+        return self._finalize(out, cc_events, tl, total_samples)
+
+
+__all__ = [
+    "DX7_ALGORITHMS",
+    "DX7_FACTORY_PATCHES",
+    "PHIZM_ARCHETYPES",
+    "TABLA_BOLS",
+    "TIDEBREEZE_WAVES",
+    "AliasSynth",
+    "AlphaBetaSynth",
+    "CombWeaveSynth",
+    "DX7Synth",
+    "DropletsSynth",
+    "FM12Synth",
+    "PhizmOscSynth",
+    "SampleFieldSynth",
+    "SoundscapeEcologySynth",
+    "TablaSynth",
+    "TidebreezeSynth",
+]

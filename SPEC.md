@@ -133,6 +133,8 @@ vibewhl/
 │   │   ├── spectral_synth.py       # Polyphonic additive / SMS spectral resynthesis instrument (`SpectralSynth`, `SPECTRAL_PRESETS`)
 │   │   ├── granular.py             # `GranularSynth`
 │   │   ├── wavetable.py            # Multi-frame bandlimited mipmap `WavetableSynth` (`.wt` loader, warp modes, unison, Osc 2, Sub, multi-mode filter, mod matrix)
+│   │   ├── aquanode_presets.py     # Pure-Python preset & MIDI loaders for Aquanode packs (`.syx` DX7, `.vital` wavetable/synth, `.fxp` Alpha 3, `.mid` patterns)
+│   │   ├── aquanode_synths.py      # 11 clean-room pure-Python/NumPy/SciPy Aquanode synths (`DX7Synth`, `AliasSynth`, `AlphaBetaSynth`, `CombWeaveSynth`, `DropletsSynth`, `FM12Synth`, `PhizmOscSynth`, `SampleFieldSynth`, `SoundscapeEcologySynth`, `TidebreezeSynth`, `TablaSynth`)
 │   │   ├── faust_synths.py         # 86 Faust synths (`SYNTH_PRESETS`: `supersaw`, `reese_bass`, `fm_bell`, `pluck`, `acid_303`, etc.; browse via `vibewhl sounds` / `vibewhl catalog`)
 │   │   ├── faust_world.py          # World physical-modeling & modal Faust presets (`WORLD_SYNTH_PRESETS`)
 │   │   ├── faust_sfx.py            # 8 Faust SFX: riser, downlifter, sub_drop, impact, laser, wind, vinyl_crackle, shimmer
@@ -168,7 +170,7 @@ vibewhl/
 │   └── assembly/                   # Layer 3: multi-backend orchestration, discovery catalogs, registry, workflow, and `.dawproject` interchange
 │       ├── session.py              # Session (`trim_db`/`fader_db`, `replace_track`, `remove_track`, `Session.validate()`, `Session.inspect()`, `Session.inspect_text()`, `list_targets()`), Track, Bus -> Render Bundle
 │       ├── dawproject.py           # Pure-Python `.dawproject` v1.0 XML/ZIP import and export
-│       ├── catalog.py              # `instrument_catalog()` (25 instruments), `effect_catalog()` (136 FX stages), `subsystem_catalog()`, `studio_catalog()`, `CatalogRegistry`
+│       ├── catalog.py              # `instrument_catalog()` (36 instruments), `effect_catalog()` (136 FX stages), `subsystem_catalog()`, `studio_catalog()`, `CatalogRegistry`
 │       ├── registry.py             # `InstrumentRegistry` & `get_instrument_registry()`
 │       ├── presets.py              # Multi-instrument `build_instrument_from_preset()` and preset assembly helpers
 │       ├── workflow.py             # `create_studio_session()` 4-bus + 2-aux studio console template

@@ -97,6 +97,7 @@ ALLOWED_MIDI_FX_STAGES: frozenset[str] = frozenset(
         "quantize",
         "groove",
         "mpe_expression",
+        "note_adder",
     }
 )
 
