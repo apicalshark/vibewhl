@@ -9,6 +9,7 @@ import numpy as np
 from vibewhl.assembly._session_models import (
     _normalize_sends,
 )
+from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.modulation import (
     _modulator_base_param,
     _resolve_modulator_param,
@@ -354,6 +355,7 @@ class _SessionTargetsMixin(_SessionMixinHost):
             first = re.split(r"[.:]", raw, maxsplit=1)[0].lower()
             param_tokens = {
                 "fx",
+                "midi_fx",
                 "send",
                 "sends",
                 "send_pan",
@@ -367,8 +369,13 @@ class _SessionTargetsMixin(_SessionMixinHost):
                 "volume_db",
                 "level",
                 "pan",
+                "pan_l",
+                "pan_left",
+                "pan_r",
+                "pan_right",
                 "width",
                 "stereo_width",
+                "mute",
             }
             default_stage_names = (
                 set(
@@ -531,6 +538,40 @@ class _SessionTargetsMixin(_SessionMixinHost):
                 )
             return owner_kind, owner, "synth", synth_param
 
+        # Track MidiFXChain stage parameter target, e.g. "midi_fx:0.rate" or "midi_fx:arpeggiator.rate".
+        if low.startswith(("midi_fx:", "midi_fx.")):
+            if owner_kind != "track" or self.tracks[owner].midi_fx is None:
+                raise ParameterValidationError(
+                    f"MIDI FX target '{raw_target}' requires a Track with a midi_fx chain"
+                )
+            mchain = self.tracks[owner].midi_fx
+            assert mchain is not None
+            tail = r[8:].strip()
+            sep_idxs = [idx for idx, ch in enumerate(tail) if ch in ".:"]
+            if not sep_idxs:
+                raise ParameterValidationError(
+                    f"MIDI FX target '{raw_target}' must include stage and parameter, e.g. 'midi_fx:0.rate'"
+                )
+            s_idx = sep_idxs[0]
+            m_stage_spec = tail[:s_idx].strip()
+            m_param = tail[s_idx + 1 :].strip()
+            stages = list(mchain.stages)
+            resolved_idx: int | None = None
+            if m_stage_spec.lstrip("-").isdigit():
+                ci = int(m_stage_spec)
+                if -len(stages) <= ci < len(stages):
+                    resolved_idx = ci if ci >= 0 else len(stages) + ci
+            else:
+                for i, st in enumerate(stages):
+                    if st.name == m_stage_spec or st.method_name == m_stage_spec:
+                        resolved_idx = i
+                        break
+            if resolved_idx is None:
+                raise ParameterValidationError(
+                    f"MIDI FX stage '{m_stage_spec}' not found on track '{owner}'"
+                )
+            return owner_kind, owner, "midi_fx", (resolved_idx, m_param)
+
         # FX stage parameter target.
         chain_names = set(
             self._stage_names(owner_kind, owner, post_master_fx=post_master_fx)
@@ -669,6 +710,14 @@ class _SessionTargetsMixin(_SessionMixinHost):
             stage_idx, param = extra
             assert obj.fx is not None
             return float(obj.fx.get_stage(int(stage_idx)).get_param(str(param)))
+        if category == "midi_fx":
+            stage_idx, param = extra
+            mchain = getattr(obj, "midi_fx", None)
+            if mchain is None:
+                return 0.0
+            st = mchain.stages[int(stage_idx)]
+            val = st.params.get(str(param), 0.0)
+            return float(val) if isinstance(val, (int, float)) else 0.0
         if category == "synth":
             param = str(extra)
             defaults = self._synth_parameter_defaults(obj)

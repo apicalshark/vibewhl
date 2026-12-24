@@ -10,6 +10,7 @@ import numpy as np
 
 from vibewhl.core.analysis import analyze_audio, compare_to_reference
 from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.errors import ParameterValidationError, validate_finite_float
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.effect_rack import normalize_fx_chain
 
@@ -27,6 +28,11 @@ class ControlRoomConfig:
     dim_db: float = 0.0
     mono: bool = False
     enabled: bool = True
+
+    def __post_init__(self) -> None:
+        self.dim_db = validate_finite_float("ControlRoomConfig.dim_db", self.dim_db)
+        self.mono = bool(self.mono)
+        self.enabled = bool(self.enabled)
 
 
 @dataclass(frozen=True)
@@ -79,7 +85,7 @@ class _SessionMonitorMixin(_SessionMixinHost):
         if fx is not None:
             cfg.fx = normalize_fx_chain(fx)
         if dim_db is not None:
-            cfg.dim_db = float(dim_db)
+            cfg.dim_db = validate_finite_float("dim_db", dim_db)
         if mono is not None:
             cfg.mono = bool(mono)
         if enabled is not None:
@@ -153,8 +159,11 @@ class _SessionMonitorMixin(_SessionMixinHost):
         else:
             ref_buf = self.reference_audio
         if ref_buf is None:
-            raise ValueError(
-                "No reference audio provided. Pass reference=... or call session.set_reference(...)."
+            raise ParameterValidationError(
+                "No reference audio provided. Pass reference=... or call session.set_reference(...).",
+                parameter="reference",
+                value=None,
+                hint="Pass reference=AudioBuffer/path to compare_ab() or call session.set_reference(...).",
             )
 
         mix_rep = analyze_audio(mix_buf)

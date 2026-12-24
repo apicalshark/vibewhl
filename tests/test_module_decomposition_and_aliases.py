@@ -11,7 +11,6 @@ import pytest
 import vibewhl
 import vibewhl.assembly.session
 import vibewhl.core
-import vibewhl.core.session
 import vibewhl.fx
 import vibewhl.fx.chain
 from vibewhl.assembly.session import Session

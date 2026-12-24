@@ -211,6 +211,37 @@ class AssetNotFoundError(VibewhlError, FileNotFoundError):
         return data
 
 
+class CorruptAudioError(VibewhlError, ValueError):
+    """Raised when an audio or MIDI file is unreadable, truncated, or corrupt.
+
+    Subclasses both :class:`VibewhlError` and :class:`ValueError` so existing
+    ``except ValueError`` handlers remain backward compatible.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        path: str | None = None,
+        code: str | None = "corrupt_audio",
+        hint: str | None = None,
+        location: str | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            code=code,
+            hint=hint,
+            location=location or (str(path) if path is not None else None),
+        )
+        self.path: str | None = str(path) if path is not None else None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dictionary including path metadata."""
+        data = super().to_dict()
+        data["path"] = self.path
+        return data
+
+
 class DSPExecutionError(VibewhlError, RuntimeError):
     """Raised when DSP rendering, compilation, or runtime audio processing fails.
 

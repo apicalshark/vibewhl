@@ -562,6 +562,9 @@ class Pattern:
         seed: int = 42,
         timing_beats: float = 0.015,
         velocity_range: int = 8,
+        duration_jitter_beats: float = 0.0,
+        preserve_chords: bool = False,
+        chord_window_beats: float = 0.02,
         **kwargs: Any,
     ) -> Pattern:
         """Deterministic micro-timing/velocity humanization (expression fields preserved).
@@ -599,35 +602,25 @@ class Pattern:
             velocity_range = int(kwargs.pop("velocity_jitter"))
         if kwargs:
             raise TypeValidationError(f"humanize(): unknown arguments {sorted(kwargs)}")
-        rng = np.random.default_rng(seed)
 
-        def _hum(src: list[NoteEvent]) -> list[NoteEvent]:
-            out: list[NoteEvent] = []
-            for n in src:
-                dt = (
-                    float(rng.uniform(-timing_beats, timing_beats))
-                    if timing_beats > 0
-                    else 0.0
-                )
-                dv = (
-                    int(rng.integers(-velocity_range, velocity_range + 1))
-                    if velocity_range > 0
-                    else 0
-                )
-                out.append(
-                    n.model_copy(
-                        deep=True,
-                        update={
-                            "start_beat": max(0.0, n.start_beat + dt),
-                            "velocity": int(np.clip(n.velocity + dv, 1, 127)),
-                        },
-                    )
-                )
-            return out
+        from vibewhl.theory.groove import humanize_notes_grouped
+
+        def _hum(src: list[NoteEvent], s_off: int = 0) -> list[NoteEvent]:
+            return humanize_notes_grouped(
+                src,
+                timing_beats=timing_beats,
+                velocity_range=velocity_range,
+                duration_jitter_beats=duration_jitter_beats,
+                preserve_chords=preserve_chords,
+                chord_window_beats=chord_window_beats,
+                seed=int(seed) + s_off,
+            )
 
         return self._spawn(
-            notes=_hum(self.notes),
-            tracks={k: _hum(v) for k, v in self.tracks.items()},
+            notes=_hum(self.notes, 0),
+            tracks={
+                k: _hum(v, idx + 1) for idx, (k, v) in enumerate(self.tracks.items())
+            },
         )
 
     def quantize(
@@ -637,8 +630,11 @@ class Pattern:
         grid_beats: float | None = None,
         grid: float | None = None,
         strength: float = 1.0,
+        swing: float = 0.0,
+        quantize_end: bool = False,
+        sensitivity: float = 1.0,
     ) -> Pattern:
-        """Snap note onsets to the nearest `step_beats` grid (aliases: grid_beats/grid)."""
+        """Snap note onsets (and optionally ends) to the nearest `step_beats` grid with swing and sensitivity."""
         step = float(
             grid_beats
             if grid_beats is not None
@@ -648,18 +644,18 @@ class Pattern:
         )
         if step <= 0:
             raise ParameterValidationError(f"quantize step must be > 0, got {step}")
-        s = float(np.clip(strength, 0.0, 1.0))
+
+        from vibewhl.theory.groove import quantize_notes
 
         def _q(src: list[NoteEvent]) -> list[NoteEvent]:
-            out: list[NoteEvent] = []
-            for n in src:
-                snapped = round(n.start_beat / step) * step
-                new_start = max(0.0, n.start_beat + (snapped - n.start_beat) * s)
-                out.append(
-                    n.model_copy(deep=True, update={"start_beat": float(new_start)})
-                )
-            out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
-            return out
+            return quantize_notes(
+                src,
+                grid_beats=step,
+                strength=strength,
+                swing=swing,
+                quantize_end=quantize_end,
+                sensitivity=sensitivity,
+            )
 
         return self._spawn(
             notes=_q(self.notes),

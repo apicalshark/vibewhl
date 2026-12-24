@@ -25,7 +25,7 @@ from vibewhl.core._asset_resolver import (
 )
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
-from vibewhl.core.dsp import oversampled_process
+from vibewhl.core.dsp import oversampled_process, resample_grain_kaiser_sinc
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
 from vibewhl.instruments.protocol import (
@@ -344,7 +344,7 @@ class GranularSynth(ExpressiveInstrumentMixin):
         lfo1_rate: float = 4.0,
         lfo1_waveform: str = "sine",
         lfo2_rate: float = 0.8,
-        lfo2_waveform: str = "tri",
+        lfo2_waveform: str = "triangle",
         aux_attack_s: float = 0.01,
         aux_decay_s: float = 0.25,
         aux_sustain: float = 0.0,
@@ -408,6 +408,7 @@ class GranularSynth(ExpressiveInstrumentMixin):
         self._pitch_cache: OrderedDict[float, np.ndarray] = OrderedDict()
         self._pitch_cache_source_ref: np.ndarray | None = self.buffer.data
         self._padded_src_cl: np.ndarray | None = None
+        self._padded_src_cf: np.ndarray | None = None
         self._padded_src_pad: int = 0
         self._padded_src_ref: np.ndarray | None = None
 
@@ -419,8 +420,31 @@ class GranularSynth(ExpressiveInstrumentMixin):
             self._pitch_cache_source_ref = cur_data
         if self._padded_src_ref is not cur_data:
             self._padded_src_cl = None
+            self._padded_src_cf = None
             self._padded_src_pad = 0
             self._padded_src_ref = cur_data
+
+    def _get_padded_source_cf(
+        self, min_pad: int = _SOXR_GRAIN_PAD
+    ) -> tuple[np.ndarray, int]:
+        """Return lazy channel-first reflection-padded float32 source ``(2, M + 2*pad)``."""
+        self._ensure_source_caches_valid()
+        src = self.buffer.data
+        target_pad = min(max(min_pad, _SOXR_GRAIN_PAD), max(0, src.shape[1] - 1))
+        if self._padded_src_cf is None or self._padded_src_pad < target_pad:
+            if target_pad > 0:
+                padded = np.pad(
+                    src,
+                    ((0, 0), (target_pad, target_pad)),
+                    mode="reflect",
+                    reflect_type="odd",
+                )
+            else:
+                padded = src
+            self._padded_src_cf = np.ascontiguousarray(padded, dtype=np.float32)
+            self._padded_src_cl = np.ascontiguousarray(padded.T, dtype=np.float32)
+            self._padded_src_pad = target_pad
+        return self._padded_src_cf, self._padded_src_pad
 
     def _get_padded_source_cl(
         self, min_pad: int = _SOXR_GRAIN_PAD
@@ -811,10 +835,10 @@ class GranularSynth(ExpressiveInstrumentMixin):
                     while len(self._pitch_cache) > _GRANULAR_PITCH_CACHE_MAXSIZE:
                         self._pitch_cache.popitem(last=False)
 
-        padded_src_cl: np.ndarray | None = None
+        padded_src_cf: np.ndarray | None = None
         padded_src_pad: int = 0
         if not use_constant_pitch:
-            padded_src_cl, padded_src_pad = self._get_padded_source_cl()
+            padded_src_cf, padded_src_pad = self._get_padded_source_cf()
 
         t_pos = 0.0
         while t_pos < voice_n:
@@ -893,9 +917,9 @@ class GranularSynth(ExpressiveInstrumentMixin):
                 max_src_start = max(0.0, float(src_len - 1) - src_span)
                 src_start = norm_pos * max_src_start
 
-                assert padded_src_cl is not None
-                grain = _soxr_resample_grain(
-                    padded_src_cl,
+                assert padded_src_cf is not None
+                grain = resample_grain_kaiser_sinc(
+                    padded_src_cf,
                     padded_src_pad,
                     src_len,
                     src_start,
@@ -1001,6 +1025,7 @@ class GranularSynth(ExpressiveInstrumentMixin):
             duration_seconds=duration_seconds,
             tail_seconds=tail_seconds,
             release_seconds=self.release_s,
+            cc_events=cc_events,
         )
         if total_samples <= 0 or self.buffer.num_samples < 2:
             return AudioBuffer.silence(max(0, total_samples))

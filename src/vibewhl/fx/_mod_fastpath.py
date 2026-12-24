@@ -9,7 +9,59 @@ import numpy as np
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 
 if TYPE_CHECKING:
+    from vibewhl.core.timeline import Timeline
     from vibewhl.fx._stage import FXStage
+
+
+def _smooth_enabled_mask(on_mask: np.ndarray, ramp_samples: int = 32) -> np.ndarray:
+    """Convert a boolean enable curve into a click-free [0, 1] float32 blend mask."""
+    mask = on_mask.astype(np.float32)
+    n = mask.size
+    r = min(max(0, int(ramp_samples)), n // 2)
+    if r <= 1 or n < 4 or bool(np.all(on_mask)) or not bool(np.any(on_mask)):
+        return mask
+    transitions = np.flatnonzero(on_mask[1:] != on_mask[:-1]) + 1
+    out = mask.copy()
+    for t in transitions:
+        start = max(0, int(t) - r // 2)
+        end = min(n, start + r)
+        span = end - start
+        if span <= 1:
+            continue
+        out[start:end] = np.linspace(
+            0.0 if on_mask[t] else 1.0,
+            1.0 if on_mask[t] else 0.0,
+            span,
+            dtype=np.float32,
+        )
+    return out
+
+
+def _apply_stage_mix_curve(
+    dry: AudioBuffer,
+    wet: AudioBuffer,
+    mix_curve: np.ndarray,
+    *,
+    stage: FXStage | None = None,
+) -> AudioBuffer:
+    dry_src = (
+        stage.processor.align_dry(dry)
+        if stage is not None
+        and hasattr(stage.processor, "align_dry")
+        and callable(stage.processor.align_dry)
+        else dry
+    )
+    length = max(dry_src.num_samples, wet.num_samples)
+    dry_aligned = dry_src.pad_or_trim(length)
+    wet_aligned = wet.pad_or_trim(length)
+    m = np.asarray(mix_curve, dtype=np.float32).reshape(-1)
+    m = np.pad(m, (0, length - m.size), mode="edge") if m.size < length else m[:length]
+    m = np.clip(m, 0.0, 1.0)[np.newaxis, :]
+    out = (
+        dry_aligned.data.astype(np.float32) * (1.0 - m)
+        + wet_aligned.data.astype(np.float32) * m
+    )
+    return AudioBuffer(out.astype(np.float32))
 
 
 def try_modulate_stage_fastpath(
@@ -18,6 +70,9 @@ def try_modulate_stage_fastpath(
     varying: dict[str, np.ndarray],
     const_overrides: dict[str, float],
     n: int,
+    *,
+    timeline: Timeline | None = None,
+    sidechain_trigger: AudioBuffer | None = None,
 ) -> AudioBuffer | None:
     """Apply per-sample gain or DF-I biquad modulation when supported.
 
@@ -38,7 +93,12 @@ def try_modulate_stage_fastpath(
         for k, val in const_overrides.items():
             if k not in rack_curves:
                 rack_curves[k] = np.full(n, float(val), dtype=np.float64)
-        return stage.processor.process(current, param_curves=rack_curves)
+        return stage.processor.process(
+            current,
+            param_curves=rack_curves,
+            timeline=timeline,
+            sidechain_trigger=sidechain_trigger,
+        )
 
     if stage_kind == "binaural_pan" and set(varying) <= {
         "azimuth_deg",
@@ -242,12 +302,18 @@ def modulate_stage_ola(
     n: int,
     process_stage_fn: Any,
     sidechain_trigger: AudioBuffer | None = None,
+    timeline: Timeline | None = None,
 ) -> AudioBuffer:
     """Overlap-add sub-block fallback for stateless modulated callable stages."""
     ola_hop = min(1024, max(64, n // 4 if n >= 256 else 64))
     block = 2 * ola_hop
     pad_in = np.zeros((2, ola_hop + n + ola_hop), dtype=np.float32)
     pad_in[:, ola_hop : ola_hop + n] = current.data
+    pad_trig: np.ndarray | None = None
+    if sidechain_trigger is not None:
+        trig_data = sidechain_trigger.pad_or_trim(n).data
+        pad_trig = np.zeros((2, ola_hop + n + ola_hop), dtype=np.float32)
+        pad_trig[:, ola_hop : ola_hop + n] = trig_data
     out_pad = np.zeros_like(pad_in)
     win_acc = np.zeros(pad_in.shape[1], dtype=np.float32)
     k = np.arange(block, dtype=np.float32)
@@ -259,6 +325,12 @@ def modulate_stage_ola(
         seg = pad_in[:, p0 : p0 + block]
         if seg.shape[1] < block:
             seg = np.pad(seg, ((0, 0), (0, block - seg.shape[1])))
+        block_trig: AudioBuffer | None = None
+        if pad_trig is not None:
+            t_seg = pad_trig[:, p0 : p0 + block]
+            if t_seg.shape[1] < block:
+                t_seg = np.pad(t_seg, ((0, 0), (0, block - t_seg.shape[1])))
+            block_trig = AudioBuffer(t_seg.copy())
         sample_idx = min(n - 1, max(0, center))
         overrides = {p: float(v[sample_idx]) for p, v in varying.items()}
         try:
@@ -273,7 +345,8 @@ def modulate_stage_ola(
             wet_buf = process_stage_fn(
                 temp_stage,
                 AudioBuffer(seg.copy()),
-                sidechain_trigger=sidechain_trigger,
+                timeline=timeline,
+                sidechain_trigger=block_trig,
             )
             wet_arr = wet_buf.data.astype(np.float32)
         except (KeyError, ValueError, TypeError, RuntimeError):
@@ -291,6 +364,52 @@ def modulate_stage_ola(
     denom = np.maximum(win_acc[ola_hop : ola_hop + n], 1e-6)
     result = out_pad[:, ola_hop : ola_hop + n] / denom[np.newaxis, :]
     return AudioBuffer(result.astype(np.float32))
+
+
+def _validate_chain_streaming(
+    chain: Any, *, allow_stateful_callables: bool = False
+) -> None:
+    """Raise ``NotImplementedError`` if any active or modulated stage is unsafe for streaming."""
+    if allow_stateful_callables:
+        return
+    from vibewhl.fx._stage import FXStage
+
+    mod_enabled_indices: set[int] = set()
+    mod_mix_indices: set[int] = set()
+    for entry in chain._param_modulations:
+        stage_ref = entry["stage"]
+        if isinstance(stage_ref, FXStage):
+            try:
+                m_idx = chain._resolve_stage_index(stage_ref)
+            except IndexError:
+                continue
+            m_stage = stage_ref
+        else:
+            m_idx = int(stage_ref)
+            if not (0 <= m_idx < len(chain._stages)):
+                continue
+            m_stage = chain._stages[m_idx]
+        pname = m_stage.param_name(entry["param"])
+        if pname == "enabled":
+            mod_enabled_indices.add(m_idx)
+        elif m_stage._is_stage_mix_param(pname):
+            mod_mix_indices.add(m_idx)
+    incompatible: list[str] = []
+    for idx, stage in enumerate(chain._stages):
+        if not stage.enabled and idx not in mod_enabled_indices:
+            continue
+        if stage.mix <= 0.0 and idx not in mod_mix_indices:
+            continue
+        ok, label = chain._is_stage_stream_safe(stage)
+        if not ok:
+            incompatible.append(label)
+    if incompatible:
+        joined = ", ".join(incompatible)
+        raise NotImplementedError(
+            f"FXChain streaming mode (reset=False / process_file) does not support "
+            f"stateful non-Pedalboard stage(s): {joined}. Use Pedalboard plugin stages, "
+            f"certified memoryless stages, or pass allow_stateful_callables=True to opt out."
+        )
 
 
 def _stream_process_file(
@@ -329,6 +448,7 @@ def _stream_process_file(
 
     out = Path(output_path)
     first_chunk = True
+    sample_offset = 0
     with (
         AudioStreamReader(input_path, target_sample_rate=SAMPLE_RATE) as reader,
         AudioStreamWriter(
@@ -348,8 +468,10 @@ def _stream_process_file(
                     chunk,
                     reset=first_chunk,
                     allow_stateful_callables=allow_stateful_callables,
+                    sample_offset=sample_offset,
                 )
             )
+            sample_offset += chunk.num_samples
             first_chunk = False
 
         remaining_tail = round(tail_sec * SAMPLE_RATE)
@@ -360,8 +482,10 @@ def _stream_process_file(
                     AudioBuffer.silence(n),
                     reset=first_chunk,
                     allow_stateful_callables=allow_stateful_callables,
+                    sample_offset=sample_offset,
                 )
             )
+            sample_offset += n
             first_chunk = False
             remaining_tail -= n
 

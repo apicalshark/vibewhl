@@ -1896,6 +1896,13 @@ class DrumKit(ExpressiveInstrumentMixin):
                 else:
                     pb_by_ch[ch] = None
 
+        expr_gain_by_ch: dict[int, np.ndarray | None] = {}
+        if cc_events:
+            for ch in {int(n.channel) for n in notes}:
+                expr_gain_by_ch[ch] = self._build_expression_gain_curve(
+                    cc_events, tl, total_samples, channel=ch
+                )
+
         sorted_notes = sorted(notes, key=lambda n: n.start_beat)
         present_pitches = {int(n.pitch) for n in sorted_notes}
         chokable_pitches = {
@@ -2184,6 +2191,10 @@ class DrumKit(ExpressiveInstrumentMixin):
                 seg[0] *= float(np.cos(angle)) * np.sqrt(2.0)
                 seg[1] *= float(np.sin(angle)) * np.sqrt(2.0)
 
+            expr_gain = expr_gain_by_ch.get(int(note.channel))
+            if expr_gain is not None:
+                seg *= expr_gain[start_idx : start_idx + seg_len][np.newaxis, :]
+
             if collect_stems:
                 if pad_cfg.output_bus is not None:
                     bus_name = pad_cfg.output_bus
@@ -2205,8 +2216,6 @@ class DrumKit(ExpressiveInstrumentMixin):
 
         out_buffers: dict[str, AudioBuffer] = {}
         for name, arr in bus_buffers.items():
-            if cc_events:
-                arr = self._apply_expression_ccs(arr, cc_events, tl, total_samples)
             if "gain" in auto:
                 arr = (arr * auto["gain"][np.newaxis, :]).astype(np.float32)
             if "cutoff_hz" in auto:

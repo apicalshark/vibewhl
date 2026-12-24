@@ -530,3 +530,54 @@ def test_no_deprecated_top_level_imports_or_gain_db_in_library_tests_and_templat
     assert violations == [], (
         "Found deprecated internal/test/template API usages:\n" + "\n".join(violations)
     )
+
+
+@pytest.mark.parametrize(
+    ("shim_module", "canonical_module", "symbol"),
+    [
+        ("vibewhl.core.meter", "vibewhl.theory.meter", "MeterMap"),
+        ("vibewhl.fx.oversample", "vibewhl.core.dsp", "oversampled_process"),
+    ],
+)
+def test_deprecated_downward_shims_warn_and_match_canonical(
+    shim_module: str,
+    canonical_module: str,
+    symbol: str,
+) -> None:
+    import subprocess
+    import sys
+
+    code = (
+        "import importlib, warnings\n"
+        "with warnings.catch_warnings(record=True) as caught:\n"
+        "    warnings.simplefilter('always', DeprecationWarning)\n"
+        f"    shim = importlib.import_module({shim_module!r})\n"
+        f"    canonical = importlib.import_module({canonical_module!r})\n"
+        f"    assert getattr(shim, {symbol!r}) is getattr(canonical, {symbol!r})\n"
+        "msgs = [str(w.message) for w in caught if issubclass(w.category, DeprecationWarning)]\n"
+        f"assert any({canonical_module!r} in m and 'v0.4.0' in m for m in msgs), (\n"
+        "    f'Expected DeprecationWarning naming {canonical_module!r} and v0.4.0, got: {msgs}'\n"
+        ")\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"{shim_module} check failed:\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
+    )
+
+
+def test_core_meter_and_fx_oversampled_process_facade_exports_warn_free() -> None:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        from vibewhl.core import MeterMap
+        from vibewhl.core.dsp import oversampled_process as canonical_oversampled
+        from vibewhl.fx import oversampled_process
+        from vibewhl.theory.meter import MeterMap as canonical_meter_map
+
+        assert MeterMap is canonical_meter_map
+        assert oversampled_process is canonical_oversampled
+    assert caught == []

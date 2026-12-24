@@ -207,25 +207,9 @@ def _ref_asymmetric_triode_f64(
     return np.tanh(x.astype(np.float64) * drive + bias) - np.tanh(bias)
 
 
-def test_asymmetric_triode_matches_float64_reference() -> None:
-    from vibewhl.fx.amp_cab import _asymmetric_triode
-
-    x = np.linspace(-2.5, 2.5, 4097, dtype=np.float32)
-    x2d = np.vstack([x, -x])
-
-    for drive, asym in ((1.0, 0.10), (8.0, 0.22), (24.0, 0.28)):
-        ref = _ref_asymmetric_triode_f64(x2d, drive, asym)
-        out_copy = _asymmetric_triode(x2d, drive, asym)
-        assert np.allclose(out_copy, ref, atol=1e-6, rtol=1e-6)
-
-        # Quiescent DC shift at x=0 is zero
-        zero_out = _asymmetric_triode(np.zeros((2, 4), dtype=np.float32), drive, asym)
-        assert np.max(np.abs(zero_out)) < 1e-6
-
-
 def test_guitar_amp_chunked_float32_equivalence_and_edge_cases() -> None:
+    from vibewhl.core.dsp import oversample_pad_length, oversampled_process
     from vibewhl.fx.amp_cab import _amp_nonlinear_stage, _power_sag_envelope
-    from vibewhl.fx.oversample import oversample_pad_length, oversampled_process
 
     def _ref_nonlinear_stage_f64(
         x: np.ndarray,
@@ -602,7 +586,8 @@ def test_pitch_correct_studio_fidelity_hnr_rms_formant_and_vuv_crossfade() -> No
         return float(np.max(db) - np.min(db))
 
     f0_out = _estimate_f0_fft(out, fmin=180.0, fmax=280.0)
-    assert abs(f0_out - 220.0) < 3.0
+    # 233.5 Hz is MIDI 58.031, strictly closer to B3 (59 = 246.94 Hz) than A3 (57 = 220.0 Hz)
+    assert abs(f0_out - 246.94165) < 3.0
 
     hnr_loss = _hnr_db(vowel_buf.data[0], f0_in) - _hnr_db(out.data[0], f0_out)
     rms_range = _rms_10ms_range_db(out.data[0])
@@ -632,7 +617,18 @@ def test_pitch_correct_studio_fidelity_hnr_rms_formant_and_vuv_crossfade() -> No
 
 def test_vocoder_bandlimited_carrier_aliasing_and_lr4_passband_ripple() -> None:
     """Quantitative regression: vocoder saw carrier aliasing < -60 dBc (40–1800 Hz) and 24-band ripple < 1 dB."""
-    from vibewhl.fx.vocal_dsp import _lr4_vocoder_bands, _synthesize_vocoder_carrier
+    from vibewhl.fx.vocal_dsp import (
+        _design_vocoder_filters,
+        _iter_lr4_vocoder_bands_rev,
+        _synthesize_vocoder_carrier,
+    )
+
+    def _split_bands(x: np.ndarray, edges: np.ndarray) -> list[np.ndarray]:
+        sos_bp, sos_lps = _design_vocoder_filters(edges)
+        out: list[np.ndarray | None] = [None] * (len(edges) - 1)
+        for idx, b in _iter_lr4_vocoder_bands_rev(x, sos_bp, sos_lps):
+            out[idx] = b
+        return [b for b in out if b is not None]
 
     for f0 in (40.0, 110.0, 440.0, 1000.0, 1800.0):
         car = _synthesize_vocoder_carrier("saw", SAMPLE_RATE, f0)[0].astype(np.float64)
@@ -659,7 +655,7 @@ def test_vocoder_bandlimited_carrier_aliasing_and_lr4_passband_ripple() -> None:
     imp[:, SAMPLE_RATE // 2] = 1.0
     for low_hz in (40.0, 80.0):
         edges = np.geomspace(low_hz, 8000.0, 25)
-        bands = _lr4_vocoder_bands(imp, edges)
+        bands = _split_bands(imp, edges)
         assert len(bands) == 24
         summed = np.sum(bands, axis=0)[0].astype(np.float64)
         assert np.all(np.isfinite(summed))
@@ -676,7 +672,7 @@ def test_vocoder_bandlimited_carrier_aliasing_and_lr4_passband_ripple() -> None:
     edges_80 = np.geomspace(80.0, 8000.0, 25)
     for n_short in (1, 16, 27, 28):
         short_sig = np.ones((2, n_short), dtype=np.float32) * 0.25
-        short_bands = _lr4_vocoder_bands(short_sig, edges_80)
+        short_bands = _split_bands(short_sig, edges_80)
         assert len(short_bands) == 24
         for b in short_bands:
             assert b.shape == (2, n_short)
@@ -688,7 +684,19 @@ def test_vocoder_bandlimited_carrier_aliasing_and_lr4_passband_ripple() -> None:
 
 def test_vocoder_attack_release_envelope_matches_np_interp_across_lengths() -> None:
     """Bit-close equivalence between vectorized uniform-grid upsampling and np.interp across non-multiple-of-16 lengths."""
-    from vibewhl.fx.vocal_dsp import _attack_release_envelope
+    from vibewhl.fx.vocal_dsp import (
+        _attack_release_envelope_blocks,
+        _upsample_block_envelope,
+    )
+
+    def _run_envelope(
+        rectified: np.ndarray, attack_ms: float, release_ms: float
+    ) -> np.ndarray:
+        n = rectified.shape[1]
+        if n == 0:
+            return np.zeros_like(rectified)
+        env_blk = _attack_release_envelope_blocks(rectified, attack_ms, release_ms)
+        return _upsample_block_envelope(env_blk, n, dtype=np.float64)
 
     def _ref_envelope(
         rectified: np.ndarray, attack_ms: float, release_ms: float
@@ -731,13 +739,13 @@ def test_vocoder_attack_release_envelope_matches_np_interp_across_lengths() -> N
     rng = np.random.default_rng(2026)
     for n in (0, 1, 7, 15, 16, 17, 31, 32, 33, 100, 1001):
         rect_f64 = np.abs(rng.standard_normal((2, n))).astype(np.float64)
-        got_f64 = _attack_release_envelope(rect_f64, attack_ms=5.0, release_ms=30.0)
+        got_f64 = _run_envelope(rect_f64, attack_ms=5.0, release_ms=30.0)
         ref_f64 = _ref_envelope(rect_f64, attack_ms=5.0, release_ms=30.0)
         assert got_f64.shape == (2, n)
         np.testing.assert_allclose(got_f64, ref_f64, atol=1e-12, rtol=1e-12)
 
         rect_f32 = rect_f64.astype(np.float32)
-        got_f32 = _attack_release_envelope(rect_f32, attack_ms=4.0, release_ms=25.0)
+        got_f32 = _run_envelope(rect_f32, attack_ms=4.0, release_ms=25.0)
         ref_f32 = _ref_envelope(rect_f32, attack_ms=4.0, release_ms=25.0)
         assert got_f32.shape == (2, n)
         np.testing.assert_allclose(got_f32, ref_f32, atol=1e-6, rtol=1e-6)

@@ -18,9 +18,9 @@ from vibewhl import (
     SendRoute,
     Session,
 )
+from vibewhl.assembly.dawproject import export_dawproject
 from vibewhl.assembly.session import VCAGroup
 from vibewhl.core.automation import AutomationPoint
-from vibewhl.core.dawproject import export_dawproject
 from vibewhl.core.timeline import Timeline
 
 

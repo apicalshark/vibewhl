@@ -18,23 +18,27 @@ from pathlib import Path
 from typing import Any
 
 from vibewhl.core.interchange import InterchangeReport
-from vibewhl.core.meter import VALID_DENOMINATORS, MeterChange, MeterMap
 from vibewhl.core.midi_io import KeySignatureEvent, MidiData
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.timeline import NoteEvent, Timeline
 from vibewhl.theory.harmony import Key
+from vibewhl.theory.meter import VALID_DENOMINATORS, MeterChange, MeterMap
 
 __all__ = [
     "ScoreData",
     "export_abc",
+    "export_lilypond",
     "export_musicxml",
     "export_score",
     "format_abc",
+    "format_lilypond",
     "format_musicxml",
     "import_abc",
+    "import_lilypond",
     "import_musicxml",
     "import_score",
     "parse_abc",
+    "parse_lilypond",
     "parse_musicxml",
 ]
 
@@ -153,6 +157,149 @@ class ScoreData:
     meter_map: MeterMap | None = None
     title: str = ""
     composer: str = ""
+    repeats: list[dict[str, Any]] = field(default_factory=list)
+    voltas: list[dict[str, Any]] = field(default_factory=list)
+    chord_symbols: list[tuple[float, str]] = field(default_factory=list)
+    articulations: list[dict[str, Any]] = field(default_factory=list)
+    hairpins: list[dict[str, Any]] = field(default_factory=list)
+    ornaments: list[dict[str, Any]] = field(default_factory=list)
+    lyrics: list[dict[str, Any]] = field(default_factory=list)
+
+    def unroll_repeats(self) -> ScoreData:
+        """Return a new ``ScoreData`` with structured ``repeats`` (and optional ``voltas``) unrolled into linear time."""
+        if not self.repeats:
+            return self
+        sorted_reps = sorted(
+            self.repeats, key=lambda r: float(r.get("start_beat", 0.0))
+        )
+        new_parts: dict[str, list[NoteEvent]] = {k: [] for k in self.parts}
+        for part_name, notes in self.parts.items():
+            out_notes: list[NoteEvent] = []
+            offset = 0.0
+            cursor = 0.0
+            for rep in sorted_reps:
+                rs = float(rep.get("start_beat", 0.0))
+                re_b = float(rep.get("end_beat", rs))
+                times = max(1, int(rep.get("times", 2)))
+                if re_b <= rs:
+                    continue
+                # Emit notes before repeat
+                for n in notes:
+                    if cursor <= float(n.start_beat) < rs:
+                        cp = n.model_copy(deep=True)
+                        cp.start_beat = float(cp.start_beat) + offset
+                        out_notes.append(cp)
+                # Emit repeated region ``times`` times (respecting optional volta endings)
+                span = re_b - rs
+                seg_notes = [n for n in notes if rs <= float(n.start_beat) < re_b]
+                rep_voltas = [
+                    v
+                    for v in self.voltas
+                    if float(v.get("start_beat", -1.0)) >= rs
+                    and float(v.get("end_beat", -1.0)) <= re_b + 1e-6
+                ]
+                for pass_idx in range(1, times + 1):
+                    for n in seg_notes:
+                        nb = float(n.start_beat)
+                        skip = False
+                        for v in rep_voltas:
+                            vs = float(v["start_beat"])
+                            ve = float(v["end_beat"])
+                            endings = v.get("endings", (1,))
+                            if vs <= nb < ve and pass_idx not in endings:
+                                skip = True
+                                break
+                        if skip:
+                            continue
+                        cp = n.model_copy(deep=True)
+                        cp.start_beat = nb + offset + (pass_idx - 1) * span
+                        out_notes.append(cp)
+                offset += (times - 1) * span
+                cursor = re_b
+            for n in notes:
+                if float(n.start_beat) >= cursor:
+                    cp = n.model_copy(deep=True)
+                    cp.start_beat = float(cp.start_beat) + offset
+                    out_notes.append(cp)
+            out_notes.sort(key=lambda e: (e.start_beat, e.pitch))
+            new_parts[part_name] = out_notes
+        return ScoreData(
+            parts=new_parts,
+            bpm=self.bpm,
+            beats_per_bar=self.beats_per_bar,
+            tempo_points=list(self.tempo_points),
+            key_signatures=list(self.key_signatures),
+            meter_map=self.meter_map,
+            title=self.title,
+            composer=self.composer,
+            chord_symbols=list(self.chord_symbols),
+            articulations=list(self.articulations),
+            hairpins=list(self.hairpins),
+            ornaments=list(self.ornaments),
+            lyrics=list(self.lyrics),
+        )
+
+    def realize_expression(self) -> ScoreData:
+        """Apply articulations (staccato/accent/tenuto/marcato) and hairpins (crescendo/diminuendo) to note velocities & durations."""
+        if not self.articulations and not self.hairpins:
+            return self
+        new_parts: dict[str, list[NoteEvent]] = {}
+        for part_name, notes in self.parts.items():
+            realized: list[NoteEvent] = []
+            for n in notes:
+                cp = n.model_copy(deep=True)
+                nb = float(cp.start_beat)
+                for art in self.articulations:
+                    if art.get("part") and art.get("part") != part_name:
+                        continue
+                    if abs(float(art.get("beat", -1.0)) - nb) < 1e-4:
+                        kind = str(art.get("kind", "")).lower()
+                        if kind == "staccato":
+                            cp.duration_beats = max(
+                                0.05, float(cp.duration_beats) * 0.5
+                            )
+                        elif kind == "accent":
+                            cp.velocity = min(127, round(cp.velocity * 1.2))
+                        elif kind == "marcato":
+                            cp.velocity = min(127, round(cp.velocity * 1.25))
+                            cp.duration_beats = max(
+                                0.05, float(cp.duration_beats) * 0.75
+                            )
+                        elif kind == "tenuto":
+                            cp.duration_beats = float(cp.duration_beats) * 1.0
+                for hp in self.hairpins:
+                    if hp.get("part") and hp.get("part") != part_name:
+                        continue
+                    hs = float(hp.get("start_beat", 0.0))
+                    he = float(hp.get("end_beat", hs))
+                    if he > hs and hs <= nb <= he:
+                        t = (nb - hs) / (he - hs)
+                        delta = float(hp.get("delta_velocity", 24.0))
+                        kind = str(hp.get("kind", "crescendo")).lower()
+                        if kind in ("diminuendo", "decrescendo"):
+                            shift = -delta * t
+                        else:
+                            shift = delta * t
+                        cp.velocity = max(1, min(127, round(cp.velocity + shift)))
+                realized.append(cp)
+            new_parts[part_name] = realized
+        return ScoreData(
+            parts=new_parts,
+            bpm=self.bpm,
+            beats_per_bar=self.beats_per_bar,
+            tempo_points=list(self.tempo_points),
+            key_signatures=list(self.key_signatures),
+            meter_map=self.meter_map,
+            title=self.title,
+            composer=self.composer,
+            repeats=list(self.repeats),
+            voltas=list(self.voltas),
+            chord_symbols=list(self.chord_symbols),
+            articulations=list(self.articulations),
+            hairpins=list(self.hairpins),
+            ornaments=list(self.ornaments),
+            lyrics=list(self.lyrics),
+        )
 
     def to_timeline(self) -> Timeline:
         """Build a ``Timeline`` preserving tempo marks and ``MeterMap`` changes."""
@@ -2585,16 +2732,277 @@ def export_abc(
 # ---------------------------------------------------------------------------
 
 
+def _midi_to_lily_pitch(midi_pitch: int) -> str:
+    """Convert MIDI pitch (0..127) to LilyPond absolute pitch token (e.g. 60 -> c')."""
+    names = ("c", "cis", "d", "dis", "e", "f", "fis", "g", "gis", "a", "ais", "b")
+    pc = int(midi_pitch) % 12
+    octave = (int(midi_pitch) // 12) - 4  # middle C (60) -> octave 1 -> c'
+    if octave > 0:
+        oct_mark = "'" * octave
+    elif octave < 0:
+        oct_mark = "," * (-octave)
+    else:
+        oct_mark = ""
+    return f"{names[pc]}{oct_mark}"
+
+
+def _beats_to_lily_dur(beats: float) -> str:
+    """Quantize beat duration to closest standard LilyPond duration token."""
+    table = (
+        (4.0, "1"),
+        (3.0, "2."),
+        (2.0, "2"),
+        (1.5, "4."),
+        (1.0, "4"),
+        (0.75, "8."),
+        (0.5, "8"),
+        (0.375, "16."),
+        (0.25, "16"),
+        (0.125, "32"),
+    )
+    b = max(0.125, float(beats))
+    best = min(table, key=lambda pair: abs(pair[0] - b))
+    return best[1]
+
+
+def format_lilypond(
+    source: ScoreData | MidiData | Pattern | Mapping[str, Pattern],
+    *,
+    timeline: Timeline | None = None,
+    bpm: float | None = None,
+    key: Key | str | None = None,
+    title: str = "",
+    composer: str = "",
+) -> tuple[str, InterchangeReport]:
+    """Serialize a score to a pure-Python LilyPond (``.ly``) document."""
+    score = _coerce_score_data(
+        source, timeline=timeline, bpm=bpm, key=key, title=title, composer=composer
+    )
+    report = InterchangeReport(format="lilypond", direction="export")
+    lines: list[str] = ['\\version "2.24.0"', ""]
+    if score.title or score.composer:
+        lines.append("\\header {")
+        if score.title:
+            lines.append(f'  title = "{score.title}"')
+        if score.composer:
+            lines.append(f'  composer = "{score.composer}"')
+        lines.append("}")
+        lines.append("")
+    lines.append("\\score {")
+    lines.append("  <<")
+    for part_name, notes in score.parts.items():
+        tokens: list[str] = [
+            f"\\tempo 4 = {round(score.bpm)}",
+            f"\\time {int(score.beats_per_bar)}/4",
+        ]
+        sorted_notes = sorted(notes, key=lambda n: (n.start_beat, n.pitch))
+        cursor = 0.0
+        idx = 0
+        while idx < len(sorted_notes):
+            sb = float(sorted_notes[idx].start_beat)
+            if sb > cursor + 1e-3:
+                tokens.append(f"r{_beats_to_lily_dur(sb - cursor)}")
+                cursor = sb
+            # Group simultaneous notes into a LilyPond chord <...>
+            chord_group = [sorted_notes[idx]]
+            idx += 1
+            while (
+                idx < len(sorted_notes)
+                and abs(float(sorted_notes[idx].start_beat) - sb) < 1e-3
+            ):
+                chord_group.append(sorted_notes[idx])
+                idx += 1
+            dur_b = max(0.125, float(chord_group[0].duration_beats))
+            dur_tok = _beats_to_lily_dur(dur_b)
+            if len(chord_group) == 1:
+                tokens.append(f"{_midi_to_lily_pitch(chord_group[0].pitch)}{dur_tok}")
+            else:
+                pitches = " ".join(_midi_to_lily_pitch(n.pitch) for n in chord_group)
+                tokens.append(f"<{pitches}>{dur_tok}")
+            cursor = sb + dur_b
+        lines.append(f'    \\new Staff \\with {{ instrumentName = "{part_name}" }} {{')
+        lines.append("      " + " ".join(tokens))
+        lines.append("    }")
+        report.add_converted(f"part:{part_name}:{len(sorted_notes)}_notes")
+    lines.append("  >>")
+    lines.append("  \\layout { }")
+    lines.append("}")
+    return "\n".join(lines) + "\n", report
+
+
+def export_lilypond(
+    source: ScoreData | MidiData | Pattern | Mapping[str, Pattern],
+    path: Path | str,
+    *,
+    timeline: Timeline | None = None,
+    bpm: float | None = None,
+    key: Key | str | None = None,
+    title: str = "",
+    composer: str = "",
+) -> InterchangeReport:
+    """Write a pure-Python LilyPond (``.ly``) file to ``path``."""
+    text, report = format_lilypond(
+        source, timeline=timeline, bpm=bpm, key=key, title=title, composer=composer
+    )
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(text, encoding="utf-8")
+    return report
+
+
+_LY_PITCH_RE = re.compile(r"^([a-g])(isis|eses|is|es)?([',]*)$")
+_LY_NOTE_RE = re.compile(r"^(<[^>]+>|[a-gr](?:isis|eses|is|es)?[',]*)(\d+\.*)?")
+_LY_STEP_PC = {"c": 0, "d": 2, "e": 4, "f": 5, "g": 7, "a": 9, "b": 11}
+_LY_ACC_SEMI = {"": 0, "is": 1, "es": -1, "isis": 2, "eses": -2}
+
+
+def _parse_lily_pitch(tok: str) -> int | None:
+    m = _LY_PITCH_RE.match(tok.strip())
+    if not m:
+        return None
+    step, acc, oct_str = m.group(1), m.group(2) or "", m.group(3) or ""
+    octave = 4 + oct_str.count("'") - oct_str.count(",")
+    midi = (octave - 1) * 12 + _LY_STEP_PC[step] + _LY_ACC_SEMI.get(acc, 0)
+    return max(0, min(127, midi))
+
+
+def _parse_lily_dur(dur_tok: str | None, last_beats: float) -> float:
+    if not dur_tok:
+        return last_beats
+    dots = dur_tok.count(".")
+    num_s = dur_tok.rstrip(".")
+    if not num_s.isdigit():
+        return last_beats
+    base = 4.0 / max(1, int(num_s))
+    add = base * 0.5
+    for _ in range(dots):
+        base += add
+        add *= 0.5
+    return base
+
+
+def parse_lilypond(text: str) -> tuple[ScoreData, InterchangeReport]:
+    """Parse a pure-Python subset of LilyPond (``.ly``) into ``ScoreData``."""
+    report = InterchangeReport(format="lilypond", direction="import")
+    title = ""
+    composer = ""
+    m_title = re.search(r'title\s*=\s*"([^"]*)"', text)
+    if m_title:
+        title = m_title.group(1)
+    m_comp = re.search(r'composer\s*=\s*"([^"]*)"', text)
+    if m_comp:
+        composer = m_comp.group(1)
+
+    bpm = 120.0
+    m_tempo = re.search(r"\\tempo\s+\d+\s*=\s*(\d+(?:\.\d+)?)", text)
+    if m_tempo:
+        bpm = float(m_tempo.group(1))
+    beats_per_bar = 4
+    m_time = re.search(r"\\time\s+(\d+)/(\d+)", text)
+    if m_time:
+        beats_per_bar = max(
+            1, round(int(m_time.group(1)) * (4.0 / int(m_time.group(2))))
+        )
+
+    # Extract staff blocks or fall back to full document body
+    staff_matches = list(
+        re.finditer(
+            r'\\new\s+Staff(?:\s+\\with\s*\{\s*instrumentName\s*=\s*"([^"]*)"\s*\})?\s*\{([^{}]*)\}',
+            text,
+            flags=re.DOTALL,
+        )
+    )
+    raw_parts: list[tuple[str, str]] = []
+    if staff_matches:
+        for i, sm in enumerate(staff_matches):
+            pname = sm.group(1) or f"part_{i + 1}"
+            raw_parts.append((pname, sm.group(2)))
+    else:
+        raw_parts.append(("part_1", text))
+
+    parts: dict[str, list[NoteEvent]] = {}
+    for pname, body in raw_parts:
+        # Strip comments and simple LilyPond commands
+        cleaned = re.sub(r"%[^\n]*", " ", body)
+        cleaned = re.sub(
+            r"\\(?:tempo\s+\d+\s*=\s*\d+(?:\.\d+)?|time\s+\d+/\d+|key\s+\w+\s+\\\w+|clef\s+\w+|version\s+\"[^\"]*\")",
+            " ",
+            cleaned,
+        )
+        # Tokenize chords <...> or whitespace-separated tokens
+        tokens = re.findall(r"<[^>]+>\d*\.*|\S+", cleaned)
+        notes: list[NoteEvent] = []
+        cursor = 0.0
+        last_dur = 1.0
+        for tok in tokens:
+            if tok.startswith(("\\", "{", "}", "<<", ">>", "|")):
+                continue
+            m = _LY_NOTE_RE.match(tok)
+            if not m:
+                continue
+            head, dur_tok = m.group(1), m.group(2)
+            dur = _parse_lily_dur(dur_tok, last_dur)
+            last_dur = dur
+            if head == "r":
+                cursor += dur
+                continue
+            if head.startswith("<") and head.endswith(">"):
+                for p_tok in head[1:-1].split():
+                    midi = _parse_lily_pitch(p_tok)
+                    if midi is not None:
+                        notes.append(
+                            NoteEvent(
+                                pitch=midi,
+                                start_beat=cursor,
+                                duration_beats=dur,
+                                velocity=96,
+                            )
+                        )
+                cursor += dur
+            else:
+                midi = _parse_lily_pitch(head)
+                if midi is not None:
+                    notes.append(
+                        NoteEvent(
+                            pitch=midi,
+                            start_beat=cursor,
+                            duration_beats=dur,
+                            velocity=96,
+                        )
+                    )
+                    cursor += dur
+        parts[pname] = notes
+        report.add_converted(f"part:{pname}:{len(notes)}_notes")
+
+    return (
+        ScoreData(
+            parts=parts,
+            bpm=bpm,
+            beats_per_bar=beats_per_bar,
+            title=title,
+            composer=composer,
+        ),
+        report,
+    )
+
+
+def import_lilypond(path: Path | str) -> tuple[ScoreData, InterchangeReport]:
+    """Read and parse a LilyPond (``.ly``) file into ``ScoreData``."""
+    return parse_lilypond(Path(path).read_text(encoding="utf-8"))
+
+
 def import_score(path: Path | str) -> tuple[ScoreData, InterchangeReport]:
-    """Import a ``.musicxml``, ``.xml``, ``.mxl``, or ``.abc`` score file."""
+    """Import a ``.musicxml``, ``.xml``, ``.mxl``, ``.abc``, or ``.ly`` score file."""
     p = Path(path)
     suffix = p.suffix.lower()
     if suffix in (".musicxml", ".xml", ".mxl"):
         return import_musicxml(p)
     if suffix == ".abc":
         return import_abc(p)
+    if suffix == ".ly":
+        return import_lilypond(p)
     raise ValueError(
-        f"Unsupported score file extension {suffix!r}; expected .musicxml, .xml, .mxl, or .abc."
+        f"Unsupported score file extension {suffix!r}; expected .musicxml, .xml, .mxl, .abc, or .ly."
     )
 
 
@@ -2609,7 +3017,7 @@ def export_score(
     composer: str = "",
     **kwargs: Any,
 ) -> InterchangeReport:
-    """Export a score to ``.musicxml``, ``.xml``, ``.mxl``, or ``.abc`` based on file extension."""
+    """Export a score to ``.musicxml``, ``.xml``, ``.mxl``, ``.abc``, or ``.ly`` based on file extension."""
     p = Path(path)
     suffix = p.suffix.lower()
     if suffix in (".musicxml", ".xml", ".mxl"):
@@ -2633,6 +3041,16 @@ def export_score(
             title=title,
             composer=composer,
         )
+    if suffix == ".ly":
+        return export_lilypond(
+            source,
+            p,
+            timeline=timeline,
+            bpm=bpm,
+            key=key,
+            title=title,
+            composer=composer,
+        )
     raise ValueError(
-        f"Unsupported score file extension {suffix!r}; expected .musicxml, .xml, .mxl, or .abc."
+        f"Unsupported score file extension {suffix!r}; expected .musicxml, .xml, .mxl, .abc, or .ly."
     )

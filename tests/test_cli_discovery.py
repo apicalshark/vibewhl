@@ -64,7 +64,7 @@ def test_cli_catalog_descriptions_and_clean_empty_presets() -> None:
 
 def test_cli_catalog_json() -> None:
     runner = CliRunner()
-    res = runner.invoke(app, ["catalog", "--json"])
+    res = runner.invoke(app, ["catalog", "--json", "--full"])
     assert res.exit_code == 0, res.output
     data = json.loads(res.output)
     assert set(data.keys()) == {
@@ -79,7 +79,7 @@ def test_cli_catalog_json() -> None:
     assert data["midi_fx"] == json.loads(json.dumps(midi_fx_catalog()))
     assert data["export"] == json.loads(json.dumps(export_catalog()))
 
-    res_q = runner.invoke(app, ["catalog", "reverb", "--json"])
+    res_q = runner.invoke(app, ["catalog", "reverb", "--json", "--full"])
     assert res_q.exit_code == 0, res_q.output
     data_q = json.loads(res_q.output)
     assert data_q["instruments"] == json.loads(json.dumps(instrument_catalog("reverb")))

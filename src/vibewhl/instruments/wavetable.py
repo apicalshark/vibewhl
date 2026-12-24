@@ -1329,7 +1329,65 @@ class WavetableSynth(ExpressiveInstrumentMixin):
             if padded_b is None:
                 padded_b = _pad_cyclic_table(tbl_b)
 
+        def _is_warp_active(mode: str, amt: np.ndarray | float) -> bool:
+            if mode == "none":
+                return False
+            if isinstance(amt, np.ndarray):
+                return bool(amt.size > 0 and float(np.max(amt)) > 1e-4)
+            return float(amt) > 1e-4
+
+        def _upsample_1d_2x(arr: np.ndarray) -> np.ndarray:
+            n_in = arr.size
+            if n_in <= 1:
+                return np.repeat(arr, 2)
+            out_2x = np.empty(n_in * 2, dtype=arr.dtype)
+            out_2x[0::2] = arr
+            out_2x[1:-1:2] = 0.5 * (arr[:-1] + arr[1:])
+            out_2x[-1] = arr[-1] + 0.5 * (arr[-1] - arr[-2])
+            return out_2x
+
+        osc1_warp_active = _is_warp_active(self.warp_mode, w_arr) and voice_n >= 8
+
         def _osc1(ph: np.ndarray) -> np.ndarray:
+            if osc1_warp_active:
+                import soxr
+
+                ph_os = _upsample_1d_2x(ph)
+                w_os: np.ndarray | float = (
+                    _upsample_1d_2x(w_arr) if isinstance(w_arr, np.ndarray) else w_arr
+                )
+                m_os: np.ndarray | float = (
+                    _upsample_1d_2x(m_arr) if isinstance(m_arr, np.ndarray) else m_arr
+                )
+                w_ph = apply_phase_warp(ph_os, self.warp_mode, w_os)
+                if self._bank_a.num_frames > 1:
+                    sig_os = self._bank_a.sample_at(
+                        w_ph, max_freq_hz, m_os, _select_mipmap, _sample_table
+                    )
+                else:
+                    tbl_a = _select_mipmap(self._mipmaps_a, max_freq_hz)
+                    padded_a = self._padded_mipmaps_a.get(id(tbl_a))
+                    if padded_a is None:
+                        padded_a = _pad_cyclic_table(tbl_a)
+                    sig_os = _sample_table(padded_a, w_ph, padded=True)
+                    if padded_b is not None and (
+                        isinstance(m_os, np.ndarray) or m_os > 1e-4
+                    ):
+                        sig_os = (
+                            sig_os * (1.0 - m_os)
+                            + _sample_table(padded_b, w_ph, padded=True) * m_os
+                        )
+                sig_os = apply_post_wave_warp(sig_os, self.warp_mode, w_os)
+                down = soxr.resample(
+                    np.ascontiguousarray(sig_os, dtype=np.float32),
+                    SAMPLE_RATE * 2,
+                    SAMPLE_RATE,
+                    quality="HQ",
+                )
+                if down.size >= voice_n:
+                    return down[:voice_n].astype(np.float32, copy=False)
+                return np.pad(down, (0, voice_n - down.size)).astype(np.float32)
+
             w_ph = apply_phase_warp(ph, self.warp_mode, w_arr)
             if self._bank_a.num_frames > 1:
                 sig = self._bank_a.sample_at(
@@ -1422,15 +1480,52 @@ class WavetableSynth(ExpressiveInstrumentMixin):
                     0.0,
                     1.0,
                 ).astype(np.float32)
-            o2_wph = apply_phase_warp(
-                o2_phase, self.osc2_warp_mode, self.osc2_warp_amount
-            )
-            o2_sig = bank2.sample_at(
-                o2_wph, max_freq_hz * o2_mult, o2_pos, _select_mipmap, _sample_table
-            )
-            o2_sig = apply_post_wave_warp(
-                o2_sig, self.osc2_warp_mode, self.osc2_warp_amount
-            )
+            if (
+                _is_warp_active(self.osc2_warp_mode, self.osc2_warp_amount)
+                and voice_n >= 8
+            ):
+                import soxr
+
+                o2_ph_os = _upsample_1d_2x(o2_phase)
+                o2_pos_os: np.ndarray | float = (
+                    _upsample_1d_2x(o2_pos)
+                    if isinstance(o2_pos, np.ndarray)
+                    else o2_pos
+                )
+                o2_wph = apply_phase_warp(
+                    o2_ph_os, self.osc2_warp_mode, self.osc2_warp_amount
+                )
+                o2_sig_os = bank2.sample_at(
+                    o2_wph,
+                    max_freq_hz * o2_mult,
+                    o2_pos_os,
+                    _select_mipmap,
+                    _sample_table,
+                )
+                o2_sig_os = apply_post_wave_warp(
+                    o2_sig_os, self.osc2_warp_mode, self.osc2_warp_amount
+                )
+                o2_down = soxr.resample(
+                    np.ascontiguousarray(o2_sig_os, dtype=np.float32),
+                    SAMPLE_RATE * 2,
+                    SAMPLE_RATE,
+                    quality="HQ",
+                )
+                o2_sig = (
+                    o2_down[:voice_n].astype(np.float32, copy=False)
+                    if o2_down.size >= voice_n
+                    else np.pad(o2_down, (0, voice_n - o2_down.size)).astype(np.float32)
+                )
+            else:
+                o2_wph = apply_phase_warp(
+                    o2_phase, self.osc2_warp_mode, self.osc2_warp_amount
+                )
+                o2_sig = bank2.sample_at(
+                    o2_wph, max_freq_hz * o2_mult, o2_pos, _select_mipmap, _sample_table
+                )
+                o2_sig = apply_post_wave_warp(
+                    o2_sig, self.osc2_warp_mode, self.osc2_warp_amount
+                )
             o2_scaled = (o2_sig * osc2_lvl).astype(np.float32)
             left = left + o2_scaled
             right = right + o2_scaled
@@ -1455,17 +1550,35 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         ) or (not isinstance(sub_lvl, np.ndarray) and float(sub_lvl) > 1e-5)
         if has_sub_lvl:
             sub_sig = (
-                render_sub_osc(base_phase, self.sub_waveform, self.sub_octave) * sub_lvl
+                render_sub_osc(
+                    base_phase,
+                    self.sub_waveform,
+                    self.sub_octave,
+                    max_freq_hz=max_freq_hz,
+                )
+                * sub_lvl
             ).astype(np.float32)
             left = left + sub_sig
             right = right + sub_sig
+
+        stereo_raw = np.vstack([left, right]).astype(np.float32)
+        # Causal 10 Hz DC blocker removes asymmetric warp DC before amp_env gating.
+        if stereo_raw.shape[1] >= 4:
+            from scipy import signal
+
+            sos_dc = signal.butter(
+                1, 10.0, btype="highpass", fs=SAMPLE_RATE, output="sos"
+            )
+            stereo_raw = signal.sosfilt(
+                sos_dc, stereo_raw.astype(np.float64), axis=1
+            ).astype(np.float32)
 
         amp_mult = amp_env.copy()
         if "amp" in mod_offsets:
             amp_mult = np.clip(amp_mult * (1.0 + mod_offsets["amp"]), 0.0, 2.0).astype(
                 np.float32
             )
-        stereo = np.vstack([left, right]).astype(np.float32) * amp_mult[np.newaxis, :]
+        stereo = stereo_raw * amp_mult[np.newaxis, :]
 
         # Compute base + modulated + filter-envelope cutoff curve
         if cutoff_curve is not None:

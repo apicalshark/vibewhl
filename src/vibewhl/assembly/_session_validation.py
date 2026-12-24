@@ -17,12 +17,14 @@ from vibewhl.assembly._session_models import (
     _normalize_sends,
 )
 from vibewhl.assembly._session_validation_helpers import (
+    validate_audio_clips_helper,
+    validate_channel_delays_and_offsets_helper,
+    validate_control_room_helper,
     validate_export_options_helper,
     validate_session_mix_params_helper,
     validate_take_lanes,
 )
 from vibewhl.core._dag import topological_sort_with_cycle
-from vibewhl.core._suggestions import format_unknown_name_error
 from vibewhl.core.analysis import CurveMode
 from vibewhl.core.buffer import AudioBuffer, ClipGuard
 from vibewhl.core.dither import DitherMode
@@ -44,6 +46,7 @@ from vibewhl.fx.master import (
     MasterLook,
     resolve_master_look,
 )
+from vibewhl.theory._suggestions import format_unknown_name_error
 
 if TYPE_CHECKING:
     from vibewhl.assembly._session_models import SendRoute
@@ -207,6 +210,8 @@ class _SessionValidationMixin(_SessionMixinHost):
 
         validate_session_tuning(report, self.tuning)
         validate_session_mix_params_helper(self, report)
+        validate_channel_delays_and_offsets_helper(self, report)
+        validate_control_room_helper(self, report)
 
         non_aux_buses = sorted(name for name, b in self.buses.items() if not b.is_aux)
         all_buses = sorted(self.buses.keys())
@@ -258,7 +263,9 @@ class _SessionValidationMixin(_SessionMixinHost):
                 )
                 track_sends = {}
             for send in track_sends.values():
-                if send.target not in self.buses:
+                if send.target not in self.buses and not (
+                    send.sidechain_only and send.target in self.tracks
+                ):
                     avail = ", ".join(all_buses) or "(none)"
                     report.add_error(
                         code="unknown_track_send",
@@ -275,6 +282,7 @@ class _SessionValidationMixin(_SessionMixinHost):
                     )
 
             clips = self._merged_clips(track)
+            validate_audio_clips_helper(name, clips, report)
             live_pattern_clips = [
                 c
                 for c in clips

@@ -251,6 +251,11 @@ def _unique_dest_path(target_dir: Path, filename: str, used: set[Path]) -> Path:
     return cand
 
 
+VALID_ASSET_TYPES: frozenset[str] = frozenset(
+    {"audio", "ir", "sfz", "sf2", "wavetable", "midi"}
+)
+
+
 def collect_session_assets(
     session: Session,
     out_dir: str | Path,
@@ -259,19 +264,31 @@ def collect_session_assets(
     include_types: Iterable[str] | None = None,
     copy_script: bool = True,
     traced_records: Sequence[AssetRecord] | None = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Collect a Session's script and referenced assets into a portable bundle directory.
 
     Copies assets into ``<out_dir>/assets/<type>/`` with path-traversal guards,
     computes SHA-256 checksums, and writes ``<out_dir>/vibewhl.assets.json``.
+    When ``dry_run=True``, discovers and reports planned copies without writing files.
     """
     out_root = Path(out_dir).expanduser().resolve()
-    out_root.mkdir(parents=True, exist_ok=True)
-    allowed_types = (
-        {str(t).strip().lower() for t in include_types}
-        if include_types is not None
-        else None
-    )
+    allowed_types: set[str] | None = None
+    if include_types is not None:
+        allowed_types = {
+            str(t).strip().lower() for t in include_types if str(t).strip()
+        }
+        invalid_types = sorted(allowed_types - VALID_ASSET_TYPES)
+        if invalid_types:
+            raise ParameterValidationError(
+                f"Unsupported asset type filter(s): {', '.join(invalid_types)}. "
+                f"Valid types: {', '.join(sorted(VALID_ASSET_TYPES))}.",
+                parameter="include_types",
+                value=invalid_types,
+                hint="Choose from: audio, ir, sfz, sf2, wavetable, midi.",
+            )
+    if not dry_run:
+        out_root.mkdir(parents=True, exist_ok=True)
 
     copied_script_rel: str | None = None
     if script_path is not None and copy_script:
@@ -283,7 +300,7 @@ def collect_session_assets(
                 location="collect_session_assets",
             )
         dest_script = _assert_contained(out_root / sp.name, out_root)
-        if dest_script != sp:
+        if not dry_run and dest_script != sp:
             shutil.copy2(sp, dest_script)
         copied_script_rel = dest_script.relative_to(out_root).as_posix()
 
@@ -340,15 +357,18 @@ def collect_session_assets(
                     _unique_dest_path(type_dir, src_resolved.name, used_dests),
                     out_root,
                 )
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            if dest_path != src_resolved:
-                shutil.copy2(src_resolved, dest_path)
+            if not dry_run:
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                if dest_path != src_resolved:
+                    shutil.copy2(src_resolved, dest_path)
             used_dests.add(dest_path)
             copied_by_resolved[src_resolved] = dest_path
-            total_bytes += dest_path.stat().st_size
+            total_bytes += (
+                dest_path.stat().st_size if not dry_run else src_resolved.stat().st_size
+            )
 
         rel_target = dest_path.relative_to(out_root).as_posix()
-        sha256 = compute_file_sha256(dest_path)
+        sha256 = compute_file_sha256(src_resolved if dry_run else dest_path)
         entry = {
             "path": rel_target,
             "type": atype,
@@ -369,10 +389,11 @@ def collect_session_assets(
         "assets": manifest_assets,
     }
     manifest_file = out_root / MANIFEST_FILENAME
-    manifest_file.write_text(
-        json.dumps(manifest_data, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    if not dry_run:
+        manifest_file.write_text(
+            json.dumps(manifest_data, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
 
     return {
         "out_dir": str(out_root),
@@ -382,6 +403,7 @@ def collect_session_assets(
         "missing": missing_entries,
         "skipped": skipped_entries,
         "total_bytes": total_bytes,
+        "dry_run": dry_run,
     }
 
 
@@ -430,6 +452,21 @@ def relink_session_assets(
             "relink_session_assets requires at least one search directory.",
             parameter="search_dirs",
         )
+    for raw_d, resolved_d in zip(search_dirs, resolved_dirs, strict=True):
+        if not resolved_d.exists():
+            raise AssetNotFoundError(
+                f"Relink search directory does not exist: '{raw_d}'.",
+                path=str(raw_d),
+                location="relink_session_assets",
+                hint="Pass an existing directory path via --search-dir.",
+            )
+        if not resolved_d.is_dir():
+            raise ParameterValidationError(
+                f"Relink search path is not a directory: '{raw_d}'.",
+                parameter="search_dirs",
+                value=str(raw_d),
+                hint="Pass a directory path rather than a file path via --search-dir.",
+            )
 
     mp: Path | None = None
     manifest_data: dict[str, Any] = {"version": MANIFEST_VERSION, "assets": {}}

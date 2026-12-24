@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 from vibewhl.core.interchange import InterchangeReport
-from vibewhl.core.meter import MeterChange, MeterMap
 from vibewhl.core.midi_io import MidiData
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.score_io import (
@@ -24,6 +23,7 @@ from vibewhl.core.score_io import (
 )
 from vibewhl.core.timeline import NoteEvent, Timeline
 from vibewhl.theory.harmony import Key
+from vibewhl.theory.meter import MeterChange, MeterMap
 
 
 def _build_rich_score() -> ScoreData:

@@ -592,11 +592,19 @@ def route_node_sends_helper(
             continue
         if owner_kind == "bus" and send.target == "master":
             continue
-        if session.buses.get(send.target) is None:
+        is_bus_target = session.buses.get(send.target) is not None
+        is_track_sc_target = (
+            send.sidechain_only and session.tracks.get(send.target) is not None
+        )
+        if not is_bus_target and not is_track_sc_target:
             raise ValueError(
                 f"{label} '{owner_name}' sends to unknown Bus '{send.target}'."
             )
-        if session._is_effectively_muted("bus", send.target):
+        if (
+            is_bus_target
+            and not send.sidechain_only
+            and session._is_effectively_muted("bus", send.target)
+        ):
             continue
         pan_curve = lookup_send_curve(
             param_curves, owner_kind, owner_name, "send_pan", send.target
@@ -622,15 +630,17 @@ def route_node_sends_helper(
             session.pan_law,
         )
         if send.sidechain_only:
-            cur = sidechain_trigger_accum_arr.get(send.target)
-            if cur is None:
-                cur = np.zeros((CHANNELS, total), dtype=np.float32)
-                sidechain_trigger_accum_arr[send.target] = cur
-            accum_inplace_helper(cur, scaled)
-            sidechain_trigger_accum[send.target] = AudioBuffer(cur)
-            cur_sc_contributors.setdefault(send.target, set()).add(
-                (owner_kind, owner_name)
-            )
+            sc_key = f"bus:{send.target}" if is_bus_target else f"track:{send.target}"
+            for key_name in (sc_key, send.target):
+                cur = sidechain_trigger_accum_arr.get(key_name)
+                if cur is None:
+                    cur = np.zeros((CHANNELS, total), dtype=np.float32)
+                    sidechain_trigger_accum_arr[key_name] = cur
+                accum_inplace_helper(cur, scaled)
+                sidechain_trigger_accum[key_name] = AudioBuffer(cur)
+                cur_sc_contributors.setdefault(key_name, set()).add(
+                    (owner_kind, owner_name)
+                )
         elif send.target in active_buses and (
             is_audible
             or (audible_buses is not None and send.target not in audible_buses)

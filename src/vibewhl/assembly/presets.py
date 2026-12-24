@@ -40,6 +40,7 @@ from vibewhl.instruments._preset_validation import (
 )
 from vibewhl.instruments.drum_kit import DrumKit
 from vibewhl.instruments.drum_synth import DrumSynth
+from vibewhl.instruments.electric_piano import ElectricPianoEngine
 from vibewhl.instruments.faust_synths import Synth
 from vibewhl.instruments.granular import GranularSynth
 from vibewhl.instruments.parameterized_synths import (
@@ -72,6 +73,7 @@ PlayableInstrument: TypeAlias = (
     | PhysicalSynth
     | SpectralSynth
     | DrumSynth
+    | ElectricPianoEngine
 )
 
 __all__ = [
@@ -101,15 +103,6 @@ __all__ = [
     "preset_from_pattern",
     "save_preset",
 ]
-
-
-def _preset_path(preset: Preset) -> str | None:
-    if preset.instrument:
-        return preset.instrument
-    for key in ("path", "sfz_path", "sf2_path", "source"):
-        if preset.params.get(key):
-            return str(preset.params[key])
-    return None
 
 
 _InstrumentPresetBuilder = Callable[
@@ -176,6 +169,7 @@ _INSTRUMENT_PRESET_BUILDERS: dict[str, _InstrumentPresetBuilder] = {
     "physical": _wrap_simple_builder(PhysicalSynth.from_preset),
     "spectral_synth": _wrap_path_gated_builder(SpectralSynth.from_preset),
     "spectral": _wrap_path_gated_builder(SpectralSynth.from_preset),
+    "electric_piano": _wrap_simple_builder(ElectricPianoEngine.from_preset),
 }
 
 

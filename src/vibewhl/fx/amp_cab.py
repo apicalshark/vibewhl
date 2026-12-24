@@ -15,12 +15,10 @@ from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import (
     ANTI_DENORMAL_OFFSET,
     SILENCE_FLUSH_THRESHOLD,
-    safe_lfilter,
-    safe_sosfilt,
-)
-from vibewhl.fx.oversample import (
     oversample_pad_length,
     oversampled_process,
+    safe_lfilter,
+    safe_sosfilt,
     validate_oversample,
 )
 
@@ -178,12 +176,6 @@ def _power_sag_envelope(x: np.ndarray, sag: float) -> np.ndarray:
     # Rail drops smoothly up to 45% under heavy sustained load.
     drop = np.clip(sag, 0.0, 1.0) * 0.45 * np.tanh(env * 2.5)
     return np.clip(1.0 - drop, 0.55, 1.0)
-
-
-def _asymmetric_triode(x: np.ndarray, drive: float, asymmetry: float) -> np.ndarray:
-    """C-infinity asymmetric triode waveshaper generating warm even and odd harmonics."""
-    bias = asymmetry * 0.45
-    return np.tanh(x * drive + bias) - math.tanh(bias)
 
 
 def _amp_nonlinear_stage(
@@ -563,7 +555,28 @@ def cabinet_ir(
         return AudioBuffer(buf.data.copy())
 
     if ir_path is not None:
-        ir_buf = AudioBuffer.load_wav(ir_path)
+        from vibewhl.core._asset_resolver import resolve_asset_path
+        from vibewhl.core.errors import CorruptAudioError
+
+        resolved_ir = resolve_asset_path(
+            ir_path,
+            asset_type="ir",
+            source_surface="cabinet_ir",
+            must_exist=True,
+        )
+        assert resolved_ir is not None
+        try:
+            ir_buf = AudioBuffer.load_wav(resolved_ir)
+        except Exception as exc:
+            from vibewhl.core.errors import VibewhlError
+
+            if isinstance(exc, VibewhlError):
+                raise
+            raise CorruptAudioError(
+                f"Failed to load cabinet IR '{resolved_ir}': {exc}",
+                path=str(resolved_ir),
+                hint="Provide a valid WAV impulse response file.",
+            ) from exc
         if ir_buf.num_samples == 0:
             return AudioBuffer(buf.data.copy())
         ir = ir_buf.data.astype(np.float64, copy=True)

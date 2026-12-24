@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 if TYPE_CHECKING:
     from vibewhl.assembly._session_models import (
         Bus,
+        MixLinkGroup,
         ModulationRoute,
         SidechainRoute,
         Track,
@@ -17,12 +18,12 @@ if TYPE_CHECKING:
     from vibewhl.assembly._session_monitor import ControlRoomConfig
     from vibewhl.core.automation import AutomationLane
     from vibewhl.core.buffer import AudioBuffer, PanLaw
-    from vibewhl.core.meter import MeterMap
     from vibewhl.core.playlist import Clip, Playlist
     from vibewhl.core.timeline import Timeline
     from vibewhl.core.validation import ValidationReport
     from vibewhl.fx.chain import FXChain
     from vibewhl.instruments._tuning import TuningProtocol
+    from vibewhl.theory.meter import MeterMap
 
 
 class _SessionMixinHost:
@@ -39,6 +40,7 @@ class _SessionMixinHost:
     tracks: dict[str, Track]
     buses: dict[str, Bus]
     vca_groups: dict[str, VCAGroup]
+    link_groups: dict[str, MixLinkGroup]
     sidechains: list[SidechainRoute]
     master_fx: FXChain | None
     master_gain_db: float
@@ -69,6 +71,7 @@ class _SessionMixinHost:
     # Cross-mixin helper constants (implemented on sibling mixins).
     _PARAM_FADER: ClassVar[frozenset[str]]
     _PARAM_GAIN: ClassVar[frozenset[str]]
+    _PARAM_MUTE: ClassVar[frozenset[str]]
     _PARAM_PAN: ClassVar[frozenset[str]]
     _PARAM_PAN_L: ClassVar[frozenset[str]]
     _PARAM_PAN_R: ClassVar[frozenset[str]]
@@ -107,6 +110,10 @@ class _SessionMixinHost:
         raise NotImplementedError
 
     def _canonical_owner_prefix(self, owner_kind: str, owner: str) -> str:
+        raise NotImplementedError
+
+    @staticmethod
+    def _compact_inspect_summary(summary: dict[str, Any]) -> dict[str, Any]:
         raise NotImplementedError
 
     def _collect_fx_targets(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
@@ -321,9 +328,6 @@ class _SessionMixinHost:
         raise NotImplementedError
 
     def validate(self, *args: Any, **kwargs: Any) -> ValidationReport:
-        raise NotImplementedError
-
-    def _vca_gain_db_for(self, *args: Any, **kwargs: Any) -> float:
         raise NotImplementedError
 
     def list_targets(self, *args: Any, **kwargs: Any) -> Sequence[dict[str, Any]]:

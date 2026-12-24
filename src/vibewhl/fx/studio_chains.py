@@ -6,6 +6,7 @@ stereo (2, N) float32 @ 48 kHz AudioBuffers.
 
 from __future__ import annotations
 
+import math
 import warnings
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -114,15 +115,16 @@ def goal_knob(
         ).lowpass(9500.0 - 2500.0 * a)
     elif key == "room":
         rt60 = 0.45 + 1.55 * a
+        wet = 0.15 + 0.35 * a
+        total = wet + 1.0
         chain.convolution_reverb(
             preset="tight_room",
             rt60_sec=rt60,
             pre_delay_ms=16.0,
-            wet=0.15 + 0.35 * a,
-            dry=1.0,
+            mix=wet / total,
             hp_hz=200.0,
             lp_hz=5200.0,
-        )
+        ).gain(20.0 * math.log10(total))
     elif key == "echo":
         chain.ducked_dark_echo(
             bpm=bpm,
@@ -167,8 +169,9 @@ def _build_smash_room(_bpm: float) -> FXChain:
         .compressor(threshold_db=-22.0, ratio=6.0, attack_ms=5.0, release_ms=90.0)
         .saturate(drive_db=6.0, mix=0.35)
         .convolution_reverb(
-            preset="tight_room", wet=0.22, dry=1.0, hp_hz=220.0, lp_hz=4800.0
+            preset="tight_room", mix=0.22 / 1.22, hp_hz=220.0, lp_hz=4800.0
         )
+        .gain(20.0 * math.log10(1.22))
     )
 
 
@@ -213,8 +216,9 @@ def _build_soft_felt(_bpm: float) -> FXChain:
         .lowpass(5500.0)
         .saturate(drive_db=3.5, mix=0.22)
         .convolution_reverb(
-            preset="tight_room", wet=0.18, dry=1.0, hp_hz=220.0, lp_hz=4200.0
+            preset="tight_room", mix=0.18 / 1.18, hp_hz=220.0, lp_hz=4200.0
         )
+        .gain(20.0 * math.log10(1.18))
     )
 
 
@@ -273,8 +277,9 @@ def _build_canyon(bpm: float) -> FXChain:
         .highpass(180.0)
         .lowpass(6200.0)
         .convolution_reverb(
-            preset="concert_hall", wet=0.42, dry=0.9, hp_hz=240.0, lp_hz=4800.0
+            preset="concert_hall", mix=0.42 / 1.32, hp_hz=240.0, lp_hz=4800.0
         )
+        .gain(20.0 * math.log10(1.32))
         .ducked_dark_echo(
             bpm=bpm, note="4n", feedback=0.42, mix=0.26, hp_hz=300.0, lp_hz=5000.0
         )
@@ -290,11 +295,11 @@ def _build_night_hall(_bpm: float) -> FXChain:
             preset="cinema_cathedral",
             rt60_sec=2.8,
             pre_delay_ms=28.0,
-            wet=0.55,
-            dry=0.85,
+            mix=0.55 / 1.40,
             hp_hz=220.0,
             lp_hz=4200.0,
         )
+        .gain(20.0 * math.log10(1.40))
     )
 
 

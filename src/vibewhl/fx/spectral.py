@@ -49,21 +49,76 @@ def spectral_freeze(
     n_bins = fft_size // 2 + 1
     frame_idx = min(n_frames - 1, max(0, round(pos * (n_frames - 1))))
 
-    z_frame = plan.stft_single_frame(dry, frame_idx)  # (2, n_bins)
-    frozen_mag = np.abs(z_frame)[:, np.newaxis, :]  # (2, 1, n_bins)
-    base_phase = np.angle(z_frame)[:, np.newaxis, :]
-    omega = (2.0 * np.pi * np.arange(n_bins, dtype=np.float32) * float(hop)) / float(
+    omega = (2.0 * np.pi * np.arange(n_bins, dtype=np.float64) * float(hop)) / float(
         fft_size
     )
-    frame_steps = np.arange(n_frames, dtype=np.float32)[np.newaxis, :, np.newaxis]
-    phase = base_phase + frame_steps * omega[np.newaxis, np.newaxis, :]
-    if prand > 0.0:
-        rng = np.random.default_rng(int(seed))
-        jitter = rng.uniform(-np.pi, np.pi, size=(2, n_frames, n_bins)).astype(
-            np.float32
+    if n_frames >= 2:
+        idx0 = frame_idx if frame_idx < n_frames - 1 else frame_idx - 1
+        idx1 = idx0 + 1
+        z0 = plan.stft_single_frame(dry, idx0)  # (2, n_bins)
+        z1 = plan.stft_single_frame(dry, idx1)  # (2, n_bins)
+        z_ref = z0 if frame_idx == idx0 else z1
+        delta_phi = np.angle(
+            z1.astype(np.complex128) * np.conj(z0.astype(np.complex128))
         )
-        phase += np.float32(prand) * jitter
+        dev = ((delta_phi - omega[np.newaxis, :] + np.pi) % (2.0 * np.pi)) - np.pi
+        inst_omega = omega[np.newaxis, :] + dev  # (2, n_bins) float64
+    else:
+        z_ref = plan.stft_single_frame(dry, frame_idx)
+        inst_omega = np.broadcast_to(omega[np.newaxis, :], (2, n_bins)).copy()
 
+    frozen_mag_2d = np.abs(z_ref)  # (2, n_bins) float32
+    base_phase_2d = np.angle(z_ref).astype(np.float64)  # (2, n_bins)
+
+    # Peak-locked phase vocoder: identify spectral peaks per channel and lock
+    # neighboring bins in each peak's region of influence to the peak's
+    # instantaneous frequency (and coherent phase randomization if enabled).
+    rng = np.random.default_rng(int(seed)) if prand > 0.0 else None
+    frame_steps = np.arange(n_frames, dtype=np.float64)[:, np.newaxis]  # (n_frames, 1)
+    phase = np.empty((2, n_frames, n_bins), dtype=np.float32)
+
+    for ch in range(2):
+        mag_ch = frozen_mag_2d[ch]
+        if n_bins >= 3:
+            is_peak = np.zeros(n_bins, dtype=bool)
+            is_peak[1:-1] = (
+                (mag_ch[1:-1] >= mag_ch[:-2])
+                & (mag_ch[1:-1] >= mag_ch[2:])
+                & (mag_ch[1:-1] > 0.0)
+            )
+            peaks = np.flatnonzero(is_peak)
+        else:
+            peaks = np.array([], dtype=np.int64)
+
+        if peaks.size == 0:
+            owner_region = np.zeros(n_bins, dtype=np.int64)
+            owner_omega = inst_omega[ch]
+            n_regions = 1
+        else:
+            if peaks.size == 1:
+                owner_region = np.zeros(n_bins, dtype=np.int64)
+            else:
+                midpoints = 0.5 * (peaks[:-1] + peaks[1:])
+                owner_region = np.searchsorted(midpoints, np.arange(n_bins))
+            owner_peaks = peaks[owner_region]
+            owner_omega = inst_omega[ch, owner_peaks]
+            n_regions = int(peaks.size)
+
+        ch_phase = (
+            base_phase_2d[ch][np.newaxis, :] + frame_steps * owner_omega[np.newaxis, :]
+        )
+        if rng is not None:
+            # Coherent randomization: per-peak initial random phase offset plus
+            # smooth bounded cumulative drift shared across all bins in the peak's
+            # region of influence so adjacent frames and peak sidelobes stay coherent.
+            init_jitter = rng.uniform(-np.pi, np.pi, size=(1, n_regions))
+            step_drift = rng.uniform(-0.25, 0.25, size=(n_frames, n_regions))
+            step_drift[0, :] = 0.0
+            coherent_jitter = init_jitter + np.cumsum(step_drift, axis=0)
+            ch_phase += float(prand) * coherent_jitter[:, owner_region]
+        phase[ch] = ch_phase.astype(np.float32)
+
+    frozen_mag = frozen_mag_2d[:, np.newaxis, :]  # (2, 1, n_bins)
     z_out = np.empty((2, n_frames, n_bins), dtype=np.complex64)
     np.cos(phase, out=z_out.real)
     np.sin(phase, out=z_out.imag)
@@ -180,10 +235,26 @@ def spectral_resonator(
     if dec > 0.0 and z.shape[1] > 1:
         from scipy import signal
 
+        n_frames_r = z.shape[1]
+        n_bins_r = z.shape[2]
+        omega_r = (
+            2.0 * np.pi * np.arange(n_bins_r, dtype=np.float64) * float(hop)
+        ) / float(fft_size)
+        frame_idx_r = np.arange(n_frames_r, dtype=np.float64)[:, np.newaxis]
+        carrier_phase = frame_idx_r * omega_r[np.newaxis, :]
+        demod = np.exp(-1j * carrier_phase).astype(np.complex64)[np.newaxis, :, :]
+        remod = np.conj(demod)
+
         fb = np.float32(dec * 0.92)
         b_iir = np.array([1.0], dtype=np.float32)
         a_iir = np.array([1.0, -fb], dtype=np.float32)
-        z = signal.lfilter(b_iir, a_iir, z, axis=1).astype(np.complex64, copy=False)
+        z_demod = z * demod
+        z = (
+            signal.lfilter(b_iir, a_iir, z_demod, axis=1).astype(
+                np.complex64, copy=False
+            )
+            * remod
+        )
 
     wet = plan.istft_frames(z)
     # Gentle RMS normalization accumulating squared float32 samples in float64 without full float64 copy
@@ -225,6 +296,10 @@ def spectral_gate(
     plan = _Float32STFTPlan(n_fft=fft_size, hop_length=hop, n_samples=buf.num_samples)
     z = plan.stft_frames(dry)
     mag = np.abs(z)
+    # Single-sided rfft interior bins carry half the amplitude of a real sinusoid;
+    # apply 2x calibration so threshold_db reflects true sinusoidal amplitude (DC & Nyquist stay 1x).
+    if mag.shape[2] > 2:
+        mag[:, :, 1:-1] *= np.float32(2.0)
     thresh_lin = np.float32(10.0 ** (thresh_db / 20.0))
     exp_p = np.float32(1.0 - 1.0 / rat)
     gain = np.ones_like(mag)

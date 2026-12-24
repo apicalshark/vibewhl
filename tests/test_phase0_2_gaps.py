@@ -257,8 +257,7 @@ def test_openair_ir_name_uses_true_stereo_crossfeed_when_enabled(
     out_ts = convolve_reverb(
         left_only,
         ir_name="openair-york-minster",
-        wet=1.0,
-        dry=0.0,
+        mix=1.0,
         hp_hz=0.0,
         lp_hz=20000.0,
         true_stereo=True,
@@ -271,8 +270,7 @@ def test_openair_ir_name_uses_true_stereo_crossfeed_when_enabled(
     out_dm = convolve_reverb(
         left_only,
         ir_name="openair-york-minster",
-        wet=1.0,
-        dry=0.0,
+        mix=1.0,
         hp_hz=0.0,
         lp_hz=20000.0,
         true_stereo=False,

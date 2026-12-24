@@ -10,8 +10,8 @@ from typing import Any
 import numpy as np
 import pytest
 
+from vibewhl.assembly.session import SendRoute, Session
 from vibewhl.core.buffer import AudioBuffer
-from vibewhl.core.meter import MeterChange, MeterMap
 from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.modulation import (
     LFO,
@@ -22,7 +22,6 @@ from vibewhl.core.modulation import (
 )
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.playlist import PatternClip, clip_summary
-from vibewhl.core.session import SendRoute, Session
 from vibewhl.core.timeline import NoteEvent
 from vibewhl.fx.chain import FXChain, FXStage, ParallelFX
 from vibewhl.fx.modular import FrequencySplitFX, MidSideFX
@@ -37,6 +36,7 @@ from vibewhl.instruments.parameterized_synths import (
 from vibewhl.instruments.protocol import ExpressiveInstrumentMixin, ParameterSpec
 from vibewhl.instruments.sampler import MultiZoneSampler, SampleZone
 from vibewhl.instruments.wavetable import WavetableSynth
+from vibewhl.theory.meter import MeterChange, MeterMap
 from vibewhl.theory.tuning import TuningSystem
 
 
@@ -106,7 +106,7 @@ def test_inspect_fx_stage_details_bypass_mix_params_and_parallel_fx() -> None:
     lead_fx[1].set_param("cutoff", 3200.0)
 
     branch_a = FXChain().distortion(12.0)
-    branch_b = FXChain().reverb(room_size=0.7, wet_level=0.5)
+    branch_b = FXChain().reverb(room_size=0.7, mix=0.5)
     branch_b[0].set_enabled(False)
     bus_fx = FXChain()._add_parallel_stage(
         [None, branch_a, branch_b],

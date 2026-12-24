@@ -248,6 +248,7 @@ class StereoCompressor:
         mid_side: bool = False,
         makeup_db: float = 0.0,
         mix: float = 1.0,
+        sidechain: AudioBuffer | None = None,
     ) -> None:
         model_key = str(model).strip().lower()
         if model_key not in COMPRESSOR_MODELS:
@@ -273,6 +274,7 @@ class StereoCompressor:
         self.mid_side = bool(mid_side)
         self.makeup_db = float(makeup_db)
         self.mix = float(np.clip(float(mix), 0.0, 1.0))
+        self.sidechain: AudioBuffer | None = sidechain
         self._env_l: float = 0.0
         self._env_r: float = 0.0
         self._slow_l: float = 0.0
@@ -296,6 +298,7 @@ class StereoCompressor:
             and not self.mid_side
             and self.makeup_db == 0.0
             and self.mix >= 1.0
+            and self.sidechain is None
         )
 
     def _compute_auto_makeup_db(self) -> float:
@@ -344,7 +347,18 @@ class StereoCompressor:
         else:
             proc_in = x
 
-        sc = _apply_sc_filter(proc_in, hpf_hz=self.sc_hpf_hz)
+        if self.sidechain is not None:
+            sc_raw = self.sidechain.pad_or_trim(buf.num_samples).data.astype(np.float64)
+            if self.mid_side:
+                inv_s2 = 1.0 / math.sqrt(2.0)
+                sc_in = np.vstack(
+                    [(sc_raw[0] + sc_raw[1]) * inv_s2, (sc_raw[0] - sc_raw[1]) * inv_s2]
+                )
+            else:
+                sc_in = sc_raw
+            sc = _apply_sc_filter(sc_in, hpf_hz=self.sc_hpf_hz)
+        else:
+            sc = _apply_sc_filter(proc_in, hpf_hz=self.sc_hpf_hz)
 
         # Character-model defaults for knee, ballistics, and harmonic color
         eff_knee = self.knee_db
@@ -513,6 +527,7 @@ class StereoNoiseGate:
         hysteresis_db: float = 0.0,
         sc_hpf_hz: float = 0.0,
         sc_lpf_hz: float = 0.0,
+        sidechain: AudioBuffer | None = None,
     ) -> None:
         self.threshold_db = float(threshold_db)
         self.ratio = float(ratio)
@@ -524,6 +539,7 @@ class StereoNoiseGate:
         self.hysteresis_db = max(0.0, float(hysteresis_db))
         self.sc_hpf_hz = max(0.0, float(sc_hpf_hz))
         self.sc_lpf_hz = max(0.0, float(sc_lpf_hz))
+        self.sidechain: AudioBuffer | None = sidechain
         self._env_l: float = 0.0
         self._env_r: float = 0.0
         self._gain_l: float = 0.0
@@ -551,6 +567,7 @@ class StereoNoiseGate:
             and self.hysteresis_db == 0.0
             and self.sc_hpf_hz == 0.0
             and self.sc_lpf_hz == 0.0
+            and self.sidechain is None
         )
 
     def process(self, buf: AudioBuffer, *, reset: bool = True) -> AudioBuffer:
@@ -589,7 +606,12 @@ class StereoNoiseGate:
             )
             return AudioBuffer(np.vstack([out_l, out_r]).astype(np.float32))
 
-        sc = _apply_sc_filter(x, hpf_hz=self.sc_hpf_hz, lpf_hz=self.sc_lpf_hz)
+        det_src = (
+            self.sidechain.pad_or_trim(buf.num_samples).data.astype(np.float64)
+            if self.sidechain is not None
+            else x
+        )
+        sc = _apply_sc_filter(det_src, hpf_hz=self.sc_hpf_hz, lpf_hz=self.sc_lpf_hz)
         n = buf.num_samples
         hop = 16
         n_blocks = (n + hop - 1) // hop

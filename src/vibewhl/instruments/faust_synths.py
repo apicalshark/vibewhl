@@ -1764,7 +1764,7 @@ class Synth(ExpressiveInstrumentMixin):
             self.dsp_code = dsp_code
         else:
             if preset not in SYNTH_PRESETS:
-                from vibewhl.core._suggestions import format_unknown_name_error
+                from vibewhl.theory._suggestions import format_unknown_name_error
 
                 raise ValueError(
                     format_unknown_name_error("synth preset", preset, SYNTH_PRESETS)

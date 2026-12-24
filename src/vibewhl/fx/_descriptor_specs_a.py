@@ -140,6 +140,8 @@ _BUILTIN_STAGE_SPECS_A: tuple[dict[str, Any], ...] = (
         "tags": ("dynamics", "compressor"),
         "description": "Dynamic range compressor.",
         "stream_safe": True,
+        "supports_sidechain_context": True,
+        "sidechain_param": "sidechain",
     },
     {
         "name": "chorus",
@@ -257,6 +259,8 @@ _BUILTIN_STAGE_SPECS_A: tuple[dict[str, Any], ...] = (
         "category": "dynamics",
         "tags": ("dynamics", "de-esser"),
         "description": "Split-band Faust de-esser attenuating sibilance while preserving low/mid body.",
+        "supports_sidechain_context": True,
+        "sidechain_param": "sidechain",
     },
     {
         "name": "convolution_reverb",

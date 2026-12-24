@@ -7,13 +7,13 @@ from typing import Annotated, Literal
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.dsp import safe_lfilter
-from vibewhl.core.params import Param
-from vibewhl.fx.oversample import (
+from vibewhl.core.dsp import (
     oversample_pad_length,
     oversampled_process,
+    safe_lfilter,
     validate_oversample,
 )
+from vibewhl.core.params import Param
 
 OPTICAL_LEVELER_MODES: frozenset[str] = frozenset({"compress", "limit", "comp"})
 
@@ -66,6 +66,7 @@ def optical_leveler(
     oversample: Annotated[
         int, Param(min=1, max=8, unit="x", description="Nonlinear oversampling factor")
     ] = 4,
+    sidechain: AudioBuffer | None = None,
 ) -> AudioBuffer:
     """Feedback optical leveler with two-stage program-dependent release.
 
@@ -90,10 +91,13 @@ def optical_leveler(
     dry = buf.data.astype(np.float64)
 
     x = dry.copy()
+    det_x = (
+        sidechain.pad_or_trim(n).data.astype(np.float64) if sidechain is not None else x
+    )
     hop = 48  # 1 ms control blocks
     n_blocks = (n + hop - 1) // hop
     pad_len = n_blocks * hop - n
-    abs_sig = np.maximum(np.abs(x[0]), np.abs(x[1])).astype(np.float64)
+    abs_sig = np.maximum(np.abs(det_x[0]), np.abs(det_x[1])).astype(np.float64)
     if pad_len:
         abs_sig = np.pad(abs_sig, (0, pad_len))
     blk_peak = abs_sig.reshape(n_blocks, hop).max(axis=1)

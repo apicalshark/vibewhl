@@ -437,3 +437,57 @@ class MeterMap(BaseModel):
             phase_offset_beats=phase_offset_beats,
         )
         return overlay.grid(start_beat, end_beat)
+
+    def insert_time(self, at_beat: float, delta_beats: float) -> MeterMap:
+        """Return a new ``MeterMap`` with changes at or after ``at_beat`` shifted forward by ``delta_beats``."""
+        at_b = float(at_beat)
+        delta_b = float(delta_beats)
+        if delta_b <= 0.0:
+            return self
+        at_bar, _ = self.beats_to_bar_beat(at_b)
+        bar_len = max(1e-6, float(self.meter_at_bar(at_bar).beats_per_bar))
+        delta_bars = max(0, round(delta_b / bar_len))
+        if delta_bars == 0:
+            return self
+        new_changes: list[MeterChange] = []
+        for mc in self.changes:
+            if mc.bar >= at_bar and mc.bar > 0:
+                new_changes.append(
+                    MeterChange(
+                        bar=mc.bar + delta_bars,
+                        numerator=mc.numerator,
+                        denominator=mc.denominator,
+                        accent_grouping=mc.accent_grouping,
+                    )
+                )
+            else:
+                new_changes.append(mc)
+        return MeterMap(changes=tuple(new_changes))
+
+    def delete_range(self, start_beat: float, end_beat: float) -> MeterMap:
+        """Return a new ``MeterMap`` with changes inside ``(start_beat, end_beat)`` removed and later ones shifted."""
+        s_b = float(start_beat)
+        e_b = float(end_beat)
+        if e_b <= s_b:
+            return self
+        s_bar, _ = self.beats_to_bar_beat(s_b)
+        e_bar, _ = self.beats_to_bar_beat(e_b)
+        delta_bars = max(0, e_bar - s_bar)
+        if delta_bars == 0:
+            return self
+        by_bar: dict[int, MeterChange] = {}
+        for mc in self.changes:
+            if s_bar < mc.bar < e_bar:
+                continue
+            new_bar = (
+                max(0, mc.bar - delta_bars)
+                if mc.bar >= e_bar and mc.bar > 0
+                else mc.bar
+            )
+            by_bar[new_bar] = MeterChange(
+                bar=new_bar,
+                numerator=mc.numerator,
+                denominator=mc.denominator,
+                accent_grouping=mc.accent_grouping,
+            )
+        return MeterMap(changes=tuple(sorted(by_bar.values(), key=lambda c: c.bar)))

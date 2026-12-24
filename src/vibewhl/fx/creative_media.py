@@ -10,8 +10,13 @@ import numpy as np
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.dsp import safe_sosfilt
-from vibewhl.fx.oversample import oversampled_process, validate_oversample
+from vibewhl.core.dsp import (
+    _get_jit_kernel,
+    oversampled_process,
+    safe_sosfilt,
+    safe_sosfiltfilt,
+    validate_oversample,
+)
 from vibewhl.fx.validation import validate_hz, validate_range, validate_time
 
 STOMPBOX_DRIVE_MODELS: frozenset[str] = frozenset({"overdrive", "distortion", "fuzz"})
@@ -29,43 +34,53 @@ _RATE_BEATS: dict[str, float] = {
 }
 
 
+def _svf_modulated_filter_kernel(
+    x: np.ndarray,
+    fc_clip: np.ndarray,
+    inv_q: float,
+    is_bandpass: bool,
+    sr: float,
+) -> np.ndarray:
+    """Per-sample time-varying 2-pole SVF recurrence kernel (lazily Numba-compiled)."""
+    n = x.shape[1]
+    out = np.empty((2, n), dtype=np.float64)
+    pi_over_sr = math.pi / sr
+    for ch in range(2):
+        ic1 = 0.0
+        ic2 = 0.0
+        for i in range(n):
+            g = math.tan(pi_over_sr * fc_clip[i])
+            a1 = 1.0 / (1.0 + g * (g + inv_q))
+            a2 = g * a1
+            a3 = g * a2
+            v0 = x[ch, i]
+            v3 = v0 - ic2
+            v1 = a1 * ic1 + a2 * v3
+            v2 = ic2 + a2 * ic1 + a3 * v3
+            ic1 = 2.0 * v1 - ic1
+            ic2 = 2.0 * v2 - ic2
+            out[ch, i] = v1 if is_bandpass else v2
+    return out
+
+
 def _svf_modulated_filter(
     x: np.ndarray,
     cutoff_hz: np.ndarray,
     resonance: float,
     mode: str = "bandpass",
 ) -> np.ndarray:
-    """Block-rate time-varying resonant 2-pole SVF (lowpass or bandpass) on (2, N) float64."""
-    n = x.shape[1]
-    out = np.empty_like(x)
+    """Per-sample time-varying resonant 2-pole SVF (lowpass or bandpass) on (2, N) float64."""
     q = max(0.5, float(resonance))
     inv_q = 1.0 / q
-    hop = 64
-    n_blk = (n + hop - 1) // hop
-    fc_clip = np.clip(cutoff_hz, 40.0, 0.42 * SAMPLE_RATE)
-
-    for ch in range(2):
-        ic1 = 0.0
-        ic2 = 0.0
-        src = x[ch]
-        dst = out[ch]
-        for b in range(n_blk):
-            s = b * hop
-            e = min(n, s + hop)
-            fc = float(fc_clip[s])
-            g = math.tan(math.pi * fc / float(SAMPLE_RATE))
-            a1 = 1.0 / (1.0 + g * (g + inv_q))
-            a2 = g * a1
-            a3 = g * a2
-            for i in range(s, e):
-                v0 = float(src[i])
-                v3 = v0 - ic2
-                v1 = a1 * ic1 + a2 * v3
-                v2 = ic2 + a2 * ic1 + a3 * v3
-                ic1 = 2.0 * v1 - ic1
-                ic2 = 2.0 * v2 - ic2
-                dst[i] = v1 if mode == "bandpass" else v2
-    return out
+    fc_clip = np.ascontiguousarray(
+        np.clip(cutoff_hz, 40.0, 0.42 * SAMPLE_RATE), dtype=np.float64
+    )
+    x_c = np.ascontiguousarray(x, dtype=np.float64)
+    kernel = _get_jit_kernel(_svf_modulated_filter_kernel)
+    return np.asarray(
+        kernel(x_c, fc_clip, inv_q, mode == "bandpass", float(SAMPLE_RATE)),
+        dtype=np.float64,
+    )
 
 
 def auto_wah(
@@ -198,38 +213,41 @@ def octaver(
         return AudioBuffer(buf.data.copy())
 
     dry = buf.data.astype(np.float64)
-    n = buf.num_samples
     mono = 0.5 * (dry[0] + dry[1])
-    # Flip-flop frequency divider on smoothed mono signal for analog sub-octave tracking
-    sos_lp = signal.butter(
-        2, min(0.45, tone / (0.5 * SAMPLE_RATE)), btype="lowpass", output="sos"
-    )
-    filt = safe_sosfilt(sos_lp, mono[np.newaxis, :], axis=1)[0]
+    os_factor = 4
+    os_sr = float(SAMPLE_RATE * os_factor)
 
-    # Envelope follower
-    sos_env = signal.butter(
-        1, 35.0 / (0.5 * SAMPLE_RATE), btype="lowpass", output="sos"
-    )
-    env = safe_sosfilt(sos_env, np.abs(filt)[np.newaxis, :], axis=1)[0]
+    def _octaver_os(sig: np.ndarray) -> np.ndarray:
+        # sig has shape (2, N_os) where both rows hold the upsampled mono signal
+        m_os = sig[0].astype(np.float64, copy=False)
+        n_os = m_os.size
+        sos_lp = signal.butter(
+            2, min(0.45, tone / (0.5 * os_sr)), btype="lowpass", output="sos"
+        )
+        filt = safe_sosfilt(sos_lp, m_os[np.newaxis, :], axis=1)[0]
 
-    # Zero-crossing divider for -1 and -2 octaves
-    pos = filt >= 0.0
-    rising = np.zeros(n, dtype=np.int32)
-    rising[1:] = (pos[1:] & ~pos[:-1]).astype(np.int32)
-    count = np.cumsum(rising)
-    sq_sub1 = np.where((count & 1) == 0, 1.0, -1.0) * env * 1.4
-    sq_sub2 = np.where((count & 2) == 0, 1.0, -1.0) * env * 1.4
-    sub_pair = safe_sosfilt(sos_lp, np.vstack([sq_sub1, sq_sub2]), axis=1)
+        sos_env = signal.butter(1, 35.0 / (0.5 * os_sr), btype="lowpass", output="sos")
+        env = safe_sosfilt(sos_env, np.abs(filt)[np.newaxis, :], axis=1)[0]
 
-    # Full-wave rectifier + DC block for octave-up
-    rect = np.abs(mono)
-    sos_hp = signal.butter(
-        2, 120.0 / (0.5 * SAMPLE_RATE), btype="highpass", output="sos"
-    )
-    up_sig = safe_sosfilt(sos_hp, rect[np.newaxis, :], axis=1)[0]
+        pos = filt >= 0.0
+        rising = np.zeros(n_os, dtype=np.int32)
+        rising[1:] = (pos[1:] & ~pos[:-1]).astype(np.int32)
+        count = np.cumsum(rising)
+        sq_sub1 = np.where((count & 1) == 0, 1.0, -1.0) * env * 1.4
+        sq_sub2 = np.where((count & 2) == 0, 1.0, -1.0) * env * 1.4
+        sub_pair = safe_sosfilt(sos_lp, np.vstack([sq_sub1, sq_sub2]), axis=1)
 
-    wet_mono = s1 * sub_pair[0] + s2 * sub_pair[1] + u1 * up_sig
-    wet = dl * dry + wet_mono[np.newaxis, :]
+        # Oversampled full-wave rectifier + DC block for alias-suppressed octave-up
+        rect = np.abs(m_os)
+        sos_hp = signal.butter(2, 120.0 / (0.5 * os_sr), btype="highpass", output="sos")
+        up_sig = safe_sosfilt(sos_hp, rect[np.newaxis, :], axis=1)[0]
+
+        wet_m = (s1 * sub_pair[0] + s2 * sub_pair[1] + u1 * up_sig).astype(np.float32)
+        return np.vstack([wet_m, wet_m])
+
+    mono_pair = np.vstack([mono, mono]).astype(np.float32)
+    wet_os = oversampled_process(mono_pair, _octaver_os, oversample=os_factor)
+    wet = dl * dry + wet_os.astype(np.float64)
     out = (1.0 - m) * dry + m * wet
     return AudioBuffer(np.clip(out, -4.0, 4.0).astype(np.float32))
 
@@ -282,19 +300,28 @@ def stompbox_drive(
         if model_key == "overdrive":
             return np.tanh(x + np.float32(0.18) * np.tanh(x * x))
         if model_key == "distortion":
-            return np.clip(np.tanh(x * np.float32(1.4)), -0.85, 0.85) * np.float32(1.15)
-        # Silicon fuzz with slight octave-up asymmetry
-        return np.tanh(x * np.float32(2.2) + np.float32(0.35) * np.abs(x)) * np.float32(
-            0.85
-        )
+            # Smooth C-infinity hard-knee style saturation (avoids np.clip corner aliasing)
+            return np.float32(0.98) * np.tanh(
+                np.tanh(x * np.float32(1.4)) * np.float32(1.18)
+            )
+        # Smooth silicon fuzz with octave-up asymmetry (replaces sharp |x| kink)
+        smooth_abs = np.sqrt(x * x + np.float32(1e-4)) - np.float32(1e-2)
+        return np.tanh(
+            x * np.float32(2.2) + np.float32(0.35) * smooth_abs
+        ) * np.float32(0.85)
 
     wet_f32 = oversampled_process(dry, _shaper, oversample=factor, frames_first=True)
+    # Remove asymmetric-clipping DC offset before post-clip tone shaping
+    sos_dc = signal.butter(
+        2, 15.0 / (0.5 * SAMPLE_RATE), btype="highpass", output="sos"
+    )
+    wet = safe_sosfilt(sos_dc, wet_f32.astype(np.float64), axis=1)
     # Post-clip tone lowpass
     tone_hz = 1200.0 * (8.0**tn)
     sos_lp = signal.butter(
         2, min(0.46, tone_hz / (0.5 * SAMPLE_RATE)), btype="lowpass", output="sos"
     )
-    wet = safe_sosfilt(sos_lp, wet_f32.astype(np.float64), axis=1)
+    wet = safe_sosfilt(sos_lp, wet, axis=1)
     # Compensate output level + user level_db
     comp = (10.0 ** (lvl / 20.0)) / (1.0 + 0.35 * drv)
     wet *= comp
@@ -637,7 +664,13 @@ def tape_machine(
         buf.data, _tape_nl, oversample=factor, frames_first=True
     ).astype(np.float64)
 
-    # Head bump peaking boost + HF tape roll-off
+    # Remove asymmetric saturation DC offset
+    sos_dc = signal.butter(
+        2, 15.0 / (0.5 * SAMPLE_RATE), btype="highpass", output="sos"
+    )
+    wet = safe_sosfilt(sos_dc, wet, axis=1)
+
+    # Zero-phase head bump peaking boost + HF tape roll-off (phase-aligned with dry)
     if bump > 0.05:
         from vibewhl.core._biquad import rbj_peaking_coeffs
 
@@ -647,20 +680,25 @@ def tape_machine(
         sos_bump = np.array(
             [[b0[0], b1[0], b2[0], 1.0, a1[0], a2[0]]], dtype=np.float64
         )
-        wet = safe_sosfilt(sos_bump, wet, axis=1)
+        if n > 15:
+            wet = safe_sosfiltfilt(sos_bump, wet, axis=1)
+        else:
+            wet = safe_sosfilt(sos_bump, wet, axis=1)
     sos_hf = signal.butter(
         2, min(0.46, hf_hz / (0.5 * SAMPLE_RATE)), btype="lowpass", output="sos"
     )
-    wet = safe_sosfilt(sos_hf, wet, axis=1)
+    if n > 15:
+        wet = safe_sosfiltfilt(sos_hf, wet, axis=1)
+    else:
+        wet = safe_sosfilt(sos_hf, wet, axis=1)
 
-    # Wow (slow ~0.7 Hz) and flutter (faster ~6.5 Hz) fractional delay modulation
-    if wow > 0.0 or flt > 0.0:
+    # Zero-mean wow (slow ~0.7 Hz) and flutter (faster ~6.5 Hz) delay modulation
+    # so wet/dry blending incurs zero bulk lag.
+    if (wow > 0.0 or flt > 0.0) and n > 1:
         t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
-        d_samp = wow * 3.5e-3 * SAMPLE_RATE * (
-            0.5 + 0.5 * np.sin(2.0 * np.pi * 0.72 * t)
-        ) + flt * 0.45e-3 * SAMPLE_RATE * (
-            0.5 + 0.5 * np.sin(2.0 * np.pi * 6.4 * t + 0.8)
-        )
+        d_samp = wow * 1.75e-3 * SAMPLE_RATE * np.sin(
+            2.0 * np.pi * 0.72 * t
+        ) + flt * 0.225e-3 * SAMPLE_RATE * np.sin(2.0 * np.pi * 6.4 * t + 0.8)
         rd = np.clip(np.arange(n, dtype=np.float64) - d_samp, 0.0, n - 1.0001)
         i0 = rd.astype(np.int64)
         frac = rd - i0

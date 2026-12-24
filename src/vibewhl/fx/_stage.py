@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 from pedalboard import (
@@ -356,14 +356,37 @@ class FXStage:
             )
         return float(val)
 
-    @staticmethod
-    def _clear_conflicting_blend_keys(params: dict[str, Any], updated_key: str) -> None:
-        if updated_key == "mix":
-            for legacy in ("wet", "dry", "wet_level", "dry_level", "depth", "amount"):
-                if legacy in params:
-                    params[legacy] = None
-        elif (
-            updated_key in ("wet", "dry", "wet_level", "dry_level", "depth", "amount")
+    _LEGACY_BLEND_ALIASES: ClassVar[dict[str, tuple[str, ...]]] = {
+        "reverb": ("wet_level", "dry_level"),
+        "convolution_reverb": ("wet", "dry"),
+        "shimmer_reverb": ("wet", "dry"),
+        "supermassive_reverb": ("wet", "dry"),
+        "lomm": ("depth",),
+        "dispersion": ("amount",),
+    }
+    _MIX_OVERRIDE_STAGES: ClassVar[dict[str, tuple[str, ...]]] = {
+        "studio_reverb": ("wet", "dry"),
+        "spring_reverb": ("wet", "dry"),
+        "gated_reverb": ("wet", "dry"),
+    }
+
+    def _clear_conflicting_blend_keys(
+        self, params: dict[str, Any], updated_key: str
+    ) -> None:
+        stage_key = self.method_name or self.name
+        legacy_keys = self._LEGACY_BLEND_ALIASES.get(stage_key)
+        if legacy_keys is not None:
+            if updated_key == "mix":
+                for legacy in legacy_keys:
+                    if legacy in params:
+                        params[legacy] = None
+            elif updated_key in legacy_keys and "mix" in params:
+                params["mix"] = None
+            return
+        override_keys = self._MIX_OVERRIDE_STAGES.get(stage_key)
+        if (
+            override_keys is not None
+            and updated_key in override_keys
             and "mix" in params
         ):
             params["mix"] = None

@@ -207,9 +207,7 @@ def test_eight_bar_arrangement_mixes_sf2_drums_faust_synths_and_riser(
         "lead",
         lead_buf,
         trim_db=-4.0,
-        fx=FXChain()
-        .highpass(180.0)
-        .reverb(room_size=0.5, wet_level=0.22, dry_level=0.85),
+        fx=FXChain().highpass(180.0).reverb(room_size=0.5, mix=0.22),
     )
     session.add_track("riser", riser_buf, trim_db=-6.0, offset_beats=0.0)
     session.add_sidechain(target="bass", trigger="drums", threshold_db=-22.0, ratio=7.0)

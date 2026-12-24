@@ -197,8 +197,13 @@ def _stage_param_meta(fn: Any, desc: Any) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for item in raw:
         pname = item["name"]
-        if pname in ("enabled", "stage_mix"):
+        if pname in ("enabled", "stage_mix") and desc.name not in (
+            "frequency_split",
+            "mid_side",
+        ):
             continue
+        if pname == "stage_mix" and item.get("range") is None:
+            item["range"] = [0.0, 1.0]
         if (
             pname == "mix"
             and not desc.has_internal_mix
@@ -476,6 +481,7 @@ def effect_catalog(
 def midi_fx_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     """Return structured metadata for every built-in fluent ``MidiFXChain`` stage builder."""
     from vibewhl.core.midi_fx import (
+        ALLOWED_MIDI_FX_STAGES,
         ArpMode,
         MidiFXChain,
         OutOfRangeMode,
@@ -488,110 +494,144 @@ def midi_fx_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     out_of_range_modes = list(get_args(OutOfRangeMode))
     chord_qualities = sorted(CHORD_INTERVALS)
 
-    specs: tuple[tuple[str, str, list[str], list[str], list[str]], ...] = (
-        (
-            "arpeggiator",
+    meta_by_name: dict[str, tuple[str, list[str], list[str], list[str]]] = {
+        "arpeggiator": (
             "rhythm",
             ["midi", "midi_fx", "arpeggiator", "arp", "rhythm"],
             ["arp"],
             arp_modes,
         ),
-        (
-            "chord_generator",
+        "chord_generator": (
             "harmony",
             ["midi", "midi_fx", "chord", "harmony"],
             ["chord"],
             chord_qualities,
         ),
-        (
-            "scale_quantizer",
+        "scale_quantizer": (
             "pitch",
             ["midi", "midi_fx", "scale", "quantize", "pitch"],
             ["scale"],
             quantize_directions,
         ),
-        (
-            "velocity_processor",
+        "velocity_processor": (
             "dynamics",
             ["midi", "midi_fx", "velocity", "dynamics"],
             ["velocity"],
             [],
         ),
-        (
-            "note_length",
+        "note_length": (
             "timing",
             ["midi", "midi_fx", "duration", "length", "timing"],
             [],
             [],
         ),
-        (
-            "random_probability",
+        "random_probability": (
             "generative",
             ["midi", "midi_fx", "probability", "random", "generative"],
             ["probability"],
             [],
         ),
-        (
-            "humanizer",
+        "humanizer": (
             "groove",
             ["midi", "midi_fx", "humanize", "timing", "groove"],
             ["humanize"],
             [],
         ),
-        (
-            "note_chop",
+        "note_chop": (
             "rhythm",
             ["midi", "midi_fx", "chop", "slice", "rhythm"],
             ["chop"],
             [],
         ),
-        (
-            "note_flam",
+        "note_flam": (
             "articulation",
             ["midi", "midi_fx", "flam", "grace", "articulation"],
             ["flam"],
             [],
         ),
-        (
-            "note_echo",
+        "note_echo": (
             "rhythm",
             ["midi", "midi_fx", "echo", "delay", "rhythm"],
             ["echo"],
             [],
         ),
-        (
-            "pitch_transpose",
+        "pitch_transpose": (
             "pitch",
             ["midi", "midi_fx", "transpose", "pitch", "octave"],
             ["transpose"],
             out_of_range_modes,
         ),
-        (
-            "note_filter",
+        "note_filter": (
             "utility",
             ["midi", "midi_fx", "filter", "range", "channel"],
             ["filter_notes"],
             [],
         ),
-        (
-            "cc_mapper",
+        "cc_mapper": (
             "modulation",
             ["midi", "midi_fx", "cc", "controller", "modulation"],
             ["cc_map"],
             [],
         ),
-        (
-            "euclidean_generator",
+        "euclidean_generator": (
             "generative",
             ["midi", "midi_fx", "euclidean", "rhythm", "generative"],
             ["euclidean"],
             [],
         ),
-    )
+        "strum": (
+            "articulation",
+            ["midi", "midi_fx", "strum", "guitar", "chord"],
+            [],
+            [],
+        ),
+        "melody_generator": (
+            "generative",
+            ["midi", "midi_fx", "melody", "generative"],
+            [],
+            [],
+        ),
+        "chord_stacks": (
+            "harmony",
+            ["midi", "midi_fx", "chord", "stacks", "harmony"],
+            [],
+            [],
+        ),
+        "rhythm_generator": (
+            "generative",
+            ["midi", "midi_fx", "rhythm", "generative"],
+            [],
+            [],
+        ),
+        "cc_modulator": (
+            "modulation",
+            ["midi", "midi_fx", "cc", "lfo", "modulation"],
+            [],
+            [],
+        ),
+        "quantize": (
+            "timing",
+            ["midi", "midi_fx", "quantize", "swing", "timing"],
+            [],
+            [],
+        ),
+        "groove": ("groove", ["midi", "midi_fx", "groove", "swing", "timing"], [], []),
+        "mpe_expression": (
+            "expression",
+            ["midi", "midi_fx", "mpe", "expression"],
+            [],
+            [],
+        ),
+    }
 
     entries: dict[str, dict[str, Any]] = {}
-    for name, category, tags, aliases, presets in specs:
-        fn = getattr(MidiFXChain, name)
+    for name in sorted(ALLOWED_MIDI_FX_STAGES):
+        fn = getattr(MidiFXChain, name, None)
+        if fn is None:
+            continue
+        category, tags, aliases, presets = meta_by_name.get(
+            name, ("utility", ["midi", "midi_fx", name], [], [])
+        )
         doc = (inspect.getdoc(fn) or "").splitlines()
         entries[name] = {
             "name": name,
@@ -609,8 +649,60 @@ def midi_fx_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     return entries
 
 
+def modulator_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
+    """Return structured metadata for every built-in modulation source class."""
+    from vibewhl.core import modulation as _mod
+
+    specs: tuple[tuple[str, str, list[str]], ...] = (
+        ("LFO", "oscillator", ["modulator", "lfo", "oscillator", "tempo_sync"]),
+        (
+            "EnvelopeFollower",
+            "audio_reactive",
+            ["modulator", "envelope", "sidechain", "audio"],
+        ),
+        ("ADSRModulator", "envelope", ["modulator", "adsr", "envelope", "gate"]),
+        ("StepModulator", "sequencer", ["modulator", "step", "sequencer", "rhythm"]),
+        ("MacroKnob", "control", ["modulator", "macro", "control"]),
+        ("VelocityModulator", "note", ["modulator", "velocity", "note"]),
+        ("KeytrackModulator", "note", ["modulator", "keytrack", "pitch", "note"]),
+        ("ExpressionModulator", "note", ["modulator", "mpe", "expression", "note"]),
+        ("NoteRandomModulator", "note", ["modulator", "random", "note"]),
+        ("MSEGModulator", "envelope", ["modulator", "mseg", "curve", "envelope"]),
+        ("SmoothRandomModulator", "random", ["modulator", "random", "smooth", "drift"]),
+        (
+            "MathCombinerModulator",
+            "combiner",
+            ["modulator", "math", "combiner", "routing"],
+        ),
+        ("SlewModulator", "utility", ["modulator", "slew", "smooth", "lag"]),
+        (
+            "QuantizeModulator",
+            "utility",
+            ["modulator", "quantize", "stepped", "sample_hold"],
+        ),
+    )
+    entries: dict[str, dict[str, Any]] = {}
+    for cls_name, category, tags in specs:
+        cls = getattr(_mod, cls_name, None)
+        if cls is None:
+            continue
+        doc = (inspect.getdoc(cls) or "").splitlines()
+        entries[cls_name] = {
+            "name": cls_name,
+            "kind": "modulator",
+            "category": category,
+            "tags": list(tags),
+            "parameters": _param_meta(cls.__init__),
+            "description": doc[0] if doc else "",
+        }
+    if query:
+        entries = {k: v for k, v in entries.items() if _matches(v, query)}
+    return entries
+
+
 def export_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     """Return structured metadata for audio export formats, configs, metadata tags, and dithering."""
+    from vibewhl.core._wildcards import ALLOWED_WILDCARDS
     from vibewhl.core.dither import (
         _FLOAT_SUBTYPES,
         _SUBTYPE_BIT_DEPTHS,
@@ -769,6 +861,16 @@ def export_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "parameters": _param_meta(dither_for_subtype),
             "description": _first_doc(dither_for_subtype),
         },
+        "ExportWildcards": {
+            "name": "ExportWildcards",
+            "kind": "export_wildcards",
+            "category": "wildcards",
+            "tags": ["export", "wildcards", "filename", "template"],
+            "presets": sorted(ALLOWED_WILDCARDS),
+            "allowed_wildcards": sorted(ALLOWED_WILDCARDS),
+            "parameters": [],
+            "description": "Supported export filename wildcard tokens ($project, $track, $bus, $region, $variant, $tempo, $date, $format, $samplerate, $bitdepth).",
+        },
     }
 
     if query:
@@ -840,8 +942,6 @@ def subsystem_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
                 ("vibewhl.core.transcription", "audio_to_midi"),
                 ("vibewhl.core.transcription", "extract_groove"),
                 ("vibewhl.core.transcription", "extract_groove_from_audio"),
-                ("vibewhl.core.musical_analysis", "transcribe_melody"),
-                ("vibewhl.core.musical_analysis", "transcribe_drums"),
             ),
             description="Audio-to-MIDI note, melody, groove, and drum onset transcription.",
         ),
@@ -1036,13 +1136,13 @@ def subsystem_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             category="mixing",
             tags=("monitor", "control-room", "reference", "ab", "dim", "mono"),
             symbol_refs=(
-                ("vibewhl.assembly._session_monitor", "ControlRoomConfig"),
-                ("vibewhl.assembly._session_monitor", "ReferenceABResult"),
+                ("vibewhl.assembly", "ControlRoomConfig"),
+                ("vibewhl.assembly", "ReferenceABResult"),
                 ("vibewhl.assembly", "Session.set_control_room"),
                 ("vibewhl.assembly", "Session.set_reference"),
                 ("vibewhl.assembly", "Session.compare_ab"),
             ),
-            description="Control Room monitoring (dim, mono, polarity, monitor FX) and loudness-matched A/B reference comparison.",
+            description="Control Room monitoring (dim, mono, monitor FX) and loudness-matched A/B reference comparison.",
         ),
     )
 
@@ -1084,6 +1184,7 @@ class CatalogRegistry:
             "export_config",
             "export_metadata",
             "export_function",
+            "export_wildcards",
             "dither_mode",
             "dither_function",
         ),
@@ -1168,3 +1269,120 @@ _DEFAULT_CATALOG_REGISTRY = CatalogRegistry()
 def get_catalog_registry() -> CatalogRegistry:
     """Return the global :class:`CatalogRegistry` singleton."""
     return _DEFAULT_CATALOG_REGISTRY
+
+
+def studio_catalog(
+    query: str | None = None,
+    *,
+    domain: str | None = None,
+    user_preset_dirs: list[str] | tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
+    """Unified normalized browser across instruments, effects, MIDI FX, soundbanks, modulators, and user presets."""
+    from pathlib import Path
+
+    valid_domains = {
+        "instrument",
+        "effect",
+        "midi_fx",
+        "soundbank",
+        "modulator",
+        "preset",
+    }
+    dom_filter = (
+        domain.strip().lower() if isinstance(domain, str) and domain.strip() else None
+    )
+    if dom_filter is not None and dom_filter not in valid_domains:
+        from vibewhl.core.errors import ParameterValidationError
+
+        raise ParameterValidationError(
+            f"Unknown studio_catalog domain {domain!r}. Valid: {sorted(valid_domains)}"
+        )
+
+    items: list[dict[str, Any]] = []
+    q = query.strip().lower() if isinstance(query, str) and query.strip() else None
+
+    if dom_filter in (None, "instrument"):
+        for name, meta in instrument_catalog(query=query).items():
+            items.append(
+                {
+                    "domain": "instrument",
+                    "name": name,
+                    "category": str(meta.get("category", "instrument")),
+                    "tags": list(meta.get("tags", [])),
+                    "description": str(meta.get("description", "")),
+                    "presets": list(meta.get("presets", [])),
+                    "source": "builtin",
+                }
+            )
+    if dom_filter in (None, "effect"):
+        for name, meta in effect_catalog(query=query).items():
+            items.append(
+                {
+                    "domain": "effect",
+                    "name": name,
+                    "category": str(meta.get("category", "effect")),
+                    "tags": list(meta.get("tags", [])),
+                    "description": str(meta.get("description", "")),
+                    "source": "builtin",
+                }
+            )
+    if dom_filter in (None, "midi_fx"):
+        for name, meta in midi_fx_catalog(query=query).items():
+            items.append(
+                {
+                    "domain": "midi_fx",
+                    "name": name,
+                    "category": str(meta.get("category", "midi_fx")),
+                    "tags": list(meta.get("tags", [])),
+                    "description": str(meta.get("description", "")),
+                    "source": "builtin",
+                }
+            )
+    if dom_filter in (None, "soundbank"):
+        for name, meta in soundbank_catalog(query=query).items():
+            items.append(
+                {
+                    "domain": "soundbank",
+                    "name": name,
+                    "category": str(meta.get("category", "soundbank")),
+                    "tags": [str(meta.get("tier", "")), str(meta.get("kind", ""))],
+                    "description": str(meta.get("description", "")),
+                    "source": "soundbank",
+                }
+            )
+    if dom_filter in (None, "modulator"):
+        for name, meta in modulator_catalog(query=query).items():
+            items.append(
+                {
+                    "domain": "modulator",
+                    "name": name,
+                    "category": str(meta.get("category", "modulator")),
+                    "tags": list(meta.get("tags", [])),
+                    "description": str(meta.get("description", "")),
+                    "source": "builtin",
+                }
+            )
+    if dom_filter in (None, "preset") and user_preset_dirs:
+        from vibewhl.core.presets import load_preset
+
+        for dir_path in user_preset_dirs:
+            root = Path(dir_path)
+            if not root.is_dir():
+                continue
+            for fp in sorted(root.rglob("*.json")):
+                try:
+                    p = load_preset(fp)
+                except Exception:  # noqa: BLE001, S112 - skip invalid non-preset JSON files
+                    continue
+                entry = {
+                    "domain": "preset",
+                    "name": p.name,
+                    "category": str(p.kind),
+                    "tags": list(p.tags),
+                    "description": f"User {p.kind} preset at {fp}",
+                    "source": str(fp),
+                }
+                if q is None or _matches(entry, q):
+                    items.append(entry)
+
+    return items

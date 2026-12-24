@@ -162,7 +162,7 @@ def resolve_sample(name_or_id: str) -> SoundEntry:
                 f"{shown}{more}. Pass a full sample ID or use list_samples(query={key!r})."
             )
 
-    from vibewhl.core._suggestions import close_matches
+    from vibewhl.theory._suggestions import close_matches
 
     id_matches = close_matches(key, (e.id for e in entries), n=3, cutoff=0.5)
     suggestions = list(id_matches)

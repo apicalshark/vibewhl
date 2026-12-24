@@ -510,8 +510,7 @@ def configure_genre_console(
         "space",
         fx=FXChain().convolution_reverb(
             pal.reverb_preset,
-            wet=1.0,
-            dry=0.0,
+            mix=1.0,
             hp_hz=280.0,
             lp_hz=6800.0,
             ir_path=ir_path,

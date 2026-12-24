@@ -22,8 +22,8 @@ from urllib.parse import urlparse
 
 from platformdirs import user_data_dir
 
-from vibewhl.core._suggestions import format_unknown_name_error
 from vibewhl.core.errors import VibewhlError
+from vibewhl.theory._suggestions import format_unknown_name_error
 
 if TYPE_CHECKING:
     import httpx

@@ -73,10 +73,16 @@ def test_deprecated_root_exports_only_target_canonical_facades() -> None:
 
 
 def test_subpackage_facades_are_acyclic_and_namespace_scoped() -> None:
-    """Each canonical subpackage must only lazily export symbols from its own subpackage."""
+    """Each canonical subpackage must only lazily export symbols from its own subpackage or allowed downward targets."""
+    allowed_downward_reexports = {
+        ("vibewhl.core", "vibewhl.theory.meter"),
+        ("vibewhl.fx", "vibewhl.core.dsp"),
+    }
     for pkg_name, pkg in CANONICAL_SUBPACKAGES.items():
         prefix = f"{pkg_name}."
         for symbol, source_mod in pkg._LAZY_IMPORTS.items():
+            if (pkg_name, source_mod) in allowed_downward_reexports:
+                continue
             assert source_mod.startswith(prefix), (
                 f"Cross-layer re-export in {pkg_name}: {symbol!r} -> {source_mod!r}"
             )
@@ -109,13 +115,16 @@ def test_canonical_facades_cover_required_analysis_foley_and_genre_symbols() -> 
         "water_drop",
         "GENRE_PALETTES",
         "GenrePalette",
-        "configure_genre_console",
         "ensure_genre_banks",
         "get_genre_palette",
         "plan_genre_banks",
     ):
         assert sym in instruments_pkg.__all__
         assert hasattr(instruments_pkg, sym)
+
+    assert "configure_genre_console" not in instruments_pkg.__all__
+    assert "configure_genre_console" in instruments_pkg._DEPRECATED_ALIASES
+    assert hasattr(instruments_pkg, "configure_genre_console")
 
     # Every active root export (except __version__) must also be reachable from a canonical subpackage
     all_subpkg_symbols = (
@@ -431,3 +440,71 @@ def test_deprecated_core_shims_warn_without_caching_and_match_canonical(
     with pytest.warns(DeprecationWarning, match=r"v0\.4\.0"):
         val2 = getattr(core_mod, symbol)
     assert val2 is expected
+
+
+@pytest.mark.parametrize(
+    ("shim_module", "canonical_module"),
+    [
+        ("vibewhl.core.session", "vibewhl.assembly.session"),
+        ("vibewhl.core.dawproject", "vibewhl.assembly.dawproject"),
+    ],
+)
+def test_deprecated_core_assembly_shims_warn_and_preserve_identity(
+    shim_module: str,
+    canonical_module: str,
+) -> None:
+    code = (
+        "import importlib, warnings\n"
+        "with warnings.catch_warnings(record=True) as caught:\n"
+        "    warnings.simplefilter('always', DeprecationWarning)\n"
+        f"    shim = importlib.import_module({shim_module!r})\n"
+        f"    canonical = importlib.import_module({canonical_module!r})\n"
+        "    assert shim is canonical, 'shim must preserve exact module identity'\n"
+        "msgs = [str(w.message) for w in caught if issubclass(w.category, DeprecationWarning)]\n"
+        f"assert any({canonical_module!r} in m and 'v0.4.0' in m for m in msgs), (\n"
+        "    f'Expected DeprecationWarning naming canonical module and v0.4.0, got: {msgs}'\n"
+        ")\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"{shim_module} check failed:\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
+    )
+
+
+def test_deprecated_facade_aliases_hidden_from_all_and_catalog() -> None:
+    from vibewhl.assembly.catalog import subsystem_catalog
+
+    for sym in (
+        "humanize_notes",
+        "transcribe_drums",
+        "transcribe_harmony",
+        "transcribe_melody",
+    ):
+        assert sym not in core_pkg.__all__
+        assert sym not in core_pkg._LAZY_IMPORTS
+        assert sym in core_pkg._DEPRECATED_ALIASES
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", DeprecationWarning)
+            obj = getattr(core_pkg, sym)
+        assert callable(obj)
+        assert caught == []
+        assert sym not in vars(core_pkg)
+
+    assert "configure_genre_console" not in instruments_pkg.__all__
+    assert "configure_genre_console" not in instruments_pkg._LAZY_IMPORTS
+    assert "configure_genre_console" in instruments_pkg._DEPRECATED_ALIASES
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        fn = instruments_pkg.configure_genre_console
+    assert callable(fn)
+    assert caught == []
+    assert "configure_genre_console" not in vars(instruments_pkg)
+
+    transcription_refs = set(subsystem_catalog()["transcription"]["symbols"])
+    assert "vibewhl.core.musical_analysis.transcribe_melody" not in transcription_refs
+    assert "vibewhl.core.musical_analysis.transcribe_drums" not in transcription_refs

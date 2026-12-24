@@ -1447,7 +1447,7 @@ def main() -> None:
     saw_wob = future_bass_wobble(
         saw_swept, segments=wobble_segs, timeline=tl, q=1.0, hop=64
     )
-    saw_ott = lomm(saw_wob, depth=0.42, low_hz=230.0, high_hz=2400.0)
+    saw_ott = lomm(saw_wob, mix=0.42, low_hz=230.0, high_hz=2400.0)
     saw_eq = Pedalboard(
         [
             HighpassFilter(cutoff_frequency_hz=190.0),
@@ -1710,7 +1710,7 @@ def main() -> None:
         build_music_box_notes(), timeline=tl, duration_beats=TOTAL_BEATS
     )
     mbox_buf = shimmer_reverb(
-        mbox_raw, wet=0.18, dry=1.0, rt60_sec=2.8, hp_hz=450.0, lp_hz=12000.0
+        mbox_raw, mix=0.18 / 1.18, rt60_sec=2.8, hp_hz=450.0, lp_hz=12000.0
     )
     mbox_eq = Pedalboard(
         [

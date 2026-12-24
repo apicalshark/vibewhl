@@ -735,7 +735,7 @@ class TestSessionAndTrackTuning(unittest.TestCase):
     def test_session_tuning_renders_pitch_shifts_across_synth_sfz_wavetable(
         self,
     ) -> None:
-        from vibewhl.core.session import Session
+        from vibewhl.assembly.session import Session
         from vibewhl.instruments.faust_synths import Synth
         from vibewhl.instruments.wavetable import WavetableSynth
 
@@ -775,7 +775,7 @@ class TestSessionAndTrackTuning(unittest.TestCase):
                 self.assertAlmostEqual(f_mic, expected_24tet, delta=12.0, msg=name)
 
     def test_track_tuning_overrides_session_and_key_marker_tuning(self) -> None:
-        from vibewhl.core.session import Session
+        from vibewhl.assembly.session import Session
         from vibewhl.instruments.wavetable import WavetableSynth
 
         session_tuning = TuningSystem.preset("24-TET")
@@ -810,7 +810,7 @@ class TestSessionAndTrackTuning(unittest.TestCase):
             self.assertAlmostEqual(f_inh, marker_tuning.note_to_hz(66), delta=12.0)
 
     def test_mid_song_key_marker_tuning_splits_notes_by_span(self) -> None:
-        from vibewhl.core.session import Session
+        from vibewhl.assembly.session import Session
         from vibewhl.instruments.wavetable import WavetableSynth
 
         tuning_24tet = TuningSystem.preset("24-TET")
@@ -845,8 +845,8 @@ class TestSessionAndTrackTuning(unittest.TestCase):
     def test_session_inspect_and_inspect_text_report_session_and_track_tuning(
         self,
     ) -> None:
+        from vibewhl.assembly.session import Session
         from vibewhl.core.buffer import AudioBuffer
-        from vibewhl.core.session import Session
 
         tuning_24tet = TuningSystem.preset("24-TET", reference_hz=432.0)
 
@@ -882,8 +882,8 @@ class TestSessionAndTrackTuning(unittest.TestCase):
         )
 
     def test_tuning_validation_rejects_invalid_values(self) -> None:
+        from vibewhl.assembly.session import Session, Track
         from vibewhl.core.buffer import AudioBuffer
-        from vibewhl.core.session import Session, Track
 
         bad_sess = Session(tuning=12345)  # type: ignore[arg-type]
         report = bad_sess.validate()

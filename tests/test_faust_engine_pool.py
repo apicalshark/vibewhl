@@ -205,17 +205,17 @@ def test_consecutive_faust_reverb_hits_cache_matches_cold_and_zero_bleed(
     impulse_arr = np.zeros((2, SAMPLE_RATE // 2), dtype=np.float32)
     impulse_arr[:, :128] = 0.9
     impulse = AudioBuffer(impulse_arr)
-    _ = shimmer_reverb(impulse, preset=preset, wet=0.6, rt60_sec=5.0, feedback=0.7)
+    _ = shimmer_reverb(impulse, preset=preset, mix=0.6, rt60_sec=5.0, feedback=0.7)
     assert compile_calls == 1
 
     # Second render with different input & params must reuse compiled engine and have zero tail bleed.
     buf2 = _make_noise(7, SAMPLE_RATE // 4, amp=0.05)
-    warm = shimmer_reverb(buf2, preset=preset, wet=0.4, rt60_sec=3.0, feedback=0.45)
+    warm = shimmer_reverb(buf2, preset=preset, mix=0.4, rt60_sec=3.0, feedback=0.45)
     assert compile_calls == 1, f"Warm {preset}_reverb should reuse compiled engine"
     assert get_faust_engine_pool_stats()["hits"] == 1
 
     clear_faust_engine_pool()
-    cold = shimmer_reverb(buf2, preset=preset, wet=0.4, rt60_sec=3.0, feedback=0.45)
+    cold = shimmer_reverb(buf2, preset=preset, mix=0.4, rt60_sec=3.0, feedback=0.45)
     np.testing.assert_allclose(warm.data, cold.data, atol=1e-6)
 
 

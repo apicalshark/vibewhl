@@ -505,8 +505,7 @@ def main() -> None:
         "concert_hall",
         fx=FXChain().convolution_reverb(
             "concert_hall",
-            wet=1.0,
-            dry=0.0,
+            mix=1.0,
             pre_delay_ms=26.0,
             hp_hz=240.0,
             lp_hz=6800.0,

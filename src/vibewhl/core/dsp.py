@@ -66,6 +66,13 @@ _RUBBERBAND_WARP_PRESETS: dict[str, dict[str, Any]] = {
         "retain_phase_continuity": True,
         "preserve_formants": True,
     },
+    "complex_pro": {
+        "transient_mode": "mixed",
+        "transient_detector": "compound",
+        "use_long_fft_window": None,
+        "retain_phase_continuity": True,
+        "preserve_formants": True,
+    },
 }
 
 __all__ = [
@@ -90,6 +97,7 @@ __all__ = [
     "_timevarying_biquad_run",
     "_varispeed_stretch",
     "adsr_envelope",
+    "apply_pitch_bend_resample",
     "asymmetric_smooth_axis1",
     "flush_subnormals",
     "measure_true_peak_dbtp",
@@ -98,6 +106,7 @@ __all__ = [
     "oversampled_process",
     "prepare_loudness_frames",
     "rbj_section_coeffs",
+    "resample_grain_kaiser_sinc",
     "safe_lfilter",
     "safe_sosfilt",
     "safe_sosfiltfilt",
@@ -621,6 +630,331 @@ def _get_kaiser_sinc_lut() -> np.ndarray:
         lut[_SINC_LUT_MAX:] = 0.0
         _SINC_LUT = lut
     return _SINC_LUT
+
+
+def _kaiser_sinc_pitch_bend_kernel(
+    padded: np.ndarray,
+    pos: np.ndarray,
+    ratios: np.ndarray,
+    eff_half: int,
+    sinc_lut: np.ndarray,
+    fc_scale: float,
+    sinc_oversample: float,
+    sinc_lut_max: int,
+) -> np.ndarray:
+    """Scalar-accumulation 32-tap Kaiser-sinc pitch-bend kernel (lazily Numba-compiled)."""
+    n_valid = pos.shape[0]
+    out = np.empty((2, n_valid), dtype=np.float32)
+    t_start = -eff_half + 1
+    t_end = eff_half + 1
+    for i in range(n_valid):
+        p = pos[i]
+        r = ratios[i]
+        fc = fc_scale / r if r > 1.0 else 1.0
+        fc = min(fc, 1.0)
+        idx0 = math.floor(p)
+        acc_l = 0.0
+        acc_r = 0.0
+        w_sum = 0.0
+        for off in range(t_start, t_end):
+            dt = abs(p - (idx0 + off)) * fc
+            scaled = dt * sinc_oversample
+            if scaled < sinc_lut_max:
+                li = int(scaled)
+                lf = scaled - li
+                w = (sinc_lut[li] + lf * (sinc_lut[li + 1] - sinc_lut[li])) * fc
+                ti = idx0 + off + eff_half
+                acc_l += padded[0, ti] * w
+                acc_r += padded[1, ti] * w
+                w_sum += w
+        if abs(w_sum) > 1e-12:
+            inv_w = 1.0 / w_sum
+            out[0, i] = np.float32(acc_l * inv_w)
+            out[1, i] = np.float32(acc_r * inv_w)
+        else:
+            out[0, i] = np.float32(acc_l)
+            out[1, i] = np.float32(acc_r)
+    return out
+
+
+def _kaiser_sinc_pitch_bend_numpy(
+    padded: np.ndarray,
+    pos: np.ndarray,
+    ratios: np.ndarray,
+    eff_half: int,
+    sinc_lut: np.ndarray,
+    fc_scale: float,
+) -> np.ndarray:
+    """Vectorized pure-NumPy fallback for Kaiser-sinc pitch-bend resampling."""
+    n_valid = pos.shape[0]
+    offsets = np.arange(-eff_half + 1, eff_half + 1, dtype=np.int64)
+    out = np.zeros((2, n_valid), dtype=np.float32)
+    block = 2048
+    for start in range(0, n_valid, block):
+        end = min(n_valid, start + block)
+        p_blk = pos[start:end]
+        r_blk = ratios[start:end]
+        idx0 = np.floor(p_blk).astype(np.int64)
+        fc = np.minimum(1.0, fc_scale / np.maximum(1.0, r_blk))[:, np.newaxis]
+        tap_idx = idx0[:, np.newaxis] + offsets[np.newaxis, :] + eff_half
+        dt = (
+            np.abs(
+                p_blk[:, np.newaxis] - (idx0[:, np.newaxis] + offsets[np.newaxis, :])
+            )
+            * fc
+        )
+        scaled = dt * float(_SINC_OVERSAMPLE)
+        li = np.minimum(scaled.astype(np.int64), _SINC_LUT_MAX)
+        lf = scaled - li
+        in_range = scaled < _SINC_LUT_MAX
+        weights = (
+            np.where(
+                in_range, sinc_lut[li] + lf * (sinc_lut[li + 1] - sinc_lut[li]), 0.0
+            )
+            * fc
+        )
+        w_sum = np.sum(weights, axis=1, keepdims=True)
+        weights = np.where(np.abs(w_sum) > 1e-12, weights / w_sum, weights)
+        out[0, start:end] = np.sum(padded[0, tap_idx] * weights, axis=1).astype(
+            np.float32
+        )
+        out[1, start:end] = np.sum(padded[1, tap_idx] * weights, axis=1).astype(
+            np.float32
+        )
+    return out
+
+
+def apply_pitch_bend_resample(
+    stereo: np.ndarray,
+    pb_semitones: np.ndarray,
+    out_len: int,
+) -> np.ndarray:
+    """Resample ``stereo`` ``(2, M)`` with a time-varying pitch-bend curve in semitones.
+
+    Uses ``soxr`` VHQ for constant pitch bends and a lazily JIT-compiled scalar-accumulation
+    32-tap Kaiser-windowed sinc kernel (with pure-NumPy fallback) for time-varying curves.
+    """
+    in_len = stereo.shape[1]
+    if in_len < 2 or out_len <= 0:
+        return stereo[:, : max(0, min(in_len, out_len))].copy()
+
+    pb_raw = np.asarray(pb_semitones, dtype=np.float64).reshape(-1)
+    if pb_raw.size == 0:
+        return stereo[:, : min(in_len, out_len)].copy()
+    if pb_raw.size < out_len:
+        pb = np.pad(pb_raw, (0, out_len - pb_raw.size), mode="edge")
+    else:
+        pb = pb_raw[:out_len]
+
+    pb_min = float(np.min(pb))
+    pb_max = float(np.max(pb))
+
+    # Fast studio-grade path for constant pitch bend
+    if (pb_max - pb_min) < 1e-4 and in_len >= 16:
+        ratio = float(2.0 ** (pb_min / 12.0))
+        if abs(ratio - 1.0) < 1e-6:
+            return stereo[:, : min(in_len, out_len)].copy()
+        src_rate = max(1.0, float(SAMPLE_RATE) * ratio)
+        shifted = soxr.resample(
+            np.ascontiguousarray(stereo.T, dtype=np.float32),
+            src_rate,
+            float(SAMPLE_RATE),
+            quality="VHQ",
+        )
+        n_out = min(shifted.shape[0], out_len)
+        return np.ascontiguousarray(shifted[:n_out].T, dtype=np.float32)
+
+    ratios = np.power(2.0, pb / 12.0)
+    pos = np.cumsum(ratios) - ratios[0]
+    valid_mask = pos < (in_len - 1)
+    if not np.any(valid_mask):
+        return np.zeros((2, out_len), dtype=np.float32)
+    n_valid = int(np.argmax(~valid_mask)) if not np.all(valid_mask) else out_len
+
+    fc_scale = 0.90
+    max_ratio = float(np.max(ratios[:n_valid]))
+    min_fc = min(1.0, fc_scale / max(1.0, max_ratio))
+    eff_half = math.ceil(_SINC_HALF_WIDTH / max(min_fc, 0.25))
+
+    padded = np.ascontiguousarray(
+        np.pad(
+            stereo.astype(np.float64, copy=False),
+            ((0, 0), (eff_half, eff_half)),
+            mode="edge",
+        ),
+        dtype=np.float64,
+    )
+    sinc_lut = _get_kaiser_sinc_lut()
+    pos_v = np.ascontiguousarray(pos[:n_valid], dtype=np.float64)
+    ratios_v = np.ascontiguousarray(ratios[:n_valid], dtype=np.float64)
+
+    kernel = _get_jit_kernel(_kaiser_sinc_pitch_bend_kernel)
+    if kernel is _kaiser_sinc_pitch_bend_kernel:
+        return _kaiser_sinc_pitch_bend_numpy(
+            padded, pos_v, ratios_v, eff_half, sinc_lut, fc_scale
+        )
+    return np.asarray(
+        kernel(
+            padded,
+            pos_v,
+            ratios_v,
+            int(eff_half),
+            sinc_lut,
+            float(fc_scale),
+            float(_SINC_OVERSAMPLE),
+            int(_SINC_LUT_MAX),
+        ),
+        dtype=np.float32,
+    )
+
+
+def _kaiser_sinc_grain_kernel(
+    padded_cf: np.ndarray,
+    pad_len: int,
+    src_start: float,
+    eff_len: int,
+    pitch_ratio: float,
+    eff_half: int,
+    fc: float,
+    sinc_lut: np.ndarray,
+    sinc_oversample: float,
+    sinc_lut_max: int,
+) -> np.ndarray:
+    """32-tap Kaiser-windowed sinc LUT grain resampler (lazily Numba-compiled)."""
+    out = np.empty((2, eff_len), dtype=np.float32)
+    buf_len = padded_cf.shape[1]
+    t_start = -eff_half + 1
+    t_end = eff_half + 1
+    for i in range(eff_len):
+        p = src_start + i * pitch_ratio
+        idx0 = math.floor(p)
+        acc_l = 0.0
+        acc_r = 0.0
+        w_sum = 0.0
+        for off in range(t_start, t_end):
+            dt = abs(p - (idx0 + off)) * fc
+            scaled = dt * sinc_oversample
+            if scaled < sinc_lut_max:
+                li = int(scaled)
+                lf = scaled - li
+                w = (sinc_lut[li] + lf * (sinc_lut[li + 1] - sinc_lut[li])) * fc
+                ti = idx0 + off + pad_len
+                if ti < 0:
+                    ti = 0
+                elif ti >= buf_len:
+                    ti = buf_len - 1
+                acc_l += float(padded_cf[0, ti]) * w
+                acc_r += float(padded_cf[1, ti]) * w
+                w_sum += w
+        if abs(w_sum) > 1e-12:
+            inv_w = 1.0 / w_sum
+            out[0, i] = np.float32(acc_l * inv_w)
+            out[1, i] = np.float32(acc_r * inv_w)
+        else:
+            out[0, i] = np.float32(acc_l)
+            out[1, i] = np.float32(acc_r)
+    return out
+
+
+def _kaiser_sinc_grain_numpy(
+    padded_cf: np.ndarray,
+    pad_len: int,
+    src_start: float,
+    eff_len: int,
+    pitch_ratio: float,
+    eff_half: int,
+    fc: float,
+    sinc_lut: np.ndarray,
+) -> np.ndarray:
+    """Vectorized pure-NumPy fallback for 32-tap Kaiser-sinc grain resampling."""
+    buf_len = padded_cf.shape[1]
+    p = src_start + np.arange(eff_len, dtype=np.float64) * pitch_ratio
+    idx0 = np.floor(p).astype(np.int64)
+    offsets = np.arange(-eff_half + 1, eff_half + 1, dtype=np.int64)
+    tap_idx = np.clip(
+        idx0[:, np.newaxis] + offsets[np.newaxis, :] + pad_len, 0, buf_len - 1
+    )
+    dt = np.abs(p[:, np.newaxis] - (idx0[:, np.newaxis] + offsets[np.newaxis, :])) * fc
+    scaled = dt * float(_SINC_OVERSAMPLE)
+    li = np.minimum(scaled.astype(np.int64), _SINC_LUT_MAX)
+    lf = scaled - li
+    in_range = scaled < _SINC_LUT_MAX
+    weights = (
+        np.where(in_range, sinc_lut[li] + lf * (sinc_lut[li + 1] - sinc_lut[li]), 0.0)
+        * fc
+    )
+    w_sum = np.sum(weights, axis=1, keepdims=True)
+    weights = np.where(np.abs(w_sum) > 1e-12, weights / w_sum, weights)
+    out = np.empty((2, eff_len), dtype=np.float32)
+    out[0] = np.sum(padded_cf[0, tap_idx] * weights, axis=1).astype(np.float32)
+    out[1] = np.sum(padded_cf[1, tap_idx] * weights, axis=1).astype(np.float32)
+    return out
+
+
+def resample_grain_kaiser_sinc(
+    padded_cf: np.ndarray,
+    pad_len: int,
+    src_len: int,
+    src_start: float,
+    eff_len: int,
+    pitch_ratio: float,
+) -> np.ndarray:
+    """Resample a stereo grain from ``padded_cf`` ``(2, src_len + 2*pad_len)`` via 32-tap Kaiser-sinc LUT."""
+    if eff_len <= 0:
+        return np.zeros((2, 0), dtype=np.float32)
+
+    # Unity-pitch fast path (no anti-aliasing filter needed)
+    if abs(pitch_ratio - 1.0) < 1e-6:
+        i0 = math.floor(src_start)
+        frac = src_start - i0
+        s0 = max(0, min(padded_cf.shape[1] - 1, i0 + pad_len))
+        s1 = min(padded_cf.shape[1], s0 + eff_len)
+        take = s1 - s0
+        if abs(frac) < 1e-6 and take == eff_len:
+            return padded_cf[:, s0:s1].astype(np.float32, copy=True)
+        idx = np.clip(
+            np.arange(eff_len, dtype=np.int64) + i0 + pad_len,
+            0,
+            padded_cf.shape[1] - 2,
+        )
+        f32 = np.float32(frac)
+        return (
+            (np.float32(1.0) - f32) * padded_cf[:, idx] + f32 * padded_cf[:, idx + 1]
+        ).astype(np.float32, copy=False)
+
+    fc_scale = 0.84
+    fc = min(1.0, fc_scale / max(1.0, float(pitch_ratio)))
+    eff_half = math.ceil(_SINC_HALF_WIDTH / max(fc, 0.25))
+    sinc_lut = _get_kaiser_sinc_lut()
+    _ = src_len  # retained for signature clarity
+
+    kernel = _get_jit_kernel(_kaiser_sinc_grain_kernel)
+    if kernel is _kaiser_sinc_grain_kernel:
+        return _kaiser_sinc_grain_numpy(
+            padded_cf,
+            int(pad_len),
+            float(src_start),
+            int(eff_len),
+            float(pitch_ratio),
+            int(eff_half),
+            float(fc),
+            sinc_lut,
+        )
+    return np.asarray(
+        kernel(
+            padded_cf,
+            int(pad_len),
+            float(src_start),
+            int(eff_len),
+            float(pitch_ratio),
+            int(eff_half),
+            float(fc),
+            sinc_lut,
+            float(_SINC_OVERSAMPLE),
+            int(_SINC_LUT_MAX),
+        ),
+        dtype=np.float32,
+    )
 
 
 def _rbj_lowpass_sos(

@@ -32,7 +32,6 @@ from vibewhl.core.playlist import (
     render_instrument_notes,
 )
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
-from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
 from vibewhl.instruments._tuning import TuningProtocol
 
@@ -81,6 +80,7 @@ class _SessionTracksMixin(_SessionMixinHost):
         modulations: Sequence[ModulationRoute] | None = None,
         mute: bool = False,
         solo: bool = False,
+        solo_safe: bool = False,
         overlap_mode: OverlapMode = "crossfade",
         overwrite: bool = False,
         isolate: bool = True,
@@ -195,6 +195,7 @@ class _SessionTracksMixin(_SessionMixinHost):
             modulations=list(modulations or []),
             mute=mute,
             solo=solo,
+            solo_safe=solo_safe,
             instrument=instrument,
             clips=[],
             follow_chords=follow_chords,
@@ -621,68 +622,69 @@ class _SessionTracksMixin(_SessionMixinHost):
         tl: Timeline,
         *,
         total_beats: float | None = None,
+        clip_controllers: bool = False,
     ) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
         """Resolve post-MIDI-FX note, CC, and pitch-bend events for ``track``.
 
-        Caches results per ``(track.name, total_beats)`` when a render pass
-        initializes ``self._render_midi_cache`` so ``Track.midi_fx.process()``
-        runs strictly once per track per render pass.
+        Caches per ``(track.name, total_beats, clip_controllers)`` when
+        ``self._render_midi_cache`` is active.
         """
-        total_beats_eff = (
-            float(total_beats)
-            if total_beats is not None
-            else tl.bars_to_beats(self.bars)
+        limit = float(
+            total_beats if total_beats is not None else tl.bars_to_beats(self.bars)
         )
+        clip_ctrl = bool(clip_controllers)
         cache = getattr(self, "_render_midi_cache", None)
-        cache_key = (track.name, round(total_beats_eff, 9))
+        cache_key = (track.name, round(limit, 9), clip_ctrl)
         if cache is not None and cache_key in cache:
             return cache[cache_key]
 
         sections = self.playlist.sections
-        pattern_clips = [
-            c
-            for c in self._merged_clips(track)
-            if isinstance(c, PatternClip)
-            and not c.mute
-            and float(c.start_beat) < total_beats_eff
-            and sections.has_unmuted_overlap(
-                float(c.start_beat), min(float(c.end_beat), total_beats_eff)
-            )
-        ]
         notes: list[NoteEvent] = []
         cc_events: list[CCEvent] = []
         pitch_bends: list[PitchBendEvent] = []
-        for pc in pattern_clips:
+        for pc in self._merged_clips(track):
+            if (
+                not isinstance(pc, PatternClip)
+                or pc.mute
+                or float(pc.start_beat) >= limit
+                or not sections.has_unmuted_overlap(
+                    float(pc.start_beat), min(float(pc.end_beat), limit)
+                )
+            ):
+                continue
             follow = bool(pc.follow_chords or track.follow_chords)
-            fk = bool(pc.follow_key or track.follow_key)
-            km = pc.key_mode if pc.follow_key else track.key_mode
             n, cc, bends = expand_pattern_clip(
                 pc,
                 chord_lane=self.playlist.chord_lane if follow else None,
                 follow_chords=follow,
                 key_map=self.playlist.key_map,
-                follow_key=fk,
-                key_mode=km,
+                follow_key=bool(pc.follow_key or track.follow_key),
+                key_mode=pc.key_mode if pc.follow_key else track.key_mode,
                 track_name=track.name,
                 meter_map=tl.meter_map,
             )
             n, cc, bends = filter_events_for_muted_sections(n, cc, bends, sections)
-            notes.extend(e for e in n if float(e.start_beat) < total_beats_eff)
-            cc_events.extend(cc)
-            pitch_bends.extend(bends)
+            notes.extend(e for e in n if float(e.start_beat) < limit)
+            cc_events.extend(e for e in cc if not clip_ctrl or float(e.beat) < limit)
+            pitch_bends.extend(
+                e for e in bends if not clip_ctrl or float(e.beat) < limit
+            )
         if notes:
             notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
-            if track.midi_fx is not None:
-                notes, cc_events, pitch_bends = track.midi_fx.process(
-                    notes,
-                    cc_events,
-                    pitch_bends,
-                    key_resolver=self.playlist.key_map.key_at,
-                )
-                notes, cc_events, pitch_bends = filter_events_for_muted_sections(
-                    notes, cc_events, pitch_bends, sections
-                )
-                notes = [e for e in notes if float(e.start_beat) < total_beats_eff]
+        if track.midi_fx is not None:
+            notes, cc_events, pitch_bends = track.midi_fx.process(
+                notes,
+                cc_events,
+                pitch_bends,
+                key_resolver=self.playlist.key_map.key_at,
+            )
+            notes, cc_events, pitch_bends = filter_events_for_muted_sections(
+                notes, cc_events, pitch_bends, sections
+            )
+            notes = [e for e in notes if float(e.start_beat) < limit]
+            if clip_ctrl:
+                cc_events = [e for e in cc_events if float(e.beat) < limit]
+                pitch_bends = [e for e in pitch_bends if float(e.beat) < limit]
         result = (notes, cc_events, pitch_bends)
         if cache is not None:
             cache[cache_key] = result

@@ -507,7 +507,7 @@ def test_remove_and_rename_preserve_automation_clip_integrity() -> None:
 
 def test_remove_modulation_by_target_searches_track_and_bus_modulations() -> None:
     """Fix (c): Session.remove_modulation(str) removes matching routes on track and bus too."""
-    from vibewhl.core.session import ModulationRoute
+    from vibewhl.assembly.session import ModulationRoute
 
     s = Session(bpm=120.0, bars=1.0)
     lfo = LFO(rate_hz=2.0)

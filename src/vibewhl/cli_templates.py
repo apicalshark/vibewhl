@@ -87,7 +87,7 @@ def build_session() -> Session:
         "chords",
         pad_buf,
         fader_db=-8.0,
-        fx=FXChain().highpass(160.0).reverb(room_size=0.55, wet_level=0.22),
+        fx=FXChain().highpass(160.0).reverb(room_size=0.55, mix=0.22),
     )
     session.add_track("bass", bass_buf, fader_db=-6.0, fx=FXChain().lowpass(240.0))
     session.add_track("riser", riser_buf, fader_db=-11.0, offset_beats=12.0)
@@ -162,14 +162,14 @@ def build_session() -> Session:
         "pad",
         pad_buf,
         fader_db=-4.0,
-        fx=FXChain().highpass(90.0).reverb(room_size=0.82, wet_level=0.4),
+        fx=FXChain().highpass(90.0).reverb(room_size=0.82, mix=0.4),
     )
     session.add_track(
         "bells",
         bell_buf,
         fader_db=-9.0,
         pan=0.2,
-        fx=FXChain().delay(delay_seconds=0.38, feedback=0.35, mix=0.3).reverb(room_size=0.75, wet_level=0.35),
+        fx=FXChain().delay(delay_seconds=0.38, feedback=0.35, mix=0.3).reverb(room_size=0.75, mix=0.35),
     )
     session.add_track("shimmer", shimmer_buf, fader_db=-14.0)
     session.add_track("wind", wind_buf, fader_db=-18.0)
@@ -224,7 +224,7 @@ def build_session() -> Session:
         impact_buf,
         fader_db=-2.0,
         offset_beats=4.0,
-        fx=FXChain().reverb(room_size=0.7, wet_level=0.28),
+        fx=FXChain().reverb(room_size=0.7, mix=0.28),
     )
     session.add_track(
         "sub_drop",
@@ -326,7 +326,7 @@ def build_session():
         pad_buf,
         bus="keys",
         fader_db=-10.0,
-        fx=FXChain().highpass(120.0).reverb(room_size=0.5, wet_level=0.22),
+        fx=FXChain().highpass(120.0).reverb(room_size=0.5, mix=0.22),
     )
 
     bass_notes = [
@@ -615,9 +615,20 @@ if __name__ == "__main__":
         script_path.write_text(script_text, encoding="utf-8")
 
     elif src.suffix.lower() in (".mid", ".midi"):
+        from vibewhl.core.errors import CorruptAudioError
         from vibewhl.core.midi_io import import_midi
 
-        midi_data = import_midi(src)
+        try:
+            midi_data = import_midi(src)
+        except CorruptAudioError:
+            raise
+        except Exception as exc:
+            raise CorruptAudioError(
+                f"Unreadable or corrupt MIDI file '{src}': {exc}",
+                path=str(src),
+                location="scaffold_from_source",
+                hint="Provide a valid Standard MIDI File (.mid/.midi).",
+            ) from exc
         source_kind = "midi"
         target_dir.mkdir(parents=True, exist_ok=True)
         assets_dir.mkdir(parents=True, exist_ok=True)

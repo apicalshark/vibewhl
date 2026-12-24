@@ -2256,7 +2256,7 @@ def main() -> None:
     # Apply OTT upward compression (lomm) + 3kHz-8kHz presence boost on strict piano for rhythm-game virtuoso bite
     piano_strict_buf = (
         FXChain()
-        .lomm(depth=0.42, low_hz=220.0, high_hz=2800.0, up_ratio=3.5, down_ratio=3.0)
+        .lomm(mix=0.42, low_hz=220.0, high_hz=2800.0, up_ratio=3.5, down_ratio=3.0)
         .peak_eq(4200.0, gain_db=2.8, q=0.9)
         .high_shelf(7500.0, gain_db=1.8)
         .process(piano_strict_buf)
@@ -2508,14 +2508,14 @@ def main() -> None:
     session.add_aux(
         "plate",
         fx=FXChain().convolution_reverb(
-            "studio_plate", wet=1.0, dry=0.0, hp_hz=350.0, lp_hz=7200.0
+            "studio_plate", mix=1.0, hp_hz=350.0, lp_hz=7200.0
         ),
         fader_db=-1.0,
     )
     session.add_aux(
         "hall",
         fx=FXChain().convolution_reverb(
-            "concert_hall", wet=1.0, dry=0.0, hp_hz=260.0, lp_hz=5800.0
+            "concert_hall", mix=1.0, hp_hz=260.0, lp_hz=5800.0
         ),
         fader_db=-1.5,
     )

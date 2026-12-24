@@ -13,18 +13,18 @@ import pytest
 import soundfile as sf
 from typer.testing import CliRunner
 
+from vibewhl.assembly.session import Session
 from vibewhl.cli import app as cli_app
 from vibewhl.core.automation import AutomationLane, AutomationPoint
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.meter import MeterChange, MeterMap
 from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.modulation import EnvelopeFollower
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.playlist import PatternClip
-from vibewhl.core.session import Session
 from vibewhl.core.timeline import NoteEvent, Timeline
 from vibewhl.fx.chain import FXChain
 from vibewhl.instruments.faust_synths import Synth
+from vibewhl.theory.meter import MeterChange, MeterMap
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -84,9 +84,7 @@ def _make_two_track_session(
     session = Session(bpm=bpm, bars=bars, title="Freeze Test", cache_dir=cache_dir)
     lead_inst = CountingSineInstrument(gain=0.25)
     bass_inst = CountingSineInstrument(gain=0.30)
-    session.add_aux(
-        "verb", fx=FXChain().reverb(room_size=0.4, wet_level=0.3, dry_level=0.0)
-    )
+    session.add_aux("verb", fx=FXChain().reverb(room_size=0.4, mix=0.3))
     session.add_track(
         "lead",
         instrument=lead_inst,

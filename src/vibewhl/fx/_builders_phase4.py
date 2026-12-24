@@ -24,6 +24,9 @@ else:
     _FXChainMixinHost = object
 
 
+_DEFAULT_STEP_FILTER_STEPS = (0.25, 0.75, 0.4, 0.9, 0.3, 0.8, 0.5, 1.0)
+
+
 class _FXBuilders7Mixin(_FXChainMixinHost):
     """Mixin providing Phase 4 FXChain stage builders."""
 
@@ -61,6 +64,7 @@ class _FXBuilders7Mixin(_FXChainMixinHost):
         mid_side: bool = False,
         makeup_db: float = 0.0,
         mix: float = 1.0,
+        sidechain: AudioBuffer | None = None,
     ) -> FXChain:
         """Apply a stateful stereo-linked dynamic range compressor with optional character models."""
         threshold_db = validate_db(
@@ -99,8 +103,9 @@ class _FXBuilders7Mixin(_FXChainMixinHost):
                 mid_side=mid_side,
                 makeup_db=makeup_db,
                 mix=mix,
+                sidechain=sidechain,
             ),
-            stream_safe=True,
+            stream_safe=sidechain is None,
         )
 
     def noise_gate(
@@ -116,6 +121,7 @@ class _FXBuilders7Mixin(_FXChainMixinHost):
         hysteresis_db: float = 0.0,
         sc_hpf_hz: float = 0.0,
         sc_lpf_hz: float = 0.0,
+        sidechain: AudioBuffer | None = None,
     ) -> FXChain:
         """Stateful stereo-linked noise gate attenuating signal below ``threshold_db``."""
         threshold_db = validate_db(
@@ -153,8 +159,9 @@ class _FXBuilders7Mixin(_FXChainMixinHost):
                 hysteresis_db=hysteresis_db,
                 sc_hpf_hz=sc_hpf_hz,
                 sc_lpf_hz=sc_lpf_hz,
+                sidechain=sidechain,
             ),
-            stream_safe=True,
+            stream_safe=sidechain is None,
         )
 
     def upward_compressor(
@@ -699,16 +706,7 @@ class _FXBuilders7Mixin(_FXChainMixinHost):
         self,
         *,
         bpm: float = 120.0,
-        steps: tuple[float, ...] | list[float] = (
-            0.25,
-            0.75,
-            0.4,
-            0.9,
-            0.3,
-            0.8,
-            0.5,
-            1.0,
-        ),
+        steps: tuple[float, ...] | list[float] = _DEFAULT_STEP_FILTER_STEPS,
         rate: str = "16n",
         min_hz: float = 220.0,
         max_hz: float = 5500.0,

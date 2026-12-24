@@ -13,6 +13,11 @@ from typing import Any
 import numpy as np
 
 from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.errors import (
+    ParameterValidationError,
+    TypeValidationError,
+    validate_finite_float,
+)
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.stems import (
     DRUM_CLASS_MIDI_NOTES,
@@ -82,12 +87,52 @@ def _ensure_stereo_len(buf: AudioBuffer, n_samples: int, sr: int) -> np.ndarray:
     return out
 
 
+def _phase_align_hit(
+    dry_mono: np.ndarray,
+    hit_mono: np.ndarray,
+    center_idx: int,
+    max_shift: int = 64,
+) -> tuple[int, float]:
+    """Return ``(sample_shift, polarity)`` maximizing correlation between dry and replacement transient."""
+    n_dry = dry_mono.shape[0]
+    win = min(512, hit_mono.shape[0], n_dry - max(0, center_idx))
+    if win < 32:
+        return 0, 1.0
+    ref = dry_mono[max(0, center_idx) : max(0, center_idx) + win].astype(np.float64)
+    cand = hit_mono[:win].astype(np.float64)
+    ref_norm = float(np.linalg.norm(ref))
+    cand_norm = float(np.linalg.norm(cand))
+    if ref_norm < 1e-7 or cand_norm < 1e-7:
+        return 0, 1.0
+    best_shift = 0
+    best_corr = float(np.dot(ref, cand)) / (ref_norm * cand_norm)
+    best_pol = 1.0 if best_corr >= 0.0 else -1.0
+    best_abs = abs(best_corr)
+    step = max(1, max_shift // 16)
+    for shift in range(-max_shift, max_shift + 1, step):
+        s0 = center_idx + shift
+        if s0 < 0 or s0 + win > n_dry:
+            continue
+        seg = dry_mono[s0 : s0 + win].astype(np.float64)
+        denom = float(np.linalg.norm(seg)) * cand_norm
+        if denom < 1e-9:
+            continue
+        c = float(np.dot(seg, cand)) / denom
+        if abs(c) > best_abs:
+            best_abs = abs(c)
+            best_shift = shift
+            best_pol = 1.0 if c >= 0.0 else -1.0
+    return best_shift, best_pol
+
+
 def replace_drums(
     buf: AudioBuffer,
     replacement: Any,
     *,
     bpm: float = 120.0,
+    timeline: Timeline | None = None,
     dry_wet: float = 1.0,
+    phase_align: bool = False,
     classes: Sequence[DrumClass] | None = None,
     threshold_db: float = -28.0,
     min_gap_ms: float = 45.0,
@@ -97,24 +142,74 @@ def replace_drums(
 ) -> DrumReplaceResult:
     """Analyze drum transients in ``buf``, trigger ``replacement`` hits, and blend dry/wet.
 
-    ``replacement`` may be:
-    - Any instrument conforming to ``InstrumentProtocol`` (e.g. ``DrumKit``, ``DrumSynth``), or
-    - A mapping of ``DrumClass`` (``'kick'``, ``'snare'``, ``'hat'``, ``'perc'``) or MIDI note
-      int to an ``AudioBuffer`` one-shot sample.
+    When ``timeline`` is provided, transient timestamps are mapped onto the
+    variable tempo map via ``timeline.seconds_to_beats``. When ``phase_align=True``
+    (recommended when blending/doubling with ``0 < dry_wet < 1``), replacement
+    one-shots are micro-aligned in sample offset and polarity to avoid phase
+    cancellation against the dry drum hit.
     """
+    if not isinstance(buf, AudioBuffer):
+        raise TypeValidationError(
+            f"buf must be an AudioBuffer, got {type(buf).__name__}.",
+            parameter="buf",
+            expected_type="AudioBuffer",
+            hint="Pass an AudioBuffer instance to replace_drums().",
+        )
+    if not isinstance(replacement, Mapping) and not (
+        hasattr(replacement, "render")
+        and callable(getattr(replacement, "render", None))
+    ):
+        raise TypeValidationError(
+            "replacement must be an InstrumentProtocol (with .render) or a Mapping of drum samples.",
+            parameter="replacement",
+            expected_type="InstrumentProtocol | Mapping",
+            hint="Pass a DrumKit/DrumSynth/Instrument or a dict mapping drum classes/MIDI notes to AudioBuffers.",
+        )
+    if timeline is None:
+        validate_finite_float("bpm", bpm, strictly_positive=True)
+    dry_wet_val = validate_finite_float(
+        "dry_wet", dry_wet, min_value=0.0, max_value=1.0
+    )
+    validate_finite_float("threshold_db", threshold_db)
+    validate_finite_float("min_gap_ms", min_gap_ms, min_value=0.0)
+    validate_finite_float("sensitivity", sensitivity, min_value=0.0, max_value=1.0)
+    curve_val = validate_finite_float(
+        "velocity_curve", velocity_curve, strictly_positive=True
+    )
+    dur_beats_val = validate_finite_float(
+        "note_duration_beats", note_duration_beats, strictly_positive=True
+    )
+    if classes is not None:
+        if isinstance(classes, (str, bytes)):
+            raise TypeValidationError(
+                f"classes must be a sequence of drum class names, got {type(classes).__name__}.",
+                parameter="classes",
+                expected_type="Sequence[str]",
+                hint=f"Pass a list/tuple of drum classes from {sorted(DRUM_CLASS_MIDI_NOTES)}.",
+            )
+        unknown_classes = [c for c in classes if c not in DRUM_CLASS_MIDI_NOTES]
+        if unknown_classes:
+            raise ParameterValidationError(
+                f"Unknown drum class(es): {unknown_classes}. Allowed: {sorted(DRUM_CLASS_MIDI_NOTES)}.",
+                parameter="classes",
+                value=list(classes),
+                hint=f"Choose drum classes from {sorted(DRUM_CLASS_MIDI_NOTES)}.",
+            )
+
     sr = int(buf.sample_rate)
     n_samples = int(buf.num_samples)
     dry_arr = _ensure_stereo_len(buf, n_samples, sr)
+    eff_bpm = float(timeline.bpm) if timeline is not None else float(bpm)
     analysis = analyze_drum_transients(
         buf,
-        bpm=bpm,
+        bpm=eff_bpm,
         threshold_db=threshold_db,
         min_gap_ms=min_gap_ms,
         sensitivity=sensitivity,
     )
 
     allowed = set(classes) if classes is not None else None
-    curve = max(0.1, float(velocity_curve))
+    curve = max(0.1, curve_val)
     notes: list[NoteEvent] = []
     filtered_hits = []
     for hit in analysis.hits:
@@ -123,11 +218,16 @@ def replace_drums(
         scaled_vel = int(
             np.clip(round(127.0 * ((hit.velocity / 127.0) ** curve)), 1, 127)
         )
+        hit_beat = (
+            float(timeline.seconds_to_beats(hit.time_sec))
+            if timeline is not None
+            else hit.beat
+        )
         notes.append(
             NoteEvent(
                 pitch=hit.midi_note,
-                start_beat=hit.beat,
-                duration_beats=max(0.05, float(note_duration_beats)),
+                start_beat=round(hit_beat, 6),
+                duration_beats=max(0.05, dur_beats_val),
                 velocity=scaled_vel,
             )
         )
@@ -138,6 +238,7 @@ def replace_drums(
 
     if filtered_hits:
         if isinstance(replacement, Mapping):
+            dry_mono = 0.5 * (dry_arr[0] + dry_arr[1])
             for hit, vel in filtered_hits:
                 sample = replacement.get(hit.drum_class)
                 if sample is None:
@@ -147,13 +248,17 @@ def replace_drums(
                 if sample is None:
                     continue
                 s_data = _to_stereo_array(sample, sr)
-                s0 = hit.sample_index
+                shift, pol = (0, 1.0)
+                if phase_align:
+                    hit_mono = 0.5 * (s_data[0] + s_data[1])
+                    shift, pol = _phase_align_hit(dry_mono, hit_mono, hit.sample_index)
+                s0 = max(0, hit.sample_index + shift)
                 s1 = min(n_samples, s0 + s_data.shape[1])
                 ln = s1 - s0
                 if ln > 0:
-                    wet_arr[:, s0:s1] += s_data[:, :ln] * (vel / 127.0)
+                    wet_arr[:, s0:s1] += s_data[:, :ln] * (pol * vel / 127.0)
         elif hasattr(replacement, "render"):
-            tl = Timeline(bpm=analysis.bpm)
+            tl = timeline if timeline is not None else Timeline(bpm=analysis.bpm)
             dur_sec = max(
                 analysis.duration_sec, (n_samples / float(sr)) if sr > 0 else 0.1
             )
@@ -164,12 +269,17 @@ def replace_drums(
                 duration_beats=dur_beats,
             )
             wet_arr = _ensure_stereo_len(rendered, n_samples, sr)
+            if phase_align and n_samples > 64:
+                dry_mono = 0.5 * (dry_arr[0] + dry_arr[1])
+                wet_mono = 0.5 * (wet_arr[0] + wet_arr[1])
+                if float(np.dot(dry_mono, wet_mono)) < 0.0:
+                    wet_arr = -wet_arr
         else:
-            raise TypeError(
+            raise TypeValidationError(
                 "replacement must be an InstrumentProtocol (with .render) or a Mapping of drum samples."
             )
 
-    mix = float(np.clip(dry_wet, 0.0, 1.0))
+    mix = float(np.clip(dry_wet_val, 0.0, 1.0))
     blended = (1.0 - mix) * dry_arr + mix * wet_arr
     return DrumReplaceResult(
         audio=AudioBuffer(blended, sr),
@@ -205,11 +315,21 @@ def replace_session_drums(
     *,
     track_name: str = "drums_replaced",
     dry_wet: float = 1.0,
+    phase_align: bool = False,
     bus: str | None = None,
     **kwargs: Any,
 ) -> DrumReplaceResult:
-    """Run drum replacement on ``audio`` at ``session.bpm`` and add the result as a track."""
+    """Run drum replacement on ``audio`` aligned to ``session.timeline`` and add the result as a track."""
+    tl = getattr(session, "timeline", None)
     bpm = float(getattr(session, "bpm", 120.0))
-    res = replace_drums(audio, replacement, bpm=bpm, dry_wet=dry_wet, **kwargs)
+    res = replace_drums(
+        audio,
+        replacement,
+        bpm=bpm,
+        timeline=tl,
+        dry_wet=dry_wet,
+        phase_align=phase_align,
+        **kwargs,
+    )
     session.add_track(track_name, audio=res.audio, bus=bus or "master")
     return res

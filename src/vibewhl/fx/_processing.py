@@ -52,11 +52,17 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         stage: FXStage,
         current: AudioBuffer,
         *,
+        timeline: Timeline | None = None,
         sidechain_trigger: AudioBuffer | None = None,
         reset: bool = True,
     ) -> AudioBuffer:
         if not stage.enabled or stage.mix <= 0.0 or current.num_samples == 0:
             return current
+        if getattr(stage.processor, "_accepts_fx_context", False):
+            wet = stage.processor.process(
+                current, timeline=timeline, sidechain_trigger=sidechain_trigger
+            )
+            return self._apply_stage_mix(stage, current, wet)
         desc = FX_STAGE_REGISTRY.get(stage.method_name or stage.name)
         if (
             sidechain_trigger is not None
@@ -83,25 +89,9 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
 
     @staticmethod
     def _smooth_enabled_mask(on_mask: np.ndarray, ramp_samples: int = 32) -> np.ndarray:
-        """Convert a boolean enable curve into a click-free [0, 1] float32 blend mask."""
-        mask = on_mask.astype(np.float32)
-        n = mask.size
-        r = min(max(0, int(ramp_samples)), n // 2)
-        if r <= 1 or n < 4 or bool(np.all(on_mask)) or not bool(np.any(on_mask)):
-            return mask
-        transitions = np.flatnonzero(on_mask[1:] != on_mask[:-1]) + 1
-        out = mask.copy()
-        for t in transitions:
-            start = max(0, int(t) - r // 2)
-            end = min(n, start + r)
-            span = end - start
-            if span <= 1:
-                continue
-            if on_mask[t]:
-                out[start:end] = np.linspace(0.0, 1.0, span, dtype=np.float32)
-            else:
-                out[start:end] = np.linspace(1.0, 0.0, span, dtype=np.float32)
-        return out
+        from vibewhl.fx._mod_fastpath import _smooth_enabled_mask
+
+        return _smooth_enabled_mask(on_mask, ramp_samples=ramp_samples)
 
     @staticmethod
     def _apply_stage_mix_curve(
@@ -111,38 +101,25 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         *,
         stage: FXStage | None = None,
     ) -> AudioBuffer:
-        dry_src = (
-            stage.processor.align_dry(dry)
-            if stage is not None
-            and hasattr(stage.processor, "align_dry")
-            and callable(stage.processor.align_dry)
-            else dry
-        )
-        length = max(dry_src.num_samples, wet.num_samples)
-        dry_aligned = dry_src.pad_or_trim(length)
-        wet_aligned = wet.pad_or_trim(length)
-        m = np.asarray(mix_curve, dtype=np.float32).reshape(-1)
-        if m.size < length:
-            m = np.pad(m, (0, length - m.size), mode="edge")
-        else:
-            m = m[:length]
-        m = np.clip(m, 0.0, 1.0)[np.newaxis, :]
-        out = (
-            dry_aligned.data.astype(np.float32) * (1.0 - m)
-            + wet_aligned.data.astype(np.float32) * m
-        )
-        return AudioBuffer(out.astype(np.float32))
+        from vibewhl.fx._mod_fastpath import _apply_stage_mix_curve
+
+        return _apply_stage_mix_curve(dry, wet, mix_curve, stage=stage)
 
     def _process_stage_wet(
         self,
         stage: FXStage,
         current: AudioBuffer,
         *,
+        timeline: Timeline | None = None,
         sidechain_trigger: AudioBuffer | None = None,
         reset: bool = True,
     ) -> AudioBuffer:
         if current.num_samples == 0:
             return current
+        if getattr(stage.processor, "_accepts_fx_context", False):
+            return stage.processor.process(
+                current, timeline=timeline, sidechain_trigger=sidechain_trigger
+            )
         desc = FX_STAGE_REGISTRY.get(stage.method_name or stage.name)
         if (
             sidechain_trigger is not None
@@ -172,6 +149,7 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         current: AudioBuffer,
         curves: dict[str, np.ndarray],
         *,
+        timeline: Timeline | None = None,
         sidechain_trigger: AudioBuffer | None = None,
     ) -> AudioBuffer:
         n = current.num_samples
@@ -237,11 +215,15 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
             return self._apply_stage_mix(stage, current, wet_buf)
 
         if parallel_weight_curves and isinstance(stage.processor, ParallelFX):
-            wet = stage.processor.process(current, weight_curves=parallel_weight_curves)
+            wet = stage.processor.process(
+                current,
+                weight_curves=parallel_weight_curves,
+                timeline=timeline,
+                sidechain_trigger=sidechain_trigger,
+            )
             return _finalize(wet)
 
         if const_overrides and stage.params:
-            # If all modulation is constant, render exactly like a static stage.
             if all(
                 abs(const_overrides[p] - stage.get_param(p)) < 1e-7
                 for p in const_overrides
@@ -253,7 +235,10 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                     temp.enabled = True
                     temp.mix = 1.0
                     wet = self._process_stage_wet(
-                        temp, current, sidechain_trigger=sidechain_trigger
+                        temp,
+                        current,
+                        timeline=timeline,
+                        sidechain_trigger=sidechain_trigger,
                     )
                     return _finalize(wet)
                 except (KeyError, ValueError, TypeError, RuntimeError):
@@ -261,11 +246,14 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         if not varying:
             if eff_mix is not None:
                 wet = self._process_stage_wet(
-                    stage, current, sidechain_trigger=sidechain_trigger
+                    stage,
+                    current,
+                    timeline=timeline,
+                    sidechain_trigger=sidechain_trigger,
                 )
                 return _finalize(wet)
             return self._process_stage(
-                stage, current, sidechain_trigger=sidechain_trigger
+                stage, current, timeline=timeline, sidechain_trigger=sidechain_trigger
             )
 
         # Pedalboard Delay is stateful. Rebuilding a processor for overlapping
@@ -407,7 +395,13 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         from vibewhl.fx._mod_fastpath import try_modulate_stage_fastpath
 
         fast_wet = try_modulate_stage_fastpath(
-            stage, current, varying, const_overrides, n
+            stage,
+            current,
+            varying,
+            const_overrides,
+            n,
+            timeline=timeline,
+            sidechain_trigger=sidechain_trigger,
         )
         if fast_wet is not None:
             return _finalize(fast_wet)
@@ -421,12 +415,18 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                 temp.enabled = True
                 temp.mix = 1.0  # original stage mix is applied once by _finalize
                 wet = self._process_stage(
-                    temp, current, sidechain_trigger=sidechain_trigger
+                    temp,
+                    current,
+                    timeline=timeline,
+                    sidechain_trigger=sidechain_trigger,
                 )
                 return _finalize(wet)
             except (KeyError, ValueError, TypeError, RuntimeError):
                 return self._process_stage(
-                    stage, current, sidechain_trigger=sidechain_trigger
+                    stage,
+                    current,
+                    timeline=timeline,
+                    sidechain_trigger=sidechain_trigger,
                 )
 
         if stage.is_plugin:
@@ -493,6 +493,7 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                 n,
                 self._process_stage,
                 sidechain_trigger=sidechain_trigger,
+                timeline=timeline,
             )
         )
 
@@ -501,8 +502,11 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         param_curves: dict[Any, dict[str, Any]] | None,
         timeline: Timeline | None,
         num_samples: int | None = None,
+        *,
+        sample_offset: int = 0,
     ) -> dict[int, dict[str, np.ndarray | float]]:
         compiled: dict[int, dict[str, np.ndarray | float]] = {}
+        offset = max(0, int(sample_offset))
         if param_curves:
             for stage_key, pmap in param_curves.items():
                 if not pmap:
@@ -511,11 +515,17 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                 slot = compiled.setdefault(idx, {})
                 for key, val in pmap.items():
                     if isinstance(val, np.ndarray):
-                        slot[key] = val
+                        arr = val
                     elif isinstance(val, (int, float, np.floating)):
-                        slot[key] = np.full(1, float(val), dtype=np.float32)
+                        arr = np.full(1, float(val), dtype=np.float32)
                     else:
-                        slot[key] = np.asarray(val, dtype=np.float32).reshape(-1)
+                        arr = np.asarray(val, dtype=np.float32).reshape(-1)
+                    if offset > 0 and num_samples is not None and arr.size > 1:
+                        end = offset + int(num_samples)
+                        if arr.size < end:
+                            arr = np.pad(arr, (0, end - arr.size), mode="edge")
+                        arr = arr[offset:end]
+                    slot[key] = arr
         if self._param_modulations:
             from vibewhl.core.modulation import evaluate_modulator
             from vibewhl.core.timeline import Timeline as _TL
@@ -554,9 +564,12 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                         )
                     else:
                         n = max(1, int(tl.bars_to_samples(1.0)))
+                eval_n = offset + n
                 raw = evaluate_modulator(
-                    source, tl, n, trigger=trigger, target=entry["param"]
+                    source, tl, eval_n, trigger=trigger, target=entry["param"]
                 )
+                if offset > 0:
+                    raw = raw[offset : offset + n]
                 curve = raw.astype(np.float64)
                 mode = entry.get("mode", "add")
                 base = entry.get("base")
@@ -607,22 +620,11 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
 
     def validate_streaming(self, *, allow_stateful_callables: bool = False) -> None:
         """Raise ``NotImplementedError`` if any active stage is unsafe for chunked streaming."""
-        if allow_stateful_callables:
-            return
-        incompatible: list[str] = []
-        for stage in self._stages:
-            if not stage.enabled or stage.mix <= 0.0:
-                continue
-            ok, label = self._is_stage_stream_safe(stage)
-            if not ok:
-                incompatible.append(label)
-        if incompatible:
-            joined = ", ".join(incompatible)
-            raise NotImplementedError(
-                f"FXChain streaming mode (reset=False / process_file) does not support "
-                f"stateful non-Pedalboard stage(s): {joined}. Use Pedalboard plugin stages, "
-                f"certified memoryless stages, or pass allow_stateful_callables=True to opt out."
-            )
+        from vibewhl.fx._mod_fastpath import _validate_chain_streaming
+
+        _validate_chain_streaming(
+            self, allow_stateful_callables=allow_stateful_callables
+        )
 
     def process(
         self,
@@ -633,6 +635,7 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         sidechain_trigger: AudioBuffer | None = None,
         reset: bool = True,
         allow_stateful_callables: bool = False,
+        sample_offset: int = 0,
     ) -> AudioBuffer:
         """Process ``buf`` through all active stages in order.
 
@@ -648,7 +651,9 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         if not self._stages:
             return AudioBuffer(buf.data.copy())
 
-        compiled = self._compile_param_curves(param_curves, timeline, buf.num_samples)
+        compiled = self._compile_param_curves(
+            param_curves, timeline, buf.num_samples, sample_offset=sample_offset
+        )
         current = AudioBuffer(buf.data.copy())
         pb_batch: list[Any] = []
         pb_tail_samples = 0
@@ -702,6 +707,7 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                     stage,
                     current,
                     stage_curves,  # type: ignore[arg-type]
+                    timeline=timeline,
                     sidechain_trigger=sidechain_trigger,
                 )
                 continue
@@ -727,26 +733,24 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                     if stage.is_plugin
                     else (0, False)
                 )
-                if t_samps > 0:
+                stage_in = (
+                    current.pad_or_trim(current.num_samples + t_samps)
+                    if t_samps > 0
+                    else current
+                )
+                res = self._process_stage(
+                    stage,
+                    stage_in,
+                    timeline=timeline,
+                    sidechain_trigger=sidechain_trigger,
+                    reset=reset,
+                )
+                if t_samps > 0 and t_fade:
                     from vibewhl.fx.reverb import _apply_tail_fade_out
 
-                    padded_buf = current.pad_or_trim(current.num_samples + t_samps)
-                    res = self._process_stage(
-                        stage,
-                        padded_buf,
-                        sidechain_trigger=sidechain_trigger,
-                        reset=reset,
-                    )
-                    if t_fade:
-                        arr = _apply_tail_fade_out(
-                            res.data.astype(np.float64, copy=True)
-                        )
-                        res = AudioBuffer(arr.astype(np.float32))
-                    current = res
-                else:
-                    current = self._process_stage(
-                        stage, current, sidechain_trigger=sidechain_trigger, reset=reset
-                    )
+                    arr = _apply_tail_fade_out(res.data.astype(np.float64, copy=True))
+                    res = AudioBuffer(arr.astype(np.float32))
+                current = res
 
         _flush_pb()
         return current

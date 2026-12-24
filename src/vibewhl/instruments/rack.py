@@ -249,6 +249,8 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         self.chain_selector: float = 0.0
         self.set_chain_selector(float(chain_selector))
         self.macro_bindings: list[MacroBinding] = []
+        self.modulators: dict[str, Any] = {}
+        self.mod_routes: list[dict[str, Any]] = []
 
         if layers:
             for item in layers:
@@ -643,6 +645,44 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         )
         return self.add_macro_binding(binding)
 
+    def add_modulator(self, name: str, modulator: Any) -> InstrumentRack:
+        """Attach a device-scoped modulator slot to this InstrumentRack."""
+        key = str(name).strip()
+        if not key:
+            from vibewhl.core.errors import ParameterValidationError
+
+            raise ParameterValidationError("Modulator name must be non-empty")
+        self.modulators[key] = modulator
+        return self
+
+    def route_modulator(
+        self,
+        source: str,
+        target: str,
+        *,
+        amount: float = 1.0,
+        offset: float = 0.0,
+        enabled: bool = True,
+    ) -> InstrumentRack:
+        """Route a device-scoped modulator to a rack macro or chain_selector."""
+        src = str(source).strip()
+        if src not in self.modulators:
+            from vibewhl.core.errors import LookupValidationError
+
+            raise LookupValidationError(
+                f"Unknown rack modulator '{src}'. Call add_modulator() first."
+            )
+        self.mod_routes.append(
+            {
+                "source": src,
+                "target": str(target).strip(),
+                "amount": float(amount),
+                "offset": float(offset),
+                "enabled": bool(enabled),
+            }
+        )
+        return self
+
     # ------------------------------------------------------------------ InstrumentProtocol
 
     def parameter_specs(self) -> dict[str, ParameterSpec]:
@@ -690,10 +730,9 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         elif duration_beats is not None:
             total_sec = tl.beats_to_seconds(float(duration_beats)) + float(tail_seconds)
         elif note_list:
-            max_end_s = max(
-                tl.note_start_seconds(n) + tl.note_duration_seconds(n)
-                for n in note_list
-            )
+            from vibewhl.instruments.protocol import max_sustain_end_seconds
+
+            max_end_s = max_sustain_end_seconds(note_list, cc_events, tl)
             total_sec = max_end_s + max(0.5, float(tail_seconds))
         else:
             key = default_bus if collect_stems else "mix"
@@ -723,6 +762,35 @@ class InstrumentRack(ExpressiveInstrumentMixin):
             if direct_selector
             else np.full(total_samples, self.chain_selector, dtype=np.float32)
         )
+
+        # Evaluate device-scoped rack modulators targeting macros or chain_selector.
+        if self.modulators and self.mod_routes:
+            from vibewhl.core.modulation import evaluate_modulator
+
+            mod_cache: dict[str, np.ndarray] = {}
+            for route in self.mod_routes:
+                if not route.get("enabled", True):
+                    continue
+                src_name = str(route["source"])
+                if src_name not in self.modulators:
+                    continue
+                if src_name not in mod_cache:
+                    mod_cache[src_name] = evaluate_modulator(
+                        self.modulators[src_name], tl, total_samples, notes=note_list
+                    )
+                sig = mod_cache[src_name].astype(np.float64) * float(
+                    route.get("amount", 1.0)
+                ) + float(route.get("offset", 0.0))
+                tgt = str(route["target"])
+                if tgt in macro_curves:
+                    macro_curves[tgt] = np.clip(
+                        macro_curves[tgt].astype(np.float64) + sig, 0.0, 1.0
+                    ).astype(np.float32)
+                elif tgt == "chain_selector":
+                    selector_curve = np.clip(
+                        selector_curve.astype(np.float64) + sig, 0.0, 127.0
+                    ).astype(np.float32)
+                    direct_selector = True
 
         # Expand enabled MacroBindings into per-layer and rack-level control curves.
         layer_inst_auto: dict[int, dict[str, np.ndarray]] = {}
@@ -821,7 +889,10 @@ class InstrumentRack(ExpressiveInstrumentMixin):
                 grouped.setdefault(gain_key, []).append(note.model_copy(deep=True))
 
             if not grouped:
-                continue
+                if layer.midi_fx is not None:
+                    grouped[1.0] = []
+                else:
+                    continue
 
             layer_data = np.zeros((2, total_samples), dtype=np.float32)
             inst_auto = layer_inst_auto.get(idx)
@@ -1064,6 +1135,12 @@ class InstrumentRack(ExpressiveInstrumentMixin):
             for b in self.macro_bindings
         ]
 
+        from vibewhl.core.modulation import serialize_modulator
+
+        serialized_mods: dict[str, dict[str, Any]] = {}
+        for m_name, m_obj in self.modulators.items():
+            serialized_mods[m_name] = serialize_modulator(m_obj)
+
         return Preset(
             name=name or self.name,
             kind="instrument_rack",
@@ -1073,6 +1150,8 @@ class InstrumentRack(ExpressiveInstrumentMixin):
             macros=dict(self.macros),
             macro_bindings=binding_specs,
             chain_selector=self.chain_selector,
+            modulators=serialized_mods,
+            mod_routes=[dict(r) for r in self.mod_routes],
         )
 
     @classmethod
@@ -1161,7 +1240,7 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         macros_map: dict[str | int, float] | None = (
             {k: v for k, v in preset.macros.items()} if preset.macros else None
         )
-        return cls(
+        rack = cls(
             layers=layers,
             name=preset.name,
             fx=rack_fx,
@@ -1169,6 +1248,21 @@ class InstrumentRack(ExpressiveInstrumentMixin):
             macro_bindings=bindings,
             chain_selector=preset.chain_selector,
         )
+        if preset.modulators:
+            from vibewhl.core.modulation import deserialize_modulator
+
+            for m_name, m_data in preset.modulators.items():
+                rack.add_modulator(m_name, deserialize_modulator(m_data))
+        for r in preset.mod_routes:
+            if r.get("source") in rack.modulators:
+                rack.route_modulator(
+                    str(r["source"]),
+                    str(r["target"]),
+                    amount=float(r.get("amount", 1.0)),
+                    offset=float(r.get("offset", 0.0)),
+                    enabled=bool(r.get("enabled", True)),
+                )
+        return rack
 
     def iter_assets(self) -> Iterator[AssetReference]:
         """Yield external assets referenced by child layer instruments, layer FX, and rack FX."""

@@ -84,19 +84,21 @@ def iter_fx_assets(fx: Any, *, surface_prefix: str = "fx") -> Iterator[AssetRefe
     for stage in stages:
         method_name = getattr(stage, "method_name", None)
         params = getattr(stage, "params", None)
-        if method_name == "convolution_reverb" and isinstance(params, dict):
+        if method_name in ("convolution_reverb", "cabinet_ir") and isinstance(
+            params, dict
+        ):
             ir_path = params.get("ir_path")
             if ir_path is not None and isinstance(ir_path, (str, Path)):
                 resolved = resolve_asset_path(
                     ir_path,
                     asset_type="ir",
-                    source_surface=f"{surface_prefix}.convolution_reverb",
+                    source_surface=f"{surface_prefix}.{method_name}",
                     must_exist=False,
                 )
                 yield AssetReference(
                     original_path=str(ir_path),
                     asset_type="ir",
-                    source_surface="convolution_reverb",
+                    source_surface=method_name,
                     resolved_path=resolved,
                 )
         proc = getattr(stage, "processor", None)

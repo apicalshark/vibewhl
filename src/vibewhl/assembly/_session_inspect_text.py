@@ -1,0 +1,185 @@
+"""Human-readable text formatter for ``Session.inspect_text()``."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+
+def format_session_inspect_text(
+    info: dict[str, Any],
+    *,
+    format_fx_stages: Callable[[list[str], list[dict[str, Any]]], list[str]],
+    format_track_line: Callable[
+        [str, dict[str, Any], Callable[[list[str], list[dict[str, Any]]], list[str]]],
+        str,
+    ],
+    format_bus_line: Callable[
+        [str, dict[str, Any], Callable[[list[str], list[dict[str, Any]]], list[str]]],
+        str,
+    ],
+) -> str:
+    """Format a ``Session.inspect()`` dictionary into a concise multi-line text summary."""
+    meter_changes = info["meter_map"]["changes"]
+    if not meter_changes:
+        meter_s = f"{info['beats_per_bar']}/4"
+    elif len(meter_changes) == 1 and meter_changes[0]["bar"] == 0:
+        mc = meter_changes[0]
+        meter_s = f"{mc['numerator']}/{mc['denominator']}"
+    else:
+        meter_s = ", ".join(
+            f"{mc['numerator']}/{mc['denominator']}@bar{mc['bar']}"
+            for mc in meter_changes
+        )
+    pan_law_s = (
+        f" | pan_law={info['pan_law']}"
+        if info.get("pan_law") and info["pan_law"] != "-3db_compensated"
+        else ""
+    )
+    lines = [
+        (
+            f"Session '{info['title']}' | {info['bpm']:.1f} BPM | {info['bars']} bars "
+            f"({meter_s}, {info['duration_seconds']:.2f}s){pan_law_s}"
+        )
+    ]
+    tuning_info = info["tuning_system"]
+    if tuning_info.get("status") != "default":
+        details = []
+        if "scale_size" in tuning_info:
+            details.append(f"{tuning_info['scale_size']}-note")
+        if "reference_hz" in tuning_info:
+            details.append(f"ref={tuning_info['reference_hz']:.1f}Hz")
+        detail_s = f" ({', '.join(details)})" if details else ""
+        lines.append(f"Tuning: {tuning_info['name']}{detail_s}")
+    tempo_pts = info.get("tempo_points") or []
+    if len(tempo_pts) > 1 or (
+        len(tempo_pts) == 1 and abs(float(tempo_pts[0][1]) - float(info["bpm"])) > 1e-6
+    ):
+        tempo_s = ", ".join(
+            f"{float(b):.1f}->{float(bpm_v):.1f}" for b, bpm_v in tempo_pts
+        )
+        lines.append(f"Tempo changes: {tempo_s}")
+    if info["tracks"]:
+        lines.append(f"Tracks ({len(info['tracks'])}):")
+        for name, t in info["tracks"].items():
+            lines.append(format_track_line(name, t, format_fx_stages))
+    if info["buses"]:
+        lines.append(f"Buses ({len(info['buses'])}):")
+        for name, b in info["buses"].items():
+            lines.append(format_bus_line(name, b, format_fx_stages))
+    if info.get("vca_groups"):
+        lines.append(f"VCA Groups ({len(info['vca_groups'])}):")
+        for vname, v in info["vca_groups"].items():
+            vflags = []
+            if v["mute"]:
+                vflags.append("M")
+            if v["solo"]:
+                vflags.append("S")
+            vflag_s = f" [{','.join(vflags)}]" if vflags else ""
+            lines.append(
+                f"  - {vname}: fader={v['fader_db']:+.1f}dB "
+                f"members={v['members']}{vflag_s}"
+            )
+    if info["sidechains"]:
+        lines.append(
+            "Sidechains: "
+            + ", ".join(
+                f"{s['trigger']}->{s['target']} ({s['ratio']}:1)"
+                for s in info["sidechains"]
+            )
+        )
+    if info.get("modulators"):
+        lines.append(
+            "Modulators: "
+            + ", ".join(
+                f"{mname}({mdata['class']})"
+                for mname, mdata in info["modulators"].items()
+            )
+        )
+    if info["modulations"]:
+        lines.append(f"Modulations ({len(info['modulations'])}):")
+        for m in info["modulations"]:
+            src_lbl = (
+                f"{m['source_name']}:{m['source']}"
+                if m.get("source_name")
+                else str(m["source"])
+            )
+            dis_s = " [disabled]" if not m.get("enabled", True) else ""
+            lines.append(
+                f"  - [{m['owner']}] {src_lbl} -> {m['target']} "
+                f"(depth={m['depth']}, mode={m['mode']}){dis_s}"
+            )
+    if info["playlist"]["sections"]:
+        lines.append(
+            "Sections: "
+            + ", ".join(
+                f"{s['name']}@{s['start_beat']:.1f}..{s['end_beat']:.1f}"
+                + (" [M]" if s.get("mute") else "")
+                for s in info["playlist"]["sections"]
+            )
+        )
+    if info["playlist"].get("take_lanes"):
+        lines.append(
+            "Take Lanes: "
+            + ", ".join(
+                f"{tname}({ln['takes']} takes, {ln['comp_regions']} regions"
+                + (", M" if ln.get("mute") else "")
+                + ")"
+                for tname, ln in info["playlist"]["take_lanes"].items()
+            )
+        )
+    if info["playlist"].get("key_map"):
+        lines.append(
+            "Key Map: "
+            + ", ".join(
+                f"{km['tonic']} {km['mode']}@{km['start_beat']:.1f}"
+                + (f" ({km['label']})" if km.get("label") else "")
+                for km in info["playlist"]["key_map"]
+            )
+        )
+    if info["playlist"]["chord_lane"]:
+        lines.append(
+            "Chords: "
+            + ", ".join(
+                f"{c['chord']}@{c['start_beat']:.1f}..{c['end_beat']:.1f}"
+                for c in info["playlist"]["chord_lane"]
+            )
+        )
+    lines.append(
+        f"Master: gain={info['master_gain_db']:+.1f} dB, width={info['master_width']:.2f}"
+    )
+    if info["master_fx_stages"]:
+        master_labels = format_fx_stages(
+            info["master_fx_stages"], info.get("master_fx_stage_details", [])
+        )
+        lines.append(f"Master FX: {master_labels}")
+    if info["post_master_fx_stages"]:
+        post_labels = format_fx_stages(
+            info["post_master_fx_stages"],
+            info.get("post_master_fx_stage_details", []),
+        )
+        lines.append(f"Post-Master FX: {post_labels}")
+    cr = info.get("control_room", {})
+    if (
+        not cr.get("enabled", True)
+        or abs(float(cr.get("dim_db") or 0.0)) > 1e-9
+        or cr.get("mono")
+        or cr.get("fx_stages")
+    ):
+        cr_parts = [
+            f"enabled={cr.get('enabled', True)}",
+            f"dim={float(cr.get('dim_db') or 0.0):+.1f}dB",
+        ]
+        if cr.get("mono"):
+            cr_parts.append("mono")
+        if cr.get("fx_stages"):
+            cr_labels = format_fx_stages(
+                cr["fx_stages"], cr.get("fx_stage_details", [])
+            )
+            cr_parts.append(f"fx={cr_labels}")
+        lines.append("Control Room: " + ", ".join(cr_parts))
+    ref = info.get("reference", {})
+    if ref.get("loaded"):
+        ref_name = ref.get("name") or "reference"
+        lines.append(f"Reference: loaded ({ref_name})")
+    return "\n".join(lines)

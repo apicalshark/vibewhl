@@ -226,6 +226,53 @@ def _eval_curve_response(
     return np.power(10.0, interp_db / 20.0)
 
 
+def _adaptive_taps_for_bands(
+    base_taps: int,
+    bands: Sequence[dict[str, Any]] | None,
+    transition_oct: float | None,
+) -> int:
+    """Increase odd FIR tap count when narrow low-end bands require finer resolution."""
+    needed = int(base_taps)
+    if not bands:
+        return needed
+    fs = float(SAMPLE_RATE)
+    for spec in bands:
+        if not isinstance(spec, dict):
+            continue
+        raw_freq = spec.get("freq_hz", spec.get("cutoff_hz"))
+        if raw_freq is None:
+            continue
+        try:
+            freq_hz = float(raw_freq)
+        except (TypeError, ValueError):
+            continue
+        if freq_hz <= 0.0:
+            continue
+        btype = spec.get("type", spec.get("kind"))
+        if btype == "peak":
+            q = max(0.05, float(spec.get("q", 1.0)))
+            bw_hz = freq_hz / q
+            est = int(np.ceil(4.0 * fs / max(bw_hz, 4.0)))
+            needed = max(needed, est)
+        elif btype in ("highpass", "lowpass"):
+            if transition_oct is not None:
+                bw_hz = freq_hz * max(0.05, (2.0 ** float(transition_oct)) - 1.0)
+            else:
+                order = max(1.0, float(spec.get("order", 2)))
+                bw_hz = freq_hz / (0.5 * order)
+            est = int(np.ceil(3.0 * fs / max(bw_hz, 4.0)))
+            needed = max(needed, est)
+        elif btype == "low_shelf":
+            q = max(0.05, float(spec.get("q", 0.707)))
+            bw_hz = freq_hz / q
+            est = int(np.ceil(3.0 * fs / max(bw_hz, 4.0)))
+            needed = max(needed, est)
+    needed = min(32769, max(33, needed))
+    if needed % 2 == 0:
+        needed += 1
+    return needed
+
+
 def _design_linear_phase_fir(mag_response: np.ndarray, taps: int) -> np.ndarray:
     """Build a symmetric zero-phase FIR kernel of odd length ``taps`` from ``mag_response``."""
     nfft = (mag_response.size - 1) * 2
@@ -233,7 +280,7 @@ def _design_linear_phase_fir(mag_response: np.ndarray, taps: int) -> np.ndarray:
     half = taps // 2
     # Circularly shift so sample 0 is at the center of the symmetric kernel
     ir_centered = np.concatenate([ir_full[-half:], ir_full[: half + 1]])
-    window = np.hanning(taps)
+    window = np.kaiser(taps, beta=8.6)
     return (ir_centered * window).astype(np.float64)
 
 
@@ -249,10 +296,10 @@ def _design_minimum_phase_fir(mag_response: np.ndarray, taps: int) -> np.ndarray
     win[nfft // 2] = 1.0
     min_phase_spec = np.exp(rfft(cepstrum * win, n=nfft))
     ir_full = irfft(min_phase_spec, n=nfft)
-    # Taper tail smoothly with half-Hann window so truncation causes no spectral ripple
+    # Taper tail smoothly with half-Kaiser window so truncation causes minimal spectral ripple
     kernel = ir_full[:taps].copy()
     taper_len = max(16, taps // 8)
-    taper = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, taper_len)))
+    taper = np.kaiser(2 * taper_len, beta=8.6)[taper_len:]
     kernel[-taper_len:] *= taper
     return kernel.astype(np.float64)
 
@@ -348,6 +395,8 @@ def linear_phase_eq(
     """
     mode_val = _validate_choice("mode", mode, _VALID_MODES)
     eff_taps = _normalize_taps(taps, transition_oct)
+    if bands:
+        eff_taps = _adaptive_taps_for_bands(eff_taps, bands, transition_oct)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
 
@@ -465,6 +514,14 @@ def match_eq(
     hi = validate_range("high_hz", high_hz, min_value=lo + 1.0, max_value=23999.0)
     p_mode = _validate_choice("phase_mode", phase_mode, _VALID_PHASE_MODES)
     eff_taps = _normalize_taps(taps, None)
+    # Adaptive low-end tap scaling: resolve 1/3-octave (or smoothing_oct) bands down to low_hz
+    eff_bw_oct = max(1.0 / 3.0, smooth)
+    low_bw_hz = lo * (2.0 ** (0.5 * eff_bw_oct) - 2.0 ** (-0.5 * eff_bw_oct))
+    adaptive_match_taps = int(np.ceil(2.5 * float(SAMPLE_RATE) / max(low_bw_hz, 5.0)))
+    adaptive_match_taps = min(16385, max(eff_taps, adaptive_match_taps))
+    if adaptive_match_taps % 2 == 0:
+        adaptive_match_taps += 1
+    eff_taps = adaptive_match_taps
 
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)

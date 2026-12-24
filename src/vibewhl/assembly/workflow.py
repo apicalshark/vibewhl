@@ -13,7 +13,6 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from vibewhl.assembly.session import Session
-from vibewhl.core.meter import MeterMap
 from vibewhl.core.midi_fx import chop_notes, flam_notes
 from vibewhl.core.workflow import (
     _ROLE_MAP,  # noqa: F401
@@ -23,6 +22,7 @@ from vibewhl.core.workflow import (
 )
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.studio_chains import ducked_dark_echo, get_track_chain
+from vibewhl.theory.meter import MeterMap
 
 if TYPE_CHECKING:
     from vibewhl.instruments._tuning import TuningProtocol
@@ -87,8 +87,7 @@ def create_studio_session(
             preset=reverb_preset,
             rt60_sec=1.3,
             pre_delay_ms=18.0,
-            wet=1.0,
-            dry=0.0,
+            mix=1.0,
             hp_hz=200.0,
             lp_hz=5000.0,
         ),

@@ -79,6 +79,32 @@ def validate_pan_law(pan_law: str) -> PanLaw:
     return norm  # type: ignore[return-value]
 
 
+def _pan_law_gains_scalar(
+    pan: float,
+    pan_law: PanLaw,
+    *,
+    edge_unity: bool = False,
+) -> tuple[float, float]:
+    """Compute scalar ``(gain_l, gain_r)`` for ``pan`` in ``[-1, 1]``."""
+    p = min(1.0, max(-1.0, float(pan)))
+    angle = (p + 1.0) * (math.pi / 4.0)
+    if pan_law == "-3db_compensated":
+        if edge_unity:
+            return math.cos(angle), math.sin(angle)
+        s2 = math.sqrt(2.0)
+        return math.cos(angle) * s2, math.sin(angle) * s2
+    if pan_law == "-3db":
+        return math.cos(angle), math.sin(angle)
+    if pan_law == "0db":
+        return min(1.0, 1.0 - p), min(1.0, 1.0 + p)
+    u = 0.5 * (p + 1.0)
+    if pan_law == "-6db":
+        return 1.0 - u, u
+    return math.sqrt(max(0.0, math.cos(angle) * (1.0 - u))), math.sqrt(
+        max(0.0, math.sin(angle) * u)
+    )
+
+
 def _pan_law_gains(
     pan: np.ndarray,
     pan_law: PanLaw,
@@ -121,11 +147,52 @@ def apply_stereo_pan_array(
     if n == 0:
         return np.ascontiguousarray(data.copy(), dtype=np.float32)
 
-    if np.ndim(pan) == 0:
+    pan_is_scalar = np.ndim(pan) == 0
+    if pan_is_scalar:
         p_scalar = float(pan)
         if not math.isfinite(p_scalar):
             raise ParameterValidationError(f"pan must be finite, got {pan!r}")
-        p_arr = np.full(n, float(np.clip(p_scalar, -1.0, 1.0)), dtype=np.float64)
+        p_scalar = min(1.0, max(-1.0, p_scalar))
+
+        if v_mode == "balance":
+            gl_s, gr_s = _pan_law_gains_scalar(p_scalar, v_law, edge_unity=False)
+            src_f32 = data.astype(np.float32, copy=False)
+            out = np.empty((2, n), dtype=np.float32)
+            np.multiply(src_f32[0], np.float32(gl_s), out=out[0])
+            np.multiply(src_f32[1], np.float32(gr_s), out=out[1])
+            return out
+
+        if v_mode == "stereo":
+            pl_s = 2.0 * p_scalar - 1.0 if p_scalar >= 0.0 else -1.0
+            pr_s = 2.0 * p_scalar + 1.0 if p_scalar <= 0.0 else 1.0
+            gll_s, glr_s = _pan_law_gains_scalar(pl_s, v_law, edge_unity=True)
+            grl_s, grr_s = _pan_law_gains_scalar(pr_s, v_law, edge_unity=True)
+            src_f32 = data.astype(np.float32, copy=False)
+            out = np.empty((2, n), dtype=np.float32)
+            out[0] = src_f32[0] * np.float32(gll_s) + src_f32[1] * np.float32(grl_s)
+            out[1] = src_f32[0] * np.float32(glr_s) + src_f32[1] * np.float32(grr_s)
+            return out
+
+    if v_mode == "dual":
+        pl_scalar_ok = pan_l is None or np.ndim(pan_l) == 0
+        pr_scalar_ok = pan_r is None or np.ndim(pan_r) == 0
+        if pl_scalar_ok and pr_scalar_ok:
+            pl_val = -1.0 if pan_l is None else float(pan_l)
+            pr_val = 1.0 if pan_r is None else float(pan_r)
+            if not math.isfinite(pl_val) or not math.isfinite(pr_val):
+                raise ParameterValidationError(
+                    f"pan_l/pan_r must be finite, got ({pan_l!r}, {pan_r!r})"
+                )
+            gll_s, glr_s = _pan_law_gains_scalar(pl_val, v_law, edge_unity=True)
+            grl_s, grr_s = _pan_law_gains_scalar(pr_val, v_law, edge_unity=True)
+            src_f32 = data.astype(np.float32, copy=False)
+            out = np.empty((2, n), dtype=np.float32)
+            out[0] = src_f32[0] * np.float32(gll_s) + src_f32[1] * np.float32(grl_s)
+            out[1] = src_f32[0] * np.float32(glr_s) + src_f32[1] * np.float32(grr_s)
+            return out
+
+    if pan_is_scalar:
+        p_arr = np.full(n, p_scalar, dtype=np.float64)
     else:
         p_raw = np.asarray(pan, dtype=np.float64).reshape(-1)
         if p_raw.size == 0:
@@ -307,10 +374,21 @@ def _resample_frames_reflect(
     return np.ascontiguousarray(resampled[out_pad:end], dtype=np.float32)
 
 
-def prepare_export_frames(
+def prepare_resampled_frames(
     buffer: AudioBuffer,
     *,
     sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Return ``(N, 2)`` ``float32`` frames resampled to ``sample_rate`` via reflection padding."""
+    frames = buffer.to_frames_channels()
+    if sample_rate != buffer.sample_rate and frames.shape[0] > 0:
+        frames = _resample_frames_reflect(frames, buffer.sample_rate, sample_rate)
+    return frames
+
+
+def quantize_export_frames(
+    frames: np.ndarray,
+    *,
     subtype: str | None = None,
     clip_guard: ClipGuard = "warn",
     dither: DitherMode | bool = "auto",
@@ -318,7 +396,7 @@ def prepare_export_frames(
     context: str = "AudioBuffer.export",
     warn_stacklevel: int = 3,
 ) -> np.ndarray:
-    """Shared fidelity pipeline: reflection-padded resample -> clip guard -> dither.
+    """Apply clip guard and optional dithering to already-resampled ``(N, 2)`` frames.
 
     Preserves ``float64`` dithered frames for integer PCM ``soundfile`` writes.
     Skips ``clip_guard`` and dithering for floating-point lossless subtypes
@@ -329,15 +407,12 @@ def prepare_export_frames(
     subtype_upper = subtype.upper() if subtype is not None else None
     is_float_subtype = subtype_upper in _FLOAT_WAV_SUBTYPES
 
-    frames = buffer.to_frames_channels()
-    if sample_rate != buffer.sample_rate and frames.shape[0] > 0:
-        frames = _resample_frames_reflect(frames, buffer.sample_rate, sample_rate)
-
-    if not is_float_subtype and frames.size > 0:
+    out_frames = frames
+    if not is_float_subtype and out_frames.size > 0:
         bits = subtype_bit_depth(subtype_upper) if subtype_upper is not None else None
         lsb = (1.0 / float(1 << (bits - 1))) if bits is not None else 0.0
 
-        abs_frames = np.abs(frames)
+        abs_frames = np.abs(out_frames)
         clipped_count = int(np.count_nonzero(abs_frames > 1.0))
         if clipped_count > 0:
             peak = float(np.max(abs_frames))
@@ -359,17 +434,49 @@ def prepare_export_frames(
                     ceil = float(10.0 ** (-0.5 / 20.0))
                 else:
                     ceil = 1.0 - 1e-5
-                frames = (frames.astype(np.float64) * (ceil / peak)).astype(np.float32)
+                out_frames = (out_frames.astype(np.float64) * (ceil / peak)).astype(
+                    np.float32
+                )
 
         if subtype_upper is not None:
-            frames = dither_for_subtype(
-                frames,
+            out_frames = dither_for_subtype(
+                out_frames,
                 subtype=subtype_upper,
                 mode=norm_dither,
                 seed=dither_seed,
             )
 
-    return frames
+    return out_frames
+
+
+def prepare_export_frames(
+    buffer: AudioBuffer,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+    subtype: str | None = None,
+    clip_guard: ClipGuard = "warn",
+    dither: DitherMode | bool = "auto",
+    dither_seed: int | None = 0,
+    context: str = "AudioBuffer.export",
+    warn_stacklevel: int = 3,
+) -> np.ndarray:
+    """Shared fidelity pipeline: reflection-padded resample -> clip guard -> dither.
+
+    Preserves ``float64`` dithered frames for integer PCM ``soundfile`` writes.
+    Skips ``clip_guard`` and dithering for floating-point lossless subtypes
+    (``FLOAT``, ``DOUBLE``).
+    """
+    _validate_wav_export_options(clip_guard, dither)
+    resampled = prepare_resampled_frames(buffer, sample_rate=sample_rate)
+    return quantize_export_frames(
+        resampled,
+        subtype=subtype,
+        clip_guard=clip_guard,
+        dither=dither,
+        dither_seed=dither_seed,
+        context=context,
+        warn_stacklevel=warn_stacklevel + 1,
+    )
 
 
 class AudioBuffer:

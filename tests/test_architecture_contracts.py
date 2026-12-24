@@ -58,13 +58,6 @@ _EXCLUDED_WALK_DIRS = frozenset(
 )
 
 
-def _pkg_name(spec: str) -> str:
-    """Normalize a PEP 508 requirement string to its lowercase distribution name."""
-    match = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)", spec)
-    assert match is not None, f"Could not parse package name from {spec!r}"
-    return match.group(1).lower().replace("_", "-")
-
-
 def _normalize_pep508_spec(spec: str) -> tuple[str, str]:
     """Return ``(normalized_name, normalized_version_specifier)`` from a PEP 508 string."""
     match = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(.*)$", spec.strip())
@@ -742,7 +735,6 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/assembly/_session_mod_routes.py": 34,
     "vibewhl/assembly/_session_models.py": 5,
     "vibewhl/assembly/_session_modulation.py": 2,
-    "vibewhl/assembly/_session_monitor.py": 1,
     "vibewhl/assembly/_session_preview.py": 3,
     "vibewhl/assembly/_session_preview_window.py": 9,
     "vibewhl/assembly/_session_render.py": 1,
@@ -750,7 +742,6 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/assembly/_session_targets.py": 31,
     "vibewhl/assembly/_session_tracks.py": 18,
     "vibewhl/assembly/catalog.py": 1,
-    "vibewhl/assembly/drum_replace.py": 1,
     "vibewhl/assembly/presets.py": 1,
     "vibewhl/assembly/registry.py": 3,
     "vibewhl/assembly/session.py": 1,
@@ -776,7 +767,6 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/core/reverse_engineer.py": 1,
     "vibewhl/core/score_io.py": 15,
     "vibewhl/core/sms_synth.py": 2,
-    "vibewhl/core/stems.py": 3,
     "vibewhl/core/stream.py": 28,
     "vibewhl/core/timeline.py": 2,
     "vibewhl/core/transcription.py": 12,
@@ -817,7 +807,7 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/instruments/_voice_mod.py": 5,
     "vibewhl/instruments/_wavetable_bank.py": 2,
     "vibewhl/instruments/drum_kit.py": 12,
-    "vibewhl/instruments/drum_synth.py": 4,
+    "vibewhl/instruments/drum_synth.py": 3,
     "vibewhl/instruments/faust_sfx.py": 4,
     "vibewhl/instruments/faust_synths.py": 7,
     "vibewhl/instruments/foley.py": 3,
@@ -872,3 +862,43 @@ def test_raw_builtin_raise_ast_ratchet() -> None:
         "Stale _RAW_RAISE_RATCHET_BASELINE ceilings detected (tighten ceilings after migration):\n"
         + "\n".join(stale)
     )
+
+
+def test_file_backed_instruments_and_fx_participate_in_asset_protocol() -> None:
+    """Every file-backed instrument class defines iter_assets and cabinet_ir/convolution_reverb use asset resolution."""
+    expected_instrument_classes = {
+        "vibewhl/instruments/sampler.py": (
+            "SampleInstrument",
+            "MultiZoneSampler",
+            "BeatSlicer",
+        ),
+        "vibewhl/instruments/sfz.py": ("SFZInstrument",),
+        "vibewhl/instruments/soundfont.py": ("SoundFont",),
+        "vibewhl/instruments/drum_kit.py": ("DrumKit",),
+        "vibewhl/instruments/wavetable.py": ("WavetableSynth",),
+        "vibewhl/instruments/spectral_synth.py": ("SpectralSynth",),
+    }
+    missing: list[str] = []
+    for rel, class_names in expected_instrument_classes.items():
+        path = SRC_ROOT / rel
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        classes = {
+            node.name: {n.name for n in node.body if isinstance(n, ast.FunctionDef)}
+            for node in tree.body
+            if isinstance(node, ast.ClassDef)
+        }
+        for cls_name in class_names:
+            if cls_name not in classes:
+                missing.append(f"{rel}:{cls_name} (class not found)")
+            elif "iter_assets" not in classes[cls_name]:
+                missing.append(f"{rel}:{cls_name}.iter_assets")
+    assert not missing, f"File-backed instruments missing iter_assets(): {missing}"
+
+    resolver_src = (SRC_ROOT / "vibewhl/core/_asset_resolver.py").read_text(
+        encoding="utf-8"
+    )
+    assert '"convolution_reverb"' in resolver_src
+    assert '"cabinet_ir"' in resolver_src
+
+    amp_cab_src = (SRC_ROOT / "vibewhl/fx/amp_cab.py").read_text(encoding="utf-8")
+    assert "resolve_asset_path" in amp_cab_src

@@ -494,8 +494,8 @@ def de_reverb(
     if m <= 0.0 or amt <= 0.0:
         return AudioBuffer(buf.data.copy())
 
-    dry = buf.data.astype(np.float64)
-    if float(np.sqrt(np.mean(dry**2))) <= 1e-12:
+    dry = buf.data.astype(np.float32, copy=False)
+    if float(np.sqrt(np.mean(np.square(dry), dtype=np.float64))) <= 1e-12:
         return AudioBuffer(buf.data.copy())
 
     n = buf.num_samples
@@ -506,8 +506,16 @@ def de_reverb(
     beta = float(np.exp(-dt / tau))
     # Delay late-reverb estimator by ~30 ms so direct onsets and early reflections stay untouched.
     early_frames = max(1, round(0.030 / dt))
-    g_floor = float(10.0 ** (fl_db / 20.0))
-    gamma = 2.6 * amt
+    g_floor = np.float32(10.0 ** (fl_db / 20.0))
+    one_minus_floor = np.float32(1.0) - g_floor
+    gamma = np.float32(2.6 * amt)
+    f32_zero = np.float32(0.0)
+    f32_one = np.float32(1.0)
+    f32_eps = np.float32(1e-18)
+    b_rev = np.array([1.0 - beta], dtype=np.float32)
+    a_rev = np.array([1.0, -beta], dtype=np.float32)
+    b_coh = np.array([0.35], dtype=np.float32)
+    a_coh = np.array([1.0, -0.65], dtype=np.float32)
 
     wet_channels: list[np.ndarray] = []
     for ch in range(2):
@@ -520,74 +528,89 @@ def de_reverb(
             boundary="zeros",
             padded=True,
         )
-        power = (z.real * z.real) + (z.imag * z.imag)
+        z = z.astype(np.complex64, copy=False)
+        power = np.multiply(z.real, z.real)
+        power += z.imag * z.imag
         n_bins, n_frames = power.shape
 
-        # Track exponential late-reverb energy delayed by early_frames.
+        # Track exponential late-reverb energy delayed by early_frames in float32.
         reverb_est = np.zeros_like(power)
         if n_frames > early_frames:
             reverb_est[:, early_frames:] = signal.lfilter(
-                np.array([1.0 - beta], dtype=np.float64),
-                np.array([1.0, -beta], dtype=np.float64),
+                b_rev,
+                a_rev,
                 power[:, : n_frames - early_frames],
                 axis=1,
-            )
+            ).astype(np.float32, copy=False)
 
-        # Inter-frame second-order phase coherence: stationary sinusoids have
-        # constant inter-frame phase step (delta2_phi ~ 0 -> coh ~ 1), while
-        # diffuse late reverberation has random phase (coh ~ 0 -> diffuseness ~ 1).
-        coh = np.zeros_like(power)
+        # Inter-frame second-order phase coherence in float32/complex64.
+        work = np.zeros_like(power)
         if n_frames >= 3:
             step1 = z[:, 1:-1] * np.conj(z[:, :-2])
             step2 = z[:, 2:] * np.conj(z[:, 1:-1])
-            cross = step2 * np.conj(step1)
+            cross_real = step2.real * step1.real + step2.imag * step1.imag
             denom = np.abs(step1) * np.abs(step2)
-            valid_c = denom > 1e-18
+            valid_c = denom > f32_eps
             inst_coh = np.zeros_like(denom)
-            inst_coh[valid_c] = np.clip(cross.real[valid_c] / denom[valid_c], 0.0, 1.0)
-            # Light temporal smoothing of coherence so steady tones stay locked
-            coh[:, 2:] = signal.lfilter(
-                np.array([0.35], dtype=np.float64),
-                np.array([1.0, -0.65], dtype=np.float64),
-                inst_coh,
-                axis=1,
+            inst_coh[valid_c] = np.clip(
+                cross_real[valid_c] / denom[valid_c], f32_zero, f32_one
+            )
+            work[:, 2:] = signal.lfilter(b_coh, a_coh, inst_coh, axis=1).astype(
+                np.float32, copy=False
             )
 
-        diffuseness = np.clip(1.0 - coh, 0.0, 1.0)
-        # Gate subtraction by decay state and diffuseness:
-        # - On steady sustained tones: reverb_est ~= power (ratio ~1.0) AND diffuseness ~0 -> weight 0.
-        # - On decaying tails (even resonant room modes): reverb_est > power -> decay_weight -> 1.
-        # - On diffuse late tails: diffuseness -> 1 -> diffuse_weight -> 1.
-        rev_ratio = reverb_est / np.maximum(power, 1e-18)
-        decay_weight = np.clip((rev_ratio - 1.15) / 0.35, 0.0, 1.0)
-        diffuse_weight = diffuseness * np.clip((rev_ratio - 0.5) / 0.5, 0.0, 1.0)
-        reverb_weight = np.maximum(decay_weight, diffuse_weight)
-        eff_gamma = gamma * reverb_weight
+        # Reuse buffers in place: work holds diffuseness -> diffuse_weight -> reverb_weight
+        np.subtract(f32_one, work, out=work)
+        np.clip(work, f32_zero, f32_one, out=work)
 
-        direct_est = np.maximum(power - eff_gamma * reverb_est, 0.0)
-        g_mag = np.sqrt(direct_est / np.maximum(power, 1e-18))
-        g_raw = g_floor + (1.0 - g_floor) * g_mag
+        safe_power = np.maximum(power, f32_eps)
+        rev_ratio = np.divide(reverb_est, safe_power)
+        # diffuse_weight in-place into work
+        tmp = np.subtract(rev_ratio, np.float32(0.5))
+        tmp *= np.float32(2.0)
+        np.clip(tmp, f32_zero, f32_one, out=tmp)
+        work *= tmp
+
+        # decay_weight in-place into rev_ratio
+        rev_ratio -= np.float32(1.15)
+        rev_ratio *= np.float32(1.0 / 0.35)
+        np.clip(rev_ratio, f32_zero, f32_one, out=rev_ratio)
+
+        # reverb_weight -> eff_gamma -> direct_est -> g_raw in-place
+        np.maximum(work, rev_ratio, out=work)
+        work *= gamma
+        work *= reverb_est
+        np.subtract(power, work, out=work)
+        np.maximum(work, f32_zero, out=work)
+        np.divide(work, safe_power, out=work)
+        np.sqrt(work, out=work)
+        work *= one_minus_floor
+        work += g_floor
 
         # Asymmetric temporal gain smoothing: fast attack for new direct onsets, smooth release for tails.
         if n_frames > 1:
-            g_smooth = asymmetric_smooth_axis1(g_raw, 0.2, 0.65)
+            g_smooth = asymmetric_smooth_axis1(work, 0.2, 0.65).astype(
+                np.float32, copy=False
+            )
         else:
-            g_smooth = g_raw
+            g_smooth = work
 
-        # Light 3-bin frequency smoothing to avoid narrow-band ringing.
+        # Light 3-bin frequency smoothing reusing rev_ratio as destination buffer.
         if n_bins >= 3:
-            g_freq = g_smooth.copy()
+            g_freq = rev_ratio
+            g_freq[0, :] = g_smooth[0, :]
+            g_freq[-1, :] = g_smooth[-1, :]
             g_freq[1:-1, :] = (
-                0.15 * g_smooth[:-2, :]
-                + 0.70 * g_smooth[1:-1, :]
-                + 0.15 * g_smooth[2:, :]
+                np.float32(0.15) * g_smooth[:-2, :]
+                + np.float32(0.70) * g_smooth[1:-1, :]
+                + np.float32(0.15) * g_smooth[2:, :]
             )
         else:
             g_freq = g_smooth
 
-        z_clean = z * g_freq
+        z *= g_freq
         _, recon = signal.istft(
-            z_clean,
+            z,
             fs=SAMPLE_RATE,
             window="hann",
             nperseg=fft_size,
@@ -595,12 +618,14 @@ def de_reverb(
             input_onesided=True,
             boundary=True,
         )
-        if recon.size < n:
-            recon = np.pad(recon, (0, n - recon.size))
-        wet_channels.append(recon[:n])
+        recon_f32 = recon.astype(np.float32, copy=False)
+        if recon_f32.size < n:
+            recon_f32 = np.pad(recon_f32, (0, n - recon_f32.size))
+        wet_channels.append(recon_f32[:n])
 
     wet = np.vstack(wet_channels)
-    return _soft_ceiling(dry * (1.0 - m) + wet * m)
+    m32 = np.float32(m)
+    return _soft_ceiling(dry * (f32_one - m32) + wet * m32)
 
 
 def de_plosive(

@@ -8,9 +8,9 @@ from typing import Any
 import numpy as np
 import pytest
 
+from vibewhl.assembly.session import SendRoute, Session
 from vibewhl.core.automation import AutomationLane
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.session import SendRoute, Session
 
 
 def _sine(freq_hz: float, duration_sec: float, amp: float = 0.4) -> AudioBuffer:

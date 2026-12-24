@@ -75,10 +75,12 @@ def test_canonical_mix_aliases_and_legacy_parity() -> None:
         convolve_reverb(dry, preset="tight_room", mix=0.0).data, dry.data
     )
     conv_mix_1 = convolve_reverb(dry, preset="tight_room", mix=1.0)
-    conv_leg_1 = convolve_reverb(dry, preset="tight_room", wet=1.0, dry=0.0)
+    with pytest.warns(DeprecationWarning, match="mix"):
+        conv_leg_1 = convolve_reverb(dry, preset="tight_room", wet=1.0, dry=0.0)
     assert np.allclose(conv_mix_1.data, conv_leg_1.data, atol=1e-6)
     conv_mix_half = convolve_reverb(dry, preset="tight_room", mix=0.35)
-    conv_leg_half = convolve_reverb(dry, preset="tight_room", wet=0.35, dry=0.65)
+    with pytest.warns(DeprecationWarning, match="mix"):
+        conv_leg_half = convolve_reverb(dry, preset="tight_room", wet=0.35, dry=0.65)
     assert np.allclose(conv_mix_half.data, conv_leg_half.data, atol=1e-6)
     # Out-of-range mix values are rejected eagerly by PR #58 validation
     with pytest.raises(ValueError, match="mix"):
@@ -99,13 +101,15 @@ def test_canonical_mix_aliases_and_legacy_parity() -> None:
     # shimmer_reverb & supermassive_reverb
     assert np.array_equal(shimmer_reverb(dry, rt60_sec=1.0, mix=0.0).data, dry.data)
     sh_mix_1 = shimmer_reverb(dry, rt60_sec=1.0, mix=1.0)
-    sh_leg_1 = shimmer_reverb(dry, rt60_sec=1.0, wet=1.0, dry=0.0)
+    with pytest.warns(DeprecationWarning, match="mix"):
+        sh_leg_1 = shimmer_reverb(dry, rt60_sec=1.0, wet=1.0, dry=0.0)
     assert np.allclose(sh_mix_1.data, sh_leg_1.data, atol=1e-6)
     assert np.array_equal(
         supermassive_reverb(dry, rt60_sec=1.0, mix=0.0).data, dry.data
     )
     sm_mix_1 = supermassive_reverb(dry, rt60_sec=1.0, mix=1.0)
-    sm_leg_1 = supermassive_reverb(dry, rt60_sec=1.0, wet=1.0, dry=0.0)
+    with pytest.warns(DeprecationWarning, match="mix"):
+        sm_leg_1 = supermassive_reverb(dry, rt60_sec=1.0, wet=1.0, dry=0.0)
     assert np.allclose(sm_mix_1.data, sm_leg_1.data, atol=1e-6)
 
     # FXChain.shimmer_reverb & FXChain.supermassive_reverb
@@ -135,7 +139,8 @@ def test_canonical_mix_aliases_and_legacy_parity() -> None:
     rev_one = FXChain().reverb(room_size=0.7, mix=1.0)
     assert rev_one[0].processor.wet_level == pytest.approx(1.0)
     assert rev_one[0].processor.dry_level == pytest.approx(0.0)
-    rev_leg_one = FXChain().reverb(room_size=0.7, wet_level=1.0, dry_level=0.0)
+    with pytest.warns(DeprecationWarning, match="mix"):
+        rev_leg_one = FXChain().reverb(room_size=0.7, wet_level=1.0, dry_level=0.0)
     assert np.allclose(
         rev_one.process(dry).data, rev_leg_one.process(dry).data, atol=1e-6
     )
@@ -145,27 +150,47 @@ def test_canonical_mix_aliases_and_legacy_parity() -> None:
 
     # lomm & FXChain.lomm
     assert np.array_equal(lomm(dry, mix=0.0).data, dry.data)
-    assert np.allclose(lomm(dry, mix=1.0).data, lomm(dry, depth=1.0).data, atol=1e-6)
-    assert np.allclose(lomm(dry, mix=0.35).data, lomm(dry, depth=0.35).data, atol=1e-6)
+    with pytest.warns(DeprecationWarning, match="mix"):
+        lomm_leg_1 = lomm(dry, depth=1.0)
+    assert np.allclose(lomm(dry, mix=1.0).data, lomm_leg_1.data, atol=1e-6)
+    with pytest.warns(DeprecationWarning, match="mix"):
+        lomm_leg_35 = lomm(dry, depth=0.35)
+    assert np.allclose(lomm(dry, mix=0.35).data, lomm_leg_35.data, atol=1e-6)
     assert np.allclose(
         FXChain().lomm(mix=0.35).process(dry).data,
-        lomm(dry, depth=0.35).data,
+        lomm_leg_35.data,
         atol=1e-6,
     )
 
     # dispersion & FXChain.dispersion
     assert np.array_equal(dispersion(dry, mix=0.0).data, dry.data)
-    assert np.allclose(
-        dispersion(dry, mix=1.0).data, dispersion(dry, amount=1.0).data, atol=1e-6
-    )
-    assert np.allclose(
-        dispersion(dry, mix=0.35).data, dispersion(dry, amount=0.35).data, atol=1e-6
-    )
+    with pytest.warns(DeprecationWarning, match="mix"):
+        disp_leg_1 = dispersion(dry, amount=1.0)
+    assert np.allclose(dispersion(dry, mix=1.0).data, disp_leg_1.data, atol=1e-6)
+    with pytest.warns(DeprecationWarning, match="mix"):
+        disp_leg_35 = dispersion(dry, amount=0.35)
+    assert np.allclose(dispersion(dry, mix=0.35).data, disp_leg_35.data, atol=1e-6)
     assert np.allclose(
         FXChain().dispersion(mix=0.35).process(dry).data,
-        dispersion(dry, amount=0.35).data,
+        disp_leg_35.data,
         atol=1e-6,
     )
+
+    # Verify builders emit exactly 1 warning at construction time and 0 at process time
+    for builder_call in (
+        lambda: FXChain().convolution_reverb("tight_room", wet=0.35, dry=0.65),
+        lambda: FXChain().shimmer_reverb(rt60_sec=1.0, wet=0.35, dry=0.65),
+        lambda: FXChain().supermassive_reverb(rt60_sec=1.0, wet=0.35, dry=0.65),
+        lambda: FXChain().lomm(depth=0.35),
+        lambda: FXChain().dispersion(amount=0.35),
+    ):
+        with pytest.warns(DeprecationWarning, match="mix") as rec:
+            chain = builder_call()
+        assert len(rec) == 1
+        with warnings.catch_warnings(record=True) as proc_caught:
+            warnings.simplefilter("always", DeprecationWarning)
+            _ = chain.process(dry)
+        assert proc_caught == []
 
 
 def test_mix_and_legacy_conflict_raises_value_error() -> None:
@@ -281,10 +306,10 @@ def test_shimmer_reverb_honors_rt60_down_to_floor_and_warns_below() -> None:
     # Explicit rt60_sec=1.0 should emit NO warning and render a noticeably shorter tail than 2.5s
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        short_out = shimmer_reverb(burst, rt60_sec=1.0, wet=1.0, dry=0.0, feedback=0.2)
+        short_out = shimmer_reverb(burst, rt60_sec=1.0, mix=1.0, feedback=0.2)
     assert not any(issubclass(w.category, UserWarning) for w in caught)
 
-    long_out = shimmer_reverb(burst, rt60_sec=4.0, wet=1.0, dry=0.0, feedback=0.2)
+    long_out = shimmer_reverb(burst, rt60_sec=4.0, mix=1.0, feedback=0.2)
     assert not np.allclose(short_out.data, long_out.data)
     # Tail energy in the last 0.4s should be strictly smaller for rt60_sec=1.0 than 4.0
     tail_start = int(1.1 * SAMPLE_RATE)
@@ -295,14 +320,12 @@ def test_shimmer_reverb_honors_rt60_down_to_floor_and_warns_below() -> None:
     # Exact floor 0.5s should emit NO warning
     with warnings.catch_warnings(record=True) as caught_floor:
         warnings.simplefilter("always")
-        floor_out = shimmer_reverb(burst, rt60_sec=0.5, wet=1.0, dry=0.0, feedback=0.2)
+        floor_out = shimmer_reverb(burst, rt60_sec=0.5, mix=1.0, feedback=0.2)
     assert not any(issubclass(w.category, UserWarning) for w in caught_floor)
 
     # Below 0.5s emits UserWarning and clamps to 0.5s (matching exact floor render)
     with pytest.warns(UserWarning, match="0.5"):
-        clamped_out = shimmer_reverb(
-            burst, rt60_sec=0.2, wet=1.0, dry=0.0, feedback=0.2
-        )
+        clamped_out = shimmer_reverb(burst, rt60_sec=0.2, mix=1.0, feedback=0.2)
     assert np.allclose(clamped_out.data, floor_out.data, atol=1e-6)
 
 

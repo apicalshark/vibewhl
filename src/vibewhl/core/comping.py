@@ -202,8 +202,12 @@ class TakeLane:
             first = self.takes[0]
             return [] if first.mute else [first]
 
-        clips: list[AudioClip] = []
-        for idx, region in enumerate(active):
+        # Filter active regions to valid, non-muted takes first so boundary
+        # negotiation operates on the actual emitted clip sequence.
+        resolved_items: list[
+            tuple[CompRegion, AudioClip, float, float, float, float, float]
+        ] = []
+        for region in active:
             if not (0 <= region.take_index < len(self.takes)):
                 raise IndexError(
                     f"CompRegion.take_index={region.take_index} out of range "
@@ -212,30 +216,6 @@ class TakeLane:
             take = self.takes[region.take_index]
             if take.mute:
                 continue
-            cf_ms = (
-                self.default_crossfade_ms
-                if region.crossfade_ms is None
-                else float(region.crossfade_ms)
-            )
-            half_cf_sec = 0.5 * cf_ms / 1000.0
-            reg_start_sec = tl.beats_to_seconds(region.start_beat)
-            reg_end_sec = tl.beats_to_seconds(region.end_beat)
-            take_start_sec = tl.beats_to_seconds(float(take.start_beat))
-
-            # Extend slightly across internal comp boundaries for equal-power crossfades
-            has_prev = (
-                idx > 0 and abs(active[idx - 1].end_beat - region.start_beat) < 1e-6
-            )
-            has_next = (
-                idx + 1 < len(active)
-                and abs(active[idx + 1].start_beat - region.end_beat) < 1e-6
-            )
-            ext_start_sec = max(0.0, reg_start_sec - (half_cf_sec if has_prev else 0.0))
-            ext_end_sec = reg_end_sec + (half_cf_sec if has_next else 0.0)
-
-            rel_start_sec = max(0.0, ext_start_sec - take_start_sec)
-            rel_end_sec = max(rel_start_sec, ext_end_sec - take_start_sec)
-
             src_buf = take.source
             assert isinstance(src_buf, AudioBuffer)
             base_trim_start = float(take.trim_start_sec)
@@ -244,16 +224,105 @@ class TakeLane:
                 if take.trim_end_sec is None
                 else float(take.trim_end_sec)
             )
+            reg_start_sec = tl.beats_to_seconds(region.start_beat)
+            reg_end_sec = tl.beats_to_seconds(region.end_beat)
+            take_start_sec = tl.beats_to_seconds(float(take.start_beat))
+            resolved_items.append(
+                (
+                    region,
+                    take,
+                    reg_start_sec,
+                    reg_end_sec,
+                    take_start_sec,
+                    base_trim_start,
+                    base_trim_end,
+                )
+            )
+
+        n_items = len(resolved_items)
+        # Negotiate one symmetric crossfade half-span (in seconds) per internal boundary.
+        boundary_contiguous: list[bool] = [False] * max(0, n_items - 1)
+        boundary_half_sec: list[float] = [0.0] * max(0, n_items - 1)
+        for idx in range(n_items - 1):
+            l_reg, _l_take, l_start, l_end, l_tstart, l_t0, l_t1 = resolved_items[idx]
+            r_reg, _r_take, r_start, r_end, r_tstart, _r_t0, _r_t1 = resolved_items[
+                idx + 1
+            ]
+            if abs(l_reg.end_beat - r_reg.start_beat) < 1e-6:
+                boundary_contiguous[idx] = True
+                l_cf_ms = (
+                    self.default_crossfade_ms
+                    if l_reg.crossfade_ms is None
+                    else float(l_reg.crossfade_ms)
+                )
+                r_cf_ms = (
+                    self.default_crossfade_ms
+                    if r_reg.crossfade_ms is None
+                    else float(r_reg.crossfade_ms)
+                )
+                req_half = 0.5 * min(l_cf_ms, r_cf_ms) / 1000.0
+                # Available source handles beyond the shared boundary on both takes.
+                l_avail_end = l_tstart + max(0.0, l_t1 - l_t0)
+                l_handle_after = max(0.0, l_avail_end - l_end)
+                r_handle_before = max(0.0, r_start - r_tstart)
+                l_dur = max(0.0, l_end - l_start)
+                r_dur = max(0.0, r_end - r_start)
+                boundary_half_sec[idx] = max(
+                    0.0,
+                    min(
+                        req_half,
+                        l_handle_after,
+                        r_handle_before,
+                        r_start,
+                        0.5 * l_dur,
+                        0.5 * r_dur,
+                    ),
+                )
+
+        clips: list[AudioClip] = []
+        for idx, (
+            region,
+            take,
+            reg_start_sec,
+            reg_end_sec,
+            take_start_sec,
+            base_trim_start,
+            base_trim_end,
+        ) in enumerate(resolved_items):
+            has_prev = idx > 0 and boundary_contiguous[idx - 1]
+            has_next = idx + 1 < n_items and boundary_contiguous[idx]
+            prev_half = boundary_half_sec[idx - 1] if has_prev else 0.0
+            next_half = boundary_half_sec[idx] if has_next else 0.0
+            prev_cf_ms = 2.0 * prev_half * 1000.0
+            next_cf_ms = 2.0 * next_half * 1000.0
+
+            ext_start_sec = max(0.0, reg_start_sec - prev_half)
+            ext_end_sec = reg_end_sec + next_half
+
+            clip_start_sec = max(ext_start_sec, take_start_sec)
+            rel_start_sec = clip_start_sec - take_start_sec
+            rel_end_sec = max(rel_start_sec, ext_end_sec - take_start_sec)
+
+            src_buf = take.source
+            assert isinstance(src_buf, AudioBuffer)
             new_trim_start = min(base_trim_end, base_trim_start + rel_start_sec)
             new_trim_end = min(base_trim_end, base_trim_start + rel_end_sec)
             if new_trim_end <= new_trim_start + 1e-6:
                 continue
 
-            # Convert extended start back to beats
-            clip_start_beat = (
-                region.start_beat
-                if not has_prev or half_cf_sec <= 0.0
-                else max(0.0, region.start_beat - half_cf_sec / tl.seconds_per_beat)
+            # Convert clip start back to beats (tempo-map-aware when tempo points exist)
+            if take_start_sec > ext_start_sec:
+                clip_start_beat = float(take.start_beat)
+            elif not has_prev or prev_half <= 0.0:
+                clip_start_beat = region.start_beat
+            elif tl.tempo_points:
+                from vibewhl.core.playlist import _seconds_to_beats
+
+                clip_start_beat = max(0.0, _seconds_to_beats(tl, clip_start_sec))
+            else:
+                clip_start_beat = max(0.0, clip_start_sec / tl.seconds_per_beat)
+            use_equal_power = (has_prev and prev_cf_ms > 0.0) or (
+                has_next and next_cf_ms > 0.0
             )
             clips.append(
                 AudioClip(
@@ -263,12 +332,10 @@ class TakeLane:
                     trim_end_sec=new_trim_end,
                     gain_db=float(take.gain_db) + float(region.gain_db),
                     pan=float(take.pan),
-                    fade_in_ms=cf_ms if has_prev else float(take.fade_in_ms),
-                    fade_out_ms=cf_ms if has_next else float(take.fade_out_ms),
+                    fade_in_ms=prev_cf_ms if has_prev else float(take.fade_in_ms),
+                    fade_out_ms=next_cf_ms if has_next else float(take.fade_out_ms),
                     declick=take.declick,
-                    fade_curve="equal_power"
-                    if (has_prev or has_next)
-                    else take.fade_curve,
+                    fade_curve="equal_power" if use_equal_power else take.fade_curve,
                     fx=take.fx,
                     fx_tail_sec=take.fx_tail_sec,
                     gain_envelope=take.gain_envelope,
@@ -441,8 +508,9 @@ def split_on_transients(
     min_slice_ms: float = 40.0,
     backtrack: bool = True,
     hop_length: int = 512,
-    fade_in_ms: float = 2.0,
-    fade_out_ms: float = 4.0,
+    fade_in_ms: float = 0.0,
+    fade_out_ms: float = 0.0,
+    declick: bool = False,
     timeline: Timeline | None = None,
 ) -> list[AudioClip]:
     """Non-destructively slice an ``AudioClip`` or ``AudioBuffer`` at detected transients.
@@ -523,6 +591,7 @@ def split_on_transients(
                 trim_end_sec=trim_e,
                 fade_in_ms=float(fade_in_ms),
                 fade_out_ms=float(fade_out_ms),
+                declick=bool(declick),
                 **extra_kwargs,
             )
         )

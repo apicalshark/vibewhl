@@ -395,6 +395,7 @@ class _FXBuilders3Mixin(_FXChainMixinHost):
         formant_shift_bands: float = 0.0,
         carrier_freq_hz: float = 110.0,
         mix: float = 1.0,
+        sidechain: AudioBuffer | None = None,
     ) -> FXChain:
         """16-to-32-band Linkwitz-Riley (LR4) channel vocoder with external or internal carrier."""
         from vibewhl.fx.vocal_dsp import vocoder as _vocoder
@@ -411,6 +412,7 @@ class _FXBuilders3Mixin(_FXChainMixinHost):
                 formant_shift_bands=formant_shift_bands,
                 carrier_freq_hz=carrier_freq_hz,
                 mix=mix,
+                sidechain=sidechain,
             ),
             name="vocoder",
         )
@@ -669,4 +671,32 @@ class _FXBuilders3Mixin(_FXChainMixinHost):
                 taps=taps,
             ),
             name="match_eq",
+        )
+
+    def parametric_eq(
+        self,
+        bands: Sequence[Any] = (),
+        *,
+        phase_mode: Literal[
+            "zero_latency", "minimum_phase", "linear_phase"
+        ] = "zero_latency",
+        taps: int = 1025,
+        output_gain_db: float = 0.0,
+        mix: float = 1.0,
+        sidechain: AudioBuffer | None = None,
+    ) -> FXChain:
+        """Unified multi-band parametric EQ (9 shapes, M/S/L/R, dynamic, zero/min/linear phase)."""
+        from vibewhl.fx.parametric_eq import parametric_eq as _parametric_eq
+
+        return self.add_stage(
+            lambda b: _parametric_eq(
+                b,
+                bands,
+                phase_mode=phase_mode,
+                taps=taps,
+                output_gain_db=output_gain_db,
+                mix=mix,
+                sidechain=sidechain,
+            ),
+            name="parametric_eq",
         )

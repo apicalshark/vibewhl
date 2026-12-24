@@ -28,7 +28,6 @@ from vibewhl.core.freeze import (
     TrackFreezeState,
     slice_frozen_buffer,
 )
-from vibewhl.core.meter import MeterChange, MeterMap
 from vibewhl.core.playlist import (
     AudioClip,
     AutomationClip,
@@ -47,6 +46,7 @@ from vibewhl.fx.master import (
     resolve_delivery_preset,
     resolve_master_look,
 )
+from vibewhl.theory.meter import MeterChange, MeterMap
 
 if TYPE_CHECKING:
     from vibewhl.assembly._session_typing import _SessionMixinHost
@@ -97,7 +97,11 @@ class _SessionPreviewMixin(_SessionMixinHost):
             key_map=self.playlist.key_map,
         )
         for tname, track in self.tracks.items():
-            merged = self._merged_clips(track)
+            merged = list(self._merged_clips(track))
+            if tname in needed_tracks and not track.is_frozen:
+                lane = self.playlist.take_lane_for(tname)
+                if lane is not None:
+                    merged.extend(lane.resolve_clips(timeline=tl_orig))
             if not merged:
                 continue
             selected_clips: list[Clip] = []
@@ -513,6 +517,9 @@ class _SessionPreviewMixin(_SessionMixinHost):
         master_look: str | MasterLook | FXChain | None = None,
         master_chain: FXChain | None = None,
         post_master_fx: FXChain | None = None,
+        click_track: bool = False,
+        click_gain_db: float = -6.0,
+        count_in_bars: int = 0,
         on_progress: Callable[[RenderProgressEvent], Any] | None = None,
     ) -> PreviewResult:
         """Render a fast windowed preview with optional pre-roll and track subsetting.
@@ -631,7 +638,7 @@ class _SessionPreviewMixin(_SessionMixinHost):
         postroll_samples = max(0, render_end_sample - req_end_sample)
         window_total_samples = preroll_samples + target_samples + postroll_samples
 
-        if target_samples == 0 or not audible_tracks:
+        if target_samples == 0 or (not audible_tracks and not audible_buses):
             preview_audio = AudioBuffer.silence(target_samples)
         else:
             self._ensure_frozen_tracks_fresh(needed_tracks)
@@ -659,10 +666,10 @@ class _SessionPreviewMixin(_SessionMixinHost):
                 window_total_samples,
                 bus_order=win_bus_order,
                 mod_entries=win_mod_entries,
-                audible_tracks=audible_tracks,
-                needed_tracks=needed_tracks,
-                audible_buses=audible_buses,
-                needed_buses=needed_buses,
+                audible_tracks=audible_tracks if tracks is not None else None,
+                needed_tracks=needed_tracks if tracks is not None else None,
+                audible_buses=audible_buses if tracks is not None else None,
+                needed_buses=needed_buses if tracks is not None else None,
                 post_master_fx=effective_post,
                 out_curves=captured_curves,
             )
@@ -737,6 +744,19 @@ class _SessionPreviewMixin(_SessionMixinHost):
                 post_fx_curves=post_fx_curves,
                 timeline=tl_post,
                 master_bus_fn=custom_master_bus,
+            )
+
+        if click_track or int(count_in_bars) > 0:
+            from vibewhl.core.metronome import mix_click_track_into_audio
+
+            preview_audio, _ = mix_click_track_into_audio(
+                preview_audio,
+                tl_post if tl_post is not None else self.timeline,
+                max(0.0, float(req_end_beat) - float(req_start_beat)),
+                meter_map=self.meter_map,
+                click_track=bool(click_track),
+                click_gain_db=float(click_gain_db),
+                count_in_bars=int(count_in_bars),
             )
 
         final_out_path: Path | None = None

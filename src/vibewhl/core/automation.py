@@ -360,6 +360,44 @@ class AutomationLane:
 
         return out.astype(np.float32)
 
+    def insert_time(self, at_beat: float, delta_beats: float) -> AutomationLane:
+        """Shift automation breakpoints at or after ``at_beat`` forward by ``delta_beats``."""
+        at_b = float(at_beat)
+        delta_b = float(delta_beats)
+        if delta_b <= 0.0:
+            return self
+        from dataclasses import replace as _dc_replace
+
+        self.points = [
+            _dc_replace(pt, beat=float(pt.beat) + delta_b)
+            if float(pt.beat) >= at_b - 1e-9
+            else pt
+            for pt in self.points
+        ]
+        self._smooth_source = None
+        return self
+
+    def delete_range(self, start_beat: float, end_beat: float) -> AutomationLane:
+        """Remove breakpoints inside ``[start_beat, end_beat)`` and shift later breakpoints earlier."""
+        s_b = float(start_beat)
+        e_b = float(end_beat)
+        delta_b = e_b - s_b
+        if delta_b <= 0.0:
+            return self
+        from dataclasses import replace as _dc_replace
+
+        kept: list[AutomationPoint] = []
+        for pt in self.points:
+            b = float(pt.beat)
+            if s_b <= b < e_b:
+                continue
+            if b >= e_b - 1e-9:
+                pt = _dc_replace(pt, beat=max(0.0, b - delta_b))
+            kept.append(pt)
+        self.points = kept
+        self._smooth_source = None
+        return self
+
     def slice(
         self, start_beat: float, end_beat: float, timeline: Timeline | None = None
     ) -> AutomationLane:

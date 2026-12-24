@@ -67,6 +67,7 @@ _register_fx_preset_handlers(
 )
 
 if TYPE_CHECKING:
+    from vibewhl.core.dsp import oversampled_process
     from vibewhl.fx.amp_cab import (
         AMP_MODELS,
         CABINET_PRESETS,
@@ -155,6 +156,7 @@ if TYPE_CHECKING:
     )
     from vibewhl.fx.modular import (
         FrequencySplitFX,
+        FXContainerContextProtocol,
         MidSideFX,
         haas_delay,
         mid_side_eq,
@@ -162,7 +164,10 @@ if TYPE_CHECKING:
         phase_align,
         track_utility,
     )
-    from vibewhl.fx.oversample import oversampled_process
+    from vibewhl.fx.parametric_eq import (
+        ParametricEQBand,
+        parametric_eq,
+    )
     from vibewhl.fx.presets import (
         build_fx_chain_from_preset,
         preset_from_fx_chain,
@@ -310,9 +315,12 @@ _LAZY_IMPORTS: dict[str, str] = {
     "resolve_delivery_preset": "vibewhl.fx.master",
     "master_bus": "vibewhl.fx.master",
     "measure_true_peak_dbtp": "vibewhl.fx.master",
-    "oversampled_process": "vibewhl.fx.oversample",
+    "oversampled_process": "vibewhl.core.dsp",
     "FrequencySplitFX": "vibewhl.fx.modular",
+    "FXContainerContextProtocol": "vibewhl.fx.modular",
     "MidSideFX": "vibewhl.fx.modular",
+    "ParametricEQBand": "vibewhl.fx.parametric_eq",
+    "parametric_eq": "vibewhl.fx.parametric_eq",
     "haas_delay": "vibewhl.fx.modular",
     "mid_side_eq": "vibewhl.fx.modular",
     "multiband_imager": "vibewhl.fx.modular",
@@ -366,6 +374,7 @@ __all__ = [
     "DeliveryPreset",
     "EffectChain",
     "FXChain",
+    "FXContainerContextProtocol",
     "FXStage",
     "FXStageDescriptor",
     "FrequencySplitFX",
@@ -375,6 +384,7 @@ __all__ = [
     "MidSideFX",
     "MultibandBand",
     "ParallelFX",
+    "ParametricEQBand",
     "adaptive_maximizer",
     "analog_saturate",
     "auto_pan",
@@ -433,6 +443,7 @@ __all__ = [
     "optical_leveler",
     "oversampled_process",
     "parallel_saturate",
+    "parametric_eq",
     "phase_align",
     "ping_pong_delay",
     "pitch_correct",
@@ -495,6 +506,9 @@ def __getattr__(name: str) -> Any:
     module_name = _LAZY_IMPORTS.get(name)
     if module_name is not None:
         module = importlib.import_module(module_name)
+        sub_short = module_name.rsplit(".", 1)[-1]
+        if sub_short in _LAZY_IMPORTS and _LAZY_IMPORTS[sub_short] == module_name:
+            globals()[sub_short] = getattr(module, sub_short)
         value = getattr(module, name)
         globals()[name] = value
         return value

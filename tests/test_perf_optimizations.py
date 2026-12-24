@@ -43,7 +43,8 @@ from vibewhl.fx.spectral import (
     spectral_resonator,
 )
 from vibewhl.fx.vocal_dsp import (
-    _attack_release_envelope,
+    _attack_release_envelope_blocks,
+    _upsample_block_envelope,
     pitch_correct,
     vocal_harmonizer,
 )
@@ -461,7 +462,8 @@ def test_safe_sosfilt_chunked_and_jit_envelopes_match_reference() -> None:
     np.testing.assert_allclose(asym_out, asym_ref, atol=1e-12)
 
     rect_2d = np.stack([linked, linked], axis=0).astype(np.float32)
-    env_vocal = _attack_release_envelope(rect_2d, attack_ms=5.0, release_ms=40.0)
+    env_blk = _attack_release_envelope_blocks(rect_2d, attack_ms=5.0, release_ms=40.0)
+    env_vocal = _upsample_block_envelope(env_blk, rect_2d.shape[1], dtype=np.float64)
     assert env_vocal.shape == (2, 4096)
     assert np.all(np.isfinite(env_vocal))
 

@@ -9,12 +9,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from vibewhl.assembly.dawproject import export_dawproject, import_dawproject
+from vibewhl.assembly.session import Session
 from vibewhl.core.automation import AutomationLane, AutomationPoint
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.dawproject import export_dawproject, import_dawproject
 from vibewhl.core.modulation import evaluate_modulator
 from vibewhl.core.playlist import AutomationClip
-from vibewhl.core.session import Session
 from vibewhl.core.timeline import Timeline
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.effects import automated_filter

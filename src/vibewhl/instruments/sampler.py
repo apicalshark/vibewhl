@@ -42,6 +42,7 @@ from vibewhl.instruments.protocol import (
     apply_note_expression_post,
     build_note_glide_semitones,
     extend_for_sustain,
+    max_sustain_end_seconds,
     resolve_render_timeline,
 )
 from vibewhl.instruments.sfz import (
@@ -993,6 +994,7 @@ class SampleInstrument(ExpressiveInstrumentMixin):
             duration_seconds=duration_seconds,
             tail_seconds=tail_seconds,
             release_seconds=self.release_s,
+            cc_events=cc_events,
         )
         if total_samples <= 0 or self.buffer.num_samples == 0:
             return AudioBuffer.silence(max(0, total_samples))
@@ -1295,7 +1297,7 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
         lfo1_rate: float = 4.0,
         lfo1_waveform: str = "sine",
         lfo2_rate: float = 0.8,
-        lfo2_waveform: str = "tri",
+        lfo2_waveform: str = "triangle",
         aux_attack_s: float = 0.01,
         aux_decay_s: float = 0.25,
         aux_sustain: float = 0.0,
@@ -1742,6 +1744,7 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
             duration_seconds=duration_seconds,
             tail_seconds=tail_seconds,
             release_seconds=max_rel,
+            cc_events=cc_events,
         )
         if total_samples <= 0 or not self.zones:
             return AudioBuffer.silence(max(0, total_samples))
@@ -2068,6 +2071,25 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
             out[:, s_idx : s_idx + v_arr.shape[1]] += v_arr
 
         return AudioBuffer(_apply_sampler_post_automation(out, auto))
+
+    def iter_assets(self) -> Iterator[AssetReference]:
+        """Yield external filesystem audio sources referenced by sample zones."""
+        for idx, zone in enumerate(self.zones):
+            src = getattr(zone, "source", None)
+            if isinstance(src, (str, Path)) and looks_like_filesystem_path(src):
+                surface = f"MultiZoneSampler.zones[{idx}]"
+                resolved = resolve_asset_path(
+                    src,
+                    asset_type="audio",
+                    source_surface=surface,
+                    must_exist=False,
+                )
+                yield AssetReference(
+                    original_path=str(src),
+                    asset_type="audio",
+                    source_surface=surface,
+                    resolved_path=resolved,
+                )
 
 
 @dataclass
@@ -2417,7 +2439,7 @@ class BeatSlicer(ExpressiveInstrumentMixin):
             kept_boundaries.append(int(e))
             seg = self.buffer.data[:, s:e].copy()
             f_out = min(fade_n, seg.shape[1] // 4)
-            f_in = f_out if is_grid else min(fade_n, attack_cap, seg.shape[1] // 4)
+            f_in = min(fade_n, attack_cap, seg.shape[1] // 4)
             if f_in > 1:
                 fade_in = 0.5 * (
                     1.0 - np.cos(np.linspace(0.0, np.pi, f_in, dtype=np.float32))
@@ -2559,9 +2581,7 @@ class BeatSlicer(ExpressiveInstrumentMixin):
         elif duration_beats is not None:
             total_sec = tl.beats_to_seconds(duration_beats) + float(tail_seconds)
         elif notes:
-            end_sec = max(
-                tl.beats_to_seconds(n.start_beat + n.duration_beats) for n in notes
-            )
+            end_sec = max_sustain_end_seconds(notes, cc_events, tl)
             if self.one_shot and self.slices:
                 for n in notes:
                     idx = int(n.pitch) - self.base_note
@@ -2597,10 +2617,14 @@ class BeatSlicer(ExpressiveInstrumentMixin):
 
         sustain_by_ch: dict[int, tuple[list[int], list[int]]] = {}
         cc10_by_ch: dict[int, np.ndarray | None] = {}
+        expr_gain_by_ch: dict[int, np.ndarray | None] = {}
         if cc_events:
             for ch in {int(n.channel) for n in notes}:
                 sustain_by_ch[ch] = self._extract_sustain_windows(
                     cc_events, tl, channel=ch
+                )
+                expr_gain_by_ch[ch] = self._build_expression_gain_curve(
+                    cc_events, tl, total_samples, channel=ch
                 )
                 ch_cc10 = [
                     c
@@ -2869,6 +2893,10 @@ class BeatSlicer(ExpressiveInstrumentMixin):
             else:
                 _apply_equal_power_pan(seg, float(np.clip(base_pan, -1.0, 1.0)))
 
+            expr_gain = expr_gain_by_ch.get(ch)
+            if expr_gain is not None:
+                seg *= expr_gain[start_idx : start_idx + seg_len][np.newaxis, :]
+
             if self.exclusive or pitch in chokable_pitches:
                 scheduled.append([pitch, start_idx, seg])
             else:
@@ -2877,11 +2905,33 @@ class BeatSlicer(ExpressiveInstrumentMixin):
         for _, v_start, v_seg in scheduled:
             out[:, v_start : v_start + v_seg.shape[1]] += v_seg
 
-        if cc_events:
-            out = self._apply_expression_ccs(out, cc_events, tl, total_samples)
         if "gain" in auto:
             out = (out * auto["gain"][np.newaxis, :]).astype(np.float32)
         if "cutoff_hz" in auto:
             out = self._apply_block_lowpass(out, auto["cutoff_hz"])
 
         return AudioBuffer(out)
+
+    def iter_assets(self) -> Iterator[AssetReference]:
+        """Yield external filesystem audio source and any per-slice FX assets."""
+        src = getattr(self, "source", None)
+        if isinstance(src, (str, Path)) and looks_like_filesystem_path(src):
+            resolved = resolve_asset_path(
+                src,
+                asset_type="audio",
+                source_surface="BeatSlicer",
+                must_exist=False,
+            )
+            yield AssetReference(
+                original_path=str(src),
+                asset_type="audio",
+                source_surface="BeatSlicer",
+                resolved_path=resolved,
+            )
+        if self.slice_fx:
+            from vibewhl.core._asset_resolver import iter_fx_assets
+
+            for slice_idx, fx_chain in sorted(self.slice_fx.items()):
+                yield from iter_fx_assets(
+                    fx_chain, surface_prefix=f"BeatSlicer.slice_fx[{slice_idx}]"
+                )

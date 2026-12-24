@@ -53,6 +53,9 @@ PresetKind = Literal[
     "physical",
     "spectral_synth",
     "spectral",
+    "electric_piano",
+    "channel_strip",
+    "bus_strip",
 ]
 
 _FX_STAGE_VALIDATOR: Callable[[FXStageSpec], None] | None = None
@@ -91,6 +94,9 @@ ALLOWED_MIDI_FX_STAGES: frozenset[str] = frozenset(
         "note_filter",
         "cc_mapper",
         "euclidean_generator",
+        "quantize",
+        "groove",
+        "mpe_expression",
     }
 )
 
@@ -270,6 +276,10 @@ class Preset(BaseModel):
     cc_events: list[CCSpec] = Field(default_factory=list)
     pitch_bends: list[PitchBendSpec] = Field(default_factory=list)
     length_beats: float | None = Field(default=None, ge=0.0)
+    modulators: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    mod_routes: list[dict[str, Any]] = Field(default_factory=list)
+    midi_fx: list[MidiFXStageSpec] = Field(default_factory=list)
+    midi_fx_seed: int = 0
 
 
 RackLayerSpec.model_rebuild()

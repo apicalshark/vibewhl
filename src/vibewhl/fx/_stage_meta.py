@@ -13,6 +13,7 @@ from vibewhl.core.validation import ValidationIssue
 from vibewhl.fx import modular as _modular
 
 if TYPE_CHECKING:
+    from vibewhl.core.timeline import Timeline
     from vibewhl.fx.chain import FXChain
 
 
@@ -22,6 +23,8 @@ class ParallelFX:
     Each branch receives the same input buffer; outputs are summed with
     ``weights`` (default equal weights ``1/n``).  An empty branch is dry.
     """
+
+    _accepts_fx_context: bool = True
 
     def __init__(
         self,
@@ -115,6 +118,8 @@ class ParallelFX:
         buf: AudioBuffer,
         *,
         weight_curves: Mapping[int, np.ndarray] | None = None,
+        timeline: Timeline | None = None,
+        sidechain_trigger: AudioBuffer | None = None,
     ) -> AudioBuffer:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
@@ -128,9 +133,22 @@ class ParallelFX:
             if branch is None:
                 branch_out = buf.data
             elif hasattr(branch, "process") and callable(branch.process):
-                branch_out = (
-                    branch.process(AudioBuffer(buf.data.copy())).pad_or_trim(n).data
-                )
+                if getattr(branch, "_accepts_fx_context", False) or hasattr(
+                    branch, "_stages"
+                ):
+                    branch_out = (
+                        branch.process(
+                            AudioBuffer(buf.data.copy()),
+                            timeline=timeline,
+                            sidechain_trigger=sidechain_trigger,
+                        )
+                        .pad_or_trim(n)
+                        .data
+                    )
+                else:
+                    branch_out = (
+                        branch.process(AudioBuffer(buf.data.copy())).pad_or_trim(n).data
+                    )
             elif callable(branch):
                 raw_branch_out = branch(AudioBuffer(buf.data.copy()))
                 if not isinstance(raw_branch_out, AudioBuffer):

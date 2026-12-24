@@ -12,6 +12,7 @@ from typing import Any
 
 from vibewhl.theory._errors import (
     AssetNotFoundError,
+    CorruptAudioError,
     DSPExecutionError,
     LookupValidationError,
     ParameterValidationError,
@@ -112,6 +113,7 @@ class MissingDependencyError(SessionValidationError, RuntimeError):
 
 __all__ = [
     "AssetNotFoundError",
+    "CorruptAudioError",
     "DSPExecutionError",
     "LookupValidationError",
     "MissingDependencyError",

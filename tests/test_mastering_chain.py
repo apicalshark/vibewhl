@@ -9,9 +9,9 @@ import numpy as np
 import pytest
 from scipy import signal
 
+from vibewhl.assembly.session import Session
 from vibewhl.core.automation import AutomationLane, apply_width_curve
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.session import Session
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.master import (
     MASTER_LOOKS,

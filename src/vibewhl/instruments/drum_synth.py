@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
-from scipy.signal import butter, sosfilt
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments.protocol import (
     ExpressiveInstrumentMixin,
@@ -215,6 +216,8 @@ def _synth_drum_voice(
     hit_index: int = 0,
 ) -> np.ndarray:
     """Synthesize one mono float32 drum hit for ``patch``."""
+    from scipy.signal import butter, sosfilt
+
     vel_norm = float(np.clip(velocity, 1, 127)) / 127.0
     decay_s = max(0.015, float(patch.decay_ms) * 1e-3 * (0.75 + 0.35 * vel_norm))
     n = max(64, round((decay_s * 2.5 + 0.04) * sr))
@@ -323,12 +326,16 @@ class DrumSynth(ExpressiveInstrumentMixin):
     patches: dict[int, DrumSynthPatch] = field(default_factory=dict)
     gain_db: float = 0.0
     name: str = "drum_synth"
+    choke_groups: dict[int, int] = field(default_factory=dict)
+    pad_fx: dict[int, Any] = field(default_factory=dict)
+    pad_output_bus: dict[int, str] = field(default_factory=dict)
+    ds_patches: dict[int, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.model is not None:
             m = str(self.model).strip().lower()
             if m not in DRUM_SYNTH_MODELS:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Unknown DrumSynth model {self.model!r}. Valid: {', '.join(DRUM_SYNTH_MODELS)}"
                 )
             self.model = m  # type: ignore[assignment]
@@ -336,6 +343,110 @@ class DrumSynth(ExpressiveInstrumentMixin):
             self.patches = {
                 note: ds_patch(mdl) for note, mdl in DEFAULT_GM_MODEL_MAP.items()
             }
+
+    def load_ds_patch(self, pitch: int, path_or_text: str | Path) -> DrumSynth:
+        """Bind a DrumSynth v2.0 ``.ds`` file path or INI text to a MIDI pad ``pitch``."""
+        p_int = int(pitch)
+        if not (0 <= p_int <= 127):
+            raise ParameterValidationError(f"MIDI pitch must be in 0..127, got {pitch}")
+        self.ds_patches[p_int] = str(path_or_text)
+        return self
+
+    def set_choke_group(self, pitch: int, group: int) -> DrumSynth:
+        """Assign ``pitch`` to a mutually-exclusive choke group ID."""
+        self.choke_groups[int(pitch)] = int(group)
+        return self
+
+    def set_pad_fx(self, pitch: int, fx: Any) -> DrumSynth:
+        """Attach an ``FXChain`` or audio callable to a single drum pad."""
+        self.pad_fx[int(pitch)] = fx
+        return self
+
+    def multiout_targets(self) -> tuple[str, ...]:
+        """Return sorted unique explicit output bus names configured on pads."""
+        return tuple(sorted({str(v) for v in self.pad_output_bus.values() if v}))
+
+    @classmethod
+    def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
+        return {
+            "gain_db": ParameterSpec(
+                name="gain_db",
+                default=0.0,
+                min_value=-48.0,
+                max_value=24.0,
+                unit="dB",
+                description="Master output gain in dB",
+            ),
+            "tone_freq_hz": ParameterSpec(
+                name="tone_freq_hz",
+                default=55.0,
+                min_value=20.0,
+                max_value=8000.0,
+                unit="Hz",
+                description="Drum voice body oscillator base frequency",
+            ),
+            "tone_decay_ms": ParameterSpec(
+                name="tone_decay_ms",
+                default=180.0,
+                min_value=5.0,
+                max_value=4000.0,
+                unit="ms",
+                description="Drum voice body decay time",
+            ),
+            "pitch_env_semitones": ParameterSpec(
+                name="pitch_env_semitones",
+                default=24.0,
+                min_value=-48.0,
+                max_value=72.0,
+                unit="semitones",
+                description="Pitch envelope sweep depth",
+            ),
+            "pitch_decay_ms": ParameterSpec(
+                name="pitch_decay_ms",
+                default=35.0,
+                min_value=1.0,
+                max_value=1000.0,
+                unit="ms",
+                description="Pitch envelope decay time",
+            ),
+            "noise_level": ParameterSpec(
+                name="noise_level",
+                default=0.25,
+                min_value=0.0,
+                max_value=1.0,
+                description="Noise generator blend level",
+            ),
+            "noise_decay_ms": ParameterSpec(
+                name="noise_decay_ms",
+                default=120.0,
+                min_value=5.0,
+                max_value=4000.0,
+                unit="ms",
+                description="Noise envelope decay time",
+            ),
+            "noise_cutoff_hz": ParameterSpec(
+                name="noise_cutoff_hz",
+                default=4000.0,
+                min_value=100.0,
+                max_value=20000.0,
+                unit="Hz",
+                description="Noise filter cutoff frequency",
+            ),
+            "click_level": ParameterSpec(
+                name="click_level",
+                default=0.2,
+                min_value=0.0,
+                max_value=1.0,
+                description="Transient attack click level",
+            ),
+            "drive": ParameterSpec(
+                name="drive",
+                default=1.0,
+                min_value=0.5,
+                max_value=10.0,
+                description="Output saturation drive",
+            ),
+        }
 
     def _resolve_patch(self, pitch: int) -> DrumSynthPatch:
         if pitch in self.patches:
@@ -360,7 +471,7 @@ class DrumSynth(ExpressiveInstrumentMixin):
             )
         }
 
-    def render(
+    def _render_core(
         self,
         notes: Sequence[NoteEvent],
         *,
@@ -372,8 +483,9 @@ class DrumSynth(ExpressiveInstrumentMixin):
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
-    ) -> AudioBuffer:
-        del cc_events, pitch_bends, tuning
+        collect_stems: bool = False,
+        default_bus: str = "master",
+    ) -> dict[str, AudioBuffer]:
         tl = timeline if timeline is not None else Timeline(bpm=120.0)
         sr = SAMPLE_RATE
 
@@ -387,54 +499,173 @@ class DrumSynth(ExpressiveInstrumentMixin):
         else:
             total_s = 0.5
         total_samples = max(1, round(total_s * sr))
-        out = np.zeros((2, total_samples), dtype=np.float32)
 
         auto_map = dict(param_automation) if param_automation else {}
+        # Evaluate master gain_db automation if provided
+        gain_curve: np.ndarray | None = None
+        if "gain_db" in auto_map:
+            raw_g = auto_map["gain_db"]
+            if hasattr(raw_g, "evaluate"):
+                g_arr = np.asarray(raw_g.evaluate(tl, total_samples), dtype=np.float64)
+            elif isinstance(raw_g, np.ndarray):
+                g_arr = np.asarray(raw_g, dtype=np.float64).reshape(-1)
+                if g_arr.size < total_samples:
+                    g_arr = np.pad(g_arr, (0, total_samples - g_arr.size), mode="edge")
+                else:
+                    g_arr = g_arr[:total_samples]
+            else:
+                g_arr = np.full(total_samples, float(raw_g), dtype=np.float64)
+            gain_curve = np.power(10.0, g_arr / 20.0).astype(np.float32)
         master_gain = float(10.0 ** (float(self.gain_db) / 20.0))
 
-        for hit_idx, note in enumerate(notes):
+        # Index CC and pitch-bend events by beat for lookup at note onset
+        cc_sorted = sorted(cc_events or (), key=lambda c: float(c.beat))
+        pb_sorted = sorted(pitch_bends or (), key=lambda p: float(p.beat))
+
+        def _cc_at(controller: int, beat: float, default: int) -> int:
+            val = default
+            for ev in cc_sorted:
+                if float(ev.beat) > beat + 1e-9:
+                    break
+                if int(ev.controller) == controller:
+                    val = int(ev.value)
+            return val
+
+        def _pb_at(beat: float) -> float:
+            st = 0.0
+            for ev in pb_sorted:
+                if float(ev.beat) > beat + 1e-9:
+                    break
+                st = float(ev.semitones)
+            return st
+
+        # Sort notes chronologically so choke groups cut earlier hits cleanly
+        sorted_notes = sorted(
+            enumerate(notes), key=lambda pair: float(pair[1].start_beat)
+        )
+        # Precompute choke cut sample for each note index
+        choke_cut_sample: dict[int, int] = {}
+        if self.choke_groups:
+            last_in_group: dict[int, int] = {}
+            for order_i, (_, note) in enumerate(sorted_notes):
+                grp = self.choke_groups.get(int(note.pitch))
+                if grp is not None:
+                    if grp in last_in_group:
+                        prev_i = last_in_group[grp]
+                        choke_cut_sample[prev_i] = max(
+                            0, int(tl.beats_to_samples(float(note.start_beat)))
+                        )
+                    last_in_group[grp] = order_i
+
+        # Accumulate per-pad buffers so per-pad FX and multi-out stems work cleanly
+        pad_buffers: dict[int, np.ndarray] = {}
+        ds_cache: dict[str, AudioBuffer] = {}
+
+        for order_i, (hit_idx, note) in enumerate(sorted_notes):
             start_idx = max(0, int(tl.beats_to_samples(float(note.start_beat))))
             if start_idx >= total_samples:
                 continue
             pitch = int(note.pitch)
-            patch = self._resolve_patch(pitch)
-            # Check pad_<pitch>.* overrides in param_automation
-            overrides: dict[str, Any] = {}
-            prefix = f"pad_{pitch}."
-            for k, curve in auto_map.items():
-                if k.startswith(prefix):
-                    sub = k[len(prefix) :]
-                    val = (
-                        float(curve[min(start_idx, len(curve) - 1)])
-                        if hasattr(curve, "__len__")
-                        else float(curve)
-                    )
-                    if sub in (
-                        "pitch_hz",
-                        "decay_ms",
-                        "tone_hz",
-                        "snap",
-                        "noise_mix",
-                        "drive",
-                        "gain_db",
-                        "pan",
-                    ):
-                        overrides[sub] = val
-            if overrides:
-                d = patch.to_dict()
-                d.update(overrides)
-                patch = DrumSynthPatch.from_dict(d)
+            beat = float(note.start_beat)
 
-            mono = _synth_drum_voice(
-                patch,
-                velocity=int(note.velocity),
-                sr=sr,
-                hit_index=hit_idx,
-            )
-            seg_len = min(total_samples - start_idx, mono.shape[0])
-            if seg_len <= 0:
-                continue
-            seg = np.vstack([mono[:seg_len], mono[:seg_len]])
+            cc7 = _cc_at(7, beat, 127) / 127.0
+            cc11 = _cc_at(11, beat, 127) / 127.0
+            cc10 = (_cc_at(10, beat, 64) - 64.0) / 64.0
+            cc74 = _cc_at(74, beat, 64)
+            pb_st = _pb_at(beat)
+            tuning_ratio = 1.0
+            if tuning is not None and hasattr(tuning, "note_to_freq"):
+                et_hz = 440.0 * (2.0 ** ((pitch - 69.0) / 12.0))
+                t_hz = float(tuning.note_to_freq(pitch))
+                if et_hz > 0.0 and t_hz > 0.0:
+                    tuning_ratio = t_hz / et_hz
+
+            if pitch in self.ds_patches:
+                ds_src = self.ds_patches[pitch]
+                if ds_src not in ds_cache:
+                    from vibewhl.instruments.drumsynth import render_drumsynth
+
+                    ds_cache[ds_src] = render_drumsynth(ds_src)
+                ds_buf = ds_cache[ds_src]
+                vel_scale = 0.25 + 0.75 * (
+                    float(np.clip(note.velocity, 1, 127)) / 127.0
+                )
+                seg_len = min(total_samples - start_idx, ds_buf.num_samples)
+                if seg_len <= 0:
+                    continue
+                seg = (
+                    ds_buf.data[:, :seg_len] * np.float32(vel_scale * cc7 * cc11)
+                ).copy()
+                patch_pan = 0.0
+            else:
+                patch = self._resolve_patch(pitch)
+                overrides: dict[str, Any] = {}
+                prefix = f"pad_{pitch}."
+                for k, curve in auto_map.items():
+                    if k.startswith(prefix):
+                        sub = k[len(prefix) :]
+                        if hasattr(curve, "evaluate"):
+                            c_arr = np.asarray(curve.evaluate(tl, total_samples))
+                            val = float(c_arr[min(start_idx, c_arr.size - 1)])
+                        elif hasattr(curve, "__len__"):
+                            val = float(curve[min(start_idx, len(curve) - 1)])
+                        else:
+                            val = float(curve)
+                        if sub in (
+                            "pitch_hz",
+                            "decay_ms",
+                            "tone_hz",
+                            "snap",
+                            "noise_mix",
+                            "drive",
+                            "gain_db",
+                            "pan",
+                        ):
+                            overrides[sub] = val
+                if abs(pb_st) > 1e-4 or abs(tuning_ratio - 1.0) > 1e-4:
+                    base_p = float(overrides.get("pitch_hz", patch.pitch_hz))
+                    overrides["pitch_hz"] = (
+                        base_p * (2.0 ** (pb_st / 12.0)) * tuning_ratio
+                    )
+                if cc74 != 64:
+                    base_t = float(overrides.get("tone_hz", patch.tone_hz))
+                    overrides["tone_hz"] = float(
+                        np.clip(
+                            base_t * (2.0 ** ((cc74 - 64.0) / 32.0)), 120.0, sr * 0.45
+                        )
+                    )
+                if overrides:
+                    d = patch.to_dict()
+                    d.update(overrides)
+                    patch = DrumSynthPatch.from_dict(d)
+
+                mono = _synth_drum_voice(
+                    patch,
+                    velocity=int(note.velocity),
+                    sr=sr,
+                    hit_index=hit_idx,
+                )
+                seg_len = min(total_samples - start_idx, mono.shape[0])
+                if seg_len <= 0:
+                    continue
+                seg = np.vstack([mono[:seg_len], mono[:seg_len]]) * np.float32(
+                    cc7 * cc11
+                )
+                patch_pan = float(patch.pan)
+
+            # Apply choke group fade-out if a subsequent note in the same group triggers
+            cut_at = choke_cut_sample.get(order_i)
+            if cut_at is not None and cut_at < start_idx + seg_len:
+                rel_cut = max(0, cut_at - start_idx)
+                fade_n = min(rel_cut, max(1, round(0.005 * sr)))
+                if fade_n > 0:
+                    fade = np.linspace(1.0, 0.0, fade_n, dtype=np.float32)
+                    seg[:, rel_cut - fade_n : rel_cut] *= fade[np.newaxis, :]
+                seg = seg[:, :rel_cut]
+                seg_len = seg.shape[1]
+                if seg_len <= 0:
+                    continue
+
             _, expr_timbre, expr_pres, mod_x, mod_y = build_note_expression_curves(
                 note, prev_pitch=None, start_idx=start_idx, voice_len=seg_len, tl=tl
             )
@@ -446,13 +677,98 @@ class DrumSynth(ExpressiveInstrumentMixin):
                 mod_y_offset=mod_y,
                 resample_pitch=False,
             )
-            pan = float(np.clip(patch.pan + float(note.pan), -1.0, 1.0))
+            pan = float(np.clip(patch_pan + float(note.pan) + cc10, -1.0, 1.0))
             ang = (pan + 1.0) * (np.pi / 4.0)
-            seg[0] *= float(np.cos(ang)) * np.sqrt(2.0) * master_gain
-            seg[1] *= float(np.sin(ang)) * np.sqrt(2.0) * master_gain
-            out[:, start_idx : start_idx + seg_len] += seg
+            seg[0] *= float(np.cos(ang)) * np.sqrt(2.0)
+            seg[1] *= float(np.sin(ang)) * np.sqrt(2.0)
+            pbuf = pad_buffers.get(pitch)
+            if pbuf is None:
+                pbuf = np.zeros((2, total_samples), dtype=np.float32)
+                pad_buffers[pitch] = pbuf
+            pbuf[:, start_idx : start_idx + seg_len] += seg
 
-        return AudioBuffer(out, sr)
+        # Apply per-pad FX and sum into master or per-bus stems
+        stems: dict[str, np.ndarray] = {}
+        for pitch, pbuf in pad_buffers.items():
+            buf = AudioBuffer(pbuf, sr)
+            fx_stage = self.pad_fx.get(pitch)
+            if fx_stage is not None:
+                proc_fn = getattr(fx_stage, "process", fx_stage)
+                buf = proc_fn(buf).pad_or_trim(total_samples)
+            bus_key = (
+                self.pad_output_bus.get(pitch, default_bus) if collect_stems else "mix"
+            )
+            if bus_key not in stems:
+                stems[bus_key] = np.zeros((2, total_samples), dtype=np.float32)
+            stems[bus_key] += buf.data
+
+        if not stems:
+            key = default_bus if collect_stems else "mix"
+            stems[key] = np.zeros((2, total_samples), dtype=np.float32)
+
+        out_stems: dict[str, AudioBuffer] = {}
+        for k, arr in stems.items():
+            if gain_curve is not None:
+                arr = arr * gain_curve[np.newaxis, :]
+            elif abs(master_gain - 1.0) > 1e-6:
+                arr = arr * np.float32(master_gain)
+            out_stems[k] = AudioBuffer(arr, sr)
+        return out_stems
+
+    def render(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_beats: float | None = None,
+        duration_seconds: float | None = None,
+        tail_seconds: float = 0.5,
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+        tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+    ) -> AudioBuffer:
+        return self._render_core(
+            notes,
+            timeline=timeline,
+            duration_beats=duration_beats,
+            duration_seconds=duration_seconds,
+            tail_seconds=tail_seconds,
+            cc_events=cc_events,
+            pitch_bends=pitch_bends,
+            tuning=tuning,
+            param_automation=param_automation,
+            collect_stems=False,
+        )["mix"]
+
+    def render_stems(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_beats: float | None = None,
+        duration_seconds: float | None = None,
+        tail_seconds: float = 0.5,
+        default_bus: str = "master",
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+        tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+    ) -> dict[str, AudioBuffer]:
+        """Render drum pads grouped by ``pad_output_bus`` (fallback ``default_bus``)."""
+        return self._render_core(
+            notes,
+            timeline=timeline,
+            duration_beats=duration_beats,
+            duration_seconds=duration_seconds,
+            tail_seconds=tail_seconds,
+            cc_events=cc_events,
+            pitch_bends=pitch_bends,
+            tuning=tuning,
+            param_automation=param_automation,
+            collect_stems=True,
+            default_bus=default_bus,
+        )
 
     def inspect(self) -> dict[str, Any]:
         """Return read-only DrumSynth model and per-pitch patch metadata."""

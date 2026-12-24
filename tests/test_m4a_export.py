@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 from vibewhl import SAMPLE_RATE, AudioBuffer, Session
-from vibewhl.core import session as session_mod
+from vibewhl.assembly import session as session_mod
 
 
 def _sine_buffer(

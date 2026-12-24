@@ -24,11 +24,11 @@ from vibewhl import (
     Synth,
     Timeline,
 )
+from vibewhl.assembly.session import ValidationReport
 from vibewhl.core.automation import AutomationPoint
 from vibewhl.core.buffer import validate_m4a_export_options
 from vibewhl.core.modulation import LFO, EnvelopeFollower
 from vibewhl.core.presets import FXStageSpec, Preset
-from vibewhl.core.session import ValidationReport
 from vibewhl.fx.chain import SUPPORTED_FX_STAGES
 from vibewhl.fx.presets import build_fx_chain_from_preset
 from vibewhl.fx.reverb import shimmer_reverb, supermassive_reverb
@@ -137,7 +137,7 @@ def test_session_order_independence_add_track_before_add_bus(tmp_path: Path) -> 
     s = Session(bpm=120.0, bars=1.0)
     s.add_track("kick", _tone(1.0), bus="drums", sends={"hall": -12.0})
     s.add_bus("drums")
-    s.add_aux("hall", fx=FXChain().reverb(wet_level=0.3))
+    s.add_aux("hall", fx=FXChain().reverb(mix=0.3))
 
     report = s.validate()
     assert report.ok
@@ -246,7 +246,7 @@ def test_validate_m4a_export_options_and_session_render_fail_before_dsp(
         fx_ran = True
         return buf
 
-    import vibewhl.core.session as session_mod
+    import vibewhl.assembly.session as session_mod
 
     def _spy_master(*_args: object, **_kwargs: object) -> AudioBuffer:
         nonlocal master_ran

@@ -557,8 +557,27 @@ class _FXBuilders1Mixin(_FXChainMixinHost):
             raise ValueError(
                 "FXChain.lomm: cannot specify both 'mix' and legacy 'depth' parameters"
             )
-        return self.add_stage(
-            lambda b: _ext_fx.lomm(
+        if depth is not None:
+            warnings.warn(
+                "FXChain.lomm: 'depth' parameter is deprecated; use 'mix' instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+
+        def _apply_lomm(b: AudioBuffer) -> AudioBuffer:
+            if depth is not None:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", DeprecationWarning)
+                    return _ext_fx.lomm(
+                        b,
+                        depth=depth,
+                        mix=mix,
+                        low_hz=low_hz,
+                        high_hz=high_hz,
+                        up_ratio=up_ratio,
+                        down_ratio=down_ratio,
+                    )
+            return _ext_fx.lomm(
                 b,
                 depth=depth,
                 mix=mix,
@@ -567,7 +586,8 @@ class _FXBuilders1Mixin(_FXChainMixinHost):
                 up_ratio=up_ratio,
                 down_ratio=down_ratio,
             )
-        )
+
+        return self.add_stage(_apply_lomm)
 
     def dispersion(
         self,
@@ -603,11 +623,25 @@ class _FXBuilders1Mixin(_FXChainMixinHost):
             raise ValueError(
                 "FXChain.dispersion: cannot specify both 'mix' and legacy 'amount' parameters"
             )
-        return self.add_stage(
-            lambda b: _ext_fx.dispersion(
+        if amount is not None:
+            warnings.warn(
+                "FXChain.dispersion: 'amount' parameter is deprecated; use 'mix' instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+
+        def _apply_dispersion(b: AudioBuffer) -> AudioBuffer:
+            if amount is not None:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", DeprecationWarning)
+                    return _ext_fx.dispersion(
+                        b, freq_hz=freq_hz, stages=stages, amount=amount, mix=mix
+                    )
+            return _ext_fx.dispersion(
                 b, freq_hz=freq_hz, stages=stages, amount=amount, mix=mix
             )
-        )
+
+        return self.add_stage(_apply_dispersion)
 
     def frequency_shifter(
         self,

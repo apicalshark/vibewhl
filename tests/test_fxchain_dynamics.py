@@ -357,7 +357,7 @@ def test_zero_length_buffers_and_drum_bus_chain_and_backward_compat() -> None:
     t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
     tone = 0.25 * np.sin(2.0 * np.pi * 440.0 * t)
     buf = AudioBuffer(np.vstack([tone, tone]))
-    assert lomm(buf, depth=0.5).shape == buf.shape
+    assert lomm(buf, mix=0.5).shape == buf.shape
     assert FXChain().trance_gate(bpm=128.0, note="16n").process(buf).shape == buf.shape
 
     # Effect catalog exposes all 4 new stages

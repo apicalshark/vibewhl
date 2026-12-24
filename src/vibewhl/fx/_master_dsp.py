@@ -18,11 +18,12 @@ from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import (
     ANTI_DENORMAL_OFFSET,
     SILENCE_FLUSH_THRESHOLD,
+    oversampled_process,
     safe_lfilter,
     safe_sosfilt,
+    validate_oversample,
 )
 from vibewhl.core.errors import DSPExecutionError
-from vibewhl.fx.oversample import oversampled_process, validate_oversample
 
 _MASTER_BUS_FN: Callable[..., AudioBuffer] | None = None
 _SOFT_CLIP_RESOLVER: Callable[[], Callable[..., np.ndarray]] | None = None

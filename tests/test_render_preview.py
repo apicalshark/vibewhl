@@ -25,8 +25,8 @@ from vibewhl import (
     Timeline,
     measure_true_peak_dbtp,
 )
+from vibewhl.assembly.session import PreviewResult
 from vibewhl.core.modulation import LFO, EnvelopeFollower, MacroKnob
-from vibewhl.core.session import PreviewResult
 
 
 def _rms(buf: AudioBuffer) -> float:
@@ -129,7 +129,7 @@ def test_render_preview_preroll_preserves_reverb_tail_and_sidechain() -> None:
     hit_buf = _pulse_buf(tl, 24.0, hit_beats=[7.5], hit_dur_sec=0.1, freq_hz=440.0)
     session.add_aux(
         "hall",
-        fx=FXChain().convolution_reverb("concert_hall", wet=1.0, dry=0.0),
+        fx=FXChain().convolution_reverb("concert_hall", mix=1.0),
     )
     session.add_track("stab", hit_buf, sends={"hall": 0.0})
 
@@ -431,7 +431,7 @@ def test_render_preview_64_bar_4_track_performance() -> None:
 
     session.add_aux(
         "hall",
-        fx=FXChain().convolution_reverb("concert_hall", wet=1.0, dry=0.0),
+        fx=FXChain().convolution_reverb("concert_hall", mix=1.0),
     )
     session.add_track(
         "drums",
@@ -1020,8 +1020,8 @@ def test_build_preview_session_dataclass_field_parity() -> None:
     """Automatically fails if a future non-windowed field on Track, Bus, or Session is dropped by preview cloning."""
     from dataclasses import fields
 
+    from vibewhl.assembly.session import Bus, Track
     from vibewhl.core.midi_fx import MidiFXChain
-    from vibewhl.core.session import Bus, Track
 
     tl = Timeline(bpm=120.0)
     tone = _sine_buf(220.0, tl.bars_to_seconds(2.0), amp=0.25)
