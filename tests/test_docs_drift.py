@@ -322,6 +322,7 @@ def test_readme_cli_reference_executes_offline(
     assert commands, "Expected at least one vibewhl command in README.md CLI Reference"
 
     monkeypatch.chdir(tmp_path)
+    (tmp_path / "soundbanks").mkdir(exist_ok=True)
     monkeypatch.setenv("VIBEWHL_ASSETS_DIR", str(tmp_path / "soundbanks"))
     runner = CliRunner()
 
@@ -1056,4 +1057,65 @@ def test_spec_documented_module_symbols_exist_in_live_modules() -> None:
     assert not missing_symbols, (
         "SPEC.md documents symbols absent from their live modules:\n"
         + "\n".join(missing_symbols)
+    )
+
+
+def test_agent_guides_cover_all_cli_commands_subsystems_and_canonical_imports() -> None:
+    """AGENTS.md, SKILL.md, and README.md document every live CLI command, key studio subsystems, and canonical imports."""
+    root_cmd = typer_get_command(cli_app)
+    live_commands = sorted(getattr(root_cmd, "commands", {}).keys())
+    assert live_commands, "No live Typer CLI commands discovered"
+
+    guide_texts = {
+        "AGENTS.md": AGENTS_PATH.read_text(encoding="utf-8"),
+        "SKILL.md": SKILL_PATH.read_text(encoding="utf-8"),
+        "README.md": README_PATH.read_text(encoding="utf-8"),
+    }
+
+    # 1. Every live CLI command appears as `vibewhl <cmd>` in AGENTS.md, SKILL.md, and README.md.
+    missing_cmds: list[str] = []
+    for guide_name, text in guide_texts.items():
+        for cmd in live_commands:
+            if f"vibewhl {cmd}" not in text:
+                missing_cmds.append(f"{guide_name}: missing 'vibewhl {cmd}'")
+    assert not missing_cmds, "Undocumented CLI commands in agent guides:\n" + "\n".join(
+        missing_cmds
+    )
+
+    # 2. Key PR #200 & Wave 1-4 subsystems and canonical preset_for_role are documented in AGENTS.md and SKILL.md.
+    required_tokens = (
+        "preset_for_role",
+        "ControlRoomConfig",
+        "ReferenceABResult",
+        "RenderQueue",
+        "DrumSynth",
+        "separate_stems",
+        "replace_drums",
+        "collect_session_assets",
+        "relink_session_assets",
+    )
+    missing_tokens: list[str] = []
+    for guide_name in ("AGENTS.md", "SKILL.md"):
+        text = guide_texts[guide_name]
+        for tok in required_tokens:
+            if tok not in text:
+                missing_tokens.append(f"{guide_name}: missing '{tok}'")
+    assert not missing_tokens, (
+        "Missing studio subsystem/API tokens in agent guides:\n"
+        + "\n".join(missing_tokens)
+    )
+
+    # 3. Zero deprecated preset_for_role import paths in guides.
+    deprecated_preset_patterns = (
+        r"from\s+vibewhl\s+import\s+[^\n]*\bpreset_for_role\b",
+        r"from\s+vibewhl\.assembly(?:\.session)?\s+import\s+[^\n]*\bpreset_for_role\b",
+        r"vibewhl\.assembly\.preset_for_role\b",
+    )
+    dep_hits: list[str] = []
+    for guide_name, text in guide_texts.items():
+        for pat in deprecated_preset_patterns:
+            for m in re.finditer(pat, text):
+                dep_hits.append(f"{guide_name}: deprecated import {m.group(0)!r}")
+    assert not dep_hits, "Deprecated preset_for_role imports in guides:\n" + "\n".join(
+        dep_hits
     )

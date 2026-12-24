@@ -37,6 +37,9 @@ class _SessionInspectMixin(_SessionMixinHost):
                         "target": val.target or str(key),
                         "gain_db": val.gain_db,
                         "pre_fader": val.pre_fader,
+                        "tap": val.tap
+                        or ("pre_fader" if val.pre_fader else "post_fader"),
+                        "mute": bool(val.mute),
                         "sidechain_only": val.sidechain_only,
                         "pan": val.pan,
                     }
@@ -50,10 +53,14 @@ class _SessionInspectMixin(_SessionMixinHost):
                         entry["pan_r"] = val.pan_r
                     out[str(key)] = entry
                 elif hasattr(val, "target") and hasattr(val, "gain_db"):
+                    pf = bool(getattr(val, "pre_fader", False))
                     entry = {
                         "target": str(val.target),
                         "gain_db": float(val.gain_db),
-                        "pre_fader": bool(getattr(val, "pre_fader", False)),
+                        "pre_fader": pf,
+                        "tap": getattr(val, "tap", None)
+                        or ("pre_fader" if pf else "post_fader"),
+                        "mute": bool(getattr(val, "mute", False)),
                         "sidechain_only": bool(getattr(val, "sidechain_only", False)),
                         "pan": getattr(val, "pan", None),
                     }
@@ -70,16 +77,22 @@ class _SessionInspectMixin(_SessionMixinHost):
                     out[str(key)] = copy.deepcopy(val)
             return out
         if isinstance(sends, Sequence) and not isinstance(sends, (str, bytes)):
-            return [
-                {
-                    "target": getattr(val, "target", ""),
-                    "gain_db": float(getattr(val, "gain_db", 0.0)),
-                    "pre_fader": bool(getattr(val, "pre_fader", False)),
-                    "sidechain_only": bool(getattr(val, "sidechain_only", False)),
-                    "pan": getattr(val, "pan", None),
-                }
-                for val in sends
-            ]
+            seq_out: list[dict[str, Any]] = []
+            for val in sends:
+                pf = bool(getattr(val, "pre_fader", False))
+                seq_out.append(
+                    {
+                        "target": getattr(val, "target", ""),
+                        "gain_db": float(getattr(val, "gain_db", 0.0)),
+                        "pre_fader": pf,
+                        "tap": getattr(val, "tap", None)
+                        or ("pre_fader" if pf else "post_fader"),
+                        "mute": bool(getattr(val, "mute", False)),
+                        "sidechain_only": bool(getattr(val, "sidechain_only", False)),
+                        "pan": getattr(val, "pan", None),
+                    }
+                )
+            return seq_out
         return sends
 
     @classmethod
@@ -123,8 +136,13 @@ class _SessionInspectMixin(_SessionMixinHost):
                     tgt = val.get("target") or str(key)
                     gain = val.get("gain_db", 0.0)
                     tags: list[str] = []
-                    if val.get("pre_fader"):
+                    tap = val.get("tap")
+                    if tap == "pre_fx":
+                        tags.append("pre_fx")
+                    elif val.get("pre_fader") or tap == "pre_fader":
                         tags.append("pre")
+                    if val.get("mute"):
+                        tags.append("M")
                     if val.get("sidechain_only"):
                         tags.append("sc")
                     tag_s = f"({','.join(tags)})" if tags else ""
@@ -648,3 +666,88 @@ class _SessionInspectMixin(_SessionMixinHost):
                     ]
                 entries.append(entry)
         return entries
+
+    @staticmethod
+    def _compact_inspect_summary(summary: dict[str, Any]) -> dict[str, Any]:
+        """Return a deduplicated, compact session summary suitable for < 2 KB agent prompts."""
+        compact_tracks: dict[str, Any] = {}
+        for name, t in summary.get("tracks", {}).items():
+            ct: dict[str, Any] = {
+                "bus": t["bus"],
+                "fader_db": t["fader_db"],
+                "pan": t["pan"],
+            }
+            if t.get("trim_db"):
+                ct["trim_db"] = t["trim_db"]
+            if t.get("mute"):
+                ct["mute"] = True
+            if t.get("solo"):
+                ct["solo"] = True
+            if t.get("instrument"):
+                ct["instrument"] = t["instrument"]
+            if t.get("fx_stages"):
+                ct["fx_stages"] = t["fx_stages"]
+            if t.get("midi_fx_stages"):
+                ct["midi_fx_stages"] = t["midi_fx_stages"]
+            if t.get("sends"):
+                ct["sends"] = {
+                    k: (v["gain_db"] if isinstance(v, Mapping) else v)
+                    for k, v in t["sends"].items()
+                }
+            if t.get("clips"):
+                ct["clip_count"] = len(t["clips"])
+            compact_tracks[name] = ct
+
+        compact_buses: dict[str, Any] = {}
+        for name, b in summary.get("buses", {}).items():
+            cb: dict[str, Any] = {
+                "is_aux": b["is_aux"],
+                "fader_db": b["fader_db"],
+                "output_bus": b["output_bus"] or "master",
+            }
+            if b.get("mute"):
+                cb["mute"] = True
+            if b.get("fx_stages"):
+                cb["fx_stages"] = b["fx_stages"]
+            compact_buses[name] = cb
+
+        cr = summary.get("control_room", {})
+        compact_cr = {k: v for k, v in cr.items() if k != "fx_stage_details"}
+
+        out: dict[str, Any] = {
+            "title": summary["title"],
+            "bpm": summary["bpm"],
+            "bars": summary["bars"],
+            "beats_per_bar": summary["beats_per_bar"],
+            "duration_seconds": summary["duration_seconds"],
+            "tracks": compact_tracks,
+            "buses": compact_buses,
+            "master_gain_db": summary["master_gain_db"],
+            "master_fx_stages": summary["master_fx_stages"],
+            "control_room": compact_cr,
+            "reference": summary["reference"],
+        }
+        if summary.get("vca_groups"):
+            out["vca_groups"] = {
+                k: {"members": v["members"], "fader_db": v["fader_db"]}
+                for k, v in summary["vca_groups"].items()
+            }
+        if summary.get("sidechains"):
+            out["sidechains"] = summary["sidechains"]
+        if summary.get("post_master_fx_stages"):
+            out["post_master_fx_stages"] = summary["post_master_fx_stages"]
+        pl = summary.get("playlist", {})
+        compact_pl: dict[str, Any] = {}
+        if pl.get("sections"):
+            compact_pl["sections"] = [s["name"] for s in pl["sections"]]
+        if pl.get("key_map"):
+            compact_pl["key_map"] = pl["key_map"]
+        if pl.get("chord_lane"):
+            compact_pl["chord_count"] = len(pl["chord_lane"])
+        if compact_pl:
+            out["playlist"] = compact_pl
+        if "targets" in summary:
+            out["targets"] = summary["targets"]
+        if "pagination" in summary:
+            out["pagination"] = summary["pagination"]
+        return out

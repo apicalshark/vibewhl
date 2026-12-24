@@ -344,7 +344,7 @@ class GranularSynth(ExpressiveInstrumentMixin):
         lfo1_rate: float = 4.0,
         lfo1_waveform: str = "sine",
         lfo2_rate: float = 0.8,
-        lfo2_waveform: str = "tri",
+        lfo2_waveform: str = "triangle",
         aux_attack_s: float = 0.01,
         aux_decay_s: float = 0.25,
         aux_sustain: float = 0.0,

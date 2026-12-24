@@ -131,7 +131,7 @@ vibewhl doctor
 vibewhl sounds
 vibewhl sounds --category drums --query kick
 
-# List bundled starter SFZ patches and downloadable SF2/SFZ registries
+# List bundled starter SFZ patches and downloadable SF2/SFZ registries (supports --fields, --summary, --limit/--offset, --compact)
 vibewhl banks
 
 # List curated genre production palettes (orchestral, rock, jazz_lofi, electronic, etc.)
@@ -140,10 +140,10 @@ vibewhl genres
 # Inspect built-in instrument engines (25) and FXChain stages (136)
 vibewhl catalog
 vibewhl catalog reverb
-vibewhl catalog --summary --limit 10 --offset 0
+vibewhl catalog --summary --limit 10 --offset 0 --compact
 
 # Scaffold a starter project directory (writes my_track/song.py) and render it
-# (supports --delivery-preset, --format, --section, --bars, --tracks, --bypass-mastering, --master-look, --target-lufs, --ceiling-dbtp, --dry-run, --bus-stems, --report, --stem-diagnostics, --quiet; global --json, --compact, --debug)
+# (supports --delivery-preset, --format, --section, --bars, --tracks, --bypass-mastering, --master-look, --target-lufs, --ceiling-dbtp, --dry-run, --bus-stems, --report, --stem-diagnostics, --quiet; --json and --compact on every subcommand; --dry-run and --force overwrite guards on mutating commands)
 vibewhl init my_track
 vibewhl render my_track/song.py --delivery-preset spotify --dry-run
 vibewhl render my_track/song.py

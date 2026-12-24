@@ -18,9 +18,20 @@ from scipy.ndimage import median_filter
 from scipy.signal import istft, stft
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.errors import MissingDependencyError, ParameterValidationError
+from vibewhl.core.errors import (
+    MissingDependencyError,
+    ParameterValidationError,
+    TypeValidationError,
+    validate_finite_float,
+)
 
 StemMode = Literal["2stem", "4stem", "6stem"]
+
+STEM_MODES: dict[str, tuple[str, ...]] = {
+    "2stem": ("vocals", "accompaniment"),
+    "4stem": ("drums", "bass", "vocals", "other"),
+    "6stem": ("drums", "bass", "vocals", "guitar", "piano", "other"),
+}
 DrumClass = Literal["kick", "snare", "hat", "perc"]
 
 DRUM_CLASS_MIDI_NOTES: dict[DrumClass, int] = {
@@ -503,7 +514,21 @@ def register_stem_backend(name: str, backend: StemSeparationBackend) -> None:
     """Register a custom pluggable stem separation backend."""
     key = str(name).strip().lower()
     if not key:
-        raise ValueError("Stem backend name must be non-empty.")
+        raise ParameterValidationError(
+            "Stem backend name must be non-empty.",
+            parameter="name",
+            value=name,
+            hint="Pass a non-empty stem backend name string.",
+        )
+    if not hasattr(backend, "separate") or not callable(
+        getattr(backend, "separate", None)
+    ):
+        raise TypeValidationError(
+            f"Stem backend must implement callable .separate(), got {type(backend).__name__}.",
+            parameter="backend",
+            expected_type="StemSeparationBackend",
+            hint="Pass an object conforming to StemSeparationBackend.",
+        )
     _STEM_BACKENDS[key] = backend
 
 
@@ -512,7 +537,12 @@ def get_stem_backend(name: str = "dsp") -> StemSeparationBackend:
     key = str(name).strip().lower()
     if key not in _STEM_BACKENDS:
         valid = ", ".join(sorted(_STEM_BACKENDS))
-        raise ValueError(f"Unknown stem backend '{name}'. Available: {valid}")
+        raise ParameterValidationError(
+            f"Unknown stem backend '{name}'. Available: {valid}",
+            parameter="name",
+            value=name,
+            hint=f"Choose one of: {valid}.",
+        )
     return _STEM_BACKENDS[key]
 
 
@@ -524,7 +554,21 @@ def separate_stems(
     **kwargs: Any,
 ) -> StemSeparationResult:
     """Separate ``buf`` into 2 stems (vocals/accompaniment) or 4 stems (drums/bass/vocals/other)."""
+    if not isinstance(buf, AudioBuffer):
+        raise TypeValidationError(
+            f"buf must be an AudioBuffer, got {type(buf).__name__}.",
+            parameter="buf",
+            expected_type="AudioBuffer",
+            hint="Pass an AudioBuffer instance to separate_stems().",
+        )
     impl = get_stem_backend(backend) if isinstance(backend, str) else backend
+    if not hasattr(impl, "separate") or not callable(getattr(impl, "separate", None)):
+        raise TypeValidationError(
+            f"backend must be a registered backend name or StemSeparationBackend, got {type(backend).__name__}.",
+            parameter="backend",
+            expected_type="str | StemSeparationBackend",
+            hint="Pass 'dsp', 'librosa', 'neural', or a StemSeparationBackend instance.",
+        )
     return impl.separate(buf, mode=mode, **kwargs)
 
 
@@ -570,11 +614,24 @@ def analyze_drum_transients(
     sensitivity: float = 0.5,
 ) -> DrumTransientAnalysis:
     """Detect drum transients and classify each hit into kick/snare/hat/perc (pure NumPy/SciPy)."""
+    if not isinstance(buf, AudioBuffer):
+        raise TypeValidationError(
+            f"buf must be an AudioBuffer, got {type(buf).__name__}.",
+            parameter="buf",
+            value=type(buf).__name__,
+            hint="Pass an AudioBuffer instance to analyze_drum_transients().",
+        )
+    bpm_val = validate_finite_float("bpm", bpm, strictly_positive=True)
+    threshold_val = validate_finite_float("threshold_db", threshold_db)
+    min_gap_val = validate_finite_float("min_gap_ms", min_gap_ms, min_value=0.0)
+    sens_val = validate_finite_float(
+        "sensitivity", sensitivity, min_value=0.0, max_value=1.0
+    )
     sr = int(buf.sample_rate)
     mono = np.mean(_ensure_stereo(buf.data), axis=0).astype(np.float64)
     n_samples = mono.shape[0]
     dur_sec = n_samples / float(sr) if sr > 0 else 0.0
-    bpm_f = max(20.0, float(bpm))
+    bpm_f = max(20.0, bpm_val)
     if n_samples < 256:
         return DrumTransientAnalysis(
             hits=[], bpm=bpm_f, sample_rate=sr, duration_sec=dur_sec
@@ -591,12 +648,12 @@ def analyze_drum_transients(
             hits=[], bpm=bpm_f, sample_rate=sr, duration_sec=dur_sec
         )
 
-    sens = float(np.clip(sensitivity, 0.0, 1.0))
+    sens = float(np.clip(sens_val, 0.0, 1.0))
     # Adaptive local threshold
     flux_norm = flux / (np.max(flux) + 1e-12)
     flux_thresh = float(0.06 + (1.0 - sens) * 0.28)
-    amp_thresh = float(10.0 ** (float(threshold_db) / 20.0))
-    min_gap_frames = max(1, round((float(min_gap_ms) / 1000.0) * sr / hop))
+    amp_thresh = float(10.0 ** (threshold_val / 20.0))
+    min_gap_frames = max(1, round((min_gap_val / 1000.0) * sr / hop))
 
     peak_frames: list[int] = []
     last_frame = -min_gap_frames

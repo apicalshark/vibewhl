@@ -181,7 +181,7 @@ vibewhl/
 │       ├── _session_bounce.py      # In-place track bounce (`bounce_track`, `bounce_in_place`) and freeze-backed stems
 │       ├── _session_monitor.py     # Control Room monitoring (`ControlRoomConfig`, `set_control_room`, `set_reference`, `ReferenceABResult`)
 │       ├── _session_multiout.py    # Per-pad DrumKit and per-layer InstrumentRack multi-out routing (`render_live_multiout_stems`, `route_live_multiout_stems`, `validate_multiout_tracks`)
-│       └── _session_{buses,export,freeze,inspect,inspect_views,mix_graph,mix_helpers,mod_routes,models,modulation,preview,preview_window,render,render_export,ripple,routing,sections,snapshots,strips,targets,tracks,typing,validation,validation_helpers,variants}.py  # Modular Session mixin decomposition (25 additional internal modules; dual-pan `PanMode`, `VCAGroup`, `MixLinkGroup`, `MixSnapshot`, `MixVariant`)
+│       └── _session_{buses,export,freeze,inspect,inspect_text,inspect_views,mix_graph,mix_helpers,mod_routes,models,modulation,preview,preview_window,render,render_export,ripple,routing,sections,snapshots,strips,targets,tracks,typing,validation,validation_helpers,variants}.py  # Modular Session mixin decomposition (26 additional internal modules; dual-pan `PanMode`, `VCAGroup`, `MixLinkGroup`, `MixSnapshot`, `MixVariant`)
 └── tests/
     ├── test_core_fx.py
     ├── test_instruments.py

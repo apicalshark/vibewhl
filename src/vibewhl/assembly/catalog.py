@@ -197,8 +197,13 @@ def _stage_param_meta(fn: Any, desc: Any) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for item in raw:
         pname = item["name"]
-        if pname in ("enabled", "stage_mix"):
+        if pname in ("enabled", "stage_mix") and desc.name not in (
+            "frequency_split",
+            "mid_side",
+        ):
             continue
+        if pname == "stage_mix" and item.get("range") is None:
+            item["range"] = [0.0, 1.0]
         if (
             pname == "mix"
             and not desc.has_internal_mix
@@ -697,6 +702,7 @@ def modulator_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
 
 def export_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     """Return structured metadata for audio export formats, configs, metadata tags, and dithering."""
+    from vibewhl.core._wildcards import ALLOWED_WILDCARDS
     from vibewhl.core.dither import (
         _FLOAT_SUBTYPES,
         _SUBTYPE_BIT_DEPTHS,
@@ -854,6 +860,16 @@ def export_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "presets": sorted(_SUBTYPE_BIT_DEPTHS),
             "parameters": _param_meta(dither_for_subtype),
             "description": _first_doc(dither_for_subtype),
+        },
+        "ExportWildcards": {
+            "name": "ExportWildcards",
+            "kind": "export_wildcards",
+            "category": "wildcards",
+            "tags": ["export", "wildcards", "filename", "template"],
+            "presets": sorted(ALLOWED_WILDCARDS),
+            "allowed_wildcards": sorted(ALLOWED_WILDCARDS),
+            "parameters": [],
+            "description": "Supported export filename wildcard tokens ($project, $track, $bus, $region, $variant, $tempo, $date, $format, $samplerate, $bitdepth).",
         },
     }
 
@@ -1120,13 +1136,13 @@ def subsystem_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             category="mixing",
             tags=("monitor", "control-room", "reference", "ab", "dim", "mono"),
             symbol_refs=(
-                ("vibewhl.assembly._session_monitor", "ControlRoomConfig"),
-                ("vibewhl.assembly._session_monitor", "ReferenceABResult"),
+                ("vibewhl.assembly", "ControlRoomConfig"),
+                ("vibewhl.assembly", "ReferenceABResult"),
                 ("vibewhl.assembly", "Session.set_control_room"),
                 ("vibewhl.assembly", "Session.set_reference"),
                 ("vibewhl.assembly", "Session.compare_ab"),
             ),
-            description="Control Room monitoring (dim, mono, polarity, monitor FX) and loudness-matched A/B reference comparison.",
+            description="Control Room monitoring (dim, mono, monitor FX) and loudness-matched A/B reference comparison.",
         ),
     )
 
@@ -1168,6 +1184,7 @@ class CatalogRegistry:
             "export_config",
             "export_metadata",
             "export_function",
+            "export_wildcards",
             "dither_mode",
             "dither_function",
         ),

@@ -400,6 +400,16 @@ def validate_session_preflight_fields(
                         message=str(exc),
                         hint="Use a valid MASTER_LOOKS name, MasterLook, or FXChain.",
                     )
+            if getattr(var, "filename_template", None) is not None:
+                from vibewhl.assembly._session_validation_helpers import (
+                    validate_wildcard_template_helper,
+                )
+
+                validate_wildcard_template_helper(
+                    var.filename_template,
+                    location=f"{loc}.filename_template",
+                    report=report,
+                )
 
     return resolved_preset, eff_lufs_f, eff_ceil_f
 
@@ -598,6 +608,29 @@ def validate_session_exports(
                         "Pass an ExportMetadata, a mapping with supported keys "
                         "(album, artist, bpm, comment, title), or None."
                     ),
+                )
+
+        from vibewhl.assembly._session_validation_helpers import (
+            validate_wildcard_template_helper,
+        )
+        from vibewhl.core._wildcards import has_wildcards
+
+        raw_export_cfgs = (
+            [exports]
+            if isinstance(exports, ExportConfig)
+            else (
+                [c for c in exports if isinstance(c, ExportConfig)]
+                if isinstance(exports, Sequence)
+                and not isinstance(exports, (str, bytes))
+                else []
+            )
+        )
+        for idx, cfg in enumerate(raw_export_cfgs):
+            if cfg.filename is not None and has_wildcards(str(cfg.filename)):
+                validate_wildcard_template_helper(
+                    cfg.filename,
+                    location=f"export.exports[{idx}].filename",
+                    report=report,
                 )
 
         try:

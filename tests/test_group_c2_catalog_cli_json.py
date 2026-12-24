@@ -194,7 +194,7 @@ def test_cli_compact_summary_fields_limit_offset_and_sounds_cleanup() -> None:
     for entry in proj["subsystems"].values():
         assert set(entry.keys()) == {"name", "kind", "preset_count"}
 
-    # --summary, --limit, --offset on banks
+    # --summary, --limit, --offset on banks returns pagination envelope
     res_banks = runner.invoke(
         app,
         ["--compact", "banks", "--summary", "--limit", "2", "--offset", "0", "--json"],
@@ -202,8 +202,13 @@ def test_cli_compact_summary_fields_limit_offset_and_sounds_cleanup() -> None:
     assert res_banks.exit_code == 0, res_banks.output
     bank_lines = [ln for ln in res_banks.output.splitlines() if ln.strip()]
     assert len(bank_lines) == 1
-    banks_data = json.loads(bank_lines[0])
+    banks_envelope = json.loads(bank_lines[0])
+    assert "items" in banks_envelope and "pagination" in banks_envelope
+    banks_data = banks_envelope["items"]
     assert len(banks_data) <= 2
+    assert banks_envelope["pagination"]["returned"] == len(banks_data)
+    assert banks_envelope["pagination"]["offset"] == 0
+    assert banks_envelope["pagination"]["limit"] == 2
     for info in banks_data.values():
         assert set(info.keys()) == {
             "tier",

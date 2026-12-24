@@ -615,9 +615,20 @@ if __name__ == "__main__":
         script_path.write_text(script_text, encoding="utf-8")
 
     elif src.suffix.lower() in (".mid", ".midi"):
+        from vibewhl.core.errors import CorruptAudioError
         from vibewhl.core.midi_io import import_midi
 
-        midi_data = import_midi(src)
+        try:
+            midi_data = import_midi(src)
+        except CorruptAudioError:
+            raise
+        except Exception as exc:
+            raise CorruptAudioError(
+                f"Unreadable or corrupt MIDI file '{src}': {exc}",
+                path=str(src),
+                location="scaffold_from_source",
+                hint="Provide a valid Standard MIDI File (.mid/.midi).",
+            ) from exc
         source_kind = "midi"
         target_dir.mkdir(parents=True, exist_ok=True)
         assets_dir.mkdir(parents=True, exist_ok=True)

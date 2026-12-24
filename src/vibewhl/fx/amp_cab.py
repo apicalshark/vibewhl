@@ -555,7 +555,28 @@ def cabinet_ir(
         return AudioBuffer(buf.data.copy())
 
     if ir_path is not None:
-        ir_buf = AudioBuffer.load_wav(ir_path)
+        from vibewhl.core._asset_resolver import resolve_asset_path
+        from vibewhl.core.errors import CorruptAudioError
+
+        resolved_ir = resolve_asset_path(
+            ir_path,
+            asset_type="ir",
+            source_surface="cabinet_ir",
+            must_exist=True,
+        )
+        assert resolved_ir is not None
+        try:
+            ir_buf = AudioBuffer.load_wav(resolved_ir)
+        except Exception as exc:
+            from vibewhl.core.errors import VibewhlError
+
+            if isinstance(exc, VibewhlError):
+                raise
+            raise CorruptAudioError(
+                f"Failed to load cabinet IR '{resolved_ir}': {exc}",
+                path=str(resolved_ir),
+                hint="Provide a valid WAV impulse response file.",
+            ) from exc
         if ir_buf.num_samples == 0:
             return AudioBuffer(buf.data.copy())
         ir = ir_buf.data.astype(np.float64, copy=True)

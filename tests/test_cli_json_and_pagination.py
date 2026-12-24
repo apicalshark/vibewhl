@@ -318,8 +318,8 @@ def test_catalog_text_full_kind_and_json() -> None:
     assert res_bad_kind.exit_code == 2
     assert "Invalid --kind" in res_bad_kind.output
 
-    # Full JSON output matches live instrument_catalog() and effect_catalog()
-    res_json = runner.invoke(cli.app, ["catalog", "--json"])
+    # Full JSON output (--full) matches live instrument_catalog() and effect_catalog()
+    res_json = runner.invoke(cli.app, ["catalog", "--full", "--json"])
     assert res_json.exit_code == 0, res_json.output
     data = json.loads(res_json.output)
     assert data["instruments"] == json.loads(json.dumps(instrument_catalog()))

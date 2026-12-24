@@ -2965,11 +2965,13 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         *,
         scale: Annotated[
             float,
-            Param(unit="ratio", description="Velocity multiplier"),
+            Param(min=0.0, max=4.0, unit="ratio", description="Velocity multiplier"),
         ] = 1.0,
         offset: Annotated[
             int,
             Param(
+                min=-127,
+                max=127,
                 unit="velocity",
                 description="Signed velocity offset added after scaling",
             ),
@@ -3031,7 +3033,7 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         *,
         scale: Annotated[
             float,
-            Param(unit="ratio", description="Duration multiplier"),
+            Param(min=0.01, max=16.0, unit="ratio", description="Duration multiplier"),
         ] = 1.0,
         fixed_beats: Annotated[
             float | None,
@@ -3043,7 +3045,12 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         ] = None,
         add_beats: Annotated[
             float,
-            Param(unit="beats", description="Signed duration offset in beats"),
+            Param(
+                min=-16.0,
+                max=16.0,
+                unit="beats",
+                description="Signed duration offset in beats",
+            ),
         ] = 0.0,
         min_beats: Annotated[
             float | None,
@@ -3490,6 +3497,8 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         scale: Annotated[
             float,
             Param(
+                min=-4.0,
+                max=4.0,
                 unit="ratio",
                 description="Linear scale factor applied after curve shaping",
             ),
@@ -3598,7 +3607,12 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         ] = 16,
         rotation: Annotated[
             int,
-            Param(unit="steps", description="Cyclic step rotation offset"),
+            Param(
+                min=-256,
+                max=256,
+                unit="steps",
+                description="Cyclic step rotation offset",
+            ),
         ] = 0,
         step_beats: Annotated[
             float,

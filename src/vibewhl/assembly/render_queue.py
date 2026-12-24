@@ -12,7 +12,39 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from vibewhl.core.errors import AssetNotFoundError, ParameterValidationError
+from vibewhl.core.errors import (
+    AssetNotFoundError,
+    ParameterValidationError,
+    validate_optional_finite_float,
+)
+from vibewhl.core.export import ExportFormat
+
+_ALLOWED_RENDER_JOB_KEYS: frozenset[str] = frozenset(
+    {
+        "script",
+        "out",
+        "name",
+        "format",
+        "delivery_preset",
+        "master_look",
+        "target_lufs",
+        "ceiling_dbtp",
+        "bypass_mastering",
+        "bus_stems",
+        "report",
+        "stem_diagnostics",
+        "tail_mode",
+        "sections",
+        "section",
+        "bars",
+        "tracks",
+        "click_track",
+        "click_gain_db",
+        "count_in_bars",
+        "allow_external_paths",
+        "dry_run",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -33,6 +65,13 @@ class RenderJob:
     stem_diagnostics: bool | None = None
     tail_mode: Literal["cut", "leave", "wrap"] | None = None
     sections: bool | tuple[str, ...] | None = None
+    section: str | None = None
+    bars: str | None = None
+    tracks: tuple[str, ...] | None = None
+    click_track: bool | None = None
+    click_gain_db: float | None = None
+    count_in_bars: int | None = None
+    allow_external_paths: bool = False
     dry_run: bool = False
 
     def __post_init__(self) -> None:
@@ -43,6 +82,37 @@ class RenderJob:
             self.sections, (str, bytes)
         ):
             object.__setattr__(self, "sections", tuple(str(s) for s in self.sections))
+        if isinstance(self.tracks, Sequence) and not isinstance(
+            self.tracks, (str, bytes)
+        ):
+            object.__setattr__(self, "tracks", tuple(str(t) for t in self.tracks))
+        if self.section is not None and self.bars is not None:
+            raise ParameterValidationError(
+                "RenderJob cannot combine 'section' and 'bars'.",
+                parameter="section",
+                value=self.section,
+                hint="Specify either 'section' or 'bars', not both.",
+            )
+        try:
+            parsed_fmt = ExportFormat.parse(self.format)
+        except Exception as exc:
+            raise ParameterValidationError(
+                f"Unsupported RenderJob.format {self.format!r}: {exc}",
+                parameter="format",
+                value=self.format,
+                hint="Use a supported format: wav, flac, aiff, ogg, mp3, or m4a.",
+            ) from exc
+        object.__setattr__(self, "format", parsed_fmt.value)
+        object.__setattr__(
+            self,
+            "target_lufs",
+            validate_optional_finite_float("RenderJob.target_lufs", self.target_lufs),
+        )
+        object.__setattr__(
+            self,
+            "ceiling_dbtp",
+            validate_optional_finite_float("RenderJob.ceiling_dbtp", self.ceiling_dbtp),
+        )
         if self.tail_mode is not None and self.tail_mode not in (
             "cut",
             "leave",
@@ -52,6 +122,7 @@ class RenderJob:
                 f"Unsupported RenderJob.tail_mode {self.tail_mode!r}.",
                 parameter="tail_mode",
                 value=self.tail_mode,
+                hint="Use one of: cut, leave, wrap.",
             )
 
     @property
@@ -63,6 +134,17 @@ class RenderJob:
         cls, data: Mapping[str, Any], *, base_dir: Path | None = None
     ) -> RenderJob:
         """Construct a :class:`RenderJob` from a JSON/YAML mapping."""
+        unknown_keys = sorted(
+            str(k) for k in data if str(k) not in _ALLOWED_RENDER_JOB_KEYS
+        )
+        if unknown_keys:
+            raise ParameterValidationError(
+                f"Unknown RenderJob field(s): {', '.join(unknown_keys)}. "
+                f"Allowed: {', '.join(sorted(_ALLOWED_RENDER_JOB_KEYS))}.",
+                parameter="job",
+                value=unknown_keys,
+                hint="Remove unknown keys from the render queue job definition.",
+            )
         if "script" not in data or not str(data["script"]).strip():
             raise ParameterValidationError(
                 "RenderJob mapping requires a non-empty 'script' field.",
@@ -115,15 +197,11 @@ class RenderJob:
                 if data.get("master_look") is not None
                 else None
             ),
-            target_lufs=(
-                float(data["target_lufs"])
-                if data.get("target_lufs") is not None
-                else None
+            target_lufs=validate_optional_finite_float(
+                "RenderJob.target_lufs", data.get("target_lufs")
             ),
-            ceiling_dbtp=(
-                float(data["ceiling_dbtp"])
-                if data.get("ceiling_dbtp") is not None
-                else None
+            ceiling_dbtp=validate_optional_finite_float(
+                "RenderJob.ceiling_dbtp", data.get("ceiling_dbtp")
             ),
             bypass_mastering=(
                 bool(data["bypass_mastering"])
@@ -141,6 +219,31 @@ class RenderJob:
             ),
             tail_mode=data.get("tail_mode"),
             sections=sections_val,
+            section=(str(data["section"]) if data.get("section") is not None else None),
+            bars=str(data["bars"]) if data.get("bars") is not None else None,
+            tracks=(
+                tuple(str(t).strip() for t in data["tracks"].split(",") if t.strip())
+                if isinstance(data.get("tracks"), str)
+                else (
+                    tuple(str(t) for t in data["tracks"])
+                    if isinstance(data.get("tracks"), Sequence)
+                    else None
+                )
+            ),
+            click_track=(
+                bool(data["click_track"])
+                if data.get("click_track") is not None
+                else None
+            ),
+            click_gain_db=validate_optional_finite_float(
+                "RenderJob.click_gain_db", data.get("click_gain_db")
+            ),
+            count_in_bars=(
+                int(data["count_in_bars"])
+                if data.get("count_in_bars") is not None
+                else None
+            ),
+            allow_external_paths=bool(data.get("allow_external_paths", False)),
             dry_run=bool(data.get("dry_run", False)),
         )
 
@@ -159,7 +262,7 @@ class RenderJobResult:
     payload: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "name": self.name,
             "script": self.script,
             "status": self.status,
@@ -168,6 +271,9 @@ class RenderJobResult:
             "duration_sec": round(self.duration_sec, 4),
             "error": self.error,
         }
+        if self.payload:
+            out["payload"] = self.payload
+        return out
 
 
 @dataclass(frozen=True)
@@ -239,6 +345,22 @@ def _build_render_cli_args(job: RenderJob, *, force_dry_run: bool) -> list[str]:
         cmd.append("--all-sections")
     elif isinstance(job.sections, tuple) and job.sections:
         cmd.extend(["--sections", ",".join(job.sections)])
+    if job.section is not None:
+        cmd.extend(["--section", job.section])
+    if job.bars is not None:
+        cmd.extend(["--bars", job.bars])
+    if job.tracks:
+        cmd.extend(["--tracks", ",".join(job.tracks)])
+    if job.click_track is True:
+        cmd.append("--click-track")
+    elif job.click_track is False:
+        cmd.append("--no-click-track")
+    if job.click_gain_db is not None:
+        cmd.extend(["--click-gain-db", str(job.click_gain_db)])
+    if job.count_in_bars is not None:
+        cmd.extend(["--count-in-bars", str(job.count_in_bars)])
+    if job.allow_external_paths:
+        cmd.append("--allow-external-paths")
     if force_dry_run or job.dry_run:
         cmd.append("--dry-run")
     return cmd
@@ -268,25 +390,34 @@ def _execute_isolated_job(job: RenderJob, *, force_dry_run: bool) -> RenderJobRe
     is_dry = force_dry_run or job.dry_run
 
     payload: dict[str, Any] = {}
-    if proc.stdout.strip():
+    for raw_stream in (proc.stdout, proc.stderr):
+        text = raw_stream.strip()
+        if not text:
+            continue
         try:
-            parsed = json.loads(proc.stdout)
-            if isinstance(parsed, dict):
-                payload = parsed
+            parsed = json.loads(text)
         except json.JSONDecodeError:
-            payload = {}
+            continue
+        if isinstance(parsed, dict):
+            payload = parsed
+            break
 
     if proc.returncode != 0:
-        err_msg = (
-            (
-                payload.get("error", {}).get("message")
-                if isinstance(payload.get("error"), dict)
-                else None
+        err_field = payload.get("error")
+        msg_field = payload.get("message")
+        err_msg: str | None = None
+        if isinstance(err_field, dict) and err_field.get("message"):
+            err_msg = str(err_field["message"])
+        elif isinstance(msg_field, str) and msg_field.strip():
+            err_msg = msg_field.strip()
+        elif isinstance(err_field, str) and err_field.strip():
+            err_msg = err_field.strip()
+        if not err_msg:
+            err_msg = (
+                proc.stderr.strip()
+                or proc.stdout.strip()
+                or f"Exit code {proc.returncode}"
             )
-            or proc.stderr.strip()
-            or proc.stdout.strip()
-            or f"Exit code {proc.returncode}"
-        )
         return RenderJobResult(
             name=job.display_name,
             script=str(job.script),
@@ -341,15 +472,39 @@ class RenderQueue:
                 f"Render queue manifest not found: {p}",
                 path=str(p),
             )
-        raw_text = p.read_text(encoding="utf-8")
+        try:
+            raw_text = p.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ParameterValidationError(
+                f"Failed to read render queue manifest '{p}': {exc}",
+                parameter="manifest",
+                value=str(p),
+                hint="Ensure the manifest file is readable UTF-8 JSON or YAML.",
+            ) from exc
         suffix = p.suffix.lower()
         data: Any
         if suffix in (".yaml", ".yml"):
             import yaml
 
-            data = yaml.safe_load(raw_text)
+            try:
+                data = yaml.safe_load(raw_text)
+            except yaml.YAMLError as exc:
+                raise ParameterValidationError(
+                    f"Malformed YAML in render queue manifest '{p}': {exc}",
+                    parameter="manifest",
+                    value=str(p),
+                    hint="Fix the YAML syntax in the render queue manifest.",
+                ) from exc
         elif suffix == ".json":
-            data = json.loads(raw_text)
+            try:
+                data = json.loads(raw_text)
+            except json.JSONDecodeError as exc:
+                raise ParameterValidationError(
+                    f"Malformed JSON in render queue manifest '{p}': {exc}",
+                    parameter="manifest",
+                    value=str(p),
+                    hint="Fix the JSON syntax in the render queue manifest.",
+                ) from exc
         else:
             # Try JSON first, fall back to YAML
             try:
@@ -357,7 +512,15 @@ class RenderQueue:
             except json.JSONDecodeError:
                 import yaml
 
-                data = yaml.safe_load(raw_text)
+                try:
+                    data = yaml.safe_load(raw_text)
+                except yaml.YAMLError as exc:
+                    raise ParameterValidationError(
+                        f"Malformed JSON/YAML in render queue manifest '{p}': {exc}",
+                        parameter="manifest",
+                        value=str(p),
+                        hint="Fix the JSON or YAML syntax in the render queue manifest.",
+                    ) from exc
 
         if isinstance(data, Mapping) and "jobs" in data:
             raw_jobs = data["jobs"]

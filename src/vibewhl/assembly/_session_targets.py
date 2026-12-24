@@ -369,8 +369,13 @@ class _SessionTargetsMixin(_SessionMixinHost):
                 "volume_db",
                 "level",
                 "pan",
+                "pan_l",
+                "pan_left",
+                "pan_r",
+                "pan_right",
                 "width",
                 "stereo_width",
+                "mute",
             }
             default_stage_names = (
                 set(

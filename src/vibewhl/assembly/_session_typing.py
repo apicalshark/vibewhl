@@ -71,6 +71,7 @@ class _SessionMixinHost:
     # Cross-mixin helper constants (implemented on sibling mixins).
     _PARAM_FADER: ClassVar[frozenset[str]]
     _PARAM_GAIN: ClassVar[frozenset[str]]
+    _PARAM_MUTE: ClassVar[frozenset[str]]
     _PARAM_PAN: ClassVar[frozenset[str]]
     _PARAM_PAN_L: ClassVar[frozenset[str]]
     _PARAM_PAN_R: ClassVar[frozenset[str]]
@@ -109,6 +110,10 @@ class _SessionMixinHost:
         raise NotImplementedError
 
     def _canonical_owner_prefix(self, owner_kind: str, owner: str) -> str:
+        raise NotImplementedError
+
+    @staticmethod
+    def _compact_inspect_summary(summary: dict[str, Any]) -> dict[str, Any]:
         raise NotImplementedError
 
     def _collect_fx_targets(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:

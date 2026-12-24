@@ -267,3 +267,180 @@ def validate_export_options_helper(
             message=str(exc),
             hint="Use one of: full, downsampled, none.",
         )
+
+
+def validate_channel_delays_and_offsets_helper(session: Any, report: Any) -> None:
+    """Validate finite channel delay_ms on tracks/buses and integer offset_samples on tracks."""
+    for kind, mapping in (("track", session.tracks), ("bus", session.buses)):
+        label = "Track" if kind == "track" else "Bus"
+        for name, obj in mapping.items():
+            delay_val = getattr(obj, "delay_ms", 0.0)
+            try:
+                validate_finite_float(
+                    f"{label}.delay_ms",
+                    delay_val,
+                    location=f"{kind}:{name}.delay_ms",
+                )
+            except ParameterValidationError as exc:
+                report.add_error(
+                    code="invalid_channel_delay",
+                    location=f"{kind}:{name}.delay_ms",
+                    message=str(exc),
+                    hint=f"Set {label}.delay_ms to a finite float in milliseconds.",
+                )
+            if kind == "track":
+                off = getattr(obj, "offset_samples", 0)
+                if isinstance(off, bool) or not isinstance(off, int):
+                    report.add_error(
+                        code="invalid_offset_samples",
+                        location=f"track:{name}.offset_samples",
+                        message=f"Track '{name}'.offset_samples must be an int, got {off!r}.",
+                        hint="Set Track.offset_samples to an integer sample offset.",
+                    )
+
+
+def validate_control_room_helper(session: Any, report: Any) -> None:
+    """Validate Session.control_room dim_db finiteness and FXChain."""
+    from vibewhl.fx.chain import FXChain
+
+    cr = getattr(session, "_control_room", None)
+    if cr is None:
+        return
+    try:
+        validate_finite_float(
+            "ControlRoomConfig.dim_db",
+            cr.dim_db,
+            location="control_room.dim_db",
+        )
+    except ParameterValidationError as exc:
+        report.add_error(
+            code="invalid_control_room_dim_db",
+            location="control_room.dim_db",
+            message=str(exc),
+            hint="Set control_room.dim_db to a finite dB value (e.g. -12.0 or 0.0).",
+        )
+    if cr.fx is not None:
+        if isinstance(cr.fx, FXChain):
+            report.extend(cr.fx.validate(location="control_room.fx"))
+        else:
+            report.add_error(
+                code="invalid_control_room_fx",
+                location="control_room.fx",
+                message=(
+                    "ControlRoomConfig.fx must be an FXChain or None, "
+                    f"got {type(cr.fx).__name__}."
+                ),
+                hint="Pass an FXChain instance or None for control_room.fx.",
+            )
+
+
+def validate_audio_clips_helper(
+    track_name: str,
+    clips: Any,
+    report: Any,
+) -> None:
+    """Preflight-validate AudioClip numeric fields, file sources, and per-clip FXChains."""
+    from pathlib import Path
+
+    from vibewhl.core._asset_resolver import resolve_asset_path
+    from vibewhl.core.playlist import AudioClip
+    from vibewhl.fx.chain import FXChain
+
+    for idx, clip in enumerate(clips):
+        if not isinstance(clip, AudioClip) or clip.mute:
+            continue
+        loc = f"track:{track_name}.clips[{idx}]"
+        checks: tuple[tuple[str, Any, float | None, float | None, bool, bool], ...] = (
+            ("start_beat", clip.start_beat, 0.0, None, False, False),
+            ("trim_start_sec", clip.trim_start_sec, 0.0, None, False, False),
+            ("trim_end_sec", clip.trim_end_sec, 0.0, None, False, True),
+            ("gain_db", clip.gain_db, None, None, False, False),
+            ("pan", clip.pan, -1.0, 1.0, False, False),
+            ("fade_in_ms", clip.fade_in_ms, 0.0, None, False, False),
+            ("fade_out_ms", clip.fade_out_ms, 0.0, None, False, False),
+            ("stretch_rate", clip.stretch_rate, None, None, True, False),
+            ("pitch_semitones", clip.pitch_semitones, None, None, False, False),
+            ("fx_tail_sec", clip.fx_tail_sec, 0.0, None, False, False),
+            ("length_beats", clip.length_beats, None, None, True, True),
+        )
+        for field_name, val, min_v, max_v, pos, opt in checks:
+            try:
+                fn = validate_optional_finite_float if opt else validate_finite_float
+                fn(
+                    f"AudioClip.{field_name}",
+                    val,
+                    min_value=min_v,
+                    max_value=max_v,
+                    strictly_positive=pos,
+                    location=f"{loc}.{field_name}",
+                )
+            except ParameterValidationError as exc:
+                report.add_error(
+                    code="invalid_audio_clip",
+                    location=f"{loc}.{field_name}",
+                    message=str(exc),
+                    hint=f"Set AudioClip.{field_name} to a valid finite number.",
+                )
+        if (
+            clip.trim_end_sec is not None
+            and isinstance(clip.trim_start_sec, (int, float))
+            and isinstance(clip.trim_end_sec, (int, float))
+            and float(clip.trim_end_sec) <= float(clip.trim_start_sec)
+        ):
+            report.add_error(
+                code="invalid_audio_clip",
+                location=f"{loc}.trim_end_sec",
+                message=(
+                    f"AudioClip trim_end_sec ({clip.trim_end_sec}) must be greater than "
+                    f"trim_start_sec ({clip.trim_start_sec})."
+                ),
+                hint="Set trim_end_sec > trim_start_sec or leave trim_end_sec=None.",
+            )
+        if isinstance(clip.source, (str, Path)):
+            src_path = Path(clip.source)
+            if not src_path.is_file():
+                try:
+                    resolve_asset_path(src_path, must_exist=True)
+                except Exception as exc:  # noqa: BLE001 - asset resolution error
+                    report.add_error(
+                        code="missing_audio_clip_source",
+                        location=f"{loc}.source",
+                        message=f"AudioClip source file not found: {clip.source!r} ({exc}).",
+                        hint="Provide an existing audio file path or an AudioBuffer.",
+                    )
+        if isinstance(clip.fx, FXChain):
+            report.extend(clip.fx.validate(location=f"{loc}.fx"))
+
+
+def validate_wildcard_template_helper(
+    template: Any,
+    *,
+    location: str,
+    report: Any,
+) -> None:
+    """Validate a wildcard export filename template via resolve_wildcard_template."""
+    from vibewhl.core._wildcards import WildcardContext, resolve_wildcard_template
+
+    if template is None:
+        return
+    ctx = WildcardContext(
+        project="project",
+        track="track",
+        bus="bus",
+        region="region",
+        variant="variant",
+        tempo=120.0,
+        date="2026-01-01",
+        format="wav",
+        samplerate=48000,
+        bitdepth="24bit",
+    )
+    try:
+        resolve_wildcard_template(template, ctx)
+    except ParameterValidationError as exc:
+        report.add_error(
+            code="invalid_wildcard_template",
+            location=location,
+            message=str(exc),
+            hint="Use only allowed wildcard tokens ($project, $track, $bus, $region, $variant, $tempo, $date, $format, $samplerate, $bitdepth) without path traversal.",
+        )

@@ -2,6 +2,7 @@
 
 import math
 import re
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from vibewhl.assembly._session_models import (
@@ -28,14 +29,20 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
         self,
         owner: str | None = None,
         include_aliases: bool = False,
+        *,
+        category: str | Sequence[str] | None = None,
+        search: str | None = None,
+        compact: bool = False,
+        offset: int = 0,
+        limit: int | None = None,
     ) -> list[dict[str, Any]]:
         """Enumerate valid canonical modulation targets for tracks, buses, master, post-master FX, and modulators.
 
         Every returned ``target`` string resolves cleanly in ``Session._resolve_target()``.
         Pass ``owner`` (e.g. ``"lead"``, ``"track:lead"``, ``"bus:drums"``, ``"master"``,
-        ``"post_master"``, ``"post_master_fx"``, ``"mod"``, ``"mod:lfo1"``)
-        to filter results to a specific owner, and ``include_aliases=True`` to include
-        accepted parameter aliases.
+        ``"post_master"``, ``"post_master_fx"``, ``"mod"``, ``"mod:lfo1"``),
+        ``category``, or ``search`` to filter results, ``compact=True`` for minimal
+        ``{target, base}`` dicts, and ``offset``/``limit`` to paginate.
         """
         filter_kind: str | None = None
         filter_name: str | None = None
@@ -77,36 +84,32 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
 
         targets: list[dict[str, Any]] = []
 
-        # 1. Track targets
-        for name, track in self.tracks.items():
-            if not _matches("track", name):
-                continue
-            prefix = self._canonical_owner_prefix("track", name)
+        def _append_channel_and_sends(
+            owner_kind: str, name: str, obj: Any, gain_base: float
+        ) -> str:
+            prefix = self._canonical_owner_prefix(owner_kind, name)
             channel_specs = (
-                (
-                    "trim_db",
-                    float(track.trim_db),
-                    sorted(self._PARAM_TRIM - {"trim_db"}),
-                ),
-                (
-                    "gain_db",
-                    float(track.gain_db),
-                    sorted(self._PARAM_GAIN - {"gain_db"}),
-                ),
+                ("trim_db", float(obj.trim_db), sorted(self._PARAM_TRIM - {"trim_db"})),
+                ("gain_db", gain_base, sorted(self._PARAM_GAIN - {"gain_db"})),
                 (
                     "fader_db",
-                    float(track.fader_db),
+                    float(obj.fader_db),
                     sorted(self._PARAM_FADER - {"fader_db"}),
                 ),
-                ("pan", float(track.pan), sorted(self._PARAM_PAN - {"pan"})),
-                ("pan_l", float(track.pan_l), sorted(self._PARAM_PAN_L - {"pan_l"})),
-                ("pan_r", float(track.pan_r), sorted(self._PARAM_PAN_R - {"pan_r"})),
-                ("width", float(track.width), sorted(self._PARAM_WIDTH - {"width"})),
+                ("pan", float(obj.pan), sorted(self._PARAM_PAN - {"pan"})),
+                ("pan_l", float(obj.pan_l), sorted(self._PARAM_PAN_L - {"pan_l"})),
+                ("pan_r", float(obj.pan_r), sorted(self._PARAM_PAN_R - {"pan_r"})),
+                ("width", float(obj.width), sorted(self._PARAM_WIDTH - {"width"})),
+                (
+                    "mute",
+                    1.0 if bool(obj.mute) else 0.0,
+                    sorted(self._PARAM_MUTE - {"mute"}),
+                ),
             )
             for cat, base_val, aliases in channel_specs:
                 entry: dict[str, Any] = {
                     "target": f"{prefix}.{cat}",
-                    "owner_kind": "track",
+                    "owner_kind": owner_kind,
                     "owner": name,
                     "category": cat,
                     "param": cat,
@@ -117,10 +120,10 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                     entry["target_aliases"] = [f"{prefix}.{a}" for a in aliases]
                 targets.append(entry)
 
-            for send_target, route in _normalize_sends(track.sends).items():
+            for send_target, route in _normalize_sends(obj.sends).items():
                 entry = {
                     "target": f"{prefix}.send:{send_target}",
-                    "owner_kind": "track",
+                    "owner_kind": owner_kind,
                     "owner": name,
                     "category": "send",
                     "param": send_target,
@@ -136,7 +139,7 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 targets.append(entry)
                 pan_entry: dict[str, Any] = {
                     "target": f"{prefix}.send_pan:{send_target}",
-                    "owner_kind": "track",
+                    "owner_kind": owner_kind,
                     "owner": name,
                     "category": "send_pan",
                     "param": send_target,
@@ -149,13 +152,20 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                     pan_entry["aliases"] = []
                     pan_entry["target_aliases"] = [f"{prefix}.send_pan.{send_target}"]
                 targets.append(pan_entry)
+            return prefix
 
+        # 1. Track targets
+        for name, track in self.tracks.items():
+            if not _matches("track", name):
+                continue
+            prefix = _append_channel_and_sends(
+                "track", name, track, float(track.gain_db)
+            )
             targets.extend(
                 self._collect_fx_targets(
                     "track", name, track.fx, include_aliases=include_aliases
                 )
             )
-
             synth_defaults = self._synth_parameter_defaults(track)
             if synth_defaults:
                 for param_name in synth_defaults:
@@ -183,71 +193,7 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
         for name, bus in self.buses.items():
             if not _matches("bus", name):
                 continue
-            prefix = self._canonical_owner_prefix("bus", name)
-            channel_specs = (
-                ("trim_db", float(bus.trim_db), sorted(self._PARAM_TRIM - {"trim_db"})),
-                (
-                    "gain_db",
-                    float(bus.fader_db),
-                    sorted(self._PARAM_GAIN - {"gain_db"}),
-                ),
-                (
-                    "fader_db",
-                    float(bus.fader_db),
-                    sorted(self._PARAM_FADER - {"fader_db"}),
-                ),
-                ("pan", float(bus.pan), sorted(self._PARAM_PAN - {"pan"})),
-                ("pan_l", float(bus.pan_l), sorted(self._PARAM_PAN_L - {"pan_l"})),
-                ("pan_r", float(bus.pan_r), sorted(self._PARAM_PAN_R - {"pan_r"})),
-                ("width", float(bus.width), sorted(self._PARAM_WIDTH - {"width"})),
-            )
-            for cat, base_val, aliases in channel_specs:
-                entry = {
-                    "target": f"{prefix}.{cat}",
-                    "owner_kind": "bus",
-                    "owner": name,
-                    "category": cat,
-                    "param": cat,
-                    "base": self._json_safe(base_val),
-                }
-                if include_aliases:
-                    entry["aliases"] = aliases
-                    entry["target_aliases"] = [f"{prefix}.{a}" for a in aliases]
-                targets.append(entry)
-
-            for send_target, route in _normalize_sends(bus.sends).items():
-                entry = {
-                    "target": f"{prefix}.send:{send_target}",
-                    "owner_kind": "bus",
-                    "owner": name,
-                    "category": "send",
-                    "param": send_target,
-                    "send_target": send_target,
-                    "base": self._json_safe(float(route.gain_db)),
-                }
-                if include_aliases:
-                    entry["aliases"] = []
-                    entry["target_aliases"] = [
-                        f"{prefix}.send.{send_target}",
-                        f"{prefix}.sends:{send_target}",
-                    ]
-                targets.append(entry)
-                pan_entry = {
-                    "target": f"{prefix}.send_pan:{send_target}",
-                    "owner_kind": "bus",
-                    "owner": name,
-                    "category": "send_pan",
-                    "param": send_target,
-                    "send_target": send_target,
-                    "base": self._json_safe(
-                        float(route.pan) if route.pan is not None else 0.0
-                    ),
-                }
-                if include_aliases:
-                    pan_entry["aliases"] = []
-                    pan_entry["target_aliases"] = [f"{prefix}.send_pan.{send_target}"]
-                targets.append(pan_entry)
-
+            _append_channel_and_sends("bus", name, bus, float(bus.fader_db))
             targets.extend(
                 self._collect_fx_targets(
                     "bus", name, bus.fx, include_aliases=include_aliases
@@ -340,22 +286,67 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                     entry["target_aliases"] = [f"mod:{mod_name}.{a}" for a in aliases]
                 targets.append(entry)
 
+        if category is not None:
+            cats = (
+                {category.strip().lower()}
+                if isinstance(category, str)
+                else {str(c).strip().lower() for c in category}
+            )
+            targets = [t for t in targets if str(t.get("category", "")).lower() in cats]
+        if search is not None and str(search).strip():
+            needle = str(search).strip().lower()
+            targets = [
+                t
+                for t in targets
+                if needle in str(t.get("target", "")).lower()
+                or needle in str(t.get("param", "")).lower()
+                or needle in str(t.get("owner", "")).lower()
+            ]
+        start = max(0, int(offset))
+        if limit is not None:
+            targets = targets[start : start + max(0, int(limit))]
+        elif start > 0:
+            targets = targets[start:]
+        if compact:
+            return [{"target": t["target"], "base": t["base"]} for t in targets]
         return targets
 
-    def inspect(self, include_targets: bool = False) -> dict[str, Any]:
+    def inspect(
+        self,
+        include_targets: bool = False,
+        *,
+        sections: Sequence[str] | None = None,
+        tracks: Sequence[str] | None = None,
+        buses: Sequence[str] | None = None,
+        compact: bool = False,
+        offset: int = 0,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
         """Return a structured, read-only session summary (ADR 0008 introspection).
 
         Covers Timeline/tempo, Meter Map, Tuning System, Tracks with
         instruments/clips/FX stages and structured details, Playlist
-        clips/Sections/Chord Lane, and Bus/Aux routing with sidechains.
-        Existing keys and types are preserved; pass ``include_targets=True``
-        to embed ``self.list_targets()``.
+        clips/Sections/Chord Lane/Key Map, Control Room, Reference, and Bus/Aux
+        routing. Pass ``compact=True``, ``sections=[...]``, ``tracks=[...]``,
+        ``buses=[...]``, or ``offset``/``limit`` for targeted or < 2 KB views.
         """
         from vibewhl.assembly._session_multiout import is_live_multiout_track
 
+        track_filter = (
+            {tracks}
+            if isinstance(tracks, str)
+            else ({str(x) for x in tracks} if tracks is not None else None)
+        )
+        bus_filter = (
+            {buses}
+            if isinstance(buses, str)
+            else ({str(x) for x in buses} if buses is not None else None)
+        )
         tl = self.timeline
-        tracks: dict[str, Any] = {}
+        tracks_out: dict[str, Any] = {}
         for name, t in self.tracks.items():
+            if track_filter is not None and name not in track_filter:
+                continue
             multiout_info: dict[str, Any] | None = None
             if is_live_multiout_track(t) and t.instrument is not None:
                 inst_mo = t.instrument
@@ -363,7 +354,7 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                     "targets": list(inst_mo.multiout_targets()),
                     "sends": self._json_safe(inst_mo.multiout_sends()),
                 }
-            tracks[name] = {
+            tracks_out[name] = {
                 "trim_db": self._json_safe(t.trim_db),
                 "gain_db": self._json_safe(t.gain_db),
                 "fader_db": self._json_safe(t.fader_db),
@@ -505,7 +496,7 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 else {"beats_per_bar": self.beats_per_bar, "changes": []}
             ),
             "tuning_system": self._tuning_for_inspect(self.tuning),
-            "tracks": tracks,
+            "tracks": tracks_out,
             "buses": {
                 name: {
                     "is_aux": b.is_aux,
@@ -533,6 +524,7 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                     "fx_stage_details": self._fx_stage_details(b.fx),
                 }
                 for name, b in self.buses.items()
+                if bus_filter is None or name in bus_filter
             },
             "vca_groups": {
                 name: {
@@ -578,6 +570,7 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 "dim_db": self._json_safe(self.control_room.dim_db),
                 "mono": bool(self.control_room.mono),
                 "fx_stages": self._fx_stage_names(self.control_room.fx),
+                "fx_stage_details": self._fx_stage_details(self.control_room.fx),
             },
             "reference": {
                 "loaded": self.reference_audio is not None,
@@ -597,6 +590,17 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                     }
                     for s in self.playlist.sections.sections
                 ],
+                "key_map": [
+                    {
+                        "start_beat": self._json_safe(float(km.start_beat)),
+                        "tonic": km.tonic,
+                        "mode": km.mode,
+                        "label": km.label,
+                    }
+                    for km in getattr(
+                        getattr(self.playlist, "key_map", None), "markers", ()
+                    )
+                ],
                 "chord_lane": [
                     {
                         "start_beat": self._json_safe(float(b.start_beat)),
@@ -610,8 +614,35 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 ],
             },
         }
+        start = max(0, int(offset))
+        if limit is not None or start > 0:
+            t_items = list(summary["tracks"].items())
+            total_t = len(t_items)
+            end = start + max(0, int(limit)) if limit is not None else total_t
+            paged = dict(t_items[start:end])
+            summary["tracks"] = paged
+            summary["pagination"] = {
+                "offset": start,
+                "limit": int(limit) if limit is not None else None,
+                "total_tracks": total_t,
+                "returned_tracks": len(paged),
+                "has_more": end < total_t,
+            }
         if include_targets:
-            summary["targets"] = self.list_targets()
+            summary["targets"] = self.list_targets(
+                compact=compact,
+                offset=start if (limit is not None or start > 0) else 0,
+                limit=limit,
+            )
+        if compact:
+            summary = self._compact_inspect_summary(summary)
+        if sections is not None:
+            want = (
+                {sections} if isinstance(sections, str) else {str(s) for s in sections}
+            )
+            summary = {
+                k: v for k, v in summary.items() if k in want or k == "pagination"
+            }
         return summary
 
     @staticmethod
@@ -630,140 +661,11 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
 
     def inspect_text(self) -> str:
         """Return a compact, human-readable text summary of ``self.inspect()``."""
-        info = self.inspect()
-        meter_changes = info["meter_map"]["changes"]
-        if not meter_changes:
-            meter_s = f"{info['beats_per_bar']}/4"
-        elif len(meter_changes) == 1 and meter_changes[0]["bar"] == 0:
-            mc = meter_changes[0]
-            meter_s = f"{mc['numerator']}/{mc['denominator']}"
-        else:
-            meter_s = ", ".join(
-                f"{mc['numerator']}/{mc['denominator']}@bar{mc['bar']}"
-                for mc in meter_changes
-            )
-        pan_law_s = (
-            f" | pan_law={info['pan_law']}"
-            if info.get("pan_law") and info["pan_law"] != "-3db_compensated"
-            else ""
+        from vibewhl.assembly._session_inspect_text import format_session_inspect_text
+
+        return format_session_inspect_text(
+            self.inspect(),
+            format_fx_stages=self._format_fx_stages_text,
+            format_track_line=self._format_track_line_text,
+            format_bus_line=self._format_bus_line_text,
         )
-        lines = [
-            (
-                f"Session '{info['title']}' | {info['bpm']:.1f} BPM | {info['bars']} bars "
-                f"({meter_s}, {info['duration_seconds']:.2f}s){pan_law_s}"
-            )
-        ]
-        tuning_info = info["tuning_system"]
-        if tuning_info.get("status") != "default":
-            details = []
-            if "scale_size" in tuning_info:
-                details.append(f"{tuning_info['scale_size']}-note")
-            if "reference_hz" in tuning_info:
-                details.append(f"ref={tuning_info['reference_hz']:.1f}Hz")
-            detail_s = f" ({', '.join(details)})" if details else ""
-            lines.append(f"Tuning: {tuning_info['name']}{detail_s}")
-        tempo_pts = info.get("tempo_points") or []
-        if len(tempo_pts) > 1 or (
-            len(tempo_pts) == 1
-            and abs(float(tempo_pts[0][1]) - float(info["bpm"])) > 1e-6
-        ):
-            tempo_s = ", ".join(
-                f"{float(b):.1f}->{float(bpm_v):.1f}" for b, bpm_v in tempo_pts
-            )
-            lines.append(f"Tempo changes: {tempo_s}")
-        if info["tracks"]:
-            lines.append(f"Tracks ({len(info['tracks'])}):")
-            for name, t in info["tracks"].items():
-                lines.append(
-                    self._format_track_line_text(name, t, self._format_fx_stages_text)
-                )
-        if info["buses"]:
-            lines.append(f"Buses ({len(info['buses'])}):")
-            for name, b in info["buses"].items():
-                lines.append(
-                    self._format_bus_line_text(name, b, self._format_fx_stages_text)
-                )
-        if info.get("vca_groups"):
-            lines.append(f"VCA Groups ({len(info['vca_groups'])}):")
-            for vname, v in info["vca_groups"].items():
-                vflags = []
-                if v["mute"]:
-                    vflags.append("M")
-                if v["solo"]:
-                    vflags.append("S")
-                vflag_s = f" [{','.join(vflags)}]" if vflags else ""
-                lines.append(
-                    f"  - {vname}: fader={v['fader_db']:+.1f}dB "
-                    f"members={v['members']}{vflag_s}"
-                )
-        if info["sidechains"]:
-            lines.append(
-                "Sidechains: "
-                + ", ".join(
-                    f"{s['trigger']}->{s['target']} ({s['ratio']}:1)"
-                    for s in info["sidechains"]
-                )
-            )
-        if info.get("modulators"):
-            lines.append(
-                "Modulators: "
-                + ", ".join(
-                    f"{mname}({mdata['class']})"
-                    for mname, mdata in info["modulators"].items()
-                )
-            )
-        if info["modulations"]:
-            lines.append(f"Modulations ({len(info['modulations'])}):")
-            for m in info["modulations"]:
-                src_lbl = (
-                    f"{m['source_name']}:{m['source']}"
-                    if m.get("source_name")
-                    else str(m["source"])
-                )
-                dis_s = " [disabled]" if not m.get("enabled", True) else ""
-                lines.append(
-                    f"  - [{m['owner']}] {src_lbl} -> {m['target']} "
-                    f"(depth={m['depth']}, mode={m['mode']}){dis_s}"
-                )
-        if info["playlist"]["sections"]:
-            lines.append(
-                "Sections: "
-                + ", ".join(
-                    f"{s['name']}@{s['start_beat']:.1f}..{s['end_beat']:.1f}"
-                    + (" [M]" if s.get("mute") else "")
-                    for s in info["playlist"]["sections"]
-                )
-            )
-        if info["playlist"].get("take_lanes"):
-            lines.append(
-                "Take Lanes: "
-                + ", ".join(
-                    f"{tname}({ln['takes']} takes, {ln['comp_regions']} regions"
-                    + (", M" if ln.get("mute") else "")
-                    + ")"
-                    for tname, ln in info["playlist"]["take_lanes"].items()
-                )
-            )
-        if info["playlist"]["chord_lane"]:
-            lines.append(
-                "Chords: "
-                + ", ".join(
-                    f"{c['chord']}@{c['start_beat']:.1f}..{c['end_beat']:.1f}"
-                    for c in info["playlist"]["chord_lane"]
-                )
-            )
-        lines.append(
-            f"Master: gain={info['master_gain_db']:+.1f} dB, width={info['master_width']:.2f}"
-        )
-        if info["master_fx_stages"]:
-            master_labels = self._format_fx_stages_text(
-                info["master_fx_stages"], info.get("master_fx_stage_details", [])
-            )
-            lines.append(f"Master FX: {master_labels}")
-        if info["post_master_fx_stages"]:
-            post_labels = self._format_fx_stages_text(
-                info["post_master_fx_stages"],
-                info.get("post_master_fx_stage_details", []),
-            )
-            lines.append(f"Post-Master FX: {post_labels}")
-        return "\n".join(lines)

@@ -53,7 +53,11 @@ from vibewhl.assets import (
     plan_assets,
     summarize_asset_plan,
 )
-from vibewhl.core.errors import ParameterValidationError, VibewhlError
+from vibewhl.core.errors import (
+    AssetNotFoundError,
+    ParameterValidationError,
+    VibewhlError,
+)
 from vibewhl.instruments.genres import (
     GENRE_PALETTES,
     ensure_genre_banks,
@@ -87,6 +91,7 @@ class CLIError:
     error_code: str
     category: Literal[
         "invalid_argument",
+        "validation",
         "file_not_found",
         "file_exists",
         "corrupt_audio",
@@ -100,6 +105,13 @@ class CLIError:
     file: str | None = None
     line: int | None = None
     issues: list[dict[str, Any]] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dictionary for this error envelope."""
+        data = asdict(self)
+        if data.get("issues") is None:
+            data.pop("issues", None)
+        return data
 
     def to_json(self) -> str:
         """Serialize the error envelope to a compact JSON string."""
@@ -228,10 +240,15 @@ def _get_cli_state(ctx: typer.Context | None) -> _CLIState:
     return state
 
 
-def _enable_json_if_requested(ctx: typer.Context | None, local_json: bool) -> bool:
+def _enable_json_if_requested(
+    ctx: typer.Context | None, local_json: bool, *, compact: bool = False
+) -> bool:
     state = _get_cli_state(ctx)
     if local_json:
         state.json_out = True
+    if compact:
+        state.compact = True
+        _set_compact_json(True)
     return state.json_out
 
 
@@ -407,6 +424,7 @@ def _map_exception_to_cli_error(exc: Exception) -> tuple[CLIError, CLIExitCode]:
 
     from vibewhl.core.errors import (
         AssetNotFoundError,
+        CorruptAudioError,
         DSPExecutionError,
         MissingDependencyError,
         SessionValidationError,
@@ -429,6 +447,10 @@ def _map_exception_to_cli_error(exc: Exception) -> tuple[CLIError, CLIExitCode]:
                 "runtime_error",
             ] = "file_not_found"
             exit_code = CLIExitCode.FILE_NOT_FOUND
+        elif isinstance(exc, CorruptAudioError):
+            err_code = "CORRUPT_AUDIO"
+            category = "corrupt_audio"
+            exit_code = CLIExitCode.CORRUPT_AUDIO
         elif isinstance(exc, DSPExecutionError):
             err_code = (exc.code or "DSP_EXECUTION_ERROR").upper()
             category = "runtime_error"
@@ -1286,9 +1308,15 @@ def doctor(
     json_out: Annotated[
         bool, typer.Option("--json", help="Print structured JSON health report.")
     ] = False,
+    compact: Annotated[
+        bool,
+        typer.Option(
+            "--compact", help="Emit single-line compact JSON without indentation."
+        ),
+    ] = False,
 ) -> None:
     """Verify native DSP wheels, Faust JIT, soundbanks, and optional accelerator health."""
-    use_json = _enable_json_if_requested(ctx, json_out)
+    use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
     checks = _run_doctor_checks()
     has_required_failure = any(
         check.required and check.status == "fail" for check in checks
@@ -1349,8 +1377,21 @@ def init(
     force: Annotated[
         bool, typer.Option("-f", "--force", help="Overwrite existing files if present.")
     ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Preview planned scaffolded files without writing to disk.",
+        ),
+    ] = False,
     json_out: Annotated[
         bool, typer.Option("--json", help="Print structured JSON output.")
+    ] = False,
+    compact: Annotated[
+        bool,
+        typer.Option(
+            "--compact", help="Emit single-line compact JSON without indentation."
+        ),
     ] = False,
 ) -> None:
     """Scaffold an offline starter Session script or import from MIDI/DAWproject/stems."""
@@ -1360,7 +1401,7 @@ def init(
         scaffold_session,
     )
 
-    use_json = _enable_json_if_requested(ctx, json_out)
+    use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
     if list_templates_flag:
         entries = list_templates()
         if use_json:
@@ -1372,6 +1413,29 @@ def init(
                 f"  {entry['name']:<15} [{entry['category']}] "
                 f"{entry['bpm']:g} BPM - {entry['description']}"
             )
+        return
+
+    if dry_run:
+        planned_script = directory / "song.py"
+        if planned_script.exists() and not force:
+            raise FileExistsError(
+                f"Target script already exists: {planned_script}. Pass --force to overwrite."
+            )
+        if from_source is not None and not from_source.exists():
+            raise AssetNotFoundError(
+                f"Import source not found: {from_source}", path=str(from_source)
+            )
+        dry_info: dict[str, Any] = {
+            "dry_run": True,
+            "script_path": str(planned_script),
+            "template": None if from_source is not None else template,
+            "from_source": str(from_source) if from_source is not None else None,
+            "would_overwrite": planned_script.exists(),
+        }
+        if use_json:
+            _emit_json(dry_info)
+            return
+        typer.echo(f"[dry-run] Would scaffold Session script: {planned_script}")
         return
 
     if from_source is not None:
@@ -1708,74 +1772,21 @@ def render(
     json_out: Annotated[
         bool, typer.Option("--json", help="Print structured JSON output.")
     ] = False,
+    compact: Annotated[
+        bool,
+        typer.Option(
+            "--compact", help="Emit single-line compact JSON without indentation."
+        ),
+    ] = False,
 ) -> None:
     """Execute a vibewhl Session script and report rendered audio outputs."""
     from vibewhl.assembly.session import RenderBundle, Session, ValidationReport
     from vibewhl.core.buffer import AudioBuffer
     from vibewhl.core.export import _EXTENSION_TO_FORMAT, ExportFormat, export_buffer
 
-    use_json = _enable_json_if_requested(ctx, json_out)
+    use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
     state = _get_cli_state(ctx)
     debug_active = state.debug or _env_debug_enabled()
-
-    if len(scripts) > 1:
-        from vibewhl.assembly.render_queue import RenderJob, RenderQueue
-        from vibewhl.core.errors import AssetNotFoundError
-
-        jobs: list[RenderJob] = []
-        for idx, sc in enumerate(scripts):
-            if not sc.exists() or not sc.is_file():
-                raise AssetNotFoundError(
-                    f"Script not found: {sc}",
-                    path=str(sc),
-                )
-            job_out: Path | None = None
-            if out is not None:
-                job_out = out / f"{idx:02d}_{sc.stem}"
-            jobs.append(
-                RenderJob(
-                    script=sc,
-                    out=job_out,
-                    format=fmt or "wav",
-                    delivery_preset=delivery_preset,
-                    master_look=master_look,
-                    target_lufs=target_lufs,
-                    ceiling_dbtp=ceiling_dbtp,
-                    bypass_mastering=bypass_mastering,
-                    bus_stems=bus_stems,
-                    report=report,
-                    stem_diagnostics=stem_diagnostics,
-                    tail_mode=tail_mode,  # type: ignore[arg-type]
-                    sections=(
-                        True
-                        if all_sections
-                        else (
-                            tuple(s.strip() for s in sections.split(",") if s.strip())
-                            if sections is not None
-                            else None
-                        )
-                    ),
-                    dry_run=dry_run,
-                )
-            )
-        summary = RenderQueue(jobs).run(max_workers=1, dry_run=dry_run)
-        if use_json:
-            _emit_json(summary.to_dict())
-        else:
-            typer.echo(
-                f"Batch render complete: {summary.succeeded}/{summary.total} succeeded, {summary.failed} failed."
-            )
-            for res_item in summary.results:
-                typer.echo(
-                    f"  [{res_item.status}] {res_item.name}: {', '.join(res_item.outputs) or res_item.error or 'ok'}"
-                )
-        if not summary.ok:
-            raise typer.Exit(code=int(CLIExitCode.RUNTIME_ERROR))
-        return
-
-    script = scripts[0]
-    if not script.exists() or not script.is_file():
-        raise FileNotFoundError(f"Script not found: {script}")
 
     if section is not None and bars is not None:
         raise CLIInvalidArgumentError(
@@ -1805,9 +1816,6 @@ def render(
             )
 
     valid_formats = [f.value for f in ExportFormat]
-    out_suffix = out.suffix.lower() if out is not None else ""
-    out_is_file = out is not None and out_suffix in _EXTENSION_TO_FORMAT
-
     explicit_fmt: ExportFormat | None = None
     if fmt is not None:
         try:
@@ -1818,6 +1826,82 @@ def render(
                 hint="Choose one of the supported output formats and retry.",
                 valid_values=valid_formats,
             ) from exc
+
+    parsed_bars: tuple[float, float] | None = (
+        _parse_bars_option(bars) if bars is not None else None
+    )
+    parsed_tracks: list[str] | None = (
+        _parse_tracks_option(tracks) if tracks is not None else None
+    )
+
+    if len(scripts) > 1:
+        from vibewhl.assembly.render_queue import RenderJob, RenderQueue
+        from vibewhl.core.errors import AssetNotFoundError
+
+        jobs: list[RenderJob] = []
+        for idx, sc in enumerate(scripts):
+            if not sc.exists() or not sc.is_file():
+                raise AssetNotFoundError(
+                    f"Script not found: {sc}",
+                    path=str(sc),
+                )
+            job_out: Path | None = None
+            if out is not None:
+                job_out = out / f"{idx:02d}_{sc.stem}"
+            jobs.append(
+                RenderJob(
+                    script=sc,
+                    out=job_out,
+                    format=explicit_fmt.value if explicit_fmt is not None else "wav",
+                    delivery_preset=delivery_preset,
+                    master_look=master_look,
+                    target_lufs=target_lufs,
+                    ceiling_dbtp=ceiling_dbtp,
+                    bypass_mastering=bypass_mastering,
+                    bus_stems=bus_stems,
+                    report=report,
+                    stem_diagnostics=stem_diagnostics,
+                    tail_mode=tail_mode,  # type: ignore[arg-type]
+                    sections=(
+                        True
+                        if all_sections
+                        else (
+                            tuple(parsed_sections)
+                            if isinstance(parsed_sections, list)
+                            else None
+                        )
+                    ),
+                    section=section,
+                    bars=bars,
+                    tracks=tuple(parsed_tracks) if parsed_tracks is not None else None,
+                    click_track=click_track,
+                    click_gain_db=click_gain_db,
+                    count_in_bars=count_in_bars,
+                    allow_external_paths=allow_external_paths,
+                    dry_run=dry_run,
+                )
+            )
+        summary = RenderQueue(jobs).run(max_workers=1, dry_run=dry_run)
+        if use_json:
+            _emit_json(summary.to_dict())
+        else:
+            typer.echo(
+                f"Batch render complete: {summary.succeeded}/{summary.total} succeeded, {summary.failed} failed."
+            )
+            for res_item in summary.results:
+                typer.echo(
+                    f"  [{res_item.status}] {res_item.name}: {', '.join(res_item.outputs) or res_item.error or 'ok'}"
+                )
+        if not summary.ok:
+            raise typer.Exit(code=int(CLIExitCode.RUNTIME_ERROR))
+        return
+
+    script = scripts[0]
+    if not script.exists() or not script.is_file():
+        raise FileNotFoundError(f"Script not found: {script}")
+
+    out_suffix = out.suffix.lower() if out is not None else ""
+    out_is_file = out is not None and out_suffix in _EXTENSION_TO_FORMAT
 
     if out_is_file:
         assert out is not None
@@ -1832,12 +1916,6 @@ def render(
     else:
         norm_fmt = explicit_fmt or ExportFormat.WAV
 
-    parsed_bars: tuple[float, float] | None = (
-        _parse_bars_option(bars) if bars is not None else None
-    )
-    parsed_tracks: list[str] | None = (
-        _parse_tracks_option(tracks) if tracks is not None else None
-    )
     is_partial = (
         parsed_bars is not None or parsed_tracks is not None or section is not None
     )
@@ -2052,12 +2130,54 @@ def render(
             report_obj = original_render(session_obj, target_dir, **dry_kwargs)
             assert isinstance(report_obj, ValidationReport)
             captured_reports.append(report_obj)
-            # Compute resolved output paths for --dry-run preview (#41)
+            # Compute resolved output paths for --dry-run preview (#41 / G7)
             dest_root = Path(out) if out is not None else Path(target_dir)
-            if out is not None and out_is_file:
+            if is_partial:
+                if out is not None and out_is_file:
+                    captured_dry_paths.append(str(out))
+                else:
+                    from vibewhl.core._wildcards import sanitize_token_value
+
+                    suffix_parts: list[str] = []
+                    if section is not None:
+                        suffix_parts.append(
+                            sanitize_token_value(section, default="section")
+                        )
+                    if parsed_bars is not None:
+                        b0 = f"{parsed_bars[0]:g}"
+                        b1 = f"{parsed_bars[1]:g}"
+                        suffix_parts.append(f"bars_{b0}-{b1}")
+                    if parsed_tracks is not None:
+                        t_slug = "_".join(
+                            sanitize_token_value(t, default="track")
+                            for t in parsed_tracks
+                        )
+                        suffix_parts.append(t_slug)
+                    stem_label = (
+                        f"mix_{'_'.join(suffix_parts)}" if suffix_parts else "mix"
+                    )
+                    captured_dry_paths.append(
+                        str(dest_root / f"{stem_label}.{norm_fmt.value}")
+                    )
+            elif out is not None and out_is_file:
                 captured_dry_paths.append(str(out))
+                if dry_kwargs.get("write_report"):
+                    captured_dry_paths.append(
+                        str(out.parent / f"{out.stem}.report.json")
+                    )
+                if dry_kwargs.get("write_stem_diagnostics"):
+                    captured_dry_paths.append(
+                        str(out.parent / f"{out.stem}.stem_diagnostics.json")
+                    )
+                if dry_kwargs.get("save_bus_stems"):
+                    for bname in session_obj.buses:
+                        captured_dry_paths.append(
+                            str(out.parent / f"{out.stem}_bus_stems" / f"{bname}.wav")
+                        )
             else:
-                captured_dry_paths.append(str(dest_root / f"mix.{norm_fmt.value}"))
+                captured_dry_paths.append(str(dest_root / "mix.wav"))
+                if norm_fmt != ExportFormat.WAV:
+                    captured_dry_paths.append(str(dest_root / f"mix.{norm_fmt.value}"))
                 for tname in session_obj.tracks:
                     captured_dry_paths.append(str(dest_root / "stems" / f"{tname}.wav"))
                 if dry_kwargs.get("save_bus_stems"):
@@ -2067,6 +2187,8 @@ def render(
                         )
                 if dry_kwargs.get("write_report"):
                     captured_dry_paths.append(str(dest_root / "report.json"))
+                if dry_kwargs.get("write_stem_diagnostics"):
+                    captured_dry_paths.append(str(dest_root / "stem_diagnostics.json"))
                 sec_opt = dry_kwargs.get("sections")
                 if sec_opt:
                     sec_names = (
@@ -2160,6 +2282,17 @@ def render(
                     if buf_obj is not None:
                         if dry_run:
                             captured_reports.append(ValidationReport())
+                            if out is not None and out_is_file:
+                                captured_dry_paths.append(str(out))
+                            else:
+                                base_dir = (
+                                    out
+                                    if out is not None
+                                    else (script_resolved.parent / "outputs")
+                                )
+                                captured_dry_paths.append(
+                                    str(base_dir / f"mix.{norm_fmt.value}")
+                                )
                         else:
                             standalone_buf = buf_obj
     finally:
@@ -2214,20 +2347,41 @@ def render(
             if errs and all(e.code == "missing_ffmpeg" for e in errs):
                 dry_exit_code = CLIExitCode.RUNTIME_ERROR
                 err_code = "MISSING_DEPENDENCY"
-                err_cat = "dependency"
+                err_cat: Literal[
+                    "invalid_argument",
+                    "validation",
+                    "file_not_found",
+                    "file_exists",
+                    "corrupt_audio",
+                    "io_error",
+                    "runtime_error",
+                ] = "runtime_error"
             else:
                 dry_exit_code = CLIExitCode.INVALID_ARGUMENT
                 err_code = "VALIDATION_ERROR"
                 err_cat = "validation"
             first_err = errs[0] if errs else None
-            dry_error_fields = {
-                "error_code": err_code,
-                "category": err_cat,
-                "message": (
+            cli_err = CLIError(
+                error_code=err_code,
+                category=err_cat,
+                message=(
                     first_err.message if first_err is not None else dry_report.summary()
                 ),
-                "hint": first_err.hint if first_err is not None else None,
-            }
+                hint=(
+                    first_err.hint
+                    if first_err is not None and first_err.hint
+                    else "Fix the validation errors above and retry."
+                ),
+                issues=(
+                    [
+                        e.model_dump() if hasattr(e, "model_dump") else asdict(e)
+                        for e in errs
+                    ]
+                    if errs
+                    else None
+                ),
+            )
+            dry_error_fields = cli_err.to_dict()
         if use_json:
             if captured_stdout:
                 sys.stderr.write(captured_stdout)
@@ -2371,9 +2525,15 @@ def preview(
     json_out: Annotated[
         bool, typer.Option("--json", help="Print structured JSON output.")
     ] = False,
+    compact: Annotated[
+        bool,
+        typer.Option(
+            "--compact", help="Emit single-line compact JSON without indentation."
+        ),
+    ] = False,
 ) -> None:
     """Audition any bundled synth, drum preset, audio sample, or DrumSynth patch."""
-    use_json = _enable_json_if_requested(ctx, json_out)
+    use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
     _execute_preview(
         sound_id, out=out, play=play, duration=duration, note=note, use_json=use_json
     )
@@ -2584,13 +2744,19 @@ def fetch_assets(
         bool,
         typer.Option("--json", help="Print structured JSON output."),
     ] = False,
+    compact: Annotated[
+        bool,
+        typer.Option(
+            "--compact", help="Emit single-line compact JSON without indentation."
+        ),
+    ] = False,
     quiet: Annotated[
         bool,
         typer.Option("-q", "--quiet", help="Suppress progress bars and status output."),
     ] = False,
 ) -> None:
     """Download curated SF2 SoundFont, SFZ soundbanks, OpenAIR IRs, or the studio SFZ pack."""
-    use_json = _enable_json_if_requested(ctx, json_out)
+    use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
     if no_soundfont and soundfont is not None:
         raise CLIInvalidArgumentError(
             "Cannot combine --soundfont with --no-soundfont.",
@@ -2809,6 +2975,13 @@ def banks(
             help="Emit compact summary fields per soundbank in JSON output.",
         ),
     ] = False,
+    fields: Annotated[
+        str | None,
+        typer.Option(
+            "--fields",
+            help="Comma-separated list of soundbank entry fields to include in JSON output.",
+        ),
+    ] = None,
     limit: Annotated[
         int | None,
         typer.Option(min=1, help="Maximum number of soundbanks to return."),
@@ -2820,9 +2993,23 @@ def banks(
     json_out: Annotated[
         bool, typer.Option("--json", help="Print JSON output instead of text.")
     ] = False,
+    compact: Annotated[
+        bool,
+        typer.Option(
+            "--compact", help="Emit single-line compact JSON without indentation."
+        ),
+    ] = False,
 ) -> None:
     """List bundled starter SFZ patches and registered downloadable SF2/SFZ/IR soundbanks."""
-    use_json = _enable_json_if_requested(ctx, json_out)
+    use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
+    selected_fields: list[str] | None = None
+    if fields is not None:
+        selected_fields = [f.strip() for f in fields.split(",") if f.strip()]
+        if not selected_fields:
+            raise CLIInvalidArgumentError(
+                "Option --fields must specify at least one field name.",
+                hint="Example: --fields tier,category,cached,license",
+            )
     kind_norm: str | None = None
     if kind is not None:
         kind_norm = kind.strip().lower()
@@ -2850,6 +3037,7 @@ def banks(
                 continue
         filtered[key] = info
 
+    total_banks = len(filtered)
     items_slice = list(filtered.items())
     if offset:
         items_slice = items_slice[offset:]
@@ -2868,9 +3056,28 @@ def banks(
             }
             for key, info in filtered.items()
         }
+    if selected_fields is not None:
+        filtered = {
+            key: {k: info[k] for k in selected_fields if k in info}
+            for key, info in filtered.items()
+        }
 
     if use_json:
-        _emit_json(filtered)
+        if offset > 0 or limit is not None:
+            _emit_json(
+                {
+                    "items": filtered,
+                    "pagination": {
+                        "total": total_banks,
+                        "offset": offset,
+                        "limit": limit,
+                        "returned": len(filtered),
+                        "has_more": (offset + len(filtered)) < total_banks,
+                    },
+                }
+            )
+        else:
+            _emit_json(filtered)
         return
 
     if not filtered:
@@ -2892,9 +3099,15 @@ def genres(
     json_out: Annotated[
         bool, typer.Option("--json", help="Print JSON output instead of text.")
     ] = False,
+    compact: Annotated[
+        bool,
+        typer.Option(
+            "--compact", help="Emit single-line compact JSON without indentation."
+        ),
+    ] = False,
 ) -> None:
     """List curated music-genre soundbank & production palettes."""
-    use_json = _enable_json_if_requested(ctx, json_out)
+    use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
     if use_json:
         _emit_json({name: asdict(g) for name, g in GENRE_PALETTES.items()})
         return
@@ -2948,13 +3161,19 @@ def fetch_genre(
         bool,
         typer.Option("--json", help="Print structured JSON output."),
     ] = False,
+    compact: Annotated[
+        bool,
+        typer.Option(
+            "--compact", help="Emit single-line compact JSON without indentation."
+        ),
+    ] = False,
     quiet: Annotated[
         bool,
         typer.Option("-q", "--quiet", help="Suppress progress bars and status output."),
     ] = False,
 ) -> None:
     """Download all curated SFZ soundbanks (and optionally OpenAIR IR) for a music genre."""
-    use_json = _enable_json_if_requested(ctx, json_out)
+    use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
     pal = get_genre_palette(genre)
     assets_dir = get_assets_dir(directory, create=False)
     if dry_run:
@@ -3035,6 +3254,12 @@ def sounds(
     json_out: Annotated[
         bool, typer.Option("--json", help="Print JSON output instead of text.")
     ] = False,
+    compact: Annotated[
+        bool,
+        typer.Option(
+            "--compact", help="Emit single-line compact JSON without indentation."
+        ),
+    ] = False,
 ) -> None:
     """Browse bundled samples/DrumSynth patches, vibewhl kits, synths, physical/spectral models, and wavetables."""
     from vibewhl.cli_preview import SOUND_FAMILIES, SOUND_FAMILY_CATEGORIES
@@ -3043,7 +3268,7 @@ def sounds(
         list_samples,
     )
 
-    use_json = _enable_json_if_requested(ctx, json_out)
+    use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
     cats = list_sample_categories()
     valid_categories = [*SOUND_FAMILY_CATEGORIES, *cats.keys()]
     cat_norm: str | None = None
@@ -3181,9 +3406,15 @@ def catalog(
             "--json", help="Print full structured JSON catalog instead of text."
         ),
     ] = False,
+    compact: Annotated[
+        bool,
+        typer.Option(
+            "--compact", help="Emit single-line compact JSON without indentation."
+        ),
+    ] = False,
 ) -> None:
     """List built-in instrument engines, FXChain stages, MIDI FX stages, export/dither APIs, and subsystems."""
-    use_json = _enable_json_if_requested(ctx, json_out)
+    use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
     kind_norm = kind.strip().lower() if kind is not None else "all"
     registry = get_catalog_registry()
     valid_kinds = registry.valid_kinds()
@@ -3213,6 +3444,8 @@ def catalog(
                 hint="Example: --fields name,kind,category,description",
             )
 
+    _INLINE_PRESET_CAP = 48
+
     def _project_entry(entry: dict[str, Any]) -> dict[str, Any]:
         if summary:
             projected: dict[str, Any] = {
@@ -3224,6 +3457,34 @@ def catalog(
                 "preset_count": len(entry.get("presets") or []),
                 "parameter_count": len(entry.get("parameters") or []),
             }
+        elif not full:
+            projected = dict(entry)
+            # Deduplicate redundant render_parameters when identical to parameters.
+            if projected.get("render_parameters") and projected.get(
+                "render_parameters"
+            ) == projected.get("parameters"):
+                projected["render_parameters"] = []
+            # Deduplicate empty parameter alias lists.
+            if isinstance(projected.get("parameters"), list):
+                cleaned_params: list[dict[str, Any]] = []
+                for p in projected["parameters"]:
+                    if isinstance(p, dict) and p.get("aliases") == []:
+                        p_copy = dict(p)
+                        p_copy.pop("aliases", None)
+                        cleaned_params.append(p_copy)
+                    else:
+                        cleaned_params.append(p)
+                projected["parameters"] = cleaned_params
+            # Cap very large inline preset lists (e.g. render_drumsynth 1,000+ patches).
+            presets_val = projected.get("presets")
+            if (
+                isinstance(presets_val, list)
+                and len(presets_val) > _INLINE_PRESET_CAP
+                and projected.get("name") in ("render_drumsynth", "DrumSynth")
+            ):
+                projected["preset_count"] = len(presets_val)
+                projected["presets"] = presets_val[:_INLINE_PRESET_CAP]
+                projected["presets_truncated"] = True
         else:
             projected = entry
         if selected_fields is not None:
@@ -3237,15 +3498,38 @@ def catalog(
     subsystems = _slice_group(groups["subsystems"])
 
     if use_json:
-        _emit_json(
-            {
-                "instruments": {k: _project_entry(v) for k, v in instruments.items()},
-                "effects": {k: _project_entry(v) for k, v in effects.items()},
-                "midi_fx": {k: _project_entry(v) for k, v in midi_fx.items()},
-                "export": {k: _project_entry(v) for k, v in exports.items()},
-                "subsystems": {k: _project_entry(v) for k, v in subsystems.items()},
+        cat_payload: dict[str, Any] = {
+            "instruments": {k: _project_entry(v) for k, v in instruments.items()},
+            "effects": {k: _project_entry(v) for k, v in effects.items()},
+            "midi_fx": {k: _project_entry(v) for k, v in midi_fx.items()},
+            "export": {k: _project_entry(v) for k, v in exports.items()},
+            "subsystems": {k: _project_entry(v) for k, v in subsystems.items()},
+        }
+        if offset > 0 or limit is not None:
+            sliced_map = {
+                "instruments": instruments,
+                "effects": effects,
+                "midi_fx": midi_fx,
+                "export": exports,
+                "subsystems": subsystems,
             }
-        )
+            cat_payload["pagination"] = {
+                gname: {
+                    "total": len(groups[gname]),
+                    "offset": offset,
+                    "limit": limit,
+                    "returned": len(sliced_map[gname]),
+                    "has_more": (offset + len(sliced_map[gname])) < len(groups[gname]),
+                }
+                for gname in (
+                    "instruments",
+                    "effects",
+                    "midi_fx",
+                    "export",
+                    "subsystems",
+                )
+            }
+        _emit_json(cat_payload)
         return
 
     include_instruments = bool(instruments) or kind_norm in (
@@ -3410,6 +3694,12 @@ def analyze(
     json_out: Annotated[
         bool, typer.Option("--json", help="Print JSON report instead of summary text.")
     ] = False,
+    compact: Annotated[
+        bool,
+        typer.Option(
+            "--compact", help="Emit single-line compact JSON without indentation."
+        ),
+    ] = False,
     output: Annotated[
         Path | None,
         typer.Option("-o", "--output", help="Optional path to write report.json."),
@@ -3486,7 +3776,7 @@ def analyze(
         compare_to_reference,
     )
 
-    use_json = _enable_json_if_requested(ctx, json_out)
+    use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
     try:
         _validate_curve_options(curve_mode)
     except ValueError as exc:
@@ -3751,11 +4041,17 @@ def export_dawproject_cmd(
         bool,
         typer.Option("--json", help="Print structured JSON output."),
     ] = False,
+    compact: Annotated[
+        bool,
+        typer.Option(
+            "--compact", help="Emit single-line compact JSON without indentation."
+        ),
+    ] = False,
 ) -> None:
     """Export a vibewhl Session to a .dawproject v1.0 archive."""
     from vibewhl.assembly.dawproject import export_dawproject, import_dawproject
 
-    use_json = _enable_json_if_requested(ctx, json_out)
+    use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
     state = _get_cli_state(ctx)
     debug_active = state.debug or _env_debug_enabled()
     if not source.exists():
@@ -3810,11 +4106,17 @@ def render_queue_cmd(
         bool,
         typer.Option("--json", help="Print structured JSON summary."),
     ] = False,
+    compact: Annotated[
+        bool,
+        typer.Option(
+            "--compact", help="Emit single-line compact JSON without indentation."
+        ),
+    ] = False,
 ) -> None:
     """Execute a declarative YAML/JSON batch render queue with isolated workers."""
     from vibewhl.assembly.render_queue import RenderQueue
 
-    use_json = _enable_json_if_requested(ctx, json_out)
+    use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
     queue = RenderQueue.from_manifest(manifest)
     summary = queue.run(max_workers=workers, fail_fast=fail_fast, dry_run=dry_run)
     if use_json:
@@ -3864,11 +4166,17 @@ def import_dawproject_cmd(
         bool,
         typer.Option("--json", help="Print structured JSON output."),
     ] = False,
+    compact: Annotated[
+        bool,
+        typer.Option(
+            "--compact", help="Emit single-line compact JSON without indentation."
+        ),
+    ] = False,
 ) -> None:
     """Import a .dawproject v1.0 archive into a vibewhl Session and print compatibility summary."""
     from vibewhl.assembly.dawproject import import_dawproject
 
-    use_json = _enable_json_if_requested(ctx, json_out)
+    use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
     if not archive.exists():
         raise FileNotFoundError(f"Archive not found: {archive}")
 
@@ -3949,18 +4257,44 @@ def collect_cmd(
             help="Do not copy the session script into the bundle directory.",
         ),
     ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Preview discovered assets and planned bundle paths without copying files.",
+        ),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "-f",
+            "--force",
+            help="Overwrite an existing vibewhl.assets.json bundle in --out.",
+        ),
+    ] = False,
     json_out: Annotated[
         bool,
         typer.Option("--json", help="Print structured JSON output."),
     ] = False,
+    compact: Annotated[
+        bool,
+        typer.Option(
+            "--compact", help="Emit single-line compact JSON without indentation."
+        ),
+    ] = False,
 ) -> None:
     """Collect a session script and all referenced external assets into a portable bundle."""
-    from vibewhl.assembly.asset_bundle import collect_session_assets
+    from vibewhl.assembly.asset_bundle import MANIFEST_FILENAME, collect_session_assets
     from vibewhl.core.errors import AssetNotFoundError
 
-    use_json = _enable_json_if_requested(ctx, json_out)
+    use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
     if not script.is_file():
         raise AssetNotFoundError(f"Script not found: {script}", path=str(script))
+    existing_manifest = out / MANIFEST_FILENAME
+    if existing_manifest.exists() and not force and not dry_run:
+        raise FileExistsError(
+            f"Bundle manifest already exists: {existing_manifest}. Pass --force to overwrite."
+        )
 
     traced_records: list[Any] = []
     session, _ = _load_session_from_script_with_stdout(
@@ -3978,12 +4312,14 @@ def collect_cmd(
         include_types=asset_types or None,
         copy_script=not no_copy_script,
         traced_records=traced_records,
+        dry_run=dry_run,
     )
     if use_json:
         _emit_json(result)
         return
+    prefix = "[dry-run] " if dry_run else ""
     typer.echo(
-        f"Collected {len(result['collected'])} asset(s) into {result['out_dir']} "
+        f"{prefix}Collected {len(result['collected'])} asset(s) into {result['out_dir']} "
         f"(manifest: {result['manifest_path']})"
     )
     if result["missing"]:
@@ -4026,15 +4362,30 @@ def relink_cmd(
             ),
         ),
     ] = False,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "-f",
+            "--force",
+            help="Allow overwriting existing manifest entries when relinking.",
+        ),
+    ] = False,
     json_out: Annotated[
         bool,
         typer.Option("--json", help="Print structured JSON output."),
+    ] = False,
+    compact: Annotated[
+        bool,
+        typer.Option(
+            "--compact", help="Emit single-line compact JSON without indentation."
+        ),
     ] = False,
 ) -> None:
     """Relink missing assets in vibewhl.assets.json by SHA-256 hash or filename."""
     from vibewhl.assembly.asset_bundle import relink_session_assets
 
-    use_json = _enable_json_if_requested(ctx, json_out)
+    _ = force
+    use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
     result = relink_session_assets(
         target,
         search_dir,
@@ -4077,16 +4428,76 @@ def separate_stems_cmd(
         str,
         typer.Option("--backend", "-b", help="Backend: dsp, librosa, or neural."),
     ] = "dsp",
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Preview planned stem WAV paths without running separation or writing files.",
+        ),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "-f", "--force", help="Overwrite existing stem WAV files in --out-dir."
+        ),
+    ] = False,
     json_out: Annotated[
         bool,
         typer.Option("--json", help="Print structured JSON output."),
     ] = False,
+    compact: Annotated[
+        bool,
+        typer.Option(
+            "--compact", help="Emit single-line compact JSON without indentation."
+        ),
+    ] = False,
 ) -> None:
     """Separate an audio file into 2, 4, or 6 stereo WAV stems."""
     from vibewhl.core.buffer import AudioBuffer
-    from vibewhl.core.stems import separate_stems
+    from vibewhl.core.stems import (
+        STEM_MODES,
+        get_stem_backend,
+        separate_stems,
+    )
 
-    use_json = _enable_json_if_requested(ctx, json_out)
+    use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
+    if mode not in STEM_MODES:
+        raise CLIInvalidArgumentError(
+            f"Unsupported stem mode '{mode}'.",
+            hint="Choose one of: 2stem, 4stem, 6stem.",
+            valid_values=sorted(STEM_MODES),
+        )
+    # Validate backend early before reading/writing files.
+    get_stem_backend(backend)
+    planned_stems = {s: str(out_dir / f"{s}.wav") for s in STEM_MODES[mode]}
+    if dry_run:
+        if not audio_path.is_file():
+            raise AssetNotFoundError(
+                f"Audio file not found: {audio_path}", path=str(audio_path)
+            )
+        payload: dict[str, Any] = {
+            "dry_run": True,
+            "input": str(audio_path),
+            "out_dir": str(out_dir),
+            "mode": mode,
+            "backend": backend,
+            "stems": planned_stems,
+        }
+        if use_json:
+            _emit_json(payload)
+            return
+        typer.echo(
+            f"[dry-run] Would separate {len(planned_stems)} stems ({mode}, backend={backend}) into {out_dir}"
+        )
+        return
+
+    if not force:
+        existing = [Path(p) for p in planned_stems.values() if Path(p).exists()]
+        if existing:
+            raise FileExistsError(
+                f"Output stem file already exists: {existing[0]}. Pass --force to overwrite."
+            )
+
     buf = AudioBuffer.load_wav(audio_path)
     res = separate_stems(buf, mode=cast(Any, mode), backend=backend)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -4139,9 +4550,28 @@ def replace_drums_cmd(
             "--phase-align", help="Phase-align replacement hits against dry hits."
         ),
     ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Preview planned output path and validate parameters without writing audio.",
+        ),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "-f", "--force", help="Overwrite existing output WAV file at --out."
+        ),
+    ] = False,
     json_out: Annotated[
         bool,
         typer.Option("--json", help="Print structured JSON output."),
+    ] = False,
+    compact: Annotated[
+        bool,
+        typer.Option(
+            "--compact", help="Emit single-line compact JSON without indentation."
+        ),
     ] = False,
 ) -> None:
     """Detect drum transients and replace/double them using a DrumSynth kit."""
@@ -4149,7 +4579,36 @@ def replace_drums_cmd(
     from vibewhl.core.buffer import AudioBuffer
     from vibewhl.instruments.drum_synth import DrumSynth
 
-    use_json = _enable_json_if_requested(ctx, json_out)
+    use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
+    if dry_run:
+        if not audio_path.is_file():
+            raise AssetNotFoundError(
+                f"Audio file not found: {audio_path}", path=str(audio_path)
+            )
+        DrumSynth(name=kit)
+        dry_payload: dict[str, Any] = {
+            "dry_run": True,
+            "input": str(audio_path),
+            "output": str(out_path),
+            "kit": kit,
+            "bpm": bpm,
+            "dry_wet": dry_wet,
+            "phase_align": phase_align,
+            "would_overwrite": out_path.exists(),
+        }
+        if use_json:
+            _emit_json(dry_payload)
+            return
+        typer.echo(
+            f"[dry-run] Would replace drums in {audio_path} using kit '{kit}' -> {out_path}"
+        )
+        return
+
+    if out_path.exists() and not force:
+        raise FileExistsError(
+            f"Output file already exists: {out_path}. Pass --force to overwrite."
+        )
+
     buf = AudioBuffer.load_wav(audio_path)
     inst = DrumSynth(name=kit)
     res = replace_drums(

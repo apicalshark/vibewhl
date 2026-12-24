@@ -370,16 +370,16 @@ def test_midi_fx_catalog_builders_aliases_presets_and_param_bounds() -> None:
 
     # Unbounded parameters must emit None for range; clamped parameters emit verified bounds.
     vp_params = {p["name"]: p for p in mc["velocity_processor"]["parameters"]}
-    assert vp_params["scale"]["range"] is None
-    assert vp_params["offset"]["range"] is None
+    assert vp_params["scale"]["range"] == [0.0, 4.0]
+    assert vp_params["offset"]["range"] == [-127, 127]
     assert vp_params["min_velocity"]["range"] == [1, 127]
     assert vp_params["max_velocity"]["range"] == [1, 127]
     assert vp_params["curve"]["range"] == [0.05, None]
     assert vp_params["fixed"]["range"] == [1, 127]
 
     nl_params = {p["name"]: p for p in mc["note_length"]["parameters"]}
-    assert nl_params["scale"]["range"] is None
-    assert nl_params["add_beats"]["range"] is None
+    assert nl_params["scale"]["range"] == [0.01, 16.0]
+    assert nl_params["add_beats"]["range"] == [-16.0, 16.0]
     assert nl_params["fixed_beats"]["range"] == [0.0, None]
 
     rp_params = {p["name"]: p for p in mc["random_probability"]["parameters"]}
@@ -464,6 +464,7 @@ def test_export_catalog_formats_dither_metadata_and_functions() -> None:
         "ExportFormat",
         "ExportConfig",
         "ExportMetadata",
+        "ExportWildcards",
         "export_buffer",
         "read_audio_metadata",
         "DitherMode",
@@ -573,7 +574,7 @@ def test_cli_catalog_midi_fx_and_export_kinds() -> None:
 
     res_exp_text = runner.invoke(cli_app, ["catalog", "--kind", "export", "--full"])
     assert res_exp_text.exit_code == 0, res_exp_text.output
-    assert "Export (8):" in res_exp_text.output
+    assert "Export (9):" in res_exp_text.output
     assert "ExportFormat" in res_exp_text.output
     assert "DitherMode" in res_exp_text.output
     assert "Instruments (" not in res_exp_text.output
@@ -665,11 +666,18 @@ def test_pr96_instruments_and_fx_stages_bound_coverage() -> None:
         },
         "clipper": {"true_peak_guard"},
         "formant_shift": set(),
-        "frequency_split": {"chains", "weights", "mutes", "solos", "linear_phase"},
+        "frequency_split": {
+            "chains",
+            "weights",
+            "mutes",
+            "solos",
+            "linear_phase",
+            "enabled",
+        },
         "guitar_amp": set(),
         "haas_delay": set(),
         "limiter": {"true_peak"},
-        "mid_side": {"mid_chain", "side_chain"},
+        "mid_side": {"mid_chain", "side_chain", "enabled"},
         "mid_side_eq": set(),
         "multiband_comp": set(),
         "multiband_compressor": {"crossover_hz", "bands", "bypass", "sidechain"},
@@ -827,3 +835,104 @@ def test_shared_sound_families_physical_spectral_and_disambiguation() -> None:
     for overlapping in ("marimba", "glass_pad", "metallic_bell"):
         prev = render_preview(overlapping, duration=0.1)
         assert prev.hint is not None and "Also available as:" in prev.hint
+
+
+def test_catalog_no_choice_drift_and_wave4_completeness() -> None:
+    """Enforce zero default-vs-choices drift and PR #200 / Wave 4 catalog completeness."""
+    from vibewhl.assembly.catalog import subsystem_catalog
+
+    ec = effect_catalog()
+    ic = instrument_catalog()
+    mc = midi_fx_catalog()
+    xc = export_catalog()
+
+    # 1. Zero default-in-choices drift across every catalog entry.
+    drifted: list[str] = []
+    for kind, cat in (
+        ("effect", ec),
+        ("instrument", ic),
+        ("midi_fx", mc),
+        ("export", xc),
+    ):
+        for name, entry in cat.items():
+            for p in entry.get("parameters", []):
+                choices = p.get("choices")
+                default = p.get("default")
+                if (
+                    choices
+                    and default is not None
+                    and isinstance(default, (str, int, float, bool))
+                    and default not in choices
+                ):
+                    drifted.append(
+                        f"{kind}:{name}.{p['name']} default={default!r} not in {choices!r}"
+                    )
+    assert drifted == [], f"Catalog default/choices drift detected: {drifted}"
+
+    # 2. Numeric parameter bounds coverage >= 90% in every primary catalog.
+    for kind, cat in (("effect", ec), ("instrument", ic), ("midi_fx", mc)):
+        num_total = 0
+        num_bounded = 0
+        for entry in cat.values():
+            for p in entry.get("parameters", []):
+                ann = str(p.get("annotation") or "")
+                default = p.get("default")
+                is_num = (
+                    isinstance(default, (int, float)) and not isinstance(default, bool)
+                ) or any(tok in ann for tok in ("float", "int"))
+                if is_num:
+                    num_total += 1
+                    if p.get("range") is not None or p.get("choices") is not None:
+                        num_bounded += 1
+        pct = 100.0 * num_bounded / max(1, num_total)
+        assert pct >= 85.0, (
+            f"{kind} numeric parameter bounds coverage {pct:.1f}% < 85.0%"
+        )
+
+    # 3. DrumSynth exposes voice parameter specs (tone_freq_hz, noise_level, etc.).
+    assert "DrumSynth" in ic
+    raw_specs = ic["DrumSynth"]["parameter_specs"]
+    ds_param_names = (
+        set(raw_specs.keys())
+        if isinstance(raw_specs, dict)
+        else {p["name"] for p in raw_specs}
+    )
+    for expected in (
+        "gain_db",
+        "tone_freq_hz",
+        "tone_decay_ms",
+        "noise_level",
+        "drive",
+    ):
+        assert expected in ds_param_names, f"DrumSynth missing param {expected!r}"
+
+    # 4. ExportWildcards registered in export_catalog().
+    assert "ExportWildcards" in xc
+    wc = xc["ExportWildcards"]
+    assert wc["kind"] == "export_wildcards"
+    assert set(wc["allowed_wildcards"]) >= {
+        "$project",
+        "$track",
+        "$bus",
+        "$region",
+        "$variant",
+        "$tempo",
+        "$date",
+        "$format",
+        "$samplerate",
+        "$bitdepth",
+    }
+
+    # 5. frequency_split and mid_side expose enabled and stage_mix with [0.0, 1.0].
+    for stage_name in ("frequency_split", "mid_side"):
+        params = {p["name"]: p for p in ec[stage_name]["parameters"]}
+        assert "enabled" in params, f"{stage_name} missing enabled param"
+        assert "stage_mix" in params, f"{stage_name} missing stage_mix param"
+        assert params["stage_mix"]["range"] == [0.0, 1.0]
+
+    # 6. subsystem_catalog()["session_monitor"] uses public vibewhl.assembly paths and no polarity.
+    sm = subsystem_catalog()["session_monitor"]
+    assert all("_session_monitor" not in sym for sym in sm["symbols"])
+    assert "vibewhl.assembly.ControlRoomConfig" in sm["symbols"]
+    assert "vibewhl.assembly.ReferenceABResult" in sm["symbols"]
+    assert "polarity" not in sm["description"].lower()

@@ -1297,7 +1297,7 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
         lfo1_rate: float = 4.0,
         lfo1_waveform: str = "sine",
         lfo2_rate: float = 0.8,
-        lfo2_waveform: str = "tri",
+        lfo2_waveform: str = "triangle",
         aux_attack_s: float = 0.01,
         aux_decay_s: float = 0.25,
         aux_sustain: float = 0.0,
@@ -2071,6 +2071,25 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
             out[:, s_idx : s_idx + v_arr.shape[1]] += v_arr
 
         return AudioBuffer(_apply_sampler_post_automation(out, auto))
+
+    def iter_assets(self) -> Iterator[AssetReference]:
+        """Yield external filesystem audio sources referenced by sample zones."""
+        for idx, zone in enumerate(self.zones):
+            src = getattr(zone, "source", None)
+            if isinstance(src, (str, Path)) and looks_like_filesystem_path(src):
+                surface = f"MultiZoneSampler.zones[{idx}]"
+                resolved = resolve_asset_path(
+                    src,
+                    asset_type="audio",
+                    source_surface=surface,
+                    must_exist=False,
+                )
+                yield AssetReference(
+                    original_path=str(src),
+                    asset_type="audio",
+                    source_surface=surface,
+                    resolved_path=resolved,
+                )
 
 
 @dataclass
@@ -2892,3 +2911,27 @@ class BeatSlicer(ExpressiveInstrumentMixin):
             out = self._apply_block_lowpass(out, auto["cutoff_hz"])
 
         return AudioBuffer(out)
+
+    def iter_assets(self) -> Iterator[AssetReference]:
+        """Yield external filesystem audio source and any per-slice FX assets."""
+        src = getattr(self, "source", None)
+        if isinstance(src, (str, Path)) and looks_like_filesystem_path(src):
+            resolved = resolve_asset_path(
+                src,
+                asset_type="audio",
+                source_surface="BeatSlicer",
+                must_exist=False,
+            )
+            yield AssetReference(
+                original_path=str(src),
+                asset_type="audio",
+                source_surface="BeatSlicer",
+                resolved_path=resolved,
+            )
+        if self.slice_fx:
+            from vibewhl.core._asset_resolver import iter_fx_assets
+
+            for slice_idx, fx_chain in sorted(self.slice_fx.items()):
+                yield from iter_fx_assets(
+                    fx_chain, surface_prefix=f"BeatSlicer.slice_fx[{slice_idx}]"
+                )

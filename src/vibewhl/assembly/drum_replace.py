@@ -13,6 +13,11 @@ from typing import Any
 import numpy as np
 
 from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.errors import (
+    ParameterValidationError,
+    TypeValidationError,
+    validate_finite_float,
+)
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.stems import (
     DRUM_CLASS_MIDI_NOTES,
@@ -143,6 +148,54 @@ def replace_drums(
     one-shots are micro-aligned in sample offset and polarity to avoid phase
     cancellation against the dry drum hit.
     """
+    if not isinstance(buf, AudioBuffer):
+        raise TypeValidationError(
+            f"buf must be an AudioBuffer, got {type(buf).__name__}.",
+            parameter="buf",
+            expected_type="AudioBuffer",
+            hint="Pass an AudioBuffer instance to replace_drums().",
+        )
+    if not isinstance(replacement, Mapping) and not (
+        hasattr(replacement, "render")
+        and callable(getattr(replacement, "render", None))
+    ):
+        raise TypeValidationError(
+            "replacement must be an InstrumentProtocol (with .render) or a Mapping of drum samples.",
+            parameter="replacement",
+            expected_type="InstrumentProtocol | Mapping",
+            hint="Pass a DrumKit/DrumSynth/Instrument or a dict mapping drum classes/MIDI notes to AudioBuffers.",
+        )
+    if timeline is None:
+        validate_finite_float("bpm", bpm, strictly_positive=True)
+    dry_wet_val = validate_finite_float(
+        "dry_wet", dry_wet, min_value=0.0, max_value=1.0
+    )
+    validate_finite_float("threshold_db", threshold_db)
+    validate_finite_float("min_gap_ms", min_gap_ms, min_value=0.0)
+    validate_finite_float("sensitivity", sensitivity, min_value=0.0, max_value=1.0)
+    curve_val = validate_finite_float(
+        "velocity_curve", velocity_curve, strictly_positive=True
+    )
+    dur_beats_val = validate_finite_float(
+        "note_duration_beats", note_duration_beats, strictly_positive=True
+    )
+    if classes is not None:
+        if isinstance(classes, (str, bytes)):
+            raise TypeValidationError(
+                f"classes must be a sequence of drum class names, got {type(classes).__name__}.",
+                parameter="classes",
+                expected_type="Sequence[str]",
+                hint=f"Pass a list/tuple of drum classes from {sorted(DRUM_CLASS_MIDI_NOTES)}.",
+            )
+        unknown_classes = [c for c in classes if c not in DRUM_CLASS_MIDI_NOTES]
+        if unknown_classes:
+            raise ParameterValidationError(
+                f"Unknown drum class(es): {unknown_classes}. Allowed: {sorted(DRUM_CLASS_MIDI_NOTES)}.",
+                parameter="classes",
+                value=list(classes),
+                hint=f"Choose drum classes from {sorted(DRUM_CLASS_MIDI_NOTES)}.",
+            )
+
     sr = int(buf.sample_rate)
     n_samples = int(buf.num_samples)
     dry_arr = _ensure_stereo_len(buf, n_samples, sr)
@@ -156,7 +209,7 @@ def replace_drums(
     )
 
     allowed = set(classes) if classes is not None else None
-    curve = max(0.1, float(velocity_curve))
+    curve = max(0.1, curve_val)
     notes: list[NoteEvent] = []
     filtered_hits = []
     for hit in analysis.hits:
@@ -174,7 +227,7 @@ def replace_drums(
             NoteEvent(
                 pitch=hit.midi_note,
                 start_beat=round(hit_beat, 6),
-                duration_beats=max(0.05, float(note_duration_beats)),
+                duration_beats=max(0.05, dur_beats_val),
                 velocity=scaled_vel,
             )
         )
@@ -222,13 +275,11 @@ def replace_drums(
                 if float(np.dot(dry_mono, wet_mono)) < 0.0:
                     wet_arr = -wet_arr
         else:
-            from vibewhl.core.errors import TypeValidationError
-
             raise TypeValidationError(
                 "replacement must be an InstrumentProtocol (with .render) or a Mapping of drum samples."
             )
 
-    mix = float(np.clip(dry_wet, 0.0, 1.0))
+    mix = float(np.clip(dry_wet_val, 0.0, 1.0))
     blended = (1.0 - mix) * dry_arr + mix * wet_arr
     return DrumReplaceResult(
         audio=AudioBuffer(blended, sr),
