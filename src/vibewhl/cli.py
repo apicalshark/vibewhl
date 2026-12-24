@@ -53,7 +53,7 @@ from vibewhl.assets import (
     plan_assets,
     summarize_asset_plan,
 )
-from vibewhl.core.errors import VibewhlError
+from vibewhl.core.errors import ParameterValidationError, VibewhlError
 from vibewhl.instruments.genres import (
     GENRE_PALETTES,
     ensure_genre_banks,
@@ -3375,7 +3375,7 @@ def _load_session_from_script_with_stdout(
     captured_stdout += extra_stdout
     if session is not None:
         return session, captured_stdout
-    raise ValueError(
+    raise ParameterValidationError(
         f"Script '{script_path}' must define a `session` Session instance or a "
         "`build_session()` / `create_session()` function returning a Session."
     )

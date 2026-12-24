@@ -3,12 +3,24 @@
 from __future__ import annotations
 
 import math
-from typing import Literal
+from collections.abc import Iterator
+from typing import Any, Literal
 
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import ANTI_DENORMAL_OFFSET, SILENCE_FLUSH_THRESHOLD
 from vibewhl.theory.harmony import SCALES, pitch_class
+
+_ENV_HOP: int = 16
+_ENV_HOP_WEIGHTS_F64: np.ndarray = np.arange(_ENV_HOP, dtype=np.float64) / float(
+    _ENV_HOP
+)
+_ENV_HOP_WEIGHTS_F32: np.ndarray = np.arange(_ENV_HOP, dtype=np.float32) / np.float32(
+    _ENV_HOP
+)
+_SAW_TABLE_SIZE: int = 8192
+_SAW_TABLE_MASK: int = _SAW_TABLE_SIZE - 1
 
 
 def _soft_ceiling(out: np.ndarray) -> AudioBuffer:
@@ -20,6 +32,67 @@ def _soft_ceiling(out: np.ndarray) -> AudioBuffer:
     return AudioBuffer(out.astype(np.float32))
 
 
+def _attack_release_envelope_blocks(
+    rectified: np.ndarray, attack_ms: float, release_ms: float
+) -> np.ndarray:
+    """Compute `(2, n_blocks)` block-rate asymmetric attack/release envelope at `hop = 16`."""
+    n = rectified.shape[1]
+    if n == 0:
+        return np.zeros((rectified.shape[0], 0), dtype=np.float64)
+
+    hop = _ENV_HOP
+    n_full, rem = divmod(n, hop)
+    n_blocks = n_full + (1 if rem > 0 else 0)
+    n_ch = rectified.shape[0]
+    blocks = np.empty((n_ch, n_blocks), dtype=np.float64)
+    if n_full > 0:
+        blocks[:, :n_full] = (
+            rectified[:, : n_full * hop]
+            .reshape(n_ch, n_full, hop)
+            .mean(axis=2, dtype=np.float64)
+        )
+    if rem > 0:
+        pad_len = hop - rem
+        tail = rectified[:, n_full * hop :]
+        blocks[:, n_full] = (
+            tail.sum(axis=1, dtype=np.float64)
+            + float(pad_len) * tail[:, -1].astype(np.float64)
+        ) / float(hop)
+
+    fs_blk = SAMPLE_RATE / float(hop)
+    a_att = float(np.exp(-1.0 / max(1e-3, (max(0.2, attack_ms) * 1e-3) * fs_blk)))
+    a_rel = float(np.exp(-1.0 / max(1e-3, (max(1.0, release_ms) * 1e-3) * fs_blk)))
+
+    from vibewhl.core.dsp import _asymmetric_ar_envelope_blocks
+
+    return _asymmetric_ar_envelope_blocks(blocks, a_att, a_rel)
+
+
+def _upsample_block_envelope(
+    env_blk: np.ndarray, n: int, *, dtype: Any = np.float64
+) -> np.ndarray:
+    """Vectorized uniform-grid linear upsampling over `hop = 16`, matching `np.interp`."""
+    n_ch = env_blk.shape[0]
+    if n == 0:
+        return np.zeros((n_ch, 0), dtype=dtype)
+
+    n_blocks = env_blk.shape[1]
+    out = np.empty((n_ch, n), dtype=dtype)
+    full_samples = (n_blocks - 1) * _ENV_HOP
+    if full_samples > 0:
+        eb = env_blk.astype(dtype, copy=False)
+        weights = _ENV_HOP_WEIGHTS_F32 if dtype == np.float32 else _ENV_HOP_WEIGHTS_F64
+        diff = eb[:, 1:] - eb[:, :-1]
+        interp = (
+            eb[:, :-1, np.newaxis]
+            + diff[:, :, np.newaxis] * weights[np.newaxis, np.newaxis, :]
+        )
+        out[:, :full_samples] = interp.reshape(n_ch, full_samples)
+    # Clamp the final partial (or last full) block to the final block value, matching np.interp.
+    out[:, full_samples:] = env_blk[:, -1:].astype(dtype, copy=False)
+    return out
+
+
 def _attack_release_envelope(
     rectified: np.ndarray, attack_ms: float, release_ms: float
 ) -> np.ndarray:
@@ -28,33 +101,8 @@ def _attack_release_envelope(
     if n == 0:
         return np.zeros_like(rectified)
 
-    # Decimate by 16 samples (0.33 ms @ 48 kHz) for fast exact asymmetric 1-pole tracking.
-    hop = 16
-    n_blocks = (n + hop - 1) // hop
-    pad_len = n_blocks * hop - n
-    if pad_len > 0:
-        padded = np.pad(rectified, ((0, 0), (0, pad_len)), mode="edge")
-    else:
-        padded = rectified
-    blocks = padded.reshape(2, n_blocks, hop).mean(axis=2)
-
-    fs_blk = SAMPLE_RATE / float(hop)
-    a_att = float(np.exp(-1.0 / max(1e-3, (max(0.2, attack_ms) * 1e-3) * fs_blk)))
-    a_rel = float(np.exp(-1.0 / max(1e-3, (max(1.0, release_ms) * 1e-3) * fs_blk)))
-
-    from vibewhl.core.dsp import _asymmetric_ar_envelope_blocks
-
-    env_blk = _asymmetric_ar_envelope_blocks(blocks, a_att, a_rel)
-
-    # Linearly upsample back to sample rate.
-    src_x = np.arange(n_blocks, dtype=np.float64) * hop
-    dst_x = np.arange(n, dtype=np.float64)
-    return np.vstack(
-        [
-            np.interp(dst_x, src_x, env_blk[0]),
-            np.interp(dst_x, src_x, env_blk[1]),
-        ]
-    )
+    env_blk = _attack_release_envelope_blocks(rectified, attack_ms, release_ms)
+    return _upsample_block_envelope(env_blk, n, dtype=np.float64)
 
 
 _DEFAULT_CEPSTRAL_ORDER: int = max(32, round(SAMPLE_RATE / 480.0))
@@ -79,40 +127,50 @@ def _cepstral_envelope(
     return np.fft.rfft(cep * lifter, n=fft_size, axis=0).real
 
 
+def _build_bandlimited_saw_table(freq_hz: float) -> np.ndarray:
+    """Synthesize a power-of-two bandlimited sawtooth wavetable via `np.fft.irfft`."""
+    nyquist_limit = 0.48 * SAMPLE_RATE
+    k_max = min(int(np.floor(nyquist_limit / freq_hz)), _SAW_TABLE_SIZE // 2 - 1)
+    if k_max < 1:
+        return np.zeros(_SAW_TABLE_SIZE + 1, dtype=np.float32)
+
+    k = np.arange(1, k_max + 1, dtype=np.float64)
+    weights = 1.0 / k
+    # Mild raised-cosine roll-off on the top 10% of harmonics reduces Gibbs ringing without aliasing.
+    if k_max >= 8:
+        taper_start = max(1, int(np.floor(k_max * 0.9)))
+        taper_span = max(1, k_max - taper_start + 1)
+        taper_mask = k > taper_start
+        u = (k[taper_mask] - taper_start) / float(taper_span)
+        weights[taper_mask] *= 0.5 * (1.0 + np.cos(np.pi * u))
+
+    spec = np.zeros(_SAW_TABLE_SIZE // 2 + 1, dtype=np.complex128)
+    # irfft(1j * (M / pi) * w)[m] = (-2 / pi) * sum_k w_k * sin(2 * pi * k * m / M)
+    spec[1 : k_max + 1] = 1j * (float(_SAW_TABLE_SIZE) / np.pi) * weights
+    raw_table = np.fft.irfft(spec, n=_SAW_TABLE_SIZE)
+
+    table = np.empty(_SAW_TABLE_SIZE + 1, dtype=np.float32)
+    table[:_SAW_TABLE_SIZE] = raw_table
+    table[_SAW_TABLE_SIZE] = table[0]
+    return table
+
+
 def _bandlimited_saw(freq_hz: float, t: np.ndarray) -> np.ndarray:
-    """Synthesize an alias-free bandlimited sawtooth wave via additive harmonics below Nyquist."""
+    """Synthesize an alias-free bandlimited sawtooth wave via an `irfft` wavetable."""
     n = t.size
     if n == 0 or freq_hz <= 0.0:
-        return np.zeros(n, dtype=np.float64)
+        return np.zeros(n, dtype=np.float32)
 
     nyquist_limit = 0.48 * SAMPLE_RATE
-    k_max = int(np.floor(nyquist_limit / freq_hz))
-    if k_max < 1:
-        return np.zeros(n, dtype=np.float64)
+    if int(np.floor(nyquist_limit / freq_hz)) < 1:
+        return np.zeros(n, dtype=np.float32)
 
-    theta = 2.0 * np.pi * freq_hz * t
-    c1 = np.cos(theta)
-    s1 = np.sin(theta)
-    ck = c1.copy()
-    sk = s1.copy()
-
-    out = np.zeros(n, dtype=np.float64)
-    # Mild raised-cosine roll-off on the top 10% of harmonics reduces Gibbs ringing without aliasing.
-    taper_start = max(1, int(np.floor(k_max * 0.9)))
-    taper_span = max(1, k_max - taper_start + 1)
-
-    for k in range(1, k_max + 1):
-        weight = 1.0 / float(k)
-        if k > taper_start and k_max >= 8:
-            u = float(k - taper_start) / float(taper_span)
-            weight *= 0.5 * (1.0 + np.cos(np.pi * u))
-        out += weight * sk
-        if k < k_max:
-            ck_next = ck * c1 - sk * s1
-            sk_next = sk * c1 + ck * s1
-            ck, sk = ck_next, sk_next
-
-    return (-2.0 / np.pi) * out
+    table = _build_bandlimited_saw_table(freq_hz)
+    cycles = freq_hz * t
+    phase = (cycles - np.floor(cycles)) * float(_SAW_TABLE_SIZE)
+    idx = np.floor(phase).astype(np.intp) & _SAW_TABLE_MASK
+    frac = (phase - np.floor(phase)).astype(np.float32)
+    return table[idx] + frac * (table[idx + 1] - table[idx])
 
 
 def _synthesize_vocoder_carrier(
@@ -121,27 +179,87 @@ def _synthesize_vocoder_carrier(
     carrier_freq_hz: float,
 ) -> np.ndarray:
     """Synthesize a rich harmonically dense bandlimited internal stereo carrier."""
-    t = np.arange(num_samples, dtype=np.float64) / SAMPLE_RATE
+    if num_samples == 0:
+        return np.zeros((2, 0), dtype=np.float32)
+
     rng = np.random.default_rng(0x70C0DE)
 
     if mode == "noise":
-        return rng.uniform(-0.7, 0.7, size=(2, num_samples))
+        return rng.uniform(-0.7, 0.7, size=(2, num_samples)).astype(np.float32)
 
-    # Rich detuned stereo bandlimited sawtooth stack (octave + detune richness for vocoding)
+    t = np.arange(num_samples, dtype=np.float64) / SAMPLE_RATE
+
+    # Rich detuned stereo bandlimited sawtooth stack (octave + detune richness for vocoding).
+    # Compute the base f0 sawtooth once and reuse it for both left and right channels.
     f0 = float(np.clip(carrier_freq_hz, 40.0, 2000.0))
-    freqs_l = (f0, f0 * 1.004, f0 * 2.002)
-    freqs_r = (f0 * 0.996, f0 * 1.000, f0 * 1.998)
-    saw_l = np.zeros(num_samples, dtype=np.float64)
-    saw_r = np.zeros(num_samples, dtype=np.float64)
-    for fl, fr in zip(freqs_l, freqs_r, strict=True):
-        saw_l += _bandlimited_saw(fl, t)
-        saw_r += _bandlimited_saw(fr, t)
-    carrier = np.vstack([saw_l, saw_r]) / 3.0
+    saw_base = _bandlimited_saw(f0, t)
+    saw_l = saw_base + _bandlimited_saw(f0 * 1.004, t) + _bandlimited_saw(f0 * 2.002, t)
+    saw_r = _bandlimited_saw(f0 * 0.996, t) + saw_base + _bandlimited_saw(f0 * 1.998, t)
+    carrier = np.vstack([saw_l, saw_r]) * np.float32(1.0 / 3.0)
 
     if mode == "saw_noise":
-        nz = rng.uniform(-1.0, 1.0, size=(2, num_samples))
-        carrier = 0.85 * carrier + 0.15 * nz
+        nz = rng.uniform(-1.0, 1.0, size=(2, num_samples)).astype(np.float32)
+        carrier = np.float32(0.85) * carrier + np.float32(0.15) * nz
     return carrier
+
+
+def _design_vocoder_filters(edges: np.ndarray) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Design outer bandpass SOS and interior LR4 lowpass SOS sections in float64, cast to float32."""
+    from scipy import signal
+
+    sos_hi = signal.butter(
+        4, float(edges[-1]), btype="lowpass", fs=SAMPLE_RATE, output="sos"
+    )
+    sos_lo = signal.butter(
+        4, float(edges[0]), btype="highpass", fs=SAMPLE_RATE, output="sos"
+    )
+    sos_bp = np.vstack([sos_hi, sos_lo]).astype(np.float32)
+    sos_lps = [
+        signal.butter(
+            2, float(fc), btype="lowpass", fs=SAMPLE_RATE, output="sos"
+        ).astype(np.float32)
+        for fc in reversed(edges[1:-1])
+    ]
+    return sos_bp, sos_lps
+
+
+def _iter_lr4_vocoder_bands_rev(
+    x: np.ndarray,
+    sos_bp: np.ndarray,
+    sos_lps: list[np.ndarray],
+) -> Iterator[tuple[int, np.ndarray]]:
+    """Stream telescoping zero-phase LR4 bands from highest to lowest without retaining all bands."""
+    from scipy import signal
+
+    n_bands = len(sos_lps) + 1
+    use_filtfilt = x.shape[1] > 27
+    dither = np.float32(ANTI_DENORMAL_OFFSET)
+    flush_thresh = np.float32(SILENCE_FLUSH_THRESHOLD)
+
+    def _apply_sos(sig: np.ndarray, sos: np.ndarray) -> np.ndarray:
+        if use_filtfilt:
+            return signal.sosfiltfilt(sos, sig, axis=1)
+        return signal.sosfilt(sos, sig, axis=1)
+
+    # Add anti-denormal DC bias before outer bandpass to prevent float32 subnormal stalls on silent tails.
+    work = np.array(x, dtype=np.float32, copy=True)
+    work += dither
+    rem = _apply_sos(work, sos_bp)
+    # Re-apply tiny DC bias after the HPF stage so all interior LP passes stay subnormal-free;
+    # subtracting rem - lp cancels this bias in every upper band, and the lowest band is flushed below.
+    rem += dither
+
+    band_idx = n_bands - 1
+    for sos_lp in sos_lps:
+        lp = _apply_sos(rem, sos_lp)
+        band = rem - lp
+        np.copyto(band, 0.0, where=np.abs(band) < flush_thresh)
+        yield band_idx, band
+        rem = lp
+        band_idx -= 1
+
+    np.copyto(rem, 0.0, where=np.abs(rem) < flush_thresh)
+    yield 0, rem
 
 
 def _lr4_vocoder_bands(x: np.ndarray, edges: np.ndarray) -> list[np.ndarray]:
@@ -151,36 +269,11 @@ def _lr4_vocoder_bands(x: np.ndarray, edges: np.ndarray) -> list[np.ndarray]:
     each interior split is ``band = rem - LP4(rem, fc); rem = LP4(rem, fc)`` so the returned bands
     sum identically to the bandlimited signal across ``[edges[0], edges[-1]]`` with flat passband.
     """
-    from scipy import signal
-
-    use_filtfilt = x.shape[1] > 27
-
-    def _apply_sos(sig: np.ndarray, sos: np.ndarray) -> np.ndarray:
-        if use_filtfilt:
-            return signal.sosfiltfilt(sos, sig, axis=1)
-        return signal.sosfilt(sos, sig, axis=1)
-
-    # Outer passband limits (flat inside [f_lo, f_hi], sharp roll-off outside).
-    sos_hi = signal.butter(
-        4, float(edges[-1]), btype="lowpass", fs=SAMPLE_RATE, output="sos"
-    )
-    sos_lo = signal.butter(
-        4, float(edges[0]), btype="highpass", fs=SAMPLE_RATE, output="sos"
-    )
-    rem = _apply_sos(_apply_sos(x, sos_hi), sos_lo)
-
-    # Interior crossovers via telescoping zero-phase LR4 (exact unity sum).
-    bands_rev: list[np.ndarray] = []
-    for fc in reversed(edges[1:-1]):
-        sos_lp = signal.butter(
-            2, float(fc), btype="lowpass", fs=SAMPLE_RATE, output="sos"
-        )
-        lp = _apply_sos(rem, sos_lp)
-        bands_rev.append(rem - lp)
-        rem = lp
-    bands_rev.append(rem)
-    bands_rev.reverse()
-    return bands_rev
+    sos_bp, sos_lps = _design_vocoder_filters(edges)
+    bands: list[np.ndarray | None] = [None] * (len(edges) - 1)
+    for idx, band in _iter_lr4_vocoder_bands_rev(x, sos_bp, sos_lps):
+        bands[idx] = band
+    return [b for b in bands if b is not None]
 
 
 def vocoder(
@@ -226,18 +319,19 @@ def vocoder(
         return AudioBuffer(buf.data.copy())
 
     n = buf.num_samples
-    mod = buf.data.astype(np.float64)
+    mod = buf.data.astype(np.float32, copy=False)
 
     # Resolve carrier
     if isinstance(carrier, AudioBuffer):
         if carrier.num_samples == 0:
-            car = np.zeros((2, n), dtype=np.float64)
+            car = np.zeros((2, n), dtype=np.float32)
         elif carrier.num_samples < n:
             car = np.pad(
-                carrier.data.astype(np.float64), ((0, 0), (0, n - carrier.num_samples))
+                carrier.data.astype(np.float32, copy=False),
+                ((0, 0), (0, n - carrier.num_samples)),
             )
         else:
-            car = carrier.data[:, :n].astype(np.float64)
+            car = carrier.data[:, :n].astype(np.float32, copy=False)
     elif isinstance(carrier, str):
         car_mode = carrier.strip().lower()
         if car_mode not in ("saw", "noise", "saw_noise"):
@@ -250,40 +344,53 @@ def vocoder(
             f"vocoder carrier must be an AudioBuffer or str, got {type(carrier).__name__}"
         )
 
-    mod_rms = float(np.sqrt(np.mean(mod**2)))
-    car_rms = float(np.sqrt(np.mean(car**2)))
+    mod_rms = float(np.sqrt(np.mean(mod * mod, dtype=np.float64)))
+    car_rms = float(np.sqrt(np.mean(car * car, dtype=np.float64)))
     if mod_rms <= 1e-12 or car_rms <= 1e-12:
-        wet = np.zeros((2, n), dtype=np.float64)
-        return _soft_ceiling(mod * (1.0 - m) + wet * m)
+        wet = np.zeros((2, n), dtype=np.float32)
+        return _soft_ceiling(mod * np.float32(1.0 - m) + wet * np.float32(m))
 
     edges = np.geomspace(f_lo, f_hi, n_bands + 1)
+    sos_bp, sos_lps = _design_vocoder_filters(edges)
 
-    mod_bands = _lr4_vocoder_bands(mod, edges)
-    car_bands = _lr4_vocoder_bands(car, edges)
-    mod_envs = [
-        _attack_release_envelope(np.abs(m_band), attack_ms, release_ms)
-        for m_band in mod_bands
-    ]
+    # Pass 1: stream modulator bands and store only decimated block-rate envelopes (16x smaller).
+    n_blocks = (n + _ENV_HOP - 1) // _ENV_HOP
+    mod_env_blocks = np.empty((n_bands, 2, n_blocks), dtype=np.float64)
+    for band_idx, m_band in _iter_lr4_vocoder_bands_rev(mod, sos_bp, sos_lps):
+        mod_env_blocks[band_idx] = _attack_release_envelope_blocks(
+            np.abs(m_band), attack_ms, release_ms
+        )
 
-    wet = np.zeros((2, n), dtype=np.float64)
+    # Apply fractional formant shift at block rate instead of sample rate.
     shift = float(formant_shift_bands)
-    for k in range(n_bands):
-        src_idx = k - shift
-        idx0 = int(np.floor(src_idx))
-        frac = src_idx - idx0
-        env_k = np.zeros((2, n), dtype=np.float64)
-        if 0 <= idx0 < n_bands:
-            env_k += (1.0 - frac) * mod_envs[idx0]
-        if 0 <= idx0 + 1 < n_bands:
-            env_k += frac * mod_envs[idx0 + 1]
-        wet += car_bands[k] * env_k
+    if shift == 0.0:
+        shifted_env_blocks = mod_env_blocks
+    else:
+        shifted_env_blocks = np.zeros_like(mod_env_blocks)
+        for k in range(n_bands):
+            src_idx = k - shift
+            idx0 = int(np.floor(src_idx))
+            frac = src_idx - idx0
+            if 0 <= idx0 < n_bands:
+                shifted_env_blocks[k] += (1.0 - frac) * mod_env_blocks[idx0]
+            if 0 <= idx0 + 1 < n_bands:
+                shifted_env_blocks[k] += frac * mod_env_blocks[idx0 + 1]
+
+    # Pass 2: stream carrier bands, upsample each band's shifted envelope, and accumulate wet output.
+    wet = np.zeros((2, n), dtype=np.float32)
+    for band_idx, c_band in _iter_lr4_vocoder_bands_rev(car, sos_bp, sos_lps):
+        env_blk = shifted_env_blocks[band_idx]
+        if not np.any(env_blk):
+            continue
+        env_k = _upsample_block_envelope(env_blk, n, dtype=np.float32)
+        wet += c_band * env_k
 
     # Level-match wet output RMS to modulator RMS so vocoded track sits cleanly in the mix.
-    wet_rms = float(np.sqrt(np.mean(wet**2)))
+    wet_rms = float(np.sqrt(np.mean(wet * wet, dtype=np.float64)))
     if wet_rms > 1e-12:
-        wet = wet * (mod_rms / wet_rms)
+        wet *= np.float32(mod_rms / wet_rms)
 
-    return _soft_ceiling(mod * (1.0 - m) + wet * m)
+    return _soft_ceiling(mod * np.float32(1.0 - m) + wet * np.float32(m))
 
 
 def _nearest_scale_midi(midi_val: float, allowed_pcs: set[int]) -> float:

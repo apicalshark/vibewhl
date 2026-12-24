@@ -215,6 +215,8 @@ def _asymmetric_ar_envelope_kernel(
                 y = a_att * y + b_att * v
             else:
                 y = a_rel * y + b_rel * v
+            if y < 1e-30:
+                y = 0.0
             env_blk[ch, i] = y
     return env_blk
 

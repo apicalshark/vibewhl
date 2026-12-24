@@ -631,11 +631,11 @@ def test_pitch_correct_studio_fidelity_hnr_rms_formant_and_vuv_crossfade() -> No
 
 
 def test_vocoder_bandlimited_carrier_aliasing_and_lr4_passband_ripple() -> None:
-    """Quantitative regression: vocoder saw carrier aliasing < -60 dBc and 24-band ripple < 1 dB."""
+    """Quantitative regression: vocoder saw carrier aliasing < -60 dBc (40–1800 Hz) and 24-band ripple < 1 dB."""
     from vibewhl.fx.vocal_dsp import _lr4_vocoder_bands, _synthesize_vocoder_carrier
 
-    for f0 in (110.0, 440.0, 1000.0, 1800.0):
-        car = _synthesize_vocoder_carrier("saw", SAMPLE_RATE, f0)[0]
+    for f0 in (40.0, 110.0, 440.0, 1000.0, 1800.0):
+        car = _synthesize_vocoder_carrier("saw", SAMPLE_RATE, f0)[0].astype(np.float64)
         win = signal.windows.blackmanharris(car.size)
         spec = np.abs(np.fft.rfft(car * win)) ** 2
         freqs = np.fft.rfftfreq(car.size, d=1.0 / SAMPLE_RATE)
@@ -654,21 +654,132 @@ def test_vocoder_bandlimited_carrier_aliasing_and_lr4_passband_ripple() -> None:
             f"Vocoder saw aliasing at {f0} Hz was {alias_dbc:.2f} dBc (limit -60 dBc)"
         )
 
-    # 24-band telescoping LR4 filterbank passband ripple on unit impulse
+    # 24-band telescoping LR4 filterbank passband ripple on unit impulse at low_hz=40.0 and 80.0
     imp = np.zeros((2, SAMPLE_RATE), dtype=np.float64)
     imp[:, SAMPLE_RATE // 2] = 1.0
-    edges = np.geomspace(80.0, 8000.0, 25)
-    bands = _lr4_vocoder_bands(imp, edges)
-    assert len(bands) == 24
-    summed = np.sum(bands, axis=0)[0]
-    mag = np.abs(np.fft.rfft(summed))
-    freqs = np.fft.rfftfreq(summed.size, d=1.0 / SAMPLE_RATE)
-    pb = (freqs >= 120.0) & (freqs <= 6000.0)
-    pb_db = 20.0 * np.log10(np.maximum(mag[pb], 1e-12))
-    ripple_db = float(np.max(pb_db) - np.min(pb_db))
-    assert ripple_db < 1.0, (
-        f"Vocoder 24-band LR4 passband ripple was {ripple_db:.3f} dB (limit 1 dB)"
+    for low_hz in (40.0, 80.0):
+        edges = np.geomspace(low_hz, 8000.0, 25)
+        bands = _lr4_vocoder_bands(imp, edges)
+        assert len(bands) == 24
+        summed = np.sum(bands, axis=0)[0].astype(np.float64)
+        assert np.all(np.isfinite(summed))
+        mag = np.abs(np.fft.rfft(summed))
+        freqs = np.fft.rfftfreq(summed.size, d=1.0 / SAMPLE_RATE)
+        pb = (freqs >= low_hz * 1.5) & (freqs <= 6000.0)
+        pb_db = 20.0 * np.log10(np.maximum(mag[pb], 1e-12))
+        ripple_db = float(np.max(pb_db) - np.min(pb_db))
+        assert ripple_db < 1.0, (
+            f"Vocoder 24-band LR4 passband ripple at low_hz={low_hz} Hz was {ripple_db:.3f} dB (limit 1 dB)"
+        )
+
+    # Short-clip (num_samples <= 27) sosfilt path and boundary n=28 sosfiltfilt path
+    edges_80 = np.geomspace(80.0, 8000.0, 25)
+    for n_short in (1, 16, 27, 28):
+        short_sig = np.ones((2, n_short), dtype=np.float32) * 0.25
+        short_bands = _lr4_vocoder_bands(short_sig, edges_80)
+        assert len(short_bands) == 24
+        for b in short_bands:
+            assert b.shape == (2, n_short)
+            assert np.all(np.isfinite(b))
+        short_out = vocoder(AudioBuffer(short_sig), carrier="saw", bands=16)
+        assert short_out.shape == (2, n_short)
+        assert np.all(np.isfinite(short_out.data))
+
+
+def test_vocoder_attack_release_envelope_matches_np_interp_across_lengths() -> None:
+    """Bit-close equivalence between vectorized uniform-grid upsampling and np.interp across non-multiple-of-16 lengths."""
+    from vibewhl.fx.vocal_dsp import _attack_release_envelope
+
+    def _ref_envelope(
+        rectified: np.ndarray, attack_ms: float, release_ms: float
+    ) -> np.ndarray:
+        n = rectified.shape[1]
+        if n == 0:
+            return np.zeros_like(rectified)
+        hop = 16
+        n_blocks = (n + hop - 1) // hop
+        pad_len = n_blocks * hop - n
+        padded = (
+            np.pad(rectified, ((0, 0), (0, pad_len)), mode="edge")
+            if pad_len > 0
+            else rectified
+        )
+        blocks = padded.reshape(2, n_blocks, hop).mean(axis=2, dtype=np.float64)
+        fs_blk = SAMPLE_RATE / float(hop)
+        a_att = float(np.exp(-1.0 / max(1e-3, (max(0.2, attack_ms) * 1e-3) * fs_blk)))
+        a_rel = float(np.exp(-1.0 / max(1e-3, (max(1.0, release_ms) * 1e-3) * fs_blk)))
+        env_blk = np.empty((2, n_blocks), dtype=np.float64)
+        for ch in range(2):
+            y = 0.0
+            for i in range(n_blocks):
+                v = float(blocks[ch, i])
+                y = (
+                    (a_att * y + (1.0 - a_att) * v)
+                    if v > y
+                    else (a_rel * y + (1.0 - a_rel) * v)
+                )
+                env_blk[ch, i] = y
+        src_x = np.arange(n_blocks, dtype=np.float64) * hop
+        dst_x = np.arange(n, dtype=np.float64)
+        return np.vstack(
+            [
+                np.interp(dst_x, src_x, env_blk[0]),
+                np.interp(dst_x, src_x, env_blk[1]),
+            ]
+        )
+
+    rng = np.random.default_rng(2026)
+    for n in (0, 1, 7, 15, 16, 17, 31, 32, 33, 100, 1001):
+        rect_f64 = np.abs(rng.standard_normal((2, n))).astype(np.float64)
+        got_f64 = _attack_release_envelope(rect_f64, attack_ms=5.0, release_ms=30.0)
+        ref_f64 = _ref_envelope(rect_f64, attack_ms=5.0, release_ms=30.0)
+        assert got_f64.shape == (2, n)
+        np.testing.assert_allclose(got_f64, ref_f64, atol=1e-12, rtol=1e-12)
+
+        rect_f32 = rect_f64.astype(np.float32)
+        got_f32 = _attack_release_envelope(rect_f32, attack_ms=4.0, release_ms=25.0)
+        ref_f32 = _ref_envelope(rect_f32, attack_ms=4.0, release_ms=25.0)
+        assert got_f32.shape == (2, n)
+        np.testing.assert_allclose(got_f32, ref_f32, atol=1e-6, rtol=1e-6)
+
+
+def test_vocoder_streaming_performance_and_silent_tail_safety() -> None:
+    """Optimized 24-band stereo vocoder renders faster than real time, including silent tails and fractional shift."""
+    dur = 2.0
+    n = round(dur * SAMPLE_RATE)
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    # Active tone in first second, digital silence in second second to exercise subnormal guards.
+    mod_sig = (0.4 * np.sin(2.0 * np.pi * 440.0 * t) * (t < 1.0)).astype(np.float32)
+    mod_buf = AudioBuffer(np.vstack([mod_sig, mod_sig]))
+
+    # Warmup JIT kernel before timing
+    vocoder(
+        AudioBuffer(mod_buf.data[:, :4096].copy()),
+        carrier="saw",
+        bands=24,
+        carrier_freq_hz=110.0,
     )
+
+    t0 = time.process_time()
+    out = vocoder(
+        mod_buf,
+        carrier="saw",
+        bands=24,
+        carrier_freq_hz=110.0,
+        formant_shift_bands=1.5,
+    )
+    cpu_sec = time.process_time() - t0
+
+    assert out.shape == mod_buf.shape
+    assert np.all(np.isfinite(out.data))
+    # Baseline pre-optimization took ~2.78s (>1.39x real time); optimized path runs well under real time.
+    assert cpu_sec < 1.5, (
+        f"Expected 2.0s stereo 24-band vocoder to render faster than real time (<1.5s CPU), got {cpu_sec:.3f}s"
+    )
+
+    # mix=0.0 dry bypass
+    dry_out = vocoder(mod_buf, carrier="saw", bands=24, mix=0.0)
+    np.testing.assert_array_equal(dry_out.data, mod_buf.data)
 
 
 def test_formant_shift_default_cepstral_order_peak_accuracy() -> None:
