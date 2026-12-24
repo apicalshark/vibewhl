@@ -12,11 +12,11 @@ from vibewhl.core.automation import AutomationPoint
 from vibewhl.core.buffer import apply_stereo_pan_array
 
 
-def _distinct_stereo(n: int = 4096) -> AudioBuffer:
+def _distinct_stereo(n: int = 4096, amp: float = 0.5) -> AudioBuffer:
     """Stereo buffer with 440 Hz on Left and 880 Hz on Right."""
     t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
-    left = (0.5 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
-    right = (0.5 * np.sin(2.0 * np.pi * 880.0 * t)).astype(np.float32)
+    left = (amp * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    right = (amp * np.sin(2.0 * np.pi * 880.0 * t)).astype(np.float32)
     return AudioBuffer(np.vstack([left, right]))
 
 
@@ -112,7 +112,7 @@ def test_pan_law_hard_left_level() -> None:
 def test_session_track_bus_send_pan_modes_and_pan_law_inheritance(
     tmp_path: Path,
 ) -> None:
-    buf = _distinct_stereo(n=SAMPLE_RATE // 2)
+    buf = _distinct_stereo(n=SAMPLE_RATE // 2, amp=0.25)
     sess = Session(bpm=120.0, bars=1, pan_law="-4.5db")
     sess.add_track(
         "keys",
