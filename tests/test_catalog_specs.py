@@ -754,7 +754,22 @@ def test_catalog_no_leading_underscore_params_and_bounds_ratchet() -> None:
     pct = 100.0 * bounded / max(1, total)
     assert pct >= 80.0, f"Catalog parameter bounds coverage {pct:.1f}% < 80.0%"
 
-    # AudioEffectRack and 5 PR #196 subsystems registered
+    # AudioEffectRack and all subsystems registered with live resolvable symbols
+    import importlib
+
+    def _resolve_catalog_symbol(symbol: str) -> object:
+        parts = symbol.split(".")
+        for split_idx in range(len(parts) - 1, 0, -1):
+            mod_name = ".".join(parts[:split_idx])
+            try:
+                obj: object = importlib.import_module(mod_name)
+            except ModuleNotFoundError:
+                continue
+            for attr in parts[split_idx:]:
+                obj = getattr(obj, attr)
+            return obj
+        raise ImportError(f"Could not resolve catalog symbol {symbol!r}")
+
     assert "AudioEffectRack" in ec
     sc = subsystem_catalog()
     for subsys in (
@@ -763,8 +778,19 @@ def test_catalog_no_leading_underscore_params_and_bounds_ratchet() -> None:
         "musical_analysis",
         "stereo_pan_modes",
         "per_note_expression",
+        "stem_separation",
+        "drum_replacement",
+        "asset_bundle",
+        "render_queue",
+        "session_monitor",
     ):
         assert subsys in sc, f"Missing subsystem '{subsys}' in subsystem_catalog()"
+    for sub_name, sub_entry in sc.items():
+        assert sub_entry["symbols"], f"Subsystem '{sub_name}' has empty symbols"
+        for sym in sub_entry["symbols"]:
+            assert _resolve_catalog_symbol(sym) is not None, (
+                f"Subsystem '{sub_name}' symbol '{sym}' failed to resolve"
+            )
 
 
 def test_shared_sound_families_physical_spectral_and_disambiguation() -> None:

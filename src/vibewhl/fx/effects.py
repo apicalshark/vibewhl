@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import numpy as np
 
+from vibewhl.core.errors import ParameterValidationError, TypeValidationError
+
 
 class _LazyScipySignal:
     def __getattr__(self, name: str) -> Any:
@@ -78,11 +80,13 @@ def validate_resonant_filter_params(
     """Validate ``resonant_filter`` arguments eagerly."""
     if mode not in RESONANT_FILTER_MODES:
         valid = ", ".join(sorted(RESONANT_FILTER_MODES))
-        raise ValueError(f"Unknown filter mode '{mode}'. Valid: {valid}")
+        raise ParameterValidationError(f"Unknown filter mode '{mode}'. Valid: {valid}")
     if not np.isfinite(float(cutoff_hz)) or float(cutoff_hz) <= 0.0:
-        raise ValueError(f"resonant_filter cutoff_hz must be > 0, got {cutoff_hz!r}")
+        raise ParameterValidationError(
+            f"resonant_filter cutoff_hz must be > 0, got {cutoff_hz!r}"
+        )
     if not np.isfinite(float(q)) or float(q) <= 0.0:
-        raise ValueError(f"resonant_filter q must be > 0, got {q!r}")
+        raise ParameterValidationError(f"resonant_filter q must be > 0, got {q!r}")
     return mode
 
 
@@ -90,7 +94,9 @@ def validate_waveshaper_params(*, mode: str = "tanh") -> str:
     """Validate ``waveshaper`` arguments eagerly."""
     if mode not in WAVESHAPER_MODES:
         valid = ", ".join(sorted(WAVESHAPER_MODES))
-        raise ValueError(f"Unknown waveshaper mode '{mode}'. Valid: {valid}")
+        raise ParameterValidationError(
+            f"Unknown waveshaper mode '{mode}'. Valid: {valid}"
+        )
     return mode
 
 
@@ -98,7 +104,9 @@ def validate_automated_filter_params(*, mode: str = "highpass") -> str:
     """Validate ``automated_filter`` arguments eagerly."""
     if mode not in RESONANT_FILTER_MODES:
         valid = ", ".join(sorted(RESONANT_FILTER_MODES))
-        raise ValueError(f"Unknown automated_filter mode '{mode}'. Valid: {valid}")
+        raise ParameterValidationError(
+            f"Unknown automated_filter mode '{mode}'. Valid: {valid}"
+        )
     return mode
 
 
@@ -111,17 +119,25 @@ def validate_hard_cut_params(
 ) -> None:
     """Validate ``hard_cut`` timing arguments eagerly."""
     if cut_beat is not None and timeline is None:
-        raise ValueError("hard_cut() requires timeline= when cut_beat is specified")
+        raise ParameterValidationError(
+            "hard_cut() requires timeline= when cut_beat is specified"
+        )
     if cut_sec is None and cut_beat is None:
-        raise ValueError(
+        raise ParameterValidationError(
             "hard_cut() requires either cut_sec or cut_beat (with timeline)"
         )
     if cut_sec is not None and float(cut_sec) < 0.0:
-        raise ValueError(f"hard_cut() cut_sec must be >= 0, got {cut_sec!r}")
+        raise ParameterValidationError(
+            f"hard_cut() cut_sec must be >= 0, got {cut_sec!r}"
+        )
     if cut_beat is not None and float(cut_beat) < 0.0:
-        raise ValueError(f"hard_cut() cut_beat must be >= 0, got {cut_beat!r}")
+        raise ParameterValidationError(
+            f"hard_cut() cut_beat must be >= 0, got {cut_beat!r}"
+        )
     if float(fade_ms) < 0.0:
-        raise ValueError(f"hard_cut() fade_ms must be >= 0, got {fade_ms!r}")
+        raise ParameterValidationError(
+            f"hard_cut() fade_ms must be >= 0, got {fade_ms!r}"
+        )
 
 
 def validate_tape_stop_params(
@@ -141,28 +157,34 @@ def validate_tape_stop_params(
         or duration_beats is not None
         or float(silence_after_beats) > 0.0
     ) and timeline is None:
-        raise ValueError(
+        raise ParameterValidationError(
             "tape_stop() requires timeline= when start_beat, duration_beats, "
             "or silence_after_beats is specified"
         )
     if start_sec is not None and float(start_sec) < 0.0:
-        raise ValueError(f"tape_stop() start_sec must be >= 0, got {start_sec!r}")
+        raise ParameterValidationError(
+            f"tape_stop() start_sec must be >= 0, got {start_sec!r}"
+        )
     if start_beat is not None and float(start_beat) < 0.0:
-        raise ValueError(f"tape_stop() start_beat must be >= 0, got {start_beat!r}")
+        raise ParameterValidationError(
+            f"tape_stop() start_beat must be >= 0, got {start_beat!r}"
+        )
     if duration_sec is not None and float(duration_sec) <= 0.0:
-        raise ValueError(f"tape_stop() duration_sec must be > 0, got {duration_sec!r}")
+        raise ParameterValidationError(
+            f"tape_stop() duration_sec must be > 0, got {duration_sec!r}"
+        )
     if duration_beats is not None and float(duration_beats) <= 0.0:
-        raise ValueError(
+        raise ParameterValidationError(
             f"tape_stop() duration_beats must be > 0, got {duration_beats!r}"
         )
     if float(curve) <= 0.0:
-        raise ValueError(f"tape_stop() curve must be > 0, got {curve!r}")
+        raise ParameterValidationError(f"tape_stop() curve must be > 0, got {curve!r}")
     if float(silence_after_beats) < 0.0:
-        raise ValueError(
+        raise ParameterValidationError(
             f"tape_stop() silence_after_beats must be >= 0, got {silence_after_beats!r}"
         )
     if float(silence_after_sec) < 0.0:
-        raise ValueError(
+        raise ParameterValidationError(
             f"tape_stop() silence_after_sec must be >= 0, got {silence_after_sec!r}"
         )
 
@@ -173,7 +195,7 @@ def note_value_to_seconds(note: str, bpm: float) -> float:
     key = note.strip().lower()
     if key not in _NOTE_BEATS:
         valid = ", ".join(sorted(_NOTE_BEATS))
-        raise ValueError(f"Unknown note value '{note}'. Valid: {valid}")
+        raise ParameterValidationError(f"Unknown note value '{note}'. Valid: {valid}")
     return _NOTE_BEATS[key] * (60.0 / bpm_val)
 
 
@@ -538,7 +560,7 @@ def lomm(
     from scipy import signal
 
     if mix is not None and depth is not None:
-        raise ValueError(
+        raise ParameterValidationError(
             "lomm: cannot specify both 'mix' and legacy 'depth' parameters"
         )
     eff_depth = (
@@ -604,7 +626,7 @@ def dispersion(
     """allpass dispersion: cascaded allpass phase disperser for punchy sci-fi/bass transients."""
 
     if mix is not None and amount is not None:
-        raise ValueError(
+        raise ParameterValidationError(
             "dispersion: cannot specify both 'mix' and legacy 'amount' parameters"
         )
     eff_amount = (
@@ -1113,7 +1135,7 @@ def automated_filter(
                 sections.append((lo_s, 4 if kind_off == 3 else 1, qv))
                 sections.append((hi_s, 3 if kind_off == 3 else 0, qv))
     else:
-        raise ValueError(f"Unknown automated_filter mode '{mode}'.")
+        raise ParameterValidationError(f"Unknown automated_filter mode '{mode}'.")
 
     wet_weight = np.clip(_one_pole(wet_weight.astype(np.float64), 5.0), 0.0, 1.0)
 
@@ -1465,7 +1487,7 @@ def _validate_soft_clipper_params(
     drive_val = float(drive_db)
     mix_val = float(mix)
     if not (np.isfinite(ceil_val) and np.isfinite(drive_val) and np.isfinite(mix_val)):
-        raise ValueError(
+        raise ParameterValidationError(
             "soft_clipper parameters ceiling_db, drive_db, and mix must be finite"
         )
     return ceil_val, drive_val, os_factor, mix_val
@@ -1566,7 +1588,7 @@ def _expand_mbc_param(
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
         items = list(value)
         if len(items) != num_bands:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"multiband_compressor '{name}' must have {num_bands} values for {num_bands} bands, "
                 f"got {len(items)}"
             )
@@ -1588,40 +1610,40 @@ def _resolve_mbc_config(
     mix: float,
 ) -> tuple[list[float], list[MultibandBand], float]:
     if isinstance(crossover_hz, (str, bytes)) or not isinstance(crossover_hz, Sequence):
-        raise TypeError(
+        raise TypeValidationError(
             "multiband_compressor crossover_hz must be a sequence of 1 to 3 frequencies"
         )
     freqs = [float(f) for f in crossover_hz]
     if len(freqs) not in (1, 2, 3):
-        raise ValueError(
+        raise ParameterValidationError(
             f"multiband_compressor supports 2 to 4 bands (1 to 3 crossover frequencies), "
             f"got {len(freqs)} crossover frequencies"
         )
     nyquist = SAMPLE_RATE * 0.5
     for idx, fc in enumerate(freqs):
         if not np.isfinite(fc) or fc <= 0.0 or fc >= nyquist:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"multiband_compressor crossover frequencies must be strictly within "
                 f"(0, {nyquist:.1f}) Hz, got {freqs}"
             )
         if idx > 0 and fc <= freqs[idx - 1]:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"multiband_compressor crossover frequencies must be strictly increasing, got {freqs}"
             )
 
     mix_val = float(mix)
     if not np.isfinite(mix_val):
-        raise ValueError("multiband_compressor mix must be finite")
+        raise ParameterValidationError("multiband_compressor mix must be finite")
 
     num_bands = len(freqs) + 1
     resolved: list[MultibandBand] = []
     if bands is not None:
         if isinstance(bands, (str, bytes)) or not isinstance(bands, Sequence):
-            raise TypeError(
+            raise TypeValidationError(
                 "multiband_compressor bands must be a sequence of band configurations"
             )
         if len(bands) != num_bands:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"multiband_compressor expected {num_bands} bands for {len(freqs)} crossovers, "
                 f"got {len(bands)}"
             )
@@ -1631,7 +1653,7 @@ def _resolve_mbc_config(
             elif isinstance(spec, Mapping):
                 unknown = set(spec) - _MB_BAND_FIELDS
                 if unknown:
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"multiband_compressor band {idx} has unknown keys: {sorted(unknown)}"
                     )
                 band_cfg = MultibandBand(
@@ -1643,7 +1665,7 @@ def _resolve_mbc_config(
                     bypass=bool(spec.get("bypass", False)),
                 )
             else:
-                raise TypeError(
+                raise TypeValidationError(
                     f"multiband_compressor band {idx} must be a MultibandBand or mapping, "
                     f"got {type(spec).__name__}"
                 )
@@ -1675,19 +1697,19 @@ def _resolve_mbc_config(
             and np.isfinite(b.release_ms)
             and np.isfinite(b.makeup_db)
         ):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"multiband_compressor band {idx} has non-finite parameter values"
             )
         if b.ratio < 1.0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"multiband_compressor band {idx} ratio must be >= 1.0, got {b.ratio}"
             )
         if b.attack_ms <= 0.0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"multiband_compressor band {idx} attack_ms must be > 0, got {b.attack_ms}"
             )
         if b.release_ms <= 0.0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"multiband_compressor band {idx} release_ms must be > 0, got {b.release_ms}"
             )
 
@@ -2048,7 +2070,7 @@ def rotary_speaker(
         elif sp == "fast":
             default_horn, default_drum = 6.2, 5.4
         else:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Unknown rotary_speaker speed '{speed}'. Valid: 'slow', 'fast', or float Hz"
             )
     else:

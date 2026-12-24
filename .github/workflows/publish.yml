@@ -5,6 +5,10 @@ on:
     types: [published]
   workflow_dispatch:
 
+concurrency:
+  group: publish-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -19,12 +23,29 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
+          cache-python: true
+          cache-suffix: publish-build
 
       - name: Install Python 3.12
         run: uv python install 3.12
 
       - name: Sync dependencies
         run: uv sync --locked --group dev --quiet
+
+      - name: Cache default SoundFont
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: soundbanks
+          key: soundbanks-generaluser-v1
+
+      - name: Cache Numba JIT artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .numba_cache
+          key: numba-${{ runner.os }}-py3.12-publish-${{ hashFiles('uv.lock') }}
+          restore-keys: |
+            numba-${{ runner.os }}-py3.12-publish-
+            numba-${{ runner.os }}-py3.12-
 
       - name: Verify release tag matches package version
         if: github.event_name == 'release'
@@ -47,28 +68,26 @@ jobs:
           fi
 
       - name: Run Ruff lint check
-        run: uv run --no-sync ruff check src tests scripts
+        run: uv run --no-sync ruff check src tests scripts examples
 
       - name: Run Ruff format check
-        run: uv run --no-sync ruff format --check src tests scripts
+        run: uv run --no-sync ruff format --check src tests scripts examples
 
       - name: Run mypy
-        run: uv run --no-sync mypy src/vibewhl
+        run: uv run --no-sync mypy src/vibewhl scripts
 
       - name: Run import-linter
         env:
           PYTHONPATH: src
         run: uv run --no-sync lint-imports
 
-      - name: Run architecture and documentation contract tests
-        env:
-          OMP_NUM_THREADS: "1"
-          OPENBLAS_NUM_THREADS: "1"
-          NUMBA_NUM_THREADS: "1"
-        run: uv run --no-sync pytest tests/test_architecture_contracts.py tests/test_docs_drift.py tests/test_lazy_imports.py
+      - name: Verify asset checksums (offline)
+        run: uv run --no-sync python scripts/verify_asset_checksums.py
 
       - name: Run pytest
         env:
+          VIBEWHL_ASSETS_DIR: ${{ github.workspace }}/soundbanks
+          NUMBA_CACHE_DIR: ${{ github.workspace }}/.numba_cache
           OMP_NUM_THREADS: "1"
           OPENBLAS_NUM_THREADS: "1"
           NUMBA_NUM_THREADS: "1"
@@ -110,7 +129,9 @@ jobs:
     name: Attest Build Provenance
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
+      contents: read
       id-token: write
       attestations: write
     steps:
@@ -127,7 +148,7 @@ jobs:
 
   publish-testpypi:
     name: Publish to TestPyPI
-    needs: build
+    needs: [build, attest]
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -150,7 +171,7 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    needs: build
+    needs: [build, attest]
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -174,6 +195,7 @@ jobs:
     needs: [build, attest, publish-pypi]
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:

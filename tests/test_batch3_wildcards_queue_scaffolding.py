@@ -290,3 +290,78 @@ class TestTask43ScaffoldingAndGenreTemplates:
             ).exit_code
             == 0
         )
+
+    def test_scaffold_from_source_escapes_malicious_filenames_in_docstrings(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Filenames containing triple quotes, backslashes, or newlines cannot inject code."""
+        import ast
+
+        from vibewhl.assembly import Session, export_dawproject
+        from vibewhl.core.midi_io import export_midi
+        from vibewhl.core.timeline import NoteEvent
+
+        monkeypatch.chdir(tmp_path)
+        runner = CliRunner()
+        canary = tmp_path / "canary_executed.txt"
+        payload = 'demo""";open("canary_executed.txt","w").write("INERT_CANARY");"""\\\n\'\'\''
+
+        # 1. MIDI branch
+        midi_path = tmp_path / f"{payload}.mid"
+        export_midi(
+            {"lead": [NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0)]},
+            midi_path,
+            bpm=120.0,
+        )
+        midi_out = tmp_path / "out_midi"
+        res_m = runner.invoke(app, ["init", str(midi_out), "--from", str(midi_path)])
+        assert res_m.exit_code == 0, res_m.output
+        tree_m = ast.parse((midi_out / "song.py").read_text(encoding="utf-8"))
+        assert isinstance(tree_m.body[0], ast.Expr)
+        assert isinstance(tree_m.body[0].value, ast.Constant)
+        assert isinstance(tree_m.body[0].value.value, str)
+        assert isinstance(tree_m.body[1], ast.ImportFrom)
+        res_m_dry = runner.invoke(
+            app, ["render", str(midi_out / "song.py"), "--dry-run"]
+        )
+        assert res_m_dry.exit_code == 0, res_m_dry.output
+        assert not canary.exists()
+
+        # 2. Audio stem directory branch
+        stems_dir = tmp_path / f"stems_{payload}"
+        stems_dir.mkdir()
+        _tone(0.25, freq=220.0).save_wav(stems_dir / "kick.wav")
+        stems_out = tmp_path / "out_stems"
+        res_s = runner.invoke(app, ["init", str(stems_out), "--from", str(stems_dir)])
+        assert res_s.exit_code == 0, res_s.output
+        tree_s = ast.parse((stems_out / "song.py").read_text(encoding="utf-8"))
+        assert isinstance(tree_s.body[0], ast.Expr)
+        assert isinstance(tree_s.body[0].value, ast.Constant)
+        assert isinstance(tree_s.body[0].value.value, str)
+        assert isinstance(tree_s.body[1], ast.ImportFrom)
+        res_s_dry = runner.invoke(
+            app, ["render", str(stems_out / "song.py"), "--dry-run"]
+        )
+        assert res_s_dry.exit_code == 0, res_s_dry.output
+        assert not canary.exists()
+
+        # 3. DAWproject branch
+        dp_sess = Session(bpm=120.0, bars=1.0, title="Safe")
+        dp_sess.add_track("tone", _tone(1.0))
+        dp_path = tmp_path / f"{payload}.dawproject"
+        export_dawproject(dp_sess, dp_path)
+        dp_out = tmp_path / "out_dp"
+        res_dp = runner.invoke(
+            app, ["import-dawproject", str(dp_path), "--scaffold", str(dp_out)]
+        )
+        assert res_dp.exit_code == 0, res_dp.output
+        tree_dp = ast.parse((dp_out / "song.py").read_text(encoding="utf-8"))
+        assert isinstance(tree_dp.body[0], ast.Expr)
+        assert isinstance(tree_dp.body[0].value, ast.Constant)
+        assert isinstance(tree_dp.body[0].value.value, str)
+        assert isinstance(tree_dp.body[1], ast.ImportFrom)
+        res_dp_dry = runner.invoke(
+            app, ["render", str(dp_out / "song.py"), "--dry-run"]
+        )
+        assert res_dp_dry.exit_code == 0, res_dp_dry.output
+        assert not canary.exists()

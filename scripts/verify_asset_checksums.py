@@ -174,10 +174,10 @@ def main(argv: list[str] | None = None) -> int:
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=max(1, args.workers)
     ) as pool:
-        for key, err in pool.map(_verify_one, assets):
-            if err:
-                print(f"FAIL {key}: {err}", file=sys.stderr)
-                remote_errors.append(f"{key}: {err}")
+        for key, remote_err in pool.map(_verify_one, assets):
+            if remote_err:
+                print(f"FAIL {key}: {remote_err}", file=sys.stderr)
+                remote_errors.append(f"{key}: {remote_err}")
             else:
                 print(f"OK   {key}")
 

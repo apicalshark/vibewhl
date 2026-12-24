@@ -35,7 +35,11 @@ _NUMBA_LOCK_FILE: TextIO | None = None
 def _configure_worker_numba_cache(worker_id: str) -> None:
     global _NUMBA_LOCK_FILE
     os.environ.setdefault("NUMBA_NUM_THREADS", "1")
-    if os.environ.get("NUMBA_CACHE_DIR"):
+    preset_cache_dir = os.environ.get("NUMBA_CACHE_DIR")
+    if preset_cache_dir:
+        worker_dir = Path(preset_cache_dir) / worker_id
+        worker_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["NUMBA_CACHE_DIR"] = str(worker_dir)
         return
 
     if fcntl is not None:

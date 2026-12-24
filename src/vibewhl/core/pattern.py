@@ -17,6 +17,7 @@ from typing import Any, Literal
 
 import numpy as np
 
+from vibewhl.core.errors import ParameterValidationError, TypeValidationError
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent
 from vibewhl.theory.harmony import Key
 
@@ -209,30 +210,30 @@ class Pattern:
         """
         if isinstance(note_or_pitch, NoteEvent):
             if start_beat is not None or duration_beats is not None or kwargs:
-                raise TypeError(
+                raise TypeValidationError(
                     "add_note(NoteEvent) takes no extra timing/field arguments"
                 )
             note = note_or_pitch.model_copy(deep=True)
         else:
             if "start" in kwargs:
                 if start_beat is not None:
-                    raise TypeError(
+                    raise TypeValidationError(
                         "add_note(): pass either start_beat or start, not both"
                     )
                 start_beat = kwargs.pop("start")
             if "beat" in kwargs:
                 if start_beat is not None:
-                    raise TypeError(
+                    raise TypeValidationError(
                         "add_note(): pass either start_beat or beat, not both"
                     )
                 start_beat = kwargs.pop("beat")
             if start_beat is None or duration_beats is None:
-                raise TypeError(
+                raise TypeValidationError(
                     "add_note(pitch, ...) requires start_beat and duration_beats"
                 )
             unknown = set(kwargs) - _NOTE_FIELDS
             if unknown:
-                raise TypeError(
+                raise TypeValidationError(
                     f"add_note(): unknown NoteEvent fields {sorted(unknown)}"
                 )
             note = NoteEvent(
@@ -301,7 +302,9 @@ class Pattern:
             ev = event_or_controller.model_copy(deep=True)
         else:
             if value is None or beat is None:
-                raise TypeError("add_cc(controller, ...) requires value and beat")
+                raise TypeValidationError(
+                    "add_cc(controller, ...) requires value and beat"
+                )
             ev = CCEvent(
                 controller=int(event_or_controller),
                 value=int(value),
@@ -326,7 +329,9 @@ class Pattern:
             ev = event_or_semitones.model_copy(deep=True)
         else:
             if beat is None:
-                raise TypeError("add_pitch_bend(semitones, ...) requires beat")
+                raise TypeValidationError(
+                    "add_pitch_bend(semitones, ...) requires beat"
+                )
             ev = PitchBendEvent(
                 semitones=float(event_or_semitones),
                 beat=float(beat),
@@ -364,7 +369,9 @@ class Pattern:
         if kwargs:
             unknown = set(kwargs) - {"semitone", "amount", "steps"}
             if unknown:
-                raise TypeError(f"transpose(): unknown arguments {sorted(unknown)}")
+                raise TypeValidationError(
+                    f"transpose(): unknown arguments {sorted(unknown)}"
+                )
             semitones = int(next(iter(kwargs.values())))
         semis = int(semitones)
 
@@ -373,7 +380,7 @@ class Pattern:
             for n in src:
                 new_pitch = n.pitch + semis
                 if not 0 <= new_pitch <= 127:
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"transpose({semis:+d}) pushes pitch {n.pitch} out of 0..127"
                     )
                 out.append(n.model_copy(deep=True, update={"pitch": new_pitch}))
@@ -389,7 +396,9 @@ class Pattern:
         if kwargs:
             unknown = set(kwargs) - {"offset_beats", "offset"}
             if unknown:
-                raise TypeError(f"shift(): unknown arguments {sorted(unknown)}")
+                raise TypeValidationError(
+                    f"shift(): unknown arguments {sorted(unknown)}"
+                )
             beats = float(next(iter(kwargs.values())))
         delta = float(beats)
 
@@ -398,7 +407,7 @@ class Pattern:
             for n in src:
                 new_start = n.start_beat + delta
                 if new_start < 0.0:
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"shift({delta:+g}) moves note at beat {n.start_beat} below 0"
                     )
                 out.append(n.model_copy(deep=True, update={"start_beat": new_start}))
@@ -410,7 +419,7 @@ class Pattern:
         for e in self.cc_events:
             new_beat = e.beat + delta
             if new_beat < 0.0:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"shift({delta:+g}) moves CC event at beat {e.beat} below 0"
                 )
             cc.append(e.model_copy(deep=True, update={"beat": new_beat}))
@@ -418,13 +427,13 @@ class Pattern:
         for pb in self.pitch_bends:
             new_beat = pb.beat + delta
             if new_beat < 0.0:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"shift({delta:+g}) moves pitch bend at beat {pb.beat} below 0"
                 )
             bends.append(pb.model_copy(deep=True, update={"beat": new_beat}))
         length = None if self.length_beats is None else self.length_beats + delta
         if length is not None and length < 0.0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"shift({delta:+g}) makes length_beats negative ({length})"
             )
         return self._spawn(
@@ -438,7 +447,9 @@ class Pattern:
     def repeat(self, times: int, *, gap_beats: float = 0.0) -> Pattern:
         """Tile this pattern `times` times in total (original first), `gap_beats` between copies."""
         if times < 1:
-            raise ValueError(f"repeat(times) requires times >= 1, got {times}")
+            raise ParameterValidationError(
+                f"repeat(times) requires times >= 1, got {times}"
+            )
         span = self.end_beat + float(gap_beats)
         notes: list[NoteEvent] = []
         tracks: dict[str, list[NoteEvent]] = {k: [] for k in self.tracks}
@@ -516,7 +527,9 @@ class Pattern:
         bends = [e.model_copy(deep=True) for e in self.pitch_bends]
         for pat in (other, *more):
             if not isinstance(pat, Pattern):
-                raise TypeError(f"merge() expected Pattern, got {type(pat).__name__}")
+                raise TypeValidationError(
+                    f"merge() expected Pattern, got {type(pat).__name__}"
+                )
             notes.extend(n.model_copy(deep=True) for n in pat.notes)
             for k, lane in pat.tracks.items():
                 tracks.setdefault(k, []).extend(n.model_copy(deep=True) for n in lane)
@@ -585,7 +598,7 @@ class Pattern:
             )
             velocity_range = int(kwargs.pop("velocity_jitter"))
         if kwargs:
-            raise TypeError(f"humanize(): unknown arguments {sorted(kwargs)}")
+            raise TypeValidationError(f"humanize(): unknown arguments {sorted(kwargs)}")
         rng = np.random.default_rng(seed)
 
         def _hum(src: list[NoteEvent]) -> list[NoteEvent]:
@@ -634,7 +647,7 @@ class Pattern:
             else step_beats
         )
         if step <= 0:
-            raise ValueError(f"quantize step must be > 0, got {step}")
+            raise ParameterValidationError(f"quantize step must be > 0, got {step}")
         s = float(np.clip(strength, 0.0, 1.0))
 
         def _q(src: list[NoteEvent]) -> list[NoteEvent]:
@@ -726,7 +739,9 @@ class Pattern:
     ) -> Pattern:
         """Shift note pitches by ``steps`` scale degrees within ``key``."""
         if isinstance(steps, bool) or not isinstance(steps, int):
-            raise TypeError(f"transpose_diatonic steps must be int, got {steps!r}")
+            raise TypeValidationError(
+                f"transpose_diatonic steps must be int, got {steps!r}"
+            )
         resolved_key = self._coerce_key(key, mode)
         scale_pitches = self._scale_pitches_for_key(resolved_key)
 
@@ -759,7 +774,9 @@ class Pattern:
         if axis is not None and (
             isinstance(axis, bool) or not isinstance(axis, int) or not 0 <= axis <= 127
         ):
-            raise ValueError(f"invert axis must be int in 0..127 or None, got {axis!r}")
+            raise ParameterValidationError(
+                f"invert axis must be int in 0..127 or None, got {axis!r}"
+            )
         scale_pitches = (
             self._scale_pitches_for_key(self._coerce_key(key, mode))
             if key is not None
@@ -869,13 +886,13 @@ class Pattern:
         """Extend each note's duration to the next note onset (plus ``overlap_beats``)."""
         ov = float(overlap_beats)
         if not math.isfinite(ov):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"legato overlap_beats must be finite, got {overlap_beats!r}"
             )
         if max_gap_beats is not None:
             mg = float(max_gap_beats)
             if not math.isfinite(mg) or mg < 0.0:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"legato max_gap_beats must be >= 0 or None, got {max_gap_beats!r}"
                 )
         else:
@@ -917,7 +934,9 @@ class Pattern:
         """Linearly scale note start times, durations, and pattern length by ``factor``."""
         f = float(factor)
         if not math.isfinite(f) or f <= 0.0:
-            raise ValueError(f"stretch factor must be > 0, got {factor!r}")
+            raise ParameterValidationError(
+                f"stretch factor must be > 0, got {factor!r}"
+            )
 
         def _st(src: list[NoteEvent]) -> list[NoteEvent]:
             return [
@@ -974,19 +993,21 @@ class Pattern:
         else:
             pts = sorted((float(x), float(y)) for x, y in curve)
             if len(pts) < 2:
-                raise ValueError(
+                raise ParameterValidationError(
                     "time_warp breakpoint curve requires at least 2 points"
                 )
             xs = [p[0] for p in pts]
             ys = [p[1] for p in pts]
             if any(not (math.isfinite(x) and math.isfinite(y)) for x, y in pts):
-                raise ValueError("time_warp curve points must be finite")
+                raise ParameterValidationError("time_warp curve points must be finite")
             if any(xs[i + 1] <= xs[i] for i in range(len(xs) - 1)):
-                raise ValueError(
+                raise ParameterValidationError(
                     "time_warp curve x coordinates must be strictly increasing"
                 )
             if any(ys[i + 1] < ys[i] for i in range(len(ys) - 1)):
-                raise ValueError("time_warp curve y coordinates must be non-decreasing")
+                raise ParameterValidationError(
+                    "time_warp curve y coordinates must be non-decreasing"
+                )
 
             def warp_fn(u: float) -> float:
                 return float(np.interp(u, xs, ys))
@@ -994,9 +1015,11 @@ class Pattern:
         # Quick monotonicity sanity check on [0, 1]
         probes = [warp_fn(i / 8.0) for i in range(9)]
         if any(not math.isfinite(v) for v in probes):
-            raise ValueError("time_warp curve returned non-finite value")
+            raise ParameterValidationError("time_warp curve returned non-finite value")
         if any(probes[i + 1] < probes[i] - 1e-9 for i in range(len(probes) - 1)):
-            raise ValueError("time_warp curve must be monotonically non-decreasing")
+            raise ParameterValidationError(
+                "time_warp curve must be monotonically non-decreasing"
+            )
 
         def _map_beat(b: float) -> float:
             u = max(0.0, min(1.0, float(b) / span))
@@ -1058,14 +1081,16 @@ class Pattern:
         """Stagger simultaneous chord notes in time and velocity."""
         spread = float(spread_beats)
         if not math.isfinite(spread) or spread < 0.0:
-            raise ValueError(f"strum spread_beats must be >= 0, got {spread_beats!r}")
+            raise ParameterValidationError(
+                f"strum spread_beats must be >= 0, got {spread_beats!r}"
+            )
         if direction not in ("up", "down", "alternate", "random"):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Unknown strum direction {direction!r}. Valid: up, down, alternate, random"
             )
         vc = float(velocity_curve)
         if not math.isfinite(vc) or vc <= 0.0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"strum velocity_curve must be > 0, got {velocity_curve!r}"
             )
         win = max(0.0, float(chord_window_beats))
@@ -1152,15 +1177,17 @@ class Pattern:
             "turn",
         )
         if kind not in valid_kinds:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Unknown ornament kind {kind!r}. Valid: {', '.join(valid_kinds)}"
             )
         step = float(step_beats)
         if not math.isfinite(step) or step <= 0.0:
-            raise ValueError(f"ornament step_beats must be > 0, got {step_beats!r}")
+            raise ParameterValidationError(
+                f"ornament step_beats must be > 0, got {step_beats!r}"
+            )
         vscale = float(velocity_scale)
         if not math.isfinite(vscale) or vscale <= 0.0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"ornament velocity_scale must be > 0, got {velocity_scale!r}"
             )
         scale_pitches = (
@@ -1289,7 +1316,7 @@ class Pattern:
     ) -> Pattern:
         """Deterministically permute pitch, rhythm, or velocity sequences across notes."""
         if mode not in ("pitch", "rhythm", "velocity", "all"):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Unknown recombine mode {mode!r}. Valid: pitch, rhythm, velocity, all"
             )
         rng = np.random.default_rng(int(seed))
@@ -1360,7 +1387,9 @@ class Pattern:
                 if cell in ("x", "X") or cell.isdigit() and int(cell) > 0:
                     pitch, vel, extra = lane_pitch, default_velocity, {}
                 else:
-                    raise ValueError(f"from_steps(): unknown step cell {cell!r}")
+                    raise ParameterValidationError(
+                        f"from_steps(): unknown step cell {cell!r}"
+                    )
             elif isinstance(cell, dict):
                 data = dict(cell)
                 pitch = _coerce_pitch(data.pop("pitch", lane_pitch))
@@ -1372,7 +1401,7 @@ class Pattern:
                 }
                 unknown = set(data) - set(extra) - {"pitch", "velocity"}
                 if unknown:
-                    raise TypeError(
+                    raise TypeValidationError(
                         f"from_steps(): unknown note fields in cell {sorted(unknown)}"
                     )
             elif isinstance(cell, (tuple, list)):
@@ -1383,7 +1412,7 @@ class Pattern:
                     pitch, vel = _coerce_pitch(cell[0]), int(cell[1])
                     extra = {"pan": float(cell[2])}
                 else:
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"from_steps(): tuple cell must be (pitch, velocity[, pan]), got {cell!r}"
                     )
             elif isinstance(cell, (int, float)) and not isinstance(cell, bool):
@@ -1391,7 +1420,9 @@ class Pattern:
                     continue
                 pitch, vel, extra = int(cell), default_velocity, {}
             else:
-                raise TypeError(f"from_steps(): unsupported step cell {cell!r}")
+                raise TypeValidationError(
+                    f"from_steps(): unsupported step cell {cell!r}"
+                )
             if velocities is not None:
                 vel = int(velocities[i])
             if pans is not None:
@@ -1437,13 +1468,15 @@ class Pattern:
         rotates every lane left by that many steps.
         """
         if step_beats <= 0:
-            raise ValueError(f"from_steps step_beats must be > 0, got {step_beats}")
+            raise ParameterValidationError(
+                f"from_steps step_beats must be > 0, got {step_beats}"
+            )
         if isinstance(grid, str):
             lanes: list[Any] = [list(grid)]
         elif isinstance(grid, (list, tuple)):
             lanes = list(grid)
         else:
-            raise TypeError(
+            raise TypeValidationError(
                 f"from_steps(): grid must be str or sequence, got {type(grid).__name__}"
             )
         if (
@@ -1510,9 +1543,9 @@ class Pattern:
     ) -> Pattern:
         """Maximally-even Euclidean rhythm: `pulses` hits distributed over `steps` steps."""
         if steps < 1:
-            raise ValueError(f"euclidean steps must be >= 1, got {steps}")
+            raise ParameterValidationError(f"euclidean steps must be >= 1, got {steps}")
         if not 0 <= pulses <= steps:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"euclidean pulses must be within 0..steps, got {pulses}/{steps}"
             )
         bits = _euclidean_bits(int(pulses), int(steps))

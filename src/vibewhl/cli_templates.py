@@ -520,6 +520,11 @@ def _infer_bus_for_name(name: str) -> str:
     return "leads"
 
 
+def _format_module_docstring(text: str) -> str:
+    """Return a safe single-expression Python string literal for a module docstring."""
+    return repr(text)
+
+
 def scaffold_from_source(
     source: Path,
     directory: Path,
@@ -580,7 +585,10 @@ def scaffold_from_source(
                 max_dur = max(max_dur, float(buf.duration_seconds))
         bars_est = max(1.0, round(max_dur / 2.0, 2))
         tracks_code = "\n".join(track_lines)
-        script_text = f'''"""Audio stem Session scaffolded by ``vibewhl init --from {src.name}``."""
+        doc_literal = _format_module_docstring(
+            f"Audio stem Session scaffolded by ``vibewhl init --from {src.name}``."
+        )
+        script_text = f"""{doc_literal}
 
 from pathlib import Path
 
@@ -603,7 +611,7 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-'''
+"""
         script_path.write_text(script_text, encoding="utf-8")
 
     elif src.suffix.lower() in (".mid", ".midi"):
@@ -624,7 +632,10 @@ if __name__ == "__main__":
             for n in tr_notes:
                 max_beat = max(max_beat, float(n.start_beat) + float(n.duration_beats))
         bars_est = max(1.0, float(int((max_beat + beats_per_bar - 1) // beats_per_bar)))
-        script_text = f'''"""MIDI Session scaffolded by ``vibewhl init --from {src.name}``."""
+        doc_literal = _format_module_docstring(
+            f"MIDI Session scaffolded by ``vibewhl init --from {src.name}``."
+        )
+        script_text = f"""{doc_literal}
 
 from pathlib import Path
 
@@ -677,7 +688,7 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-'''
+"""
         script_path.write_text(script_text, encoding="utf-8")
 
     elif src.suffix.lower() == ".dawproject":
@@ -696,7 +707,10 @@ if __name__ == "__main__":
         shutil.copy2(src, dest_asset)
         copied_assets.append(f"assets/{src.name}")
 
-        script_text = f'''"""DAWproject Session scaffolded by ``vibewhl init --from {src.name}``."""
+        doc_literal = _format_module_docstring(
+            f"DAWproject Session scaffolded by ``vibewhl init --from {src.name}``."
+        )
+        script_text = f"""{doc_literal}
 
 from pathlib import Path
 
@@ -717,7 +731,7 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-'''
+"""
         script_path.write_text(script_text, encoding="utf-8")
     else:
         raise ParameterValidationError(

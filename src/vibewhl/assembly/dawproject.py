@@ -16,9 +16,8 @@ import xml.etree.ElementTree as ET
 import zipfile
 from collections import defaultdict
 from collections.abc import Callable, Mapping
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
-from xml.parsers import expat
 
 from pedalboard import (
     Compressor as PbCompressor,
@@ -67,8 +66,9 @@ __all__ = [
 
 DAWPROJECT_VERSION = "1.0"
 _VIBEWHL_SIDECAR_PATH = "vibewhl/extensions.json"
-_VIBEWHL_SIDECAR_SCHEMA_VERSION = 2
-_SUPPORTED_SIDECAR_VERSIONS: tuple[int, ...] = (1, 2)
+_VIBEWHL_MEDIA_PREFIX = "vibewhl/media/"
+_VIBEWHL_SIDECAR_SCHEMA_VERSION = 3
+_SUPPORTED_SIDECAR_VERSIONS: tuple[int, ...] = (1, 2, 3)
 _BAR_BEAT_EPS = 1e-5
 
 # Security limits for untrusted .dawproject ZIP/XML archives
@@ -203,22 +203,13 @@ def _safe_audio_filename(name: str, index: int, used: set[str]) -> str:
 
 def _validate_zip_member_path(member_path: str) -> str:
     """Validate an archive member path to reject directory traversal and absolute paths."""
-    if not member_path or "\x00" in member_path:
-        raise ParameterValidationError(f"Invalid archive entry path: {member_path!r}")
-    normalized = member_path.replace("\\", "/")
-    if normalized.startswith("/") or _WINDOWS_DRIVE_RE.match(normalized):
-        raise ParameterValidationError(
-            f"Absolute archive entry path rejected for security: {member_path!r}"
-        )
-    parts = PurePosixPath(normalized).parts
-    if ".." in parts:
-        raise ParameterValidationError(
-            f"Directory traversal in archive entry path rejected: {member_path!r}"
-        )
-    canon = PurePosixPath(normalized).as_posix()
-    if canon in ("", "."):
-        raise ParameterValidationError(f"Invalid archive entry path: {member_path!r}")
-    return canon
+    from vibewhl.core._archive_security import validate_zip_member_path
+
+    return validate_zip_member_path(
+        member_path,
+        error_cls=ParameterValidationError,
+        archive_label="archive",
+    )
 
 
 def _read_zip_member_bounded(
@@ -228,80 +219,32 @@ def _read_zip_member_bounded(
     max_bytes: int,
     total_budget_remaining: int,
 ) -> bytes:
-    """Stream-read a ZIP member with strict per-entry and cumulative byte caps."""
-    limit = min(max_bytes, total_budget_remaining)
-    if info.file_size > max_bytes:
-        raise ParameterValidationError(
-            f"Archive entry {info.filename!r} exceeds maximum allowed size "
-            f"({info.file_size} > {max_bytes} bytes)."
-        )
-    if info.file_size > total_budget_remaining:
-        raise ParameterValidationError(
-            f"Archive cumulative uncompressed size exceeds maximum allowed limit "
-            f"({_MAX_ZIP_TOTAL_BYTES} bytes)."
-        )
-    chunks: list[bytes] = []
-    read_total = 0
-    with zf.open(info, "r") as stream:
-        while True:
-            chunk = stream.read(65536)
-            if not chunk:
-                break
-            read_total += len(chunk)
-            if read_total > limit:
-                raise ParameterValidationError(
-                    f"Archive entry {info.filename!r} exceeded uncompressed size limit "
-                    f"({limit} bytes) while reading."
-                )
-            chunks.append(chunk)
-    return b"".join(chunks)
+    """Stream-read a ZIP member with symlink rejection and strict per-entry/cumulative byte caps."""
+    from vibewhl.core._archive_security import read_zip_member_bounded
+
+    return read_zip_member_bounded(
+        zf,
+        info,
+        max_bytes=max_bytes,
+        total_budget_remaining=total_budget_remaining,
+        total_limit=_MAX_ZIP_TOTAL_BYTES,
+        error_cls=ParameterValidationError,
+        archive_label=".dawproject archive",
+    )
 
 
 def _parse_xml_bytes_safe(data: bytes, *, context: str) -> ET.Element:
     """Reject oversized XML and parser-level DTD/ENTITY/NOTATION declarations."""
-    if len(data) > _MAX_XML_BYTES:
-        raise ParameterValidationError(
-            f"XML document {context!r} exceeds maximum allowed size "
-            f"({len(data)} > {_MAX_XML_BYTES} bytes)."
-        )
+    from vibewhl.core._archive_security import parse_xml_bytes_safe
 
-    expat_parser = expat.ParserCreate(namespace_separator="}")
-
-    def _reject_doctype(*_args: object) -> None:
-        raise ParameterValidationError(
-            f"Disallowed XML <!DOCTYPE declaration rejected in {context!r}."
-        )
-
-    def _reject_entity(*_args: object) -> None:
-        raise ParameterValidationError(
-            f"Disallowed XML <!ENTITY declaration rejected in {context!r}."
-        )
-
-    def _reject_external_entity(*_args: object) -> int:
-        raise ParameterValidationError(
-            f"Disallowed external XML ENTITY reference rejected in {context!r}."
-        )
-
-    def _reject_notation(*_args: object) -> None:
-        raise ParameterValidationError(
-            f"Disallowed XML <!NOTATION declaration (DOCTYPE/ENTITY) rejected in {context!r}."
-        )
-
-    expat_parser.StartDoctypeDeclHandler = _reject_doctype
-    expat_parser.EntityDeclHandler = _reject_entity
-    expat_parser.UnparsedEntityDeclHandler = _reject_entity
-    expat_parser.ExternalEntityRefHandler = _reject_external_entity
-    expat_parser.NotationDeclHandler = _reject_notation
-
-    try:
-        expat_parser.Parse(data, True)
-    except expat.ExpatError as exc:
-        err = ET.ParseError(str(exc))
-        err.code = exc.code
-        err.position = (exc.lineno, exc.offset)
-        raise err from exc
-
-    return ET.fromstring(data)
+    return parse_xml_bytes_safe(
+        data,
+        context=context,
+        max_xml_bytes=_MAX_XML_BYTES,
+        error_cls=ParameterValidationError,
+        reject_all_doctype=True,
+        wrap_parse_error=False,
+    )
 
 
 def _xml_to_bytes(root: ET.Element) -> bytes:
@@ -1248,8 +1191,132 @@ def _require_finite_float(value: Any, field_name: str) -> float:
     return out
 
 
-def _build_vibewhl_sidecar(session: Session) -> bytes:
-    """Serialize vibewhl-specific arrangement and gain-staging metadata to versioned JSON."""
+def _safe_media_token(name: str) -> str:
+    """Return a filesystem/ZIP-safe token for an embedded sidecar media filename."""
+    cleaned = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in name)
+    return cleaned[:48] or "item"
+
+
+def _serialize_sidecar_instruments(
+    session: Session,
+    media_entries: list[tuple[str, AudioBuffer]],
+) -> dict[str, Any]:
+    """Serialize all track instruments into v3 sidecar presets, externalizing raw AudioBuffers."""
+    from vibewhl.core.presets import preset_from_instrument
+
+    out: dict[str, Any] = {}
+    for idx, (t_name, trk) in enumerate(session.tracks.items()):
+        inst = trk.instrument
+        if inst is None:
+            continue
+        safe_t = _safe_media_token(t_name)
+        restores: list[tuple[Any, str, Any]] = []
+        try:
+            # Externalize raw in-memory AudioBuffers on DrumKit pad layers
+            if type(inst).__name__ == "DrumKit":
+                pad_cfgs = getattr(inst, "_pad_configs", None)
+                if isinstance(pad_cfgs, Mapping):
+                    for note_id, cfg in sorted(pad_cfgs.items()):
+                        for li, layer in enumerate(getattr(cfg, "layers", ())):
+                            if (
+                                getattr(layer, "source", None) is None
+                                and getattr(layer, "generator", None) is None
+                                and isinstance(
+                                    getattr(layer, "buffer", None), AudioBuffer
+                                )
+                            ):
+                                rel_path = (
+                                    f"{_VIBEWHL_MEDIA_PREFIX}inst_{idx}_{safe_t}"
+                                    f"_pad_{int(note_id)}_layer_{li}.wav"
+                                )
+                                media_entries.append((rel_path, layer.buffer))
+                                restores.append((layer, "source", layer.source))
+                                layer.source = rel_path
+            # Externalize raw in-memory AudioBuffer on SpectralSynth / GranularSynth / SampleInstrument
+            elif getattr(inst, "_source_ref", None) is None:
+                raw_buf = getattr(inst, "_source_buffer", None) or getattr(
+                    inst, "buffer", None
+                )
+                if isinstance(raw_buf, AudioBuffer):
+                    rel_path = f"{_VIBEWHL_MEDIA_PREFIX}inst_{idx}_{safe_t}_src.wav"
+                    media_entries.append((rel_path, raw_buf))
+                    if hasattr(inst, "_source_ref"):
+                        restores.append((inst, "_source_ref", inst._source_ref))
+                        inst._source_ref = rel_path
+            preset = preset_from_instrument(inst, name=f"track_{t_name}_inst")
+            out[t_name] = preset.model_dump(mode="json")
+        except (ValueError, TypeError, KeyError, RuntimeError):
+            continue
+        finally:
+            for obj, attr, prev_val in restores:
+                setattr(obj, attr, prev_val)
+    return out
+
+
+def _build_vibewhl_sidecar_bundle(
+    session: Session,
+) -> tuple[bytes, list[tuple[str, AudioBuffer]]]:
+    """Serialize vibewhl-specific extensions (v3) and collect embedded WAV media entries."""
+    media_entries: list[tuple[str, AudioBuffer]] = []
+    take_lanes_payload: dict[str, Any] = {}
+    for lane_idx, (t_name, ln) in enumerate(
+        getattr(session.playlist, "take_lanes", {}).items()
+    ):
+        safe_t = _safe_media_token(t_name)
+        takes_meta: list[dict[str, Any]] = []
+        for take_idx, clip in enumerate(getattr(ln, "takes", ())):
+            src = getattr(clip, "source", None)
+            if isinstance(src, AudioBuffer):
+                audio_buf = src
+            elif isinstance(src, (str, Path)):
+                audio_buf = AudioBuffer.load_wav(src)
+            else:
+                continue
+            media_rel = (
+                f"{_VIBEWHL_MEDIA_PREFIX}take_{lane_idx}_{safe_t}_{take_idx}.wav"
+            )
+            media_entries.append((media_rel, audio_buf))
+            takes_meta.append(
+                {
+                    "media_path": media_rel,
+                    "start_beat": float(clip.start_beat),
+                    "length_beats": None
+                    if clip.length_beats is None
+                    else float(clip.length_beats),
+                    "trim_start_sec": float(clip.trim_start_sec),
+                    "trim_end_sec": None
+                    if clip.trim_end_sec is None
+                    else float(clip.trim_end_sec),
+                    "gain_db": float(clip.gain_db),
+                    "pan": float(clip.pan),
+                    "fade_in_ms": float(clip.fade_in_ms),
+                    "fade_out_ms": float(clip.fade_out_ms),
+                    "fade_curve": str(clip.fade_curve),
+                    "mute": bool(clip.mute),
+                    "pitch_semitones": float(clip.pitch_semitones),
+                    "warp_mode": str(clip.warp_mode),
+                }
+            )
+        take_lanes_payload[t_name] = {
+            "name": str(ln.name),
+            "mute": bool(ln.mute),
+            "default_crossfade_ms": float(ln.default_crossfade_ms),
+            "takes": takes_meta,
+            "comp_regions": [
+                {
+                    "start_beat": float(cr.start_beat),
+                    "end_beat": float(cr.end_beat),
+                    "take_index": int(cr.take_index),
+                    "crossfade_ms": None
+                    if cr.crossfade_ms is None
+                    else float(cr.crossfade_ms),
+                    "gain_db": float(cr.gain_db),
+                    "mute": bool(cr.mute),
+                }
+                for cr in ln.comp_regions
+            ],
+        }
+
     payload: dict[str, Any] = {
         "schema_version": _VIBEWHL_SIDECAR_SCHEMA_VERSION,
         "session": {
@@ -1309,27 +1376,7 @@ def _build_vibewhl_sidecar(session: Session) -> bytes:
             }
             for vca in session.vca_groups.values()
         ],
-        "take_lanes": {
-            t_name: {
-                "name": str(ln.name),
-                "mute": bool(ln.mute),
-                "default_crossfade_ms": float(ln.default_crossfade_ms),
-                "comp_regions": [
-                    {
-                        "start_beat": float(cr.start_beat),
-                        "end_beat": float(cr.end_beat),
-                        "take_index": int(cr.take_index),
-                        "crossfade_ms": None
-                        if cr.crossfade_ms is None
-                        else float(cr.crossfade_ms),
-                        "gain_db": float(cr.gain_db),
-                        "mute": bool(cr.mute),
-                    }
-                    for cr in ln.comp_regions
-                ],
-            }
-            for t_name, ln in getattr(session.playlist, "take_lanes", {}).items()
-        },
+        "take_lanes": take_lanes_payload,
         "send_options": {
             "tracks": {
                 t_name: {
@@ -1355,25 +1402,40 @@ def _build_vibewhl_sidecar(session: Session) -> bytes:
             },
         },
         "fx_racks": _serialize_sidecar_fx_racks(session),
+        "instruments": _serialize_sidecar_instruments(session, media_entries),
         "drum_kit_multi_out": _serialize_sidecar_drum_kit_multi_out(session),
     }
-    return (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    return (
+        (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+        media_entries,
+    )
+
+
+def _build_vibewhl_sidecar(session: Session) -> bytes:
+    """Serialize vibewhl-specific arrangement and gain-staging metadata to versioned JSON."""
+    raw, _ = _build_vibewhl_sidecar_bundle(session)
+    return raw
 
 
 def _serialize_sidecar_fx_racks(session: Session) -> dict[str, Any]:
-    """Serialize FXChains containing AudioEffectRack stages for v2 sidecar round-trip."""
+    """Serialize FXChains with AudioEffectRack stages and any non-empty post_master_fx."""
     from vibewhl.fx.presets import preset_from_fx_chain
 
-    def _maybe_chain(chain: Any, label: str) -> dict[str, Any] | None:
-        if chain is None or not hasattr(chain, "stages"):
+    def _maybe_chain(
+        chain: Any, label: str, *, require_rack: bool = True
+    ) -> dict[str, Any] | None:
+        if chain is None or not hasattr(chain, "stages") or len(chain.stages) == 0:
             return None
-        has_rack = any(
-            getattr(st, "method_name", None) == "effect_rack"
-            or getattr(getattr(st, "processor", None), "_is_fx_container_stage", False)
-            for st in chain.stages
-        )
-        if not has_rack:
-            return None
+        if require_rack:
+            has_rack = any(
+                getattr(st, "method_name", None) == "effect_rack"
+                or getattr(
+                    getattr(st, "processor", None), "_is_fx_container_stage", False
+                )
+                for st in chain.stages
+            )
+            if not has_rack:
+                return None
         try:
             return preset_from_fx_chain(chain, name=label).model_dump(mode="json")
         except (ValueError, TypeError, KeyError, RuntimeError):
@@ -1391,32 +1453,36 @@ def _serialize_sidecar_fx_racks(session: Session) -> dict[str, Any]:
     mf = _maybe_chain(session.master_fx, "master_fx")
     if mf is not None:
         out["master_fx"] = mf
-    pmf = _maybe_chain(session.post_master_fx, "post_master_fx")
+    pmf = _maybe_chain(session.post_master_fx, "post_master_fx", require_rack=False)
     if pmf is not None:
         out["post_master_fx"] = pmf
     return out
 
 
 def _serialize_sidecar_drum_kit_multi_out(session: Session) -> dict[str, Any]:
-    """Serialize DrumKit per-pad output_bus multi-out mappings for v2 sidecar round-trip."""
+    """Serialize DrumKit per-pad output_bus multi-out mappings from DrumKit.pad_configs."""
     out: dict[str, Any] = {}
     for t_name, trk in session.tracks.items():
         inst = trk.instrument
         if inst is None or type(inst).__name__ != "DrumKit":
             continue
-        pads = getattr(inst, "pads", None)
-        if not isinstance(pads, Mapping):
+        pad_cfgs = getattr(inst, "pad_configs", None)
+        if not isinstance(pad_cfgs, Mapping):
             continue
         pad_routes: dict[str, dict[str, Any]] = {}
-        for note_key, pad in pads.items():
+        for note_key, pad in pad_cfgs.items():
             bus_name = getattr(pad, "output_bus", None)
             if bus_name:
-                pad_routes[str(int(note_key))] = {
+                entry: dict[str, Any] = {
                     "name": str(getattr(pad, "name", f"pad_{note_key}")),
                     "output_bus": str(bus_name),
                     "gain_db": float(getattr(pad, "gain_db", 0.0)),
                     "pan": float(getattr(pad, "pan", 0.0)),
                 }
+                sends = getattr(pad, "sends", None)
+                if isinstance(sends, Mapping) and sends:
+                    entry["sends"] = {str(k): float(v) for k, v in sends.items()}
+                pad_routes[str(int(note_key))] = entry
         if pad_routes:
             out[t_name] = pad_routes
     return out
@@ -1601,6 +1667,9 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
         else {},
         "fx_racks": data.get("fx_racks", {})
         if isinstance(data.get("fx_racks"), dict)
+        else {},
+        "instruments": data.get("instruments", {})
+        if isinstance(data.get("instruments"), dict)
         else {},
         "drum_kit_multi_out": data.get("drum_kit_multi_out", {})
         if isinstance(data.get("drum_kit_multi_out"), dict)
@@ -2723,7 +2792,16 @@ def export_dawproject(
             zf.writestr("metadata.xml", _xml_to_bytes(metadata_el))
             zf.writestr("project.xml", _xml_to_bytes(project_el))
             if include_vibewhl_sidecar:
-                zf.writestr(_VIBEWHL_SIDECAR_PATH, _build_vibewhl_sidecar(session))
+                sidecar_bytes, sidecar_media = _build_vibewhl_sidecar_bundle(session)
+                zf.writestr(_VIBEWHL_SIDECAR_PATH, sidecar_bytes)
+                for media_rel, media_buf in sidecar_media:
+                    local_media = tmp_root / Path(media_rel).name
+                    media_buf.save_wav(local_media, subtype="FLOAT")
+                    zf.write(
+                        local_media,
+                        arcname=media_rel,
+                        compress_type=zipfile.ZIP_STORED,
+                    )
                 report.add_converted(f"sidecar:{_VIBEWHL_SIDECAR_PATH}")
             for arc_path, buf in audio_entries:
                 local_wav = tmp_root / Path(arc_path).name
@@ -4187,35 +4265,172 @@ def import_dawproject(
                             )
                 from vibewhl.core.comping import CompRegion, TakeLane
 
-                for t_name, tl_data in parsed_sidecar.get("take_lanes", {}).items():
-                    if t_name in session.tracks and isinstance(tl_data, dict):
-                        regions = [
-                            CompRegion(
-                                start_beat=float(cr["start_beat"]),
-                                end_beat=float(cr["end_beat"]),
-                                take_index=int(cr["take_index"]),
-                                crossfade_ms=None
-                                if cr.get("crossfade_ms") is None
-                                else float(cr["crossfade_ms"]),
-                                gain_db=float(cr.get("gain_db", 0.0)),
-                                mute=bool(cr.get("mute", False)),
+                def _rebase_sidecar_media_paths(obj: Any, media_root: Path) -> Any:
+                    if isinstance(obj, str) and obj.startswith(_VIBEWHL_MEDIA_PREFIX):
+                        candidate = (media_root / obj).resolve()
+                        if candidate.is_relative_to(media_root) and candidate.is_file():
+                            return str(candidate)
+                        return obj
+                    if isinstance(obj, dict):
+                        return {
+                            k: _rebase_sidecar_media_paths(v, media_root)
+                            for k, v in obj.items()
+                        }
+                    if isinstance(obj, list):
+                        return [_rebase_sidecar_media_paths(v, media_root) for v in obj]
+                    return obj
+
+                with tempfile.TemporaryDirectory(
+                    prefix="vibewhl-dawproject-media-"
+                ) as media_tmpdir:
+                    media_root = Path(media_tmpdir).resolve()
+                    for member_name in validated_members:
+                        if member_name.startswith(
+                            _VIBEWHL_MEDIA_PREFIX
+                        ) and not member_name.endswith("/"):
+                            dest = (media_root / member_name).resolve()
+                            if not dest.is_relative_to(media_root):
+                                continue
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            dest.write_bytes(_safe_read(member_name))
+
+                    for t_name, tl_data in parsed_sidecar.get("take_lanes", {}).items():
+                        if t_name in session.tracks and isinstance(tl_data, dict):
+                            restored_takes: list[AudioClip] = []
+                            for take_entry in tl_data.get("takes", []):
+                                if not isinstance(take_entry, dict):
+                                    continue
+                                m_path = take_entry.get("media_path")
+                                if not isinstance(m_path, str) or not m_path.startswith(
+                                    _VIBEWHL_MEDIA_PREFIX
+                                ):
+                                    continue
+                                local_file = (media_root / m_path).resolve()
+                                if (
+                                    not local_file.is_relative_to(media_root)
+                                    or not local_file.is_file()
+                                ):
+                                    continue
+                                take_buf = AudioBuffer.load_wav(local_file)
+                                raw_fc = str(take_entry.get("fade_curve", "cosine"))
+                                fade_curve: Literal[
+                                    "cosine", "linear", "equal_power", "exp"
+                                ] = (
+                                    raw_fc  # type: ignore[assignment]
+                                    if raw_fc
+                                    in ("cosine", "linear", "equal_power", "exp")
+                                    else "cosine"
+                                )
+                                restored_takes.append(
+                                    AudioClip(
+                                        source=take_buf,
+                                        start_beat=float(
+                                            take_entry.get("start_beat", 0.0)
+                                        ),
+                                        length_beats=None
+                                        if take_entry.get("length_beats") is None
+                                        else float(take_entry["length_beats"]),
+                                        trim_start_sec=float(
+                                            take_entry.get("trim_start_sec", 0.0)
+                                        ),
+                                        trim_end_sec=None
+                                        if take_entry.get("trim_end_sec") is None
+                                        else float(take_entry["trim_end_sec"]),
+                                        gain_db=float(take_entry.get("gain_db", 0.0)),
+                                        pan=float(take_entry.get("pan", 0.0)),
+                                        fade_in_ms=float(
+                                            take_entry.get("fade_in_ms", 2.0)
+                                        ),
+                                        fade_out_ms=float(
+                                            take_entry.get("fade_out_ms", 4.0)
+                                        ),
+                                        fade_curve=fade_curve,
+                                        mute=bool(take_entry.get("mute", False)),
+                                        pitch_semitones=float(
+                                            take_entry.get("pitch_semitones", 0.0)
+                                        ),
+                                        warp_mode=str(
+                                            take_entry.get("warp_mode", "complex")
+                                        ),
+                                    )
+                                )
+                            regions = [
+                                CompRegion(
+                                    start_beat=float(cr["start_beat"]),
+                                    end_beat=float(cr["end_beat"]),
+                                    take_index=int(cr["take_index"]),
+                                    crossfade_ms=None
+                                    if cr.get("crossfade_ms") is None
+                                    else float(cr["crossfade_ms"]),
+                                    gain_db=float(cr.get("gain_db", 0.0)),
+                                    mute=bool(cr.get("mute", False)),
+                                )
+                                for cr in tl_data.get("comp_regions", [])
+                                if isinstance(cr, dict)
+                                and "start_beat" in cr
+                                and "end_beat" in cr
+                                and "take_index" in cr
+                            ]
+                            invalid_refs = [
+                                cr.take_index
+                                for cr in regions
+                                if cr.take_index >= len(restored_takes)
+                            ]
+                            if regions and invalid_refs:
+                                report.add_dropped(
+                                    "take_lane",
+                                    t_name,
+                                    (
+                                        f"Quarantined TakeLane '{t_name}' from sidecar v{parsed_sidecar['schema_version']}: "
+                                        f"comp_regions reference missing take indices {sorted(set(invalid_refs))} "
+                                        f"(available takes: {len(restored_takes)})."
+                                    ),
+                                )
+                                continue
+                            lane = TakeLane(
+                                name=str(tl_data.get("name", t_name)),
+                                takes=restored_takes,
+                                comp_regions=regions,
+                                default_crossfade_ms=float(
+                                    tl_data.get("default_crossfade_ms", 10.0)
+                                ),
+                                mute=bool(tl_data.get("mute", False)),
                             )
-                            for cr in tl_data.get("comp_regions", [])
-                            if isinstance(cr, dict)
-                            and "start_beat" in cr
-                            and "end_beat" in cr
-                            and "take_index" in cr
-                        ]
-                        lane = TakeLane(
-                            name=str(tl_data.get("name", t_name)),
-                            comp_regions=regions,
-                            default_crossfade_ms=float(
-                                tl_data.get("default_crossfade_ms", 10.0)
-                            ),
-                            mute=bool(tl_data.get("mute", False)),
+                            session.playlist.take_lanes[t_name] = lane
+                            report.add_converted(f"sidecar:take_lanes:{t_name}")
+
+                    sidecar_instruments = parsed_sidecar.get("instruments", {})
+                    if isinstance(sidecar_instruments, dict) and sidecar_instruments:
+                        from vibewhl.assembly.presets import (
+                            build_instrument_from_preset,
                         )
-                        session.playlist.take_lanes[t_name] = lane
-                        report.add_converted(f"sidecar:take_lanes:{t_name}")
+                        from vibewhl.core.presets import Preset
+
+                        for t_name, p_dict in sidecar_instruments.items():
+                            if t_name in session.tracks and isinstance(p_dict, dict):
+                                try:
+                                    rebased = _rebase_sidecar_media_paths(
+                                        p_dict, media_root
+                                    )
+                                    restored_inst = build_instrument_from_preset(
+                                        Preset.model_validate(rebased),
+                                        allowed_root=media_root,
+                                    )
+                                    if hasattr(restored_inst, "_materialize_all_pads"):
+                                        restored_inst._materialize_all_pads()
+                                    session.tracks[t_name].instrument = restored_inst
+                                    report.add_converted(f"sidecar:instrument:{t_name}")
+                                except (
+                                    ValueError,
+                                    TypeError,
+                                    KeyError,
+                                    RuntimeError,
+                                ) as exc:
+                                    report.add_dropped(
+                                        "instrument",
+                                        t_name,
+                                        f"Could not restore sidecar instrument for track '{t_name}': {exc}",
+                                    )
                 send_opts = parsed_sidecar.get("send_options", {})
                 if isinstance(send_opts, dict):
                     for t_name, s_map in send_opts.get("tracks", {}).items():
@@ -4295,16 +4510,27 @@ def import_dawproject(
                         if t_name in session.tracks and isinstance(pad_routes, dict):
                             trk = session.tracks[t_name]
                             inst = trk.instrument
-                            if inst is not None and isinstance(
-                                getattr(inst, "pads", None), dict
-                            ):
+                            pad_cfgs = (
+                                getattr(inst, "_pad_configs", None)
+                                if inst is not None
+                                else None
+                            )
+                            if isinstance(pad_cfgs, dict):
                                 for note_s, p_info in pad_routes.items():
-                                    pad = inst.pads.get(int(note_s))
-                                    if pad is not None and isinstance(p_info, dict):
-                                        pad.output_bus = (
+                                    pad_cfg = pad_cfgs.get(int(note_s))
+                                    if pad_cfg is not None and isinstance(p_info, dict):
+                                        pad_cfg.output_bus = (
                                             str(p_info.get("output_bus", "")) or None
                                         )
-                            trk._drum_kit_multi_out_sidecar = dict(pad_routes)  # type: ignore[attr-defined]
+                                        if "gain_db" in p_info:
+                                            pad_cfg.gain_db = float(p_info["gain_db"])
+                                        if "pan" in p_info:
+                                            pad_cfg.pan = float(p_info["pan"])
+                                        if isinstance(p_info.get("sends"), dict):
+                                            pad_cfg.sends = {
+                                                str(k): float(v)
+                                                for k, v in p_info["sends"].items()
+                                            }
                             report.add_converted(f"sidecar:drum_kit_multi_out:{t_name}")
                 report.add_converted(f"sidecar:{_VIBEWHL_SIDECAR_PATH}")
 

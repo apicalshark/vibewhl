@@ -14,7 +14,7 @@ import logging
 import threading
 import weakref
 from array import array
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
@@ -22,7 +22,9 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
 import numpy as np
 
 from vibewhl.assets import DEFAULT_SOUNDFONT, ensure_soundfont
+from vibewhl.core._asset_resolver import AssetReference, resolve_asset_path
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.errors import DSPExecutionError
 from vibewhl.core.params import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
@@ -95,7 +97,7 @@ class SoundFont(ExpressiveInstrumentMixin):
             self.backend = "fluidsynth" if _HAS_FLUIDSYNTH else "meltysynth"
         elif backend == "fluidsynth":
             if not _HAS_FLUIDSYNTH:
-                raise RuntimeError(
+                raise DSPExecutionError(
                     "SoundFont backend='fluidsynth' requires the optional 'fluidsynth' extra "
                     "(e.g. 'uv sync --extra fluidsynth') and a host libfluidsynth shared library. "
                     "Use the default backend='meltysynth' for deterministic zero-system-lib rendering."
@@ -188,7 +190,7 @@ class SoundFont(ExpressiveInstrumentMixin):
             synth.setting("synth.polyphony", 256)
             sfid = synth.sfload(str(self.sf2_path))
             if sfid < 0:
-                raise RuntimeError(f"FluidSynth failed to load {self.sf2_path}")
+                raise DSPExecutionError(f"FluidSynth failed to load {self.sf2_path}")
         except Exception:
             synth.delete()
             raise
@@ -621,7 +623,7 @@ class SoundFont(ExpressiveInstrumentMixin):
     ) -> AudioBuffer:
         if self.backend == "fluidsynth":
             if not _HAS_FLUIDSYNTH:
-                raise RuntimeError(
+                raise DSPExecutionError(
                     "SoundFont backend='fluidsynth' requires the optional 'fluidsynth' extra "
                     "(e.g. 'uv sync --extra fluidsynth') and a host libfluidsynth shared library. "
                     "Use the default backend='meltysynth' for deterministic zero-system-lib rendering."
@@ -888,3 +890,21 @@ class SoundFont(ExpressiveInstrumentMixin):
             stereo = self._apply_block_lowpass(stereo, auto["cutoff_hz"])
 
         return AudioBuffer(stereo)
+
+    def iter_assets(self) -> Iterator[AssetReference]:
+        """Yield the SoundFont (.sf2) file reference."""
+        orig = getattr(self, "source_path", None) or str(getattr(self, "sf2_path", ""))
+        sf2_path = getattr(self, "sf2_path", None)
+        resolved_sf2 = (
+            Path(sf2_path).resolve()
+            if sf2_path is not None and Path(sf2_path).is_file()
+            else resolve_asset_path(
+                orig, asset_type="sf2", source_surface="SoundFont", must_exist=False
+            )
+        )
+        yield AssetReference(
+            original_path=str(orig),
+            asset_type="sf2",
+            source_surface="SoundFont",
+            resolved_path=resolved_sf2,
+        )

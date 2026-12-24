@@ -17,7 +17,7 @@ import numpy as np
 from scipy.ndimage import median_filter
 from scipy.signal import istft, stft
 
-from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 
 StemMode = Literal["2stem", "4stem"]
 DrumClass = Literal["kick", "snare", "hat", "perc"]
@@ -299,7 +299,7 @@ class DrumTransientAnalysis:
 
     hits: list[DrumHit] = field(default_factory=list)
     bpm: float = 120.0
-    sample_rate: int = 44100
+    sample_rate: int = SAMPLE_RATE
     duration_sec: float = 0.0
 
     def counts_by_class(self) -> Mapping[str, int]:

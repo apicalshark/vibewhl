@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any
 
 from vibewhl.core.catalog import Param, parse_faust_hsliders
+from vibewhl.core.errors import ParameterValidationError, TypeValidationError
 from vibewhl.instruments._faust_stereo import FAUST_MS_WIDEN_DEF
 from vibewhl.instruments._voice_mod import VALID_VOICE_MODES, SynthModRoute
 from vibewhl.instruments.faust_synths import Synth
@@ -205,19 +206,19 @@ def _normalize_mod_routes(
             amt = float(item.get("amount", 0.0))
             raw_via = item.get("via")
         else:
-            raise TypeError(
+            raise TypeValidationError(
                 f"{engine_name} mod_routes entries must be SynthModRoute or dict, got {type(item)}"
             )
 
         src = _SOURCE_ALIASES.get(str(raw_src).strip().lower())
         if src is None or src not in valid_sources:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"{engine_name} invalid modulation source '{raw_src}'. "
                 f"Valid: {', '.join(sorted(valid_sources))}"
             )
         tgt = target_aliases.get(str(raw_tgt).strip().lower())
         if tgt is None:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"{engine_name} invalid modulation target '{raw_tgt}'. "
                 f"Valid: {', '.join(sorted(set(target_aliases.values())))}"
             )
@@ -225,7 +226,7 @@ def _normalize_mod_routes(
         if raw_via is not None:
             via = _SOURCE_ALIASES.get(str(raw_via).strip().lower())
             if via is None or via not in valid_sources:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"{engine_name} invalid modulation via source '{raw_via}'. "
                     f"Valid: {', '.join(sorted(valid_sources))}"
                 )
@@ -244,7 +245,7 @@ def _faust_lfo_expr(waveform: str, rate_var: str) -> str:
         return f"(2.0 * os.phasor(1.0, {rate_var}) - 1.0)"
     if waveform == "square":
         return f"(select2(os.phasor(1.0, {rate_var}) < 0.5, -1.0, 1.0) : si.smooth(ba.tau2pole(0.003)))"
-    raise ValueError(
+    raise ParameterValidationError(
         f"Unsupported LFO waveform '{waveform}'. Valid: {VALID_LFO_WAVEFORMS}"
     )
 
@@ -261,7 +262,7 @@ def _faust_osc_expr(waveform: str, freq_expr: str, pw_expr: str) -> str:
         return f"os.triangle({safe_f})"
     if waveform == "sine":
         return f"os.osc({safe_f})"
-    raise ValueError(
+    raise ParameterValidationError(
         f"Unsupported oscillator waveform '{waveform}'. Valid: {VALID_OSC_WAVEFORMS}"
     )
 
@@ -460,7 +461,7 @@ def _build_subtractive_dsp(topology_key: tuple[Any, ...]) -> str:
     elif filter_mode == "bp12":
         filt_fn = "fi.resonbp(fc_clamped, q_val, 1.0)"
     else:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Unsupported filter_mode '{filter_mode}'. Valid: {VALID_FILTER_MODES}"
         )
 
@@ -1124,7 +1125,7 @@ class SubtractiveSynth(_ParameterizedFaustSynth):
         if preset is not None:
             if preset not in SUBTRACTIVE_PRESETS:
                 valid = ", ".join(sorted(SUBTRACTIVE_PRESETS))
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Unknown SubtractiveSynth preset '{preset}'. Available: {valid}"
                 )
             cfg.update(SUBTRACTIVE_PRESETS[preset])
@@ -1135,31 +1136,35 @@ class SubtractiveSynth(_ParameterizedFaustSynth):
         for wf_key in ("osc1_waveform", "osc2_waveform", "sub_waveform"):
             val = str(cfg[wf_key]).strip().lower()
             if val not in VALID_OSC_WAVEFORMS:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Invalid {wf_key} '{val}'. Valid: {VALID_OSC_WAVEFORMS}"
                 )
             cfg[wf_key] = val
 
         sub_oct_val = int(cfg["sub_octave"])
         if sub_oct_val not in (-1, -2):
-            raise ValueError(f"sub_octave must be -1 or -2, got {sub_oct_val}")
+            raise ParameterValidationError(
+                f"sub_octave must be -1 or -2, got {sub_oct_val}"
+            )
         cfg["sub_octave"] = sub_oct_val
 
         noise_t = str(cfg["noise_type"]).strip().lower()
         if noise_t not in VALID_NOISE_TYPES:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Invalid noise_type '{noise_t}'. Valid: {VALID_NOISE_TYPES}"
             )
         cfg["noise_type"] = noise_t
 
         u_voices = int(cfg["unison_voices"])
         if not (1 <= u_voices <= 5):
-            raise ValueError(f"unison_voices must be in 1..5, got {u_voices}")
+            raise ParameterValidationError(
+                f"unison_voices must be in 1..5, got {u_voices}"
+            )
         cfg["unison_voices"] = u_voices
 
         f_mode = str(cfg["filter_mode"]).strip().lower()
         if f_mode not in VALID_FILTER_MODES:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Invalid filter_mode '{f_mode}'. Valid: {VALID_FILTER_MODES}"
             )
         cfg["filter_mode"] = f_mode
@@ -1167,7 +1172,7 @@ class SubtractiveSynth(_ParameterizedFaustSynth):
         for lfo_key in ("lfo1_waveform", "lfo2_waveform"):
             lfo_wf = str(cfg[lfo_key]).strip().lower()
             if lfo_wf not in VALID_LFO_WAVEFORMS:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Invalid {lfo_key} '{lfo_wf}'. Valid: {VALID_LFO_WAVEFORMS}"
                 )
             cfg[lfo_key] = lfo_wf
@@ -1344,7 +1349,7 @@ class SubtractiveSynth(_ParameterizedFaustSynth):
         if isinstance(preset, str):
             if preset not in SUBTRACTIVE_PRESETS:
                 valid = ", ".join(sorted(SUBTRACTIVE_PRESETS))
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Unknown SubtractiveSynth preset '{preset}'. Available: {valid}"
                 )
             kwargs = {**SUBTRACTIVE_PRESETS[preset], **overrides}
@@ -1354,12 +1359,12 @@ class SubtractiveSynth(_ParameterizedFaustSynth):
 
         if isinstance(preset, Preset):
             if preset.kind != "subtractive_synth":
-                raise ValueError(
+                raise ParameterValidationError(
                     f"SubtractiveSynth.from_preset() requires kind='subtractive_synth', got '{preset.kind}'."
                 )
             raw = dict(preset.params)
             if "dsp_code" in raw:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"SubtractiveSynth preset '{preset.name}' must not contain raw Faust 'dsp_code'."
                 )
             if preset.instrument in SUBTRACTIVE_PRESETS and "preset" not in raw:
@@ -1367,7 +1372,7 @@ class SubtractiveSynth(_ParameterizedFaustSynth):
             raw.update(overrides)
             return cls(**raw)
 
-        raise TypeError(
+        raise TypeValidationError(
             f"SubtractiveSynth.from_preset() expects a preset name str or Preset, got {type(preset).__name__}"
         )
 
@@ -1430,7 +1435,7 @@ def _fm_op_wave_expr(waveform: str, phase_expr: str) -> str:
         return f"_fm_saw({phase_expr})"
     if wf == "square":
         return f"_fm_sq({phase_expr})"
-    raise ValueError(
+    raise ParameterValidationError(
         f"Unsupported FM operator waveform '{waveform}'. Valid: {VALID_FM_OP_WAVEFORMS}"
     )
 
@@ -1599,7 +1604,9 @@ def _build_fm_dsp(topology_key: tuple[Any, ...]) -> str:
             ]
         )
     else:
-        raise ValueError(f"Unsupported FM algorithm {algo_id}. Valid: 1..8")
+        raise ParameterValidationError(
+            f"Unsupported FM algorithm {algo_id}. Valid: 1..8"
+        )
 
     filter_sliders: list[str] = []
     filter_lines: list[str] = []
@@ -1621,7 +1628,7 @@ def _build_fm_dsp(topology_key: tuple[Any, ...]) -> str:
         elif filter_mode == "bp12":
             fm_filt_fn = "fi.resonbp(fm_fc, fm_q, 1.0)"
         else:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Unsupported FMSynth filter_mode '{filter_mode}'. Valid: {VALID_FM_FILTER_MODES}"
             )
         filter_lines = [
@@ -1945,7 +1952,7 @@ def _coerce_fm_operator(
     if isinstance(op, FMOperator):
         wf = str(op.waveform).strip().lower()
         if wf not in VALID_FM_OP_WAVEFORMS:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Invalid FMOperator waveform '{op.waveform}'. Valid: {VALID_FM_OP_WAVEFORMS}"
             )
         if wf != op.waveform:
@@ -1979,20 +1986,22 @@ def _coerce_fm_operator(
             if k == "waveform":
                 wf = str(v).strip().lower()
                 if wf not in VALID_FM_OP_WAVEFORMS:
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Invalid FMOperator waveform '{v}'. Valid: {VALID_FM_OP_WAVEFORMS}"
                     )
                 base[k] = wf
             else:
                 base[k] = float(v)
         return FMOperator(**base)
-    raise TypeError(f"FM operator must be FMOperator or dict, got {type(op)}")
+    raise TypeValidationError(f"FM operator must be FMOperator or dict, got {type(op)}")
 
 
 def _resolve_fm_algorithm(algorithm: int | str) -> int:
     if isinstance(algorithm, int) and not isinstance(algorithm, bool):
         if algorithm not in FM_ALGORITHMS:
-            raise ValueError(f"FM algorithm must be 1..8, got {algorithm}")
+            raise ParameterValidationError(
+                f"FM algorithm must be 1..8, got {algorithm}"
+            )
         return algorithm
     key = str(algorithm).strip().lower()
     if key.isdigit():
@@ -2001,7 +2010,7 @@ def _resolve_fm_algorithm(algorithm: int | str) -> int:
             return idx
     if key in _FM_ALGO_NAME_TO_ID:
         return _FM_ALGO_NAME_TO_ID[key]
-    raise ValueError(
+    raise ParameterValidationError(
         f"Unknown FM algorithm '{algorithm}'. Valid IDs: 1..8 or names: {', '.join(FM_ALGORITHMS.values())}"
     )
 
@@ -2202,7 +2211,7 @@ class FMSynth(_ParameterizedFaustSynth):
         if preset is not None:
             if preset not in FM_PRESETS:
                 valid = ", ".join(sorted(FM_PRESETS))
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Unknown FMSynth preset '{preset}'. Available: {valid}"
                 )
             preset_cfg = dict(FM_PRESETS[preset])
@@ -2275,7 +2284,7 @@ class FMSynth(_ParameterizedFaustSynth):
             .lower()
         )
         if eff_filter_mode not in VALID_FM_FILTER_MODES:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Invalid FMSynth filter_mode '{eff_filter_mode}'. Valid: {VALID_FM_FILTER_MODES}"
             )
         eff_cutoff = float(
@@ -2290,7 +2299,7 @@ class FMSynth(_ParameterizedFaustSynth):
 
         for wf in (eff_lfo1_wf, eff_lfo2_wf):
             if wf not in VALID_LFO_WAVEFORMS:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Invalid LFO waveform '{wf}'. Valid: {VALID_LFO_WAVEFORMS}"
                 )
 
@@ -2478,7 +2487,7 @@ class FMSynth(_ParameterizedFaustSynth):
         if isinstance(preset, str):
             if preset not in FM_PRESETS:
                 valid = ", ".join(sorted(FM_PRESETS))
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Unknown FMSynth preset '{preset}'. Available: {valid}"
                 )
             kwargs = {**FM_PRESETS[preset], **overrides}
@@ -2488,12 +2497,12 @@ class FMSynth(_ParameterizedFaustSynth):
 
         if isinstance(preset, Preset):
             if preset.kind != "fm_synth":
-                raise ValueError(
+                raise ParameterValidationError(
                     f"FMSynth.from_preset() requires kind='fm_synth', got '{preset.kind}'."
                 )
             raw = dict(preset.params)
             if "dsp_code" in raw:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"FMSynth preset '{preset.name}' must not contain raw Faust 'dsp_code'."
                 )
             if preset.instrument in FM_PRESETS and "preset" not in raw:
@@ -2501,7 +2510,7 @@ class FMSynth(_ParameterizedFaustSynth):
             raw.update(overrides)
             return cls(**raw)
 
-        raise TypeError(
+        raise TypeValidationError(
             f"FMSynth.from_preset() expects a preset name str or Preset, got {type(preset).__name__}"
         )
 
@@ -2536,7 +2545,7 @@ def _build_organ_dsp(topology_key: tuple[Any, ...]) -> str:
     elif vibrato_mode == "chorus":
         vib_line = "vib_sig = raw_voice * 0.55 + (raw_voice : de.fdelay(1024, vib_delay)) * 0.55;"
     else:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Unsupported vibrato_mode '{vibrato_mode}'. Valid: {VALID_VIBRATO_MODES}"
         )
 
@@ -2694,7 +2703,9 @@ def _resolve_percussion_harmonic(val: int | str) -> int:
         return 2
     if s in ("3", "3rd"):
         return 3
-    raise ValueError(f"percussion_harmonic must be 2/'2nd' or 3/'3rd', got {val!r}")
+    raise ParameterValidationError(
+        f"percussion_harmonic must be 2/'2nd' or 3/'3rd', got {val!r}"
+    )
 
 
 class DrawbarOrgan(_ParameterizedFaustSynth):
@@ -2907,7 +2918,7 @@ class DrawbarOrgan(_ParameterizedFaustSynth):
         if preset is not None:
             if preset not in ORGAN_PRESETS:
                 valid = ", ".join(sorted(ORGAN_PRESETS))
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Unknown DrawbarOrgan preset '{preset}'. Available: {valid}"
                 )
             cfg.update(ORGAN_PRESETS[preset])
@@ -2917,14 +2928,14 @@ class DrawbarOrgan(_ParameterizedFaustSynth):
 
         bars = tuple(float(x) for x in cfg["drawbars"])
         if len(bars) != 9:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"drawbars must have exactly 9 levels (16' through 1'), got {len(bars)}"
             )
 
         perc_h = _resolve_percussion_harmonic(cfg["percussion_harmonic"])
         vib_mode = str(cfg["vibrato_mode"]).strip().lower()
         if vib_mode not in VALID_VIBRATO_MODES:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Invalid vibrato_mode '{vib_mode}'. Valid: {VALID_VIBRATO_MODES}"
             )
 
@@ -3046,7 +3057,7 @@ class DrawbarOrgan(_ParameterizedFaustSynth):
         if isinstance(preset, str):
             if preset not in ORGAN_PRESETS:
                 valid = ", ".join(sorted(ORGAN_PRESETS))
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Unknown DrawbarOrgan preset '{preset}'. Available: {valid}"
                 )
             kwargs = {**ORGAN_PRESETS[preset], **overrides}
@@ -3056,12 +3067,12 @@ class DrawbarOrgan(_ParameterizedFaustSynth):
 
         if isinstance(preset, Preset):
             if preset.kind != "drawbar_organ":
-                raise ValueError(
+                raise ParameterValidationError(
                     f"DrawbarOrgan.from_preset() requires kind='drawbar_organ', got '{preset.kind}'."
                 )
             raw = dict(preset.params)
             if "dsp_code" in raw:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"DrawbarOrgan preset '{preset.name}' must not contain raw Faust 'dsp_code'."
                 )
             if preset.instrument in ORGAN_PRESETS and "preset" not in raw:
@@ -3069,7 +3080,7 @@ class DrawbarOrgan(_ParameterizedFaustSynth):
             raw.update(overrides)
             return cls(**raw)
 
-        raise TypeError(
+        raise TypeValidationError(
             f"DrawbarOrgan.from_preset() expects a preset name str or Preset, got {type(preset).__name__}"
         )
 

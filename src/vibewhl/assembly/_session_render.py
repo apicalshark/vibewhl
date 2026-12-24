@@ -167,6 +167,7 @@ class _SessionRenderMixin(_SessionMixinHost):
         section_preroll_beats: float = 0.0,
         stem_template: str | None = None,
         bus_stem_template: str | None = None,
+        export_date: str | None = None,
         on_progress: Callable[[RenderProgressEvent], Any] | None = None,
         dry_run: Literal[False] = False,
     ) -> RenderBundle: ...
@@ -208,6 +209,7 @@ class _SessionRenderMixin(_SessionMixinHost):
         section_preroll_beats: float = 0.0,
         stem_template: str | None = None,
         bus_stem_template: str | None = None,
+        export_date: str | None = None,
         on_progress: Callable[[RenderProgressEvent], Any] | None = None,
         dry_run: Literal[True],
     ) -> ValidationReport: ...
@@ -248,6 +250,7 @@ class _SessionRenderMixin(_SessionMixinHost):
         section_preroll_beats: float = 0.0,
         stem_template: str | None = None,
         bus_stem_template: str | None = None,
+        export_date: str | None = None,
         on_progress: Callable[[RenderProgressEvent], Any] | None = None,
         dry_run: bool = False,
     ) -> RenderBundle | ValidationReport:
@@ -393,6 +396,7 @@ class _SessionRenderMixin(_SessionMixinHost):
                     dither_seed=dither_seed,
                     metadata=metadata,
                     include_metadata=include_metadata,
+                    export_date=export_date,
                 )
             )
             for _, _, cfg, _ in (*mix_export_plan, *stem_export_plan, *bus_export_plan):
@@ -577,6 +581,7 @@ class _SessionRenderMixin(_SessionMixinHost):
             bus_stem_template=bus_stem_template,
             wildcard_project=self.title or "mix",
             wildcard_tempo=self.bpm,
+            export_date=export_date,
         )
         mix_mastered = published.mix_mastered
         mix_path = published.mix_path
@@ -679,6 +684,7 @@ class _SessionRenderMixin(_SessionMixinHost):
                 bus_export_plan=bus_export_plan,
                 estimate_chain_tail_sec=_estimate_chain_tail_sec,
                 trim_tail_silence=_trim_tail_silence,
+                export_date=export_date,
             )
 
         section_bundles: dict[str, RenderBundle] = {}

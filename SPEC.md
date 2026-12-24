@@ -27,7 +27,7 @@ Build **`vibewhl`**, a self-contained, pure-Python headless Digital Audio Workst
 - Core runtime (15): `numpy>=1.26.0`, `scipy>=1.12.0`, `soxr>=1.0.0`, `soundfile>=0.12.1`, `pydantic>=2.7.0`, `pyyaml>=6.0.1`, `pedalboard>=0.9.20`, `dawdreamer>=0.9.0`, `librosa>=0.11.0,<1.0`, `pyloudnorm>=0.2.0`, `typer>=0.12.0`, `httpx>=0.27.0`, `platformdirs>=4.2.0`, `mido>=1.3.3`, `mutagen>=1.47.0`.
 - Optional extras:
   - `fluidsynth`: `pyfluidsynth>=1.4.0` (explicit opt-in host FluidSynth acceleration; ADR 0012)
-- Dev group (6): `import-linter>=2.0`, `mypy>=1.15.0`, `pytest>=8.0.0`, `pytest-xdist>=3.6.0`, `ruff>=0.8.0`, `twine>=6.0.0`.
+- Dev group (7): `import-linter>=2.0`, `mypy>=1.15.0`, `pre-commit>=4.0.0`, `pytest>=8.0.0`, `pytest-xdist>=3.6.0`, `ruff>=0.8.0`, `twine>=6.0.0`.
 - Licensing note: `dawdreamer` and `pedalboard` are GPLv3; vendored `py-meltysynth` is MIT.
 
 ---
@@ -95,6 +95,7 @@ vibewhl/
 │   │   ├── errors.py               # Typed error hierarchy (`VibewhlError`, `SessionValidationError`, `MissingDependencyError`, `ParameterValidationError`) & finiteness guards
 │   │   ├── validation.py           # `ValidationReport` & `ValidationIssue` schemas
 │   │   ├── _hooks.py               # Typed `Protocol` dependency-inversion hook registries for Layer 1
+│   │   ├── _archive_security.py    # Shared ZIP/XML archive security helpers (symlink rejection, bomb limits, defused XML parsing)
 │   │   ├── _asset_resolver.py      # Contextvars-scoped runtime asset path resolver, tracer, and non-fatal batch auditor (`vibewhl.assets.json` + `VIBEWHL_ASSET_DIRS`)
 │   │   ├── _biquad.py              # Shared RBJ biquad coefficient & filter internals
 │   │   ├── _chain_protocol.py      # Structural protocol for FX chain metadata
@@ -151,7 +152,7 @@ vibewhl/
 │   │   ├── amp_cab.py              # `guitar_amp`, `cabinet_ir`, `AMP_MODELS`, `CABINET_PRESETS`
 │   │   ├── vocal_dsp.py            # `pitch_correct`, `formant_shift`, `vocoder`, `vocal_harmonizer`, `vocal_doubler`
 │   │   ├── studio_chains.py        # `goal_knob`, `get_track_chain`, `TRACK_CHAIN_PRESETS`, `de_harsh_eq`, `ducked_dark_echo`, `transient_shaper`
-│   │   ├── oversample.py           # `oversampled_process` reflection-padded `soxr` oversampling wrapper
+│   │   ├── oversample.py           # `oversampled_process` reflection-padded soxr oversampling wrapper
 │   │   ├── presets.py              # Lossless `FXChain` <-> `Preset` serialization and allowlisted builders
 │   │   ├── validation.py           # FX parameter & stage validation helpers
 │   │   ├── racks.py                # Deprecated v0.3.x compatibility shim -> `vibewhl.fx.modular`

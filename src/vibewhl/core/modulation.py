@@ -17,7 +17,12 @@ from scipy.signal import lfilter
 
 from vibewhl.core._dag import topological_sort_with_cycle
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.errors import VibewhlError
+from vibewhl.core.errors import (
+    LookupValidationError,
+    ParameterValidationError,
+    TypeValidationError,
+    VibewhlError,
+)
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 
 # Mirrors the rhythmic note values used by the FX layer (quarter note = 1 beat).
@@ -42,7 +47,7 @@ def note_value_to_beats(note: str) -> float:
     key = note.strip().lower()
     if key not in _NOTE_BEATS:
         valid = ", ".join(sorted(_NOTE_BEATS))
-        raise ValueError(f"Unknown note value '{note}'. Valid: {valid}")
+        raise ParameterValidationError(f"Unknown note value '{note}'. Valid: {valid}")
     return _NOTE_BEATS[key]
 
 
@@ -168,7 +173,7 @@ class LFO:
         # (waveform, rate_hz), (rate_hz, note), (note) without ambiguity.
         if args:
             if len(args) > 2:
-                raise TypeError(
+                raise TypeValidationError(
                     f"LFO accepts at most 2 positional arguments, got {len(args)}"
                 )
             if len(args) == 2:
@@ -229,14 +234,16 @@ class LFO:
             bipolar = not bool(unipolar)
         key = str(wf).strip().lower()
         if key not in aliases:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Unknown LFO waveform '{wf}'. Valid: sine, tri, saw, square, sh"
             )
         self.waveform = aliases[key]  # type: ignore[assignment]
         self.rate_hz = None if rate_hz is None else float(rate_hz)
         self.note = None if note is None else str(note).strip().lower()
         if self.rate_hz is not None and self.rate_hz <= 0.0:
-            raise ValueError(f"LFO.rate_hz must be > 0, got {self.rate_hz}")
+            raise ParameterValidationError(
+                f"LFO.rate_hz must be > 0, got {self.rate_hz}"
+            )
         if self.note is not None:
             note_value_to_beats(self.note)
         if self.rate_hz is None and self.note is None:
@@ -271,7 +278,7 @@ class LFO:
         }
         key = str(value).strip().lower()
         if key not in aliases:
-            raise ValueError(f"Unknown LFO waveform '{value}'")
+            raise ParameterValidationError(f"Unknown LFO waveform '{value}'")
         self.waveform = aliases[key]  # type: ignore[assignment]
 
     @property
@@ -321,7 +328,7 @@ class LFO:
                 num_samples = int(timeline)
             timeline = None
         if num_samples is None:
-            raise TypeError("LFO.evaluate() requires num_samples")
+            raise TypeValidationError("LFO.evaluate() requires num_samples")
         num_samples = int(num_samples)
         if num_samples <= 0:
             return np.zeros(0, dtype=np.float32)
@@ -497,11 +504,11 @@ class EnvelopeFollower:
         self.normalize = bool(normalize)
         self._hop = max(1, int(hop))
         if self.attack_ms < 0.0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"EnvelopeFollower.attack_ms must be >= 0, got {self.attack_ms}"
             )
         if self.release_ms <= 0.0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"EnvelopeFollower.release_ms must be > 0, got {self.release_ms}"
             )
 
@@ -518,11 +525,11 @@ class EnvelopeFollower:
             elif arr.ndim == 2 and arr.shape[1] == 2:
                 data = arr.T
             else:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"EnvelopeFollower expects stereo audio, got shape {arr.shape}"
                 )
         else:
-            raise TypeError(
+            raise TypeValidationError(
                 f"EnvelopeFollower.process expects AudioBuffer, got {type(audio).__name__}"
             )
         n = int(data.shape[1])
@@ -651,9 +658,13 @@ class ADSRModulator:
 
     def __post_init__(self) -> None:
         if self.attack < 0.0 or self.decay < 0.0 or self.release < 0.0:
-            raise ValueError("ADSRModulator attack/decay/release must be >= 0")
+            raise ParameterValidationError(
+                "ADSRModulator attack/decay/release must be >= 0"
+            )
         if self.unit not in ("beats", "seconds"):
-            raise ValueError("ADSRModulator.unit must be 'beats' or 'seconds'")
+            raise ParameterValidationError(
+                "ADSRModulator.unit must be 'beats' or 'seconds'"
+            )
         self.sustain = float(self.sustain)
         self.depth = float(self.depth)
 
@@ -699,7 +710,7 @@ class ADSRModulator:
             if gate is not None:
                 num_samples = len(gate)
             else:
-                raise ValueError(
+                raise ParameterValidationError(
                     "ADSRModulator.evaluate requires num_samples (or a gate array)"
                 )
         n = int(num_samples)
@@ -849,7 +860,7 @@ class StepModulator:
             seq for seq in (steps, values, pattern, sequence) if seq is not None
         ]
         if len(provided) > 1:
-            raise ValueError(
+            raise ParameterValidationError(
                 "StepModulator: pass steps, values, pattern, or sequence (not multiple)"
             )
         src = provided[0] if provided else None
@@ -860,7 +871,7 @@ class StepModulator:
             step_beats = note_value_to_beats(note)
         self.step_beats = float(step_beats)
         if self.step_beats <= 0.0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"StepModulator.step_beats must be > 0, got {self.step_beats}"
             )
         self.note = note
@@ -886,7 +897,7 @@ class StepModulator:
                 num_samples = int(timeline)
             timeline = None
         if num_samples is None:
-            raise TypeError("StepModulator.evaluate() requires num_samples")
+            raise TypeValidationError("StepModulator.evaluate() requires num_samples")
         num_samples = int(num_samples)
         if num_samples <= 0:
             return np.zeros(0, dtype=np.float32)
@@ -967,7 +978,7 @@ class MacroRoute:
             else (max_value if max_value is not None else 1.0)
         )
         if float(curve) <= 0.0:
-            raise ValueError(f"MacroRoute curve must be > 0, got {curve}")
+            raise ParameterValidationError(f"MacroRoute curve must be > 0, got {curve}")
         self.target = str(target)
         self.min_value = float(lo)
         self.max_value = float(hi)
@@ -1052,7 +1063,7 @@ class MacroKnob:
                     elif isinstance(r, MacroRoute):
                         self.add_route(r)
                     else:
-                        raise TypeError(
+                        raise TypeValidationError(
                             f"MacroKnob routes must be MacroRoute, got {type(r).__name__}"
                         )
 
@@ -1078,7 +1089,9 @@ class MacroKnob:
             route = target
         else:
             if float(curve) <= 0.0:
-                raise ValueError(f"MacroKnob route curve must be > 0, got {curve}")
+                raise ParameterValidationError(
+                    f"MacroKnob route curve must be > 0, got {curve}"
+                )
             route = MacroRoute(
                 target=str(target),
                 min_value=float(min_value),
@@ -1127,7 +1140,7 @@ class MacroKnob:
         enabled = [r for r in self.routes if r.enabled]
         if len(enabled) == 1:
             return enabled[0]
-        raise KeyError(
+        raise LookupValidationError(
             f"MacroKnob '{self.name}' has no enabled route for target '{target}'"
         )
 
@@ -1271,13 +1284,13 @@ class VelocityModulator:
 
     def __post_init__(self) -> None:
         if self.tie_break not in ("last", "highest", "lowest", "max"):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"tie_break must be one of ('last', 'highest', 'lowest', 'max'), got {self.tie_break!r}"
             )
         if self.slew_ms < 0.0:
-            raise ValueError(f"slew_ms must be >= 0, got {self.slew_ms}")
+            raise ParameterValidationError(f"slew_ms must be >= 0, got {self.slew_ms}")
         if self.curve <= 0.0:
-            raise ValueError(f"curve must be > 0, got {self.curve}")
+            raise ParameterValidationError(f"curve must be > 0, got {self.curve}")
 
     def evaluate(
         self,
@@ -1332,13 +1345,15 @@ class KeytrackModulator:
 
     def __post_init__(self) -> None:
         if self.tie_break not in ("last", "highest", "lowest", "max"):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"tie_break must be one of ('last', 'highest', 'lowest', 'max'), got {self.tie_break!r}"
             )
         if self.span_semitones <= 0.0:
-            raise ValueError(f"span_semitones must be > 0, got {self.span_semitones}")
+            raise ParameterValidationError(
+                f"span_semitones must be > 0, got {self.span_semitones}"
+            )
         if self.slew_ms < 0.0:
-            raise ValueError(f"slew_ms must be >= 0, got {self.slew_ms}")
+            raise ParameterValidationError(f"slew_ms must be >= 0, got {self.slew_ms}")
 
     def evaluate(
         self,
@@ -1396,7 +1411,7 @@ class NoteRandomModulator:
 
     def __post_init__(self) -> None:
         if self.slew_ms < 0.0:
-            raise ValueError(f"slew_ms must be >= 0, got {self.slew_ms}")
+            raise ParameterValidationError(f"slew_ms must be >= 0, got {self.slew_ms}")
 
     def evaluate(
         self,
@@ -1458,17 +1473,19 @@ class ExpressionModulator:
         if src.startswith("cc:"):
             cc_num = int(src.split(":", 1)[1])
             if not (0 <= cc_num <= 127):
-                raise ValueError(f"CC controller must be in [0, 127], got {cc_num}")
+                raise ParameterValidationError(
+                    f"CC controller must be in [0, 127], got {cc_num}"
+                )
         elif src not in ("pitch_bend", "mod_x", "mod_y", "timbre", "pressure"):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Unknown ExpressionModulator source {self.source!r}. "
                 "Valid: 'cc:<n>', 'pitch_bend', 'mod_x', 'mod_y', 'timbre', 'pressure'."
             )
         self.source = src
         if self.slew_ms < 0.0:
-            raise ValueError(f"slew_ms must be >= 0, got {self.slew_ms}")
+            raise ParameterValidationError(f"slew_ms must be >= 0, got {self.slew_ms}")
         if self.bend_range_semitones <= 0.0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"bend_range_semitones must be > 0, got {self.bend_range_semitones}"
             )
 
@@ -1725,7 +1742,7 @@ def _resolve_modulator_param(mod: Any, param: str) -> str:
     """
     raw = str(param).strip()
     if not raw:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Modulator parameter name cannot be empty for {type(mod).__name__}."
         )
     low = raw.lower()
@@ -1744,7 +1761,7 @@ def _resolve_modulator_param(mod: Any, param: str) -> str:
     if resolved is not None:
         return resolved
     supported = ", ".join(formatted) if formatted else "(none)"
-    raise ValueError(
+    raise ParameterValidationError(
         f"Unsupported parameter '{raw}' for {type(mod).__name__}. "
         f"Supported parameters: {supported}"
     )
@@ -1822,7 +1839,9 @@ def evaluate_modulator(
                 arr = np.pad(arr, (0, num_samples - arr.size), mode="edge")
             return arr[:num_samples]
         return np.zeros(max(0, int(num_samples)), dtype=np.float32)
-    raise TypeError(f"Unsupported modulation source type: {type(source).__name__}")
+    raise TypeValidationError(
+        f"Unsupported modulation source type: {type(source).__name__}"
+    )
 
 
 @dataclass
@@ -1883,7 +1902,7 @@ def evaluate_modulation_graph_with_params(
 
     def _add_edge(src: str, dst: str) -> None:
         if src == dst:
-            raise ValueError(f"Modulation cycle detected: {src} -> {src}")
+            raise ParameterValidationError(f"Modulation cycle detected: {src} -> {src}")
         if dst not in adj[src]:
             adj[src].add(dst)
             deps[dst].add(src)
@@ -1900,7 +1919,7 @@ def evaluate_modulation_graph_with_params(
             continue
         dst_name = _resolve_name(route.target)
         if dst_name is None:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Unknown target modulator '{route.target}' in ModulatorRoute"
             )
         _resolve_modulator_param(modulators[dst_name], route.param)
@@ -1911,7 +1930,9 @@ def evaluate_modulation_graph_with_params(
 
     result = topological_sort_with_cycle(names, adj, deps)
     if result.cycle is not None:
-        raise ValueError(f"Modulation cycle detected: {' -> '.join(result.cycle)}")
+        raise ParameterValidationError(
+            f"Modulation cycle detected: {' -> '.join(result.cycle)}"
+        )
     order = result.order
 
     n = max(0, int(num_samples))
@@ -1984,7 +2005,7 @@ def evaluate_modulation_graph_with_params(
                     else "add"
                 )
             if mode not in ("add", "replace", "multiply"):
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Unknown modulation mode '{mode}'. Valid: add, replace, multiply"
                 )
             param = _resolve_modulator_param(mod, route.param)
@@ -2183,7 +2204,7 @@ def emit_midi_cc(
     end_b = float(end_beat)
     step_b = float(step_beats)
     if step_b <= 0.0:
-        raise ValueError(f"step_beats must be > 0, got {step_beats}")
+        raise ParameterValidationError(f"step_beats must be > 0, got {step_beats}")
     if end_b <= start_b:
         return []
     cc_num = max(0, min(127, int(controller)))
@@ -2237,7 +2258,7 @@ def emit_midi_pitch_bend(
     end_b = float(end_beat)
     step_b = float(step_beats)
     if step_b <= 0.0:
-        raise ValueError(f"step_beats must be > 0, got {step_beats}")
+        raise ParameterValidationError(f"step_beats must be > 0, got {step_beats}")
     if end_b <= start_b:
         return []
     semi_rng = float(semitone_range)

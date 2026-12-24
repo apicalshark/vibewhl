@@ -24,7 +24,7 @@ import shutil
 import subprocess
 import threading
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from functools import lru_cache
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -35,10 +35,19 @@ import soundfile as sf
 import soxr
 
 from vibewhl.assets import BUNDLED_SFZ_DIR
+from vibewhl.core._asset_resolver import AssetReference, resolve_asset_path
 from vibewhl.core._biquad import coeffs_to_sos, rbj_biquad_coeffs
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import (
+    _SINC_HALF_WIDTH,
+    _SINC_LUT_MAX,
+    _SINC_OVERSAMPLE,
+    _get_kaiser_sinc_lut,
+    adsr_envelope,
+)
 from vibewhl.core.dsp import rbj_section_coeffs as _rbj_section_coeffs
 from vibewhl.core.dsp import timevarying_biquad_run as _timevarying_biquad_run
+from vibewhl.core.errors import DSPExecutionError
 from vibewhl.core.params import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
@@ -620,37 +629,6 @@ def parse_sfz(
     return regions
 
 
-_SINC_HALF_WIDTH = 16  # 32-tap Kaiser-windowed sinc kernel
-_SINC_OVERSAMPLE = 512
-_SINC_BETA = 10.5  # >100 dB stopband attenuation
-_SINC_LUT_MAX = _SINC_HALF_WIDTH * _SINC_OVERSAMPLE
-
-
-def _build_kaiser_sinc_lut() -> np.ndarray:
-    """Precompute an oversampled 1D Kaiser-windowed sinc lookup table for `x in [0, 16]`."""
-    from scipy import special
-
-    n = _SINC_LUT_MAX + 2
-    x = np.arange(n, dtype=np.float64) / float(_SINC_OVERSAMPLE)
-    u = np.clip(x / float(_SINC_HALF_WIDTH), 0.0, 1.0)
-    win = special.i0(_SINC_BETA * np.sqrt(np.maximum(0.0, 1.0 - u * u))) / float(
-        special.i0(_SINC_BETA)
-    )
-    lut = np.sinc(x) * win
-    lut[_SINC_LUT_MAX:] = 0.0
-    return lut
-
-
-_SINC_LUT: np.ndarray | None = None
-
-
-def _get_kaiser_sinc_lut() -> np.ndarray:
-    global _SINC_LUT
-    if _SINC_LUT is None:
-        _SINC_LUT = _build_kaiser_sinc_lut()
-    return _SINC_LUT
-
-
 def _apply_pitch_bend_resample(
     stereo: np.ndarray, pb_semitones: np.ndarray, out_len: int
 ) -> np.ndarray:
@@ -865,23 +843,17 @@ def _adsr_envelope(
     decay_s: float,
     sustain_pct: float,
 ) -> np.ndarray:
-    total = hold_samples + release_samples
-    if total <= 0:
-        return np.zeros(0, dtype=np.float32)
-    env = np.ones(total, dtype=np.float32)
-    att = min(hold_samples, max(1, round(attack_s * SAMPLE_RATE)))
-    dec = min(max(0, hold_samples - att), round(decay_s * SAMPLE_RATE))
-    sus = float(np.clip(sustain_pct / 100.0, 0.0, 1.0))
-
-    env[:att] = np.linspace(0.0, 1.0, att, dtype=np.float32)
-    if dec > 0:
-        env[att : att + dec] = np.linspace(1.0, sus, dec, dtype=np.float32)
-    if att + dec < hold_samples:
-        env[att + dec : hold_samples] = sus
-    if release_samples > 0:
-        rel_start = float(env[hold_samples - 1]) if hold_samples > 0 else sus
-        env[hold_samples:] = rel_start * _adsr_release_unit_curve(release_samples)
-    return env
+    return adsr_envelope(
+        hold_samples + release_samples,
+        hold_samples,
+        attack_s=attack_s,
+        decay_s=decay_s,
+        sustain=sustain_pct / 100.0,
+        release_samples=release_samples,
+        decay_curve="linear",
+        release_curve="power",
+        min_decay_samples=0,
+    )
 
 
 def _filter_eg_envelope(
@@ -1386,7 +1358,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                 raise
             ffmpeg_bin = shutil.which("ffmpeg")
             if ffmpeg_bin is None:
-                raise RuntimeError(
+                raise DSPExecutionError(
                     f"Cannot decode SFZ sample '{resolved_sample}' with soundfile and 'ffmpeg' was not found on PATH."
                 ) from None
             from vibewhl.core._m4a import _safe_ffmpeg_file_arg
@@ -2435,3 +2407,37 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             )
 
         return AudioBuffer(out)
+
+    def iter_assets(self) -> Iterator[AssetReference]:
+        """Yield the SFZ definition file and all referenced region sample files."""
+        orig = getattr(self, "source_path", None) or str(getattr(self, "sfz_path", ""))
+        sfz_path = getattr(self, "sfz_path", None)
+        resolved_sfz = (
+            Path(sfz_path).resolve()
+            if sfz_path is not None and Path(sfz_path).is_file()
+            else resolve_asset_path(
+                orig, asset_type="sfz", source_surface="SFZInstrument", must_exist=False
+            )
+        )
+        sfz_root = resolved_sfz.parent if resolved_sfz is not None else None
+        yield AssetReference(
+            original_path=str(orig),
+            asset_type="sfz",
+            source_surface="SFZInstrument",
+            resolved_path=resolved_sfz,
+            sfz_root=sfz_root,
+        )
+        seen_region_paths: set[Path] = set()
+        for region in getattr(self, "regions", ()) or ():
+            sp = getattr(region, "sample", None)
+            if sp is not None:
+                p = Path(sp)
+                if p not in seen_region_paths:
+                    seen_region_paths.add(p)
+                    yield AssetReference(
+                        original_path=str(p),
+                        asset_type="sfz",
+                        source_surface="SFZInstrument.region",
+                        resolved_path=p.resolve() if p.is_file() else None,
+                        sfz_root=sfz_root,
+                    )

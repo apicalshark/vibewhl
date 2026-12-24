@@ -36,9 +36,18 @@ ADR_0002_PATH = REPO_ROOT / "docs" / "adr" / "0002-vendored-meltysynth-over-pypi
 _EXPECTED_LIBROSA_NUMBA_IMPORTERS: dict[str, frozenset[str]] = {
     "vibewhl.core.dither": frozenset({"numba"}),
     "vibewhl.core.dsp": frozenset({"numba"}),
+    "vibewhl.core.musical_analysis": frozenset({"librosa"}),
     "vibewhl.core.reverse_engineer": frozenset({"librosa"}),
+    "vibewhl.core.stems": frozenset({"librosa"}),
+    "vibewhl.core.transcription": frozenset({"librosa"}),
+    "vibewhl.core.warp": frozenset({"librosa"}),
+    "vibewhl.fx._dynamics": frozenset({"numba"}),
     "vibewhl.fx.vocal_dsp": frozenset({"librosa"}),
 }
+
+_LLVM_LAZY_PACKAGES: frozenset[str] = frozenset(
+    {"dawdreamer", "numba", "llvmlite", "librosa"}
+)
 
 _EXCLUDED_WALK_DIRS = frozenset(
     {".git", ".venv", "__pycache__", "dist", "outputs", "research", "soundbanks"}
@@ -526,8 +535,101 @@ def test_adr0005_dawdreamer_loaded_before_librosa_or_numba(
     )
 
 
+def _find_top_level_llvm_imports(tree: ast.Module) -> list[tuple[int, str]]:
+    """Return (lineno, package) for any runtime LLVM import outside function/method bodies."""
+    violations: list[tuple[int, str]] = []
+
+    def _visit(node: ast.AST, in_function: bool) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return
+        if isinstance(node, ast.If) and _is_type_checking_if(node):
+            for else_stmt in node.orelse:
+                _visit(else_stmt, in_function)
+            return
+        if not in_function:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    if top in _LLVM_LAZY_PACKAGES:
+                        violations.append((node.lineno, top))
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                top = node.module.split(".")[0]
+                if top in _LLVM_LAZY_PACKAGES:
+                    violations.append((node.lineno, top))
+        for child in ast.iter_child_nodes(node):
+            _visit(child, in_function)
+
+    for stmt in tree.body:
+        _visit(stmt, in_function=False)
+    return violations
+
+
+def test_llvm_imports_are_lazy_inside_functions_or_methods() -> None:
+    """ADR 0005: No non-vendor module imports dawdreamer/numba/llvmlite/librosa at module top level."""
+    all_violations: list[str] = []
+    for path in _non_vendor_python_files():
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        rel = path.relative_to(SRC_ROOT).as_posix()
+        for lineno, pkg in _find_top_level_llvm_imports(tree):
+            all_violations.append(f"{rel}:{lineno} imports {pkg!r} at module scope")
+    assert not all_violations, (
+        "ADR 0005 lazy-import violations (move LLVM imports inside functions/methods):\n"
+        + "\n".join(all_violations)
+    )
+
+
+@pytest.mark.runtime
+@pytest.mark.parametrize(
+    ("label", "snippet"),
+    [
+        ("vibewhl", "import vibewhl"),
+        ("vibewhl.core", "import vibewhl.core"),
+        ("vibewhl.fx", "import vibewhl.fx"),
+        ("vibewhl.fx.chain", "import vibewhl.fx.chain"),
+        ("vibewhl.fx._dynamics", "import vibewhl.fx._dynamics"),
+        ("vibewhl.assembly.session", "import vibewhl.assembly.session"),
+        (
+            "FXChain().compressor()",
+            "from vibewhl.fx import FXChain; FXChain().compressor()",
+        ),
+        (
+            "FXChain().noise_gate()",
+            "from vibewhl.fx import FXChain; FXChain().noise_gate()",
+        ),
+    ],
+)
+def test_adr0005_cold_import_loads_zero_llvm_runtimes(label: str, snippet: str) -> None:
+    """ADR 0005: Lightweight imports and dynamics chain setup load zero LLVM runtimes."""
+    code = (
+        "import sys\n"
+        f"{snippet}\n"
+        "loaded = sorted(\n"
+        "    pkg for pkg in ('dawdreamer', 'numba', 'llvmlite', 'librosa')\n"
+        "    if pkg in sys.modules\n"
+        ")\n"
+        f'assert not loaded, f"Unexpected eager LLVM load for {label}: {{loaded}}"\n'
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Cold-import LLVM check failed for {label}:\n"
+        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+
+
 _RAW_BUILTIN_EXCEPTION_NAMES: frozenset[str] = frozenset(
-    {"ValueError", "KeyError", "TypeError", "FileNotFoundError", "RuntimeError"}
+    {
+        "ValueError",
+        "KeyError",
+        "TypeError",
+        "FileNotFoundError",
+        "RuntimeError",
+        "IndexError",
+    }
 )
 
 # Per-file ratchet ceiling for raw built-in exception raises (Item #29).
@@ -539,10 +641,10 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/assembly/_session_bounce.py": 8,
     "vibewhl/assembly/_session_buses.py": 16,
     "vibewhl/assembly/_session_export.py": 6,
-    "vibewhl/assembly/_session_mix_graph.py": 4,
+    "vibewhl/assembly/_session_mix_graph.py": 2,
     "vibewhl/assembly/_session_mix_helpers.py": 1,
     "vibewhl/assembly/_session_mod_routes.py": 34,
-    "vibewhl/assembly/_session_models.py": 7,
+    "vibewhl/assembly/_session_models.py": 5,
     "vibewhl/assembly/_session_modulation.py": 2,
     "vibewhl/assembly/_session_monitor.py": 1,
     "vibewhl/assembly/_session_preview.py": 3,
@@ -558,33 +660,29 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/assembly/session.py": 1,
     "vibewhl/assets.py": 24,
     "vibewhl/cli.py": 11,
-    "vibewhl/cli_templates.py": 1,
     "vibewhl/core/_biquad.py": 1,
-    "vibewhl/core/_chain_protocol.py": 1,
+    "vibewhl/core/_chain_protocol.py": 2,
     "vibewhl/core/_hooks.py": 7,
     "vibewhl/core/_m4a.py": 8,
     "vibewhl/core/analysis.py": 16,
     "vibewhl/core/automation.py": 1,
-    "vibewhl/core/buffer.py": 43,
+    "vibewhl/core/comping.py": 1,
     "vibewhl/core/dither.py": 3,
-    "vibewhl/core/dsp.py": 6,
-    "vibewhl/core/export.py": 44,
+    "vibewhl/core/dsp.py": 9,
+    "vibewhl/core/export.py": 43,
     "vibewhl/core/faust_util.py": 1,
     "vibewhl/core/freeze.py": 1,
-    "vibewhl/core/midi_fx.py": 51,
+    "vibewhl/core/midi_fx.py": 2,
     "vibewhl/core/midi_io.py": 17,
-    "vibewhl/core/modulation.py": 40,
     "vibewhl/core/params.py": 1,
-    "vibewhl/core/pattern.py": 44,
     "vibewhl/core/playback.py": 1,
-    "vibewhl/core/playlist.py": 63,
+    "vibewhl/core/playlist.py": 62,
     "vibewhl/core/presets.py": 13,
     "vibewhl/core/reverse_engineer.py": 1,
-    "vibewhl/core/routing_types.py": 2,
-    "vibewhl/core/score_io.py": 30,
+    "vibewhl/core/score_io.py": 15,
     "vibewhl/core/sms_synth.py": 2,
     "vibewhl/core/stems.py": 3,
-    "vibewhl/core/stream.py": 32,
+    "vibewhl/core/stream.py": 28,
     "vibewhl/core/timeline.py": 2,
     "vibewhl/core/transcription.py": 12,
     "vibewhl/core/warp.py": 14,
@@ -598,24 +696,21 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/fx/_builders_temporal.py": 1,
     "vibewhl/fx/_descriptors.py": 14,
     "vibewhl/fx/_dynamics.py": 2,
-    "vibewhl/fx/_master_dsp.py": 1,
     "vibewhl/fx/_mod_fastpath.py": 1,
     "vibewhl/fx/_preset_hooks.py": 3,
     "vibewhl/fx/_stage.py": 13,
     "vibewhl/fx/_stage_meta.py": 7,
     "vibewhl/fx/_stage_ops.py": 5,
     "vibewhl/fx/amp_cab.py": 2,
-    "vibewhl/fx/chain.py": 2,
+    "vibewhl/fx/chain.py": 5,
     "vibewhl/fx/creative_media.py": 7,
     "vibewhl/fx/dynamics.py": 2,
-    "vibewhl/fx/effects.py": 38,
     "vibewhl/fx/linear_eq.py": 11,
-    "vibewhl/fx/master.py": 9,
-    "vibewhl/fx/modular.py": 27,
-    "vibewhl/fx/oversample.py": 3,
+    "vibewhl/fx/master.py": 7,
+    "vibewhl/fx/modular.py": 1,
     "vibewhl/fx/presets.py": 16,
     "vibewhl/fx/restoration.py": 1,
-    "vibewhl/fx/reverb.py": 14,
+    "vibewhl/fx/reverb.py": 13,
     "vibewhl/fx/saturation.py": 10,
     "vibewhl/fx/spatial.py": 2,
     "vibewhl/fx/spectral.py": 1,
@@ -634,26 +729,27 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/instruments/foley.py": 3,
     "vibewhl/instruments/genres.py": 2,
     "vibewhl/instruments/granular.py": 5,
-    "vibewhl/instruments/parameterized_synths.py": 42,
     "vibewhl/instruments/protocol.py": 1,
     "vibewhl/instruments/rack.py": 23,
     "vibewhl/instruments/sampler.py": 10,
-    "vibewhl/instruments/sfz.py": 18,
-    "vibewhl/instruments/soundfont.py": 6,
+    "vibewhl/instruments/sfz.py": 17,
+    "vibewhl/instruments/soundfont.py": 2,
     "vibewhl/instruments/studio.py": 5,
-    "vibewhl/instruments/wavetable.py": 10,
+    "vibewhl/instruments/wavetable.py": 8,
     "vibewhl/theory/groove.py": 13,
     "vibewhl/theory/harmony.py": 13,
     "vibewhl/theory/meter.py": 13,
-    "vibewhl/theory/tuning.py": 39,
 }
 
 
 def test_raw_builtin_raise_ast_ratchet() -> None:
-    """Enforce per-file AST raw-raise ratchet: zero new raw built-in raises in any module."""
+    """Enforce per-file AST raw-raise ratchet: zero new raw built-in raises and no stale ceilings."""
     violations: list[str] = []
+    stale: list[str] = []
+    seen_files: set[str] = set()
     for path in _non_vendor_python_files():
         rel = str(path.relative_to(SRC_ROOT))
+        seen_files.add(rel)
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         raw_count = 0
         for node in ast.walk(tree):
@@ -666,7 +762,19 @@ def test_raw_builtin_raise_ast_ratchet() -> None:
             violations.append(
                 f"{rel}: {raw_count} raw built-in raises exceeds ratchet ceiling {ceiling}"
             )
+        elif rel in _RAW_RAISE_RATCHET_BASELINE and raw_count < ceiling:
+            stale.append(
+                f"{rel}: actual raw built-in raises ({raw_count}) is below stale ratchet ceiling {ceiling} — lower or remove entry"
+            )
+    for rel in sorted(set(_RAW_RAISE_RATCHET_BASELINE) - seen_files):
+        stale.append(
+            f"{rel}: listed in _RAW_RAISE_RATCHET_BASELINE but file does not exist"
+        )
     assert not violations, (
         "Raw built-in exception ratchet violated (use typed VibewhlError subclasses "
         "from vibewhl.core.errors / vibewhl.theory._errors):\n" + "\n".join(violations)
+    )
+    assert not stale, (
+        "Stale _RAW_RAISE_RATCHET_BASELINE ceilings detected (tighten ceilings after migration):\n"
+        + "\n".join(stale)
     )

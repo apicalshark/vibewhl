@@ -20,10 +20,12 @@ from typing import TYPE_CHECKING, Any
 from vibewhl.core._asset_resolver import (
     MANIFEST_FILENAME,
     MANIFEST_VERSION,
+    AssetProviderProtocol,
     AssetRecord,
+    AssetReference,
     compute_file_sha256,
+    iter_fx_assets,
     load_asset_manifest,
-    looks_like_filesystem_path,
     resolve_asset_path,
 )
 from vibewhl.core.errors import AssetNotFoundError, ParameterValidationError
@@ -62,6 +64,42 @@ class _DiscoveredAsset:
     sfz_root: Path | None = None
 
 
+def _append_asset_ref(ref: Any, out: list[_DiscoveredAsset]) -> None:
+    if isinstance(ref, AssetReference):
+        out.append(
+            _DiscoveredAsset(
+                original_path=ref.original_path,
+                resolved_path=ref.resolved_path,
+                asset_type=ref.asset_type,
+                source_surface=ref.source_surface,
+                sfz_root=ref.sfz_root,
+            )
+        )
+    elif isinstance(ref, tuple) and len(ref) >= 3:
+        orig_path, asset_type, source_surface = ref[0], ref[1], ref[2]
+        resolved = resolve_asset_path(
+            orig_path,
+            asset_type=str(asset_type),
+            source_surface=str(source_surface),
+            must_exist=False,
+        )
+        out.append(
+            _DiscoveredAsset(
+                original_path=str(orig_path),
+                resolved_path=resolved,
+                asset_type=str(asset_type),
+                source_surface=str(source_surface),
+            )
+        )
+
+
+def _collect_provider_assets(obj: Any, out: list[_DiscoveredAsset]) -> None:
+    if obj is None or not isinstance(obj, AssetProviderProtocol):
+        return
+    for ref in obj.iter_assets():
+        _append_asset_ref(ref, out)
+
+
 def _collect_fx_assets(
     fx: Any,
     surface_prefix: str,
@@ -69,34 +107,8 @@ def _collect_fx_assets(
 ) -> None:
     if fx is None:
         return
-    stages = getattr(fx, "_stages", None)
-    if not isinstance(stages, (list, tuple)):
-        return
-    for stage in stages:
-        method_name = getattr(stage, "method_name", None)
-        params = getattr(stage, "params", None)
-        if method_name == "convolution_reverb" and isinstance(params, dict):
-            ir_path = params.get("ir_path")
-            if ir_path is not None and isinstance(ir_path, (str, Path)):
-                resolved = resolve_asset_path(
-                    ir_path,
-                    asset_type="ir",
-                    source_surface=f"{surface_prefix}.convolution_reverb",
-                    must_exist=False,
-                )
-                out.append(
-                    _DiscoveredAsset(
-                        original_path=str(ir_path),
-                        resolved_path=resolved,
-                        asset_type="ir",
-                        source_surface="convolution_reverb",
-                    )
-                )
-        # Recurse into ParallelFX / nested chains if present
-        proc = getattr(stage, "processor", None)
-        if proc is not None and hasattr(proc, "chains"):
-            for sub in getattr(proc, "chains", ()):
-                _collect_fx_assets(sub, surface_prefix, out)
+    for ref in iter_fx_assets(fx, surface_prefix=surface_prefix):
+        _append_asset_ref(ref, out)
 
 
 def _collect_instrument_assets(
@@ -105,140 +117,7 @@ def _collect_instrument_assets(
 ) -> None:
     if inst is None:
         return
-    cls_name = type(inst).__name__
-
-    # 1. SampleInstrument
-    if cls_name == "SampleInstrument":
-        src = getattr(inst, "source", None)
-        if isinstance(src, (str, Path)) and looks_like_filesystem_path(src):
-            resolved = resolve_asset_path(
-                src,
-                asset_type="audio",
-                source_surface="SampleInstrument",
-                must_exist=False,
-            )
-            out.append(
-                _DiscoveredAsset(
-                    original_path=str(src),
-                    resolved_path=resolved,
-                    asset_type="audio",
-                    source_surface="SampleInstrument",
-                )
-            )
-        return
-
-    # 2. SFZInstrument (+ transitive #include & region samples)
-    if cls_name == "SFZInstrument":
-        orig = getattr(inst, "source_path", None) or str(getattr(inst, "sfz_path", ""))
-        sfz_path = getattr(inst, "sfz_path", None)
-        resolved_sfz = (
-            Path(sfz_path).resolve()
-            if sfz_path is not None and Path(sfz_path).is_file()
-            else resolve_asset_path(
-                orig, asset_type="sfz", source_surface="SFZInstrument", must_exist=False
-            )
-        )
-        sfz_root = resolved_sfz.parent if resolved_sfz is not None else None
-        out.append(
-            _DiscoveredAsset(
-                original_path=str(orig),
-                resolved_path=resolved_sfz,
-                asset_type="sfz",
-                source_surface="SFZInstrument",
-                sfz_root=sfz_root,
-            )
-        )
-        # Collect region sample files
-        seen_region_paths: set[Path] = set()
-        for region in getattr(inst, "regions", ()) or ():
-            sp = getattr(region, "sample", None)
-            if sp is not None:
-                p = Path(sp)
-                if p not in seen_region_paths:
-                    seen_region_paths.add(p)
-                    out.append(
-                        _DiscoveredAsset(
-                            original_path=str(p),
-                            resolved_path=p.resolve() if p.is_file() else None,
-                            asset_type="sfz",
-                            source_surface="SFZInstrument.region",
-                            sfz_root=sfz_root,
-                        )
-                    )
-        return
-
-    # 3. SoundFont
-    if cls_name == "SoundFont":
-        orig = getattr(inst, "source_path", None) or str(getattr(inst, "sf2_path", ""))
-        sf2_path = getattr(inst, "sf2_path", None)
-        resolved_sf2 = (
-            Path(sf2_path).resolve()
-            if sf2_path is not None and Path(sf2_path).is_file()
-            else resolve_asset_path(
-                orig, asset_type="sf2", source_surface="SoundFont", must_exist=False
-            )
-        )
-        out.append(
-            _DiscoveredAsset(
-                original_path=str(orig),
-                resolved_path=resolved_sf2,
-                asset_type="sf2",
-                source_surface="SoundFont",
-            )
-        )
-        return
-
-    # 4. DrumKit
-    if cls_name == "DrumKit":
-        pad_configs = getattr(inst, "_pad_configs", {}) or {}
-        for cfg in pad_configs.values():
-            for layer in getattr(cfg, "layers", ()) or ():
-                src = getattr(layer, "source", None)
-                if isinstance(src, (str, Path)) and looks_like_filesystem_path(src):
-                    resolved = resolve_asset_path(
-                        src,
-                        asset_type="drums",
-                        source_surface="DrumKit",
-                        must_exist=False,
-                    )
-                    out.append(
-                        _DiscoveredAsset(
-                            original_path=str(src),
-                            resolved_path=resolved,
-                            asset_type="drums",
-                            source_surface="DrumKit",
-                        )
-                    )
-                gen = getattr(layer, "generator", None)
-                if gen is not None:
-                    _collect_instrument_assets(gen, out)
-            _collect_fx_assets(getattr(cfg, "fx", None), "DrumKit.pad", out)
-        return
-
-    # 5. WavetableSynth
-    if cls_name == "WavetableSynth":
-        for attr in (
-            "_wavetable_source",
-            "_wavetable_b_source",
-            "_osc2_wavetable_source",
-        ):
-            src = getattr(inst, attr, None)
-            if isinstance(src, (str, Path)) and looks_like_filesystem_path(src):
-                resolved = resolve_asset_path(
-                    src,
-                    asset_type="wavetable",
-                    source_surface="WavetableSynth",
-                    must_exist=False,
-                )
-                out.append(
-                    _DiscoveredAsset(
-                        original_path=str(src),
-                        resolved_path=resolved,
-                        asset_type="wavetable",
-                        source_surface="WavetableSynth",
-                    )
-                )
-        return
+    _collect_provider_assets(inst, out)
 
 
 def _collect_clips_assets(
@@ -280,6 +159,13 @@ def _collect_playlist_assets(
         for tname, clips in clips_by_track.items():
             _collect_clips_assets(clips, f"{surface_prefix}:{tname}", out)
     _collect_clips_assets(getattr(playlist, "clips", None), surface_prefix, out)
+    take_lanes = getattr(playlist, "take_lanes", None)
+    if isinstance(take_lanes, dict):
+        for lane in take_lanes.values():
+            _collect_provider_assets(lane, out)
+    elif isinstance(take_lanes, (list, tuple)):
+        for lane in take_lanes:
+            _collect_provider_assets(lane, out)
 
 
 def discover_session_assets(
@@ -311,8 +197,11 @@ def discover_session_assets(
         for name, bus in mapping.items():
             _collect_fx_assets(getattr(bus, "fx", None), f"{attr}:{name}", discovered)
 
-    # Master FX
+    # Master FX & Post-Master FX
     _collect_fx_assets(getattr(session, "master_fx", None), "master", discovered)
+    _collect_fx_assets(
+        getattr(session, "post_master_fx", None), "post_master", discovered
+    )
 
     # Traced records (captures transitive SFZ #include files and any dynamic loads)
     if traced_records:
@@ -503,9 +392,18 @@ def _index_search_dirs(
     for root in search_dirs:
         if not root.is_dir():
             continue
-        for p in root.rglob("*"):
+        root_resolved = root.resolve()
+        candidates: list[tuple[str, Path]] = []
+        for p in root_resolved.rglob("*"):
             if p.is_file():
-                by_name.setdefault(p.name.lower(), []).append(p.resolve())
+                try:
+                    rel_key = p.relative_to(root_resolved).as_posix()
+                except ValueError:
+                    rel_key = p.as_posix()
+                candidates.append((rel_key, p.resolve()))
+        candidates.sort(key=lambda item: item[0])
+        for _rel_key, resolved_p in candidates:
+            by_name.setdefault(resolved_p.name.lower(), []).append(resolved_p)
     return by_name
 
 
@@ -515,12 +413,16 @@ def relink_session_assets(
     *,
     dry_run: bool = False,
     manifest_path: str | Path | None = None,
+    allow_external_paths: bool = False,
 ) -> dict[str, Any]:
     """Relink missing assets in a ``vibewhl.assets.json`` manifest or Session.
 
-    Recursively scans ``search_dirs`` and matches missing entries by SHA-256
-    checksum first, falling back to exact filename match. Updates the manifest
-    in-place unless ``dry_run=True``.
+    Recursively scans ``search_dirs`` in deterministic sorted relative-path order
+    and matches missing entries by SHA-256 checksum first, falling back to exact
+    filename match. When a matched asset resides outside the bundle root and
+    ``allow_external_paths=False`` (default), the matched file is copied into
+    ``<bundle>/assets/relinked/`` so the manifest stays strictly root-contained.
+    Updates the manifest in-place unless ``dry_run=True``.
     """
     resolved_dirs = [Path(d).expanduser().resolve() for d in search_dirs]
     if not resolved_dirs:
@@ -573,6 +475,10 @@ def relink_session_assets(
         manifest_data["assets"] = raw_assets_map
 
     by_name = _index_search_dirs(resolved_dirs)
+    all_sorted_candidates = sorted(
+        (cand for candidates in by_name.values() for cand in candidates),
+        key=lambda p: p.as_posix(),
+    )
     hash_cache: dict[Path, str] = {}
 
     def _get_hash(p: Path) -> str:
@@ -623,13 +529,10 @@ def relink_session_assets(
                     match_method = "sha256"
                     break
             if matched_path is None:
-                for candidates in by_name.values():
-                    for cand in candidates:
-                        if _get_hash(cand) == expected_sha:
-                            matched_path = cand
-                            match_method = "sha256"
-                            break
-                    if matched_path is not None:
+                for cand in all_sorted_candidates:
+                    if _get_hash(cand) == expected_sha:
+                        matched_path = cand
+                        match_method = "sha256"
                         break
 
         # 2. Fall back to filename match
@@ -638,19 +541,31 @@ def relink_session_assets(
             match_method = "filename"
 
         if matched_path is not None:
+            matched_hash = _get_hash(matched_path)
+            resolved_target_path = matched_path
             try:
                 new_target = matched_path.relative_to(base_dir).as_posix()
             except ValueError:
-                new_target = str(matched_path)
+                if allow_external_paths or mp is None:
+                    new_target = str(matched_path)
+                else:
+                    relinked_dir = base_dir / "assets" / "relinked"
+                    dest_name = f"{matched_hash[:12]}_{matched_path.name}"
+                    dest_file = relinked_dir / dest_name
+                    if not dry_run:
+                        relinked_dir.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(matched_path, dest_file)
+                    new_target = dest_file.relative_to(base_dir).as_posix()
+                    resolved_target_path = dest_file
             entry["path"] = new_target
-            entry["sha256"] = _get_hash(matched_path)
+            entry["sha256"] = matched_hash
             raw_assets_map[orig_key] = entry
             relinked.append(
                 {
                     "original_path": orig_key,
                     "previous_path": cur_target,
                     "new_path": new_target,
-                    "resolved_path": str(matched_path),
+                    "resolved_path": str(resolved_target_path),
                     "match_method": match_method,
                 }
             )

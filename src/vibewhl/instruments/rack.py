@@ -23,12 +23,17 @@ from __future__ import annotations
 
 import inspect
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from vibewhl.core._asset_resolver import (
+    AssetProviderProtocol,
+    AssetReference,
+    iter_fx_assets,
+)
 from vibewhl.core._rack_primitives import (
     _MACRO_NAME_SET,
     MACRO_NAMES,
@@ -1162,3 +1167,13 @@ class InstrumentRack(ExpressiveInstrumentMixin):
             macro_bindings=bindings,
             chain_selector=preset.chain_selector,
         )
+
+    def iter_assets(self) -> Iterator[AssetReference]:
+        """Yield external assets referenced by child layer instruments, layer FX, and rack FX."""
+        rack_label = f"InstrumentRack:{self.name}" if self.name else "InstrumentRack"
+        for idx, layer in enumerate(self.layers):
+            layer_label = f"{rack_label}.{layer.name or f'layer_{idx}'}"
+            if isinstance(layer.instrument, AssetProviderProtocol):
+                yield from layer.instrument.iter_assets()
+            yield from iter_fx_assets(layer.fx, surface_prefix=layer_label)
+        yield from iter_fx_assets(self.fx, surface_prefix=f"{rack_label}.fx")

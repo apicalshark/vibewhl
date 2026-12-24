@@ -17,8 +17,14 @@ from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
-from vibewhl.core._biquad import coeffs_to_sos, rbj_biquad_coeffs
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import (
+    _SINC_HALF_WIDTH,
+    _SINC_LUT_MAX,
+    _SINC_OVERSAMPLE,
+    _get_kaiser_sinc_lut,
+    _rbj_lowpass_sos,
+)
 from vibewhl.core.params import ParameterSpec
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
@@ -334,31 +340,6 @@ def build_pitch_bend_curve(
     return np.interp(idx, xs, ys).astype(np.float32)
 
 
-_SINC_HALF_WIDTH = 16  # 32-tap Kaiser-windowed sinc kernel
-_SINC_OVERSAMPLE = 512
-_SINC_BETA = 10.5  # >100 dB stopband attenuation
-_SINC_LUT_MAX = _SINC_HALF_WIDTH * _SINC_OVERSAMPLE
-_SINC_LUT: np.ndarray | None = None
-
-
-def _get_kaiser_sinc_lut() -> np.ndarray:
-    """Lazily precompute an oversampled 1D Kaiser-windowed sinc LUT for ``x in [0, 16]``."""
-    global _SINC_LUT
-    if _SINC_LUT is None:
-        from scipy import special
-
-        n = _SINC_LUT_MAX + 2
-        x = np.arange(n, dtype=np.float64) / float(_SINC_OVERSAMPLE)
-        u = np.clip(x / float(_SINC_HALF_WIDTH), 0.0, 1.0)
-        win = special.i0(_SINC_BETA * np.sqrt(np.maximum(0.0, 1.0 - u * u))) / float(
-            special.i0(_SINC_BETA)
-        )
-        lut = np.sinc(x) * win
-        lut[_SINC_LUT_MAX:] = 0.0
-        _SINC_LUT = lut
-    return _SINC_LUT
-
-
 def apply_pitch_bend_resample(
     stereo: np.ndarray,
     pb_semitones: np.ndarray,
@@ -456,12 +437,6 @@ def apply_pitch_bend_resample(
         )
 
     return out
-
-
-def _rbj_lowpass_sos(cutoff_hz: float, q: float = 0.707) -> np.ndarray:
-    return coeffs_to_sos(
-        rbj_biquad_coeffs("lowpass", cutoff_hz, q=q, fc_min=25.0, q_min=0.5, q_max=14.0)
-    )
 
 
 def apply_block_lowpass(

@@ -274,17 +274,26 @@ def validate_finite_float(
         strictly_positive=strictly_positive,
     )
     if isinstance(value, bool):
-        raise ParameterValidationError(
+        raise TypeValidationError(
             f"{name} must be a finite number ({valid_range}), got {value!r}",
             parameter=name,
-            value=value,
-            valid_range=valid_range,
+            expected_type="float",
+            actual_type=type(value).__name__,
             hint=hint or f"Pass a finite float in {valid_range} for {name}.",
             location=location or name,
         )
     try:
         val = float(value)
-    except (TypeError, ValueError) as exc:
+    except TypeError as exc:
+        raise TypeValidationError(
+            f"{name} must be a finite number ({valid_range}), got {value!r}",
+            parameter=name,
+            expected_type="float",
+            actual_type=type(value).__name__,
+            hint=hint or f"Pass a finite float in {valid_range} for {name}.",
+            location=location or name,
+        ) from exc
+    except ValueError as exc:
         raise ParameterValidationError(
             f"{name} must be a finite number ({valid_range}), got {value!r}",
             parameter=name,

@@ -12,14 +12,19 @@ Phase 4C capabilities:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 
 import numpy as np
 
-from vibewhl.core._biquad import coeffs_to_sos, rbj_biquad_coeffs
+from vibewhl.core._asset_resolver import (
+    AssetReference,
+    looks_like_filesystem_path,
+    resolve_asset_path,
+)
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import _rbj_lowpass_sos as _core_rbj_lowpass_sos
 from vibewhl.core.dsp import rbj_section_coeffs as _rbj_section_coeffs
 from vibewhl.core.dsp import timevarying_biquad_run as _timevarying_biquad_run
 from vibewhl.core.params import Param
@@ -58,6 +63,16 @@ if TYPE_CHECKING:
     from vibewhl.core.presets import Preset
 
 WavetableSource = str | Path | np.ndarray | WavetableBank
+
+
+def _rbj_lowpass_sos(
+    cutoff_hz: float,
+    q: float = 0.707,
+    *,
+    fc_min: float = 30.0,
+) -> np.ndarray:
+    """Build a 2-pole RBJ low-pass SOS matrix with wavetable's 30 Hz floor."""
+    return _core_rbj_lowpass_sos(cutoff_hz, q, fc_min=fc_min)
 
 
 _OVERSAMPLED_TABLE_SIZE = 2048
@@ -397,12 +412,6 @@ def _adsr_curve(
     return env
 
 
-def _rbj_lowpass_sos(cutoff_hz: float, q: float) -> np.ndarray:
-    return coeffs_to_sos(
-        rbj_biquad_coeffs("lowpass", cutoff_hz, q=q, fc_min=30.0, q_min=0.5, q_max=14.0)
-    )
-
-
 def _apply_resonant_lowpass(
     stereo: np.ndarray,
     cutoff_curve_hz: np.ndarray,
@@ -417,7 +426,7 @@ def _apply_resonant_lowpass(
             return stereo
         from scipy import signal
 
-        sos = _rbj_lowpass_sos(fc, resonance_q)
+        sos = _rbj_lowpass_sos(fc, resonance_q, fc_min=30.0)
         return signal.sosfilt(sos, stereo, axis=1).astype(np.float32)
 
     n = stereo.shape[1]
@@ -1881,3 +1890,25 @@ class WavetableSynth(ExpressiveInstrumentMixin):
                 0.8 + 0.2 * np.tanh((mag[over] - 0.8) / 0.2)
             )
         return AudioBuffer(out.astype(np.float32))
+
+    def iter_assets(self) -> Iterator[AssetReference]:
+        """Yield external wavetable files referenced by oscillator banks."""
+        for attr in (
+            "_wavetable_source",
+            "_wavetable_b_source",
+            "_osc2_wavetable_source",
+        ):
+            src = getattr(self, attr, None)
+            if isinstance(src, (str, Path)) and looks_like_filesystem_path(src):
+                resolved = resolve_asset_path(
+                    src,
+                    asset_type="wavetable",
+                    source_surface="WavetableSynth",
+                    must_exist=False,
+                )
+                yield AssetReference(
+                    original_path=str(src),
+                    asset_type="wavetable",
+                    source_surface="WavetableSynth",
+                    resolved_path=resolved,
+                )

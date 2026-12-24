@@ -9,14 +9,19 @@ inharmonicity, formant shift, time-scan, freeze, ADSR, and resonant filter.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from vibewhl.core._asset_resolver import (
+    AssetReference,
+    looks_like_filesystem_path,
+    resolve_asset_path,
+)
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.dsp import _get_jit_kernel
+from vibewhl.core.dsp import _get_jit_kernel, adsr_envelope
 from vibewhl.core.dsp import rbj_section_coeffs as _rbj_section_coeffs
 from vibewhl.core.dsp import timevarying_biquad_run as _timevarying_biquad_run
 from vibewhl.core.errors import ParameterValidationError, TypeValidationError
@@ -257,28 +262,19 @@ def _adsr_envelope(
     sustain: float,
     release_s: float,
 ) -> np.ndarray:
-    env = np.zeros(voice_n, dtype=np.float32)
-    att_n = max(1, round(max(0.0005, attack_s) * SAMPLE_RATE))
-    dec_n = max(1, round(max(0.001, decay_s) * SAMPLE_RATE))
-    rel_n = max(1, round(max(0.002, release_s) * SAMPLE_RATE))
-    sus = float(np.clip(sustain, 0.0, 1.0))
-
-    a_end = min(note_n, att_n)
-    if a_end > 0:
-        env[:a_end] = np.linspace(0.0, 1.0, a_end, dtype=np.float32)
-    d_end = min(note_n, a_end + dec_n)
-    if d_end > a_end:
-        t = np.linspace(0.0, 1.0, d_end - a_end, dtype=np.float32)
-        env[a_end:d_end] = 1.0 - (1.0 - sus) * (1.0 - np.exp(-4.0 * t))
-    if note_n > d_end:
-        env[d_end:note_n] = sus
-
-    rel_start_val = float(env[note_n - 1]) if note_n > 0 else 0.0
-    r_end = min(voice_n, note_n + rel_n)
-    if r_end > note_n and rel_start_val > 1e-6:
-        t = np.linspace(0.0, 1.0, r_end - note_n, dtype=np.float32)
-        env[note_n:r_end] = rel_start_val * np.exp(-5.0 * t).astype(np.float32)
-    return env
+    return adsr_envelope(
+        voice_n,
+        note_n,
+        attack_s=attack_s,
+        decay_s=decay_s,
+        sustain=sustain,
+        release_s=release_s,
+        decay_curve="exp",
+        release_curve="exp",
+        min_attack_s=0.0005,
+        min_decay_s=0.001,
+        min_release_s=0.002,
+    )
 
 
 def _analyze_buffer_spectrum(
@@ -1363,3 +1359,20 @@ class SpectralSynth(ExpressiveInstrumentMixin):
             seed=int(p.get("seed", 0)),
             _allow_filesystem=allow_fs,
         )
+
+    def iter_assets(self) -> Iterator[AssetReference]:
+        """Yield external filesystem audio source when this synth is file-backed."""
+        src = getattr(self, "_source_ref", None)
+        if isinstance(src, (str, Path)) and looks_like_filesystem_path(src):
+            resolved = resolve_asset_path(
+                src,
+                asset_type="audio",
+                source_surface="SpectralSynth",
+                must_exist=False,
+            )
+            yield AssetReference(
+                original_path=str(src),
+                asset_type="audio",
+                source_surface="SpectralSynth",
+                resolved_path=resolved,
+            )

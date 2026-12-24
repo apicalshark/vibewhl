@@ -11,18 +11,29 @@ from __future__ import annotations
 
 import math
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import numpy as np
 import soxr
 
+from vibewhl.core._asset_resolver import (
+    AssetReference,
+    looks_like_filesystem_path,
+    resolve_asset_path,
+)
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
-from vibewhl.core.dsp import _get_jit_kernel
+from vibewhl.core.dsp import (
+    _SINC_HALF_WIDTH,
+    _SINC_LUT_MAX,
+    _SINC_OVERSAMPLE,
+    _get_jit_kernel,
+    _get_kaiser_sinc_lut,
+    oversampled_process,
+)
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
-from vibewhl.fx.oversample import oversampled_process
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
 from vibewhl.instruments.protocol import (
     ChannelMidiCache,
@@ -37,13 +48,7 @@ from vibewhl.instruments.sampler import (
     _adsr_envelope,
     _resolve_audio_source,
 )
-from vibewhl.instruments.sfz import (
-    _SINC_HALF_WIDTH,
-    _SINC_LUT_MAX,
-    _SINC_OVERSAMPLE,
-    _apply_sfz_filter,
-    _get_kaiser_sinc_lut,
-)
+from vibewhl.instruments.sfz import _apply_sfz_filter
 
 if TYPE_CHECKING:
     from vibewhl.core.presets import Preset
@@ -1457,3 +1462,20 @@ class GranularSynth(ExpressiveInstrumentMixin):
                 out *= np.float32(1.0 / post_peak)
 
         return AudioBuffer(out.astype(np.float32))
+
+    def iter_assets(self) -> Iterator[AssetReference]:
+        """Yield external filesystem audio source when this synth is file-backed."""
+        src = getattr(self, "source", None)
+        if isinstance(src, (str, Path)) and looks_like_filesystem_path(src):
+            resolved = resolve_asset_path(
+                src,
+                asset_type="audio",
+                source_surface="GranularSynth",
+                must_exist=False,
+            )
+            yield AssetReference(
+                original_path=str(src),
+                asset_type="audio",
+                source_surface="GranularSynth",
+                resolved_path=resolved,
+            )

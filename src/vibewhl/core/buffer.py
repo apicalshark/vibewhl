@@ -29,6 +29,7 @@ from vibewhl.core.dither import (
     normalize_dither_mode,
     subtype_bit_depth,
 )
+from vibewhl.core.errors import ParameterValidationError, TypeValidationError
 
 if TYPE_CHECKING:
     from vibewhl.core.export import (
@@ -61,7 +62,9 @@ def validate_pan_mode(mode: str) -> PanMode:
     norm = str(mode).strip().lower()
     if norm not in VALID_PAN_MODES:
         valid = ", ".join(VALID_PAN_MODES)
-        raise ValueError(f"Unknown pan_mode {mode!r}. Valid modes: {valid}")
+        raise ParameterValidationError(
+            f"Unknown pan_mode {mode!r}. Valid modes: {valid}"
+        )
     return norm  # type: ignore[return-value]
 
 
@@ -70,7 +73,9 @@ def validate_pan_law(pan_law: str) -> PanLaw:
     norm = str(pan_law).strip().lower()
     if norm not in VALID_PAN_LAWS:
         valid = ", ".join(VALID_PAN_LAWS)
-        raise ValueError(f"Unknown pan_law {pan_law!r}. Valid pan laws: {valid}")
+        raise ParameterValidationError(
+            f"Unknown pan_law {pan_law!r}. Valid pan laws: {valid}"
+        )
     return norm  # type: ignore[return-value]
 
 
@@ -119,14 +124,14 @@ def apply_stereo_pan_array(
     if np.ndim(pan) == 0:
         p_scalar = float(pan)
         if not math.isfinite(p_scalar):
-            raise ValueError(f"pan must be finite, got {pan!r}")
+            raise ParameterValidationError(f"pan must be finite, got {pan!r}")
         p_arr = np.full(n, float(np.clip(p_scalar, -1.0, 1.0)), dtype=np.float64)
     else:
         p_raw = np.asarray(pan, dtype=np.float64).reshape(-1)
         if p_raw.size == 0:
             return np.ascontiguousarray(data.copy(), dtype=np.float32)
         if not np.all(np.isfinite(p_raw)):
-            raise ValueError("pan curve contains non-finite values")
+            raise ParameterValidationError("pan curve contains non-finite values")
         if p_raw.size < n:
             p_raw = np.pad(p_raw, (0, n - p_raw.size), mode="edge")
         p_arr = np.clip(p_raw[:n], -1.0, 1.0)
@@ -157,11 +162,15 @@ def apply_stereo_pan_array(
         if np.ndim(val) == 0:
             fv = float(val)
             if not math.isfinite(fv):
-                raise ValueError(f"pan_l/pan_r must be finite, got {val!r}")
+                raise ParameterValidationError(
+                    f"pan_l/pan_r must be finite, got {val!r}"
+                )
             return np.full(n, float(np.clip(fv, -1.0, 1.0)), dtype=np.float64)
         arr_v = np.asarray(val, dtype=np.float64).reshape(-1)
         if not np.all(np.isfinite(arr_v)):
-            raise ValueError("pan_l/pan_r curve contains non-finite values")
+            raise ParameterValidationError(
+                "pan_l/pan_r curve contains non-finite values"
+            )
         if arr_v.size < n:
             arr_v = np.pad(arr_v, (0, n - arr_v.size), mode="edge")
         return np.clip(arr_v[:n], -1.0, 1.0)
@@ -189,21 +198,13 @@ _EXP_FADE_K: float = 4.0
 def _validate_fade_curve(curve: str) -> FadeCurve:
     if curve not in _VALID_FADE_CURVES:
         valid = ", ".join(sorted(_VALID_FADE_CURVES))
-        raise ValueError(f"Invalid fade curve {curve!r}; expected one of: {valid}")
+        raise ParameterValidationError(
+            f"Invalid fade curve {curve!r}; expected one of: {valid}"
+        )
     return curve  # type: ignore[return-value]
 
 
-def _validate_finite_float(
-    name: str, value: float, *, min_value: float | None = None
-) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float, np.floating)):
-        raise TypeError(f"{name} must be a finite number, got {value!r}")
-    v = float(value)
-    if not np.isfinite(v):
-        raise ValueError(f"{name} must be finite, got {value!r}")
-    if min_value is not None and v < min_value:
-        raise ValueError(f"{name} must be >= {min_value}, got {v}")
-    return v
+from vibewhl.core.errors import validate_finite_float as _validate_finite_float
 
 
 def _fade_ramp(num_samples: int, curve: FadeCurve = "cosine") -> np.ndarray:
@@ -253,7 +254,9 @@ def _validate_wav_export_options(
 ) -> None:
     if not isinstance(clip_guard, str) or clip_guard not in _VALID_CLIP_GUARDS:
         valid = ", ".join(sorted(_VALID_CLIP_GUARDS))
-        raise ValueError(f"Invalid clip_guard {clip_guard!r}; expected one of: {valid}")
+        raise ParameterValidationError(
+            f"Invalid clip_guard {clip_guard!r}; expected one of: {valid}"
+        )
     normalize_dither_mode(dither)
 
 
@@ -346,7 +349,7 @@ def prepare_export_frames(
             if clip_guard == "warn":
                 warnings.warn(msg, UserWarning, stacklevel=warn_stacklevel)
             elif clip_guard == "raise":
-                raise ValueError(msg)
+                raise ParameterValidationError(msg)
             elif clip_guard == "limit":
                 if lsb > 0.0:
                     margin_lsb = 5.0 if norm_dither == "noise_shaped" else 2.0
@@ -376,18 +379,18 @@ class AudioBuffer:
 
     def __init__(self, data: np.ndarray, sample_rate: int = SAMPLE_RATE) -> None:
         if sample_rate != SAMPLE_RATE:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"AudioBuffer requires sample_rate={SAMPLE_RATE}, got {sample_rate}. "
                 "Use AudioBuffer.from_array() to resample."
             )
         arr = np.asarray(data, dtype=np.float32)
         if arr.ndim != 2 or arr.shape[0] != CHANNELS:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"AudioBuffer requires shape (2, N), got {arr.shape}. "
                 "Use AudioBuffer.from_array() or from_frames_channels()."
             )
         if not np.all(np.isfinite(arr)):
-            raise ValueError("AudioBuffer contains NaN or Inf samples.")
+            raise ParameterValidationError("AudioBuffer contains NaN or Inf samples.")
         buf = np.array(arr, dtype=np.float32, copy=True, order="C")
         buf.setflags(write=False)
         self._data: np.ndarray = buf
@@ -399,12 +402,12 @@ class AudioBuffer:
         """Internal fast-path constructor for validated finite float32 (2, N) arrays."""
         arr = np.asarray(data, dtype=np.float32)
         if arr.ndim != 2 or arr.shape[0] != CHANNELS:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"AudioBuffer requires shape (2, N), got {arr.shape}. "
                 "Use AudioBuffer.from_array() or from_frames_channels()."
             )
         if not np.all(np.isfinite(arr)):
-            raise ValueError("AudioBuffer contains NaN or Inf samples.")
+            raise ParameterValidationError("AudioBuffer contains NaN or Inf samples.")
         buf = np.ascontiguousarray(arr, dtype=np.float32)
         if not buf.flags.owndata:
             buf = buf.copy()
@@ -474,7 +477,9 @@ class AudioBuffer:
     def silence(cls, num_samples: int) -> AudioBuffer:
         """Create a silent stereo buffer of length `num_samples`."""
         if num_samples < 0:
-            raise ValueError(f"num_samples must be >= 0, got {num_samples}")
+            raise ParameterValidationError(
+                f"num_samples must be >= 0, got {num_samples}"
+            )
         return cls._from_trusted(np.zeros((CHANNELS, num_samples), dtype=np.float32))
 
     @classmethod
@@ -497,14 +502,20 @@ class AudioBuffer:
             elif arr.shape[1] in (1, 2):
                 frames_ch = arr
             else:
-                raise ValueError(f"Cannot infer channel axis for shape {arr.shape}")
+                raise ParameterValidationError(
+                    f"Cannot infer channel axis for shape {arr.shape}"
+                )
 
             if frames_ch.shape[1] == 1:
                 frames_ch = np.repeat(frames_ch, 2, axis=1)
             elif frames_ch.shape[1] != 2:
-                raise ValueError(f"Expected 1 or 2 channels, got {frames_ch.shape[1]}")
+                raise ParameterValidationError(
+                    f"Expected 1 or 2 channels, got {frames_ch.shape[1]}"
+                )
         else:
-            raise ValueError(f"Expected 1D or 2D audio array, got {arr.ndim}D")
+            raise ParameterValidationError(
+                f"Expected 1D or 2D audio array, got {arr.ndim}D"
+            )
 
         if sample_rate != SAMPLE_RATE and frames_ch.shape[0] > 0:
             frames_ch = soxr.resample(
@@ -575,23 +586,25 @@ class AudioBuffer:
                     raise
 
         if max_samples < 0:
-            raise ValueError(f"max_samples must be >= 0, got {max_samples}")
+            raise ParameterValidationError(
+                f"max_samples must be >= 0, got {max_samples}"
+            )
 
         info = sf.info(path_str)
         sr = int(info.samplerate)
         if sr <= 0 or sr > _MAX_AUDIO_SAMPLE_RATE:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Audio file '{Path(path).name}' has unsupported sample rate: {sr} Hz"
             )
         if info.channels not in (1, 2):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Audio file '{Path(path).name}' has unsupported channel count: "
                 f"{info.channels} (expected 1 or 2)"
             )
         if info.frames > 0:
             projected_frames = (info.frames * SAMPLE_RATE + sr - 1) // sr
             if projected_frames > max_samples:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Audio file '{Path(path).name}' decoded sample count exceeds "
                     f"maximum allowed limit ({projected_frames} > {max_samples} "
                     f"samples at {SAMPLE_RATE} Hz)."
@@ -610,7 +623,7 @@ class AudioBuffer:
                 total_raw += block.shape[0]
                 projected = (total_raw * SAMPLE_RATE + sr - 1) // sr
                 if total_raw > max_raw_frames or projected > max_samples:
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Audio file '{Path(path).name}' decoded sample count exceeds "
                         f"maximum allowed limit ({projected} > {max_samples} "
                         f"samples at {SAMPLE_RATE} Hz)."
@@ -758,13 +771,15 @@ class AudioBuffer:
     def apply_gain_db(self, gain_db: float) -> AudioBuffer:
         """Return a new AudioBuffer scaled by `gain_db`."""
         if not np.isfinite(gain_db):
-            raise ValueError("AudioBuffer contains NaN or Inf samples.")
+            raise ParameterValidationError("AudioBuffer contains NaN or Inf samples.")
         try:
             linear = float(10.0 ** (gain_db / 20.0))
         except OverflowError as exc:
             if self.num_samples == 0 or not np.any(self._data):
                 return AudioBuffer._from_trusted(self._data.copy())
-            raise ValueError("AudioBuffer contains NaN or Inf samples.") from exc
+            raise ParameterValidationError(
+                "AudioBuffer contains NaN or Inf samples."
+            ) from exc
         if linear <= 1.0:
             scaled = self._data * np.float32(linear)
             return AudioBuffer._from_trusted(scaled)
@@ -806,7 +821,7 @@ class AudioBuffer:
         v_law = validate_pan_law(pan_law)
         p_raw = float(pan)
         if not math.isfinite(p_raw):
-            raise ValueError(f"pan must be finite, got {pan!r}")
+            raise ParameterValidationError(f"pan must be finite, got {pan!r}")
         p = float(np.clip(p_raw, -1.0, 1.0))
         if (
             v_mode == "balance"
@@ -882,7 +897,9 @@ class AudioBuffer:
     def pad_or_trim(self, num_samples: int) -> AudioBuffer:
         """Return a buffer of exact length `num_samples` (zero-padded or trimmed)."""
         if num_samples < 0:
-            raise ValueError(f"num_samples must be >= 0, got {num_samples}")
+            raise ParameterValidationError(
+                f"num_samples must be >= 0, got {num_samples}"
+            )
         if self.num_samples == num_samples:
             if not self._data.flags.writeable:
                 return self
@@ -916,42 +933,48 @@ class AudioBuffer:
         if isinstance(self, (list, tuple)):
             for buf in self:
                 if not isinstance(buf, AudioBuffer):
-                    raise TypeError(
+                    raise TypeValidationError(
                         f"layer() expected AudioBuffer, got {type(buf).__name__}"
                     )
                 buffers.append(buf)
         elif isinstance(self, AudioBuffer):
             buffers.append(self)
         else:
-            raise TypeError(
+            raise TypeValidationError(
                 f"layer() expected AudioBuffer(s), got {type(self).__name__}"
             )
         for extra_buf in (other, *others):
             if extra_buf is None:
                 continue
             if not isinstance(extra_buf, AudioBuffer):
-                raise TypeError(
+                raise TypeValidationError(
                     f"layer() expected AudioBuffer, got {type(extra_buf).__name__}"
                 )
             buffers.append(extra_buf)
         if not buffers:
-            raise ValueError("layer() requires at least one AudioBuffer")
+            raise ParameterValidationError("layer() requires at least one AudioBuffer")
         if weights is not None and gains_db is not None:
-            raise ValueError("layer(): pass either weights or gains_db, not both")
+            raise ParameterValidationError(
+                "layer(): pass either weights or gains_db, not both"
+            )
         if (weights is not None or gains_db is not None) and (
             abs(weight - 1.0) > 1e-12 or gain is not None or abs(gain_db) > 1e-12
         ):
-            raise ValueError(
+            raise ParameterValidationError(
                 "layer(): weight/gain/gain_db cannot be combined with weights or gains_db"
             )
         n = len(buffers)
         if weights is not None:
             if len(weights) != n:
-                raise ValueError(f"layer(): {len(weights)} weights for {n} buffers")
+                raise ParameterValidationError(
+                    f"layer(): {len(weights)} weights for {n} buffers"
+                )
             scales = [float(w) for w in weights]
         elif gains_db is not None:
             if len(gains_db) != n:
-                raise ValueError(f"layer(): {len(gains_db)} gains_db for {n} buffers")
+                raise ParameterValidationError(
+                    f"layer(): {len(gains_db)} gains_db for {n} buffers"
+                )
             scales = [float(10.0 ** (float(g) / 20.0)) for g in gains_db]
         else:
             other_scale = (
@@ -972,7 +995,9 @@ class AudioBuffer:
     ) -> AudioBuffer:
         """Sum `other` into a copy of this buffer starting at `offset_samples`."""
         if offset_samples < 0:
-            raise ValueError(f"offset_samples must be >= 0, got {offset_samples}")
+            raise ParameterValidationError(
+                f"offset_samples must be >= 0, got {offset_samples}"
+            )
         total = max(self.num_samples, offset_samples + other.num_samples)
         out = np.zeros((CHANNELS, total), dtype=np.float32)
         out[:, : self.num_samples] = self._data
@@ -989,7 +1014,9 @@ class AudioBuffer:
         if end_sec is not None:
             end = _validate_finite_float("end_sec", end_sec, min_value=0.0)
             if end < start:
-                raise ValueError(f"end_sec ({end}) must be >= start_sec ({start})")
+                raise ParameterValidationError(
+                    f"end_sec ({end}) must be >= start_sec ({start})"
+                )
             s1 = min(self.num_samples, round(end * self.sample_rate))
         else:
             s1 = self.num_samples
@@ -1023,7 +1050,7 @@ class AudioBuffer:
         """Return a new AudioBuffer concatenating ``self`` followed by ``others``."""
         for buf in others:
             if not isinstance(buf, AudioBuffer):
-                raise TypeError(
+                raise TypeValidationError(
                     f"concat() expected AudioBuffer, got {type(buf).__name__}"
                 )
         if not others:
@@ -1039,7 +1066,7 @@ class AudioBuffer:
     ) -> AudioBuffer:
         """Return a new AudioBuffer joining ``self`` into ``other`` with a crossfade."""
         if not isinstance(other, AudioBuffer):
-            raise TypeError(
+            raise TypeValidationError(
                 f"crossfade() expected AudioBuffer, got {type(other).__name__}"
             )
         dur = _validate_finite_float("duration_ms", duration_ms, min_value=0.0)
@@ -1104,7 +1131,7 @@ class AudioBuffer:
         )
         valid_modes = ("peak", "lufs", "rms", "true_peak")
         if mode not in valid_modes:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Invalid normalize mode {mode!r}; expected one of: {', '.join(valid_modes)}"
             )
         tp_cap = (

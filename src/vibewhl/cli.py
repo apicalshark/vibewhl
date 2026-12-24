@@ -166,6 +166,7 @@ _CAUGHT_CLI_EXCEPTIONS: tuple[type[BaseException], ...] = (
     FileNotFoundError,
     zipfile.BadZipFile,
     ValueError,
+    TypeError,
     KeyError,
     OSError,
     RuntimeError,
@@ -406,6 +407,7 @@ def _map_exception_to_cli_error(exc: Exception) -> tuple[CLIError, CLIExitCode]:
 
     from vibewhl.core.errors import (
         AssetNotFoundError,
+        DSPExecutionError,
         MissingDependencyError,
         SessionValidationError,
     )
@@ -417,6 +419,7 @@ def _map_exception_to_cli_error(exc: Exception) -> tuple[CLIError, CLIExitCode]:
         if isinstance(exc, SessionValidationError):
             issues_payload = exc.to_dict().get("issues") or None
         if isinstance(exc, AssetNotFoundError):
+            err_code = "FILE_NOT_FOUND"
             category: Literal[
                 "invalid_argument",
                 "file_not_found",
@@ -426,6 +429,10 @@ def _map_exception_to_cli_error(exc: Exception) -> tuple[CLIError, CLIExitCode]:
                 "runtime_error",
             ] = "file_not_found"
             exit_code = CLIExitCode.FILE_NOT_FOUND
+        elif isinstance(exc, DSPExecutionError):
+            err_code = (exc.code or "DSP_EXECUTION_ERROR").upper()
+            category = "runtime_error"
+            exit_code = CLIExitCode.RUNTIME_ERROR
         elif isinstance(exc, MissingDependencyError) or (
             isinstance(exc, RuntimeError) and not isinstance(exc, ValueError)
         ):
@@ -506,6 +513,18 @@ def _map_exception_to_cli_error(exc: Exception) -> tuple[CLIError, CLIExitCode]:
                 message=msg,
                 hint=hint,
                 valid_values=valid_values,
+            ),
+            CLIExitCode.INVALID_ARGUMENT,
+        )
+
+    if isinstance(exc, TypeError):
+        msg = _single_line(str(exc)) or "Invalid argument type."
+        return (
+            CLIError(
+                error_code="INVALID_ARGUMENT",
+                category="invalid_argument",
+                message=msg,
+                hint="Check command argument types and retry.",
             ),
             CLIExitCode.INVALID_ARGUMENT,
         )
@@ -3911,7 +3930,7 @@ def relink_cmd(
     target: Annotated[
         Path,
         typer.Argument(
-            help="Path to vibewhl.assets.json or a project directory containing it."
+            help="Path to vibewhl.assets.json or a session directory containing it."
         ),
     ],
     search_dir: Annotated[
@@ -3929,6 +3948,16 @@ def relink_cmd(
             help="Preview relinked paths without modifying vibewhl.assets.json.",
         ),
     ] = False,
+    allow_external_paths: Annotated[
+        bool,
+        typer.Option(
+            "--allow-external-paths",
+            help=(
+                "Write external absolute paths into vibewhl.assets.json instead of "
+                "copying relinked assets into the bundle directory."
+            ),
+        ),
+    ] = False,
     json_out: Annotated[
         bool,
         typer.Option("--json", help="Print structured JSON output."),
@@ -3938,7 +3967,12 @@ def relink_cmd(
     from vibewhl.assembly.asset_bundle import relink_session_assets
 
     use_json = _enable_json_if_requested(ctx, json_out)
-    result = relink_session_assets(target, search_dir, dry_run=dry_run)
+    result = relink_session_assets(
+        target,
+        search_dir,
+        dry_run=dry_run,
+        allow_external_paths=allow_external_paths,
+    )
     if use_json:
         _emit_json(result)
         return

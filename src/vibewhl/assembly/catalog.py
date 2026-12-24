@@ -11,6 +11,7 @@ from __future__ import annotations
 import inspect
 import re
 from collections.abc import Collection
+from dataclasses import dataclass
 from typing import Any, ClassVar, get_args
 
 from vibewhl.core.catalog import (
@@ -810,210 +811,277 @@ def export_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     return entries
 
 
+@dataclass(frozen=True)
+class SubsystemSpec:
+    """Typed specification for a high-level DAW subsystem with verified symbol refs."""
+
+    name: str
+    category: str
+    tags: tuple[str, ...]
+    symbol_refs: tuple[tuple[str, str], ...]
+    description: str
+    presets: tuple[str, ...] = ()
+
+    def to_entry(self) -> dict[str, Any]:
+        symbols = [
+            f"{mod_path}.{attr_path}" for mod_path, attr_path in self.symbol_refs
+        ]
+        return {
+            "name": self.name,
+            "kind": "subsystem",
+            "category": self.category,
+            "tags": list(self.tags),
+            "presets": list(self.presets),
+            "symbols": symbols,
+            "parameters": [],
+            "description": self.description,
+        }
+
+
 def subsystem_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     """Return structured metadata for high-level DAW subsystems and workflows."""
     from vibewhl.fx.master import DELIVERY_PRESETS
 
-    entries: dict[str, dict[str, Any]] = {
-        "streaming_io": {
-            "name": "streaming_io",
-            "kind": "subsystem",
-            "category": "io",
-            "tags": ["streaming", "chunked", "io", "memory", "soundfile"],
-            "presets": [],
-            "symbols": [
-                "vibewhl.core.streaming.AudioFileReader",
-                "vibewhl.core.streaming.AudioFileWriter",
-                "vibewhl.core.streaming.stream_read_all",
-                "vibewhl.core.streaming.stream_process_file",
-            ],
-            "parameters": [],
-            "description": "Chunked streaming audio file reader, writer, and out-of-core FX processor.",
-        },
-        "track_freeze": {
-            "name": "track_freeze",
-            "kind": "subsystem",
-            "category": "workflow",
-            "tags": ["freeze", "bounce", "cache", "in-place", "session"],
-            "presets": [],
-            "symbols": [
-                "vibewhl.assembly.Session.freeze_track",
-                "vibewhl.assembly.Session.freeze_tracks",
-                "vibewhl.assembly.Session.unfreeze_track",
-                "vibewhl.assembly.Session.bounce_track",
-                "vibewhl.assembly.Session.bounce_in_place",
-            ],
-            "parameters": [],
-            "description": "Content-addressed track freeze caching, topological trigger ordering, and bounce-in-place.",
-        },
-        "transcription": {
-            "name": "transcription",
-            "kind": "subsystem",
-            "category": "analysis",
-            "tags": ["transcription", "audio-to-midi", "pitch", "onset", "midi"],
-            "presets": [],
-            "symbols": [
-                "vibewhl.core.transcription.transcribe_audio",
-                "vibewhl.core.transcription.transcribe_melody",
-                "vibewhl.core.transcription.transcribe_drums",
-            ],
-            "parameters": [],
-            "description": "Audio-to-MIDI note, melody, and drum onset transcription.",
-        },
-        "score_and_dawproject": {
-            "name": "score_and_dawproject",
-            "kind": "subsystem",
-            "category": "interchange",
-            "tags": [
+    specs: tuple[SubsystemSpec, ...] = (
+        SubsystemSpec(
+            name="streaming_io",
+            category="io",
+            tags=("streaming", "chunked", "io", "memory", "soundfile"),
+            symbol_refs=(
+                ("vibewhl.core.stream", "AudioStreamReader"),
+                ("vibewhl.core.stream", "AudioStreamWriter"),
+                ("vibewhl.core.stream", "read_audio_file"),
+            ),
+            description="Chunked streaming audio file reader, writer, and out-of-core FX processor.",
+        ),
+        SubsystemSpec(
+            name="track_freeze",
+            category="workflow",
+            tags=("freeze", "bounce", "cache", "in-place", "session"),
+            symbol_refs=(
+                ("vibewhl.assembly", "Session.freeze_track"),
+                ("vibewhl.assembly", "Session.freeze_tracks"),
+                ("vibewhl.assembly", "Session.unfreeze_track"),
+                ("vibewhl.assembly", "Session.bounce_track"),
+                ("vibewhl.assembly", "Session.bounce_in_place"),
+            ),
+            description="Content-addressed track freeze caching, topological trigger ordering, and bounce-in-place.",
+        ),
+        SubsystemSpec(
+            name="transcription",
+            category="analysis",
+            tags=("transcription", "audio-to-midi", "pitch", "onset", "midi"),
+            symbol_refs=(
+                ("vibewhl.core.transcription", "audio_to_midi"),
+                ("vibewhl.core.transcription", "extract_groove"),
+                ("vibewhl.core.transcription", "extract_groove_from_audio"),
+                ("vibewhl.core.musical_analysis", "transcribe_melody"),
+                ("vibewhl.core.musical_analysis", "transcribe_drums"),
+            ),
+            description="Audio-to-MIDI note, melody, groove, and drum onset transcription.",
+        ),
+        SubsystemSpec(
+            name="score_and_dawproject",
+            category="interchange",
+            tags=(
                 "dawproject",
                 "musicxml",
                 "score",
                 "interchange",
                 "export",
                 "import",
-            ],
-            "presets": ["dawproject", "musicxml", "midi"],
-            "symbols": [
-                "vibewhl.assembly.export_dawproject",
-                "vibewhl.assembly.import_dawproject",
-                "vibewhl.core.score.export_musicxml",
-                "vibewhl.core.score.import_musicxml",
-            ],
-            "parameters": [],
-            "description": "DAWproject (.dawproject) and MusicXML/MIDI score import/export interchange.",
-        },
-        "elastic_warp": {
-            "name": "elastic_warp",
-            "kind": "subsystem",
-            "category": "audio",
-            "tags": [
+            ),
+            presets=("dawproject", "musicxml", "abc", "midi"),
+            symbol_refs=(
+                ("vibewhl.assembly", "export_dawproject"),
+                ("vibewhl.assembly", "import_dawproject"),
+                ("vibewhl.core.score_io", "export_musicxml"),
+                ("vibewhl.core.score_io", "import_musicxml"),
+                ("vibewhl.core.score_io", "export_score"),
+                ("vibewhl.core.score_io", "import_score"),
+            ),
+            description="DAWproject (.dawproject) and MusicXML/ABC/MIDI score import/export interchange.",
+        ),
+        SubsystemSpec(
+            name="elastic_warp",
+            category="audio",
+            tags=(
                 "warp",
                 "elastic",
                 "time-stretch",
                 "pitch-shift",
                 "formant",
                 "tempo-sync",
-            ],
-            "presets": ["beats", "seconds"],
-            "symbols": [
-                "vibewhl.core.playlist.AudioClip",
-                "vibewhl.core.playlist.WarpMarker",
-                "vibewhl.core.dsp.time_stretch",
-                "vibewhl.core.dsp.pitch_shift_audio",
-            ],
-            "parameters": [],
-            "description": "Elastic audio time-stretching, beat warp markers, tempo sync, and formant-preserving pitch shifting.",
-        },
-        "hook_registries": {
-            "name": "hook_registries",
-            "kind": "subsystem",
-            "category": "architecture",
-            "tags": ["hooks", "registry", "lazy", "plugins", "architecture"],
-            "presets": ["fx", "instruments", "assets"],
-            "symbols": [
-                "vibewhl.core._hooks.register_hook_bootstrapper",
-                "vibewhl.core._hooks.register_fx_hooks",
-                "vibewhl.core._hooks.register_instrument_hooks",
-                "vibewhl.core._hooks.register_asset_hooks",
-            ],
-            "parameters": [],
-            "description": "Lazy on-demand cross-layer hook registries decoupling Layer 1 core from Layer 2/3 implementations.",
-        },
-        "delivery_presets": {
-            "name": "delivery_presets",
-            "kind": "subsystem",
-            "category": "mastering",
-            "tags": [
+            ),
+            presets=("beats", "seconds"),
+            symbol_refs=(
+                ("vibewhl.core.playlist", "AudioClip"),
+                ("vibewhl.core.warp", "WarpMarker"),
+                ("vibewhl.core.warp", "time_stretch_buffer"),
+                ("vibewhl.core.warp", "pitch_shift_buffer"),
+                ("vibewhl.core.warp", "apply_warp_markers"),
+            ),
+            description="Elastic audio time-stretching, beat warp markers, tempo sync, and formant-preserving pitch shifting.",
+        ),
+        SubsystemSpec(
+            name="hook_registries",
+            category="architecture",
+            tags=("hooks", "registry", "lazy", "plugins", "architecture"),
+            presets=("fx", "instruments", "assets"),
+            symbol_refs=(
+                ("vibewhl.core._hooks", "register_hook_bootstrapper"),
+                ("vibewhl.core._hooks", "register_stream_reader_handlers"),
+                ("vibewhl.core._hooks", "register_export_handler"),
+                ("vibewhl.core._hooks", "register_audio_to_midi_handler"),
+                ("vibewhl.core._hooks", "register_asset_resolver_handlers"),
+            ),
+            description="Lazy on-demand cross-layer hook registries decoupling Layer 1 core from Layer 2/3 implementations.",
+        ),
+        SubsystemSpec(
+            name="delivery_presets",
+            category="mastering",
+            tags=(
                 "delivery",
                 "loudness",
                 "lufs",
                 "true-peak",
                 "mastering",
                 "variants",
-            ],
-            "presets": sorted(DELIVERY_PRESETS),
-            "symbols": [
-                "vibewhl.fx.master.DeliveryPreset",
-                "vibewhl.fx.master.DELIVERY_PRESETS",
-                "vibewhl.fx.master.resolve_delivery_preset",
-                "vibewhl.assembly.MixVariant",
-            ],
-            "parameters": [],
-            "description": "Platform delivery loudness presets (Spotify, Apple Music, YouTube, Club, EBU R128, ATSC A/85, Podcast, CD) and atomic MixVariant renders.",
-        },
-        "comping": {
-            "name": "comping",
-            "kind": "subsystem",
-            "category": "workflow",
-            "tags": ["comping", "takes", "take-lane", "crossfade", "playlist"],
-            "presets": [],
-            "symbols": [
-                "vibewhl.core.comping.TakeLane",
-                "vibewhl.core.comping.CompRegion",
-            ],
-            "parameters": [],
-            "description": "Non-destructive multi-take comping lanes with equal-power boundary crossfades.",
-        },
-        "multiout_routing": {
-            "name": "multiout_routing",
-            "kind": "subsystem",
-            "category": "routing",
-            "tags": ["multiout", "routing", "buses", "drums", "instrument-rack"],
-            "presets": [],
-            "symbols": [
-                "vibewhl.instruments.DrumKit.set_pad",
-                "vibewhl.instruments.InstrumentRack",
-                "vibewhl.instruments.RackLayer",
-            ],
-            "parameters": [],
-            "description": "Per-pad and per-layer multi-out bus routing with track channel-strip and send parity.",
-        },
-        "musical_analysis": {
-            "name": "musical_analysis",
-            "kind": "subsystem",
-            "category": "analysis",
-            "tags": ["musical", "bpm", "key", "chords", "beats", "onsets", "analysis"],
-            "presets": ["full", "summary", "none"],
-            "symbols": [
-                "vibewhl.core.musical_analysis.analyze_musical",
-                "vibewhl.core.musical_analysis.MusicalAnalysisReport",
-                "vibewhl.core.musical_analysis.detect_tempo",
-                "vibewhl.core.musical_analysis.detect_key",
-                "vibewhl.core.musical_analysis.detect_onsets",
-            ],
-            "parameters": [],
-            "description": "Offline BPM, key, beat, onset, and chord progression analysis with compact JSON serialization.",
-        },
-        "stereo_pan_modes": {
-            "name": "stereo_pan_modes",
-            "kind": "subsystem",
-            "category": "mixing",
-            "tags": ["pan", "stereo", "dual-pan", "pan-law", "balance", "mixing"],
-            "presets": ["balance", "stereo", "dual"],
-            "symbols": [
-                "vibewhl.core.buffer.PanMode",
-                "vibewhl.core.buffer.PanLaw",
-                "vibewhl.core.buffer.apply_stereo_pan",
-                "vibewhl.core.buffer.apply_stereo_pan_array",
-            ],
-            "parameters": [],
-            "description": "Balance, stereo combined, and independent dual L/R pan modes with selectable pan laws and pan_l/pan_r automation.",
-        },
-        "per_note_expression": {
-            "name": "per_note_expression",
-            "kind": "subsystem",
-            "category": "midi",
-            "tags": ["mpe", "expression", "per-note", "pitch", "timbre", "pressure"],
-            "presets": [],
-            "symbols": [
-                "vibewhl.theory.NoteEvent",
-                "vibewhl.theory.NoteExpression",
-                "vibewhl.core.modulation.ExpressionModulator",
-            ],
-            "parameters": [],
-            "description": "Per-note expression envelopes (pitch, timbre, pressure, gain, pan) and ExpressionModulator routing.",
-        },
-    }
+            ),
+            presets=tuple(sorted(DELIVERY_PRESETS)),
+            symbol_refs=(
+                ("vibewhl.fx.master", "DeliveryPreset"),
+                ("vibewhl.fx.master", "DELIVERY_PRESETS"),
+                ("vibewhl.fx.master", "resolve_delivery_preset"),
+                ("vibewhl.assembly", "MixVariant"),
+            ),
+            description="Platform delivery loudness presets (Spotify, Apple Music, YouTube, Club, EBU R128, ATSC A/85, Podcast, CD) and atomic MixVariant renders.",
+        ),
+        SubsystemSpec(
+            name="comping",
+            category="workflow",
+            tags=("comping", "takes", "take-lane", "crossfade", "playlist"),
+            symbol_refs=(
+                ("vibewhl.core.comping", "TakeLane"),
+                ("vibewhl.core.comping", "CompRegion"),
+            ),
+            description="Non-destructive multi-take comping lanes with equal-power boundary crossfades.",
+        ),
+        SubsystemSpec(
+            name="multiout_routing",
+            category="routing",
+            tags=("multiout", "routing", "buses", "drums", "instrument-rack"),
+            symbol_refs=(
+                ("vibewhl.instruments", "DrumKit.set_pad"),
+                ("vibewhl.instruments", "InstrumentRack"),
+                ("vibewhl.instruments", "RackLayer"),
+            ),
+            description="Per-pad and per-layer multi-out bus routing with track channel-strip and send parity.",
+        ),
+        SubsystemSpec(
+            name="musical_analysis",
+            category="analysis",
+            tags=("musical", "bpm", "key", "chords", "beats", "onsets", "analysis"),
+            presets=("full", "summary", "none"),
+            symbol_refs=(
+                ("vibewhl.core.musical_analysis", "analyze_musical"),
+                ("vibewhl.core.musical_analysis", "MusicalAnalysisReport"),
+                ("vibewhl.core.musical_analysis", "detect_tempo"),
+                ("vibewhl.core.musical_analysis", "detect_key"),
+                ("vibewhl.core.musical_analysis", "detect_onsets"),
+            ),
+            description="Offline BPM, key, beat, onset, and chord progression analysis with compact JSON serialization.",
+        ),
+        SubsystemSpec(
+            name="stereo_pan_modes",
+            category="mixing",
+            tags=("pan", "stereo", "dual-pan", "pan-law", "balance", "mixing"),
+            presets=("balance", "stereo", "dual"),
+            symbol_refs=(
+                ("vibewhl.core.buffer", "PanMode"),
+                ("vibewhl.core.buffer", "PanLaw"),
+                ("vibewhl.core.buffer", "apply_stereo_pan_array"),
+                ("vibewhl.core.buffer", "validate_pan_mode"),
+                ("vibewhl.core.buffer", "validate_pan_law"),
+            ),
+            description="Balance, stereo combined, and independent dual L/R pan modes with selectable pan laws and pan_l/pan_r automation.",
+        ),
+        SubsystemSpec(
+            name="per_note_expression",
+            category="midi",
+            tags=("mpe", "expression", "per-note", "pitch", "timbre", "pressure"),
+            symbol_refs=(
+                ("vibewhl.theory", "NoteEvent"),
+                ("vibewhl.theory", "NoteExpression"),
+                ("vibewhl.core.modulation", "ExpressionModulator"),
+            ),
+            description="Per-note expression envelopes (pitch, timbre, pressure, gain, pan) and ExpressionModulator routing.",
+        ),
+        SubsystemSpec(
+            name="stem_separation",
+            category="analysis",
+            tags=("stems", "separation", "drums", "bass", "vocals", "hpss"),
+            presets=("2stem", "4stem"),
+            symbol_refs=(
+                ("vibewhl.core.stems", "separate_stems"),
+                ("vibewhl.core.stems", "StemSeparationResult"),
+                ("vibewhl.core.stems", "StemSeparationBackend"),
+                ("vibewhl.core.stems", "register_stem_backend"),
+                ("vibewhl.core.stems", "analyze_drum_transients"),
+            ),
+            description="Deterministic offline stem separation (2-stem and 4-stem) and drum transient classification.",
+        ),
+        SubsystemSpec(
+            name="drum_replacement",
+            category="workflow",
+            tags=("drums", "replacement", "trigger", "transients", "session"),
+            symbol_refs=(
+                ("vibewhl.assembly.drum_replace", "replace_drums"),
+                ("vibewhl.assembly.drum_replace", "replace_session_drums"),
+                ("vibewhl.assembly.drum_replace", "separate_session_stems"),
+                ("vibewhl.assembly.drum_replace", "DrumReplaceResult"),
+            ),
+            description="Transient-driven drum replacement, augmenting, and session stem separation workflows.",
+        ),
+        SubsystemSpec(
+            name="asset_bundle",
+            category="workflow",
+            tags=("assets", "bundle", "collect", "relink", "portable", "manifest"),
+            symbol_refs=(
+                ("vibewhl.assembly.asset_bundle", "collect_session_assets"),
+                ("vibewhl.assembly.asset_bundle", "discover_session_assets"),
+                ("vibewhl.assembly.asset_bundle", "relink_session_assets"),
+            ),
+            description="Portable session asset bundling, SHA-256 manifest generation, and deterministic asset relinking.",
+        ),
+        SubsystemSpec(
+            name="render_queue",
+            category="workflow",
+            tags=("render", "queue", "batch", "parallel", "jobs"),
+            symbol_refs=(
+                ("vibewhl.assembly.render_queue", "RenderQueue"),
+                ("vibewhl.assembly.render_queue", "RenderJob"),
+                ("vibewhl.assembly.render_queue", "RenderJobResult"),
+                ("vibewhl.assembly.render_queue", "RenderQueueSummary"),
+            ),
+            description="Batch render queue orchestration with per-job progress, error isolation, and summary reporting.",
+        ),
+        SubsystemSpec(
+            name="session_monitor",
+            category="mixing",
+            tags=("monitor", "control-room", "reference", "ab", "dim", "mono"),
+            symbol_refs=(
+                ("vibewhl.assembly._session_monitor", "ControlRoomConfig"),
+                ("vibewhl.assembly._session_monitor", "ReferenceABResult"),
+                ("vibewhl.assembly", "Session.set_control_room"),
+                ("vibewhl.assembly", "Session.set_reference"),
+                ("vibewhl.assembly", "Session.compare_ab"),
+            ),
+            description="Control Room monitoring (dim, mono, polarity, monitor FX) and loudness-matched A/B reference comparison.",
+        ),
+    )
+
+    entries: dict[str, dict[str, Any]] = {spec.name: spec.to_entry() for spec in specs}
 
     if query:
         entries = {k: v for k, v in entries.items() if _matches(v, query)}

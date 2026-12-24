@@ -9,6 +9,7 @@ pitch-preserving time-stretching without upward or private cross-layer imports.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from typing import Any, Literal
 
 import numpy as np
@@ -70,20 +71,31 @@ _RUBBERBAND_WARP_PRESETS: dict[str, dict[str, Any]] = {
 __all__ = [
     "ANTI_DENORMAL_OFFSET",
     "SILENCE_FLUSH_THRESHOLD",
+    "VALID_OVERSAMPLE_FACTORS",
     "VALID_WARP_MODES",
+    "_SINC_BETA",
+    "_SINC_HALF_WIDTH",
+    "_SINC_LUT_MAX",
+    "_SINC_OVERSAMPLE",
     "WarpMode",
     "_asymmetric_ar_envelope_blocks",
     "_decoupled_ar_envelope_blocks",
     "_get_jit_kernel",
+    "_get_kaiser_sinc_lut",
     "_measure_integrated_lufs",
+    "_rbj_lowpass_sos",
     "_rbj_section_coeffs",
+    "_rms_float64",
     "_timevarying_biquad_kernel",
     "_timevarying_biquad_run",
     "_varispeed_stretch",
+    "adsr_envelope",
     "asymmetric_smooth_axis1",
     "flush_subnormals",
     "measure_true_peak_dbtp",
     "normalize_stereo_array",
+    "oversample_pad_length",
+    "oversampled_process",
     "prepare_loudness_frames",
     "rbj_section_coeffs",
     "safe_lfilter",
@@ -91,6 +103,7 @@ __all__ = [
     "safe_sosfiltfilt",
     "time_stretch",
     "timevarying_biquad_run",
+    "validate_oversample",
 ]
 
 
@@ -466,3 +479,234 @@ def time_stretch(
     if not np.all(np.isfinite(out)):
         out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
     return AudioBuffer(np.ascontiguousarray(out, dtype=np.float32))
+
+
+VALID_OVERSAMPLE_FACTORS: tuple[int, ...] = (1, 2, 4, 8)
+_SILENCE_RMS_THRESHOLD: float = 1e-12
+_DEFAULT_MAX_PAD_SAMPLES: int = 1024
+
+
+def validate_oversample(oversample: int) -> int:
+    """Validate that `oversample` is one of the supported integer factors (1, 2, 4, 8)."""
+    if type(oversample) is bool or not np.issubdtype(type(oversample), np.integer):
+        raise ValueError(
+            f"oversample must be one of {VALID_OVERSAMPLE_FACTORS}, got {oversample!r}"
+        )
+    factor = int(oversample)
+    if factor not in VALID_OVERSAMPLE_FACTORS:
+        raise ValueError(
+            f"oversample must be one of {VALID_OVERSAMPLE_FACTORS}, got {oversample!r}"
+        )
+    return factor
+
+
+def oversample_pad_length(
+    num_samples: int,
+    oversample: int,
+    *,
+    max_pad: int = _DEFAULT_MAX_PAD_SAMPLES,
+) -> int:
+    """Return the symmetric reflection-padding length (at 1x rate) used before resampling."""
+    if oversample <= 1 or num_samples <= 1:
+        return 0
+    return int(min(max_pad, num_samples - 1))
+
+
+def _rms_float64(arr: np.ndarray) -> float:
+    """Compute RMS using float64 scalar accumulation without allocating temporaries."""
+    if arr.size == 0:
+        return 0.0
+    energy = float(np.einsum("ij,ij->", arr, arr, dtype=np.float64))
+    return float(np.sqrt(energy / float(arr.size)))
+
+
+def oversampled_process(
+    x: np.ndarray,
+    fn: Callable[[np.ndarray], np.ndarray],
+    *,
+    oversample: int = 4,
+    sample_rate: int = SAMPLE_RATE,
+    quality: str = "HQ",
+    frames_first: bool = False,
+) -> np.ndarray:
+    """Process a `(channels, frames)` buffer through a nonlinear callback with `soxr` oversampling.
+
+    - Operates in canonical `float32` buffers (matching ADR 0001) and supports any 2D
+      `(channels, frames)` layout, including batched multi-band `(num_bands * 2, N)` inputs.
+    - Supports `oversample` in `(1, 2, 4, 8)` (`1` runs `fn` directly at 1x sample rate).
+    - Short-circuits silent inputs (RMS <= 1e-12, accumulated in `float64`) to exact zeros
+      without resampling.
+    - When `frames_first=True`, invokes `fn` directly on the contiguous `(frames, channels)`
+      `float32` buffer produced by `soxr.resample`, avoiding full-rate transpose copies.
+    - Reflection-pads buffer edges before upsampling and trims after downsampling to
+      prevent `soxr` boundary click transients, returning the exact input length `N`.
+    """
+    factor = validate_oversample(oversample)
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2D (channels, frames) array, got shape {arr.shape}")
+    n = arr.shape[1]
+    if arr.size == 0:
+        return np.empty_like(arr, dtype=np.float32)
+
+    if _rms_float64(arr) <= _SILENCE_RMS_THRESHOLD:
+        return np.zeros_like(arr, dtype=np.float32)
+
+    if factor == 1:
+        if frames_first:
+            frames_in = np.ascontiguousarray(arr.T, dtype=np.float32)
+            out_frames = np.asarray(fn(frames_in), dtype=np.float32)
+            return np.ascontiguousarray(out_frames.T, dtype=np.float32)
+        out = np.asarray(fn(arr), dtype=np.float32)
+        return np.ascontiguousarray(out, dtype=np.float32)
+
+    pad = oversample_pad_length(n, factor)
+    if pad:
+        work_frames = np.ascontiguousarray(
+            np.pad(arr.T, ((pad, pad), (0, 0)), mode="reflect"),
+            dtype=np.float32,
+        )
+    else:
+        work_frames = np.ascontiguousarray(arr.T, dtype=np.float32)
+
+    up_frames = soxr.resample(
+        work_frames,
+        sample_rate,
+        sample_rate * factor,
+        quality=quality,
+    )
+    if frames_first:
+        shaped_frames = np.asarray(fn(up_frames), dtype=np.float32)
+        if not shaped_frames.flags.c_contiguous:
+            shaped_frames = np.ascontiguousarray(shaped_frames, dtype=np.float32)
+    else:
+        up_ch = np.ascontiguousarray(up_frames.T, dtype=np.float32)
+        shaped_ch = np.asarray(fn(up_ch), dtype=np.float32)
+        shaped_frames = np.ascontiguousarray(shaped_ch.T, dtype=np.float32)
+
+    down_frames = soxr.resample(
+        shaped_frames,
+        sample_rate * factor,
+        sample_rate,
+        quality=quality,
+    )
+
+    start = pad
+    end = pad + n
+    if down_frames.shape[0] < end:
+        down_frames = np.pad(down_frames, ((0, end - down_frames.shape[0]), (0, 0)))
+    return np.ascontiguousarray(down_frames[start:end].T, dtype=np.float32)
+
+
+_SINC_HALF_WIDTH = 16  # 32-tap Kaiser-windowed sinc kernel
+_SINC_OVERSAMPLE = 512
+_SINC_BETA = 10.5  # >100 dB stopband attenuation
+_SINC_LUT_MAX = _SINC_HALF_WIDTH * _SINC_OVERSAMPLE
+_SINC_LUT: np.ndarray | None = None
+
+
+def _get_kaiser_sinc_lut() -> np.ndarray:
+    """Lazily precompute an oversampled 1D Kaiser-windowed sinc LUT for ``x in [0, 16]``."""
+    global _SINC_LUT
+    if _SINC_LUT is None:
+        from scipy import special
+
+        n = _SINC_LUT_MAX + 2
+        x = np.arange(n, dtype=np.float64) / float(_SINC_OVERSAMPLE)
+        u = np.clip(x / float(_SINC_HALF_WIDTH), 0.0, 1.0)
+        win = special.i0(_SINC_BETA * np.sqrt(np.maximum(0.0, 1.0 - u * u))) / float(
+            special.i0(_SINC_BETA)
+        )
+        lut = np.sinc(x) * win
+        lut[_SINC_LUT_MAX:] = 0.0
+        _SINC_LUT = lut
+    return _SINC_LUT
+
+
+def _rbj_lowpass_sos(
+    cutoff_hz: float,
+    q: float = 0.707,
+    *,
+    fc_min: float = 25.0,
+    q_min: float = 0.5,
+    q_max: float = 14.0,
+) -> np.ndarray:
+    """Build a 2-pole RBJ low-pass SOS matrix with clamped cutoff and Q."""
+    from vibewhl.core._biquad import coeffs_to_sos, rbj_biquad_coeffs
+
+    return coeffs_to_sos(
+        rbj_biquad_coeffs(
+            "lowpass",
+            cutoff_hz,
+            q=q,
+            fc_min=fc_min,
+            q_min=q_min,
+            q_max=q_max,
+        )
+    )
+
+
+def adsr_envelope(
+    total_samples: int,
+    gate_samples: int,
+    *,
+    attack_s: float,
+    decay_s: float,
+    sustain: float,
+    release_s: float | None = None,
+    release_samples: int | None = None,
+    decay_curve: Literal["linear", "exp"] = "linear",
+    release_curve: Literal["power", "exp"] = "power",
+    min_attack_s: float = 0.0,
+    min_decay_s: float = 0.0,
+    min_release_s: float = 0.0,
+    min_decay_samples: int = 1,
+) -> np.ndarray:
+    """Compute a click-free float32 ADSR amplitude envelope of length ``total_samples``."""
+    if total_samples <= 0:
+        return np.zeros(0, dtype=np.float32)
+
+    env = np.zeros(total_samples, dtype=np.float32)
+    att_n = max(1, round(max(min_attack_s, attack_s) * SAMPLE_RATE))
+    dec_n = max(min_decay_samples, round(max(min_decay_s, decay_s) * SAMPLE_RATE))
+    sus = float(np.clip(sustain, 0.0, 1.0))
+
+    gate_end = min(total_samples, max(0, gate_samples))
+    a_end = min(gate_end, att_n)
+    if a_end > 0:
+        env[:a_end] = np.linspace(0.0, 1.0, a_end, dtype=np.float32)
+
+    d_end = min(gate_end, a_end + dec_n)
+    if d_end > a_end:
+        if decay_curve == "exp":
+            t = np.linspace(0.0, 1.0, d_end - a_end, dtype=np.float32)
+            env[a_end:d_end] = 1.0 - (1.0 - sus) * (1.0 - np.exp(-4.0 * t))
+        else:
+            env[a_end:d_end] = np.linspace(1.0, sus, d_end - a_end, dtype=np.float32)
+
+    if gate_end > d_end:
+        env[d_end:gate_end] = sus
+
+    if release_samples is not None:
+        rel_n = max(0, int(release_samples))
+    else:
+        rel_n = max(1, round(max(min_release_s, release_s or 0.0) * SAMPLE_RATE))
+
+    rel_start_val = (
+        float(env[gate_end - 1])
+        if gate_end > 0
+        else (sus if release_samples is not None else 0.0)
+    )
+    r_end = min(total_samples, gate_end + rel_n)
+    if r_end > gate_end and rel_start_val > 0.0:
+        seg_n = r_end - gate_end
+        if release_curve == "exp":
+            if rel_start_val > 1e-6:
+                t = np.linspace(0.0, 1.0, seg_n, dtype=np.float32)
+                env[gate_end:r_end] = rel_start_val * np.exp(-5.0 * t).astype(
+                    np.float32
+                )
+        else:
+            lin = np.linspace(1.0, 0.0, seg_n, dtype=np.float32)
+            env[gate_end:r_end] = rel_start_val * (lin * np.sqrt(lin))
+    return env

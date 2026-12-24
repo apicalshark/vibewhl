@@ -11,7 +11,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
-import dawdreamer as daw
 import numpy as np
 
 DEFAULT_POOL_MAX_SIZE: int = 32
@@ -180,6 +179,8 @@ class FaustEnginePool:
         dsp_code: str,
         processor_name: str,
     ) -> PooledFaustEngine:
+        import dawdreamer as daw
+
         engine = daw.RenderEngine(key.sample_rate, key.block_size)
         playback_processors = {
             pb_name: engine.make_playback_processor(pb_name, _EMPTY_STEREO)

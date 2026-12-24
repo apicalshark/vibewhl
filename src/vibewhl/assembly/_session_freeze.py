@@ -167,6 +167,11 @@ def track_freeze_fingerprint(
         "timeline_signature": timeline_signature(session),
         "audio": _hash_audio_buffer(track.audio),
         "offset_samples": int(track.offset_samples),
+        "tuning": (
+            _serialize_value(session._tuning_for_inspect(track.tuning))
+            if track.tuning is not None
+            else None
+        ),
         "instrument": serialize_instrument_state(
             track.instrument, details=inst_details
         ),

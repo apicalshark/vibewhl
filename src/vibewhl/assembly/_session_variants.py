@@ -339,6 +339,7 @@ def render_session_variants(
     bus_export_plan: list[tuple[str, str, ExportConfig, ExportMetadata | None]],
     estimate_chain_tail_sec: Any,
     trim_tail_silence: Any,
+    export_date: str | None = None,
 ) -> dict[str, RenderBundle]:
     """Render all requested MixVariants reusing cached stems, buses, and validation."""
     variant_bundles: dict[str, RenderBundle] = {}
@@ -562,6 +563,7 @@ def render_session_variants(
                     project=session.title or "mix",
                     variant=var.name,
                     tempo=session.bpm,
+                    date=export_date or "",
                     format="wav",
                     samplerate=var_mix_mastered.sample_rate,
                     bitdepth=format_bitdepth(var_plan.effective_mix_subtype),
@@ -585,6 +587,7 @@ def render_session_variants(
         var_published = _stage_and_publish_render_outputs(
             out_root=var_out_root,
             stems_dir=var_stems_dir,
+            export_date=export_date,
             mix_mastered=var_mix_mastered,
             rendered_stems=var_stems,
             rendered_buses=var_buses,
