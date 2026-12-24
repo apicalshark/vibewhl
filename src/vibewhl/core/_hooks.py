@@ -14,6 +14,8 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from vibewhl.core.errors import DSPExecutionError
+
 if TYPE_CHECKING:
     from vibewhl.core.buffer import AudioBuffer
     from vibewhl.core.dither import DitherMode
@@ -26,6 +28,7 @@ if TYPE_CHECKING:
     )
     from vibewhl.core.midi_fx import MidiFXChain
     from vibewhl.core.pattern import Pattern
+    from vibewhl.core.presets import Preset
     from vibewhl.core.timeline import Timeline
 
 
@@ -157,6 +160,21 @@ class RecordAssetTraceFn(Protocol):
 
 
 IsAssetAuditModeFn = Callable[[], bool]
+PresetKeysFn = Callable[[], frozenset[str]]
+
+
+class BuildInstrumentFromPresetFn(Protocol):
+    """Typed callback for ``vibewhl.assembly.presets.build_instrument_from_preset``."""
+
+    def __call__(
+        self,
+        preset: Preset,
+        *,
+        allow_custom_dsp: bool = False,
+        allow_external_paths: bool = False,
+        allowed_root: str | Path | None = None,
+    ) -> Any: ...
+
 
 _STREAM_READ_ALL: StreamReadAllFn | None = None
 _IS_M4A_OR_AAC: IsM4AOrAACFn | None = None
@@ -171,6 +189,9 @@ _GET_GENRE_PALETTE: GetGenrePaletteFn | None = None
 _RESOLVE_ASSET_PATH: ResolveAssetPathFn | None = None
 _RECORD_ASSET_TRACE: RecordAssetTraceFn | None = None
 _IS_ASSET_AUDIT_MODE: IsAssetAuditModeFn | None = None
+_DRUM_PRESET_KEYS: PresetKeysFn | None = None
+_SPECTRAL_PRESET_KEYS: PresetKeysFn | None = None
+_BUILD_INSTRUMENT_FROM_PRESET: BuildInstrumentFromPresetFn | None = None
 _HOOK_BOOTSTRAPPER: Callable[[str], None] | None = None
 
 
@@ -181,7 +202,7 @@ def register_hook_bootstrapper(bootstrapper: Callable[[str], None] | None) -> No
 
 
 def _ensure_hooks_bootstrapped(domain: str) -> None:
-    """Trigger lazy hook registration for ``domain`` (``core``, ``fx``, ``instruments``)."""
+    """Trigger lazy hook registration for ``domain`` (``core``, ``fx``, ``instruments``, ``assembly``)."""
     if _HOOK_BOOTSTRAPPER is not None:
         _HOOK_BOOTSTRAPPER(domain)
         return
@@ -372,3 +393,43 @@ def get_asset_resolver_handlers() -> tuple[
     assert _RECORD_ASSET_TRACE is not None
     assert _IS_ASSET_AUDIT_MODE is not None
     return _RESOLVE_ASSET_PATH, _RECORD_ASSET_TRACE, _IS_ASSET_AUDIT_MODE
+
+
+def register_preset_key_providers(
+    drum_preset_keys: PresetKeysFn,
+    spectral_preset_keys: PresetKeysFn,
+) -> None:
+    """Register bundled drum/spectral preset key providers (populated by ``vibewhl.instruments``)."""
+    global _DRUM_PRESET_KEYS, _SPECTRAL_PRESET_KEYS
+    _DRUM_PRESET_KEYS = drum_preset_keys
+    _SPECTRAL_PRESET_KEYS = spectral_preset_keys
+
+
+def get_preset_key_providers() -> tuple[PresetKeysFn, PresetKeysFn]:
+    """Return ``(drum_preset_keys, spectral_preset_keys)`` providers."""
+    if _DRUM_PRESET_KEYS is None or _SPECTRAL_PRESET_KEYS is None:
+        _ensure_hooks_bootstrapped("instruments")
+    if _DRUM_PRESET_KEYS is None or _SPECTRAL_PRESET_KEYS is None:
+        raise DSPExecutionError(
+            "Preset key providers are not registered; import vibewhl.instruments first."
+        )
+    return _DRUM_PRESET_KEYS, _SPECTRAL_PRESET_KEYS
+
+
+def register_build_instrument_from_preset_handler(
+    builder: BuildInstrumentFromPresetFn,
+) -> None:
+    """Register ``build_instrument_from_preset`` callback (populated by ``vibewhl.assembly``)."""
+    global _BUILD_INSTRUMENT_FROM_PRESET
+    _BUILD_INSTRUMENT_FROM_PRESET = builder
+
+
+def get_build_instrument_from_preset_handler() -> BuildInstrumentFromPresetFn:
+    """Return the registered ``build_instrument_from_preset`` callback."""
+    if _BUILD_INSTRUMENT_FROM_PRESET is None:
+        _ensure_hooks_bootstrapped("assembly")
+    if _BUILD_INSTRUMENT_FROM_PRESET is None:
+        raise DSPExecutionError(
+            "build_instrument_from_preset handler is not registered; import vibewhl.assembly first."
+        )
+    return _BUILD_INSTRUMENT_FROM_PRESET

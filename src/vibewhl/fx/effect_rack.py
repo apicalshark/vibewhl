@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import copy
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import numpy as np
 
+from vibewhl.core._asset_resolver import AssetReference, iter_fx_assets
 from vibewhl.core._rack_primitives import (
     MACRO_NAMES,
     MacroBinding,
@@ -745,6 +746,15 @@ class AudioEffectRack:
             elif key in MACRO_NAMES:
                 cloned.set_macro(key, float(val))
         return cloned
+
+    def iter_assets(self) -> Iterator[AssetReference]:
+        """Yield external assets referenced by all parallel chains and post_fx."""
+        rack_label = "AudioEffectRack"
+        for chain in self._chains:
+            yield from iter_fx_assets(
+                chain.fx, surface_prefix=f"{rack_label}.{chain.name}"
+            )
+        yield from iter_fx_assets(self._post_fx, surface_prefix=f"{rack_label}.post_fx")
 
     def __call__(
         self,

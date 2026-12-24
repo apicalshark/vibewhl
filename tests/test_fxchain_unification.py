@@ -14,17 +14,13 @@ import pytest
 from scipy import signal
 
 from vibewhl import SAMPLE_RATE, AudioBuffer, AutomationLane, FXChain, Timeline
+from vibewhl.assembly.catalog import effect_catalog
 from vibewhl.core.automation import AutomationPoint
-from vibewhl.core.catalog import Param, effect_catalog
-from vibewhl.core.presets import (
-    Preset,
-    build_fx_chain_from_preset,
-    load_preset,
-    preset_from_fx_chain,
-    save_preset,
-)
+from vibewhl.core.catalog import Param
+from vibewhl.core.presets import Preset, load_preset, save_preset
 from vibewhl.fx import chain as chain_mod
 from vibewhl.fx.chain import FX_STAGE_REGISTRY, FXStage, FXStageDescriptor
+from vibewhl.fx.presets import build_fx_chain_from_preset, preset_from_fx_chain
 from vibewhl.fx.studio_chains import (
     GOAL_KNOB_NAMES,
     TRACK_CHAIN_PRESETS,

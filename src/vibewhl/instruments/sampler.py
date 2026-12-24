@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
@@ -12,11 +12,17 @@ from typing import TYPE_CHECKING, Annotated, Any
 import numpy as np
 import soxr
 
+from vibewhl.core._asset_resolver import (
+    AssetReference,
+    looks_like_filesystem_path,
+    resolve_asset_path,
+)
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import (  # noqa: F401
     VALID_WARP_MODES,
     WarpMode,
     _varispeed_stretch,
+    adsr_envelope,
     time_stretch,
 )
 from vibewhl.core.params import Param
@@ -148,31 +154,16 @@ def _adsr_envelope(
     release_s: float,
 ) -> np.ndarray:
     """Compute a click-free ADSR amplitude envelope of length `total_samples`."""
-    env = np.zeros(total_samples, dtype=np.float32)
-    att_n = max(1, round(attack_s * SAMPLE_RATE))
-    dec_n = max(1, round(decay_s * SAMPLE_RATE))
-    rel_n = max(1, round(release_s * SAMPLE_RATE))
-    sus = float(np.clip(sustain, 0.0, 1.0))
-
-    gate_end = min(total_samples, max(1, note_samples))
-    a_end = min(gate_end, att_n)
-    if a_end > 0:
-        env[:a_end] = np.linspace(0.0, 1.0, a_end, dtype=np.float32)
-
-    d_end = min(gate_end, a_end + dec_n)
-    if d_end > a_end:
-        env[a_end:d_end] = np.linspace(1.0, sus, d_end - a_end, dtype=np.float32)
-
-    if gate_end > d_end:
-        env[d_end:gate_end] = sus
-
-    rel_start_val = float(env[gate_end - 1]) if gate_end > 0 else 0.0
-    r_end = min(total_samples, gate_end + rel_n)
-    if r_end > gate_end:
-        env[gate_end:r_end] = rel_start_val * (
-            np.linspace(1.0, 0.0, r_end - gate_end, dtype=np.float32) ** 1.5
-        )
-    return env
+    return adsr_envelope(
+        total_samples,
+        max(1, note_samples),
+        attack_s=attack_s,
+        decay_s=decay_s,
+        sustain=sustain,
+        release_s=release_s,
+        decay_curve="linear",
+        release_curve="power",
+    )
 
 
 def _apply_declick_fadeout(seg: np.ndarray, max_fade: int = 96) -> None:
@@ -933,44 +924,20 @@ class SampleInstrument(ExpressiveInstrumentMixin):
         allowed_root: str | Path | None = None,
     ) -> SampleInstrument:
         """Reconstruct a ``SampleInstrument`` from a ``Preset`` preserving all settings."""
-        from vibewhl.core.presets import _validate_preset_paths, _validate_preset_source
+        from vibewhl.instruments._preset_helpers import (
+            build_sample_backed_instrument_from_preset,
+        )
 
-        _validate_preset_paths(
+        return build_sample_backed_instrument_from_preset(
+            cls,
             preset,
-            allow_external_paths=allow_external_paths,
-            allowed_root=allowed_root,
-        )
-        source = preset.instrument
-        source_field = "instrument"
-        if not source:
-            for key in ("path", "sfz_path", "sf2_path", "source"):
-                if preset.params.get(key):
-                    source = str(preset.params[key])
-                    source_field = f"params.{key}"
-                    break
-        if not source:
-            raise ValueError(
+            resolve_audio_source=_resolve_audio_source,
+            missing_message=(
                 f"Sampler preset '{preset.name}' requires `instrument` sample ID/path."
-            )
-        validated_source, is_bundled = _validate_preset_source(
-            source,
-            kind=preset.kind,
-            preset_name=preset.name,
-            field_name=source_field,
+            ),
             allow_external_paths=allow_external_paths,
             allowed_root=allowed_root,
         )
-        sampler_params = {
-            k: v
-            for k, v in preset.params.items()
-            if k not in ("path", "sfz_path", "sf2_path", "source")
-        }
-        if is_bundled:
-            buf = _resolve_audio_source(validated_source, allow_filesystem=False)
-            inst = cls(buf, **sampler_params)
-            inst.source = validated_source
-            return inst
-        return cls(validated_source, **sampler_params)
 
     def _pitch_sample(
         self,
@@ -1133,6 +1100,23 @@ class SampleInstrument(ExpressiveInstrumentMixin):
                 out[:, start_idx : start_idx + voice.shape[1]] += voice
 
         return AudioBuffer(_apply_sampler_post_automation(out, auto))
+
+    def iter_assets(self) -> Iterator[AssetReference]:
+        """Yield external filesystem audio source when this sampler is file-backed."""
+        src = getattr(self, "source", None)
+        if isinstance(src, (str, Path)) and looks_like_filesystem_path(src):
+            resolved = resolve_asset_path(
+                src,
+                asset_type="audio",
+                source_surface="SampleInstrument",
+                must_exist=False,
+            )
+            yield AssetReference(
+                original_path=str(src),
+                asset_type="audio",
+                source_surface="SampleInstrument",
+                resolved_path=resolved,
+            )
 
 
 @dataclass
@@ -1592,7 +1576,10 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
             raise ValueError(
                 f"MultiZoneSampler.from_preset() requires kind='multi_zone_sampler', got '{preset.kind}'."
             )
-        from vibewhl.core.presets import _validate_preset_paths, _validate_preset_source
+        from vibewhl.instruments._preset_validation import (
+            _validate_preset_paths,
+            _validate_preset_source,
+        )
 
         _validate_preset_paths(
             preset,
@@ -2306,53 +2293,32 @@ class BeatSlicer(ExpressiveInstrumentMixin):
         allowed_root: str | Path | None = None,
     ) -> BeatSlicer:
         """Reconstruct a ``BeatSlicer`` from a ``Preset`` preserving all settings."""
-        from vibewhl.core.presets import _validate_preset_paths, _validate_preset_source
+        from vibewhl.instruments._preset_helpers import (
+            build_sample_backed_instrument_from_preset,
+        )
 
-        _validate_preset_paths(
+        def _normalize_slicer_params(slicer_params: dict[str, Any]) -> None:
+            if isinstance(slicer_params.get("choke_groups"), Mapping):
+                slicer_params["choke_groups"] = {
+                    int(k): [int(t) for t in v]
+                    for k, v in slicer_params["choke_groups"].items()
+                }
+            if isinstance(slicer_params.get("slice_configs"), Mapping):
+                slicer_params["slice_configs"] = {
+                    int(k): v for k, v in slicer_params["slice_configs"].items()
+                }
+
+        return build_sample_backed_instrument_from_preset(
+            cls,
             preset,
-            allow_external_paths=allow_external_paths,
-            allowed_root=allowed_root,
-        )
-        source = preset.instrument
-        source_field = "instrument"
-        if not source:
-            for key in ("path", "sfz_path", "sf2_path", "source"):
-                if preset.params.get(key):
-                    source = str(preset.params[key])
-                    source_field = f"params.{key}"
-                    break
-        if not source:
-            raise ValueError(
+            resolve_audio_source=_resolve_audio_source,
+            missing_message=(
                 f"BeatSlicer preset '{preset.name}' requires `instrument` sample ID/path."
-            )
-        validated_source, is_bundled = _validate_preset_source(
-            source,
-            kind=preset.kind,
-            preset_name=preset.name,
-            field_name=source_field,
+            ),
+            normalize_params=_normalize_slicer_params,
             allow_external_paths=allow_external_paths,
             allowed_root=allowed_root,
         )
-        slicer_params = {
-            k: v
-            for k, v in preset.params.items()
-            if k not in ("path", "sfz_path", "sf2_path", "source")
-        }
-        if isinstance(slicer_params.get("choke_groups"), Mapping):
-            slicer_params["choke_groups"] = {
-                int(k): [int(t) for t in v]
-                for k, v in slicer_params["choke_groups"].items()
-            }
-        if isinstance(slicer_params.get("slice_configs"), Mapping):
-            slicer_params["slice_configs"] = {
-                int(k): v for k, v in slicer_params["slice_configs"].items()
-            }
-        if is_bundled:
-            buf = _resolve_audio_source(validated_source, allow_filesystem=False)
-            inst = cls(buf, **slicer_params)
-            inst.source = validated_source
-            return inst
-        return cls(validated_source, **slicer_params)
 
     def set_choke_group(
         self, trigger_note: int, target_notes: Sequence[int]

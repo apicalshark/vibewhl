@@ -262,6 +262,7 @@ def _butter_filter(
     order: int = 4,
 ) -> np.ndarray:
     nyq = 0.5 * sr
+    wn: float | tuple[float, float]
     if isinstance(cutoff_hz, tuple):
         wn = (cutoff_hz[0] / nyq, cutoff_hz[1] / nyq)
     else:

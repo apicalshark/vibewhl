@@ -19,33 +19,37 @@ Without an explicit dependency DAG and automated CI check, contributors refactor
 
 ## Decision
 
-### 1. Strict Five-Tier Package Dependency DAG
+### 1. Strict Six-Tier Package Dependency DAG
 All non-vendored Python modules under `src/vibewhl/` MUST obey the following strict downward dependency order (higher layers may import lower layers; lower layers MUST NEVER import higher layers at runtime):
 
 ```text
-Layer 4: cli (cli.py, cli_preview.py, cli_templates.py) & root (__init__.py, analysis.py, foley.py, genres.py)
+Layer 5: cli (cli.py, cli_preview.py, cli_templates.py) & root (__init__.py, analysis.py, foley.py, genres.py)
             │
             ▼
-Layer 3: assembly (assembly/session.py, dawproject.py, catalog.py, registry.py, presets.py, workflow.py)
+Layer 4: assembly (assembly/session.py, dawproject.py, catalog.py, registry.py, presets.py, workflow.py)
             │
             ▼
-Layer 2: fx (fx/*)   │   instruments (instruments/*)   │   assets (assets.py)
-            │                       │                           │
-            └───────────────────────┴───────────────────────────┘
-                                    │
-                                    ▼
+Layer 3: instruments (instruments/*)        (may compose public vibewhl.fx chains; never fx._* internals)
+            │
+            ▼
+Layer 2: fx (fx/*)   │   assets (assets.py)
+            │                       │
+            └───────────────────────┘
+                        │
+                        ▼
 Layer 1: core (buffer, timeline, pattern, playlist, dsp, params, presets schemas, analysis, export, ...)
-                                    │
-                                    ▼
+                        │
+                        ▼
 Layer 0: theory (meter, events, harmony, groove, tuning, _suggestions)
 ```
 
 ### 2. Layer & Boundary Rules
 1. **Zero Upward Runtime Imports:** A module in Layer $L_a$ MUST NOT contain any top-level or function-body runtime `import` or `from ... import` targeting a module in Layer $L_b$ where $L_b > L_a$.
 2. **Zero Runtime Circular SCCs:** The runtime import graph across all non-vendored modules under `src/vibewhl/` MUST be a strict DAG (0 strongly connected components of size > 1).
-3. **Peer Layer 2 Discipline:**
-   - `instruments` MUST NOT import private (`_`-prefixed) helpers from `fx`. Shared DSP primitives (such as RBJ biquad filters, oversampled true-peak metering, LUFS measurement, and time-stretching) live in leaf `vibewhl.core.dsp`.
-   - `fx` MUST NOT import `instruments` (preserving acyclicity between peer backends).
+3. **Instruments & FX Boundary Discipline:**
+   - `instruments` sits above `fx` in the 6-tier DAG so instruments and genre/studio presets (`drum_kit.py`, `foley.py`, `genres.py`, `rack.py`, `studio.py`) may compose public `vibewhl.fx` chains (`FXChain`, `AudioEffectRack`, `master_bus`).
+   - `instruments` MUST NOT import private (`_`-prefixed) helpers from `fx`. Shared DSP primitives (such as RBJ biquad filters, `oversampled_process`, `_adsr_envelope`, `_get_kaiser_sinc_lut`, oversampled true-peak metering, LUFS measurement, and time-stretching) live in leaf `vibewhl.core.dsp`.
+   - `fx` MUST NOT import `instruments` (preserving strict acyclicity between synthesis and effects).
 4. **Shared Leaf Primitives:**
    - `theory` owns canonical `MeterMap` (`theory/meter.py`), `NoteEvent`/`NoteExpression` (`theory/events.py`), and fuzzy suggestion formatting (`theory/_suggestions.py`), so `import vibewhl.theory` never imports `vibewhl.core`.
    - `core/params.py` owns shared `Param` and `ParameterSpec` metadata.

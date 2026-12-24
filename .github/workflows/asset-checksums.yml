@@ -1,0 +1,46 @@
+name: Asset Checksums (Remote)
+
+on:
+  schedule:
+    # Weekly on Mondays at 06:00 UTC
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      asset:
+        description: "Optional asset filter (e.g. soundfont:generaluser_gs)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify-remote:
+    name: Verify Remote Asset Checksums
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-python: true
+          cache-suffix: asset-checksums-remote
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync dependencies
+        run: uv sync --locked --quiet
+
+      - name: Verify upstream asset checksums
+        env:
+          ASSET_FILTER: ${{ inputs.asset }}
+        run: |
+          if [ -n "${ASSET_FILTER}" ]; then
+            uv run --no-sync python scripts/verify_asset_checksums.py --check-remote --asset "${ASSET_FILTER}"
+          else
+            uv run --no-sync python scripts/verify_asset_checksums.py --check-remote
+          fi

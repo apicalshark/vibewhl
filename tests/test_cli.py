@@ -139,7 +139,7 @@ def test_error_boundary_handles_expected_runtime_exceptions(
     _assert_clean_cli_error(res, expected_hint_substring=hint_fragment)
 
 
-@pytest.mark.parametrize("exc_cls", [TypeError, AttributeError])
+@pytest.mark.parametrize("exc_cls", [AttributeError])
 def test_error_boundary_does_not_mask_programming_bugs(
     monkeypatch: pytest.MonkeyPatch,
     exc_cls: type[Exception],
@@ -152,6 +152,54 @@ def test_error_boundary_does_not_mask_programming_bugs(
     assert res.exit_code != 0
     assert isinstance(res.exception, exc_cls)
     assert "Error:" not in res.stderr
+
+
+def test_cli_error_contract_handles_type_error_dsp_error_and_asset_not_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vibewhl.core.errors import (
+        AssetNotFoundError,
+        DSPExecutionError,
+        TypeValidationError,
+    )
+
+    cases = [
+        (
+            TypeError("expected float, got str"),
+            int(cli.CLIExitCode.INVALID_ARGUMENT),
+            "INVALID_ARGUMENT",
+            "invalid_argument",
+        ),
+        (
+            TypeValidationError("bad type", parameter="gain_db"),
+            int(cli.CLIExitCode.INVALID_ARGUMENT),
+            "INVALID_TYPE",
+            "invalid_argument",
+        ),
+        (
+            DSPExecutionError("FluidSynth failed to render"),
+            int(cli.CLIExitCode.RUNTIME_ERROR),
+            "DSP_EXECUTION_ERROR",
+            "runtime_error",
+        ),
+        (
+            AssetNotFoundError("Missing bank file", path="missing.sf2"),
+            int(cli.CLIExitCode.FILE_NOT_FOUND),
+            "FILE_NOT_FOUND",
+            "file_not_found",
+        ),
+    ]
+    for exc, expected_exit, expected_code, expected_cat in cases:
+
+        def _raise(*args, _exc=exc, **kwargs):
+            raise _exc
+
+        monkeypatch.setattr(cli, "list_soundbanks", _raise)
+        res = runner.invoke(app, ["--json", "banks"])
+        assert res.exit_code == expected_exit
+        payload = json.loads(res.stdout)
+        assert payload["error_code"] == expected_code
+        assert payload["category"] == expected_cat
 
 
 @pytest.mark.parametrize(

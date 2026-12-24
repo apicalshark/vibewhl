@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import inspect
 import math
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -20,7 +21,12 @@ import numpy as np
 
 from vibewhl.core._chain_protocol import StageChainMixin
 from vibewhl.core.catalog import Param
-from vibewhl.core.errors import ParameterValidationError
+from vibewhl.core.errors import (
+    LookupValidationError,
+    ParameterValidationError,
+    TypeValidationError,
+)
+from vibewhl.core.pattern import Pattern
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent
 from vibewhl.core.validation import ValidationIssue
 from vibewhl.theory.harmony import CHORD_INTERVALS, Key
@@ -247,29 +253,22 @@ def humanize_notes(
     velocity_range: int = 8,
     seed: int = 42,
 ) -> list[NoteEvent]:
-    """Apply deterministic micro-timing and velocity humanization (Piano Roll Humanize tool)."""
-    rng = np.random.default_rng(seed)
-    out: list[NoteEvent] = []
-    for n in notes:
-        dt = (
-            float(rng.uniform(-timing_beats, timing_beats)) if timing_beats > 0 else 0.0
+    """Deprecated: use ``Pattern.humanize(...)`` or ``apply_groove(...)`` instead."""
+    warnings.warn(
+        "humanize_notes() is deprecated; use Pattern.humanize("
+        "timing_beats=..., velocity_range=..., seed=...) or apply_groove() instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return (
+        Pattern(notes=list(notes))
+        .humanize(
+            timing_beats=timing_beats,
+            velocity_range=velocity_range,
+            seed=seed,
         )
-        dv = (
-            int(rng.integers(-velocity_range, velocity_range + 1))
-            if velocity_range > 0
-            else 0
-        )
-        out.append(
-            n.model_copy(
-                deep=True,
-                update={
-                    "start_beat": max(0.0, float(n.start_beat) + dt),
-                    "pitch": _clamp_pitch(n.pitch),
-                    "velocity": _clamp_velocity(n.velocity + dv),
-                },
-            )
-        )
-    return out
+        .notes
+    )
 
 
 # ------------------------------------------------------------------ Built-in MIDI FX Transform Functions
@@ -318,29 +317,7 @@ def _quantize_pitch_to_scale(
     return int(best)
 
 
-def _validate_finite_float(
-    name: str,
-    value: Any,
-    *,
-    min_value: float | None = None,
-    max_value: float | None = None,
-    strictly_positive: bool = False,
-) -> float:
-    if isinstance(value, bool):
-        raise TypeError(f"{name} must be a finite number, got {value!r}")
-    try:
-        val = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
-    if not math.isfinite(val):
-        raise ValueError(f"{name} must be finite, got {value!r}")
-    if strictly_positive and val <= 0.0:
-        raise ValueError(f"{name} must be > 0, got {value!r}")
-    if min_value is not None and val < min_value:
-        raise ValueError(f"{name} must be >= {min_value}, got {value!r}")
-    if max_value is not None and val > max_value:
-        raise ValueError(f"{name} must be <= {max_value}, got {value!r}")
-    return val
+from vibewhl.core.errors import validate_finite_float as _validate_finite_float
 
 
 def _validate_int_param(
@@ -351,12 +328,12 @@ def _validate_int_param(
     max_value: int | None = None,
 ) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
-        raise TypeError(f"{name} must be an integer, got {value!r}")
+        raise TypeValidationError(f"{name} must be an integer, got {value!r}")
     ival = int(value)
     if min_value is not None and ival < min_value:
-        raise ValueError(f"{name} must be >= {min_value}, got {value!r}")
+        raise ParameterValidationError(f"{name} must be >= {min_value}, got {value!r}")
     if max_value is not None and ival > max_value:
-        raise ValueError(f"{name} must be <= {max_value}, got {value!r}")
+        raise ParameterValidationError(f"{name} must be <= {max_value}, got {value!r}")
     return ival
 
 
@@ -1383,7 +1360,7 @@ def _apply_scale_quantizer(
         key=key, mode=mode, direction=direction, follow_key_map=follow_key_map
     )
     if errs:
-        raise ValueError(errs[0][1])
+        raise ParameterValidationError(errs[0][1])
     fallback_key = _resolve_key(key, mode)
     fallback_pcs = fallback_key.pitch_classes
     out: list[NoteEvent] = []
@@ -1415,7 +1392,9 @@ def _resolve_chord_intervals(
         if low in CHORD_INTERVALS:
             return CHORD_INTERVALS[low]
         valid = ", ".join(sorted(k for k in CHORD_INTERVALS if k))
-        raise ValueError(f"Unknown chord quality {quality!r}. Available: {valid}")
+        raise ParameterValidationError(
+            f"Unknown chord quality {quality!r}. Available: {valid}"
+        )
     return (0, 4, 7)
 
 
@@ -1472,7 +1451,7 @@ def _apply_arpeggiator(
         chord_window_beats=chord_window_beats,
     )
     if errs:
-        raise ValueError(errs[0][1])
+        raise ParameterValidationError(errs[0][1])
     if not notes:
         return []
     rate = max(1e-4, float(rate_beats))
@@ -1661,11 +1640,14 @@ def _apply_humanizer(
     velocity_range: int = 8,
     seed: int = 42,
 ) -> list[NoteEvent]:
-    return humanize_notes(
-        notes,
-        timing_beats=float(timing_beats),
-        velocity_range=int(velocity_range),
-        seed=int(seed),
+    return (
+        Pattern(notes=list(notes))
+        .humanize(
+            timing_beats=float(timing_beats),
+            velocity_range=int(velocity_range),
+            seed=int(seed),
+        )
+        .notes
     )
 
 
@@ -1716,7 +1698,7 @@ def _apply_note_echo(
         min_velocity=min_velocity,
     )
     if errs:
-        raise ValueError(errs[0][1])
+        raise ParameterValidationError(errs[0][1])
     delay = float(delay_beats)
     n_rep = int(repeats)
     decay = float(velocity_decay)
@@ -1762,7 +1744,7 @@ def _apply_pitch_transpose(
         out_of_range=out_of_range,
     )
     if errs:
-        raise ValueError(errs[0][1])
+        raise ParameterValidationError(errs[0][1])
     shift = int(semitones) + 12 * int(octaves)
     lo = int(min_pitch)
     hi = int(max_pitch)
@@ -1806,7 +1788,7 @@ def _apply_note_filter(
         invert=invert,
     )
     if errs:
-        raise ValueError(errs[0][1])
+        raise ParameterValidationError(errs[0][1])
     lo_p, hi_p = int(min_pitch), int(max_pitch)
     lo_v, hi_v = int(min_velocity), int(max_velocity)
     ch_set = None if channels is None else {int(c) for c in channels}
@@ -1855,7 +1837,7 @@ def _apply_cc_mapper(
         channel=channel,
     )
     if errs:
-        raise ValueError(errs[0][1])
+        raise ParameterValidationError(errs[0][1])
     src_cc = int(source_cc)
     dst_cc = int(target_cc)
     sc = float(scale)
@@ -1936,7 +1918,7 @@ def _apply_euclidean_generator(
         merge=merge,
     )
     if errs:
-        raise ValueError(errs[0][1])
+        raise ParameterValidationError(errs[0][1])
     mask = _bjorklund_pattern(int(pulses), int(steps), int(rotation))
     step_len = float(step_beats)
     dur = step_len * float(gate)
@@ -1987,7 +1969,7 @@ def _apply_strum(
         preserve_end=preserve_end,
     )
     if errs:
-        raise ValueError(errs[0][1])
+        raise ParameterValidationError(errs[0][1])
     if not notes:
         return []
     ordered = sorted(notes, key=lambda e: (e.start_beat, e.pitch))
@@ -2073,7 +2055,7 @@ def _apply_melody_generator(
         merge=merge,
     )
     if errs:
-        raise ValueError(errs[0][1])
+        raise ParameterValidationError(errs[0][1])
     resolved_key = _resolve_key(key, mode)
     pcs = set(resolved_key.pitch_classes)
     scale_pitches = [
@@ -2140,7 +2122,7 @@ def _apply_chord_stacks(
         include_root=include_root,
     )
     if errs:
-        raise ValueError(errs[0][1])
+        raise ParameterValidationError(errs[0][1])
 
     scale_all: list[int] | None = None
     if scale_degrees is not None:
@@ -2227,7 +2209,7 @@ def _apply_rhythm_generator(
         merge=merge,
     )
     if errs:
-        raise ValueError(errs[0][1])
+        raise ParameterValidationError(errs[0][1])
 
     grid: list[int] = []
     if isinstance(pattern, str):
@@ -2312,7 +2294,7 @@ def _apply_cc_modulator(
         merge=merge,
     )
     if errs:
-        raise ValueError(errs[0][1])
+        raise ParameterValidationError(errs[0][1])
 
     from vibewhl.core.modulation import LFO, emit_midi_cc, emit_midi_pitch_bend
     from vibewhl.core.timeline import Timeline
@@ -2428,7 +2410,7 @@ class MidiFXStage:
     def get_param(self, param: str) -> Any:
         if param not in self.params:
             avail = ", ".join(self.params) or "(none)"
-            raise KeyError(
+            raise LookupValidationError(
                 f"MIDI FX stage '{self.name}' has no parameter '{param}'. Available: {avail}"
             )
         return self.params[param]
@@ -2436,7 +2418,7 @@ class MidiFXStage:
     def set_param(self, param: str, value: Any) -> MidiFXStage:
         if self._is_builtin and param not in self.params:
             avail = ", ".join(self.params) or "(none)"
-            raise KeyError(
+            raise LookupValidationError(
                 f"MIDI FX stage '{self.name}' has no parameter '{param}'. Available: {avail}"
             )
         if self._is_builtin and self.method_name is not None:
@@ -2635,6 +2617,13 @@ _MIDI_FX_STAGE_METHODS: frozenset[str] = frozenset(
 class MidiFXChain(StageChainMixin[MidiFXStage]):
     """Fluent, ordered MIDI FX chain operating non-destructively on MIDI event streams."""
 
+    _stage_type = MidiFXStage
+    _stage_name_prefixes = ()
+    _missing_stage_error_cls = LookupValidationError
+    _validation_location = "midi_fx"
+    _validation_issue_code = "invalid_midi_fx_stage"
+    _validation_issue_hint = "Add stages via MidiFXChain fluent methods or add_stage()."
+
     def __init__(self, *, seed: int = 0) -> None:
         self._stages: list[MidiFXStage] = []
         self.seed: int = int(seed)
@@ -2653,30 +2642,6 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
     def stage_method_names(cls) -> frozenset[str]:
         """Return the read-only allowlist of built-in MIDI FX stage method names."""
         return _MIDI_FX_STAGE_METHODS
-
-    def _resolve_stage_index(self, stage: int | str | MidiFXStage) -> int:
-        if isinstance(stage, MidiFXStage):
-            for i, st in enumerate(self._stages):
-                if st is stage:
-                    return i
-            raise IndexError("MidiFXStage does not belong to this MidiFXChain")
-        if isinstance(stage, (int, np.integer)):
-            idx = int(stage)
-            if idx < 0:
-                idx += len(self._stages)
-            if not (0 <= idx < len(self._stages)):
-                raise IndexError(
-                    f"MidiFXChain stage index {stage} out of range (len={len(self._stages)})"
-                )
-            return idx
-        key = str(stage)
-        if key.isdigit():
-            return self._resolve_stage_index(int(key))
-        for i, st in enumerate(self._stages):
-            if st.name == key or st.method_name == key:
-                return i
-        avail = ", ".join(f"{i}:{st.name}" for i, st in enumerate(self._stages))
-        raise KeyError(f"MidiFXChain has no stage named '{stage}'. Available: {avail}")
 
     def _coerce_stage(
         self,
@@ -2705,7 +2670,7 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             return _apply_overrides(stage)
         if isinstance(stage, MidiFXChain):
             if len(stage._stages) != 1:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Expected a single-stage MidiFXChain, got {len(stage._stages)} stages"
                 )
             return _apply_overrides(stage._stages[0])
@@ -2719,7 +2684,7 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
                 params=params,
             )
             return tmp._stages[0]
-        raise TypeError(
+        raise TypeValidationError(
             f"Expected MidiFXStage, single-stage MidiFXChain, or callable; "
             f"got {type(stage).__name__}"
         )
@@ -2732,18 +2697,10 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         seed: int | None = _UNSET,
         params: dict[str, Any] | None = None,
     ) -> MidiFXChain:
-        slot = self.get_stage(stage)
-        if enabled is not None:
-            slot.enabled = bool(enabled)
+        slot = self._apply_stage_update(stage, enabled=enabled, params=params)
         if seed is not _UNSET:
             slot.set_seed(seed)
-        if params:
-            for key, value in params.items():
-                slot.set_param(key, value)
         return self
-
-    set_stage_enabled = StageChainMixin.set_enabled
-    configure_stage = set_stage
 
     def remove_stage(self, stage: int | str | MidiFXStage) -> MidiFXChain:
         idx = self._resolve_stage_index(stage)
@@ -2774,34 +2731,11 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
 
     def insert_stage(self, index: int, stage: MidiFXStage) -> MidiFXChain:
         if not isinstance(stage, MidiFXStage):
-            raise TypeError(
+            raise TypeValidationError(
                 f"insert_stage() requires a MidiFXStage, got {type(stage).__name__}"
             )
         self._stages.insert(int(index), stage)
         return self
-
-    def validate(self, *, location: str = "midi_fx") -> list[ValidationIssue]:
-        """Preflight-validate all stages in this MIDI FX chain without running DSP."""
-        issues: list[ValidationIssue] = []
-        for idx, stage in enumerate(self._stages):
-            if not isinstance(stage, MidiFXStage):
-                issues.append(
-                    ValidationIssue(
-                        severity="error",
-                        code="invalid_midi_fx_stage",
-                        location=f"{location}.stages[{idx}]",
-                        message=(
-                            f"MidiFXChain stage[{idx}] must be a MidiFXStage, "
-                            f"got {type(stage).__name__}."
-                        ),
-                        hint="Add stages via MidiFXChain fluent methods or add_stage().",
-                    )
-                )
-                continue
-            issues.extend(
-                stage.validate(location=f"{location}.stages[{idx}]({stage.name})")
-            )
-        return issues
 
     def add_stage(
         self,
@@ -2814,7 +2748,9 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
     ) -> MidiFXChain:
         """Append a custom user callable stage to the MIDI FX chain."""
         if not callable(fn):
-            raise TypeError(f"add_stage() requires a callable, got {type(fn).__name__}")
+            raise TypeValidationError(
+                f"add_stage() requires a callable, got {type(fn).__name__}"
+            )
         raw_name = getattr(fn, "__name__", None)
         inferred = (
             raw_name if raw_name and raw_name != "<lambda>" else type(fn).__name__
@@ -3001,7 +2937,7 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         """Snap note pitches to a musical key/scale (nearest, down, or up)."""
         _ = _resolve_key(key, mode)
         if direction not in ("nearest", "down", "up"):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Unknown scale_quantizer direction {direction!r}. Valid: nearest, down, up"
             )
         return self._add_builtin(
@@ -3363,7 +3299,7 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             min_velocity=min_velocity,
         )
         if errs:
-            raise ValueError(errs[0][1])
+            raise ParameterValidationError(errs[0][1])
         return self._add_builtin(
             _apply_note_echo,
             "note_echo",
@@ -3438,7 +3374,7 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             out_of_range=out_of_range,
         )
         if errs:
-            raise ValueError(errs[0][1])
+            raise ParameterValidationError(errs[0][1])
         return self._add_builtin(
             _apply_pitch_transpose,
             "pitch_transpose",
@@ -3511,7 +3447,7 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             invert=invert,
         )
         if errs:
-            raise ValueError(errs[0][1])
+            raise ParameterValidationError(errs[0][1])
         return self._add_builtin(
             _apply_note_filter,
             "note_filter",
@@ -3615,7 +3551,7 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             channel=channel,
         )
         if errs:
-            raise ValueError(errs[0][1])
+            raise ParameterValidationError(errs[0][1])
         return self._add_builtin(
             _apply_cc_mapper,
             "cc_mapper",
@@ -3733,7 +3669,7 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             merge=merge,
         )
         if errs:
-            raise ValueError(errs[0][1])
+            raise ParameterValidationError(errs[0][1])
         return self._add_builtin(
             _apply_euclidean_generator,
             "euclidean_generator",
@@ -3777,7 +3713,7 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             preserve_end=preserve_end,
         )
         if errs:
-            raise ValueError(errs[0][1])
+            raise ParameterValidationError(errs[0][1])
         return self._add_builtin(
             _apply_strum,
             "strum",
@@ -3830,7 +3766,7 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             merge=merge,
         )
         if errs:
-            raise ValueError(errs[0][1])
+            raise ParameterValidationError(errs[0][1])
         return self._add_builtin(
             _apply_melody_generator,
             "melody_generator",
@@ -3880,7 +3816,7 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             include_root=include_root,
         )
         if errs:
-            raise ValueError(errs[0][1])
+            raise ParameterValidationError(errs[0][1])
         return self._add_builtin(
             _apply_chord_stacks,
             "chord_stacks",
@@ -3937,7 +3873,7 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             merge=merge,
         )
         if errs:
-            raise ValueError(errs[0][1])
+            raise ParameterValidationError(errs[0][1])
         pat_val: list[int] | str | None
         if isinstance(pattern, str):
             pat_val = pattern
@@ -4005,7 +3941,7 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             merge=merge,
         )
         if errs:
-            raise ValueError(errs[0][1])
+            raise ParameterValidationError(errs[0][1])
         return self._add_builtin(
             _apply_cc_modulator,
             "cc_modulator",
@@ -4107,7 +4043,7 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             }
         if hasattr(value, "item") and callable(value.item):
             return value.item()
-        raise ValueError(
+        raise ParameterValidationError(
             f"Cannot serialize parameter '{key}' of MidiFXChain stage '{stage_name}' "
             f"(unsupported type {type(value).__name__}) to JSON preset."
         )
@@ -4142,7 +4078,7 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
                 or not stage_type
                 or stage_type not in ALLOWED_MIDI_FX_STAGES
             ):
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Cannot serialize unregistered or custom MidiFXChain stage '{stage.name}' to Preset. "
                     "Use built-in declarative MidiFXChain stage methods."
                 )
@@ -4173,19 +4109,19 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
     def from_preset(cls, preset: Preset) -> MidiFXChain:
         """Reconstruct a ``MidiFXChain`` from a ``kind='midi_fx_chain'`` ``Preset``."""
         if preset.kind != "midi_fx_chain":
-            raise ValueError(
+            raise ParameterValidationError(
                 f"MidiFXChain.from_preset() requires kind='midi_fx_chain', got '{preset.kind}'."
             )
         raw = dict(preset.params)
         chain = cls(seed=int(raw.get("seed", 0)))
         stages_raw = raw.get("stages", [])
         if not isinstance(stages_raw, list):
-            raise TypeError(
+            raise TypeValidationError(
                 f"MidiFXChain preset '{preset.name}' field 'stages' must be a list."
             )
         for idx, entry in enumerate(stages_raw):
             if not isinstance(entry, Mapping):
-                raise TypeError(
+                raise TypeValidationError(
                     f"MidiFXChain preset '{preset.name}' stage {idx} must be a mapping."
                 )
             stage_type = entry.get("type")
@@ -4195,23 +4131,23 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
                 or stage_type not in ALLOWED_MIDI_FX_STAGES
             ):
                 valid = ", ".join(sorted(ALLOWED_MIDI_FX_STAGES))
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Unknown or disallowed MidiFXChain stage '{stage_type}' in preset '{preset.name}'. "
                     f"Supported stages: {valid}"
                 )
             stage_params = entry.get("params", {})
             if not isinstance(stage_params, Mapping):
-                raise TypeError(
+                raise TypeValidationError(
                     f"Invalid params for MidiFXChain stage '{stage_type}' in preset '{preset.name}': expected a mapping."
                 )
             validated_params: dict[str, Any] = {}
             for key, value in stage_params.items():
                 if not isinstance(key, str):
-                    raise TypeError(
+                    raise TypeValidationError(
                         f"Invalid parameter name {key!r} for MidiFXChain stage '{stage_type}' in preset '{preset.name}'."
                     )
                 if not cls._is_json_safe(value):
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Non-JSON-safe parameter '{key}' for MidiFXChain stage '{stage_type}' in preset '{preset.name}'."
                     )
                 validated_params[key] = value
@@ -4221,7 +4157,7 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             accepted = set(sig.parameters) - {"enabled", "name", "seed"}
             unknown = sorted(set(validated_params) - accepted)
             if unknown:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Unexpected parameter(s) {unknown} for MidiFXChain stage '{stage_type}' in preset '{preset.name}'."
                 )
             enabled = bool(entry.get("enabled", True))
@@ -4237,7 +4173,7 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             try:
                 method(**call_kwargs)
             except (TypeError, ValueError) as exc:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Invalid parameters for MidiFXChain stage '{stage_type}' in preset '{preset.name}': {exc}"
                 ) from exc
             if "seed" not in sig.parameters and stage_seed is not None:

@@ -20,7 +20,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from vibewhl.core.errors import AssetNotFoundError, ParameterValidationError
 
@@ -51,6 +51,61 @@ _FILESYSTEM_ASSET_EXTENSIONS: frozenset[str] = frozenset(
         ".ir",
     }
 )
+
+
+@dataclass(frozen=True)
+class AssetReference:
+    """One external filesystem asset reference yielded by :class:`AssetProviderProtocol`."""
+
+    original_path: str
+    asset_type: str = "audio"
+    source_surface: str = ""
+    resolved_path: Path | None = None
+    sfz_root: Path | None = None
+
+
+@runtime_checkable
+class AssetProviderProtocol(Protocol):
+    """Opt-in protocol for instruments, FX containers, and take lanes that reference external assets."""
+
+    def iter_assets(self) -> Iterator[AssetReference]: ...
+
+
+def iter_fx_assets(fx: Any, *, surface_prefix: str = "fx") -> Iterator[AssetReference]:
+    """Yield external assets referenced by an FXChain, AudioEffectRack, or nested ParallelFX."""
+    if fx is None:
+        return
+    if isinstance(fx, AssetProviderProtocol):
+        yield from fx.iter_assets()
+        return
+    stages = getattr(fx, "_stages", None)
+    if not isinstance(stages, (list, tuple)):
+        return
+    for stage in stages:
+        method_name = getattr(stage, "method_name", None)
+        params = getattr(stage, "params", None)
+        if method_name == "convolution_reverb" and isinstance(params, dict):
+            ir_path = params.get("ir_path")
+            if ir_path is not None and isinstance(ir_path, (str, Path)):
+                resolved = resolve_asset_path(
+                    ir_path,
+                    asset_type="ir",
+                    source_surface=f"{surface_prefix}.convolution_reverb",
+                    must_exist=False,
+                )
+                yield AssetReference(
+                    original_path=str(ir_path),
+                    asset_type="ir",
+                    source_surface="convolution_reverb",
+                    resolved_path=resolved,
+                )
+        proc = getattr(stage, "processor", None)
+        if proc is not None:
+            if isinstance(proc, AssetProviderProtocol):
+                yield from proc.iter_assets()
+            elif hasattr(proc, "chains"):
+                for sub in getattr(proc, "chains", ()):
+                    yield from iter_fx_assets(sub, surface_prefix=surface_prefix)
 
 
 @dataclass(frozen=True)
@@ -85,6 +140,8 @@ class AssetResolverState:
     search_dirs: tuple[Path, ...] = ()
     trace: bool = False
     audit: bool = False
+    allow_external_paths: bool = False
+    allowed_roots: tuple[Path, ...] = ()
     records: list[AssetRecord] = field(default_factory=list)
 
     def missing_records(self) -> list[AssetRecord]:
@@ -138,22 +195,35 @@ def _env_search_dirs() -> tuple[Path, ...]:
     return tuple(dirs)
 
 
-def _validate_manifest_target(target_str: str, base_dir: Path) -> Path:
-    """Resolve a manifest target path, blocking relative traversal outside ``base_dir``."""
-    raw = Path(target_str).expanduser()
-    if raw.is_absolute():
-        return raw.resolve()
-    base_resolved = base_dir.resolve()
-    resolved = (base_resolved / raw).resolve()
+def _is_within_root(path: Path, root: Path) -> bool:
     try:
-        resolved.relative_to(base_resolved)
-    except ValueError as exc:
-        raise ParameterValidationError(
-            f"Asset manifest target '{target_str}' escapes manifest root '{base_resolved}'",
-            parameter="manifest_target",
-            value=target_str,
-        ) from exc
-    return resolved
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _validate_manifest_target(
+    target_str: str,
+    base_dir: Path,
+    *,
+    allow_external_paths: bool = False,
+    allowed_roots: tuple[Path, ...] = (),
+) -> Path:
+    """Resolve a manifest target path, confining it to ``base_dir`` / ``allowed_roots`` by default."""
+    raw = Path(target_str).expanduser()
+    base_resolved = base_dir.resolve()
+    resolved = raw.resolve() if raw.is_absolute() else (base_resolved / raw).resolve()
+    if allow_external_paths:
+        return resolved
+    roots = (base_resolved, *(r.resolve() for r in allowed_roots))
+    if any(_is_within_root(resolved, root) for root in roots):
+        return resolved
+    raise ParameterValidationError(
+        f"Asset manifest target '{target_str}' escapes manifest root '{base_resolved}'",
+        parameter="manifest_target",
+        value=target_str,
+    )
 
 
 def load_asset_manifest(manifest_path: str | Path) -> dict[str, Any]:
@@ -262,7 +332,12 @@ def _lookup_manifest_mapping(
     for key in candidates:
         mapped = state.mappings.get(key)
         if mapped is not None:
-            cand = _validate_manifest_target(mapped, base_dir)
+            cand = _validate_manifest_target(
+                mapped,
+                base_dir,
+                allow_external_paths=state.allow_external_paths,
+                allowed_roots=state.allowed_roots,
+            )
             if cand.is_file():
                 return cand
     return None
@@ -307,28 +382,43 @@ def resolve_asset_path(
     # 2. Direct filesystem path
     if p.is_file():
         resolved = p.resolve()
-        record_asset_trace(
-            raw_str,
-            resolved,
-            asset_type=asset_type,
-            status="ok",
-            source_surface=source_surface,
-        )
-        return resolved
-
-    # 3. Relative to base_dir
-    if state is not None and state.base_dir is not None and not p.is_absolute():
-        cand = (state.base_dir / p).expanduser()
-        if cand.is_file():
-            resolved = cand.resolve()
+        direct_allowed = True
+        if (
+            not p.is_absolute()
+            and state is not None
+            and state.base_dir is not None
+            and not state.allow_external_paths
+        ):
+            roots = (
+                state.base_dir.resolve(),
+                *(r.resolve() for r in state.allowed_roots),
+            )
+            direct_allowed = any(_is_within_root(resolved, root) for root in roots)
+        if direct_allowed:
             record_asset_trace(
                 raw_str,
                 resolved,
                 asset_type=asset_type,
-                status="remapped",
+                status="ok",
                 source_surface=source_surface,
             )
             return resolved
+
+    # 3. Relative to base_dir
+    if state is not None and state.base_dir is not None and not p.is_absolute():
+        base_resolved = state.base_dir.resolve()
+        cand = (base_resolved / p).expanduser()
+        if cand.is_file():
+            resolved = cand.resolve()
+            if state.allow_external_paths or _is_within_root(resolved, base_resolved):
+                record_asset_trace(
+                    raw_str,
+                    resolved,
+                    asset_type=asset_type,
+                    status="remapped",
+                    source_surface=source_surface,
+                )
+                return resolved
 
     # 4. Search dirs (context + VIBEWHL_ASSET_DIRS)
     search_dirs: list[Path] = []
@@ -336,34 +426,38 @@ def resolve_asset_path(
         search_dirs.extend(state.search_dirs)
     search_dirs.extend(_env_search_dirs())
 
+    allow_external = bool(state is not None and state.allow_external_paths)
     basename = p.name
     for d in search_dirs:
         if not d.is_dir():
             continue
+        d_resolved = d.resolve()
         if not p.is_absolute():
-            rel_cand = (d / p).expanduser()
+            rel_cand = (d_resolved / p).expanduser()
             if rel_cand.is_file():
                 resolved = rel_cand.resolve()
-                record_asset_trace(
-                    raw_str,
-                    resolved,
-                    asset_type=asset_type,
-                    status="remapped",
-                    source_surface=source_surface,
-                )
-                return resolved
+                if allow_external or _is_within_root(resolved, d_resolved):
+                    record_asset_trace(
+                        raw_str,
+                        resolved,
+                        asset_type=asset_type,
+                        status="remapped",
+                        source_surface=source_surface,
+                    )
+                    return resolved
         if basename:
-            base_cand = d / basename
+            base_cand = d_resolved / basename
             if base_cand.is_file():
                 resolved = base_cand.resolve()
-                record_asset_trace(
-                    raw_str,
-                    resolved,
-                    asset_type=asset_type,
-                    status="remapped",
-                    source_surface=source_surface,
-                )
-                return resolved
+                if allow_external or _is_within_root(resolved, d_resolved):
+                    record_asset_trace(
+                        raw_str,
+                        resolved,
+                        asset_type=asset_type,
+                        status="remapped",
+                        source_surface=source_surface,
+                    )
+                    return resolved
 
     # 5. Missing
     record_asset_trace(
@@ -402,6 +496,8 @@ def asset_resolver_context(
     search_dirs: Sequence[str | Path] | None = None,
     trace: bool = False,
     audit: bool = False,
+    allow_external_paths: bool = False,
+    allowed_roots: Sequence[str | Path] | None = None,
 ) -> Iterator[AssetResolverState]:
     """Activate a scoped runtime asset resolver context via ``contextvars``."""
     resolved_manifest: Path | None = None
@@ -423,6 +519,9 @@ def asset_resolver_context(
             merged_mappings[str(k)] = str(v)
 
     resolved_search = tuple(Path(d).expanduser().resolve() for d in (search_dirs or ()))
+    resolved_allowed = tuple(
+        Path(r).expanduser().resolve() for r in (allowed_roots or ())
+    )
     state = AssetResolverState(
         manifest_path=resolved_manifest,
         base_dir=resolved_base,
@@ -430,6 +529,8 @@ def asset_resolver_context(
         search_dirs=resolved_search,
         trace=bool(trace),
         audit=bool(audit),
+        allow_external_paths=bool(allow_external_paths),
+        allowed_roots=resolved_allowed,
     )
     token = _CURRENT_RESOLVER.set(state)
     try:

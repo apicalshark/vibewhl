@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from vibewhl import SAMPLE_RATE, AudioBuffer, FXChain, measure_true_peak_dbtp
-from vibewhl.core.catalog import effect_catalog
+from vibewhl.assembly.catalog import effect_catalog
 from vibewhl.fx.effects import MultibandBand, lomm, multiband_compressor, soft_clipper
 
 

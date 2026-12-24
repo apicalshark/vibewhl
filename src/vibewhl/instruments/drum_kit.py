@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -11,6 +11,13 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 import numpy as np
 import soxr
 
+from vibewhl.core._asset_resolver import (
+    AssetProviderProtocol,
+    AssetReference,
+    iter_fx_assets,
+    looks_like_filesystem_path,
+    resolve_asset_path,
+)
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.params import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
@@ -1210,6 +1217,11 @@ class DrumKit(ExpressiveInstrumentMixin):
                     "pan": float(getattr(cfg, "pan", 0.0)),
                     "tune_semitones": float(getattr(cfg, "tune_semitones", 0.0)),
                     "has_fx": getattr(cfg, "fx", None) is not None,
+                    "output_bus": getattr(cfg, "output_bus", None),
+                    "sends": {
+                        str(k): float(v)
+                        for k, v in sorted((getattr(cfg, "sends", None) or {}).items())
+                    },
                     "velocity_layers": len(getattr(cfg, "velocity_layers", ()) or ()),
                     "round_robin_count": len(getattr(cfg, "round_robin", ()) or ()),
                 }
@@ -1373,14 +1385,15 @@ class DrumKit(ExpressiveInstrumentMixin):
         allowed_root: str | Path | None = None,
     ) -> DrumKit:
         """Reconstruct a ``DrumKit`` from a ``Preset`` preserving pad configs, velocity layers, and choke groups."""
-        from vibewhl.core.presets import (
-            FXStageSpec,
-            Preset,
+        from vibewhl.core._hooks import get_build_instrument_from_preset_handler
+        from vibewhl.core.presets import FXStageSpec, Preset
+        from vibewhl.fx.presets import build_fx_chain_from_preset
+        from vibewhl.instruments._preset_validation import (
             _validate_preset_paths,
             _validate_preset_source,
-            build_instrument_from_preset,
         )
-        from vibewhl.fx.presets import build_fx_chain_from_preset
+
+        build_instrument_from_preset = get_build_instrument_from_preset_handler()
 
         _validate_preset_paths(
             preset,
@@ -2311,3 +2324,29 @@ class DrumKit(ExpressiveInstrumentMixin):
             for target_bus, gain_db in cfg.sends.items():
                 slot[str(target_bus)] = float(gain_db)
         return out
+
+    def iter_assets(self) -> Iterator[AssetReference]:
+        """Yield external audio, generator, and pad FX assets across all configured drum pads."""
+        pad_configs = getattr(self, "_pad_configs", {}) or {}
+        for cfg in pad_configs.values():
+            for layer in getattr(cfg, "layers", ()) or ():
+                src = getattr(layer, "source", None)
+                if isinstance(src, (str, Path)) and looks_like_filesystem_path(src):
+                    resolved = resolve_asset_path(
+                        src,
+                        asset_type="drums",
+                        source_surface="DrumKit",
+                        must_exist=False,
+                    )
+                    yield AssetReference(
+                        original_path=str(src),
+                        asset_type="drums",
+                        source_surface="DrumKit",
+                        resolved_path=resolved,
+                    )
+                gen = getattr(layer, "generator", None)
+                if gen is not None and isinstance(gen, AssetProviderProtocol):
+                    yield from gen.iter_assets()
+            yield from iter_fx_assets(
+                getattr(cfg, "fx", None), surface_prefix="DrumKit.pad"
+            )

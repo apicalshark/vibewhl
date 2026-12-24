@@ -8,8 +8,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from vibewhl.assembly.presets import build_instrument_from_preset
 from vibewhl.core.buffer import SAMPLE_RATE
-from vibewhl.core.presets import Preset, build_instrument_from_preset
+from vibewhl.core.presets import Preset
 from vibewhl.instruments import sample_library
 from vibewhl.instruments.sample_library import (
     WAVETABLES_DIR,

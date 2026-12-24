@@ -9,7 +9,6 @@ Used across Python and Faust synthesis engines to provide consistent:
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -484,7 +483,3 @@ def compute_tempo_synced_grain_params(
         beats = resolve_tempo_sync_beats(grain_size_note)
         grain_ms = float(np.clip(beats * sec_per_beat * 1000.0, 2.0, 1000.0))
     return density, grain_ms
-
-
-def _unused_math_keep() -> float:
-    return math.pi

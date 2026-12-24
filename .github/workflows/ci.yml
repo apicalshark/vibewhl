@@ -24,6 +24,8 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
+          cache-python: true
+          cache-suffix: lint
 
       - name: Install Python 3.12
         run: uv python install 3.12
@@ -32,10 +34,10 @@ jobs:
         run: uv sync --locked --only-group dev --no-install-project --quiet
 
       - name: Run Ruff lint check
-        run: uv run --no-sync ruff check src tests scripts
+        run: uv run --no-sync ruff check src tests scripts examples
 
       - name: Run Ruff format check
-        run: uv run --no-sync ruff format --check src tests scripts
+        run: uv run --no-sync ruff format --check src tests scripts examples
 
       - name: Run import-linter
         env:
@@ -55,6 +57,8 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
+          cache-python: true
+          cache-suffix: typecheck
 
       - name: Install Python 3.12
         run: uv python install 3.12
@@ -63,7 +67,7 @@ jobs:
         run: uv sync --locked --group dev --quiet
 
       - name: Run mypy
-        run: uv run --no-sync mypy src/vibewhl
+        run: uv run --no-sync mypy src/vibewhl scripts
 
       - name: Run mypy facade check
         run: |
@@ -76,7 +80,7 @@ jobs:
             src/vibewhl/theory/__init__.py
 
   test:
-    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }}, Shard ${{ matrix.shard }}/2)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -84,12 +88,15 @@ jobs:
       matrix:
         os: [ubuntu-latest]
         python-version: ["3.11", "3.12"]
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
+          cache-python: true
+          cache-suffix: test-${{ matrix.python-version }}-shard-${{ matrix.shard }}
 
       - name: Install Python ${{ matrix.python-version }}
         run: uv python install ${{ matrix.python-version }}
@@ -103,6 +110,18 @@ jobs:
           path: soundbanks
           key: soundbanks-generaluser-v1
 
+      - name: Cache Numba JIT artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .numba_cache
+          key: numba-${{ runner.os }}-py${{ matrix.python-version }}-shard${{ matrix.shard }}-${{ hashFiles('uv.lock') }}
+          restore-keys: |
+            numba-${{ runner.os }}-py${{ matrix.python-version }}-shard${{ matrix.shard }}-
+            numba-${{ runner.os }}-py${{ matrix.python-version }}-
+
+      - name: Verify asset checksums (offline)
+        run: uv run --no-sync --python ${{ matrix.python-version }} python scripts/verify_asset_checksums.py
+
       - name: Run doctor check
         env:
           VIBEWHL_ASSETS_DIR: ${{ github.workspace }}/soundbanks
@@ -111,10 +130,13 @@ jobs:
       - name: Run pytest
         env:
           VIBEWHL_ASSETS_DIR: ${{ github.workspace }}/soundbanks
+          NUMBA_CACHE_DIR: ${{ github.workspace }}/.numba_cache
           OMP_NUM_THREADS: "1"
           OPENBLAS_NUM_THREADS: "1"
           NUMBA_NUM_THREADS: "1"
-        run: uv run --no-sync --python ${{ matrix.python-version }} pytest -n auto
+        run: |
+          mapfile -t SHARD_FILES < <(uv run --no-sync --python ${{ matrix.python-version }} python scripts/pytest_shard.py --shard ${{ matrix.shard }} --total 2)
+          uv run --no-sync --python ${{ matrix.python-version }} pytest -n auto "${SHARD_FILES[@]}"
 
   build:
     name: Build & Verify Distributions
@@ -126,6 +148,8 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
+          cache-python: true
+          cache-suffix: build
 
       - name: Install Python 3.12
         run: uv python install 3.12

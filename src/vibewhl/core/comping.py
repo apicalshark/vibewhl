@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from vibewhl.core._asset_resolver import (
+    AssetReference,
+    iter_fx_assets,
+    resolve_asset_path,
+)
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.errors import ParameterValidationError, TypeValidationError
 from vibewhl.core.playlist import AudioClip
@@ -115,6 +122,26 @@ class TakeLane:
         self.comp_regions.append(region)
         self.comp_regions.sort(key=lambda r: (r.start_beat, r.end_beat))
         return region
+
+    def iter_assets(self) -> Iterator[AssetReference]:
+        """Yield external audio and clip FX assets referenced by all takes in this lane."""
+        label = f"TakeLane:{self.name}" if self.name else "TakeLane"
+        for clip in self.takes:
+            src_path = getattr(clip, "source_path", None)
+            if isinstance(src_path, (str, Path)) and src_path:
+                resolved = resolve_asset_path(
+                    src_path,
+                    asset_type="audio",
+                    source_surface=label,
+                    must_exist=False,
+                )
+                yield AssetReference(
+                    original_path=str(src_path),
+                    asset_type="audio",
+                    source_surface=label,
+                    resolved_path=resolved,
+                )
+            yield from iter_fx_assets(getattr(clip, "fx", None), surface_prefix=label)
 
     def validate(self, *, location: str = "take_lane") -> list[ValidationIssue]:
         """Validate take indices and non-overlapping comp regions."""

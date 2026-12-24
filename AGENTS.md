@@ -52,11 +52,13 @@ Read `GLOSSARY.md`, `SPEC.md`, and `reference/README.md` before designing or mod
 
 | Scope | Command | Expected |
 | :--- | :--- | :--- |
-| Lint check | `uv run --no-sync ruff check src tests scripts` | Exit 0 |
-| Format check | `uv run --no-sync ruff format --check src tests scripts` | Exit 0 |
+| Lint check | `uv run --no-sync ruff check src tests scripts examples` | Exit 0 |
+| Format check | `uv run --no-sync ruff format --check src tests scripts examples` | Exit 0 |
 | Import layer DAG check | `PYTHONPATH=src uv run --no-sync lint-imports` | All 3 contracts kept (Exit 0) |
-| Type check | `uv run --no-sync mypy src/vibewhl` | Exit 0 |
-| Pre-commit hooks | `uv run pre-commit run --all-files` | All hooks pass (Exit 0) |
+| Type check | `uv run --no-sync mypy src/vibewhl scripts` | Exit 0 |
+| Asset checksums (offline) | `uv run --no-sync python scripts/verify_asset_checksums.py` | Exit 0 across all registered assets |
+| Pre-commit hooks | `uv run pre-commit run --all-files` | All hooks pass (Ruff, `lint-imports`, `mypy`, Exit 0) |
+| Pytest shard partition | `uv run --no-sync python scripts/pytest_shard.py --shard 1 --total 2` | Prints deterministic shard file list (Exit 0) |
 | Milestone 1 (Core & FX) | `uv run pytest tests/test_core_fx.py` | Pass (`±0.15 LU`, `<= -1.0 dBTP` at 8× `VHQ`, sidechain ducking) |
 | Milestone 2 (Instruments & SFX) | `uv run pytest tests/test_instruments.py` | Pass (SF2 + 5 Faust synths + 8 SFX + 8-bar mix) |
 | Full suite | `uv run pytest` | All tests pass |

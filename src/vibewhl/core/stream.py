@@ -19,6 +19,7 @@ import soxr
 from vibewhl.core._m4a import _safe_ffmpeg_file_arg
 from vibewhl.core.buffer import CHANNELS, SAMPLE_RATE, AudioBuffer, validate_m4a_export
 from vibewhl.core.dither import DitherMode, StreamingDitherer
+from vibewhl.core.errors import DSPExecutionError
 from vibewhl.core.export import ExportFormat, _resolve_bit_depth_subtype
 
 _LOSSLESS_STREAM_FORMATS: frozenset[ExportFormat] = frozenset(
@@ -153,7 +154,7 @@ class AudioStreamReader:
 
     def _open_ffmpeg_pipe(self) -> None:
         if not self._allow_ffmpeg:
-            raise RuntimeError(
+            raise DSPExecutionError(
                 f"Cannot decode {self._path.name!r} natively with Pedalboard; optional host "
                 "'ffmpeg' fallback is disabled by default (ADR 0012). Pass allow_ffmpeg=True "
                 "to opt into host ffmpeg decoding, or use a native format "
@@ -161,7 +162,7 @@ class AudioStreamReader:
             )
         ffmpeg_bin = shutil.which("ffmpeg")
         if ffmpeg_bin is None:
-            raise RuntimeError(
+            raise DSPExecutionError(
                 "Optional host 'ffmpeg' executable not found on PATH; required only for opt-in "
                 ".m4a/.aac decoding on this platform. Ensure 'ffmpeg' is installed and available "
                 "on PATH, or use a native format (WAV, FLAC, AIFF, OGG, MP3)."
@@ -324,7 +325,9 @@ class AudioStreamReader:
             rc = self._proc.wait()
             if rc != 0:
                 err = stderr_bytes.decode("utf-8", errors="replace").strip()
-                raise RuntimeError(f"ffmpeg audio decoding failed (exit {rc}): {err}")
+                raise DSPExecutionError(
+                    f"ffmpeg audio decoding failed (exit {rc}): {err}"
+                )
             return np.zeros((CHANNELS, 0), dtype=np.float32)
 
         interleaved = np.frombuffer(raw_bytes[:usable], dtype="<f4").reshape(
@@ -824,7 +827,7 @@ class AudioStreamWriter:
                 rc = proc.wait()
                 if rc != 0:
                     err = stderr_bytes.decode("utf-8", errors="replace").strip()
-                    raise RuntimeError(
+                    raise DSPExecutionError(
                         f"ffmpeg .m4a encoding failed (exit {rc}): {err}"
                     )
 

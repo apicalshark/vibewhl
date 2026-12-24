@@ -20,19 +20,18 @@ from vibewhl import (
     Synth,
     Timeline,
 )
+from vibewhl.assembly.presets import build_instrument_from_preset
 from vibewhl.core.presets import (
     Preset,
-    build_fx_chain_from_preset,
-    build_instrument_from_preset,
     load_preset,
     pattern_from_preset,
-    preset_from_fx_chain,
     preset_from_instrument,
     preset_from_pattern,
     save_preset,
 )
 from vibewhl.core.timeline import NoteExpression
 from vibewhl.fx.modular import FrequencySplitFX, MidSideFX
+from vibewhl.fx.presets import build_fx_chain_from_preset, preset_from_fx_chain
 from vibewhl.instruments.granular import GranularSynth
 from vibewhl.instruments.parameterized_synths import (
     DrawbarOrgan,

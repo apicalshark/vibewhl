@@ -3,23 +3,37 @@
 from __future__ import annotations
 
 import math
+import threading
+from typing import Any
 
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 
-try:
-    from numba import njit as _njit
-except ImportError:  # pragma: no cover - optional JIT fallback
+_JIT_LOCK = threading.Lock()
+_JIT_KERNEL_CACHE: dict[str, Any] = {}
 
-    def _njit(*_args: object, **_kwargs: object):  # type: ignore[no-untyped-def,no-redef]
-        def _wrap(fn):  # type: ignore[no-untyped-def]
+
+def _get_jit_kernel(fn: Any) -> Any:
+    """Lazily compile a module-level dynamics kernel once with Numba, or fall back to Python."""
+    key = fn.__qualname__
+    cached = _JIT_KERNEL_CACHE.get(key)
+    if cached is not None:
+        return cached
+    with _JIT_LOCK:
+        cached = _JIT_KERNEL_CACHE.get(key)
+        if cached is not None:
+            return cached
+        try:
+            from numba import njit
+        except ImportError:  # pragma: no cover - optional JIT fallback
+            _JIT_KERNEL_CACHE[key] = fn
             return fn
+        compiled = njit(cache=True)(fn)
+        _JIT_KERNEL_CACHE[key] = compiled
+        return compiled
 
-        return _wrap
 
-
-@_njit(cache=True)  # type: ignore[misc]
 def _compressor_kernel(
     left: np.ndarray,
     right: np.ndarray,
@@ -89,7 +103,6 @@ def _compressor_kernel(
     return env_l, env_r
 
 
-@_njit(cache=True)  # type: ignore[misc]
 def _noise_gate_kernel(
     left: np.ndarray,
     right: np.ndarray,
@@ -308,7 +321,8 @@ class StereoCompressor:
             att_coeff = math.exp(-1.0 / (att_s * SAMPLE_RATE))
             rel_coeff = math.exp(-1.0 / (rel_s * SAMPLE_RATE))
             inv_ratio_slope = 1.0 - (1.0 / max(1.0, self.ratio))
-            self._env_l, self._env_r = _compressor_kernel(
+            kernel = _get_jit_kernel(_compressor_kernel)
+            self._env_l, self._env_r = kernel(
                 x[0],
                 x[1],
                 out_l,
@@ -556,7 +570,8 @@ class StereoNoiseGate:
             rel_coeff = math.exp(-1.0 / (rel_s * SAMPLE_RATE))
             det_rel_coeff = math.exp(-1.0 / (0.015 * SAMPLE_RATE))
             ratio_minus_one = max(0.0, self.ratio - 1.0)
-            self._env_l, self._env_r, self._gain_l, self._gain_r = _noise_gate_kernel(
+            kernel = _get_jit_kernel(_noise_gate_kernel)
+            self._env_l, self._env_r, self._gain_l, self._gain_r = kernel(
                 x[0],
                 x[1],
                 out_l,

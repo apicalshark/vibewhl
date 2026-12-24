@@ -44,8 +44,3 @@ FAUST_TRUE_STEREO_WIDTH_DEF = (
     "    s = raw_s * (2.0 * w) + decor * (0.25 * w);\n"
     "};"
 )
-
-
-def with_true_stereo_width(dsp_code: str) -> str:
-    """Append the `_ms_width_stereo(l, r, w)` true-stereo Mid/Side width helper to a DSP string."""
-    return dsp_code.rstrip() + "\n" + FAUST_TRUE_STEREO_WIDTH_DEF + "\n"

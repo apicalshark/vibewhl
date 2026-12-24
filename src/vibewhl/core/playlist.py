@@ -179,14 +179,6 @@ def _seconds_to_beats(timeline: Timeline, seconds: float) -> float:
 _MAX_WARP_SAMPLES: int = (
     SAMPLE_RATE * 1800
 )  # 30 minutes at 48 kHz (~659 MiB stereo float32)
-_VALID_WARP_MODES: tuple[str, ...] = (
-    "beats",
-    "tones",
-    "texture",
-    "complex",
-    "complex_pro",
-    "repitch",
-)
 WarpMode = Literal["beats", "tones", "texture", "complex", "complex_pro", "repitch"]
 
 

@@ -371,3 +371,63 @@ def test_sfx_template_and_scaffold_session_default_filename(tmp_path: Path) -> N
     out = scaffold_session(tmp_path, template="sfx")
     assert out.name == "song.py"
     assert out.is_file()
+
+
+@pytest.mark.parametrize(
+    ("core_mod_name", "symbol", "canonical_mod_name"),
+    [
+        ("vibewhl.core.presets", "_build_chain_from_specs", "vibewhl.fx.presets"),
+        ("vibewhl.core.presets", "_fx_chain_to_specs", "vibewhl.fx.presets"),
+        (
+            "vibewhl.core.presets",
+            "_validate_preset_paths",
+            "vibewhl.instruments._preset_validation",
+        ),
+        (
+            "vibewhl.core.presets",
+            "_validate_preset_source",
+            "vibewhl.instruments._preset_validation",
+        ),
+        ("vibewhl.core.presets", "build_fx_chain_from_preset", "vibewhl.fx.presets"),
+        (
+            "vibewhl.core.presets",
+            "build_instrument_from_preset",
+            "vibewhl.assembly.presets",
+        ),
+        ("vibewhl.core.presets", "fx_chain_to_specs", "vibewhl.fx.presets"),
+        ("vibewhl.core.presets", "preset_from_fx_chain", "vibewhl.fx.presets"),
+        ("vibewhl.core.catalog", "CATALOG_EFFECT_KINDS", "vibewhl.assembly.catalog"),
+        ("vibewhl.core.catalog", "effect_catalog", "vibewhl.assembly.catalog"),
+        ("vibewhl.core.catalog", "export_catalog", "vibewhl.assembly.catalog"),
+        ("vibewhl.core.catalog", "instrument_catalog", "vibewhl.assembly.catalog"),
+        ("vibewhl.core.catalog", "midi_fx_catalog", "vibewhl.assembly.catalog"),
+        ("vibewhl.core.catalog", "soundbank_catalog", "vibewhl.assembly.catalog"),
+        ("vibewhl.core.registry", "InstrumentRegistry", "vibewhl.assembly.registry"),
+        (
+            "vibewhl.core.registry",
+            "get_instrument_registry",
+            "vibewhl.assembly.registry",
+        ),
+        ("vibewhl.core.workflow", "create_studio_session", "vibewhl.assembly.workflow"),
+    ],
+)
+def test_deprecated_core_shims_warn_without_caching_and_match_canonical(
+    core_mod_name: str,
+    symbol: str,
+    canonical_mod_name: str,
+) -> None:
+    core_mod = importlib.import_module(core_mod_name)
+    canonical_mod = importlib.import_module(canonical_mod_name)
+    expected = getattr(canonical_mod, symbol)
+
+    # First access must warn and NOT cache in module __dict__
+    with pytest.warns(DeprecationWarning, match=re.escape(canonical_mod_name)) as rec1:
+        val1 = getattr(core_mod, symbol)
+    assert val1 is expected
+    assert any("v0.4.0" in str(w.message) for w in rec1)
+    assert symbol not in vars(core_mod)
+
+    # Second access must warn again
+    with pytest.warns(DeprecationWarning, match=r"v0\.4\.0"):
+        val2 = getattr(core_mod, symbol)
+    assert val2 is expected

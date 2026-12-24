@@ -9,6 +9,9 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 from vibewhl.assembly._hooks import register_dawproject_handlers
+from vibewhl.core._hooks import (
+    register_build_instrument_from_preset_handler as _register_build_instrument_from_preset_handler,
+)
 
 if TYPE_CHECKING:
     from vibewhl.assembly.asset_bundle import (
@@ -88,7 +91,14 @@ def _lazy_import_dawproject(*args: Any, **kwargs: Any) -> Any:
     return import_dawproject(*args, **kwargs)
 
 
+def _lazy_build_instrument_from_preset(*args: Any, **kwargs: Any) -> Any:
+    from vibewhl.assembly.presets import build_instrument_from_preset
+
+    return build_instrument_from_preset(*args, **kwargs)
+
+
 register_dawproject_handlers(_lazy_export_dawproject, _lazy_import_dawproject)
+_register_build_instrument_from_preset_handler(_lazy_build_instrument_from_preset)
 
 _LAZY_IMPORTS: dict[str, str] = {
     "Bus": "vibewhl.assembly.session",

@@ -89,6 +89,7 @@ def _stage_and_publish_render_outputs(
     wildcard_project: str = "mix",
     wildcard_tempo: float = 120.0,
     wildcard_variant: str = "",
+    export_date: str | None = None,
 ) -> _PublishedRenderOutputs:
     """Stage stems, mix outputs, and reports concurrently and publish atomically."""
     out_root.mkdir(parents=True, exist_ok=True)
@@ -184,6 +185,7 @@ def _stage_and_publish_render_outputs(
                         track=s_name,
                         variant=wildcard_variant,
                         tempo=wildcard_tempo,
+                        date=export_date or "",
                         format="wav",
                         samplerate=mix_mastered.sample_rate,
                         bitdepth=format_bitdepth(stem_subtype),
@@ -226,6 +228,7 @@ def _stage_and_publish_render_outputs(
                             bus=b_name,
                             variant=wildcard_variant,
                             tempo=wildcard_tempo,
+                            date=export_date or "",
                             format="wav",
                             samplerate=mix_mastered.sample_rate,
                             bitdepth=format_bitdepth(stem_subtype),

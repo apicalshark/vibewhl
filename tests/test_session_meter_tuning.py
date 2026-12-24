@@ -9,13 +9,13 @@ import numpy as np
 import pytest
 import soundfile as sf
 
+from vibewhl.assembly.workflow import create_studio_session
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.meter import MeterChange, MeterMap
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.playlist import PatternClip, render_instrument_notes
 from vibewhl.core.session import Session
 from vibewhl.core.timeline import NoteEvent, Timeline
-from vibewhl.core.workflow import create_studio_session
 from vibewhl.instruments.faust_synths import Synth
 from vibewhl.instruments.sfz import SFZInstrument
 from vibewhl.instruments.wavetable import WavetableSynth

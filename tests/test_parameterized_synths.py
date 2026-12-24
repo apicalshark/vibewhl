@@ -17,7 +17,7 @@ from vibewhl import (
     Synth,
     Timeline,
 )
-from vibewhl.core.catalog import instrument_catalog
+from vibewhl.assembly.catalog import instrument_catalog
 from vibewhl.instruments import clear_faust_compile_cache, faust_compile_cache_stats
 from vibewhl.instruments.parameterized_synths import (
     FM_ALGORITHMS,

@@ -1,6 +1,6 @@
 # Architecture Decision Records (ADRs)
 
-> Note: ADR `0004` was intentionally skipped during early numbering; records run from `0001`–`0003` and `0005`–`0019`.
+> Note: ADR `0004` was intentionally skipped during early numbering; records run from `0001`–`0003` and `0005`–`0024`.
 
 | ADR | Status | Title |
 | --- | --- | --- |
@@ -23,3 +23,8 @@
 | [0017-streaming-audio-io-and-track-freeze-caching.md](0017-streaming-audio-io-and-track-freeze-caching.md) | Accepted (Retroactive) | Streaming Audio I/O & Track Freeze Content-Addressed Caching |
 | [0018-elastic-warp-and-audio-restoration-dsp.md](0018-elastic-warp-and-audio-restoration-dsp.md) | Accepted (Retroactive) | Elastic Audio Time-Warping & Audio Restoration DSP |
 | [0019-score-interchange-and-audio-transcription.md](0019-score-interchange-and-audio-transcription.md) | Accepted (Retroactive) | Score Interchange (MusicXML/ABC) & Audio-to-MIDI Transcription |
+| [0020-fx-and-racks.md](0020-fx-and-racks.md) | Accepted (Retroactive) | FX Ecosystem, Spatial/Spectral Processing, Linear-Phase EQ, and Racks |
+| [0021-synthesis-engines.md](0021-synthesis-engines.md) | Accepted (Retroactive) | Synthesis Engines, Multi-Frame Wavetables, and Per-Note Expression |
+| [0022-mixing-and-comping.md](0022-mixing-and-comping.md) | Accepted (Retroactive) | Mixing Console Ergonomics, Multi-Out Routing, Comping, and Stem Workflows |
+| [0023-asset-and-batch-delivery.md](0023-asset-and-batch-delivery.md) | Accepted (Retroactive) | Portable Asset Bundling, Runtime Relinking, Delivery Presets, and Batch Render Queue |
+| [0024-typed-errors-and-export-metadata.md](0024-typed-errors-and-export-metadata.md) | Accepted (Retroactive) | Typed Error Hierarchy, Pure-Python Export Metadata, and Archive Security |

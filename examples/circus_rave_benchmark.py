@@ -43,6 +43,12 @@ from vibewhl import (
     note_to_midi,
 )
 from vibewhl.core.timeline import sustain_pedal_events
+from vibewhl.fx.studio_chains import (
+    de_harsh_eq,
+    ducked_dark_echo,
+    get_track_chain,
+    goal_knob,
+)
 from vibewhl.instruments.foley import (
     boing,
     cartoon_pop,
@@ -59,12 +65,6 @@ from vibewhl.instruments.foley import (
     squeaky_toy,
     white_noise_downlifter,
     white_noise_riser,
-)
-from vibewhl.fx.studio_chains import (
-    de_harsh_eq,
-    ducked_dark_echo,
-    get_track_chain,
-    goal_knob,
 )
 
 BPM = 185.0
@@ -206,7 +206,12 @@ def _circus_riff_melody(start_bar: int, transpose: int = 0) -> list[NoteEvent]:
     ]
     # Sparkling, front-and-center Happy Hardcore / J-Core register (silky de-harshed synths!)
     return [
-        NoteEvent(pitch=note_to_midi(p) + transpose, start_beat=b(start_bar + bo, bt), duration_beats=dur, velocity=vel)
+        NoteEvent(
+            pitch=note_to_midi(p) + transpose,
+            start_beat=b(start_bar + bo, bt),
+            duration_beats=dur,
+            velocity=vel,
+        )
         for bo, bt, p, dur, vel in raw
     ]
 
@@ -354,7 +359,12 @@ def _chorus_melody(start_bar: int, transpose: int = 0) -> list[NoteEvent]:
     ]
     # Sparkling, front-and-center Happy Hardcore / J-Core register (silky de-harshed synths!)
     return [
-        NoteEvent(pitch=note_to_midi(p) + transpose, start_beat=b(start_bar + bo, bt), duration_beats=dur, velocity=vel)
+        NoteEvent(
+            pitch=note_to_midi(p) + transpose,
+            start_beat=b(start_bar + bo, bt),
+            duration_beats=dur,
+            velocity=vel,
+        )
         for bo, bt, p, dur, vel in raw
     ]
 
@@ -373,7 +383,11 @@ def _add_chord_stabs(
     voicing = ch.voicing(octave=octave, spread=False)
     for bt in beats:
         for p in voicing:
-            target.append(NoteEvent(pitch=p, start_beat=b(bar, bt), duration_beats=dur, velocity=vel))
+            target.append(
+                NoteEvent(
+                    pitch=p, start_beat=b(bar, bt), duration_beats=dur, velocity=vel
+                )
+            )
 
 
 def main() -> None:
@@ -391,19 +405,27 @@ def main() -> None:
     # =========================================================================
     kick_notes: list[NoteEvent] = []
     drums_notes: list[NoteEvent] = []  # Snare, hats, claps, perc (non-kick)
-    cymbal_wall_notes: list[NoteEvent] = []  # Dedicated Final Chorus + Outro ride/crash wall
-    v2_drums_notes: list[NoteEvent] = []  # Verse 2 half-time drums (routed to Tape Stop bus!)
+    cymbal_wall_notes: list[
+        NoteEvent
+    ] = []  # Dedicated Final Chorus + Outro ride/crash wall
+    v2_drums_notes: list[
+        NoteEvent
+    ] = []  # Verse 2 half-time drums (routed to Tape Stop bus!)
 
     sub_bass_notes: list[NoteEvent] = []
     grit_bass_notes: list[NoteEvent] = []
     pluck_bass_notes: list[NoteEvent] = []
-    v2_sub_notes: list[NoteEvent] = []  # Verse 2 slow sine sub (routed to Tape Stop bus!)
+    v2_sub_notes: list[
+        NoteEvent
+    ] = []  # Verse 2 slow sine sub (routed to Tape Stop bus!)
 
     supersaw_chords_notes: list[NoteEvent] = []
     circus_lead_notes: list[NoteEvent] = []
     lead_l_notes: list[NoteEvent] = []  # Bright Pulse/Square Lead (L)
     lead_r_notes: list[NoteEvent] = []  # Thick Formant Saw Lead (R)
-    screaming_lead_notes: list[NoteEvent] = []  # Final Chorus + Outro D6 screaming layer
+    screaming_lead_notes: list[
+        NoteEvent
+    ] = []  # Final Chorus + Outro D6 screaming layer
 
     staccato_piano_notes: list[NoteEvent] = []
     sustain_piano_notes: list[NoteEvent] = []
@@ -426,7 +448,13 @@ def main() -> None:
     # SECTION 1: INTRO (Bars 0-7 | Db Major | Energy 95% -> 30%)
     # =========================================================================
     # Cold open: 0.5s warm low-Q metal friction riser landing squarely on Bar 0 Beat 1
-    place(sfx_front, metal_friction_riser(0.50), tl, b(0, 0.0) - (0.50 / tl.seconds_per_beat), gain=0.72)
+    place(
+        sfx_front,
+        metal_friction_riser(0.50),
+        tl,
+        b(0, 0.0) - (0.50 / tl.seconds_per_beat),
+        gain=0.72,
+    )
 
     intro_chords = ["Gb", "Ab", "F7/A", "Bbm", "Gb", "Ab", "F7/A", "Bbm"]
     for i, sym in enumerate(intro_chords):
@@ -438,24 +466,91 @@ def main() -> None:
 
         # 4-on-the-floor Hardcore Kick + Off-beat Open Hi-hat + Snare 2 & 4
         for bt in beats_active:
-            kick_notes.append(NoteEvent(pitch=KICK, start_beat=b(bar, bt), duration_beats=0.25, velocity=124))
-            drums_notes.append(NoteEvent(pitch=OHH, start_beat=b(bar, bt + 0.5), duration_beats=0.25, velocity=102))
+            kick_notes.append(
+                NoteEvent(
+                    pitch=KICK, start_beat=b(bar, bt), duration_beats=0.25, velocity=124
+                )
+            )
+            drums_notes.append(
+                NoteEvent(
+                    pitch=OHH,
+                    start_beat=b(bar, bt + 0.5),
+                    duration_beats=0.25,
+                    velocity=102,
+                )
+            )
         if not is_last:
-            drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, 1.0), duration_beats=0.25, velocity=114))
-            drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, 3.0), duration_beats=0.25, velocity=118))
+            drums_notes.append(
+                NoteEvent(
+                    pitch=SNARE,
+                    start_beat=b(bar, 1.0),
+                    duration_beats=0.25,
+                    velocity=114,
+                )
+            )
+            drums_notes.append(
+                NoteEvent(
+                    pitch=SNARE,
+                    start_beat=b(bar, 3.0),
+                    duration_beats=0.25,
+                    velocity=118,
+                )
+            )
             if i == 3:
-                drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, 3.5), duration_beats=0.20, velocity=112))
-                drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, 3.75), duration_beats=0.20, velocity=120))
+                drums_notes.append(
+                    NoteEvent(
+                        pitch=SNARE,
+                        start_beat=b(bar, 3.5),
+                        duration_beats=0.20,
+                        velocity=112,
+                    )
+                )
+                drums_notes.append(
+                    NoteEvent(
+                        pitch=SNARE,
+                        start_beat=b(bar, 3.75),
+                        duration_beats=0.20,
+                        velocity=120,
+                    )
+                )
         else:
-            drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, 1.0), duration_beats=0.25, velocity=116))
+            drums_notes.append(
+                NoteEvent(
+                    pitch=SNARE,
+                    start_beat=b(bar, 1.0),
+                    duration_beats=0.25,
+                    velocity=116,
+                )
+            )
         if i in (0, 4):
-            drums_notes.append(NoteEvent(pitch=CRASH, start_beat=b(bar, 0.0), duration_beats=1.5, velocity=118))
+            drums_notes.append(
+                NoteEvent(
+                    pitch=CRASH,
+                    start_beat=b(bar, 0.0),
+                    duration_beats=1.5,
+                    velocity=118,
+                )
+            )
 
         # Off-beat Sidechain Bass (Sub + Gritty Saw)
         offbeats = (0.5, 1.5) if is_last else (0.5, 1.5, 2.5, 3.5)
         for ob in offbeats:
-            sub_bass_notes.append(NoteEvent(pitch=bass_p, start_beat=b(bar, ob), duration_beats=0.44, velocity=120))
-            grit_bass_notes.append(NoteEvent(pitch=bass_p + 12, start_beat=b(bar, ob), duration_beats=0.42, velocity=112))
+            sub_bass_notes.append(
+                NoteEvent(
+                    pitch=bass_p,
+                    start_beat=b(bar, ob),
+                    duration_beats=0.44,
+                    velocity=120,
+                )
+            )
+            grit_bass_notes.append(
+                NoteEvent(
+                    pitch=bass_p + 12,
+                    start_beat=b(bar, ob),
+                    duration_beats=0.42,
+                    velocity=112,
+                )
+            )
 
         # Hyper-Unison Supersaw Chords
         _add_chord_stabs(
@@ -473,16 +568,34 @@ def main() -> None:
 
     # Intro Bar 8 (bar 7) beats 3-4: Cartoon Pop + Reverse Impact into Verse 1
     place(sfx_front, cartoon_pop(0.14), tl, b(7, 2.75), gain=0.95)
-    place(sfx_front, reverse_suck(0.36, root_midi=note_to_midi("Bb2")), tl, b(7, 2.90), gain=0.90)
+    place(
+        sfx_front,
+        reverse_suck(0.36, root_midi=note_to_midi("Bb2")),
+        tl,
+        b(7, 2.90),
+        gain=0.90,
+    )
 
     # =========================================================================
     # SECTION 2: VERSE 1 (Bars 8-23 | Bb Minor | Energy 65% -> 75%)
     # =========================================================================
     v1_chords = [
-        "Bbm", "Gb", "Ab", "Db",
-        "Bbm", "Gb", "F7", "Bbm",
-        "Bbm", "Gb", "Ab", "Db",
-        "Gb", "Ab", "F7", "Bbm",
+        "Bbm",
+        "Gb",
+        "Ab",
+        "Db",
+        "Bbm",
+        "Gb",
+        "F7",
+        "Bbm",
+        "Bbm",
+        "Gb",
+        "Ab",
+        "Db",
+        "Gb",
+        "Ab",
+        "F7",
+        "Bbm",
     ]
     for i, sym in enumerate(v1_chords):
         bar = V1_BAR + i
@@ -494,43 +607,167 @@ def main() -> None:
         # Tight mechanical 4-on-the-floor kick & dry snare
         for bt in (0.0, 1.0, 2.0, 3.0):
             if bt < max_bt:
-                kick_notes.append(NoteEvent(pitch=KICK, start_beat=b(bar, bt), duration_beats=0.22, velocity=116))
+                kick_notes.append(
+                    NoteEvent(
+                        pitch=KICK,
+                        start_beat=b(bar, bt),
+                        duration_beats=0.22,
+                        velocity=116,
+                    )
+                )
         if not is_last:
-            drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, 1.0), duration_beats=0.20, velocity=108))
-            drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, 3.0), duration_beats=0.20, velocity=112))
+            drums_notes.append(
+                NoteEvent(
+                    pitch=SNARE,
+                    start_beat=b(bar, 1.0),
+                    duration_beats=0.20,
+                    velocity=108,
+                )
+            )
+            drums_notes.append(
+                NoteEvent(
+                    pitch=SNARE,
+                    start_beat=b(bar, 3.0),
+                    duration_beats=0.20,
+                    velocity=112,
+                )
+            )
             if i >= 8:
                 # Bars 9-16 of Verse 1: continuous 16th Closed Hi-hat with groove accents
                 for step in range(16):
                     bt = step * 0.25
                     vel = 104 if step % 4 == 0 else (86 if step % 2 == 0 else 64)
-                    drums_notes.append(NoteEvent(pitch=CHH, start_beat=b(bar, bt), duration_beats=0.12, velocity=vel))
+                    drums_notes.append(
+                        NoteEvent(
+                            pitch=CHH,
+                            start_beat=b(bar, bt),
+                            duration_beats=0.12,
+                            velocity=vel,
+                        )
+                    )
             else:
                 # Bars 1-8: crisp off-beat hat accents + playful 16th ghost hat skips in bars 5-8
                 for bt in (0.5, 1.5, 2.5, 3.5):
-                    drums_notes.append(NoteEvent(pitch=CHH, start_beat=b(bar, bt), duration_beats=0.12, velocity=82))
+                    drums_notes.append(
+                        NoteEvent(
+                            pitch=CHH,
+                            start_beat=b(bar, bt),
+                            duration_beats=0.12,
+                            velocity=82,
+                        )
+                    )
                 if i >= 4:
                     for bt in (0.75, 2.25, 2.75):
-                        drums_notes.append(NoteEvent(pitch=CHH, start_beat=b(bar, bt), duration_beats=0.10, velocity=68))
+                        drums_notes.append(
+                            NoteEvent(
+                                pitch=CHH,
+                                start_beat=b(bar, bt),
+                                duration_beats=0.10,
+                                velocity=68,
+                            )
+                        )
             # Crisp percussion micro-fills at Verse 1 bars 4, 8, and 12 (snare/clap/rim turnaround!)
             if i == 3:
-                drums_notes.append(NoteEvent(pitch=PERC, start_beat=b(bar, 2.50), duration_beats=0.12, velocity=92))
-                drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, 3.50), duration_beats=0.12, velocity=98))
-                drums_notes.append(NoteEvent(pitch=CLAP, start_beat=b(bar, 3.75), duration_beats=0.12, velocity=108))
+                drums_notes.append(
+                    NoteEvent(
+                        pitch=PERC,
+                        start_beat=b(bar, 2.50),
+                        duration_beats=0.12,
+                        velocity=92,
+                    )
+                )
+                drums_notes.append(
+                    NoteEvent(
+                        pitch=SNARE,
+                        start_beat=b(bar, 3.50),
+                        duration_beats=0.12,
+                        velocity=98,
+                    )
+                )
+                drums_notes.append(
+                    NoteEvent(
+                        pitch=CLAP,
+                        start_beat=b(bar, 3.75),
+                        duration_beats=0.12,
+                        velocity=108,
+                    )
+                )
             elif i == 7:
-                drums_notes.append(NoteEvent(pitch=PERC, start_beat=b(bar, 2.25), duration_beats=0.12, velocity=90))
-                drums_notes.append(NoteEvent(pitch=PERC, start_beat=b(bar, 2.50), duration_beats=0.12, velocity=96))
-                drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, 3.50), duration_beats=0.10, velocity=106))
-                drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, 3.75), duration_beats=0.10, velocity=114))
-                drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, 3.875), duration_beats=0.10, velocity=120))
+                drums_notes.append(
+                    NoteEvent(
+                        pitch=PERC,
+                        start_beat=b(bar, 2.25),
+                        duration_beats=0.12,
+                        velocity=90,
+                    )
+                )
+                drums_notes.append(
+                    NoteEvent(
+                        pitch=PERC,
+                        start_beat=b(bar, 2.50),
+                        duration_beats=0.12,
+                        velocity=96,
+                    )
+                )
+                drums_notes.append(
+                    NoteEvent(
+                        pitch=SNARE,
+                        start_beat=b(bar, 3.50),
+                        duration_beats=0.10,
+                        velocity=106,
+                    )
+                )
+                drums_notes.append(
+                    NoteEvent(
+                        pitch=SNARE,
+                        start_beat=b(bar, 3.75),
+                        duration_beats=0.10,
+                        velocity=114,
+                    )
+                )
+                drums_notes.append(
+                    NoteEvent(
+                        pitch=SNARE,
+                        start_beat=b(bar, 3.875),
+                        duration_beats=0.10,
+                        velocity=120,
+                    )
+                )
             elif i == 11:
                 for idx_f, (bt_f, pad_f, vel_f) in enumerate(
-                    ((3.25, PERC, 96), (3.50, SNARE, 106), (3.625, CLAP, 102), (3.75, SNARE, 116))
+                    (
+                        (3.25, PERC, 96),
+                        (3.50, SNARE, 106),
+                        (3.625, CLAP, 102),
+                        (3.75, SNARE, 116),
+                    )
                 ):
-                    drums_notes.append(NoteEvent(pitch=pad_f, start_beat=b(bar, bt_f), duration_beats=0.10, velocity=vel_f + idx_f))
+                    drums_notes.append(
+                        NoteEvent(
+                            pitch=pad_f,
+                            start_beat=b(bar, bt_f),
+                            duration_beats=0.10,
+                            velocity=vel_f + idx_f,
+                        )
+                    )
         else:
-            drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, 1.0), duration_beats=0.20, velocity=114))
+            drums_notes.append(
+                NoteEvent(
+                    pitch=SNARE,
+                    start_beat=b(bar, 1.0),
+                    duration_beats=0.20,
+                    velocity=114,
+                )
+            )
             for step in range(8):
-                drums_notes.append(NoteEvent(pitch=CHH, start_beat=b(bar, step * 0.25), duration_beats=0.12, velocity=92))
+                drums_notes.append(
+                    NoteEvent(
+                        pitch=CHH,
+                        start_beat=b(bar, step * 0.25),
+                        duration_beats=0.12,
+                        velocity=92,
+                    )
+                )
 
         # Tight Staccato Pluck Bass: evolving 16th-note syncopation + playful turnaround licks!
         bass_pat = (
@@ -542,11 +779,25 @@ def main() -> None:
             if bt < max_bt:
                 oct_up = 12 if bt in (0.75, 2.25, 2.75) else 0
                 vel_b = 114 if bt in (0.0, 1.5, 2.0) else 98
-                pluck_bass_notes.append(NoteEvent(pitch=bass_p + oct_up, start_beat=b(bar, bt), duration_beats=0.18, velocity=vel_b))
+                pluck_bass_notes.append(
+                    NoteEvent(
+                        pitch=bass_p + oct_up,
+                        start_beat=b(bar, bt),
+                        duration_beats=0.18,
+                        velocity=vel_b,
+                    )
+                )
         # Playful 16th-note bass pickup licks at bars 3, 7, 11!
         if i in (2, 6, 10):
             for bt_l, semi in ((3.25, 3), (3.50, 5), (3.75, 7)):
-                pluck_bass_notes.append(NoteEvent(pitch=bass_p + semi, start_beat=b(bar, bt_l), duration_beats=0.16, velocity=102))
+                pluck_bass_notes.append(
+                    NoteEvent(
+                        pitch=bass_p + semi,
+                        start_beat=b(bar, bt_l),
+                        duration_beats=0.16,
+                        velocity=102,
+                    )
+                )
 
         # Release-Cut Staccato Piano: evolving 16th-note syncopated chords & ghost accents!
         if i < 4:
@@ -563,7 +814,14 @@ def main() -> None:
                     continue
                 is_ghost = bt in (0.25, 1.75, 2.25, 3.75)
                 for p in voicing:
-                    staccato_piano_notes.append(NoteEvent(pitch=p + (12 if bt == 3.75 else 0), start_beat=b(bar, bt), duration_beats=0.15, velocity=92 if is_ghost else 108))
+                    staccato_piano_notes.append(
+                        NoteEvent(
+                            pitch=p + (12 if bt == 3.75 else 0),
+                            start_beat=b(bar, bt),
+                            duration_beats=0.15,
+                            velocity=92 if is_ghost else 108,
+                        )
+                    )
 
         # Chopped / Stutter Electric Guitar alternating L / R in 16th/32nd gated riffs
         gtr_voicing = [bass_p + 12, bass_p + 19]  # Power chord 5th
@@ -571,89 +829,249 @@ def main() -> None:
             for bt in (0.0, 0.25, 0.5, 1.0, 1.25, 1.5):
                 if bt < max_bt:
                     for p in gtr_voicing:
-                        guitar_l_notes.append(NoteEvent(pitch=p, start_beat=b(bar, bt), duration_beats=0.22, velocity=104))
+                        guitar_l_notes.append(
+                            NoteEvent(
+                                pitch=p,
+                                start_beat=b(bar, bt),
+                                duration_beats=0.22,
+                                velocity=104,
+                            )
+                        )
             for bt in (2.0, 2.25, 2.5, 3.0, 3.25):
                 if bt < max_bt:
                     for p in gtr_voicing:
-                        guitar_r_notes.append(NoteEvent(pitch=p, start_beat=b(bar, bt), duration_beats=0.22, velocity=104))
+                        guitar_r_notes.append(
+                            NoteEvent(
+                                pitch=p,
+                                start_beat=b(bar, bt),
+                                duration_beats=0.22,
+                                velocity=104,
+                            )
+                        )
         else:
             for bt in (0.0, 0.25, 0.5, 0.75, 1.0, 1.5):
                 if bt < max_bt:
                     for p in gtr_voicing:
-                        guitar_r_notes.append(NoteEvent(pitch=p, start_beat=b(bar, bt), duration_beats=0.22, velocity=104))
+                        guitar_r_notes.append(
+                            NoteEvent(
+                                pitch=p,
+                                start_beat=b(bar, bt),
+                                duration_beats=0.22,
+                                velocity=104,
+                            )
+                        )
             if i >= 8 and not is_last:
                 for bt in (2.0, 2.25, 2.5, 2.75, 3.0, 3.25):
                     for p in gtr_voicing:
-                        guitar_l_notes.append(NoteEvent(pitch=p, start_beat=b(bar, bt), duration_beats=0.22, velocity=106))
+                        guitar_l_notes.append(
+                            NoteEvent(
+                                pitch=p,
+                                start_beat=b(bar, bt),
+                                duration_beats=0.22,
+                                velocity=106,
+                            )
+                        )
 
         # Calliope / Circus Organ cheeky offbeat accents on odd bars (warm mid octave)
         if i in (1, 3, 5, 7, 9, 11, 13):
-            calliope_notes.append(NoteEvent(pitch=voicing[-1], start_beat=b(bar, 1.5), duration_beats=0.25, velocity=92))
-            calliope_notes.append(NoteEvent(pitch=voicing[0], start_beat=b(bar, 2.0), duration_beats=0.25, velocity=96))
+            calliope_notes.append(
+                NoteEvent(
+                    pitch=voicing[-1],
+                    start_beat=b(bar, 1.5),
+                    duration_beats=0.25,
+                    velocity=92,
+                )
+            )
+            calliope_notes.append(
+                NoteEvent(
+                    pitch=voicing[0],
+                    start_beat=b(bar, 2.0),
+                    duration_beats=0.25,
+                    velocity=96,
+                )
+            )
 
         # Bars 9-16 of Verse 1: fast 8-Bit Square Arpeggio (16th notes, bright crisp octave!)
         if i >= 8:
-            arp_notes = [voicing[0] + 12, voicing[1] + 12, voicing[-1] + 12, voicing[0] + 24]
+            arp_notes = [
+                voicing[0] + 12,
+                voicing[1] + 12,
+                voicing[-1] + 12,
+                voicing[0] + 24,
+            ]
             steps = 8 if is_last else 16
             for step in range(steps):
                 chiptune_arp_notes.append(
-                    NoteEvent(pitch=arp_notes[step % len(arp_notes)], start_beat=b(bar, step * 0.25), duration_beats=0.20, velocity=90)
+                    NoteEvent(
+                        pitch=arp_notes[step % len(arp_notes)],
+                        start_beat=b(bar, step * 0.25),
+                        duration_beats=0.20,
+                        velocity=90,
+                    )
                 )
 
     # Verse 1 Dual Leads: snappy Denpa melodic phrases leaving 2-bar gaps for Cartoon SFX!
     v1_melody = [
         # Phrase 1 (Bars 8-9 -> Slide Whistle UP gap at bar 9 beats 3-4)
-        (0, 0.0, "Bb4", 0.45, 112), (0, 0.5, "Db5", 0.45, 114), (0, 1.0, "F5", 0.45, 118),
-        (0, 1.5, "Eb5", 0.23, 110), (0, 1.75, "Db5", 0.23, 112),
-        (0, 2.0, "C5", 0.45, 110), (0, 2.5, "Bb4", 0.45, 110), (0, 3.0, "Gb4", 0.45, 108), (0, 3.5, "Bb4", 0.45, 112),
-        (1, 0.0, "Db5", 0.45, 116), (1, 0.5, "Bb4", 0.45, 112), (1, 1.0, "Gb5", 0.45, 120),
-        (1, 1.5, "F5", 0.45, 116), (1, 2.0, "Db5", 0.65, 114),
+        (0, 0.0, "Bb4", 0.45, 112),
+        (0, 0.5, "Db5", 0.45, 114),
+        (0, 1.0, "F5", 0.45, 118),
+        (0, 1.5, "Eb5", 0.23, 110),
+        (0, 1.75, "Db5", 0.23, 112),
+        (0, 2.0, "C5", 0.45, 110),
+        (0, 2.5, "Bb4", 0.45, 110),
+        (0, 3.0, "Gb4", 0.45, 108),
+        (0, 3.5, "Bb4", 0.45, 112),
+        (1, 0.0, "Db5", 0.45, 116),
+        (1, 0.5, "Bb4", 0.45, 112),
+        (1, 1.0, "Gb5", 0.45, 120),
+        (1, 1.5, "F5", 0.45, 116),
+        (1, 2.0, "Db5", 0.65, 114),
         # Phrase 2 (Bars 10-11 -> Boing gap at bar 11 beats 3-4)
-        (2, 0.0, "Eb5", 0.45, 116), (2, 0.5, "Db5", 0.45, 114), (2, 1.0, "C5", 0.45, 112), (2, 1.5, "Ab4", 0.45, 108),
-        (2, 2.0, "Bb4", 0.45, 112), (2, 2.5, "C5", 0.45, 114), (2, 3.0, "Db5", 0.90, 118),
-        (3, 0.0, "F5", 0.45, 120), (3, 0.5, "Eb5", 0.45, 116), (3, 1.0, "Db5", 0.45, 114),
-        (3, 1.5, "C5", 0.45, 112), (3, 2.0, "Db5", 0.65, 118),
+        (2, 0.0, "Eb5", 0.45, 116),
+        (2, 0.5, "Db5", 0.45, 114),
+        (2, 1.0, "C5", 0.45, 112),
+        (2, 1.5, "Ab4", 0.45, 108),
+        (2, 2.0, "Bb4", 0.45, 112),
+        (2, 2.5, "C5", 0.45, 114),
+        (2, 3.0, "Db5", 0.90, 118),
+        (3, 0.0, "F5", 0.45, 120),
+        (3, 0.5, "Eb5", 0.45, 116),
+        (3, 1.0, "Db5", 0.45, 114),
+        (3, 1.5, "C5", 0.45, 112),
+        (3, 2.0, "Db5", 0.65, 118),
         # Phrase 3 (Bars 12-13 -> Slide Whistle DOWN gap at bar 13 beats 3-4)
-        (4, 0.0, "Bb4", 0.45, 112), (4, 0.5, "Db5", 0.45, 116), (4, 1.0, "F5", 0.45, 120), (4, 1.5, "Gb5", 0.45, 122),
-        (4, 2.0, "F5", 0.45, 118), (4, 2.5, "Eb5", 0.45, 114), (4, 3.0, "Db5", 0.45, 114), (4, 3.5, "Bb4", 0.45, 110),
-        (5, 0.0, "Gb5", 0.45, 120), (5, 0.5, "F5", 0.45, 116), (5, 1.0, "Db5", 0.45, 114),
-        (5, 1.5, "Bb4", 0.45, 112), (5, 2.0, "Db5", 0.65, 116),
+        (4, 0.0, "Bb4", 0.45, 112),
+        (4, 0.5, "Db5", 0.45, 116),
+        (4, 1.0, "F5", 0.45, 120),
+        (4, 1.5, "Gb5", 0.45, 122),
+        (4, 2.0, "F5", 0.45, 118),
+        (4, 2.5, "Eb5", 0.45, 114),
+        (4, 3.0, "Db5", 0.45, 114),
+        (4, 3.5, "Bb4", 0.45, 110),
+        (5, 0.0, "Gb5", 0.45, 120),
+        (5, 0.5, "F5", 0.45, 116),
+        (5, 1.0, "Db5", 0.45, 114),
+        (5, 1.5, "Bb4", 0.45, 112),
+        (5, 2.0, "Db5", 0.65, 116),
         # Phrase 4 (Bars 14-15 -> Squeaky Toy / Honk gap at bar 15 beats 3-4)
-        (6, 0.0, "F5", 0.23, 118), (6, 0.25, "F5", 0.23, 116), (6, 0.5, "Eb5", 0.45, 116),
-        (6, 1.0, "C5", 0.45, 114), (6, 1.5, "A4", 0.45, 116),
-        (6, 2.0, "C5", 0.45, 116), (6, 2.5, "Eb5", 0.45, 120), (6, 3.0, "F5", 0.45, 122), (6, 3.5, "A5", 0.45, 124),
-        (7, 0.0, "Bb5", 0.45, 124), (7, 0.5, "F5", 0.45, 118), (7, 1.0, "Db5", 0.45, 114),
-        (7, 1.5, "C5", 0.45, 112), (7, 2.0, "Bb4", 0.65, 116),
+        (6, 0.0, "F5", 0.23, 118),
+        (6, 0.25, "F5", 0.23, 116),
+        (6, 0.5, "Eb5", 0.45, 116),
+        (6, 1.0, "C5", 0.45, 114),
+        (6, 1.5, "A4", 0.45, 116),
+        (6, 2.0, "C5", 0.45, 116),
+        (6, 2.5, "Eb5", 0.45, 120),
+        (6, 3.0, "F5", 0.45, 122),
+        (6, 3.5, "A5", 0.45, 124),
+        (7, 0.0, "Bb5", 0.45, 124),
+        (7, 0.5, "F5", 0.45, 118),
+        (7, 1.0, "Db5", 0.45, 114),
+        (7, 1.5, "C5", 0.45, 112),
+        (7, 2.0, "Bb4", 0.65, 116),
         # Bars 16-23 (Second 8 bars: faster Denpa syncopation climbing up!)
-        (8, 0.0, "F5", 0.23, 116), (8, 0.25, "F5", 0.23, 114), (8, 0.5, "Db5", 0.45, 114),
-        (8, 1.0, "Bb4", 0.45, 112), (8, 1.5, "Db5", 0.45, 116), (8, 2.0, "F5", 0.45, 120),
-        (8, 2.5, "Gb5", 0.45, 122), (8, 3.0, "F5", 0.45, 118), (8, 3.5, "Eb5", 0.45, 116),
-        (9, 0.0, "Db5", 0.45, 116), (9, 0.5, "Bb4", 0.45, 112), (9, 1.0, "Db5", 0.45, 116),
-        (9, 1.5, "Gb5", 0.45, 122), (9, 2.0, "F5", 0.45, 118), (9, 2.5, "Db5", 0.45, 114), (9, 3.0, "Bb4", 0.85, 112),
-        (10, 0.0, "Ab5", 0.45, 122), (10, 0.5, "Gb5", 0.45, 118), (10, 1.0, "F5", 0.45, 116), (10, 1.5, "Eb5", 0.45, 114),
-        (10, 2.0, "C5", 0.45, 112), (10, 2.5, "Eb5", 0.45, 116), (10, 3.0, "Ab5", 0.85, 122),
-        (11, 0.0, "F5", 0.45, 118), (11, 0.5, "Ab5", 0.45, 122), (11, 1.0, "Db6", 0.70, 125),
-        (11, 1.75, "C6", 0.23, 116), (11, 2.0, "Bb5", 0.45, 120), (11, 2.5, "Ab5", 0.45, 116), (11, 3.0, "F5", 0.85, 114),
-        (12, 0.0, "Gb5", 0.45, 120), (12, 0.5, "F5", 0.45, 118), (12, 1.0, "Db5", 0.45, 116), (12, 1.5, "Gb5", 0.45, 122),
-        (12, 2.0, "Bb5", 0.45, 124), (12, 2.5, "Ab5", 0.45, 120), (12, 3.0, "Gb5", 0.45, 118), (12, 3.5, "F5", 0.45, 116),
-        (13, 0.0, "Eb5", 0.45, 116), (13, 0.5, "Ab5", 0.45, 120), (13, 1.0, "C6", 0.45, 124), (13, 1.5, "Bb5", 0.45, 120),
-        (13, 2.0, "Ab5", 0.45, 118), (13, 2.5, "Gb5", 0.45, 116), (13, 3.0, "F5", 0.45, 114), (13, 3.5, "Eb5", 0.45, 112),
-        (14, 0.0, "F5", 0.23, 118), (14, 0.25, "G5", 0.23, 118), (14, 0.5, "A5", 0.45, 122),
-        (14, 1.0, "C6", 0.45, 125), (14, 1.5, "A5", 0.45, 120), (14, 2.0, "F5", 0.45, 118),
-        (14, 2.5, "A5", 0.45, 122), (14, 3.0, "C6", 0.45, 126), (14, 3.5, "A5", 0.45, 122),
+        (8, 0.0, "F5", 0.23, 116),
+        (8, 0.25, "F5", 0.23, 114),
+        (8, 0.5, "Db5", 0.45, 114),
+        (8, 1.0, "Bb4", 0.45, 112),
+        (8, 1.5, "Db5", 0.45, 116),
+        (8, 2.0, "F5", 0.45, 120),
+        (8, 2.5, "Gb5", 0.45, 122),
+        (8, 3.0, "F5", 0.45, 118),
+        (8, 3.5, "Eb5", 0.45, 116),
+        (9, 0.0, "Db5", 0.45, 116),
+        (9, 0.5, "Bb4", 0.45, 112),
+        (9, 1.0, "Db5", 0.45, 116),
+        (9, 1.5, "Gb5", 0.45, 122),
+        (9, 2.0, "F5", 0.45, 118),
+        (9, 2.5, "Db5", 0.45, 114),
+        (9, 3.0, "Bb4", 0.85, 112),
+        (10, 0.0, "Ab5", 0.45, 122),
+        (10, 0.5, "Gb5", 0.45, 118),
+        (10, 1.0, "F5", 0.45, 116),
+        (10, 1.5, "Eb5", 0.45, 114),
+        (10, 2.0, "C5", 0.45, 112),
+        (10, 2.5, "Eb5", 0.45, 116),
+        (10, 3.0, "Ab5", 0.85, 122),
+        (11, 0.0, "F5", 0.45, 118),
+        (11, 0.5, "Ab5", 0.45, 122),
+        (11, 1.0, "Db6", 0.70, 125),
+        (11, 1.75, "C6", 0.23, 116),
+        (11, 2.0, "Bb5", 0.45, 120),
+        (11, 2.5, "Ab5", 0.45, 116),
+        (11, 3.0, "F5", 0.85, 114),
+        (12, 0.0, "Gb5", 0.45, 120),
+        (12, 0.5, "F5", 0.45, 118),
+        (12, 1.0, "Db5", 0.45, 116),
+        (12, 1.5, "Gb5", 0.45, 122),
+        (12, 2.0, "Bb5", 0.45, 124),
+        (12, 2.5, "Ab5", 0.45, 120),
+        (12, 3.0, "Gb5", 0.45, 118),
+        (12, 3.5, "F5", 0.45, 116),
+        (13, 0.0, "Eb5", 0.45, 116),
+        (13, 0.5, "Ab5", 0.45, 120),
+        (13, 1.0, "C6", 0.45, 124),
+        (13, 1.5, "Bb5", 0.45, 120),
+        (13, 2.0, "Ab5", 0.45, 118),
+        (13, 2.5, "Gb5", 0.45, 116),
+        (13, 3.0, "F5", 0.45, 114),
+        (13, 3.5, "Eb5", 0.45, 112),
+        (14, 0.0, "F5", 0.23, 118),
+        (14, 0.25, "G5", 0.23, 118),
+        (14, 0.5, "A5", 0.45, 122),
+        (14, 1.0, "C6", 0.45, 125),
+        (14, 1.5, "A5", 0.45, 120),
+        (14, 2.0, "F5", 0.45, 118),
+        (14, 2.5, "A5", 0.45, 122),
+        (14, 3.0, "C6", 0.45, 126),
+        (14, 3.5, "A5", 0.45, 122),
         # Bar 23 beats 1-2 peak, then HARD MUTE beats 3-4!
-        (15, 0.0, "Bb5", 0.70, 126), (15, 0.75, "F5", 0.23, 116), (15, 1.0, "Bb5", 0.80, 126),
+        (15, 0.0, "Bb5", 0.70, 126),
+        (15, 0.75, "F5", 0.23, 116),
+        (15, 1.0, "Bb5", 0.80, 126),
     ]
     for bo, bt, p, dur, vel in v1_melody:
         # L Pulse Lead plays full melody; R Formant Saw doubles bars 16-23 & accents
-        lead_l_notes.append(NoteEvent(pitch=p, start_beat=b(V1_BAR + bo, bt), duration_beats=dur, velocity=vel))
+        lead_l_notes.append(
+            NoteEvent(
+                pitch=p, start_beat=b(V1_BAR + bo, bt), duration_beats=dur, velocity=vel
+            )
+        )
         if bo >= 8 or bo % 2 == 1:
-            lead_r_notes.append(NoteEvent(pitch=p, start_beat=b(V1_BAR + bo, bt), duration_beats=dur, velocity=vel - 6))
+            lead_r_notes.append(
+                NoteEvent(
+                    pitch=p,
+                    start_beat=b(V1_BAR + bo, bt),
+                    duration_beats=dur,
+                    velocity=vel - 6,
+                )
+            )
 
     # Cartoon & Slapstick SFX in every 2-bar phrase gap of Verse 1 Bars 1-8!
-    place(sfx_front, slide_whistle(0.44, direction="up"), tl, b(V1_BAR + 1, 2.65), gain=0.85, pan=-0.25)
-    place(sfx_front, boing(0.55, base_freq=135.0), tl, b(V1_BAR + 3, 2.75), gain=1.05, pan=0.25)
-    place(sfx_front, slide_whistle(0.44, direction="down"), tl, b(V1_BAR + 5, 2.65), gain=0.85, pan=-0.20)
+    place(
+        sfx_front,
+        slide_whistle(0.44, direction="up"),
+        tl,
+        b(V1_BAR + 1, 2.65),
+        gain=0.85,
+        pan=-0.25,
+    )
+    place(
+        sfx_front,
+        boing(0.55, base_freq=135.0),
+        tl,
+        b(V1_BAR + 3, 2.75),
+        gain=1.05,
+        pan=0.25,
+    )
+    place(
+        sfx_front,
+        slide_whistle(0.44, direction="down"),
+        tl,
+        b(V1_BAR + 5, 2.65),
+        gain=0.85,
+        pan=-0.20,
+    )
     place(sfx_front, squeaky_toy(0.22), tl, b(V1_BAR + 7, 2.80), gain=0.85, pan=0.20)
     place(sfx_front, squeaky_toy(0.20), tl, b(V1_BAR + 7, 3.45), gain=0.80, pan=-0.20)
     # Smooth breathy Reverse Suck bridging Verse 1 Bar 16 reverb tail into Pre-Chorus 1 pad!
@@ -678,50 +1096,154 @@ def main() -> None:
         # Bars 1-7 + Bar 8 beats 1-2: Wide Synth Pad + swelling sustained Piano chords
         pad_dur = 1.90 if i == 7 else 3.90
         for p in voicing:
-            wide_pad_notes.append(NoteEvent(pitch=p, start_beat=b(bar, 0.0), duration_beats=pad_dur, velocity=88 + i * 5))
-            sustain_piano_notes.append(NoteEvent(pitch=p, start_beat=b(bar, 0.0), duration_beats=pad_dur, velocity=84 + i * 5))
-        sustain_piano_notes.append(NoteEvent(pitch=bass_p, start_beat=b(bar, 0.0), duration_beats=pad_dur, velocity=90 + i * 4))
+            wide_pad_notes.append(
+                NoteEvent(
+                    pitch=p,
+                    start_beat=b(bar, 0.0),
+                    duration_beats=pad_dur,
+                    velocity=88 + i * 5,
+                )
+            )
+            sustain_piano_notes.append(
+                NoteEvent(
+                    pitch=p,
+                    start_beat=b(bar, 0.0),
+                    duration_beats=pad_dur,
+                    velocity=84 + i * 5,
+                )
+            )
+        sustain_piano_notes.append(
+            NoteEvent(
+                pitch=bass_p,
+                start_beat=b(bar, 0.0),
+                duration_beats=pad_dur,
+                velocity=90 + i * 4,
+            )
+        )
 
         # Bars 5-7 + Bar 8 beats 1-2: Accelerating Snare & Kick Drum Roll (8th -> 16th -> 32nd)
         if i == 4:
             # 8th-note snare roll + quarter kick
             for step in range(8):
-                drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, step * 0.5), duration_beats=0.20, velocity=72 + step * 3))
+                drums_notes.append(
+                    NoteEvent(
+                        pitch=SNARE,
+                        start_beat=b(bar, step * 0.5),
+                        duration_beats=0.20,
+                        velocity=72 + step * 3,
+                    )
+                )
             for bt in (0.0, 1.0, 2.0, 3.0):
-                kick_notes.append(NoteEvent(pitch=KICK, start_beat=b(bar, bt), duration_beats=0.22, velocity=100))
+                kick_notes.append(
+                    NoteEvent(
+                        pitch=KICK,
+                        start_beat=b(bar, bt),
+                        duration_beats=0.22,
+                        velocity=100,
+                    )
+                )
         elif i == 5:
             # 16th-note snare roll + 8th kick
             for step in range(16):
-                drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, step * 0.25), duration_beats=0.14, velocity=88 + step * 2))
+                drums_notes.append(
+                    NoteEvent(
+                        pitch=SNARE,
+                        start_beat=b(bar, step * 0.25),
+                        duration_beats=0.14,
+                        velocity=88 + step * 2,
+                    )
+                )
             for step in range(8):
-                kick_notes.append(NoteEvent(pitch=KICK, start_beat=b(bar, step * 0.5), duration_beats=0.18, velocity=108))
+                kick_notes.append(
+                    NoteEvent(
+                        pitch=KICK,
+                        start_beat=b(bar, step * 0.5),
+                        duration_beats=0.18,
+                        velocity=108,
+                    )
+                )
         elif i == 6:
             # 32nd-note snare roll + 16th kick!
             for step in range(32):
-                drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, step * 0.125), duration_beats=0.08, velocity=102 + int(step * 0.7)))
+                drums_notes.append(
+                    NoteEvent(
+                        pitch=SNARE,
+                        start_beat=b(bar, step * 0.125),
+                        duration_beats=0.08,
+                        velocity=102 + int(step * 0.7),
+                    )
+                )
             for step in range(16):
-                kick_notes.append(NoteEvent(pitch=KICK, start_beat=b(bar, step * 0.25), duration_beats=0.14, velocity=114))
+                kick_notes.append(
+                    NoteEvent(
+                        pitch=KICK,
+                        start_beat=b(bar, step * 0.25),
+                        duration_beats=0.14,
+                        velocity=114,
+                    )
+                )
         elif i == 7:
             # Bar 8 beats 1-2: peak tension 32nd slam, then beats 3-4 TOTAL SILENCE / VACUUM DROP!
             for step in range(16):
-                drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, step * 0.125), duration_beats=0.08, velocity=120 + (step % 7)))
+                drums_notes.append(
+                    NoteEvent(
+                        pitch=SNARE,
+                        start_beat=b(bar, step * 0.125),
+                        duration_beats=0.08,
+                        velocity=120 + (step % 7),
+                    )
+                )
             for bt in (0.0, 0.5, 1.0, 1.5):
-                kick_notes.append(NoteEvent(pitch=KICK, start_beat=b(bar, bt), duration_beats=0.16, velocity=124))
+                kick_notes.append(
+                    NoteEvent(
+                        pitch=KICK,
+                        start_beat=b(bar, bt),
+                        duration_beats=0.16,
+                        velocity=124,
+                    )
+                )
 
     # Pre-Chorus emotional soaring lead melody
     pre_melody = [
-        (0, 0.0, "Bb5", 1.9, 102), (0, 2.0, "Ab5", 1.9, 104),
-        (1, 0.0, "Gb5", 1.9, 106), (1, 2.0, "F5", 1.9, 108),
-        (2, 0.0, "Db5", 1.4, 108), (2, 1.5, "F5", 0.45, 110), (2, 2.0, "Bb5", 1.9, 114),
-        (3, 0.0, "Ab5", 1.9, 114), (3, 2.0, "F5", 1.9, 112),
-        (4, 0.0, "Gb5", 0.9, 114), (4, 1.0, "Ab5", 0.9, 116), (4, 2.0, "Bb5", 0.9, 118), (4, 3.0, "Db6", 0.9, 120),
-        (5, 0.0, "Bb5", 0.9, 118), (5, 1.0, "C6", 0.9, 120), (5, 2.0, "Db6", 0.9, 122), (5, 3.0, "Eb6", 0.9, 124),
-        (6, 0.0, "C6", 0.9, 122), (6, 1.0, "Db6", 0.9, 124), (6, 2.0, "Eb6", 1.9, 126),
+        (0, 0.0, "Bb5", 1.9, 102),
+        (0, 2.0, "Ab5", 1.9, 104),
+        (1, 0.0, "Gb5", 1.9, 106),
+        (1, 2.0, "F5", 1.9, 108),
+        (2, 0.0, "Db5", 1.4, 108),
+        (2, 1.5, "F5", 0.45, 110),
+        (2, 2.0, "Bb5", 1.9, 114),
+        (3, 0.0, "Ab5", 1.9, 114),
+        (3, 2.0, "F5", 1.9, 112),
+        (4, 0.0, "Gb5", 0.9, 114),
+        (4, 1.0, "Ab5", 0.9, 116),
+        (4, 2.0, "Bb5", 0.9, 118),
+        (4, 3.0, "Db6", 0.9, 120),
+        (5, 0.0, "Bb5", 0.9, 118),
+        (5, 1.0, "C6", 0.9, 120),
+        (5, 2.0, "Db6", 0.9, 122),
+        (5, 3.0, "Eb6", 0.9, 124),
+        (6, 0.0, "C6", 0.9, 122),
+        (6, 1.0, "Db6", 0.9, 124),
+        (6, 2.0, "Eb6", 1.9, 126),
         (7, 0.0, "Eb6", 1.85, 127),
     ]
     for bo, bt, p, dur, vel in pre_melody:
-        lead_l_notes.append(NoteEvent(pitch=p, start_beat=b(PRE1_BAR + bo, bt), duration_beats=dur, velocity=vel))
-        lead_r_notes.append(NoteEvent(pitch=p, start_beat=b(PRE1_BAR + bo, bt), duration_beats=dur, velocity=vel - 4))
+        lead_l_notes.append(
+            NoteEvent(
+                pitch=p,
+                start_beat=b(PRE1_BAR + bo, bt),
+                duration_beats=dur,
+                velocity=vel,
+            )
+        )
+        lead_r_notes.append(
+            NoteEvent(
+                pitch=p,
+                start_beat=b(PRE1_BAR + bo, bt),
+                duration_beats=dur,
+                velocity=vel - 4,
+            )
+        )
 
     # Pre-Chorus Bars 5-8 beats 1-2: Warm White Noise Riser + Low-Pitched Pitch-up Synth Sweep
     # Let reverb/pad tails breathe across beats 2.0-3.15, then smooth Reverse Suck into Chorus 1!
@@ -729,33 +1251,86 @@ def main() -> None:
     place(sfx_front, white_noise_riser(riser_dur), tl, b(PRE1_BAR + 4, 0.0), gain=0.72)
     place(sfx_front, pitch_up_sweep(riser_dur), tl, b(PRE1_BAR + 4, 0.0), gain=0.62)
     suck_dur = tl.beats_to_seconds(0.85)
-    place(sfx_front, reverse_suck(suck_dur, root_midi=note_to_midi("Db3")), tl, b(PRE1_BAR + 7, 3.15), gain=1.05)
+    place(
+        sfx_front,
+        reverse_suck(suck_dur, root_midi=note_to_midi("Db3")),
+        tl,
+        b(PRE1_BAR + 7, 3.15),
+        gain=1.05,
+    )
 
     # =========================================================================
     # SECTION 4: CHORUS 1 (Bars 32-47 | Db Major | Marusa | Energy 95%)
     # =========================================================================
     ch1_chords = [
-        ("GbM7", None), ("F7", None), ("Bbm7", None), ("Db7", None),
-        ("GbM7", None), ("F7", None), ("Gb", "Ab"), ("Db", None),
-        ("GbM7", None), ("F7", None), ("Bbm7", None), ("Db7", None),
-        ("GbM7", None), ("F7", None), ("Gb", "Ab"), ("Db", None),
+        ("GbM7", None),
+        ("F7", None),
+        ("Bbm7", None),
+        ("Db7", None),
+        ("GbM7", None),
+        ("F7", None),
+        ("Gb", "Ab"),
+        ("Db", None),
+        ("GbM7", None),
+        ("F7", None),
+        ("Bbm7", None),
+        ("Db7", None),
+        ("GbM7", None),
+        ("F7", None),
+        ("Gb", "Ab"),
+        ("Db", None),
     ]
     for i, (sym1, sym2) in enumerate(ch1_chords):
         bar = CH1_BAR + i
-        is_last = i == 15  # Bar 47 beats 3-4: drop low drums, crisp synth tail into Interlude!
+        is_last = (
+            i == 15
+        )  # Bar 47 beats 3-4: drop low drums, crisp synth tail into Interlude!
         beats_kick = (0.0, 1.0) if is_last else (0.0, 1.0, 2.0, 3.0)
 
         for bt in beats_kick:
-            kick_notes.append(NoteEvent(pitch=KICK, start_beat=b(bar, bt), duration_beats=0.24, velocity=126))
+            kick_notes.append(
+                NoteEvent(
+                    pitch=KICK, start_beat=b(bar, bt), duration_beats=0.24, velocity=126
+                )
+            )
         for bt in (0.5, 1.5) if is_last else (0.5, 1.5, 2.5, 3.5):
-            drums_notes.append(NoteEvent(pitch=OHH, start_beat=b(bar, bt), duration_beats=0.24, velocity=108))
+            drums_notes.append(
+                NoteEvent(
+                    pitch=OHH, start_beat=b(bar, bt), duration_beats=0.24, velocity=108
+                )
+            )
         for step in range(8 if is_last else 16):
-            drums_notes.append(NoteEvent(pitch=CHH, start_beat=b(bar, step * 0.25), duration_beats=0.10, velocity=82 if step % 2 == 0 else 58))
-        drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, 1.0), duration_beats=0.22, velocity=118))
+            drums_notes.append(
+                NoteEvent(
+                    pitch=CHH,
+                    start_beat=b(bar, step * 0.25),
+                    duration_beats=0.10,
+                    velocity=82 if step % 2 == 0 else 58,
+                )
+            )
+        drums_notes.append(
+            NoteEvent(
+                pitch=SNARE, start_beat=b(bar, 1.0), duration_beats=0.22, velocity=118
+            )
+        )
         if not is_last:
-            drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, 3.0), duration_beats=0.22, velocity=120))
+            drums_notes.append(
+                NoteEvent(
+                    pitch=SNARE,
+                    start_beat=b(bar, 3.0),
+                    duration_beats=0.22,
+                    velocity=120,
+                )
+            )
         if i in (0, 8):
-            drums_notes.append(NoteEvent(pitch=CRASH, start_beat=b(bar, 0.0), duration_beats=1.6, velocity=122))
+            drums_notes.append(
+                NoteEvent(
+                    pitch=CRASH,
+                    start_beat=b(bar, 0.0),
+                    duration_beats=1.6,
+                    velocity=122,
+                )
+            )
 
         # Harmony: either 1 chord/bar or 2 half-bar chords (Gb -> Ab cadence!)
         halves = [(sym1, 0.0, 2.0), (sym2, 2.0, 2.0)] if sym2 else [(sym1, 0.0, 4.0)]
@@ -767,23 +1342,60 @@ def main() -> None:
             for ob in offbeats:
                 if is_last and ob >= 2.0:
                     continue
-                sub_bass_notes.append(NoteEvent(pitch=bass_p, start_beat=b(bar, ob), duration_beats=0.44, velocity=122))
-                grit_bass_notes.append(NoteEvent(pitch=bass_p + 12, start_beat=b(bar, ob), duration_beats=0.42, velocity=116))
+                sub_bass_notes.append(
+                    NoteEvent(
+                        pitch=bass_p,
+                        start_beat=b(bar, ob),
+                        duration_beats=0.44,
+                        velocity=122,
+                    )
+                )
+                grit_bass_notes.append(
+                    NoteEvent(
+                        pitch=bass_p + 12,
+                        start_beat=b(bar, ob),
+                        duration_beats=0.42,
+                        velocity=116,
+                    )
+                )
             # Wide Supersaw Chords
             for bt in [h_start + k for k in range(int(h_len))]:
                 for p in voicing:
-                    supersaw_chords_notes.append(NoteEvent(pitch=p, start_beat=b(bar, bt), duration_beats=0.90, velocity=112))
+                    supersaw_chords_notes.append(
+                        NoteEvent(
+                            pitch=p,
+                            start_beat=b(bar, bt),
+                            duration_beats=0.90,
+                            velocity=112,
+                        )
+                    )
             # Bright Staccato Piano rhythmic sparkle (octave 5 dance-piano sheen!)
-            for bt in (0.0, 0.75, 1.5) if h_len == 2.0 else (0.0, 0.75, 1.5, 2.0, 2.75, 3.5):
+            for bt in (
+                (0.0, 0.75, 1.5) if h_len == 2.0 else (0.0, 0.75, 1.5, 2.0, 2.75, 3.5)
+            ):
                 if is_last and h_start + bt >= 2.0:
                     continue
                 for p in voicing:
-                    staccato_piano_notes.append(NoteEvent(pitch=p + 12, start_beat=b(bar, h_start + bt), duration_beats=0.16, velocity=106))
+                    staccato_piano_notes.append(
+                        NoteEvent(
+                            pitch=p + 12,
+                            start_beat=b(bar, h_start + bt),
+                            duration_beats=0.16,
+                            velocity=106,
+                        )
+                    )
 
         # Calliope circus fills on bars 35, 39, 43 (warm mid octave)
         if i in (3, 7, 11):
             for idx_c, p_name in enumerate(("F4", "Ab4", "Bb4", "Db5")):
-                calliope_notes.append(NoteEvent(pitch=p_name, start_beat=b(bar, 2.0 + idx_c * 0.5), duration_beats=0.35, velocity=96))
+                calliope_notes.append(
+                    NoteEvent(
+                        pitch=p_name,
+                        start_beat=b(bar, 2.0 + idx_c * 0.5),
+                        duration_beats=0.35,
+                        velocity=96,
+                    )
+                )
 
     # Dual Leads in OCTAVE UNISON (L: Pulse Lead C5-Db6, R: Formant Saw C5-Db6 + C4-Db5 lower octave body)
     ch1_mel = _chorus_melody(CH1_BAR, transpose=0)
@@ -791,10 +1403,23 @@ def main() -> None:
         lead_l_notes.append(ev)
         lead_r_notes.append(ev)
         # Lower octave reinforcement on R Formant Saw for massive stereo octave unison!
-        lead_r_notes.append(NoteEvent(pitch=ev.pitch - 12, start_beat=ev.start_beat, duration_beats=ev.duration_beats, velocity=max(80, ev.velocity - 14)))
+        lead_r_notes.append(
+            NoteEvent(
+                pitch=ev.pitch - 12,
+                start_beat=ev.start_beat,
+                duration_beats=ev.duration_beats,
+                velocity=max(80, ev.velocity - 14),
+            )
+        )
 
     # Reverse crash into Chorus 1 half 2 (bar 40)
-    place(sfx_front, reverse_crash(tl.beats_to_seconds(2.0)), tl, b(CH1_BAR + 7, 2.0), gain=0.75)
+    place(
+        sfx_front,
+        reverse_crash(tl.beats_to_seconds(2.0)),
+        tl,
+        b(CH1_BAR + 7, 2.0),
+        gain=0.75,
+    )
 
     # =========================================================================
     # SECTION 5: INTERLUDE: QUIZ / 8-BIT (Bars 48-55 | Db Major | Energy 85%)
@@ -810,11 +1435,22 @@ def main() -> None:
         # Jersey Club bouncy kick pattern: boom-boom-boom-rest-boom-boom (triplet bounce!)
         jc_kicks = (0.0, 1.0, 2.0, 2.667, 3.333) if not is_last else (0.0, 1.0)
         for bt in jc_kicks:
-            kick_notes.append(NoteEvent(pitch=KICK, start_beat=b(bar, bt), duration_beats=0.22, velocity=120))
+            kick_notes.append(
+                NoteEvent(
+                    pitch=KICK, start_beat=b(bar, bt), duration_beats=0.22, velocity=120
+                )
+            )
         # Chopped perc slices & crisp claps
         if not is_last:
             for bt in (0.5, 1.5, 2.333, 3.0, 3.667):
-                drums_notes.append(NoteEvent(pitch=PERC if bt in (0.5, 2.333, 3.667) else CLAP, start_beat=b(bar, bt), duration_beats=0.14, velocity=102))
+                drums_notes.append(
+                    NoteEvent(
+                        pitch=PERC if bt in (0.5, 2.333, 3.667) else CLAP,
+                        start_beat=b(bar, bt),
+                        duration_beats=0.14,
+                        velocity=102,
+                    )
+                )
 
         # Continuous crisp Clock Ticking on every beat!
         for bt in (0.0, 1.0, 2.0, 3.0):
@@ -835,35 +1471,100 @@ def main() -> None:
         for step in range(steps):
             bt = step * 0.25
             if step % 2 == 0:
-                pluck_bass_notes.append(NoteEvent(pitch=bass_p + (12 if (step // 2) % 2 else 0), start_beat=b(bar, bt), duration_beats=0.20, velocity=106))
+                pluck_bass_notes.append(
+                    NoteEvent(
+                        pitch=bass_p + (12 if (step // 2) % 2 else 0),
+                        start_beat=b(bar, bt),
+                        duration_beats=0.20,
+                        velocity=106,
+                    )
+                )
             arp_p = voicing[step % len(voicing)]
-            chiptune_arp_notes.append(NoteEvent(pitch=arp_p, start_beat=b(bar, bt), duration_beats=0.18, velocity=88))
+            chiptune_arp_notes.append(
+                NoteEvent(
+                    pitch=arp_p, start_beat=b(bar, bt), duration_beats=0.18, velocity=88
+                )
+            )
 
     # Piercing 8-Bit Square Wave Chiptune Quiz-Show Melody!
     quiz_melody = [
-        (0, 0.0, "Db6", 0.25, 118), (0, 0.5, "Ab5", 0.25, 112), (0, 1.0, "F5", 0.25, 112), (0, 1.5, "Ab5", 0.25, 114),
-        (0, 2.0, "Db6", 0.45, 120), (0, 2.667, "Eb6", 0.30, 122), (0, 3.333, "F6", 0.45, 124),
-        (1, 0.0, "Db6", 0.25, 118), (1, 0.5, "Bb5", 0.25, 114), (1, 1.0, "F5", 0.25, 112), (1, 1.5, "Bb5", 0.25, 114),
-        (1, 2.0, "Db6", 0.45, 120), (1, 2.667, "C6", 0.30, 118), (1, 3.333, "Bb5", 0.45, 116),
-        (2, 0.0, "Gb5", 0.25, 114), (2, 0.5, "Bb5", 0.25, 116), (2, 1.0, "Db6", 0.25, 120), (2, 1.5, "Bb5", 0.25, 116),
-        (2, 2.0, "Gb6", 0.45, 124), (2, 2.667, "F6", 0.30, 122), (2, 3.333, "Eb6", 0.45, 120),
-        (3, 0.0, "C6", 0.45, 120), (3, 0.5, "Ab5", 0.45, 116), (3, 1.0, "C6", 0.45, 120), (3, 1.5, "Eb6", 0.70, 124),
+        (0, 0.0, "Db6", 0.25, 118),
+        (0, 0.5, "Ab5", 0.25, 112),
+        (0, 1.0, "F5", 0.25, 112),
+        (0, 1.5, "Ab5", 0.25, 114),
+        (0, 2.0, "Db6", 0.45, 120),
+        (0, 2.667, "Eb6", 0.30, 122),
+        (0, 3.333, "F6", 0.45, 124),
+        (1, 0.0, "Db6", 0.25, 118),
+        (1, 0.5, "Bb5", 0.25, 114),
+        (1, 1.0, "F5", 0.25, 112),
+        (1, 1.5, "Bb5", 0.25, 114),
+        (1, 2.0, "Db6", 0.45, 120),
+        (1, 2.667, "C6", 0.30, 118),
+        (1, 3.333, "Bb5", 0.45, 116),
+        (2, 0.0, "Gb5", 0.25, 114),
+        (2, 0.5, "Bb5", 0.25, 116),
+        (2, 1.0, "Db6", 0.25, 120),
+        (2, 1.5, "Bb5", 0.25, 116),
+        (2, 2.0, "Gb6", 0.45, 124),
+        (2, 2.667, "F6", 0.30, 122),
+        (2, 3.333, "Eb6", 0.45, 120),
+        (3, 0.0, "C6", 0.45, 120),
+        (3, 0.5, "Ab5", 0.45, 116),
+        (3, 1.0, "C6", 0.45, 120),
+        (3, 1.5, "Eb6", 0.70, 124),
         # Bars 4-7: frantic arcade quiz finale!
-        (4, 0.0, "F6", 0.23, 122), (4, 0.25, "Eb6", 0.23, 118), (4, 0.5, "Db6", 0.23, 120), (4, 0.75, "C6", 0.23, 116),
-        (4, 1.0, "Db6", 0.45, 122), (4, 1.5, "Ab5", 0.45, 116), (4, 2.0, "F5", 0.45, 114), (4, 2.667, "Ab5", 0.30, 116), (4, 3.333, "Db6", 0.45, 122),
-        (5, 0.0, "Bb5", 0.23, 118), (5, 0.25, "C6", 0.23, 120), (5, 0.5, "Db6", 0.23, 122), (5, 0.75, "Eb6", 0.23, 124),
-        (5, 1.0, "F6", 0.45, 126), (5, 1.5, "Db6", 0.45, 120), (5, 2.0, "Bb5", 0.45, 118), (5, 2.667, "C6", 0.30, 120), (5, 3.333, "Db6", 0.45, 122),
-        (6, 0.0, "Gb6", 0.45, 126), (6, 0.5, "F6", 0.45, 124), (6, 1.0, "Eb6", 0.45, 122), (6, 1.5, "Db6", 0.45, 120),
-        (6, 2.0, "Bb5", 0.45, 118), (6, 2.5, "Db6", 0.45, 120), (6, 3.0, "Eb6", 0.45, 122), (6, 3.5, "F6", 0.45, 124),
-        (7, 0.0, "Eb6", 0.45, 122), (7, 0.5, "C6", 0.45, 118), (7, 1.0, "Ab5", 0.75, 116),
+        (4, 0.0, "F6", 0.23, 122),
+        (4, 0.25, "Eb6", 0.23, 118),
+        (4, 0.5, "Db6", 0.23, 120),
+        (4, 0.75, "C6", 0.23, 116),
+        (4, 1.0, "Db6", 0.45, 122),
+        (4, 1.5, "Ab5", 0.45, 116),
+        (4, 2.0, "F5", 0.45, 114),
+        (4, 2.667, "Ab5", 0.30, 116),
+        (4, 3.333, "Db6", 0.45, 122),
+        (5, 0.0, "Bb5", 0.23, 118),
+        (5, 0.25, "C6", 0.23, 120),
+        (5, 0.5, "Db6", 0.23, 122),
+        (5, 0.75, "Eb6", 0.23, 124),
+        (5, 1.0, "F6", 0.45, 126),
+        (5, 1.5, "Db6", 0.45, 120),
+        (5, 2.0, "Bb5", 0.45, 118),
+        (5, 2.667, "C6", 0.30, 120),
+        (5, 3.333, "Db6", 0.45, 122),
+        (6, 0.0, "Gb6", 0.45, 126),
+        (6, 0.5, "F6", 0.45, 124),
+        (6, 1.0, "Eb6", 0.45, 122),
+        (6, 1.5, "Db6", 0.45, 120),
+        (6, 2.0, "Bb5", 0.45, 118),
+        (6, 2.5, "Db6", 0.45, 120),
+        (6, 3.0, "Eb6", 0.45, 122),
+        (6, 3.5, "F6", 0.45, 124),
+        (7, 0.0, "Eb6", 0.45, 122),
+        (7, 0.5, "C6", 0.45, 118),
+        (7, 1.0, "Ab5", 0.75, 116),
     ]
     for bo, bt, p, dur, vel in quiz_melody:
         # Bright crisp arcade 8-bit lead (silky 8 kHz LPF prevents harshness)
-        chiptune_notes.append(NoteEvent(pitch=p, start_beat=b(INT_BAR + bo, bt), duration_beats=dur, velocity=vel))
+        chiptune_notes.append(
+            NoteEvent(
+                pitch=p,
+                start_beat=b(INT_BAR + bo, bt),
+                duration_beats=dur,
+                velocity=vel,
+            )
+        )
 
     # Bar 4 end (bar 51): Quiz Buzzer Correct ("Ding-Dong!") + Boing/Spring!
     place(sfx_front, quiz_correct(0.95), tl, b(INT_BAR + 3, 2.15), gain=1.25)
-    place(sfx_front, boing(0.55, base_freq=145.0), tl, b(INT_BAR + 3, 3.20), gain=1.10, pan=-0.25)
+    place(
+        sfx_front,
+        boing(0.55, base_freq=145.0),
+        tl,
+        b(INT_BAR + 3, 3.20),
+        gain=1.10,
+        pan=-0.25,
+    )
     # Bar 8 end (bar 55): rapid pitch-down Power Down / Glitch dropping energy to zero!
     place(sfx_front, power_down_glitch(0.88), tl, b(INT_BAR + 7, 1.85), gain=1.05)
 
@@ -872,28 +1573,89 @@ def main() -> None:
     # =========================================================================
     # Half-time (92.5 BPM perceived): Kick Beat 1, Snare/Clap Beat 3, lurching/swung!
     v2_bass_roots = [
-        "Bb1", "Bb1", "Gb1", "Gb1", "Eb1", "Eb1", "F1", "F1", "Bb1", "Bb1",  # Bars 1-10 Trance
-        "Bb1", "Bb1", "Gb1", "Gb1", "Eb1", "Eb1", "E1", "E1", "F1", "F1",   # Bars 11-20 Oppression (tritone E1!)
+        "Bb1",
+        "Bb1",
+        "Gb1",
+        "Gb1",
+        "Eb1",
+        "Eb1",
+        "F1",
+        "F1",
+        "Bb1",
+        "Bb1",  # Bars 1-10 Trance
+        "Bb1",
+        "Bb1",
+        "Gb1",
+        "Gb1",
+        "Eb1",
+        "Eb1",
+        "E1",
+        "E1",
+        "F1",
+        "F1",  # Bars 11-20 Oppression (tritone E1!)
     ]
     # Haunting nursery-rhyme music box lullaby motif (4-bar repeating cycle, hypnotic & eerie)
     mbox_cycle = [
-        (0, 0.0, "F5", 1.2, 88), (0, 1.5, "Db5", 1.0, 82), (0, 2.5, "Bb4", 1.2, 80),
-        (1, 0.0, "C5", 1.2, 86), (1, 1.5, "Db5", 1.0, 84), (1, 2.5, "A4", 1.3, 82),
-        (2, 0.0, "Gb5", 1.2, 90), (2, 1.5, "F5", 1.0, 84), (2, 2.5, "Db5", 1.2, 80),
-        (3, 0.0, "C5", 1.2, 86), (3, 1.5, "A4", 1.0, 82), (3, 2.5, "Bb4", 1.3, 84),
+        (0, 0.0, "F5", 1.2, 88),
+        (0, 1.5, "Db5", 1.0, 82),
+        (0, 2.5, "Bb4", 1.2, 80),
+        (1, 0.0, "C5", 1.2, 86),
+        (1, 1.5, "Db5", 1.0, 84),
+        (1, 2.5, "A4", 1.3, 82),
+        (2, 0.0, "Gb5", 1.2, 90),
+        (2, 1.5, "F5", 1.0, 84),
+        (2, 2.5, "Db5", 1.2, 80),
+        (3, 0.0, "C5", 1.2, 86),
+        (3, 1.5, "A4", 1.0, 82),
+        (3, 2.5, "Bb4", 1.3, 84),
     ]
     for i in range(20):
         bar = V2_BAR + i
         # Half-time lurching drums flowing continuously across all 20 bars (no dead-air dropout!)
-        v2_drums_notes.append(NoteEvent(pitch=KICK, start_beat=b(bar, 0.0), duration_beats=0.30, velocity=96 if i < 10 else 108))
-        v2_drums_notes.append(NoteEvent(pitch=CLAP, start_beat=b(bar, 2.0), duration_beats=0.25, velocity=84 if i < 10 else 98))
+        v2_drums_notes.append(
+            NoteEvent(
+                pitch=KICK,
+                start_beat=b(bar, 0.0),
+                duration_beats=0.30,
+                velocity=96 if i < 10 else 108,
+            )
+        )
+        v2_drums_notes.append(
+            NoteEvent(
+                pitch=CLAP,
+                start_beat=b(bar, 2.0),
+                duration_beats=0.25,
+                velocity=84 if i < 10 else 98,
+            )
+        )
         # Subtle swung ghost hat for lurching hypnosis feel
-        v2_drums_notes.append(NoteEvent(pitch=CHH, start_beat=b(bar, 1.12), duration_beats=0.14, velocity=52 if i < 10 else 68))
-        v2_drums_notes.append(NoteEvent(pitch=CHH, start_beat=b(bar, 3.12), duration_beats=0.14, velocity=56 if i < 10 else 72))
+        v2_drums_notes.append(
+            NoteEvent(
+                pitch=CHH,
+                start_beat=b(bar, 1.12),
+                duration_beats=0.14,
+                velocity=52 if i < 10 else 68,
+            )
+        )
+        v2_drums_notes.append(
+            NoteEvent(
+                pitch=CHH,
+                start_beat=b(bar, 3.12),
+                duration_beats=0.14,
+                velocity=56 if i < 10 else 72,
+            )
+        )
 
         # Deep slow Sine Sub Bass (long held 2-bar notes)
         if i % 2 == 0:
-            v2_sub_notes.append(NoteEvent(pitch=v2_bass_roots[i], start_beat=b(bar, 0.0), duration_beats=7.6, velocity=102 if i < 10 else 116))
+            v2_sub_notes.append(
+                NoteEvent(
+                    pitch=v2_bass_roots[i],
+                    start_beat=b(bar, 0.0),
+                    duration_beats=7.6,
+                    velocity=102 if i < 10 else 116,
+                )
+            )
 
         # Coin Pendulum Clinks in Trance (Bars 1-8)
         if i in (0, 2, 4, 6):
@@ -903,21 +1665,37 @@ def main() -> None:
         if i >= 10 and (i - 10) % 2 == 0:
             # Claustrophobic dissonant cluster: Bb2 + B2 (minor 2nd!) + E3 (tritone!) + F3
             for p_name in ("Bb2", "B2", "E3", "F3"):
-                dark_pad_notes.append(NoteEvent(pitch=p_name, start_beat=b(bar, 0.0), duration_beats=7.8, velocity=72 + (i - 10) * 5))
+                dark_pad_notes.append(
+                    NoteEvent(
+                        pitch=p_name,
+                        start_beat=b(bar, 0.0),
+                        duration_beats=7.8,
+                        velocity=72 + (i - 10) * 5,
+                    )
+                )
 
     # Music Box cycles across all 20 bars (Bars 1-10 Trance & Bars 11-20 Oppression)
     for cycle in range(5):
         c_start = V2_BAR + cycle * 4
         for bo, bt, p, dur, vel in mbox_cycle:
-            music_box_notes.append(NoteEvent(pitch=p, start_beat=b(c_start + bo, bt), duration_beats=dur, velocity=vel))
+            music_box_notes.append(
+                NoteEvent(
+                    pitch=p,
+                    start_beat=b(c_start + bo, bt),
+                    duration_beats=dur,
+                    velocity=vel,
+                )
+            )
 
     # Low-end oppressive rumble swelling across Verse 2 Bars 11-20
     rumble_buf = SFX.render(
-        "sub_drop", duration_seconds=tl.beats_to_seconds(40.0), params={"f_start": 72.0, "f_end": 34.0}
+        "sub_drop",
+        duration_seconds=tl.beats_to_seconds(40.0),
+        params={"f_start": 72.0, "f_end": 34.0},
     )
     # Reverse-envelope it so it creeps IN from quiet to oppressive!
     t_r = np.linspace(0.0, 1.0, rumble_buf.num_samples, dtype=np.float32)
-    rumble_shaped = AudioBuffer(rumble_buf.data * (t_r ** 1.8))
+    rumble_shaped = AudioBuffer(rumble_buf.data * (t_r**1.8))
     place(sfx_rumble, rumble_shaped, tl, b(V2_BAR + 10, 0.0), gain=0.90)
 
     # =========================================================================
@@ -928,10 +1706,22 @@ def main() -> None:
     place(sfx_front, quiz_wrong(0.55, mode="buzzer"), tl, b(BR_BAR, 0.0), gain=0.80)
 
     bridge_chords = [
-        "Bbm", "Gb", "Ebm", "F7",
-        "Bbm", "Gb", "Ebm", "F7",
-        "Bbm", "Gb", "Ab", "Db",
-        "Gb", "Ebm", "A7", "A7",  # Bars 15-16: A7 dominant pivot to D Major (+1 semitone)!
+        "Bbm",
+        "Gb",
+        "Ebm",
+        "F7",
+        "Bbm",
+        "Gb",
+        "Ebm",
+        "F7",
+        "Bbm",
+        "Gb",
+        "Ab",
+        "Db",
+        "Gb",
+        "Ebm",
+        "A7",
+        "A7",  # Bars 15-16: A7 dominant pivot to D Major (+1 semitone)!
     ]
     for i, sym in enumerate(bridge_chords):
         bar = BR_BAR + i
@@ -944,38 +1734,115 @@ def main() -> None:
         for bt in (0.0, 1.0, 2.0, 3.0):
             if is_last and bt >= 3.5:
                 continue
-            kick_notes.append(NoteEvent(pitch=KICK, start_beat=b(bar, bt), duration_beats=0.22, velocity=112 if i < 8 else 124))
+            kick_notes.append(
+                NoteEvent(
+                    pitch=KICK,
+                    start_beat=b(bar, bt),
+                    duration_beats=0.22,
+                    velocity=112 if i < 8 else 124,
+                )
+            )
         if i < 12:
-            drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, 1.0), duration_beats=0.20, velocity=108))
-            drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, 3.0), duration_beats=0.20, velocity=112))
+            drums_notes.append(
+                NoteEvent(
+                    pitch=SNARE,
+                    start_beat=b(bar, 1.0),
+                    duration_beats=0.20,
+                    velocity=108,
+                )
+            )
+            drums_notes.append(
+                NoteEvent(
+                    pitch=SNARE,
+                    start_beat=b(bar, 3.0),
+                    duration_beats=0.20,
+                    velocity=112,
+                )
+            )
             for step in range(16):
-                drums_notes.append(NoteEvent(pitch=CHH, start_beat=b(bar, step * 0.25), duration_beats=0.10, velocity=86 if step % 2 == 0 else 60))
+                drums_notes.append(
+                    NoteEvent(
+                        pitch=CHH,
+                        start_beat=b(bar, step * 0.25),
+                        duration_beats=0.10,
+                        velocity=86 if step % 2 == 0 else 60,
+                    )
+                )
         elif i == 12:
             for step in range(8):
-                drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, step * 0.5), duration_beats=0.16, velocity=92 + step * 3))
+                drums_notes.append(
+                    NoteEvent(
+                        pitch=SNARE,
+                        start_beat=b(bar, step * 0.5),
+                        duration_beats=0.16,
+                        velocity=92 + step * 3,
+                    )
+                )
         elif i == 13:
             for step in range(16):
-                drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, step * 0.25), duration_beats=0.12, velocity=102 + step))
+                drums_notes.append(
+                    NoteEvent(
+                        pitch=SNARE,
+                        start_beat=b(bar, step * 0.25),
+                        duration_beats=0.12,
+                        velocity=102 + step,
+                    )
+                )
         elif i == 14:
             for step in range(32):
-                drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, step * 0.125), duration_beats=0.08, velocity=112 + (step % 15)))
+                drums_notes.append(
+                    NoteEvent(
+                        pitch=SNARE,
+                        start_beat=b(bar, step * 0.125),
+                        duration_beats=0.08,
+                        velocity=112 + (step % 15),
+                    )
+                )
         elif i == 15:
             # 32nd snare roll up to beat 3.5, then HARD SILENCE on final half-beat!
             for step in range(28):
-                drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, step * 0.125), duration_beats=0.08, velocity=120 + (step % 7)))
+                drums_notes.append(
+                    NoteEvent(
+                        pitch=SNARE,
+                        start_beat=b(bar, step * 0.125),
+                        duration_beats=0.08,
+                        velocity=120 + (step % 7),
+                    )
+                )
 
         # Cold 16th-note Arpeggiated Synth across Bridge
         arp_pitches = [voicing[0], voicing[1], voicing[-1], voicing[0] + 12]
         max_steps = 14 if is_last else 16
         for step in range(max_steps):
-            bridge_arp_notes.append(NoteEvent(pitch=arp_pitches[step % 4], start_beat=b(bar, step * 0.25), duration_beats=0.20, velocity=102))
+            bridge_arp_notes.append(
+                NoteEvent(
+                    pitch=arp_pitches[step % 4],
+                    start_beat=b(bar, step * 0.25),
+                    duration_beats=0.20,
+                    velocity=102,
+                )
+            )
 
         # Off-beat bass intensifies in Bars 9-16
         for ob in (0.5, 1.5, 2.5, 3.5):
             if is_last and ob >= 3.5:
                 continue
-            sub_bass_notes.append(NoteEvent(pitch=bass_p, start_beat=b(bar, ob), duration_beats=0.42, velocity=102 if i < 8 else 122))
-            grit_bass_notes.append(NoteEvent(pitch=bass_p + 12, start_beat=b(bar, ob), duration_beats=0.40, velocity=96 if i < 8 else 118))
+            sub_bass_notes.append(
+                NoteEvent(
+                    pitch=bass_p,
+                    start_beat=b(bar, ob),
+                    duration_beats=0.42,
+                    velocity=102 if i < 8 else 122,
+                )
+            )
+            grit_bass_notes.append(
+                NoteEvent(
+                    pitch=bass_p + 12,
+                    start_beat=b(bar, ob),
+                    duration_beats=0.40,
+                    velocity=96 if i < 8 else 118,
+                )
+            )
 
         # Bars 9-16: Chopped Electric Guitar + Staccato Piano stack back in!
         if i >= 8:
@@ -984,31 +1851,98 @@ def main() -> None:
                 if is_last and bt >= 3.5:
                     continue
                 for p in gtr_v:
-                    (guitar_l_notes if int(bt) % 2 == 0 else guitar_r_notes).append(NoteEvent(pitch=p, start_beat=b(bar, bt), duration_beats=0.22, velocity=112))
+                    (guitar_l_notes if int(bt) % 2 == 0 else guitar_r_notes).append(
+                        NoteEvent(
+                            pitch=p,
+                            start_beat=b(bar, bt),
+                            duration_beats=0.22,
+                            velocity=112,
+                        )
+                    )
                 for p in voicing:
-                    staccato_piano_notes.append(NoteEvent(pitch=p, start_beat=b(bar, bt), duration_beats=0.16, velocity=108))
+                    staccato_piano_notes.append(
+                        NoteEvent(
+                            pitch=p,
+                            start_beat=b(bar, bt),
+                            duration_beats=0.16,
+                            velocity=108,
+                        )
+                    )
 
         # Ascending tense Bridge lead line (bright octave, pivoting sharply to C#6/E6/G6 on A7!)
         if i < 14:
             lead_p = voicing[-1] + 12
-            lead_l_notes.append(NoteEvent(pitch=lead_p, start_beat=b(bar, 0.0), duration_beats=1.8, velocity=106 + i))
-            lead_r_notes.append(NoteEvent(pitch=lead_p, start_beat=b(bar, 2.0), duration_beats=1.8, velocity=106 + i))
+            lead_l_notes.append(
+                NoteEvent(
+                    pitch=lead_p,
+                    start_beat=b(bar, 0.0),
+                    duration_beats=1.8,
+                    velocity=106 + i,
+                )
+            )
+            lead_r_notes.append(
+                NoteEvent(
+                    pitch=lead_p,
+                    start_beat=b(bar, 2.0),
+                    duration_beats=1.8,
+                    velocity=106 + i,
+                )
+            )
         elif i == 14:
             # A7 dominant pivot!
             for idx_a, pn in enumerate(("A5", "C#6", "E6", "G6")):
-                lead_l_notes.append(NoteEvent(pitch=pn, start_beat=b(bar, idx_a * 1.0), duration_beats=0.90, velocity=120 + idx_a * 2))
-                lead_r_notes.append(NoteEvent(pitch=pn, start_beat=b(bar, idx_a * 1.0), duration_beats=0.90, velocity=120 + idx_a * 2))
+                lead_l_notes.append(
+                    NoteEvent(
+                        pitch=pn,
+                        start_beat=b(bar, idx_a * 1.0),
+                        duration_beats=0.90,
+                        velocity=120 + idx_a * 2,
+                    )
+                )
+                lead_r_notes.append(
+                    NoteEvent(
+                        pitch=pn,
+                        start_beat=b(bar, idx_a * 1.0),
+                        duration_beats=0.90,
+                        velocity=120 + idx_a * 2,
+                    )
+                )
         else:
             # Bar 16 beats 1-3.5: bright A7 climax into +1 semitone D Major!
-            lead_l_notes.append(NoteEvent(pitch="A5", start_beat=b(bar, 0.0), duration_beats=1.4, velocity=122))
-            lead_l_notes.append(NoteEvent(pitch="C#6", start_beat=b(bar, 1.5), duration_beats=1.9, velocity=125))
-            lead_r_notes.append(NoteEvent(pitch="E6", start_beat=b(bar, 0.0), duration_beats=1.4, velocity=122))
-            lead_r_notes.append(NoteEvent(pitch="G6", start_beat=b(bar, 1.5), duration_beats=1.9, velocity=125))
+            lead_l_notes.append(
+                NoteEvent(
+                    pitch="A5", start_beat=b(bar, 0.0), duration_beats=1.4, velocity=122
+                )
+            )
+            lead_l_notes.append(
+                NoteEvent(
+                    pitch="C#6",
+                    start_beat=b(bar, 1.5),
+                    duration_beats=1.9,
+                    velocity=125,
+                )
+            )
+            lead_r_notes.append(
+                NoteEvent(
+                    pitch="E6", start_beat=b(bar, 0.0), duration_beats=1.4, velocity=122
+                )
+            )
+            lead_r_notes.append(
+                NoteEvent(
+                    pitch="G6", start_beat=b(bar, 1.5), duration_beats=1.9, velocity=125
+                )
+            )
 
     # Multiple Warm Risers stacking across Bridge Bars 9-16 + crisp Reverse Suck bridging into Final Chorus!
     br_riser_dur = tl.beats_to_seconds(31.5)
     place(sfx_front, white_noise_riser(br_riser_dur), tl, b(BR_BAR + 8, 0.0), gain=0.72)
-    place(sfx_front, pitch_up_sweep(tl.beats_to_seconds(15.5)), tl, b(BR_BAR + 12, 0.0), gain=0.65)
+    place(
+        sfx_front,
+        pitch_up_sweep(tl.beats_to_seconds(15.5)),
+        tl,
+        b(BR_BAR + 12, 0.0),
+        gain=0.65,
+    )
     place(
         sfx_front,
         reverse_suck(tl.beats_to_seconds(0.55), root_midi=note_to_midi("D3")),
@@ -1021,25 +1955,81 @@ def main() -> None:
     # SECTION 8: FINAL CHORUS (Bars 92-107 | D Major +1 Semitone | Energy 100%)
     # =========================================================================
     ch2_chords = [
-        ("GM7", None), ("F#7", None), ("Bm7", None), ("D7", None),
-        ("GM7", None), ("F#7", None), ("G", "A"), ("D", None),
-        ("GM7", None), ("F#7", None), ("Bm7", None), ("D7", None),
-        ("GM7", None), ("F#7", None), ("G", "A"), ("D", None),
+        ("GM7", None),
+        ("F#7", None),
+        ("Bm7", None),
+        ("D7", None),
+        ("GM7", None),
+        ("F#7", None),
+        ("G", "A"),
+        ("D", None),
+        ("GM7", None),
+        ("F#7", None),
+        ("Bm7", None),
+        ("D7", None),
+        ("GM7", None),
+        ("F#7", None),
+        ("G", "A"),
+        ("D", None),
     ]
     for i, (sym1, sym2) in enumerate(ch2_chords):
         bar = CH2_BAR + i
         for bt in (0.0, 1.0, 2.0, 3.0):
-            kick_notes.append(NoteEvent(pitch=KICK, start_beat=b(bar, bt), duration_beats=0.24, velocity=127))
-            drums_notes.append(NoteEvent(pitch=OHH, start_beat=b(bar, bt + 0.5), duration_beats=0.24, velocity=114))
+            kick_notes.append(
+                NoteEvent(
+                    pitch=KICK, start_beat=b(bar, bt), duration_beats=0.24, velocity=127
+                )
+            )
+            drums_notes.append(
+                NoteEvent(
+                    pitch=OHH,
+                    start_beat=b(bar, bt + 0.5),
+                    duration_beats=0.24,
+                    velocity=114,
+                )
+            )
             # Relentless continuous Ride/Crash Cymbal wall filling 8kHz+!
-            cymbal_wall_notes.append(NoteEvent(pitch=RIDE, start_beat=b(bar, bt), duration_beats=0.50, velocity=112))
-            cymbal_wall_notes.append(NoteEvent(pitch=RIDE, start_beat=b(bar, bt + 0.5), duration_beats=0.45, velocity=98))
+            cymbal_wall_notes.append(
+                NoteEvent(
+                    pitch=RIDE, start_beat=b(bar, bt), duration_beats=0.50, velocity=112
+                )
+            )
+            cymbal_wall_notes.append(
+                NoteEvent(
+                    pitch=RIDE,
+                    start_beat=b(bar, bt + 0.5),
+                    duration_beats=0.45,
+                    velocity=98,
+                )
+            )
         if i % 2 == 0:
-            cymbal_wall_notes.append(NoteEvent(pitch=CRASH, start_beat=b(bar, 0.0), duration_beats=1.8, velocity=122))
+            cymbal_wall_notes.append(
+                NoteEvent(
+                    pitch=CRASH,
+                    start_beat=b(bar, 0.0),
+                    duration_beats=1.8,
+                    velocity=122,
+                )
+            )
         for step in range(16):
-            drums_notes.append(NoteEvent(pitch=CHH, start_beat=b(bar, step * 0.25), duration_beats=0.10, velocity=90 if step % 2 == 0 else 66))
-        drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, 1.0), duration_beats=0.22, velocity=122))
-        drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, 3.0), duration_beats=0.22, velocity=124))
+            drums_notes.append(
+                NoteEvent(
+                    pitch=CHH,
+                    start_beat=b(bar, step * 0.25),
+                    duration_beats=0.10,
+                    velocity=90 if step % 2 == 0 else 66,
+                )
+            )
+        drums_notes.append(
+            NoteEvent(
+                pitch=SNARE, start_beat=b(bar, 1.0), duration_beats=0.22, velocity=122
+            )
+        )
+        drums_notes.append(
+            NoteEvent(
+                pitch=SNARE, start_beat=b(bar, 3.0), duration_beats=0.22, velocity=124
+            )
+        )
 
         halves = [(sym1, 0.0, 2.0), (sym2, 2.0, 2.0)] if sym2 else [(sym1, 0.0, 4.0)]
         for sym, h_start, h_len in halves:
@@ -1047,24 +2037,68 @@ def main() -> None:
             bass_p = ch.bass_note(octave=2)
             voicing = ch.voicing(octave=4, spread=False)
             for ob in [h_start + 0.5 + k for k in range(int(h_len))]:
-                sub_bass_notes.append(NoteEvent(pitch=bass_p, start_beat=b(bar, ob), duration_beats=0.44, velocity=126))
-                grit_bass_notes.append(NoteEvent(pitch=bass_p + 12, start_beat=b(bar, ob), duration_beats=0.42, velocity=122))
+                sub_bass_notes.append(
+                    NoteEvent(
+                        pitch=bass_p,
+                        start_beat=b(bar, ob),
+                        duration_beats=0.44,
+                        velocity=126,
+                    )
+                )
+                grit_bass_notes.append(
+                    NoteEvent(
+                        pitch=bass_p + 12,
+                        start_beat=b(bar, ob),
+                        duration_beats=0.42,
+                        velocity=122,
+                    )
+                )
             for bt in [h_start + k for k in range(int(h_len))]:
                 for p in voicing:
-                    supersaw_chords_notes.append(NoteEvent(pitch=p, start_beat=b(bar, bt), duration_beats=0.90, velocity=118))
-            for bt in (0.0, 0.75, 1.5) if h_len == 2.0 else (0.0, 0.75, 1.5, 2.0, 2.75, 3.5):
+                    supersaw_chords_notes.append(
+                        NoteEvent(
+                            pitch=p,
+                            start_beat=b(bar, bt),
+                            duration_beats=0.90,
+                            velocity=118,
+                        )
+                    )
+            for bt in (
+                (0.0, 0.75, 1.5) if h_len == 2.0 else (0.0, 0.75, 1.5, 2.0, 2.75, 3.5)
+            ):
                 for p in voicing:
-                    staccato_piano_notes.append(NoteEvent(pitch=p + 12, start_beat=b(bar, h_start + bt), duration_beats=0.16, velocity=110))
+                    staccato_piano_notes.append(
+                        NoteEvent(
+                            pitch=p + 12,
+                            start_beat=b(bar, h_start + bt),
+                            duration_beats=0.16,
+                            velocity=110,
+                        )
+                    )
 
     # Transposed +1 semitone Dual Leads + Silky High-Octave Synth Layer soaring smoothly up to D6!
     ch2_mel = _chorus_melody(CH2_BAR, transpose=+1)
     for ev in ch2_mel:
         lead_l_notes.append(ev)
         lead_r_notes.append(ev)
-        lead_r_notes.append(NoteEvent(pitch=ev.pitch - 12, start_beat=ev.start_beat, duration_beats=ev.duration_beats, velocity=max(84, ev.velocity - 12)))
+        lead_r_notes.append(
+            NoteEvent(
+                pitch=ev.pitch - 12,
+                start_beat=ev.start_beat,
+                duration_beats=ev.duration_beats,
+                velocity=max(84, ev.velocity - 12),
+            )
+        )
         # Silky soaring upper sheen up to F#6 (MIDI 90) for euphoric +1 semitone climax
         scream_p = ev.pitch if ev.pitch >= 83 else ev.pitch + 12
-        screaming_lead_notes.append(NoteEvent(pitch=min(90, scream_p), start_beat=ev.start_beat, duration_beats=ev.duration_beats, velocity=100))
+        screaming_lead_notes.append(
+            NoteEvent(
+                pitch=min(90, scream_p),
+                start_beat=ev.start_beat,
+                duration_beats=ev.duration_beats,
+                velocity=100,
+            )
+        )
 
     # =========================================================================
     # SECTION 9: OUTRO (Bars 108-116 | 9 bars | D Major | Energy 100% -> Hard 0%)
@@ -1077,58 +2111,177 @@ def main() -> None:
         voicing = ch.voicing(octave=4, spread=False)
 
         for bt in (0.0, 1.0, 2.0, 3.0):
-            kick_notes.append(NoteEvent(pitch=KICK, start_beat=b(bar, bt), duration_beats=0.24, velocity=127))
-            drums_notes.append(NoteEvent(pitch=OHH, start_beat=b(bar, bt + 0.5), duration_beats=0.24, velocity=116))
-            cymbal_wall_notes.append(NoteEvent(pitch=RIDE, start_beat=b(bar, bt), duration_beats=0.48, velocity=114))
-            cymbal_wall_notes.append(NoteEvent(pitch=RIDE, start_beat=b(bar, bt + 0.5), duration_beats=0.44, velocity=102))
+            kick_notes.append(
+                NoteEvent(
+                    pitch=KICK, start_beat=b(bar, bt), duration_beats=0.24, velocity=127
+                )
+            )
+            drums_notes.append(
+                NoteEvent(
+                    pitch=OHH,
+                    start_beat=b(bar, bt + 0.5),
+                    duration_beats=0.24,
+                    velocity=116,
+                )
+            )
+            cymbal_wall_notes.append(
+                NoteEvent(
+                    pitch=RIDE, start_beat=b(bar, bt), duration_beats=0.48, velocity=114
+                )
+            )
+            cymbal_wall_notes.append(
+                NoteEvent(
+                    pitch=RIDE,
+                    start_beat=b(bar, bt + 0.5),
+                    duration_beats=0.44,
+                    velocity=102,
+                )
+            )
         if i % 2 == 0:
-            cymbal_wall_notes.append(NoteEvent(pitch=CRASH, start_beat=b(bar, 0.0), duration_beats=1.8, velocity=126))
-        drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, 1.0), duration_beats=0.22, velocity=124))
-        drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, 3.0), duration_beats=0.22, velocity=126))
+            cymbal_wall_notes.append(
+                NoteEvent(
+                    pitch=CRASH,
+                    start_beat=b(bar, 0.0),
+                    duration_beats=1.8,
+                    velocity=126,
+                )
+            )
+        drums_notes.append(
+            NoteEvent(
+                pitch=SNARE, start_beat=b(bar, 1.0), duration_beats=0.22, velocity=124
+            )
+        )
+        drums_notes.append(
+            NoteEvent(
+                pitch=SNARE, start_beat=b(bar, 3.0), duration_beats=0.22, velocity=126
+            )
+        )
         if i == 7:
             # Frantic snare fill on bar 115 beats 3-4 right into the Bar 9 Beat 1 tutti slam!
             for step in range(8):
-                drums_notes.append(NoteEvent(pitch=SNARE, start_beat=b(bar, 2.0 + step * 0.25), duration_beats=0.14, velocity=116 + step))
+                drums_notes.append(
+                    NoteEvent(
+                        pitch=SNARE,
+                        start_beat=b(bar, 2.0 + step * 0.25),
+                        duration_beats=0.14,
+                        velocity=116 + step,
+                    )
+                )
 
         for ob in (0.5, 1.5, 2.5, 3.5):
-            sub_bass_notes.append(NoteEvent(pitch=bass_p, start_beat=b(bar, ob), duration_beats=0.44, velocity=127))
-            grit_bass_notes.append(NoteEvent(pitch=bass_p + 12, start_beat=b(bar, ob), duration_beats=0.42, velocity=124))
+            sub_bass_notes.append(
+                NoteEvent(
+                    pitch=bass_p,
+                    start_beat=b(bar, ob),
+                    duration_beats=0.44,
+                    velocity=127,
+                )
+            )
+            grit_bass_notes.append(
+                NoteEvent(
+                    pitch=bass_p + 12,
+                    start_beat=b(bar, ob),
+                    duration_beats=0.42,
+                    velocity=124,
+                )
+            )
         for bt in (0.0, 1.0, 2.0, 3.0):
             for p in voicing:
-                supersaw_chords_notes.append(NoteEvent(pitch=p, start_beat=b(bar, bt), duration_beats=0.90, velocity=122))
+                supersaw_chords_notes.append(
+                    NoteEvent(
+                        pitch=p,
+                        start_beat=b(bar, bt),
+                        duration_beats=0.90,
+                        velocity=122,
+                    )
+                )
         for bt in (0.0, 0.5, 0.75, 1.5, 2.0, 2.5, 3.0, 3.5):
             for p in voicing:
-                staccato_piano_notes.append(NoteEvent(pitch=p + 12, start_beat=b(bar, bt), duration_beats=0.16, velocity=112))
+                staccato_piano_notes.append(
+                    NoteEvent(
+                        pitch=p + 12,
+                        start_beat=b(bar, bt),
+                        duration_beats=0.16,
+                        velocity=112,
+                    )
+                )
 
     # Reprise Intro's iconic Circus Supersaw Riff transposed +1 semitone to D Major (bright & sparkling)!
     outro_riff = _circus_riff_melody(OUT_BAR, transpose=+1)
     circus_lead_notes.extend(outro_riff)
     for ev in outro_riff:
-        screaming_lead_notes.append(NoteEvent(pitch=min(90, ev.pitch), start_beat=ev.start_beat, duration_beats=ev.duration_beats, velocity=98))
+        screaming_lead_notes.append(
+            NoteEvent(
+                pitch=min(90, ev.pitch),
+                start_beat=ev.start_beat,
+                duration_beats=ev.duration_beats,
+                velocity=98,
+            )
+        )
 
     # Cartoon SFX Chaos layered across Outro Bars 1-8 (warm, ear-safe levels)!
-    place(sfx_front, slide_whistle(0.40, direction="up"), tl, b(OUT_BAR + 1, 3.0), gain=0.80, pan=-0.35)
-    place(sfx_front, boing(0.50, base_freq=145.0), tl, b(OUT_BAR + 3, 2.75), gain=0.95, pan=0.35)
+    place(
+        sfx_front,
+        slide_whistle(0.40, direction="up"),
+        tl,
+        b(OUT_BAR + 1, 3.0),
+        gain=0.80,
+        pan=-0.35,
+    )
+    place(
+        sfx_front,
+        boing(0.50, base_freq=145.0),
+        tl,
+        b(OUT_BAR + 3, 2.75),
+        gain=0.95,
+        pan=0.35,
+    )
     place(sfx_front, squeaky_toy(0.20), tl, b(OUT_BAR + 5, 3.0), gain=0.80, pan=-0.30)
     place(sfx_front, cartoon_pop(0.14), tl, b(OUT_BAR + 6, 3.5), gain=0.95, pan=0.30)
     place(sfx_front, quiz_correct(0.75), tl, b(OUT_BAR + 7, 2.5), gain=0.90, pan=0.0)
 
     # Bar 9 Beat 1 (bar 116): MASSIVE D MAJOR PUNCHY TUTTI HIT + SUB DROP!
     tutti_beat = b(OUT_BAR + 8, 0.0)
-    kick_notes.append(NoteEvent(pitch=KICK, start_beat=tutti_beat, duration_beats=0.25, velocity=127))
-    drums_notes.append(NoteEvent(pitch=SNARE, start_beat=tutti_beat, duration_beats=0.25, velocity=127))
-    cymbal_wall_notes.append(NoteEvent(pitch=CRASH, start_beat=tutti_beat, duration_beats=0.50, velocity=127))
-    sub_bass_notes.append(NoteEvent(pitch="D2", start_beat=tutti_beat, duration_beats=0.30, velocity=127))
-    grit_bass_notes.append(NoteEvent(pitch="D3", start_beat=tutti_beat, duration_beats=0.30, velocity=127))
+    kick_notes.append(
+        NoteEvent(pitch=KICK, start_beat=tutti_beat, duration_beats=0.25, velocity=127)
+    )
+    drums_notes.append(
+        NoteEvent(pitch=SNARE, start_beat=tutti_beat, duration_beats=0.25, velocity=127)
+    )
+    cymbal_wall_notes.append(
+        NoteEvent(pitch=CRASH, start_beat=tutti_beat, duration_beats=0.50, velocity=127)
+    )
+    sub_bass_notes.append(
+        NoteEvent(pitch="D2", start_beat=tutti_beat, duration_beats=0.30, velocity=127)
+    )
+    grit_bass_notes.append(
+        NoteEvent(pitch="D3", start_beat=tutti_beat, duration_beats=0.30, velocity=127)
+    )
     for p_name in ("D4", "F#4", "A4", "D5"):
-        supersaw_chords_notes.append(NoteEvent(pitch=p_name, start_beat=tutti_beat, duration_beats=0.30, velocity=127))
-        staccato_piano_notes.append(NoteEvent(pitch=p_name, start_beat=tutti_beat, duration_beats=0.25, velocity=127))
-    lead_l_notes.append(NoteEvent(pitch="D5", start_beat=tutti_beat, duration_beats=0.30, velocity=127))
-    lead_r_notes.append(NoteEvent(pitch="D5", start_beat=tutti_beat, duration_beats=0.30, velocity=127))
-    screaming_lead_notes.append(NoteEvent(pitch="A5", start_beat=tutti_beat, duration_beats=0.30, velocity=110))
+        supersaw_chords_notes.append(
+            NoteEvent(
+                pitch=p_name, start_beat=tutti_beat, duration_beats=0.30, velocity=127
+            )
+        )
+        staccato_piano_notes.append(
+            NoteEvent(
+                pitch=p_name, start_beat=tutti_beat, duration_beats=0.25, velocity=127
+            )
+        )
+    lead_l_notes.append(
+        NoteEvent(pitch="D5", start_beat=tutti_beat, duration_beats=0.30, velocity=127)
+    )
+    lead_r_notes.append(
+        NoteEvent(pitch="D5", start_beat=tutti_beat, duration_beats=0.30, velocity=127)
+    )
+    screaming_lead_notes.append(
+        NoteEvent(pitch="A5", start_beat=tutti_beat, duration_beats=0.30, velocity=110)
+    )
     place(
         sfx_front,
-        SFX.render("sub_drop", duration_seconds=0.35, params={"f_start": 110.0, "f_end": 38.0}),
+        SFX.render(
+            "sub_drop", duration_seconds=0.35, params={"f_start": 110.0, "f_end": 38.0}
+        ),
         tl,
         tutti_beat,
         gain=1.25,
@@ -1153,73 +2306,101 @@ def main() -> None:
 
     kick_buf = kit.render(kick_notes, timeline=tl, duration_seconds=dur_sec)
     drums_buf = kit.render(drums_notes, timeline=tl, duration_seconds=dur_sec)
-    cymbal_wall_buf = kit.render(cymbal_wall_notes, timeline=tl, duration_seconds=dur_sec)
+    cymbal_wall_buf = kit.render(
+        cymbal_wall_notes, timeline=tl, duration_seconds=dur_sec
+    )
     v2_drums_buf = kit.render(v2_drums_notes, timeline=tl, duration_seconds=dur_sec)
 
-    sub_bass_buf = Synth("sub_bass", num_voices=2).render(sub_bass_notes, timeline=tl, duration_seconds=dur_sec)
-    grit_bass_buf = Synth("grit_saw_bass", num_voices=2, params={"cutoff": 2200.0, "drive": 2.0}).render(
-        grit_bass_notes, timeline=tl, duration_seconds=dur_sec
+    sub_bass_buf = Synth("sub_bass", num_voices=2).render(
+        sub_bass_notes, timeline=tl, duration_seconds=dur_sec
     )
+    grit_bass_buf = Synth(
+        "grit_saw_bass", num_voices=2, params={"cutoff": 2200.0, "drive": 2.0}
+    ).render(grit_bass_notes, timeline=tl, duration_seconds=dur_sec)
     pluck_bass_buf = Synth("lynx_pluck", num_voices=2).render(
         pluck_bass_notes, timeline=tl, duration_seconds=dur_sec
     )
-    v2_sub_buf = Synth("sub_bass", num_voices=2).render(v2_sub_notes, timeline=tl, duration_seconds=dur_sec)
+    v2_sub_buf = Synth("sub_bass", num_voices=2).render(
+        v2_sub_notes, timeline=tl, duration_seconds=dur_sec
+    )
 
     # Crisp, silky LYNX-derived band-limited synths (open 8-11 kHz air, gentle -2 dB @ 2.9 kHz ear safety!)
-    supersaw_chords_buf = Synth("lynx_supersaw", num_voices=12, params={"cutoff": 9500.0}).render(
-        supersaw_chords_notes, timeline=tl, duration_seconds=dur_sec
-    )
+    supersaw_chords_buf = Synth(
+        "lynx_supersaw", num_voices=12, params={"cutoff": 9500.0}
+    ).render(supersaw_chords_notes, timeline=tl, duration_seconds=dur_sec)
     circus_lead_buf = Synth(
-        "hyper_supersaw", num_voices=1, params={"detune": 0.015, "cutoff": 9800.0, "glide": 0.025, "release": 0.08}
+        "hyper_supersaw",
+        num_voices=1,
+        params={"detune": 0.015, "cutoff": 9800.0, "glide": 0.025, "release": 0.08},
     ).render(circus_lead_notes, timeline=tl, duration_seconds=dur_sec)
 
-    lead_l_buf = Synth("pulse_lead", num_voices=2, params={"duty": 0.32, "cutoff": 8500.0, "glide": 0.015}).render(
-        lead_l_notes, timeline=tl, duration_seconds=dur_sec
-    )
-    lead_r_buf = Synth("formant_saw_lead", num_voices=4, params={"drive": 1.6, "glide": 0.015}).render(
-        lead_r_notes, timeline=tl, duration_seconds=dur_sec
-    )
-    screaming_lead_buf = Synth("screaming_lead", num_voices=2, params={"glide": 0.012}).render(
-        screaming_lead_notes, timeline=tl, duration_seconds=dur_sec
-    )
+    lead_l_buf = Synth(
+        "pulse_lead",
+        num_voices=2,
+        params={"duty": 0.32, "cutoff": 8500.0, "glide": 0.015},
+    ).render(lead_l_notes, timeline=tl, duration_seconds=dur_sec)
+    lead_r_buf = Synth(
+        "formant_saw_lead", num_voices=4, params={"drive": 1.6, "glide": 0.015}
+    ).render(lead_r_notes, timeline=tl, duration_seconds=dur_sec)
+    screaming_lead_buf = Synth(
+        "screaming_lead", num_voices=2, params={"glide": 0.012}
+    ).render(screaming_lead_notes, timeline=tl, duration_seconds=dur_sec)
 
     # Real recorded Salamander Grand Piano SFZ (Yamaha C5) with release-cut for mechanical staccato!
     piano_sfz = StudioBundle.load_sfz("salamander-piano", "*Salamander*.sfz")
     staccato_piano_buf = piano_sfz.render(
-        staccato_piano_notes, timeline=tl, duration_seconds=dur_sec, release_override=0.028, gain=1.15
+        staccato_piano_notes,
+        timeline=tl,
+        duration_seconds=dur_sec,
+        release_override=0.028,
+        gain=1.15,
     )
-    pre_pedal_cc = sustain_pedal_events([b(PRE1_BAR + i, 0.0) for i in range(7)], release_gap_beats=0.06)
+    pre_pedal_cc = sustain_pedal_events(
+        [b(PRE1_BAR + i, 0.0) for i in range(7)], release_gap_beats=0.06
+    )
     sustain_piano_buf = piano_sfz.render(
-        sustain_piano_notes, timeline=tl, duration_seconds=dur_sec, cc_events=pre_pedal_cc, gain=1.10
+        sustain_piano_notes,
+        timeline=tl,
+        duration_seconds=dur_sec,
+        cc_events=pre_pedal_cc,
+        gain=1.10,
     )
     del piano_sfz
     gc.collect()
 
-    guitar_l_buf = Synth("overdrive_guitar", num_voices=4, params={"drive": 2.8, "release": 0.015}).render(
-        guitar_l_notes, timeline=tl, duration_seconds=dur_sec
+    guitar_l_buf = Synth(
+        "overdrive_guitar", num_voices=4, params={"drive": 2.8, "release": 0.015}
+    ).render(guitar_l_notes, timeline=tl, duration_seconds=dur_sec)
+    guitar_r_buf = Synth(
+        "overdrive_guitar", num_voices=4, params={"drive": 2.8, "release": 0.015}
+    ).render(guitar_r_notes, timeline=tl, duration_seconds=dur_sec)
+    calliope_buf = Synth("calliope", num_voices=4).render(
+        calliope_notes, timeline=tl, duration_seconds=dur_sec
     )
-    guitar_r_buf = Synth("overdrive_guitar", num_voices=4, params={"drive": 2.8, "release": 0.015}).render(
-        guitar_r_notes, timeline=tl, duration_seconds=dur_sec
+    chiptune_buf = Synth(
+        "chiptune_arp", num_voices=2, params={"pw_rate": 12.33, "cutoff": 8000.0}
+    ).render(chiptune_notes, timeline=tl, duration_seconds=dur_sec)
+    chiptune_arp_buf = Synth(
+        "chiptune_arp", num_voices=4, params={"pw_rate": 12.33, "cutoff": 7400.0}
+    ).render(chiptune_arp_notes, timeline=tl, duration_seconds=dur_sec)
+    wide_pad_buf = Synth("juno_chorus_pad", num_voices=12).render(
+        wide_pad_notes, timeline=tl, duration_seconds=dur_sec
     )
-    calliope_buf = Synth("calliope", num_voices=4).render(calliope_notes, timeline=tl, duration_seconds=dur_sec)
-    chiptune_buf = Synth("chiptune_arp", num_voices=2, params={"pw_rate": 12.33, "cutoff": 8000.0}).render(
-        chiptune_notes, timeline=tl, duration_seconds=dur_sec
-    )
-    chiptune_arp_buf = Synth("chiptune_arp", num_voices=4, params={"pw_rate": 12.33, "cutoff": 7400.0}).render(
-        chiptune_arp_notes, timeline=tl, duration_seconds=dur_sec
-    )
-    wide_pad_buf = Synth("juno_chorus_pad", num_voices=12).render(wide_pad_notes, timeline=tl, duration_seconds=dur_sec)
-    music_box_raw = Synth("eerie_music_box", num_voices=6, params={"wow": 0.0068}).render(
-        music_box_notes, timeline=tl, duration_seconds=dur_sec
-    )
+    music_box_raw = Synth(
+        "eerie_music_box", num_voices=6, params={"wow": 0.0068}
+    ).render(music_box_notes, timeline=tl, duration_seconds=dur_sec)
     music_box_bell = Synth("lynx_bell", num_voices=6).render(
         music_box_notes, timeline=tl, duration_seconds=dur_sec
     )
-    music_box_buf = AudioBuffer.layer([music_box_raw, music_box_bell], weights=[0.72, 0.38])
-    dark_pad_buf = Synth("dissonant_dark_pad", num_voices=8, params={"cutoff": 720.0}).render(
-        dark_pad_notes, timeline=tl, duration_seconds=dur_sec
+    music_box_buf = AudioBuffer.layer(
+        [music_box_raw, music_box_bell], weights=[0.72, 0.38]
     )
-    bridge_arp_buf = Synth("lynx_pluck", num_voices=4).render(bridge_arp_notes, timeline=tl, duration_seconds=dur_sec)
+    dark_pad_buf = Synth(
+        "dissonant_dark_pad", num_voices=8, params={"cutoff": 720.0}
+    ).render(dark_pad_notes, timeline=tl, duration_seconds=dur_sec)
+    bridge_arp_buf = Synth("lynx_pluck", num_voices=4).render(
+        bridge_arp_notes, timeline=tl, duration_seconds=dur_sec
+    )
 
     # =========================================================================
     # 3. CONSOLE MIXING, AUTOMATION, FILTER SWEEPS, TAPE STOP & GLITCH FILLS
@@ -1263,17 +2444,37 @@ def main() -> None:
     # Shared Aux Returns (Bright Silky Abbey Road Plate + Crisp Ping-Pong Delay + Murky Dark Reverb for Verse 2!)
     session.add_aux(
         "plate",
-        fx=FXChain().convolution_reverb("studio_plate", wet=1.0, dry=0.0, pre_delay_ms=16.0, hp_hz=350.0, lp_hz=8200.0),
+        fx=FXChain().convolution_reverb(
+            "studio_plate",
+            wet=1.0,
+            dry=0.0,
+            pre_delay_ms=16.0,
+            hp_hz=350.0,
+            lp_hz=8200.0,
+        ),
         fader_db=-7.5,
     )
     session.add_aux(
         "delay",
-        fx=FXChain().ping_pong_delay(delay_seconds=tl.beats_to_seconds(0.75), feedback=0.28, mix=1.0, hp_hz=350.0, lp_hz=7200.0),
+        fx=FXChain().ping_pong_delay(
+            delay_seconds=tl.beats_to_seconds(0.75),
+            feedback=0.28,
+            mix=1.0,
+            hp_hz=350.0,
+            lp_hz=7200.0,
+        ),
         fader_db=-10.0,
     )
     session.add_aux(
         "dark_verb",
-        fx=FXChain().convolution_reverb("concert_hall", wet=1.0, dry=0.0, pre_delay_ms=30.0, hp_hz=260.0, lp_hz=2400.0),
+        fx=FXChain().convolution_reverb(
+            "concert_hall",
+            wet=1.0,
+            dry=0.0,
+            pre_delay_ms=30.0,
+            hp_hz=260.0,
+            lp_hz=2400.0,
+        ),
         fader_db=-6.0,
     )
     # Match dark_verb to Verse 2 dynamics continuously (zero dead-air mute at Bar 9-10!) & cut cleanly before Bridge Siren!
@@ -1283,7 +2484,10 @@ def main() -> None:
             (b(V2_BAR, -0.02), -96.0),
             (b(V2_BAR, 0.0), -7.5),
             (b(V2_BAR + 10, 0.0), -7.5),
-            (b(V2_BAR + 19, 3.0), -2.5),  # Murky dark reverb swells into Oppression climax!
+            (
+                b(V2_BAR + 19, 3.0),
+                -2.5,
+            ),  # Murky dark reverb swells into Oppression climax!
             (b(BR_BAR, -0.02), -2.5),
             (b(BR_BAR, 0.0), -96.0),
         ],
@@ -1297,7 +2501,12 @@ def main() -> None:
         fx=FXChain()
         .mono_below(120.0)
         .peak_eq(2800.0, -2.0, q=1.5)
-        .automated_filter(mode="bandpass", cutoff_lane=bridge_low_lane, high_cutoff_lane=bridge_high_lane, timeline=tl)
+        .automated_filter(
+            mode="bandpass",
+            cutoff_lane=bridge_low_lane,
+            high_cutoff_lane=bridge_high_lane,
+            timeline=tl,
+        )
         .compressor(threshold_db=-8.0, ratio=3.5, attack_ms=4.0, release_ms=45.0),
         volume_automation=climax_gate_lane,
     )
@@ -1305,8 +2514,21 @@ def main() -> None:
         "drums_bus",
         fx=get_track_chain("tight_kit", bpm=BPM)
         .highpass(90.0)
-        .dynamic_eq(freq_hz=4600.0, q=1.5, threshold_db=-24.0, max_cut_db=3.5, ratio=3.0, attack_ms=6.0, release_ms=80.0)
-        .automated_filter(mode="bandpass", cutoff_lane=bridge_low_lane, high_cutoff_lane=bridge_high_lane, timeline=tl),
+        .dynamic_eq(
+            freq_hz=4600.0,
+            q=1.5,
+            threshold_db=-24.0,
+            max_cut_db=3.5,
+            ratio=3.0,
+            attack_ms=6.0,
+            release_ms=80.0,
+        )
+        .automated_filter(
+            mode="bandpass",
+            cutoff_lane=bridge_low_lane,
+            high_cutoff_lane=bridge_high_lane,
+            timeline=tl,
+        ),
         volume_automation=climax_gate_lane,
     )
     session.add_bus(
@@ -1314,7 +2536,12 @@ def main() -> None:
         fader_db=-1.0,
         fx=get_track_chain("round_low", bpm=BPM)
         .mono_below(130.0)
-        .automated_filter(mode="bandpass", cutoff_lane=bridge_low_lane, high_cutoff_lane=bridge_high_lane, timeline=tl),
+        .automated_filter(
+            mode="bandpass",
+            cutoff_lane=bridge_low_lane,
+            high_cutoff_lane=bridge_high_lane,
+            timeline=tl,
+        ),
         volume_automation=climax_gate_lane,
     )
     session.add_bus(
@@ -1323,9 +2550,30 @@ def main() -> None:
         .highpass(130.0)
         .peak_eq(310.0, -2.0, q=1.1)
         # Genuine Dynamic EQ taming 2.8 kHz & 4.6 kHz bursts (especially 1:05-1:18 & 1:42-2:24!)
-        .dynamic_eq(freq_hz=2800.0, q=1.5, threshold_db=-24.0, max_cut_db=5.0, ratio=3.5, attack_ms=6.0, release_ms=85.0)
-        .dynamic_eq(freq_hz=4600.0, q=1.5, threshold_db=-26.0, max_cut_db=4.5, ratio=3.5, attack_ms=6.0, release_ms=85.0)
-        .automated_filter(mode="bandpass", cutoff_lane=bridge_low_lane, high_cutoff_lane=bridge_high_lane, timeline=tl)
+        .dynamic_eq(
+            freq_hz=2800.0,
+            q=1.5,
+            threshold_db=-24.0,
+            max_cut_db=5.0,
+            ratio=3.5,
+            attack_ms=6.0,
+            release_ms=85.0,
+        )
+        .dynamic_eq(
+            freq_hz=4600.0,
+            q=1.5,
+            threshold_db=-26.0,
+            max_cut_db=4.5,
+            ratio=3.5,
+            attack_ms=6.0,
+            release_ms=85.0,
+        )
+        .automated_filter(
+            mode="bandpass",
+            cutoff_lane=bridge_low_lane,
+            high_cutoff_lane=bridge_high_lane,
+            timeline=tl,
+        )
         # Warm Tube Saturation on Synth Bus during Final Chorus & Outro (keeping silky highs intact!)
         .windowed(
             start_beat=b(CH2_BAR, 0.0),
@@ -1339,16 +2587,44 @@ def main() -> None:
         "leads_bus",
         fx=FXChain()
         .highpass(170.0)
-        .dynamic_eq(freq_hz=2800.0, q=1.5, threshold_db=-22.0, max_cut_db=4.5, ratio=3.5, attack_ms=6.0, release_ms=80.0)
-        .dynamic_eq(freq_hz=4600.0, q=1.6, threshold_db=-24.0, max_cut_db=4.5, ratio=3.5, attack_ms=6.0, release_ms=80.0)
+        .dynamic_eq(
+            freq_hz=2800.0,
+            q=1.5,
+            threshold_db=-22.0,
+            max_cut_db=4.5,
+            ratio=3.5,
+            attack_ms=6.0,
+            release_ms=80.0,
+        )
+        .dynamic_eq(
+            freq_hz=4600.0,
+            q=1.6,
+            threshold_db=-24.0,
+            max_cut_db=4.5,
+            ratio=3.5,
+            attack_ms=6.0,
+            release_ms=80.0,
+        )
         .high_shelf(7500.0, +1.5)
         .stereo_width(1.12)
         .add_stage(
             lambda buf: ducked_dark_echo(
-                buf, bpm=BPM, note="8n.", feedback=0.26, mix=0.14, hp_hz=350.0, lp_hz=6800.0, duck_amount=0.45
+                buf,
+                bpm=BPM,
+                note="8n.",
+                feedback=0.26,
+                mix=0.14,
+                hp_hz=350.0,
+                lp_hz=6800.0,
+                duck_amount=0.45,
             )
         )
-        .automated_filter(mode="bandpass", cutoff_lane=bridge_low_lane, high_cutoff_lane=bridge_high_lane, timeline=tl)
+        .automated_filter(
+            mode="bandpass",
+            cutoff_lane=bridge_low_lane,
+            high_cutoff_lane=bridge_high_lane,
+            timeline=tl,
+        )
         .compressor(threshold_db=-12.0, ratio=3.0, attack_ms=8.0, release_ms=75.0),
         volume_automation=climax_gate_lane,
     )
@@ -1357,8 +2633,11 @@ def main() -> None:
     v2_energy_lane = AutomationLane.from_pairs(
         [
             (0.0, 0.0),
-            (b(V2_BAR, 0.0), -7.5),       # Present, atmospheric eerie trance (~-8.5 to -9.5 LUFS)
-            (b(V2_BAR + 8, 0.0), -8.5),   # Gentle tension dip without dropping out
+            (
+                b(V2_BAR, 0.0),
+                -7.5,
+            ),  # Present, atmospheric eerie trance (~-8.5 to -9.5 LUFS)
+            (b(V2_BAR + 8, 0.0), -8.5),  # Gentle tension dip without dropping out
             (b(V2_BAR + 10, 0.0), -8.0),  # Smooth handoff into Oppression
             (b(V2_BAR + 19, 3.0), -3.5),  # Claustrophobic build before Siren shatters!
             (b(BR_BAR, -0.02), -3.5),
@@ -1411,7 +2690,9 @@ def main() -> None:
     # Track Strip Placement — Clear 3D Front-to-Back Depth!
     # FOREGROUND (focused center, crisp, drier): Kick, Sub/Grit Bass, Dual Main Leads, Circus Lead
     session.add_track("kick", kick_buf, trim_db=+2.0, bus="kick_bus")
-    session.add_track("drums_perc", drums_buf, trim_db=+0.5, bus="drums_bus", sends={"plate": -12.0})
+    session.add_track(
+        "drums_perc", drums_buf, trim_db=+0.5, bus="drums_bus", sends={"plate": -12.0}
+    )
     session.add_track(
         "cymbal_wall",
         cymbal_wall_buf,
@@ -1419,13 +2700,21 @@ def main() -> None:
         width=1.45,
         fx=FXChain()
         .highpass(4500.0)
-        .dynamic_eq(freq_hz=5200.0, q=1.4, threshold_db=-26.0, max_cut_db=4.0, ratio=3.5)
+        .dynamic_eq(
+            freq_hz=5200.0, q=1.4, threshold_db=-26.0, max_cut_db=4.0, ratio=3.5
+        )
         .lowpass(15000.0),
         bus="drums_bus",
         sends={"plate": -6.5},
     )
 
-    session.add_track("sub_bass", sub_bass_buf, trim_db=-1.5, fx=FXChain().lowpass(115.0), bus="bass_bus")
+    session.add_track(
+        "sub_bass",
+        sub_bass_buf,
+        trim_db=-1.5,
+        fx=FXChain().lowpass(115.0),
+        bus="bass_bus",
+    )
     session.add_track("grit_saw_bass", grit_bass_buf, trim_db=-1.0, bus="bass_bus")
     session.add_track("pluck_bass", pluck_bass_buf, trim_db=0.0, bus="bass_bus")
 
@@ -1472,8 +2761,12 @@ def main() -> None:
         width=1.42,
         fx=FXChain()
         .highpass(550.0)
-        .dynamic_eq(freq_hz=3600.0, q=1.5, threshold_db=-24.0, max_cut_db=4.5, ratio=3.5)
-        .dynamic_eq(freq_hz=5200.0, q=1.6, threshold_db=-26.0, max_cut_db=3.5, ratio=3.0)
+        .dynamic_eq(
+            freq_hz=3600.0, q=1.5, threshold_db=-24.0, max_cut_db=4.5, ratio=3.5
+        )
+        .dynamic_eq(
+            freq_hz=5200.0, q=1.6, threshold_db=-26.0, max_cut_db=3.5, ratio=3.0
+        )
         .lowpass(10800.0),
         bus="leads_bus",
         sends={"plate": -6.0, "delay": -9.5},
@@ -1484,7 +2777,10 @@ def main() -> None:
         staccato_piano_buf,
         trim_db=+1.8,
         pan=-0.14,
-        fx=FXChain().highpass(180.0).peak_eq(300.0, -1.8, q=1.0).high_shelf(6500.0, +2.2),
+        fx=FXChain()
+        .highpass(180.0)
+        .peak_eq(300.0, -1.8, q=1.0)
+        .high_shelf(6500.0, +2.2),
         bus="synths_bus",
         sends={"plate": -11.0},
     )
@@ -1493,7 +2789,10 @@ def main() -> None:
         sustain_piano_buf,
         trim_db=+1.5,
         pan=0.0,
-        fx=FXChain().highpass(140.0).peak_eq(300.0, -1.8, q=1.0).high_shelf(6500.0, +1.5),
+        fx=FXChain()
+        .highpass(140.0)
+        .peak_eq(300.0, -1.8, q=1.0)
+        .high_shelf(6500.0, +1.5),
         bus="synths_bus",
         sends={"plate": -6.0},
     )
@@ -1524,7 +2823,9 @@ def main() -> None:
         calliope_buf,
         trim_db=-2.2,
         pan=0.24,
-        fx=FXChain().automated_filter(mode="lowpass", cutoff_lane=v1_filter_lane, timeline=tl),
+        fx=FXChain().automated_filter(
+            mode="lowpass", cutoff_lane=v1_filter_lane, timeline=tl
+        ),
         bus="synths_bus",
         sends={"plate": -8.5},
     )
@@ -1535,8 +2836,12 @@ def main() -> None:
         pan=0.0,
         fx=FXChain()
         .highpass(200.0)
-        .dynamic_eq(freq_hz=3000.0, q=1.5, threshold_db=-24.0, max_cut_db=5.0, ratio=4.0)
-        .dynamic_eq(freq_hz=4800.0, q=1.5, threshold_db=-26.0, max_cut_db=4.5, ratio=4.0),
+        .dynamic_eq(
+            freq_hz=3000.0, q=1.5, threshold_db=-24.0, max_cut_db=5.0, ratio=4.0
+        )
+        .dynamic_eq(
+            freq_hz=4800.0, q=1.5, threshold_db=-26.0, max_cut_db=4.5, ratio=4.0
+        ),
         bus="leads_bus",
         sends={"plate": -11.0},
     )
@@ -1548,7 +2853,9 @@ def main() -> None:
         width=1.40,
         fx=FXChain()
         .highpass(260.0)
-        .dynamic_eq(freq_hz=3200.0, q=1.5, threshold_db=-26.0, max_cut_db=5.0, ratio=4.0)
+        .dynamic_eq(
+            freq_hz=3200.0, q=1.5, threshold_db=-26.0, max_cut_db=5.0, ratio=4.0
+        )
         .lowpass(6200.0),
         bus="synths_bus",
         sends={"plate": -6.5},
@@ -1574,8 +2881,20 @@ def main() -> None:
     )
 
     # Verse 2 Hypnosis Tracks (balanced low-end so Music Box, Coin Pendulum & Dark Pad shine without sub boom!)
-    session.add_track("v2_drums", v2_drums_buf, trim_db=-2.5, bus="verse2_bus", sends={"dark_verb": -12.0})
-    session.add_track("v2_sub", v2_sub_buf, trim_db=-4.5, fx=FXChain().lowpass(105.0), bus="verse2_bus")
+    session.add_track(
+        "v2_drums",
+        v2_drums_buf,
+        trim_db=-2.5,
+        bus="verse2_bus",
+        sends={"dark_verb": -12.0},
+    )
+    session.add_track(
+        "v2_sub",
+        v2_sub_buf,
+        trim_db=-4.5,
+        fx=FXChain().lowpass(105.0),
+        bus="verse2_bus",
+    )
     session.add_track(
         "v2_music_box",
         music_box_buf,
@@ -1593,21 +2912,50 @@ def main() -> None:
         bus="verse2_bus",
         sends={"dark_verb": -5.0},
     )
-    session.add_track("v2_coin_pendulum", clips=sfx_v2, trim_db=+3.0, bus="verse2_bus", sends={"dark_verb": -8.0})
-    session.add_track("v2_rumble", clips=sfx_rumble, trim_db=-6.0, fx=FXChain().highpass(42.0).lowpass(110.0), bus="verse2_bus")
+    session.add_track(
+        "v2_coin_pendulum",
+        clips=sfx_v2,
+        trim_db=+3.0,
+        bus="verse2_bus",
+        sends={"dark_verb": -8.0},
+    )
+    session.add_track(
+        "v2_rumble",
+        clips=sfx_rumble,
+        trim_db=-6.0,
+        fx=FXChain().highpass(42.0).lowpass(110.0),
+        bus="verse2_bus",
+    )
 
     # Front SFX & Ear Candy Track (bypasses music_gate & BPF so Reverse Suck, Siren, Cartoon SFX shine, warm & ear-safe!)
     session.add_track(
         "sfx_front",
         clips=sfx_front,
         trim_db=0.0,
-        fx=FXChain().add_stage(de_harsh_eq).peak_eq(3200.0, -3.0, q=1.5).lowpass(6200.0),
+        fx=FXChain()
+        .add_stage(de_harsh_eq)
+        .peak_eq(3200.0, -3.0, q=1.5)
+        .lowpass(6200.0),
         bus="master",
     )
 
     # Heavy Pumping Sidechain Compression: Kick -> Bass, Synths!
-    session.add_sidechain(target="bass_bus", trigger="kick_bus", threshold_db=-26.0, ratio=8.5, attack_ms=3.0, release_ms=95.0)
-    session.add_sidechain(target="synths_bus", trigger="kick_bus", threshold_db=-24.0, ratio=7.5, attack_ms=3.0, release_ms=105.0)
+    session.add_sidechain(
+        target="bass_bus",
+        trigger="kick_bus",
+        threshold_db=-26.0,
+        ratio=8.5,
+        attack_ms=3.0,
+        release_ms=95.0,
+    )
+    session.add_sidechain(
+        target="synths_bus",
+        trigger="kick_bus",
+        threshold_db=-24.0,
+        ratio=7.5,
+        attack_ms=3.0,
+        release_ms=105.0,
+    )
 
     # =========================================================================
     # 4. MASTER FX: INTRO HPF SWEEP, CHORUS GLITCH STUTTERS & <50ms HARD CUT!
@@ -1686,7 +3034,9 @@ def main() -> None:
     # Post-master zero-tail gate: Session.render applies post_master_fx AFTER
     # mastering (removing any multiband IIR crossover ring so audio hits exact
     # 0.0 by +44ms); the verified render is staged before its files are published.
-    post_cut = FXChain().hard_cut(cut_beat=tutti_beat + (0.036 / tl.seconds_per_beat), timeline=tl, fade_ms=8.0)
+    post_cut = FXChain().hard_cut(
+        cut_beat=tutti_beat + (0.036 / tl.seconds_per_beat), timeline=tl, fade_ms=8.0
+    )
     # Session.render() stages mix.wav and stems atomically and applies post_master_fx
     # after mastering with true-peak re-verification.
     gc.collect()
@@ -1714,9 +3064,13 @@ def main() -> None:
     if not np.isfinite(final_lufs):
         raise RuntimeError(f"Post-cut LUFS is not finite: {final_lufs}")
     if final_tp_dbtp > -1.0:
-        raise RuntimeError(f"Post-cut true peak {final_tp_dbtp:.2f} dBTP exceeds -1.0 dBTP ceiling")
+        raise RuntimeError(
+            f"Post-cut true peak {final_tp_dbtp:.2f} dBTP exceeds -1.0 dBTP ceiling"
+        )
     if max_after_50ms != 0.0:
-        raise RuntimeError(f"Post-cut Outro tail after +50 ms is non-zero: {max_after_50ms:.3e}")
+        raise RuntimeError(
+            f"Post-cut Outro tail after +50 ms is non-zero: {max_after_50ms:.3e}"
+        )
 
     print(
         f"Rendered Circus Rave Benchmark: {final_mix_path} "

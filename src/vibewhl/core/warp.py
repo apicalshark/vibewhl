@@ -77,25 +77,6 @@ def _buffer_fingerprint(data: np.ndarray) -> bytes:
     return h.digest()
 
 
-def _cache_get(cache: OrderedDict[AnyKey, AnyVal], key: AnyKey) -> AnyVal | None:
-    if key in cache:
-        cache.move_to_end(key)
-        return cache[key]
-    return None
-
-
-def _cache_put(cache: OrderedDict[AnyKey, AnyVal], key: AnyKey, value: AnyVal) -> None:
-    cache[key] = value
-    cache.move_to_end(key)
-    while len(cache) > _ANALYSIS_CACHE_MAX:
-        cache.popitem(last=False)
-
-
-# Type aliases for cache helpers (runtime-free)
-AnyKey = tuple[object, ...]
-AnyVal = object
-
-
 def _compute_stft_cached(
     data: np.ndarray, n_fft: int, hop: int, *, use_cache: bool = True
 ) -> tuple[np.ndarray, np.ndarray]:

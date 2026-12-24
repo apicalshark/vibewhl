@@ -314,3 +314,335 @@ def build_session():
     assert len(py_relink["already_ok"]) == 1
     assert collect_session_assets is not None
     assert relink_session_assets is not None
+
+
+def test_asset_resolver_enforces_root_containment_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Absolute, tilde, symlink, and relative '..' escapes are blocked unless opted in."""
+    outside_dir = tmp_path / "outside"
+    outside_wav = _write_test_wav(outside_dir / "secret.wav", freq=440.0)
+    proj_dir = tmp_path / "proj"
+    proj_dir.mkdir()
+
+    # 1. Absolute manifest target raises ParameterValidationError by default
+    abs_manifest = proj_dir / "abs.assets.json"
+    abs_manifest.write_text(
+        json.dumps({"version": 1, "assets": {"inst.wav": str(outside_wav)}}),
+        encoding="utf-8",
+    )
+    with (
+        asset_resolver_context(manifest_path=abs_manifest),
+        pytest.raises(ParameterValidationError, match="escapes manifest root"),
+    ):
+        resolve_asset_path("inst.wav")
+
+    # Explicit opt-in allows trusted external manifest target
+    with asset_resolver_context(manifest_path=abs_manifest, allow_external_paths=True):
+        assert resolve_asset_path("inst.wav") == outside_wav.resolve()
+
+    # 2. Tilde-prefixed manifest target raises ParameterValidationError by default
+    fake_home = tmp_path / "fake_home"
+    home_wav = _write_test_wav(fake_home / "home_secret.wav", freq=330.0)
+    monkeypatch.setenv("HOME", str(fake_home))
+    tilde_manifest = proj_dir / "tilde.assets.json"
+    tilde_manifest.write_text(
+        json.dumps({"version": 1, "assets": {"inst.wav": "~/home_secret.wav"}}),
+        encoding="utf-8",
+    )
+    with (
+        asset_resolver_context(manifest_path=tilde_manifest),
+        pytest.raises(ParameterValidationError, match="escapes manifest root"),
+    ):
+        resolve_asset_path("inst.wav")
+    assert home_wav.is_file()
+
+    # 3. Symlink inside base_dir pointing outside is rejected by default
+    sym_link = proj_dir / "link.wav"
+    sym_link.symlink_to(outside_wav)
+    sym_manifest = proj_dir / "sym.assets.json"
+    sym_manifest.write_text(
+        json.dumps({"version": 1, "assets": {"inst.wav": "link.wav"}}),
+        encoding="utf-8",
+    )
+    with (
+        asset_resolver_context(manifest_path=sym_manifest),
+        pytest.raises(ParameterValidationError, match="escapes manifest root"),
+    ):
+        resolve_asset_path("inst.wav")
+
+    # 4. Relative '..' traversal against base_dir or search_dirs must not resolve outside_wav
+    search_sub = tmp_path / "search_root"
+    search_sub.mkdir()
+    with asset_resolver_context(base_dir=proj_dir, search_dirs=[search_sub]):
+        assert resolve_asset_path("../outside/secret.wav", must_exist=False) is None
+        with pytest.raises(AssetNotFoundError):
+            resolve_asset_path("../outside/secret.wav", must_exist=True)
+
+    # 5. vibewhl collect must not copy external files referenced by an untrusted manifest
+    untrusted_dir = tmp_path / "untrusted_proj"
+    untrusted_dir.mkdir()
+    (untrusted_dir / MANIFEST_FILENAME).write_text(
+        json.dumps({"version": 1, "assets": {"vox.wav": str(outside_wav)}}),
+        encoding="utf-8",
+    )
+    script = untrusted_dir / "song.py"
+    script.write_text(
+        """
+from vibewhl.assembly import Session
+from vibewhl.core.playlist import AudioClip
+
+def build_session():
+    s = Session(bpm=120.0, bars=1)
+    s.add_track("vox", clips=[AudioClip("vox.wav", start_beat=0.0)])
+    return s
+""",
+        encoding="utf-8",
+    )
+    out_bundle = tmp_path / "collected_untrusted"
+    runner = CliRunner()
+    res = runner.invoke(
+        app, ["collect", str(script), "--out", str(out_bundle), "--json"]
+    )
+    assert res.exit_code != 0
+    assert not out_bundle.exists()
+
+
+def test_asset_provider_protocol_discovers_all_six_new_surfaces(
+    tmp_path: Path,
+) -> None:
+    """Solution #7: AssetProviderProtocol + discover_session_assets covers all 6 newly added surfaces."""
+    from vibewhl.assembly import Session
+    from vibewhl.assembly.asset_bundle import discover_session_assets
+    from vibewhl.core._asset_resolver import AssetProviderProtocol
+    from vibewhl.core.buffer import AudioBuffer
+    from vibewhl.core.comping import TakeLane
+    from vibewhl.core.playlist import AudioClip
+    from vibewhl.fx import FXChain
+    from vibewhl.fx.effect_rack import AudioEffectRack, EffectChain
+    from vibewhl.instruments import (
+        DrumKit,
+        GranularSynth,
+        InstrumentRack,
+        RackLayer,
+        SampleInstrument,
+        SFZInstrument,
+        SoundFont,
+        SpectralSynth,
+        WavetableSynth,
+    )
+
+    # All 10 classes implement AssetProviderProtocol
+    for cls in (
+        TakeLane,
+        AudioEffectRack,
+        InstrumentRack,
+        GranularSynth,
+        SpectralSynth,
+        SampleInstrument,
+        DrumKit,
+        WavetableSynth,
+        SFZInstrument,
+        SoundFont,
+    ):
+        assert hasattr(cls, "iter_assets")
+
+    ir_post_master = _write_test_wav(tmp_path / "ir_post_master.wav", freq=220.0)
+    ir_rack_chain = _write_test_wav(tmp_path / "ir_rack_chain.wav", freq=260.0)
+    ir_rack_post = _write_test_wav(tmp_path / "ir_rack_post.wav", freq=300.0)
+    take_wav = _write_test_wav(tmp_path / "take1.wav", freq=330.0)
+    granular_wav = _write_test_wav(tmp_path / "grain.wav", freq=370.0)
+    spectral_wav = _write_test_wav(tmp_path / "spectral.wav", freq=410.0)
+    rack_layer_wav = _write_test_wav(tmp_path / "layer_sample.wav", freq=440.0)
+
+    s = Session(bpm=120.0, bars=1)
+    # 1. Session.post_master_fx
+    s.post_master_fx = FXChain().convolution_reverb(ir_path=str(ir_post_master))
+
+    # 2. AudioEffectRack (parallel chain + post_fx)
+    rack_fx = AudioEffectRack(
+        chains=[
+            EffectChain(
+                name="wet",
+                fx=FXChain().convolution_reverb(ir_path=str(ir_rack_chain)),
+            )
+        ],
+        post_fx=FXChain().convolution_reverb(ir_path=str(ir_rack_post)),
+    )
+    assert isinstance(rack_fx, AssetProviderProtocol)
+
+    # 3. TakeLane.takes
+    lane = TakeLane(name="vox_takes")
+    lane.add_take(AudioClip(str(take_wav), start_beat=0.0))
+    assert isinstance(lane, AssetProviderProtocol)
+    s.add_track("vox", AudioBuffer.silence(4800), fx=FXChain().effect_rack(rack_fx))
+    s.playlist.add_take_lane("vox", lane)
+
+    # 4. InstrumentRack layer
+    inst_rack = InstrumentRack(
+        layers=[RackLayer(instrument=SampleInstrument(str(rack_layer_wav)), name="s1")]
+    )
+    assert isinstance(inst_rack, AssetProviderProtocol)
+    s.add_track("rack_trk", instrument=inst_rack)
+
+    # 5. GranularSynth
+    gran = GranularSynth(source=str(granular_wav))
+    assert isinstance(gran, AssetProviderProtocol)
+    s.add_track("gran_trk", instrument=gran)
+
+    # 6. SpectralSynth
+    spec = SpectralSynth(source=str(spectral_wav))
+    assert isinstance(spec, AssetProviderProtocol)
+    s.add_track("spec_trk", instrument=spec)
+
+    discovered = discover_session_assets(s)
+    found_resolved = {
+        d.resolved_path for d in discovered if d.resolved_path is not None
+    }
+    for expected in (
+        ir_post_master,
+        ir_rack_chain,
+        ir_rack_post,
+        take_wav,
+        granular_wav,
+        spectral_wav,
+        rack_layer_wav,
+    ):
+        assert expected.resolve() in found_resolved
+
+
+def test_freeze_fingerprint_tuning_drumkit_routing_and_portable_paths(
+    tmp_path: Path,
+) -> None:
+    """Solution #7: Track.tuning, DrumKit pad routing, and host-independent _serialize_path."""
+    from vibewhl.assembly import Session
+    from vibewhl.assembly._session_freeze import track_freeze_fingerprint
+    from vibewhl.core.freeze import FREEZE_CACHE_VERSION, _serialize_path
+    from vibewhl.instruments import DrumKit, SampleInstrument, Synth
+    from vibewhl.theory.tuning import TuningSystem
+
+    assert FREEZE_CACHE_VERSION == 4
+
+    # 1. Track.tuning change invalidates freeze fingerprint
+    s1 = Session(bpm=120.0, bars=1)
+    s1.add_track(
+        "lead",
+        instrument=Synth("lead"),
+        tuning=TuningSystem.preset("12tet", reference_hz=440.0),
+    )
+    fp_440 = track_freeze_fingerprint(s1, s1.tracks["lead"], "pre_fader")
+    s1.tracks["lead"].tuning = TuningSystem.preset("12tet", reference_hz=432.0)
+    fp_432 = track_freeze_fingerprint(s1, s1.tracks["lead"], "pre_fader")
+    assert fp_440 != fp_432
+
+    # 2. DrumKit pad output_bus and sends change invalidate freeze fingerprint
+    kit = DrumKit()
+    s2 = Session(bpm=120.0, bars=1)
+    s2.add_track("drums", instrument=kit)
+    fp_base = track_freeze_fingerprint(s2, s2.tracks["drums"], "pre_fader")
+    kit.set_pad(36, "kick", output_bus="kick_bus")
+    fp_bus = track_freeze_fingerprint(s2, s2.tracks["drums"], "pre_fader")
+    assert fp_bus != fp_base
+    kit.set_pad(36, "kick", output_bus="kick_bus", sends={"reverb": -6.0})
+    fp_send = track_freeze_fingerprint(s2, s2.tracks["drums"], "pre_fader")
+    assert fp_send != fp_bus
+
+    # 3. Byte-identical WAV files in different directories produce identical _serialize_path & fingerprint
+    dir_a = tmp_path / "host_a"
+    dir_b = tmp_path / "host_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    wav_a = _write_test_wav(dir_a / "clip.wav", freq=440.0)
+    wav_b = dir_b / "clip.wav"
+    wav_b.write_bytes(wav_a.read_bytes())
+
+    assert _serialize_path(wav_a) == _serialize_path(wav_b)
+    assert "path" not in _serialize_path(wav_a)
+    # Missing file still emits deterministic fallback
+    missing_path = tmp_path / "does_not_exist.wav"
+    missing_payload = _serialize_path(missing_path)
+    assert missing_payload == {"path": str(missing_path)}
+
+    sa = Session(bpm=120.0, bars=1)
+    sa.add_track("smp", instrument=SampleInstrument(str(wav_a)))
+    sb = Session(bpm=120.0, bars=1)
+    sb.add_track("smp", instrument=SampleInstrument(str(wav_b)))
+    assert track_freeze_fingerprint(
+        sa, sa.tracks["smp"], "pre_fader"
+    ) == track_freeze_fingerprint(sb, sb.tracks["smp"], "pre_fader")
+
+
+def test_relink_deterministic_sorted_tiebreak_and_export_date_override(
+    tmp_path: Path,
+) -> None:
+    """Solution #7: canonical sorted relink tie-break and explicit export_date override."""
+    from vibewhl.assembly import Session
+    from vibewhl.assembly.asset_bundle import relink_session_assets
+    from vibewhl.core.playlist import AudioClip
+
+    # Duplicate byte-identical files in two subdirs: 'a_first' must deterministically beat 'z_last'
+    orig_wav = _write_test_wav(tmp_path / "orig.wav", freq=330.0)
+    search_root = tmp_path / "lib"
+    (search_root / "z_last").mkdir(parents=True)
+    (search_root / "a_first").mkdir(parents=True)
+    cand_z = search_root / "z_last" / "orig.wav"
+    cand_a = search_root / "a_first" / "orig.wav"
+    cand_z.write_bytes(orig_wav.read_bytes())
+    cand_a.write_bytes(orig_wav.read_bytes())
+
+    manifest = tmp_path / MANIFEST_FILENAME
+    manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "assets": {
+                    "/missing/orig.wav": {
+                        "path": "assets/audio/orig.wav",
+                        "type": "audio",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = relink_session_assets(
+        manifest,
+        search_dirs=[search_root],
+        allow_external_paths=True,
+    )
+    assert len(res["relinked"]) == 1
+    assert res["relinked"][0]["resolved_path"] == str(cand_a.resolve())
+
+    # export_date pins $date across mix, stem, bus stem, and variant exports
+    from vibewhl.assembly import MixVariant
+    from vibewhl.core.export import ExportConfig, ExportFormat
+
+    s = Session(bpm=120.0, bars=1, title="demo")
+    s.add_bus("music")
+    s.add_track(
+        "tone",
+        clips=[AudioClip(str(orig_wav), start_beat=0.0)],
+        bus="music",
+    )
+    out_dir = tmp_path / "exports"
+    out_dir.mkdir()
+
+    bundle = s.render(
+        out_dir,
+        exports=[
+            ExportConfig(format=ExportFormat.WAV, filename="$project_$date.$format")
+        ],
+        stem_template="$track_$date",
+        bus_stem_template="$bus_$date",
+        save_bus_stems=True,
+        variants=[MixVariant(name="alt", filename_template="$project_$variant_$date")],
+        bypass_mastering=True,
+        export_date="2026-01-15",
+    )
+    assert bundle.mix_path is not None
+    assert Path(bundle.mix_path).name == "demo_2026-01-15.wav"
+    assert (out_dir / "stems" / "tone_2026-01-15.wav").is_file()
+    assert (out_dir / "bus_stems" / "music_2026-01-15.wav").is_file()
+    assert "alt" in bundle.variants
+    assert bundle.variants["alt"].mix_path is not None
+    assert Path(bundle.variants["alt"].mix_path).name == "demo_alt_2026-01-15.wav"

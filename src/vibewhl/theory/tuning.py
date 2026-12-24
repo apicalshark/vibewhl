@@ -13,6 +13,12 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Literal
 
+from vibewhl.theory._errors import (
+    LookupValidationError,
+    ParameterValidationError,
+    TypeValidationError,
+)
+
 __all__ = [
     "TUNING_PRESETS",
     "KeyboardMapping",
@@ -44,7 +50,9 @@ def _ratio_to_cents(ratio: float | Fraction | str) -> float:
         value = float(ratio)
 
     if not math.isfinite(value) or value <= 0.0:
-        raise ValueError(f"Ratio must be finite and positive, got {ratio!r}")
+        raise ParameterValidationError(
+            f"Ratio must be finite and positive, got {ratio!r}"
+        )
     return _OCTAVE_CENTS * math.log2(value)
 
 
@@ -68,7 +76,7 @@ def _read_text_or_path(source: str | Path) -> str:
             except OSError:
                 pass
         return source
-    raise TypeError(f"Expected str or Path, got {type(source).__name__}")
+    raise TypeValidationError(f"Expected str or Path, got {type(source).__name__}")
 
 
 def _strip_scl_line(line: str) -> str:
@@ -114,31 +122,41 @@ class KeyboardMapping:
 
     def __post_init__(self) -> None:
         if self.map_size < 0:
-            raise ValueError(f"map_size must be >= 0, got {self.map_size}")
+            raise ParameterValidationError(
+                f"map_size must be >= 0, got {self.map_size}"
+            )
         if not (0 <= self.first_midi <= 127):
-            raise ValueError(f"first_midi must be in 0..127, got {self.first_midi}")
+            raise ParameterValidationError(
+                f"first_midi must be in 0..127, got {self.first_midi}"
+            )
         if not (0 <= self.last_midi <= 127):
-            raise ValueError(f"last_midi must be in 0..127, got {self.last_midi}")
+            raise ParameterValidationError(
+                f"last_midi must be in 0..127, got {self.last_midi}"
+            )
         if self.first_midi > self.last_midi:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"first_midi ({self.first_midi}) must be <= last_midi ({self.last_midi})"
             )
         if not (0 <= self.middle_midi <= 127):
-            raise ValueError(f"middle_midi must be in 0..127, got {self.middle_midi}")
+            raise ParameterValidationError(
+                f"middle_midi must be in 0..127, got {self.middle_midi}"
+            )
         if not (0 <= self.reference_midi <= 127):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"reference_midi must be in 0..127, got {self.reference_midi}"
             )
         if self.map_size > 0 and len(self.mapping) != self.map_size:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Expected {self.map_size} mapping entries, got {len(self.mapping)}"
             )
         if not math.isfinite(self.reference_hz) or self.reference_hz <= 0.0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"reference_hz must be finite and positive, got {self.reference_hz}"
             )
         if self.formal_octave < 0:
-            raise ValueError(f"formal_octave must be >= 0, got {self.formal_octave}")
+            raise ParameterValidationError(
+                f"formal_octave must be >= 0, got {self.formal_octave}"
+            )
 
 
 def parse_scl(text: str) -> ParsedSCL:
@@ -160,21 +178,27 @@ def parse_scl(text: str) -> ParsedSCL:
         content_lines.append(stripped)
 
     if len(content_lines) < 2:
-        raise ValueError("Invalid .scl data: missing description or note count line")
+        raise ParameterValidationError(
+            "Invalid .scl data: missing description or note count line"
+        )
 
     description = content_lines[0]
     count_token = content_lines[1].split()[0] if content_lines[1] else ""
     try:
         note_count = int(count_token)
     except ValueError as exc:
-        raise ValueError(f"Invalid .scl note count: {content_lines[1]!r}") from exc
+        raise ParameterValidationError(
+            f"Invalid .scl note count: {content_lines[1]!r}"
+        ) from exc
 
     if note_count < 0:
-        raise ValueError(f"Invalid .scl note count (must be >= 0): {note_count}")
+        raise ParameterValidationError(
+            f"Invalid .scl note count (must be >= 0): {note_count}"
+        )
 
     pitch_lines = [line for line in content_lines[2:] if line]
     if len(pitch_lines) < note_count:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Invalid .scl data: declared {note_count} notes, found {len(pitch_lines)}"
         )
 
@@ -185,27 +209,29 @@ def parse_scl(text: str) -> ParsedSCL:
             try:
                 value = float(token)
             except ValueError as exc:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Invalid .scl cents value at line {idx + 1}: {token!r}"
                 ) from exc
             if not math.isfinite(value):
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Non-finite .scl cents value at line {idx + 1}: {token!r}"
                 )
             cents_values.append(value)
         elif "/" in token:
             parts = token.split("/")
             if len(parts) != 2:
-                raise ValueError(f"Invalid .scl ratio at line {idx + 1}: {token!r}")
+                raise ParameterValidationError(
+                    f"Invalid .scl ratio at line {idx + 1}: {token!r}"
+                )
             try:
                 num = int(parts[0])
                 den = int(parts[1])
             except ValueError as exc:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Invalid .scl ratio at line {idx + 1}: {token!r}"
                 ) from exc
             if num <= 0 or den <= 0:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Ratio components must be positive at line {idx + 1}: {token!r}"
                 )
             cents_values.append(_OCTAVE_CENTS * math.log2(num / den))
@@ -213,11 +239,11 @@ def parse_scl(text: str) -> ParsedSCL:
             try:
                 num = int(token)
             except ValueError as exc:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Invalid .scl integer ratio at line {idx + 1}: {token!r}"
                 ) from exc
             if num <= 0:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Integer ratio must be positive at line {idx + 1}: {token!r}"
                 )
             cents_values.append(_OCTAVE_CENTS * math.log2(float(num)))
@@ -237,7 +263,7 @@ def parse_kbm(text: str) -> KeyboardMapping:
         entries.append(stripped.split()[0])
 
     if len(entries) < 7:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Invalid .kbm data: expected at least 7 header lines, got {len(entries)}"
         )
 
@@ -250,7 +276,9 @@ def parse_kbm(text: str) -> KeyboardMapping:
         reference_hz = float(entries[5])
         formal_octave = int(entries[6])
     except ValueError as exc:
-        raise ValueError(f"Invalid .kbm header values: {entries[:7]!r}") from exc
+        raise ParameterValidationError(
+            f"Invalid .kbm header values: {entries[:7]!r}"
+        ) from exc
 
     if map_size == 0:
         return KeyboardMapping(
@@ -266,7 +294,7 @@ def parse_kbm(text: str) -> KeyboardMapping:
 
     raw_map = entries[7:]
     if len(raw_map) < map_size:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Invalid .kbm data: declared map_size={map_size}, found {len(raw_map)} entries"
         )
 
@@ -279,7 +307,7 @@ def parse_kbm(text: str) -> KeyboardMapping:
             try:
                 mapping.append(int(token))
             except ValueError as exc:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Invalid .kbm degree entry at index {idx}: {token!r}"
                 ) from exc
 
@@ -441,15 +469,15 @@ def _normalize_cents(
     """Normalize a sequence of cents into degrees 1..N ending with the period."""
     values = [float(c) for c in cents]
     if not values:
-        raise ValueError("cents sequence must not be empty")
+        raise ParameterValidationError("cents sequence must not be empty")
     for c in values:
         if not math.isfinite(c):
-            raise ValueError(f"cents value must be finite, got {c!r}")
+            raise ParameterValidationError(f"cents value must be finite, got {c!r}")
 
     if abs(values[0]) < 1e-12:
         values = values[1:]
         if not values:
-            raise ValueError(
+            raise ParameterValidationError(
                 "cents sequence must contain at least one interval above 0.0"
             )
         if period_cents is not None and abs(values[-1] - period_cents) > 1e-9:
@@ -460,7 +488,9 @@ def _normalize_cents(
         values.append(float(period_cents))
 
     if values[-1] <= 0.0:
-        raise ValueError(f"period cents must be positive, got {values[-1]!r}")
+        raise ParameterValidationError(
+            f"period cents must be positive, got {values[-1]!r}"
+        )
     return tuple(values)
 
 
@@ -491,17 +521,21 @@ class TuningSystem:
 
     def __post_init__(self) -> None:
         if not self.cents:
-            raise ValueError("TuningSystem.cents must not be empty")
+            raise ParameterValidationError("TuningSystem.cents must not be empty")
         if not all(math.isfinite(c) for c in self.cents):
-            raise ValueError("All cents values must be finite")
+            raise ParameterValidationError("All cents values must be finite")
         if self.cents[-1] <= 0.0:
-            raise ValueError(f"Period cents must be positive, got {self.cents[-1]}")
+            raise ParameterValidationError(
+                f"Period cents must be positive, got {self.cents[-1]}"
+            )
         if not math.isfinite(self.reference_hz) or self.reference_hz <= 0.0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"reference_hz must be finite and positive, got {self.reference_hz}"
             )
         if self.unmapped_policy not in ("error", "12tet", "nearest"):
-            raise ValueError(f"Unknown unmapped_policy: {self.unmapped_policy!r}")
+            raise ParameterValidationError(
+                f"Unknown unmapped_policy: {self.unmapped_policy!r}"
+            )
 
     @property
     def steps_per_period(self) -> int:
@@ -596,14 +630,14 @@ class TuningSystem:
         note_cents, is_mapped = self._resolve_cents_from_root(midi_note)
         if not is_mapped:
             if self.unmapped_policy == "error":
-                raise ValueError(
+                raise ParameterValidationError(
                     f"MIDI note {midi_note} is unmapped in tuning system {self.name!r}"
                 )
             if self.unmapped_policy == "12tet":
                 return _twelve_tet_hz(midi_note, fine_pitch_cents)
             nearest = self._nearest_mapped_midi(midi_note)
             if nearest is None:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"No mapped MIDI notes available in tuning system {self.name!r}"
                 )
             note_cents, _ = self._resolve_cents_from_root(nearest)
@@ -648,7 +682,7 @@ class TuningSystem:
         key = _PRESET_ALIASES.get(name.strip().lower())
         if key is None:
             available = ", ".join(sorted(_RAW_PRESETS.keys()))
-            raise KeyError(
+            raise LookupValidationError(
                 f"Unknown tuning preset {name!r}. Available presets: {available}"
             )
         description, cents = _RAW_PRESETS[key]
@@ -730,7 +764,9 @@ class TuningSystem:
         scl_text = _read_text_or_path(path_or_text)
         parsed = parse_scl(scl_text)
         if not parsed.cents:
-            raise ValueError("Cannot construct TuningSystem from a 0-note .scl scale")
+            raise ParameterValidationError(
+                "Cannot construct TuningSystem from a 0-note .scl scale"
+            )
 
         parsed_kbm: KeyboardMapping | None = None
         if kbm is not None:

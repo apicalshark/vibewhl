@@ -38,8 +38,25 @@ class DrumReplaceResult:
     pattern: Pattern
 
 
-def _ensure_stereo_len(buf: AudioBuffer, n_samples: int, sr: int) -> np.ndarray:
-    """Return channels-first (2, n_samples) float32 array."""
+def _resample_stereo_if_needed(
+    arr: np.ndarray, src_sr: int, target_sr: int
+) -> np.ndarray:
+    """Resample ``(2, N)`` float32 audio when ``src_sr != target_sr`` via soxr VHQ."""
+    if src_sr <= 0 or target_sr <= 0 or src_sr == target_sr or arr.shape[1] == 0:
+        return arr
+    import soxr
+
+    resampled = soxr.resample(
+        np.ascontiguousarray(arr.T, dtype=np.float32),
+        float(src_sr),
+        float(target_sr),
+        quality="VHQ",
+    )
+    return np.ascontiguousarray(resampled.T, dtype=np.float32)
+
+
+def _to_stereo_array(buf: AudioBuffer, target_sr: int) -> np.ndarray:
+    """Convert an AudioBuffer to channels-first ``(2, M)`` float32 at ``target_sr``."""
     arr = np.asarray(buf.data, dtype=np.float32)
     if arr.ndim == 1:
         arr = np.stack([arr, arr], axis=0)
@@ -51,11 +68,17 @@ def _ensure_stereo_len(buf: AudioBuffer, n_samples: int, sr: int) -> np.ndarray:
         arr = arr.T.copy()
     else:
         arr = arr[:2, :]
+    buf_sr = int(getattr(buf, "sample_rate", target_sr) or target_sr)
+    return _resample_stereo_if_needed(arr, buf_sr, target_sr)
+
+
+def _ensure_stereo_len(buf: AudioBuffer, n_samples: int, sr: int) -> np.ndarray:
+    """Return channels-first ``(2, n_samples)`` float32 array resampled to ``sr``."""
+    arr = _to_stereo_array(buf, sr)
     out = np.zeros((2, n_samples), dtype=np.float32)
     ln = min(n_samples, arr.shape[1])
     if ln > 0:
         out[:, :ln] = arr[:, :ln]
-    del sr
     return out
 
 
@@ -123,17 +146,7 @@ def replace_drums(
                     sample = replacement.get(DRUM_CLASS_MIDI_NOTES[hit.drum_class])
                 if sample is None:
                     continue
-                s_data = np.asarray(sample.data, dtype=np.float32)
-                if s_data.ndim == 1:
-                    s_data = np.stack([s_data, s_data], axis=0)
-                elif s_data.shape[0] == 2:
-                    pass
-                elif s_data.shape[0] == 1:
-                    s_data = np.repeat(s_data, 2, axis=0)
-                elif s_data.shape[1] == 2:
-                    s_data = s_data.T.copy()
-                else:
-                    s_data = s_data[:2, :]
+                s_data = _to_stereo_array(sample, sr)
                 s0 = hit.sample_index
                 s1 = min(n_samples, s0 + s_data.shape[1])
                 ln = s1 - s0

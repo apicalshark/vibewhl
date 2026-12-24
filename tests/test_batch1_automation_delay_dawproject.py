@@ -216,9 +216,9 @@ def test_mute_automation_step_gate_and_dawproject_roundtrip(tmp_path: Path) -> N
     cutoff_lane = AutomationLane.from_pairs([(0.0, 600.0), (4.0, 4000.0)])
     send_lane = AutomationLane.from_pairs([(0.0, -18.0), (4.0, -3.0)])
 
-    buf = _dc(0.5, total_samples=SAMPLE_RATE * 4)
+    buf = _dc(0.25, total_samples=SAMPLE_RATE * 4)
     aclip = AudioClip(
-        source=AudioBuffer(np.full((2, SAMPLE_RATE), 0.3, dtype=np.float32)),
+        source=AudioBuffer(np.full((2, SAMPLE_RATE), 0.15, dtype=np.float32)),
         start_beat=0.0,
         length_beats=4.0,
         loop=True,
@@ -250,7 +250,7 @@ def test_mute_automation_step_gate_and_dawproject_roundtrip(tmp_path: Path) -> N
         length_beats=4.0,
     )
     pclip = PatternClip(pattern=pat, start_beat=0.0, offset_beats=1.0, length_beats=2.0)
-    sess.add_track("midi_trk", instrument=Synth("epiano"), clips=[pclip])
+    sess.add_track("midi_trk", instrument=Synth("epiano"), clips=[pclip], fader_db=-6.0)
 
     # Render mute_automation and verify muted region [beat 2..4] = [1.0s..2.0s] is silent
     bundle = sess.render(tmp_path / "out", bypass_mastering=True)

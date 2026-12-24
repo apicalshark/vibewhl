@@ -24,6 +24,7 @@ from vibewhl.core.dsp import (
     _measure_integrated_lufs,
     measure_true_peak_dbtp,
 )
+from vibewhl.core.errors import DSPExecutionError
 from vibewhl.core.params import Param
 from vibewhl.fx._master_dsp import (  # noqa: F401
     _apply_3band_mbc,
@@ -933,7 +934,7 @@ def _master_bus_with_true_peak(
         g = next_g
 
     if best_buf is None:
-        raise RuntimeError(
+        raise DSPExecutionError(
             "master_bus failed to produce a finite loudness measurement for non-silent audio"
         )
 
@@ -945,7 +946,7 @@ def _master_bus_with_true_peak(
             best_g, verify_tp=True, coarse_clipper=False
         )
         if not np.isfinite(best_lufs) or best_tp4 is None:
-            raise RuntimeError(
+            raise DSPExecutionError(
                 "master_bus failed to produce a finite loudness measurement for non-silent audio"
             )
         best_err = abs(target_lufs - best_lufs)

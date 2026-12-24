@@ -19,6 +19,7 @@ from pedalboard import (
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
 from vibewhl.core.dsp import safe_sosfilt
+from vibewhl.core.errors import ParameterValidationError, TypeValidationError
 from vibewhl.core.validation import ValidationIssue
 from vibewhl.fx._pedalboard import run_pedalboard
 from vibewhl.fx.routing import _smooth_band_mask
@@ -36,18 +37,18 @@ def _validate_crossovers(crossovers: Sequence[float]) -> list[float]:
     """Validate strictly ascending crossover frequencies inside (20.0, 20000.0) Hz."""
     freqs = [float(f) for f in crossovers]
     if not freqs:
-        raise ValueError(
+        raise ParameterValidationError(
             "crossovers must contain at least one frequency in (20.0, 20000.0) Hz"
         )
     for f in freqs:
         if not np.isfinite(f) or not (_MIN_CROSSOVER_HZ < f < _MAX_CROSSOVER_HZ):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Crossover frequency {f} Hz is outside the valid range "
                 f"({_MIN_CROSSOVER_HZ}, {_MAX_CROSSOVER_HZ}) Hz"
             )
     for prev, curr in itertools.pairwise(freqs):
         if curr <= prev:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Crossover frequencies must be strictly ascending, got {freqs}"
             )
     return freqs
@@ -60,32 +61,38 @@ def _validate_haas_delay_params(
 ) -> tuple[float, str, float]:
     """Validate haas_delay parameters without running DSP."""
     if isinstance(delay_ms, bool):
-        raise TypeError(f"haas_delay delay_ms must be in [0.1, 40.0], got {delay_ms!r}")
+        raise TypeValidationError(
+            f"haas_delay delay_ms must be in [0.1, 40.0], got {delay_ms!r}"
+        )
     try:
         d_ms = float(delay_ms)
     except (TypeError, ValueError) as exc:
-        raise ValueError(
+        raise ParameterValidationError(
             f"haas_delay delay_ms must be in [0.1, 40.0], got {delay_ms!r}"
         ) from exc
     if not np.isfinite(d_ms) or not (0.1 <= d_ms <= 40.0):
-        raise ValueError(f"haas_delay delay_ms must be in [0.1, 40.0], got {delay_ms}")
+        raise ParameterValidationError(
+            f"haas_delay delay_ms must be in [0.1, 40.0], got {delay_ms}"
+        )
     if not isinstance(channel, str) or channel.lower() not in ("left", "right"):
-        raise ValueError(
+        raise ParameterValidationError(
             f"haas_delay channel must be 'left' or 'right', got {channel!r}"
         )
     ch_norm = channel.lower()
     if isinstance(mix, bool):
-        raise TypeError(
+        raise TypeValidationError(
             f"haas_delay mix must be a finite number in [0.0, 1.0], got {mix!r}"
         )
     try:
         mix_f = float(mix)
     except (TypeError, ValueError) as exc:
-        raise ValueError(
+        raise ParameterValidationError(
             f"haas_delay mix must be a finite number in [0.0, 1.0], got {mix!r}"
         ) from exc
     if not np.isfinite(mix_f) or not (0.0 <= mix_f <= 1.0):
-        raise ValueError(f"haas_delay mix must be in [0.0, 1.0], got {mix}")
+        raise ParameterValidationError(
+            f"haas_delay mix must be in [0.0, 1.0], got {mix}"
+        )
     return d_ms, ch_norm, mix_f
 
 
@@ -98,12 +105,12 @@ def _validate_multiband_imager_params(
     width_list = [float(w) for w in widths]
     for idx, w in enumerate(width_list):
         if not np.isfinite(w):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"multiband_imager widths[{idx}] must be finite, got {w!r}"
             )
     expected_bands = len(freqs) + 1
     if len(width_list) != expected_bands:
-        raise ValueError(
+        raise ParameterValidationError(
             f"multiband_imager: expected {expected_bands} width values for "
             f"{len(freqs)} crossovers, got {len(width_list)}"
         )
@@ -142,13 +149,17 @@ def _validate_branch(branch: Any) -> Any:
         return None
     if (hasattr(branch, "process") and callable(branch.process)) or callable(branch):
         return branch
-    raise TypeError(f"FX branch of type {type(branch).__name__} is not processible")
+    raise TypeValidationError(
+        f"FX branch of type {type(branch).__name__} is not processible"
+    )
 
 
 def _validate_band_index(band: int, num_bands: int) -> int:
     """Validate and normalize a band index against ``num_bands``."""
     if isinstance(band, bool) or not isinstance(band, (int, np.integer)):
-        raise TypeError(f"Band index must be an int, got {type(band).__name__}")
+        raise TypeValidationError(
+            f"Band index must be an int, got {type(band).__name__}"
+        )
     idx = int(band)
     if idx < 0:
         idx += num_bands
@@ -157,17 +168,13 @@ def _validate_band_index(band: int, num_bands: int) -> int:
     return idx
 
 
-def _validate_finite_float(name: str, value: float) -> float:
-    val = float(value)
-    if not np.isfinite(val):
-        raise ValueError(f"{name} must be finite, got {value!r}")
-    return val
+from vibewhl.core.errors import validate_finite_float as _validate_finite_float
 
 
 def _validate_width_oct(value: float) -> float:
     val = _validate_finite_float("width_oct", value)
     if val <= 0.0:
-        raise ValueError(f"width_oct must be > 0.0, got {value!r}")
+        raise ParameterValidationError(f"width_oct must be > 0.0, got {value!r}")
     return val
 
 
@@ -306,7 +313,9 @@ def _run_branch(branch: Any, buf: AudioBuffer, n: int) -> np.ndarray:
         if not isinstance(out, AudioBuffer):
             out = AudioBuffer.from_array(np.asarray(out))
         return out.pad_or_trim(n).data.astype(np.float64, copy=False)
-    raise TypeError(f"FX branch of type {type(branch).__name__} is not processible")
+    raise TypeValidationError(
+        f"FX branch of type {type(branch).__name__} is not processible"
+    )
 
 
 def _lr4_sos(fc: float, *, high: bool) -> np.ndarray:
@@ -478,7 +487,7 @@ class FrequencySplitFX:
     def crossovers(self, value: Sequence[float]) -> None:
         freqs = _validate_crossovers(value)
         if len(freqs) + 1 != len(self._chains):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"FrequencySplitFX: expected {len(self._chains) - 1} crossovers for "
                 f"{len(self._chains)} bands, got {len(freqs)}; use set_crossovers() to resize bands"
             )
@@ -496,7 +505,7 @@ class FrequencySplitFX:
         chain_list = list(value)
         num_bands = self.num_bands
         if len(chain_list) != num_bands:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"FrequencySplitFX: expected {num_bands} band chains for "
                 f"{len(self._crossovers)} crossovers, got {len(chain_list)}"
             )
@@ -511,7 +520,7 @@ class FrequencySplitFX:
         weight_list = list(value)
         num_bands = self.num_bands
         if len(weight_list) != num_bands:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"FrequencySplitFX: expected {num_bands} weights, got {len(weight_list)}"
             )
         self._weights = [_validate_finite_float("weight", w) for w in weight_list]
@@ -525,7 +534,7 @@ class FrequencySplitFX:
         mute_list = list(value)
         num_bands = self.num_bands
         if len(mute_list) != num_bands:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"FrequencySplitFX: expected {num_bands} mute flags, got {len(mute_list)}"
             )
         self._mutes = [bool(m) for m in mute_list]
@@ -539,7 +548,7 @@ class FrequencySplitFX:
         solo_list = list(value)
         num_bands = self.num_bands
         if len(solo_list) != num_bands:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"FrequencySplitFX: expected {num_bands} solo flags, got {len(solo_list)}"
             )
         self._solos = [bool(s) for s in solo_list]
@@ -592,7 +601,7 @@ class FrequencySplitFX:
         same_count = new_num_bands == len(self._chains)
 
         if not same_count and chains is None:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"FrequencySplitFX: changing band count from {len(self._chains)} to "
                 f"{new_num_bands} requires passing matching chains"
             )
@@ -600,7 +609,7 @@ class FrequencySplitFX:
         if chains is not None:
             chain_list = list(chains)
             if len(chain_list) != new_num_bands:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"FrequencySplitFX: expected {new_num_bands} band chains for "
                     f"{len(freqs)} crossovers, got {len(chain_list)}"
                 )
@@ -611,7 +620,7 @@ class FrequencySplitFX:
         if weights is not None:
             weight_list = list(weights)
             if len(weight_list) != new_num_bands:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"FrequencySplitFX: expected {new_num_bands} weights, got {len(weight_list)}"
                 )
             next_weights = [_validate_finite_float("weight", w) for w in weight_list]
@@ -621,7 +630,7 @@ class FrequencySplitFX:
         if mutes is not None:
             mute_list = list(mutes)
             if len(mute_list) != new_num_bands:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"FrequencySplitFX: expected {new_num_bands} mute flags, got {len(mute_list)}"
                 )
             next_mutes = [bool(m) for m in mute_list]
@@ -631,7 +640,7 @@ class FrequencySplitFX:
         if solos is not None:
             solo_list = list(solos)
             if len(solo_list) != new_num_bands:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"FrequencySplitFX: expected {new_num_bands} solo flags, got {len(solo_list)}"
                 )
             next_solos = [bool(s) for s in solo_list]

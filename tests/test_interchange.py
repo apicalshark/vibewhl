@@ -1165,7 +1165,7 @@ def test_sidecar_roundtrip_preserves_arrangement_and_gain_staging(
     with zipfile.ZipFile(archive, "r") as zf:
         assert "vibewhl/extensions.json" in zf.namelist()
         sidecar_data = json.loads(zf.read("vibewhl/extensions.json").decode("utf-8"))
-        assert sidecar_data["schema_version"] == 2
+        assert sidecar_data["schema_version"] == 3
         assert sidecar_data["session"]["bars"] == pytest.approx(4.0)
         proj_xml = zf.read("project.xml").decode("utf-8")
         assert "chord_lane" not in proj_xml
@@ -1567,7 +1567,7 @@ def test_dawproject_import_placeholder_instrument_validates_and_renders(
     session.add_track("audio_bed", _sine_buffer(220.0, 0.25))
 
     archive = tmp_path / "renderable.dawproject"
-    export_dawproject(session, archive)
+    export_dawproject(session, archive, include_vibewhl_sidecar=False)
 
     # Default placeholder instrument
     imported, imp_report = import_dawproject(archive)
@@ -1624,3 +1624,111 @@ def test_dawproject_stores_wav_uncompressed_and_deflates_metadata(
         assert wav_entries, "Expected at least one embedded audio/*.wav entry"
         for info in wav_entries:
             assert info.compress_type == zipfile.ZIP_STORED
+
+
+def test_dawproject_v3_sidecar_roundtrips_take_lanes_instruments_multiout_and_post_master_fx(
+    tmp_path: Path,
+) -> None:
+    """Sidecar v3 preserves TakeLane takes, DrumKit buffers + pad_configs multi-out, and non-rack post_master_fx."""
+    from vibewhl.core.comping import CompRegion, TakeLane
+    from vibewhl.fx.chain import FXChain
+    from vibewhl.instruments.drum_kit import DrumKit, DrumPad, DrumPadLayer
+
+    session = Session(bpm=120.0, bars=2.0, title="V3 Sidecar Full")
+    session.add_bus("kick_bus")
+    take_a = AudioClip(source=_sine_buffer(220.0, 0.5), start_beat=0.0, gain_db=-1.0)
+    take_b = AudioClip(source=_sine_buffer(440.0, 0.5), start_beat=0.0, gain_db=-2.0)
+    session.add_track("vox", _sine_buffer(220.0, 0.25))
+    session.playlist.take_lanes["vox"] = TakeLane(
+        name="vox_takes",
+        takes=[take_a, take_b],
+        comp_regions=[
+            CompRegion(start_beat=0.0, end_beat=1.0, take_index=0),
+            CompRegion(start_beat=1.0, end_beat=2.0, take_index=1),
+        ],
+    )
+    kick_buf = _sine_buffer(60.0, 0.2)
+    kit = DrumKit(
+        pads={
+            36: DrumPad(
+                layers=[DrumPadLayer(buffer=kick_buf)],
+                gain_db=-1.5,
+                pan=0.1,
+                output_bus="kick_bus",
+            )
+        }
+    )
+    pat = Pattern(
+        name="Beat",
+        notes=[NoteEvent(pitch=36, start_beat=0.0, duration_beats=0.5, velocity=110)],
+        length_beats=2.0,
+    )
+    session.add_instrument_track("drums", kit, pattern=pat)
+    session.post_master_fx = FXChain().gain(-1.5)
+
+    archive = tmp_path / "v3_full.dawproject"
+    export_dawproject(session, archive)
+
+    with zipfile.ZipFile(archive, "r") as zf:
+        names = set(zf.namelist())
+        assert "vibewhl/extensions.json" in names
+        assert any(n.startswith("vibewhl/media/") and n.endswith(".wav") for n in names)
+
+    imported, _ = Session.from_dawproject(archive)
+    assert "vox" in imported.playlist.take_lanes
+    restored_lane = imported.playlist.take_lanes["vox"]
+    assert len(restored_lane.takes) == 2
+    assert len(restored_lane.comp_regions) == 2
+    drums_trk = imported.tracks["drums"]
+    assert not hasattr(drums_trk, "_drum_kit_multi_out_sidecar")
+    assert isinstance(drums_trk.instrument, DrumKit)
+    assert drums_trk.instrument.pad_configs[36].output_bus == "kick_bus"
+    assert drums_trk.instrument.pad_configs[36].gain_db == pytest.approx(-1.5)
+    assert imported.post_master_fx is not None
+    assert len(imported.post_master_fx) == 1
+    val = imported.validate()
+    assert val.ok is True, val.summary()
+    out_bundle = imported.render(tmp_path / "v3_render")
+    assert out_bundle.mix_path.exists()
+    assert float(np.max(np.abs(out_bundle.mix.data))) > 0.01
+
+
+def test_dawproject_legacy_v2_take_lane_without_takes_is_quarantined_with_warning(
+    tmp_path: Path,
+) -> None:
+    """Legacy v2 sidecar TakeLane with comp_regions but no takes is quarantined instead of corrupting session."""
+    session = Session(bpm=120.0, bars=1.0, title="Legacy V2")
+    session.add_track("vox", _sine_buffer(220.0, 0.25))
+    archive = tmp_path / "legacy_v2.dawproject"
+    export_dawproject(session, archive)
+
+    v2_archive = tmp_path / "legacy_v2_mutated.dawproject"
+    with (
+        zipfile.ZipFile(archive, "r") as zin,
+        zipfile.ZipFile(v2_archive, "w") as zout,
+    ):
+        for item in zin.infolist():
+            if item.filename == "vibewhl/extensions.json":
+                data = json.loads(zin.read(item.filename).decode("utf-8"))
+                data["schema_version"] = 2
+                data["take_lanes"] = {
+                    "vox": {
+                        "name": "vox",
+                        "mute": False,
+                        "default_crossfade_ms": 10.0,
+                        "comp_regions": [
+                            {"start_beat": 0.0, "end_beat": 2.0, "take_index": 0}
+                        ],
+                    }
+                }
+                zout.writestr(item.filename, json.dumps(data))
+            else:
+                zout.writestr(item, zin.read(item.filename))
+
+    imported, report = Session.from_dawproject(v2_archive)
+    assert "vox" not in imported.playlist.take_lanes
+    assert any(
+        issue.category == "take_lane" and issue.item == "vox"
+        for issue in report.dropped
+    )
+    assert imported.validate().ok is True

@@ -30,7 +30,7 @@ from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 
 FreezeMode = Literal["source_only", "pre_fader"]
 VALID_FREEZE_MODES: tuple[FreezeMode, ...] = ("source_only", "pre_fader")
-FREEZE_CACHE_VERSION = 3
+FREEZE_CACHE_VERSION = 4
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _FILE_HASH_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming chunks
@@ -142,9 +142,13 @@ def _hash_file_content(
 
 
 def _serialize_path(path: Path) -> dict[str, Any]:
-    """Serialize a filesystem ``Path`` with streaming content SHA-256 + size when readable."""
+    """Serialize a filesystem ``Path`` with streaming content SHA-256 + size when readable.
+
+    Omits host-specific ``str(path)`` when the file exists so freeze cache keys
+    are portable across directories and machines for identical asset content.
+    """
     if path.exists() and path.is_file():
-        return {"path": str(path), **_hash_file_content(path)}
+        return _hash_file_content(path)
     return {"path": str(path)}
 
 
@@ -294,6 +298,27 @@ def _serialize_value(value: Any, *, _depth: int = 0) -> Any:
     }
 
 
+_INSTRUMENT_PATH_ATTRS: frozenset[str] = frozenset(
+    {"source", "source_path", "sf2_path", "sfz_path", "sample_path", "path"}
+)
+
+
+def _normalize_path_fields(obj: Any) -> Any:
+    """Replace existing file path strings under known path keys with host-independent _serialize_path()."""
+    if isinstance(obj, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if k in _INSTRUMENT_PATH_ATTRS and isinstance(v, (str, Path)):
+                p = Path(v)
+                out[str(k)] = _serialize_path(p) if p.is_file() else _serialize_value(v)
+            else:
+                out[str(k)] = _normalize_path_fields(v)
+        return out
+    if isinstance(obj, list):
+        return [_normalize_path_fields(item) for item in obj]
+    return obj
+
+
 def serialize_instrument_state(
     inst: Any,
     *,
@@ -305,7 +330,7 @@ def serialize_instrument_state(
     payload: dict[str, Any] = {
         "module": type(inst).__module__,
         "class": type(inst).__qualname__,
-        "details": _serialize_value(details),
+        "details": _normalize_path_fields(_serialize_value(details)),
     }
     try:
         raw_vars = vars(inst)
@@ -314,6 +339,10 @@ def serialize_instrument_state(
     attrs: dict[str, Any] = {}
     for k, v in sorted(raw_vars.items()):
         if _is_ignored_field_name(k):
+            continue
+        if k in _INSTRUMENT_PATH_ATTRS and isinstance(v, (str, Path)):
+            p = Path(v)
+            attrs[k] = _serialize_path(p) if p.is_file() else _serialize_value(v)
             continue
         if isinstance(
             v, (bool, int, float, str, Path, np.integer, np.floating, AudioBuffer)

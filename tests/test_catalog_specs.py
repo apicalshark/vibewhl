@@ -10,18 +10,18 @@ from typer.testing import CliRunner
 
 from vibewhl import SFX, Synth
 from vibewhl.assembly import export_catalog, midi_fx_catalog
-from vibewhl.cli import _CATALOG_EFFECT_KINDS
-from vibewhl.cli import app as cli_app
-from vibewhl.core.catalog import (
+from vibewhl.assembly.catalog import (
     CATALOG_EFFECT_KINDS,
     effect_catalog,
     instrument_catalog,
-    parse_faust_hsliders,
 )
+from vibewhl.assembly.registry import get_instrument_registry
+from vibewhl.cli import _CATALOG_EFFECT_KINDS
+from vibewhl.cli import app as cli_app
+from vibewhl.core.catalog import parse_faust_hsliders
 from vibewhl.core.dither import DitherMode
 from vibewhl.core.export import ExportFormat
 from vibewhl.core.midi_fx import ArpMode, QuantizeDirection
-from vibewhl.core.registry import get_instrument_registry
 from vibewhl.fx.chain import FX_STAGE_REGISTRY
 from vibewhl.instruments.faust_sfx import SFX_PRESETS
 from vibewhl.instruments.faust_synths import SYNTH_PRESETS
@@ -754,7 +754,22 @@ def test_catalog_no_leading_underscore_params_and_bounds_ratchet() -> None:
     pct = 100.0 * bounded / max(1, total)
     assert pct >= 80.0, f"Catalog parameter bounds coverage {pct:.1f}% < 80.0%"
 
-    # AudioEffectRack and 5 PR #196 subsystems registered
+    # AudioEffectRack and all subsystems registered with live resolvable symbols
+    import importlib
+
+    def _resolve_catalog_symbol(symbol: str) -> object:
+        parts = symbol.split(".")
+        for split_idx in range(len(parts) - 1, 0, -1):
+            mod_name = ".".join(parts[:split_idx])
+            try:
+                obj: object = importlib.import_module(mod_name)
+            except ModuleNotFoundError:
+                continue
+            for attr in parts[split_idx:]:
+                obj = getattr(obj, attr)
+            return obj
+        raise ImportError(f"Could not resolve catalog symbol {symbol!r}")
+
     assert "AudioEffectRack" in ec
     sc = subsystem_catalog()
     for subsys in (
@@ -763,8 +778,19 @@ def test_catalog_no_leading_underscore_params_and_bounds_ratchet() -> None:
         "musical_analysis",
         "stereo_pan_modes",
         "per_note_expression",
+        "stem_separation",
+        "drum_replacement",
+        "asset_bundle",
+        "render_queue",
+        "session_monitor",
     ):
         assert subsys in sc, f"Missing subsystem '{subsys}' in subsystem_catalog()"
+    for sub_name, sub_entry in sc.items():
+        assert sub_entry["symbols"], f"Subsystem '{sub_name}' has empty symbols"
+        for sym in sub_entry["symbols"]:
+            assert _resolve_catalog_symbol(sym) is not None, (
+                f"Subsystem '{sub_name}' symbol '{sym}' failed to resolve"
+            )
 
 
 def test_shared_sound_families_physical_spectral_and_disambiguation() -> None:

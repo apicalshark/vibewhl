@@ -27,7 +27,7 @@ Build **`vibewhl`**, a self-contained, pure-Python headless Digital Audio Workst
 - Core runtime (15): `numpy>=1.26.0`, `scipy>=1.12.0`, `soxr>=1.0.0`, `soundfile>=0.12.1`, `pydantic>=2.7.0`, `pyyaml>=6.0.1`, `pedalboard>=0.9.20`, `dawdreamer>=0.9.0`, `librosa>=0.11.0,<1.0`, `pyloudnorm>=0.2.0`, `typer>=0.12.0`, `httpx>=0.27.0`, `platformdirs>=4.2.0`, `mido>=1.3.3`, `mutagen>=1.47.0`.
 - Optional extras:
   - `fluidsynth`: `pyfluidsynth>=1.4.0` (explicit opt-in host FluidSynth acceleration; ADR 0012)
-- Dev group (6): `import-linter>=2.0`, `mypy>=1.15.0`, `pytest>=8.0.0`, `pytest-xdist>=3.6.0`, `ruff>=0.8.0`, `twine>=6.0.0`.
+- Dev group (7): `import-linter>=2.0`, `mypy>=1.15.0`, `pre-commit>=4.0.0`, `pytest>=8.0.0`, `pytest-xdist>=3.6.0`, `ruff>=0.8.0`, `twine>=6.0.0`.
 - Licensing note: `dawdreamer` and `pedalboard` are GPLv3; vendored `py-meltysynth` is MIT.
 
 ---
@@ -81,7 +81,7 @@ vibewhl/
 │   │   ├── stems.py                # Stem separation engine & pluggable backend registry (`separate_stems`, `register_stem_backend`)
 │   │   ├── transcription.py        # Canonical `audio_to_midi()` (melody/drums/harmony) and `extract_groove_from_audio()`
 │   │   ├── stream.py               # Constant-memory `AudioStreamReader` / `AudioStreamWriter` (`soxr.ResampleStream`, opt-in `allow_ffmpeg=False`)
-│   │   ├── freeze.py               # Deterministic Track Freeze serialization primitives & content-addressed disk cache (`FREEZE_CACHE_VERSION = 2`)
+│   │   ├── freeze.py               # Deterministic Track Freeze serialization primitives & content-addressed disk cache (`FREEZE_CACHE_VERSION = 4`)
 │   │   ├── warp.py                 # Elastic audio `WarpMarker`, `apply_warp_markers`, `time_stretch_buffer`, `pitch_shift_buffer`
 │   │   ├── score_io.py             # Pure-Python MusicXML & ABC notation import/export (`ScoreData`, `import_score`, `export_score`)
 │   │   ├── interchange.py          # Structured `InterchangeReport` & `InterchangeIssue` fidelity diagnostics
@@ -94,13 +94,14 @@ vibewhl/
 │   │   ├── routing_types.py        # Shared `SendRoute` & `_normalize_sends` leaf types
 │   │   ├── errors.py               # Typed error hierarchy (`VibewhlError`, `SessionValidationError`, `MissingDependencyError`, `ParameterValidationError`) & finiteness guards
 │   │   ├── validation.py           # `ValidationReport` & `ValidationIssue` schemas
-│   │   ├── _hooks.py               # Typed `Protocol` dependency-inversion hook registries for Layer 1
+│   │   ├── _hooks.py               # Typed `Protocol` dependency-inversion hook registries (`register_hook_bootstrapper`) for Layer 1
+│   │   ├── _archive_security.py    # Shared ZIP/XML archive security helpers (symlink rejection, bomb limits, defused XML parsing)
 │   │   ├── _asset_resolver.py      # Contextvars-scoped runtime asset path resolver, tracer, and non-fatal batch auditor (`vibewhl.assets.json` + `VIBEWHL_ASSET_DIRS`)
 │   │   ├── _biquad.py              # Shared RBJ biquad coefficient & filter internals
 │   │   ├── _chain_protocol.py      # Structural protocol for FX chain metadata
 │   │   ├── _dag.py                 # Cycle-detecting topological sort for mixer/modulation DAGs
 │   │   ├── _denormal.py            # Subnormal flush & anti-denormal safety helpers
-│   │   ├── _loudness.py            # Loudness normalization modes, delivery presets & ceiling helpers
+│   │   ├── _loudness.py            # Loudness measurement (`measure_integrated_lufs_array`, `measure_true_peak_dbtp`) & ITU-R BS.1770 helpers
 │   │   ├── _m4a.py                 # Optional host ffmpeg M4A encoding/validation helpers (ADR 0012)
 │   │   ├── _rack_primitives.py     # Shared macro-mapping and zone crossfade helpers for instrument & audio effect racks
 │   │   ├── _suggestions.py         # Core fuzzy-match suggestion formatter
@@ -130,6 +131,8 @@ vibewhl/
 │   │   ├── faust_synths.py         # 86 Faust synths (`SYNTH_PRESETS`: `supersaw`, `reese_bass`, `fm_bell`, `pluck`, `acid_303`, etc.; browse via `vibewhl sounds` / `vibewhl catalog`)
 │   │   ├── faust_world.py          # World physical-modeling & modal Faust presets (`WORLD_SYNTH_PRESETS`)
 │   │   ├── faust_sfx.py            # 8 Faust SFX: riser, downlifter, sub_drop, impact, laser, wind, vinyl_crackle, shimmer
+│   │   ├── _preset_helpers.py      # Shared preset-loading source resolution & sample-backed builder helpers (`resolve_file_backed_preset_source`, `build_sample_backed_instrument_from_preset`)
+│   │   ├── _preset_validation.py   # Layer 2 preset source/path-gate validation (`_validate_preset_paths`, `_validate_preset_source`)
 │   │   └── {_faust_stereo,_sample_index,_tuning,_voice_mod,_wavetable_bank}.py  # Internal stereo Faust, sample index, tuning, voice modulation, and multi-frame wavetable bank helpers
 │   ├── fx/                         # Layer 2: studio effects, restoration, spatial, spectral, routing, mastering, and FX preset builders
 │   │   ├── chain.py                # Chainable Pedalboard wrapper + Faust split-band de-esser (135 cataloged FX stages) across 116 `FX_STAGE_REGISTRY` stages
@@ -151,7 +154,7 @@ vibewhl/
 │   │   ├── amp_cab.py              # `guitar_amp`, `cabinet_ir`, `AMP_MODELS`, `CABINET_PRESETS`
 │   │   ├── vocal_dsp.py            # `pitch_correct`, `formant_shift`, `vocoder`, `vocal_harmonizer`, `vocal_doubler`
 │   │   ├── studio_chains.py        # `goal_knob`, `get_track_chain`, `TRACK_CHAIN_PRESETS`, `de_harsh_eq`, `ducked_dark_echo`, `transient_shaper`
-│   │   ├── oversample.py           # `oversampled_process` reflection-padded `soxr` oversampling wrapper
+│   │   ├── oversample.py           # `oversampled_process` reflection-padded soxr oversampling wrapper
 │   │   ├── presets.py              # Lossless `FXChain` <-> `Preset` serialization and allowlisted builders
 │   │   ├── validation.py           # FX parameter & stage validation helpers
 │   │   ├── racks.py                # Deprecated v0.3.x compatibility shim -> `vibewhl.fx.modular`
@@ -168,7 +171,10 @@ vibewhl/
 │       ├── render_queue.py         # Declarative YAML/JSON batch `RenderQueue`, `RenderJob`, and isolated worker execution
 │       ├── _hooks.py               # Typed hook storage breaking `assembly.session` <-> `assembly.dawproject` cycle
 │       ├── _render_plan.py         # Pure-Python `RenderPlan` preflight planner & `MixVariant` descriptors
-│       └── _session_{bounce,buses,export,freeze,inspect,inspect_views,mix_graph,mix_helpers,mod_routes,models,modulation,monitor,multiout,preview,preview_window,render,render_export,routing,targets,tracks,typing,validation,validation_helpers,variants}.py  # Modular Session mixin decomposition (24 internal modules)
+│       ├── _session_bounce.py      # In-place track bounce (`bounce_track`, `bounce_in_place`) and freeze-backed stems
+│       ├── _session_monitor.py     # Control Room monitoring (`ControlRoomConfig`, `set_control_room`, `set_reference`, `ReferenceABResult`)
+│       ├── _session_multiout.py    # Per-pad DrumKit and per-layer InstrumentRack multi-out routing (`render_live_multiout_stems`, `route_live_multiout_stems`, `validate_multiout_tracks`)
+│       └── _session_{buses,export,freeze,inspect,inspect_views,mix_graph,mix_helpers,mod_routes,models,modulation,preview,preview_window,render,render_export,routing,targets,tracks,typing,validation,validation_helpers,variants}.py  # Modular Session mixin decomposition (21 additional internal modules; dual-pan `PanMode`, `VCAGroup`, `MixVariant`)
 └── tests/
     ├── test_core_fx.py
     ├── test_instruments.py

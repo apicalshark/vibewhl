@@ -11,9 +11,9 @@ import pytest
 from typer.testing import CliRunner
 
 from vibewhl import cli
+from vibewhl.assembly.catalog import effect_catalog, instrument_catalog
 from vibewhl.assets import DEFAULT_SOUNDFONT, IR_REGISTRY
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.catalog import effect_catalog, instrument_catalog
 from vibewhl.instruments.genres import GENRE_PALETTES
 
 runner = CliRunner()

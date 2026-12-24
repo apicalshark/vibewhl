@@ -21,6 +21,7 @@ from vibewhl.core.dsp import (
     safe_lfilter,
     safe_sosfilt,
 )
+from vibewhl.core.errors import DSPExecutionError
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
 
 _MASTER_BUS_FN: Callable[..., AudioBuffer] | None = None
@@ -61,7 +62,7 @@ def register_soft_clip_resolver(
 def get_master_bus() -> Callable[..., AudioBuffer]:
     """Return the registered ``master_bus`` callable."""
     if _MASTER_BUS_FN is None:
-        raise RuntimeError(
+        raise DSPExecutionError(
             "master_bus handler is not registered; import vibewhl.fx first."
         )
     return _MASTER_BUS_FN

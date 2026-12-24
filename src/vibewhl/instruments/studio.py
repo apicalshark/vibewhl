@@ -28,7 +28,7 @@ from vibewhl.assets import (
     is_sfz_bank_cached,
 )
 from vibewhl.core.buffer import AudioBuffer
-from vibewhl.core.midi_fx import humanize_notes
+from vibewhl.core.pattern import Pattern
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.fx.chain import FXChain
 from vibewhl.instruments.sfz import SFZInstrument
@@ -614,7 +614,9 @@ class StudioBundle:
         )
         take_l = self._render_role_or_prog(
             self.STUDIO_METHOD_ROLES["electric_guitar_power"],
-            humanize_notes(notes, seed=101, timing_beats=0.012, velocity_range=5),
+            Pattern(notes=list(notes))
+            .humanize(seed=101, timing_beats=0.012, velocity_range=5)
+            .notes,
             program=30,
             timeline=timeline,
             duration_seconds=duration_seconds,
@@ -623,7 +625,9 @@ class StudioBundle:
         )
         take_r = self._render_role_or_prog(
             self.STUDIO_METHOD_ROLES["electric_guitar_power"],
-            humanize_notes(notes, seed=202, timing_beats=0.012, velocity_range=5),
+            Pattern(notes=list(notes))
+            .humanize(seed=202, timing_beats=0.012, velocity_range=5)
+            .notes,
             program=29,
             timeline=timeline,
             duration_seconds=duration_seconds,

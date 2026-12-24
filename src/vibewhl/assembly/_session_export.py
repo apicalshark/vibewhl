@@ -275,6 +275,7 @@ class _SessionExportMixin(_SessionMixinHost):
         dither_seed: int | None = 0,
         metadata: ExportMetadata | Mapping[str, Any] | None,
         include_metadata: bool,
+        export_date: str | None = None,
     ) -> tuple[
         list[tuple[str, str, ExportConfig, ExportMetadata | None]],
         list[tuple[str, str, ExportConfig, ExportMetadata | None]],
@@ -465,6 +466,7 @@ class _SessionExportMixin(_SessionMixinHost):
                     wctx = WildcardContext(
                         project=self.title or "mix",
                         tempo=self.bpm,
+                        date=export_date or "",
                         format=fmt.value,
                         samplerate=cfg.sample_rate or SAMPLE_RATE,
                         bitdepth=format_bitdepth(cfg.resolved_subtype),

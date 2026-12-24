@@ -14,9 +14,8 @@ import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from fractions import Fraction
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
-from xml.parsers import expat
 
 from vibewhl.core.interchange import InterchangeReport
 from vibewhl.core.meter import VALID_DENOMINATORS, MeterChange, MeterMap
@@ -55,42 +54,6 @@ _STEP_TO_SEMITONE: dict[str, int] = {
     "G": 7,
     "A": 9,
     "B": 11,
-}
-
-# Fifths (-7..+7) -> tonic name for major and minor modes.
-_FIFTHS_TO_MAJOR: dict[int, str] = {
-    -7: "Cb",
-    -6: "Gb",
-    -5: "Db",
-    -4: "Ab",
-    -3: "Eb",
-    -2: "Bb",
-    -1: "F",
-    0: "C",
-    1: "G",
-    2: "D",
-    3: "A",
-    4: "E",
-    5: "B",
-    6: "F#",
-    7: "C#",
-}
-_FIFTHS_TO_MINOR: dict[int, str] = {
-    -7: "Ab",
-    -6: "Eb",
-    -5: "Bb",
-    -4: "F",
-    -3: "C",
-    -2: "G",
-    -1: "D",
-    0: "A",
-    1: "E",
-    2: "B",
-    3: "F#",
-    4: "C#",
-    5: "G#",
-    6: "D#",
-    7: "A#",
 }
 
 _PC_TO_MAJOR_FIFTHS: dict[int, int] = {
@@ -750,7 +713,7 @@ def _measure_boundaries(score: ScoreData) -> list[tuple[int, float, float, int, 
 
 
 # ---------------------------------------------------------------------------
-# Security helpers for .mxl ZIP & XML parsing (mirrors core/dawproject.py)
+# Security helpers for .mxl ZIP & XML parsing (delegates to core/_archive_security.py)
 # ---------------------------------------------------------------------------
 
 
@@ -762,22 +725,13 @@ def _local_tag(tag: str) -> str:
 
 def _validate_zip_member_path(member_path: str) -> str:
     """Validate an archive member path to reject directory traversal and absolute paths."""
-    if not member_path or "\x00" in member_path:
-        raise ValueError(f"Invalid .mxl archive entry path: {member_path!r}")
-    normalized = member_path.replace("\\", "/")
-    if normalized.startswith("/") or _WINDOWS_DRIVE_RE.match(normalized):
-        raise ValueError(
-            f"Absolute .mxl archive entry path rejected for security: {member_path!r}"
-        )
-    parts = PurePosixPath(normalized).parts
-    if ".." in parts:
-        raise ValueError(
-            f"Directory traversal in .mxl archive entry path rejected: {member_path!r}"
-        )
-    canon = PurePosixPath(normalized).as_posix()
-    if canon in ("", "."):
-        raise ValueError(f"Invalid .mxl archive entry path: {member_path!r}")
-    return canon
+    from vibewhl.core._archive_security import validate_zip_member_path
+
+    return validate_zip_member_path(
+        member_path,
+        error_cls=ValueError,
+        archive_label=".mxl archive",
+    )
 
 
 def _read_zip_member_bounded(
@@ -787,88 +741,32 @@ def _read_zip_member_bounded(
     max_bytes: int,
     total_budget_remaining: int,
 ) -> bytes:
-    """Stream-read a ZIP member with strict per-entry and cumulative byte caps."""
-    if stat.S_ISLNK(info.external_attr >> 16):
-        raise ValueError(f"Symlink entry rejected in .mxl archive: {info.filename!r}")
-    limit = min(max_bytes, total_budget_remaining)
-    if info.file_size > max_bytes:
-        raise ValueError(
-            f"Archive entry {info.filename!r} exceeds maximum allowed size "
-            f"({info.file_size} > {max_bytes} bytes)."
-        )
-    if info.file_size > total_budget_remaining:
-        raise ValueError(
-            f"Archive cumulative uncompressed size exceeds maximum allowed limit "
-            f"({_MAX_MXL_TOTAL_BYTES} bytes)."
-        )
-    chunks: list[bytes] = []
-    read_total = 0
-    with zf.open(info, "r") as stream:
-        while True:
-            chunk = stream.read(65536)
-            if not chunk:
-                break
-            read_total += len(chunk)
-            if read_total > limit:
-                raise ValueError(
-                    f"Archive entry {info.filename!r} exceeded uncompressed size limit "
-                    f"({limit} bytes) while reading."
-                )
-            chunks.append(chunk)
-    return b"".join(chunks)
+    """Stream-read a ZIP member with symlink rejection and strict per-entry/cumulative byte caps."""
+    from vibewhl.core._archive_security import read_zip_member_bounded
+
+    return read_zip_member_bounded(
+        zf,
+        info,
+        max_bytes=max_bytes,
+        total_budget_remaining=total_budget_remaining,
+        total_limit=_MAX_MXL_TOTAL_BYTES,
+        error_cls=ValueError,
+        archive_label=".mxl archive",
+    )
 
 
 def _parse_xml_bytes_safe(data: bytes, *, context: str) -> ET.Element:
     """Reject oversized XML and parser-level internal DTD/ENTITY/NOTATION declarations."""
-    if len(data) > _MAX_XML_BYTES:
-        raise ValueError(
-            f"XML document {context!r} exceeds maximum allowed size "
-            f"({len(data)} > {_MAX_XML_BYTES} bytes)."
-        )
+    from vibewhl.core._archive_security import parse_xml_bytes_safe
 
-    expat_parser = expat.ParserCreate(namespace_separator="}")
-
-    def _check_doctype(
-        _doctype_name: str,
-        _system_id: str | None,
-        _public_id: str | None,
-        has_internal_subset: int,
-    ) -> None:
-        if has_internal_subset:
-            raise ValueError(
-                f"Disallowed XML internal <!DOCTYPE subset rejected in {context!r}."
-            )
-
-    def _reject_entity(*_args: object) -> None:
-        raise ValueError(
-            f"Disallowed XML <!ENTITY declaration rejected in {context!r}."
-        )
-
-    def _reject_external_entity(*_args: object) -> int:
-        raise ValueError(
-            f"Disallowed external XML ENTITY reference rejected in {context!r}."
-        )
-
-    def _reject_notation(*_args: object) -> None:
-        raise ValueError(
-            f"Disallowed XML <!NOTATION declaration rejected in {context!r}."
-        )
-
-    expat_parser.StartDoctypeDeclHandler = _check_doctype
-    expat_parser.EntityDeclHandler = _reject_entity
-    expat_parser.UnparsedEntityDeclHandler = _reject_entity
-    expat_parser.ExternalEntityRefHandler = _reject_external_entity
-    expat_parser.NotationDeclHandler = _reject_notation
-
-    try:
-        expat_parser.Parse(data, True)
-    except expat.ExpatError as exc:
-        raise ValueError(f"Malformed XML in {context!r}: {exc}") from exc
-
-    try:
-        return ET.fromstring(data)
-    except ET.ParseError as exc:
-        raise ValueError(f"Malformed XML in {context!r}: {exc}") from exc
+    return parse_xml_bytes_safe(
+        data,
+        context=context,
+        max_xml_bytes=_MAX_XML_BYTES,
+        error_cls=ValueError,
+        reject_all_doctype=False,
+        wrap_parse_error=True,
+    )
 
 
 def _read_mxl_root_xml(path: Path) -> bytes:

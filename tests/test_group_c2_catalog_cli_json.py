@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 from enum import Enum
 
@@ -92,9 +93,27 @@ def test_subsystem_catalog_and_catalog_registry_kinds() -> None:
         "elastic_warp",
         "hook_registries",
         "delivery_presets",
+        "stem_separation",
+        "drum_replacement",
+        "asset_bundle",
+        "render_queue",
+        "session_monitor",
     ):
         assert key in subs
         assert subs[key]["kind"] == "subsystem"
+        for sym in subs[key]["symbols"]:
+            parts = sym.split(".")
+            resolved = None
+            for split_idx in range(len(parts) - 1, 0, -1):
+                try:
+                    obj: object = importlib.import_module(".".join(parts[:split_idx]))
+                except ModuleNotFoundError:
+                    continue
+                for attr in parts[split_idx:]:
+                    obj = getattr(obj, attr)
+                resolved = obj
+                break
+            assert resolved is not None, f"Failed to resolve catalog symbol {sym!r}"
 
     reg = get_catalog_registry()
     assert isinstance(reg, CatalogRegistry)

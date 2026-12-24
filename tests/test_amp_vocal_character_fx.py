@@ -10,8 +10,8 @@ import pytest
 from scipy import signal
 
 import vibewhl
+from vibewhl.assembly.catalog import effect_catalog
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.catalog import effect_catalog
 from vibewhl.fx import (
     AMP_MODELS,
     CABINET_PRESETS,
@@ -780,6 +780,87 @@ def test_vocoder_streaming_performance_and_silent_tail_safety() -> None:
     # mix=0.0 dry bypass
     dry_out = vocoder(mod_buf, carrier="saw", bands=24, mix=0.0)
     np.testing.assert_array_equal(dry_out.data, mod_buf.data)
+
+
+def test_vocoder_unified_lr4_kernel_multichunk_formant_non_multiple_of_16_equivalence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unified _vocoder_lr4_chunk_kernel matches SciPy fallback across chunks, formant shift, and non-multiple-of-16 lengths."""
+    import vibewhl.fx.vocal_dsp as vocal_dsp_mod
+
+    # Non-multiple of 16 and > _VOCODER_CHUNK_SIZE to exercise multi-chunk overlap + tail remainder
+    n = vocal_dsp_mod._VOCODER_CHUNK_SIZE + 503
+    assert n % 16 != 0
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    mod_l = (
+        0.35 * np.sin(2.0 * np.pi * 330.0 * t)
+        + 0.2
+        * np.sin(2.0 * np.pi * 1200.0 * t)
+        * (0.5 + 0.5 * np.sin(2.0 * np.pi * 4.0 * t))
+    ).astype(np.float32)
+    mod_r = (
+        0.3 * np.sin(2.0 * np.pi * 440.0 * t + 0.3)
+        + 0.2
+        * np.sin(2.0 * np.pi * 1600.0 * t)
+        * (0.5 + 0.5 * np.cos(2.0 * np.pi * 3.0 * t))
+    ).astype(np.float32)
+    mod_buf = AudioBuffer(np.vstack([mod_l, mod_r]))
+
+    car_l = (
+        0.3 * np.sin(2.0 * np.pi * 110.0 * t) + 0.15 * np.sin(2.0 * np.pi * 550.0 * t)
+    ).astype(np.float32)
+    car_r = (
+        0.3 * np.sin(2.0 * np.pi * 110.5 * t) + 0.15 * np.sin(2.0 * np.pi * 660.0 * t)
+    ).astype(np.float32)
+    car_buf = AudioBuffer(np.vstack([car_l, car_r]))
+
+    jit_out_1 = vocoder(
+        mod_buf,
+        carrier=car_buf,
+        bands=16,
+        formant_shift_bands=1.5,
+        attack_ms=4.0,
+        release_ms=25.0,
+    )
+    jit_out_2 = vocoder(
+        mod_buf,
+        carrier=car_buf,
+        bands=16,
+        formant_shift_bands=1.5,
+        attack_ms=4.0,
+        release_ms=25.0,
+    )
+    assert jit_out_1.shape == (2, n)
+    assert np.all(np.isfinite(jit_out_1.data))
+    np.testing.assert_array_equal(jit_out_1.data, jit_out_2.data)
+
+    # Compare against non-JIT SciPy sosfiltfilt reference path
+    monkeypatch.setattr(vocal_dsp_mod, "_get_jit_kernel", lambda fn: fn)
+    ref_out = vocoder(
+        mod_buf,
+        carrier=car_buf,
+        bands=16,
+        formant_shift_bands=1.5,
+        attack_ms=4.0,
+        release_ms=25.0,
+    )
+    assert ref_out.shape == (2, n)
+    assert np.all(np.isfinite(ref_out.data))
+    # Interior (away from filter edge transients) matches full-buffer sosfiltfilt closely
+    interior = slice(4096, -4096)
+    np.testing.assert_allclose(
+        jit_out_1.data[:, interior], ref_out.data[:, interior], atol=5e-3, rtol=2e-2
+    )
+    interior_corr = float(
+        np.corrcoef(
+            jit_out_1.data[:, interior].ravel(), ref_out.data[:, interior].ravel()
+        )[0, 1]
+    )
+    assert interior_corr > 0.9995
+    overall_corr = float(
+        np.corrcoef(jit_out_1.data.ravel(), ref_out.data.ravel())[0, 1]
+    )
+    assert overall_corr > 0.98
 
 
 def test_formant_shift_default_cepstral_order_peak_accuracy() -> None:

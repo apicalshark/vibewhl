@@ -130,6 +130,21 @@ class Session(
     _render_midi_cache: (
         dict[tuple[str, float], tuple[list[Any], list[Any], list[Any]]] | None
     ) = field(default=None, init=False, repr=False, compare=False)
+    _control_room: Any | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _reference_audio: Any | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _reference_name: str | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _mute_overrides: dict[str, bool] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _last_validated_freeze_fingerprints: dict[str, str] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name in ("master_fx", "post_master_fx") and value is not None:
@@ -207,6 +222,15 @@ class Session(
         cloned.post_master_fx = copy.deepcopy(self.post_master_fx, memo)
         cloned.cache_dir = copy.deepcopy(self.cache_dir, memo)
         cloned._render_midi_cache = None
+        cloned._control_room = copy.deepcopy(self._control_room, memo)
+        cloned._reference_audio = copy.deepcopy(self._reference_audio, memo)
+        cloned._reference_name = (
+            str(self._reference_name) if self._reference_name is not None else None
+        )
+        cloned._mute_overrides = copy.deepcopy(self._mute_overrides, memo)
+        cloned._last_validated_freeze_fingerprints = dict(
+            self._last_validated_freeze_fingerprints
+        )
         for track in cloned.tracks.values():
             object.__setattr__(track, "_playlist", cloned_playlist)
         return cloned
@@ -285,6 +309,7 @@ class Session(
         *,
         dry_run: bool = False,
         manifest_path: str | Path | None = None,
+        allow_external_paths: bool = False,
     ) -> dict[str, Any]:
         """Relink missing filesystem assets by searching ``search_dirs`` (SHA-256 then filename)."""
         from vibewhl.assembly.asset_bundle import relink_session_assets
@@ -294,6 +319,7 @@ class Session(
             search_dirs,
             dry_run=dry_run,
             manifest_path=manifest_path,
+            allow_external_paths=allow_external_paths,
         )
 
     def __dir__(self) -> list[str]:

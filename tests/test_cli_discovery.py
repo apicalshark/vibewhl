@@ -7,13 +7,13 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
-from vibewhl.cli import app
-from vibewhl.core.catalog import (
+from vibewhl.assembly.catalog import (
     effect_catalog,
     export_catalog,
     instrument_catalog,
     midi_fx_catalog,
 )
+from vibewhl.cli import app
 
 _PEDALBOARD_EFFECTS = (
     "highpass",

@@ -25,20 +25,20 @@ from vibewhl import (
     Synth,
     Timeline,
 )
+from vibewhl.assembly.catalog import instrument_catalog
+from vibewhl.assembly.presets import build_instrument_from_preset
+from vibewhl.assembly.registry import InstrumentRegistry, get_instrument_registry
 from vibewhl.assets import DEFAULT_SOUNDFONT, ensure_soundfont
 from vibewhl.core.automation import AutomationPoint
-from vibewhl.core.catalog import instrument_catalog
 from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.presets import (
     Preset,
-    build_instrument_from_preset,
     build_midi_fx_chain_from_preset,
     load_preset,
     preset_from_instrument,
     preset_from_midi_fx_chain,
     save_preset,
 )
-from vibewhl.core.registry import InstrumentRegistry, get_instrument_registry
 from vibewhl.instruments.faust_sfx import SFX_PRESETS
 from vibewhl.instruments.foley import FOLEY_PRESETS
 from vibewhl.instruments.granular import GranularSynth

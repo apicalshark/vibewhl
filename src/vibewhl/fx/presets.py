@@ -50,27 +50,6 @@ _NESTED_BRANCH_STAGE_FIELDS: dict[str, dict[str, _BranchFieldSpec]] = {
 }
 
 
-def _validate_branch_entry(branch: Any, stage_type: str) -> FXChain | None:
-    """Validate a single serialized/in-memory branch entry and return a dry-run placeholder."""
-    if branch is None:
-        return None
-    if isinstance(branch, FXChain):
-        return branch
-    if isinstance(branch, list):
-        for item in branch:
-            if isinstance(item, dict):
-                FXStageSpec.model_validate(item)
-            elif not isinstance(item, FXStageSpec):
-                raise TypeError(
-                    f"Invalid parameters for FXChain stage '{stage_type}': "
-                    f"unsupported branch item {type(item).__name__}"
-                )
-        return FXChain()
-    raise TypeError(
-        f"Invalid parameters for FXChain stage '{stage_type}': unsupported branch {type(branch).__name__}"
-    )
-
-
 def _rebuild_branch_entry(
     branch: Any, preset_name: str, stage_type: str
 ) -> FXChain | None:

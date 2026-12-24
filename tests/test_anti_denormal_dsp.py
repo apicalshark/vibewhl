@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Callable
+from typing import TypeVar
 
 import numpy as np
 import pytest
@@ -212,6 +214,32 @@ def test_master_bus_sparse_audio_satisfies_adr_0003() -> None:
     assert tp_8x <= -1.0, f"Expected <= -1.0 dBTP at 8x VHQ, got {tp_8x:.3f}"
 
 
+_T = TypeVar("_T")
+
+
+def _min_thread_time(
+    fn: Callable[[], _T],
+    *,
+    repeats: int = 3,
+) -> tuple[float, _T]:
+    """Return ``(min_thread_time_s, result)`` across ``repeats`` runs.
+
+    Uses ``time.thread_time()`` so OS scheduler preemption under ``pytest -n auto``
+    does not inflate measurements, and takes the minimum across multiple runs to
+    filter single-sample cache/GC spikes. A genuine subnormal stall is deterministic
+    on every run and consumes CPU cycles on the calling thread.
+    """
+    t0 = time.thread_time()
+    result = fn()
+    best = time.thread_time() - t0
+    for _ in range(repeats - 1):
+        t0 = time.thread_time()
+        result = fn()
+        elapsed = time.thread_time() - t0
+        best = min(best, elapsed)
+    return best, result
+
+
 def test_sparse_30s_no_subnormal_slowdown() -> None:
     """Verify sparse (100ms pulse + 9.9s silence) has no subnormal stall vs dense audio."""
     dense_arr = _make_dense_stereo(duration_s=10.0)
@@ -221,55 +249,50 @@ def test_sparse_30s_no_subnormal_slowdown() -> None:
 
     # Warm up SciPy / pyloudnorm / pedalboard paths on a tiny slice.
     warm = AudioBuffer(dense_arr[:, :SAMPLE_RATE])
+    _ = _apply_3band_mbc(warm.data, ratio_lo=2.0, ratio_mid=2.2, ratio_hi=2.5)
     _ = warm.apply_width(1.1, mono_below_hz=120.0)
     _ = _measure_integrated_lufs(warm)
 
     # 1. _apply_3band_mbc (previously 14.3x slower on sparse)
-    t0 = time.perf_counter()
-    _ = _apply_3band_mbc(dense_arr, ratio_lo=2.0, ratio_mid=2.2, ratio_hi=2.5)
-    t_mbc_dense = time.perf_counter() - t0
-
-    t0 = time.perf_counter()
-    _ = _apply_3band_mbc(sparse_arr, ratio_lo=2.0, ratio_mid=2.2, ratio_hi=2.5)
-    t_mbc_sparse = time.perf_counter() - t0
+    t_mbc_dense, _ = _min_thread_time(
+        lambda: _apply_3band_mbc(dense_arr, ratio_lo=2.0, ratio_mid=2.2, ratio_hi=2.5)
+    )
+    t_mbc_sparse, _ = _min_thread_time(
+        lambda: _apply_3band_mbc(sparse_arr, ratio_lo=2.0, ratio_mid=2.2, ratio_hi=2.5)
+    )
     assert t_mbc_sparse <= max(t_mbc_dense * 2.0, 0.25), (
         f"_apply_3band_mbc subnormal slowdown: sparse={t_mbc_sparse:.3f}s vs dense={t_mbc_dense:.3f}s"
     )
 
     # 2. AudioBuffer.apply_width (previously >10x slower on sparse)
-    t0 = time.perf_counter()
-    _ = dense_buf.apply_width(1.1, mono_below_hz=120.0)
-    t_width_dense = time.perf_counter() - t0
-
-    t0 = time.perf_counter()
-    _ = sparse_buf.apply_width(1.1, mono_below_hz=120.0)
-    t_width_sparse = time.perf_counter() - t0
+    t_width_dense, _ = _min_thread_time(
+        lambda: dense_buf.apply_width(1.1, mono_below_hz=120.0)
+    )
+    t_width_sparse, _ = _min_thread_time(
+        lambda: sparse_buf.apply_width(1.1, mono_below_hz=120.0)
+    )
     assert t_width_sparse <= max(t_width_dense * 2.0, 0.15), (
         f"apply_width subnormal slowdown: sparse={t_width_sparse:.3f}s vs dense={t_width_dense:.3f}s"
     )
 
     # 3. _measure_integrated_lufs (previously ~8-9x slower on sparse)
-    t0 = time.perf_counter()
-    _ = _measure_integrated_lufs(dense_buf)
-    t_lufs_dense = time.perf_counter() - t0
-
-    t0 = time.perf_counter()
-    _ = _measure_integrated_lufs(sparse_buf)
-    t_lufs_sparse = time.perf_counter() - t0
+    t_lufs_dense, _ = _min_thread_time(lambda: _measure_integrated_lufs(dense_buf))
+    t_lufs_sparse, _ = _min_thread_time(lambda: _measure_integrated_lufs(sparse_buf))
     assert t_lufs_sparse <= max(t_lufs_dense * 2.0, 0.15), (
         f"_measure_integrated_lufs subnormal slowdown: sparse={t_lufs_sparse:.3f}s vs dense={t_lufs_dense:.3f}s"
     )
 
-    # 4. master_bus on 30s sparse vs dense (previously 7.8x slower on sparse)
-    t0 = time.perf_counter()
-    _ = master_bus(dense_buf, target_lufs=-20.0, ceiling_dbtp=-1.0, look="balanced")
-    t_mb_dense = time.perf_counter() - t0
-
-    t0 = time.perf_counter()
-    mastered_sparse = master_bus(
-        sparse_buf, target_lufs=-20.0, ceiling_dbtp=-1.0, look="balanced"
+    # 4. master_bus on sparse vs dense (previously 7.8x slower on sparse)
+    t_mb_dense, _ = _min_thread_time(
+        lambda: master_bus(
+            dense_buf, target_lufs=-20.0, ceiling_dbtp=-1.0, look="balanced"
+        )
     )
-    t_mb_sparse = time.perf_counter() - t0
+    t_mb_sparse, mastered_sparse = _min_thread_time(
+        lambda: master_bus(
+            sparse_buf, target_lufs=-20.0, ceiling_dbtp=-1.0, look="balanced"
+        )
+    )
     assert t_mb_sparse <= max(t_mb_dense * 2.0, 0.5), (
         f"master_bus subnormal slowdown: sparse={t_mb_sparse:.3f}s vs dense={t_mb_dense:.3f}s"
     )

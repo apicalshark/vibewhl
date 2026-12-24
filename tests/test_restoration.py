@@ -8,9 +8,8 @@ import numpy as np
 import pytest
 from scipy import signal
 
+from vibewhl.assembly.catalog import effect_catalog
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.catalog import effect_catalog
-from vibewhl.core.presets import build_fx_chain_from_preset, preset_from_fx_chain
 from vibewhl.fx import (
     ALLOWED_PRESET_STAGES,
     FX_STAGE_REGISTRY,
@@ -23,6 +22,7 @@ from vibewhl.fx import (
     get_track_chain,
     spectral_denoise,
 )
+from vibewhl.fx.presets import build_fx_chain_from_preset, preset_from_fx_chain
 
 RESTORATION_STAGES = (
     "spectral_denoise",

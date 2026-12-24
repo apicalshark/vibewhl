@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import warnings
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -465,24 +466,29 @@ def preset_from_pattern(
     )
 
 
-_COMPAT_ASSEMBLY_EXPORTS: frozenset[str] = frozenset(
-    {
-        "_build_chain_from_specs",
-        "_validate_preset_paths",
-        "_validate_preset_source",
-        "_fx_chain_to_specs",
-        "build_fx_chain_from_preset",
-        "build_instrument_from_preset",
-        "fx_chain_to_specs",
-        "preset_from_fx_chain",
-    }
-)
+_COMPAT_SHIM_TARGETS: dict[str, str] = {
+    "_build_chain_from_specs": "vibewhl.fx.presets",
+    "_fx_chain_to_specs": "vibewhl.fx.presets",
+    "_validate_preset_paths": "vibewhl.instruments._preset_validation",
+    "_validate_preset_source": "vibewhl.instruments._preset_validation",
+    "build_fx_chain_from_preset": "vibewhl.fx.presets",
+    "build_instrument_from_preset": "vibewhl.assembly.presets",
+    "fx_chain_to_specs": "vibewhl.fx.presets",
+    "preset_from_fx_chain": "vibewhl.fx.presets",
+}
+
+_COMPAT_ASSEMBLY_EXPORTS: frozenset[str] = frozenset(_COMPAT_SHIM_TARGETS)
 
 
 def __getattr__(name: str) -> Any:
-    if name in _COMPAT_ASSEMBLY_EXPORTS:
+    target_mod = _COMPAT_SHIM_TARGETS.get(name)
+    if target_mod is not None:
+        warnings.warn(
+            f"Importing {name!r} from 'vibewhl.core.presets' is deprecated and will be removed in v0.4.0; "
+            f"import it from {target_mod!r} instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         mod = importlib.import_module("vibewhl.assembly.presets")
-        value = getattr(mod, name)
-        globals()[name] = value
-        return value
+        return getattr(mod, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -236,11 +236,44 @@ def test_humanize_deprecations_and_bit_compatibility() -> None:
     for variant in (legacy_kw1, legacy_kw2, legacy_kw3, legacy_kw4):
         assert variant.notes == canonical.notes
 
-    from vibewhl.core.workflow import humanize_notes
+    from vibewhl.assembly.catalog import (
+        parse_faust_hsliders as assembly_parse_faust_hsliders,
+    )
+    from vibewhl.assembly.workflow import RoleSpec as AssemblyRoleSpec
+    from vibewhl.assembly.workflow import humanize_notes as assembly_humanize_notes
+    from vibewhl.assembly.workflow import preset_for_role as assembly_preset_for_role
+    from vibewhl.core.catalog import parse_faust_hsliders as core_parse_faust_hsliders
+    from vibewhl.core.midi_fx import MidiFXChain
+    from vibewhl.core.midi_fx import humanize_notes as midi_fx_humanize_notes
+    from vibewhl.core.workflow import RoleSpec as CoreRoleSpec
+    from vibewhl.core.workflow import humanize_notes as workflow_humanize_notes
+    from vibewhl.core.workflow import preset_for_role as core_preset_for_role
 
-    with pytest.warns(DeprecationWarning, match="Pattern.humanize"):
-        legacy_fn = humanize_notes(notes, timing_beats=0.02, velocity_range=6, seed=77)
-    assert legacy_fn == canonical.notes
+    assert AssemblyRoleSpec is CoreRoleSpec
+    assert assembly_preset_for_role is core_preset_for_role
+    assert assembly_parse_faust_hsliders is core_parse_faust_hsliders
+    assert workflow_humanize_notes is midi_fx_humanize_notes
+    assert assembly_humanize_notes is midi_fx_humanize_notes
+
+    for fn in (
+        midi_fx_humanize_notes,
+        workflow_humanize_notes,
+        assembly_humanize_notes,
+    ):
+        with pytest.warns(DeprecationWarning, match="Pattern.humanize"):
+            legacy_fn = fn(notes, timing_beats=0.02, velocity_range=6, seed=77)
+        assert legacy_fn == canonical.notes
+
+    # MidiFXChain.humanizer delegates directly to Pattern.humanize with zero warnings
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        midi_fx_out = (
+            MidiFXChain()
+            .humanizer(timing_beats=0.02, velocity_range=6, seed=77)
+            .process_notes(notes)
+        )
+    assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
+    assert midi_fx_out == canonical.notes
 
 
 def test_note_event_accepts_note_names_and_serializes_int() -> None:
@@ -338,8 +371,8 @@ def test_templates_and_examples_avoid_deprecated_exports_and_session_gain_db() -
 
 
 def test_runtime_catalogs_recommend_create_studio_session_for_studio_bundle() -> None:
-    from vibewhl.core.catalog import instrument_catalog
-    from vibewhl.core.registry import get_instrument_registry
+    from vibewhl.assembly.catalog import instrument_catalog
+    from vibewhl.assembly.registry import get_instrument_registry
 
     catalog_entries = instrument_catalog()
     registry_entries = get_instrument_registry().to_catalog()
