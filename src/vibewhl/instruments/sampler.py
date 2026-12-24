@@ -93,13 +93,25 @@ def _resolve_audio_source(
     if isinstance(source, AudioBuffer):
         return source
     if allow_filesystem:
-        p = Path(source)
-        if p.exists() and p.is_file():
-            if p.suffix.lower() == ".ds":
+        from vibewhl.core._asset_resolver import looks_like_filesystem_path
+        from vibewhl.core._hooks import get_asset_resolver_handlers
+        from vibewhl.core.errors import AssetNotFoundError
+
+        resolve_asset, _, is_audit = get_asset_resolver_handlers()
+        resolved = resolve_asset(
+            source,
+            asset_type="audio",
+            source_surface="SampleInstrument",
+            must_exist=False,
+        )
+        if resolved is not None and resolved.is_file():
+            if resolved.suffix.lower() == ".ds":
                 from vibewhl.instruments.drumsynth import render_drumsynth
 
-                return render_drumsynth(p)
-            return AudioBuffer.load_wav(p)
+                return render_drumsynth(resolved)
+            return AudioBuffer.load_wav(resolved)
+        if is_audit() and looks_like_filesystem_path(source):
+            return AudioBuffer.silence(256)
     key = str(source)
     from vibewhl.instruments.drum_kit import DRUM_PRESETS, render_drum_preset
 
@@ -107,7 +119,24 @@ def _resolve_audio_source(
         return render_drum_preset(key)
     from vibewhl.instruments.sample_library import load_sample
 
-    return load_sample(key)
+    try:
+        return load_sample(key)
+    except (KeyError, LookupError, FileNotFoundError, ValueError):
+        if allow_filesystem:
+            from vibewhl.core._asset_resolver import looks_like_filesystem_path
+            from vibewhl.core.errors import AssetNotFoundError
+
+            if looks_like_filesystem_path(source):
+                raise AssetNotFoundError(
+                    f"SampleInstrument asset file not found: '{source}'",
+                    path=str(source),
+                    hint=(
+                        "Check the file path, set VIBEWHL_ASSET_DIRS, or run "
+                        "`vibewhl relink` to locate moved assets."
+                    ),
+                    location="SampleInstrument",
+                ) from None
+        raise
 
 
 def _adsr_envelope(

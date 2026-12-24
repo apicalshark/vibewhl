@@ -7,6 +7,9 @@ import warnings
 from typing import TYPE_CHECKING, Any
 
 from vibewhl.core._hooks import (
+    register_asset_resolver_handlers as _register_asset_resolver_handlers,
+)
+from vibewhl.core._hooks import (
     register_audio_to_midi_handler as _register_audio_to_midi_handler,
 )
 from vibewhl.core._hooks import (
@@ -64,12 +67,73 @@ def _lazy_midi_fx_factory(*, seed: int = 0) -> Any:
     return MidiFXChain(seed=seed)
 
 
+def _lazy_resolve_asset_path(
+    raw_path: Any,
+    *,
+    asset_type: str = "audio",
+    source_surface: str = "",
+    must_exist: bool = True,
+) -> Any:
+    from vibewhl.core._asset_resolver import resolve_asset_path
+
+    return resolve_asset_path(
+        raw_path,
+        asset_type=asset_type,
+        source_surface=source_surface,
+        must_exist=must_exist,
+    )
+
+
+def _lazy_record_asset_trace(
+    original_path: Any,
+    resolved_path: Any,
+    *,
+    asset_type: str = "audio",
+    status: Any = "ok",
+    source_surface: str = "",
+) -> None:
+    from vibewhl.core._asset_resolver import record_asset_trace
+
+    record_asset_trace(
+        original_path,
+        resolved_path,
+        asset_type=asset_type,
+        status=status,
+        source_surface=source_surface,
+    )
+
+
+def _lazy_is_asset_audit_mode() -> bool:
+    from vibewhl.core._asset_resolver import is_asset_audit_mode
+
+    return is_asset_audit_mode()
+
+
 _register_stream_reader_handlers(_lazy_stream_read_all, _lazy_is_m4a_or_aac)
 _register_export_handler(_lazy_export_buffer)
 _register_audio_to_midi_handler(_lazy_audio_to_midi)
 _register_midi_fx_factory(_lazy_midi_fx_factory)
+_register_asset_resolver_handlers(
+    _lazy_resolve_asset_path,
+    _lazy_record_asset_trace,
+    _lazy_is_asset_audit_mode,
+)
 
 if TYPE_CHECKING:
+    from vibewhl.core._asset_resolver import (
+        ASSET_DIRS_ENV_VAR,
+        MANIFEST_FILENAME,
+        AssetRecord,
+        AssetResolverState,
+        asset_resolver_context,
+        compute_file_sha256,
+        get_active_asset_resolver,
+        is_asset_audit_mode,
+        load_asset_manifest,
+        looks_like_filesystem_path,
+        record_asset_trace,
+        resolve_asset_path,
+    )
     from vibewhl.core._wildcards import (
         ALLOWED_WILDCARDS,
         WildcardContext,
@@ -356,6 +420,18 @@ _LAZY_IMPORTS: dict[str, str] = {
     "NoteRandomModulator": "vibewhl.core.modulation",
     "VelocityModulator": "vibewhl.core.modulation",
     "ALLOWED_WILDCARDS": "vibewhl.core._wildcards",
+    "ASSET_DIRS_ENV_VAR": "vibewhl.core._asset_resolver",
+    "AssetRecord": "vibewhl.core._asset_resolver",
+    "AssetResolverState": "vibewhl.core._asset_resolver",
+    "MANIFEST_FILENAME": "vibewhl.core._asset_resolver",
+    "asset_resolver_context": "vibewhl.core._asset_resolver",
+    "compute_file_sha256": "vibewhl.core._asset_resolver",
+    "get_active_asset_resolver": "vibewhl.core._asset_resolver",
+    "is_asset_audit_mode": "vibewhl.core._asset_resolver",
+    "load_asset_manifest": "vibewhl.core._asset_resolver",
+    "looks_like_filesystem_path": "vibewhl.core._asset_resolver",
+    "record_asset_trace": "vibewhl.core._asset_resolver",
+    "resolve_asset_path": "vibewhl.core._asset_resolver",
     "ANTI_DENORMAL_OFFSET": "vibewhl.core.dsp",
     "AccentLevel": "vibewhl.core.meter",
     "AssetNotFoundError": "vibewhl.core.errors",
@@ -563,9 +639,11 @@ _LAZY_IMPORTS: dict[str, str] = {
 __all__ = [
     "ALLOWED_WILDCARDS",
     "ANTI_DENORMAL_OFFSET",
+    "ASSET_DIRS_ENV_VAR",
     "DRUM_CLASS_MIDI_NOTES",
     "ISO_THIRD_OCTAVE_CENTERS_HZ",
     "LFO",
+    "MANIFEST_FILENAME",
     "SAMPLE_RATE",
     "SILENCE_FLUSH_THRESHOLD",
     "VALID_DENOMINATORS",
@@ -573,6 +651,8 @@ __all__ = [
     "ADSRModulator",
     "AccentLevel",
     "AssetNotFoundError",
+    "AssetRecord",
+    "AssetResolverState",
     "AudioAnalysisReport",
     "AudioAnalyzer",
     "AudioBuffer",
@@ -696,6 +776,7 @@ __all__ = [
     "apply_warp_markers",
     "apply_width_automation",
     "apply_width_curve",
+    "asset_resolver_context",
     "audio_to_midi",
     "build_anime_structure",
     "build_midi_fx_chain_from_preset",
@@ -703,6 +784,7 @@ __all__ = [
     "chop_notes",
     "compare_reports",
     "compare_to_reference",
+    "compute_file_sha256",
     "default_accent_grouping",
     "detect_key",
     "detect_onsets",
@@ -725,6 +807,7 @@ __all__ = [
     "format_abc",
     "format_bitdepth",
     "format_musicxml",
+    "get_active_asset_resolver",
     "get_stem_backend",
     "has_wildcards",
     "humanize_notes",
@@ -732,7 +815,10 @@ __all__ = [
     "import_midi",
     "import_musicxml",
     "import_score",
+    "is_asset_audit_mode",
+    "load_asset_manifest",
     "load_preset",
+    "looks_like_filesystem_path",
     "mrstft_mel_loss",
     "note_value_to_beats",
     "notes_from_preset",
@@ -752,7 +838,9 @@ __all__ = [
     "read_audio_metadata",
     "read_wav_riff_chunks",
     "rebase_warp_markers",
+    "record_asset_trace",
     "register_stem_backend",
+    "resolve_asset_path",
     "resolve_wildcard_template",
     "reverse_engineer_mix",
     "safe_lfilter",

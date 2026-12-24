@@ -1463,6 +1463,28 @@ class _CLIRenderProgressReporter:
         self._stream.flush()
 
 
+def _script_asset_resolver_ctx(
+    script_resolved: Path,
+) -> contextlib.AbstractContextManager[Any]:
+    """Return an asset resolver context for *script_resolved* if none is active."""
+    from vibewhl.core._asset_resolver import (
+        MANIFEST_FILENAME,
+        asset_resolver_context,
+        get_active_asset_resolver,
+    )
+
+    if get_active_asset_resolver() is not None:
+        return contextlib.nullcontext()
+    adjacent_manifest = script_resolved.parent / MANIFEST_FILENAME
+    manifest_arg: Path | None = (
+        adjacent_manifest if adjacent_manifest.is_file() else None
+    )
+    return asset_resolver_context(
+        manifest_path=manifest_arg,
+        base_dir=script_resolved.parent,
+    )
+
+
 def _run_user_script(
     script: Path,
     *,
@@ -1485,7 +1507,7 @@ def _run_user_script(
     )
     ns: dict[str, Any] = {}
     try:
-        with stdout_ctx:
+        with _script_asset_resolver_ctx(script_resolved), stdout_ctx:
             try:
                 ns = runpy.run_path(str(script_resolved), run_name=run_name)
             except _DryRunComplete:
@@ -2010,36 +2032,37 @@ def render(
     captured_stdout = ""
     standalone_buf: AudioBuffer | None = None
     try:
-        ns, captured_stdout = _run_user_script(
-            script_resolved,
-            run_name="__main__",
-            capture_stdout=use_json,
-            debug=debug_active,
-        )
-
-        if not captured_bundles and not captured_reports and isinstance(ns, dict):
-            session_obj, extra_stdout = _discover_session_safely(
-                ns,
+        with _script_asset_resolver_ctx(script_resolved):
+            ns, captured_stdout = _run_user_script(
                 script_resolved,
+                run_name="__main__",
                 capture_stdout=use_json,
                 debug=debug_active,
             )
-            captured_stdout += extra_stdout
 
-            if session_obj is not None:
-                fallback_dir = (
-                    out if out is not None else (script_resolved.parent / "outputs")
+            if not captured_bundles and not captured_reports and isinstance(ns, dict):
+                session_obj, extra_stdout = _discover_session_safely(
+                    ns,
+                    script_resolved,
+                    capture_stdout=use_json,
+                    debug=debug_active,
                 )
-                _render_session(session_obj, fallback_dir, {})
-            else:
-                buf_obj = next(
-                    (v for v in ns.values() if isinstance(v, AudioBuffer)), None
-                )
-                if buf_obj is not None:
-                    if dry_run:
-                        captured_reports.append(ValidationReport())
-                    else:
-                        standalone_buf = buf_obj
+                captured_stdout += extra_stdout
+
+                if session_obj is not None:
+                    fallback_dir = (
+                        out if out is not None else (script_resolved.parent / "outputs")
+                    )
+                    _render_session(session_obj, fallback_dir, {})
+                else:
+                    buf_obj = next(
+                        (v for v in ns.values() if isinstance(v, AudioBuffer)), None
+                    )
+                    if buf_obj is not None:
+                        if dry_run:
+                            captured_reports.append(ValidationReport())
+                        else:
+                            standalone_buf = buf_obj
     finally:
         Session.render = original_render  # type: ignore[method-assign]
 
@@ -3533,13 +3556,14 @@ def _discover_session_safely(
     """Discover a Session from a script namespace, wrapping factory errors in CLIScriptError."""
     captured = ""
     try:
-        if capture_stdout:
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
+        with _script_asset_resolver_ctx(script_resolved):
+            if capture_stdout:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    session = _discover_session_from_namespace(ns)
+                captured = buf.getvalue()
+            else:
                 session = _discover_session_from_namespace(ns)
-            captured = buf.getvalue()
-        else:
-            session = _discover_session_from_namespace(ns)
     except CLIInvalidArgumentError:
         raise
     except Exception as exc:
@@ -3560,21 +3584,41 @@ def _load_session_from_script_with_stdout(
     *,
     capture_stdout: bool = False,
     debug: bool = False,
+    trace_assets: bool = False,
+    audit_assets: bool = False,
+    asset_records_out: list[Any] | None = None,
 ) -> tuple[Any, str]:
     """Load a vibewhl.Session from a Python script and return ``(session, captured_stdout)``."""
+    from vibewhl.core._asset_resolver import (
+        MANIFEST_FILENAME,
+        asset_resolver_context,
+    )
+
     script_resolved = script_path.resolve()
-    ns, captured_stdout = _run_user_script(
-        script_resolved,
-        run_name="_vibewhl_user_session",
-        capture_stdout=capture_stdout,
-        debug=debug,
+    adjacent_manifest = script_resolved.parent / MANIFEST_FILENAME
+    manifest_arg: Path | None = (
+        adjacent_manifest if adjacent_manifest.is_file() else None
     )
-    session, extra_stdout = _discover_session_safely(
-        ns,
-        script_resolved,
-        capture_stdout=capture_stdout,
-        debug=debug,
-    )
+    with asset_resolver_context(
+        manifest_path=manifest_arg,
+        base_dir=script_resolved.parent,
+        trace=trace_assets,
+        audit=audit_assets,
+    ) as resolver_state:
+        ns, captured_stdout = _run_user_script(
+            script_resolved,
+            run_name="_vibewhl_user_session",
+            capture_stdout=capture_stdout,
+            debug=debug,
+        )
+        session, extra_stdout = _discover_session_safely(
+            ns,
+            script_resolved,
+            capture_stdout=capture_stdout,
+            debug=debug,
+        )
+        if asset_records_out is not None:
+            asset_records_out.extend(resolver_state.records)
     captured_stdout += extra_stdout
     if session is not None:
         return session, captured_stdout
@@ -3785,6 +3829,131 @@ def import_dawproject_cmd(
         f"{len(session.buses)} buses, {session.bpm:g} BPM, {session.bars:g} bars"
     )
     typer.echo(report.summary())
+
+
+@app.command("collect")
+def collect_cmd(
+    ctx: typer.Context,
+    script: Annotated[
+        Path,
+        typer.Argument(
+            help="Path to a Python script defining `session` or `build_session()`."
+        ),
+    ],
+    out: Annotated[
+        Path,
+        typer.Option(
+            "--out",
+            "-o",
+            help="Output directory for the portable project bundle.",
+        ),
+    ],
+    asset_types: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--type",
+            help="Filter collected asset types (repeatable, e.g. --type audio --type ir).",
+        ),
+    ] = None,
+    no_copy_script: Annotated[
+        bool,
+        typer.Option(
+            "--no-copy-script",
+            help="Do not copy the session script into the bundle directory.",
+        ),
+    ] = False,
+    json_out: Annotated[
+        bool,
+        typer.Option("--json", help="Print structured JSON output."),
+    ] = False,
+) -> None:
+    """Collect a session script and all referenced external assets into a portable bundle."""
+    from vibewhl.assembly.asset_bundle import collect_session_assets
+    from vibewhl.core.errors import AssetNotFoundError
+
+    use_json = _enable_json_if_requested(ctx, json_out)
+    if not script.is_file():
+        raise AssetNotFoundError(f"Script not found: {script}", path=str(script))
+
+    traced_records: list[Any] = []
+    session, _ = _load_session_from_script_with_stdout(
+        script,
+        capture_stdout=use_json,
+        debug=_get_cli_state(ctx).debug,
+        trace_assets=True,
+        audit_assets=True,
+        asset_records_out=traced_records,
+    )
+    result = collect_session_assets(
+        session,
+        out,
+        script_path=script,
+        include_types=asset_types or None,
+        copy_script=not no_copy_script,
+        traced_records=traced_records,
+    )
+    if use_json:
+        _emit_json(result)
+        return
+    typer.echo(
+        f"Collected {len(result['collected'])} asset(s) into {result['out_dir']} "
+        f"(manifest: {result['manifest_path']})"
+    )
+    if result["missing"]:
+        typer.echo(f"Missing assets ({len(result['missing'])}):")
+        for m in result["missing"]:
+            typer.echo(f"  - {m['original_path']} ({m['type']})")
+
+
+@app.command("relink")
+def relink_cmd(
+    ctx: typer.Context,
+    target: Annotated[
+        Path,
+        typer.Argument(
+            help="Path to vibewhl.assets.json or a project directory containing it."
+        ),
+    ],
+    search_dir: Annotated[
+        list[Path],
+        typer.Option(
+            "--search-dir",
+            "-s",
+            help="Directory to scan recursively for moved assets (repeatable).",
+        ),
+    ],
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Preview relinked paths without modifying vibewhl.assets.json.",
+        ),
+    ] = False,
+    json_out: Annotated[
+        bool,
+        typer.Option("--json", help="Print structured JSON output."),
+    ] = False,
+) -> None:
+    """Relink missing assets in vibewhl.assets.json by SHA-256 hash or filename."""
+    from vibewhl.assembly.asset_bundle import relink_session_assets
+
+    use_json = _enable_json_if_requested(ctx, json_out)
+    result = relink_session_assets(target, search_dir, dry_run=dry_run)
+    if use_json:
+        _emit_json(result)
+        return
+    prefix = "[dry-run] " if dry_run else ""
+    typer.echo(
+        f"{prefix}Relink summary: {len(result['already_ok'])} ok, "
+        f"{len(result['relinked'])} relinked, "
+        f"{len(result['still_missing'])} missing"
+    )
+    for item in result["relinked"]:
+        typer.echo(
+            f"  [relinked:{item['match_method']}] {item['original_path']} -> {item['new_path']}"
+        )
+    for item in result["still_missing"]:
+        typer.echo(f"  [missing] {item['original_path']}")
 
 
 if __name__ == "__main__":

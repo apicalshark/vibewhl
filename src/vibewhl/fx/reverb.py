@@ -69,9 +69,15 @@ def validate_convolution_reverb_params(
         raise ValueError(f"convolution_reverb lp_hz must be > 0, got {lp_hz!r}")
 
     if ir_path is not None:
-        resolved = Path(ir_path)
-        if not resolved.is_file():
-            raise FileNotFoundError(f"Impulse response file not found: {ir_path}")
+        from vibewhl.core._hooks import get_asset_resolver_handlers
+
+        resolve_asset, _, _ = get_asset_resolver_handlers()
+        resolve_asset(
+            ir_path,
+            asset_type="ir",
+            source_surface="convolution_reverb",
+            must_exist=True,
+        )
     elif ir_name is not None:
         from vibewhl.assets import IR_REGISTRY
 
@@ -228,7 +234,16 @@ def generate_ir(
 
 def _ir_file_cache_key(ir_path: str | Path) -> tuple[str, int, int]:
     """Return a cache key ``(resolved_path, mtime_ns, size)`` for an IR file."""
-    resolved = Path(ir_path).resolve()
+    from vibewhl.core._hooks import get_asset_resolver_handlers
+
+    resolve_asset, _, _ = get_asset_resolver_handlers()
+    resolved = resolve_asset(
+        ir_path,
+        asset_type="ir",
+        source_surface="convolution_reverb",
+        must_exist=True,
+    )
+    assert resolved is not None
     st = resolved.stat()
     return (str(resolved), st.st_mtime_ns, st.st_size)
 

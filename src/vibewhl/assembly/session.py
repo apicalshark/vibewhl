@@ -258,6 +258,44 @@ class Session(
             f"{type(self).__name__!r} object has no attribute {name!r}"
         )
 
+    def collect_assets(
+        self,
+        out_dir: str | Path,
+        *,
+        script_path: str | Path | None = None,
+        include_types: Any = None,
+        copy_script: bool = True,
+        traced_records: Any = None,
+    ) -> dict[str, Any]:
+        """Collect referenced filesystem assets into a portable bundle with ``vibewhl.assets.json``."""
+        from vibewhl.assembly.asset_bundle import collect_session_assets
+
+        return collect_session_assets(
+            self,
+            out_dir,
+            script_path=script_path,
+            include_types=include_types,
+            copy_script=copy_script,
+            traced_records=traced_records,
+        )
+
+    def relink_assets(
+        self,
+        search_dirs: Any,
+        *,
+        dry_run: bool = False,
+        manifest_path: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Relink missing filesystem assets by searching ``search_dirs`` (SHA-256 then filename)."""
+        from vibewhl.assembly.asset_bundle import relink_session_assets
+
+        return relink_session_assets(
+            self,
+            search_dirs,
+            dry_run=dry_run,
+            manifest_path=manifest_path,
+        )
+
     def __dir__(self) -> list[str]:
         return sorted(set(super().__dir__()) - _DEPRECATED_SESSION_ALIASES)
 

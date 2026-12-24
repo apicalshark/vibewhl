@@ -1098,15 +1098,44 @@ def _resolve_pad_buffer(
     if isinstance(source, AudioBuffer):
         return source
     if allow_filesystem:
-        p = Path(source)
-        if p.exists() and p.is_file():
-            return AudioBuffer.load_wav(p)
+        from vibewhl.core._asset_resolver import looks_like_filesystem_path
+        from vibewhl.core._hooks import get_asset_resolver_handlers
+        from vibewhl.core.errors import AssetNotFoundError
+
+        resolve_asset, _, is_audit = get_asset_resolver_handlers()
+        resolved = resolve_asset(
+            source,
+            asset_type="drums",
+            source_surface="DrumKit",
+            must_exist=False,
+        )
+        if resolved is not None and resolved.is_file():
+            return AudioBuffer.load_wav(resolved)
+        if is_audit() and looks_like_filesystem_path(source):
+            return AudioBuffer.silence(256)
     key = str(source)
     if key in DRUM_PRESETS:
         return render_drum_preset(key)
     from vibewhl.instruments.sample_library import load_sample
 
-    return load_sample(key)
+    try:
+        return load_sample(key)
+    except (KeyError, LookupError, FileNotFoundError, ValueError):
+        if allow_filesystem:
+            from vibewhl.core._asset_resolver import looks_like_filesystem_path
+            from vibewhl.core.errors import AssetNotFoundError
+
+            if looks_like_filesystem_path(source):
+                raise AssetNotFoundError(
+                    f"DrumKit pad asset file not found: '{source}'",
+                    path=str(source),
+                    hint=(
+                        "Check the file path, set VIBEWHL_ASSET_DIRS, or run "
+                        "`vibewhl relink` to locate moved assets."
+                    ),
+                    location="DrumKit",
+                ) from None
+        raise
 
 
 def _process_pad_buffer(

@@ -295,6 +295,16 @@ def _expand_sfz_text(
                         raise first_err
 
                 if cand is not None and cand.exists():
+                    from vibewhl.core._hooks import get_asset_resolver_handlers
+
+                    _, record_trace, _ = get_asset_resolver_handlers()
+                    record_trace(
+                        raw_rel,
+                        cand,
+                        asset_type="sfz_include",
+                        status="ok",
+                        source_surface="SFZInstrument",
+                    )
                     if budget.remaining_includes <= 0:
                         raise ValueError(
                             f"SFZ preprocessor exceeded maximum #include count "
@@ -311,6 +321,16 @@ def _expand_sfz_text(
                     )
                     included_chars += len(expanded)
                     return "\n" + expanded + "\n"
+                from vibewhl.core._hooks import get_asset_resolver_handlers
+
+                _, record_trace, _ = get_asset_resolver_handlers()
+                record_trace(
+                    raw_rel,
+                    None,
+                    asset_type="sfz_include",
+                    status="missing",
+                    source_surface="SFZInstrument",
+                )
                 return ""
 
             line = _INCLUDE_RE.sub(_repl, line)
@@ -372,7 +392,19 @@ def parse_sfz(
                 raw_default_path = ops["default_path"]
                 default_path = raw_default_path.replace("\\", "/")
                 if default_path:
-                    _resolve_within_root(path.parent, default_path, allowed_root)
+                    resolved_dp = _resolve_within_root(
+                        path.parent, default_path, allowed_root
+                    )
+                    from vibewhl.core._hooks import get_asset_resolver_handlers
+
+                    _, record_trace, _ = get_asset_resolver_handlers()
+                    record_trace(
+                        default_path,
+                        resolved_dp if resolved_dp.exists() else None,
+                        asset_type="sfz_default_path",
+                        status="ok" if resolved_dp.exists() else "missing",
+                        source_surface="SFZInstrument",
+                    )
         elif tag == "global":
             global_ops = ops
             master_ops = {}
@@ -395,6 +427,16 @@ def parse_sfz(
                 f"{default_path}/{sample_rel}" if default_path else sample_rel
             )
             sample_path = _resolve_within_root(path.parent, combined_rel, allowed_root)
+            from vibewhl.core._hooks import get_asset_resolver_handlers
+
+            _, record_trace, _ = get_asset_resolver_handlers()
+            record_trace(
+                combined_rel,
+                sample_path if sample_path.is_file() else None,
+                asset_type="sfz_sample",
+                status="ok" if sample_path.is_file() else "missing",
+                source_surface="SFZInstrument",
+            )
 
             # Skip pedal/CC-triggered non-note noise regions (e.g. locc64 / pedal noise)
             if "on_locc64" in merged or "on_hicc64" in merged:
@@ -957,9 +999,25 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         resonance_db: float = 0.0,
         allow_ffmpeg: bool = False,
     ) -> None:
-        self.sfz_path = Path(sfz_path).expanduser().resolve()
-        self.root_dir = _default_allowed_root(self.sfz_path, root_dir)
-        self.regions = parse_sfz(self.sfz_path, root_dir=self.root_dir)
+        self.source_path: str = str(sfz_path)
+        from vibewhl.core._hooks import get_asset_resolver_handlers
+
+        resolve_asset, _, _ = get_asset_resolver_handlers()
+        resolved_sfz = resolve_asset(
+            sfz_path,
+            asset_type="sfz",
+            source_surface="SFZInstrument",
+            must_exist=True,
+        )
+        if resolved_sfz is None:
+            # Non-fatal audit mode: record missing SFZ without raising
+            self.sfz_path = Path(sfz_path).expanduser()
+            self.root_dir = self.sfz_path.parent
+            self.regions = []
+        else:
+            self.sfz_path = resolved_sfz.resolve()
+            self.root_dir = _default_allowed_root(self.sfz_path, root_dir)
+            self.regions = parse_sfz(self.sfz_path, root_dir=self.root_dir)
         self.gain = float(gain)
         self.tail_seconds = float(tail_seconds)
         self.active_keyswitch = (
@@ -985,6 +1043,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         cls = type(self)
         cloned = cls.__new__(cls)
         memo[id(self)] = cloned
+        cloned.source_path = getattr(self, "source_path", str(self.sfz_path))
         cloned.sfz_path = Path(self.sfz_path)
         cloned.root_dir = Path(self.root_dir)
         cloned.regions = copy.deepcopy(self.regions, memo)

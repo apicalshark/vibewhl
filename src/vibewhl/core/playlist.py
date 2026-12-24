@@ -424,6 +424,7 @@ class AudioClip(Clip):
     fx_tail_sec: float = 0.0
     gain_envelope: AutomationLane | None = None
     pan_envelope: AutomationLane | None = None
+    source_path: str | None = field(default=None, init=False, repr=False)
 
     if TYPE_CHECKING:
 
@@ -467,20 +468,49 @@ class AudioClip(Clip):
     def __post_init__(self) -> None:
         self.start_beat = _validate_start("AudioClip.start_beat", self.start_beat)
         if isinstance(self.source, (str, Path)):
-            from vibewhl.core._hooks import get_sample_library_handlers
+            from vibewhl.core._asset_resolver import looks_like_filesystem_path
+            from vibewhl.core._hooks import (
+                get_asset_resolver_handlers,
+                get_sample_library_handlers,
+            )
+            from vibewhl.core.errors import AssetNotFoundError
 
-            p = Path(self.source)
-            if p.is_file():
-                self.source = AudioBuffer.load_wav(p)
+            raw_src = self.source
+            resolve_asset, _, is_audit = get_asset_resolver_handlers()
+            resolved = resolve_asset(
+                raw_src,
+                asset_type="audio",
+                source_surface="AudioClip",
+                must_exist=False,
+            )
+            if resolved is not None and resolved.is_file():
+                self.source_path = str(raw_src)
+                self.source = AudioBuffer.load_wav(resolved)
                 if self.source_bpm is None:
                     _, _, parse_bpm_from_name = get_sample_library_handlers()
-                    self.source_bpm = parse_bpm_from_name(p.stem)
+                    self.source_bpm = parse_bpm_from_name(resolved.stem)
+            elif is_audit() and looks_like_filesystem_path(raw_src):
+                self.source_path = str(raw_src)
+                self.source = AudioBuffer.silence(256)
             else:
                 load_sample, resolve_sample, _ = get_sample_library_handlers()
-                entry = resolve_sample(str(self.source))
-                self.source = load_sample(entry.id)
-                if self.source_bpm is None and entry.bpm is not None:
-                    self.source_bpm = entry.bpm
+                try:
+                    entry = resolve_sample(str(raw_src))
+                    self.source = load_sample(entry.id)
+                    if self.source_bpm is None and entry.bpm is not None:
+                        self.source_bpm = entry.bpm
+                except (KeyError, LookupError, FileNotFoundError, ValueError):
+                    if looks_like_filesystem_path(raw_src):
+                        raise AssetNotFoundError(
+                            f"AudioClip asset file not found: '{raw_src}'",
+                            path=str(raw_src),
+                            hint=(
+                                "Check the file path, set VIBEWHL_ASSET_DIRS, or run "
+                                "`vibewhl relink` to locate moved assets."
+                            ),
+                            location="AudioClip",
+                        ) from None
+                    raise
         if float(self.trim_start_sec) < 0:
             raise ValueError(
                 f"AudioClip.trim_start_sec must be >= 0, got {self.trim_start_sec}"

@@ -157,13 +157,28 @@ def _load_wavetable_source(
 
     cand: Path | None = None
     if allow_filesystem:
-        cand = Path(source).expanduser()
-        if not cand.exists() and isinstance(source, str):
+        from vibewhl.core._hooks import get_asset_resolver_handlers
+
+        resolve_asset, _, is_audit = get_asset_resolver_handlers()
+        resolved_wt = resolve_asset(
+            source,
+            asset_type="wavetable",
+            source_surface="WavetableSynth",
+            must_exist=False,
+        )
+        if resolved_wt is not None and resolved_wt.is_file():
+            cand = resolved_wt
+        elif isinstance(source, str):
             # Try resolving against bundled sample library (e.g. "shapes/additive.wav")
             try:
                 cand = resolve_sample(source).path
             except (FileNotFoundError, KeyError, ValueError):
                 pass
+        if cand is None and is_audit():
+            from vibewhl.core._asset_resolver import looks_like_filesystem_path
+
+            if looks_like_filesystem_path(source):
+                return _load_builtin_oversampled("moog")
     elif isinstance(source, str):
         # Registry/bundled lookup only without probing arbitrary filesystem paths
         try:
@@ -178,11 +193,15 @@ def _load_wavetable_source(
     if allow_filesystem and isinstance(source, str) and source.strip():
         try:
             return _load_builtin_oversampled(source)
-        except (FileNotFoundError, ValueError):
+        except (FileNotFoundError, KeyError, ValueError):
             pass
 
-    raise FileNotFoundError(
-        f"Wavetable '{source}' not found as a built-in mipmap, audio file, or bundled sample."
+    from vibewhl.core.errors import AssetNotFoundError
+
+    raise AssetNotFoundError(
+        f"Wavetable '{source}' not found as a built-in mipmap, audio file, or bundled sample.",
+        path=str(source),
+        location="WavetableSynth",
     )
 
 
@@ -214,12 +233,31 @@ def _load_wavetable_bank(
 
     cand: Path | None = None
     if allow_filesystem:
-        cand = Path(source).expanduser()
-        if not cand.exists() and isinstance(source, str):
+        from vibewhl.core._hooks import get_asset_resolver_handlers
+
+        resolve_asset, _, is_audit = get_asset_resolver_handlers()
+        resolved_wt = resolve_asset(
+            source,
+            asset_type="wavetable",
+            source_surface="WavetableSynth",
+            must_exist=False,
+        )
+        if resolved_wt is not None and resolved_wt.is_file():
+            cand = resolved_wt
+        elif isinstance(source, str):
             try:
                 cand = resolve_sample(source).path
             except (FileNotFoundError, KeyError, ValueError):
                 pass
+        if cand is None and is_audit():
+            from vibewhl.core._asset_resolver import looks_like_filesystem_path
+
+            if looks_like_filesystem_path(source):
+                return WavetableBank(
+                    [_load_builtin_oversampled("moog")],
+                    name="audit_placeholder",
+                    source_ref=str(source),
+                )
     elif isinstance(source, str):
         try:
             cand = resolve_sample(source).path
@@ -241,11 +279,15 @@ def _load_wavetable_bank(
                 name=source.lower(),
                 source_ref=source,
             )
-        except (FileNotFoundError, ValueError):
+        except (FileNotFoundError, KeyError, ValueError):
             pass
 
-    raise FileNotFoundError(
-        f"Wavetable '{source}' not found as a built-in mipmap, audio file, or bundled sample."
+    from vibewhl.core.errors import AssetNotFoundError
+
+    raise AssetNotFoundError(
+        f"Wavetable '{source}' not found as a built-in mipmap, audio file, or bundled sample.",
+        path=str(source),
+        location="WavetableSynth",
     )
 
 
@@ -632,6 +674,15 @@ class WavetableSynth(ExpressiveInstrumentMixin):
             str(wavetable_b)
             if (has_b and isinstance(wavetable_b, (str, Path)))
             else None
+        )
+        self._osc2_wavetable_source: str | None = (
+            str(osc2_wavetable)
+            if isinstance(osc2_wavetable, (str, Path))
+            else (
+                osc2_wavetable.source_ref
+                if isinstance(osc2_wavetable, WavetableBank)
+                else None
+            )
         )
         eff_pos = float(np.clip(position if position is not None else morph, 0.0, 1.0))
         self.morph = eff_pos

@@ -11,6 +11,11 @@ from typing import TYPE_CHECKING, Any
 from vibewhl.assembly._hooks import register_dawproject_handlers
 
 if TYPE_CHECKING:
+    from vibewhl.assembly.asset_bundle import (
+        collect_session_assets,
+        discover_session_assets,
+        relink_session_assets,
+    )
     from vibewhl.assembly.catalog import (
         CatalogRegistry,
         effect_catalog,
@@ -113,7 +118,10 @@ _LAZY_IMPORTS: dict[str, str] = {
     "build_fx_chain_from_preset": "vibewhl.assembly.presets",
     "build_instrument_from_preset": "vibewhl.assembly.presets",
     "build_midi_fx_chain_from_preset": "vibewhl.assembly.presets",
+    "collect_session_assets": "vibewhl.assembly.asset_bundle",
     "create_studio_session": "vibewhl.assembly.workflow",
+    "discover_session_assets": "vibewhl.assembly.asset_bundle",
+    "relink_session_assets": "vibewhl.assembly.asset_bundle",
     "effect_catalog": "vibewhl.assembly.catalog",
     "export_catalog": "vibewhl.assembly.catalog",
     "export_dawproject": "vibewhl.assembly.dawproject",
@@ -160,7 +168,9 @@ __all__ = [
     "build_fx_chain_from_preset",
     "build_instrument_from_preset",
     "build_midi_fx_chain_from_preset",
+    "collect_session_assets",
     "create_studio_session",
+    "discover_session_assets",
     "effect_catalog",
     "export_catalog",
     "export_dawproject",
@@ -172,6 +182,7 @@ __all__ = [
     "preset_from_fx_chain",
     "preset_from_instrument",
     "preset_from_midi_fx_chain",
+    "relink_session_assets",
     "replace_drums",
     "replace_session_drums",
     "separate_session_stems",
