@@ -3480,7 +3480,10 @@ def import_dawproject_cmd(
     if not archive.exists():
         raise FileNotFoundError(f"Archive not found: {archive}")
 
-    session, report = import_dawproject(archive)
+    try:
+        session, report = import_dawproject(archive)
+    except ValueError as exc:
+        raise ValueError(str(exc)) from exc
 
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)

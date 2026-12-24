@@ -90,13 +90,9 @@ if TYPE_CHECKING:
         AudioBuffer,
     )
     from vibewhl.core.errors import (
-        AssetNotFoundError,
-        DSPExecutionError,
-        LookupValidationError,
         MissingDependencyError,
         ParameterValidationError,
         SessionValidationError,
-        TypeValidationError,
         VibewhlError,
     )
     from vibewhl.core.pattern import Pattern
@@ -139,7 +135,6 @@ if TYPE_CHECKING:
     )
 
 _LAZY_IMPORTS: dict[str, str] = {
-    "AssetNotFoundError": "vibewhl.core.errors",
     "AudioBuffer": "vibewhl.core.buffer",
     "AudioClip": "vibewhl.core.playlist",
     "AutomationClip": "vibewhl.core.playlist",
@@ -147,11 +142,9 @@ _LAZY_IMPORTS: dict[str, str] = {
     "Bus": "vibewhl.assembly.session",
     "CCEvent": "vibewhl.core.timeline",
     "Chord": "vibewhl.theory",
-    "DSPExecutionError": "vibewhl.core.errors",
     "DrumKit": "vibewhl.instruments.drum_kit",
     "FXChain": "vibewhl.fx.chain",
     "Key": "vibewhl.theory",
-    "LookupValidationError": "vibewhl.core.errors",
     "MissingDependencyError": "vibewhl.core.errors",
     "ModulationRoute": "vibewhl.assembly.session",
     "NoteEvent": "vibewhl.core.timeline",
@@ -175,7 +168,6 @@ _LAZY_IMPORTS: dict[str, str] = {
     "Synth": "vibewhl.instruments.faust_synths",
     "Timeline": "vibewhl.core.timeline",
     "Track": "vibewhl.assembly.session",
-    "TypeValidationError": "vibewhl.core.errors",
     "VibewhlError": "vibewhl.core.errors",
     "apply_groove": "vibewhl.theory",
     "audio_to_midi": "vibewhl.core.transcription",
@@ -191,7 +183,6 @@ _LAZY_IMPORTS: dict[str, str] = {
 __all__ = [
     "SAMPLE_RATE",
     "SFX",
-    "AssetNotFoundError",
     "AudioBuffer",
     "AudioClip",
     "AutomationClip",
@@ -199,11 +190,9 @@ __all__ = [
     "Bus",
     "CCEvent",
     "Chord",
-    "DSPExecutionError",
     "DrumKit",
     "FXChain",
     "Key",
-    "LookupValidationError",
     "MissingDependencyError",
     "ModulationRoute",
     "NoteEvent",
@@ -225,7 +214,6 @@ __all__ = [
     "Synth",
     "Timeline",
     "Track",
-    "TypeValidationError",
     "VibewhlError",
     "__version__",
     "apply_groove",

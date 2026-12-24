@@ -406,7 +406,8 @@ def build_midi_fx_chain_from_preset(preset: Preset) -> MidiFXChain:
     from vibewhl.core._hooks import get_midi_fx_factory
 
     factory: Any = get_midi_fx_factory()
-    chain: MidiFXChain = factory.from_preset(preset)
+    chain_cls = factory if hasattr(factory, "from_preset") else type(factory())
+    chain: MidiFXChain = chain_cls.from_preset(preset)
     return chain
 
 

@@ -23,6 +23,7 @@ Verifies offline that:
 from __future__ import annotations
 
 import ast
+import importlib
 import json
 import re
 import runpy
@@ -33,6 +34,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import soundfile as sf
+from typer.main import get_command as typer_get_command
 from typer.testing import CliRunner
 
 import vibewhl
@@ -867,3 +869,132 @@ def test_phase2_subsystems_and_stage_registry_documented() -> None:
             f"Stale FX_STAGE_REGISTRY count in {name}: "
             f"documented {stage_match.group(1)}, live {live_stage_count}"
         )
+
+
+def test_documented_cli_options_match_live_typer() -> None:
+    """Every documented vibewhl CLI --flag in README.md exists on the live Typer CLI."""
+    root_cmd = typer_get_command(cli_app)
+    global_opts: set[str] = {
+        opt for param in root_cmd.params for opt in param.opts if opt.startswith("--")
+    }
+    subcmd_opts: dict[str, set[str]] = {}
+    all_live_opts: set[str] = set(global_opts)
+    for cmd_name, cmd in getattr(root_cmd, "commands", {}).items():
+        opts = {
+            opt for param in cmd.params for opt in param.opts if opt.startswith("--")
+        }
+        subcmd_opts[cmd_name] = opts
+        all_live_opts.update(opts)
+
+    # Non-vibewhl CLI flags legitimately mentioned in README (uv/pip/ruff/etc.)
+    non_vibewhl_flags = frozenset(
+        {"--extra", "--group", "--no-sync", "--check", "--locked", "--strict"}
+    )
+
+    readme_lines = README_PATH.read_text(encoding="utf-8").splitlines()
+    unknown_flags: list[str] = []
+    for lineno, line in enumerate(readme_lines, start=1):
+        # Skip non-vibewhl tool invocations (uv sync, ruff, etc.)
+        stripped = line.strip()
+        if stripped.startswith(("uv ", "pip ", "ruff ", "pytest ")):
+            continue
+        for flag in re.findall(r"(?<![A-Za-z0-9-])--[a-z][a-z0-9-]+", line):
+            if flag in non_vibewhl_flags:
+                continue
+            if flag not in all_live_opts:
+                unknown_flags.append(f"README.md:L{lineno}: unknown CLI flag '{flag}'")
+
+        # Also validate flags used on explicit `vibewhl <subcmd> ...` command lines
+        cmd_match = re.match(
+            r"^(?:uv run\s+)?vibewhl\s+([a-z][a-z0-9-]*)\b(.*)$", stripped
+        )
+        if cmd_match:
+            subcmd, rest = cmd_match.groups()
+            if subcmd in subcmd_opts:
+                valid_for_subcmd = subcmd_opts[subcmd] | global_opts
+                for flag in re.findall(r"(?<![A-Za-z0-9-])--[a-z][a-z0-9-]+", rest):
+                    if flag not in valid_for_subcmd:
+                        unknown_flags.append(
+                            f"README.md:L{lineno}: flag '{flag}' is not valid for "
+                            f"'vibewhl {subcmd}'"
+                        )
+
+    assert not unknown_flags, "Documented CLI option drift detected:\n" + "\n".join(
+        unknown_flags
+    )
+
+
+def test_spec_documented_module_symbols_exist_in_live_modules() -> None:
+    """Backticked Python symbols documented on module lines in SPEC.md exist in those modules."""
+    spec_text = SPEC_PATH.read_text(encoding="utf-8")
+    tree_match = re.search(r"```text\n(.*?)```", spec_text, flags=re.DOTALL)
+    assert tree_match is not None, (
+        "SPEC.md is missing its repository layout ```text block"
+    )
+
+    # Non-symbol identifiers that legitimately appear in backticks on module lines
+    # (e.g., parameter/kwarg names, preset names, CLI strings, or external dependency names).
+    non_symbol_allowlist = frozenset(
+        {
+            "trim_db",
+            "fader_db",
+            "replace_track",
+            "remove_track",
+            "list_targets",
+            "supersaw",
+            "reese_bass",
+            "fm_bell",
+            "pluck",
+            "acid_303",
+            "FX_STAGE_REGISTRY",
+            "AudioBuffer",
+            "sounddevice",
+        }
+    )
+
+    current_subpkg: str | None = None
+    missing_symbols: list[str] = []
+
+    for raw_line in tree_match.group(1).splitlines():
+        subpkg_match = re.search(
+            r"[├└]──\s+(theory|core|instruments|fx|assembly)/\s+#", raw_line
+        )
+        if subpkg_match:
+            current_subpkg = subpkg_match.group(1)
+            continue
+
+        if current_subpkg is None:
+            continue
+
+        # Stop subpackage context when we leave `src/vibewhl/`
+        if raw_line.startswith("└── tests/"):
+            break
+
+        mod_match = re.search(r"[├└]──\s+([A-Za-z0-9_]+)\.py\s+#\s*(.+)$", raw_line)
+        if not mod_match:
+            continue
+
+        mod_stem, comment = mod_match.groups()
+        if (
+            mod_stem in {"__init__", "__main__"}
+            or mod_stem.startswith("_")
+            or "Deprecated" in comment
+        ):
+            continue
+
+        full_mod_name = f"vibewhl.{current_subpkg}.{mod_stem}"
+        module = importlib.import_module(full_mod_name)
+
+        # Extract single-identifier backticked tokens (optionally with trailing `()`)
+        for token in re.findall(r"`([A-Za-z_][A-Za-z0-9_]*)(?:\(\))?`", comment):
+            if token in non_symbol_allowlist:
+                continue
+            if not hasattr(module, token):
+                missing_symbols.append(
+                    f"{full_mod_name}: documented symbol '{token}' not found"
+                )
+
+    assert not missing_symbols, (
+        "SPEC.md documents symbols absent from their live modules:\n"
+        + "\n".join(missing_symbols)
+    )
