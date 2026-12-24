@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -47,20 +48,80 @@ PreviewKind = Literal[
     "drumsynth",
 ]
 
-_VALID_PREVIEW_NAMESPACES: frozenset[str] = frozenset(
-    {
-        "synth",
+
+@dataclass(frozen=True)
+class SoundFamilySpec:
+    """Declarative specification for a sound family shared by `sounds` and `preview`."""
+
+    namespace: str
+    category: str
+    label: str
+    list_presets: Callable[[], list[str]]
+    search_presets: Callable[[str | None], list[str]] | None = None
+
+    def match(self, query: str | None) -> list[str]:
+        if self.search_presets is not None:
+            return self.search_presets(query)
+        names = sorted(self.list_presets())
+        if query is None:
+            return names
+        return [n for n in names if query in n.lower()]
+
+
+def _search_drum_presets(query: str | None) -> list[str]:
+    return sorted(
+        name
+        for name, meta in DRUM_PRESETS.items()
+        if query is None
+        or query in f"{name} {meta.name} {meta.category} {' '.join(meta.tags)}".lower()
+    )
+
+
+SOUND_FAMILIES: tuple[SoundFamilySpec, ...] = (
+    SoundFamilySpec("synth", "synths", "Synths", lambda: sorted(SYNTH_PRESETS)),
+    SoundFamilySpec(
         "subtractive",
-        "fm",
-        "organ",
+        "subtractive",
+        "Subtractive Synths",
+        lambda: sorted(SUBTRACTIVE_PRESETS),
+    ),
+    SoundFamilySpec("fm", "fm", "FM Synths", lambda: sorted(FM_PRESETS)),
+    SoundFamilySpec("organ", "organ", "Drawbar Organs", lambda: sorted(ORGAN_PRESETS)),
+    SoundFamilySpec(
         "wavetable",
+        "wavetables",
+        "Bundled Wavetables",
+        lambda: list(list_wavetables()),
+    ),
+    SoundFamilySpec(
         "physical",
+        "physical",
+        "Physical Synths",
+        lambda: sorted(PHYSICAL_PRESETS),
+    ),
+    SoundFamilySpec(
         "spectral",
+        "spectral",
+        "Spectral Synths",
+        lambda: sorted(SPECTRAL_PRESETS),
+    ),
+    SoundFamilySpec(
         "drum",
-        "faust_sfx",
-        "foley",
-        "sample",
-    }
+        "kits",
+        "vibewhl Procedural Kits",
+        lambda: sorted(DRUM_PRESETS),
+        search_presets=_search_drum_presets,
+    ),
+    SoundFamilySpec("faust_sfx", "sfx", "Faust SFX", lambda: sorted(SFX_PRESETS)),
+    SoundFamilySpec(
+        "foley", "foley", "Procedural Foley", lambda: sorted(FOLEY_PRESETS)
+    ),
+)
+
+SOUND_FAMILY_CATEGORIES: tuple[str, ...] = tuple(f.category for f in SOUND_FAMILIES)
+
+_VALID_PREVIEW_NAMESPACES: frozenset[str] = frozenset(
+    {*(f.namespace for f in SOUND_FAMILIES), "sample"}
 )
 
 
@@ -120,16 +181,8 @@ def _trim_to_duration(buf: AudioBuffer, duration: float | None) -> AudioBuffer:
 
 def _all_family_maps() -> list[tuple[str, dict[str, str]]]:
     return [
-        ("synth", {k.lower(): k for k in SYNTH_PRESETS}),
-        ("subtractive", {k.lower(): k for k in SUBTRACTIVE_PRESETS}),
-        ("fm", {k.lower(): k for k in FM_PRESETS}),
-        ("organ", {k.lower(): k for k in ORGAN_PRESETS}),
-        ("wavetable", {k.lower(): k for k in list_wavetables()}),
-        ("physical", {k.lower(): k for k in PHYSICAL_PRESETS}),
-        ("spectral", {k.lower(): k for k in SPECTRAL_PRESETS}),
-        ("drum", {k.lower(): k for k in DRUM_PRESETS}),
-        ("faust_sfx", {k.lower(): k for k in SFX_PRESETS}),
-        ("foley", {k.lower(): k for k in FOLEY_PRESETS}),
+        (fam.namespace, {k.lower(): k for k in fam.list_presets()})
+        for fam in SOUND_FAMILIES
     ]
 
 

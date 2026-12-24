@@ -434,7 +434,12 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         ] = 0.707,
         env_amount: Annotated[
             float,
-            Param(unit="Hz", description="Filter envelope cutoff modulation depth"),
+            Param(
+                min=-20000.0,
+                max=20000.0,
+                unit="Hz",
+                description="Filter envelope cutoff modulation depth",
+            ),
         ] = 0.0,
         attack_s: Annotated[
             float, Param(min=0.0, unit="s", description="Amp envelope attack time")
@@ -475,28 +480,129 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         morph_mod: Any | None = None,
         cutoff_mod: Any | None = None,
         position: float | None = None,
-        warp_mode: str = "none",
-        warp_amount: float = 0.0,
-        unison_voices: int = 3,
-        unison_spread: float = 0.8,
+        warp_mode: Annotated[
+            str,
+            Param(
+                choices=(
+                    "none",
+                    "sync",
+                    "bend_plus",
+                    "bend_minus",
+                    "pwm",
+                    "fold",
+                    "fm",
+                ),
+                description="Oscillator 1 phase warp mode",
+            ),
+        ] = "none",
+        warp_amount: Annotated[
+            float, Param(min=0.0, max=1.0, description="Oscillator 1 warp amount")
+        ] = 0.0,
+        unison_voices: Annotated[
+            int, Param(min=1, max=8, unit="voices", description="Unison voice count")
+        ] = 3,
+        unison_spread: Annotated[
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Unison stereo spread"),
+        ] = 0.8,
         osc2_wavetable: WavetableSource | None = None,
-        osc2_level: float = 0.0,
-        osc2_semitones: float = 0.0,
-        osc2_detune_cents: float = 0.0,
-        osc2_position: float = 0.0,
-        osc2_warp_mode: str = "none",
-        osc2_warp_amount: float = 0.0,
-        sub_level: float = 0.0,
-        sub_octave: int = -1,
-        sub_waveform: str = "sine",
-        filter_mode: str = "lp12",
-        filter_drive: float = 0.0,
-        lfo1_rate: float = 2.0,
-        lfo1_waveform: str = "sine",
-        lfo2_rate: float = 0.5,
-        lfo2_waveform: str = "tri",
+        osc2_level: Annotated[
+            float, Param(min=0.0, max=1.0, description="Oscillator 2 mix level")
+        ] = 0.0,
+        osc2_semitones: Annotated[
+            float,
+            Param(
+                min=-48.0,
+                max=48.0,
+                unit="semitones",
+                description="Oscillator 2 pitch offset",
+            ),
+        ] = 0.0,
+        osc2_detune_cents: Annotated[
+            float,
+            Param(
+                min=-100.0,
+                max=100.0,
+                unit="cents",
+                description="Oscillator 2 fine detune",
+            ),
+        ] = 0.0,
+        osc2_position: Annotated[
+            float,
+            Param(min=0.0, max=1.0, description="Oscillator 2 wavetable position"),
+        ] = 0.0,
+        osc2_warp_mode: Annotated[
+            str,
+            Param(
+                choices=(
+                    "none",
+                    "sync",
+                    "bend_plus",
+                    "bend_minus",
+                    "pwm",
+                    "fold",
+                    "fm",
+                ),
+                description="Oscillator 2 phase warp mode",
+            ),
+        ] = "none",
+        osc2_warp_amount: Annotated[
+            float, Param(min=0.0, max=1.0, description="Oscillator 2 warp amount")
+        ] = 0.0,
+        sub_level: Annotated[
+            float, Param(min=0.0, max=1.0, description="Sub oscillator mix level")
+        ] = 0.0,
+        sub_octave: Annotated[
+            int,
+            Param(min=-2, max=0, unit="octaves", description="Sub oscillator octave"),
+        ] = -1,
+        sub_waveform: Annotated[
+            str,
+            Param(
+                choices=("sine", "tri", "square", "saw"),
+                description="Sub oscillator waveform",
+            ),
+        ] = "sine",
+        filter_mode: Annotated[
+            str,
+            Param(
+                choices=("lp12", "lp24", "bp12", "hp12", "notch"),
+                description="Filter topology mode",
+            ),
+        ] = "lp12",
+        filter_drive: Annotated[
+            float, Param(min=0.0, max=1.0, description="Filter input drive")
+        ] = 0.0,
+        lfo1_rate: Annotated[
+            float, Param(min=0.01, max=40.0, unit="Hz", description="LFO 1 rate")
+        ] = 2.0,
+        lfo1_waveform: Annotated[
+            str,
+            Param(
+                choices=("sine", "tri", "saw", "square", "s_h"),
+                description="LFO 1 waveform",
+            ),
+        ] = "sine",
+        lfo2_rate: Annotated[
+            float, Param(min=0.01, max=40.0, unit="Hz", description="LFO 2 rate")
+        ] = 0.5,
+        lfo2_waveform: Annotated[
+            str,
+            Param(
+                choices=("sine", "tri", "saw", "square", "s_h"),
+                description="LFO 2 waveform",
+            ),
+        ] = "tri",
         mod_routes: Sequence[SynthModRoute | Mapping[str, Any]] | None = None,
-        frame_size: int = 2048,
+        frame_size: Annotated[
+            int,
+            Param(
+                min=64,
+                max=16384,
+                unit="samples",
+                description="Wavetable frame size in samples",
+            ),
+        ] = 2048,
         voice_mode: str = "poly",
         glide_ms: float = 0.0,
     ) -> None:

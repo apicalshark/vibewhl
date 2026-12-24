@@ -156,7 +156,7 @@ def param_meta(
     range_map = dict(extra_ranges or {})
     choice_map = dict(extra_choices or {})
     for name, param in sig.parameters.items():
-        if name in ("self", "cls"):
+        if name in ("self", "cls") or name.startswith("_"):
             continue
         if param.kind in (
             inspect.Parameter.VAR_POSITIONAL,
