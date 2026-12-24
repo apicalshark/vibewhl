@@ -9,9 +9,9 @@ import pytest
 from typer.testing import CliRunner
 
 from vibewhl import SFX, Synth
+from vibewhl.assembly import export_catalog, midi_fx_catalog
 from vibewhl.cli import _CATALOG_EFFECT_KINDS
 from vibewhl.cli import app as cli_app
-from vibewhl.core import export_catalog, midi_fx_catalog
 from vibewhl.core.catalog import (
     CATALOG_EFFECT_KINDS,
     effect_catalog,
@@ -165,19 +165,25 @@ def test_effect_catalog_descriptions_ranges_no_duplication_and_subsystems() -> N
 
     # Omitted public subsystems registered
     for name in (
-        "CHANNEL_CHAIN_PRESETS",
-        "get_channel_chain",
+        "TRACK_CHAIN_PRESETS",
+        "get_track_chain",
         "goal_knob",
         "de_harsh_eq",
         "ducked_dark_echo",
         "future_bass_wobble",
         "multiband_sidechain_duck",
         "windowed_fx",
+        "ParallelFX",
+        "MasterPipeline",
     ):
         assert name in ec, f"{name} missing from effect_catalog()"
         assert ec[name]["parameters"], f"{name} missing parameters"
 
-    assert len(ec["CHANNEL_CHAIN_PRESETS"]["presets"]) == 14
+    assert len(ec["TRACK_CHAIN_PRESETS"]["presets"]) == 14
+    ec_dep = effect_catalog(include_deprecated=True)
+    assert ec_dep["CHANNEL_CHAIN_PRESETS"]["deprecated"] is True
+    assert ec_dep["get_channel_chain"]["deprecated"] is True
+    assert len(ec_dep["CHANNEL_CHAIN_PRESETS"]["presets"]) == 14
     assert len(ec["goal_knob"]["presets"]) == 9
 
     # Spot-check verified ranges, units, descriptions, and clean annotations.
@@ -309,6 +315,11 @@ def test_midi_fx_catalog_builders_aliases_presets_and_param_bounds() -> None:
         "humanizer": ["humanize"],
         "note_chop": ["chop"],
         "note_flam": ["flam"],
+        "note_echo": ["echo"],
+        "pitch_transpose": ["transpose"],
+        "note_filter": ["filter_notes"],
+        "cc_mapper": ["cc_map"],
+        "euclidean_generator": ["euclidean"],
     }
     assert set(mc) == set(expected_aliases)
     for name, aliases in expected_aliases.items():
@@ -509,11 +520,17 @@ def test_export_catalog_formats_dither_metadata_and_functions() -> None:
 def test_cli_catalog_midi_fx_and_export_kinds() -> None:
     runner = CliRunner()
 
-    # Full JSON includes all four top-level keys
+    # Full JSON includes all five top-level keys
     res_all_json = runner.invoke(cli_app, ["catalog", "--json"])
     assert res_all_json.exit_code == 0, res_all_json.output
     data_all = json.loads(res_all_json.output)
-    assert set(data_all) == {"instruments", "effects", "midi_fx", "export"}
+    assert set(data_all) == {
+        "instruments",
+        "effects",
+        "midi_fx",
+        "export",
+        "subsystems",
+    }
     assert data_all["midi_fx"] == json.loads(json.dumps(midi_fx_catalog()))
     assert data_all["export"] == json.loads(json.dumps(export_catalog()))
 
@@ -528,7 +545,7 @@ def test_cli_catalog_midi_fx_and_export_kinds() -> None:
 
     res_mfx_text = runner.invoke(cli_app, ["catalog", "--kind", "midi_fx"])
     assert res_mfx_text.exit_code == 0, res_mfx_text.output
-    assert "MIDI FX (9):" in res_mfx_text.output
+    assert "MIDI FX (14):" in res_mfx_text.output
     assert "arpeggiator" in res_mfx_text.output
     assert "Instruments (" not in res_mfx_text.output
     assert "Effects (" not in res_mfx_text.output
@@ -635,7 +652,7 @@ def test_pr96_instruments_and_fx_stages_bound_coverage() -> None:
             "invert_left",
             "invert_right",
         },
-        "clipper": set(),
+        "clipper": {"true_peak_guard"},
         "formant_shift": set(),
         "frequency_split": {"chains", "weights", "mutes", "solos", "linear_phase"},
         "guitar_amp": set(),
@@ -651,7 +668,7 @@ def test_pr96_instruments_and_fx_stages_bound_coverage() -> None:
         "pitch_correct": {"key", "scale"},
         "rotary_speaker": set(),
         "soft_clipper": set(),
-        "tape_delay": set(),
+        "tape_delay": {"preserve_tail"},
         "tape_warmth": set(),
         "ultrasonic_lowpass": set(),
         "vibrato": set(),
@@ -672,7 +689,7 @@ def test_pr96_instruments_and_fx_stages_bound_coverage() -> None:
 
 
 def test_standalone_effects_parity_with_fx_stage_registry() -> None:
-    ec = effect_catalog()
+    ec = effect_catalog(include_standalone=True)
     standalone_keys = [k for k in ec if k.startswith("standalone:")]
     assert len(standalone_keys) >= 24
 
@@ -694,7 +711,7 @@ def test_standalone_effects_parity_with_fx_stage_registry() -> None:
 
 
 def test_cli_catalog_effect_kinds_parity() -> None:
-    ec = effect_catalog()
+    ec = effect_catalog(include_standalone=True, include_deprecated=True)
     ec_kinds = {entry["kind"] for entry in ec.values()}
     assert set(CATALOG_EFFECT_KINDS) == ec_kinds
     assert set(_CATALOG_EFFECT_KINDS) == ec_kinds

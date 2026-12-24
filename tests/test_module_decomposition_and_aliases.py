@@ -176,12 +176,11 @@ def test_backward_compatible_public_imports_without_warnings() -> None:
         warnings.simplefilter("always", DeprecationWarning)
         assert (
             vibewhl.Session
-            is vibewhl.core.Session
-            is vibewhl.core.session.Session
+            is vibewhl.assembly.Session
             is vibewhl.assembly.session.Session
         )
         assert vibewhl.FXChain is vibewhl.fx.FXChain is vibewhl.fx.chain.FXChain
-        assert vibewhl.core.PreviewResult is vibewhl.core.session.PreviewResult
-        assert vibewhl.core.ValidationIssue is vibewhl.core.session.ValidationIssue
-        assert vibewhl.core.ValidationReport is vibewhl.core.session.ValidationReport
+        assert vibewhl.assembly.PreviewResult is vibewhl.assembly.session.PreviewResult
+        assert vibewhl.core.ValidationIssue is vibewhl.core.validation.ValidationIssue
+        assert vibewhl.core.ValidationReport is vibewhl.core.validation.ValidationReport
     assert caught == []

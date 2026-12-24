@@ -2,7 +2,7 @@
 
 import warnings
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
@@ -17,13 +17,15 @@ from vibewhl.core.automation import (
 )
 from vibewhl.core.buffer import (
     AudioBuffer,
+    PanLaw,
+    PanMode,
 )
 from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.playlist import (
-    AudioClip,
     AutomationClip,
     Clip,
+    KeyMode,
     OverlapMode,
     PatternClip,
     _resolve_add_clip_args,
@@ -40,6 +42,7 @@ from vibewhl.instruments._tuning import TuningProtocol
 
 if TYPE_CHECKING:
     from vibewhl.assembly._session_typing import _SessionMixinHost
+    from vibewhl.assembly.session import Session
 else:
     _SessionMixinHost = object
 
@@ -56,10 +59,16 @@ class _SessionTracksMixin(_SessionMixinHost):
         clips: list[Clip] | None = None,
         pattern: Pattern | list[NoteEvent] | None = None,
         follow_chords: bool = False,
+        follow_key: bool = False,
+        key_mode: KeyMode = "snap",
         trim_db: float = 0.0,
         fader_db: float = 0.0,
         gain_db: float | None = None,
         pan: float = 0.0,
+        pan_mode: PanMode = "balance",
+        pan_law: PanLaw | None = None,
+        pan_l: float = -1.0,
+        pan_r: float = 1.0,
         width: float = 1.0,
         phase_invert: bool = False,
         offset_beats: float = 0.0,
@@ -150,6 +159,10 @@ class _SessionTracksMixin(_SessionMixinHost):
             audio=audio,
             trim_db=trim_db,
             pan=pan,
+            pan_mode=pan_mode,
+            pan_law=pan_law,
+            pan_l=pan_l,
+            pan_r=pan_r,
             width=width,
             phase_invert=phase_invert,
             offset_samples=offset_samples,
@@ -165,6 +178,8 @@ class _SessionTracksMixin(_SessionMixinHost):
             instrument=instrument,
             clips=[],
             follow_chords=follow_chords,
+            follow_key=follow_key,
+            key_mode=key_mode,
             fader_db=fader_db,
             midi_fx=midi_fx,
             tuning=tuning,
@@ -452,54 +467,28 @@ class _SessionTracksMixin(_SessionMixinHost):
         pan: float = 0.0,
         tail_seconds: float = 0.0,
     ) -> dict[str, Track]:
-        """Render a multi-out `DrumKit` via `render_stems()` and route each stem into its `Session` Bus."""
-        render_stems = getattr(kit, "render_stems", None)
-        if not callable(render_stems):
-            raise TypeError(
-                f"add_drum_kit() expects a DrumKit with render_stems(), got {type(kit).__name__}"
-            )
-        if isinstance(notes, Pattern):
-            note_list: list[NoteEvent] = list(notes.notes)
-        elif notes is not None:
-            note_list = list(notes)
-        else:
-            note_list = []
+        """Attach a multi-out ``DrumKit`` in live ``PatternClip`` mode (``notes=None``) or static stem mode."""
+        from vibewhl.assembly._session_multiout import add_drum_kit_impl
 
-        tl = self.timeline
-        total_beats = float(self.bars) * float(tl.beats_per_bar)
-        stems: dict[str, AudioBuffer] = render_stems(
-            note_list,
-            timeline=tl,
-            duration_beats=total_beats,
-            tail_seconds=tail_seconds,
-            default_bus=default_bus or name,
+        return add_drum_kit_impl(
+            cast("Session", self),
+            name,
+            kit,
+            notes,
+            default_bus=default_bus,
+            parent_bus=parent_bus,
             per_pad=per_pad,
+            create_buses=create_buses,
+            gain_db=gain_db,
+            pan=pan,
+            tail_seconds=tail_seconds,
         )
 
-        if (
-            create_buses
-            and parent_bus
-            and parent_bus != "master"
-            and parent_bus not in self.buses
-        ):
-            self.add_bus(parent_bus)
-
-        created_tracks: dict[str, Track] = {}
-        for bus_name, stem_buf in stems.items():
-            if create_buses and bus_name != "master" and bus_name not in self.buses:
-                out_bus = (
-                    parent_bus if (parent_bus and parent_bus != bus_name) else None
-                )
-                self.add_bus(bus_name, output_bus=out_bus)
-            track_name = bus_name if bus_name == name else f"{name}_{bus_name}"
-            created_tracks[bus_name] = self.add_track(
-                track_name,
-                stem_buf,
-                trim_db=gain_db,
-                pan=pan,
-                bus=bus_name,
-            )
-        return created_tracks
+    def add_take_lane(self, track_name: str, lane: Any) -> Any:
+        """Attach a ``TakeLane`` to ``track_name`` on this session's playlist."""
+        if track_name not in self.tracks:
+            raise KeyError(f"Track '{track_name}' not found.")
+        return self.playlist.add_take_lane(track_name, lane)
 
     def add_clip(
         self,
@@ -598,6 +587,79 @@ class _SessionTracksMixin(_SessionMixinHost):
         out.sort(key=lambda c: float(c.start_beat))
         return out
 
+    def _resolve_track_midi_events(
+        self,
+        track: Track,
+        tl: Timeline,
+        *,
+        total_beats: float | None = None,
+    ) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
+        """Resolve post-MIDI-FX note, CC, and pitch-bend events for ``track``.
+
+        Caches results per ``(track.name, total_beats)`` when a render pass
+        initializes ``self._render_midi_cache`` so ``Track.midi_fx.process()``
+        runs strictly once per track per render pass.
+        """
+        total_beats_eff = (
+            float(total_beats)
+            if total_beats is not None
+            else tl.bars_to_beats(self.bars)
+        )
+        cache = getattr(self, "_render_midi_cache", None)
+        cache_key = (track.name, round(total_beats_eff, 9))
+        if cache is not None and cache_key in cache:
+            return cache[cache_key]
+
+        sections = self.playlist.sections
+        pattern_clips = [
+            c
+            for c in self._merged_clips(track)
+            if isinstance(c, PatternClip)
+            and not c.mute
+            and float(c.start_beat) < total_beats_eff
+            and sections.has_unmuted_overlap(
+                float(c.start_beat), min(float(c.end_beat), total_beats_eff)
+            )
+        ]
+        notes: list[NoteEvent] = []
+        cc_events: list[CCEvent] = []
+        pitch_bends: list[PitchBendEvent] = []
+        for pc in pattern_clips:
+            follow = bool(pc.follow_chords or track.follow_chords)
+            fk = bool(pc.follow_key or track.follow_key)
+            km = pc.key_mode if pc.follow_key else track.key_mode
+            n, cc, bends = expand_pattern_clip(
+                pc,
+                chord_lane=self.playlist.chord_lane if follow else None,
+                follow_chords=follow,
+                key_map=self.playlist.key_map,
+                follow_key=fk,
+                key_mode=km,
+                track_name=track.name,
+                meter_map=tl.meter_map,
+            )
+            n, cc, bends = filter_events_for_muted_sections(n, cc, bends, sections)
+            notes.extend(e for e in n if float(e.start_beat) < total_beats_eff)
+            cc_events.extend(cc)
+            pitch_bends.extend(bends)
+        if notes:
+            notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+            if track.midi_fx is not None:
+                notes, cc_events, pitch_bends = track.midi_fx.process(
+                    notes,
+                    cc_events,
+                    pitch_bends,
+                    key_resolver=self.playlist.key_map.key_at,
+                )
+                notes, cc_events, pitch_bends = filter_events_for_muted_sections(
+                    notes, cc_events, pitch_bends, sections
+                )
+                notes = [e for e in notes if float(e.start_beat) < total_beats_eff]
+        result = (notes, cc_events, pitch_bends)
+        if cache is not None:
+            cache[cache_key] = result
+        return result
+
     def _assemble_track_source(
         self,
         track: Track,
@@ -611,25 +673,17 @@ class _SessionTracksMixin(_SessionMixinHost):
         if total <= 0:
             return AudioBuffer.silence(0)
 
+        import vibewhl.assembly._session_mix_helpers as _mix_h
+
         clips = self._merged_clips(track)
         pattern_clips = [c for c in clips if isinstance(c, PatternClip)]
-        audio_clips = [c for c in clips if isinstance(c, AudioClip)]
-
+        audio_clips = _mix_h.collect_track_audio_clips(
+            clips, self.playlist, track.name, tl
+        )
         acc = np.zeros((2, total), dtype=np.float32)
 
         def _accumulate(src_buf: AudioBuffer, offset_samples: int = 0) -> None:
-            if src_buf.num_samples <= 0:
-                return
-            off = int(offset_samples)
-            if off >= total:
-                return
-            src_start = max(0, -off)
-            dst_start = max(0, off)
-            count = min(src_buf.num_samples - src_start, total - dst_start)
-            if count > 0:
-                acc[:, dst_start : dst_start + count] += src_buf.data[
-                    :, src_start : src_start + count
-                ]
+            _mix_h.accumulate_buffer_into(acc, total, src_buf, offset_samples)
 
         if track.audio is not None:
             _accumulate(track.audio, track.offset_samples)
@@ -655,99 +709,33 @@ class _SessionTracksMixin(_SessionMixinHost):
                     f"Track '{track.name}' has PatternClips but no instrument; "
                     "pass instrument= to add_track()/add_instrument_track()"
                 )
-            notes: list[NoteEvent] = []
-            cc_events: list[CCEvent] = []
-            pitch_bends: list[PitchBendEvent] = []
-            for pc in live_pattern_clips:
-                follow = bool(pc.follow_chords or track.follow_chords)
-                n, cc, bends = expand_pattern_clip(
-                    pc,
-                    chord_lane=self.playlist.chord_lane if follow else None,
-                    follow_chords=follow,
-                    track_name=track.name,
-                    meter_map=tl.meter_map,
+            notes, cc_events, pitch_bends = self._resolve_track_midi_events(
+                track, tl, total_beats=total_beats_eff
+            )
+            if notes:
+                synth_automation: dict[str, Any] = (
+                    {
+                        str(extra): arr
+                        for (kind, owner, cat, extra), arr in param_curves.items()
+                        if kind == "track" and owner == track.name and cat == "synth"
+                    }
+                    if param_curves
+                    else {}
                 )
-                n, cc, bends = filter_events_for_muted_sections(n, cc, bends, sections)
-                notes.extend(e for e in n if float(e.start_beat) < total_beats_eff)
-                cc_events.extend(cc)
-                pitch_bends.extend(bends)
-            if notes:
-                notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
-                if track.midi_fx is not None:
-                    notes, cc_events, pitch_bends = track.midi_fx.process(
-                        notes,
-                        cc_events,
-                        pitch_bends,
-                    )
-                    notes, cc_events, pitch_bends = filter_events_for_muted_sections(
-                        notes, cc_events, pitch_bends, sections
-                    )
-                    notes = [e for e in notes if float(e.start_beat) < total_beats_eff]
-            if notes:
-                synth_automation: dict[str, Any] = {}
-                if param_curves:
-                    for (kind, owner, category, extra), arr in param_curves.items():
-                        if (
-                            kind == "track"
-                            and owner == track.name
-                            and category == "synth"
-                        ):
-                            synth_automation[str(extra)] = arr
                 session_tuning = self.tuning
-                if (
-                    session_tuning is None
-                    and self.tuning_system is not None
-                    and (
-                        isinstance(self.tuning_system, TuningProtocol)
-                        or callable(self.tuning_system)
-                    )
+                if session_tuning is None and (
+                    isinstance(self.tuning_system, TuningProtocol)
+                    or callable(self.tuning_system)
                 ):
                     session_tuning = self.tuning_system
 
-                tuning_spans: list[tuple[Any, list[NoteEvent]]] = []
-                if track.tuning is not None:
-                    tuning_spans.append((track.tuning, notes))
-                else:
-                    km_markers = (
-                        self.playlist.key_map.markers
-                        if hasattr(self.playlist.key_map, "markers")
-                        else list(self.playlist.key_map)
-                    )
-                    has_km_tuning = any(m.tuning is not None for m in km_markers)
-                    if not has_km_tuning:
-                        tuning_spans.append((session_tuning, notes))
-                    else:
-                        sorted_markers = sorted(
-                            km_markers, key=lambda m: float(m.start_beat)
-                        )
-                        for note in notes:
-                            active_marker = None
-                            nb = float(note.start_beat)
-                            for m in sorted_markers:
-                                if float(m.start_beat) <= nb + 1e-9:
-                                    active_marker = m
-                                else:
-                                    break
-                            eff_tuning = (
-                                active_marker.tuning
-                                if active_marker is not None
-                                and active_marker.tuning is not None
-                                else session_tuning
-                            )
-                            same_as_prev = False
-                            if tuning_spans:
-                                prev_tuning = tuning_spans[-1][0]
-                                if eff_tuning is prev_tuning:
-                                    same_as_prev = True
-                                else:
-                                    try:
-                                        same_as_prev = bool(eff_tuning == prev_tuning)
-                                    except (TypeError, ValueError):
-                                        same_as_prev = False
-                            if same_as_prev:
-                                tuning_spans[-1][1].append(note)
-                            else:
-                                tuning_spans.append((eff_tuning, [note]))
+                from vibewhl.assembly._session_mix_helpers import (
+                    split_notes_by_keymap_tuning,
+                )
+
+                tuning_spans = split_notes_by_keymap_tuning(
+                    notes, track.tuning, session_tuning, self.playlist.key_map
+                )
 
                 for span_tuning, span_notes in tuning_spans:
                     rendered = render_instrument_notes(

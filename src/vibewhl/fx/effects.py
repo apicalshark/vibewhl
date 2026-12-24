@@ -681,26 +681,48 @@ def multitap_echo(
     taps_ms: Sequence[float] = (120.0, 240.0, 360.0),
     gains: Sequence[float] = (0.5, 0.35, 0.2),
     mix: float = 0.3,
+    preserve_tail: bool = False,
+    tail_sec: float | None = None,
 ) -> AudioBuffer:
     """multitap echo: multi-tap stereo delay line."""
+    from vibewhl.fx.reverb import (
+        _apply_tail_fade_out,
+        _resolve_tail_samples,
+        _validate_tail_sec,
+    )
+
+    _validate_tail_sec(tail_sec)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     x = buf.data.astype(np.float64)
     n = buf.num_samples
-    wet = np.zeros_like(x)
-    for idx_t, (ms, g) in enumerate(zip(taps_ms, gains, strict=False)):
-        d_n = round(max(0.0, float(ms)) * 0.001 * SAMPLE_RATE)
-        if 0 <= d_n < n:
+    tap_pairs = [
+        (round(max(0.0, float(ms)) * 0.001 * SAMPLE_RATE), float(g))
+        for ms, g in zip(taps_ms, gains, strict=False)
+    ]
+    max_tap = max((d_n for d_n, _ in tap_pairs), default=0)
+    out_len, apply_fade = _resolve_tail_samples(
+        n,
+        natural_tail_samples=max_tap,
+        preserve_tail=preserve_tail,
+        tail_sec=tail_sec,
+        is_iir=False,
+    )
+    wet = np.zeros((2, out_len), dtype=np.float64)
+    for idx_t, (d_n, g) in enumerate(tap_pairs):
+        if 0 <= d_n < out_len:
             # Subtle stereo alternation across taps
-            g_l = float(g) * (1.0 if idx_t % 2 == 0 else 0.7)
-            g_r = float(g) * (0.7 if idx_t % 2 == 0 else 1.0)
-            if d_n == 0:
-                wet[0] += x[0] * g_l
-                wet[1] += x[1] * g_r
-            else:
-                wet[0, d_n:] += x[0, :-d_n] * g_l
-                wet[1, d_n:] += x[1, :-d_n] * g_r
-    return _wet_dry(x, wet, mix)
+            g_l = g * (1.0 if idx_t % 2 == 0 else 0.7)
+            g_r = g * (0.7 if idx_t % 2 == 0 else 1.0)
+            copy_len = min(n, out_len - d_n)
+            if copy_len > 0:
+                wet[0, d_n : d_n + copy_len] += x[0, :copy_len] * g_l
+                wet[1, d_n : d_n + copy_len] += x[1, :copy_len] * g_r
+    if apply_fade:
+        wet = _apply_tail_fade_out(wet)
+    dry = np.zeros((2, out_len), dtype=np.float64)
+    dry[:, :n] = x
+    return _wet_dry(dry, wet, mix)
 
 
 def auto_pan(
@@ -1456,11 +1478,14 @@ def soft_clipper(
     drive_db: float = 0.0,
     oversample: int = 4,
     mix: float = 1.0,
+    true_peak_guard: bool = True,
 ) -> AudioBuffer:
     """Oversampled tanh soft clipper with configurable ceiling, drive, and wet/dry mix.
 
     Supports ``oversample`` factors of ``1`` (un-oversampled), ``2`` (2x ``soxr``),
     ``4`` (4x ``soxr``), or ``8`` (8x ``soxr``) to suppress harmonic aliasing above Nyquist.
+    When ``true_peak_guard=True`` (default), applies a stereo-linked true-peak limiter
+    after downsampling so inter-sample and sample peaks stay at or below ``ceiling_db``.
     """
     ceil_val, drive_val, os_factor, mix_val = _validate_soft_clipper_params(
         ceiling_db=ceiling_db,
@@ -1485,6 +1510,30 @@ def soft_clipper(
         lambda sig: np.tanh(sig * inv_ceil) * ceil_lin,
         oversample=effective_os,
     )
+    if true_peak_guard:
+        from pedalboard import BrickwallLimiter
+
+        from vibewhl.core.dsp import measure_true_peak_dbtp
+        from vibewhl.fx._pedalboard import run_pedalboard
+
+        # Only engage true-peak guard if 4x true peak or sample peak exceeds ceiling
+        wet_buf = AudioBuffer(wet.astype(np.float32))
+        if (
+            float(np.max(np.abs(wet))) > ceil_lin * 0.999
+            or measure_true_peak_dbtp(wet_buf) > ceil_val + 0.01
+        ):
+            guard = BrickwallLimiter(
+                ceiling_db=ceil_val,
+                release_ms=40.0,
+                lookahead_ms=5.0,
+                true_peak=True,
+            )
+            wet = run_pedalboard([guard], wet_buf.data, SAMPLE_RATE, reset=True).astype(
+                np.float64
+            )
+            tp_after = measure_true_peak_dbtp(AudioBuffer(wet.astype(np.float32)))
+            if tp_after > ceil_val:
+                wet *= float(10.0 ** ((ceil_val - tp_after) / 20.0))
     if m >= 1.0:
         return AudioBuffer(wet.astype(np.float32))
     return _wet_dry(x, wet, m)
@@ -1856,6 +1905,8 @@ def tape_delay(
     lp_hz: float = 4800.0,
     hp_hz: float = 160.0,
     mix: float = 0.35,
+    preserve_tail: bool = False,
+    tail_sec: float | None = None,
 ) -> AudioBuffer:
     """Analog tape echo with dual-LFO wow/flutter, in-loop tape saturation, and LP/HP damping.
 
@@ -1869,18 +1920,37 @@ def tape_delay(
         lp_hz: High-frequency tape damping cutoff in Hz.
         hp_hz: Low-frequency rumble/DC damping cutoff in Hz.
         mix: Dry/wet blend in `0.0..1.0`.
+        preserve_tail: Retain bounded echo tail beyond input length.
+        tail_sec: Optional explicit tail duration in seconds.
     """
+    from vibewhl.fx.reverb import (
+        _apply_tail_fade_out,
+        _estimate_delay_tail_sec,
+        _resolve_tail_samples,
+        _validate_tail_sec,
+    )
+
+    _validate_tail_sec(tail_sec)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
 
     n = buf.num_samples
-    x = buf.data.astype(np.float64)
     m = float(np.clip(mix, 0.0, 1.0))
-    if m <= 0.0:
-        return AudioBuffer(buf.data.copy())
-
     base_sec = float(np.clip(delay_seconds, 0.01, 2.5))
     fb = float(np.clip(feedback, 0.0, 0.98))
+    natural_tail_sec = _estimate_delay_tail_sec(base_sec, fb)
+    out_len, apply_fade = _resolve_tail_samples(
+        n,
+        natural_tail_samples=round(natural_tail_sec * SAMPLE_RATE),
+        preserve_tail=preserve_tail,
+        tail_sec=tail_sec,
+        is_iir=True,
+    )
+    if m <= 0.0:
+        return buf.pad_or_trim(out_len)
+
+    x = np.zeros((2, out_len), dtype=np.float64)
+    x[:, :n] = buf.data.astype(np.float64)
     w_amt = float(np.clip(wow, 0.0, 1.0))
     f_amt = float(np.clip(flutter, 0.0, 1.0))
     sat = float(np.clip(saturation, 0.0, 1.0))
@@ -1902,7 +1972,7 @@ def tape_delay(
     if sat_drive * sat_norm > 1.0:
         sat_norm = 1.0 / sat_drive
 
-    pad_os = oversample_pad_length(n, os_factor) * os_factor
+    pad_os = oversample_pad_length(out_len, os_factor) * os_factor
     kernel = _get_jit_kernel(_tape_delay_kernel)
 
     def _run_tape_delay(up: np.ndarray) -> np.ndarray:
@@ -1932,6 +2002,8 @@ def tape_delay(
         )
 
     wet = oversampled_process(x, _run_tape_delay, oversample=os_factor)
+    if apply_fade:
+        wet = _apply_tail_fade_out(wet)
     return _wet_dry(x, wet, m)
 
 

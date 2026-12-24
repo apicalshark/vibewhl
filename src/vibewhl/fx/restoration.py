@@ -178,10 +178,33 @@ def spectral_denoise(
             non_silent = valid[valid_energy > max_e * 1e-12] if max_e > 0.0 else valid
             if non_silent.size == 0:
                 non_silent = valid
+
+            # Per-frame spectral flatness (Wiener entropy) on non-DC bins:
+            # tonal signals have SFM << 0.02; broadband noise has SFM ~ 0.3..0.9.
+            p_ac = np.maximum(power[1:, non_silent], 1e-18)
+            geo_mean = np.exp(np.mean(np.log(p_ac), axis=0))
+            arith_mean = np.maximum(np.mean(p_ac, axis=0), 1e-18)
+            frame_sfm = geo_mean / arith_mean
+
             k = max(1, int(np.ceil(0.15 * non_silent.size)))
             order = np.argsort(frame_energy[non_silent])
-            quiet_idx = non_silent[order[:k]]
-            noise_psd = np.mean(power[:, quiet_idx], axis=1, keepdims=True)
+            quiet_rel = order[:k]
+            quiet_idx = non_silent[quiet_rel]
+            quiet_sfm = float(np.median(frame_sfm[quiet_rel]))
+            raw_noise_psd = np.mean(power[:, quiet_idx], axis=1)
+
+            # Strip narrowband harmonic peaks via frequency-axis median floor filter.
+            med_k = min(21, n_bins if n_bins % 2 == 1 else max(1, n_bins - 1))
+            if med_k >= 3:
+                floor_psd = signal.medfilt(raw_noise_psd, kernel_size=med_k)
+            else:
+                floor_psd = raw_noise_psd
+
+            # If even the quietest frames are strongly tonal (no broadband floor),
+            # scale the automatic noise estimate down toward zero so clean sustained
+            # tones pass near unity gain.
+            tonal_scale = float(np.clip((quiet_sfm - 0.002) / 0.03, 0.0, 1.0))
+            noise_psd = (floor_psd * tonal_scale)[:, np.newaxis]
 
         # Wiener-style spectral subtraction magnitude gain.
         excess = np.maximum(power - alpha * noise_psd, 0.0)
@@ -505,7 +528,35 @@ def de_reverb(
                 beta * reverb_est[:, t - 1] + one_minus_b * power[:, t - early_frames]
             )
 
-        direct_est = np.maximum(power - gamma * reverb_est, 0.0)
+        # Inter-frame second-order phase coherence: stationary sinusoids have
+        # constant inter-frame phase step (delta2_phi ~ 0 -> coh ~ 1), while
+        # diffuse late reverberation has random phase (coh ~ 0 -> diffuseness ~ 1).
+        coh = np.zeros_like(power)
+        if n_frames >= 3:
+            step1 = z[:, 1:-1] * np.conj(z[:, :-2])
+            step2 = z[:, 2:] * np.conj(z[:, 1:-1])
+            cross = step2 * np.conj(step1)
+            denom = np.abs(step1) * np.abs(step2)
+            valid_c = denom > 1e-18
+            inst_coh = np.zeros_like(denom)
+            inst_coh[valid_c] = np.clip(cross.real[valid_c] / denom[valid_c], 0.0, 1.0)
+            coh[:, 2:] = inst_coh
+            # Light temporal smoothing of coherence so steady tones stay locked
+            for t in range(2, n_frames):
+                coh[:, t] = 0.65 * coh[:, t - 1] + 0.35 * coh[:, t]
+
+        diffuseness = np.clip(1.0 - coh, 0.0, 1.0)
+        # Gate subtraction by decay state and diffuseness:
+        # - On steady sustained tones: reverb_est ~= power (ratio ~1.0) AND diffuseness ~0 -> weight 0.
+        # - On decaying tails (even resonant room modes): reverb_est > power -> decay_weight -> 1.
+        # - On diffuse late tails: diffuseness -> 1 -> diffuse_weight -> 1.
+        rev_ratio = reverb_est / np.maximum(power, 1e-18)
+        decay_weight = np.clip((rev_ratio - 1.15) / 0.35, 0.0, 1.0)
+        diffuse_weight = diffuseness * np.clip((rev_ratio - 0.5) / 0.5, 0.0, 1.0)
+        reverb_weight = np.maximum(decay_weight, diffuse_weight)
+        eff_gamma = gamma * reverb_weight
+
+        direct_est = np.maximum(power - eff_gamma * reverb_est, 0.0)
         g_mag = np.sqrt(direct_est / np.maximum(power, 1e-18))
         g_raw = g_floor + (1.0 - g_floor) * g_mag
 

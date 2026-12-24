@@ -1,7 +1,7 @@
 """Session mixin: _SessionRoutingMixin."""
 
 import re
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
@@ -20,6 +20,7 @@ from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F
 
 if TYPE_CHECKING:
     from vibewhl.assembly._session_typing import _SessionMixinHost
+    from vibewhl.assembly.session import Session
 else:
     _SessionMixinHost = object
 
@@ -95,6 +96,10 @@ class _SessionRoutingMixin(_SessionMixinHost):
             for send in _normalize_sends(track.sends).values():
                 if send.target in self.buses:
                     add_edge(t_node, ("bus", send.target))
+        from vibewhl.assembly._session_multiout import collect_multiout_dag_edges
+
+        for t_name, target_bus in collect_multiout_dag_edges(cast("Session", self)):
+            add_edge(("track", t_name), ("bus", target_bus))
 
         # 2. Bus -> Bus audio edges (output_bus + sends).
         for b_name, bus in self.buses.items():
@@ -319,6 +324,11 @@ class _SessionRoutingMixin(_SessionMixinHost):
                 for send in _normalize_sends(t.sends).values():
                     if not send.sidechain_only and send.target in self.buses:
                         _add_flow(("track", t_name), ("bus", send.target))
+            from vibewhl.assembly._session_multiout import collect_multiout_dag_edges
+
+            for t_name, target_bus in collect_multiout_dag_edges(cast("Session", self)):
+                if not self._is_effectively_muted("track", t_name):
+                    _add_flow(("track", t_name), ("bus", target_bus))
             for b_name, b in self.buses.items():
                 if self._is_effectively_muted("bus", b_name):
                     continue

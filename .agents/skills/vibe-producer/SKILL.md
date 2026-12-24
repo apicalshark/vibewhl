@@ -17,10 +17,10 @@ Use this workflow whenever composing, arranging, mixing, or mastering a track wi
   - Write **antecedent + consequent** melodies with pickups (anacrusis), rests/breaths, and contrary-motion counterpoint (e.g., Solo Cello answering Piano/Flute).
   - Use **real tempo rubato** (`Session(..., tempo_points=[(beat, bpm), ...])`) at cadences and phrase turns.
   - Structure multi-section arrangements with `Playlist`, reusable `Pattern`s, and named `Section` lanes (`session.playlist.add_section(...)`, `PatternClip`) so parts can be duplicated, transposed, or muted cleanly.
-  - Attach real MIDI expression: `sustain_pedal_events(...)` (CC64) on piano and `expression_swell(...)` (CC11) on strings/winds/brass (import both from `vibewhl.core.timeline`), and shape MIDI non-destructively with `MidiFXChain` (`from vibewhl.core.midi_fx import MidiFXChain`)!
+  - Attach real MIDI expression: `sustain_pedal_events(...)` (CC64) on piano and `expression_swell(...)` (CC11) on strings/winds/brass (import both from `vibewhl.core`), and shape MIDI non-destructively with `MidiFXChain` (`from vibewhl.core import MidiFXChain`)!
 
 ## 2. Genre-Matched Sound Banks & Dry Stem Rendering
-- Discover available engines, presets, and FX stages before composing via `uv run vibewhl catalog` (20 instrument engines, 132 FX stages), `uv run vibewhl sounds` (86 Faust `Synth` presets, 35 procedural drum presets), and `uv run vibewhl banks` (21 offline starter SFZ patches, 69 downloadable SFZ banks).
+- Discover available engines, presets, and FX stages before composing via `uv run vibewhl catalog` (23 instrument engines, 116 FX stages across 98 `FX_STAGE_REGISTRY` stages), `uv run vibewhl sounds` (86 Faust `Synth` presets, 35 procedural drum presets), and `uv run vibewhl banks` (21 offline starter SFZ patches, 69 downloadable SFZ banks).
 - Match the soundbank palette to the genre using the 8 `GENRE_PALETTES` in `vibewhl.instruments` (`uv run vibewhl genres`, preview with `uv run vibewhl fetch-genre <genre> --dry-run` or `uv run vibewhl fetch-assets --dry-run`, or download with `uv run vibewhl fetch-genre <genre>`):
   - **`orchestral`**: `salamander-piano`, `sso`, `vsco2-ce` (pure acoustic film score / classical / anime OST).
   - **`rock`**: `virtuosity-drums`, `karoryfer-black-green-guitars`, `karoryfer-growlybass`, `salamander-piano` (+ optional `warm_lead`/`lush_pad`).
@@ -30,7 +30,7 @@ Use this workflow whenever composing, arranging, mixing, or mastering a track wi
   - **`hiphop_rnb`**: `virtuosity-drums`, `freepats-synth-perc`, `jrhodes3c`, `karoryfer-meatbass`, `sub_808`.
   - **`anime_pop`**: `salamander-piano`, `virtuosity-drums`, `karoryfer-black-green-guitars`, `karoryfer-growlybass`, `sso` + `supersaw`, `arp_pluck`, `lush_pad`, `fm_bell`.
   - **`jcore`**: `freepats-synth-perc`, `salamander-piano`, `sso` + `hyper_supersaw`, `supersaw`, `reese_bass`, `sub_bass`, `rave_piano`, `arp_pluck`, `chiptune_arp`, `fm_bell`.
-- Synthesizers are welcome whenever the genre calls for them — in addition to Faust `Synth`, use parameterized engines (`SubtractiveSynth`, `FMSynth`, `DrawbarOrgan` from `vibewhl.instruments.parameterized_synths`, `GranularSynth` from `vibewhl.instruments.granular`) and procedural foley (`vibewhl.instruments`) — what is banned is **AI-slop writing** (mindless 4-chord loops, robotic grids, unshaped static patches).
+- Synthesizers are welcome whenever the genre calls for them — in addition to Faust `Synth`, use parameterized engines (`SubtractiveSynth`, `FMSynth`, `DrawbarOrgan`, `GranularSynth` from `vibewhl.instruments`) and procedural foley (`vibewhl.instruments`) — what is banned is **AI-slop writing** (mindless 4-chord loops, robotic grids, unshaped static patches).
 - Start from `create_studio_session(bpm=..., bars=...)` (`from vibewhl.assembly import create_studio_session`) and inspect genre targets with `get_genre_palette(genre)` (`from vibewhl.instruments import GENRE_PALETTES, get_genre_palette`) for instant studio Submix Buses & Abbey Road Aux Returns.
 
 ## 3. Studio Console-Style Mixing (`Session`)
@@ -69,13 +69,16 @@ Use this workflow whenever composing, arranging, mixing, or mastering a track wi
 ## 5. Anti-Harshness Studio Toolkit (LYNX-Inspired Smooth Presets, Chains & Mastering Looks)
 - **Zero Ear Fatigue Rules**:
   - NEVER run raw wide-open saw/square waves at 10–18 kHz or boost 2–4 kHz on distorted synths/guitars.
-  - Always tame the human ear's pain zone (`2.5–4.0 kHz`, e.g., `de_harsh_eq(buf)` or `-2..-3 dB @ 2.8 kHz`), clear `300 Hz` mud, and keep reverbs/delays dark (`hp_hz=200–300`, `lp_hz=4500–6000`) with ducked echo (`ducked_dark_echo`). Import `de_harsh_eq`, `ducked_dark_echo`, `goal_knob`, and `get_track_chain` from `vibewhl.fx.studio_chains`.
+  - Always tame the human ear's pain zone (`2.5–4.0 kHz`, e.g., `de_harsh_eq(buf)` or `-2..-3 dB @ 2.8 kHz`), clear `300 Hz` mud, and keep reverbs/delays dark (`hp_hz=200–300`, `lp_hz=4500–6000`) with ducked echo (`ducked_dark_echo`). Import `de_harsh_eq`, `ducked_dark_echo`, `goal_knob`, and `get_track_chain` from `vibewhl.fx`.
   - Keep cymbals/hats low-passed around `15–16.5 kHz` so near-Nyquist energy doesn't trigger inter-sample peak ducking on loud masters.
 - **Smooth Studio Synth Presets**:
   - `lynx_supersaw`, `lynx_lead`, `lynx_pad`, `lynx_pluck`, `lynx_reese`, `lynx_bell`, `modal_mallet`, `juno_chorus_pad` (plus anti-harshness tuned `hyper_supersaw`, `pulse_lead`, `formant_saw_lead`, `rave_piano`, `overdrive_guitar`, `chiptune_arp`, `screaming_lead`).
-- **One-Knob Mixing Macros (`goal_knob`) & 14 Track Chain Presets (`get_track_chain`)** (`from vibewhl.fx.studio_chains import ...`):
+- **One-Knob Mixing Macros (`goal_knob`) & 14 Track Chain Presets (`get_track_chain`)** (`from vibewhl.fx import ...`):
   - Macros: `warm`, `brighter`, `bass`, `punch`, `level`, `dirty`, `room`, `echo`, `de_harsh`.
-  - Track chains: `tight_kit`, `smash_room`, `round_low`, `growl`, `sub_glue`, `soft_felt`, `glass_keys`, `wide_stage`, `old_tape`, `clear_voice`, `canyon`, `night_hall`.
-  - Instant 4-bus + 2-aux console: `create_studio_session(bpm=..., bars=...)` (`vibewhl.assembly`), plus `preset_for_role(name)` and Piano Roll tools (`chop_notes`, `flam_notes` from `vibewhl.core.workflow`, and `Pattern.humanize()` / `MidiFXChain().humanize(...)` for microtiming humanization).
-- **10 Studio Mastering Looks (`session.render(..., master_look=...)` / `master_bus(..., look=...)`)**:
+  - Track chains: `tight_kit`, `smash_room`, `round_low`, `growl`, `sub_glue`, `soft_felt`, `glass_keys`, `wide_stage`, `old_tape`, `clear_voice`, `canyon`, `night_hall`, `vocal_cleanup`, `field_restore`.
+  - Instant 4-bus + 2-aux console: `create_studio_session(bpm=..., bars=...)` (`vibewhl.assembly`), plus `preset_for_role(name)` and Piano Roll tools (`chop_notes`, `flam_notes` from `vibewhl.core`, and `Pattern.humanize()` / `MidiFXChain().humanize(...)` for microtiming humanization).
+- **10 Studio Mastering Looks (`session.render(..., master_look=...)` / `master_bus(..., look=...)`) & Delivery Presets**:
   - `warm_tape` (warm low-end + gentle 4 kHz/10 kHz silk roll-off + subtle tape warmth — ideal for dense loud electronic/rave mixes!), `punchy`, `balanced`, `gentle`, `loud`, `clarity`, `wide`, `cinematic`, `jpop_commercial`, `jpop_streaming`.
+  - Use `delivery_preset` (`spotify`, `apple_music`, `youtube`, `club`, `ebu_r128`, `atsc_a85`, `podcast_stereo`, `cd_master`) and CLI override flags (`--delivery-preset`, `--section`, `--bypass-mastering`, `--master-look`, `--target-lufs`, `--ceiling-dbtp`, `--bus-stems`, `--report`, `--stem-diagnostics`, `--quiet`).
+- **Studio Production Subsystems**:
+  - **Track Freeze** & bounce-in-place (`session.freeze_track()`, `session.freeze_tracks()`, `session.bounce_in_place()`), **Streaming I/O** (`AudioStreamReader`, `AudioStreamWriter`), **Elastic Warp** (`AudioClip` beat warp markers, `time_stretch_buffer`, `pitch_shift_buffer`), **Restoration FX** (`spectral_denoise`, `de_hum`, `de_click`, `de_reverb`, `de_plosive`), **Score Interchange** (`export_musicxml`, `import_musicxml`, `export_dawproject`, `import_dawproject`), and **Local Playback** (`play_audio` from `vibewhl.core`).

@@ -1,0 +1,404 @@
+"""Per-sample vectorized and DF-I biquad modulation fast paths for FXChain."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+
+if TYPE_CHECKING:
+    from vibewhl.fx._stage import FXStage
+
+
+def try_modulate_stage_fastpath(
+    stage: FXStage,
+    current: AudioBuffer,
+    varying: dict[str, np.ndarray],
+    const_overrides: dict[str, float],
+    n: int,
+) -> AudioBuffer | None:
+    """Apply per-sample gain or DF-I biquad modulation when supported.
+
+    Returns the processed wet ``AudioBuffer`` if handled, or ``None`` to fall
+    back to sub-block stepping.
+    """
+    stage_kind = stage.method_name or stage.name
+    if stage_kind == "gain" and set(varying) <= {"gain_db"}:
+        gain_db_arr = np.asarray(varying["gain_db"], dtype=np.float64)
+        lin = np.power(10.0, gain_db_arr / 20.0).astype(np.float32)
+        out_gain = current.data.astype(np.float32, copy=False) * lin[np.newaxis, :]
+        return AudioBuffer(out_gain)
+
+    if getattr(stage.processor, "_is_audio_effect_rack", False):
+        rack_curves: dict[str, np.ndarray] = {}
+        for k, v in varying.items():
+            rack_curves[k] = np.asarray(v, dtype=np.float64)
+        for k, val in const_overrides.items():
+            if k not in rack_curves:
+                rack_curves[k] = np.full(n, float(val), dtype=np.float64)
+        return stage.processor.process(current, param_curves=rack_curves)
+
+    if stage_kind == "binaural_pan" and set(varying) <= {
+        "azimuth_deg",
+        "elevation_deg",
+        "distance_m",
+    }:
+        from vibewhl.fx.spatial import _binaural_pan_modulated
+
+        az_arr = (
+            np.asarray(varying["azimuth_deg"], dtype=np.float64)
+            if "azimuth_deg" in varying
+            else np.full(
+                n,
+                float(
+                    const_overrides.get(
+                        "azimuth_deg", stage.params.get("azimuth_deg", 0.0)
+                    )
+                ),
+                dtype=np.float64,
+            )
+        )
+        el_arr = (
+            np.asarray(varying["elevation_deg"], dtype=np.float64)
+            if "elevation_deg" in varying
+            else np.full(
+                n,
+                float(
+                    const_overrides.get(
+                        "elevation_deg", stage.params.get("elevation_deg", 0.0)
+                    )
+                ),
+                dtype=np.float64,
+            )
+        )
+        dist_arr = (
+            np.asarray(varying["distance_m"], dtype=np.float64)
+            if "distance_m" in varying
+            else np.full(
+                n,
+                float(
+                    const_overrides.get(
+                        "distance_m", stage.params.get("distance_m", 1.0)
+                    )
+                ),
+                dtype=np.float64,
+            )
+        )
+        return _binaural_pan_modulated(
+            current,
+            azimuth_curve=az_arr,
+            elevation_curve=el_arr,
+            distance_curve=dist_arr,
+            head_radius_m=float(stage.params.get("head_radius_m", 0.0875)),
+            mono_below_hz=float(stage.params.get("mono_below_hz", 120.0)),
+            mix=float(const_overrides.get("mix", stage.params.get("mix", 1.0))),
+        )
+
+    if stage_kind not in (
+        "lowpass",
+        "highpass",
+        "peak_eq",
+        "low_shelf",
+        "high_shelf",
+        "resonant_filter",
+    ):
+        return None
+
+    from vibewhl.core._biquad import (
+        rbj_high_shelf_coeffs,
+        rbj_low_shelf_coeffs,
+        rbj_peaking_coeffs,
+        rbj_section_coeffs_var_q,
+    )
+    from vibewhl.core.dsp import timevarying_biquad_run
+
+    def _curve_for(p_name: str, default_val: float) -> np.ndarray:
+        if p_name in varying:
+            return np.asarray(varying[p_name], dtype=np.float64)
+        val = float(const_overrides.get(p_name, default_val))
+        return np.full(n, val, dtype=np.float64)
+
+    if stage_kind in ("lowpass", "highpass") and set(varying) <= {"cutoff_hz"}:
+        fc_arr = _curve_for("cutoff_hz", stage.get_param("cutoff_hz"))
+        kind_id = 3 if stage_kind == "lowpass" else 4
+        b0, b1, b2, a1, a2 = rbj_section_coeffs_var_q(
+            fc_arr, kind_id, np.full(n, 0.70710678, dtype=np.float64)
+        )
+        y = timevarying_biquad_run(
+            current.data.astype(np.float64),
+            (
+                b0[np.newaxis, :],
+                b1[np.newaxis, :],
+                b2[np.newaxis, :],
+                a1[np.newaxis, :],
+                a2[np.newaxis, :],
+            ),
+        )
+        return AudioBuffer(y.astype(np.float32))
+
+    if stage_kind in ("peak_eq", "low_shelf", "high_shelf") and set(varying) <= {
+        "cutoff_hz",
+        "gain_db",
+        "q",
+    }:
+        fc_arr = _curve_for("cutoff_hz", stage.get_param("cutoff_hz"))
+        gain_arr = _curve_for("gain_db", stage.get_param("gain_db"))
+        q_arr = _curve_for("q", stage.get_param("q"))
+        if stage_kind == "peak_eq":
+            b0, b1, b2, a1, a2 = rbj_peaking_coeffs(fc_arr, gain_arr, q_arr)
+        elif stage_kind == "low_shelf":
+            b0, b1, b2, a1, a2 = rbj_low_shelf_coeffs(fc_arr, gain_arr, q_arr)
+        else:
+            b0, b1, b2, a1, a2 = rbj_high_shelf_coeffs(fc_arr, gain_arr, q_arr)
+        y = timevarying_biquad_run(
+            current.data.astype(np.float64),
+            (
+                b0[np.newaxis, :],
+                b1[np.newaxis, :],
+                b2[np.newaxis, :],
+                a1[np.newaxis, :],
+                a2[np.newaxis, :],
+            ),
+        )
+        return AudioBuffer(y.astype(np.float32))
+
+    if stage_kind == "resonant_filter" and set(varying) <= {
+        "cutoff_hz",
+        "q",
+        "resonance",
+        "drive",
+        "mix",
+    }:
+        fc_arr = _curve_for("cutoff_hz", stage.get_param("cutoff_hz"))
+        if "q" in varying:
+            q_arr = np.asarray(varying["q"], dtype=np.float64)
+        elif "resonance" in varying:
+            res = np.clip(np.asarray(varying["resonance"], dtype=np.float64), 0.0, 0.99)
+            q_arr = 0.70710678 / np.maximum(0.05, 1.0 - res)
+        else:
+            q_val = float(const_overrides.get("q", stage.params.get("q", 0.70710678)))
+            q_arr = np.full(n, q_val, dtype=np.float64)
+        mode_str = str(stage.params.get("mode", "lowpass")).strip().lower()
+        kind_map = {
+            "lowpass": 0,
+            "lp": 0,
+            "highpass": 1,
+            "hp": 1,
+            "bandpass": 2,
+            "bp": 2,
+            "notch": 5,
+        }
+        kind_id = kind_map.get(mode_str, 0)
+        slope_val = int(stage.params.get("slope", 12))
+        nsec = 2 if slope_val >= 24 else 1
+        b0, b1, b2, a1, a2 = rbj_section_coeffs_var_q(fc_arr, kind_id, q_arr)
+        y = timevarying_biquad_run(
+            current.data.astype(np.float64),
+            (
+                np.repeat(b0[np.newaxis, :], nsec, axis=0),
+                np.repeat(b1[np.newaxis, :], nsec, axis=0),
+                np.repeat(b2[np.newaxis, :], nsec, axis=0),
+                np.repeat(a1[np.newaxis, :], nsec, axis=0),
+                np.repeat(a2[np.newaxis, :], nsec, axis=0),
+            ),
+        )
+        drive_val = float(const_overrides.get("drive", stage.params.get("drive", 0.0)))
+        if "drive" in varying:
+            drv = np.maximum(0.0, np.asarray(varying["drive"], dtype=np.float64))
+            gain_d = 1.0 + drv * 3.0
+            y = np.tanh(y * gain_d[np.newaxis, :]) / np.maximum(
+                np.tanh(gain_d[np.newaxis, :]), 1e-6
+            )
+        elif drive_val > 0.0:
+            gain_d_val = 1.0 + drive_val * 3.0
+            y = np.tanh(y * gain_d_val) / max(float(np.tanh(gain_d_val)), 1e-6)
+        if "mix" in varying:
+            m_arr = np.clip(np.asarray(varying["mix"], dtype=np.float64), 0.0, 1.0)[
+                np.newaxis, :
+            ]
+            y = (1.0 - m_arr) * current.data.astype(np.float64) + m_arr * y
+        else:
+            m_val = float(
+                np.clip(
+                    const_overrides.get("mix", stage.params.get("mix", 1.0)),
+                    0.0,
+                    1.0,
+                )
+            )
+            if m_val < 1.0:
+                y = (1.0 - m_val) * current.data.astype(np.float64) + m_val * y
+        return AudioBuffer(y.astype(np.float32))
+
+    return None
+
+
+def modulate_stage_ola(
+    stage: FXStage,
+    current: AudioBuffer,
+    varying: dict[str, np.ndarray],
+    const_overrides: dict[str, float],
+    n: int,
+    process_stage_fn: Any,
+    sidechain_trigger: AudioBuffer | None = None,
+) -> AudioBuffer:
+    """Overlap-add sub-block fallback for stateless modulated callable stages."""
+    ola_hop = min(1024, max(64, n // 4 if n >= 256 else 64))
+    block = 2 * ola_hop
+    pad_in = np.zeros((2, ola_hop + n + ola_hop), dtype=np.float32)
+    pad_in[:, ola_hop : ola_hop + n] = current.data
+    out_pad = np.zeros_like(pad_in)
+    win_acc = np.zeros(pad_in.shape[1], dtype=np.float32)
+    k = np.arange(block, dtype=np.float32)
+    win = 0.5 - 0.5 * np.cos(2.0 * np.pi * k / float(block))
+    center = 0
+    temp_stage = None
+    while center - ola_hop < n:
+        p0 = center
+        seg = pad_in[:, p0 : p0 + block]
+        if seg.shape[1] < block:
+            seg = np.pad(seg, ((0, 0), (0, block - seg.shape[1])))
+        sample_idx = min(n - 1, max(0, center))
+        overrides = {p: float(v[sample_idx]) for p, v in varying.items()}
+        try:
+            block_overrides = {**const_overrides, **overrides}
+            if temp_stage is None:
+                temp_stage = stage.fresh_stage(block_overrides)
+                temp_stage.enabled = True
+                temp_stage.mix = 1.0
+            else:
+                for _rk, _val in block_overrides.items():
+                    temp_stage.set_param(str(_rk), float(_val))
+            wet_buf = process_stage_fn(
+                temp_stage,
+                AudioBuffer(seg.copy()),
+                sidechain_trigger=sidechain_trigger,
+            )
+            wet_arr = wet_buf.data.astype(np.float32)
+        except (KeyError, ValueError, TypeError, RuntimeError):
+            wet_arr = (
+                stage.process_wet(AudioBuffer(seg.copy()))
+                .pad_or_trim(block)
+                .data.astype(np.float32)
+            )
+        valid_end = min(pad_in.shape[1], p0 + block)
+        if valid_end > p0:
+            ln = valid_end - p0
+            out_pad[:, p0:valid_end] += wet_arr[:, :ln] * win[:ln][np.newaxis, :]
+            win_acc[p0:valid_end] += win[:ln]
+        center += ola_hop
+    denom = np.maximum(win_acc[ola_hop : ola_hop + n], 1e-6)
+    result = out_pad[:, ola_hop : ola_hop + n] / denom[np.newaxis, :]
+    return AudioBuffer(result.astype(np.float32))
+
+
+def _stream_process_file(
+    chain: Any,
+    input_path: Any,
+    output_path: Any,
+    *,
+    chunk_frames: int = SAMPLE_RATE,
+    tail_seconds: float = 0.0,
+    output_format: str | None = None,
+    quality: str | float | None = None,
+    bit_depth: int | str | None = None,
+    dither: Any = "auto",
+    dither_seed: int | None = 0,
+    clip_guard: Any = "warn",
+    allow_stateful_callables: bool = False,
+) -> Any:
+    """Stream an audio file through ``chain`` in bounded memory."""
+    from pathlib import Path
+
+    from vibewhl.core.stream import AudioStreamReader, AudioStreamWriter
+    from vibewhl.fx.validation import validate_non_negative
+
+    if (
+        isinstance(chunk_frames, bool)
+        or not isinstance(chunk_frames, int)
+        or chunk_frames <= 0
+    ):
+        raise ValueError(
+            f"chunk_frames must be a positive integer, got {chunk_frames!r}"
+        )
+    tail_sec = validate_non_negative("tail_seconds", tail_seconds)
+
+    chain.validate_streaming(allow_stateful_callables=allow_stateful_callables)
+    chain.reset()
+
+    out = Path(output_path)
+    first_chunk = True
+    with (
+        AudioStreamReader(input_path, target_sample_rate=SAMPLE_RATE) as reader,
+        AudioStreamWriter(
+            out,
+            sample_rate=SAMPLE_RATE,
+            format=output_format,
+            quality=quality,
+            bit_depth=bit_depth,
+            dither=dither,
+            dither_seed=dither_seed,
+            clip_guard=clip_guard,
+        ) as writer,
+    ):
+        for chunk in reader.iter_chunks(chunk_frames):
+            writer.write(
+                chain.process(
+                    chunk,
+                    reset=first_chunk,
+                    allow_stateful_callables=allow_stateful_callables,
+                )
+            )
+            first_chunk = False
+
+        remaining_tail = round(tail_sec * SAMPLE_RATE)
+        while remaining_tail > 0:
+            n = min(chunk_frames, remaining_tail)
+            writer.write(
+                chain.process(
+                    AudioBuffer.silence(n),
+                    reset=first_chunk,
+                    allow_stateful_callables=allow_stateful_callables,
+                )
+            )
+            first_chunk = False
+            remaining_tail -= n
+
+    return out
+
+
+def _pb_stage_tail(stage: FXStage, *, reset: bool) -> tuple[int, bool]:
+    """Return ``(tail_samples, apply_fade)`` for a Pedalboard Delay/Reverb stage."""
+    if not reset:
+        return 0, False
+    p_tail = bool(stage.params.get("preserve_tail", False))
+    t_sec = stage.params.get("tail_sec", None)
+    if not p_tail and t_sec is None:
+        return 0, False
+    from pedalboard import Delay as _PBDelay
+    from pedalboard import Reverb as _PBReverb
+
+    from vibewhl.fx.reverb import (
+        _MAX_AUTO_TAIL_SEC,
+        _estimate_delay_tail_sec,
+        _validate_tail_sec,
+    )
+
+    proc = stage.processor
+    if isinstance(proc, _PBDelay):
+        nat_sec = _estimate_delay_tail_sec(
+            float(getattr(proc, "delay_seconds", 0.25)),
+            float(getattr(proc, "feedback", 0.25)),
+        )
+    elif isinstance(proc, _PBReverb):
+        room = float(getattr(proc, "room_size", 0.5))
+        nat_sec = min(_MAX_AUTO_TAIL_SEC, 0.5 + 8.0 * max(0.0, room))
+    else:
+        return 0, False
+    val_sec = _validate_tail_sec(t_sec)
+    if val_sec is not None:
+        samps = round(val_sec * SAMPLE_RATE)
+        return samps, samps > 0
+    samps = round(nat_sec * SAMPLE_RATE)
+    return samps, samps > 0

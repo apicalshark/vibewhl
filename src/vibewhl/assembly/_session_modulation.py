@@ -15,22 +15,24 @@ from vibewhl.core.buffer import (
     AudioBuffer,
 )
 from vibewhl.core.modulation import (
+    LFO,
     ADSRModulator,
     EnvelopeFollower,
+    ExpressionModulator,
+    KeytrackModulator,
     MacroKnob,
     MacroRouteDisabledError,
     ModulatorRoute,
+    NoteRandomModulator,
+    VelocityModulator,
     evaluate_modulation_graph,
     evaluate_modulator,
     notes_to_gate_array,
 )
 from vibewhl.core.playlist import (
     AutomationClip,
-    PatternClip,
-    expand_pattern_clip,
-    filter_events_for_muted_sections,
 )
-from vibewhl.core.timeline import NoteEvent, Timeline
+from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.effects import dynamic_eq
@@ -42,45 +44,61 @@ else:
     _SessionMixinHost = object
 
 
+_NOTE_MOD_TYPES = (
+    VelocityModulator,
+    KeytrackModulator,
+    NoteRandomModulator,
+    ExpressionModulator,
+)
+
+
 class _SessionModulationMixin(_SessionMixinHost):
     """Internal Session mixin."""
+
+    def _track_note_context(
+        self, track_name: str, tl: Timeline, total: int
+    ) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
+        """Return post-MIDI-FX ``(notes, cc_events, pitch_bends)`` for ``track_name``."""
+        track = self.tracks.get(track_name)
+        if track is None or total <= 0:
+            return [], [], []
+        return self._resolve_track_midi_events(
+            track, tl, total_beats=tl.bars_to_beats(self.bars)
+        )
 
     def _track_note_gate(
         self, track_name: str, tl: Timeline, total: int
     ) -> np.ndarray | None:
-        """Build a sample-rate note gate array from live PatternClips on ``track_name``."""
-        track = self.tracks.get(track_name)
-        if track is None or total <= 0:
-            return None
-        total_beats = float(self.bars) * float(tl.beats_per_bar)
-        sections = self.playlist.sections
-        pattern_clips = [
-            c
-            for c in self._merged_clips(track)
-            if isinstance(c, PatternClip)
-            and not c.mute
-            and float(c.start_beat) < total_beats
-            and sections.has_unmuted_overlap(
-                float(c.start_beat), min(float(c.end_beat), total_beats)
-            )
-        ]
-        if not pattern_clips:
-            return None
-        notes: list[NoteEvent] = []
-        for pc in pattern_clips:
-            follow = bool(pc.follow_chords or track.follow_chords)
-            n_ev, _, _ = expand_pattern_clip(
-                pc,
-                chord_lane=self.playlist.chord_lane if follow else None,
-                follow_chords=follow,
-                track_name=track.name,
-                meter_map=tl.meter_map,
-            )
-            n_ev, _, _ = filter_events_for_muted_sections(n_ev, [], [], sections)
-            notes.extend(e for e in n_ev if float(e.start_beat) < total_beats)
+        """Build a sample-rate note gate array from post-MIDI-FX notes on ``track_name``."""
+        notes, _, _ = self._track_note_context(track_name, tl, total)
         if not notes:
             return None
         return notes_to_gate_array(notes, tl, total)
+
+    def _resolve_note_source_track(
+        self,
+        route_trigger: Any,
+        owner_kind: str | None,
+        owner: str | None,
+        ctx_kind: str | None,
+        ctx_owner: str | None,
+        *,
+        trigger_tap: str | None = None,
+    ) -> str | None:
+        """Resolve which track supplies note/CC/gate context for a modulation route."""
+        if isinstance(route_trigger, str):
+            trig_kind, trig_val = self._parse_trigger_spec(
+                route_trigger, trigger_tap=trigger_tap
+            )
+            if trig_kind in ("pre_fx", "post_fx") and str(trig_val) in self.tracks:
+                return str(trig_val)
+            if route_trigger in self.tracks:
+                return route_trigger
+        if owner_kind == "track" and owner in self.tracks:
+            return owner
+        if ctx_kind == "track" and ctx_owner is not None and ctx_owner in self.tracks:
+            return ctx_owner
+        return None
 
     def _parse_trigger_spec(
         self,
@@ -320,6 +338,7 @@ class _SessionModulationMixin(_SessionMixinHost):
 
         # 1. Partition modulator-targeted routes vs audio-node routes.
         mod_routes: list[ModulatorRoute] = []
+        mod_route_meta: list[tuple[str | None, str | None, ModulationRoute]] = []
         audio_entries: list[
             tuple[str | None, str | None, ModulationRoute, tuple[str, str, str, Any]]
         ] = []
@@ -361,6 +380,7 @@ class _SessionModulationMixin(_SessionMixinHost):
                         ),
                     )
                 )
+                mod_route_meta.append((ctx_kind, ctx_owner, route))
             else:
                 audio_entries.append((ctx_kind, ctx_owner, route, resolved))
 
@@ -371,18 +391,82 @@ class _SessionModulationMixin(_SessionMixinHost):
             mod_registry: dict[str, Any] = dict(self.modulators)
             mod_triggers: dict[str, AudioBuffer | None] = {}
             mod_gates: dict[str, np.ndarray | None] = {}
-            # Scan upstream ModulatorRoute sources so EnvelopeFollowers used only
-            # upstream in a ModulatorRoute still receive their trigger buffer.
-            for mr in mod_routes:
+            mod_note_contexts: dict[
+                str,
+                tuple[
+                    Sequence[NoteEvent] | None,
+                    Sequence[CCEvent] | None,
+                    Sequence[PitchBendEvent] | None,
+                ],
+            ] = {}
+
+            def _bind_mod_note_context(
+                mname: str,
+                mod_obj: Any,
+                route_obj: ModulationRoute,
+                okind: str | None,
+                oowner: str | None,
+                ckind: str | None,
+                cowner: str | None,
+            ) -> None:
+                needs_gate = isinstance(mod_obj, ADSRModulator) or (
+                    isinstance(mod_obj, LFO) and mod_obj.retrigger
+                )
+                needs_notes = isinstance(mod_obj, _NOTE_MOD_TYPES)
+                if not needs_gate and not needs_notes:
+                    return
+                if needs_gate and mname not in mod_gates:
+                    trig_kind, trig_val = self._parse_trigger_spec(
+                        route_obj.trigger, trigger_tap=route_obj.trigger_tap
+                    )
+                    if trig_kind == "array":
+                        mod_gates[mname] = np.asarray(trig_val, dtype=np.float64)
+                    else:
+                        src_track = self._resolve_note_source_track(
+                            route_obj.trigger,
+                            okind,
+                            oowner,
+                            ckind,
+                            cowner,
+                            trigger_tap=route_obj.trigger_tap,
+                        )
+                        if src_track is not None:
+                            mod_gates[mname] = self._track_note_gate(
+                                src_track, tl, total
+                            )
+                if needs_notes and mname not in mod_note_contexts:
+                    src_track = self._resolve_note_source_track(
+                        route_obj.trigger,
+                        okind,
+                        oowner,
+                        ckind,
+                        cowner,
+                        trigger_tap=route_obj.trigger_tap,
+                    )
+                    if src_track is not None:
+                        n_ev, cc_ev, pb_ev = self._track_note_context(
+                            src_track, tl, total
+                        )
+                        mod_note_contexts[mname] = (n_ev, cc_ev, pb_ev)
+
+            # Scan upstream ModulatorRoute sources so EnvelopeFollowers and note
+            # modulators used only upstream in a ModulatorRoute still receive
+            # their trigger / gate / note context.
+            for mr, (ckind, cowner, raw_route) in zip(
+                mod_routes, mod_route_meta, strict=True
+            ):
                 for mname, mod_obj in mod_registry.items():
-                    if (
-                        mr.source is mod_obj
-                        and isinstance(mod_obj, EnvelopeFollower)
-                        and mr.trigger is not None
-                        and mname not in mod_triggers
-                    ):
-                        mod_triggers[mname] = mr.trigger
-            for _, _, route, (okind, owner, _, _) in audio_entries:
+                    if mr.source is mod_obj:
+                        if (
+                            isinstance(mod_obj, EnvelopeFollower)
+                            and mr.trigger is not None
+                            and mname not in mod_triggers
+                        ):
+                            mod_triggers[mname] = mr.trigger
+                        _bind_mod_note_context(
+                            mname, mod_obj, raw_route, None, None, ckind, cowner
+                        )
+            for ckind, cowner, route, (okind, owner, _, _) in audio_entries:
                 for mname, mod_obj in mod_registry.items():
                     if route.source is mod_obj:
                         if (
@@ -400,12 +484,9 @@ class _SessionModulationMixin(_SessionMixinHost):
                                 sidechain_trigger_accum=sidechain_trigger_accum,
                                 trigger_tap=route.trigger_tap,
                             )
-                        if (
-                            isinstance(mod_obj, ADSRModulator)
-                            and mname not in mod_gates
-                            and okind == "track"
-                        ):
-                            mod_gates[mname] = self._track_note_gate(owner, tl, total)
+                        _bind_mod_note_context(
+                            mname, mod_obj, route, okind, owner, ckind, cowner
+                        )
             mod_curves = evaluate_modulation_graph(
                 mod_registry,
                 mod_routes,
@@ -413,6 +494,7 @@ class _SessionModulationMixin(_SessionMixinHost):
                 total,
                 triggers=mod_triggers,
                 gates=mod_gates,
+                note_contexts=mod_note_contexts,
             )
             mod_by_id = {id(mod_obj): mname for mname, mod_obj in mod_registry.items()}
 
@@ -460,18 +542,41 @@ class _SessionModulationMixin(_SessionMixinHost):
                 trigger_tap=route.trigger_tap,
             )
             gate_arr: np.ndarray | Sequence[float] | None = None
-            if isinstance(route.source, ADSRModulator):
+            note_ev: Sequence[NoteEvent] | None = None
+            cc_ev: Sequence[CCEvent] | None = None
+            pb_ev: Sequence[PitchBendEvent] | None = None
+            if isinstance(route.source, ADSRModulator) or (
+                isinstance(route.source, LFO) and route.source.retrigger
+            ):
                 trig_kind, trig_val = self._parse_trigger_spec(
                     route.trigger, trigger_tap=route.trigger_tap
                 )
                 if trig_kind == "array":
                     gate_arr = trig_val
-                elif isinstance(route.trigger, str) and route.trigger in self.tracks:
-                    gate_arr = self._track_note_gate(route.trigger, tl, total)
-                elif owner_kind == "track":
-                    gate_arr = self._track_note_gate(owner, tl, total)
-                elif ctx_kind == "track" and ctx_owner is not None:
-                    gate_arr = self._track_note_gate(ctx_owner, tl, total)
+                else:
+                    src_track = self._resolve_note_source_track(
+                        route.trigger,
+                        owner_kind,
+                        owner,
+                        ctx_kind,
+                        ctx_owner,
+                        trigger_tap=route.trigger_tap,
+                    )
+                    if src_track is not None:
+                        gate_arr = self._track_note_gate(src_track, tl, total)
+            if isinstance(route.source, _NOTE_MOD_TYPES):
+                src_track = self._resolve_note_source_track(
+                    route.trigger,
+                    owner_kind,
+                    owner,
+                    ctx_kind,
+                    ctx_owner,
+                    trigger_tap=route.trigger_tap,
+                )
+                if src_track is not None:
+                    note_ev, cc_ev, pb_ev = self._track_note_context(
+                        src_track, tl, total
+                    )
             mode = route.mode
             if mode is None:
                 from vibewhl.core.automation import AutomationLane as _AL
@@ -507,6 +612,9 @@ class _SessionModulationMixin(_SessionMixinHost):
                         trigger=trigger_buf,
                         target=route.target,
                         gate=gate_arr,
+                        notes=note_ev,
+                        cc_events=cc_ev,
+                        pitch_bends=pb_ev,
                     )
                 except MacroRouteDisabledError:
                     # Explicit disabled MacroKnob route skips this modulation.
@@ -520,6 +628,9 @@ class _SessionModulationMixin(_SessionMixinHost):
                         trigger=trigger_buf,
                         target=None,
                         gate=gate_arr,
+                        notes=note_ev,
+                        cc_events=cc_ev,
+                        pitch_bends=pb_ev,
                     )
             ctrl_arr = np.asarray(ctrl, dtype=np.float64).reshape(-1)
             if ctrl_arr.size < total:

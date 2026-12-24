@@ -27,7 +27,7 @@ WarpMode = Literal["beats", "tones", "complex", "repitch"]
 VALID_WARP_MODES: tuple[WarpMode, ...] = ("beats", "tones", "complex", "repitch")
 
 _ANALYSIS_CACHE_MAX = 32
-_ONSET_CACHE: OrderedDict[tuple[bytes, int, int], tuple[int, ...]] = OrderedDict()
+_ONSET_CACHE: OrderedDict[tuple[bytes, int, int, int], tuple[int, ...]] = OrderedDict()
 _STFT_CACHE: OrderedDict[tuple[bytes, int, int, int], tuple[np.ndarray, np.ndarray]] = (
     OrderedDict()
 )
@@ -131,6 +131,7 @@ def detect_onsets_cached(
     *,
     sample_rate: int = SAMPLE_RATE,
     backtrack: bool = True,
+    hop_length: int = 512,
 ) -> tuple[int, ...]:
     """Detect onset sample indices on stereo ``(2, N)`` audio with bounded caching.
 
@@ -139,8 +140,9 @@ def detect_onsets_cached(
     n = int(data.shape[1])
     if n < 2048:
         return ()
+    hop = max(1, int(hop_length))
     fp = _buffer_fingerprint(data)
-    key = (fp, int(sample_rate), 1 if backtrack else 0)
+    key = (fp, int(sample_rate), 1 if backtrack else 0, hop)
     cached = _ONSET_CACHE.get(key)
     if cached is not None:
         _ONSET_CACHE.move_to_end(key)
@@ -152,6 +154,7 @@ def detect_onsets_cached(
     onsets = librosa.onset.onset_detect(
         y=mono,
         sr=int(sample_rate),
+        hop_length=hop,
         units="samples",
         backtrack=backtrack,
     )

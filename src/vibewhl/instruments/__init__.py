@@ -120,9 +120,11 @@ if TYPE_CHECKING:
         SubtractiveSynth,
         SynthModRoute,
     )
+    from vibewhl.instruments.physical_synth import PHYSICAL_PRESETS, PhysicalSynth
     from vibewhl.instruments.protocol import (
         ExpressiveInstrumentMixin,
         InstrumentProtocol,
+        MultiOutInstrumentProtocol,
         ParameterSpec,
     )
     from vibewhl.instruments.rack import (
@@ -149,8 +151,9 @@ if TYPE_CHECKING:
     )
     from vibewhl.instruments.sfz import SFZInstrument, SFZRegion, parse_sfz
     from vibewhl.instruments.soundfont import SoundFont
+    from vibewhl.instruments.spectral_synth import SPECTRAL_PRESETS, SpectralSynth
     from vibewhl.instruments.studio import StudioBundle
-    from vibewhl.instruments.wavetable import WavetableSynth
+    from vibewhl.instruments.wavetable import WavetableBank, WavetableSynth
 
 _LAZY_IMPORTS: dict[str, str] = {
     "DEFAULT_DRUM_MAP": "vibewhl.instruments.drum_kit",
@@ -209,8 +212,11 @@ _LAZY_IMPORTS: dict[str, str] = {
     "FMSynth": "vibewhl.instruments.parameterized_synths",
     "SubtractiveSynth": "vibewhl.instruments.parameterized_synths",
     "SynthModRoute": "vibewhl.instruments.parameterized_synths",
+    "PHYSICAL_PRESETS": "vibewhl.instruments.physical_synth",
+    "PhysicalSynth": "vibewhl.instruments.physical_synth",
     "ExpressiveInstrumentMixin": "vibewhl.instruments.protocol",
     "InstrumentProtocol": "vibewhl.instruments.protocol",
+    "MultiOutInstrumentProtocol": "vibewhl.instruments.protocol",
     "ParameterSpec": "vibewhl.instruments.protocol",
     "InstrumentRack": "vibewhl.instruments.rack",
     "MacroBinding": "vibewhl.instruments.rack",
@@ -232,7 +238,10 @@ _LAZY_IMPORTS: dict[str, str] = {
     "SFZRegion": "vibewhl.instruments.sfz",
     "parse_sfz": "vibewhl.instruments.sfz",
     "SoundFont": "vibewhl.instruments.soundfont",
+    "SPECTRAL_PRESETS": "vibewhl.instruments.spectral_synth",
+    "SpectralSynth": "vibewhl.instruments.spectral_synth",
     "StudioBundle": "vibewhl.instruments.studio",
+    "WavetableBank": "vibewhl.instruments.wavetable",
     "WavetableSynth": "vibewhl.instruments.wavetable",
 }
 
@@ -246,8 +255,10 @@ __all__ = [
     "FOLEY_PRESETS",
     "GENRE_PALETTES",
     "ORGAN_PRESETS",
+    "PHYSICAL_PRESETS",
     "SFX",
     "SFX_PRESETS",
+    "SPECTRAL_PRESETS",
     "SUBTRACTIVE_PRESETS",
     "SYNTH_PRESETS",
     "WORLD_SYNTH_PRESETS",
@@ -264,8 +275,10 @@ __all__ = [
     "InstrumentProtocol",
     "InstrumentRack",
     "MacroBinding",
+    "MultiOutInstrumentProtocol",
     "MultiZoneSampler",
     "ParameterSpec",
+    "PhysicalSynth",
     "RackLayer",
     "SFZInstrument",
     "SFZRegion",
@@ -273,10 +286,12 @@ __all__ = [
     "SampleZone",
     "SoundEntry",
     "SoundFont",
+    "SpectralSynth",
     "StudioBundle",
     "SubtractiveSynth",
     "Synth",
     "SynthModRoute",
+    "WavetableBank",
     "WavetableSynth",
     "bed_squeak",
     "boing",

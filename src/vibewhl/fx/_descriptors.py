@@ -260,9 +260,13 @@ def _make_stage_factory(
 from vibewhl.fx._descriptor_specs_a import _BUILTIN_STAGE_SPECS_A
 from vibewhl.fx._descriptor_specs_b import _BUILTIN_STAGE_SPECS_B
 from vibewhl.fx._descriptor_specs_c import _BUILTIN_STAGE_SPECS_C
+from vibewhl.fx._descriptor_specs_d import _BUILTIN_STAGE_SPECS_D
 
 _BUILTIN_STAGE_SPECS: tuple[dict[str, Any], ...] = (
-    _BUILTIN_STAGE_SPECS_A + _BUILTIN_STAGE_SPECS_B + _BUILTIN_STAGE_SPECS_C
+    _BUILTIN_STAGE_SPECS_A
+    + _BUILTIN_STAGE_SPECS_B
+    + _BUILTIN_STAGE_SPECS_C
+    + _BUILTIN_STAGE_SPECS_D
 )
 
 

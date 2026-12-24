@@ -43,7 +43,9 @@ from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
 from vibewhl.instruments.protocol import (
     ExpressiveInstrumentMixin,
     ParameterSpec,
+    apply_note_expression_post,
     build_cc_curve,
+    build_note_expression_curves,
     build_pitch_bend_curve,
 )
 from vibewhl.theory.harmony import note_to_midi
@@ -98,8 +100,8 @@ class SFZRegion:
     ampeg_sustain: float = 100.0  # 0..100 %
     ampeg_release: float = 0.35
     loop_mode: str = "no_loop"
-    loop_start: int = 0
-    loop_end: int = 0
+    loop_start: int | None = None
+    loop_end: int | None = None
     offset: int = 0
     trigger: str = "attack"
     sw_lokey: int | None = None
@@ -499,8 +501,8 @@ def parse_sfz(
                     ),
                     ampeg_release=max(0.005, _safe_float("ampeg_release", 0.35)),
                     loop_mode=merged.get("loop_mode", "no_loop").lower(),
-                    loop_start=_safe_int("loop_start", 0),
-                    loop_end=_safe_int("loop_end", 0),
+                    loop_start=_opt_int("loop_start"),
+                    loop_end=_opt_int("loop_end"),
                     offset=_safe_int("offset", 0),
                     trigger=merged.get("trigger", "attack").lower(),
                     sw_lokey=_parse_sfz_note(merged["sw_lokey"])
@@ -974,6 +976,22 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         self._sample_sr_cache = {}
         self._pitched_cache = {}
 
+    def inspect(self) -> dict[str, Any]:
+        """Return read-only structural metadata for SFZInstrument."""
+        return {
+            "sfz_path": str(self.sfz_path),
+            "root_dir": str(self.root_dir),
+            "region_count": len(self.regions),
+            "gain": float(self.gain),
+            "tail_seconds": float(self.tail_seconds),
+            "active_keyswitch": self.active_keyswitch,
+            "release_override": self.release_override,
+            "enable_release_triggers": bool(self.enable_release_triggers),
+            "cutoff_hz": self.cutoff_hz,
+            "resonance_db": float(self.resonance_db),
+            "seed": int(self.seed),
+        }
+
     @classmethod
     def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
         return {
@@ -1332,35 +1350,54 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         *,
         sr_scale: float = 1.0,
         offset_48k: int = 0,
+        hold_len: int | None = None,
     ) -> np.ndarray:
         cur_len = stereo.shape[1]
-        if cur_len >= target_len or region.loop_mode not in (
+        if cur_len < 16 or region.loop_mode not in (
             "loop_continuous",
             "loop_sustain",
         ):
             return stereo
-        if region.loop_start > 0:
-            ls_48k = max(0, round(region.loop_start * sr_scale) - offset_48k)
-            ls = round(ls_48k / ratio)
-        else:
+
+        if region.loop_start is None and region.loop_end is None:
             ls = cur_len // 3
-        if region.loop_end > region.loop_start:
-            le_48k = max(0, round(region.loop_end * sr_scale) - offset_48k)
-            le = round(le_48k / ratio)
-        else:
             le = cur_len - 1
-        ls = max(0, min(ls, cur_len - 2))
-        le = max(ls + 16, min(le, cur_len))
-        loop_seg = stereo[:, ls:le]
-        if loop_seg.shape[1] < 16:
+        else:
+            if region.loop_start is not None:
+                ls_48k = max(0, round(region.loop_start * sr_scale) - offset_48k)
+                ls = round(ls_48k / ratio)
+            else:
+                ls = 0
+            if region.loop_end is not None:
+                le_48k = max(0, round(region.loop_end * sr_scale) - offset_48k)
+                le = round(le_48k / ratio)
+            else:
+                le = cur_len - 1
+
+        ls = max(0, min(ls, cur_len - 1))
+        le = max(0, min(le, cur_len))
+        if le - ls < 16:
             return stereo
 
-        xf = min(512, loop_seg.shape[1] // 4)
+        is_sustain = region.loop_mode == "loop_sustain" and hold_len is not None
+        if is_sustain:
+            assert hold_len is not None
+            sustain_end = min(max(0, int(hold_len)), target_len)
+            if sustain_end <= le:
+                return stereo
+            loop_until = sustain_end
+        else:
+            if target_len <= le:
+                return stereo
+            loop_until = target_len
+
+        loop_seg = stereo[:, ls:le]
+        loop_len = loop_seg.shape[1]
+        xf = min(512, loop_len // 4)
         out = np.zeros((2, target_len), dtype=np.float32)
         head = min(le, target_len)
         out[:, :head] = stereo[:, :head]
         pos = head
-        loop_len = loop_seg.shape[1]
         pre_c = min(xf, ls)
         if pre_c >= 2:
             pre_loop = stereo[:, ls - pre_c : ls]
@@ -1368,12 +1405,14 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                 1.0 - np.cos(np.linspace(0.0, np.pi, pre_c, dtype=np.float32))
             )
             fade_out = 1.0 - fade_in
-            while pos < target_len:
+            while pos < loop_until:
                 if pos >= pre_c:
                     out[:, pos - pre_c : pos] = (
                         out[:, pos - pre_c : pos] * fade_out + pre_loop * fade_in
                     )
                 take = min(loop_len, target_len - pos)
+                if take <= 0:
+                    break
                 out[:, pos : pos + take] = loop_seg[:, :take]
                 pos += take
         else:
@@ -1383,7 +1422,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                 else np.empty(0, dtype=np.float32)
             )
             fade_out = 1.0 - fade_in
-            while pos < target_len:
+            while pos < loop_until:
                 if xf > 0 and pos >= xf:
                     c = min(xf, loop_len)
                     out[:, pos - c : pos] = (
@@ -1398,8 +1437,20 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                         break
                 else:
                     take = min(loop_len, target_len - pos)
+                    if take <= 0:
+                        break
                     out[:, pos : pos + take] = loop_seg[:, :take]
                     pos += take
+
+        if is_sustain and pos < target_len and le < cur_len:
+            tail = stereo[:, le:]
+            take_tail = min(tail.shape[1], target_len - pos)
+            if take_tail > 0:
+                out[:, pos : pos + take_tail] = tail[:, :take_tail]
+                pos += take_tail
+            return out[:, :pos]
+        if is_sustain:
+            return out[:, :pos]
         return out
 
     def render(
@@ -1634,6 +1685,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             *,
             is_release: bool = False,
             held_sec: float = 0.0,
+            prev_pitch: float | None = None,
         ) -> np.ndarray | None:
             in_mem = region.sample in self._sample_cache
             if (not in_mem and not region.sample.exists()) or s_start >= total_samples:
@@ -1715,6 +1767,31 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                 pb_seg = ch_pb_curve[s_start : s_start + need]
                 voice_has_pb = pb_seg.size > 0 and float(np.max(np.abs(pb_seg))) > 1e-4
 
+            if not is_release:
+                (
+                    expr_pb,
+                    expr_timbre,
+                    expr_pres,
+                    mod_x_off,
+                    mod_y_off,
+                ) = build_note_expression_curves(
+                    note,
+                    prev_pitch=prev_pitch,
+                    start_idx=s_start,
+                    voice_len=need,
+                    tl=tl,
+                )
+                if expr_pb is not None:
+                    pb_seg = (
+                        expr_pb if pb_seg is None else (pb_seg + expr_pb[: pb_seg.size])
+                    )
+                    voice_has_pb = True
+            else:
+                expr_timbre = None
+                expr_pres = None
+                mod_x_off = 0.0
+                mod_y_off = 0.0
+
             has_pitchlfo = (
                 not is_release
                 and region.pitchlfo_freq > 0.0
@@ -1745,8 +1822,19 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                     pb_headroom = max(
                         2, math.ceil(float(np.sum(pb_ratios) - pb_ratios[0])) + 2
                     )
+                    hold_seg = pb_ratios[: min(hold, pb_ratios.size)]
+                    hold_len = max(
+                        1,
+                        math.ceil(
+                            float(
+                                np.sum(hold_seg)
+                                - (hold_seg[0] if hold_seg.size > 0 else 0.0)
+                            )
+                        ),
+                    )
                 else:
                     pb_headroom = need
+                    hold_len = hold
                 pitched = self._extend_loop(
                     pitched,
                     pb_headroom,
@@ -1754,6 +1842,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                     ratio,
                     sr_scale=sr_scale,
                     offset_48k=offset_48k,
+                    hold_len=hold_len,
                 )
 
             if voice_has_pb and pb_seg is not None:
@@ -1916,6 +2005,15 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                 * eff_gain
             )
             seg *= reg_gain
+            if not is_release:
+                seg = apply_note_expression_post(
+                    seg,
+                    timbre_curve=expr_timbre,
+                    pressure_curve=expr_pres,
+                    mod_x_offset=mod_x_off,
+                    mod_y_offset=mod_y_off,
+                    resample_pitch=False,
+                )
 
             ch_cc11 = _get_cc_curve(cc11_cache, int(note.channel), 11, 127)
             expr = ch_cc11[s_start : s_start + n_play]
@@ -2071,6 +2169,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             r.group for ev in pending_events for r in ev[6] if r.group is not None
         }
 
+        prev_pitch_by_ch: dict[int, float] = {}
         for (
             evt_start,
             _,
@@ -2093,6 +2192,10 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                 scheduled = still_active
 
             # Render and mix each region immediately so non-chokable layers never accumulate in memory
+            ch = int(note.channel)
+            prev_p = prev_pitch_by_ch.get(ch)
+            if not is_rel:
+                prev_pitch_by_ch[ch] = float(note.pitch)
             choked_groups: set[int] = set()
             for region in evt_regions:
                 seg = _render_region_voice(
@@ -2102,6 +2205,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                     evt_end,
                     is_release=is_rel,
                     held_sec=held_sec,
+                    prev_pitch=prev_p,
                 )
                 if seg is None:
                     continue

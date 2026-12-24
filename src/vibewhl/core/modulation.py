@@ -13,10 +13,11 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import numpy as np
+from scipy.signal import lfilter
 
 from vibewhl.core._dag import topological_sort_with_cycle
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.timeline import Timeline
+from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 
 # Mirrors the rhythmic note values used by the FX layer (quarter note = 1 beat).
 _NOTE_BEATS: dict[str, float] = {
@@ -115,6 +116,7 @@ class LFO:
     depth: float = 1.0
     bipolar: bool = True
     seed: int = 0
+    retrigger: bool = False
 
     def __init__(
         self,
@@ -126,6 +128,7 @@ class LFO:
         depth: float = 1.0,
         bipolar: bool = True,
         seed: int = 0,
+        retrigger: bool = False,
         shape: str | None = None,
         wave: str | None = None,
         freq_hz: float | None = None,
@@ -241,6 +244,7 @@ class LFO:
         self.depth = float(depth)
         self.bipolar = bool(bipolar)
         self.seed = int(seed)
+        self.retrigger = bool(retrigger)
 
     @property
     def shape(self) -> str:
@@ -301,6 +305,7 @@ class LFO:
         num_samples: int | None = None,
         *,
         default: float = 0.0,
+        gate: np.ndarray | Sequence[float] | None = None,
         param_curves: Mapping[str, np.ndarray] | None = None,
     ) -> np.ndarray:
         """Evaluate the LFO across ``num_samples`` at the timeline's sample rate.
@@ -357,6 +362,23 @@ class LFO:
             period_beats = note_value_to_beats(self.note)
             beats = tl.seconds_to_beats_array(t)
             p = beats / max(1e-9, period_beats) + phase_offset
+
+        if self.retrigger and gate is not None and num_samples > 0:
+            g = _align_curve(gate, num_samples) >= 0.5
+            edges = np.flatnonzero(g & ~np.concatenate(([False], g[:-1])))
+            if edges.size > 0:
+                p = p.copy()
+                for idx_e in range(edges.size):
+                    e0 = int(edges[idx_e])
+                    e1 = (
+                        int(edges[idx_e + 1]) if idx_e + 1 < edges.size else num_samples
+                    )
+                    target_p = (
+                        float(phase_offset[e0])
+                        if isinstance(phase_offset, np.ndarray)
+                        else float(phase_offset)
+                    )
+                    p[e0:e1] = p[e0:e1] - float(p[e0]) + target_p
         frac = p - np.floor(p)
 
         if self.waveform == "sine":
@@ -1183,6 +1205,403 @@ class MacroKnob:
         return f"MacroKnob(name={self.name!r}, value={self.value:.3f}, routes={len(self.routes)})"
 
 
+def _apply_slew_ms(arr: np.ndarray, slew_ms: float, sr: int) -> np.ndarray:
+    """Apply 1-pole exponential slew smoothing to a 1D float64 control array."""
+    if slew_ms <= 0.0 or arr.size <= 1:
+        return arr
+    tau_s = max(1e-6, float(slew_ms) * 0.001)
+    alpha = float(1.0 - np.exp(-1.0 / (tau_s * float(sr))))
+    zi = np.array([float(arr[0]) * (1.0 - alpha)], dtype=np.float64)
+    out, _ = lfilter([alpha], [1.0, -(1.0 - alpha)], arr, zi=zi)
+    return np.asarray(out, dtype=np.float64)
+
+
+def _select_tie_note(
+    group: Sequence[NoteEvent],
+    tie_break: Literal["last", "highest", "lowest", "max"],
+) -> NoteEvent:
+    """Resolve simultaneous chord notes using ``tie_break``."""
+    if len(group) == 1 or tie_break == "last":
+        return group[-1]
+    if tie_break == "highest":
+        return max(group, key=lambda n: (int(n.pitch), int(n.velocity)))
+    if tie_break == "lowest":
+        return min(group, key=lambda n: (int(n.pitch), -int(n.velocity)))
+    return max(group, key=lambda n: (int(n.velocity), int(n.pitch)))
+
+
+def _group_note_onsets(
+    notes: Sequence[NoteEvent],
+    tl: Timeline,
+    num_samples: int,
+) -> list[tuple[int, list[NoteEvent]]]:
+    """Group notes by onset sample index in chronological order."""
+    buckets: dict[int, list[NoteEvent]] = {}
+    for n in notes:
+        s0 = max(0, int(tl.beats_to_samples(float(n.start_beat))))
+        if s0 >= num_samples:
+            continue
+        buckets.setdefault(s0, []).append(n)
+    return sorted(buckets.items(), key=lambda kv: kv[0])
+
+
+@dataclass
+class VelocityModulator:
+    """Note-velocity modulator with chord tie-breaking and optional slew smoothing."""
+
+    depth: float = 1.0
+    bipolar: bool = False
+    tie_break: Literal["last", "highest", "lowest", "max"] = "last"
+    slew_ms: float = 0.0
+    curve: float = 1.0
+    default_value: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.tie_break not in ("last", "highest", "lowest", "max"):
+            raise ValueError(
+                f"tie_break must be one of ('last', 'highest', 'lowest', 'max'), got {self.tie_break!r}"
+            )
+        if self.slew_ms < 0.0:
+            raise ValueError(f"slew_ms must be >= 0, got {self.slew_ms}")
+        if self.curve <= 0.0:
+            raise ValueError(f"curve must be > 0, got {self.curve}")
+
+    def evaluate(
+        self,
+        timeline: Timeline | None,
+        num_samples: int,
+        *,
+        notes: Sequence[NoteEvent] | None = None,
+        param_curves: Mapping[str, np.ndarray] | None = None,
+    ) -> np.ndarray:
+        n = max(0, int(num_samples))
+        if n <= 0:
+            return np.zeros(0, dtype=np.float32)
+        tl = _coerce_timeline(timeline)
+        sr = int(getattr(tl, "sample_rate", SAMPLE_RATE) or SAMPLE_RATE)
+        out = np.full(n, float(self.default_value), dtype=np.float64)
+        if notes:
+            grouped = _group_note_onsets(notes, tl, n)
+            for idx_g, (s0, grp) in enumerate(grouped):
+                s1 = grouped[idx_g + 1][0] if idx_g + 1 < len(grouped) else n
+                chosen = _select_tie_note(grp, self.tie_break)
+                norm = (float(np.clip(chosen.velocity, 0, 127)) / 127.0) ** float(
+                    self.curve
+                )
+                val = (2.0 * norm - 1.0) if self.bipolar else norm
+                out[s0:s1] = val
+
+        eff_slew = float(self.slew_ms)
+        depth_arr: float | np.ndarray = float(self.depth)
+        if param_curves:
+            for k, v in param_curves.items():
+                lk = str(k).lower()
+                if lk in ("depth", "amount"):
+                    depth_arr = _align_curve(v, n)
+                elif lk in ("slew_ms", "slew", "smooth_ms"):
+                    arr_s = _align_curve(v, n)
+                    eff_slew = max(0.0, float(np.mean(arr_s)))
+        out = _apply_slew_ms(out, eff_slew, sr)
+        return (out * depth_arr).astype(np.float32)
+
+
+@dataclass
+class KeytrackModulator:
+    """Note-pitch keytracking modulator centered on ``center_pitch``."""
+
+    center_pitch: int = 60
+    span_semitones: float = 24.0
+    depth: float = 1.0
+    bipolar: bool = True
+    tie_break: Literal["last", "highest", "lowest", "max"] = "highest"
+    slew_ms: float = 0.0
+    clamp: bool = True
+
+    def __post_init__(self) -> None:
+        if self.tie_break not in ("last", "highest", "lowest", "max"):
+            raise ValueError(
+                f"tie_break must be one of ('last', 'highest', 'lowest', 'max'), got {self.tie_break!r}"
+            )
+        if self.span_semitones <= 0.0:
+            raise ValueError(f"span_semitones must be > 0, got {self.span_semitones}")
+        if self.slew_ms < 0.0:
+            raise ValueError(f"slew_ms must be >= 0, got {self.slew_ms}")
+
+    def evaluate(
+        self,
+        timeline: Timeline | None,
+        num_samples: int,
+        *,
+        notes: Sequence[NoteEvent] | None = None,
+        param_curves: Mapping[str, np.ndarray] | None = None,
+    ) -> np.ndarray:
+        n = max(0, int(num_samples))
+        if n <= 0:
+            return np.zeros(0, dtype=np.float32)
+        tl = _coerce_timeline(timeline)
+        sr = int(getattr(tl, "sample_rate", SAMPLE_RATE) or SAMPLE_RATE)
+        out = (
+            np.zeros(n, dtype=np.float64)
+            if self.bipolar
+            else np.full(n, 0.5, dtype=np.float64)
+        )
+        if notes:
+            grouped = _group_note_onsets(notes, tl, n)
+            for idx_g, (s0, grp) in enumerate(grouped):
+                s1 = grouped[idx_g + 1][0] if idx_g + 1 < len(grouped) else n
+                chosen = _select_tie_note(grp, self.tie_break)
+                raw = (float(chosen.pitch) - float(self.center_pitch)) / float(
+                    self.span_semitones
+                )
+                if self.clamp:
+                    raw = float(np.clip(raw, -1.0, 1.0))
+                val = raw if self.bipolar else 0.5 * (raw + 1.0)
+                out[s0:s1] = val
+
+        eff_slew = float(self.slew_ms)
+        depth_arr: float | np.ndarray = float(self.depth)
+        if param_curves:
+            for k, v in param_curves.items():
+                lk = str(k).lower()
+                if lk in ("depth", "amount"):
+                    depth_arr = _align_curve(v, n)
+                elif lk in ("slew_ms", "slew", "smooth_ms"):
+                    eff_slew = max(0.0, float(np.mean(_align_curve(v, n))))
+        out = _apply_slew_ms(out, eff_slew, sr)
+        return (out * depth_arr).astype(np.float32)
+
+
+@dataclass
+class NoteRandomModulator:
+    """Deterministic seeded random value stepped on every note onset."""
+
+    seed: int = 0
+    depth: float = 1.0
+    bipolar: bool = True
+    slew_ms: float = 0.0
+    default_value: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.slew_ms < 0.0:
+            raise ValueError(f"slew_ms must be >= 0, got {self.slew_ms}")
+
+    def evaluate(
+        self,
+        timeline: Timeline | None,
+        num_samples: int,
+        *,
+        notes: Sequence[NoteEvent] | None = None,
+        param_curves: Mapping[str, np.ndarray] | None = None,
+    ) -> np.ndarray:
+        n = max(0, int(num_samples))
+        if n <= 0:
+            return np.zeros(0, dtype=np.float32)
+        tl = _coerce_timeline(timeline)
+        sr = int(getattr(tl, "sample_rate", SAMPLE_RATE) or SAMPLE_RATE)
+        out = np.full(n, float(self.default_value), dtype=np.float64)
+        if notes:
+            grouped = _group_note_onsets(notes, tl, n)
+            rng = np.random.default_rng(int(self.seed))
+            draws = (
+                rng.uniform(-1.0, 1.0, size=len(grouped))
+                if self.bipolar
+                else rng.uniform(0.0, 1.0, size=len(grouped))
+            )
+            for idx_g, (s0, _) in enumerate(grouped):
+                s1 = grouped[idx_g + 1][0] if idx_g + 1 < len(grouped) else n
+                out[s0:s1] = float(draws[idx_g])
+
+        eff_slew = float(self.slew_ms)
+        depth_arr: float | np.ndarray = float(self.depth)
+        if param_curves:
+            for k, v in param_curves.items():
+                lk = str(k).lower()
+                if lk in ("depth", "amount"):
+                    depth_arr = _align_curve(v, n)
+                elif lk in ("slew_ms", "slew", "smooth_ms"):
+                    eff_slew = max(0.0, float(np.mean(_align_curve(v, n))))
+        out = _apply_slew_ms(out, eff_slew, sr)
+        return (out * depth_arr).astype(np.float32)
+
+
+@dataclass
+class ExpressionModulator:
+    """MIDI CC (``cc:<n>``), PitchBend (``pitch_bend``), or per-note expression modulator.
+
+    Supported ``source`` strings: ``"cc:<n>"``, ``"pitch_bend"``, ``"mod_x"``,
+    ``"mod_y"``, ``"timbre"``, ``"pressure"``.
+    """
+
+    source: str = "cc:1"
+    depth: float = 1.0
+    bipolar: bool = False
+    slew_ms: float = 0.0
+    channel: int | None = None
+    bend_range_semitones: float = 2.0
+    default_value: float = 0.0
+
+    def __post_init__(self) -> None:
+        src = str(self.source).strip().lower()
+        if src.startswith("cc:"):
+            cc_num = int(src.split(":", 1)[1])
+            if not (0 <= cc_num <= 127):
+                raise ValueError(f"CC controller must be in [0, 127], got {cc_num}")
+        elif src not in ("pitch_bend", "mod_x", "mod_y", "timbre", "pressure"):
+            raise ValueError(
+                f"Unknown ExpressionModulator source {self.source!r}. "
+                "Valid: 'cc:<n>', 'pitch_bend', 'mod_x', 'mod_y', 'timbre', 'pressure'."
+            )
+        self.source = src
+        if self.slew_ms < 0.0:
+            raise ValueError(f"slew_ms must be >= 0, got {self.slew_ms}")
+        if self.bend_range_semitones <= 0.0:
+            raise ValueError(
+                f"bend_range_semitones must be > 0, got {self.bend_range_semitones}"
+            )
+
+    def evaluate(
+        self,
+        timeline: Timeline | None,
+        num_samples: int,
+        *,
+        notes: Sequence[NoteEvent] | None = None,
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_curves: Mapping[str, np.ndarray] | None = None,
+    ) -> np.ndarray:
+        n = max(0, int(num_samples))
+        if n <= 0:
+            return np.zeros(0, dtype=np.float32)
+        tl = _coerce_timeline(timeline)
+        sr = int(getattr(tl, "sample_rate", SAMPLE_RATE) or SAMPLE_RATE)
+        out = np.full(n, float(self.default_value), dtype=np.float64)
+
+        if self.source.startswith("cc:"):
+            cc_num = int(self.source.split(":", 1)[1])
+            pts = sorted(
+                (
+                    float(tl.beats_to_samples(float(c.beat))),
+                    float(np.clip(c.value, 0, 127)) / 127.0,
+                )
+                for c in (cc_events or ())
+                if int(c.controller) == cc_num
+                and (self.channel is None or int(c.channel) == int(self.channel))
+            )
+            if pts:
+                xs = np.array([p[0] for p in pts], dtype=np.float64)
+                ys = np.array([p[1] for p in pts], dtype=np.float64)
+                norm = np.interp(
+                    np.arange(n, dtype=np.float64),
+                    xs,
+                    ys,
+                    left=float(ys[0]),
+                    right=float(ys[-1]),
+                )
+                out = (2.0 * norm - 1.0) if self.bipolar else norm
+        elif self.source == "pitch_bend":
+            pts = sorted(
+                (
+                    float(tl.beats_to_samples(float(pb.beat))),
+                    float(
+                        np.clip(
+                            float(pb.semitones) / float(self.bend_range_semitones),
+                            -1.0,
+                            1.0,
+                        )
+                    ),
+                )
+                for pb in (pitch_bends or ())
+                if self.channel is None or int(pb.channel) == int(self.channel)
+            )
+            if pts:
+                xs = np.array([p[0] for p in pts], dtype=np.float64)
+                ys = np.array([p[1] for p in pts], dtype=np.float64)
+                bi = np.interp(
+                    np.arange(n, dtype=np.float64),
+                    xs,
+                    ys,
+                    left=float(ys[0]),
+                    right=float(ys[-1]),
+                )
+                out = bi if self.bipolar else 0.5 * (bi + 1.0)
+        elif self.source in ("mod_x", "mod_y"):
+            filtered = [
+                nt
+                for nt in (notes or ())
+                if self.channel is None or int(nt.channel) == int(self.channel)
+            ]
+            if filtered:
+                grouped = _group_note_onsets(filtered, tl, n)
+                for idx_g, (s0, grp) in enumerate(grouped):
+                    s1 = grouped[idx_g + 1][0] if idx_g + 1 < len(grouped) else n
+                    nt = grp[-1]
+                    v = float(np.clip(getattr(nt, self.source, 0.5), 0.0, 1.0))
+                    out[s0:s1] = (2.0 * v - 1.0) if self.bipolar else v
+        elif self.source in ("timbre", "pressure"):
+            filtered = sorted(
+                (
+                    nt
+                    for nt in (notes or ())
+                    if self.channel is None or int(nt.channel) == int(self.channel)
+                ),
+                key=lambda nt: float(nt.start_beat),
+            )
+            for idx_n, nt in enumerate(filtered):
+                expr = nt.expression
+                if expr is None:
+                    continue
+                raw_pts = getattr(expr, self.source, None)
+                if not raw_pts:
+                    continue
+                s0 = max(0, int(tl.beats_to_samples(float(nt.start_beat))))
+                if s0 >= n:
+                    continue
+                s1 = (
+                    min(
+                        n,
+                        max(
+                            s0 + 1,
+                            int(
+                                tl.beats_to_samples(
+                                    float(filtered[idx_n + 1].start_beat)
+                                )
+                            ),
+                        ),
+                    )
+                    if idx_n + 1 < len(filtered)
+                    else n
+                )
+                pts = sorted(
+                    (
+                        float(tl.beats_to_samples(float(nt.start_beat) + float(off))),
+                        float(np.clip(val, 0.0, 1.0)),
+                    )
+                    for off, val in raw_pts
+                )
+                xs = np.array([p[0] for p in pts], dtype=np.float64)
+                ys = np.array([p[1] for p in pts], dtype=np.float64)
+                seg = np.interp(
+                    np.arange(s0, s1, dtype=np.float64),
+                    xs,
+                    ys,
+                    left=float(ys[0]),
+                    right=float(ys[-1]),
+                )
+                out[s0:s1] = (2.0 * seg - 1.0) if self.bipolar else seg
+
+        eff_slew: float = float(self.slew_ms)
+        depth_arr: float | np.ndarray = float(self.depth)
+        if param_curves:
+            for k, curve in param_curves.items():
+                lk = str(k).lower()
+                if lk in ("depth", "amount"):
+                    depth_arr = _align_curve(curve, n)
+                elif lk in ("slew_ms", "slew", "smooth_ms"):
+                    eff_slew = max(0.0, float(np.mean(_align_curve(curve, n))))
+        out = _apply_slew_ms(out, eff_slew, sr)
+        return (out * depth_arr).astype(np.float32)
+
+
 def _modulator_base_param(mod: Any, param: str) -> float:
     """Read the static baseline value of ``param`` on a modulator object."""
     low = str(param).lower()
@@ -1196,6 +1615,8 @@ def _modulator_base_param(mod: Any, param: str) -> float:
         "sensitivity": "sensitivity_db",
         "macro": "value",
         "knob": "value",
+        "slew": "slew_ms",
+        "smooth_ms": "slew_ms",
     }
     attr = alias_map.get(low, low)
     if hasattr(mod, attr):
@@ -1229,6 +1650,16 @@ def _modulator_params(mod: Any) -> list[tuple[str, float, list[str]]]:
         ]
     elif isinstance(mod, (ADSRModulator, StepModulator)):
         specs = [("depth", ["amount"])]
+    elif isinstance(
+        mod,
+        (
+            VelocityModulator,
+            KeytrackModulator,
+            NoteRandomModulator,
+            ExpressionModulator,
+        ),
+    ):
+        specs = [("depth", ["amount"]), ("slew_ms", ["slew", "smooth_ms"])]
     elif isinstance(mod, MacroKnob):
         specs = [("value", ["knob", "macro"])]
     else:
@@ -1281,6 +1712,9 @@ def evaluate_modulator(
     trigger: AudioBuffer | None = None,
     target: str | None = None,
     gate: np.ndarray | Sequence[float] | None = None,
+    notes: Sequence[NoteEvent] | None = None,
+    cc_events: Sequence[CCEvent] | None = None,
+    pitch_bends: Sequence[PitchBendEvent] | None = None,
     param_curves: Mapping[str, np.ndarray] | None = None,
 ) -> np.ndarray:
     """Evaluate any supported modulator source to a ``(num_samples,)`` float32 control array."""
@@ -1296,6 +1730,19 @@ def evaluate_modulator(
         return source.evaluate(
             timeline, num_samples, gate=gate, param_curves=param_curves
         )
+    if isinstance(source, (VelocityModulator, KeytrackModulator, NoteRandomModulator)):
+        return source.evaluate(
+            timeline, num_samples, notes=notes, param_curves=param_curves
+        )
+    if isinstance(source, ExpressionModulator):
+        return source.evaluate(
+            timeline,
+            num_samples,
+            notes=notes,
+            cc_events=cc_events,
+            pitch_bends=pitch_bends,
+            param_curves=param_curves,
+        )
     if isinstance(source, MacroKnob):
         return source.evaluate(
             timeline,
@@ -1305,7 +1752,11 @@ def evaluate_modulator(
             gate=gate,
             param_curves=param_curves,
         )
-    if isinstance(source, (LFO, StepModulator)):
+    if isinstance(source, LFO):
+        return source.evaluate(
+            timeline, num_samples, gate=gate, param_curves=param_curves
+        )
+    if isinstance(source, StepModulator):
         return source.evaluate(timeline, num_samples, param_curves=param_curves)
     if hasattr(source, "evaluate"):
         try:
@@ -1354,6 +1805,15 @@ def evaluate_modulation_graph(
     *,
     triggers: Mapping[str, AudioBuffer | None] | None = None,
     gates: Mapping[str, np.ndarray | Sequence[float] | None] | None = None,
+    note_contexts: Mapping[
+        str,
+        tuple[
+            Sequence[NoteEvent] | None,
+            Sequence[CCEvent] | None,
+            Sequence[PitchBendEvent] | None,
+        ],
+    ]
+    | None = None,
 ) -> dict[str, np.ndarray]:
     """Topologically evaluate nested modulators with cycle detection.
 
@@ -1411,6 +1871,7 @@ def evaluate_modulation_graph(
     n = max(0, int(num_samples))
     trig_map = triggers or {}
     gate_map = gates or {}
+    ctx_map = note_contexts or {}
     evaluated: dict[str, np.ndarray] = {}
 
     for name in order:
@@ -1501,12 +1962,16 @@ def evaluate_modulation_graph(
             if auto_name is not None:
                 param_curves["value"] = evaluated[auto_name]
 
+        ctx_notes, ctx_ccs, ctx_pbs = ctx_map.get(name, (None, None, None))
         evaluated[name] = evaluate_modulator(
             mod,
             timeline,
             n,
             trigger=trig_map.get(name),
             gate=gate_map.get(name),
+            notes=ctx_notes,
+            cc_events=ctx_ccs,
+            pitch_bends=ctx_pbs,
             param_curves=param_curves or None,
         )
 
@@ -1564,6 +2029,15 @@ class ModulationGraph:
         *,
         triggers: Mapping[str, AudioBuffer | None] | None = None,
         gates: Mapping[str, np.ndarray | Sequence[float] | None] | None = None,
+        note_contexts: Mapping[
+            str,
+            tuple[
+                Sequence[NoteEvent] | None,
+                Sequence[CCEvent] | None,
+                Sequence[PitchBendEvent] | None,
+            ],
+        ]
+        | None = None,
     ) -> dict[str, np.ndarray]:
         return evaluate_modulation_graph(
             self.modulators,
@@ -1572,4 +2046,5 @@ class ModulationGraph:
             num_samples,
             triggers=triggers,
             gates=gates,
+            note_contexts=note_contexts,
         )

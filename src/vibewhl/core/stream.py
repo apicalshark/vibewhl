@@ -3,18 +3,28 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import shutil
 import subprocess
+import warnings
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Literal, Self
 
 import numpy as np
 import pedalboard.io as pb_io
+import soundfile as sf
 import soxr
 
 from vibewhl.core.buffer import CHANNELS, SAMPLE_RATE, AudioBuffer, validate_m4a_export
-from vibewhl.core.export import ExportFormat
+from vibewhl.core.dither import DitherMode, StreamingDitherer
+from vibewhl.core.export import ExportFormat, _resolve_bit_depth_subtype
+
+_LOSSLESS_STREAM_FORMATS: frozenset[ExportFormat] = frozenset(
+    {ExportFormat.WAV, ExportFormat.FLAC, ExportFormat.AIFF}
+)
+_VALID_SOXR_QUALITIES: frozenset[str] = frozenset({"QQ", "LQ", "MQ", "HQ", "VHQ"})
+_VALID_CLIP_GUARDS: frozenset[str] = frozenset({"warn", "raise", "none"})
 
 _FFMPEG_FALLBACK_EXTENSIONS: frozenset[str] = frozenset({".m4a", ".aac", ".mp4"})
 _BYTES_PER_F32_STEREO_FRAME: int = CHANNELS * 4
@@ -87,6 +97,9 @@ class AudioStreamReader:
         self._backend: Literal["pedalboard", "ffmpeg"] = "pedalboard"
         self._raw_file: Any | None = None
         self._reader: Any | None = None
+        self._resampler: soxr.ResampleStream | None = None
+        self._resample_buf: np.ndarray = np.zeros((CHANNELS, 0), dtype=np.float32)
+        self._raw_eof: bool = False
         self._proc: subprocess.Popen[bytes] | None = None
         self._source_sample_rate: int = self._target_sample_rate
         self._source_channels: int = CHANNELS
@@ -108,20 +121,31 @@ class AudioStreamReader:
             self._source_sample_rate = src_sr
             self._source_channels = src_ch
             self._raw_file = raw_file
+            self._reader = raw_file
             if src_sr != self._target_sample_rate:
-                if resampling_quality is not None:
-                    reader = raw_file.resampled_to(
-                        self._target_sample_rate, quality=resampling_quality
-                    )
-                else:
-                    reader = raw_file.resampled_to(self._target_sample_rate)
+                soxr_q = (
+                    resampling_quality.upper()
+                    if isinstance(resampling_quality, str)
+                    and resampling_quality.upper() in _VALID_SOXR_QUALITIES
+                    else "VHQ"
+                )
+                self._resampler = soxr.ResampleStream(
+                    src_sr,
+                    self._target_sample_rate,
+                    CHANNELS,
+                    dtype="float32",
+                    quality=soxr_q,
+                )
+                try:
+                    raw_frames = int(raw_file.frames)
+                    self._frames = round(raw_frames * self._target_sample_rate / src_sr)
+                except (AttributeError, RuntimeError, ValueError):
+                    self._frames = None
             else:
-                reader = raw_file
-            self._reader = reader
-            try:
-                self._frames = int(reader.frames)
-            except (AttributeError, RuntimeError, ValueError):
-                self._frames = None
+                try:
+                    self._frames = int(raw_file.frames)
+                except (AttributeError, RuntimeError, ValueError):
+                    self._frames = None
         except Exception:
             raw_file.close()
             raise
@@ -221,6 +245,62 @@ class AudioStreamReader:
 
         if self._backend == "pedalboard":
             assert self._reader is not None
+            if self._resampler is not None:
+                while self._resample_buf.shape[1] < num_frames and not self._raw_eof:
+                    need_out = num_frames - self._resample_buf.shape[1]
+                    raw_need = max(
+                        4096,
+                        math.ceil(
+                            need_out
+                            * self._source_sample_rate
+                            / self._target_sample_rate
+                        )
+                        + 64,
+                    )
+                    raw = self._reader.read(raw_need)
+                    if raw.shape[1] == 0:
+                        self._raw_eof = True
+                        flushed = self._resampler.resample_chunk(
+                            np.empty((0, CHANNELS), dtype=np.float32),
+                            last=True,
+                        )
+                        if flushed.ndim == 1:
+                            flushed = flushed[:, np.newaxis]
+                        if flushed.shape[0] > 0:
+                            tail = np.ascontiguousarray(flushed.T, dtype=np.float32)
+                            self._resample_buf = (
+                                np.concatenate([self._resample_buf, tail], axis=1)
+                                if self._resample_buf.shape[1] > 0
+                                else tail
+                            )
+                    else:
+                        norm = _normalize_channels(raw)
+                        frames_ch = np.ascontiguousarray(norm.T, dtype=np.float32)
+                        res = self._resampler.resample_chunk(frames_ch, last=False)
+                        if res.ndim == 1:
+                            res = res[:, np.newaxis]
+                        if res.shape[0] > 0:
+                            chunk = np.ascontiguousarray(res.T, dtype=np.float32)
+                            self._resample_buf = (
+                                np.concatenate([self._resample_buf, chunk], axis=1)
+                                if self._resample_buf.shape[1] > 0
+                                else chunk
+                            )
+                if self._resample_buf.shape[1] == 0:
+                    self._eof = True
+                    return np.zeros((CHANNELS, 0), dtype=np.float32)
+                take = min(num_frames, self._resample_buf.shape[1])
+                out = np.ascontiguousarray(
+                    self._resample_buf[:, :take], dtype=np.float32
+                )
+                self._resample_buf = (
+                    self._resample_buf[:, take:]
+                    if take < self._resample_buf.shape[1]
+                    else np.zeros((CHANNELS, 0), dtype=np.float32)
+                )
+                self._frames_read += int(out.shape[1])
+                return out
+
             raw = self._reader.read(num_frames)
             if raw.shape[1] == 0:
                 self._eof = True
@@ -305,6 +385,8 @@ class AudioStreamReader:
                 self._raw_file.close()
         self._reader = None
         self._raw_file = None
+        self._resampler = None
+        self._resample_buf = np.zeros((CHANNELS, 0), dtype=np.float32)
 
         if self._proc is not None:
             proc = self._proc
@@ -346,6 +428,10 @@ class AudioStreamWriter:
         num_channels: int = CHANNELS,
         format: ExportFormat | str | None = None,
         quality: str | float | None = None,
+        bit_depth: int | str | None = None,
+        dither: DitherMode | bool | str | None = "auto",
+        dither_seed: int | None = 0,
+        clip_guard: Literal["warn", "raise", "none"] = "warn",
     ) -> None:
         if (
             isinstance(sample_rate, bool)
@@ -362,17 +448,37 @@ class AudioStreamWriter:
         ):
             raise ValueError(f"num_channels must be 1 or 2, got {num_channels!r}")
 
+        cg_norm = str(clip_guard).strip().lower()
+        if cg_norm == "limit":
+            raise ValueError(
+                "clip_guard='limit' is not supported in single-pass AudioStreamWriter "
+                "because full-file peak normalization requires knowing the global peak "
+                "ahead of time; use export_buffer() or two-pass normalization."
+            )
+        if cg_norm not in _VALID_CLIP_GUARDS:
+            valid = ", ".join(sorted(_VALID_CLIP_GUARDS))
+            raise ValueError(
+                f"Unknown clip_guard={clip_guard!r}. Valid modes for AudioStreamWriter: {valid}"
+            )
+
         self._path = Path(path)
         self._sample_rate = int(sample_rate)
         self._num_channels = int(num_channels)
         self._frames_written: int = 0
         self._closed: bool = False
-        self._backend: Literal["pedalboard", "ffmpeg"] = "pedalboard"
+        self._backend: Literal["soundfile", "pedalboard", "ffmpeg"] = "pedalboard"
         self._file: Any | None = None
+        self._sf_file: sf.SoundFile | None = None
         self._proc: subprocess.Popen[bytes] | None = None
         self._resampler: soxr.ResampleStream | None = None
         self._resampler_in_rate: int | None = None
         self._input_mode: Literal["buffer", "array"] | None = None
+        self._clip_guard: Literal["warn", "raise", "none"] = cg_norm  # type: ignore[assignment]
+        self._peak_max: float = 0.0
+        self._clipped_samples: int = 0
+        self._clip_warned: bool = False
+        self._subtype: str | None = None
+        self._ditherer: StreamingDitherer | None = None
 
         fmt = (
             ExportFormat.parse(format)
@@ -380,6 +486,8 @@ class AudioStreamWriter:
             else ExportFormat.from_path(self._path)
         )
         self._format = fmt
+        subtype = _resolve_bit_depth_subtype(bit_depth, fmt)
+        self._subtype = subtype
 
         if fmt == ExportFormat.M4A:
             bitrate = str(quality) if quality is not None else "320k"
@@ -418,6 +526,24 @@ class AudioStreamWriter:
                 stderr=subprocess.PIPE,
             )
             self._backend = "ffmpeg"
+        elif fmt in _LOSSLESS_STREAM_FORMATS:
+            assert subtype is not None
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._sf_file = sf.SoundFile(
+                str(self._path),
+                mode="w",
+                samplerate=self._sample_rate,
+                channels=self._num_channels,
+                format=fmt.value.upper(),
+                subtype=subtype,
+            )
+            self._ditherer = StreamingDitherer(
+                subtype=subtype,
+                mode=dither,
+                seed=dither_seed,
+                num_channels=self._num_channels,
+            )
+            self._backend = "soundfile"
         else:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             kwargs: dict[str, Any] = {
@@ -448,19 +574,47 @@ class AudioStreamWriter:
         return self._frames_written
 
     @property
-    def backend(self) -> Literal["pedalboard", "ffmpeg"]:
+    def backend(self) -> Literal["soundfile", "pedalboard", "ffmpeg"]:
         return self._backend
 
     @property
     def closed(self) -> bool:
         return self._closed
 
+    def _check_clip_guard(self, arr: np.ndarray) -> None:
+        if self._clip_guard == "none" or self._subtype in {"FLOAT", "DOUBLE"}:
+            return
+        abs_arr = np.abs(arr)
+        chunk_peak = float(np.max(abs_arr))
+        if chunk_peak > 1.0:
+            clipped = int(np.sum(abs_arr > 1.0))
+            if self._clip_guard == "raise":
+                peak_db = 20.0 * math.log10(chunk_peak)
+                raise ValueError(
+                    f"AudioStreamWriter clip_guard='raise': peak {peak_db:+.2f} dBFS "
+                    f"({clipped} clipped sample(s)) exceeds 0.0 dBFS full scale."
+                )
+            self._peak_max = max(self._peak_max, chunk_peak)
+            self._clipped_samples += clipped
+
     def _write_frames(self, arr: np.ndarray) -> int:
         n = int(arr.shape[1])
         if n == 0:
             return 0
         arr = np.ascontiguousarray(arr, dtype=np.float32)
-        if self._backend == "pedalboard":
+        self._check_clip_guard(arr)
+        if self._backend == "soundfile":
+            assert self._sf_file is not None
+            if (
+                self._ditherer is not None
+                and self._ditherer.bit_depth is not None
+                and self._ditherer.mode != "none"
+            ):
+                frames_f64 = self._ditherer.process(arr.T)
+                self._sf_file.write(frames_f64)
+            else:
+                self._sf_file.write(np.ascontiguousarray(arr.T, dtype=np.float32))
+        elif self._backend == "pedalboard":
             assert self._file is not None
             self._file.write(arr)
         else:
@@ -557,7 +711,9 @@ class AudioStreamWriter:
     def flush(self) -> None:
         if self._closed:
             raise ValueError("I/O operation on closed AudioStreamWriter")
-        if self._file is not None:
+        if self._sf_file is not None:
+            self._sf_file.flush()
+        elif self._file is not None:
             self._file.flush()
         elif self._proc is not None and self._proc.stdin is not None:
             self._proc.stdin.flush()
@@ -580,10 +736,28 @@ class AudioStreamWriter:
                     self._write_frames(np.ascontiguousarray(tail.T, dtype=np.float32))
         finally:
             self._closed = True
+            if self._sf_file is not None:
+                sf_file = self._sf_file
+                self._sf_file = None
+                sf_file.close()
             if self._file is not None:
                 f = self._file
                 self._file = None
                 f.close()
+            if (
+                self._clip_guard == "warn"
+                and self._clipped_samples > 0
+                and not self._clip_warned
+            ):
+                self._clip_warned = True
+                peak_db = 20.0 * math.log10(max(1e-12, self._peak_max))
+                warnings.warn(
+                    f"AudioStreamWriter clipped {self._clipped_samples} sample(s) "
+                    f"(peak {peak_db:+.2f} dBFS) writing {self._path.name} "
+                    f"({self._subtype or self._format.value}).",
+                    UserWarning,
+                    stacklevel=2,
+                )
             if self._proc is not None:
                 proc = self._proc
                 self._proc = None

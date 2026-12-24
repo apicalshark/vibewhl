@@ -28,7 +28,7 @@ from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 
 FreezeMode = Literal["source_only", "pre_fader"]
 VALID_FREEZE_MODES: tuple[FreezeMode, ...] = ("source_only", "pre_fader")
-FREEZE_CACHE_VERSION = 2
+FREEZE_CACHE_VERSION = 3
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _FILE_HASH_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming chunks
@@ -309,28 +309,58 @@ def serialize_clip(clip: Any) -> dict[str, Any]:
     }
     if isinstance(clip, PatternClip):
         pat = clip.pattern
+
+        def _serialize_note(n: Any) -> dict[str, Any]:
+            return {
+                "pitch": int(n.pitch),
+                "start_beat": _serialize_value(n.start_beat),
+                "duration_beats": _serialize_value(n.duration_beats),
+                "velocity": int(n.velocity),
+                "channel": int(getattr(n, "channel", 0)),
+                "fine_pitch_cents": _serialize_value(
+                    getattr(n, "fine_pitch_cents", 0.0)
+                ),
+                "pan": _serialize_value(getattr(n, "pan", 0.0)),
+                "slide": bool(getattr(n, "slide", False)),
+                "porta": bool(getattr(n, "porta", False)),
+                "chance": _serialize_value(getattr(n, "chance", 1.0)),
+                "velocity_range": int(getattr(n, "velocity_range", 0)),
+                "mod_x": _serialize_value(getattr(n, "mod_x", 0.5)),
+                "mod_y": _serialize_value(getattr(n, "mod_y", 0.5)),
+                "expression": _serialize_value(getattr(n, "expression", None)),
+            }
+
+        pat_tracks = getattr(pat, "tracks", None) or {}
         base.update(
             {
                 "offset_beats": _serialize_value(getattr(clip, "offset_beats", 0.0)),
                 "follow_chords": bool(getattr(clip, "follow_chords", False)),
+                "follow_key": bool(getattr(clip, "follow_key", False)),
+                "key_mode": str(getattr(clip, "key_mode", "snap")),
                 "loop": bool(getattr(clip, "loop", False)),
                 "transpose": int(getattr(clip, "transpose", 0)),
                 "velocity_scale": _serialize_value(
                     getattr(clip, "velocity_scale", 1.0)
                 ),
+                "gain_db": _serialize_value(getattr(clip, "gain_db", 0.0)),
+                "seed": int(getattr(clip, "seed", 0)),
+                "track_lane": _serialize_value(getattr(clip, "track_lane", None)),
+                "groove": _serialize_value(getattr(clip, "groove", None)),
+                "groove_amount": _serialize_value(getattr(clip, "groove_amount", 1.0)),
+                "groove_quantize": _serialize_value(
+                    getattr(clip, "groove_quantize", 0.0)
+                ),
+                "midi_fx": serialize_midi_fx(getattr(clip, "midi_fx", None)),
                 "pattern_length_beats": _serialize_value(
                     getattr(pat, "length_beats", None)
                 ),
-                "notes": [
-                    {
-                        "pitch": int(n.pitch),
-                        "start_beat": _serialize_value(n.start_beat),
-                        "duration_beats": _serialize_value(n.duration_beats),
-                        "velocity": int(n.velocity),
-                        "channel": int(getattr(n, "channel", 0)),
-                    }
-                    for n in getattr(pat, "notes", [])
-                ],
+                "notes": [_serialize_note(n) for n in getattr(pat, "notes", [])],
+                "tracks": {
+                    str(lane): [_serialize_note(n) for n in lane_notes]
+                    for lane, lane_notes in sorted(pat_tracks.items())
+                }
+                if pat_tracks
+                else {},
                 "cc_events": [
                     {
                         "cc": int(getattr(e, "cc", getattr(e, "controller", 0))),
@@ -344,7 +374,10 @@ def serialize_clip(clip: Any) -> dict[str, Any]:
                 ],
                 "pitch_bends": [
                     {
-                        "value": _serialize_value(getattr(b, "value", 0)),
+                        "semitones": _serialize_value(
+                            getattr(b, "semitones", getattr(b, "value", 0.0))
+                        ),
+                        "bend_range": _serialize_value(getattr(b, "bend_range", 2.0)),
                         "beat": _serialize_value(
                             getattr(b, "beat", getattr(b, "start_beat", 0.0))
                         ),
@@ -366,28 +399,49 @@ def serialize_clip(clip: Any) -> dict[str, Any]:
             source_serialized = _serialize_value(source)
         base.update(
             {
-                "offset_beats": _serialize_value(getattr(clip, "offset_beats", 0.0)),
-                "gain_db": _serialize_value(getattr(clip, "gain_db", 0.0)),
-                "fade_in_sec": _serialize_value(getattr(clip, "fade_in_sec", 0.0)),
-                "fade_out_sec": _serialize_value(getattr(clip, "fade_out_sec", 0.0)),
-                "fade_in_beats": _serialize_value(getattr(clip, "fade_in_beats", 0.0)),
-                "fade_out_beats": _serialize_value(
-                    getattr(clip, "fade_out_beats", 0.0)
-                ),
                 "trim_start_sec": _serialize_value(
                     getattr(clip, "trim_start_sec", 0.0)
                 ),
                 "trim_end_sec": _serialize_value(getattr(clip, "trim_end_sec", None)),
+                "gain_db": _serialize_value(getattr(clip, "gain_db", 0.0)),
+                "pan": _serialize_value(getattr(clip, "pan", 0.0)),
+                "fade_in_ms": _serialize_value(getattr(clip, "fade_in_ms", 2.0)),
+                "fade_out_ms": _serialize_value(getattr(clip, "fade_out_ms", 4.0)),
+                "declick": bool(getattr(clip, "declick", True)),
+                "fade_curve": _serialize_value(getattr(clip, "fade_curve", "cosine")),
+                "stretch_rate": _serialize_value(getattr(clip, "stretch_rate", 1.0)),
+                "reverse": bool(getattr(clip, "reverse", False)),
+                "loop": bool(getattr(clip, "loop", False)),
+                "loop_start_beats": _serialize_value(
+                    getattr(clip, "loop_start_beats", None)
+                ),
+                "loop_end_beats": _serialize_value(
+                    getattr(clip, "loop_end_beats", None)
+                ),
+                "loop_crossfade_ms": _serialize_value(
+                    getattr(clip, "loop_crossfade_ms", 2.0)
+                ),
                 "pitch_semitones": _serialize_value(
                     getattr(clip, "pitch_semitones", 0.0)
                 ),
-                "time_stretch_ratio": _serialize_value(
-                    getattr(clip, "time_stretch_ratio", 1.0)
+                "source_bpm": _serialize_value(getattr(clip, "source_bpm", None)),
+                "tempo_sync": bool(getattr(clip, "tempo_sync", False)),
+                "beat_warp_markers": _serialize_value(
+                    getattr(clip, "beat_warp_markers", None)
                 ),
-                "warp_mode": _serialize_value(getattr(clip, "warp_mode", None)),
+                "follow_tempo": bool(getattr(clip, "follow_tempo", False)),
+                "warp_mode": _serialize_value(getattr(clip, "warp_mode", "complex")),
                 "warp_markers": _serialize_value(getattr(clip, "warp_markers", None)),
-                "reverse": bool(getattr(clip, "reverse", False)),
-                "loop": bool(getattr(clip, "loop", False)),
+                "warp_units": _serialize_value(getattr(clip, "warp_units", "seconds")),
+                "transpose_semitones": _serialize_value(
+                    getattr(clip, "transpose_semitones", 0.0)
+                ),
+                "detune_cents": _serialize_value(getattr(clip, "detune_cents", 0.0)),
+                "formant_shift": _serialize_value(getattr(clip, "formant_shift", None)),
+                "fx": _serialize_value(getattr(clip, "fx", None)),
+                "fx_tail_sec": _serialize_value(getattr(clip, "fx_tail_sec", 0.0)),
+                "gain_envelope": _serialize_value(getattr(clip, "gain_envelope", None)),
+                "pan_envelope": _serialize_value(getattr(clip, "pan_envelope", None)),
                 "source": source_serialized,
             }
         )

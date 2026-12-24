@@ -11,7 +11,7 @@ from __future__ import annotations
 import inspect
 import re
 from collections.abc import Collection
-from typing import Any, get_args
+from typing import Any, ClassVar, get_args
 
 from vibewhl.core.catalog import (
     _param_meta,
@@ -225,6 +225,9 @@ _EFFECT_TAGS: dict[str, tuple[str, list[str]]] = {
 
 def _stage_param_meta(fn: Any, desc: Any) -> list[dict[str, Any]]:
     raw = _param_meta(fn)
+    alias_by_canonical: dict[str, list[str]] = {}
+    for alias, canonical in sorted(getattr(desc, "param_aliases", {}).items()):
+        alias_by_canonical.setdefault(canonical, []).append(alias)
     out: list[dict[str, Any]] = []
     for item in raw:
         pname = item["name"]
@@ -238,12 +241,19 @@ def _stage_param_meta(fn: Any, desc: Any) -> list[dict[str, Any]]:
             continue
         if pname in desc.param_ranges:
             item["range"] = list(desc.param_ranges[pname])
+        item["aliases"] = list(alias_by_canonical.get(pname, []))
         out.append(item)
     return out
 
 
-def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
+def effect_catalog(
+    query: str | None = None,
+    *,
+    include_standalone: bool = False,
+    include_deprecated: bool = False,
+) -> dict[str, dict[str, Any]]:
     """Return structured metadata for every registered FXChain stage, studio chain builder, and standalone processor."""
+    from vibewhl.fx._stage_meta import ParallelFX
     from vibewhl.fx.amp_cab import cabinet_ir, guitar_amp
     from vibewhl.fx.chain import FX_STAGE_REGISTRY, FXChain
     from vibewhl.fx.console import console_strip
@@ -260,6 +270,7 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     from vibewhl.fx.master import (
         MASTER_LOOKS,
         MasterLook,
+        MasterPipeline,
         apply_3band_mbc,
         apply_soft_clipper,
         apply_tape_warmth,
@@ -321,6 +332,13 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "presets": presets,
             "parameters": params,
             "render_parameters": [],
+            "capabilities": {
+                "stream_safe": bool(desc.stream_safe),
+                "supports_sidechain_context": bool(desc.supports_sidechain_context),
+                "sidechain_param": desc.sidechain_param,
+                "has_internal_mix": bool(desc.has_internal_mix),
+            },
+            "param_aliases": dict(desc.param_aliases),
             "description": desc.description,
         }
     extras: list[tuple[str, str, Any, list[str]]] = [
@@ -358,6 +376,8 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
         ("windowed_fx", "utility", windowed_fx, []),
         ("FrequencySplitFX", "routing", FrequencySplitFX, []),
         ("MidSideFX", "routing", MidSideFX, []),
+        ("ParallelFX", "routing", ParallelFX, []),
+        ("MasterPipeline", "mastering", MasterPipeline, sorted(MASTER_LOOKS)),
         ("build_master_chain", "mastering", build_master_chain, sorted(MASTER_LOOKS)),
         (
             "build_master_look_chain",
@@ -373,7 +393,12 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     ]
     for name, category, fn, presets in extras:
         doc = (inspect.getdoc(fn) or "").splitlines()
-        key = f"standalone:{name}" if name in entries else name
+        is_duplicate_stage = name in entries
+        if is_duplicate_stage:
+            entries[name]["standalone_callable"] = f"{fn.__module__}.{fn.__name__}"
+            if not include_standalone:
+                continue
+        key = f"standalone:{name}" if is_duplicate_stage else name
         stage_desc = FX_STAGE_REGISTRY.get(name)
         stage_ranges = dict(stage_desc.param_ranges) if stage_desc is not None else {}
         if name == "soft_clipper" and "mix" not in stage_ranges:
@@ -442,26 +467,29 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
         "render_parameters": [],
         "description": "Named anti-harshness Track/Bus FX chain presets for get_track_chain(name, bpm=...).",
     }
-    entries["get_channel_chain"] = {
-        "name": "get_channel_chain",
-        "kind": "studio_chain_builder",
-        "category": "channel-strip",
-        "tags": ["channel-strip", "preset", "studio-chain"],
-        "presets": sorted(TRACK_CHAIN_PRESETS),
-        "parameters": _param_meta(get_track_chain),
-        "render_parameters": [],
-        "description": "Deprecated alias for get_track_chain(name, bpm=...).",
-    }
-    entries["CHANNEL_CHAIN_PRESETS"] = {
-        "name": "CHANNEL_CHAIN_PRESETS",
-        "kind": "channel_chain_preset",
-        "category": "channel-strip",
-        "tags": ["channel-strip", "preset", "mixing"],
-        "presets": sorted(TRACK_CHAIN_PRESETS),
-        "parameters": _param_meta(get_track_chain),
-        "render_parameters": [],
-        "description": "Deprecated alias for TRACK_CHAIN_PRESETS.",
-    }
+    if include_deprecated:
+        entries["get_channel_chain"] = {
+            "name": "get_channel_chain",
+            "kind": "studio_chain_builder",
+            "category": "channel-strip",
+            "tags": ["channel-strip", "preset", "studio-chain"],
+            "presets": sorted(TRACK_CHAIN_PRESETS),
+            "parameters": _param_meta(get_track_chain),
+            "render_parameters": [],
+            "deprecated": True,
+            "description": "Deprecated alias for get_track_chain(name, bpm=...).",
+        }
+        entries["CHANNEL_CHAIN_PRESETS"] = {
+            "name": "CHANNEL_CHAIN_PRESETS",
+            "kind": "channel_chain_preset",
+            "category": "channel-strip",
+            "tags": ["channel-strip", "preset", "mixing"],
+            "presets": sorted(TRACK_CHAIN_PRESETS),
+            "parameters": _param_meta(get_track_chain),
+            "render_parameters": [],
+            "deprecated": True,
+            "description": "Deprecated alias for TRACK_CHAIN_PRESETS.",
+        }
     entries["master_looks"] = {
         "name": "master_looks",
         "kind": "mastering_preset",
@@ -479,11 +507,17 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
 
 def midi_fx_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     """Return structured metadata for every built-in fluent ``MidiFXChain`` stage builder."""
-    from vibewhl.core.midi_fx import ArpMode, MidiFXChain, QuantizeDirection
+    from vibewhl.core.midi_fx import (
+        ArpMode,
+        MidiFXChain,
+        OutOfRangeMode,
+        QuantizeDirection,
+    )
     from vibewhl.theory.harmony import CHORD_INTERVALS
 
     arp_modes = list(get_args(ArpMode))
     quantize_directions = list(get_args(QuantizeDirection))
+    out_of_range_modes = list(get_args(OutOfRangeMode))
     chord_qualities = sorted(CHORD_INTERVALS)
 
     specs: tuple[tuple[str, str, list[str], list[str], list[str]], ...] = (
@@ -548,6 +582,41 @@ def midi_fx_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "articulation",
             ["midi", "midi_fx", "flam", "grace", "articulation"],
             ["flam"],
+            [],
+        ),
+        (
+            "note_echo",
+            "rhythm",
+            ["midi", "midi_fx", "echo", "delay", "rhythm"],
+            ["echo"],
+            [],
+        ),
+        (
+            "pitch_transpose",
+            "pitch",
+            ["midi", "midi_fx", "transpose", "pitch", "octave"],
+            ["transpose"],
+            out_of_range_modes,
+        ),
+        (
+            "note_filter",
+            "utility",
+            ["midi", "midi_fx", "filter", "range", "channel"],
+            ["filter_notes"],
+            [],
+        ),
+        (
+            "cc_mapper",
+            "modulation",
+            ["midi", "midi_fx", "cc", "controller", "modulation"],
+            ["cc_map"],
+            [],
+        ),
+        (
+            "euclidean_generator",
+            "generative",
+            ["midi", "midi_fx", "euclidean", "rhythm", "generative"],
+            ["euclidean"],
             [],
         ),
     )
@@ -737,3 +806,258 @@ def export_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     if query:
         entries = {k: v for k, v in entries.items() if _matches(v, query)}
     return entries
+
+
+def subsystem_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
+    """Return structured metadata for high-level DAW subsystems and workflows."""
+    from vibewhl.fx.master import DELIVERY_PRESETS
+
+    entries: dict[str, dict[str, Any]] = {
+        "streaming_io": {
+            "name": "streaming_io",
+            "kind": "subsystem",
+            "category": "io",
+            "tags": ["streaming", "chunked", "io", "memory", "soundfile"],
+            "presets": [],
+            "symbols": [
+                "vibewhl.core.streaming.AudioFileReader",
+                "vibewhl.core.streaming.AudioFileWriter",
+                "vibewhl.core.streaming.stream_read_all",
+                "vibewhl.core.streaming.stream_process_file",
+            ],
+            "parameters": [],
+            "description": "Chunked streaming audio file reader, writer, and out-of-core FX processor.",
+        },
+        "track_freeze": {
+            "name": "track_freeze",
+            "kind": "subsystem",
+            "category": "workflow",
+            "tags": ["freeze", "bounce", "cache", "in-place", "session"],
+            "presets": [],
+            "symbols": [
+                "vibewhl.assembly.Session.freeze_track",
+                "vibewhl.assembly.Session.freeze_tracks",
+                "vibewhl.assembly.Session.unfreeze_track",
+                "vibewhl.assembly.Session.bounce_track",
+                "vibewhl.assembly.Session.bounce_in_place",
+            ],
+            "parameters": [],
+            "description": "Content-addressed track freeze caching, topological trigger ordering, and bounce-in-place.",
+        },
+        "transcription": {
+            "name": "transcription",
+            "kind": "subsystem",
+            "category": "analysis",
+            "tags": ["transcription", "audio-to-midi", "pitch", "onset", "midi"],
+            "presets": [],
+            "symbols": [
+                "vibewhl.core.transcription.transcribe_audio",
+                "vibewhl.core.transcription.transcribe_melody",
+                "vibewhl.core.transcription.transcribe_drums",
+            ],
+            "parameters": [],
+            "description": "Audio-to-MIDI note, melody, and drum onset transcription.",
+        },
+        "score_and_dawproject": {
+            "name": "score_and_dawproject",
+            "kind": "subsystem",
+            "category": "interchange",
+            "tags": [
+                "dawproject",
+                "musicxml",
+                "score",
+                "interchange",
+                "export",
+                "import",
+            ],
+            "presets": ["dawproject", "musicxml", "midi"],
+            "symbols": [
+                "vibewhl.assembly.export_dawproject",
+                "vibewhl.assembly.import_dawproject",
+                "vibewhl.core.score.export_musicxml",
+                "vibewhl.core.score.import_musicxml",
+            ],
+            "parameters": [],
+            "description": "DAWproject (.dawproject) and MusicXML/MIDI score import/export interchange.",
+        },
+        "elastic_warp": {
+            "name": "elastic_warp",
+            "kind": "subsystem",
+            "category": "audio",
+            "tags": [
+                "warp",
+                "elastic",
+                "time-stretch",
+                "pitch-shift",
+                "formant",
+                "tempo-sync",
+            ],
+            "presets": ["beats", "seconds"],
+            "symbols": [
+                "vibewhl.core.playlist.AudioClip",
+                "vibewhl.core.playlist.WarpMarker",
+                "vibewhl.core.dsp.time_stretch",
+                "vibewhl.core.dsp.pitch_shift_audio",
+            ],
+            "parameters": [],
+            "description": "Elastic audio time-stretching, beat warp markers, tempo sync, and formant-preserving pitch shifting.",
+        },
+        "hook_registries": {
+            "name": "hook_registries",
+            "kind": "subsystem",
+            "category": "architecture",
+            "tags": ["hooks", "registry", "lazy", "plugins", "architecture"],
+            "presets": ["fx", "instruments", "assets"],
+            "symbols": [
+                "vibewhl.core._hooks.register_hook_bootstrapper",
+                "vibewhl.core._hooks.register_fx_hooks",
+                "vibewhl.core._hooks.register_instrument_hooks",
+                "vibewhl.core._hooks.register_asset_hooks",
+            ],
+            "parameters": [],
+            "description": "Lazy on-demand cross-layer hook registries decoupling Layer 1 core from Layer 2/3 implementations.",
+        },
+        "delivery_presets": {
+            "name": "delivery_presets",
+            "kind": "subsystem",
+            "category": "mastering",
+            "tags": [
+                "delivery",
+                "loudness",
+                "lufs",
+                "true-peak",
+                "mastering",
+                "variants",
+            ],
+            "presets": sorted(DELIVERY_PRESETS),
+            "symbols": [
+                "vibewhl.fx.master.DeliveryPreset",
+                "vibewhl.fx.master.DELIVERY_PRESETS",
+                "vibewhl.fx.master.resolve_delivery_preset",
+                "vibewhl.assembly.MixVariant",
+            ],
+            "parameters": [],
+            "description": "Platform delivery loudness presets (Spotify, Apple Music, YouTube, Club, EBU R128, ATSC A/85, Podcast, CD) and atomic MixVariant renders.",
+        },
+    }
+
+    if query:
+        entries = {k: v for k, v in entries.items() if _matches(v, query)}
+    return entries
+
+
+class CatalogRegistry:
+    """Unified registry aggregating all vibewhl discovery catalogs and their emitted kinds."""
+
+    GROUP_NAMES: ClassVar[tuple[str, ...]] = (
+        "instruments",
+        "effects",
+        "midi_fx",
+        "export",
+        "subsystems",
+    )
+
+    GROUP_ALIASES: ClassVar[dict[str, str]] = {
+        "instrument": "instruments",
+        "instruments": "instruments",
+        "effect": "effects",
+        "effects": "effects",
+        "midi_fx": "midi_fx",
+        "export": "export",
+        "subsystem": "subsystems",
+        "subsystems": "subsystems",
+    }
+
+    GROUP_ENTRY_KINDS: ClassVar[dict[str, tuple[str, ...]]] = {
+        "instruments": ("instrument", "generator"),
+        "effects": CATALOG_EFFECT_KINDS,
+        "midi_fx": ("midi_fx_stage",),
+        "export": (
+            "export_format",
+            "export_config",
+            "export_metadata",
+            "export_function",
+            "dither_mode",
+            "dither_function",
+        ),
+        "subsystems": ("subsystem",),
+    }
+
+    def valid_kinds(self) -> tuple[str, ...]:
+        """Return every valid `--kind` filter value (groups, aliases, and emitted entry kinds)."""
+        ordered: list[str] = ["all"]
+        for alias in self.GROUP_ALIASES:
+            if alias not in ordered:
+                ordered.append(alias)
+        for kinds in self.GROUP_ENTRY_KINDS.values():
+            for kind in kinds:
+                if kind not in ordered:
+                    ordered.append(kind)
+        return tuple(ordered)
+
+    def query(
+        self,
+        query: str | None = None,
+        *,
+        kind: str = "all",
+        include_standalone: bool = False,
+        include_deprecated: bool = False,
+    ) -> dict[str, dict[str, dict[str, Any]]]:
+        """Query all or selected catalog groups, filtering by concrete entry `kind` when requested."""
+        kind_norm = kind.strip().lower()
+        valid = self.valid_kinds()
+        if kind_norm not in valid:
+            raise ValueError(
+                f"Invalid catalog kind {kind!r}. Valid kinds: {', '.join(valid)}"
+            )
+
+        target_group = self.GROUP_ALIASES.get(kind_norm)
+        concrete_kind_group: str | None = None
+        if kind_norm != "all" and target_group is None:
+            for grp, kinds in self.GROUP_ENTRY_KINDS.items():
+                if kind_norm in kinds:
+                    concrete_kind_group = grp
+                    break
+
+        def _want(group: str) -> bool:
+            if kind_norm == "all":
+                return True
+            if target_group is not None:
+                return group == target_group
+            return group == concrete_kind_group
+
+        need_standalone = include_standalone or kind_norm == "standalone"
+        need_deprecated = include_deprecated or kind_norm == "channel_chain_preset"
+
+        out: dict[str, dict[str, dict[str, Any]]] = {
+            "instruments": instrument_catalog(query) if _want("instruments") else {},
+            "effects": (
+                effect_catalog(
+                    query,
+                    include_standalone=need_standalone,
+                    include_deprecated=need_deprecated,
+                )
+                if _want("effects")
+                else {}
+            ),
+            "midi_fx": midi_fx_catalog(query) if _want("midi_fx") else {},
+            "export": export_catalog(query) if _want("export") else {},
+            "subsystems": subsystem_catalog(query) if _want("subsystems") else {},
+        }
+
+        if concrete_kind_group is not None:
+            out[concrete_kind_group] = {
+                k: v
+                for k, v in out[concrete_kind_group].items()
+                if str(v.get("kind", "")).lower() == kind_norm
+            }
+
+        return out
+
+
+_DEFAULT_CATALOG_REGISTRY = CatalogRegistry()
+
+
+def get_catalog_registry() -> CatalogRegistry:
+    """Return the global :class:`CatalogRegistry` singleton."""
+    return _DEFAULT_CATALOG_REGISTRY

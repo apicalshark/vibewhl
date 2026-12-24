@@ -38,10 +38,12 @@ from vibewhl.instruments.parameterized_synths import (
     FMSynth,
     SubtractiveSynth,
 )
+from vibewhl.instruments.physical_synth import PhysicalSynth
 from vibewhl.instruments.rack import InstrumentRack
 from vibewhl.instruments.sampler import BeatSlicer, MultiZoneSampler, SampleInstrument
 from vibewhl.instruments.sfz import SFZInstrument
 from vibewhl.instruments.soundfont import SoundFont
+from vibewhl.instruments.spectral_synth import SpectralSynth
 from vibewhl.instruments.wavetable import WavetableSynth
 
 PlayableInstrument: TypeAlias = (
@@ -58,6 +60,8 @@ PlayableInstrument: TypeAlias = (
     | SubtractiveSynth
     | FMSynth
     | DrawbarOrgan
+    | PhysicalSynth
+    | SpectralSynth
 )
 
 __all__ = [
@@ -156,6 +160,19 @@ def _is_known_bundled_source(source: str, *, kind: PresetKind) -> bool:
         bundled_paths = {p.resolve() for p in starter_patches.values()}
         return Path(source).expanduser().resolve() in bundled_paths
 
+    if kind in ("spectral_synth", "spectral"):
+        if _looks_like_filesystem_path(source):
+            return False
+        from vibewhl.instruments.spectral_synth import SPECTRAL_PRESETS
+
+        if source.strip().lower() in SPECTRAL_PRESETS:
+            return True
+        try:
+            resolve_sample(source)
+            return True
+        except (KeyError, ValueError):
+            return False
+
     if kind == "soundfont":
         if _looks_like_filesystem_path(source):
             return False
@@ -226,6 +243,8 @@ def _validate_preset_paths(
         "sfz",
         "sfz_instrument",
         "soundfont",
+        "spectral_synth",
+        "spectral",
     ):
         return
 
@@ -252,16 +271,17 @@ def _validate_preset_paths(
             )
 
     if kind == "wavetable":
-        wt_b = preset.params.get("wavetable_b")
-        if wt_b is not None and (not isinstance(wt_b, str) or wt_b.strip()):
-            _validate_preset_source(
-                str(wt_b),
-                kind=kind,
-                preset_name=preset.name,
-                field_name="params.wavetable_b",
-                allow_external_paths=allow_external_paths,
-                allowed_root=allowed_root,
-            )
+        for wt_key in ("wavetable_b", "osc2_wavetable"):
+            wt_val = preset.params.get(wt_key)
+            if wt_val is not None and (not isinstance(wt_val, str) or wt_val.strip()):
+                _validate_preset_source(
+                    str(wt_val),
+                    kind=kind,
+                    preset_name=preset.name,
+                    field_name=f"params.{wt_key}",
+                    allow_external_paths=allow_external_paths,
+                    allowed_root=allowed_root,
+                )
 
     if kind == "drum_kit":
         for note_id, src in preset.pads.items():
@@ -360,6 +380,10 @@ _INSTRUMENT_PRESET_BUILDERS: dict[str, _InstrumentPresetBuilder] = {
     "fm_synth": _wrap_simple_builder(FMSynth.from_preset),
     "fm": _wrap_simple_builder(FMSynth.from_preset),
     "drawbar_organ": _wrap_simple_builder(DrawbarOrgan.from_preset),
+    "physical_synth": _wrap_simple_builder(PhysicalSynth.from_preset),
+    "physical": _wrap_simple_builder(PhysicalSynth.from_preset),
+    "spectral_synth": _wrap_path_gated_builder(SpectralSynth.from_preset),
+    "spectral": _wrap_path_gated_builder(SpectralSynth.from_preset),
 }
 
 

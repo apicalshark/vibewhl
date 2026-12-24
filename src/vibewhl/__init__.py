@@ -44,7 +44,33 @@ def _install_llvm_import_guard() -> None:
 
 _install_llvm_import_guard()
 
-logging.getLogger("vibewhl").addHandler(logging.NullHandler())
+_pkg_logger = logging.getLogger("vibewhl")
+_pkg_logger.addHandler(logging.NullHandler())
+
+_BOOTSTRAPPED_DOMAINS: set[str] = set()
+
+
+def _bootstrap_hooks(domain: str) -> None:
+    """Lazily import the owning subpackage to populate ``vibewhl.core._hooks`` on demand."""
+    if domain in _BOOTSTRAPPED_DOMAINS:
+        return
+    if domain not in {"core", "fx", "instruments"}:
+        return
+    _BOOTSTRAPPED_DOMAINS.add(domain)
+    try:
+        if domain == "core":
+            import vibewhl.core
+        elif domain == "fx":
+            import vibewhl.fx
+        elif domain == "instruments":
+            import vibewhl.instruments  # noqa: F401
+    except Exception:
+        _BOOTSTRAPPED_DOMAINS.discard(domain)
+        raise
+
+
+_pkg_logger._hook_bootstrapper = _bootstrap_hooks  # type: ignore[attr-defined]
+
 
 if TYPE_CHECKING:
     __version__: str
@@ -354,7 +380,7 @@ _DEPRECATED_EXPORTS: dict[str, str] = {
     "estimate_pitch_key_tempo": "vibewhl.core",
     "evaluate_modulation_graph": "vibewhl.core",
     "evaluate_modulator": "vibewhl.core",
-    "export_catalog": "vibewhl.core",
+    "export_catalog": "vibewhl.assembly",
     "export_dawproject": "vibewhl.assembly",
     "export_midi": "vibewhl.core",
     "expression_swell": "vibewhl.core",
@@ -393,7 +419,7 @@ _DEPRECATED_EXPORTS: dict[str, str] = {
     "load_wavetable": "vibewhl.instruments",
     "metal_friction_riser": "vibewhl.instruments",
     "mid_side_eq": "vibewhl.fx",
-    "midi_fx_catalog": "vibewhl.core",
+    "midi_fx_catalog": "vibewhl.assembly",
     "mrstft_mel_loss": "vibewhl.core",
     "multiband_compressor": "vibewhl.fx",
     "multiband_imager": "vibewhl.fx",

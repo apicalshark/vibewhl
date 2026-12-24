@@ -79,6 +79,239 @@ _SMS_FUNCTIONS: tuple[str, ...] = (
     "synthesize_sms",
 )
 
+_ENGINE_CAPABILITY_DETAILS: dict[str, dict[str, Any]] = {
+    "Synth": {
+        "polyphonic": True,
+        "jit_compiled": True,
+        "external_assets": False,
+        "per_note_expression": True,
+        "supports_microtuning": True,
+        "supports_velocity_layers": False,
+        "supports_round_robin": False,
+        "supports_layering": False,
+    },
+    "SubtractiveSynth": {
+        "polyphonic": True,
+        "jit_compiled": True,
+        "external_assets": False,
+        "per_note_expression": True,
+        "supports_microtuning": True,
+        "supports_velocity_layers": False,
+        "supports_round_robin": False,
+        "supports_layering": False,
+    },
+    "FMSynth": {
+        "polyphonic": True,
+        "jit_compiled": True,
+        "external_assets": False,
+        "per_note_expression": True,
+        "supports_microtuning": True,
+        "supports_velocity_layers": False,
+        "supports_round_robin": False,
+        "supports_layering": False,
+    },
+    "DrawbarOrgan": {
+        "polyphonic": True,
+        "jit_compiled": True,
+        "external_assets": False,
+        "per_note_expression": True,
+        "supports_microtuning": True,
+        "supports_velocity_layers": False,
+        "supports_round_robin": False,
+        "supports_layering": False,
+    },
+    "PhysicalSynth": {
+        "polyphonic": True,
+        "jit_compiled": True,
+        "external_assets": False,
+        "per_note_expression": True,
+        "supports_microtuning": True,
+        "supports_velocity_layers": False,
+        "supports_round_robin": False,
+        "supports_layering": False,
+    },
+    "SpectralSynth": {
+        "polyphonic": True,
+        "jit_compiled": False,
+        "external_assets": False,
+        "per_note_expression": True,
+        "supports_microtuning": True,
+        "supports_velocity_layers": False,
+        "supports_round_robin": False,
+        "supports_layering": False,
+    },
+    "SoundFont": {
+        "polyphonic": True,
+        "jit_compiled": False,
+        "external_assets": True,
+        "per_note_expression": True,
+        "supports_microtuning": True,
+        "supports_velocity_layers": True,
+        "supports_round_robin": False,
+        "supports_layering": False,
+    },
+    "SFZInstrument": {
+        "polyphonic": True,
+        "jit_compiled": False,
+        "external_assets": True,
+        "per_note_expression": True,
+        "supports_microtuning": True,
+        "supports_velocity_layers": True,
+        "supports_round_robin": True,
+        "supports_layering": False,
+    },
+    "DrumKit": {
+        "polyphonic": True,
+        "jit_compiled": False,
+        "external_assets": False,
+        "per_note_expression": True,
+        "supports_microtuning": False,
+        "supports_velocity_layers": True,
+        "supports_round_robin": True,
+        "supports_layering": True,
+    },
+    "SampleInstrument": {
+        "polyphonic": True,
+        "jit_compiled": False,
+        "external_assets": True,
+        "per_note_expression": True,
+        "supports_microtuning": True,
+        "supports_velocity_layers": False,
+        "supports_round_robin": False,
+        "supports_layering": False,
+    },
+    "MultiZoneSampler": {
+        "polyphonic": True,
+        "jit_compiled": False,
+        "external_assets": True,
+        "per_note_expression": True,
+        "supports_microtuning": True,
+        "supports_velocity_layers": True,
+        "supports_round_robin": True,
+        "supports_layering": True,
+    },
+    "GranularSynth": {
+        "polyphonic": True,
+        "jit_compiled": False,
+        "external_assets": True,
+        "per_note_expression": True,
+        "supports_microtuning": True,
+        "supports_velocity_layers": False,
+        "supports_round_robin": False,
+        "supports_layering": False,
+    },
+    "BeatSlicer": {
+        "polyphonic": True,
+        "jit_compiled": False,
+        "external_assets": True,
+        "per_note_expression": False,
+        "supports_microtuning": False,
+        "supports_velocity_layers": False,
+        "supports_round_robin": False,
+        "supports_layering": False,
+    },
+    "WavetableSynth": {
+        "polyphonic": True,
+        "jit_compiled": False,
+        "external_assets": False,
+        "per_note_expression": True,
+        "supports_microtuning": True,
+        "supports_velocity_layers": False,
+        "supports_round_robin": False,
+        "supports_layering": False,
+    },
+    "InstrumentRack": {
+        "polyphonic": True,
+        "jit_compiled": False,
+        "external_assets": False,
+        "per_note_expression": True,
+        "supports_microtuning": True,
+        "supports_velocity_layers": True,
+        "supports_round_robin": False,
+        "supports_layering": True,
+    },
+    "SFX": {
+        "polyphonic": False,
+        "jit_compiled": True,
+        "external_assets": False,
+        "per_note_expression": False,
+        "supports_microtuning": False,
+        "supports_velocity_layers": False,
+        "supports_round_robin": False,
+        "supports_layering": False,
+    },
+    "Foley": {
+        "polyphonic": False,
+        "jit_compiled": False,
+        "external_assets": False,
+        "per_note_expression": False,
+        "supports_microtuning": False,
+        "supports_velocity_layers": False,
+        "supports_round_robin": False,
+        "supports_layering": False,
+    },
+    "StudioBundle": {
+        "polyphonic": True,
+        "jit_compiled": False,
+        "external_assets": True,
+        "per_note_expression": True,
+        "supports_microtuning": True,
+        "supports_velocity_layers": True,
+        "supports_round_robin": True,
+        "supports_layering": False,
+    },
+    "render_drumsynth": {
+        "polyphonic": False,
+        "jit_compiled": False,
+        "external_assets": False,
+        "per_note_expression": False,
+        "supports_microtuning": False,
+        "supports_velocity_layers": False,
+        "supports_round_robin": False,
+        "supports_layering": False,
+    },
+    "design_sound": {
+        "polyphonic": False,
+        "jit_compiled": False,
+        "external_assets": False,
+        "per_note_expression": False,
+        "supports_microtuning": False,
+        "supports_velocity_layers": False,
+        "supports_round_robin": False,
+        "supports_layering": False,
+    },
+    "render_kicker": {
+        "polyphonic": False,
+        "jit_compiled": False,
+        "external_assets": False,
+        "per_note_expression": False,
+        "supports_microtuning": False,
+        "supports_velocity_layers": False,
+        "supports_round_robin": False,
+        "supports_layering": False,
+    },
+    "render_sfxr": {
+        "polyphonic": False,
+        "jit_compiled": False,
+        "external_assets": False,
+        "per_note_expression": False,
+        "supports_microtuning": False,
+        "supports_velocity_layers": False,
+        "supports_round_robin": False,
+        "supports_layering": False,
+    },
+    "sms_synth": {
+        "polyphonic": False,
+        "jit_compiled": False,
+        "external_assets": False,
+        "per_note_expression": False,
+        "supports_microtuning": False,
+        "supports_velocity_layers": False,
+        "supports_round_robin": False,
+        "supports_layering": False,
+    },
+}
+
 
 def _serialize_specs(specs: Mapping[str, ParameterSpec]) -> dict[str, dict[str, Any]]:
     return {
@@ -131,10 +364,12 @@ class InstrumentRegistry:
             ORGAN_PRESETS,
             SUBTRACTIVE_PRESETS,
         )
+        from vibewhl.instruments.physical_synth import PHYSICAL_PRESETS
         from vibewhl.instruments.sample_library import (
             list_sample_categories,
             list_wavetables,
         )
+        from vibewhl.instruments.spectral_synth import SPECTRAL_PRESETS
 
         return {
             "faust_synths": SYNTH_PRESETS,
@@ -142,6 +377,8 @@ class InstrumentRegistry:
             "subtractive_presets": SUBTRACTIVE_PRESETS,
             "fm_presets": FM_PRESETS,
             "organ_presets": ORGAN_PRESETS,
+            "physical_presets": PHYSICAL_PRESETS,
+            "spectral_presets": SPECTRAL_PRESETS,
             "faust_sfx": SFX_PRESETS,
             "foley": FOLEY_PRESETS,
             "drum_presets": DRUM_PRESETS,
@@ -222,6 +459,8 @@ class InstrumentRegistry:
             FMSynth,
             SubtractiveSynth,
         )
+        from vibewhl.instruments.physical_synth import PHYSICAL_PRESETS, PhysicalSynth
+        from vibewhl.instruments.rack import InstrumentRack
         from vibewhl.instruments.sample_library import (
             list_sample_categories,
             list_samples,
@@ -234,6 +473,7 @@ class InstrumentRegistry:
         )
         from vibewhl.instruments.sfz import SFZInstrument
         from vibewhl.instruments.soundfont import SoundFont
+        from vibewhl.instruments.spectral_synth import SPECTRAL_PRESETS, SpectralSynth
         from vibewhl.instruments.studio import StudioBundle
         from vibewhl.instruments.wavetable import WavetableSynth
 
@@ -241,6 +481,8 @@ class InstrumentRegistry:
         sub_specs = SubtractiveSynth.default_parameter_specs()
         fm_specs = FMSynth.default_parameter_specs()
         organ_specs = DrawbarOrgan.default_parameter_specs()
+        phys_specs = PhysicalSynth.default_parameter_specs()
+        spec_specs = SpectralSynth.default_parameter_specs()
         sf2_specs = SoundFont.default_parameter_specs()
         sfz_specs = SFZInstrument.default_parameter_specs()
         drum_specs = DrumKit.default_parameter_specs()
@@ -406,6 +648,76 @@ class InstrumentRegistry:
                 "parameter_specs": _serialize_specs(organ_specs),
                 "render_kind": "notes",
                 "description": "Parameterized 9-drawbar tonewheel organ Faust synthesizer with key click, 2nd/3rd percussion, vibrato/chorus, and rotary speaker.",
+            },
+            "PhysicalSynth": {
+                "name": "PhysicalSynth",
+                "kind": "instrument",
+                "engine": "faust",
+                "category": "synth",
+                "tags": [
+                    "faust",
+                    "polyphonic",
+                    "synth",
+                    "physical",
+                    "modal",
+                    "karplus-strong",
+                ],
+                "presets": sorted(PHYSICAL_PRESETS),
+                "capabilities": _derive_capabilities(PhysicalSynth.render),
+                "parameters": param_meta(
+                    PhysicalSynth.__init__,
+                    specs=phys_specs,
+                    extra_ranges={
+                        "num_voices": (1.0, None),
+                        "oversample": (1.0, 4.0),
+                    },
+                ),
+                "render_parameters": param_meta(
+                    PhysicalSynth.render,
+                    specs=phys_specs,
+                    extra_ranges={
+                        "duration_beats": (0.0, None),
+                        "duration_seconds": (0.0, None),
+                        "tail_seconds": (0.0, None),
+                        "oversample": (1.0, 4.0),
+                        "slide_time_ms": (0.0, None),
+                    },
+                ),
+                "parameter_specs": _serialize_specs(phys_specs),
+                "render_kind": "notes",
+                "description": "Parameterized exciter + resonator physical-modeling Faust synthesizer (mallet/pluck/bow/breath/noise x string/beam/membrane/plate/tube/modal_bank).",
+            },
+            "SpectralSynth": {
+                "name": "SpectralSynth",
+                "kind": "instrument",
+                "engine": "sms",
+                "category": "synth",
+                "tags": [
+                    "sms",
+                    "spectral",
+                    "additive",
+                    "resynthesis",
+                    "polyphonic",
+                    "synth",
+                ],
+                "presets": sorted(SPECTRAL_PRESETS),
+                "capabilities": _derive_capabilities(SpectralSynth.render),
+                "parameters": param_meta(
+                    SpectralSynth.__init__,
+                    specs=spec_specs,
+                ),
+                "render_parameters": param_meta(
+                    SpectralSynth.render,
+                    specs=spec_specs,
+                    extra_ranges={
+                        "duration_beats": (0.0, None),
+                        "duration_seconds": (0.0, None),
+                        "tail_seconds": (0.0, None),
+                    },
+                ),
+                "parameter_specs": _serialize_specs(spec_specs),
+                "render_kind": "notes",
+                "description": "Polyphonic additive / SMS spectral resynthesis instrument with harmonic/noise mix, tilt, odd/even balance, inharmonicity, formant shift, and time freeze.",
             },
             "SoundFont": {
                 "name": "SoundFont",
@@ -645,7 +957,7 @@ class InstrumentRegistry:
                 ),
                 "parameter_specs": _serialize_specs(wt_specs),
                 "render_kind": "notes",
-                "description": "Polyphonic mipmap wavetable synth with dual-table morph.",
+                "description": "Polyphonic multi-frame mipmap wavetable synth with warp modes, unison, dual oscillators, sub, multi-mode filter, and modulation matrix.",
             },
             "SFX": {
                 "name": "SFX",
@@ -809,7 +1121,38 @@ class InstrumentRegistry:
                 "render_kind": "resynthesis",
                 "description": "Spectral Modeling Synthesis (sinusoidal + stochastic FFT resynthesis).",
             },
+            "InstrumentRack": {
+                "name": "InstrumentRack",
+                "kind": "instrument",
+                "engine": "rack",
+                "category": "rack",
+                "tags": ["rack", "layer", "split", "velocity", "selector", "composite"],
+                "presets": [],
+                "capabilities": _derive_capabilities(InstrumentRack.render),
+                "parameters": param_meta(
+                    InstrumentRack.__init__,
+                    extra_ranges={
+                        "selector": (0.0, 127.0),
+                        "gain_db": (-60.0, 24.0),
+                    },
+                ),
+                "render_parameters": param_meta(
+                    InstrumentRack.render,
+                    extra_ranges={
+                        "duration_beats": (0.0, None),
+                        "duration_seconds": (0.0, None),
+                        "tail_seconds": (0.0, None),
+                    },
+                ),
+                "parameter_specs": _serialize_specs(
+                    getattr(InstrumentRack, "default_parameter_specs", dict)()
+                ),
+                "render_kind": "notes",
+                "description": "Composite multi-layer instrument rack with key/velocity splits, chain selector, and per-layer FX.",
+            },
         }
+        for key, entry in entries.items():
+            entry["capability_details"] = dict(_ENGINE_CAPABILITY_DETAILS.get(key, {}))
         if query:
             entries = {k: v for k, v in entries.items() if _matches(v, query)}
         return entries

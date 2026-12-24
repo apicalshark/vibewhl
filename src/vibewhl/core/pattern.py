@@ -9,13 +9,16 @@ value transforms returning new Patterns; the source Pattern is unchanged
 from __future__ import annotations
 
 import copy
+import math
 import warnings
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent
+from vibewhl.theory.harmony import Key
 
 _NOTE_FIELDS = {
     "pitch",
@@ -684,6 +687,650 @@ class Pattern:
         return self._spawn(
             notes=_res(self.notes),
             tracks={k: _res(v) for k, v in self.tracks.items()},
+        )
+
+    # -- Ableton Live 12 / FL Studio style MIDI transformations -------------
+
+    @staticmethod
+    def _coerce_key(key: Key | str, mode: str = "major") -> Key:
+        if isinstance(key, Key):
+            return key
+        raw = str(key).strip()
+        parts = raw.split(None, 1)
+        if len(parts) == 2:
+            return Key(parts[0], parts[1])
+        return Key(raw, mode)
+
+    @staticmethod
+    def _scale_pitches_for_key(k: Key) -> list[int]:
+        pcs = set(k.pitch_classes)
+        return [p for p in range(128) if (p % 12) in pcs]
+
+    @staticmethod
+    def _diatonic_shift_pitch(pitch: int, steps: int, scale_pitches: list[int]) -> int:
+        if not scale_pitches:
+            return max(0, min(127, int(pitch) + int(steps)))
+        idx = min(
+            range(len(scale_pitches)),
+            key=lambda i: (abs(scale_pitches[i] - pitch), scale_pitches[i]),
+        )
+        new_idx = max(0, min(len(scale_pitches) - 1, idx + int(steps)))
+        return int(scale_pitches[new_idx])
+
+    def transpose_diatonic(
+        self,
+        steps: int,
+        key: Key | str,
+        *,
+        mode: str = "major",
+    ) -> Pattern:
+        """Shift note pitches by ``steps`` scale degrees within ``key``."""
+        if isinstance(steps, bool) or not isinstance(steps, int):
+            raise TypeError(f"transpose_diatonic steps must be int, got {steps!r}")
+        resolved_key = self._coerce_key(key, mode)
+        scale_pitches = self._scale_pitches_for_key(resolved_key)
+
+        def _shift(src: list[NoteEvent]) -> list[NoteEvent]:
+            return [
+                n.model_copy(
+                    deep=True,
+                    update={
+                        "pitch": self._diatonic_shift_pitch(
+                            n.pitch, steps, scale_pitches
+                        )
+                    },
+                )
+                for n in src
+            ]
+
+        return self._spawn(
+            notes=_shift(self.notes),
+            tracks={k: _shift(v) for k, v in self.tracks.items()},
+        )
+
+    def invert(
+        self,
+        axis: int | None = None,
+        *,
+        key: Key | str | None = None,
+        mode: str = "major",
+    ) -> Pattern:
+        """Reflect note pitches around ``axis`` (chromatically, or diatonically if ``key`` is given)."""
+        if axis is not None and (
+            isinstance(axis, bool) or not isinstance(axis, int) or not 0 <= axis <= 127
+        ):
+            raise ValueError(f"invert axis must be int in 0..127 or None, got {axis!r}")
+        scale_pitches = (
+            self._scale_pitches_for_key(self._coerce_key(key, mode))
+            if key is not None
+            else None
+        )
+
+        def _inv(src: list[NoteEvent]) -> list[NoteEvent]:
+            if not src:
+                return []
+            pivot = (
+                int(axis)
+                if axis is not None
+                else round(
+                    0.5 * (min(n.pitch for n in src) + max(n.pitch for n in src))
+                )
+            )
+            out: list[NoteEvent] = []
+            if scale_pitches is not None:
+                pivot_idx = min(
+                    range(len(scale_pitches)),
+                    key=lambda i: (abs(scale_pitches[i] - pivot), scale_pitches[i]),
+                )
+                for n in src:
+                    n_idx = min(
+                        range(len(scale_pitches)),
+                        key=lambda i: (
+                            abs(scale_pitches[i] - n.pitch),
+                            scale_pitches[i],
+                        ),
+                    )
+                    reflected_idx = max(
+                        0, min(len(scale_pitches) - 1, 2 * pivot_idx - n_idx)
+                    )
+                    out.append(
+                        n.model_copy(
+                            deep=True,
+                            update={"pitch": int(scale_pitches[reflected_idx])},
+                        )
+                    )
+            else:
+                for n in src:
+                    new_pitch = max(0, min(127, 2 * pivot - n.pitch))
+                    out.append(
+                        n.model_copy(deep=True, update={"pitch": int(new_pitch)})
+                    )
+            return out
+
+        return self._spawn(
+            notes=_inv(self.notes),
+            tracks={k: _inv(v) for k, v in self.tracks.items()},
+        )
+
+    def reverse(self, *, include_cc: bool = True) -> Pattern:
+        """Mirror note timings (and optionally CC/pitch-bend events) within the pattern span."""
+        span = float(self.end_beat)
+        if span <= 0.0:
+            return self.clone()
+
+        def _rev_notes(src: list[NoteEvent]) -> list[NoteEvent]:
+            out: list[NoteEvent] = []
+            for n in src:
+                new_start = max(
+                    0.0, span - (float(n.start_beat) + float(n.duration_beats))
+                )
+                out.append(
+                    n.model_copy(deep=True, update={"start_beat": float(new_start)})
+                )
+            out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+            return out
+
+        if include_cc:
+            rev_cc = sorted(
+                (
+                    e.model_copy(
+                        deep=True, update={"beat": max(0.0, span - float(e.beat))}
+                    )
+                    for e in self.cc_events
+                ),
+                key=lambda e: (e.beat, e.channel, e.controller),
+            )
+            rev_bends = sorted(
+                (
+                    e.model_copy(
+                        deep=True, update={"beat": max(0.0, span - float(e.beat))}
+                    )
+                    for e in self.pitch_bends
+                ),
+                key=lambda e: (e.beat, e.channel),
+            )
+        else:
+            rev_cc = [e.model_copy(deep=True) for e in self.cc_events]
+            rev_bends = [e.model_copy(deep=True) for e in self.pitch_bends]
+
+        return self._spawn(
+            notes=_rev_notes(self.notes),
+            tracks={k: _rev_notes(v) for k, v in self.tracks.items()},
+            cc_events=rev_cc,
+            pitch_bends=rev_bends,
+        )
+
+    def legato(
+        self,
+        *,
+        overlap_beats: float = 0.0,
+        max_gap_beats: float | None = None,
+    ) -> Pattern:
+        """Extend each note's duration to the next note onset (plus ``overlap_beats``)."""
+        ov = float(overlap_beats)
+        if not math.isfinite(ov):
+            raise ValueError(
+                f"legato overlap_beats must be finite, got {overlap_beats!r}"
+            )
+        if max_gap_beats is not None:
+            mg = float(max_gap_beats)
+            if not math.isfinite(mg) or mg < 0.0:
+                raise ValueError(
+                    f"legato max_gap_beats must be >= 0 or None, got {max_gap_beats!r}"
+                )
+        else:
+            mg = None
+
+        def _leg(src: list[NoteEvent]) -> list[NoteEvent]:
+            if not src:
+                return []
+            ordered = sorted(src, key=lambda e: (e.start_beat, e.pitch, e.channel))
+            # Collect unique onset times so simultaneous chord notes extend to the next chord onset
+            onsets = sorted({float(n.start_beat) for n in ordered})
+            out: list[NoteEvent] = []
+            for n in ordered:
+                cur_start = float(n.start_beat)
+                next_onset: float | None = None
+                for t in onsets:
+                    if t > cur_start + 1e-9:
+                        next_onset = t
+                        break
+                if next_onset is None:
+                    out.append(n.model_copy(deep=True))
+                    continue
+                gap = next_onset - (cur_start + float(n.duration_beats))
+                if mg is not None and gap > mg + 1e-9:
+                    out.append(n.model_copy(deep=True))
+                    continue
+                new_dur = max(1e-6, (next_onset - cur_start) + ov)
+                out.append(
+                    n.model_copy(deep=True, update={"duration_beats": float(new_dur)})
+                )
+            return out
+
+        return self._spawn(
+            notes=_leg(self.notes),
+            tracks={k: _leg(v) for k, v in self.tracks.items()},
+        )
+
+    def stretch(self, factor: float, *, include_cc: bool = True) -> Pattern:
+        """Linearly scale note start times, durations, and pattern length by ``factor``."""
+        f = float(factor)
+        if not math.isfinite(f) or f <= 0.0:
+            raise ValueError(f"stretch factor must be > 0, got {factor!r}")
+
+        def _st(src: list[NoteEvent]) -> list[NoteEvent]:
+            return [
+                n.model_copy(
+                    deep=True,
+                    update={
+                        "start_beat": max(0.0, float(n.start_beat) * f),
+                        "duration_beats": max(1e-6, float(n.duration_beats) * f),
+                    },
+                )
+                for n in src
+            ]
+
+        cc = (
+            [
+                e.model_copy(deep=True, update={"beat": max(0.0, float(e.beat) * f)})
+                for e in self.cc_events
+            ]
+            if include_cc
+            else [e.model_copy(deep=True) for e in self.cc_events]
+        )
+        bends = (
+            [
+                e.model_copy(deep=True, update={"beat": max(0.0, float(e.beat) * f)})
+                for e in self.pitch_bends
+            ]
+            if include_cc
+            else [e.model_copy(deep=True) for e in self.pitch_bends]
+        )
+        new_len = (
+            float(self.length_beats) * f if self.length_beats is not None else None
+        )
+        return self._spawn(
+            notes=_st(self.notes),
+            tracks={k: _st(v) for k, v in self.tracks.items()},
+            length_beats=new_len,
+            cc_events=cc,
+            pitch_bends=bends,
+        )
+
+    def time_warp(
+        self,
+        curve: Callable[[float], float] | Sequence[tuple[float, float]],
+        *,
+        include_cc: bool = True,
+    ) -> Pattern:
+        """Remap note timings through a monotonic normalized warp curve ``[0, 1] -> [0, 1]``."""
+        span = float(self.end_beat)
+        if span <= 0.0:
+            return self.clone()
+
+        if callable(curve):
+            warp_fn = curve
+        else:
+            pts = sorted((float(x), float(y)) for x, y in curve)
+            if len(pts) < 2:
+                raise ValueError(
+                    "time_warp breakpoint curve requires at least 2 points"
+                )
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            if any(not (math.isfinite(x) and math.isfinite(y)) for x, y in pts):
+                raise ValueError("time_warp curve points must be finite")
+            if any(xs[i + 1] <= xs[i] for i in range(len(xs) - 1)):
+                raise ValueError(
+                    "time_warp curve x coordinates must be strictly increasing"
+                )
+            if any(ys[i + 1] < ys[i] for i in range(len(ys) - 1)):
+                raise ValueError("time_warp curve y coordinates must be non-decreasing")
+
+            def warp_fn(u: float) -> float:
+                return float(np.interp(u, xs, ys))
+
+        # Quick monotonicity sanity check on [0, 1]
+        probes = [warp_fn(i / 8.0) for i in range(9)]
+        if any(not math.isfinite(v) for v in probes):
+            raise ValueError("time_warp curve returned non-finite value")
+        if any(probes[i + 1] < probes[i] - 1e-9 for i in range(len(probes) - 1)):
+            raise ValueError("time_warp curve must be monotonically non-decreasing")
+
+        def _map_beat(b: float) -> float:
+            u = max(0.0, min(1.0, float(b) / span))
+            return max(0.0, float(warp_fn(u)) * span)
+
+        def _warp_notes(src: list[NoteEvent]) -> list[NoteEvent]:
+            out: list[NoteEvent] = []
+            for n in src:
+                s0 = _map_beat(float(n.start_beat))
+                s1 = _map_beat(float(n.start_beat) + float(n.duration_beats))
+                dur = max(1e-6, s1 - s0)
+                out.append(
+                    n.model_copy(
+                        deep=True,
+                        update={"start_beat": float(s0), "duration_beats": float(dur)},
+                    )
+                )
+            out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+            return out
+
+        cc = (
+            sorted(
+                (
+                    e.model_copy(deep=True, update={"beat": _map_beat(float(e.beat))})
+                    for e in self.cc_events
+                ),
+                key=lambda e: (e.beat, e.channel, e.controller),
+            )
+            if include_cc
+            else [e.model_copy(deep=True) for e in self.cc_events]
+        )
+        bends = (
+            sorted(
+                (
+                    e.model_copy(deep=True, update={"beat": _map_beat(float(e.beat))})
+                    for e in self.pitch_bends
+                ),
+                key=lambda e: (e.beat, e.channel),
+            )
+            if include_cc
+            else [e.model_copy(deep=True) for e in self.pitch_bends]
+        )
+        return self._spawn(
+            notes=_warp_notes(self.notes),
+            tracks={k: _warp_notes(v) for k, v in self.tracks.items()},
+            cc_events=cc,
+            pitch_bends=bends,
+        )
+
+    def strum(
+        self,
+        spread_beats: float,
+        *,
+        direction: Literal["up", "down", "alternate", "random"] = "up",
+        velocity_curve: float = 1.0,
+        chord_window_beats: float = 1e-4,
+        seed: int = 0,
+    ) -> Pattern:
+        """Stagger simultaneous chord notes in time and velocity."""
+        spread = float(spread_beats)
+        if not math.isfinite(spread) or spread < 0.0:
+            raise ValueError(f"strum spread_beats must be >= 0, got {spread_beats!r}")
+        if direction not in ("up", "down", "alternate", "random"):
+            raise ValueError(
+                f"Unknown strum direction {direction!r}. Valid: up, down, alternate, random"
+            )
+        vc = float(velocity_curve)
+        if not math.isfinite(vc) or vc <= 0.0:
+            raise ValueError(
+                f"strum velocity_curve must be > 0, got {velocity_curve!r}"
+            )
+        win = max(0.0, float(chord_window_beats))
+        rng = np.random.default_rng(int(seed))
+
+        def _strum_lane(src: list[NoteEvent]) -> list[NoteEvent]:
+            if not src:
+                return []
+            ordered = sorted(src, key=lambda e: (e.start_beat, e.pitch, e.channel))
+            # Group simultaneous notes within chord_window_beats
+            groups: list[list[NoteEvent]] = []
+            for n in ordered:
+                if (
+                    groups
+                    and abs(float(n.start_beat) - float(groups[-1][0].start_beat))
+                    <= win
+                ):
+                    groups[-1].append(n)
+                else:
+                    groups.append([n])
+
+            out: list[NoteEvent] = []
+            for g_idx, grp in enumerate(groups):
+                if len(grp) == 1:
+                    out.append(grp[0].model_copy(deep=True))
+                    continue
+                if direction == "up":
+                    seq = sorted(grp, key=lambda e: e.pitch)
+                elif direction == "down":
+                    seq = sorted(grp, key=lambda e: -e.pitch)
+                elif direction == "alternate":
+                    seq = sorted(
+                        grp, key=lambda e: e.pitch if g_idx % 2 == 0 else -e.pitch
+                    )
+                else:
+                    perm = rng.permutation(len(grp))
+                    seq = [grp[int(i)] for i in perm]
+
+                count = len(seq)
+                for idx, n in enumerate(seq):
+                    frac = idx / (count - 1)
+                    offset = spread * frac
+                    new_start = max(0.0, float(n.start_beat) + offset)
+                    new_dur = max(1e-6, float(n.duration_beats) - offset)
+                    vel_scale = 1.0 + (vc - 1.0) * frac
+                    new_vel = max(1, min(127, round(float(n.velocity) * vel_scale)))
+                    out.append(
+                        n.model_copy(
+                            deep=True,
+                            update={
+                                "start_beat": float(new_start),
+                                "duration_beats": float(new_dur),
+                                "velocity": int(new_vel),
+                            },
+                        )
+                    )
+            out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+            return out
+
+        return self._spawn(
+            notes=_strum_lane(self.notes),
+            tracks={k: _strum_lane(v) for k, v in self.tracks.items()},
+        )
+
+    def ornament(
+        self,
+        kind: Literal[
+            "grace", "trill", "mordent", "upper_mordent", "lower_mordent", "turn"
+        ] = "grace",
+        *,
+        key: Key | str | None = None,
+        mode: str = "major",
+        step_beats: float = 0.0625,
+        interval: int = 1,
+        velocity_scale: float = 0.75,
+    ) -> Pattern:
+        """Add deterministic melodic ornaments (grace notes, trills, mordents, turns)."""
+        valid_kinds = (
+            "grace",
+            "trill",
+            "mordent",
+            "upper_mordent",
+            "lower_mordent",
+            "turn",
+        )
+        if kind not in valid_kinds:
+            raise ValueError(
+                f"Unknown ornament kind {kind!r}. Valid: {', '.join(valid_kinds)}"
+            )
+        step = float(step_beats)
+        if not math.isfinite(step) or step <= 0.0:
+            raise ValueError(f"ornament step_beats must be > 0, got {step_beats!r}")
+        vscale = float(velocity_scale)
+        if not math.isfinite(vscale) or vscale <= 0.0:
+            raise ValueError(
+                f"ornament velocity_scale must be > 0, got {velocity_scale!r}"
+            )
+        scale_pitches = (
+            self._scale_pitches_for_key(self._coerce_key(key, mode))
+            if key is not None
+            else None
+        )
+
+        def _neighbor(pitch: int, delta: int) -> int:
+            if scale_pitches is not None:
+                return self._diatonic_shift_pitch(pitch, delta, scale_pitches)
+            return max(0, min(127, int(pitch) + int(delta)))
+
+        def _orn_lane(src: list[NoteEvent]) -> list[NoteEvent]:
+            out: list[NoteEvent] = []
+            for n in src:
+                start = float(n.start_beat)
+                dur = float(n.duration_beats)
+                orn_vel = max(1, min(127, round(float(n.velocity) * vscale)))
+                upper = _neighbor(n.pitch, abs(int(interval)))
+                lower = _neighbor(n.pitch, -abs(int(interval)))
+                if kind == "grace":
+                    g_dur = min(step, max(1e-4, dur * 0.5))
+                    g_start = max(0.0, start - g_dur)
+                    grace_pitch = _neighbor(n.pitch, -int(interval))
+                    out.append(
+                        n.model_copy(
+                            deep=True,
+                            update={
+                                "pitch": grace_pitch,
+                                "start_beat": float(g_start),
+                                "duration_beats": float(g_dur * 0.95),
+                                "velocity": int(orn_vel),
+                            },
+                        )
+                    )
+                    out.append(n.model_copy(deep=True))
+                elif kind == "trill":
+                    t = start
+                    end = start + dur
+                    toggle = False
+                    while t < end - 1e-9:
+                        seg = min(step, end - t)
+                        out.append(
+                            n.model_copy(
+                                deep=True,
+                                update={
+                                    "pitch": upper if toggle else n.pitch,
+                                    "start_beat": float(t),
+                                    "duration_beats": float(max(1e-6, seg * 0.95)),
+                                    "velocity": int(orn_vel if toggle else n.velocity),
+                                },
+                            )
+                        )
+                        t += step
+                        toggle = not toggle
+                elif kind in ("mordent", "upper_mordent", "lower_mordent"):
+                    neighbor = lower if kind == "lower_mordent" else upper
+                    seg = min(step, dur / 3.0)
+                    rem = max(1e-6, dur - 2.0 * seg)
+                    out.append(
+                        n.model_copy(
+                            deep=True,
+                            update={
+                                "pitch": n.pitch,
+                                "start_beat": float(start),
+                                "duration_beats": float(max(1e-6, seg * 0.95)),
+                                "velocity": int(n.velocity),
+                            },
+                        )
+                    )
+                    out.append(
+                        n.model_copy(
+                            deep=True,
+                            update={
+                                "pitch": neighbor,
+                                "start_beat": float(start + seg),
+                                "duration_beats": float(max(1e-6, seg * 0.95)),
+                                "velocity": int(orn_vel),
+                            },
+                        )
+                    )
+                    out.append(
+                        n.model_copy(
+                            deep=True,
+                            update={
+                                "pitch": n.pitch,
+                                "start_beat": float(start + 2.0 * seg),
+                                "duration_beats": float(rem),
+                                "velocity": int(n.velocity),
+                            },
+                        )
+                    )
+                else:  # turn: upper -> main -> lower -> main
+                    seg = min(step, dur / 4.0)
+                    rem = max(1e-6, dur - 3.0 * seg)
+                    pitches = (upper, n.pitch, lower, n.pitch)
+                    for idx, p in enumerate(pitches):
+                        d = rem if idx == 3 else max(1e-6, seg * 0.95)
+                        out.append(
+                            n.model_copy(
+                                deep=True,
+                                update={
+                                    "pitch": int(p),
+                                    "start_beat": float(start + idx * seg),
+                                    "duration_beats": float(d),
+                                    "velocity": int(
+                                        n.velocity if idx == 3 else orn_vel
+                                    ),
+                                },
+                            )
+                        )
+            out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+            return out
+
+        return self._spawn(
+            notes=_orn_lane(self.notes),
+            tracks={k: _orn_lane(v) for k, v in self.tracks.items()},
+        )
+
+    def recombine(
+        self,
+        mode: Literal["pitch", "rhythm", "velocity", "all"] = "pitch",
+        *,
+        seed: int = 0,
+    ) -> Pattern:
+        """Deterministically permute pitch, rhythm, or velocity sequences across notes."""
+        if mode not in ("pitch", "rhythm", "velocity", "all"):
+            raise ValueError(
+                f"Unknown recombine mode {mode!r}. Valid: pitch, rhythm, velocity, all"
+            )
+        rng = np.random.default_rng(int(seed))
+
+        def _rec(src: list[NoteEvent]) -> list[NoteEvent]:
+            n_notes = len(src)
+            if n_notes <= 1:
+                return [e.model_copy(deep=True) for e in src]
+            ordered = sorted(src, key=lambda e: (e.start_beat, e.pitch, e.channel))
+            pitches = [e.pitch for e in ordered]
+            rhythms = [(float(e.start_beat), float(e.duration_beats)) for e in ordered]
+            vels = [e.velocity for e in ordered]
+
+            if mode in ("pitch", "all"):
+                perm = rng.permutation(n_notes)
+                pitches = [pitches[int(i)] for i in perm]
+            if mode in ("rhythm", "all"):
+                perm = rng.permutation(n_notes)
+                rhythms = [rhythms[int(i)] for i in perm]
+            if mode in ("velocity", "all"):
+                perm = rng.permutation(n_notes)
+                vels = [vels[int(i)] for i in perm]
+
+            out = [
+                e.model_copy(
+                    deep=True,
+                    update={
+                        "pitch": max(0, min(127, int(pitches[i]))),
+                        "start_beat": max(0.0, float(rhythms[i][0])),
+                        "duration_beats": max(1e-6, float(rhythms[i][1])),
+                        "velocity": max(1, min(127, int(vels[i]))),
+                    },
+                )
+                for i, e in enumerate(ordered)
+            ]
+            out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+            return out
+
+        return self._spawn(
+            notes=_rec(self.notes),
+            tracks={k: _rec(v) for k, v in self.tracks.items()},
         )
 
     # -- generators ---------------------------------------------------------

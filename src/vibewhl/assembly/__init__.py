@@ -6,9 +6,53 @@ Imports downward from ``theory``, ``core``, ``fx``, ``instruments``, and ``asset
 from __future__ import annotations
 
 import importlib
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vibewhl.assembly._hooks import register_dawproject_handlers
+
+if TYPE_CHECKING:
+    from vibewhl.assembly.catalog import (
+        CatalogRegistry,
+        effect_catalog,
+        export_catalog,
+        get_catalog_registry,
+        instrument_catalog,
+        midi_fx_catalog,
+        soundbank_catalog,
+        subsystem_catalog,
+    )
+    from vibewhl.assembly.dawproject import (
+        export_dawproject,
+        import_dawproject,
+    )
+    from vibewhl.assembly.presets import (
+        build_fx_chain_from_preset,
+        build_instrument_from_preset,
+        build_midi_fx_chain_from_preset,
+        preset_from_fx_chain,
+        preset_from_instrument,
+    )
+    from vibewhl.assembly.registry import (
+        InstrumentRegistry,
+        get_instrument_registry,
+    )
+    from vibewhl.assembly.session import (
+        Bus,
+        MixVariant,
+        ModulationRoute,
+        PreviewResult,
+        RenderBundle,
+        RenderPlan,
+        RenderProgressEvent,
+        SendRoute,
+        Session,
+        SidechainRoute,
+        Track,
+        ValidationIssue,
+        ValidationReport,
+        VCAGroup,
+    )
+    from vibewhl.assembly.workflow import create_studio_session
 
 
 def _lazy_export_dawproject(*args: Any, **kwargs: Any) -> Any:
@@ -27,10 +71,14 @@ register_dawproject_handlers(_lazy_export_dawproject, _lazy_import_dawproject)
 
 _LAZY_IMPORTS: dict[str, str] = {
     "Bus": "vibewhl.assembly.session",
+    "CatalogRegistry": "vibewhl.assembly.catalog",
     "InstrumentRegistry": "vibewhl.assembly.registry",
+    "MixVariant": "vibewhl.assembly.session",
     "ModulationRoute": "vibewhl.assembly.session",
     "PreviewResult": "vibewhl.assembly.session",
     "RenderBundle": "vibewhl.assembly.session",
+    "RenderPlan": "vibewhl.assembly.session",
+    "RenderProgressEvent": "vibewhl.assembly.session",
     "SendRoute": "vibewhl.assembly.session",
     "Session": "vibewhl.assembly.session",
     "SidechainRoute": "vibewhl.assembly.session",
@@ -43,21 +91,29 @@ _LAZY_IMPORTS: dict[str, str] = {
     "build_midi_fx_chain_from_preset": "vibewhl.assembly.presets",
     "create_studio_session": "vibewhl.assembly.workflow",
     "effect_catalog": "vibewhl.assembly.catalog",
+    "export_catalog": "vibewhl.assembly.catalog",
     "export_dawproject": "vibewhl.assembly.dawproject",
+    "get_catalog_registry": "vibewhl.assembly.catalog",
     "get_instrument_registry": "vibewhl.assembly.registry",
     "import_dawproject": "vibewhl.assembly.dawproject",
     "instrument_catalog": "vibewhl.assembly.catalog",
+    "midi_fx_catalog": "vibewhl.assembly.catalog",
     "preset_from_fx_chain": "vibewhl.assembly.presets",
     "preset_from_instrument": "vibewhl.assembly.presets",
     "soundbank_catalog": "vibewhl.assembly.catalog",
+    "subsystem_catalog": "vibewhl.assembly.catalog",
 }
 
 __all__ = [
     "Bus",
+    "CatalogRegistry",
     "InstrumentRegistry",
+    "MixVariant",
     "ModulationRoute",
     "PreviewResult",
     "RenderBundle",
+    "RenderPlan",
+    "RenderProgressEvent",
     "SendRoute",
     "Session",
     "SidechainRoute",
@@ -70,13 +126,17 @@ __all__ = [
     "build_midi_fx_chain_from_preset",
     "create_studio_session",
     "effect_catalog",
+    "export_catalog",
     "export_dawproject",
+    "get_catalog_registry",
     "get_instrument_registry",
     "import_dawproject",
     "instrument_catalog",
+    "midi_fx_catalog",
     "preset_from_fx_chain",
     "preset_from_instrument",
     "soundbank_catalog",
+    "subsystem_catalog",
 ]
 
 

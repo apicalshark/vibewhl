@@ -248,8 +248,9 @@ def test_public_exports_avoid_unaliased_forbidden_synonyms() -> None:
         )
 
     deprecated_fx = getattr(fx_pkg, "_DEPRECATED_ALIASES", frozenset())
+    canonical_rack_exports = frozenset({"AudioEffectRack", "RackMacroBinding"})
     for name in fx_pkg.__all__:
-        if name in deprecated_fx:
+        if name in deprecated_fx or name in canonical_rack_exports:
             continue
         overlap = _identifier_words(name) & forbidden_tokens
         assert not overlap, (

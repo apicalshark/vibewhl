@@ -24,16 +24,25 @@ from __future__ import annotations
 import inspect
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from vibewhl.core._rack_primitives import (
+    _MACRO_NAME_SET,
+    MACRO_NAMES,
+    MacroBinding,
+    _normalize_fade_margin,
+    _normalize_macro_name,
+    _normalize_midi_range,
+    _split_fx_target,
+    _zone_gain,
+    _zone_gain_array,
+)
 from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.midi_fx import MidiFXChain
-from vibewhl.core.modulation import MacroRoute
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
-from vibewhl.fx.chain import FXChain
 from vibewhl.instruments.protocol import (
     ExpressiveInstrumentMixin,
     InstrumentProtocol,
@@ -42,254 +51,19 @@ from vibewhl.instruments.protocol import (
 
 if TYPE_CHECKING:
     from vibewhl.core.presets import Preset
+    from vibewhl.fx.chain import FXChain
 
-MACRO_NAMES: tuple[str, ...] = tuple(f"macro_{i}" for i in range(1, 9))
-_MACRO_NAME_SET: frozenset[str] = frozenset(MACRO_NAMES)
-
-
-def _normalize_macro_name(macro: str | int) -> str:
-    """Normalize ``1..8`` or ``'macro_1'..'macro_8'`` to canonical macro slot name."""
-    if isinstance(macro, bool):
-        raise TypeError(f"Invalid macro slot {macro!r}; expected macro_1..macro_8")
-    if isinstance(macro, (int, np.integer)):
-        idx = int(macro)
-        if 1 <= idx <= 8:
-            return f"macro_{idx}"
-        raise ValueError(f"Macro index out of range: {idx} (expected 1..8)")
-    raw = str(macro).strip().lower()
-    if raw in _MACRO_NAME_SET:
-        return raw
-    if raw.isdigit():
-        idx = int(raw)
-        if 1 <= idx <= 8:
-            return f"macro_{idx}"
-    raise ValueError(
-        f"Invalid macro slot {macro!r}; expected one of {', '.join(MACRO_NAMES)}"
-    )
-
-
-def _normalize_midi_range(
-    value: tuple[int, int] | Sequence[int],
-    field_name: str,
-) -> tuple[int, int]:
-    """Validate and normalize an inclusive ``(low, high)`` MIDI range in ``0..127``."""
-    if not isinstance(value, (tuple, list)) or len(value) != 2:
-        raise ValueError(f"{field_name} must be a 2-tuple (low, high), got {value!r}")
-    lo_raw, hi_raw = value
-    if isinstance(lo_raw, bool) or isinstance(hi_raw, bool):
-        raise TypeError(
-            f"{field_name} bounds must be integers in 0..127, got {value!r}"
-        )
-    lo = int(lo_raw)
-    hi = int(hi_raw)
-    if not (0 <= lo <= 127 and 0 <= hi <= 127):
-        raise ValueError(f"{field_name} bounds must be in 0..127, got ({lo}, {hi})")
-    if lo > hi:
-        raise ValueError(f"{field_name} low ({lo}) must be <= high ({hi})")
-    return (lo, hi)
-
-
-def _normalize_fade_margin(
-    value: float | tuple[float, float] | Sequence[float] | None,
-    field_name: str,
-) -> tuple[float, float]:
-    """Normalize a crossfade margin to a non-negative ``(fade_low, fade_high)`` tuple."""
-    if value is None:
-        return (0.0, 0.0)
-    if isinstance(value, bool):
-        raise TypeError(
-            f"{field_name} must be a non-negative number or 2-tuple, got {value!r}"
-        )
-    if isinstance(value, (int, float, np.integer, np.floating)):
-        v = float(value)
-        if not math.isfinite(v) or v < 0.0:
-            raise ValueError(f"{field_name} must be finite and >= 0, got {value!r}")
-        return (v, v)
-    if isinstance(value, (tuple, list)) and len(value) == 2:
-        lo_raw, hi_raw = value
-        if isinstance(lo_raw, bool) or isinstance(hi_raw, bool):
-            raise ValueError(f"{field_name} must contain numbers, got {value!r}")
-        lo = float(lo_raw)
-        hi = float(hi_raw)
-        if not (math.isfinite(lo) and math.isfinite(hi)) or lo < 0.0 or hi < 0.0:
-            raise ValueError(
-                f"{field_name} values must be finite and >= 0, got {value!r}"
-            )
-        return (lo, hi)
-    raise ValueError(
-        f"{field_name} must be a non-negative number or 2-tuple, got {value!r}"
-    )
-
-
-def _zone_gain(
-    value: float,
-    lo: float,
-    hi: float,
-    fade_lo: float,
-    fade_hi: float,
-) -> float:
-    """Compute smooth equal-power zone gain in ``[0.0, 1.0]`` for a scalar value."""
-    if value < lo or value > hi:
-        return 0.0
-    gain = 1.0
-    if fade_lo > 0.0 and value < lo + fade_lo:
-        t = max(0.0, min(1.0, (value - lo) / fade_lo))
-        gain *= math.sin(t * (math.pi * 0.5))
-    if fade_hi > 0.0 and value > hi - fade_hi:
-        t = max(0.0, min(1.0, (hi - value) / fade_hi))
-        gain *= math.sin(t * (math.pi * 0.5))
-    return gain
-
-
-def _zone_gain_array(
-    values: np.ndarray,
-    lo: float,
-    hi: float,
-    fade_lo: float,
-    fade_hi: float,
-) -> np.ndarray:
-    """Vectorized equal-power zone gain in ``[0.0, 1.0]`` for a 1-D control curve."""
-    v = np.asarray(values, dtype=np.float64)
-    in_range = (v >= lo) & (v <= hi)
-    gain = np.where(in_range, 1.0, 0.0)
-    if fade_lo > 0.0:
-        mask_lo = in_range & (v < lo + fade_lo)
-        if np.any(mask_lo):
-            t = np.clip((v[mask_lo] - lo) / fade_lo, 0.0, 1.0)
-            gain[mask_lo] *= np.sin(t * (np.pi * 0.5))
-    if fade_hi > 0.0:
-        mask_hi = in_range & (v > hi - fade_hi)
-        if np.any(mask_hi):
-            t = np.clip((hi - v[mask_hi]) / fade_hi, 0.0, 1.0)
-            gain[mask_hi] *= np.sin(t * (np.pi * 0.5))
-    return gain.astype(np.float32)
-
-
-def _split_fx_target(rest: str) -> tuple[str, str]:
-    """Parse ``fx:<stage>:<param>`` or ``fx.<stage>.<param>`` into ``(stage, param)``."""
-    raw = rest.strip()
-    low = raw.lower()
-    if low.startswith(("fx:", "fx.")):
-        tail = raw[3:].strip()
-    else:
-        raise ValueError(
-            f"Invalid FX target {rest!r}; expected 'fx:<stage>:<param>' or 'fx.<stage>.<param>'"
-        )
-    if not tail:
-        raise ValueError(f"FX target {rest!r} is missing stage and parameter names")
-    # Split on the first separator (':' or '.') for stage, remainder is param.
-    sep_indices = [idx for idx, ch in enumerate(tail) if ch in ".:"]
-    if not sep_indices:
-        raise ValueError(
-            f"FX target {rest!r} must include both stage and parameter "
-            "(e.g. 'fx:delay:mix' or 'fx.0.cutoff_hz')"
-        )
-    pos = sep_indices[0]
-    stage_spec = tail[:pos].strip()
-    param_spec = tail[pos + 1 :].strip()
-    if not stage_spec or not param_spec:
-        raise ValueError(
-            f"FX target {rest!r} must include both stage and parameter "
-            "(e.g. 'fx:delay:mix' or 'fx.0.cutoff_hz')"
-        )
-    return stage_spec, param_spec
-
-
-@dataclass(init=False)
-class MacroBinding:
-    """Declarative mapping from a rack macro slot (``macro_1``..``macro_8``) to a target.
-
-    Reuses :class:`~vibewhl.core.modulation.MacroRoute` range and power-curve math:
-    ``mapped = min_value + (max_value - min_value) * (clip(v, 0, 1) ** curve)``.
-
-    Supported targets:
-    - ``"chain_selector"`` (rack chain selector, ``0..127``)
-    - ``"fx:<stage>:<param>"`` / ``"fx.<stage>.<param>"`` (rack post-FX stage parameter)
-    - ``"<layer>.<param>"`` or ``layer="<layer>", target="<param>"`` (child instrument param)
-    - ``"<layer>.gain_db"`` / ``"<layer>.pan"`` (layer mixer gain or pan)
-    - ``"<layer>.fx:<stage>:<param>"`` / ``"<layer>.fx.<stage>.<param>"`` (layer FX param)
-    """
-
-    macro: str
-    target: str
-    min_value: float = 0.0
-    max_value: float = 1.0
-    curve: float = 1.0
-    layer: str | int | None = None
-    enabled: bool = True
-
-    def __init__(
-        self,
-        macro: str | int,
-        target: str,
-        min_value: float | None = None,
-        max_value: float | None = None,
-        *,
-        curve: float = 1.0,
-        layer: str | int | None = None,
-        enabled: bool = True,
-        min: float | None = None,
-        max: float | None = None,
-    ) -> None:
-        self.macro = _normalize_macro_name(macro)
-        target_str = str(target).strip()
-        if not target_str:
-            raise ValueError("MacroBinding target must be a non-empty string")
-        lo = (
-            min
-            if min_value is None and min is not None
-            else (min_value if min_value is not None else 0.0)
-        )
-        hi = (
-            max
-            if max_value is None and max is not None
-            else (max_value if max_value is not None else 1.0)
-        )
-        # Validate range & curve through MacroRoute so math/invariants stay unified.
-        route = MacroRoute(
-            target=target_str,
-            min_value=float(lo),
-            max_value=float(hi),
-            curve=float(curve),
-            enabled=bool(enabled),
-        )
-        self.target = route.target
-        self.min_value = route.min_value
-        self.max_value = route.max_value
-        self.curve = route.curve
-        self.layer = layer
-        self.enabled = route.enabled
-
-    @property
-    def min(self) -> float:
-        return self.min_value
-
-    @property
-    def max(self) -> float:
-        return self.max_value
-
-    def to_macro_route(self) -> MacroRoute:
-        """Return an equivalent :class:`MacroRoute` carrying range, curve, and enabled state."""
-        return MacroRoute(
-            target=self.target,
-            min_value=self.min_value,
-            max_value=self.max_value,
-            curve=self.curve,
-            enabled=self.enabled,
-        )
-
-    def map_value(self, macro_value: float) -> float:
-        """Map a scalar normalized macro value ``0..1`` through this binding's curve."""
-        v = float(np.clip(float(macro_value), 0.0, 1.0))
-        shaped = v**self.curve
-        return float(self.min_value + (self.max_value - self.min_value) * shaped)
-
-    def map_curve(self, macro_curve: np.ndarray) -> np.ndarray:
-        """Map a 1-D normalized ``[0, 1]`` macro curve through this binding's curve."""
-        v = np.clip(np.asarray(macro_curve, dtype=np.float64), 0.0, 1.0)
-        shaped = np.power(v, self.curve)
-        out = self.min_value + (self.max_value - self.min_value) * shaped
-        return out.astype(np.float32)
+__all_primitives__ = (
+    MACRO_NAMES,
+    _MACRO_NAME_SET,
+    MacroBinding,
+    _normalize_macro_name,
+    _normalize_midi_range,
+    _normalize_fade_margin,
+    _zone_gain,
+    _zone_gain_array,
+    _split_fx_target,
+)
 
 
 @dataclass
@@ -310,6 +84,8 @@ class RackLayer:
     pan: float = 0.0
     mute: bool = False
     solo: bool = False
+    output_bus: str | None = None
+    sends: dict[str, float] = field(default_factory=dict)
 
     if TYPE_CHECKING:
 
@@ -329,6 +105,8 @@ class RackLayer:
             pan: float = 0.0,
             mute: bool = False,
             solo: bool = False,
+            output_bus: str | None = None,
+            sends: Mapping[str, float] | None = None,
         ) -> None: ...
 
     def __post_init__(self) -> None:
@@ -352,10 +130,13 @@ class RackLayer:
             raise TypeError(
                 f"RackLayer.midi_fx must be a MidiFXChain or None, got {type(self.midi_fx).__name__}"
             )
-        if self.fx is not None and not isinstance(self.fx, FXChain):
-            raise TypeError(
-                f"RackLayer.fx must be an FXChain or None, got {type(self.fx).__name__}"
-            )
+        if self.fx is not None:
+            from vibewhl.fx.chain import FXChain
+
+            if not isinstance(self.fx, FXChain):
+                raise TypeError(
+                    f"RackLayer.fx must be an FXChain or None, got {type(self.fx).__name__}"
+                )
         self.gain_db = float(self.gain_db)
         if not math.isfinite(self.gain_db):
             raise ValueError(f"RackLayer.gain_db must be finite, got {self.gain_db}")
@@ -364,6 +145,14 @@ class RackLayer:
             raise ValueError(f"RackLayer.pan must be in [-1.0, 1.0], got {self.pan}")
         self.mute = bool(self.mute)
         self.solo = bool(self.solo)
+        self.output_bus = (
+            str(self.output_bus).strip()
+            if self.output_bus is not None and str(self.output_bus).strip()
+            else None
+        )
+        self.sends = (
+            {str(k): float(v) for k, v in self.sends.items()} if self.sends else {}
+        )
 
 
 @dataclass(frozen=True)
@@ -439,10 +228,13 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         chain_selector: float = 0.0,
     ) -> None:
         self.name: str = str(name).strip() or "instrument_rack"
-        if fx is not None and not isinstance(fx, FXChain):
-            raise TypeError(
-                f"InstrumentRack.fx must be an FXChain or None, got {type(fx).__name__}"
-            )
+        if fx is not None:
+            from vibewhl.fx.chain import FXChain
+
+            if not isinstance(fx, FXChain):
+                raise TypeError(
+                    f"InstrumentRack.fx must be an FXChain or None, got {type(fx).__name__}"
+                )
         self.fx: FXChain | None = fx
         self.layers: list[RackLayer] = []
         self.macros: dict[str, float] = {m: 0.0 for m in MACRO_NAMES}
@@ -459,6 +251,56 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         if macro_bindings:
             for binding in macro_bindings:
                 self.add_macro_binding(binding)
+
+    def inspect(self, _seen: set[int] | None = None) -> dict[str, Any]:
+        """Return read-only structural metadata for InstrumentRack with cycle protection."""
+        seen = set() if _seen is None else set(_seen)
+        if id(self) in seen:
+            return {"name": self.name, "cycle": True}
+        seen.add(id(self))
+        layers_info: list[dict[str, Any]] = []
+        for idx, layer in enumerate(self.layers):
+            inst = layer.instrument
+            inst_info: dict[str, Any] = {"class": type(inst).__name__}
+            if isinstance(inst, InstrumentRack):
+                inst_info.update(inst.inspect(_seen=seen))
+            elif hasattr(inst, "inspect") and callable(inst.inspect):
+                extra = inst.inspect()
+                if isinstance(extra, Mapping):
+                    inst_info.update(extra)
+            layers_info.append(
+                {
+                    "index": idx,
+                    "name": layer.name,
+                    "instrument": inst_info,
+                    "gain_db": float(layer.gain_db),
+                    "pan": float(layer.pan),
+                    "mute": bool(layer.mute),
+                    "solo": bool(layer.solo),
+                    "key_range": [int(layer.key_range[0]), int(layer.key_range[1])],
+                    "velocity_range": [
+                        int(layer.velocity_range[0]),
+                        int(layer.velocity_range[1]),
+                    ],
+                    "selector_range": [
+                        int(layer.selector_range[0]),
+                        int(layer.selector_range[1]),
+                    ],
+                    "has_fx": layer.fx is not None,
+                    "has_midi_fx": layer.midi_fx is not None,
+                    "output_bus": layer.output_bus,
+                    "sends": dict(layer.sends),
+                }
+            )
+        return {
+            "name": self.name,
+            "layer_count": len(self.layers),
+            "layers": layers_info,
+            "macros": {k: float(v) for k, v in self.macros.items()},
+            "chain_selector": float(self.chain_selector),
+            "macro_binding_count": len(self.macro_bindings),
+            "has_fx": self.fx is not None,
+        }
 
     # ------------------------------------------------------------------ Layer management
 
@@ -486,12 +328,18 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         pan: float = 0.0,
         mute: bool = False,
         solo: bool = False,
+        output_bus: str | None = None,
+        sends: Mapping[str, float] | None = None,
     ) -> RackLayer:
         """Append a :class:`RackLayer` (or wrap an ``InstrumentProtocol`` engine) to this rack."""
         if isinstance(layer_or_instrument, RackLayer):
             layer = layer_or_instrument
             if name is not None:
                 layer.name = str(name).strip()
+            if output_bus is not None:
+                layer.output_bus = str(output_bus).strip() or None
+            if sends is not None:
+                layer.sends = {str(k): float(v) for k, v in sends.items()}
         elif isinstance(layer_or_instrument, InstrumentProtocol):
             layer = RackLayer(
                 instrument=layer_or_instrument,
@@ -508,6 +356,8 @@ class InstrumentRack(ExpressiveInstrumentMixin):
                 pan=pan,
                 mute=mute,
                 solo=solo,
+                output_bus=output_bus,
+                sends=dict(sends) if sends is not None else {},
             )
         else:
             raise TypeError(
@@ -811,7 +661,7 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         )
         return specs
 
-    def render(
+    def _render_internal(
         self,
         notes: Sequence[NoteEvent],
         *,
@@ -819,12 +669,14 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         duration_beats: float | None = None,
         duration_seconds: float | None = None,
         tail_seconds: float = 0.0,
+        collect_stems: bool = False,
+        default_bus: str = "master",
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
-    ) -> AudioBuffer:
-        """Render all active rack layers in parallel, applying zones, FX, and macros."""
+    ) -> dict[str, AudioBuffer]:
+        """Render active rack layers into a single mix or per-bus stereo stems."""
         tl = timeline or Timeline(bpm=120.0)
         note_list = list(notes)
 
@@ -839,11 +691,13 @@ class InstrumentRack(ExpressiveInstrumentMixin):
             )
             total_sec = max_end_s + max(0.5, float(tail_seconds))
         else:
-            return AudioBuffer.silence(0)
+            key = default_bus if collect_stems else "mix"
+            return {key: AudioBuffer.silence(0)}
 
         total_samples = tl.seconds_to_samples(total_sec)
         if total_samples <= 0:
-            return AudioBuffer.silence(0)
+            key = default_bus if collect_stems else "mix"
+            return {key: AudioBuffer.silence(0)}
 
         # Validate & evaluate rack-level param_automation (macro_1..macro_8, chain_selector).
         auto = self._evaluate_param_automation(param_automation, tl, total_samples)
@@ -904,12 +758,20 @@ class InstrumentRack(ExpressiveInstrumentMixin):
                 layer_inst_auto.setdefault(rb.layer_idx, {})[rb.param_name] = mapped
 
         if not self.layers or not note_list:
-            return AudioBuffer.silence(total_samples)
+            key = default_bus if collect_stems else "mix"
+            return {key: AudioBuffer.silence(total_samples)}
 
         any_solo = any(layer.solo for layer in self.layers)
         cc_base = list(cc_events) if cc_events else None
         bend_base = list(pitch_bends) if pitch_bends else None
-        acc = np.zeros((2, total_samples), dtype=np.float32)
+        stem_accums: dict[str, np.ndarray] = {}
+
+        def _get_stem(bus_key: str) -> np.ndarray:
+            arr = stem_accums.get(bus_key)
+            if arr is None:
+                arr = np.zeros((2, total_samples), dtype=np.float32)
+                stem_accums[bus_key] = arr
+            return arr
 
         for idx, layer in enumerate(self.layers):
             if layer.mute or (any_solo and not layer.solo):
@@ -1028,16 +890,111 @@ class InstrumentRack(ExpressiveInstrumentMixin):
                 out_data[0] *= np.float32(math.cos(pan_angle) * math.sqrt(2.0))
                 out_data[1] *= np.float32(math.sin(pan_angle) * math.sqrt(2.0))
 
-            acc += out_data
+            target_key = (
+                (layer.output_bus if layer.output_bus is not None else default_bus)
+                if collect_stems
+                else "mix"
+            )
+            _get_stem(target_key)[:] += out_data
 
-        mix_buf = AudioBuffer(acc)
-        if self.fx is not None:
-            mix_buf = self.fx.process(
-                mix_buf,
-                param_curves=rack_fx_curves or None,
-                timeline=tl,
-            ).pad_or_trim(total_samples)
-        return mix_buf
+        if not stem_accums:
+            key = default_bus if collect_stems else "mix"
+            stem_accums[key] = np.zeros((2, total_samples), dtype=np.float32)
+
+        out_stems: dict[str, AudioBuffer] = {}
+        fx_key = default_bus if collect_stems else "mix"
+        for bus_key, arr in stem_accums.items():
+            buf = AudioBuffer(arr)
+            if self.fx is not None and bus_key == fx_key:
+                buf = self.fx.process(
+                    buf,
+                    param_curves=rack_fx_curves or None,
+                    timeline=tl,
+                ).pad_or_trim(total_samples)
+            out_stems[bus_key] = buf
+        return out_stems
+
+    def render(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_beats: float | None = None,
+        duration_seconds: float | None = None,
+        tail_seconds: float = 0.0,
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+        tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+    ) -> AudioBuffer:
+        """Render all active rack layers in parallel, applying zones, FX, and macros."""
+        return self._render_internal(
+            notes,
+            timeline=timeline,
+            duration_beats=duration_beats,
+            duration_seconds=duration_seconds,
+            tail_seconds=tail_seconds,
+            collect_stems=False,
+            cc_events=cc_events,
+            pitch_bends=pitch_bends,
+            tuning=tuning,
+            param_automation=param_automation,
+        )["mix"]
+
+    def render_stems(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_beats: float | None = None,
+        duration_seconds: float | None = None,
+        tail_seconds: float = 0.0,
+        default_bus: str = "master",
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+        tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+    ) -> dict[str, AudioBuffer]:
+        """Render rack layers grouped by ``layer.output_bus`` (fallback ``default_bus``)."""
+        return self._render_internal(
+            notes,
+            timeline=timeline,
+            duration_beats=duration_beats,
+            duration_seconds=duration_seconds,
+            tail_seconds=tail_seconds,
+            collect_stems=True,
+            default_bus=default_bus,
+            cc_events=cc_events,
+            pitch_bends=pitch_bends,
+            tuning=tuning,
+            param_automation=param_automation,
+        )
+
+    def multiout_targets(self) -> tuple[str, ...]:
+        """Return sorted unique explicit ``output_bus`` names configured on rack layers."""
+        return tuple(
+            sorted(
+                {
+                    str(layer.output_bus)
+                    for layer in self.layers
+                    if layer.output_bus is not None
+                }
+            )
+        )
+
+    def multiout_sends(self) -> dict[str, dict[str, float]]:
+        """Return per-output-bus aux send declarations aggregated from rack layers."""
+        out: dict[str, dict[str, float]] = {}
+        for layer in self.layers:
+            if not layer.sends:
+                continue
+            bus_key = (
+                str(layer.output_bus) if layer.output_bus is not None else "master"
+            )
+            slot = out.setdefault(bus_key, {})
+            for target_bus, gain_db in layer.sends.items():
+                slot[str(target_bus)] = float(gain_db)
+        return out
 
     # ------------------------------------------------------------------ Preset serialization
 
@@ -1086,6 +1043,8 @@ class InstrumentRack(ExpressiveInstrumentMixin):
                     pan=layer.pan,
                     mute=layer.mute,
                     solo=layer.solo,
+                    output_bus=layer.output_bus,
+                    sends=dict(layer.sends),
                 )
             )
 
@@ -1170,6 +1129,8 @@ class InstrumentRack(ExpressiveInstrumentMixin):
                     pan=lspec.pan,
                     mute=lspec.mute,
                     solo=lspec.solo,
+                    output_bus=lspec.output_bus,
+                    sends=dict(lspec.sends),
                 )
             )
 

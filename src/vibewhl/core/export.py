@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path, PurePath
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import numpy as np
 import pedalboard.io as pb_io
@@ -24,6 +24,7 @@ from vibewhl.core.buffer import (
     prepare_export_frames,
 )
 from vibewhl.core.dither import DitherMode, normalize_dither_mode
+from vibewhl.core.params import Param
 
 if TYPE_CHECKING:
     from vibewhl.core.buffer import AudioBuffer
@@ -151,7 +152,15 @@ class ExportMetadata:
     artist: str | None = None
     album: str | None = None
     comment: str | None = None
-    bpm: float | int | str | None = None
+    bpm: Annotated[
+        float | int | str | None,
+        Param(
+            min=1.0,
+            max=999.0,
+            unit="BPM",
+            description="Track tempo in beats per minute",
+        ),
+    ] = None
 
     def __post_init__(self) -> None:
         for field_name in ("title", "artist", "album", "comment"):
@@ -500,15 +509,51 @@ def _validate_m4a_fields(
 class ExportConfig:
     """Configuration for exporting an audio file or Session.render() output."""
 
-    format: ExportFormat | str = ExportFormat.WAV
-    sample_rate: int = SAMPLE_RATE
-    bit_depth: int | str | None = None
-    quality: str | int | float | None = None
-    dither: DitherMode | bool | None = None
-    dither_seed: int | None = 0
-    clip_guard: ClipGuard | None = None
-    m4a_codec: str | None = None
-    m4a_max_peak_dbfs: float | None = None
+    format: Annotated[
+        ExportFormat | str,
+        Param(description="Target audio container format"),
+    ] = ExportFormat.WAV
+    sample_rate: Annotated[
+        int,
+        Param(
+            min=_MIN_SAMPLE_RATE,
+            max=_MAX_SAMPLE_RATE,
+            unit="Hz",
+            description="Output sample rate",
+        ),
+    ] = SAMPLE_RATE
+    bit_depth: Annotated[
+        int | str | None,
+        Param(
+            choices=(16, 24, 32, "PCM_16", "PCM_24", "FLOAT"),
+            unit="bits",
+            description="PCM bit depth or subtype",
+        ),
+    ] = None
+    quality: Annotated[
+        str | int | float | None,
+        Param(description="Lossy encoder bitrate or named quality preset"),
+    ] = None
+    dither: Annotated[
+        DitherMode | bool | None,
+        Param(description="Dithering mode for integer PCM exports"),
+    ] = None
+    dither_seed: Annotated[
+        int | None,
+        Param(min=0, description="Deterministic PRNG seed for dithering"),
+    ] = 0
+    clip_guard: Annotated[
+        ClipGuard | None,
+        Param(description="Peak protection mode before quantization"),
+    ] = None
+    m4a_codec: Annotated[
+        str | None,
+        Param(choices=("aac", "alac"), description="M4A container audio codec"),
+    ] = None
+    m4a_max_peak_dbfs: Annotated[
+        float | None,
+        Param(min=-24.0, max=0.0, unit="dBFS", description="Optional M4A peak ceiling"),
+    ] = None
     metadata: ExportMetadata | None = None
     filename: str | None = None
     include_stems: bool = False
@@ -1226,16 +1271,59 @@ def export_buffer(
     buffer: AudioBuffer,
     path: str | Path,
     *,
-    format: ExportFormat | str | None = None,
-    sample_rate: int = SAMPLE_RATE,
-    bit_depth: int | str | None = None,
-    quality: str | float | None = None,
-    bitrate: str | int | None = None,
-    dither: DitherMode | bool | None = None,
-    dither_seed: int | None = _UNSET,
-    clip_guard: ClipGuard | None = None,
-    m4a_codec: str | None = None,
-    m4a_max_peak_dbfs: float | None = None,
+    format: Annotated[
+        ExportFormat | str | None,
+        Param(
+            description="Target audio container format (inferred from extension if None)"
+        ),
+    ] = None,
+    sample_rate: Annotated[
+        int,
+        Param(
+            min=_MIN_SAMPLE_RATE,
+            max=_MAX_SAMPLE_RATE,
+            unit="Hz",
+            description="Output sample rate",
+        ),
+    ] = SAMPLE_RATE,
+    bit_depth: Annotated[
+        int | str | None,
+        Param(
+            choices=(16, 24, 32, "PCM_16", "PCM_24", "FLOAT"),
+            unit="bits",
+            description="PCM bit depth or subtype",
+        ),
+    ] = None,
+    quality: Annotated[
+        str | float | None,
+        Param(description="Lossy encoder bitrate or named quality preset"),
+    ] = None,
+    bitrate: Annotated[
+        str | int | None,
+        Param(
+            min=32, max=500, unit="kbps", description="Lossy encoder bitrate in kbps"
+        ),
+    ] = None,
+    dither: Annotated[
+        DitherMode | bool | None,
+        Param(description="Dithering mode for integer PCM exports"),
+    ] = None,
+    dither_seed: Annotated[
+        int | None,
+        Param(min=0, description="Deterministic PRNG seed for dithering"),
+    ] = _UNSET,
+    clip_guard: Annotated[
+        ClipGuard | None,
+        Param(description="Peak protection mode before quantization"),
+    ] = None,
+    m4a_codec: Annotated[
+        str | None,
+        Param(choices=("aac", "alac"), description="M4A container audio codec"),
+    ] = None,
+    m4a_max_peak_dbfs: Annotated[
+        float | None,
+        Param(min=-24.0, max=0.0, unit="dBFS", description="Optional M4A peak ceiling"),
+    ] = None,
     metadata: ExportMetadata | Mapping[str, Any] | None = None,
     config: ExportConfig | None = None,
 ) -> ExportResult:

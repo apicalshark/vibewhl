@@ -9,6 +9,7 @@ or upward runtime imports inside ``vibewhl.core``.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -137,6 +138,34 @@ _RESOLVE_SAMPLE: ResolveSampleFn | None = None
 _PARSE_BPM_FROM_NAME: ParseBpmFromNameFn | None = None
 _RENDER_DRUMSYNTH: RenderDrumsynthFn | None = None
 _GET_GENRE_PALETTE: GetGenrePaletteFn | None = None
+_HOOK_BOOTSTRAPPER: Callable[[str], None] | None = None
+
+
+def register_hook_bootstrapper(bootstrapper: Callable[[str], None] | None) -> None:
+    """Register a lazy hook bootstrapper callback for on-demand subpackage registration."""
+    global _HOOK_BOOTSTRAPPER
+    _HOOK_BOOTSTRAPPER = bootstrapper
+
+
+def _ensure_hooks_bootstrapped(domain: str) -> None:
+    """Trigger lazy hook registration for ``domain`` (``core``, ``fx``, ``instruments``)."""
+    if _HOOK_BOOTSTRAPPER is not None:
+        _HOOK_BOOTSTRAPPER(domain)
+        return
+    logger_bootstrap = getattr(logging.getLogger("vibewhl"), "_hook_bootstrapper", None)
+    if callable(logger_bootstrap):
+        logger_bootstrap(domain)
+        return
+    try:
+        import importlib.metadata
+
+        eps = importlib.metadata.entry_points(group="vibewhl.hook_bootstrappers")
+    except Exception:  # noqa: BLE001
+        return
+    for ep in eps:
+        fn = ep.load()
+        if callable(fn):
+            fn(domain)
 
 
 def register_stream_reader_handlers(
@@ -151,6 +180,8 @@ def register_stream_reader_handlers(
 
 def get_stream_reader_handlers() -> tuple[StreamReadAllFn, IsM4AOrAACFn]:
     """Return ``(read_all, is_m4a_or_aac)`` streaming callbacks."""
+    if _STREAM_READ_ALL is None or _IS_M4A_OR_AAC is None:
+        _ensure_hooks_bootstrapped("core")
     if _STREAM_READ_ALL is None or _IS_M4A_OR_AAC is None:
         raise RuntimeError(
             "Streaming audio reader handlers are not registered; import vibewhl.core first."
@@ -167,6 +198,8 @@ def register_export_handler(export_buffer: ExportBufferFn) -> None:
 def get_export_handler() -> ExportBufferFn:
     """Return the registered ``export_buffer`` callback."""
     if _EXPORT_BUFFER is None:
+        _ensure_hooks_bootstrapped("core")
+    if _EXPORT_BUFFER is None:
         raise RuntimeError(
             "Export handler is not registered; import vibewhl.core first."
         )
@@ -182,6 +215,8 @@ def register_audio_to_midi_handler(audio_to_midi: AudioToMidiFn) -> None:
 def get_audio_to_midi_handler() -> AudioToMidiFn:
     """Return the registered ``audio_to_midi`` callback."""
     if _AUDIO_TO_MIDI is None:
+        _ensure_hooks_bootstrapped("core")
+    if _AUDIO_TO_MIDI is None:
         raise RuntimeError(
             "audio_to_midi handler is not registered; import vibewhl.core first."
         )
@@ -196,6 +231,8 @@ def register_midi_fx_factory(factory: MidiFXChainFactoryFn) -> None:
 
 def get_midi_fx_factory() -> MidiFXChainFactoryFn:
     """Return the registered ``MidiFXChain`` factory."""
+    if _MIDI_FX_FACTORY is None:
+        _ensure_hooks_bootstrapped("core")
     if _MIDI_FX_FACTORY is None:
         raise RuntimeError(
             "MidiFXChain factory is not registered; import vibewhl.core first."
@@ -220,6 +257,8 @@ def get_sample_library_handlers() -> tuple[
 ]:
     """Return ``(load_sample, resolve_sample, parse_bpm_from_name)`` callbacks."""
     if _LOAD_SAMPLE is None or _RESOLVE_SAMPLE is None or _PARSE_BPM_FROM_NAME is None:
+        _ensure_hooks_bootstrapped("instruments")
+    if _LOAD_SAMPLE is None or _RESOLVE_SAMPLE is None or _PARSE_BPM_FROM_NAME is None:
         raise RuntimeError(
             "Sample library handlers are not registered; import vibewhl.instruments first."
         )
@@ -235,6 +274,8 @@ def register_drumsynth_renderer(render_drumsynth: RenderDrumsynthFn) -> None:
 def get_drumsynth_renderer() -> RenderDrumsynthFn:
     """Return the registered ``render_drumsynth`` callback."""
     if _RENDER_DRUMSYNTH is None:
+        _ensure_hooks_bootstrapped("instruments")
+    if _RENDER_DRUMSYNTH is None:
         raise RuntimeError(
             "DrumSynth renderer is not registered; import vibewhl.instruments first."
         )
@@ -249,6 +290,8 @@ def register_genre_palette_resolver(get_genre_palette: GetGenrePaletteFn) -> Non
 
 def get_genre_palette_resolver() -> GetGenrePaletteFn:
     """Return the registered ``get_genre_palette`` callback."""
+    if _GET_GENRE_PALETTE is None:
+        _ensure_hooks_bootstrapped("instruments")
     if _GET_GENRE_PALETTE is None:
         raise RuntimeError(
             "Genre palette resolver is not registered; import vibewhl.instruments first."

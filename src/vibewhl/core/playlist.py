@@ -14,11 +14,15 @@ import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 import numpy as np
 
-from vibewhl.core.automation import AutomationLane
+from vibewhl.core.automation import (
+    AutomationLane,
+    apply_gain_db_curve,
+    apply_pan_curve,
+)
 from vibewhl.core.buffer import (
     SAMPLE_RATE,
     AudioBuffer,
@@ -59,11 +63,30 @@ class Clip:
         return float(self.start_beat)
 
 
+@runtime_checkable
+class ClipFXProtocol(Protocol):
+    """Minimal Layer 1 protocol for per-clip FX processors (avoids core -> fx import)."""
+
+    def process(self, buf: AudioBuffer) -> AudioBuffer: ...
+
+
 def _validate_start(name: str, value: float) -> float:
     v = float(value)
     if v < 0:
         raise ValueError(f"{name} must be >= 0, got {v}")
     return v
+
+
+KeyMode = Literal["snap", "transpose"]
+_VALID_KEY_MODES: tuple[str, ...] = ("snap", "transpose")
+
+
+def _validate_key_mode(mode: str) -> KeyMode:
+    norm = str(mode).strip().lower()
+    if norm not in _VALID_KEY_MODES:
+        valid = ", ".join(_VALID_KEY_MODES)
+        raise ValueError(f"Unknown key_mode {mode!r}. Valid modes: {valid}")
+    return norm  # type: ignore[return-value]
 
 
 @dataclass
@@ -78,6 +101,8 @@ class PatternClip(Clip):
     gain_db: float = 0.0
     mute: bool = False
     follow_chords: bool = False
+    follow_key: bool = False
+    key_mode: KeyMode = "snap"
     seed: int = 0
     track_lane: str | None = None
     groove: str | GrooveTemplate | None = None
@@ -97,6 +122,8 @@ class PatternClip(Clip):
             gain_db: float = 0.0,
             mute: bool = False,
             follow_chords: bool = False,
+            follow_key: bool = False,
+            key_mode: KeyMode = "snap",
             seed: int = 0,
             track_lane: str | None = None,
             groove: str | GrooveTemplate | None = None,
@@ -107,6 +134,7 @@ class PatternClip(Clip):
 
     def __post_init__(self) -> None:
         self.start_beat = _validate_start("PatternClip.start_beat", self.start_beat)
+        self.key_mode = _validate_key_mode(self.key_mode)
         if isinstance(self.pattern, (list, tuple)):
             self.pattern = Pattern(notes=list(self.pattern))
         if self.length_beats is not None and float(self.length_beats) <= 0:
@@ -391,6 +419,10 @@ class AudioClip(Clip):
     detune_cents: float = 0.0
     formant_shift: float | None = None
     warp_units: Literal["seconds", "beats"] = "seconds"
+    fx: ClipFXProtocol | Callable[[AudioBuffer], AudioBuffer] | None = None
+    fx_tail_sec: float = 0.0
+    gain_envelope: AutomationLane | None = None
+    pan_envelope: AutomationLane | None = None
 
     if TYPE_CHECKING:
 
@@ -425,6 +457,10 @@ class AudioClip(Clip):
             detune_cents: float = 0.0,
             formant_shift: float | None = None,
             warp_units: Literal["seconds", "beats"] = "seconds",
+            fx: ClipFXProtocol | Callable[[AudioBuffer], AudioBuffer] | None = None,
+            fx_tail_sec: float = 0.0,
+            gain_envelope: AutomationLane | None = None,
+            pan_envelope: AutomationLane | None = None,
         ) -> None: ...
 
     def __post_init__(self) -> None:
@@ -436,12 +472,8 @@ class AudioClip(Clip):
             if p.is_file():
                 self.source = AudioBuffer.load_wav(p)
                 if self.source_bpm is None:
-                    try:
-                        _, _, parse_bpm_from_name = get_sample_library_handlers()
-                    except RuntimeError:
-                        parse_bpm_from_name = None
-                    if parse_bpm_from_name is not None:
-                        self.source_bpm = parse_bpm_from_name(p.stem)
+                    _, _, parse_bpm_from_name = get_sample_library_handlers()
+                    self.source_bpm = parse_bpm_from_name(p.stem)
             else:
                 load_sample, resolve_sample, _ = get_sample_library_handlers()
                 entry = resolve_sample(str(self.source))
@@ -516,6 +548,30 @@ class AudioClip(Clip):
         self.loop_crossfade_ms = _validate_finite_float(
             "AudioClip.loop_crossfade_ms", self.loop_crossfade_ms, min_value=0.0
         )
+        self.fx_tail_sec = _validate_finite_float(
+            "AudioClip.fx_tail_sec", self.fx_tail_sec, min_value=0.0
+        )
+        if self.fx is not None and not (
+            callable(getattr(self.fx, "process", None)) or callable(self.fx)
+        ):
+            raise TypeError(
+                f"AudioClip.fx must have a callable process(AudioBuffer) or be callable, "
+                f"got {type(self.fx).__name__}"
+            )
+        if self.gain_envelope is not None and not isinstance(
+            self.gain_envelope, AutomationLane
+        ):
+            raise TypeError(
+                f"AudioClip.gain_envelope must be an AutomationLane or None, "
+                f"got {type(self.gain_envelope).__name__}"
+            )
+        if self.pan_envelope is not None and not isinstance(
+            self.pan_envelope, AutomationLane
+        ):
+            raise TypeError(
+                f"AudioClip.pan_envelope must be an AutomationLane or None, "
+                f"got {type(self.pan_envelope).__name__}"
+            )
 
     def _effective_source_bpm(self) -> float | None:
         """Return effective source BPM for tempo_sync, inferring from length_beats if needed."""
@@ -582,29 +638,40 @@ class AudioClip(Clip):
 
     def segment_duration_seconds(self, timeline: Timeline | None = None) -> float:
         tl = timeline or Timeline()
+        tail = (
+            float(self.fx_tail_sec)
+            if (self.fx is not None and self.fx_tail_sec > 0.0)
+            else 0.0
+        )
         if self.length_beats is not None:
-            return tl.beats_to_seconds(
-                float(self.start_beat) + float(self.length_beats)
-            ) - tl.beats_to_seconds(float(self.start_beat))
+            return (
+                tl.beats_to_seconds(float(self.start_beat) + float(self.length_beats))
+                - tl.beats_to_seconds(float(self.start_beat))
+                + tail
+            )
         if self._is_beat_warped:
             tl = timeline or Timeline()
             markers = self._resolved_beat_warp_markers()
             end_beat_rel = float(markers[-1][1])
-            return tl.beats_to_seconds(
-                float(self.start_beat) + end_beat_rel
-            ) - tl.beats_to_seconds(float(self.start_beat))
+            return (
+                tl.beats_to_seconds(float(self.start_beat) + end_beat_rel)
+                - tl.beats_to_seconds(float(self.start_beat))
+                + tail
+            )
         if self.warp_markers:
             sec_markers = self._resolve_warp_markers_seconds(tl)
             assert sec_markers is not None
-            return float(sec_markers[-1][1])
+            return float(sec_markers[-1][1]) + tail
         if self.tempo_sync:
             src_bpm = self._effective_source_bpm()
             if src_bpm is not None:
                 natural_beats = self._trimmed_seconds * (src_bpm / 60.0)
-                return tl.beats_to_seconds(
-                    float(self.start_beat) + natural_beats
-                ) - tl.beats_to_seconds(float(self.start_beat))
-        return self._trimmed_seconds / float(self.stretch_rate)
+                return (
+                    tl.beats_to_seconds(float(self.start_beat) + natural_beats)
+                    - tl.beats_to_seconds(float(self.start_beat))
+                    + tail
+                )
+        return self._trimmed_seconds / float(self.stretch_rate) + tail
 
     @property
     def end_beat(self) -> float:
@@ -767,6 +834,26 @@ class AudioClip(Clip):
             seg = seg.apply_gain_db(float(self.gain_db))
         if abs(float(self.pan)) > 1e-12:
             seg = seg.apply_pan(float(self.pan))
+        if seg.num_samples > 0 and (
+            self.gain_envelope is not None or self.pan_envelope is not None
+        ):
+            clip_tl = Timeline(bpm=tl.bpm, beats_per_bar=tl.beats_per_bar)
+            if self.gain_envelope is not None:
+                gain_curve = self.gain_envelope.evaluate(clip_tl, seg.num_samples)
+                seg = apply_gain_db_curve(seg, gain_curve)
+            if self.pan_envelope is not None:
+                pan_curve = self.pan_envelope.evaluate(clip_tl, seg.num_samples)
+                seg = apply_pan_curve(seg, pan_curve)
+        if self.fx is not None and seg.num_samples > 0:
+            if self.fx_tail_sec > 0.0:
+                tail_samps = round(float(self.fx_tail_sec) * SAMPLE_RATE)
+                if tail_samps > 0:
+                    seg = seg.pad_or_trim(seg.num_samples + tail_samps)
+            proc = getattr(self.fx, "process", None)
+            if callable(proc):
+                seg = proc(seg)
+            elif callable(self.fx):
+                seg = self.fx(seg)
         return _apply_declick_fades(seg, self)
 
     def to_pattern(
@@ -1279,6 +1366,57 @@ def quantize_note_to_chord(note: NoteEvent, chord: Chord) -> NoteEvent:
     return note.model_copy(deep=True, update={"pitch": int(best)})
 
 
+def quantize_note_to_key(
+    note: NoteEvent,
+    key: Key,
+    *,
+    mode: KeyMode = "snap",
+    reference_key: Key | None = None,
+) -> NoteEvent:
+    """Snap or diatonically remap ``note`` into ``key`` (nearest tie-down for snap)."""
+    v_mode = _validate_key_mode(mode)
+    pcs = set(key.pitch_classes)
+    if v_mode == "transpose" and reference_key is not None and reference_key != key:
+        ref_root = int(reference_key.pitch_classes[0])
+        dst_root = int(key.pitch_classes[0])
+        ref_intervals = tuple(
+            (pc - ref_root) % 12 for pc in reference_key.pitch_classes
+        )
+        dst_intervals = tuple((pc - dst_root) % 12 for pc in key.pitch_classes)
+        # Find nearest scale note in reference_key
+        best_ref_pitch = 0
+        best_ref_deg = 0
+        best_dist = 999
+        for cand in range(128):
+            rel = (cand - ref_root) % 12
+            if rel in ref_intervals:
+                dist = abs(cand - note.pitch)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_ref_pitch = cand
+                    best_ref_deg = ref_intervals.index(rel)
+        chromatic_offset = note.pitch - best_ref_pitch
+        tonic_shift = ((dst_root - ref_root + 6) % 12) - 6
+        dst_deg = best_ref_deg % len(dst_intervals)
+        target = (
+            best_ref_pitch
+            - ref_intervals[best_ref_deg]
+            + tonic_shift
+            + dst_intervals[dst_deg]
+            + chromatic_offset
+        )
+        clamped = max(0, min(127, int(target)))
+        return note.model_copy(deep=True, update={"pitch": clamped})
+
+    if note.pitch % 12 in pcs:
+        return note.model_copy(deep=True)
+    best = min(
+        (c for c in range(128) if c % 12 in pcs),
+        key=lambda c: (abs(c - note.pitch), c),
+    )
+    return note.model_copy(deep=True, update={"pitch": int(best)})
+
+
 # --------------------------------------------------------------------- Expansion / rendering helpers
 
 
@@ -1287,6 +1425,9 @@ def expand_pattern_clip(
     chord_lane: ChordLane | None = None,
     *,
     follow_chords: bool = False,
+    key_map: KeyMap | None = None,
+    follow_key: bool = False,
+    key_mode: KeyMode | None = None,
     track_name: str | None = None,
     meter_map: MeterMap | None = None,
 ) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
@@ -1294,6 +1435,15 @@ def expand_pattern_clip(
     if clip.mute:
         return [], [], []
     assert isinstance(clip.pattern, Pattern)
+    eff_follow_key = bool(follow_key or clip.follow_key)
+    eff_key_mode = _validate_key_mode(
+        key_mode if key_mode is not None else clip.key_mode
+    )
+    ref_key: Key | None = None
+    if eff_follow_key and key_map is not None:
+        ref_key = key_map.key_at(float(clip.start_beat))
+        if ref_key is None and key_map.markers:
+            ref_key = key_map.markers[0].key
     length = clip.effective_length_beats
     resolved = clip.pattern.resolve_chance(seed=clip.seed)
     lane_key = clip.track_lane or track_name
@@ -1327,6 +1477,15 @@ def expand_pattern_clip(
                 "velocity_range": 0,
             },
         )
+        if eff_follow_key and key_map is not None:
+            active_key = key_map.key_at(note.start_beat)
+            if active_key is not None:
+                note = quantize_note_to_key(
+                    note,
+                    active_key,
+                    mode=eff_key_mode,
+                    reference_key=ref_key,
+                )
         if follow_chords and chord_lane is not None:
             chord = chord_lane.chord_at(note.start_beat)
             if chord is not None:
@@ -1364,6 +1523,7 @@ def expand_pattern_clip(
             cc,
             bends,
             seed=effective_seed,
+            key_resolver=key_map.key_at if key_map is not None else None,
         )
     return out, cc, bends
 
@@ -1852,6 +2012,7 @@ class Playlist:
     sections: SectionsLane = field(default_factory=SectionsLane)
     chord_lane: ChordLane = field(default_factory=ChordLane)
     key_map: KeyMap = field(default_factory=KeyMap)
+    take_lanes: dict[str, Any] = field(default_factory=dict)
 
     if TYPE_CHECKING:
 
@@ -1861,6 +2022,7 @@ class Playlist:
             sections: SectionsLane | list[Section] = ...,
             chord_lane: ChordLane | list[ChordBlock] = ...,
             key_map: KeyMap | list[KeyMarker] = ...,
+            take_lanes: dict[str, Any] = ...,
         ) -> None: ...
 
     def __post_init__(self) -> None:
@@ -1916,6 +2078,42 @@ class Playlist:
 
     def clips_for(self, track_name: str) -> list[Clip]:
         return list(self.clips_by_track.get(track_name, []))
+
+    def add_take_lane(self, track_name: str, lane: Any) -> Any:
+        """Attach a :class:`TakeLane` to ``track_name`` for live comp resolution."""
+        if not callable(getattr(lane, "flatten", None)):
+            raise TypeError(
+                f"Playlist.add_take_lane expects a TakeLane with flatten(), got {type(lane).__name__}"
+            )
+        self.take_lanes[str(track_name)] = lane
+        return lane
+
+    def take_lane_for(self, track_name: str) -> Any | None:
+        """Return the :class:`TakeLane` attached to ``track_name``, or ``None``."""
+        return self.take_lanes.get(str(track_name))
+
+    def flatten_take_lane(
+        self,
+        track_name: str,
+        *,
+        timeline: Timeline | None = None,
+        replace: bool = False,
+    ) -> list[AudioClip]:
+        """Flatten ``track_name``'s TakeLane into standard :class:`AudioClip`s.
+
+        If ``replace=True``, removes the TakeLane and inserts the flattened clips
+        into ``clips_by_track[track_name]``.
+        """
+        lane = self.take_lanes.get(str(track_name))
+        if lane is None:
+            return []
+        flattened: list[AudioClip] = list(lane.flatten(timeline=timeline))
+        if replace:
+            del self.take_lanes[str(track_name)]
+            lst = self.clips_by_track.setdefault(str(track_name), [])
+            lst.extend(flattened)
+            lst.sort(key=lambda c: float(c.start_beat))
+        return flattened
 
     def remove_clip(
         self, track_name: str | Clip, clip: Clip | int | str | None = None
@@ -2148,6 +2346,9 @@ class Playlist:
                         clip,
                         chord_lane=self.chord_lane,  # type: ignore[arg-type]
                         follow_chords=clip.follow_chords,
+                        key_map=self.key_map,  # type: ignore[arg-type]
+                        follow_key=clip.follow_key,
+                        key_mode=clip.key_mode,
                         track_name=track,
                         meter_map=tl.meter_map,
                     )

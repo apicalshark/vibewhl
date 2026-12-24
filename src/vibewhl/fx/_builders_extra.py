@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.params import Param
@@ -144,8 +144,21 @@ class _FXBuilders3Mixin(_FXChainMixinHost):
         lp_hz: float = 4800.0,
         hp_hz: float = 160.0,
         mix: float = 0.35,
+        preserve_tail: bool = False,
+        tail_sec: Annotated[
+            float | None,
+            Param(
+                min=0.0,
+                max=60.0,
+                unit="s",
+                description="Optional tail length override in seconds",
+            ),
+        ] = None,
     ) -> FXChain:
         """Analog tape delay with wow/flutter LFOs, feedback saturation, and LP/HP damping."""
+        from vibewhl.fx.reverb import _validate_tail_sec
+
+        _validate_tail_sec(tail_sec)
         return self.add_stage(
             lambda b: _ext_fx.tape_delay(
                 b,
@@ -157,6 +170,8 @@ class _FXBuilders3Mixin(_FXChainMixinHost):
                 lp_hz=lp_hz,
                 hp_hz=hp_hz,
                 mix=mix,
+                preserve_tail=preserve_tail,
+                tail_sec=tail_sec,
             ),
             name="tape_delay",
         )
@@ -521,4 +536,137 @@ class _FXBuilders3Mixin(_FXChainMixinHost):
                 mix=m,
             ),
             name="de_hum",
+        )
+
+    def linear_phase_eq(
+        self,
+        bands: Sequence[dict[str, Any]] | None = None,
+        *,
+        curve: tuple[Sequence[float], Sequence[float]] | None = None,
+        mode: Annotated[
+            Literal["stereo", "mid", "side"],
+            Param(description="Channel targeting mode (stereo, mid, or side)"),
+        ] = "stereo",
+        taps: Annotated[
+            int,
+            Param(
+                min=33,
+                max=32769,
+                unit="samples",
+                description="Odd FIR tap length trading low-end resolution against pre-ringing",
+            ),
+        ] = 4097,
+        transition_oct: Annotated[
+            float | None,
+            Param(
+                min=0.05,
+                max=4.0,
+                unit="oct",
+                description="Optional transition width in octaves for HP/LP bands",
+            ),
+        ] = None,
+    ) -> FXChain:
+        """Apply a single-pass zero-phase linear-phase parametric or curve EQ."""
+        from vibewhl.fx import linear_eq as _linear_eq
+
+        return self.add_stage(
+            lambda b: _linear_eq.linear_phase_eq(
+                b,
+                bands=bands,
+                curve=curve,
+                mode=mode,
+                taps=taps,
+                transition_oct=transition_oct,
+            ),
+            name="linear_phase_eq",
+        )
+
+    def match_eq(
+        self,
+        *,
+        reference: Any = None,
+        genre: str | None = None,
+        comparison: Any = None,
+        amount: Annotated[
+            float,
+            Param(min=0.0, max=1.0, description="Match EQ correction intensity (0..1)"),
+        ] = 0.65,
+        smoothing_oct: Annotated[
+            float,
+            Param(
+                min=0.0,
+                max=4.0,
+                unit="oct",
+                description="Octave smoothing width for the 31-band correction curve",
+            ),
+        ] = 0.33,
+        max_boost_db: Annotated[
+            float,
+            Param(
+                min=0.0,
+                max=24.0,
+                unit="dB",
+                description="Maximum upward EQ boost clamp",
+            ),
+        ] = 6.0,
+        max_cut_db: Annotated[
+            float,
+            Param(
+                min=-24.0,
+                max=0.0,
+                unit="dB",
+                description="Maximum downward EQ cut clamp",
+            ),
+        ] = -6.0,
+        low_hz: Annotated[
+            float,
+            Param(
+                min=20.0,
+                max=20000.0,
+                unit="Hz",
+                description="Lower active frequency bound for match correction",
+            ),
+        ] = 30.0,
+        high_hz: Annotated[
+            float,
+            Param(
+                min=21.0,
+                max=23999.0,
+                unit="Hz",
+                description="Upper active frequency bound for match correction",
+            ),
+        ] = 18000.0,
+        phase_mode: Annotated[
+            Literal["linear", "minimum"],
+            Param(description="Filter phase response mode (linear or minimum)"),
+        ] = "linear",
+        taps: Annotated[
+            int,
+            Param(
+                min=33,
+                max=32769,
+                unit="samples",
+                description="FIR filter tap length",
+            ),
+        ] = 4097,
+    ) -> FXChain:
+        """Match tonal balance to a reference WAV, AudioBuffer, report, comparison, or genre."""
+        from vibewhl.fx import linear_eq as _linear_eq
+
+        return self.add_stage(
+            lambda b: _linear_eq.match_eq(
+                b,
+                reference=reference,
+                genre=genre,
+                comparison=comparison,
+                amount=amount,
+                smoothing_oct=smoothing_oct,
+                max_boost_db=max_boost_db,
+                max_cut_db=max_cut_db,
+                low_hz=low_hz,
+                high_hz=high_hz,
+                phase_mode=phase_mode,
+                taps=taps,
+            ),
+            name="match_eq",
         )

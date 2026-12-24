@@ -31,6 +31,7 @@ PresetKind = Literal[
     "sampler",
     "wavetable",
     "fx_chain",
+    "audio_effect_rack",
     "midi_fx_chain",
     "clip",
     "sfz",
@@ -46,6 +47,10 @@ PresetKind = Literal[
     "fm_synth",
     "fm",
     "drawbar_organ",
+    "physical_synth",
+    "physical",
+    "spectral_synth",
+    "spectral",
 ]
 
 _FX_STAGE_VALIDATOR: Callable[[FXStageSpec], None] | None = None
@@ -79,6 +84,11 @@ ALLOWED_MIDI_FX_STAGES: frozenset[str] = frozenset(
         "humanizer",
         "note_chop",
         "note_flam",
+        "note_echo",
+        "pitch_transpose",
+        "note_filter",
+        "cc_mapper",
+        "euclidean_generator",
     }
 )
 
@@ -93,6 +103,10 @@ class FXStageSpec(BaseModel):
 
     @model_validator(mode="after")
     def _validate_stage_and_params(self) -> FXStageSpec:
+        if _FX_STAGE_VALIDATOR is None:
+            from vibewhl.core._hooks import _ensure_hooks_bootstrapped
+
+            _ensure_hooks_bootstrapped("fx")
         if _FX_STAGE_VALIDATOR is not None:
             _FX_STAGE_VALIDATOR(self)
         return self
@@ -215,6 +229,8 @@ class RackLayerSpec(BaseModel):
     pan: float = Field(default=0.0, ge=-1.0, le=1.0)
     mute: bool = False
     solo: bool = False
+    output_bus: str | None = None
+    sends: dict[str, float] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _validate_zones(self) -> RackLayerSpec:

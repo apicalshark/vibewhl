@@ -275,7 +275,7 @@ def test_sounds_text_and_json_pagination() -> None:
         assert page["total"] == 1014
         if offset == 0:
             assert "synths" in page
-            assert "drum_kits" in page
+            assert "kits" in page
             assert "wavetables" in page
             assert "categories" in page
         seen_ids.extend(item["id"] for item in page["items"])

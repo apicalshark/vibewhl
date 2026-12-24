@@ -1,55 +1,113 @@
 """Session mixin: _SessionRenderMixin."""
 
-import functools
-import json
-import os
-import shutil
-import stat
-import tempfile
+import math
+import threading
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 
+from vibewhl.assembly._render_plan import resolve_render_plan
 from vibewhl.assembly._session_models import (
     _DEFAULT_MASTER_BUS,
+    MixVariant,
     RenderBundle,
-    _resolve_contained_stem_path,
-    _safe_stem_filename_map,
+    RenderProgressEvent,
 )
-from vibewhl.core.analysis import (
-    ISO_THIRD_OCTAVE_CENTERS_HZ,
-    AudioAnalysisReport,
-    CurveMode,
-    ReportDiff,
-    StemDiagnostics,
-    StemMaskingEntry,
-    analyze_audio,
-    analyze_stems,
-    compare_reports,
-)
+from vibewhl.assembly._session_render_export import _stage_and_publish_render_outputs
+from vibewhl.core.analysis import CurveMode
 from vibewhl.core.buffer import (
+    SAMPLE_RATE,
+    AudioBuffer,
     ClipGuard,
-    compute_m4a_peak_trim_db,
     validate_m4a_export,
 )
-from vibewhl.core.dither import DitherMode, normalize_dither_mode
+from vibewhl.core.dither import DitherMode
 from vibewhl.core.export import ExportConfig, ExportFormat, ExportMetadata
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.master import (
+    DeliveryPreset,
     MasterLook,
     MasterPipeline,
     master_bus,
+)
+from vibewhl.fx.reverb import (
+    _MAX_AUTO_TAIL_SEC,
+    REVERB_PRESETS,
+    _estimate_delay_tail_sec,
 )
 
 if TYPE_CHECKING:
     from vibewhl.assembly._session_typing import _SessionMixinHost
 else:
     _SessionMixinHost = object
+
+
+def _estimate_chain_tail_sec(chain: FXChain | None) -> float:
+    """Estimate bounded tail duration in seconds for an FXChain."""
+    if chain is None or not isinstance(chain, FXChain):
+        return 0.0
+    total_tail = 0.0
+    for stage in getattr(chain, "_stages", ()):
+        if not getattr(stage, "enabled", True):
+            continue
+        mname = str(getattr(stage, "method_name", "") or "").lower()
+        params = getattr(stage, "params", {}) or {}
+        explicit = params.get("tail_sec")
+        if explicit is not None:
+            try:
+                total_tail += max(0.0, float(explicit))
+                continue
+            except (TypeError, ValueError):
+                pass
+        if mname in ("reverb",):
+            room = float(params.get("room_size", 0.5))
+            total_tail += max(0.5, min(10.0, 0.5 + room * 5.0))
+        elif mname in ("convolution_reverb",):
+            rt60 = params.get("rt60_sec")
+            if rt60 is not None:
+                total_tail += max(0.5, float(rt60) * 1.1)
+            else:
+                preset = str(params.get("preset", "concert_hall")).lower()
+                rt60_p = REVERB_PRESETS.get(preset, (2.6,))[0]
+                total_tail += max(0.5, float(rt60_p) * 1.1)
+        elif mname in ("shimmer_reverb", "supermassive_reverb"):
+            default_rt60 = 8.0 if mname == "supermassive_reverb" else 5.0
+            rt60 = float(params.get("rt60_sec") or default_rt60)
+            total_tail += max(1.0, rt60 * 1.15)
+        elif mname in ("delay", "ping_pong_delay", "tape_delay"):
+            d_sec = float(
+                params.get(
+                    "delay_seconds", float(params.get("delay_ms", 250.0)) / 1000.0
+                )
+            )
+            fb = float(params.get("feedback", 0.4))
+            total_tail += _estimate_delay_tail_sec(d_sec, fb)
+        elif mname == "multitap_echo":
+            taps_ms = params.get("taps_ms")
+            if isinstance(taps_ms, Sequence) and taps_ms:
+                max_ms = max(float(t) for t in taps_ms)
+                total_tail += max_ms / 1000.0
+            else:
+                total_tail += 1.0
+    return min(_MAX_AUTO_TAIL_SEC, total_tail)
+
+
+def _trim_tail_silence(
+    buf: AudioBuffer, min_samples: int, threshold_db: float = -80.0
+) -> int:
+    """Return final sample count >= ``min_samples`` trimming silence below ``threshold_db``."""
+    n = int(buf.num_samples)
+    if n <= min_samples:
+        return n
+    thresh = 10.0 ** (threshold_db / 20.0)
+    tail = np.max(np.abs(buf.data[:, min_samples:]), axis=0)
+    active = np.flatnonzero(tail > thresh)
+    if active.size == 0:
+        return min_samples
+    return min(n, min_samples + int(active[-1]) + 1)
 
 
 class _SessionRenderMixin(_SessionMixinHost):
@@ -60,8 +118,9 @@ class _SessionRenderMixin(_SessionMixinHost):
         self,
         out_dir: str | Path,
         *,
-        target_lufs: float = -10.5,
-        ceiling_dbtp: float = -1.0,
+        target_lufs: float | None = None,
+        ceiling_dbtp: float | None = None,
+        delivery_preset: str | DeliveryPreset | None = None,
         master_look: str | MasterLook | FXChain | None = None,
         master_chain: FXChain | None = None,
         bypass_mastering: bool = False,
@@ -83,6 +142,10 @@ class _SessionRenderMixin(_SessionMixinHost):
         exports: ExportConfig | Sequence[ExportConfig] | None = None,
         metadata: ExportMetadata | Mapping[str, Any] | None = None,
         include_metadata: bool = True,
+        preserve_tail: bool = False,
+        tail_sec: float | None = None,
+        variants: Sequence[MixVariant] | None = None,
+        on_progress: Callable[[RenderProgressEvent], Any] | None = None,
         dry_run: Literal[False] = False,
     ) -> RenderBundle: ...
 
@@ -91,8 +154,9 @@ class _SessionRenderMixin(_SessionMixinHost):
         self,
         out_dir: str | Path | None = None,
         *,
-        target_lufs: float = -10.5,
-        ceiling_dbtp: float = -1.0,
+        target_lufs: float | None = None,
+        ceiling_dbtp: float | None = None,
+        delivery_preset: str | DeliveryPreset | None = None,
         master_look: str | MasterLook | FXChain | None = None,
         master_chain: FXChain | None = None,
         bypass_mastering: bool = False,
@@ -114,6 +178,10 @@ class _SessionRenderMixin(_SessionMixinHost):
         exports: ExportConfig | Sequence[ExportConfig] | None = None,
         metadata: ExportMetadata | Mapping[str, Any] | None = None,
         include_metadata: bool = True,
+        preserve_tail: bool = False,
+        tail_sec: float | None = None,
+        variants: Sequence[MixVariant] | None = None,
+        on_progress: Callable[[RenderProgressEvent], Any] | None = None,
         dry_run: Literal[True],
     ) -> ValidationReport: ...
 
@@ -121,8 +189,9 @@ class _SessionRenderMixin(_SessionMixinHost):
         self,
         out_dir: str | Path | None = None,
         *,
-        target_lufs: float = -10.5,
-        ceiling_dbtp: float = -1.0,
+        target_lufs: float | None = None,
+        ceiling_dbtp: float | None = None,
+        delivery_preset: str | DeliveryPreset | None = None,
         master_look: str | MasterLook | FXChain | None = None,
         master_chain: FXChain | None = None,
         bypass_mastering: bool = False,
@@ -144,6 +213,10 @@ class _SessionRenderMixin(_SessionMixinHost):
         exports: ExportConfig | Sequence[ExportConfig] | None = None,
         metadata: ExportMetadata | Mapping[str, Any] | None = None,
         include_metadata: bool = True,
+        preserve_tail: bool = False,
+        tail_sec: float | None = None,
+        variants: Sequence[MixVariant] | None = None,
+        on_progress: Callable[[RenderProgressEvent], Any] | None = None,
         dry_run: bool = False,
     ) -> RenderBundle | ValidationReport:
         """Render all tracks, buses, aux returns, automation, sidechains, and master bus.
@@ -170,32 +243,87 @@ class _SessionRenderMixin(_SessionMixinHost):
         Outputs are staged in a temporary directory and atomically ``os.replace``-d
         into place with rollback on failure.
         """
-        effective_mix_subtype = wav_subtype if wav_subtype is not None else mix_subtype
+        progress_lock = threading.Lock()
+        total_stages = 5 if variants else 4
+
+        def _emit(
+            stage: str,
+            completed: int,
+            total_steps: int,
+            message: str,
+            detail: str | None = None,
+        ) -> None:
+            if on_progress is None:
+                return
+            evt = RenderProgressEvent(
+                stage=stage,
+                completed=completed,
+                total=total_steps,
+                message=message,
+                item=detail,
+            )
+            with progress_lock:
+                on_progress(evt)
+
+        _emit("validate", 0, total_stages, "Validating session")
         effective_post = (
             post_master_fx if post_master_fx is not None else self.post_master_fx
         )
 
         validation = self.validate(
+            target_lufs=target_lufs,
+            ceiling_dbtp=ceiling_dbtp,
+            delivery_preset=delivery_preset,
             master_look=master_look,
             master_chain=master_chain,
             post_master_fx=effective_post,
+            save_bus_stems=save_bus_stems,
             report_curve_mode=report_curve_mode,
             export_m4a=export_m4a,
             m4a_bitrate=m4a_bitrate,
             m4a_codec=m4a_codec,
             m4a_max_peak_dbfs=m4a_max_peak_dbfs,
+            mix_subtype=mix_subtype,
+            stem_subtype=stem_subtype,
+            wav_subtype=wav_subtype,
             dither=dither,
             clip_guard=clip_guard,
             exports=exports,
             metadata=metadata,
             include_metadata=include_metadata,
+            tail_sec=tail_sec,
+            variants=variants,
         )
         if dry_run:
             return validation
         validation.raise_for_errors()
-        norm_dither = normalize_dither_mode(dither)
         if out_dir is None:
             raise ValueError("out_dir is required when dry_run=False")
+
+        plan = resolve_render_plan(
+            self,
+            target_lufs=target_lufs,
+            ceiling_dbtp=ceiling_dbtp,
+            delivery_preset=delivery_preset,
+            master_look=master_look,
+            master_chain=master_chain,
+            bypass_mastering=bypass_mastering,
+            post_master_fx=effective_post,
+            save_bus_stems=save_bus_stems,
+            mix_subtype=mix_subtype,
+            stem_subtype=stem_subtype,
+            wav_subtype=wav_subtype,
+            dither=dither,
+            clip_guard=clip_guard,
+            preserve_tail=preserve_tail,
+            tail_sec=tail_sec,
+            variants=variants,
+        )
+        effective_mix_subtype = plan.effective_mix_subtype
+        norm_dither = plan.norm_dither
+        resolved_look = plan.resolved_look
+        effective_master_chain = plan.effective_master_chain
+        effective_post = plan.effective_post_master_fx
 
         use_multi_export = exports is not None or metadata is not None
         mix_export_plan: list[tuple[str, str, ExportConfig, ExportMetadata | None]] = []
@@ -228,10 +356,6 @@ class _SessionRenderMixin(_SessionMixinHost):
                         max_peak_dbfs=cfg.m4a_max_peak_dbfs,
                     )
 
-        # Validate master_look/master_chain and bus DAG before mutating out_dir
-        resolved_look, effective_master_chain = self._resolve_master_options(
-            master_look, master_chain
-        )
         tl = self.timeline
         mod_entries = self._collect_modulation_entries(
             tl, post_master_fx=effective_post
@@ -243,10 +367,36 @@ class _SessionRenderMixin(_SessionMixinHost):
         self._ensure_frozen_tracks_fresh()
         total = self.total_samples
 
+        # Compute optional tail duration (#7)
+        if plan.tail_sec is not None:
+            resolved_tail_sec = float(plan.tail_sec)
+        elif plan.preserve_tail:
+            track_tail = max(
+                (_estimate_chain_tail_sec(t.fx) for t in self.tracks.values()),
+                default=0.0,
+            )
+            bus_tail = max(
+                (_estimate_chain_tail_sec(b.fx) for b in self.buses.values()),
+                default=0.0,
+            )
+            master_tail = _estimate_chain_tail_sec(
+                self.master_fx
+            ) + _estimate_chain_tail_sec(effective_post)
+            resolved_tail_sec = min(
+                _MAX_AUTO_TAIL_SEC, max(track_tail, bus_tail) + master_tail
+            )
+        else:
+            resolved_tail_sec = 0.0
+        tail_samples = (
+            math.ceil(resolved_tail_sec * SAMPLE_RATE) if resolved_tail_sec > 0.0 else 0
+        )
+        render_total = total + tail_samples
+
+        _emit("mix_graph", 1, total_stages, "Rendering mix graph")
         captured_curves: dict[str, Any] = {}
         mix_raw, rendered_stems, rendered_buses = self._render_mix_graph(
             tl,
-            total,
+            render_total,
             bus_order=bus_order,
             mod_entries=mod_entries,
             post_master_fx=effective_post,
@@ -260,15 +410,16 @@ class _SessionRenderMixin(_SessionMixinHost):
         )
 
         # 5b. Iterative LUFS & 8x True-Peak Mastering + Master Strip + Post-Master FX
+        _emit("mastering", 2, total_stages, "Mastering mix")
         pipeline = MasterPipeline(
-            target_lufs=target_lufs,
-            ceiling_dbtp=ceiling_dbtp,
+            target_lufs=plan.target_lufs,
+            ceiling_dbtp=plan.ceiling_dbtp,
             master_look=resolved_look,
             master_chain=effective_master_chain,
             master_width=self.master_width,
             master_gain_db=self.master_gain_db,
             post_master_fx=effective_post,
-            bypass_mastering=bypass_mastering,
+            bypass_mastering=plan.bypass_mastering,
         )
         custom_master_bus = (
             master_bus if master_bus is not _DEFAULT_MASTER_BUS else None
@@ -281,476 +432,156 @@ class _SessionRenderMixin(_SessionMixinHost):
             timeline=tl,
             master_bus_fn=custom_master_bus,
             warning_stacklevel=4,
+            lufs_measure_samples=total if tail_samples > 0 else None,
         )
 
-        # Stage track stems, optional bus stems, mix outputs, and optional
-        # report.json concurrently after mastering and post-master checks
-        # succeed, keeping backups until all outputs are published.
-        out_root.mkdir(parents=True, exist_ok=True)
-        bus_stems_dir: Path | None = out_root / "bus_stems" if save_bus_stems else None
-        final_report_path: Path | None = (
-            out_root / "report.json" if write_report else None
-        )
-        prev_report_data: dict[str, Any] | None = None
-        if final_report_path is not None and final_report_path.exists():
-            try:
-                loaded_prev = json.loads(final_report_path.read_text(encoding="utf-8"))
-                if isinstance(loaded_prev, dict):
-                    prev_report_data = loaded_prev
-            except (OSError, json.JSONDecodeError, ValueError, TypeError):
-                prev_report_data = None
-
-        # Mark mix_mastered read-only (zero-copy) so concurrent exporters share
-        # any cached (N, 2) transpose safely.
-        mix_mastered = mix_mastered.as_readonly()
-
-        primary_m4a_cfg: ExportConfig | None = None
-        if use_multi_export:
-            final_exports: dict[str, Path] = {
-                key: out_root / filename for key, filename, _, _ in mix_export_plan
-            }
-            wav_paths = [
-                out_root / filename
-                for _, filename, cfg, _ in mix_export_plan
-                if cfg.format == ExportFormat.WAV
-            ]
-            m4a_entries = [
-                (out_root / filename, cfg)
-                for _, filename, cfg, _ in mix_export_plan
-                if cfg.format == ExportFormat.M4A
-            ]
-            final_mix_path = (
-                wav_paths[0] if wav_paths else (out_root / mix_export_plan[0][1])
-            )
-            final_m4a_path: Path | None = m4a_entries[0][0] if m4a_entries else None
-            primary_m4a_cfg = m4a_entries[0][1] if m4a_entries else None
-        else:
-            final_mix_path = out_root / "mix.wav"
-            final_m4a_path = out_root / "mix.m4a" if export_m4a else None
-            final_exports = {"wav": final_mix_path}
-            if final_m4a_path is not None:
-                final_exports["m4a"] = final_m4a_path
-
-        if final_m4a_path is not None:
-            resolved_m4a_max_peak = (
-                primary_m4a_cfg.m4a_max_peak_dbfs
-                if primary_m4a_cfg is not None
-                else m4a_max_peak_dbfs
-            )
-            resolved_m4a_sr = (
-                primary_m4a_cfg.sample_rate
-                if primary_m4a_cfg is not None
-                else mix_mastered.sample_rate
-            )
-            m4a_trim_db: float | None = compute_m4a_peak_trim_db(
-                mix_mastered,
-                resolved_m4a_max_peak,
-                sample_rate=resolved_m4a_sr,
-            )
-        else:
-            m4a_trim_db = None
-        report_obj: AudioAnalysisReport | None = None
-        report_diff_obj: ReportDiff | None = None
-        final_report_diff_path: Path | None = None
-        final_stem_exports: dict[str, dict[str, Path]] = {}
-        stem_reports_obj: dict[str, StemDiagnostics] = {}
-        masking_matrix_obj: list[StemMaskingEntry] = []
-        final_stem_diag_path: Path | None = (
-            out_root / "stem_diagnostics.json" if write_stem_diagnostics else None
-        )
-
-        with tempfile.TemporaryDirectory(
-            prefix=".render-stage-", dir=out_root
-        ) as staging_root:
-            stage_path = Path(staging_root)
-            staged_stems_dir = stage_path / "stems"
-            staged_stems_dir.mkdir()
-            stem_filenames = _safe_stem_filename_map(list(rendered_stems), "stem-")
-
-            staged_bus_dir: Path | None = None
-            selected_bus_names: list[str] = []
-            bus_filenames: dict[str, str] = {}
-            if save_bus_stems and bus_stems_dir is not None:
-                if isinstance(save_bus_stems, str):
-                    selected = {save_bus_stems}
-                elif isinstance(save_bus_stems, Sequence):
-                    selected = {str(n) for n in save_bus_stems}
-                else:
-                    selected = set(rendered_buses)
-                staged_bus_dir = stage_path / "bus_stems"
-                staged_bus_dir.mkdir()
-                selected_bus_names = [
-                    b_name for b_name in rendered_buses if b_name in selected
-                ]
-                bus_filenames = _safe_stem_filename_map(selected_bus_names, "bus-")
-
-            staged_report: Path | None = (
-                stage_path / "report.json" if final_report_path is not None else None
-            )
-            staged_report_diff: Path | None = None
-            staged_stem_diag: Path | None = (
-                stage_path / "stem_diagnostics.json"
-                if final_stem_diag_path is not None
-                else None
-            )
-
-            export_tasks: list[Callable[[], Any]] = []
-            # Mix files to publish: list of (staged_path, final_path)
-            staged_mix_files: list[tuple[Path, Path]] = []
-            tmp_mix_path: Path | None = None
-
-            if not use_multi_export:
-                use_default_wav_opts = (
-                    clip_guard == "warn" and norm_dither == "auto" and dither_seed == 0
-                )
-                for s_name, stem in rendered_stems.items():
-                    fname = stem_filenames[s_name]
-                    stem_path = _resolve_contained_stem_path(staged_stems_dir, fname)
-                    final_stem_exports[s_name] = {"wav": stems_dir / fname}
-                    if use_default_wav_opts and stem_subtype == "PCM_24":
-                        export_tasks.append(functools.partial(stem.save_wav, stem_path))
-                    else:
-                        export_tasks.append(
-                            functools.partial(
-                                stem.save_wav,
-                                stem_path,
-                                subtype=stem_subtype,
-                                clip_guard=clip_guard,
-                                dither=norm_dither,
-                                dither_seed=dither_seed,
-                            )
-                        )
-                if staged_bus_dir is not None:
-                    for b_name in selected_bus_names:
-                        b_buf = rendered_buses[b_name]
-                        bus_path = _resolve_contained_stem_path(
-                            staged_bus_dir, bus_filenames[b_name]
-                        )
-                        if use_default_wav_opts and stem_subtype == "PCM_24":
-                            export_tasks.append(
-                                functools.partial(b_buf.save_wav, bus_path)
-                            )
-                        else:
-                            export_tasks.append(
-                                functools.partial(
-                                    b_buf.save_wav,
-                                    bus_path,
-                                    subtype=stem_subtype,
-                                    clip_guard=clip_guard,
-                                    dither=norm_dither,
-                                    dither_seed=dither_seed,
-                                )
-                            )
-                tmp_fd, tmp_name = tempfile.mkstemp(
-                    prefix=".mix-", suffix=".wav", dir=str(out_root)
-                )
-                os.close(tmp_fd)
-                tmp_mix_path = Path(tmp_name)
-                staged_mix_files.append((tmp_mix_path, final_mix_path))
-                if use_default_wav_opts and effective_mix_subtype == "PCM_24":
-                    export_tasks.append(
-                        functools.partial(mix_mastered.save_wav, tmp_mix_path)
-                    )
-                else:
-                    export_tasks.append(
-                        functools.partial(
-                            mix_mastered.save_wav,
-                            tmp_mix_path,
-                            subtype=effective_mix_subtype,
-                            clip_guard=clip_guard,
-                            dither=norm_dither,
-                            dither_seed=dither_seed,
-                        )
-                    )
-                if final_m4a_path is not None:
-                    staged_m4a = stage_path / "mix.m4a"
-                    staged_mix_files.append((staged_m4a, final_m4a_path))
-                    export_tasks.append(
-                        functools.partial(
-                            mix_mastered.save_m4a,
-                            staged_m4a,
-                            bitrate=m4a_bitrate,
-                            codec=m4a_codec,
-                            max_peak_dbfs=m4a_max_peak_dbfs,
-                        )
-                    )
-            else:
-                for s_name, stem in rendered_stems.items():
-                    base_stem = Path(stem_filenames[s_name]).stem
-                    per_stem: dict[str, Path] = {}
-                    for fmt_key, suffix, cfg, eff_meta in stem_export_plan:
-                        fname = f"{base_stem}{suffix}"
-                        stem_path = _resolve_contained_stem_path(
-                            staged_stems_dir, fname
-                        )
-                        per_stem[fmt_key] = stems_dir / fname
-                        export_tasks.append(
-                            functools.partial(
-                                stem.export,
-                                stem_path,
-                                config=cfg,
-                                metadata=eff_meta,
-                            )
-                        )
-                    final_stem_exports[s_name] = per_stem
-
-                if staged_bus_dir is not None:
-                    for b_name in selected_bus_names:
-                        b_buf = rendered_buses[b_name]
-                        base_bus = Path(bus_filenames[b_name]).stem
-                        for _, suffix, cfg, eff_meta in bus_export_plan:
-                            fname = f"{base_bus}{suffix}"
-                            bus_path = _resolve_contained_stem_path(
-                                staged_bus_dir, fname
-                            )
-                            export_tasks.append(
-                                functools.partial(
-                                    b_buf.export,
-                                    bus_path,
-                                    config=cfg,
-                                    metadata=eff_meta,
-                                )
-                            )
-
-                for _, filename, cfg, eff_meta in mix_export_plan:
-                    staged_file = stage_path / filename
-                    final_file = out_root / filename
-                    staged_mix_files.append((staged_file, final_file))
-                    export_tasks.append(
-                        functools.partial(
-                            mix_mastered.export,
-                            staged_file,
-                            config=cfg,
-                            metadata=eff_meta,
-                        )
-                    )
-
-            def _stage_report() -> tuple[
-                AudioAnalysisReport, ReportDiff | None, Path | None
-            ]:
-                rep = analyze_audio(mix_mastered, true_peak_dbtp=master_true_peak)
-                if m4a_trim_db is not None:
-                    rep = replace(rep, m4a_trim_db=m4a_trim_db)
-                assert staged_report is not None
-                staged_report.write_text(
-                    rep.to_json(curve_mode=report_curve_mode) + "\n",
-                    encoding="utf-8",
-                )
-                diff_obj: ReportDiff | None = None
-                diff_stage_path: Path | None = None
-                if prev_report_data is not None:
-                    try:
-                        diff_obj = compare_reports(prev_report_data, rep)
-                        diff_stage_path = stage_path / "report_diff.json"
-                        diff_stage_path.write_text(
-                            diff_obj.to_json() + "\n",
-                            encoding="utf-8",
-                        )
-                    except (OSError, ValueError, TypeError, KeyError):
-                        diff_obj = None
-                        diff_stage_path = None
-                return rep, diff_obj, diff_stage_path
-
-            def _stage_stem_diagnostics() -> tuple[
-                dict[str, StemDiagnostics], list[StemMaskingEntry]
-            ]:
-                s_reps, m_mat = analyze_stems(rendered_stems, bus_stems=rendered_buses)
-                payload = {
-                    "third_octave_centers_hz": list(ISO_THIRD_OCTAVE_CENTERS_HZ),
-                    "stems": {k: v.to_dict() for k, v in s_reps.items()},
-                    "masking_matrix": [m.to_dict() for m in m_mat],
+        # Trim trailing digital silence below -80 dBFS when preserve_tail=True without explicit tail_sec
+        if plan.preserve_tail and plan.tail_sec is None and tail_samples > 0:
+            trimmed_len = _trim_tail_silence(mix_mastered, total, threshold_db=-80.0)
+            if trimmed_len < mix_mastered.num_samples:
+                mix_mastered = mix_mastered.pad_or_trim(trimmed_len)
+                rendered_stems = {
+                    k: v.pad_or_trim(trimmed_len) for k, v in rendered_stems.items()
                 }
-                assert staged_stem_diag is not None
-                staged_stem_diag.write_text(
-                    json.dumps(payload, indent=2, allow_nan=False) + "\n",
-                    encoding="utf-8",
-                )
-                return s_reps, m_mat
+                rendered_buses = {
+                    k: v.pad_or_trim(trimmed_len) for k, v in rendered_buses.items()
+                }
 
-            try:
-                total_tasks = (
-                    len(export_tasks)
-                    + (1 if staged_report is not None else 0)
-                    + (1 if staged_stem_diag is not None else 0)
-                )
-                if total_tasks <= 1:
-                    for task in export_tasks:
-                        task()
-                    if staged_report is not None:
-                        report_obj, report_diff_obj, staged_report_diff = (
-                            _stage_report()
-                        )
-                    if staged_stem_diag is not None:
-                        stem_reports_obj, masking_matrix_obj = _stage_stem_diagnostics()
-                else:
-                    max_workers = min(total_tasks, min(8, os.cpu_count() or 4))
-                    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                        futures: list[Future[Any]] = [
-                            pool.submit(task) for task in export_tasks
-                        ]
-                        report_future: (
-                            Future[
-                                tuple[
-                                    AudioAnalysisReport,
-                                    ReportDiff | None,
-                                    Path | None,
-                                ]
-                            ]
-                            | None
-                        ) = (
-                            pool.submit(_stage_report)
-                            if staged_report is not None
-                            else None
-                        )
-                        stem_diag_future: (
-                            Future[
-                                tuple[
-                                    dict[str, StemDiagnostics],
-                                    list[StemMaskingEntry],
-                                ]
-                            ]
-                            | None
-                        ) = (
-                            pool.submit(_stage_stem_diagnostics)
-                            if staged_stem_diag is not None
-                            else None
-                        )
-                        all_futures: list[Future[Any]] = list(futures)
-                        if report_future is not None:
-                            all_futures.append(report_future)
-                        if stem_diag_future is not None:
-                            all_futures.append(stem_diag_future)
-                        try:
-                            for fut in futures:
-                                fut.result()
-                            if report_future is not None:
-                                (
-                                    report_obj,
-                                    report_diff_obj,
-                                    staged_report_diff,
-                                ) = report_future.result()
-                            if stem_diag_future is not None:
-                                (
-                                    stem_reports_obj,
-                                    masking_matrix_obj,
-                                ) = stem_diag_future.result()
-                        except BaseException:
-                            for fut in all_futures:
-                                fut.cancel()
-                            raise
+        _emit("export", 3, total_stages, "Exporting audio and reports")
 
-                if report_diff_obj is not None and staged_report_diff is not None:
-                    final_report_diff_path = out_root / "report_diff.json"
+        published = _stage_and_publish_render_outputs(
+            out_root=out_root,
+            stems_dir=stems_dir,
+            mix_mastered=mix_mastered,
+            rendered_stems=rendered_stems,
+            rendered_buses=rendered_buses,
+            save_bus_stems=save_bus_stems,
+            write_report=write_report,
+            write_stem_diagnostics=write_stem_diagnostics,
+            report_curve_mode=report_curve_mode,
+            master_true_peak=master_true_peak,
+            export_m4a=export_m4a,
+            m4a_bitrate=m4a_bitrate,
+            m4a_codec=m4a_codec,
+            m4a_max_peak_dbfs=m4a_max_peak_dbfs,
+            effective_mix_subtype=effective_mix_subtype,
+            stem_subtype=stem_subtype,
+            norm_dither=norm_dither,
+            dither_seed=dither_seed,
+            clip_guard=clip_guard,
+            use_multi_export=use_multi_export,
+            mix_export_plan=mix_export_plan,
+            stem_export_plan=stem_export_plan,
+            bus_export_plan=bus_export_plan,
+        )
+        mix_mastered = published.mix_mastered
+        mix_path = published.mix_path
+        bus_stems_dir = published.bus_stems_dir
+        report_obj = published.report
+        final_report_path = published.report_path
+        final_m4a_path = published.mix_m4a_path
+        report_diff_obj = published.report_diff
+        final_report_diff_path = published.report_diff_path
+        final_exports = published.exports
+        final_stem_exports = published.stem_exports
+        stem_reports_obj = published.stem_reports
+        masking_matrix_obj = published.masking_matrix
+        final_stem_diag_path = published.stem_diagnostics_path
 
-                if stems_dir.exists():
-                    staged_stems_dir.chmod(stat.S_IMODE(stems_dir.stat().st_mode))
-                if (
-                    staged_bus_dir is not None
-                    and bus_stems_dir is not None
-                    and bus_stems_dir.exists()
-                ):
-                    staged_bus_dir.chmod(stat.S_IMODE(bus_stems_dir.stat().st_mode))
-                for staged_file, final_file in staged_mix_files:
-                    if final_file.exists():
-                        staged_file.chmod(stat.S_IMODE(final_file.stat().st_mode))
-                    else:
-                        staged_file.chmod(0o600)
-                if (
-                    staged_report is not None
-                    and final_report_path is not None
-                    and final_report_path.exists()
-                ):
-                    staged_report.chmod(stat.S_IMODE(final_report_path.stat().st_mode))
-                if (
-                    staged_stem_diag is not None
-                    and final_stem_diag_path is not None
-                    and final_stem_diag_path.exists()
-                ):
-                    staged_stem_diag.chmod(
-                        stat.S_IMODE(final_stem_diag_path.stat().st_mode)
-                    )
-
-                backups: list[tuple[Path, Path | None]] = []
+        variant_bundles: dict[str, RenderBundle] = {}
+        if plan.variants:
+            _emit(
+                "variants",
+                4,
+                total_stages,
+                f"Rendering {len(plan.variants)} mix variant(s)",
+            )
+            variants_root = out_root / "variants"
+            for var in plan.variants:
+                orig_track_mutes = {k: t.mute for k, t in self.tracks.items()}
+                orig_bus_mutes = {k: b.mute for k, b in self.buses.items()}
                 try:
-                    # 1. Publish track stems
-                    old_stems = stage_path / "previous_stems"
-                    if stems_dir.exists():
-                        os.replace(stems_dir, old_stems)
-                        backups.append((stems_dir, old_stems))
-                    else:
-                        backups.append((stems_dir, None))
-                    os.replace(staged_stems_dir, stems_dir)
+                    if var.include_tracks is not None:
+                        inc = set(var.include_tracks)
+                        for k, t in self.tracks.items():
+                            if k not in inc:
+                                t.mute = True
+                    if var.exclude_tracks is not None:
+                        for k in var.exclude_tracks:
+                            if k in self.tracks:
+                                self.tracks[k].mute = True
+                    if var.mute_buses is not None:
+                        for b in var.mute_buses:
+                            if b in self.buses:
+                                self.buses[b].mute = True
+                    var_look = (
+                        var.master_look if var.master_look is not None else master_look
+                    )
+                    var_chain = (
+                        var.master_chain
+                        if var.master_chain is not None
+                        else master_chain
+                    )
+                    if var.master_chain is not None and var.master_look is None:
+                        var_look = None
+                    elif var.master_look is not None and var.master_chain is None:
+                        var_chain = None
+                    var_bundle = self.render(
+                        variants_root / var.name,
+                        target_lufs=var.target_lufs
+                        if var.target_lufs is not None
+                        else target_lufs,
+                        ceiling_dbtp=var.ceiling_dbtp
+                        if var.ceiling_dbtp is not None
+                        else ceiling_dbtp,
+                        delivery_preset=(
+                            var.delivery_preset
+                            if var.delivery_preset is not None
+                            else delivery_preset
+                        ),
+                        master_look=var_look,
+                        master_chain=var_chain,
+                        bypass_mastering=(
+                            var.bypass_mastering
+                            if var.bypass_mastering is not None
+                            else bypass_mastering
+                        ),
+                        post_master_fx=(
+                            var.post_master_fx
+                            if var.post_master_fx is not None
+                            else effective_post
+                        ),
+                        save_bus_stems=save_bus_stems,
+                        write_report=write_report,
+                        write_stem_diagnostics=write_stem_diagnostics,
+                        report_curve_mode=report_curve_mode,
+                        export_m4a=export_m4a,
+                        m4a_bitrate=m4a_bitrate,
+                        m4a_codec=m4a_codec,
+                        m4a_max_peak_dbfs=m4a_max_peak_dbfs,
+                        mix_subtype=mix_subtype,
+                        stem_subtype=stem_subtype,
+                        wav_subtype=wav_subtype,
+                        dither=dither,
+                        dither_seed=dither_seed,
+                        clip_guard=clip_guard,
+                        exports=exports,
+                        metadata=metadata,
+                        include_metadata=include_metadata,
+                        preserve_tail=preserve_tail,
+                        tail_sec=tail_sec,
+                        variants=None,
+                        on_progress=None,
+                        dry_run=False,
+                    )
+                    variant_bundles[var.name] = var_bundle
+                finally:
+                    for k, m in orig_track_mutes.items():
+                        self.tracks[k].mute = m
+                    for k, m in orig_bus_mutes.items():
+                        self.buses[k].mute = m
 
-                    # 2. Publish bus stems (if requested)
-                    if staged_bus_dir is not None and bus_stems_dir is not None:
-                        old_bus = stage_path / "previous_bus_stems"
-                        if bus_stems_dir.exists():
-                            os.replace(bus_stems_dir, old_bus)
-                            backups.append((bus_stems_dir, old_bus))
-                        else:
-                            backups.append((bus_stems_dir, None))
-                        os.replace(staged_bus_dir, bus_stems_dir)
-
-                    # 3. Publish mix outputs
-                    for idx, (staged_file, final_file) in enumerate(staged_mix_files):
-                        old_file = stage_path / f"previous_mix_{idx}_{final_file.name}"
-                        if final_file.exists():
-                            os.replace(final_file, old_file)
-                            backups.append((final_file, old_file))
-                        else:
-                            backups.append((final_file, None))
-                        os.replace(staged_file, final_file)
-
-                    # 4. Publish report.json and optional report_diff.json (if requested)
-                    if staged_report is not None and final_report_path is not None:
-                        old_report = stage_path / "previous_report.json"
-                        if final_report_path.exists():
-                            os.replace(final_report_path, old_report)
-                            backups.append((final_report_path, old_report))
-                        else:
-                            backups.append((final_report_path, None))
-                        os.replace(staged_report, final_report_path)
-
-                        if (
-                            staged_report_diff is not None
-                            and final_report_diff_path is not None
-                        ):
-                            old_report_diff = stage_path / "previous_report_diff.json"
-                            if final_report_diff_path.exists():
-                                os.replace(final_report_diff_path, old_report_diff)
-                                backups.append(
-                                    (final_report_diff_path, old_report_diff)
-                                )
-                            else:
-                                backups.append((final_report_diff_path, None))
-                            os.replace(staged_report_diff, final_report_diff_path)
-
-                    # 5. Publish stem_diagnostics.json (if requested)
-                    if (
-                        staged_stem_diag is not None
-                        and final_stem_diag_path is not None
-                    ):
-                        old_stem_diag = stage_path / "previous_stem_diagnostics.json"
-                        if final_stem_diag_path.exists():
-                            os.replace(final_stem_diag_path, old_stem_diag)
-                            backups.append((final_stem_diag_path, old_stem_diag))
-                        else:
-                            backups.append((final_stem_diag_path, None))
-                        os.replace(staged_stem_diag, final_stem_diag_path)
-                except BaseException:
-                    for dst, bkp in reversed(backups):
-                        if dst.exists():
-                            if dst.is_dir():
-                                shutil.rmtree(dst, ignore_errors=True)
-                            else:
-                                dst.unlink(missing_ok=True)
-                        if bkp is not None and bkp.exists():
-                            os.replace(bkp, dst)
-                    raise
-            finally:
-                if tmp_mix_path is not None:
-                    tmp_mix_path.unlink(missing_ok=True)
-        mix_path = final_mix_path
+        _emit("complete", total_stages, total_stages, "Render complete")
 
         return RenderBundle(
             mix=mix_mastered,
@@ -769,4 +600,5 @@ class _SessionRenderMixin(_SessionMixinHost):
             stem_reports=stem_reports_obj,
             masking_matrix=masking_matrix_obj,
             stem_diagnostics_path=final_stem_diag_path,
+            variants=variant_bundles,
         )

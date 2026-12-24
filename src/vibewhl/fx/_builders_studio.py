@@ -355,15 +355,26 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
                 description="Wet low-pass filter cutoff",
             ),
         ] = 8500.0,
+        preserve_tail: bool = False,
+        tail_sec: Annotated[
+            float | None,
+            Param(
+                min=0.0,
+                max=30.0,
+                unit="s",
+                description="Optional explicit tail duration",
+            ),
+        ] = None,
     ) -> FXChain:
         """Shimmer / supermassive lush pitch-shifted feedback reverb."""
-        from vibewhl.fx.reverb import shimmer_reverb
+        from vibewhl.fx.reverb import _validate_tail_sec, shimmer_reverb
 
         if mix is not None and (wet is not None or dry is not None):
             raise ValueError(
                 "FXChain.shimmer_reverb: cannot specify both 'mix' and legacy 'wet'/'dry' parameters"
             )
         validate_shimmer_reverb_preset(preset)
+        _validate_tail_sec(tail_sec)
         return self.add_stage(
             lambda b: shimmer_reverb(
                 b,
@@ -376,6 +387,8 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
                 feedback=feedback,
                 hp_hz=hp_hz,
                 lp_hz=lp_hz,
+                preserve_tail=preserve_tail,
+                tail_sec=tail_sec,
             ),
             name="shimmer_reverb",
         )
@@ -432,8 +445,19 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
                 description="Wet low-pass filter cutoff",
             ),
         ] = 8500.0,
+        preserve_tail: bool = False,
+        tail_sec: Annotated[
+            float | None,
+            Param(
+                min=0.0,
+                max=30.0,
+                unit="s",
+                description="Optional explicit tail duration",
+            ),
+        ] = None,
     ) -> FXChain:
         """Supermassive wall-of-sound shimmer reverb."""
+        from vibewhl.fx.reverb import _validate_tail_sec
         from vibewhl.fx.reverb import supermassive_reverb as _supermassive_reverb
 
         if mix is not None and (wet is not None or dry is not None):
@@ -441,6 +465,7 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
                 "FXChain.supermassive_reverb: cannot specify both 'mix' and legacy 'wet'/'dry' parameters"
             )
         validate_shimmer_reverb_preset(preset)
+        _validate_tail_sec(tail_sec)
         return self.add_stage(
             lambda b: _supermassive_reverb(
                 b,
@@ -453,6 +478,8 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
                 feedback=feedback,
                 hp_hz=hp_hz,
                 lp_hz=lp_hz,
+                preserve_tail=preserve_tail,
+                tail_sec=tail_sec,
             ),
             name="supermassive_reverb",
         )

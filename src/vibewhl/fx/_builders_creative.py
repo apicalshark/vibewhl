@@ -168,8 +168,21 @@ class _FXBuilders1Mixin(_FXChainMixinHost):
                 description="Wet low-pass filter frequency",
             ),
         ] = 5500.0,
+        *,
+        preserve_tail: bool = False,
+        tail_sec: Annotated[
+            float | None,
+            Param(
+                min=0.0,
+                max=30.0,
+                unit="s",
+                description="Optional explicit tail duration",
+            ),
+        ] = None,
     ) -> FXChain:
         """Filtered stereo ping-pong delay."""
+        from vibewhl.fx.reverb import _validate_tail_sec
+
         delay_seconds = validate_time(
             "delay_seconds", delay_seconds, allow_zero=False, unit="s"
         )
@@ -177,6 +190,7 @@ class _FXBuilders1Mixin(_FXChainMixinHost):
         mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
         hp_hz = validate_hz("hp_hz", hp_hz, allow_zero=True)
         lp_hz = validate_hz("lp_hz", lp_hz, allow_zero=False)
+        _validate_tail_sec(tail_sec)
         return self.add_stage(
             lambda b: ping_pong_delay(
                 b,
@@ -185,6 +199,8 @@ class _FXBuilders1Mixin(_FXChainMixinHost):
                 mix=mix,
                 hp_hz=hp_hz,
                 lp_hz=lp_hz,
+                preserve_tail=preserve_tail,
+                tail_sec=tail_sec,
             )
         )
 
@@ -634,10 +650,31 @@ class _FXBuilders1Mixin(_FXChainMixinHost):
         mix: Annotated[
             float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet echo mix")
         ] = 0.3,
+        *,
+        preserve_tail: bool = False,
+        tail_sec: Annotated[
+            float | None,
+            Param(
+                min=0.0,
+                max=30.0,
+                unit="s",
+                description="Optional explicit tail duration",
+            ),
+        ] = None,
     ) -> FXChain:
         """Multi-tap stereo delay (multitap echo)."""
+        from vibewhl.fx.reverb import _validate_tail_sec
+
+        _validate_tail_sec(tail_sec)
         return self.add_stage(
-            lambda b: _ext_fx.multitap_echo(b, taps_ms=taps_ms, gains=gains, mix=mix)
+            lambda b: _ext_fx.multitap_echo(
+                b,
+                taps_ms=taps_ms,
+                gains=gains,
+                mix=mix,
+                preserve_tail=preserve_tail,
+                tail_sec=tail_sec,
+            )
         )
 
     def auto_pan(

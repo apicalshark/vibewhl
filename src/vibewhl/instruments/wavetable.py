@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 
 import numpy as np
-import soundfile as sf
 
 from vibewhl.core._biquad import coeffs_to_sos, rbj_biquad_coeffs
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
@@ -26,10 +25,26 @@ from vibewhl.core.dsp import timevarying_biquad_run as _timevarying_biquad_run
 from vibewhl.core.params import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import resolve_note_hz
+from vibewhl.instruments._wavetable_bank import (
+    VALID_SUB_WAVEFORMS,
+    VALID_WARP_MODES,
+    VALID_WT_FILTER_MODES,
+    VALID_WT_LFO_WAVEFORMS,
+    WavetableBank,
+    apply_multimode_filter,
+    apply_phase_warp,
+    apply_post_wave_warp,
+    eval_lfo_curve,
+    load_bank_frames_from_path,
+    render_sub_osc,
+)
+from vibewhl.instruments.parameterized_synths import SynthModRoute
 from vibewhl.instruments.protocol import (
     ExpressiveInstrumentMixin,
     ParameterSpec,
+    apply_note_expression_post,
     build_cc_curve,
+    build_note_expression_curves,
     build_pitch_bend_curve,
     extend_for_sustain_seconds,
 )
@@ -42,11 +57,39 @@ from vibewhl.instruments.sample_library import (
 if TYPE_CHECKING:
     from vibewhl.core.presets import Preset
 
-WavetableSource = str | Path | np.ndarray
+WavetableSource = str | Path | np.ndarray | WavetableBank
+
+
+_OVERSAMPLED_TABLE_SIZE = 2048
+# Half-octave spaced max-harmonic limits (20 tables -> ~160 KB per bank, <256 KB).
+# Table 0 is fundamental-only (for frequencies above ~10 kHz).
+_MIPMAP_MAX_HARMONICS: tuple[int, ...] = (
+    1,
+    2,
+    3,
+    4,
+    6,
+    8,
+    11,
+    16,
+    22,
+    32,
+    45,
+    64,
+    90,
+    128,
+    181,
+    256,
+    362,
+    512,
+    724,
+    1023,
+)
+_BUILTIN_OVERSAMPLED_CACHE: dict[str, tuple[np.ndarray, ...]] = {}
 
 
 def build_bandlimited_mipmaps(waveform: np.ndarray) -> tuple[np.ndarray, ...]:
-    """Build an ascending-size bandlimited mipmap pyramid from any 1D single-cycle waveform."""
+    """Build a fixed-size 2048-sample FFT-bandlimited mipmap bank from any 1D single-cycle waveform."""
     arr = np.asarray(waveform, dtype=np.float64).reshape(-1)
     if arr.size < 2:
         raise ValueError("Custom wavetable array must contain at least 2 samples.")
@@ -56,29 +99,45 @@ def build_bandlimited_mipmaps(waveform: np.ndarray) -> tuple[np.ndarray, ...]:
     if peak > 1e-8:
         arr = arr / peak
 
-    # Resample to a clean power-of-two base cycle (2048 samples)
-    base_n = 2048
-    x_old = np.linspace(0.0, 1.0, arr.size, endpoint=False)
-    x_new = np.linspace(0.0, 1.0, base_n, endpoint=False)
-    base = np.interp(x_new, x_old, arr, period=1.0)
-    spec = np.fft.rfft(base)
+    base_n = _OVERSAMPLED_TABLE_SIZE
+    if arr.size >= base_n:
+        # Use direct rfft on high-resolution waveforms (e.g. 6144-sample built-ins)
+        # to avoid pre-FFT linear-interpolation distortion.
+        spec = np.fft.rfft(arr)
+        scale = float(base_n) / float(arr.size)
+    else:
+        x_old = np.linspace(0.0, 1.0, arr.size, endpoint=False)
+        x_new = np.linspace(0.0, 1.0, base_n, endpoint=False)
+        base = np.interp(x_new, x_old, arr, period=1.0)
+        spec = np.fft.rfft(base)
+        scale = 1.0
 
-    # Ascending table sizes matching `_select_mipmap` expectations (finest last).
-    # Prepend a fundamental-only fallback table for frequencies above 12 kHz (period * 2 < 8).
-    table_specs = [(8, 1)] + [
-        (sz, max(1, sz // 4)) for sz in (8, 16, 32, 64, 128, 256, 512, 1024, 2048)
-    ]
     mipmaps: list[np.ndarray] = []
-    for sz, max_harm in table_specs:
-        trunc = np.zeros(sz // 2 + 1, dtype=np.complex128)
+    half_n = base_n // 2
+    for max_harm in _MIPMAP_MAX_HARMONICS:
+        trunc = np.zeros(half_n + 1, dtype=np.complex128)
         n_copy = min(max_harm + 1, spec.size, trunc.size)
-        trunc[:n_copy] = spec[:n_copy] * (sz / base_n)
-        tbl = np.fft.irfft(trunc, n=sz).astype(np.float32)
+        trunc[1:n_copy] = spec[1:n_copy] * scale
+        tbl = np.fft.irfft(trunc, n=base_n).astype(np.float32)
+        tbl -= np.float32(np.mean(tbl))
         t_peak = float(np.max(np.abs(tbl)))
         if t_peak > 1e-8:
-            tbl /= t_peak
+            tbl /= np.float32(t_peak)
         mipmaps.append(tbl)
     return tuple(mipmaps)
+
+
+def _load_builtin_oversampled(name: str) -> tuple[np.ndarray, ...]:
+    """Convert and cache a built-in wavetable's finest cycle into a fixed-size oversampled bank."""
+    key = name.lower()
+    cached = _BUILTIN_OVERSAMPLED_CACHE.get(key)
+    if cached is not None:
+        return cached
+    raw_tables = load_wavetable(name)
+    finest = raw_tables[-1]
+    bank = build_bandlimited_mipmaps(finest)
+    _BUILTIN_OVERSAMPLED_CACHE[key] = bank
+    return bank
 
 
 def _load_wavetable_source(
@@ -87,11 +146,14 @@ def _load_wavetable_source(
     allow_filesystem: bool = True,
 ) -> tuple[np.ndarray, ...]:
     """Load built-in mipmaps, 1D numpy array, or single-cycle `.wav`/`.flac`/`.ogg` file."""
+    if isinstance(source, WavetableBank):
+        return source.frames[0]
     if isinstance(source, np.ndarray):
-        return build_bandlimited_mipmaps(source)
+        arr = source[0] if source.ndim == 2 and source.shape[0] > 0 else source
+        return build_bandlimited_mipmaps(arr)
 
     if isinstance(source, str) and source.lower() in list_wavetables():
-        return load_wavetable(source)
+        return _load_builtin_oversampled(source)
 
     cand: Path | None = None
     if allow_filesystem:
@@ -110,13 +172,75 @@ def _load_wavetable_source(
             cand = None
 
     if cand is not None and cand.exists() and cand.is_file():
-        data, _ = sf.read(str(cand), dtype="float32", always_2d=True)
-        mono = data[:, 0] if data.shape[1] == 1 else np.mean(data[:, :2], axis=1)
-        return build_bandlimited_mipmaps(mono)
+        frames = load_bank_frames_from_path(cand)
+        return build_bandlimited_mipmaps(frames[0])
 
     if allow_filesystem and isinstance(source, str) and source.strip():
         try:
-            return load_wavetable(source)
+            return _load_builtin_oversampled(source)
+        except (FileNotFoundError, ValueError):
+            pass
+
+    raise FileNotFoundError(
+        f"Wavetable '{source}' not found as a built-in mipmap, audio file, or bundled sample."
+    )
+
+
+def _load_wavetable_bank(
+    source: WavetableSource,
+    *,
+    allow_filesystem: bool = True,
+    frame_size: int = 2048,
+) -> WavetableBank:
+    """Load any wavetable source (2D array, ``.wt``, multi-frame audio, or built-in) into a ``WavetableBank``."""
+    if isinstance(source, WavetableBank):
+        return source
+    if isinstance(source, np.ndarray):
+        if source.ndim == 2:
+            if source.shape[0] < 1:
+                raise ValueError("2D wavetable array must have at least 1 frame.")
+            return WavetableBank(
+                [build_bandlimited_mipmaps(source[i]) for i in range(source.shape[0])],
+                name="custom_bank",
+            )
+        return WavetableBank([build_bandlimited_mipmaps(source)], name="custom")
+
+    if isinstance(source, str) and source.lower() in list_wavetables():
+        return WavetableBank(
+            [_load_builtin_oversampled(source)],
+            name=source.lower(),
+            source_ref=source,
+        )
+
+    cand: Path | None = None
+    if allow_filesystem:
+        cand = Path(source).expanduser()
+        if not cand.exists() and isinstance(source, str):
+            try:
+                cand = resolve_sample(source).path
+            except (FileNotFoundError, KeyError, ValueError):
+                pass
+    elif isinstance(source, str):
+        try:
+            cand = resolve_sample(source).path
+        except (FileNotFoundError, KeyError, ValueError):
+            cand = None
+
+    if cand is not None and cand.exists() and cand.is_file():
+        raw_frames = load_bank_frames_from_path(cand, frame_size=frame_size)
+        return WavetableBank(
+            [build_bandlimited_mipmaps(fr) for fr in raw_frames],
+            name=cand.stem,
+            source_ref=str(source),
+        )
+
+    if allow_filesystem and isinstance(source, str) and source.strip():
+        try:
+            return WavetableBank(
+                [_load_builtin_oversampled(source)],
+                name=source.lower(),
+                source_ref=source,
+            )
         except (FileNotFoundError, ValueError):
             pass
 
@@ -126,11 +250,30 @@ def _load_wavetable_source(
 
 
 def _select_mipmap(mipmaps: tuple[np.ndarray, ...], freq_hz: float) -> np.ndarray:
-    """Pick the highest-resolution bandlimited mipmap whose period fits `SAMPLE_RATE / freq_hz`."""
-    period = SAMPLE_RATE / max(15.0, freq_hz)
+    """Pick the highest-harmonic bandlimited mipmap strictly below Nyquist for `freq_hz`."""
+    safe_freq = max(15.0, float(freq_hz))
+    if (
+        len(mipmaps) == len(_MIPMAP_MAX_HARMONICS)
+        and mipmaps[0].size == _OVERSAMPLED_TABLE_SIZE
+        and mipmaps[-1].size == _OVERSAMPLED_TABLE_SIZE
+    ):
+        # Strict 20 kHz audible-band Nyquist guard keeps 2048-sample linear-interpolation
+        # aliasing below -80 dBc from C4 to C8.
+        max_allowed = int((SAMPLE_RATE * 0.4167) / safe_freq)
+        chosen_idx = 0
+        for idx, max_harm in enumerate(_MIPMAP_MAX_HARMONICS):
+            if max_harm <= max_allowed:
+                chosen_idx = idx
+            else:
+                break
+        return mipmaps[chosen_idx]
+
+    # Safe fallback for legacy variable-size mipmap tuples:
+    # a table of size N can carry up to N/2 harmonics, so (N/2)*freq <= SR/2 -> N <= SR/freq.
+    period = SAMPLE_RATE / safe_freq
     chosen = mipmaps[0]
     for tbl in mipmaps:
-        if tbl.size <= period * 2.0:
+        if tbl.size <= period:
             chosen = tbl
         else:
             break
@@ -328,26 +471,125 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         ] = None,
         morph_mod: Any | None = None,
         cutoff_mod: Any | None = None,
+        position: float | None = None,
+        warp_mode: str = "none",
+        warp_amount: float = 0.0,
+        unison_voices: int = 3,
+        unison_spread: float = 0.8,
+        osc2_wavetable: WavetableSource | None = None,
+        osc2_level: float = 0.0,
+        osc2_semitones: float = 0.0,
+        osc2_detune_cents: float = 0.0,
+        osc2_position: float = 0.0,
+        osc2_warp_mode: str = "none",
+        osc2_warp_amount: float = 0.0,
+        sub_level: float = 0.0,
+        sub_octave: int = -1,
+        sub_waveform: str = "sine",
+        filter_mode: str = "lp12",
+        filter_drive: float = 0.0,
+        lfo1_rate: float = 2.0,
+        lfo1_waveform: str = "sine",
+        lfo2_rate: float = 0.5,
+        lfo2_waveform: str = "tri",
+        mod_routes: Sequence[SynthModRoute | Mapping[str, Any]] | None = None,
+        frame_size: int = 2048,
     ) -> None:
         has_b = wavetable_b is not None and not (
             isinstance(wavetable_b, str) and not wavetable_b.strip()
         )
-        self.wavetable = wavetable if isinstance(wavetable, str) else "custom"
+        self.wavetable = (
+            wavetable
+            if isinstance(wavetable, str)
+            else (wavetable.name if isinstance(wavetable, WavetableBank) else "custom")
+        )
         self.wavetable_b = (
             wavetable_b
             if (isinstance(wavetable_b, str) and has_b)
             else (None if not has_b else "custom_b")
         )
         self._wavetable_source: str | None = (
-            str(wavetable) if isinstance(wavetable, (str, Path)) else None
+            str(wavetable)
+            if isinstance(wavetable, (str, Path))
+            else (
+                wavetable.source_ref if isinstance(wavetable, WavetableBank) else None
+            )
         )
         self._wavetable_b_source: str | None = (
             str(wavetable_b)
             if (has_b and isinstance(wavetable_b, (str, Path)))
             else None
         )
-        self.morph = float(np.clip(morph, 0.0, 1.0))
+        eff_pos = float(np.clip(position if position is not None else morph, 0.0, 1.0))
+        self.morph = eff_pos
+        self.position = eff_pos
         self.unison_detune_cents = float(unison_detune_cents)
+        self.unison_voices = max(1, min(8, int(unison_voices)))
+        self.unison_spread = float(np.clip(unison_spread, 0.0, 1.0))
+
+        self.warp_mode = str(warp_mode).strip().lower()
+        if self.warp_mode not in VALID_WARP_MODES:
+            raise ValueError(
+                f"Unsupported warp_mode '{self.warp_mode}'. Valid: {VALID_WARP_MODES}"
+            )
+        self.warp_amount = float(np.clip(warp_amount, 0.0, 1.0))
+
+        self.osc2_wavetable = (
+            osc2_wavetable
+            if isinstance(osc2_wavetable, str)
+            else (
+                osc2_wavetable.name
+                if isinstance(osc2_wavetable, WavetableBank)
+                else ("custom_osc2" if osc2_wavetable is not None else None)
+            )
+        )
+        self._osc2_wavetable_source: str | None = (
+            str(osc2_wavetable)
+            if isinstance(osc2_wavetable, (str, Path))
+            else (
+                osc2_wavetable.source_ref
+                if isinstance(osc2_wavetable, WavetableBank)
+                else None
+            )
+        )
+        self.osc2_level = float(np.clip(osc2_level, 0.0, 1.5))
+        self.osc2_semitones = float(osc2_semitones)
+        self.osc2_detune_cents = float(osc2_detune_cents)
+        self.osc2_position = float(np.clip(osc2_position, 0.0, 1.0))
+        self.osc2_warp_mode = str(osc2_warp_mode).strip().lower()
+        if self.osc2_warp_mode not in VALID_WARP_MODES:
+            raise ValueError(
+                f"Unsupported osc2_warp_mode '{self.osc2_warp_mode}'. Valid: {VALID_WARP_MODES}"
+            )
+        self.osc2_warp_amount = float(np.clip(osc2_warp_amount, 0.0, 1.0))
+
+        self.sub_level = float(np.clip(sub_level, 0.0, 1.5))
+        self.sub_octave = int(np.clip(sub_octave, -2, 0))
+        self.sub_waveform = str(sub_waveform).strip().lower()
+        if self.sub_waveform not in VALID_SUB_WAVEFORMS:
+            raise ValueError(
+                f"Unsupported sub_waveform '{self.sub_waveform}'. Valid: {VALID_SUB_WAVEFORMS}"
+            )
+
+        self.filter_mode = str(filter_mode).strip().lower()
+        if self.filter_mode not in VALID_WT_FILTER_MODES:
+            raise ValueError(
+                f"Unsupported filter_mode '{self.filter_mode}'. Valid: {VALID_WT_FILTER_MODES}"
+            )
+        self.filter_drive = float(np.clip(filter_drive, 0.0, 1.0))
+        self.lfo1_rate = max(0.01, float(lfo1_rate))
+        self.lfo1_waveform = str(lfo1_waveform).strip().lower()
+        self.lfo2_rate = max(0.01, float(lfo2_rate))
+        self.lfo2_waveform = str(lfo2_waveform).strip().lower()
+        for wf in (self.lfo1_waveform, self.lfo2_waveform):
+            if wf not in VALID_WT_LFO_WAVEFORMS:
+                raise ValueError(
+                    f"Unsupported LFO waveform '{wf}'. Valid: {VALID_WT_LFO_WAVEFORMS}"
+                )
+
+        self.mod_routes: tuple[SynthModRoute, ...] = self._parse_mod_routes(mod_routes)
+        self.frame_size = max(64, int(frame_size))
+
         self.cutoff_hz = float(cutoff_hz)
         self.resonance = float(np.clip(resonance, 0.5, 14.0))
         self.env_amount = float(env_amount)
@@ -366,10 +608,18 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         self.morph_mod = morph_mod
         self.cutoff_mod = cutoff_mod
 
-        self._mipmaps_a = _load_wavetable_source(wavetable)
+        self._bank_a: WavetableBank = _load_wavetable_bank(
+            wavetable, frame_size=self.frame_size
+        )
+        self._mipmaps_a = self._bank_a.frames[0]
         self._mipmaps_b = (
             _load_wavetable_source(wavetable_b)
             if has_b and wavetable_b is not None
+            else None
+        )
+        self._bank_osc2: WavetableBank | None = (
+            _load_wavetable_bank(osc2_wavetable, frame_size=self.frame_size)
+            if osc2_wavetable is not None
             else None
         )
         self._padded_mipmaps_a: dict[int, np.ndarray] = {
@@ -381,10 +631,112 @@ class WavetableSynth(ExpressiveInstrumentMixin):
             else None
         )
 
+    @staticmethod
+    def _parse_mod_routes(
+        routes: Sequence[SynthModRoute | Mapping[str, Any]] | None,
+    ) -> tuple[SynthModRoute, ...]:
+        if not routes:
+            return ()
+        out: list[SynthModRoute] = []
+        for item in routes:
+            if isinstance(item, SynthModRoute):
+                out.append(item)
+            elif isinstance(item, Mapping):
+                out.append(
+                    SynthModRoute(
+                        source=str(item["source"]).strip().lower(),
+                        target=str(item["target"]).strip().lower(),
+                        amount=float(item.get("amount", 0.0)),
+                        via=(
+                            str(item["via"]).strip().lower()
+                            if item.get("via") is not None
+                            else None
+                        ),
+                    )
+                )
+            else:
+                raise TypeError(
+                    f"WavetableSynth mod_routes entries must be SynthModRoute or dict, got {type(item).__name__}"
+                )
+        return tuple(out)
+
+    def inspect(self) -> dict[str, Any]:
+        """Return read-only structural metadata for WavetableSynth."""
+        return {
+            "wavetable": (
+                str(self.wavetable)
+                if isinstance(self.wavetable, (str, Path))
+                else type(self.wavetable).__name__
+            ),
+            "wavetable_b": (
+                str(self.wavetable_b)
+                if isinstance(self.wavetable_b, (str, Path))
+                else (
+                    type(self.wavetable_b).__name__
+                    if self.wavetable_b is not None
+                    else None
+                )
+            ),
+            "morph": float(self.morph),
+            "position": float(self.position),
+            "num_frames": int(self._bank_a.num_frames),
+            "warp_mode": self.warp_mode,
+            "warp_amount": float(self.warp_amount),
+            "unison_voices": int(self.unison_voices),
+            "unison_detune_cents": float(self.unison_detune_cents),
+            "unison_spread": float(self.unison_spread),
+            "osc2_wavetable": self.osc2_wavetable,
+            "osc2_level": float(self.osc2_level),
+            "osc2_semitones": float(self.osc2_semitones),
+            "osc2_position": float(self.osc2_position),
+            "sub_level": float(self.sub_level),
+            "sub_octave": int(self.sub_octave),
+            "sub_waveform": self.sub_waveform,
+            "filter_mode": self.filter_mode,
+            "filter_drive": float(self.filter_drive),
+            "cutoff_hz": float(self.cutoff_hz),
+            "resonance": float(self.resonance),
+            "env_amount": float(self.env_amount),
+            "attack_s": float(self.attack_s),
+            "decay_s": float(self.decay_s),
+            "sustain": float(self.sustain),
+            "release_s": float(self.release_s),
+            "flt_attack_s": float(self.flt_attack_s),
+            "flt_decay_s": float(self.flt_decay_s),
+            "flt_sustain": float(self.flt_sustain),
+            "flt_release_s": float(self.flt_release_s),
+            "lfo1_rate": float(self.lfo1_rate),
+            "lfo1_waveform": self.lfo1_waveform,
+            "lfo2_rate": float(self.lfo2_rate),
+            "lfo2_waveform": self.lfo2_waveform,
+            "mod_route_count": len(self.mod_routes),
+            "has_morph_mod": self.morph_mod is not None,
+            "has_cutoff_mod": self.cutoff_mod is not None,
+        }
+
+    def supported_note_expressions(self) -> frozenset[str]:
+        return frozenset(
+            {"pitch_bend", "timbre", "pressure", "vibrato", "pan", "fine_pitch"}
+        )
+
     @classmethod
     def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
         return {
             "morph": ParameterSpec("morph", 0.0, min_value=0.0, max_value=1.0),
+            "position": ParameterSpec("position", 0.0, min_value=0.0, max_value=1.0),
+            "warp_amount": ParameterSpec(
+                "warp_amount", 0.0, min_value=0.0, max_value=1.0
+            ),
+            "osc2_level": ParameterSpec(
+                "osc2_level", 0.0, min_value=0.0, max_value=1.5
+            ),
+            "osc2_position": ParameterSpec(
+                "osc2_position", 0.0, min_value=0.0, max_value=1.0
+            ),
+            "sub_level": ParameterSpec("sub_level", 0.0, min_value=0.0, max_value=1.5),
+            "filter_drive": ParameterSpec(
+                "filter_drive", 0.0, min_value=0.0, max_value=1.0
+            ),
             "cutoff_hz": ParameterSpec(
                 "cutoff_hz",
                 4200.0,
@@ -417,6 +769,24 @@ class WavetableSynth(ExpressiveInstrumentMixin):
     def parameter_specs(self) -> dict[str, ParameterSpec]:
         return {
             "morph": ParameterSpec("morph", self.morph, min_value=0.0, max_value=1.0),
+            "position": ParameterSpec(
+                "position", self.position, min_value=0.0, max_value=1.0
+            ),
+            "warp_amount": ParameterSpec(
+                "warp_amount", self.warp_amount, min_value=0.0, max_value=1.0
+            ),
+            "osc2_level": ParameterSpec(
+                "osc2_level", self.osc2_level, min_value=0.0, max_value=1.5
+            ),
+            "osc2_position": ParameterSpec(
+                "osc2_position", self.osc2_position, min_value=0.0, max_value=1.0
+            ),
+            "sub_level": ParameterSpec(
+                "sub_level", self.sub_level, min_value=0.0, max_value=1.5
+            ),
+            "filter_drive": ParameterSpec(
+                "filter_drive", self.filter_drive, min_value=0.0, max_value=1.0
+            ),
             "cutoff_hz": ParameterSpec(
                 "cutoff_hz",
                 self.cutoff_hz,
@@ -460,7 +830,23 @@ class WavetableSynth(ExpressiveInstrumentMixin):
 
         params: dict[str, Any] = {
             "morph": self.morph,
+            "position": self.position,
+            "warp_mode": self.warp_mode,
+            "warp_amount": self.warp_amount,
+            "unison_voices": self.unison_voices,
             "unison_detune_cents": self.unison_detune_cents,
+            "unison_spread": self.unison_spread,
+            "osc2_level": self.osc2_level,
+            "osc2_semitones": self.osc2_semitones,
+            "osc2_detune_cents": self.osc2_detune_cents,
+            "osc2_position": self.osc2_position,
+            "osc2_warp_mode": self.osc2_warp_mode,
+            "osc2_warp_amount": self.osc2_warp_amount,
+            "sub_level": self.sub_level,
+            "sub_octave": self.sub_octave,
+            "sub_waveform": self.sub_waveform,
+            "filter_mode": self.filter_mode,
+            "filter_drive": self.filter_drive,
             "cutoff_hz": self.cutoff_hz,
             "resonance": self.resonance,
             "env_amount": self.env_amount,
@@ -472,9 +858,26 @@ class WavetableSynth(ExpressiveInstrumentMixin):
             "flt_decay_s": self.flt_decay_s,
             "flt_sustain": self.flt_sustain,
             "flt_release_s": self.flt_release_s,
+            "lfo1_rate": self.lfo1_rate,
+            "lfo1_waveform": self.lfo1_waveform,
+            "lfo2_rate": self.lfo2_rate,
+            "lfo2_waveform": self.lfo2_waveform,
+            "frame_size": self.frame_size,
         }
+        if self.mod_routes:
+            params["mod_routes"] = [
+                {
+                    "source": r.source,
+                    "target": r.target,
+                    "amount": float(r.amount),
+                    **({"via": r.via} if r.via is not None else {}),
+                }
+                for r in self.mod_routes
+            ]
         if self._wavetable_b_source is not None:
             params["wavetable_b"] = self._wavetable_b_source
+        if self._osc2_wavetable_source is not None:
+            params["osc2_wavetable"] = self._osc2_wavetable_source
         return Preset(
             name=name or f"wavetable_{self.wavetable}",
             kind="wavetable",
@@ -523,22 +926,59 @@ class WavetableSynth(ExpressiveInstrumentMixin):
                 allowed_root=allowed_root,
             )
 
-        mipmaps_a = _load_wavetable_source(
-            validated_a, allow_filesystem=not is_bundled_a
+        raw_osc2 = params.pop("osc2_wavetable", None)
+        has_osc2 = raw_osc2 is not None and not (
+            isinstance(raw_osc2, str) and not raw_osc2.strip()
+        )
+        validated_osc2: str | None = None
+        is_bundled_osc2 = False
+        if has_osc2:
+            validated_osc2, is_bundled_osc2 = _validate_preset_source(
+                str(raw_osc2),
+                kind=preset.kind,
+                preset_name=preset.name,
+                field_name="params.osc2_wavetable",
+                allow_external_paths=allow_external_paths,
+                allowed_root=allowed_root,
+            )
+
+        fsize = int(params.get("frame_size", 2048))
+        bank_a = _load_wavetable_bank(
+            validated_a, allow_filesystem=not is_bundled_a, frame_size=fsize
         )
         mipmaps_b = (
             _load_wavetable_source(validated_b, allow_filesystem=not is_bundled_b)
             if validated_b is not None
             else None
         )
+        bank_osc2 = (
+            _load_wavetable_bank(
+                validated_osc2, allow_filesystem=not is_bundled_osc2, frame_size=fsize
+            )
+            if validated_osc2 is not None
+            else None
+        )
         inst = cls("moog", **params)
         inst.wavetable = validated_a
         inst._wavetable_source = validated_a
-        inst._mipmaps_a = mipmaps_a
+        inst._bank_a = bank_a
+        inst._mipmaps_a = bank_a.frames[0]
+        inst._padded_mipmaps_a = {
+            id(tbl): _pad_cyclic_table(tbl) for tbl in inst._mipmaps_a
+        }
         if validated_b is not None:
             inst.wavetable_b = validated_b
             inst._wavetable_b_source = validated_b
             inst._mipmaps_b = mipmaps_b
+            inst._padded_mipmaps_b = (
+                {id(tbl): _pad_cyclic_table(tbl) for tbl in mipmaps_b}
+                if mipmaps_b is not None
+                else None
+            )
+        if validated_osc2 is not None and bank_osc2 is not None:
+            inst.osc2_wavetable = validated_osc2
+            inst._osc2_wavetable_source = validated_osc2
+            inst._bank_osc2 = bank_osc2
         return inst
 
     def _render_voice(
@@ -550,31 +990,151 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         morph_curve: np.ndarray | None = None,
         cutoff_curve: np.ndarray | None = None,
         pb_semis_curve: np.ndarray | None = None,
+        velocity: float = 1.0,
+        pitch_midi: int = 60,
+        cc1_curve: np.ndarray | None = None,
+        cc74_curve: np.ndarray | None = None,
+        cc11_curve: np.ndarray | None = None,
+        warp_curve: np.ndarray | None = None,
+        osc2_pos_curve: np.ndarray | None = None,
+        osc2_lvl_curve: np.ndarray | None = None,
+        sub_lvl_curve: np.ndarray | None = None,
+        drive_curve: np.ndarray | None = None,
     ) -> np.ndarray:
+        amp_env = _adsr_curve(
+            note_n,
+            voice_n,
+            attack_s=self.attack_s,
+            decay_s=self.decay_s,
+            sustain=self.sustain,
+            release_s=self.release_s,
+        )
+        need_flt_env = abs(self.env_amount) > 1e-4 or any(
+            r.source == "filter_env" or r.via == "filter_env" for r in self.mod_routes
+        )
+        flt_env = (
+            _adsr_curve(
+                note_n,
+                voice_n,
+                attack_s=self.flt_attack_s,
+                decay_s=self.flt_decay_s,
+                sustain=self.flt_sustain,
+                release_s=self.flt_release_s,
+            )
+            if need_flt_env
+            else None
+        )
+
+        # Evaluate SynthModRoute modulation matrix if configured
+        mod_offsets: dict[str, np.ndarray] = {}
+        if self.mod_routes:
+            lfo1 = (
+                eval_lfo_curve(self.lfo1_waveform, self.lfo1_rate, voice_n)
+                if any(r.source == "lfo1" or r.via == "lfo1" for r in self.mod_routes)
+                else None
+            )
+            lfo2 = (
+                eval_lfo_curve(self.lfo2_waveform, self.lfo2_rate, voice_n)
+                if any(r.source == "lfo2" or r.via == "lfo2" for r in self.mod_routes)
+                else None
+            )
+            keytrack_val = float(np.clip((pitch_midi - 60.0) / 36.0, -1.0, 1.0))
+
+            def _src_arr(name: str) -> np.ndarray:
+                if name == "lfo1" and lfo1 is not None:
+                    return lfo1
+                if name == "lfo2" and lfo2 is not None:
+                    return lfo2
+                if name == "amp_env":
+                    return amp_env
+                if name == "filter_env" and flt_env is not None:
+                    return flt_env
+                if name in ("vel", "velocity"):
+                    return np.full(voice_n, float(velocity), dtype=np.float32)
+                if name in ("key", "keytrack"):
+                    return np.full(voice_n, keytrack_val, dtype=np.float32)
+                if name == "cc1" and cc1_curve is not None:
+                    return cc1_curve
+                if name == "cc74" and cc74_curve is not None:
+                    return cc74_curve
+                if name == "cc11" and cc11_curve is not None:
+                    return cc11_curve
+                return np.zeros(voice_n, dtype=np.float32)
+
+            for route in self.mod_routes:
+                if abs(route.amount) <= 1e-9:
+                    continue
+                val = _src_arr(route.source) * np.float32(route.amount)
+                if route.via is not None:
+                    val = val * _src_arr(route.via)
+                tgt = route.target
+                if tgt == "morph":
+                    tgt = "position"
+                elif tgt == "cutoff":
+                    tgt = "cutoff_hz"
+                if tgt in mod_offsets:
+                    mod_offsets[tgt] = mod_offsets[tgt] + val
+                else:
+                    mod_offsets[tgt] = val.copy()
+
+        # Effective pitch bend (including pitch modulation routes)
+        eff_pb = pb_semis_curve
+        if "pitch" in mod_offsets:
+            p_mod = mod_offsets["pitch"] * np.float32(12.0)
+            eff_pb = p_mod if eff_pb is None else (eff_pb + p_mod)
+
+        # Effective position / morph and warp
+        m_arr: np.ndarray | float = (
+            np.clip(morph_curve, 0.0, 1.0).astype(np.float32)
+            if morph_curve is not None
+            else self.position
+        )
+        if "position" in mod_offsets:
+            m_arr = np.clip(
+                (
+                    m_arr
+                    if isinstance(m_arr, np.ndarray)
+                    else np.full(voice_n, float(m_arr), dtype=np.float32)
+                )
+                + mod_offsets["position"],
+                0.0,
+                1.0,
+            ).astype(np.float32)
+
+        w_arr: np.ndarray | float = (
+            np.clip(warp_curve, 0.0, 1.0).astype(np.float32)
+            if warp_curve is not None
+            else self.warp_amount
+        )
+        if "warp_amount" in mod_offsets:
+            w_arr = np.clip(
+                (
+                    w_arr
+                    if isinstance(w_arr, np.ndarray)
+                    else np.full(voice_n, float(w_arr), dtype=np.float32)
+                )
+                + mod_offsets["warp_amount"],
+                0.0,
+                1.0,
+            ).astype(np.float32)
+
         det = float(2.0 ** (self.unison_detune_cents / 1200.0))
         unison_max = max(det, 1.0 / det)
-
-        if (
-            pb_semis_curve is not None
-            and pb_semis_curve.size > 0
-            and float(np.max(np.abs(pb_semis_curve))) > 1e-4
-        ):
-            f_inst = freq_hz * np.power(2.0, pb_semis_curve.astype(np.float64) / 12.0)
+        has_pb = (
+            eff_pb is not None
+            and eff_pb.size > 0
+            and float(np.max(np.abs(eff_pb))) > 1e-4
+        )
+        if has_pb:
+            assert eff_pb is not None
+            f_inst = freq_hz * np.power(2.0, eff_pb.astype(np.float64) / 12.0)
             max_freq_hz = float(np.max(f_inst)) * unison_max
             base_phase = np.cumsum(f_inst / SAMPLE_RATE)
-            l_det_phase = np.cumsum((f_inst / det) / SAMPLE_RATE)
-            r_det_phase = np.cumsum((f_inst * det) / SAMPLE_RATE)
         else:
+            f_inst = None
             max_freq_hz = freq_hz * unison_max
             t = np.arange(voice_n, dtype=np.float64) / SAMPLE_RATE
             base_phase = freq_hz * t
-            l_det_phase = (freq_hz / det) * t
-            r_det_phase = (freq_hz * det) * t
-
-        tbl_a = _select_mipmap(self._mipmaps_a, max_freq_hz)
-        padded_a = self._padded_mipmaps_a.get(id(tbl_a))
-        if padded_a is None:
-            padded_a = _pad_cyclic_table(tbl_a)
 
         padded_b: np.ndarray | None = None
         if self._mipmaps_b is not None:
@@ -587,34 +1147,143 @@ class WavetableSynth(ExpressiveInstrumentMixin):
             if padded_b is None:
                 padded_b = _pad_cyclic_table(tbl_b)
 
-        m_arr: np.ndarray | float = (
-            np.clip(morph_curve, 0.0, 1.0).astype(np.float32)
-            if morph_curve is not None
-            else self.morph
-        )
-
-        def _osc(ph: np.ndarray) -> np.ndarray:
-            sig = _sample_table(padded_a, ph, padded=True)
-            if padded_b is not None and (isinstance(m_arr, np.ndarray) or m_arr > 1e-4):
-                sig = (
-                    sig * (1.0 - m_arr)
-                    + _sample_table(padded_b, ph, padded=True) * m_arr
+        def _osc1(ph: np.ndarray) -> np.ndarray:
+            w_ph = apply_phase_warp(ph, self.warp_mode, w_arr)
+            if self._bank_a.num_frames > 1:
+                sig = self._bank_a.sample_at(
+                    w_ph, max_freq_hz, m_arr, _select_mipmap, _sample_table
                 )
-            return sig
+            else:
+                tbl_a = _select_mipmap(self._mipmaps_a, max_freq_hz)
+                padded_a = self._padded_mipmaps_a.get(id(tbl_a))
+                if padded_a is None:
+                    padded_a = _pad_cyclic_table(tbl_a)
+                sig = _sample_table(padded_a, w_ph, padded=True)
+                if padded_b is not None and (
+                    isinstance(m_arr, np.ndarray) or m_arr > 1e-4
+                ):
+                    sig = (
+                        sig * (1.0 - m_arr)
+                        + _sample_table(padded_b, w_ph, padded=True) * m_arr
+                    )
+            return apply_post_wave_warp(sig, self.warp_mode, w_arr)
 
-        center = 0.6 * _osc(base_phase)
-        left = center + 0.4 * _osc(l_det_phase)
-        right = center + 0.4 * _osc(r_det_phase)
+        if self.unison_voices == 3 and abs(self.unison_spread - 0.8) <= 1e-6:
+            if has_pb and f_inst is not None:
+                l_det_phase = np.cumsum((f_inst / det) / SAMPLE_RATE)
+                r_det_phase = np.cumsum((f_inst * det) / SAMPLE_RATE)
+            else:
+                t_u = np.arange(voice_n, dtype=np.float64) / SAMPLE_RATE
+                l_det_phase = (freq_hz / det) * t_u
+                r_det_phase = (freq_hz * det) * t_u
+            center = 0.6 * _osc1(base_phase)
+            left = center + 0.4 * _osc1(l_det_phase)
+            right = center + 0.4 * _osc1(r_det_phase)
+        elif self.unison_voices == 1:
+            mono_u = _osc1(base_phase)
+            left = mono_u
+            right = mono_u.copy()
+        else:
+            left = np.zeros(voice_n, dtype=np.float32)
+            right = np.zeros(voice_n, dtype=np.float32)
+            n_u = self.unison_voices
+            norm_u = 1.0 / float(np.sqrt(n_u))
+            t_u = np.arange(voice_n, dtype=np.float64) / SAMPLE_RATE
+            for ui in range(n_u):
+                frac = (2.0 * ui / float(n_u - 1)) - 1.0  # [-1, +1]
+                u_det = float(2.0 ** ((frac * self.unison_detune_cents) / 1200.0))
+                if has_pb and f_inst is not None:
+                    u_ph = np.cumsum((f_inst * u_det) / SAMPLE_RATE)
+                else:
+                    u_ph = (freq_hz * u_det) * t_u
+                sig_u = _osc1(u_ph) * np.float32(norm_u)
+                pan_u = frac * self.unison_spread
+                ang = (pan_u + 1.0) * (np.pi * 0.25)
+                left += sig_u * np.float32(np.cos(ang))
+                right += sig_u * np.float32(np.sin(ang))
 
-        amp_env = _adsr_curve(
-            note_n,
-            voice_n,
-            attack_s=self.attack_s,
-            decay_s=self.decay_s,
-            sustain=self.sustain,
-            release_s=self.release_s,
+        # Optional Oscillator 2
+        osc2_lvl: np.ndarray | float = (
+            osc2_lvl_curve if osc2_lvl_curve is not None else self.osc2_level
         )
-        stereo = np.vstack([left, right]).astype(np.float32) * amp_env[np.newaxis, :]
+        if "osc2_level" in mod_offsets:
+            osc2_lvl = np.clip(
+                (
+                    osc2_lvl
+                    if isinstance(osc2_lvl, np.ndarray)
+                    else np.full(voice_n, float(osc2_lvl), dtype=np.float32)
+                )
+                + mod_offsets["osc2_level"],
+                0.0,
+                1.5,
+            ).astype(np.float32)
+        has_osc2_lvl = (
+            isinstance(osc2_lvl, np.ndarray) and float(np.max(osc2_lvl)) > 1e-5
+        ) or (not isinstance(osc2_lvl, np.ndarray) and float(osc2_lvl) > 1e-5)
+        if has_osc2_lvl:
+            bank2 = self._bank_osc2 if self._bank_osc2 is not None else self._bank_a
+            o2_mult = float(
+                2.0 ** ((self.osc2_semitones + self.osc2_detune_cents / 100.0) / 12.0)
+            )
+            o2_phase = base_phase * o2_mult
+            o2_pos: np.ndarray | float = (
+                osc2_pos_curve if osc2_pos_curve is not None else self.osc2_position
+            )
+            if "osc2_position" in mod_offsets:
+                o2_pos = np.clip(
+                    (
+                        o2_pos
+                        if isinstance(o2_pos, np.ndarray)
+                        else np.full(voice_n, float(o2_pos), dtype=np.float32)
+                    )
+                    + mod_offsets["osc2_position"],
+                    0.0,
+                    1.0,
+                ).astype(np.float32)
+            o2_wph = apply_phase_warp(
+                o2_phase, self.osc2_warp_mode, self.osc2_warp_amount
+            )
+            o2_sig = bank2.sample_at(
+                o2_wph, max_freq_hz * o2_mult, o2_pos, _select_mipmap, _sample_table
+            )
+            o2_sig = apply_post_wave_warp(
+                o2_sig, self.osc2_warp_mode, self.osc2_warp_amount
+            )
+            o2_scaled = (o2_sig * osc2_lvl).astype(np.float32)
+            left = left + o2_scaled
+            right = right + o2_scaled
+
+        # Optional Sub Oscillator
+        sub_lvl: np.ndarray | float = (
+            sub_lvl_curve if sub_lvl_curve is not None else self.sub_level
+        )
+        if "sub_level" in mod_offsets:
+            sub_lvl = np.clip(
+                (
+                    sub_lvl
+                    if isinstance(sub_lvl, np.ndarray)
+                    else np.full(voice_n, float(sub_lvl), dtype=np.float32)
+                )
+                + mod_offsets["sub_level"],
+                0.0,
+                1.5,
+            ).astype(np.float32)
+        has_sub_lvl = (
+            isinstance(sub_lvl, np.ndarray) and float(np.max(sub_lvl)) > 1e-5
+        ) or (not isinstance(sub_lvl, np.ndarray) and float(sub_lvl) > 1e-5)
+        if has_sub_lvl:
+            sub_sig = (
+                render_sub_osc(base_phase, self.sub_waveform, self.sub_octave) * sub_lvl
+            ).astype(np.float32)
+            left = left + sub_sig
+            right = right + sub_sig
+
+        amp_mult = amp_env.copy()
+        if "amp" in mod_offsets:
+            amp_mult = np.clip(amp_mult * (1.0 + mod_offsets["amp"]), 0.0, 2.0).astype(
+                np.float32
+            )
+        stereo = np.vstack([left, right]).astype(np.float32) * amp_mult[np.newaxis, :]
 
         # Compute base + modulated + filter-envelope cutoff curve
         if cutoff_curve is not None:
@@ -622,22 +1291,39 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         else:
             fc_arr = np.full(voice_n, self.cutoff_hz, dtype=np.float64)
 
-        if abs(self.env_amount) > 1e-4:
-            flt_env = _adsr_curve(
-                note_n,
-                voice_n,
-                attack_s=self.flt_attack_s,
-                decay_s=self.flt_decay_s,
-                sustain=self.flt_sustain,
-                release_s=self.flt_release_s,
-            ).astype(np.float64)
+        if abs(self.env_amount) > 1e-4 and flt_env is not None:
+            flt_e64 = flt_env.astype(np.float64)
             if abs(self.env_amount) <= 10.0:
-                fc_arr = fc_arr * np.power(2.0, self.env_amount * flt_env)
+                fc_arr = fc_arr * np.power(2.0, self.env_amount * flt_e64)
             else:
-                fc_arr = fc_arr + self.env_amount * flt_env
+                fc_arr = fc_arr + self.env_amount * flt_e64
+
+        if "cutoff_hz" in mod_offsets:
+            fc_arr = fc_arr * np.power(
+                2.0, mod_offsets["cutoff_hz"].astype(np.float64) * 4.0
+            )
 
         fc_arr = np.clip(fc_arr, 30.0, SAMPLE_RATE * 0.45)
-        stereo = _apply_resonant_lowpass(stereo, fc_arr, self.resonance)
+        eff_res = self.resonance
+        if "resonance" in mod_offsets:
+            eff_res = float(
+                np.clip(
+                    self.resonance + float(np.mean(mod_offsets["resonance"])) * 6.0,
+                    0.5,
+                    14.0,
+                )
+            )
+        eff_drive = (
+            float(np.mean(drive_curve))
+            if drive_curve is not None
+            else self.filter_drive
+        )
+        if self.filter_mode == "lp12" and eff_drive <= 1e-4:
+            stereo = _apply_resonant_lowpass(stereo, fc_arr, eff_res)
+        else:
+            stereo = apply_multimode_filter(
+                stereo, fc_arr, eff_res, mode=self.filter_mode, drive=eff_drive
+            )
         return stereo * 0.45
 
     def render(
@@ -715,11 +1401,36 @@ class WavetableSynth(ExpressiveInstrumentMixin):
             return AudioBuffer.silence(0)
 
         auto = self._evaluate_param_automation(
-            param_automation, tl, total_samples, aliases={"cutoff": "cutoff_hz"}
+            param_automation,
+            tl,
+            total_samples,
+            aliases={"cutoff": "cutoff_hz"},
         )
 
-        # Evaluate optional morph / cutoff modulators & param_automation
-        morph_full: np.ndarray | None = auto.get("morph")
+        # Evaluate optional position / morph / cutoff modulators & param_automation
+        morph_full: np.ndarray | None = auto.get("position")
+        if morph_full is None:
+            morph_full = auto.get("morph")
+        warp_full: np.ndarray | None = auto.get("warp_amount")
+        osc2_pos_full: np.ndarray | None = auto.get("osc2_position")
+        osc2_lvl_full: np.ndarray | None = auto.get("osc2_level")
+        sub_lvl_full: np.ndarray | None = auto.get("sub_level")
+        drive_full: np.ndarray | None = auto.get("filter_drive")
+        cc1_full = (
+            build_cc_curve(cc_events, 1, 0, tl, total_samples)
+            if (cc_events and self.mod_routes)
+            else None
+        )
+        cc74_full = (
+            build_cc_curve(cc_events, 74, 64, tl, total_samples)
+            if (cc_events and self.mod_routes)
+            else None
+        )
+        cc11_full = (
+            build_cc_curve(cc_events, 11, 127, tl, total_samples)
+            if (cc_events and self.mod_routes)
+            else None
+        )
         if morph_full is None and self.morph_mod is not None:
             morph_full = self._evaluate_control_source(
                 self.morph_mod, tl, total_samples, target="morph"
@@ -807,6 +1518,7 @@ class WavetableSynth(ExpressiveInstrumentMixin):
                 return None
 
         out = np.zeros((2, total_samples), dtype=np.float32)
+        prev_pitch_by_ch: dict[int, float] = {}
         orig_res = self.resonance
         orig_det = self.unison_detune_cents
         orig_env = self.env_amount
@@ -872,6 +1584,22 @@ class WavetableSynth(ExpressiveInstrumentMixin):
                     if pb_ch is not None
                     else None
                 )
+                (
+                    expr_pb,
+                    expr_timbre,
+                    expr_pres,
+                    mod_x_off,
+                    mod_y_off,
+                ) = build_note_expression_curves(
+                    note,
+                    prev_pitch=prev_pitch_by_ch.get(ch),
+                    start_idx=start_idx,
+                    voice_len=voice_n,
+                    tl=tl,
+                )
+                prev_pitch_by_ch[ch] = float(note.pitch)
+                if expr_pb is not None:
+                    pb_seg = expr_pb if pb_seg is None else (pb_seg + expr_pb)
 
                 voice = (
                     self._render_voice(
@@ -881,8 +1609,58 @@ class WavetableSynth(ExpressiveInstrumentMixin):
                         morph_curve=m_seg,
                         cutoff_curve=c_seg,
                         pb_semis_curve=pb_seg,
+                        velocity=vel,
+                        pitch_midi=int(note.pitch),
+                        cc1_curve=(
+                            cc1_full[start_idx : start_idx + voice_n]
+                            if cc1_full is not None
+                            else None
+                        ),
+                        cc74_curve=(
+                            cc74_full[start_idx : start_idx + voice_n]
+                            if cc74_full is not None
+                            else None
+                        ),
+                        cc11_curve=(
+                            cc11_full[start_idx : start_idx + voice_n]
+                            if cc11_full is not None
+                            else None
+                        ),
+                        warp_curve=(
+                            warp_full[start_idx : start_idx + voice_n]
+                            if warp_full is not None
+                            else None
+                        ),
+                        osc2_pos_curve=(
+                            osc2_pos_full[start_idx : start_idx + voice_n]
+                            if osc2_pos_full is not None
+                            else None
+                        ),
+                        osc2_lvl_curve=(
+                            osc2_lvl_full[start_idx : start_idx + voice_n]
+                            if osc2_lvl_full is not None
+                            else None
+                        ),
+                        sub_lvl_curve=(
+                            sub_lvl_full[start_idx : start_idx + voice_n]
+                            if sub_lvl_full is not None
+                            else None
+                        ),
+                        drive_curve=(
+                            drive_full[start_idx : start_idx + voice_n]
+                            if drive_full is not None
+                            else None
+                        ),
                     )
                     * vel
+                )
+                voice = apply_note_expression_post(
+                    voice,
+                    timbre_curve=expr_timbre,
+                    pressure_curve=expr_pres,
+                    mod_x_offset=mod_x_off,
+                    mod_y_offset=mod_y_off,
+                    resample_pitch=False,
                 )
 
                 cc_gain_ch = _get_cc_gain_curve(ch)

@@ -186,8 +186,8 @@ class FXStage:
             self.name = "stage"
 
     def reset(self) -> None:
-        """Clear internal DSP state for Pedalboard plugin stages."""
-        if self.is_plugin and hasattr(self.processor, "reset"):
+        """Clear internal DSP state for Pedalboard plugin or stateful callable stages."""
+        if hasattr(self.processor, "reset") and callable(self.processor.reset):
             self.processor.reset()
 
     def __call__(self, buf: AudioBuffer, *, reset: bool = True) -> AudioBuffer:
@@ -206,7 +206,10 @@ class FXStage:
                 return AudioBuffer(buf.data.copy())
             out = run_pedalboard([self.processor], buf.data, SAMPLE_RATE, reset=reset)
             return AudioBuffer(out).pad_or_trim(buf.num_samples)
-        raw_out = self.processor(buf)
+        if hasattr(self.processor, "process") and hasattr(self.processor, "reset"):
+            raw_out = self.processor.process(buf, reset=reset)
+        else:
+            raw_out = self.processor(buf)
         if not isinstance(raw_out, AudioBuffer):
             raw_out = AudioBuffer.from_array(np.asarray(raw_out))
         # Callable stages may legitimately EXTEND length (reverb/delay tails);
@@ -221,8 +224,10 @@ class FXStage:
         wet = self.process_wet(buf, reset=reset)
         if self.mix < 1.0:
             m = float(np.clip(self.mix, 0.0, 1.0))
-            length = max(buf.num_samples, wet.num_samples)
-            dry_aligned = buf.pad_or_trim(length)
+            align_fn = getattr(self.processor, "align_dry", None)
+            dry_src = align_fn(buf) if callable(align_fn) else buf
+            length = max(dry_src.num_samples, wet.num_samples)
+            dry_aligned = dry_src.pad_or_trim(length)
             wet_aligned = wet.pad_or_trim(length)
             out = (
                 dry_aligned.data.astype(np.float32) * (1.0 - m)

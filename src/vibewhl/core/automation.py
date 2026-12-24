@@ -7,7 +7,13 @@ from typing import Literal
 
 import numpy as np
 
-from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.buffer import (
+    SAMPLE_RATE,
+    AudioBuffer,
+    PanLaw,
+    PanMode,
+    apply_stereo_pan_array,
+)
 from vibewhl.core.timeline import Timeline
 
 CurveType = Literal["linear", "smooth", "step", "exp", "log"]
@@ -474,8 +480,13 @@ def apply_pan_automation(
     buf: AudioBuffer,
     lane: AutomationLane,
     timeline: Timeline,
+    *,
+    mode: PanMode = "balance",
+    pan_law: PanLaw = "-3db_compensated",
+    pan_l: float | None = None,
+    pan_r: float | None = None,
 ) -> AudioBuffer:
-    """Apply a constant-power pan automation lane (`-1.0..+1.0`) sample-accurately to `buf`."""
+    """Apply a pan automation lane (`-1.0..+1.0`) sample-accurately to `buf`."""
     if buf.num_samples == 0 or not lane.points:
         return AudioBuffer(buf.data.copy())
     pan_curve = np.clip(
@@ -483,11 +494,16 @@ def apply_pan_automation(
     )
     if pan_curve.size == 0:
         return AudioBuffer(buf.data.copy())
-    angles = (pan_curve + 1.0) * (np.pi / 4.0)
-    gl = (np.cos(angles) * np.sqrt(2.0)).astype(np.float32)
-    gr = (np.sin(angles) * np.sqrt(2.0)).astype(np.float32)
-    out = np.vstack([buf.data[0] * gl, buf.data[1] * gr])
-    return AudioBuffer(out)
+    return AudioBuffer(
+        apply_stereo_pan_array(
+            buf.data,
+            pan_curve,
+            mode=mode,
+            pan_law=pan_law,
+            pan_l=pan_l,
+            pan_r=pan_r,
+        )
+    )
 
 
 def apply_width_automation(
@@ -521,8 +537,16 @@ def apply_gain_db_curve(buf: AudioBuffer, db_curve: np.ndarray) -> AudioBuffer:
     )
 
 
-def apply_pan_curve(buf: AudioBuffer, pan_curve: np.ndarray) -> AudioBuffer:
-    """Apply a sample-rate constant-power pan curve to `buf`."""
+def apply_pan_curve(
+    buf: AudioBuffer,
+    pan_curve: np.ndarray,
+    *,
+    mode: PanMode = "balance",
+    pan_law: PanLaw = "-3db_compensated",
+    pan_l: float | None = None,
+    pan_r: float | None = None,
+) -> AudioBuffer:
+    """Apply a sample-rate pan curve to `buf` with configurable mode and pan law."""
     if buf.num_samples == 0:
         return AudioBuffer(buf.data.copy())
     curve = np.asarray(pan_curve, dtype=np.float64).reshape(-1)
@@ -530,12 +554,15 @@ def apply_pan_curve(buf: AudioBuffer, pan_curve: np.ndarray) -> AudioBuffer:
         return AudioBuffer(buf.data.copy())
     if curve.size < buf.num_samples:
         curve = np.pad(curve, (0, buf.num_samples - curve.size), mode="edge")
-    pan = np.clip(curve[: buf.num_samples], -1.0, 1.0)
-    angles = (pan + 1.0) * (np.pi / 4.0)
-    gl = (np.cos(angles) * np.sqrt(2.0)).astype(np.float32)
-    gr = (np.sin(angles) * np.sqrt(2.0)).astype(np.float32)
     return AudioBuffer(
-        np.vstack([buf.data[0] * gl, buf.data[1] * gr]).astype(np.float32)
+        apply_stereo_pan_array(
+            buf.data,
+            curve[: buf.num_samples],
+            mode=mode,
+            pan_law=pan_law,
+            pan_l=pan_l,
+            pan_r=pan_r,
+        )
     )
 
 

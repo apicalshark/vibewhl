@@ -43,6 +43,138 @@ _MAX_AUDIO_SAMPLE_RATE: int = 768000
 _LOAD_WAV_CHUNK_FRAMES: int = 65536
 _UNSET: Any = object()
 
+PanMode = Literal["balance", "stereo", "dual"]
+PanLaw = Literal["0db", "-3db", "-3db_compensated", "-4.5db", "-6db"]
+VALID_PAN_MODES: tuple[PanMode, ...] = ("balance", "stereo", "dual")
+VALID_PAN_LAWS: tuple[PanLaw, ...] = (
+    "0db",
+    "-3db",
+    "-3db_compensated",
+    "-4.5db",
+    "-6db",
+)
+
+
+def validate_pan_mode(mode: str) -> PanMode:
+    """Validate and return a canonical stereo pan mode."""
+    norm = str(mode).strip().lower()
+    if norm not in VALID_PAN_MODES:
+        valid = ", ".join(VALID_PAN_MODES)
+        raise ValueError(f"Unknown pan_mode {mode!r}. Valid modes: {valid}")
+    return norm  # type: ignore[return-value]
+
+
+def validate_pan_law(pan_law: str) -> PanLaw:
+    """Validate and return a canonical pan law."""
+    norm = str(pan_law).strip().lower()
+    if norm not in VALID_PAN_LAWS:
+        valid = ", ".join(VALID_PAN_LAWS)
+        raise ValueError(f"Unknown pan_law {pan_law!r}. Valid pan laws: {valid}")
+    return norm  # type: ignore[return-value]
+
+
+def _pan_law_gains(
+    pan: np.ndarray,
+    pan_law: PanLaw,
+    *,
+    edge_unity: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute vectorized ``(gain_l, gain_r)`` curves for ``pan`` in ``[-1, 1]``."""
+    p = np.clip(np.asarray(pan, dtype=np.float64), -1.0, 1.0)
+    angles = (p + 1.0) * (np.pi / 4.0)
+    if pan_law == "-3db_compensated":
+        if edge_unity:
+            return np.cos(angles), np.sin(angles)
+        s2 = math.sqrt(2.0)
+        return np.cos(angles) * s2, np.sin(angles) * s2
+    if pan_law == "-3db":
+        return np.cos(angles), np.sin(angles)
+    if pan_law == "0db":
+        return np.minimum(1.0, 1.0 - p), np.minimum(1.0, 1.0 + p)
+    u = 0.5 * (p + 1.0)
+    if pan_law == "-6db":
+        return 1.0 - u, u
+    return np.sqrt(np.maximum(0.0, np.cos(angles) * (1.0 - u))), np.sqrt(
+        np.maximum(0.0, np.sin(angles) * u)
+    )
+
+
+def apply_stereo_pan_array(
+    data: np.ndarray,
+    pan: float | np.ndarray,
+    *,
+    mode: PanMode = "balance",
+    pan_law: PanLaw = "-3db_compensated",
+    pan_l: float | np.ndarray | None = None,
+    pan_r: float | np.ndarray | None = None,
+) -> np.ndarray:
+    """Apply ``balance``, ``stereo``, or ``dual`` panning with ``pan_law`` to ``(2, N)`` audio."""
+    v_mode = validate_pan_mode(mode)
+    v_law = validate_pan_law(pan_law)
+    n = int(data.shape[1])
+    if n == 0:
+        return np.ascontiguousarray(data.copy(), dtype=np.float32)
+
+    if np.ndim(pan) == 0:
+        p_scalar = float(pan)
+        if not math.isfinite(p_scalar):
+            raise ValueError(f"pan must be finite, got {pan!r}")
+        p_arr = np.full(n, float(np.clip(p_scalar, -1.0, 1.0)), dtype=np.float64)
+    else:
+        p_raw = np.asarray(pan, dtype=np.float64).reshape(-1)
+        if p_raw.size == 0:
+            return np.ascontiguousarray(data.copy(), dtype=np.float32)
+        if not np.all(np.isfinite(p_raw)):
+            raise ValueError("pan curve contains non-finite values")
+        if p_raw.size < n:
+            p_raw = np.pad(p_raw, (0, n - p_raw.size), mode="edge")
+        p_arr = np.clip(p_raw[:n], -1.0, 1.0)
+
+    left = data[0].astype(np.float64, copy=False)
+    right = data[1].astype(np.float64, copy=False)
+
+    if v_mode == "balance":
+        gl, gr = _pan_law_gains(p_arr, v_law, edge_unity=False)
+        out = np.empty((2, n), dtype=np.float32)
+        out[0] = (left * gl).astype(np.float32)
+        out[1] = (right * gr).astype(np.float32)
+        return out
+
+    if v_mode == "stereo":
+        pl_eff = np.where(p_arr >= 0.0, 2.0 * p_arr - 1.0, -1.0)
+        pr_eff = np.where(p_arr <= 0.0, 2.0 * p_arr + 1.0, 1.0)
+        gll, glr = _pan_law_gains(pl_eff, v_law, edge_unity=True)
+        grl, grr = _pan_law_gains(pr_eff, v_law, edge_unity=True)
+        out = np.empty((2, n), dtype=np.float32)
+        out[0] = (left * gll + right * grl).astype(np.float32)
+        out[1] = (left * glr + right * grr).astype(np.float32)
+        return out
+
+    def _resolve_dual_ch(val: float | np.ndarray | None, default: float) -> np.ndarray:
+        if val is None:
+            return np.full(n, default, dtype=np.float64)
+        if np.ndim(val) == 0:
+            fv = float(val)
+            if not math.isfinite(fv):
+                raise ValueError(f"pan_l/pan_r must be finite, got {val!r}")
+            return np.full(n, float(np.clip(fv, -1.0, 1.0)), dtype=np.float64)
+        arr_v = np.asarray(val, dtype=np.float64).reshape(-1)
+        if not np.all(np.isfinite(arr_v)):
+            raise ValueError("pan_l/pan_r curve contains non-finite values")
+        if arr_v.size < n:
+            arr_v = np.pad(arr_v, (0, n - arr_v.size), mode="edge")
+        return np.clip(arr_v[:n], -1.0, 1.0)
+
+    pl_arr = _resolve_dual_ch(pan_l, -1.0)
+    pr_arr = _resolve_dual_ch(pan_r, 1.0)
+    gll, glr = _pan_law_gains(pl_arr, v_law, edge_unity=True)
+    grl, grr = _pan_law_gains(pr_arr, v_law, edge_unity=True)
+    out = np.empty((2, n), dtype=np.float32)
+    out[0] = (left * gll + right * grl).astype(np.float32)
+    out[1] = (left * glr + right * grr).astype(np.float32)
+    return out
+
+
 ClipGuard = Literal["warn", "limit", "raise", "none"]
 FadeCurve = Literal["cosine", "linear", "equal_power", "exp"]
 _VALID_CLIP_GUARDS: frozenset[str] = frozenset({"warn", "limit", "raise", "none"})
@@ -641,17 +773,44 @@ class AudioBuffer:
         rms = float(np.sqrt(np.mean(self._data.astype(np.float64) ** 2)))
         return -120.0 if rms <= 1e-12 else float(20.0 * np.log10(rms))
 
-    def apply_pan(self, pan: float) -> AudioBuffer:
-        """Apply constant-power stereo panning (`-1.0` = hard L, `0.0` = center, `+1.0` = hard R)."""
-        p = float(np.clip(pan, -1.0, 1.0))
-        if abs(p) < 1e-6:
+    def apply_pan(
+        self,
+        pan: float,
+        *,
+        mode: PanMode = "balance",
+        pan_law: PanLaw = "-3db_compensated",
+        pan_l: float | None = None,
+        pan_r: float | None = None,
+    ) -> AudioBuffer:
+        """Apply stereo panning (`-1.0` = hard L, `0.0` = center, `+1.0` = hard R).
+
+        Supports ``mode="balance"`` (default), ``"stereo"`` (true stereo folding),
+        and ``"dual"`` (independent ``pan_l`` / ``pan_r`` positioning), plus
+        configurable ``pan_law`` (``"0db"``, ``"-3db"``, ``"-3db_compensated"``,
+        ``"-4.5db"``, ``"-6db"``).
+        """
+        v_mode = validate_pan_mode(mode)
+        v_law = validate_pan_law(pan_law)
+        p_raw = float(pan)
+        if not math.isfinite(p_raw):
+            raise ValueError(f"pan must be finite, got {pan!r}")
+        p = float(np.clip(p_raw, -1.0, 1.0))
+        if (
+            v_mode == "balance"
+            and v_law in ("-3db_compensated", "0db")
+            and abs(p) < 1e-6
+        ):
             return AudioBuffer._from_trusted(self._data.copy())
-        angle = (p + 1.0) * (np.pi / 4.0)
-        gain_l = float(np.cos(angle) * np.sqrt(2.0))
-        gain_r = float(np.sin(angle) * np.sqrt(2.0))
-        out = self._data.copy()
-        out[0] *= gain_l
-        out[1] *= gain_r
+        if v_mode == "stereo" and abs(p) < 1e-6:
+            return AudioBuffer._from_trusted(self._data.copy())
+        out = apply_stereo_pan_array(
+            self._data,
+            p,
+            mode=v_mode,
+            pan_law=v_law,
+            pan_l=pan_l,
+            pan_r=pan_r,
+        )
         return AudioBuffer(out)
 
     def apply_width(
@@ -901,17 +1060,84 @@ class AudioBuffer:
         """Return a time-reversed copy of this AudioBuffer."""
         return AudioBuffer._from_trusted(self._data[:, ::-1].copy())
 
-    def normalize(self, target_dbfs: float = -1.0) -> AudioBuffer:
-        """Return a peak-normalized copy scaled to ``target_dbfs`` (silent buffers stay silent)."""
-        target = _validate_finite_float("target_dbfs", target_dbfs)
+    def normalize(
+        self,
+        target_dbfs: float = -1.0,
+        *,
+        mode: Literal["peak", "lufs", "rms", "true_peak"] = "peak",
+        target: float | None = None,
+        max_true_peak_dbtp: float | None = None,
+    ) -> AudioBuffer:
+        """Return a normalized copy scaled by ``mode`` (silent buffers stay silent).
+
+        Parameters
+        ----------
+        target_dbfs:
+            Backward-compatible target level (dBFS / LUFS / dBTP) used when
+            ``target`` is ``None``.
+        mode:
+            Normalization metric: ``"peak"`` (sample peak), ``"lufs"`` (ITU-R BS.1770
+            integrated LUFS), ``"rms"`` (stereo RMS dBFS), or ``"true_peak"`` (8x soxr
+            VHQ oversampled dBTP).
+        target:
+            Optional explicit target value overriding ``target_dbfs``.
+        max_true_peak_dbtp:
+            Optional 8x VHQ true-peak ceiling (dBTP); if the normalized result would
+            exceed this ceiling, gain is reduced proportionally.
+        """
+        eff_target = _validate_finite_float(
+            "target" if target is not None else "target_dbfs",
+            target if target is not None else target_dbfs,
+        )
+        valid_modes = ("peak", "lufs", "rms", "true_peak")
+        if mode not in valid_modes:
+            raise ValueError(
+                f"Invalid normalize mode {mode!r}; expected one of: {', '.join(valid_modes)}"
+            )
+        tp_cap = (
+            _validate_finite_float("max_true_peak_dbtp", max_true_peak_dbtp)
+            if max_true_peak_dbtp is not None
+            else None
+        )
         if self.num_samples == 0:
             return AudioBuffer._from_trusted(self._data.copy())
         peak = float(np.max(np.abs(self._data)))
         if peak <= 1e-12:
             return AudioBuffer._from_trusted(self._data.copy())
-        target_linear = float(10.0 ** (target / 20.0))
-        scale = target_linear / peak
+
+        from vibewhl.core._loudness import (
+            measure_integrated_lufs_array,
+            measure_true_peak_dbtp_array,
+        )
+
+        if mode == "peak":
+            scale = float(10.0 ** (eff_target / 20.0)) / peak
+        elif mode == "rms":
+            rms = float(np.sqrt(np.mean(self._data.astype(np.float64) ** 2)))
+            if rms <= 1e-12:
+                return AudioBuffer._from_trusted(self._data.copy())
+            scale = float(10.0 ** (eff_target / 20.0)) / rms
+        elif mode == "lufs":
+            cur_lufs = measure_integrated_lufs_array(self._data, self.sample_rate)
+            if not np.isfinite(cur_lufs):
+                return AudioBuffer._from_trusted(self._data.copy())
+            scale = float(10.0 ** ((eff_target - cur_lufs) / 20.0))
+        else:  # "true_peak"
+            cur_tp = measure_true_peak_dbtp_array(
+                self._data, self.sample_rate, oversample=8, quality="VHQ"
+            )
+            if not np.isfinite(cur_tp):
+                return AudioBuffer._from_trusted(self._data.copy())
+            scale = float(10.0 ** ((eff_target - cur_tp) / 20.0))
+
         out = (self._data.astype(np.float64) * scale).astype(np.float32)
+        if tp_cap is not None:
+            scaled_tp = measure_true_peak_dbtp_array(
+                out, self.sample_rate, oversample=8, quality="VHQ"
+            )
+            if np.isfinite(scaled_tp) and scaled_tp > tp_cap:
+                cap_scale = float(10.0 ** ((tp_cap - scaled_tp) / 20.0))
+                out = (out.astype(np.float64) * cap_scale).astype(np.float32)
         return AudioBuffer(out)
 
     def trim_silence(self, threshold_db: float = -60.0) -> AudioBuffer:

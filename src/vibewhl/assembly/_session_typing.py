@@ -14,6 +14,7 @@ if TYPE_CHECKING:
         Track,
         VCAGroup,
     )
+    from vibewhl.core.buffer import PanLaw
     from vibewhl.core.meter import MeterMap
     from vibewhl.core.playlist import Playlist
     from vibewhl.core.timeline import Timeline
@@ -39,11 +40,15 @@ class _SessionMixinHost:
     master_fx: FXChain | None
     master_gain_db: float
     master_width: float
+    pan_law: PanLaw
     modulations: list[ModulationRoute]
     modulators: dict[str, Any]
     post_master_fx: FXChain | None
     playlist: Playlist
     cache_dir: str | Path | None
+    _render_midi_cache: (
+        dict[tuple[str, float], tuple[list[Any], list[Any], list[Any]]] | None
+    )
 
     @property
     def timeline(self) -> Timeline:
@@ -67,6 +72,7 @@ class _SessionMixinHost:
     _canonical_owner_prefix: Any
     _collect_fx_targets: Any
     _collect_modulation_entries: Any
+    _commit_bounced_track_in_place: Any
     _ensure_frozen_tracks_fresh: Any
     _fx_curves_for: Any
     _fx_stage_details: Any
@@ -85,6 +91,7 @@ class _SessionMixinHost:
     _rebase_tempo_points: Any
     _render_mix_graph: Any
     _render_order: Any
+    _render_track_for_freeze: Any
     _resolve_active_mix_nodes: Any
     _resolve_export_plan: Any
     _resolve_master_options: Any
@@ -92,6 +99,7 @@ class _SessionMixinHost:
     _resolve_preview_routing: Any
     _resolve_sidechain_target_node: Any
     _resolve_target: Any
+    _resolve_track_midi_events: Any
     _rewrite_owner_target: Any
     _rewrite_send_target: Any
     _routes_matching: Any

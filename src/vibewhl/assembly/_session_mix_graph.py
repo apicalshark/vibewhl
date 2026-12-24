@@ -4,9 +4,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
-from vibewhl.assembly._session_freeze import (
-    track_freeze_fingerprint,
-)
+from vibewhl.assembly._session_freeze import track_freeze_fingerprint
 from vibewhl.assembly._session_models import (
     ModulationRoute,
     SendRoute,
@@ -17,18 +15,16 @@ from vibewhl.core.automation import (
     AutomationLane,
     apply_gain_db_curve,
     apply_pan_automation,
-    apply_pan_curve,
     apply_volume_automation,
-    apply_width_automation,
-    apply_width_curve,
 )
 from vibewhl.core.buffer import (
     CHANNELS,
     AudioBuffer,
+    PanLaw,
+    PanMode,
+    apply_stereo_pan_array,
 )
-from vibewhl.core.playlist import (
-    AutomationClip,
-)
+from vibewhl.core.playlist import AutomationClip
 from vibewhl.core.timeline import Timeline
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
@@ -59,6 +55,36 @@ class _SessionMixGraphMixin(_SessionMixinHost):
     ) -> tuple[AudioBuffer, dict[str, AudioBuffer], dict[str, AudioBuffer]]:
         """Render tracks, sidechains, buses/auxes, and pre-master FX into ``mix_raw``."""
         del bus_order
+        prev_midi_cache = getattr(self, "_render_midi_cache", None)
+        self._render_midi_cache = {}
+        try:
+            return self._render_mix_graph_impl(
+                tl,
+                total,
+                mod_entries=mod_entries,
+                audible_tracks=audible_tracks,
+                needed_tracks=needed_tracks,
+                audible_buses=audible_buses,
+                needed_buses=needed_buses,
+                post_master_fx=post_master_fx,
+                out_curves=out_curves,
+            )
+        finally:
+            self._render_midi_cache = prev_midi_cache
+
+    def _render_mix_graph_impl(
+        self,
+        tl: Timeline,
+        total: int,
+        *,
+        mod_entries: list[tuple[str | None, str | None, ModulationRoute]] | None = None,
+        audible_tracks: set[str] | None = None,
+        needed_tracks: set[str] | None = None,
+        audible_buses: set[str] | None = None,
+        needed_buses: set[str] | None = None,
+        post_master_fx: FXChain | None = None,
+        out_curves: dict[str, Any] | None = None,
+    ) -> tuple[AudioBuffer, dict[str, AudioBuffer], dict[str, AudioBuffer]]:
         if mod_entries is None:
             mod_entries = self._collect_modulation_entries(
                 tl, post_master_fx=post_master_fx
@@ -136,14 +162,15 @@ class _SessionMixGraphMixin(_SessionMixinHost):
             *,
             width_automation: AutomationLane | None = None,
         ) -> AudioBuffer:
-            w_curve = _param_curve(owner_kind, owner, "width")
-            if w_curve is not None:
-                buf = apply_width_curve(buf, w_curve)
-            elif width_automation is not None:
-                buf = apply_width_automation(buf, width_automation, tl)
-            elif abs(float(static_width) - 1.0) > 1e-6:
-                buf = buf.apply_width(static_width)
-            return buf
+            from vibewhl.assembly._session_mix_helpers import apply_width_only_helper
+
+            return apply_width_only_helper(
+                buf,
+                _param_curve(owner_kind, owner, "width"),
+                static_width,
+                tl,
+                width_automation=width_automation,
+            )
 
         def _apply_width_pan(
             buf: AudioBuffer,
@@ -154,22 +181,28 @@ class _SessionMixGraphMixin(_SessionMixinHost):
             *,
             pan_automation: AutomationLane | None = None,
             width_automation: AutomationLane | None = None,
+            pan_mode: PanMode = "balance",
+            pan_law: PanLaw | None = None,
+            pan_l: float = -1.0,
+            pan_r: float = 1.0,
         ) -> AudioBuffer:
-            buf = _apply_width_only(
+            from vibewhl.assembly._session_mix_helpers import apply_width_pan_helper
+
+            return apply_width_pan_helper(
                 buf,
-                owner_kind,
-                owner,
+                _param_curve(owner_kind, owner, "width"),
+                _param_curve(owner_kind, owner, "pan"),
                 static_width,
+                static_pan,
+                tl,
+                self.pan_law,
+                pan_automation=pan_automation,
                 width_automation=width_automation,
+                pan_mode=pan_mode,
+                pan_law=pan_law,
+                pan_l=pan_l,
+                pan_r=pan_r,
             )
-            p_curve = _param_curve(owner_kind, owner, "pan")
-            if p_curve is not None:
-                buf = apply_pan_curve(buf, p_curve)
-            elif pan_automation is not None:
-                buf = apply_pan_automation(buf, pan_automation, tl)
-            elif abs(float(static_pan)) > 1e-6:
-                buf = buf.apply_pan(static_pan)
-            return buf
 
         def _send_curve(owner_kind: str, owner: str, target: str) -> np.ndarray | None:
             curve = _param_curve(owner_kind, owner, "send", target)
@@ -209,29 +242,15 @@ class _SessionMixGraphMixin(_SessionMixinHost):
             owner: str,
             route: SendRoute,
         ) -> AudioBuffer:
-            curve = _send_curve(owner_kind, owner, route.target)
-            if curve is not None:
-                c64 = curve.astype(np.float64)
-                gain = np.where(
-                    np.isfinite(c64) & (c64 > -120.0), np.power(10.0, c64 / 20.0), 0.0
-                )
-                out = AudioBuffer(
-                    (src.data.astype(np.float64) * gain[np.newaxis, :]).astype(
-                        np.float32
-                    )
-                )
-            elif not np.isfinite(route.gain_db) or route.gain_db <= -120.0:
-                return AudioBuffer.silence(src.num_samples)
-            elif abs(route.gain_db) > 1e-12:
-                out = src.apply_gain_db(route.gain_db)
-            else:
-                out = src
-            pan_curve = _send_pan_curve(owner_kind, owner, route.target)
-            if pan_curve is not None:
-                out = apply_pan_curve(out, pan_curve)
-            elif route.pan is not None:
-                out = out.apply_pan(route.pan)
-            return out
+            from vibewhl.assembly._session_mix_helpers import apply_send_gain_helper
+
+            return apply_send_gain_helper(
+                src,
+                _send_curve(owner_kind, owner, route.target),
+                _send_pan_curve(owner_kind, owner, route.target),
+                route,
+                self.pan_law,
+            )
 
         def _effective_sends(
             owner_kind: str, owner: str, configured: Any
@@ -350,6 +369,28 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                     k == "track" and o == node_name and cat == "synth"
                     for (k, o, cat, _) in param_curves
                 )
+                from vibewhl.assembly._session_multiout import (
+                    try_render_and_route_multiout,
+                )
+
+                if try_render_and_route_multiout(
+                    cast("Session", self),
+                    track,
+                    node_name,
+                    tl,
+                    total,
+                    param_curves,
+                    audible_tracks=audible_tracks,
+                    active_buses=active_buses,
+                    audible_buses=audible_buses,
+                    tracks_to_master=tracks_to_master,
+                    bus_accum=bus_accum,
+                    mix_raw_arr=mix_raw_arr,
+                    rendered_post_fx=rendered_post_fx,
+                    rendered_stems=rendered_stems,
+                    accum_inplace=_accum_inplace,
+                ):
+                    continue
                 used_frozen_source = False
                 used_frozen_fx = False
                 if track.is_frozen and track.frozen_audio is not None:
@@ -415,6 +456,9 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                         track.width,
                         width_automation=track.width_automation,
                     )
+                eff_track_law: PanLaw = (
+                    track.pan_law if track.pan_law is not None else self.pan_law
+                )
                 aligned = _apply_width_pan(
                     faded,
                     "track",
@@ -423,6 +467,10 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                     track.pan,
                     pan_automation=track.pan_automation,
                     width_automation=track.width_automation,
+                    pan_mode=track.pan_mode,
+                    pan_law=eff_track_law,
+                    pan_l=track.pan_l,
+                    pan_r=track.pan_r,
                 )
                 if track.volume_automation is not None:
                     aligned = apply_volume_automation(
@@ -457,7 +505,15 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                                     post_fader_unpanned, lane, tl
                                 )
                         elif legacy_cat == "pan":
-                            aligned = apply_pan_automation(aligned, lane, tl)
+                            aligned = apply_pan_automation(
+                                aligned,
+                                lane,
+                                tl,
+                                mode=track.pan_mode,
+                                pan_law=eff_track_law,
+                                pan_l=track.pan_l,
+                                pan_r=track.pan_r,
+                            )
                     else:
                         if not ac.lane.points:
                             continue
@@ -492,11 +548,14 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                                     -1.0,
                                     1.0,
                                 )[s0:s1]
-                                angles = (pan_curve + 1.0) * (np.pi / 4.0)
-                                gl = (np.cos(angles) * np.sqrt(2.0)).astype(np.float32)
-                                gr = (np.sin(angles) * np.sqrt(2.0)).astype(np.float32)
-                                out_data[0, s0:s1] *= gl
-                                out_data[1, s0:s1] *= gr
+                                out_data[:, s0:s1] = apply_stereo_pan_array(
+                                    out_data[:, s0:s1],
+                                    pan_curve,
+                                    mode=track.pan_mode,
+                                    pan_law=eff_track_law,
+                                    pan_l=track.pan_l,
+                                    pan_r=track.pan_r,
+                                )
                         aligned = AudioBuffer(out_data)
                         if unpanned_data is not None:
                             post_fader_unpanned = AudioBuffer(unpanned_data)
@@ -645,6 +704,10 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                     bus.pan,
                     pan_automation=bus.pan_automation,
                     width_automation=bus.width_automation,
+                    pan_mode=bus.pan_mode,
+                    pan_law=bus.pan_law,
+                    pan_l=bus.pan_l,
+                    pan_r=bus.pan_r,
                 )
                 if bus.volume_automation is not None:
                     b_buf = apply_volume_automation(b_buf, bus.volume_automation, tl)

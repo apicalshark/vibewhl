@@ -219,7 +219,13 @@ _BUILTIN_STAGE_SPECS_C: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "clipper",
-        "defaults": {"ceiling_db": -1.0, "drive_db": 0.0, "oversample": 2, "mix": 1.0},
+        "defaults": {
+            "ceiling_db": -1.0,
+            "drive_db": 0.0,
+            "oversample": 2,
+            "mix": 1.0,
+            "true_peak_guard": True,
+        },
         "param_ranges": {
             "ceiling_db": (-24.0, 0.0),
             "drive_db": (-12.0, 36.0),
@@ -429,12 +435,14 @@ _BUILTIN_STAGE_SPECS_C: tuple[dict[str, Any], ...] = (
             "ratio": 10.0,
             "attack_ms": 1.0,
             "release_ms": 100.0,
+            "stereo_link": 1.0,
         },
         "param_ranges": {
             "threshold_db": (-80.0, 0.0),
             "ratio": (1.0, 100.0),
             "attack_ms": (0.1, 200.0),
             "release_ms": (5.0, 2000.0),
+            "stereo_link": (0.0, 1.0),
         },
         "param_aliases": {
             "threshold": "threshold_db",

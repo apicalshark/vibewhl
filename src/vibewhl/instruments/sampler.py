@@ -33,6 +33,8 @@ from vibewhl.instruments.protocol import (
     ExpressiveInstrumentMixin,
     ParameterSpec,
     apply_block_lowpass,
+    apply_note_expression_post,
+    build_note_glide_semitones,
     extend_for_sustain,
     resolve_render_timeline,
 )
@@ -183,22 +185,49 @@ def _loop_with_crossfade(
     pos = head
 
     if xf > 1:
-        theta = np.linspace(0.0, np.pi * 0.5, xf, dtype=np.float32)
-        fade_out = np.cos(theta)[np.newaxis, :]
-        fade_in = np.sin(theta)[np.newaxis, :]
-        stride = max(1, loop_len - xf)
-        while pos < target_len:
-            c = min(xf, pos)
-            if c > 0:
-                out[:, pos - c : pos] = (
-                    out[:, pos - c : pos] * fade_out[:, :c]
-                    + loop_seg[:, :c] * fade_in[:, :c]
-                )
-            rem_need = target_len - pos
-            copy_n = min(stride, rem_need)
-            if copy_n > 0:
-                out[:, pos : pos + copy_n] = loop_seg[:, xf : xf + copy_n]
-            pos += max(1, copy_n)
+        pre_c = min(xf, ls)
+        use_pre_loop = False
+        if pre_c >= 2:
+            boundary_jump = float(np.max(np.abs(src[:, ls] - src[:, ls - 1])))
+            local_diffs = np.abs(np.diff(loop_seg[:, : min(loop_len, 64)], axis=1))
+            local_step = float(np.median(local_diffs)) if local_diffs.size > 0 else 0.0
+            local_max = float(np.max(local_diffs)) if local_diffs.size > 0 else 0.0
+            use_pre_loop = boundary_jump <= max(4.0 * local_max, 8.0 * local_step, 1e-4)
+
+        if use_pre_loop:
+            pre_loop = src[:, ls - pre_c : ls]
+            fade_in = (
+                0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, pre_c, dtype=np.float32)))
+            )[np.newaxis, :]
+            fade_out = 1.0 - fade_in
+            while pos < target_len:
+                if pos >= pre_c:
+                    out[:, pos - pre_c : pos] = (
+                        out[:, pos - pre_c : pos] * fade_out + pre_loop * fade_in
+                    )
+                take = min(loop_len, target_len - pos)
+                if take <= 0:
+                    break
+                out[:, pos : pos + take] = loop_seg[:, :take]
+                pos += take
+        else:
+            fade_in = (
+                0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, xf, dtype=np.float32)))
+            )[np.newaxis, :]
+            fade_out = 1.0 - fade_in
+            stride = max(1, loop_len - xf)
+            while pos < target_len:
+                c = min(xf, pos)
+                if c > 0:
+                    out[:, pos - c : pos] = (
+                        out[:, pos - c : pos] * fade_out[:, :c]
+                        + loop_seg[:, :c] * fade_in[:, :c]
+                    )
+                rem_need = target_len - pos
+                copy_n = min(stride, rem_need)
+                if copy_n > 0:
+                    out[:, pos : pos + copy_n] = loop_seg[:, xf : xf + copy_n]
+                pos += max(1, copy_n)
     else:
         while pos < target_len:
             take = min(loop_len, target_len - pos)
@@ -372,6 +401,8 @@ def _render_sampler_voice(
     note_start_beat: float = 0.0,
     tl: Timeline | None = None,
     gain_db: float = 0.0,
+    note: NoteEvent | None = None,
+    prev_pitch: float | None = None,
 ) -> np.ndarray | None:
     """Render a single pitched sampler voice with sustain, loop crossfade, pitch bend, ADSR, filter, expression, CC7/10/11/74, and pan."""
     src_len = src.shape[1]
@@ -381,16 +412,26 @@ def _render_sampler_voice(
     rel_n = round(release_s * SAMPLE_RATE)
 
     expr_pitch_pts = expr.pitch if expr is not None and expr.pitch else None
+    has_glide = (
+        note is not None
+        and prev_pitch is not None
+        and (note.slide or note.porta)
+        and abs(float(prev_pitch) - float(note.pitch)) > 1e-4
+    )
     eff_min_ratio = pb_min_ratio
     if expr_pitch_pts:
         min_expr_cents = min(float(c) for _, c in expr_pitch_pts)
         eff_min_ratio = min(eff_min_ratio, float(2.0 ** (min_expr_cents / 1200.0)))
+    if has_glide and note is not None and prev_pitch is not None:
+        glide_delta = float(prev_pitch) - float(note.pitch)
+        if glide_delta < 0.0:
+            eff_min_ratio = min(eff_min_ratio, float(2.0 ** (glide_delta / 12.0)))
 
     max_frames = total_samples - start_idx
     if one_shot:
         voice_len = (
             min(max_frames, math.ceil(src_len / max(1e-6, eff_min_ratio)) + 2)
-            if (pb_curve is not None or expr_pitch_pts)
+            if (pb_curve is not None or expr_pitch_pts or has_glide)
             else min(src_len, max_frames)
         )
     else:
@@ -410,6 +451,10 @@ def _render_sampler_voice(
         if expr_pitch_cents is not None:
             expr_semis = expr_pitch_cents / np.float32(100.0)
             pb_seg = expr_semis if pb_seg is None else (pb_seg + expr_semis)
+    if has_glide and note is not None:
+        glide_seg = build_note_glide_semitones(note, prev_pitch, voice_len)
+        if glide_seg is not None:
+            pb_seg = glide_seg if pb_seg is None else (pb_seg + glide_seg)
 
     has_pb = (
         pb_seg is not None and pb_seg.size > 0 and float(np.max(np.abs(pb_seg))) > 1e-4
@@ -490,6 +535,16 @@ def _render_sampler_voice(
         float(10.0 ** (gain_db / 20.0)) * vel_gain if gain_db != 0.0 else vel_gain
     )
     voice *= voice_gain
+    if note is not None:
+        mx_off = float(note.mod_x) - 0.5 if abs(float(note.mod_x) - 0.5) > 1e-4 else 0.0
+        my_off = float(note.mod_y) - 0.5 if abs(float(note.mod_y) - 0.5) > 1e-4 else 0.0
+        if abs(mx_off) > 1e-4 or abs(my_off) > 1e-4:
+            voice = apply_note_expression_post(
+                voice,
+                mod_x_offset=mx_off,
+                mod_y_offset=my_off,
+                resample_pitch=False,
+            )
 
     if expr is not None and expr.pressure and tl is not None:
         pres_seg = _eval_note_expression_curve(
@@ -716,6 +771,31 @@ class SampleInstrument(ExpressiveInstrumentMixin):
         )
         self.warp_mode: str = validate_warp_mode(warp_mode)
 
+    def inspect(self) -> dict[str, Any]:
+        """Return read-only structural metadata for SampleInstrument."""
+        return {
+            "source": self.source,
+            "root_note": int(self.root_note),
+            "start_frac": float(self.start_frac),
+            "end_frac": float(self.end_frac),
+            "reverse": bool(self.reverse),
+            "loop": bool(self.loop),
+            "loop_start": self.loop_start,
+            "loop_end": self.loop_end,
+            "loop_crossfade_ms": float(self.loop_crossfade_ms),
+            "attack_s": float(self.attack_s),
+            "decay_s": float(self.decay_s),
+            "sustain": float(self.sustain),
+            "release_s": float(self.release_s),
+            "filter_type": str(self.filter_type),
+            "cutoff_hz": float(self.cutoff_hz) if self.cutoff_hz is not None else None,
+            "resonance_db": float(self.resonance_db),
+            "preserve_duration": bool(self.preserve_duration),
+            "formant_shift": self.formant_shift,
+            "warp_mode": str(self.warp_mode),
+            "num_samples": int(self.buffer.num_samples),
+        }
+
     @classmethod
     def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
         return {
@@ -933,6 +1013,7 @@ class SampleInstrument(ExpressiveInstrumentMixin):
 
         out = np.zeros((2, total_samples), dtype=np.float32)
         pitch_cache: dict[float, np.ndarray] = {}
+        prev_pitch_by_ch: dict[int, float] = {}
         xf_samples_base = (
             self.loop_crossfade_samples
             if self.loop_crossfade_samples is not None
@@ -972,12 +1053,17 @@ class SampleInstrument(ExpressiveInstrumentMixin):
             sustain_downs, sustain_ups = (
                 midi_cache.sustain(ch) if not self.one_shot else ([], [])
             )
+            loop_ratio = (
+                1.0
+                if (self.preserve_duration or self.formant_shift is not None)
+                else float(2.0 ** (semis / 12.0))
+            )
             voice = _render_sampler_voice(
                 src,
                 start_idx=start_idx,
                 end_idx=tl.beats_to_samples(note.start_beat + note.duration_beats),
                 total_samples=total_samples,
-                ratio=float(2.0 ** (semis / 12.0)),
+                ratio=loop_ratio,
                 velocity=note.velocity,
                 pan=note.pan,
                 one_shot=self.one_shot,
@@ -1010,7 +1096,10 @@ class SampleInstrument(ExpressiveInstrumentMixin):
                 expr=note.expression,
                 note_start_beat=note.start_beat,
                 tl=tl,
+                note=note,
+                prev_pitch=prev_pitch_by_ch.get(ch),
             )
+            prev_pitch_by_ch[ch] = float(note.pitch)
             if voice is not None:
                 out[:, start_idx : start_idx + voice.shape[1]] += voice
 
@@ -1518,6 +1607,7 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
 
         out = np.zeros((2, total_samples), dtype=np.float32)
         rr_counters: dict[tuple[int, int], int] = {}
+        prev_pitch_by_ch: dict[int, float] = {}
 
         for note in sorted(notes, key=lambda n: (n.start_beat, n.pitch)):
             start_idx = tl.beats_to_samples(note.start_beat)
@@ -1601,9 +1691,12 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                     note_start_beat=note.start_beat,
                     tl=tl,
                     gain_db=zone.gain_db,
+                    note=note,
+                    prev_pitch=prev_pitch_by_ch.get(ch),
                 )
                 if voice is not None:
                     out[:, start_idx : start_idx + voice.shape[1]] += voice
+            prev_pitch_by_ch[ch] = float(note.pitch)
 
         auto = self._evaluate_param_automation(
             param_automation, tl, total_samples, aliases={"cutoff": "cutoff_hz"}
@@ -1753,6 +1846,27 @@ class BeatSlicer(ExpressiveInstrumentMixin):
 
     def parameter_specs(self) -> dict[str, ParameterSpec]:
         return self.default_parameter_specs()
+
+    def inspect(self) -> dict[str, Any]:
+        """Return read-only structural metadata for BeatSlicer."""
+        return {
+            "source": self.source,
+            "num_slices": self.num_slices,
+            "slice_count": len(getattr(self, "slices", ())),
+            "base_note": int(self.base_note),
+            "fade_ms": float(self.fade_ms),
+            "one_shot": bool(self.one_shot),
+            "exclusive": bool(self.exclusive),
+            "choke_fade_ms": float(self.choke_fade_ms),
+            "choke_groups": {
+                str(k): [int(t) for t in v]
+                for k, v in sorted(self.choke_groups.items())
+            },
+            "source_bpm": getattr(self, "source_bpm", None),
+            "tempo_sync": bool(getattr(self, "tempo_sync", False)),
+            "warp_mode": str(getattr(self, "warp_mode", "beats")),
+            "num_samples": int(self.buffer.num_samples),
+        }
 
     def to_preset(
         self, name: str | None = None, *, tags: list[str] | None = None
@@ -1910,16 +2024,44 @@ class BeatSlicer(ExpressiveInstrumentMixin):
             self.boundaries = []
             return []
 
-        if num_slices is not None and num_slices > 0:
+        is_grid = num_slices is not None and num_slices > 0
+        if is_grid:
+            assert num_slices is not None
             boundaries = np.linspace(0, n, int(num_slices) + 1, dtype=int).tolist()
         else:
             onsets = detect_onsets_cached(
-                self.buffer.data, sample_rate=SAMPLE_RATE, backtrack=False
+                self.buffer.data,
+                sample_rate=SAMPLE_RATE,
+                backtrack=True,
+                hop_length=256,
             )
-            pts = sorted({0, *(int(x) for x in onsets if 256 < x < n - 256), n})
-            boundaries = pts if len(pts) >= 2 else [0, n]
+            mono = 0.5 * (
+                self.buffer.data[0].astype(np.float32)
+                + self.buffer.data[1].astype(np.float32)
+            )
+            zc_win = round(0.0015 * SAMPLE_RATE)
+            snapped: list[int] = [0]
+            for raw_x in sorted(int(x) for x in onsets if 256 < int(x) < n - 256):
+                lo = max(257, raw_x - zc_win)
+                hi = min(n - 257, raw_x + zc_win)
+                cand = raw_x
+                if hi > lo:
+                    seg_m = mono[lo : hi + 1]
+                    sign_changes = np.flatnonzero(
+                        (seg_m[:-1] <= 0.0) & (seg_m[1:] > 0.0)
+                        | (seg_m[:-1] >= 0.0) & (seg_m[1:] < 0.0)
+                    )
+                    if sign_changes.size > 0:
+                        zc_indices = lo + sign_changes + 1
+                        best_pos = int(np.argmin(np.abs(zc_indices - raw_x)))
+                        cand = int(zc_indices[best_pos])
+                if cand - snapped[-1] >= 256 and n - cand >= 256:
+                    snapped.append(cand)
+            snapped.append(n)
+            boundaries = snapped if len(snapped) >= 2 else [0, n]
 
         fade_n = max(1, round(fade_ms * 0.001 * SAMPLE_RATE))
+        attack_cap = max(1, round(0.0005 * SAMPLE_RATE))
         kept_boundaries: list[int] = []
         result: list[AudioBuffer] = []
         for s, e in pairwise(boundaries):
@@ -1929,13 +2071,18 @@ class BeatSlicer(ExpressiveInstrumentMixin):
                 kept_boundaries.append(int(s))
             kept_boundaries.append(int(e))
             seg = self.buffer.data[:, s:e].copy()
-            f = min(fade_n, seg.shape[1] // 4)
-            if f > 1:
+            f_out = min(fade_n, seg.shape[1] // 4)
+            f_in = f_out if is_grid else min(fade_n, attack_cap, seg.shape[1] // 4)
+            if f_in > 1:
                 fade_in = 0.5 * (
-                    1.0 - np.cos(np.linspace(0.0, np.pi, f, dtype=np.float32))
+                    1.0 - np.cos(np.linspace(0.0, np.pi, f_in, dtype=np.float32))
                 )
-                seg[:, :f] *= fade_in[np.newaxis, :]
-                seg[:, -f:] *= fade_in[::-1][np.newaxis, :]
+                seg[:, :f_in] *= fade_in[np.newaxis, :]
+            if f_out > 1:
+                fade_out = 0.5 * (
+                    1.0 + np.cos(np.linspace(0.0, np.pi, f_out, dtype=np.float32))
+                )
+                seg[:, -f_out:] *= fade_out[np.newaxis, :]
             result.append(AudioBuffer(seg))
         self.boundaries = kept_boundaries
         return result
@@ -2142,6 +2289,7 @@ class BeatSlicer(ExpressiveInstrumentMixin):
         # Pre-process slices with any configured per-slice FXChain and optional tempo_sync stretch
         processed_slices: dict[int, AudioBuffer] = {}
         synced_slices: dict[tuple[int, float], AudioBuffer] = {}
+        prev_pitch_by_ch_bs: dict[int, float] = {}
 
         def _local_bpm_at(beat: float) -> float:
             if not tl.tempo_points:
@@ -2234,6 +2382,13 @@ class BeatSlicer(ExpressiveInstrumentMixin):
             if slice_cfg is not None:
                 tuning_semis += slice_cfg.tune_semitones
             pb_curve = pb_by_ch.get(ch)
+            prev_p = prev_pitch_by_ch_bs.get(ch)
+            prev_pitch_by_ch_bs[ch] = float(note.pitch)
+            has_glide_bs = (
+                prev_p is not None
+                and (note.slide or note.porta)
+                and abs(float(prev_p) - float(note.pitch)) > 1e-4
+            )
             expr = note.expression
             expr_pitch_pts = expr.pitch if expr is not None and expr.pitch else None
             has_pitch_mod = (
@@ -2241,6 +2396,7 @@ class BeatSlicer(ExpressiveInstrumentMixin):
                 or pb_curve is not None
                 or pitch_auto is not None
                 or bool(expr_pitch_pts)
+                or has_glide_bs
             )
 
             if self.one_shot:
@@ -2252,6 +2408,8 @@ class BeatSlicer(ExpressiveInstrumentMixin):
                         min_semis += float(np.min(pitch_auto[start_idx:]))
                     if expr_pitch_pts:
                         min_semis += min(float(c) for _, c in expr_pitch_pts) / 100.0
+                    if has_glide_bs and prev_p is not None:
+                        min_semis += min(0.0, float(prev_p) - float(note.pitch))
                     min_ratio = float(2.0 ** (min(0.0, min_semis) / 12.0))
                     max_len = min(
                         math.ceil(sl.num_samples / max(1e-6, min_ratio)) + 2,
@@ -2283,6 +2441,10 @@ class BeatSlicer(ExpressiveInstrumentMixin):
                     )
                     if expr_cents is not None:
                         shift_curve += expr_cents / np.float32(100.0)
+                if has_glide_bs:
+                    glide_bs = build_note_glide_semitones(note, prev_p, max_len)
+                    if glide_bs is not None:
+                        shift_curve += glide_bs
                 seg = self._apply_pitch_bend_resample(sl.data, shift_curve, max_len)
                 seg_len = seg.shape[1]
             else:
@@ -2295,6 +2457,20 @@ class BeatSlicer(ExpressiveInstrumentMixin):
                 not self.one_shot and has_pitch_mod and seg_len == max_len
             ):
                 _apply_declick_fadeout(seg, max_fade=self._fade_n)
+
+            mx_off = (
+                float(note.mod_x) - 0.5 if abs(float(note.mod_x) - 0.5) > 1e-4 else 0.0
+            )
+            my_off = (
+                float(note.mod_y) - 0.5 if abs(float(note.mod_y) - 0.5) > 1e-4 else 0.0
+            )
+            if abs(mx_off) > 1e-4 or abs(my_off) > 1e-4:
+                seg = apply_note_expression_post(
+                    seg,
+                    mod_x_offset=mx_off,
+                    mod_y_offset=my_off,
+                    resample_pitch=False,
+                )
 
             if expr is not None and expr.timbre:
                 timbre_seg = _eval_note_expression_curve(

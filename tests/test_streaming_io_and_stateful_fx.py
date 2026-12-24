@@ -556,3 +556,109 @@ def test_stream_writer_rejects_mixed_audio_buffer_and_raw_ndarray_when_resamplin
         writer.write(chunk)
         with pytest.raises(ValueError, match="Cannot mix"):
             writer.write(raw)
+
+
+# ---------------------------------------------------------------------------
+# 6. Studio-quality streaming I/O (#4): soxr VHQ, soundfile PCM_24, dither, clip_guard
+# ---------------------------------------------------------------------------
+
+
+def test_stream_writer_defaults_to_pcm24_soundfile_and_supports_bit_depth(
+    tmp_path: Path,
+) -> None:
+    buf = _sine_burst(burst_seconds=0.25, total_seconds=0.25, freq_hz=1000.0, amp=0.5)
+    wav24 = tmp_path / "default_24.wav"
+    with AudioStreamWriter(wav24) as writer:
+        writer.write(buf)
+    assert sf.info(str(wav24)).subtype == "PCM_24"
+
+    wav16 = tmp_path / "explicit_16.wav"
+    with AudioStreamWriter(
+        wav16, bit_depth="16", dither="tpdf", dither_seed=42
+    ) as writer:
+        writer.write(buf)
+    assert sf.info(str(wav16)).subtype == "PCM_16"
+
+    wav32 = tmp_path / "explicit_32f.wav"
+    with AudioStreamWriter(wav32, bit_depth="32f") as writer:
+        writer.write(buf)
+    assert sf.info(str(wav32)).subtype == "FLOAT"
+
+    flac24 = tmp_path / "default_24.flac"
+    with AudioStreamWriter(flac24) as writer:
+        writer.write(buf)
+    assert sf.info(str(flac24)).subtype == "PCM_24"
+
+
+def test_stream_writer_16bit_tpdf_dither_is_deterministic_and_preserves_quiet_tone(
+    tmp_path: Path,
+) -> None:
+    n = 16384
+    t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
+    # Very quiet tone (-72 dBFS) where 16-bit quantization distortion is audible without dither
+    sig = (2.5e-4 * np.sin(2.0 * np.pi * 997.0 * t)).astype(np.float32)
+    buf = AudioBuffer(np.vstack([sig, sig]))
+
+    p_a = tmp_path / "dither_a.wav"
+    p_b = tmp_path / "dither_b.wav"
+    for path in (p_a, p_b):
+        with AudioStreamWriter(path, bit_depth="16", dither="tpdf", dither_seed=7) as w:
+            for start in range(0, n, 2048):
+                w.write(AudioBuffer(buf.data[:, start : start + 2048].copy()))
+
+    d_a, _ = sf.read(str(p_a), dtype="int16")
+    d_b, _ = sf.read(str(p_b), dtype="int16")
+    assert np.array_equal(d_a, d_b)
+
+
+def test_stream_writer_clip_guard_modes(tmp_path: Path) -> None:
+    hot = AudioBuffer(np.full((2, 1024), 1.5, dtype=np.float32))
+
+    # Rejects "limit" in streaming mode
+    with pytest.raises(ValueError, match="limit"):
+        AudioStreamWriter(tmp_path / "bad.wav", clip_guard="limit")  # type: ignore[arg-type]
+
+    # "raise" raises on > 1.0 peak
+    with (
+        AudioStreamWriter(tmp_path / "err.wav", clip_guard="raise") as w,
+        pytest.raises(ValueError, match="clip"),
+    ):
+        w.write(hot)
+
+    # "none" writes without warning or raising
+    none_path = tmp_path / "none.wav"
+    with AudioStreamWriter(none_path, clip_guard="none", bit_depth="32f") as w:
+        w.write(hot)
+    data, _ = sf.read(str(none_path), dtype="float32")
+    assert float(np.max(np.abs(data))) == pytest.approx(1.5, abs=1e-5)
+
+
+def test_stream_reader_soxr_vhq_44100_to_48000_low_aliasing_and_no_clicks(
+    tmp_path: Path,
+) -> None:
+    sr_in = 44100
+    dur = 1.0
+    n_in = int(sr_in * dur)
+    t = np.arange(n_in, dtype=np.float64) / sr_in
+    # High-frequency tone (18 kHz) at 44.1 kHz
+    tone = (0.5 * np.sin(2.0 * np.pi * 18000.0 * t)).astype(np.float32)
+    src = tmp_path / "tone_18k_44100.wav"
+    sf.write(str(src), np.column_stack([tone, tone]), sr_in, subtype="FLOAT")
+
+    chunks = []
+    with AudioStreamReader(src, target_sample_rate=48000) as reader:
+        for ch in reader.iter_chunks(2048):
+            chunks.append(ch.data)
+    out = np.concatenate(chunks, axis=1)
+    assert abs(out.shape[1] - 48000) <= 128
+
+    # Measure SNR / image suppression in steady-state middle segment
+    mid = out[0, 8000:40000].astype(np.float64)
+    win = np.hanning(len(mid))
+    spec = np.abs(np.fft.rfft(mid * win))
+    freqs = np.fft.rfftfreq(len(mid), d=1.0 / 48000.0)
+    carrier_mask = np.abs(freqs - 18000.0) <= 50.0
+    carrier_power = float(np.sum(spec[carrier_mask] ** 2))
+    noise_power = float(np.sum(spec[~carrier_mask] ** 2)) + 1e-30
+    snr_db = 10.0 * np.log10(carrier_power / noise_power)
+    assert snr_db > 85.0

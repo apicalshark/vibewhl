@@ -324,76 +324,10 @@ def timevarying_biquad_run(
 _timevarying_biquad_run = timevarying_biquad_run
 
 
-def _measure_integrated_lufs(candidate: AudioBuffer, meter: Any | None = None) -> float:
-    """Integrated LUFS tolerant of short (<400 ms) and sub-gate (<-70 LUFS) audio."""
-    peak = float(np.max(np.abs(candidate.data))) if candidate.num_samples else 0.0
-    if peak <= 1e-12:
-        return float("-inf")
-    if meter is None:
-        import pyloudnorm as pyln
-
-        meter = pyln.Meter(SAMPLE_RATE, filter_class="DeMan")
-    frames = prepare_loudness_frames(candidate.to_frames_channels())
-    val = float(meter.integrated_loudness(frames))
-    if np.isfinite(val):
-        return val
-    # Sub-gate but non-silent: measure a gained-up copy and subtract the gain.
-    scale = 0.5 / peak
-    scaled = (candidate.data.astype(np.float64) * scale).astype(np.float32)
-    s_frames = prepare_loudness_frames(AudioBuffer(scaled).to_frames_channels())
-    val2 = float(meter.integrated_loudness(s_frames))
-    if not np.isfinite(val2):
-        return val2
-    return val2 - 20.0 * float(np.log10(scale))
-
-
-def measure_true_peak_dbtp(
-    buf: AudioBuffer, oversample: int = 8, quality: str = "VHQ"
-) -> float:
-    """Compute oversampled true peak in dBTP using high-quality soxr interpolation.
-
-    The signal is reflection-padded before resampling (and the pad trimmed after)
-    so soxr's zero-boundary step cannot manufacture spurious edge peaks
-    (e.g. constant DC 0.9 previously read +0.18 dBTP instead of -0.92).
-    """
-    if buf.num_samples == 0:
-        return -np.inf
-    raw = buf.data
-    n = raw.shape[1]
-    pad = int(min(512, max(0, n - 1))) if oversample > 1 and n > 1 else 0
-    if oversample > 1:
-        if pad:
-            frames_ch = np.empty((n + 2 * pad, 2), dtype=np.float32)
-            frames_ch[pad : pad + n, 0] = raw[0]
-            frames_ch[pad : pad + n, 1] = raw[1]
-            frames_ch[:pad, 0] = raw[0, pad:0:-1]
-            frames_ch[:pad, 1] = raw[1, pad:0:-1]
-            frames_ch[pad + n :, 0] = (
-                raw[0, n - 2 : n - 2 - pad : -1]
-                if n - 2 - pad >= 0
-                else raw[0, n - 2 :: -1]
-            )
-            frames_ch[pad + n :, 1] = (
-                raw[1, n - 2 : n - 2 - pad : -1]
-                if n - 2 - pad >= 0
-                else raw[1, n - 2 :: -1]
-            )
-        else:
-            frames_ch = buf.to_frames_channels()
-        os_audio = soxr.resample(
-            frames_ch,
-            SAMPLE_RATE,
-            SAMPLE_RATE * oversample,
-            quality=quality,
-        )
-        if pad:
-            os_audio = os_audio[pad * oversample : len(os_audio) - pad * oversample]
-    else:
-        os_audio = raw
-    peak = max(float(os_audio.max()), float(-os_audio.min()))
-    if peak <= 1e-12:
-        return -120.0
-    return float(20.0 * np.log10(peak))
+from vibewhl.core._loudness import (
+    _measure_integrated_lufs,
+    measure_true_peak_dbtp,
+)
 
 
 def _varispeed_stretch(buf: AudioBuffer, rate: float | np.ndarray) -> AudioBuffer:

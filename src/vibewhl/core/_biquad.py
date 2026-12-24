@@ -149,3 +149,110 @@ def _rbj_section_coeffs(
         b1 = np.zeros_like(fc)
         b2 = -alpha / a0
     return b0, b1, b2, a1, a2
+
+
+def rbj_section_coeffs_var_q(
+    fc_per_sample: np.ndarray, kind: int, q_per_sample: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized RBJ section coefficients with per-sample Q. kind: 0=LP2, 1=HP2, 2=BP2, 3=LP1, 4=HP1, 5=BRF2."""
+    fc = np.clip(np.asarray(fc_per_sample, dtype=np.float64), 20.0, SAMPLE_RATE * 0.45)
+    w0 = 2.0 * np.pi * fc / SAMPLE_RATE
+    cos_w0 = np.cos(w0)
+    if kind in (3, 4):
+        k = np.tan(w0 * 0.5)
+        denom = 1.0 + k
+        a1 = (k - 1.0) / denom
+        b0 = (k / denom) if kind == 3 else (1.0 / denom)
+        b1 = b0.copy() if kind == 3 else -b0
+        zeros = np.zeros_like(fc)
+        return b0, b1, zeros, a1, zeros.copy()
+    q = np.maximum(0.05, np.asarray(q_per_sample, dtype=np.float64))
+    alpha = np.sin(w0) / (2.0 * q)
+    a0 = 1.0 + alpha
+    a1 = (-2.0 * cos_w0) / a0
+    a2 = (1.0 - alpha) / a0
+    if kind == 0:
+        b0 = ((1.0 - cos_w0) * 0.5) / a0
+        b1 = (1.0 - cos_w0) / a0
+        b2 = b0
+    elif kind == 1:
+        b0 = ((1.0 + cos_w0) * 0.5) / a0
+        b1 = (-(1.0 + cos_w0)) / a0
+        b2 = b0
+    elif kind == 5:
+        b0 = 1.0 / a0
+        b1 = (-2.0 * cos_w0) / a0
+        b2 = b0
+    else:
+        b0 = alpha / a0
+        b1 = np.zeros_like(fc)
+        b2 = -alpha / a0
+    return b0, b1, b2, a1, a2
+
+
+def rbj_peaking_coeffs(
+    fc_per_sample: np.ndarray,
+    gain_db_per_sample: np.ndarray,
+    q_per_sample: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized per-sample RBJ peaking EQ coefficients matching Pedalboard PeakFilter."""
+    fc = np.clip(np.asarray(fc_per_sample, dtype=np.float64), 20.0, SAMPLE_RATE * 0.45)
+    q = np.maximum(0.05, np.asarray(q_per_sample, dtype=np.float64))
+    gain_db = np.asarray(gain_db_per_sample, dtype=np.float64)
+    w0 = 2.0 * np.pi * fc / SAMPLE_RATE
+    cos_w0 = np.cos(w0)
+    alpha = np.sin(w0) / (2.0 * q)
+    amp = np.power(10.0, gain_db / 40.0)
+    a0 = 1.0 + alpha / amp
+    b0 = (1.0 + alpha * amp) / a0
+    b1 = (-2.0 * cos_w0) / a0
+    b2 = (1.0 - alpha * amp) / a0
+    a1 = b1
+    a2 = (1.0 - alpha / amp) / a0
+    return b0, b1, b2, a1, a2
+
+
+def rbj_low_shelf_coeffs(
+    fc_per_sample: np.ndarray,
+    gain_db_per_sample: np.ndarray,
+    q_per_sample: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized per-sample RBJ/JUCE low-shelf coefficients matching Pedalboard LowShelfFilter."""
+    fc = np.clip(np.asarray(fc_per_sample, dtype=np.float64), 20.0, SAMPLE_RATE * 0.45)
+    q = np.maximum(0.05, np.asarray(q_per_sample, dtype=np.float64))
+    gain_db = np.asarray(gain_db_per_sample, dtype=np.float64)
+    w0 = 2.0 * np.pi * fc / SAMPLE_RATE
+    cos_w0 = np.cos(w0)
+    alpha = np.sin(w0) / (2.0 * q)
+    amp = np.power(10.0, gain_db / 40.0)
+    two_sqrt_a_alpha = 2.0 * np.sqrt(amp) * alpha
+    a0 = (amp + 1.0) + (amp - 1.0) * cos_w0 + two_sqrt_a_alpha
+    b0 = (amp * ((amp + 1.0) - (amp - 1.0) * cos_w0 + two_sqrt_a_alpha)) / a0
+    b1 = (2.0 * amp * ((amp - 1.0) - (amp + 1.0) * cos_w0)) / a0
+    b2 = (amp * ((amp + 1.0) - (amp - 1.0) * cos_w0 - two_sqrt_a_alpha)) / a0
+    a1 = (-2.0 * ((amp - 1.0) + (amp + 1.0) * cos_w0)) / a0
+    a2 = ((amp + 1.0) + (amp - 1.0) * cos_w0 - two_sqrt_a_alpha) / a0
+    return b0, b1, b2, a1, a2
+
+
+def rbj_high_shelf_coeffs(
+    fc_per_sample: np.ndarray,
+    gain_db_per_sample: np.ndarray,
+    q_per_sample: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized per-sample RBJ/JUCE high-shelf coefficients matching Pedalboard HighShelfFilter."""
+    fc = np.clip(np.asarray(fc_per_sample, dtype=np.float64), 20.0, SAMPLE_RATE * 0.45)
+    q = np.maximum(0.05, np.asarray(q_per_sample, dtype=np.float64))
+    gain_db = np.asarray(gain_db_per_sample, dtype=np.float64)
+    w0 = 2.0 * np.pi * fc / SAMPLE_RATE
+    cos_w0 = np.cos(w0)
+    alpha = np.sin(w0) / (2.0 * q)
+    amp = np.power(10.0, gain_db / 40.0)
+    two_sqrt_a_alpha = 2.0 * np.sqrt(amp) * alpha
+    a0 = (amp + 1.0) - (amp - 1.0) * cos_w0 + two_sqrt_a_alpha
+    b0 = (amp * ((amp + 1.0) + (amp - 1.0) * cos_w0 + two_sqrt_a_alpha)) / a0
+    b1 = (-2.0 * amp * ((amp - 1.0) + (amp + 1.0) * cos_w0)) / a0
+    b2 = (amp * ((amp + 1.0) + (amp - 1.0) * cos_w0 - two_sqrt_a_alpha)) / a0
+    a1 = (2.0 * ((amp - 1.0) - (amp + 1.0) * cos_w0)) / a0
+    a2 = ((amp + 1.0) - (amp - 1.0) * cos_w0 - two_sqrt_a_alpha) / a0
+    return b0, b1, b2, a1, a2

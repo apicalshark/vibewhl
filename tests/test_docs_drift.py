@@ -45,7 +45,9 @@ from vibewhl.assets import (
 )
 from vibewhl.cli import app as cli_app
 from vibewhl.cli_templates import STARTER_TEMPLATES, scaffold_session
+from vibewhl.fx._descriptors import FX_STAGE_REGISTRY
 from vibewhl.fx.master import MASTER_LOOKS
+from vibewhl.fx.studio_chains import TRACK_CHAIN_PRESETS
 from vibewhl.instruments.drum_kit import DRUM_PRESETS
 from vibewhl.instruments.faust_synths import SYNTH_PRESETS
 from vibewhl.instruments.genres import GENRE_PALETTES
@@ -56,6 +58,7 @@ README_PATH = REPO_ROOT / "README.md"
 AGENTS_PATH = REPO_ROOT / "AGENTS.md"
 SPEC_PATH = REPO_ROOT / "SPEC.md"
 SKILL_PATH = REPO_ROOT / ".agents" / "skills" / "vibe-producer" / "SKILL.md"
+RULES_PATH = REPO_ROOT / ".agents" / "rules" / "vibewhl-dev.md"
 CLI_TEMPLATES_PATH = REPO_ROOT / "src" / "vibewhl" / "cli_templates.py"
 EXAMPLES_DIR = REPO_ROOT / "examples"
 
@@ -449,13 +452,26 @@ def test_documented_symbols_and_workflows() -> None:
     for submodule in (
         "vibewhl.instruments",
         "vibewhl.core",
+        "vibewhl.fx",
         "vibewhl.assembly",
-        "vibewhl.core.timeline",
-        "vibewhl.fx.studio_chains",
-        "vibewhl.core.workflow",
     ):
         assert submodule in skill, (
             f"Canonical submodule '{submodule}' missing from SKILL.md"
+        )
+
+    # SKILL.md must use canonical subpackage facades rather than leaf-module imports.
+    leaf_import_matches = re.findall(
+        r"(?:from|import)\s+vibewhl\.(?:core|fx|instruments|assembly|theory)\.[a-z_]+",
+        skill,
+    )
+    assert not leaf_import_matches, (
+        f"SKILL.md contains non-canonical leaf-module imports: {leaf_import_matches}"
+    )
+
+    # All live TRACK_CHAIN_PRESETS must be documented in SKILL.md.
+    for preset_name in TRACK_CHAIN_PRESETS:
+        assert f"`{preset_name}`" in skill, (
+            f"TRACK_CHAIN_PRESETS entry '{preset_name}' missing from SKILL.md"
         )
 
 
@@ -810,3 +826,44 @@ def test_spec_documents_all_non_vendor_modules() -> None:
     # Verify the gate catches a synthetic untracked module
     dummy = Path("src/vibewhl/core/_untracked_dummy_module_xyz.py")
     assert _find_undocumented_spec_modules([dummy], spec_text) == [dummy.as_posix()]
+
+
+def test_scaffold_session_formats_custom_filename_docstring(tmp_path: Path) -> None:
+    """scaffold_session() dynamically reflects the output filename in the script docstring."""
+    script_path = scaffold_session(tmp_path, template="house", filename="song.py")
+    text = script_path.read_text(encoding="utf-8")
+    assert "song.py" in text
+    assert "session.py" not in text
+
+
+def test_phase2_subsystems_and_stage_registry_documented() -> None:
+    """Phase 2 subsystems, delivery CLI flags, and FX_STAGE_REGISTRY count match across guides."""
+    live_stage_count = len(FX_STAGE_REGISTRY)
+    docs = {
+        "README.md": README_PATH.read_text(encoding="utf-8"),
+        "AGENTS.md": AGENTS_PATH.read_text(encoding="utf-8"),
+        "SKILL.md": SKILL_PATH.read_text(encoding="utf-8"),
+        "vibewhl-dev.md": RULES_PATH.read_text(encoding="utf-8"),
+    }
+    required_terms = (
+        ("Track Freeze", r"(?i)track\s+freeze|freeze_track"),
+        ("Streaming I/O", r"(?i)streaming\s+i/o|AudioStreamReader"),
+        ("Elastic Warp", r"(?i)elastic\s+warp|WarpMarker"),
+        ("Restoration FX", r"(?i)restoration\s+fx|spectral_denoise"),
+        ("Score Interchange", r"(?i)score\s+interchange|import_score"),
+        ("Local Playback", r"(?i)local\s+playback|play_audio"),
+        ("--delivery-preset", r"--delivery-preset\b"),
+    )
+    for name, text in docs.items():
+        for label, pattern in required_terms:
+            assert re.search(pattern, text), (
+                f"Phase 2 feature '{label}' is missing from {name}"
+            )
+        stage_match = re.search(r"(\d+)\s+`?FX_STAGE_REGISTRY`?\s+stages", text)
+        assert stage_match is not None, (
+            f"Missing live FX_STAGE_REGISTRY stage count in {name}"
+        )
+        assert int(stage_match.group(1)) == live_stage_count, (
+            f"Stale FX_STAGE_REGISTRY count in {name}: "
+            f"documented {stage_match.group(1)}, live {live_stage_count}"
+        )

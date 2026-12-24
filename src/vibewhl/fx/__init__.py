@@ -10,6 +10,9 @@ from vibewhl.fx._descriptors import (
     register_fx_chain_factory as _register_fx_chain_factory,
 )
 from vibewhl.fx._master_dsp import register_master_bus as _register_master_bus
+from vibewhl.fx._preset_hooks import (
+    register_fx_preset_handlers as _register_fx_preset_handlers,
+)
 
 
 def _lazy_master_bus(*args: Any, **kwargs: Any) -> Any:
@@ -24,8 +27,34 @@ def _lazy_fx_chain_cls() -> Any:
     return FXChain
 
 
+def _lazy_serialize_fx_chain(branch: Any, label: str) -> Any:
+    from vibewhl.fx.presets import preset_from_fx_chain
+
+    return preset_from_fx_chain(branch, name=label)
+
+
+def _lazy_deserialize_fx_branch(data: Any) -> Any:
+    from vibewhl.core.presets import Preset
+    from vibewhl.fx.effect_rack import AudioEffectRack
+    from vibewhl.fx.modular import FrequencySplitFX, MidSideFX
+    from vibewhl.fx.presets import build_fx_chain_from_preset
+
+    preset = Preset.model_validate(data)
+    if preset.kind == "fx_chain":
+        return build_fx_chain_from_preset(preset)
+    if preset.kind == "audio_effect_rack":
+        rack_type = str(preset.params.get("rack_type", "audio_effect_rack"))
+        if rack_type == "frequency_split":
+            return FrequencySplitFX.from_preset(preset)
+        if rack_type == "mid_side":
+            return MidSideFX.from_preset(preset)
+        return AudioEffectRack.from_preset(preset)
+    raise ValueError(f"Unsupported nested FX preset kind '{preset.kind}'")
+
+
 _register_master_bus(_lazy_master_bus)
 _register_fx_chain_factory(_lazy_fx_chain_cls)
+_register_fx_preset_handlers(_lazy_serialize_fx_chain, _lazy_deserialize_fx_branch)
 
 if TYPE_CHECKING:
     from vibewhl.fx.amp_cab import (
@@ -47,6 +76,12 @@ if TYPE_CHECKING:
     )
     from vibewhl.fx.console import console_strip
     from vibewhl.fx.dynamics import optical_leveler
+    from vibewhl.fx.effect_rack import (
+        MACRO_NAMES,
+        AudioEffectRack,
+        EffectChain,
+        MacroBinding,
+    )
     from vibewhl.fx.effects import (
         MultibandBand,
         auto_pan,
@@ -64,14 +99,18 @@ if TYPE_CHECKING:
         vibrato,
         windowed_fx,
     )
+    from vibewhl.fx.linear_eq import linear_phase_eq, match_eq
     from vibewhl.fx.master import (
+        DELIVERY_PRESETS,
         MASTER_LOOKS,
+        DeliveryPreset,
         MasterLook,
         MasterPipeline,
         build_master_chain,
         build_master_look_chain,
         master_bus,
         measure_true_peak_dbtp,
+        resolve_delivery_preset,
     )
     from vibewhl.fx.modular import (
         FrequencySplitFX,
@@ -105,6 +144,14 @@ if TYPE_CHECKING:
         sidechain_duck,
     )
     from vibewhl.fx.saturation import multiband_saturator
+    from vibewhl.fx.spatial import binaural_orbit, binaural_pan, spatial_room
+    from vibewhl.fx.spectral import (
+        ring_modulator,
+        spectral_blur,
+        spectral_freeze,
+        spectral_gate,
+        spectral_resonator,
+    )
     from vibewhl.fx.studio_chains import (
         GOAL_KNOB_NAMES,
         TRACK_CHAIN_PRESETS,
@@ -117,10 +164,26 @@ if TYPE_CHECKING:
     from vibewhl.fx.vocal_dsp import (
         formant_shift,
         pitch_correct,
+        vocal_doubler,
+        vocal_harmonizer,
         vocoder,
     )
 
 _LAZY_IMPORTS: dict[str, str] = {
+    "MACRO_NAMES": "vibewhl.fx.effect_rack",
+    "MacroBinding": "vibewhl.fx.effect_rack",
+    "AudioEffectRack": "vibewhl.fx.effect_rack",
+    "EffectChain": "vibewhl.fx.effect_rack",
+    "binaural_orbit": "vibewhl.fx.spatial",
+    "binaural_pan": "vibewhl.fx.spatial",
+    "spatial_room": "vibewhl.fx.spatial",
+    "ring_modulator": "vibewhl.fx.spectral",
+    "spectral_blur": "vibewhl.fx.spectral",
+    "spectral_freeze": "vibewhl.fx.spectral",
+    "spectral_gate": "vibewhl.fx.spectral",
+    "spectral_resonator": "vibewhl.fx.spectral",
+    "vocal_doubler": "vibewhl.fx.vocal_dsp",
+    "vocal_harmonizer": "vibewhl.fx.vocal_dsp",
     "AMP_MODELS": "vibewhl.fx.amp_cab",
     "CABINET_PRESETS": "vibewhl.fx.amp_cab",
     "cabinet_ir": "vibewhl.fx.amp_cab",
@@ -152,11 +215,14 @@ _LAZY_IMPORTS: dict[str, str] = {
     "trance_gate": "vibewhl.fx.effects",
     "vibrato": "vibewhl.fx.effects",
     "windowed_fx": "vibewhl.fx.effects",
+    "DELIVERY_PRESETS": "vibewhl.fx.master",
+    "DeliveryPreset": "vibewhl.fx.master",
     "MASTER_LOOKS": "vibewhl.fx.master",
     "MasterLook": "vibewhl.fx.master",
     "MasterPipeline": "vibewhl.fx.master",
     "build_master_chain": "vibewhl.fx.master",
     "build_master_look_chain": "vibewhl.fx.master",
+    "resolve_delivery_preset": "vibewhl.fx.master",
     "master_bus": "vibewhl.fx.master",
     "measure_true_peak_dbtp": "vibewhl.fx.master",
     "oversampled_process": "vibewhl.fx.oversample",
@@ -167,6 +233,8 @@ _LAZY_IMPORTS: dict[str, str] = {
     "multiband_imager": "vibewhl.fx.modular",
     "track_utility": "vibewhl.fx.modular",
     "de_click": "vibewhl.fx.restoration",
+    "linear_phase_eq": "vibewhl.fx.linear_eq",
+    "match_eq": "vibewhl.fx.linear_eq",
     "de_hum": "vibewhl.fx.restoration",
     "de_plosive": "vibewhl.fx.restoration",
     "de_reverb": "vibewhl.fx.restoration",
@@ -198,15 +266,21 @@ __all__ = [
     "ALLOWED_PRESET_STAGES",
     "AMP_MODELS",
     "CABINET_PRESETS",
+    "DELIVERY_PRESETS",
     "FX_STAGE_REGISTRY",
     "GOAL_KNOB_NAMES",
+    "MACRO_NAMES",
     "MASTER_LOOKS",
     "SUPPORTED_FX_STAGES",
     "TRACK_CHAIN_PRESETS",
+    "AudioEffectRack",
+    "DeliveryPreset",
+    "EffectChain",
     "FXChain",
     "FXStage",
     "FXStageDescriptor",
     "FrequencySplitFX",
+    "MacroBinding",
     "MasterLook",
     "MasterPipeline",
     "MidSideFX",
@@ -215,6 +289,8 @@ __all__ = [
     "analog_saturate",
     "auto_pan",
     "automated_filter",
+    "binaural_orbit",
+    "binaural_pan",
     "build_master_chain",
     "build_master_look_chain",
     "cabinet_ir",
@@ -237,7 +313,9 @@ __all__ = [
     "guitar_amp",
     "haas_delay",
     "hard_cut",
+    "linear_phase_eq",
     "master_bus",
+    "match_eq",
     "measure_true_peak_dbtp",
     "mid_side_eq",
     "mono_below_hz",
@@ -251,11 +329,18 @@ __all__ = [
     "ping_pong_delay",
     "pitch_correct",
     "register_fx_stage",
+    "resolve_delivery_preset",
+    "ring_modulator",
     "rotary_speaker",
     "shimmer_reverb",
     "sidechain_duck",
     "soft_clipper",
+    "spatial_room",
+    "spectral_blur",
     "spectral_denoise",
+    "spectral_freeze",
+    "spectral_gate",
+    "spectral_resonator",
     "stutter_glitch",
     "supermassive_reverb",
     "tape_delay",
@@ -264,6 +349,8 @@ __all__ = [
     "trance_gate",
     "transient_shaper",
     "vibrato",
+    "vocal_doubler",
+    "vocal_harmonizer",
     "vocoder",
     "windowed_fx",
 ]

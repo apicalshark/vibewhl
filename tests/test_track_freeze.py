@@ -288,7 +288,7 @@ def test_freeze_tracks_and_unfreeze_tracks_batch() -> None:
     assert bass_inst.render_calls == 1
 
     info = session.inspect()
-    assert info["tracks"]["lead"]["frozen"] is True
+    assert info["tracks"]["lead"]["is_frozen"] is True
     assert info["tracks"]["lead"]["freeze_mode"] == "source_only"
     assert "[F]" in session.inspect_text()
 
@@ -599,7 +599,7 @@ def test_freeze_fingerprint_invalidates_on_callable_modulators_and_custom_object
     from vibewhl.core.freeze import FREEZE_CACHE_VERSION, _serialize_value
     from vibewhl.core.modulation import LFO, MacroKnob, MacroRoute
 
-    assert FREEZE_CACHE_VERSION == 2
+    assert FREEZE_CACHE_VERSION == 3
 
     # 1. Callable dataclass (LFO) and callable public-__dict__ object (MacroKnob)
     lfo_a = LFO(waveform="sine", rate_hz=2.0, depth=0.5)

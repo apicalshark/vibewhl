@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 from functools import lru_cache
 from pathlib import Path
@@ -349,6 +350,10 @@ def _ir_spectrum_cached(ir_cache_key: tuple[object, ...], n_fft: int) -> np.ndar
     return spec
 
 
+_MAX_AUTO_TAIL_SEC: float = 30.0
+_TAIL_FADE_MS: float = 15.0
+
+
 def _validate_tail_sec(tail_sec: float | None) -> float | None:
     """Validate optional tail_sec duration (must be finite and non-negative)."""
     if tail_sec is None:
@@ -359,6 +364,55 @@ def _validate_tail_sec(tail_sec: float | None) -> float | None:
             f"tail_sec must be a non-negative finite duration in seconds; got {tail_sec}"
         )
     return val
+
+
+def _apply_tail_fade_out(arr: np.ndarray, fade_ms: float = _TAIL_FADE_MS) -> np.ndarray:
+    """Apply a short cosine fade-out at the end of a ``(2, N)`` array in-place."""
+    fade_len = min(round(fade_ms * 0.001 * SAMPLE_RATE), arr.shape[1])
+    if fade_len > 1:
+        t = np.linspace(0.0, np.pi * 0.5, fade_len, dtype=arr.dtype)
+        arr[:, -fade_len:] *= np.cos(t)
+    return arr
+
+
+def _estimate_delay_tail_sec(
+    delay_seconds: float,
+    feedback: float,
+    *,
+    max_sec: float = _MAX_AUTO_TAIL_SEC,
+) -> float:
+    """Estimate bounded deterministic -60 dB decay tail for a feedback delay."""
+    d = max(0.0, float(delay_seconds))
+    if d <= 0.0:
+        return 0.0
+    fb = float(np.clip(feedback, 0.0, 0.99))
+    if fb <= 1e-6:
+        return min(max_sec, d)
+    repeats = math.ceil(-3.0 / math.log10(fb))
+    return min(max_sec, max(d, repeats * d))
+
+
+def _resolve_tail_samples(
+    n: int,
+    *,
+    natural_tail_samples: int,
+    preserve_tail: bool,
+    tail_sec: float | None,
+    is_iir: bool = False,
+) -> tuple[int, bool]:
+    """Return ``(out_len, apply_fade)`` for a time-based FX processor."""
+    validated_tail = _validate_tail_sec(tail_sec)
+    nat = max(0, int(natural_tail_samples))
+    if validated_tail is not None:
+        tail_samps = round(validated_tail * SAMPLE_RATE)
+        if is_iir:
+            return n + tail_samps, tail_samps > 0
+        full_len = n + nat
+        out_len = min(full_len, n + tail_samps)
+        return out_len, (tail_samps > 0 and out_len < full_len)
+    if preserve_tail:
+        return n + nat, (is_iir and nat > 0)
+    return n, False
 
 
 def _apply_ir(
@@ -752,6 +806,13 @@ def shimmer_reverb(
             min=500.0, max=20000.0, unit="Hz", description="Wet low-pass filter cutoff"
         ),
     ] = 8500.0,
+    preserve_tail: bool = False,
+    tail_sec: Annotated[
+        float | None,
+        Param(
+            min=0.0, max=30.0, unit="s", description="Optional explicit tail duration"
+        ),
+    ] = None,
 ) -> AudioBuffer:
     """Faust-backed shimmer / supermassive lush reverb with pitch-shifted feedback.
 
@@ -760,6 +821,7 @@ def shimmer_reverb(
     soft-saturated feedback loop.
     """
     key = validate_shimmer_reverb_preset(preset)
+    _validate_tail_sec(tail_sec)
     wet_eff, dry_eff = _resolve_wet_dry_mix(
         mix, wet, dry, default_wet=0.35, default_dry=1.0, fn_name="shimmer_reverb"
     )
@@ -773,15 +835,26 @@ def shimmer_reverb(
         rt60_eff = 0.5
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
-    if wet_eff == 0.0 and dry_eff == 1.0:
+    natural_tail_sec = min(
+        _MAX_AUTO_TAIL_SEC, rt60_eff * (1.0 + 0.5 * float(np.clip(feedback, 0.0, 0.85)))
+    )
+    out_len, apply_fade = _resolve_tail_samples(
+        buf.num_samples,
+        natural_tail_samples=round(natural_tail_sec * SAMPLE_RATE),
+        preserve_tail=preserve_tail,
+        tail_sec=tail_sec,
+        is_iir=True,
+    )
+    if wet_eff == 0.0 and dry_eff == 1.0 and out_len == buf.num_samples:
         return AudioBuffer(buf.data.copy())
     if float(np.max(np.abs(buf.data))) == 0.0:
-        return AudioBuffer.silence(buf.num_samples)
+        return AudioBuffer.silence(out_len)
     is_super = key in ("super", "supermassive", "super_massive", "massive")
     shift_eff = float(shift_semitones)
 
+    work_buf = buf.pad_or_trim(out_len) if out_len > buf.num_samples else buf
     wet_arr = _run_faust_shimmer_reverb(
-        buf,
+        work_buf,
         supermassive=is_super,
         rt60_sec=rt60_eff,
         shift_semitones=shift_eff,
@@ -794,7 +867,11 @@ def shimmer_reverb(
     peak = float(np.max(np.abs(wet_arr)))
     if peak > 1.0:
         wet_arr = wet_arr * (1.0 / peak)
-    out = dry_eff * buf.data.astype(np.float64) + wet_eff * wet_arr.astype(np.float64)
+    if apply_fade:
+        wet_arr = _apply_tail_fade_out(wet_arr.astype(np.float64, copy=True))
+    out = dry_eff * work_buf.data.astype(np.float64) + wet_eff * wet_arr.astype(
+        np.float64
+    )
     return AudioBuffer(out.astype(np.float32))
 
 
@@ -841,6 +918,13 @@ def supermassive_reverb(
             min=500.0, max=20000.0, unit="Hz", description="Wet low-pass filter cutoff"
         ),
     ] = 8500.0,
+    preserve_tail: bool = False,
+    tail_sec: Annotated[
+        float | None,
+        Param(
+            min=0.0, max=30.0, unit="s", description="Optional explicit tail duration"
+        ),
+    ] = None,
 ) -> AudioBuffer:
     """Supermassive wall-of-sound preset (shimmer reverb with long true-stereo decay)."""
     return shimmer_reverb(
@@ -854,6 +938,8 @@ def supermassive_reverb(
         feedback=feedback,
         hp_hz=hp_hz,
         lp_hz=lp_hz,
+        preserve_tail=preserve_tail,
+        tail_sec=tail_sec,
     )
 
 
@@ -888,6 +974,8 @@ def ping_pong_delay(
     mix: float = 0.22,
     hp_hz: float = 300.0,
     lp_hz: float = 5500.0,
+    preserve_tail: bool = False,
+    tail_sec: float | None = None,
 ) -> AudioBuffer:
     """Filtered stereo ping-pong delay (L -> R -> L bouncing echoes)."""
     from scipy.signal import butter
@@ -899,11 +987,22 @@ def ping_pong_delay(
     mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
     hp_hz = validate_hz("hp_hz", hp_hz, allow_zero=True)
     lp_hz = validate_hz("lp_hz", lp_hz, allow_zero=False)
-    if buf.num_samples == 0 or mix <= 0.0:
+    _validate_tail_sec(tail_sec)
+    if buf.num_samples == 0 or (mix <= 0.0 and not preserve_tail and tail_sec is None):
         return AudioBuffer(buf.data.copy())
     n = buf.num_samples
     d_samps = max(1, round(delay_seconds * SAMPLE_RATE))
     fb = float(np.clip(feedback, 0.0, 0.85))
+    natural_tail_sec = _estimate_delay_tail_sec(delay_seconds, fb)
+    out_len, apply_fade = _resolve_tail_samples(
+        n,
+        natural_tail_samples=round(natural_tail_sec * SAMPLE_RATE),
+        preserve_tail=preserve_tail,
+        tail_sec=tail_sec,
+        is_iir=True,
+    )
+    if mix <= 0.0:
+        return buf.pad_or_trim(out_len)
     nyq_limit = SAMPLE_RATE * 0.45
     hp_cut = float(np.clip(hp_hz, 0.0, nyq_limit))
     lp_cut = float(np.clip(lp_hz, 20.0, nyq_limit))
@@ -922,30 +1021,38 @@ def ping_pong_delay(
         butter(2, lp_cut, btype="low", fs=SAMPLE_RATE, output="sos") if use_lp else None
     )
 
-    wet_l = np.zeros(n, dtype=np.float64)
-    wet_r = np.zeros(n, dtype=np.float64)
-    tap_sig = 0.5 * (buf.data[0].astype(np.float64) + buf.data[1].astype(np.float64))
+    wet_l = np.zeros(out_len, dtype=np.float64)
+    wet_r = np.zeros(out_len, dtype=np.float64)
+    tap_sig = np.zeros(out_len, dtype=np.float64)
+    tap_sig[:n] = 0.5 * (
+        buf.data[0].astype(np.float64) + buf.data[1].astype(np.float64)
+    )
 
     # Filter the running feedback signal on each repeat so echoes darken progressively.
     tap_gain = 1.0
     tap_idx = 1
-    while tap_idx * d_samps < n and tap_gain > 1e-4:
+    while tap_idx * d_samps < out_len and tap_gain > 1e-4:
         offset = tap_idx * d_samps
-        tap_sig = tap_sig[: n - offset]
+        seg = tap_sig[: out_len - offset]
         if sos_hp is not None:
-            tap_sig = safe_sosfilt(sos_hp, tap_sig)
+            seg = safe_sosfilt(sos_hp, seg)
         if sos_lp is not None:
-            tap_sig = safe_sosfilt(sos_lp, tap_sig)
+            seg = safe_sosfilt(sos_lp, seg)
         if tap_idx % 2 == 1:
-            wet_l[offset:] += tap_sig
+            wet_l[offset:] += seg
         else:
-            wet_r[offset:] += tap_sig
-        tap_sig = tap_sig * fb
+            wet_r[offset:] += seg
+        tap_sig = seg * fb
         tap_gain *= fb
         tap_idx += 1
 
+    wet = np.vstack([wet_l, wet_r])
+    if apply_fade:
+        wet = _apply_tail_fade_out(wet)
+    dry = np.zeros((2, out_len), dtype=np.float64)
+    dry[:, :n] = buf.data.astype(np.float64)
     m = float(np.clip(mix, 0.0, 1.0))
-    out = (1.0 - m) * buf.data.astype(np.float64) + m * np.vstack([wet_l, wet_r])
+    out = (1.0 - m) * dry + m * wet
     return AudioBuffer(out.astype(np.float32))
 
 

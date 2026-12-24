@@ -10,7 +10,7 @@ All presets follow the `vibewhl` Faust DSP contract:
 
 from __future__ import annotations
 
-from vibewhl.instruments._faust_stereo import with_ms_widen
+from vibewhl.instruments._faust_stereo import with_ms_widen, with_tpt_bandpass
 
 # ---------------------------------------------------------------------------
 # 1. Plucked Strings (Waveguide / Karplus-Strong + Body Formants)
@@ -252,7 +252,8 @@ effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 
 # 3. Blown Winds (Physical Breath + Tube Resonance + Attack Chiff)
 # ---------------------------------------------------------------------------
 
-_SHAKUHACHI_DSP = with_ms_widen("""
+_SHAKUHACHI_DSP = with_tpt_bandpass(
+    with_ms_widen("""
 declare name "shakuhachi";
 import("stdfaust.lib");
 
@@ -268,7 +269,7 @@ vib = 1.0 + 0.006 * vibrato * en.adsr(0.30, 0.1, 1.0, 0.1, gate) * os.osc(4.8);
 f = freq * vib;
 
 // Airy bamboo edge-tone chiff + resonant odd-harmonic open pipe
-chiff = (no.noise : fi.bandpass(2, max(200.0, f * 1.4), min(9500.0, f * 4.5)))
+chiff = (no.noise : _tpt_bp4(max(200.0, f * 1.4), min(9500.0, f * 4.5)))
         * (0.22 * chiff_env + 0.08 * env) * breath;
 tone = (os.osc(f) * 0.68 + os.osc(f * 2.0) * 0.22 + os.osc(f * 3.0) * 0.12)
        : *(1.0 + 0.4 * breath) : ma.tanh;
@@ -279,8 +280,10 @@ process = _ms_widen(out, 0.24);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """)
+)
 
-_BANSURI_DSP = with_ms_widen("""
+_BANSURI_DSP = with_tpt_bandpass(
+    with_ms_widen("""
 declare name "bansuri";
 import("stdfaust.lib");
 
@@ -295,7 +298,7 @@ chiff_env = en.ar(0.006, 0.055, gate);
 vib = 1.0 + 0.007 * vibrato * en.adsr(0.25, 0.1, 1.0, 0.1, gate) * os.osc(5.2);
 f = freq * vib;
 
-air = (no.noise : fi.bandpass(2, max(250.0, f * 1.2), min(8500.0, f * 3.8)))
+air = (no.noise : _tpt_bp4(max(250.0, f * 1.2), min(8500.0, f * 3.8)))
       * (0.14 * chiff_env + 0.05 * env) * breath;
 tone = os.osc(f) * 0.76 + os.osc(f * 2.0) * 0.18 + os.triangle(f * 3.0) * 0.06;
 out = ((tone * env + air) : ma.tanh : fi.dcblocker) * gain * 0.68;
@@ -304,8 +307,10 @@ process = _ms_widen(out, 0.24);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """)
+)
 
-_NEY_DSP = with_ms_widen("""
+_NEY_DSP = with_tpt_bandpass(
+    with_ms_widen("""
 declare name "ney";
 import("stdfaust.lib");
 
@@ -320,7 +325,7 @@ chiff_env = en.ar(0.008, 0.085, gate);
 vib = 1.0 + 0.0065 * vibrato * en.adsr(0.26, 0.1, 1.0, 0.1, gate) * os.osc(5.0);
 f = freq * vib;
 
-air = (no.noise : fi.bandpass(2, max(250.0, f * 1.5), min(9000.0, f * 5.0)))
+air = (no.noise : _tpt_bp4(max(250.0, f * 1.5), min(9000.0, f * 5.0)))
       * (0.24 * chiff_env + 0.10 * env) * breath;
 tone = (os.osc(f) * 0.60 + os.osc(f * 2.0) * 0.26 + os.osc(f * 3.0) * 0.14)
        : fi.resonbp(min(4500.0, f * 2.1), 2.2, 0.45) + os.osc(f) * 0.45;
@@ -330,8 +335,10 @@ process = _ms_widen(out, 0.24);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """)
+)
 
-_FLUTE_PHYSICAL_DSP = with_ms_widen("""
+_FLUTE_PHYSICAL_DSP = with_tpt_bandpass(
+    with_ms_widen("""
 declare name "flute_physical";
 import("stdfaust.lib");
 
@@ -346,7 +353,7 @@ chiff_env = en.ar(0.004, 0.045, gate);
 vib = 1.0 + 0.005 * vibrato * en.adsr(0.24, 0.1, 1.0, 0.1, gate) * os.osc(5.4);
 f = freq * vib;
 
-chiff = (no.noise : fi.bandpass(2, max(400.0, f * 1.5), min(11000.0, f * 4.2)))
+chiff = (no.noise : _tpt_bp4(max(400.0, f * 1.5), min(11000.0, f * 4.2)))
         * (0.16 * chiff_env + 0.04 * env) * breath;
 tone = os.osc(f) * 0.72 + os.osc(f * 2.0) * 0.20 + os.osc(f * 3.0) * 0.08;
 out = ((tone * env + chiff) : ma.tanh : fi.dcblocker) * gain * 0.66;
@@ -355,6 +362,7 @@ process = _ms_widen(out, 0.22);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """)
+)
 
 # ---------------------------------------------------------------------------
 # 4. Modal Percussion & Mallet Engines

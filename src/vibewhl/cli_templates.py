@@ -277,7 +277,8 @@ def scaffold_session(
         )
 
     target_dir.mkdir(parents=True, exist_ok=True)
-    script_path.write_text(STARTER_TEMPLATES[key], encoding="utf-8")
+    rendered = STARTER_TEMPLATES[key].replace("session.py", filename)
+    script_path.write_text(rendered, encoding="utf-8")
     return script_path
 
 

@@ -10,14 +10,12 @@ import numpy as np
 from pedalboard import (
     BrickwallLimiter,
     Chorus,
-    Compressor,
     Delay,
     Gain,
     HighpassFilter,
     HighShelfFilter,
     LowpassFilter,
     LowShelfFilter,
-    NoiseGate,
     PeakFilter,
     PitchShift,
     Reverb,
@@ -227,8 +225,18 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
         release_ms: Annotated[
             float, Param(min=0.0, unit="ms", description="Compressor release time")
         ] = 90.0,
+        *,
+        stereo_link: Annotated[
+            float,
+            Param(
+                min=0.0,
+                max=1.0,
+                unit="ratio",
+                description="Stereo detector linking (1.0=fully linked, 0.0=dual mono)",
+            ),
+        ] = 1.0,
     ) -> FXChain:
-        """Apply a Pedalboard dynamic range compressor."""
+        """Apply a stateful stereo-linked dynamic range compressor."""
         threshold_db = validate_db(
             "threshold_db",
             threshold_db,
@@ -240,13 +248,20 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
         release_ms = validate_time(
             "release_ms", release_ms, allow_zero=False, unit="ms"
         )
-        return self.add_processor(
-            Compressor(
+        stereo_link = validate_range(
+            "stereo_link", stereo_link, min_value=0.0, max_value=1.0
+        )
+        from vibewhl.fx._dynamics import StereoCompressor
+
+        return self.add_stage(
+            StereoCompressor(
                 threshold_db=threshold_db,
                 ratio=ratio,
                 attack_ms=attack_ms,
                 release_ms=release_ms,
-            )
+                stereo_link=stereo_link,
+            ),
+            stream_safe=True,
         )
 
     def noise_gate(
@@ -255,15 +270,35 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
         ratio: float = 10.0,
         attack_ms: float = 1.0,
         release_ms: float = 100.0,
+        *,
+        stereo_link: float = 1.0,
     ) -> FXChain:
-        """Pedalboard NoiseGate attenuating signal segments below ``threshold_db``."""
-        return self.add_processor(
-            NoiseGate(
+        """Stateful stereo-linked noise gate attenuating signal below ``threshold_db``."""
+        threshold_db = validate_db(
+            "threshold_db",
+            threshold_db,
+            min_db=MIN_THRESHOLD_DB,
+            max_db=MAX_THRESHOLD_DB,
+        )
+        ratio = validate_ratio("ratio", ratio)
+        attack_ms = validate_time("attack_ms", attack_ms, allow_zero=False, unit="ms")
+        release_ms = validate_time(
+            "release_ms", release_ms, allow_zero=False, unit="ms"
+        )
+        stereo_link = validate_range(
+            "stereo_link", stereo_link, min_value=0.0, max_value=1.0
+        )
+        from vibewhl.fx._dynamics import StereoNoiseGate
+
+        return self.add_stage(
+            StereoNoiseGate(
                 threshold_db=threshold_db,
                 ratio=ratio,
                 attack_ms=attack_ms,
                 release_ms=release_ms,
-            )
+                stereo_link=stereo_link,
+            ),
+            stream_safe=True,
         )
 
     def limiter(
@@ -289,6 +324,8 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
         drive_db: float = 0.0,
         oversample: int = 4,
         mix: float = 1.0,
+        *,
+        true_peak_guard: bool = True,
     ) -> FXChain:
         """Oversampled tanh soft clipper backed by :func:`vibewhl.fx.effects.soft_clipper`."""
         _ext_fx._validate_soft_clipper_params(
@@ -304,6 +341,7 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
                 drive_db=drive_db,
                 oversample=oversample,
                 mix=mix,
+                true_peak_guard=true_peak_guard,
             )
         )
 
@@ -386,13 +424,27 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
             float,
             Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet delay mix"),
         ] = 0.15,
+        *,
+        preserve_tail: bool = False,
+        tail_sec: Annotated[
+            float | None,
+            Param(
+                min=0.0,
+                max=30.0,
+                unit="s",
+                description="Optional explicit tail duration",
+            ),
+        ] = None,
     ) -> FXChain:
         """Apply a Pedalboard stereo feedback delay line."""
+        from vibewhl.fx.reverb import _validate_tail_sec
+
         delay_seconds = validate_time(
             "delay_seconds", delay_seconds, allow_zero=True, unit="s"
         )
         feedback = validate_range("feedback", feedback, min_value=0.0, max_value=1.0)
         mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
+        _validate_tail_sec(tail_sec)
         return self.add_processor(
             Delay(delay_seconds=delay_seconds, feedback=feedback, mix=mix)
         )
@@ -436,8 +488,21 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
             float | None,
             Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet reverb mix"),
         ] = None,
+        preserve_tail: bool = False,
+        tail_sec: Annotated[
+            float | None,
+            Param(
+                min=0.0,
+                max=30.0,
+                unit="s",
+                description="Optional explicit tail duration",
+            ),
+        ] = None,
     ) -> FXChain:
         """Apply a Pedalboard algorithmic Freeverb stereo reverb."""
+        from vibewhl.fx.reverb import _validate_tail_sec
+
+        _validate_tail_sec(tail_sec)
         room_size = validate_range("room_size", room_size, min_value=0.0, max_value=1.0)
         damping = validate_range("damping", damping, min_value=0.0, max_value=1.0)
         width = validate_range("width", width, min_value=0.0, max_value=1.0)
@@ -704,11 +769,7 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
                 "pre_delay_ms", pre_delay_ms, allow_zero=True, unit="ms"
             )
         if tail_sec is not None:
-            val = float(tail_sec)
-            if not np.isfinite(val) or val < 0.0:
-                raise ValueError(
-                    f"tail_sec must be a non-negative finite duration in seconds; got {tail_sec}"
-                )
+            tail_sec = validate_time("tail_sec", tail_sec, allow_zero=True, unit="s")
         validate_convolution_reverb_params(
             preset=preset,
             rt60_sec=rt60_sec,

@@ -26,7 +26,13 @@ from vibewhl.core.params import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
 from vibewhl.instruments._vendor import meltysynth as ms
-from vibewhl.instruments.protocol import ExpressiveInstrumentMixin, ParameterSpec
+from vibewhl.instruments.protocol import (
+    ExpressiveInstrumentMixin,
+    ParameterSpec,
+    apply_note_expression_post,
+    build_note_expression_curves,
+    has_note_expression,
+)
 
 if TYPE_CHECKING:
     from vibewhl.core.presets import Preset
@@ -96,6 +102,16 @@ class SoundFont(ExpressiveInstrumentMixin):
         self._fs_finalizer: weakref.finalize | None = None
         self._fs_block_offset: int = 0
         self._fs_dirty: bool = False
+
+    def inspect(self) -> dict[str, Any]:
+        """Return read-only structural metadata for SoundFont without loading audio."""
+        return {
+            "sf2_path": str(self.sf2_path),
+            "backend": str(self.backend),
+            "gain": float(self.gain),
+            "programs": {str(k): int(v) for k, v in sorted(self.programs.items())},
+            "banks": {str(k): int(v) for k, v in sorted(self.banks.items())},
+        }
 
     def __enter__(self) -> Self:
         return self
@@ -664,11 +680,88 @@ class SoundFont(ExpressiveInstrumentMixin):
                         CCEvent(controller=1, value=val, beat=beat, channel=ch)
                     )
 
-        # Handle microtonal tuning and per-note fine_pitch_cents by grouping notes by fractional semitone offset
-        has_tuning = tuning is not None or any(
-            abs(n.fine_pitch_cents) > 1e-4 for n in notes
-        )
-        if has_tuning and notes:
+        # Handle per-note expressions (NoteExpression, slide, porta, mod_x, mod_y)
+        # via isolated per-note render passes and post-voice DSP, leaving neutral notes untouched.
+        has_expr = any(has_note_expression(n) for n in notes)
+        if has_expr and notes:
+            acc = np.zeros((2, total_samples), dtype=np.float32)
+            sorted_notes = sorted(notes, key=lambda n: (n.start_beat, n.pitch))
+            plain_notes: list[NoteEvent] = []
+            expr_entries: list[tuple[NoteEvent, float | None]] = []
+            prev_pitch_by_ch: dict[int, float] = {}
+            for n in sorted_notes:
+                ch = int(n.channel)
+                if has_note_expression(n):
+                    expr_entries.append((n, prev_pitch_by_ch.get(ch)))
+                else:
+                    plain_notes.append(n)
+                prev_pitch_by_ch[ch] = float(n.pitch)
+
+            if plain_notes:
+                plain_events = self._build_events(
+                    plain_notes,
+                    tl,
+                    total_samples,
+                    cc_events=eff_cc or None,
+                    pitch_bends=pitch_bends,
+                )
+                acc += self._render_backend(
+                    plain_events,
+                    total_samples,
+                    eff_programs,
+                    eff_banks,
+                    eff_gain,
+                    bend_ranges=bend_ranges or None,
+                ).data
+
+            for enote, prev_p in expr_entries:
+                start_idx = tl.beats_to_samples(enote.start_beat)
+                if start_idx >= total_samples:
+                    continue
+                single_events = self._build_events(
+                    [enote],
+                    tl,
+                    total_samples,
+                    cc_events=eff_cc or None,
+                    pitch_bends=pitch_bends,
+                )
+                rendered = self._render_backend(
+                    single_events,
+                    total_samples,
+                    eff_programs,
+                    eff_banks,
+                    eff_gain,
+                    bend_ranges=bend_ranges or None,
+                ).data
+                seg = rendered[:, start_idx:total_samples]
+                seg_len = seg.shape[1]
+                (
+                    expr_pb,
+                    expr_timbre,
+                    expr_pres,
+                    mod_x_off,
+                    mod_y_off,
+                ) = build_note_expression_curves(
+                    enote,
+                    prev_pitch=prev_p,
+                    start_idx=start_idx,
+                    voice_len=seg_len,
+                    tl=tl,
+                )
+                seg = apply_note_expression_post(
+                    seg,
+                    pitch_semis=expr_pb,
+                    timbre_curve=expr_timbre,
+                    pressure_curve=expr_pres,
+                    mod_x_offset=mod_x_off,
+                    mod_y_offset=mod_y_off,
+                    resample_pitch=True,
+                )
+                acc[:, start_idx : start_idx + seg.shape[1]] += seg
+            stereo = acc
+        elif (
+            tuning is not None or any(abs(n.fine_pitch_cents) > 1e-4 for n in notes)
+        ) and notes:
             groups: dict[float, list[NoteEvent]] = {}
             for note in notes:
                 target_hz = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)

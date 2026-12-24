@@ -375,7 +375,6 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 else None,
                 "instrument_details": self._instrument_details(t),
                 "has_audio": t.audio is not None,
-                "frozen": t.is_frozen,
                 "freeze_mode": t.freeze_mode,
                 "follow_chords": t.follow_chords,
                 "tuning": self._tuning_for_inspect(t.tuning)["name"]
@@ -399,6 +398,52 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
             ]
             if merged:
                 playlist_clips[name] = merged
+        mod_name_by_id: dict[int, str] = {
+            id(mod): mname for mname, mod in self.modulators.items()
+        }
+
+        def _mod_route_entry(owner_label: str, r: Any) -> dict[str, Any]:
+            src = r.source
+            src_name: str | None = None
+            if isinstance(src, str):
+                src_name = src
+                resolved = self.modulators.get(src)
+                src_type = type(resolved).__name__ if resolved is not None else "str"
+            elif src is not None:
+                src_name = mod_name_by_id.get(id(src)) or (
+                    getattr(src, "name", None)
+                    if isinstance(getattr(src, "name", None), str)
+                    else None
+                )
+                src_type = type(src).__name__
+            else:
+                src_type = None
+            return {
+                "owner": owner_label,
+                "target": r.target,
+                "source": src_type,
+                "source_name": src_name,
+                "depth": self._json_safe(r.depth),
+                "mode": r.mode or "auto",
+                "enabled": r.enabled,
+            }
+
+        modulators_info: dict[str, dict[str, Any]] = {}
+        for mname, mod in self.modulators.items():
+            m_entry: dict[str, Any] = {"class": type(mod).__name__}
+            for attr in (
+                "rate_hz",
+                "rate_beats",
+                "shape",
+                "value",
+                "steps",
+                "attack_ms",
+                "release_ms",
+            ):
+                if hasattr(mod, attr):
+                    m_entry[attr] = self._json_safe(getattr(mod, attr))
+            modulators_info[mname] = m_entry
+
         summary: dict[str, Any] = {
             "title": self.title,
             "bpm": self._json_safe(self.bpm),
@@ -483,49 +528,22 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 }
                 for s in self.sidechains
             ],
+            "modulators": modulators_info,
             "modulations": [
+                *[_mod_route_entry("session", r) for r in self.modulations],
                 *[
-                    {
-                        "owner": "session",
-                        "target": r.target,
-                        "source": type(r.source).__name__
-                        if r.source is not None
-                        else None,
-                        "depth": self._json_safe(r.depth),
-                        "mode": r.mode or "auto",
-                        "enabled": r.enabled,
-                    }
-                    for r in self.modulations
-                ],
-                *[
-                    {
-                        "owner": f"track:{t.name}",
-                        "target": r.target,
-                        "source": type(r.source).__name__
-                        if r.source is not None
-                        else None,
-                        "depth": self._json_safe(r.depth),
-                        "mode": r.mode or "auto",
-                        "enabled": r.enabled,
-                    }
+                    _mod_route_entry(f"track:{t.name}", r)
                     for t in self.tracks.values()
                     for r in t.modulations
                 ],
                 *[
-                    {
-                        "owner": f"bus:{b.name}",
-                        "target": r.target,
-                        "source": type(r.source).__name__
-                        if r.source is not None
-                        else None,
-                        "depth": self._json_safe(r.depth),
-                        "mode": r.mode or "auto",
-                        "enabled": r.enabled,
-                    }
+                    _mod_route_entry(f"bus:{b.name}", r)
                     for b in self.buses.values()
                     for r in b.modulations
                 ],
             ],
+            "master_gain_db": self._json_safe(self.master_gain_db),
+            "master_width": self._json_safe(self.master_width),
             "master_fx_stages": self._fx_stage_names(self.master_fx),
             "master_fx_stage_details": self._fx_stage_details(self.master_fx),
             "post_master_fx_stages": self._fx_stage_names(self.post_master_fx),
@@ -610,7 +628,7 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                     flags.append("M")
                 if t["solo"]:
                     flags.append("S")
-                if t.get("frozen") or t.get("is_frozen"):
+                if t.get("is_frozen"):
                     flags.append(
                         "F:pre" if t.get("freeze_mode") == "pre_fader" else "F"
                     )
@@ -662,11 +680,24 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                     for s in info["sidechains"]
                 )
             )
+        if info.get("modulators"):
+            lines.append(
+                "Modulators: "
+                + ", ".join(
+                    f"{mname}({mdata['class']})"
+                    for mname, mdata in info["modulators"].items()
+                )
+            )
         if info["modulations"]:
             lines.append(f"Modulations ({len(info['modulations'])}):")
             for m in info["modulations"]:
+                src_lbl = (
+                    f"{m['source_name']}:{m['source']}"
+                    if m.get("source_name")
+                    else str(m["source"])
+                )
                 lines.append(
-                    f"  - [{m['owner']}] {m['source']} -> {m['target']} "
+                    f"  - [{m['owner']}] {src_lbl} -> {m['target']} "
                     f"(depth={m['depth']}, mode={m['mode']})"
                 )
         if info["playlist"]["sections"]:
@@ -677,6 +708,9 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                     for s in info["playlist"]["sections"]
                 )
             )
+        lines.append(
+            f"Master: gain={info['master_gain_db']:+.1f} dB, width={info['master_width']:.2f}"
+        )
         if info["master_fx_stages"]:
             master_labels = self._format_fx_stages_text(
                 info["master_fx_stages"], info.get("master_fx_stage_details", [])
