@@ -587,6 +587,103 @@ class GranularSynth(ExpressiveInstrumentMixin):
             name: float(spec.default) for name, spec in self.parameter_specs().items()
         }
 
+    def validate(self, *, location: str = "granular_synth") -> list[Any]:
+        """Preflight-validate GranularSynth configuration without synthesizing audio."""
+        import math
+
+        from vibewhl.core.validation import ValidationIssue
+
+        issues: list[ValidationIssue] = []
+        if self.buffer.num_samples <= 0:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="empty_granular_source",
+                    location=f"{location}.buffer",
+                    message="GranularSynth source buffer has zero samples.",
+                    hint="Provide a non-empty AudioBuffer or audio file.",
+                )
+            )
+        if not (isinstance(self.root_note, int) and 0 <= self.root_note <= 127):
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="invalid_instrument_parameter",
+                    location=f"{location}.root_note",
+                    message=f"GranularSynth.root_note must be in [0, 127], got {self.root_note!r}.",
+                    hint="Set root_note to an integer MIDI note 0..127.",
+                )
+            )
+        for attr, lo, hi, strict_pos in (
+            ("grain_ms", 0.0, None, True),
+            ("density", 0.0, None, True),
+            ("position", 0.0, 1.0, False),
+            ("spray", 0.0, None, False),
+            ("pitch_jitter", 0.0, None, False),
+            ("stereo_spread", 0.0, 1.0, False),
+            ("reverse_prob", 0.0, 1.0, False),
+            ("attack_s", 0.0, None, False),
+            ("decay_s", 0.0, None, False),
+            ("sustain", 0.0, 1.0, False),
+            ("release_s", 0.0, None, False),
+        ):
+            val = getattr(self, attr)
+            try:
+                fv = float(val)
+            except (TypeError, ValueError):
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_instrument_parameter",
+                        location=f"{location}.{attr}",
+                        message=f"GranularSynth.{attr} must be numeric, got {val!r}.",
+                        hint=f"Set {attr} to a finite number.",
+                    )
+                )
+                continue
+            if not math.isfinite(fv):
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_instrument_parameter",
+                        location=f"{location}.{attr}",
+                        message=f"GranularSynth.{attr} must be finite, got {val!r}.",
+                        hint=f"Set {attr} to a finite number.",
+                    )
+                )
+                continue
+            if strict_pos and fv <= lo:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_instrument_parameter",
+                        location=f"{location}.{attr}",
+                        message=f"GranularSynth.{attr} must be > {lo}, got {fv}.",
+                        hint=f"Set {attr} > {lo}.",
+                    )
+                )
+            elif not strict_pos and fv < lo:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_instrument_parameter",
+                        location=f"{location}.{attr}",
+                        message=f"GranularSynth.{attr} must be >= {lo}, got {fv}.",
+                        hint=f"Set {attr} >= {lo}.",
+                    )
+                )
+            if hi is not None and fv > hi:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_instrument_parameter",
+                        location=f"{location}.{attr}",
+                        message=f"GranularSynth.{attr} must be <= {hi}, got {fv}.",
+                        hint=f"Set {attr} <= {hi}.",
+                    )
+                )
+        return issues
+
     def inspect(self) -> dict[str, Any]:
         """Return read-only structural metadata for GranularSynth."""
         return {

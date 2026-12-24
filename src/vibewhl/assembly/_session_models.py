@@ -144,12 +144,7 @@ _SAFE_STEM_NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
 def _safe_stem_filename_map(
     names: Sequence[str], fallback_prefix: str
 ) -> dict[str, str]:
-    """Map arbitrary stem or bus names to safe, collision-free ``.wav`` filenames.
-
-    Names matching ``[A-Za-z0-9_-]+`` that do not collide case-insensitively and
-    do not start with ``fallback_prefix`` keep their readable ``<name>.wav``
-    filename. All other names are encoded as ``<fallback_prefix><utf8_hex>.wav``.
-    """
+    """Map stem/bus names to safe, collision-free ``.wav`` filenames."""
     if not _SAFE_STEM_NAME_RE.fullmatch(fallback_prefix):
         raise ValueError(f"Invalid stem fallback_prefix: {fallback_prefix!r}")
     unique_names = list(dict.fromkeys(names))
@@ -193,14 +188,19 @@ def _normalize_sends(sends: SendsSpec) -> dict[str, SendRoute]:
         for key, value in sends.items():
             key_s = str(key)
             if isinstance(value, SendRoute):
-                route = SendRoute(
+                out[value.target or key_s] = SendRoute(
                     target=value.target or key_s,
                     gain_db=value.gain_db,
                     pre_fader=value.pre_fader,
+                    tap=value.tap,
+                    mute=value.mute,
                     sidechain_only=value.sidechain_only,
                     pan=value.pan,
+                    pan_mode=value.pan_mode,
+                    pan_law=value.pan_law,
+                    pan_l=value.pan_l,
+                    pan_r=value.pan_r,
                 )
-                out[route.target] = route
             elif isinstance(value, (int, float, np.floating)):
                 out[key_s] = SendRoute(target=key_s, gain_db=float(value))
             elif isinstance(value, (tuple, list)) and len(value) >= 1:
@@ -220,14 +220,22 @@ def _normalize_sends(sends: SendsSpec) -> dict[str, SendRoute]:
                 )
             elif isinstance(value, Mapping):
                 raw_pan = value.get("pan")
+                raw_pan_l = value.get("pan_l")
+                raw_pan_r = value.get("pan_r")
                 route = SendRoute(
                     target=str(value.get("target", key_s) or key_s),
                     gain_db=float(value.get("gain_db", value.get("gain", 0.0))),
                     pre_fader=bool(value.get("pre_fader", value.get("pre", False))),
+                    tap=value.get("tap"),
+                    mute=bool(value.get("mute", False)),
                     sidechain_only=bool(
                         value.get("sidechain_only", value.get("sidechain", False))
                     ),
                     pan=None if raw_pan is None else float(raw_pan),
+                    pan_mode=value.get("pan_mode", "balance"),
+                    pan_law=value.get("pan_law"),
+                    pan_l=None if raw_pan_l is None else float(raw_pan_l),
+                    pan_r=None if raw_pan_r is None else float(raw_pan_r),
                 )
                 out[route.target] = route
             else:
@@ -244,8 +252,14 @@ def _normalize_sends(sends: SendsSpec) -> dict[str, SendRoute]:
             target=item.target,
             gain_db=item.gain_db,
             pre_fader=item.pre_fader,
+            tap=item.tap,
+            mute=item.mute,
             sidechain_only=item.sidechain_only,
             pan=item.pan,
+            pan_mode=item.pan_mode,
+            pan_law=item.pan_law,
+            pan_l=item.pan_l,
+            pan_r=item.pan_r,
         )
         out[route.target] = route
     return out

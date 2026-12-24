@@ -152,6 +152,105 @@ class _SessionInspectMixin(_SessionMixinHost):
         return f" auto=[{','.join(auto_flags)}]" if auto_flags else ""
 
     @staticmethod
+    def _format_pan_text(entry: Mapping[str, Any]) -> str:
+        pan_mode = entry.get("pan_mode", "balance")
+        if pan_mode == "dual":
+            pan_s = f"pan=dual({entry.get('pan_l', -1.0):+.2f},{entry.get('pan_r', 1.0):+.2f})"
+        elif pan_mode != "balance":
+            pan_s = f"pan={entry['pan']:+.2f}({pan_mode})"
+        else:
+            pan_s = f"pan={entry['pan']:+.2f}"
+        if entry.get("pan_law"):
+            pan_s += f" pan_law={entry['pan_law']}"
+        return pan_s
+
+    @classmethod
+    def _format_track_line_text(
+        cls, name: str, t: Mapping[str, Any], fx_fmt: Any
+    ) -> str:
+        flags = [
+            lbl
+            for cond, lbl in (
+                (t["mute"], "M"),
+                (t["solo"], "S"),
+                (t.get("phase_invert"), "phase_inv"),
+                (
+                    t.get("is_frozen"),
+                    "F:pre" if t.get("freeze_mode") == "pre_fader" else "F",
+                ),
+            )
+            if cond
+        ]
+        flag_s = f" [{','.join(flags)}]" if flags else ""
+        w = t.get("width", 1.0)
+        width_s = (
+            f" width={float(w):.2f}"
+            if w is not None and abs(float(w) - 1.0) > 1e-6
+            else ""
+        )
+        inst_s = cls._format_instrument_text(t)
+        sends_s = cls._format_sends_text(t.get("sends"))
+        auto_s = cls._format_automation_flags_text(t)
+        fx_labels = fx_fmt(t["fx_stages"], t.get("fx_stage_details", []))
+        fx_s = f" fx={fx_labels}" if fx_labels else ""
+        tuning_s = f" tuning={t['tuning']}" if t.get("tuning") else ""
+        mfx = fx_fmt(t.get("midi_fx_stages", []), t.get("midi_fx_stage_details", []))
+        mfx_s = f" midi_fx={mfx}" if mfx else ""
+        pan_s = cls._format_pan_text(t)
+        key_s = (
+            f" follow_key({t.get('key_mode', 'transpose')})"
+            if t.get("follow_key")
+            else ""
+        )
+        ov_s = (
+            f" overlap={t['overlap_mode']}"
+            if t.get("overlap_mode") and t["overlap_mode"] != "overlap"
+            else ""
+        )
+        mo = t.get("multiout")
+        mo_s = (
+            f" multiout={mo['targets']}"
+            if isinstance(mo, dict) and mo.get("targets")
+            else ""
+        )
+        return (
+            f"  - {name}: bus={t['bus']} trim={t['trim_db']:+.1f}dB "
+            f"fader={t['fader_db']:+.1f}dB {pan_s}{width_s}"
+            f"{flag_s}{inst_s}{mo_s}{sends_s}{auto_s}{key_s}{ov_s}{tuning_s}{fx_s}{mfx_s}"
+        )
+
+    @classmethod
+    def _format_bus_line_text(cls, name: str, b: Mapping[str, Any], fx_fmt: Any) -> str:
+        kind = "aux" if b["is_aux"] else "bus"
+        out_b = b["output_bus"] or "master"
+        bflags = [
+            lbl
+            for cond, lbl in (
+                (b.get("mute"), "M"),
+                (b.get("solo"), "S"),
+                (b.get("phase_invert"), "phase_inv"),
+            )
+            if cond
+        ]
+        bflag_s = f" [{','.join(bflags)}]" if bflags else ""
+        bw = b.get("width", 1.0)
+        bwidth_s = (
+            f" width={float(bw):.2f}"
+            if bw is not None and abs(float(bw) - 1.0) > 1e-6
+            else ""
+        )
+        bsends_s = cls._format_sends_text(b.get("sends"))
+        bauto_s = cls._format_automation_flags_text(b)
+        fx_labels = fx_fmt(b["fx_stages"], b.get("fx_stage_details", []))
+        fx_s = f" fx={fx_labels}" if fx_labels else ""
+        bpan_s = cls._format_pan_text(b)
+        return (
+            f"  - {name} ({kind} -> {out_b}): trim={b['trim_db']:+.1f}dB "
+            f"fader={b['fader_db']:+.1f}dB {bpan_s}{bwidth_s}"
+            f"{bflag_s}{bsends_s}{bauto_s}{fx_s}"
+        )
+
+    @staticmethod
     def _format_instrument_text(entry: Mapping[str, Any]) -> str:
         """Format track instrument name and preset when present."""
         inst = entry.get("instrument")

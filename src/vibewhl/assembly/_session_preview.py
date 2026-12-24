@@ -572,6 +572,14 @@ class _SessionPreviewMixin(_SessionMixinHost):
         resolved_look, effective_master_chain = self._resolve_master_options(
             master_look, master_chain
         )
+        self.validate(
+            target_lufs=target_lufs,
+            ceiling_dbtp=ceiling_dbtp,
+            delivery_preset=delivery_preset,
+            master_look=master_look,
+            master_chain=master_chain,
+            post_master_fx=post_master_fx,
+        ).raise_for_errors()
         tl_orig = self.timeline
         self._bus_order(tl_orig)
 

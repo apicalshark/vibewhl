@@ -594,6 +594,17 @@ class _SessionFreezeMixin(_SessionMixinHost):
                 mode if mode is not None else "source_only"
             )
         track = self.tracks[name]
+        from vibewhl.assembly._session_multiout import is_live_multiout_track
+
+        if is_live_multiout_track(track):
+            raise ParameterValidationError(
+                f"Cannot freeze live multi-out track '{name}': freezing collapses "
+                "per-stem multi-out bus routing into a single stereo buffer.",
+                parameter="track",
+                value=name,
+                location=f"track:{name}",
+                hint="Freeze individual destination buses or disable per-pad/layer multi-out routing first.",
+            )
 
         if norm_mode == "pre_fader":
             unfrozen_deps = find_unfrozen_pre_fader_trigger_deps(self, name)

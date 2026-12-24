@@ -16,20 +16,22 @@ from vibewhl.assembly._session_models import (
     ModulationRoute,
     _normalize_sends,
 )
+from vibewhl.assembly._session_validation_helpers import (
+    validate_export_options_helper,
+    validate_session_mix_params_helper,
+    validate_take_lanes,
+)
 from vibewhl.core._dag import topological_sort_with_cycle
 from vibewhl.core._suggestions import format_unknown_name_error
-from vibewhl.core.analysis import (
-    CurveMode,
-    _validate_curve_options,
-)
-from vibewhl.core.buffer import (
-    AudioBuffer,
-    ClipGuard,
-    _validate_wav_export_options,
-)
-from vibewhl.core.dither import DitherMode, normalize_dither_mode
+from vibewhl.core.analysis import CurveMode
+from vibewhl.core.buffer import AudioBuffer, ClipGuard
+from vibewhl.core.dither import DitherMode
 from vibewhl.core.export import ExportConfig, ExportMetadata
-from vibewhl.core.modulation import MacroKnob, MacroRouteDisabledError
+from vibewhl.core.modulation import (
+    EnvelopeFollower,
+    MacroKnob,
+    MacroRouteDisabledError,
+)
 from vibewhl.core.playlist import (
     AutomationClip,
     PatternClip,
@@ -193,10 +195,7 @@ class _SessionValidationMixin(_SessionMixinHost):
                 )
 
         # 1b. Tuning & master mix parameter validation
-        from vibewhl.assembly._session_mix_helpers import (
-            validate_session_mix_params_helper,
-            validate_session_tuning,
-        )
+        from vibewhl.assembly._session_mix_helpers import validate_session_tuning
 
         validate_session_tuning(report, self.tuning)
         validate_session_mix_params_helper(self, report)
@@ -526,7 +525,23 @@ class _SessionValidationMixin(_SessionMixinHost):
                     ),
                     hint="Use one of: add, replace, multiply.",
                 )
-            if route.trigger is not None and not isinstance(route.trigger, AudioBuffer):
+            resolved_src = (
+                self.modulators.get(route.source)
+                if isinstance(route.source, str)
+                else route.source
+            )
+            if isinstance(resolved_src, EnvelopeFollower) and route.trigger is None:
+                report.add_warning(
+                    code="unkeyed_envelope_follower",
+                    location=f"{location}.trigger",
+                    message=f"EnvelopeFollower route for '{route.target}' has trigger=None and will evaluate to silence.",
+                    hint="Pass trigger='<track_or_bus_name>' or an AudioBuffer to drive the EnvelopeFollower.",
+                )
+            import numpy as np
+
+            if route.trigger is not None and not isinstance(
+                route.trigger, (AudioBuffer, np.ndarray)
+            ):
                 if isinstance(route.trigger, str):
                     trig_kind, trig_name = self._parse_trigger_spec(
                         route.trigger, trigger_tap=route.trigger_tap
@@ -719,9 +734,7 @@ class _SessionValidationMixin(_SessionMixinHost):
                 )
 
         # 6b. Unified Track/Bus/Sidechain/Modulator DAG cycle check
-        from vibewhl.assembly._session_mix_helpers import validate_take_lanes
-
-        validate_take_lanes(self.playlist, report)
+        validate_take_lanes(self.playlist, report, track_names=self.tracks.keys())
         if not report.errors and timeline_valid:
             try:
                 self._render_order(tl)
@@ -735,33 +748,12 @@ class _SessionValidationMixin(_SessionMixinHost):
                     )
 
         # 7. Export, WAV, curve, metadata, and M4A / ffmpeg preflight
-        try:
-            _validate_wav_export_options(clip_guard, "auto")
-        except (ValueError, TypeError) as exc:
-            report.add_error(
-                code="invalid_clip_guard",
-                location="export.clip_guard",
-                message=str(exc),
-                hint="Use one of: limit, none, raise, warn.",
-            )
-        try:
-            normalize_dither_mode(dither)
-        except (ValueError, TypeError) as exc:
-            report.add_error(
-                code="invalid_dither_mode",
-                location="export.dither",
-                message=str(exc),
-                hint="Use one of: auto, tpdf, none.",
-            )
-        try:
-            _validate_curve_options(report_curve_mode)
-        except (ValueError, TypeError) as exc:
-            report.add_error(
-                code="invalid_report_curve_mode",
-                location="report.curve_mode",
-                message=str(exc),
-                hint="Use one of: full, downsampled, none.",
-            )
+        validate_export_options_helper(
+            report,
+            clip_guard=clip_guard,
+            dither=dither,
+            report_curve_mode=report_curve_mode,
+        )
 
         from vibewhl.assembly._render_plan import validate_session_exports
 

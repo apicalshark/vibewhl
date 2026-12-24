@@ -523,27 +523,119 @@ class SpectralSynth(ExpressiveInstrumentMixin):
             "source": self._source_ref,
             "num_partials": self.num_partials,
             "num_frames": int(self._frames.shape[0]),
-            "harmonic_gain": self.harmonic_gain,
-            "noise_gain": self.noise_gain,
-            "spectral_tilt": self.spectral_tilt,
-            "odd_even_balance": self.odd_even_balance,
-            "inharmonicity": self.inharmonicity,
-            "formant_shift": self.formant_shift,
-            "time_scan": self.time_scan,
-            "scan_speed": self.scan_speed,
             "freeze": self.freeze,
             "filter_mode": self.filter_mode,
-            "cutoff_hz": self.cutoff_hz,
-            "resonance": self.resonance,
-            "filter_env_amount": self.filter_env_amount,
-            "lfo1_rate": self.lfo1_rate,
             "lfo1_waveform": self.lfo1_waveform,
-            "lfo2_rate": self.lfo2_rate,
             "lfo2_waveform": self.lfo2_waveform,
             "mod_route_count": len(self.mod_routes),
             "voice_mode": self.voice_mode,
-            "glide_ms": self.glide_ms,
+            "params": {
+                "harmonic_gain": self.harmonic_gain,
+                "noise_gain": self.noise_gain,
+                "spectral_tilt": self.spectral_tilt,
+                "odd_even_balance": self.odd_even_balance,
+                "inharmonicity": self.inharmonicity,
+                "formant_shift": self.formant_shift,
+                "time_scan": self.time_scan,
+                "scan_speed": self.scan_speed,
+                "cutoff_hz": self.cutoff_hz,
+                "resonance": self.resonance,
+                "filter_env_amount": self.filter_env_amount,
+                "lfo1_rate": self.lfo1_rate,
+                "lfo2_rate": self.lfo2_rate,
+                "glide_ms": self.glide_ms,
+            },
         }
+
+    def validate(self, *, location: str = "spectral_synth") -> list[Any]:
+        """Preflight-validate SpectralSynth configuration without synthesizing audio."""
+        from vibewhl.core.validation import ValidationIssue
+
+        issues: list[ValidationIssue] = []
+        if self._frames.size == 0 or int(self._frames.shape[0]) == 0:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="empty_spectral_frames",
+                    location=f"{location}.frames",
+                    message="SpectralSynth has zero spectral frames and cannot render.",
+                    hint="Provide a non-empty preset or audio source.",
+                )
+            )
+        if not isinstance(self.num_partials, int) or self.num_partials < 1:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="invalid_instrument_parameter",
+                    location=f"{location}.num_partials",
+                    message=f"SpectralSynth.num_partials must be >= 1, got {self.num_partials!r}.",
+                    hint="Set num_partials to a positive integer.",
+                )
+            )
+        if self.filter_mode not in ("lowpass", "bandpass", "highpass", "off", "none"):
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="invalid_instrument_parameter",
+                    location=f"{location}.filter_mode",
+                    message=f"Unknown SpectralSynth filter_mode {self.filter_mode!r}.",
+                    hint="Use one of: lowpass, bandpass, highpass, off.",
+                )
+            )
+        specs = self.default_parameter_specs()
+        for k, spec in specs.items():
+            if not hasattr(self, k):
+                continue
+            val = getattr(self, k)
+            try:
+                fv = float(val)
+            except (TypeError, ValueError):
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_instrument_parameter",
+                        location=f"{location}.{k}",
+                        message=f"SpectralSynth.{k} must be numeric, got {val!r}.",
+                        hint=f"Set {k} to a finite float.",
+                    )
+                )
+                continue
+            if not math.isfinite(fv):
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_instrument_parameter",
+                        location=f"{location}.{k}",
+                        message=f"SpectralSynth.{k} must be finite, got {val!r}.",
+                        hint=f"Set {k} to a finite float.",
+                    )
+                )
+                continue
+            if spec.min_value is not None and fv < spec.min_value:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_instrument_parameter",
+                        location=f"{location}.{k}",
+                        message=(
+                            f"SpectralSynth.{k} ({fv}) is below minimum {spec.min_value}."
+                        ),
+                        hint=f"Set {k} >= {spec.min_value}.",
+                    )
+                )
+            if spec.max_value is not None and fv > spec.max_value:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_instrument_parameter",
+                        location=f"{location}.{k}",
+                        message=(
+                            f"SpectralSynth.{k} ({fv}) exceeds maximum {spec.max_value}."
+                        ),
+                        hint=f"Set {k} <= {spec.max_value}.",
+                    )
+                )
+        return issues
 
     def supported_note_expressions(self) -> frozenset[str]:
         return frozenset(

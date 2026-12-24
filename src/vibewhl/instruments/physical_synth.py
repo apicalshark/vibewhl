@@ -504,6 +504,109 @@ class PhysicalSynth(_ParameterizedFaustSynth):
             "params": {k: float(v) for k, v in self.params.items()},
         }
 
+    def validate(self, *, location: str = "physical_synth") -> list[Any]:
+        """Preflight-validate PhysicalSynth configuration without compiling Faust DSP."""
+        import math
+
+        from vibewhl.core.validation import ValidationIssue
+
+        issues: list[ValidationIssue] = []
+        if self.exciter not in VALID_EXCITERS:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="invalid_physical_exciter",
+                    location=f"{location}.exciter",
+                    message=f"Unknown PhysicalSynth exciter {self.exciter!r}.",
+                    hint=f"Use one of: {', '.join(sorted(VALID_EXCITERS))}.",
+                )
+            )
+        if self.resonator not in VALID_RESONATORS:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="invalid_physical_resonator",
+                    location=f"{location}.resonator",
+                    message=f"Unknown PhysicalSynth resonator {self.resonator!r}.",
+                    hint=f"Use one of: {', '.join(sorted(VALID_RESONATORS))}.",
+                )
+            )
+        if not isinstance(self.num_voices, int) or self.num_voices < 1:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="invalid_instrument_parameter",
+                    location=f"{location}.num_voices",
+                    message=f"PhysicalSynth.num_voices must be >= 1, got {self.num_voices!r}.",
+                    hint="Set num_voices to a positive integer.",
+                )
+            )
+        if self.oversample not in (1, 2, 4):
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="invalid_instrument_parameter",
+                    location=f"{location}.oversample",
+                    message=f"PhysicalSynth.oversample must be 1, 2, or 4, got {self.oversample!r}.",
+                    hint="Set oversample to 1, 2, or 4.",
+                )
+            )
+        specs = self.default_parameter_specs()
+        for k, v in self.params.items():
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_instrument_parameter",
+                        location=f"{location}.params.{k}",
+                        message=f"PhysicalSynth parameter '{k}' must be numeric, got {v!r}.",
+                        hint=f"Set '{k}' to a finite float.",
+                    )
+                )
+                continue
+            if not math.isfinite(fv):
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_instrument_parameter",
+                        location=f"{location}.params.{k}",
+                        message=f"PhysicalSynth parameter '{k}' must be finite, got {v!r}.",
+                        hint=f"Set '{k}' to a finite float.",
+                    )
+                )
+                continue
+            spec = specs.get(k)
+            if spec is not None:
+                if spec.min_value is not None and fv < spec.min_value:
+                    issues.append(
+                        ValidationIssue(
+                            severity="error",
+                            code="invalid_instrument_parameter",
+                            location=f"{location}.params.{k}",
+                            message=(
+                                f"PhysicalSynth parameter '{k}' ({fv}) is below minimum "
+                                f"{spec.min_value}."
+                            ),
+                            hint=f"Set '{k}' >= {spec.min_value}.",
+                        )
+                    )
+                if spec.max_value is not None and fv > spec.max_value:
+                    issues.append(
+                        ValidationIssue(
+                            severity="error",
+                            code="invalid_instrument_parameter",
+                            location=f"{location}.params.{k}",
+                            message=(
+                                f"PhysicalSynth parameter '{k}' ({fv}) exceeds maximum "
+                                f"{spec.max_value}."
+                            ),
+                            hint=f"Set '{k}' <= {spec.max_value}.",
+                        )
+                    )
+        return issues
+
     def supported_note_expressions(self) -> frozenset[str]:
         return frozenset(
             {"pitch_bend", "timbre", "pressure", "vibrato", "pan", "fine_pitch"}

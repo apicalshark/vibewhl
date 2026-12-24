@@ -13,6 +13,7 @@ from vibewhl.core.automation import (
     apply_gain_db_curve,
     apply_pan_automation,
     apply_pan_curve,
+    apply_volume_automation,
     apply_width_automation,
     apply_width_curve,
 )
@@ -320,119 +321,6 @@ def collect_track_audio_clips(
     return audio_clips
 
 
-def validate_take_lanes(playlist: Any, report: Any) -> None:
-    """Validate any TakeLanes registered on the Session playlist."""
-    take_lanes = getattr(playlist, "take_lanes", None)
-    if not isinstance(take_lanes, dict):
-        return
-    for track_name, lane in take_lanes.items():
-        val_fn = getattr(lane, "validate", None)
-        if callable(val_fn):
-            report.extend(val_fn(location=f"playlist.take_lanes[{track_name!r}]"))
-
-
-def validate_session_mix_params_helper(session: Any, report: Any) -> None:
-    """Defensively validate finiteness & bounds of Session/Track/Bus/VCA/Send/Sidechain mix params."""
-    from vibewhl.core.errors import (
-        ParameterValidationError,
-        validate_finite_float,
-        validate_optional_finite_float,
-    )
-    from vibewhl.core.routing_types import _normalize_sends
-
-    def _chk(
-        location: str,
-        name: str,
-        value: Any,
-        *,
-        min_value: float | None = None,
-        max_value: float | None = None,
-        strictly_positive: bool = False,
-        optional: bool = False,
-    ) -> None:
-        try:
-            fn = validate_optional_finite_float if optional else validate_finite_float
-            fn(
-                name,
-                value,
-                min_value=min_value,
-                max_value=max_value,
-                strictly_positive=strictly_positive,
-                location=location,
-            )
-        except ParameterValidationError as exc:
-            report.add_error(
-                code="invalid_mix_parameter",
-                location=location,
-                message=str(exc),
-                hint=exc.hint or f"Set {name} to a valid finite number.",
-            )
-
-    _chk("session.master_gain_db", "Session.master_gain_db", session.master_gain_db)
-    _chk(
-        "session.master_width",
-        "Session.master_width",
-        session.master_width,
-        min_value=0.0,
-    )
-    for v_name, vca in session.vca_groups.items():
-        _chk(f"vca:{v_name}.fader_db", "VCAGroup.fader_db", vca.fader_db)
-
-    for kind, mapping in (("track", session.tracks), ("bus", session.buses)):
-        label = "Track" if kind == "track" else "Bus"
-        for name, obj in mapping.items():
-            _chk(f"{kind}:{name}.trim_db", f"{label}.trim_db", obj.trim_db)
-            _chk(f"{kind}:{name}.fader_db", f"{label}.fader_db", obj.fader_db)
-            _chk(f"{kind}:{name}.width", f"{label}.width", obj.width, min_value=0.0)
-            for pan_attr in ("pan", "pan_l", "pan_r"):
-                _chk(
-                    f"{kind}:{name}.{pan_attr}",
-                    f"{label}.{pan_attr}",
-                    getattr(obj, pan_attr),
-                    min_value=-1.0,
-                    max_value=1.0,
-                )
-            try:
-                sends = _normalize_sends(obj.sends)
-            except (TypeError, ValueError):
-                sends = {}
-            for send in sends.values():
-                _chk(
-                    f"{kind}:{name}.sends.{send.target}.gain_db",
-                    "SendRoute.gain_db",
-                    send.gain_db,
-                )
-
-    for idx, route in enumerate(session.sidechains):
-        _chk(
-            f"sidechain[{idx}].threshold_db",
-            "SidechainRoute.threshold_db",
-            route.threshold_db,
-        )
-        for pos_attr in ("ratio", "attack_ms", "release_ms", "freq_hz", "q"):
-            _chk(
-                f"sidechain[{idx}].{pos_attr}",
-                f"SidechainRoute.{pos_attr}",
-                getattr(route, pos_attr),
-                strictly_positive=True,
-            )
-        for nn_attr in ("max_depth_db", "max_cut_db"):
-            _chk(
-                f"sidechain[{idx}].{nn_attr}",
-                f"SidechainRoute.{nn_attr}",
-                getattr(route, nn_attr),
-                min_value=0.0,
-            )
-        for opt_hz in ("low_hz", "high_hz", "key_hp_hz", "key_lp_hz"):
-            _chk(
-                f"sidechain[{idx}].{opt_hz}",
-                f"SidechainRoute.{opt_hz}",
-                getattr(route, opt_hz),
-                strictly_positive=True,
-                optional=True,
-            )
-
-
 def lookup_send_curve(
     param_curves: dict[tuple[Any, ...], np.ndarray],
     owner_kind: str,
@@ -538,6 +426,92 @@ def accum_inplace_helper(dst: np.ndarray, src: AudioBuffer) -> None:
     n = min(dst.shape[1], src.num_samples)
     if n > 0:
         dst[:, :n] += src.data[:, :n]
+
+
+def apply_legacy_automation_clips_helper(
+    session: Any,
+    track: Any,
+    node_name: str,
+    aligned: AudioBuffer,
+    post_fader_unpanned: AudioBuffer | None,
+    tl: Timeline,
+    eff_track_law: PanLaw,
+) -> tuple[AudioBuffer, AudioBuffer | None]:
+    """Apply legacy track-local volume/pan AutomationClips respecting muted sections."""
+    from vibewhl.core.buffer import apply_stereo_pan_array
+    from vibewhl.core.playlist import AutomationClip
+
+    sections = session.playlist.sections
+    for ac in session._merged_clips(track):
+        if not isinstance(ac, AutomationClip) or ac.mute:
+            continue
+        clip_start, clip_end = float(ac.start_beat), float(ac.end_beat)
+        spans = sections.active_spans(clip_start, clip_end)
+        if not spans or not ac.lane.points:
+            continue
+        legacy_cat = session._legacy_clip_category(node_name, ac.target)
+        if legacy_cat is None:
+            continue
+        if len(spans) == 1 and spans[0] == (clip_start, clip_end):
+            lane = ac.lane.slice(0.0, float(ac.length_beats), tl).shift(clip_start)
+            if not lane.points:
+                continue
+            if legacy_cat == "volume":
+                aligned = apply_volume_automation(aligned, lane, tl)
+                if post_fader_unpanned is not None:
+                    post_fader_unpanned = apply_volume_automation(
+                        post_fader_unpanned, lane, tl
+                    )
+            elif legacy_cat == "pan":
+                aligned = apply_pan_automation(
+                    aligned,
+                    lane,
+                    tl,
+                    mode=track.pan_mode,
+                    pan_law=eff_track_law,
+                    pan_l=track.pan_l,
+                    pan_r=track.pan_r,
+                )
+        else:
+            out_data = aligned.data.copy()
+            unpanned_data = (
+                post_fader_unpanned.data.copy()
+                if post_fader_unpanned is not None
+                else None
+            )
+            n_samp = aligned.num_samples
+            for span_lo, span_hi in spans:
+                s0 = max(0, min(n_samp, tl.beats_to_samples(span_lo)))
+                s1 = max(s0, min(n_samp, tl.beats_to_samples(span_hi)))
+                if s1 <= s0:
+                    continue
+                span_lane = ac.lane.slice(
+                    span_lo - clip_start, span_hi - clip_start, tl
+                ).shift(span_lo)
+                if not span_lane.points:
+                    continue
+                if legacy_cat == "volume":
+                    db_curve = span_lane.evaluate(tl, n_samp, default=0.0)
+                    lin = (10.0 ** (db_curve[s0:s1] / 20.0)).astype(np.float32)
+                    out_data[:, s0:s1] *= lin[np.newaxis, :]
+                    if unpanned_data is not None:
+                        unpanned_data[:, s0:s1] *= lin[np.newaxis, :]
+                elif legacy_cat == "pan":
+                    pan_curve = np.clip(
+                        span_lane.evaluate(tl, n_samp, default=0.0), -1.0, 1.0
+                    )[s0:s1]
+                    out_data[:, s0:s1] = apply_stereo_pan_array(
+                        out_data[:, s0:s1],
+                        pan_curve,
+                        mode=track.pan_mode,
+                        pan_law=eff_track_law,
+                        pan_l=track.pan_l,
+                        pan_r=track.pan_r,
+                    )
+            aligned = AudioBuffer(out_data)
+            if unpanned_data is not None:
+                post_fader_unpanned = AudioBuffer(unpanned_data)
+    return aligned, post_fader_unpanned
 
 
 def route_node_sends_helper(

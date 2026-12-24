@@ -20,11 +20,31 @@ from vibewhl.core.modulation import (
     LFO,
     ADSRModulator,
     EnvelopeFollower,
+    ExpressionModulator,
+    KeytrackModulator,
     MacroKnob,
     ModulatorRoute,
+    NoteRandomModulator,
+    VelocityModulator,
     evaluate_modulation_graph,
     evaluate_modulator,
 )
+
+_NOTE_MODULATOR_TYPES: tuple[type[Any], ...] = (
+    VelocityModulator,
+    KeytrackModulator,
+    ExpressionModulator,
+    NoteRandomModulator,
+)
+
+
+def _is_dynamic_modulator(mod: Any) -> bool:
+    """Return True for modulators that require live audio/note/trigger evaluation in preview."""
+    return isinstance(
+        mod, (EnvelopeFollower, ADSRModulator, MacroKnob, *_NOTE_MODULATOR_TYPES)
+    ) or (isinstance(mod, LFO) and bool(mod.retrigger))
+
+
 from vibewhl.core.timeline import Timeline
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
@@ -195,12 +215,19 @@ class _SessionPreviewWindowMixin(_SessionMixinHost):
                 continue
             if cat == "send" and str(extra) in self.buses:
                 mod_sends.setdefault((okind, owner), set()).add(str(extra))
-            if (
-                isinstance(route.source, EnvelopeFollower)
-                and isinstance(route.trigger, str)
-                and route.trigger in self.tracks
-            ):
-                env_triggers.setdefault((okind, owner), set()).add(route.trigger)
+            resolved_src = (
+                self.modulators.get(route.source)
+                if isinstance(route.source, str)
+                else route.source
+            )
+            if _is_dynamic_modulator(resolved_src) and isinstance(route.trigger, str):
+                trig_kind, trig_name = self._parse_trigger_spec(
+                    route.trigger, trigger_tap=route.trigger_tap
+                )
+                if trig_kind in ("pre_fx", "post_fx") and trig_name in self.tracks:
+                    env_triggers.setdefault((okind, owner), set()).add(trig_name)
+                elif route.trigger in self.tracks:
+                    env_triggers.setdefault((okind, owner), set()).add(route.trigger)
 
         # 1. Reachable audible buses from audible_tracks.
         audible_buses = set()
@@ -418,19 +445,43 @@ class _SessionPreviewWindowMixin(_SessionMixinHost):
             )
             new_sample_range = (s0, s1)
 
-        src = route.source
-        if isinstance(src, EnvelopeFollower):
-            trig = route.trigger
+        def _slice_trigger(trig: Any) -> Any:
             if isinstance(trig, AudioBuffer):
                 s0 = max(0, min(trig.num_samples, render_start_sample))
                 s1 = max(s0, min(trig.num_samples, req_end_sample))
-                trig = AudioBuffer(trig.data[:, s0:s1].copy()).pad_or_trim(
+                return AudioBuffer(trig.data[:, s0:s1].copy()).pad_or_trim(
                     window_total_samples
                 )
-            return replace(route, trigger=trig, sample_range=new_sample_range)
+            if isinstance(trig, np.ndarray):
+                arr = np.asarray(trig)
+                if arr.ndim == 0 or arr.shape[-1] == 0:
+                    return arr.copy()
+                n_trig = int(arr.shape[-1])
+                s0 = max(0, min(n_trig, render_start_sample))
+                s1 = max(s0, min(n_trig, req_end_sample))
+                sliced = arr[..., s0:s1].copy()
+                if sliced.shape[-1] < window_total_samples:
+                    pad_widths = [(0, 0)] * (sliced.ndim - 1) + [
+                        (0, window_total_samples - sliced.shape[-1])
+                    ]
+                    sliced = np.pad(sliced, pad_widths)
+                return sliced
+            return trig
 
-        if isinstance(src, (MacroKnob, ADSRModulator)):
-            return replace(route, sample_range=new_sample_range)
+        src = route.source
+        if isinstance(src, EnvelopeFollower):
+            return replace(
+                route,
+                trigger=_slice_trigger(route.trigger),
+                sample_range=new_sample_range,
+            )
+
+        if _is_dynamic_modulator(src):
+            return replace(
+                route,
+                trigger=_slice_trigger(route.trigger),
+                sample_range=new_sample_range,
+            )
 
         if isinstance(src, (int, float, np.integer, np.floating)):
             return replace(route, sample_range=new_sample_range)
@@ -447,7 +498,11 @@ class _SessionPreviewWindowMixin(_SessionMixinHost):
 
         if reg_mod_name is not None:
             if dynamic_mod_names is not None and reg_mod_name in dynamic_mod_names:
-                return replace(route, sample_range=new_sample_range)
+                return replace(
+                    route,
+                    trigger=_slice_trigger(route.trigger),
+                    sample_range=new_sample_range,
+                )
             if pre_eval_mod_curves is not None and reg_mod_name in pre_eval_mod_curves:
                 src_obj = self.modulators[reg_mod_name]
                 effective_mode = route.mode
@@ -532,10 +587,7 @@ class _SessionPreviewWindowMixin(_SessionMixinHost):
             return mod_id_to_name.get(id(ref))
 
         dynamic_mods: set[str] = {
-            nm
-            for nm, m in self.modulators.items()
-            if isinstance(m, (EnvelopeFollower, ADSRModulator, MacroKnob))
-            or (isinstance(m, LFO) and m.retrigger)
+            nm for nm, m in self.modulators.items() if _is_dynamic_modulator(m)
         }
 
         all_mod_routes: list[ModulatorRoute] = []
@@ -577,9 +629,7 @@ class _SessionPreviewWindowMixin(_SessionMixinHost):
                     target_key=route.target,
                 )
             )
-            if isinstance(
-                route.source, (EnvelopeFollower, ADSRModulator, MacroKnob)
-            ) or (isinstance(route.source, LFO) and route.source.retrigger):
+            if _is_dynamic_modulator(route.source):
                 dynamic_mods.add(owner)
 
         # Propagate dynamic status downstream through mod-to-mod routes.

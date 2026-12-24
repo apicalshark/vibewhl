@@ -56,6 +56,23 @@ def validate_multiout_tracks(
         inst = getattr(track, "instrument", None)
         if inst is None or not isinstance(inst, MultiOutInstrumentProtocol):
             continue
+        if (
+            is_live_multiout_track(track)
+            and track.fx is not None
+            and getattr(track.fx, "_stages", None)
+        ):
+            report.add_warning(
+                code="multiout_track_insert_fx",
+                location=f"track:{name}.fx",
+                message=(
+                    f"Live multi-out track '{name}' has insert FX; each routed stem "
+                    "will be processed independently through the track insert chain."
+                ),
+                hint=(
+                    "For bus-level glue across all stems, place insert FX on the "
+                    "destination buses instead of the multi-out track."
+                ),
+            )
         for target in inst.multiout_targets():
             if target == "master":
                 continue
@@ -216,23 +233,58 @@ def try_render_and_route_multiout(
     rendered_post_fx: dict[str, AudioBuffer],
     rendered_stems: dict[str, AudioBuffer],
     accum_inplace: Callable[[np.ndarray, AudioBuffer], None],
+    apply_channel_strip: Callable[
+        [AudioBuffer],
+        tuple[
+            AudioBuffer,
+            AudioBuffer,
+            AudioBuffer,
+            AudioBuffer | None,
+            AudioBuffer | None,
+        ],
+    ]
+    | None = None,
+    route_track_sends: Callable[
+        [AudioBuffer, AudioBuffer | None, AudioBuffer | None, AudioBuffer], None
+    ]
+    | None = None,
 ) -> bool:
     """If ``track`` is a live multi-out instrument, render & route its stems and return True."""
     stems = render_live_multiout_stems(session, track, tl, total, param_curves)
     if stems is None:
         return False
+    processed_stems: dict[str, AudioBuffer] = {}
     summed = np.zeros((CHANNELS, total), dtype=np.float32)
-    for s_buf in stems.values():
-        accum_inplace(summed, s_buf)
+    summed_post_fx = np.zeros((CHANNELS, total), dtype=np.float32)
+    for target_bus, s_buf in stems.items():
+        if apply_channel_strip is not None:
+            (
+                stem_aligned,
+                stem_post_fx,
+                stem_pre_fx,
+                stem_pre_fader,
+                stem_unpanned,
+            ) = apply_channel_strip(s_buf)
+            processed_stems[target_bus] = stem_aligned
+            accum_inplace(summed, stem_aligned)
+            accum_inplace(summed_post_fx, stem_post_fx)
+            if route_track_sends is not None:
+                route_track_sends(
+                    stem_aligned, stem_pre_fader, stem_unpanned, stem_pre_fx
+                )
+        else:
+            processed_stems[target_bus] = s_buf
+            accum_inplace(summed, s_buf)
+            accum_inplace(summed_post_fx, s_buf)
     sum_buf = AudioBuffer(summed)
-    rendered_post_fx[node_name] = sum_buf
+    rendered_post_fx[node_name] = AudioBuffer(summed_post_fx)
     rendered_stems[node_name] = sum_buf
     is_audible = audible_tracks is None or node_name in audible_tracks
     route_live_multiout_stems(
         session,
         track,
         node_name,
-        stems,
+        processed_stems,
         total=total,
         is_audible=is_audible,
         active_buses=active_buses,
