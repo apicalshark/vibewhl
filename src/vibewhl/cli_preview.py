@@ -19,11 +19,13 @@ from vibewhl.instruments.parameterized_synths import (
     FMSynth,
     SubtractiveSynth,
 )
+from vibewhl.instruments.physical_synth import PHYSICAL_PRESETS, PhysicalSynth
 from vibewhl.instruments.sample_library import (
     list_wavetables,
     load_sample,
     resolve_sample,
 )
+from vibewhl.instruments.spectral_synth import SPECTRAL_PRESETS, SpectralSynth
 from vibewhl.instruments.wavetable import WavetableSynth
 from vibewhl.theory import note_to_midi
 
@@ -35,6 +37,8 @@ PreviewKind = Literal[
     "fm",
     "organ",
     "wavetable",
+    "physical",
+    "spectral",
     "drum",
     "faust_sfx",
     "foley",
@@ -49,6 +53,8 @@ _VALID_PREVIEW_NAMESPACES: frozenset[str] = frozenset(
         "fm",
         "organ",
         "wavetable",
+        "physical",
+        "spectral",
         "drum",
         "faust_sfx",
         "foley",
@@ -118,6 +124,8 @@ def _all_family_maps() -> list[tuple[str, dict[str, str]]]:
         ("fm", {k.lower(): k for k in FM_PRESETS}),
         ("organ", {k.lower(): k for k in ORGAN_PRESETS}),
         ("wavetable", {k.lower(): k for k in list_wavetables()}),
+        ("physical", {k.lower(): k for k in PHYSICAL_PRESETS}),
+        ("spectral", {k.lower(): k for k in SPECTRAL_PRESETS}),
         ("drum", {k.lower(): k for k in DRUM_PRESETS}),
         ("faust_sfx", {k.lower(): k for k in SFX_PRESETS}),
         ("foley", {k.lower(): k for k in FOLEY_PRESETS}),
@@ -185,6 +193,28 @@ def _render_family(
             buffer=buf.pad_or_trim(round(dur * SAMPLE_RATE)),
             hint=hint,
         )
+    if namespace == "physical":
+        notes, tl, dur = _build_preview_notes(note, duration)
+        buf = PhysicalSynth(preset_name).render(
+            notes, timeline=tl, duration_seconds=dur
+        )
+        return PreviewResult(
+            sound_id=preset_name,
+            kind="physical",
+            buffer=buf.pad_or_trim(round(dur * SAMPLE_RATE)),
+            hint=hint,
+        )
+    if namespace == "spectral":
+        notes, tl, dur = _build_preview_notes(note, duration)
+        buf = SpectralSynth(preset_name).render(
+            notes, timeline=tl, duration_seconds=dur
+        )
+        return PreviewResult(
+            sound_id=preset_name,
+            kind="spectral",
+            buffer=buf.pad_or_trim(round(dur * SAMPLE_RATE)),
+            hint=hint,
+        )
     if namespace == "drum":
         buf = _trim_to_duration(render_drum_preset(preset_name), duration)
         return PreviewResult(sound_id=preset_name, kind="drum", buffer=buf, hint=hint)
@@ -248,7 +278,8 @@ def render_preview(
     """Render a short audition clip for any registry sound family or bundled sample.
 
     Supports explicit namespace prefixes (``synth:``, ``subtractive:``, ``fm:``,
-    ``organ:``, ``wavetable:``, ``drum:``, ``faust_sfx:``, ``foley:``, ``sample:``)
+    ``organ:``, ``wavetable:``, ``physical:``, ``spectral:``, ``drum:``,
+    ``faust_sfx:``, ``foley:``, ``sample:``)
     and deterministic bare-name resolution across all sound families.
     """
     query = sound_id.strip()

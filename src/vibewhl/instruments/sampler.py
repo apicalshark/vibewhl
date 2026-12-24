@@ -1132,6 +1132,15 @@ class SampleZone:
     decay_s: float | None = None
     sustain: float | None = None
     release_s: float | None = None
+    warp_mode: str = "repitch"
+    preserve_duration: bool = False
+    warp_markers: tuple[tuple[float, float], ...] = ()
+    lo_key_xfade: int = 0
+    hi_key_xfade: int = 0
+    lo_vel_xfade: int = 0
+    hi_vel_xfade: int = 0
+    choke_group: int | None = None
+    trigger_mode: str = "attack"
     buffer: AudioBuffer = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -1147,6 +1156,23 @@ class SampleZone:
         self.lovel = int(np.clip(self.lovel, 0, 127))
         self.hivel = int(np.clip(self.hivel, 0, 127))
         self.loop_crossfade_ms = max(0.0, float(self.loop_crossfade_ms))
+        self.lo_key_xfade = max(0, int(self.lo_key_xfade))
+        self.hi_key_xfade = max(0, int(self.hi_key_xfade))
+        self.lo_vel_xfade = max(0, int(self.lo_vel_xfade))
+        self.hi_vel_xfade = max(0, int(self.hi_vel_xfade))
+        self.trigger_mode = str(self.trigger_mode).strip().lower()
+        if self.trigger_mode not in ("attack", "release"):
+            raise ValueError(
+                f"SampleZone.trigger_mode must be 'attack' or 'release', got {self.trigger_mode!r}"
+            )
+        wm = str(self.warp_mode).strip().lower()
+        self.warp_mode = "repitch" if wm == "repitch" else validate_warp_mode(wm)
+        self.preserve_duration = bool(self.preserve_duration)
+        self.warp_markers = tuple(
+            (float(a), float(b)) for a, b in (self.warp_markers or ())
+        )
+        if self.choke_group is not None:
+            self.choke_group = int(self.choke_group)
 
 
 class MultiZoneSampler(ExpressiveInstrumentMixin):
@@ -1253,7 +1279,19 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
             float | None,
             Param(min=0.0, unit="s", description="Filter envelope release time"),
         ] = None,
+        lfo1_rate: float = 4.0,
+        lfo1_waveform: str = "sine",
+        lfo2_rate: float = 0.8,
+        lfo2_waveform: str = "tri",
+        aux_attack_s: float = 0.01,
+        aux_decay_s: float = 0.25,
+        aux_sustain: float = 0.0,
+        aux_release_s: float = 0.2,
+        mod_routes: Sequence[Any] | None = None,
+        choke_fade_ms: float = 5.0,
     ) -> None:
+        from vibewhl.instruments._voice_mod import parse_mod_routes
+
         self.zones: list[SampleZone] = list(zones)
         self.attack_s = max(0.001, float(attack_s))
         self.decay_s = max(0.0, float(decay_s))
@@ -1271,6 +1309,16 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
         self.flt_release_s = (
             self.release_s if flt_release_s is None else float(flt_release_s)
         )
+        self.lfo1_rate = max(0.01, float(lfo1_rate))
+        self.lfo1_waveform = str(lfo1_waveform).strip().lower()
+        self.lfo2_rate = max(0.01, float(lfo2_rate))
+        self.lfo2_waveform = str(lfo2_waveform).strip().lower()
+        self.aux_attack_s = max(0.0005, float(aux_attack_s))
+        self.aux_decay_s = max(0.001, float(aux_decay_s))
+        self.aux_sustain = float(np.clip(aux_sustain, 0.0, 1.0))
+        self.aux_release_s = max(0.002, float(aux_release_s))
+        self.mod_routes = parse_mod_routes(mod_routes)
+        self.choke_fade_ms = max(0.5, float(choke_fade_ms))
         self._pitched_cache: dict[tuple[int, float], np.ndarray] = {}
 
     @classmethod
@@ -1366,6 +1414,14 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                     "release_s": float(z.release_s)
                     if z.release_s is not None
                     else None,
+                    "warp_mode": str(z.warp_mode),
+                    "preserve_duration": bool(z.preserve_duration),
+                    "lo_key_xfade": int(z.lo_key_xfade),
+                    "hi_key_xfade": int(z.hi_key_xfade),
+                    "lo_vel_xfade": int(z.lo_vel_xfade),
+                    "hi_vel_xfade": int(z.hi_vel_xfade),
+                    "choke_group": z.choke_group,
+                    "trigger_mode": str(z.trigger_mode),
                 }
             )
         return {
@@ -1383,6 +1439,12 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
             "decay_s": float(self.decay_s),
             "sustain": float(self.sustain),
             "release_s": float(self.release_s),
+            "lfo1_rate": float(self.lfo1_rate),
+            "lfo1_waveform": str(self.lfo1_waveform),
+            "lfo2_rate": float(self.lfo2_rate),
+            "lfo2_waveform": str(self.lfo2_waveform),
+            "mod_route_count": len(self.mod_routes),
+            "choke_fade_ms": float(self.choke_fade_ms),
         }
 
     def to_preset(
@@ -1430,7 +1492,27 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                 z_dict["sustain"] = z.sustain
             if z.release_s is not None:
                 z_dict["release_s"] = z.release_s
+            if z.warp_mode != "repitch":
+                z_dict["warp_mode"] = z.warp_mode
+            if z.preserve_duration:
+                z_dict["preserve_duration"] = z.preserve_duration
+            if z.warp_markers:
+                z_dict["warp_markers"] = [list(m) for m in z.warp_markers]
+            if z.lo_key_xfade:
+                z_dict["lo_key_xfade"] = z.lo_key_xfade
+            if z.hi_key_xfade:
+                z_dict["hi_key_xfade"] = z.hi_key_xfade
+            if z.lo_vel_xfade:
+                z_dict["lo_vel_xfade"] = z.lo_vel_xfade
+            if z.hi_vel_xfade:
+                z_dict["hi_vel_xfade"] = z.hi_vel_xfade
+            if z.choke_group is not None:
+                z_dict["choke_group"] = z.choke_group
+            if z.trigger_mode != "attack":
+                z_dict["trigger_mode"] = z.trigger_mode
             serialized_zones.append(z_dict)
+
+        from vibewhl.instruments._voice_mod import serialize_mod_routes
 
         params: dict[str, Any] = {
             "zones": serialized_zones,
@@ -1445,7 +1527,18 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
             "flt_decay_s": self.flt_decay_s,
             "flt_sustain": self.flt_sustain,
             "flt_release_s": self.flt_release_s,
+            "lfo1_rate": self.lfo1_rate,
+            "lfo1_waveform": self.lfo1_waveform,
+            "lfo2_rate": self.lfo2_rate,
+            "lfo2_waveform": self.lfo2_waveform,
+            "aux_attack_s": self.aux_attack_s,
+            "aux_decay_s": self.aux_decay_s,
+            "aux_sustain": self.aux_sustain,
+            "aux_release_s": self.aux_release_s,
+            "choke_fade_ms": self.choke_fade_ms,
         }
+        if self.mod_routes:
+            params["mod_routes"] = serialize_mod_routes(self.mod_routes)
         if self.cutoff_hz is not None:
             params["cutoff_hz"] = self.cutoff_hz
 
@@ -1638,14 +1731,24 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
             return AudioBuffer.silence(max(0, total_samples))
 
         midi_cache = ChannelMidiCache(cc_events, pitch_bends, tl, total_samples)
+        auto = self._evaluate_param_automation(
+            param_automation, tl, total_samples, aliases={"cutoff": "cutoff_hz"}
+        )
 
         out = np.zeros((2, total_samples), dtype=np.float32)
         rr_counters: dict[tuple[int, int], int] = {}
         prev_pitch_by_ch: dict[int, float] = {}
+        choke_fade_n = max(1, round(self.choke_fade_ms * 0.001 * SAMPLE_RATE))
+
+        # Collect rendered voice instances so zone choke_groups can cleanly fade prior voices
+        # Format: (choke_group | None, start_idx, voice_array)
+        rendered_voices: list[tuple[int | None, int, np.ndarray]] = []
+
+        from vibewhl.instruments._voice_mod import evaluate_voice_mod_matrix
 
         for note in sorted(notes, key=lambda n: (n.start_beat, n.pitch)):
-            start_idx = tl.beats_to_samples(note.start_beat)
-            if start_idx >= total_samples:
+            note_start_idx = tl.beats_to_samples(note.start_beat)
+            if note_start_idx >= total_samples:
                 continue
             vel = int(np.clip(note.velocity, 1, 127))
             matched = self._select_zones(int(note.pitch), vel, rr_counters)
@@ -1657,11 +1760,91 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
             sustain_downs, sustain_ups = midi_cache.sustain(ch)
             cc74_full = midi_cache.cc74(ch)
             cc11_full = midi_cache.cc11(ch)
-            end_idx = tl.beats_to_samples(note.start_beat + note.duration_beats)
+            cc1_full = midi_cache.cc1(ch)
+            note_end_idx = tl.beats_to_samples(note.start_beat + note.duration_beats)
+
+            # Per-note automated ADSR overrides (sampled at note onset)
+            auto_att = (
+                max(0.001, float(auto["attack_s"][note_start_idx]))
+                if "attack_s" in auto
+                else None
+            )
+            auto_dec = (
+                max(0.0, float(auto["decay_s"][note_start_idx]))
+                if "decay_s" in auto
+                else None
+            )
+            auto_sus = (
+                float(np.clip(auto["sustain"][note_start_idx], 0.0, 1.0))
+                if "sustain" in auto
+                else None
+            )
+            auto_rel = (
+                max(0.005, float(auto["release_s"][note_start_idx]))
+                if "release_s" in auto
+                else None
+            )
 
             for z_idx, zone in matched:
                 if zone.buffer.num_samples == 0:
                     continue
+
+                is_release_trig = zone.trigger_mode == "release"
+                start_idx = (
+                    extend_for_sustain(
+                        note_end_idx, sustain_downs, sustain_ups, total_samples
+                    )
+                    if is_release_trig
+                    else note_start_idx
+                )
+                if start_idx >= total_samples:
+                    continue
+                end_idx = (
+                    min(total_samples, start_idx + zone.buffer.num_samples)
+                    if is_release_trig
+                    else note_end_idx
+                )
+
+                # Compute key & velocity crossfade gain
+                xf_gain = 1.0
+                if (
+                    zone.lo_key_xfade > 0
+                    and note.pitch < zone.lokey + zone.lo_key_xfade
+                ):
+                    xf_gain *= float(
+                        np.clip(
+                            (note.pitch - zone.lokey + 1) / (zone.lo_key_xfade + 1),
+                            0.0,
+                            1.0,
+                        )
+                    )
+                if (
+                    zone.hi_key_xfade > 0
+                    and note.pitch > zone.hikey - zone.hi_key_xfade
+                ):
+                    xf_gain *= float(
+                        np.clip(
+                            (zone.hikey - note.pitch + 1) / (zone.hi_key_xfade + 1),
+                            0.0,
+                            1.0,
+                        )
+                    )
+                if zone.lo_vel_xfade > 0 and vel < zone.lovel + zone.lo_vel_xfade:
+                    xf_gain *= float(
+                        np.clip(
+                            (vel - zone.lovel + 1) / (zone.lo_vel_xfade + 1),
+                            0.0,
+                            1.0,
+                        )
+                    )
+                if zone.hi_vel_xfade > 0 and vel > zone.hivel - zone.hi_vel_xfade:
+                    xf_gain *= float(
+                        np.clip(
+                            (zone.hivel - vel + 1) / (zone.hi_vel_xfade + 1),
+                            0.0,
+                            1.0,
+                        )
+                    )
 
                 if tuning is not None or abs(note.fine_pitch_cents) > 1e-4:
                     target_hz = resolve_note_hz(
@@ -1674,35 +1857,63 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                 else:
                     semis = float(note.pitch - zone.root_note) + zone.tune_cents / 100.0
 
+                use_warp_pitch = (
+                    zone.preserve_duration or zone.warp_mode != "repitch"
+                ) and abs(semis) > 1e-4
                 pkey = (z_idx, round(semis, 4))
                 src = self._pitched_cache.get(pkey)
                 if src is None:
-                    src = _pitch_resample_stereo(zone.buffer.data, semis)
+                    if use_warp_pitch:
+                        wm = (
+                            "complex" if zone.warp_mode == "repitch" else zone.warp_mode
+                        )
+                        src = pitch_shift_buffer(zone.buffer, semis, warp_mode=wm).data
+                    else:
+                        src = _pitch_resample_stereo(zone.buffer.data, semis)
                     self._pitched_cache[pkey] = src
                 if src.shape[1] == 0:
                     continue
+
+                eff_att = (
+                    zone.attack_s
+                    if zone.attack_s is not None
+                    else (auto_att if auto_att is not None else self.attack_s)
+                )
+                eff_dec = (
+                    zone.decay_s
+                    if zone.decay_s is not None
+                    else (auto_dec if auto_dec is not None else self.decay_s)
+                )
+                eff_sus = (
+                    zone.sustain
+                    if zone.sustain is not None
+                    else (auto_sus if auto_sus is not None else self.sustain)
+                )
+                eff_rel = (
+                    zone.release_s
+                    if zone.release_s is not None
+                    else (auto_rel if auto_rel is not None else self.release_s)
+                )
 
                 voice = _render_sampler_voice(
                     src,
                     start_idx=start_idx,
                     end_idx=end_idx,
                     total_samples=total_samples,
-                    ratio=float(2.0 ** (semis / 12.0)),
+                    ratio=1.0 if use_warp_pitch else float(2.0 ** (semis / 12.0)),
                     velocity=vel,
                     pan=zone.pan + note.pan,
-                    one_shot=zone.one_shot,
-                    loop=zone.loop,
+                    one_shot=True if is_release_trig else zone.one_shot,
+                    loop=False if is_release_trig else zone.loop,
                     loop_start=zone.loop_start,
                     loop_end=zone.loop_end,
                     loop_crossfade_samples=round(
                         zone.loop_crossfade_ms * 0.001 * SAMPLE_RATE
                     ),
-                    attack_s=self.attack_s if zone.attack_s is None else zone.attack_s,
-                    decay_s=self.decay_s if zone.decay_s is None else zone.decay_s,
-                    sustain=self.sustain if zone.sustain is None else zone.sustain,
-                    release_s=self.release_s
-                    if zone.release_s is None
-                    else zone.release_s,
+                    attack_s=eff_att,
+                    decay_s=eff_dec,
+                    sustain=eff_sus,
+                    release_s=eff_rel,
                     filter_type=self.filter_type,
                     cutoff_hz=self.cutoff_hz,
                     resonance_db=self.resonance_db,
@@ -1711,8 +1922,8 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                     flt_decay_s=self.flt_decay_s,
                     flt_sustain=self.flt_sustain,
                     flt_release_s=self.flt_release_s,
-                    sustain_downs=sustain_downs,
-                    sustain_ups=sustain_ups,
+                    sustain_downs=[] if is_release_trig else sustain_downs,
+                    sustain_ups=[] if is_release_trig else sustain_ups,
                     pb_curve=pb_curve,
                     pb_min_ratio=pb_min_ratio,
                     cc74_full=cc74_full,
@@ -1729,12 +1940,117 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                     prev_pitch=prev_pitch_by_ch.get(ch),
                 )
                 if voice is not None:
-                    out[:, start_idx : start_idx + voice.shape[1]] += voice
+                    if abs(xf_gain - 1.0) > 1e-6:
+                        voice *= np.float32(xf_gain)
+                    if self.mod_routes:
+                        vlen = voice.shape[1]
+                        v_note_n = max(1, min(vlen, end_idx - start_idx))
+                        expr = note.expression
+                        p_seg = (
+                            _eval_note_expression_curve(
+                                expr.pressure,
+                                note.start_beat,
+                                start_idx,
+                                vlen,
+                                tl,
+                                clip_range=(0.0, 1.0),
+                            )
+                            if expr is not None and expr.pressure
+                            else None
+                        )
+                        t_seg = (
+                            _eval_note_expression_curve(
+                                expr.timbre,
+                                note.start_beat,
+                                start_idx,
+                                vlen,
+                                tl,
+                                clip_range=(0.0, 1.0),
+                            )
+                            if expr is not None and expr.timbre
+                            else None
+                        )
+                        mods = evaluate_voice_mod_matrix(
+                            self.mod_routes,
+                            num_samples=vlen,
+                            note_n=v_note_n,
+                            velocity=vel / 127.0,
+                            pitch_midi=int(note.pitch),
+                            lfo1_rate=self.lfo1_rate,
+                            lfo1_waveform=self.lfo1_waveform,
+                            lfo2_rate=self.lfo2_rate,
+                            lfo2_waveform=self.lfo2_waveform,
+                            aux_attack_s=self.aux_attack_s,
+                            aux_decay_s=self.aux_decay_s,
+                            aux_sustain=self.aux_sustain,
+                            aux_release_s=self.aux_release_s,
+                            pressure_curve=p_seg,
+                            timbre_curve=t_seg,
+                            cc1_curve=cc1_full[start_idx : start_idx + vlen]
+                            if cc1_full is not None
+                            else None,
+                            cc74_curve=cc74_full[start_idx : start_idx + vlen]
+                            if cc74_full is not None
+                            else None,
+                            cc11_curve=cc11_full[start_idx : start_idx + vlen]
+                            if cc11_full is not None
+                            else None,
+                        )
+                        if "cutoff" in mods:
+                            base_fc = (
+                                self.cutoff_hz if self.cutoff_hz is not None else 8000.0
+                            )
+                            fc_mod = np.clip(
+                                base_fc
+                                * np.power(
+                                    2.0, mods["cutoff"].astype(np.float64) * 3.0
+                                ),
+                                25.0,
+                                SAMPLE_RATE * 0.45,
+                            )
+                            voice = _apply_sfz_filter(
+                                voice,
+                                fil_type=self.filter_type,
+                                cutoff_hz=float(fc_mod[0]),
+                                resonance_db=self.resonance_db,
+                                cutoff_curve_hz=fc_mod,
+                            )
+                        amp_m = mods.get("amp")
+                        if amp_m is None:
+                            amp_m = mods.get("level")
+                        if amp_m is not None:
+                            voice *= np.clip(1.0 + amp_m, 0.0, 2.5)[np.newaxis, :]
+                        if "pan" in mods:
+                            _apply_equal_power_pan(
+                                voice, np.clip(mods["pan"], -1.0, 1.0)
+                            )
+                    rendered_voices.append((zone.choke_group, start_idx, voice))
             prev_pitch_by_ch[ch] = float(note.pitch)
 
-        auto = self._evaluate_param_automation(
-            param_automation, tl, total_samples, aliases={"cutoff": "cutoff_hz"}
-        )
+        # Apply choke group cutoffs to earlier voices in the same choke group
+        for idx, (cg, s_idx, v_arr) in enumerate(rendered_voices):
+            if cg is not None:
+                cut_at: int | None = None
+                for cg2, s2, _ in rendered_voices[idx + 1 :]:
+                    if cg2 == cg and s2 > s_idx:
+                        cut_at = s2
+                        break
+                if cut_at is not None:
+                    rel_cut = cut_at - s_idx
+                    if 0 <= rel_cut < v_arr.shape[1]:
+                        f_end = min(v_arr.shape[1], rel_cut + choke_fade_n)
+                        f_len = f_end - rel_cut
+                        if f_len > 1:
+                            ramp = 0.5 * (
+                                1.0
+                                + np.cos(
+                                    np.linspace(0.0, np.pi, f_len, dtype=np.float32)
+                                )
+                            )
+                            v_arr[:, rel_cut:f_end] *= ramp[np.newaxis, :]
+                        v_arr[:, f_end:] = 0.0
+            out[:, s_idx : s_idx + v_arr.shape[1]] += v_arr
+
         return AudioBuffer(_apply_sampler_post_automation(out, auto))
 
 

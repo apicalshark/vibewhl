@@ -60,7 +60,8 @@ __all__ = [
 
 DAWPROJECT_VERSION = "1.0"
 _VIBEWHL_SIDECAR_PATH = "vibewhl/extensions.json"
-_VIBEWHL_SIDECAR_SCHEMA_VERSION = 1
+_VIBEWHL_SIDECAR_SCHEMA_VERSION = 2
+_SUPPORTED_SIDECAR_VERSIONS: tuple[int, ...] = (1, 2)
 _BAR_BEAT_EPS = 1e-5
 
 # Security limits for untrusted .dawproject ZIP/XML archives
@@ -1183,8 +1184,135 @@ def _build_vibewhl_sidecar(session: Session) -> bytes:
             }
             for bus_name, bus in session.buses.items()
         },
+        "vca_groups": [
+            {
+                "name": str(vca.name),
+                "members": [str(m) for m in vca.members],
+                "fader_db": float(vca.fader_db),
+                "mute": bool(vca.mute),
+                "solo": bool(vca.solo),
+            }
+            for vca in session.vca_groups.values()
+        ],
+        "take_lanes": {
+            t_name: {
+                "name": str(ln.name),
+                "mute": bool(ln.mute),
+                "default_crossfade_ms": float(ln.default_crossfade_ms),
+                "comp_regions": [
+                    {
+                        "start_beat": float(cr.start_beat),
+                        "end_beat": float(cr.end_beat),
+                        "take_index": int(cr.take_index),
+                        "crossfade_ms": None
+                        if cr.crossfade_ms is None
+                        else float(cr.crossfade_ms),
+                        "gain_db": float(cr.gain_db),
+                        "mute": bool(cr.mute),
+                    }
+                    for cr in ln.comp_regions
+                ],
+            }
+            for t_name, ln in getattr(session.playlist, "take_lanes", {}).items()
+        },
+        "send_options": {
+            "tracks": {
+                t_name: {
+                    s_tgt: {
+                        "tap": str(
+                            getattr(
+                                s, "tap", "pre_fader" if s.pre_fader else "post_fader"
+                            )
+                        ),
+                        "mute": bool(getattr(s, "mute", False)),
+                    }
+                    for s_tgt, s in track.sends.items()
+                }
+                for t_name, track in session.tracks.items()
+                if track.sends
+            },
+            "buses": {
+                b_name: {
+                    s_tgt: {
+                        "tap": str(
+                            getattr(
+                                s, "tap", "pre_fader" if s.pre_fader else "post_fader"
+                            )
+                        ),
+                        "mute": bool(getattr(s, "mute", False)),
+                    }
+                    for s_tgt, s in bus.sends.items()
+                }
+                for b_name, bus in session.buses.items()
+                if bus.sends
+            },
+        },
+        "fx_racks": _serialize_sidecar_fx_racks(session),
+        "drum_kit_multi_out": _serialize_sidecar_drum_kit_multi_out(session),
     }
     return (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _serialize_sidecar_fx_racks(session: Session) -> dict[str, Any]:
+    """Serialize FXChains containing AudioEffectRack stages for v2 sidecar round-trip."""
+    from vibewhl.fx.presets import preset_from_fx_chain
+
+    def _maybe_chain(chain: Any, label: str) -> dict[str, Any] | None:
+        if chain is None or not hasattr(chain, "stages"):
+            return None
+        has_rack = any(
+            getattr(st, "method_name", None) == "effect_rack"
+            or getattr(getattr(st, "processor", None), "_is_fx_container_stage", False)
+            for st in chain.stages
+        )
+        if not has_rack:
+            return None
+        try:
+            return preset_from_fx_chain(chain, name=label).model_dump(mode="json")
+        except Exception:
+            return None
+
+    out: dict[str, Any] = {"tracks": {}, "buses": {}}
+    for t_name, trk in session.tracks.items():
+        p = _maybe_chain(trk.fx, f"track_{t_name}_fx")
+        if p is not None:
+            out["tracks"][t_name] = p
+    for b_name, bus in session.buses.items():
+        p = _maybe_chain(bus.fx, f"bus_{b_name}_fx")
+        if p is not None:
+            out["buses"][b_name] = p
+    mf = _maybe_chain(session.master_fx, "master_fx")
+    if mf is not None:
+        out["master_fx"] = mf
+    pmf = _maybe_chain(session.post_master_fx, "post_master_fx")
+    if pmf is not None:
+        out["post_master_fx"] = pmf
+    return out
+
+
+def _serialize_sidecar_drum_kit_multi_out(session: Session) -> dict[str, Any]:
+    """Serialize DrumKit per-pad output_bus multi-out mappings for v2 sidecar round-trip."""
+    out: dict[str, Any] = {}
+    for t_name, trk in session.tracks.items():
+        inst = trk.instrument
+        if inst is None or type(inst).__name__ != "DrumKit":
+            continue
+        pads = getattr(inst, "pads", None)
+        if not isinstance(pads, Mapping):
+            continue
+        pad_routes: dict[str, dict[str, Any]] = {}
+        for note_key, pad in pads.items():
+            bus_name = getattr(pad, "output_bus", None)
+            if bus_name:
+                pad_routes[str(int(note_key))] = {
+                    "name": str(getattr(pad, "name", f"pad_{note_key}")),
+                    "output_bus": str(bus_name),
+                    "gain_db": float(getattr(pad, "gain_db", 0.0)),
+                    "pan": float(getattr(pad, "pan", 0.0)),
+                }
+        if pad_routes:
+            out[t_name] = pad_routes
+    return out
 
 
 def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
@@ -1203,10 +1331,10 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
         raise TypeError(
             f"Missing or invalid 'schema_version' in '{_VIBEWHL_SIDECAR_PATH}'."
         )
-    if version != _VIBEWHL_SIDECAR_SCHEMA_VERSION:
+    if version not in _SUPPORTED_SIDECAR_VERSIONS:
         raise ValueError(
             f"Unsupported sidecar schema_version {version} in '{_VIBEWHL_SIDECAR_PATH}' "
-            f"(supported: {_VIBEWHL_SIDECAR_SCHEMA_VERSION})."
+            f"(supported: {_SUPPORTED_SIDECAR_VERSIONS})."
         )
 
     bars: float | None = None
@@ -1334,12 +1462,28 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
     buses = _parse_gain_map(data.get("buses", {}), "buses")
 
     return {
+        "schema_version": version,
         "bars": bars,
         "sections": sections,
         "chord_blocks": chord_blocks,
         "key_markers": key_markers,
         "tracks": tracks,
         "buses": buses,
+        "vca_groups": data.get("vca_groups", [])
+        if isinstance(data.get("vca_groups"), list)
+        else [],
+        "take_lanes": data.get("take_lanes", {})
+        if isinstance(data.get("take_lanes"), dict)
+        else {},
+        "send_options": data.get("send_options", {})
+        if isinstance(data.get("send_options"), dict)
+        else {},
+        "fx_racks": data.get("fx_racks", {})
+        if isinstance(data.get("fx_racks"), dict)
+        else {},
+        "drum_kit_multi_out": data.get("drum_kit_multi_out", {})
+        if isinstance(data.get("drum_kit_multi_out"), dict)
+        else {},
     }
 
 
@@ -3309,6 +3453,130 @@ def import_dawproject(
                 if parsed_sidecar["bars"] is not None:
                     session.bars = float(parsed_sidecar["bars"])
                     report.add_converted(f"sidecar:bars:{session.bars:g}")
+                # Restore v2 sidecar extensions (vca_groups, take_lanes, send_options, fx_racks, drum_kit_multi_out)
+                for vca_entry in parsed_sidecar.get("vca_groups", []):
+                    if isinstance(vca_entry, dict) and vca_entry.get("name"):
+                        members = [
+                            m
+                            for m in vca_entry.get("members", [])
+                            if m in session.tracks or m in session.buses
+                        ]
+                        if members:
+                            session.add_vca_group(
+                                str(vca_entry["name"]),
+                                members,
+                                fader_db=float(vca_entry.get("fader_db", 0.0)),
+                                mute=bool(vca_entry.get("mute", False)),
+                                solo=bool(vca_entry.get("solo", False)),
+                            )
+                            report.add_converted(
+                                f"sidecar:vca_group:{vca_entry['name']}"
+                            )
+                from vibewhl.core.comping import CompRegion, TakeLane
+
+                for t_name, tl_data in parsed_sidecar.get("take_lanes", {}).items():
+                    if t_name in session.tracks and isinstance(tl_data, dict):
+                        regions = [
+                            CompRegion(
+                                start_beat=float(cr["start_beat"]),
+                                end_beat=float(cr["end_beat"]),
+                                take_index=int(cr["take_index"]),
+                                crossfade_ms=None
+                                if cr.get("crossfade_ms") is None
+                                else float(cr["crossfade_ms"]),
+                                gain_db=float(cr.get("gain_db", 0.0)),
+                                mute=bool(cr.get("mute", False)),
+                            )
+                            for cr in tl_data.get("comp_regions", [])
+                            if isinstance(cr, dict)
+                            and "start_beat" in cr
+                            and "end_beat" in cr
+                            and "take_index" in cr
+                        ]
+                        lane = TakeLane(
+                            name=str(tl_data.get("name", t_name)),
+                            comp_regions=regions,
+                            default_crossfade_ms=float(
+                                tl_data.get("default_crossfade_ms", 10.0)
+                            ),
+                            mute=bool(tl_data.get("mute", False)),
+                        )
+                        session.playlist.take_lanes[t_name] = lane
+                        report.add_converted(f"sidecar:take_lanes:{t_name}")
+                send_opts = parsed_sidecar.get("send_options", {})
+                if isinstance(send_opts, dict):
+                    for t_name, s_map in send_opts.get("tracks", {}).items():
+                        if t_name in session.tracks and isinstance(s_map, dict):
+                            for s_tgt, opts in s_map.items():
+                                sr_obj = session.tracks[t_name].sends.get(s_tgt)
+                                if sr_obj is not None and isinstance(opts, dict):
+                                    tap_val = opts.get("tap")
+                                    if tap_val in ("pre_fx", "pre_fader", "post_fader"):
+                                        sr_obj.tap = tap_val
+                                        sr_obj.pre_fader = tap_val in (
+                                            "pre_fx",
+                                            "pre_fader",
+                                        )
+                                    if "mute" in opts:
+                                        sr_obj.mute = bool(opts["mute"])
+                    for b_name, s_map in send_opts.get("buses", {}).items():
+                        if b_name in session.buses and isinstance(s_map, dict):
+                            for s_tgt, opts in s_map.items():
+                                sr_obj = session.buses[b_name].sends.get(s_tgt)
+                                if sr_obj is not None and isinstance(opts, dict):
+                                    tap_val = opts.get("tap")
+                                    if tap_val in ("pre_fx", "pre_fader", "post_fader"):
+                                        sr_obj.tap = tap_val
+                                        sr_obj.pre_fader = tap_val in (
+                                            "pre_fx",
+                                            "pre_fader",
+                                        )
+                                    if "mute" in opts:
+                                        sr_obj.mute = bool(opts["mute"])
+                fx_racks = parsed_sidecar.get("fx_racks", {})
+                if isinstance(fx_racks, dict) and fx_racks:
+                    from vibewhl.core.presets import Preset
+                    from vibewhl.fx.presets import build_fx_chain_from_preset
+
+                    for t_name, p_dict in fx_racks.get("tracks", {}).items():
+                        if t_name in session.tracks and isinstance(p_dict, dict):
+                            session.tracks[t_name].fx = build_fx_chain_from_preset(
+                                Preset.model_validate(p_dict)
+                            )
+                            report.add_converted(f"sidecar:fx_rack:track:{t_name}")
+                    for b_name, p_dict in fx_racks.get("buses", {}).items():
+                        if b_name in session.buses and isinstance(p_dict, dict):
+                            session.buses[b_name].fx = build_fx_chain_from_preset(
+                                Preset.model_validate(p_dict)
+                            )
+                            report.add_converted(f"sidecar:fx_rack:bus:{b_name}")
+                    if isinstance(fx_racks.get("master_fx"), dict):
+                        session.master_fx = build_fx_chain_from_preset(
+                            Preset.model_validate(fx_racks["master_fx"])
+                        )
+                        report.add_converted("sidecar:fx_rack:master_fx")
+                    if isinstance(fx_racks.get("post_master_fx"), dict):
+                        session.post_master_fx = build_fx_chain_from_preset(
+                            Preset.model_validate(fx_racks["post_master_fx"])
+                        )
+                        report.add_converted("sidecar:fx_rack:post_master_fx")
+                dk_mo = parsed_sidecar.get("drum_kit_multi_out", {})
+                if isinstance(dk_mo, dict):
+                    for t_name, pad_routes in dk_mo.items():
+                        if t_name in session.tracks and isinstance(pad_routes, dict):
+                            trk = session.tracks[t_name]
+                            inst = trk.instrument
+                            if inst is not None and isinstance(
+                                getattr(inst, "pads", None), dict
+                            ):
+                                for note_s, p_info in pad_routes.items():
+                                    pad = inst.pads.get(int(note_s))
+                                    if pad is not None and isinstance(p_info, dict):
+                                        pad.output_bus = (
+                                            str(p_info.get("output_bus", "")) or None
+                                        )
+                            trk._drum_kit_multi_out_sidecar = dict(pad_routes)  # type: ignore[attr-defined]
+                            report.add_converted(f"sidecar:drum_kit_multi_out:{t_name}")
                 report.add_converted(f"sidecar:{_VIBEWHL_SIDECAR_PATH}")
 
         # Attach fallback placeholder instrument to tracks with live PatternClip notes

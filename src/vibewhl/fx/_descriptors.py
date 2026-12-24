@@ -262,12 +262,14 @@ from vibewhl.fx._descriptor_specs_a import _BUILTIN_STAGE_SPECS_A
 from vibewhl.fx._descriptor_specs_b import _BUILTIN_STAGE_SPECS_B
 from vibewhl.fx._descriptor_specs_c import _BUILTIN_STAGE_SPECS_C
 from vibewhl.fx._descriptor_specs_d import _BUILTIN_STAGE_SPECS_D
+from vibewhl.fx._descriptor_specs_e import _BUILTIN_STAGE_SPECS_E
 
 _BUILTIN_STAGE_SPECS: tuple[dict[str, Any], ...] = (
     _BUILTIN_STAGE_SPECS_A
     + _BUILTIN_STAGE_SPECS_B
     + _BUILTIN_STAGE_SPECS_C
     + _BUILTIN_STAGE_SPECS_D
+    + _BUILTIN_STAGE_SPECS_E
 )
 
 
@@ -436,6 +438,15 @@ def _validate_fx_stage_spec(spec: Any) -> None:
             raise ValueError(
                 f"Invalid parameters for FXChain stage '{spec.type}': {exc}"
             ) from exc
+        return
+    if (
+        spec.type == "effect_rack"
+        and isinstance(spec.params, dict)
+        and "rack_preset" in spec.params
+    ):
+        from vibewhl.core.presets import Preset
+
+        Preset.model_validate(spec.params["rack_preset"])
         return
     _check_disallowed_preset_stage_params(spec.type, spec.params)
     chain = FXChain()

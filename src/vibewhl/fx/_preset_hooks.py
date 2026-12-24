@@ -7,16 +7,28 @@ from typing import Any
 
 _FX_PRESET_SERIALIZER: Callable[[Any, str], Any] | None = None
 _FX_PRESET_DESERIALIZER: Callable[[Any], Any] | None = None
+_FX_RACK_WRAPPER: Callable[[Any], Any] | None = None
 
 
 def register_fx_preset_handlers(
     serializer: Callable[[Any, str], Any],
     deserializer: Callable[[Any], Any],
+    rack_wrapper: Callable[[Any], Any] | None = None,
 ) -> None:
-    """Register lazy FXChain preset serialization handlers (populated by ``vibewhl.fx``)."""
-    global _FX_PRESET_SERIALIZER, _FX_PRESET_DESERIALIZER
+    """Register lazy FXChain preset serialization and rack-wrapping handlers."""
+    global _FX_PRESET_SERIALIZER, _FX_PRESET_DESERIALIZER, _FX_RACK_WRAPPER
     _FX_PRESET_SERIALIZER = serializer
     _FX_PRESET_DESERIALIZER = deserializer
+    if rack_wrapper is not None:
+        _FX_RACK_WRAPPER = rack_wrapper
+
+
+def _wrap_effect_rack_in_chain(rack: Any) -> Any:
+    if _FX_RACK_WRAPPER is None:
+        raise RuntimeError(
+            "FX rack wrapper is not registered; import vibewhl.fx first."
+        )
+    return _FX_RACK_WRAPPER(rack)
 
 
 def _serialize_fx_branch_to_preset_dict(

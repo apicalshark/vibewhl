@@ -393,11 +393,13 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                             )
                             if not has_synth_mod:
                                 source_cache[node_name] = aligned
+                    pre_fx_buf = aligned
                     if not used_frozen_fx:
                         # Pre-insert input trim (trim_db; legacy track gain_db aliases here).
                         aligned = _apply_trim_param(
                             aligned, "track", node_name, track.trim_db
                         )
+                        pre_fx_buf = aligned
                         if track.fx is not None:
                             aligned = track.fx.process(
                                 aligned,
@@ -586,6 +588,9 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                     main_buf=aligned,
                     pre_fader_buf=pre_fader_aligned,
                     post_fader_unpanned=post_fader_unpanned,
+                    pre_fx_buf=source_cache.get(node_name)
+                    if reused_track
+                    else pre_fx_buf.pad_or_trim(total),
                     is_audible=is_audible,
                     active_buses=active_buses,
                     audible_buses=audible_buses,
@@ -647,9 +652,11 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                     bus_post_fader_unpanned = cached_bus["post_fader_unpanned"]
                     reused_bus = True
 
+                bus_pre_fx: AudioBuffer | None = None
                 if not reused_bus:
                     # Bus strip aligned with Track: trim_db -> FX -> phase_invert -> pre-fader tap -> fader_db -> width/pan -> volume automation.
                     b_buf = _apply_trim_param(b_buf, "bus", b_name, bus.trim_db)
+                    bus_pre_fx = b_buf
                     if bus.fx is not None:
                         b_buf = bus.fx.process(
                             b_buf,
@@ -735,6 +742,7 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                     main_buf=b_buf,
                     pre_fader_buf=bus_pre_fader,
                     post_fader_unpanned=bus_post_fader_unpanned,
+                    pre_fx_buf=bus_pre_fx,
                     is_audible=b_is_audible,
                     active_buses=active_buses,
                     audible_buses=audible_buses,

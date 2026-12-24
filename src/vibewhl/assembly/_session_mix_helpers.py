@@ -545,10 +545,13 @@ def route_node_sends_helper(
     cur_sc_contributors: dict[str, set[tuple[str, str]]],
     param_curves: dict[tuple[Any, ...], np.ndarray],
     total: int,
+    pre_fx_buf: AudioBuffer | None = None,
 ) -> None:
-    """Route all post-fader, pre-fader, and sidechain-only sends for a track or bus."""
+    """Route all post-fader, pre-fader, pre-FX, and sidechain-only sends for a track or bus."""
     label = "Track" if owner_kind == "track" else "Bus"
     for send in sends.values():
+        if getattr(send, "mute", False):
+            continue
         if owner_kind == "bus" and send.target == "master":
             continue
         if session.buses.get(send.target) is None:
@@ -561,7 +564,10 @@ def route_node_sends_helper(
             param_curves, owner_kind, owner_name, "send_pan", send.target
         )
         has_indep_pan = send.pan is not None or pan_curve is not None
-        if send.pre_fader:
+        tap = getattr(send, "tap", None)
+        if tap == "pre_fx" and pre_fx_buf is not None:
+            src = pre_fx_buf
+        elif send.pre_fader:
             assert pre_fader_buf is not None
             src = pre_fader_buf
         elif has_indep_pan and post_fader_unpanned is not None:

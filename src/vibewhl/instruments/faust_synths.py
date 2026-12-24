@@ -1750,7 +1750,11 @@ class Synth(ExpressiveInstrumentMixin):
                 description="Python-side oversampling factor (1, 2, or 4)",
             ),
         ] = 1,
+        voice_mode: str = "poly",
+        glide_ms: float = 0.0,
     ) -> None:
+        from vibewhl.instruments._voice_mod import validate_voice_mode
+
         if oversample not in (1, 2, 4):
             raise ValueError(f"oversample must be 1, 2, or 4, got {oversample}")
         if dsp_code is not None:
@@ -1768,6 +1772,8 @@ class Synth(ExpressiveInstrumentMixin):
         self.params: dict[str, float] = dict(params or {})
         self.num_voices = int(num_voices)
         self.oversample = int(oversample)
+        self.voice_mode = validate_voice_mode(voice_mode)
+        self.glide_ms = max(0.0, float(glide_ms))
 
     def inspect(self) -> dict[str, Any]:
         """Return read-only zero-compile structural metadata for Synth."""
@@ -1787,6 +1793,8 @@ class Synth(ExpressiveInstrumentMixin):
             or self.dsp_code != SYNTH_PRESETS.get(self.preset),
             "num_voices": int(self.num_voices),
             "oversample": int(self.oversample),
+            "voice_mode": str(self.voice_mode),
+            "glide_ms": float(self.glide_ms),
             "params": effective_params,
         }
 
@@ -1871,6 +1879,8 @@ class Synth(ExpressiveInstrumentMixin):
             **{str(k): float(v) for k, v in self.params.items()},
             "num_voices": int(self.num_voices),
             "oversample": int(self.oversample),
+            "voice_mode": str(self.voice_mode),
+            "glide_ms": float(self.glide_ms),
         }
         if self.preset not in SYNTH_PRESETS or self.dsp_code != SYNTH_PRESETS.get(
             self.preset
@@ -1894,6 +1904,8 @@ class Synth(ExpressiveInstrumentMixin):
         raw = dict(preset.params)
         num_voices = int(raw.pop("num_voices", 12))
         oversample = int(raw.pop("oversample", 1))
+        voice_mode = str(raw.pop("voice_mode", "poly"))
+        glide_ms = float(raw.pop("glide_ms", 0.0))
         dsp_code = raw.pop("dsp_code", None)
         if dsp_code is not None and not allow_custom_dsp:
             raise ValueError(
@@ -1913,6 +1925,8 @@ class Synth(ExpressiveInstrumentMixin):
             params=synth_params or None,
             num_voices=num_voices,
             oversample=oversample,
+            voice_mode=voice_mode,
+            glide_ms=glide_ms,
         )
 
     @property
@@ -2120,7 +2134,8 @@ class Synth(ExpressiveInstrumentMixin):
         from vibewhl.core.faust_util import acquire_faust_engine
 
         sorted_notes = sorted(notes, key=lambda n: (n.start_beat, n.pitch))
-        max_lanes = max(1, self.num_voices)
+        is_mono_family = self.voice_mode in ("mono", "legato", "retrigger")
+        max_lanes = 1 if is_mono_family else max(1, self.num_voices)
         # Each lane holds a list of (note, start_s, end_s)
         lanes: list[list[tuple[NoteEvent, float, float]]] = []
         lane_free_s: list[float] = []
@@ -2202,7 +2217,10 @@ class Synth(ExpressiveInstrumentMixin):
             freq_min = float(freq_desc.get("min", 20.0)) if freq_desc else 20.0
             freq_max = float(freq_desc.get("max", 20000.0)) if freq_desc else 20000.0
 
-            # Resolve optional per-note timbre target control (e.g. `vowel` for vocal_formant)
+            # Resolve optional per-note timbre and pressure target controls
+            pressure_desc: dict[str, Any] | None = short_to_desc.get("pressure")
+            if pressure_desc is not None and str(pressure_desc["name"]) in auto_map:
+                pressure_desc = None
             timbre_desc: dict[str, Any] | None = None
             for cand in (
                 "timbre",
@@ -2228,6 +2246,12 @@ class Synth(ExpressiveInstrumentMixin):
                             if name.endswith(f"/{key}") or name == key:
                                 proc.set_parameter(name, _clip_to_desc(desc, val))
 
+                pressure_arr: np.ndarray | None = (
+                    np.zeros(render_samples, dtype=np.float32)
+                    if pressure_desc is not None
+                    else None
+                )
+                has_pressure_slider = False
                 timbre_arr: np.ndarray | None = None
                 has_timbre = False
                 if timbre_desc is not None:
@@ -2284,6 +2308,11 @@ class Synth(ExpressiveInstrumentMixin):
 
                     is_glide = (note.slide or note.porta) and idx_in_lane > 0
                     if is_glide:
+                        if (
+                            self.voice_mode == "retrigger"
+                            and prev_end_idx >= i0 >= block_size
+                        ):
+                            gate_arr[max(0, i0 - block_size) : i0] = 0.0
                         glide_len = (
                             (i1 - i0)
                             if note.slide
@@ -2299,7 +2328,10 @@ class Synth(ExpressiveInstrumentMixin):
                             freq_arr[i0 + glide_len : next_i0] = target_hz
                     else:
                         # Insert a brief 1-block gate-off retrigger gap if touching/stealing previous note
-                        if prev_end_idx >= i0 >= block_size:
+                        if (
+                            self.voice_mode != "legato"
+                            and prev_end_idx >= i0 >= block_size
+                        ):
                             gate_arr[max(0, i0 - block_size) : i0] = 0.0
                         freq_arr[i0:next_i0] = target_hz
 
@@ -2349,14 +2381,22 @@ class Synth(ExpressiveInstrumentMixin):
                             ]
                             p_ys = [float(np.clip(v, 0.0, 1.0)) for _, v in sorted_pres]
                             seg_idx = np.arange(i0, i1, dtype=np.float64)
-                            p_curve = (vel * np.interp(seg_idx, p_xs, p_ys)).astype(
-                                np.float32
-                            )
-                            gain_arr[i0:i1] = p_curve
-                            if i1 < next_i0:
-                                gain_arr[i1:next_i0] = (
-                                    float(p_curve[-1]) if p_curve.size > 0 else vel
-                                )
+                            p_norm = np.interp(seg_idx, p_xs, p_ys).astype(np.float32)
+                            if pressure_arr is not None:
+                                pressure_arr[i0:i1] = p_norm
+                                if i1 < next_i0:
+                                    pressure_arr[i1:next_i0] = (
+                                        float(p_norm[-1]) if p_norm.size > 0 else 0.0
+                                    )
+                                has_pressure_slider = True
+                                gain_arr[i0:next_i0] = vel
+                            else:
+                                p_curve = (vel * p_norm).astype(np.float32)
+                                gain_arr[i0:i1] = p_curve
+                                if i1 < next_i0:
+                                    gain_arr[i1:next_i0] = (
+                                        float(p_curve[-1]) if p_curve.size > 0 else vel
+                                    )
                         else:
                             gain_arr[i0:next_i0] = vel
                         if (
@@ -2448,6 +2488,12 @@ class Synth(ExpressiveInstrumentMixin):
                     proc.set_automation(str(gate_desc["name"]), gate_arr)
                 if gain_desc is not None and str(gain_desc["name"]) not in auto_map:
                     proc.set_automation(str(gain_desc["name"]), gain_arr)
+                if (
+                    has_pressure_slider
+                    and pressure_desc is not None
+                    and pressure_arr is not None
+                ):
+                    proc.set_automation(str(pressure_desc["name"]), pressure_arr)
                 if has_timbre and timbre_desc is not None and timbre_arr is not None:
                     proc.set_automation(str(timbre_desc["name"]), timbre_arr)
 
@@ -2717,7 +2763,21 @@ class Synth(ExpressiveInstrumentMixin):
         render_sr = SAMPLE_RATE * os_factor
         render_samples = total_samples * os_factor
 
-        use_mono_lanes_for_high_sr = bool(render_sr > 96000 and self.num_voices > 0)
+        force_voice_alloc = self.voice_mode != "poly" or self.glide_ms > 1e-3
+        eff_slide_ms = self.glide_ms if self.glide_ms > 1e-3 else slide_time_ms
+        if force_voice_alloc and notes:
+            from vibewhl.instruments._voice_mod import allocate_voices
+
+            notes = [
+                n
+                for n, _prev, _tie in allocate_voices(
+                    notes, voice_mode=self.voice_mode, glide_ms=self.glide_ms
+                )
+            ]
+
+        use_mono_lanes_for_high_sr = bool(
+            (render_sr > 96000 and self.num_voices > 0) or force_voice_alloc
+        )
         has_global_fx = _has_non_identity_effect(self.dsp_code)
         use_unified_engine = False
         if (
@@ -2783,7 +2843,7 @@ class Synth(ExpressiveInstrumentMixin):
                     tuning=tuning,
                     sustain_downs_s=sustain_downs_s,
                     sustain_ups_s=sustain_ups_s,
-                    slide_time_ms=slide_time_ms,
+                    slide_time_ms=eff_slide_ms,
                     allow_missing_auto=run_global_fx,
                     matched_auto_keys=matched_auto_keys if run_global_fx else None,
                     available_param_names=available_param_names

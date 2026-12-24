@@ -67,6 +67,12 @@ if TYPE_CHECKING:
         render_sfxr,
         synth_hardcore_kick,
     )
+    from vibewhl.instruments.drum_synth import (
+        DRUM_SYNTH_MODELS,
+        DrumSynth,
+        DrumSynthPatch,
+        ds_patch,
+    )
     from vibewhl.instruments.drumsynth import render_drumsynth
     from vibewhl.instruments.faust_sfx import SFX, SFX_PRESETS
     from vibewhl.instruments.faust_synths import (
@@ -158,10 +164,14 @@ if TYPE_CHECKING:
 _LAZY_IMPORTS: dict[str, str] = {
     "DEFAULT_DRUM_MAP": "vibewhl.instruments.drum_kit",
     "DRUM_PRESETS": "vibewhl.instruments.drum_kit",
+    "DRUM_SYNTH_MODELS": "vibewhl.instruments.drum_synth",
     "DrumKit": "vibewhl.instruments.drum_kit",
     "DrumPad": "vibewhl.instruments.drum_kit",
     "DrumPadLayer": "vibewhl.instruments.drum_kit",
+    "DrumSynth": "vibewhl.instruments.drum_synth",
+    "DrumSynthPatch": "vibewhl.instruments.drum_synth",
     "design_sound": "vibewhl.instruments.drum_kit",
+    "ds_patch": "vibewhl.instruments.drum_synth",
     "render_drum_preset": "vibewhl.instruments.drum_kit",
     "render_kicker": "vibewhl.instruments.drum_kit",
     "render_sfxr": "vibewhl.instruments.drum_kit",
@@ -250,6 +260,7 @@ __all__ = [
     "DRAWBAR_NAMES",
     "DRAWBAR_RATIOS",
     "DRUM_PRESETS",
+    "DRUM_SYNTH_MODELS",
     "FM_ALGORITHMS",
     "FM_PRESETS",
     "FOLEY_PRESETS",
@@ -267,6 +278,8 @@ __all__ = [
     "DrumKit",
     "DrumPad",
     "DrumPadLayer",
+    "DrumSynth",
+    "DrumSynthPatch",
     "ExpressiveInstrumentMixin",
     "FMOperator",
     "FMSynth",
@@ -301,6 +314,7 @@ __all__ = [
     "coin_pendulum",
     "configure_genre_console",
     "design_sound",
+    "ds_patch",
     "ensure_genre_banks",
     "faust_compile_cache_stats",
     "get_genre_palette",

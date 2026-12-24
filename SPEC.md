@@ -125,9 +125,11 @@ vibewhl/
 │   │   ├── faust_sfx.py            # 8 Faust SFX: riser, downlifter, sub_drop, impact, laser, wind, vinyl_crackle, shimmer
 │   │   └── {_faust_stereo,_sample_index,_tuning,_wavetable_bank}.py  # Internal stereo Faust, sample index, tuning, and multi-frame wavetable bank helpers
 │   ├── fx/                         # Layer 2: studio effects, restoration, spatial, spectral, routing, mastering, and FX preset builders
-│   │   ├── chain.py                # Chainable Pedalboard wrapper + Faust split-band de-esser (116 cataloged FX stages) across 98 `FX_STAGE_REGISTRY` stages
+│   │   ├── chain.py                # Chainable Pedalboard wrapper + Faust split-band de-esser (134 cataloged FX stages) across 116 `FX_STAGE_REGISTRY` stages
 │   │   ├── effect_rack.py          # `AudioEffectRack`, `AudioEffectChain`, `RackMacroBinding` (parallel/selector chains with 8 macros & presets)
 │   │   ├── spatial.py              # Spatial audio FX (`binaural_panner`, `stereo_widener`, `haas_widener`, `auto_panner_3d`)
+│   ├── studio_reverb.py                 # 7-algorithm StudioReverb (room/hall/plate/spring/shimmer/nonlinear/convolution)
+│   ├── creative_media.py                # 11 creative/media FX stages (grain_delay, beat_repeat, vinyl_sim, cassette_sim, ...)
 │   │   ├── spectral.py             # STFT spectral FX (`spectral_freeze`, `spectral_blur`, `spectral_filter`, `spectral_gate`, `spectral_shift`)
 │   │   ├── routing.py              # DawDreamer DAG sidechain ducking, parallel saturation, dynamic vocal pocket
 │   │   ├── master.py               # Iterative pyloudnorm LUFS (`±0.15 LU`) + BrickwallLimiter(true_peak=True) + 8x soxr VHQ dBTP verify + 10 `MASTER_LOOKS`
@@ -149,13 +151,13 @@ vibewhl/
 │   └── assembly/                   # Layer 3: multi-backend orchestration, discovery catalogs, registry, workflow, and `.dawproject` interchange
 │       ├── session.py              # Session (`trim_db`/`fader_db`, `replace_track`, `remove_track`, `Session.validate()`, `Session.inspect()`, `Session.inspect_text()`, `list_targets()`), Track, Bus -> Render Bundle
 │       ├── dawproject.py           # Pure-Python `.dawproject` v1.0 XML/ZIP import and export
-│       ├── catalog.py              # `instrument_catalog()` (23 instruments), `effect_catalog()` (116 FX stages), `subsystem_catalog()`, `CatalogRegistry`
+│       ├── catalog.py              # `instrument_catalog()` (23 instruments), `effect_catalog()` (134 FX stages), `subsystem_catalog()`, `CatalogRegistry`
 │       ├── registry.py             # `InstrumentRegistry` & `get_instrument_registry()`
 │       ├── presets.py              # Multi-instrument `build_instrument_from_preset()` and preset assembly helpers
 │       ├── workflow.py             # `create_studio_session()` 4-bus + 2-aux studio console template
 │       ├── _hooks.py               # Typed hook storage breaking `assembly.session` <-> `assembly.dawproject` cycle
 │       ├── _render_plan.py         # Pure-Python `RenderPlan` preflight planner & `MixVariant` descriptors
-│       └── _session_{bounce,buses,export,freeze,inspect,inspect_views,mix_graph,mix_helpers,mod_routes,models,modulation,multiout,preview,preview_window,render,render_export,routing,targets,tracks,typing,validation,variants}.py  # Modular Session mixin decomposition (22 internal modules)
+│       └── _session_{bounce,buses,export,freeze,inspect,inspect_views,mix_graph,mix_helpers,mod_routes,models,modulation,monitor,multiout,preview,preview_window,render,render_export,routing,targets,tracks,typing,validation,variants}.py  # Modular Session mixin decomposition (23 internal modules)
 └── tests/
     ├── test_core_fx.py
     ├── test_instruments.py

@@ -13,7 +13,7 @@ from vibewhl.theory.meter import MeterMap
 
 @dataclass(frozen=True)
 class GrooveTemplate:
-    """Rhythmic feel defining swing, microtiming feel, and metric velocity accents."""
+    """Rhythmic feel defining swing, microtiming feel, metric accents, and optional step tables."""
 
     name: str
     swing_16th: float = 0.0  # 0.0 = straight, 0.15 = light swing, 0.33 = triplet swing
@@ -23,6 +23,10 @@ class GrooveTemplate:
     downbeat_accent: float = 1.08
     backbeat_accent: float = 1.04
     offbeat_soften: float = 0.86
+    grid_beats: float = 0.25
+    steps_per_cycle: int = 16
+    timing_offsets_beats: tuple[float, ...] | None = None
+    velocity_scales: tuple[float, ...] | None = None
 
 
 GROOVE_PRESETS: dict[str, GrooveTemplate] = {
@@ -166,17 +170,28 @@ def apply_groove(
 
         bar_pos = b % float(beats_per_bar)
 
-        # Swing delay on offbeat 8ths or 16ths (bar-relative when meter_map is provided)
-        swing_ref = meter_map.beats_to_bar_beat(b)[1] if meter_map is not None else b
-        swing_shift = 0.0
-        if tpl.swing_8th > 0.0:
-            frac_8 = (swing_ref * 2.0) % 2.0
-            if abs(frac_8 - 1.0) < 0.15:
-                swing_shift += 0.5 * tpl.swing_8th
-        if tpl.swing_16th > 0.0:
-            frac_16 = (swing_ref * 4.0) % 2.0
-            if abs(frac_16 - 1.0) < 0.15:
-                swing_shift += 0.25 * tpl.swing_16th
+        # Swing delay or explicit per-step timing table
+        step_grid = max(1e-4, float(tpl.grid_beats))
+        step_cycle = max(1, int(tpl.steps_per_cycle))
+        step_idx = round(b / step_grid) % step_cycle
+
+        if tpl.timing_offsets_beats is not None and len(tpl.timing_offsets_beats) > 0:
+            swing_shift = float(
+                tpl.timing_offsets_beats[step_idx % len(tpl.timing_offsets_beats)]
+            )
+        else:
+            swing_ref = (
+                meter_map.beats_to_bar_beat(b)[1] if meter_map is not None else b
+            )
+            swing_shift = 0.0
+            if tpl.swing_8th > 0.0:
+                frac_8 = (swing_ref * 2.0) % 2.0
+                if abs(frac_8 - 1.0) < 0.15:
+                    swing_shift += 0.5 * tpl.swing_8th
+            if tpl.swing_16th > 0.0:
+                frac_16 = (swing_ref * 4.0) % 2.0
+                if abs(frac_16 - 1.0) < 0.15:
+                    swing_shift += 0.25 * tpl.swing_16th
 
         jitter = (
             float(rng.uniform(-tpl.timing_jitter_beats, tpl.timing_jitter_beats))
@@ -184,30 +199,33 @@ def apply_groove(
         )
         new_start = max(0.0, b + swing_shift * t_scale + jitter)
 
-        # Metric accenting (honors MeterMap odd/Aksak groupings when provided)
-        raw_accent = 1.0
-        if meter_map is not None:
-            level = meter_map.accent_level_at_beat(b)
-            if level == "downbeat":
-                raw_accent = tpl.downbeat_accent
-            elif level == "group_accent":
-                raw_accent = tpl.backbeat_accent
-            elif level == "beat":
-                raw_accent = 1.0
-            else:
-                raw_accent = tpl.offbeat_soften
+        # Metric accenting or explicit per-step velocity table
+        if tpl.velocity_scales is not None and len(tpl.velocity_scales) > 0:
+            raw_accent = float(tpl.velocity_scales[step_idx % len(tpl.velocity_scales)])
         else:
-            if abs(bar_pos - 0.0) < 0.08:
-                raw_accent = tpl.downbeat_accent
-            elif beats_per_bar >= 4 and (
-                abs(bar_pos - 1.0) < 0.08 or abs(bar_pos - 3.0) < 0.08
-            ):
-                raw_accent = tpl.backbeat_accent
-            elif (
-                abs((b * 2.0) - round(b * 2.0)) > 0.08
-                or abs(bar_pos - round(bar_pos)) > 0.08
-            ):
-                raw_accent = tpl.offbeat_soften
+            raw_accent = 1.0
+            if meter_map is not None:
+                level = meter_map.accent_level_at_beat(b)
+                if level == "downbeat":
+                    raw_accent = tpl.downbeat_accent
+                elif level == "group_accent":
+                    raw_accent = tpl.backbeat_accent
+                elif level == "beat":
+                    raw_accent = 1.0
+                else:
+                    raw_accent = tpl.offbeat_soften
+            else:
+                if abs(bar_pos - 0.0) < 0.08:
+                    raw_accent = tpl.downbeat_accent
+                elif beats_per_bar >= 4 and (
+                    abs(bar_pos - 1.0) < 0.08 or abs(bar_pos - 3.0) < 0.08
+                ):
+                    raw_accent = tpl.backbeat_accent
+                elif (
+                    abs((b * 2.0) - round(b * 2.0)) > 0.08
+                    or abs(bar_pos - round(bar_pos)) > 0.08
+                ):
+                    raw_accent = tpl.offbeat_soften
 
         accent = 1.0 + (raw_accent - 1.0) * v_scale
         vel_jitter_bound = round(tpl.velocity_jitter * r_scale)
@@ -238,9 +256,20 @@ def extract_groove(
         raise ValueError(f"grid_beats must be > 0, got {grid_beats}")
     if beats_per_bar <= 0:
         raise ValueError(f"beats_per_bar must be > 0, got {beats_per_bar}")
+    steps_per_cycle = max(1, round(float(beats_per_bar) / float(grid_beats)))
     if not notes:
-        return GrooveTemplate(name=name, timing_jitter_beats=0.0, velocity_jitter=0)
+        return GrooveTemplate(
+            name=name,
+            timing_jitter_beats=0.0,
+            velocity_jitter=0,
+            grid_beats=float(grid_beats),
+            steps_per_cycle=steps_per_cycle,
+            timing_offsets_beats=tuple(0.0 for _ in range(steps_per_cycle)),
+            velocity_scales=tuple(1.0 for _ in range(steps_per_cycle)),
+        )
 
+    step_offsets: list[list[float]] = [[] for _ in range(steps_per_cycle)]
+    step_vels: list[list[float]] = [[] for _ in range(steps_per_cycle)]
     off8_delays: list[float] = []
     off16_delays: list[float] = []
     residuals: list[float] = []
@@ -256,6 +285,11 @@ def extract_groove(
         nearest_grid = round(b / grid_beats) * grid_beats
         delta = b - nearest_grid
         grid_idx = round(b / grid_beats)
+        step_slot = grid_idx % steps_per_cycle
+        step_offsets[step_slot].append(
+            float(np.clip(delta, -0.5 * grid_beats, 0.5 * grid_beats))
+        )
+        step_vels[step_slot].append(float(n.velocity))
 
         # Detect 8th-note offbeats (odd multiples of 0.5) and 16th-note offbeats (odd multiples of 0.25)
         if abs(grid_beats - 0.25) < 1e-6:
@@ -314,6 +348,14 @@ def extract_groove(
         else 0.92
     )
 
+    timing_table = tuple(
+        round(float(np.median(vals)), 5) if vals else 0.0 for vals in step_offsets
+    )
+    velocity_table = tuple(
+        round(float(np.clip(np.mean(vals) / mean_vel, 0.4, 1.5)), 4) if vals else 1.0
+        for vals in step_vels
+    )
+
     return GrooveTemplate(
         name=name,
         swing_16th=round(swing_16th, 4),
@@ -323,6 +365,10 @@ def extract_groove(
         downbeat_accent=round(downbeat_acc, 4),
         backbeat_accent=round(backbeat_acc, 4),
         offbeat_soften=round(offbeat_soft, 4),
+        grid_beats=float(grid_beats),
+        steps_per_cycle=steps_per_cycle,
+        timing_offsets_beats=timing_table,
+        velocity_scales=velocity_table,
     )
 
 

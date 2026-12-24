@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import numpy as np
 
@@ -110,6 +111,36 @@ class EffectChain:
         self.solo = bool(self.solo)
 
 
+@runtime_checkable
+class ContainerStageProtocol(Protocol):
+    """Unified protocol for stateful FX container stages (e.g. AudioEffectRack)."""
+
+    _is_fx_container_stage: bool
+
+    def process(self, buf: AudioBuffer) -> AudioBuffer: ...
+
+    def clone(self) -> Any: ...
+
+    def validate(self, *, location: str = ...) -> list[ValidationIssue]: ...
+
+    def inspect(self) -> dict[str, Any]: ...
+
+    def to_preset(
+        self, name: str = ..., *, tags: list[str] | None = None
+    ) -> Preset: ...
+
+
+def normalize_fx_chain(fx: Any) -> FXChain | None:
+    """Wrap a bare :class:`AudioEffectRack` in an ``FXChain``; pass ``FXChain``/``None`` through."""
+    if fx is None:
+        return None
+    if getattr(fx, "_is_audio_effect_rack", False) or isinstance(fx, AudioEffectRack):
+        from vibewhl.fx._preset_hooks import _wrap_effect_rack_in_chain
+
+        return _wrap_effect_rack_in_chain(fx)
+    return fx
+
+
 class AudioEffectRack:
     """Parallel multi-chain FX container with 8 automatable macros and chain selector.
 
@@ -125,6 +156,7 @@ class AudioEffectRack:
     """
 
     _is_audio_effect_rack: bool = True
+    _is_fx_container_stage: bool = True
 
     def __init__(
         self,
@@ -651,6 +683,62 @@ class AudioEffectRack:
             mix=float(raw.get("mix", 1.0)),
         )
 
+    def clone(self) -> AudioEffectRack:
+        """Return an independent deep copy of this AudioEffectRack with isolated chain DSP state."""
+        return copy.deepcopy(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> AudioEffectRack:
+        cloned_chains = [
+            EffectChain(
+                name=ch.name,
+                fx=ch.fx.clone()
+                if hasattr(ch.fx, "clone") and callable(ch.fx.clone)
+                else copy.deepcopy(ch.fx, memo),
+                selector_range=ch.selector_range,
+                selector_fade=ch.selector_fade,
+                gain_db=ch.gain_db,
+                pan=ch.pan,
+                mute=ch.mute,
+                solo=ch.solo,
+            )
+            for ch in self._chains
+        ]
+        post_fx_copy = (
+            self._post_fx.clone()
+            if hasattr(self._post_fx, "clone") and callable(self._post_fx.clone)
+            else copy.deepcopy(self._post_fx, memo)
+        )
+        cloned = AudioEffectRack(
+            chains=cloned_chains,
+            post_fx=post_fx_copy,
+            macros=dict(self._macros),
+            macro_bindings=[copy.deepcopy(b, memo) for b in self._macro_bindings],
+            chain_selector=self._chain_selector,
+            enabled=self._enabled,
+            mix=self._mix,
+        )
+        memo[id(self)] = cloned
+        return cloned
+
+    def with_overrides(
+        self, overrides: Mapping[str, float] | None = None
+    ) -> AudioEffectRack:
+        """Return a cloned rack with scalar macro/chain_selector/mix overrides applied."""
+        cloned = self.clone()
+        if not overrides:
+            return cloned
+        for raw_key, val in overrides.items():
+            key = str(raw_key).strip()
+            if key == "chain_selector":
+                cloned.chain_selector = float(val)
+            elif key == "mix":
+                cloned.mix = float(val)
+            elif key == "enabled":
+                cloned.enabled = bool(float(val) >= 0.5)
+            elif key in MACRO_NAMES:
+                cloned.set_macro(key, float(val))
+        return cloned
+
     def __call__(
         self,
         buf: AudioBuffer,
@@ -663,6 +751,8 @@ class AudioEffectRack:
 __all__ = [
     "MACRO_NAMES",
     "AudioEffectRack",
+    "ContainerStageProtocol",
     "EffectChain",
     "MacroBinding",
+    "normalize_fx_chain",
 ]

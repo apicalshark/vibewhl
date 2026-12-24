@@ -28,6 +28,7 @@ MACRO_NAMES: tuple[str, ...] = tuple(f"macro_{i}" for i in range(1, 9))
 PresetKind = Literal[
     "synth",
     "drum_kit",
+    "drum_synth",
     "sampler",
     "wavetable",
     "fx_chain",

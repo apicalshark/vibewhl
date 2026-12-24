@@ -54,12 +54,19 @@ from vibewhl.instruments._tuning import TuningProtocol, validate_tuning
 _DEFAULT_MASTER_BUS = master_bus
 
 
+SendTap = Literal["pre_fx", "pre_fader", "post_fader"]
+_VALID_SEND_TAPS: frozenset[str] = frozenset({"pre_fx", "pre_fader", "post_fader"})
+
+
 @dataclass
 class SendRoute:
-    """A Send from a Track/Bus to another Bus/Aux with routing options.
+    """A Send from a Track/Bus to another Bus/Aux with 3-point tap & mute options.
 
-    - ``pre_fader=True`` taps the channel before its fader (gain/width/pan and
-      volume automation), so fader moves do not change the send level.
+    - ``tap`` selects ``'pre_fx'`` (before insert FX), ``'pre_fader'`` (after
+      insert FX, before fader/pan), or ``'post_fader'`` (after fader/pan).
+    - ``pre_fader=True`` is kept fully backward-compatible as shorthand for
+      ``tap='pre_fader'`` when ``tap`` is omitted.
+    - ``mute=True`` mutes this send without removing its routing.
     - ``sidechain_only=True`` routes the signal only into the target's
       sidechain/trigger path (level-0) without adding audible signal to the
       target bus.
@@ -68,6 +75,8 @@ class SendRoute:
     target: str = ""
     gain_db: float = 0.0
     pre_fader: bool = False
+    tap: SendTap | None = None
+    mute: bool = False
     sidechain_only: bool = False
     pan: float | None = None
     pan_mode: PanMode = "balance"
@@ -78,7 +87,18 @@ class SendRoute:
     def __post_init__(self) -> None:
         self.target = str(self.target)
         self.gain_db = validate_finite_float("SendRoute.gain_db", self.gain_db)
-        self.pre_fader = bool(self.pre_fader)
+        self.mute = bool(self.mute)
+        if self.tap is None:
+            self.pre_fader = bool(self.pre_fader)
+            self.tap = "pre_fader" if self.pre_fader else "post_fader"
+        else:
+            tap_norm = str(self.tap).strip().lower()
+            if tap_norm not in _VALID_SEND_TAPS:
+                raise ParameterValidationError(
+                    f"SendRoute.tap must be one of {sorted(_VALID_SEND_TAPS)}, got {self.tap!r}"
+                )
+            self.tap = tap_norm  # type: ignore[assignment]
+            self.pre_fader = tap_norm in ("pre_fx", "pre_fader")
         self.sidechain_only = bool(self.sidechain_only)
         self.pan_mode = validate_pan_mode(self.pan_mode)
         if self.pan_law is not None:
@@ -390,6 +410,10 @@ class Track:
         return self.freeze_state.cache_path if self.freeze_state is not None else None
 
     def __post_init__(self, gain_db: float | None) -> None:
+        if self.fx is not None:
+            from vibewhl.fx.effect_rack import normalize_fx_chain
+
+            self.fx = normalize_fx_chain(self.fx)
         validate_tuning(self.tuning)
         self.overlap_mode = _validate_overlap_mode(self.overlap_mode)
         self.key_mode = _validate_key_mode(self.key_mode)
@@ -542,6 +566,10 @@ class Bus:
     gain_db: InitVar[float | None] = None
 
     def __post_init__(self, gain_db: float | None) -> None:
+        if self.fx is not None:
+            from vibewhl.fx.effect_rack import normalize_fx_chain
+
+            self.fx = normalize_fx_chain(self.fx)
         self.pan_mode = validate_pan_mode(self.pan_mode)
         if self.pan_law is not None:
             self.pan_law = validate_pan_law(self.pan_law)

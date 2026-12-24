@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from vibewhl.instruments._faust_stereo import FAUST_MS_WIDEN_DEF
+from vibewhl.instruments._faust_stereo import FAUST_TRUE_STEREO_WIDTH_DEF
 from vibewhl.instruments.parameterized_synths import (
     _SOFT_LIM_FAUST,
     _TOPOLOGY_DSP_CACHE,
@@ -41,7 +41,17 @@ VALID_RESONATORS: tuple[str, ...] = (
 )
 
 _PHYSICAL_SOURCES = frozenset(
-    {"velocity", "keytrack", "lfo1", "lfo2", "cc1", "cc74", "cc11"}
+    {
+        "velocity",
+        "keytrack",
+        "lfo1",
+        "lfo2",
+        "cc1",
+        "cc74",
+        "cc11",
+        "pressure",
+        "timbre",
+    }
 )
 _PHYSICAL_TARGETS: dict[str, str] = {
     "pitch": "pitch",
@@ -305,7 +315,7 @@ def _generate_physical_dsp(
     lines = [
         'import("stdfaust.lib");',
         _SOFT_LIM_FAUST,
-        FAUST_MS_WIDEN_DEF,
+        FAUST_TRUE_STEREO_WIDTH_DEF,
         "",
         'freq = hslider("freq", 220.0, 20.0, 12000.0, 0.01);',
         'gain = hslider("gain", 0.8, 0.0, 2.0, 0.001);',
@@ -340,7 +350,7 @@ def _generate_physical_dsp(
         "_tone_cut = max(300.0, min(18000.0, 600.0 + eff_bright * 15000.0));",
         "_out_l = res_l : fi.dcblockerat(20.0) : fi.lowpass(2, _tone_cut) : *(gain * eff_level) : _soft_lim;",
         "_out_r = res_r : fi.dcblockerat(20.0) : fi.lowpass(2, _tone_cut) : *(gain * eff_level) : _soft_lim;",
-        "process = _ms_widen(0.5 * (_out_l + _out_r), stereo_width);",
+        "process = _ms_width_stereo(_out_l, _out_r, stereo_width);",
         "effect = _, _;",
     ]
     dsp = "\n".join(lines) + "\n"
@@ -372,6 +382,8 @@ class PhysicalSynth(_ParameterizedFaustSynth):
         mod_routes: Sequence[SynthModRoute | Mapping[str, Any]] | None = _UNSET,
         num_voices: int = 8,
         oversample: int = 1,
+        voice_mode: str = "poly",
+        glide_ms: float = 0.0,
     ) -> None:
         base: dict[str, Any] = {}
         self.preset_name: str | None = None
@@ -455,6 +467,8 @@ class PhysicalSynth(_ParameterizedFaustSynth):
             num_voices=num_voices,
             params=params,
             oversample=oversample,
+            voice_mode=voice_mode,
+            glide_ms=glide_ms,
         )
 
     @classmethod
@@ -479,6 +493,8 @@ class PhysicalSynth(_ParameterizedFaustSynth):
             "resonator": self.resonator,
             "num_voices": int(self.num_voices),
             "oversample": int(self.oversample),
+            "voice_mode": str(self.voice_mode),
+            "glide_ms": float(self.glide_ms),
             "mod_routes": _serialize_mod_routes(self.mod_routes, self.params),
             "params": {k: float(v) for k, v in self.params.items()},
         }
@@ -500,6 +516,8 @@ class PhysicalSynth(_ParameterizedFaustSynth):
             "lfo2_waveform": self.lfo2_waveform,
             "num_voices": int(self.num_voices),
             "oversample": int(self.oversample),
+            "voice_mode": str(self.voice_mode),
+            "glide_ms": float(self.glide_ms),
             "mod_routes": _serialize_mod_routes(self.mod_routes, self.params),
         }
         for k, v in self.params.items():
@@ -542,4 +560,6 @@ class PhysicalSynth(_ParameterizedFaustSynth):
             mod_routes=p.get("mod_routes"),
             num_voices=int(p.get("num_voices", p.get("voices", 8))),
             oversample=int(p.get("oversample", 1)),
+            voice_mode=str(p.get("voice_mode", "poly")),
+            glide_ms=float(p.get("glide_ms", 0.0)),
         )

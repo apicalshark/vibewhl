@@ -497,7 +497,11 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         lfo2_waveform: str = "tri",
         mod_routes: Sequence[SynthModRoute | Mapping[str, Any]] | None = None,
         frame_size: int = 2048,
+        voice_mode: str = "poly",
+        glide_ms: float = 0.0,
     ) -> None:
+        from vibewhl.instruments._voice_mod import validate_voice_mode
+
         has_b = wavetable_b is not None and not (
             isinstance(wavetable_b, str) and not wavetable_b.strip()
         )
@@ -592,6 +596,8 @@ class WavetableSynth(ExpressiveInstrumentMixin):
 
         self.mod_routes: tuple[SynthModRoute, ...] = self._parse_mod_routes(mod_routes)
         self.frame_size = max(64, int(frame_size))
+        self.voice_mode = validate_voice_mode(voice_mode)
+        self.glide_ms = max(0.0, float(glide_ms))
 
         self.cutoff_hz = float(cutoff_hz)
         self.resonance = float(np.clip(resonance, 0.5, 14.0))
@@ -715,6 +721,8 @@ class WavetableSynth(ExpressiveInstrumentMixin):
             "mod_route_count": len(self.mod_routes),
             "has_morph_mod": self.morph_mod is not None,
             "has_cutoff_mod": self.cutoff_mod is not None,
+            "voice_mode": str(self.voice_mode),
+            "glide_ms": float(self.glide_ms),
         }
 
     def supported_note_expressions(self) -> frozenset[str]:
@@ -866,6 +874,8 @@ class WavetableSynth(ExpressiveInstrumentMixin):
             "lfo2_rate": self.lfo2_rate,
             "lfo2_waveform": self.lfo2_waveform,
             "frame_size": self.frame_size,
+            "voice_mode": self.voice_mode,
+            "glide_ms": self.glide_ms,
         }
         if self.mod_routes:
             params["mod_routes"] = [
@@ -1003,6 +1013,8 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         osc2_lvl_curve: np.ndarray | None = None,
         sub_lvl_curve: np.ndarray | None = None,
         drive_curve: np.ndarray | None = None,
+        pressure_curve: np.ndarray | None = None,
+        timbre_curve: np.ndarray | None = None,
     ) -> np.ndarray:
         amp_env = _adsr_curve(
             note_n,
@@ -1062,6 +1074,13 @@ class WavetableSynth(ExpressiveInstrumentMixin):
                     return cc74_curve
                 if name == "cc11" and cc11_curve is not None:
                     return cc11_curve
+                if name in ("pressure", "aftertouch") and pressure_curve is not None:
+                    return pressure_curve[:voice_n].astype(np.float32, copy=False)
+                if name in ("timbre", "slide") and timbre_curve is not None:
+                    return (
+                        timbre_curve[:voice_n].astype(np.float32, copy=False) * 2.0
+                        - 1.0
+                    )
                 return np.zeros(voice_n, dtype=np.float32)
 
             for route in self.mod_routes:
@@ -1520,8 +1539,15 @@ class WavetableSynth(ExpressiveInstrumentMixin):
             def _get_cc_gain_curve(channel: int) -> np.ndarray | None:
                 return None
 
+        from vibewhl.instruments._voice_mod import (
+            allocate_voices,
+            build_glide_semitones_ms,
+        )
+
+        allocated = allocate_voices(
+            notes, voice_mode=self.voice_mode, glide_ms=self.glide_ms
+        )
         out = np.zeros((2, total_samples), dtype=np.float32)
-        prev_pitch_by_ch: dict[int, float] = {}
         orig_res = self.resonance
         orig_det = self.unison_detune_cents
         orig_env = self.env_amount
@@ -1531,7 +1557,7 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         orig_rel = self.release_s
 
         try:
-            for note in notes:
+            for note, prev_pitch_alloc, _is_tie in allocated:
                 start_idx = tl.beats_to_samples(note.start_beat)
                 if start_idx >= total_samples:
                     continue
@@ -1595,14 +1621,19 @@ class WavetableSynth(ExpressiveInstrumentMixin):
                     mod_y_off,
                 ) = build_note_expression_curves(
                     note,
-                    prev_pitch=prev_pitch_by_ch.get(ch),
+                    prev_pitch=prev_pitch_alloc,
                     start_idx=start_idx,
                     voice_len=voice_n,
                     tl=tl,
                 )
-                prev_pitch_by_ch[ch] = float(note.pitch)
                 if expr_pb is not None:
                     pb_seg = expr_pb if pb_seg is None else (pb_seg + expr_pb)
+                elif prev_pitch_alloc is not None and self.glide_ms > 1e-3:
+                    g_curve = build_glide_semitones_ms(
+                        prev_pitch_alloc, float(note.pitch), self.glide_ms, voice_n
+                    )
+                    if g_curve is not None:
+                        pb_seg = g_curve if pb_seg is None else (pb_seg + g_curve)
 
                 voice = (
                     self._render_voice(
@@ -1654,6 +1685,8 @@ class WavetableSynth(ExpressiveInstrumentMixin):
                             if drive_full is not None
                             else None
                         ),
+                        pressure_curve=expr_pres,
+                        timbre_curve=expr_timbre,
                     )
                     * vel
                 )

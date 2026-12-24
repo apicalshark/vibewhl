@@ -49,6 +49,9 @@ from vibewhl.assembly._session_models import (
     _track_set_gain_db,
 )
 from vibewhl.assembly._session_modulation import _SessionModulationMixin
+from vibewhl.assembly._session_monitor import (
+    _SessionMonitorMixin,
+)
 from vibewhl.assembly._session_preview import _SessionPreviewMixin
 from vibewhl.assembly._session_preview_window import _SessionPreviewWindowMixin
 from vibewhl.assembly._session_render import _SessionRenderMixin
@@ -87,6 +90,7 @@ class Session(
     _SessionTargetsMixin,
     _SessionModulationMixin,
     _SessionRoutingMixin,
+    _SessionMonitorMixin,
     _SessionInspectMixin,
     _SessionInspectViewsMixin,
     _SessionValidationMixin,
@@ -123,6 +127,13 @@ class Session(
     _render_midi_cache: (
         dict[tuple[str, float], tuple[list[Any], list[Any], list[Any]]] | None
     ) = field(default=None, init=False, repr=False, compare=False)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in ("master_fx", "post_master_fx") and value is not None:
+            from vibewhl.fx.effect_rack import normalize_fx_chain
+
+            value = normalize_fx_chain(value)
+        object.__setattr__(self, name, value)
 
     def __post_init__(self, tuning_system: Any | None) -> None:
         self.pan_law = validate_pan_law(self.pan_law)

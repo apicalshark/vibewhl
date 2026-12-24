@@ -31,6 +31,7 @@ from vibewhl.fx.presets import (
     preset_from_fx_chain,
 )
 from vibewhl.instruments.drum_kit import DrumKit
+from vibewhl.instruments.drum_synth import DrumSynth
 from vibewhl.instruments.faust_synths import Synth
 from vibewhl.instruments.granular import GranularSynth
 from vibewhl.instruments.parameterized_synths import (
@@ -384,6 +385,7 @@ def _wrap_path_gated_builder(
 _INSTRUMENT_PRESET_BUILDERS: dict[str, _InstrumentPresetBuilder] = {
     "synth": lambda p, dsp, _ext, _root: Synth.from_preset(p, allow_custom_dsp=dsp),
     "drum_kit": _wrap_path_gated_builder(DrumKit.from_preset),
+    "drum_synth": _wrap_simple_builder(DrumSynth.from_preset),
     "sampler": _wrap_path_gated_builder(SampleInstrument.from_preset),
     "beat_slicer": _wrap_path_gated_builder(BeatSlicer.from_preset),
     "wavetable": _wrap_path_gated_builder(WavetableSynth.from_preset),

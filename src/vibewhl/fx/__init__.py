@@ -52,9 +52,19 @@ def _lazy_deserialize_fx_branch(data: Any) -> Any:
     raise ValueError(f"Unsupported nested FX preset kind '{preset.kind}'")
 
 
+def _lazy_wrap_effect_rack(rack: Any) -> Any:
+    from vibewhl.fx.chain import FXChain
+
+    return FXChain().effect_rack(rack)
+
+
 _register_master_bus(_lazy_master_bus)
 _register_fx_chain_factory(_lazy_fx_chain_cls)
-_register_fx_preset_handlers(_lazy_serialize_fx_chain, _lazy_deserialize_fx_branch)
+_register_fx_preset_handlers(
+    _lazy_serialize_fx_chain,
+    _lazy_deserialize_fx_branch,
+    _lazy_wrap_effect_rack,
+)
 
 if TYPE_CHECKING:
     from vibewhl.fx.amp_cab import (
@@ -75,12 +85,30 @@ if TYPE_CHECKING:
         register_fx_stage,
     )
     from vibewhl.fx.console import console_strip
-    from vibewhl.fx.dynamics import optical_leveler
+    from vibewhl.fx.creative_media import (
+        auto_wah,
+        bbd_delay,
+        granular_delay,
+        octaver,
+        reverse_delay,
+        step_filter,
+        stompbox_drive,
+        tape_machine,
+        vinyl_emulator,
+        wah_wah,
+    )
+    from vibewhl.fx.dynamics import (
+        adaptive_maximizer,
+        optical_leveler,
+        upward_compressor,
+    )
     from vibewhl.fx.effect_rack import (
         MACRO_NAMES,
         AudioEffectRack,
+        ContainerStageProtocol,
         EffectChain,
         MacroBinding,
+        normalize_fx_chain,
     )
     from vibewhl.fx.effects import (
         MultibandBand,
@@ -118,11 +146,14 @@ if TYPE_CHECKING:
         haas_delay,
         mid_side_eq,
         multiband_imager,
+        phase_align,
         track_utility,
     )
     from vibewhl.fx.oversample import oversampled_process
     from vibewhl.fx.restoration import (
+        de_breath,
         de_click,
+        de_clip,
         de_hum,
         de_plosive,
         de_reverb,
@@ -161,6 +192,11 @@ if TYPE_CHECKING:
         goal_knob,
         transient_shaper,
     )
+    from vibewhl.fx.studio_reverb import (
+        gated_reverb,
+        spring_reverb,
+        studio_reverb,
+    )
     from vibewhl.fx.vocal_dsp import (
         formant_shift,
         pitch_correct,
@@ -173,7 +209,9 @@ _LAZY_IMPORTS: dict[str, str] = {
     "MACRO_NAMES": "vibewhl.fx.effect_rack",
     "MacroBinding": "vibewhl.fx.effect_rack",
     "AudioEffectRack": "vibewhl.fx.effect_rack",
+    "ContainerStageProtocol": "vibewhl.fx.effect_rack",
     "EffectChain": "vibewhl.fx.effect_rack",
+    "normalize_fx_chain": "vibewhl.fx.effect_rack",
     "binaural_orbit": "vibewhl.fx.spatial",
     "binaural_pan": "vibewhl.fx.spatial",
     "spatial_room": "vibewhl.fx.spatial",
@@ -199,7 +237,22 @@ _LAZY_IMPORTS: dict[str, str] = {
     "FXStage": "vibewhl.fx.chain",
     "ParallelFX": "vibewhl.fx.chain",
     "console_strip": "vibewhl.fx.console",
+    "auto_wah": "vibewhl.fx.creative_media",
+    "bbd_delay": "vibewhl.fx.creative_media",
+    "granular_delay": "vibewhl.fx.creative_media",
+    "octaver": "vibewhl.fx.creative_media",
+    "reverse_delay": "vibewhl.fx.creative_media",
+    "step_filter": "vibewhl.fx.creative_media",
+    "stompbox_drive": "vibewhl.fx.creative_media",
+    "tape_machine": "vibewhl.fx.creative_media",
+    "vinyl_emulator": "vibewhl.fx.creative_media",
+    "wah_wah": "vibewhl.fx.creative_media",
+    "gated_reverb": "vibewhl.fx.studio_reverb",
+    "spring_reverb": "vibewhl.fx.studio_reverb",
+    "studio_reverb": "vibewhl.fx.studio_reverb",
     "optical_leveler": "vibewhl.fx.dynamics",
+    "upward_compressor": "vibewhl.fx.dynamics",
+    "adaptive_maximizer": "vibewhl.fx.dynamics",
     "MultibandBand": "vibewhl.fx.effects",
     "auto_pan": "vibewhl.fx.effects",
     "automated_filter": "vibewhl.fx.effects",
@@ -231,8 +284,11 @@ _LAZY_IMPORTS: dict[str, str] = {
     "haas_delay": "vibewhl.fx.modular",
     "mid_side_eq": "vibewhl.fx.modular",
     "multiband_imager": "vibewhl.fx.modular",
+    "phase_align": "vibewhl.fx.modular",
     "track_utility": "vibewhl.fx.modular",
+    "de_breath": "vibewhl.fx.restoration",
     "de_click": "vibewhl.fx.restoration",
+    "de_clip": "vibewhl.fx.restoration",
     "linear_phase_eq": "vibewhl.fx.linear_eq",
     "match_eq": "vibewhl.fx.linear_eq",
     "de_hum": "vibewhl.fx.restoration",
@@ -274,6 +330,7 @@ __all__ = [
     "SUPPORTED_FX_STAGES",
     "TRACK_CHAIN_PRESETS",
     "AudioEffectRack",
+    "ContainerStageProtocol",
     "DeliveryPreset",
     "EffectChain",
     "FXChain",
@@ -286,9 +343,12 @@ __all__ = [
     "MidSideFX",
     "MultibandBand",
     "ParallelFX",
+    "adaptive_maximizer",
     "analog_saturate",
     "auto_pan",
+    "auto_wah",
     "automated_filter",
+    "bbd_delay",
     "binaural_orbit",
     "binaural_pan",
     "build_master_chain",
@@ -296,7 +356,9 @@ __all__ = [
     "cabinet_ir",
     "console_strip",
     "convolve_reverb",
+    "de_breath",
     "de_click",
+    "de_clip",
     "de_harsh_eq",
     "de_hum",
     "de_plosive",
@@ -306,10 +368,12 @@ __all__ = [
     "dynamic_vocal_pocket",
     "formant_shift",
     "future_bass_wobble",
+    "gated_reverb",
     "generate_cabinet_ir",
     "generate_ir",
     "get_track_chain",
     "goal_knob",
+    "granular_delay",
     "guitar_amp",
     "haas_delay",
     "hard_cut",
@@ -323,13 +387,17 @@ __all__ = [
     "multiband_imager",
     "multiband_saturator",
     "multiband_sidechain_duck",
+    "normalize_fx_chain",
+    "octaver",
     "optical_leveler",
     "oversampled_process",
     "parallel_saturate",
+    "phase_align",
     "ping_pong_delay",
     "pitch_correct",
     "register_fx_stage",
     "resolve_delivery_preset",
+    "reverse_delay",
     "ring_modulator",
     "rotary_speaker",
     "shimmer_reverb",
@@ -341,17 +409,25 @@ __all__ = [
     "spectral_freeze",
     "spectral_gate",
     "spectral_resonator",
+    "spring_reverb",
+    "step_filter",
+    "stompbox_drive",
+    "studio_reverb",
     "stutter_glitch",
     "supermassive_reverb",
     "tape_delay",
+    "tape_machine",
     "tape_stop",
     "track_utility",
     "trance_gate",
     "transient_shaper",
+    "upward_compressor",
     "vibrato",
+    "vinyl_emulator",
     "vocal_doubler",
     "vocal_harmonizer",
     "vocoder",
+    "wah_wah",
     "windowed_fx",
 ]
 

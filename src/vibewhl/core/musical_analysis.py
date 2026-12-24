@@ -661,3 +661,66 @@ def audio_to_midi(
         quantize_beats=quantize_beats,
         **kwargs,
     )
+
+
+def extract_groove_from_audio(
+    audio: AudioBuffer | np.ndarray | Path | str,
+    *,
+    bpm: float | None = None,
+    grid_beats: float = 0.25,
+    beats_per_bar: int = 4,
+    name: str = "audio_extracted",
+    sample_rate: int = SAMPLE_RATE,
+    max_duration_sec: float | None = None,
+) -> Any:
+    """Extract a ``GrooveTemplate`` with per-step timing and velocity tables from audio onsets."""
+    from vibewhl.theory.events import NoteEvent
+    from vibewhl.theory.groove import extract_groove
+
+    detected_bpm = (
+        float(bpm)
+        if bpm is not None
+        else float(
+            detect_tempo(
+                audio, sample_rate=sample_rate, max_duration_sec=max_duration_sec
+            ).bpm
+        )
+    )
+    if detected_bpm <= 0.0:
+        detected_bpm = 120.0
+    onsets = detect_onsets(
+        audio,
+        bpm=detected_bpm,
+        sample_rate=sample_rate,
+        max_duration_sec=max_duration_sec,
+    )
+    times = list(onsets.onset_times_sec)
+    strengths = list(getattr(onsets, "onset_strengths", ()))
+    if not times:
+        return extract_groove(
+            [],
+            name=name,
+            grid_beats=grid_beats,
+            beats_per_bar=beats_per_bar,
+        )
+    max_s = max((float(s) for s in strengths), default=1.0)
+    max_s = max(max_s, 1e-6)
+    notes: list[NoteEvent] = []
+    for idx, t_sec in enumerate(times):
+        beat = max(0.0, float(t_sec) * detected_bpm / 60.0)
+        strength = float(strengths[idx]) / max_s if idx < len(strengths) else 0.8
+        vel = int(np.clip(round(45.0 + 75.0 * strength), 1, 127))
+        notes.append(
+            NoteEvent(
+                pitch=60,
+                start_beat=beat,
+                duration_beats=max(0.05, grid_beats * 0.5),
+                velocity=vel,
+            )
+        )
+    return extract_groove(
+        notes,
+        name=name,
+        grid_beats=grid_beats,
+        beats_per_bar=beats_per_bar,
+    )
