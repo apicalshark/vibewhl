@@ -332,6 +332,7 @@ class LFO:
         phase_curve = None
         depth_curve = None
         if param_curves:
+            _validate_param_curves(self, param_curves)
             for k, v in param_curves.items():
                 lk = str(k).lower()
                 if lk in ("rate_hz", "freq_hz", "rate", "freq", "frequency", "hz"):
@@ -600,6 +601,7 @@ class EnvelopeFollower:
             else np.pad(env, (0, n - len(env))).astype(np.float32)
         )
         if param_curves and n > 0:
+            _validate_param_curves(self, param_curves)
             # Undo static depth/offset/sensitivity if those params are modulated.
             base_scale = float(10.0 ** (float(self.sensitivity_db) / 20.0)) * float(
                 self.depth
@@ -814,6 +816,7 @@ class ADSRModulator:
                         out[r_end:seg_end] = 0.0
 
         if param_curves:
+            _validate_param_curves(self, param_curves)
             depth_curve = None
             for k, v in param_curves.items():
                 if str(k).lower() in ("depth", "amount"):
@@ -912,6 +915,7 @@ class StepModulator:
                 out[valid] = np.asarray(self.steps, dtype=np.float64)[step_index[valid]]
         eff_depth: float | np.ndarray = self.depth
         if param_curves:
+            _validate_param_curves(self, param_curves)
             for k, v in param_curves.items():
                 if str(k).lower() in ("depth", "amount"):
                     eff_depth = _align_curve(v, num_samples)
@@ -1170,6 +1174,7 @@ class MacroKnob:
 
         raw_curve: Any = None
         if param_curves:
+            _validate_param_curves(self, param_curves)
             for k, v in param_curves.items():
                 if str(k).lower() in ("value", "macro", "knob"):
                     raw_curve = v
@@ -1294,6 +1299,7 @@ class VelocityModulator:
         eff_slew = float(self.slew_ms)
         depth_arr: float | np.ndarray = float(self.depth)
         if param_curves:
+            _validate_param_curves(self, param_curves)
             for k, v in param_curves.items():
                 lk = str(k).lower()
                 if lk in ("depth", "amount"):
@@ -1361,6 +1367,7 @@ class KeytrackModulator:
         eff_slew = float(self.slew_ms)
         depth_arr: float | np.ndarray = float(self.depth)
         if param_curves:
+            _validate_param_curves(self, param_curves)
             for k, v in param_curves.items():
                 lk = str(k).lower()
                 if lk in ("depth", "amount"):
@@ -1414,6 +1421,7 @@ class NoteRandomModulator:
         eff_slew = float(self.slew_ms)
         depth_arr: float | np.ndarray = float(self.depth)
         if param_curves:
+            _validate_param_curves(self, param_curves)
             for k, v in param_curves.items():
                 lk = str(k).lower()
                 if lk in ("depth", "amount"):
@@ -1592,6 +1600,7 @@ class ExpressionModulator:
         eff_slew: float = float(self.slew_ms)
         depth_arr: float | np.ndarray = float(self.depth)
         if param_curves:
+            _validate_param_curves(self, param_curves)
             for k, curve in param_curves.items():
                 lk = str(k).lower()
                 if lk in ("depth", "amount"):
@@ -1704,6 +1713,35 @@ def _modulator_params(mod: Any) -> list[tuple[str, float, list[str]]]:
     return out
 
 
+def resolve_modulator_param(mod: Any, param: str) -> str:
+    """Validate and resolve a modulator parameter name or alias to its canonical name.
+
+    Raises ``ValueError`` listing supported parameter names when ``param`` is
+    not recognized for ``mod``.
+    """
+    raw = str(param).strip()
+    low = raw.lower()
+    specs = _modulator_params(mod)
+    for canon, _, aliases in specs:
+        if low == canon.lower() or low in (a.lower() for a in aliases):
+            return canon
+    supported = ", ".join(canon for canon, _, _ in specs) or "(none)"
+    raise ValueError(
+        f"Unknown parameter '{param}' for modulator {type(mod).__name__}; "
+        f"supported parameters: {supported}"
+    )
+
+
+def _validate_param_curves(
+    mod: Any, param_curves: Mapping[str, np.ndarray] | None
+) -> None:
+    """Validate that all keys in ``param_curves`` are supported by ``mod``."""
+    if not param_curves:
+        return
+    for key in param_curves:
+        resolve_modulator_param(mod, str(key))
+
+
 def evaluate_modulator(
     source: Any,
     timeline: Timeline,
@@ -1797,7 +1835,7 @@ class ModulatorRoute:
     gate: Any = None
 
 
-def evaluate_modulation_graph(
+def evaluate_modulation_graph_with_params(
     modulators: Mapping[str, Any],
     routes: Sequence[ModulatorRoute],
     timeline: Timeline,
@@ -1814,15 +1852,8 @@ def evaluate_modulation_graph(
         ],
     ]
     | None = None,
-) -> dict[str, np.ndarray]:
-    """Topologically evaluate nested modulators with cycle detection.
-
-    ``modulators`` maps modulator name -> modulator instance.
-    Each :class:`ModulatorRoute` connects an upstream ``source`` (name or
-    registered object, or inline AutomationLane/modulator) to a downstream
-    ``target`` modulator's ``param``. Raises ``ValueError`` if any cyclic
-    dependency is detected (including via ``MacroKnob.automation``).
-    """
+) -> tuple[dict[str, np.ndarray], dict[str, dict[str, np.ndarray]]]:
+    """Topologically evaluate nested modulators and return ``(curves, param_curves)``."""
     from vibewhl.core.automation import AutomationLane
 
     names = list(modulators.keys())
@@ -1873,11 +1904,13 @@ def evaluate_modulation_graph(
     gate_map = gates or {}
     ctx_map = note_contexts or {}
     evaluated: dict[str, np.ndarray] = {}
+    all_param_curves: dict[str, dict[str, np.ndarray]] = {}
 
     for name in order:
         mod = modulators[name]
         param_curves: dict[str, np.ndarray] = {}
         for route in incoming[name]:
+            param = resolve_modulator_param(mod, str(route.param))
             src_name = _resolve_name(route.source)
             src_obj = modulators[src_name] if src_name is not None else route.source
             if (
@@ -1915,7 +1948,6 @@ def evaluate_modulation_graph(
                 raise ValueError(
                     f"Unknown modulation mode '{mode}'. Valid: add, replace, multiply"
                 )
-            param = str(route.param)
             depth = float(route.depth)
             base_default = _modulator_base_param(mod, param)
             if mode == "replace":
@@ -1962,6 +1994,7 @@ def evaluate_modulation_graph(
             if auto_name is not None:
                 param_curves["value"] = evaluated[auto_name]
 
+        all_param_curves[name] = dict(param_curves)
         ctx_notes, ctx_ccs, ctx_pbs = ctx_map.get(name, (None, None, None))
         evaluated[name] = evaluate_modulator(
             mod,
@@ -1975,6 +2008,44 @@ def evaluate_modulation_graph(
             param_curves=param_curves or None,
         )
 
+    return evaluated, all_param_curves
+
+
+def evaluate_modulation_graph(
+    modulators: Mapping[str, Any],
+    routes: Sequence[ModulatorRoute],
+    timeline: Timeline,
+    num_samples: int,
+    *,
+    triggers: Mapping[str, AudioBuffer | None] | None = None,
+    gates: Mapping[str, np.ndarray | Sequence[float] | None] | None = None,
+    note_contexts: Mapping[
+        str,
+        tuple[
+            Sequence[NoteEvent] | None,
+            Sequence[CCEvent] | None,
+            Sequence[PitchBendEvent] | None,
+        ],
+    ]
+    | None = None,
+) -> dict[str, np.ndarray]:
+    """Topologically evaluate nested modulators with cycle detection.
+
+    ``modulators`` maps modulator name -> modulator instance.
+    Each :class:`ModulatorRoute` connects an upstream ``source`` (name or
+    registered object, or inline AutomationLane/modulator) to a downstream
+    ``target`` modulator's ``param``. Raises ``ValueError`` if any cyclic
+    dependency is detected (including via ``MacroKnob.automation``).
+    """
+    evaluated, _ = evaluate_modulation_graph_with_params(
+        modulators,
+        routes,
+        timeline,
+        num_samples,
+        triggers=triggers,
+        gates=gates,
+        note_contexts=note_contexts,
+    )
     return evaluated
 
 

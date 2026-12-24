@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import warnings
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -18,7 +19,9 @@ import soxr
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.pattern import Pattern
-from vibewhl.core.timeline import NoteEvent
+from vibewhl.core.transcription import _prepare_mono_audio as _shared_prepare_mono_audio
+from vibewhl.core.transcription import _safe_chroma_cqt
+from vibewhl.core.transcription import audio_to_midi as _canonical_audio_to_midi
 from vibewhl.theory.harmony import Key
 
 __all__ = [
@@ -196,44 +199,9 @@ def _prepare_mono_audio(
     max_duration_sec: float | None = None,
 ) -> tuple[np.ndarray, int, float, float]:
     """Normalize input audio to 1D float32 mono and apply optional duration cap."""
-    if isinstance(audio, (str, Path)):
-        buf = AudioBuffer.load_wav(audio)
-        sr = buf.sample_rate
-        data = buf.data
-    elif isinstance(audio, AudioBuffer):
-        sr = audio.sample_rate
-        data = audio.data
-    else:
-        sr = int(sample_rate)
-        data = np.asarray(audio, dtype=np.float32)
-
-    if sr <= 0:
-        raise ValueError(f"sample_rate must be positive, got {sr!r}")
-    if max_duration_sec is not None and (
-        not math.isfinite(max_duration_sec) or max_duration_sec <= 0.0
-    ):
-        raise ValueError(
-            f"max_duration_sec must be finite and > 0, got {max_duration_sec!r}"
-        )
-
-    if data.ndim == 1:
-        mono = data.astype(np.float32, copy=False)
-    elif data.ndim == 2:
-        if data.shape[0] <= data.shape[1] and data.shape[0] <= 8:
-            mono = np.mean(data, axis=0, dtype=np.float32)
-        else:
-            mono = np.mean(data, axis=1, dtype=np.float32)
-    else:
-        raise ValueError(f"Expected 1D or 2D audio array, got shape {data.shape}")
-
-    mono = np.nan_to_num(mono, nan=0.0, posinf=0.0, neginf=0.0).astype(
-        np.float32, copy=False
+    mono, sr, total_sec, analyzed_sec, _label = _shared_prepare_mono_audio(
+        audio, sample_rate=sample_rate, max_duration_sec=max_duration_sec
     )
-    total_sec = float(mono.size) / float(sr)
-    if max_duration_sec is not None:
-        max_samples = min(mono.size, round(max_duration_sec * sr))
-        mono = mono[:max_samples]
-    analyzed_sec = float(mono.size) / float(sr)
     return mono, sr, total_sec, analyzed_sec
 
 
@@ -459,15 +427,7 @@ def detect_key(
         if float(np.sqrt(np.mean(y_h.astype(np.float64) ** 2))) > _SILENCE_RMS_FLOOR:
             y_harm = y_h
 
-    # CQT chroma gives sharper pitch-class separation; fall back to STFT on tiny clips.
-    if y_harm.size >= 4096:
-        chroma_mat = librosa.feature.chroma_cqt(
-            y=y_harm, sr=y_sr, hop_length=hop_length
-        )
-    else:
-        chroma_mat = librosa.feature.chroma_stft(
-            y=y_harm, sr=y_sr, hop_length=hop_length
-        )
+    chroma_mat = _safe_chroma_cqt(y_harm, sample_rate=y_sr, hop_length=hop_length)
 
     chroma_vec = np.mean(chroma_mat, axis=1).astype(np.float64)
     chroma_sum = float(np.sum(chroma_vec))
@@ -575,102 +535,32 @@ def transcribe_melody(
     quantize_beats: float | None = None,
     name: str = "transcribed_melody",
 ) -> Pattern:
-    """Transcribe a monophonic melody to a ``Pattern`` using ``librosa.pyin``.
+    """Deprecated wrapper around :func:`vibewhl.core.transcription.audio_to_midi`.
 
-    ``librosa`` is imported lazily inside this function.
+    .. deprecated:: 0.3.2
+        Use ``audio_to_midi(..., mode="melody")`` from ``vibewhl.core.transcription``
+        instead. Scheduled for removal in ``v0.4.0``.
     """
-    mono, sr, _total_sec, analyzed_sec = _prepare_mono_audio(
-        audio, sample_rate=sample_rate, max_duration_sec=max_duration_sec
+    del hop_length
+    warnings.warn(
+        "vibewhl.core.musical_analysis.transcribe_melody() is deprecated; "
+        "use vibewhl.core.transcription.audio_to_midi(..., mode='melody') instead. "
+        "Scheduled for removal in v0.4.0.",
+        DeprecationWarning,
+        stacklevel=2,
     )
-    eff_bpm = _resolve_bpm(mono, bpm=bpm, sample_rate=sr, max_duration_sec=None)
-    beats_per_sec = eff_bpm / 60.0
-    total_beats = analyzed_sec * beats_per_sec
-
-    if _is_silent(mono) or mono.size < 2048:
-        return Pattern(notes=[], name=name, length_beats=max(0.0, total_beats))
-
-    import librosa
-
-    y, y_sr = _resample_for_analysis(mono, sr)
-    f0, voiced_flag, _voiced_prob = librosa.pyin(
-        y,
-        fmin=float(max(30.0, fmin)),
-        fmax=float(min(y_sr * 0.45, fmax)),
-        sr=y_sr,
-        frame_length=2048,
-        hop_length=hop_length,
+    return _canonical_audio_to_midi(
+        audio,
+        mode="melody",
+        bpm=bpm,
+        sample_rate=sample_rate,
+        max_duration_sec=max_duration_sec,
+        fmin=fmin,
+        fmax=fmax,
+        min_note_beats=min_note_beats,
+        quantize_beats=quantize_beats,
+        name=name,
     )
-
-    frame_rms = librosa.feature.rms(y=y, frame_length=2048, hop_length=hop_length)[0]
-    max_rms = float(np.max(frame_rms)) if frame_rms.size else 1.0
-    if max_rms <= 1e-8:
-        return Pattern(notes=[], name=name, length_beats=max(0.0, total_beats))
-
-    voiced = np.asarray(voiced_flag, dtype=bool) & np.isfinite(f0) & (f0 > 0.0)
-    n_frames = int(f0.size)
-    midi_frames = np.full(n_frames, -1, dtype=np.int32)
-    for idx in range(n_frames):
-        if voiced[idx]:
-            m = round(69.0 + 12.0 * math.log2(float(f0[idx]) / 440.0))
-            if 0 <= m <= 127:
-                midi_frames[idx] = m
-
-    # Bridge single-frame unvoiced dropouts inside sustained notes.
-    for idx in range(1, n_frames - 1):
-        if (
-            midi_frames[idx] < 0
-            and midi_frames[idx - 1] >= 0
-            and midi_frames[idx - 1] == midi_frames[idx + 1]
-        ):
-            midi_frames[idx] = midi_frames[idx - 1]
-
-    # Segment contiguous runs with the same quantized semitone pitch.
-    frame_dur_sec = float(hop_length) / float(y_sr)
-    notes: list[NoteEvent] = []
-    seg_start = -1
-    seg_pitch = -1
-
-    def _flush_segment(start_idx: int, end_idx: int, pitch: int) -> None:
-        if pitch < 0 or end_idx <= start_idx:
-            return
-        start_sec = start_idx * frame_dur_sec
-        end_sec = end_idx * frame_dur_sec
-        start_beat = start_sec * beats_per_sec
-        dur_beats = (end_sec - start_sec) * beats_per_sec
-        if dur_beats < min_note_beats:
-            return
-        if quantize_beats is not None and quantize_beats > 0.0:
-            q_start = _quantize_beat(start_beat, quantize_beats)
-            q_end = _quantize_beat(start_beat + dur_beats, quantize_beats)
-            start_beat = max(0.0, q_start)
-            dur_beats = max(quantize_beats, q_end - start_beat)
-        seg_rms_slice = frame_rms[start_idx : min(end_idx, frame_rms.size)]
-        norm_amp = (
-            float(np.mean(seg_rms_slice) / max_rms) if seg_rms_slice.size else 0.7
-        )
-        vel = int(np.clip(round(30.0 + 97.0 * min(1.0, norm_amp)), 1, 127))
-        notes.append(
-            NoteEvent(
-                pitch=int(pitch),
-                start_beat=round(float(start_beat), 6),
-                duration_beats=round(float(max(1e-3, dur_beats)), 6),
-                velocity=vel,
-                channel=0,
-            )
-        )
-
-    for idx in range(n_frames):
-        p = int(midi_frames[idx])
-        if p != seg_pitch:
-            if seg_pitch >= 0:
-                _flush_segment(seg_start, idx, seg_pitch)
-            seg_start = idx
-            seg_pitch = p
-    if seg_pitch >= 0:
-        _flush_segment(seg_start, n_frames, seg_pitch)
-
-    notes.sort(key=lambda n: (n.start_beat, n.pitch))
-    return Pattern(notes=notes, name=name, length_beats=round(max(0.0, total_beats), 6))
 
 
 def transcribe_drums(
@@ -685,121 +575,30 @@ def transcribe_drums(
     default_duration_beats: float = 0.25,
     name: str = "transcribed_drums",
 ) -> Pattern:
-    """Transcribe percussive drum hits to GM drum ``NoteEvent``s (channel 9).
+    """Deprecated wrapper around :func:`vibewhl.core.transcription.audio_to_midi`.
 
-    Classifies each detected onset via sub/mid/high spectral band energies and decay:
-    - Kick: MIDI 36 (dominant energy < 180 Hz)
-    - Snare: MIDI 38 (dominant mid energy 180–2500 Hz)
-    - Closed Hi-Hat: MIDI 42 (dominant high energy > 2500 Hz, short decay)
-    - Open Hi-Hat: MIDI 46 (dominant high energy > 2500 Hz, longer decay)
+    .. deprecated:: 0.3.2
+        Use ``audio_to_midi(..., mode="drums")`` from ``vibewhl.core.transcription``
+        instead. Scheduled for removal in ``v0.4.0``.
     """
-    mono, sr, _total_sec, analyzed_sec = _prepare_mono_audio(
-        audio, sample_rate=sample_rate, max_duration_sec=max_duration_sec
+    del hop_length, delta
+    warnings.warn(
+        "vibewhl.core.musical_analysis.transcribe_drums() is deprecated; "
+        "use vibewhl.core.transcription.audio_to_midi(..., mode='drums') instead. "
+        "Scheduled for removal in v0.4.0.",
+        DeprecationWarning,
+        stacklevel=2,
     )
-    eff_bpm = _resolve_bpm(mono, bpm=bpm, sample_rate=sr, max_duration_sec=None)
-    beats_per_sec = eff_bpm / 60.0
-    total_beats = analyzed_sec * beats_per_sec
-
-    if _is_silent(mono) or mono.size < hop_length * 2:
-        return Pattern(notes=[], name=name, length_beats=max(0.0, total_beats))
-
-    import librosa
-
-    y, y_sr = _resample_for_analysis(mono, sr)
-    # Use percussive component when it retains meaningful energy; otherwise keep raw mono.
-    y_perc = y
-    if y.size >= 4096:
-        _, cand_perc = librosa.effects.hpss(y)
-        if (
-            float(np.sqrt(np.mean(cand_perc.astype(np.float64) ** 2)))
-            > _SILENCE_RMS_FLOOR
-        ):
-            y_perc = cand_perc
-
-    onset_env = librosa.onset.onset_strength(y=y_perc, sr=y_sr, hop_length=hop_length)
-    max_env = float(np.max(onset_env)) if onset_env.size else 0.0
-    if max_env <= 1e-8:
-        return Pattern(notes=[], name=name, length_beats=max(0.0, total_beats))
-
-    onset_frames = librosa.onset.onset_detect(
-        onset_envelope=onset_env,
-        sr=y_sr,
-        hop_length=hop_length,
-        backtrack=False,
-        delta=float(delta),
-        units="frames",
+    return _canonical_audio_to_midi(
+        audio,
+        mode="drums",
+        bpm=bpm,
+        sample_rate=sample_rate,
+        max_duration_sec=max_duration_sec,
+        note_duration_beats=default_duration_beats,
+        quantize_beats=quantize_beats,
+        name=name,
     )
-    if onset_frames.size == 0:
-        return Pattern(notes=[], name=name, length_beats=max(0.0, total_beats))
-
-    onset_samples = librosa.frames_to_samples(onset_frames, hop_length=hop_length)
-    peak_ref = float(np.max(np.abs(mono))) + 1e-8
-
-    notes: list[NoteEvent] = []
-    for frame_idx, sample_idx in zip(onset_frames, onset_samples, strict=True):
-        # Analyze on the original full-bandwidth mono buffer for accurate >2.5 kHz air band.
-        orig_idx = round(float(sample_idx) * (float(sr) / float(y_sr)))
-        orig_win = max(512, int(0.06 * sr))
-        orig_tail = max(1024, int(0.18 * sr))
-        start_s = max(0, orig_idx - int(0.005 * sr))
-        seg = mono[start_s : min(mono.size, start_s + orig_win)]
-        if seg.size < 64:
-            continue
-
-        n_fft = 1 << (seg.size - 1).bit_length()
-        window = np.hanning(seg.size).astype(np.float64)
-        spec = np.abs(np.fft.rfft(seg.astype(np.float64) * window, n=n_fft)) ** 2
-        freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr))
-
-        low_e = float(np.sum(spec[(freqs >= 25.0) & (freqs < 180.0)]))
-        mid_e = float(np.sum(spec[(freqs >= 180.0) & (freqs < 2500.0)]))
-        high_e = float(np.sum(spec[freqs >= 2500.0]))
-        total_e = low_e + mid_e + high_e + 1e-18
-
-        low_ratio = low_e / total_e
-        high_ratio = high_e / total_e
-        centroid = float(np.sum(freqs * spec) / (float(np.sum(spec)) + 1e-18))
-
-        if low_ratio >= 0.45 and centroid < 400.0:
-            gm_pitch = 36  # Acoustic Bass Drum / Kick
-        elif high_ratio >= 0.50 or centroid >= 3500.0:
-            # Distinguish closed hat (42) vs open hat (46) via tail-to-attack RMS ratio.
-            tail_seg = mono[
-                min(mono.size, start_s + orig_win) : min(mono.size, start_s + orig_tail)
-            ]
-            head_rms = float(np.sqrt(np.mean(seg.astype(np.float64) ** 2))) + 1e-12
-            tail_rms = (
-                float(np.sqrt(np.mean(tail_seg.astype(np.float64) ** 2)))
-                if tail_seg.size >= 64
-                else 0.0
-            )
-            gm_pitch = 46 if (tail_rms / head_rms) > 0.35 else 42
-        else:
-            gm_pitch = 38  # Acoustic Snare
-
-        hit_peak = float(np.max(np.abs(seg)))
-        env_norm = float(onset_env[min(int(frame_idx), onset_env.size - 1)] / max_env)
-        amp_norm = min(1.0, 0.5 * (hit_peak / peak_ref) + 0.5 * env_norm)
-        velocity = int(np.clip(round(25.0 + 102.0 * amp_norm), 1, 127))
-
-        onset_sec = float(sample_idx) / float(y_sr)
-        start_beat = onset_sec * beats_per_sec
-        if quantize_beats is not None and quantize_beats > 0.0:
-            start_beat = max(0.0, _quantize_beat(start_beat, quantize_beats))
-        dur = max(1e-3, float(default_duration_beats))
-
-        notes.append(
-            NoteEvent(
-                pitch=gm_pitch,
-                start_beat=round(float(start_beat), 6),
-                duration_beats=round(dur, 6),
-                velocity=velocity,
-                channel=9,
-            )
-        )
-
-    notes.sort(key=lambda n: (n.start_beat, n.pitch))
-    return Pattern(notes=notes, name=name, length_beats=round(max(0.0, total_beats), 6))
 
 
 def transcribe_harmony(
@@ -817,155 +616,31 @@ def transcribe_harmony(
     quantize_beats: float | None = None,
     name: str = "transcribed_harmony",
 ) -> Pattern:
-    """Transcribe polyphonic chords/harmony via CQT + chroma peak tracking.
+    """Deprecated wrapper around :func:`vibewhl.core.transcription.audio_to_midi`.
 
-    ``librosa`` is imported lazily inside this function.
+    .. deprecated:: 0.3.2
+        Use ``audio_to_midi(..., mode="harmony")`` from ``vibewhl.core.transcription``
+        instead. Scheduled for removal in ``v0.4.0``.
     """
-    mono, sr, _total_sec, analyzed_sec = _prepare_mono_audio(
-        audio, sample_rate=sample_rate, max_duration_sec=max_duration_sec
+    del hop_length, fmin, n_octaves, min_note_beats
+    warnings.warn(
+        "vibewhl.core.musical_analysis.transcribe_harmony() is deprecated; "
+        "use vibewhl.core.transcription.audio_to_midi(..., mode='harmony') instead. "
+        "Scheduled for removal in v0.4.0.",
+        DeprecationWarning,
+        stacklevel=2,
     )
-    eff_bpm = _resolve_bpm(mono, bpm=bpm, sample_rate=sr, max_duration_sec=None)
-    beats_per_sec = eff_bpm / 60.0
-    total_beats = analyzed_sec * beats_per_sec
-
-    if _is_silent(mono) or mono.size < 2048:
-        return Pattern(notes=[], name=name, length_beats=max(0.0, total_beats))
-
-    import librosa
-
-    y, y_sr = _resample_for_analysis(mono, sr)
-    y_harm = y
-    if y.size >= 4096:
-        y_h, _ = librosa.effects.hpss(y)
-        if float(np.sqrt(np.mean(y_h.astype(np.float64) ** 2))) > _SILENCE_RMS_FLOOR:
-            y_harm = y_h
-
-    n_bins = max(12, int(n_octaves) * 12)
-    # Clamp n_bins so highest CQT bin stays strictly below Nyquist.
-    base_midi = round(69.0 + 12.0 * math.log2(float(fmin) / 440.0))
-    while n_bins > 12 and fmin * (2.0 ** ((n_bins - 1) / 12.0)) >= y_sr * 0.48:
-        n_bins -= 1
-
-    cqt_mag = np.abs(
-        librosa.cqt(
-            y=y_harm,
-            sr=y_sr,
-            hop_length=hop_length,
-            fmin=float(fmin),
-            n_bins=n_bins,
-            bins_per_octave=12,
-        )
+    return _canonical_audio_to_midi(
+        audio,
+        mode="harmony",
+        bpm=bpm,
+        sample_rate=sample_rate,
+        max_duration_sec=max_duration_sec,
+        chroma_threshold=threshold,
+        max_chord_notes=max_polyphony,
+        quantize_beats=quantize_beats,
+        name=name,
     )
-    # Compensate L2 filter-length scaling (~1/sqrt(f)) so equal-amplitude notes match across octaves.
-    freq_comp = (2.0 ** (np.arange(n_bins, dtype=np.float64) / 24.0))[:, np.newaxis]
-    cqt_mag = cqt_mag * freq_comp
-    chroma = librosa.feature.chroma_cqt(
-        C=cqt_mag,
-        sr=y_sr,
-        hop_length=hop_length,
-        fmin=float(fmin),
-        bins_per_octave=12,
-    )
-
-    global_max = float(np.max(cqt_mag)) if cqt_mag.size else 0.0
-    if global_max <= 1e-8:
-        return Pattern(notes=[], name=name, length_beats=max(0.0, total_beats))
-
-    cqt_norm = cqt_mag / global_max
-    n_frames = int(cqt_norm.shape[1])
-    active_matrix = np.zeros((n_bins, n_frames), dtype=bool)
-    eff_thresh = float(np.clip(threshold, 0.05, 0.95))
-    poly_cap = max(1, int(max_polyphony))
-
-    for t in range(n_frames):
-        col = cqt_norm[:, t]
-        col_max = float(np.max(col))
-        if col_max < eff_thresh * 0.5:
-            continue
-        ch_col = chroma[:, t]
-        ch_max = float(np.max(ch_col)) + 1e-12
-        frame_cut = max(eff_thresh * col_max, eff_thresh * 0.4)
-
-        # Find local semitone spectral peaks reinforced by chroma energy.
-        peaks: list[tuple[float, int]] = []
-        for b in range(n_bins):
-            val = float(col[b])
-            if val < frame_cut:
-                continue
-            left = float(col[b - 1]) if b > 0 else 0.0
-            right = float(col[b + 1]) if b + 1 < n_bins else 0.0
-            if val >= left and val >= right:
-                pc = (base_midi + b) % 12
-                ch_weight = float(ch_col[pc] / ch_max)
-                if ch_weight >= 0.25:
-                    peaks.append((val * (0.6 + 0.4 * ch_weight), b))
-
-        peaks.sort(key=lambda item: item[0], reverse=True)
-        selected: list[int] = []
-        for _score, b in peaks:
-            # Suppress weak 2nd/3rd harmonic overtones (+12, +19 semitones) of an already selected fundamental.
-            is_overtone = False
-            for fund in selected:
-                diff = b - fund
-                if diff in (12, 19) and float(col[b]) < 0.72 * float(col[fund]):
-                    is_overtone = True
-                    break
-            if is_overtone:
-                continue
-            selected.append(b)
-            if len(selected) >= poly_cap:
-                break
-
-        for b in selected:
-            active_matrix[b, t] = True
-
-    # Bridge 1-frame gaps per pitch bin.
-    for b in range(n_bins):
-        row = active_matrix[b]
-        for t in range(1, n_frames - 1):
-            if not row[t] and row[t - 1] and row[t + 1]:
-                row[t] = True
-
-    frame_dur_sec = float(hop_length) / float(y_sr)
-    notes: list[NoteEvent] = []
-    for b in range(n_bins):
-        midi_pitch = base_midi + b
-        if not (0 <= midi_pitch <= 127):
-            continue
-        row = active_matrix[b]
-        in_note = False
-        start_f = 0
-        for t in range(n_frames + 1):
-            is_on = bool(row[t]) if t < n_frames else False
-            if is_on and not in_note:
-                start_f = t
-                in_note = True
-            elif not is_on and in_note:
-                end_f = t
-                in_note = False
-                start_beat = (start_f * frame_dur_sec) * beats_per_sec
-                dur_beats = ((end_f - start_f) * frame_dur_sec) * beats_per_sec
-                if dur_beats < min_note_beats:
-                    continue
-                if quantize_beats is not None and quantize_beats > 0.0:
-                    q_start = _quantize_beat(start_beat, quantize_beats)
-                    q_end = _quantize_beat(start_beat + dur_beats, quantize_beats)
-                    start_beat = max(0.0, q_start)
-                    dur_beats = max(quantize_beats, q_end - start_beat)
-                mean_mag = float(np.mean(cqt_norm[b, start_f:end_f]))
-                vel = int(np.clip(round(30.0 + 97.0 * min(1.0, mean_mag)), 1, 127))
-                notes.append(
-                    NoteEvent(
-                        pitch=int(midi_pitch),
-                        start_beat=round(float(start_beat), 6),
-                        duration_beats=round(float(max(1e-3, dur_beats)), 6),
-                        velocity=vel,
-                        channel=0,
-                    )
-                )
-
-    notes.sort(key=lambda n: (n.start_beat, n.pitch))
-    return Pattern(notes=notes, name=name, length_beats=round(max(0.0, total_beats), 6))
 
 
 def audio_to_midi(
@@ -984,10 +659,6 @@ def audio_to_midi(
         Use :func:`vibewhl.core.transcription.audio_to_midi` (or ``vibewhl.audio_to_midi``)
         instead. Scheduled for removal in ``v0.4.0``.
     """
-    import warnings
-
-    from vibewhl.core.transcription import audio_to_midi as _canonical_audio_to_midi
-
     warnings.warn(
         "vibewhl.core.musical_analysis.audio_to_midi() is deprecated; "
         "import audio_to_midi from vibewhl.core.transcription (or vibewhl.core) instead. "
@@ -995,45 +666,12 @@ def audio_to_midi(
         DeprecationWarning,
         stacklevel=2,
     )
-    normalized = str(mode).strip().lower()
-    if normalized not in ("melody", "drums", "harmony"):
-        raise ValueError(
-            f"Unknown audio_to_midi mode {mode!r}; expected 'melody', 'drums', or 'harmony'."
-        )
-
-    source: AudioBuffer | Path | str
-    if isinstance(audio, np.ndarray):
-        arr = np.asarray(audio, dtype=np.float32)
-        if arr.ndim == 1:
-            arr = np.vstack([arr, arr])
-            source = AudioBuffer.from_frames_channels(
-                arr.T, sample_rate=int(sample_rate)
-            )
-        elif arr.ndim == 2 and arr.shape[0] != 2 and arr.shape[1] in (1, 2):
-            source = AudioBuffer.from_frames_channels(arr, sample_rate=int(sample_rate))
-        else:
-            source = AudioBuffer(arr)
-            if int(sample_rate) != SAMPLE_RATE:
-                source = AudioBuffer.from_frames_channels(
-                    arr.T, sample_rate=int(sample_rate)
-                )
-    else:
-        source = audio
-
-    if max_duration_sec is not None:
-        if max_duration_sec <= 0.0:
-            raise ValueError(f"max_duration_sec must be > 0, got {max_duration_sec}")
-        if isinstance(source, AudioBuffer):
-            max_samples = round(max_duration_sec * source.sample_rate)
-            if source.num_samples > max_samples:
-                source = AudioBuffer(source.data[:, :max_samples].copy())
-
-    pattern = _canonical_audio_to_midi(
-        source,
-        mode=normalized,  # type: ignore[arg-type]
+    return _canonical_audio_to_midi(
+        audio,
+        mode=mode,
         bpm=bpm,
+        sample_rate=sample_rate,
+        max_duration_sec=max_duration_sec,
+        quantize_beats=quantize_beats,
         **kwargs,
     )
-    if quantize_beats is not None and quantize_beats > 0.0:
-        pattern = pattern.quantize(float(quantize_beats))
-    return pattern

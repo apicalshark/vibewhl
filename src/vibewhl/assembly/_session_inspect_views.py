@@ -380,6 +380,7 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 "tuning": self._tuning_for_inspect(t.tuning)["name"]
                 if t.tuning is not None
                 else None,
+                "frozen": t.is_frozen,
                 "is_frozen": t.is_frozen,
                 "freeze_include_fx": t.freeze_include_fx if t.is_frozen else None,
                 "freeze_hash": t.freeze_hash,
@@ -430,7 +431,13 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
 
         modulators_info: dict[str, dict[str, Any]] = {}
         for mname, mod in self.modulators.items():
-            m_entry: dict[str, Any] = {"class": type(mod).__name__}
+            m_entry: dict[str, Any] = {
+                "class": type(mod).__name__,
+                "params": {
+                    pname: self._json_safe(pval)
+                    for pname, pval, _ in _modulator_params(mod)
+                },
+            }
             for attr in (
                 "rate_hz",
                 "rate_beats",
@@ -620,6 +627,13 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 details.append(f"ref={tuning_info['reference_hz']:.1f}Hz")
             detail_s = f" ({', '.join(details)})" if details else ""
             lines.append(f"Tuning: {tuning_info['name']}{detail_s}")
+        if info.get("tempo_points"):
+            lines.append(
+                "Tempo changes: "
+                + ", ".join(
+                    f"beat {pt[0]:.1f}->{pt[1]:.1f} BPM" for pt in info["tempo_points"]
+                )
+            )
         if info["tracks"]:
             lines.append(f"Tracks ({len(info['tracks'])}):")
             for name, t in info["tracks"].items():
@@ -632,7 +646,20 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                     flags.append(
                         "F:pre" if t.get("freeze_mode") == "pre_fader" else "F"
                     )
+                if t.get("phase_invert"):
+                    flags.append("Ø")
                 flag_s = f" [{','.join(flags)}]" if flags else ""
+                inst_s = self._format_instrument_text(
+                    t.get("instrument"), t.get("instrument_details")
+                )
+                width_s = (
+                    f" width={t['width']:.2f}"
+                    if t.get("width") is not None
+                    and abs(float(t["width"]) - 1.0) > 1e-6
+                    else ""
+                )
+                sends_s = self._format_sends_text(t.get("sends"))
+                auto_s = self._format_auto_flags_text(t)
                 fx_labels = self._format_fx_stages_text(
                     t["fx_stages"], t.get("fx_stage_details", [])
                 )
@@ -644,20 +671,38 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 midi_fx_s = f" midi_fx={midi_fx_labels}" if midi_fx_labels else ""
                 lines.append(
                     f"  - {name}: bus={t['bus']} trim={t['trim_db']:+.1f}dB "
-                    f"fader={t['fader_db']:+.1f}dB pan={t['pan']:+.2f}{flag_s}{tuning_s}{fx_s}{midi_fx_s}"
+                    f"fader={t['fader_db']:+.1f}dB pan={t['pan']:+.2f}"
+                    f"{width_s}{flag_s}{inst_s}{sends_s}{auto_s}{tuning_s}{fx_s}{midi_fx_s}"
                 )
         if info["buses"]:
             lines.append(f"Buses ({len(info['buses'])}):")
             for name, b in info["buses"].items():
                 kind = "aux" if b["is_aux"] else "bus"
                 out_b = b["output_bus"] or "master"
+                bflags = []
+                if b.get("mute"):
+                    bflags.append("M")
+                if b.get("solo"):
+                    bflags.append("S")
+                if b.get("phase_invert"):
+                    bflags.append("Ø")
+                bflag_s = f" [{','.join(bflags)}]" if bflags else ""
+                width_s = (
+                    f" width={b['width']:.2f}"
+                    if b.get("width") is not None
+                    and abs(float(b["width"]) - 1.0) > 1e-6
+                    else ""
+                )
+                sends_s = self._format_sends_text(b.get("sends"))
+                auto_s = self._format_auto_flags_text(b)
                 fx_labels = self._format_fx_stages_text(
                     b["fx_stages"], b.get("fx_stage_details", [])
                 )
                 fx_s = f" fx={fx_labels}" if fx_labels else ""
                 lines.append(
                     f"  - {name} ({kind} -> {out_b}): trim={b['trim_db']:+.1f}dB "
-                    f"fader={b['fader_db']:+.1f}dB pan={b['pan']:+.2f}{fx_s}"
+                    f"fader={b['fader_db']:+.1f}dB pan={b['pan']:+.2f}"
+                    f"{width_s}{bflag_s}{sends_s}{auto_s}{fx_s}"
                 )
         if info.get("vca_groups"):
             lines.append(f"VCA Groups ({len(info['vca_groups'])}):")
@@ -696,16 +741,25 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                     if m.get("source_name")
                     else str(m["source"])
                 )
+                dis_s = " [disabled]" if not m.get("enabled", True) else ""
                 lines.append(
                     f"  - [{m['owner']}] {src_lbl} -> {m['target']} "
-                    f"(depth={m['depth']}, mode={m['mode']})"
+                    f"(depth={m['depth']}, mode={m['mode']}){dis_s}"
                 )
         if info["playlist"]["sections"]:
             lines.append(
                 "Sections: "
                 + ", ".join(
-                    f"{s['name']}@{s['start_beat']:.1f}..{s['end_beat']:.1f}"
+                    f"{s['name']}{'[M]' if s.get('mute') else ''}@{s['start_beat']:.1f}..{s['end_beat']:.1f}"
                     for s in info["playlist"]["sections"]
+                )
+            )
+        if info["playlist"]["chord_lane"]:
+            lines.append(
+                "Chords: "
+                + ", ".join(
+                    f"{c['chord']}@{c['start_beat']:.1f}..{c['end_beat']:.1f}"
+                    for c in info["playlist"]["chord_lane"]
                 )
             )
         lines.append(

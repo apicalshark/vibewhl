@@ -27,8 +27,53 @@ SILENCE_FLUSH_THRESHOLD: float = 1e-20
 
 _JIT_KERNEL_CACHE: dict[str, Any] = {}
 
-WarpMode = Literal["beats", "tones", "texture", "complex", "repitch"]
-VALID_WARP_MODES: tuple[str, ...] = ("beats", "tones", "texture", "complex", "repitch")
+
+def normalize_stereo_array(
+    audio: AudioBuffer | np.ndarray,
+    *,
+    dtype: Any = np.float32,
+    channels_last: bool = False,
+) -> np.ndarray:
+    """Normalize ``AudioBuffer`` or 1D/2D ``np.ndarray`` into contiguous ``(2, N)``.
+
+    Matches :meth:`AudioBuffer.from_array` channel-inference rules:
+    - ``AudioBuffer`` -> ``(2, N)`` array cast to ``dtype``
+    - 1D ``(N,)`` -> duplicated to ``(2, N)``
+    - 2D ``(1, N)`` / ``(N, 1)`` -> mono duplicated to ``(2, N)``
+    - 2D ``(2, N)`` / ``(N, 2)`` -> stereo ``(2, N)``
+    - Any other rank or channel count raises ``ValueError``.
+    """
+    if isinstance(audio, AudioBuffer):
+        return np.ascontiguousarray(audio.data, dtype=dtype)
+    arr = np.asarray(audio, dtype=dtype)
+    if arr.ndim == 1:
+        return np.ascontiguousarray(np.stack([arr, arr], axis=0), dtype=dtype)
+    if arr.ndim == 2:
+        if channels_last:
+            frames_ch = arr
+        elif arr.shape[0] in (1, 2):
+            frames_ch = arr.T
+        elif arr.shape[1] in (1, 2):
+            frames_ch = arr
+        else:
+            raise ValueError(f"Cannot infer channel axis for shape {arr.shape}")
+        if frames_ch.shape[1] == 1:
+            frames_ch = np.repeat(frames_ch, 2, axis=1)
+        elif frames_ch.shape[1] != 2:
+            raise ValueError(f"Expected 1 or 2 channels, got {frames_ch.shape[1]}")
+        return np.ascontiguousarray(frames_ch.T, dtype=dtype)
+    raise ValueError(f"Expected 1D or 2D audio array, got {arr.ndim}D")
+
+
+WarpMode = Literal["beats", "tones", "texture", "complex", "complex_pro", "repitch"]
+VALID_WARP_MODES: tuple[str, ...] = (
+    "beats",
+    "tones",
+    "texture",
+    "complex",
+    "complex_pro",
+    "repitch",
+)
 
 _RUBBERBAND_WARP_PRESETS: dict[str, dict[str, Any]] = {
     "beats": {

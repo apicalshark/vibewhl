@@ -428,27 +428,187 @@ def _parse_key_string(text: str) -> Key:
     return Key(tonic=tonic, mode=mode)
 
 
-def _key_to_fifths(key: Key) -> tuple[int, str]:
-    """Convert a ``Key`` to MusicXML ``(fifths, mode)``."""
+_DIATONIC_MODE_ALIASES: dict[str, str] = {
+    "major": "major",
+    "ionian": "major",
+    "dorian": "dorian",
+    "phrygian": "phrygian",
+    "lydian": "lydian",
+    "mixolydian": "mixolydian",
+    "minor": "minor",
+    "aeolian": "minor",
+    "natural_minor": "minor",
+    "locrian": "locrian",
+}
+# Semitone offset from relative major tonic to mode tonic.
+_MODE_SEMITONE_OFFSET: dict[str, int] = {
+    "major": 0,
+    "dorian": 2,
+    "phrygian": 4,
+    "lydian": 5,
+    "mixolydian": 7,
+    "minor": 9,
+    "locrian": 11,
+}
+# Circle-of-fifths shift from relative major tonic to mode tonic.
+_MODE_FIFTHS_SHIFT: dict[str, int] = {
+    "major": 0,
+    "dorian": 2,
+    "phrygian": 4,
+    "lydian": -1,
+    "mixolydian": 1,
+    "minor": 3,
+    "locrian": 5,
+}
+
+
+def _canonical_diatonic_mode(mode: str | None) -> str | None:
+    return _DIATONIC_MODE_ALIASES.get((mode or "major").strip().lower())
+
+
+def _key_to_fifths(
+    key: Key, *, report: InterchangeReport | None = None
+) -> tuple[int, str]:
+    """Convert a ``Key`` to MusicXML ``(fifths, mode)`` across all 7 diatonic modes."""
     pc = key.tonic_pc
-    mode_l = key.mode.lower()
-    if mode_l in (
-        "minor",
-        "aeolian",
-        "natural_minor",
-        "harmonic_minor",
-        "melodic_minor",
-    ):
-        return _PC_TO_MINOR_FIFTHS[pc], "minor"
-    return _PC_TO_MAJOR_FIFTHS[pc], "major"
+    canon = _canonical_diatonic_mode(key.mode)
+    if canon is not None:
+        rel_major_pc = (pc - _MODE_SEMITONE_OFFSET[canon]) % 12
+        return _PC_TO_MAJOR_FIFTHS[rel_major_pc], canon
+    mode_l = key.mode.strip().lower()
+    approx_mode = "minor" if "minor" in mode_l else "major"
+    if report is not None:
+        report.add_approximated(
+            "key",
+            f"{key.tonic} {key.mode}",
+            f"Non-diatonic mode {key.mode!r} approximated to {approx_mode!r} key signature.",
+        )
+    rel_major_pc = (pc - _MODE_SEMITONE_OFFSET[approx_mode]) % 12
+    return _PC_TO_MAJOR_FIFTHS[rel_major_pc], approx_mode
 
 
-def _fifths_to_key(fifths: int, mode: str | None) -> Key:
+def _fifths_to_key(
+    fifths: int, mode: str | None, *, report: InterchangeReport | None = None
+) -> Key:
     clamped = max(-7, min(7, int(fifths)))
-    mode_l = (mode or "major").strip().lower()
-    if mode_l in ("minor", "aeolian"):
-        return Key(_FIFTHS_TO_MINOR[clamped], "minor")
-    return Key(_FIFTHS_TO_MAJOR[clamped], "major")
+    raw_mode = (mode or "major").strip().lower()
+    canon = _canonical_diatonic_mode(raw_mode)
+    if canon is None:
+        canon = "minor" if "minor" in raw_mode else "major"
+        if report is not None:
+            report.add_approximated(
+                "key",
+                f"fifths={clamped} mode={raw_mode}",
+                f"Non-diatonic mode {raw_mode!r} approximated to {canon!r} key signature.",
+            )
+    shifted = clamped + _MODE_FIFTHS_SHIFT[canon]
+    while shifted > 7:
+        shifted -= 12
+    while shifted < -7:
+        shifted += 12
+    return Key(_FIFTHS_TO_MAJOR[shifted], canon)
+
+
+def _velocity_to_dynamic(vel: int) -> str:
+    v = max(1, min(127, int(vel)))
+    ordered = ("ppp", "pp", "p", "mp", "mf", "f", "ff", "fff")
+    return min(ordered, key=lambda name: abs(_DYNAMIC_VELOCITY[name] - v))
+
+
+def _audit_unsupported_note_fields(
+    notes: list[NoteEvent],
+    *,
+    format_kind: str,
+    report: InterchangeReport,
+    seen: set[str],
+) -> None:
+    """Log every non-default NoteEvent field not preserved by the target score format."""
+
+    def _drop_once(key: str, category: str, item: str, detail: str) -> None:
+        if key not in seen:
+            seen.add(key)
+            report.add_dropped(category, item, detail)
+
+    label = "MusicXML" if format_kind == "musicxml" else "ABC"
+    for n in notes:
+        if abs(n.pan) > 1e-6:
+            _drop_once(
+                "pan",
+                "expression",
+                "pan",
+                f"Per-note pan is omitted in {label} export.",
+            )
+        if abs(n.chance - 1.0) > 1e-6:
+            _drop_once(
+                "chance",
+                "expression",
+                "chance",
+                f"Per-note probability chance is omitted in {label} export.",
+            )
+        if n.velocity_range > 0:
+            _drop_once(
+                "velocity_range",
+                "expression",
+                "velocity_range",
+                f"Per-note velocity_range is omitted in {label} export.",
+            )
+        if n.slide:
+            _drop_once(
+                "slide",
+                "expression",
+                "slide",
+                f"Per-note slide flag is omitted in {label} export.",
+            )
+        if n.porta:
+            _drop_once(
+                "porta",
+                "expression",
+                "porta",
+                f"Per-note portamento flag is omitted in {label} export.",
+            )
+        if abs(n.mod_x - 0.5) > 1e-6:
+            _drop_once(
+                "mod_x",
+                "expression",
+                "mod_x",
+                f"Per-note mod_x is omitted in {label} export.",
+            )
+        if abs(n.mod_y - 0.5) > 1e-6:
+            _drop_once(
+                "mod_y",
+                "expression",
+                "mod_y",
+                f"Per-note mod_y is omitted in {label} export.",
+            )
+        if n.expression is not None:
+            _drop_once(
+                "note_expression",
+                "expression",
+                "NoteExpression",
+                f"Per-note MPE expression curves are omitted in {label} export.",
+            )
+        if format_kind == "abc":
+            if abs(n.fine_pitch_cents) > 1e-6:
+                _drop_once(
+                    "fine_pitch_cents",
+                    "expression",
+                    "fine_pitch_cents",
+                    "Microtonal fine_pitch_cents is omitted in ABC export.",
+                )
+            if n.velocity != 100:
+                _drop_once(
+                    "velocity",
+                    "dynamics",
+                    "velocity",
+                    "Per-note MIDI velocity is omitted in ABC export.",
+                )
+            if n.channel != 0:
+                _drop_once(
+                    "channel",
+                    "midi",
+                    "channel",
+                    "Non-default MIDI channel is omitted in ABC export.",
+                )
 
 
 def _key_accidental_map(key: Key) -> dict[str, int]:
@@ -827,12 +987,26 @@ def parse_musicxml(
             )
 
     part_names: dict[str, str] = {}
+    part_default_channel: dict[str, int] = {}
+    instrument_channels: dict[str, int] = {}
     part_list = _child(root, "part-list")
     if part_list is not None:
         for sp in _children(part_list, "score-part"):
             pid = sp.attrib.get("id", f"P{len(part_names) + 1}")
             pname = _child_text(sp, "part-name") or pid
             part_names[pid] = pname
+            for mi in _children(sp, "midi-instrument"):
+                ch_txt = _child_text(mi, "midi-channel")
+                if ch_txt is not None:
+                    try:
+                        ch0 = max(0, min(15, int(ch_txt) - 1))
+                        mi_id = mi.attrib.get("id")
+                        if mi_id:
+                            instrument_channels[mi_id] = ch0
+                        if pid not in part_default_channel:
+                            part_default_channel[pid] = ch0
+                    except ValueError:
+                        pass
 
     parts_out: dict[str, list[NoteEvent]] = {}
     tempo_marks: list[tuple[float, float]] = []
@@ -864,12 +1038,18 @@ def parse_musicxml(
         measure_start_beat = 0.0
         cur_bpb = 4.0
         cur_velocity = 85
+        part_channel = part_default_channel.get(pid, 0)
+        has_explicit_channel = pid in part_default_channel
         part_notes: list[NoteEvent] = []
         # Active ties keyed by (midi_pitch, voice) -> index into part_notes
         active_ties: dict[tuple[int, str], int] = {}
 
         measures = _children(part_el, "measure")
         for m_idx, measure_el in enumerate(measures):
+            is_pickup = (
+                measure_el.attrib.get("implicit", "").strip().lower() == "yes"
+                or measure_el.attrib.get("number", "").strip() == "0"
+            )
             cursor = measure_start_beat
             last_note_start = measure_start_beat
             max_cursor_in_measure = measure_start_beat
@@ -902,7 +1082,9 @@ def parse_musicxml(
                         mode_txt = _child_text(key_el, "mode")
                         if fifths_txt is not None:
                             try:
-                                k = _fifths_to_key(int(fifths_txt), mode_txt)
+                                k = _fifths_to_key(
+                                    int(fifths_txt), mode_txt, report=report
+                                )
                                 key_sigs.append((round(cursor, 6), k))
                                 report.add_converted(
                                     f"key:{k.tonic} {k.mode}@beat={cursor:.2f}"
@@ -914,6 +1096,11 @@ def parse_musicxml(
                                     f"fifths={fifths_txt}",
                                     "Unrecognized key fifths value.",
                                 )
+
+                    for clef_el in _children(child, "clef"):
+                        sign_txt = (_child_text(clef_el, "sign") or "").lower()
+                        if sign_txt == "percussion" and not has_explicit_channel:
+                            part_channel = 9
 
                     time_el = _child(child, "time")
                     if time_el is not None:
@@ -964,20 +1151,43 @@ def parse_musicxml(
                                 )
                         except ValueError:
                             pass
+                    dyn_attr = child.attrib.get("dynamics")
+                    if dyn_attr is not None:
+                        try:
+                            d_val = float(dyn_attr)
+                            if math.isfinite(d_val) and d_val > 0.0:
+                                cur_velocity = max(
+                                    1, min(127, round(d_val * 90.0 / 100.0))
+                                )
+                        except ValueError:
+                            pass
                     continue
 
                 if tag == "direction":
                     sound_el = _child(child, "sound")
-                    if sound_el is not None and p_idx == 0:
-                        tempo_attr = sound_el.attrib.get("tempo")
-                        if tempo_attr is not None:
+                    has_sound_dynamics = False
+                    if sound_el is not None:
+                        if p_idx == 0:
+                            tempo_attr = sound_el.attrib.get("tempo")
+                            if tempo_attr is not None:
+                                try:
+                                    t_val = float(tempo_attr)
+                                    if math.isfinite(t_val) and t_val > 0.0:
+                                        tempo_marks.append((round(cursor, 6), t_val))
+                                        report.add_converted(
+                                            f"tempo:{t_val:.2f}@beat={cursor:.2f}"
+                                        )
+                                except ValueError:
+                                    pass
+                        dyn_attr = sound_el.attrib.get("dynamics")
+                        if dyn_attr is not None:
                             try:
-                                t_val = float(tempo_attr)
-                                if math.isfinite(t_val) and t_val > 0.0:
-                                    tempo_marks.append((round(cursor, 6), t_val))
-                                    report.add_converted(
-                                        f"tempo:{t_val:.2f}@beat={cursor:.2f}"
+                                d_val = float(dyn_attr)
+                                if math.isfinite(d_val) and d_val > 0.0:
+                                    cur_velocity = max(
+                                        1, min(127, round(d_val * 90.0 / 100.0))
                                     )
+                                    has_sound_dynamics = True
                             except ValueError:
                                 pass
                     for dt in _children(child, "direction-type"):
@@ -1008,7 +1218,7 @@ def parse_musicxml(
                                             )
                                     except ValueError:
                                         pass
-                            elif sub_tag == "dynamics":
+                            elif sub_tag == "dynamics" and not has_sound_dynamics:
                                 for dyn in sub:
                                     dname = _local_tag(dyn.tag).lower()
                                     if dname in _DYNAMIC_VELOCITY:
@@ -1087,12 +1297,32 @@ def parse_musicxml(
                     pitch_el = _child(child, "pitch")
                     unpitched_el = _child(child, "unpitched")
                     midi_pitch: int | None = None
-                    channel = 0
+                    fine_cents = 0.0
+                    inst_el = _child(child, "instrument")
+                    inst_id = inst_el.attrib.get("id") if inst_el is not None else None
+                    channel = (
+                        instrument_channels.get(inst_id, part_channel)
+                        if inst_id is not None
+                        else part_channel
+                    )
+                    note_vel = cur_velocity
+                    note_dyn_attr = child.attrib.get("dynamics")
+                    if note_dyn_attr is not None:
+                        try:
+                            nd_val = float(note_dyn_attr)
+                            if math.isfinite(nd_val) and nd_val > 0.0:
+                                note_vel = max(
+                                    1, min(127, round(nd_val * 90.0 / 100.0))
+                                )
+                        except ValueError:
+                            pass
                     if pitch_el is not None:
                         step = (_child_text(pitch_el, "step") or "C").upper()
                         alter_txt = _child_text(pitch_el, "alter")
                         octave_txt = _child_text(pitch_el, "octave") or "4"
-                        alter = round(float(alter_txt)) if alter_txt is not None else 0
+                        alter_float = float(alter_txt) if alter_txt is not None else 0.0
+                        alter = round(alter_float)
+                        fine_cents = round((alter_float - alter) * 100.0, 4)
                         octave = int(octave_txt)
                         midi_pitch = (
                             (octave + 1) * 12 + _STEP_TO_SEMITONE.get(step, 0) + alter
@@ -1170,8 +1400,9 @@ def parse_musicxml(
                                 pitch=midi_pitch,
                                 start_beat=round(max(0.0, note_start), 6),
                                 duration_beats=round(dur_beats, 6),
-                                velocity=cur_velocity,
+                                velocity=note_vel,
                                 channel=channel,
+                                fine_pitch_cents=fine_cents,
                             )
                             part_notes.append(new_note)
                             if "start" in tie_types:
@@ -1182,10 +1413,13 @@ def parse_musicxml(
                         cursor += dur_beats
                         max_cursor_in_measure = max(max_cursor_in_measure, cursor)
 
-            # Advance measure start by the active meter length (or actual cursor if longer).
-            measure_start_beat = max(
-                measure_start_beat + cur_bpb, max_cursor_in_measure
-            )
+            # Pickup/anacrusis measures advance by actual measure content instead of a full bar.
+            if is_pickup:
+                measure_start_beat = max_cursor_in_measure
+            else:
+                measure_start_beat = max(
+                    measure_start_beat + cur_bpb, max_cursor_in_measure
+                )
 
         part_notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
         parts_out[pname] = part_notes
@@ -1265,9 +1499,18 @@ def format_musicxml(
 
     part_list = ET.SubElement(root, "part-list")
     part_items = list(score.parts.items()) or [("Part 1", [])]
-    for idx, (pname, _) in enumerate(part_items, start=1):
+    part_channels_list: list[list[int]] = []
+    for idx, (pname, raw_notes) in enumerate(part_items, start=1):
         sp = ET.SubElement(part_list, "score-part", {"id": f"P{idx}"})
         ET.SubElement(sp, "part-name").text = pname
+        p_channels = sorted({int(n.channel) for n in raw_notes}) or [0]
+        part_channels_list.append(p_channels)
+        for ch in p_channels:
+            inst_id = f"P{idx}-I{ch + 1}"
+            si = ET.SubElement(sp, "score-instrument", {"id": inst_id})
+            ET.SubElement(si, "instrument-name").text = pname
+            mi = ET.SubElement(sp, "midi-instrument", {"id": inst_id})
+            ET.SubElement(mi, "midi-channel").text = str(ch + 1)
 
     measures = _measure_boundaries(score)
     tempo_by_bar = _extract_tempo_changes(score)
@@ -1276,29 +1519,18 @@ def format_musicxml(
 
     for p_idx, (pname, raw_notes) in enumerate(part_items, start=1):
         part_el = ET.SubElement(root, "part", {"id": f"P{p_idx}"})
-        # Check for expressive fields not representable in plain MusicXML.
-        for n in raw_notes:
-            if (
-                abs(n.fine_pitch_cents) > 1e-6
-                and "fine_pitch_cents" not in seen_export_issues
-            ):
-                seen_export_issues.add("fine_pitch_cents")
-                report.add_dropped(
-                    "expression",
-                    "fine_pitch_cents",
-                    "Microtonal fine_pitch_cents is omitted in standard MusicXML export.",
-                )
-            if n.expression is not None and "note_expression" not in seen_export_issues:
-                seen_export_issues.add("note_expression")
-                report.add_dropped(
-                    "expression",
-                    "NoteExpression",
-                    "Per-note MPE expression curves are omitted in MusicXML export.",
-                )
+        p_channels = part_channels_list[p_idx - 1]
+        is_percussion_part = p_channels == [9]
+        _audit_unsupported_note_fields(
+            raw_notes,
+            format_kind="musicxml",
+            report=report,
+            seen=seen_export_issues,
+        )
 
         # Pre-slice notes across bar boundaries with tie flags.
-        # Each entry: (start_tick_in_measure, dur_tick, pitch, tie_start, tie_stop)
-        per_measure: list[list[tuple[int, int, int, bool, bool]]] = [
+        # Each entry: (start_tick_in_measure, dur_tick, pitch, velocity, channel, fine_pitch_cents, tie_start, tie_stop)
+        per_measure: list[list[tuple[int, int, int, int, int, float, bool, bool]]] = [
             [] for _ in range(len(measures))
         ]
         for note in raw_notes:
@@ -1319,11 +1551,21 @@ def format_musicxml(
                 tie_stop = s_idx > 0
                 tie_start = s_idx < len(spans) - 1
                 per_measure[m_idx].append(
-                    (st_tick, dur_tick, note.pitch, tie_start, tie_stop)
+                    (
+                        st_tick,
+                        dur_tick,
+                        note.pitch,
+                        note.velocity,
+                        note.channel,
+                        float(note.fine_pitch_cents),
+                        tie_start,
+                        tie_stop,
+                    )
                 )
 
         active_key = key_by_bar.get(0, Key("C", "major"))
         prev_meter: tuple[int, int] | None = None
+        cur_emitted_vel: int | None = None
 
         for m_idx, _m_start, m_len, num, den in measures:
             m_el = ET.SubElement(part_el, "measure", {"number": str(m_idx + 1)})
@@ -1339,7 +1581,9 @@ def format_musicxml(
                     ET.SubElement(attr_el, "divisions").text = str(div)
                 if m_idx == 0 or m_idx in key_by_bar:
                     active_key = key_by_bar.get(m_idx, active_key)
-                    fifths, kmode = _key_to_fifths(active_key)
+                    fifths, kmode = _key_to_fifths(
+                        active_key, report=report if p_idx == 1 else None
+                    )
                     k_el = ET.SubElement(attr_el, "key")
                     ET.SubElement(k_el, "fifths").text = str(fifths)
                     ET.SubElement(k_el, "mode").text = kmode
@@ -1350,7 +1594,9 @@ def format_musicxml(
                     prev_meter = (num, den)
                 if m_idx == 0:
                     clef_el = ET.SubElement(attr_el, "clef")
-                    ET.SubElement(clef_el, "sign").text = "G"
+                    ET.SubElement(clef_el, "sign").text = (
+                        "percussion" if is_percussion_part else "G"
+                    )
                     ET.SubElement(clef_el, "line").text = "2"
 
             if p_idx == 1 and m_idx in tempo_by_bar:
@@ -1374,7 +1620,16 @@ def format_musicxml(
             prev_start_tick = -1
             prev_dur_tick = -1
 
-            for st_tick, dur_tick, pitch, tie_start, tie_stop in events:
+            for (
+                st_tick,
+                dur_tick,
+                pitch,
+                vel,
+                ch,
+                fine_cents,
+                tie_start,
+                tie_stop,
+            ) in events:
                 if st_tick == prev_start_tick and dur_tick == prev_dur_tick:
                     is_chord = True
                 else:
@@ -1397,7 +1652,21 @@ def format_musicxml(
                         )
                         cursor_tick = st_tick
 
-                n_el = ET.SubElement(m_el, "note")
+                if not is_chord and vel != cur_emitted_vel:
+                    vel_pct = f"{(vel / 90.0) * 100.0:.2f}".rstrip("0").rstrip(".")
+                    d_el = ET.SubElement(m_el, "direction", {"placement": "below"})
+                    dt_el = ET.SubElement(d_el, "direction-type")
+                    dyns_el = ET.SubElement(dt_el, "dynamics")
+                    ET.SubElement(dyns_el, _velocity_to_dynamic(vel))
+                    ET.SubElement(d_el, "sound", {"dynamics": vel_pct})
+                    cur_emitted_vel = vel
+
+                note_attrib: dict[str, str] = {}
+                if is_chord and vel != cur_emitted_vel:
+                    note_attrib["dynamics"] = f"{(vel / 90.0) * 100.0:.2f}".rstrip(
+                        "0"
+                    ).rstrip(".")
+                n_el = ET.SubElement(m_el, "note", note_attrib)
                 if is_chord:
                     ET.SubElement(n_el, "chord")
                 step, alter, octave = _midi_to_step_alter_octave(
@@ -1405,14 +1674,22 @@ def format_musicxml(
                 )
                 p_el = ET.SubElement(n_el, "pitch")
                 ET.SubElement(p_el, "step").text = step
-                if alter != 0:
-                    ET.SubElement(p_el, "alter").text = str(alter)
+                total_alter = float(alter) + fine_cents / 100.0
+                if abs(total_alter) > 1e-6:
+                    if abs(fine_cents) > 1e-6:
+                        ET.SubElement(p_el, "alter").text = f"{total_alter:.4f}".rstrip(
+                            "0"
+                        ).rstrip(".")
+                    else:
+                        ET.SubElement(p_el, "alter").text = str(alter)
                 ET.SubElement(p_el, "octave").text = str(octave)
                 ET.SubElement(n_el, "duration").text = str(dur_tick)
                 if tie_stop:
                     ET.SubElement(n_el, "tie", {"type": "stop"})
                 if tie_start:
                     ET.SubElement(n_el, "tie", {"type": "start"})
+                if len(p_channels) > 1:
+                    ET.SubElement(n_el, "instrument", {"id": f"P{p_idx}-I{ch + 1}"})
                 ntype, ndotted = _ticks_to_note_type(dur_tick, div)
                 if ntype is not None:
                     ET.SubElement(n_el, "type").text = ntype
@@ -1701,6 +1978,8 @@ def parse_abc(abc_text: str) -> tuple[ScoreData, InterchangeReport]:
     class _VoiceState:
         name: str
         cursor: float = 0.0
+        measure_start_cursor: float = 0.0
+        max_cursor_in_measure: float = 0.0
         bar_idx: int = 0
         meter: tuple[int, int] = (4, 4)
         unit: Fraction = Fraction(1, 8)
@@ -1834,6 +2113,17 @@ def parse_abc(abc_text: str) -> tuple[ScoreData, InterchangeReport]:
                 pos = m_gc.end()
                 continue
 
+            # Voice overlay '&' resets cursor to the start of the current measure
+            if ch == "&":
+                vs.max_cursor_in_measure = max(vs.max_cursor_in_measure, vs.cursor)
+                vs.cursor = vs.measure_start_cursor
+                vs.bar_acc.clear()
+                vs.last_chord_indices = []
+                vs.pending_broken = None
+                vs.tuplet_remaining = 0
+                pos += 1
+                continue
+
             # Barlines
             m_bar = _ABC_BARLINE_RE.match(line, pos)
             if m_bar:
@@ -1845,6 +2135,9 @@ def parse_abc(abc_text: str) -> tuple[ScoreData, InterchangeReport]:
                         bar_tok,
                         "ABC repeat barlines are not unrolled during linear import.",
                     )
+                vs.cursor = max(vs.cursor, vs.max_cursor_in_measure)
+                vs.measure_start_cursor = vs.cursor
+                vs.max_cursor_in_measure = vs.cursor
                 vs.bar_acc.clear()
                 if vs.cursor > 1e-9:
                     vs.bar_idx += 1
@@ -1911,26 +2204,25 @@ def parse_abc(abc_text: str) -> tuple[ScoreData, InterchangeReport]:
                 pos += 1
                 continue
 
-            # Chord stack [CEG]2
+            # Chord stack [CEG]2 (supports per-note inner durations like [C2E4])
             m_ch = _ABC_CHORD_RE.match(line, pos)
             if m_ch:
                 inner = m_ch.group(1)
                 outer_dur = _parse_abc_duration(m_ch.group(2))
                 chord_notes_raw = list(_ABC_NOTE_RE.finditer(inner))
                 if chord_notes_raw:
-                    # Use first note's inner duration * outer duration
-                    first_inner_dur = _parse_abc_duration(chord_notes_raw[0].group(4))
-                    dur_frac = first_inner_dur * outer_dur * vs.unit * 4
+                    tup_mult = Fraction(1, 1)
                     if vs.tuplet_remaining > 0:
-                        dur_frac *= vs.tuplet_factor
+                        tup_mult = vs.tuplet_factor
                         vs.tuplet_remaining -= 1
-                    dur_beats = float(dur_frac)
+                    broken_mult = 1.0
                     if vs.pending_broken is not None:
-                        dur_beats *= 0.5 if vs.pending_broken == ">" else 1.5
+                        broken_mult = 0.5 if vs.pending_broken == ">" else 1.5
                         vs.pending_broken = None
 
+                    first_dur_beats = 0.0
                     new_indices: list[int] = []
-                    for nm in chord_notes_raw:
+                    for c_idx, nm in enumerate(chord_notes_raw):
                         midi_p = _abc_note_to_midi(
                             nm.group(1),
                             nm.group(2),
@@ -1938,13 +2230,20 @@ def parse_abc(abc_text: str) -> tuple[ScoreData, InterchangeReport]:
                             vs.key_acc,
                             vs.bar_acc,
                         )
+                        inner_dur = _parse_abc_duration(nm.group(4))
+                        note_dur_beats = (
+                            float(inner_dur * outer_dur * vs.unit * 4 * tup_mult)
+                            * broken_mult
+                        )
+                        if c_idx == 0:
+                            first_dur_beats = note_dur_beats
                         if midi_p in vs.active_ties:
                             prev_idx = vs.active_ties.pop(midi_p)
                             prev_n = vs.notes[prev_idx]
                             vs.notes[prev_idx] = prev_n.model_copy(
                                 update={
                                     "duration_beats": round(
-                                        prev_n.duration_beats + dur_beats, 6
+                                        prev_n.duration_beats + note_dur_beats, 6
                                     )
                                 }
                             )
@@ -1954,14 +2253,15 @@ def parse_abc(abc_text: str) -> tuple[ScoreData, InterchangeReport]:
                                 NoteEvent(
                                     pitch=midi_p,
                                     start_beat=round(vs.cursor, 6),
-                                    duration_beats=round(max(1e-3, dur_beats), 6),
+                                    duration_beats=round(max(1e-3, note_dur_beats), 6),
                                     velocity=90,
                                     channel=0,
                                 )
                             )
                             new_indices.append(len(vs.notes) - 1)
                     vs.last_chord_indices = new_indices
-                    vs.cursor += dur_beats
+                    vs.cursor += first_dur_beats
+                    vs.max_cursor_in_measure = max(vs.max_cursor_in_measure, vs.cursor)
                 pos = m_ch.end()
                 continue
 
@@ -1983,6 +2283,7 @@ def parse_abc(abc_text: str) -> tuple[ScoreData, InterchangeReport]:
                 vs.pending_broken = None
                 vs.last_chord_indices = []
                 vs.cursor += dur_beats
+                vs.max_cursor_in_measure = max(vs.max_cursor_in_measure, vs.cursor)
                 pos = m_rest.end()
                 continue
 
@@ -2028,6 +2329,7 @@ def parse_abc(abc_text: str) -> tuple[ScoreData, InterchangeReport]:
                     )
                     vs.last_chord_indices = [len(vs.notes) - 1]
                 vs.cursor += dur_beats
+                vs.max_cursor_in_measure = max(vs.max_cursor_in_measure, vs.cursor)
                 pos = m_note.end()
                 continue
 
@@ -2143,6 +2445,7 @@ def format_abc(
     bpm_str = f"{tempo_by_bar.get(0, score.bpm):.2f}".rstrip("0").rstrip(".")
     lines.append(f"Q:1/4={bpm_str}")
     lines.append(f"K:{_format_abc_key(first_key)}")
+    _key_to_fifths(first_key, report=report)
 
     part_items = list(score.parts.items()) or [("Part 1", [])]
     multi_voice = len(part_items) > 1
@@ -2153,17 +2456,12 @@ def format_abc(
             safe_name = pname.replace('"', "'")
             lines.append(f'V:{p_idx} name="{safe_name}"')
 
-        for n in raw_notes:
-            if (
-                abs(n.fine_pitch_cents) > 1e-6
-                and "fine_pitch_cents" not in seen_export_issues
-            ):
-                seen_export_issues.add("fine_pitch_cents")
-                report.add_dropped(
-                    "expression",
-                    "fine_pitch_cents",
-                    "Microtonal fine_pitch_cents is omitted in ABC export.",
-                )
+        _audit_unsupported_note_fields(
+            raw_notes,
+            format_kind="abc",
+            report=report,
+            seen=seen_export_issues,
+        )
 
         # Slice notes across barlines with tie flags.
         per_measure: list[list[tuple[float, float, int, bool]]] = [
@@ -2196,6 +2494,8 @@ def format_abc(
             if m_idx > 0 and m_idx in key_by_bar:
                 active_key = key_by_bar[m_idx]
                 prefix_tokens.append(f"[K:{_format_abc_key(active_key)}]")
+                if p_idx == 1:
+                    _key_to_fifths(active_key, report=report)
             if p_idx == 1 and m_idx > 0 and m_idx in tempo_by_bar:
                 tb = f"{tempo_by_bar[m_idx]:.2f}".rstrip("0").rstrip(".")
                 prefix_tokens.append(f"[Q:1/4={tb}]")
@@ -2203,53 +2503,74 @@ def format_abc(
             key_acc = _key_accidental_map(active_key)
             fifths_now, _ = _key_to_fifths(active_key)
             prefer_flats = fifths_now < 0
-            bar_acc: dict[tuple[str, int], int] = {}
 
-            # Group simultaneous events by start offset (rounded to 1/64 beat).
-            grouped: dict[int, list[tuple[float, float, int, bool]]] = {}
+            # Group simultaneous events with matching (start, duration, tie_out)
+            # into chords, and split unequal-duration chords or overlapping notes
+            # into ABC v2.1 voice overlays ('&') within the measure.
+            chord_groups: dict[
+                tuple[int, int, bool], list[tuple[float, float, int, bool]]
+            ] = {}
             for ev in per_measure[m_idx]:
-                bucket = round(ev[0] * 64)
-                grouped.setdefault(bucket, []).append(ev)
+                gkey = (round(ev[0] * 64), round(ev[1] * 64), bool(ev[3]))
+                chord_groups.setdefault(gkey, []).append(ev)
 
-            tokens: list[str] = list(prefix_tokens)
-            cursor = 0.0
-            for bucket in sorted(grouped):
-                evs = sorted(grouped[bucket], key=lambda x: x[2])
-                ev_start = evs[0][0]
-                if ev_start > cursor + 1e-4:
-                    gap = ev_start - cursor
-                    tokens.append(f"z{_format_abc_duration(gap, unit_beats)}")
-                    cursor = ev_start
-                elif ev_start < cursor - 1e-4 and "overlap" not in seen_export_issues:
-                    seen_export_issues.add("overlap")
-                    report.add_approximated(
-                        "polyphony",
-                        "overlapping_notes",
-                        "Overlapping notes within a single ABC voice were serialized sequentially.",
-                    )
-                ev_dur = min(e[1] for e in evs)
-                tie_suffix = "-" if any(e[3] for e in evs) else ""
-                dur_tok = _format_abc_duration(ev_dur, unit_beats)
-                if len(evs) == 1:
-                    p_tok = _format_abc_pitch(
-                        evs[0][2], key_acc, bar_acc, prefer_flats=prefer_flats
-                    )
-                    tokens.append(f"{p_tok}{dur_tok}{tie_suffix}")
-                else:
-                    inner = "".join(
-                        _format_abc_pitch(
-                            e[2], key_acc, bar_acc, prefer_flats=prefer_flats
+            ordered_groups = [
+                sorted(chord_groups[k], key=lambda x: x[2])
+                for k in sorted(chord_groups, key=lambda k: (k[0], -k[1], k[2]))
+            ]
+            lanes: list[list[list[tuple[float, float, int, bool]]]] = []
+            lane_ends: list[float] = []
+            for grp in ordered_groups:
+                ev_start = grp[0][0]
+                ev_end = ev_start + grp[0][1]
+                placed = False
+                for l_idx, l_end in enumerate(lane_ends):
+                    if ev_start >= l_end - 1e-4:
+                        lanes[l_idx].append(grp)
+                        lane_ends[l_idx] = ev_end
+                        placed = True
+                        break
+                if not placed:
+                    lanes.append([grp])
+                    lane_ends.append(ev_end)
+
+            if not lanes:
+                lanes = [[]]
+
+            lane_strs: list[str] = []
+            for l_idx, lane_groups in enumerate(lanes):
+                bar_acc: dict[tuple[str, int], int] = {}
+                tokens: list[str] = list(prefix_tokens) if l_idx == 0 else []
+                cursor = 0.0
+                for evs in lane_groups:
+                    ev_start = evs[0][0]
+                    if ev_start > cursor + 1e-4:
+                        gap = ev_start - cursor
+                        tokens.append(f"z{_format_abc_duration(gap, unit_beats)}")
+                        cursor = ev_start
+                    ev_dur = evs[0][1]
+                    tie_suffix = "-" if evs[0][3] else ""
+                    dur_tok = _format_abc_duration(ev_dur, unit_beats)
+                    if len(evs) == 1:
+                        p_tok = _format_abc_pitch(
+                            evs[0][2], key_acc, bar_acc, prefer_flats=prefer_flats
                         )
-                        for e in evs
-                    )
-                    tokens.append(f"[{inner}]{dur_tok}{tie_suffix}")
-                cursor += ev_dur
+                        tokens.append(f"{p_tok}{dur_tok}{tie_suffix}")
+                    else:
+                        inner = "".join(
+                            _format_abc_pitch(
+                                e[2], key_acc, bar_acc, prefer_flats=prefer_flats
+                            )
+                            for e in evs
+                        )
+                        tokens.append(f"[{inner}]{dur_tok}{tie_suffix}")
+                    cursor += ev_dur
+                if cursor < m_len - 1e-4:
+                    rem = m_len - cursor
+                    tokens.append(f"z{_format_abc_duration(rem, unit_beats)}")
+                lane_strs.append(" ".join(tokens))
 
-            if cursor < m_len - 1e-4:
-                rem = m_len - cursor
-                tokens.append(f"z{_format_abc_duration(rem, unit_beats)}")
-
-            bar_strs.append(" ".join(tokens))
+            bar_strs.append(" & ".join(lane_strs))
 
         lines.append(" | ".join(bar_strs) + " |]")
         report.add_converted(f"part:{pname} ({len(raw_notes)} notes)")

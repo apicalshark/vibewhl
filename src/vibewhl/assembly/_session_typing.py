@@ -74,6 +74,9 @@ class _SessionMixinHost:
     _collect_modulation_entries: Any
     _commit_bounced_track_in_place: Any
     _ensure_frozen_tracks_fresh: Any
+    _format_auto_flags_text: Any
+    _format_instrument_text: Any
+    _format_sends_text: Any
     _fx_curves_for: Any
     _fx_stage_details: Any
     _fx_stage_names: Any

@@ -410,6 +410,54 @@ class _SessionInspectMixin(_SessionMixinHost):
         return owner
 
     @staticmethod
+    def _format_instrument_text(
+        inst_name: str | None,
+        inst_details: dict[str, Any] | None,
+    ) -> str:
+        if not inst_name:
+            return ""
+        if isinstance(inst_details, Mapping):
+            preset = inst_details.get("preset") or inst_details.get("wavetable")
+            if isinstance(preset, str) and preset:
+                return f" inst={inst_name}({preset})"
+        return f" inst={inst_name}"
+
+    @staticmethod
+    def _format_sends_text(sends: Any) -> str:
+        if not sends:
+            return ""
+        parts: list[str] = []
+        if isinstance(sends, Mapping):
+            for key, val in sends.items():
+                if isinstance(val, Mapping):
+                    tgt = val.get("target", key)
+                    gain = val.get("gain_db", 0.0)
+                    tag = "pre" if val.get("pre_fader") else ""
+                    sc = ",sc" if val.get("sidechain_only") else ""
+                    suffix = f"({tag}{sc})".replace("(,", "(") if (tag or sc) else ""
+                    parts.append(f"{tgt}:{float(gain):+.1f}dB{suffix}")
+                else:
+                    parts.append(f"{key}:{float(val):+.1f}dB")
+        elif isinstance(sends, Sequence) and not isinstance(sends, (str, bytes)):
+            for val in sends:
+                if isinstance(val, Mapping):
+                    tgt = val.get("target", "")
+                    gain = val.get("gain_db", 0.0)
+                    parts.append(f"{tgt}:{float(gain):+.1f}dB")
+        return f" sends=[{', '.join(parts)}]" if parts else ""
+
+    @staticmethod
+    def _format_auto_flags_text(entry: Mapping[str, Any]) -> str:
+        flags: list[str] = []
+        if entry.get("has_volume_automation"):
+            flags.append("vol")
+        if entry.get("has_pan_automation"):
+            flags.append("pan")
+        if entry.get("has_width_automation"):
+            flags.append("width")
+        return f" auto=[{','.join(flags)}]" if flags else ""
+
+    @staticmethod
     def _stage_param_aliases(stage: Any, canon: str) -> list[str]:
         alias_map = _PARAM_ALIASES.get(
             getattr(stage, "method_name", None) or getattr(stage, "name", ""), {}

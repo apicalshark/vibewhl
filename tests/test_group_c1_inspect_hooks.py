@@ -89,9 +89,9 @@ def test_session_inspect_includes_modulators_master_strip_and_canonical_is_froze
     assert info["modulators"]["wobble"]["class"] == "LFO"
     assert info["modulations"][0]["source_name"] == "wobble"
     assert info["modulations"][0]["source"] == "LFO"
-    # Canonical is_frozen, no duplicate frozen key
+    # Canonical is_frozen preserved alongside backward-compatible frozen key
     assert "is_frozen" in info["tracks"]["lead"]
-    assert "frozen" not in info["tracks"]["lead"]
+    assert info["tracks"]["lead"]["frozen"] == info["tracks"]["lead"]["is_frozen"]
 
     txt = s.inspect_text()
     assert "Modulators: wobble(LFO)" in txt

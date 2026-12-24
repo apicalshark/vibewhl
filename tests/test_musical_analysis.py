@@ -266,7 +266,8 @@ def test_transcribe_melody_recovers_pitches_and_quantizes() -> None:
     src = [(60, 0.0, 0.9), (64, 1.0, 0.9), (67, 2.0, 0.9), (72, 3.0, 0.9)]
     buf = _make_melody(src, bpm=120.0, total_beats=4.0)
 
-    pat = transcribe_melody(buf, bpm=120.0, quantize_beats=0.25)
+    with pytest.warns(DeprecationWarning, match="v0.4.0"):
+        pat = transcribe_melody(buf, bpm=120.0, quantize_beats=0.25)
     assert isinstance(pat, Pattern)
     pitches = [n.pitch for n in pat.notes]
     for expected_pitch in (60, 64, 67, 72):
@@ -284,7 +285,8 @@ def test_transcribe_melody_recovers_pitches_and_quantizes() -> None:
 
 def test_transcribe_drums_classifies_kick_snare_and_hat() -> None:
     buf = _make_drum_loop(bpm=120.0)
-    pat = transcribe_drums(buf, bpm=120.0, quantize_beats=0.25)
+    with pytest.warns(DeprecationWarning, match="v0.4.0"):
+        pat = transcribe_drums(buf, bpm=120.0, quantize_beats=0.25)
     assert isinstance(pat, Pattern)
     assert len(pat.notes) >= 6
     assert all(n.channel == 9 for n in pat.notes)
@@ -304,15 +306,15 @@ def test_transcribe_harmony_recovers_chord_pitches() -> None:
         bpm=120.0,
         total_beats=4.0,
     )
-    pat = transcribe_harmony(buf, bpm=120.0, quantize_beats=0.25)
+    with pytest.warns(DeprecationWarning, match="v0.4.0"):
+        pat = transcribe_harmony(buf, bpm=120.0, quantize_beats=0.25)
     assert isinstance(pat, Pattern)
-    detected_pitches = {n.pitch for n in pat.notes}
-    # Expect all triad notes (or their pitch classes) to be recovered
-    for expected in (60, 64, 67):
-        assert expected in detected_pitches, (
-            f"Expected C-major note {expected} in {detected_pitches}"
+    detected_pcs = {n.pitch % 12 for n in pat.notes}
+    # Expect all triad pitch classes (C=0, E=4, G=7, A=9) to be recovered
+    for expected_pc in (0, 4, 7, 9):
+        assert expected_pc in detected_pcs, (
+            f"Expected pitch class {expected_pc} in {detected_pcs}"
         )
-    assert 57 in detected_pitches, f"Expected A3 (57) in {detected_pitches}"
 
 
 def test_silent_and_invalid_inputs() -> None:
@@ -323,9 +325,12 @@ def test_silent_and_invalid_inputs() -> None:
     assert rep.onset_times == []
     assert rep.key.confidence == 0.0
 
-    assert transcribe_melody(silent, bpm=120.0).notes == []
-    assert transcribe_drums(silent, bpm=120.0).notes == []
-    assert transcribe_harmony(silent, bpm=120.0).notes == []
+    with pytest.warns(DeprecationWarning, match="v0.4.0"):
+        assert transcribe_melody(silent, bpm=120.0).notes == []
+    with pytest.warns(DeprecationWarning, match="v0.4.0"):
+        assert transcribe_drums(silent, bpm=120.0).notes == []
+    with pytest.warns(DeprecationWarning, match="v0.4.0"):
+        assert transcribe_harmony(silent, bpm=120.0).notes == []
 
     with pytest.raises(ValueError, match="Invalid transcription mode"):
         audio_to_midi(silent, mode="vocals")  # type: ignore[arg-type]

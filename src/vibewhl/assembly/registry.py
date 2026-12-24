@@ -337,6 +337,7 @@ def _matches(entry: dict[str, Any], query: str) -> bool:
             " ".join(str(t) for t in entry.get("tags", [])),
             " ".join(preset_tag_tokens),
             " ".join(str(p) for p in entry.get("presets", [])),
+            " ".join(str(p) for p in entry.get("qualified_presets", [])),
             str(entry.get("category", "")),
             str(entry.get("description", "")),
         ]
@@ -495,10 +496,8 @@ class InstrumentRegistry:
         drum_tags = sorted(
             {t for meta in DRUM_PRESETS.values() for t in (meta.tags or ())}
         )
-        drum_presets_qualified = [
-            f"drum_kit:{pid}" if meta.category in ("fx", "texture") else pid
-            for pid, meta in sorted(DRUM_PRESETS.items())
-        ]
+        drum_presets_bare = sorted(DRUM_PRESETS)
+        drum_presets_qualified = [f"drum_kit:{pid}" for pid in drum_presets_bare]
         studio_methods = sorted(
             m
             for m in dir(StudioBundle)
@@ -515,7 +514,7 @@ class InstrumentRegistry:
             for preset, dsp in sorted(SYNTH_PRESETS.items())
         }
         sfx_preset_params = {
-            f"faust_sfx:{preset}": parse_faust_hsliders(dsp)
+            preset: parse_faust_hsliders(dsp)
             for preset, dsp in sorted(SFX_PRESETS.items())
         }
         world_preset_tags = {
@@ -788,7 +787,8 @@ class InstrumentRegistry:
                 "category": "drums",
                 "namespace": "drum_kit",
                 "tags": ["drums", *drum_tags],
-                "presets": drum_presets_qualified,
+                "presets": drum_presets_bare,
+                "qualified_presets": drum_presets_qualified,
                 "capabilities": _derive_capabilities(DrumKit.render),
                 "parameters": param_meta(DrumKit.__init__, specs=drum_specs),
                 "render_parameters": param_meta(
@@ -966,7 +966,8 @@ class InstrumentRegistry:
                 "category": "sfx",
                 "namespace": "faust_sfx",
                 "tags": ["faust", "one-shot", "sfx"],
-                "presets": [f"faust_sfx:{p}" for p in sorted(SFX_PRESETS)],
+                "presets": sorted(SFX_PRESETS),
+                "qualified_presets": [f"faust_sfx:{p}" for p in sorted(SFX_PRESETS)],
                 "preset_parameters": sfx_preset_params,
                 "capabilities": _derive_capabilities(SFX.render),
                 "parameters": param_meta(
@@ -978,7 +979,7 @@ class InstrumentRegistry:
                     extra_ranges={"duration_seconds": (0.0, None)},
                 ),
                 "render_kind": "one_shot",
-                "description": "Procedural Faust one-shot SFX (risers, impacts, drops) under namespace 'faust_sfx:'.",
+                "description": "Procedural Faust one-shot SFX (risers, impacts, drops); bare preset IDs for SFX.render(), or 'faust_sfx:<preset>' with resolve_sfx().",
             },
             "Foley": {
                 "name": "Foley",
@@ -987,12 +988,13 @@ class InstrumentRegistry:
                 "category": "foley",
                 "namespace": "foley",
                 "tags": ["one-shot", "foley", "sfx"],
-                "presets": [f"foley:{p}" for p in sorted(FOLEY_PRESETS)],
+                "presets": sorted(FOLEY_PRESETS),
+                "qualified_presets": [f"foley:{p}" for p in sorted(FOLEY_PRESETS)],
                 "capabilities": _derive_capabilities(render_foley),
                 "parameters": [],
                 "render_parameters": param_meta(render_foley),
                 "render_kind": "one_shot",
-                "description": "Procedural cartoon/foley one-shots via render_foley(kind) under namespace 'foley:'.",
+                "description": "Procedural cartoon/foley one-shots via render_foley(kind); bare preset IDs or 'foley:<preset>' with resolve_sfx().",
             },
             "StudioBundle": {
                 "name": "StudioBundle",
@@ -1034,12 +1036,13 @@ class InstrumentRegistry:
                 "category": "sfx",
                 "namespace": "drum_kit",
                 "tags": ["drums", "sfx", "one-shot", "procedural"],
-                "presets": [f"drum_kit:{k}" for k in _DESIGN_SOUND_KINDS],
+                "presets": list(_DESIGN_SOUND_KINDS),
+                "qualified_presets": [f"drum_kit:{k}" for k in _DESIGN_SOUND_KINDS],
                 "capabilities": _derive_capabilities(design_sound),
                 "parameters": param_meta(design_sound),
                 "render_parameters": param_meta(design_sound),
                 "render_kind": "one_shot",
-                "description": "Custom procedural drum/SFX one-shot designer under namespace 'drum_kit:'.",
+                "description": "Custom procedural drum/SFX one-shot designer; bare kind names for design_sound(), or 'drum_kit:<kind>' with resolve_sfx().",
             },
             "render_kicker": {
                 "name": "render_kicker",
@@ -1083,7 +1086,8 @@ class InstrumentRegistry:
                 "category": "sfx",
                 "namespace": "sfxr",
                 "tags": ["sfx", "retro", "8-bit", "one-shot", "procedural"],
-                "presets": [f"sfxr:{p}" for p in _SFXR_PRESETS],
+                "presets": list(_SFXR_PRESETS),
+                "qualified_presets": [f"sfxr:{p}" for p in _SFXR_PRESETS],
                 "capabilities": _derive_capabilities(render_sfxr),
                 "parameters": param_meta(
                     render_sfxr,
@@ -1094,7 +1098,7 @@ class InstrumentRegistry:
                     extra_ranges={"duration_seconds": (0.0, None)},
                 ),
                 "render_kind": "one_shot",
-                "description": "Procedural retro 8-bit game SFX synthesizer under namespace 'sfxr:'.",
+                "description": "Procedural retro 8-bit game SFX synthesizer; bare preset IDs for render_sfxr(), or 'sfxr:<preset>' with resolve_sfx().",
             },
             "sms_synth": {
                 "name": "sms_synth",

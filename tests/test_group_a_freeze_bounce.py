@@ -82,16 +82,16 @@ def test_serialize_clip_pattern_clip_and_expression_fields() -> None:
     ser_b = serialize_clip(clip_b)
     assert ser_a["gain_db"] == -3.0
     assert ser_a["seed"] == 42
-    assert ser_a["track_lane"] == "lead"
+    assert "track_lane" not in ser_a  # non-audio metadata ignored by freeze hash
     assert ser_a["groove"] == "mpc_16_58"
     assert ser_a["follow_key"] is True
     assert ser_a["key_mode"] == "transpose"
     assert ser_a["midi_fx"] is not None
-    assert ser_a["notes"][0]["fine_pitch_cents"] == 12.5
-    assert ser_a["notes"][0]["slide"] is True
-    assert ser_a["notes"][0]["mod_x"] == 0.3
-    assert ser_a["pitch_bends"][0]["semitones"] == 1.5
-    assert ser_a["pitch_bends"][0]["bend_range"] == 2.0
+    assert ser_a["pattern"]["notes"][0]["fine_pitch_cents"] == 12.5
+    assert ser_a["pattern"]["notes"][0]["slide"] is True
+    assert ser_a["pattern"]["notes"][0]["mod_x"] == 0.3
+    assert ser_a["pattern"]["pitch_bends"][0]["semitones"] == 1.5
+    assert ser_a["pattern"]["pitch_bends"][0]["bend_range"] == 2.0
     assert ser_a != ser_b
 
 

@@ -503,6 +503,25 @@ class _SessionValidationMixin(_SessionMixinHost):
                     message=f"Modulation route for '{route.target}' has no source.",
                     hint="Provide an LFO, EnvelopeFollower, ADSRModulator, MacroKnob, or AutomationLane.",
                 )
+            else:
+                from vibewhl.core.modulation import MacroKnob, MacroRouteDisabledError
+
+                if isinstance(route.source, MacroKnob) and route.source.routes:
+                    try:
+                        route.source._find_route(route.target)
+                    except MacroRouteDisabledError:
+                        pass
+                    except KeyError:
+                        defined = ", ".join(repr(r.target) for r in route.source.routes)
+                        report.add_error(
+                            code="macro_route_mismatch",
+                            location=f"{location}.target",
+                            message=(
+                                f"MacroKnob '{route.source.name}' has no route matching "
+                                f"target '{route.target}'."
+                            ),
+                            hint=f"Match one of the MacroKnob routes ({defined}) or use a MacroKnob with no routes for raw [0, 1] control.",
+                        )
             if route.mode is not None and route.mode not in (
                 "add",
                 "replace",

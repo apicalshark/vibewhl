@@ -218,7 +218,7 @@ def test_static_faust_parser_parity_with_dawdreamer_all_presets(shard: int) -> N
 
     if shard == 0:
         assert set(synth_pp) == set(SYNTH_PRESETS)
-        assert set(sfx_pp) == {f"faust_sfx:{p}" for p in SFX_PRESETS}
+        assert set(sfx_pp) == set(SFX_PRESETS)
 
         synth_non_empty = [p for p, params in synth_pp.items() if params]
         assert len(synth_non_empty) == 74
@@ -237,7 +237,7 @@ def test_static_faust_parser_parity_with_dawdreamer_all_presets(shard: int) -> N
 
     for preset in sorted(SFX_PRESETS)[shard::_FAUST_PARITY_SHARDS]:
         compiled = SFX.parameter_specs(preset)
-        static = sfx_pp[f"faust_sfx:{preset}"]
+        static = sfx_pp[preset]
         assert set(static) == set(compiled), f"SFX preset '{preset}' keys mismatch"
         for param_name, spec in static.items():
             for field in ("default", "min", "max", "step"):

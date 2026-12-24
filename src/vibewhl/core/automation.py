@@ -32,6 +32,10 @@ def _warp_tension(t: np.ndarray, tension: float) -> np.ndarray:
     return np.power(np.clip(t, 0.0, 1.0), 2.0 ** (-2.0 * clamped))
 
 
+_EXP_LOG_FALLBACK_K: float = 4.0
+_EXP_LOG_FALLBACK_DENOM: float = float(np.expm1(_EXP_LOG_FALLBACK_K))
+
+
 def _eval_segment_values(
     t: np.ndarray,
     y0: float | np.ndarray,
@@ -39,7 +43,16 @@ def _eval_segment_values(
     curve: CurveType,
     tension: float,
 ) -> np.ndarray:
-    """Evaluate a single curve/tension mode over normalized progress ``t`` in ``[0, 1]``."""
+    """Evaluate a single curve/tension mode over normalized progress ``t`` in ``[0, 1]``.
+
+    For ``"exp"`` and ``"log"``, exact positive-ratio formulas are used whenever
+    ``y0 > 0`` and ``y1 > 0`` (and ``y0 != y1`` for ``"log"``). When either
+    endpoint is non-positive (e.g. ``0.0 -> 1.0``, ``-24.0 -> 0.0``, or
+    ``-1.0 -> +1.0``), normalized exponential shaping
+    ``s_exp(u) = (exp(k * u) - 1) / (exp(k) - 1)`` and its exact inverse
+    ``s_log(u) = log(1 + (exp(k) - 1) * u) / k`` are mapped onto
+    ``y0 + s(u) * (y1 - y0)`` so curves retain genuine non-linear curvature.
+    """
     if curve == "step":
         return np.broadcast_to(np.asarray(y0, dtype=np.float64), t.shape).copy()
 
@@ -57,13 +70,15 @@ def _eval_segment_values(
             y1_f = float(y1_arr)
             if y0_f > 0.0 and y1_f > 0.0:
                 return y0_f * np.power(y1_f / y0_f, u)
-            return y0_f + u * (y1_f - y0_f)
+            s_exp = np.expm1(_EXP_LOG_FALLBACK_K * u) / _EXP_LOG_FALLBACK_DENOM
+            return y0_f + s_exp * (y1_f - y0_f)
         pos = (y0_arr > 0.0) & (y1_arr > 0.0)
         safe_y0 = np.where(pos, y0_arr, 1.0)
         safe_y1 = np.where(pos, y1_arr, 1.0)
         exp_vals = safe_y0 * np.power(safe_y1 / safe_y0, u)
-        lin_vals = y0_arr + u * (y1_arr - y0_arr)
-        return np.where(pos, exp_vals, lin_vals)
+        s_exp = np.expm1(_EXP_LOG_FALLBACK_K * u) / _EXP_LOG_FALLBACK_DENOM
+        fallback_vals = y0_arr + s_exp * (y1_arr - y0_arr)
+        return np.where(pos, exp_vals, fallback_vals)
     if curve == "log":
         y0_arr = np.asarray(y0, dtype=np.float64)
         y1_arr = np.asarray(y1, dtype=np.float64)
@@ -74,15 +89,17 @@ def _eval_segment_values(
                 lin = y0_f + u * (y1_f - y0_f)
                 s = (np.log(lin) - np.log(y0_f)) / (np.log(y1_f) - np.log(y0_f))
                 return y0_f + s * (y1_f - y0_f)
-            return y0_f + u * (y1_f - y0_f)
+            s_log = np.log1p(_EXP_LOG_FALLBACK_DENOM * u) / _EXP_LOG_FALLBACK_K
+            return y0_f + s_log * (y1_f - y0_f)
         pos = (y0_arr > 0.0) & (y1_arr > 0.0) & (y0_arr != y1_arr)
         safe_y0 = np.where(pos, y0_arr, 1.0)
         safe_y1 = np.where(pos, y1_arr, 2.0)
         lin_safe = safe_y0 + u * (safe_y1 - safe_y0)
         s = (np.log(lin_safe) - np.log(safe_y0)) / (np.log(safe_y1) - np.log(safe_y0))
         log_vals = safe_y0 + s * (safe_y1 - safe_y0)
-        lin_vals = y0_arr + u * (y1_arr - y0_arr)
-        return np.where(pos, log_vals, lin_vals)
+        s_log = np.log1p(_EXP_LOG_FALLBACK_DENOM * u) / _EXP_LOG_FALLBACK_K
+        fallback_vals = y0_arr + s_log * (y1_arr - y0_arr)
+        return np.where(pos, log_vals, fallback_vals)
     return y0 + u * (y1 - y0)
 
 

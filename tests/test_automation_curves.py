@@ -117,25 +117,35 @@ def test_mixed_curve_and_tension_lane_evaluation() -> None:
 
 
 def test_exp_and_log_safe_fallback_across_zero() -> None:
-    """exp and log segments crossing zero or touching non-positive values never produce NaN/Inf."""
+    """exp and log segments crossing zero or touching non-positive values retain genuine non-linear curvature."""
     tl = Timeline(bpm=120.0, sample_rate=SAMPLE_RATE)
     n = tl.beats_to_samples(1.0) + 1
-    for curve in ("exp", "log"):
-        for y0, y1 in ((-1.0, 1.0), (0.0, 1.0), (1.0, 0.0), (-12.0, -3.0)):
-            lane = AutomationLane(
-                points=[
-                    AutomationPoint(0.0, y0, curve=curve, tension=-0.25),
-                    AutomationPoint(1.0, y1),
-                ],
-                curve="linear",
-            )
-            out = lane.evaluate(tl, n)
+    mid = n // 2
+    for y0, y1 in ((0.0, 1.0), (-24.0, 0.0), (-1.0, 1.0), (1.0, 0.0), (-12.0, -3.0)):
+        lin_mid = 0.5 * (y0 + y1)
+        exp_lane = AutomationLane(
+            points=[AutomationPoint(0.0, y0, curve="exp"), AutomationPoint(1.0, y1)],
+            curve="linear",
+        )
+        log_lane = AutomationLane(
+            points=[AutomationPoint(0.0, y0, curve="log"), AutomationPoint(1.0, y1)],
+            curve="linear",
+        )
+        out_exp = exp_lane.evaluate(tl, n)
+        out_log = log_lane.evaluate(tl, n)
+        for out in (out_exp, out_log):
             assert np.all(np.isfinite(out))
             assert out[0] == pytest.approx(y0, abs=1e-5)
             assert out[-1] == pytest.approx(y1, abs=1e-5)
             lo, hi = min(y0, y1), max(y0, y1)
             assert float(np.min(out)) >= lo - 1e-5
             assert float(np.max(out)) <= hi + 1e-5
+        if y1 > y0:
+            assert float(out_exp[mid]) < lin_mid - 1e-2 * (y1 - y0)
+            assert float(out_log[mid]) > lin_mid + 1e-2 * (y1 - y0)
+        else:
+            assert float(out_exp[mid]) > lin_mid + 1e-2 * (y0 - y1)
+            assert float(out_log[mid]) < lin_mid - 1e-2 * (y0 - y1)
 
 
 def test_exponential_filter_sweep_through_modulator_fxchain_and_automated_filter() -> (
