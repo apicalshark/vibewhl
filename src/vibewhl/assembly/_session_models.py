@@ -746,6 +746,7 @@ class MixVariant:
     master_chain: Any | None = None
     post_master_fx: Any | None = None
     bypass_mastering: bool | None = None
+    filename_template: str | None = None
 
 
 @dataclass(frozen=True)

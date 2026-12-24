@@ -1309,9 +1309,25 @@ def init(
     template: Annotated[
         str,
         typer.Option(
-            "-t", "--template", help="Starter template: house, ambient, or sfx."
+            "-t",
+            "--template",
+            help="Starter or genre template (use --list-templates to see all).",
         ),
     ] = "house",
+    from_source: Annotated[
+        Path | None,
+        typer.Option(
+            "--from",
+            help="Import source (.mid/.midi, .dawproject, or audio stem directory) to scaffold from.",
+        ),
+    ] = None,
+    list_templates_flag: Annotated[
+        bool,
+        typer.Option(
+            "--list-templates",
+            help="List all available offline starter and genre templates.",
+        ),
+    ] = False,
     force: Annotated[
         bool, typer.Option("-f", "--force", help="Overwrite existing files if present.")
     ] = False,
@@ -1319,10 +1335,44 @@ def init(
         bool, typer.Option("--json", help="Print structured JSON output.")
     ] = False,
 ) -> None:
-    """Scaffold an offline starter Session script."""
-    from vibewhl.cli_templates import scaffold_session
+    """Scaffold an offline starter Session script or import from MIDI/DAWproject/stems."""
+    from vibewhl.cli_templates import (
+        list_templates,
+        scaffold_from_source,
+        scaffold_session,
+    )
 
     use_json = _enable_json_if_requested(ctx, json_out)
+    if list_templates_flag:
+        entries = list_templates()
+        if use_json:
+            _emit_json({"templates": entries})
+            return
+        typer.echo("Available templates:")
+        for entry in entries:
+            typer.echo(
+                f"  {entry['name']:<15} [{entry['category']}] "
+                f"{entry['bpm']:g} BPM - {entry['description']}"
+            )
+        return
+
+    if from_source is not None:
+        info = scaffold_from_source(
+            from_source, directory, force=force, filename="song.py"
+        )
+        if use_json:
+            _emit_json(info)
+            return
+        typer.echo(
+            f"Scaffolded Session from {info['source_kind']} ({from_source}): {info['script_path']}"
+        )
+        for asset in info["assets"]:
+            typer.echo(f"  Asset: {asset}")
+        for warn in info["warnings"]:
+            typer.echo(f"  Warning: {warn}")
+        typer.echo(f"Next step: vibewhl render {info['script_path']}")
+        return
+
     script_path = scaffold_session(
         directory, template=template, force=force, filename="song.py"
     )
@@ -1469,9 +1519,11 @@ def _run_user_script(
 @app.command()
 def render(
     ctx: typer.Context,
-    script: Annotated[
-        Path,
-        typer.Argument(help="Path to a Python Session script to execute and render."),
+    scripts: Annotated[
+        list[Path],
+        typer.Argument(
+            help="Path(s) to one or more Python Session scripts to execute and render."
+        ),
     ],
     out: Annotated[
         Path | None,
@@ -1588,6 +1640,62 @@ def render(
     state = _get_cli_state(ctx)
     debug_active = state.debug or _env_debug_enabled()
 
+    if len(scripts) > 1:
+        from vibewhl.assembly.render_queue import RenderJob, RenderQueue
+        from vibewhl.core.errors import AssetNotFoundError
+
+        jobs: list[RenderJob] = []
+        for idx, sc in enumerate(scripts):
+            if not sc.exists() or not sc.is_file():
+                raise AssetNotFoundError(
+                    f"Script not found: {sc}",
+                    asset_path=str(sc),
+                )
+            job_out: Path | None = None
+            if out is not None:
+                job_out = out / f"{idx:02d}_{sc.stem}"
+            jobs.append(
+                RenderJob(
+                    script=sc,
+                    out=job_out,
+                    format=fmt or "wav",
+                    delivery_preset=delivery_preset,
+                    master_look=master_look,
+                    target_lufs=target_lufs,
+                    ceiling_dbtp=ceiling_dbtp,
+                    bypass_mastering=bypass_mastering,
+                    bus_stems=bus_stems,
+                    report=report,
+                    stem_diagnostics=stem_diagnostics,
+                    tail_mode=tail_mode,  # type: ignore[arg-type]
+                    sections=(
+                        True
+                        if all_sections
+                        else (
+                            tuple(s.strip() for s in sections.split(",") if s.strip())
+                            if sections is not None
+                            else None
+                        )
+                    ),
+                    dry_run=dry_run,
+                )
+            )
+        summary = RenderQueue(jobs).run(max_workers=1, dry_run=dry_run)
+        if use_json:
+            _emit_json(summary.to_dict())
+        else:
+            typer.echo(
+                f"Batch render complete: {summary.succeeded}/{summary.total} succeeded, {summary.failed} failed."
+            )
+            for res_item in summary.results:
+                typer.echo(
+                    f"  [{res_item.status}] {res_item.name}: {', '.join(res_item.outputs) or res_item.error or 'ok'}"
+                )
+        if not summary.ok:
+            raise typer.Exit(code=int(CLIExitCode.RUNTIME_ERROR))
+        return
+
+    script = scripts[0]
     if not script.exists() or not script.is_file():
         raise FileNotFoundError(f"Script not found: {script}")
 
@@ -1694,6 +1802,7 @@ def render(
 
     captured_bundles: list[RenderBundle] = []
     captured_reports: list[ValidationReport] = []
+    captured_dry_paths: list[str] = []
     original_render = Session.render
 
     def _validate_requested_tracks(session_obj: Session) -> None:
@@ -1757,8 +1866,25 @@ def render(
         if out is not None and out_is_file:
             target_file = out
         else:
+            from vibewhl.core._wildcards import sanitize_token_value
+
             base_dir = Path(out) if out is not None else Path(target_dir)
-            target_file = base_dir / f"mix.{norm_fmt.value}"
+            suffix_parts: list[str] = []
+            if section is not None:
+                suffix_parts.append(sanitize_token_value(section, default="section"))
+            if parsed_bars is not None:
+                b0 = f"{parsed_bars[0]:g}"
+                b1 = f"{parsed_bars[1]:g}"
+                suffix_parts.append(f"bars_{b0}-{b1}")
+            if parsed_tracks is not None:
+                t_slug = "_".join(
+                    sanitize_token_value(t, default="track") for t in parsed_tracks
+                )
+                suffix_parts.append(t_slug)
+            stem_label = (
+                f"mix_{'_'.join(suffix_parts)}" if suffix_parts else "mix"
+            )
+            target_file = base_dir / f"{stem_label}.{norm_fmt.value}"
         exported = export_buffer(preview_res.audio, target_file, format=norm_fmt)
         exported_path = Path(exported)
         bundle = RenderBundle(
@@ -1810,6 +1936,32 @@ def render(
             report_obj = original_render(session_obj, target_dir, **dry_kwargs)
             assert isinstance(report_obj, ValidationReport)
             captured_reports.append(report_obj)
+            # Compute resolved output paths for --dry-run preview (#41)
+            dest_root = Path(out) if out is not None else Path(target_dir)
+            if out is not None and out_is_file:
+                captured_dry_paths.append(str(out))
+            else:
+                captured_dry_paths.append(str(dest_root / f"mix.{norm_fmt.value}"))
+                for tname in session_obj.tracks:
+                    captured_dry_paths.append(str(dest_root / "stems" / f"{tname}.wav"))
+                if dry_kwargs.get("save_bus_stems"):
+                    for bname in session_obj.buses:
+                        captured_dry_paths.append(
+                            str(dest_root / "bus_stems" / f"{bname}.wav")
+                        )
+                if dry_kwargs.get("write_report"):
+                    captured_dry_paths.append(str(dest_root / "report.json"))
+                sec_opt = dry_kwargs.get("sections")
+                if sec_opt:
+                    sec_names = (
+                        [s.name for s in session_obj.playlist.sections.sections]
+                        if sec_opt is True
+                        else ([sec_opt] if isinstance(sec_opt, str) else list(sec_opt))
+                    )
+                    for sname in sec_names:
+                        captured_dry_paths.append(
+                            str(dest_root / "sections" / sname / f"mix.{norm_fmt.value}")
+                        )
             return report_obj
 
         if is_partial:
@@ -1960,6 +2112,7 @@ def render(
             dry_payload: dict[str, Any] = {
                 "script": str(script),
                 "dry_run": True,
+                "resolved_paths": captured_dry_paths,
                 **dry_report.to_dict(),
                 **dry_error_fields,
             }
@@ -1968,6 +2121,10 @@ def render(
             _emit_json(dry_payload)
         else:
             typer.echo(dry_report.summary())
+            if captured_dry_paths:
+                typer.echo("Resolved output paths:")
+                for rp in captured_dry_paths:
+                    typer.echo(f"  {rp}")
         if not dry_report.ok:
             raise typer.Exit(code=int(dry_exit_code))
         return
@@ -3499,6 +3656,51 @@ def export_dawproject_cmd(
     typer.echo(report.summary())
 
 
+@app.command("render-queue")
+def render_queue_cmd(
+    ctx: typer.Context,
+    manifest: Annotated[
+        Path,
+        typer.Argument(help="Path to a YAML or JSON render queue manifest file."),
+    ],
+    workers: Annotated[
+        int,
+        typer.Option("--workers", "-w", help="Number of isolated worker processes."),
+    ] = 1,
+    fail_fast: Annotated[
+        bool,
+        typer.Option("--fail-fast", help="Stop on first failed job."),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Validate all queued jobs without rendering."),
+    ] = False,
+    json_out: Annotated[
+        bool,
+        typer.Option("--json", help="Print structured JSON summary."),
+    ] = False,
+) -> None:
+    """Execute a declarative YAML/JSON batch render queue with isolated workers."""
+    from vibewhl.assembly.render_queue import RenderQueue
+
+    use_json = _enable_json_if_requested(ctx, json_out)
+    queue = RenderQueue.from_manifest(manifest)
+    summary = queue.run(max_workers=workers, fail_fast=fail_fast, dry_run=dry_run)
+    if use_json:
+        _emit_json(summary.to_dict())
+    else:
+        typer.echo(
+            f"Render queue complete: {summary.succeeded}/{summary.total} succeeded, {summary.failed} failed."
+        )
+        for item in summary.results:
+            detail = ", ".join(item.outputs) if item.outputs else (item.error or "ok")
+            typer.echo(
+                f"  [{item.status}] {item.name} ({item.duration_sec:.2f}s): {detail}"
+            )
+    if not summary.ok:
+        raise typer.Exit(code=int(CLIExitCode.RUNTIME_ERROR))
+
+
 @app.command("import-dawproject")
 def import_dawproject_cmd(
     ctx: typer.Context,
@@ -3514,6 +3716,19 @@ def import_dawproject_cmd(
             help="Optional path to write the imported Session inspection JSON.",
         ),
     ] = None,
+    scaffold: Annotated[
+        Path | None,
+        typer.Option(
+            "--scaffold",
+            help="Optional directory to scaffold a runnable offline song.py project referencing the archive.",
+        ),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "-f", "--force", help="Overwrite existing scaffold files if present."
+        ),
+    ] = False,
     json_out: Annotated[
         bool,
         typer.Option("--json", help="Print structured JSON output."),
@@ -3531,6 +3746,16 @@ def import_dawproject_cmd(
     except ValueError as exc:
         raise ValueError(str(exc)) from exc
 
+    scaffold_info: dict[str, Any] | None = None
+    if scaffold is not None:
+        from vibewhl.cli_templates import scaffold_from_source
+
+        scaffold_info = scaffold_from_source(
+            archive, scaffold, force=force, filename="song.py"
+        )
+        if not use_json:
+            typer.echo(f"Scaffolded project: {scaffold_info['script_path']}")
+
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(
@@ -3540,18 +3765,19 @@ def import_dawproject_cmd(
             typer.echo(f"Wrote session inspection: {output}")
 
     if use_json:
-        _emit_json(
-            {
-                "archive": str(archive),
-                "output": str(output) if output is not None else None,
-                "title": session.title,
-                "bpm": session.bpm,
-                "bars": session.bars,
-                "track_count": len(session.tracks),
-                "bus_count": len(session.buses),
-                "report": _serialize_interchange_report(report),
-            }
-        )
+        payload: dict[str, Any] = {
+            "archive": str(archive),
+            "output": str(output) if output is not None else None,
+            "title": session.title,
+            "bpm": session.bpm,
+            "bars": session.bars,
+            "track_count": len(session.tracks),
+            "bus_count": len(session.buses),
+            "report": _serialize_interchange_report(report),
+        }
+        if scaffold_info is not None:
+            payload["scaffold"] = scaffold_info
+        _emit_json(payload)
         return
 
     typer.echo(

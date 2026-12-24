@@ -83,6 +83,12 @@ def _stage_and_publish_render_outputs(
     mix_export_plan: list[tuple[str, str, ExportConfig, ExportMetadata | None]],
     stem_export_plan: list[tuple[str, str, ExportConfig, ExportMetadata | None]],
     bus_export_plan: list[tuple[str, str, ExportConfig, ExportMetadata | None]],
+    stem_template: str | None = None,
+    bus_stem_template: str | None = None,
+    mix_filename_override: str | None = None,
+    wildcard_project: str = "mix",
+    wildcard_tempo: float = 120.0,
+    wildcard_variant: str = "",
 ) -> _PublishedRenderOutputs:
     """Stage stems, mix outputs, and reports concurrently and publish atomically."""
     out_root.mkdir(parents=True, exist_ok=True)
@@ -122,7 +128,7 @@ def _stage_and_publish_render_outputs(
         final_m4a_path: Path | None = m4a_entries[0][0] if m4a_entries else None
         primary_m4a_cfg = m4a_entries[0][1] if m4a_entries else None
     else:
-        final_mix_path = out_root / "mix.wav"
+        final_mix_path = out_root / (mix_filename_override or "mix.wav")
         final_m4a_path = out_root / "mix.m4a" if export_m4a else None
         final_exports = {"wav": final_mix_path}
         if final_m4a_path is not None:
@@ -163,7 +169,32 @@ def _stage_and_publish_render_outputs(
         stage_path = Path(staging_root)
         staged_stems_dir = stage_path / "stems"
         staged_stems_dir.mkdir()
-        stem_filenames = _safe_stem_filename_map(list(rendered_stems), "stem-")
+        if stem_template:
+            from vibewhl.core._wildcards import (
+                WildcardContext,
+                format_bitdepth,
+                resolve_wildcard_template,
+            )
+
+            stem_filenames = {
+                s_name: resolve_wildcard_template(
+                    stem_template,
+                    WildcardContext(
+                        project=wildcard_project,
+                        track=s_name,
+                        variant=wildcard_variant,
+                        tempo=wildcard_tempo,
+                        format="wav",
+                        samplerate=mix_mastered.sample_rate,
+                        bitdepth=format_bitdepth(stem_subtype),
+                    ),
+                    root_dir=staged_stems_dir,
+                    default_ext=".wav",
+                )
+                for s_name in rendered_stems
+            }
+        else:
+            stem_filenames = _safe_stem_filename_map(list(rendered_stems), "stem-")
 
         staged_bus_dir: Path | None = None
         selected_bus_names: list[str] = []
@@ -180,7 +211,32 @@ def _stage_and_publish_render_outputs(
             selected_bus_names = [
                 b_name for b_name in rendered_buses if b_name in selected
             ]
-            bus_filenames = _safe_stem_filename_map(selected_bus_names, "bus-")
+            if bus_stem_template:
+                from vibewhl.core._wildcards import (
+                    WildcardContext,
+                    format_bitdepth,
+                    resolve_wildcard_template,
+                )
+
+                bus_filenames = {
+                    b_name: resolve_wildcard_template(
+                        bus_stem_template,
+                        WildcardContext(
+                            project=wildcard_project,
+                            bus=b_name,
+                            variant=wildcard_variant,
+                            tempo=wildcard_tempo,
+                            format="wav",
+                            samplerate=mix_mastered.sample_rate,
+                            bitdepth=format_bitdepth(stem_subtype),
+                        ),
+                        root_dir=staged_bus_dir,
+                        default_ext=".wav",
+                    )
+                    for b_name in selected_bus_names
+                }
+            else:
+                bus_filenames = _safe_stem_filename_map(selected_bus_names, "bus-")
 
         staged_report: Path | None = (
             stage_path / "report.json" if final_report_path is not None else None

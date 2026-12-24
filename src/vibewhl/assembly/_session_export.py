@@ -448,7 +448,28 @@ class _SessionExportMixin(_SessionMixinHost):
         for cfg in mix_configs:
             fmt = ExportFormat.parse(cfg.format)
             if cfg.filename is not None:
-                filename = cfg.filename
+                if "$" in cfg.filename:
+                    from vibewhl.core._wildcards import (
+                        WildcardContext,
+                        format_bitdepth,
+                        resolve_wildcard_template,
+                    )
+                    from vibewhl.core.buffer import SAMPLE_RATE
+
+                    wctx = WildcardContext(
+                        project=self.title or "mix",
+                        tempo=self.bpm,
+                        format=fmt.value,
+                        samplerate=cfg.sample_rate or SAMPLE_RATE,
+                        bitdepth=format_bitdepth(cfg.resolved_subtype),
+                    )
+                    filename = resolve_wildcard_template(
+                        cfg.filename,
+                        wctx,
+                        default_ext=f".{fmt.value}",
+                    )
+                else:
+                    filename = cfg.filename
                 key = filename
             elif unnamed_fmt_counts[fmt] == 1:
                 filename = f"mix.{fmt.value}"

@@ -165,6 +165,8 @@ class _SessionRenderMixin(_SessionMixinHost):
         variants: Sequence[MixVariant] | None = None,
         sections: bool | Sequence[str] | None = None,
         section_preroll_beats: float = 0.0,
+        stem_template: str | None = None,
+        bus_stem_template: str | None = None,
         on_progress: Callable[[RenderProgressEvent], Any] | None = None,
         dry_run: Literal[False] = False,
     ) -> RenderBundle: ...
@@ -204,6 +206,8 @@ class _SessionRenderMixin(_SessionMixinHost):
         variants: Sequence[MixVariant] | None = None,
         sections: bool | Sequence[str] | None = None,
         section_preroll_beats: float = 0.0,
+        stem_template: str | None = None,
+        bus_stem_template: str | None = None,
         on_progress: Callable[[RenderProgressEvent], Any] | None = None,
         dry_run: Literal[True],
     ) -> ValidationReport: ...
@@ -242,6 +246,8 @@ class _SessionRenderMixin(_SessionMixinHost):
         variants: Sequence[MixVariant] | None = None,
         sections: bool | Sequence[str] | None = None,
         section_preroll_beats: float = 0.0,
+        stem_template: str | None = None,
+        bus_stem_template: str | None = None,
         on_progress: Callable[[RenderProgressEvent], Any] | None = None,
         dry_run: bool = False,
     ) -> RenderBundle | ValidationReport:
@@ -571,6 +577,10 @@ class _SessionRenderMixin(_SessionMixinHost):
             mix_export_plan=mix_export_plan,
             stem_export_plan=stem_export_plan,
             bus_export_plan=bus_export_plan,
+            stem_template=stem_template,
+            bus_stem_template=bus_stem_template,
+            wildcard_project=self.title or "mix",
+            wildcard_tempo=self.bpm,
         )
         mix_mastered = published.mix_mastered
         mix_path = published.mix_path

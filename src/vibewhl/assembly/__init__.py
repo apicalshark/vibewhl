@@ -43,6 +43,12 @@ if TYPE_CHECKING:
         InstrumentRegistry,
         get_instrument_registry,
     )
+    from vibewhl.assembly.render_queue import (
+        RenderJob,
+        RenderJobResult,
+        RenderQueue,
+        RenderQueueSummary,
+    )
     from vibewhl.assembly.session import (
         Bus,
         ControlRoomConfig,
@@ -90,8 +96,12 @@ _LAZY_IMPORTS: dict[str, str] = {
     "PreviewResult": "vibewhl.assembly.session",
     "ReferenceABResult": "vibewhl.assembly.session",
     "RenderBundle": "vibewhl.assembly.session",
+    "RenderJob": "vibewhl.assembly.render_queue",
+    "RenderJobResult": "vibewhl.assembly.render_queue",
     "RenderPlan": "vibewhl.assembly.session",
     "RenderProgressEvent": "vibewhl.assembly.session",
+    "RenderQueue": "vibewhl.assembly.render_queue",
+    "RenderQueueSummary": "vibewhl.assembly.render_queue",
     "SendRoute": "vibewhl.assembly.session",
     "SendTap": "vibewhl.assembly.session",
     "Session": "vibewhl.assembly.session",
@@ -133,8 +143,12 @@ __all__ = [
     "PreviewResult",
     "ReferenceABResult",
     "RenderBundle",
+    "RenderJob",
+    "RenderJobResult",
     "RenderPlan",
     "RenderProgressEvent",
+    "RenderQueue",
+    "RenderQueueSummary",
     "SendRoute",
     "SendTap",
     "Session",
