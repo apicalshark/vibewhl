@@ -318,7 +318,8 @@ def _find_deprecated_ast_usages(source: str, filename: str) -> list[str]:
 def test_templates_and_examples_avoid_deprecated_exports_and_session_gain_db() -> None:
     from vibewhl.cli_templates import STARTER_TEMPLATES
 
-    assert set(STARTER_TEMPLATES) == {"house", "ambient", "sfx"}
+    assert {"house", "ambient", "sfx"}.issubset(set(STARTER_TEMPLATES))
+    assert len(STARTER_TEMPLATES) >= 11
     violations: list[str] = []
     for name, template_source in sorted(STARTER_TEMPLATES.items()):
         violations.extend(

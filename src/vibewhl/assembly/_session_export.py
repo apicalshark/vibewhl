@@ -286,17 +286,23 @@ class _SessionExportMixin(_SessionMixinHost):
             from vibewhl.core.export import CueMarker
 
             default_key: str | None = None
-            key_markers = getattr(getattr(self.playlist, "key_map", None), "markers", ())
+            key_markers = getattr(
+                getattr(self.playlist, "key_map", None), "markers", ()
+            )
             if key_markers:
                 km0 = key_markers[0]
-                default_key = str(getattr(km0, "label", "") or f"{km0.tonic} {km0.mode}").strip()
+                default_key = str(
+                    getattr(km0, "label", "") or f"{km0.tonic} {km0.mode}"
+                ).strip()
 
             default_cues: list[CueMarker] = []
             sec_list = getattr(getattr(self.playlist, "sections", None), "sections", ())
             if sec_list:
                 tl = self.timeline
                 for sec in sec_list:
-                    pos_samples = max(0, int(tl.beats_to_samples(float(sec.start_beat))))
+                    pos_samples = max(
+                        0, int(tl.beats_to_samples(float(sec.start_beat)))
+                    )
                     default_cues.append(
                         CueMarker(position_samples=pos_samples, label=str(sec.name))
                     )

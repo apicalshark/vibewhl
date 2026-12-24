@@ -42,7 +42,9 @@ def _make_tiny_png() -> bytes:
     )
 
 
-def _tone_buffer(seconds: float = 0.25, freq: float = 440.0, amp: float = 0.2) -> AudioBuffer:
+def _tone_buffer(
+    seconds: float = 0.25, freq: float = 440.0, amp: float = 0.2
+) -> AudioBuffer:
     n = max(1, round(seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float32) / float(SAMPLE_RATE)
     sig = (amp * np.sin(2.0 * np.pi * freq * t)).astype(np.float32)
@@ -253,8 +255,12 @@ class TestTask42TailWrapAndBatchSections:
         # In cut mode, [0.25s..0.30s] is silent; in wrap mode, the wrapped delay appears there!
         check_start = int(0.25 * SAMPLE_RATE)
         check_end = check_start + 2400
-        cut_rms = float(np.sqrt(np.mean(cut_bundle.mix.data[:, check_start:check_end] ** 2)))
-        wrap_rms = float(np.sqrt(np.mean(wrap_bundle.mix.data[:, check_start:check_end] ** 2)))
+        cut_rms = float(
+            np.sqrt(np.mean(cut_bundle.mix.data[:, check_start:check_end] ** 2))
+        )
+        wrap_rms = float(
+            np.sqrt(np.mean(wrap_bundle.mix.data[:, check_start:check_end] ** 2))
+        )
         assert cut_rms < 1e-5
         assert wrap_rms > 0.01
 
@@ -284,8 +290,13 @@ class TestTask42TailWrapAndBatchSections:
         for sec_bundle in bundle.sections.values():
             assert sec_bundle.mix_path.exists()
             assert sec_bundle.mix_path.parent.parent == (tmp_path / "out" / "sections")
-            assert sec_bundle.report_path is not None and sec_bundle.report_path.exists()
-            assert sec_bundle.bus_stems_dir is not None and sec_bundle.bus_stems_dir.exists()
+            assert (
+                sec_bundle.report_path is not None and sec_bundle.report_path.exists()
+            )
+            assert (
+                sec_bundle.bus_stems_dir is not None
+                and sec_bundle.bus_stems_dir.exists()
+            )
             # Each section is 8 beats = 4.0 seconds at 120 BPM (preroll trimmed!)
             assert sec_bundle.mix.num_samples == int(4.0 * SAMPLE_RATE)
             assert "pad" in sec_bundle.stems

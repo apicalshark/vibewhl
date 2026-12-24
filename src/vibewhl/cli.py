@@ -1671,7 +1671,7 @@ def render(
             if not sc.exists() or not sc.is_file():
                 raise AssetNotFoundError(
                     f"Script not found: {sc}",
-                    asset_path=str(sc),
+                    path=str(sc),
                 )
             job_out: Path | None = None
             if out is not None:
@@ -1903,9 +1903,7 @@ def render(
                     sanitize_token_value(t, default="track") for t in parsed_tracks
                 )
                 suffix_parts.append(t_slug)
-            stem_label = (
-                f"mix_{'_'.join(suffix_parts)}" if suffix_parts else "mix"
-            )
+            stem_label = f"mix_{'_'.join(suffix_parts)}" if suffix_parts else "mix"
             target_file = base_dir / f"{stem_label}.{norm_fmt.value}"
         exported = export_buffer(preview_res.audio, target_file, format=norm_fmt)
         exported_path = Path(exported)
@@ -1982,7 +1980,9 @@ def render(
                     )
                     for sname in sec_names:
                         captured_dry_paths.append(
-                            str(dest_root / "sections" / sname / f"mix.{norm_fmt.value}")
+                            str(
+                                dest_root / "sections" / sname / f"mix.{norm_fmt.value}"
+                            )
                         )
             return report_obj
 

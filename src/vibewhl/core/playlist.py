@@ -1066,7 +1066,9 @@ class AutomationClip(Clip):
 
         combined: list[AutomationPoint] = []
 
-        def _append_seg(seg_src_lo: float, seg_src_hi: float, dest_offset: float) -> None:
+        def _append_seg(
+            seg_src_lo: float, seg_src_hi: float, dest_offset: float
+        ) -> None:
             if seg_src_hi <= seg_src_lo + 1e-12:
                 return
             seg = base.slice(seg_src_lo, seg_src_hi, timeline)
@@ -2851,7 +2853,9 @@ class Playlist:
                     out.add_clip(track, new_clip)
                 elif isinstance(clip, AutomationClip):
                     rel_lo = lo - cs
-                    lane = clip.resolve_lane(tl, start_beat=rel_lo, end_beat=rel_lo + (hi - lo))
+                    lane = clip.resolve_lane(
+                        tl, start_beat=rel_lo, end_beat=rel_lo + (hi - lo)
+                    )
                     out.add_clip(
                         track,
                         AutomationClip(

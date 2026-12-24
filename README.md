@@ -155,6 +155,10 @@ vibewhl preview supersaw --note C4,E4,G4 --duration 1.0 -o preview.wav
 vibewhl export-dawproject my_track/song.py my_track.dawproject
 vibewhl import-dawproject my_track.dawproject -o imported_session.json
 
+# Collect portable asset bundles, relink moved assets, and run batch render queues (`vibewhl render-queue queue.yaml --json`)
+vibewhl collect my_track/song.py --out my_track_bundle
+vibewhl relink my_track_bundle --search-dir ./soundbanks --dry-run
+
 # Run deterministic AudioAnalyzer metering, musical analysis (--musical), serialize curves, and diff against a baseline
 vibewhl analyze my_track/outputs/mix.wav
 vibewhl analyze my_track/outputs/mix.wav --json --curve-mode downsampled -o my_track/outputs/report.json

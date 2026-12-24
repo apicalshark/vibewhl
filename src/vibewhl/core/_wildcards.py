@@ -97,13 +97,21 @@ class WildcardContext:
         )
         return {
             "$project": sanitize_token_value(self.project, default="mix"),
-            "$track": sanitize_token_value(self.track, default="") if self.track else "",
+            "$track": sanitize_token_value(self.track, default="")
+            if self.track
+            else "",
             "$bus": sanitize_token_value(self.bus, default="") if self.bus else "",
-            "$region": sanitize_token_value(self.region, default="") if self.region else "",
-            "$variant": sanitize_token_value(self.variant, default="") if self.variant else "",
+            "$region": sanitize_token_value(self.region, default="")
+            if self.region
+            else "",
+            "$variant": sanitize_token_value(self.variant, default="")
+            if self.variant
+            else "",
             "$tempo": tempo_str,
             "$date": date_str,
-            "$format": sanitize_token_value(self.format.lower().lstrip("."), default="wav"),
+            "$format": sanitize_token_value(
+                self.format.lower().lstrip("."), default="wav"
+            ),
             "$samplerate": sr_str,
             "$bitdepth": sanitize_token_value(self.bitdepth, default="24bit"),
         }

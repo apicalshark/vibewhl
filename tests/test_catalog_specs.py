@@ -495,13 +495,12 @@ def test_export_catalog_formats_dither_metadata_and_functions() -> None:
     assert formats_meta["mp3"]["supported_pcm_subtypes"] == []
     assert formats_meta["aiff"]["extensions"] == [".aif", ".aiff"]
 
-    assert xc["ExportMetadata"]["allowed_keys"] == [
-        "album",
-        "artist",
-        "bpm",
-        "comment",
-        "title",
-    ]
+    assert {"album", "artist", "bpm", "comment", "title"}.issubset(
+        set(xc["ExportMetadata"]["allowed_keys"])
+    )
+    assert {"album_artist", "bwf", "cover_art", "cue_markers", "isrc", "key"}.issubset(
+        set(xc["ExportMetadata"]["allowed_keys"])
+    )
     assert xc["ExportConfig"]["parameters"]
     assert xc["export_buffer"]["parameters"]
     assert xc["read_audio_metadata"]["parameters"]

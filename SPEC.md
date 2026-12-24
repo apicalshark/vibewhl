@@ -48,7 +48,7 @@ vibewhl/
 ├── src/vibewhl/
 │   ├── __init__.py                 # Installs `_DawdreamerLLVMImportGuard`; exports Session, Synth, SoundFont, SFX, FXChain, Playlist, Pattern, Section, audio_to_midi, extract_groove_from_audio
 │   ├── __main__.py                 # `python -m vibewhl` CLI entrypoint
-│   ├── cli.py                      # `vibewhl doctor`, `vibewhl init`, `vibewhl render`, `vibewhl preview`, `vibewhl fetch-assets`, `vibewhl banks`, `vibewhl genres`, `vibewhl fetch-genre`, `vibewhl sounds`, `vibewhl catalog`, `vibewhl analyze`, `vibewhl export-dawproject`, `vibewhl import-dawproject`
+│   ├── cli.py                      # `vibewhl doctor`, `vibewhl init`, `vibewhl render`, `vibewhl render-queue`, `vibewhl collect`, `vibewhl relink`, `vibewhl preview`, `vibewhl fetch-assets`, `vibewhl banks`, `vibewhl genres`, `vibewhl fetch-genre`, `vibewhl sounds`, `vibewhl catalog`, `vibewhl analyze`, `vibewhl export-dawproject`, `vibewhl import-dawproject`
 │   ├── cli_preview.py              # CLI preview rendering helpers for `vibewhl preview`
 │   ├── cli_templates.py            # Offline starter `Session` templates for `vibewhl init`
 │   ├── analysis.py                 # Deprecated v0.3.x compatibility shim -> `vibewhl.core` (ADR 0011)
@@ -95,6 +95,7 @@ vibewhl/
 │   │   ├── errors.py               # Typed error hierarchy (`VibewhlError`, `SessionValidationError`, `MissingDependencyError`, `ParameterValidationError`) & finiteness guards
 │   │   ├── validation.py           # `ValidationReport` & `ValidationIssue` schemas
 │   │   ├── _hooks.py               # Typed `Protocol` dependency-inversion hook registries for Layer 1
+│   │   ├── _asset_resolver.py      # Contextvars-scoped runtime asset path resolver, tracer, and non-fatal batch auditor (`vibewhl.assets.json` + `VIBEWHL_ASSET_DIRS`)
 │   │   ├── _biquad.py              # Shared RBJ biquad coefficient & filter internals
 │   │   ├── _chain_protocol.py      # Structural protocol for FX chain metadata
 │   │   ├── _dag.py                 # Cycle-detecting topological sort for mixer/modulation DAGs
@@ -103,6 +104,9 @@ vibewhl/
 │   │   ├── _m4a.py                 # Optional host ffmpeg M4A encoding/validation helpers (ADR 0012)
 │   │   ├── _rack_primitives.py     # Shared macro-mapping and zone crossfade helpers for instrument & audio effect racks
 │   │   ├── _suggestions.py         # Core fuzzy-match suggestion formatter
+│   │   ├── _tagging.py             # Pure-Python `mutagen` container tag & cover-art adapter (WAV/FLAC/MP3/OGG/AIFF/M4A)
+│   │   ├── _wav_chunks.py          # Pure-Python WAV RIFF `bext`/`cue `/`LIST adtl`/`smpl` chunk writer & reader
+│   │   ├── _wildcards.py           # Sanitized export filename wildcard resolver (`$project`, `$track`, `$bus`, `$region`, `$variant`, etc.)
 │   │   └── {session,dawproject,catalog,registry,workflow}.py  # Deprecated v0.3.x compatibility shims -> `vibewhl.assembly`
 │   ├── instruments/                # Layer 2: playable synthesis and sample engines
 │   │   ├── _vendor/meltysynth.py   # Vendored sinshu/py-meltysynth (MIT; excluded from boundary/lint checks)
@@ -160,6 +164,8 @@ vibewhl/
 │       ├── presets.py              # Multi-instrument `build_instrument_from_preset()` and preset assembly helpers
 │       ├── workflow.py             # `create_studio_session()` 4-bus + 2-aux studio console template
 │       ├── drum_replace.py         # Drum transient analysis, replacement, and session stem/drum helpers (`analyze_drum_transients`, `replace_drums`, `separate_session_stems`, `replace_session_drums`)
+│       ├── asset_bundle.py         # Portable asset bundle collection (`collect_session_assets`) and SHA-256/filename relinking (`relink_session_assets`)
+│       ├── render_queue.py         # Declarative YAML/JSON batch `RenderQueue`, `RenderJob`, and isolated worker execution
 │       ├── _hooks.py               # Typed hook storage breaking `assembly.session` <-> `assembly.dawproject` cycle
 │       ├── _render_plan.py         # Pure-Python `RenderPlan` preflight planner & `MixVariant` descriptors
 │       └── _session_{bounce,buses,export,freeze,inspect,inspect_views,mix_graph,mix_helpers,mod_routes,models,modulation,monitor,multiout,preview,preview_window,render,render_export,routing,targets,tracks,typing,validation,validation_helpers,variants}.py  # Modular Session mixin decomposition (24 internal modules)
@@ -193,4 +199,4 @@ theory (0) -> core (1) -> fx / instruments / assets (2; instruments -> fx allowe
    - Vendored `py-meltysynth` SF2 renderer (`array("f")` zero-copy bridge), 86 polyphonic Faust synths (`SYNTH_PRESETS`, e.g. `supersaw`, `reese_bass`, `fm_bell`, `pluck`, `acid_303`), 35 procedural drum presets (`DRUM_PRESETS`), 10 mastering looks (`MASTER_LOOKS`), 8 genre palettes (`GENRE_PALETTES`), and 8 procedural Faust SFX (`riser`, `downlifter`, `sub_drop`, `impact`, `laser`, `wind`, `vinyl_crackle`, `shimmer`).
    - Gate: `uv run pytest tests/test_instruments.py` rendering an 8-bar arrangement mixing SF2 drums, Faust bass/lead, and a 4-bar riser.
 3. **Milestone 3 — CLI (`cli.py`):**
-   - CLI: `uv run vibewhl doctor`, `uv run vibewhl init <dir>`, `uv run vibewhl render <script>`, `uv run vibewhl preview <sound_id>`, `uv run vibewhl fetch-assets [--dry-run]`, `uv run vibewhl banks`, `uv run vibewhl genres`, `uv run vibewhl fetch-genre <genre> [--dry-run]`, `uv run vibewhl sounds`, `uv run vibewhl catalog`, `uv run vibewhl analyze <wav> [--compare <baseline>] [--curve-mode full|downsampled|none] [--musical] [--musical-events full|summary|none]`, `uv run vibewhl export-dawproject <script> <output.dawproject>`, `uv run vibewhl import-dawproject <archive.dawproject> [-o <session.json>]`.
+   - CLI: `uv run vibewhl doctor`, `uv run vibewhl init <dir>`, `uv run vibewhl render <script>`, `uv run vibewhl render-queue <manifest>`, `uv run vibewhl collect <script> --out <dir>`, `uv run vibewhl relink <target> --search-dir <dir>`, `uv run vibewhl preview <sound_id>`, `uv run vibewhl fetch-assets [--dry-run]`, `uv run vibewhl banks`, `uv run vibewhl genres`, `uv run vibewhl fetch-genre <genre> [--dry-run]`, `uv run vibewhl sounds`, `uv run vibewhl catalog`, `uv run vibewhl analyze <wav> [--compare <baseline>] [--curve-mode full|downsampled|none] [--musical] [--musical-events full|summary|none]`, `uv run vibewhl export-dawproject <script> <output.dawproject>`, `uv run vibewhl import-dawproject <archive.dawproject> [-o <session.json>]`.

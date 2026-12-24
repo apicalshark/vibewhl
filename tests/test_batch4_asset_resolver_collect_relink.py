@@ -52,7 +52,7 @@ def _write_test_sfz(base_dir: Path) -> tuple[Path, Path, Path]:
     )
     sfz_path = base_dir / "piano.sfz"
     sfz_path.write_text(
-        "<control>\ndefault_path=samples\n#include \"regions.inc\"\n",
+        '<control>\ndefault_path=samples\n#include "regions.inc"\n',
         encoding="utf-8",
     )
     return sfz_path, inc_path, wav_path
@@ -306,9 +306,7 @@ def build_session():
 
     # Also test Session.collect_assets() and Session.relink_assets() Python API directly
     s = Session(bpm=120.0, bars=1)
-    s.add_track(
-        "vox", clips=[AudioClip(str(relocated_vox), start_beat=0.0)]
-    )
+    s.add_track("vox", clips=[AudioClip(str(relocated_vox), start_beat=0.0)])
     py_bundle = tmp_path / "py_bundle"
     py_collect = s.collect_assets(py_bundle)
     assert len(py_collect["collected"]) == 1

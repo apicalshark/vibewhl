@@ -296,7 +296,9 @@ def discover_session_assets(
     # Tracks
     tracks = getattr(session, "tracks", {}) or {}
     for name, track in tracks.items():
-        _collect_clips_assets(getattr(track, "clips", None), f"track:{name}", discovered)
+        _collect_clips_assets(
+            getattr(track, "clips", None), f"track:{name}", discovered
+        )
         _collect_playlist_assets(
             getattr(track, "playlist", None), f"track:{name}", discovered
         )

@@ -196,7 +196,15 @@ class RenderQueueSummary:
 
 
 def _build_render_cli_args(job: RenderJob, *, force_dry_run: bool) -> list[str]:
-    cmd = [sys.executable, "-m", "vibewhl", "render", str(job.script), "--json", "--quiet"]
+    cmd = [
+        sys.executable,
+        "-m",
+        "vibewhl",
+        "render",
+        str(job.script),
+        "--json",
+        "--quiet",
+    ]
     if job.out is not None:
         cmd.extend(["-o", str(job.out)])
     if job.format and job.format.lower() != "wav":
@@ -270,10 +278,15 @@ def _execute_isolated_job(job: RenderJob, *, force_dry_run: bool) -> RenderJobRe
 
     if proc.returncode != 0:
         err_msg = (
-            payload.get("error", {}).get("message")
-            if isinstance(payload.get("error"), dict)
-            else None
-        ) or proc.stderr.strip() or proc.stdout.strip() or f"Exit code {proc.returncode}"
+            (
+                payload.get("error", {}).get("message")
+                if isinstance(payload.get("error"), dict)
+                else None
+            )
+            or proc.stderr.strip()
+            or proc.stdout.strip()
+            or f"Exit code {proc.returncode}"
+        )
         return RenderJobResult(
             name=job.display_name,
             script=str(job.script),
@@ -326,7 +339,7 @@ class RenderQueue:
         if not p.exists() or not p.is_file():
             raise AssetNotFoundError(
                 f"Render queue manifest not found: {p}",
-                asset_path=str(p),
+                path=str(p),
             )
         raw_text = p.read_text(encoding="utf-8")
         suffix = p.suffix.lower()
@@ -407,7 +420,9 @@ class RenderQueue:
                 if fail_fast and res.status == "error":
                     break
         else:
-            with ThreadPoolExecutor(max_workers=min(max_workers, len(self.jobs))) as pool:
+            with ThreadPoolExecutor(
+                max_workers=min(max_workers, len(self.jobs))
+            ) as pool:
                 future_to_idx = {
                     pool.submit(_execute_isolated_job, job, force_dry_run=dry_run): idx
                     for idx, job in enumerate(self.jobs)

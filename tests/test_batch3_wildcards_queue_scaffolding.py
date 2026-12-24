@@ -97,7 +97,11 @@ class TestTask41WildcardsAndRenderQueue:
 
         bundle = sess.render(
             tmp_path / "out",
-            exports=[ExportConfig(format=ExportFormat.WAV, filename="$project_$tempo.$format")],
+            exports=[
+                ExportConfig(
+                    format=ExportFormat.WAV, filename="$project_$tempo.$format"
+                )
+            ],
             save_bus_stems=True,
             stem_template="$project_$track",
             bus_stem_template="$project_$bus",
@@ -114,7 +118,9 @@ class TestTask41WildcardsAndRenderQueue:
         assert (tmp_path / "out" / "bus_stems" / "NeonPulse_music.wav").is_file()
         assert bundle.variants["tv"].mix_path.name == "NeonPulse_tv_124bpm.wav"
 
-    def test_cli_partial_defaults_dry_run_and_render_queue(self, tmp_path: Path) -> None:
+    def test_cli_partial_defaults_dry_run_and_render_queue(
+        self, tmp_path: Path
+    ) -> None:
         s1 = _write_tiny_session_script(tmp_path / "song_a.py", "SongA")
         s2 = _write_tiny_session_script(tmp_path / "song_b.py", "SongB")
 
@@ -122,7 +128,16 @@ class TestTask41WildcardsAndRenderQueue:
         part_dir = tmp_path / "partial_out"
         res_part = runner.invoke(
             app,
-            ["render", str(s1), "--bars", "0:1", "-o", str(part_dir), "--bypass-mastering", "--json"],
+            [
+                "render",
+                str(s1),
+                "--bars",
+                "0:1",
+                "-o",
+                str(part_dir),
+                "--bypass-mastering",
+                "--json",
+            ],
         )
         assert res_part.exit_code == 0, res_part.output
         part_data = json.loads(res_part.stdout)
@@ -205,7 +220,13 @@ class TestTask43ScaffoldingAndGenreTemplates:
         # 1. MIDI source
         midi_path = tmp_path / "sketch.mid"
         export_midi(
-            {"lead": [NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100)]},
+            {
+                "lead": [
+                    NoteEvent(
+                        pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100
+                    )
+                ]
+            },
             midi_path,
             bpm=120.0,
         )
@@ -216,7 +237,12 @@ class TestTask43ScaffoldingAndGenreTemplates:
         assert res_m.exit_code == 0, res_m.output
         assert (midi_proj / "assets" / "sketch.mid").is_file()
         assert (midi_proj / "song.py").is_file()
-        assert runner.invoke(app, ["render", str(midi_proj / "song.py"), "--dry-run"]).exit_code == 0
+        assert (
+            runner.invoke(
+                app, ["render", str(midi_proj / "song.py"), "--dry-run"]
+            ).exit_code
+            == 0
+        )
 
         # 2. Audio stems directory
         stems_src = tmp_path / "raw_stems"
@@ -230,7 +256,12 @@ class TestTask43ScaffoldingAndGenreTemplates:
         assert res_s.exit_code == 0, res_s.output
         assert (stems_proj / "assets" / "bass_sub.wav").is_file()
         assert (stems_proj / "assets" / "kick_drum.wav").is_file()
-        assert runner.invoke(app, ["render", str(stems_proj / "song.py"), "--dry-run"]).exit_code == 0
+        assert (
+            runner.invoke(
+                app, ["render", str(stems_proj / "song.py"), "--dry-run"]
+            ).exit_code
+            == 0
+        )
 
         # 3. DAWproject via import-dawproject --scaffold
         dp_sess = Session(bpm=120.0, bars=1.0, title="DP Demo")
@@ -240,11 +271,22 @@ class TestTask43ScaffoldingAndGenreTemplates:
         dp_proj = tmp_path / "from_dp"
         res_dp = runner.invoke(
             app,
-            ["import-dawproject", str(dp_archive), "--scaffold", str(dp_proj), "--json"],
+            [
+                "import-dawproject",
+                str(dp_archive),
+                "--scaffold",
+                str(dp_proj),
+                "--json",
+            ],
         )
         assert res_dp.exit_code == 0, res_dp.output
         dp_payload = json.loads(res_dp.stdout)
         assert "scaffold" in dp_payload
         assert (dp_proj / "assets" / "demo.dawproject").is_file()
         assert (dp_proj / "song.py").is_file()
-        assert runner.invoke(app, ["render", str(dp_proj / "song.py"), "--dry-run"]).exit_code == 0
+        assert (
+            runner.invoke(
+                app, ["render", str(dp_proj / "song.py"), "--dry-run"]
+            ).exit_code
+            == 0
+        )

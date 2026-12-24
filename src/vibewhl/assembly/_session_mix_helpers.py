@@ -18,7 +18,7 @@ from vibewhl.core.automation import (
     apply_width_curve,
 )
 from vibewhl.core.buffer import CHANNELS, AudioBuffer, PanLaw, PanMode
-from vibewhl.core.errors import validate_finite_float
+from vibewhl.core.errors import ParameterValidationError, validate_finite_float
 from vibewhl.core.playlist import Clip, PatternClip
 from vibewhl.core.timeline import NoteEvent, Timeline
 
@@ -637,3 +637,63 @@ def route_node_sends_helper(
         ):
             accum_inplace_helper(bus_accum[send.target], scaled)
             cur_bus_contributors[send.target].add((owner_kind, owner_name))
+
+
+def validate_sidechain_routes_helper(session: Any) -> None:
+    """Validate sidechain target and trigger references up front."""
+    for sc in session.sidechains:
+        if session._resolve_sidechain_target_node(sc.target) is None:
+            raise ParameterValidationError(
+                f"Sidechain route targets unknown Track/Bus '{sc.target}'."
+            )
+        trig_kind, trig_val = session._parse_trigger_spec(
+            sc.trigger, trigger_tap=sc.trigger_tap, default_track_tap="post_fx"
+        )
+        if (
+            trig_kind == "unknown"
+            or (
+                trig_kind in ("pre_fx", "post_fx")
+                and str(trig_val) not in session.tracks
+            )
+            or (trig_kind == "bus" and str(trig_val) not in session.buses)
+        ):
+            raise ParameterValidationError(
+                f"Sidechain route uses unknown trigger Track/Bus '{sc.trigger}'."
+            )
+
+
+def apply_node_sidechains_and_delay_helper(
+    session: Any,
+    node_kind: str,
+    node_name: str,
+    buf: AudioBuffer,
+    post_fader_unpanned: AudioBuffer | None,
+    delay_ms: float,
+    resolve_trigger: Any,
+    total: int,
+    *,
+    pre_fader: AudioBuffer | None = None,
+) -> tuple[AudioBuffer, AudioBuffer | None, AudioBuffer | None]:
+    """Apply matching sidechain routes and signed post-strip channel delay."""
+    for route in session.sidechains:
+        if session._resolve_sidechain_target_node(route.target) == (
+            node_kind,
+            node_name,
+        ):
+            trig = resolve_trigger(route)
+            if trig is not None:
+                buf = session._apply_sidechain_route(buf, trig, route, total)
+                if pre_fader is not None:
+                    pre_fader = session._apply_sidechain_route(
+                        pre_fader, trig, route, total
+                    )
+                if post_fader_unpanned is not None:
+                    post_fader_unpanned = session._apply_sidechain_route(
+                        post_fader_unpanned, trig, route, total
+                    )
+    buf = apply_channel_delay_helper(buf, delay_ms, total)
+    if post_fader_unpanned is not None:
+        post_fader_unpanned = apply_channel_delay_helper(
+            post_fader_unpanned, delay_ms, total
+        )
+    return buf, pre_fader, post_fader_unpanned

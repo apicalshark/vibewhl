@@ -128,6 +128,7 @@ class GenrePaletteProtocol(Protocol):
 
 GetGenrePaletteFn = Callable[[str], GenrePaletteProtocol]
 
+
 class ResolveAssetPathFn(Protocol):
     """Typed callback for resolving a filesystem asset path via the runtime resolver."""
 
@@ -371,4 +372,3 @@ def get_asset_resolver_handlers() -> tuple[
     assert _RECORD_ASSET_TRACE is not None
     assert _IS_ASSET_AUDIT_MODE is not None
     return _RESOLVE_ASSET_PATH, _RECORD_ASSET_TRACE, _IS_ASSET_AUDIT_MODE
-

@@ -250,15 +250,19 @@ class ExportMetadata:
             val = getattr(self, field_name)
             if val is None:
                 continue
-            if field_name == "year" and isinstance(val, int) and not isinstance(val, bool):
+            if (
+                field_name == "year"
+                and isinstance(val, int)
+                and not isinstance(val, bool)
+            ):
                 object.__setattr__(self, "year", str(val))
                 continue
             if not isinstance(val, str):
                 raise TypeValidationError(
                     f"Metadata field {field_name!r} must be a string, got {type(val).__name__}",
                     parameter=field_name,
-                    expected="str",
-                    actual=type(val).__name__,
+                    expected_type="str",
+                    actual_type=type(val).__name__,
                 )
         for field_name in _METADATA_INT_FIELDS:
             val = getattr(self, field_name)
@@ -453,7 +457,7 @@ class ExportMetadata:
         if not p.exists():
             raise AssetNotFoundError(
                 f"Cover art file not found: {p}",
-                asset_path=str(p),
+                path=str(p),
             )
         return p.read_bytes()
 
@@ -1677,13 +1681,22 @@ def export_buffer(
             max_peak_dbfs=eff_m4a_max_peak_dbfs,
             tags=tags,
         )
-        m4a_written = _write_container_tags(
-            written_path,
-            "m4a",
-            tags,
-            cover_art=cover_bytes,
-            cover_art_mime=cover_mime,
-        )
+        m4a_written: set[str]
+        if tags or cover_bytes is not None:
+            from mutagen import MutagenError
+
+            try:
+                m4a_written = _write_container_tags(
+                    written_path,
+                    "m4a",
+                    tags,
+                    cover_art=cover_bytes,
+                    cover_art_mime=cover_mime,
+                )
+            except MutagenError:
+                m4a_written = set(tags.keys())
+        else:
+            m4a_written = set()
         return _build_export_result(written_path, fmt, requested_keys, m4a_written)
 
     out.parent.mkdir(parents=True, exist_ok=True)

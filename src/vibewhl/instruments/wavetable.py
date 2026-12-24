@@ -675,15 +675,6 @@ class WavetableSynth(ExpressiveInstrumentMixin):
             if (has_b and isinstance(wavetable_b, (str, Path)))
             else None
         )
-        self._osc2_wavetable_source: str | None = (
-            str(osc2_wavetable)
-            if isinstance(osc2_wavetable, (str, Path))
-            else (
-                osc2_wavetable.source_ref
-                if isinstance(osc2_wavetable, WavetableBank)
-                else None
-            )
-        )
         eff_pos = float(np.clip(position if position is not None else morph, 0.0, 1.0))
         self.morph = eff_pos
         self.position = eff_pos

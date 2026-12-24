@@ -331,6 +331,11 @@ def test_export_result_reports_dropped_tags_and_warnings_when_container_rejects_
     monkeypatch.setattr(
         export_mod, "_append_aiff_id3_chunk", lambda _path, _tags: set()
     )
+    monkeypatch.setattr(
+        export_mod,
+        "_write_container_tags",
+        lambda _path, _fmt, _tags, **_kw: set(),
+    )
 
     buf = _sine_buffer(0.2)
     meta = ExportMetadata(

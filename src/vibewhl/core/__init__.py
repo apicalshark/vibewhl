@@ -134,6 +134,7 @@ if TYPE_CHECKING:
         record_asset_trace,
         resolve_asset_path,
     )
+    from vibewhl.core._wav_chunks import read_wav_riff_chunks
     from vibewhl.core._wildcards import (
         ALLOWED_WILDCARDS,
         WildcardContext,
@@ -217,7 +218,6 @@ if TYPE_CHECKING:
         SamplerLoop,
         export_buffer,
         read_audio_metadata,
-        read_wav_riff_chunks,
     )
     from vibewhl.core.freeze import (
         FreezeMode,

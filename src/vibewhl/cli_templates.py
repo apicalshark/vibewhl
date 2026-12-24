@@ -254,6 +254,7 @@ if __name__ == "__main__":
     main()
 '''
 
+
 def _make_genre_template(
     *,
     genre_key: str,
@@ -324,7 +325,7 @@ def build_session():
         "chords",
         pad_buf,
         bus="keys",
-        fader_db=-6.0,
+        fader_db=-10.0,
         fx=FXChain().highpass(120.0).reverb(room_size=0.5, wet_level=0.22),
     )
 
@@ -506,11 +507,15 @@ def list_templates() -> list[dict[str, Any]]:
 
 def _infer_bus_for_name(name: str) -> str:
     low = name.lower()
-    if any(k in low for k in ("drum", "kick", "snare", "hat", "perc", "clap", "tom", "cym")):
+    if any(
+        k in low for k in ("drum", "kick", "snare", "hat", "perc", "clap", "tom", "cym")
+    ):
         return "drums"
     if any(k in low for k in ("bass", "sub", "808")):
         return "bass"
-    if any(k in low for k in ("key", "piano", "pad", "chord", "rhodes", "organ", "string")):
+    if any(
+        k in low for k in ("key", "piano", "pad", "chord", "rhodes", "organ", "string")
+    ):
         return "keys"
     return "leads"
 
@@ -527,7 +532,7 @@ def scaffold_from_source(
     if not src.exists():
         raise AssetNotFoundError(
             f"Import source not found: {src}",
-            asset_path=str(src),
+            path=str(src),
         )
 
     target_dir = Path(directory)
@@ -566,7 +571,7 @@ def scaffold_from_source(
             stem_name = af.stem
             bus_name = _infer_bus_for_name(stem_name)
             track_lines.append(
-                f'    session.add_track({stem_name!r}, read_audio_file(assets_dir / {af.name!r}), bus={bus_name!r})'
+                f"    session.add_track({stem_name!r}, read_audio_file(assets_dir / {af.name!r}), bus={bus_name!r})"
             )
             with contextlib.suppress(Exception):
                 from vibewhl.core.stream import read_audio_file

@@ -317,9 +317,7 @@ def write_container_tags(
         if cover_art is not None:
             mime = detect_cover_art_mime(cover_art, cover_art_mime)
             img_fmt = (
-                MP4Cover.FORMAT_PNG
-                if mime == "image/png"
-                else MP4Cover.FORMAT_JPEG
+                MP4Cover.FORMAT_PNG if mime == "image/png" else MP4Cover.FORMAT_JPEG
             )
             audio_mp4["covr"] = [MP4Cover(cover_art, imageformat=img_fmt)]
             written.add("cover_art")

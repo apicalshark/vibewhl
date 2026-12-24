@@ -692,7 +692,9 @@ class AutomationLane:
                 value=f,
                 valid_range="> 0",
             )
-        anchor = validate_finite_float("AutomationLane.stretch.anchor_beat", anchor_beat)
+        anchor = validate_finite_float(
+            "AutomationLane.stretch.anchor_beat", anchor_beat
+        )
         return AutomationLane(
             points=[
                 AutomationPoint(
@@ -804,7 +806,9 @@ class AutomationLane:
                     _rdp(i, hi)
                     return
                 t = 0.0 if dx <= 0.0 else (pi.beat - p0.beat) / dx
-                expected = _eval_scalar_segment(t, p0.value, p1.value, seg_curve, seg_tension)
+                expected = _eval_scalar_segment(
+                    t, p0.value, p1.value, seg_curve, seg_tension
+                )
                 err = abs(pi.value - expected)
                 if err > max_err:
                     max_err = err

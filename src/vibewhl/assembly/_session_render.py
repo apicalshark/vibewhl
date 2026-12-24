@@ -480,9 +480,7 @@ class _SessionRenderMixin(_SessionMixinHost):
                 k: AudioBuffer(v.data[:, trim_lead:].copy(), sample_rate=v.sample_rate)
                 for k, v in rendered_buses.items()
             }
-            param_curves = {
-                k: arr[trim_lead:] for k, arr in param_curves.items()
-            }
+            param_curves = {k: arr[trim_lead:] for k, arr in param_curves.items()}
             fx_curves = {
                 k: {pk: arr[trim_lead:] for pk, arr in pmap.items()}
                 for k, pmap in fx_curves.items()
@@ -499,9 +497,7 @@ class _SessionRenderMixin(_SessionMixinHost):
             rendered_buses = {
                 k: _fold_tail_wrap(v, active_total) for k, v in rendered_buses.items()
             }
-            param_curves = {
-                k: arr[:active_total] for k, arr in param_curves.items()
-            }
+            param_curves = {k: arr[:active_total] for k, arr in param_curves.items()}
             fx_curves = {
                 k: {pk: arr[:active_total] for pk, arr in pmap.items()}
                 for k, pmap in fx_curves.items()
@@ -615,7 +611,9 @@ class _SessionRenderMixin(_SessionMixinHost):
 
                 for sec_obj in sec_lane.sections:
                     s_pos = max(0, int(tl.beats_to_samples(float(sec_obj.start_beat))))
-                    auto_cues.append(CueMarker(position_samples=s_pos, label=sec_obj.name))
+                    auto_cues.append(
+                        CueMarker(position_samples=s_pos, label=sec_obj.name)
+                    )
             if auto_key:
                 from vibewhl.core._tagging import write_container_tags
 
@@ -701,7 +699,7 @@ class _SessionRenderMixin(_SessionMixinHost):
                 req_start_sample = int(tl.beats_to_samples(sec_start_beat))
                 req_end_sample = int(tl.beats_to_samples(sec_end_beat))
                 window_total_samples = max(1, req_end_sample - render_start_sample)
-                win_sess = self._build_preview_session(
+                win_sess = self._build_preview_session(  # type: ignore[attr-defined]
                     tl_orig=tl,
                     render_start_beat=render_start_beat,
                     render_end_beat=sec_end_beat,

@@ -85,7 +85,13 @@ class SamplerLoop:
     play_count: int = 0  # 0=infinite
 
     def __post_init__(self) -> None:
-        for name in ("start_sample", "end_sample", "loop_type", "midi_unity_note", "play_count"):
+        for name in (
+            "start_sample",
+            "end_sample",
+            "loop_type",
+            "midi_unity_note",
+            "play_count",
+        ):
             val = getattr(self, name)
             if isinstance(val, bool) or not isinstance(val, int):
                 raise ParameterValidationError(
@@ -292,10 +298,18 @@ def read_wav_riff_chunks(wav_path: str | Path) -> dict[str, Any]:
 
         if cid == b"bext" and len(payload) >= 348:
             desc = payload[0:256].split(b"\x00", 1)[0].decode("ascii", errors="replace")
-            orig = payload[256:288].split(b"\x00", 1)[0].decode("ascii", errors="replace")
-            orig_ref = payload[288:320].split(b"\x00", 1)[0].decode("ascii", errors="replace")
-            orig_date = payload[320:330].split(b"\x00", 1)[0].decode("ascii", errors="replace")
-            orig_time = payload[330:338].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+            orig = (
+                payload[256:288].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+            )
+            orig_ref = (
+                payload[288:320].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+            )
+            orig_date = (
+                payload[320:330].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+            )
+            orig_time = (
+                payload[330:338].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+            )
             t_lo, t_hi, ver = struct.unpack_from("<IIH", payload, 338)
             out["bext"] = {
                 "description": desc,

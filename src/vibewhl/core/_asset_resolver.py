@@ -376,8 +376,13 @@ def resolve_asset_path(
     if state is not None and state.audit:
         return None
     if must_exist:
+        missing_msg = (
+            f"Impulse response file not found: '{raw_str}'"
+            if asset_type == "ir"
+            else f"{asset_type.capitalize()} asset file not found: '{raw_str}'"
+        )
         raise AssetNotFoundError(
-            f"{asset_type.capitalize()} asset file not found: '{raw_str}'",
+            missing_msg,
             path=raw_str,
             hint=(
                 "Check the file path, set VIBEWHL_ASSET_DIRS, or run "
@@ -417,9 +422,7 @@ def asset_resolver_context(
         for k, v in mappings.items():
             merged_mappings[str(k)] = str(v)
 
-    resolved_search = tuple(
-        Path(d).expanduser().resolve() for d in (search_dirs or ())
-    )
+    resolved_search = tuple(Path(d).expanduser().resolve() for d in (search_dirs or ()))
     state = AssetResolverState(
         manifest_path=resolved_manifest,
         base_dir=resolved_base,

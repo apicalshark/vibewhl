@@ -16,9 +16,7 @@ from vibewhl.core.analysis import (
     StemDiagnostics,
     StemMaskingEntry,
 )
-from vibewhl.core.automation import (
-    AutomationLane,
-)
+from vibewhl.core.automation import AutomationLane
 from vibewhl.core.buffer import (
     AudioBuffer,
     PanLaw,
@@ -31,10 +29,7 @@ from vibewhl.core.errors import (
     validate_finite_float,
     validate_optional_finite_float,
 )
-from vibewhl.core.freeze import (
-    FreezeMode,
-    TrackFreezeState,
-)
+from vibewhl.core.freeze import FreezeMode, TrackFreezeState
 from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.playlist import (
     Clip,
@@ -46,9 +41,7 @@ from vibewhl.core.playlist import (
 )
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
-from vibewhl.fx.master import (
-    master_bus,
-)
+from vibewhl.fx.master import master_bus
 from vibewhl.instruments._tuning import TuningProtocol, validate_tuning
 
 _DEFAULT_MASTER_BUS = master_bus
@@ -60,17 +53,7 @@ _VALID_SEND_TAPS: frozenset[str] = frozenset({"pre_fx", "pre_fader", "post_fader
 
 @dataclass
 class SendRoute:
-    """A Send from a Track/Bus to another Bus/Aux with 3-point tap & mute options.
-
-    - ``tap`` selects ``'pre_fx'`` (before insert FX), ``'pre_fader'`` (after
-      insert FX, before fader/pan), or ``'post_fader'`` (after fader/pan).
-    - ``pre_fader=True`` is kept fully backward-compatible as shorthand for
-      ``tap='pre_fader'`` when ``tap`` is omitted.
-    - ``mute=True`` mutes this send without removing its routing.
-    - ``sidechain_only=True`` routes the signal only into the target's
-      sidechain/trigger path (level-0) without adding audible signal to the
-      target bus.
-    """
+    """Send from a Track/Bus to another Bus/Aux with 3-point tap, mute, and sidechain_only."""
 
     target: str = ""
     gain_db: float = 0.0

@@ -341,7 +341,9 @@ def _export_fx_chain(
     eq_bands: list[tuple[int, str, float, float | None, float | None, bool]] = []
     any_emitted = False
 
-    def _reg(stage_idx: int, pname: str, pid: str, unit: str, xform: Any = None) -> None:
+    def _reg(
+        stage_idx: int, pname: str, pid: str, unit: str, xform: Any = None
+    ) -> None:
         if param_registry is not None and owner_kind and raw_owner_name:
             param_registry[(owner_kind, raw_owner_name, "fx", (stage_idx, pname))] = (
                 pid,
@@ -411,7 +413,14 @@ def _export_fx_chain(
         proc = stage.processor
         if isinstance(proc, HighpassFilter):
             eq_bands.append(
-                (stage_idx, "highPass", float(proc.cutoff_frequency_hz), None, None, stage.enabled)
+                (
+                    stage_idx,
+                    "highPass",
+                    float(proc.cutoff_frequency_hz),
+                    None,
+                    None,
+                    stage.enabled,
+                )
             )
             report.add_approximated(
                 "effects",
@@ -420,7 +429,14 @@ def _export_fx_chain(
             )
         elif isinstance(proc, LowpassFilter):
             eq_bands.append(
-                (stage_idx, "lowPass", float(proc.cutoff_frequency_hz), None, None, stage.enabled)
+                (
+                    stage_idx,
+                    "lowPass",
+                    float(proc.cutoff_frequency_hz),
+                    None,
+                    None,
+                    stage.enabled,
+                )
             )
             report.add_approximated(
                 "effects",
@@ -529,7 +545,9 @@ def _export_fx_chain(
                     "value": _fmt_float(float(proc.release_ms) / 1000.0),
                 },
             )
-            _reg(stage_idx, "release_ms", rel_id, "seconds", lambda v: float(v) / 1000.0)
+            _reg(
+                stage_idx, "release_ms", rel_id, "seconds", lambda v: float(v) / 1000.0
+            )
             thresh_id = ids.next("par")
             ET.SubElement(
                 comp_el,
@@ -857,11 +875,7 @@ def _export_automation_points(
         else:
             eff_curve = pt.curve if pt.curve is not None else lane.curve
             interp = "hold" if eff_curve == "step" else "linear"
-            val = (
-                value_transform(pt.value)
-                if value_transform is not None
-                else pt.value
-            )
+            val = value_transform(pt.value) if value_transform is not None else pt.value
             ET.SubElement(
                 pts_el,
                 "RealPoint",
@@ -3264,7 +3278,9 @@ def import_dawproject(
                         s_unit,
                     )
                     if dest_ref:
-                        s_list.append((dest_ref, s_db, s_type == "pre", s_vol_id, s_unit))
+                        s_list.append(
+                            (dest_ref, s_db, s_type == "pre", s_vol_id, s_unit)
+                        )
                 if s_list:
                     pending_sends.append((kind, name, s_list))
 
@@ -3804,9 +3820,7 @@ def import_dawproject(
                             else le_default,
                         )
                         if content_unit == "beats":
-                            _validate_beat_bound(
-                                ls_raw, f"Clip({clip_name}).loopStart"
-                            )
+                            _validate_beat_bound(ls_raw, f"Clip({clip_name}).loopStart")
                             _validate_beat_bound(le_raw, f"Clip({clip_name}).loopEnd")
                             if le_raw > ls_raw:
                                 loop_enabled = True
@@ -3904,7 +3918,10 @@ def import_dawproject(
                         val = 1.0 if v_raw >= 0.5 else 0.0
                     elif ptype == "fx":
                         _st_idx, pname = extra
-                        if pname in ("attack_ms", "release_ms") and val_unit == "seconds":
+                        if (
+                            pname in ("attack_ms", "release_ms")
+                            and val_unit == "seconds"
+                        ):
                             val = v_raw * 1000.0
                         else:
                             val = v_raw

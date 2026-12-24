@@ -7,16 +7,17 @@ import numpy as np
 from vibewhl.assembly._session_freeze import track_freeze_fingerprint
 from vibewhl.assembly._session_mix_helpers import (
     accum_inplace_helper,
-    apply_channel_delay_helper,
     apply_fader_param_helper,
     apply_legacy_automation_clips_helper,
     apply_mute_gate_helper,
+    apply_node_sidechains_and_delay_helper,
     apply_trim_param_helper,
     apply_width_only_helper,
     apply_width_pan_helper,
     effective_sends_helper,
     lookup_send_curve,
     route_node_sends_helper,
+    validate_sidechain_routes_helper,
 )
 from vibewhl.assembly._session_models import (
     ModulationRoute,
@@ -118,25 +119,7 @@ class _SessionMixGraphMixin(_SessionMixinHost):
         render_order = self._render_order(tl, entries=mod_entries)
 
         # Validate sidechain targets/triggers up front.
-        for sc in self.sidechains:
-            if self._resolve_sidechain_target_node(sc.target) is None:
-                raise ValueError(
-                    f"Sidechain route targets unknown Track/Bus '{sc.target}'."
-                )
-            trig_kind, trig_val = self._parse_trigger_spec(
-                sc.trigger, trigger_tap=sc.trigger_tap, default_track_tap="post_fx"
-            )
-            if (
-                trig_kind == "unknown"
-                or (
-                    trig_kind in ("pre_fx", "post_fx")
-                    and str(trig_val) not in self.tracks
-                )
-                or (trig_kind == "bus" and str(trig_val) not in self.buses)
-            ):
-                raise ValueError(
-                    f"Sidechain route uses unknown trigger Track/Bus '{sc.trigger}'."
-                )
+        validate_sidechain_routes_helper(self)
 
         active_tracks, active_buses, tracks_to_master, buses_to_master = (
             self._resolve_active_mix_nodes(
@@ -403,29 +386,19 @@ class _SessionMixGraphMixin(_SessionMixinHost):
             )
             if post_fader_unpanned is not None:
                 post_fader_unpanned = post_fader_unpanned.pad_or_trim(total)
-            for route in self.sidechains:
-                if self._resolve_sidechain_target_node(route.target) == (
+            aligned, pre_fader_aligned, post_fader_unpanned = (
+                apply_node_sidechains_and_delay_helper(
+                    self,
                     "track",
                     node_name,
-                ):
-                    trig = _resolve_sidechain_trigger(route)
-                    if trig is not None:
-                        aligned = self._apply_sidechain_route(
-                            aligned, trig, route, total
-                        )
-                        if pre_fader_aligned is not None:
-                            pre_fader_aligned = self._apply_sidechain_route(
-                                pre_fader_aligned, trig, route, total
-                            )
-                        if post_fader_unpanned is not None:
-                            post_fader_unpanned = self._apply_sidechain_route(
-                                post_fader_unpanned, trig, route, total
-                            )
-            aligned = apply_channel_delay_helper(aligned, track.delay_ms, total)
-            if post_fader_unpanned is not None:
-                post_fader_unpanned = apply_channel_delay_helper(
-                    post_fader_unpanned, track.delay_ms, total
+                    aligned,
+                    post_fader_unpanned,
+                    track.delay_ms,
+                    _resolve_sidechain_trigger,
+                    total,
+                    pre_fader=pre_fader_aligned,
                 )
+            )
             return aligned, post_fx, pre_fx_buf, pre_fader_aligned, post_fader_unpanned
 
         # Process Tracks and Buses in unified cycle-checked DAG topological order.
@@ -734,27 +707,18 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                             total,
                         )
 
-                    for route in self.sidechains:
-                        if self._resolve_sidechain_target_node(route.target) == (
+                    b_buf, _, bus_post_fader_unpanned = (
+                        apply_node_sidechains_and_delay_helper(
+                            self,
                             "bus",
                             b_name,
-                        ):
-                            trig = _resolve_sidechain_trigger(route)
-                            if trig is not None:
-                                b_buf = self._apply_sidechain_route(
-                                    b_buf, trig, route, total
-                                )
-                                if bus_post_fader_unpanned is not None:
-                                    bus_post_fader_unpanned = (
-                                        self._apply_sidechain_route(
-                                            bus_post_fader_unpanned, trig, route, total
-                                        )
-                                    )
-                    b_buf = apply_channel_delay_helper(b_buf, bus.delay_ms, total)
-                    if bus_post_fader_unpanned is not None:
-                        bus_post_fader_unpanned = apply_channel_delay_helper(
-                            bus_post_fader_unpanned, bus.delay_ms, total
+                            b_buf,
+                            bus_post_fader_unpanned,
+                            bus.delay_ms,
+                            _resolve_sidechain_trigger,
+                            total,
                         )
+                    )
                     cache.mark_changed("bus", b_name)
 
                 cache.record_bus(

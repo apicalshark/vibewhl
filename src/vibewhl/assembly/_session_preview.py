@@ -603,14 +603,21 @@ class _SessionPreviewMixin(_SessionMixinHost):
         )
         max_neg_delay_sec = max(
             [0.0]
-            + [max(0.0, -float(self.tracks[n].delay_ms)) / 1000.0 for n in needed_tracks]
+            + [
+                max(0.0, -float(self.tracks[n].delay_ms)) / 1000.0
+                for n in needed_tracks
+            ]
             + [max(0.0, -float(self.buses[n].delay_ms)) / 1000.0 for n in needed_buses]
         )
         pos_margin_beats = (
-            tl_orig.seconds_to_beats(max_pos_delay_sec) if max_pos_delay_sec > 0.0 else 0.0
+            tl_orig.seconds_to_beats(max_pos_delay_sec)
+            if max_pos_delay_sec > 0.0
+            else 0.0
         )
         neg_margin_beats = (
-            tl_orig.seconds_to_beats(max_neg_delay_sec) if max_neg_delay_sec > 0.0 else 0.0
+            tl_orig.seconds_to_beats(max_neg_delay_sec)
+            if max_neg_delay_sec > 0.0
+            else 0.0
         )
         render_start_beat = max(0.0, req_start_beat - preroll - pos_margin_beats)
         render_end_beat = req_end_beat + neg_margin_beats

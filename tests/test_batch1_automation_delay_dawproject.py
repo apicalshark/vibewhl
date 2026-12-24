@@ -122,10 +122,14 @@ def test_automation_clip_non_destructive_loop_rate_scale_offset_and_slice() -> N
     pl = Playlist()
     pl.add_clip("lead", clip)
     sliced = pl.slice_range(1.0, 3.0, timeline=tl)
-    sliced_clips = [c for c in sliced.clips_by_track["lead"] if isinstance(c, AutomationClip)]
+    sliced_clips = [
+        c for c in sliced.clips_by_track["lead"] if isinstance(c, AutomationClip)
+    ]
     assert len(sliced_clips) == 1
     scurve = sliced_clips[0].lane.evaluate(tl, int(tl.beats_to_samples(2.0)))
-    assert float(scurve[int(tl.beats_to_samples(0.5))]) == pytest.approx(-12.0, abs=1e-2)
+    assert float(scurve[int(tl.beats_to_samples(0.5))]) == pytest.approx(
+        -12.0, abs=1e-2
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -164,14 +168,20 @@ def test_track_and_bus_post_strip_delay_ms_and_preview(tmp_path: Path) -> None:
     assert prev.audio.peak_dbfs() > -12.0
 
 
-def test_track_offset_samples_applies_to_audio_clip_and_pattern_clip(tmp_path: Path) -> None:
+def test_track_offset_samples_applies_to_audio_clip_and_pattern_clip(
+    tmp_path: Path,
+) -> None:
     sess = Session(bpm=120.0, bars=2.0)
     imp = _impulse(0, total_samples=SAMPLE_RATE // 4)
-    aclip = AudioClip(source=imp, start_beat=0.0, declick=False, fade_in_ms=0.0, fade_out_ms=0.0)
+    aclip = AudioClip(
+        source=imp, start_beat=0.0, declick=False, fade_in_ms=0.0, fade_out_ms=0.0
+    )
     # 1 beat at 120 BPM = 0.5s = 24000 samples
     sess.add_track("ac", clips=[aclip], offset_beats=1.0)
 
-    pat = Pattern(notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=110)])
+    pat = Pattern(
+        notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=110)]
+    )
     sess.add_track("pc", instrument=Synth("epiano"), pattern=pat, offset_beats=1.0)
 
     bundle = sess.render(tmp_path / "out", bypass_mastering=True)
@@ -223,7 +233,9 @@ def test_mute_automation_step_gate_and_dawproject_roundtrip(tmp_path: Path) -> N
         delay_ms=2.5,
         mute_automation=mute_lane,
         modulations=[
-            ModulationRoute(target="pad.fx:0.cutoff_hz", source=cutoff_lane, mode="replace"),
+            ModulationRoute(
+                target="pad.fx:0.cutoff_hz", source=cutoff_lane, mode="replace"
+            ),
             ModulationRoute(target="pad.send:verb", source=send_lane, mode="replace"),
         ],
     )
@@ -266,13 +278,17 @@ def test_mute_automation_step_gate_and_dawproject_roundtrip(tmp_path: Path) -> N
     assert "track:pad.send:verb" in mod_targets
 
     # AudioClip loop round-tripped
-    imp_aclip = next(c for c in imported.tracks["loop_trk"].clips if isinstance(c, AudioClip))
+    imp_aclip = next(
+        c for c in imported.tracks["loop_trk"].clips if isinstance(c, AudioClip)
+    )
     assert imp_aclip.loop is True
     assert imp_aclip.loop_start_beats == pytest.approx(0.0, abs=1e-3)
     assert imp_aclip.loop_end_beats == pytest.approx(1.0, abs=1e-3)
 
     # PatternClip non-destructive playStart/playStop round-tripped
-    imp_pclip = next(c for c in imported.tracks["midi_trk"].clips if isinstance(c, PatternClip))
+    imp_pclip = next(
+        c for c in imported.tracks["midi_trk"].clips if isinstance(c, PatternClip)
+    )
     assert imp_pclip.offset_beats == pytest.approx(1.0, abs=1e-3)
     assert imp_pclip.length_beats == pytest.approx(2.0, abs=1e-3)
     assert len(imp_pclip.pattern.notes) == 2
