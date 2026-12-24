@@ -431,6 +431,36 @@ def effect_catalog(
         goal_knob,
         transient_shaper,
     )
+    from vibewhl.fx.swtd_fx_dynamics_drive import (
+        BlutdruckFX,
+        DreckschleuderFX,
+        EndstationFX,
+        FaustschlagFX,
+        FettnapfFX,
+        GewaltenteilungFX,
+        HellseherFX,
+        KlebstoffFX,
+        LuftpumpeFX,
+        Pump3FX,
+        TuersteherFX,
+        WachhundFX,
+        ZahnarztFX,
+    )
+    from vibewhl.fx.swtd_fx_space_color import (
+        BandsalatFX,
+        BreitwandFX,
+        DoppelgaengerFX,
+        GlanzstueckFX,
+        KarussellFX,
+        KornkreisFX,
+        ReplikantFX,
+        SchallRaumFX,
+        SchattenmannFX,
+        SchlafwagenFX,
+        SchluckaufFX,
+        TiefgarageFX,
+        TimezoneFX,
+    )
     from vibewhl.fx.vocal_dsp import formant_shift, pitch_correct, vocoder
 
     entries: dict[str, dict[str, Any]] = {}
@@ -659,6 +689,34 @@ def effect_catalog(
         ("PMixFX", "stereo", PMixFX, []),
         ("TMixFX", "eq", TMixFX, []),
         ("ScopeAnalyzer", "analysis", ScopeAnalyzer, []),
+        # Wave 8: SWTD Audio Space, Time, Modulation & Color FX (13)
+        ("KornkreisFX", "granular", KornkreisFX, []),
+        ("SchallRaumFX", "reverb", SchallRaumFX, []),
+        ("ReplikantFX", "delay", ReplikantFX, []),
+        ("TimezoneFX", "reverb", TimezoneFX, []),
+        ("SchlafwagenFX", "dynamics", SchlafwagenFX, []),
+        ("BandsalatFX", "creative", BandsalatFX, []),
+        ("TiefgarageFX", "eq", TiefgarageFX, []),
+        ("BreitwandFX", "stereo", BreitwandFX, []),
+        ("DoppelgaengerFX", "modulation", DoppelgaengerFX, []),
+        ("KarussellFX", "modulation", KarussellFX, []),
+        ("SchluckaufFX", "timing", SchluckaufFX, []),
+        ("GlanzstueckFX", "distortion", GlanzstueckFX, []),
+        ("SchattenmannFX", "eq", SchattenmannFX, []),
+        # Wave 8: SWTD Audio Dynamics, Drive, EQ, Filter, Utility & Sidechain FX (13)
+        ("DreckschleuderFX", "distortion", DreckschleuderFX, []),
+        ("KlebstoffFX", "dynamics", KlebstoffFX, []),
+        ("BlutdruckFX", "dynamics", BlutdruckFX, []),
+        ("GewaltenteilungFX", "dynamics", GewaltenteilungFX, []),
+        ("FaustschlagFX", "dynamics", FaustschlagFX, []),
+        ("EndstationFX", "mastering", EndstationFX, []),
+        ("HellseherFX", "eq", HellseherFX, []),
+        ("ZahnarztFX", "spectral", ZahnarztFX, []),
+        ("FettnapfFX", "distortion", FettnapfFX, []),
+        ("WachhundFX", "filter", WachhundFX, []),
+        ("TuersteherFX", "dynamics", TuersteherFX, []),
+        ("LuftpumpeFX", "dynamics", LuftpumpeFX, []),
+        ("Pump3FX", "dynamics", Pump3FX, []),
     ]
     _aquanode_fx_ranges: dict[str, tuple[float | None, float | None]] = {
         "adi_max_hz": (500.0, 24000.0),
@@ -834,7 +892,7 @@ def effect_catalog(
             stage_ranges.update(_aquanode_fx_ranges)
         downspout_specs: dict[str, dict[str, Any]] = {}
         if getattr(fn, "__module__", "").startswith(
-            "vibewhl.fx.downspout_"
+            ("vibewhl.fx.downspout_", "vibewhl.fx.swtd_")
         ) and hasattr(fn, "parameter_specs"):
             downspout_specs = fn.parameter_specs()
             for pname, pspec in downspout_specs.items():
@@ -1309,6 +1367,12 @@ def midi_fx_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
         "sidecar": (
             "harmony",
             ["midi", "midi_fx", "harmony", "companion", "follower", "downspout"],
+            [],
+            [],
+        ),
+        "t0x1c": (
+            "sequencer",
+            ["midi", "midi_fx", "sequencer", "chords", "euclid", "generative", "swtd"],
             [],
             [],
         ),

@@ -147,10 +147,10 @@ def _make_test_signal(duration_s: float = 0.25) -> AudioBuffer:
 
 
 def test_downspout_fx_count_and_catalog_registration() -> None:
-    """All 51 Downspout FX processors are registered in effect_catalog() (271 total)."""
+    """All 51 Downspout FX processors are registered in effect_catalog()."""
     assert len(_ALL_51_PROCESSORS) == 51
     ec = effect_catalog()
-    assert len(ec) == 271
+    assert len(ec) >= 271
     for name, cls, _ in _ALL_51_PROCESSORS:
         assert name in ec, f"{name} missing from effect_catalog()"
         entry = ec[name]

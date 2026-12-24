@@ -132,6 +132,7 @@ ALLOWED_MIDI_FX_STAGES: frozenset[str] = frozenset(
         "mixgen",
         "retune",
         "sidecar",
+        "t0x1c",
     }
 )
 

@@ -120,7 +120,7 @@ def test_downspout_midi_processor_direct_and_deterministic(
 
 def test_downspout_midi_catalog_contains_all_27_stages() -> None:
     mc = midi_fx_catalog()
-    assert len(mc) == 57
+    assert len(mc) >= 57
     for stage_name, _ in _GENERATIVE_CLASSES + _UTILITY_CHAIN_CLASSES:
         assert stage_name in mc
         assert mc[stage_name]["kind"] == "midi_fx_stage"

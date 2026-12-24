@@ -95,6 +95,7 @@ ALLOWED_MIDI_FX_STAGES: frozenset[str] = frozenset(
         "mixgen",
         "retune",
         "sidecar",
+        "t0x1c",
     }
 )
 
@@ -5682,6 +5683,70 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             },
             enabled=enabled,
             name=name,
+        )
+
+    def t0x1c(
+        self,
+        *,
+        mode: str = "chord",
+        root: Annotated[int, Param(min=0, max=127)] = 60,
+        scale: str = "minor",
+        steps: Annotated[int, Param(min=1, max=64)] = 16,
+        hits: Annotated[int, Param(min=1, max=64)] = 7,
+        rotate: Annotated[int, Param(min=-64, max=64)] = 0,
+        step_div: str = "1/16",
+        chord_type: str = "auto3",
+        progression: str = "i_vi_iv_v",
+        drum_style: str = "techno",
+        density: Annotated[float, Param(min=0.0, max=1.0)] = 0.65,
+        ratchet: Annotated[int, Param(min=1, max=8)] = 1,
+        accumulator: Annotated[int, Param(min=-12, max=12)] = 0,
+        mutate_amount: Annotated[float, Param(min=0.0, max=1.0)] = 0.0,
+        gate: Annotated[float, Param(min=0.05, max=1.0)] = 0.75,
+        velocity: Annotated[int, Param(min=1, max=127)] = 96,
+        channel: Annotated[int, Param(min=0, max=15)] = 0,
+        bars: Annotated[int, Param(min=1, max=32)] = 2,
+        seed: Annotated[int, Param(min=0, max=2147483647)] = 0,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """OXI-One-inspired chord/step/generative MIDI sequencer (SWTD T0X1C)."""
+
+        params: dict[str, Any] = {
+            "mode": mode,
+            "root": int(root),
+            "scale": scale,
+            "steps": int(steps),
+            "hits": int(hits),
+            "rotate": int(rotate),
+            "step_div": step_div,
+            "chord_type": chord_type,
+            "progression": progression,
+            "drum_style": drum_style,
+            "density": float(density),
+            "ratchet": int(ratchet),
+            "accumulator": int(accumulator),
+            "mutate_amount": float(mutate_amount),
+            "gate": float(gate),
+            "velocity": int(velocity),
+            "channel": int(channel),
+            "bars": int(bars),
+        }
+
+        def _fn(notes: list[NoteEvent], **kwargs: Any) -> list[NoteEvent]:
+            from vibewhl.core.swtd_control import T0x1cSequencer
+
+            call_kwargs = dict(kwargs)
+            call_kwargs.setdefault("seed", int(seed))
+            return T0x1cSequencer(**call_kwargs).process(notes)
+
+        return self._add_builtin(
+            _fn,
+            "t0x1c",
+            params,
+            enabled=enabled,
+            name=name,
+            seed=int(seed),
         )
 
 
