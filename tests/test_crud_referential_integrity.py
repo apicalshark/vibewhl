@@ -129,7 +129,7 @@ def test_replace_and_remove_track_prune_stale_modulations_and_sidechains(
 def test_rename_track_cascades_clips_modulations_and_sidechains(tmp_path: Path) -> None:
     session = Session(bpm=120.0, bars=1.0)
     clip = AudioClip(source=_sine(220.0, 0.5), start_beat=0.0)
-    session.add_track("lead", clips=[clip], fx=FXChain().lowpass(2000.0))
+    session.add_track("lead", clips=[clip], fx=FXChain().lowpass(2000.0), isolate=False)
     session.add_track("pad", _sine(330.0, 2.0))
     session.add_modulation("lead.fx:0.cutoff_hz", LFO("sine", rate_hz=1.0), depth=400.0)
     session.add_modulation("track:lead.pan", LFO("sine", rate_hz=0.5), depth=0.3)
@@ -311,7 +311,7 @@ def test_single_canonical_clip_store_and_standalone_track() -> None:
 
     # Session-managed track uses Playlist.clips_by_track as the single canonical store.
     session = Session(bpm=120.0, bars=1.0)
-    track = session.add_track("lead", clips=[clip1, clip2])
+    track = session.add_track("lead", clips=[clip1, clip2], isolate=False)
     assert track.clips == [clip1, clip2]
     assert session._merged_clips(track) == [clip1, clip2]
 
@@ -487,9 +487,9 @@ def test_remove_and_rename_preserve_automation_clip_integrity() -> None:
     bass_clip = AutomationClip(
         lane=lane, target="track:bass.fader_db", start_beat=0.0, length_beats=4.0
     )
-    s.add_clip("lead", fx_clip)
-    s.add_clip("lead", bus_clip)
-    s.add_clip("lead", bass_clip)
+    fx_clip = s.add_clip("lead", fx_clip)
+    bus_clip = s.add_clip("lead", bus_clip)
+    bass_clip = s.add_clip("lead", bass_clip)
 
     s.rename_bus("reverb", "hall")
     assert fx_clip.target == "reverb.mix"

@@ -9,6 +9,7 @@ Inspired by professional studio consoles and studio console's mix engine:
 
 from __future__ import annotations
 
+import copy
 import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import InitVar, dataclass, field
@@ -154,6 +155,47 @@ class Session(
     @property
     def total_samples(self) -> int:
         return self.timeline.bars_to_samples(self.bars)
+
+    def clone(self) -> Session:
+        """Return an independent deep copy of this Session with isolated FX, tracks, buses, and playlist.
+
+        Preserves intra-session ``Pattern`` identity across clips via ``memo`` while
+        isolating cloned patterns from the source session, and re-binds every cloned
+        ``Track._playlist`` to the cloned ``Session.playlist``.
+        """
+        return copy.deepcopy(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Session:
+        cls = type(self)
+        cloned = cls.__new__(cls)
+        memo[id(self)] = cloned
+        # Deep-copy playlist first so Track.__deepcopy__ can bind to cloned.playlist
+        # and intra-session Pattern identity is preserved across clips via memo.
+        cloned_playlist = copy.deepcopy(self.playlist, memo)
+        cloned.playlist = cloned_playlist
+        cloned.bpm = float(self.bpm)
+        cloned.bars = float(self.bars)
+        cloned.beats_per_bar = int(self.beats_per_bar)
+        cloned.title = str(self.title)
+        cloned.tempo_points = copy.deepcopy(self.tempo_points, memo)
+        cloned.meter_map = copy.deepcopy(self.meter_map, memo)
+        cloned.tuning = copy.deepcopy(self.tuning, memo)
+        cloned.tracks = copy.deepcopy(self.tracks, memo)
+        cloned.buses = copy.deepcopy(self.buses, memo)
+        cloned.vca_groups = copy.deepcopy(self.vca_groups, memo)
+        cloned.sidechains = copy.deepcopy(self.sidechains, memo)
+        cloned.master_fx = copy.deepcopy(self.master_fx, memo)
+        cloned.master_gain_db = float(self.master_gain_db)
+        cloned.master_width = float(self.master_width)
+        cloned.pan_law = self.pan_law
+        cloned.modulations = copy.deepcopy(self.modulations, memo)
+        cloned.modulators = copy.deepcopy(self.modulators, memo)
+        cloned.post_master_fx = copy.deepcopy(self.post_master_fx, memo)
+        cloned.cache_dir = copy.deepcopy(self.cache_dir, memo)
+        cloned._render_midi_cache = None
+        for track in cloned.tracks.values():
+            object.__setattr__(track, "_playlist", cloned_playlist)
+        return cloned
 
     def export_dawproject(
         self,

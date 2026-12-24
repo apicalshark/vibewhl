@@ -612,12 +612,12 @@ def test_validate_catches_mutated_midi_fx_stage_params_on_track_and_clip() -> No
     pat = Pattern(notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0)])
 
     track_midi = MidiFXChain().arpeggiator(mode="up")
-    track_midi.set_stage_param(0, "mode", "bogus_mode")
+    track_midi.stages[0].params["mode"] = "bogus_mode"
 
     clip_midi = MidiFXChain().scale_quantizer(
         key="C", mode="major", direction="nearest"
     )
-    clip_midi.set_stage_param(0, "direction", "sideways")
+    clip_midi.stages[0].params["direction"] = "sideways"
 
     s.add_track(
         "lead",

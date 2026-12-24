@@ -90,6 +90,7 @@ vibewhl/
 │   │   ├── reverse_engineer.py     # Reference timbre analysis & candidate processor chain estimation (`reverse_engineer_mix`)
 │   │   ├── faust_util.py           # Shared Faust DSP compilation utilities
 │   │   ├── routing_types.py        # Shared `SendRoute` & `_normalize_sends` leaf types
+│   │   ├── errors.py               # Typed error hierarchy (`VibewhlError`, `SessionValidationError`, `MissingDependencyError`, `ParameterValidationError`) & finiteness guards
 │   │   ├── validation.py           # `ValidationReport` & `ValidationIssue` schemas
 │   │   ├── _hooks.py               # Typed `Protocol` dependency-inversion hook registries for Layer 1
 │   │   ├── _biquad.py              # Shared RBJ biquad coefficient & filter internals

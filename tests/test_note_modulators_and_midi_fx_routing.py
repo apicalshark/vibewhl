@@ -145,6 +145,7 @@ def test_post_midi_fx_arpeggiator_triggers_adsr_and_lfo_16_times_and_runs_once()
             ModulationRoute(target="width", source=vel_mod, depth=0.5, mode="add"),
             ModulationRoute(target="fader_db", source=kt_mod, depth=1.0, mode="add"),
         ],
+        isolate=False,
     )
 
     out_curves: dict = {}

@@ -17,6 +17,7 @@ Phase 4C capabilities:
 
 from __future__ import annotations
 
+import copy
 import math
 import re
 import shutil
@@ -975,6 +976,31 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         self._sample_cache = {}
         self._sample_sr_cache = {}
         self._pitched_cache = {}
+
+    def clone(self) -> SFZInstrument:
+        """Return an independent copy of this SFZInstrument without duplicating sample caches."""
+        return copy.deepcopy(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> SFZInstrument:
+        cls = type(self)
+        cloned = cls.__new__(cls)
+        memo[id(self)] = cloned
+        cloned.sfz_path = Path(self.sfz_path)
+        cloned.root_dir = Path(self.root_dir)
+        cloned.regions = copy.deepcopy(self.regions, memo)
+        cloned.gain = float(self.gain)
+        cloned.tail_seconds = float(self.tail_seconds)
+        cloned.active_keyswitch = self.active_keyswitch
+        cloned.release_override = self.release_override
+        cloned.enable_release_triggers = bool(self.enable_release_triggers)
+        cloned.seed = int(self.seed)
+        cloned.cutoff_hz = self.cutoff_hz
+        cloned.resonance_db = float(self.resonance_db)
+        cloned.allow_ffmpeg = bool(self.allow_ffmpeg)
+        cloned._sample_cache = {}
+        cloned._sample_sr_cache = {}
+        cloned._pitched_cache = {}
+        return cloned
 
     def inspect(self) -> dict[str, Any]:
         """Return read-only structural metadata for SFZInstrument."""

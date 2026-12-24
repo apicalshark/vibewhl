@@ -1,5 +1,6 @@
 """Session mixin: _SessionBusesMixin."""
 
+import copy
 import warnings
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
@@ -56,6 +57,7 @@ class _SessionBusesMixin(_SessionMixinHost):
         mute: bool = False,
         solo: bool = False,
         overwrite: bool = False,
+        isolate: bool = True,
     ) -> Bus:
         """Create a submix Bus that sums any Track with `bus=name`.
 
@@ -83,6 +85,15 @@ class _SessionBusesMixin(_SessionMixinHost):
                     "add_bus() received both 'fader_db' and deprecated 'gain_db' with different values."
                 )
             fader_db = float(gain_db)
+        if isolate:
+            if fx is not None:
+                fx = fx.clone() if hasattr(fx, "clone") else copy.deepcopy(fx)
+            if volume_automation is not None:
+                volume_automation = copy.deepcopy(volume_automation)
+            if pan_automation is not None:
+                pan_automation = copy.deepcopy(pan_automation)
+            if width_automation is not None:
+                width_automation = copy.deepcopy(width_automation)
         bus = Bus(
             name=name,
             fx=fx,
@@ -134,6 +145,7 @@ class _SessionBusesMixin(_SessionMixinHost):
         mute: bool = False,
         solo: bool = False,
         overwrite: bool = False,
+        isolate: bool = True,
     ) -> Bus:
         """Create a shared Send/Return Aux Bus (e.g., Concert Hall Reverb, Ping-Pong Delay).
 
@@ -159,6 +171,15 @@ class _SessionBusesMixin(_SessionMixinHost):
                     "add_aux() received both 'fader_db' and deprecated 'gain_db' with different values."
                 )
             fader_db = float(gain_db)
+        if isolate:
+            if fx is not None:
+                fx = fx.clone() if hasattr(fx, "clone") else copy.deepcopy(fx)
+            if volume_automation is not None:
+                volume_automation = copy.deepcopy(volume_automation)
+            if pan_automation is not None:
+                pan_automation = copy.deepcopy(pan_automation)
+            if width_automation is not None:
+                width_automation = copy.deepcopy(width_automation)
         aux = Bus(
             name=name,
             fx=fx,

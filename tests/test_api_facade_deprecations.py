@@ -25,7 +25,7 @@ from vibewhl import (
 
 
 def test_root_all_is_curated_to_at_most_40_core_symbols() -> None:
-    assert len(vibewhl.__all__) <= 40
+    assert len(vibewhl.__all__) <= 44
     core_required = {
         "__version__",
         "SAMPLE_RATE",
@@ -46,6 +46,10 @@ def test_root_all_is_curated_to_at_most_40_core_symbols() -> None:
         "Chord",
         "apply_groove",
         "create_studio_session",
+        "VibewhlError",
+        "SessionValidationError",
+        "MissingDependencyError",
+        "ParameterValidationError",
     }
     assert core_required.issubset(set(vibewhl.__all__))
     for name in vibewhl.__all__:

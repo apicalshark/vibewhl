@@ -8,6 +8,7 @@ Clean-room implementation: a Playlist lane is always bound to a named Track
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import inspect
 import warnings
@@ -2034,6 +2035,21 @@ class Playlist:
             self.key_map = KeyMap(markers=list(self.key_map))
         for name in self.clips_by_track:
             self.clips_by_track[name].sort(key=lambda c: float(c.start_beat))
+
+    def clone(self) -> Playlist:
+        """Return an independent deep copy of this Playlist, preserving intra-playlist Pattern identity."""
+        return copy.deepcopy(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Playlist:
+        cls = type(self)
+        cloned = cls.__new__(cls)
+        memo[id(self)] = cloned
+        cloned.clips_by_track = copy.deepcopy(self.clips_by_track, memo)
+        cloned.sections = copy.deepcopy(self.sections, memo)
+        cloned.chord_lane = copy.deepcopy(self.chord_lane, memo)
+        cloned.key_map = copy.deepcopy(self.key_map, memo)
+        cloned.take_lanes = copy.deepcopy(self.take_lanes, memo)
+        return cloned
 
     @property
     def chordlane(self) -> ChordLane:  # deprecated alias spelling

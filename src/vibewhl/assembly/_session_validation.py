@@ -192,10 +192,14 @@ class _SessionValidationMixin(_SessionMixinHost):
                     hint="Pass an FXChain instance or None for post_master_fx.",
                 )
 
-        # 1b. Tuning validation
-        from vibewhl.assembly._session_mix_helpers import validate_session_tuning
+        # 1b. Tuning & master mix parameter validation
+        from vibewhl.assembly._session_mix_helpers import (
+            validate_session_mix_params_helper,
+            validate_session_tuning,
+        )
 
         validate_session_tuning(report, self.tuning)
+        validate_session_mix_params_helper(self, report)
 
         non_aux_buses = sorted(name for name, b in self.buses.items() if not b.is_aux)
         all_buses = sorted(self.buses.keys())
@@ -238,7 +242,7 @@ class _SessionValidationMixin(_SessionMixinHost):
 
             try:
                 track_sends = _normalize_sends(track.sends)
-            except TypeError as exc:
+            except (TypeError, ValueError) as exc:
                 report.add_error(
                     code="invalid_track_send",
                     location=f"track:{name}.sends",
@@ -416,7 +420,7 @@ class _SessionValidationMixin(_SessionMixinHost):
                 )
             try:
                 bus_sends = _normalize_sends(bus.sends)
-            except TypeError as exc:
+            except (TypeError, ValueError) as exc:
                 report.add_error(
                     code="invalid_bus_send",
                     location=f"bus:{b_name}.sends",

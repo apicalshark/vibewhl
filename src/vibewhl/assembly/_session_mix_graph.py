@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 
 from vibewhl.assembly._session_freeze import track_freeze_fingerprint
+from vibewhl.assembly._session_mix_helpers import apply_static_gain_db_helper
 from vibewhl.assembly._session_models import (
     ModulationRoute,
     SendRoute,
@@ -24,6 +25,7 @@ from vibewhl.core.buffer import (
     PanMode,
     apply_stereo_pan_array,
 )
+from vibewhl.core.errors import validate_finite_float
 from vibewhl.core.playlist import AutomationClip
 from vibewhl.core.timeline import Timeline
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
@@ -277,9 +279,9 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                 curve = _param_curve("track", owner, "gain_db")
             if curve is not None:
                 return apply_gain_db_curve(buf, curve)
-            if abs(float(static_trim_db)) > 1e-12:
-                return buf.apply_gain_db(float(static_trim_db))
-            return buf
+            return apply_static_gain_db_helper(
+                buf, f"{owner_kind}:{owner}.trim_db", static_trim_db
+            )
 
         def _apply_fader_param(
             buf: AudioBuffer,
@@ -290,36 +292,32 @@ class _SessionMixGraphMixin(_SessionMixinHost):
             curve = _param_curve(owner_kind, owner, "fader_db")
             if curve is None and owner_kind == "bus":
                 curve = _param_curve("bus", owner, "gain_db")
+            loc = f"{owner_kind}:{owner}.fader_db"
             vcas = self._vca_groups_for(owner_kind, owner)
             if not vcas:
                 if curve is not None:
                     return apply_gain_db_curve(buf, curve)
-                if abs(float(static_fader_db)) > 1e-12:
-                    return buf.apply_gain_db(float(static_fader_db))
-                return buf
+                return apply_static_gain_db_helper(buf, loc, static_fader_db)
             combined: float | np.ndarray = (
                 curve.astype(np.float64)
                 if curve is not None
-                else float(static_fader_db)
+                else validate_finite_float(loc, static_fader_db)
             )
             for vca in vcas:
                 v_curve = _param_curve("vca", vca.name, "fader_db")
                 v_val: float | np.ndarray = (
                     v_curve.astype(np.float64)
                     if v_curve is not None
-                    else float(vca.fader_db)
+                    else validate_finite_float(f"vca:{vca.name}.fader_db", vca.fader_db)
                 )
                 if vca.volume_automation is not None and vca.volume_automation.points:
-                    v_auto = vca.volume_automation.evaluate(
+                    v_val = v_val + vca.volume_automation.evaluate(
                         tl, total, default=0.0
                     ).astype(np.float64)
-                    v_val = v_val + v_auto
                 combined = combined + v_val
             if isinstance(combined, np.ndarray):
                 return apply_gain_db_curve(buf, combined)
-            if abs(float(combined)) > 1e-12:
-                return buf.apply_gain_db(float(combined))
-            return buf
+            return apply_static_gain_db_helper(buf, loc, combined)
 
         def _accum_inplace(dst: np.ndarray, src: AudioBuffer) -> None:
             n = min(dst.shape[1], src.num_samples)

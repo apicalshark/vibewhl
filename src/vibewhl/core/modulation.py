@@ -17,6 +17,7 @@ from scipy.signal import lfilter
 
 from vibewhl.core._dag import topological_sort_with_cycle
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.errors import VibewhlError
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 
 # Mirrors the rhythmic note values used by the FX layer (quarter note = 1 beat).
@@ -920,8 +921,18 @@ class StepModulator:
         return (out * eff_depth).astype(np.float32)
 
 
-class MacroRouteDisabledError(KeyError):
+class MacroRouteDisabledError(VibewhlError, KeyError):
     """Raised when a MacroKnob has an explicitly disabled route matching a target."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = "macro_route_disabled",
+        hint: str | None = None,
+        location: str | None = None,
+    ) -> None:
+        super().__init__(message, code=code, hint=hint, location=location)
 
 
 @dataclass(init=False)

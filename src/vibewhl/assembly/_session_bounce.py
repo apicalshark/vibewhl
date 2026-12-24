@@ -206,6 +206,7 @@ class _SessionBounceMixin(_SessionMixinHost):
                 volume_automation=copy.deepcopy(src.volume_automation),
                 pan_automation=copy.deepcopy(src.pan_automation),
                 width_automation=copy.deepcopy(src.width_automation),
+                isolate=False,
             )
 
         if not keep_source:

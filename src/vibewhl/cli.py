@@ -98,10 +98,14 @@ class CLIError:
     exception_type: str | None = None
     file: str | None = None
     line: int | None = None
+    issues: list[dict[str, Any]] | None = None
 
     def to_json(self) -> str:
         """Serialize the error envelope to a compact JSON string."""
-        return json.dumps(asdict(self), separators=(",", ":"))
+        data = asdict(self)
+        if data.get("issues") is None:
+            data.pop("issues", None)
+        return json.dumps(data, separators=(",", ":"))
 
     def to_plain_text(self) -> str:
         """Format the error as a concise single-line summary for stderr."""
@@ -348,7 +352,9 @@ def _map_script_error_to_cli_error(exc: CLIScriptError) -> tuple[CLIError, CLIEx
             CLIExitCode.RUNTIME_ERROR,
         )
 
-    if isinstance(orig, (FileNotFoundError, ValueError, KeyError, OSError)):
+    if isinstance(
+        orig, (FileNotFoundError, ValueError, KeyError, OSError, RuntimeError)
+    ):
         base_err, exit_code = _map_exception_to_cli_error(orig)
         return (
             replace(
@@ -418,6 +424,45 @@ def _map_exception_to_cli_error(exc: Exception) -> tuple[CLIError, CLIExitCode]:
                 valid_values=exc.valid_values,
             ),
             CLIExitCode.INVALID_ARGUMENT,
+        )
+
+    from vibewhl.core.errors import (
+        MissingDependencyError,
+        SessionValidationError,
+        VibewhlError,
+    )
+
+    if isinstance(exc, VibewhlError):
+        msg = _single_line(exc.message or str(exc)) or exc.__class__.__name__
+        err_code = (exc.code or "INVALID_ARGUMENT").upper()
+        issues_payload: list[dict[str, Any]] | None = None
+        if isinstance(exc, SessionValidationError):
+            issues_payload = exc.to_dict().get("issues") or None
+        if isinstance(exc, MissingDependencyError) or (
+            isinstance(exc, RuntimeError) and not isinstance(exc, ValueError)
+        ):
+            category: Literal[
+                "invalid_argument",
+                "file_not_found",
+                "file_exists",
+                "corrupt_audio",
+                "io_error",
+                "runtime_error",
+            ] = "runtime_error"
+            exit_code = CLIExitCode.RUNTIME_ERROR
+        else:
+            category = "invalid_argument"
+            exit_code = CLIExitCode.INVALID_ARGUMENT
+        return (
+            CLIError(
+                error_code=err_code,
+                category=category,
+                message=msg,
+                hint=exc.hint or "Check command arguments and retry.",
+                valid_values=_extract_available_values(msg),
+                issues=issues_payload,
+            ),
+            exit_code,
         )
 
     if isinstance(exc, ValueError):

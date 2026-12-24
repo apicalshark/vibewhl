@@ -14,6 +14,7 @@ from vibewhl.core.buffer import (
     PanMode,
     apply_stereo_pan_array,
 )
+from vibewhl.core.errors import ParameterValidationError, validate_finite_float
 from vibewhl.core.timeline import Timeline
 
 CurveType = Literal["linear", "smooth", "step", "exp", "log"]
@@ -135,16 +136,24 @@ class AutomationPoint:
     tension: float = 0.0
 
     def __post_init__(self) -> None:
+        b = validate_finite_float("AutomationPoint.beat", self.beat)
+        v = validate_finite_float("AutomationPoint.value", self.value)
         if self.curve is not None and self.curve not in _VALID_CURVES:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"AutomationPoint.curve must be one of {sorted(_VALID_CURVES)} or None, "
-                f"got {self.curve!r}"
+                f"got {self.curve!r}",
+                parameter="AutomationPoint.curve",
+                value=self.curve,
+                valid_range=", ".join(sorted(_VALID_CURVES)),
             )
-        t = float(self.tension)
-        if not np.isfinite(t) or t < -1.0 or t > 1.0:
-            raise ValueError(
-                f"AutomationPoint.tension must be a finite float in [-1.0, 1.0], got {self.tension!r}"
-            )
+        t = validate_finite_float(
+            "AutomationPoint.tension",
+            self.tension,
+            min_value=-1.0,
+            max_value=1.0,
+        )
+        object.__setattr__(self, "beat", b)
+        object.__setattr__(self, "value", v)
         object.__setattr__(self, "tension", t)
 
 
