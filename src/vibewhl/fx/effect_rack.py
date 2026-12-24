@@ -25,7 +25,9 @@ from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.errors import LookupValidationError, ParameterValidationError
 from vibewhl.core.validation import ValidationIssue
 from vibewhl.fx.modular import (
+    _estimate_branch_latency_samples,
     _inspect_branch,
+    _pad_min_length,
     _run_branch,
     _validate_branch,
     _validate_branch_issues,
@@ -356,6 +358,24 @@ class AudioEffectRack:
             f"Unrecognized AudioEffectRack MacroBinding target {binding.target!r}"
         )
 
+    @property
+    def latency_samples(self) -> int:
+        """Total reported latency in samples across parallel chains and post_fx."""
+        if not self._enabled:
+            return 0
+        any_solo = any(c.solo for c in self._chains)
+        max_chain_lat = 0
+        for ch in self._chains:
+            if any_solo:
+                if not ch.solo or ch.mute:
+                    continue
+            elif ch.mute:
+                continue
+            lat = _estimate_branch_latency_samples(ch.fx)
+            max_chain_lat = max(max_chain_lat, lat)
+        post_lat = _estimate_branch_latency_samples(self._post_fx)
+        return max_chain_lat + post_lat
+
     def _run_fx_with_curves(
         self,
         branch: Any,
@@ -364,14 +384,14 @@ class AudioEffectRack:
         fx_curves: dict[tuple[str, str], np.ndarray],
     ) -> np.ndarray:
         if branch is None:
-            return buf.data.astype(np.float64, copy=False)
+            return _pad_min_length(buf.data.astype(np.float64, copy=False), n)
         if fx_curves and hasattr(branch, "process") and hasattr(branch, "get_stage"):
             # Resolve stage identifiers to nested {stage_spec: {param_name: curve}} for FXChain.process
             resolved: dict[int | str, dict[str, np.ndarray]] = {}
             for (stage_spec, param_name), curve in fx_curves.items():
                 resolved.setdefault(stage_spec, {})[param_name] = curve
             out = branch.process(AudioBuffer(buf.data.copy()), param_curves=resolved)
-            return out.pad_or_trim(n).data.astype(np.float64, copy=False)
+            return _pad_min_length(out.data.astype(np.float64, copy=False), n)
         return _run_branch(branch, buf, n)
 
     def process(
@@ -477,11 +497,12 @@ class AudioEffectRack:
                 )
                 chain_fx_curves.setdefault(ch_idx, {})[(stage_spec, param_name)] = arr
 
+        max_chain_lat = 0
         if not self._chains:
             wet = dry.copy()
         else:
             any_solo = any(c.solo for c in self._chains)
-            wet = np.zeros((2, n), dtype=np.float64)
+            rendered_chains: list[tuple[np.ndarray, int]] = []
             for idx, ch in enumerate(self._chains):
                 if any_solo:
                     if not ch.solo or ch.mute:
@@ -512,18 +533,66 @@ class AudioEffectRack:
                 )
                 eff_gain = chain_gain_override.get(idx, ch.gain_db)
                 eff_pan = chain_pan_override.get(idx, ch.pan)
+                if isinstance(eff_gain, np.ndarray) and eff_gain.size < proc.shape[1]:
+                    eff_gain = np.pad(
+                        eff_gain, (0, proc.shape[1] - eff_gain.size), mode="edge"
+                    )
+                if isinstance(eff_pan, np.ndarray) and eff_pan.size < proc.shape[1]:
+                    eff_pan = np.pad(
+                        eff_pan, (0, proc.shape[1] - eff_pan.size), mode="edge"
+                    )
                 proc = _apply_gain_pan_stereo(proc, eff_gain, eff_pan)
                 if isinstance(z_gain, np.ndarray):
-                    wet += proc * z_gain[np.newaxis, :]
+                    if z_gain.size < proc.shape[1]:
+                        z_gain = np.pad(
+                            z_gain, (0, proc.shape[1] - z_gain.size), mode="edge"
+                        )
+                    proc = proc * z_gain[np.newaxis, :]
                 else:
-                    wet += proc * z_gain
+                    proc = proc * z_gain
+                lat = _estimate_branch_latency_samples(ch.fx)
+                max_chain_lat = max(max_chain_lat, lat)
+                rendered_chains.append((proc, lat))
 
+            if not rendered_chains:
+                wet = np.zeros((2, n), dtype=np.float64)
+            else:
+                out_len = max(
+                    n + max_chain_lat,
+                    max(
+                        proc.shape[1] + (max_chain_lat - lat)
+                        for proc, lat in rendered_chains
+                    ),
+                )
+                wet = np.zeros((2, out_len), dtype=np.float64)
+                for proc, lat in rendered_chains:
+                    delay_pad = max_chain_lat - lat
+                    wet[:, delay_pad : delay_pad + proc.shape[1]] += proc
+
+        post_lat = 0
         if self._post_fx is not None:
+            post_lat = _estimate_branch_latency_samples(self._post_fx)
             wet_buf = AudioBuffer(wet.astype(np.float32))
-            wet = self._run_fx_with_curves(self._post_fx, wet_buf, n, post_fx_curves)
+            if post_fx_curves and wet.shape[1] > n:
+                ext_curves = {
+                    k: np.pad(v, (0, wet.shape[1] - v.size), mode="edge")
+                    if v.size < wet.shape[1]
+                    else v[: wet.shape[1]]
+                    for k, v in post_fx_curves.items()
+                }
+            else:
+                ext_curves = post_fx_curves
+            wet = self._run_fx_with_curves(
+                self._post_fx, wet_buf, wet.shape[1], ext_curves
+            )
 
         if self._mix < 1.0:
-            wet = (1.0 - self._mix) * dry + self._mix * wet
+            total_lat = max_chain_lat + post_lat
+            out_len = max(wet.shape[1], n + total_lat)
+            wet = _pad_min_length(wet, out_len)
+            dry_aligned = np.zeros((2, out_len), dtype=np.float64)
+            dry_aligned[:, total_lat : total_lat + n] = dry
+            wet = (1.0 - self._mix) * dry_aligned + self._mix * wet
         return AudioBuffer(wet.astype(np.float32))
 
     def validate(self, *, location: str = "audio_effect_rack") -> list[ValidationIssue]:

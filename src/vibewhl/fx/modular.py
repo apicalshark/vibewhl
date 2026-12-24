@@ -301,18 +301,56 @@ def _serialize_fx_branch(branch: Any) -> dict[str, Any]:
     return {"type": "callable", "name": str(nm)}
 
 
-def _run_branch(branch: Any, buf: AudioBuffer, n: int) -> np.ndarray:
-    """Execute a branch processor (`None`, `FXChain`, or callable) and return (2, n) float64."""
+def _estimate_branch_latency_samples(branch: Any) -> int:
+    """Return reported latency in samples (>= 0) for an FX branch, chain, or stage."""
     if branch is None:
-        return buf.data.astype(np.float64, copy=False)
+        return 0
+    raw_lat = getattr(branch, "latency_samples", None)
+    if callable(raw_lat):
+        raw_lat = raw_lat()
+    if isinstance(raw_lat, (int, float, np.integer, np.floating)) and not isinstance(
+        raw_lat, bool
+    ):
+        return max(0, round(float(raw_lat)))
+    stages = getattr(branch, "_stages", None)
+    if isinstance(stages, Sequence) and not isinstance(stages, (str, bytes)):
+        total = 0
+        for st in stages:
+            if not getattr(st, "enabled", True):
+                continue
+            st_params = getattr(st, "params", None)
+            if isinstance(st_params, Mapping) and "latency_samples" in st_params:
+                val = st_params["latency_samples"]
+                if isinstance(val, (int, float, np.integer, np.floating)):
+                    total += max(0, round(float(val)))
+                    continue
+            proc = getattr(st, "processor", None)
+            if proc is not None:
+                total += _estimate_branch_latency_samples(proc)
+        return total
+    return 0
+
+
+def _pad_min_length(data: np.ndarray, min_len: int) -> np.ndarray:
+    """Pad (2, M) array with trailing zeros only if M < min_len (never truncates tails)."""
+    if data.shape[1] >= min_len:
+        return data
+    pad = min_len - data.shape[1]
+    return np.pad(data, ((0, 0), (0, pad)), mode="constant")
+
+
+def _run_branch(branch: Any, buf: AudioBuffer, n: int) -> np.ndarray:
+    """Execute a branch processor (`None`, `FXChain`, or callable) and return (2, >=n) float64."""
+    if branch is None:
+        return _pad_min_length(buf.data.astype(np.float64, copy=False), n)
     if hasattr(branch, "process") and callable(branch.process):
         out = branch.process(AudioBuffer(buf.data.copy()))
-        return out.pad_or_trim(n).data.astype(np.float64, copy=False)
+        return _pad_min_length(out.data.astype(np.float64, copy=False), n)
     if callable(branch):
         out = branch(AudioBuffer(buf.data.copy()))
         if not isinstance(out, AudioBuffer):
             out = AudioBuffer.from_array(np.asarray(out))
-        return out.pad_or_trim(n).data.astype(np.float64, copy=False)
+        return _pad_min_length(out.data.astype(np.float64, copy=False), n)
     raise TypeValidationError(
         f"FX branch of type {type(branch).__name__} is not processible"
     )
@@ -831,7 +869,8 @@ class FrequencySplitFX:
             bands = _split_lr4_bands(dry, self._crossovers)
 
         any_solo = any(self._solos)
-        out = np.zeros((2, n), dtype=np.float64)
+        band_outputs: list[tuple[float, np.ndarray]] = []
+        out_len = n
         for band_data, branch, weight, muted, soloed in zip(
             bands, self._chains, self._weights, self._mutes, self._solos, strict=True
         ):
@@ -847,12 +886,18 @@ class FrequencySplitFX:
             else:
                 band_buf = AudioBuffer(band_data.astype(np.float32))
                 processed = _run_branch(branch, band_buf, n)
-            out += weight * processed
+            out_len = max(out_len, processed.shape[1])
+            band_outputs.append((weight, processed))
+
+        out = np.zeros((2, out_len), dtype=np.float64)
+        for weight, processed in band_outputs:
+            out[:, : processed.shape[1]] += weight * processed
 
         if self._mix < 1.0:
             aligned_dry = (
                 dry if self._linear_phase else _align_lr4_dry(dry, self._crossovers)
             )
+            aligned_dry = _pad_min_length(aligned_dry, out_len)
             out = (1.0 - self._mix) * aligned_dry + self._mix * out
         return AudioBuffer(out.astype(np.float32))
 
@@ -1138,6 +1183,12 @@ class MidSideFX:
             side_proc = _run_branch(self._side_chain, side_in, n)
             side = 0.5 * (side_proc[0] + side_proc[1])
 
+        out_len = max(n, mid.size, side.size)
+        if mid.size < out_len:
+            mid = np.pad(mid, (0, out_len - mid.size), mode="constant")
+        if side.size < out_len:
+            side = np.pad(side, (0, out_len - side.size), mode="constant")
+
         if abs(self._mid_gain_db) > 1e-9:
             mid = mid * float(10.0 ** (self._mid_gain_db / 20.0))
         if abs(self._side_gain_db) > 1e-9:
@@ -1148,7 +1199,7 @@ class MidSideFX:
         out = np.vstack([out_l, out_r])
 
         if self._mix < 1.0:
-            out = (1.0 - self._mix) * dry + self._mix * out
+            out = (1.0 - self._mix) * _pad_min_length(dry, out_len) + self._mix * out
         return AudioBuffer(out.astype(np.float32))
 
     def inspect(self) -> dict[str, Any]:

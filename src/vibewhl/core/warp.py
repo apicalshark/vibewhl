@@ -177,6 +177,9 @@ def _choose_fft_params(
     return n_fft, hop
 
 
+_PV_FRAME_CHUNK = 512
+
+
 def _stretch_stft_phase_locked(
     s_l: np.ndarray,
     s_r: np.ndarray,
@@ -184,75 +187,104 @@ def _stretch_stft_phase_locked(
     hop: int,
     rate: float,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Vectorized stereo phase-locked STFT time-stretching in float32/complex64."""
+    """Chunked stereo phase-locked STFT time-stretching in float32/complex64.
+
+    Uses complex64 cross-product phasors and unit IPD multiplication in fixed
+    frame chunks to avoid float64 trig loops and bound peak memory.
+    """
     n_bins, n_frames = s_l.shape
     out_frames = max(2, math.ceil((n_frames - 1) / float(rate)) + 1)
     t_steps = np.linspace(0.0, float(n_frames - 1), num=out_frames, dtype=np.float64)
-    i0 = np.floor(t_steps).astype(np.intp)
-    i1 = np.minimum(i0 + 1, n_frames - 1)
-    alpha = (t_steps - i0).astype(np.float32)[np.newaxis, :]
-    one_minus_alpha = np.float32(1.0) - alpha
+    i0_all = np.floor(t_steps).astype(np.intp)
+    i1_all = np.minimum(i0_all + 1, n_frames - 1)
+    alpha_all = (t_steps - i0_all).astype(np.float32)
 
     omega = (2.0 * np.pi / float(n_fft)) * np.arange(n_bins, dtype=np.float64)
-    expected_advance = omega * float(hop)
+    exp_adv = np.exp(1j * omega * float(hop)).astype(np.complex64)  # (n_bins,)
 
-    mag_l = np.abs(s_l).astype(np.float32, copy=False)
-    mag_r = np.abs(s_r).astype(np.float32, copy=False)
-    ang_l = np.angle(s_l).astype(np.float64, copy=False)
-    ang_r = np.angle(s_r).astype(np.float64, copy=False)
+    s_l_c = s_l.astype(np.complex64, copy=False)
+    s_r_c = s_r.astype(np.complex64, copy=False)
+    mag_l = np.abs(s_l_c)
+    mag_r = np.abs(s_r_c)
 
-    ml = one_minus_alpha * mag_l[:, i0] + alpha * mag_l[:, i1]
-    mr = one_minus_alpha * mag_r[:, i0] + alpha * mag_r[:, i1]
+    out_l = np.empty((n_bins, out_frames), dtype=np.complex64)
+    out_r = np.empty((n_bins, out_frames), dtype=np.complex64)
 
-    # Vectorized shared stereo phase step for frames 1..out_frames-1
-    i0_s = i0[1:]
-    i1_s = i1[1:]
-    adv_mask = (i1_s > i0_s)[np.newaxis, :]
-    two_pi = 2.0 * np.pi
+    f32_eps = np.float32(1e-12)
+    f32_one = np.float32(1.0)
+    c64_one = np.complex64(1.0 + 0.0j)
 
-    dphi_l = ang_l[:, i1_s] - ang_l[:, i0_s] - expected_advance[:, np.newaxis]
-    dphi_l = (dphi_l + np.pi) % two_pi - np.pi
-    dphi_r = ang_r[:, i1_s] - ang_r[:, i0_s] - expected_advance[:, np.newaxis]
-    dphi_r = (dphi_r + np.pi) % two_pi - np.pi
-
-    w_l = (mag_l[:, i0_s] * mag_l[:, i1_s]).astype(np.float64)
-    w_r = (mag_r[:, i0_s] * mag_r[:, i1_s]).astype(np.float64)
-    comb_re = w_l * np.cos(dphi_l) + w_r * np.cos(dphi_r)
-    comb_im = w_l * np.sin(dphi_l) + w_r * np.sin(dphi_r)
-    dphi_shared = np.where((w_l + w_r) > 1e-18, np.arctan2(comb_im, comb_re), 0.0)
-    phase_step = np.where(
-        adv_mask,
-        expected_advance[:, np.newaxis] + dphi_shared,
-        expected_advance[:, np.newaxis],
+    # Initial unit phasors at frame 0
+    m0_l = mag_l[:, 0]
+    u_l_prev = np.where(
+        m0_l > f32_eps, s_l_c[:, 0] / np.maximum(m0_l, f32_eps), c64_one
     )
+    m0_r = mag_r[:, 0]
+    u_r_0 = np.where(m0_r > f32_eps, s_r_c[:, 0] / np.maximum(m0_r, f32_eps), c64_one)
+    last_u_ipd = (u_r_0 * np.conj(u_l_prev)).astype(np.complex64)
 
-    phi_l = np.empty((n_bins, out_frames), dtype=np.float64)
-    phi_l[:, 0] = ang_l[:, 0]
-    phi_l[:, 1:] = ang_l[:, 0:1] + np.cumsum(phase_step, axis=1)
+    out_l[:, 0] = mag_l[:, 0] * u_l_prev
+    out_r[:, 0] = mag_r[:, 0] * (u_l_prev * last_u_ipd)
 
-    # Vectorized inter-channel phase difference forward-fill via maximum.accumulate + take_along_axis
-    cross = one_minus_alpha * (s_r[:, i0] * np.conj(s_l[:, i0])) + alpha * (
-        s_r[:, i1] * np.conj(s_l[:, i1])
-    )
-    has_both = np.abs(cross) > np.float32(1e-12)
-    has_both[:, 0] = True
-    ipd_vals = np.angle(cross).astype(np.float64, copy=False)
-    ipd_vals[:, 0] = ang_r[:, 0] - ang_l[:, 0]
-    frame_idx = np.broadcast_to(
-        np.arange(out_frames, dtype=np.intp)[np.newaxis, :], has_both.shape
-    )
-    last_valid = np.maximum.accumulate(np.where(has_both, frame_idx, 0), axis=1)
-    ipd = np.take_along_axis(ipd_vals, last_valid, axis=1)
-    phi_r = phi_l + ipd
+    for c_start in range(1, out_frames, _PV_FRAME_CHUNK):
+        c_end = min(out_frames, c_start + _PV_FRAME_CHUNK)
+        c_len = c_end - c_start
 
-    phi_l_f32 = phi_l.astype(np.float32)
-    phi_r_f32 = phi_r.astype(np.float32)
-    out_l = (ml * np.cos(phi_l_f32) + 1j * (ml * np.sin(phi_l_f32))).astype(
-        np.complex64
-    )
-    out_r = (mr * np.cos(phi_r_f32) + 1j * (mr * np.sin(phi_r_f32))).astype(
-        np.complex64
-    )
+        i0 = i0_all[c_start:c_end]
+        i1 = i1_all[c_start:c_end]
+        a = alpha_all[c_start:c_end][np.newaxis, :]
+        oma = f32_one - a
+
+        ml = oma * mag_l[:, i0] + a * mag_l[:, i1]
+        mr = oma * mag_r[:, i0] + a * mag_r[:, i1]
+
+        # Complex64 cross-product phasor step: (s_l[i1]*conj(s_l[i0]) + s_r[i1]*conj(s_r[i0]))
+        # already weights each channel by mag[i0]*mag[i1] and carries expected_advance + dphi.
+        adv_mask = (i1 > i0)[np.newaxis, :]
+        comb = s_l_c[:, i1] * np.conj(s_l_c[:, i0]) + s_r_c[:, i1] * np.conj(
+            s_r_c[:, i0]
+        )
+        comb_abs = np.abs(comb)
+        valid_step = adv_mask & (comb_abs > f32_eps)
+        u_step = np.where(
+            valid_step,
+            comb / np.maximum(comb_abs, f32_eps),
+            exp_adv[:, np.newaxis],
+        ).astype(np.complex64, copy=False)
+
+        # Cumulative unit phasor product across the chunk, normalized to prevent drift
+        u_chunk = np.cumprod(u_step, axis=1)
+        u_chunk *= u_l_prev[:, np.newaxis]
+        u_abs = np.abs(u_chunk)
+        u_chunk = np.where(
+            u_abs > f32_eps, u_chunk / np.maximum(u_abs, f32_eps), c64_one
+        ).astype(np.complex64, copy=False)
+        u_l_prev = u_chunk[:, -1]
+
+        # Unit IPD phasor with forward-fill across silent bins carried from previous chunk
+        cross = oma * (s_r_c[:, i0] * np.conj(s_l_c[:, i0])) + a * (
+            s_r_c[:, i1] * np.conj(s_l_c[:, i1])
+        )
+        cross_abs = np.abs(cross)
+        has_both = cross_abs > f32_eps
+        ipd_cand = np.empty((n_bins, c_len + 1), dtype=np.complex64)
+        ipd_cand[:, 0] = last_u_ipd
+        ipd_cand[:, 1:] = np.where(
+            has_both, cross / np.maximum(cross_abs, f32_eps), c64_one
+        )
+        valid_ext = np.empty((n_bins, c_len + 1), dtype=bool)
+        valid_ext[:, 0] = True
+        valid_ext[:, 1:] = has_both
+        idx_grid = np.broadcast_to(
+            np.arange(c_len + 1, dtype=np.intp)[np.newaxis, :], valid_ext.shape
+        )
+        last_valid = np.maximum.accumulate(np.where(valid_ext, idx_grid, 0), axis=1)
+        u_ipd = np.take_along_axis(ipd_cand, last_valid[:, 1:], axis=1)
+        last_u_ipd = u_ipd[:, -1]
+
+        out_l[:, c_start:c_end] = ml * u_chunk
+        out_r[:, c_start:c_end] = mr * (u_chunk * u_ipd)
+
     return out_l, out_r
 
 
@@ -679,6 +711,86 @@ def _stretch_tones_data(
     )
 
 
+_WARP_RUBBERBAND_PRESETS: dict[str, dict[str, str | bool]] = {
+    "beats": {
+        "transient_mode": "crisp",
+        "transient_detector": "compound",
+        "preserve_formants": False,
+    },
+    "tones": {
+        "transient_mode": "smooth",
+        "transient_detector": "soft",
+        "preserve_formants": True,
+    },
+    "texture": {
+        "transient_mode": "mixed",
+        "transient_detector": "percussive",
+        "preserve_formants": False,
+    },
+    "complex": {
+        "transient_mode": "mixed",
+        "transient_detector": "compound",
+        "preserve_formants": False,
+    },
+    "complex_pro": {
+        "transient_mode": "mixed",
+        "transient_detector": "compound",
+        "preserve_formants": True,
+    },
+}
+
+
+def _rubberband_process(
+    data: np.ndarray,
+    stretch_factor: float | np.ndarray,
+    *,
+    mode: str = "complex",
+    pitch_semitones: float = 0.0,
+    preserve_formants: bool | None = None,
+    target_samples: int | None = None,
+) -> np.ndarray | None:
+    """Run bundled ``pedalboard.time_stretch`` (Rubber Band) using shared warp presets.
+
+    Returns ``None`` if input is too short (< 256 samples) or Rubber Band fails so callers
+    can fall back cleanly to the internal phase vocoder.
+    """
+    n = int(data.shape[1])
+    if n < 256:
+        return None
+
+    import pedalboard
+
+    preset = _WARP_RUBBERBAND_PRESETS.get(mode, _WARP_RUBBERBAND_PRESETS["complex"])
+    eff_preserve_formants = (
+        bool(preserve_formants)
+        if preserve_formants is not None
+        else bool(preset["preserve_formants"])
+    )
+
+    stereo_in = np.ascontiguousarray(data, dtype=np.float32)
+    try:
+        out = pedalboard.time_stretch(
+            stereo_in,
+            samplerate=float(SAMPLE_RATE),
+            stretch_factor=stretch_factor,
+            pitch_shift_in_semitones=float(pitch_semitones),
+            high_quality=True,
+            transient_mode=str(preset["transient_mode"]),
+            transient_detector=str(preset["transient_detector"]),
+            preserve_formants=eff_preserve_formants,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    out_arr = np.asarray(out, dtype=np.float32)
+    if out_arr.ndim != 2 or out_arr.shape[0] != 2 or out_arr.shape[1] == 0:
+        return None
+    if not np.all(np.isfinite(out_arr)):
+        out_arr = np.nan_to_num(out_arr, nan=0.0, posinf=0.0, neginf=0.0)
+    if target_samples is not None:
+        out_arr = _pad_or_trim_array(out_arr, int(target_samples))
+    return np.ascontiguousarray(out_arr, dtype=np.float32)
+
+
 def time_stretch_buffer(
     buf: AudioBuffer,
     rate: float,
@@ -690,6 +802,8 @@ def time_stretch_buffer(
 
     ``rate > 1.0`` plays faster (shorter); ``rate < 1.0`` plays slower (longer).
     Supported modes: ``'beats'``, ``'tones'``, ``'complex'``, ``'complex_pro'``, ``'repitch'``.
+    Pitch-preserving modes use bundled ``pedalboard.time_stretch`` (Rubber Band) with
+    safe sub-256-sample fallbacks; ``'repitch'`` stays on ``soxr`` VHQ varispeed.
     """
     r = float(rate)
     if r <= 0.0 or not math.isfinite(r):
@@ -711,16 +825,24 @@ def time_stretch_buffer(
 
     if warp_mode == "repitch":
         out = _stretch_repitch_data(buf.data, r, target_samples=dst_len)
-    elif warp_mode == "beats":
-        out = _stretch_beats_data(buf.data, r, target_samples=dst_len)
-    elif warp_mode == "tones":
-        out = _stretch_tones_data(buf.data, r, target_samples=dst_len)
-    elif warp_mode == "complex_pro":
-        out = _stretch_complex_data(
-            buf.data, r, target_samples=dst_len, preserve_formants=True
-        )
-    else:
-        out = _stretch_complex_data(buf.data, r, target_samples=dst_len)
+        return AudioBuffer(out)
+
+    rb_out = _rubberband_process(
+        buf.data,
+        r,
+        mode=warp_mode,
+        target_samples=dst_len,
+    )
+    if rb_out is not None:
+        return AudioBuffer(rb_out)
+
+    # Sub-256-sample / fallback path with level preservation
+    out = _stretch_complex_data(
+        buf.data,
+        r,
+        target_samples=dst_len,
+        preserve_formants=(warp_mode == "complex_pro"),
+    )
     return AudioBuffer(out)
 
 
@@ -800,25 +922,60 @@ def pitch_shift_buffer(
         stretch_mode = "complex"
 
     n = buf.num_samples
+    want_nonzero_formant = (
+        formant_shift is not None and abs(float(formant_shift)) >= 1e-4
+    )
+    preserve_formants_rb = formant_shift is not None and not want_nonzero_formant
+
     if abs(total_semis) >= 1e-4:
-        ratio = float(2.0 ** (total_semis / 12.0))
-        # Stretch by 1/ratio so resampling at SAMPLE_RATE * ratio restores exact length N
-        stretched_len = max(1, round(n * ratio))
-        stretched = time_stretch_buffer(
-            buf, rate=1.0 / ratio, mode=stretch_mode, target_samples=stretched_len
+        rb_shifted = _rubberband_process(
+            buf.data,
+            1.0,
+            mode=stretch_mode,
+            pitch_semitones=total_semis,
+            preserve_formants=preserve_formants_rb,
+            target_samples=n,
         )
-        shifted_data = _stretch_repitch_data(
-            stretched.data, rate=ratio, target_samples=n
-        )
+        if rb_shifted is not None:
+            shifted_data = rb_shifted
+        else:
+            # Sub-256-sample safe fallback
+            ratio = float(2.0 ** (total_semis / 12.0))
+            stretched_len = max(1, round(n * ratio))
+            stretched_data = _stretch_complex_data(
+                buf.data,
+                1.0 / ratio,
+                target_samples=stretched_len,
+                preserve_formants=preserve_formants_rb,
+            )
+            shifted_data = _stretch_repitch_data(
+                stretched_data, rate=ratio, target_samples=n
+            )
+            # Safe level compensation on short-buffer fallback
+            in_rms = float(np.sqrt(np.mean(np.square(buf.data), dtype=np.float64)))
+            out_rms = float(np.sqrt(np.mean(np.square(shifted_data), dtype=np.float64)))
+            if in_rms > 1e-7 and out_rms > 1e-7:
+                gain = float(np.clip(in_rms / out_rms, 0.25, 4.0))
+                shifted_data = (shifted_data * np.float32(gain)).astype(
+                    np.float32, copy=False
+                )
     else:
         shifted_data = buf.data.copy()
 
-    if formant_shift is not None:
+    if want_nonzero_formant:
+        assert formant_shift is not None
+        pre_rms = float(np.sqrt(np.mean(np.square(shifted_data), dtype=np.float64)))
         shifted_data = _apply_cepstral_formant_envelope(
             buf.data,
             shifted_data,
             formant_shift_semitones=float(formant_shift),
         )
+        post_rms = float(np.sqrt(np.mean(np.square(shifted_data), dtype=np.float64)))
+        if pre_rms > 1e-7 and post_rms > 1e-7:
+            gain = float(np.clip(pre_rms / post_rms, 0.25, 4.0))
+            shifted_data = (shifted_data * np.float32(gain)).astype(
+                np.float32, copy=False
+            )
 
     return AudioBuffer(shifted_data)
 
@@ -883,6 +1040,35 @@ def apply_warp_markers(
         out = np.zeros((2, out_len), dtype=np.float32)
         out[:, d0:d1] = seg.data
         return AudioBuffer(out)
+
+    # Continuous Rubber Band time-varying stretch curve path for multi-segment
+    # pitch-preserving warps (zero boundary seams).
+    if warp_mode != "repitch" and all(
+        (s1 - s0) > 0 and (d1 - d0) > 0 for s0, s1, d0, d1 in seg_bounds
+    ):
+        s_first = seg_bounds[0][0]
+        s_last = seg_bounds[-1][1]
+        d_first = seg_bounds[0][2]
+        d_last = seg_bounds[-1][3]
+        src_span = s_last - s_first
+        dst_span = d_last - d_first
+        contiguous_src = all(
+            seg_bounds[k][1] == seg_bounds[k + 1][0] for k in range(n_segs - 1)
+        )
+        if contiguous_src and src_span >= 256 and dst_span > 0:
+            rate_curve = np.ones(src_span, dtype=np.float64)
+            for s0, s1, d0, d1 in seg_bounds:
+                rate_curve[s0 - s_first : s1 - s_first] = (s1 - s0) / float(d1 - d0)
+            rb_warped = _rubberband_process(
+                buf.data[:, s_first:s_last],
+                rate_curve,
+                mode=warp_mode,
+                target_samples=dst_span,
+            )
+            if rb_warped is not None:
+                out = np.zeros((2, out_len), dtype=np.float32)
+                out[:, d_first:d_last] = rb_warped
+                return AudioBuffer(out)
 
     # Interior boundary overlap sizes (capped to avoid exceeding adjacent segment lengths)
     max_ov = max(0, int(crossfade_samples))

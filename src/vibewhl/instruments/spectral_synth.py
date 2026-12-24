@@ -123,6 +123,125 @@ def _additive_bank_mod_kernel(
             voice_r[i] += s_term - c_term
 
 
+def _additive_bank_blocks_const_kernel(
+    voice_l: np.ndarray,
+    voice_r: np.ndarray,
+    amp_knots: np.ndarray,
+    valid_ratios: np.ndarray,
+    act_signs: np.ndarray,
+    dphi_base: float,
+    block_size: int,
+    voice_n: int,
+) -> None:
+    """Synthesize constant-pitch block-evolving additive partials with linear block-edge ramping."""
+    cos_p = _STEREO_COS_OFF
+    sin_p_abs = _STEREO_SIN_OFF
+    n_partials = valid_ratios.shape[0]
+    n_blocks = amp_knots.shape[0] - 1
+    for p in range(n_partials):
+        dphi = dphi_base * valid_ratios[p]
+        step_c = math.cos(dphi)
+        step_s = math.sin(dphi)
+        cr = step_c
+        sr = step_s
+        sin_p = sin_p_abs * act_signs[p]
+        for b in range(n_blocks):
+            b0 = b * block_size
+            b1 = b0 + block_size
+            b1 = min(b1, voice_n)
+            blk_len = b1 - b0
+            if blk_len <= 0:
+                break
+            a0 = amp_knots[b, p]
+            a1 = amp_knots[b + 1, p]
+            da = (a1 - a0) / float(blk_len)
+            a = a0
+            for i in range(b0, b1):
+                s_term = (a * cos_p) * sr
+                c_term = (a * sin_p) * cr
+                voice_l[i] += s_term + c_term
+                voice_r[i] += s_term - c_term
+                a += da
+                next_c = cr * step_c - sr * step_s
+                next_s = sr * step_c + cr * step_s
+                cr = next_c
+                sr = next_s
+                if (i & 4095) == 4095:
+                    inv_r = 1.0 / math.sqrt(cr * cr + sr * sr)
+                    cr *= inv_r
+                    sr *= inv_r
+
+
+def _additive_bank_blocks_mod_kernel(
+    voice_l: np.ndarray,
+    voice_r: np.ndarray,
+    phase_base: np.ndarray,
+    amp_knots: np.ndarray,
+    valid_ratios: np.ndarray,
+    act_signs: np.ndarray,
+    block_size: int,
+) -> None:
+    """Synthesize pitch-modulated block-evolving additive partials with linear block-edge ramping."""
+    cos_p = _STEREO_COS_OFF
+    sin_p_abs = _STEREO_SIN_OFF
+    n_partials = valid_ratios.shape[0]
+    voice_n = phase_base.shape[0]
+    n_blocks = amp_knots.shape[0] - 1
+    for p in range(n_partials):
+        r = valid_ratios[p]
+        sin_p = sin_p_abs * act_signs[p]
+        for b in range(n_blocks):
+            b0 = b * block_size
+            b1 = b0 + block_size
+            b1 = min(b1, voice_n)
+            blk_len = b1 - b0
+            if blk_len <= 0:
+                break
+            a0 = amp_knots[b, p]
+            a1 = amp_knots[b + 1, p]
+            da = (a1 - a0) / float(blk_len)
+            a = a0
+            for i in range(b0, b1):
+                ph = phase_base[i] * r
+                s_term = (a * cos_p) * math.sin(ph)
+                c_term = (a * sin_p) * math.cos(ph)
+                voice_l[i] += s_term + c_term
+                voice_r[i] += s_term - c_term
+                a += da
+
+
+def _additive_bank_blocks_numpy_fallback(
+    voice_l: np.ndarray,
+    voice_r: np.ndarray,
+    phase_base: np.ndarray,
+    amp_knots: np.ndarray,
+    valid_ratios: np.ndarray,
+    act_signs: np.ndarray,
+    block_size: int,
+) -> None:
+    """Pure-NumPy fallback for block-evolving additive synthesis with linear block-edge ramping."""
+    cos_p = _STEREO_COS_OFF
+    sin_p_vec = act_signs * _STEREO_SIN_OFF
+    voice_n = phase_base.shape[0]
+    n_blocks = amp_knots.shape[0] - 1
+    for b in range(n_blocks):
+        b0 = b * block_size
+        b1 = min(voice_n, b0 + block_size)
+        blk_len = b1 - b0
+        if blk_len <= 0:
+            break
+        ramp = (np.arange(blk_len, dtype=np.float64) / float(blk_len))[:, np.newaxis]
+        a_blk = (
+            amp_knots[b : b + 1, :]
+            + (amp_knots[b + 1 : b + 2, :] - amp_knots[b : b + 1, :]) * ramp
+        )
+        ph_blk = phase_base[b0:b1, np.newaxis] * valid_ratios[np.newaxis, :]
+        s_blk = np.sum(np.sin(ph_blk) * a_blk, axis=1) * cos_p
+        c_blk = np.sum(np.cos(ph_blk) * (a_blk * sin_p_vec[np.newaxis, :]), axis=1)
+        voice_l[b0:b1] += s_blk + c_blk
+        voice_r[b0:b1] += s_blk - c_blk
+
+
 def _additive_bank_numpy_fallback(
     voice_l: np.ndarray,
     voice_r: np.ndarray,
@@ -749,6 +868,64 @@ class SpectralSynth(ExpressiveInstrumentMixin):
             amps = (amps / np.float32(norm) * np.float32(1.6)).astype(np.float32)
         return amps, noise_lvl
 
+    def _sample_frame_amps_batch(
+        self,
+        scan_pos: np.ndarray,
+        tilt: np.ndarray,
+        odd_even: float,
+        formant_semis: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Vectorized batch evaluation of `(n_knots, num_partials)` amplitudes and `(n_knots,)` noise."""
+        n_f = self._frames.shape[0]
+        n_knots = scan_pos.size
+        pos = np.clip(scan_pos, 0.0, 1.0) * float(max(0, n_f - 1))
+        i0 = np.floor(pos).astype(np.int64)
+        i1 = np.minimum(n_f - 1, i0 + 1)
+        frac = pos - i0
+
+        amps = (1.0 - frac)[:, np.newaxis] * self._frames[i0].astype(np.float64) + frac[
+            :, np.newaxis
+        ] * self._frames[i1].astype(np.float64)
+        noise_lvls = (1.0 - frac) * self._noise_env[i0].astype(
+            np.float64
+        ) + frac * self._noise_env[i1].astype(np.float64)
+
+        k = np.arange(1, self.num_partials + 1, dtype=np.float64)
+        if np.any(np.abs(formant_semis) > 1e-4):
+            ratios_f = np.power(2.0, -formant_semis / 12.0)
+            src_idx = np.clip(
+                ratios_f[:, np.newaxis] * k[np.newaxis, :] - 1.0,
+                0.0,
+                float(self.num_partials - 1),
+            )
+            p0 = np.floor(src_idx).astype(np.int64)
+            p1 = np.minimum(self.num_partials - 1, p0 + 1)
+            pf = src_idx - p0
+            row_idx = np.arange(n_knots, dtype=np.int64)[:, np.newaxis]
+            amps = (1.0 - pf) * amps[row_idx, p0] + pf * amps[row_idx, p1]
+
+        if np.any(np.abs(tilt) > 1e-4):
+            octaves = np.log2(k)
+            tilt_gain = np.power(
+                10.0, (tilt[:, np.newaxis] * octaves[np.newaxis, :]) / 20.0
+            )
+            amps = amps * tilt_gain
+
+        if abs(odd_even) > 1e-4:
+            is_even = (np.arange(1, self.num_partials + 1) % 2) == 0
+            oe_gain = np.ones(self.num_partials, dtype=np.float64)
+            if odd_even < 0.0:
+                oe_gain[is_even] = float(max(0.0, 1.0 + odd_even))
+            else:
+                oe_gain[~is_even] = float(max(0.15, 1.0 - 0.85 * odd_even))
+                oe_gain[0] = 1.0
+            amps = amps * oe_gain[np.newaxis, :]
+
+        norms = np.sum(np.abs(amps), axis=1, keepdims=True)
+        scale = np.where(norms > 1e-6, 1.6 / np.maximum(norms, 1e-6), 1.0)
+        amps = amps * scale
+        return amps, noise_lvls
+
     def render(
         self,
         notes: Sequence[NoteEvent],
@@ -956,11 +1133,13 @@ class SpectralSynth(ExpressiveInstrumentMixin):
                 or (formant_mod is not None)
             )
 
-            ratios = k_idx * np.sqrt(1.0 + (inharm * 0.08) * (k_idx**2))
+            raw_ratios = k_idx * np.sqrt(1.0 + (inharm * 0.08) * (k_idx**2))
+            ratios = raw_ratios / raw_ratios[0]
             nyquist = SAMPLE_RATE * 0.45
             voice_l = np.zeros(voice_n, dtype=np.float64)
             voice_r = np.zeros(voice_n, dtype=np.float64)
             noise_lvl = float(self._noise_env[0]) if self._noise_env.size else 0.0
+            noise_curve: np.ndarray | None = None
 
             has_pitch_mod = (
                 (ch in pb_by_ch)
@@ -1002,61 +1181,122 @@ class SpectralSynth(ExpressiveInstrumentMixin):
                         )
 
                     valid_mask = (f0 * ratios) < nyquist
-                    valid_ratios = ratios[valid_mask]
+                    valid_ratios = np.ascontiguousarray(
+                        ratios[valid_mask], dtype=np.float64
+                    )
                     n_valid = int(valid_ratios.size)
                     if n_valid > 0:
-                        signs = (
-                            np.where((np.arange(n_valid) & 1) == 0, 1.0, -1.0)
-                            * _STEREO_SIN_OFF
+                        act_signs = np.where(
+                            (np.arange(n_valid) & 1) == 0, 1.0, -1.0
+                        ).astype(np.float64)
+                        n_blocks = (
+                            voice_n + _SPECTRAL_BLOCK_SIZE - 1
+                        ) // _SPECTRAL_BLOCK_SIZE
+                        knot_pos = np.minimum(
+                            np.arange(n_blocks + 1, dtype=np.int64)
+                            * _SPECTRAL_BLOCK_SIZE,
+                            voice_n - 1,
                         )
-                        noise_acc = 0.0
-                        n_blocks = 0
-                        for b0 in range(0, voice_n, _SPECTRAL_BLOCK_SIZE):
-                            b1 = min(voice_n, b0 + _SPECTRAL_BLOCK_SIZE)
-                            bm = (b0 + b1) // 2
-                            if "time_scan" in auto:
-                                b_scan = float(auto["time_scan"][start_idx + bm])
-                            elif freeze_v < 0.5:
-                                b_scan = float(
-                                    np.clip(
-                                        self.time_scan
-                                        + self.scan_speed * (bm / float(SAMPLE_RATE)),
-                                        0.0,
-                                        1.0,
-                                    )
+                        if "time_scan" in auto:
+                            k_scan = auto["time_scan"][start_idx + knot_pos].astype(
+                                np.float64
+                            )
+                        elif freeze_v < 0.5:
+                            k_scan = np.clip(
+                                self.time_scan
+                                + self.scan_speed
+                                * (knot_pos.astype(np.float64) / float(SAMPLE_RATE)),
+                                0.0,
+                                1.0,
+                            )
+                        else:
+                            k_scan = np.full(n_blocks + 1, scan_v, dtype=np.float64)
+                        if pos_mod is not None:
+                            k_scan = np.clip(
+                                k_scan + pos_mod[knot_pos].astype(np.float64), 0.0, 1.0
+                            )
+                        k_tilt = np.full(n_blocks + 1, tilt, dtype=np.float64)
+                        if tilt_mod is not None:
+                            k_tilt = (
+                                k_tilt + tilt_mod[knot_pos].astype(np.float64) * 6.0
+                            )
+                        k_formant = np.full(n_blocks + 1, formant, dtype=np.float64)
+                        if formant_mod is not None:
+                            k_formant = (
+                                k_formant
+                                + formant_mod[knot_pos].astype(np.float64) * 6.0
+                            )
+
+                        full_knots, noise_knots = self._sample_frame_amps_batch(
+                            k_scan, k_tilt, odd_even, k_formant
+                        )
+                        amp_knots = np.ascontiguousarray(
+                            full_knots[:, valid_mask], dtype=np.float64
+                        )
+                        # Linearly ramp noise envelope across block edges
+                        knot_x = np.minimum(
+                            np.arange(n_blocks + 1, dtype=np.float64)
+                            * float(_SPECTRAL_BLOCK_SIZE),
+                            float(voice_n),
+                        )
+                        noise_curve = np.interp(
+                            np.arange(voice_n, dtype=np.float64),
+                            knot_x,
+                            noise_knots,
+                        )
+                        noise_lvl = (
+                            float(np.max(noise_knots)) if noise_knots.size else 0.0
+                        )
+
+                        if not has_pitch_mod:
+                            const_blk_kernel = _get_jit_kernel(
+                                _additive_bank_blocks_const_kernel
+                            )
+                            if hasattr(const_blk_kernel, "signatures"):
+                                const_blk_kernel(
+                                    voice_l,
+                                    voice_r,
+                                    amp_knots,
+                                    valid_ratios,
+                                    act_signs,
+                                    dphi_base,
+                                    _SPECTRAL_BLOCK_SIZE,
+                                    voice_n,
                                 )
                             else:
-                                b_scan = scan_v
-                            if pos_mod is not None:
-                                b_scan = float(
-                                    np.clip(b_scan + float(pos_mod[bm]), 0.0, 1.0)
+                                _additive_bank_blocks_numpy_fallback(
+                                    voice_l,
+                                    voice_r,
+                                    phase_base,
+                                    amp_knots,
+                                    valid_ratios,
+                                    act_signs,
+                                    _SPECTRAL_BLOCK_SIZE,
                                 )
-                            b_tilt = tilt + (
-                                float(tilt_mod[bm]) * 6.0
-                                if tilt_mod is not None
-                                else 0.0
+                        else:
+                            mod_blk_kernel = _get_jit_kernel(
+                                _additive_bank_blocks_mod_kernel
                             )
-                            b_formant = formant + (
-                                float(formant_mod[bm]) * 6.0
-                                if formant_mod is not None
-                                else 0.0
-                            )
-                            b_amps, b_noise = self._sample_frame_amps(
-                                b_scan, b_tilt, odd_even, b_formant
-                            )
-                            noise_acc += b_noise
-                            n_blocks += 1
-                            a_vec = b_amps[valid_mask].astype(np.float64)
-                            ph_blk = (
-                                phase_base[b0:b1, np.newaxis]
-                                * valid_ratios[np.newaxis, :]
-                            )
-                            s_blk = np.sin(ph_blk) @ (a_vec * _STEREO_COS_OFF)
-                            c_blk = np.cos(ph_blk) @ (a_vec * signs)
-                            voice_l[b0:b1] = s_blk + c_blk
-                            voice_r[b0:b1] = s_blk - c_blk
-                        if n_blocks > 0:
-                            noise_lvl = noise_acc / float(n_blocks)
+                            if hasattr(mod_blk_kernel, "signatures"):
+                                mod_blk_kernel(
+                                    voice_l,
+                                    voice_r,
+                                    phase_base,
+                                    amp_knots,
+                                    valid_ratios,
+                                    act_signs,
+                                    _SPECTRAL_BLOCK_SIZE,
+                                )
+                            else:
+                                _additive_bank_blocks_numpy_fallback(
+                                    voice_l,
+                                    voice_r,
+                                    phase_base,
+                                    amp_knots,
+                                    valid_ratios,
+                                    act_signs,
+                                    _SPECTRAL_BLOCK_SIZE,
+                                )
                     voice_l *= harm_g
                     voice_r *= harm_g
                 else:
@@ -1155,8 +1395,13 @@ class SpectralSynth(ExpressiveInstrumentMixin):
 
             # Residual noise component
             if noise_g > 1e-6 and noise_lvl > 1e-5:
-                n_l = rng.standard_normal(voice_n) * (noise_g * noise_lvl * 0.35)
-                n_r = rng.standard_normal(voice_n) * (noise_g * noise_lvl * 0.35)
+                if noise_curve is not None:
+                    n_scale = noise_curve * (noise_g * 0.35)
+                    n_l = rng.standard_normal(voice_n) * n_scale
+                    n_r = rng.standard_normal(voice_n) * n_scale
+                else:
+                    n_l = rng.standard_normal(voice_n) * (noise_g * noise_lvl * 0.35)
+                    n_r = rng.standard_normal(voice_n) * (noise_g * noise_lvl * 0.35)
                 voice_l += n_l
                 voice_r += n_r
 
@@ -1254,7 +1499,16 @@ class SpectralSynth(ExpressiveInstrumentMixin):
 
         if "gain" in auto:
             out = (out * auto["gain"][np.newaxis, :]).astype(np.float32)
-        return AudioBuffer(out)
+
+        # Soft-knee 0.8-threshold tanh bus ceiling prevents polyphonic chord clipping.
+        mag = np.abs(out)
+        over = mag > 0.8
+        if np.any(over):
+            out = out.copy()
+            out[over] = np.sign(out[over]) * (
+                0.8 + 0.2 * np.tanh((mag[over] - 0.8) / 0.2)
+            )
+        return AudioBuffer(out.astype(np.float32))
 
     def to_preset(
         self, name: str | None = None, *, tags: list[str] | None = None

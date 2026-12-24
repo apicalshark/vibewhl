@@ -221,7 +221,7 @@ def _modal_bank_lines(
         t_var = f"_mt{idx}"
         m_var = f"_m{idx}"
         lines.append(
-            f"{f_var} = max(25.0, min(0.44 * ma.SR, eff_freq * {r:.4f} * (1.0 + eff_inharm * {inharm_scale * (idx + 1) * (idx + 1):.4f})));"
+            f"{f_var} = max(25.0, min(0.44 * ma.SR, eff_freq * {r:.4f} * (1.0 + eff_inharm * {inharm_scale * idx * idx:.4f})));"
         )
         lines.append(
             f"{t_var} = max(0.03, decay_s * (1.0 - 0.75 * eff_damp) / (1.0 + {0.35 * idx:.2f} * (1.2 - eff_bright)));"
@@ -243,11 +243,13 @@ def _modal_bank_lines(
 def _resonator_faust_lines(resonator: str) -> list[str]:
     if resonator == "string":
         return [
-            "_len = max(0.04, min(2.5, pm.f2l(eff_freq)));",
-            "_ks_damp = max(0.01, min(0.95, 0.08 + eff_damp * 0.78));",
-            "_sig = pm.ks(_len, _ks_damp, exciter * 1.4);",
+            "_lp_a = max(0.05, min(0.5, 0.08 + eff_damp * 0.42));",
+            "_str_d = max(1.0, min(4090.0, (ma.SR / max(20.0, eff_freq)) - 1.0 - _lp_a));",
+            "_str_fb = max(0.5, min(0.9995, pow(0.001, 1.0 / max(1.0, max(0.05, decay_s) * max(20.0, eff_freq))) * (1.0 - 0.03 * eff_damp)));",
+            "_str_lp = _ <: (*(1.0 - _lp_a), mem * _lp_a) :> +;",
+            "_sig = (exciter * 1.4) : ((+ : de.fdelay(4096, _str_d)) ~ (_str_lp : *(_str_fb)));",
             "res_l = _sig;",
-            "res_r = _sig : de.delay(64, 17);",
+            "res_r = _sig;",
         ]
     if resonator == "beam":
         return _modal_bank_lines(
@@ -275,7 +277,7 @@ def _resonator_faust_lines(resonator: str) -> list[str]:
             "_bore = (+ : de.fdelay(4096, _d_samps)) ~ (fi.lowpass(1, _lp_cut) : *(_fb) : ma.tanh);",
             "_sig = (exciter * 0.65) : _bore;",
             "res_l = _sig;",
-            "res_r = _sig : de.delay(64, 11);",
+            "res_r = _sig;",
         ]
     if resonator == "modal_bank":
         return _modal_bank_lines(
@@ -353,10 +355,10 @@ def _generate_physical_dsp(
         *res_lines,
         "",
         "_tone_cut = max(300.0, min(18000.0, 600.0 + eff_bright * 15000.0));",
-        "_out_l = res_l : fi.dcblockerat(20.0) : fi.lowpass(2, _tone_cut) : *(gain * eff_level) : _soft_lim;",
-        "_out_r = res_r : fi.dcblockerat(20.0) : fi.lowpass(2, _tone_cut) : *(gain * eff_level) : _soft_lim;",
-        "process = _ms_width_stereo(_out_l, _out_r, stereo_width);",
-        "effect = _, _;",
+        "_pre_l = res_l : fi.lowpass(2, _tone_cut) : *(gain * eff_level);",
+        "_pre_r = res_r : fi.lowpass(2, _tone_cut) : *(gain * eff_level);",
+        "process = _ms_width_stereo(_pre_l, _pre_r, stereo_width) : (_soft_lim : fi.dcblockerat(20.0)), (_soft_lim : fi.dcblockerat(20.0));",
+        "effect = (fi.dcblockerat(20.0) : _soft_lim : fi.dcblockerat(20.0) : _soft_lim), (fi.dcblockerat(20.0) : _soft_lim : fi.dcblockerat(20.0) : _soft_lim);",
     ]
     dsp = "\n".join(lines) + "\n"
     with _TOPOLOGY_DSP_CACHE_LOCK:

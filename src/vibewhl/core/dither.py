@@ -26,8 +26,14 @@ _SUBTYPE_BIT_DEPTHS: dict[str, int] = {
 
 _FLOAT_SUBTYPES: frozenset[str] = frozenset({"FLOAT", "DOUBLE"})
 
-_NOISE_SHAPE_IMPL: (
-    Callable[[np.ndarray, np.ndarray, float, float], np.ndarray] | None
+_DITHER_BLOCK_FRAMES = 65536
+
+_NOISE_SHAPE_STATEFUL_IMPL: (
+    Callable[
+        [np.ndarray, np.ndarray, float, float, float, float],
+        tuple[np.ndarray, float, float],
+    ]
+    | None
 ) = None
 
 
@@ -64,60 +70,30 @@ def resolve_dither_mode(mode: str | None, subtype: str) -> ResolvedDitherMode:
     return norm
 
 
-def _noise_shape_channel_py(
-    scaled_x: np.ndarray,
-    tpdf_lsb: np.ndarray,
-    lo_int: float,
-    hi_int: float,
-) -> np.ndarray:
-    """Pure-Python fallback for 2nd-order high-pass error-feedback noise shaping."""
-    n = int(scaled_x.shape[0])
-    out = np.empty(n, dtype=np.float64)
-    e1 = 0.0
-    e2 = 0.0
-    x_list = scaled_x.tolist()
-    d_list = tpdf_lsb.tolist()
-    out_list = [0.0] * n
-    for i in range(n):
-        v = x_list[i] - (1.5 * e1 - 0.5 * e2)
-        q = float(round(v + d_list[i]))
-        if q < lo_int:
-            q = lo_int
-        elif q > hi_int:
-            q = hi_int
-        out_list[i] = q
-        err = q - v
-        if err > 2.0:
-            err = 2.0
-        elif err < -2.0:
-            err = -2.0
-        e2 = e1
-        e1 = err
-    out[:] = out_list
-    return out
-
-
-def _get_noise_shape_impl() -> Callable[
-    [np.ndarray, np.ndarray, float, float], np.ndarray
+def _get_noise_shape_stateful_impl() -> Callable[
+    [np.ndarray, np.ndarray, float, float, float, float],
+    tuple[np.ndarray, float, float],
 ]:
-    """Lazily compile the Numba-accelerated noise shaper (ADR 0005 safe)."""
-    global _NOISE_SHAPE_IMPL
-    if _NOISE_SHAPE_IMPL is not None:
-        return _NOISE_SHAPE_IMPL
+    """Lazily compile the shared stateful Numba noise-shaping kernel (ADR 0005 safe)."""
+    global _NOISE_SHAPE_STATEFUL_IMPL
+    if _NOISE_SHAPE_STATEFUL_IMPL is not None:
+        return _NOISE_SHAPE_STATEFUL_IMPL
     try:
         from numba import njit
 
         @njit(cache=True)
-        def _noise_shape_njit(
+        def _noise_shape_stateful_njit(
             scaled_x: np.ndarray,
             tpdf_lsb: np.ndarray,
             lo_int: float,
             hi_int: float,
-        ) -> np.ndarray:
+            e1_init: float,
+            e2_init: float,
+        ) -> tuple[np.ndarray, float, float]:
             n = scaled_x.shape[0]
             out = np.empty(n, dtype=np.float64)
-            e1 = 0.0
-            e2 = 0.0
+            e1 = e1_init
+            e2 = e2_init
             for i in range(n):
                 v = scaled_x[i] - (1.5 * e1 - 0.5 * e2)
                 q = np.rint(v + tpdf_lsb[i])
@@ -133,9 +109,9 @@ def _get_noise_shape_impl() -> Callable[
                     err = -2.0
                 e2 = e1
                 e1 = err
-            return out
+            return out, e1, e2
 
-        _NOISE_SHAPE_IMPL = _noise_shape_njit
+        _NOISE_SHAPE_STATEFUL_IMPL = _noise_shape_stateful_njit
     except (
         ImportError,
         OSError,
@@ -143,8 +119,28 @@ def _get_noise_shape_impl() -> Callable[
         TypeError,
         ValueError,
     ):  # pragma: no cover - fallback when numba is unavailable
-        _NOISE_SHAPE_IMPL = _noise_shape_channel_py
-    return _NOISE_SHAPE_IMPL
+        _NOISE_SHAPE_STATEFUL_IMPL = _noise_shape_channel_stateful_py
+    return _NOISE_SHAPE_STATEFUL_IMPL
+
+
+def _noise_shape_channel_stateful(
+    scaled_x: np.ndarray,
+    tpdf_lsb: np.ndarray,
+    lo_int: float,
+    hi_int: float,
+    e1_init: float = 0.0,
+    e2_init: float = 0.0,
+) -> tuple[np.ndarray, float, float]:
+    """Apply stateful 2nd-order high-pass error-feedback noise shaping in LSB units."""
+    impl = _get_noise_shape_stateful_impl()
+    return impl(
+        np.ascontiguousarray(scaled_x, dtype=np.float64),
+        np.ascontiguousarray(tpdf_lsb, dtype=np.float64),
+        float(lo_int),
+        float(hi_int),
+        float(e1_init),
+        float(e2_init),
+    )
 
 
 def _noise_shape_channel(
@@ -159,13 +155,10 @@ def _noise_shape_channel(
     places a double zero at DC/low-mid frequencies and pushes quantization noise
     toward Nyquist while remaining unconditionally stable.
     """
-    impl = _get_noise_shape_impl()
-    return impl(
-        np.ascontiguousarray(scaled_x, dtype=np.float64),
-        np.ascontiguousarray(tpdf_lsb, dtype=np.float64),
-        float(lo_int),
-        float(hi_int),
+    out, _, _ = _noise_shape_channel_stateful(
+        scaled_x, tpdf_lsb, lo_int, hi_int, 0.0, 0.0
     )
+    return out
 
 
 def apply_dither(
@@ -206,31 +199,47 @@ def apply_dither(
         return arr.copy()
 
     scale = float(1 << (bit_depth - 1))
+    inv_scale = 1.0 / scale
     lo_int = -scale
     hi_int = scale - 1.0
     rng = np.random.default_rng(seed)
 
-    # Move sample axis to the last dimension for uniform channel iteration.
+    # Move sample axis to the last dimension for uniform bounded-block channel iteration.
     work = np.moveaxis(arr, sample_axis, -1)
     orig_shape = work.shape
-    flat = work.reshape(-1, orig_shape[-1])
-    scaled = flat * scale
+    n_frames = int(orig_shape[-1])
+    flat = work.reshape(-1, n_frames)
+    n_ch = flat.shape[0]
+    out_flat = np.empty_like(flat, dtype=np.float64)
 
-    # TPDF noise in [-1.0, +1.0] LSB (sum of two independent U(-0.5, 0.5)).
-    tpdf_lsb = rng.uniform(-0.5, 0.5, size=scaled.shape) + rng.uniform(
-        -0.5, 0.5, size=scaled.shape
-    )
+    e1 = np.zeros(n_ch, dtype=np.float64)
+    e2 = np.zeros(n_ch, dtype=np.float64)
 
-    if norm_mode == "tpdf":
-        quantized = np.clip(np.rint(scaled + tpdf_lsb), lo_int, hi_int)
-    else:
-        quantized = np.empty_like(scaled)
-        for ch in range(scaled.shape[0]):
-            quantized[ch] = _noise_shape_channel(
-                scaled[ch], tpdf_lsb[ch], lo_int, hi_int
-            )
+    for start in range(0, n_frames, _DITHER_BLOCK_FRAMES):
+        end = min(n_frames, start + _DITHER_BLOCK_FRAMES)
+        blk_len = end - start
+        scaled_blk = flat[:, start:end] * scale
+        tpdf_blk = rng.uniform(-0.5, 0.5, size=(n_ch, blk_len)) + rng.uniform(
+            -0.5, 0.5, size=(n_ch, blk_len)
+        )
+        if norm_mode == "tpdf":
+            q_blk = np.clip(np.rint(scaled_blk + tpdf_blk), lo_int, hi_int)
+            out_flat[:, start:end] = q_blk * inv_scale
+        else:
+            for ch in range(n_ch):
+                q_ch, e1_new, e2_new = _noise_shape_channel_stateful(
+                    scaled_blk[ch],
+                    tpdf_blk[ch],
+                    lo_int,
+                    hi_int,
+                    float(e1[ch]),
+                    float(e2[ch]),
+                )
+                out_flat[ch, start:end] = q_ch * inv_scale
+                e1[ch] = e1_new
+                e2[ch] = e2_new
 
-    result = (quantized / scale).reshape(orig_shape)
+    result = out_flat.reshape(orig_shape)
     return np.ascontiguousarray(np.moveaxis(result, -1, sample_axis), dtype=np.float64)
 
 
@@ -350,7 +359,7 @@ class StreamingDitherer:
         else:
             quantized = np.empty_like(scaled)
             for ch in range(scaled.shape[1]):
-                q_ch, e1_new, e2_new = _noise_shape_channel_stateful_py(
+                q_ch, e1_new, e2_new = _noise_shape_channel_stateful(
                     scaled[:, ch],
                     tpdf_lsb[:, ch],
                     lo_int,

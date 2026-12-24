@@ -135,15 +135,19 @@ def _dsp_separate_stems(
     nperseg = min(int(n_fft), max(64, n_samples))
     noverlap = max(0, nperseg - min(int(hop_length), max(1, nperseg // 2)))
 
-    freqs, _, Z_l = stft(stereo[0], fs=sr, nperseg=nperseg, noverlap=noverlap)
-    _, _, Z_r = stft(stereo[1], fs=sr, nperseg=nperseg, noverlap=noverlap)
+    f32_zero = np.float32(0.0)
+    f32_half = np.float32(0.5)
+    f32_one = np.float32(1.0)
+    f32_eps = np.float32(1e-10)
 
-    Z_mid = 0.5 * (Z_l + Z_r)
-    Z_side = 0.5 * (Z_l - Z_r)
+    freqs_64, _, Z = stft(stereo, fs=sr, nperseg=nperseg, noverlap=noverlap, axis=-1)
+    Z = Z.astype(np.complex64, copy=False)
+    freqs = freqs_64.astype(np.float32, copy=False)
 
-    mag_l = np.abs(Z_l)
-    mag_r = np.abs(Z_r)
-    mag_total = 0.5 * (mag_l + mag_r) + 1e-10
+    Z_mid = f32_half * (Z[0] + Z[1])
+    Z_side = f32_half * (Z[0] - Z[1])
+
+    mag_total = f32_half * (np.abs(Z[0]) + np.abs(Z[1])) + f32_eps
     mag_mid = np.abs(Z_mid)
     mag_side = np.abs(Z_side)
 
@@ -151,58 +155,77 @@ def _dsp_separate_stems(
     k = max(3, int(hpss_kernel) | 1)
     harm_mag = median_filter(mag_total, size=(1, k))
     perc_mag = median_filter(mag_total, size=(k, 1))
-    m_pow = max(1.0, float(margin))
+    m_pow = np.float32(max(1.0, float(margin)))
     h_pow = np.power(harm_mag, m_pow)
     p_pow = np.power(perc_mag, m_pow)
-    hp_sum = h_pow + p_pow + 1e-10
+    hp_sum = h_pow + p_pow + f32_eps
     mask_harm = h_pow / hp_sum
     mask_perc = p_pow / hp_sum
 
-    # Center-coherence mask (vocals & bass are typically centered in Mid)
-    center_ratio = _soft_mask(mag_mid, mag_mid + mag_side, power=2.0)
-
-    # Smooth frequency weights
-    f = freqs[:, None]
-    vocal_band = np.clip((f - 160.0) / 140.0, 0.0, 1.0) * np.clip(
-        (7500.0 - f) / 2000.0, 0.0, 1.0
+    # Center-coherence mask in float32 (vocals & bass are typically centered in Mid)
+    tot_ms = mag_mid + mag_side
+    center_ratio = np.clip(
+        (mag_mid * mag_mid) / (tot_ms * tot_ms + f32_eps),
+        f32_zero,
+        f32_one,
     )
-    bass_band = np.clip((260.0 - f) / 120.0, 0.0, 1.0)
+
+    # Smooth frequency weights in float32
+    f = freqs[:, None]
+    vocal_band = np.clip(
+        (f - np.float32(160.0)) / np.float32(140.0), f32_zero, f32_one
+    ) * np.clip((np.float32(7500.0) - f) / np.float32(2000.0), f32_zero, f32_one)
+    bass_band = np.clip((np.float32(260.0) - f) / np.float32(120.0), f32_zero, f32_one)
 
     def _reconstruct(mask: np.ndarray) -> AudioBuffer:
-        _, x_l = istft(Z_l * mask, fs=sr, nperseg=nperseg, noverlap=noverlap)
-        _, x_r = istft(Z_r * mask, fs=sr, nperseg=nperseg, noverlap=noverlap)
+        _, x = istft(
+            Z * mask[None, :, :],
+            fs=sr,
+            nperseg=nperseg,
+            noverlap=noverlap,
+            freq_axis=-2,
+            time_axis=-1,
+        )
         out = np.zeros((2, n_samples), dtype=np.float32)
-        ln = min(n_samples, x_l.shape[0])
-        out[0, :ln] = x_l[:ln]
-        out[1, :ln] = x_r[:ln]
+        ln = min(n_samples, x.shape[1])
+        out[:, :ln] = x[:, :ln]
         return AudioBuffer(out, sr)
 
     if mode == "2stem":
-        mask_voc = np.clip(mask_harm * center_ratio * vocal_band, 0.0, 1.0)
-        mask_acc = 1.0 - mask_voc
+        mask_voc = np.clip(mask_harm * center_ratio * vocal_band, f32_zero, f32_one)
+        vocals_buf = _reconstruct(mask_voc)
+        acc_data = (stereo - vocals_buf.data).astype(np.float32, copy=False)
         return StemSeparationResult(
             stems={
-                "vocals": _reconstruct(mask_voc),
-                "accompaniment": _reconstruct(mask_acc),
+                "vocals": vocals_buf,
+                "accompaniment": AudioBuffer(acc_data, sr),
             },
             mode="2stem",
             backend="dsp",
             sample_rate=sr,
         )
 
-    # 4-stem: normalize weights so masks sum strictly to 1.0 at every TF bin
+    # 4-stem: normalize weights so masks sum strictly to 1.0 at every TF bin,
+    # then derive "other" via exact time-domain subtraction (25% fewer ISTFTs).
     w_drums = mask_perc
-    w_bass = mask_harm * bass_band * (0.5 + 0.5 * center_ratio)
-    w_vocals = mask_harm * (1.0 - bass_band) * vocal_band * center_ratio
-    w_other = np.maximum(0.0, 1.0 - w_drums - w_bass - w_vocals)
-    w_sum = w_drums + w_bass + w_vocals + w_other + 1e-10
+    w_bass = mask_harm * bass_band * (f32_half + f32_half * center_ratio)
+    w_vocals = mask_harm * (f32_one - bass_band) * vocal_band * center_ratio
+    w_other = np.maximum(f32_zero, f32_one - w_drums - w_bass - w_vocals)
+    inv_w_sum = f32_one / (w_drums + w_bass + w_vocals + w_other + f32_eps)
+
+    drums_buf = _reconstruct(w_drums * inv_w_sum)
+    bass_buf = _reconstruct(w_bass * inv_w_sum)
+    vocals_buf = _reconstruct(w_vocals * inv_w_sum)
+    other_data = (stereo - drums_buf.data - bass_buf.data - vocals_buf.data).astype(
+        np.float32, copy=False
+    )
 
     return StemSeparationResult(
         stems={
-            "drums": _reconstruct(w_drums / w_sum),
-            "bass": _reconstruct(w_bass / w_sum),
-            "vocals": _reconstruct(w_vocals / w_sum),
-            "other": _reconstruct(w_other / w_sum),
+            "drums": drums_buf,
+            "bass": bass_buf,
+            "vocals": vocals_buf,
+            "other": AudioBuffer(other_data, sr),
         },
         mode="4stem",
         backend="dsp",

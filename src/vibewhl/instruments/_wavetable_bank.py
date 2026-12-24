@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 import struct
 from pathlib import Path
@@ -13,10 +14,19 @@ from vibewhl.core.buffer import SAMPLE_RATE
 from vibewhl.core.dsp import rbj_section_coeffs as _rbj_section_coeffs
 from vibewhl.core.dsp import timevarying_biquad_run as _timevarying_biquad_run
 
-VALID_WARP_MODES: tuple[str, ...] = ("none", "bend", "pwm", "sync", "fold", "fm")
+VALID_WARP_MODES: tuple[str, ...] = (
+    "none",
+    "bend",
+    "bend_plus",
+    "bend_minus",
+    "pwm",
+    "sync",
+    "fold",
+    "fm",
+)
 VALID_WT_FILTER_MODES: tuple[str, ...] = ("lp12", "lp24", "hp12", "bp12", "notch")
 VALID_SUB_WAVEFORMS: tuple[str, ...] = ("sine", "tri", "square", "saw")
-VALID_WT_LFO_WAVEFORMS: tuple[str, ...] = ("sine", "tri", "saw", "square")
+VALID_WT_LFO_WAVEFORMS: tuple[str, ...] = ("sine", "tri", "saw", "square", "s_h")
 
 
 def parse_wt_bytes(raw: bytes, default_frame_size: int = 2048) -> np.ndarray:
@@ -62,9 +72,13 @@ def apply_phase_warp(
         return phase
 
     frac = np.remainder(phase, 1.0)
-    if warp_mode == "bend":
-        # Asymmetric phase bend (power curve)
+    if warp_mode in ("bend", "bend_plus"):
+        # Asymmetric phase bend+ (power curve > 1)
         exp = 1.0 + amt * 2.5
+        return np.power(np.clip(frac, 0.0, 1.0), exp)
+    if warp_mode == "bend_minus":
+        # Inverse asymmetric phase bend- (power curve < 1)
+        exp = 1.0 / (1.0 + amt * 2.5)
         return np.power(np.clip(frac, 0.0, 1.0), exp)
     if warp_mode == "pwm":
         # Compress active cycle into [0, 1 - 0.85 * amt]
@@ -113,22 +127,113 @@ def eval_lfo_curve(waveform: str, rate_hz: float, n_samples: int) -> np.ndarray:
         return (2.0 * ph - 1.0).astype(np.float32)
     if waveform == "square":
         return np.where(ph < 0.5, 1.0, -1.0).astype(np.float32)
+    if waveform == "s_h":
+        steps = np.floor(t * max(0.01, float(rate_hz))).astype(np.int64)
+        n_steps = int(steps[-1]) + 1 if steps.size > 0 else 1
+        rng = np.random.default_rng(0x5A11_7F01)
+        held = rng.uniform(-1.0, 1.0, size=n_steps).astype(np.float32)
+        return held[steps]
     return np.sin(2.0 * np.pi * ph).astype(np.float32)
 
 
-def render_sub_osc(phase: np.ndarray, waveform: str, octave: int) -> np.ndarray:
-    """Render a sub-oscillator at ``2**octave`` times the base phase."""
+_SUB_TABLE_SIZE: int = 2048
+_SUB_MIPMAP_MAX_HARMONICS: tuple[int, ...] = (
+    1,
+    2,
+    3,
+    4,
+    6,
+    8,
+    11,
+    16,
+    22,
+    32,
+    45,
+    64,
+    90,
+    128,
+    181,
+    256,
+    362,
+    512,
+    724,
+    1023,
+)
+
+
+@functools.lru_cache(maxsize=8)
+def _build_sub_osc_mipmaps(waveform: str) -> tuple[np.ndarray, ...]:
+    """Build cached 2048-sample bandlimited mipmap tables for sub-oscillator waveforms."""
+    n = _SUB_TABLE_SIZE
+    half = n // 2
+    tables: list[np.ndarray] = []
+    for max_h in _SUB_MIPMAP_MAX_HARMONICS:
+        spec = np.zeros(half + 1, dtype=np.complex128)
+        if waveform == "saw":
+            # 2*ph - 1 = (-2/pi) * sum_{k>=1} (1/k) * sin(2*pi*k*ph)
+            k = np.arange(1, max_h + 1, dtype=np.float64)
+            spec[1 : max_h + 1] = 1j * (float(n) / np.pi) / k
+        elif waveform == "square":
+            # +1 on [0, 0.5), -1 on [0.5, 1) = (4/pi) * sum_{odd k} (1/k) * sin(2*pi*k*ph)
+            k = np.arange(1, max_h + 1, 2, dtype=np.float64)
+            spec[1 : max_h + 1 : 2] = -1j * (2.0 * float(n) / np.pi) / k
+        elif waveform == "tri":
+            # 1 - 4*|ph - 0.5| = (-8/pi^2) * sum_{odd k} (1/k^2) * cos(2*pi*k*ph)
+            k = np.arange(1, max_h + 1, 2, dtype=np.float64)
+            spec[1 : max_h + 1 : 2] = -(4.0 * float(n) / (np.pi * np.pi)) / (k * k)
+        tbl = np.fft.irfft(spec, n=n).astype(np.float32)
+        tbl -= np.float32(np.mean(tbl))
+        peak = float(np.max(np.abs(tbl)))
+        if peak > 1e-8:
+            tbl /= np.float32(peak)
+        padded = np.empty(n + 1, dtype=np.float32)
+        padded[:-1] = tbl
+        padded[-1] = tbl[0]
+        tables.append(padded)
+    return tuple(tables)
+
+
+def render_sub_osc(
+    phase: np.ndarray,
+    waveform: str,
+    octave: int,
+    *,
+    max_freq_hz: float | None = None,
+) -> np.ndarray:
+    """Render a natively bandlimited sub-oscillator at ``2**octave`` times the base phase."""
+    if phase.size == 0:
+        return np.zeros(0, dtype=np.float32)
     mult = 2.0 ** int(np.clip(octave, -2, 0))
     ph = np.remainder(phase * mult, 1.0)
-    if waveform == "sine":
+    if waveform == "sine" or waveform not in ("tri", "square", "saw"):
         return np.sin(2.0 * np.pi * ph).astype(np.float32)
-    if waveform == "tri":
-        return (1.0 - 4.0 * np.abs(ph - 0.5)).astype(np.float32)
-    if waveform == "square":
-        return np.where(ph < 0.5, 1.0, -1.0).astype(np.float32)
-    if waveform == "saw":
-        return (2.0 * ph - 1.0).astype(np.float32)
-    return np.sin(2.0 * np.pi * ph).astype(np.float32)
+
+    if max_freq_hz is None:
+        if phase.size > 1:
+            dt_max = float(np.max(np.abs(np.diff(phase))))
+            sub_freq = max(15.0, dt_max * float(SAMPLE_RATE) * mult)
+        else:
+            sub_freq = 440.0 * mult
+    else:
+        sub_freq = max(15.0, float(max_freq_hz) * mult)
+
+    max_allowed = int((SAMPLE_RATE * 0.4167) / sub_freq)
+    chosen_idx = 0
+    for idx, max_h in enumerate(_SUB_MIPMAP_MAX_HARMONICS):
+        if max_h <= max_allowed:
+            chosen_idx = idx
+        else:
+            break
+
+    tbl = _build_sub_osc_mipmaps(waveform)[chosen_idx]
+    pos = ph * float(_SUB_TABLE_SIZE)
+    floored = np.floor(pos)
+    frac = (pos - floored).astype(np.float32)
+    idx0 = floored.astype(np.int32)
+    idx0[idx0 >= _SUB_TABLE_SIZE] = 0
+    s0 = tbl[idx0]
+    s1 = tbl[idx0 + 1]
+    return (s0 + (s1 - s0) * frac).astype(np.float32)
 
 
 def apply_multimode_filter(
@@ -138,14 +243,32 @@ def apply_multimode_filter(
     mode: str = "lp12",
     drive: float = 0.0,
 ) -> np.ndarray:
-    """Apply time-varying multi-mode resonant filter (lp12/lp24/hp12/bp12/notch) + soft drive."""
+    """Apply time-varying multi-mode resonant filter (lp12/lp24/hp12/bp12/notch) + 2x oversampled soft drive."""
     n = stereo.shape[1]
     if n == 0:
         return stereo
     out = stereo.astype(np.float32, copy=True)
     if drive > 1e-4:
         g = float(1.0 + 3.5 * np.clip(drive, 0.0, 1.0))
-        out = (np.tanh(out * g) / np.tanh(g)).astype(np.float32)
+        norm = float(math.tanh(g))
+        if n >= 8:
+            import soxr
+
+            os_sr = SAMPLE_RATE * 2
+            up = soxr.resample(out.T, SAMPLE_RATE, os_sr, quality="HQ").T
+            driven = np.tanh(up * np.float32(g)) / np.float32(norm)
+            down = soxr.resample(
+                np.ascontiguousarray(driven.T, dtype=np.float32),
+                os_sr,
+                SAMPLE_RATE,
+                quality="HQ",
+            ).T
+            if down.shape[1] >= n:
+                out = down[:, :n].astype(np.float32, copy=False)
+            else:
+                out = np.pad(down, ((0, 0), (0, n - down.shape[1]))).astype(np.float32)
+        else:
+            out = (np.tanh(out * g) / norm).astype(np.float32)
 
     q_val = float(np.clip(resonance, 0.5, 14.0))
     fc_safe = np.clip(fc_arr.astype(np.float64), 30.0, SAMPLE_RATE * 0.45)

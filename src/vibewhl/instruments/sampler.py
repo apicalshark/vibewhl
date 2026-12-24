@@ -2420,7 +2420,7 @@ class BeatSlicer(ExpressiveInstrumentMixin):
             kept_boundaries.append(int(e))
             seg = self.buffer.data[:, s:e].copy()
             f_out = min(fade_n, seg.shape[1] // 4)
-            f_in = f_out if is_grid else min(fade_n, attack_cap, seg.shape[1] // 4)
+            f_in = min(fade_n, attack_cap, seg.shape[1] // 4)
             if f_in > 1:
                 fade_in = 0.5 * (
                     1.0 - np.cos(np.linspace(0.0, np.pi, f_in, dtype=np.float32))

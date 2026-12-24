@@ -36,7 +36,13 @@ from vibewhl.core.buffer import (
     compute_m4a_peak_trim_db,
 )
 from vibewhl.core.dither import DitherMode
-from vibewhl.core.export import ExportConfig, ExportFormat, ExportMetadata
+from vibewhl.core.export import (
+    ExportBatchItem,
+    ExportConfig,
+    ExportFormat,
+    ExportMetadata,
+    export_buffer_batch,
+)
 
 
 @dataclass(frozen=True)
@@ -333,17 +339,17 @@ def _stage_and_publish_render_outputs(
             for s_name, stem in rendered_stems.items():
                 base_stem = Path(stem_filenames[s_name]).stem
                 per_stem: dict[str, Path] = {}
+                stem_batch_items: list[ExportBatchItem] = []
                 for fmt_key, suffix, cfg, eff_meta in stem_export_plan:
                     fname = f"{base_stem}{suffix}"
                     stem_path = _resolve_contained_stem_path(staged_stems_dir, fname)
                     per_stem[fmt_key] = stems_dir / fname
+                    stem_batch_items.append(
+                        ExportBatchItem(path=stem_path, config=cfg, metadata=eff_meta)
+                    )
+                if stem_batch_items:
                     export_tasks.append(
-                        functools.partial(
-                            stem.export,
-                            stem_path,
-                            config=cfg,
-                            metadata=eff_meta,
-                        )
+                        functools.partial(export_buffer_batch, stem, stem_batch_items)
                     )
                 final_stem_exports[s_name] = per_stem
 
@@ -351,28 +357,34 @@ def _stage_and_publish_render_outputs(
                 for b_name in selected_bus_names:
                     b_buf = rendered_buses[b_name]
                     base_bus = Path(bus_filenames[b_name]).stem
+                    bus_batch_items: list[ExportBatchItem] = []
                     for _, suffix, cfg, eff_meta in bus_export_plan:
                         fname = f"{base_bus}{suffix}"
                         bus_path = _resolve_contained_stem_path(staged_bus_dir, fname)
+                        bus_batch_items.append(
+                            ExportBatchItem(
+                                path=bus_path, config=cfg, metadata=eff_meta
+                            )
+                        )
+                    if bus_batch_items:
                         export_tasks.append(
                             functools.partial(
-                                b_buf.export,
-                                bus_path,
-                                config=cfg,
-                                metadata=eff_meta,
+                                export_buffer_batch, b_buf, bus_batch_items
                             )
                         )
 
+            mix_batch_items: list[ExportBatchItem] = []
             for _, filename, cfg, eff_meta in mix_export_plan:
                 staged_file = stage_path / filename
                 final_file = out_root / filename
                 staged_mix_files.append((staged_file, final_file))
+                mix_batch_items.append(
+                    ExportBatchItem(path=staged_file, config=cfg, metadata=eff_meta)
+                )
+            if mix_batch_items:
                 export_tasks.append(
                     functools.partial(
-                        mix_mastered.export,
-                        staged_file,
-                        config=cfg,
-                        metadata=eff_meta,
+                        export_buffer_batch, mix_mastered, mix_batch_items
                     )
                 )
 

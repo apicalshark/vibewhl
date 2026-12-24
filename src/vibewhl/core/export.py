@@ -33,6 +33,8 @@ from vibewhl.core.buffer import (
     ClipGuard,
     _validate_wav_export_options,
     prepare_export_frames,
+    prepare_resampled_frames,
+    quantize_export_frames,
 )
 from vibewhl.core.dither import DitherMode, normalize_dither_mode
 from vibewhl.core.errors import (
@@ -1001,72 +1003,53 @@ def _build_export_result(
     )
 
 
-def export_buffer(
-    buffer: AudioBuffer,
+@dataclass(frozen=True)
+class ExportBatchItem:
+    """Single target specification for :func:`export_buffer_batch`."""
+
+    path: str | Path
+    config: ExportConfig | None = None
+    metadata: ExportMetadata | Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class _ResolvedExportSpec:
+    """Validated, fully resolved export options ready for frame prep and encoding."""
+
+    out: Path
+    fmt: ExportFormat
+    sample_rate: int
+    subtype: str | None
+    resolved_quality: Any
+    norm_dither: DitherMode
+    dither_seed: int | None
+    clip_guard: ClipGuard
+    m4a_codec: str | None
+    m4a_max_peak_dbfs: float | None
+    metadata: ExportMetadata | None
+    tags: dict[str, str]
+    cover_bytes: bytes | None
+    cover_mime: str | None
+    requested_keys: dict[str, str]
+
+
+def _resolve_export_spec(
     path: str | Path,
     *,
-    format: Annotated[
-        ExportFormat | str | None,
-        Param(
-            description="Target audio container format (inferred from extension if None)"
-        ),
-    ] = None,
-    sample_rate: Annotated[
-        int,
-        Param(
-            min=_MIN_SAMPLE_RATE,
-            max=_MAX_SAMPLE_RATE,
-            unit="Hz",
-            description="Output sample rate",
-        ),
-    ] = SAMPLE_RATE,
-    bit_depth: Annotated[
-        int | str | None,
-        Param(
-            choices=(16, 24, 32, "PCM_16", "PCM_24", "FLOAT"),
-            unit="bits",
-            description="PCM bit depth or subtype",
-        ),
-    ] = None,
-    quality: Annotated[
-        str | float | None,
-        Param(description="Lossy encoder bitrate or named quality preset"),
-    ] = None,
-    bitrate: Annotated[
-        str | int | None,
-        Param(
-            min=32, max=500, unit="kbps", description="Lossy encoder bitrate in kbps"
-        ),
-    ] = None,
-    dither: Annotated[
-        DitherMode | bool | None,
-        Param(description="Dithering mode for integer PCM exports"),
-    ] = None,
-    dither_seed: Annotated[
-        int | None,
-        Param(min=0, description="Deterministic PRNG seed for dithering"),
-    ] = _UNSET,
-    clip_guard: Annotated[
-        ClipGuard | None,
-        Param(description="Peak protection mode before quantization"),
-    ] = None,
-    m4a_codec: Annotated[
-        str | None,
-        Param(choices=("aac", "alac"), description="M4A container audio codec"),
-    ] = None,
-    m4a_max_peak_dbfs: Annotated[
-        float | None,
-        Param(min=-24.0, max=0.0, unit="dBFS", description="Optional M4A peak ceiling"),
-    ] = None,
+    format: ExportFormat | str | None = None,
+    sample_rate: int = SAMPLE_RATE,
+    bit_depth: int | str | None = None,
+    quality: float | str | None = None,
+    bitrate: str | int | None = None,
+    dither: DitherMode | bool | None = None,
+    dither_seed: int | None = _UNSET,
+    clip_guard: ClipGuard | None = None,
+    m4a_codec: str | None = None,
+    m4a_max_peak_dbfs: float | None = None,
     metadata: ExportMetadata | Mapping[str, Any] | None = None,
     config: ExportConfig | None = None,
-) -> ExportResult:
-    """Export an AudioBuffer to WAV, FLAC, MP3, OGG, AIFF, or M4A.
-
-    Validates all parameters before creating parent directories or writing any file,
-    and returns a ``PathLike`` ``ExportResult`` with written/dropped metadata tags
-    and any diagnostic warnings.
-    """
+) -> _ResolvedExportSpec:
+    """Validate and resolve all export options without performing any I/O."""
     out = Path(path)
 
     if config is not None:
@@ -1133,7 +1116,7 @@ def export_buffer(
     resolved_quality = _resolve_lossy_quality(eff_quality, fmt)
     tags = eff_meta.to_tag_dict() if eff_meta is not None else {}
     cover_bytes = eff_meta.resolve_cover_art_bytes() if eff_meta is not None else None
-    cover_mime = eff_meta.cover_art_mime if eff_meta is not None else None
+    cover_mime = eff_meta.cover_art_mime if eff_meta is not None else "image/png"
 
     requested_keys: dict[str, str] = dict(tags)
     if cover_bytes is not None:
@@ -1146,16 +1129,40 @@ def export_buffer(
         if eff_meta.sampler_loop is not None:
             requested_keys["sampler_loop"] = "chunk"
 
-    frames = _prepare_frames(
-        buffer,
+    return _ResolvedExportSpec(
+        out=out,
+        fmt=fmt,
         sample_rate=eff_sr,
         subtype=subtype,
-        dither=norm_dither,
+        resolved_quality=resolved_quality,
+        norm_dither=norm_dither,
         dither_seed=eff_seed,
         clip_guard=eff_clip_guard,
-        context=f"export_buffer({out.name!r}, format={fmt.value!r})",
-        warn_stacklevel=4,
+        m4a_codec=eff_m4a_codec,
+        m4a_max_peak_dbfs=eff_m4a_max_peak_dbfs,
+        metadata=eff_meta,
+        tags=tags,
+        cover_bytes=cover_bytes,
+        cover_mime=cover_mime,
+        requested_keys=requested_keys,
     )
+
+
+def _encode_prepared_frames(
+    frames: np.ndarray,
+    spec: _ResolvedExportSpec,
+) -> ExportResult:
+    """Encode already-prepared ``(N, 2)`` frames to the container specified by ``spec``."""
+    out = spec.out
+    fmt = spec.fmt
+    eff_sr = spec.sample_rate
+    subtype = spec.subtype
+    resolved_quality = spec.resolved_quality
+    tags = spec.tags
+    cover_bytes = spec.cover_bytes
+    cover_mime = spec.cover_mime
+    requested_keys = spec.requested_keys
+    eff_meta = spec.metadata
 
     if fmt == ExportFormat.M4A:
         written_path = _export_m4a_ffmpeg(
@@ -1163,8 +1170,8 @@ def export_buffer(
             out,
             sample_rate=eff_sr,
             bitrate=str(resolved_quality),
-            codec=eff_m4a_codec or "aac",
-            max_peak_dbfs=eff_m4a_max_peak_dbfs,
+            codec=spec.m4a_codec or "aac",
+            max_peak_dbfs=spec.m4a_max_peak_dbfs,
             tags=tags,
         )
         m4a_written: set[str]
@@ -1272,3 +1279,197 @@ def export_buffer(
         return _build_export_result(out, fmt, requested_keys, written_set)
 
     raise ValueError(f"Unsupported export format: {fmt!r}")
+
+
+def export_buffer_batch(
+    buffer: AudioBuffer,
+    specs: Sequence[
+        ExportBatchItem
+        | tuple[str | Path, ExportConfig | None]
+        | tuple[
+            str | Path, ExportConfig | None, ExportMetadata | Mapping[str, Any] | None
+        ]
+    ],
+) -> list[ExportResult]:
+    """Export ``buffer`` to multiple formats while reusing resampled and quantized frames.
+
+    Validates every target specification before writing any file. Groups targets by
+    sample rate (resampling once per unique rate) and by quantization key
+    ``(subtype, clip_guard, dither, dither_seed)`` (dithering once per shared setting),
+    releasing intermediate arrays immediately after their group is encoded.
+    """
+    if not specs:
+        return []
+
+    resolved: list[_ResolvedExportSpec] = []
+    for item in specs:
+        if isinstance(item, ExportBatchItem):
+            resolved.append(
+                _resolve_export_spec(
+                    item.path,
+                    config=item.config,
+                    metadata=item.metadata,
+                )
+            )
+        elif len(item) == 2:
+            path_val, cfg_val = item
+            resolved.append(_resolve_export_spec(path_val, config=cfg_val))
+        elif len(item) == 3:
+            path_val, cfg_val, meta_val = item
+            resolved.append(
+                _resolve_export_spec(path_val, config=cfg_val, metadata=meta_val)
+            )
+        else:
+            raise TypeValidationError(
+                "Each batch export spec must be an ExportBatchItem or a 2/3-tuple "
+                "(path, config[, metadata])."
+            )
+
+    results: list[ExportResult | None] = [None] * len(resolved)
+
+    # Group indices by target sample rate to resample once per rate.
+    by_sr: dict[int, list[int]] = {}
+    for idx, spec in enumerate(resolved):
+        by_sr.setdefault(spec.sample_rate, []).append(idx)
+
+    for target_sr, sr_indices in by_sr.items():
+        resampled = prepare_resampled_frames(buffer, sample_rate=target_sr)
+
+        # Sub-group by quantization setting so formats sharing (subtype, clip_guard,
+        # dither, dither_seed) share a single clip-guard + dither pass.
+        by_quant: dict[
+            tuple[str | None, ClipGuard, DitherMode, int | None], list[int]
+        ] = {}
+        for idx in sr_indices:
+            spec = resolved[idx]
+            subtype_key = spec.subtype.upper() if spec.subtype is not None else None
+            q_key = (
+                subtype_key,
+                spec.clip_guard,
+                spec.norm_dither,
+                spec.dither_seed,
+            )
+            by_quant.setdefault(q_key, []).append(idx)
+
+        for (
+            subtype_key,
+            eff_clip_guard,
+            eff_dither,
+            eff_seed,
+        ), q_indices in by_quant.items():
+            first_spec = resolved[q_indices[0]]
+            ctx_label = (
+                f"export_buffer({first_spec.out.name!r}, format={first_spec.fmt.value!r})"
+                if len(q_indices) == 1
+                else f"export_buffer_batch({len(q_indices)} targets @ {target_sr} Hz)"
+            )
+            prepared = quantize_export_frames(
+                resampled,
+                subtype=subtype_key,
+                clip_guard=eff_clip_guard,
+                dither=eff_dither,
+                dither_seed=eff_seed,
+                context=ctx_label,
+                warn_stacklevel=4,
+            )
+            for idx in q_indices:
+                results[idx] = _encode_prepared_frames(prepared, resolved[idx])
+            del prepared
+
+        del resampled
+
+    return [res for res in results if res is not None]
+
+
+def export_buffer(
+    buffer: AudioBuffer,
+    path: str | Path,
+    *,
+    format: Annotated[
+        ExportFormat | str | None,
+        Param(
+            description="Target audio container format (inferred from extension if None)"
+        ),
+    ] = None,
+    sample_rate: Annotated[
+        int,
+        Param(
+            min=_MIN_SAMPLE_RATE,
+            max=_MAX_SAMPLE_RATE,
+            unit="Hz",
+            description="Output sample rate",
+        ),
+    ] = SAMPLE_RATE,
+    bit_depth: Annotated[
+        int | str | None,
+        Param(
+            choices=(16, 24, 32, "PCM_16", "PCM_24", "FLOAT"),
+            unit="bits",
+            description="PCM bit depth or subtype",
+        ),
+    ] = None,
+    quality: Annotated[
+        str | float | None,
+        Param(description="Lossy encoder bitrate or named quality preset"),
+    ] = None,
+    bitrate: Annotated[
+        str | int | None,
+        Param(
+            min=32, max=500, unit="kbps", description="Lossy encoder bitrate in kbps"
+        ),
+    ] = None,
+    dither: Annotated[
+        DitherMode | bool | None,
+        Param(description="Dithering mode for integer PCM exports"),
+    ] = None,
+    dither_seed: Annotated[
+        int | None,
+        Param(min=0, description="Deterministic PRNG seed for dithering"),
+    ] = _UNSET,
+    clip_guard: Annotated[
+        ClipGuard | None,
+        Param(description="Peak protection mode before quantization"),
+    ] = None,
+    m4a_codec: Annotated[
+        str | None,
+        Param(choices=("aac", "alac"), description="M4A container audio codec"),
+    ] = None,
+    m4a_max_peak_dbfs: Annotated[
+        float | None,
+        Param(min=-24.0, max=0.0, unit="dBFS", description="Optional M4A peak ceiling"),
+    ] = None,
+    metadata: ExportMetadata | Mapping[str, Any] | None = None,
+    config: ExportConfig | None = None,
+) -> ExportResult:
+    """Export an AudioBuffer to WAV, FLAC, MP3, OGG, AIFF, or M4A.
+
+    Validates all parameters before creating parent directories or writing any file,
+    and returns a ``PathLike`` ``ExportResult`` with written/dropped metadata tags
+    and any diagnostic warnings.
+    """
+    spec = _resolve_export_spec(
+        path,
+        format=format,
+        sample_rate=sample_rate,
+        bit_depth=bit_depth,
+        quality=quality,
+        bitrate=bitrate,
+        dither=dither,
+        dither_seed=dither_seed,
+        clip_guard=clip_guard,
+        m4a_codec=m4a_codec,
+        m4a_max_peak_dbfs=m4a_max_peak_dbfs,
+        metadata=metadata,
+        config=config,
+    )
+    frames = _prepare_frames(
+        buffer,
+        sample_rate=spec.sample_rate,
+        subtype=spec.subtype,
+        dither=spec.norm_dither,
+        dither_seed=spec.dither_seed,
+        clip_guard=spec.clip_guard,
+        context=f"export_buffer({spec.out.name!r}, format={spec.fmt.value!r})",
+        warn_stacklevel=4,
+    )
+    return _encode_prepared_frames(frames, spec)

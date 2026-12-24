@@ -224,9 +224,14 @@ def _apply_binaural_static(
 
 
 def _apply_mono_below_split(
-    dry: np.ndarray, wet: np.ndarray, mono_below_hz: float
+    dry: np.ndarray,
+    wet: np.ndarray,
+    mono_below_hz: float,
+    *,
+    dist_gain: float = 1.0,
+    midpoint_delay_samples: float = 0.0,
 ) -> np.ndarray:
-    """Keep sub-bass below ``mono_below_hz`` centered and phase-coherent."""
+    """Keep sub-bass below ``mono_below_hz`` centered, distance-attenuated, and ITD-midpoint aligned."""
     if mono_below_hz <= 0.0 or dry.shape[1] < 16:
         return wet
     from scipy import signal
@@ -236,7 +241,9 @@ def _apply_mono_below_split(
     sos_hp = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
     lr4_lp = np.vstack((sos_lp, sos_lp))
     lr4_hp = np.vstack((sos_hp, sos_hp))
-    dry_mono = 0.5 * (dry[0] + dry[1])
+    dry_mono = 0.5 * (dry[0] + dry[1]) * float(dist_gain)
+    if midpoint_delay_samples > 1e-6:
+        dry_mono = _fractional_delay_1d(dry_mono, midpoint_delay_samples)
     low = safe_sosfilt(lr4_lp, dry_mono, axis=0)
     high = safe_sosfilt(lr4_hp, wet, axis=1)
     return high + low[None, :]
@@ -275,8 +282,26 @@ def binaural_pan(
         distance_m=dist,
         head_radius_m=hr,
     )
-    wet = _apply_mono_below_split(dry, wet, mb)
-    out = (1.0 - m) * dry + m * wet
+    dist_gain = 1.0 / max(1.0, float(dist))
+    itd = float(_woodworth_itd_samples(math.radians(az), math.radians(el), hr))
+    mid_delay = 0.5 * abs(itd)
+    wet = _apply_mono_below_split(
+        dry,
+        wet,
+        mb,
+        dist_gain=dist_gain,
+        midpoint_delay_samples=mid_delay,
+    )
+    if m < 1.0 and mid_delay > 1e-6:
+        dry_aligned = np.vstack(
+            [
+                _fractional_delay_1d(dry[0], mid_delay),
+                _fractional_delay_1d(dry[1], mid_delay),
+            ]
+        )
+        out = (1.0 - m) * dry_aligned + m * wet
+    else:
+        out = (1.0 - m) * dry + m * wet
     return AudioBuffer(out.astype(np.float32))
 
 
@@ -338,6 +363,8 @@ def _binaural_pan_chunked(
         + 2
     )
     src_hist = np.zeros(max_itd, dtype=np.float32)
+    mono_hist = np.zeros(max_itd, dtype=np.float32) if use_mono_below else None
+    dry_hist = np.zeros((2, max_itd), dtype=np.float32) if m < 1.0 else None
     blk_idx_full = np.arange(_SPATIAL_BLOCK_SIZE, dtype=np.float32)
     deg2rad32 = np.float32(math.pi / 180.0)
     f32_zero = np.float32(0.0)
@@ -464,14 +491,31 @@ def _binaural_pan_chunked(
         sig_lr[0] = ((f32_one - shadow_l) * sig_lr[0] + shadow_l * sig_sh[0]) * gain_l
         sig_lr[1] = ((f32_one - shadow_r) * sig_lr[1] + shadow_r * sig_sh[1]) * gain_r
 
+        mid_delay = np.float32(0.5) * np.abs(itd)
+        if use_mono_below or m < 1.0:
+            pos_mid = base_pos - mid_delay
+            i0_m = np.floor(pos_mid).astype(np.int32)
+            frac_m = pos_mid - i0_m
+            i0_m_c = np.clip(i0_m, 0, max_idx)
+            i1_m_c = np.clip(i0_m + 1, 0, max_idx)
+
         if use_mono_below:
             assert (
                 lr4_lp is not None
                 and lr4_hp is not None
                 and zi_lp is not None
                 and zi_hp is not None
+                and mono_hist is not None
             )
-            low_64, zi_lp = safe_sosfilt(lr4_lp, mono_blk, axis=0, zi=zi_lp)
+            mono_att = mono_blk * dist_gain
+            mono_ext = np.empty(max_itd + blen, dtype=np.float32)
+            mono_ext[:max_itd] = mono_hist
+            mono_ext[max_itd:] = mono_att
+            mono_hist[:] = mono_ext[-max_itd:]
+            mono_delayed = (f32_one - frac_m) * mono_ext[i0_m_c] + frac_m * mono_ext[
+                i1_m_c
+            ]
+            low_64, zi_lp = safe_sosfilt(lr4_lp, mono_delayed, axis=0, zi=zi_lp)
             high_64, zi_hp = safe_sosfilt(lr4_hp, sig_lr, axis=1, zi=zi_hp)
             wet_blk = (high_64 + low_64[None, :]).astype(np.float32, copy=False)
         else:
@@ -480,7 +524,19 @@ def _binaural_pan_chunked(
         if m >= 1.0:
             out[:, start:stop] = wet_blk
         else:
-            out[:, start:stop] = dry_m32 * dry_blk + m32 * wet_blk
+            assert dry_hist is not None
+            dry_ext = np.empty((2, max_itd + blen), dtype=np.float32)
+            dry_ext[:, :max_itd] = dry_hist
+            dry_ext[:, max_itd:] = dry_blk
+            dry_hist[:] = dry_ext[:, -max_itd:]
+            dry_aligned_l = (f32_one - frac_m) * dry_ext[0, i0_m_c] + frac_m * dry_ext[
+                0, i1_m_c
+            ]
+            dry_aligned_r = (f32_one - frac_m) * dry_ext[1, i0_m_c] + frac_m * dry_ext[
+                1, i1_m_c
+            ]
+            out[0, start:stop] = dry_m32 * dry_aligned_l + m32 * wet_blk[0]
+            out[1, start:stop] = dry_m32 * dry_aligned_r + m32 * wet_blk[1]
 
     return AudioBuffer(out)
 
@@ -564,8 +620,11 @@ def spatial_room(
     ]
 
     direct_dist = max(0.1, math.dist(src_p, lis_p))
+    direct_gain = 1.0 / max(1.0, direct_dist)
+    direct_mid_delay = 0.0
+    total_energy = 0.0
     accum = np.zeros((2, n), dtype=np.float64)
-    for pos, gain in sources:
+    for idx_src, (pos, gain) in enumerate(sources):
         dx = pos[0] - rx
         dy = pos[1] - ry
         dz = pos[2] - rz
@@ -574,6 +633,13 @@ def spatial_room(
         # Convention: +y is forward, +x is right, +z is up
         az_deg = math.degrees(math.atan2(dx, dy))
         el_deg = math.degrees(math.atan2(dz, max(1e-9, horiz)))
+        if idx_src == 0:
+            direct_itd = float(
+                _woodworth_itd_samples(math.radians(az_deg), math.radians(el_deg), hr)
+            )
+            direct_mid_delay = 0.5 * abs(direct_itd)
+        eff_g = gain / max(1.0, dist)
+        total_energy += eff_g * eff_g
         delay_samps = max(
             0.0, (dist - direct_dist) / _SPEED_OF_SOUND_MPS * float(SAMPLE_RATE)
         )
@@ -589,7 +655,19 @@ def spatial_room(
         )
         accum += img * gain
 
-    wet = _apply_mono_below_split(dry, accum, mb)
+    # RMS energy normalization: preserve direct-path distance level without
+    # inflating total room RMS as mirror images accumulate.
+    if total_energy > 1e-12:
+        rms_norm = direct_gain / math.sqrt(total_energy)
+        accum *= rms_norm
+
+    wet = _apply_mono_below_split(
+        dry,
+        accum,
+        mb,
+        dist_gain=direct_gain,
+        midpoint_delay_samples=direct_mid_delay,
+    )
     out = (1.0 - m) * dry + m * wet
     return AudioBuffer(out.astype(np.float32))
 

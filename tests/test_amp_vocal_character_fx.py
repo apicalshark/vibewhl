@@ -586,7 +586,8 @@ def test_pitch_correct_studio_fidelity_hnr_rms_formant_and_vuv_crossfade() -> No
         return float(np.max(db) - np.min(db))
 
     f0_out = _estimate_f0_fft(out, fmin=180.0, fmax=280.0)
-    assert abs(f0_out - 220.0) < 3.0
+    # 233.5 Hz is MIDI 58.031, strictly closer to B3 (59 = 246.94 Hz) than A3 (57 = 220.0 Hz)
+    assert abs(f0_out - 246.94165) < 3.0
 
     hnr_loss = _hnr_db(vowel_buf.data[0], f0_in) - _hnr_db(out.data[0], f0_out)
     rms_range = _rms_10ms_range_db(out.data[0])

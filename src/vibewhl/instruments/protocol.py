@@ -11,7 +11,6 @@ All seven playable instruments (`Synth`, `WavetableSynth`, `SFZInstrument`,
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
 from typing import Any, Protocol, runtime_checkable
 
@@ -19,10 +18,6 @@ import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import (
-    _SINC_HALF_WIDTH,
-    _SINC_LUT_MAX,
-    _SINC_OVERSAMPLE,
-    _get_kaiser_sinc_lut,
     _rbj_lowpass_sos,
 )
 from vibewhl.core.params import ParameterSpec
@@ -385,98 +380,10 @@ def apply_pitch_bend_resample(
     pb_semitones: np.ndarray,
     out_len: int,
 ) -> np.ndarray:
-    """Resample ``stereo`` ``(2, M)`` using a time-varying pitch-bend curve in semitones.
+    """Thin wrapper delegating to shared ``vibewhl.core.dsp.apply_pitch_bend_resample``."""
+    from vibewhl.core.dsp import apply_pitch_bend_resample as _shared_pb_resample
 
-    Uses ``soxr`` VHQ for constant pitch bends and a vectorized 32-tap Kaiser-windowed sinc
-    lookup table with adaptive low-pass cutoff for time-varying pitch bends.
-    """
-    in_len = stereo.shape[1]
-    if in_len < 2 or out_len <= 0:
-        return stereo[:, : max(0, out_len)].copy()
-
-    pb_raw = np.asarray(pb_semitones, dtype=np.float64).reshape(-1)
-    if pb_raw.size == 0:
-        pb = np.zeros(out_len, dtype=np.float64)
-    elif pb_raw.size < out_len:
-        pb = np.pad(pb_raw, (0, out_len - pb_raw.size), mode="edge")
-    else:
-        pb = pb_raw[:out_len]
-
-    pb_min = float(np.min(pb))
-    pb_max = float(np.max(pb))
-
-    # Fast studio-grade path for constant pitch bend
-    if (pb_max - pb_min) < 1e-4 and in_len >= 16:
-        ratio = float(2.0 ** (pb_min / 12.0))
-        if abs(ratio - 1.0) < 1e-6:
-            return stereo[:, : min(in_len, out_len)].copy()
-        import soxr
-
-        src_rate = max(1.0, float(SAMPLE_RATE) * ratio)
-        shifted = soxr.resample(
-            np.ascontiguousarray(stereo.T, dtype=np.float32),
-            src_rate,
-            float(SAMPLE_RATE),
-            quality="VHQ",
-        )
-        n_out = min(shifted.shape[0], out_len)
-        return np.ascontiguousarray(shifted[:n_out].T, dtype=np.float32)
-
-    ratios = np.power(2.0, pb / 12.0)
-    pos = np.cumsum(ratios) - ratios[0]
-    valid_mask = pos < (in_len - 1)
-    if not np.any(valid_mask):
-        return np.zeros((2, out_len), dtype=np.float32)
-    n_valid = int(np.argmax(~valid_mask)) if not np.all(valid_mask) else out_len
-
-    sinc_lut = _get_kaiser_sinc_lut()
-    fc_scale = 0.90
-    max_ratio = float(np.max(ratios[:n_valid]))
-    min_fc = min(1.0, fc_scale / max(1.0, max_ratio))
-    eff_half = math.ceil(_SINC_HALF_WIDTH / max(min_fc, 0.25))
-    offsets = np.arange(-eff_half + 1, eff_half + 1, dtype=np.int64)
-
-    padded = np.pad(
-        stereo.astype(np.float64), ((0, 0), (eff_half, eff_half)), mode="edge"
-    )
-    out = np.zeros((2, n_valid), dtype=np.float32)
-
-    block = 2048
-    for start in range(0, n_valid, block):
-        end = min(n_valid, start + block)
-        p_blk = pos[start:end]
-        r_blk = ratios[start:end]
-        idx0 = np.floor(p_blk).astype(np.int64)
-        # Scale low-pass cutoff inversely with upward pitch-bend ratio to suppress foldback
-        fc = np.minimum(1.0, fc_scale / np.maximum(1.0, r_blk))[:, np.newaxis]
-        tap_idx = idx0[:, np.newaxis] + offsets[np.newaxis, :] + eff_half
-        dt = (
-            np.abs(
-                p_blk[:, np.newaxis] - (idx0[:, np.newaxis] + offsets[np.newaxis, :])
-            )
-            * fc
-        )
-        scaled = dt * float(_SINC_OVERSAMPLE)
-        li = np.minimum(scaled.astype(np.int64), _SINC_LUT_MAX)
-        lf = scaled - li
-        in_range = scaled < _SINC_LUT_MAX
-        weights = (
-            np.where(
-                in_range, sinc_lut[li] + lf * (sinc_lut[li + 1] - sinc_lut[li]), 0.0
-            )
-            * fc
-        )
-        w_sum = np.sum(weights, axis=1, keepdims=True)
-        weights = np.where(np.abs(w_sum) > 1e-12, weights / w_sum, weights)
-
-        out[0, start:end] = np.sum(padded[0, tap_idx] * weights, axis=1).astype(
-            np.float32
-        )
-        out[1, start:end] = np.sum(padded[1, tap_idx] * weights, axis=1).astype(
-            np.float32
-        )
-
-    return out
+    return _shared_pb_resample(stereo, pb_semitones, out_len)
 
 
 def apply_block_lowpass(

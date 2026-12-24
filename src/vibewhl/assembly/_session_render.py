@@ -14,7 +14,6 @@ from vibewhl.assembly._session_models import (
     MixVariant,
     RenderBundle,
     RenderProgressEvent,
-    _safe_stem_filename_map,
 )
 from vibewhl.assembly._session_render_export import _stage_and_publish_render_outputs
 from vibewhl.core.analysis import CurveMode
@@ -468,6 +467,8 @@ class _SessionRenderMixin(_SessionMixinHost):
         fx_curves: dict[tuple[str, str, int], dict[str, np.ndarray]] = (
             captured_curves.get("fx", {})
         )
+        base_param_curves_untrimmed = param_curves
+        base_fx_curves_untrimmed = fx_curves
 
         # Optional leading preroll trim for windowed section renders (#42)
         trim_lead = int(getattr(self, "_render_trim_leading_samples", 0) or 0)
@@ -689,74 +690,63 @@ class _SessionRenderMixin(_SessionMixinHost):
 
         section_bundles: dict[str, RenderBundle] = {}
         if plan.sections:
-            sec_by_name = {
-                s.name: s for s in getattr(self.playlist.sections, "sections", ())
-            }
-            safe_sec_names = _safe_stem_filename_map(list(plan.sections), "section-")
-            sections_root = out_root / "sections"
-            sections_root.mkdir(parents=True, exist_ok=True)
-            for sec_name in plan.sections:
-                sec_obj = sec_by_name[sec_name]
-                sec_start_beat = float(sec_obj.start_beat)
-                sec_end_beat = float(sec_obj.end_beat)
-                preroll = min(float(plan.section_preroll_beats), sec_start_beat)
-                render_start_beat = sec_start_beat - preroll
-                render_start_sample = int(tl.beats_to_samples(render_start_beat))
-                req_start_sample = int(tl.beats_to_samples(sec_start_beat))
-                req_end_sample = int(tl.beats_to_samples(sec_end_beat))
-                window_total_samples = max(1, req_end_sample - render_start_sample)
-                win_sess = self._build_preview_session(  # type: ignore[attr-defined]
-                    tl_orig=tl,
-                    render_start_beat=render_start_beat,
-                    render_end_beat=sec_end_beat,
-                    render_start_sample=render_start_sample,
-                    req_end_sample=req_end_sample,
-                    window_total_samples=window_total_samples,
-                    needed_tracks=set(self.tracks),
-                    needed_buses=set(self.buses),
-                    clear_solo=False,
-                    post_master_fx=effective_post,
-                )
-                preroll_samples = max(0, req_start_sample - render_start_sample)
-                if preroll_samples > 0:
-                    win_sess._render_trim_leading_samples = preroll_samples
-                safe_dir_name = Path(safe_sec_names[sec_name]).stem
-                sec_out_dir = sections_root / safe_dir_name
-                sec_bundle = win_sess.render(
-                    sec_out_dir,
-                    target_lufs=target_lufs,
-                    ceiling_dbtp=ceiling_dbtp,
-                    delivery_preset=delivery_preset,
-                    master_look=master_look,
-                    master_chain=master_chain,
-                    bypass_mastering=bypass_mastering,
-                    post_master_fx=effective_post,
-                    save_bus_stems=save_bus_stems,
-                    write_report=write_report,
-                    write_stem_diagnostics=write_stem_diagnostics,
-                    report_curve_mode=report_curve_mode,
-                    export_m4a=export_m4a,
-                    m4a_bitrate=m4a_bitrate,
-                    m4a_codec=m4a_codec,
-                    m4a_max_peak_dbfs=m4a_max_peak_dbfs,
-                    mix_subtype=mix_subtype,
-                    stem_subtype=stem_subtype,
-                    wav_subtype=wav_subtype,
-                    dither=dither,
-                    dither_seed=dither_seed,
-                    clip_guard=clip_guard,
-                    exports=exports,
-                    metadata=metadata,
-                    include_metadata=include_metadata,
-                    preserve_tail=preserve_tail,
-                    tail_mode=tail_mode,
-                    tail_sec=tail_sec,
-                    variants=None,
-                    sections=None,
-                    on_progress=None,
-                    dry_run=False,
-                )
-                section_bundles[sec_name] = sec_bundle
+            from vibewhl.assembly._session_sections import render_session_sections
+
+            section_bundles = render_session_sections(
+                self,  # type: ignore[arg-type]
+                sections=plan.sections,
+                section_preroll_beats=plan.section_preroll_beats,
+                out_root=out_root,
+                tl=tl,
+                effective_master_chain=effective_master_chain,
+                resolved_look=resolved_look,
+                effective_post=effective_post,
+                base_mix_raw_untrimmed=base_mix_raw_untrimmed,
+                base_stems_untrimmed=base_stems_untrimmed,
+                base_buses_untrimmed=base_buses_untrimmed,
+                base_param_curves_untrimmed=base_param_curves_untrimmed,
+                base_fx_curves_untrimmed=base_fx_curves_untrimmed,
+                custom_master_bus=custom_master_bus,
+                target_lufs=target_lufs,
+                ceiling_dbtp=ceiling_dbtp,
+                resolved_target_lufs=plan.target_lufs,
+                resolved_ceiling_dbtp=plan.ceiling_dbtp,
+                delivery_preset=delivery_preset,
+                master_look=master_look,
+                master_chain=master_chain,
+                bypass_mastering=bypass_mastering,
+                resolved_bypass_mastering=plan.bypass_mastering,
+                save_bus_stems=save_bus_stems,
+                write_report=write_report,
+                write_stem_diagnostics=write_stem_diagnostics,
+                report_curve_mode=report_curve_mode,
+                export_m4a=export_m4a,
+                m4a_bitrate=m4a_bitrate,
+                m4a_codec=m4a_codec,
+                m4a_max_peak_dbfs=m4a_max_peak_dbfs,
+                mix_subtype=mix_subtype,
+                effective_mix_subtype=effective_mix_subtype,
+                stem_subtype=stem_subtype,
+                wav_subtype=wav_subtype,
+                dither=dither,
+                norm_dither=norm_dither,
+                dither_seed=dither_seed,
+                clip_guard=clip_guard,
+                exports=exports,
+                metadata=metadata,
+                include_metadata=include_metadata,
+                preserve_tail=preserve_tail,
+                tail_mode=tail_mode,
+                resolved_tail_mode=plan.tail_mode,
+                tail_sec=tail_sec,
+                use_multi_export=use_multi_export,
+                mix_export_plan=mix_export_plan,
+                stem_export_plan=stem_export_plan,
+                bus_export_plan=bus_export_plan,
+                stem_template=stem_template,
+                bus_stem_template=bus_stem_template,
+                export_date=export_date,
+            )
 
         _emit("complete", total_stages, total_stages, "Render complete")
 

@@ -1113,6 +1113,7 @@ def _synthesize_shifted_peaks_frame(
     lobe_radius: int,
     suppress_sidelobes: bool = False,
     formant_ratio: float = 1.0,
+    normalize_energy: bool = False,
 ) -> tuple[np.ndarray | None, np.ndarray]:
     """Vectorized per-frame STFT peak synthesis with identity phase locking and Hann main-lobe scatter."""
     n_bins = in_mag.shape[0]
@@ -1194,6 +1195,13 @@ def _synthesize_shifted_peaks_frame(
     np.add.at(out_im, dst_idx_flat, (lobe_2d * s_phi[:, np.newaxis]).ravel())
     out_re[0] = 0.0
     out_im[0] = 0.0
+    if normalize_energy:
+        in_e = float(np.sum(in_mag[1:-1] ** 2))
+        out_e = float(np.sum(out_re[1:-1] ** 2 + out_im[1:-1] ** 2))
+        if in_e > 1e-24 and out_e > 1e-24:
+            e_gain = min(8.0, max(0.25, math.sqrt(in_e / out_e)))
+            out_re *= e_gain
+            out_im *= e_gain
     out_zp = out_re + 1j * out_im
 
     next_out_zp_phase = prev_out_zp_phase.copy()
@@ -1202,6 +1210,89 @@ def _synthesize_shifted_peaks_frame(
     phi_broadcast = np.broadcast_to(phi_dst[:, np.newaxis], ph_bins.shape)
     next_out_zp_phase[ph_bins[ph_valid]] = phi_broadcast[ph_valid]
     return out_zp, next_out_zp_phase
+
+
+def _refine_f0_yin_parabolic(
+    mono_ds: np.ndarray,
+    f0_ds: np.ndarray,
+    voiced_raw: np.ndarray,
+    *,
+    analysis_sr: int,
+    ds_frame: int,
+    ds_hop: int,
+    eff_fmin: float,
+    eff_fmax: float,
+) -> np.ndarray:
+    """Refine coarse pYIN F0 estimates using local parabolic YIN trough interpolation."""
+    refined = f0_ds.astype(np.float64, copy=True)
+    half_frame = ds_frame // 2
+    max_f = min(eff_fmax, analysis_sr * 0.45)
+    min_tau_global = max(2, math.floor(analysis_sr / max_f))
+    max_tau_global = min(ds_frame - 2, math.ceil(analysis_sr / eff_fmin))
+    if max_tau_global <= min_tau_global + 2:
+        return refined
+
+    voiced_idx = np.flatnonzero(voiced_raw)
+    if voiced_idx.size == 0:
+        return refined
+
+    x_f64 = np.asarray(mono_ds, dtype=np.float64)
+    # Pad so centered frames never need boundary branches
+    pad_len = half_frame + 1
+    x_pad = np.pad(x_f64, (pad_len, pad_len), mode="constant")
+
+    for fi in voiced_idx:
+        f_coarse = float(refined[fi])
+        if f_coarse <= 0.0 or not math.isfinite(f_coarse):
+            continue
+        tau_est = float(analysis_sr) / f_coarse
+        # Search +/-0.35 semitones (+2 lags margin) around the 0.25-semitone pYIN bin
+        tau_lo = max(min_tau_global, math.floor(tau_est * (2.0 ** (-0.35 / 12.0))) - 2)
+        tau_hi = min(max_tau_global, math.ceil(tau_est * (2.0 ** (0.35 / 12.0))) + 2)
+        if tau_hi <= tau_lo + 2:
+            continue
+
+        center = int(fi) * ds_hop + pad_len
+        start = center - half_frame
+        w = min(half_frame, ds_frame - tau_hi - 1)
+        if w < 16:
+            continue
+
+        base = x_pad[start : start + w]
+        n_lags = tau_hi - tau_lo + 1
+        diffs = np.empty(n_lags, dtype=np.float64)
+        for li in range(n_lags):
+            tau = tau_lo + li
+            d = base - x_pad[start + tau : start + tau + w]
+            diffs[li] = float(np.dot(d, d))
+
+        best_li = int(np.argmin(diffs))
+        if 0 < best_li < n_lags - 1:
+            y0 = diffs[best_li - 1]
+            y1 = diffs[best_li]
+            y2 = diffs[best_li + 1]
+            denom = 2.0 * (y0 - 2.0 * y1 + y2)
+            if denom > 1e-18 and y0 >= y1 and y2 >= y1:
+                delta = (y0 - y2) / denom
+                if delta < -0.5:
+                    delta = -0.5
+                elif delta > 0.5:
+                    delta = 0.5
+                tau_ref = float(tau_lo + best_li) + delta
+            else:
+                tau_ref = float(tau_lo + best_li)
+        else:
+            tau_ref = float(tau_lo + best_li)
+
+        if tau_ref > 0.0:
+            f_ref = float(analysis_sr) / tau_ref
+            # Guard against octave/subharmonic jumps: stay within +/-0.5 semitones of coarse pYIN
+            ratio = f_ref / f_coarse
+            if eff_fmin <= f_ref <= max_f and (2.0 ** (-0.5 / 12.0)) <= ratio <= (
+                2.0 ** (0.5 / 12.0)
+            ):
+                refined[fi] = f_ref
+    return refined
 
 
 def _track_f0_downsampled(
@@ -1213,7 +1304,7 @@ def _track_f0_downsampled(
     hop_length: int,
     n_frames: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Track F0 with ``librosa.pyin`` on an adaptively downsampled 12-16 kHz signal."""
+    """Track F0 with coarse-to-fine ``librosa.pyin`` + parabolic YIN refinement on a downsampled signal."""
     # Lazy imports after vibewhl.__init__ has already imported dawdreamer (ADR 0005).
     import librosa
     import soxr
@@ -1237,7 +1328,8 @@ def _track_f0_downsampled(
         mono_ds = mono_f32
 
     scale_ratio = float(analysis_sr) / float(SAMPLE_RATE)
-    ds_hop = max(64, round(hop_length * scale_ratio))
+    # Doubled downsampled hop length paired with coarse resolution=0.25 and parabolic YIN refinement.
+    ds_hop = max(128, round(hop_length * scale_ratio) * 2)
     min_frame_for_fmin = math.ceil(3.0 * float(analysis_sr) / eff_fmin)
     raw_frame = max(round(n_fft * scale_ratio), min_frame_for_fmin)
     ds_frame = 1024
@@ -1252,7 +1344,7 @@ def _track_f0_downsampled(
         sr=analysis_sr,
         frame_length=ds_frame,
         hop_length=ds_hop,
-        resolution=0.1,
+        resolution=0.25,
     )
 
     voiced_raw = (
@@ -1260,6 +1352,17 @@ def _track_f0_downsampled(
     )
     if f0_ds.size == 0 or not np.any(voiced_raw):
         return np.zeros(n_frames, dtype=np.float64), np.zeros(n_frames, dtype=bool)
+
+    f0_ds = _refine_f0_yin_parabolic(
+        mono_ds,
+        f0_ds,
+        voiced_raw,
+        analysis_sr=analysis_sr,
+        ds_frame=ds_frame,
+        ds_hop=ds_hop,
+        eff_fmin=eff_fmin,
+        eff_fmax=eff_fmax,
+    )
 
     # Interpolate back to the 48 kHz STFT frame grid without pulling edge F0s toward zero.
     voiced_indices = np.flatnonzero(voiced_raw)
@@ -1305,6 +1408,7 @@ def _synthesize_shifted_peaks_frames_kernel(
     lobe_radius: int,
     suppress_sidelobes: bool,
     formant_ratio: float,
+    normalize_energy: bool,
 ) -> tuple[np.ndarray, np.ndarray]:
     """JIT-compiled frame loop for peak detection, IPL, cepstral envelope, and Hann-lobe scatter."""
     n_bins = stft_re.shape[0]
@@ -1471,8 +1575,24 @@ def _synthesize_shifted_peaks_frames_kernel(
                 if 1 <= pb < n_bins - 1:
                     next_phase[pb] = phi_dst
 
+        e_gain = 1.0
+        if normalize_energy:
+            in_e = 0.0
+            out_e = 0.0
+            for k in range(1, n_bins - 1):
+                mv = mags[k, t]
+                in_e += mv * mv
+                out_e += frame_re[k] * frame_re[k] + frame_im[k] * frame_im[k]
+            if in_e > 1e-24 and out_e > 1e-24:
+                g = math.sqrt(in_e / out_e)
+                if g < 0.25:
+                    g = 0.25
+                elif g > 8.0:
+                    g = 8.0
+                e_gain = g
+
         for k in range(n_bins):
-            zs = zp_sign[k]
+            zs = zp_sign[k] * e_gain
             out_re_all[k, t] = frame_re[k] * zs
             out_im_all[k, t] = frame_im[k] * zs
             prev_phase[k] = next_phase[k]
@@ -1497,6 +1617,7 @@ def _synthesize_shifted_peaks_frames(
     lobe_radius: int,
     suppress_sidelobes: bool,
     formant_ratio: float,
+    normalize_energy: bool = False,
 ) -> np.ndarray:
     """Run peak-shifted STFT synthesis via JIT kernel with vectorized NumPy fallback."""
     kernel = _get_jit_kernel(_synthesize_shifted_peaks_frames_kernel)
@@ -1516,6 +1637,7 @@ def _synthesize_shifted_peaks_frames(
             int(lobe_radius),
             bool(suppress_sidelobes),
             float(formant_ratio),
+            bool(normalize_energy),
         )
         return out_re + 1j * out_im
 
@@ -1558,6 +1680,7 @@ def _synthesize_shifted_peaks_frames(
             lobe_radius=lobe_radius,
             suppress_sidelobes=suppress_sidelobes,
             formant_ratio=formant_ratio,
+            normalize_energy=normalize_energy,
         )
         if out_zp is None:
             out_stft[:, t] = frame
@@ -1939,7 +2062,14 @@ def _diatonic_step_shift(
                 best_dist = d
                 best_idx = deg_i
                 best_oct = oct_i
-    total_deg = best_idx + int(scale_steps)
+    steps_int = int(scale_steps)
+    if steps_int > 0:
+        deg_offset = steps_int - 1
+    elif steps_int < 0:
+        deg_offset = steps_int + 1
+    else:
+        deg_offset = 0
+    total_deg = best_idx + deg_offset
     target_oct = best_oct + (total_deg // n_deg)
     target_deg = total_deg % n_deg
     target_midi = float(target_oct * 12 + root_pc + scale_intervals[target_deg])
@@ -1982,6 +2112,7 @@ def _synthesize_harmonizer_voice(
         lobe_radius=6,
         suppress_sidelobes=False,
         formant_ratio=formant_ratio,
+        normalize_energy=True,
     )
 
     _, recon = signal.istft(
