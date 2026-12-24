@@ -2,7 +2,7 @@
 
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import ValidationError as PydanticValidationError
 
@@ -79,8 +79,12 @@ class _SessionValidationMixin(_SessionMixinHost):
         exports: ExportConfig | Sequence[ExportConfig] | None = None,
         metadata: ExportMetadata | Mapping[str, Any] | None = None,
         include_metadata: bool = True,
+        preserve_tail: bool = False,
+        tail_mode: Literal["cut", "leave", "wrap"] | None = None,
         tail_sec: float | None = None,
         variants: Sequence[MixVariant] | None = None,
+        sections: bool | Sequence[str] | None = None,
+        section_preroll_beats: float = 0.0,
     ) -> ValidationReport:
         """Preflight-validate Session routing, chains, racks, instruments, and exports.
 
@@ -112,8 +116,12 @@ class _SessionValidationMixin(_SessionMixinHost):
             dither=dither,
             clip_guard=clip_guard,
             save_bus_stems=save_bus_stems,
+            preserve_tail=preserve_tail,
+            tail_mode=tail_mode,
             tail_sec=tail_sec,
             variants=variants,
+            sections=sections,
+            section_preroll_beats=section_preroll_beats,
         )
 
         try:

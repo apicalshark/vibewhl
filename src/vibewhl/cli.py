@@ -1502,6 +1502,27 @@ def render(
         str | None,
         typer.Option("--section", help="Named section to render."),
     ] = None,
+    sections: Annotated[
+        str | None,
+        typer.Option(
+            "--sections",
+            help="Comma-separated section names to batch-render into sections/<name>/.",
+        ),
+    ] = None,
+    all_sections: Annotated[
+        bool,
+        typer.Option(
+            "--all-sections",
+            help="Batch-render all defined playlist sections into sections/<name>/.",
+        ),
+    ] = False,
+    tail_mode: Annotated[
+        str | None,
+        typer.Option(
+            "--tail-mode",
+            help="Tail handling mode: cut, leave, or wrap.",
+        ),
+    ] = None,
     tracks: Annotated[
         str | None,
         typer.Option(
@@ -1575,6 +1596,27 @@ def render(
             "Cannot combine --section and --bars.",
             hint="Pass either --section or --bars, not both.",
         )
+    if sections is not None and all_sections:
+        raise CLIInvalidArgumentError(
+            "Cannot combine --sections and --all-sections.",
+            hint="Pass either --sections or --all-sections, not both.",
+        )
+    if tail_mode is not None and tail_mode not in ("cut", "leave", "wrap"):
+        raise CLIInvalidArgumentError(
+            f"Unsupported --tail-mode '{tail_mode}'.",
+            hint="Choose one of cut, leave, or wrap.",
+            valid_values=["cut", "leave", "wrap"],
+        )
+    parsed_sections: bool | list[str] | None = None
+    if all_sections:
+        parsed_sections = True
+    elif sections is not None:
+        parsed_sections = [s.strip() for s in sections.split(",") if s.strip()]
+        if not parsed_sections:
+            raise CLIInvalidArgumentError(
+                "--sections must contain at least one section name.",
+                hint="Pass comma-separated section names, e.g. --sections intro,chorus.",
+            )
 
     valid_formats = [f.value for f in ExportFormat]
     out_suffix = out.suffix.lower() if out is not None else ""
@@ -1642,6 +1684,10 @@ def render(
             merged["write_report"] = report
         if stem_diagnostics is not None:
             merged["write_stem_diagnostics"] = stem_diagnostics
+        if tail_mode is not None:
+            merged["tail_mode"] = tail_mode
+        if parsed_sections is not None:
+            merged["sections"] = parsed_sections
         if progress_cb is not None and "on_progress" not in merged:
             merged["on_progress"] = progress_cb
         return merged

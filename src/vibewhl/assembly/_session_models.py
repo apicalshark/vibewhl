@@ -781,6 +781,7 @@ class RenderBundle:
     masking_matrix: list[StemMaskingEntry] = field(default_factory=list)
     stem_diagnostics_path: Path | None = None
     variants: dict[str, "RenderBundle"] = field(default_factory=dict)
+    sections: dict[str, "RenderBundle"] = field(default_factory=dict)
 
 
 @dataclass

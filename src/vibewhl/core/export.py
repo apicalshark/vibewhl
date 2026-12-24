@@ -18,12 +18,29 @@ import numpy as np
 import pedalboard.io as pb_io
 import soundfile as sf
 
+from vibewhl.core._tagging import (
+    read_container_tags as _read_container_tags,
+)
+from vibewhl.core._tagging import (
+    write_container_tags as _write_container_tags,
+)
+from vibewhl.core._wav_chunks import (
+    BwfMetadata,
+    CueMarker,
+    SamplerLoop,
+    append_wav_riff_chunks,
+)
 from vibewhl.core.buffer import (
     ClipGuard,
     _validate_wav_export_options,
     prepare_export_frames,
 )
 from vibewhl.core.dither import DitherMode, normalize_dither_mode
+from vibewhl.core.errors import (
+    AssetNotFoundError,
+    ParameterValidationError,
+    TypeValidationError,
+)
 from vibewhl.core.params import Param
 
 if TYPE_CHECKING:
@@ -48,8 +65,47 @@ _OGG_VALID_KBPS: frozenset[int] = frozenset(
 _PEDALBOARD_NAMED_QUALITIES: frozenset[str] = frozenset(
     {"best", "worst", "fastest", "slowest"}
 )
+_METADATA_STRING_FIELDS: tuple[str, ...] = (
+    "title",
+    "artist",
+    "album",
+    "album_artist",
+    "composer",
+    "songwriter",
+    "producer",
+    "arranger",
+    "original_artist",
+    "website",
+    "genre",
+    "date",
+    "year",
+    "comment",
+    "isrc",
+    "copyright",
+    "publisher",
+    "key",
+    "mood",
+    "grouping",
+    "lyrics",
+    "encoder",
+)
+_METADATA_INT_FIELDS: tuple[str, ...] = (
+    "track_number",
+    "track_total",
+    "disc_number",
+    "disc_total",
+)
 _METADATA_KEYS: frozenset[str] = frozenset(
-    {"title", "artist", "album", "comment", "bpm"}
+    {
+        *_METADATA_STRING_FIELDS,
+        *_METADATA_INT_FIELDS,
+        "bpm",
+        "cover_art",
+        "cover_art_mime",
+        "bwf",
+        "cue_markers",
+        "sampler_loop",
+    }
 )
 
 _EXTENSION_TO_FORMAT: dict[str, str] = {
@@ -146,12 +202,29 @@ class ExportResult(os.PathLike[str]):
 
 @dataclass(frozen=True)
 class ExportMetadata:
-    """Container metadata tags written to exported audio files."""
+    """Container metadata tags, cover art, and WAV RIFF chunk metadata."""
 
     title: str | None = None
     artist: str | None = None
     album: str | None = None
+    album_artist: str | None = None
+    composer: str | None = None
+    songwriter: str | None = None
+    producer: str | None = None
+    arranger: str | None = None
+    original_artist: str | None = None
+    website: str | None = None
+    genre: str | None = None
+    date: str | None = None
+    year: str | int | None = None
+    track_number: int | None = None
+    track_total: int | None = None
+    disc_number: int | None = None
+    disc_total: int | None = None
     comment: str | None = None
+    isrc: str | None = None
+    copyright: str | None = None
+    publisher: str | None = None
     bpm: Annotated[
         float | int | str | None,
         Param(
@@ -161,16 +234,91 @@ class ExportMetadata:
             description="Track tempo in beats per minute",
         ),
     ] = None
+    key: str | None = None
+    mood: str | None = None
+    grouping: str | None = None
+    lyrics: str | None = None
+    encoder: str | None = None
+    cover_art: Path | bytes | None = None
+    cover_art_mime: str | None = None
+    bwf: BwfMetadata | None = None
+    cue_markers: tuple[CueMarker, ...] = ()
+    sampler_loop: SamplerLoop | None = None
 
     def __post_init__(self) -> None:
-        for field_name in ("title", "artist", "album", "comment"):
+        for field_name in _METADATA_STRING_FIELDS:
             val = getattr(self, field_name)
-            if val is not None and not isinstance(val, str):
-                raise ValueError(
-                    f"Metadata field {field_name!r} must be a string, got {type(val).__name__}"
+            if val is None:
+                continue
+            if field_name == "year" and isinstance(val, int) and not isinstance(val, bool):
+                object.__setattr__(self, "year", str(val))
+                continue
+            if not isinstance(val, str):
+                raise TypeValidationError(
+                    f"Metadata field {field_name!r} must be a string, got {type(val).__name__}",
+                    parameter=field_name,
+                    expected="str",
+                    actual=type(val).__name__,
+                )
+        for field_name in _METADATA_INT_FIELDS:
+            val = getattr(self, field_name)
+            if val is not None and (
+                isinstance(val, bool) or not isinstance(val, int) or val < 1
+            ):
+                raise ParameterValidationError(
+                    f"Metadata field {field_name!r} must be a positive int, got {val!r}",
+                    parameter=field_name,
+                    value=val,
                 )
         if self.bpm is not None:
             _format_bpm(self.bpm)
+        if self.cover_art is not None and not isinstance(
+            self.cover_art, (bytes, bytearray, Path, str)
+        ):
+            raise TypeValidationError(
+                f"Metadata field 'cover_art' must be bytes or Path, got {type(self.cover_art).__name__}",
+                parameter="cover_art",
+                expected="bytes | Path",
+                actual=type(self.cover_art).__name__,
+            )
+        if isinstance(self.cover_art, str):
+            object.__setattr__(self, "cover_art", Path(self.cover_art))
+        elif isinstance(self.cover_art, bytearray):
+            object.__setattr__(self, "cover_art", bytes(self.cover_art))
+        if self.cover_art_mime is not None and not isinstance(self.cover_art_mime, str):
+            raise TypeValidationError(
+                f"Metadata field 'cover_art_mime' must be a string, got {type(self.cover_art_mime).__name__}",
+                parameter="cover_art_mime",
+                expected="str",
+                actual=type(self.cover_art_mime).__name__,
+            )
+        if self.bwf is not None and not isinstance(self.bwf, BwfMetadata):
+            raise TypeValidationError(
+                f"Metadata field 'bwf' must be BwfMetadata or None, got {type(self.bwf).__name__}",
+                parameter="bwf",
+                expected="BwfMetadata | None",
+                actual=type(self.bwf).__name__,
+            )
+        if self.cue_markers:
+            norm_cues = tuple(self.cue_markers)
+            for cm in norm_cues:
+                if not isinstance(cm, CueMarker):
+                    raise TypeValidationError(
+                        f"cue_markers entries must be CueMarker instances, got {type(cm).__name__}",
+                        parameter="cue_markers",
+                        expected="CueMarker",
+                        actual=type(cm).__name__,
+                    )
+            object.__setattr__(self, "cue_markers", norm_cues)
+        if self.sampler_loop is not None and not isinstance(
+            self.sampler_loop, SamplerLoop
+        ):
+            raise TypeValidationError(
+                f"Metadata field 'sampler_loop' must be SamplerLoop or None, got {type(self.sampler_loop).__name__}",
+                parameter="sampler_loop",
+                expected="SamplerLoop | None",
+                actual=type(self.sampler_loop).__name__,
+            )
 
     @classmethod
     def coerce(
@@ -188,13 +336,10 @@ class ExportMetadata:
                     f"Unsupported metadata field(s): {sorted(unknown)}. "
                     f"Supported fields: {sorted(_METADATA_KEYS)}."
                 )
-            return cls(
-                title=value.get("title"),
-                artist=value.get("artist"),
-                album=value.get("album"),
-                comment=value.get("comment"),
-                bpm=value.get("bpm"),
-            )
+            kwargs: dict[str, Any] = {k: value[k] for k in value}
+            if "cue_markers" in kwargs and kwargs["cue_markers"] is not None:
+                kwargs["cue_markers"] = tuple(kwargs["cue_markers"])
+            return cls(**kwargs)
         raise ValueError(
             f"metadata must be ExportMetadata, mapping, or None; got {type(value).__name__}"
         )
@@ -204,27 +349,125 @@ class ExportMetadata:
         *,
         title: str | None = None,
         bpm: float | str | None = None,
+        key: str | None = None,
+        cue_markers: Sequence[CueMarker] = (),
     ) -> ExportMetadata:
-        """Return a copy filling in unset title/bpm from defaults."""
+        """Return a copy filling in unset title/bpm/key/cue_markers from defaults."""
         return ExportMetadata(
             title=self.title if self.title is not None else title,
             artist=self.artist,
             album=self.album,
+            album_artist=self.album_artist,
+            composer=self.composer,
+            songwriter=self.songwriter,
+            producer=self.producer,
+            arranger=self.arranger,
+            original_artist=self.original_artist,
+            website=self.website,
+            genre=self.genre,
+            date=self.date,
+            year=self.year,
+            track_number=self.track_number,
+            track_total=self.track_total,
+            disc_number=self.disc_number,
+            disc_total=self.disc_total,
             comment=self.comment,
+            isrc=self.isrc,
+            copyright=self.copyright,
+            publisher=self.publisher,
             bpm=self.bpm if self.bpm is not None else bpm,
+            key=self.key if self.key is not None else key,
+            mood=self.mood,
+            grouping=self.grouping,
+            lyrics=self.lyrics,
+            encoder=self.encoder,
+            cover_art=self.cover_art,
+            cover_art_mime=self.cover_art_mime,
+            bwf=self.bwf,
+            cue_markers=self.cue_markers if self.cue_markers else tuple(cue_markers),
+            sampler_loop=self.sampler_loop,
         )
+
+    def merged_over(self, base: ExportMetadata) -> ExportMetadata:
+        """Overlay non-None fields of ``self`` on top of ``base``."""
+        return ExportMetadata(
+            title=self.title if self.title is not None else base.title,
+            artist=self.artist if self.artist is not None else base.artist,
+            album=self.album if self.album is not None else base.album,
+            album_artist=self.album_artist
+            if self.album_artist is not None
+            else base.album_artist,
+            composer=self.composer if self.composer is not None else base.composer,
+            songwriter=self.songwriter
+            if self.songwriter is not None
+            else base.songwriter,
+            producer=self.producer if self.producer is not None else base.producer,
+            arranger=self.arranger if self.arranger is not None else base.arranger,
+            original_artist=self.original_artist
+            if self.original_artist is not None
+            else base.original_artist,
+            website=self.website if self.website is not None else base.website,
+            genre=self.genre if self.genre is not None else base.genre,
+            date=self.date if self.date is not None else base.date,
+            year=self.year if self.year is not None else base.year,
+            track_number=self.track_number
+            if self.track_number is not None
+            else base.track_number,
+            track_total=self.track_total
+            if self.track_total is not None
+            else base.track_total,
+            disc_number=self.disc_number
+            if self.disc_number is not None
+            else base.disc_number,
+            disc_total=self.disc_total
+            if self.disc_total is not None
+            else base.disc_total,
+            comment=self.comment if self.comment is not None else base.comment,
+            isrc=self.isrc if self.isrc is not None else base.isrc,
+            copyright=self.copyright if self.copyright is not None else base.copyright,
+            publisher=self.publisher if self.publisher is not None else base.publisher,
+            bpm=self.bpm if self.bpm is not None else base.bpm,
+            key=self.key if self.key is not None else base.key,
+            mood=self.mood if self.mood is not None else base.mood,
+            grouping=self.grouping if self.grouping is not None else base.grouping,
+            lyrics=self.lyrics if self.lyrics is not None else base.lyrics,
+            encoder=self.encoder if self.encoder is not None else base.encoder,
+            cover_art=self.cover_art if self.cover_art is not None else base.cover_art,
+            cover_art_mime=self.cover_art_mime
+            if self.cover_art_mime is not None
+            else base.cover_art_mime,
+            bwf=self.bwf if self.bwf is not None else base.bwf,
+            cue_markers=self.cue_markers if self.cue_markers else base.cue_markers,
+            sampler_loop=self.sampler_loop
+            if self.sampler_loop is not None
+            else base.sampler_loop,
+        )
+
+    def resolve_cover_art_bytes(self) -> bytes | None:
+        """Read cover art bytes if ``cover_art`` is set."""
+        if self.cover_art is None:
+            return None
+        if isinstance(self.cover_art, bytes):
+            return self.cover_art
+        p = Path(self.cover_art)
+        if not p.exists():
+            raise AssetNotFoundError(
+                f"Cover art file not found: {p}",
+                asset_path=str(p),
+            )
+        return p.read_bytes()
 
     def to_tag_dict(self) -> dict[str, str]:
         """Return non-empty string tags keyed by lowercase field name."""
         tags: dict[str, str] = {}
-        if self.title is not None:
-            tags["title"] = self.title
-        if self.artist is not None:
-            tags["artist"] = self.artist
-        if self.album is not None:
-            tags["album"] = self.album
-        if self.comment is not None:
-            tags["comment"] = self.comment
+        for field_name in _METADATA_STRING_FIELDS:
+            val = getattr(self, field_name)
+            if val is not None:
+                tags[field_name] = str(val)
+        for field_name in _METADATA_INT_FIELDS:
+            val = getattr(self, field_name)
+            if val is not None:
+                tags[field_name] = str(val)
         if self.bpm is not None:
             tags["bpm"] = _format_bpm(self.bpm)
         return tags
@@ -1203,6 +1446,7 @@ def read_audio_metadata(path: str | Path) -> dict[str, str]:
             if cid.lower() == b"id3 ":
                 tags.update(_parse_id3v2(raw[pos : pos + csize]))
             pos += csize + (csize % 2)
+    tags.update(_read_container_tags(p))
     return tags
 
 
@@ -1398,6 +1642,19 @@ def export_buffer(
     subtype = _resolve_bit_depth_subtype(eff_bit_depth, fmt)
     resolved_quality = _resolve_lossy_quality(eff_quality, fmt)
     tags = eff_meta.to_tag_dict() if eff_meta is not None else {}
+    cover_bytes = eff_meta.resolve_cover_art_bytes() if eff_meta is not None else None
+    cover_mime = eff_meta.cover_art_mime if eff_meta is not None else None
+
+    requested_keys: dict[str, str] = dict(tags)
+    if cover_bytes is not None:
+        requested_keys["cover_art"] = "binary"
+    if eff_meta is not None:
+        if eff_meta.bwf is not None:
+            requested_keys["bwf"] = "chunk"
+        if eff_meta.cue_markers:
+            requested_keys["cue_markers"] = "chunk"
+        if eff_meta.sampler_loop is not None:
+            requested_keys["sampler_loop"] = "chunk"
 
     frames = _prepare_frames(
         buffer,
@@ -1420,8 +1677,14 @@ def export_buffer(
             max_peak_dbfs=eff_m4a_max_peak_dbfs,
             tags=tags,
         )
-        m4a_written = {k for k in tags if k in _ID3V23_TAG_KEYS}
-        return _build_export_result(written_path, fmt, tags, m4a_written)
+        m4a_written = _write_container_tags(
+            written_path,
+            "m4a",
+            tags,
+            cover_art=cover_bytes,
+            cover_art_mime=cover_mime,
+        )
+        return _build_export_result(written_path, fmt, requested_keys, m4a_written)
 
     out.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1459,16 +1722,27 @@ def export_buffer(
                 }
 
         chunk_written: set[str] = set()
-        if fmt == ExportFormat.WAV and tags:
-            chunk_written = _append_wav_id3_chunk(out, tags)
-        elif fmt == ExportFormat.FLAC and tags:
-            chunk_written = _inject_flac_vorbis_comments(out, tags)
-        elif fmt == ExportFormat.AIFF and tags:
-            chunk_written = _append_aiff_id3_chunk(out, tags)
+        if tags or cover_bytes is not None:
+            chunk_written |= _write_container_tags(
+                out,
+                fmt.value,
+                tags,
+                cover_art=cover_bytes,
+                cover_art_mime=cover_mime,
+            )
+        if fmt == ExportFormat.WAV and eff_meta is not None:
+            riff_written = append_wav_riff_chunks(
+                out,
+                bwf=eff_meta.bwf,
+                cue_markers=eff_meta.cue_markers,
+                sampler_loop=eff_meta.sampler_loop,
+                sample_rate=eff_sr,
+            )
+            chunk_written.update(riff_written)
         return _build_export_result(
             out,
             fmt,
-            tags,
+            requested_keys,
             native_written | chunk_written,
             native_errors=native_errors,
         )
@@ -1486,19 +1760,16 @@ def export_buffer(
         ) as f:
             if ch_first.shape[1] > 0:
                 f.write(ch_first)
-        encoded = buf.getvalue()
+        out.write_bytes(buf.getvalue())
         written_set: set[str] = set()
-        if fmt == ExportFormat.MP3 and tags:
-            id3 = _build_id3v23(tags)
-            if id3:
-                encoded = id3 + encoded
-                written_set = {k for k in tags if k in _ID3V23_TAG_KEYS}
-        elif fmt == ExportFormat.OGG and tags:
-            injected = _inject_ogg_vorbis_comments(encoded, tags)
-            if injected is not encoded:
-                encoded = injected
-                written_set = set(tags.keys())
-        out.write_bytes(encoded)
-        return _build_export_result(out, fmt, tags, written_set)
+        if tags or cover_bytes is not None:
+            written_set = _write_container_tags(
+                out,
+                fmt.value,
+                tags,
+                cover_art=cover_bytes,
+                cover_art_mime=cover_mime,
+            )
+        return _build_export_result(out, fmt, requested_keys, written_set)
 
     raise ValueError(f"Unsupported export format: {fmt!r}")

@@ -283,10 +283,38 @@ class _SessionExportMixin(_SessionMixinHost):
         """Validate and resolve mix, stem, and bus export plans fail-fast."""
         base_meta = ExportMetadata.coerce(metadata)
         if include_metadata:
+            from vibewhl.core.export import CueMarker
+
+            default_key: str | None = None
+            key_markers = getattr(getattr(self.playlist, "key_map", None), "markers", ())
+            if key_markers:
+                km0 = key_markers[0]
+                default_key = str(getattr(km0, "label", "") or f"{km0.tonic} {km0.mode}").strip()
+
+            default_cues: list[CueMarker] = []
+            sec_list = getattr(getattr(self.playlist, "sections", None), "sections", ())
+            if sec_list:
+                tl = self.timeline
+                for sec in sec_list:
+                    pos_samples = max(0, int(tl.beats_to_samples(float(sec.start_beat))))
+                    default_cues.append(
+                        CueMarker(position_samples=pos_samples, label=str(sec.name))
+                    )
+
             base_meta = (
-                base_meta.merged_with_defaults(title=self.title, bpm=self.bpm)
+                base_meta.merged_with_defaults(
+                    title=self.title,
+                    bpm=self.bpm,
+                    key=default_key,
+                    cue_markers=default_cues,
+                )
                 if base_meta is not None
-                else ExportMetadata(title=self.title, bpm=self.bpm)
+                else ExportMetadata(
+                    title=self.title,
+                    bpm=self.bpm,
+                    key=default_key,
+                    cue_markers=tuple(default_cues),
+                )
             )
 
         def _merge_cfg_meta(cfg: ExportConfig) -> ExportMetadata | None:
@@ -294,21 +322,7 @@ class _SessionExportMixin(_SessionMixinHost):
                 return base_meta
             if base_meta is None:
                 return cfg.metadata
-            return ExportMetadata(
-                title=cfg.metadata.title
-                if cfg.metadata.title is not None
-                else base_meta.title,
-                artist=cfg.metadata.artist
-                if cfg.metadata.artist is not None
-                else base_meta.artist,
-                album=cfg.metadata.album
-                if cfg.metadata.album is not None
-                else base_meta.album,
-                comment=cfg.metadata.comment
-                if cfg.metadata.comment is not None
-                else base_meta.comment,
-                bpm=cfg.metadata.bpm if cfg.metadata.bpm is not None else base_meta.bpm,
-            )
+            return cfg.metadata.merged_over(base_meta)
 
         def _apply_defaults(cfg: ExportConfig, *, default_subtype: str) -> ExportConfig:
             fmt = ExportFormat.parse(cfg.format)
