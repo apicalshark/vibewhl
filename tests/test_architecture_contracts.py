@@ -410,18 +410,48 @@ def test_pyproject_spec_and_adr0002_dependency_contract() -> None:
     )
 
 
+def _extract_top_level_int_constant(path: Path, name: str) -> int:
+    """Extract a top-level integer literal assignment from a Python module via AST."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if (
+                    isinstance(target, ast.Name)
+                    and target.id == name
+                    and isinstance(stmt.value, ast.Constant)
+                    and isinstance(stmt.value.value, int)
+                    and not isinstance(stmt.value.value, bool)
+                ):
+                    return stmt.value.value
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.target.id == name
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, int)
+            and not isinstance(stmt.value.value, bool)
+        ):
+            return stmt.value.value
+    raise AssertionError(
+        f"Could not find top-level integer constant {name!r} in {path}"
+    )
+
+
 def test_runtime_constant_parity_across_docs() -> None:
     """Documented runtime constants (e.g. FREEZE_CACHE_VERSION) match live code."""
-    from vibewhl.core.freeze import FREEZE_CACHE_VERSION
+    freeze_cache_version = _extract_top_level_int_constant(
+        PACKAGE_ROOT / "core" / "freeze.py", "FREEZE_CACHE_VERSION"
+    )
 
     for doc_path in (SPEC_PATH, ADR_0017_PATH):
         text = doc_path.read_text(encoding="utf-8")
         matches = re.findall(r"FREEZE_CACHE_VERSION\s*=\s*(\d+)", text)
         assert matches, f"{doc_path.name} does not document FREEZE_CACHE_VERSION"
         for raw_val in matches:
-            assert int(raw_val) == FREEZE_CACHE_VERSION, (
+            assert int(raw_val) == freeze_cache_version, (
                 f"{doc_path.name} documents FREEZE_CACHE_VERSION = {raw_val}, "
-                f"expected live runtime value {FREEZE_CACHE_VERSION}"
+                f"expected live runtime value {freeze_cache_version}"
             )
 
 
