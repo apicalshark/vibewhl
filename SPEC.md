@@ -142,6 +142,8 @@ vibewhl/
 │   │   ├── aquanode_drums.py       # 15 clean-room Aquanode drum, sampler & resynthesis engines (`Acid303Synth`, `Drum808Synth`, `Drum909Synth`, `AquaDrumkitSynth`, `CoveGrooveSynth`, `DrumResynthesizerSynth`, `DrumMorpherSynth`, `GrainFreezeSynth`, `GranulateSynth`, `FrequencyDrawerSynth`, `SampleFoundrySynth`, `MultipartSamplerSynth`, `RawDataSynth`, `SlicerSynth`, `PhraseMakerSynth`)
 │   │   ├── downspout_physical_drums.py # 14 MIT-licensed Downspout physical-modeling & percussion engines (`BoreSynth`, `BubblesSynth`, `CanticleSynth`, `ClatterSynth`, `DownspoutDrumkitSynth`, `FontanaSynth`, `MokaSynth`, `MonochordSynth`, `PlankSynth`, `QuartetSynth`, `SyrinxSynth`, `ThumperSynth`, `TopsSynth`, `WheelhouseSynth`)
 │   │   ├── downspout_synths.py     # 14 MIT-licensed Downspout synth & sampler engines (`BasilicoSynth`, `CampioneSynth`, `FathomSynth`, `FloozySynth`, `GenieSynth`, `GremlinSynth`, `MagnetoSynth`, `MosaicSynth`, `PaddySynth`, `PrattSynth`, `SnatchSynth`, `StrataSynth`, `TrajectorySynth`, `TuneySynth`)
+│   │   ├── swtd_physical.py        # 12 SWTD Audio (MPL-2.0/GPL-3.0) sample-free physical & acoustic instruments (`PequodSynth`, `HeisseLuftSynth`, `HeiligsBlechleSynth`, `HeilandzackSynth`, `FluegelschlagSynth`, `PustekuchenSynth`, `NachteuleSynth`, `GrainPianoSynth`, `SaitensprungSynth`, `WuestenwindSynth`, `TrauerklossSynth`, `SandmanSynth`)
+│   │   ├── swtd_drums.py           # 14 SWTD Audio (MPL-2.0/GPL-3.0) drum machines (`DichtDrumSynth`, `HexerDrumSynth`, `MFFranzbrDrumSynth`, `CollapseDrumSynth`, `DrumfruitSynth`, `HexenkesselDrumSynth`, `HD0815DrumSynth`, `DampfDrumSynth`, `Pilsner23DrumSynth`, `T000RDrumSynth`, `HerzrasenDrumSynth`, `EndegelaendeDrumSynth`, `DauerwelleDrumSynth`, `SixMachinesDrumSynth`)
 │   │   ├── faust_synths.py         # 86 Faust synths (`SYNTH_PRESETS`: `supersaw`, `reese_bass`, `fm_bell`, `pluck`, `acid_303`, etc.; browse via `vibewhl sounds` / `vibewhl catalog`)
 │   │   ├── faust_world.py          # World physical-modeling & modal Faust presets (`WORLD_SYNTH_PRESETS`)
 │   │   ├── faust_sfx.py            # 8 Faust SFX: riser, downlifter, sub_drop, impact, laser, wind, vinyl_crackle, shimmer
@@ -184,7 +186,7 @@ vibewhl/
 │   └── assembly/                   # Layer 3: multi-backend orchestration, discovery catalogs, registry, workflow, and `.dawproject` interchange
 │       ├── session.py              # Session (`trim_db`/`fader_db`, `replace_track`, `remove_track`, `Session.validate()`, `Session.inspect()`, `Session.inspect_text()`, `list_targets()`), Track, Bus -> Render Bundle
 │       ├── dawproject.py           # Pure-Python `.dawproject` v1.0 XML/ZIP import and export
-│       ├── catalog.py              # `instrument_catalog()` (113 instruments), `effect_catalog()` (271 FX stages), `subsystem_catalog()`, `studio_catalog()`, `CatalogRegistry`
+│       ├── catalog.py              # `instrument_catalog()` (139 instruments), `effect_catalog()` (271 FX stages), `subsystem_catalog()`, `studio_catalog()`, `CatalogRegistry`
 │       ├── aquanode_palettes.py    # Curated Aquatic, Ambient, Dub & Colorbass studio palettes (`AQUANODE_PALETTES`, `AquanodePalette`, `get_aquanode_palette`, `list_aquanode_palettes`)
 │       ├── registry.py             # `InstrumentRegistry` & `get_instrument_registry()`
 │       ├── presets.py              # Multi-instrument `build_instrument_from_preset()` and preset assembly helpers

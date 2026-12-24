@@ -206,6 +206,8 @@ def test_glossary_defines_all_audited_subsystems() -> None:
         "instruments/aquanode_drums.py": "Instrument",
         "instruments/downspout_physical_drums.py": "Instrument",
         "instruments/downspout_synths.py": "Instrument",
+        "instruments/swtd_physical.py": "Instrument",
+        "instruments/swtd_drums.py": "Instrument",
         "instruments/studio.py": "SFZ Bank",
         "instruments/soundfont.py": "SoundFont",
         "instruments/sfz.py": "SFZ Bank",
