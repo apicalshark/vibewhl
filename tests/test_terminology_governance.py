@@ -197,6 +197,8 @@ def test_glossary_defines_all_audited_subsystems() -> None:
         "core/validation.py": "Session",
         "instruments/protocol.py": "Instrument Protocol & Registry",
         "instruments/rack.py": "Instrument Rack",
+        "instruments/aquanode_presets.py": "Preset",
+        "instruments/aquanode_synths.py": "Instrument",
         "instruments/studio.py": "SFZ Bank",
         "instruments/soundfont.py": "SoundFont",
         "instruments/sfz.py": "SFZ Bank",

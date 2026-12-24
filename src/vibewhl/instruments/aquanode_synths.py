@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import _rbj_lowpass_sos, adsr_envelope
@@ -90,6 +89,13 @@ def _apply_stereo_chorus(
     return out
 
 
+def _sosfilt(sos: np.ndarray, x: np.ndarray, *, axis: int = 1) -> np.ndarray:
+    """Apply scipy.signal.sosfilt lazily so module import does not pull in scipy."""
+    from scipy import signal
+
+    return np.asarray(signal.sosfilt(sos, x, axis=axis))
+
+
 def _apply_liquid_lowpass(
     stereo: np.ndarray,
     cutoff_hz: float,
@@ -107,12 +113,12 @@ def _apply_liquid_lowpass(
         return stereo
     q = float(0.65 + 7.5 * (np.clip(resonance, 0.0, 0.95) ** 1.6))
     sos = _rbj_lowpass_sos(fc, q)
-    y = signal.sosfilt(sos, stereo.astype(np.float64), axis=1)
+    y = _sosfilt(sos, stereo.astype(np.float64), axis=1)
     if poles >= 4:
         if drive > 1.01:
             y = np.tanh(y * drive) / math.tanh(drive)
         sos2 = _rbj_lowpass_sos(fc, max(0.707, q * 0.65))
-        y = signal.sosfilt(sos2, y, axis=1)
+        y = _sosfilt(sos2, y, axis=1)
     return y.astype(np.float32)
 
 
@@ -1392,7 +1398,7 @@ class DropletsSynth(_AquanodeBaseSynth):
             bed_level = 0.04 if self.mode == "stream" else 0.085
             noise = rng.standard_normal((2, total_samples)).astype(np.float64)
             sos = _rbj_lowpass_sos(2400.0 if self.mode == "stream" else 1600.0, 0.85)
-            bed = signal.sosfilt(sos, noise, axis=1).astype(np.float32)
+            bed = _sosfilt(sos, noise, axis=1).astype(np.float32)
             out += bed * np.float32(bed_level * self.output_gain)
 
         return self._finalize(out, cc_events, tl, total_samples)
@@ -2159,7 +2165,7 @@ class SoundscapeEcologySynth(_AquanodeBaseSynth):
         if self.geophony > 1e-4:
             noise = rng.standard_normal((2, total_samples))
             wind_fc = float(280.0 + 1600.0 * self.weather)
-            wind = signal.sosfilt(_rbj_lowpass_sos(wind_fc, 1.4), noise, axis=1)
+            wind = _sosfilt(_rbj_lowpass_sos(wind_fc, 1.4), noise, axis=1)
             gust = 0.55 + 0.45 * np.sin(2.0 * np.pi * (0.22 + 0.35 * self.weather) * t)
             out += (wind * gust[np.newaxis, :] * (0.22 * self.geophony)).astype(
                 np.float32
