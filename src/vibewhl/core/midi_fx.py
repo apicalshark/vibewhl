@@ -1084,7 +1084,7 @@ def _validate_melody_generator_params(
     errors: list[tuple[str, str, str]] = []
     try:
         _resolve_key(key, mode)
-    except Exception as exc:
+    except (ValueError, TypeError, KeyError) as exc:
         errors.append(("key", str(exc), "Provide a valid musical key and mode."))
     if float(bars) <= 0.0:
         errors.append(("bars", f"bars must be > 0, got {bars}", "Pass bars > 0."))
@@ -1171,7 +1171,7 @@ def _validate_chord_stacks_params(
     if scale_degrees is not None:
         try:
             _resolve_key(key, mode)
-        except Exception as exc:
+        except (ValueError, TypeError, KeyError) as exc:
             errors.append(
                 ("key", str(exc), "Provide a valid key and mode for diatonic stacking.")
             )

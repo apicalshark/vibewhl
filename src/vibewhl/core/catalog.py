@@ -13,7 +13,7 @@ import importlib
 import inspect
 import re
 import types
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import is_dataclass
 from enum import Enum
 from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
@@ -143,6 +143,7 @@ def param_meta(
     *,
     specs: Mapping[str, Any] | None = None,
     extra_ranges: Mapping[str, tuple[float | None, float | None]] | None = None,
+    extra_choices: Mapping[str, Sequence[Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Extract structured parameter metadata from signatures, ``Param`` annotations, and ``ParameterSpec`` maps."""
     out: list[dict[str, Any]] = []
@@ -153,6 +154,7 @@ def param_meta(
     hints = _resolve_hints(fn, sig)
     spec_map = dict(specs or {})
     range_map = dict(extra_ranges or {})
+    choice_map = dict(extra_choices or {})
     for name, param in sig.parameters.items():
         if name in ("self", "cls"):
             continue
@@ -231,6 +233,8 @@ def param_meta(
         if param_range is None and name in range_map:
             lo, hi = range_map[name]
             param_range = None if (lo is None and hi is None) else [lo, hi]
+        if choices is None and name in choice_map:
+            choices = list(choice_map[name])
 
         out.append(
             {

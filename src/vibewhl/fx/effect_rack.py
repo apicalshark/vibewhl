@@ -688,12 +688,16 @@ class AudioEffectRack:
         return copy.deepcopy(self)
 
     def __deepcopy__(self, memo: dict[int, Any]) -> AudioEffectRack:
+        def _clone_fx(fx_obj: Any) -> Any:
+            clone_fn = getattr(fx_obj, "clone", None)
+            if callable(clone_fn):
+                return clone_fn()
+            return copy.deepcopy(fx_obj, memo)
+
         cloned_chains = [
             EffectChain(
                 name=ch.name,
-                fx=ch.fx.clone()
-                if hasattr(ch.fx, "clone") and callable(ch.fx.clone)
-                else copy.deepcopy(ch.fx, memo),
+                fx=_clone_fx(ch.fx),
                 selector_range=ch.selector_range,
                 selector_fade=ch.selector_fade,
                 gain_db=ch.gain_db,

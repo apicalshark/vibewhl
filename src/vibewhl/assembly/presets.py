@@ -63,6 +63,7 @@ PlayableInstrument: TypeAlias = (
     | DrawbarOrgan
     | PhysicalSynth
     | SpectralSynth
+    | DrumSynth
 )
 
 __all__ = [

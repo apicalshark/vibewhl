@@ -34,6 +34,8 @@ from pedalboard import (
     Reverb as PbReverb,
 )
 
+from vibewhl.assembly._session_models import SendRoute as _SessionSendRoute
+from vibewhl.assembly._session_models import _normalize_sends
 from vibewhl.core.automation import AutomationLane, AutomationPoint
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.interchange import InterchangeReport
@@ -1219,14 +1221,10 @@ def _build_vibewhl_sidecar(session: Session) -> bytes:
             "tracks": {
                 t_name: {
                     s_tgt: {
-                        "tap": str(
-                            getattr(
-                                s, "tap", "pre_fader" if s.pre_fader else "post_fader"
-                            )
-                        ),
-                        "mute": bool(getattr(s, "mute", False)),
+                        "tap": str(route.tap),
+                        "mute": bool(route.mute),
                     }
-                    for s_tgt, s in track.sends.items()
+                    for s_tgt, route in _normalize_sends(track.sends).items()
                 }
                 for t_name, track in session.tracks.items()
                 if track.sends
@@ -1234,14 +1232,10 @@ def _build_vibewhl_sidecar(session: Session) -> bytes:
             "buses": {
                 b_name: {
                     s_tgt: {
-                        "tap": str(
-                            getattr(
-                                s, "tap", "pre_fader" if s.pre_fader else "post_fader"
-                            )
-                        ),
-                        "mute": bool(getattr(s, "mute", False)),
+                        "tap": str(route.tap),
+                        "mute": bool(route.mute),
                     }
-                    for s_tgt, s in bus.sends.items()
+                    for s_tgt, route in _normalize_sends(bus.sends).items()
                 }
                 for b_name, bus in session.buses.items()
                 if bus.sends
@@ -1269,7 +1263,7 @@ def _serialize_sidecar_fx_racks(session: Session) -> dict[str, Any]:
             return None
         try:
             return preset_from_fx_chain(chain, name=label).model_dump(mode="json")
-        except Exception:
+        except (ValueError, TypeError, KeyError, RuntimeError):
             return None
 
     out: dict[str, Any] = {"tracks": {}, "buses": {}}
@@ -3507,32 +3501,48 @@ def import_dawproject(
                 if isinstance(send_opts, dict):
                     for t_name, s_map in send_opts.get("tracks", {}).items():
                         if t_name in session.tracks and isinstance(s_map, dict):
-                            for s_tgt, opts in s_map.items():
-                                sr_obj = session.tracks[t_name].sends.get(s_tgt)
-                                if sr_obj is not None and isinstance(opts, dict):
-                                    tap_val = opts.get("tap")
-                                    if tap_val in ("pre_fx", "pre_fader", "post_fader"):
-                                        sr_obj.tap = tap_val
-                                        sr_obj.pre_fader = tap_val in (
+                            t_sends = session.tracks[t_name].sends
+                            if isinstance(t_sends, dict):
+                                for s_tgt, opts in s_map.items():
+                                    sr_obj = t_sends.get(s_tgt)
+                                    if isinstance(
+                                        sr_obj, _SessionSendRoute
+                                    ) and isinstance(opts, dict):
+                                        tap_val = opts.get("tap")
+                                        if tap_val in (
                                             "pre_fx",
                                             "pre_fader",
-                                        )
-                                    if "mute" in opts:
-                                        sr_obj.mute = bool(opts["mute"])
+                                            "post_fader",
+                                        ):
+                                            sr_obj.tap = tap_val
+                                            sr_obj.pre_fader = tap_val in (
+                                                "pre_fx",
+                                                "pre_fader",
+                                            )
+                                        if "mute" in opts:
+                                            sr_obj.mute = bool(opts["mute"])
                     for b_name, s_map in send_opts.get("buses", {}).items():
                         if b_name in session.buses and isinstance(s_map, dict):
-                            for s_tgt, opts in s_map.items():
-                                sr_obj = session.buses[b_name].sends.get(s_tgt)
-                                if sr_obj is not None and isinstance(opts, dict):
-                                    tap_val = opts.get("tap")
-                                    if tap_val in ("pre_fx", "pre_fader", "post_fader"):
-                                        sr_obj.tap = tap_val
-                                        sr_obj.pre_fader = tap_val in (
+                            b_sends = session.buses[b_name].sends
+                            if isinstance(b_sends, dict):
+                                for s_tgt, opts in s_map.items():
+                                    sr_obj = b_sends.get(s_tgt)
+                                    if isinstance(
+                                        sr_obj, _SessionSendRoute
+                                    ) and isinstance(opts, dict):
+                                        tap_val = opts.get("tap")
+                                        if tap_val in (
                                             "pre_fx",
                                             "pre_fader",
-                                        )
-                                    if "mute" in opts:
-                                        sr_obj.mute = bool(opts["mute"])
+                                            "post_fader",
+                                        ):
+                                            sr_obj.tap = tap_val
+                                            sr_obj.pre_fader = tap_val in (
+                                                "pre_fx",
+                                                "pre_fader",
+                                            )
+                                        if "mute" in opts:
+                                            sr_obj.mute = bool(opts["mute"])
                 fx_racks = parsed_sidecar.get("fx_racks", {})
                 if isinstance(fx_racks, dict) and fx_racks:
                     from vibewhl.core.presets import Preset

@@ -534,15 +534,6 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
             "master_fx_stage_details": self._fx_stage_details(self.master_fx),
             "post_master_fx_stages": self._fx_stage_names(self.post_master_fx),
             "post_master_fx_stage_details": self._fx_stage_details(self.post_master_fx),
-            "vca_groups": {
-                v_name: {
-                    "members": list(v.members),
-                    "fader_db": self._json_safe(v.fader_db),
-                    "mute": bool(v.mute),
-                    "solo": bool(v.solo),
-                }
-                for v_name, v in self.vca_groups.items()
-            },
             "control_room": {
                 "enabled": bool(self.control_room.enabled),
                 "dim_db": self._json_safe(self.control_room.dim_db),

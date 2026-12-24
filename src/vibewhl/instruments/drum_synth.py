@@ -348,9 +348,9 @@ class DrumSynth(ExpressiveInstrumentMixin):
     def parameters(self) -> dict[str, float]:
         return {"gain_db": float(self.gain_db)}
 
-    def parameter_specs(self) -> list[ParameterSpec]:
-        return [
-            ParameterSpec(
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        return {
+            "gain_db": ParameterSpec(
                 name="gain_db",
                 default=0.0,
                 min_value=-48.0,
@@ -358,7 +358,7 @@ class DrumSynth(ExpressiveInstrumentMixin):
                 unit="dB",
                 description="Master output gain in dB",
             )
-        ]
+        }
 
     def render(
         self,

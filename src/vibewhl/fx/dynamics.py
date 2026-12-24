@@ -376,9 +376,11 @@ def adaptive_maximizer(
     centers = (np.arange(n_blocks, dtype=np.float64) + 0.5) * hop
     idx_arr = np.arange(n, dtype=np.float64)
 
+    gain_ch: np.ndarray | None = None
     for ch_idx, peak_ch in ((0, peak_l), (1, peak_r)):
-        if ch_idx == 1 and link >= 1.0:
-            out[1] = x[1] * gain_ch
+        if ch_idx == 1 and link >= 1.0 and gain_ch is not None:
+            inst_cap_1 = np.minimum(1.0, ceil_lin / np.maximum(np.abs(x[1]), 1e-12))
+            out[1] = x[1] * np.minimum(gain_ch, inst_cap_1)
             continue
         p_pad = np.pad(peak_ch, (0, pad), mode="edge") if pad else peak_ch
         p_blk = p_pad.reshape(n_blocks, hop).max(axis=1)

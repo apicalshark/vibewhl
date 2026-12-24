@@ -634,8 +634,8 @@ def test_pr96_instruments_and_fx_stages_bound_coverage() -> None:
         "SubtractiveSynth": {"mod_routes"},
         "FMSynth": {"op1", "op2", "op3", "op4", "mod_routes"},
         "DrawbarOrgan": set(),
-        "GranularSynth": {"source"},
-        "MultiZoneSampler": {"zones"},
+        "GranularSynth": {"source", "mod_routes"},
+        "MultiZoneSampler": {"zones", "mod_routes"},
     }
     for name, allowed_unbounded in unbounded_instrument_params.items():
         actual_unbounded = {

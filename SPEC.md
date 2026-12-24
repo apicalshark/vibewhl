@@ -77,6 +77,7 @@ vibewhl/
 │   │   ├── presets.py              # Pure Pydantic preset schemas (`Preset`, `FXStageSpec`, `NoteSpec`, `CCSpec`, `PitchBendSpec`)
 │   │   ├── analysis.py             # Deterministic `AudioAnalyzer` / `analyze_audio()` / `compare_reports()` metering for `vibewhl analyze`
 │   │   ├── musical_analysis.py     # Native librosa musical analysis (`analyze_musical`, `detect_tempo`, `detect_key`, `detect_onsets`)
+│   │   ├── stems.py                # Stem separation engine & pluggable backend registry (`separate_stems`, `register_stem_backend`)
 │   │   ├── transcription.py        # Canonical `audio_to_midi()` (melody/drums/harmony) and `extract_groove_from_audio()`
 │   │   ├── stream.py               # Constant-memory `AudioStreamReader` / `AudioStreamWriter` (`soxr.ResampleStream`, opt-in `allow_ffmpeg=False`)
 │   │   ├── freeze.py               # Deterministic Track Freeze serialization primitives & content-addressed disk cache (`FREEZE_CACHE_VERSION = 2`)
@@ -112,6 +113,7 @@ vibewhl/
 │   │   ├── sampler.py              # `SampleInstrument`, `MultiZoneSampler`, `BeatSlicer`, `time_stretch`, `reverse_buffer`
 │   │   ├── sample_library.py       # Bundled sample & wavetable index (`load_sample`, `resolve_sample`, `list_samples`)
 │   │   ├── drum_kit.py             # `DrumKit` + 35 procedural `DRUM_PRESETS`
+│   │   ├── drum_synth.py           # Synthesized drum engine (`DrumSynth`, `DRUM_SYNTH_MODELS`)
 │   │   ├── drumsynth.py            # Pure-Python `.ds` DrumSynth patch renderer (`render_drumsynth`)
 │   │   ├── foley.py                # Procedural foley & transition generators (`FOLEY_PRESETS`, `render_foley`)
 │   │   ├── genres.py               # 8 curated `GENRE_PALETTES` (canonical export via `vibewhl.instruments` / `vibewhl genres`)
@@ -123,7 +125,7 @@ vibewhl/
 │   │   ├── faust_synths.py         # 86 Faust synths (`SYNTH_PRESETS`: `supersaw`, `reese_bass`, `fm_bell`, `pluck`, `acid_303`, etc.; browse via `vibewhl sounds` / `vibewhl catalog`)
 │   │   ├── faust_world.py          # World physical-modeling & modal Faust presets (`WORLD_SYNTH_PRESETS`)
 │   │   ├── faust_sfx.py            # 8 Faust SFX: riser, downlifter, sub_drop, impact, laser, wind, vinyl_crackle, shimmer
-│   │   └── {_faust_stereo,_sample_index,_tuning,_wavetable_bank}.py  # Internal stereo Faust, sample index, tuning, and multi-frame wavetable bank helpers
+│   │   └── {_faust_stereo,_sample_index,_tuning,_voice_mod,_wavetable_bank}.py  # Internal stereo Faust, sample index, tuning, voice modulation, and multi-frame wavetable bank helpers
 │   ├── fx/                         # Layer 2: studio effects, restoration, spatial, spectral, routing, mastering, and FX preset builders
 │   │   ├── chain.py                # Chainable Pedalboard wrapper + Faust split-band de-esser (134 cataloged FX stages) across 116 `FX_STAGE_REGISTRY` stages
 │   │   ├── effect_rack.py          # `AudioEffectRack`, `AudioEffectChain`, `RackMacroBinding` (parallel/selector chains with 8 macros & presets)
@@ -147,7 +149,7 @@ vibewhl/
 │   │   ├── presets.py              # Lossless `FXChain` <-> `Preset` serialization and allowlisted builders
 │   │   ├── validation.py           # FX parameter & stage validation helpers
 │   │   ├── racks.py                # Deprecated v0.3.x compatibility shim -> `vibewhl.fx.modular`
-│   │   └── {_builders,_builders_core,_builders_creative,_builders_extra,_builders_phase3,_builders_phase3_b,_builders_studio,_builders_temporal,_chain_typing,_descriptors,_descriptor_specs_a,_descriptor_specs_b,_descriptor_specs_c,_descriptor_specs_d,_dynamics,_master_dsp,_mod_fastpath,_pedalboard,_preset_hooks,_processing,_stage,_stage_meta,_stage_ops,_studio_dsp}.py  # Internal FXChain stage descriptors, builders, preset hooks, and mastering DSP leaves
+│   │   └── {_builders,_builders_core,_builders_creative,_builders_extra,_builders_phase3,_builders_phase3_b,_builders_phase4,_builders_studio,_builders_temporal,_chain_typing,_descriptors,_descriptor_specs_a,_descriptor_specs_b,_descriptor_specs_c,_descriptor_specs_d,_descriptor_specs_e,_dynamics,_master_dsp,_mod_fastpath,_pedalboard,_preset_hooks,_processing,_stage,_stage_meta,_stage_ops,_studio_dsp}.py  # Internal FXChain stage descriptors, builders, preset hooks, and mastering DSP leaves
 │   └── assembly/                   # Layer 3: multi-backend orchestration, discovery catalogs, registry, workflow, and `.dawproject` interchange
 │       ├── session.py              # Session (`trim_db`/`fader_db`, `replace_track`, `remove_track`, `Session.validate()`, `Session.inspect()`, `Session.inspect_text()`, `list_targets()`), Track, Bus -> Render Bundle
 │       ├── dawproject.py           # Pure-Python `.dawproject` v1.0 XML/ZIP import and export
@@ -155,6 +157,7 @@ vibewhl/
 │       ├── registry.py             # `InstrumentRegistry` & `get_instrument_registry()`
 │       ├── presets.py              # Multi-instrument `build_instrument_from_preset()` and preset assembly helpers
 │       ├── workflow.py             # `create_studio_session()` 4-bus + 2-aux studio console template
+│       ├── drum_replace.py         # Drum transient analysis, replacement, and session stem/drum helpers (`analyze_drum_transients`, `replace_drums`, `separate_session_stems`, `replace_session_drums`)
 │       ├── _hooks.py               # Typed hook storage breaking `assembly.session` <-> `assembly.dawproject` cycle
 │       ├── _render_plan.py         # Pure-Python `RenderPlan` preflight planner & `MixVariant` descriptors
 │       └── _session_{bounce,buses,export,freeze,inspect,inspect_views,mix_graph,mix_helpers,mod_routes,models,modulation,monitor,multiout,preview,preview_window,render,render_export,routing,targets,tracks,typing,validation,variants}.py  # Modular Session mixin decomposition (23 internal modules)

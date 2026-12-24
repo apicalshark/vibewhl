@@ -34,6 +34,7 @@ from vibewhl.assembly._session_models import (
     RenderBundle,
     RenderProgressEvent,
     SendRoute,
+    SendTap,
     SidechainRoute,
     Track,
     VCAGroup,
@@ -50,6 +51,8 @@ from vibewhl.assembly._session_models import (
 )
 from vibewhl.assembly._session_modulation import _SessionModulationMixin
 from vibewhl.assembly._session_monitor import (
+    ControlRoomConfig,
+    ReferenceABResult,
     _SessionMonitorMixin,
 )
 from vibewhl.assembly._session_preview import _SessionPreviewMixin
@@ -280,13 +283,16 @@ Session.tuning_system = property(_session_get_tuning_system, _session_set_tuning
 __all__ = [
     "_DEFAULT_MASTER_BUS",
     "Bus",
+    "ControlRoomConfig",
     "MixVariant",
     "ModulationRoute",
     "PreviewResult",
+    "ReferenceABResult",
     "RenderBundle",
     "RenderPlan",
     "RenderProgressEvent",
     "SendRoute",
+    "SendTap",
     "Session",
     "SidechainRoute",
     "Track",

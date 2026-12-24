@@ -117,4 +117,8 @@ class _SessionMixinHost:
     _window_modulation_route: Any
     add_bus: Any
     add_track: Any
+    control_room: Any
+    reference_audio: Any
+    reference_name: Any
+    render_preview: Any
     validate: Any

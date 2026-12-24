@@ -1165,7 +1165,7 @@ def test_sidecar_roundtrip_preserves_arrangement_and_gain_staging(
     with zipfile.ZipFile(archive, "r") as zf:
         assert "vibewhl/extensions.json" in zf.namelist()
         sidecar_data = json.loads(zf.read("vibewhl/extensions.json").decode("utf-8"))
-        assert sidecar_data["schema_version"] == 1
+        assert sidecar_data["schema_version"] == 2
         assert sidecar_data["session"]["bars"] == pytest.approx(4.0)
         proj_xml = zf.read("project.xml").decode("utf-8")
         assert "chord_lane" not in proj_xml

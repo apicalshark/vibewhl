@@ -73,23 +73,22 @@ def test_session_sends_pre_fx_mute_control_room_and_reference_ab(
     notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100)]
     s.add_track(
         "lead",
-        Synth("saw_lead"),
+        instrument=Synth("saw_lead"),
+        pattern=notes,
         fx=FXChain().gain(-24.0),
         sends={"rev": (0.0, "pre_fx")},
     )
-    s.tracks["lead"].notes = notes
     s.add_vca_group("all_vca", ["lead"], fader_db=-1.0)
-    s.configure_control_room(
+    s.set_control_room(
         enabled=True,
-        dim=True,
         dim_db=-12.0,
         mono=True,
         fx=FXChain().lowpass(1200.0),
     )
 
     # Normal render must NOT print Control Room monitor processing
-    mix = s.render(duration_beats=2.0)
-    mon = s.render_monitor(duration_beats=2.0)
+    mix = s.render_preview(beats=(0.0, 2.0)).audio
+    mon = s.monitor(mix)
     assert np.isfinite(mix.data).all() and np.isfinite(mon.data).all()
     rms_mix = float(np.sqrt(np.mean(mix.data**2)))
     rms_mon = float(np.sqrt(np.mean(mon.data**2)))
@@ -97,9 +96,9 @@ def test_session_sends_pre_fx_mute_control_room_and_reference_ab(
 
     # Reference A/B loudness-matched compare
     ref = AudioBuffer((mix.data * 0.5).astype(np.float32), SAMPLE_RATE)
-    ab = s.compare_reference(ref, duration_beats=2.0)
+    ab = s.compare_ab(mix, reference=ref)
     assert np.isfinite(ab.mix_lufs) and np.isfinite(ab.reference_lufs)
-    assert ab.matched_reference.data.shape[0] == 2
+    assert ab.reference_matched.data.shape[0] == 2
 
     # Session.inspect exposes VCA and Control Room
     info = s.inspect()
@@ -109,7 +108,7 @@ def test_session_sends_pre_fx_mute_control_room_and_reference_ab(
     # DAWproject v2 round-trip preserves pre_fx send and VCA/control room metadata
     daw_path = tmp_path / "phase4_test.dawproject"
     export_dawproject(s, daw_path)
-    loaded = import_dawproject(daw_path)
+    loaded, _report = import_dawproject(daw_path)
     assert loaded.bpm == pytest.approx(120.0)
     assert "lead" in loaded.tracks
 
@@ -250,16 +249,16 @@ def test_drum_transient_analysis_and_replacement_and_session_helpers() -> None:
     assert np.isfinite(replaced.audio.data).all()
 
     s = Session(bpm=120.0)
-    from vibewhl.core.audio import AudioClip
+    stem_res = separate_session_stems(s, loop, mode="2stem")
+    assert len(stem_res.stems) == 2
+    assert any(name.startswith("stem_") for name in s.tracks)
 
-    s.add_track("drums_raw", clips=[AudioClip(audio=loop, start_beat=0.0)])
-    stem_tracks = separate_session_stems(s, "drums_raw", mode="2stem")
-    assert len(stem_tracks) == 2
-
-    rep_name = replace_session_drums(
+    rep_res = replace_session_drums(
         s,
-        "drums_raw",
+        loop,
         DrumSynth(model="kick"),
+        track_name="drums_replaced",
         threshold_db=-24.0,
     )
-    assert rep_name in s.tracks
+    assert "drums_replaced" in s.tracks
+    assert np.isfinite(rep_res.audio.data).all()

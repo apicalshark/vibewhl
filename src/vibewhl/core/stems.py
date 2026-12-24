@@ -123,9 +123,10 @@ def _dsp_separate_stems(
             if mode == "2stem"
             else ("drums", "bass", "vocals", "other")
         )
-        empty = AudioBuffer(np.zeros((2, 0), dtype=np.float32), sr)
         return StemSeparationResult(
-            stems={k: empty.copy() for k in keys},
+            stems={
+                k: AudioBuffer(np.zeros((2, 0), dtype=np.float32), sr) for k in keys
+            },
             mode=mode,
             backend="dsp",
             sample_rate=sr,

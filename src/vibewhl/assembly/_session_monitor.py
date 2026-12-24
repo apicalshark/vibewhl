@@ -124,7 +124,7 @@ class _SessionMonitorMixin(_SessionMixinHost):
         name: str = "reference",
     ) -> Any:
         """Attach a reference track for loudness-matched A/B comparison."""
-        buf = audio if isinstance(audio, AudioBuffer) else AudioBuffer.load(audio)
+        buf = audio if isinstance(audio, AudioBuffer) else AudioBuffer.load_wav(audio)
         object.__setattr__(self, "_reference_audio", buf)
         object.__setattr__(self, "_reference_name", str(name))
         return self
@@ -143,11 +143,12 @@ class _SessionMonitorMixin(_SessionMixinHost):
         else:
             prev = self.render_preview(**render_kwargs)
             mix_buf = prev.audio if hasattr(prev, "audio") else prev
+        ref_buf: AudioBuffer | None
         if reference is not None:
             ref_buf = (
                 reference
                 if isinstance(reference, AudioBuffer)
-                else AudioBuffer.load(reference)
+                else AudioBuffer.load_wav(reference)
             )
         else:
             ref_buf = self.reference_audio

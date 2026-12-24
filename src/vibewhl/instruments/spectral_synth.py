@@ -1112,15 +1112,15 @@ class SpectralSynth(ExpressiveInstrumentMixin):
                 or float(np.min(cut_curve)) < SAMPLE_RATE * 0.42
                 or res_val > 0.8
             ):
-                b0, b1, b2, a1, a2 = _rbj_section_coeffs(
+                cb0, cb1, cb2, ca1, ca2 = _rbj_section_coeffs(
                     cut_curve, rbj_mode, float(np.clip(res_val, 0.5, 10.0))
                 )
                 coeffs = (
-                    b0[None, :],
-                    b1[None, :],
-                    b2[None, :],
-                    a1[None, :],
-                    a2[None, :],
+                    cb0[None, :],
+                    cb1[None, :],
+                    cb2[None, :],
+                    ca1[None, :],
+                    ca2[None, :],
                 )
                 seg = _timevarying_biquad_run(seg, coeffs).astype(np.float32)
 

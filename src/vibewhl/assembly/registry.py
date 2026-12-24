@@ -31,6 +31,39 @@ from vibewhl.core.catalog import (
 )
 from vibewhl.instruments.protocol import ParameterSpec
 
+_VOICE_MOD_RANGES: dict[str, tuple[float | None, float | None]] = {
+    "lfo1_rate": (0.01, 50.0),
+    "lfo2_rate": (0.01, 50.0),
+    "aux_attack_s": (0.001, 10.0),
+    "aux_decay_s": (0.0, 10.0),
+    "aux_sustain": (0.0, 1.0),
+    "aux_release_s": (0.001, 10.0),
+    "glide_ms": (0.0, 2000.0),
+}
+
+_VOICE_MOD_CHOICES: dict[str, tuple[str, ...]] = {
+    "lfo1_waveform": ("sine", "triangle", "saw", "square", "sample_hold"),
+    "lfo2_waveform": ("sine", "triangle", "saw", "square", "sample_hold"),
+    "voice_mode": ("poly", "mono", "legato"),
+}
+
+_GRAIN_NOTE_CHOICES: tuple[str, ...] = (
+    "1/1",
+    "1/2",
+    "1/2d",
+    "1/2t",
+    "1/4",
+    "1/4d",
+    "1/4t",
+    "1/8",
+    "1/8d",
+    "1/8t",
+    "1/16",
+    "1/16d",
+    "1/16t",
+    "1/32",
+)
+
 _STUDIO_BUNDLE_EXCLUDED_ATTRS: frozenset[str] = frozenset(
     {
         "STUDIO_METHOD_ROLES",
@@ -536,7 +569,12 @@ class InstrumentRegistry:
                 "parameters": param_meta(
                     Synth.__init__,
                     specs=synth_specs,
-                    extra_ranges={"num_voices": (1.0, None), "oversample": (1.0, 4.0)},
+                    extra_ranges={
+                        "num_voices": (1.0, None),
+                        "oversample": (1.0, 4.0),
+                        **_VOICE_MOD_RANGES,
+                    },
+                    extra_choices=_VOICE_MOD_CHOICES,
                 ),
                 "render_parameters": param_meta(
                     Synth.render,
@@ -669,7 +707,9 @@ class InstrumentRegistry:
                     extra_ranges={
                         "num_voices": (1.0, None),
                         "oversample": (1.0, 4.0),
+                        **_VOICE_MOD_RANGES,
                     },
+                    extra_choices=_VOICE_MOD_CHOICES,
                 ),
                 "render_parameters": param_meta(
                     PhysicalSynth.render,
@@ -704,6 +744,24 @@ class InstrumentRegistry:
                 "parameters": param_meta(
                     SpectralSynth.__init__,
                     specs=spec_specs,
+                    extra_ranges={
+                        "num_partials": (1.0, 256.0),
+                        "attack_s": (0.001, 10.0),
+                        "decay_s": (0.0, 10.0),
+                        "sustain": (0.0, 1.0),
+                        "release_s": (0.001, 10.0),
+                        "filter_env_amount": (-1.0, 1.0),
+                        "filter_attack_s": (0.001, 10.0),
+                        "filter_decay_s": (0.0, 10.0),
+                        "filter_sustain": (0.0, 1.0),
+                        "filter_release_s": (0.001, 10.0),
+                        "scan_speed": (0.0, 16.0),
+                        **_VOICE_MOD_RANGES,
+                    },
+                    extra_choices={
+                        "filter_mode": ("lowpass", "highpass", "bandpass", "notch"),
+                        **_VOICE_MOD_CHOICES,
+                    },
                 ),
                 "render_parameters": param_meta(
                     SpectralSynth.render,
@@ -847,7 +905,12 @@ class InstrumentRegistry:
                 "parameters": param_meta(
                     MultiZoneSampler.__init__,
                     specs=multizone_specs,
-                    extra_ranges={"resonance_db": (0.0, None)},
+                    extra_ranges={
+                        "resonance_db": (0.0, None),
+                        "choke_fade_ms": (0.5, 500.0),
+                        **_VOICE_MOD_RANGES,
+                    },
+                    extra_choices=_VOICE_MOD_CHOICES,
                 ),
                 "render_parameters": param_meta(
                     MultiZoneSampler.render,
@@ -882,6 +945,12 @@ class InstrumentRegistry:
                         "decay_s": (0.0, None),
                         "sustain": (0.0, 1.0),
                         "release_s": (0.005, None),
+                        **_VOICE_MOD_RANGES,
+                    },
+                    extra_choices={
+                        "grain_rate_note": _GRAIN_NOTE_CHOICES,
+                        "grain_size_note": _GRAIN_NOTE_CHOICES,
+                        **_VOICE_MOD_CHOICES,
                     },
                 ),
                 "render_parameters": param_meta(
@@ -944,7 +1013,9 @@ class InstrumentRegistry:
                         "flt_decay_s": (0.0, None),
                         "flt_sustain": (0.0, 1.0),
                         "flt_release_s": (0.0, None),
+                        **_VOICE_MOD_RANGES,
                     },
+                    extra_choices=_VOICE_MOD_CHOICES,
                 ),
                 "render_parameters": param_meta(
                     WavetableSynth.render,
