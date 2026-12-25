@@ -36,7 +36,17 @@ from typing import Any
 import numpy as np
 
 from vibewhl.core.buffer import AudioBuffer
-from vibewhl.core.errors import ParameterValidationError
+from vibewhl.core.dsp import convolve_stereo_ir as _convolve_stereo_ir
+from vibewhl.core.dsp import fractional_delay_line as _fractional_delay_1d
+from vibewhl.core.dsp import one_pole_highpass as _one_pole_highpass
+from vibewhl.core.dsp import one_pole_lowpass as _one_pole_lowpass
+from vibewhl.core.dsp import pitch_shift_overlap_add
+from vibewhl.fx._ecosystem_base import (
+    _blend,
+    _CallableFX,
+    _validate_finite,
+    _validate_int,
+)
 
 __all__ = [
     "AmboFX",
@@ -59,68 +69,6 @@ __all__ = [
 ]
 
 
-def _validate_finite(
-    name: str, value: float, lo: float | None = None, hi: float | None = None
-) -> float:
-    val = float(value)
-    if not math.isfinite(val):
-        raise ParameterValidationError(
-            f"{name} must be finite, got {value!r}",
-            code="invalid_fx_parameter",
-        )
-    if lo is not None and val < lo:
-        raise ParameterValidationError(
-            f"{name} must be >= {lo}, got {val}",
-            code="invalid_fx_parameter",
-        )
-    if hi is not None and val > hi:
-        raise ParameterValidationError(
-            f"{name} must be <= {hi}, got {val}",
-            code="invalid_fx_parameter",
-        )
-    return val
-
-
-def _validate_int(name: str, value: int, lo: int, hi: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
-        raise ParameterValidationError(
-            f"{name} must be an integer, got {value!r}",
-            code="invalid_fx_parameter",
-        )
-    iv = int(value)
-    if iv < lo or iv > hi:
-        raise ParameterValidationError(
-            f"{name} must be in [{lo}, {hi}], got {iv}",
-            code="invalid_fx_parameter",
-        )
-    return iv
-
-
-def _sanitize_stereo(data: np.ndarray) -> np.ndarray:
-    arr = np.asarray(data, dtype=np.float32)
-    arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
-    return np.ascontiguousarray(arr, dtype=np.float32)
-
-
-def _blend(dry: np.ndarray, wet: np.ndarray, mix: float) -> AudioBuffer:
-    m = float(np.clip(mix, 0.0, 1.0))
-    return AudioBuffer(_sanitize_stereo((1.0 - m) * dry + m * wet))
-
-
-def _one_pole_lowpass(x: np.ndarray, cutoff_hz: float, sr: int) -> np.ndarray:
-    from scipy.signal import lfilter
-
-    fc = float(np.clip(cutoff_hz, 20.0, 0.45 * sr))
-    a = math.exp(-2.0 * math.pi * fc / float(sr))
-    b = np.array([1.0 - a], dtype=np.float64)
-    a_coef = np.array([1.0, -a], dtype=np.float64)
-    return lfilter(b, a_coef, x.astype(np.float64), axis=-1).astype(np.float32)
-
-
-def _one_pole_highpass(x: np.ndarray, cutoff_hz: float, sr: int) -> np.ndarray:
-    return (x - _one_pole_lowpass(x, cutoff_hz, sr)).astype(np.float32)
-
-
 def _biquad_bandpass(x: np.ndarray, freq_hz: float, q: float, sr: int) -> np.ndarray:
     from scipy.signal import lfilter
 
@@ -134,37 +82,6 @@ def _biquad_bandpass(x: np.ndarray, freq_hz: float, q: float, sr: int) -> np.nda
     return lfilter(b / a[0], a / a[0], x.astype(np.float64), axis=-1).astype(np.float32)
 
 
-def _convolve_stereo_ir(
-    dry: np.ndarray, ir: np.ndarray, *, out_len: int | None = None
-) -> np.ndarray:
-    from scipy.signal import fftconvolve
-
-    n = dry.shape[1]
-    target_len = n if out_len is None else int(out_len)
-    out = np.zeros((2, target_len), dtype=np.float32)
-    for ch in range(2):
-        conv = fftconvolve(
-            dry[ch].astype(np.float64), ir[ch].astype(np.float64), mode="full"
-        )
-        copy_n = min(target_len, conv.shape[0])
-        out[ch, :copy_n] = conv[:copy_n].astype(np.float32)
-    return out
-
-
-def _fractional_delay_1d(x: np.ndarray, delay_samples: np.ndarray) -> np.ndarray:
-    n = x.shape[0]
-    idx = np.arange(n, dtype=np.float64) - delay_samples
-    i0 = np.floor(idx).astype(np.int64)
-    frac = idx - i0
-    valid0 = (i0 >= 0) & (i0 < n)
-    valid1 = (i0 + 1 >= 0) & (i0 + 1 < n)
-    c0 = np.clip(i0, 0, max(0, n - 1))
-    c1 = np.clip(i0 + 1, 0, max(0, n - 1))
-    y0 = np.where(valid0, x[c0], 0.0)
-    y1 = np.where(valid1, x[c1], 0.0)
-    return ((1.0 - frac) * y0 + frac * y1).astype(np.float32)
-
-
 def _allpass_1d(x: np.ndarray, delay_samples: int, gain: float) -> np.ndarray:
     from vibewhl.core.dsp import schroeder_allpass_1d
 
@@ -174,44 +91,16 @@ def _allpass_1d(x: np.ndarray, delay_samples: int, gain: float) -> np.ndarray:
 def _pitch_shift_granular(
     x: np.ndarray, semitones: float, grain_size: int = 1024
 ) -> np.ndarray:
-    """Deterministic time-preserving granular pitch shift on ``(2, N)`` or ``(N,)``."""
-    n = x.shape[-1]
-    if n < 16 or abs(semitones) < 1e-4:
-        return x.astype(np.float32, copy=True)
-    ratio = 2.0 ** (float(semitones) / 12.0)
-    grain = min(int(grain_size), max(128, 1 << int(math.log2(max(128, n // 2)))))
-    hop = max(32, grain // 4)
-    win = np.hanning(grain).astype(np.float64)
-    is_1d = x.ndim == 1
-    arr = x[np.newaxis, :] if is_1d else x
-    out = np.zeros_like(arr, dtype=np.float64)
-    norm = np.zeros(n, dtype=np.float64)
-    pos = 0
-    while pos < n:
-        end = min(n, pos + grain)
-        length = end - pos
-        src = np.clip(
-            pos + np.arange(length, dtype=np.float64) * ratio, 0.0, float(n - 1)
-        )
-        i0 = np.floor(src).astype(np.int64)
-        i1 = np.minimum(i0 + 1, n - 1)
-        f = src - i0
-        w = win[:length]
-        for ch in range(arr.shape[0]):
-            seg = (1.0 - f) * arr[ch, i0] + f * arr[ch, i1]
-            out[ch, pos:end] += seg * w
-        norm[pos:end] += w
-        pos += hop
-    norm = np.maximum(norm, 1e-6)
-    res = (out / norm[np.newaxis, :]).astype(np.float32)
-    return res[0] if is_1d else res
+    return pitch_shift_overlap_add(
+        x, semitones=semitones, grain_size=grain_size, min_grain=128
+    )
 
 
 # ---------------------------------------------------------------------- 1. AmboFX
 
 
 @dataclass
-class AmboFX:
+class AmboFX(_CallableFX):
     """Ambient stereo/spatial processor (``danja/downspout`` ``ambo``, MIT)."""
 
     space: float = 0.65
@@ -310,15 +199,12 @@ class AmboFX:
             wet = apply_tail_fade_out(wet, sample_rate=sr)
         return _blend(pad_dry_to_length(dry, out_len), wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 2. BoxFX
 
 
 @dataclass
-class BoxFX:
+class BoxFX(_CallableFX):
     """Resonant chamber / small-box spatializer (``danja/downspout`` ``box``, MIT)."""
 
     size: float = 0.45
@@ -379,15 +265,12 @@ class BoxFX:
         wet = _one_pole_lowpass(wet, self.damping_hz, sr)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 3. ChoraleFX
 
 
 @dataclass
-class ChoraleFX:
+class ChoraleFX(_CallableFX):
     """Rich multi-voice chorus/ensemble (``danja/downspout`` ``chorale``, MIT)."""
 
     voices: int = 4
@@ -450,15 +333,12 @@ class ChoraleFX:
         wet_f = _one_pole_lowpass(wet.astype(np.float32), self.tone_hz, sr)
         return _blend(dry, wet_f, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 4. FrescoFX
 
 
 @dataclass
-class FrescoFX:
+class FrescoFX(_CallableFX):
     """Bright diffuse hall / fresco reverb (``danja/downspout`` ``fresco``, MIT)."""
 
     decay_s: float = 2.6
@@ -550,15 +430,12 @@ class FrescoFX:
             wet = apply_tail_fade_out(wet, sample_rate=sr)
         return _blend(pad_dry_to_length(dry, out_len), wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 5. HeavyverbFX
 
 
 @dataclass
-class HeavyverbFX:
+class HeavyverbFX(_CallableFX):
     """Dense long-tail FDN reverb (``danja/downspout`` ``heavyverb``, MIT)."""
 
     decay_s: float = 6.5
@@ -673,15 +550,12 @@ class HeavyverbFX:
             wet = apply_tail_fade_out(wet, sample_rate=sr)
         return _blend(pad_dry_to_length(dry, out_len), wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 6. LightverbFX
 
 
 @dataclass
-class LightverbFX:
+class LightverbFX(_CallableFX):
     """Lightweight airy early-reflection/plate reverb (``danja/downspout`` ``lightverb``, MIT)."""
 
     decay_s: float = 1.4
@@ -761,15 +635,12 @@ class LightverbFX:
             wet = apply_tail_fade_out(wet, sample_rate=sr)
         return _blend(pad_dry_to_length(dry, out_len), wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 7. LoopdelayFX
 
 
 @dataclass
-class LoopdelayFX:
+class LoopdelayFX(_CallableFX):
     """Feedback stereo loop delay with tape/filter feedback path (``danja/downspout`` ``loopdelay``, MIT)."""
 
     delay_l_ms: float = 240.0
@@ -901,15 +772,12 @@ class LoopdelayFX:
             wet = apply_tail_fade_out(wet, sample_rate=sr)
         return _blend(dry_ext, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 8. OrbitFX
 
 
 @dataclass
-class OrbitFX:
+class OrbitFX(_CallableFX):
     """Rotating stereo panner / binaural orbit modulation (``danja/downspout`` ``orbit``, MIT)."""
 
     rate_hz: float = 0.5
@@ -963,15 +831,12 @@ class OrbitFX:
         ).astype(np.float32)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 9. OrchidFX
 
 
 @dataclass
-class OrchidFX:
+class OrchidFX(_CallableFX):
     """Blooming harmonic shimmer/mod reverb (``danja/downspout`` ``orchid``, MIT)."""
 
     decay_s: float = 4.2
@@ -1065,15 +930,12 @@ class OrchidFX:
             wet = apply_tail_fade_out(wet, sample_rate=sr)
         return _blend(pad_dry_to_length(dry, out_len), wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 10. ResonanceGardenFX
 
 
 @dataclass
-class ResonanceGardenFX:
+class ResonanceGardenFX(_CallableFX):
     """Tuned modal resonator bank / sympathetic garden (``danja/downspout`` ``resonance-garden``, MIT)."""
 
     root_hz: float = 220.0
@@ -1123,15 +985,12 @@ class ResonanceGardenFX:
         wet *= 0.65
         return _blend(dry, wet.astype(np.float32), self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 11. RiftFX
 
 
 @dataclass
-class RiftFX:
+class RiftFX(_CallableFX):
     """Granular/pitch-shifted stereo rift delay (``danja/downspout`` ``rift``, MIT)."""
 
     delay_ms: float = 180.0
@@ -1181,15 +1040,12 @@ class RiftFX:
             gain *= self.feedback
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 12. SpenseFX
 
 
 @dataclass
-class SpenseFX:
+class SpenseFX(_CallableFX):
     """Spatial widening / suspense diffuser (``danja/downspout`` ``spense``, MIT)."""
 
     width: float = 1.35
@@ -1238,15 +1094,12 @@ class SpenseFX:
         )
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 13. SpindownFX
 
 
 @dataclass
-class SpindownFX:
+class SpindownFX(_CallableFX):
     """Turntable/tape motor spindown & brake effect (``danja/downspout`` ``spindown``, MIT)."""
 
     start_frac: float = 0.0
@@ -1298,15 +1151,12 @@ class SpindownFX:
                 wet[ch, start:] = (seg * env).astype(np.float32)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 14. SplayFX
 
 
 @dataclass
-class SplayFX:
+class SplayFX(_CallableFX):
     """Haas/phase/frequency-band stereo splay widener (``danja/downspout`` ``splay``, MIT)."""
 
     splay: float = 0.7
@@ -1370,15 +1220,12 @@ class SplayFX:
         wet = np.vstack([low_m + mid_l + hi_l, low_m + mid_r + hi_r]).astype(np.float32)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 15. TrioFX
 
 
 @dataclass
-class TrioFX:
+class TrioFX(_CallableFX):
     """3-tap stereo delay / chorus trio (``danja/downspout`` ``trio``, MIT)."""
 
     tap1_ms: float = 110.0
@@ -1438,15 +1285,12 @@ class TrioFX:
         wet *= 0.55
         return _blend(dry, wet.astype(np.float32), self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 16. WhirligigFX
 
 
 @dataclass
-class WhirligigFX:
+class WhirligigFX(_CallableFX):
     """Leslie/rotary Doppler whirligig (``danja/downspout`` ``whirligig``, MIT)."""
 
     horn_rate_hz: float = 5.8
@@ -1510,15 +1354,12 @@ class WhirligigFX:
         wet = np.vstack([horn_l + drum_l, horn_r + drum_r]).astype(np.float32)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 17. DamianoFX
 
 
 @dataclass
-class DamianoFX:
+class DamianoFX(_CallableFX):
     """Expressive stereo spatial/delay processor (``danja/downspout`` ``damiano``, MIT)."""
 
     delay_ms: float = 145.0
@@ -1589,6 +1430,3 @@ class DamianoFX:
             sample_rate=sr,
         )
         return _blend(dry, wet, self.mix)
-
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)

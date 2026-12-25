@@ -98,61 +98,6 @@ def _pitch_resample_padded(stereo: np.ndarray, semitones: float) -> np.ndarray:
     return out
 
 
-def _soxr_resample_grain(
-    padded_src_cl: np.ndarray,
-    pad: int,
-    src_len: int,
-    src_start: float,
-    eff_len: int,
-    pitch_ratio: float,
-) -> np.ndarray:
-    """Resample a single grain from channel-last reflection-padded float32 audio via `soxr` HQ."""
-    if src_len < 2 or eff_len <= 0:
-        return np.zeros((2, max(0, eff_len)), dtype=np.float32)
-
-    padded_len = padded_src_cl.shape[0]
-    p_start = float(pad) + float(src_start)
-
-    # Unity-pitch fast path: direct slice or 2-tap fractional linear interpolation
-    if abs(pitch_ratio - 1.0) < 1e-4:
-        i0 = math.floor(p_start)
-        frac = p_start - i0
-        i0 = max(0, min(i0, max(0, padded_len - eff_len)))
-        if frac < 1e-4 or i0 + eff_len >= padded_len:
-            seg = padded_src_cl[i0 : i0 + eff_len]
-            out = np.ascontiguousarray(seg.T, dtype=np.float32)
-        else:
-            s0 = padded_src_cl[i0 : i0 + eff_len]
-            s1 = padded_src_cl[i0 + 1 : i0 + 1 + eff_len]
-            w0 = np.float32(1.0 - frac)
-            w1 = np.float32(frac)
-            out = np.ascontiguousarray((s0 * w0 + s1 * w1).T, dtype=np.float32)
-        if out.shape[1] < eff_len:
-            out = np.pad(out, ((0, 0), (0, eff_len - out.shape[1])), mode="edge")
-        return out
-
-    guard = min(pad, max(16, math.ceil(32.0 * pitch_ratio)))
-    in_span = eff_len * pitch_ratio
-    seg_start = max(0, math.floor(p_start) - guard)
-    seg_end = min(padded_len, math.ceil(p_start + in_span) + guard + 2)
-    seg_cl = padded_src_cl[seg_start:seg_end]
-    if seg_cl.shape[0] < 2:
-        return np.zeros((2, eff_len), dtype=np.float32)
-
-    src_rate = max(1.0, float(SAMPLE_RATE) * pitch_ratio)
-    out_cl = soxr.resample(seg_cl, src_rate, float(SAMPLE_RATE), quality="HQ")
-    out_offset = max(0, round((p_start - seg_start) / pitch_ratio))
-    if out_cl.shape[0] == 0:
-        return np.zeros((2, eff_len), dtype=np.float32)
-    if out_offset >= out_cl.shape[0]:
-        out_offset = max(0, out_cl.shape[0] - eff_len)
-    sliced = out_cl[out_offset : out_offset + eff_len]
-    out = np.ascontiguousarray(sliced.T, dtype=np.float32)
-    if out.shape[1] < eff_len:
-        out = np.pad(out, ((0, 0), (0, eff_len - out.shape[1])), mode="edge")
-    return out
-
-
 def _soft_knee_ceiling(arr: np.ndarray) -> np.ndarray:
     """Apply smooth tanh soft-knee limiting above 0.8 magnitude."""
     mag = np.abs(arr)
@@ -407,7 +352,6 @@ class GranularSynth(ExpressiveInstrumentMixin):
         self.glide_ms: float = max(0.0, float(glide_ms))
         self._pitch_cache: OrderedDict[float, np.ndarray] = OrderedDict()
         self._pitch_cache_source_ref: np.ndarray | None = self.buffer.data
-        self._padded_src_cl: np.ndarray | None = None
         self._padded_src_cf: np.ndarray | None = None
         self._padded_src_pad: int = 0
         self._padded_src_ref: np.ndarray | None = None
@@ -419,7 +363,6 @@ class GranularSynth(ExpressiveInstrumentMixin):
             self._pitch_cache.clear()
             self._pitch_cache_source_ref = cur_data
         if self._padded_src_ref is not cur_data:
-            self._padded_src_cl = None
             self._padded_src_cf = None
             self._padded_src_pad = 0
             self._padded_src_ref = cur_data
@@ -442,30 +385,8 @@ class GranularSynth(ExpressiveInstrumentMixin):
             else:
                 padded = src
             self._padded_src_cf = np.ascontiguousarray(padded, dtype=np.float32)
-            self._padded_src_cl = np.ascontiguousarray(padded.T, dtype=np.float32)
             self._padded_src_pad = target_pad
         return self._padded_src_cf, self._padded_src_pad
-
-    def _get_padded_source_cl(
-        self, min_pad: int = _SOXR_GRAIN_PAD
-    ) -> tuple[np.ndarray, int]:
-        """Return lazy channel-last reflection-padded float32 source `(M + 2*pad, 2)`."""
-        self._ensure_source_caches_valid()
-        src = self.buffer.data
-        target_pad = min(max(min_pad, _SOXR_GRAIN_PAD), max(0, src.shape[1] - 1))
-        if self._padded_src_cl is None or self._padded_src_pad < target_pad:
-            if target_pad > 0:
-                padded = np.pad(
-                    src,
-                    ((0, 0), (target_pad, target_pad)),
-                    mode="reflect",
-                    reflect_type="odd",
-                )
-            else:
-                padded = src
-            self._padded_src_cl = np.ascontiguousarray(padded.T, dtype=np.float32)
-            self._padded_src_pad = target_pad
-        return self._padded_src_cl, self._padded_src_pad
 
     @classmethod
     def default_parameter_specs(cls) -> dict[str, ParameterSpec]:

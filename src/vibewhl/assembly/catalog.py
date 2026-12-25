@@ -525,6 +525,8 @@ def _build_effect_catalog_snapshot(
     entries: dict[str, dict[str, Any]] = {}
     for name in sorted(FX_STAGE_REGISTRY):
         desc = FX_STAGE_REGISTRY[name]
+        if desc.deprecated and not include_deprecated:
+            continue
         fn = getattr(FXChain, name, None)
         params = _stage_param_meta(fn, desc) if callable(fn) else []
         presets = list(desc.presets)
@@ -534,7 +536,7 @@ def _build_effect_catalog_snapshot(
         tags = list(desc.tags)
         if category == "utility" and name in _EFFECT_TAGS:
             category, tags = _EFFECT_TAGS[name]
-        entries[name] = {
+        entry: dict[str, Any] = {
             "name": name,
             "kind": "fx_chain_stage",
             "category": category,
@@ -551,6 +553,9 @@ def _build_effect_catalog_snapshot(
             "param_aliases": dict(desc.param_aliases),
             "description": desc.description,
         }
+        if desc.deprecated:
+            entry["deprecated"] = True
+        entries[name] = entry
     extras: list[tuple[str, str, Any, list[str]]] = [
         ("master_bus", "mastering", master_bus, []),
         ("transient_shaper", "dynamics", transient_shaper, []),

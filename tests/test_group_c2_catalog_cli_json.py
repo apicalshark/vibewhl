@@ -282,3 +282,20 @@ def test_phase_hotspots_capped_in_none_and_downsampled_modes() -> None:
 
     with pytest.raises(ValueError, match="max_phase_hotspots"):
         report.to_dict(curve_mode="none", max_phase_hotspots=0)
+
+
+def test_catalog_cli_excludes_deprecated_fx_stage_by_default() -> None:
+    runner = CliRunner()
+    res_default = runner.invoke(
+        app, ["catalog", "channel_utility", "--kind", "effects", "--json"]
+    )
+    assert res_default.exit_code == 0, res_default.output
+    data_default = json.loads(res_default.output)
+    assert "channel_utility" not in data_default["effects"]
+
+    res_canonical = runner.invoke(
+        app, ["catalog", "track_utility", "--kind", "effects", "--json"]
+    )
+    assert res_canonical.exit_code == 0, res_canonical.output
+    data_canonical = json.loads(res_canonical.output)
+    assert "track_utility" in data_canonical["effects"]

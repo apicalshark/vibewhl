@@ -70,6 +70,8 @@ _DEPRECATED_FXCHAIN_ALIAS_TARGETS: dict[str, str] = {
     "modulate": "modulate_param",
     "add_param_modulation": "modulate_param",
     "automate_param": "modulate_param",
+    "channel_utility": "track_utility",
+    "add_plugin": "add_processor",
 }
 _DEPRECATED_FXCHAIN_ALIASES: frozenset[str] = (
     StageChainMixin._DEPRECATED_ALIASES | frozenset(_DEPRECATED_FXCHAIN_ALIAS_TARGETS)
@@ -531,7 +533,9 @@ FXChain.mid_side = _DualStageDescriptor(  # type: ignore[attr-defined]
 _wrap_stage_methods(FXChain)
 _register_builtin_stages()
 
-ALLOWED_PRESET_STAGES: frozenset[str] = frozenset(FX_STAGE_REGISTRY)
+ALLOWED_PRESET_STAGES: frozenset[str] = frozenset(
+    name for name, desc in FX_STAGE_REGISTRY.items() if not desc.deprecated
+)
 SUPPORTED_FX_STAGES: frozenset[str] = ALLOWED_PRESET_STAGES
 
 _register_fx_stage_validator(_validate_fx_stage_spec)

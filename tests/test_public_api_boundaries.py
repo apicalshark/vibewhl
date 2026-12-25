@@ -508,3 +508,44 @@ def test_deprecated_facade_aliases_hidden_from_all_and_catalog() -> None:
     transcription_refs = set(subsystem_catalog()["transcription"]["symbols"])
     assert "vibewhl.core.musical_analysis.transcribe_melody" not in transcription_refs
     assert "vibewhl.core.musical_analysis.transcribe_drums" not in transcription_refs
+
+
+def test_deprecated_module_exports_hidden_from_all_and_dir_but_still_importable() -> (
+    None
+):
+    import vibewhl.assembly.workflow as assembly_workflow
+    import vibewhl.core.midi_fx as midi_fx_mod
+    import vibewhl.core.workflow as core_workflow
+    from vibewhl.core import musical_analysis
+    from vibewhl.fx import studio_chains
+
+    humanize_attr = "humanize_notes"
+    canonical_humanize = getattr(midi_fx_mod, humanize_attr)
+    for mod in (core_workflow, assembly_workflow):
+        assert humanize_attr not in mod.__all__
+        assert humanize_attr not in dir(mod)
+        assert humanize_attr not in vars(mod)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", DeprecationWarning)
+            resolved = getattr(mod, humanize_attr)
+        assert resolved is canonical_humanize
+        assert caught == []
+        assert humanize_attr not in vars(mod)
+
+    for sym in (
+        "audio_to_midi",
+        "transcribe_drums",
+        "transcribe_harmony",
+        "transcribe_melody",
+    ):
+        assert sym not in musical_analysis.__all__
+        assert sym not in dir(musical_analysis)
+        assert callable(getattr(musical_analysis, sym))
+
+    assert "CHANNEL_CHAIN_PRESETS" not in studio_chains.__all__
+    assert "get_channel_chain" not in studio_chains.__all__
+    assert "CHANNEL_CHAIN_PRESETS" not in dir(studio_chains)
+    assert "get_channel_chain" not in dir(studio_chains)
+    assert callable(studio_chains.get_channel_chain)
+    with pytest.warns(DeprecationWarning, match="TRACK_CHAIN_PRESETS"):
+        assert studio_chains.CHANNEL_CHAIN_PRESETS is studio_chains.TRACK_CHAIN_PRESETS

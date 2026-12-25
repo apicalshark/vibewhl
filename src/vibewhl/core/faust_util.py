@@ -9,6 +9,7 @@ from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -136,7 +137,7 @@ def make_faust_processor_quiet(engine: Any, name: str) -> Any:
             return engine.make_faust_processor(name)
 
         try:
-            with open(os.devnull, "w", encoding="utf-8") as devnull:
+            with Path(os.devnull).open("w", encoding="utf-8") as devnull:
                 os.dup2(devnull.fileno(), 2)
                 return engine.make_faust_processor(name)
         finally:

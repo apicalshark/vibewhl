@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -54,6 +55,38 @@ class RenderPlan:
     section_preroll_beats: float = 0.0
 
 
+_UNSET_MIX_SUBTYPE: Any = object()
+
+
+def resolve_mix_subtype_alias(
+    mix_subtype: Any,
+    wav_subtype: str | None,
+    *,
+    default: str = "PCM_24",
+    stacklevel: int = 3,
+) -> str:
+    """Resolve ``mix_subtype`` vs deprecated ``wav_subtype`` alias."""
+    if wav_subtype is None:
+        return default if mix_subtype is _UNSET_MIX_SUBTYPE else str(mix_subtype)
+    warnings.warn(
+        "wav_subtype is deprecated and will be removed in v0.4.0; "
+        "use mix_subtype instead.",
+        DeprecationWarning,
+        stacklevel=stacklevel,
+    )
+    if (
+        mix_subtype is not _UNSET_MIX_SUBTYPE
+        and str(mix_subtype).upper() != str(wav_subtype).upper()
+    ):
+        raise ParameterValidationError(
+            f"Conflicting mix_subtype={mix_subtype!r} and deprecated "
+            f"wav_subtype={wav_subtype!r}; pass only mix_subtype.",
+            parameter="wav_subtype",
+            value=wav_subtype,
+        )
+    return str(wav_subtype)
+
+
 def validate_session_preflight_fields(
     session: Any,
     report: ValidationReport,
@@ -63,9 +96,6 @@ def validate_session_preflight_fields(
     delivery_preset: str | DeliveryPreset | None = None,
     mix_subtype: str = "PCM_24",
     stem_subtype: str = "PCM_24",
-    wav_subtype: str | None = None,
-    dither: DitherMode = "auto",
-    clip_guard: ClipGuard = "warn",
     save_bus_stems: bool | Sequence[str] = False,
     preserve_tail: bool = False,
     tail_mode: TailMode | None = None,
@@ -145,9 +175,8 @@ def validate_session_preflight_fields(
                 )
 
     # 4. WAV subtypes
-    eff_mix_subtype = wav_subtype if wav_subtype is not None else mix_subtype
     for label, sub in (
-        ("mix_subtype", eff_mix_subtype),
+        ("mix_subtype", mix_subtype),
         ("stem_subtype", stem_subtype),
     ):
         if (
@@ -427,7 +456,6 @@ def resolve_render_plan(
     save_bus_stems: bool | Sequence[str] = False,
     mix_subtype: str = "PCM_24",
     stem_subtype: str = "PCM_24",
-    wav_subtype: str | None = None,
     dither: DitherMode = "auto",
     clip_guard: ClipGuard = "warn",
     preserve_tail: bool = False,
@@ -464,7 +492,7 @@ def resolve_render_plan(
     effective_post = (
         post_master_fx if post_master_fx is not None else session.post_master_fx
     )
-    eff_mix_subtype = wav_subtype if wav_subtype is not None else mix_subtype
+    eff_mix_subtype = mix_subtype
     norm_dither = normalize_dither_mode(dither)
     norm_bus_stems: bool | tuple[str, ...]
     if isinstance(save_bus_stems, str):

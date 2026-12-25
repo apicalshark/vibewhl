@@ -143,24 +143,6 @@ def _noise_shape_channel_stateful(
     )
 
 
-def _noise_shape_channel(
-    scaled_x: np.ndarray,
-    tpdf_lsb: np.ndarray,
-    lo_int: float,
-    hi_int: float,
-) -> np.ndarray:
-    """Apply 2nd-order high-pass error-feedback noise shaping in LSB units.
-
-    Uses NTF(z) = (1 - z^-1)(1 - 0.5 z^-1) = 1 - 1.5 z^-1 + 0.5 z^-2, which
-    places a double zero at DC/low-mid frequencies and pushes quantization noise
-    toward Nyquist while remaining unconditionally stable.
-    """
-    out, _, _ = _noise_shape_channel_stateful(
-        scaled_x, tpdf_lsb, lo_int, hi_int, 0.0, 0.0
-    )
-    return out
-
-
 def apply_dither(
     data: np.ndarray,
     *,

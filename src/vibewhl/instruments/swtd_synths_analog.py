@@ -1465,9 +1465,7 @@ class HeulsuseSynth(_SwtdSynthBase):
 # ---------------------------------------------------------------------------
 
 
-def _chip_osc(
-    chip: str, phase: np.ndarray, rune: float, rng: np.random.Generator
-) -> np.ndarray:
+def _chip_osc(chip: str, phase: np.ndarray, rune: float) -> np.ndarray:
     """Port of ``dsp/Chips.h`` & ``dsp/chip_core.c`` 16 retro sound chip generators."""
     p = np.remainder(phase, 1.0)
     r = float(np.clip(rune, 0.0, 1.0))
@@ -1592,7 +1590,6 @@ class GargoyleSynth(_SwtdSynthBase):
             release_s=self.release_s,
         )
         out = np.zeros((2, total_samples), dtype=np.float64)
-        rng = np.random.default_rng(self.seed)
         for note in notes:
             start, gate, n = self._note_window(note, tl, self.release_s)
             if n <= 0 or start >= total_samples:
@@ -1602,8 +1599,8 @@ class GargoyleSynth(_SwtdSynthBase):
             t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
             wander = 1.0 + 0.012 * self.melt * np.sin(2.0 * math.pi * 0.7 * t)
             ph = np.cumsum(freq * wander) / float(SAMPLE_RATE)
-            wa = _chip_osc(self.chip_a, ph, self.rune, rng)
-            wb = _chip_osc(self.chip_b, ph * 1.003, 1.0 - self.rune * 0.5, rng)
+            wa = _chip_osc(self.chip_a, ph, self.rune)
+            wb = _chip_osc(self.chip_b, ph * 1.003, 1.0 - self.rune * 0.5)
             raw = (1.0 - self.quest) * wa + self.quest * wb
             crushed = _bitcrush(
                 raw, bits=self.bits, rate_div=1 + round(self.melt * 3.0)

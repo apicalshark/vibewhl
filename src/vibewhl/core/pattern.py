@@ -17,6 +17,7 @@ from typing import Any, Literal
 
 import numpy as np
 
+from vibewhl.core._midi_helpers import resolve_key
 from vibewhl.core.errors import (
     LookupValidationError,
     ParameterValidationError,
@@ -763,13 +764,7 @@ class Pattern:
 
     @staticmethod
     def _coerce_key(key: Key | str, mode: str = "major") -> Key:
-        if isinstance(key, Key):
-            return key
-        raw = str(key).strip()
-        parts = raw.split(None, 1)
-        if len(parts) == 2:
-            return Key(parts[0], parts[1])
-        return Key(raw, mode)
+        return resolve_key(key, mode)
 
     @staticmethod
     def _scale_pitches_for_key(k: Key) -> list[int]:

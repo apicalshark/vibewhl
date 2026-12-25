@@ -32,7 +32,20 @@ from typing import Any, ClassVar, Literal, overload
 import numpy as np
 
 from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.dsp import (
+    fractional_delay_line,
+    one_pole_highpass,
+    one_pole_lowpass,
+    pitch_shift_overlap_add,
+)
 from vibewhl.core.errors import ParameterValidationError
+from vibewhl.fx._ecosystem_base import (
+    _blend,
+    _CallableFX,
+)
+from vibewhl.fx._ecosystem_base import _sanitize_stereo as _sanitize
+from vibewhl.fx._ecosystem_base import _validate_choice as _val_choice
+from vibewhl.fx._ecosystem_base import _validate_finite as _val_finite
 
 __all__ = [
     "BANDSALAT_PRESETS",
@@ -129,68 +142,16 @@ SCHATTENMANN_PRESETS: tuple[str, ...] = (
 # ------------------------------------------------------------------ Shared Helpers
 
 
-def _val_finite(
-    name: str, value: float, lo: float | None = None, hi: float | None = None
-) -> float:
-    val = float(value)
-    if not math.isfinite(val):
-        raise ParameterValidationError(
-            f"{name} must be finite, got {value!r}",
-            code="invalid_fx_parameter",
-        )
-    if lo is not None and val < lo:
-        raise ParameterValidationError(
-            f"{name} must be >= {lo}, got {val}",
-            code="invalid_fx_parameter",
-        )
-    if hi is not None and val > hi:
-        raise ParameterValidationError(
-            f"{name} must be <= {hi}, got {val}",
-            code="invalid_fx_parameter",
-        )
-    return val
-
-
-def _val_choice(name: str, value: str, choices: tuple[str, ...]) -> str:
-    norm = str(value).strip().lower().replace(" ", "_").replace("-", "_")
-    if norm not in choices:
-        raise ParameterValidationError(
-            f"{name} must be one of {choices}, got {value!r}",
-            code="invalid_fx_parameter",
-        )
-    return norm
-
-
-def _sanitize(data: np.ndarray) -> np.ndarray:
-    arr = np.asarray(data, dtype=np.float32)
-    arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
-    return np.ascontiguousarray(arr, dtype=np.float32)
-
-
-def _blend(dry: np.ndarray, wet: np.ndarray, mix: float) -> AudioBuffer:
-    m = float(np.clip(mix, 0.0, 1.0))
-    return AudioBuffer(_sanitize((1.0 - m) * dry + m * wet))
-
-
 def _db_to_lin(db: float) -> float:
     return float(10.0 ** (float(db) / 20.0))
 
 
 def _lp1(x: np.ndarray, cutoff_hz: float, sr: int) -> np.ndarray:
-    from scipy.signal import lfilter
-
-    fc = float(np.clip(cutoff_hz, 15.0, 0.45 * sr))
-    a = math.exp(-2.0 * math.pi * fc / float(sr))
-    return lfilter(
-        np.array([1.0 - a], dtype=np.float64),
-        np.array([1.0, -a], dtype=np.float64),
-        x.astype(np.float64),
-        axis=-1,
-    ).astype(np.float32)
+    return one_pole_lowpass(x, cutoff_hz, sr, min_cutoff_hz=15.0)
 
 
 def _hp1(x: np.ndarray, cutoff_hz: float, sr: int) -> np.ndarray:
-    return (x - _lp1(x, cutoff_hz, sr)).astype(np.float32)
+    return one_pole_highpass(x, cutoff_hz, sr, min_cutoff_hz=15.0)
 
 
 def _biquad_peak(
@@ -293,15 +254,7 @@ def _tilt_eq(
 
 
 def _frac_delay_line(x: np.ndarray, delay_samples: np.ndarray) -> np.ndarray:
-    n = x.shape[-1]
-    idx = np.arange(n, dtype=np.float64) - np.asarray(delay_samples, dtype=np.float64)
-    i0 = np.floor(idx).astype(np.int64)
-    frac = (idx - i0).astype(np.float32)
-    valid0 = (i0 >= 0) & (i0 < n)
-    valid1 = (i0 + 1 >= 0) & (i0 + 1 < n)
-    s0 = np.where(valid0, x[np.clip(i0, 0, n - 1)], 0.0)
-    s1 = np.where(valid1, x[np.clip(i0 + 1, 0, n - 1)], 0.0)
-    return (s0 * (1.0 - frac) + s1 * frac).astype(np.float32)
+    return fractional_delay_line(x, delay_samples, frac_dtype=np.float32)
 
 
 def _fdn_reverb(
@@ -375,39 +328,25 @@ def _fdn_reverb(
 
 
 def _pitch_shift_resample(x: np.ndarray, ratio: float) -> np.ndarray:
-    """Deterministic time-preserving pitch shift via windowed overlap-add resampling."""
-    n = x.shape[-1]
-    if n < 64 or abs(ratio - 1.0) < 1e-3:
-        return x.astype(np.float32, copy=True)
-    grain = min(2048, max(256, n // 4))
-    hop = grain // 4
-    win = np.hanning(grain).astype(np.float32)
-    out = np.zeros_like(x, dtype=np.float32)
-    norm = np.zeros(n, dtype=np.float32)
-    grid = np.linspace(0.0, grain - 1.0, grain, dtype=np.float64) * ratio
-    for pos in range(0, n, hop):
-        end = min(n, pos + grain)
-        length = end - pos
-        if length < 16:
-            break
-        src_idx = pos + grid[:length]
-        i0 = np.floor(src_idx).astype(np.int64)
-        frac = (src_idx - i0).astype(np.float32)
-        i0c = np.clip(i0, 0, n - 1)
-        i1c = np.clip(i0 + 1, 0, n - 1)
-        w = win[:length]
-        for ch in range(x.shape[0]):
-            seg = x[ch, i0c] * (1.0 - frac) + x[ch, i1c] * frac
-            out[ch, pos:end] += seg * w
-        norm[pos:end] += w
-    return (out / np.maximum(norm, 1e-4)).astype(np.float32)
+    return pitch_shift_overlap_add(
+        x,
+        ratio=ratio,
+        grain_size=2048,
+        min_grain=256,
+        min_samples=64,
+        norm_floor=1e-4,
+        work_dtype=np.float32,
+        min_chunk_len=16,
+        power_of_two_grain=False,
+        ratio_tol=1e-3,
+    )
 
 
 # ------------------------------------------------------------------ 1. KornkreisFX
 
 
 @dataclass
-class KornkreisFX:
+class KornkreisFX(_CallableFX):
     """KORNKREIS: 64-grain granular cloud with octave beam, bloom room, and abduct freeze."""
 
     size_ms: float = 220.0
@@ -552,15 +491,12 @@ class KornkreisFX:
             cloud = cloud + self.bloom * 0.75 * room
         return _blend(x, cloud, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ------------------------------------------------------------------ 2. SchallRaumFX
 
 
 @dataclass
-class SchallRaumFX:
+class SchallRaumFX(_CallableFX):
     """SCHALL-RAUM: stereo algorithmic shimmer hall with harmonic exciter and output compressor."""
 
     pre_low: float = 0.15
@@ -733,15 +669,12 @@ class SchallRaumFX:
         out = _blend(dry_ref, wet, self.mix)
         return AudioBuffer(_sanitize(out.data * _db_to_lin(self.output_db)))
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ------------------------------------------------------------------ 3. ReplikantFX
 
 
 @dataclass
-class ReplikantFX:
+class ReplikantFX(_CallableFX):
     """REPLIKANT: dual stereo BBD analog delay with smog diffuser, lifespan aging, and ducking."""
 
     time_l_ms: float = 420.0
@@ -947,15 +880,12 @@ class ReplikantFX:
         )
         return _blend(x, wet_sat, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ------------------------------------------------------------------ 4. TimezoneFX
 
 
 @dataclass
-class TimezoneFX:
+class TimezoneFX(_CallableFX):
     """TIMEZONE: 5-era morphing stereo reverb (plate/hall/cosmic) with travel, breathe, and dive."""
 
     morph: float = 0.5
@@ -1158,15 +1088,12 @@ class TimezoneFX:
 
         return _blend(dry_ref, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ------------------------------------------------------------------ 5. SchlafwagenFX
 
 
 @dataclass
-class SchlafwagenFX:
+class SchlafwagenFX(_CallableFX):
     """SCHLAFWAGEN: slow 2-stage memory opto compressor (LA-2A-style) with post-tube stage."""
 
     peak: float = 0.45
@@ -1288,15 +1215,12 @@ class SchlafwagenFX:
             return AudioBuffer(_sanitize(dc_block(blended.data, sample_rate=sr)))
         return _blend(x, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ------------------------------------------------------------------ 6. BandsalatFX
 
 
 @dataclass
-class BandsalatFX:
+class BandsalatFX(_CallableFX):
     """BANDSALAT: degraded tape machine with wow, flutter, dropouts, gated hiss, age, and crunch."""
 
     wow: float = 0.3
@@ -1442,15 +1366,12 @@ class BandsalatFX:
 
         return _blend(x, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ------------------------------------------------------------------ 7. TiefgarageFX
 
 
 @dataclass
-class TiefgarageFX:
+class TiefgarageFX(_CallableFX):
     """TIEFGARAGE: zero-crossing-locked sub-octave and two-octave-down sine generator."""
 
     sub: float = 0.5
@@ -1564,15 +1485,12 @@ class TiefgarageFX:
         wet = wet * _db_to_lin(self.output_db)
         return _blend(x, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ------------------------------------------------------------------ 8. BreitwandFX
 
 
 @dataclass
-class BreitwandFX:
+class BreitwandFX(_CallableFX):
     """BREITWAND: 4-band phase-decorrelated mono-safe stereo widener."""
 
     low: float = 1.0
@@ -1662,15 +1580,12 @@ class BreitwandFX:
 
         return AudioBuffer(_sanitize(out * _db_to_lin(self.output_db)))
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ------------------------------------------------------------------ 9. DoppelgaengerFX
 
 
 @dataclass
-class DoppelgaengerFX:
+class DoppelgaengerFX(_CallableFX):
     """DOPPELGAENGER: 4-voice/side string-machine ensemble chorus with slow/fast LFOs & drift."""
 
     double: float = 0.5
@@ -1774,15 +1689,12 @@ class DoppelgaengerFX:
         wet = x + ens
         return _blend(x, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ------------------------------------------------------------------ 10. KarussellFX
 
 
 @dataclass
-class KarussellFX:
+class KarussellFX(_CallableFX):
     """KARUSSELL: dual 8-stage all-pass phaser + 0.2-7 ms stereo flanger in quadrature."""
 
     speeda_hz: float = 0.31
@@ -1917,15 +1829,12 @@ class KarussellFX:
         )
         return _blend(x, wet_sat, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ------------------------------------------------------------------ 11. SchluckaufFX
 
 
 @dataclass
-class SchluckaufFX:
+class SchluckaufFX(_CallableFX):
     """SCHLUCKAUF: beat-synced deterministic stutter, reverse, and tape-stop glitch processor."""
 
     slice_div: str = "1/16"
@@ -2086,15 +1995,12 @@ class SchluckaufFX:
 
         return _blend(x, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ------------------------------------------------------------------ 12. GlanzstueckFX
 
 
 @dataclass
-class GlanzstueckFX:
+class GlanzstueckFX(_CallableFX):
     """GLANZSTUECK: clean multi-band detail lifter and harmonic exciter (warmth, presence, air)."""
 
     shine: float = 0.5
@@ -2199,15 +2105,12 @@ class GlanzstueckFX:
         exc = np.stack([mid + side, mid - side], axis=0)
         return AudioBuffer(_sanitize(x + self.mix * exc))
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ------------------------------------------------------------------ 13. SchattenmannFX
 
 
 @dataclass
-class SchattenmannFX:
+class SchattenmannFX(_CallableFX):
     """SCHATTENMANN: McLeod-Wyvill NSDF pitch-following peaking EQ on fundamental or harmonics."""
 
     gain_db: float = 5.0
@@ -2357,6 +2260,3 @@ class SchattenmannFX:
         q = math.sqrt(2.0**self.width) / max(1e-4, (2.0**self.width) - 1.0)
         wet = _biquad_peak(x, target_hz, q, self.gain_db, sr)
         return _blend(x, wet, self.mix)
-
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)

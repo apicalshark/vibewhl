@@ -111,6 +111,7 @@ vibewhl/
 │   │   ├── _denormal.py            # Subnormal flush & anti-denormal safety helpers
 │   │   ├── _loudness.py            # Loudness measurement (`measure_integrated_lufs_array`, `measure_true_peak_dbtp`) & ITU-R BS.1770 helpers
 │   │   ├── _m4a.py                 # Optional host ffmpeg M4A encoding/validation helpers (ADR 0012)
+│   │   ├── _midi_helpers.py        # Shared MIDI FX leaf helpers (`bjorklund_pattern`, `clamp_pitch`, `clamp_velocity`, `resolve_key`, callable processor mixins)
 │   │   ├── _rack_primitives.py     # Shared macro-mapping and zone crossfade helpers for instrument & audio effect racks
 │   │   ├── _suggestions.py         # Core fuzzy-match suggestion formatter
 │   │   ├── _tagging.py             # Pure-Python `mutagen` container tag & cover-art adapter (WAV/FLAC/MP3/OGG/AIFF/M4A)
@@ -157,7 +158,8 @@ vibewhl/
 │   │   ├── _preset_validation.py   # Layer 2 preset source/path-gate validation (`_validate_preset_paths`, `_validate_preset_source`)
 │   │   └── {_faust_stereo,_sample_index,_tuning,_voice_mod,_wavetable_bank}.py  # Internal stereo Faust, sample index, tuning, voice modulation, and multi-frame wavetable bank helpers
 │   ├── fx/                         # Layer 2: studio effects, restoration, spatial, spectral, routing, mastering, and FX preset builders
-│   │   ├── chain.py                # Chainable Pedalboard wrapper + Faust split-band de-esser (297 cataloged FX stages) across 117 `FX_STAGE_REGISTRY` stages
+│   │   ├── chain.py                # Chainable Pedalboard wrapper + Faust split-band de-esser (296 cataloged FX stages) across 117 `FX_STAGE_REGISTRY` stages
+│   │   ├── _ecosystem_base.py      # Shared ecosystem FX parameter validation, stereo sanitization, wet/dry blend, and `_CallableFX` base mixin
 │   │   ├── aquanode_reverb_delay.py # 15 clean-room Aquanode reverbs, delays & time-stretch FX (`AquatonReverb`, `BloomReverb`, `SmoothHall`, `ShimmerReverb`, `SpringerReverb`, `SpringTank`, `ADelaySR`, `DubEcho`, `TapeEcho`, `MultibandDelay`, `FreeDelay`, `BeatRepeat`, `BeatStretcher`, `AudioStretcher`, `ChorusVerb83`)
 │   │   ├── aquanode_filters_eq.py  # 22 clean-room Aquanode filters, EQs, resonators & convolution FX (`BandpassModulator`, `AutoMorphEQ`, `FlowEQ`, `FullFilter`, `PlayableEQ`, `PitchControlEQ`, `PitchLockFilter`, `CenterComb`, `CombFilterStereo`, `EqualLoudness`, `FilterTableEQ`, `Graphic7EQ`, `ProgramEQ`, `ResonanceSuppressor`, `WarmLadder`, `AquaFilter`, `PanFilter`, `ResonateBank`, `ModalBody`, `CepstralIR`, `IRConvolve`, `IRForge`)
 │   │   ├── aquanode_mod_dynamics.py # 32 clean-room Aquanode distortion, modulation, glitch, vocoder, dynamics, utility & pitch FX (`ClipPreserve`, `SplineFolder`, `NyquistFolder`, `ClipFold`, `SRReduce`, `NoiseExciter`, `LiquidChorus`, `AquaChorus`, `PhorestPhaser`, `StereoPhaser`, `Circulator`, `Ensemble`, `Rotary`, `TapeWobble`, `TapElectric`, `QuadratureStereo`, `TapeStop`, `Stutter`, `Reverser`, `TranceGate`, `VocodeBank`, `AlphaBetaFX`, `VitaFX`, `AnyFM`, `FETComp`, `OptoComp`, `ThreeBandComp`, `SidechainComp`, `PrecisionUtility`, `BandSplitter`, `SineRetuner`, `LivePitchFormant`)
@@ -196,7 +198,7 @@ vibewhl/
 │       ├── session.py              # Session (`trim_db`/`fader_db`, `replace_track`, `remove_track`, `Session.validate()`, `Session.inspect()`, `Session.inspect_text()`, `list_targets()`), Track, Bus -> Render Bundle
 │       ├── dawproject.py           # Pure-Python `.dawproject` v1.0 XML/ZIP import and export
 │       ├── rpp.py                  # Pure-Python bidirectional REAPER `.rpp` ASCII project import and export
-│       ├── catalog.py              # `instrument_catalog()` (190 instruments), `effect_catalog()` (297 FX stages), `midi_fx_catalog()` (58 stages), `subsystem_catalog()`, `studio_catalog()`, `CatalogRegistry`
+│       ├── catalog.py              # `instrument_catalog()` (190 instruments), `effect_catalog()` (296 FX stages), `midi_fx_catalog()` (58 stages), `subsystem_catalog()`, `studio_catalog()`, `CatalogRegistry`
 │       ├── aquanode_palettes.py    # Curated Aquatic, Ambient, Dub & Colorbass studio palettes (`AQUANODE_PALETTES`, `AquanodePalette`, `get_aquanode_palette`, `list_aquanode_palettes`)
 │       ├── registry.py             # `InstrumentRegistry` & `get_instrument_registry()`
 │       ├── presets.py              # Multi-instrument `build_instrument_from_preset()` and preset assembly helpers

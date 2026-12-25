@@ -103,20 +103,25 @@ __all__ = [
     "apply_pitch_bend_resample",
     "apply_tail_fade_out",
     "asymmetric_smooth_axis1",
+    "convolve_stereo_ir",
     "damped_fdn_comb_1d",
     "dc_block",
     "estimate_delay_tail_sec",
     "feedback_comb_1d",
     "flush_subnormals",
     "fractional_comb_filter",
+    "fractional_delay_line",
     "istft_stereo_f32",
     "karplus_strong_waveguide",
     "measure_true_peak_dbtp",
     "normalize_stereo_array",
+    "one_pole_highpass",
+    "one_pole_lowpass",
     "oversample_pad_length",
     "oversampled_process",
     "oversampled_saturate",
     "pad_dry_to_length",
+    "pitch_shift_overlap_add",
     "polyblep_hard_sync_saw_os",
     "polyblep_pulse_os",
     "polyblep_saw_os",
@@ -2419,3 +2424,151 @@ def polyblep_hard_sync_saw_os(
         dtype=np.float64,
     )
     return _decimate_os_1d(raw, n, factor, sample_rate)
+
+
+def one_pole_lowpass(
+    x: np.ndarray,
+    cutoff_hz: float,
+    sr: int = SAMPLE_RATE,
+    *,
+    min_cutoff_hz: float = 20.0,
+) -> np.ndarray:
+    """One-pole exponential low-pass filter along the last axis (float32 output)."""
+    from scipy.signal import lfilter
+
+    fc = float(np.clip(cutoff_hz, min_cutoff_hz, 0.45 * sr))
+    a = math.exp(-2.0 * math.pi * fc / float(sr))
+    b = np.array([1.0 - a], dtype=np.float64)
+    a_coef = np.array([1.0, -a], dtype=np.float64)
+    return lfilter(b, a_coef, np.asarray(x, dtype=np.float64), axis=-1).astype(
+        np.float32
+    )
+
+
+def one_pole_highpass(
+    x: np.ndarray,
+    cutoff_hz: float,
+    sr: int = SAMPLE_RATE,
+    *,
+    min_cutoff_hz: float = 20.0,
+) -> np.ndarray:
+    """Complementary one-pole high-pass filter along the last axis (float32 output)."""
+    return (x - one_pole_lowpass(x, cutoff_hz, sr, min_cutoff_hz=min_cutoff_hz)).astype(
+        np.float32
+    )
+
+
+def fractional_delay_line(
+    x: np.ndarray,
+    delay_samples: float | np.ndarray,
+    *,
+    frac_dtype: Any = np.float64,
+    output_dtype: Any = np.float32,
+) -> np.ndarray:
+    """Vectorized linear-interpolated fractional delay line on 1-D ``(N,)`` or 2-D ``(C, N)`` audio."""
+    n = x.shape[-1]
+    if n == 0:
+        return np.zeros_like(x, dtype=output_dtype)
+    idx = np.arange(n, dtype=np.float64) - np.asarray(delay_samples, dtype=np.float64)
+    i0 = np.floor(idx).astype(np.int64)
+    frac = (idx - i0).astype(frac_dtype, copy=False)
+    valid0 = (i0 >= 0) & (i0 < n)
+    valid1 = (i0 + 1 >= 0) & (i0 + 1 < n)
+    c0 = np.clip(i0, 0, n - 1)
+    c1 = np.clip(i0 + 1, 0, n - 1)
+    if x.ndim == 1:
+        y0 = np.where(valid0, x[c0], 0.0)
+        y1 = np.where(valid1, x[c1], 0.0)
+        return ((1.0 - frac) * y0 + frac * y1).astype(output_dtype, copy=False)
+    out = np.zeros_like(x, dtype=output_dtype)
+    for ch in range(x.shape[0]):
+        y0 = np.where(valid0, x[ch, c0], 0.0)
+        y1 = np.where(valid1, x[ch, c1], 0.0)
+        out[ch] = ((1.0 - frac) * y0 + frac * y1).astype(output_dtype, copy=False)
+    return out
+
+
+def pitch_shift_overlap_add(
+    x: np.ndarray,
+    *,
+    semitones: float | None = None,
+    ratio: float | None = None,
+    grain_size: int = 2048,
+    min_grain: int = 256,
+    min_samples: int = 16,
+    norm_floor: float = 1e-6,
+    work_dtype: Any = np.float64,
+    min_chunk_len: int = 0,
+    power_of_two_grain: bool = True,
+    ratio_tol: float = 1e-4,
+) -> np.ndarray:
+    """Deterministic time-preserving granular overlap-add pitch shift on 1-D or 2-D audio."""
+    n = x.shape[-1]
+    if ratio is not None:
+        r = float(ratio)
+        if n < min_samples or abs(r - 1.0) < ratio_tol:
+            return x.astype(np.float32, copy=True)
+    else:
+        st = 0.0 if semitones is None else float(semitones)
+        if n < min_samples or abs(st) < ratio_tol:
+            return x.astype(np.float32, copy=True)
+        r = 2.0 ** (st / 12.0)
+
+    if power_of_two_grain:
+        grain = min(
+            int(grain_size),
+            max(int(min_grain), 1 << int(math.log2(max(int(min_grain), n // 4)))),
+        )
+    else:
+        grain = min(int(grain_size), max(int(min_grain), n // 4))
+    hop = max(32, grain // 4)
+    win = np.hanning(grain).astype(work_dtype)
+    is_1d = x.ndim == 1
+    arr = x[np.newaxis, :] if is_1d else x
+    out = np.zeros_like(arr, dtype=work_dtype)
+    norm = np.zeros(n, dtype=work_dtype)
+    grid = np.arange(grain, dtype=np.float64) * r
+    for pos in range(0, n, hop):
+        end = min(n, pos + grain)
+        length = end - pos
+        if min_chunk_len > 0 and length < min_chunk_len:
+            break
+        src_idx = np.clip(pos + grid[:length], 0.0, float(n - 1))
+        i0 = np.floor(src_idx).astype(np.int64)
+        i1 = np.minimum(i0 + 1, n - 1)
+        f = (src_idx - i0).astype(work_dtype, copy=False)
+        w = win[:length]
+        for ch in range(arr.shape[0]):
+            seg = (1.0 - f) * arr[ch, i0] + f * arr[ch, i1]
+            out[ch, pos:end] += seg * w
+        norm[pos:end] += w
+    norm = np.maximum(norm, work_dtype(norm_floor))
+    res = (out / norm[np.newaxis, :]).astype(np.float32)
+    return res[0] if is_1d else res
+
+
+def convolve_stereo_ir(
+    dry: np.ndarray,
+    ir: np.ndarray,
+    *,
+    out_len: int | None = None,
+    apply_fade: bool = False,
+    sr: int = SAMPLE_RATE,
+    fade_ms: float = 20.0,
+) -> np.ndarray:
+    """FFT-convolve stereo ``dry`` with stereo ``ir``, optionally applying a tail fade-out."""
+    from scipy.signal import fftconvolve
+
+    n = dry.shape[1]
+    target_n = n if out_len is None else max(1, int(out_len))
+    full_n = n + max(0, ir.shape[1] - 1)
+    out = np.zeros((2, target_n), dtype=np.float32)
+    for ch in range(2):
+        conv = fftconvolve(
+            dry[ch].astype(np.float64), ir[ch].astype(np.float64), mode="full"
+        )
+        take = min(target_n, conv.shape[0])
+        out[ch, :take] = conv[:take].astype(np.float32)
+    if apply_fade and target_n < full_n:
+        out = apply_tail_fade_out(out, sample_rate=sr, fade_ms=fade_ms)
+    return out

@@ -12,7 +12,18 @@ from dataclasses import dataclass
 import numpy as np
 
 from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.dsp import fractional_delay_line as _frac_delay
+from vibewhl.core.dsp import (
+    one_pole_highpass,
+    one_pole_lowpass,
+)
 from vibewhl.core.errors import ParameterValidationError
+from vibewhl.fx._ecosystem_base import (
+    _blend,
+    _CallableFX,
+    _sanitize_stereo,
+    _validate_finite,
+)
 
 __all__ = [
     "AlphaBetaFX",
@@ -50,51 +61,12 @@ __all__ = [
 ]
 
 
-def _validate_finite(
-    name: str, value: float, lo: float | None = None, hi: float | None = None
-) -> float:
-    val = float(value)
-    if not math.isfinite(val):
-        raise ParameterValidationError(
-            f"{name} must be finite, got {value!r}",
-            code="invalid_fx_parameter",
-        )
-    if lo is not None and val < lo:
-        raise ParameterValidationError(
-            f"{name} must be >= {lo}, got {val}",
-            code="invalid_fx_parameter",
-        )
-    if hi is not None and val > hi:
-        raise ParameterValidationError(
-            f"{name} must be <= {hi}, got {val}",
-            code="invalid_fx_parameter",
-        )
-    return val
-
-
-def _sanitize_stereo(data: np.ndarray) -> np.ndarray:
-    arr = np.asarray(data, dtype=np.float32)
-    arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
-    return np.ascontiguousarray(arr, dtype=np.float32)
-
-
-def _blend(dry: np.ndarray, wet: np.ndarray, mix: float) -> AudioBuffer:
-    m = float(np.clip(mix, 0.0, 1.0))
-    return AudioBuffer(_sanitize_stereo((1.0 - m) * dry + m * wet))
-
-
 def _one_pole_lp(x: np.ndarray, cutoff_hz: float, sr: int) -> np.ndarray:
-    from scipy.signal import lfilter
-
-    fc = float(np.clip(cutoff_hz, 15.0, 0.45 * sr))
-    a = math.exp(-2.0 * math.pi * fc / float(sr))
-    return lfilter([1.0 - a], [1.0, -a], x.astype(np.float64), axis=-1).astype(
-        np.float32
-    )
+    return one_pole_lowpass(x, cutoff_hz, sr, min_cutoff_hz=15.0)
 
 
 def _one_pole_hp(x: np.ndarray, cutoff_hz: float, sr: int) -> np.ndarray:
-    return (x - _one_pole_lp(x, cutoff_hz, sr)).astype(np.float32)
+    return one_pole_highpass(x, cutoff_hz, sr, min_cutoff_hz=15.0)
 
 
 def _biquad_bp(x: np.ndarray, freq_hz: float, q: float, sr: int) -> np.ndarray:
@@ -110,27 +82,6 @@ def _biquad_bp(x: np.ndarray, freq_hz: float, q: float, sr: int) -> np.ndarray:
         [1.0, (-2.0 * math.cos(w0)) / a0, (1.0 - alpha) / a0], dtype=np.float64
     )
     return lfilter(b, a, x.astype(np.float64), axis=-1).astype(np.float32)
-
-
-def _frac_delay(x: np.ndarray, delay_samples: np.ndarray) -> np.ndarray:
-    n = x.shape[-1]
-    idx = np.arange(n, dtype=np.float64) - delay_samples
-    i0 = np.floor(idx).astype(np.int64)
-    frac = idx - i0
-    v0 = (i0 >= 0) & (i0 < n)
-    v1 = (i0 + 1 >= 0) & (i0 + 1 < n)
-    c0 = np.clip(i0, 0, max(0, n - 1))
-    c1 = np.clip(i0 + 1, 0, max(0, n - 1))
-    if x.ndim == 1:
-        y0 = np.where(v0, x[c0], 0.0)
-        y1 = np.where(v1, x[c1], 0.0)
-        return ((1.0 - frac) * y0 + frac * y1).astype(np.float32)
-    out = np.zeros_like(x, dtype=np.float32)
-    for ch in range(x.shape[0]):
-        y0 = np.where(v0, x[ch, c0], 0.0)
-        y1 = np.where(v1, x[ch, c1], 0.0)
-        out[ch] = ((1.0 - frac) * y0 + frac * y1).astype(np.float32)
-    return out
 
 
 def _envelope_follow(
@@ -174,7 +125,7 @@ def _allpass_notch_chain(
 
 
 @dataclass
-class ClipPreserve:
+class ClipPreserve(_CallableFX):
     """Harmonic-preserving soft/hard clipper with optional loudness compensation."""
 
     threshold_db: float = -3.0
@@ -222,12 +173,9 @@ class ClipPreserve:
         )
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class SplineFolder:
+class SplineFolder(_CallableFX):
     """Cubic-spline smooth wavefolder."""
 
     drive: float = 3.0
@@ -277,12 +225,9 @@ class SplineFolder:
         wet = safe_sosfilt(dc_sos, wet.astype(np.float64), axis=-1).astype(np.float32)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class NyquistFolder:
+class NyquistFolder(_CallableFX):
     """Aliasing Nyquist wavefolder for crunchy digital harmonic foldback."""
 
     drive: float = 4.0
@@ -316,12 +261,9 @@ class NyquistFolder:
             folded = folded[:, idx]
         return _blend(dry, folded.astype(np.float32), self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class ClipFold:
+class ClipFold(_CallableFX):
     """Hybrid clip-and-fold waveshaper."""
 
     drive: float = 3.5
@@ -367,12 +309,9 @@ class ClipFold:
         )
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class SRReduce:
+class SRReduce(_CallableFX):
     """Sample-rate and bit-depth lo-fi reducer."""
 
     target_sr: float = 12000.0
@@ -397,12 +336,9 @@ class SRReduce:
         wet = np.round(wet * levels) / levels
         return _blend(dry, wet.astype(np.float32), self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class NoiseExciter:
+class NoiseExciter(_CallableFX):
     """Envelope-following shaped noise exciter."""
 
     amount: float = 0.25
@@ -440,9 +376,6 @@ class NoiseExciter:
         wet = dry + self.amount * shaped * env[np.newaxis, :]
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------------
 # Modulation / Space (10)
@@ -450,7 +383,7 @@ class NoiseExciter:
 
 
 @dataclass
-class LiquidChorus:
+class LiquidChorus(_CallableFX):
     """Multi-voice smooth liquid stereo chorus."""
 
     rate_hz: float = 0.55
@@ -497,12 +430,9 @@ class LiquidChorus:
             wet[1] += _frac_delay(dry[1], d_r) / float(self.voices)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class AquaChorus:
+class AquaChorus(_CallableFX):
     """Underwater dark-damped resonant stereo chorus."""
 
     rate_hz: float = 0.42
@@ -529,12 +459,9 @@ class AquaChorus:
         wet = _one_pole_lp(chorused.data, self.damping_hz, buf.sample_rate)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class PhorestPhaser:
+class PhorestPhaser(_CallableFX):
     """Multi-stage organic allpass phaser."""
 
     rate_hz: float = 0.45
@@ -571,12 +498,9 @@ class PhorestPhaser:
         )
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class StereoPhaser:
+class StereoPhaser(_CallableFX):
     """Quadrature stereo phaser with configurable L/R phase offset."""
 
     rate_hz: float = 0.7
@@ -618,12 +542,9 @@ class StereoPhaser:
         )
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class Circulator:
+class Circulator(_CallableFX):
     """Rotating stereo/quad allpass spatial circulator."""
 
     rate_hz: float = 0.6
@@ -652,12 +573,9 @@ class Circulator:
         wet = np.vstack([_frac_delay(rot_l, d_l), _frac_delay(rot_r, d_r)])
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class Ensemble:
+class Ensemble(_CallableFX):
     """3-phase BBD string ensemble chorus."""
 
     rate_hz: float = 0.65
@@ -692,12 +610,9 @@ class Ensemble:
             wet[1] += sig[1] * math.sin(0.5 * math.pi * pan) * 0.65
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class Rotary:
+class Rotary(_CallableFX):
     """Horn + drum Leslie rotary speaker cabinet."""
 
     horn_rate_hz: float = 5.5
@@ -741,12 +656,9 @@ class Rotary:
         wet = np.vstack([h_l + d_l, h_r + d_r]).astype(np.float32)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class TapeWobble:
+class TapeWobble(_CallableFX):
     """Analog tape wow, flutter, pitch drift, and subtle hiss."""
 
     wow_depth_ms: float = 2.5
@@ -787,12 +699,9 @@ class TapeWobble:
         )
         return _blend(dry, wet + hiss, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class TapElectric:
+class TapElectric(_CallableFX):
     """Tape-delay plus electric-piano stereo autopan tremolo and vibrato."""
 
     delay_ms: float = 240.0
@@ -841,12 +750,9 @@ class TapElectric:
             gain *= self.feedback
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class QuadratureStereo:
+class QuadratureStereo(_CallableFX):
     """Hilbert quadrature stereo widener and frequency shifter."""
 
     shift_hz: float = 0.0
@@ -878,9 +784,6 @@ class QuadratureStereo:
         wet = np.vstack([wet_l, wet_r]).astype(np.float32)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------------
 # Glitch / Gate / Vocoder / Multi-FX (8)
@@ -888,7 +791,7 @@ class QuadratureStereo:
 
 
 @dataclass
-class TapeStop:
+class TapeStop(_CallableFX):
     """Decelerating tape brake or accelerating tape start."""
 
     mode: str = "stop"
@@ -923,12 +826,9 @@ class TapeStop:
         wet = ((1.0 - f) * dry[:, i0] + f * dry[:, i1]).astype(np.float32)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class Stutter:
+class Stutter(_CallableFX):
     """Rhythmic micro-loop stutter effect."""
 
     bpm: float = 120.0
@@ -963,12 +863,9 @@ class Stutter:
             pos += step
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class Reverser:
+class Reverser(_CallableFX):
     """Windowed beat/phrase reverser."""
 
     bpm: float = 120.0
@@ -1004,12 +901,9 @@ class Reverser:
             pos = end
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class TranceGate:
+class TranceGate(_CallableFX):
     """16-step rhythmic stereo gate."""
 
     bpm: float = 128.0
@@ -1060,9 +954,6 @@ class TranceGate:
         )[0]
         wet = dry * gate_smooth[np.newaxis, :]
         return _blend(dry, wet, self.mix)
-
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
 
 
 @dataclass
@@ -1118,7 +1009,7 @@ class VocodeBank:
 
 
 @dataclass
-class AlphaBetaFX:
+class AlphaBetaFX(_CallableFX):
     """AlphaBeta signature chorus + liquid lowpass filter + stereo delay chain."""
 
     chorus_mix: float = 0.45
@@ -1152,12 +1043,9 @@ class AlphaBetaFX:
             wet[:, d:] += filt[:, : n - d] * self.delay_feedback
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class VitaFX:
+class VitaFX(_CallableFX):
     """Vital-style multi-FX rack (distortion -> chorus -> phaser -> OTT compression)."""
 
     drive: float = 2.0
@@ -1195,9 +1083,6 @@ class VitaFX:
         if self.ott_amount > 0.0:
             cur = ThreeBandComp(amount=self.ott_amount).process(cur)
         return _blend(dry, cur.data, self.mix)
-
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
 
 
 @dataclass
@@ -1263,7 +1148,7 @@ class AnyFM:
 
 
 @dataclass
-class FETComp:
+class FETComp(_CallableFX):
     """Fast 1176-style FET compressor with subtle transistor saturation."""
 
     threshold_db: float = -18.0
@@ -1296,12 +1181,9 @@ class FETComp:
         wet = np.tanh(dry * gain[np.newaxis, :] * 1.05).astype(np.float32)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class OptoComp:
+class OptoComp(_CallableFX):
     """LA-2A-style smooth program-dependent optical compressor."""
 
     peak_reduction: float = 0.55
@@ -1331,12 +1213,9 @@ class OptoComp:
         wet = (dry * gain[np.newaxis, :]).astype(np.float32)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class ThreeBandComp:
+class ThreeBandComp(_CallableFX):
     """OTT-style 3-band upward/downward multiband compressor."""
 
     amount: float = 0.65
@@ -1378,9 +1257,6 @@ class ThreeBandComp:
             self._ott_band(low, sr) + self._ott_band(mid, sr) + self._ott_band(high, sr)
         )
         return _blend(dry, wet, self.mix)
-
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
 
 
 @dataclass
@@ -1436,7 +1312,7 @@ class SidechainComp:
 
 
 @dataclass
-class PrecisionUtility:
+class PrecisionUtility(_CallableFX):
     """Gain, pan, M/S balance, phase invert, DC offset removal, and mono-below-Hz."""
 
     gain_db: float = 0.0
@@ -1480,12 +1356,9 @@ class PrecisionUtility:
         x[1] *= float(math.sin(angle) * 1.41421356 * gain)
         return AudioBuffer(_sanitize_stereo(x))
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class BandSplitter:
+class BandSplitter(_CallableFX):
     """Linkwitz-Riley 3-band frequency splitter and gain recombiner."""
 
     low_crossover_hz: float = 220.0
@@ -1550,12 +1423,9 @@ class BandSplitter:
         out = low.data * gl + mid.data * gm + high.data * gh
         return AudioBuffer(_sanitize_stereo(out))
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class SineRetuner:
+class SineRetuner(_CallableFX):
     """Monophonic pitch-tracked sine resynthesis retuner."""
 
     target_midi: int | None = None
@@ -1599,12 +1469,9 @@ class SineRetuner:
         wet = np.vstack([synth, synth]).astype(np.float32)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class LivePitchFormant:
+class LivePitchFormant(_CallableFX):
     """Independent pitch and formant shifter via spectral resampling & cepstral warp."""
 
     pitch_semitones: float = 0.0
@@ -1717,6 +1584,3 @@ class LivePitchFormant:
         else:
             wet = pitched.astype(np.float32, copy=False)
         return _blend(dry, wet, self.mix)
-
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)

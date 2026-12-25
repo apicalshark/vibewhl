@@ -35,14 +35,19 @@ __all__ = [
     "OnsetResult",
     "TempoResult",
     "analyze_musical",
-    "audio_to_midi",
     "detect_key",
     "detect_onsets",
     "detect_tempo",
-    "transcribe_drums",
-    "transcribe_harmony",
-    "transcribe_melody",
 ]
+
+_DEPRECATED_TRANSCRIPTION_EXPORTS: frozenset[str] = frozenset(
+    {
+        "audio_to_midi",
+        "transcribe_drums",
+        "transcribe_harmony",
+        "transcribe_melody",
+    }
+)
 
 _NOTE_NAMES: tuple[str, ...] = (
     "C",
@@ -841,4 +846,10 @@ def audio_to_midi(
         max_duration_sec=max_duration_sec,
         quantize_beats=quantize_beats,
         **kwargs,
+    )
+
+
+def __dir__() -> list[str]:
+    return sorted(
+        name for name in globals() if name not in _DEPRECATED_TRANSCRIPTION_EXPORTS
     )

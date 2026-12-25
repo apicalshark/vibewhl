@@ -12,13 +12,12 @@ import warnings
 from dataclasses import dataclass
 from typing import Any
 
-from vibewhl.core.midi_fx import chop_notes, flam_notes, humanize_notes
+from vibewhl.core.midi_fx import chop_notes, flam_notes
 
 __all__ = [
     "RoleSpec",
     "chop_notes",
     "flam_notes",
-    "humanize_notes",
     "preset_for_role",
 ]
 
@@ -84,6 +83,10 @@ def preset_for_role(channel_name: str) -> RoleSpec:
 
 
 def __getattr__(name: str) -> Any:
+    if name == "humanize_notes":
+        import vibewhl.core.midi_fx as _midi_fx
+
+        return getattr(_midi_fx, name)
     if name == "create_studio_session":
         warnings.warn(
             "Importing 'create_studio_session' from 'vibewhl.core.workflow' is deprecated "

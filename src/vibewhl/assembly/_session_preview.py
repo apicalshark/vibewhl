@@ -760,7 +760,7 @@ class _SessionPreviewMixin(_SessionMixinHost):
                 preview_audio.save_wav(tmp_path)
                 if target_path.exists():
                     tmp_path.chmod(stat.S_IMODE(target_path.stat().st_mode))
-                os.replace(tmp_path, target_path)
+                tmp_path.replace(target_path)
             finally:
                 tmp_path.unlink(missing_ok=True)
             final_out_path = target_path

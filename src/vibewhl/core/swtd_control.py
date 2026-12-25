@@ -21,6 +21,7 @@ from typing import Any, ClassVar
 
 import numpy as np
 
+from vibewhl.core._midi_helpers import bjorklund_pattern, clamp_pitch
 from vibewhl.core.buffer import SAMPLE_RATE
 from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.timeline import NoteEvent
@@ -121,17 +122,11 @@ _PROG_DEGREES: dict[str, tuple[int, ...]] = {
 
 def _euclid_pattern(hits: int, steps: int, rotate: int = 0) -> list[bool]:
     """Bjorklund / Bresenham Euclidean rhythm generator matching ``T0X1C/core/Gen.cpp``."""
-    s = max(1, int(steps))
-    h = max(0, min(s, int(hits)))
-    pat = [((i * h) % s) < h for i in range(s)]
-    if rotate % s != 0:
-        r = rotate % s
-        pat = pat[-r:] + pat[:-r]
-    return pat
+    return bjorklund_pattern(int(hits), max(1, int(steps)), int(rotate))
 
 
 def _clamp_midi(v: int) -> int:
-    return max(0, min(127, int(v)))
+    return clamp_pitch(v)
 
 
 # ------------------------------------------------------------------ T0x1cSequencer

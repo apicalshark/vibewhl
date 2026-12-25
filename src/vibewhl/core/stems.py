@@ -137,13 +137,6 @@ def _ensure_stereo(data: np.ndarray) -> np.ndarray:
     return arr[:2, :]
 
 
-def _soft_mask(target: np.ndarray, total: np.ndarray, power: float = 2.0) -> np.ndarray:
-    eps = 1e-10
-    t_p = np.power(np.maximum(target, 0.0), power)
-    tot_p = np.power(np.maximum(total, 0.0), power) + eps
-    return np.clip(t_p / tot_p, 0.0, 1.0)
-
-
 def _upsample_2x_f32(arr: np.ndarray, target_h: int, target_w: int) -> np.ndarray:
     """Fast separable 2x linear upsample in float32."""
     h_ds, w_ds = arr.shape

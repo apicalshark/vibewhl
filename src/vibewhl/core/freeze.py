@@ -581,7 +581,7 @@ def _atomic_write_bytes(target_path: Path, payload: bytes) -> None:
             os.fsync(handle.fileno())
         if target_path.exists():
             tmp_path.chmod(stat.S_IMODE(target_path.stat().st_mode))
-        os.replace(tmp_path, target_path)
+        tmp_path.replace(target_path)
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -613,7 +613,7 @@ def save_cached_freeze(
         audio.save_wav(tmp_wav, subtype="FLOAT", clip_guard="none", dither="none")
         if wav_path.exists():
             tmp_wav.chmod(stat.S_IMODE(wav_path.stat().st_mode))
-        os.replace(tmp_wav, wav_path)
+        tmp_wav.replace(wav_path)
     finally:
         tmp_wav.unlink(missing_ok=True)
 

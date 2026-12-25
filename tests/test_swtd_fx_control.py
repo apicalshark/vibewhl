@@ -143,9 +143,11 @@ def test_swtd_fx_contract_determinism_and_specs(fx_cls: type) -> None:
 
 
 def test_swtd_fx_registered_in_effect_catalog() -> None:
-    """All 26 Wave 8 SWTD FX are registered in effect_catalog() (297 total)."""
+    """All 26 Wave 8 SWTD FX are registered in effect_catalog() (296 active)."""
     cat = effect_catalog()
-    assert len(cat) == 297
+    assert len(cat) == 296
+    assert "channel_utility" not in cat
+    assert "channel_utility" in effect_catalog(include_deprecated=True)
     for cls in ALL_SWTD_FX_CLASSES:
         assert cls.__name__ in cat, f"{cls.__name__} missing from effect_catalog()"
 

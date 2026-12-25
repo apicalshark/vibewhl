@@ -698,7 +698,7 @@ def test_pr96_instruments_and_fx_stages_bound_coverage() -> None:
 
     pr96_fx_stages: dict[str, set[str]] = {
         "cabinet_ir": {"ir_path"},
-        "channel_utility": {
+        "track_utility": {
             "dc_block",
             "swap_lr",
             "mono",

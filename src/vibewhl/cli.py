@@ -1462,7 +1462,7 @@ def init(
     ctx: typer.Context,
     directory: Annotated[
         Path, typer.Argument(help="Directory to create the starter Session in.")
-    ] = Path("."),
+    ] = Path(),
     template: Annotated[
         str,
         typer.Option(

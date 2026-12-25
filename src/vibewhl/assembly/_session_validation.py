@@ -7,7 +7,11 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from pydantic import ValidationError as PydanticValidationError
 
 import vibewhl.assembly._session_validation_helpers as _val_h
-from vibewhl.assembly._render_plan import validate_session_preflight_fields
+from vibewhl.assembly._render_plan import (
+    _UNSET_MIX_SUBTYPE,
+    resolve_mix_subtype_alias,
+    validate_session_preflight_fields,
+)
 from vibewhl.assembly._session_freeze import (
     timeline_signature,
     track_freeze_fingerprint,
@@ -67,7 +71,7 @@ class _SessionValidationMixin(_SessionMixinHost):
         m4a_bitrate: str = "320k",
         m4a_codec: str = "aac",
         m4a_max_peak_dbfs: float | None = None,
-        mix_subtype: str = "PCM_24",
+        mix_subtype: str = _UNSET_MIX_SUBTYPE,
         stem_subtype: str = "PCM_24",
         wav_subtype: str | None = None,
         dither: DitherMode = "auto",
@@ -86,6 +90,7 @@ class _SessionValidationMixin(_SessionMixinHost):
 
         Performs zero Faust compilation, zero audio synthesis, and zero disk writes.
         """
+        mix_subtype = resolve_mix_subtype_alias(mix_subtype, wav_subtype, stacklevel=2)
         report = ValidationReport()
         timeline_valid = True
         try:
@@ -108,9 +113,6 @@ class _SessionValidationMixin(_SessionMixinHost):
             delivery_preset=delivery_preset,
             mix_subtype=mix_subtype,
             stem_subtype=stem_subtype,
-            wav_subtype=wav_subtype,
-            dither=dither,
-            clip_guard=clip_guard,
             save_bus_stems=save_bus_stems,
             preserve_tail=preserve_tail,
             tail_mode=tail_mode,

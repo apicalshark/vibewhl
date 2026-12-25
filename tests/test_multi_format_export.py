@@ -299,7 +299,7 @@ def test_export_aiff_id3_metadata_and_export_result_roundtrip(
     assert os.fspath(result) == os.fspath(out)
     assert Path(result) == out
     assert result == out
-    with open(result, "rb") as fh:
+    with open(result, "rb") as fh:  # noqa: PTH123
         assert fh.read(4) == b"FORM"
 
     assert set(result.written_tags) == {"title", "artist", "album", "comment", "bpm"}
