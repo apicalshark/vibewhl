@@ -35,6 +35,16 @@ class FXStageDescriptor:
     supports_sidechain_context: bool = False
     sidechain_param: str | None = None
     stream_safe: bool = False
+    latency_samples: int | Callable[[dict[str, Any]], int] = 0
+
+    def compute_latency_samples(self, params: dict[str, Any] | None = None) -> int:
+        """Compute deterministic latency in samples (>= 0) for merged stage parameters."""
+        merged = dict(self.defaults)
+        if params:
+            merged.update(params)
+        spec = self.latency_samples
+        val = spec(merged) if callable(spec) else spec
+        return max(0, round(float(val)))
 
     def build_processor(self, params: dict[str, Any]) -> tuple[Any, bool]:
         """Build ``(processor, is_plugin)`` from ``defaults`` overlaid with ``params``."""
@@ -152,6 +162,7 @@ _NON_STAGE_METHODS = {
     "frequency_split",
     "mid_side",
     "stages",
+    "freeze_payload",
 }
 
 
@@ -276,6 +287,29 @@ _BUILTIN_STAGE_SPECS: tuple[dict[str, Any], ...] = (
 _AUTO_STREAM_SAFE_STAGES: frozenset[str] = frozenset({"limiter", "noise_gate"})
 
 
+def _binaural_pan_latency_samples(params: dict[str, Any]) -> int:
+    """Compute contralateral Woodworth ITD delay in samples for ``binaural_pan``."""
+    import math
+
+    mix = float(params.get("mix", 1.0))
+    if mix <= 0.0:
+        return 0
+    az = float(params.get("azimuth_deg", 0.0))
+    el = float(params.get("elevation_deg", 0.0))
+    hr = float(params.get("head_radius_m", 0.0875))
+    from vibewhl.fx.spatial import _woodworth_itd_samples
+
+    itd = float(_woodworth_itd_samples(math.radians(az), math.radians(el), hr))
+    return max(0, round(abs(itd)))
+
+
+_BUILTIN_STAGE_LATENCY: dict[str, int | Callable[[dict[str, Any]], int]] = {
+    "binaural_pan": _binaural_pan_latency_samples,
+    "stompbox_drive": lambda p: 3 if float(p.get("mix", 1.0)) > 0.0 else 0,
+    "guitar_amp": lambda p: 2 if float(p.get("mix", 1.0)) > 0.0 else 0,
+}
+
+
 def _register_builtin_stages() -> None:
     for spec in _BUILTIN_STAGE_SPECS:
         name = str(spec["name"])
@@ -297,6 +331,9 @@ def _register_builtin_stages() -> None:
                 sidechain_param=spec.get("sidechain_param"),
                 stream_safe=bool(
                     spec.get("stream_safe", name in _AUTO_STREAM_SAFE_STAGES)
+                ),
+                latency_samples=spec.get(
+                    "latency_samples", _BUILTIN_STAGE_LATENCY.get(name, 0)
                 ),
             )
         )

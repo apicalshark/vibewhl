@@ -23,6 +23,7 @@ from vibewhl.core.timeline import CCEvent, NoteEvent, NoteExpression, PitchBendE
 
 if TYPE_CHECKING:
     from vibewhl.core.midi_fx import MidiFXChain
+    from vibewhl.core.midi_fx_rack import MidiFXRack
 
 MACRO_NAMES: tuple[str, ...] = tuple(f"macro_{i}" for i in range(1, 9))
 
@@ -35,6 +36,7 @@ PresetKind = Literal[
     "fx_chain",
     "audio_effect_rack",
     "midi_fx_chain",
+    "midi_fx_rack",
     "clip",
     "sfz",
     "sfz_instrument",
@@ -293,6 +295,70 @@ class RackLayerSpec(BaseModel):
         return self
 
 
+class SendRouteSpec(BaseModel):
+    """Serializable SendRoute specification preserving tap, mute, sidechain_only, and pan."""
+
+    gain_db: float = 0.0
+    tap: Literal["pre_fx", "pre_fader", "post_fader"] = "post_fader"
+    mute: bool = False
+    sidechain_only: bool = False
+    pan: float | None = Field(default=None, ge=-1.0, le=1.0)
+    pan_mode: Literal["balance", "stereo", "dual"] = "balance"
+    pan_law: str | None = None
+    pan_l: float | None = Field(default=None, ge=-1.0, le=1.0)
+    pan_r: float | None = Field(default=None, ge=-1.0, le=1.0)
+
+
+class MidiFXRackChainSpec(BaseModel):
+    """Serializable parallel chain inside a MidiFXRack."""
+
+    name: str
+    midi_fx: list[MidiFXStageSpec] = Field(default_factory=list)
+    midi_fx_seed: int = 0
+    low_note: int = Field(default=0, ge=0, le=127)
+    high_note: int = Field(default=127, ge=0, le=127)
+    low_vel: int = Field(default=1, ge=0, le=127)
+    high_vel: int = Field(default=127, ge=0, le=127)
+    selector_min: float = Field(default=0.0, ge=0.0, le=127.0)
+    selector_max: float = Field(default=127.0, ge=0.0, le=127.0)
+    enabled: bool = True
+
+    @model_validator(mode="after")
+    def _validate_zones(self) -> MidiFXRackChainSpec:
+        from vibewhl.core.errors import ParameterValidationError
+
+        if self.low_note > self.high_note:
+            raise ParameterValidationError(
+                f"MidiFXRackChainSpec low_note ({self.low_note}) > high_note ({self.high_note})",
+                parameter="low_note",
+                value=self.low_note,
+            )
+        if self.low_vel > self.high_vel:
+            raise ParameterValidationError(
+                f"MidiFXRackChainSpec low_vel ({self.low_vel}) > high_vel ({self.high_vel})",
+                parameter="low_vel",
+                value=self.low_vel,
+            )
+        if self.selector_min > self.selector_max:
+            raise ParameterValidationError(
+                f"MidiFXRackChainSpec selector_min ({self.selector_min}) > selector_max ({self.selector_max})",
+                parameter="selector_min",
+                value=self.selector_min,
+            )
+        return self
+
+
+class MidiMacroMappingSpec(BaseModel):
+    """Serializable macro knob mapping inside a MidiFXRack."""
+
+    macro_index: int = Field(ge=0, le=7)
+    chain_name: str
+    stage: int | str
+    param: str
+    min_value: float
+    max_value: float
+
+
 class Preset(BaseModel):
     """Portable JSON preset capturing a sound, FX chain, instrument rack, or MIDI clip."""
 
@@ -316,6 +382,9 @@ class Preset(BaseModel):
     mod_routes: list[dict[str, Any]] = Field(default_factory=list)
     midi_fx: list[MidiFXStageSpec] = Field(default_factory=list)
     midi_fx_seed: int = 0
+    midi_fx_chains: list[MidiFXRackChainSpec] = Field(default_factory=list)
+    midi_macro_mappings: list[MidiMacroMappingSpec] = Field(default_factory=list)
+    midi_macros: list[float] = Field(default_factory=list)
 
 
 RackLayerSpec.model_rebuild()
@@ -456,6 +525,32 @@ def build_midi_fx_chain_from_preset(preset: Preset) -> MidiFXChain:
     chain_cls = factory if hasattr(factory, "from_preset") else type(factory())
     chain: MidiFXChain = chain_cls.from_preset(preset)
     return chain
+
+
+def preset_from_midi_fx_rack(
+    rack: MidiFXRack,
+    name: str | None = None,
+    *,
+    tags: list[str] | None = None,
+) -> Preset:
+    """Capture a ``MidiFXRack`` as a lossless, JSON round-trippable ``kind='midi_fx_rack'`` Preset."""
+    return rack.to_preset(name=name, tags=tags)
+
+
+def build_midi_fx_rack_from_preset(preset: Preset) -> MidiFXRack:
+    """Instantiate a ``MidiFXRack`` from a ``kind='midi_fx_rack'`` Preset."""
+    if preset.kind != "midi_fx_rack":
+        from vibewhl.core.errors import ParameterValidationError
+
+        raise ParameterValidationError(
+            f"Expected kind='midi_fx_rack' Preset, got kind={preset.kind!r}.",
+            parameter="kind",
+            value=preset.kind,
+        )
+    from vibewhl.core._hooks import get_midi_fx_rack_factory
+
+    rack: MidiFXRack = get_midi_fx_rack_factory()(preset)
+    return rack
 
 
 def preset_from_instrument(

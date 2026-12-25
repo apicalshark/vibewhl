@@ -398,6 +398,7 @@ def validate_optional_finite_float(
 
 __all__ = [
     "AssetNotFoundError",
+    "CorruptAudioError",
     "DSPExecutionError",
     "LookupValidationError",
     "ParameterValidationError",

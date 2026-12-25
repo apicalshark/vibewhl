@@ -572,10 +572,17 @@ class _SessionRenderMixin(_SessionMixinHost):
                     k: v.pad_or_trim(trimmed_len) for k, v in rendered_buses.items()
                 }
 
+        ci_samples = 0
         if click_track or int(count_in_bars) > 0:
-            from vibewhl.core.metronome import mix_click_track_into_audio
+            from vibewhl.assembly._session_render_export import (
+                _apply_post_click_ceiling_guard,
+            )
+            from vibewhl.core.metronome import (
+                mix_click_track_into_audio,
+                prepend_count_in,
+            )
 
-            mix_mastered, _ = mix_click_track_into_audio(
+            mix_mastered, ci_samples = mix_click_track_into_audio(
                 mix_mastered,
                 tl,
                 float(self.bars) * float(self.beats_per_bar),
@@ -584,6 +591,21 @@ class _SessionRenderMixin(_SessionMixinHost):
                 click_gain_db=float(click_gain_db),
                 count_in_bars=int(count_in_bars),
             )
+            if not plan.bypass_mastering:
+                mix_mastered, master_true_peak = _apply_post_click_ceiling_guard(
+                    mix_mastered, float(plan.ceiling_dbtp)
+                )
+            else:
+                master_true_peak = None
+            if ci_samples > 0:
+                rendered_stems = {
+                    k: prepend_count_in(v, ci_samples)
+                    for k, v in rendered_stems.items()
+                }
+                rendered_buses = {
+                    k: prepend_count_in(v, ci_samples)
+                    for k, v in rendered_buses.items()
+                }
 
         _emit("export", 3, total_stages, "Exporting audio and reports")
 
@@ -633,7 +655,12 @@ class _SessionRenderMixin(_SessionMixinHost):
 
         # Auto-embed key tag and section cue markers onto default mix.wav (#46)
         if not use_multi_export and include_metadata:
-            _embed_auto_wav_metadata_and_cues(mix_path, self.playlist, tl)
+            _embed_auto_wav_metadata_and_cues(
+                mix_path,
+                self.playlist,
+                tl,
+                count_in_samples=ci_samples,
+            )
 
         variant_bundles: dict[str, RenderBundle] = {}
         if plan.variants:

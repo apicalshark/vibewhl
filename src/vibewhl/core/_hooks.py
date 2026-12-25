@@ -181,6 +181,7 @@ _IS_M4A_OR_AAC: IsM4AOrAACFn | None = None
 _EXPORT_BUFFER: ExportBufferFn | None = None
 _AUDIO_TO_MIDI: AudioToMidiFn | None = None
 _MIDI_FX_FACTORY: MidiFXChainFactoryFn | None = None
+_MIDI_FX_RACK_FACTORY: Callable[..., Any] | None = None
 _LOAD_SAMPLE: LoadSampleFn | None = None
 _RESOLVE_SAMPLE: ResolveSampleFn | None = None
 _PARSE_BPM_FROM_NAME: ParseBpmFromNameFn | None = None
@@ -292,6 +293,23 @@ def get_midi_fx_factory() -> MidiFXChainFactoryFn:
             "MidiFXChain factory is not registered; import vibewhl.core first."
         )
     return _MIDI_FX_FACTORY
+
+
+def register_midi_fx_rack_factory(factory: Callable[..., Any]) -> None:
+    """Register the ``MidiFXRack`` factory (populated by ``vibewhl.core``)."""
+    global _MIDI_FX_RACK_FACTORY
+    _MIDI_FX_RACK_FACTORY = factory
+
+
+def get_midi_fx_rack_factory() -> Callable[..., Any]:
+    """Return the registered ``MidiFXRack`` factory."""
+    if _MIDI_FX_RACK_FACTORY is None:
+        _ensure_hooks_bootstrapped("core")
+    if _MIDI_FX_RACK_FACTORY is None:
+        raise DSPExecutionError(
+            "MidiFXRack factory is not registered; import vibewhl.core first."
+        )
+    return _MIDI_FX_RACK_FACTORY
 
 
 def register_sample_library_handlers(

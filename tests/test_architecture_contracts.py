@@ -732,21 +732,17 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/assembly/_session_export.py": 6,
     "vibewhl/assembly/_session_mix_graph.py": 2,
     "vibewhl/assembly/_session_mix_helpers.py": 1,
-    "vibewhl/assembly/_session_mod_routes.py": 34,
     "vibewhl/assembly/_session_models.py": 5,
     "vibewhl/assembly/_session_modulation.py": 2,
     "vibewhl/assembly/_session_preview.py": 3,
     "vibewhl/assembly/_session_preview_window.py": 9,
     "vibewhl/assembly/_session_render.py": 1,
     "vibewhl/assembly/_session_routing.py": 6,
-    "vibewhl/assembly/_session_targets.py": 31,
     "vibewhl/assembly/_session_tracks.py": 18,
     "vibewhl/assembly/catalog.py": 1,
     "vibewhl/assembly/presets.py": 1,
     "vibewhl/assembly/registry.py": 3,
     "vibewhl/assembly/session.py": 1,
-    "vibewhl/assets.py": 24,
-    "vibewhl/cli.py": 11,
     "vibewhl/core/_biquad.py": 1,
     "vibewhl/core/_chain_protocol.py": 3,
     "vibewhl/core/_hooks.py": 7,
@@ -756,18 +752,15 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/core/comping.py": 1,
     "vibewhl/core/dither.py": 3,
     "vibewhl/core/dsp.py": 9,
-    "vibewhl/core/export.py": 43,
     "vibewhl/core/faust_util.py": 1,
     "vibewhl/core/freeze.py": 1,
     "vibewhl/core/midi_io.py": 17,
     "vibewhl/core/params.py": 1,
     "vibewhl/core/playback.py": 1,
-    "vibewhl/core/playlist.py": 62,
     "vibewhl/core/presets.py": 13,
     "vibewhl/core/reverse_engineer.py": 1,
     "vibewhl/core/score_io.py": 15,
     "vibewhl/core/sms_synth.py": 2,
-    "vibewhl/core/stream.py": 28,
     "vibewhl/core/timeline.py": 2,
     "vibewhl/core/transcription.py": 12,
     "vibewhl/core/warp.py": 14,
@@ -814,7 +807,6 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/instruments/genres.py": 2,
     "vibewhl/instruments/granular.py": 3,
     "vibewhl/instruments/protocol.py": 1,
-    "vibewhl/instruments/rack.py": 23,
     "vibewhl/instruments/sampler.py": 8,
     "vibewhl/instruments/sfz.py": 16,
     "vibewhl/instruments/soundfont.py": 1,
@@ -902,3 +894,30 @@ def test_file_backed_instruments_and_fx_participate_in_asset_protocol() -> None:
 
     amp_cab_src = (SRC_ROOT / "vibewhl/fx/amp_cab.py").read_text(encoding="utf-8")
     assert "resolve_asset_path" in amp_cab_src
+
+
+def test_typed_error_exports_parity() -> None:
+    """All 11 VibewhlError classes are exported from vibewhl and vibewhl.core.errors."""
+    import vibewhl
+    import vibewhl.core.errors as core_errors
+
+    expected_errors = (
+        "AssetNotFoundError",
+        "CorruptAudioError",
+        "DSPExecutionError",
+        "LookupValidationError",
+        "MacroRouteDisabledError",
+        "MissingDependencyError",
+        "OfflineAssetError",
+        "ParameterValidationError",
+        "SessionValidationError",
+        "TypeValidationError",
+        "VibewhlError",
+    )
+    for name in expected_errors:
+        assert name in core_errors.__all__, f"{name} missing from core.errors.__all__"
+        assert name in vibewhl.__all__, f"{name} missing from vibewhl.__all__"
+        cls_core = getattr(core_errors, name)
+        cls_top = getattr(vibewhl, name)
+        assert cls_core is cls_top
+        assert issubclass(cls_core, core_errors.VibewhlError)

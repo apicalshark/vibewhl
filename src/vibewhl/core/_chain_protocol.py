@@ -13,6 +13,13 @@ from vibewhl.core.validation import ValidationIssue
 
 
 @runtime_checkable
+class FreezeSerializable(Protocol):
+    """Layer 1 protocol for deterministic freeze-fingerprint payload serialization."""
+
+    def freeze_payload(self) -> Any: ...
+
+
+@runtime_checkable
 class StageProtocol(Protocol):
     """Minimal structural contract shared by `FXStage` and `MidiFXStage`."""
 
@@ -285,6 +292,21 @@ class StageChainMixin(Generic[StageT], metaclass=_StageChainMeta):
     def inspect(self) -> list[dict[str, Any]]:
         """Return a structured list of stage metadata dictionaries."""
         return [{"index": i, **st.inspect()} for i, st in enumerate(self._stages)]
+
+    def freeze_payload(self) -> dict[str, Any]:
+        """Return deterministic JSON-serializable state for track freeze hashing."""
+        return {
+            "type": f"{type(self).__module__}.{type(self).__qualname__}",
+            "stages": [
+                {
+                    "name": str(getattr(st, "name", type(st).__name__)),
+                    "method_name": getattr(st, "method_name", None),
+                    "enabled": bool(getattr(st, "enabled", True)),
+                    "params": dict(getattr(st, "params", {})),
+                }
+                for st in self._stages
+            ],
+        }
 
     def __getattr__(self, name: str) -> Any:
         target = self._DEPRECATED_ALIAS_TARGETS.get(name)

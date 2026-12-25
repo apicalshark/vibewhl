@@ -15,8 +15,8 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import numpy as np
-from scipy.fft import irfft, next_fast_len, rfft, rfftfreq
-from scipy.signal import butter, oaconvolve, sosfilt
+from scipy.fft import next_fast_len, rfftfreq
+from scipy.signal import butter, sosfilt
 
 from vibewhl.core._biquad import (
     rbj_high_shelf_coeffs,
@@ -293,39 +293,17 @@ def _sos_mag_response(sos: np.ndarray, freqs_hz: np.ndarray, sr: int) -> np.ndar
 
 
 def _design_fir_from_mag(mag: np.ndarray, taps: int, phase_mode: str) -> np.ndarray:
-    n_fft = (len(mag) - 1) * 2
+    from vibewhl.fx._fir_core import design_linear_phase_fir, design_minimum_phase_fir
+
     if phase_mode == "linear_phase":
-        h_full = irfft(mag, n=n_fft)
-        h_centered = np.fft.fftshift(h_full)
-        mid = n_fft // 2
-        half = taps // 2
-        ir = h_centered[mid - half : mid + half + 1].copy()
-        ir *= np.blackman(taps)
-        return ir.astype(np.float64)
-    # Minimum-phase FIR via real cepstrum
-    log_mag = np.log(np.maximum(mag, 1e-7))
-    cep = irfft(log_mag, n=n_fft)
-    win = np.zeros(n_fft, dtype=np.float64)
-    win[0] = 1.0
-    win[1 : n_fft // 2] = 2.0
-    if n_fft % 2 == 0:
-        win[n_fft // 2] = 1.0
-    min_spec = np.exp(rfft(cep * win, n=n_fft))
-    ir = irfft(min_spec, n=n_fft)[:taps].copy()
-    fade = max(8, taps // 16)
-    ir[-fade:] *= 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fade)))
-    return ir.astype(np.float64)
+        return design_linear_phase_fir(mag, taps)
+    return design_minimum_phase_fir(mag, taps)
 
 
 def _apply_fir(sig: np.ndarray, ir: np.ndarray, phase_mode: str) -> np.ndarray:
-    n = sig.shape[-1]
-    if n == 0:
-        return sig
-    conv = oaconvolve(sig, ir, mode="full")
-    if phase_mode == "linear_phase":
-        delay = (len(ir) - 1) // 2
-        return conv[delay : delay + n]
-    return conv[:n]
+    from vibewhl.fx._fir_core import apply_fir_channel
+
+    return apply_fir_channel(sig, ir, zero_phase=(phase_mode == "linear_phase"))
 
 
 def _envelope_follower_1d(
@@ -344,38 +322,173 @@ def _envelope_follower_1d(
     return env
 
 
+def _detector_signal_for_band(
+    detector: np.ndarray, band: ParametricEQBand, sr: int
+) -> np.ndarray:
+    """Shape-matched sidechain detector filter for dynamic EQ bands."""
+    from scipy.signal import butter
+
+    det = detector.astype(np.float64, copy=False)
+    fc = float(np.clip(band.freq_hz, 20.0, 0.45 * sr))
+    shape = band.shape
+    if shape in ("low_shelf", "low_cut"):
+        sos = butter(2, fc, btype="low", fs=sr, output="sos")
+        return sosfilt(sos, det)
+    if shape in ("high_shelf", "high_cut"):
+        sos = butter(2, fc, btype="high", fs=sr, output="sos")
+        return sosfilt(sos, det)
+    if shape in ("bell", "notch", "bandpass"):
+        bp_sos = _rbj_bandpass_sos(fc, max(0.35, band.q), sr)
+        return sosfilt(bp_sos, det)
+    # tilt_shelf and allpass use broadband energy detection
+    return det
+
+
+def _smooth_dynamic_gain_curve(
+    gain_db_curve: np.ndarray, sr: int, *, zero_phase: bool
+) -> np.ndarray:
+    """Smooth dynamic gain trajectory to suppress rectifier ripple & 3rd-harmonic distortion."""
+    from scipy.signal import butter, sosfiltfilt
+
+    n = gain_db_curve.shape[0]
+    if n < 16:
+        return gain_db_curve
+    # 12 Hz 2nd-order Butterworth suppresses 100 Hz rectifier ripple by >35 dB (causal)
+    # or >70 dB (zero-phase) while preserving fast envelope transitions.
+    fc = min(12.0, 0.25 * sr)
+    sos = butter(2, fc, btype="low", fs=sr, output="sos")
+    if zero_phase and n > 24:
+        return sosfiltfilt(sos, gain_db_curve)
+    # Initialize causal filter at initial gain so there is no startup step from 0 dB
+    zi_val = float(gain_db_curve[0])
+    shifted = gain_db_curve - zi_val
+    return sosfilt(sos, shifted) + zi_val
+
+
+def _dynamic_biquad_coeffs_for_band(
+    band: ParametricEQBand,
+    gain_db_curve: np.ndarray,
+    sr: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Build per-sample RBJ biquad coefficient arrays ``(nsec, N)`` for ``timevarying_biquad_run``."""
+    from vibewhl.core._biquad import (
+        rbj_high_shelf_coeffs,
+        rbj_low_shelf_coeffs,
+        rbj_peaking_coeffs,
+    )
+    from vibewhl.core.buffer import SAMPLE_RATE
+
+    n = gain_db_curve.shape[0]
+    # Scale fc by SAMPLE_RATE / sr so w0 = 2*pi*fc_scaled/SAMPLE_RATE == 2*pi*freq_hz/sr
+    fc_scaled = float(np.clip(band.freq_hz, 20.0, 0.45 * sr)) * (
+        float(SAMPLE_RATE) / float(sr)
+    )
+    fc_arr = np.full(n, fc_scaled, dtype=np.float64)
+    q_arr = np.full(n, max(0.05, float(band.q)), dtype=np.float64)
+
+    if band.shape == "bell":
+        b0, b1, b2, a1, a2 = rbj_peaking_coeffs(fc_arr, gain_db_curve, q_arr)
+        return (
+            b0[np.newaxis, :],
+            b1[np.newaxis, :],
+            b2[np.newaxis, :],
+            a1[np.newaxis, :],
+            a2[np.newaxis, :],
+        )
+    if band.shape == "low_shelf":
+        b0, b1, b2, a1, a2 = rbj_low_shelf_coeffs(fc_arr, gain_db_curve, q_arr)
+        return (
+            b0[np.newaxis, :],
+            b1[np.newaxis, :],
+            b2[np.newaxis, :],
+            a1[np.newaxis, :],
+            a2[np.newaxis, :],
+        )
+    if band.shape == "high_shelf":
+        b0, b1, b2, a1, a2 = rbj_high_shelf_coeffs(fc_arr, gain_db_curve, q_arr)
+        return (
+            b0[np.newaxis, :],
+            b1[np.newaxis, :],
+            b2[np.newaxis, :],
+            a1[np.newaxis, :],
+            a2[np.newaxis, :],
+        )
+    if band.shape == "tilt_shelf":
+        lo = rbj_low_shelf_coeffs(fc_arr, -0.5 * gain_db_curve, q_arr)
+        hi = rbj_high_shelf_coeffs(fc_arr, 0.5 * gain_db_curve, q_arr)
+        return (
+            np.vstack([lo[0], hi[0]]),
+            np.vstack([lo[1], hi[1]]),
+            np.vstack([lo[2], hi[2]]),
+            np.vstack([lo[3], hi[3]]),
+            np.vstack([lo[4], hi[4]]),
+        )
+    return None
+
+
+def _run_timevarying_1d(
+    sig_f64: np.ndarray,
+    coeffs: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+) -> np.ndarray:
+    from vibewhl.core.dsp import timevarying_biquad_run
+
+    pair = np.vstack([sig_f64, sig_f64])
+    out_pair = timevarying_biquad_run(pair, coeffs)
+    return out_pair[0]
+
+
 def _apply_dynamic_band_1d(
     sig: np.ndarray,
     detector: np.ndarray,
     band: ParametricEQBand,
     sr: int,
+    *,
+    zero_phase: bool = False,
 ) -> np.ndarray:
-    """Apply bidirectional dynamic EQ gain on a single channel via smooth band-split modulation."""
-    bp_sos = _rbj_bandpass_sos(band.freq_hz, max(0.35, band.q), sr)
-    det_band = sosfilt(bp_sos, detector.astype(np.float64, copy=False))
-    env = _envelope_follower_1d(det_band, band.attack_ms, band.release_ms, sr)
+    """Apply bidirectional dynamic EQ gain on a single channel via time-varying biquads."""
+    sig_f64 = sig.astype(np.float64, copy=False)
+    if sig_f64.size == 0:
+        return sig_f64
+
+    det_band = _detector_signal_for_band(detector, band, sr)
+    if zero_phase:
+        env_fwd = _envelope_follower_1d(det_band, band.attack_ms, band.release_ms, sr)
+        env_rev = _envelope_follower_1d(
+            det_band[::-1], band.attack_ms, band.release_ms, sr
+        )[::-1]
+        env = 0.5 * (env_fwd + env_rev)
+    else:
+        env = _envelope_follower_1d(det_band, band.attack_ms, band.release_ms, sr)
+
     env_db = 20.0 * np.log10(np.maximum(env, 1e-7))
     over_db = np.maximum(0.0, env_db - band.threshold_db)
-    # Soft saturation of over-threshold level into [0, 1] scaled by dynamic_range_db
     norm_act = np.tanh(over_db / 12.0)
-    dyn_gain_db = norm_act * band.dynamic_range_db
-    # Blend static target and peak dynamic target via smooth sample-wise factor
+    raw_gain_db = float(band.gain_db) + norm_act * float(band.dynamic_range_db)
+    gain_db_curve = _smooth_dynamic_gain_curve(raw_gain_db, sr, zero_phase=zero_phase)
+
+    if zero_phase:
+        half_coeffs = _dynamic_biquad_coeffs_for_band(band, 0.5 * gain_db_curve, sr)
+        if half_coeffs is not None:
+            y_fwd = _run_timevarying_1d(sig_f64, half_coeffs)
+            rev_coeffs = tuple(c[:, ::-1].copy() for c in half_coeffs)
+            y_rev = _run_timevarying_1d(y_fwd[::-1].copy(), rev_coeffs)  # type: ignore[arg-type]
+            return y_rev[::-1].copy()
+    else:
+        coeffs = _dynamic_biquad_coeffs_for_band(band, gain_db_curve, sr)
+        if coeffs is not None:
+            return _run_timevarying_1d(sig_f64, coeffs)
+
+    # Non-gain shapes (low_cut/high_cut/notch/bandpass/allpass): apply static SOS
+    # modulated by smooth linear activation without ever dropping static response.
+    base_sos = _band_to_sos(band, sr, gain_override_db=band.gain_db)
     max_sos = _band_to_sos(
         band, sr, gain_override_db=band.gain_db + band.dynamic_range_db
     )
-    if max_sos is None:
-        return sig
-    base_sos = _band_to_sos(band, sr, gain_override_db=band.gain_db)
-    sig_f64 = sig.astype(np.float64, copy=False)
+    if base_sos is None and max_sos is None:
+        return sig_f64
     y_base = sosfilt(base_sos, sig_f64) if base_sos is not None else sig_f64
-    y_max = sosfilt(max_sos, sig_f64)
-    w = np.clip(
-        dyn_gain_db / band.dynamic_range_db
-        if abs(band.dynamic_range_db) > 1e-6
-        else 0.0,
-        0.0,
-        1.0,
-    )
+    y_max = sosfilt(max_sos, sig_f64) if max_sos is not None else sig_f64
+    w = np.clip(norm_act, 0.0, 1.0)
     return (1.0 - w) * y_base + w * y_max
 
 
@@ -423,14 +536,36 @@ def _apply_channel_group(
                 sos_all = np.vstack(sos_rows)
                 channels = [sosfilt(sos_all, ch) for ch in channels]
         else:
-            t_odd = max(33, int(taps) | 1)
+            from vibewhl.fx._fir_core import adaptive_taps_for_bands
+
+            t_odd = adaptive_taps_for_bands(
+                max(33, int(taps) | 1),
+                static_bands,
+                sample_rate=sr,
+            )
             n_fft = next_fast_len(max(2048, t_odd * 4))
             if n_fft % 2 == 1:
                 n_fft += 1
             freqs = rfftfreq(n_fft, d=1.0 / float(sr))
             mag = np.ones_like(freqs, dtype=np.float64)
             has_allpass = []
+            has_lp_notch = []
+            has_fir_bands = False
             for b in static_bands:
+                if b.shape == "notch" and phase_mode == "linear_phase":
+                    # A magnitude notch |H(f)| has a non-differentiable V-cusp at f0;
+                    # zero-phase sosfiltfilt with bandwidth-matched Q gives exact zero
+                    # phase and deep >60 dB attenuation at f0.
+                    q_eff = max(0.05, float(b.q) * math.sqrt(math.sqrt(2.0) - 1.0))
+                    nb = ParametricEQBand(
+                        shape="notch",
+                        freq_hz=b.freq_hz,
+                        q=q_eff,
+                    )
+                    ns = _band_to_sos(nb, sr)
+                    if ns is not None:
+                        has_lp_notch.append(ns)
+                    continue
                 s = _band_to_sos(b, sr)
                 if s is None:
                     continue
@@ -438,15 +573,28 @@ def _apply_channel_group(
                     has_allpass.append(s)
                 else:
                     mag *= _sos_mag_response(s, freqs, sr)
-            ir = _design_fir_from_mag(mag, t_odd, phase_mode)
-            channels = [_apply_fir(ch, ir, phase_mode) for ch in channels]
+                    has_fir_bands = True
+            if has_fir_bands:
+                ir = _design_fir_from_mag(mag, t_odd, phase_mode)
+                channels = [_apply_fir(ch, ir, phase_mode) for ch in channels]
+            if has_lp_notch:
+                from scipy.signal import sosfiltfilt
+
+                notch_sos = np.vstack(has_lp_notch)
+                channels = [
+                    sosfiltfilt(notch_sos, ch)
+                    if ch.size > 12
+                    else sosfilt(notch_sos, ch)
+                    for ch in channels
+                ]
             if has_allpass:
                 ap_sos = np.vstack(has_allpass)
                 channels = [sosfilt(ap_sos, ch) for ch in channels]
 
+    is_linear_phase = phase_mode == "linear_phase"
     for b in dynamic_bands:
         channels = [
-            _apply_dynamic_band_1d(ch, dch, b, sr)
+            _apply_dynamic_band_1d(ch, dch, b, sr, zero_phase=is_linear_phase)
             for ch, dch in zip(channels, det_channels)
         ]
 

@@ -26,11 +26,12 @@ from typing import Any, Literal
 import numpy as np
 import soundfile as sf
 
+from vibewhl.core._chain_protocol import FreezeSerializable
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 
 FreezeMode = Literal["source_only", "pre_fader"]
 VALID_FREEZE_MODES: tuple[FreezeMode, ...] = ("source_only", "pre_fader")
-FREEZE_CACHE_VERSION = 4
+FREEZE_CACHE_VERSION = 5
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _FILE_HASH_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming chunks
@@ -220,6 +221,10 @@ def _serialize_value(value: Any, *, _depth: int = 0) -> Any:
         return sorted(
             [_serialize_value(v, _depth=_depth + 1) for v in value],
             key=lambda item: json.dumps(item, sort_keys=True),
+        )
+    if not isinstance(value, type) and isinstance(value, FreezeSerializable):
+        return _normalize_path_fields(
+            _serialize_value(value.freeze_payload(), _depth=_depth + 1)
         )
 
     # Inspect dataclass instances before callable() so callable dataclasses (e.g. LFO)
@@ -495,10 +500,12 @@ def serialize_clip(clip: Any) -> dict[str, Any]:
     return payload
 
 
-def serialize_midi_fx(chain: Any) -> list[dict[str, Any]] | None:
-    """Serialize a ``MidiFXChain`` for freeze hashing."""
+def serialize_midi_fx(chain: Any) -> Any:
+    """Serialize a ``MidiFXChain`` or ``MidiFXRack`` for freeze hashing."""
     if chain is None:
         return None
+    if not isinstance(chain, type) and isinstance(chain, FreezeSerializable):
+        return _normalize_path_fields(_serialize_value(chain.freeze_payload()))
     stages = getattr(chain, "stages", [])
     out: list[dict[str, Any]] = []
     for st in stages:

@@ -481,6 +481,21 @@ class _SessionValidationMixin(_SessionMixinHost):
         # 4. Sidechain routes (unknown targets/triggers and bus-to-track sidechains)
         sc_candidates = sorted(set(all_tracks) | set(all_buses))
         valid_sc_names = ", ".join(sc_candidates) or "(none)"
+
+        # 3b. MixLinkGroup member validation
+        for lg_name, lg in self.link_groups.items():
+            for member in lg.members:
+                if member not in self.tracks and member not in self.buses:
+                    report.add_error(
+                        code="unknown_link_group_member",
+                        location=f"link_group:{lg_name}.members",
+                        message=format_unknown_name_error(
+                            f"MixLinkGroup '{lg_name}' member",
+                            member,
+                            sc_candidates,
+                        ),
+                        hint=f"Use an existing Track or Bus name: {valid_sc_names}.",
+                    )
         for idx, route in enumerate(self.sidechains):
             target_is_track = route.target in self.tracks
             target_is_bus = route.target in self.buses

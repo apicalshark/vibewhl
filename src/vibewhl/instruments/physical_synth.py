@@ -11,7 +11,10 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from vibewhl.core.errors import LookupValidationError, ParameterValidationError
-from vibewhl.instruments._faust_stereo import FAUST_TRUE_STEREO_WIDTH_DEF
+from vibewhl.instruments._faust_stereo import (
+    FAUST_TPT_BANDPASS_DEF,
+    FAUST_TRUE_STEREO_WIDTH_DEF,
+)
 from vibewhl.instruments.parameterized_synths import (
     _SOFT_LIM_FAUST,
     _TOPOLOGY_DSP_CACHE,
@@ -189,13 +192,13 @@ def _exciter_faust_expr(exciter: str) -> str:
     if exciter == "bow":
         return (
             "(en.adsr(0.045, 0.12, 0.85, 0.12, gate) * "
-            "((os.sawtooth(eff_freq) * 0.65 + no.noise : fi.bandpass(2, max(120.0, eff_freq * 0.5), min(12000.0, eff_freq * 4.0)) * 0.35) "
+            "(((os.sawtooth(eff_freq) : fi.dcblockerat(20.0)) * 0.65 + (no.noise : _tpt_bp4(max(120.0, eff_freq * 0.5), min(12000.0, eff_freq * 4.0))) * 0.35) "
             "* (0.35 + 0.65 * eff_hard)))"
         )
     if exciter == "breath":
         return (
             "(en.adsr(0.035, 0.1, 0.9, 0.12, gate) * "
-            "((no.noise : fi.bandpass(2, max(120.0, eff_freq * 0.75), min(14000.0, eff_freq * 3.5)) * 0.55) + "
+            "(((no.noise : _tpt_bp4(max(120.0, eff_freq * 0.75), min(14000.0, eff_freq * 3.5))) * 0.55) + "
             "os.osc(eff_freq) * (0.35 + 0.45 * eff_hard)))"
         )
     if exciter == "noise":
@@ -247,7 +250,7 @@ def _resonator_faust_lines(resonator: str) -> list[str]:
             "_str_d = max(1.0, min(4090.0, (ma.SR / max(20.0, eff_freq)) - 1.0 - _lp_a));",
             "_str_fb = max(0.5, min(0.9995, pow(0.001, 1.0 / max(1.0, max(0.05, decay_s) * max(20.0, eff_freq))) * (1.0 - 0.03 * eff_damp)));",
             "_str_lp = _ <: (*(1.0 - _lp_a), mem * _lp_a) :> +;",
-            "_sig = (exciter * 1.4) : ((+ : de.fdelay(4096, _str_d)) ~ (_str_lp : *(_str_fb)));",
+            "_sig = (exciter * 1.4) : ((+ : de.fdelay(4096, _str_d)) ~ (_str_lp : fi.dcblockerat(20.0) : *(_str_fb)));",
             "res_l = _sig;",
             "res_r = _sig;",
         ]
@@ -323,6 +326,7 @@ def _generate_physical_dsp(
         'import("stdfaust.lib");',
         _SOFT_LIM_FAUST,
         FAUST_TRUE_STEREO_WIDTH_DEF,
+        FAUST_TPT_BANDPASS_DEF,
         "",
         'freq = hslider("freq", 220.0, 20.0, 12000.0, 0.01);',
         'gain = hslider("gain", 0.8, 0.0, 2.0, 0.001);',
@@ -357,8 +361,9 @@ def _generate_physical_dsp(
         "_tone_cut = max(300.0, min(18000.0, 600.0 + eff_bright * 15000.0));",
         "_pre_l = res_l : fi.lowpass(2, _tone_cut) : *(gain * eff_level);",
         "_pre_r = res_r : fi.lowpass(2, _tone_cut) : *(gain * eff_level);",
-        "process = _ms_width_stereo(_pre_l, _pre_r, stereo_width) : (_soft_lim : fi.dcblockerat(20.0)), (_soft_lim : fi.dcblockerat(20.0));",
-        "effect = (fi.dcblockerat(20.0) : _soft_lim : fi.dcblockerat(20.0) : _soft_lim), (fi.dcblockerat(20.0) : _soft_lim : fi.dcblockerat(20.0) : _soft_lim);",
+        "_bus_lim = _ <: _, max(1.0, (abs : an.amp_follower_ud(0.0005, 0.05))) : / : _soft_lim;",
+        "process = _ms_width_stereo(_pre_l, _pre_r, stereo_width) : (_soft_lim : fi.svf.hp(20.0, 0.70710678)), (_soft_lim : fi.svf.hp(20.0, 0.70710678));",
+        "effect = (fi.svf.hp(20.0, 0.70710678) : _bus_lim), (fi.svf.hp(20.0, 0.70710678) : _bus_lim);",
     ]
     dsp = "\n".join(lines) + "\n"
     with _TOPOLOGY_DSP_CACHE_LOCK:

@@ -1,5 +1,6 @@
 """Session mixin: _SessionTargetsMixin."""
 
+import math
 import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -39,6 +40,24 @@ _BARE_UNIVERSAL_OWNERS: tuple[str, ...] = (
     "post_master",
     "post_master_fx",
 )
+
+
+def _midi_fx_numeric_params(stage: Any) -> dict[str, float]:
+    """Return modulatable finite numeric parameters (excluding bools) on a MidiFXStage."""
+    stage_params = getattr(stage, "params", None)
+    if not isinstance(stage_params, Mapping):
+        return {}
+    out: dict[str, float] = {}
+    for raw_param, raw_val in stage_params.items():
+        if isinstance(raw_val, bool):
+            continue
+        if not isinstance(raw_val, (int, float)):
+            continue
+        val = float(raw_val)
+        if not math.isfinite(val):
+            continue
+        out[str(raw_param)] = val
+    return out
 
 
 def _has_universal_target_prefix(target: str) -> bool:
@@ -176,7 +195,7 @@ class _SessionTargetsMixin(_SessionMixinHost):
         if owner_kind == "master":
             chain = self.master_fx
             if chain is None:
-                raise ValueError(
+                raise ParameterValidationError(
                     "Target owner 'master' has no master_fx FXChain to target"
                 )
         elif owner_kind == "post_master":
@@ -184,7 +203,7 @@ class _SessionTargetsMixin(_SessionMixinHost):
                 post_master_fx if post_master_fx is not None else self.post_master_fx
             )
             if chain is None:
-                raise ValueError(
+                raise ParameterValidationError(
                     "Target owner 'post_master' has no post_master_fx FXChain to target"
                 )
         else:
@@ -194,10 +213,12 @@ class _SessionTargetsMixin(_SessionMixinHost):
                 else self.buses.get(owner)
             )
             if obj is None or obj.fx is None:
-                raise ValueError(f"Target owner '{owner}' has no FXChain to target")
+                raise ParameterValidationError(
+                    f"Target owner '{owner}' has no FXChain to target"
+                )
             chain = obj.fx
         if param is None or not str(param).strip():
-            raise ValueError(
+            raise ParameterValidationError(
                 f"FX target on '{owner}' must include a parameter, e.g. 'fx:0.feedback'"
             )
         if stage_spec is None:
@@ -208,7 +229,7 @@ class _SessionTargetsMixin(_SessionMixinHost):
                     return idx, canon
                 except (KeyError, ValueError, TypeError):
                     continue
-            raise ValueError(
+            raise ParameterValidationError(
                 f"FXChain on '{owner}' has no stage exposing modulatable parameter '{param}'"
             )
         try:
@@ -217,7 +238,7 @@ class _SessionTargetsMixin(_SessionMixinHost):
             else:
                 stage_idx = chain._resolve_stage_index(str(stage_spec))
         except (KeyError, IndexError, ValueError) as exc:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"FX stage '{stage_spec}' not found on '{owner}'. "
                 + ", ".join(f"{i}:{st.name}" for i, st in enumerate(chain._stages))
             ) from exc
@@ -227,7 +248,7 @@ class _SessionTargetsMixin(_SessionMixinHost):
             stage.get_param(canon)
         except (KeyError, ValueError, TypeError) as exc:
             avail = ", ".join(stage.params) or "(none)"
-            raise ValueError(
+            raise ParameterValidationError(
                 f"FX stage {stage_idx}:{stage.name} on '{owner}' has no numeric parameter "
                 f"'{param}'. Available: {avail}"
             ) from exc
@@ -249,7 +270,7 @@ class _SessionTargetsMixin(_SessionMixinHost):
         """
         raw = str(raw_target).strip()
         if not raw:
-            raise ValueError("Universal target cannot be empty")
+            raise ParameterValidationError("Universal target cannot be empty")
         forced: str | None = None
         owner_kind: str | None = None
         owner: str | None = None
@@ -281,7 +302,7 @@ class _SessionTargetsMixin(_SessionMixinHost):
                     vca_name = parts[0].strip()
                     vca_rest = parts[1].strip() if len(parts) > 1 else ""
                 if vca_name not in self.vca_groups:
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Unknown VCA group '{vca_name}' in target '{raw_target}'. "
                         "Register it with add_vca_group() first."
                     )
@@ -292,7 +313,7 @@ class _SessionTargetsMixin(_SessionMixinHost):
                     or vca_low in self._PARAM_GAIN
                 ):
                     return "vca", vca_name, "fader_db", None
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Unsupported VCA target '{raw_target}': VCA groups support 'fader_db' "
                     f"(e.g. 'vca:{vca_name}.fader_db')"
                 )
@@ -300,19 +321,19 @@ class _SessionTargetsMixin(_SessionMixinHost):
                 mod_tail = raw[m.end() :]
                 sep_idxs = [idx for idx, ch in enumerate(mod_tail) if ch in ".:"]
                 if not sep_idxs:
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Modulator target '{raw_target}' must include a parameter, e.g. 'mod:lfo1.depth'"
                     )
                 idx = sep_idxs[0]
                 mod_name = mod_tail[:idx].strip()
                 mod_param = mod_tail[idx + 1 :].strip()
                 if mod_name not in self.modulators:
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Unknown modulator '{mod_name}' in target '{raw_target}'. "
                         "Register it with add_modulator() first."
                     )
                 if not mod_param:
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Modulator target '{raw_target}' is missing a parameter name"
                     )
                 canonical_param = _resolve_modulator_param(
@@ -403,14 +424,18 @@ class _SessionTargetsMixin(_SessionMixinHost):
                 elif owner in self.buses:
                     owner_kind = "bus"
                 else:
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Unknown target '{raw_target}': no Track or Bus named '{owner}'"
                     )
         assert owner_kind is not None and owner is not None
         if owner_kind == "track" and owner not in self.tracks:
-            raise ValueError(f"Unknown Track '{owner}' in target '{raw_target}'")
+            raise ParameterValidationError(
+                f"Unknown Track '{owner}' in target '{raw_target}'"
+            )
         if owner_kind == "bus" and owner not in self.buses:
-            raise ValueError(f"Unknown Bus '{owner}' in target '{raw_target}'")
+            raise ParameterValidationError(
+                f"Unknown Bus '{owner}' in target '{raw_target}'"
+            )
 
         r = rest.strip()
         if owner_kind == "master":
@@ -445,7 +470,7 @@ class _SessionTargetsMixin(_SessionMixinHost):
                     )
                 )
             ):
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Master target '{raw_target}' supports master gain_db, width, "
                     "master_fx, or post_master_fx stage parameters, e.g. 'master.gain_db', "
                     "'master.width', 'master.fx:0.gain_db', or 'post_master.fx:0.cutoff_hz'"
@@ -472,7 +497,7 @@ class _SessionTargetsMixin(_SessionMixinHost):
                     )
                 )
             ):
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Post-master target '{raw_target}' requires a post_master_fx stage "
                     "parameter, e.g. 'post_master.fx:0.cutoff_hz'"
                 )
@@ -496,7 +521,7 @@ class _SessionTargetsMixin(_SessionMixinHost):
             sep_pos = min(idx for idx, ch in enumerate(r) if ch in ".:")
             send_target = r[sep_pos + 1 :].strip()
             if not send_target:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Send pan target '{raw_target}' is missing the destination bus name"
                 )
             return owner_kind, owner, "send_pan", send_target
@@ -504,7 +529,7 @@ class _SessionTargetsMixin(_SessionMixinHost):
             sep_pos = min(idx for idx, ch in enumerate(r) if ch in ".:")
             send_target = r[sep_pos + 1 :].strip()
             if not send_target:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Send target '{raw_target}' is missing the destination bus name"
                 )
             return owner_kind, owner, "send", send_target
@@ -516,7 +541,7 @@ class _SessionTargetsMixin(_SessionMixinHost):
             sep_pos = min(idx for idx, ch in enumerate(r) if ch in ".:")
             synth_param = r[sep_pos + 1 :].strip()
             if owner_kind != "track" or self.tracks[owner].instrument is None:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Synth parameter target '{raw_target}' requires a Track with an instrument"
                 )
             defaults = self._synth_parameter_defaults(
@@ -527,13 +552,13 @@ class _SessionTargetsMixin(_SessionMixinHost):
                     owner, synth_param, allow_compile=allow_faust_compile
                 )
                 if resolved is None:
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Synth on track '{owner}' has no Faust hslider parameter '{synth_param}'. "
                         f"Available: {', '.join(sorted(defaults))}"
                     )
                 return owner_kind, owner, "synth", resolved
             if not synth_param:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Synth target '{raw_target}' is missing a parameter name"
                 )
             return owner_kind, owner, "synth", synth_param
@@ -570,6 +595,25 @@ class _SessionTargetsMixin(_SessionMixinHost):
                 raise ParameterValidationError(
                     f"MIDI FX stage '{m_stage_spec}' not found on track '{owner}'"
                 )
+            stage = stages[resolved_idx]
+            numeric_params = _midi_fx_numeric_params(stage)
+            avail_hint = ", ".join(sorted(numeric_params)) or "(none)"
+            if not m_param:
+                raise ParameterValidationError(
+                    f"MIDI FX target '{raw_target}' is missing a parameter name for stage "
+                    f"'{stage.name}' on track '{owner}'. Available numeric parameters: {avail_hint}"
+                )
+            if m_param not in numeric_params:
+                stage_params = getattr(stage, "params", None)
+                if isinstance(stage_params, Mapping) and m_param in stage_params:
+                    raise ParameterValidationError(
+                        f"MIDI FX stage '{stage.name}' parameter '{m_param}' on track '{owner}' "
+                        f"is not a finite numeric modulatable parameter. Available: {avail_hint}"
+                    )
+                raise ParameterValidationError(
+                    f"MIDI FX stage '{stage.name}' on track '{owner}' has no numeric parameter "
+                    f"'{m_param}'. Available: {avail_hint}"
+                )
             return owner_kind, owner, "midi_fx", (resolved_idx, m_param)
 
         # FX stage parameter target.
@@ -583,7 +627,7 @@ class _SessionTargetsMixin(_SessionMixinHost):
             if tail and tail[0] in ".:":
                 tail = tail[1:]
             if not tail:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"FX target '{raw_target}' must include a parameter, e.g. 'fx:0.feedback'"
                 )
             sep_idxs = [idx for idx, ch in enumerate(tail) if ch in ".:"]
@@ -623,7 +667,7 @@ class _SessionTargetsMixin(_SessionMixinHost):
                 )
                 if resolved is not None:
                     return owner_kind, owner, "synth", resolved
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Unsupported target '{raw_target}' on {owner_kind} '{owner}': {exc}"
             ) from exc
         return owner_kind, owner, "fx", (stage_idx, canon)
@@ -640,12 +684,12 @@ class _SessionTargetsMixin(_SessionMixinHost):
         if owner_kind == "mod":
             mod = self.modulators.get(owner)
             if mod is None:
-                raise ValueError(f"Unknown modulator '{owner}'")
+                raise ParameterValidationError(f"Unknown modulator '{owner}'")
             return _modulator_base_param(mod, str(extra))
         if owner_kind == "vca":
             vca = self.vca_groups.get(owner)
             if vca is None:
-                raise ValueError(f"Unknown VCA group '{owner}'")
+                raise ParameterValidationError(f"Unknown VCA group '{owner}'")
             return float(vca.fader_db)
         if owner_kind == "master":
             if category == "gain_db":
@@ -653,7 +697,7 @@ class _SessionTargetsMixin(_SessionMixinHost):
             if category == "width":
                 return float(self.master_width)
             if category != "fx" or self.master_fx is None:
-                raise ValueError(
+                raise ParameterValidationError(
                     "Master target requires master gain_db/width or master_fx stage parameter"
                 )
             stage_idx, param = extra
@@ -663,14 +707,14 @@ class _SessionTargetsMixin(_SessionMixinHost):
                 post_master_fx if post_master_fx is not None else self.post_master_fx
             )
             if category != "fx" or post_chain is None:
-                raise ValueError(
+                raise ParameterValidationError(
                     "Post-master target requires post_master_fx and an FX stage parameter"
                 )
             stage_idx, param = extra
             return float(post_chain.get_stage(int(stage_idx)).get_param(str(param)))
         obj = self.tracks.get(owner) if owner_kind == "track" else self.buses.get(owner)
         if obj is None:
-            raise ValueError(f"Unknown {owner_kind} '{owner}'")
+            raise ParameterValidationError(f"Unknown {owner_kind} '{owner}'")
         if category == "mute":
             return 1.0 if bool(getattr(obj, "mute", False)) else 0.0
         if category in (
@@ -714,10 +758,21 @@ class _SessionTargetsMixin(_SessionMixinHost):
             stage_idx, param = extra
             mchain = getattr(obj, "midi_fx", None)
             if mchain is None:
-                return 0.0
+                raise ParameterValidationError(
+                    f"Track '{owner}' has no midi_fx chain for parameter '{param}'"
+                )
             st = mchain.stages[int(stage_idx)]
-            val = st.params.get(str(param), 0.0)
-            return float(val) if isinstance(val, (int, float)) else 0.0
+            val = st.get_param(str(param))
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ParameterValidationError(
+                    f"MIDI FX stage '{st.name}' parameter '{param}' is not numeric (got {type(val).__name__})"
+                )
+            fval = float(val)
+            if not math.isfinite(fval):
+                raise ParameterValidationError(
+                    f"MIDI FX stage '{st.name}' parameter '{param}' is not finite ({fval})"
+                )
+            return fval
         if category == "synth":
             param = str(extra)
             defaults = self._synth_parameter_defaults(obj)
@@ -725,7 +780,7 @@ class _SessionTargetsMixin(_SessionMixinHost):
             if isinstance(inst_params, Mapping) and param in inst_params:
                 return float(inst_params[param])
             return float(defaults.get(param, 0.0))
-        raise ValueError(f"Unknown target category '{category}'")
+        raise ParameterValidationError(f"Unknown target category '{category}'")
 
     @staticmethod
     def _legacy_clip_category(track_name: str, raw_target: str) -> str | None:

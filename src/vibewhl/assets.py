@@ -22,7 +22,12 @@ from urllib.parse import urlparse
 
 from platformdirs import user_data_dir
 
-from vibewhl.core.errors import ParameterValidationError, VibewhlError
+from vibewhl.core.errors import (
+    DSPExecutionError,
+    LookupValidationError,
+    OfflineAssetError,
+    ParameterValidationError,
+)
 from vibewhl.theory._suggestions import format_unknown_name_error
 
 if TYPE_CHECKING:
@@ -44,32 +49,18 @@ _ASSET_LOCKS: dict[Path, threading.Lock] = {}
 QualityTier = Literal["studio", "standard", "starter", "legacy"]
 
 
-class OfflineAssetError(VibewhlError, RuntimeError):
-    """Raised when an asset is missing from local cache while offline mode is enabled."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        code: str | None = "offline_asset_missing",
-        hint: str | None = None,
-        location: str | None = None,
-    ) -> None:
-        super().__init__(message, code=code, hint=hint, location=location)
-
-
 def _validate_https_url(url: str) -> str:
     """Validate that an asset download URL uses the HTTPS scheme with a host."""
     parsed = urlparse(url)
     if parsed.scheme.lower() != "https" or not parsed.netloc:
-        raise ValueError(f"Asset URL must use https:// scheme: {url!r}")
+        raise ParameterValidationError(f"Asset URL must use https:// scheme: {url!r}")
     return url
 
 
 def _validate_sha256(sha256: str | None) -> str:
     """Validate and normalize a required 64-character hexadecimal SHA-256 digest."""
     if not isinstance(sha256, str) or not _SHA256_RE.fullmatch(sha256):
-        raise ValueError(
+        raise ParameterValidationError(
             f"A valid 64-character hexadecimal SHA-256 digest is required; got {sha256!r}."
         )
     return sha256.lower()
@@ -1747,7 +1738,9 @@ def get_starter_sfz(name: str) -> Path:
     key = name.strip().lower().removesuffix(".sfz")
     if key not in patches:
         valid = ", ".join(sorted(patches))
-        raise KeyError(f"Unknown bundled starter SFZ '{name}'. Available: {valid}")
+        raise LookupValidationError(
+            f"Unknown bundled starter SFZ '{name}'. Available: {valid}"
+        )
     return patches[key]
 
 
@@ -1923,13 +1916,13 @@ def _download_atomic(
                             if resp.status_code in _REDIRECT_STATUS_CODES:
                                 location = resp.headers.get("location")
                                 if not location:
-                                    raise RuntimeError(
+                                    raise DSPExecutionError(
                                         f"Redirect response ({resp.status_code}) from {current_url} missing Location header."
                                     )
                                 next_url = str(resp.url.join(location))
                                 _validate_https_url(next_url)
                                 if hop >= MAX_REDIRECTS:
-                                    raise RuntimeError(
+                                    raise DSPExecutionError(
                                         f"Too many redirects (>{MAX_REDIRECTS}) while downloading {candidate}."
                                     )
                                 current_url = next_url
@@ -1945,7 +1938,7 @@ def _download_atomic(
                                     content_length = None
                                 if content_length is not None:
                                     if content_length > max_bytes:
-                                        raise RuntimeError(
+                                        raise DSPExecutionError(
                                             f"Asset at {candidate} exceeds maximum allowed size "
                                             f"({content_length} bytes > {max_bytes} bytes)."
                                         )
@@ -1975,7 +1968,7 @@ def _download_atomic(
                                     if chunk:
                                         written += len(chunk)
                                         if written > max_bytes:
-                                            raise RuntimeError(
+                                            raise DSPExecutionError(
                                                 f"Downloaded asset from {candidate} exceeds maximum allowed size "
                                                 f"({written} bytes > {max_bytes} bytes)."
                                             )
@@ -1992,12 +1985,12 @@ def _download_atomic(
                                                 )
                                             )
                             if written < min_bytes:
-                                raise RuntimeError(
+                                raise DSPExecutionError(
                                     f"Downloaded asset from {candidate} is too small ({written} bytes < {min_bytes} bytes)."
                                 )
                             digest = hasher.hexdigest()
                             if digest != expected_sha256:
-                                raise RuntimeError(
+                                raise DSPExecutionError(
                                     f"SHA-256 mismatch for {candidate}: expected {expected_sha256}, got {digest}."
                                 )
                             tmp_path.replace(dest)
@@ -2089,7 +2082,7 @@ def _extract_zip_safe(
         with zipfile.ZipFile(zip_path, "r") as zf:
             infos = zf.infolist()
             if len(infos) > max_entries:
-                raise RuntimeError(
+                raise DSPExecutionError(
                     f"Zip archive '{zip_path.name}' contains too many entries "
                     f"({len(infos)} > {max_entries})."
                 )
@@ -2101,18 +2094,18 @@ def _extract_zip_safe(
                 if not target.is_relative_to(resolved_root) or (
                     not info.is_dir() and target == resolved_root
                 ):
-                    raise RuntimeError(
+                    raise DSPExecutionError(
                         f"Unsafe path in zip archive '{zip_path.name}': {info.filename}"
                     )
                 if not info.is_dir():
                     if info.file_size > max_entry_bytes:
-                        raise RuntimeError(
+                        raise DSPExecutionError(
                             f"Zip entry '{info.filename}' in '{zip_path.name}' exceeds "
                             f"maximum entry size ({info.file_size} bytes > {max_entry_bytes} bytes)."
                         )
                     declared_total += info.file_size
                     if declared_total > max_total_bytes:
-                        raise RuntimeError(
+                        raise DSPExecutionError(
                             f"Zip archive '{zip_path.name}' exceeds maximum total extracted size "
                             f"({declared_total} bytes > {max_total_bytes} bytes)."
                         )
@@ -2120,7 +2113,7 @@ def _extract_zip_safe(
                         info.compress_size <= 0
                         or (info.file_size / info.compress_size) > max_ratio
                     ):
-                        raise RuntimeError(
+                        raise DSPExecutionError(
                             f"Zip entry '{info.filename}' in '{zip_path.name}' exceeds "
                             f"maximum compression ratio ({max_ratio:g}:1)."
                         )
@@ -2154,12 +2147,12 @@ def _extract_zip_safe(
                             entry_written += len(chunk)
                             total_written += len(chunk)
                             if entry_written > max_entry_bytes:
-                                raise RuntimeError(
+                                raise DSPExecutionError(
                                     f"Zip entry '{info.filename}' in '{zip_path.name}' exceeds "
                                     f"maximum entry size ({entry_written} bytes > {max_entry_bytes} bytes)."
                                 )
                             if total_written > max_total_bytes:
-                                raise RuntimeError(
+                                raise DSPExecutionError(
                                     f"Zip archive '{zip_path.name}' exceeds maximum total extracted size "
                                     f"({total_written} bytes > {max_total_bytes} bytes)."
                                 )
@@ -2167,7 +2160,7 @@ def _extract_zip_safe(
                                 info.compress_size <= 0
                                 or (entry_written / info.compress_size) > max_ratio
                             ):
-                                raise RuntimeError(
+                                raise DSPExecutionError(
                                     f"Zip entry '{info.filename}' in '{zip_path.name}' exceeds "
                                     f"maximum compression ratio ({max_ratio:g}:1)."
                                 )
@@ -2240,7 +2233,7 @@ def ensure_soundfont(
 ) -> Path:
     """Ensure a named General MIDI SoundFont is cached locally and verified."""
     if name not in SOUNDFONT_REGISTRY:
-        raise ValueError(
+        raise ParameterValidationError(
             format_unknown_name_error("SoundFont", name, SOUNDFONT_REGISTRY)
         )
 
@@ -2339,7 +2332,9 @@ def ensure_sfz_bank(
 ) -> Path:
     """Ensure a curated, version-locked multi-sample SFZ bank is downloaded and extracted locally."""
     if name not in SFZ_BANK_REGISTRY:
-        raise ValueError(format_unknown_name_error("SFZ bank", name, SFZ_BANK_REGISTRY))
+        raise ParameterValidationError(
+            format_unknown_name_error("SFZ bank", name, SFZ_BANK_REGISTRY)
+        )
 
     spec = SFZ_BANK_REGISTRY[name]
     expected_sha256 = _validate_sha256(spec.sha256)
@@ -2409,7 +2404,9 @@ def ensure_ir(
 ) -> Path:
     """Ensure a curated on-demand OpenAIR convolution impulse response WAV is cached locally."""
     if name not in IR_REGISTRY:
-        raise ValueError(format_unknown_name_error("OpenAIR IR", name, IR_REGISTRY))
+        raise ParameterValidationError(
+            format_unknown_name_error("OpenAIR IR", name, IR_REGISTRY)
+        )
 
     spec = IR_REGISTRY[name]
     expected_sha256 = _validate_sha256(spec.sha256)
@@ -2461,7 +2458,7 @@ def ensure_ir(
                 **download_kwargs,
             )
             if not valid_audio(candidate):
-                raise RuntimeError(
+                raise DSPExecutionError(
                     f"Downloaded OpenAIR IR '{name}' is not a decodable mono/stereo/true-stereo audio file."
                 )
             candidate.replace(dest)
@@ -2738,7 +2735,9 @@ def plan_assets(
     for name in _dedupe_preserve_order(soundfonts):
         if name not in SOUNDFONT_REGISTRY:
             valid = ", ".join(sorted(SOUNDFONT_REGISTRY))
-            raise ValueError(f"Unknown SoundFont '{name}'. Available: {valid}")
+            raise ParameterValidationError(
+                f"Unknown SoundFont '{name}'. Available: {valid}"
+            )
         spec = SOUNDFONT_REGISTRY[name]
         dest = root / "soundfonts" / spec.filename
         cached_bytes = _path_disk_bytes(dest)
@@ -2758,7 +2757,9 @@ def plan_assets(
     for name in _dedupe_preserve_order(sfz_banks):
         if name not in SFZ_BANK_REGISTRY:
             valid = ", ".join(sorted(SFZ_BANK_REGISTRY))
-            raise ValueError(f"Unknown SFZ bank '{name}'. Available: {valid}")
+            raise ParameterValidationError(
+                f"Unknown SFZ bank '{name}'. Available: {valid}"
+            )
         spec = SFZ_BANK_REGISTRY[name]
         bank_dir = root / "sfz" / name
         cached = _is_sfz_bank_ready(bank_dir, spec)
@@ -2778,7 +2779,9 @@ def plan_assets(
     for name in _dedupe_preserve_order(irs):
         if name not in IR_REGISTRY:
             valid = ", ".join(sorted(IR_REGISTRY))
-            raise ValueError(f"Unknown OpenAIR IR '{name}'. Available: {valid}")
+            raise ParameterValidationError(
+                f"Unknown OpenAIR IR '{name}'. Available: {valid}"
+            )
         spec = IR_REGISTRY[name]
         dest = root / "irs" / spec.filename
         cached_bytes = _path_disk_bytes(dest)

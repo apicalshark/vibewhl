@@ -80,6 +80,15 @@ def format_session_inspect_text(
                 f"  - {vname}: fader={v['fader_db']:+.1f}dB "
                 f"members={v['members']}{vflag_s}"
             )
+    if info.get("link_groups"):
+        lines.append(f"Link Groups ({len(info['link_groups'])}):")
+        for lg_name, lg in info["link_groups"].items():
+            dis_s = " [disabled]" if not lg.get("enabled", True) else ""
+            lines.append(f"  - {lg_name}: members={lg['members']}{dis_s}")
+    if info.get("mix_snapshots"):
+        lines.append(
+            "Mix Snapshots: " + ", ".join(sorted(info["mix_snapshots"].keys()))
+        )
     if info["sidechains"]:
         lines.append(
             "Sidechains: "
@@ -116,6 +125,14 @@ def format_session_inspect_text(
                 f"{s['name']}@{s['start_beat']:.1f}..{s['end_beat']:.1f}"
                 + (" [M]" if s.get("mute") else "")
                 for s in info["playlist"]["sections"]
+            )
+        )
+    if info["playlist"].get("markers"):
+        lines.append(
+            "Markers: "
+            + ", ".join(
+                f"{m['name']}@{float(m['beat']):.1f}"
+                for m in info["playlist"]["markers"]
             )
         )
     if info["playlist"].get("take_lanes"):

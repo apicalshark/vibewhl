@@ -147,6 +147,15 @@ def _serialize_stage_value(value: Any, stage_name: str, key: str) -> Any:
         return {
             str(k): _serialize_stage_value(v, stage_name, key) for k, v in value.items()
         }
+    import dataclasses
+
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {
+            f.name: _serialize_stage_value(
+                getattr(value, f.name), stage_name, f"{key}.{f.name}"
+            )
+            for f in dataclasses.fields(value)
+        }
     if hasattr(value, "item") and callable(value.item):
         return value.item()
     raise ValueError(

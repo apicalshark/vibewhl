@@ -23,10 +23,11 @@ from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 if TYPE_CHECKING:
     from vibewhl.core.timeline import Timeline
 
-WarpMode = Literal["beats", "tones", "complex", "complex_pro", "repitch"]
+WarpMode = Literal["beats", "tones", "texture", "complex", "complex_pro", "repitch"]
 VALID_WARP_MODES: tuple[WarpMode, ...] = (
     "beats",
     "tones",
+    "texture",
     "complex",
     "complex_pro",
     "repitch",
@@ -714,7 +715,7 @@ def _stretch_tones_data(
 _WARP_RUBBERBAND_PRESETS: dict[str, dict[str, str | bool]] = {
     "beats": {
         "transient_mode": "crisp",
-        "transient_detector": "compound",
+        "transient_detector": "percussive",
         "preserve_formants": False,
     },
     "tones": {
@@ -723,8 +724,8 @@ _WARP_RUBBERBAND_PRESETS: dict[str, dict[str, str | bool]] = {
         "preserve_formants": True,
     },
     "texture": {
-        "transient_mode": "mixed",
-        "transient_detector": "percussive",
+        "transient_mode": "smooth",
+        "transient_detector": "soft",
         "preserve_formants": False,
     },
     "complex": {
@@ -1041,37 +1042,15 @@ def apply_warp_markers(
         out[:, d0:d1] = seg.data
         return AudioBuffer(out)
 
-    # Continuous Rubber Band time-varying stretch curve path for multi-segment
-    # pitch-preserving warps (zero boundary seams).
-    if warp_mode != "repitch" and all(
-        (s1 - s0) > 0 and (d1 - d0) > 0 for s0, s1, d0, d1 in seg_bounds
-    ):
-        s_first = seg_bounds[0][0]
-        s_last = seg_bounds[-1][1]
-        d_first = seg_bounds[0][2]
-        d_last = seg_bounds[-1][3]
-        src_span = s_last - s_first
-        dst_span = d_last - d_first
-        contiguous_src = all(
-            seg_bounds[k][1] == seg_bounds[k + 1][0] for k in range(n_segs - 1)
-        )
-        if contiguous_src and src_span >= 256 and dst_span > 0:
-            rate_curve = np.ones(src_span, dtype=np.float64)
-            for s0, s1, d0, d1 in seg_bounds:
-                rate_curve[s0 - s_first : s1 - s_first] = (s1 - s0) / float(d1 - d0)
-            rb_warped = _rubberband_process(
-                buf.data[:, s_first:s_last],
-                rate_curve,
-                mode=warp_mode,
-                target_samples=dst_span,
-            )
-            if rb_warped is not None:
-                out = np.zeros((2, out_len), dtype=np.float32)
-                out[:, d_first:d_last] = rb_warped
-                return AudioBuffer(out)
-
-    # Interior boundary overlap sizes (capped to avoid exceeding adjacent segment lengths)
+    # Interior boundary overlap sizes (capped to avoid exceeding adjacent segment lengths).
+    # All multi-segment warps (including pitch-preserving modes) stretch each segment at a
+    # constant scalar rate with exact target length and blend boundaries via Hann overlap-add
+    # so Rubber Band never accumulates variable-rate block lag or truncates trailing audio.
     max_ov = max(0, int(crossfade_samples))
+    if warp_mode == "beats":
+        # Keep beats crossfades tight enough to prevent transient smearing/double-triggering
+        # while staying smooth and click-free across boundaries.
+        max_ov = min(max_ov, 192)
     overlaps = [0] * (n_segs + 1)
     for b in range(1, n_segs):
         prev_dst = seg_bounds[b - 1][3] - seg_bounds[b - 1][2]
@@ -1098,21 +1077,41 @@ def apply_warp_markers(
         right_pad_dst = ext_d1 - d1
         ext_dst_len = ext_d1 - ext_d0
 
-        # Extend source slice proportionally (clamped to buffer bounds)
-        src_pad_l = round(left_pad_dst * rate)
-        src_pad_r = round(right_pad_dst * rate)
-        ext_s0 = max(0, s0 - src_pad_l)
-        ext_s1 = min(buf.num_samples, s1 + src_pad_r)
+        # Add extra steady-state analysis context around interior boundaries for
+        # pitch-preserving modes so Rubber Band's STFT window is fully settled
+        # across the Hann crossfade region, then trim the context back off.
+        ctx_l = 1024 if (warp_mode != "repitch" and i > 0) else 0
+        ctx_r = 1024 if (warp_mode != "repitch" and i < n_segs - 1) else 0
+        total_dst_len = ctx_l + ext_dst_len + ctx_r
 
-        piece = AudioBuffer(buf.data[:, ext_s0:ext_s1].copy())
-        ext_src_len = ext_s1 - ext_s0
-        ext_rate = ext_src_len / float(ext_dst_len) if ext_dst_len > 0 else rate
-        if abs(ext_rate - 1.0) <= 1e-6 and ext_src_len == ext_dst_len:
-            seg_data = piece.data.astype(np.float64, copy=False)
+        # Extend source slice proportionally into adjacent context, zero-padding any
+        # out-of-bounds context so marker alignment (s0 -> d0, s1 -> d1) stays exact.
+        src_pad_l = round((left_pad_dst + ctx_l) * rate)
+        src_pad_r = round((right_pad_dst + ctx_r) * rate)
+        want_s0 = s0 - src_pad_l
+        want_s1 = s1 + src_pad_r
+        ext_s0 = max(0, want_s0)
+        ext_s1 = min(buf.num_samples, want_s1)
+        pad_pre = ext_s0 - want_s0
+        pad_post = want_s1 - ext_s1
+
+        raw_slice = buf.data[:, ext_s0:ext_s1].copy()
+        if pad_pre > 0 or pad_post > 0:
+            raw_slice = np.pad(
+                raw_slice,
+                ((0, 0), (pad_pre, pad_post)),
+                mode="constant",
+            )
+        piece = AudioBuffer(raw_slice)
+        ext_src_len = piece.num_samples
+        ext_rate = ext_src_len / float(total_dst_len) if total_dst_len > 0 else rate
+        if abs(ext_rate - 1.0) <= 1e-6 and ext_src_len == total_dst_len:
+            stretched = piece.data.astype(np.float64, copy=False)
         else:
-            seg_data = time_stretch_buffer(
-                piece, ext_rate, mode=warp_mode, target_samples=ext_dst_len
+            stretched = time_stretch_buffer(
+                piece, ext_rate, mode=warp_mode, target_samples=total_dst_len
             ).data.astype(np.float64, copy=False)
+        seg_data = stretched[:, ctx_l : ctx_l + ext_dst_len]
 
         # Build Hann overlap-add window: fades in over overlaps[i], fades out over overlaps[i+1]
         win = np.ones(ext_dst_len, dtype=np.float64)

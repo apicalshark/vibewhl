@@ -53,7 +53,8 @@ class _SessionRippleMixin(_SessionMixinHost):
 
         # Snapshot state for transactional rollback on any failure
         snap_playlist = copy.deepcopy(self.playlist)
-        snap_timeline = copy.deepcopy(self.timeline)
+        snap_tempo_points = copy.deepcopy(self.tempo_points)
+        snap_meter_map = copy.deepcopy(self.meter_map)
         snap_bars = self.bars
         snap_track_clips = {k: copy.deepcopy(v.clips) for k, v in self.tracks.items()}
         snap_track_autos = {
@@ -75,12 +76,16 @@ class _SessionRippleMixin(_SessionMixinHost):
                     trk.pan_automation.insert_time(at_b, delta_b)
 
             if target_tracks is None:
-                self.timeline.insert_time(at_b, delta_b)
+                tl = self.timeline
+                tl.insert_time(at_b, delta_b)
+                self.tempo_points = list(tl.tempo_points)
+                self.meter_map = tl.meter_map
                 bpb = max(1.0, float(self.beats_per_bar))
                 self.bars = float(self.bars) + delta_b / bpb
         except Exception:
             self.playlist = snap_playlist
-            self._timeline = snap_timeline
+            self.tempo_points = snap_tempo_points
+            self.meter_map = snap_meter_map
             self.bars = snap_bars
             for k, clips in snap_track_clips.items():
                 self.tracks[k].clips = clips
@@ -117,7 +122,8 @@ class _SessionRippleMixin(_SessionMixinHost):
                 target_tracks.add(str(t))
 
         snap_playlist = copy.deepcopy(self.playlist)
-        snap_timeline = copy.deepcopy(self.timeline)
+        snap_tempo_points = copy.deepcopy(self.tempo_points)
+        snap_meter_map = copy.deepcopy(self.meter_map)
         snap_bars = self.bars
         snap_track_clips = {k: copy.deepcopy(v.clips) for k, v in self.tracks.items()}
         snap_track_autos = {
@@ -158,12 +164,16 @@ class _SessionRippleMixin(_SessionMixinHost):
                     trk.pan_automation.delete_range(s_b, e_b)
 
             if target_tracks is None:
-                self.timeline.delete_range(s_b, e_b)
+                tl = self.timeline
+                tl.delete_range(s_b, e_b)
+                self.tempo_points = list(tl.tempo_points)
+                self.meter_map = tl.meter_map
                 bpb = max(1.0, float(self.beats_per_bar))
                 self.bars = max(0.25, float(self.bars) - delta_b / bpb)
         except Exception:
             self.playlist = snap_playlist
-            self._timeline = snap_timeline
+            self.tempo_points = snap_tempo_points
+            self.meter_map = snap_meter_map
             self.bars = snap_bars
             for k, clips in snap_track_clips.items():
                 self.tracks[k].clips = clips

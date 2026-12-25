@@ -177,13 +177,44 @@ class FXStage:
     params: dict[str, Any] = field(default_factory=dict)
     plugin_config: dict[str, Any] = field(default_factory=dict)
     stream_safe: bool = False
+    _latency_samples: int | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         self.enabled = bool(self.enabled)
         self.mix = float(self.mix)
         self.stream_safe = bool(self.stream_safe)
+        if self._latency_samples is not None:
+            self._latency_samples = max(0, int(self._latency_samples))
         if not self.name:
             self.name = "stage"
+
+    @property
+    def latency_samples(self) -> int:
+        """Reported processing latency in samples (>= 0) for this stage."""
+        if not self.enabled:
+            return 0
+        if self._latency_samples is not None:
+            return self._latency_samples
+        if "latency_samples" in self.params:
+            val = self.params["latency_samples"]
+            if isinstance(
+                val, (int, float, np.integer, np.floating)
+            ) and not isinstance(val, bool):
+                return max(0, round(float(val)))
+        raw_lat = getattr(self.processor, "latency_samples", None)
+        if callable(raw_lat):
+            raw_lat = raw_lat()
+        if isinstance(
+            raw_lat, (int, float, np.integer, np.floating)
+        ) and not isinstance(raw_lat, bool):
+            return max(0, round(float(raw_lat)))
+        if self.method_name:
+            from vibewhl.fx._descriptors import FX_STAGE_REGISTRY
+
+            desc = FX_STAGE_REGISTRY.get(self.method_name)
+            if desc is not None:
+                return desc.compute_latency_samples(self.params)
+        return 0
 
     def reset(self) -> None:
         """Clear internal DSP state for Pedalboard plugin or stateful callable stages."""

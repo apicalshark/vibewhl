@@ -142,7 +142,7 @@ class ExportFormat(str, Enum):
         if isinstance(value, cls):
             return value
         if not isinstance(value, str):
-            raise TypeError(f"Unsupported export format: {value!r}")
+            raise TypeValidationError(f"Unsupported export format: {value!r}")
         norm = value.strip().lower().lstrip(".")
         if norm == "aif":
             norm = "aiff"
@@ -150,7 +150,7 @@ class ExportFormat(str, Enum):
             return cls(norm)
         except ValueError as exc:
             supported = ", ".join(fmt.value for fmt in cls)
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Unsupported export format {value!r}. Supported formats: {supported}."
             ) from exc
 
@@ -161,7 +161,7 @@ class ExportFormat(str, Enum):
         fmt_str = _EXTENSION_TO_FORMAT.get(suffix)
         if fmt_str is None:
             supported = ", ".join(sorted(_EXTENSION_TO_FORMAT))
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Cannot infer export format from extension {suffix!r} on {str(path)!r}. "
                 f"Pass format=... explicitly or use a supported extension ({supported})."
             )
@@ -337,7 +337,7 @@ class ExportMetadata:
         if isinstance(value, Mapping):
             unknown = set(value.keys()) - _METADATA_KEYS
             if unknown:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Unsupported metadata field(s): {sorted(unknown)}. "
                     f"Supported fields: {sorted(_METADATA_KEYS)}."
                 )
@@ -345,7 +345,7 @@ class ExportMetadata:
             if "cue_markers" in kwargs and kwargs["cue_markers"] is not None:
                 kwargs["cue_markers"] = tuple(kwargs["cue_markers"])
             return cls(**kwargs)
-        raise ValueError(
+        raise ParameterValidationError(
             f"metadata must be ExportMetadata, mapping, or None; got {type(value).__name__}"
         )
 
@@ -481,13 +481,15 @@ class ExportMetadata:
 def _format_bpm(bpm: float | str) -> str:
     """Validate and format a BPM value as a clean numeric string."""
     if isinstance(bpm, bool):
-        raise TypeError(f"Invalid BPM value: {bpm!r}")
+        raise TypeValidationError(f"Invalid BPM value: {bpm!r}")
     try:
         numeric = float(bpm)
     except (TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid BPM value: {bpm!r}") from exc
+        raise ParameterValidationError(f"Invalid BPM value: {bpm!r}") from exc
     if not math.isfinite(numeric) or numeric <= 0.0:
-        raise ValueError(f"BPM must be a positive finite number, got {bpm!r}")
+        raise ParameterValidationError(
+            f"BPM must be a positive finite number, got {bpm!r}"
+        )
     if numeric.is_integer():
         return str(int(numeric))
     return f"{numeric:g}"
@@ -495,15 +497,17 @@ def _format_bpm(bpm: float | str) -> str:
 
 def _validate_sample_rate(sample_rate: int, fmt: ExportFormat) -> int:
     if isinstance(sample_rate, bool) or not isinstance(sample_rate, int):
-        raise TypeError(f"sample_rate must be an integer, got {sample_rate!r}")
+        raise TypeValidationError(
+            f"sample_rate must be an integer, got {sample_rate!r}"
+        )
     if sample_rate < _MIN_SAMPLE_RATE or sample_rate > _MAX_SAMPLE_RATE:
-        raise ValueError(
+        raise ParameterValidationError(
             f"sample_rate must be between {_MIN_SAMPLE_RATE} and {_MAX_SAMPLE_RATE} Hz, "
             f"got {sample_rate}"
         )
     if fmt == ExportFormat.MP3 and sample_rate not in _MP3_VALID_SAMPLE_RATES:
         valid = ", ".join(str(r) for r in sorted(_MP3_VALID_SAMPLE_RATES))
-        raise ValueError(
+        raise ParameterValidationError(
             f"MP3 does not support sample_rate={sample_rate}. Supported MP3 rates: {valid}."
         )
     return sample_rate
@@ -516,7 +520,7 @@ def _resolve_bit_depth_subtype(
     """Validate bit_depth for `fmt` and return soundfile subtype (or None for lossy)."""
     if fmt.value in _LOSSY_FORMATS:
         if bit_depth is not None:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"bit_depth={bit_depth!r} is not supported for lossy format {fmt.value!r}."
             )
         return None
@@ -525,7 +529,7 @@ def _resolve_bit_depth_subtype(
         return "PCM_24"
 
     if isinstance(bit_depth, bool):
-        raise TypeError(f"Invalid bit_depth: {bit_depth!r}")
+        raise TypeValidationError(f"Invalid bit_depth: {bit_depth!r}")
 
     if isinstance(bit_depth, int):
         mapping = {16: "PCM_16", 24: "PCM_24", 32: "FLOAT"}
@@ -559,19 +563,19 @@ def _resolve_bit_depth_subtype(
         subtype = None
 
     if subtype is None:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Unsupported bit_depth={bit_depth!r} for format {fmt.value!r}. "
             "Use 16 ('PCM_16'), 24 ('PCM_24'), 32 ('FLOAT' / 'float32'), "
             "'PCM_32', or 'DOUBLE'."
         )
 
     if fmt == ExportFormat.FLAC and subtype not in {"PCM_16", "PCM_24", "PCM_S8"}:
-        raise ValueError(
+        raise ParameterValidationError(
             "FLAC only supports 16-bit ('PCM_16') and 24-bit ('PCM_24') integer PCM; "
             f"{subtype!r} is not supported."
         )
     if not sf.check_format(fmt.value.upper(), subtype):
-        raise ValueError(
+        raise ParameterValidationError(
             f"Unsupported bit_depth/subtype {bit_depth!r} ({subtype!r}) for format {fmt.value!r}."
         )
     return subtype
@@ -584,7 +588,7 @@ def _resolve_lossy_quality(
     """Validate and normalize lossy quality/bitrate for MP3, OGG, or M4A."""
     if fmt.value in _LOSSLESS_FORMATS:
         if quality is not None:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"quality/bitrate={quality!r} is not supported for lossless format {fmt.value!r}."
             )
         return None
@@ -593,12 +597,12 @@ def _resolve_lossy_quality(
         if quality is None:
             return "320 kbps"
         if isinstance(quality, bool):
-            raise ValueError(f"Invalid MP3 quality: {quality!r}")
+            raise ParameterValidationError(f"Invalid MP3 quality: {quality!r}")
         if isinstance(quality, (int, float)):
             kbps = int(quality)
             if float(quality) != float(kbps) or kbps not in _MP3_VALID_CBR_KBPS:
                 valid = ", ".join(str(b) for b in sorted(_MP3_VALID_CBR_KBPS))
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Unsupported MP3 bitrate {quality!r}. Valid CBR bitrates (kbps): {valid}."
                 )
             return f"{kbps} kbps"
@@ -614,11 +618,11 @@ def _resolve_lossy_quality(
                 kbps = int(br_m.group(1))
                 if kbps not in _MP3_VALID_CBR_KBPS:
                     valid = ", ".join(str(b) for b in sorted(_MP3_VALID_CBR_KBPS))
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Unsupported MP3 bitrate {quality!r}. Valid CBR bitrates (kbps): {valid}."
                     )
                 return f"{kbps} kbps"
-        raise ValueError(
+        raise ParameterValidationError(
             f"Unsupported MP3 quality {quality!r}. Use a CBR bitrate (e.g. 128, 320, '320k'), "
             "a VBR preset ('V0'-'V9'), or 'best'/'worst'/'fastest'/'slowest'."
         )
@@ -627,12 +631,12 @@ def _resolve_lossy_quality(
         if quality is None:
             return "192 kbps"
         if isinstance(quality, bool):
-            raise ValueError(f"Invalid OGG quality: {quality!r}")
+            raise ParameterValidationError(f"Invalid OGG quality: {quality!r}")
         if isinstance(quality, (int, float)):
             kbps = int(quality)
             if float(quality) != float(kbps) or kbps not in _OGG_VALID_KBPS:
                 valid = ", ".join(str(b) for b in sorted(_OGG_VALID_KBPS))
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Unsupported OGG bitrate {quality!r}. Valid bitrates (kbps): {valid}."
                 )
             return f"{kbps} kbps"
@@ -645,11 +649,11 @@ def _resolve_lossy_quality(
                 kbps = int(br_m.group(1))
                 if kbps not in _OGG_VALID_KBPS:
                     valid = ", ".join(str(b) for b in sorted(_OGG_VALID_KBPS))
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Unsupported OGG bitrate {quality!r}. Valid bitrates (kbps): {valid}."
                     )
                 return f"{kbps} kbps"
-        raise ValueError(
+        raise ParameterValidationError(
             f"Unsupported OGG quality {quality!r}. Use a bitrate (e.g. 128, '192k', 320) "
             "or 'best'/'worst'/'fastest'/'slowest'."
         )
@@ -658,37 +662,37 @@ def _resolve_lossy_quality(
         if quality is None:
             return "320k"
         if isinstance(quality, bool):
-            raise ValueError(f"Invalid M4A bitrate: {quality!r}")
+            raise ParameterValidationError(f"Invalid M4A bitrate: {quality!r}")
         if isinstance(quality, (int, float)):
             kbps = int(quality)
             if kbps <= 0 or float(quality) != float(kbps):
-                raise ValueError(f"Invalid M4A bitrate: {quality!r}")
+                raise ParameterValidationError(f"Invalid M4A bitrate: {quality!r}")
             return f"{kbps}k"
         if isinstance(quality, str):
             stripped = quality.strip()
             if not stripped or stripped.startswith("-"):
-                raise ValueError(f"Invalid M4A bitrate: {quality!r}")
+                raise ParameterValidationError(f"Invalid M4A bitrate: {quality!r}")
             br_m = _BITRATE_RE.match(stripped)
             if br_m:
                 kbps = int(br_m.group(1))
                 if kbps <= 0:
-                    raise ValueError(f"Invalid M4A bitrate: {quality!r}")
+                    raise ParameterValidationError(f"Invalid M4A bitrate: {quality!r}")
                 return f"{kbps}k"
-        raise ValueError(
+        raise ParameterValidationError(
             f"Invalid M4A bitrate {quality!r}. Use a positive bitrate like '192k', '320k', or 256."
         )
 
-    raise ValueError(f"Unsupported export format: {fmt!r}")
+    raise ParameterValidationError(f"Unsupported export format: {fmt!r}")
 
 
 def _validate_filename(filename: str | None) -> str | None:
     if filename is None:
         return None
     if not isinstance(filename, str) or not filename.strip():
-        raise ValueError(f"Invalid export filename: {filename!r}")
+        raise ParameterValidationError(f"Invalid export filename: {filename!r}")
     p = Path(filename)
     if p.is_absolute() or p.name != filename or filename in (".", ".."):
-        raise ValueError(
+        raise ParameterValidationError(
             f"Export filename must be a plain filename without directory components: {filename!r}"
         )
     return filename
@@ -706,7 +710,7 @@ def _coerce_dither_mode(
         return "auto" if value else "none"
     if isinstance(value, str):
         return normalize_dither_mode(value)
-    raise TypeError(
+    raise TypeValidationError(
         f"dither must be a DitherMode string, bool, or None, got {type(value).__name__}"
     )
 
@@ -723,7 +727,9 @@ def _validate_clip_guard(
         return default
     if not isinstance(value, str) or value not in _VALID_CLIP_GUARDS:
         valid = ", ".join(sorted(_VALID_CLIP_GUARDS))
-        raise ValueError(f"Invalid clip_guard {value!r}; expected one of: {valid}")
+        raise ParameterValidationError(
+            f"Invalid clip_guard {value!r}; expected one of: {valid}"
+        )
     return value  # type: ignore[return-value]
 
 
@@ -738,11 +744,11 @@ def _validate_m4a_fields(
 
     if fmt != ExportFormat.M4A:
         if m4a_codec is not None:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"m4a_codec={m4a_codec!r} is only supported for format 'm4a', got {fmt.value!r}."
             )
         if m4a_max_peak_dbfs is not None:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"m4a_max_peak_dbfs={m4a_max_peak_dbfs!r} is only supported for format 'm4a', "
                 f"got {fmt.value!r}."
             )
@@ -840,7 +846,7 @@ class ExportConfig:
         if self.dither_seed is not None and (
             isinstance(self.dither_seed, bool) or not isinstance(self.dither_seed, int)
         ):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"dither_seed must be an int or None, got {self.dither_seed!r}"
             )
         _validate_m4a_fields(
@@ -891,7 +897,7 @@ def apply_tpdf_dither(
     if frames.size == 0:
         return frames.astype(np.float64, copy=True)
     if bit_depth <= 0:
-        raise ValueError(f"bit_depth must be positive, got {bit_depth}")
+        raise ParameterValidationError(f"bit_depth must be positive, got {bit_depth}")
     dithered = apply_dither(
         frames,
         bit_depth=bit_depth,
@@ -1065,7 +1071,7 @@ def _resolve_export_spec(
             or m4a_codec is not None
             or m4a_max_peak_dbfs is not None
         ):
-            raise ValueError(
+            raise ParameterValidationError(
                 "Pass either config=ExportConfig(...) or explicit format/sample_rate/"
                 "bit_depth/quality/bitrate/dither/clip_guard/m4a_* kwargs, not both."
             )
@@ -1083,7 +1089,7 @@ def _resolve_export_spec(
         )
     else:
         if quality is not None and bitrate is not None:
-            raise ValueError("Pass either quality or bitrate, not both.")
+            raise ParameterValidationError("Pass either quality or bitrate, not both.")
         fmt = (
             ExportFormat.parse(format)
             if format is not None
@@ -1104,7 +1110,9 @@ def _resolve_export_spec(
     if eff_seed is not None and (
         isinstance(eff_seed, bool) or not isinstance(eff_seed, int)
     ):
-        raise ValueError(f"dither_seed must be an int or None, got {eff_seed!r}")
+        raise ParameterValidationError(
+            f"dither_seed must be an int or None, got {eff_seed!r}"
+        )
     _validate_m4a_fields(
         fmt,
         m4a_codec=eff_m4a_codec,
@@ -1278,7 +1286,7 @@ def _encode_prepared_frames(
             )
         return _build_export_result(out, fmt, requested_keys, written_set)
 
-    raise ValueError(f"Unsupported export format: {fmt!r}")
+    raise ParameterValidationError(f"Unsupported export format: {fmt!r}")
 
 
 def export_buffer_batch(

@@ -597,7 +597,7 @@ def test_freeze_fingerprint_invalidates_on_callable_modulators_and_custom_object
     from vibewhl.core.freeze import FREEZE_CACHE_VERSION, _serialize_value
     from vibewhl.core.modulation import LFO, MacroKnob, MacroRoute
 
-    assert FREEZE_CACHE_VERSION == 4
+    assert FREEZE_CACHE_VERSION == 5
 
     # 1. Callable dataclass (LFO) and callable public-__dict__ object (MacroKnob)
     lfo_a = LFO(waveform="sine", rate_hz=2.0, depth=0.5)

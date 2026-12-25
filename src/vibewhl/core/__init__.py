@@ -19,6 +19,9 @@ from vibewhl.core._hooks import (
     register_midi_fx_factory as _register_midi_fx_factory,
 )
 from vibewhl.core._hooks import (
+    register_midi_fx_rack_factory as _register_midi_fx_rack_factory,
+)
+from vibewhl.core._hooks import (
     register_stream_reader_handlers as _register_stream_reader_handlers,
 )
 
@@ -67,6 +70,14 @@ def _lazy_midi_fx_factory(*, seed: int = 0) -> Any:
     return MidiFXChain(seed=seed)
 
 
+def _lazy_midi_fx_rack_factory(preset: Any | None = None) -> Any:
+    from vibewhl.core.midi_fx_rack import MidiFXRack
+
+    if preset is not None:
+        return MidiFXRack.from_preset(preset)
+    return MidiFXRack()
+
+
 def _lazy_resolve_asset_path(
     raw_path: Any,
     *,
@@ -113,6 +124,7 @@ _register_stream_reader_handlers(_lazy_stream_read_all, _lazy_is_m4a_or_aac)
 _register_export_handler(_lazy_export_buffer)
 _register_audio_to_midi_handler(_lazy_audio_to_midi)
 _register_midi_fx_factory(_lazy_midi_fx_factory)
+_register_midi_fx_rack_factory(_lazy_midi_fx_rack_factory)
 _register_asset_resolver_handlers(
     _lazy_resolve_asset_path,
     _lazy_record_asset_trace,
@@ -251,9 +263,11 @@ if TYPE_CHECKING:
     )
     from vibewhl.core.errors import (
         AssetNotFoundError,
+        CorruptAudioError,
         DSPExecutionError,
         LookupValidationError,
         MissingDependencyError,
+        OfflineAssetError,
         ParameterValidationError,
         SessionValidationError,
         TypeValidationError,
@@ -569,6 +583,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "ChordLane": "vibewhl.core.playlist",
     "Clip": "vibewhl.core.playlist",
     "ClipSlot": "vibewhl.core.scene_matrix",
+    "CorruptAudioError": "vibewhl.core.errors",
     "CueMarker": "vibewhl.core._wav_chunks",
     "DSPExecutionError": "vibewhl.core.errors",
     "DitherMode": "vibewhl.core.dither",
@@ -618,6 +633,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "NoteEvent": "vibewhl.core.timeline",
     "NoteExpression": "vibewhl.core.timeline",
     "NoteSpec": "vibewhl.core.presets",
+    "OfflineAssetError": "vibewhl.core.errors",
     "OnsetResult": "vibewhl.core.musical_analysis",
     "Param": "vibewhl.core.catalog",
     "ParameterSpec": "vibewhl.core.params",
@@ -902,6 +918,7 @@ __all__ = [
     "ClipSlot",
     "CompRegion",
     "ConductorMidi",
+    "CorruptAudioError",
     "CounterpointerMidi",
     "CueMarker",
     "CurveCV",
@@ -984,6 +1001,7 @@ __all__ = [
     "NoteRandom",
     "NoteRandomModulator",
     "NoteSpec",
+    "OfflineAssetError",
     "OnsetResult",
     "OracleMidi",
     "PadseqMidi",

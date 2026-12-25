@@ -729,7 +729,7 @@ def _master_bus_with_true_peak(
                 release_ms=release_ms,
                 lookahead_ms=lookahead_ms,
                 character=maximizer_character,
-                true_peak=False,
+                true_peak=True,
             ).data
         assert lim_only_board is not None
         lim_only_board.reset()

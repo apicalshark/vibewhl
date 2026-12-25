@@ -2673,6 +2673,23 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         """Return an independent deep copy of this MIDI FX chain."""
         return copy.deepcopy(self)
 
+    def freeze_payload(self) -> dict[str, Any]:
+        """Return deterministic JSON-serializable state for track freeze hashing."""
+        return {
+            "type": f"{type(self).__module__}.{type(self).__qualname__}",
+            "seed": int(self.seed),
+            "stages": [
+                {
+                    "name": str(st.name),
+                    "method_name": st.method_name,
+                    "enabled": bool(st.enabled),
+                    "seed": st.seed,
+                    "params": dict(st.params),
+                }
+                for st in self._stages
+            ],
+        }
+
     def __deepcopy__(self, memo: dict[int, Any]) -> MidiFXChain:
         cloned = type(self)(seed=self.seed)
         memo[id(self)] = cloned
