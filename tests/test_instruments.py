@@ -894,9 +894,9 @@ def test_sfz_sample_loading_disables_ffmpeg_by_default(
     tmp_path: Path, monkeypatch
 ) -> None:
     """SFZInstrument sample loading fails with LibsndfileError unless allow_ffmpeg=True."""
+    import os
     import shutil
     import subprocess
-    import types
 
     import numpy as np
     import pytest
@@ -921,12 +921,26 @@ def test_sfz_sample_loading_disables_ffmpeg_by_default(
             return "/usr/bin/ffmpeg"
         return None
 
-    def _fake_run(*_args: object, **_kwargs: object) -> types.SimpleNamespace:
-        pcm = np.array([0.25, -0.25, 0.5, -0.5], dtype=np.float32).tobytes()
-        return types.SimpleNamespace(stdout=pcm, returncode=0)
+    class _FakePopen:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            r_fd, w_fd = os.pipe()
+            pcm = np.array([0.25, -0.25, 0.5, -0.5], dtype=np.float32).tobytes()
+            os.write(w_fd, pcm)
+            os.close(w_fd)
+            self.stdout = os.fdopen(r_fd, "rb")
+            self.returncode = 0
+
+        def poll(self) -> int:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            return self.returncode
+
+        def kill(self) -> None:
+            self.returncode = -9
 
     monkeypatch.setattr(shutil, "which", _spy_which)
-    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr(subprocess, "Popen", _FakePopen)
 
     inst = SFZInstrument(sfz_file)
     assert inst.allow_ffmpeg is False

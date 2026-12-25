@@ -1641,13 +1641,13 @@ def _serialize_sidecar_fx_racks(session: Session) -> dict[str, Any]:
 
 
 def _serialize_sidecar_drum_kit_multi_out(session: Session) -> dict[str, Any]:
-    """Serialize DrumKit per-pad output_bus multi-out mappings from DrumKit.pad_configs."""
+    """Serialize DrumKit per-pad output_bus multi-out mappings without materializing lazy pads."""
     out: dict[str, Any] = {}
     for t_name, trk in session.tracks.items():
         inst = trk.instrument
         if inst is None or type(inst).__name__ != "DrumKit":
             continue
-        pad_cfgs = getattr(inst, "pad_configs", None)
+        pad_cfgs = getattr(inst, "_pad_configs", None)
         if not isinstance(pad_cfgs, Mapping):
             continue
         pad_routes: dict[str, dict[str, Any]] = {}

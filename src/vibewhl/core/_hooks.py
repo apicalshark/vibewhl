@@ -173,6 +173,7 @@ class BuildInstrumentFromPresetFn(Protocol):
         allow_custom_dsp: bool = False,
         allow_external_paths: bool = False,
         allowed_root: str | Path | None = None,
+        allow_ffmpeg: bool = False,
     ) -> Any: ...
 
 

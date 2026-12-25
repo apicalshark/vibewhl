@@ -19,10 +19,13 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 import re
+import selectors
 import shutil
 import subprocess
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields
@@ -78,6 +81,100 @@ _SFZ_PITCHED_CACHE: OrderedDict[tuple[Path, int, int, float], np.ndarray] = (
     OrderedDict()
 )
 _SFZ_PITCHED_CACHE_LOCK = threading.Lock()
+
+_SFZ_FFMPEG_TIMEOUT_S: float = 30.0
+_SFZ_FFMPEG_MAX_DECODED_BYTES: int = 64 * 1024 * 1024
+
+
+def _decode_sfz_sample_with_ffmpeg(
+    ffmpeg_bin: str,
+    safe_input_arg: str,
+    resolved_sample: Path,
+    *,
+    timeout_s: float | None = None,
+    max_decoded_bytes: int | None = None,
+) -> bytes:
+    """Decode an SFZ audio sample via ffmpeg with strict wall-clock timeout and byte cap."""
+    limit_s = _SFZ_FFMPEG_TIMEOUT_S if timeout_s is None else float(timeout_s)
+    limit_bytes = (
+        _SFZ_FFMPEG_MAX_DECODED_BYTES
+        if max_decoded_bytes is None
+        else int(max_decoded_bytes)
+    )
+    cmd = [
+        ffmpeg_bin,
+        "-v",
+        "error",
+        "-i",
+        safe_input_arg,
+        "-f",
+        "f32le",
+        "-acodec",
+        "pcm_f32le",
+        "-ar",
+        str(SAMPLE_RATE),
+        "-ac",
+        "2",
+        "pipe:1",
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    chunks: list[bytes] = []
+    total_bytes = 0
+    deadline = time.monotonic() + limit_s
+    sel = selectors.DefaultSelector()
+    try:
+        stdout = proc.stdout
+        if stdout is None:
+            raise DSPExecutionError(
+                f"ffmpeg stdout pipe unavailable while decoding SFZ sample '{resolved_sample}'."
+            )
+        fd = stdout.fileno()
+        sel.register(fd, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise DSPExecutionError(
+                    f"ffmpeg decoding timed out after {limit_s:.1f}s for SFZ sample '{resolved_sample}'."
+                )
+            events = sel.select(timeout=remaining)
+            if not events:
+                raise DSPExecutionError(
+                    f"ffmpeg decoding timed out after {limit_s:.1f}s for SFZ sample '{resolved_sample}'."
+                )
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            if total_bytes > limit_bytes:
+                raise DSPExecutionError(
+                    f"ffmpeg decoded output for SFZ sample '{resolved_sample}' exceeded "
+                    f"maximum size limit ({limit_bytes} bytes)."
+                )
+            chunks.append(chunk)
+
+        remaining = max(0.05, deadline - time.monotonic())
+        try:
+            returncode = proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            raise DSPExecutionError(
+                f"ffmpeg decoding timed out after {limit_s:.1f}s for SFZ sample '{resolved_sample}'."
+            ) from None
+        if returncode != 0:
+            raise DSPExecutionError(
+                f"ffmpeg exited with status {returncode} while decoding SFZ sample '{resolved_sample}'."
+            )
+        return b"".join(chunks)
+    finally:
+        sel.close()
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
 
 
 def _parse_sfz_note(val: str) -> int:
@@ -1070,6 +1167,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         *,
         allow_external_paths: bool = False,
         allowed_root: str | Path | None = None,
+        allow_ffmpeg: bool = False,
     ) -> SFZInstrument:
         """Reconstruct an ``SFZInstrument`` from a ``Preset`` preserving all parameters."""
         from vibewhl.assets import get_starter_sfz, list_starter_sfz
@@ -1104,15 +1202,22 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             "seed",
             "cutoff_hz",
             "resonance_db",
-            "allow_ffmpeg",
         }
         kwargs = {k: v for k, v in preset.params.items() if k in allowed}
+        effective_allow_ffmpeg = bool(
+            allow_ffmpeg and preset.params.get("allow_ffmpeg", False)
+        )
         root_dir = (
             Path(allowed_root).expanduser().resolve()
             if (allowed_root is not None and not is_bundled)
             else None
         )
-        return cls(sfz_target, root_dir=root_dir, **kwargs)
+        return cls(
+            sfz_target,
+            root_dir=root_dir,
+            allow_ffmpeg=effective_allow_ffmpeg,
+            **kwargs,
+        )
 
     @classmethod
     def from_regions(
@@ -1258,27 +1363,12 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                 ) from None
             from vibewhl.core._m4a import _safe_ffmpeg_file_arg
 
-            proc = subprocess.run(
-                [
-                    ffmpeg_bin,
-                    "-v",
-                    "error",
-                    "-i",
-                    _safe_ffmpeg_file_arg(resolved_sample),
-                    "-f",
-                    "f32le",
-                    "-acodec",
-                    "pcm_f32le",
-                    "-ar",
-                    str(SAMPLE_RATE),
-                    "-ac",
-                    "2",
-                    "pipe:1",
-                ],
-                capture_output=True,
-                check=True,
+            pcm_bytes = _decode_sfz_sample_with_ffmpeg(
+                ffmpeg_bin,
+                _safe_ffmpeg_file_arg(resolved_sample),
+                resolved_sample,
             )
-            raw = np.frombuffer(proc.stdout, dtype=np.float32)
+            raw = np.frombuffer(pcm_bytes, dtype=np.float32)
             n_frames = len(raw) // 2
             stereo = np.ascontiguousarray(
                 raw[: n_frames * 2].reshape(n_frames, 2).T, dtype=np.float32

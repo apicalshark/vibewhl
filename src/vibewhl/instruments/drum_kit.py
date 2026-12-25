@@ -1296,10 +1296,35 @@ class DrumKit(ExpressiveInstrumentMixin):
         from vibewhl.fx.presets import fx_chain_to_specs
         from vibewhl.instruments.protocol import InstrumentProtocol
 
-        self._materialize_all_pads()
         simple_pads: dict[int, str] = {}
         pad_configs_data: dict[str, dict[str, Any]] = {}
-        for note_id, cfg in sorted(self._pad_configs.items()):
+        for note_id in sorted(set(self._pad_configs) | set(self._lazy_default_pads)):
+            if note_id not in self._pad_configs:
+                source = str(self._lazy_default_pads[note_id])
+                simple_pads[int(note_id)] = source
+                pad_configs_data[str(note_id)] = {
+                    "gain_db": 0.0,
+                    "pan": 0.0,
+                    "tune_semitones": 0.0,
+                    "mute": False,
+                    "solo": False,
+                    "attack_ms": 0.0,
+                    "decay_ms": None,
+                    "pitch_env_semitones": 0.0,
+                    "pitch_env_ms": 25.0,
+                    "filter_cutoff_hz": None,
+                    "filter_q": 0.707,
+                    "filter_mode": "lowpass",
+                    "layers": [
+                        {
+                            "source": source,
+                            "lovel": 0,
+                            "hivel": 127,
+                        }
+                    ],
+                }
+                continue
+            cfg = self._pad_configs[note_id]
             layers_data: list[dict[str, Any]] = []
             for layer in cfg.layers:
                 if layer.source is not None:
@@ -2310,7 +2335,6 @@ class DrumKit(ExpressiveInstrumentMixin):
 
     def multiout_targets(self) -> tuple[str, ...]:
         """Return sorted unique explicit ``output_bus`` names configured on pads."""
-        self._materialize_all_pads()
         return tuple(
             sorted(
                 {
@@ -2323,7 +2347,6 @@ class DrumKit(ExpressiveInstrumentMixin):
 
     def multiout_sends(self) -> dict[str, dict[str, float]]:
         """Return per-output-bus aux send declarations aggregated from pads."""
-        self._materialize_all_pads()
         out: dict[str, dict[str, float]] = {}
         for cfg in self._pad_configs.values():
             if not cfg.sends:

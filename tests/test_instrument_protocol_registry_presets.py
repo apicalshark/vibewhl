@@ -1637,3 +1637,174 @@ def test_midi_fx_chain_preset_round_trip_and_guards(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="Unknown or disallowed MidiFXChain stage"):
         build_midi_fx_chain_from_preset(bad_preset)
+
+
+def test_drumkit_lazy_pads_preserved_on_metadata_validate_render_and_export(
+    tmp_path: Path,
+) -> None:
+    """Task 6: DrumKit metadata queries, Session.validate, to_preset, DAWproject export, and partial render skip unused lazy pad synthesis."""
+    kit = DrumKit()
+    assert len(kit._pad_configs) == 0
+    assert len(kit._lazy_default_pads) == 14
+
+    assert kit.multiout_targets() == ()
+    assert kit.multiout_sends() == {}
+    assert len(kit._pad_configs) == 0
+    assert len(kit._lazy_default_pads) == 14
+
+    # to_preset() without materializing matches materialized to_preset() field-for-field
+    lazy_preset_json = kit.to_preset(name="lazy_kit").model_dump(mode="json")
+    assert len(kit._pad_configs) == 0
+    assert len(kit._lazy_default_pads) == 14
+
+    mat_kit = DrumKit()
+    mat_kit._materialize_all_pads()
+    mat_preset_json = mat_kit.to_preset(name="lazy_kit").model_dump(mode="json")
+    assert lazy_preset_json == mat_preset_json
+
+    # Round-trip from_preset works cleanly
+    rebuilt = DrumKit.from_preset(kit.to_preset(name="lazy_kit"))
+    assert len(rebuilt._pad_configs) == 14
+
+    # Session.validate() and DAWproject export preserve lazy pads
+    sess = Session(bpm=120.0, bars=1, title="lazy_drums")
+    groove = [
+        NoteEvent(
+            pitch=36, start_beat=0.0, duration_beats=0.25, velocity=110, channel=9
+        ),
+        NoteEvent(
+            pitch=38, start_beat=1.0, duration_beats=0.25, velocity=100, channel=9
+        ),
+        NoteEvent(
+            pitch=42, start_beat=0.5, duration_beats=0.125, velocity=90, channel=9
+        ),
+    ]
+    sess.add_instrument_track("drums", kit, pattern=groove)
+    sess.validate()
+    assert len(kit._pad_configs) == 0
+    assert len(kit._lazy_default_pads) == 14
+
+    dawproj = tmp_path / "lazy_drums.dawproject"
+    sess.export_dawproject(dawproj)
+    assert dawproj.exists()
+    assert len(kit._pad_configs) == 0
+    assert len(kit._lazy_default_pads) == 14
+
+    # Partial 3-pad render materializes ONLY the 3 triggered pads
+    sess.render(tmp_path / "render_lazy", bypass_mastering=True)
+    assert set(kit._pad_configs.keys()) == {36, 38, 42}
+    assert len(kit._lazy_default_pads) == 11
+
+    # Custom output_bus / sends on selected pad reported while untouched pads stay lazy
+    from vibewhl.instruments.drum_kit import DrumPad, DrumPadLayer
+
+    custom_kit = DrumKit()
+    custom_kit.set_pad(
+        36,
+        DrumPad(
+            layers=[
+                DrumPadLayer(buffer=AudioBuffer.silence(256), source="b-kick-punchy")
+            ],
+            output_bus="kick_bus",
+            sends={"drum_room": -12.0},
+        ),
+    )
+    assert custom_kit.multiout_targets() == ("kick_bus",)
+    assert custom_kit.multiout_sends() == {"kick_bus": {"drum_room": -12.0}}
+    assert len(custom_kit._pad_configs) == 1
+    assert len(custom_kit._lazy_default_pads) == 13
+
+
+def test_sfz_untrusted_preset_blocks_ffmpeg_by_default_and_bounds_decode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Task 7: Untrusted SFZ presets cannot enable allow_ffmpeg without caller opt-in, and ffmpeg decoding is timeout/size bounded."""
+    import sys
+
+    from vibewhl.core.errors import DSPExecutionError
+    from vibewhl.instruments.rack import InstrumentRack
+    from vibewhl.instruments.sfz import _decode_sfz_sample_with_ffmpeg
+
+    sfz_file = _write_test_sfz(tmp_path)
+    preset_file = tmp_path / "untrusted_sfz.json"
+    preset_file.write_text(
+        json.dumps(
+            {
+                "name": "untrusted-sfz-test",
+                "kind": "sfz",
+                "params": {"sfz_path": str(sfz_file), "allow_ffmpeg": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+    preset = load_preset(preset_file)
+
+    # Default caller (allow_ffmpeg=False) forces inst.allow_ffmpeg = False
+    inst = build_instrument_from_preset(preset, allowed_root=tmp_path)
+    assert isinstance(inst, SFZInstrument)
+    assert inst.allow_ffmpeg is False
+    out = inst.render(
+        [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.25, velocity=100)]
+    )
+    assert out.num_samples > 0
+
+    # Explicit caller opt-in enables allow_ffmpeg when preset requests it
+    inst_opt_in = build_instrument_from_preset(
+        preset, allowed_root=tmp_path, allow_ffmpeg=True
+    )
+    assert isinstance(inst_opt_in, SFZInstrument)
+    assert inst_opt_in.allow_ffmpeg is True
+
+    # Nested InstrumentRack also blocks allow_ffmpeg by default and forwards explicit opt-in
+    rack_preset = Preset(
+        name="rack_with_sfz",
+        kind="instrument_rack",
+        layers=[{"name": "sfz_layer", "instrument": preset.model_dump(mode="json")}],
+    )
+    rack_default = InstrumentRack.from_preset(rack_preset, allowed_root=tmp_path)
+    assert isinstance(rack_default.layers[0].instrument, SFZInstrument)
+    assert rack_default.layers[0].instrument.allow_ffmpeg is False
+
+    rack_opt_in = InstrumentRack.from_preset(
+        rack_preset, allowed_root=tmp_path, allow_ffmpeg=True
+    )
+    assert isinstance(rack_opt_in.layers[0].instrument, SFZInstrument)
+    assert rack_opt_in.layers[0].instrument.allow_ffmpeg is True
+
+    # Bounded ffmpeg decode: oversized output is terminated and raises DSPExecutionError
+    fake_flood = tmp_path / "fake_flood.py"
+    fake_flood.write_text(
+        "import sys\nsys.stdout.buffer.write(b'\\x00' * (256 * 1024))\nsys.stdout.buffer.flush()\n",
+        encoding="utf-8",
+    )
+    orig_popen = __import__("subprocess").Popen
+
+    def _flood_popen(*_args: Any, **kwargs: Any) -> Any:
+        return orig_popen([sys.executable, str(fake_flood)], **kwargs)
+
+    monkeypatch.setattr("vibewhl.instruments.sfz.subprocess.Popen", _flood_popen)
+    with pytest.raises(DSPExecutionError, match="maximum size limit"):
+        _decode_sfz_sample_with_ffmpeg(
+            "ffmpeg",
+            "file:test.m4a",
+            tmp_path / "test.m4a",
+            timeout_s=5.0,
+            max_decoded_bytes=16 * 1024,
+        )
+
+    # Bounded ffmpeg decode: stalled process is killed on timeout and raises DSPExecutionError
+    fake_hang = tmp_path / "fake_hang.py"
+    fake_hang.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+
+    def _hang_popen(*_args: Any, **kwargs: Any) -> Any:
+        return orig_popen([sys.executable, str(fake_hang)], **kwargs)
+
+    monkeypatch.setattr("vibewhl.instruments.sfz.subprocess.Popen", _hang_popen)
+    with pytest.raises(DSPExecutionError, match="timed out"):
+        _decode_sfz_sample_with_ffmpeg(
+            "ffmpeg",
+            "file:test.m4a",
+            tmp_path / "test.m4a",
+            timeout_s=0.15,
+            max_decoded_bytes=64 * 1024,
+        )

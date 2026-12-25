@@ -241,6 +241,9 @@ def measure_true_peak_dbtp_array(
     if data.size == 0 or data.shape[-1] == 0:
         return -np.inf
     raw = np.asarray(data, dtype=np.float32)
+    sample_peak = max(float(raw.max()), float(-raw.min()))
+    if sample_peak <= 1e-12:
+        return -120.0
     n = raw.shape[1]
     pad = int(min(512, max(0, n - 1))) if oversample > 1 and n > 1 else 0
     if oversample > 1:

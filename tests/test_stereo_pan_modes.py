@@ -163,3 +163,111 @@ def test_invalid_pan_mode_or_pan_law_raises() -> None:
     # Direct array helper validation
     with pytest.raises(ValueError, match="pan_mode"):
         apply_stereo_pan_array(buf.data, 0.0, mode="bogus")  # type: ignore[arg-type]
+
+
+def test_chunked_float32_pan_parity_and_boundaries() -> None:
+    """Chunked float32 panning matches float64 reference within 1e-6 across all modes & laws."""
+    import math
+
+    from vibewhl.core.automation import apply_gain_db_curve, apply_volume_automation
+    from vibewhl.core.buffer import VALID_PAN_LAWS, VALID_PAN_MODES
+    from vibewhl.core.errors import ParameterValidationError
+    from vibewhl.core.timeline import Timeline
+
+    n = 70_000  # crosses 65,536-sample chunk boundary
+    rng = np.random.default_rng(1234)
+    data = rng.uniform(-0.8, 0.8, size=(2, n)).astype(np.float32)
+    pan_curve = np.linspace(-1.2, 1.2, n, dtype=np.float32)
+    pan_l_curve = np.linspace(-1.0, 0.5, n, dtype=np.float32)
+    pan_r_curve = np.linspace(-0.5, 1.0, n, dtype=np.float32)
+
+    def _ref_gains(
+        p: np.ndarray, law: str, edge_unity: bool
+    ) -> tuple[np.ndarray, np.ndarray]:
+        pc = np.clip(p.astype(np.float64), -1.0, 1.0)
+        ang = (pc + 1.0) * (np.pi / 4.0)
+        if law == "-3db_compensated":
+            if edge_unity:
+                return np.cos(ang), np.sin(ang)
+            s2 = math.sqrt(2.0)
+            return np.cos(ang) * s2, np.sin(ang) * s2
+        if law == "-3db":
+            return np.cos(ang), np.sin(ang)
+        if law == "0db":
+            return np.minimum(1.0, 1.0 - pc), np.minimum(1.0, 1.0 + pc)
+        u = 0.5 * (pc + 1.0)
+        if law == "-6db":
+            return 1.0 - u, u
+        return np.sqrt(np.maximum(0.0, np.cos(ang) * (1.0 - u))), np.sqrt(
+            np.maximum(0.0, np.sin(ang) * u)
+        )
+
+    left64 = data[0].astype(np.float64)
+    right64 = data[1].astype(np.float64)
+    p64 = np.clip(pan_curve.astype(np.float64), -1.0, 1.0)
+
+    for mode in VALID_PAN_MODES:
+        for law in VALID_PAN_LAWS:
+            if mode == "dual":
+                got = apply_stereo_pan_array(
+                    data,
+                    0.0,
+                    mode=mode,
+                    pan_law=law,
+                    pan_l=pan_l_curve,
+                    pan_r=pan_r_curve,
+                )
+                gll, glr = _ref_gains(pan_l_curve, law, edge_unity=True)
+                grl, grr = _ref_gains(pan_r_curve, law, edge_unity=True)
+                ref = np.vstack(
+                    [left64 * gll + right64 * grl, left64 * glr + right64 * grr]
+                ).astype(np.float32)
+            elif mode == "stereo":
+                got = apply_stereo_pan_array(data, pan_curve, mode=mode, pan_law=law)
+                pl_eff = np.where(p64 >= 0.0, 2.0 * p64 - 1.0, -1.0)
+                pr_eff = np.where(p64 <= 0.0, 2.0 * p64 + 1.0, 1.0)
+                gll, glr = _ref_gains(pl_eff, law, edge_unity=True)
+                grl, grr = _ref_gains(pr_eff, law, edge_unity=True)
+                ref = np.vstack(
+                    [left64 * gll + right64 * grl, left64 * glr + right64 * grr]
+                ).astype(np.float32)
+            else:
+                got = apply_stereo_pan_array(data, pan_curve, mode=mode, pan_law=law)
+                gl, gr = _ref_gains(p64, law, edge_unity=False)
+                ref = np.vstack([left64 * gl, right64 * gr]).astype(np.float32)
+
+            assert got.dtype == np.float32
+            assert float(np.max(np.abs(got - ref))) < 1e-6, (
+                f"parity failed for {mode}/{law}"
+            )
+
+    # Short curve edge-padding across chunk boundary
+    short_curve = np.array([-0.5, 0.25, 0.75], dtype=np.float32)
+    padded_ref = np.pad(short_curve, (0, n - short_curve.size), mode="edge")
+    got_short = apply_stereo_pan_array(
+        data, short_curve, mode="balance", pan_law="-3db"
+    )
+    got_full = apply_stereo_pan_array(data, padded_ref, mode="balance", pan_law="-3db")
+    assert np.array_equal(got_short, got_full)
+
+    # Non-finite pan curve raises ParameterValidationError
+    bad_curve = np.array([0.0, np.nan, 0.5], dtype=np.float32)
+    with pytest.raises(ParameterValidationError, match="non-finite"):
+        apply_stereo_pan_array(data, bad_curve, mode="balance")
+
+    # Volume automation & gain_db_curve parity < 1e-6 across chunk boundary
+    buf = AudioBuffer(data)
+    db_curve = np.linspace(-18.0, 3.0, n, dtype=np.float32)
+    got_gain = apply_gain_db_curve(buf, db_curve)
+    ref_gain = (
+        data.astype(np.float64) * (10.0 ** (db_curve.astype(np.float64) / 20.0))
+    ).astype(np.float32)
+    assert float(np.max(np.abs(got_gain.data - ref_gain))) < 1e-6
+
+    tl = Timeline(bpm=120.0, sample_rate=SAMPLE_RATE)
+    lane = AutomationLane(
+        [AutomationPoint(0.0, -12.0, curve="smooth"), AutomationPoint(3.0, 0.0)]
+    )
+    vol_out = apply_volume_automation(buf, lane, tl)
+    assert vol_out.data.dtype == np.float32
+    assert vol_out.num_samples == n

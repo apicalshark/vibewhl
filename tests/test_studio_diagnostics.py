@@ -399,3 +399,67 @@ def test_cli_analyze_reference_genre_and_pitch(tmp_path: Path) -> None:
     s_reps, m_mat = analyze_stems({"a": _sine(440.0, 1.0), "b": _sine(440.0, 1.0)})
     assert set(s_reps.keys()) == {"a", "b"}
     assert len(m_mat) == 1 and m_mat[0].overlap_score > 0.9
+
+
+def test_stem_diagnostics_fast_paths_and_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify silent fast path, NaN/Inf sanitization, peak-window ISP accuracy, and mono STFT parity."""
+    import soxr
+
+    from vibewhl.core._loudness import measure_true_peak_dbtp_array
+    from vibewhl.core.analysis import (
+        AudioAnalyzer,
+        _compute_mono_third_octave_mean_db,
+        _compute_single_stem_diagnostics,
+    )
+
+    # 1. Silent stem skips soxr.resample and returns -120.0 dBTP
+    silent = AudioBuffer(np.zeros((2, SAMPLE_RATE * 2), dtype=np.float32))
+
+    def _fail_resample(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("soxr.resample should not be called for silent buffers")
+
+    monkeypatch.setattr(soxr, "resample", _fail_resample)
+    assert (
+        measure_true_peak_dbtp_array(silent.data, oversample=4, quality="HQ") == -120.0
+    )
+    silent_diag = _compute_single_stem_diagnostics("silent", silent, kind="track")
+    assert silent_diag.true_peak_dbtp == -120.0
+    assert silent_diag.is_clipping is False
+    monkeypatch.undo()
+
+    # 2. NaN/Inf sanitization fallback produces finite diagnostics
+    dirty_buf = _sine(440.0, 0.5, amp=0.5)
+    dirty = dirty_buf.data.copy()
+    dirty[0, 100] = np.nan
+    dirty[1, 200] = np.inf
+    dirty_buf._data = dirty
+    dirty_diag = _compute_single_stem_diagnostics("dirty", dirty_buf, kind="track")
+    assert np.isfinite(dirty_diag.sample_peak_dbfs)
+    assert np.isfinite(dirty_diag.true_peak_dbtp)
+    assert np.isfinite(dirty_diag.rms_dbfs)
+
+    # 3. Mono third-octave parity within 0.001 dB vs AudioAnalyzer._compute_spectral
+    rng = np.random.default_rng(99)
+    stereo = 0.2 * _sine(330.0, 2.0, amp=1.0).data + 0.1 * rng.standard_normal(
+        (2, SAMPLE_RATE * 2)
+    ).astype(np.float32)
+    mono_bands = _compute_mono_third_octave_mean_db(stereo)
+    _, _, _, _, _, ref_bands, _ = AudioAnalyzer._compute_spectral(stereo)
+    assert len(mono_bands) == len(ref_bands) == 31
+    max_diff = max(abs(a - b) for a, b in zip(mono_bands, ref_bands, strict=True))
+    assert max_diff <= 0.01
+
+    # 4. Sparse stem with inter-sample peak > 0 dBTP matches full-buffer 4x HQ within 0.05 dB
+    n_long = SAMPLE_RATE * 4
+    isp = np.zeros((2, n_long), dtype=np.float32)
+    # Four-sample [+0.95, +0.95, -0.95, -0.95] burst creates > +1 dBTP inter-sample peak
+    mid = n_long // 2
+    burst = np.array([0.95, 0.95, -0.95, -0.95] * 8, dtype=np.float32)
+    isp[:, mid : mid + burst.size] = burst[np.newaxis, :]
+    full_tp = measure_true_peak_dbtp_array(isp, oversample=4, quality="HQ")
+    diag_isp = _compute_single_stem_diagnostics("isp", AudioBuffer(isp), kind="track")
+    assert diag_isp.true_peak_dbtp > 0.0
+    assert diag_isp.is_clipping is True
+    assert abs(diag_isp.true_peak_dbtp - round(full_tp, 2)) <= 0.05

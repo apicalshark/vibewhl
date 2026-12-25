@@ -117,6 +117,7 @@ __all__ = [
     "stft_stereo_f32",
     "synth_decaying_modal_bank",
     "synth_harmonic_series_from_phase",
+    "synth_harmonic_series_power_weights",
     "synth_organ_speech_bank",
     "synth_stereo_detuned_bank",
     "time_stretch",
@@ -1609,6 +1610,54 @@ def synth_harmonic_series_from_phase(
             acc += w[h] * np.sin((h + 1) * ph)
         return acc.astype(np.float32)
     return np.asarray(kernel(ph, w), dtype=np.float32)
+
+
+def _harmonic_series_power_weights_kernel(
+    phase: np.ndarray,
+    exponents: np.ndarray,
+    scale_weights: np.ndarray,
+) -> np.ndarray:
+    n = phase.shape[0]
+    n_h = scale_weights.shape[0]
+    out = np.empty(n, dtype=np.float32)
+    log_k = np.empty(n_h, dtype=np.float64)
+    for h in range(n_h):
+        log_k[h] = np.log(float(h + 1))
+    for i in range(n):
+        p = phase[i]
+        neg_exp = -exponents[i]
+        s0 = 0.0
+        s1 = np.sin(p)
+        two_c = 2.0 * np.cos(p)
+        acc = scale_weights[0] * s1
+        for h in range(1, n_h):
+            s2 = two_c * s1 - s0
+            acc += scale_weights[h] * np.exp(neg_exp * log_k[h]) * s2
+            s0 = s1
+            s1 = s2
+        out[i] = np.float32(acc)
+    return out
+
+
+def synth_harmonic_series_power_weights(
+    phase: np.ndarray,
+    exponents: np.ndarray,
+    scale_weights: np.ndarray,
+) -> np.ndarray:
+    """Evaluate sum_{k=1..H} scale_weights[k-1] * k^(-exponents[i]) * sin(k * phase[i]) -> float32."""
+    ph = np.ascontiguousarray(phase, dtype=np.float64).reshape(-1)
+    ex = np.ascontiguousarray(exponents, dtype=np.float64).reshape(-1)
+    sw = np.ascontiguousarray(scale_weights, dtype=np.float64).reshape(-1)
+    if ph.size == 0 or sw.size == 0:
+        return np.zeros(ph.size, dtype=np.float32)
+    kernel = _get_jit_kernel(_harmonic_series_power_weights_kernel)
+    if kernel is _harmonic_series_power_weights_kernel:
+        acc = np.zeros(ph.size, dtype=np.float64)
+        for h in range(sw.size):
+            k = float(h + 1)
+            acc += (sw[h] / (k**ex)) * np.sin(k * ph)
+        return acc.astype(np.float32)
+    return np.asarray(kernel(ph, ex, sw), dtype=np.float32)
 
 
 def _zdf_svf_bandpass_kernel(
