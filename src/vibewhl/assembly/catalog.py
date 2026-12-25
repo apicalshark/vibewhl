@@ -26,7 +26,15 @@ CATALOG_EFFECT_KINDS: tuple[str, ...] = (
     "channel_chain_preset",
     "track_chain_preset",
     "mastering_preset",
+    "analyzer",
+    "utility_helper",
 )
+
+_NON_PROCESSOR_CATALOG_KINDS: dict[str, str] = {
+    "EcoSee": "analyzer",
+    "measure_true_peak_dbtp": "utility_helper",
+    "generate_ir": "utility_helper",
+}
 
 _CATALOG_CACHE_LOCK = threading.RLock()
 _EFFECT_CATALOG_CACHE: dict[tuple[bool, bool], dict[str, dict[str, Any]]] = {}
@@ -928,11 +936,6 @@ def _build_effect_catalog_snapshot(
     for name, category, fn, presets in extras:
         doc = (inspect.getdoc(fn) or "").splitlines()
         is_duplicate_stage = name in entries
-        if is_duplicate_stage:
-            entries[name]["standalone_callable"] = f"{fn.__module__}.{fn.__name__}"
-            if not include_standalone:
-                continue
-        key = f"standalone:{name}" if is_duplicate_stage else name
         stage_desc = FX_STAGE_REGISTRY.get(name)
         stage_ranges = dict(stage_desc.param_ranges) if stage_desc is not None else {}
         if getattr(fn, "__module__", "").startswith("vibewhl.fx.aquanode_"):
@@ -964,6 +967,18 @@ def _build_effect_catalog_snapshot(
                     item["choices"] = list(pspec["choices"])
                 if item.get("unit") is None and "unit" in pspec:
                     item["unit"] = pspec["unit"]
+        if is_duplicate_stage:
+            entries[name]["standalone_callable"] = f"{fn.__module__}.{fn.__name__}"
+            if not entries[name].get("parameters"):
+                stage_params_copy: list[dict[str, Any]] = []
+                for item in params:
+                    entry_param = dict(item)
+                    entry_param.setdefault("aliases", [])
+                    stage_params_copy.append(entry_param)
+                entries[name]["parameters"] = stage_params_copy
+            if not include_standalone:
+                continue
+        key = f"standalone:{name}" if is_duplicate_stage else name
         if name in entries:
             stage_param_by_name = {
                 p["name"]: p for p in entries[name].get("parameters", [])
@@ -987,7 +1002,11 @@ def _build_effect_catalog_snapshot(
                     item["description"] = stage_p["description"]
         entries[key] = {
             "name": key,
-            "kind": "standalone",
+            "kind": (
+                "standalone"
+                if is_duplicate_stage
+                else _NON_PROCESSOR_CATALOG_KINDS.get(name, "standalone")
+            ),
             "category": category,
             "tags": [category],
             "presets": presets,
