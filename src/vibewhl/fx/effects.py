@@ -34,12 +34,13 @@ from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import (
     _get_jit_kernel,
     _timevarying_biquad_kernel,  # noqa: F401
-    _timevarying_biquad_run,
+    _timevarying_biquad_run,  # noqa: F401
     oversample_pad_length,
     oversampled_process,
     safe_lfilter,
     safe_sosfilt,
     safe_sosfiltfilt,
+    timevarying_biquad_run_stateful,
     validate_oversample,
 )
 from vibewhl.core.params import Param
@@ -575,7 +576,7 @@ def lomm(
     )
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
-    x = buf.data.astype(np.float64)
+    n = buf.num_samples
     f_lo = float(np.clip(low_hz, 50.0, 800.0))
     f_hi = float(np.clip(high_hz, f_lo * 2.0, 12000.0))
 
@@ -588,24 +589,27 @@ def lomm(
             return safe_sosfiltfilt(sos, sig, axis=1)
         return safe_sosfilt(sos, sig, axis=1)
 
-    lp_hi = _lr4_lowpass(x, f_hi)
-    b_lo = _lr4_lowpass(lp_hi, f_lo)
-    b_mid = lp_hi - b_lo
-    b_hi = x - lp_hi
-
     env_sos = signal.butter(1, 25.0, btype="lowpass", fs=SAMPLE_RATE, output="sos")
     up_r = max(1.0, float(up_ratio))
     dn_r = max(1.0, float(down_ratio))
 
-    def _ott_band(
-        band: np.ndarray, up_thresh: float = 0.08, dn_thresh: float = 0.35
-    ) -> np.ndarray:
+    def _ott_band_into(
+        band: np.ndarray,
+        accum: np.ndarray,
+        up_thresh: float = 0.08,
+        dn_thresh: float = 0.35,
+    ) -> None:
         # Stereo-LINKED RMS envelope (mean-square across channels, peak-scaled to
         # preserve the previous abs-envelope threshold semantics for sines).
-        ms = np.mean(band.astype(np.float64) ** 2, axis=0)
-        env = np.maximum(
-            1e-5, np.sqrt(2.0) * np.sqrt(np.maximum(safe_sosfilt(env_sos, ms), 0.0))
-        )
+        ms = np.square(band[0])
+        ms += np.square(band[1])
+        ms *= 0.5
+        env = safe_sosfilt(env_sos, ms)
+        del ms
+        np.maximum(env, 0.0, out=env)
+        np.sqrt(env, out=env)
+        env *= math.sqrt(2.0)
+        np.maximum(env, 1e-5, out=env)
         gain = np.ones_like(env)
         # Downward compression above dn_thresh
         above = env > dn_thresh
@@ -614,10 +618,42 @@ def lomm(
         below = (env < up_thresh) & (env > 0.002)
         target_up = env[below] + (up_thresh - env[below]) * (1.0 - 1.0 / up_r)
         gain[below] = np.minimum(4.0, target_up / env[below])
-        return band * gain[np.newaxis, :]
+        del env, above, below, target_up
+        chunk_sz = 65536
+        for start in range(0, n, chunk_sz):
+            end = min(start + chunk_sz, n)
+            g_slice = gain[start:end]
+            accum[0, start:end] += (band[0, start:end] * g_slice).astype(np.float32)
+            accum[1, start:end] += (band[1, start:end] * g_slice).astype(np.float32)
 
-    wet = _ott_band(b_lo) + _ott_band(b_mid) + _ott_band(b_hi)
-    return _wet_dry(x, wet, eff_depth)
+    wet = np.zeros((2, n), dtype=np.float32)
+    lp_hi = _lr4_lowpass(buf.data, f_hi)
+    # Process high band first (x - lp_hi) and release immediately
+    b_hi = buf.data.astype(np.float64)
+    b_hi -= lp_hi
+    _ott_band_into(b_hi, wet)
+    del b_hi
+    # Compute low band from lp_hi, then turn lp_hi into mid band in-place
+    b_lo = _lr4_lowpass(lp_hi, f_lo)
+    lp_hi -= b_lo
+    _ott_band_into(lp_hi, wet)
+    del lp_hi
+    _ott_band_into(b_lo, wet)
+    del b_lo
+
+    m = float(np.clip(eff_depth, 0.0, 1.0))
+    if m <= 0.0:
+        return AudioBuffer(np.clip(buf.data, -4.0, 4.0).astype(np.float32))
+    out = np.empty((2, n), dtype=np.float32)
+    chunk_sz = 65536
+    dry_m = np.float32(1.0 - m)
+    wet_m = np.float32(m)
+    for start in range(0, n, chunk_sz):
+        end = min(start + chunk_sz, n)
+        blended = buf.data[:, start:end] * dry_m + wet[:, start:end] * wet_m
+        np.clip(blended, -4.0, 4.0, out=blended)
+        out[:, start:end] = blended
+    return AudioBuffer(out)
 
 
 def dispersion(
@@ -1077,7 +1113,6 @@ def automated_filter(
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     n = buf.num_samples
-    x = buf.data.astype(np.float64)
     fc_curve = cutoff_lane.evaluate(
         timeline, n, default=20.0 if mode == "highpass" else 20000.0
     )
@@ -1090,14 +1125,13 @@ def automated_filter(
         mix_lane.evaluate(timeline, n, default=1.0) if mix_lane is not None else None
     )
 
-    def _one_pole(sig: np.ndarray, tau_ms: float) -> np.ndarray:
-        a = float(np.exp(-1.0 / ((tau_ms / 1000.0) * SAMPLE_RATE)))
-        zi = signal.lfilter_zi([1.0 - a], [1.0, -a]) * sig[0]
-        out, _ = safe_lfilter([1.0 - a], [1.0, -a], sig, zi=zi)
-        return out
+    if mode not in ("highpass", "lowpass", "bandpass"):
+        raise ParameterValidationError(f"Unknown automated_filter mode '{mode}'.")
 
-    def _smooth_fc(fc_arr: np.ndarray) -> np.ndarray:
-        return np.exp(_one_pole(np.log(np.clip(fc_arr, 20.0, SAMPLE_RATE * 0.45)), 5.0))
+    a_5ms = float(np.exp(-1.0 / ((5.0 / 1000.0) * SAMPLE_RATE)))
+    b_1p = np.array([1.0 - a_5ms], dtype=np.float64)
+    a_1p = np.array([1.0, -a_5ms], dtype=np.float64)
+    zi_unit = signal.lfilter_zi(b_1p, a_1p)
 
     ord_clamped = max(1, min(4, int(order)))
     # Butterworth section layout: (kind_offset, Q) per section; kind resolved per mode.
@@ -1112,51 +1146,94 @@ def automated_filter(
     else:
         layout = [(0, 0.54119610), (0, 1.30656297)]
 
-    wet_weight = np.clip(mix_curve, 0.0, 1.0) if mix_curve is not None else np.ones(n)
-    sections: list[
-        tuple[np.ndarray, int, float]
-    ] = []  # (fc array, kind, Q); kind 0=LP 1=HP 2=BP
+    # Stream in 65536-sample chunks carrying one-pole smoother zi and DF-I biquad state
+    # so peak RAM stays O(chunk_size) instead of allocating 5 * nsec full-song float64 arrays.
+    chunk_sz = 65536
+    out = np.empty((2, n), dtype=np.float32)
+    biquad_state: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+    zi_fc: np.ndarray | None = None
+    zi_hi: np.ndarray | None = None
+    zi_ww: np.ndarray | None = None
+    q_clamped = max(0.35, float(q))
 
-    if mode == "highpass":
-        wet_weight = wet_weight * (fc_curve > 22.0)
-        fc_s = _smooth_fc(np.clip(fc_curve, 22.0, SAMPLE_RATE * 0.45))
-        for kind_off, qv in layout:
-            sections.append((fc_s, 4 if kind_off == 3 else 1, qv))
-    elif mode == "lowpass":
-        wet_weight = wet_weight * (fc_curve < 19500.0)
-        fc_s = _smooth_fc(np.clip(fc_curve, 30.0, SAMPLE_RATE * 0.45))
-        for kind_off, qv in layout:
-            sections.append((fc_s, 3 if kind_off == 3 else 0, qv))
-    elif mode == "bandpass":
-        if hi_curve is not None:
-            wet_weight = wet_weight * ~((fc_curve <= 25.0) & (hi_curve >= 19500.0))
-            lo_s = _smooth_fc(np.clip(fc_curve, 25.0, SAMPLE_RATE * 0.42))
-            hi_s = _smooth_fc(np.clip(hi_curve, 26.0, SAMPLE_RATE * 0.46))
-            hi_s = np.maximum(hi_s, lo_s + 10.0)
+    for start in range(0, n, chunk_sz):
+        end = min(start + chunk_sz, n)
+        m = end - start
+        fc_c = fc_curve[start:end]
+        ww_c = (
+            np.clip(mix_curve[start:end], 0.0, 1.0).astype(np.float64, copy=False)
+            if mix_curve is not None
+            else np.ones(m, dtype=np.float64)
+        )
+
+        sections_c: list[tuple[np.ndarray, int, float]] = []
+        if mode == "highpass":
+            ww_c = ww_c * (fc_c > 22.0)
+            log_fc = np.log(np.clip(fc_c, 22.0, SAMPLE_RATE * 0.45))
+            if zi_fc is None:
+                zi_fc = zi_unit * log_fc[0]
+            log_s, zi_fc = safe_lfilter(b_1p, a_1p, log_fc, zi=zi_fc)
+            fc_s = np.exp(log_s)
             for kind_off, qv in layout:
-                sections.append((lo_s, 4 if kind_off == 3 else 1, qv))
-                sections.append((hi_s, 3 if kind_off == 3 else 0, qv))
-        else:
-            c = np.clip(fc_curve, 40.0, SAMPLE_RATE * 0.43)
-            bw = c / max(0.35, float(q))
-            lo_s = _smooth_fc(np.clip(c - bw * 0.5, 25.0, SAMPLE_RATE * 0.41))
-            hi_s = _smooth_fc(np.clip(c + bw * 0.5, 26.0, SAMPLE_RATE * 0.46))
-            hi_s = np.maximum(hi_s, lo_s + 10.0)
+                sections_c.append((fc_s, 4 if kind_off == 3 else 1, qv))
+        elif mode == "lowpass":
+            ww_c = ww_c * (fc_c < 19500.0)
+            log_fc = np.log(np.clip(fc_c, 30.0, SAMPLE_RATE * 0.45))
+            if zi_fc is None:
+                zi_fc = zi_unit * log_fc[0]
+            log_s, zi_fc = safe_lfilter(b_1p, a_1p, log_fc, zi=zi_fc)
+            fc_s = np.exp(log_s)
             for kind_off, qv in layout:
-                sections.append((lo_s, 4 if kind_off == 3 else 1, qv))
-                sections.append((hi_s, 3 if kind_off == 3 else 0, qv))
-    else:
-        raise ParameterValidationError(f"Unknown automated_filter mode '{mode}'.")
+                sections_c.append((fc_s, 3 if kind_off == 3 else 0, qv))
+        else:  # bandpass
+            if hi_curve is not None:
+                hi_c = hi_curve[start:end]
+                ww_c = ww_c * ~((fc_c <= 25.0) & (hi_c >= 19500.0))
+                log_lo = np.log(np.clip(fc_c, 25.0, SAMPLE_RATE * 0.42))
+                log_hi = np.log(np.clip(hi_c, 26.0, SAMPLE_RATE * 0.46))
+            else:
+                c = np.clip(fc_c, 40.0, SAMPLE_RATE * 0.43)
+                bw = c / q_clamped
+                log_lo = np.log(np.clip(c - bw * 0.5, 25.0, SAMPLE_RATE * 0.41))
+                log_hi = np.log(np.clip(c + bw * 0.5, 26.0, SAMPLE_RATE * 0.46))
+            if zi_fc is None:
+                zi_fc = zi_unit * log_lo[0]
+            if zi_hi is None:
+                zi_hi = zi_unit * log_hi[0]
+            log_lo_s, zi_fc = safe_lfilter(b_1p, a_1p, log_lo, zi=zi_fc)
+            log_hi_s, zi_hi = safe_lfilter(b_1p, a_1p, log_hi, zi=zi_hi)
+            lo_s = np.exp(log_lo_s)
+            hi_s = np.maximum(np.exp(log_hi_s), lo_s + 10.0)
+            for kind_off, qv in layout:
+                sections_c.append((lo_s, 4 if kind_off == 3 else 1, qv))
+                sections_c.append((hi_s, 3 if kind_off == 3 else 0, qv))
 
-    wet_weight = np.clip(_one_pole(wet_weight.astype(np.float64), 5.0), 0.0, 1.0)
+        if zi_ww is None:
+            zi_ww = zi_unit * ww_c[0]
+        ww_s, zi_ww = safe_lfilter(b_1p, a_1p, ww_c, zi=zi_ww)
+        np.clip(ww_s, 0.0, 1.0, out=ww_s)
 
-    coeff_arrays = [
-        _rbj_section_coeffs(fc_s_, kind, qv) for fc_s_, kind, qv in sections
-    ]
-    stacked = tuple(np.vstack([c[i] for c in coeff_arrays]) for i in range(5))
-    wet = _timevarying_biquad_run(x, stacked)  # type: ignore[arg-type]
-    out = x * (1.0 - wet_weight[np.newaxis, :]) + wet * wet_weight[np.newaxis, :]
-    return AudioBuffer(np.clip(out, -4.0, 4.0).astype(np.float32))
+        coeff_arrays = [
+            _rbj_section_coeffs(fc_s_, kind, qv) for fc_s_, kind, qv in sections_c
+        ]
+        stacked = (
+            np.vstack([c[0] for c in coeff_arrays]),
+            np.vstack([c[1] for c in coeff_arrays]),
+            np.vstack([c[2] for c in coeff_arrays]),
+            np.vstack([c[3] for c in coeff_arrays]),
+            np.vstack([c[4] for c in coeff_arrays]),
+        )
+        x_c = buf.data[:, start:end].astype(np.float64)
+        wet_c, biquad_state = timevarying_biquad_run_stateful(
+            x_c,
+            stacked,
+            biquad_state,  # type: ignore[arg-type]
+        )
+        blended = x_c * (1.0 - ww_s[np.newaxis, :]) + wet_c * ww_s[np.newaxis, :]
+        np.clip(blended, -4.0, 4.0, out=blended)
+        out[:, start:end] = blended.astype(np.float32)
+
+    return AudioBuffer(out)
 
 
 def hard_cut(
@@ -1361,6 +1438,75 @@ def _wobble_lp_kernel(x_left, x_right, cutoff, qv, sr):
     return y_left, y_right
 
 
+def _wobble_lp_stateful_kernel(x_left, x_right, cutoff, qv, sr, state):
+    n = x_left.shape[0]
+    y_left = np.empty(n, dtype=np.float64)
+    y_right = np.empty(n, dtype=np.float64)
+    xl1 = state[0]
+    xl2 = state[1]
+    yl1 = state[2]
+    yl2 = state[3]
+    xr1 = state[4]
+    xr2 = state[5]
+    yr1 = state[6]
+    yr2 = state[7]
+    max_f = 0.45 * sr
+    for i in range(n):
+        f = cutoff[i]
+        if f < 60.0:
+            f = 60.0
+        elif f > max_f:
+            f = max_f
+        w0 = 2.0 * np.pi * f / sr
+        cw = np.cos(w0)
+        alpha = np.sin(w0) / (2.0 * qv)
+        a0 = 1.0 + alpha
+        b0 = ((1.0 - cw) * 0.5) / a0
+        b1 = (1.0 - cw) / a0
+        b2 = ((1.0 - cw) * 0.5) / a0
+        a1 = (-2.0 * cw) / a0
+        a2 = (1.0 - alpha) / a0
+        xa = x_left[i]
+        ya = b0 * xa + b1 * xl1 + b2 * xl2 - a1 * yl1 - a2 * yl2
+        y_left[i] = ya
+        xl2 = xl1
+        xl1 = xa
+        yl2 = yl1
+        yl1 = ya
+        xb = x_right[i]
+        yb = b0 * xb + b1 * xr1 + b2 * xr2 - a1 * yr1 - a2 * yr2
+        y_right[i] = yb
+        xr2 = xr1
+        xr1 = xb
+        yr2 = yr1
+        yr1 = yb
+    state[0] = xl1
+    state[1] = xl2
+    state[2] = yl1
+    state[3] = yl2
+    state[4] = xr1
+    state[5] = xr2
+    state[6] = yr1
+    state[7] = yr2
+    return y_left, y_right
+
+
+def _wobble_lp_run_stateful(
+    x: np.ndarray, fc: np.ndarray, q_val: float, state: np.ndarray
+) -> np.ndarray:
+    """Stateful per-sample time-varying RBJ lowpass (Direct Form I) for chunked streaming."""
+    kernel = _get_jit_kernel(_wobble_lp_stateful_kernel)
+    yl, yr = kernel(
+        np.ascontiguousarray(x[0], dtype=np.float64),
+        np.ascontiguousarray(x[1], dtype=np.float64),
+        np.ascontiguousarray(fc, dtype=np.float64),
+        float(q_val),
+        float(SAMPLE_RATE),
+        state,
+    )
+    return np.vstack([yl, yr])
+
+
 def _wobble_lp_run(x: np.ndarray, fc: np.ndarray, q_val: float) -> np.ndarray:
     """Per-sample time-varying RBJ lowpass (Direct Form I); state is never reset."""
     kernel = _get_jit_kernel(_wobble_lp_kernel)
@@ -1415,15 +1561,14 @@ def future_bass_wobble(
     if n == 0 or not segments:
         return AudioBuffer(buf.data.copy())
 
-    x = buf.data.astype(np.float64, copy=False)
-    logfc = np.full(n, np.log(19000.0), dtype=np.float64)
-    amp = np.ones(n, dtype=np.float64)
-    mask = np.zeros(n, dtype=np.float64)
-
     def _smootherstep(u: np.ndarray) -> np.ndarray:
         u = np.clip(u, 0.0, 1.0)
         return u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
 
+    # Pre-resolve segment sample ranges once so we can evaluate curves per chunk
+    resolved_segs: list[
+        tuple[int, int, float, float, float, str, float, float, float]
+    ] = []
     for start_b, end_b, rate_b, shape, min_fc, max_fc, amp_depth in segments:
         s0 = max(0, round(timeline.beats_to_seconds(start_b) * SAMPLE_RATE))
         s1 = min(n, round(timeline.beats_to_seconds(end_b) * SAMPLE_RATE))
@@ -1431,59 +1576,118 @@ def future_bass_wobble(
             continue
         lo = max(80.0, float(min_fc))
         hi = min(16000.0, max(lo + 10.0, float(max_fc)))
-        if shape == "open" or rate_b <= 0:
-            logfc[s0:s1] = np.log(hi)
-            amp[s0:s1] = 1.0
-            mask[s0:s1] = 1.0
-            continue
-
-        t_sec = np.arange(s0, s1, dtype=np.float64) / SAMPLE_RATE
-        seg_dur = max(1e-9, (s1 - s0) / SAMPLE_RATE)
-        beats = float(start_b) + (t_sec - (s0 / SAMPLE_RATE)) * (
-            (float(end_b) - float(start_b)) / seg_dur
+        resolved_segs.append(
+            (
+                s0,
+                s1,
+                float(start_b),
+                float(end_b),
+                float(rate_b),
+                str(shape),
+                lo,
+                hi,
+                max(0.0, min(1.0, float(amp_depth))),
+            )
         )
-        phase = ((beats - float(start_b)) / float(rate_b)) % 1.0
 
-        if shape == "saw_down":
-            attack_frac = 0.12
-            attack = _smootherstep(phase / attack_frac)
-            decay = np.power(
-                np.clip((1.0 - phase) / (1.0 - attack_frac), 0.0, 1.0), 1.35
-            )
-            lfo = np.where(phase < attack_frac, attack, decay)
-        elif shape == "saw_up":
-            release_start = 0.88
-            rise = _smootherstep(phase / release_start)
-            release = 1.0 - _smootherstep(
-                (phase - release_start) / (1.0 - release_start)
-            )
-            lfo = np.where(phase < release_start, rise, release)
-        elif shape == "tri":
-            lfo = 1.0 - np.abs(2.0 * phase - 1.0)
-        else:  # "sine"
-            lfo = 0.5 - 0.5 * np.cos(2.0 * np.pi * phase)
+    a_7ms = float(np.exp(-1.0 / ((7.0 / 1000.0) * SAMPLE_RATE)))
+    b_7 = np.array([1.0 - a_7ms], dtype=np.float64)
+    a_7 = np.array([1.0, -a_7ms], dtype=np.float64)
+    zi_unit_7 = signal.lfilter_zi(b_7, a_7)
 
-        log_lo = np.log(lo)
-        logfc[s0:s1] = log_lo + lfo * (np.log(hi) - log_lo)
-        depth = max(0.0, min(1.0, float(amp_depth)))
-        amp[s0:s1] = (1.0 - depth) + depth * lfo
-        mask[s0:s1] = 1.0
+    a_10ms = float(np.exp(-1.0 / ((10.0 / 1000.0) * SAMPLE_RATE)))
+    b_10 = np.array([1.0 - a_10ms], dtype=np.float64)
+    a_10 = np.array([1.0, -a_10ms], dtype=np.float64)
+    zi_unit_10 = signal.lfilter_zi(b_10, a_10)
 
-    def _one_pole(sig: np.ndarray, tau_ms: float) -> np.ndarray:
-        a = float(np.exp(-1.0 / ((tau_ms / 1000.0) * SAMPLE_RATE)))
-        zi = signal.lfilter_zi([1.0 - a], [1.0, -a]) * sig[0]
-        out, _ = safe_lfilter([1.0 - a], [1.0, -a], sig, zi=zi)
-        return out
-
-    fc = np.exp(_one_pole(logfc, 7.0))
-    amp_env = np.clip(_one_pole(amp, 7.0), 0.0, 1.0)
-    wet_mask = np.clip(_one_pole(mask, 10.0), 0.0, 1.0)
     q_val = max(0.5, min(6.0, float(q)))
-    wet = _wobble_lp_run(x, fc, q_val)
-    out = (
-        x * (1.0 - wet_mask[np.newaxis, :]) + wet * wet_mask[np.newaxis, :]
-    ) * amp_env[np.newaxis, :]
-    return AudioBuffer(out.astype(np.float32, copy=False))
+    wobble_state = np.zeros(8, dtype=np.float64)
+    zi_fc: np.ndarray | None = None
+    zi_amp: np.ndarray | None = None
+    zi_mask: np.ndarray | None = None
+    default_logfc = float(np.log(19000.0))
+
+    out = np.empty((2, n), dtype=np.float32)
+    chunk_sz = 65536
+    for start in range(0, n, chunk_sz):
+        end = min(start + chunk_sz, n)
+        m = end - start
+        logfc_c = np.full(m, default_logfc, dtype=np.float64)
+        amp_c = np.ones(m, dtype=np.float64)
+        mask_c = np.zeros(m, dtype=np.float64)
+
+        for (
+            s0,
+            s1,
+            start_b,
+            end_b,
+            rate_b,
+            shape,
+            lo,
+            hi,
+            depth,
+        ) in resolved_segs:
+            ov0 = max(start, s0)
+            ov1 = min(end, s1)
+            if ov1 <= ov0:
+                continue
+            c0 = ov0 - start
+            c1 = ov1 - start
+            if shape == "open" or rate_b <= 0.0:
+                logfc_c[c0:c1] = np.log(hi)
+                amp_c[c0:c1] = 1.0
+                mask_c[c0:c1] = 1.0
+                continue
+            t_sec = np.arange(ov0, ov1, dtype=np.float64) / SAMPLE_RATE
+            seg_dur = max(1e-9, (s1 - s0) / SAMPLE_RATE)
+            beats = start_b + (t_sec - (s0 / SAMPLE_RATE)) * (
+                (end_b - start_b) / seg_dur
+            )
+            phase = ((beats - start_b) / rate_b) % 1.0
+            if shape == "saw_down":
+                attack_frac = 0.12
+                attack = _smootherstep(phase / attack_frac)
+                decay = np.power(
+                    np.clip((1.0 - phase) / (1.0 - attack_frac), 0.0, 1.0), 1.35
+                )
+                lfo = np.where(phase < attack_frac, attack, decay)
+            elif shape == "saw_up":
+                release_start = 0.88
+                rise = _smootherstep(phase / release_start)
+                release = 1.0 - _smootherstep(
+                    (phase - release_start) / (1.0 - release_start)
+                )
+                lfo = np.where(phase < release_start, rise, release)
+            elif shape == "tri":
+                lfo = 1.0 - np.abs(2.0 * phase - 1.0)
+            else:  # "sine"
+                lfo = 0.5 - 0.5 * np.cos(2.0 * np.pi * phase)
+
+            log_lo = np.log(lo)
+            logfc_c[c0:c1] = log_lo + lfo * (np.log(hi) - log_lo)
+            amp_c[c0:c1] = (1.0 - depth) + depth * lfo
+            mask_c[c0:c1] = 1.0
+
+        if zi_fc is None:
+            zi_fc = zi_unit_7 * logfc_c[0]
+            zi_amp = zi_unit_7 * amp_c[0]
+            zi_mask = zi_unit_10 * mask_c[0]
+        assert zi_amp is not None and zi_mask is not None
+        logfc_s, zi_fc = safe_lfilter(b_7, a_7, logfc_c, zi=zi_fc)
+        amp_s, zi_amp = safe_lfilter(b_7, a_7, amp_c, zi=zi_amp)
+        mask_s, zi_mask = safe_lfilter(b_10, a_10, mask_c, zi=zi_mask)
+        fc_c = np.exp(logfc_s)
+        np.clip(amp_s, 0.0, 1.0, out=amp_s)
+        np.clip(mask_s, 0.0, 1.0, out=mask_s)
+
+        x_c = buf.data[:, start:end].astype(np.float64)
+        wet_c = _wobble_lp_run_stateful(x_c, fc_c, q_val, wobble_state)
+        blended = (
+            x_c * (1.0 - mask_s[np.newaxis, :]) + wet_c * mask_s[np.newaxis, :]
+        ) * amp_s[np.newaxis, :]
+        out[:, start:end] = blended.astype(np.float32)
+
+    return AudioBuffer(out)
 
 
 def _validate_soft_clipper_params(

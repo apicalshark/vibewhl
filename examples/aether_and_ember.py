@@ -13,6 +13,7 @@ Engineering & Musical Summary:
 
 from __future__ import annotations
 
+import gc
 import json
 import shutil
 import time
@@ -32,8 +33,10 @@ from vibewhl import (
     note_to_midi,
     voice_lead,
 )
+from vibewhl.assembly import RenderTask, render_tasks_parallel
 from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.timeline import expression_swell, sustain_pedal_events
+from vibewhl.instruments.sfz import clear_sfz_caches
 
 BPM = 152.0 * 1.052  # eighth-note BPM (~159.9)
 BEATS_PER_BAR = 6
@@ -46,10 +49,7 @@ def _gain_stage(buf: AudioBuffer, target_peak_db: float) -> AudioBuffer:
     if pk < 1e-7:
         return buf
     target_lin = 10.0 ** (target_peak_db / 20.0)
-    return AudioBuffer(
-        (buf.data * np.float32(target_lin / pk)).astype(np.float32),
-        sample_rate=buf.sample_rate,
-    )
+    return AudioBuffer((buf.data * np.float32(target_lin / pk)).astype(np.float32))
 
 
 def _apply_legato(
@@ -1813,9 +1813,10 @@ def main() -> None:
     )
 
     # -----------------------------------------------------------------------
-    # 8. Render 100% Real Acoustic SFZ Stems
+    # 8. Render 100% Real Acoustic SFZ Stems via Unified Parallel Render Path
     # -----------------------------------------------------------------------
-    def render_sfz(
+    def _make_sfz_task(
+        name: str,
         bank: str,
         pattern: str,
         notes: list[NoteEvent],
@@ -1823,233 +1824,298 @@ def main() -> None:
         cc=None,
         gain: float = 0.95,
         label: str = "",
-    ):
-        t_s = time.perf_counter()
-        inst = StudioBundle.load_sfz(bank, pattern)
-        buf = inst.render(
-            notes, timeline=tl, duration_seconds=dur_sec, cc_events=cc, gain=gain
-        )
-        pk = float(np.max(np.abs(buf.data)))
-        pk_db = 20.0 * np.log10(max(pk, 1e-9))
-        print(
-            f"  Rendered {label or pattern:22s} ({len(notes):4d} notes, raw peak {pk_db:6.1f} dB) in {time.perf_counter() - t_s:.1f}s",
-            flush=True,
-        )
-        return buf
+        stage_db: float | None = None,
+    ) -> RenderTask:
+        def _run() -> AudioBuffer:
+            t_s = time.perf_counter()
+            inst = StudioBundle.load_sfz(bank, pattern)
+            buf = inst.render(
+                notes, timeline=tl, duration_seconds=dur_sec, cc_events=cc, gain=gain
+            )
+            pk = float(np.max(np.abs(buf.data)))
+            pk_db = 20.0 * np.log10(max(pk, 1e-9))
+            print(
+                f"  Rendered {label or pattern:22s} ({len(notes):4d} notes, raw peak {pk_db:6.1f} dB) in {time.perf_counter() - t_s:.1f}s",
+                flush=True,
+            )
+            if stage_db is not None:
+                buf = _gain_stage(buf, stage_db)
+            return buf
+
+        return RenderTask(name=name, fn=_run, requires_main_thread=False)
 
     print("Rendering Aether & Ember acoustic orchestral stems...", flush=True)
-    piano_buf = render_sfz(
-        "salamander-piano",
-        "*Salamander*.sfz",
-        piano_notes,
-        cc=piano_cc,
-        gain=1.0,
-        label="Grand Piano",
-    )
-    # v8 Upgraded Soundbanks:
-    # - Lead Violins: MuseScore_General.sf2 (Program 48 String Ensemble 1 — lush, singing vibrato, zero SSO flatness!)
-    # - Solo Cello: Ethan Winer Collection ("Ethan's Cello.sfz" — warm, human, real acoustic solo cello!)
-    solo_vln_buf = render_sfz(
-        "sso",
-        "*Strings - Performance/1st Violins Sustain.sfz",
-        solo_vln_notes,
-        cc=solo_vln_cc,
-        gain=0.95,
-        label="SSO 1st Violins Lead",
-    )
-    solo_cello_buf = render_sfz(
-        "ethan-winer-collection",
-        "*Ethan's Cello.sfz",
-        solo_cello_notes,
-        cc=solo_cello_cc,
-        gain=0.95,
-        label="Ethan's Solo Cello",
-    )
-    vln1_buf = render_sfz(
-        "sso",
-        "*Strings - Performance/1st Violins Sustain.sfz",
-        vln1_notes,
-        cc=strings_lead_cc,
-        gain=0.95,
-        label="1st Violins",
-    )
-    vln2_buf = render_sfz(
-        "sso",
-        "*Strings - Performance/2nd Violins Sustain.sfz",
-        vln2_notes,
-        cc=strings_pad_cc,
-        gain=0.90,
-        label="2nd Violins",
-    )
-    viola_buf = render_sfz(
-        "sso",
-        "*Strings - Performance/Violas Sustain.sfz",
-        viola_notes,
-        cc=strings_pad_cc,
-        gain=0.88,
-        label="Violas",
-    )
-    celli_buf = render_sfz(
-        "sso",
-        "*Strings - Performance/Celli Sustain.sfz",
-        celli_notes,
-        cc=strings_pad_cc,
-        gain=0.90,
-        label="Celli Sustain",
-    )
-    celli_stacc_buf = render_sfz(
-        "sso",
-        "*Strings - Performance/Celli Staccato.sfz",
-        celli_stacc_notes,
-        gain=0.92,
-        label="Celli Staccato",
-    )
-    basses_buf = render_sfz(
-        "sso",
-        "*Strings - Performance/Basses Sustain.sfz",
-        basses_notes,
-        cc=strings_pad_cc,
-        gain=0.90,
-        label="Contrabasses",
-    )
-
-    flute_buf = render_sfz(
-        "sso",
-        "*Woodwinds - Performance/Flutes Sustain.sfz",
-        flute_notes,
-        cc=woodwinds_cc,
-        gain=0.95,
-        label="SSO Western Flutes",
-    )
-    oboe_buf = render_sfz(
-        "sso",
-        "*Woodwinds - Performance/Oboe Solo Sustain (looped).sfz",
-        oboe_notes,
-        cc=woodwinds_cc,
-        gain=0.92,
-        label="Oboe Solo",
-    )
-    cor_buf = render_sfz(
-        "sso",
-        "*Woodwinds - Performance/Cor Anglais Solo Sustain (looped).sfz",
-        cor_anglais_notes,
-        cc=woodwinds_cc,
-        gain=0.92,
-        label="Cor Anglais",
-    )
-    clar_buf = render_sfz(
-        "sso",
-        "*Woodwinds - Performance/Clarinet Solo Sustain (looped).sfz",
-        clarinet_notes,
-        cc=woodwinds_cc,
-        gain=0.90,
-        label="Clarinet Solo",
-    )
-
-    horn_solo_buf = render_sfz(
-        "sso",
-        "*Brass - Performance/Horn Solo Sustain (looped).sfz",
-        horn_solo_notes,
-        cc=brass_cc,
-        gain=0.95,
-        label="Horn Solo",
-    )
-    horns_sec_buf = render_sfz(
-        "sso",
-        "*Brass - Performance/Horns Sustain.sfz",
-        horns_sec_notes,
-        cc=brass_cc,
-        gain=0.92,
-        label="Horns Section",
-    )
-    trumpets_buf = render_sfz(
-        "sso",
-        "*Brass - Performance/Trumpets Sustain (looped).sfz",
-        trumpets_notes,
-        cc=brass_cc,
-        gain=0.88,
-        label="Trumpets",
-    )
-    trombones_buf = render_sfz(
-        "sso",
-        "*Brass - Performance/Trombones Sustain (looped).sfz",
-        trombones_notes,
-        cc=brass_cc,
-        gain=0.90,
-        label="Trombones",
-    )
-    tuba_buf = render_sfz(
-        "sso",
-        "*Brass - Performance/Tuba Sustain (looped).sfz",
-        tuba_notes,
-        cc=brass_cc,
-        gain=0.90,
-        label="Tuba",
-    )
-
-    choir_buf = render_sfz(
-        "sso",
-        "*Chorus - Performance/Mixed Chorus.sfz",
-        choir_notes,
-        cc=choir_cc,
-        gain=0.92,
-        label="Mixed Chorus",
-    )
-    harp_buf = render_sfz(
-        "sso", "*Concert Harp.sfz", harp_notes, gain=0.95, label="Concert Harp"
-    )
-    celeste_buf = render_sfz(
-        "sso", "*Percussion/Celeste.sfz", celeste_notes, gain=0.95, label="Celeste"
-    )
-    organ_buf = render_sfz(
-        "sso",
-        "*Organ/Pedal - Bourdon 16ft.sfz",
-        organ_pedal_notes,
-        gain=0.90,
-        label="Organ Pedal 16ft",
-    )
-    timpani_buf = render_sfz(
-        "sso", "*Percussion/Timpani.sfz", timpani_notes, gain=0.95, label="Timpani"
-    )
-    bds_buf = render_sfz(
-        "sso",
-        "*Percussion/Bass Drum & Snare.sfz",
-        bds_notes,
-        gain=0.95,
-        label="Bass Drum & Snare",
-    )
-    cym_buf = render_sfz(
-        "sso",
-        "*Percussion/Cymbals & Tamtam.sfz",
-        cym_notes,
-        gain=0.90,
-        label="Cymbals & Piatti",
-    )
-
-    # Line-level gain staging for ALL stems (prevent hot piano/bass clipping -> 0 clicks!)
-    piano_buf = _gain_stage(piano_buf, -4.0)
-    celli_buf = _gain_stage(celli_buf, -5.0)
-    celli_stacc_buf = _gain_stage(celli_stacc_buf, -4.5)
-    basses_buf = _gain_stage(basses_buf, -6.0)
-    timpani_buf = _gain_stage(timpani_buf, -5.0)
-    bds_buf = _gain_stage(bds_buf, -4.5)
-    cym_buf = _gain_stage(cym_buf, -4.5)
-    solo_vln_buf = _gain_stage(solo_vln_buf, -4.5)
-    solo_cello_buf = _gain_stage(solo_cello_buf, -5.0)
-    vln1_buf = _gain_stage(vln1_buf, -3.0)
-    vln2_buf = _gain_stage(vln2_buf, -6.5)
-    viola_buf = _gain_stage(viola_buf, -8.0)
-    flute_buf = _gain_stage(flute_buf, -5.0)
-    oboe_buf = _gain_stage(oboe_buf, -6.5)
-    cor_buf = _gain_stage(cor_buf, -6.5)
-    clar_buf = _gain_stage(clar_buf, -9.0)
-    horns_sec_buf = _gain_stage(horns_sec_buf, -4.0)
-    trumpets_buf = _gain_stage(trumpets_buf, -5.5)
-    trombones_buf = _gain_stage(trombones_buf, -6.5)
-    tuba_buf = _gain_stage(tuba_buf, -7.5)
-    choir_buf = _gain_stage(choir_buf, -4.5)
-    celeste_buf = _gain_stage(celeste_buf, -8.5)
-    organ_buf = _gain_stage(organ_buf, -9.0)
+    stem_tasks = [
+        _make_sfz_task(
+            "piano",
+            "salamander-piano",
+            "*Salamander*.sfz",
+            piano_notes,
+            cc=piano_cc,
+            gain=1.0,
+            label="Grand Piano",
+            stage_db=-4.0,
+        ),
+        _make_sfz_task(
+            "solo_vln",
+            "sso",
+            "*Strings - Performance/1st Violins Sustain.sfz",
+            solo_vln_notes,
+            cc=solo_vln_cc,
+            gain=0.95,
+            label="SSO 1st Violins Lead",
+            stage_db=-4.5,
+        ),
+        _make_sfz_task(
+            "solo_cello",
+            "ethan-winer-collection",
+            "*Ethan's Cello.sfz",
+            solo_cello_notes,
+            cc=solo_cello_cc,
+            gain=0.95,
+            label="Ethan's Solo Cello",
+            stage_db=-5.0,
+        ),
+        _make_sfz_task(
+            "vln1",
+            "sso",
+            "*Strings - Performance/1st Violins Sustain.sfz",
+            vln1_notes,
+            cc=strings_lead_cc,
+            gain=0.95,
+            label="1st Violins",
+            stage_db=-3.0,
+        ),
+        _make_sfz_task(
+            "vln2",
+            "sso",
+            "*Strings - Performance/2nd Violins Sustain.sfz",
+            vln2_notes,
+            cc=strings_pad_cc,
+            gain=0.90,
+            label="2nd Violins",
+            stage_db=-6.5,
+        ),
+        _make_sfz_task(
+            "viola",
+            "sso",
+            "*Strings - Performance/Violas Sustain.sfz",
+            viola_notes,
+            cc=strings_pad_cc,
+            gain=0.88,
+            label="Violas",
+            stage_db=-8.0,
+        ),
+        _make_sfz_task(
+            "celli",
+            "sso",
+            "*Strings - Performance/Celli Sustain.sfz",
+            celli_notes,
+            cc=strings_pad_cc,
+            gain=0.90,
+            label="Celli Sustain",
+            stage_db=-5.0,
+        ),
+        _make_sfz_task(
+            "celli_stacc",
+            "sso",
+            "*Strings - Performance/Celli Staccato.sfz",
+            celli_stacc_notes,
+            gain=0.92,
+            label="Celli Staccato",
+            stage_db=-4.5,
+        ),
+        _make_sfz_task(
+            "basses",
+            "sso",
+            "*Strings - Performance/Basses Sustain.sfz",
+            basses_notes,
+            cc=strings_pad_cc,
+            gain=0.90,
+            label="Contrabasses",
+            stage_db=-6.0,
+        ),
+        _make_sfz_task(
+            "flute",
+            "sso",
+            "*Woodwinds - Performance/Flutes Sustain.sfz",
+            flute_notes,
+            cc=woodwinds_cc,
+            gain=0.95,
+            label="SSO Western Flutes",
+            stage_db=-5.0,
+        ),
+        _make_sfz_task(
+            "oboe",
+            "sso",
+            "*Woodwinds - Performance/Oboe Solo Sustain (looped).sfz",
+            oboe_notes,
+            cc=woodwinds_cc,
+            gain=0.92,
+            label="Oboe Solo",
+            stage_db=-6.5,
+        ),
+        _make_sfz_task(
+            "cor",
+            "sso",
+            "*Woodwinds - Performance/Cor Anglais Solo Sustain (looped).sfz",
+            cor_anglais_notes,
+            cc=woodwinds_cc,
+            gain=0.92,
+            label="Cor Anglais",
+            stage_db=-6.5,
+        ),
+        _make_sfz_task(
+            "clar",
+            "sso",
+            "*Woodwinds - Performance/Clarinet Solo Sustain (looped).sfz",
+            clarinet_notes,
+            cc=woodwinds_cc,
+            gain=0.90,
+            label="Clarinet Solo",
+            stage_db=-9.0,
+        ),
+        _make_sfz_task(
+            "horn_solo",
+            "sso",
+            "*Brass - Performance/Horn Solo Sustain (looped).sfz",
+            horn_solo_notes,
+            cc=brass_cc,
+            gain=0.95,
+            label="Horn Solo",
+        ),
+        _make_sfz_task(
+            "horns_sec",
+            "sso",
+            "*Brass - Performance/Horns Sustain.sfz",
+            horns_sec_notes,
+            cc=brass_cc,
+            gain=0.92,
+            label="Horns Section",
+            stage_db=-4.0,
+        ),
+        _make_sfz_task(
+            "trumpets",
+            "sso",
+            "*Brass - Performance/Trumpets Sustain (looped).sfz",
+            trumpets_notes,
+            cc=brass_cc,
+            gain=0.88,
+            label="Trumpets",
+            stage_db=-5.5,
+        ),
+        _make_sfz_task(
+            "trombones",
+            "sso",
+            "*Brass - Performance/Trombones Sustain (looped).sfz",
+            trombones_notes,
+            cc=brass_cc,
+            gain=0.90,
+            label="Trombones",
+            stage_db=-6.5,
+        ),
+        _make_sfz_task(
+            "tuba",
+            "sso",
+            "*Brass - Performance/Tuba Sustain (looped).sfz",
+            tuba_notes,
+            cc=brass_cc,
+            gain=0.90,
+            label="Tuba",
+            stage_db=-7.5,
+        ),
+        _make_sfz_task(
+            "choir",
+            "sso",
+            "*Chorus - Performance/Mixed Chorus.sfz",
+            choir_notes,
+            cc=choir_cc,
+            gain=0.92,
+            label="Mixed Chorus",
+            stage_db=-4.5,
+        ),
+        _make_sfz_task(
+            "harp",
+            "sso",
+            "*Concert Harp.sfz",
+            harp_notes,
+            gain=0.95,
+            label="Concert Harp",
+        ),
+        _make_sfz_task(
+            "celeste",
+            "sso",
+            "*Percussion/Celeste.sfz",
+            celeste_notes,
+            gain=0.95,
+            label="Celeste",
+            stage_db=-8.5,
+        ),
+        _make_sfz_task(
+            "organ",
+            "sso",
+            "*Organ/Pedal - Bourdon 16ft.sfz",
+            organ_pedal_notes,
+            gain=0.90,
+            label="Organ Pedal 16ft",
+            stage_db=-9.0,
+        ),
+        _make_sfz_task(
+            "timpani",
+            "sso",
+            "*Percussion/Timpani.sfz",
+            timpani_notes,
+            gain=0.95,
+            label="Timpani",
+            stage_db=-5.0,
+        ),
+        _make_sfz_task(
+            "bds",
+            "sso",
+            "*Percussion/Bass Drum & Snare.sfz",
+            bds_notes,
+            gain=0.95,
+            label="Bass Drum & Snare",
+            stage_db=-4.5,
+        ),
+        _make_sfz_task(
+            "cym",
+            "sso",
+            "*Percussion/Cymbals & Tamtam.sfz",
+            cym_notes,
+            gain=0.90,
+            label="Cymbals & Piatti",
+            stage_db=-4.5,
+        ),
+    ]
+    stems = render_tasks_parallel(stem_tasks)
+    clear_sfz_caches()
+    piano_buf = stems.pop("piano")
+    solo_vln_buf = stems.pop("solo_vln")
+    solo_cello_buf = stems.pop("solo_cello")
+    vln1_buf = stems.pop("vln1")
+    vln2_buf = stems.pop("vln2")
+    viola_buf = stems.pop("viola")
+    celli_buf = stems.pop("celli")
+    celli_stacc_buf = stems.pop("celli_stacc")
+    basses_buf = stems.pop("basses")
+    flute_buf = stems.pop("flute")
+    oboe_buf = stems.pop("oboe")
+    cor_buf = stems.pop("cor")
+    clar_buf = stems.pop("clar")
+    horn_solo_buf = stems.pop("horn_solo")
+    horns_sec_buf = stems.pop("horns_sec")
+    trumpets_buf = stems.pop("trumpets")
+    trombones_buf = stems.pop("trombones")
+    tuba_buf = stems.pop("tuba")
+    choir_buf = stems.pop("choir")
+    harp_buf = stems.pop("harp")
+    celeste_buf = stems.pop("celeste")
+    organ_buf = stems.pop("organ")
+    timpani_buf = stems.pop("timpani")
+    bds_buf = stems.pop("bds")
+    cym_buf = stems.pop("cym")
+    del stems, stem_tasks
 
     # -----------------------------------------------------------------------
     # 9. Mono-Compatible, Airy Console Mixing + Real Caesura Automation
@@ -2572,6 +2638,34 @@ def main() -> None:
         .mono_below(160.0)
         .stereo_width(0.78)
     )
+    del (
+        piano_buf,
+        solo_vln_buf,
+        solo_cello_buf,
+        vln1_buf,
+        vln2_buf,
+        viola_buf,
+        celli_buf,
+        celli_stacc_buf,
+        basses_buf,
+        flute_buf,
+        oboe_buf,
+        cor_buf,
+        clar_buf,
+        horn_solo_buf,
+        horns_sec_buf,
+        trumpets_buf,
+        trombones_buf,
+        tuba_buf,
+        choir_buf,
+        harp_buf,
+        celeste_buf,
+        organ_buf,
+        timpani_buf,
+        bds_buf,
+        cym_buf,
+    )
+    gc.collect()
     print("Mixing & mastering Aether & Ember (v13)...", flush=True)
     bundle = session.render(
         OUT_DIR,

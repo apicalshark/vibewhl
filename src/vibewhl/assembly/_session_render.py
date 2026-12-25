@@ -475,10 +475,11 @@ class _SessionRenderMixin(_SessionMixinHost):
             validated_fingerprints=validated_fps or None,
             out_cache=base_graph_cache,
         )
-        # Preserve untrimmed references for variant reuse before silence trimming.
+        # Preserve untrimmed references only when variants or sections will reuse them.
+        _need_untrimmed = bool(plan.variants or plan.sections)
         base_mix_raw_untrimmed = mix_raw
-        base_stems_untrimmed = rendered_stems
-        base_buses_untrimmed = rendered_buses
+        base_stems_untrimmed = rendered_stems if _need_untrimmed else {}
+        base_buses_untrimmed = rendered_buses if _need_untrimmed else {}
         param_curves: dict[tuple[Any, ...], np.ndarray] = captured_curves.get(
             "param", {}
         )
@@ -565,12 +566,10 @@ class _SessionRenderMixin(_SessionMixinHost):
             )
             if trimmed_len < mix_mastered.num_samples:
                 mix_mastered = mix_mastered.pad_or_trim(trimmed_len)
-                rendered_stems = {
-                    k: v.pad_or_trim(trimmed_len) for k, v in rendered_stems.items()
-                }
-                rendered_buses = {
-                    k: v.pad_or_trim(trimmed_len) for k, v in rendered_buses.items()
-                }
+                for k in list(rendered_stems):
+                    rendered_stems[k] = rendered_stems[k].pad_or_trim(trimmed_len)
+                for k in list(rendered_buses):
+                    rendered_buses[k] = rendered_buses[k].pad_or_trim(trimmed_len)
 
         from vibewhl.assembly._session_render_export import (
             _apply_click_track_and_count_in,

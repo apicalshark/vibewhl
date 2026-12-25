@@ -73,13 +73,21 @@ _MAX_SFZ_INCLUDES = 256
 _MAX_SFZ_EXPANDED_CHARS = 4 * 1024 * 1024
 
 _SFZ_SAMPLE_CACHE_MAXSIZE = 256
+_SFZ_SAMPLE_CACHE_MAX_BYTES = (
+    max(16, int(os.environ.get("VIBEWHL_SFZ_SAMPLE_CACHE_MB", "192"))) * 1024 * 1024
+)
 _SFZ_SAMPLE_CACHE: OrderedDict[tuple[Path, int], tuple[np.ndarray, int]] = OrderedDict()
+_SFZ_SAMPLE_CACHE_BYTES = 0
 _SFZ_SAMPLE_CACHE_LOCK = threading.Lock()
 
 _SFZ_PITCHED_CACHE_MAXSIZE = 512
+_SFZ_PITCHED_CACHE_MAX_BYTES = (
+    max(16, int(os.environ.get("VIBEWHL_SFZ_PITCHED_CACHE_MB", "192"))) * 1024 * 1024
+)
 _SFZ_PITCHED_CACHE: OrderedDict[tuple[Path, int, int, float], np.ndarray] = (
     OrderedDict()
 )
+_SFZ_PITCHED_CACHE_BYTES = 0
 _SFZ_PITCHED_CACHE_LOCK = threading.Lock()
 
 _SFZ_FFMPEG_TIMEOUT_S: float = 30.0
@@ -175,6 +183,69 @@ def _decode_sfz_sample_with_ffmpeg(
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5.0)
+
+
+def clear_sfz_caches() -> None:
+    """Evict all cached SFZ raw and pitch-shifted sample arrays to reclaim RAM."""
+    global _SFZ_SAMPLE_CACHE_BYTES, _SFZ_PITCHED_CACHE_BYTES
+    with _SFZ_SAMPLE_CACHE_LOCK:
+        _SFZ_SAMPLE_CACHE.clear()
+        _SFZ_SAMPLE_CACHE_BYTES = 0
+    with _SFZ_PITCHED_CACHE_LOCK:
+        _SFZ_PITCHED_CACHE.clear()
+        _SFZ_PITCHED_CACHE_BYTES = 0
+
+
+def _sfz_sample_cache_put(
+    cache_key: tuple[Path, int], stereo: np.ndarray, orig_sr: int
+) -> None:
+    global _SFZ_SAMPLE_CACHE_BYTES
+    nbytes = int(stereo.nbytes)
+    with _SFZ_SAMPLE_CACHE_LOCK:
+        prev = _SFZ_SAMPLE_CACHE.pop(cache_key, None)
+        if prev is not None:
+            _SFZ_SAMPLE_CACHE_BYTES = max(
+                0, _SFZ_SAMPLE_CACHE_BYTES - int(prev[0].nbytes)
+            )
+        if nbytes > _SFZ_SAMPLE_CACHE_MAX_BYTES:
+            return
+        _SFZ_SAMPLE_CACHE[cache_key] = (stereo, orig_sr)
+        _SFZ_SAMPLE_CACHE_BYTES += nbytes
+        _SFZ_SAMPLE_CACHE.move_to_end(cache_key)
+        while _SFZ_SAMPLE_CACHE and (
+            len(_SFZ_SAMPLE_CACHE) > _SFZ_SAMPLE_CACHE_MAXSIZE
+            or _SFZ_SAMPLE_CACHE_BYTES > _SFZ_SAMPLE_CACHE_MAX_BYTES
+        ):
+            _, (evicted, _) = _SFZ_SAMPLE_CACHE.popitem(last=False)
+            _SFZ_SAMPLE_CACHE_BYTES = max(
+                0, _SFZ_SAMPLE_CACHE_BYTES - int(evicted.nbytes)
+            )
+
+
+def _sfz_pitched_cache_put(
+    global_pkey: tuple[Path, int, int, float], pitched: np.ndarray
+) -> None:
+    global _SFZ_PITCHED_CACHE_BYTES
+    nbytes = int(pitched.nbytes)
+    with _SFZ_PITCHED_CACHE_LOCK:
+        prev = _SFZ_PITCHED_CACHE.pop(global_pkey, None)
+        if prev is not None:
+            _SFZ_PITCHED_CACHE_BYTES = max(
+                0, _SFZ_PITCHED_CACHE_BYTES - int(prev.nbytes)
+            )
+        if nbytes > _SFZ_PITCHED_CACHE_MAX_BYTES:
+            return
+        _SFZ_PITCHED_CACHE[global_pkey] = pitched
+        _SFZ_PITCHED_CACHE_BYTES += nbytes
+        _SFZ_PITCHED_CACHE.move_to_end(global_pkey)
+        while _SFZ_PITCHED_CACHE and (
+            len(_SFZ_PITCHED_CACHE) > _SFZ_PITCHED_CACHE_MAXSIZE
+            or _SFZ_PITCHED_CACHE_BYTES > _SFZ_PITCHED_CACHE_MAX_BYTES
+        ):
+            _, evicted = _SFZ_PITCHED_CACHE.popitem(last=False)
+            _SFZ_PITCHED_CACHE_BYTES = max(
+                0, _SFZ_PITCHED_CACHE_BYTES - int(evicted.nbytes)
+            )
 
 
 def _parse_sfz_note(val: str) -> int:
@@ -1343,8 +1414,6 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             if cached_entry is not None:
                 _SFZ_SAMPLE_CACHE.move_to_end(cache_key)
                 stereo, orig_sr = cached_entry
-                self._sample_cache[resolved_sample] = stereo
-                self._sample_cache[sample_path] = stereo
                 self._sample_sr_cache[resolved_sample] = orig_sr
                 self._sample_sr_cache[sample_path] = orig_sr
                 self._sample_meta_cache[resolved_sample] = cache_key
@@ -1389,13 +1458,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                 stereo = np.ascontiguousarray(data[:, :2].T, dtype=np.float32)
 
         stereo.setflags(write=False)
-        with _SFZ_SAMPLE_CACHE_LOCK:
-            _SFZ_SAMPLE_CACHE[cache_key] = (stereo, orig_sr)
-            _SFZ_SAMPLE_CACHE.move_to_end(cache_key)
-            while len(_SFZ_SAMPLE_CACHE) > _SFZ_SAMPLE_CACHE_MAXSIZE:
-                _SFZ_SAMPLE_CACHE.popitem(last=False)
-        self._sample_cache[resolved_sample] = stereo
-        self._sample_cache[sample_path] = stereo
+        _sfz_sample_cache_put(cache_key, stereo, orig_sr)
         self._sample_sr_cache[resolved_sample] = orig_sr
         self._sample_sr_cache[sample_path] = orig_sr
         self._sample_meta_cache[resolved_sample] = cache_key
@@ -1812,19 +1875,13 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                                 self._pitch_shift_sample(raw, semis), dtype=np.float32
                             )
                             pitched.setflags(write=False)
-                            with _SFZ_PITCHED_CACHE_LOCK:
-                                _SFZ_PITCHED_CACHE[global_pkey] = pitched
-                                _SFZ_PITCHED_CACHE.move_to_end(global_pkey)
-                                while (
-                                    len(_SFZ_PITCHED_CACHE) > _SFZ_PITCHED_CACHE_MAXSIZE
-                                ):
-                                    _SFZ_PITCHED_CACHE.popitem(last=False)
+                            _sfz_pitched_cache_put(global_pkey, pitched)
                     else:
                         pitched = np.ascontiguousarray(
                             self._pitch_shift_sample(raw, semis), dtype=np.float32
                         )
                         pitched.setflags(write=False)
-                    self._pitched_cache[pkey] = pitched
+                        self._pitched_cache[pkey] = pitched
 
             max_frames = total_samples - s_start
             if max_frames <= 0:

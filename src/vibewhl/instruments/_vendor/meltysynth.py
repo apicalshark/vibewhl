@@ -6,7 +6,12 @@ from array import array
 from collections.abc import MutableSequence, Sequence
 from enum import IntEnum
 from io import BufferedIOBase
-from typing import Optional
+from typing import Any, Optional
+
+try:
+    import numpy as _np
+except ImportError:  # pragma: no cover
+    _np = None  # type: ignore[assignment]
 
 
 def create_buffer(length: int) -> MutableSequence[float]:
@@ -151,6 +156,14 @@ class _BinaryReaderEx:
         if size < 0 or (size % 2) != 0:
             raise ValueError(f"Invalid sample data chunk size: {size}.")
         count = size // 2
+        if _np is not None:
+            raw = _BinaryReaderEx._read_exact(reader, size)
+            arr_f32 = _np.frombuffer(raw, dtype="<i2").astype(_np.float32) * _np.float32(
+                1.0 / 32768.0
+            )
+            out = array("f")
+            out.frombytes(arr_f32.tobytes())
+            return out
         data = array("h")
         data.fromfile(reader, count)
 
@@ -2071,6 +2084,194 @@ _OSC_SINC_BETA = 9.5
 _OSC_SINC_FC_SCALE = 0.90
 _OSC_SINC_LUT_MAX = _OSC_SINC_HALF_WIDTH * _OSC_SINC_OVERSAMPLE
 _OSC_SINC_LUT: Optional[tuple[float, ...]] = None
+_OSC_SINC_LUT_NP: Any = None
+_MELTY_JIT_INIT: bool = False
+_OSC_NO_LOOP_JIT: Any = None
+_OSC_CONTINUOUS_JIT: Any = None
+_BIQUAD_PROCESS_JIT: Any = None
+
+
+def _ensure_melty_jit() -> None:
+    """Lazily compile Numba JIT inner loops for oscillator sinc & biquad."""
+    global _MELTY_JIT_INIT, _OSC_NO_LOOP_JIT, _OSC_CONTINUOUS_JIT, _BIQUAD_PROCESS_JIT
+    if _MELTY_JIT_INIT:
+        return
+    _MELTY_JIT_INIT = True
+    if _np is None:
+        return
+    try:
+        from numba import njit
+    except ImportError:
+        return
+
+    @njit(cache=True)
+    def _osc_no_loop_jit(
+        data: Any,
+        block: Any,
+        pos: float,
+        pitch_ratio: float,
+        min_idx: int,
+        max_idx: int,
+        end: int,
+        lut: Any,
+        lut_max: float,
+        eff_half: int,
+        step: float,
+    ) -> tuple[bool, float]:
+        block_len = block.shape[0]
+        for t in range(block_len):
+            index = int(pos)
+            if index >= end:
+                if t > 0:
+                    for u in range(t, block_len):
+                        block[u] = 0.0
+                    return True, pos
+                return False, pos
+            k_start = index - eff_half + 1
+            k_end = index + eff_half + 1
+            acc = 0.0
+            wsum = 0.0
+            if k_start >= min_idx and k_end <= max_idx + 1:
+                for k in range(k_start, k_end):
+                    dist = (pos - k) * step
+                    if dist < 0.0:
+                        dist = -dist
+                    if dist < lut_max:
+                        li = int(dist)
+                        w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
+                        acc += data[k] * w
+                        wsum += w
+            else:
+                for k in range(k_start, k_end):
+                    dist = (pos - k) * step
+                    if dist < 0.0:
+                        dist = -dist
+                    if dist < lut_max:
+                        li = int(dist)
+                        w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
+                        if k < min_idx:
+                            kk = min_idx
+                        elif k > max_idx:
+                            kk = max_idx
+                        else:
+                            kk = k
+                        acc += data[kk] * w
+                        wsum += w
+            block[t] = acc / wsum if abs(wsum) > 1e-12 else 0.0
+            pos += pitch_ratio
+        return True, pos
+
+    @njit(cache=True)
+    def _osc_continuous_jit(
+        data: Any,
+        block: Any,
+        pos: float,
+        in_loop: bool,
+        pitch_ratio: float,
+        min_idx: int,
+        max_data_idx: int,
+        start_loop: int,
+        end_loop: int,
+        loop_length: int,
+        lut: Any,
+        lut_max: float,
+        eff_half: int,
+        step: float,
+    ) -> tuple[float, bool]:
+        block_len = block.shape[0]
+        end_loop_position = float(end_loop)
+        for t in range(block_len):
+            if pos >= end_loop_position:
+                pos = start_loop + ((pos - start_loop) % float(loop_length))
+                if pos < start_loop:
+                    pos += loop_length
+                in_loop = True
+            elif not in_loop and pos >= start_loop:
+                in_loop = True
+            index = int(pos)
+            k_start = index - eff_half + 1
+            k_end = index + eff_half + 1
+            acc = 0.0
+            wsum = 0.0
+            if in_loop and k_start >= start_loop and k_end <= end_loop:
+                for k in range(k_start, k_end):
+                    dist = (pos - k) * step
+                    if dist < 0.0:
+                        dist = -dist
+                    if dist < lut_max:
+                        li = int(dist)
+                        w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
+                        acc += data[k] * w
+                        wsum += w
+            elif in_loop:
+                for k in range(k_start, k_end):
+                    dist = (pos - k) * step
+                    if dist < 0.0:
+                        dist = -dist
+                    if dist < lut_max:
+                        li = int(dist)
+                        w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
+                        if k < start_loop or k >= end_loop:
+                            kk = start_loop + ((k - start_loop) % loop_length)
+                        else:
+                            kk = k
+                        acc += data[kk] * w
+                        wsum += w
+            else:
+                for k in range(k_start, k_end):
+                    dist = (pos - k) * step
+                    if dist < 0.0:
+                        dist = -dist
+                    if dist < lut_max:
+                        li = int(dist)
+                        w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
+                        if k >= end_loop:
+                            kk = start_loop + ((k - start_loop) % loop_length)
+                        elif k < min_idx:
+                            kk = min_idx
+                        elif k > max_data_idx:
+                            kk = max_data_idx
+                        else:
+                            kk = k
+                        acc += data[kk] * w
+                        wsum += w
+            block[t] = acc / wsum if abs(wsum) > 1e-12 else 0.0
+            pos += pitch_ratio
+        return pos, in_loop
+
+    @njit(cache=True)
+    def _biquad_jit(
+        block: Any,
+        a0: float,
+        a1: float,
+        a2: float,
+        a3: float,
+        a4: float,
+        x1: float,
+        x2: float,
+        y1: float,
+        y2: float,
+    ) -> tuple[float, float, float, float]:
+        for t in range(block.shape[0]):
+            inp = block[t]
+            out = a0 * inp + a1 * x1 + a2 * x2 - a3 * y1 - a4 * y2
+            x2 = x1
+            x1 = inp
+            y2 = y1
+            y1 = out
+            block[t] = out
+        return x1, x2, y1, y2
+
+    _OSC_NO_LOOP_JIT = _osc_no_loop_jit
+    _OSC_CONTINUOUS_JIT = _osc_continuous_jit
+    _BIQUAD_PROCESS_JIT = _biquad_jit
+
+
+def _get_osc_sinc_lut_np() -> Any:
+    global _OSC_SINC_LUT_NP
+    if _OSC_SINC_LUT_NP is None and _np is not None:
+        _OSC_SINC_LUT_NP = _np.asarray(_get_osc_sinc_lut(), dtype=_np.float64)
+    return _OSC_SINC_LUT_NP
 
 
 def _osc_bessel_i0(x: float) -> float:
@@ -2129,6 +2330,7 @@ class _Oscillator:
     def __init__(self, synthesizer: "Synthesizer") -> None:
         self._synthesizer = synthesizer
         self._in_loop = False
+        self._data_np: Any = None
 
     def start(
         self,
@@ -2145,6 +2347,10 @@ class _Oscillator:
         scale_tuning: int,
     ) -> None:
         self._data = data
+        if _np is not None and isinstance(data, array) and data.typecode == "f":
+            self._data_np = _np.frombuffer(data, dtype=_np.float32)
+        else:
+            self._data_np = None
         self._loop_mode = loop_mode
         self._sample_rate = sample_rate
         self._start = start
@@ -2211,7 +2417,6 @@ class _Oscillator:
             self._position = float(idx)
             return True
 
-        lut = _get_osc_sinc_lut()
         lut_max = _OSC_SINC_LUT_MAX
         fc = 1.0 if pitch_ratio <= 1.0 else min(1.0, _OSC_SINC_FC_SCALE / pitch_ratio)
         eff_half = (
@@ -2220,6 +2425,32 @@ class _Oscillator:
             else math.ceil(_OSC_SINC_HALF_WIDTH / max(fc, 0.25))
         )
         step = fc * _OSC_SINC_OVERSAMPLE
+
+        if (
+            self._data_np is not None
+            and _np is not None
+            and isinstance(block, array)
+            and block.typecode == "d"
+        ):
+            _ensure_melty_jit()
+            if _OSC_NO_LOOP_JIT is not None:
+                ok, pos = _OSC_NO_LOOP_JIT(
+                    self._data_np,
+                    _np.frombuffer(block, dtype=_np.float64),
+                    pos,
+                    pitch_ratio,
+                    min_idx,
+                    max_idx,
+                    end,
+                    _get_osc_sinc_lut_np(),
+                    float(lut_max),
+                    eff_half,
+                    step,
+                )
+                self._position = pos
+                return bool(ok)
+
+        lut = _get_osc_sinc_lut()
 
         for t in range(block_len):
             index = int(pos)
@@ -2300,7 +2531,6 @@ class _Oscillator:
             self._in_loop = in_loop
             return True
 
-        lut = _get_osc_sinc_lut()
         lut_max = _OSC_SINC_LUT_MAX
         fc = 1.0 if pitch_ratio <= 1.0 else min(1.0, _OSC_SINC_FC_SCALE / pitch_ratio)
         eff_half = (
@@ -2309,6 +2539,36 @@ class _Oscillator:
             else math.ceil(_OSC_SINC_HALF_WIDTH / max(fc, 0.25))
         )
         step = fc * _OSC_SINC_OVERSAMPLE
+
+        if (
+            self._data_np is not None
+            and _np is not None
+            and isinstance(block, array)
+            and block.typecode == "d"
+        ):
+            _ensure_melty_jit()
+            if _OSC_CONTINUOUS_JIT is not None:
+                pos, in_loop = _OSC_CONTINUOUS_JIT(
+                    self._data_np,
+                    _np.frombuffer(block, dtype=_np.float64),
+                    pos,
+                    in_loop,
+                    pitch_ratio,
+                    min_idx,
+                    max_data_idx,
+                    start_loop,
+                    end_loop,
+                    loop_length,
+                    _get_osc_sinc_lut_np(),
+                    float(lut_max),
+                    eff_half,
+                    step,
+                )
+                self._position = pos
+                self._in_loop = bool(in_loop)
+                return True
+
+        lut = _get_osc_sinc_lut()
 
         for t in range(block_len):
             if pos >= end_loop_position:
@@ -2838,6 +3098,22 @@ class _BiQuadFilter:
 
     def process(self, block: MutableSequence[float]) -> None:
         if self._active:
+            if _np is not None and isinstance(block, array) and block.typecode == "d":
+                _ensure_melty_jit()
+                if _BIQUAD_PROCESS_JIT is not None:
+                    self._x1, self._x2, self._y1, self._y2 = _BIQUAD_PROCESS_JIT(
+                        _np.frombuffer(block, dtype=_np.float64),
+                        self._a0,
+                        self._a1,
+                        self._a2,
+                        self._a3,
+                        self._a4,
+                        self._x1,
+                        self._x2,
+                        self._y1,
+                        self._y2,
+                    )
+                    return
             for t in range(len(block)):
                 input = block[t]
                 output = (

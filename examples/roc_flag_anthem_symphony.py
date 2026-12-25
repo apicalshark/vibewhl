@@ -19,6 +19,7 @@ Run:
 
 from __future__ import annotations
 
+import gc
 from pathlib import Path
 
 import vibewhl  # noqa: F401
@@ -30,7 +31,9 @@ from vibewhl import (
     StudioBundle,
     note_to_midi,
 )
+from vibewhl.assembly import RenderTask, render_tasks_parallel
 from vibewhl.core.timeline import expression_swell
+from vibewhl.instruments.sfz import clear_sfz_caches
 
 BPM = 90.0
 BEATS_PER_BAR = 4
@@ -950,85 +953,194 @@ def main() -> None:
     cymbals_sfz = StudioBundle.load_sfz("sso", "*Percussion/Cymbals & Tamtam.sfz")
     timpani_sfz = StudioBundle.load_sfz("sso", "*Percussion/Timpani.sfz")
 
-    vln1_buf = vln1_sfz.render(
-        vln1_notes, timeline=tl, duration_seconds=dur_sec, cc_events=orch_cc, gain=0.95
+    stems = render_tasks_parallel(
+        [
+            RenderTask(
+                "vln1",
+                instrument=vln1_sfz,
+                notes=vln1_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "cc_events": orch_cc,
+                    "gain": 0.95,
+                },
+            ),
+            RenderTask(
+                "vln2",
+                instrument=vln2_sfz,
+                notes=vln2_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "cc_events": orch_cc,
+                    "gain": 0.86,
+                },
+            ),
+            RenderTask(
+                "viola",
+                instrument=viola_sfz,
+                notes=viola_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "cc_events": orch_cc,
+                    "gain": 0.84,
+                },
+            ),
+            RenderTask(
+                "celli",
+                instrument=celli_sfz,
+                notes=celli_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "cc_events": orch_cc,
+                    "gain": 0.88,
+                },
+            ),
+            RenderTask(
+                "basses",
+                instrument=basses_sfz,
+                notes=basses_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "cc_events": orch_cc,
+                    "gain": 0.90,
+                },
+            ),
+            RenderTask(
+                "piccolo",
+                instrument=piccolo_sfz,
+                notes=piccolo_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "cc_events": orch_cc,
+                    "gain": 0.88,
+                },
+            ),
+            RenderTask(
+                "flutes",
+                instrument=flutes_sfz,
+                notes=flutes_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "cc_events": orch_cc,
+                    "gain": 0.86,
+                },
+            ),
+            RenderTask(
+                "clarinets",
+                instrument=clarinets_sfz,
+                notes=clarinets_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "cc_events": orch_cc,
+                    "gain": 0.84,
+                },
+            ),
+            RenderTask(
+                "trumpets",
+                instrument=trumpets_sfz,
+                notes=trumpets_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "cc_events": orch_cc,
+                    "gain": 0.96,
+                },
+            ),
+            RenderTask(
+                "horns",
+                instrument=horns_sfz,
+                notes=horns_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "cc_events": orch_cc,
+                    "gain": 0.94,
+                },
+            ),
+            RenderTask(
+                "trombones",
+                instrument=trombones_sfz,
+                notes=trombones_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "cc_events": orch_cc,
+                    "gain": 0.92,
+                },
+            ),
+            RenderTask(
+                "tuba",
+                instrument=tuba_sfz,
+                notes=tuba_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "cc_events": orch_cc,
+                    "gain": 0.94,
+                },
+            ),
+            RenderTask(
+                "chorus",
+                instrument=chorus_sfz,
+                notes=chorus_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "cc_events": orch_cc,
+                    "gain": 1.0,
+                },
+            ),
+            RenderTask(
+                "snare",
+                instrument=perc_sfz,
+                notes=snare_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "gain": 0.98,
+                },
+            ),
+            RenderTask(
+                "bass_drum",
+                instrument=perc_sfz,
+                notes=bass_drum_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "gain": 0.98,
+                },
+            ),
+            RenderTask(
+                "cymbals",
+                instrument=cymbals_sfz,
+                notes=cymbals_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "gain": 0.90,
+                },
+            ),
+            RenderTask(
+                "timpani",
+                instrument=timpani_sfz,
+                notes=timpani_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "gain": 0.95,
+                },
+            ),
+        ]
     )
-    vln2_buf = vln2_sfz.render(
-        vln2_notes, timeline=tl, duration_seconds=dur_sec, cc_events=orch_cc, gain=0.86
-    )
-    viola_buf = viola_sfz.render(
-        viola_notes, timeline=tl, duration_seconds=dur_sec, cc_events=orch_cc, gain=0.84
-    )
-    celli_buf = celli_sfz.render(
-        celli_notes, timeline=tl, duration_seconds=dur_sec, cc_events=orch_cc, gain=0.88
-    )
-    basses_buf = basses_sfz.render(
-        basses_notes,
-        timeline=tl,
-        duration_seconds=dur_sec,
-        cc_events=orch_cc,
-        gain=0.90,
-    )
-
-    piccolo_buf = piccolo_sfz.render(
-        piccolo_notes,
-        timeline=tl,
-        duration_seconds=dur_sec,
-        cc_events=orch_cc,
-        gain=0.88,
-    )
-    flutes_buf = flutes_sfz.render(
-        flutes_notes,
-        timeline=tl,
-        duration_seconds=dur_sec,
-        cc_events=orch_cc,
-        gain=0.86,
-    )
-    clarinets_buf = clarinets_sfz.render(
-        clarinets_notes,
-        timeline=tl,
-        duration_seconds=dur_sec,
-        cc_events=orch_cc,
-        gain=0.84,
-    )
-
-    trumpets_buf = trumpets_sfz.render(
-        trumpets_notes,
-        timeline=tl,
-        duration_seconds=dur_sec,
-        cc_events=orch_cc,
-        gain=0.96,
-    )
-    horns_buf = horns_sfz.render(
-        horns_notes, timeline=tl, duration_seconds=dur_sec, cc_events=orch_cc, gain=0.94
-    )
-    trombones_buf = trombones_sfz.render(
-        trombones_notes,
-        timeline=tl,
-        duration_seconds=dur_sec,
-        cc_events=orch_cc,
-        gain=0.92,
-    )
-    tuba_buf = tuba_sfz.render(
-        tuba_notes, timeline=tl, duration_seconds=dur_sec, cc_events=orch_cc, gain=0.94
-    )
-
-    chorus_buf = chorus_sfz.render(
-        chorus_notes, timeline=tl, duration_seconds=dur_sec, cc_events=orch_cc, gain=1.0
-    )
-
-    snare_buf = perc_sfz.render(
-        snare_notes, timeline=tl, duration_seconds=dur_sec, gain=0.98
-    )
-    bass_drum_buf = perc_sfz.render(
-        bass_drum_notes, timeline=tl, duration_seconds=dur_sec, gain=0.98
-    )
-    cymbals_buf = cymbals_sfz.render(
-        cymbals_notes, timeline=tl, duration_seconds=dur_sec, gain=0.90
-    )
-    timpani_buf = timpani_sfz.render(
-        timpani_notes, timeline=tl, duration_seconds=dur_sec, gain=0.95
-    )
+    clear_sfz_caches()
 
     # -----------------------------------------------------------------------
     # 4. Grand Ceremonial Concert-Hall Military Symphony Mixing
@@ -1092,7 +1204,7 @@ def main() -> None:
     # Strings (1st Violins soaring melody in front; inner/low strings warm support behind)
     session.add_track(
         "violins_1",
-        vln1_buf,
+        stems.pop("vln1"),
         trim_db=+5.0,
         pan=-0.26,
         bus="strings",
@@ -1100,7 +1212,7 @@ def main() -> None:
     )
     session.add_track(
         "violins_2",
-        vln2_buf,
+        stems.pop("vln2"),
         trim_db=-5.5,
         pan=-0.18,
         bus="strings",
@@ -1108,7 +1220,7 @@ def main() -> None:
     )
     session.add_track(
         "violas",
-        viola_buf,
+        stems.pop("viola"),
         trim_db=-6.0,
         pan=-0.04,
         bus="strings",
@@ -1116,7 +1228,7 @@ def main() -> None:
     )
     session.add_track(
         "celli",
-        celli_buf,
+        stems.pop("celli"),
         trim_db=-5.0,
         pan=0.18,
         bus="strings",
@@ -1124,7 +1236,7 @@ def main() -> None:
     )
     session.add_track(
         "contrabasses",
-        basses_buf,
+        stems.pop("basses"),
         trim_db=-5.0,
         pan=0.14,
         bus="strings",
@@ -1134,7 +1246,7 @@ def main() -> None:
     # Woodwinds (Melody doubling clearly audible up front!)
     session.add_track(
         "piccolo",
-        piccolo_buf,
+        stems.pop("piccolo"),
         trim_db=+0.5,
         pan=-0.20,
         bus="woodwinds",
@@ -1142,7 +1254,7 @@ def main() -> None:
     )
     session.add_track(
         "flutes",
-        flutes_buf,
+        stems.pop("flutes"),
         trim_db=+2.0,
         pan=-0.12,
         bus="woodwinds",
@@ -1150,7 +1262,7 @@ def main() -> None:
     )
     session.add_track(
         "clarinets",
-        clarinets_buf,
+        stems.pop("clarinets"),
         trim_db=+1.2,
         pan=0.14,
         bus="woodwinds",
@@ -1160,7 +1272,7 @@ def main() -> None:
     # Military Brass (Trumpets soaring lead in front; Horns/Trombones/Tuba warm foundation behind)
     session.add_track(
         "trumpets",
-        trumpets_buf,
+        stems.pop("trumpets"),
         trim_db=+5.5,
         pan=0.14,
         bus="brass",
@@ -1168,7 +1280,7 @@ def main() -> None:
     )
     session.add_track(
         "french_horns",
-        horns_buf,
+        stems.pop("horns"),
         trim_db=-3.0,
         pan=-0.24,
         bus="brass",
@@ -1176,7 +1288,7 @@ def main() -> None:
     )
     session.add_track(
         "trombones",
-        trombones_buf,
+        stems.pop("trombones"),
         trim_db=-4.0,
         pan=0.26,
         bus="brass",
@@ -1184,7 +1296,7 @@ def main() -> None:
     )
     session.add_track(
         "tuba",
-        tuba_buf,
+        stems.pop("tuba"),
         trim_db=-4.5,
         pan=0.10,
         bus="brass",
@@ -1194,7 +1306,7 @@ def main() -> None:
     # Grand Mixed Chorus (Singing melody clearly without crowding the brass)
     session.add_track(
         "mixed_chorus",
-        chorus_buf,
+        stems.pop("chorus"),
         trim_db=+9.0,
         pan=0.0,
         fx=FXChain().highpass(240.0).peak_eq(2800.0, +1.5, q=0.9).lowpass(7000.0),
@@ -1204,7 +1316,7 @@ def main() -> None:
     # Marching Percussion (Warm, gentle military rhythm sitting cleanly BEHIND the melody!)
     session.add_track(
         "marching_snare",
-        snare_buf,
+        stems.pop("snare"),
         trim_db=-4.2,
         pan=0.0,
         fx=FXChain().highpass(180.0).lowpass(7200.0).peak_eq(3600.0, -1.5, q=1.0),
@@ -1213,7 +1325,7 @@ def main() -> None:
     )
     session.add_track(
         "marching_bass_drum",
-        bass_drum_buf,
+        stems.pop("bass_drum"),
         trim_db=-3.5,
         pan=0.0,
         fx=FXChain().highpass(34.0).peak_eq(70.0, +2.0, q=1.1).lowpass(1600.0),
@@ -1222,7 +1334,7 @@ def main() -> None:
     )
     session.add_track(
         "crash_cymbals",
-        cymbals_buf,
+        stems.pop("cymbals"),
         trim_db=-6.5,
         pan=0.16,
         fx=FXChain().highpass(450.0).high_shelf(6500.0, +1.2),
@@ -1231,12 +1343,15 @@ def main() -> None:
     )
     session.add_track(
         "timpani",
-        timpani_buf,
+        stems.pop("timpani"),
         trim_db=-4.5,
         pan=-0.10,
         bus="percussion",
         sends={"concert_hall": -11.0},
     )
+
+    del stems
+    gc.collect()
 
     # Monumental ceremonial mastering (-12.5 LUFS, -1.0 dBTP)
     session.master_fx = FXChain().highpass(28.0).mono_below(140.0)

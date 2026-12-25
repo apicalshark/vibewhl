@@ -64,6 +64,119 @@ def _load_meltysynth_cached(resolved_path: str) -> ms.SoundFont:
     return ms.SoundFont.from_file(resolved_path)
 
 
+_MELTYSYNTH_CHUNK_SAMPLES = 4096
+
+
+def _render_meltysynth_core(
+    sf: ms.SoundFont,
+    events: list[tuple[int, int, str, int, int, int]],
+    total_samples: int,
+    programs: dict[int, int] | None,
+    *,
+    banks: dict[int, int] | None = None,
+    gain: float = 0.65,
+    bend_ranges: dict[int, float] | None = None,
+) -> np.ndarray:
+    """Render MIDI events via py-meltysynth with silence fast-forwarding and chunk reuse."""
+    settings = ms.SynthesizerSettings(SAMPLE_RATE)
+    settings.enable_reverb_and_chorus = False
+    synth = ms.Synthesizer(sf, settings)
+
+    used_channels: set[int] = set()
+    if programs:
+        used_channels.update(int(ch) for ch in programs)
+    if banks:
+        used_channels.update(int(ch) for ch in banks)
+    for ch in sorted(used_channels):
+        if banks and ch in banks:
+            bank_val = int(banks[ch])
+            # MeltySynth percussion channel (9) adds 128 internally when bank select is processed
+            if ch == 9 and bank_val >= 128:
+                bank_val -= 128
+            synth.process_midi_message(ch, 0xB0, 0x00, int(np.clip(bank_val, 0, 127)))
+            synth.process_midi_message(ch, 0xB0, 32, 0)
+        prog = int((programs or {}).get(ch, 0))
+        synth.process_midi_message(ch, 0xC0, prog, 0)
+
+    if bend_ranges:
+        for ch, br in bend_ranges.items():
+            if abs(br - 2.0) > 1e-4:
+                semis = int(np.clip(int(br), 0, 127))
+                cents = int(np.clip(round((br - semis) * 100.0), 0, 127))
+                # RPN 0,0 = Pitch Bend Sensitivity
+                synth.process_midi_message(int(ch), 0xB0, 101, 0)
+                synth.process_midi_message(int(ch), 0xB0, 100, 0)
+                synth.process_midi_message(int(ch), 0xB0, 6, semis)
+                synth.process_midi_message(int(ch), 0xB0, 38, cents)
+
+    left = np.zeros(total_samples, dtype=np.float32)
+    right = np.zeros(total_samples, dtype=np.float32)
+    full_l = array("f", bytes(4 * _MELTYSYNTH_CHUNK_SAMPLES))
+    full_r = array("f", bytes(4 * _MELTYSYNTH_CHUNK_SAMPLES))
+
+    def _render_span(start: int, end: int) -> None:
+        if end <= start or getattr(synth, "active_voice_count", 1) == 0:
+            return
+        pos = start
+        while pos < end:
+            if getattr(synth, "active_voice_count", 1) == 0:
+                break
+            chunk = min(_MELTYSYNTH_CHUNK_SAMPLES, end - pos)
+            if chunk == _MELTYSYNTH_CHUNK_SAMPLES:
+                l_arr = full_l
+                r_arr = full_r
+            else:
+                l_arr = array("f", bytes(4 * chunk))
+                r_arr = array("f", bytes(4 * chunk))
+            synth.render(l_arr, r_arr)
+            left[pos : pos + chunk] = np.frombuffer(l_arr, dtype=np.float32)
+            right[pos : pos + chunk] = np.frombuffer(r_arr, dtype=np.float32)
+            pos += chunk
+
+    cursor = 0
+    for sample_idx, _, kind, ch, pitch, vel in events:
+        clamped = min(sample_idx, total_samples)
+        if clamped > cursor:
+            _render_span(cursor, clamped)
+            cursor = clamped
+        if kind == "on":
+            synth.note_on(ch, pitch, vel)
+        elif kind == "off":
+            synth.note_off(ch, pitch)
+        elif kind == "cc":
+            synth.process_midi_message(ch, 0xB0, pitch, vel)
+        elif kind == "bend":
+            val14 = int(np.clip(pitch + 8192, 0, 16383))
+            synth.process_midi_message(ch, 0xE0, val14 & 0x7F, (val14 >> 7) & 0x7F)
+
+    if cursor < total_samples:
+        _render_span(cursor, total_samples)
+
+    stereo = np.vstack([left, right])
+    if abs(gain - 1.0) > 1e-7:
+        stereo *= np.float32(gain)
+    return stereo
+
+
+def _render_soundfont_process_worker(
+    sf2_path_str: str,
+    programs: dict[int, int] | None,
+    banks: dict[int, int] | None,
+    gain: float,
+    notes: list[NoteEvent],
+    render_kwargs: dict[str, Any],
+) -> np.ndarray:
+    """Top-level pickleable worker for multi-process MeltySynth rendering."""
+    sf_inst = SoundFont(
+        sf2_path_str,
+        backend="meltysynth",
+        programs=programs,
+        banks=banks,
+        gain=gain,
+    )
+    return sf_inst.render(notes, **render_kwargs).data
+
+
 class SoundFont(ExpressiveInstrumentMixin):
     """Deterministic multi-channel SoundFont2 instrument and drum renderer."""
 
@@ -530,72 +643,15 @@ class SoundFont(ExpressiveInstrumentMixin):
         if self._sf is None:
             self._sf = _load_meltysynth_cached(str(self.sf2_path))
 
-        settings = ms.SynthesizerSettings(SAMPLE_RATE)
-        settings.enable_reverb_and_chorus = False
-        synth = ms.Synthesizer(self._sf, settings)
-
-        used_channels: set[int] = set()
-        if programs:
-            used_channels.update(int(ch) for ch in programs)
-        if banks:
-            used_channels.update(int(ch) for ch in banks)
-        for ch in sorted(used_channels):
-            if banks and ch in banks:
-                bank_val = int(banks[ch])
-                # MeltySynth percussion channel (9) adds 128 internally when bank select is processed
-                if ch == 9 and bank_val >= 128:
-                    bank_val -= 128
-                synth.process_midi_message(
-                    ch, 0xB0, 0x00, int(np.clip(bank_val, 0, 127))
-                )
-                synth.process_midi_message(ch, 0xB0, 32, 0)
-            prog = int((programs or {}).get(ch, 0))
-            synth.process_midi_message(ch, 0xC0, prog, 0)
-
-        if bend_ranges:
-            for ch, br in bend_ranges.items():
-                if abs(br - 2.0) > 1e-4:
-                    semis = int(np.clip(int(br), 0, 127))
-                    cents = int(np.clip(round((br - semis) * 100.0), 0, 127))
-                    # RPN 0,0 = Pitch Bend Sensitivity
-                    synth.process_midi_message(int(ch), 0xB0, 101, 0)
-                    synth.process_midi_message(int(ch), 0xB0, 100, 0)
-                    synth.process_midi_message(int(ch), 0xB0, 6, semis)
-                    synth.process_midi_message(int(ch), 0xB0, 38, cents)
-
-        left = np.zeros(total_samples, dtype=np.float32)
-        right = np.zeros(total_samples, dtype=np.float32)
-
-        def _render_span(start: int, end: int) -> None:
-            chunk = end - start
-            if chunk <= 0:
-                return
-            l_arr = array("f", bytes(4 * chunk))
-            r_arr = array("f", bytes(4 * chunk))
-            synth.render(l_arr, r_arr)
-            left[start:end] = np.frombuffer(l_arr, dtype=np.float32)
-            right[start:end] = np.frombuffer(r_arr, dtype=np.float32)
-
-        cursor = 0
-        for sample_idx, _, kind, ch, pitch, vel in events:
-            clamped = min(sample_idx, total_samples)
-            if clamped > cursor:
-                _render_span(cursor, clamped)
-                cursor = clamped
-            if kind == "on":
-                synth.note_on(ch, pitch, vel)
-            elif kind == "off":
-                synth.note_off(ch, pitch)
-            elif kind == "cc":
-                synth.process_midi_message(ch, 0xB0, pitch, vel)
-            elif kind == "bend":
-                val14 = int(np.clip(pitch + 8192, 0, 16383))
-                synth.process_midi_message(ch, 0xE0, val14 & 0x7F, (val14 >> 7) & 0x7F)
-
-        if cursor < total_samples:
-            _render_span(cursor, total_samples)
-
-        stereo = np.vstack([left, right]) * np.float32(gain)
+        stereo = _render_meltysynth_core(
+            self._sf,
+            events,
+            total_samples,
+            programs,
+            banks=banks,
+            gain=gain,
+            bend_ranges=bend_ranges,
+        )
         return AudioBuffer(stereo)
 
     def _render_backend(

@@ -647,7 +647,7 @@ class AudioBuffer:
         if not self._data.flags.writeable and self._frames_channels is not None:
             return self._frames_channels
         arr = np.ascontiguousarray(self._data.T, dtype=np.float32)
-        if not self._data.flags.writeable:
+        if not self._data.flags.writeable and self._data.nbytes <= 4 * 1024 * 1024:
             arr.setflags(write=False)
             self._frames_channels = arr
         return arr

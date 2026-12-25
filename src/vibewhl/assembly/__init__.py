@@ -17,6 +17,11 @@ from vibewhl.core._hooks import (
 )
 
 if TYPE_CHECKING:
+    from vibewhl.assembly._parallel_render import (
+        RenderTask,
+        render_tasks_parallel,
+        resolve_render_workers,
+    )
     from vibewhl.assembly.aquanode_palettes import (
         AQUANODE_PALETTES,
         AquanodePalette,
@@ -152,6 +157,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "RenderProgressEvent": "vibewhl.assembly.session",
     "RenderQueue": "vibewhl.assembly.render_queue",
     "RenderQueueSummary": "vibewhl.assembly.render_queue",
+    "RenderTask": "vibewhl.assembly._parallel_render",
     "SendRoute": "vibewhl.assembly.session",
     "SendTap": "vibewhl.assembly.session",
     "Session": "vibewhl.assembly.session",
@@ -168,6 +174,8 @@ _LAZY_IMPORTS: dict[str, str] = {
     "create_studio_session": "vibewhl.assembly.workflow",
     "discover_session_assets": "vibewhl.assembly.asset_bundle",
     "relink_session_assets": "vibewhl.assembly.asset_bundle",
+    "render_tasks_parallel": "vibewhl.assembly._parallel_render",
+    "resolve_render_workers": "vibewhl.assembly._parallel_render",
     "effect_catalog": "vibewhl.assembly.catalog",
     "export_catalog": "vibewhl.assembly.catalog",
     "export_dawproject": "vibewhl.assembly.dawproject",
@@ -213,6 +221,7 @@ __all__ = [
     "RenderProgressEvent",
     "RenderQueue",
     "RenderQueueSummary",
+    "RenderTask",
     "SendRoute",
     "SendTap",
     "Session",
@@ -245,8 +254,10 @@ __all__ = [
     "preset_from_instrument",
     "preset_from_midi_fx_chain",
     "relink_session_assets",
+    "render_tasks_parallel",
     "replace_drums",
     "replace_session_drums",
+    "resolve_render_workers",
     "separate_session_stems",
     "soundbank_catalog",
     "studio_catalog",
