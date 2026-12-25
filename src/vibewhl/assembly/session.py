@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import inspect
+import math
 import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import InitVar, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from vibewhl.assembly._render_plan import RenderPlan
 from vibewhl.assembly._session_bounce import _SessionBounceMixin
@@ -325,8 +327,304 @@ class Session(
             allow_external_paths=allow_external_paths,
         )
 
+    def normalize_clips(
+        self,
+        target_dbfs: float = -1.0,
+        *,
+        mode: str = "peak",
+        target: float | None = None,
+        max_true_peak_dbtp: float | None = None,
+        tracks: Any | None = None,
+        common_gain: bool = False,
+        per_track: bool = False,
+        include_muted: bool = False,
+    ) -> dict[str, int]:
+        """Non-destructively normalize ``AudioClip.gain_db`` across session tracks."""
+        return self.playlist.normalize_clips(
+            target_dbfs,
+            mode=mode,  # type: ignore[arg-type]
+            target=target,
+            max_true_peak_dbtp=max_true_peak_dbtp,
+            tracks=tracks,
+            common_gain=common_gain,
+            per_track=per_track,
+            include_muted=include_muted,
+        )
+
+    def explode_pattern(
+        self,
+        pattern: Any,
+        *,
+        by: Literal["pitch", "channel"] = "pitch",
+        prefix: str | None = None,
+        start_beat: float = 0.0,
+        instrument: Any = None,
+        pitch_names: Mapping[int, str] | None = None,
+        include_controllers: bool = True,
+        track: str | None = None,
+        bus: str | None = None,
+        overwrite: bool = False,
+        **track_kwargs: Any,
+    ) -> dict[int, Track]:
+        """Explode a ``Pattern`` into one ``Track`` per pitch or MIDI channel.
+
+        When ``by == "pitch"`` and ``pitch_names`` is omitted, patterns
+        containing GM drum channel (channel 9) notes automatically default to
+        ``DEFAULT_DRUM_MAP`` names. ``instrument`` may be a single instrument
+        instance, a mapping ``{key: instrument}``, a callable factory
+        ``(key) -> instrument`` or ``(key, sub_pattern) -> instrument``, or
+        ``None``.
+        """
+        from vibewhl.core.errors import ParameterValidationError, TypeValidationError
+        from vibewhl.core.pattern import Pattern
+        from vibewhl.core.playlist import PatternClip
+        from vibewhl.theory.harmony import midi_to_note
+
+        if not isinstance(pattern, Pattern):
+            raise TypeValidationError(
+                f"explode_pattern() requires a Pattern, got {type(pattern).__name__}"
+            )
+        if by not in ("pitch", "channel"):
+            raise ParameterValidationError(
+                f"explode_pattern() by must be 'pitch' or 'channel', got {by!r}"
+            )
+
+        eff_pitch_names: Mapping[int, str] | None = pitch_names
+        if by == "pitch":
+            if eff_pitch_names is None:
+                src_notes = (
+                    pattern.tracks[track]
+                    if track is not None and track in pattern.tracks
+                    else pattern.notes
+                )
+                if any(n.channel == 9 for n in src_notes):
+                    from vibewhl.instruments.drum_kit import DEFAULT_DRUM_MAP
+
+                    eff_pitch_names = DEFAULT_DRUM_MAP
+            parts = pattern.split_by_pitch(
+                pitch_names=eff_pitch_names,
+                include_controllers=include_controllers,
+                track=track,
+            )
+        else:
+            parts = pattern.split_by_channel(track=track)
+
+        base_prefix = prefix if prefix is not None else (pattern.name or "")
+        created: dict[int, Track] = {}
+        for key, sub_pat in parts.items():
+            if by == "pitch":
+                label = (
+                    str(eff_pitch_names[key])
+                    if eff_pitch_names is not None and key in eff_pitch_names
+                    else midi_to_note(key)
+                )
+            else:
+                label = f"ch{key + 1}"
+            t_name = f"{base_prefix}_{label}" if base_prefix else label
+            inst = _resolve_explode_instrument(instrument, key, sub_pat)
+            clip = PatternClip(pattern=sub_pat, start_beat=float(start_beat))
+            created[key] = self.add_track(
+                t_name,
+                instrument=inst,
+                clips=[clip],
+                bus=bus if bus is not None else "master",
+                overwrite=overwrite,
+                **track_kwargs,
+            )
+        return created
+
+    def explode_track(
+        self,
+        track_name: str,
+        *,
+        by: Literal["pitch", "channel"] = "pitch",
+        prefix: str | None = None,
+        instrument: Any = ...,
+        pitch_names: Mapping[int, str] | None = None,
+        include_controllers: bool = True,
+        bus: str | None = None,
+        mute_source: bool = True,
+        overwrite: bool = False,
+        **track_kwargs: Any,
+    ) -> dict[int, Track]:
+        """Explode an existing MIDI ``Track``'s ``PatternClip``s into per-pitch or per-channel tracks."""
+        from vibewhl.core.errors import LookupValidationError, ParameterValidationError
+        from vibewhl.core.playlist import PatternClip
+        from vibewhl.theory.harmony import midi_to_note
+
+        if track_name not in self.tracks:
+            raise LookupValidationError(
+                f"Unknown track {track_name!r}; available: {sorted(self.tracks)}"
+            )
+        if by not in ("pitch", "channel"):
+            raise ParameterValidationError(
+                f"explode_track() by must be 'pitch' or 'channel', got {by!r}"
+            )
+
+        src_track = self.tracks[track_name]
+        pattern_clips = [
+            c for c in self.playlist.clips_for(track_name) if isinstance(c, PatternClip)
+        ]
+        if not pattern_clips:
+            return {}
+
+        eff_pitch_names: Mapping[int, str] | None = pitch_names
+        if by == "pitch" and eff_pitch_names is None:
+            has_drum_ch = any(
+                n.channel == 9
+                for clip in pattern_clips
+                for n in (
+                    clip.pattern.tracks[clip.track_lane]
+                    if clip.track_lane is not None
+                    and clip.track_lane in clip.pattern.tracks
+                    else clip.pattern.notes
+                )
+            )
+            if has_drum_ch:
+                from vibewhl.instruments.drum_kit import DEFAULT_DRUM_MAP
+
+                eff_pitch_names = DEFAULT_DRUM_MAP
+
+        clips_by_key: dict[int, list[PatternClip]] = {}
+        first_pat_by_key: dict[int, Any] = {}
+        for clip in pattern_clips:
+            if by == "pitch":
+                parts = clip.pattern.split_by_pitch(
+                    pitch_names=eff_pitch_names,
+                    include_controllers=include_controllers,
+                    track=clip.track_lane,
+                )
+            else:
+                parts = clip.pattern.split_by_channel(track=clip.track_lane)
+            for key, sub_pat in parts.items():
+                first_pat_by_key.setdefault(key, sub_pat)
+                clips_by_key.setdefault(key, []).append(
+                    dataclasses.replace(clip, pattern=sub_pat, track_lane=None)
+                )
+
+        base_prefix = track_name if prefix is None else prefix
+        eff_bus = src_track.bus if bus is None else bus
+        eff_inst = src_track.instrument if instrument is ... else instrument
+
+        created: dict[int, Track] = {}
+        for key in sorted(clips_by_key):
+            if by == "pitch":
+                label = (
+                    str(eff_pitch_names[key])
+                    if eff_pitch_names is not None and key in eff_pitch_names
+                    else midi_to_note(key)
+                )
+            else:
+                label = f"ch{key + 1}"
+            t_name = f"{base_prefix}_{label}" if base_prefix else label
+            inst = _resolve_explode_instrument(eff_inst, key, first_pat_by_key[key])
+            created[key] = self.add_track(
+                t_name,
+                instrument=inst,
+                clips=list(clips_by_key[key]),
+                bus=eff_bus,
+                overwrite=overwrite,
+                **track_kwargs,
+            )
+        if mute_source and created:
+            src_track.mute = True
+        return created
+
+    def adapt_tempo_from_audio(
+        self,
+        source: Any,
+        *,
+        mode: Literal["step", "ramp"] = "step",
+        start_beat: float = 0.0,
+        min_bpm: float = 20.0,
+        max_bpm: float = 300.0,
+        beats_per_segment: int = 1,
+        update_bars: bool = False,
+        add_track: str | None = None,
+        **detect_kwargs: Any,
+    ) -> TempoAdaptationResult:
+        """Detect beats from audio, update ``self.bpm`` / ``self.tempo_points``, and return structured results.
+
+        Optionally updates ``self.bars`` to span the analyzed audio and/or adds
+        an unwarped :class:`~vibewhl.core.playlist.AudioClip` on track ``add_track``.
+        """
+        from vibewhl.core.musical_analysis import detect_tempo
+        from vibewhl.core.playlist import AudioClip
+
+        tempo_res = detect_tempo(source, **detect_kwargs)
+        pts = tempo_res.to_tempo_points(
+            mode=mode,
+            start_beat=start_beat,
+            min_bpm=min_bpm,
+            max_bpm=max_bpm,
+            beats_per_segment=beats_per_segment,
+        )
+        initial_bpm = float(pts[0][1]) if pts else float(tempo_res.bpm)
+        self.bpm = initial_bpm
+        self.tempo_points = list(pts)
+
+        if update_bars and tempo_res.duration_analyzed_sec > 0.0:
+            total_beats = self.timeline.seconds_to_beats(
+                tempo_res.duration_analyzed_sec
+            )
+            self.bars = max(1, math.ceil(total_beats / float(self.beats_per_bar)))
+
+        added_name: str | None = None
+        if add_track is not None:
+            clip = AudioClip(
+                source=source,
+                start_beat=float(start_beat),
+                tempo_sync=False,
+                follow_tempo=False,
+            )
+            self.add_track(add_track, clips=[clip])
+            added_name = add_track
+
+        return TempoAdaptationResult(
+            tempo=tempo_res,
+            tempo_points=list(pts),
+            initial_bpm=initial_bpm,
+            track_name=added_name,
+        )
+
     def __dir__(self) -> list[str]:
         return sorted(set(super().__dir__()) - _DEPRECATED_SESSION_ALIASES)
+
+
+@dataclass(frozen=True)
+class TempoAdaptationResult:
+    """Structured result returned by :meth:`Session.adapt_tempo_from_audio`."""
+
+    tempo: Any
+    tempo_points: list[tuple[float, float]]
+    initial_bpm: float
+    track_name: str | None = None
+
+
+def _resolve_explode_instrument(instrument: Any, key: int, sub_pattern: Any) -> Any:
+    """Resolve instrument spec (None, single instance, mapping, or factory)."""
+    if instrument is None:
+        return None
+    if isinstance(instrument, Mapping):
+        return instrument.get(key)
+    if callable(instrument) and not callable(getattr(instrument, "render", None)):
+        sig = inspect.signature(instrument)
+        positional = [
+            p
+            for p in sig.parameters.values()
+            if p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            )
+        ]
+        has_varargs = any(
+            p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()
+        )
+        if has_varargs or len(positional) >= 2:
+            return instrument(key, sub_pattern)
+        return instrument(key)
+    return instrument
 
 
 def _session_get_tuning_system(

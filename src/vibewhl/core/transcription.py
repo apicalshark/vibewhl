@@ -14,7 +14,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import soxr
@@ -878,3 +878,284 @@ def extract_groove_from_audio(
         grid_beats=grid_beats,
         beats_per_bar=beats_per_bar,
     )
+
+
+_COMMON_CHORD_QUALITIES: tuple[str, ...] = (
+    "",
+    "m",
+    "dim",
+    "aug",
+    "sus2",
+    "sus4",
+    "7",
+    "maj7",
+    "m7",
+    "m7b5",
+    "dim7",
+)
+_EXTENDED_CHORD_QUALITIES: tuple[str, ...] = (
+    *_COMMON_CHORD_QUALITIES,
+    "6",
+    "m6",
+    "mMaj7",
+    "7sus4",
+    "add9",
+    "madd9",
+    "9",
+    "maj9",
+    "m9",
+    "11",
+    "13",
+)
+_PC_NAMES_SHARP: tuple[str, ...] = (
+    "C",
+    "C#",
+    "D",
+    "D#",
+    "E",
+    "F",
+    "F#",
+    "G",
+    "G#",
+    "A",
+    "A#",
+    "B",
+)
+
+
+def extract_chords_from_audio(
+    source: AudioBuffer | np.ndarray | str | Path,
+    *,
+    timeline: Timeline | None = None,
+    bpm: float | None = None,
+    beat_resolution: float = 1.0,
+    vocabulary: Literal["common", "extended"] = "common",
+    transition_penalty: float = 0.25,
+    min_energy_db: float = -45.0,
+    detect_slash_bass: bool = True,
+    max_duration_sec: float | None = None,
+) -> Any:
+    """Extract a smoothed :class:`~vibewhl.core.playlist.ChordLane` directly from audio chroma.
+
+    Uses lazy ``librosa`` HPSS, ``_compute_safe_chroma``, low-frequency bass
+    chroma for optional slash-bass detection, and Viterbi decoding with a
+    configurable ``transition_penalty`` before merging adjacent identical chords.
+    Silent or empty inputs return an empty ``ChordLane`` with zero warnings.
+    """
+    from vibewhl.core._hooks import get_chord_lane_factory
+    from vibewhl.core.errors import ParameterValidationError
+    from vibewhl.theory.harmony import CHORD_INTERVALS, Chord
+
+    build_chord_lane = get_chord_lane_factory()
+
+    if vocabulary not in ("common", "extended"):
+        raise ParameterValidationError(
+            f"vocabulary must be 'common' or 'extended', got {vocabulary!r}"
+        )
+    res_beats = float(beat_resolution)
+    if not math.isfinite(res_beats) or res_beats <= 0.0:
+        raise ParameterValidationError(
+            f"beat_resolution must be finite and > 0, got {beat_resolution!r}"
+        )
+    pen = float(transition_penalty)
+    if not math.isfinite(pen) or pen < 0.0:
+        raise ParameterValidationError(
+            f"transition_penalty must be finite and >= 0, got {transition_penalty!r}"
+        )
+
+    mono, sr, _, analyzed_sec, _ = _normalize_mono_audio(
+        source, max_duration_sec=max_duration_sec
+    )
+    if (
+        mono.size < _MIN_ANALYSIS_SAMPLES
+        or analyzed_sec <= 0.0
+        or float(np.sqrt(np.mean(mono.astype(np.float64) ** 2))) < _SILENCE_RMS
+    ):
+        return build_chord_lane()
+
+    y, ana_sr = _resample_for_analysis(mono, sr)
+    if y.size < _MIN_ANALYSIS_SAMPLES:
+        return build_chord_lane()
+
+    tl = (
+        timeline
+        if timeline is not None
+        else Timeline(bpm=float(bpm) if bpm is not None else 120.0)
+    )
+
+    import librosa
+
+    hop_length = 512
+    try:
+        y_harm = librosa.effects.harmonic(y)
+    except (ValueError, RuntimeError):
+        y_harm = y
+
+    chroma = _compute_safe_chroma(y_harm, sample_rate=ana_sr, hop_length=hop_length)
+    n_frames = chroma.shape[1]
+    if n_frames == 0:
+        return build_chord_lane()
+
+    # Low-frequency bass chroma (< 260 Hz) for slash-bass detection
+    n_fft = min(4096, max(512, 1 << (int(y_harm.size) - 1).bit_length()))
+    stft_mag = np.abs(librosa.stft(y_harm, n_fft=n_fft, hop_length=hop_length))
+    freqs = librosa.fft_frequencies(sr=ana_sr, n_fft=n_fft)
+    bass_mask = (freqs >= 35.0) & (freqs <= 260.0)
+    bass_chroma = np.zeros((12, stft_mag.shape[1]), dtype=np.float64)
+    if np.any(bass_mask):
+        bass_freqs = freqs[bass_mask]
+        bass_mags = stft_mag[bass_mask, :]
+        midi_bins = np.round(
+            69.0 + 12.0 * np.log2(np.maximum(bass_freqs, 1.0) / 440.0)
+        ).astype(int)
+        pc_bins = midi_bins % 12
+        for pc in range(12):
+            sel = pc_bins == pc
+            if np.any(sel):
+                bass_chroma[pc] = np.sum(bass_mags[sel, :], axis=0)
+    if bass_chroma.shape[1] != n_frames:
+        m = min(bass_chroma.shape[1], n_frames)
+        bass_chroma = bass_chroma[:, :m]
+        chroma = chroma[:, :m]
+        n_frames = m
+
+    # Frame RMS energy for silence gating
+    rms = librosa.feature.rms(
+        y=y_harm, frame_length=min(2048, y_harm.size), hop_length=hop_length
+    )[0]
+    if rms.size != n_frames:
+        m = min(rms.size, n_frames)
+        rms = rms[:m]
+        chroma = chroma[:, :m]
+        bass_chroma = bass_chroma[:, :m]
+        n_frames = m
+
+    frame_times = librosa.frames_to_time(
+        np.arange(n_frames), sr=ana_sr, hop_length=hop_length
+    )
+    frame_beats = np.array(
+        [tl.seconds_to_beats(float(t)) for t in frame_times], dtype=np.float64
+    )
+    total_beats = max(
+        float(frame_beats[-1]) if frame_beats.size else 0.0,
+        tl.seconds_to_beats(analyzed_sec),
+    )
+    n_windows = max(1, math.ceil(total_beats / res_beats))
+    energy_floor = 10.0 ** (float(min_energy_db) / 20.0)
+
+    win_chroma = np.zeros((n_windows, 12), dtype=np.float64)
+    win_bass = np.zeros((n_windows, 12), dtype=np.float64)
+    win_active = np.zeros(n_windows, dtype=bool)
+    for w_idx in range(n_windows):
+        b0 = w_idx * res_beats
+        b1 = (w_idx + 1) * res_beats
+        mask = (frame_beats >= b0) & (frame_beats < b1)
+        if not np.any(mask):
+            continue
+        if float(np.mean(rms[mask])) < energy_floor:
+            continue
+        c_vec = np.mean(chroma[:, mask], axis=1).astype(np.float64)
+        if float(np.linalg.norm(c_vec)) <= 1e-8:
+            continue
+        win_chroma[w_idx] = c_vec / float(np.linalg.norm(c_vec))
+        win_bass[w_idx] = np.mean(bass_chroma[:, mask], axis=1).astype(np.float64)
+        win_active[w_idx] = True
+
+    if not np.any(win_active):
+        return build_chord_lane()
+
+    qualities = (
+        _COMMON_CHORD_QUALITIES if vocabulary == "common" else _EXTENDED_CHORD_QUALITIES
+    )
+    states: list[tuple[int, str] | None] = [None]  # state 0 = No-chord
+    templates_list: list[np.ndarray] = [np.zeros(12, dtype=np.float64)]
+    complexity_penalty = [0.0]
+    for q_rank, qual in enumerate(qualities):
+        ivs = CHORD_INTERVALS[qual]
+        rel_pcs = tuple(dict.fromkeys(iv % 12 for iv in ivs))
+        for root_pc in range(12):
+            vec = np.zeros(12, dtype=np.float64)
+            for iv in rel_pcs:
+                vec[(root_pc + iv) % 12] = 1.0
+            vec /= float(np.linalg.norm(vec))
+            states.append((root_pc, qual))
+            templates_list.append(vec)
+            # Slight preference for simpler triads over 7th/extended on ties
+            complexity_penalty.append(0.015 * max(0, len(rel_pcs) - 3) + 1e-4 * q_rank)
+
+    tpl_mat = np.vstack(templates_list)  # (S, 12)
+    comp_arr = np.asarray(complexity_penalty, dtype=np.float64)
+    n_states = len(states)
+
+    # Emission scores (n_windows, n_states)
+    emissions = win_chroma @ tpl_mat.T - comp_arr[np.newaxis, :]
+    emissions[:, 0] = 0.25  # No-chord baseline threshold
+    for w_idx in range(n_windows):
+        if not win_active[w_idx]:
+            emissions[w_idx, :] = -10.0
+            emissions[w_idx, 0] = 1.0
+
+    # Viterbi decoding with uniform switch penalty
+    dp = np.empty((n_windows, n_states), dtype=np.float64)
+    back = np.zeros((n_windows, n_states), dtype=np.int32)
+    dp[0] = emissions[0]
+    for t in range(1, n_windows):
+        prev = dp[t - 1]
+        best_prev_idx = int(np.argmax(prev))
+        best_prev_val = prev[best_prev_idx]
+        # Either stay in state s (cost 0) or switch from best_prev_idx (cost -pen)
+        stay = prev
+        switch = best_prev_val - pen
+        use_stay = stay >= switch
+        dp[t] = np.where(use_stay, stay, switch) + emissions[t]
+        back[t] = np.where(use_stay, np.arange(n_states, dtype=np.int32), best_prev_idx)
+
+    path = [0] * n_windows
+    path[-1] = int(np.argmax(dp[-1]))
+    for t in range(n_windows - 2, -1, -1):
+        path[t] = int(back[t + 1, path[t + 1]])
+
+    # Build chords and merge adjacent identical chords
+    block_specs: list[tuple[float, float, Chord]] = []
+    for w_idx, s_idx in enumerate(path):
+        st = states[s_idx]
+        if st is None:
+            continue
+        root_pc, qual = st
+        ivs = CHORD_INTERVALS[qual]
+        chord_pcs = {(root_pc + iv) % 12 for iv in ivs}
+        bass_pc = root_pc
+        if detect_slash_bass:
+            b_vec = win_bass[w_idx]
+            if float(np.max(b_vec)) > 1e-8:
+                cand_bass = int(np.argmax(b_vec))
+                if (
+                    cand_bass != root_pc
+                    and cand_bass in chord_pcs
+                    and b_vec[cand_bass] > 1.35 * max(float(b_vec[root_pc]), 1e-12)
+                ):
+                    bass_pc = cand_bass
+        sym = f"{_PC_NAMES_SHARP[root_pc]}{qual}"
+        if bass_pc != root_pc:
+            sym = f"{sym}/{_PC_NAMES_SHARP[bass_pc]}"
+        chord_obj = Chord(
+            symbol=sym,
+            root_pc=root_pc,
+            quality=qual,
+            intervals=ivs,
+            bass_pc=bass_pc,
+        )
+        b_start = w_idx * res_beats
+        b_dur = min(res_beats, max(1e-6, total_beats - b_start))
+        if (
+            block_specs
+            and abs((block_specs[-1][0] + block_specs[-1][1]) - b_start) <= 1e-6
+            and block_specs[-1][2].root_pc == chord_obj.root_pc
+            and block_specs[-1][2].quality == chord_obj.quality
+            and block_specs[-1][2].bass_pc == chord_obj.bass_pc
+        ):
+            prev_s, prev_d, prev_c = block_specs[-1]
+            block_specs[-1] = (prev_s, prev_d + b_dur, prev_c)
+        else:
+            block_specs.append((b_start, b_dur, chord_obj))
+    return build_chord_lane(block_specs)

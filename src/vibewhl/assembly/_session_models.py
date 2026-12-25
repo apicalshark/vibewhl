@@ -418,6 +418,7 @@ class MixLinkGroup:
     link_mute: bool = True
     link_solo: bool = True
     link_sends: bool = True
+    link_comping: bool = False
     enabled: bool = True
 
     def __post_init__(self) -> None:
@@ -433,6 +434,7 @@ class MixLinkGroup:
         self.link_mute = bool(self.link_mute)
         self.link_solo = bool(self.link_solo)
         self.link_sends = bool(self.link_sends)
+        self.link_comping = bool(self.link_comping)
         self.enabled = bool(self.enabled)
 
 

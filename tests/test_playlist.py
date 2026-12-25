@@ -557,3 +557,105 @@ def test_render_instrument_notes_tuning_forwarding_and_unsupported_warning() -> 
     key = pl.key_at(4.0)
     assert key is not None
     assert key.tuning is tuning
+
+
+def _sine_buf(amp: float, dur_sec: float = 0.6, freq_hz: float = 440.0) -> AudioBuffer:
+    n = round(dur_sec * 48000)
+    t = np.arange(n, dtype=np.float32) / 48000.0
+    w = (amp * np.sin(2.0 * np.pi * freq_hz * t)).astype(np.float32)
+    return AudioBuffer(np.vstack([w, w]))
+
+
+def test_audio_clip_normalize_gain_non_destructive_and_modes() -> None:
+    # Build a buffer with quiet first half (0.1) and loud second half (0.8)
+    quiet = _sine_buf(0.1, dur_sec=0.5)
+    loud = _sine_buf(0.8, dur_sec=0.5)
+    combined = AudioBuffer(np.concatenate([quiet.data, loud.data], axis=1))
+
+    # Measure only trimmed window [0.0, 0.5) -> peak is 0.1 (-20 dBFS)
+    clip = AudioClip(combined, start_beat=0.0, trim_start_sec=0.0, trim_end_sec=0.5)
+    norm_peak = clip.normalize_gain(-6.0, mode="peak")
+    assert norm_peak is not clip
+    assert norm_peak.source is clip.source  # zero-copy: same AudioBuffer instance
+    assert abs(norm_peak.gain_db - 14.0) < 0.05
+
+    # RMS mode: 0.1 sine RMS is -23.0103 dBFS -> target -12.0 requires +11.0103 dB
+    norm_rms = clip.normalize_gain(-12.0, mode="rms")
+    assert norm_rms.source is clip.source
+    assert abs(norm_rms.gain_db - 11.0103) < 0.15
+
+    # LUFS mode with true-peak ceiling
+    norm_lufs = clip.normalize_gain(-6.0, mode="lufs", max_true_peak_dbtp=-3.0)
+    assert norm_lufs.source is clip.source
+    # Peak of 0.1 (-20 dBFS) + gain_db cannot exceed -3.0 dBTP -> gain_db <= 17.0
+    assert norm_lufs.gain_db <= 17.05
+
+    # True peak mode
+    norm_tp = clip.normalize_gain(target=-2.0, mode="true_peak")
+    assert abs(norm_tp.gain_db - 18.0) < 0.1
+
+    # Silent and zero-length clips remain unchanged
+    silent_clip = AudioClip(AudioBuffer.silence(4800), start_beat=0.0, gain_db=-3.5)
+    silent_norm = silent_clip.normalize_gain(-1.0)
+    assert silent_norm.gain_db == -3.5
+    assert silent_norm.source is silent_clip.source
+
+    empty_clip = AudioClip(AudioBuffer.silence(0), start_beat=0.0, gain_db=2.0)
+    empty_norm = empty_clip.normalize_gain(-1.0)
+    assert empty_norm.gain_db == 2.0
+
+
+def test_playlist_and_session_normalize_clips_common_gain_and_idempotency() -> None:
+    b_quiet = _sine_buf(0.1, dur_sec=0.5)  # -20 dBFS
+    b_mid = _sine_buf(0.25, dur_sec=0.5)  # ~-12.04 dBFS
+    b_muted = _sine_buf(0.5, dur_sec=0.5)  # ~-6.02 dBFS
+
+    pl = Playlist()
+    pl.add_clip("a", AudioClip(b_quiet, start_beat=0.0, gain_db=0.0))
+    pl.add_clip("a", AudioClip(b_mid, start_beat=2.0, gain_db=-2.0))
+    pl.add_clip("b", AudioClip(b_muted, start_beat=0.0, gain_db=0.0, mute=True))
+
+    # Common gain across all unmuted clips: effective levels are -20 and -14.04 -> max = -14.04
+    # Target -6.0 -> delta = +8.04 dB applied to both
+    counts = pl.normalize_clips(-6.0, mode="peak", common_gain=True)
+    assert counts == {"a": 2}
+    c0, c1 = pl.clips_for("a")
+    c_muted = pl.clips_for("b")[0]
+    assert isinstance(c0, AudioClip) and isinstance(c1, AudioClip)
+    assert isinstance(c_muted, AudioClip)
+    assert c0.source is b_quiet and c1.source is b_mid
+    assert c_muted.gain_db == 0.0  # muted skipped when include_muted=False
+    g0_first, g1_first = c0.gain_db, c1.gain_db
+    # Relative difference preserved: (g1 - g0) == -2.0
+    assert abs((g1_first - g0_first) - (-2.0)) < 1e-6
+
+    # Second call with same args is idempotent
+    pl.normalize_clips(-6.0, mode="peak", common_gain=True)
+    c0_b, c1_b = pl.clips_for("a")
+    assert isinstance(c0_b, AudioClip) and isinstance(c1_b, AudioClip)
+    assert abs(c0_b.gain_db - g0_first) < 1e-5
+    assert abs(c1_b.gain_db - g1_first) < 1e-5
+
+    # Include muted + per_track + true-peak ceiling
+    counts_pt = pl.normalize_clips(
+        -1.0,
+        mode="peak",
+        common_gain=True,
+        per_track=True,
+        include_muted=True,
+        max_true_peak_dbtp=-3.0,
+    )
+    assert counts_pt == {"a": 2, "b": 1}
+    c_muted_after = pl.clips_for("b")[0]
+    assert isinstance(c_muted_after, AudioClip)
+    # b_muted peak is -6.02 dBFS; capped at -3.0 dBTP -> gain_db <= ~3.05 dB
+    assert c_muted_after.gain_db <= 3.1
+
+    # Session.normalize_clips delegation
+    s = Session(bpm=120.0, bars=2)
+    s.add_track("vox", clips=[AudioClip(b_quiet, start_beat=0.0)])
+    res = s.normalize_clips(-3.0, mode="peak")
+    assert res == {"vox": 1}
+    vox_clip = s.playlist.clips_for("vox")[0]
+    assert isinstance(vox_clip, AudioClip)
+    assert abs(vox_clip.gain_db - 17.0) < 0.05

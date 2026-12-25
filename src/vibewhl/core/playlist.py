@@ -46,6 +46,7 @@ from vibewhl.core.warp import (
     apply_warp_markers,
     build_tempo_sync_markers,
     pitch_shift_buffer,
+    pitch_shift_buffer_curve,
     rebase_warp_markers,
     time_stretch_buffer,
     validate_warp_mode,
@@ -73,7 +74,21 @@ class Clip:
 class ClipFXProtocol(Protocol):
     """Minimal Layer 1 protocol for per-clip FX processors (avoids core -> fx import)."""
 
-    def process(self, buf: AudioBuffer) -> AudioBuffer: ...
+    def process(self, buf: AudioBuffer, *args: Any, **kwargs: Any) -> AudioBuffer: ...
+
+
+def _eval_clip_envelope(
+    lane: AutomationLane,
+    clip_tl: Timeline,
+    total_samples: int,
+    loop_cycle_samples: int | None,
+) -> np.ndarray:
+    """Evaluate a clip-relative AutomationLane, tiling across loop cycles when looped."""
+    if loop_cycle_samples is not None and 0 < loop_cycle_samples < total_samples:
+        cycle = lane.evaluate(clip_tl, loop_cycle_samples)
+        reps = (total_samples + loop_cycle_samples - 1) // loop_cycle_samples
+        return np.tile(cycle, reps)[:total_samples]
+    return lane.evaluate(clip_tl, total_samples)
 
 
 def _validate_start(name: str, value: float) -> float:
@@ -425,6 +440,8 @@ class AudioClip(Clip):
     fx_tail_sec: float = 0.0
     gain_envelope: AutomationLane | None = None
     pan_envelope: AutomationLane | None = None
+    pitch_envelope: AutomationLane | None = None
+    fx_envelopes: dict[int | str, dict[str, AutomationLane]] | None = None
     pitch_map: Any | None = None
     source_path: str | None = field(default=None, init=False, repr=False)
 
@@ -465,6 +482,8 @@ class AudioClip(Clip):
             fx_tail_sec: float = 0.0,
             gain_envelope: AutomationLane | None = None,
             pan_envelope: AutomationLane | None = None,
+            pitch_envelope: AutomationLane | None = None,
+            fx_envelopes: dict[int | str, dict[str, AutomationLane]] | None = None,
             pitch_map: Any | None = None,
         ) -> None: ...
 
@@ -610,6 +629,44 @@ class AudioClip(Clip):
                 f"AudioClip.pan_envelope must be an AutomationLane or None, "
                 f"got {type(self.pan_envelope).__name__}"
             )
+        if self.pitch_envelope is not None and not isinstance(
+            self.pitch_envelope, AutomationLane
+        ):
+            raise TypeValidationError(
+                f"AudioClip.pitch_envelope must be an AutomationLane or None, "
+                f"got {type(self.pitch_envelope).__name__}"
+            )
+        if self.fx_envelopes is not None:
+            if not isinstance(self.fx_envelopes, dict):
+                raise TypeValidationError(
+                    f"AudioClip.fx_envelopes must be a dict or None, "
+                    f"got {type(self.fx_envelopes).__name__}"
+                )
+            for stage_key, param_map in self.fx_envelopes.items():
+                if isinstance(stage_key, bool) or not isinstance(stage_key, (int, str)):
+                    raise TypeValidationError(
+                        f"AudioClip.fx_envelopes stage key must be int or str, "
+                        f"got {type(stage_key).__name__}"
+                    )
+                if isinstance(stage_key, str) and not stage_key.strip():
+                    raise ParameterValidationError(
+                        "AudioClip.fx_envelopes string stage key must be non-empty"
+                    )
+                if not isinstance(param_map, dict):
+                    raise TypeValidationError(
+                        f"AudioClip.fx_envelopes[{stage_key!r}] must be a dict, "
+                        f"got {type(param_map).__name__}"
+                    )
+                for param_name, lane in param_map.items():
+                    if not isinstance(param_name, str) or not param_name.strip():
+                        raise ParameterValidationError(
+                            f"AudioClip.fx_envelopes[{stage_key!r}] param name must be a non-empty str"
+                        )
+                    if not isinstance(lane, AutomationLane):
+                        raise TypeValidationError(
+                            f"AudioClip.fx_envelopes[{stage_key!r}][{param_name!r}] must be an AutomationLane, "
+                            f"got {type(lane).__name__}"
+                        )
 
     def _effective_source_bpm(self) -> float | None:
         """Return effective source BPM for tempo_sync, inferring from length_beats if needed."""
@@ -810,6 +867,7 @@ class AudioClip(Clip):
                 warp_mode=self.warp_mode,
             )
 
+        loop_cycle_samples: int | None = None
         if self.length_beats is not None:
             clip_start_samp = tl.beats_to_samples(float(self.start_beat))
             target_samples = (
@@ -850,10 +908,12 @@ class AudioClip(Clip):
                     loop_region = AudioBuffer._from_trusted(
                         seg.data[:, loop_s0:loop_s1].copy()
                     )
+                    loop_cycle_samples = loop_region.num_samples
                     seg = _tile_loop_region(
                         loop_region, target_samples, float(self.loop_crossfade_ms)
                     )
                 elif target_samples > seg.num_samples:
+                    loop_cycle_samples = seg.num_samples
                     seg = _tile_loop_region(
                         seg, target_samples, float(self.loop_crossfade_ms)
                     )
@@ -870,6 +930,18 @@ class AudioClip(Clip):
                 seg.data, SAMPLE_RATE
             )
             seg = AudioBuffer(shifted).pad_or_trim(seg.num_samples)
+        clip_tl: Timeline | None = None
+        if self.pitch_envelope is not None and seg.num_samples > 0:
+            clip_tl = Timeline(bpm=tl.bpm, beats_per_bar=tl.beats_per_bar)
+            pitch_curve = _eval_clip_envelope(
+                self.pitch_envelope, clip_tl, seg.num_samples, loop_cycle_samples
+            )
+            seg = pitch_shift_buffer_curve(
+                seg,
+                pitch_curve,
+                warp_mode=self.warp_mode,
+                formant_shift=self.formant_shift,
+            )
         if abs(float(self.gain_db)) > 1e-12:
             seg = seg.apply_gain_db(float(self.gain_db))
         if abs(float(self.pan)) > 1e-12:
@@ -877,24 +949,149 @@ class AudioClip(Clip):
         if seg.num_samples > 0 and (
             self.gain_envelope is not None or self.pan_envelope is not None
         ):
-            clip_tl = Timeline(bpm=tl.bpm, beats_per_bar=tl.beats_per_bar)
+            if clip_tl is None:
+                clip_tl = Timeline(bpm=tl.bpm, beats_per_bar=tl.beats_per_bar)
             if self.gain_envelope is not None:
-                gain_curve = self.gain_envelope.evaluate(clip_tl, seg.num_samples)
+                gain_curve = _eval_clip_envelope(
+                    self.gain_envelope, clip_tl, seg.num_samples, loop_cycle_samples
+                )
                 seg = apply_gain_db_curve(seg, gain_curve)
             if self.pan_envelope is not None:
-                pan_curve = self.pan_envelope.evaluate(clip_tl, seg.num_samples)
+                pan_curve = _eval_clip_envelope(
+                    self.pan_envelope, clip_tl, seg.num_samples, loop_cycle_samples
+                )
                 seg = apply_pan_curve(seg, pan_curve)
         if self.fx is not None and seg.num_samples > 0:
+            pre_tail_samples = seg.num_samples
             if self.fx_tail_sec > 0.0:
                 tail_samps = round(float(self.fx_tail_sec) * SAMPLE_RATE)
                 if tail_samps > 0:
                     seg = seg.pad_or_trim(seg.num_samples + tail_samps)
+            compiled_fx_curves: dict[int | str, dict[str, np.ndarray]] | None = None
+            if self.fx_envelopes:
+                if clip_tl is None:
+                    clip_tl = Timeline(bpm=tl.bpm, beats_per_bar=tl.beats_per_bar)
+                compiled_fx_curves = {}
+                pad_n = max(0, seg.num_samples - pre_tail_samples)
+                for stage_key, pmap in self.fx_envelopes.items():
+                    stage_out: dict[str, np.ndarray] = {}
+                    for param_name, lane in pmap.items():
+                        arr = _eval_clip_envelope(
+                            lane, clip_tl, pre_tail_samples, loop_cycle_samples
+                        )
+                        if pad_n > 0 and arr.size > 0:
+                            arr = np.pad(arr, (0, pad_n), mode="edge")
+                        stage_out[param_name] = arr
+                    if stage_out:
+                        compiled_fx_curves[stage_key] = stage_out
             proc = getattr(self.fx, "process", None)
             if callable(proc):
-                seg = proc(seg)
+                fx_kwargs: dict[str, Any] = {}
+                if compiled_fx_curves is not None:
+                    try:
+                        sig = inspect.signature(proc)
+                        params = sig.parameters
+                        has_varkw = any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in params.values()
+                        )
+                        if has_varkw or "param_curves" in params:
+                            fx_kwargs["param_curves"] = compiled_fx_curves
+                        if has_varkw or "timeline" in params:
+                            fx_kwargs["timeline"] = clip_tl
+                    except (TypeError, ValueError):
+                        pass
+                seg = proc(seg, **fx_kwargs) if fx_kwargs else proc(seg)
             elif callable(self.fx):
                 seg = self.fx(seg)
         return _apply_declick_fades(seg, self)
+
+    def _trimmed_data_view(self) -> np.ndarray:
+        """Return a zero-copy ``(2, M)`` slice of ``self.source.data`` for ``[trim_start_sec, trim_end_sec)``."""
+        assert isinstance(self.source, AudioBuffer)
+        n = self.source.num_samples
+        s0 = min(n, max(0, round(float(self.trim_start_sec) * SAMPLE_RATE)))
+        s1 = (
+            n
+            if self.trim_end_sec is None
+            else min(n, max(s0, round(float(self.trim_end_sec) * SAMPLE_RATE)))
+        )
+        return self.source.data[:, s0:s1]
+
+    def extract_chords(
+        self,
+        *,
+        timeline: Timeline | None = None,
+        beat_resolution: float = 1.0,
+        vocabulary: Literal["common", "extended"] = "common",
+        transition_penalty: float = 0.25,
+        min_energy_db: float = -45.0,
+        detect_slash_bass: bool = True,
+    ) -> ChordLane:
+        """Non-destructively extract a :class:`ChordLane` from this clip's audio, aligned to ``start_beat``."""
+        tl = timeline or Timeline()
+        seg = self.render_segment(tl)
+        lane = ChordLane.from_audio(
+            seg,
+            timeline=Timeline(bpm=tl.bpm, beats_per_bar=tl.beats_per_bar),
+            beat_resolution=beat_resolution,
+            vocabulary=vocabulary,
+            transition_penalty=transition_penalty,
+            min_energy_db=min_energy_db,
+            detect_slash_bass=detect_slash_bass,
+        )
+        if abs(float(self.start_beat)) <= 1e-12 or not lane.blocks:
+            return lane
+        shifted = [
+            ChordBlock(
+                start_beat=b.start_beat + float(self.start_beat),
+                duration_beats=b.duration_beats,
+                chord=b.chord,
+            )
+            for b in lane.blocks
+        ]
+        return ChordLane(blocks=shifted)
+
+    def normalize_gain(
+        self,
+        target_dbfs: float = -1.0,
+        *,
+        mode: Literal["peak", "lufs", "rms", "true_peak"] = "peak",
+        target: float | None = None,
+        max_true_peak_dbtp: float | None = None,
+    ) -> AudioClip:
+        """Return a new :class:`AudioClip` with non-destructive ``gain_db`` set to hit ``target``.
+
+        Measures the trimmed source window ``[trim_start_sec, trim_end_sec)`` via a zero-copy
+        array view and returns a new clip sharing the same underlying :class:`AudioBuffer`.
+        Silent or zero-length clips are returned unchanged.
+        """
+        from vibewhl.core._loudness import compute_normalize_gain_db_array
+
+        eff_target = _validate_finite_float(
+            "target" if target is not None else "target_dbfs",
+            target if target is not None else target_dbfs,
+        )
+        tp_cap = (
+            _validate_finite_float("max_true_peak_dbtp", max_true_peak_dbtp)
+            if max_true_peak_dbtp is not None
+            else None
+        )
+        assert isinstance(self.source, AudioBuffer)
+        view = self._trimmed_data_view()
+        gain_db = compute_normalize_gain_db_array(
+            view,
+            eff_target,
+            self.source.sample_rate,
+            mode=mode,
+            max_true_peak_dbtp=tp_cap,
+        )
+        if gain_db is None:
+            out = dataclasses.replace(self)
+        else:
+            out = dataclasses.replace(self, gain_db=float(gain_db))
+        out.source_path = self.source_path
+        return out
 
     def analyze_pitch_map(
         self,
@@ -1608,6 +1805,126 @@ class ChordLane:
             if dur_b > 1e-6:
                 lane.add_chord(start_b, chord, dur_b)
         return lane
+
+    @classmethod
+    def from_audio(
+        cls,
+        source: AudioBuffer | np.ndarray | str | Path,
+        *,
+        timeline: Timeline | None = None,
+        bpm: float | None = None,
+        beat_resolution: float = 1.0,
+        vocabulary: Literal["common", "extended"] = "common",
+        transition_penalty: float = 0.25,
+        min_energy_db: float = -45.0,
+        detect_slash_bass: bool = True,
+        max_duration_sec: float | None = None,
+    ) -> ChordLane:
+        """Extract a :class:`ChordLane` directly from audio chroma (lazy ``librosa``)."""
+        from vibewhl.core.transcription import extract_chords_from_audio
+
+        return extract_chords_from_audio(
+            source,
+            timeline=timeline,
+            bpm=bpm,
+            beat_resolution=beat_resolution,
+            vocabulary=vocabulary,
+            transition_penalty=transition_penalty,
+            min_energy_db=min_energy_db,
+            detect_slash_bass=detect_slash_bass,
+            max_duration_sec=max_duration_sec,
+        )
+
+    @classmethod
+    def from_pattern(
+        cls,
+        pattern: Pattern,
+        *,
+        beat_resolution: float = 1.0,
+        track: str | None = None,
+        qualities: Sequence[str] | None = None,
+        min_notes: int = 2,
+    ) -> ChordLane:
+        """Non-destructively extract a :class:`ChordLane` from polyphonic MIDI notes in ``pattern``."""
+        import math
+
+        if not isinstance(pattern, Pattern):
+            raise TypeValidationError(
+                f"ChordLane.from_pattern() requires a Pattern, got {type(pattern).__name__}"
+            )
+        res_b = float(beat_resolution)
+        if not math.isfinite(res_b) or res_b <= 0.0:
+            raise ParameterValidationError(
+                f"beat_resolution must be finite and > 0, got {beat_resolution!r}"
+            )
+        if track is not None:
+            if track not in pattern.tracks:
+                raise LookupValidationError(
+                    f"Pattern has no track {track!r}; available: {sorted(pattern.tracks)}"
+                )
+            notes = pattern.tracks[track]
+        else:
+            notes = pattern.notes
+
+        if not notes:
+            return cls()
+
+        total_beats = max(
+            float(pattern.end_beat),
+            max(n.start_beat + n.duration_beats for n in notes),
+        )
+        if total_beats <= 0.0:
+            return cls()
+
+        n_windows = max(1, math.ceil(total_beats / res_b))
+        blocks: list[ChordBlock] = []
+        for w_idx in range(n_windows):
+            b0 = w_idx * res_b
+            b1 = min(total_beats, (w_idx + 1) * res_b)
+            if b1 <= b0 + 1e-9:
+                continue
+            pc_weights: dict[int, float] = {}
+            lowest_midi: int | None = None
+            for n in notes:
+                ov = min(n.start_beat + n.duration_beats, b1) - max(n.start_beat, b0)
+                if ov <= 1e-9:
+                    continue
+                pc = int(n.pitch) % 12
+                pc_weights[pc] = pc_weights.get(pc, 0.0) + ov * (
+                    max(1, int(n.velocity)) / 127.0
+                )
+                if lowest_midi is None or int(n.pitch) < lowest_midi:
+                    lowest_midi = int(n.pitch)
+            if len(pc_weights) < int(min_notes):
+                continue
+            bass_pc = (lowest_midi % 12) if lowest_midi is not None else None
+            chord = Chord.identify(
+                list(pc_weights.keys()),
+                bass_pc=bass_pc,
+                weights=pc_weights,
+                qualities=qualities,
+            )
+            if chord is None:
+                continue
+            dur = b1 - b0
+            if (
+                blocks
+                and abs(blocks[-1].end_beat - b0) <= 1e-6
+                and isinstance(blocks[-1].chord, Chord)
+                and blocks[-1].chord.root_pc == chord.root_pc
+                and blocks[-1].chord.quality == chord.quality
+                and blocks[-1].chord.bass_pc == chord.bass_pc
+            ):
+                blocks[-1] = ChordBlock(
+                    start_beat=blocks[-1].start_beat,
+                    duration_beats=blocks[-1].duration_beats + dur,
+                    chord=blocks[-1].chord,
+                )
+            else:
+                blocks.append(
+                    ChordBlock(start_beat=b0, duration_beats=dur, chord=chord)
+                )
+        return cls(blocks=blocks)
 
 
 def quantize_note_to_chord(note: NoteEvent, chord: Chord) -> NoteEvent:
@@ -2624,8 +2941,8 @@ class Playlist:
         *,
         timeline: Timeline | None = None,
         replace: bool = False,
-    ) -> list[AudioClip]:
-        """Flatten ``track_name``'s TakeLane into standard :class:`AudioClip`s.
+    ) -> list[AudioClip | PatternClip]:
+        """Flatten ``track_name``'s TakeLane into standard :class:`AudioClip` or :class:`PatternClip` objects.
 
         If ``replace=True``, removes the TakeLane and inserts the flattened clips
         into ``clips_by_track[track_name]``.
@@ -2633,7 +2950,16 @@ class Playlist:
         lane = self.take_lanes.get(str(track_name))
         if lane is None:
             return []
-        flattened: list[AudioClip] = list(lane.flatten(timeline=timeline))
+        try:
+            sig = inspect.signature(lane.flatten)
+            if "sections" in sig.parameters:
+                flattened: list[AudioClip | PatternClip] = list(
+                    lane.flatten(timeline=timeline, sections=self.sections)
+                )
+            else:
+                flattened = list(lane.flatten(timeline=timeline))
+        except (TypeError, ValueError):
+            flattened = list(lane.flatten(timeline=timeline))
         if replace:
             del self.take_lanes[str(track_name)]
             lst = self.clips_by_track.setdefault(str(track_name), [])
@@ -2681,6 +3007,179 @@ class Playlist:
         removed = len(track_clips)
         track_clips.clear()
         return removed
+
+    def extract_chords_from_clip(
+        self,
+        track_name: str,
+        clip_index: int = 0,
+        *,
+        timeline: Timeline | None = None,
+        apply: bool = False,
+        **kwargs: Any,
+    ) -> ChordLane:
+        """Non-destructively extract a :class:`ChordLane` from an AudioClip or PatternClip on ``track_name``."""
+        clips = self.clips_for(track_name)
+        if not clips:
+            raise LookupValidationError(f"Track {track_name!r} has no clips")
+        if clip_index < -len(clips) or clip_index >= len(clips):
+            raise LookupValidationError(
+                f"clip_index {clip_index} out of range for track {track_name!r} ({len(clips)} clips)"
+            )
+        clip = clips[clip_index]
+        if isinstance(clip, AudioClip):
+            lane = clip.extract_chords(timeline=timeline, **kwargs)
+        elif isinstance(clip, PatternClip):
+            lane = ChordLane.from_pattern(clip.pattern, track=clip.track_lane, **kwargs)
+            if abs(float(clip.start_beat)) > 1e-12 and lane.blocks:
+                lane = ChordLane(
+                    blocks=[
+                        ChordBlock(
+                            start_beat=b.start_beat + float(clip.start_beat),
+                            duration_beats=b.duration_beats,
+                            chord=b.chord,
+                        )
+                        for b in lane.blocks
+                    ]
+                )
+        else:
+            raise TypeValidationError(
+                f"extract_chords_from_clip() requires AudioClip or PatternClip, got {type(clip).__name__}"
+            )
+        if apply:
+            self.chords = lane
+        return lane
+
+    def normalize_clips(
+        self,
+        target_dbfs: float = -1.0,
+        *,
+        mode: Literal["peak", "lufs", "rms", "true_peak"] = "peak",
+        target: float | None = None,
+        max_true_peak_dbtp: float | None = None,
+        tracks: Sequence[str] | set[str] | None = None,
+        common_gain: bool = False,
+        per_track: bool = False,
+        include_muted: bool = False,
+    ) -> dict[str, int]:
+        """Non-destructively normalize ``AudioClip.gain_db`` across playlist tracks.
+
+        When ``common_gain=False`` (default), each eligible clip is normalized
+        independently. When ``common_gain=True``, a single uniform dB offset is
+        computed from ``measured_level_db + clip.gain_db`` across all eligible clips
+        (or per track when ``per_track=True``) so relative clip balance is preserved
+        and repeated calls are idempotent; if ``max_true_peak_dbtp`` is set, the
+        offset is clamped so no clip in the group exceeds that true-peak ceiling.
+        Returns a mapping of track name to number of normalized clips.
+        """
+        from vibewhl.core._loudness import (
+            compute_normalize_gain_db_array,
+            measure_level_db_array,
+            measure_true_peak_dbtp_array,
+            validate_normalize_mode,
+        )
+
+        v_mode = validate_normalize_mode(mode)
+        eff_target = _validate_finite_float(
+            "target" if target is not None else "target_dbfs",
+            target if target is not None else target_dbfs,
+        )
+        tp_cap = (
+            _validate_finite_float("max_true_peak_dbtp", max_true_peak_dbtp)
+            if max_true_peak_dbtp is not None
+            else None
+        )
+        track_filter = set(tracks) if tracks is not None else None
+        counts: dict[str, int] = {}
+
+        if not common_gain:
+            for t_name, clips in self.clips_by_track.items():
+                if track_filter is not None and t_name not in track_filter:
+                    continue
+                updated = 0
+                for idx, clip in enumerate(clips):
+                    if not isinstance(clip, AudioClip):
+                        continue
+                    if clip.mute and not include_muted:
+                        continue
+                    assert isinstance(clip.source, AudioBuffer)
+                    new_gain = compute_normalize_gain_db_array(
+                        clip._trimmed_data_view(),
+                        eff_target,
+                        clip.source.sample_rate,
+                        mode=v_mode,
+                        max_true_peak_dbtp=tp_cap,
+                    )
+                    if new_gain is not None:
+                        new_clip = dataclasses.replace(clip, gain_db=float(new_gain))
+                        new_clip.source_path = clip.source_path
+                        clips[idx] = new_clip
+                        updated += 1
+                if updated:
+                    counts[t_name] = updated
+            return counts
+
+        # Common-gain mode: group either per-track or globally across selected tracks.
+        groups: list[list[tuple[str, int, AudioClip]]] = []
+        if per_track:
+            for t_name, clips in self.clips_by_track.items():
+                if track_filter is not None and t_name not in track_filter:
+                    continue
+                grp: list[tuple[str, int, AudioClip]] = [
+                    (t_name, idx, clip)
+                    for idx, clip in enumerate(clips)
+                    if isinstance(clip, AudioClip) and (include_muted or not clip.mute)
+                ]
+                if grp:
+                    groups.append(grp)
+        else:
+            all_grp: list[tuple[str, int, AudioClip]] = []
+            for t_name, clips in self.clips_by_track.items():
+                if track_filter is not None and t_name not in track_filter:
+                    continue
+                for idx, clip in enumerate(clips):
+                    if isinstance(clip, AudioClip) and (include_muted or not clip.mute):
+                        all_grp.append((t_name, idx, clip))
+            if all_grp:
+                groups.append(all_grp)
+
+        for grp in groups:
+            measured_items: list[tuple[str, int, AudioClip, float, np.ndarray]] = []
+            for t_name, idx, clip in grp:
+                assert isinstance(clip.source, AudioBuffer)
+                view = clip._trimmed_data_view()
+                raw_lvl = measure_level_db_array(
+                    view, clip.source.sample_rate, mode=v_mode
+                )
+                if np.isfinite(raw_lvl):
+                    measured_items.append((t_name, idx, clip, raw_lvl, view))
+            if not measured_items:
+                continue
+            ref_level = max(
+                raw_lvl + float(clip.gain_db)
+                for _, _, clip, raw_lvl, _ in measured_items
+            )
+            delta_db = eff_target - ref_level
+            if tp_cap is not None:
+                for _, _, clip, raw_lvl, view in measured_items:
+                    assert isinstance(clip.source, AudioBuffer)
+                    raw_tp = (
+                        raw_lvl
+                        if v_mode == "true_peak"
+                        else measure_true_peak_dbtp_array(
+                            view, clip.source.sample_rate, oversample=8, quality="VHQ"
+                        )
+                    )
+                    if np.isfinite(raw_tp):
+                        max_allowed_delta = tp_cap - (raw_tp + float(clip.gain_db))
+                        delta_db = min(delta_db, max_allowed_delta)
+            for t_name, idx, clip, _, _ in measured_items:
+                new_clip = dataclasses.replace(
+                    clip, gain_db=float(clip.gain_db) + float(delta_db)
+                )
+                new_clip.source_path = clip.source_path
+                self.clips_by_track[t_name][idx] = new_clip
+                counts[t_name] = counts.get(t_name, 0) + 1
+        return counts
 
     def all_clips(self) -> list[tuple[str, Clip]]:
         out: list[tuple[str, Clip]] = []

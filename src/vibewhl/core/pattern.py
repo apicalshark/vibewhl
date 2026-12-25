@@ -11,13 +11,17 @@ from __future__ import annotations
 import copy
 import math
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import numpy as np
 
-from vibewhl.core.errors import ParameterValidationError, TypeValidationError
+from vibewhl.core.errors import (
+    LookupValidationError,
+    ParameterValidationError,
+    TypeValidationError,
+)
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent
 from vibewhl.theory.harmony import Key
 
@@ -1564,6 +1568,137 @@ class Pattern:
             pans=pans,
             chances=chances,
             name=name,
+        )
+
+    def split_by_pitch(
+        self,
+        *,
+        pitch_names: Mapping[int, str] | None = None,
+        include_controllers: bool = True,
+        track: str | None = None,
+    ) -> dict[int, Pattern]:
+        """Split this pattern into one ``Pattern`` per unique MIDI pitch (ascending).
+
+        All emitted events are deep-copied, ``length_beats`` is preserved, and
+        when ``include_controllers=True`` CC and pitch-bend events are copied to
+        pitches whose notes use matching MIDI channels. Default pitch labels use
+        ``midi_to_note`` from ``vibewhl.theory.harmony``.
+        """
+        from vibewhl.theory.harmony import midi_to_note
+
+        if track is not None:
+            if track not in self.tracks:
+                raise LookupValidationError(
+                    f"Pattern has no track {track!r}; available: {sorted(self.tracks)}"
+                )
+            source_notes = self.tracks[track]
+        else:
+            source_notes = self.notes
+
+        grouped: dict[int, list[NoteEvent]] = {}
+        for note in source_notes:
+            grouped.setdefault(int(note.pitch), []).append(note)
+
+        result: dict[int, Pattern] = {}
+        for pitch in sorted(grouped):
+            notes_copy = sorted(
+                (n.model_copy(deep=True) for n in grouped[pitch]),
+                key=lambda e: (e.start_beat, e.pitch, e.channel),
+            )
+            channels = {n.channel for n in notes_copy}
+            if include_controllers:
+                cc_copy = [
+                    e.model_copy(deep=True)
+                    for e in self.cc_events
+                    if e.channel in channels
+                ]
+                pb_copy = [
+                    e.model_copy(deep=True)
+                    for e in self.pitch_bends
+                    if e.channel in channels
+                ]
+            else:
+                cc_copy = []
+                pb_copy = []
+            label = (
+                str(pitch_names[pitch])
+                if pitch_names is not None and pitch in pitch_names
+                else midi_to_note(pitch)
+            )
+            sub_name = f"{self.name}_{label}" if self.name else label
+            result[pitch] = Pattern(
+                notes=notes_copy,
+                name=sub_name,
+                cc_events=cc_copy,
+                pitch_bends=pb_copy,
+                length_beats=self.length_beats,
+            )
+        return result
+
+    def split_by_channel(
+        self,
+        *,
+        track: str | None = None,
+    ) -> dict[int, Pattern]:
+        """Split this pattern into one ``Pattern`` per MIDI channel (ascending).
+
+        All emitted notes, CC events, and pitch-bend events are deep-copied and
+        routed to their matching MIDI channel with ``length_beats`` preserved.
+        """
+        if track is not None:
+            if track not in self.tracks:
+                raise LookupValidationError(
+                    f"Pattern has no track {track!r}; available: {sorted(self.tracks)}"
+                )
+            source_notes = self.tracks[track]
+        else:
+            source_notes = self.notes
+
+        channels: set[int] = {int(n.channel) for n in source_notes}
+        if track is None:
+            channels.update(int(e.channel) for e in self.cc_events)
+            channels.update(int(e.channel) for e in self.pitch_bends)
+
+        result: dict[int, Pattern] = {}
+        for ch in sorted(channels):
+            notes_copy = sorted(
+                (n.model_copy(deep=True) for n in source_notes if n.channel == ch),
+                key=lambda e: (e.start_beat, e.pitch, e.channel),
+            )
+            cc_copy = [
+                e.model_copy(deep=True) for e in self.cc_events if e.channel == ch
+            ]
+            pb_copy = [
+                e.model_copy(deep=True) for e in self.pitch_bends if e.channel == ch
+            ]
+            label = f"ch{ch + 1}"
+            sub_name = f"{self.name}_{label}" if self.name else label
+            result[ch] = Pattern(
+                notes=notes_copy,
+                name=sub_name,
+                cc_events=cc_copy,
+                pitch_bends=pb_copy,
+                length_beats=self.length_beats,
+            )
+        return result
+
+    def to_chord_lane(
+        self,
+        *,
+        beat_resolution: float = 1.0,
+        track: str | None = None,
+        qualities: Sequence[str] | None = None,
+        min_notes: int = 2,
+    ) -> Any:
+        """Non-destructively extract a :class:`~vibewhl.core.playlist.ChordLane` from this pattern."""
+        from vibewhl.core._hooks import get_pattern_to_chord_lane_handler
+
+        return get_pattern_to_chord_lane_handler()(
+            self,
+            beat_resolution=beat_resolution,
+            track=track,
+            qualities=qualities,
+            min_notes=min_notes,
         )
 
     @classmethod

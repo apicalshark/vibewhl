@@ -761,7 +761,13 @@ class _SessionValidationMixin(_SessionMixinHost):
                 )
 
         # 6b. Unified Track/Bus/Sidechain/Modulator DAG cycle check
-        validate_take_lanes(self.playlist, report, track_names=self.tracks.keys())
+        validate_take_lanes(
+            self.playlist,
+            report,
+            track_names=self.tracks.keys(),
+            tracks=self.tracks,
+            link_groups=self.link_groups,
+        )
         if not report.errors and timeline_valid:
             try:
                 self._render_order(tl)

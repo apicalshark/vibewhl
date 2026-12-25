@@ -6,16 +6,20 @@ share the exact same loudness and true-peak measurement code without circular im
 
 from __future__ import annotations
 
+import math
 import sys
 from functools import lru_cache
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import soxr
 
 from vibewhl.core._denormal import ANTI_DENORMAL_OFFSET, prepare_loudness_frames
+from vibewhl.core.errors import ParameterValidationError
 
 _DEFAULT_SAMPLE_RATE = 48000
+NormalizeMode = Literal["peak", "lufs", "rms", "true_peak"]
+_VALID_NORMALIZE_MODES: tuple[str, ...] = ("peak", "lufs", "rms", "true_peak")
 
 
 @lru_cache(maxsize=16)
@@ -297,9 +301,90 @@ def measure_true_peak_dbtp(
     )
 
 
+def validate_normalize_mode(mode: str) -> NormalizeMode:
+    """Validate and return canonical normalization mode."""
+    if mode not in _VALID_NORMALIZE_MODES:
+        raise ParameterValidationError(
+            f"Invalid normalize mode {mode!r}; expected one of: {', '.join(_VALID_NORMALIZE_MODES)}"
+        )
+    return mode  # type: ignore[return-value]
+
+
+def measure_level_db_array(
+    data: np.ndarray,
+    sample_rate: int = _DEFAULT_SAMPLE_RATE,
+    *,
+    mode: NormalizeMode = "peak",
+) -> float:
+    """Measure canonical ``(2, N)`` array level in dB for ``peak``, ``rms``, ``lufs``, or ``true_peak``.
+
+    Returns ``-inf`` for empty or digital-silent arrays (peak ``<= 1e-12``).
+    """
+    v_mode = validate_normalize_mode(mode)
+    if data.size == 0 or data.shape[-1] == 0:
+        return float("-inf")
+    peak = max(float(data.max()), float(-data.min()))
+    if peak <= 1e-12:
+        return float("-inf")
+    if v_mode == "peak":
+        return float(20.0 * np.log10(peak))
+    if v_mode == "rms":
+        rms = float(np.sqrt(np.mean(data.astype(np.float64) ** 2)))
+        if rms <= 1e-12:
+            return float("-inf")
+        return float(20.0 * np.log10(rms))
+    if v_mode == "lufs":
+        return measure_integrated_lufs_array(data, sample_rate)
+    return measure_true_peak_dbtp_array(data, sample_rate, oversample=8, quality="VHQ")
+
+
+def compute_normalize_gain_db_array(
+    data: np.ndarray,
+    target_db: float,
+    sample_rate: int = _DEFAULT_SAMPLE_RATE,
+    *,
+    mode: NormalizeMode = "peak",
+    max_true_peak_dbtp: float | None = None,
+) -> float | None:
+    """Compute gain in dB required to normalize ``data`` to ``target_db`` with optional TP cap.
+
+    Returns ``None`` when ``data`` is empty or silent (non-finite measured level).
+    """
+    v_mode = validate_normalize_mode(mode)
+    tgt = float(target_db)
+    if not math.isfinite(tgt):
+        raise ParameterValidationError(f"target_db must be finite, got {target_db!r}")
+    tp_cap: float | None = None
+    if max_true_peak_dbtp is not None:
+        tp_cap = float(max_true_peak_dbtp)
+        if not math.isfinite(tp_cap):
+            raise ParameterValidationError(
+                f"max_true_peak_dbtp must be finite, got {max_true_peak_dbtp!r}"
+            )
+    measured = measure_level_db_array(data, sample_rate, mode=v_mode)
+    if not math.isfinite(measured):
+        return None
+    gain_db = tgt - measured
+    if tp_cap is not None:
+        cur_tp = (
+            measured
+            if v_mode == "true_peak"
+            else measure_true_peak_dbtp_array(
+                data, sample_rate, oversample=8, quality="VHQ"
+            )
+        )
+        if math.isfinite(cur_tp) and cur_tp + gain_db > tp_cap:
+            gain_db = tp_cap - cur_tp
+    return float(gain_db)
+
+
 __all__ = [
+    "NormalizeMode",
     "_measure_integrated_lufs",
+    "compute_normalize_gain_db_array",
     "measure_integrated_lufs_array",
+    "measure_level_db_array",
     "measure_true_peak_dbtp",
     "measure_true_peak_dbtp_array",
+    "validate_normalize_mode",
 ]

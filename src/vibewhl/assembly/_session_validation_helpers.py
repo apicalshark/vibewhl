@@ -26,6 +26,8 @@ def validate_take_lanes(
     report: Any,
     *,
     track_names: Any = None,
+    tracks: Mapping[str, Any] | None = None,
+    link_groups: Mapping[str, Any] | None = None,
 ) -> None:
     """Validate any TakeLanes registered on the Session playlist."""
     take_lanes = getattr(playlist, "take_lanes", None)
@@ -45,9 +47,55 @@ def validate_take_lanes(
                     "from Session.playlist.take_lanes."
                 ),
             )
+        if (
+            tracks is not None
+            and track_name in tracks
+            and getattr(lane, "is_midi", False)
+            and getattr(tracks[track_name], "instrument", None) is None
+        ):
+            report.add_error(
+                code="midi_take_lane_without_instrument",
+                location=f"playlist.take_lanes[{track_name!r}]",
+                message=(
+                    f"MIDI TakeLane '{track_name}' is attached to a track with no instrument."
+                ),
+                hint=f"Attach an instrument to Track '{track_name}' so its MIDI takes can render.",
+            )
         val_fn = getattr(lane, "validate", None)
         if callable(val_fn):
             report.extend(val_fn(location=f"playlist.take_lanes[{track_name!r}]"))
+
+    if link_groups:
+        for lg_name, lg in link_groups.items():
+            if not getattr(lg, "enabled", True) or not getattr(
+                lg, "link_comping", False
+            ):
+                continue
+            member_counts: dict[str, int] = {}
+            for raw_m in getattr(lg, "members", ()):
+                m_str = str(raw_m).strip()
+                if m_str.startswith("bus:"):
+                    continue
+                t_name = m_str[6:].strip() if m_str.startswith("track:") else m_str
+                if tracks is not None and t_name not in tracks:
+                    continue
+                if t_name in take_lanes:
+                    member_counts[t_name] = len(
+                        getattr(take_lanes[t_name], "takes", ())
+                    )
+            if len(set(member_counts.values())) > 1:
+                summary = ", ".join(
+                    f"{k}={v}" for k, v in sorted(member_counts.items())
+                )
+                report.add_error(
+                    code="incompatible_linked_comp_takes",
+                    location=f"link_groups[{lg_name!r}]",
+                    message=(
+                        f"Comp-linked MixLinkGroup '{lg_name}' has incompatible take counts "
+                        f"across member tracks: {summary}."
+                    ),
+                    hint="Ensure all comp-linked tracks in the group have the same number of takes.",
+                )
 
 
 def validate_session_mix_params_helper(session: Any, report: Any) -> None:

@@ -16,10 +16,40 @@ from vibewhl.core._asset_resolver import (
 )
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.errors import ParameterValidationError, TypeValidationError
-from vibewhl.core.playlist import AudioClip
+from vibewhl.core.playlist import AudioClip, PatternClip
 from vibewhl.core.timeline import Timeline
 from vibewhl.core.validation import ValidationIssue
 from vibewhl.core.warp import detect_onsets_cached
+
+TakeClip = AudioClip | PatternClip
+
+
+def _subtract_muted_section_ranges(
+    start_beat: float, end_beat: float, sections: Any | None
+) -> list[tuple[float, float]]:
+    """Return unmuted sub-intervals of ``[start_beat, end_beat)`` after removing muted sections."""
+    if sections is None:
+        return [(start_beat, end_beat)]
+    muted_ranges = sorted(
+        (float(s.start_beat), float(s.end_beat))
+        for s in getattr(sections, "sections", ())
+        if getattr(s, "mute", False)
+        and float(s.end_beat) > start_beat + 1e-9
+        and float(s.start_beat) < end_beat - 1e-9
+    )
+    if not muted_ranges:
+        return [(start_beat, end_beat)]
+    spans: list[tuple[float, float]] = []
+    cursor = start_beat
+    for ms, me in muted_ranges:
+        if ms > cursor + 1e-9:
+            spans.append((cursor, min(end_beat, ms)))
+        cursor = max(cursor, me)
+        if cursor >= end_beat - 1e-9:
+            break
+    if cursor < end_beat - 1e-9:
+        spans.append((cursor, end_beat))
+    return spans
 
 
 @dataclass
@@ -69,10 +99,10 @@ class CompRegion:
 
 @dataclass
 class TakeLane:
-    """Non-destructive multi-take comping lane with equal-power boundary crossfades."""
+    """Non-destructive multi-take comping lane for homogeneous AudioClip or PatternClip takes."""
 
     name: str = ""
-    takes: list[AudioClip] = field(default_factory=list)
+    takes: list[TakeClip] = field(default_factory=list)
     comp_regions: list[CompRegion] = field(default_factory=list)
     default_crossfade_ms: float = 10.0
     mute: bool = False
@@ -87,15 +117,41 @@ class TakeLane:
         self.default_crossfade_ms = cf
         self.mute = bool(self.mute)
         self.takes = list(self.takes)
+        has_audio = False
+        has_midi = False
+        for clip in self.takes:
+            if isinstance(clip, AudioClip):
+                has_audio = True
+            elif isinstance(clip, PatternClip):
+                has_midi = True
+            else:
+                raise TypeValidationError(
+                    f"TakeLane takes must be AudioClip or PatternClip, got {type(clip).__name__}"
+                )
+        if has_audio and has_midi:
+            raise TypeValidationError(
+                "TakeLane cannot mix AudioClip and PatternClip takes in the same lane"
+            )
         self.comp_regions = sorted(
             self.comp_regions, key=lambda r: (r.start_beat, r.end_beat)
         )
 
-    def add_take(self, clip: AudioClip) -> int:
-        """Append an :class:`AudioClip` take and return its 0-based take index."""
-        if not isinstance(clip, AudioClip):
+    @property
+    def is_midi(self) -> bool:
+        """True when this lane holds PatternClip (MIDI) takes."""
+        return bool(self.takes and isinstance(self.takes[0], PatternClip))
+
+    def add_take(self, clip: TakeClip) -> int:
+        """Append an :class:`AudioClip` or :class:`PatternClip` take and return its 0-based take index."""
+        if not isinstance(clip, (AudioClip, PatternClip)):
             raise TypeValidationError(
-                f"TakeLane.add_take expects an AudioClip, got {type(clip).__name__}"
+                f"TakeLane.add_take expects an AudioClip or PatternClip, got {type(clip).__name__}"
+            )
+        if self.takes and isinstance(clip, PatternClip) != isinstance(
+            self.takes[0], PatternClip
+        ):
+            raise TypeValidationError(
+                "TakeLane cannot mix AudioClip and PatternClip takes in the same lane"
             )
         self.takes.append(clip)
         return len(self.takes) - 1
@@ -183,12 +239,19 @@ class TakeLane:
                 )
         return issues
 
-    def flatten(self, timeline: Timeline | None = None) -> list[AudioClip]:
-        """Resolve active comp regions into standard non-destructive :class:`AudioClip`s.
+    def flatten(
+        self,
+        timeline: Timeline | None = None,
+        *,
+        sections: Any | None = None,
+    ) -> list[TakeClip]:
+        """Resolve active comp regions into standard non-destructive :class:`AudioClip` or :class:`PatternClip` objects.
 
-        Adjacent comp regions receive equal-power boundary crossfade ramps of
-        ``region.crossfade_ms`` (or ``default_crossfade_ms``) so playback and
-        rendering transition smoothly without clicks.
+        For audio takes, adjacent comp regions receive equal-power boundary crossfade ramps of
+        ``region.crossfade_ms`` (or ``default_crossfade_ms``). For MIDI (``PatternClip``) takes,
+        active takes are sliced to each comp region's beat span (respecting muted ``sections``)
+        while preserving ``transpose``, ``gain_db``, ``follow_chords``, ``follow_key``,
+        ``key_mode``, ``seed``, ``track_lane``, ``groove``, and ``midi_fx``.
         """
         if self.mute or not self.takes:
             return []
@@ -197,6 +260,89 @@ class TakeLane:
             [r for r in self.comp_regions if not r.mute],
             key=lambda r: (r.start_beat, r.end_beat),
         )
+        if self.is_midi:
+            if not active:
+                first = self.takes[0]
+                assert isinstance(first, PatternClip)
+                if first.mute:
+                    return []
+                unmuted_spans = _subtract_muted_section_ranges(
+                    float(first.start_beat), float(first.end_beat), sections
+                )
+                if (
+                    len(unmuted_spans) == 1
+                    and abs(unmuted_spans[0][0] - float(first.start_beat)) < 1e-9
+                    and abs(unmuted_spans[0][1] - float(first.end_beat)) < 1e-9
+                ):
+                    return [first]
+                midi_out: list[TakeClip] = []
+                for s_b, e_b in unmuted_spans:
+                    midi_out.append(
+                        PatternClip(
+                            pattern=first.pattern,
+                            start_beat=s_b,
+                            length_beats=e_b - s_b,
+                            offset_beats=float(first.offset_beats)
+                            + (s_b - float(first.start_beat)),
+                            transpose=first.transpose,
+                            gain_db=float(first.gain_db),
+                            mute=False,
+                            follow_chords=first.follow_chords,
+                            follow_key=first.follow_key,
+                            key_mode=first.key_mode,
+                            seed=first.seed,
+                            track_lane=first.track_lane,
+                            groove=first.groove,
+                            groove_amount=first.groove_amount,
+                            groove_quantize=first.groove_quantize,
+                            midi_fx=first.midi_fx,
+                        )
+                    )
+                return midi_out
+
+            midi_clips: list[TakeClip] = []
+            for region in active:
+                if not (0 <= region.take_index < len(self.takes)):
+                    raise ParameterValidationError(
+                        f"CompRegion.take_index={region.take_index} out of range "
+                        f"(TakeLane has {len(self.takes)} takes)"
+                    )
+                take = self.takes[region.take_index]
+                assert isinstance(take, PatternClip)
+                if take.mute:
+                    continue
+                span_start = max(float(region.start_beat), float(take.start_beat))
+                span_end = min(float(region.end_beat), float(take.end_beat))
+                if span_end <= span_start + 1e-9:
+                    continue
+                for s_b, e_b in _subtract_muted_section_ranges(
+                    span_start, span_end, sections
+                ):
+                    if e_b <= s_b + 1e-9:
+                        continue
+                    midi_clips.append(
+                        PatternClip(
+                            pattern=take.pattern,
+                            start_beat=s_b,
+                            length_beats=e_b - s_b,
+                            offset_beats=float(take.offset_beats)
+                            + (s_b - float(take.start_beat)),
+                            transpose=take.transpose,
+                            gain_db=float(take.gain_db) + float(region.gain_db),
+                            mute=False,
+                            follow_chords=take.follow_chords,
+                            follow_key=take.follow_key,
+                            key_mode=take.key_mode,
+                            seed=take.seed,
+                            track_lane=take.track_lane,
+                            groove=take.groove,
+                            groove_amount=take.groove_amount,
+                            groove_quantize=take.groove_quantize,
+                            midi_fx=take.midi_fx,
+                        )
+                    )
+            return midi_clips
+
         if not active:
             # Default: active take 0 if no comp regions were explicitly defined
             first = self.takes[0]
@@ -214,6 +360,7 @@ class TakeLane:
                     f"(TakeLane has {len(self.takes)} takes)"
                 )
             take = self.takes[region.take_index]
+            assert isinstance(take, AudioClip)
             if take.mute:
                 continue
             src_buf = take.source
@@ -324,6 +471,8 @@ class TakeLane:
             use_equal_power = (has_prev and prev_cf_ms > 0.0) or (
                 has_next and next_cf_ms > 0.0
             )
+            rel_b0 = max(0.0, float(region.start_beat) - float(take.start_beat))
+            rel_b1 = max(rel_b0, float(region.end_beat) - float(take.start_beat))
             clips.append(
                 AudioClip(
                     source=src_buf,
@@ -338,15 +487,55 @@ class TakeLane:
                     fade_curve="equal_power" if use_equal_power else take.fade_curve,
                     fx=take.fx,
                     fx_tail_sec=take.fx_tail_sec,
-                    gain_envelope=take.gain_envelope,
-                    pan_envelope=take.pan_envelope,
+                    gain_envelope=_slice_optional_lane(
+                        take.gain_envelope, rel_b0, rel_b1, tl
+                    ),
+                    pan_envelope=_slice_optional_lane(
+                        take.pan_envelope, rel_b0, rel_b1, tl
+                    ),
+                    pitch_envelope=_slice_optional_lane(
+                        take.pitch_envelope, rel_b0, rel_b1, tl
+                    ),
+                    fx_envelopes=_slice_optional_fx_envelopes(
+                        take.fx_envelopes, rel_b0, rel_b1, tl
+                    ),
                 )
             )
-        return clips
+        return list(clips)
 
-    def resolve_clips(self, timeline: Timeline | None = None) -> list[AudioClip]:
+    def resolve_clips(self, timeline: Timeline | None = None) -> list[TakeClip]:
         """Alias for :meth:`flatten` used during live Playlist/Session rendering."""
         return self.flatten(timeline=timeline)
+
+
+def _slice_optional_lane(
+    lane: Any | None, start_beat: float, end_beat: float, timeline: Timeline
+) -> Any | None:
+    """Slice an optional AutomationLane to ``[start_beat, end_beat]``, rebased to beat 0."""
+    if lane is None:
+        return None
+    if end_beat <= start_beat:
+        return lane
+    return lane.slice(start_beat, end_beat, timeline=timeline)
+
+
+def _slice_optional_fx_envelopes(
+    fx_envelopes: dict[int | str, dict[str, Any]] | None,
+    start_beat: float,
+    end_beat: float,
+    timeline: Timeline,
+) -> dict[int | str, dict[str, Any]] | None:
+    """Slice an optional AudioClip.fx_envelopes mapping to ``[start_beat, end_beat]``."""
+    if not fx_envelopes:
+        return None
+    out: dict[int | str, dict[str, Any]] = {}
+    for stage_key, pmap in fx_envelopes.items():
+        sliced_map = {
+            pname: _slice_optional_lane(lane, start_beat, end_beat, timeline)
+            for pname, lane in pmap.items()
+        }
+        out[stage_key] = sliced_map
+    return out
 
 
 def strip_silence(
@@ -488,6 +677,22 @@ def strip_silence(
             from vibewhl.core.playlist import _seconds_to_beats
 
             clip_beat = _seconds_to_beats(tl, base_start_sec + t0)
+        rel_b0 = t0 / tl.seconds_per_beat
+        rel_b1 = t1 / tl.seconds_per_beat
+        slice_kwargs = dict(extra_kwargs)
+        if isinstance(clip_or_buf, AudioClip):
+            slice_kwargs["gain_envelope"] = _slice_optional_lane(
+                clip_or_buf.gain_envelope, rel_b0, rel_b1, tl
+            )
+            slice_kwargs["pan_envelope"] = _slice_optional_lane(
+                clip_or_buf.pan_envelope, rel_b0, rel_b1, tl
+            )
+            slice_kwargs["pitch_envelope"] = _slice_optional_lane(
+                clip_or_buf.pitch_envelope, rel_b0, rel_b1, tl
+            )
+            slice_kwargs["fx_envelopes"] = _slice_optional_fx_envelopes(
+                clip_or_buf.fx_envelopes, rel_b0, rel_b1, tl
+            )
         out_clips.append(
             AudioClip(
                 source=src_buf,
@@ -496,7 +701,7 @@ def strip_silence(
                 trim_end_sec=trim_e,
                 fade_in_ms=float(fade_in_ms),
                 fade_out_ms=float(fade_out_ms),
-                **extra_kwargs,
+                **slice_kwargs,
             )
         )
     return out_clips
@@ -583,6 +788,22 @@ def split_on_transients(
             from vibewhl.core.playlist import _seconds_to_beats
 
             clip_beat = _seconds_to_beats(tl, base_start_sec + t0)
+        rel_b0 = t0 / tl.seconds_per_beat
+        rel_b1 = t1 / tl.seconds_per_beat
+        slice_kwargs = dict(extra_kwargs)
+        if isinstance(clip_or_buf, AudioClip):
+            slice_kwargs["gain_envelope"] = _slice_optional_lane(
+                clip_or_buf.gain_envelope, rel_b0, rel_b1, tl
+            )
+            slice_kwargs["pan_envelope"] = _slice_optional_lane(
+                clip_or_buf.pan_envelope, rel_b0, rel_b1, tl
+            )
+            slice_kwargs["pitch_envelope"] = _slice_optional_lane(
+                clip_or_buf.pitch_envelope, rel_b0, rel_b1, tl
+            )
+            slice_kwargs["fx_envelopes"] = _slice_optional_fx_envelopes(
+                clip_or_buf.fx_envelopes, rel_b0, rel_b1, tl
+            )
         slices.append(
             AudioClip(
                 source=src_buf,
@@ -592,7 +813,7 @@ def split_on_transients(
                 fade_in_ms=float(fade_in_ms),
                 fade_out_ms=float(fade_out_ms),
                 declick=bool(declick),
-                **extra_kwargs,
+                **slice_kwargs,
             )
         )
     return slices

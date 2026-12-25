@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 from bisect import bisect_right
 from collections.abc import Sequence
+from typing import Any, Literal
 
 import numpy as np
 from pydantic import BaseModel, Field, PrivateAttr, field_validator
@@ -32,6 +34,27 @@ class PitchBendEvent(BaseModel):
     bend_range: float = Field(
         default=2.0, gt=0.0, description="Synth pitch bend range in semitones"
     )
+
+
+class AftertouchEvent(BaseModel):
+    """A timed MIDI channel-pressure (aftertouch) event."""
+
+    value: int = Field(
+        ge=0, le=127, description="MIDI channel aftertouch value (0..127)"
+    )
+    beat: float = Field(ge=0.0, description="Time in beats (0-indexed)")
+    channel: int = Field(default=0, ge=0, le=15, description="MIDI channel (0..15)")
+
+
+class PolyAftertouchEvent(BaseModel):
+    """A timed MIDI polyphonic key-pressure (polytouch) event."""
+
+    note: int = Field(ge=0, le=127, description="MIDI note number (0..127)")
+    value: int = Field(
+        ge=0, le=127, description="MIDI polyphonic aftertouch value (0..127)"
+    )
+    beat: float = Field(ge=0.0, description="Time in beats (0-indexed)")
+    channel: int = Field(default=0, ge=0, le=15, description="MIDI channel (0..15)")
 
 
 def sustain_pedal_events(
@@ -110,6 +133,93 @@ def expression_swell(
             )
         )
     return events
+
+
+def _beat_times_to_tempo_points(
+    beat_times: Sequence[float],
+    *,
+    mode: Literal["step", "ramp"] = "step",
+    start_beat: float = 0.0,
+    min_bpm: float = 20.0,
+    max_bpm: float = 300.0,
+    beats_per_segment: int = 1,
+) -> list[tuple[float, float]]:
+    """Convert strictly increasing beat timestamps (seconds) into Timeline ``tempo_points``."""
+    from vibewhl.core.errors import ParameterValidationError
+
+    if mode not in ("step", "ramp"):
+        raise ParameterValidationError(
+            f"to_tempo_points() mode must be 'step' or 'ramp', got {mode!r}"
+        )
+    sb = float(start_beat)
+    if not math.isfinite(sb) or sb < 0.0:
+        raise ParameterValidationError(
+            f"start_beat must be finite and >= 0, got {start_beat!r}"
+        )
+    lo_bpm = float(min_bpm)
+    hi_bpm = float(max_bpm)
+    if (
+        not math.isfinite(lo_bpm)
+        or not math.isfinite(hi_bpm)
+        or lo_bpm <= 0.0
+        or hi_bpm < lo_bpm
+    ):
+        raise ParameterValidationError(
+            f"Invalid BPM bounds: min_bpm={min_bpm!r}, max_bpm={max_bpm!r}"
+        )
+    if (
+        isinstance(beats_per_segment, bool)
+        or not isinstance(beats_per_segment, int)
+        or beats_per_segment < 1
+    ):
+        raise ParameterValidationError(
+            f"beats_per_segment must be an int >= 1, got {beats_per_segment!r}"
+        )
+
+    times = [float(t) for t in beat_times]
+    if len(times) < 2:
+        raise ParameterValidationError(
+            f"At least 2 beat timestamps are required, got {len(times)}"
+        )
+    for idx, t in enumerate(times):
+        if not math.isfinite(t) or t < 0.0:
+            raise ParameterValidationError(
+                f"beat_times[{idx}] must be finite and >= 0, got {t!r}"
+            )
+        if idx > 0 and t <= times[idx - 1]:
+            raise ParameterValidationError(
+                f"beat_times must be strictly increasing; beat_times[{idx}]={t} <= beat_times[{idx - 1}]={times[idx - 1]}"
+            )
+
+    idxs = list(range(0, len(times), beats_per_segment))
+    if idxs[-1] != len(times) - 1:
+        idxs.append(len(times) - 1)
+
+    segments: list[tuple[float, float, float]] = []
+    if times[0] > 1e-9 and sb > 1e-9:
+        lead_bpm = float(np.clip(60.0 * sb / times[0], lo_bpm, hi_bpm))
+        segments.append((0.0, sb, lead_bpm))
+
+    for i0, i1 in itertools.pairwise(idxs):
+        db = float(i1 - i0)
+        dt = times[i1] - times[i0]
+        seg_bpm = float(np.clip(60.0 * db / dt, lo_bpm, hi_bpm))
+        segments.append((sb + float(i0), sb + float(i1), seg_bpm))
+
+    if mode == "step":
+        pts: list[tuple[float, float]] = [(segments[0][0], segments[0][2])]
+        prev_bpm = segments[0][2]
+        for b0, _, seg_bpm in segments[1:]:
+            if abs(seg_bpm - prev_bpm) > 1e-6:
+                pts.append((b0, prev_bpm))
+                pts.append((b0, seg_bpm))
+                prev_bpm = seg_bpm
+        return pts
+
+    # mode == "ramp": piecewise-linear breakpoints
+    ramp_pts: list[tuple[float, float]] = [(b0, seg_bpm) for b0, _, seg_bpm in segments]
+    ramp_pts.append((segments[-1][1], segments[-1][2]))
+    return ramp_pts
 
 
 class Timeline(BaseModel):
@@ -385,6 +495,71 @@ class Timeline(BaseModel):
 
     def seconds_to_samples(self, seconds: float) -> int:
         return round(seconds * self.sample_rate)
+
+    @classmethod
+    def from_beat_times(
+        cls,
+        beat_times: Sequence[float],
+        *,
+        mode: Literal["step", "ramp"] = "step",
+        start_beat: float = 0.0,
+        beats_per_bar: int = 4,
+        min_bpm: float = 20.0,
+        max_bpm: float = 300.0,
+        beats_per_segment: int = 1,
+        meter_map: MeterMap | None = None,
+    ) -> Timeline:
+        """Build a :class:`Timeline` whose tempo map tracks ``beat_times`` (seconds)."""
+        pts = _beat_times_to_tempo_points(
+            beat_times,
+            mode=mode,
+            start_beat=start_beat,
+            min_bpm=min_bpm,
+            max_bpm=max_bpm,
+            beats_per_segment=beats_per_segment,
+        )
+        initial_bpm = float(pts[0][1])
+        return cls(
+            bpm=initial_bpm,
+            beats_per_bar=beats_per_bar,
+            tempo_points=pts,
+            meter_map=meter_map,
+        )
+
+    @classmethod
+    def from_audio(
+        cls,
+        source: Any,
+        *,
+        mode: Literal["step", "ramp"] = "step",
+        start_beat: float = 0.0,
+        beats_per_bar: int = 4,
+        min_bpm: float = 20.0,
+        max_bpm: float = 300.0,
+        beats_per_segment: int = 1,
+        meter_map: MeterMap | None = None,
+        **detect_kwargs: Any,
+    ) -> Timeline:
+        """Detect beats from an ``AudioBuffer`` or audio path and return a beat-mapped ``Timeline``.
+
+        Lazily imports ``detect_tempo`` (and ``librosa``) per ADR 0005.
+        """
+        from vibewhl.core._hooks import get_detect_tempo_handler
+
+        res = get_detect_tempo_handler()(source, **detect_kwargs)
+        pts = res.to_tempo_points(
+            mode=mode,
+            start_beat=start_beat,
+            min_bpm=min_bpm,
+            max_bpm=max_bpm,
+            beats_per_segment=beats_per_segment,
+        )
+        return cls(
+            bpm=float(pts[0][1]),
+            beats_per_bar=beats_per_bar,
+            tempo_points=pts,
+            meter_map=meter_map,
+        )
 
     def beats_to_samples(self, beats: float) -> int:
         return self.seconds_to_samples(self.beats_to_seconds(beats))

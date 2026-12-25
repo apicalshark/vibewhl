@@ -1308,55 +1308,25 @@ class AudioBuffer:
             "target" if target is not None else "target_dbfs",
             target if target is not None else target_dbfs,
         )
-        valid_modes = ("peak", "lufs", "rms", "true_peak")
-        if mode not in valid_modes:
-            raise ParameterValidationError(
-                f"Invalid normalize mode {mode!r}; expected one of: {', '.join(valid_modes)}"
-            )
         tp_cap = (
             _validate_finite_float("max_true_peak_dbtp", max_true_peak_dbtp)
             if max_true_peak_dbtp is not None
             else None
         )
-        if self.num_samples == 0:
-            return AudioBuffer._from_trusted(self._data.copy())
-        peak = float(np.max(np.abs(self._data)))
-        if peak <= 1e-12:
-            return AudioBuffer._from_trusted(self._data.copy())
 
-        from vibewhl.core._loudness import (
-            measure_integrated_lufs_array,
-            measure_true_peak_dbtp_array,
+        from vibewhl.core._loudness import compute_normalize_gain_db_array
+
+        gain_db = compute_normalize_gain_db_array(
+            self._data,
+            eff_target,
+            self.sample_rate,
+            mode=mode,
+            max_true_peak_dbtp=tp_cap,
         )
-
-        if mode == "peak":
-            scale = float(10.0 ** (eff_target / 20.0)) / peak
-        elif mode == "rms":
-            rms = float(np.sqrt(np.mean(self._data.astype(np.float64) ** 2)))
-            if rms <= 1e-12:
-                return AudioBuffer._from_trusted(self._data.copy())
-            scale = float(10.0 ** (eff_target / 20.0)) / rms
-        elif mode == "lufs":
-            cur_lufs = measure_integrated_lufs_array(self._data, self.sample_rate)
-            if not np.isfinite(cur_lufs):
-                return AudioBuffer._from_trusted(self._data.copy())
-            scale = float(10.0 ** ((eff_target - cur_lufs) / 20.0))
-        else:  # "true_peak"
-            cur_tp = measure_true_peak_dbtp_array(
-                self._data, self.sample_rate, oversample=8, quality="VHQ"
-            )
-            if not np.isfinite(cur_tp):
-                return AudioBuffer._from_trusted(self._data.copy())
-            scale = float(10.0 ** ((eff_target - cur_tp) / 20.0))
-
+        if gain_db is None:
+            return AudioBuffer._from_trusted(self._data.copy())
+        scale = float(10.0 ** (gain_db / 20.0))
         out = (self._data.astype(np.float64) * scale).astype(np.float32)
-        if tp_cap is not None:
-            scaled_tp = measure_true_peak_dbtp_array(
-                out, self.sample_rate, oversample=8, quality="VHQ"
-            )
-            if np.isfinite(scaled_tp) and scaled_tp > tp_cap:
-                cap_scale = float(10.0 ** ((tp_cap - scaled_tp) / 20.0))
-                out = (out.astype(np.float64) * cap_scale).astype(np.float32)
         return AudioBuffer(out)
 
     def trim_silence(self, threshold_db: float = -60.0) -> AudioBuffer:

@@ -1270,6 +1270,36 @@ def _build_vibewhl_sidecar_bundle(
         safe_t = _safe_media_token(t_name)
         takes_meta: list[dict[str, Any]] = []
         for take_idx, clip in enumerate(getattr(ln, "takes", ())):
+            if isinstance(clip, PatternClip):
+                pat = clip.pattern
+                takes_meta.append(
+                    {
+                        "kind": "midi",
+                        "start_beat": float(clip.start_beat),
+                        "length_beats": None
+                        if clip.length_beats is None
+                        else float(clip.length_beats),
+                        "offset_beats": float(clip.offset_beats),
+                        "transpose": int(clip.transpose),
+                        "gain_db": float(clip.gain_db),
+                        "mute": bool(clip.mute),
+                        "follow_chords": bool(clip.follow_chords),
+                        "follow_key": bool(clip.follow_key),
+                        "key_mode": str(clip.key_mode),
+                        "seed": int(clip.seed),
+                        "track_lane": clip.track_lane,
+                        "pattern": {
+                            "name": str(pat.name),
+                            "length_beats": None
+                            if pat.length_beats is None
+                            else float(pat.length_beats),
+                            "notes": [n.model_dump() for n in pat.notes],
+                            "cc_events": [e.model_dump() for e in pat.cc_events],
+                            "pitch_bends": [e.model_dump() for e in pat.pitch_bends],
+                        },
+                    }
+                )
+                continue
             src = getattr(clip, "source", None)
             if isinstance(src, AudioBuffer):
                 audio_buf = src
@@ -1283,6 +1313,7 @@ def _build_vibewhl_sidecar_bundle(
             media_entries.append((media_rel, audio_buf))
             takes_meta.append(
                 {
+                    "kind": "audio",
                     "media_path": media_rel,
                     "start_beat": float(clip.start_beat),
                     "length_beats": None
@@ -1430,6 +1461,7 @@ def _build_vibewhl_sidecar_bundle(
                 "link_mute": bool(lg.link_mute),
                 "link_solo": bool(lg.link_solo),
                 "link_sends": bool(lg.link_sends),
+                "link_comping": bool(lg.link_comping),
                 "enabled": bool(lg.enabled),
             }
             for lg in session.link_groups.values()
@@ -1522,6 +1554,21 @@ def _serialize_sidecar_audio_clips(session: Session) -> dict[str, list[dict[str,
                 entry["pan_envelope"] = _serialize_sidecar_automation_lane(
                     clip.pan_envelope
                 )
+            if clip.pitch_envelope is not None:
+                entry["pitch_envelope"] = _serialize_sidecar_automation_lane(
+                    clip.pitch_envelope
+                )
+            if clip.fx_envelopes:
+                entry["fx_envelopes"] = [
+                    {
+                        "stage": stage_key,
+                        "params": {
+                            p_name: _serialize_sidecar_automation_lane(lane)
+                            for p_name, lane in pmap.items()
+                        },
+                    }
+                    for stage_key, pmap in clip.fx_envelopes.items()
+                ]
             entries.append(entry)
             audio_idx += 1
         if entries:
@@ -4511,9 +4558,69 @@ def import_dawproject(
 
                     for t_name, tl_data in parsed_sidecar.get("take_lanes", {}).items():
                         if t_name in session.tracks and isinstance(tl_data, dict):
-                            restored_takes: list[AudioClip] = []
+                            restored_takes: list[AudioClip | PatternClip] = []
                             for take_entry in tl_data.get("takes", []):
                                 if not isinstance(take_entry, dict):
+                                    continue
+                                if take_entry.get("kind") == "midi" and isinstance(
+                                    take_entry.get("pattern"), dict
+                                ):
+                                    p_data = take_entry["pattern"]
+                                    pat = Pattern(
+                                        name=str(p_data.get("name", "")),
+                                        notes=[
+                                            NoteEvent(**n)
+                                            for n in p_data.get("notes", [])
+                                            if isinstance(n, dict)
+                                        ],
+                                        cc_events=[
+                                            CCEvent(**c)
+                                            for c in p_data.get("cc_events", [])
+                                            if isinstance(c, dict)
+                                        ],
+                                        pitch_bends=[
+                                            PitchBendEvent(**pb)
+                                            for pb in p_data.get("pitch_bends", [])
+                                            if isinstance(pb, dict)
+                                        ],
+                                        length_beats=None
+                                        if p_data.get("length_beats") is None
+                                        else float(p_data["length_beats"]),
+                                    )
+                                    raw_km = str(take_entry.get("key_mode", "snap"))
+                                    km_val: Literal["snap", "transpose"] = (
+                                        "transpose" if raw_km == "transpose" else "snap"
+                                    )
+                                    restored_takes.append(
+                                        PatternClip(
+                                            pattern=pat,
+                                            start_beat=float(
+                                                take_entry.get("start_beat", 0.0)
+                                            ),
+                                            length_beats=None
+                                            if take_entry.get("length_beats") is None
+                                            else float(take_entry["length_beats"]),
+                                            offset_beats=float(
+                                                take_entry.get("offset_beats", 0.0)
+                                            ),
+                                            transpose=int(
+                                                take_entry.get("transpose", 0)
+                                            ),
+                                            gain_db=float(
+                                                take_entry.get("gain_db", 0.0)
+                                            ),
+                                            mute=bool(take_entry.get("mute", False)),
+                                            follow_chords=bool(
+                                                take_entry.get("follow_chords", False)
+                                            ),
+                                            follow_key=bool(
+                                                take_entry.get("follow_key", False)
+                                            ),
+                                            key_mode=km_val,
+                                            seed=int(take_entry.get("seed", 0)),
+                                            track_lane=take_entry.get("track_lane"),
+                                        )
+                                    )
                                     continue
                                 m_path = take_entry.get("media_path")
                                 if not isinstance(m_path, str) or not m_path.startswith(
@@ -4876,6 +4983,34 @@ def import_dawproject(
                                         ac_info["pan_envelope"]
                                     )
                                 )
+                            if isinstance(ac_info.get("pitch_envelope"), dict):
+                                target_ac.pitch_envelope = (
+                                    _deserialize_sidecar_automation_lane(
+                                        ac_info["pitch_envelope"]
+                                    )
+                                )
+                            if isinstance(ac_info.get("fx_envelopes"), list):
+                                restored_fx_envs: dict[int | str, dict[str, Any]] = {}
+                                for item in ac_info["fx_envelopes"]:
+                                    if (
+                                        isinstance(item, dict)
+                                        and isinstance(item.get("stage"), (int, str))
+                                        and not isinstance(item.get("stage"), bool)
+                                        and isinstance(item.get("params"), dict)
+                                    ):
+                                        p_restored = {
+                                            str(
+                                                pn
+                                            ): _deserialize_sidecar_automation_lane(
+                                                pdata
+                                            )
+                                            for pn, pdata in item["params"].items()
+                                            if isinstance(pdata, dict)
+                                        }
+                                        if p_restored:
+                                            restored_fx_envs[item["stage"]] = p_restored
+                                if restored_fx_envs:
+                                    target_ac.fx_envelopes = restored_fx_envs
                             report.add_converted(f"sidecar:audio_clip:{t_name}")
                 for lg_entry in parsed_sidecar.get("link_groups", []):
                     if isinstance(lg_entry, dict) and lg_entry.get("name"):
@@ -4895,6 +5030,7 @@ def import_dawproject(
                             link_mute=bool(lg_entry.get("link_mute", True)),
                             link_solo=bool(lg_entry.get("link_solo", True)),
                             link_sends=bool(lg_entry.get("link_sends", True)),
+                            link_comping=bool(lg_entry.get("link_comping", False)),
                             enabled=bool(lg_entry.get("enabled", True)),
                         )
                         session.link_groups[lg_obj.name] = lg_obj

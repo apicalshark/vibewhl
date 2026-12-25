@@ -7,7 +7,10 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
-from vibewhl.assembly._session_mix_helpers import _clone_clip_for_attachment
+from vibewhl.assembly._session_mix_helpers import (
+    _clone_clip_for_attachment,
+    collect_track_pattern_clips,
+)
 from vibewhl.assembly._session_models import (
     ModulationRoute,
     SendsSpec,
@@ -642,10 +645,11 @@ class _SessionTracksMixin(_SessionMixinHost):
         notes: list[NoteEvent] = []
         cc_events: list[CCEvent] = []
         pitch_bends: list[PitchBendEvent] = []
-        for pc in self._merged_clips(track):
+        for pc in collect_track_pattern_clips(
+            self._merged_clips(track), self.playlist, track.name, tl
+        ):
             if (
-                not isinstance(pc, PatternClip)
-                or pc.mute
+                pc.mute
                 or float(pc.start_beat) >= limit
                 or not sections.has_unmuted_overlap(
                     float(pc.start_beat), min(float(pc.end_beat), limit)
@@ -706,7 +710,9 @@ class _SessionTracksMixin(_SessionMixinHost):
         import vibewhl.assembly._session_mix_helpers as _mix_h
 
         clips = self._merged_clips(track)
-        pattern_clips = [c for c in clips if isinstance(c, PatternClip)]
+        pattern_clips = collect_track_pattern_clips(
+            clips, self.playlist, track.name, tl
+        )
         audio_clips = _mix_h.collect_track_audio_clips(
             clips, self.playlist, track.name, tl
         )

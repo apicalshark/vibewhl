@@ -1410,3 +1410,107 @@ def quantize_audio_warp_markers(
     end_beat = max(markers[-1].dest_beat + min_step_beat, total_beats)
     markers.append(WarpMarker(round(dur_sec, 6), round(end_beat, 6)))
     return markers
+
+
+def pitch_shift_buffer_curve(
+    buf: AudioBuffer,
+    semitones_curve: np.ndarray,
+    *,
+    warp_mode: str = "complex",
+    formant_shift: float | None = None,
+) -> AudioBuffer:
+    """Apply a continuous per-sample pitch curve (in semitones) to ``buf``.
+
+    - When ``warp_mode == "repitch"``, performs phase-integrated varispeed
+      resampling so instantaneous pitch tracks ``2 ** (semitones / 12)``.
+    - For all elastic warp modes (``"beats"``, ``"tones"``, ``"texture"``,
+      ``"complex"``, ``"complex_pro"``), performs duration-preserving
+      Hann overlap-add pitch shifting via :func:`pitch_shift_buffer`.
+    """
+    n = buf.num_samples
+    if n == 0:
+        return AudioBuffer.silence(0)
+    mode = validate_warp_mode(warp_mode)
+    curve = np.asarray(semitones_curve, dtype=np.float64).reshape(-1)
+    if curve.size != n:
+        if curve.size == 0:
+            return AudioBuffer(buf.data.copy())
+        x_old = np.linspace(0.0, float(n - 1), num=curve.size, dtype=np.float64)
+        x_new = np.arange(n, dtype=np.float64)
+        curve = np.interp(x_new, x_old, curve)
+    if not np.all(np.isfinite(curve)):
+        curve = np.nan_to_num(curve, nan=0.0, posinf=0.0, neginf=0.0)
+    if float(np.max(np.abs(curve))) < 1e-4 and formant_shift is None:
+        return AudioBuffer(buf.data.copy())
+
+    if mode == "repitch":
+        rates = np.power(2.0, np.clip(curve, -36.0, 36.0) / 12.0)
+        pos = np.cumsum(rates) - rates[0]
+        idx = np.arange(n, dtype=np.float64)
+        out = np.empty((2, n), dtype=np.float32)
+        out[0] = np.interp(
+            pos, idx, buf.data[0].astype(np.float64), left=0.0, right=0.0
+        )
+        out[1] = np.interp(
+            pos, idx, buf.data[1].astype(np.float64), left=0.0, right=0.0
+        )
+        return AudioBuffer._from_trusted(out)
+
+    # Constant-curve fast path for elastic modes
+    if float(np.ptp(curve)) < 1e-3:
+        return pitch_shift_buffer(
+            buf,
+            float(np.mean(curve)),
+            formant_shift=formant_shift,
+            warp_mode=mode,
+        ).pad_or_trim(n)
+
+    # Duration-preserving Hann overlap-add pitch shifting for time-varying curves
+    block_size = min(4096, max(512, n))
+    if n <= block_size:
+        return pitch_shift_buffer(
+            buf,
+            float(np.mean(curve)),
+            formant_shift=formant_shift,
+            warp_mode=mode,
+        ).pad_or_trim(n)
+
+    hop = max(256, block_size // 2)
+    win = np.hanning(block_size).astype(np.float32)
+    out_acc = np.zeros((2, n), dtype=np.float32)
+    win_acc = np.zeros(n, dtype=np.float32)
+
+    starts = list(range(0, max(1, n - block_size + 1), hop))
+    if starts[-1] + block_size < n:
+        starts.append(n - block_size)
+
+    for s0 in starts:
+        s1 = min(n, s0 + block_size)
+        blk_len = s1 - s0
+        local_semi = float(np.mean(curve[s0:s1]))
+        blk = buf.data[:, s0:s1]
+        if abs(local_semi) < 1e-4 and formant_shift is None:
+            shifted = blk
+        else:
+            shifted = (
+                pitch_shift_buffer(
+                    AudioBuffer._from_trusted(blk.copy()),
+                    local_semi,
+                    formant_shift=formant_shift,
+                    warp_mode=mode,
+                )
+                .pad_or_trim(blk_len)
+                .data
+            )
+        w = win if blk_len == block_size else np.hanning(blk_len).astype(np.float32)
+        out_acc[:, s0:s1] += shifted * w[np.newaxis, :]
+        win_acc[s0:s1] += w
+
+    # Ensure boundary samples (where Hann window hits 0) stay clean
+    safe_win = np.where(win_acc > 1e-5, win_acc, 1.0)
+    out_acc /= safe_win[np.newaxis, :]
+    if win_acc[0] <= 1e-5:
+        out_acc[:, 0] = buf.data[:, 0]
+    if win_acc[-1] <= 1e-5:
+        out_acc[:, -1] = buf.data[:, -1]
+    return AudioBuffer._from_trusted(out_acc.astype(np.float32, copy=False))

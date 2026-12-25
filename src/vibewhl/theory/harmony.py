@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from vibewhl.theory._suggestions import format_unknown_name_error
@@ -434,6 +434,166 @@ class Chord:
         if include_octave:
             notes.append(root + 12)
         return notes
+
+    @classmethod
+    def identify(
+        cls,
+        pitch_classes: Iterable[int | str],
+        bass_pc: int | str | None = None,
+        weights: Sequence[float] | Mapping[int, float] | None = None,
+        *,
+        qualities: Sequence[str] | None = None,
+    ) -> Chord | None:
+        """Identify the best-matching :class:`Chord` from pitch classes and optional weights.
+
+        Scores canonical templates from :data:`CHORD_INTERVALS`, preferring simpler
+        qualities on ties, and emits a slash bass when ``bass_pc`` differs from the
+        detected root. Returns ``None`` when ``pitch_classes`` is empty or has zero
+        total weight.
+        """
+        pc_names = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+        default_qualities: tuple[str, ...] = (
+            "",
+            "m",
+            "dim",
+            "aug",
+            "sus4",
+            "sus2",
+            "5",
+            "7",
+            "maj7",
+            "m7",
+            "dim7",
+            "m7b5",
+            "mMaj7",
+            "6",
+            "m6",
+            "7sus4",
+            "add9",
+            "madd9",
+            "9",
+            "maj9",
+            "m9",
+            "aug7",
+            "augM7",
+            "6/9",
+            "11",
+            "maj11",
+            "m11",
+            "13",
+            "maj13",
+            "m13",
+        )
+        cand_qualities = (
+            tuple(q for q in qualities if q in CHORD_INTERVALS)
+            if qualities is not None
+            else default_qualities
+        )
+        if not cand_qualities:
+            return None
+
+        w = [0.0] * 12
+        pcs_list = list(pitch_classes)
+
+        def _to_pc(val: int | str) -> int:
+            if isinstance(val, str):
+                s = val.strip()
+                if s and s[-1].isdigit():
+                    return note_to_midi(s) % 12
+                return pitch_class(s)
+            return int(val) % 12
+
+        if weights is None:
+            for item in pcs_list:
+                w[_to_pc(item)] += 1.0
+        elif isinstance(weights, Mapping):
+            if pcs_list:
+                for item in pcs_list:
+                    pc = _to_pc(item)
+                    val = float(weights.get(pc, weights.get(item, 0.0)))  # type: ignore[arg-type]
+                    if val > 0.0:
+                        w[pc] += val
+            else:
+                for k, v in weights.items():
+                    val = float(v)
+                    if val > 0.0:
+                        w[int(k) % 12] += val
+        else:
+            w_seq = [float(x) for x in weights]
+            if len(w_seq) == 12 and (not pcs_list or len(pcs_list) != 12):
+                for pc, val in enumerate(w_seq):
+                    if val > 0.0:
+                        w[pc] += val
+            elif len(w_seq) == len(pcs_list):
+                for item, val in zip(pcs_list, w_seq, strict=False):
+                    if val > 0.0:
+                        w[_to_pc(item)] += val
+            elif len(w_seq) == 12:
+                for pc, val in enumerate(w_seq):
+                    if val > 0.0:
+                        w[pc] += val
+            else:
+                for item in pcs_list:
+                    w[_to_pc(item)] += 1.0
+
+        total = sum(w)
+        if total <= 1e-12:
+            return None
+        w_norm = [v / total for v in w]
+
+        eff_bass: int | None = None
+        if bass_pc is not None:
+            eff_bass = _to_pc(bass_pc)
+
+        best_score = -1e9
+        best_root = 0
+        best_qual = cand_qualities[0]
+
+        for q_rank, qual in enumerate(cand_qualities):
+            intervals = CHORD_INTERVALS[qual]
+            rel_pcs = tuple(dict.fromkeys(iv % 12 for iv in intervals))
+            n_tones = len(rel_pcs)
+            for root_pc in range(12):
+                tpl = {(root_pc + iv) % 12 for iv in rel_pcs}
+                in_weight = sum(w_norm[pc] for pc in tpl)
+                out_weight = 1.0 - in_weight
+                present_ratio = sum(1 for pc in tpl if w_norm[pc] > 1e-6) / float(
+                    n_tones
+                )
+                root_bonus = 0.05 if w_norm[root_pc] > 1e-6 else -0.15
+                bass_bonus = 0.0
+                if eff_bass is not None:
+                    if eff_bass == root_pc:
+                        bass_bonus = 0.08
+                    elif eff_bass in tpl:
+                        bass_bonus = 0.03
+                    else:
+                        bass_bonus = -0.04
+                score = (
+                    in_weight
+                    + 0.5 * present_ratio
+                    - 0.5 * out_weight
+                    + root_bonus
+                    + bass_bonus
+                    - 0.005 * float(n_tones)
+                    - 1e-4 * float(q_rank)
+                )
+                if score > best_score:
+                    best_score = score
+                    best_root = root_pc
+                    best_qual = qual
+
+        final_bass = eff_bass if eff_bass is not None else best_root
+        sym = f"{pc_names[best_root]}{best_qual}"
+        if final_bass != best_root:
+            sym = f"{sym}/{pc_names[final_bass]}"
+        return cls(
+            symbol=sym,
+            root_pc=best_root,
+            quality=best_qual,
+            intervals=CHORD_INTERVALS[best_qual],
+            bass_pc=final_bass,
+        )
 
 
 @dataclass(frozen=True)
