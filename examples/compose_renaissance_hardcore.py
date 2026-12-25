@@ -22,6 +22,7 @@ Run (from the repository root):
 
 from __future__ import annotations
 
+import gc
 import sys
 from pathlib import Path
 
@@ -47,6 +48,7 @@ from vibewhl import (
     note_to_midi,
     voice_lead,
 )
+from vibewhl.assembly import RenderTask, render_tasks_parallel
 from vibewhl.assets import ensure_soundfont
 from vibewhl.core.timeline import sustain_pedal_events
 from vibewhl.fx.effects import stutter_glitch, trance_gate
@@ -57,6 +59,7 @@ from vibewhl.instruments.foley import (
     white_noise_riser,
 )
 from vibewhl.instruments.sample_library import load_sample
+from vibewhl.instruments.sfz import clear_sfz_caches
 
 # ---------------------------------------------------------------------------
 # Global Musical Constants
@@ -1525,7 +1528,7 @@ def build_all_parts(chords: list[Chord], tl: Timeline) -> dict[str, object]:
                         pitch=pad,
                         start_beat=t0 + 3.0 + idx * 0.125,
                         duration_beats=0.12,
-                        velocity=114 + idx * 2,
+                        velocity=min(127, 114 + idx * 2),
                     )
                 )
 
@@ -2230,170 +2233,16 @@ def main() -> None:
         }
     )
 
-    # 3. Render Dry Stems
-    print("[Compose] Rendering Lead Grand Piano (Strict Grid + Rubato Bridge)...")
-    piano_strict_buf = sfz_piano.render(
-        parts["piano_strict"],
-        timeline=tl,
-        duration_seconds=dur_sec,
-        tail_seconds=1.5,
-        gain=0.92,
+    # 3. Render All Dry Stems via Unified Parallel Render Path
+    #    - 10 SoundFont (MeltySynth) stems fan out across spawn worker processes
+    #    - 2 SFZ pianos + 2 DrumKit stems render concurrently in worker threads
+    #    - 4 Faust Synth stems execute safely on the main thread overlapping SF2
+    print(
+        "[Compose] Rendering Piano, Orchestra (SF2), Synths (Faust), and Drums in parallel..."
     )
     bridge_cc = sustain_pedal_events(
         parts["piano_bridge_pedal_beats"], release_gap_beats=0.06
     )
-    piano_bridge_buf = sfz_piano.render(
-        parts["piano_bridge"],
-        timeline=tl,
-        duration_seconds=dur_sec,
-        cc_events=bridge_cc,
-        tail_seconds=1.5,
-        gain=0.88,
-    )
-
-    # Apply Heuristic #2: Dynamic EQ cutting < 130 Hz on strict piano during Drop sections so Kick/Sub dominate!
-    piano_strict_buf = FXChain().highpass(130.0).process(piano_strict_buf)
-    # Apply OTT upward compression (lomm) + 3kHz-8kHz presence boost on strict piano for rhythm-game virtuoso bite
-    piano_strict_buf = (
-        FXChain()
-        .lomm(mix=0.42, low_hz=220.0, high_hz=2800.0, up_ratio=3.5, down_ratio=3.0)
-        .peak_eq(4200.0, gain_db=2.8, q=0.9)
-        .high_shelf(7500.0, gain_db=1.8)
-        .process(piano_strict_buf)
-    )
-    # Hard Silence gaps on piano_strict (Intro 7.5-8.0, Verse 23.5-24.0, Build2 67.0-68.0)
-    piano_strict_buf = apply_silence_window(piano_strict_buf, tl, b(7, 3.5), b(8, 0.0))
-    piano_strict_buf = apply_silence_window(
-        piano_strict_buf, tl, b(23, 3.5), b(24, 0.0)
-    )
-    piano_strict_buf = apply_silence_window(
-        piano_strict_buf, tl, b(67, 3.0), b(68, 0.0)
-    )
-
-    print(
-        "[Compose] Rendering Orchestral Section (Strings, Solo Violin, Cello, Brass, Choir, Bells, Timpani)..."
-    )
-    str_legato_buf = sf2.render(
-        parts["strings_legato"],
-        timeline=tl,
-        duration_seconds=dur_sec,
-        programs={0: 48},
-        gain=0.72,
-    )
-    str_spic_buf = sf2.render(
-        parts["strings_spiccato"],
-        timeline=tl,
-        duration_seconds=dur_sec,
-        programs={0: 48},
-        gain=0.70,
-    )
-    str_trem_buf = sf2.render(
-        parts["strings_tremolo"],
-        timeline=tl,
-        duration_seconds=dur_sec,
-        programs={0: 44},
-        gain=0.72,
-    )
-    solo_vln_buf = sf2.render(
-        parts["solo_violin"],
-        timeline=tl,
-        duration_seconds=dur_sec,
-        programs={0: 40},
-        gain=0.75,
-    )
-    cello_buf = sf2.render(
-        parts["cello_bass"],
-        timeline=tl,
-        duration_seconds=dur_sec,
-        programs={0: 42},
-        gain=0.76,
-    )
-    brass_buf = sf2.render(
-        parts["brass_sfz"],
-        timeline=tl,
-        duration_seconds=dur_sec,
-        programs={0: 61},
-        gain=0.74,
-    )
-    choir_sf2_buf = sf2.render(
-        parts["choir_notes"],
-        timeline=tl,
-        duration_seconds=dur_sec,
-        programs={0: 52},
-        gain=0.68,
-    )
-    bells_buf = sf2.render(
-        parts["tubular_bells"],
-        timeline=tl,
-        duration_seconds=dur_sec,
-        programs={0: 14},
-        gain=0.80,
-    )
-    timpani_buf = sf2.render(
-        parts["timpani_notes"],
-        timeline=tl,
-        duration_seconds=dur_sec,
-        programs={0: 47},
-        gain=0.85,
-    )
-    orch_hit_buf = sf2.render(
-        parts["orch_hits"],
-        timeline=tl,
-        duration_seconds=dur_sec,
-        programs={0: 55},
-        gain=0.85,
-    )
-
-    # Apply Silence windows to orchestral stems that shouldn't bleed into hard cuts
-    for name_buf_ref in [
-        str_legato_buf,
-        str_spic_buf,
-        str_trem_buf,
-        brass_buf,
-        choir_sf2_buf,
-        timpani_buf,
-    ]:
-        pass  # handled cleanly on the bus via automated silence + hard mute below
-
-    print(
-        "[Compose] Rendering Synths & Layered Bass (Supersaw, Sub Bass, Reese Bass, 32nd Trance Arp)..."
-    )
-    supersaw_buf = Synth("lynx_supersaw", num_voices=10).render(
-        parts["supersaw_notes"], timeline=tl, duration_seconds=dur_sec
-    )
-    # EQ Pocket at 2kHz-4kHz so Lead Piano attack slices cleanly through the Supersaw wall!
-    supersaw_buf = (
-        FXChain()
-        .highpass(180.0)
-        .peak_eq(3000.0, gain_db=-4.0, q=1.1)
-        .stereo_width(1.35)
-        .process(supersaw_buf)
-    )
-
-    sub_bass_buf = Synth("sub_bass", num_voices=4).render(
-        parts["sub_bass_notes"], timeline=tl, duration_seconds=dur_sec
-    )
-    sub_bass_buf = FXChain().lowpass(105.0).mono_below(120.0).process(sub_bass_buf)
-
-    reese_bass_buf = Synth("lynx_reese", num_voices=6).render(
-        parts["reese_bass_notes"], timeline=tl, duration_seconds=dur_sec
-    )
-    reese_bass_buf = (
-        FXChain()
-        .highpass(95.0)
-        .lowpass(1200.0)
-        .saturate(drive_db=5.5)
-        .chorus(rate_hz=0.8, depth=0.35, mix=0.32)
-        .process(reese_bass_buf)
-    )
-
-    trance_arp_raw = Synth("arp_pluck", num_voices=8).render(
-        parts["trance_arp_notes"], timeline=tl, duration_seconds=dur_sec
-    )
-    trance_arp_buf = trance_gate(
-        trance_arp_raw, bpm=BPM, note="32n", duty=0.52, depth=0.92
-    )
-    # In Bridge (Bars 48-55), filter the trance pulse low & dark; open it in Chorus/Climax!
     trance_lpf_lane = AutomationLane.from_pairs(
         [
             (0.0, 4200.0),
@@ -2403,33 +2252,6 @@ def main() -> None:
         ],
         curve="smooth",
     )
-    trance_arp_buf = (
-        FXChain()
-        .highpass(240.0)
-        .automated_filter(
-            mode="lowpass", cutoff_lane=trance_lpf_lane, timeline=tl, q=1.1
-        )
-        .process(trance_arp_buf)
-    )
-
-    print("[Compose] Rendering Hardcore Kick & Breakbeat Kit...")
-    kick_buf = kick_kit.render(
-        parts["kick_notes"], timeline=tl, duration_seconds=dur_sec
-    )
-    kick_buf = FXChain().mono_below(120.0).saturate(drive_db=3.0).process(kick_buf)
-
-    kit_buf = break_kit.render(
-        parts["kit_notes"], timeline=tl, duration_seconds=dur_sec
-    )
-    kit_buf = (
-        FXChain()
-        .highpass(150.0)
-        .transient_shaper(attack=0.32, sustain=-0.12)
-        .high_shelf(9500.0, gain_db=-1.5)  # Tame cymbal white-noise shimmer
-        .lowpass(13500.0)  # Silky HF ceiling
-        .process(kit_buf)
-    )
-    # Verse 1 Build-up Drum HPF Sweep (Bars 22-23 -> 600 Hz)
     drum_hpf_lane = AutomationLane.from_pairs(
         [
             (0.0, 150.0),
@@ -2439,63 +2261,288 @@ def main() -> None:
         ],
         curve="linear",
     )
-    kit_buf = (
-        FXChain()
-        .automated_filter(
-            mode="highpass", cutoff_lane=drum_hpf_lane, timeline=tl, q=1.0
-        )
-        .process(kit_buf)
-    )
 
-    # Apply 1/32 Buffer Stutter Glitch on Climax transition fills (Bar 75 beat 3.5 & Bar 83 beat 3.5)!
-    kit_buf = stutter_glitch(
-        kit_buf,
-        start_beat=b(75, 3.5),
-        duration_beats=0.5,
-        timeline=tl,
-        slice_note="32n",
-        bits=10.0,
-        sample_rate_div=2,
-        mix=0.9,
-    )
-    kit_buf = stutter_glitch(
-        kit_buf,
-        start_beat=b(83, 3.5),
-        duration_beats=0.5,
-        timeline=tl,
-        slice_note="32n",
-        bits=10.0,
-        sample_rate_div=2,
-        mix=0.9,
-    )
-
-    # Enforce razor-sharp hard-mute cuts on drums, bass, synths at section climaxes!
-    for buf_name, target_buf in [
-        ("kick", kick_buf),
-        ("kit", kit_buf),
-        ("sub", sub_bass_buf),
-        ("reese", reese_bass_buf),
-        ("supersaw", supersaw_buf),
-        ("trance", trance_arp_buf),
-    ]:
-        target_buf = apply_silence_window(target_buf, tl, b(23, 3.5), b(24, 0.0))
-        target_buf = apply_silence_window(target_buf, tl, b(67, 3.0), b(68, 0.0))
-        # Cut electronic stems cleanly after Bar 91 Beat 2 so natural piano/hall tail fades to black!
-        target_buf = apply_silence_window(
-            target_buf, tl, b(OUTRO_HIT_BAR, 1.5), b(TOTAL_BARS, 0.0), fade_ms=80.0
+    def _post_piano_strict(buf: AudioBuffer) -> AudioBuffer:
+        buf = FXChain().highpass(130.0).process(buf)
+        buf = (
+            FXChain()
+            .lomm(mix=0.42, low_hz=220.0, high_hz=2800.0, up_ratio=3.5, down_ratio=3.0)
+            .peak_eq(4200.0, gain_db=2.8, q=0.9)
+            .high_shelf(7500.0, gain_db=1.8)
+            .process(buf)
         )
-        if buf_name == "kick":
-            kick_buf = target_buf
-        elif buf_name == "kit":
-            kit_buf = target_buf
-        elif buf_name == "sub":
-            sub_bass_buf = target_buf
-        elif buf_name == "reese":
-            reese_bass_buf = target_buf
-        elif buf_name == "supersaw":
-            supersaw_buf = target_buf
-        elif buf_name == "trance":
-            trance_arp_buf = target_buf
+        buf = apply_silence_window(buf, tl, b(7, 3.5), b(8, 0.0))
+        buf = apply_silence_window(buf, tl, b(23, 3.5), b(24, 0.0))
+        return apply_silence_window(buf, tl, b(67, 3.0), b(68, 0.0))
+
+    def _apply_electronic_cuts(buf: AudioBuffer) -> AudioBuffer:
+        buf = apply_silence_window(buf, tl, b(23, 3.5), b(24, 0.0))
+        buf = apply_silence_window(buf, tl, b(67, 3.0), b(68, 0.0))
+        return apply_silence_window(
+            buf, tl, b(OUTRO_HIT_BAR, 1.5), b(TOTAL_BARS, 0.0), fade_ms=80.0
+        )
+
+    def _post_kit(buf: AudioBuffer) -> AudioBuffer:
+        buf = (
+            FXChain()
+            .highpass(150.0)
+            .transient_shaper(attack=0.32, sustain=-0.12)
+            .high_shelf(9500.0, gain_db=-1.5)
+            .lowpass(13500.0)
+            .process(buf)
+        )
+        buf = (
+            FXChain()
+            .automated_filter(
+                mode="highpass", cutoff_lane=drum_hpf_lane, timeline=tl, q=1.0
+            )
+            .process(buf)
+        )
+        buf = stutter_glitch(
+            buf,
+            start_beat=b(75, 3.5),
+            duration_beats=0.5,
+            timeline=tl,
+            slice_note="32n",
+            bits=10.0,
+            sample_rate_div=2,
+            mix=0.9,
+        )
+        buf = stutter_glitch(
+            buf,
+            start_beat=b(83, 3.5),
+            duration_beats=0.5,
+            timeline=tl,
+            slice_note="32n",
+            bits=10.0,
+            sample_rate_div=2,
+            mix=0.9,
+        )
+        return _apply_electronic_cuts(buf)
+
+    stem_tasks = [
+        RenderTask(
+            name="piano_strict",
+            instrument=sfz_piano,
+            notes=parts["piano_strict"],
+            render_kwargs={
+                "timeline": tl,
+                "duration_seconds": dur_sec,
+                "tail_seconds": 1.5,
+                "gain": 0.92,
+            },
+            postprocess=_post_piano_strict,
+        ),
+        RenderTask(
+            name="piano_bridge",
+            instrument=sfz_piano,
+            notes=parts["piano_bridge"],
+            render_kwargs={
+                "timeline": tl,
+                "duration_seconds": dur_sec,
+                "cc_events": bridge_cc,
+                "tail_seconds": 1.5,
+                "gain": 0.88,
+            },
+        ),
+        RenderTask(
+            name="str_legato",
+            instrument=sf2,
+            notes=parts["strings_legato"],
+            render_kwargs={
+                "timeline": tl,
+                "duration_seconds": dur_sec,
+                "programs": {0: 48},
+                "gain": 0.72,
+            },
+        ),
+        RenderTask(
+            name="str_spic",
+            instrument=sf2,
+            notes=parts["strings_spiccato"],
+            render_kwargs={
+                "timeline": tl,
+                "duration_seconds": dur_sec,
+                "programs": {0: 48},
+                "gain": 0.70,
+            },
+        ),
+        RenderTask(
+            name="str_trem",
+            instrument=sf2,
+            notes=parts["strings_tremolo"],
+            render_kwargs={
+                "timeline": tl,
+                "duration_seconds": dur_sec,
+                "programs": {0: 44},
+                "gain": 0.72,
+            },
+        ),
+        RenderTask(
+            name="solo_vln",
+            instrument=sf2,
+            notes=parts["solo_violin"],
+            render_kwargs={
+                "timeline": tl,
+                "duration_seconds": dur_sec,
+                "programs": {0: 40},
+                "gain": 0.75,
+            },
+        ),
+        RenderTask(
+            name="cello",
+            instrument=sf2,
+            notes=parts["cello_bass"],
+            render_kwargs={
+                "timeline": tl,
+                "duration_seconds": dur_sec,
+                "programs": {0: 42},
+                "gain": 0.76,
+            },
+        ),
+        RenderTask(
+            name="brass",
+            instrument=sf2,
+            notes=parts["brass_sfz"],
+            render_kwargs={
+                "timeline": tl,
+                "duration_seconds": dur_sec,
+                "programs": {0: 61},
+                "gain": 0.74,
+            },
+        ),
+        RenderTask(
+            name="choir_sf2",
+            instrument=sf2,
+            notes=parts["choir_notes"],
+            render_kwargs={
+                "timeline": tl,
+                "duration_seconds": dur_sec,
+                "programs": {0: 52},
+                "gain": 0.68,
+            },
+        ),
+        RenderTask(
+            name="bells",
+            instrument=sf2,
+            notes=parts["tubular_bells"],
+            render_kwargs={
+                "timeline": tl,
+                "duration_seconds": dur_sec,
+                "programs": {0: 14},
+                "gain": 0.80,
+            },
+        ),
+        RenderTask(
+            name="timpani",
+            instrument=sf2,
+            notes=parts["timpani_notes"],
+            render_kwargs={
+                "timeline": tl,
+                "duration_seconds": dur_sec,
+                "programs": {0: 47},
+                "gain": 0.85,
+            },
+        ),
+        RenderTask(
+            name="orch_hit",
+            instrument=sf2,
+            notes=parts["orch_hits"],
+            render_kwargs={
+                "timeline": tl,
+                "duration_seconds": dur_sec,
+                "programs": {0: 55},
+                "gain": 0.85,
+            },
+        ),
+        RenderTask(
+            name="supersaw",
+            instrument=Synth("lynx_supersaw", num_voices=10),
+            notes=parts["supersaw_notes"],
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+            postprocess=lambda b_in: _apply_electronic_cuts(
+                FXChain()
+                .highpass(180.0)
+                .peak_eq(3000.0, gain_db=-4.0, q=1.1)
+                .stereo_width(1.35)
+                .process(b_in)
+            ),
+        ),
+        RenderTask(
+            name="sub_bass",
+            instrument=Synth("sub_bass", num_voices=4),
+            notes=parts["sub_bass_notes"],
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+            postprocess=lambda b_in: _apply_electronic_cuts(
+                FXChain().lowpass(105.0).mono_below(120.0).process(b_in)
+            ),
+        ),
+        RenderTask(
+            name="reese_bass",
+            instrument=Synth("lynx_reese", num_voices=6),
+            notes=parts["reese_bass_notes"],
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+            postprocess=lambda b_in: _apply_electronic_cuts(
+                FXChain()
+                .highpass(95.0)
+                .lowpass(1200.0)
+                .saturate(drive_db=5.5)
+                .chorus(rate_hz=0.8, depth=0.35, mix=0.32)
+                .process(b_in)
+            ),
+        ),
+        RenderTask(
+            name="trance_arp",
+            instrument=Synth("arp_pluck", num_voices=8),
+            notes=parts["trance_arp_notes"],
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+            postprocess=lambda b_in: _apply_electronic_cuts(
+                FXChain()
+                .highpass(240.0)
+                .automated_filter(
+                    mode="lowpass", cutoff_lane=trance_lpf_lane, timeline=tl, q=1.1
+                )
+                .process(trance_gate(b_in, bpm=BPM, note="32n", duty=0.52, depth=0.92))
+            ),
+        ),
+        RenderTask(
+            name="kick",
+            instrument=kick_kit,
+            notes=parts["kick_notes"],
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+            postprocess=lambda b_in: _apply_electronic_cuts(
+                FXChain().mono_below(120.0).saturate(drive_db=3.0).process(b_in)
+            ),
+        ),
+        RenderTask(
+            name="kit",
+            instrument=break_kit,
+            notes=parts["kit_notes"],
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+            postprocess=_post_kit,
+        ),
+    ]
+    stems = render_tasks_parallel(stem_tasks)
+    clear_sfz_caches()
+    piano_strict_buf = stems.pop("piano_strict")
+    piano_bridge_buf = stems.pop("piano_bridge")
+    str_legato_buf = stems.pop("str_legato")
+    str_spic_buf = stems.pop("str_spic")
+    str_trem_buf = stems.pop("str_trem")
+    solo_vln_buf = stems.pop("solo_vln")
+    cello_buf = stems.pop("cello")
+    brass_buf = stems.pop("brass")
+    choir_sf2_buf = stems.pop("choir_sf2")
+    bells_buf = stems.pop("bells")
+    timpani_buf = stems.pop("timpani")
+    orch_hit_buf = stems.pop("orch_hit")
+    supersaw_buf = stems.pop("supersaw")
+    sub_bass_buf = stems.pop("sub_bass")
+    reese_bass_buf = stems.pop("reese_bass")
+    trance_arp_buf = stems.pop("trance_arp")
+    kick_buf = stems.pop("kick")
+    kit_buf = stems.pop("kit")
+    del stems, stem_tasks
 
     # -----------------------------------------------------------------------
     # 4. Studio Console Routing: Buses, Abbey Road Auxes, Automation, Sidechain
@@ -2749,6 +2796,27 @@ def main() -> None:
         .high_shelf(10000.0, gain_db=-1.2)  # Keep cymbals metallic & silky without hiss
     )
 
+    del (
+        piano_strict_buf,
+        piano_bridge_buf,
+        str_legato_buf,
+        str_spic_buf,
+        str_trem_buf,
+        solo_vln_buf,
+        cello_buf,
+        brass_buf,
+        choir_sf2_buf,
+        bells_buf,
+        timpani_buf,
+        orch_hit_buf,
+        supersaw_buf,
+        sub_bass_buf,
+        reese_bass_buf,
+        trance_arp_buf,
+        kick_buf,
+        kit_buf,
+    )
+    gc.collect()
     print(
         "[Compose] Mixing & Mastering via DawDreamer + Pedalboard Brickwall Limiter..."
     )

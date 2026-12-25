@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import contextlib
-import importlib
-import sys
-import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, cast
 
+from vibewhl.assembly._parallel_render import (
+    ensure_dawdreamer_preloaded,
+    object_requires_main_thread,
+    single_threaded_blas_guard,
+)
 from vibewhl.assembly._session_freeze import track_freeze_fingerprint
 from vibewhl.assembly._session_mix_helpers import (
     apply_mute_gate_helper,
@@ -24,15 +25,6 @@ if TYPE_CHECKING:
     from vibewhl.assembly.session import Session
     from vibewhl.core.timeline import Timeline
 
-_FAUST_MODULES = frozenset(
-    {
-        "vibewhl.instruments.faust_synths",
-        "vibewhl.instruments.faust_sfx",
-        "vibewhl.instruments.parameterized_synths",
-        "vibewhl.instruments.electric_piano",
-        "vibewhl.instruments.physical_synth",
-    }
-)
 _FAUST_FX_MODULES = frozenset(
     {
         "vibewhl.fx.reverb",
@@ -44,28 +36,7 @@ _FAUST_FX_MODULES = frozenset(
 
 
 def _obj_uses_dawdreamer(obj: Any, _seen: set[int] | None = None) -> bool:
-    if obj is None:
-        return False
-    oid = id(obj)
-    if _seen is None:
-        _seen = set()
-    if oid in _seen:
-        return False
-    _seen.add(oid)
-    if any(cls.__module__ in _FAUST_MODULES for cls in type(obj).__mro__):
-        return True
-    for attr in ("instrument", "_synth", "_inner"):
-        sub = getattr(obj, attr, None)
-        if sub is not None and _obj_uses_dawdreamer(sub, _seen):
-            return True
-    for attr in ("layers", "instruments", "children"):
-        sub = getattr(obj, attr, None)
-        if isinstance(sub, (list, tuple)):
-            for item in sub:
-                inst = getattr(item, "instrument", item)
-                if _obj_uses_dawdreamer(inst, _seen):
-                    return True
-    return False
+    return object_requires_main_thread(obj, _seen)
 
 
 def _fx_uses_dawdreamer(fx: Any) -> bool:
@@ -100,12 +71,7 @@ def node_uses_dawdreamer(
 
 def ensure_dawdreamer_on_main_thread() -> None:
     """Preload dawdreamer on the main thread before spawning worker threads (ADR 0005/JUCE)."""
-    if (
-        "dawdreamer" not in sys.modules
-        and threading.current_thread() is threading.main_thread()
-    ):
-        with contextlib.suppress(ImportError):
-            importlib.import_module("dawdreamer")
+    ensure_dawdreamer_preloaded()
 
 
 def execute_wave_jobs(
@@ -120,11 +86,13 @@ def execute_wave_jobs(
         ensure_dawdreamer_on_main_thread()
         if executor is None:
             executor = ThreadPoolExecutor(max_workers=max_workers)
-        futs = [
-            (jkey, executor.submit(jfn, *jargs)) for jkey, (jfn, *jargs) in worker_jobs
-        ]
-        for jkey, fut in futs:
-            results[jkey] = fut.result()
+        with single_threaded_blas_guard():
+            futs = [
+                (jkey, executor.submit(jfn, *jargs))
+                for jkey, (jfn, *jargs) in worker_jobs
+            ]
+            for jkey, fut in futs:
+                results[jkey] = fut.result()
     else:
         for jkey, (jfn, *jargs) in worker_jobs:
             results[jkey] = jfn(*jargs)

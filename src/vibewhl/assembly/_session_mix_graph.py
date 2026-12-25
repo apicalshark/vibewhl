@@ -1,10 +1,16 @@
 """Session mixin: _SessionMixGraphMixin."""
 
-import os
+from collections import defaultdict
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
+from vibewhl.assembly._parallel_render import (
+    chunk_render_waves,
+    compute_mix_graph_retention_sets,
+    release_process_memory,
+    resolve_render_workers,
+)
 from vibewhl.assembly._session_freeze import track_freeze_fingerprint  # noqa: F401
 from vibewhl.assembly._session_mix_helpers import (
     accum_inplace_helper,
@@ -148,10 +154,12 @@ class _SessionMixGraphMixin(_SessionMixinHost):
         rendered_post_fx: dict[str, AudioBuffer] = {}
         rendered_buses: dict[str, AudioBuffer] = {}
         source_cache: dict[str, AudioBuffer] = {}
-        bus_accum: dict[str, np.ndarray] = {
-            b_name: np.zeros((CHANNELS, total), dtype=np.float32)
-            for b_name in self.buses
-        }
+        retain_all_intermediates, retain_src_tracks, retain_pfx_tracks = (
+            compute_mix_graph_retention_sets(self, mod_entries, out_cache)
+        )
+        bus_accum: dict[str, np.ndarray] = defaultdict(
+            lambda: np.zeros((CHANNELS, total), dtype=np.float32)
+        )
         sidechain_trigger_accum_arr: dict[str, np.ndarray] = {}
         sidechain_trigger_accum: dict[str, AudioBuffer] = {}
         mix_raw_arr = np.zeros((CHANNELS, total), dtype=np.float32)
@@ -476,11 +484,11 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                 total=total,
             )
 
-        # Process Tracks and Buses in deterministic topological waves.
-        max_workers = max(1, min(os.cpu_count() or 1, 8))
+        # Process Tracks and Buses in deterministic bounded-RAM topological sub-waves.
+        max_workers = resolve_render_workers()
         executor: Any = None
         try:
-            for wave in render_waves:
+            for wave in chunk_render_waves(render_waves, max_workers):
                 active_wave: list[tuple[str, str]] = []
                 for nk, nn in wave:
                     if nk == "track":
@@ -532,7 +540,12 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                             worker_jobs.append(job)
                     else:
                         bus = self.buses[nn]
-                        b_in = AudioBuffer._from_trusted(bus_accum.pop(nn))
+                        b_raw = bus_accum.pop(nn, None)
+                        b_in = (
+                            AudioBuffer._from_trusted(b_raw)
+                            if b_raw is not None
+                            else AudioBuffer.silence(total)
+                        )
                         b_sends = effective_sends_helper(
                             param_curves, "bus", nn, bus.sends
                         )
@@ -644,15 +657,18 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                             ) = computed[(nk, nn)]
                             if clear_freeze:
                                 track.freeze_state = None
-                            if new_src is not None:
+                            if new_src is not None and (
+                                retain_all_intermediates or nn in retain_src_tracks
+                            ):
                                 source_cache[nn] = new_src
-                            rendered_post_fx[nn] = post_fx
+                            if retain_all_intermediates or nn in retain_pfx_tracks:
+                                rendered_post_fx[nn] = post_fx
                             pre_fx_for_sends = pre_fx_buf.pad_or_trim(total)
                             cache.mark_changed("track", nn)
                         cache.record_track(
                             nn,
                             stem=aligned,
-                            post_fx=rendered_post_fx[nn],
+                            post_fx=rendered_post_fx.get(nn, aligned),
                             pre_fader=pre_fader_aligned,
                             post_fader_unpanned=post_fader_unpanned,
                         )
@@ -746,6 +762,9 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                         ):
                             _accum_inplace(bus_accum[out_target], b_buf)
                             cache.cur_bus_contributors[out_target].add(("bus", nn))
+                computed.clear()
+                if len(wave) >= 2:
+                    release_process_memory()
         finally:
             if executor is not None:
                 executor.shutdown(wait=True)

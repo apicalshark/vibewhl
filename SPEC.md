@@ -203,6 +203,7 @@ vibewhl/
 │       ├── render_queue.py         # Declarative YAML/JSON batch `RenderQueue`, `RenderJob`, and isolated worker execution
 │       ├── track_template.py       # Reusable `TrackTemplate` capture/instantiation schema
 │       ├── _hooks.py               # Typed hook storage breaking `assembly.session` <-> `assembly.dawproject` cycle
+│       ├── _parallel_render.py     # Unified parallel rendering engine (`RenderTask`, `render_tasks_parallel`, `resolve_render_workers`, BLAS guard, Faust main-thread serialization, spawn SF2 pool)
 │       ├── _render_plan.py         # Pure-Python `RenderPlan` preflight planner & `MixVariant` descriptors
 │       ├── _session_bounce.py      # In-place track bounce (`bounce_track`, `bounce_in_place`) and freeze-backed stems
 │       ├── _session_monitor.py     # Control Room monitoring (`ControlRoomConfig`, `set_control_room`, `set_reference`, `ReferenceABResult`)

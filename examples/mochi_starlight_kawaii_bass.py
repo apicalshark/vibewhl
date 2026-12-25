@@ -14,7 +14,10 @@ Iteration 3 (Release-Ready Polish):
 
 from __future__ import annotations
 
+import gc
 import json
+import shutil
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -31,6 +34,7 @@ from pedalboard import (
 )
 
 import vibewhl as v
+from vibewhl.assembly import RenderTask, render_tasks_parallel
 from vibewhl.assets import get_starter_sfz
 from vibewhl.core.analysis import analyze_audio
 from vibewhl.core.automation import AutomationPoint
@@ -40,6 +44,7 @@ from vibewhl.fx.reverb import shimmer_reverb
 from vibewhl.fx.routing import sidechain_duck
 from vibewhl.instruments.drum_kit import render_drum_preset
 from vibewhl.instruments.foley import render_foley
+from vibewhl.instruments.sfz import clear_sfz_caches
 
 VERSION = "v23"
 BPM = 150.0
@@ -1422,12 +1427,15 @@ def main() -> None:
     )
     foley_buf = v.AudioBuffer(foley_fx(foley_buf.data, v.SAMPLE_RATE))
 
-    # 2. Glossy, Sparkling Wide Kawaii Supersaw Chords + Air-Fizz Layer!
+    # 2..8. Render all melodic/chord/bass/piano/EP stems via unified parallel path
+    #       and run heavy Pedalboard/wobble/lomm/shimmer/ping-pong DSP concurrently,
+    #       releasing raw intermediates immediately to keep peak RAM bounded.
     saw_notes, wobble_segs = build_supersaw_and_wobble(song_chords)
-    saw_raw = v.Synth("kawaii_supersaw", num_voices=24).render(
-        saw_notes, timeline=tl, duration_beats=TOTAL_BEATS
-    )
-    # Buildups cap at 6800 Hz so Drops EXPLODE open to 19800 Hz!
+    sub_notes, mid_notes = build_bass_notes(song_chords)
+    lead_notes = build_drop_lead_notes()
+    arp_notes = build_chiptune_arp_notes(song_chords)
+    piano_sfz = v.SFZInstrument(get_starter_sfz("bright_piano"))
+
     build_lp_lane = v.AutomationLane(
         points=[
             AutomationPoint(beat=0.0, value=19800.0),
@@ -1441,312 +1449,456 @@ def main() -> None:
             AutomationPoint(beat=254.0, value=19800.0),
         ]
     )
-    saw_swept = automated_filter(
-        saw_raw, mode="lowpass", cutoff_lane=build_lp_lane, timeline=tl, q=0.95
-    )
-    saw_wob = future_bass_wobble(
-        saw_swept, segments=wobble_segs, timeline=tl, q=1.0, hop=64
-    )
-    saw_ott = lomm(saw_wob, mix=0.42, low_hz=230.0, high_hz=2400.0)
-    saw_eq = Pedalboard(
+
+    raw_stems = render_tasks_parallel(
         [
-            HighpassFilter(cutoff_frequency_hz=190.0),
-            PeakFilter(cutoff_frequency_hz=320.0, gain_db=-4.8, q=1.1),
-            PeakFilter(cutoff_frequency_hz=680.0, gain_db=-2.8, q=0.9),
-            PeakFilter(cutoff_frequency_hz=2600.0, gain_db=-2.2, q=1.2),
-            HighShelfFilter(cutoff_frequency_hz=7200.0, gain_db=6.8, q=0.7),
-            Reverb(
-                room_size=0.44, damping=0.34, wet_level=0.18, dry_level=1.0, width=1.0
+            RenderTask(
+                "piano",
+                instrument=piano_sfz,
+                notes=build_piano_notes(song_chords),
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_beats": TOTAL_BEATS,
+                    "gain": 0.18,
+                },
+            ),
+            RenderTask(
+                "saw",
+                instrument=v.Synth("kawaii_supersaw", num_voices=24),
+                notes=saw_notes,
+                render_kwargs={"timeline": tl, "duration_beats": TOTAL_BEATS},
+            ),
+            RenderTask(
+                "sub",
+                instrument=v.Synth("sub_808", num_voices=4),
+                notes=sub_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_beats": TOTAL_BEATS,
+                    "slide_time_ms": 45.0,
+                },
+            ),
+            RenderTask(
+                "mid",
+                instrument=v.Synth("grit_saw_bass", num_voices=4),
+                notes=mid_notes,
+                render_kwargs={"timeline": tl, "duration_beats": TOTAL_BEATS},
+            ),
+            RenderTask(
+                "lead",
+                instrument=v.Synth(
+                    "kawaii_lead",
+                    num_voices=6,
+                    params={"glide": 0.025, "scoop_amt": 0.036, "vibrato": 0.45},
+                ),
+                notes=lead_notes,
+                render_kwargs={"timeline": tl, "duration_beats": TOTAL_BEATS},
+            ),
+            RenderTask(
+                "sparkle",
+                instrument=v.Synth(
+                    "kawaii_glass_pluck", num_voices=8, params={"bright": 1.25}
+                ),
+                notes=build_sparkle_counter_notes(),
+                render_kwargs={"timeline": tl, "duration_beats": TOTAL_BEATS},
+            ),
+            RenderTask(
+                "pluck",
+                instrument=v.Synth("lynx_pluck", num_voices=8),
+                notes=build_verse_pluck_notes(song_chords),
+                render_kwargs={"timeline": tl, "duration_beats": TOTAL_BEATS},
+            ),
+            RenderTask(
+                "arp",
+                instrument=v.Synth("chiptune_arp", num_voices=8),
+                notes=arp_notes,
+                render_kwargs={"timeline": tl, "duration_beats": TOTAL_BEATS},
+            ),
+            RenderTask(
+                "mbox",
+                instrument=v.Synth("music_box", num_voices=10),
+                notes=build_music_box_notes(),
+                render_kwargs={"timeline": tl, "duration_beats": TOTAL_BEATS},
+            ),
+            RenderTask(
+                "rhodes",
+                instrument=v.Synth("rhodes_ep", num_voices=12),
+                notes=build_rhodes_notes(song_chords),
+                render_kwargs={"timeline": tl, "duration_beats": TOTAL_BEATS},
             ),
         ]
     )
-    saw_buf = v.AudioBuffer(saw_eq(saw_ott.data, v.SAMPLE_RATE))
-    s_mid = 0.5 * (saw_buf.data[0] + saw_buf.data[1])
-    saw_buf = v.AudioBuffer(
-        np.vstack(
+    del piano_sfz
+    clear_sfz_caches()
+
+    def _fx_saw(saw_raw: v.AudioBuffer, duck_key: v.AudioBuffer) -> v.AudioBuffer:
+        buf = automated_filter(
+            saw_raw, mode="lowpass", cutoff_lane=build_lp_lane, timeline=tl, q=0.95
+        )
+        buf = future_bass_wobble(buf, segments=wobble_segs, timeline=tl, q=1.0, hop=64)
+        buf = lomm(buf, mix=0.42, low_hz=230.0, high_hz=2400.0)
+        saw_eq = Pedalboard(
             [
-                0.88 * saw_buf.data[0] + 0.12 * s_mid,
-                0.88 * saw_buf.data[1] + 0.12 * s_mid,
+                HighpassFilter(cutoff_frequency_hz=190.0),
+                PeakFilter(cutoff_frequency_hz=320.0, gain_db=-4.8, q=1.1),
+                PeakFilter(cutoff_frequency_hz=680.0, gain_db=-2.8, q=0.9),
+                PeakFilter(cutoff_frequency_hz=2600.0, gain_db=-2.2, q=1.2),
+                HighShelfFilter(cutoff_frequency_hz=7200.0, gain_db=6.8, q=0.7),
+                Reverb(
+                    room_size=0.44,
+                    damping=0.34,
+                    wet_level=0.18,
+                    dry_level=1.0,
+                    width=1.0,
+                ),
             ]
-        ).astype(np.float32)
-    )
-    # Punchy sidechain ducking keyed to BOTH kick & snare so drums cut cleanly through the Drop wall!
-    saw_buf = sidechain_duck(
-        saw_buf, sc_key, threshold_db=-22.5, ratio=6.5, attack_ms=1.5, release_ms=58.0
-    )
+        )
+        buf = v.AudioBuffer(saw_eq(buf.data, v.SAMPLE_RATE))
+        s_mid = 0.5 * (buf.data[0] + buf.data[1])
+        buf = v.AudioBuffer(
+            np.vstack(
+                [0.88 * buf.data[0] + 0.12 * s_mid, 0.88 * buf.data[1] + 0.12 * s_mid]
+            ).astype(np.float32)
+        )
+        return sidechain_duck(
+            buf, duck_key, threshold_db=-22.5, ratio=6.5, attack_ms=1.5, release_ms=58.0
+        )
 
-    # Glossy white-noise air-fizz layer locked to the Drop wobble!
+    def _fx_sub(sub_raw: v.AudioBuffer, duck_key: v.AudioBuffer) -> v.AudioBuffer:
+        sub_mono = 0.5 * (sub_raw.data[0] + sub_raw.data[1])
+        sub_clean = np.vstack([sub_mono, sub_mono]).astype(np.float32)
+        sub_fx = Pedalboard(
+            [
+                HighpassFilter(cutoff_frequency_hz=30.0),
+                LowpassFilter(cutoff_frequency_hz=130.0),
+            ]
+        )
+        return sidechain_duck(
+            v.AudioBuffer(sub_fx(sub_clean, v.SAMPLE_RATE)),
+            duck_key,
+            threshold_db=-24.0,
+            ratio=7.5,
+            attack_ms=2.0,
+            release_ms=92.0,
+        )
+
+    def _fx_mid(mid_raw: v.AudioBuffer, duck_key: v.AudioBuffer) -> v.AudioBuffer:
+        mid_fx = Pedalboard(
+            [
+                HighpassFilter(cutoff_frequency_hz=160.0),
+                LowpassFilter(cutoff_frequency_hz=1400.0),
+            ]
+        )
+        return sidechain_duck(
+            v.AudioBuffer(mid_fx(mid_raw.data, v.SAMPLE_RATE)),
+            duck_key,
+            threshold_db=-24.0,
+            ratio=6.0,
+            attack_ms=3.0,
+            release_ms=92.0,
+        )
+
+    def _fx_lead(lead_raw: v.AudioBuffer, duck_key: v.AudioBuffer) -> v.AudioBuffer:
+        lead_fx = Pedalboard(
+            [
+                HighpassFilter(cutoff_frequency_hz=260.0),
+                PeakFilter(cutoff_frequency_hz=900.0, gain_db=1.2, q=1.0),
+                PeakFilter(cutoff_frequency_hz=2900.0, gain_db=-3.8, q=1.0),
+                HighShelfFilter(cutoff_frequency_hz=8500.0, gain_db=4.2, q=0.7),
+                Compressor(
+                    threshold_db=-16.0, ratio=3.0, attack_ms=4.0, release_ms=68.0
+                ),
+                Chorus(
+                    rate_hz=1.4, depth=0.16, centre_delay_ms=6.5, feedback=0.0, mix=0.18
+                ),
+                Reverb(
+                    room_size=0.46,
+                    damping=0.38,
+                    wet_level=0.22,
+                    dry_level=1.0,
+                    width=0.95,
+                ),
+            ]
+        )
+        buf = v.AudioBuffer(lead_fx(lead_raw.data, v.SAMPLE_RATE))
+        buf = stereo_ping_pong(
+            buf,
+            tl.beats_to_seconds(0.5),
+            tl.beats_to_seconds(0.75),
+            feedback=0.22,
+            wet=0.16,
+        )
+        return sidechain_duck(
+            buf, duck_key, threshold_db=-24.0, ratio=2.5, attack_ms=4.0, release_ms=78.0
+        )
+
+    def _fx_sparkle(
+        sparkle_raw: v.AudioBuffer, duck_key: v.AudioBuffer
+    ) -> v.AudioBuffer:
+        sparkle_fx = Pedalboard(
+            [
+                HighpassFilter(cutoff_frequency_hz=300.0),
+                PeakFilter(cutoff_frequency_hz=1100.0, gain_db=1.0, q=1.0),
+                PeakFilter(cutoff_frequency_hz=2850.0, gain_db=-3.5, q=0.95),
+                HighShelfFilter(cutoff_frequency_hz=6800.0, gain_db=3.5, q=0.7),
+                Compressor(
+                    threshold_db=-18.0, ratio=3.2, attack_ms=4.0, release_ms=62.0
+                ),
+                Chorus(
+                    rate_hz=1.6, depth=0.20, centre_delay_ms=7.0, feedback=0.0, mix=0.22
+                ),
+                Reverb(
+                    room_size=0.48,
+                    damping=0.40,
+                    wet_level=0.24,
+                    dry_level=1.0,
+                    width=0.95,
+                ),
+            ]
+        )
+        buf = v.AudioBuffer(sparkle_fx(sparkle_raw.data, v.SAMPLE_RATE))
+        buf = stereo_ping_pong(
+            buf,
+            tl.beats_to_seconds(0.375),
+            tl.beats_to_seconds(0.5),
+            feedback=0.26,
+            wet=0.28,
+        )
+        buf = apply_section_gain(
+            buf,
+            tl,
+            [
+                (0.0, -10.5),
+                (31.0, -10.5),
+                (32.0, -3.5),
+                (95.5, -3.0),
+                (125.5, -1.5),
+                (191.5, -1.0),
+                (192.5, -6.5),
+                (223.5, -6.5),
+                (253.5, -1.5),
+                (320.0, 0.0),
+                (321.0, -12.0),
+                (TOTAL_BEATS, -12.0),
+            ],
+        )
+        return sidechain_duck(
+            buf, duck_key, threshold_db=-24.0, ratio=2.4, attack_ms=4.0, release_ms=78.0
+        )
+
+    def _fx_pluck(pluck_raw: v.AudioBuffer) -> v.AudioBuffer:
+        pluck_fx = Pedalboard(
+            [
+                HighpassFilter(cutoff_frequency_hz=380.0),
+                HighShelfFilter(cutoff_frequency_hz=6000.0, gain_db=4.2, q=0.7),
+            ]
+        )
+        return stereo_ping_pong(
+            v.AudioBuffer(pluck_fx(pluck_raw.data, v.SAMPLE_RATE)),
+            tl.beats_to_seconds(0.25),
+            tl.beats_to_seconds(0.5),
+            feedback=0.28,
+            wet=0.36,
+        )
+
+    def _fx_arp(arp_raw: v.AudioBuffer, duck_key: v.AudioBuffer) -> v.AudioBuffer:
+        arp_fx = Pedalboard(
+            [
+                HighpassFilter(cutoff_frequency_hz=600.0),
+                HighShelfFilter(cutoff_frequency_hz=6500.0, gain_db=4.5, q=0.7),
+                Reverb(
+                    room_size=0.40,
+                    damping=0.38,
+                    wet_level=0.22,
+                    dry_level=1.0,
+                    width=1.0,
+                ),
+            ]
+        )
+        buf = v.AudioBuffer(
+            (arp_fx(arp_raw.data, v.SAMPLE_RATE) * 0.48).astype(np.float32)
+        )
+        buf = stereo_ping_pong(
+            buf,
+            tl.beats_to_seconds(0.25),
+            tl.beats_to_seconds(0.375),
+            feedback=0.22,
+            wet=0.25,
+        )
+        buf = apply_section_gain(
+            buf,
+            tl,
+            [
+                (0.0, -6.0),
+                (64.0, -5.0),
+                (95.5, 0.5),
+                (96.0, -12.0),
+                (127.5, -9.0),
+                (128.0, 2.2),
+                (191.5, 2.2),
+                (192.0, -10.0),
+                (224.0, -12.0),
+                (255.5, -9.0),
+                (256.0, 3.0),
+                (TOTAL_BEATS, 2.8),
+            ],
+        )
+        return sidechain_duck(
+            buf, duck_key, threshold_db=-24.0, ratio=3.0, attack_ms=4.0, release_ms=80.0
+        )
+
+    def _fx_piano(piano_raw: v.AudioBuffer) -> v.AudioBuffer:
+        piano_fx = Pedalboard(
+            [
+                HighpassFilter(cutoff_frequency_hz=230.0),
+                PeakFilter(cutoff_frequency_hz=320.0, gain_db=-3.0, q=1.2),
+                HighShelfFilter(cutoff_frequency_hz=7000.0, gain_db=3.5, q=0.7),
+                Chorus(
+                    rate_hz=0.45,
+                    depth=0.14,
+                    centre_delay_ms=7.0,
+                    feedback=0.0,
+                    mix=0.18,
+                ),
+                Reverb(
+                    room_size=0.46,
+                    damping=0.42,
+                    wet_level=0.20,
+                    dry_level=1.0,
+                    width=0.92,
+                ),
+            ]
+        )
+        buf = v.AudioBuffer(piano_fx(piano_raw.data, v.SAMPLE_RATE))
+        return apply_section_gain(
+            buf,
+            tl,
+            [
+                (0.0, -6.0),
+                (32.0, -5.0),
+                (191.0, -5.0),
+                (192.5, -6.0),
+                (255.0, -6.0),
+                (256.0, 3.0),
+                (319.5, 3.0),
+                (320.5, -6.0),
+            ],
+        )
+
+    def _fx_mbox(mbox_raw: v.AudioBuffer) -> v.AudioBuffer:
+        buf = shimmer_reverb(
+            mbox_raw, mix=0.18 / 1.18, rt60_sec=2.8, hp_hz=450.0, lp_hz=12000.0
+        )
+        mbox_eq = Pedalboard(
+            [
+                HighpassFilter(cutoff_frequency_hz=420.0),
+                HighShelfFilter(cutoff_frequency_hz=6800.0, gain_db=3.2, q=0.7),
+            ]
+        )
+        return v.AudioBuffer(mbox_eq(buf.data, v.SAMPLE_RATE))
+
+    def _fx_rhodes(rhodes_raw: v.AudioBuffer, duck_key: v.AudioBuffer) -> v.AudioBuffer:
+        rhodes_warm = (np.tanh(rhodes_raw.data * 1.35) / np.tanh(1.35)).astype(
+            np.float32
+        )
+        rhodes_fx = Pedalboard(
+            [
+                HighpassFilter(cutoff_frequency_hz=170.0),
+                PeakFilter(cutoff_frequency_hz=300.0, gain_db=-3.8, q=1.1),
+                HighShelfFilter(cutoff_frequency_hz=6500.0, gain_db=1.8, q=0.7),
+                Chorus(
+                    rate_hz=0.65,
+                    depth=0.22,
+                    centre_delay_ms=8.5,
+                    feedback=0.0,
+                    mix=0.26,
+                ),
+                Reverb(
+                    room_size=0.48,
+                    damping=0.45,
+                    wet_level=0.20,
+                    dry_level=1.0,
+                    width=0.92,
+                ),
+            ]
+        )
+        return sidechain_duck(
+            v.AudioBuffer(rhodes_fx(rhodes_warm, v.SAMPLE_RATE)),
+            duck_key,
+            threshold_db=-24.0,
+            ratio=2.8,
+            attack_ms=4.0,
+            release_ms=88.0,
+        )
+
+    # Run FX chains in parallel (sidechain_duck uses DawDreamer -> main thread; pure Pedalboard/DSP -> threads)
+    fx_stems = render_tasks_parallel(
+        [
+            RenderTask(
+                "saw",
+                fn=partial(_fx_saw, raw_stems.pop("saw"), sc_key),
+                requires_main_thread=True,
+            ),
+            RenderTask(
+                "sub",
+                fn=partial(_fx_sub, raw_stems.pop("sub"), kick_buf),
+                requires_main_thread=True,
+            ),
+            RenderTask(
+                "mid",
+                fn=partial(_fx_mid, raw_stems.pop("mid"), sc_key),
+                requires_main_thread=True,
+            ),
+            RenderTask(
+                "lead",
+                fn=partial(_fx_lead, raw_stems.pop("lead"), kick_buf),
+                requires_main_thread=True,
+            ),
+            RenderTask(
+                "sparkle",
+                fn=partial(_fx_sparkle, raw_stems.pop("sparkle"), kick_buf),
+                requires_main_thread=True,
+            ),
+            RenderTask(
+                "pluck",
+                fn=partial(_fx_pluck, raw_stems.pop("pluck")),
+                requires_main_thread=False,
+            ),
+            RenderTask(
+                "arp",
+                fn=partial(_fx_arp, raw_stems.pop("arp"), kick_buf),
+                requires_main_thread=True,
+            ),
+            RenderTask(
+                "piano",
+                fn=partial(_fx_piano, raw_stems.pop("piano")),
+                requires_main_thread=False,
+            ),
+            RenderTask(
+                "mbox",
+                fn=partial(_fx_mbox, raw_stems.pop("mbox")),
+                requires_main_thread=True,
+            ),
+            RenderTask(
+                "rhodes",
+                fn=partial(_fx_rhodes, raw_stems.pop("rhodes"), kick_buf),
+                requires_main_thread=True,
+            ),
+        ]
+    )
+    del raw_stems
+    saw_buf = fx_stems.pop("saw")
     fizz_buf = make_wobble_fizz_layer(saw_buf, wobble_segs, tl, sc_key)
-
-    # 3. Clean Mono-Locked Sub-808 & Mid-Bass
-    sub_notes, mid_notes = build_bass_notes(song_chords)
-    sub_raw = v.Synth("sub_808", num_voices=4).render(
-        sub_notes, timeline=tl, duration_beats=TOTAL_BEATS, slide_time_ms=45.0
-    )
-    sub_mono = 0.5 * (sub_raw.data[0] + sub_raw.data[1])
-    sub_clean = v.AudioBuffer(np.vstack([sub_mono, sub_mono]).astype(np.float32))
-    sub_fx = Pedalboard(
-        [
-            HighpassFilter(cutoff_frequency_hz=30.0),
-            LowpassFilter(cutoff_frequency_hz=130.0),
-        ]
-    )
-    sub_buf = v.AudioBuffer(sub_fx(sub_clean.data, v.SAMPLE_RATE))
-    sub_buf = sidechain_duck(
-        sub_buf, kick_buf, threshold_db=-24.0, ratio=7.5, attack_ms=2.0, release_ms=92.0
-    )
-
-    mid_raw = v.Synth("grit_saw_bass", num_voices=4).render(
-        mid_notes, timeline=tl, duration_beats=TOTAL_BEATS
-    )
-    mid_fx = Pedalboard(
-        [
-            HighpassFilter(cutoff_frequency_hz=160.0),
-            LowpassFilter(cutoff_frequency_hz=1400.0),
-        ]
-    )
-    mid_buf = v.AudioBuffer(mid_fx(mid_raw.data, v.SAMPLE_RATE))
-    mid_buf = sidechain_duck(
-        mid_buf, sc_key, threshold_db=-24.0, ratio=6.0, attack_ms=3.0, release_ms=92.0
-    )
-
-    # 4. Bright, Singing Kawaii Lead (Main Drop Hook — front & sparkling!)
-    lead_notes = build_drop_lead_notes()
-    lead_raw = v.Synth(
-        "kawaii_lead",
-        num_voices=6,
-        params={"glide": 0.025, "scoop_amt": 0.036, "vibrato": 0.45},
-    ).render(lead_notes, timeline=tl, duration_beats=TOTAL_BEATS)
-    lead_fx = Pedalboard(
-        [
-            HighpassFilter(cutoff_frequency_hz=260.0),
-            PeakFilter(cutoff_frequency_hz=900.0, gain_db=1.2, q=1.0),
-            PeakFilter(cutoff_frequency_hz=2900.0, gain_db=-3.8, q=1.0),
-            HighShelfFilter(cutoff_frequency_hz=8500.0, gain_db=4.2, q=0.7),
-            Compressor(threshold_db=-16.0, ratio=3.0, attack_ms=4.0, release_ms=68.0),
-            Chorus(
-                rate_hz=1.4, depth=0.16, centre_delay_ms=6.5, feedback=0.0, mix=0.18
-            ),
-            Reverb(
-                room_size=0.46, damping=0.38, wet_level=0.22, dry_level=1.0, width=0.95
-            ),
-        ]
-    )
-    lead_buf = v.AudioBuffer(lead_fx(lead_raw.data, v.SAMPLE_RATE))
-    lead_buf = stereo_ping_pong(
-        lead_buf,
-        tl.beats_to_seconds(0.5),
-        tl.beats_to_seconds(0.75),
-        feedback=0.22,
-        wet=0.16,
-    )
-    lead_buf = sidechain_duck(
-        lead_buf,
-        kick_buf,
-        threshold_db=-24.0,
-        ratio=2.5,
-        attack_ms=4.0,
-        release_ms=78.0,
-    )
-
-    # 5. Glass-Pluck Sparkle Counter-Melody (fills the former vocal gaps: verses, breakdown, drop answers!)
-    sparkle_raw = v.Synth(
-        "kawaii_glass_pluck", num_voices=8, params={"bright": 1.25}
-    ).render(build_sparkle_counter_notes(), timeline=tl, duration_beats=TOTAL_BEATS)
-    sparkle_fx = Pedalboard(
-        [
-            HighpassFilter(cutoff_frequency_hz=300.0),
-            PeakFilter(cutoff_frequency_hz=1100.0, gain_db=1.0, q=1.0),
-            PeakFilter(cutoff_frequency_hz=2850.0, gain_db=-3.5, q=0.95),
-            HighShelfFilter(cutoff_frequency_hz=6800.0, gain_db=3.5, q=0.7),
-            Compressor(threshold_db=-18.0, ratio=3.2, attack_ms=4.0, release_ms=62.0),
-            Chorus(
-                rate_hz=1.6, depth=0.20, centre_delay_ms=7.0, feedback=0.0, mix=0.22
-            ),
-            Reverb(
-                room_size=0.48, damping=0.40, wet_level=0.24, dry_level=1.0, width=0.95
-            ),
-        ]
-    )
-    sparkle_buf = v.AudioBuffer(sparkle_fx(sparkle_raw.data, v.SAMPLE_RATE))
-    sparkle_buf = stereo_ping_pong(
-        sparkle_buf,
-        tl.beats_to_seconds(0.375),
-        tl.beats_to_seconds(0.5),
-        feedback=0.26,
-        wet=0.28,
-    )
-    sparkle_buf = apply_section_gain(
-        sparkle_buf,
-        tl,
-        [
-            (0.0, -10.5),
-            (31.0, -10.5),
-            (32.0, -3.5),
-            (95.5, -3.0),
-            (125.5, -1.5),
-            (191.5, -1.0),
-            (192.5, -6.5),
-            (223.5, -6.5),
-            (253.5, -1.5),
-            (320.0, 0.0),
-            (321.0, -12.0),
-            (TOTAL_BEATS, -12.0),
-        ],
-    )
-    sparkle_buf = sidechain_duck(
-        sparkle_buf,
-        kick_buf,
-        threshold_db=-24.0,
-        ratio=2.4,
-        attack_ms=4.0,
-        release_ms=78.0,
-    )
-
-    # 6. Wide Stereo Ping-Pong Pluck Counter-Melody (adds stereo width & lift in Verse 1a -> 1b!)
-    pluck_raw = v.Synth("lynx_pluck", num_voices=8).render(
-        build_verse_pluck_notes(song_chords), timeline=tl, duration_beats=TOTAL_BEATS
-    )
-    pluck_fx = Pedalboard(
-        [
-            HighpassFilter(cutoff_frequency_hz=380.0),
-            HighShelfFilter(cutoff_frequency_hz=6000.0, gain_db=4.2, q=0.7),
-        ]
-    )
-    pluck_buf = v.AudioBuffer(pluck_fx(pluck_raw.data, v.SAMPLE_RATE))
-    pluck_buf = stereo_ping_pong(
-        pluck_buf,
-        tl.beats_to_seconds(0.25),
-        tl.beats_to_seconds(0.5),
-        feedback=0.28,
-        wet=0.36,
-    )
-
-    # 7. Sparkling Chiptune Arp (escalates across Verse 1b, gentle in Buildups, dazzling in Drops!)
-    arp_notes = build_chiptune_arp_notes(song_chords)
-    arp_raw = v.Synth("chiptune_arp", num_voices=8).render(
-        arp_notes, timeline=tl, duration_beats=TOTAL_BEATS
-    )
-    arp_fx = Pedalboard(
-        [
-            HighpassFilter(cutoff_frequency_hz=600.0),
-            HighShelfFilter(cutoff_frequency_hz=6500.0, gain_db=4.5, q=0.7),
-            Reverb(
-                room_size=0.40, damping=0.38, wet_level=0.22, dry_level=1.0, width=1.0
-            ),
-        ]
-    )
-    arp_buf = v.AudioBuffer(
-        (arp_fx(arp_raw.data, v.SAMPLE_RATE) * 0.48).astype(np.float32)
-    )
-    arp_buf = stereo_ping_pong(
-        arp_buf,
-        tl.beats_to_seconds(0.25),
-        tl.beats_to_seconds(0.375),
-        feedback=0.22,
-        wet=0.25,
-    )
-    # Ramp up across Verse 1b, pull back slightly in Buildups, full sparkle in Drops!
-    arp_buf = apply_section_gain(
-        arp_buf,
-        tl,
-        [
-            (0.0, -6.0),
-            (64.0, -5.0),
-            (95.5, 0.5),
-            (96.0, -12.0),
-            (127.5, -9.0),
-            (128.0, 2.2),
-            (191.5, 2.2),
-            (192.0, -10.0),
-            (224.0, -12.0),
-            (255.5, -9.0),
-            (256.0, 3.0),
-            (TOTAL_BEATS, 2.8),
-        ],
-    )
-    arp_buf = sidechain_duck(
-        arp_buf, kick_buf, threshold_db=-24.0, ratio=3.0, attack_ms=4.0, release_ms=80.0
-    )
-
-    # 8. Bright Piano (SFZ) + Music Box + Warm Lush Rhodes EP
-    piano_sfz = v.SFZInstrument(get_starter_sfz("bright_piano"))
-    piano_raw = piano_sfz.render(
-        build_piano_notes(song_chords),
-        timeline=tl,
-        duration_beats=TOTAL_BEATS,
-        gain=0.18,
-    )
-    piano_fx = Pedalboard(
-        [
-            HighpassFilter(cutoff_frequency_hz=230.0),
-            PeakFilter(cutoff_frequency_hz=320.0, gain_db=-3.0, q=1.2),
-            HighShelfFilter(cutoff_frequency_hz=7000.0, gain_db=3.5, q=0.7),
-            Chorus(
-                rate_hz=0.45, depth=0.14, centre_delay_ms=7.0, feedback=0.0, mix=0.18
-            ),
-            Reverb(
-                room_size=0.46, damping=0.42, wet_level=0.20, dry_level=1.0, width=0.92
-            ),
-        ]
-    )
-    piano_buf = v.AudioBuffer(piano_fx(piano_raw.data, v.SAMPLE_RATE))
-    piano_buf = apply_section_gain(
-        piano_buf,
-        tl,
-        [
-            (0.0, -6.0),
-            (32.0, -5.0),
-            (191.0, -5.0),
-            (192.5, -6.0),
-            (255.0, -6.0),
-            (256.0, 3.0),
-            (319.5, 3.0),
-            (320.5, -6.0),
-        ],
-    )
-
-    mbox_raw = v.Synth("music_box", num_voices=10).render(
-        build_music_box_notes(), timeline=tl, duration_beats=TOTAL_BEATS
-    )
-    mbox_buf = shimmer_reverb(
-        mbox_raw, mix=0.18 / 1.18, rt60_sec=2.8, hp_hz=450.0, lp_hz=12000.0
-    )
-    mbox_eq = Pedalboard(
-        [
-            HighpassFilter(cutoff_frequency_hz=420.0),
-            HighShelfFilter(cutoff_frequency_hz=6800.0, gain_db=3.2, q=0.7),
-        ]
-    )
-    mbox_buf = v.AudioBuffer(mbox_eq(mbox_buf.data, v.SAMPLE_RATE))
-
-    rhodes_raw = v.Synth("rhodes_ep", num_voices=12).render(
-        build_rhodes_notes(song_chords), timeline=tl, duration_beats=TOTAL_BEATS
-    )
-    # Warm tape drive + gentle stereo chorus so Intro & Verses feel organic, wide & cozy!
-    rhodes_warm = np.tanh(rhodes_raw.data * 1.35) / np.tanh(1.35)
-    rhodes_fx = Pedalboard(
-        [
-            HighpassFilter(cutoff_frequency_hz=170.0),
-            PeakFilter(cutoff_frequency_hz=300.0, gain_db=-3.8, q=1.1),
-            HighShelfFilter(cutoff_frequency_hz=6500.0, gain_db=1.8, q=0.7),
-            Chorus(
-                rate_hz=0.65, depth=0.22, centre_delay_ms=8.5, feedback=0.0, mix=0.26
-            ),
-            Reverb(
-                room_size=0.48, damping=0.45, wet_level=0.20, dry_level=1.0, width=0.92
-            ),
-        ]
-    )
-    rhodes_buf = v.AudioBuffer(rhodes_fx(rhodes_warm.astype(np.float32), v.SAMPLE_RATE))
-    rhodes_buf = sidechain_duck(
-        rhodes_buf,
-        kick_buf,
-        threshold_db=-24.0,
-        ratio=2.8,
-        attack_ms=4.0,
-        release_ms=88.0,
-    )
+    sub_buf = fx_stems.pop("sub")
+    mid_buf = fx_stems.pop("mid")
+    lead_buf = fx_stems.pop("lead")
+    sparkle_buf = fx_stems.pop("sparkle")
+    pluck_buf = fx_stems.pop("pluck")
+    arp_buf = fx_stems.pop("arp")
+    piano_buf = fx_stems.pop("piano")
+    mbox_buf = fx_stems.pop("mbox")
+    rhodes_buf = fx_stems.pop("rhodes")
+    del fx_stems, sc_key
 
     # 9. Bus Glue & Sum Stems with True Kawaii Future Bass Macro Contrast!
     drum_sum = (
@@ -1799,6 +1951,28 @@ def main() -> None:
     add_stem(piano_buf, -6.5)
     add_stem(mbox_buf, -9.5)
     add_stem(rhodes_buf, -10.2)
+    del (
+        kick_buf,
+        snare_buf,
+        build_snare_buf,
+        hats_buf,
+        drum_sum,
+        d_os,
+        drum_bus,
+        foley_buf,
+        sub_buf,
+        mid_buf,
+        saw_buf,
+        fizz_buf,
+        lead_buf,
+        sparkle_buf,
+        pluck_buf,
+        arp_buf,
+        piano_buf,
+        mbox_buf,
+        rhodes_buf,
+    )
+    gc.collect()
 
     # Gentle 2.4-second fade out on Outro tail
     fade_start = round(tl.beats_to_seconds(337.0) * v.SAMPLE_RATE)
@@ -1955,7 +2129,10 @@ def main() -> None:
     wav_path = OUT_DIR / f"mochi_starlight_{VERSION}.wav"
     m4a_path = OUT_DIR / f"mochi_starlight_{VERSION}.m4a"
     mastered.save_wav(wav_path)
-    mastered.save_m4a(m4a_path)
+    if shutil.which("ffmpeg") is not None:
+        mastered.save_m4a(m4a_path)
+    else:
+        print("Skipping M4A export (ffmpeg not found on PATH).", flush=True)
 
     # 11. Full Audio Analysis + Section Loudness Breakdown
     rep = analyze_audio(mastered)

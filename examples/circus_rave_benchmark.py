@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import gc
 import math
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -42,6 +43,7 @@ from vibewhl import (
     measure_true_peak_dbtp,
     note_to_midi,
 )
+from vibewhl.assembly import RenderTask, render_tasks_parallel
 from vibewhl.core.timeline import sustain_pedal_events
 from vibewhl.fx.studio_chains import (
     de_harsh_eq,
@@ -66,6 +68,7 @@ from vibewhl.instruments.foley import (
     white_noise_downlifter,
     white_noise_riser,
 )
+from vibewhl.instruments.sfz import clear_sfz_caches
 
 BPM = 185.0
 BEATS_PER_BAR = 4
@@ -2304,103 +2307,240 @@ def main() -> None:
         }
     )
 
-    kick_buf = kit.render(kick_notes, timeline=tl, duration_seconds=dur_sec)
-    drums_buf = kit.render(drums_notes, timeline=tl, duration_seconds=dur_sec)
-    cymbal_wall_buf = kit.render(
-        cymbal_wall_notes, timeline=tl, duration_seconds=dur_sec
-    )
-    v2_drums_buf = kit.render(v2_drums_notes, timeline=tl, duration_seconds=dur_sec)
-
-    sub_bass_buf = Synth("sub_bass", num_voices=2).render(
-        sub_bass_notes, timeline=tl, duration_seconds=dur_sec
-    )
-    grit_bass_buf = Synth(
-        "grit_saw_bass", num_voices=2, params={"cutoff": 2200.0, "drive": 2.0}
-    ).render(grit_bass_notes, timeline=tl, duration_seconds=dur_sec)
-    pluck_bass_buf = Synth("lynx_pluck", num_voices=2).render(
-        pluck_bass_notes, timeline=tl, duration_seconds=dur_sec
-    )
-    v2_sub_buf = Synth("sub_bass", num_voices=2).render(
-        v2_sub_notes, timeline=tl, duration_seconds=dur_sec
-    )
-
-    # Crisp, silky LYNX-derived band-limited synths (open 8-11 kHz air, gentle -2 dB @ 2.9 kHz ear safety!)
-    supersaw_chords_buf = Synth(
-        "lynx_supersaw", num_voices=12, params={"cutoff": 9500.0}
-    ).render(supersaw_chords_notes, timeline=tl, duration_seconds=dur_sec)
-    circus_lead_buf = Synth(
-        "hyper_supersaw",
-        num_voices=1,
-        params={"detune": 0.015, "cutoff": 9800.0, "glide": 0.025, "release": 0.08},
-    ).render(circus_lead_notes, timeline=tl, duration_seconds=dur_sec)
-
-    lead_l_buf = Synth(
-        "pulse_lead",
-        num_voices=2,
-        params={"duty": 0.32, "cutoff": 8500.0, "glide": 0.015},
-    ).render(lead_l_notes, timeline=tl, duration_seconds=dur_sec)
-    lead_r_buf = Synth(
-        "formant_saw_lead", num_voices=4, params={"drive": 1.6, "glide": 0.015}
-    ).render(lead_r_notes, timeline=tl, duration_seconds=dur_sec)
-    screaming_lead_buf = Synth(
-        "screaming_lead", num_voices=2, params={"glide": 0.012}
-    ).render(screaming_lead_notes, timeline=tl, duration_seconds=dur_sec)
-
-    # Real recorded Salamander Grand Piano SFZ (Yamaha C5) with release-cut for mechanical staccato!
+    # Render all DrumKit, SFZ Piano, and Faust Synth stems via unified parallel path
     piano_sfz = StudioBundle.load_sfz("salamander-piano", "*Salamander*.sfz")
-    staccato_piano_buf = piano_sfz.render(
-        staccato_piano_notes,
-        timeline=tl,
-        duration_seconds=dur_sec,
-        release_override=0.028,
-        gain=1.15,
-    )
     pre_pedal_cc = sustain_pedal_events(
         [b(PRE1_BAR + i, 0.0) for i in range(7)], release_gap_beats=0.06
     )
-    sustain_piano_buf = piano_sfz.render(
-        sustain_piano_notes,
-        timeline=tl,
-        duration_seconds=dur_sec,
-        cc_events=pre_pedal_cc,
-        gain=1.10,
-    )
-    del piano_sfz
-    gc.collect()
+    stem_tasks = [
+        RenderTask(
+            "kick",
+            instrument=kit,
+            notes=kick_notes,
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+        ),
+        RenderTask(
+            "drums",
+            instrument=kit,
+            notes=drums_notes,
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+        ),
+        RenderTask(
+            "cymbal_wall",
+            instrument=kit,
+            notes=cymbal_wall_notes,
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+        ),
+        RenderTask(
+            "v2_drums",
+            instrument=kit,
+            notes=v2_drums_notes,
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+        ),
+        RenderTask(
+            "staccato_piano",
+            instrument=piano_sfz,
+            notes=staccato_piano_notes,
+            render_kwargs={
+                "timeline": tl,
+                "duration_seconds": dur_sec,
+                "release_override": 0.028,
+                "gain": 1.15,
+            },
+        ),
+        RenderTask(
+            "sustain_piano",
+            instrument=piano_sfz,
+            notes=sustain_piano_notes,
+            render_kwargs={
+                "timeline": tl,
+                "duration_seconds": dur_sec,
+                "cc_events": pre_pedal_cc,
+                "gain": 1.10,
+            },
+        ),
+        RenderTask(
+            "sub_bass",
+            instrument=Synth("sub_bass", num_voices=2),
+            notes=sub_bass_notes,
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+        ),
+        RenderTask(
+            "grit_bass",
+            instrument=Synth(
+                "grit_saw_bass", num_voices=2, params={"cutoff": 2200.0, "drive": 2.0}
+            ),
+            notes=grit_bass_notes,
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+        ),
+        RenderTask(
+            "pluck_bass",
+            instrument=Synth("lynx_pluck", num_voices=2),
+            notes=pluck_bass_notes,
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+        ),
+        RenderTask(
+            "v2_sub",
+            instrument=Synth("sub_bass", num_voices=2),
+            notes=v2_sub_notes,
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+        ),
+        RenderTask(
+            "supersaw_chords",
+            instrument=Synth("lynx_supersaw", num_voices=12, params={"cutoff": 9500.0}),
+            notes=supersaw_chords_notes,
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+        ),
+        RenderTask(
+            "circus_lead",
+            instrument=Synth(
+                "hyper_supersaw",
+                num_voices=1,
+                params={
+                    "detune": 0.015,
+                    "cutoff": 9800.0,
+                    "glide": 0.025,
+                    "release": 0.08,
+                },
+            ),
+            notes=circus_lead_notes,
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+        ),
+        RenderTask(
+            "lead_l",
+            instrument=Synth(
+                "pulse_lead",
+                num_voices=2,
+                params={"duty": 0.32, "cutoff": 8500.0, "glide": 0.015},
+            ),
+            notes=lead_l_notes,
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+        ),
+        RenderTask(
+            "lead_r",
+            instrument=Synth(
+                "formant_saw_lead", num_voices=4, params={"drive": 1.6, "glide": 0.015}
+            ),
+            notes=lead_r_notes,
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+        ),
+        RenderTask(
+            "screaming_lead",
+            instrument=Synth("screaming_lead", num_voices=2, params={"glide": 0.012}),
+            notes=screaming_lead_notes,
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+        ),
+        RenderTask(
+            "guitar_l",
+            instrument=Synth(
+                "overdrive_guitar",
+                num_voices=4,
+                params={"drive": 2.8, "release": 0.015},
+            ),
+            notes=guitar_l_notes,
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+        ),
+        RenderTask(
+            "guitar_r",
+            instrument=Synth(
+                "overdrive_guitar",
+                num_voices=4,
+                params={"drive": 2.8, "release": 0.015},
+            ),
+            notes=guitar_r_notes,
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+        ),
+        RenderTask(
+            "calliope",
+            instrument=Synth("calliope", num_voices=4),
+            notes=calliope_notes,
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+        ),
+        RenderTask(
+            "chiptune",
+            instrument=Synth(
+                "chiptune_arp",
+                num_voices=2,
+                params={"pw_rate": 12.33, "cutoff": 8000.0},
+            ),
+            notes=chiptune_notes,
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+        ),
+        RenderTask(
+            "chiptune_arp",
+            instrument=Synth(
+                "chiptune_arp",
+                num_voices=4,
+                params={"pw_rate": 12.33, "cutoff": 7400.0},
+            ),
+            notes=chiptune_arp_notes,
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+        ),
+        RenderTask(
+            "wide_pad",
+            instrument=Synth("juno_chorus_pad", num_voices=12),
+            notes=wide_pad_notes,
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+        ),
+        RenderTask(
+            "music_box_raw",
+            instrument=Synth("eerie_music_box", num_voices=6, params={"wow": 0.0068}),
+            notes=music_box_notes,
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+        ),
+        RenderTask(
+            "music_box_bell",
+            instrument=Synth("lynx_bell", num_voices=6),
+            notes=music_box_notes,
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+        ),
+        RenderTask(
+            "dark_pad",
+            instrument=Synth(
+                "dissonant_dark_pad", num_voices=8, params={"cutoff": 720.0}
+            ),
+            notes=dark_pad_notes,
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+        ),
+        RenderTask(
+            "bridge_arp",
+            instrument=Synth("lynx_pluck", num_voices=4),
+            notes=bridge_arp_notes,
+            render_kwargs={"timeline": tl, "duration_seconds": dur_sec},
+        ),
+    ]
+    stems = render_tasks_parallel(stem_tasks)
+    del piano_sfz, stem_tasks
+    clear_sfz_caches()
 
-    guitar_l_buf = Synth(
-        "overdrive_guitar", num_voices=4, params={"drive": 2.8, "release": 0.015}
-    ).render(guitar_l_notes, timeline=tl, duration_seconds=dur_sec)
-    guitar_r_buf = Synth(
-        "overdrive_guitar", num_voices=4, params={"drive": 2.8, "release": 0.015}
-    ).render(guitar_r_notes, timeline=tl, duration_seconds=dur_sec)
-    calliope_buf = Synth("calliope", num_voices=4).render(
-        calliope_notes, timeline=tl, duration_seconds=dur_sec
-    )
-    chiptune_buf = Synth(
-        "chiptune_arp", num_voices=2, params={"pw_rate": 12.33, "cutoff": 8000.0}
-    ).render(chiptune_notes, timeline=tl, duration_seconds=dur_sec)
-    chiptune_arp_buf = Synth(
-        "chiptune_arp", num_voices=4, params={"pw_rate": 12.33, "cutoff": 7400.0}
-    ).render(chiptune_arp_notes, timeline=tl, duration_seconds=dur_sec)
-    wide_pad_buf = Synth("juno_chorus_pad", num_voices=12).render(
-        wide_pad_notes, timeline=tl, duration_seconds=dur_sec
-    )
-    music_box_raw = Synth(
-        "eerie_music_box", num_voices=6, params={"wow": 0.0068}
-    ).render(music_box_notes, timeline=tl, duration_seconds=dur_sec)
-    music_box_bell = Synth("lynx_bell", num_voices=6).render(
-        music_box_notes, timeline=tl, duration_seconds=dur_sec
-    )
+    kick_buf = stems.pop("kick")
+    drums_buf = stems.pop("drums")
+    cymbal_wall_buf = stems.pop("cymbal_wall")
+    v2_drums_buf = stems.pop("v2_drums")
+    staccato_piano_buf = stems.pop("staccato_piano")
+    sustain_piano_buf = stems.pop("sustain_piano")
+    sub_bass_buf = stems.pop("sub_bass")
+    grit_bass_buf = stems.pop("grit_bass")
+    pluck_bass_buf = stems.pop("pluck_bass")
+    v2_sub_buf = stems.pop("v2_sub")
+    supersaw_chords_buf = stems.pop("supersaw_chords")
+    circus_lead_buf = stems.pop("circus_lead")
+    lead_l_buf = stems.pop("lead_l")
+    lead_r_buf = stems.pop("lead_r")
+    screaming_lead_buf = stems.pop("screaming_lead")
+    guitar_l_buf = stems.pop("guitar_l")
+    guitar_r_buf = stems.pop("guitar_r")
+    calliope_buf = stems.pop("calliope")
+    chiptune_buf = stems.pop("chiptune")
+    chiptune_arp_buf = stems.pop("chiptune_arp")
+    wide_pad_buf = stems.pop("wide_pad")
     music_box_buf = AudioBuffer.layer(
-        [music_box_raw, music_box_bell], weights=[0.72, 0.38]
+        [stems.pop("music_box_raw"), stems.pop("music_box_bell")], weights=[0.72, 0.38]
     )
-    dark_pad_buf = Synth(
-        "dissonant_dark_pad", num_voices=8, params={"cutoff": 720.0}
-    ).render(dark_pad_notes, timeline=tl, duration_seconds=dur_sec)
-    bridge_arp_buf = Synth("lynx_pluck", num_voices=4).render(
-        bridge_arp_notes, timeline=tl, duration_seconds=dur_sec
-    )
+    dark_pad_buf = stems.pop("dark_pad")
+    bridge_arp_buf = stems.pop("bridge_arp")
+    del stems
+    gc.collect()
 
     # =========================================================================
     # 3. CONSOLE MIXING, AUTOMATION, FILTER SWEEPS, TAPE STOP & GLITCH FILLS
@@ -3037,6 +3177,32 @@ def main() -> None:
     )
     # Session.render() stages mix.wav and stems atomically and applies post_master_fx
     # after mastering with true-peak re-verification.
+    del (
+        kick_buf,
+        drums_buf,
+        cymbal_wall_buf,
+        v2_drums_buf,
+        staccato_piano_buf,
+        sustain_piano_buf,
+        sub_bass_buf,
+        grit_bass_buf,
+        pluck_bass_buf,
+        v2_sub_buf,
+        supersaw_chords_buf,
+        circus_lead_buf,
+        lead_l_buf,
+        lead_r_buf,
+        screaming_lead_buf,
+        guitar_l_buf,
+        guitar_r_buf,
+        calliope_buf,
+        chiptune_buf,
+        chiptune_arp_buf,
+        wide_pad_buf,
+        music_box_buf,
+        dark_pad_buf,
+        bridge_arp_buf,
+    )
     gc.collect()
     bundle = session.render(
         OUT_DIR,
@@ -3044,7 +3210,7 @@ def main() -> None:
         ceiling_dbtp=-1.3,
         master_look="balanced",
         post_master_fx=post_cut,
-        export_m4a=True,
+        export_m4a=shutil.which("ffmpeg") is not None,
     )
     final_mix = bundle.mix
     final_mix_path = OUT_DIR / "mix.wav"
