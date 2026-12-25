@@ -326,12 +326,48 @@ def test_midi_fx_catalog_builders_aliases_presets_and_param_bounds() -> None:
         "euclidean_generator": ["euclidean"],
         "cc_modulator": [],
         "chord_stacks": [],
+        "euclid_seq": [],
         "groove": [],
         "melody_generator": [],
+        "midi_bloom": [],
+        "midi_rain": [],
+        "midi_stamp": [],
         "mpe_expression": [],
+        "note_adder": [],
+        "note_random": [],
         "quantize": [],
         "rhythm_generator": [],
+        "step_seq": [],
         "strum": [],
+        "super_midi": [],
+        "arpgen": [],
+        "bassgen": [],
+        "cadence": [],
+        "conductor": [],
+        "counterpointer": [],
+        "drift": [],
+        "drumgen": [],
+        "ghost": [],
+        "harmonic_atlas": [],
+        "lifeform": [],
+        "markov": [],
+        "melevolve": [],
+        "melgen": [],
+        "mnemosyne": [],
+        "oracle": [],
+        "padseq": [],
+        "polymeter": [],
+        "sprout": [],
+        "worms": [],
+        "xoxolo": [],
+        "gater": [],
+        "gremlin_driver": [],
+        "ground": [],
+        "m_mix": [],
+        "mixgen": [],
+        "retune": [],
+        "sidecar": [],
+        "t0x1c": [],
     }
     assert set(mc) == set(expected_aliases)
     for name, aliases in expected_aliases.items():
@@ -557,7 +593,7 @@ def test_cli_catalog_midi_fx_and_export_kinds() -> None:
 
     res_mfx_text = runner.invoke(cli_app, ["catalog", "--kind", "midi_fx"])
     assert res_mfx_text.exit_code == 0, res_mfx_text.output
-    assert "MIDI FX (22):" in res_mfx_text.output
+    assert "MIDI FX (58):" in res_mfx_text.output
     assert "arpeggiator" in res_mfx_text.output
     assert "Instruments (" not in res_mfx_text.output
     assert "Effects (" not in res_mfx_text.output

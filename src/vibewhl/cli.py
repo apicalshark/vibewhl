@@ -45,10 +45,12 @@ from vibewhl.assets import (
     AssetPlanItem,
     ProgressEvent,
     ensure_ir,
+    ensure_preset_pack,
     ensure_sfz_bank,
     ensure_soundfont,
     ensure_studio_pack,
     get_assets_dir,
+    list_preset_pack_files,
     list_soundbanks,
     plan_assets,
     summarize_asset_plan,
@@ -2712,6 +2714,13 @@ def fetch_assets(
             "--ir", help="Named OpenAIR impulse response from IR_REGISTRY (repeatable)."
         ),
     ] = None,
+    preset_pack: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--preset-pack",
+            help="Named preset/MIDI pack from PRESET_PACK_REGISTRY (repeatable, e.g. --preset-pack aquanode-soundscapes).",
+        ),
+    ] = None,
     studio: Annotated[
         bool,
         typer.Option(
@@ -2767,10 +2776,11 @@ def fetch_assets(
     if studio:
         sfz_list = [*STUDIO_STARTER_PACK, *sfz_list]
     ir_list = list(ir or [])
+    preset_pack_list = list(preset_pack or [])
     defaulted_sf2 = False
     if soundfont is not None:
         sf_list = [soundfont]
-    elif no_soundfont or sfz_list or ir_list or studio:
+    elif no_soundfont or sfz_list or ir_list or preset_pack_list or studio:
         sf_list = []
     else:
         sf_list = [DEFAULT_SOUNDFONT]
@@ -2782,6 +2792,7 @@ def fetch_assets(
         soundfonts=sf_list,
         sfz_banks=sfz_list,
         irs=ir_list,
+        preset_packs=preset_pack_list,
         cache_dir=directory,
         force=force,
     )
@@ -2904,6 +2915,31 @@ def fetch_assets(
                     status_lines.append(
                         f"Ready SF2 '{item.name}': {sf_path} ({size_bytes / 1e6:.2f} MB)"
                     )
+            elif item.kind == "preset-pack":
+                kwargs = {"cache_dir": directory, "force": force}
+                sig_params = inspect.signature(ensure_preset_pack).parameters
+                if "on_progress" in sig_params:
+                    kwargs["on_progress"] = progress_cb
+                if "offline" in sig_params and offline_opt is not None:
+                    kwargs["offline"] = offline_opt
+                pack_dir = ensure_preset_pack(item.name, **kwargs)
+                n_files = len(list_preset_pack_files(pack_dir))
+                fetched_items.append(
+                    {
+                        **item.to_dict(),
+                        "path": str(pack_dir),
+                        "preset_file_count": n_files,
+                    }
+                )
+                result_compat["preset_pack"] = {
+                    "name": item.name,
+                    "path": str(pack_dir),
+                    "preset_file_count": n_files,
+                }
+                if not quiet and not use_json:
+                    status_lines.append(
+                        f"Ready preset pack '{item.name}': {pack_dir} ({n_files} preset/MIDI files)"
+                    )
 
     if use_json:
         _emit_json(
@@ -2921,7 +2957,13 @@ def fetch_assets(
         typer.echo(line)
 
 
-_VALID_BANK_KINDS: tuple[str, ...] = ("starter-sfz", "sf2", "sfz", "ir")
+_VALID_BANK_KINDS: tuple[str, ...] = (
+    "starter-sfz",
+    "sf2",
+    "sfz",
+    "ir",
+    "preset-pack",
+)
 
 
 def _format_fidelity(info: dict[str, object]) -> str:

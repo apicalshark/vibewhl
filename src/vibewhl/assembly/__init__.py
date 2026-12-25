@@ -14,6 +14,12 @@ from vibewhl.core._hooks import (
 )
 
 if TYPE_CHECKING:
+    from vibewhl.assembly.aquanode_palettes import (
+        AQUANODE_PALETTES,
+        AquanodePalette,
+        get_aquanode_palette,
+        list_aquanode_palettes,
+    )
     from vibewhl.assembly.asset_bundle import (
         collect_session_assets,
         discover_session_assets,
@@ -106,6 +112,8 @@ register_dawproject_handlers(_lazy_export_dawproject, _lazy_import_dawproject)
 _register_build_instrument_from_preset_handler(_lazy_build_instrument_from_preset)
 
 _LAZY_IMPORTS: dict[str, str] = {
+    "AQUANODE_PALETTES": "vibewhl.assembly.aquanode_palettes",
+    "AquanodePalette": "vibewhl.assembly.aquanode_palettes",
     "Bus": "vibewhl.assembly.session",
     "CatalogRegistry": "vibewhl.assembly.catalog",
     "ControlRoomConfig": "vibewhl.assembly.session",
@@ -143,10 +151,12 @@ _LAZY_IMPORTS: dict[str, str] = {
     "effect_catalog": "vibewhl.assembly.catalog",
     "export_catalog": "vibewhl.assembly.catalog",
     "export_dawproject": "vibewhl.assembly.dawproject",
+    "get_aquanode_palette": "vibewhl.assembly.aquanode_palettes",
     "get_catalog_registry": "vibewhl.assembly.catalog",
     "get_instrument_registry": "vibewhl.assembly.registry",
     "import_dawproject": "vibewhl.assembly.dawproject",
     "instrument_catalog": "vibewhl.assembly.catalog",
+    "list_aquanode_palettes": "vibewhl.assembly.aquanode_palettes",
     "midi_fx_catalog": "vibewhl.assembly.catalog",
     "modulator_catalog": "vibewhl.assembly.catalog",
     "preset_from_fx_chain": "vibewhl.assembly.presets",
@@ -161,6 +171,8 @@ _LAZY_IMPORTS: dict[str, str] = {
 }
 
 __all__ = [
+    "AQUANODE_PALETTES",
+    "AquanodePalette",
     "Bus",
     "CatalogRegistry",
     "ControlRoomConfig",
@@ -197,10 +209,12 @@ __all__ = [
     "effect_catalog",
     "export_catalog",
     "export_dawproject",
+    "get_aquanode_palette",
     "get_catalog_registry",
     "get_instrument_registry",
     "import_dawproject",
     "instrument_catalog",
+    "list_aquanode_palettes",
     "midi_fx_catalog",
     "modulator_catalog",
     "preset_from_fx_chain",

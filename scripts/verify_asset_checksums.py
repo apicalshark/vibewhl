@@ -26,6 +26,7 @@ from vibewhl.assets import (
     DEFAULT_USER_AGENT,
     IR_REGISTRY,
     MAX_REDIRECTS,
+    PRESET_PACK_REGISTRY,
     SFZ_BANK_REGISTRY,
     SOUNDFONT_REGISTRY,
     AssetSpec,
@@ -41,6 +42,7 @@ def _all_assets() -> list[tuple[str, str, AssetSpec]]:
         ("sf2", SOUNDFONT_REGISTRY),
         ("sfz", SFZ_BANK_REGISTRY),
         ("ir", IR_REGISTRY),
+        ("preset-pack", PRESET_PACK_REGISTRY),
     ):
         for name, spec in registry.items():
             items.append((kind, name, spec))

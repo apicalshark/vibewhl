@@ -19,3 +19,51 @@ It incorporates or depends on the following open-source components under compati
    - numpy, scipy, soxr, soundfile, pydantic, pyyaml, librosa, pyloudnorm,
      typer, httpx, platformdirs, mido: permissive open-source licenses
      (BSD / MIT / Apache-2.0 / ISC)
+
+4. Aquanode Music Ecosystem (https://github.com/aquanodemusic)
+   - aquanode-soundscapes Preset & MIDI Pack (downloadable asset pack registered
+     in src/vibewhl/assets.py, pinned commit c050fabf402a60f1e8946b1bdc62bfb8ac2a6e92):
+     CC0-1.0 Universal (Public Domain Dedication)
+   - Clean-Room Pure-Python DSP & Modular Implementations inspired by
+     aquanode-plugins and aquanode-modular:
+     Locations: src/vibewhl/instruments/aquanode_presets.py,
+                src/vibewhl/instruments/aquanode_synths.py,
+                src/vibewhl/instruments/aquanode_synths_ext.py,
+                src/vibewhl/instruments/aquanode_physical.py,
+                src/vibewhl/instruments/aquanode_drums.py,
+                src/vibewhl/core/aquanode_modular.py,
+                src/vibewhl/fx/aquanode_reverb_delay.py,
+                src/vibewhl/fx/aquanode_filters_eq.py,
+                src/vibewhl/fx/aquanode_mod_dynamics.py,
+                src/vibewhl/fx/aquanode_spectral.py,
+                src/vibewhl/assembly/aquanode_palettes.py
+     License: GNU General Public License v3.0 or later (vibewhl original
+              clean-room Python/NumPy/SciPy code; zero AGPL-3.0 C++ source code
+              was copied or derived from upstream C++ sources).
+
+5. Danja Downspout Ecosystem (https://github.com/danja/downspout, v1.0.5)
+   - 108 integrated MIDI, instrument, audio FX, mixer, safety & analyzer engines
+     Locations: src/vibewhl/core/downspout_midi.py,
+                src/vibewhl/instruments/downspout_physical_drums.py,
+                src/vibewhl/instruments/downspout_synths.py,
+                src/vibewhl/fx/downspout_space_time.py,
+                src/vibewhl/fx/downspout_filters_spectral.py,
+                src/vibewhl/fx/downspout_dynamics_mix.py
+   - License: MIT License (compatible with GPL-3.0-or-later).
+   - Exclusion: plugins/sam is explicitly excluded due to unclear upstream license.
+
+6. SWTD Audio Ecosystem (https://github.com/swtdr34mz-afk)
+   - 105 integrated physical/acoustic instruments, drum machines, synthesizers,
+     audio FX, sidechain pumper (PUMP3), sequencer (T0X1C), and Eurorack CV
+     control engine (V0LT) ported from upstream C/C++ DSP source code.
+     Locations: src/vibewhl/instruments/swtd_physical.py,
+                src/vibewhl/instruments/swtd_drums.py,
+                src/vibewhl/instruments/swtd_synths_analog.py,
+                src/vibewhl/instruments/swtd_synths_poly.py,
+                src/vibewhl/instruments/swtd_synths_digital.py,
+                src/vibewhl/fx/swtd_fx_space_color.py,
+                src/vibewhl/fx/swtd_fx_dynamics_drive.py,
+                src/vibewhl/core/swtd_control.py
+   - License: Mozilla Public License 2.0 (MPL-2.0) and GNU General Public
+              License v3.0 (GPL-3.0), both compatible with vibewhl's
+              GNU General Public License v3.0 or later (GPL-3.0-or-later).

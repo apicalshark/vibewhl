@@ -22,7 +22,7 @@ from urllib.parse import urlparse
 
 from platformdirs import user_data_dir
 
-from vibewhl.core.errors import VibewhlError
+from vibewhl.core.errors import ParameterValidationError, VibewhlError
 from vibewhl.theory._suggestions import format_unknown_name_error
 
 if TYPE_CHECKING:
@@ -1508,6 +1508,31 @@ IR_REGISTRY: dict[str, AssetSpec] = {
     ),
 }
 
+PRESET_PACK_REGISTRY: dict[str, AssetSpec] = {
+    "aquanode-soundscapes": AssetSpec(
+        name="aquanode-soundscapes",
+        filename="aquanode-soundscapes-c050fabf402a.zip",
+        url="https://github.com/aquanodemusic/aquanode-soundscapes/archive/c050fabf402a60f1e8946b1bdc62bfb8ac2a6e92.zip",
+        license="CC0-1.0 Public Domain (Aquanode Soundscapes — 451 Vital presets, 12 DX7 .syx banks, 67 Alpha 3 .fxp presets, 41 MIDI patterns)",
+        version="c050fabf402a",
+        sha256="24fdf2bfc53dcef4a34d8139c8f09ea0d4e241a9f1065381ae974a0913a70c73",
+        min_bytes=50_000_000,
+        expected_download_bytes=106_034_825,
+        tier="standard",
+        category="presets",
+        description=(
+            "Public-domain Aquanode Soundscapes pack containing 451 .vital presets "
+            "(with embedded wavetables), 12 DX7 .syx banks (384 FM patches), "
+            "67 LinPlug Alpha 3 .fxp presets, 41 ambient/dub/DnB/psychill MIDI patterns, "
+            "and PlugData/Patcher patches."
+        ),
+        attribution="Aquanode (aquanodemusic, CC0-1.0)",
+        audio_format="SYX/VITAL/FXP/MID",
+    ),
+}
+
+AQUANODE_PRESET_EXTENSIONS: tuple[str, ...] = (".syx", ".vital", ".fxp", ".mid")
+
 DEFAULT_SOUNDFONT = "generaluser-gs"
 STUDIO_SOUNDFONT = "musescore-general"
 BUNDLED_SFZ_DIR: Path = Path(__file__).resolve().parent / "data" / "sfz"
@@ -2478,6 +2503,152 @@ def is_ir_cached(
     return None
 
 
+def _is_preset_pack_ready(pack_dir: Path, spec: AssetSpec) -> bool:
+    if not pack_dir.is_dir():
+        return False
+    manifest = _read_bank_manifest(pack_dir)
+    if manifest is None:
+        return False
+    expected_sha256 = _validate_sha256(spec.sha256)
+    manifest_sha256 = manifest.get("sha256")
+    return (
+        manifest.get("version") == spec.version
+        and isinstance(manifest_sha256, str)
+        and manifest_sha256.lower() == expected_sha256
+    )
+
+
+def ensure_preset_pack(
+    name: str,
+    *,
+    cache_dir: str | Path | None = None,
+    force: bool = False,
+    on_progress: ProgressCallback | None = None,
+    client: httpx.Client | None = None,
+    offline: bool | None = None,
+) -> Path:
+    """Ensure a curated, version-locked preset/MIDI pack is downloaded and extracted locally."""
+    if name not in PRESET_PACK_REGISTRY:
+        raise ParameterValidationError(
+            format_unknown_name_error("preset pack", name, PRESET_PACK_REGISTRY)
+        )
+
+    spec = PRESET_PACK_REGISTRY[name]
+    expected_sha256 = _validate_sha256(spec.sha256)
+    offline_mode = _is_offline(offline)
+    root = get_assets_dir(cache_dir, create=not offline_mode)
+    pack_dir = root / "preset_packs" / name
+    with _get_path_lock(pack_dir):
+        if not force and _is_preset_pack_ready(pack_dir, spec):
+            return pack_dir
+
+        download_kwargs = (
+            {"max_bytes": spec.max_bytes} if spec.max_bytes is not None else {}
+        )
+        zip_path = root / "preset_packs" / spec.filename
+        if (
+            not force
+            and zip_path.exists()
+            and zip_path.stat().st_size >= spec.min_bytes
+            and _sha256_file(zip_path) == expected_sha256
+        ):
+            digest = expected_sha256
+        else:
+            if offline_mode:
+                raise OfflineAssetError(
+                    f"Offline mode is enabled and preset pack '{name}' is not cached at {pack_dir}. "
+                    f"Disable VIBEWHL_OFFLINE / --offline to download it."
+                )
+            _, digest = _download_atomic(
+                spec.url,
+                zip_path,
+                min_bytes=spec.min_bytes,
+                sha256=expected_sha256,
+                mirrors=spec.mirrors,
+                timeout=300.0,
+                on_progress=on_progress,
+                asset_name=name,
+                client=client,
+                **download_kwargs,
+            )
+
+        if pack_dir.exists():
+            shutil.rmtree(pack_dir)
+        _extract_zip_safe(zip_path, pack_dir, on_progress=on_progress, asset_name=name)
+        if zip_path.exists():
+            zip_path.unlink()
+
+        manifest = {
+            "name": spec.name,
+            "version": spec.version,
+            "sha256": digest,
+            "url": spec.url,
+        }
+        (pack_dir / BANK_MANIFEST_FILENAME).write_text(
+            json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+        )
+        return pack_dir
+
+
+def is_preset_pack_cached(
+    name: str,
+    *,
+    cache_dir: str | Path | None = None,
+) -> Path | None:
+    """Return the cached preset pack directory if already ready on disk, else ``None`` (never downloads)."""
+    spec = PRESET_PACK_REGISTRY.get(name)
+    if spec is None:
+        return None
+    pack_dir = get_assets_dir(cache_dir, create=False) / "preset_packs" / name
+    return pack_dir if _is_preset_pack_ready(pack_dir, spec) else None
+
+
+def list_preset_pack_files(
+    pack_dir: str | Path,
+    *,
+    extensions: Sequence[str] = AQUANODE_PRESET_EXTENSIONS,
+) -> list[Path]:
+    """Return sorted file paths matching ``extensions`` (case-insensitive) inside ``pack_dir``."""
+    root = Path(pack_dir)
+    if not root.is_dir():
+        return []
+    wanted = {
+        ext.lower() if ext.startswith(".") else f".{ext.lower()}" for ext in extensions
+    }
+    matches = [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in wanted]
+    matches.sort(key=lambda p: p.as_posix().lower())
+    return matches
+
+
+def locate_aquanode_soundscapes_files(
+    pack_dir: str | Path | None = None,
+    *,
+    cache_dir: str | Path | None = None,
+) -> dict[str, list[Path]]:
+    """Locate ``.syx``, ``.vital``, ``.fxp``, and ``.mid`` files in an installed ``aquanode-soundscapes`` pack.
+
+    When ``pack_dir`` is omitted, resolves the cached pack directory from ``get_assets_dir(cache_dir)``.
+    Returns a dictionary keyed by ``"syx"``, ``"vital"``, ``"fxp"``, and ``"mid"``.
+    """
+    if pack_dir is not None:
+        root = Path(pack_dir)
+    else:
+        cached = is_preset_pack_cached("aquanode-soundscapes", cache_dir=cache_dir)
+        root = (
+            cached
+            if cached is not None
+            else get_assets_dir(cache_dir, create=False)
+            / "preset_packs"
+            / "aquanode-soundscapes"
+        )
+    return {
+        "syx": list_preset_pack_files(root, extensions=(".syx",)),
+        "vital": list_preset_pack_files(root, extensions=(".vital",)),
+        "fxp": list_preset_pack_files(root, extensions=(".fxp",)),
+        "mid": list_preset_pack_files(root, extensions=(".mid",)),
+    }
+
+
 def _path_disk_bytes(path: Path) -> int:
     """Return total on-disk bytes for a file or directory without creating paths."""
     try:
@@ -2556,6 +2727,7 @@ def plan_assets(
     soundfonts: Sequence[str] = (),
     sfz_banks: Sequence[str] = (),
     irs: Sequence[str] = (),
+    preset_packs: Sequence[str] = (),
     cache_dir: str | Path | None = None,
     force: bool = False,
 ) -> list[AssetPlanItem]:
@@ -2617,6 +2789,28 @@ def plan_assets(
                 kind="ir",
                 spec=spec,
                 destination=dest,
+                cached=cached,
+                cached_bytes=cached_bytes,
+                force=force,
+            )
+        )
+
+    for name in _dedupe_preserve_order(preset_packs):
+        if name not in PRESET_PACK_REGISTRY:
+            valid = ", ".join(sorted(PRESET_PACK_REGISTRY))
+            raise ParameterValidationError(
+                f"Unknown preset pack '{name}'. Available: {valid}"
+            )
+        spec = PRESET_PACK_REGISTRY[name]
+        pack_dir = root / "preset_packs" / name
+        cached = _is_preset_pack_ready(pack_dir, spec)
+        cached_bytes = _path_disk_bytes(pack_dir)
+        items.append(
+            _build_asset_plan_item(
+                key=f"preset-pack:{name}",
+                kind="preset-pack",
+                spec=spec,
+                destination=pack_dir,
                 cached=cached,
                 cached_bytes=cached_bytes,
                 force=force,
@@ -2710,9 +2904,9 @@ def list_soundbanks(
     cache_dir: str | Path | None = None,
     *,
     tier: QualityTier | None = None,
-    kind: Literal["sfz", "sf2", "ir"] | None = None,
+    kind: Literal["sfz", "sf2", "ir", "preset-pack"] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Return status and fidelity metadata for bundled starter SFZ patches and registered SF2/SFZ/IR assets."""
+    """Return status and fidelity metadata for bundled starter SFZ patches and registered SF2/SFZ/IR/preset-pack assets."""
     root = get_assets_dir(cache_dir, create=False)
     out: dict[str, dict[str, Any]] = {}
     if kind in (None, "sfz") and tier in (None, "starter"):
@@ -2776,5 +2970,17 @@ def list_soundbanks(
                 cached=p.exists() and cached_bytes >= spec.min_bytes,
                 path=p,
                 cached_bytes=cached_bytes,
+            )
+    if kind in (None, "preset-pack"):
+        for k, spec in PRESET_PACK_REGISTRY.items():
+            if tier is not None and spec.tier != tier:
+                continue
+            d = root / "preset_packs" / k
+            out[f"preset-pack:{k}"] = _spec_metadata(
+                spec,
+                kind="preset-pack",
+                cached=_is_preset_pack_ready(d, spec),
+                path=d,
+                cached_bytes=_path_disk_bytes(d),
             )
     return out

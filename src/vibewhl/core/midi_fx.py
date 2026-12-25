@@ -60,6 +60,42 @@ ALLOWED_MIDI_FX_STAGES: frozenset[str] = frozenset(
         "quantize",
         "groove",
         "mpe_expression",
+        "note_adder",
+        "midi_bloom",
+        "midi_rain",
+        "midi_stamp",
+        "note_random",
+        "super_midi",
+        "euclid_seq",
+        "step_seq",
+        "arpgen",
+        "bassgen",
+        "cadence",
+        "conductor",
+        "counterpointer",
+        "drift",
+        "drumgen",
+        "ghost",
+        "harmonic_atlas",
+        "lifeform",
+        "markov",
+        "melevolve",
+        "melgen",
+        "mnemosyne",
+        "oracle",
+        "padseq",
+        "polymeter",
+        "sprout",
+        "worms",
+        "xoxolo",
+        "gater",
+        "gremlin_driver",
+        "ground",
+        "m_mix",
+        "mixgen",
+        "retune",
+        "sidecar",
+        "t0x1c",
     }
 )
 
@@ -4342,3 +4378,2266 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         return self._add_builtin(
             _fn, "mpe_expression", params, enabled=enabled, name=name
         )
+
+    def note_adder(
+        self,
+        *,
+        mode: Literal["scale", "manual", "cluster"] = "scale",
+        key: Key | str = "C",
+        scale_mode: str = "minor",
+        intervals: Sequence[int] | None = None,
+        cluster_size: Annotated[int, Param(min=2, max=8)] = 4,
+        cluster_spread: Annotated[int, Param(min=1, max=4)] = 2,
+        animate_beats: Annotated[float, Param(min=0.0, max=4.0, unit="beats")] = 0.0,
+        animate_mode: Literal["up", "down", "spread", "random"] = "up",
+        velocity_decay: Annotated[float, Param(min=0.2, max=1.0)] = 0.9,
+        humanize_beats: Annotated[float, Param(min=0.0, max=0.25, unit="beats")] = 0.0,
+        humanize_velocity: Annotated[int, Param(min=0, max=40)] = 0,
+        include_root: bool = True,
+        seed: int | None = None,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Expand incoming MIDI notes into chords or clusters (Aquanode NoteAdder-inspired)."""
+        adder = NoteAdder(
+            mode=mode,
+            key=key,
+            scale_mode=scale_mode,
+            intervals=intervals,
+            cluster_size=cluster_size,
+            cluster_spread=cluster_spread,
+            animate_beats=animate_beats,
+            animate_mode=animate_mode,
+            velocity_decay=velocity_decay,
+            humanize_beats=humanize_beats,
+            humanize_velocity=humanize_velocity,
+            include_root=include_root,
+            seed=0 if seed is None else int(seed),
+        )
+        key_str = f"{key.tonic} {key.mode}" if isinstance(key, Key) else str(key)
+        params: dict[str, Any] = {
+            "mode": adder.mode,
+            "key": key_str,
+            "scale_mode": adder.scale_mode,
+            "intervals": list(adder.intervals) if adder.intervals is not None else None,
+            "cluster_size": int(adder.cluster_size),
+            "cluster_spread": int(adder.cluster_spread),
+            "animate_beats": float(adder.animate_beats),
+            "animate_mode": adder.animate_mode,
+            "velocity_decay": float(adder.velocity_decay),
+            "humanize_beats": float(adder.humanize_beats),
+            "humanize_velocity": int(adder.humanize_velocity),
+            "include_root": bool(adder.include_root),
+        }
+
+        def _fn(
+            notes: list[NoteEvent],
+            *,
+            mode: Literal["scale", "manual", "cluster"],
+            key: str,
+            scale_mode: str,
+            intervals: Sequence[int] | None,
+            cluster_size: int,
+            cluster_spread: int,
+            animate_beats: float,
+            animate_mode: Literal["up", "down", "spread", "random"],
+            velocity_decay: float,
+            humanize_beats: float,
+            humanize_velocity: int,
+            include_root: bool,
+            seed: int = 0,
+        ) -> list[NoteEvent]:
+            return note_adder(
+                notes,
+                mode=mode,
+                key=key,
+                scale_mode=scale_mode,
+                intervals=intervals,
+                cluster_size=cluster_size,
+                cluster_spread=cluster_spread,
+                animate_beats=animate_beats,
+                animate_mode=animate_mode,
+                velocity_decay=velocity_decay,
+                humanize_beats=humanize_beats,
+                humanize_velocity=humanize_velocity,
+                include_root=include_root,
+                seed=seed,
+            )
+
+        return self._add_builtin(
+            _fn, "note_adder", params, enabled=enabled, name=name, seed=seed
+        )
+
+    def midi_bloom(
+        self,
+        *,
+        bloom_voices: Annotated[int, Param(min=2, max=12)] = 5,
+        spread_beats: Annotated[float, Param(min=0.05, max=4.0, unit="beats")] = 0.5,
+        key: Key | str = "C",
+        scale_mode: str = "minor",
+        octave_span: Annotated[int, Param(min=1, max=3)] = 2,
+        velocity_curve: Annotated[float, Param(min=0.3, max=1.0)] = 0.85,
+        seed: int | None = None,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Organic expanding harmonic/arpeggiated note blooms (Aquanode MidiBloom)."""
+        bloom = MidiBloom(
+            bloom_voices=bloom_voices,
+            spread_beats=spread_beats,
+            key=key,
+            scale_mode=scale_mode,
+            octave_span=octave_span,
+            velocity_curve=velocity_curve,
+            seed=0 if seed is None else int(seed),
+        )
+        key_str = f"{key.tonic} {key.mode}" if isinstance(key, Key) else str(key)
+        params: dict[str, Any] = {
+            "bloom_voices": int(bloom.bloom_voices),
+            "spread_beats": float(bloom.spread_beats),
+            "key": key_str,
+            "scale_mode": bloom.scale_mode,
+            "octave_span": int(bloom.octave_span),
+            "velocity_curve": float(bloom.velocity_curve),
+        }
+
+        def _fn(
+            notes: list[NoteEvent],
+            *,
+            bloom_voices: int,
+            spread_beats: float,
+            key: str,
+            scale_mode: str,
+            octave_span: int,
+            velocity_curve: float,
+            seed: int = 0,
+        ) -> list[NoteEvent]:
+            return midi_bloom(
+                notes,
+                bloom_voices=bloom_voices,
+                spread_beats=spread_beats,
+                key=key,
+                scale_mode=scale_mode,
+                octave_span=octave_span,
+                velocity_curve=velocity_curve,
+                seed=seed,
+            )
+
+        return self._add_builtin(
+            _fn, "midi_bloom", params, enabled=enabled, name=name, seed=seed
+        )
+
+    def midi_rain(
+        self,
+        *,
+        density: Annotated[float, Param(min=0.5, max=32.0)] = 4.0,
+        bars: Annotated[float, Param(min=0.25, max=16.0, unit="bars")] = 2.0,
+        beats_per_bar: Annotated[float, Param(min=1.0, max=12.0)] = 4.0,
+        key: Key | str = "C",
+        scale_mode: str = "minor",
+        low_pitch: Annotated[int, Param(min=24, max=96)] = 48,
+        high_pitch: Annotated[int, Param(min=36, max=115)] = 84,
+        min_velocity: Annotated[int, Param(min=1, max=127)] = 45,
+        max_velocity: Annotated[int, Param(min=1, max=127)] = 105,
+        note_beats: Annotated[float, Param(min=0.05, max=2.0, unit="beats")] = 0.25,
+        merge: bool = True,
+        seed: int | None = None,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Stochastic rainfall note generator constrained to scale/density (Aquanode MidiRain)."""
+        rain = MidiRain(
+            density=density,
+            bars=bars,
+            beats_per_bar=beats_per_bar,
+            key=key,
+            scale_mode=scale_mode,
+            low_pitch=low_pitch,
+            high_pitch=high_pitch,
+            min_velocity=min_velocity,
+            max_velocity=max_velocity,
+            note_beats=note_beats,
+            merge=merge,
+            seed=0 if seed is None else int(seed),
+        )
+        key_str = f"{key.tonic} {key.mode}" if isinstance(key, Key) else str(key)
+        params: dict[str, Any] = {
+            "density": float(rain.density),
+            "bars": float(rain.bars),
+            "beats_per_bar": float(rain.beats_per_bar),
+            "key": key_str,
+            "scale_mode": rain.scale_mode,
+            "low_pitch": int(rain.low_pitch),
+            "high_pitch": int(rain.high_pitch),
+            "min_velocity": int(rain.min_velocity),
+            "max_velocity": int(rain.max_velocity),
+            "note_beats": float(rain.note_beats),
+            "merge": bool(rain.merge),
+        }
+
+        def _fn(
+            notes: list[NoteEvent],
+            *,
+            density: float,
+            bars: float,
+            beats_per_bar: float,
+            key: str,
+            scale_mode: str,
+            low_pitch: int,
+            high_pitch: int,
+            min_velocity: int,
+            max_velocity: int,
+            note_beats: float,
+            merge: bool,
+            seed: int = 0,
+        ) -> list[NoteEvent]:
+            return midi_rain(
+                notes,
+                density=density,
+                bars=bars,
+                beats_per_bar=beats_per_bar,
+                key=key,
+                scale_mode=scale_mode,
+                low_pitch=low_pitch,
+                high_pitch=high_pitch,
+                min_velocity=min_velocity,
+                max_velocity=max_velocity,
+                note_beats=note_beats,
+                merge=merge,
+                seed=seed,
+            )
+
+        return self._add_builtin(
+            _fn, "midi_rain", params, enabled=enabled, name=name, seed=seed
+        )
+
+    def midi_stamp(
+        self,
+        *,
+        pattern: Sequence[int | float] | str = "X..x..x.X.x...x.",
+        step_beats: Annotated[float, Param(min=0.0625, max=2.0, unit="beats")] = 0.25,
+        gate: Annotated[float, Param(min=0.1, max=1.0)] = 0.75,
+        accent_boost: Annotated[float, Param(min=1.0, max=1.5)] = 1.18,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Rhythmic pattern stamper onto incoming pitch/chord events (Aquanode MidiStamp)."""
+        stamp = MidiStamp(
+            pattern=pattern,
+            step_beats=step_beats,
+            gate=gate,
+            accent_boost=accent_boost,
+        )
+        params: dict[str, Any] = {
+            "pattern": list(stamp.grid),
+            "step_beats": float(stamp.step_beats),
+            "gate": float(stamp.gate),
+            "accent_boost": float(stamp.accent_boost),
+        }
+
+        def _fn(
+            notes: list[NoteEvent],
+            *,
+            pattern: Sequence[int | float] | str,
+            step_beats: float,
+            gate: float,
+            accent_boost: float,
+            seed: int = 0,
+        ) -> list[NoteEvent]:
+            _ = seed
+            return midi_stamp(
+                notes,
+                pattern=pattern,
+                step_beats=step_beats,
+                gate=gate,
+                accent_boost=accent_boost,
+            )
+
+        return self._add_builtin(_fn, "midi_stamp", params, enabled=enabled, name=name)
+
+    def note_random(
+        self,
+        *,
+        pitch_range: Annotated[int, Param(min=0, max=24)] = 5,
+        octave_chance: Annotated[float, Param(min=0.0, max=1.0)] = 0.15,
+        velocity_jitter: Annotated[int, Param(min=0, max=64)] = 14,
+        probability: Annotated[float, Param(min=0.0, max=1.0)] = 0.9,
+        key: Key | str | None = None,
+        scale_mode: str = "minor",
+        seed: int | None = None,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Seeded random pitch/octave/velocity/probability mutator (Aquanode NoteRandom)."""
+        nr = NoteRandom(
+            pitch_range=pitch_range,
+            octave_chance=octave_chance,
+            velocity_jitter=velocity_jitter,
+            probability=probability,
+            key=key,
+            scale_mode=scale_mode,
+            seed=0 if seed is None else int(seed),
+        )
+        key_str = (
+            f"{key.tonic} {key.mode}"
+            if isinstance(key, Key)
+            else (None if key is None else str(key))
+        )
+        params: dict[str, Any] = {
+            "pitch_range": int(nr.pitch_range),
+            "octave_chance": float(nr.octave_chance),
+            "velocity_jitter": int(nr.velocity_jitter),
+            "probability": float(nr.probability),
+            "key": key_str,
+            "scale_mode": nr.scale_mode,
+        }
+
+        def _fn(
+            notes: list[NoteEvent],
+            *,
+            pitch_range: int,
+            octave_chance: float,
+            velocity_jitter: int,
+            probability: float,
+            key: str | None,
+            scale_mode: str,
+            seed: int = 0,
+        ) -> list[NoteEvent]:
+            return note_random(
+                notes,
+                pitch_range=pitch_range,
+                octave_chance=octave_chance,
+                velocity_jitter=velocity_jitter,
+                probability=probability,
+                key=key,
+                scale_mode=scale_mode,
+                seed=seed,
+            )
+
+        return self._add_builtin(
+            _fn, "note_random", params, enabled=enabled, name=name, seed=seed
+        )
+
+    def super_midi(
+        self,
+        *,
+        chord_intervals: Sequence[int] = (0, 7, 12),
+        strum_beats: Annotated[float, Param(min=0.0, max=0.5, unit="beats")] = 0.04,
+        echo_repeats: Annotated[int, Param(min=0, max=8)] = 2,
+        echo_delay_beats: Annotated[
+            float, Param(min=0.0625, max=2.0, unit="beats")
+        ] = 0.375,
+        echo_decay: Annotated[float, Param(min=0.2, max=0.95)] = 0.65,
+        arp_step_beats: Annotated[float, Param(min=0.0, max=1.0, unit="beats")] = 0.0,
+        seed: int | None = None,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Multi-lane chord/arp/strum/echo MIDI transformer (Aquanode SuperMidi)."""
+        sm = SuperMidi(
+            chord_intervals=chord_intervals,
+            strum_beats=strum_beats,
+            echo_repeats=echo_repeats,
+            echo_delay_beats=echo_delay_beats,
+            echo_decay=echo_decay,
+            arp_step_beats=arp_step_beats,
+            seed=0 if seed is None else int(seed),
+        )
+        params: dict[str, Any] = {
+            "chord_intervals": list(sm.chord_intervals),
+            "strum_beats": float(sm.strum_beats),
+            "echo_repeats": int(sm.echo_repeats),
+            "echo_delay_beats": float(sm.echo_delay_beats),
+            "echo_decay": float(sm.echo_decay),
+            "arp_step_beats": float(sm.arp_step_beats),
+        }
+
+        def _fn(
+            notes: list[NoteEvent],
+            *,
+            chord_intervals: Sequence[int],
+            strum_beats: float,
+            echo_repeats: int,
+            echo_delay_beats: float,
+            echo_decay: float,
+            arp_step_beats: float,
+            seed: int = 0,
+        ) -> list[NoteEvent]:
+            return super_midi(
+                notes,
+                chord_intervals=chord_intervals,
+                strum_beats=strum_beats,
+                echo_repeats=echo_repeats,
+                echo_delay_beats=echo_delay_beats,
+                echo_decay=echo_decay,
+                arp_step_beats=arp_step_beats,
+                seed=seed,
+            )
+
+        return self._add_builtin(
+            _fn, "super_midi", params, enabled=enabled, name=name, seed=seed
+        )
+
+    def euclid_seq(
+        self,
+        *,
+        steps: Annotated[int, Param(min=1, max=64)] = 16,
+        pulses: Annotated[int, Param(min=1, max=64)] = 5,
+        rotation: Annotated[int, Param(min=-64, max=64)] = 0,
+        step_beats: Annotated[float, Param(min=0.0625, max=2.0, unit="beats")] = 0.25,
+        bars: Annotated[float, Param(min=0.25, max=16.0, unit="bars")] = 1.0,
+        beats_per_bar: Annotated[float, Param(min=1.0, max=12.0)] = 4.0,
+        pitches: Sequence[int] = (60,),
+        velocity: Annotated[int, Param(min=1, max=127)] = 100,
+        gate: Annotated[float, Param(min=0.1, max=1.0)] = 0.75,
+        merge: bool = False,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Euclidean rhythm generator/sequencer MIDI stage (Aquanode EuclidSeq)."""
+        eq = EuclidSeq(
+            steps=steps,
+            pulses=pulses,
+            rotation=rotation,
+            step_beats=step_beats,
+            bars=bars,
+            beats_per_bar=beats_per_bar,
+            pitches=pitches,
+            velocity=velocity,
+            gate=gate,
+            merge=merge,
+        )
+        params: dict[str, Any] = {
+            "steps": int(eq.steps),
+            "pulses": int(eq.pulses),
+            "rotation": int(eq.rotation),
+            "step_beats": float(eq.step_beats),
+            "bars": float(eq.bars),
+            "beats_per_bar": float(eq.beats_per_bar),
+            "pitches": list(eq.pitches),
+            "velocity": int(eq.velocity),
+            "gate": float(eq.gate),
+            "merge": bool(eq.merge),
+        }
+
+        def _fn(
+            notes: list[NoteEvent],
+            *,
+            steps: int,
+            pulses: int,
+            rotation: int,
+            step_beats: float,
+            bars: float,
+            beats_per_bar: float,
+            pitches: Sequence[int],
+            velocity: int,
+            gate: float,
+            merge: bool,
+            seed: int = 0,
+        ) -> list[NoteEvent]:
+            _ = seed
+            return euclid_seq(
+                notes,
+                steps=steps,
+                pulses=pulses,
+                rotation=rotation,
+                step_beats=step_beats,
+                bars=bars,
+                beats_per_bar=beats_per_bar,
+                pitches=pitches,
+                velocity=velocity,
+                gate=gate,
+                merge=merge,
+            )
+
+        return self._add_builtin(_fn, "euclid_seq", params, enabled=enabled, name=name)
+
+    def step_seq(
+        self,
+        *,
+        pitches: Sequence[int | None] = (60, None, 63, 67, None, 65, 63, 60),
+        velocities: Sequence[int] | None = None,
+        step_beats: Annotated[float, Param(min=0.0625, max=2.0, unit="beats")] = 0.25,
+        bars: Annotated[float, Param(min=0.25, max=16.0, unit="bars")] = 1.0,
+        beats_per_bar: Annotated[float, Param(min=1.0, max=12.0)] = 4.0,
+        gate: Annotated[float, Param(min=0.1, max=1.0)] = 0.8,
+        swing: Annotated[float, Param(min=0.0, max=0.5)] = 0.0,
+        merge: bool = False,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Programmable step sequencer MIDI stage (Aquanode StepSeq)."""
+        sq = StepSeq(
+            pitches=pitches,
+            velocities=velocities,
+            step_beats=step_beats,
+            bars=bars,
+            beats_per_bar=beats_per_bar,
+            gate=gate,
+            swing=swing,
+            merge=merge,
+        )
+        params: dict[str, Any] = {
+            "pitches": list(sq.pitches),
+            "velocities": list(sq.velocities) if sq.velocities is not None else None,
+            "step_beats": float(sq.step_beats),
+            "bars": float(sq.bars),
+            "beats_per_bar": float(sq.beats_per_bar),
+            "gate": float(sq.gate),
+            "swing": float(sq.swing),
+            "merge": bool(sq.merge),
+        }
+
+        def _fn(
+            notes: list[NoteEvent],
+            *,
+            pitches: Sequence[int | None],
+            velocities: Sequence[int] | None,
+            step_beats: float,
+            bars: float,
+            beats_per_bar: float,
+            gate: float,
+            swing: float,
+            merge: bool,
+            seed: int = 0,
+        ) -> list[NoteEvent]:
+            _ = seed
+            return step_seq(
+                notes,
+                pitches=pitches,
+                velocities=velocities,
+                step_beats=step_beats,
+                bars=bars,
+                beats_per_bar=beats_per_bar,
+                gate=gate,
+                swing=swing,
+                merge=merge,
+            )
+
+        return self._add_builtin(_fn, "step_seq", params, enabled=enabled, name=name)
+
+    def _add_downspout_stage(
+        self,
+        stage_name: str,
+        cls_name: str,
+        params: dict[str, Any],
+        *,
+        enabled: bool = True,
+        name: str | None = None,
+        seed: int | None = None,
+    ) -> MidiFXChain:
+        """Internal helper delegating a Downspout MIDI stage to ``vibewhl.core.downspout_midi``."""
+
+        has_seed_param = "seed" in params
+        clean_params = {k: v for k, v in params.items() if k != "seed"}
+        stage_seed = (
+            seed
+            if seed is not None
+            else (int(params["seed"]) if has_seed_param else None)
+        )
+
+        def _fn(notes: list[NoteEvent], **kwargs: Any) -> list[NoteEvent]:
+            from vibewhl.core import downspout_midi as _dm
+
+            cls = getattr(_dm, cls_name)
+            call_kwargs = {k: v for k, v in kwargs.items() if k != "seed"}
+            if has_seed_param:
+                call_kwargs["seed"] = kwargs.get("seed", params["seed"])
+            return list(cls(**call_kwargs).process_notes(notes))
+
+        return self._add_builtin(
+            _fn, stage_name, clean_params, enabled=enabled, name=name, seed=stage_seed
+        )
+
+    def arpgen(
+        self,
+        *,
+        pattern: str = "up",
+        octaves: Annotated[int, Param(min=1, max=4)] = 2,
+        step_beats: Annotated[float, Param(min=0.0625, max=2.0, unit="beats")] = 0.25,
+        gate: Annotated[float, Param(min=0.05, max=1.0)] = 0.8,
+        swing: Annotated[float, Param(min=0.0, max=0.5)] = 0.0,
+        seed: Annotated[int, Param(min=0, max=2147483647)] = 42,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Multi-pattern arpeggiator with octave/direction/gate/swing (Downspout Arpgen)."""
+        return self._add_downspout_stage(
+            "arpgen",
+            "ArpgenMidi",
+            {
+                "pattern": pattern,
+                "octaves": int(octaves),
+                "step_beats": float(step_beats),
+                "gate": float(gate),
+                "swing": float(swing),
+                "seed": int(seed),
+            },
+            enabled=enabled,
+            name=name,
+            seed=seed,
+        )
+
+    def bassgen(
+        self,
+        *,
+        root: int | str = "C",
+        scale: str = "minor",
+        style: str = "house",
+        bars: Annotated[float, Param(min=0.25, max=16.0, unit="bars")] = 2.0,
+        step_beats: Annotated[float, Param(min=0.0625, max=2.0, unit="beats")] = 0.25,
+        density: Annotated[float, Param(min=0.05, max=1.0)] = 0.55,
+        octave: Annotated[int, Param(min=0, max=5)] = 2,
+        merge: bool = False,
+        seed: Annotated[int, Param(min=0, max=2147483647)] = 42,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Style/scale-aware generative bassline MIDI generator (Downspout Bassgen)."""
+        return self._add_downspout_stage(
+            "bassgen",
+            "BassgenMidi",
+            {
+                "root": root,
+                "scale": scale,
+                "style": style,
+                "bars": float(bars),
+                "step_beats": float(step_beats),
+                "density": float(density),
+                "octave": int(octave),
+                "merge": bool(merge),
+                "seed": int(seed),
+            },
+            enabled=enabled,
+            name=name,
+            seed=seed,
+        )
+
+    def cadence(
+        self,
+        *,
+        root: int | str = "C",
+        scale: str = "major",
+        cadence: str = "ii_v_i",
+        chord_beats: Annotated[float, Param(min=0.25, max=8.0, unit="beats")] = 2.0,
+        voicing_size: Annotated[int, Param(min=3, max=6)] = 4,
+        merge: bool = False,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Functional harmony / chord-progression cadence generator (Downspout Cadence)."""
+        return self._add_downspout_stage(
+            "cadence",
+            "CadenceMidi",
+            {
+                "root": root,
+                "scale": scale,
+                "cadence": cadence,
+                "chord_beats": float(chord_beats),
+                "voicing_size": int(voicing_size),
+                "merge": bool(merge),
+            },
+            enabled=enabled,
+            name=name,
+        )
+
+    def conductor(
+        self,
+        *,
+        curve: str = "arch",
+        phrase_beats: Annotated[float, Param(min=0.5, max=32.0, unit="beats")] = 8.0,
+        dynamic_depth: Annotated[float, Param(min=0.0, max=0.85)] = 0.35,
+        rubato_beats: Annotated[float, Param(min=0.0, max=0.25, unit="beats")] = 0.04,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Macro phrasing, velocity arc, and rubato dynamics conductor (Downspout Conductor)."""
+        return self._add_downspout_stage(
+            "conductor",
+            "ConductorMidi",
+            {
+                "curve": curve,
+                "phrase_beats": float(phrase_beats),
+                "dynamic_depth": float(dynamic_depth),
+                "rubato_beats": float(rubato_beats),
+            },
+            enabled=enabled,
+            name=name,
+        )
+
+    def counterpointer(
+        self,
+        *,
+        root: int | str = "C",
+        scale: str = "major",
+        species: Annotated[int, Param(min=1, max=4)] = 1,
+        above: bool = True,
+        merge: bool = True,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Species counterpoint melodic line generator (Downspout Counterpointer)."""
+        return self._add_downspout_stage(
+            "counterpointer",
+            "CounterpointerMidi",
+            {
+                "root": root,
+                "scale": scale,
+                "species": int(species),
+                "above": bool(above),
+                "merge": bool(merge),
+            },
+            enabled=enabled,
+            name=name,
+        )
+
+    def drift(
+        self,
+        *,
+        pitch_drift: Annotated[float, Param(min=0.0, max=1.0)] = 0.25,
+        timing_drift_beats: Annotated[
+            float, Param(min=0.0, max=0.25, unit="beats")
+        ] = 0.03,
+        velocity_drift: Annotated[float, Param(min=0.0, max=48.0)] = 10.0,
+        root: int | str = "C",
+        scale: str = "minor",
+        seed: Annotated[int, Param(min=0, max=2147483647)] = 42,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Slow stochastic pitch/timing/velocity evolutionary drift (Downspout Drift)."""
+        return self._add_downspout_stage(
+            "drift",
+            "DriftMidi",
+            {
+                "pitch_drift": float(pitch_drift),
+                "timing_drift_beats": float(timing_drift_beats),
+                "velocity_drift": float(velocity_drift),
+                "root": root,
+                "scale": scale,
+                "seed": int(seed),
+            },
+            enabled=enabled,
+            name=name,
+            seed=seed,
+        )
+
+    def drumgen(
+        self,
+        *,
+        style: str = "house",
+        bars: Annotated[float, Param(min=0.25, max=16.0, unit="bars")] = 2.0,
+        density: Annotated[float, Param(min=0.1, max=1.0)] = 0.65,
+        swing: Annotated[float, Param(min=0.0, max=0.5)] = 0.0,
+        merge: bool = False,
+        seed: Annotated[int, Param(min=0, max=2147483647)] = 42,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Multi-kit generative drum pattern MIDI generator (Downspout Drumgen)."""
+        return self._add_downspout_stage(
+            "drumgen",
+            "DrumgenMidi",
+            {
+                "style": style,
+                "bars": float(bars),
+                "density": float(density),
+                "swing": float(swing),
+                "merge": bool(merge),
+                "seed": int(seed),
+            },
+            enabled=enabled,
+            name=name,
+            seed=seed,
+        )
+
+    def ghost(
+        self,
+        *,
+        probability: Annotated[float, Param(min=0.0, max=1.0)] = 0.45,
+        velocity_scale: Annotated[float, Param(min=0.1, max=0.9)] = 0.42,
+        offset_beats: Annotated[float, Param(min=-0.5, max=0.5, unit="beats")] = -0.125,
+        seed: Annotated[int, Param(min=0, max=2147483647)] = 42,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Subtle syncopated ghost-note and grace-note injector (Downspout Ghost)."""
+        return self._add_downspout_stage(
+            "ghost",
+            "GhostMidi",
+            {
+                "probability": float(probability),
+                "velocity_scale": float(velocity_scale),
+                "offset_beats": float(offset_beats),
+                "seed": int(seed),
+            },
+            enabled=enabled,
+            name=name,
+            seed=seed,
+        )
+
+    def harmonic_atlas(
+        self,
+        *,
+        root_midi: Annotated[int, Param(min=24, max=96)] = 60,
+        minor: bool = False,
+        path: str = "PLRPRL",
+        chord_beats: Annotated[float, Param(min=0.25, max=8.0, unit="beats")] = 2.0,
+        merge: bool = False,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Tonnetz / Neo-Riemannian harmonic lattice navigator (Downspout Harmonic Atlas)."""
+        return self._add_downspout_stage(
+            "harmonic_atlas",
+            "HarmonicAtlasMidi",
+            {
+                "root_midi": int(root_midi),
+                "minor": bool(minor),
+                "path": path,
+                "chord_beats": float(chord_beats),
+                "merge": bool(merge),
+            },
+            enabled=enabled,
+            name=name,
+        )
+
+    def lifeform(
+        self,
+        *,
+        rows: Annotated[int, Param(min=4, max=16)] = 8,
+        cols: Annotated[int, Param(min=4, max=16)] = 8,
+        steps: Annotated[int, Param(min=1, max=128)] = 16,
+        step_beats: Annotated[float, Param(min=0.0625, max=2.0, unit="beats")] = 0.25,
+        root: int | str = "C",
+        scale: str = "pentatonic_minor",
+        density: Annotated[float, Param(min=0.05, max=0.9)] = 0.35,
+        merge: bool = False,
+        seed: Annotated[int, Param(min=0, max=2147483647)] = 42,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Conway's Game of Life cellular-automaton step sequencer (Downspout Lifeform)."""
+        return self._add_downspout_stage(
+            "lifeform",
+            "LifeformMidi",
+            {
+                "rows": int(rows),
+                "cols": int(cols),
+                "steps": int(steps),
+                "step_beats": float(step_beats),
+                "root": root,
+                "scale": scale,
+                "density": float(density),
+                "merge": bool(merge),
+                "seed": int(seed),
+            },
+            enabled=enabled,
+            name=name,
+            seed=seed,
+        )
+
+    def markov(
+        self,
+        *,
+        steps: Annotated[int, Param(min=1, max=256)] = 16,
+        step_beats: Annotated[float, Param(min=0.0625, max=2.0, unit="beats")] = 0.25,
+        root: int | str = "C",
+        scale: str = "minor",
+        temperature: Annotated[float, Param(min=0.1, max=4.0)] = 1.0,
+        merge: bool = False,
+        seed: Annotated[int, Param(min=0, max=2147483647)] = 42,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Transition-matrix Markov chain melody/rhythm generator (Downspout Markov)."""
+        return self._add_downspout_stage(
+            "markov",
+            "MarkovMidi",
+            {
+                "steps": int(steps),
+                "step_beats": float(step_beats),
+                "root": root,
+                "scale": scale,
+                "temperature": float(temperature),
+                "merge": bool(merge),
+                "seed": int(seed),
+            },
+            enabled=enabled,
+            name=name,
+            seed=seed,
+        )
+
+    def melevolve(
+        self,
+        *,
+        generations: Annotated[int, Param(min=1, max=32)] = 4,
+        mutation_rate: Annotated[float, Param(min=0.0, max=1.0)] = 0.25,
+        root: int | str = "C",
+        scale: str = "minor",
+        seed: Annotated[int, Param(min=0, max=2147483647)] = 42,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Genetic-algorithm / evolutionary melody mutator (Downspout Melevolve)."""
+        return self._add_downspout_stage(
+            "melevolve",
+            "MelevolveMidi",
+            {
+                "generations": int(generations),
+                "mutation_rate": float(mutation_rate),
+                "root": root,
+                "scale": scale,
+                "seed": int(seed),
+            },
+            enabled=enabled,
+            name=name,
+            seed=seed,
+        )
+
+    def melgen(
+        self,
+        *,
+        root: int | str = "C",
+        scale: str = "minor",
+        contour: str = "arch",
+        bars: Annotated[float, Param(min=0.25, max=16.0, unit="bars")] = 2.0,
+        step_beats: Annotated[float, Param(min=0.0625, max=2.0, unit="beats")] = 0.5,
+        density: Annotated[float, Param(min=0.1, max=1.0)] = 0.75,
+        merge: bool = False,
+        seed: Annotated[int, Param(min=0, max=2147483647)] = 42,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Contour-driven generative melody composer (Downspout Melgen)."""
+        return self._add_downspout_stage(
+            "melgen",
+            "MelgenMidi",
+            {
+                "root": root,
+                "scale": scale,
+                "contour": contour,
+                "bars": float(bars),
+                "step_beats": float(step_beats),
+                "density": float(density),
+                "merge": bool(merge),
+                "seed": int(seed),
+            },
+            enabled=enabled,
+            name=name,
+            seed=seed,
+        )
+
+    def mnemosyne(
+        self,
+        *,
+        motif_length: Annotated[int, Param(min=1, max=32)] = 4,
+        repeats: Annotated[int, Param(min=1, max=16)] = 2,
+        variation: str = "transpose",
+        transpose_semitones: Annotated[int, Param(min=-24, max=24)] = 2,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Motif memory / thematic recall and variation processor (Downspout Mnemosyne)."""
+        return self._add_downspout_stage(
+            "mnemosyne",
+            "MnemosyneMidi",
+            {
+                "motif_length": int(motif_length),
+                "repeats": int(repeats),
+                "variation": variation,
+                "transpose_semitones": int(transpose_semitones),
+            },
+            enabled=enabled,
+            name=name,
+        )
+
+    def oracle(
+        self,
+        *,
+        continuation_steps: Annotated[int, Param(min=1, max=128)] = 8,
+        jump_probability: Annotated[float, Param(min=0.0, max=1.0)] = 0.35,
+        step_beats: Annotated[float, Param(min=0.0625, max=2.0, unit="beats")] = 0.5,
+        seed: Annotated[int, Param(min=0, max=2147483647)] = 42,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Factor-oracle improvisational continuation MIDI generator (Downspout Oracle)."""
+        return self._add_downspout_stage(
+            "oracle",
+            "OracleMidi",
+            {
+                "continuation_steps": int(continuation_steps),
+                "jump_probability": float(jump_probability),
+                "step_beats": float(step_beats),
+                "seed": int(seed),
+            },
+            enabled=enabled,
+            name=name,
+            seed=seed,
+        )
+
+    def padseq(
+        self,
+        *,
+        root: int | str = "C",
+        scale: str = "minor",
+        degrees: Sequence[int] = (0, 5, 3, 4),
+        chord_beats: Annotated[float, Param(min=0.5, max=16.0, unit="beats")] = 4.0,
+        voices: Annotated[int, Param(min=2, max=6)] = 4,
+        merge: bool = False,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Evolving chord-pad step sequencer with voice-leading (Downspout Padseq)."""
+        return self._add_downspout_stage(
+            "padseq",
+            "PadseqMidi",
+            {
+                "root": root,
+                "scale": scale,
+                "degrees": list(degrees),
+                "chord_beats": float(chord_beats),
+                "voices": int(voices),
+                "merge": bool(merge),
+            },
+            enabled=enabled,
+            name=name,
+        )
+
+    def polymeter(
+        self,
+        *,
+        lane_steps: Sequence[int] = (5, 7, 11),
+        lane_pulses: Sequence[int] = (3, 4, 5),
+        lane_pitches: Sequence[int] = (60, 64, 67),
+        step_beats: Annotated[float, Param(min=0.0625, max=2.0, unit="beats")] = 0.25,
+        bars: Annotated[float, Param(min=0.25, max=16.0, unit="bars")] = 2.0,
+        merge: bool = False,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Multi-lane Euclidean / polymetric polyrhythm generator (Downspout Polymeter)."""
+        return self._add_downspout_stage(
+            "polymeter",
+            "PolymeterMidi",
+            {
+                "lane_steps": list(lane_steps),
+                "lane_pulses": list(lane_pulses),
+                "lane_pitches": list(lane_pitches),
+                "step_beats": float(step_beats),
+                "bars": float(bars),
+                "merge": bool(merge),
+            },
+            enabled=enabled,
+            name=name,
+        )
+
+    def sprout(
+        self,
+        *,
+        axiom: str = "A",
+        iterations: Annotated[int, Param(min=1, max=7)] = 4,
+        root: int | str = "C",
+        scale: str = "pentatonic_major",
+        step_beats: Annotated[float, Param(min=0.0625, max=2.0, unit="beats")] = 0.25,
+        merge: bool = False,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """L-system Lindenmayer grammar fractal melody/rhythm generator (Downspout Sprout)."""
+        return self._add_downspout_stage(
+            "sprout",
+            "SproutMidi",
+            {
+                "axiom": axiom,
+                "iterations": int(iterations),
+                "root": root,
+                "scale": scale,
+                "step_beats": float(step_beats),
+                "merge": bool(merge),
+            },
+            enabled=enabled,
+            name=name,
+        )
+
+    def worms(
+        self,
+        *,
+        worms: Annotated[int, Param(min=1, max=6)] = 2,
+        steps: Annotated[int, Param(min=1, max=128)] = 16,
+        step_beats: Annotated[float, Param(min=0.0625, max=2.0, unit="beats")] = 0.25,
+        root: int | str = "C",
+        scale: str = "dorian",
+        curvature: Annotated[float, Param(min=0.05, max=1.5)] = 0.45,
+        merge: bool = False,
+        seed: Annotated[int, Param(min=0, max=2147483647)] = 42,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """2D pitch-time worm trajectory MIDI generator (Downspout Worms / ToneWorm)."""
+        return self._add_downspout_stage(
+            "worms",
+            "WormsMidi",
+            {
+                "worms": int(worms),
+                "steps": int(steps),
+                "step_beats": float(step_beats),
+                "root": root,
+                "scale": scale,
+                "curvature": float(curvature),
+                "merge": bool(merge),
+                "seed": int(seed),
+            },
+            enabled=enabled,
+            name=name,
+            seed=seed,
+        )
+
+    def xoxolo(
+        self,
+        *,
+        steps: Annotated[int, Param(min=1, max=64)] = 16,
+        step_beats: Annotated[float, Param(min=0.0625, max=2.0, unit="beats")] = 0.25,
+        probability: Annotated[float, Param(min=0.0, max=1.0)] = 0.9,
+        ratchet_count: Annotated[int, Param(min=2, max=6)] = 3,
+        swing: Annotated[float, Param(min=0.0, max=0.5)] = 0.0,
+        merge: bool = False,
+        seed: Annotated[int, Param(min=0, max=2147483647)] = 42,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """x0x-style multi-lane accent/ratchet/probability step sequencer (Downspout Xoxolo)."""
+        return self._add_downspout_stage(
+            "xoxolo",
+            "XoxoloMidi",
+            {
+                "steps": int(steps),
+                "step_beats": float(step_beats),
+                "probability": float(probability),
+                "ratchet_count": int(ratchet_count),
+                "swing": float(swing),
+                "merge": bool(merge),
+                "seed": int(seed),
+            },
+            enabled=enabled,
+            name=name,
+            seed=seed,
+        )
+
+    def gater(
+        self,
+        *,
+        even_channel: Annotated[int, Param(min=0, max=15)] = 0,
+        odd_channel: Annotated[int, Param(min=0, max=15)] = 1,
+        mode: str = "index",
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """MIDI-controlled stereo/channel note router splitting even vs odd notes (Downspout Gater)."""
+        return self._add_downspout_stage(
+            "gater",
+            "GaterMidi",
+            {
+                "even_channel": int(even_channel),
+                "odd_channel": int(odd_channel),
+                "mode": mode,
+            },
+            enabled=enabled,
+            name=name,
+        )
+
+    def gremlin_driver(
+        self,
+        *,
+        chaos: Annotated[float, Param(min=0.0, max=1.0)] = 0.6,
+        jitter_semitones: Annotated[int, Param(min=0, max=12)] = 2,
+        seed: Annotated[int, Param(min=0, max=2147483647)] = 42,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Chaotic/glitch modulation & parameter-jitter driver (Downspout Gremlin Driver)."""
+        return self._add_downspout_stage(
+            "gremlin_driver",
+            "GremlinDriverMidi",
+            {
+                "chaos": float(chaos),
+                "jitter_semitones": int(jitter_semitones),
+                "seed": int(seed),
+            },
+            enabled=enabled,
+            name=name,
+            seed=seed,
+        )
+
+    def ground(
+        self,
+        *,
+        window_beats: Annotated[float, Param(min=0.125, max=8.0, unit="beats")] = 1.0,
+        octave_shift: Annotated[int, Param(min=-3, max=1)] = -1,
+        keep_input: bool = True,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Bass-root / pedal-tone extractor & harmonic grounding processor (Downspout Ground)."""
+        return self._add_downspout_stage(
+            "ground",
+            "GroundMidi",
+            {
+                "window_beats": float(window_beats),
+                "octave_shift": int(octave_shift),
+                "keep_input": bool(keep_input),
+            },
+            enabled=enabled,
+            name=name,
+        )
+
+    def m_mix(
+        self,
+        *,
+        keep_probability: Annotated[float, Param(min=0.0, max=1.0)] = 0.75,
+        velocity_balance: Annotated[float, Param(min=0.1, max=2.0)] = 1.0,
+        seed: Annotated[int, Param(min=0, max=2147483647)] = 42,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Probabilistic / weighted MIDI stream mixer & merger (Downspout M-Mix)."""
+        return self._add_downspout_stage(
+            "m_mix",
+            "MMixMidi",
+            {
+                "keep_probability": float(keep_probability),
+                "velocity_balance": float(velocity_balance),
+                "seed": int(seed),
+            },
+            enabled=enabled,
+            name=name,
+            seed=seed,
+        )
+
+    def mixgen(
+        self,
+        *,
+        shape: str = "arch",
+        bars: Annotated[float, Param(min=0.25, max=32.0, unit="bars")] = 4.0,
+        min_value: Annotated[int, Param(min=0, max=127)] = 32,
+        max_value: Annotated[int, Param(min=0, max=127)] = 120,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Automated macro mix/dynamics curve generator across song sections (Downspout Mixgen)."""
+        return self._add_downspout_stage(
+            "mixgen",
+            "MixgenMidi",
+            {
+                "shape": shape,
+                "bars": float(bars),
+                "min_value": int(min_value),
+                "max_value": int(max_value),
+            },
+            enabled=enabled,
+            name=name,
+        )
+
+    def retune(
+        self,
+        *,
+        system: str = "just",
+        edo: Annotated[int, Param(min=5, max=72)] = 19,
+        root_midi: Annotated[int, Param(min=0, max=127)] = 60,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Microtonal / Scala / JI / EDO pitch-bend retuner (Downspout Retune)."""
+        return self._add_downspout_stage(
+            "retune",
+            "RetuneMidi",
+            {"system": system, "edo": int(edo), "root_midi": int(root_midi)},
+            enabled=enabled,
+            name=name,
+        )
+
+    def sidecar(
+        self,
+        *,
+        mode: str = "thirds",
+        root: int | str = "C",
+        scale: str = "minor",
+        delay_beats: Annotated[float, Param(min=0.0, max=4.0, unit="beats")] = 0.0,
+        velocity_scale: Annotated[float, Param(min=0.1, max=1.2)] = 0.78,
+        keep_input: bool = True,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Companion harmony / counter-melody follower track generator (Downspout Sidecar)."""
+        return self._add_downspout_stage(
+            "sidecar",
+            "SidecarMidi",
+            {
+                "mode": mode,
+                "root": root,
+                "scale": scale,
+                "delay_beats": float(delay_beats),
+                "velocity_scale": float(velocity_scale),
+                "keep_input": bool(keep_input),
+            },
+            enabled=enabled,
+            name=name,
+        )
+
+    def t0x1c(
+        self,
+        *,
+        mode: str = "chord",
+        root: Annotated[int, Param(min=0, max=127)] = 60,
+        scale: str = "minor",
+        steps: Annotated[int, Param(min=1, max=64)] = 16,
+        hits: Annotated[int, Param(min=1, max=64)] = 7,
+        rotate: Annotated[int, Param(min=-64, max=64)] = 0,
+        step_div: str = "1/16",
+        chord_type: str = "auto3",
+        progression: str = "i_vi_iv_v",
+        drum_style: str = "techno",
+        density: Annotated[float, Param(min=0.0, max=1.0)] = 0.65,
+        ratchet: Annotated[int, Param(min=1, max=8)] = 1,
+        accumulator: Annotated[int, Param(min=-12, max=12)] = 0,
+        mutate_amount: Annotated[float, Param(min=0.0, max=1.0)] = 0.0,
+        gate: Annotated[float, Param(min=0.05, max=1.0)] = 0.75,
+        velocity: Annotated[int, Param(min=1, max=127)] = 96,
+        channel: Annotated[int, Param(min=0, max=15)] = 0,
+        bars: Annotated[int, Param(min=1, max=32)] = 2,
+        seed: Annotated[int, Param(min=0, max=2147483647)] = 0,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """OXI-One-inspired chord/step/generative MIDI sequencer (SWTD T0X1C)."""
+
+        params: dict[str, Any] = {
+            "mode": mode,
+            "root": int(root),
+            "scale": scale,
+            "steps": int(steps),
+            "hits": int(hits),
+            "rotate": int(rotate),
+            "step_div": step_div,
+            "chord_type": chord_type,
+            "progression": progression,
+            "drum_style": drum_style,
+            "density": float(density),
+            "ratchet": int(ratchet),
+            "accumulator": int(accumulator),
+            "mutate_amount": float(mutate_amount),
+            "gate": float(gate),
+            "velocity": int(velocity),
+            "channel": int(channel),
+            "bars": int(bars),
+        }
+
+        def _fn(notes: list[NoteEvent], **kwargs: Any) -> list[NoteEvent]:
+            from vibewhl.core.swtd_control import T0x1cSequencer
+
+            call_kwargs = dict(kwargs)
+            call_kwargs.setdefault("seed", int(seed))
+            return T0x1cSequencer(**call_kwargs).process(notes)
+
+        return self._add_builtin(
+            _fn,
+            "t0x1c",
+            params,
+            enabled=enabled,
+            name=name,
+            seed=int(seed),
+        )
+
+
+# ------------------------------------------------------------------ NoteAdder MIDI FX
+
+
+_VALID_NOTE_ADDER_MODES: tuple[str, ...] = ("scale", "manual", "cluster")
+_VALID_NOTE_ADDER_ANIMATE_MODES: tuple[str, ...] = ("up", "down", "spread", "random")
+
+
+def _scale_degree_pitch(
+    root_pitch: int,
+    degree_step: int,
+    pitch_classes: tuple[int, ...],
+) -> int:
+    """Shift ``root_pitch`` by ``degree_step`` diatonic steps within ``pitch_classes``."""
+    scale_notes = [p for p in range(128) if (p % 12) in pitch_classes]
+    if not scale_notes:
+        return _clamp_pitch(root_pitch + degree_step)
+    base_idx = min(
+        range(len(scale_notes)),
+        key=lambda i: (abs(scale_notes[i] - root_pitch), scale_notes[i]),
+    )
+    target_idx = max(0, min(len(scale_notes) - 1, base_idx + int(degree_step)))
+    return scale_notes[target_idx]
+
+
+class NoteAdder:
+    """Aquanode-inspired MIDI chord/cluster expander supporting ``scale``, ``manual``, and ``cluster`` modes.
+
+    Expands incoming :class:`NoteEvent` streams into diatonic voicings, manual interval
+    stacks, or dense tone clusters with optional arpeggiation/animation timing,
+    per-voice velocity decay, and deterministic humanization.
+    """
+
+    def __init__(
+        self,
+        *,
+        mode: Literal["scale", "manual", "cluster"] = "scale",
+        key: Key | str = "C",
+        scale_mode: str = "minor",
+        intervals: Sequence[int] | None = None,
+        cluster_size: int = 4,
+        cluster_spread: int = 2,
+        animate_beats: float = 0.0,
+        animate_mode: Literal["up", "down", "spread", "random"] = "up",
+        velocity_decay: float = 0.9,
+        humanize_beats: float = 0.0,
+        humanize_velocity: int = 0,
+        include_root: bool = True,
+        seed: Annotated[int, Param(min=0, max=2147483647)] = 42,
+    ) -> None:
+        m = str(mode).strip().lower()
+        if m not in _VALID_NOTE_ADDER_MODES:
+            valid = ", ".join(_VALID_NOTE_ADDER_MODES)
+            raise ParameterValidationError(
+                f"NoteAdder mode must be one of ({valid}), got {mode!r}"
+            )
+        am = str(animate_mode).strip().lower()
+        if am not in _VALID_NOTE_ADDER_ANIMATE_MODES:
+            valid_am = ", ".join(_VALID_NOTE_ADDER_ANIMATE_MODES)
+            raise ParameterValidationError(
+                f"NoteAdder animate_mode must be one of ({valid_am}), got {animate_mode!r}"
+            )
+        if not math.isfinite(float(animate_beats)) or float(animate_beats) < 0.0:
+            raise ParameterValidationError(
+                f"NoteAdder animate_beats must be finite and >= 0, got {animate_beats!r}"
+            )
+        if not math.isfinite(float(humanize_beats)) or float(humanize_beats) < 0.0:
+            raise ParameterValidationError(
+                f"NoteAdder humanize_beats must be finite and >= 0, got {humanize_beats!r}"
+            )
+        if int(cluster_size) < 1:
+            raise ParameterValidationError(
+                f"NoteAdder cluster_size must be >= 1, got {cluster_size!r}"
+            )
+        if int(cluster_spread) < 1:
+            raise ParameterValidationError(
+                f"NoteAdder cluster_spread must be >= 1, got {cluster_spread!r}"
+            )
+
+        self.mode: Literal["scale", "manual", "cluster"] = m  # type: ignore[assignment]
+        self.key: Key = _resolve_key(key, scale_mode)
+        self.scale_mode: str = self.key.mode
+        self.intervals: tuple[int, ...] | None = (
+            tuple(int(i) for i in intervals) if intervals is not None else None
+        )
+        self.cluster_size: int = int(cluster_size)
+        self.cluster_spread: int = int(cluster_spread)
+        self.animate_beats: float = float(animate_beats)
+        self.animate_mode: Literal["up", "down", "spread", "random"] = am  # type: ignore[assignment]
+        self.velocity_decay: float = float(np.clip(velocity_decay, 0.1, 1.0))
+        self.humanize_beats: float = float(humanize_beats)
+        self.humanize_velocity: int = max(0, int(humanize_velocity))
+        self.include_root: bool = bool(include_root)
+        self.seed: int = int(seed)
+
+    def _expand_pitches(self, root_pitch: int) -> list[int]:
+        if self.mode == "manual":
+            offsets = self.intervals if self.intervals is not None else (0, 4, 7)
+            pitches = [_clamp_pitch(root_pitch + off) for off in offsets]
+            if self.include_root and root_pitch not in pitches:
+                pitches.insert(0, _clamp_pitch(root_pitch))
+            return list(dict.fromkeys(pitches))
+
+        if self.mode == "cluster":
+            pitches = [_clamp_pitch(root_pitch)] if self.include_root else []
+            step = 1
+            while len(pitches) < self.cluster_size:
+                up = _clamp_pitch(root_pitch + step * self.cluster_spread)
+                if up not in pitches:
+                    pitches.append(up)
+                if len(pitches) >= self.cluster_size:
+                    break
+                dn = _clamp_pitch(root_pitch - step * self.cluster_spread)
+                if dn not in pitches:
+                    pitches.append(dn)
+                step += 1
+                if step > 24:
+                    break
+            return sorted(pitches)
+
+        # mode == "scale"
+        degree_steps = self.intervals if self.intervals is not None else (0, 2, 4)
+        pcs = self.key.pitch_classes
+        pitches = [_scale_degree_pitch(root_pitch, deg, pcs) for deg in degree_steps]
+        if self.include_root:
+            snapped = _scale_degree_pitch(root_pitch, 0, pcs)
+            if snapped not in pitches:
+                pitches.insert(0, snapped)
+        return list(dict.fromkeys(pitches))
+
+    def process_notes(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        seed: int | None = None,
+    ) -> list[NoteEvent]:
+        """Expand ``notes`` into chords/clusters without mutating inputs."""
+        clean = _sanitize_notes(notes)
+        if not clean:
+            return []
+        rng = np.random.default_rng(self.seed if seed is None else int(seed))
+        out: list[NoteEvent] = []
+
+        for n in clean:
+            pitches = self._expand_pitches(int(n.pitch))
+            if self.animate_mode == "down":
+                ordered = list(reversed(pitches))
+            elif self.animate_mode == "spread":
+                # Center-outward ordering
+                mid = len(pitches) // 2
+                ordered = sorted(pitches, key=lambda p: abs(p - pitches[mid]))
+            elif self.animate_mode == "random":
+                perm = rng.permutation(len(pitches))
+                ordered = [pitches[int(i)] for i in perm]
+            else:
+                ordered = pitches
+
+            for voice_idx, pitch in enumerate(ordered):
+                t_off = float(voice_idx) * self.animate_beats
+                if self.humanize_beats > 0.0:
+                    t_off += float(
+                        rng.uniform(-self.humanize_beats, self.humanize_beats)
+                    )
+                start_beat = max(0.0, float(n.start_beat) + t_off)
+                dur = max(0.01, float(n.duration_beats) - max(0.0, t_off * 0.5))
+                vel_f = float(n.velocity) * (self.velocity_decay**voice_idx)
+                if self.humanize_velocity > 0:
+                    vel_f += float(
+                        rng.integers(
+                            -self.humanize_velocity, self.humanize_velocity + 1
+                        )
+                    )
+                out.append(
+                    n.model_copy(
+                        deep=True,
+                        update={
+                            "pitch": _clamp_pitch(pitch),
+                            "start_beat": start_beat,
+                            "duration_beats": dur,
+                            "velocity": _clamp_velocity(vel_f),
+                        },
+                    )
+                )
+        out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+        return out
+
+    def process(
+        self,
+        notes: Sequence[NoteEvent],
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+        *,
+        seed: int | None = None,
+    ) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
+        """Process a full MIDI stream tuple ``(notes, cc_events, pitch_bends)``."""
+        return (
+            self.process_notes(notes, seed=seed),
+            _copy_cc(cc_events),
+            _copy_bends(pitch_bends),
+        )
+
+    def __call__(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        seed: int | None = None,
+    ) -> list[NoteEvent]:
+        return self.process_notes(notes, seed=seed)
+
+
+def note_adder(
+    notes: Sequence[NoteEvent],
+    *,
+    mode: Literal["scale", "manual", "cluster"] = "scale",
+    key: Key | str = "C",
+    scale_mode: str = "minor",
+    intervals: Sequence[int] | None = None,
+    cluster_size: int = 4,
+    cluster_spread: int = 2,
+    animate_beats: float = 0.0,
+    animate_mode: Literal["up", "down", "spread", "random"] = "up",
+    velocity_decay: float = 0.9,
+    humanize_beats: float = 0.0,
+    humanize_velocity: int = 0,
+    include_root: bool = True,
+    seed: Annotated[int, Param(min=0, max=2147483647)] = 42,
+) -> list[NoteEvent]:
+    """Expand ``notes`` into chords or clusters using :class:`NoteAdder`."""
+    return NoteAdder(
+        mode=mode,
+        key=key,
+        scale_mode=scale_mode,
+        intervals=intervals,
+        cluster_size=cluster_size,
+        cluster_spread=cluster_spread,
+        animate_beats=animate_beats,
+        animate_mode=animate_mode,
+        velocity_decay=velocity_decay,
+        humanize_beats=humanize_beats,
+        humanize_velocity=humanize_velocity,
+        include_root=include_root,
+        seed=seed,
+    ).process_notes(notes)
+
+
+# ------------------------------------------------------------------ Wave 2 Aquanode MIDI FX Suite
+
+
+class MidiBloom:
+    """Organic expanding harmonic/arpeggiated note blooms."""
+
+    def __init__(
+        self,
+        *,
+        bloom_voices: int = 5,
+        spread_beats: float = 0.5,
+        key: Key | str = "C",
+        scale_mode: str = "minor",
+        octave_span: int = 2,
+        velocity_curve: float = 0.85,
+        seed: Annotated[int, Param(min=0, max=2147483647)] = 42,
+    ) -> None:
+        if int(bloom_voices) < 1:
+            raise ParameterValidationError(
+                f"MidiBloom bloom_voices must be >= 1, got {bloom_voices!r}"
+            )
+        if float(spread_beats) <= 0.0:
+            raise ParameterValidationError(
+                f"MidiBloom spread_beats must be > 0, got {spread_beats!r}"
+            )
+        self.bloom_voices: int = int(bloom_voices)
+        self.spread_beats: float = float(spread_beats)
+        self.key: Key = _resolve_key(key, scale_mode)
+        self.scale_mode: str = self.key.mode
+        self.octave_span: int = max(1, int(octave_span))
+        self.velocity_curve: float = float(np.clip(velocity_curve, 0.2, 1.0))
+        self.seed: int = int(seed)
+
+    def process_notes(
+        self, notes: Sequence[NoteEvent], *, seed: int | None = None
+    ) -> list[NoteEvent]:
+        clean = _sanitize_notes(notes)
+        if not clean:
+            return []
+        rng = np.random.default_rng(self.seed if seed is None else int(seed))
+        pcs = self.key.pitch_classes
+        out: list[NoteEvent] = []
+        for n in clean:
+            for v in range(self.bloom_voices):
+                # Golden-ratio / organic expanding degree offsets
+                deg = v * 2 + (1 if (v % 2 == 1 and rng.random() > 0.4) else 0)
+                deg = min(deg, 7 * self.octave_span)
+                p = _scale_degree_pitch(int(n.pitch), deg, pcs)
+                frac = float(v) / max(1.0, float(self.bloom_voices - 1))
+                t_off = self.spread_beats * (frac**1.35)
+                vel = _clamp_velocity(float(n.velocity) * (self.velocity_curve**v))
+                dur = max(0.05, float(n.duration_beats) * (1.0 - 0.35 * frac))
+                out.append(
+                    n.model_copy(
+                        deep=True,
+                        update={
+                            "pitch": _clamp_pitch(p),
+                            "start_beat": float(n.start_beat) + t_off,
+                            "duration_beats": dur,
+                            "velocity": vel,
+                        },
+                    )
+                )
+        out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+        return out
+
+    def __call__(
+        self, notes: Sequence[NoteEvent], *, seed: int | None = None
+    ) -> list[NoteEvent]:
+        return self.process_notes(notes, seed=seed)
+
+
+def midi_bloom(
+    notes: Sequence[NoteEvent],
+    *,
+    bloom_voices: int = 5,
+    spread_beats: float = 0.5,
+    key: Key | str = "C",
+    scale_mode: str = "minor",
+    octave_span: int = 2,
+    velocity_curve: float = 0.85,
+    seed: Annotated[int, Param(min=0, max=2147483647)] = 42,
+) -> list[NoteEvent]:
+    return MidiBloom(
+        bloom_voices=bloom_voices,
+        spread_beats=spread_beats,
+        key=key,
+        scale_mode=scale_mode,
+        octave_span=octave_span,
+        velocity_curve=velocity_curve,
+        seed=seed,
+    ).process_notes(notes)
+
+
+class MidiRain:
+    """Stochastic rainfall note generator constrained to scale and density."""
+
+    def __init__(
+        self,
+        *,
+        density: float = 4.0,
+        bars: float = 2.0,
+        beats_per_bar: float = 4.0,
+        key: Key | str = "C",
+        scale_mode: str = "minor",
+        low_pitch: int = 48,
+        high_pitch: int = 84,
+        min_velocity: int = 45,
+        max_velocity: int = 105,
+        note_beats: float = 0.25,
+        merge: bool = True,
+        seed: Annotated[int, Param(min=0, max=2147483647)] = 42,
+    ) -> None:
+        if float(density) <= 0.0:
+            raise ParameterValidationError(
+                f"MidiRain density must be > 0, got {density!r}"
+            )
+        self.density: float = float(density)
+        self.bars: float = max(0.25, float(bars))
+        self.beats_per_bar: float = max(1.0, float(beats_per_bar))
+        self.key: Key = _resolve_key(key, scale_mode)
+        self.scale_mode: str = self.key.mode
+        lo = _clamp_pitch(low_pitch)
+        hi = _clamp_pitch(high_pitch)
+        self.low_pitch: int = min(lo, hi)
+        self.high_pitch: int = max(lo, hi)
+        self.min_velocity: int = _clamp_velocity(min_velocity)
+        self.max_velocity: int = max(self.min_velocity, _clamp_velocity(max_velocity))
+        self.note_beats: float = max(0.02, float(note_beats))
+        self.merge: bool = bool(merge)
+        self.seed: int = int(seed)
+
+    def process_notes(
+        self, notes: Sequence[NoteEvent], *, seed: int | None = None
+    ) -> list[NoteEvent]:
+        rng = np.random.default_rng(self.seed if seed is None else int(seed))
+        total_beats = self.bars * self.beats_per_bar
+        n_drops = max(1, round(self.density * total_beats))
+        pcs = self.key.pitch_classes
+        pool = [
+            p for p in range(self.low_pitch, self.high_pitch + 1) if (p % 12) in pcs
+        ]
+        if not pool:
+            pool = [self.low_pitch]
+        generated: list[NoteEvent] = []
+        times = np.sort(rng.uniform(0.0, total_beats, size=n_drops))
+        for t in times:
+            p = int(pool[int(rng.integers(0, len(pool)))])
+            vel = int(rng.integers(self.min_velocity, self.max_velocity + 1))
+            dur = min(
+                self.note_beats * float(rng.uniform(0.6, 1.4)), total_beats - float(t)
+            )
+            if dur > 0.01:
+                generated.append(
+                    NoteEvent(
+                        pitch=p,
+                        start_beat=float(t),
+                        duration_beats=float(dur),
+                        velocity=vel,
+                    )
+                )
+        if self.merge:
+            return _sanitize_notes([n.model_copy(deep=True) for n in notes] + generated)
+        return _sanitize_notes(generated)
+
+    def __call__(
+        self, notes: Sequence[NoteEvent], *, seed: int | None = None
+    ) -> list[NoteEvent]:
+        return self.process_notes(notes, seed=seed)
+
+
+def midi_rain(
+    notes: Sequence[NoteEvent],
+    *,
+    density: float = 4.0,
+    bars: float = 2.0,
+    beats_per_bar: float = 4.0,
+    key: Key | str = "C",
+    scale_mode: str = "minor",
+    low_pitch: int = 48,
+    high_pitch: int = 84,
+    min_velocity: int = 45,
+    max_velocity: int = 105,
+    note_beats: float = 0.25,
+    merge: bool = True,
+    seed: Annotated[int, Param(min=0, max=2147483647)] = 42,
+) -> list[NoteEvent]:
+    return MidiRain(
+        density=density,
+        bars=bars,
+        beats_per_bar=beats_per_bar,
+        key=key,
+        scale_mode=scale_mode,
+        low_pitch=low_pitch,
+        high_pitch=high_pitch,
+        min_velocity=min_velocity,
+        max_velocity=max_velocity,
+        note_beats=note_beats,
+        merge=merge,
+        seed=seed,
+    ).process_notes(notes)
+
+
+class MidiStamp:
+    """Rhythmic pattern stamper that slices/retriggers incoming pitches onto a step grid."""
+
+    def __init__(
+        self,
+        *,
+        pattern: Sequence[int | float] | str = "X..x..x.X.x...x.",
+        step_beats: float = 0.25,
+        gate: float = 0.75,
+        accent_boost: float = 1.18,
+    ) -> None:
+        grid: list[int] = []
+        if isinstance(pattern, str):
+            for ch_sym in pattern:
+                if ch_sym in ("X", "2", "!"):
+                    grid.append(2)
+                elif ch_sym in ("x", "1", "*"):
+                    grid.append(1)
+                elif ch_sym in (".", "-", "0", "_"):
+                    grid.append(0)
+        else:
+            grid = [int(v) for v in pattern]
+        if not grid:
+            raise ParameterValidationError("MidiStamp pattern must be non-empty.")
+        self.grid: tuple[int, ...] = tuple(grid)
+        self.step_beats: float = max(0.03125, float(step_beats))
+        self.gate: float = float(np.clip(gate, 0.05, 1.0))
+        self.accent_boost: float = float(np.clip(accent_boost, 1.0, 1.5))
+
+    def process_notes(self, notes: Sequence[NoteEvent]) -> list[NoteEvent]:
+        clean = _sanitize_notes(notes)
+        if not clean:
+            return []
+        out: list[NoteEvent] = []
+        n_steps = len(self.grid)
+        for n in clean:
+            t0 = float(n.start_beat)
+            t1 = t0 + float(n.duration_beats)
+            step_idx = 0
+            cur = t0
+            while cur < t1 - 1e-6:
+                cell = self.grid[step_idx % n_steps]
+                if cell > 0:
+                    dur = min(self.step_beats * self.gate, t1 - cur)
+                    if dur > 1e-4:
+                        vel = _clamp_velocity(
+                            float(n.velocity)
+                            * (self.accent_boost if cell >= 2 else 1.0)
+                        )
+                        out.append(
+                            n.model_copy(
+                                deep=True,
+                                update={
+                                    "start_beat": cur,
+                                    "duration_beats": dur,
+                                    "velocity": vel,
+                                },
+                            )
+                        )
+                step_idx += 1
+                cur = t0 + step_idx * self.step_beats
+        out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+        return out
+
+    def __call__(self, notes: Sequence[NoteEvent]) -> list[NoteEvent]:
+        return self.process_notes(notes)
+
+
+def midi_stamp(
+    notes: Sequence[NoteEvent],
+    *,
+    pattern: Sequence[int | float] | str = "X..x..x.X.x...x.",
+    step_beats: float = 0.25,
+    gate: float = 0.75,
+    accent_boost: float = 1.18,
+) -> list[NoteEvent]:
+    return MidiStamp(
+        pattern=pattern,
+        step_beats=step_beats,
+        gate=gate,
+        accent_boost=accent_boost,
+    ).process_notes(notes)
+
+
+class NoteRandom:
+    """Seeded random pitch, octave, velocity, and probability mutator."""
+
+    def __init__(
+        self,
+        *,
+        pitch_range: int = 5,
+        octave_chance: float = 0.15,
+        velocity_jitter: int = 14,
+        probability: float = 0.9,
+        key: Key | str | None = None,
+        scale_mode: str = "minor",
+        seed: Annotated[int, Param(min=0, max=2147483647)] = 42,
+    ) -> None:
+        self.pitch_range: int = max(0, int(pitch_range))
+        self.octave_chance: float = float(np.clip(octave_chance, 0.0, 1.0))
+        self.velocity_jitter: int = max(0, int(velocity_jitter))
+        self.probability: float = float(np.clip(probability, 0.0, 1.0))
+        self.key: Key | None = (
+            _resolve_key(key, scale_mode) if key is not None else None
+        )
+        self.scale_mode: str = self.key.mode if self.key is not None else scale_mode
+        self.seed: int = int(seed)
+
+    def process_notes(
+        self, notes: Sequence[NoteEvent], *, seed: int | None = None
+    ) -> list[NoteEvent]:
+        clean = _sanitize_notes(notes)
+        if not clean:
+            return []
+        rng = np.random.default_rng(self.seed if seed is None else int(seed))
+        out: list[NoteEvent] = []
+        for n in clean:
+            if float(rng.random()) > self.probability:
+                continue
+            p = int(n.pitch)
+            if self.pitch_range > 0:
+                p += int(rng.integers(-self.pitch_range, self.pitch_range + 1))
+            if float(rng.random()) < self.octave_chance:
+                p += 12 if float(rng.random()) < 0.5 else -12
+            if self.key is not None:
+                p = _scale_degree_pitch(_clamp_pitch(p), 0, self.key.pitch_classes)
+            vel = int(n.velocity)
+            if self.velocity_jitter > 0:
+                vel += int(
+                    rng.integers(-self.velocity_jitter, self.velocity_jitter + 1)
+                )
+            out.append(
+                n.model_copy(
+                    deep=True,
+                    update={
+                        "pitch": _clamp_pitch(p),
+                        "velocity": _clamp_velocity(vel),
+                    },
+                )
+            )
+        return _sanitize_notes(out)
+
+    def __call__(
+        self, notes: Sequence[NoteEvent], *, seed: int | None = None
+    ) -> list[NoteEvent]:
+        return self.process_notes(notes, seed=seed)
+
+
+def note_random(
+    notes: Sequence[NoteEvent],
+    *,
+    pitch_range: int = 5,
+    octave_chance: float = 0.15,
+    velocity_jitter: int = 14,
+    probability: float = 0.9,
+    key: Key | str | None = None,
+    scale_mode: str = "minor",
+    seed: Annotated[int, Param(min=0, max=2147483647)] = 42,
+) -> list[NoteEvent]:
+    return NoteRandom(
+        pitch_range=pitch_range,
+        octave_chance=octave_chance,
+        velocity_jitter=velocity_jitter,
+        probability=probability,
+        key=key,
+        scale_mode=scale_mode,
+        seed=seed,
+    ).process_notes(notes)
+
+
+class SuperMidi:
+    """Multi-lane chord + strum + arpeggiator + echo MIDI transformer."""
+
+    def __init__(
+        self,
+        *,
+        chord_intervals: Sequence[int] = (0, 7, 12),
+        strum_beats: float = 0.04,
+        echo_repeats: int = 2,
+        echo_delay_beats: float = 0.375,
+        echo_decay: float = 0.65,
+        arp_step_beats: float = 0.0,
+        seed: Annotated[int, Param(min=0, max=2147483647)] = 42,
+    ) -> None:
+        self.chord_intervals: tuple[int, ...] = tuple(
+            int(i) for i in chord_intervals
+        ) or (0,)
+        self.strum_beats: float = max(0.0, float(strum_beats))
+        self.echo_repeats: int = max(0, int(echo_repeats))
+        self.echo_delay_beats: float = max(0.03125, float(echo_delay_beats))
+        self.echo_decay: float = float(np.clip(echo_decay, 0.1, 0.95))
+        self.arp_step_beats: float = max(0.0, float(arp_step_beats))
+        self.seed: int = int(seed)
+
+    def process_notes(
+        self, notes: Sequence[NoteEvent], *, seed: int | None = None
+    ) -> list[NoteEvent]:
+        clean = _sanitize_notes(notes)
+        if not clean:
+            return []
+        out: list[NoteEvent] = []
+        for n in clean:
+            step = (
+                self.arp_step_beats if self.arp_step_beats > 0.0 else self.strum_beats
+            )
+            for v_idx, iv in enumerate(self.chord_intervals):
+                p = _clamp_pitch(int(n.pitch) + iv)
+                base_start = float(n.start_beat) + float(v_idx) * step
+                base_dur = (
+                    min(self.arp_step_beats * 0.9, float(n.duration_beats))
+                    if self.arp_step_beats > 0.0
+                    else float(n.duration_beats)
+                )
+                for rep in range(self.echo_repeats + 1):
+                    vel = _clamp_velocity(float(n.velocity) * (self.echo_decay**rep))
+                    out.append(
+                        n.model_copy(
+                            deep=True,
+                            update={
+                                "pitch": p,
+                                "start_beat": base_start + rep * self.echo_delay_beats,
+                                "duration_beats": max(0.02, base_dur),
+                                "velocity": vel,
+                            },
+                        )
+                    )
+        out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+        return out
+
+    def __call__(
+        self, notes: Sequence[NoteEvent], *, seed: int | None = None
+    ) -> list[NoteEvent]:
+        return self.process_notes(notes, seed=seed)
+
+
+def super_midi(
+    notes: Sequence[NoteEvent],
+    *,
+    chord_intervals: Sequence[int] = (0, 7, 12),
+    strum_beats: float = 0.04,
+    echo_repeats: int = 2,
+    echo_delay_beats: float = 0.375,
+    echo_decay: float = 0.65,
+    arp_step_beats: float = 0.0,
+    seed: Annotated[int, Param(min=0, max=2147483647)] = 42,
+) -> list[NoteEvent]:
+    return SuperMidi(
+        chord_intervals=chord_intervals,
+        strum_beats=strum_beats,
+        echo_repeats=echo_repeats,
+        echo_delay_beats=echo_delay_beats,
+        echo_decay=echo_decay,
+        arp_step_beats=arp_step_beats,
+        seed=seed,
+    ).process_notes(notes)
+
+
+class EuclidSeq:
+    """Euclidean rhythm sequencer stage using Bjorklund distribution."""
+
+    def __init__(
+        self,
+        *,
+        steps: int = 16,
+        pulses: int = 5,
+        rotation: int = 0,
+        step_beats: float = 0.25,
+        bars: float = 1.0,
+        beats_per_bar: float = 4.0,
+        pitches: Sequence[int] = (60,),
+        velocity: int = 100,
+        gate: float = 0.75,
+        merge: bool = False,
+    ) -> None:
+        if int(steps) < 1:
+            raise ParameterValidationError(
+                f"EuclidSeq steps must be >= 1, got {steps!r}"
+            )
+        if int(pulses) < 1 or int(pulses) > int(steps):
+            raise ParameterValidationError(
+                f"EuclidSeq pulses must be in 1..{steps}, got {pulses!r}"
+            )
+        self.steps: int = int(steps)
+        self.pulses: int = int(pulses)
+        self.rotation: int = int(rotation)
+        self.step_beats: float = max(0.03125, float(step_beats))
+        self.bars: float = max(0.25, float(bars))
+        self.beats_per_bar: float = max(1.0, float(beats_per_bar))
+        self.pitches: tuple[int, ...] = tuple(_clamp_pitch(p) for p in pitches) or (60,)
+        self.velocity: int = _clamp_velocity(velocity)
+        self.gate: float = float(np.clip(gate, 0.05, 1.0))
+        self.merge: bool = bool(merge)
+
+    def process_notes(self, notes: Sequence[NoteEvent]) -> list[NoteEvent]:
+        mask = _bjorklund_pattern(self.pulses, self.steps, self.rotation)
+        total_beats = self.bars * self.beats_per_bar
+        generated: list[NoteEvent] = []
+        idx = 0
+        hit_idx = 0
+        t = 0.0
+        while t < total_beats - 1e-6:
+            if mask[idx % len(mask)]:
+                p = self.pitches[hit_idx % len(self.pitches)]
+                dur = min(self.step_beats * self.gate, total_beats - t)
+                if dur > 1e-4:
+                    generated.append(
+                        NoteEvent(
+                            pitch=p,
+                            start_beat=t,
+                            duration_beats=dur,
+                            velocity=self.velocity,
+                        )
+                    )
+                hit_idx += 1
+            idx += 1
+            t = idx * self.step_beats
+        if self.merge:
+            return _sanitize_notes([n.model_copy(deep=True) for n in notes] + generated)
+        return _sanitize_notes(generated)
+
+    def __call__(self, notes: Sequence[NoteEvent]) -> list[NoteEvent]:
+        return self.process_notes(notes)
+
+
+def euclid_seq(
+    notes: Sequence[NoteEvent],
+    *,
+    steps: int = 16,
+    pulses: int = 5,
+    rotation: int = 0,
+    step_beats: float = 0.25,
+    bars: float = 1.0,
+    beats_per_bar: float = 4.0,
+    pitches: Sequence[int] = (60,),
+    velocity: int = 100,
+    gate: float = 0.75,
+    merge: bool = False,
+) -> list[NoteEvent]:
+    return EuclidSeq(
+        steps=steps,
+        pulses=pulses,
+        rotation=rotation,
+        step_beats=step_beats,
+        bars=bars,
+        beats_per_bar=beats_per_bar,
+        pitches=pitches,
+        velocity=velocity,
+        gate=gate,
+        merge=merge,
+    ).process_notes(notes)
+
+
+class StepSeq:
+    """Programmable melodic/rhythmic step sequencer MIDI stage with swing."""
+
+    def __init__(
+        self,
+        *,
+        pitches: Sequence[int | None] = (60, None, 63, 67, None, 65, 63, 60),
+        velocities: Sequence[int] | None = None,
+        step_beats: float = 0.25,
+        bars: float = 1.0,
+        beats_per_bar: float = 4.0,
+        gate: float = 0.8,
+        swing: float = 0.0,
+        merge: bool = False,
+    ) -> None:
+        if not pitches:
+            raise ParameterValidationError(
+                "StepSeq pitches sequence must be non-empty."
+            )
+        self.pitches: tuple[int | None, ...] = tuple(
+            None if p is None else _clamp_pitch(p) for p in pitches
+        )
+        self.velocities: tuple[int, ...] | None = (
+            tuple(_clamp_velocity(v) for v in velocities)
+            if velocities is not None and len(velocities) > 0
+            else None
+        )
+        self.step_beats: float = max(0.03125, float(step_beats))
+        self.bars: float = max(0.25, float(bars))
+        self.beats_per_bar: float = max(1.0, float(beats_per_bar))
+        self.gate: float = float(np.clip(gate, 0.05, 1.0))
+        self.swing: float = float(np.clip(swing, 0.0, 0.5))
+        self.merge: bool = bool(merge)
+
+    def process_notes(self, notes: Sequence[NoteEvent]) -> list[NoteEvent]:
+        total_beats = self.bars * self.beats_per_bar
+        generated: list[NoteEvent] = []
+        n_steps = len(self.pitches)
+        idx = 0
+        t = 0.0
+        while t < total_beats - 1e-6:
+            p = self.pitches[idx % n_steps]
+            if p is not None:
+                swing_off = (self.step_beats * self.swing) if (idx % 2 == 1) else 0.0
+                start = t + swing_off
+                dur = min(self.step_beats * self.gate, total_beats - start)
+                vel = (
+                    self.velocities[idx % len(self.velocities)]
+                    if self.velocities is not None
+                    else 100
+                )
+                if dur > 1e-4:
+                    generated.append(
+                        NoteEvent(
+                            pitch=p,
+                            start_beat=start,
+                            duration_beats=dur,
+                            velocity=vel,
+                        )
+                    )
+            idx += 1
+            t = idx * self.step_beats
+        if self.merge:
+            return _sanitize_notes([n.model_copy(deep=True) for n in notes] + generated)
+        return _sanitize_notes(generated)
+
+    def __call__(self, notes: Sequence[NoteEvent]) -> list[NoteEvent]:
+        return self.process_notes(notes)
+
+
+def step_seq(
+    notes: Sequence[NoteEvent],
+    *,
+    pitches: Sequence[int | None] = (60, None, 63, 67, None, 65, 63, 60),
+    velocities: Sequence[int] | None = None,
+    step_beats: float = 0.25,
+    bars: float = 1.0,
+    beats_per_bar: float = 4.0,
+    gate: float = 0.8,
+    swing: float = 0.0,
+    merge: bool = False,
+) -> list[NoteEvent]:
+    return StepSeq(
+        pitches=pitches,
+        velocities=velocities,
+        step_beats=step_beats,
+        bars=bars,
+        beats_per_bar=beats_per_bar,
+        gate=gate,
+        swing=swing,
+        merge=merge,
+    ).process_notes(notes)
