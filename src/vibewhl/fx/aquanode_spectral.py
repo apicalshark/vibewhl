@@ -235,13 +235,23 @@ class SpectralEdit:
         edited = spec * (mask * tilt)[np.newaxis, np.newaxis, :]
         if self.bin_shift != 0:
             shifted = np.zeros_like(edited)
+            h = min(self.hop_length, max(16, fft // 4))
+            n_frames = edited.shape[1]
+            # Coherent phase advance correction for shifted bins across frames
+            frame_idx = np.arange(n_frames, dtype=np.float64)
+            phase_corr = np.exp(
+                1j
+                * (2.0 * math.pi * float(self.bin_shift) * float(h) / float(fft))
+                * frame_idx
+            ).astype(np.complex64)[np.newaxis, :, np.newaxis]
             if self.bin_shift > 0 and self.bin_shift < n_bins:
-                shifted[:, :, self.bin_shift :] = edited[
-                    :, :, : n_bins - self.bin_shift
-                ]
+                shifted[:, :, self.bin_shift :] = (
+                    edited[:, :, : n_bins - self.bin_shift] * phase_corr
+                )
             elif self.bin_shift < 0 and (-self.bin_shift) < n_bins:
                 s = -self.bin_shift
-                shifted[:, :, : n_bins - s] = edited[:, :, s:]
+                shifted[:, :, : n_bins - s] = edited[:, :, s:] * phase_corr
+            shifted[:, :, 0] = 0.0
             edited = shifted
         wet = _istft_stereo(edited, buf.num_samples, fft, self.hop_length)
         return _blend(dry, wet, self.mix)
@@ -445,16 +455,58 @@ class SpectralLock:
         spec, fft = _stft_stereo(dry, self.n_fft, self.hop_length)
         _, n_frames, n_bins = spec.shape
         idx = min(n_frames - 1, max(0, round(self.position * (n_frames - 1))))
-        mag = np.abs(spec[:, idx : idx + 1, :])
-        base_phase = np.angle(spec[:, idx : idx + 1, :])
+        mag = np.abs(spec[:, idx : idx + 1, :]).astype(np.float64)
+        # Zero DC bin to prevent frozen DC offset
+        mag[:, :, 0] = 0.0
+        base_phase = np.angle(spec[:, idx : idx + 1, :]).astype(np.float64)
         h = min(self.hop_length, max(16, fft // 4))
         omega = 2.0 * math.pi * np.arange(n_bins, dtype=np.float64) * h / float(fft)
+
+        # Estimate true per-bin phase advance from adjacent frame (if available)
+        if idx > 0:
+            prev_phase = np.angle(spec[:, idx - 1 : idx, :]).astype(np.float64)
+            dphi = base_phase - prev_phase - omega[np.newaxis, np.newaxis, :]
+            dphi = (dphi + math.pi) % (2.0 * math.pi) - math.pi
+            inst_adv = omega[np.newaxis, np.newaxis, :] + dphi
+        else:
+            inst_adv = np.broadcast_to(
+                omega[np.newaxis, np.newaxis, :], (2, 1, n_bins)
+            ).copy()
+
+        # Peak-locking: assign each bin's phase advance to its nearest local spectral peak
+        locked_adv = inst_adv.copy()
+        for ch in range(2):
+            m_row = mag[ch, 0]
+            peaks = [
+                k
+                for k in range(1, n_bins - 1)
+                if m_row[k] >= m_row[k - 1]
+                and m_row[k] >= m_row[k + 1]
+                and m_row[k] > 1e-8
+            ]
+            if peaks:
+                peak_arr = np.asarray(peaks, dtype=np.int64)
+                bins_arr = np.arange(n_bins, dtype=np.int64)
+                nearest_idx = np.argmin(
+                    np.abs(bins_arr[:, np.newaxis] - peak_arr[np.newaxis, :]), axis=1
+                )
+                nearest_peaks = peak_arr[nearest_idx]
+                locked_adv[ch, 0, :] = inst_adv[ch, 0, nearest_peaks]
+
         steps = np.arange(n_frames, dtype=np.float64)[np.newaxis, :, np.newaxis]
+        phase = base_phase + steps * locked_adv
+        # Coherent slow phase drift (cumulative smoothed drift per bin, not frame-to-frame noise)
         rng = np.random.default_rng(int(self.seed))
-        jitter = self.phase_drift * rng.uniform(-0.35, 0.35, size=(2, n_frames, n_bins))
-        phase = base_phase + steps * omega[np.newaxis, np.newaxis, :] + jitter
+        if self.phase_drift > 0.0:
+            drift_rate = (
+                rng.uniform(-0.08, 0.08, size=(2, 1, n_bins)) * self.phase_drift
+            )
+            phase = phase + steps * drift_rate
         wet = _istft_stereo(
-            mag * np.exp(1j * phase), buf.num_samples, fft, self.hop_length
+            (mag * np.exp(1j * phase)).astype(np.complex64),
+            buf.num_samples,
+            fft,
+            self.hop_length,
         )
         return _blend(dry, wet, self.mix)
 
@@ -621,14 +673,22 @@ class SpectralSmoothe:
             one_minus_a = np.float32(1.0 - self.time_smooth)
             for i in range(1, mag.shape[1]):
                 mag[:, i, :] = a * mag[:, i - 1, :] + one_minus_a * mag[:, i, :]
-        # Frequency-axis boxcar smoothing
+        # Frequency-axis normalized Hann smoothing
         if self.freq_smooth_bins > 1:
-            k = np.ones(self.freq_smooth_bins, dtype=np.float32) / np.float32(
-                self.freq_smooth_bins
-            )
+            k = np.hanning(self.freq_smooth_bins + 2)[1:-1].astype(np.float32)
+            k /= np.float32(np.sum(k) + 1e-12)
             for ch in range(2):
                 for i in range(mag.shape[1]):
                     mag[ch, i] = np.convolve(mag[ch, i], k, mode="same")
+        # Per-frame energy compensation to preserve nominal loudness
+        orig_e = np.sqrt(np.sum(orig_mag * orig_mag, axis=-1, keepdims=True))
+        new_e = np.sqrt(np.sum(mag * mag, axis=-1, keepdims=True))
+        e_comp = np.where(
+            new_e > np.float32(1e-7),
+            np.clip(orig_e / np.maximum(new_e, np.float32(1e-7)), 0.25, 4.0),
+            np.float32(1.0),
+        ).astype(np.float32)
+        mag = mag * e_comp
         scale = (mag / np.maximum(orig_mag, np.float32(1e-8))).astype(np.float32)
         wet = _istft_stereo(spec * scale, buf.num_samples, fft, self.hop_length)
         return _blend(dry, wet, self.mix)
@@ -710,7 +770,12 @@ class SpectralStereoize:
         n_bins = freqs.size
         active = (freqs >= self.min_hz).astype(np.float64)
         rng = np.random.default_rng(int(self.seed))
-        phi_offset = rng.uniform(-math.pi, math.pi, size=n_bins) * self.width * active
+        # Mono-safe phase decorrelation bounded to [-pi/2, +pi/2] (cos(phi/2) >= 0.707)
+        phi_offset = (
+            rng.uniform(-0.5 * math.pi, 0.5 * math.pi, size=n_bins)
+            * self.width
+            * active
+        )
         alt = (
             np.where((np.arange(n_bins) % 2) == 0, 1.0, -1.0)
             * 0.25

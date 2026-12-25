@@ -328,7 +328,7 @@ _BUILTIN_STAGE_SPECS_E: tuple[dict[str, Any], ...] = (
         "defaults": {
             "delay_ms": 250.0,
             "grain_ms": 60.0,
-            "density": 12.0,
+            "density": 34.0,
             "pitch_semitones": 0.0,
             "feedback": 0.4,
             "spread": 0.7,

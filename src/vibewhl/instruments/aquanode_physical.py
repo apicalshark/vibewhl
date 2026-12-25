@@ -330,7 +330,7 @@ class ElectricGuitarSynth(_AquanodeBaseSynth):
             amp = np.tanh((sig * self.drive) + 0.12 * (sig**2))
             vel = float(note.velocity) / 127.0
             _mix_voice(
-                out, (amp * vel * 0.44 * self.output_gain).astype(np.float32), s0
+                out, (amp * vel * 0.32 * self.output_gain).astype(np.float32), s0
             )
         # Speaker cabinet 4-pole rolloff
         out = _apply_liquid_lowpass(out, self.tone_hz, 0.25, poles=4)
@@ -658,7 +658,7 @@ class ClarinetSynth(_AquanodeBaseSynth):
                 reed += breath * self.breath_noise * 0.25
             vel = float(note.velocity) / 127.0
             _mix_voice(
-                out, (reed * env * vel * 0.42 * self.output_gain).astype(np.float32), s0
+                out, (reed * env * vel * 0.37 * self.output_gain).astype(np.float32), s0
             )
         out = _apply_liquid_lowpass(out, 3600.0, 0.15, poles=2)
         return self._finalize(out, cc_events, tl, total)
@@ -861,10 +861,31 @@ class SitarSynth(_AquanodeBaseSynth):
                 pick_pos=0.16,
                 rng=rng,
             )
-            # Jawari curved-bridge buzzing nonlinearity (asymmetric half-wave shimmer)
-            buzz = raw + self.jawari_buzz * (
-                np.maximum(raw, 0.0) ** 2 * 2.2 - 0.35 * np.abs(raw)
-            )
+            # Jawari curved-bridge buzzing nonlinearity (4x oversampled asymmetric shimmer)
+            if self.jawari_buzz > 1e-4:
+                from vibewhl.core.dsp import oversampled_process
+
+                jb = np.float32(self.jawari_buzz)
+
+                def _jawari(r: np.ndarray, j: np.float32 = jb) -> np.ndarray:
+                    return (
+                        r
+                        + j
+                        * (
+                            np.maximum(r, np.float32(0.0)) ** 2 * np.float32(2.2)
+                            - np.float32(0.35) * np.abs(r)
+                        )
+                    ).astype(np.float32)
+
+                buzz = oversampled_process(
+                    raw.astype(np.float32)[np.newaxis, :],
+                    _jawari,
+                    oversample=4,
+                    sample_rate=SAMPLE_RATE,
+                    frames_first=True,
+                )[0].astype(np.float64)
+            else:
+                buzz = raw
             if self.sympathetic_mix > 1e-4:
                 from vibewhl.core.dsp import synth_decaying_modal_bank
 
@@ -1192,7 +1213,7 @@ class DrawbarOrganSynth(_AquanodeBaseSynth):
                 )
             vel = 0.65 + 0.35 * (float(note.velocity) / 127.0)
             _mix_voice(
-                out, (sig * env * vel * 0.22 * self.output_gain).astype(np.float32), s0
+                out, (sig * env * vel * 0.12 * self.output_gain).astype(np.float32), s0
             )
         # Rotary Leslie stereo amplitude/phase modulation
         if self.rotary_depth > 1e-4 and total >= 16:
@@ -1309,7 +1330,7 @@ class ElectricPianoSynth(_AquanodeBaseSynth):
             )
             _mix_voice(
                 out,
-                (shaped * env * vel * 0.45 * self.output_gain).astype(np.float32),
+                (shaped * env * vel * 0.39 * self.output_gain).astype(np.float32),
                 s0,
             )
         if self.vibrato_depth > 1e-4 and total >= 16:
@@ -1442,7 +1463,7 @@ class PianoModelSynth(_AquanodeBaseSynth):
             pan = float(np.clip((int(note.pitch) - 60) / 42.0, -0.65, 0.65))
             _mix_voice(
                 out,
-                (sig * env * np.float32(vel * 0.16 * self.output_gain)).astype(
+                (sig * env * np.float32(vel * 0.075 * self.output_gain)).astype(
                     np.float32, copy=False
                 ),
                 s0,

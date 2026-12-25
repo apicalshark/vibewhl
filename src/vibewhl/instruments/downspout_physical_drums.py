@@ -116,6 +116,24 @@ class _DownspoutBaseSynth(_AquanodeBaseSynth):
             spans.append((s0, n_s, gate_s, f_hz, vel, pan, int(n.pitch)))
         return tl, out, total, spans
 
+    def _finalize(
+        self,
+        out: np.ndarray,
+        cc_events: Sequence[CCEvent] | None,
+        tl: Timeline,
+        total_samples: int,
+    ) -> AudioBuffer:
+        if out.shape[1] > 0:
+            from scipy.signal import butter, sosfilt
+
+            sos_dc = butter(
+                1, 20.0 / (0.5 * float(SAMPLE_RATE)), btype="high", output="sos"
+            )
+            out = np.asarray(
+                sosfilt(sos_dc, out.astype(np.float64), axis=-1), dtype=np.float32
+            )
+        return super()._finalize(out, cc_events, tl, total_samples)
+
 
 def _mix_mono(out: np.ndarray, s0: int, voice: np.ndarray, *, pan: float = 0.0) -> None:
     _mix_voice(out, voice, s0, pan=pan)

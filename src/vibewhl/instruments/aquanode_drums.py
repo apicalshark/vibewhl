@@ -261,11 +261,17 @@ class Acid303Synth(_AquanodeBaseSynth):
                 freq_t = np.full(n_len, freq, dtype=np.float64)
             prev_freq = freq
             phase = np.remainder(np.cumsum(freq_t) / float(SAMPLE_RATE), 1.0)
-            osc = (
-                (2.0 * phase - 1.0)
-                if self.waveform == "saw"
-                else np.where(phase < 0.5, 1.0, -1.0)
-            )
+            dt = np.clip(freq_t / float(SAMPLE_RATE), 1e-6, 0.49)
+            from vibewhl.instruments.aquanode_synths import _polyblep_2nd
+
+            if self.waveform == "saw":
+                osc = (2.0 * phase - 1.0) - _polyblep_2nd(phase, dt)
+            else:
+                osc = (
+                    np.where(phase < 0.5, 1.0, -1.0)
+                    + _polyblep_2nd(phase, dt)
+                    - _polyblep_2nd(np.remainder(phase + 0.5, 1.0), dt)
+                )
             is_accent = int(note.velocity) >= 105
             acc_boost = 1.0 + (0.65 * self.accent if is_accent else 0.0)
             amp_env = _adsr(
@@ -282,12 +288,29 @@ class Acid303Synth(_AquanodeBaseSynth):
             )
             q = 0.75 + 6.5 * (self.resonance**1.5)
             y = _sosfilt(_rbj_lowpass_sos(eff_fc, q), osc, axis=0)
-            y = np.tanh(y * self.drive * acc_boost)
+            eff_drive = float(self.drive * acc_boost)
+            if eff_drive > 1.01:
+                from vibewhl.core.dsp import oversampled_process
+
+                drv = np.float32(eff_drive)
+
+                def _sat_303(s: np.ndarray, d: np.float32 = drv) -> np.ndarray:
+                    return np.tanh(s * d).astype(np.float32)
+
+                y = oversampled_process(
+                    y.astype(np.float32)[np.newaxis, :],
+                    _sat_303,
+                    oversample=4,
+                    sample_rate=SAMPLE_RATE,
+                    frames_first=True,
+                )[0].astype(np.float64)
+            else:
+                y = np.tanh(y * eff_drive)
             y = _sosfilt(_rbj_lowpass_sos(max(120.0, eff_fc * 0.72), 0.707), y, axis=0)
             vel = float(note.velocity) / 127.0
             _mix_voice(
                 out,
-                (y * amp_env * vel * 0.45 * self.output_gain).astype(np.float32),
+                (y * amp_env * vel * 0.39 * self.output_gain).astype(np.float32),
                 s0,
             )
         return self._finalize(out, cc_events, tl, total)
@@ -774,7 +797,7 @@ class DrumResynthesizerSynth(_AquanodeBaseSynth):
             )
             vel = float(note.velocity) / 127.0
             _mix_voice(
-                out, (sig * vel * 0.55 * self.output_gain).astype(np.float32), s0
+                out, (sig * vel * 0.42 * self.output_gain).astype(np.float32), s0
             )
         return self._finalize(out, cc_events, tl, total)
 
@@ -865,7 +888,7 @@ class DrumMorpherSynth(_AquanodeBaseSynth):
             vel = float(note.velocity) / 127.0
             _mix_voice(
                 out,
-                (morphed[: total - s0] * vel * 0.65 * self.output_gain).astype(
+                (morphed[: total - s0] * vel * 0.36 * self.output_gain).astype(
                     np.float32
                 ),
                 s0,

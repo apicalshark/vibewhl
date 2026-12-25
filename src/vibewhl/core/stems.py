@@ -15,7 +15,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 import numpy as np
 from scipy.ndimage import median_filter
-from scipy.signal import istft, stft
+from scipy.signal import stft
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.errors import (
@@ -118,6 +118,144 @@ def _soft_mask(target: np.ndarray, total: np.ndarray, power: float = 2.0) -> np.
     return np.clip(t_p / tot_p, 0.0, 1.0)
 
 
+def _upsample_2x_f32(arr: np.ndarray, target_h: int, target_w: int) -> np.ndarray:
+    """Fast separable 2x linear upsample in float32."""
+    h_ds, w_ds = arr.shape
+    out_w = min(target_w, w_ds * 2)
+    tmp = np.empty((h_ds, target_w), dtype=np.float32)
+    tmp[:, 0:out_w:2] = arr[:, : (out_w + 1) // 2]
+    if out_w > 1:
+        n_mid = out_w // 2
+        if n_mid > 1:
+            tmp[:, 1 : 2 * n_mid - 1 : 2] = np.float32(0.5) * (
+                arr[:, : n_mid - 1] + arr[:, 1:n_mid]
+            )
+        tmp[:, 2 * n_mid - 1] = arr[:, min(n_mid - 1, w_ds - 1)]
+    if target_w > out_w:
+        tmp[:, out_w:] = tmp[:, out_w - 1 : out_w]
+
+    out_h = min(target_h, h_ds * 2)
+    out = np.empty((target_h, target_w), dtype=np.float32)
+    out[0:out_h:2, :] = tmp[: (out_h + 1) // 2, :]
+    if out_h > 1:
+        n_mid_h = out_h // 2
+        if n_mid_h > 1:
+            out[1 : 2 * n_mid_h - 1 : 2, :] = np.float32(0.5) * (
+                tmp[: n_mid_h - 1, :] + tmp[1:n_mid_h, :]
+            )
+        out[2 * n_mid_h - 1, :] = tmp[min(n_mid_h - 1, h_ds - 1), :]
+    if target_h > out_h:
+        out[out_h:, :] = out[out_h - 1 : out_h, :]
+    return out
+
+
+def _fast_hpss_f32(mag: np.ndarray, kernel: int) -> tuple[np.ndarray, np.ndarray]:
+    """Compute float32 harmonic & percussive median magnitudes, 2x-pooled for large grids.
+
+    ``mag`` has shape ``(n_frames, n_bins)`` (time axis 0, frequency axis 1).
+    """
+    n_frames, n_bins = mag.shape
+    k = max(3, int(kernel) | 1)
+    if n_frames >= 32 and n_bins >= 64 and k >= 5:
+        t_ds = n_frames // 2
+        f_ds = n_bins // 2
+        mag_ds = np.float32(0.25) * (
+            mag[0 : 2 * t_ds : 2, 0 : 2 * f_ds : 2]
+            + mag[1 : 2 * t_ds : 2, 0 : 2 * f_ds : 2]
+            + mag[0 : 2 * t_ds : 2, 1 : 2 * f_ds : 2]
+            + mag[1 : 2 * t_ds : 2, 1 : 2 * f_ds : 2]
+        )
+        k_ds = max(3, (k // 2) | 1)
+        harm_ds = median_filter(mag_ds, size=(k_ds, 1))
+        perc_ds = median_filter(mag_ds, size=(1, k_ds))
+        return (
+            _upsample_2x_f32(harm_ds, n_frames, n_bins),
+            _upsample_2x_f32(perc_ds, n_frames, n_bins),
+        )
+    harm = median_filter(mag, size=(k, 1))
+    perc = median_filter(mag, size=(1, k))
+    return harm, perc
+
+
+def _reconstruct_stems_batched_f32(
+    spec: np.ndarray,
+    masks: list[np.ndarray],
+    n_samples: int,
+    fft: int,
+    hop: int,
+    sr: int,
+    *,
+    chunk_frames: int = 256,
+) -> list[AudioBuffer]:
+    """Chunked float32/complex64 batched multi-stem ISTFT sharing window & COLA norm."""
+    from scipy import fft as sp_fft
+
+    n_stems = len(masks)
+    if n_stems == 0:
+        return []
+
+    h = min(int(hop), max(16, fft // 4))
+    pad = fft // 2
+    n_frames = spec.shape[1]
+    total = (n_frames - 1) * h + fft
+    win = np.hanning(fft).astype(np.float32)
+    win2 = win * win
+    norm = np.zeros(total, dtype=np.float32)
+    outs = np.zeros((n_stems, 2, total), dtype=np.float32)
+
+    divisible = fft % h == 0
+    n_phases = fft // h if divisible else 0
+    if divisible:
+        for p in range(n_phases):
+            cnt = (n_frames - p + n_phases - 1) // n_phases
+            if cnt > 0:
+                s0 = p * h
+                norm[s0 : s0 + cnt * fft].reshape(cnt, fft)[:] += win2
+    else:
+        for idx in range(n_frames):
+            s0 = idx * h
+            norm[s0 : s0 + fft] += win2
+
+    step = max(1, int(chunk_frames))
+    for start in range(0, n_frames, step):
+        end = min(start + step, n_frames)
+        spec_chunk = spec[:, start:end, :]
+        # Stack all stems for this chunk: (n_stems, 2, m_chunk, n_bins)
+        masked = np.empty((n_stems, 2, end - start, spec.shape[2]), dtype=np.complex64)
+        for s_idx, m in enumerate(masks):
+            np.multiply(spec_chunk, m[None, start:end, :], out=masked[s_idx])
+        frames = sp_fft.irfft(masked, n=fft, axis=-1)
+        frames *= win
+        m_chunk = end - start
+        if divisible:
+            for p in range(min(n_phases, m_chunk)):
+                sub = frames[:, :, p::n_phases, :]
+                cnt = sub.shape[2]
+                s0 = (start + p) * h
+                outs[:, :, s0 : s0 + cnt * fft].reshape(n_stems, 2, cnt, fft)[:] += sub
+        else:
+            for i in range(m_chunk):
+                s0 = (start + i) * h
+                outs[:, :, s0 : s0 + fft] += frames[:, :, i, :]
+
+    inv_norm = np.where(
+        norm > np.float32(1e-8),
+        np.float32(1.0) / np.maximum(norm, np.float32(1e-8)),
+        np.float32(0.0),
+    )
+    outs *= inv_norm[None, None, :]
+
+    result: list[AudioBuffer] = []
+    sl_end = min(pad + n_samples, total)
+    copy_len = max(0, sl_end - pad)
+    for s_idx in range(n_stems):
+        buf_arr = np.zeros((2, n_samples), dtype=np.float32)
+        if copy_len > 0:
+            buf_arr[:, :copy_len] = outs[s_idx, :, pad:sl_end]
+        result.append(AudioBuffer(buf_arr, sr))
+    return result
+
+
 def _dsp_separate_stems(
     buf: AudioBuffer,
     *,
@@ -155,17 +293,40 @@ def _dsp_separate_stems(
             sample_rate=sr,
         )
 
-    nperseg = min(int(n_fft), max(64, n_samples))
-    noverlap = max(0, nperseg - min(int(hop_length), max(1, nperseg // 2)))
-
     f32_zero = np.float32(0.0)
     f32_half = np.float32(0.5)
     f32_one = np.float32(1.0)
     f32_eps = np.float32(1e-10)
 
-    freqs_64, _, Z = stft(stereo, fs=sr, nperseg=nperseg, noverlap=noverlap, axis=-1)
-    Z = Z.astype(np.complex64, copy=False)
-    freqs = freqs_64.astype(np.float32, copy=False)
+    # Chunked float32/complex64 stereo STFT: shape (2, n_frames, n_bins)
+    fft = 1 << int(np.ceil(np.log2(max(64, int(n_fft)))))
+    hop = min(int(hop_length), max(16, fft // 4))
+    padded = np.pad(
+        np.ascontiguousarray(stereo, dtype=np.float32),
+        ((0, 0), (fft // 2, fft // 2)),
+        mode="reflect",
+    )
+    total_len = padded.shape[1]
+    n_frames = max(1, 1 + (total_len - fft) // hop)
+    need_len = (n_frames - 1) * hop + fft
+    if need_len > total_len:
+        padded = np.pad(padded, ((0, 0), (0, need_len - total_len)), mode="constant")
+    win = np.hanning(fft).astype(np.float32)
+    n_bins = fft // 2 + 1
+    Z = np.empty((2, n_frames, n_bins), dtype=np.complex64)
+    chunk = 256
+    for ch in range(2):
+        s_ch = padded[ch]
+        for start in range(0, n_frames, chunk):
+            end = min(n_frames, start + chunk)
+            idx = (
+                np.arange(start, end, dtype=np.intp)[:, np.newaxis] * hop
+                + np.arange(fft, dtype=np.intp)[np.newaxis, :]
+            )
+            Z[ch, start:end] = np.fft.rfft(s_ch[idx] * win, axis=-1).astype(
+                np.complex64
+            )
+    freqs = np.linspace(0.0, float(sr) * 0.5, n_bins, dtype=np.float32)
 
     Z_mid = f32_half * (Z[0] + Z[1])
     Z_side = f32_half * (Z[0] - Z[1])
@@ -175,9 +336,7 @@ def _dsp_separate_stems(
     mag_side = np.abs(Z_side)
 
     # Harmonic-Percussive separation on shared stereo magnitude (keeps L/R phase coherent)
-    k = max(3, int(hpss_kernel) | 1)
-    harm_mag = median_filter(mag_total, size=(1, k))
-    perc_mag = median_filter(mag_total, size=(k, 1))
+    harm_mag, perc_mag = _fast_hpss_f32(mag_total, hpss_kernel)
     m_pow = np.float32(max(1.0, float(margin)))
     h_pow = np.power(harm_mag, m_pow)
     p_pow = np.power(perc_mag, m_pow)
@@ -193,33 +352,21 @@ def _dsp_separate_stems(
         f32_one,
     )
 
-    # Smooth frequency weights in float32
-    f = freqs[:, None]
+    # Smooth frequency weights in float32: shape (1, n_bins) broadcast over (n_frames, n_bins)
+    f = freqs[None, :]
     vocal_band = np.clip(
         (f - np.float32(160.0)) / np.float32(140.0), f32_zero, f32_one
     ) * np.clip((np.float32(7500.0) - f) / np.float32(2000.0), f32_zero, f32_one)
     bass_band = np.clip((np.float32(260.0) - f) / np.float32(120.0), f32_zero, f32_one)
-
-    def _reconstruct(mask: np.ndarray) -> AudioBuffer:
-        _, x = istft(
-            Z * mask[None, :, :],
-            fs=sr,
-            nperseg=nperseg,
-            noverlap=noverlap,
-            freq_axis=-2,
-            time_axis=-1,
-        )
-        out = np.zeros((2, n_samples), dtype=np.float32)
-        ln = min(n_samples, x.shape[1])
-        out[:, :ln] = x[:, :ln]
-        return AudioBuffer(out, sr)
 
     # Tightened center-coherence (squared) suppresses stereo accompaniment bleed in vocals
     vocal_center = center_ratio * center_ratio
 
     if mode == "2stem":
         mask_voc = np.clip(mask_harm * vocal_center * vocal_band, f32_zero, f32_one)
-        vocals_buf = _reconstruct(mask_voc)
+        (vocals_buf,) = _reconstruct_stems_batched_f32(
+            Z, [mask_voc], n_samples, fft, hop, sr
+        )
         acc_data = (stereo - vocals_buf.data).astype(np.float32, copy=False)
         return StemSeparationResult(
             stems={
@@ -256,11 +403,22 @@ def _dsp_separate_stems(
             w_drums + w_bass + w_vocals + w_guitar + w_piano + w_other + f32_eps
         )
 
-        drums_buf = _reconstruct(w_drums * inv_w_sum)
-        bass_buf = _reconstruct(w_bass * inv_w_sum)
-        vocals_buf = _reconstruct(w_vocals * inv_w_sum)
-        guitar_buf = _reconstruct(w_guitar * inv_w_sum)
-        piano_buf = _reconstruct(w_piano * inv_w_sum)
+        drums_buf, bass_buf, vocals_buf, guitar_buf, piano_buf = (
+            _reconstruct_stems_batched_f32(
+                Z,
+                [
+                    w_drums * inv_w_sum,
+                    w_bass * inv_w_sum,
+                    w_vocals * inv_w_sum,
+                    w_guitar * inv_w_sum,
+                    w_piano * inv_w_sum,
+                ],
+                n_samples,
+                fft,
+                hop,
+                sr,
+            )
+        )
         other_data = (
             stereo
             - drums_buf.data
@@ -288,9 +446,14 @@ def _dsp_separate_stems(
     w_other = np.maximum(f32_zero, f32_one - w_drums - w_bass - w_vocals)
     inv_w_sum = f32_one / (w_drums + w_bass + w_vocals + w_other + f32_eps)
 
-    drums_buf = _reconstruct(w_drums * inv_w_sum)
-    bass_buf = _reconstruct(w_bass * inv_w_sum)
-    vocals_buf = _reconstruct(w_vocals * inv_w_sum)
+    drums_buf, bass_buf, vocals_buf = _reconstruct_stems_batched_f32(
+        Z,
+        [w_drums * inv_w_sum, w_bass * inv_w_sum, w_vocals * inv_w_sum],
+        n_samples,
+        fft,
+        hop,
+        sr,
+    )
     other_data = (stereo - drums_buf.data - bass_buf.data - vocals_buf.data).astype(
         np.float32, copy=False
     )

@@ -182,7 +182,7 @@ def test_e10_master_pipeline_maximizer_and_true_peak() -> None:
     out, tp = pipe.process_with_true_peak(buf)
     measured_tp = measure_true_peak_dbtp(out, oversample=8, quality="VHQ")
     assert out.num_samples == buf.num_samples
-    assert tp is None
+    assert tp is not None and abs(tp - measured_tp) < 1e-4
     assert measured_tp <= pipe.ceiling_dbtp + 0.3
 
 

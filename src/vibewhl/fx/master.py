@@ -757,6 +757,7 @@ def _master_bus_with_true_peak(
                 lookahead_ms=lookahead_ms,
                 character=maximizer_character,
                 true_peak=True,
+                verify_true_peak=False,
             ).data
         assert lim_only_board is not None
         lim_only_board.reset()
@@ -833,16 +834,16 @@ def _master_bus_with_true_peak(
 
     def _apply_tp8_guard(
         cand: AudioBuffer, tp4: float, current_lufs: float
-    ) -> tuple[AudioBuffer, float, float, bool]:
+    ) -> tuple[AudioBuffer, float, float, bool, bool]:
         """Run 8x VHQ true-peak guard whenever 4x peak is within 0.25 dB of ceiling (ADR 0003)."""
         if tp4 < ceiling_dbtp - tp8_guard_margin_db:
-            return cand, current_lufs, tp4, False
+            return cand, current_lufs, tp4, False, False
         tp8 = measure_true_peak_dbtp(cand, oversample=8, quality="VHQ")
         if tp8 > ceiling_dbtp:
             trim_db = (ceiling_dbtp - 0.05) - tp8
             cand = cand.apply_gain_db(trim_db)
-            return cand, _lufs_of(cand), float(ceiling_dbtp - 0.05), True
-        return cand, current_lufs, float(tp8), False
+            return cand, _lufs_of(cand), float(ceiling_dbtp - 0.05), True, False
+        return cand, current_lufs, float(tp8), False, True
 
     # Start at the linear gain estimate and solve with bracketed damped secant updates
     g = float(np.clip(target_lufs - initial_lufs, min_gain_db, max_gain_db))
@@ -976,7 +977,7 @@ def _master_bus_with_true_peak(
             needs_refine = True
 
     # Conditional 8x VHQ safety guard only when 4x peak is within 0.25 dB of ceiling.
-    best_buf, best_lufs, final_tp, trimmed_tp8 = _apply_tp8_guard(
+    best_buf, best_lufs, final_tp, trimmed_tp8, final_tp_is_8x = _apply_tp8_guard(
         best_buf, best_tp4, best_lufs
     )
     if trimmed_tp8:
@@ -1004,7 +1005,9 @@ def _master_bus_with_true_peak(
             )
             if not np.isfinite(r_lufs) or r_tp4 is None:
                 break
-            r_cand, r_lufs, r_final_tp, _ = _apply_tp8_guard(r_cand, r_tp4, r_lufs)
+            r_cand, r_lufs, r_final_tp, _, r_tp_is_8x = _apply_tp8_guard(
+                r_cand, r_tp4, r_lufs
+            )
             r_err = abs(target_lufs - r_lufs)
             if abs(refine_g - cur_g) > 1e-6:
                 new_slope = (r_lufs - cur_lufs) / (refine_g - cur_g)
@@ -1018,6 +1021,7 @@ def _master_bus_with_true_peak(
                 best_err = r_err
                 best_g = refine_g
                 final_tp = r_final_tp
+                final_tp_is_8x = r_tp_is_8x
 
     if best_err > tolerance_lufs:
         msg = (
@@ -1028,6 +1032,8 @@ def _master_bus_with_true_peak(
         logger.debug("%s", msg)
         if warn_on_tolerance_miss:
             warnings.warn(msg, UserWarning, stacklevel=warning_stacklevel)
+    if not final_tp_is_8x:
+        final_tp = measure_true_peak_dbtp(best_buf, oversample=8, quality="VHQ")
     return best_buf, float(final_tp)
 
 
@@ -1256,24 +1262,34 @@ class MasterPipeline:
                     )
                     if needs_relimit:
                         if use_default_master:
-                            work, _ = _master_bus_with_true_peak(
+                            work, relim_tp = _master_bus_with_true_peak(
                                 work,
                                 target_lufs=eff_target_lufs,
                                 ceiling_dbtp=eff_ceiling_dbtp,
                                 tolerance_lufs=eff_tolerance_lufs,
                                 max_iters=self.max_iters,
                                 look=None,
-                                master_chain=None,
+                                master_chain=FXChain(),
                                 warning_stacklevel=warning_stacklevel,
                                 lufs_measure_samples=lufs_measure_samples,
                                 limiter_backend=self.limiter_backend,
                                 maximizer_character=self.maximizer_character,
                             )
+                            tail_changed = work.num_samples != total
                             work = work.pad_or_trim(total)
                             if tail_start < total:
                                 trimmed_tail = work.data.copy()
                                 trimmed_tail[:, tail_start:] = 0.0
                                 work = AudioBuffer._from_trusted(trimmed_tail)
+                                tail_changed = True
+                            if tail_changed or relim_tp is None:
+                                master_true_peak = float(
+                                    measure_true_peak_dbtp(
+                                        work, oversample=8, quality="VHQ"
+                                    )
+                                )
+                            else:
+                                master_true_peak = float(relim_tp)
                         else:
                             assert master_bus_fn is not None
                             work = master_bus_fn(
@@ -1286,6 +1302,21 @@ class MasterPipeline:
                                 trimmed_tail = work.data.copy()
                                 trimmed_tail[:, tail_start:] = 0.0
                                 work = AudioBuffer._from_trusted(trimmed_tail)
+                            master_true_peak = float(
+                                measure_true_peak_dbtp(
+                                    work, oversample=8, quality="VHQ"
+                                )
+                            )
+                    else:
+                        master_true_peak = float(post_peak)
+        elif (
+            not self.bypass_mastering
+            and not use_default_master
+            and np.any(work.data != 0.0)
+        ):
+            master_true_peak = float(
+                measure_true_peak_dbtp(work, oversample=8, quality="VHQ")
+            )
 
         return work, master_true_peak
 

@@ -230,8 +230,15 @@ def _biquad_peak(
 
 
 def _biquad_svf(
-    x: np.ndarray, freq_hz: float, q: float, mode: str, sr: int
-) -> np.ndarray:
+    x: np.ndarray,
+    freq_hz: float,
+    q: float,
+    mode: str,
+    sr: int,
+    *,
+    zi: np.ndarray | None = None,
+    return_zf: bool = False,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     from scipy.signal import lfilter
 
     fc = float(np.clip(freq_hz, 20.0, 0.45 * sr))
@@ -247,12 +254,18 @@ def _biquad_svf(
     else:
         b = [alpha / a0, 0.0, -alpha / a0]
     a = [1.0, -2.0 * cos_w0 / a0, (1.0 - alpha) / a0]
-    return lfilter(
-        np.array(b, dtype=np.float64),
-        np.array(a, dtype=np.float64),
-        x.astype(np.float64),
-        axis=-1,
-    ).astype(np.float32)
+    b_arr = np.array(b, dtype=np.float64)
+    a_arr = np.array(a, dtype=np.float64)
+    x64 = x.astype(np.float64)
+    if return_zf or zi is not None:
+        z_in = (
+            zi if zi is not None else np.zeros((*x64.shape[:-1], 2), dtype=np.float64)
+        )
+        y, zf = lfilter(b_arr, a_arr, x64, axis=-1, zi=z_in)
+        if return_zf:
+            return y.astype(np.float32), zf
+        return y.astype(np.float32)
+    return lfilter(b_arr, a_arr, x64, axis=-1).astype(np.float32)
 
 
 def _lr4_split(x: np.ndarray, freq_hz: float, sr: int) -> tuple[np.ndarray, np.ndarray]:
@@ -354,6 +367,7 @@ class DreckschleuderFX:
     level_db: float = 0.0
     collapse: bool = False
     drive_type: str = "scream"
+    oversample: int = 4
     preset: str = "init"
 
     _PRESET_MAP: ClassVar[dict[str, dict[str, Any]]] = {
@@ -408,6 +422,9 @@ class DreckschleuderFX:
         self.drive_type = _val_choice(
             "drive_type", self.drive_type, DRECKSCHLEUDER_TYPES
         )
+        from vibewhl.core.dsp import validate_oversample
+
+        self.oversample = validate_oversample(self.oversample)
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -428,6 +445,7 @@ class DreckschleuderFX:
             "collapse": {"type": "bool", "default": False},
             "mix": {"type": "float", "min": 0.0, "max": 1.0, "default": 1.0},
             "level_db": {"type": "float", "min": -24.0, "max": 12.0, "default": 0.0},
+            "oversample": {"type": "int", "min": 1, "max": 8, "default": 4},
             "preset": {
                 "type": "choice",
                 "choices": list(DRECKSCHLEUDER_PRESETS),
@@ -458,10 +476,19 @@ class DreckschleuderFX:
             )
         )
 
-        # 1. Tape front-end: head bump + saturation + age LP
+        from vibewhl.core.dsp import oversampled_process
+
+        # 1. Tape front-end: linear head bump (1x) + oversampled saturation + age LP (1x)
         y = _biquad_peak(x, 85.0, 0.9, 3.0 * self.tape, sr)
         t_gain = 1.0 + 3.2 * self.tape
-        y = np.tanh(y * t_gain) / math.tanh(t_gain)
+        if t_gain > 1.01:
+            t_gain32 = np.float32(t_gain)
+            inv_t_norm = np.float32(1.0 / math.tanh(t_gain))
+            y = oversampled_process(
+                y,
+                lambda up: np.tanh(up * t_gain32) * inv_t_norm,
+                oversample=self.oversample,
+            )
         if self.age > 1e-4:
             y = _lp1(y, 16500.0 * (0.2**self.age), sr)
 
@@ -473,35 +500,79 @@ class DreckschleuderFX:
         web_f = 1.8 + 8.0 * (1.0 - self.mass)
         web_mod = (eff_chaos * 0.35) * env * np.sin(2.0 * np.pi * web_f * t)
 
-        # 3. Five overdrive topologies
+        # 3. Five overdrive topologies (nonlinearities inside oversampled_process)
         gain = 1.2 + 12.0 * (eff_drive**1.6)
-        bias = 0.08 * web_mod[np.newaxis, :]
+        bias_1x = (0.08 * web_mod).astype(np.float32)
+
+        def _interp_bias(m_len: int) -> np.ndarray:
+            if m_len == n:
+                return bias_1x[np.newaxis, :]
+            xp = np.linspace(0.0, float(n - 1), n, dtype=np.float64)
+            xq = np.linspace(0.0, float(n - 1), m_len, dtype=np.float64)
+            return np.interp(xq, xp, bias_1x).astype(np.float32)[np.newaxis, :]
+
         if self.drive_type == "scream":
             lo = _lp1(y, 260.0, sr)
             hi = _biquad_peak(y - lo, 950.0, 0.85, 5.0 * eff_drive, sr)
-            d = lo + np.tanh(hi * gain + bias) / math.tanh(gain)
+            g32 = np.float32(gain)
+            inv_g = np.float32(1.0 / math.tanh(gain))
+            hi_sat = oversampled_process(
+                hi,
+                lambda up: np.tanh(up * g32 + _interp_bias(up.shape[1])) * inv_g,
+                oversample=self.oversample,
+            )
+            d = lo + hi_sat
         elif self.drive_type == "od":
             hp = _hp1(y, 180.0, sr)
-            # Asymmetric 3-diode clipping
-            u = hp * gain + 0.18 + bias
-            d = np.where(u >= 0.0, np.tanh(u * 1.15), np.tanh(u * 0.85))
+            g32 = np.float32(gain)
+
+            def _od_fn(up: np.ndarray) -> np.ndarray:
+                u = up * g32 + np.float32(0.18) + _interp_bias(up.shape[1])
+                return np.where(
+                    u >= np.float32(0.0),
+                    np.tanh(u * np.float32(1.15)),
+                    np.tanh(u * np.float32(0.85)),
+                )
+
+            d = oversampled_process(hp, _od_fn, oversample=self.oversample)
         elif self.drive_type == "blues":
-            s1 = np.tanh(y * (1.0 + 4.0 * eff_drive))
-            d = np.tanh(s1 * (1.0 + 4.0 * eff_drive) + bias)
+            g_b = np.float32(1.0 + 4.0 * eff_drive)
+
+            def _blues_fn(up: np.ndarray) -> np.ndarray:
+                s1 = np.tanh(up * g_b)
+                return np.tanh(s1 * g_b + _interp_bias(up.shape[1]))
+
+            d = oversampled_process(y, _blues_fn, oversample=self.oversample)
         elif self.drive_type == "gold":
             clean = y
-            dirty = np.tanh(y * (1.0 + 6.0 * eff_drive) + bias) * 0.9
+            g_gd = np.float32(1.0 + 6.0 * eff_drive)
+            dirty = oversampled_process(
+                y,
+                lambda up: (
+                    np.tanh(up * g_gd + _interp_bias(up.shape[1])) * np.float32(0.9)
+                ),
+                oversample=self.oversample,
+            )
             d = (1.0 - eff_drive) * clean + eff_drive * dirty
         else:
-            # rodent: hard symmetric clipping + filter
-            d = np.clip(y * (gain * 1.35) + bias, -0.85, 0.85)
+            # rodent: hard symmetric clipping (oversampled) + 1x filter
+            g_r = np.float32(gain * 1.35)
+            d = oversampled_process(
+                y,
+                lambda up: np.clip(
+                    up * g_r + _interp_bias(up.shape[1]),
+                    np.float32(-0.85),
+                    np.float32(0.85),
+                ),
+                oversample=self.oversample,
+            )
             d = _lp1(d, 900.0 + 12000.0 * self.tone, sr)
 
-        # Post tone shaping
+        # Post tone shaping (linear 1x)
         tone_fc = 800.0 + 14000.0 * self.tone
         d = _lp1(d, tone_fc, sr)
 
-        # 4. Frequency-placed stereo spread (mono bass, wide highs)
+        # 4. Frequency-placed stereo spread (linear 1x LR4 split)
         b_lo, b_rest = _lr4_split(d, 150.0, sr)
         b_mid, b_hi = _lr4_split(b_rest, 2200.0, sr)
         lo_m = 0.5 * (b_lo[0] + b_lo[1])
@@ -514,9 +585,14 @@ class DreckschleuderFX:
             axis=0,
         )
 
-        # Auto level match + output level + hearing protection ceiling
+        # Auto level match + output level + oversampled hearing protection ceiling
         out_rms = float(np.sqrt(np.mean(wet * wet)) + 1e-6)
-        wet = np.tanh(wet * (in_rms / out_rms) * _db_to_lin(self.level_db))
+        wet_scaled = (
+            wet * np.float32((in_rms / out_rms) * _db_to_lin(self.level_db))
+        ).astype(np.float32, copy=False)
+        wet = oversampled_process(
+            wet_scaled, lambda up: np.tanh(up), oversample=self.oversample
+        )
         return _blend(x, wet, self.mix)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
@@ -903,6 +979,7 @@ class FaustschlagFX:
     clip: float = 0.25
     output_db: float = 0.0
     mix: float = 1.0
+    oversample: int = 4
     preset: str = "init"
 
     _PRESET_MAP: ClassVar[dict[str, dict[str, Any]]] = {
@@ -930,6 +1007,9 @@ class FaustschlagFX:
         self.clip = _val_finite("clip", self.clip, 0.0, 1.0)
         self.output_db = _val_finite("output_db", self.output_db, -12.0, 12.0)
         self.mix = _val_finite("mix", self.mix, 0.0, 1.0)
+        from vibewhl.core.dsp import validate_oversample
+
+        self.oversample = validate_oversample(self.oversample)
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -942,6 +1022,7 @@ class FaustschlagFX:
             "clip": {"type": "float", "min": 0.0, "max": 1.0, "default": 0.25},
             "output_db": {"type": "float", "min": -12.0, "max": 12.0, "default": 0.0},
             "mix": {"type": "float", "min": 0.0, "max": 1.0, "default": 1.0},
+            "oversample": {"type": "int", "min": 1, "max": 8, "default": 4},
             "preset": {
                 "type": "choice",
                 "choices": list(FAUSTSCHLAG_PRESETS),
@@ -967,8 +1048,15 @@ class FaustschlagFX:
         gain = np.power(10.0, (att_db + sus_db) / 20.0).astype(np.float32)
         wet = x * gain[np.newaxis, :]
         if self.clip > 1e-4:
-            ceil = 1.0 - 0.35 * self.clip
-            wet = np.tanh(wet / max(0.2, ceil)) * ceil
+            from vibewhl.core.dsp import oversampled_process
+
+            ceil = np.float32(max(0.2, 1.0 - 0.35 * self.clip))
+            inv_ceil = np.float32(1.0 / float(ceil))
+            wet = oversampled_process(
+                wet,
+                lambda up: np.tanh(up * inv_ceil) * ceil,
+                oversample=self.oversample,
+            )
         wet = wet * _db_to_lin(self.output_db)
         return _blend(x, wet, self.mix)
 
@@ -991,6 +1079,7 @@ class EndstationFX:
     link: float = 1.0
     dither: str = "off"
     seed: int = 0
+    oversample: int = 4
     preset: str = "init"
 
     _PRESET_MAP: ClassVar[dict[str, dict[str, Any]]] = {
@@ -1029,6 +1118,9 @@ class EndstationFX:
         self.look_ms = _val_finite("look_ms", self.look_ms, 0.5, 5.0)
         self.link = _val_finite("link", self.link, 0.0, 1.0)
         self.dither = _val_choice("dither", self.dither, ("off", "16bit", "24bit"))
+        from vibewhl.core.dsp import validate_oversample
+
+        self.oversample = validate_oversample(self.oversample)
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -1049,6 +1141,7 @@ class EndstationFX:
                 "choices": ["off", "16bit", "24bit"],
                 "default": "off",
             },
+            "oversample": {"type": "int", "min": 1, "max": 8, "default": 4},
             "preset": {
                 "type": "choice",
                 "choices": list(ENDSTATION_PRESETS),
@@ -1059,37 +1152,53 @@ class EndstationFX:
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         from scipy.ndimage import maximum_filter1d
 
+        from vibewhl.core.dsp import measure_true_peak_dbtp, oversampled_process
+
         x = buf.data
         sr = buf.sample_rate
         n = x.shape[1]
         if n == 0:
             return AudioBuffer(x.copy())
         ceil = _db_to_lin(self.ceiling_db)
-        y = x * _db_to_lin(self.gain_db)
+        y_in = (x * np.float32(_db_to_lin(self.gain_db))).astype(np.float32, copy=False)
+        factor = int(self.oversample)
+        sr_os = sr * factor
+        # -0.05 dB margin absorbs decimation-filter Gibbs ripple
+        ceil_os = ceil * _db_to_lin(-0.05) if factor > 1 else ceil
 
-        # Pre-clipper takes shortest peaks
-        if self.clip > 1e-4:
-            clip_thr = ceil * (1.5 - 0.5 * self.clip)
-            y = np.tanh(y / max(1e-4, clip_thr)) * clip_thr
+        def _limit_os(up: np.ndarray) -> np.ndarray:
+            y = up
+            if self.clip > 1e-4:
+                clip_thr = np.float32(max(1e-4, ceil_os * (1.5 - 0.5 * self.clip)))
+                y = np.tanh(y / clip_thr) * clip_thr
 
-        # Look-ahead peak envelope (with stereo link)
-        look_n = max(1, round(self.look_ms * 0.001 * sr))
-        abs_l = np.abs(y[0])
-        abs_r = np.abs(y[1])
-        abs_m = np.maximum(abs_l, abs_r)
-        det_l = self.link * abs_m + (1.0 - self.link) * abs_l
-        det_r = self.link * abs_m + (1.0 - self.link) * abs_r
+            look_n = max(1, round(self.look_ms * 0.001 * sr_os))
+            abs_l = np.abs(y[0])
+            abs_r = np.abs(y[1])
+            abs_m = np.maximum(abs_l, abs_r)
+            det_l = np.float32(self.link) * abs_m + np.float32(1.0 - self.link) * abs_l
+            det_r = np.float32(self.link) * abs_m + np.float32(1.0 - self.link) * abs_r
 
-        pk_l = maximum_filter1d(det_l, size=look_n * 2 + 1, mode="nearest")
-        pk_r = maximum_filter1d(det_r, size=look_n * 2 + 1, mode="nearest")
-        env_l = _env_follow_ar(pk_l, 0.2, self.release_ms, sr)
-        env_r = _env_follow_ar(pk_r, 0.2, self.release_ms, sr)
+            pk_l = maximum_filter1d(det_l, size=look_n * 2 + 1, mode="nearest")
+            pk_r = maximum_filter1d(det_r, size=look_n * 2 + 1, mode="nearest")
+            env_l = _env_follow_ar(pk_l, 0.2, self.release_ms, sr_os)
+            env_r = _env_follow_ar(pk_r, 0.2, self.release_ms, sr_os)
 
-        g_l = np.minimum(1.0, ceil / np.maximum(env_l, 1e-7))
-        g_r = np.minimum(1.0, ceil / np.maximum(env_r, 1e-7))
-        out = np.stack([y[0] * g_l, y[1] * g_r], axis=0)
-        out = np.clip(out, -ceil, ceil)
+            c32 = np.float32(ceil_os)
+            g_l = np.minimum(np.float32(1.0), c32 / np.maximum(env_l, np.float32(1e-7)))
+            g_r = np.minimum(np.float32(1.0), c32 / np.maximum(env_r, np.float32(1e-7)))
+            limited = np.stack([y[0] * g_l, y[1] * g_r], axis=0)
+            return np.clip(limited, -c32, c32)
 
+        out = oversampled_process(y_in, _limit_os, oversample=factor)
+        res_buf = AudioBuffer(_sanitize(out))
+        # Post-downsample 4x VHQ true-peak safety trim
+        tp = measure_true_peak_dbtp(res_buf, oversample=4, quality="VHQ")
+        if np.isfinite(tp) and tp > float(self.ceiling_db):
+            res_buf = res_buf.apply_gain_db((float(self.ceiling_db) - 0.01) - tp)
+        out = res_buf.data.copy()
+
+        # 1x TPDF dither
         if self.dither != "off":
             rng = np.random.default_rng(self.seed + 707)
             lsb = 1.0 / (32768.0 if self.dither == "16bit" else 8388608.0)
@@ -1344,6 +1453,7 @@ class FettnapfFX:
     air: float = 0.3
     cut_hz: float = 20.0
     output_db: float = 0.0
+    oversample: int = 4
     preset: str = "init"
 
     _PRESET_MAP: ClassVar[dict[str, dict[str, Any]]] = {
@@ -1376,6 +1486,9 @@ class FettnapfFX:
         self.input_db = _val_finite("input_db", self.input_db, -12.0, 24.0)
         self.cut_hz = _val_finite("cut_hz", self.cut_hz, 20.0, 300.0)
         self.output_db = _val_finite("output_db", self.output_db, -24.0, 12.0)
+        from vibewhl.core.dsp import validate_oversample
+
+        self.oversample = validate_oversample(self.oversample)
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -1388,6 +1501,7 @@ class FettnapfFX:
             "air": {"type": "float", "min": 0.0, "max": 1.0, "default": 0.3},
             "cut_hz": {"type": "float", "min": 20.0, "max": 300.0, "default": 20.0},
             "output_db": {"type": "float", "min": -24.0, "max": 12.0, "default": 0.0},
+            "oversample": {"type": "int", "min": 1, "max": 8, "default": 4},
             "preset": {
                 "type": "choice",
                 "choices": list(FETTNAPF_PRESETS),
@@ -1396,30 +1510,49 @@ class FettnapfFX:
         }
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
+        from vibewhl.core.dsp import oversampled_process
+
         x = buf.data
         sr = buf.sample_rate
         if x.shape[1] == 0:
             return AudioBuffer(x.copy())
-        y = x * _db_to_lin(self.input_db)
+        y = (x * np.float32(_db_to_lin(self.input_db))).astype(np.float32, copy=False)
         if self.cut_hz > 21.0:
             y = _hp1(y, self.cut_hz, sr)
 
-        # Split at 110 Hz: lowest octave bypasses tube (sub stays clean)
-        lo, hi = _lr4_split(y, 110.0, sr)
+        factor = int(self.oversample)
+        sr_os = sr * factor
         t_drive = 1.0 + 4.0 * self.tube * (0.4 + 0.8 * self.fat)
         bias = 0.12 * self.tube * self.fat
-        hi_tube = (np.tanh(hi * t_drive + bias) - math.tanh(bias)) / math.tanh(t_drive)
-
-        # Transformer iron stage thickens lows and rounds peaks
-        comb = lo + hi_tube
         i_drive = 1.0 + 3.0 * self.iron * (0.4 + 0.8 * self.fat)
-        out = np.tanh(comb * i_drive) / math.tanh(i_drive)
+        t_norm = float(math.tanh(t_drive))
+        b_tanh = float(math.tanh(bias))
+        i_norm = float(math.tanh(i_drive))
+
+        def _tube_iron_os(up: np.ndarray) -> np.ndarray:
+            # Split at 110 Hz inside oversampled domain: lowest octave bypasses tube
+            lo, hi = _lr4_split(up, 110.0, sr_os)
+            hi_tube = (
+                np.tanh(hi * np.float32(t_drive) + np.float32(bias))
+                - np.float32(b_tanh)
+            ) / np.float32(t_norm)
+            comb = lo + hi_tube
+            return np.tanh(comb * np.float32(i_drive)) / np.float32(i_norm)
+
+        out = oversampled_process(y, _tube_iron_os, oversample=factor)
         if self.bump > 1e-4:
             out = _biquad_peak(
                 out, 75.0, 0.9, 4.5 * self.bump * (0.5 + 0.7 * self.fat), sr
             )
         if self.air > 1e-4:
-            out = out + _hp1(out, 8500.0, sr) * (0.45 * self.air)
+            out = out + _hp1(out, 8500.0, sr) * np.float32(0.45 * self.air)
+        # Oversampled soft safety ceiling after EQ boosts
+        if self.bump > 1e-4 or self.air > 1e-4:
+            out = oversampled_process(
+                out,
+                lambda up: np.tanh(up * np.float32(0.95)) / np.float32(math.tanh(0.95)),
+                oversample=factor,
+            )
         return AudioBuffer(_sanitize(out * _db_to_lin(self.output_db)))
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
@@ -1522,14 +1655,29 @@ class WachhundFX:
         q = 0.7 + 7.5 * (0.5 * self.reso + 0.5 * self.bite)
         block = 512
         wet = np.zeros_like(x)
+        zi_lp: np.ndarray | None = None
+        zi_bp: np.ndarray | None = None
+        zi_hp: np.ndarray | None = None
         for start in range(0, n, block):
             end = min(n, start + block)
             e_m = float(np.mean(env[start:end]))
             shift = 2.0 ** (self.follow * np.clip(e_m * 3.0, 0.0, 1.5))
             seg = x[:, start:end]
-            lp = _biquad_svf(seg, self.low_hz * shift, q, "lp", sr)
-            bp = _biquad_svf(seg, self.band_hz * shift, q, "bp", sr)
-            hp = _biquad_svf(seg, self.high_hz * shift, q, "hp", sr)
+            lp_res = _biquad_svf(
+                seg, self.low_hz * shift, q, "lp", sr, zi=zi_lp, return_zf=True
+            )
+            assert isinstance(lp_res, tuple)
+            lp, zi_lp = lp_res
+            bp_res = _biquad_svf(
+                seg, self.band_hz * shift, q, "bp", sr, zi=zi_bp, return_zf=True
+            )
+            assert isinstance(bp_res, tuple)
+            bp, zi_bp = bp_res
+            hp_res = _biquad_svf(
+                seg, self.high_hz * shift, q, "hp", sr, zi=zi_hp, return_zf=True
+            )
+            assert isinstance(hp_res, tuple)
+            hp, zi_hp = hp_res
             wet[:, start:end] = (lp + bp + hp) * 0.55
 
         # Automatic resonance leash: clean fast level control so resonance never breaks up

@@ -772,7 +772,7 @@ def test_master_pipeline_direct_without_session_enforces_lufs_ceiling_and_sub_ba
 
     assert abs(lufs - (-10.5)) <= 0.15, f"LUFS drifted: {lufs:.2f} LUFS"
     assert tp_8x <= -1.0, f"8x VHQ true peak exceeded ceiling: {tp_8x:.3f} dBTP"
-    assert verified_tp is None
+    assert verified_tp is not None and abs(verified_tp - tp_8x) < 0.02
     assert sub_width < raw_sub_width * 0.25, (
         f"Sub-bass width below 120 Hz widened: {sub_width:.4f} vs raw {raw_sub_width:.4f}"
     )

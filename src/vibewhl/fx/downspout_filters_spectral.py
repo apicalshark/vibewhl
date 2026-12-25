@@ -187,6 +187,64 @@ def _istft_stereo(
     return istft_stereo_f32(spec, n_samples=n_samples, fft=fft, hop=hop)
 
 
+def _stft_stereo_zp(
+    x: np.ndarray, n_fft: int = 1024, hop: int | None = None
+) -> tuple[np.ndarray, int, int]:
+    """Zero-padded linear-convolution STFT (2x FFT length) in float32/complex64."""
+    arr = np.asarray(x, dtype=np.float32)
+    win_len = max(int(n_fft), 64)
+    hop_len = max(1, win_len // 4) if hop is None else max(1, int(hop))
+    fft_len = win_len * 2
+    padded = np.pad(arr, ((0, 0), (win_len, win_len)), mode="constant")
+    total_len = padded.shape[1]
+    n_frames = max(1, (total_len - win_len) // hop_len + 1)
+    # Periodic Hann window gives exact COLA sum = win_len / (2 * hop_len)
+    win = (
+        0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(win_len, dtype=np.float32) / win_len)
+    ).astype(np.float32)
+    strides = (padded.strides[0], padded.strides[1] * hop_len, padded.strides[1])
+    frames = np.lib.stride_tricks.as_strided(
+        padded, shape=(arr.shape[0], n_frames, win_len), strides=strides
+    )
+    windowed = frames * win[np.newaxis, np.newaxis, :]
+    spec = np.fft.rfft(windowed, n=fft_len, axis=-1).astype(np.complex64, copy=False)
+    return spec, win_len, hop_len
+
+
+def _istft_stereo_zp(
+    spec: np.ndarray, n_samples: int, win_len: int, hop_len: int
+) -> np.ndarray:
+    """Inverse zero-padded OLA STFT matching ``_stft_stereo_zp`` (no circular wrap)."""
+    fft_len = win_len * 2
+    n_ch, n_frames, _ = spec.shape
+    time_frames = np.fft.irfft(spec, n=fft_len, axis=-1).astype(np.float32, copy=False)
+    out_len = (n_frames - 1) * hop_len + fft_len
+    out = np.zeros((n_ch, out_len), dtype=np.float32)
+    for fi in range(n_frames):
+        s = fi * hop_len
+        out[:, s : s + fft_len] += time_frames[:, fi, :]
+    cola_norm = np.float32(win_len / (2.0 * hop_len))
+    end = win_len + n_samples
+    if out.shape[1] < end:
+        out = np.pad(out, ((0, 0), (0, end - out.shape[1])))
+    return np.ascontiguousarray(out[:, win_len:end] / cola_norm, dtype=np.float32)
+
+
+def _min_phase_spectrum(mag: np.ndarray) -> np.ndarray:
+    """Convert a non-negative rfft magnitude response to a strictly causal minimum-phase spectrum."""
+    m = np.maximum(np.asarray(mag, dtype=np.float64), 1e-6)
+    log_m = np.log(m)
+    ceps = np.fft.irfft(log_m)
+    n = ceps.shape[0]
+    w = np.zeros(n, dtype=np.float64)
+    w[0] = 1.0
+    w[1 : n // 2] = 2.0
+    if n % 2 == 0:
+        w[n // 2] = 1.0
+    causal_spec = np.exp(np.fft.rfft(ceps * w))
+    return causal_spec.astype(np.complex64)
+
+
 def _fractional_delay_1d(x: np.ndarray, delay_samples: np.ndarray) -> np.ndarray:
     n = x.shape[0]
     idx = np.arange(n, dtype=np.float64) - delay_samples
@@ -403,16 +461,25 @@ class InterleaverFX:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
-        spec, fft = _stft_stereo(dry, self.n_fft, self.n_fft // 4)
+        spec, win_len, hop_len = _stft_stereo_zp(dry, self.n_fft, self.n_fft // 4)
         n_bins = spec.shape[2]
-        groups = (np.arange(n_bins) // self.group_size) % 2
-        even_mask = (groups == 0).astype(np.float64)
+        # Account for 2x zero-padded bin density so group_size stays musically consistent
+        eff_group = max(1, self.group_size * 2)
+        groups = (np.arange(n_bins) // eff_group) % 2
+        even_raw = (groups == 0).astype(np.float64)
+        # Raised-cosine edge taper across adjacent bins to suppress ringing/pre-echo
+        taper_kernel = np.array([0.25, 0.5, 0.25], dtype=np.float64)
+        even_mask = np.convolve(
+            np.pad(even_raw, 1, mode="edge"), taper_kernel, mode="valid"
+        )
         odd_mask = 1.0 - even_mask
         att = 1.0 - self.depth
-        out_spec = spec.copy()
-        out_spec[0] = spec[0] * (even_mask + att * odd_mask)[np.newaxis, :]
-        out_spec[1] = spec[1] * (odd_mask + att * even_mask)[np.newaxis, :]
-        wet = _istft_stereo(out_spec, buf.num_samples, fft, fft // 4)
+        h_l = _min_phase_spectrum(even_mask + att * odd_mask)
+        h_r = _min_phase_spectrum(odd_mask + att * even_mask)
+        out_spec = np.empty_like(spec)
+        out_spec[0] = spec[0] * h_l[np.newaxis, :]
+        out_spec[1] = spec[1] * h_r[np.newaxis, :]
+        wet = _istft_stereo_zp(out_spec, buf.num_samples, win_len, hop_len)
         return _blend(dry, wet, self.mix)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
@@ -683,21 +750,24 @@ class PrismFX:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
-        spec, fft = _stft_stereo(dry, self.n_fft, self.n_fft // 4)
+        spec, win_len, hop_len = _stft_stereo_zp(dry, self.n_fft, self.n_fft // 4)
         n_bins = spec.shape[2]
         u = np.linspace(0.0, 1.0, n_bins, dtype=np.float64)
-        # Prism phase dispersion across frequency + stereo tilt
-        phase_l = np.exp(
-            1j * self.dispersion * math.pi * np.sin(2.0 * math.pi * u * 3.0)
-        )
-        phase_r = np.exp(
-            -1j * self.dispersion * math.pi * np.sin(2.0 * math.pi * u * 3.0)
-        )
+        omega = math.pi * u
+        z_inv = np.exp(-1j * omega)
+        # Strictly causal cascaded 1st-order allpass dispersion (opposite stereo poles)
+        a_l = 0.68 * self.dispersion
+        a_r = -0.68 * self.dispersion
+        ap_l = ((a_l + z_inv) / (1.0 + a_l * z_inv)) ** 4
+        ap_r = ((a_r + z_inv) / (1.0 + a_r * z_inv)) ** 4
         gain_curve = 10.0 ** ((self.tilt_db * (u - 0.5)) / 20.0)
+        tilt_min_phase = _min_phase_spectrum(gain_curve)
+        h_l = (ap_l * tilt_min_phase).astype(np.complex64)
+        h_r = (ap_r * tilt_min_phase).astype(np.complex64)
         out_spec = np.empty_like(spec)
-        out_spec[0] = spec[0] * phase_l[np.newaxis, :] * gain_curve[np.newaxis, :]
-        out_spec[1] = spec[1] * phase_r[np.newaxis, :] * gain_curve[np.newaxis, :]
-        wet = _istft_stereo(out_spec, buf.num_samples, fft, fft // 4)
+        out_spec[0] = spec[0] * h_l[np.newaxis, :]
+        out_spec[1] = spec[1] * h_r[np.newaxis, :]
+        wet = _istft_stereo_zp(out_spec, buf.num_samples, win_len, hop_len)
         return _blend(dry, wet, self.mix)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
@@ -869,13 +939,20 @@ class SieveFX:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
-        spec, fft = _stft_stereo(dry, self.n_fft, self.n_fft // 4)
+        spec, win_len, hop_len = _stft_stereo_zp(dry, self.n_fft, self.n_fft // 4)
         n_bins = spec.shape[2]
-        pos = (np.arange(n_bins) % self.step_bins) / float(self.step_bins)
-        pass_mask = (pos < self.duty).astype(np.float64)
+        eff_step = max(2, self.step_bins * 2)
+        pos = (np.arange(n_bins) % eff_step) / float(eff_step)
+        pass_raw = (pos < self.duty).astype(np.float64)
+        # Raised-cosine edge taper across sieve transitions
+        taper_kernel = np.array([0.25, 0.5, 0.25], dtype=np.float64)
+        pass_mask = np.convolve(
+            np.pad(pass_raw, 1, mode="edge"), taper_kernel, mode="valid"
+        )
         gain_mask = pass_mask + (1.0 - self.depth) * (1.0 - pass_mask)
-        out_spec = spec * gain_mask[np.newaxis, np.newaxis, :]
-        wet = _istft_stereo(out_spec, buf.num_samples, fft, fft // 4)
+        h_causal = _min_phase_spectrum(gain_mask)
+        out_spec = spec * h_causal[np.newaxis, np.newaxis, :]
+        wet = _istft_stereo_zp(out_spec, buf.num_samples, win_len, hop_len)
         return _blend(dry, wet, self.mix)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
@@ -916,19 +993,40 @@ class SinevoxFX:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
-        spec, fft = _stft_stereo(dry, self.n_fft, self.n_fft // 4)
+        spec, win_len, hop_len = _stft_stereo_zp(dry, self.n_fft, self.n_fft // 4)
         mag = np.abs(spec)
         peak_ref = float(np.max(mag)) + 1e-9
         thresh = peak_ref * (10.0 ** (self.threshold_db / 20.0))
-        k = min(self.partials, spec.shape[2])
-        out_spec = np.zeros_like(spec)
+        n_frames = spec.shape[1]
+        n_bins = spec.shape[2]
+        k = min(self.partials, n_bins)
+        mask = np.zeros((2, n_frames, n_bins), dtype=np.float32)
         for ch in range(2):
-            for fi in range(spec.shape[1]):
+            prev_m = np.zeros(n_bins, dtype=np.float32)
+            for fi in range(n_frames):
                 row_mag = mag[ch, fi]
                 top_idx = np.argpartition(row_mag, -k)[-k:]
                 valid = top_idx[row_mag[top_idx] >= thresh]
-                out_spec[ch, fi, valid] = spec[ch, fi, valid]
-        wet = _istft_stereo(out_spec, buf.num_samples, fft, fft // 4)
+                cur = np.zeros(n_bins, dtype=np.float32)
+                if valid.size > 0:
+                    cur[valid] = 1.0
+                    # Soft raised-cosine bin-neighborhood taper around selected partials
+                    left_idx = valid[valid > 0] - 1
+                    right_idx = valid[valid < n_bins - 1] + 1
+                    if left_idx.size > 0:
+                        cur[left_idx] = np.maximum(cur[left_idx], np.float32(0.5))
+                    if right_idx.size > 0:
+                        cur[right_idx] = np.maximum(cur[right_idx], np.float32(0.5))
+                # Causal attack/release smoothing across frames
+                smoothed = np.where(
+                    cur >= prev_m,
+                    np.float32(0.65) * cur + np.float32(0.35) * prev_m,
+                    np.float32(0.35) * cur + np.float32(0.65) * prev_m,
+                )
+                mask[ch, fi] = smoothed
+                prev_m = smoothed
+        out_spec = spec * mask
+        wet = _istft_stereo_zp(out_spec, buf.num_samples, win_len, hop_len)
         return _blend(dry, wet, self.mix)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
@@ -1057,12 +1155,16 @@ class ZmorphFX:
     freq_hz: float = 1100.0
     resonance: float = 0.6
     mix: float = 0.85
+    oversample: int = 4
 
     def __post_init__(self) -> None:
+        from vibewhl.core.dsp import validate_oversample
+
         self.morph = _validate_finite("morph", self.morph, 0.0, 1.0)
         self.freq_hz = _validate_finite("freq_hz", self.freq_hz, 40.0, 16000.0)
         self.resonance = _validate_finite("resonance", self.resonance, 0.05, 0.96)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
+        self.oversample = validate_oversample(self.oversample)
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -1071,6 +1173,7 @@ class ZmorphFX:
             "freq_hz": {"min": 40.0, "max": 16000.0, "default": 1100.0, "unit": "Hz"},
             "resonance": {"min": 0.05, "max": 0.96, "default": 0.6},
             "mix": {"min": 0.0, "max": 1.0, "default": 0.85},
+            "oversample": {"choices": [1, 2, 4, 8], "default": 4},
         }
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
@@ -1078,6 +1181,8 @@ class ZmorphFX:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         from scipy.signal import lfilter
+
+        from vibewhl.core.dsp import oversampled_process
 
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
@@ -1105,8 +1210,14 @@ class ZmorphFX:
         # Normalize passband gain to avoid level jumps
         norm = max(0.25, abs(np.sum(b)) / max(0.05, abs(np.sum(a))))
         b = b / norm
-        wet = lfilter(b, a, dry.astype(np.float64), axis=-1).astype(np.float32)
-        wet = np.tanh(wet).astype(np.float32)
+        filtered = lfilter(b, a, dry.astype(np.float64), axis=-1).astype(np.float32)
+        wet = oversampled_process(
+            filtered,
+            lambda x: np.tanh(x).astype(np.float32),
+            oversample=self.oversample,
+            sample_rate=sr,
+            frames_first=True,
+        )
         return _blend(dry, wet, self.mix)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:

@@ -70,38 +70,52 @@ def get_master_bus() -> Callable[..., AudioBuffer]:
 
 
 @lru_cache(maxsize=64)
-def _lr4_lp_sos(fc: float) -> np.ndarray:
+def _lr4_lp_sos(fc: float, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
     """Cached 2-section SOS for causal 4th-order Linkwitz-Riley low-pass."""
     from scipy import signal
 
-    sos = signal.butter(2, float(fc), btype="lowpass", fs=SAMPLE_RATE, output="sos")
+    sos = signal.butter(
+        2, float(fc), btype="lowpass", fs=int(sample_rate), output="sos"
+    )
     return np.ascontiguousarray(np.vstack((sos, sos)), dtype=np.float64)
 
 
 @lru_cache(maxsize=64)
-def _lr4_hp_sos(fc: float) -> np.ndarray:
+def _lr4_hp_sos(fc: float, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
     """Cached 2-section SOS for causal 4th-order Linkwitz-Riley high-pass."""
     from scipy import signal
 
-    sos = signal.butter(2, float(fc), btype="highpass", fs=SAMPLE_RATE, output="sos")
+    sos = signal.butter(
+        2, float(fc), btype="highpass", fs=int(sample_rate), output="sos"
+    )
     return np.ascontiguousarray(np.vstack((sos, sos)), dtype=np.float64)
 
 
 @lru_cache(maxsize=64)
-def _lr4_allpass_sos(fc: float) -> np.ndarray:
+def _lr4_allpass_sos(fc: float, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
     """Cached 1-section SOS for causal LR4 all-pass phase compensator."""
     from scipy import signal
 
-    sec = signal.butter(2, float(fc), btype="lowpass", fs=SAMPLE_RATE, output="sos")[0]
+    sec = signal.butter(
+        2, float(fc), btype="lowpass", fs=int(sample_rate), output="sos"
+    )[0]
     a0, a1, a2 = sec[3], sec[4], sec[5]
     return np.array([[a2, a1, a0, 1.0, a1, a2]], dtype=np.float64)
 
 
 @lru_cache(maxsize=64)
-def _lr4_lp_allpass_sos(lo_cut: float, hi_cut: float) -> np.ndarray:
+def _lr4_lp_allpass_sos(
+    lo_cut: float, hi_cut: float, sample_rate: int = SAMPLE_RATE
+) -> np.ndarray:
     """Cached fused 3-section SOS combining LR4 low-pass at lo_cut with all-pass at hi_cut."""
     return np.ascontiguousarray(
-        np.vstack((_lr4_lp_sos(lo_cut), _lr4_allpass_sos(hi_cut))), dtype=np.float64
+        np.vstack(
+            (
+                _lr4_lp_sos(lo_cut, sample_rate),
+                _lr4_allpass_sos(hi_cut, sample_rate),
+            )
+        ),
+        dtype=np.float64,
     )
 
 

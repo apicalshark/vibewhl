@@ -346,11 +346,27 @@ class FikhStSynth(_SwtdSynthBase):
             vel = max(0.08, note.velocity / 127.0)
             t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
             if self.algorithm == "metal_pair":
-                sig = np.sin(
-                    2.0 * math.pi * freq * t
+                sr_os = float(SAMPLE_RATE * 2)
+                t_os = np.arange(n * 2, dtype=np.float64) / sr_os
+                sig_os = np.sin(
+                    2.0 * math.pi * freq * t_os
                     + (1.2 + 4.0 * self.warp)
-                    * np.sin(2.0 * math.pi * freq * (1.414 + self.span) * t)
+                    * np.sin(2.0 * math.pi * freq * (1.414 + self.span) * t_os)
                 )
+                if n < 8:
+                    sig = sig_os[::2][:n]
+                else:
+                    import soxr
+
+                    down = soxr.resample(
+                        sig_os.astype(np.float32),
+                        SAMPLE_RATE * 2,
+                        SAMPLE_RATE,
+                        quality="HQ",
+                    ).astype(np.float64)
+                    if down.shape[0] < n:
+                        down = np.pad(down, (0, n - down.shape[0]))
+                    sig = down[:n]
             elif self.algorithm == "shaper_pair":
                 sig = _wavefold(
                     np.sin(2.0 * math.pi * freq * t)
@@ -2637,16 +2653,13 @@ class InsertCoinSynth(_SwtdSynthBase):
                         else self.duty
                     )
                 )
-                sig = np.where(np.remainder(freq * t, 1.0) < d, 1.0, -1.0)
+                sig = _polyblep_pulse(freq * t, freq / SAMPLE_RATE, d)
             if self.arp_shimmer > 0.05:
                 # Classic fast 60 Hz chip-arpeggio octave/fifth sparkle
                 step = (np.floor(t * 18.0).astype(np.int64)) % 3
                 mult = np.where(step == 0, 1.0, np.where(step == 1, 1.4983, 2.0))
-                sh = np.where(
-                    np.remainder(np.cumsum(freq * mult) / SAMPLE_RATE, 1.0) < 0.25,
-                    1.0,
-                    -1.0,
-                )
+                sh_phase = np.cumsum(freq * mult) / SAMPLE_RATE
+                sh = _polyblep_pulse(sh_phase, (freq * mult) / SAMPLE_RATE, 0.25)
                 sig = (1.0 - 0.45 * self.arp_shimmer) * sig + (
                     0.45 * self.arp_shimmer
                 ) * sh

@@ -444,12 +444,14 @@ def _transcribe_drums(
 
     y_ana = analysis_mono if analysis_mono is not None else mono
     sr_ana = int(analysis_sr) if analysis_sr is not None else int(sample_rate)
-    ana_hop = (
+    n_fft = 1024 if sr_ana <= _ANALYSIS_SR else 2048
+    scaled_hop = (
         max(64, round(hop_length * (float(sr_ana) / float(sample_rate))))
         if sr_ana != sample_rate
         else hop_length
     )
-    n_fft = 1024 if sr_ana <= _ANALYSIS_SR else 2048
+    # Use 75% overlap (hop >= n_fft // 4) to avoid 8x+ oversampled HPSS median filtering.
+    ana_hop = max(n_fft // 4, scaled_hop)
 
     # Spectrogram-domain HPSS avoids ISTFT + re-STFT round-trips.
     stft_mag = np.abs(librosa.stft(y_ana, n_fft=n_fft, hop_length=ana_hop))
@@ -530,10 +532,12 @@ def _transcribe_harmony(
     import librosa
 
     n_fft = 2048 if mono.size >= 2048 else 1024
+    # Use 75% overlap (hop >= n_fft // 4) to avoid 8x+ oversampled HPSS median filtering.
+    eff_hop = max(int(hop_length), n_fft // 4)
     # Spectrogram-domain HPSS avoids ISTFT + re-STFT round-trips.
-    stft_mag = np.abs(librosa.stft(mono, n_fft=n_fft, hop_length=hop_length))
+    stft_mag = np.abs(librosa.stft(mono, n_fft=n_fft, hop_length=eff_hop))
     s_harm, _ = librosa.decompose.hpss(stft_mag)
-    rms = librosa.feature.rms(S=s_harm, frame_length=n_fft, hop_length=hop_length)[0]
+    rms = librosa.feature.rms(S=s_harm, frame_length=n_fft, hop_length=eff_hop)[0]
     if (
         rms.size == 0
         or float(np.sqrt(np.mean(rms.astype(np.float64) ** 2))) <= _SILENCE_RMS
@@ -541,7 +545,7 @@ def _transcribe_harmony(
         return []
 
     chroma = librosa.feature.chroma_stft(
-        S=s_harm**2, sr=sample_rate, n_fft=n_fft, hop_length=hop_length
+        S=s_harm**2, sr=sample_rate, n_fft=n_fft, hop_length=eff_hop
     )
     n_frames = chroma.shape[1]
     if n_frames == 0:
@@ -555,7 +559,7 @@ def _transcribe_harmony(
         return []
 
     frame_times = librosa.frames_to_time(
-        np.arange(n_frames), sr=sample_rate, hop_length=hop_length
+        np.arange(n_frames), sr=sample_rate, hop_length=eff_hop
     )
     frame_beats = tl.seconds_to_beats_array(frame_times)
     eff_total_sec = (
@@ -572,12 +576,12 @@ def _transcribe_harmony(
         onset_env_h = librosa.onset.onset_strength(
             S=librosa.power_to_db(mel_h, ref=np.max),
             sr=sample_rate,
-            hop_length=hop_length,
+            hop_length=eff_hop,
         )
         onset_times = librosa.onset.onset_detect(
             onset_envelope=onset_env_h,
             sr=sample_rate,
-            hop_length=hop_length,
+            hop_length=eff_hop,
             units="time",
         )
         pts = sorted(

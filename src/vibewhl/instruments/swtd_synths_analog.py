@@ -278,7 +278,7 @@ def _polyblep_pulse(
     y = np.where(t < pw_c, 1.0, -1.0)
     y += _polyblep_residual(t, inc)
     y -= _polyblep_residual(np.remainder(t - pw_c, 1.0), inc)
-    return y
+    return y - (2.0 * pw_c - 1.0)
 
 
 def _triangle_wave(phase_01: np.ndarray) -> np.ndarray:
@@ -312,7 +312,9 @@ def _supersaw(
     *,
     n_saws: int = 7,
 ) -> np.ndarray:
-    """JP-8080 / Hypersaw detuned sawtooth stack with authentic asymmetric detune ratios."""
+    """JP-8080 / Hypersaw detuned sawtooth stack synthesized at 2x and downsampled via soxr."""
+    if n <= 0:
+        return np.zeros(0, dtype=np.float64)
     ratios_7 = (
         -0.11002313,
         -0.06288439,
@@ -326,24 +328,50 @@ def _supersaw(
     det = float(np.clip(detune, 0.0, 1.0)) * 0.45
     side_gain = float(np.clip(mix, 0.0, 1.0)) * 0.72
     center_gain = 1.0 - 0.35 * float(np.clip(mix, 0.0, 1.0))
-    t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
-    out = np.zeros(n, dtype=np.float64)
+    os_factor = 2
+    sr_os = float(SAMPLE_RATE * os_factor)
+    n_os = n * os_factor
+    t = np.arange(n_os, dtype=np.float64) / sr_os
+    out_os = np.zeros(n_os, dtype=np.float64)
     for r in ratios:
         f = max(12.0, freq_hz * (1.0 + r * det))
         ph0 = float(rng.uniform(0.0, 1.0))
         ph = ph0 + f * t
-        w = _polyblep_saw(ph, f / float(SAMPLE_RATE))
-        out += w * (center_gain if r == 0.0 else side_gain / max(1, len(ratios) - 1))
-    return out
+        w = _polyblep_saw(ph, f / sr_os)
+        out_os += w * (center_gain if r == 0.0 else side_gain / max(1, len(ratios) - 1))
+    if n < 8:
+        return out_os[::os_factor][:n]
+    import soxr
+
+    down = soxr.resample(
+        out_os.astype(np.float32), SAMPLE_RATE * os_factor, SAMPLE_RATE, quality="HQ"
+    ).astype(np.float64)
+    if down.shape[0] < n:
+        down = np.pad(down, (0, n - down.shape[0]))
+    return down[:n]
 
 
 def _wavefold(sig: np.ndarray, amount: float) -> np.ndarray:
-    """Buchla/Metalizer/Labyrinth sine wavefolder."""
+    """Buchla/Metalizer/Labyrinth sine wavefolder with 4x oversampling."""
     amt = float(np.clip(amount, 0.0, 1.0))
     if amt <= 1e-4:
         return sig
-    drive = 1.0 + amt * 5.5
-    return np.sin(sig * drive * (0.5 * math.pi)) * (1.0 / (1.0 + 0.25 * amt))
+    from vibewhl.core.dsp import oversampled_process
+
+    arr = np.asarray(sig, dtype=np.float32)
+    is_1d = arr.ndim == 1
+    if arr.size == 0:
+        return np.asarray(sig, dtype=np.float64)
+    arr_2d = arr[np.newaxis, :] if is_1d else arr
+    drive = np.float32((1.0 + amt * 5.5) * (0.5 * math.pi))
+    scale = np.float32(1.0 / (1.0 + 0.25 * amt))
+
+    def _fold_fn(up: np.ndarray) -> np.ndarray:
+        return np.sin(up * drive) * scale
+
+    out_2d = oversampled_process(arr_2d, _fold_fn, oversample=4)
+    out = out_2d[0] if is_1d else out_2d
+    return out.astype(np.float64, copy=False)
 
 
 def _biquad_highpass_sos(cutoff_hz: float, q: float = 0.707) -> np.ndarray:
@@ -510,7 +538,7 @@ def _stereo_phaser(
 
 
 def _bitcrush(sig: np.ndarray, bits: float = 8.0, rate_div: int = 1) -> np.ndarray:
-    """In-tune bit depth and sample-rate reduction."""
+    """In-tune bit depth and sample-rate reduction with anti-aliasing LP pre-filter."""
     arr = np.asarray(sig, dtype=np.float64)
     b = float(np.clip(bits, 1.0, 16.0))
     if b < 15.5:
@@ -518,7 +546,16 @@ def _bitcrush(sig: np.ndarray, bits: float = 8.0, rate_div: int = 1) -> np.ndarr
         arr = np.round(arr * levels) / levels
     div = max(1, int(rate_div))
     if div > 1 and arr.shape[-1] >= div:
+        from scipy.signal import butter, sosfilt
+
         n = arr.shape[-1]
+        aa_fc = float(
+            np.clip(0.45 * float(SAMPLE_RATE) / float(div), 25.0, SAMPLE_RATE * 0.44)
+        )
+        sos_aa = butter(
+            4, aa_fc / (0.5 * float(SAMPLE_RATE)), btype="low", output="sos"
+        )
+        arr = np.asarray(sosfilt(sos_aa, arr, axis=-1), dtype=np.float64)
         held = np.repeat(arr[..., ::div], div, axis=-1)[..., :n]
         arr = held
     return arr
@@ -528,7 +565,22 @@ def _soft_clip(sig: np.ndarray, drive: float = 1.0) -> np.ndarray:
     d = max(0.05, float(drive))
     if d <= 1.01:
         return np.asarray(sig, dtype=np.float64)
-    return np.tanh(np.asarray(sig, dtype=np.float64) * d) / math.tanh(d)
+    from vibewhl.core.dsp import oversampled_process
+
+    arr = np.asarray(sig, dtype=np.float32)
+    if arr.size == 0:
+        return np.asarray(sig, dtype=np.float64)
+    is_1d = arr.ndim == 1
+    arr_2d = arr[np.newaxis, :] if is_1d else arr
+    d32 = np.float32(d)
+    inv_norm = np.float32(1.0 / math.tanh(d))
+
+    def _clip_fn(up: np.ndarray) -> np.ndarray:
+        return np.tanh(up * d32) * inv_norm
+
+    out_2d = oversampled_process(arr_2d, _clip_fn, oversample=4)
+    out = out_2d[0] if is_1d else out_2d
+    return out.astype(np.float64, copy=False)
 
 
 def _vintage_factor(
@@ -642,8 +694,11 @@ class _SwtdSynthBase(_AquanodeBaseSynth):
         tl: Timeline,
         total_samples: int,
     ) -> AudioBuffer:
-        scaled = (out * self.gain).astype(np.float32)
-        return self._finalize(scaled, cc_events, tl, total_samples)
+        scaled = out * self.gain
+        if scaled.shape[1] > 0:
+            dc_sos = _biquad_highpass_sos(20.0, 0.707)
+            scaled = _sosfilt(dc_sos, scaled)
+        return self._finalize(scaled.astype(np.float32), cc_events, tl, total_samples)
 
 
 class PapageiSynth(_SwtdSynthBase):
@@ -1339,9 +1394,17 @@ def _chip_osc(
     """Port of ``dsp/Chips.h`` & ``dsp/chip_core.c`` 16 retro sound chip generators."""
     p = np.remainder(phase, 1.0)
     r = float(np.clip(rune, 0.0, 1.0))
+    if phase.size > 1:
+        inc = np.clip(
+            np.abs(np.diff(phase, prepend=phase[0] - (phase[1] - phase[0]))),
+            1e-6,
+            0.45,
+        )
+    else:
+        inc = np.full(phase.shape, 0.005, dtype=np.float64)
     if chip in ("torchlight", "bone_flute", "pc_speaker"):
         duty = 0.08 + 0.42 * r
-        y = np.where(p < duty, 1.0, -1.0)
+        y = _polyblep_pulse(phase, inc, duty)
         return _bitcrush(y, 1.0 if chip == "pc_speaker" else 4.0)
     if chip in ("crypt_choir", "skeleton"):
         tri = np.floor((1.0 - 4.0 * np.abs(p - 0.5)) * 7.5) / 7.5
@@ -1354,13 +1417,16 @@ def _chip_osc(
         ratio = 2.0 if chip in ("iron_golem", "adlib_hall") else 3.0
         mod = np.sin(2.0 * math.pi * p * ratio) * (0.6 + 3.8 * r)
         car = np.sin(2.0 * math.pi * p + mod)
-        return np.abs(car) * 2.0 - 1.0 if chip == "mage_tower" else car
+        if chip == "mage_tower":
+            rect = np.abs(car) * 2.0 - 1.0
+            return rect - float(np.mean(rect)) if rect.size > 0 else rect
+        return car
     if chip in ("pokey_curse", "rusted_gate", "wind_of_abyss"):
         step = np.floor(p * (12.0 + 20.0 * r)).astype(np.int64)
         poly = ((step * 1103515245 + 12345) >> 16) & 15
         return (poly.astype(np.float64) / 7.5) - 1.0
     if chip == "stone_organ":
-        sq = np.where(p < 0.5, 1.0, -1.0)
+        sq = _polyblep_pulse(phase, inc, 0.5)
         buzz = 1.0 - np.remainder(p * (2.0 + 4.0 * r), 1.0)
         return sq * buzz
     if chip == "sid_ritual":

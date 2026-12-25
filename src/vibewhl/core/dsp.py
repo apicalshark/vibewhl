@@ -1609,3 +1609,91 @@ def synth_harmonic_series_from_phase(
             acc += w[h] * np.sin((h + 1) * ph)
         return acc.astype(np.float32)
     return np.asarray(kernel(ph, w), dtype=np.float32)
+
+
+def _zdf_svf_bandpass_kernel(
+    x: np.ndarray,
+    fc: np.ndarray,
+    inv_q: float,
+    sr: float,
+) -> np.ndarray:
+    n_ch = x.shape[0]
+    n = x.shape[1]
+    out = np.empty((n_ch, n), dtype=np.float64)
+    pi_over_sr = math.pi / sr
+    for ch in range(n_ch):
+        ic1 = 0.0
+        ic2 = 0.0
+        for i in range(n):
+            g = math.tan(pi_over_sr * fc[i])
+            a1 = 1.0 / (1.0 + g * (g + inv_q))
+            a2 = g * a1
+            a3 = g * a2
+            v0 = x[ch, i]
+            v3 = v0 - ic2
+            v1 = a1 * ic1 + a2 * v3
+            v2 = ic2 + a2 * ic1 + a3 * v3
+            ic1 = 2.0 * v1 - ic1
+            ic2 = 2.0 * v2 - ic2
+            out[ch, i] = v1
+    return out
+
+
+def zdf_svf_bandpass_modulated(
+    x: np.ndarray,
+    cutoff_hz: np.ndarray,
+    q: float,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Per-sample zero-delay-feedback SVF bandpass filter on ``(C, N)`` audio."""
+    arr = np.ascontiguousarray(x, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr[np.newaxis, :]
+    fc = np.ascontiguousarray(
+        np.clip(cutoff_hz, 20.0, 0.44 * float(sample_rate)), dtype=np.float64
+    )
+    inv_q = 1.0 / max(0.25, float(q))
+    kernel = _get_jit_kernel(_zdf_svf_bandpass_kernel)
+    return np.asarray(kernel(arr, fc, inv_q, float(sample_rate)), dtype=np.float64)
+
+
+def _cascaded_allpass1_kernel(
+    x: np.ndarray,
+    a_coeffs: np.ndarray,
+    stages: int,
+) -> np.ndarray:
+    n_ch = x.shape[0]
+    n = x.shape[1]
+    out = np.empty((n_ch, n), dtype=np.float64)
+    for ch in range(n_ch):
+        x_prev = np.zeros(stages, dtype=np.float64)
+        y_prev = np.zeros(stages, dtype=np.float64)
+        for i in range(n):
+            val = x[ch, i]
+            a = a_coeffs[ch, i]
+            for st in range(stages):
+                y = -a * val + x_prev[st] + a * y_prev[st]
+                x_prev[st] = val
+                y_prev[st] = y
+                val = y
+            out[ch, i] = val
+    return out
+
+
+def cascaded_allpass1_modulated(
+    x: np.ndarray,
+    a_coeffs: np.ndarray,
+    stages: int,
+) -> np.ndarray:
+    """Per-sample time-varying cascaded 1st-order allpass filter on ``(C, N)`` audio."""
+    arr = np.ascontiguousarray(x, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr[np.newaxis, :]
+    ac = np.asarray(a_coeffs, dtype=np.float64)
+    if ac.ndim == 1:
+        ac = np.broadcast_to(ac[np.newaxis, :], arr.shape)
+    ac = np.ascontiguousarray(np.clip(ac, -0.99, 0.99), dtype=np.float64)
+    st = max(1, int(stages))
+    kernel = _get_jit_kernel(_cascaded_allpass1_kernel)
+    return np.asarray(kernel(arr, ac, st), dtype=np.float64)

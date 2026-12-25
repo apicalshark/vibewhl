@@ -713,7 +713,7 @@ class MosaicSynth(_DownspoutBaseSynth):
                     if float(rng.random()) < self.scatter
                     else 1.0
                 )
-                gt = np.arange(tile_n, dtype=np.float64) / float(SAMPLE_RATE)
+                gt = (pos + np.arange(tile_n, dtype=np.float64)) / float(SAMPLE_RATE)
                 grain = (
                     np.sin(2.0 * np.pi * f_hz * ratio * gt)
                     + self.harmonic_tilt
@@ -1128,11 +1128,13 @@ class TrajectorySynth(_DownspoutBaseSynth):
             env = _adsr(n_s, gate_s, self.attack_s, 0.2, 0.8, self.release_s).astype(
                 np.float64
             )
-            vx = math.cos(self.angle_rad) * f_hz * self.speed
-            vy = math.sin(self.angle_rad) * f_hz * self.speed * (1.0 + 1.0 / self.sides)
-            px = 2.0 * np.abs(2.0 * ((vx * t) % 1.0) - 1.0) - 1.0
-            py = 2.0 * np.abs(2.0 * ((vy * t) % 1.0) - 1.0) - 1.0
-            theta = np.arctan2(py, px)
+            base_f = f_hz * self.speed
+            phase_off = 0.18 * math.sin(self.angle_rad)
+            ph_x = (base_f * t) % 1.0
+            ph_y = (base_f * t + phase_off) % 1.0
+            px = 2.0 * np.abs(2.0 * ph_x - 1.0) - 1.0
+            py = 2.0 * np.abs(2.0 * ph_y - 1.0) - 1.0
+            theta = np.arctan2(py, px) + self.angle_rad
             poly_r = np.cos(math.pi / self.sides) / np.maximum(
                 0.35,
                 np.cos((theta % (2.0 * math.pi / self.sides)) - math.pi / self.sides),
@@ -1226,14 +1228,34 @@ class TuneySynth(_DownspoutBaseSynth):
                 f_inst = f_hz * np.where(
                     arp_step == 1, 2.0 ** (self.arpeggio_semitones / 12.0), 1.0
                 )
-                ph = np.cumsum(f_inst / float(SAMPLE_RATE)) % 1.0
+                inc = np.clip(f_inst / float(SAMPLE_RATE), 1e-6, 0.45)
+                ph = np.cumsum(inc) % 1.0
             else:
+                inc = np.full(
+                    n_s,
+                    float(np.clip(f_hz / float(SAMPLE_RATE), 1e-6, 0.45)),
+                    dtype=np.float64,
+                )
                 ph = (f_hz * t) % 1.0
 
-            if self.waveform == "pulse25":
-                sig = np.where(ph < 0.25, 1.0, -1.0)
-            elif self.waveform == "pulse50":
-                sig = np.where(ph < 0.5, 1.0, -1.0)
+            def _blep_res(p_arr: np.ndarray, dt_arr: np.ndarray) -> np.ndarray:
+                res = np.zeros_like(p_arr)
+                m1 = p_arr < dt_arr
+                u1 = np.where(m1, p_arr / np.maximum(dt_arr, 1e-12), 0.0)
+                res = np.where(m1, u1 + u1 - u1 * u1 - 1.0, res)
+                m2 = p_arr > (1.0 - dt_arr)
+                u2 = np.where(m2, (p_arr - 1.0) / np.maximum(dt_arr, 1e-12), 0.0)
+                res = np.where(m2, u2 * u2 + u2 + u2 + 1.0, res)
+                return res
+
+            if self.waveform in ("pulse25", "pulse50"):
+                pw = 0.25 if self.waveform == "pulse25" else 0.5
+                sig = (
+                    np.where(ph < pw, 1.0, -1.0)
+                    + _blep_res(ph, inc)
+                    - _blep_res((ph - pw) % 1.0, inc)
+                    - (2.0 * pw - 1.0)
+                )
             elif self.waveform == "triangle":
                 sig = 2.0 * np.abs(2.0 * ph - 1.0) - 1.0
             else:

@@ -198,32 +198,54 @@ class BandpassModulator:
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
-        """Apply modulated stereo bandpass bank to ``buf``."""
+        """Apply per-sample ZDF-SVF modulated stereo bandpass bank to ``buf``."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
+        from vibewhl.core.dsp import zdf_svf_bandpass_modulated
+
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
         n = buf.num_samples
         t = np.arange(n, dtype=np.float64) / float(sr)
         wet = np.zeros_like(dry, dtype=np.float32)
+        inv_bands = np.float32(1.0 / float(self.bands))
         for b_idx in range(self.bands):
             ratio = 1.5**b_idx
-            f_lo = min(
-                0.42 * sr, self.center_hz * ratio * (2.0 ** (-0.5 * self.depth_oct))
+            base_fc = self.center_hz * ratio
+            fc_l = np.clip(
+                base_fc
+                * (
+                    2.0
+                    ** (
+                        0.5
+                        * self.depth_oct
+                        * np.sin(2.0 * math.pi * self.rate_hz * t + b_idx * 0.9)
+                    )
+                ),
+                30.0,
+                0.42 * sr,
             )
-            f_hi = min(
-                0.42 * sr, self.center_hz * ratio * (2.0 ** (0.5 * self.depth_oct))
+            fc_r = np.clip(
+                base_fc
+                * (
+                    2.0
+                    ** (
+                        0.5
+                        * self.depth_oct
+                        * np.cos(2.0 * math.pi * self.rate_hz * t + b_idx * 0.9)
+                    )
+                ),
+                30.0,
+                0.42 * sr,
             )
-            y_lo = _apply_biquad(dry, "bp", f_lo, self.q, 0.0, sr)
-            y_hi = _apply_biquad(dry, "bp", f_hi, self.q, 0.0, sr)
-            lfo_l = (
-                0.5 + 0.5 * np.sin(2.0 * math.pi * self.rate_hz * t + b_idx * 0.9)
-            ).astype(np.float32)
-            lfo_r = (
-                0.5 + 0.5 * np.cos(2.0 * math.pi * self.rate_hz * t + b_idx * 0.9)
-            ).astype(np.float32)
-            wet[0] += ((1.0 - lfo_l) * y_lo[0] + lfo_l * y_hi[0]) / float(self.bands)
-            wet[1] += ((1.0 - lfo_r) * y_lo[1] + lfo_r * y_hi[1]) / float(self.bands)
+            yl = zdf_svf_bandpass_modulated(dry[0:1], fc_l, self.q, sample_rate=sr)[
+                0
+            ].astype(np.float32)
+            yr = zdf_svf_bandpass_modulated(dry[1:2], fc_r, self.q, sample_rate=sr)[
+                0
+            ].astype(np.float32)
+            wet[0] += yl * inv_bands
+            wet[1] += yr * inv_bands
         return _blend(dry, wet, self.mix)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
@@ -323,8 +345,11 @@ class FullFilter:
     gain_db: float = 0.0
     drive: float = 1.0
     mix: float = 1.0
+    oversample: int = 4
 
     def __post_init__(self) -> None:
+        from vibewhl.core.dsp import validate_oversample
+
         self.mode = self.mode.strip().lower()
         if self.mode not in {"lp", "bp", "hp", "notch", "peak", "comb"}:
             raise ParameterValidationError(
@@ -336,18 +361,28 @@ class FullFilter:
         self.gain_db = _validate_finite("gain_db", self.gain_db, -24.0, 24.0)
         self.drive = _validate_finite("drive", self.drive, 0.25, 12.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
+        self.oversample = validate_oversample(self.oversample)
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
-        """Apply multimode filter with optional saturation drive."""
+        """Apply multimode filter with optional oversampled saturation drive."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
-        driven = (
-            np.tanh(dry * self.drive) / max(math.tanh(self.drive), 1e-4)
-            if self.drive > 1.001
-            else dry
-        ).astype(np.float32)
+        if self.drive > 1.001:
+            from vibewhl.core.dsp import oversampled_process
+
+            drv = np.float32(self.drive)
+            inv_norm = np.float32(1.0 / max(math.tanh(self.drive), 1e-4))
+            driven = oversampled_process(
+                dry,
+                lambda x: (np.tanh(x * drv) * inv_norm).astype(np.float32),
+                oversample=self.oversample,
+                sample_rate=sr,
+                frames_first=True,
+            )
+        else:
+            driven = dry
         if self.mode == "comb":
             d = max(2, round(sr / max(20.0, self.cutoff_hz)))
             fb = float(np.clip((self.resonance - 0.1) / 22.0, 0.0, 0.92))
@@ -813,27 +848,49 @@ class WarmLadder:
     resonance: float = 0.45
     drive: float = 1.8
     mix: float = 1.0
+    oversample: int = 4
 
     def __post_init__(self) -> None:
+        from vibewhl.core.dsp import validate_oversample
+
         self.cutoff_hz = _validate_finite("cutoff_hz", self.cutoff_hz, 30.0, 18000.0)
         self.resonance = _validate_finite("resonance", self.resonance, 0.0, 0.95)
         self.drive = _validate_finite("drive", self.drive, 0.5, 10.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
+        self.oversample = validate_oversample(self.oversample)
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
-        """Apply nonlinear 4-pole ladder filter with tanh transistor saturation."""
+        """Apply nonlinear 4-pole ladder filter with oversampled tanh transistor saturation."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
+        from vibewhl.core.dsp import oversampled_process
+
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
         q = 0.707 + 6.5 * self.resonance
-        x = (np.tanh(dry * self.drive) / max(math.tanh(self.drive), 1e-4)).astype(
-            np.float32
+        drv1 = np.float32(self.drive)
+        inv_t1 = np.float32(1.0 / max(math.tanh(self.drive), 1e-4))
+        x = oversampled_process(
+            dry,
+            lambda s: (np.tanh(s * drv1) * inv_t1).astype(np.float32),
+            oversample=self.oversample,
+            sample_rate=sr,
+            frames_first=True,
         )
         # 2 cascaded 2-pole resonant sections -> 4-pole 24 dB/oct ladder slope
         y = _apply_biquad(x, "lp", self.cutoff_hz, q, 0.0, sr)
-        y = np.tanh(y * (1.0 + 0.35 * self.drive)).astype(np.float32)
+        drv2 = np.float32(1.0 + 0.35 * self.drive)
+        y = oversampled_process(
+            y,
+            lambda s: np.tanh(s * drv2).astype(np.float32),
+            oversample=self.oversample,
+            sample_rate=sr,
+            frames_first=True,
+        )
         y = _apply_biquad(y, "lp", self.cutoff_hz, 0.85, 0.0, sr)
+        # Post-filter resonant gain compensation & soft bound
+        comp = np.float32(1.0 / (1.0 + 0.45 * self.resonance))
+        y = np.clip(y * comp, -1.0, 1.0).astype(np.float32)
         return _blend(dry, y, self.mix)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
@@ -860,13 +917,24 @@ class AquaFilter:
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
-        """Apply liquid resonant aquatic formant + lowpass filter."""
+        """Apply liquid resonant aquatic formant + lowpass filter with analytical Q compensation."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
         t = np.arange(buf.num_samples, dtype=np.float64) / float(sr)
-        y1 = _apply_biquad(dry, "lp", self.cutoff_hz, self.resonance, 0.0, sr)
+        # Analytical Q peak compensation for 2nd-order resonant lowpass
+        q_peak = (
+            max(
+                1.0,
+                self.resonance
+                / math.sqrt(max(1e-6, 1.0 - 0.5 / (self.resonance * self.resonance))),
+            )
+            if self.resonance > 0.7071
+            else 1.0
+        )
+        q_comp = np.float32(1.0 / math.sqrt(q_peak))
+        y1 = _apply_biquad(dry, "lp", self.cutoff_hz, self.resonance, 0.0, sr) * q_comp
         y2 = _apply_biquad(
             dry,
             "bp",
@@ -1030,6 +1098,8 @@ class IRForge:
     duration_s: float = 1.5
     damping_hz: float = 6500.0
     seed: int = 404
+    preserve_tail: bool = False
+    tail_sec: float | None = None
 
     def __post_init__(self) -> None:
         self.ir_type = self.ir_type.strip().lower()
@@ -1042,6 +1112,8 @@ class IRForge:
         self.damping_hz = _validate_finite(
             "damping_hz", self.damping_hz, 300.0, 20000.0
         )
+        if self.tail_sec is not None:
+            self.tail_sec = _validate_finite("tail_sec", self.tail_sec, 0.0, 16.0)
 
     def generate(self, sample_rate: int = SAMPLE_RATE) -> AudioBuffer:
         """Synthesize a deterministic stereo impulse response ``AudioBuffer``."""
@@ -1090,7 +1162,12 @@ class IRForge:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         ir = self.generate(sample_rate=buf.sample_rate)
-        return IRConvolve(ir=ir, mix=0.45).process(buf)
+        return IRConvolve(
+            ir=ir,
+            mix=0.45,
+            preserve_tail=self.preserve_tail,
+            tail_sec=self.tail_sec,
+        ).process(buf)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
         return self.process(buf)
@@ -1104,9 +1181,13 @@ class IRConvolve:
     ir_type: str = "room"
     mix: float = 0.5
     normalize_ir: bool = True
+    preserve_tail: bool = False
+    tail_sec: float | None = None
 
     def __post_init__(self) -> None:
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
+        if self.tail_sec is not None:
+            self.tail_sec = _validate_finite("tail_sec", self.tail_sec, 0.0, 16.0)
 
     def process(self, buf: AudioBuffer, ir: AudioBuffer | None = None) -> AudioBuffer:
         """Convolve ``buf`` with ``ir`` (or procedurally forged fallback IR)."""
@@ -1115,21 +1196,49 @@ class IRConvolve:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
+        sr = buf.sample_rate
         active_ir = ir if ir is not None else self.ir
         if active_ir is None:
             active_ir = IRForge(ir_type=self.ir_type, duration_s=0.6).generate(
-                sample_rate=buf.sample_rate
+                sample_rate=sr
             )
         ir_data = active_ir.data.astype(np.float64, copy=False)
-        if self.normalize_ir:
-            ir_data = ir_data / (float(np.sqrt(np.sum(ir_data**2) / 2.0)) + 1e-6)
+        if self.normalize_ir and ir_data.shape[1] > 0:
+            # Unity-peak FFT normalization (n_fft >= 2 * ir_len) prevents resonant boost
+            n_fft = 1 << math.ceil(math.log2(max(64, 2 * ir_data.shape[1])))
+            max_mag = float(np.max(np.abs(np.fft.rfft(ir_data, n=n_fft, axis=-1))))
+            ir_data = ir_data / max(max_mag, 1e-6)
         n = buf.num_samples
-        wet = np.zeros_like(dry, dtype=np.float32)
+        if self.preserve_tail:
+            max_tail = max(0, ir_data.shape[1] - 1)
+            if self.tail_sec is not None:
+                tail_n = min(max_tail, round(self.tail_sec * sr))
+            else:
+                tail_n = min(max_tail, round(16.0 * sr))
+            out_n = n + tail_n
+            dry_ext = (
+                np.pad(dry, ((0, 0), (0, tail_n)), mode="constant")
+                if tail_n > 0
+                else dry
+            )
+        else:
+            out_n = n
+            dry_ext = dry
+        wet = np.zeros((2, out_n), dtype=np.float32)
         for ch in range(2):
-            wet[ch] = fftconvolve(dry[ch].astype(np.float64), ir_data[ch], mode="full")[
-                :n
-            ].astype(np.float32)
-        return _blend(dry, wet, self.mix)
+            conv = fftconvolve(dry[ch].astype(np.float64), ir_data[ch], mode="full")
+            take = min(out_n, conv.shape[0])
+            wet[ch, :take] = conv[:take].astype(np.float32)
+        fade_n = min(out_n, round(0.02 * sr))
+        if fade_n > 1 and (
+            not self.preserve_tail or out_n < n + max(0, ir_data.shape[1] - 1)
+        ):
+            fade = (
+                0.5
+                * (1.0 + np.cos(np.linspace(0.0, math.pi, fade_n, dtype=np.float32)))
+            ).astype(np.float32)
+            wet[:, -fade_n:] *= fade[np.newaxis, :]
+        return _blend(dry_ext, wet, self.mix)
 
     def __call__(self, buf: AudioBuffer, ir: AudioBuffer | None = None) -> AudioBuffer:
         return self.process(buf, ir=ir)
@@ -1165,7 +1274,9 @@ class CepstralIR:
             win[n_fft // 2] = 1.0
             min_phase_spec = np.exp(np.fft.rfft(ceps * win, n=n_fft))
             mp_ir = np.fft.irfft(min_phase_spec, n=n_fft)[:ir_len]
-            mp_ir = mp_ir / (float(np.sqrt(np.sum(mp_ir**2))) + 1e-6)
+            # Unity-peak FFT normalization (n_fft >= 2 * ir_len)
+            peak_mag = float(np.max(np.abs(np.fft.rfft(mp_ir, n=n_fft))))
+            mp_ir = mp_ir / max(peak_mag, 1e-6)
             out[ch] = mp_ir.astype(np.float32)
         return AudioBuffer(_sanitize_stereo(out))
 

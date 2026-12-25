@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
+from vibewhl.assembly._session_freeze import track_freeze_fingerprint  # noqa: F401
 from vibewhl.assembly._session_mix_helpers import (
     accum_inplace_helper,
     accumulate_buffer_into,

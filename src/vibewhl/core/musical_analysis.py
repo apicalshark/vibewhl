@@ -275,23 +275,16 @@ def _is_silent(mono: np.ndarray) -> bool:
     return rms < _SILENCE_RMS_FLOOR
 
 
-def detect_tempo(
-    audio: AudioBuffer | np.ndarray | Path | str,
+def _detect_tempo_from_onset_env(
+    onset_env: np.ndarray,
     *,
-    sample_rate: int = SAMPLE_RATE,
-    max_duration_sec: float | None = None,
+    y_sr: int,
+    analyzed_sec: float,
     start_bpm: float = 120.0,
     tightness: float = 100.0,
     hop_length: int = 512,
 ) -> TempoResult:
-    """Estimate tempo (BPM), beat grid timestamps, and rhythmic confidence.
-
-    ``librosa`` is imported lazily inside this function.
-    """
-    mono, sr, _total_sec, analyzed_sec = _prepare_mono_audio(
-        audio, sample_rate=sample_rate, max_duration_sec=max_duration_sec
-    )
-    if _is_silent(mono) or mono.size < hop_length * 2:
+    if onset_env.size < 4 or float(np.max(onset_env)) <= 1e-8:
         return TempoResult(
             bpm=0.0,
             beat_times=[],
@@ -301,17 +294,6 @@ def detect_tempo(
         )
 
     import librosa
-
-    y, y_sr = _resample_for_analysis(mono, sr)
-    onset_env = librosa.onset.onset_strength(y=y, sr=y_sr, hop_length=hop_length)
-    if onset_env.size < 4 or float(np.max(onset_env)) <= 1e-8:
-        return TempoResult(
-            bpm=0.0,
-            beat_times=[],
-            beat_frames=[],
-            confidence=0.0,
-            duration_analyzed_sec=round(analyzed_sec, 6),
-        )
 
     tempo_raw, beat_frames_arr = librosa.beat.beat_track(
         onset_envelope=onset_env,
@@ -358,6 +340,90 @@ def detect_tempo(
     )
 
 
+def detect_tempo(
+    audio: AudioBuffer | np.ndarray | Path | str,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+    max_duration_sec: float | None = None,
+    start_bpm: float = 120.0,
+    tightness: float = 100.0,
+    hop_length: int = 512,
+) -> TempoResult:
+    """Estimate tempo (BPM), beat grid timestamps, and rhythmic confidence.
+
+    ``librosa`` is imported lazily inside this function.
+    """
+    mono, sr, _total_sec, analyzed_sec = _prepare_mono_audio(
+        audio, sample_rate=sample_rate, max_duration_sec=max_duration_sec
+    )
+    if _is_silent(mono) or mono.size < hop_length * 2:
+        return TempoResult(
+            bpm=0.0,
+            beat_times=[],
+            beat_frames=[],
+            confidence=0.0,
+            duration_analyzed_sec=round(analyzed_sec, 6),
+        )
+
+    import librosa
+
+    y, y_sr = _resample_for_analysis(mono, sr)
+    onset_env = librosa.onset.onset_strength(y=y, sr=y_sr, hop_length=hop_length)
+    return _detect_tempo_from_onset_env(
+        onset_env,
+        y_sr=y_sr,
+        analyzed_sec=analyzed_sec,
+        start_bpm=start_bpm,
+        tightness=tightness,
+        hop_length=hop_length,
+    )
+
+
+def _detect_onsets_from_onset_env(
+    onset_env: np.ndarray,
+    *,
+    y_sr: int,
+    analyzed_sec: float,
+    hop_length: int = 512,
+    backtrack: bool = False,
+    delta: float = 0.07,
+    wait: int = 0,
+) -> OnsetResult:
+    max_env = float(np.max(onset_env)) if onset_env.size else 0.0
+    if max_env <= 1e-8:
+        return OnsetResult(
+            onset_times=[],
+            onset_frames=[],
+            onset_strengths=[],
+            duration_analyzed_sec=round(analyzed_sec, 6),
+        )
+
+    import librosa
+
+    frames_arr = librosa.onset.onset_detect(
+        onset_envelope=onset_env,
+        sr=y_sr,
+        hop_length=hop_length,
+        backtrack=bool(backtrack),
+        delta=float(delta),
+        wait=max(0, int(wait)),
+        units="frames",
+    )
+    times_arr = librosa.frames_to_time(frames_arr, sr=y_sr, hop_length=hop_length)
+    frames = [int(f) for f in frames_arr]
+    times = [round(float(t), 6) for t in times_arr]
+    strengths = [
+        round(float(onset_env[min(max(f, 0), onset_env.size - 1)] / max_env), 4)
+        for f in frames
+    ]
+    return OnsetResult(
+        onset_times=times,
+        onset_frames=frames,
+        onset_strengths=strengths,
+        duration_analyzed_sec=round(analyzed_sec, 6),
+    )
+
+
 def detect_onsets(
     audio: AudioBuffer | np.ndarray | Path | str,
     *,
@@ -387,75 +453,44 @@ def detect_onsets(
 
     y, y_sr = _resample_for_analysis(mono, sr)
     onset_env = librosa.onset.onset_strength(y=y, sr=y_sr, hop_length=hop_length)
-    max_env = float(np.max(onset_env)) if onset_env.size else 0.0
-    if max_env <= 1e-8:
-        return OnsetResult(
-            onset_times=[],
-            onset_frames=[],
-            onset_strengths=[],
-            duration_analyzed_sec=round(analyzed_sec, 6),
-        )
-
-    frames_arr = librosa.onset.onset_detect(
-        onset_envelope=onset_env,
-        sr=y_sr,
+    return _detect_onsets_from_onset_env(
+        onset_env,
+        y_sr=y_sr,
+        analyzed_sec=analyzed_sec,
         hop_length=hop_length,
-        backtrack=bool(backtrack),
-        delta=float(delta),
-        wait=max(0, int(wait)),
-        units="frames",
-    )
-    times_arr = librosa.frames_to_time(frames_arr, sr=y_sr, hop_length=hop_length)
-    frames = [int(f) for f in frames_arr]
-    times = [round(float(t), 6) for t in times_arr]
-    strengths = [
-        round(float(onset_env[min(max(f, 0), onset_env.size - 1)] / max_env), 4)
-        for f in frames
-    ]
-    return OnsetResult(
-        onset_times=times,
-        onset_frames=frames,
-        onset_strengths=strengths,
-        duration_analyzed_sec=round(analyzed_sec, 6),
+        backtrack=backtrack,
+        delta=delta,
+        wait=wait,
     )
 
 
-def detect_key(
-    audio: AudioBuffer | np.ndarray | Path | str,
+def _detect_key_from_resampled(
+    y: np.ndarray,
     *,
-    sample_rate: int = SAMPLE_RATE,
-    max_duration_sec: float | None = None,
+    y_sr: int,
     hop_length: int = 512,
     use_hpss: bool = True,
 ) -> KeyEstimate:
-    """Estimate musical key (tonic + major/minor mode) via Krumhansl-Schmuckler chroma profiles.
-
-    ``librosa`` is imported lazily inside this function.
-    """
-    mono, sr, _total_sec, _analyzed_sec = _prepare_mono_audio(
-        audio, sample_rate=sample_rate, max_duration_sec=max_duration_sec
-    )
-    if _is_silent(mono) or mono.size < hop_length:
-        return KeyEstimate(
-            tonic="C",
-            mode="major",
-            confidence=0.0,
-            correlation=0.0,
-            chroma=[0.0] * 12,
-            second_best=None,
-        )
-
     import librosa
 
-    y, y_sr = _resample_for_analysis(mono, sr)
-    y_harm = y
     if use_hpss and y.size >= 4096:
-        y_h, _ = librosa.effects.hpss(y)
-        if float(np.sqrt(np.mean(y_h.astype(np.float64) ** 2))) > _SILENCE_RMS_FLOOR:
-            y_harm = y_h
-
-    # Bounded-octave CQT chroma with safe STFT fallback (zero CQT warnings on short clips).
-    chroma_mat = _compute_safe_chroma(y_harm, sample_rate=y_sr, hop_length=hop_length)
+        # Spectrogram-domain HPSS + direct harmonic chroma_stft avoids full-waveform ISTFT + CQT.
+        n_fft = 2048
+        eff_hop = max(int(hop_length), n_fft // 4)
+        stft_mag = np.abs(librosa.stft(y, n_fft=n_fft, hop_length=eff_hop))
+        s_harm, _ = librosa.decompose.hpss(stft_mag)
+        s_use = (
+            s_harm
+            if float(np.sqrt(np.mean(s_harm.astype(np.float64) ** 2)))
+            > _SILENCE_RMS_FLOOR
+            else stft_mag
+        )
+        chroma_mat = librosa.feature.chroma_stft(
+            S=s_use**2, sr=y_sr, n_fft=n_fft, hop_length=eff_hop
+        )
+    else:
+        # Bounded-octave CQT chroma with safe STFT fallback (zero CQT warnings on short clips).
+        chroma_mat = _compute_safe_chroma(y, sample_rate=y_sr, hop_length=hop_length)
 
     chroma_vec = np.mean(chroma_mat, axis=1).astype(np.float64)
     chroma_sum = float(np.sum(chroma_vec))
@@ -508,6 +543,37 @@ def detect_key(
     )
 
 
+def detect_key(
+    audio: AudioBuffer | np.ndarray | Path | str,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+    max_duration_sec: float | None = None,
+    hop_length: int = 512,
+    use_hpss: bool = True,
+) -> KeyEstimate:
+    """Estimate musical key (tonic + major/minor mode) via Krumhansl-Schmuckler chroma profiles.
+
+    ``librosa`` is imported lazily inside this function.
+    """
+    mono, sr, _total_sec, _analyzed_sec = _prepare_mono_audio(
+        audio, sample_rate=sample_rate, max_duration_sec=max_duration_sec
+    )
+    if _is_silent(mono) or mono.size < hop_length:
+        return KeyEstimate(
+            tonic="C",
+            mode="major",
+            confidence=0.0,
+            correlation=0.0,
+            chroma=[0.0] * 12,
+            second_best=None,
+        )
+
+    y, y_sr = _resample_for_analysis(mono, sr)
+    return _detect_key_from_resampled(
+        y, y_sr=y_sr, hop_length=hop_length, use_hpss=use_hpss
+    )
+
+
 def analyze_musical(
     audio: AudioBuffer | np.ndarray | Path | str,
     *,
@@ -522,24 +588,68 @@ def analyze_musical(
     mono, sr, total_sec, analyzed_sec = _prepare_mono_audio(
         audio, sample_rate=sample_rate, max_duration_sec=max_duration_sec
     )
-    tempo = detect_tempo(
-        mono,
-        sample_rate=sr,
-        max_duration_sec=None,
-        hop_length=hop_length,
-    )
-    key = detect_key(
-        mono,
-        sample_rate=sr,
-        max_duration_sec=None,
-        hop_length=hop_length,
-    )
-    onsets = detect_onsets(
-        mono,
-        sample_rate=sr,
-        max_duration_sec=None,
-        hop_length=hop_length,
-    )
+    is_silent = _is_silent(mono)
+    if is_silent or mono.size < hop_length:
+        return MusicalAnalysisReport(
+            sample_rate=sr,
+            duration_seconds=round(total_sec, 6),
+            duration_analyzed_sec=round(analyzed_sec, 6),
+            tempo=TempoResult(
+                bpm=0.0,
+                beat_times=[],
+                beat_frames=[],
+                confidence=0.0,
+                duration_analyzed_sec=round(analyzed_sec, 6),
+            ),
+            key=KeyEstimate(
+                tonic="C",
+                mode="major",
+                confidence=0.0,
+                correlation=0.0,
+                chroma=[0.0] * 12,
+                second_best=None,
+            ),
+            onsets=OnsetResult(
+                onset_times=[],
+                onset_frames=[],
+                onset_strengths=[],
+                duration_analyzed_sec=round(analyzed_sec, 6),
+            ),
+        )
+
+    import librosa
+
+    # Resample once and compute onset strength once across tempo, beat, onset, and key stages.
+    y, y_sr = _resample_for_analysis(mono, sr)
+    if mono.size < hop_length * 2:
+        tempo = TempoResult(
+            bpm=0.0,
+            beat_times=[],
+            beat_frames=[],
+            confidence=0.0,
+            duration_analyzed_sec=round(analyzed_sec, 6),
+        )
+        onsets = OnsetResult(
+            onset_times=[],
+            onset_frames=[],
+            onset_strengths=[],
+            duration_analyzed_sec=round(analyzed_sec, 6),
+        )
+    else:
+        onset_env = librosa.onset.onset_strength(y=y, sr=y_sr, hop_length=hop_length)
+        tempo = _detect_tempo_from_onset_env(
+            onset_env,
+            y_sr=y_sr,
+            analyzed_sec=analyzed_sec,
+            hop_length=hop_length,
+        )
+        onsets = _detect_onsets_from_onset_env(
+            onset_env,
+            y_sr=y_sr,
+            analyzed_sec=analyzed_sec,
+            hop_length=hop_length,
+        )
+    key = _detect_key_from_resampled(y, y_sr=y_sr, hop_length=hop_length)
     return MusicalAnalysisReport(
         sample_rate=sr,
         duration_seconds=round(total_sec, 6),
