@@ -8,7 +8,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import warnings
 import zipfile
 from pathlib import Path
 
@@ -245,6 +244,7 @@ def test_doctor_text_and_json_happy_path() -> None:
     assert text_res.exit_code == 0, text_res.output
     for name in (
         "Python",
+        "48000 Hz",
         "Pedalboard",
         "MeltySynth",
         "DawDreamer",
@@ -258,6 +258,7 @@ def test_doctor_text_and_json_happy_path() -> None:
     assert json_res.exit_code == 0, json_res.output
     payload = json.loads(json_res.stdout)
     assert payload["ok"] is True
+    assert "ffmpeg" in payload
     checks = payload["checks"]
     assert isinstance(checks, list)
     names = [c["name"] for c in checks]
@@ -437,30 +438,6 @@ def test_init_and_render_to_custom_wav_leaves_no_stray_mix_wav(tmp_path: Path) -
     assert not (out_dir / "mix.wav").exists()
     # No leftover temporary directories
     assert list(out_dir.iterdir()) == [custom_wav]
-
-
-@pytest.mark.parametrize("template_name", ["house", "ambient", "sfx"])
-def test_init_and_render_starter_templates_emit_zero_deprecation_warnings(
-    tmp_path: Path,
-    template_name: str,
-) -> None:
-    proj_dir = tmp_path / f"proj_{template_name}"
-    out_wav = tmp_path / f"{template_name}.wav"
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", DeprecationWarning)
-        init_res = runner.invoke(
-            app, ["init", str(proj_dir), "--template", template_name]
-        )
-        assert init_res.exit_code == 0, init_res.output
-        script = proj_dir / "song.py"
-        assert script.is_file()
-
-        render_res = runner.invoke(app, ["render", str(script), "-o", str(out_wav)])
-        assert render_res.exit_code == 0, render_res.output
-        assert out_wav.is_file()
-
-    deprecations = [w for w in caught if issubclass(w.category, DeprecationWarning)]
-    assert deprecations == [], [str(w.message) for w in deprecations]
 
 
 def test_render_rejects_conflicting_format_and_extension(tmp_path: Path) -> None:

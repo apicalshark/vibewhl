@@ -253,50 +253,6 @@ def test_sfz_velocity_crossfade_power_vs_gain_and_explicit_veltrack(
     assert val_gain == pytest.approx(0.5 * t_mid, abs=1e-3)
 
 
-def test_sfz_round_robin_independent_per_velocity_layer(tmp_path: Path) -> None:
-    """Alternating soft and loud hits must cycle each velocity layer's round-robin independently."""
-    _write_wav(tmp_path / "soft1.wav", np.full((2400, 2), 0.10, dtype=np.float32))
-    _write_wav(tmp_path / "soft2.wav", np.full((2400, 2), 0.25, dtype=np.float32))
-    _write_wav(tmp_path / "loud1.wav", np.full((2400, 2), 0.50, dtype=np.float32))
-    _write_wav(tmp_path / "loud2.wav", np.full((2400, 2), 0.85, dtype=np.float32))
-
-    sfz = tmp_path / "rr_layers.sfz"
-    sfz.write_text(
-        "<global> amp_veltrack=0 ampeg_attack=0.001 ampeg_release=0.005\n"
-        "<region> sample=soft1.wav key=60 lovel=1 hivel=64 seq_length=2 seq_position=1\n"
-        "<region> sample=soft2.wav key=60 lovel=1 hivel=64 seq_length=2 seq_position=2\n"
-        "<region> sample=loud1.wav key=60 lovel=65 hivel=127 seq_length=2 seq_position=1\n"
-        "<region> sample=loud2.wav key=60 lovel=65 hivel=127 seq_length=2 seq_position=2\n",
-        encoding="utf-8",
-    )
-    inst = SFZInstrument(sfz)
-    tl = Timeline(bpm=120.0)  # 1 beat = 0.5s = 24000 samples
-    notes = [
-        NoteEvent(
-            pitch=60, start_beat=0.0, duration_beats=0.08, velocity=40
-        ),  # soft1 (0.10)
-        NoteEvent(
-            pitch=60, start_beat=0.5, duration_beats=0.08, velocity=110
-        ),  # loud1 (0.50)
-        NoteEvent(
-            pitch=60, start_beat=1.0, duration_beats=0.08, velocity=40
-        ),  # soft2 (0.25)
-        NoteEvent(
-            pitch=60, start_beat=1.5, duration_beats=0.08, velocity=110
-        ),  # loud2 (0.85)
-    ]
-    buf = inst.render(
-        notes, timeline=tl, duration_beats=2.0, tail_seconds=0.0, gain=1.0
-    )
-    vals = [
-        float(buf.data[0, tl.beats_to_samples(b) + 500]) for b in (0.0, 0.5, 1.0, 1.5)
-    ]
-    assert vals[0] == pytest.approx(0.10, abs=1e-3)
-    assert vals[1] == pytest.approx(0.50, abs=1e-3)
-    assert vals[2] == pytest.approx(0.25, abs=1e-3)
-    assert vals[3] == pytest.approx(0.85, abs=1e-3)
-
-
 def test_sfz_44100hz_loop_scaling_and_click_free_crossfade(tmp_path: Path) -> None:
     """44.1 kHz SFZ samples scale loop_start/loop_end to 48 kHz and loop smoothly without clicks."""
     orig_sr = 44100

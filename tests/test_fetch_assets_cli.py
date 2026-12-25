@@ -163,6 +163,13 @@ def test_fetch_assets_unknown_ir_prints_valid_names_and_exits_nonzero(
     for ir_name in IR_REGISTRY:
         assert ir_name in result.output
 
+    result_json = runner.invoke(
+        cli.app,
+        ["fetch-assets", "--ir", "does-not-exist", "--dir", str(tmp_path), "--json"],
+    )
+    assert result_json.exit_code != 0
+    assert "Unknown OpenAIR IR" in result_json.output
+
 
 def test_fetch_assets_bare_defaults_to_default_soundfont_with_notice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -46,14 +46,19 @@ def test_starter_templates_render_json_cleanly_without_warnings_or_clipping(
         f"Unexpected DeprecationWarnings for {template}: {[str(w.message) for w in deprecations]}"
     )
 
+    assert render_res.stdout.lstrip().startswith("{")
+    assert "Mastered mix:" in render_res.stderr
     payload = json.loads(render_res.stdout)
+    assert payload["script"] == str(script)
     assert payload["format"] == "wav"
     assert len(payload["bundles"]) == 1
     assert "Mastered mix:" in payload.get("script_stdout", "")
 
     bundle = payload["bundles"][0]
+    assert bundle["format"] == "wav"
     mix_path = Path(bundle["mix_path"])
     assert mix_path.is_file()
+    assert bundle["exports"]["wav"] == bundle["mix_path"]
 
     if template == "house":
         drums_stem = Path(bundle["stems_dir"]) / "drums.wav"
@@ -189,7 +194,14 @@ def {factory_name}() -> Session:
 
 
 @pytest.mark.parametrize("fmt", ["flac", "mp3", "ogg", "aiff"])
-def test_render_exports_all_supported_formats(tmp_path: Path, fmt: str) -> None:
+def test_render_exports_all_supported_formats(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fmt: str,
+) -> None:
+    # Prove native formats do not require ffmpeg
+    monkeypatch.setattr(cli.shutil, "which", lambda _cmd: None)
+
     script = tmp_path / "tone.py"
     script.write_text(
         """from vibewhl import AudioBuffer, Session
@@ -228,6 +240,41 @@ def build_session() -> Session:
     assert res_file.exit_code == 0, res_file.output
     assert target_file.is_file()
     assert list(file_dir.iterdir()) == [target_file]
+
+
+def test_render_standalone_audio_buffer_multi_format_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cli.shutil, "which", lambda _cmd: None)
+    buf_script = tmp_path / "buf_only.py"
+    buf_script.write_text(
+        "import numpy as np\n"
+        "from vibewhl.core.buffer import AudioBuffer\n"
+        "print('building buffer')\n"
+        "buf = AudioBuffer(np.zeros((2, 4800), dtype=np.float32))\n",
+        encoding="utf-8",
+    )
+    buf_out_dir = tmp_path / "buf_flac"
+    res_buf = runner.invoke(
+        app,
+        [
+            "render",
+            str(buf_script),
+            "-o",
+            str(buf_out_dir),
+            "--format",
+            "flac",
+            "--json",
+        ],
+    )
+    assert res_buf.exit_code == 0, res_buf.output
+    buf_data = json.loads(res_buf.stdout)
+    assert buf_data["format"] == "flac"
+    assert Path(buf_data["path"]).is_file()
+    assert Path(buf_data["path"]).suffix == ".flac"
+    assert buf_data["exports"] == {"flac": buf_data["path"]}
+    assert "building buffer" in res_buf.stderr
 
 
 def test_render_rejects_invalid_format_before_running_script(tmp_path: Path) -> None:

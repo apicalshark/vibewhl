@@ -1,4 +1,4 @@
-"""Phase 0 acceptance tests (TODO.md Phase 0)."""
+"""Acceptance tests for genre console, AudioBuffer.layer, StudioBundle SFZ lookup, and atomic post-master render."""
 
 from __future__ import annotations
 
