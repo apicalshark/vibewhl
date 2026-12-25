@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import math
+import threading
 from collections.abc import Iterator
 from typing import Any, Literal
 
@@ -1300,6 +1301,7 @@ def _refine_f0_yin_parabolic(
 
 
 _F0_CACHE_MAX_SIZE = 16
+_F0_CACHE_LOCK = threading.Lock()
 _F0_CACHE: dict[
     tuple[bytes, int, float, float, int, int, int], tuple[np.ndarray, np.ndarray]
 ] = {}
@@ -1338,11 +1340,12 @@ def _track_f0_downsampled(
         int(hop_length),
         int(n_frames),
     )
-    cached = _F0_CACHE.get(cache_key)
-    if cached is not None:
-        # Refresh LRU recency in insertion-ordered dict
-        _F0_CACHE[cache_key] = _F0_CACHE.pop(cache_key)
-        return cached[0].copy(), cached[1].copy()
+    with _F0_CACHE_LOCK:
+        cached = _F0_CACHE.get(cache_key)
+        if cached is not None:
+            # Refresh LRU recency in insertion-ordered dict
+            _F0_CACHE[cache_key] = _F0_CACHE.pop(cache_key)
+            return cached[0].copy(), cached[1].copy()
 
     # Lazy imports after vibewhl.__init__ has already imported dawdreamer (ADR 0005).
     import librosa
@@ -1388,9 +1391,10 @@ def _track_f0_downsampled(
     if f0_ds.size == 0 or not np.any(voiced_raw):
         res_f0 = np.zeros(n_frames, dtype=np.float64)
         res_voiced = np.zeros(n_frames, dtype=bool)
-        _F0_CACHE[cache_key] = (res_f0.copy(), res_voiced.copy())
-        if len(_F0_CACHE) > _F0_CACHE_MAX_SIZE:
-            _F0_CACHE.pop(next(iter(_F0_CACHE)))
+        with _F0_CACHE_LOCK:
+            _F0_CACHE[cache_key] = (res_f0.copy(), res_voiced.copy())
+            if len(_F0_CACHE) > _F0_CACHE_MAX_SIZE:
+                _F0_CACHE.pop(next(iter(_F0_CACHE)))
         return res_f0, res_voiced
 
     f0_ds = _refine_f0_yin_parabolic(
@@ -1430,9 +1434,10 @@ def _track_f0_downsampled(
         voiced = voiced_raw
 
     f0_aligned = np.where(voiced, f0_aligned, 0.0)
-    _F0_CACHE[cache_key] = (f0_aligned.copy(), voiced.copy())
-    if len(_F0_CACHE) > _F0_CACHE_MAX_SIZE:
-        _F0_CACHE.pop(next(iter(_F0_CACHE)))
+    with _F0_CACHE_LOCK:
+        _F0_CACHE[cache_key] = (f0_aligned.copy(), voiced.copy())
+        if len(_F0_CACHE) > _F0_CACHE_MAX_SIZE:
+            _F0_CACHE.pop(next(iter(_F0_CACHE)))
     return f0_aligned, voiced
 
 

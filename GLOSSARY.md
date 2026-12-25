@@ -336,3 +336,7 @@ _Avoid_: Raw zipfile extract, unchecked XML parse
 Typed dependency-inversion callbacks (`vibewhl.core._hooks`, `register_hook_bootstrapper`) allowing `vibewhl.core` modules to invoke sibling or upstream subpackage implementations lazily without upward runtime imports or import cycles.
 _Avoid_: Circular import hack, global monkeypatch
 
+**Modular CV**:
+Fixed-48 kHz deterministic control-voltage blocks (`AquanodeModularPatch`, `AquanodeModularPatchModulator`, `SkewLFO`, `StateMorphModulator` in `vibewhl.core.aquanode_modular` and `V0ltControl`, `V0ltJackModulator` in `vibewhl.core.swtd_control`) unified with **Modulation Graph** evaluation, JSON serialization, and third-party ecosystem boundaries (ADR 0025).
+_Avoid_: Arbitrary-rate CV script, unserializable patch blob
+

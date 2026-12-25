@@ -1499,3 +1499,186 @@ def test_midi_import_aftertouch_polytouch_lyrics_and_cue_markers(
     assert note.expression.pressure[0][0] == pytest.approx(1.0)
     assert note.expression.pressure[0][1] == pytest.approx(100.0 / 127.0, abs=1e-4)
     assert parsed.report.dropped == []
+
+
+def test_midi_fx_allowlist_parity_and_disallowed_rejection() -> None:
+    import pytest
+
+    from vibewhl.assembly.catalog import midi_fx_catalog
+    from vibewhl.assembly.presets import (
+        ALLOWED_MIDI_FX_STAGES as ASSEMBLY_ALLOWED_MIDI_FX_STAGES,
+    )
+    from vibewhl.core.midi_fx import (
+        ALLOWED_MIDI_FX_STAGES as MIDI_FX_ALLOWED_STAGES,
+    )
+    from vibewhl.core.midi_fx import MidiFXChain
+    from vibewhl.core.presets import (
+        ALLOWED_MIDI_FX_STAGES as PRESETS_ALLOWED_MIDI_FX_STAGES,
+    )
+    from vibewhl.core.presets import (
+        MidiFXStageSpec,
+        _build_midi_fx_chain_from_specs,
+    )
+
+    catalog_names = frozenset(midi_fx_catalog())
+    assert len(catalog_names) == 58
+    assert MidiFXChain.stage_method_names() == MIDI_FX_ALLOWED_STAGES
+    assert MIDI_FX_ALLOWED_STAGES == PRESETS_ALLOWED_MIDI_FX_STAGES
+    assert PRESETS_ALLOWED_MIDI_FX_STAGES == ASSEMBLY_ALLOWED_MIDI_FX_STAGES
+    assert MIDI_FX_ALLOWED_STAGES == catalog_names
+
+    for forbidden in ("__init__", "add_stage", "process", "stage_method_names"):
+        assert forbidden not in MIDI_FX_ALLOWED_STAGES
+        with pytest.raises(ValueError, match=forbidden):
+            MidiFXStageSpec(type=forbidden, params={})
+        with pytest.raises(ValueError, match=forbidden):
+            _build_midi_fx_chain_from_specs(
+                [MidiFXStageSpec.model_construct(type=forbidden, params={})],
+                "test_preset",
+            )
+
+
+def test_midi_fx_all_58_stages_and_five_omitted_roundtrip(tmp_path: Path) -> None:
+    from vibewhl.assembly.catalog import midi_fx_catalog
+    from vibewhl.assembly.dawproject import export_dawproject, import_dawproject
+    from vibewhl.assembly.presets import (
+        build_instrument_from_preset,
+        build_midi_fx_chain_from_preset,
+    )
+    from vibewhl.assembly.session import Session
+    from vibewhl.assembly.track_template import TrackTemplate
+    from vibewhl.core.midi_fx import MidiFXChain
+    from vibewhl.core.midi_fx_rack import MidiFXRack, MidiFXRackChain
+    from vibewhl.core.pattern import Pattern
+    from vibewhl.core.playlist import PatternClip
+    from vibewhl.core.presets import build_midi_fx_rack_from_preset
+    from vibewhl.core.timeline import NoteEvent
+    from vibewhl.instruments.faust_synths import Synth
+    from vibewhl.instruments.rack import InstrumentRack, RackLayer
+
+    # 1. All 58 built-in stages round-trip through MidiFXChain.to_preset()
+    for stage_name in sorted(midi_fx_catalog()):
+        chain = MidiFXChain(seed=7)
+        getattr(chain, stage_name)()
+        preset = chain.to_preset(name=f"mfx_{stage_name}")
+        rebuilt = build_midi_fx_chain_from_preset(preset)
+        assert len(rebuilt) == 1
+        assert rebuilt.stages[0].method_name == stage_name
+
+    # 2. The five previously omitted stages round-trip across all persistence APIs
+    omitted_five = (
+        "cc_modulator",
+        "chord_stacks",
+        "melody_generator",
+        "rhythm_generator",
+        "strum",
+    )
+    five_chain = MidiFXChain(seed=11)
+    for st in omitted_five:
+        getattr(five_chain, st)()
+
+    # MidiFXRack.to_preset()
+    mfx_rack = MidiFXRack(
+        chains=[MidiFXRackChain(name="main", midi_fx=five_chain.clone())],
+        name="five_rack",
+    )
+    rebuilt_rack = build_midi_fx_rack_from_preset(mfx_rack.to_preset())
+    assert [s.method_name for s in rebuilt_rack.chains[0].midi_fx.stages] == list(
+        omitted_five
+    )
+
+    # InstrumentRack.to_preset()
+    irack = InstrumentRack(
+        layers=[
+            RackLayer(
+                name="lead",
+                instrument=Synth("epiano"),
+                midi_fx=five_chain.clone(),
+            )
+        ],
+    )
+    rebuilt_irack = build_instrument_from_preset(irack.to_preset())
+    assert isinstance(rebuilt_irack, InstrumentRack)
+    assert rebuilt_irack.layers[0].midi_fx is not None
+    assert [s.method_name for s in rebuilt_irack.layers[0].midi_fx.stages] == list(
+        omitted_five
+    )
+
+    # TrackTemplate.from_track(), Session.save_channel_strip(), and DAWproject round-trip
+    s = Session(bpm=120.0, bars=2)
+    pat = Pattern(
+        notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100)],
+        name="p1",
+    )
+    s.add_track("keys", instrument=Synth("epiano"), midi_fx=five_chain.clone())
+    s.add_clip(
+        "keys",
+        PatternClip(pattern=pat, start_beat=0.0, midi_fx=MidiFXChain(seed=3).strum()),
+    )
+
+    tpl = TrackTemplate.from_track(s.tracks["keys"], name="keys_tpl")
+    assert [spec.type for spec in tpl.midi_fx] == list(omitted_five)
+
+    strip_path = tmp_path / "keys_strip.json"
+    s.save_channel_strip("keys", path=strip_path)
+    assert strip_path.exists()
+
+    dawp_path = tmp_path / "five_stages.dawproject"
+    exp_report = export_dawproject(s, dawp_path)
+    assert not any(
+        "Failed to serialize" in issue.detail for issue in exp_report.dropped
+    )
+
+    loaded, imp_report = import_dawproject(dawp_path)
+    assert imp_report.dropped == []
+    assert loaded.tracks["keys"].midi_fx is not None
+    assert [
+        s_obj.method_name for s_obj in loaded.tracks["keys"].midi_fx.stages
+    ] == list(omitted_five)
+    loaded_clips = [
+        c for c in loaded.tracks["keys"].clips if isinstance(c, PatternClip)
+    ]
+    assert len(loaded_clips) == 1
+    assert loaded_clips[0].midi_fx is not None
+    assert [s_obj.method_name for s_obj in loaded_clips[0].midi_fx.stages] == ["strum"]
+
+
+def test_dawproject_records_dropped_interchange_issue_for_custom_midi_fx(
+    tmp_path: Path,
+) -> None:
+    from vibewhl.assembly.dawproject import export_dawproject
+    from vibewhl.assembly.session import Session
+    from vibewhl.core.midi_fx import MidiFXChain
+    from vibewhl.core.pattern import Pattern
+    from vibewhl.core.playlist import PatternClip
+    from vibewhl.core.timeline import NoteEvent
+    from vibewhl.instruments.faust_synths import Synth
+
+    def _custom_stage(notes, ccs, bends, **_kwargs):
+        return notes, ccs, bends
+
+    s = Session(bpm=120.0, bars=1)
+    custom_track_mfx = MidiFXChain().add_stage(_custom_stage, name="custom_track_fn")
+    custom_clip_mfx = MidiFXChain().add_stage(_custom_stage, name="custom_clip_fn")
+    pat = Pattern(
+        notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100)],
+        name="p1",
+    )
+    s.add_track("keys", instrument=Synth("epiano"), midi_fx=custom_track_mfx)
+    s.add_clip(
+        "keys",
+        PatternClip(pattern=pat, start_beat=0.0, midi_fx=custom_clip_mfx),
+    )
+
+    dawp_path = tmp_path / "custom_mfx.dawproject"
+    report = export_dawproject(s, dawp_path)
+    assert report.is_lossless is False
+    midi_fx_drops = [issue for issue in report.dropped if issue.category == "midi_fx"]
+    assert any(
+        issue.item == "keys_midi_fx" and "custom_track_fn" in issue.detail
+        for issue in midi_fx_drops
+    )
+    assert any(
+        issue.item == "keys_clip_0_midi_fx" and "custom_clip_fn" in issue.detail
+        for issue in midi_fx_drops
+    )

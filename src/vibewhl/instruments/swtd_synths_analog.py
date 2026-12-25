@@ -45,7 +45,7 @@ license; zero samples, strictly lazy ``scipy`` imports):
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -782,6 +782,7 @@ class PapageiSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -946,6 +947,7 @@ class VorspielSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -1131,6 +1133,7 @@ class Ar5chSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -1324,6 +1327,7 @@ class HeulsuseSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -1503,6 +1507,7 @@ class GargoyleSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -1697,6 +1702,7 @@ class Ba55Synth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -1857,6 +1863,7 @@ class OberbuergermeisterSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -2003,6 +2010,7 @@ class DoppelkopfSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -2161,6 +2169,7 @@ class BrutkastenSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -2308,6 +2317,7 @@ class PonyhofSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -2449,6 +2459,7 @@ class Stablo9000Synth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -2617,6 +2628,7 @@ class DiggatoniSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -2757,6 +2769,7 @@ class SzpiegSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -2926,6 +2939,7 @@ class GelenkbusfahrerSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -3088,6 +3102,7 @@ class Fr4nkySynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -3264,6 +3279,7 @@ class MatratzeSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -3499,6 +3515,7 @@ class Problem6Synth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,

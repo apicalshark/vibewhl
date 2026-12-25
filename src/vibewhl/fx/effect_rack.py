@@ -118,6 +118,14 @@ class EffectChain:
         self.mute = bool(self.mute)
         self.solo = bool(self.solo)
 
+    def uses_dawdreamer(self, _seen: set[int] | None = None) -> bool:
+        """Return True if this chain's FX invokes DawDreamer/Faust."""
+        from vibewhl.core.faust_util import object_uses_dawdreamer
+
+        seen = set() if _seen is None else _seen
+        seen.add(id(self))
+        return object_uses_dawdreamer(self.fx, seen)
+
 
 @runtime_checkable
 class ContainerStageProtocol(Protocol):
@@ -205,6 +213,16 @@ class AudioEffectRack:
     @post_fx.setter
     def post_fx(self, value: Any) -> None:
         self._post_fx = _validate_branch(value)
+
+    def uses_dawdreamer(self, _seen: set[int] | None = None) -> bool:
+        """Return True if any parallel chain or post_fx invokes DawDreamer/Faust."""
+        from vibewhl.core.faust_util import object_uses_dawdreamer
+
+        seen = set() if _seen is None else _seen
+        seen.add(id(self))
+        if object_uses_dawdreamer(self._post_fx, seen):
+            return True
+        return any(ch.uses_dawdreamer(seen) for ch in self._chains)
 
     @property
     def macros(self) -> dict[str, float]:

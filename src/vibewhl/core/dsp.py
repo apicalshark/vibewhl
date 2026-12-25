@@ -9,6 +9,7 @@ pitch-preserving time-stretching without upward or private cross-layer imports.
 from __future__ import annotations
 
 import math
+import threading
 from collections.abc import Callable
 from typing import Any, Literal
 
@@ -26,6 +27,7 @@ ANTI_DENORMAL_OFFSET: float = 1e-24
 SILENCE_FLUSH_THRESHOLD: float = 1e-20
 
 _JIT_KERNEL_CACHE: dict[str, Any] = {}
+_JIT_LOCK = threading.Lock()
 
 WarpMode = Literal["beats", "tones", "texture", "complex", "complex_pro", "repitch"]
 VALID_WARP_MODES: tuple[str, ...] = (
@@ -180,14 +182,18 @@ def _get_jit_kernel(fn: Any) -> Any:
     cached = _JIT_KERNEL_CACHE.get(key)
     if cached is not None:
         return cached
-    try:
-        import numba
-    except ImportError:
-        _JIT_KERNEL_CACHE[key] = fn
-        return fn
-    compiled = numba.njit(cache=True)(fn)
-    _JIT_KERNEL_CACHE[key] = compiled
-    return compiled
+    with _JIT_LOCK:
+        cached = _JIT_KERNEL_CACHE.get(key)
+        if cached is not None:
+            return cached
+        try:
+            import numba
+        except ImportError:
+            _JIT_KERNEL_CACHE[key] = fn
+            return fn
+        compiled = numba.njit(cache=True)(fn)
+        _JIT_KERNEL_CACHE[key] = compiled
+        return compiled
 
 
 def _decoupled_ar_envelope_kernel(

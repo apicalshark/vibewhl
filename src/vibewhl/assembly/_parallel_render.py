@@ -90,28 +90,9 @@ def ensure_dawdreamer_preloaded() -> None:
 
 def object_requires_main_thread(obj: Any, _seen: set[int] | None = None) -> bool:
     """Return True if an instrument or processor invokes DawDreamer/Faust."""
-    if obj is None:
-        return False
-    oid = id(obj)
-    if _seen is None:
-        _seen = set()
-    if oid in _seen:
-        return False
-    _seen.add(oid)
-    if any(cls.__module__ in _FAUST_MODULES for cls in type(obj).__mro__):
-        return True
-    for attr in ("instrument", "_synth", "_inner"):
-        sub = getattr(obj, attr, None)
-        if sub is not None and object_requires_main_thread(sub, _seen):
-            return True
-    for attr in ("layers", "instruments", "children"):
-        sub = getattr(obj, attr, None)
-        if isinstance(sub, (list, tuple)):
-            for item in sub:
-                inst = getattr(item, "instrument", item)
-                if object_requires_main_thread(inst, _seen):
-                    return True
-    return False
+    from vibewhl.core.faust_util import object_uses_dawdreamer
+
+    return object_uses_dawdreamer(obj, _seen)
 
 
 def is_meltysynth_soundfont(obj: Any) -> bool:

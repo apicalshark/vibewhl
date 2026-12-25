@@ -117,6 +117,7 @@ def test_glossary_defines_all_audited_subsystems() -> None:
         "drum_replacement": "Stem Separation & Drum Replacement",
         "elastic_warp": "Elastic Warp",
         "hook_registries": "Session",
+        "modular_cv": "Modular CV",
         "multiout_routing": "Multi-Out Routing",
         "musical_analysis": "Audio-to-MIDI Transcription",
         "per_note_expression": "Per-Note Expression",

@@ -15,9 +15,9 @@ Pure-Python/NumPy source-code ports of ``T0X1C`` and ``V0LT`` from
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import numpy as np
 
@@ -35,6 +35,7 @@ __all__ = [
     "T0x1cSequencer",
     "V0ltControl",
     "V0ltJackConfig",
+    "V0ltJackModulator",
 ]
 
 T0X1C_MODES: tuple[str, ...] = ("mono", "chord", "poly", "drum", "euclid")
@@ -423,6 +424,31 @@ class V0ltJackConfig:
         self.lfo_rate_hz = max(0.01, min(40.0, float(self.lfo_rate_hz)))
         self.clock_div = max(0.0625, min(16.0, float(self.clock_div)))
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "knob_a": self.knob_a,
+            "knob_b": self.knob_b,
+            "knob_c": self.knob_c,
+            "lfo_shape": self.lfo_shape,
+            "lfo_rate_hz": self.lfo_rate_hz,
+            "clock_div": self.clock_div,
+            "mute": self.mute,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> V0ltJackConfig:
+        return cls(
+            mode=data.get("mode", "pitch"),
+            knob_a=float(data.get("knob_a", 0.5)),
+            knob_b=float(data.get("knob_b", 0.5)),
+            knob_c=float(data.get("knob_c", 0.5)),
+            lfo_shape=data.get("lfo_shape", "sine"),
+            lfo_rate_hz=float(data.get("lfo_rate_hz", 1.0)),
+            clock_div=float(data.get("clock_div", 1.0)),
+            mute=bool(data.get("mute", False)),
+        )
+
 
 @dataclass
 class V0ltControl:
@@ -464,7 +490,14 @@ class V0ltControl:
         self.armed = bool(self.armed)
         self.bpm = max(20.0, min(300.0, float(self.bpm)))
         self.beats_per_bar = max(1, min(16, int(self.beats_per_bar)))
-        self.sample_rate = max(1, int(self.sample_rate))
+        sr = int(self.sample_rate)
+        if sr != SAMPLE_RATE:
+            raise ParameterValidationError(
+                f"V0ltControl requires sample_rate={SAMPLE_RATE}, got {self.sample_rate!r}. "
+                "VibeWHL uses a fixed 48 kHz internal clock; resample external I/O at the boundary.",
+                code="invalid_cv_parameter",
+            )
+        self.sample_rate = sr
 
     def render_jacks(
         self,
@@ -609,3 +642,117 @@ class V0ltControl:
                 code="invalid_cv_parameter",
             )
         return self.render_jacks(num_samples, notes=notes, normalize=True)[j]
+
+    def evaluate(
+        self,
+        timeline: Any,
+        num_samples: int,
+        *,
+        jack: int = 6,
+        notes: Sequence[NoteEvent] | None = None,
+        normalize: bool = True,
+        **kwargs: Any,
+    ) -> np.ndarray:
+        """Evaluate a single jack as a :class:`~vibewhl.core.modulation.ModulationGraph` modulator."""
+        del timeline, kwargs
+        j = int(jack)
+        if j < 0 or j >= 8:
+            raise ParameterValidationError(
+                f"jack must be in [0, 7], got {jack!r}",
+                code="invalid_cv_parameter",
+            )
+        return self.render_jacks(
+            num_samples, notes=tuple(notes or ()), normalize=normalize
+        )[j]
+
+    def jack_modulator(
+        self, jack: int = 0, *, normalize: bool = True
+    ) -> V0ltJackModulator:
+        """Return a :class:`V0ltJackModulator` adapter for one of the 8 CV jacks."""
+        return V0ltJackModulator(self, jack=jack, normalize=normalize)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": "V0ltControl",
+            "jacks": [j.to_dict() for j in self.jacks],
+            "fs_volts": self.fs_volts,
+            "root_note": self.root_note,
+            "armed": self.armed,
+            "bpm": self.bpm,
+            "beats_per_bar": self.beats_per_bar,
+            "sample_rate": self.sample_rate,
+            "seed": self.seed,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> V0ltControl:
+        jacks_raw = data.get("jacks")
+        kwargs: dict[str, Any] = {
+            "fs_volts": float(data.get("fs_volts", 10.0)),
+            "root_note": int(data.get("root_note", 48)),
+            "armed": bool(data.get("armed", True)),
+            "bpm": float(data.get("bpm", 120.0)),
+            "beats_per_bar": int(data.get("beats_per_bar", 4)),
+            "sample_rate": int(data.get("sample_rate", SAMPLE_RATE)),
+            "seed": int(data.get("seed", 0)),
+        }
+        if jacks_raw is not None:
+            kwargs["jacks"] = [V0ltJackConfig.from_dict(j) for j in jacks_raw]
+        return cls(**kwargs)
+
+
+class V0ltJackModulator:
+    """ModulationGraph adapter exposing a single :class:`V0ltControl` jack as CV."""
+
+    def __init__(
+        self,
+        control: V0ltControl,
+        *,
+        jack: int = 0,
+        normalize: bool = True,
+    ) -> None:
+        if not isinstance(control, V0ltControl):
+            raise ParameterValidationError(
+                "V0ltJackModulator requires a V0ltControl instance.",
+                code="invalid_cv_parameter",
+            )
+        j = int(jack)
+        if j < 0 or j >= 8:
+            raise ParameterValidationError(
+                f"jack must be in [0, 7], got {jack!r}",
+                code="invalid_cv_parameter",
+            )
+        self.control: V0ltControl = control
+        self.jack: int = j
+        self.normalize: bool = bool(normalize)
+
+    def evaluate(
+        self,
+        timeline: Any,
+        num_samples: int,
+        *,
+        notes: Sequence[NoteEvent] | None = None,
+        **kwargs: Any,
+    ) -> np.ndarray:
+        """Evaluate this jack to a ``(num_samples,)`` float32 CV curve."""
+        del timeline, kwargs
+        return self.control.render_jacks(
+            num_samples, notes=tuple(notes or ()), normalize=self.normalize
+        )[self.jack]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": "V0ltJackModulator",
+            "control": self.control.to_dict(),
+            "jack": self.jack,
+            "normalize": self.normalize,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> V0ltJackModulator:
+        ctrl = V0ltControl.from_dict(data["control"])
+        return cls(
+            ctrl,
+            jack=int(data.get("jack", 0)),
+            normalize=bool(data.get("normalize", True)),
+        )

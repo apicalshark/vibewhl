@@ -1791,11 +1791,29 @@ def evaluate_modulator(
         )
     if isinstance(source, StepModulator):
         return source.evaluate(timeline, num_samples, param_curves=param_curves)
+    if type(source).__name__ == "StateMorph":
+        if target is not None:
+            all_keys = {k for st in source.states for k in st}
+            if target in all_keys:
+                return source.as_modulator(target).evaluate(timeline, num_samples)
+        raise ParameterValidationError(
+            "StateMorph interpolates a parameter dict; wrap a specific key with "
+            "state_morph.as_modulator('<param>') before passing to ModulationGraph."
+        )
     if hasattr(source, "evaluate"):
         try:
-            out = source.evaluate(timeline, num_samples)
+            out = source.evaluate(
+                timeline,
+                num_samples,
+                notes=notes,
+                gate=gate,
+                trigger=trigger,
+            )
         except TypeError:
-            out = source.evaluate(timeline, num_samples, default=0.0)
+            try:
+                out = source.evaluate(timeline, num_samples)
+            except TypeError:
+                out = source.evaluate(timeline, num_samples, default=0.0)
         arr = np.asarray(out, dtype=np.float32).reshape(-1)
         if arr.size < num_samples:
             arr = np.pad(arr, (0, num_samples - arr.size))
@@ -2509,9 +2527,35 @@ class QuantizeModulator:
 
 def serialize_modulator(mod: Any) -> dict[str, Any]:
     """Serialize a built-in modulator instance to a JSON-safe dictionary."""
+    cls_name = type(mod).__name__
+    if cls_name == "StateMorphModulator":
+        payload: dict[str, Any] = {
+            "type": "StateMorphModulator",
+            "state_morph": mod.state_morph.to_dict(),
+            "param": mod.param,
+        }
+        if mod.morph is not None:
+            if isinstance(mod.morph, (int, float, np.integer, np.floating)):
+                payload["morph"] = float(mod.morph)
+            else:
+                payload["morph"] = serialize_modulator(mod.morph)
+        return payload
+    if (
+        cls_name in {"SlewLimiter", "PitchQuantizer", "SampleAndHold"}
+        and getattr(mod, "source", None) is not None
+        and not hasattr(mod.source, "to_dict")
+    ):
+        src_payload = serialize_modulator(mod.source)
+        saved_src = mod.source
+        try:
+            mod.source = None
+            base = dict(mod.to_dict())
+        finally:
+            mod.source = saved_src
+        base["source"] = src_payload
+        return base
     if hasattr(mod, "to_dict") and callable(mod.to_dict):
         return dict(mod.to_dict())
-    cls_name = type(mod).__name__
     if isinstance(mod, LFO):
         return {
             "type": "LFO",
@@ -2620,4 +2664,37 @@ def deserialize_modulator(data: Mapping[str, Any]) -> Any:
             hold_beats=float(data.get("hold_beats", 0.0)),
             bipolar=bool(data.get("bipolar", True)),
         )
+    if mtype in {
+        "SkewLFO",
+        "DrawLFO",
+        "RandomSweep",
+        "DXEnvelope",
+        "DXPitchEG",
+        "AnalogEG",
+        "CurveCV",
+        "SlewLimiter",
+        "PitchQuantizer",
+        "SampleAndHold",
+        "StateMorphModulator",
+        "AquanodeModularPatchModulator",
+    }:
+        from vibewhl.core import aquanode_modular as _aq_mod
+
+        mod_cls = getattr(_aq_mod, mtype)
+        if mtype in {
+            "SlewLimiter",
+            "PitchQuantizer",
+            "SampleAndHold",
+            "StateMorphModulator",
+        }:
+            return mod_cls.from_dict(data, _deserialize=deserialize_modulator)
+        return mod_cls.from_dict(data)
+    if mtype == "V0ltJackModulator":
+        from vibewhl.core.swtd_control import V0ltJackModulator
+
+        return V0ltJackModulator.from_dict(data)
+    if mtype == "V0ltControl":
+        from vibewhl.core.swtd_control import V0ltControl
+
+        return V0ltControl.from_dict(data)
     raise ParameterValidationError(f"Unknown serialized modulator type '{mtype}'.")

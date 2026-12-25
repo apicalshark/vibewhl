@@ -8,10 +8,15 @@ and zero Faust JIT overhead.
 
 from __future__ import annotations
 
+import base64
+import copy
+import functools
+import inspect
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
@@ -243,10 +248,393 @@ def _mix_voice(
         out[:, start_idx:end_idx] += seg.astype(np.float32)
 
 
+_STUDIO_INSTRUMENT_CLASSES: dict[str, type[_AquanodeBaseSynth]] = {}
+
+_STUDIO_SOURCE_PARAM_NAMES: frozenset[str] = frozenset(
+    {"source", "sample", "samples", "layers", "wavetable_bank"}
+)
+
+
+def _to_json_safe_value(value: Any) -> Any:
+    """Convert a Python/NumPy attribute into a JSON-safe preset payload value."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        return float(value)
+    if isinstance(value, np.bool_):
+        return bool(value)
+    if isinstance(value, DX7Patch):
+        return {
+            "__dx7_patch__": {
+                "name": str(value.name),
+                "algorithm": int(value.algorithm),
+                "feedback": int(value.feedback),
+                "operators": [asdict(op) for op in value.operators],
+            }
+        }
+    if isinstance(value, np.ndarray):
+        return {
+            "__ndarray__": value.tolist(),
+            "dtype": str(value.dtype),
+        }
+    if isinstance(value, (bytes, bytearray)):
+        return {
+            "__bytes_b64__": base64.b64encode(bytes(value)).decode("ascii"),
+        }
+    if isinstance(value, (list, tuple)):
+        return [_to_json_safe_value(item) for item in value]
+    if isinstance(value, Mapping):
+        return {str(k): _to_json_safe_value(v) for k, v in value.items()}
+    return None
+
+
+def _wrap_studio_render(
+    raw_render: Callable[..., AudioBuffer],
+) -> Callable[..., AudioBuffer]:
+    """Wrap a studio instrument ``render()`` with shared expressive automation & pitch-bend handling.
+
+    When ``pitch_bends`` and ``param_automation`` are absent/empty, calls ``raw_render``
+    directly with zero overhead for bit-identical baseline output.
+    """
+
+    @functools.wraps(raw_render)
+    def _wrapped(
+        self: _AquanodeBaseSynth,
+        notes: Sequence[NoteEvent],
+        *args: Any,
+        **kwargs: Any,
+    ) -> AudioBuffer:
+        pitch_bends = kwargs.get("pitch_bends")
+        param_automation = kwargs.get("param_automation")
+        has_pb = bool(pitch_bends) and self.render_capabilities().get(
+            "pitch_bends", True
+        )
+        has_pa = bool(param_automation) and self.render_capabilities().get(
+            "param_automation", True
+        )
+        if not has_pb and not has_pa:
+            return raw_render(self, notes, *args, **kwargs)
+
+        timeline = kwargs.get("timeline")
+        duration_beats = kwargs.get("duration_beats")
+        duration_seconds = kwargs.get("duration_seconds")
+        tail_seconds = float(kwargs.get("tail_seconds", 0.0))
+        cc_events = kwargs.get("cc_events")
+        rel = getattr(self, "release_s", getattr(self, "_default_release_s", 0.35))
+        tl, total_samples = resolve_render_timeline(
+            notes,
+            timeline=timeline,
+            duration_beats=duration_beats,
+            duration_seconds=duration_seconds,
+            tail_seconds=tail_seconds,
+            release_seconds=float(rel),
+            cc_events=cc_events,
+        )
+
+        # Strip param_automation & pitch_bends for raw_render calls to prevent double work
+        inner_kwargs = dict(kwargs)
+        inner_kwargs["param_automation"] = None
+        inner_kwargs["pitch_bends"] = None
+
+        if has_pa and total_samples > 0:
+            curves = self._evaluate_param_automation(
+                param_automation, tl, total_samples
+            )
+            gain_keys = {"output_gain", "gain"}
+            if set(curves).issubset(gain_keys):
+                buf = raw_render(self, notes, *args, **inner_kwargs)
+                n_out = buf.num_samples
+                if n_out > 0:
+                    data = buf.data.astype(np.float32, copy=True)
+                    for gk, g_curve in curves.items():
+                        base_g = max(1e-6, float(getattr(self, gk, 1.0)))
+                        c_seg = g_curve[:n_out]
+                        if c_seg.size < n_out:
+                            c_seg = np.pad(c_seg, (0, n_out - c_seg.size), mode="edge")
+                        data *= (c_seg / np.float32(base_g))[np.newaxis, :]
+                    buf = AudioBuffer(data, sample_rate=SAMPLE_RATE)
+            else:
+                # Thread-safe multi-window crossfaded snapshot rendering on shallow copies
+                # so every synthesis parameter in parameter_specs() is genuinely automated.
+                is_const = all(
+                    float(np.max(c) - np.min(c)) <= 1e-6 for c in curves.values()
+                )
+                if is_const:
+                    snap = copy.copy(self)
+                    for pk, p_curve in curves.items():
+                        if hasattr(snap, pk):
+                            cur_val = getattr(snap, pk)
+                            new_val = float(p_curve[0])
+                            setattr(
+                                snap,
+                                pk,
+                                round(new_val)
+                                if isinstance(cur_val, int)
+                                and not isinstance(cur_val, bool)
+                                else new_val,
+                            )
+                    buf = raw_render(snap, notes, *args, **inner_kwargs)
+                else:
+                    n_wins = 4 if total_samples >= 4096 else 2
+                    edges = np.linspace(0, total_samples, n_wins + 1, dtype=np.int64)
+                    acc: np.ndarray | None = None
+                    weight_sum: np.ndarray | None = None
+                    xfade = max(32, min(1024, total_samples // (n_wins * 4)))
+                    for w_idx in range(n_wins):
+                        s0 = int(edges[w_idx])
+                        s1 = int(edges[w_idx + 1])
+                        mid = min(total_samples - 1, (s0 + s1) // 2)
+                        snap = copy.copy(self)
+                        for pk, p_curve in curves.items():
+                            if hasattr(snap, pk):
+                                cur_val = getattr(snap, pk)
+                                new_val = float(p_curve[mid])
+                                setattr(
+                                    snap,
+                                    pk,
+                                    round(new_val)
+                                    if isinstance(cur_val, int)
+                                    and not isinstance(cur_val, bool)
+                                    else new_val,
+                                )
+                        w_buf = raw_render(snap, notes, *args, **inner_kwargs)
+                        n_w = w_buf.num_samples
+                        if n_w == 0:
+                            continue
+                        if acc is None:
+                            acc = np.zeros((2, n_w), dtype=np.float64)
+                            weight_sum = np.zeros(n_w, dtype=np.float64)
+                        w_mask = np.zeros(n_w, dtype=np.float64)
+                        lo_s = min(s0, n_w)
+                        hi_s = min(s1 if w_idx < n_wins - 1 else n_w, n_w)
+                        if hi_s > lo_s:
+                            w_mask[lo_s:hi_s] = 1.0
+                        if w_idx > 0 and lo_s > 0:
+                            r0 = max(0, lo_s - xfade)
+                            r_len = lo_s - r0
+                            if r_len > 0:
+                                ramp = 0.5 - 0.5 * np.cos(
+                                    np.linspace(0.0, np.pi, r_len, dtype=np.float64)
+                                )
+                                w_mask[r0:lo_s] = np.maximum(w_mask[r0:lo_s], ramp)
+                        if w_idx < n_wins - 1 and hi_s < n_w:
+                            r1 = min(n_w, hi_s + xfade)
+                            r_len = r1 - hi_s
+                            if r_len > 0:
+                                ramp = 0.5 + 0.5 * np.cos(
+                                    np.linspace(0.0, np.pi, r_len, dtype=np.float64)
+                                )
+                                w_mask[hi_s:r1] = np.maximum(w_mask[hi_s:r1], ramp)
+                        acc += w_buf.data.astype(np.float64) * w_mask[np.newaxis, :]
+                        assert weight_sum is not None
+                        weight_sum += w_mask
+                    if acc is None or weight_sum is None:
+                        buf = AudioBuffer.silence(0)
+                    else:
+                        norm = np.where(weight_sum > 1e-9, weight_sum, 1.0)
+                        blended = (acc / norm[np.newaxis, :]).astype(np.float32)
+                        buf = AudioBuffer(blended, sample_rate=SAMPLE_RATE)
+        else:
+            buf = raw_render(self, notes, *args, **inner_kwargs)
+
+        if has_pb and buf.num_samples > 0:
+            pb_curve = self._build_pitch_bend_curve(pitch_bends, tl, buf.num_samples)
+            if pb_curve.size > 0 and float(np.max(np.abs(pb_curve))) > 1e-4:
+                bent = self._apply_pitch_bend_resample(
+                    buf.data, pb_curve, buf.num_samples
+                )
+                buf = AudioBuffer(bent, sample_rate=SAMPLE_RATE)
+
+        return buf
+
+    cast(Any, _wrapped)._studio_render_wrapped = True
+    return _wrapped
+
+
 class _AquanodeBaseSynth(ExpressiveInstrumentMixin):
-    """Base mixin providing canonical timeline/output handling for Aquanode synths."""
+    """Base mixin providing canonical timeline/output handling, presets, and expression for studio synths."""
 
     _default_release_s: float = 0.35
+    _source_ref: str | None = None
+    _source_refs: list[str] | None = None
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if not cls.__name__.startswith("_"):
+            _STUDIO_INSTRUMENT_CLASSES[cls.__name__] = cls
+        raw_render = cls.__dict__.get("render")
+        if callable(raw_render) and not getattr(
+            raw_render, "_studio_render_wrapped", False
+        ):
+            cast(Any, cls).render = _wrap_studio_render(raw_render)
+
+    def _preset_state(self) -> dict[str, Any]:
+        """Extract JSON-safe constructor state for ``to_preset()``."""
+        sig = inspect.signature(type(self).__init__)
+        state: dict[str, Any] = {}
+        source_ref = getattr(self, "_source_ref", None)
+        source_refs = getattr(self, "_source_refs", None)
+        for pname, param in sig.parameters.items():
+            if pname == "self" or param.kind in (
+                inspect.Parameter.VAR_POSITIONAL,
+                inspect.Parameter.VAR_KEYWORD,
+            ):
+                continue
+            if pname in _STUDIO_SOURCE_PARAM_NAMES:
+                if pname in ("source", "sample") and source_ref is not None:
+                    state[pname] = {"__audio_path__": str(source_ref)}
+                elif pname in ("samples", "layers") and source_refs is not None:
+                    state[pname] = {"__audio_paths__": [str(p) for p in source_refs]}
+                continue
+            if hasattr(self, pname):
+                val = getattr(self, pname)
+                encoded = _to_json_safe_value(val)
+                if encoded is not None or val is None:
+                    state[pname] = encoded
+        return state
+
+    def to_preset(
+        self,
+        *,
+        name: str | None = None,
+        tags: Sequence[str] | None = None,
+    ) -> Any:
+        """Serialize this studio instrument to a portable ``Preset(kind='studio_instrument')``."""
+        from vibewhl.core.presets import Preset
+
+        return Preset(
+            kind="studio_instrument",
+            name=name or type(self).__name__,
+            tags=list(tags or ()),
+            params={
+                "engine_class": type(self).__name__,
+                "engine_module": type(self).__module__,
+                "state": self._preset_state(),
+            },
+        )
+
+    @classmethod
+    def _from_preset_state(
+        cls,
+        state: Mapping[str, Any],
+        *,
+        allow_external_paths: bool = False,
+        allowed_root: str | Path | None = None,
+    ) -> _AquanodeBaseSynth:
+        """Instantiate ``cls`` from decoded preset state with strict path confinement."""
+        from vibewhl.instruments._preset_validation import _validate_preset_source
+
+        sig = inspect.signature(cls.__init__)
+        valid_params = {
+            pname
+            for pname, p in sig.parameters.items()
+            if pname != "self"
+            and p.kind
+            not in (
+                inspect.Parameter.VAR_POSITIONAL,
+                inspect.Parameter.VAR_KEYWORD,
+            )
+        }
+        kwargs: dict[str, Any] = {}
+        loaded_ref: str | None = None
+        loaded_refs: list[str] | None = None
+        for k, v in state.items():
+            if k not in valid_params:
+                continue
+            if isinstance(v, Mapping):
+                if "__dx7_patch__" in v:
+                    pd = v["__dx7_patch__"]
+                    ops = tuple(DX7Operator(**op) for op in pd["operators"])
+                    kwargs[k] = DX7Patch(
+                        name=str(pd.get("name", "INIT")),
+                        algorithm=int(pd.get("algorithm", 1)),
+                        feedback=int(pd.get("feedback", 0)),
+                        operators=ops,
+                    )
+                    continue
+                if "__ndarray__" in v:
+                    kwargs[k] = np.asarray(
+                        v["__ndarray__"],
+                        dtype=np.dtype(str(v.get("dtype", "float32"))),
+                    )
+                    continue
+                if "__bytes_b64__" in v:
+                    kwargs[k] = base64.b64decode(str(v["__bytes_b64__"]))
+                    continue
+                if "__audio_path__" in v:
+                    resolved, _is_bundled = _validate_preset_source(
+                        str(v["__audio_path__"]),
+                        kind="studio_instrument",
+                        preset_name=cls.__name__,
+                        field_name=f"state.{k}",
+                        allow_external_paths=allow_external_paths,
+                        allowed_root=allowed_root,
+                    )
+                    kwargs[k] = AudioBuffer.load_wav(resolved)
+                    loaded_ref = str(resolved)
+                    continue
+                if "__audio_paths__" in v:
+                    bufs: list[AudioBuffer] = []
+                    refs: list[str] = []
+                    for raw_p in v["__audio_paths__"]:
+                        resolved, _is_bundled = _validate_preset_source(
+                            str(raw_p),
+                            kind="studio_instrument",
+                            preset_name=cls.__name__,
+                            field_name=f"state.{k}",
+                            allow_external_paths=allow_external_paths,
+                            allowed_root=allowed_root,
+                        )
+                        bufs.append(AudioBuffer.load_wav(resolved))
+                        refs.append(str(resolved))
+                    kwargs[k] = bufs
+                    loaded_refs = refs
+                    continue
+            kwargs[k] = v
+        inst = cls(**kwargs)
+        if loaded_ref is not None:
+            inst._source_ref = loaded_ref
+        if loaded_refs is not None:
+            inst._source_refs = loaded_refs
+        return inst
+
+    @classmethod
+    def from_preset(
+        cls,
+        preset: Any,
+        *,
+        allow_external_paths: bool = False,
+        allowed_root: str | Path | None = None,
+    ) -> _AquanodeBaseSynth:
+        """Reconstruct a studio instrument from a ``Preset(kind='studio_instrument')``."""
+        if getattr(preset, "kind", None) != "studio_instrument":
+            raise ParameterValidationError(
+                f"Expected Preset(kind='studio_instrument'), got kind={getattr(preset, 'kind', None)!r}."
+            )
+        engine_class = str(preset.params.get("engine_class", "")).strip()
+        target_cls: type[_AquanodeBaseSynth] | None = None
+        if cls is not _AquanodeBaseSynth and not cls.__name__.startswith("_"):
+            if engine_class and engine_class != cls.__name__:
+                raise ParameterValidationError(
+                    f"Preset engine_class '{engine_class}' does not match '{cls.__name__}'."
+                )
+            target_cls = cls
+        else:
+            target_cls = _STUDIO_INSTRUMENT_CLASSES.get(engine_class)
+        if target_cls is None:
+            raise ParameterValidationError(
+                f"Unknown studio instrument class '{engine_class}' in preset."
+            )
+        state = preset.params.get("state", {})
+        if not isinstance(state, Mapping):
+            raise ParameterValidationError("Preset params['state'] must be a mapping.")
+        return target_cls._from_preset_state(
+            state,
+            allow_external_paths=allow_external_paths,
+            allowed_root=allowed_root,
+        )
 
     def _prepare_buffer(
         self,
@@ -756,7 +1144,6 @@ class DX7Synth(_AquanodeBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         max_rel = max(
             _dx7_rate_to_seconds(op.eg_rates[3], min_s=0.015, max_s=2.2)
             for op in self.patch.operators
@@ -947,7 +1334,6 @@ class AliasSynth(_AquanodeBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total_samples = self._prepare_buffer(
             notes,
             timeline=timeline,
@@ -1106,7 +1492,6 @@ class AlphaBetaSynth(_AquanodeBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total_samples = self._prepare_buffer(
             notes,
             timeline=timeline,
@@ -1272,7 +1657,6 @@ class CombWeaveSynth(_AquanodeBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total_samples = self._prepare_buffer(
             notes,
             timeline=timeline,
@@ -1421,7 +1805,6 @@ class DropletsSynth(_AquanodeBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total_samples = self._prepare_buffer(
             notes,
             timeline=timeline,
@@ -1603,7 +1986,6 @@ class FM12Synth(_AquanodeBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total_samples = self._prepare_buffer(
             notes,
             timeline=timeline,
@@ -1876,7 +2258,6 @@ class PhizmOscSynth(_AquanodeBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total_samples = self._prepare_buffer(
             notes,
             timeline=timeline,
@@ -2077,7 +2458,6 @@ class SampleFieldSynth(_AquanodeBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         echo_tail = (self.echo_ms * 0.001) * 3.0 if self.echo_mix > 0.0 else 0.0
         tl, out, total_samples = self._prepare_buffer(
             notes,
@@ -2218,7 +2598,6 @@ class SoundscapeEcologySynth(_AquanodeBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total_samples = self._prepare_buffer(
             notes,
             timeline=timeline,
@@ -2489,7 +2868,6 @@ class TidebreezeSynth(_AquanodeBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total_samples = self._prepare_buffer(
             notes,
             timeline=timeline,
@@ -2692,7 +3070,6 @@ class TablaSynth(_AquanodeBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, tuning, param_automation)
         tl, out, total_samples = self._prepare_buffer(
             notes,
             timeline=timeline,

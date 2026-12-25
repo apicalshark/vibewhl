@@ -128,6 +128,7 @@ _NON_STAGE_METHODS = {
     "clone",
     "process",
     "validate",
+    "uses_dawdreamer",
     "process_file",
     "reset",
     "validate_streaming",

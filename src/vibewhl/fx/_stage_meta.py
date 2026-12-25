@@ -51,6 +51,14 @@ class ParallelFX:
         self.enabled = bool(enabled)
         self.mix = float(np.clip(float(mix), 0.0, 1.0))
 
+    def uses_dawdreamer(self, _seen: set[int] | None = None) -> bool:
+        """Return True if any parallel branch invokes DawDreamer/Faust."""
+        from vibewhl.core.faust_util import object_uses_dawdreamer
+
+        seen = set() if _seen is None else _seen
+        seen.add(id(self))
+        return any(object_uses_dawdreamer(ch, seen) for ch in self.chains)
+
     def validate(self, *, location: str = "parallel") -> list[ValidationIssue]:
         """Preflight-validate parallel branch chains, weights, and mix without DSP."""
         issues: list[ValidationIssue] = []

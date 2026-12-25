@@ -1,5 +1,6 @@
 """Session mixin: _SessionMixGraphMixin."""
 
+import threading
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, cast
 
@@ -81,8 +82,10 @@ class _SessionMixGraphMixin(_SessionMixinHost):
         """Render tracks, sidechains, buses/auxes, and pre-master FX into ``mix_raw``."""
         del bus_order
         prev_midi_cache = getattr(self, "_render_midi_cache", None)
+        prev_midi_cache_lock = getattr(self, "_render_midi_cache_lock", None)
         prev_mute_overrides: Any = getattr(self, "_mute_overrides", None)
         self._render_midi_cache = {}
+        self._render_midi_cache_lock: Any = threading.Lock()
         self._mute_overrides: Any = (
             mute_overrides if mute_overrides is not None else prev_mute_overrides
         )
@@ -103,6 +106,7 @@ class _SessionMixGraphMixin(_SessionMixinHost):
             )
         finally:
             self._render_midi_cache = prev_midi_cache
+            self._render_midi_cache_lock = prev_midi_cache_lock
             if mute_overrides is not None:
                 self._mute_overrides = prev_mute_overrides
 

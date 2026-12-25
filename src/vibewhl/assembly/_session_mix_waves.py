@@ -43,30 +43,33 @@ def _obj_uses_dawdreamer(obj: Any, _seen: set[int] | None = None) -> bool:
     return object_requires_main_thread(obj, _seen)
 
 
-def _fx_uses_dawdreamer(fx: Any) -> bool:
+def _fx_uses_dawdreamer(fx: Any, _seen: set[int] | None = None) -> bool:
     if fx is None:
         return False
-    for st in getattr(fx, "_stages", ()):
-        proc = getattr(st, "processor", None)
-        if proc is not None and (
-            getattr(proc, "__module__", "") in _FAUST_FX_MODULES
-            or type(proc).__module__ in _FAUST_FX_MODULES
-        ):
-            return True
-        nm = str(getattr(st, "name", "")).lower()
-        if any(tok in nm for tok in ("faust", "reverb", "zita", "sidechain")):
-            return True
-    return False
+    return object_requires_main_thread(fx, _seen)
 
 
 def node_uses_dawdreamer(
     session: Any, node_kind: str, node_name: str, node: Any
 ) -> bool:
     """Return True if a track or bus node may invoke DawDreamer/Faust (requires main thread)."""
-    if node_kind == "track" and _obj_uses_dawdreamer(getattr(node, "instrument", None)):
+    seen: set[int] = set()
+    if node_kind == "track" and _obj_uses_dawdreamer(
+        getattr(node, "instrument", None), seen
+    ):
         return True
-    if _fx_uses_dawdreamer(getattr(node, "fx", None)):
+    if _fx_uses_dawdreamer(getattr(node, "fx", None), seen):
         return True
+    if node_kind == "track":
+        merged_clips = (
+            session._merged_clips(node)
+            if callable(getattr(session, "_merged_clips", None))
+            else getattr(node, "clips", ())
+        )
+        for clip in merged_clips:
+            clip_fx = getattr(clip, "fx", None)
+            if clip_fx is not None and _fx_uses_dawdreamer(clip_fx, seen):
+                return True
     return any(
         session._resolve_sidechain_target_node(sc.target) == (node_kind, node_name)
         for sc in session.sidechains
@@ -85,12 +88,14 @@ def execute_wave_jobs(
     max_workers: int,
 ) -> tuple[dict[tuple[str, str], Any], Any]:
     """Run worker-safe wave jobs concurrently, then run main-thread-only jobs on the caller thread."""
+    from vibewhl.core.faust_util import wave_execution_guard
+
     results: dict[tuple[str, str], Any] = {}
     if len(worker_jobs) > 1:
         ensure_dawdreamer_on_main_thread()
         if executor is None:
             executor = ThreadPoolExecutor(max_workers=max_workers)
-        with single_threaded_blas_guard():
+        with single_threaded_blas_guard(), wave_execution_guard():
             futs = [
                 (jkey, executor.submit(jfn, *jargs))
                 for jkey, (jfn, *jargs) in worker_jobs

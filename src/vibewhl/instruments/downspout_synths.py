@@ -114,7 +114,6 @@ class BasilicoSynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
@@ -202,7 +201,6 @@ class CampioneSynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
@@ -283,7 +281,6 @@ class FathomSynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
@@ -366,7 +363,6 @@ class FloozySynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
@@ -452,7 +448,6 @@ class GenieSynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
@@ -524,7 +519,6 @@ class GremlinSynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
@@ -615,7 +609,6 @@ class MagnetoSynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
@@ -689,7 +682,6 @@ class MosaicSynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
@@ -780,7 +772,6 @@ class PaddySynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
@@ -859,7 +850,6 @@ class PrattSynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
@@ -950,7 +940,6 @@ class SnatchSynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
@@ -1024,7 +1013,6 @@ class StrataSynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
@@ -1112,7 +1100,6 @@ class TrajectorySynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
@@ -1207,7 +1194,6 @@ class TuneySynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,

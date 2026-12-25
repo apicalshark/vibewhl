@@ -23,7 +23,7 @@ strictly lazy ``scipy`` imports, deterministic seeded RNGs, real hi-hat choke):
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -485,6 +485,7 @@ class DichtDrumSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -608,6 +609,7 @@ class HexerDrumSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -743,6 +745,7 @@ class MFFranzbrDrumSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -869,6 +872,7 @@ class CollapseDrumSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -976,6 +980,7 @@ class DrumfruitSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -1101,6 +1106,7 @@ class HexenkesselDrumSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -1229,6 +1235,7 @@ class HD0815DrumSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -1367,6 +1374,7 @@ class DampfDrumSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -1456,6 +1464,7 @@ class Pilsner23DrumSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -1564,6 +1573,7 @@ class T000RDrumSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -1683,6 +1693,7 @@ class HerzrasenDrumSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -1800,6 +1811,7 @@ class EndegelaendeDrumSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -1938,6 +1950,7 @@ class DauerwelleDrumSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -2073,6 +2086,7 @@ class SixMachinesDrumSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,

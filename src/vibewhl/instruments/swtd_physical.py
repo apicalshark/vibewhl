@@ -33,7 +33,7 @@ GPL-3.0-or-later license; zero samples, strictly lazy ``scipy`` imports):
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -391,6 +391,7 @@ class PequodSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -519,6 +520,7 @@ class HeisseLuftSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -650,6 +652,7 @@ class HeiligsBlechleSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -818,6 +821,7 @@ class HeilandzackSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -1051,6 +1055,7 @@ class FluegelschlagSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -1136,6 +1141,7 @@ class PustekuchenSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -1293,6 +1299,7 @@ class NachteuleSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -1462,6 +1469,7 @@ class GrainPianoSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -1629,6 +1637,7 @@ class SaitensprungSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -1721,6 +1730,7 @@ class WuestenwindSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -1872,6 +1882,7 @@ class TrauerklossSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -1972,6 +1983,7 @@ class SandmanSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,

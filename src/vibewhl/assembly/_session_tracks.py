@@ -3,6 +3,7 @@
 import copy
 import warnings
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -624,19 +625,18 @@ class _SessionTracksMixin(_SessionMixinHost):
         total_beats: float | None = None,
         clip_controllers: bool = False,
     ) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
-        """Resolve post-MIDI-FX note, CC, and pitch-bend events for ``track``.
-
-        Caches per ``(track.name, total_beats, clip_controllers)`` when
-        ``self._render_midi_cache`` is active.
-        """
+        """Resolve post-MIDI-FX note, CC, and pitch-bend events for ``track``."""
         limit = float(
             total_beats if total_beats is not None else tl.bars_to_beats(self.bars)
         )
         clip_ctrl = bool(clip_controllers)
         cache = getattr(self, "_render_midi_cache", None)
+        cache_lock = getattr(self, "_render_midi_cache_lock", None) or nullcontext()
         cache_key = (track.name, round(limit, 9), clip_ctrl)
-        if cache is not None and cache_key in cache:
-            return cache[cache_key]
+        if cache is not None:
+            with cache_lock:
+                if (hit := cache.get(cache_key)) is not None:
+                    return hit
 
         sections = self.playlist.sections
         notes: list[NoteEvent] = []
@@ -688,7 +688,8 @@ class _SessionTracksMixin(_SessionMixinHost):
                 pitch_bends = [e for e in pitch_bends if float(e.beat) < limit]
         result = (notes, cc_events, pitch_bends)
         if cache is not None:
-            cache[cache_key] = result
+            with cache_lock:
+                cache[cache_key] = result
         return result
 
     def _assemble_track_source(

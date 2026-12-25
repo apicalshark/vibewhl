@@ -93,6 +93,16 @@ class RackLayer:
     output_bus: str | None = None
     sends: dict[str, float] = field(default_factory=dict)
 
+    def uses_dawdreamer(self, _seen: set[int] | None = None) -> bool:
+        """Return True if this layer's instrument or FX invokes DawDreamer/Faust."""
+        from vibewhl.core.faust_util import object_uses_dawdreamer
+
+        seen = set() if _seen is None else _seen
+        seen.add(id(self))
+        return object_uses_dawdreamer(self.instrument, seen) or object_uses_dawdreamer(
+            self.fx, seen
+        )
+
     if TYPE_CHECKING:
 
         def __init__(
@@ -263,6 +273,16 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         if macro_bindings:
             for binding in macro_bindings:
                 self.add_macro_binding(binding)
+
+    def uses_dawdreamer(self, _seen: set[int] | None = None) -> bool:
+        """Return True if any layer instrument/FX or rack FX invokes DawDreamer/Faust."""
+        from vibewhl.core.faust_util import object_uses_dawdreamer
+
+        seen = set() if _seen is None else _seen
+        seen.add(id(self))
+        if object_uses_dawdreamer(self.fx, seen):
+            return True
+        return any(layer.uses_dawdreamer(seen) for layer in self.layers)
 
     def inspect(self, _seen: set[int] | None = None) -> dict[str, Any]:
         """Return read-only structural metadata for InstrumentRack with cycle protection."""

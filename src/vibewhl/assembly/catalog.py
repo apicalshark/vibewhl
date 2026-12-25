@@ -1976,6 +1976,20 @@ def subsystem_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             ),
             description="Control Room monitoring (dim, mono, monitor FX) and loudness-matched A/B reference comparison.",
         ),
+        SubsystemSpec(
+            name="modular_cv",
+            category="modulation",
+            tags=("modular", "cv", "lfo", "envelope", "v0lt", "aquanode", "patch"),
+            symbol_refs=(
+                ("vibewhl.core.aquanode_modular", "AquanodeModularPatch"),
+                ("vibewhl.core.aquanode_modular", "AquanodeModularPatchModulator"),
+                ("vibewhl.core.aquanode_modular", "SkewLFO"),
+                ("vibewhl.core.aquanode_modular", "StateMorphModulator"),
+                ("vibewhl.core.swtd_control", "V0ltControl"),
+                ("vibewhl.core.swtd_control", "V0ltJackModulator"),
+            ),
+            description="Fixed-48 kHz modular CV blocks, patch graphs, and Eurorack V0ltControl adapters unified with ModulationGraph.",
+        ),
     )
 
     entries: dict[str, dict[str, Any]] = {spec.name: spec.to_entry() for spec in specs}

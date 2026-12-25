@@ -36,68 +36,7 @@ if TYPE_CHECKING:
 
 _UNSET: Any = object()
 
-ALLOWED_MIDI_FX_STAGES: frozenset[str] = frozenset(
-    {
-        "arpeggiator",
-        "chord_generator",
-        "scale_quantizer",
-        "velocity_processor",
-        "note_length",
-        "random_probability",
-        "humanizer",
-        "note_chop",
-        "note_flam",
-        "note_echo",
-        "pitch_transpose",
-        "note_filter",
-        "cc_mapper",
-        "euclidean_generator",
-        "strum",
-        "melody_generator",
-        "chord_stacks",
-        "rhythm_generator",
-        "cc_modulator",
-        "quantize",
-        "groove",
-        "mpe_expression",
-        "note_adder",
-        "midi_bloom",
-        "midi_rain",
-        "midi_stamp",
-        "note_random",
-        "super_midi",
-        "euclid_seq",
-        "step_seq",
-        "arpgen",
-        "bassgen",
-        "cadence",
-        "conductor",
-        "counterpointer",
-        "drift",
-        "drumgen",
-        "ghost",
-        "harmonic_atlas",
-        "lifeform",
-        "markov",
-        "melevolve",
-        "melgen",
-        "mnemosyne",
-        "oracle",
-        "padseq",
-        "polymeter",
-        "sprout",
-        "worms",
-        "xoxolo",
-        "gater",
-        "gremlin_driver",
-        "ground",
-        "m_mix",
-        "mixgen",
-        "retune",
-        "sidecar",
-        "t0x1c",
-    }
-)
+from vibewhl.core.presets import ALLOWED_MIDI_FX_STAGES
 
 ArpMode = Literal["up", "down", "up_down", "down_up", "random", "as_played"]
 QuantizeDirection = Literal["nearest", "down", "up"]
@@ -2635,26 +2574,6 @@ class MidiFXStage:
         return self.process(notes, cc_events, pitch_bends, seed=seed)
 
 
-_MIDI_FX_STAGE_METHODS: frozenset[str] = frozenset(
-    {
-        "arpeggiator",
-        "chord_generator",
-        "scale_quantizer",
-        "velocity_processor",
-        "note_length",
-        "random_probability",
-        "humanizer",
-        "note_chop",
-        "note_flam",
-        "note_echo",
-        "pitch_transpose",
-        "note_filter",
-        "cc_mapper",
-        "euclidean_generator",
-    }
-)
-
-
 class MidiFXChain(StageChainMixin[MidiFXStage]):
     """Fluent, ordered MIDI FX chain operating non-destructively on MIDI event streams."""
 
@@ -2699,7 +2618,7 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
     @classmethod
     def stage_method_names(cls) -> frozenset[str]:
         """Return the read-only allowlist of built-in MIDI FX stage method names."""
-        return _MIDI_FX_STAGE_METHODS
+        return ALLOWED_MIDI_FX_STAGES
 
     def _coerce_stage(
         self,
