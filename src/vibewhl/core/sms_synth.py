@@ -1201,3 +1201,6 @@ def synthesize_joint_stereo_sms(
     if peak > 0.99:
         out *= 0.99 / peak
     return AudioBuffer.from_array(out.astype(np.float32), sample_rate=model.sample_rate)
+
+
+sms_synth = synthesize_sms

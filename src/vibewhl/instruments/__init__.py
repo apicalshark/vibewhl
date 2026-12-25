@@ -238,6 +238,7 @@ if TYPE_CHECKING:
     from vibewhl.instruments.faust_world import WORLD_SYNTH_PRESETS
     from vibewhl.instruments.foley import (
         FOLEY_PRESETS,
+        Foley,
         bed_squeak,
         boing,
         cartoon_pop,
@@ -310,7 +311,11 @@ if TYPE_CHECKING:
     )
     from vibewhl.instruments.sfz import SFZInstrument, SFZRegion, parse_sfz
     from vibewhl.instruments.soundfont import SoundFont
-    from vibewhl.instruments.spectral_synth import SPECTRAL_PRESETS, SpectralSynth
+    from vibewhl.instruments.spectral_synth import (
+        SPECTRAL_PRESETS,
+        SpectralSynth,
+        sms_synth,
+    )
     from vibewhl.instruments.studio import StudioBundle
     from vibewhl.instruments.swtd_drums import (
         DAMPF_PRESETS,
@@ -607,6 +612,8 @@ _LAZY_IMPORTS: dict[str, str] = {
     "faust_compile_cache_stats": "vibewhl.instruments.faust_synths",
     "WORLD_SYNTH_PRESETS": "vibewhl.instruments.faust_world",
     "FOLEY_PRESETS": "vibewhl.instruments.foley",
+    "Foley": "vibewhl.instruments.foley",
+    "sms_synth": "vibewhl.instruments.spectral_synth",
     "bed_squeak": "vibewhl.instruments.foley",
     "boing": "vibewhl.instruments.foley",
     "cartoon_pop": "vibewhl.instruments.foley",
@@ -1069,6 +1076,7 @@ __all__ = [
     "FikhStSynth",
     "FloozySynth",
     "FluegelschlagSynth",
+    "Foley",
     "FontanaSynth",
     "FormantFMSynth",
     "Fr4nkySynth",
@@ -1245,6 +1253,7 @@ __all__ = [
     "reverse_crash",
     "reverse_suck",
     "slide_whistle",
+    "sms_synth",
     "sparkle_chime",
     "squeaky_toy",
     "synth_hardcore_kick",

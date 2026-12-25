@@ -25,6 +25,7 @@ from vibewhl.core.dsp import _get_jit_kernel, adsr_envelope
 from vibewhl.core.dsp import rbj_section_coeffs as _rbj_section_coeffs
 from vibewhl.core.dsp import timevarying_biquad_run as _timevarying_biquad_run
 from vibewhl.core.errors import ParameterValidationError, TypeValidationError
+from vibewhl.core.sms_synth import sms_synth  # noqa: F401
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import resolve_note_hz
 from vibewhl.instruments.protocol import (

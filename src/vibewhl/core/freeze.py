@@ -28,10 +28,17 @@ import soundfile as sf
 
 from vibewhl.core._chain_protocol import FreezeSerializable
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.errors import ParameterValidationError
 
 FreezeMode = Literal["source_only", "pre_fader"]
 VALID_FREEZE_MODES: tuple[FreezeMode, ...] = ("source_only", "pre_fader")
-FREEZE_CACHE_VERSION = 5
+FREEZE_CACHE_VERSION = 6
+_MAX_SERIALIZE_DEPTH = 64
+
+
+class FreezeSerializationError(ParameterValidationError):
+    """Raised when deterministic freeze serialization exceeds maximum nesting depth."""
+
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _FILE_HASH_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming chunks
@@ -176,16 +183,19 @@ def _qualified_type_name(value: Any) -> str:
     return f"{cls.__module__}.{cls.__qualname__}"
 
 
-def _serialize_value(value: Any, *, _depth: int = 0) -> Any:
+def _serialize_value(
+    value: Any,
+    *,
+    _depth: int = 0,
+    _ancestors: frozenset[int] = frozenset(),
+) -> Any:
     """Deterministically serialize an arbitrary Python/DSP value for freeze hashing.
 
-    Inspects dataclass fields and public ``__dict__`` attributes before falling back
-    to ``callable(value)`` so callable stateful objects such as ``LFO`` and
-    ``MacroKnob`` include all parameters. Never falls back to ``repr(value)`` so
-    heap addresses (``0x...``) can never leak into fingerprints.
+    Serializes primitive and leaf types before checking container depth. Tracks
+    active ancestor object IDs per branch so cyclic references emit deterministic
+    cycle markers without truncating shared sibling references, and raises
+    :class:`FreezeSerializationError` beyond ``_MAX_SERIALIZE_DEPTH``.
     """
-    if _depth > 6:
-        return {"type": _qualified_type_name(value), "truncated": True}
     if value is None or isinstance(value, (bool, int, str)):
         return value
     if isinstance(value, np.bool_):
@@ -210,21 +220,41 @@ def _serialize_value(value: Any, *, _depth: int = 0) -> Any:
             "ndarray_dtype": str(arr.dtype),
             "ndarray_sha256": hashlib.sha256(memoryview(arr)).hexdigest(),
         }
+
+    obj_id = id(value)
+    if obj_id in _ancestors:
+        return {"type": _qualified_type_name(value), "cycle": True}
+    if _depth >= _MAX_SERIALIZE_DEPTH:
+        raise FreezeSerializationError(
+            f"Freeze serialization exceeded maximum depth ({_MAX_SERIALIZE_DEPTH}) "
+            f"at {_qualified_type_name(value)}."
+        )
+    next_depth = _depth + 1
+    next_ancestors = _ancestors | {obj_id}
+
     if isinstance(value, Mapping):
         return {
-            str(k): _serialize_value(v, _depth=_depth + 1)
+            str(k): _serialize_value(v, _depth=next_depth, _ancestors=next_ancestors)
             for k, v in sorted(value.items(), key=lambda item: str(item[0]))
         }
     if isinstance(value, (list, tuple)):
-        return [_serialize_value(v, _depth=_depth + 1) for v in value]
+        return [
+            _serialize_value(v, _depth=next_depth, _ancestors=next_ancestors)
+            for v in value
+        ]
     if isinstance(value, (set, frozenset)):
         return sorted(
-            [_serialize_value(v, _depth=_depth + 1) for v in value],
+            [
+                _serialize_value(v, _depth=next_depth, _ancestors=next_ancestors)
+                for v in value
+            ],
             key=lambda item: json.dumps(item, sort_keys=True),
         )
     if not isinstance(value, type) and isinstance(value, FreezeSerializable):
         return _normalize_path_fields(
-            _serialize_value(value.freeze_payload(), _depth=_depth + 1)
+            _serialize_value(
+                value.freeze_payload(), _depth=next_depth, _ancestors=next_ancestors
+            )
         )
 
     # Inspect dataclass instances before callable() so callable dataclasses (e.g. LFO)
@@ -235,7 +265,7 @@ def _serialize_value(value: Any, *, _depth: int = 0) -> Any:
             if _is_ignored_field_name(f.name):
                 continue
             dc_fields[f.name] = _serialize_value(
-                getattr(value, f.name), _depth=_depth + 1
+                getattr(value, f.name), _depth=next_depth, _ancestors=next_ancestors
             )
         # Also include any additional public __dict__ attributes not declared as fields.
         raw_dict = getattr(value, "__dict__", None)
@@ -247,7 +277,9 @@ def _serialize_value(value: Any, *, _depth: int = 0) -> Any:
                 v = raw_dict[k]
                 if callable(v) and not hasattr(v, "__dict__"):
                     continue
-                dc_fields[ks] = _serialize_value(v, _depth=_depth + 1)
+                dc_fields[ks] = _serialize_value(
+                    v, _depth=next_depth, _ancestors=next_ancestors
+                )
         return {
             "type": _qualified_type_name(value),
             "fields": dc_fields,
@@ -269,7 +301,9 @@ def _serialize_value(value: Any, *, _depth: int = 0) -> Any:
             v = obj_dict[k]
             if callable(v) and not hasattr(v, "__dict__"):
                 continue
-            fields[ks] = _serialize_value(v, _depth=_depth + 1)
+            fields[ks] = _serialize_value(
+                v, _depth=next_depth, _ancestors=next_ancestors
+            )
         return {
             "type": _qualified_type_name(value),
             "fields": fields,
@@ -295,7 +329,7 @@ def _serialize_value(value: Any, *, _depth: int = 0) -> Any:
                 continue
             if hasattr(value, slot):
                 slot_fields[slot] = _serialize_value(
-                    getattr(value, slot), _depth=_depth + 1
+                    getattr(value, slot), _depth=next_depth, _ancestors=next_ancestors
                 )
     return {
         "type": _qualified_type_name(value),
@@ -661,6 +695,7 @@ __all__ = [
     "FREEZE_CACHE_VERSION",
     "VALID_FREEZE_MODES",
     "FreezeMode",
+    "FreezeSerializationError",
     "TrackFreezeState",
     "cache_paths_for",
     "load_cached_freeze",

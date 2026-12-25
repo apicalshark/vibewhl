@@ -323,10 +323,10 @@ class _SessionValidationMixin(_SessionMixinHost):
                         code="invalid_track_midi_fx",
                         location=f"track:{name}.midi_fx",
                         message=(
-                            f"Track '{name}' midi_fx must be a MidiFXChain or None, "
+                            f"Track '{name}' midi_fx must be a MidiFXChain, MidiFXRack, or None, "
                             f"got {type(track.midi_fx).__name__}."
                         ),
-                        hint="Pass a MidiFXChain instance or None for track midi_fx.",
+                        hint="Pass a MidiFXChain, MidiFXRack, or None for track midi_fx.",
                     )
 
             for clip_idx, clip in enumerate(clips):
@@ -349,9 +349,9 @@ class _SessionValidationMixin(_SessionMixinHost):
                             location=f"track:{name}.clips[{clip_idx}].midi_fx",
                             message=(
                                 f"PatternClip[{clip_idx}] midi_fx on track '{name}' must be a "
-                                f"MidiFXChain or None, got {type(clip.midi_fx).__name__}."
+                                f"MidiFXChain, MidiFXRack, or None, got {type(clip.midi_fx).__name__}."
                             ),
-                            hint="Pass a MidiFXChain instance or None for PatternClip.midi_fx.",
+                            hint="Pass a MidiFXChain, MidiFXRack, or None for PatternClip.midi_fx.",
                         )
 
             if track.fx is not None:

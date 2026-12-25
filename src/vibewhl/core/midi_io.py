@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, Self, runtime_checkabl
 
 import mido
 
+from vibewhl.core.errors import ParameterValidationError, TypeValidationError
 from vibewhl.core.interchange import InterchangeReport
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.timeline import (
@@ -84,13 +85,17 @@ class ProgramChangeEvent:
         beat = float(self.beat)
         channel = int(self.channel)
         if not (0 <= program <= 127):
-            raise ValueError(f"MIDI program must be in 0..127, got {self.program!r}")
+            raise ParameterValidationError(
+                f"MIDI program must be in 0..127, got {self.program!r}"
+            )
         if not math.isfinite(beat) or beat < 0.0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"ProgramChangeEvent beat must be finite and >= 0, got {self.beat!r}"
             )
         if not (0 <= channel <= 15):
-            raise ValueError(f"MIDI channel must be in 0..15, got {self.channel!r}")
+            raise ParameterValidationError(
+                f"MIDI channel must be in 0..15, got {self.channel!r}"
+            )
         object.__setattr__(self, "program", program)
         object.__setattr__(self, "beat", beat)
         object.__setattr__(self, "channel", channel)
@@ -105,12 +110,12 @@ class KeySignatureEvent:
 
     def __post_init__(self) -> None:
         if not isinstance(self.key, str) or not self.key.strip():
-            raise ValueError(
+            raise ParameterValidationError(
                 f"KeySignatureEvent key must be a non-empty string, got {self.key!r}"
             )
         beat = float(self.beat)
         if not math.isfinite(beat) or beat < 0.0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"KeySignatureEvent beat must be finite and >= 0, got {self.beat!r}"
             )
         object.__setattr__(self, "key", self.key.strip())
@@ -120,13 +125,15 @@ class KeySignatureEvent:
 def _bpm_to_midi_tempo(bpm: float) -> int:
     """Convert BPM to a valid 24-bit MIDI `set_tempo` value (microseconds per beat)."""
     if not math.isfinite(bpm) or bpm <= 0.0:
-        raise ValueError(f"MIDI tempo BPM must be finite and positive, got {bpm!r}")
+        raise ParameterValidationError(
+            f"MIDI tempo BPM must be finite and positive, got {bpm!r}"
+        )
     try:
         tempo_us = int(mido.bpm2tempo(bpm))
     except OverflowError as exc:
         min_bpm = mido.tempo2bpm(_MIDI_TEMPO_MAX_US)
         max_bpm = mido.tempo2bpm(_MIDI_TEMPO_MIN_US)
-        raise ValueError(
+        raise ParameterValidationError(
             f"BPM {bpm!r} overflows Standard MIDI representable range "
             f"[{_MIDI_TEMPO_MIN_US}, {_MIDI_TEMPO_MAX_US}] "
             f"(~{min_bpm:.3f}..{max_bpm:.1f} BPM)"
@@ -134,7 +141,7 @@ def _bpm_to_midi_tempo(bpm: float) -> int:
     if not (_MIDI_TEMPO_MIN_US <= tempo_us <= _MIDI_TEMPO_MAX_US):
         min_bpm = mido.tempo2bpm(_MIDI_TEMPO_MAX_US)
         max_bpm = mido.tempo2bpm(_MIDI_TEMPO_MIN_US)
-        raise ValueError(
+        raise ParameterValidationError(
             f"BPM {bpm!r} converts to {tempo_us} us/beat, outside Standard MIDI "
             f"representable range [{_MIDI_TEMPO_MIN_US}, {_MIDI_TEMPO_MAX_US}] "
             f"(~{min_bpm:.3f}..{max_bpm:.1f} BPM)"
@@ -154,9 +161,11 @@ def _semitones_to_midi_pitchwheel_checked(
 ) -> tuple[int, bool]:
     """Convert semitones to signed 14-bit MIDI pitchwheel value and return ``(value, was_clamped)``."""
     if not math.isfinite(semitones):
-        raise ValueError(f"PitchBendEvent semitones must be finite, got {semitones!r}")
+        raise ParameterValidationError(
+            f"PitchBendEvent semitones must be finite, got {semitones!r}"
+        )
     if not math.isfinite(bend_range) or bend_range <= 0.0:
-        raise ValueError(
+        raise ParameterValidationError(
             f"PitchBendEvent bend_range must be finite and > 0, got {bend_range!r}"
         )
     norm = semitones / bend_range
@@ -183,7 +192,7 @@ def _normalize_meter_pair(
     den = int(denominator)
     if num < 1 or den not in VALID_DENOMINATORS:
         if strict_meter:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Unsupported MIDI time signature {num}/{den} at beat {beat:.3f}; "
                 f"numerator must be >= 1 and denominator must be in {list(_SORTED_VALID_DENOMINATORS)}"
             )
@@ -285,7 +294,7 @@ def _coerce_program_change(
             return ProgramChangeEvent(
                 program=int(program), beat=float(beat), channel=int(channel)
             )
-    raise TypeError(
+    raise TypeValidationError(
         f"Expected ProgramChangeEvent or (beat, program[, channel]) tuple, got {item!r}"
     )
 
@@ -298,7 +307,9 @@ def _coerce_key_signature(
     if isinstance(item, tuple) and len(item) == 2:
         beat, key = item
         return KeySignatureEvent(key=str(key), beat=float(beat))
-    raise TypeError(f"Expected KeySignatureEvent or (beat, key) tuple, got {item!r}")
+    raise TypeValidationError(
+        f"Expected KeySignatureEvent or (beat, key) tuple, got {item!r}"
+    )
 
 
 @dataclass(frozen=True)
@@ -413,7 +424,7 @@ def _timeline_points_to_midi_tempos(
         return [(0.0, float(bpm))]
 
     if not math.isfinite(tempo_step_beats) or tempo_step_beats <= 0.0:
-        raise ValueError(
+        raise ParameterValidationError(
             f"tempo_step_beats must be finite and positive, got {tempo_step_beats!r}"
         )
 
@@ -422,7 +433,9 @@ def _timeline_points_to_midi_tempos(
         bf = float(b)
         tf = float(t)
         if not math.isfinite(bf):
-            raise ValueError(f"MIDI tempo point beat must be finite, got {b!r}")
+            raise ParameterValidationError(
+                f"MIDI tempo point beat must be finite, got {b!r}"
+            )
         _bpm_to_midi_tempo(tf)
         validated.append((max(0.0, bf), tf))
 
@@ -444,7 +457,7 @@ def _timeline_points_to_midi_tempos(
             span = b1 - b0
             interior_steps = max(0, math.ceil((span - 1e-9) / step) - 1)
             if len(discrete) + interior_steps + 1 > _MAX_MIDI_TEMPO_EVENTS:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"MIDI tempo ramp from beat {b0} to {b1} at step {step} beats "
                     f"exceeds maximum {_MAX_MIDI_TEMPO_EVENTS} tempo events"
                 )
@@ -644,10 +657,10 @@ def import_midi(
     """
     bend_range_f = float(bend_range)
     if not math.isfinite(bend_range_f) or bend_range_f <= 0.0:
-        raise ValueError(f"bend_range must be finite and positive, got {bend_range!r}")
+        raise ParameterValidationError(
+            f"bend_range must be finite and positive, got {bend_range!r}"
+        )
     if mpe not in ("auto", True, False):
-        from vibewhl.core.errors import ParameterValidationError
-
         raise ParameterValidationError(
             f"mpe must be 'auto', True, or False, got {mpe!r}"
         )

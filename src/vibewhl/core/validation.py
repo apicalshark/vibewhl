@@ -68,9 +68,12 @@ class ValidationReport(BaseModel):
             )
         )
 
-    def extend(self, issues: Sequence[ValidationIssue]) -> None:
+    def extend(self, issues: Sequence[ValidationIssue] | ValidationReport) -> None:
         """Append structured issues emitted by component ``validate()`` methods."""
-        self.issues.extend(issues)
+        if isinstance(issues, ValidationReport):
+            self.issues.extend(issues.issues)
+        else:
+            self.issues.extend(issues)
 
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump()

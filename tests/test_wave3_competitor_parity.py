@@ -352,3 +352,147 @@ def test_f8_scene_matrix_deterministic_compilation() -> None:
     assert [s.name for s in sec1.sections] == [s.name for s in sec2.sections]
     assert len(sec1.sections) == 4
     assert len(pl1.clips_by_track["lead"]) == len(pl2.clips_by_track["lead"]) == 4
+
+
+def test_mix_snapshot_preserves_full_send_route_and_channel_state() -> None:
+    from vibewhl.assembly._session_models import SendRoute
+    from vibewhl.assembly._session_snapshots import MixSnapshot
+
+    sess = Session(bpm=120.0, bars=1.0)
+    sess.add_aux("verb")
+    sess.add_aux("delay")
+    sess.add_aux("extra")
+    sess.add_track(
+        "lead",
+        Synth("reese_bass"),
+        fader_db=-2.0,
+        pan=0.25,
+        pan_mode="dual",
+        pan_law="-3dB",
+        pan_l=-0.8,
+        pan_r=0.7,
+        phase_invert=True,
+        delay_ms=12.5,
+        sends=[
+            SendRoute(
+                target="verb",
+                gain_db=-6.0,
+                tap="pre_fx",
+                mute=True,
+                sidechain_only=False,
+                pan=-0.3,
+                pan_mode="dual",
+                pan_law="-4.5dB",
+                pan_l=-0.6,
+                pan_r=0.4,
+            ),
+            SendRoute(
+                target="delay",
+                gain_db=-9.0,
+                pre_fader=True,
+                sidechain_only=True,
+                pan=0.5,
+            ),
+        ],
+    )
+
+    snap = sess.capture_mix_snapshot("base")
+    lead_snap = snap.tracks["lead"]
+    assert lead_snap["pan_mode"] == "dual"
+    assert lead_snap["pan_law"] == "-3db"
+    assert lead_snap["pan_l"] == pytest.approx(-0.8)
+    assert lead_snap["pan_r"] == pytest.approx(0.7)
+    assert lead_snap["phase_invert"] is True
+    assert lead_snap["delay_ms"] == pytest.approx(12.5)
+    assert isinstance(lead_snap["sends"]["verb"], dict)
+    assert lead_snap["sends"]["verb"]["tap"] == "pre_fx"
+    assert lead_snap["sends"]["verb"]["mute"] is True
+    assert lead_snap["sends"]["verb"]["pan_mode"] == "dual"
+    assert lead_snap["sends"]["delay"]["sidechain_only"] is True
+
+    # Mutate all fields and add a post-snapshot send
+    tr = sess.tracks["lead"]
+    tr.pan = -0.5
+    tr.pan_mode = "balance"
+    tr.pan_law = "0db"
+    tr.pan_l = -1.0
+    tr.pan_r = 1.0
+    tr.phase_invert = False
+    tr.delay_ms = 0.0
+    tr.sends = {
+        "verb": SendRoute(target="verb", gain_db=-6.0, tap="post_fader", mute=False),
+        "extra": SendRoute(target="extra", gain_db=-3.0),
+    }
+    sess.capture_mix_snapshot("mutated")
+
+    diff = sess.diff_mix_snapshots("base", "mutated")
+    lead_diff = diff["tracks"]["lead"]
+    assert "pan_mode" in lead_diff
+    assert "pan_law" in lead_diff
+    assert "pan_l" in lead_diff
+    assert "pan_r" in lead_diff
+    assert "phase_invert" in lead_diff
+    assert "delay_ms" in lead_diff
+    assert "sends" in lead_diff
+
+    # Selective recall: phase only
+    sess.recall_mix_snapshot("base", include=["phase"])
+    assert tr.phase_invert is True
+    assert tr.delay_ms == pytest.approx(0.0)
+    assert tr.pan_mode == "balance"
+
+    # Selective recall: delay only
+    sess.recall_mix_snapshot("base", include=["delay"])
+    assert tr.delay_ms == pytest.approx(12.5)
+    assert tr.pan_mode == "balance"
+
+    # Selective recall: pan restores pan_mode/pan_law/pan_l/pan_r
+    sess.recall_mix_snapshot("base", include=["pan"])
+    assert tr.pan == pytest.approx(0.25)
+    assert tr.pan_mode == "dual"
+    assert tr.pan_law == "-3db"
+    assert tr.pan_l == pytest.approx(-0.8)
+    assert tr.pan_r == pytest.approx(0.7)
+
+    # Selective recall: sends rebuilds SendRoute objects and prunes post-snapshot sends
+    sess.recall_mix_snapshot("base", include=["sends"])
+    assert isinstance(tr.sends, dict)
+    assert set(tr.sends.keys()) == {"verb", "delay"}
+    assert "extra" not in tr.sends
+    verb = tr.sends["verb"]
+    assert isinstance(verb, SendRoute)
+    assert verb.tap == "pre_fx"
+    assert verb.pre_fader is True
+    assert verb.mute is True
+    assert verb.pan == pytest.approx(-0.3)
+    assert verb.pan_mode == "dual"
+    assert verb.pan_law == "-4.5db"
+    assert verb.pan_l == pytest.approx(-0.6)
+    assert verb.pan_r == pytest.approx(0.4)
+    assert tr.sends["delay"].sidechain_only is True
+
+    # Legacy sidecar snapshot without the 6 new keys and with bare-float sends
+    legacy = MixSnapshot(
+        name="legacy",
+        tracks={
+            "lead": {
+                "trim_db": 0.0,
+                "fader_db": -5.0,
+                "pan": 0.1,
+                "width": 1.0,
+                "mute": False,
+                "solo": False,
+                "sends": {"verb": -12.0},
+            }
+        },
+    )
+    sess._snapshots_store()["legacy"] = legacy
+    sess.recall_mix_snapshot("legacy")
+    assert tr.fader_db == pytest.approx(-5.0)
+    assert tr.pan == pytest.approx(0.1)
+    assert tr.phase_invert is True  # unchanged because absent from legacy snapshot
+    assert tr.delay_ms == pytest.approx(12.5)
+    assert isinstance(tr.sends, dict)
+    assert set(tr.sends.keys()) == {"verb"}
+    assert isinstance(tr.sends["verb"], SendRoute)
+    assert tr.sends["verb"].gain_db == pytest.approx(-12.0)

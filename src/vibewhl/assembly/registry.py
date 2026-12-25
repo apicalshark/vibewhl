@@ -27,9 +27,11 @@ from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.catalog import (
     _POLY_VOICE_PARAMS,
     _derive_capabilities,
+    matches_tokenized_query,
     param_meta,
     parse_faust_hsliders,
 )
+from vibewhl.core.params import infer_param_metadata
 from vibewhl.instruments.protocol import ParameterSpec
 
 _VOICE_MOD_RANGES: dict[str, tuple[float | None, float | None]] = {
@@ -557,19 +559,36 @@ _ENGINE_CAPABILITY_DETAILS: dict[str, dict[str, Any]] = {
 
 
 def _serialize_specs(specs: Mapping[str, ParameterSpec]) -> dict[str, dict[str, Any]]:
-    return {
-        name: {
+    out: dict[str, dict[str, Any]] = {}
+    for name, spec in specs.items():
+        rng = list(spec.range) if spec.range is not None else None
+        choices = list(spec.choices) if spec.choices is not None else None
+        resolved_unit, resolved_scale, resolved_vtype, resolved_desc = (
+            infer_param_metadata(
+                name,
+                default=float(spec.default),
+                param_range=rng,
+                unit=spec.unit,
+                scale=spec.scale,
+                value_type=spec.value_type or "float",
+                choices=choices,
+                description=spec.description,
+            )
+        )
+        out[name] = {
             "default": float(spec.default),
-            "range": list(spec.range) if spec.range is not None else None,
+            "range": rng,
             "step": spec.step,
-            "unit": spec.unit,
+            "unit": resolved_unit,
+            "scale": resolved_scale,
+            "value_type": resolved_vtype,
+            "choices": choices,
+            "description": resolved_desc,
         }
-        for name, spec in specs.items()
-    }
+    return out
 
 
 def _matches(entry: dict[str, Any], query: str) -> bool:
-    q = query.lower()
     preset_tag_tokens = [
         str(t) for tags in (entry.get("preset_tags") or {}).values() for t in tags
     ]
@@ -584,8 +603,8 @@ def _matches(entry: dict[str, Any], query: str) -> bool:
             str(entry.get("category", "")),
             str(entry.get("description", "")),
         ]
-    ).lower()
-    return q in hay
+    )
+    return matches_tokenized_query(hay, query)
 
 
 def _clone_catalog_value(val: Any) -> Any:
@@ -3321,7 +3340,29 @@ class InstrumentRegistry:
             }
         for key, entry in entries.items():
             entry["capability_details"] = dict(_ENGINE_CAPABILITY_DETAILS.get(key, {}))
+            entry.setdefault("import_path", f"vibewhl.instruments.{key}")
+        from vibewhl.assembly._catalog_choices import _enrich_catalog_choices
+
+        _enrich_catalog_choices(entries)
         return entries
+
+    def create(self, name: str, **kwargs: Any) -> Any:
+        """Lazily instantiate a registered instrument or invoke a registered generator by catalog name."""
+        import vibewhl.instruments as _instruments_pkg
+        from vibewhl.core.errors import LookupValidationError
+
+        cat = self.to_catalog()
+        if name not in cat:
+            raise LookupValidationError(
+                f"Unknown instrument/generator '{name}'. Available: {', '.join(sorted(cat))}",
+                valid_values=sorted(cat),
+            )
+        import_path = str(cat[name].get("import_path") or f"vibewhl.instruments.{name}")
+        attr_name = import_path.rsplit(".", 1)[-1]
+        target = getattr(_instruments_pkg, attr_name)
+        if name == "Foley" and kwargs:
+            return target.render(**kwargs)
+        return target(**kwargs)
 
     def get(self, name: str) -> dict[str, Any]:
         """Return catalog metadata for a single registered instrument/generator."""

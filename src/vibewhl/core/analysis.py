@@ -15,6 +15,11 @@ from scipy import signal
 from vibewhl.core._loudness import measure_true_peak_dbtp_array
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import measure_true_peak_dbtp, safe_sosfilt
+from vibewhl.core.errors import (
+    LookupValidationError,
+    ParameterValidationError,
+    TypeValidationError,
+)
 
 # Exact ITU-R BS.1770-4 K-weighting SOS coefficients for 48 kHz.
 _K_WEIGHT_SOS_48K = np.array(
@@ -194,7 +199,7 @@ class StemMaskingEntry:
 
 def _validate_curve_options(curve_mode: str, curve_max_points: int = 60) -> None:
     if curve_mode not in _VALID_CURVE_MODES:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Unknown curve_mode {curve_mode!r}; expected one of {_VALID_CURVE_MODES}"
         )
     if (
@@ -202,7 +207,7 @@ def _validate_curve_options(curve_mode: str, curve_max_points: int = 60) -> None
         or not isinstance(curve_max_points, int)
         or curve_max_points < 1
     ):
-        raise ValueError(
+        raise ParameterValidationError(
             f"curve_max_points must be an integer >= 1, got {curve_max_points!r}"
         )
 
@@ -254,7 +259,7 @@ def _cap_phase_hotspots(data: dict[str, Any], max_phase_hotspots: int) -> None:
         or not isinstance(max_phase_hotspots, int)
         or max_phase_hotspots < 1
     ):
-        raise ValueError(
+        raise ParameterValidationError(
             f"max_phase_hotspots must be a positive integer, got {max_phase_hotspots!r}."
         )
     hotspots = data.get("phase_hotspots")
@@ -497,7 +502,7 @@ class AudioAnalyzer:
             AudioBuffer.load_wav(source) if isinstance(source, (str, Path)) else source
         )
         if not isinstance(buf, AudioBuffer):
-            raise TypeError(
+            raise TypeValidationError(
                 f"AudioAnalyzer.analyze expected AudioBuffer or path, got {type(buf).__name__}"
             )
 
@@ -1283,14 +1288,14 @@ class ReportDiff:
 
 def _as_float(mapping: Mapping[str, Any], key: str) -> float:
     if key not in mapping:
-        raise KeyError(f"Missing required report field: {key!r}")
+        raise LookupValidationError(f"Missing required report field: {key!r}")
     val = mapping[key]
     if val is None:
         return float("nan")
     if isinstance(val, bool) or not isinstance(
         val, (int, float, np.floating, np.integer)
     ):
-        raise TypeError(
+        raise TypeValidationError(
             f"Expected numeric value for report field {key!r}, got {type(val).__name__}"
         )
     return float(val)
@@ -1298,10 +1303,10 @@ def _as_float(mapping: Mapping[str, Any], key: str) -> float:
 
 def _as_int(mapping: Mapping[str, Any], key: str) -> int:
     if key not in mapping:
-        raise KeyError(f"Missing required report field: {key!r}")
+        raise LookupValidationError(f"Missing required report field: {key!r}")
     val = mapping[key]
     if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
-        raise TypeError(
+        raise TypeValidationError(
             f"Expected int value for report field {key!r}, got {type(val).__name__}"
         )
     return int(val)
@@ -1309,10 +1314,10 @@ def _as_int(mapping: Mapping[str, Any], key: str) -> int:
 
 def _as_bool(mapping: Mapping[str, Any], key: str) -> bool:
     if key not in mapping:
-        raise KeyError(f"Missing required report field: {key!r}")
+        raise LookupValidationError(f"Missing required report field: {key!r}")
     val = mapping[key]
     if not isinstance(val, bool):
-        raise TypeError(
+        raise TypeValidationError(
             f"Expected bool value for report field {key!r}, got {type(val).__name__}"
         )
     return val
@@ -1320,21 +1325,23 @@ def _as_bool(mapping: Mapping[str, Any], key: str) -> bool:
 
 def _as_bands(mapping: Mapping[str, Any], key: str) -> dict[str, float]:
     if key not in mapping:
-        raise KeyError(f"Missing required report field: {key!r}")
+        raise LookupValidationError(f"Missing required report field: {key!r}")
     val = mapping[key]
     if not isinstance(val, Mapping):
-        raise TypeError(
+        raise TypeValidationError(
             f"Expected mapping for report field {key!r}, got {type(val).__name__}"
         )
     out: dict[str, float] = {}
     for band in _BAND_NAMES:
         if band not in val:
-            raise KeyError(f"Missing band {band!r} in report field {key!r}")
+            raise LookupValidationError(
+                f"Missing band {band!r} in report field {key!r}"
+            )
         bval = val[band]
         if isinstance(bval, bool) or not isinstance(
             bval, (int, float, np.floating, np.integer)
         ):
-            raise TypeError(
+            raise TypeValidationError(
                 f"Expected numeric value for {key}[{band!r}], got {type(bval).__name__}"
             )
         out[band] = float(bval)
@@ -1348,7 +1355,7 @@ def _normalize_report_mapping(
         return report.to_dict(curve_mode="none")
     if isinstance(report, Mapping):
         return report
-    raise TypeError(
+    raise TypeValidationError(
         f"compare_reports expected AudioAnalysisReport or Mapping, got {type(report).__name__}"
     )
 
@@ -2043,7 +2050,7 @@ def compare_to_reference(
 ) -> ReferenceComparison:
     """Compare a mix report/buffer/WAV against a reference WAV/report or named GenrePalette."""
     if (reference is None) == (genre is None):
-        raise ValueError("Provide exactly one of 'reference' or 'genre'.")
+        raise ParameterValidationError("Provide exactly one of 'reference' or 'genre'.")
 
     mix_rep = (
         source if isinstance(source, AudioAnalysisReport) else analyze_audio(source)

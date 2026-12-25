@@ -22,6 +22,7 @@ from scipy import optimize, signal, sparse
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import normalize_stereo_array
+from vibewhl.core.errors import ParameterValidationError
 
 _DEFAULT_FFT_SIZES: tuple[int, ...] = (512, 1024, 4096)
 _NOTE_NAMES: tuple[str, ...] = (
@@ -78,6 +79,12 @@ def analyze_reference_timbre(
     from vibewhl.core.analysis import estimate_pitch_key_tempo
 
     data = normalize_stereo_array(buf, dtype=np.float32)
+    if not np.all(np.isfinite(data)):
+        raise ParameterValidationError(
+            "Reference audio contains non-finite (NaN or Inf) samples.",
+            parameter="buf",
+            hint="Sanitize or replace non-finite samples before calling analyze_reference_timbre().",
+        )
     if data.shape[1] == 0:
         return {
             "estimated_bpm": 0.0,
@@ -107,27 +114,36 @@ def analyze_reference_timbre(
         seg_padded = np.pad(seg, (0, n_fft_feat - seg.size))
     else:
         seg_padded = seg
-    y_h, y_p = librosa.effects.hpss(seg_padded, n_fft=n_fft_feat)
-    y_h = y_h[: seg.size]
-    y_p = y_p[: seg.size]
-    h_rms = float(np.sqrt(np.mean(y_h**2)) + 1e-12)
-    p_rms = float(np.sqrt(np.mean(y_p**2)) + 1e-12)
-    hp_ratio_db = float(20.0 * np.log10(h_rms / p_rms))
+    try:
+        y_h, y_p = librosa.effects.hpss(seg_padded, n_fft=n_fft_feat)
+        y_h = y_h[: seg.size]
+        y_p = y_p[: seg.size]
+        h_rms = float(np.sqrt(np.mean(y_h**2)) + 1e-12)
+        p_rms = float(np.sqrt(np.mean(y_p**2)) + 1e-12)
+        hp_ratio_db = float(20.0 * np.log10(h_rms / p_rms))
 
-    cent = float(
-        np.mean(
-            librosa.feature.spectral_centroid(
-                y=seg_padded, sr=sample_rate, n_fft=n_fft_feat
+        cent = float(
+            np.mean(
+                librosa.feature.spectral_centroid(
+                    y=seg_padded, sr=sample_rate, n_fft=n_fft_feat
+                )
             )
         )
-    )
-    rolloff = float(
-        np.mean(
-            librosa.feature.spectral_rolloff(
-                y=seg_padded, sr=sample_rate, n_fft=n_fft_feat, roll_percent=0.85
+        rolloff = float(
+            np.mean(
+                librosa.feature.spectral_rolloff(
+                    y=seg_padded, sr=sample_rate, n_fft=n_fft_feat, roll_percent=0.85
+                )
             )
         )
-    )
+    except ParameterValidationError:
+        raise
+    except Exception as exc:
+        raise ParameterValidationError(
+            f"Reference timbre analysis failed: {exc}",
+            parameter="buf",
+            hint="Ensure the input audio is finite and has a valid sample rate.",
+        ) from exc
     sm_db = float(
         20.0
         * np.log10(
@@ -355,6 +371,11 @@ def _mrstft_from_cache(
     )
 
 
+def _finite_float(val: float, default: float = 0.0) -> float:
+    f = float(val)
+    return f if bool(np.isfinite(f)) else default
+
+
 def mrstft_mel_loss(
     pred: AudioBuffer | np.ndarray,
     target: AudioBuffer | np.ndarray,
@@ -372,10 +393,14 @@ def mrstft_mel_loss(
     n = min(p.shape[1], t.shape[1])
     if n < 64:
         return {"total": 0.0, "l_lr": 0.0, "l_m": 0.0, "l_s": 0.0}
-    p = p[:, :n].astype(np.float64, copy=False)
-    t = t[:, :n].astype(np.float64, copy=False)
+    p = np.nan_to_num(
+        p[:, :n].astype(np.float64, copy=False), nan=0.0, posinf=0.0, neginf=0.0
+    )
+    t = np.nan_to_num(
+        t[:, :n].astype(np.float64, copy=False), nan=0.0, posinf=0.0, neginf=0.0
+    )
     cache = _precompute_target_specs(t, fft_sizes, n_mels, a_weight)
-    return _mrstft_from_cache(
+    raw = _mrstft_from_cache(
         p,
         cache,
         fft_sizes=fft_sizes,
@@ -385,6 +410,7 @@ def mrstft_mel_loss(
         alpha_m=alpha_m,
         alpha_s=alpha_s,
     )
+    return {k: _finite_float(v) for k, v in raw.items()}
 
 
 def stereo_metrics(buf: AudioBuffer | np.ndarray) -> dict[str, float]:
@@ -397,6 +423,7 @@ def stereo_metrics(buf: AudioBuffer | np.ndarray) -> dict[str, float]:
             "sub_corr": 0.0,
             "centroid_hz": 0.0,
         }
+    data = np.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0)
     left, right = data[0], data[1]
     mid = 0.5 * (left + right)
     side = 0.5 * (left - right)
@@ -418,10 +445,10 @@ def stereo_metrics(buf: AudioBuffer | np.ndarray) -> dict[str, float]:
     freqs = np.fft.rfftfreq(mid.size, 1.0 / SAMPLE_RATE)
     centroid_hz = float(np.sum(freqs * mag) / (np.sum(mag) + 1e-18))
     return {
-        "sm_db": sm_db,
-        "phase_corr": corr,
-        "sub_corr": sub_corr,
-        "centroid_hz": centroid_hz,
+        "sm_db": _finite_float(sm_db),
+        "phase_corr": _finite_float(corr),
+        "sub_corr": _finite_float(sub_corr),
+        "centroid_hz": _finite_float(centroid_hz),
     }
 
 

@@ -19,7 +19,7 @@ from dataclasses import is_dataclass
 from enum import Enum
 from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
 
-from vibewhl.core.params import Param
+from vibewhl.core.params import Param, infer_param_metadata
 
 _LITERAL_RE = re.compile(r"Literal\[(.+)\]")
 _POLY_VOICE_PARAMS = frozenset({"freq", "gain", "gate"})
@@ -246,6 +246,10 @@ def param_meta(
         description: str | None = (
             param_spec.description if param_spec is not None else None
         )
+        scale: str | None = param_spec.scale if param_spec is not None else None
+        value_type: str | None = (
+            param_spec.value_type if param_spec is not None else None
+        )
 
         if name in spec_map:
             pspec = spec_map[name]
@@ -257,6 +261,15 @@ def param_meta(
                 if hasattr(pspec, "description")
                 else pspec.get("description")
             )
+            spec_scale = pspec.scale if hasattr(pspec, "scale") else pspec.get("scale")
+            spec_vtype = (
+                pspec.value_type
+                if hasattr(pspec, "value_type")
+                else pspec.get("value_type")
+            )
+            spec_choices = (
+                pspec.choices if hasattr(pspec, "choices") else pspec.get("choices")
+            )
             if param_range is None and spec_range is not None:
                 param_range = list(spec_range)
             if unit is None and spec_unit is not None:
@@ -265,12 +278,32 @@ def param_meta(
                 step = spec_step
             if description is None and spec_desc is not None:
                 description = spec_desc
+            if scale is None and spec_scale is not None:
+                scale = spec_scale
+            if value_type is None and spec_vtype is not None:
+                value_type = spec_vtype
+            if choices is None and spec_choices is not None:
+                choices = list(spec_choices)
 
         if param_range is None and name in range_map:
             lo, hi = range_map[name]
             param_range = None if (lo is None and hi is None) else [lo, hi]
         if choices is None and name in choice_map:
             choices = list(choice_map[name])
+
+        resolved_unit, resolved_scale, resolved_vtype, resolved_desc = (
+            infer_param_metadata(
+                name,
+                annotation=ann or None,
+                default=default,
+                param_range=param_range,
+                unit=unit,
+                scale=scale,
+                value_type=value_type,
+                choices=choices,
+                description=description,
+            )
+        )
 
         out.append(
             {
@@ -279,9 +312,11 @@ def param_meta(
                 "default": default,
                 "required": required,
                 "range": param_range,
-                "unit": unit,
+                "unit": resolved_unit,
+                "scale": resolved_scale,
+                "value_type": resolved_vtype,
                 "step": step,
-                "description": description,
+                "description": resolved_desc,
                 "choices": choices,
             }
         )
@@ -304,6 +339,24 @@ def _derive_capabilities(render_fn: Any | None) -> dict[str, bool]:
         "param_automation": "param_automation" in params,
         "timeline": "timeline" in params,
     }
+
+
+_QUERY_TOKEN_SPLIT_RE = re.compile(r"[\s\-_]+")
+
+
+def tokenize_query(query: str) -> list[str]:
+    """Split a catalog search query into lowercase tokens on whitespace, hyphens, and underscores."""
+    return [tok for tok in _QUERY_TOKEN_SPLIT_RE.split(query.strip().lower()) if tok]
+
+
+def matches_tokenized_query(haystack: str, query: str) -> bool:
+    """Return True if every token in ``query`` appears in ``haystack`` (AND semantics)."""
+    tokens = tokenize_query(query)
+    if not tokens:
+        return True
+    hay_norm = _QUERY_TOKEN_SPLIT_RE.sub(" ", haystack.lower())
+    hay_raw = haystack.lower()
+    return all(tok in hay_norm or tok in hay_raw for tok in tokens)
 
 
 _COMPAT_ASSEMBLY_EXPORTS: frozenset[str] = frozenset(

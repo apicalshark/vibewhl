@@ -111,9 +111,12 @@ def test_glossary_defines_all_audited_subsystems() -> None:
 
     # 1. Every live subsystem_catalog() key must map to a canonical GLOSSARY.md term.
     subsystem_to_glossary: dict[str, str] = {
+        "aquanode_palettes": "Aquanode Palettes",
+        "aquanode_presets": "Aquanode Presets",
         "asset_bundle": "Asset Bundle",
         "comping": "Comping",
         "delivery_presets": "Delivery Preset",
+        "downspout_midi": "Downspout MIDI",
         "drum_replacement": "Stem Separation & Drum Replacement",
         "elastic_warp": "Elastic Warp",
         "hook_registries": "Session",

@@ -10,10 +10,10 @@ from __future__ import annotations
 import hashlib
 import math
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import soxr
@@ -58,6 +58,29 @@ class WarpMarker:
             raise ValueError(
                 f"WarpMarker.dest_beat must be finite and >= 0, got {self.dest_beat}"
             )
+
+    def to_dict(self) -> dict[str, float]:
+        """Serialize this warp marker to a JSON-safe dictionary."""
+        return {
+            "source_sec": float(self.source_sec),
+            "dest_beat": float(self.dest_beat),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> WarpMarker:
+        """Reconstruct a :class:`WarpMarker` from a serialized dictionary."""
+        return cls(
+            source_sec=float(data["source_sec"]),
+            dest_beat=float(data["dest_beat"]),
+        )
+
+    def to_json(self, *, compact: bool = False) -> str:
+        """Serialize this warp marker to a JSON string."""
+        import json
+
+        if compact:
+            return json.dumps(self.to_dict(), separators=(",", ":"), allow_nan=False)
+        return json.dumps(self.to_dict(), indent=2, allow_nan=False)
 
 
 def validate_warp_mode(mode: str) -> WarpMode:

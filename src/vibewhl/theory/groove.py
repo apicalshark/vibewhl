@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import json
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -27,6 +29,63 @@ class GrooveTemplate:
     steps_per_cycle: int = 16
     timing_offsets_beats: tuple[float, ...] | None = None
     velocity_scales: tuple[float, ...] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this groove template to a JSON-safe dictionary."""
+        return {
+            "name": str(self.name),
+            "swing_16th": float(self.swing_16th),
+            "swing_8th": float(self.swing_8th),
+            "timing_jitter_beats": float(self.timing_jitter_beats),
+            "velocity_jitter": int(self.velocity_jitter),
+            "downbeat_accent": float(self.downbeat_accent),
+            "backbeat_accent": float(self.backbeat_accent),
+            "offbeat_soften": float(self.offbeat_soften),
+            "grid_beats": float(self.grid_beats),
+            "steps_per_cycle": int(self.steps_per_cycle),
+            "timing_offsets_beats": (
+                [float(v) for v in self.timing_offsets_beats]
+                if self.timing_offsets_beats is not None
+                else None
+            ),
+            "velocity_scales": (
+                [float(v) for v in self.velocity_scales]
+                if self.velocity_scales is not None
+                else None
+            ),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> GrooveTemplate:
+        """Reconstruct a :class:`GrooveTemplate` from a serialized dictionary."""
+        raw_offsets = data.get("timing_offsets_beats")
+        raw_vels = data.get("velocity_scales")
+        return cls(
+            name=str(data["name"]),
+            swing_16th=float(data.get("swing_16th", 0.0)),
+            swing_8th=float(data.get("swing_8th", 0.0)),
+            timing_jitter_beats=float(data.get("timing_jitter_beats", 0.008)),
+            velocity_jitter=int(data.get("velocity_jitter", 5)),
+            downbeat_accent=float(data.get("downbeat_accent", 1.08)),
+            backbeat_accent=float(data.get("backbeat_accent", 1.04)),
+            offbeat_soften=float(data.get("offbeat_soften", 0.86)),
+            grid_beats=float(data.get("grid_beats", 0.25)),
+            steps_per_cycle=int(data.get("steps_per_cycle", 16)),
+            timing_offsets_beats=(
+                tuple(float(v) for v in raw_offsets)
+                if raw_offsets is not None
+                else None
+            ),
+            velocity_scales=(
+                tuple(float(v) for v in raw_vels) if raw_vels is not None else None
+            ),
+        )
+
+    def to_json(self, *, compact: bool = False) -> str:
+        """Serialize this groove template to a JSON string."""
+        if compact:
+            return json.dumps(self.to_dict(), separators=(",", ":"), allow_nan=False)
+        return json.dumps(self.to_dict(), indent=2, allow_nan=False)
 
 
 GROOVE_PRESETS: dict[str, GrooveTemplate] = {

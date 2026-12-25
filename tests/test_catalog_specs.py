@@ -572,10 +572,12 @@ def test_cli_catalog_midi_fx_and_export_kinds() -> None:
     runner = CliRunner()
 
     # Full JSON includes all five top-level keys
-    res_all_json = runner.invoke(cli_app, ["catalog", "--json"])
+    res_all_json = runner.invoke(cli_app, ["catalog", "--json", "--full"])
     assert res_all_json.exit_code == 0, res_all_json.output
     data_all = json.loads(res_all_json.output)
+    assert data_all["ok"] is True
     assert set(data_all) == {
+        "ok",
         "instruments",
         "effects",
         "midi_fx",
@@ -723,7 +725,7 @@ def test_pr96_instruments_and_fx_stages_bound_coverage() -> None:
         "multiband_imager": {"linear_phase"},
         "noise_gate": {"sidechain"},
         "parallel": {"chains", "weights"},
-        "pitch_correct": {"key", "scale"},
+        "pitch_correct": set(),
         "rotary_speaker": set(),
         "soft_clipper": set(),
         "tape_delay": {"preserve_tail"},
@@ -975,3 +977,224 @@ def test_catalog_no_choice_drift_and_wave4_completeness() -> None:
     assert "vibewhl.assembly.ControlRoomConfig" in sm["symbols"]
     assert "vibewhl.assembly.ReferenceABResult" in sm["symbols"]
     assert "polarity" not in sm["description"].lower()
+
+
+def test_catalog_parameter_metadata_linter() -> None:
+    """Deterministic catalog linter enforcing unit, canonical scale, description, and enum choices."""
+    from vibewhl.core.params import CANONICAL_PARAM_SCALES
+
+    freeform_string_params = frozenset(
+        {
+            "name",
+            "dsp_code",
+            "sf2_path",
+            "sfz_path",
+            "root_dir",
+            "source",
+            "cache_dir",
+            "path_or_id",
+            "weights_json",
+            "ir_path",
+            "ir_name",
+            "sample_path",
+            "audio_path",
+            "wav_path",
+            "path",
+            "file_path",
+            "output_path",
+            "preset_name",
+            "description",
+            "label",
+            "tag",
+            "track_name",
+            "bus_name",
+            "soundfont",
+            "sfz_patch",
+            "patch",
+            "wavetable",
+            "wavetable_b",
+            "osc2_wavetable",
+            "text",
+            "lyrics",
+            "chord_progression",
+            "progression",
+            "chords",
+            "notes",
+            "melody",
+            "pattern_str",
+            "pattern_string",
+            "rhythm",
+            "drum_pattern",
+            "axiom",
+            "texture",
+        }
+    )
+
+    violations: list[str] = []
+    for catalog_name, catalog in (
+        ("instruments", instrument_catalog()),
+        ("effects", effect_catalog()),
+        ("midi_fx", midi_fx_catalog()),
+    ):
+        for entry_name, entry in catalog.items():
+            for field in ("parameters", "render_parameters"):
+                for param in entry.get(field) or []:
+                    if not isinstance(param, dict):
+                        continue
+                    pname = str(param.get("name", "?"))
+                    unit = param.get("unit")
+                    scale = param.get("scale")
+                    desc = param.get("description")
+                    vtype = param.get("value_type")
+                    choices = param.get("choices")
+                    if not isinstance(unit, str) or not unit.strip():
+                        violations.append(
+                            f"{catalog_name}.{entry_name}.{field}.{pname}: missing unit"
+                        )
+                    if scale not in CANONICAL_PARAM_SCALES:
+                        violations.append(
+                            f"{catalog_name}.{entry_name}.{field}.{pname}: invalid scale={scale!r}"
+                        )
+                    if not isinstance(desc, str) or not desc.strip():
+                        violations.append(
+                            f"{catalog_name}.{entry_name}.{field}.{pname}: missing description"
+                        )
+                    if (
+                        vtype == "str"
+                        and scale == "categorical"
+                        and not choices
+                        and pname not in freeform_string_params
+                        and not pname.endswith(
+                            ("_path", "_dir", "_file", "_json", "_code", "_id", "_name")
+                        )
+                    ):
+                        violations.append(
+                            f"{catalog_name}.{entry_name}.{field}.{pname}: categorical str param missing choices"
+                        )
+
+    assert not violations, (
+        f"Catalog parameter metadata violations ({len(violations)}):\n"
+        + "\n".join(violations[:30])
+    )
+
+    # Verify CLI `catalog --full` surfaces unit, scale, and description cleanly.
+    runner = CliRunner()
+    res = runner.invoke(cli_app, ["catalog", "ADelaySR", "--kind", "effects", "--full"])
+    assert res.exit_code == 0, res.output
+    assert "unit=ms" in res.output
+    assert "scale=time_ms" in res.output
+    assert "—" in res.output
+
+
+def test_task7_tokenized_search_factories_subsystems_exports_and_compact_cli() -> None:
+    """Parity tests for Task 7: tokenized search, import_path, create(), PR #203 subsystems, exports, and compact catalog --json."""
+    import importlib
+
+    import vibewhl.core as core_pkg
+    import vibewhl.core.dsp as dsp_mod
+    import vibewhl.fx as fx_pkg
+    import vibewhl.instruments as inst_pkg
+    from vibewhl.assembly.catalog import (
+        get_catalog_registry,
+        soundbank_catalog,
+        subsystem_catalog,
+    )
+
+    # 1. Tokenized AND search works across whitespace, hyphens, underscores.
+    assert "Synth" in instrument_catalog("faust supersaw")
+    assert "Synth" in instrument_catalog("faust-supersaw")
+    assert "ADelaySR" in effect_catalog("delay-ms") or "tempo_delay" in effect_catalog(
+        "tempo-delay"
+    )
+    assert soundbank_catalog("openair york")
+
+    # 2. Every instrument & effect catalog entry declares a resolvable import_path.
+    ic = instrument_catalog()
+    ec = effect_catalog()
+    for name, entry in ic.items():
+        ip = entry.get("import_path")
+        assert isinstance(ip, str) and ip.startswith("vibewhl."), (
+            f"Instrument {name} missing import_path"
+        )
+    for name, entry in ec.items():
+        ip = entry.get("import_path")
+        assert isinstance(ip, str) and ip.startswith("vibewhl."), (
+            f"Effect {name} missing import_path"
+        )
+
+    # 3. Registry create() factories work lazily.
+    inst_reg = get_instrument_registry()
+    synth = inst_reg.create("Synth", preset="supersaw")
+    assert isinstance(synth, Synth)
+    cat_reg = get_catalog_registry()
+    synth2 = cat_reg.create("Synth", kind="instrument", preset="supersaw")
+    assert isinstance(synth2, Synth)
+    fx_chain = cat_reg.create("reverb", kind="effect", room_size=0.5)
+    assert len(fx_chain.stages) == 1
+    mfx_chain = cat_reg.create("arpeggiator", kind="midi_fx")
+    assert len(mfx_chain.stages) == 1
+
+    # 4. All 5 PR #203 modules are covered in subsystem_catalog() with resolvable symbol_refs.
+    subs = subsystem_catalog()
+    for expected_sub in (
+        "modular_cv",
+        "aquanode_palettes",
+        "aquanode_presets",
+        "downspout_midi",
+    ):
+        assert expected_sub in subs, f"Missing subsystem {expected_sub}"
+    all_sub_symbols = {
+        sym for entry in subs.values() for sym in entry.get("symbols", [])
+    }
+    for mod_prefix in (
+        "vibewhl.core.aquanode_modular.",
+        "vibewhl.core.swtd_control.",
+        "vibewhl.assembly.aquanode_palettes.",
+        "vibewhl.instruments.aquanode_presets.",
+        "vibewhl.core.downspout_midi.",
+    ):
+        matched = [s for s in all_sub_symbols if s.startswith(mod_prefix)]
+        assert matched, f"No subsystem symbol_refs for {mod_prefix}"
+        for sym in matched:
+            mod_name, attr_name = sym.rsplit(".", 1)
+            assert hasattr(importlib.import_module(mod_name), attr_name), sym
+
+    # 5. Subpackage exports parity.
+    for fn_name in (
+        "apply_3band_mbc",
+        "apply_soft_clipper",
+        "apply_tape_warmth",
+        "apply_ultrasonic_lowpass",
+    ):
+        assert fn_name in fx_pkg.__all__
+        assert callable(getattr(fx_pkg, fn_name))
+    assert "Foley" in inst_pkg.__all__
+    assert "sms_synth" in inst_pkg.__all__
+    assert callable(inst_pkg.Foley)
+    assert callable(inst_pkg.sms_synth)
+    for dsp_sym in dsp_mod.__all__:
+        if not dsp_sym.startswith("_"):
+            assert dsp_sym in core_pkg.__all__, (
+                f"{dsp_sym} missing from vibewhl.core.__all__"
+            )
+
+    # 6. `vibewhl catalog --json` defaults to compact summary fields when --full and --fields omitted.
+    runner = CliRunner()
+    res_default = runner.invoke(
+        cli_app, ["catalog", "Synth", "--kind", "instruments", "--json"]
+    )
+    assert res_default.exit_code == 0, res_default.output
+    d_default = json.loads(res_default.output)
+    assert d_default["ok"] is True
+    synth_summary = d_default["instruments"]["Synth"]
+    assert "preset_count" in synth_summary
+    assert "parameter_count" in synth_summary
+    assert "parameters" not in synth_summary
+    assert synth_summary["import_path"] == "vibewhl.instruments.Synth"
+
+    res_full = runner.invoke(
+        cli_app, ["catalog", "Synth", "--kind", "instruments", "--json", "--full"]
+    )
+    assert res_full.exit_code == 0, res_full.output
+    d_full = json.loads(res_full.output)
+    assert "parameters" in d_full["instruments"]["Synth"]

@@ -1682,3 +1682,112 @@ def test_dawproject_records_dropped_interchange_issue_for_custom_midi_fx(
         issue.item == "keys_clip_0_midi_fx" and "custom_clip_fn" in issue.detail
         for issue in midi_fx_drops
     )
+
+
+def test_midi_fx_rack_session_integration_validate_strips_and_inspect(
+    tmp_path: Path,
+) -> None:
+    from vibewhl import NoteEvent, Pattern
+    from vibewhl.assembly.session import Session
+    from vibewhl.core.midi_fx import MidiFXChain
+    from vibewhl.core.midi_fx_rack import MidiFXRack
+    from vibewhl.core.playlist import PatternClip
+    from vibewhl.core.validation import ValidationReport
+    from vibewhl.instruments.faust_synths import Synth
+
+    # 1. ValidationReport.extend accepts ValidationReport directly
+    r1 = ValidationReport()
+    r2 = ValidationReport()
+    r2.add_error(code="test_err", location="loc", message="boom")
+    r1.extend(r2)
+    assert len(r1.errors) == 1
+    assert r1.errors[0].code == "test_err"
+
+    # 2. Session.validate() handles valid & invalid MidiFXRack on tracks and clips
+    rack = MidiFXRack(name="split_rack")
+    rack.add_chain(
+        "low",
+        MidiFXChain().pitch_transpose(semitones=12),
+        low_note=0,
+        high_note=59,
+    )
+    rack.add_chain(
+        "high",
+        MidiFXChain().strum(spread_beats=0.05),
+        low_note=60,
+        high_note=127,
+    )
+    clip_rack = MidiFXRack(name="clip_rack")
+    clip_rack.add_chain("arp_layer", MidiFXChain().strum(spread_beats=0.05))
+
+    pat = Pattern(
+        notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100)],
+        name="p1",
+    )
+    sess = Session(bpm=120.0, bars=1)
+    sess.add_track("keys", instrument=Synth("epiano"), midi_fx=rack)
+    sess.add_clip("keys", PatternClip(pattern=pat, start_beat=0.0, midi_fx=clip_rack))
+    report = sess.validate()
+    assert report.ok, report.summary()
+
+    # Invalid MidiFXRack propagates errors cleanly
+    bad_rack = MidiFXRack(name="bad_rack")
+    bad_rack.add_chain("broken", MidiFXChain(), low_note=80, high_note=40)
+    sess.tracks["keys"].midi_fx = bad_rack
+    bad_report = sess.validate()
+    assert not bad_report.ok
+    assert any(i.code == "invalid_midi_fx_rack_zone" for i in bad_report.errors)
+
+    # Invalid type error hints mention both MidiFXChain and MidiFXRack
+    sess.tracks["keys"].midi_fx = "not_a_rack"  # type: ignore[assignment]
+    type_report = sess.validate()
+    assert any(
+        i.code == "invalid_track_midi_fx"
+        and "MidiFXChain" in i.hint
+        and "MidiFXRack" in i.hint
+        for i in type_report.errors
+    )
+
+    # Restore valid rack and verify inspect / inspect_text / compact inspect
+    sess.tracks["keys"].midi_fx = rack
+    info = sess.inspect()
+    keys_info = info["tracks"]["keys"]
+    assert keys_info["midi_fx_stages"] == ["low:pitch_transpose", "high:strum"]
+    assert len(keys_info["midi_fx_stage_details"]) == 2
+    assert keys_info["midi_fx_stage_details"][0]["kind"] == "midi_fx_rack_chain"
+    assert keys_info["midi_fx_rack"]["name"] == "split_rack"
+    assert len(keys_info["midi_fx_rack"]["chains"]) == 2
+
+    compact = sess.inspect(compact=True)
+    assert compact["tracks"]["keys"]["midi_fx_rack"]["name"] == "split_rack"
+    assert compact["tracks"]["keys"]["midi_fx_rack"]["chains"] == ["low", "high"]
+    assert "MidiFXRack(split_rack, chains=2)" in sess.inspect_text()
+
+    # 3. save_channel_strip / apply_channel_strip round-trip for MidiFXRack
+    strip_path = tmp_path / "keys_rack.strip.json"
+    strip_preset = sess.save_channel_strip("keys", path=strip_path)
+    assert strip_preset.kind == "channel_strip"
+    assert isinstance(strip_preset.params.get("midi_fx_rack_preset"), dict)
+
+    sess2 = Session(bpm=120.0, bars=1)
+    sess2.add_track("keys", instrument=Synth("epiano"))
+    sess2.apply_channel_strip("keys", strip_path)
+    restored = sess2.tracks["keys"].midi_fx
+    assert isinstance(restored, MidiFXRack)
+    assert restored.name == "split_rack"
+    assert [c.name for c in restored.chains] == ["low", "high"]
+
+    # 4. Backward compatibility with flat MidiFXChain channel strip
+    sess_flat = Session(bpm=120.0, bars=1)
+    sess_flat.add_track(
+        "lead",
+        instrument=Synth("epiano"),
+        midi_fx=MidiFXChain().pitch_transpose(semitones=7),
+    )
+    flat_preset = sess_flat.save_channel_strip("lead")
+    assert flat_preset.params.get("midi_fx_rack_preset") is None
+    sess_flat2 = Session(bpm=120.0, bars=1)
+    sess_flat2.add_track("lead", instrument=Synth("epiano"))
+    sess_flat2.apply_channel_strip("lead", flat_preset)
+    assert isinstance(sess_flat2.tracks["lead"].midi_fx, MidiFXChain)
+    assert len(sess_flat2.tracks["lead"].midi_fx) == 1

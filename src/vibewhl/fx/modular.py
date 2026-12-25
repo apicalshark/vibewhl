@@ -1132,6 +1132,21 @@ class FrequencySplitFX:
         seen.add(id(self))
         return any(object_uses_dawdreamer(ch, seen) for ch in self._chains)
 
+    def freeze_payload(self) -> dict[str, Any]:
+        """Return deterministic state for track freeze fingerprinting."""
+        return {
+            "type": f"{type(self).__module__}.{type(self).__qualname__}",
+            "crossovers": [float(f) for f in self._crossovers],
+            "chains": list(self._chains),
+            "weights": [float(w) for w in self._weights],
+            "mutes": [bool(m) for m in self._mutes],
+            "solos": [bool(s) for s in self._solos],
+            "linear_phase": bool(self._linear_phase),
+            "width_oct": float(self._width_oct),
+            "enabled": bool(self._enabled),
+            "mix": float(self._mix),
+        }
+
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
         return self.process(buf)
 
@@ -1201,6 +1216,18 @@ class MidSideFX:
         return object_uses_dawdreamer(self._mid_chain, seen) or object_uses_dawdreamer(
             self._side_chain, seen
         )
+
+    def freeze_payload(self) -> dict[str, Any]:
+        """Return deterministic state for track freeze fingerprinting."""
+        return {
+            "type": f"{type(self).__module__}.{type(self).__qualname__}",
+            "mid_chain": self._mid_chain,
+            "side_chain": self._side_chain,
+            "mid_gain_db": float(self._mid_gain_db),
+            "side_gain_db": float(self._side_gain_db),
+            "enabled": bool(self._enabled),
+            "mix": float(self._mix),
+        }
 
     @property
     def mid_gain_db(self) -> float:

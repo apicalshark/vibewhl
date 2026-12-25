@@ -25,6 +25,7 @@ from vibewhl.core.buffer import CHANNELS, SAMPLE_RATE, AudioBuffer, validate_m4a
 from vibewhl.core.dither import DitherMode, StreamingDitherer
 from vibewhl.core.errors import (
     AssetNotFoundError,
+    CorruptAudioError,
     DSPExecutionError,
     ParameterValidationError,
 )
@@ -40,14 +41,20 @@ _LOSSLESS_STREAM_FORMATS: frozenset[ExportFormat] = frozenset(
 _VALID_SOXR_QUALITIES: frozenset[str] = frozenset({"QQ", "LQ", "MQ", "HQ", "VHQ"})
 _VALID_CLIP_GUARDS: frozenset[str] = frozenset({"warn", "raise", "none"})
 
+_NATIVE_AUDIO_EXTENSIONS: frozenset[str] = frozenset(
+    {".wav", ".mp3", ".flac", ".ogg", ".aiff", ".aif"}
+)
 _FFMPEG_FALLBACK_EXTENSIONS: frozenset[str] = frozenset({".m4a", ".aac", ".mp4"})
 _BYTES_PER_F32_STEREO_FRAME: int = CHANNELS * 4
 
 
 def _is_m4a_or_aac_file(path: Path) -> bool:
     """Return True if ``path`` looks like an M4A/MP4/AAC container by extension or magic bytes."""
-    if path.suffix.lower() in _FFMPEG_FALLBACK_EXTENSIONS:
+    suffix = path.suffix.lower()
+    if suffix in _FFMPEG_FALLBACK_EXTENSIONS:
         return True
+    if suffix in _NATIVE_AUDIO_EXTENSIONS:
+        return False
     try:
         with path.open("rb") as fh:
             header = fh.read(12)
@@ -55,7 +62,14 @@ def _is_m4a_or_aac_file(path: Path) -> bool:
         return False
     if len(header) >= 8 and header[4:8] == b"ftyp":
         return True
-    return len(header) >= 2 and header[0] == 0xFF and (header[1] & 0xF0) == 0xF0
+    # ADTS AAC sync word has 0xFFF prefix and layer bits (header[1] & 0x06) == 0;
+    # MPEG Layer I/II/III (e.g. MP3) has (header[1] & 0x06) != 0.
+    return (
+        len(header) >= 2
+        and header[0] == 0xFF
+        and (header[1] & 0xF0) == 0xF0
+        and (header[1] & 0x06) == 0
+    )
 
 
 def _normalize_channels(arr: np.ndarray) -> np.ndarray:
@@ -125,9 +139,16 @@ class AudioStreamReader:
 
         try:
             raw_file = pb_io.AudioFile(str(self._path), "r")
-        except Exception:
+        except Exception as exc:
             if not _is_m4a_or_aac_file(self._path):
-                raise
+                raise CorruptAudioError(
+                    f"Failed to open/decode audio file '{self._path}': {exc}",
+                    path=str(self._path),
+                    hint=(
+                        "Verify the file is a valid, uncorrupted WAV/FLAC/MP3/OGG/AIFF "
+                        "audio file or re-export it."
+                    ),
+                ) from exc
             self._open_ffmpeg_pipe()
             return
 

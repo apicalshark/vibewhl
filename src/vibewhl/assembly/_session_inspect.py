@@ -14,6 +14,7 @@ from vibewhl.assembly._session_models import (
     Track,
 )
 from vibewhl.core.midi_fx import MidiFXChain
+from vibewhl.core.midi_fx_rack import MidiFXRack
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import _PARAM_ALIASES, FXChain
 from vibewhl.fx.modular import _is_chain_like_param
@@ -32,30 +33,12 @@ class _SessionInspectMixin(_SessionMixinHost):
         if isinstance(sends, Mapping):
             out: dict[str, Any] = {}
             for key, val in sends.items():
-                if isinstance(val, SendRoute):
-                    entry: dict[str, Any] = {
-                        "target": val.target or str(key),
-                        "gain_db": val.gain_db,
-                        "pre_fader": val.pre_fader,
-                        "tap": val.tap
-                        or ("pre_fader" if val.pre_fader else "post_fader"),
-                        "mute": bool(val.mute),
-                        "sidechain_only": val.sidechain_only,
-                        "pan": val.pan,
-                    }
-                    if getattr(val, "pan_mode", "balance") != "balance":
-                        entry["pan_mode"] = val.pan_mode
-                    if getattr(val, "pan_law", None) is not None:
-                        entry["pan_law"] = val.pan_law
-                    if getattr(val, "pan_l", None) is not None:
-                        entry["pan_l"] = val.pan_l
-                    if getattr(val, "pan_r", None) is not None:
-                        entry["pan_r"] = val.pan_r
-                    out[str(key)] = entry
-                elif hasattr(val, "target") and hasattr(val, "gain_db"):
+                if isinstance(val, SendRoute) or (
+                    hasattr(val, "target") and hasattr(val, "gain_db")
+                ):
                     pf = bool(getattr(val, "pre_fader", False))
-                    entry = {
-                        "target": str(val.target),
+                    entry: dict[str, Any] = {
+                        "target": str(val.target) if val.target else str(key),
                         "gain_db": float(val.gain_db),
                         "pre_fader": pf,
                         "tap": getattr(val, "tap", None)
@@ -220,8 +203,14 @@ class _SessionInspectMixin(_SessionMixinHost):
         fx_labels = fx_fmt(t["fx_stages"], t.get("fx_stage_details", []))
         fx_s = f" fx={fx_labels}" if fx_labels else ""
         tuning_s = f" tuning={t['tuning']}" if t.get("tuning") else ""
-        mfx = fx_fmt(t.get("midi_fx_stages", []), t.get("midi_fx_stage_details", []))
-        mfx_s = f" midi_fx={mfx}" if mfx else ""
+        mfx_rack = t.get("midi_fx_rack")
+        if isinstance(mfx_rack, Mapping):
+            mfx_s = f" midi_fx=MidiFXRack({mfx_rack.get('name', 'rack')}, chains={len(mfx_rack.get('chains', []))})"
+        else:
+            mfx = fx_fmt(
+                t.get("midi_fx_stages", []), t.get("midi_fx_stage_details", [])
+            )
+            mfx_s = f" midi_fx={mfx}" if mfx else ""
         pan_s = cls._format_pan_text(t)
         key_s = (
             f" follow_key({t.get('key_mode', 'transpose')})"
@@ -327,9 +316,18 @@ class _SessionInspectMixin(_SessionMixinHost):
         return type(value).__name__
 
     @staticmethod
-    def _fx_stage_names(chain: FXChain | MidiFXChain | None) -> list[str]:
+    def _fx_stage_names(chain: FXChain | MidiFXChain | MidiFXRack | None) -> list[str]:
         if chain is None:
             return []
+        if isinstance(chain, MidiFXRack):
+            rack_names: list[str] = []
+            for c in chain.chains:
+                sub = _SessionInspectMixin._fx_stage_names(c.midi_fx)
+                if sub:
+                    rack_names.extend(f"{c.name}:{s}" for s in sub)
+                else:
+                    rack_names.append(c.name)
+            return rack_names or [f"MidiFXRack({chain.name})"]
         names: list[str] = []
         for stage in getattr(chain, "_stages", []):
             nm = getattr(stage, "name", None)
@@ -403,9 +401,26 @@ class _SessionInspectMixin(_SessionMixinHost):
         ]
 
     @classmethod
-    def _midi_fx_stage_details(cls, chain: MidiFXChain | None) -> list[dict[str, Any]]:
+    def _midi_fx_stage_details(
+        cls, chain: MidiFXChain | MidiFXRack | None
+    ) -> list[dict[str, Any]]:
         if chain is None:
             return []
+        if isinstance(chain, MidiFXRack):
+            return [
+                {
+                    "kind": "midi_fx_rack_chain",
+                    "rack": chain.name,
+                    "name": c.name,
+                    "enabled": bool(c.enabled),
+                    "low_note": int(c.low_note),
+                    "high_note": int(c.high_note),
+                    "low_vel": int(c.low_vel),
+                    "high_vel": int(c.high_vel),
+                    "stages": cls._midi_fx_stage_details(c.midi_fx),
+                }
+                for c in chain.chains
+            ]
         inspect_fn = getattr(chain, "inspect", None)
         if callable(inspect_fn):
             raw = inspect_fn()
@@ -689,6 +704,13 @@ class _SessionInspectMixin(_SessionMixinHost):
                 ct["fx_stages"] = t["fx_stages"]
             if t.get("midi_fx_stages"):
                 ct["midi_fx_stages"] = t["midi_fx_stages"]
+            if isinstance(t.get("midi_fx_rack"), Mapping):
+                ct["midi_fx_rack"] = {
+                    "name": t["midi_fx_rack"].get("name"),
+                    "chains": [
+                        c.get("name") for c in t["midi_fx_rack"].get("chains", [])
+                    ],
+                }
             if t.get("sends"):
                 ct["sends"] = {
                     k: (v["gain_db"] if isinstance(v, Mapping) else v)

@@ -59,6 +59,16 @@ class ParallelFX:
         seen.add(id(self))
         return any(object_uses_dawdreamer(ch, seen) for ch in self.chains)
 
+    def freeze_payload(self) -> dict[str, Any]:
+        """Return deterministic state for track freeze fingerprinting."""
+        return {
+            "type": f"{type(self).__module__}.{type(self).__qualname__}",
+            "chains": list(self.chains),
+            "weights": [float(w) for w in self.weights],
+            "enabled": bool(self.enabled),
+            "mix": float(self.mix),
+        }
+
     def validate(self, *, location: str = "parallel") -> list[ValidationIssue]:
         """Preflight-validate parallel branch chains, weights, and mix without DSP."""
         issues: list[ValidationIssue] = []

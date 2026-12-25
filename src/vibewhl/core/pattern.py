@@ -192,6 +192,63 @@ class Pattern:
         """Deep copy (notes, lanes, and name) -- placements that own their notes use this."""
         return copy.deepcopy(self)
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this pattern and its nested events to a JSON-safe dictionary."""
+        return {
+            "name": str(self.name),
+            "length_beats": (
+                float(self.length_beats) if self.length_beats is not None else None
+            ),
+            "notes": [n.model_dump() for n in self.notes],
+            "cc_events": [e.model_dump() for e in self.cc_events],
+            "pitch_bends": [e.model_dump() for e in self.pitch_bends],
+            "tracks": {
+                str(tname): [n.model_dump() for n in lane]
+                for tname, lane in self.tracks.items()
+            },
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Pattern:
+        """Reconstruct a :class:`Pattern` from a serialized dictionary."""
+        notes = [
+            n if isinstance(n, NoteEvent) else NoteEvent.model_validate(n)
+            for n in (data.get("notes") or [])
+        ]
+        cc_events = [
+            e if isinstance(e, CCEvent) else CCEvent.model_validate(e)
+            for e in (data.get("cc_events") or [])
+        ]
+        pitch_bends = [
+            e if isinstance(e, PitchBendEvent) else PitchBendEvent.model_validate(e)
+            for e in (data.get("pitch_bends") or [])
+        ]
+        raw_tracks = data.get("tracks") or {}
+        tracks: dict[str, list[NoteEvent]] = {
+            str(tname): [
+                n if isinstance(n, NoteEvent) else NoteEvent.model_validate(n)
+                for n in (lane or [])
+            ]
+            for tname, lane in raw_tracks.items()
+        }
+        raw_len = data.get("length_beats")
+        return cls(
+            notes=notes,
+            name=str(data.get("name", "")),
+            cc_events=cc_events,
+            pitch_bends=pitch_bends,
+            length_beats=float(raw_len) if raw_len is not None else None,
+            tracks=tracks,
+        )
+
+    def to_json(self, *, compact: bool = False) -> str:
+        """Serialize this pattern to a JSON string."""
+        import json
+
+        if compact:
+            return json.dumps(self.to_dict(), separators=(",", ":"), allow_nan=False)
+        return json.dumps(self.to_dict(), indent=2, allow_nan=False)
+
     # -- builders ---------------------------------------------------------
     def add_note(
         self,

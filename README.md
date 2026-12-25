@@ -159,6 +159,9 @@ vibewhl import-rpp my_track.rpp -o imported_rpp.json
 vibewhl convert my_track/outputs/mix.wav my_track/outputs/mix.flac
 vibewhl master my_track/outputs/mix.wav my_track/outputs/mastered.wav --preset spotify
 vibewhl transcribe my_track/outputs/mix.wav my_track/outputs/melody.mid --mode melody
+vibewhl extract-groove my_track/outputs/mix.wav --json
+vibewhl warp my_track/outputs/mix.wav -o my_track/outputs/warped.wav --source-bpm 120 --target-bpm 126 --mode complex
+vibewhl reverse-engineer my_track/outputs/mix.wav --json
 vibewhl import-midi my_track/outputs/melody.mid --json
 vibewhl export-midi my_track/song.py my_track/outputs/song.mid
 vibewhl export-score my_track/outputs/melody.mid my_track/outputs/song.musicxml

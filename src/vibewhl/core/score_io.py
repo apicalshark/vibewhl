@@ -22,6 +22,11 @@ from vibewhl.core._archive_security import (
     read_zip_member_bounded,
     validate_zip_member_path,
 )
+from vibewhl.core.errors import (
+    AssetNotFoundError,
+    ParameterValidationError,
+    TypeValidationError,
+)
 from vibewhl.core.interchange import InterchangeReport
 from vibewhl.core.midi_io import KeySignatureEvent, MidiData
 from vibewhl.core.pattern import Pattern
@@ -633,7 +638,7 @@ def _coerce_score_data(
             title=title,
             composer=composer,
         )
-    raise TypeError(
+    raise TypeValidationError(
         f"Expected ScoreData, MidiData, Pattern, or Mapping[str, Pattern], got {type(source).__name__}"
     )
 
@@ -1061,18 +1066,18 @@ def _read_mxl_root_xml(path: Path) -> bytes:
     try:
         zf = zipfile.ZipFile(path, "r")
     except (zipfile.BadZipFile, OSError) as exc:
-        raise ValueError(
+        raise ParameterValidationError(
             f"Invalid or unreadable .mxl archive {str(path)!r}: {exc}"
         ) from exc
 
     with zf:
         infos = zf.infolist()
         if len(infos) > _MAX_MXL_MEMBERS:
-            raise ValueError(
+            raise ParameterValidationError(
                 f".mxl archive exceeds maximum member count ({len(infos)} > {_MAX_MXL_MEMBERS})."
             )
         if not infos:
-            raise ValueError(f".mxl archive {str(path)!r} is empty.")
+            raise ParameterValidationError(f".mxl archive {str(path)!r} is empty.")
 
         by_path: dict[str, zipfile.ZipInfo] = {}
         cumulative_declared = 0
@@ -1081,12 +1086,12 @@ def _read_mxl_root_xml(path: Path) -> bytes:
                 continue
             canon = _validate_zip_member_path(info.filename)
             if stat.S_ISLNK(info.external_attr >> 16):
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Symlink entry rejected in .mxl archive: {info.filename!r}"
                 )
             cumulative_declared += info.file_size
             if cumulative_declared > _MAX_MXL_TOTAL_BYTES:
-                raise ValueError(
+                raise ParameterValidationError(
                     f".mxl archive cumulative uncompressed size exceeds limit "
                     f"({_MAX_MXL_TOTAL_BYTES} bytes)."
                 )
@@ -1113,7 +1118,7 @@ def _read_mxl_root_xml(path: Path) -> bytes:
                         rootfile_path = _validate_zip_member_path(fp)
                         break
             if rootfile_path is None:
-                raise ValueError(
+                raise ParameterValidationError(
                     "META-INF/container.xml does not declare a <rootfile full-path='...'>."
                 )
         else:
@@ -1126,13 +1131,13 @@ def _read_mxl_root_xml(path: Path) -> bytes:
             if len(xml_candidates) == 1:
                 rootfile_path = xml_candidates[0]
             else:
-                raise ValueError(
+                raise ParameterValidationError(
                     "Missing META-INF/container.xml and unable to uniquely identify MusicXML rootfile."
                 )
 
         root_info = by_path.get(rootfile_path)
         if root_info is None:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Declared .mxl rootfile {rootfile_path!r} not found in archive."
             )
         return _read_zip_member_bounded(
@@ -1179,7 +1184,7 @@ def parse_musicxml(
 
     root_tag = _local_tag(root.tag)
     if root_tag != "score-partwise":
-        raise ValueError(
+        raise ParameterValidationError(
             f"Unsupported MusicXML root element <{root_tag}>; expected <score-partwise>."
         )
 
@@ -1244,7 +1249,7 @@ def parse_musicxml(
 
     part_elements = _children(root, "part")
     if not part_elements:
-        raise ValueError("MusicXML document contains no <part> elements.")
+        raise ParameterValidationError("MusicXML document contains no <part> elements.")
 
     for p_idx, part_el in enumerate(part_elements):
         pid = part_el.attrib.get("id", f"P{p_idx + 1}")
@@ -2027,7 +2032,7 @@ def import_musicxml(
     """Import an uncompressed ``.musicxml``/``.xml`` or compressed ``.mxl`` file."""
     p = Path(path)
     if not p.is_file():
-        raise FileNotFoundError(f"Score file not found: {str(p)!r}")
+        raise AssetNotFoundError(f"Score file not found: {str(p)!r}")
     if p.suffix.lower() == ".mxl":
         xml_bytes = _read_mxl_root_xml(p)
         return parse_musicxml(
@@ -3016,7 +3021,7 @@ def import_abc(path: Path | str) -> tuple[ScoreData, InterchangeReport]:
     """Import an ABC notation ``.abc`` file into ``(ScoreData, InterchangeReport)``."""
     p = Path(path)
     if not p.is_file():
-        raise FileNotFoundError(f"ABC score file not found: {str(p)!r}")
+        raise AssetNotFoundError(f"ABC score file not found: {str(p)!r}")
     text = p.read_text(encoding="utf-8")
     return parse_abc(text)
 
@@ -3813,7 +3818,7 @@ def import_score(path: Path | str) -> tuple[ScoreData, InterchangeReport]:
         return import_lilypond(p)
     if suffix in (".mscz", ".mscx"):
         return import_musescore(p)
-    raise ValueError(
+    raise ParameterValidationError(
         f"Unsupported score file extension {suffix!r}; expected .musicxml, .xml, .mxl, .abc, .ly, .mscz, or .mscx."
     )
 
@@ -3863,6 +3868,6 @@ def export_score(
             title=title,
             composer=composer,
         )
-    raise ValueError(
+    raise ParameterValidationError(
         f"Unsupported score file extension {suffix!r}; expected .musicxml, .xml, .mxl, .abc, or .ly."
     )

@@ -458,9 +458,18 @@ def test_g7_cli_dry_run_paths_corrupt_midi_and_mutating_guards(tmp_path: Path) -
 
 
 def test_g8_cli_discovery_json_dedup_pagination_fields_and_compact() -> None:
-    # Default catalog --json caps render_drumsynth inline presets & deduplicates render_parameters
+    # Default catalog --json emits compact summary fields; --fields without --full caps presets & deduplicates render_parameters
     res_cat = runner.invoke(
-        cli_app, ["catalog", "--kind", "instruments", "--json", "--compact"]
+        cli_app,
+        [
+            "catalog",
+            "--kind",
+            "instruments",
+            "--fields",
+            "presets,preset_count,presets_truncated,render_parameters",
+            "--json",
+            "--compact",
+        ],
     )
     assert res_cat.exit_code == 0, res_cat.output
     lines = [ln for ln in res_cat.stdout.splitlines() if ln.strip()]

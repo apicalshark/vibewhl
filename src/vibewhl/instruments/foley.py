@@ -823,3 +823,17 @@ def render_foley(kind: str, **kwargs: Any) -> AudioBuffer:
         valid = ", ".join(sorted(FOLEY_PRESETS))
         raise ValueError(f"Unknown foley/SFX kind '{kind}'. Available: {valid}")
     return FOLEY_PRESETS[kind](**kwargs)
+
+
+class Foley:
+    """Namespace facade for procedural foley one-shots (``Foley.render(kind, **kwargs)``)."""
+
+    PRESETS = FOLEY_PRESETS
+
+    @classmethod
+    def render(cls, kind: str, **kwargs: Any) -> AudioBuffer:
+        """Render a named procedural foley clip."""
+        return render_foley(kind, **kwargs)
+
+    def __call__(self, kind: str, **kwargs: Any) -> AudioBuffer:
+        return render_foley(kind, **kwargs)
