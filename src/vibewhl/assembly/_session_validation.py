@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import ValidationError as PydanticValidationError
 
+import vibewhl.assembly._session_validation_helpers as _val_h
 from vibewhl.assembly._render_plan import validate_session_preflight_fields
 from vibewhl.assembly._session_freeze import (
     timeline_signature,
@@ -15,15 +16,6 @@ from vibewhl.assembly._session_models import (
     MixVariant,
     ModulationRoute,
     _normalize_sends,
-)
-from vibewhl.assembly._session_validation_helpers import (
-    validate_audio_clips_helper,
-    validate_channel_delays_and_offsets_helper,
-    validate_control_room_helper,
-    validate_export_options_helper,
-    validate_link_groups_helper,
-    validate_session_mix_params_helper,
-    validate_take_lanes,
 )
 from vibewhl.core._dag import topological_sort_with_cycle
 from vibewhl.core.analysis import CurveMode
@@ -210,9 +202,9 @@ class _SessionValidationMixin(_SessionMixinHost):
         from vibewhl.assembly._session_mix_helpers import validate_session_tuning
 
         validate_session_tuning(report, self.tuning)
-        validate_session_mix_params_helper(self, report)
-        validate_channel_delays_and_offsets_helper(self, report)
-        validate_control_room_helper(self, report)
+        _val_h.validate_session_mix_params_helper(self, report)
+        _val_h.validate_channel_delays_and_offsets_helper(self, report)
+        _val_h.validate_control_room_helper(self, report)
 
         non_aux_buses = sorted(name for name, b in self.buses.items() if not b.is_aux)
         all_buses = sorted(self.buses.keys())
@@ -283,7 +275,7 @@ class _SessionValidationMixin(_SessionMixinHost):
                     )
 
             clips = self._merged_clips(track)
-            validate_audio_clips_helper(name, clips, report)
+            _val_h.validate_audio_clips_helper(name, clips, report)
             live_pattern_clips = [
                 c
                 for c in clips
@@ -484,7 +476,7 @@ class _SessionValidationMixin(_SessionMixinHost):
         valid_sc_names = ", ".join(sc_candidates) or "(none)"
 
         # 3b. MixLinkGroup member validation
-        validate_link_groups_helper(
+        _val_h.validate_link_groups_helper(
             self.link_groups,
             self.tracks,
             self.buses,
@@ -761,7 +753,7 @@ class _SessionValidationMixin(_SessionMixinHost):
                 )
 
         # 6b. Unified Track/Bus/Sidechain/Modulator DAG cycle check
-        validate_take_lanes(
+        _val_h.validate_take_lanes(
             self.playlist,
             report,
             track_names=self.tracks.keys(),
@@ -781,7 +773,7 @@ class _SessionValidationMixin(_SessionMixinHost):
                     )
 
         # 7. Export, WAV, curve, metadata, and M4A / ffmpeg preflight
-        validate_export_options_helper(
+        _val_h.validate_export_options_helper(
             report,
             clip_guard=clip_guard,
             dither=dither,

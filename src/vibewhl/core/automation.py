@@ -264,8 +264,8 @@ class AutomationLane:
         out_flat = out.reshape(-1)
         x_flat = x_pos.reshape(-1)
         last_curve = seg_specs[-1][0]
-        y_first = np.float32(ys[0])
-        y_last = np.float32(ys[-1])
+        y_first = float(ys[0])
+        y_last = float(ys[-1])
         x_first = float(xs[0])
         x_last = float(xs[-1])
         step_last = last_curve == "step" and xs[-1] > xs[-2]
@@ -276,13 +276,11 @@ class AutomationLane:
             idx = np.clip(np.searchsorted(xs, xc, side="right") - 1, 0, len(xs) - 2)
             x0 = xs[idx]
             x1 = xs[idx + 1]
-            y0_c = ys[idx].astype(np.float32)
-            y1_c = ys[idx + 1].astype(np.float32)
+            y0_c = ys[idx]
+            y1_c = ys[idx + 1]
             dx = x1 - x0
             safe_dx = np.where(dx > 0.0, dx, 1.0)
-            t = np.where(dx > 0.0, np.clip((xc - x0) / safe_dx, 0.0, 1.0), 0.0).astype(
-                np.float32
-            )
+            t = np.where(dx > 0.0, np.clip((xc - x0) / safe_dx, 0.0, 1.0), 0.0)
             dx_pos = dx > 0.0
 
             if len(unique_specs) == 1:
@@ -290,7 +288,7 @@ class AutomationLane:
                 vals = _eval_segment_values(t, y0_c, y1_c, spec_curve, spec_tension)
                 chunk_out = np.where(dx_pos, vals, y0_c)
             else:
-                chunk_out = np.empty(c1 - c0, dtype=np.float32)
+                chunk_out = np.empty(c1 - c0, dtype=np.float64)
                 for (spec_curve, spec_tension), seg_indices in spec_groups.items():
                     mask = np.isin(idx, seg_indices)
                     if not np.any(mask):
@@ -305,7 +303,7 @@ class AutomationLane:
                 chunk_out[xc >= x_last] = y_last
             else:
                 chunk_out[xc > x_last] = y_last
-            out_flat[c0:c1] = chunk_out
+            out_flat[c0:c1] = chunk_out.astype(np.float32)
 
         return out
 
@@ -380,12 +378,10 @@ class AutomationLane:
                 inv_span = 1.0 / (x1 - x0)
                 for c0 in range(i0, i1, _AUTOMATION_CHUNK_FRAMES):
                     c1 = min(i1, c0 + _AUTOMATION_CHUNK_FRAMES)
-                    t_chunk = (
-                        (np.arange(c0, c1, dtype=np.float64) - x0) * inv_span
-                    ).astype(np.float32)
+                    t_chunk = (np.arange(c0, c1, dtype=np.float64) - x0) * inv_span
                     out[c0:c1] = _eval_segment_values(
                         t_chunk, y0, y1, seg_curve, seg_tension
-                    )
+                    ).astype(np.float32)
 
         return out
 
