@@ -28,8 +28,8 @@ def _tone_buffer(
     return AudioBuffer(np.stack([sig, sig], axis=0))
 
 
-def test_freeze_cache_version_is_4() -> None:
-    assert FREEZE_CACHE_VERSION == 4
+def test_freeze_cache_version_is_5() -> None:
+    assert FREEZE_CACHE_VERSION == 5
 
 
 def test_serialize_clip_pattern_clip_and_expression_fields() -> None:

@@ -307,53 +307,24 @@ def upward_compressor(
     return AudioBuffer(out.astype(np.float32))
 
 
-def adaptive_maximizer(
-    buf: AudioBuffer,
+def _maximizer_limit_core(
+    x: np.ndarray,
     *,
-    threshold_db: float = -1.0,
-    ceiling_db: float = -1.0,
-    release_ms: float = 80.0,
-    lookahead_ms: float = 4.0,
-    character: Literal["transparent", "punchy", "modern"] = "transparent",
-    transient_emphasis: float = 0.0,
-    true_peak: bool = True,
-    stereo_link: float = 1.0,
-) -> AudioBuffer:
-    """Lookahead adaptive brickwall maximizer with program-dependent dual-stage release."""
+    sr: int,
+    ceil_lin: float,
+    release_ms: float,
+    lookahead_ms: float,
+    char: str,
+    link: float,
+) -> np.ndarray:
+    """Stereo lookahead dual-stage release brickwall limiter core at sample rate ``sr``."""
     from scipy.ndimage import maximum_filter1d
 
-    char = str(character).strip().lower()
-    if char not in MAXIMIZER_CHARACTERS:
-        raise ValueError(
-            f"maximizer character must be one of {sorted(MAXIMIZER_CHARACTERS)}, got {character!r}"
-        )
-    if buf.num_samples == 0:
-        return AudioBuffer.silence(0)
+    n = x.shape[1]
+    if n == 0:
+        return x.copy()
+    la_samples = max(1, round(float(np.clip(lookahead_ms, 0.5, 20.0)) * 1e-3 * sr))
 
-    n = buf.num_samples
-    x = buf.data.astype(np.float64)
-    drive_db = float(ceiling_db) - float(threshold_db)
-    if drive_db > 0.0:
-        x = x * (10.0 ** (drive_db / 20.0))
-
-    ceil_lin = float(10.0 ** (float(ceiling_db) / 20.0))
-    la_samples = max(
-        1, round(float(np.clip(lookahead_ms, 0.5, 20.0)) * 1e-3 * SAMPLE_RATE)
-    )
-
-    # Optional transient emphasis before limiting
-    te = float(np.clip(transient_emphasis, 0.0, 1.0))
-    if te > 1e-6:
-        fast_env = maximum_filter1d(
-            np.maximum(np.abs(x[0]), np.abs(x[1])), size=min(n, 48)
-        )
-        slow_env = maximum_filter1d(
-            np.maximum(np.abs(x[0]), np.abs(x[1])), size=min(n, 480)
-        )
-        crest = np.clip((fast_env - slow_env) / np.maximum(slow_env, 1e-6), 0.0, 2.0)
-        x = x * (1.0 + 0.35 * te * crest)[np.newaxis, :]
-
-    link = float(np.clip(stereo_link, 0.0, 1.0))
     al = np.abs(x[0])
     ar = np.abs(x[1])
     linked_abs = np.maximum(al, ar)
@@ -368,13 +339,13 @@ def adaptive_maximizer(
     # Character-tuned dual-stage release constants
     rel_scale = {"transparent": 1.0, "punchy": 0.55, "modern": 0.75}[char]
     eff_rel_ms = max(5.0, float(release_ms) * rel_scale)
-    hop = 16
+    hop = max(16, round(16 * (sr / float(SAMPLE_RATE))))
     n_blocks = (n + hop - 1) // hop
     pad = n_blocks * hop - n
-    dt = hop / float(SAMPLE_RATE)
+    dt = hop / float(sr)
     fast_rel = float(np.exp(-dt / (eff_rel_ms * 0.35 * 1e-3)))
     slow_rel = float(np.exp(-dt / (eff_rel_ms * 2.2 * 1e-3)))
-    att_c = float(np.exp(-dt / max(1e-5, la_samples / float(SAMPLE_RATE) * 0.5)))
+    att_c = float(np.exp(-dt / max(1e-5, la_samples / float(sr) * 0.5)))
 
     out = np.empty_like(x)
     centers = (np.arange(n_blocks, dtype=np.float64) + 0.5) * hop
@@ -406,16 +377,98 @@ def adaptive_maximizer(
             g_blk[i] = min(tgt, 0.7 * g_fast + 0.3 * g_slow)
 
         gain_ch = np.interp(idx_arr, centers, g_blk)
-        # Hard instantaneous safety cap so sample peaks never exceed ceiling
+        # Hard instantaneous safety cap at the active processing rate
         inst_cap = np.minimum(1.0, ceil_lin / np.maximum(np.abs(x[ch_idx]), 1e-12))
         gain_ch = np.minimum(gain_ch, inst_cap)
         out[ch_idx] = x[ch_idx] * gain_ch
+    return out
 
-    res = AudioBuffer(out.astype(np.float32))
-    if true_peak:
-        from vibewhl.core.dsp import measure_true_peak_dbtp
 
-        tp = measure_true_peak_dbtp(res, oversample=4, quality="HQ")
+def adaptive_maximizer(
+    buf: AudioBuffer,
+    *,
+    threshold_db: float = -1.0,
+    ceiling_db: float = -1.0,
+    release_ms: float = 80.0,
+    lookahead_ms: float = 4.0,
+    character: Literal["transparent", "punchy", "modern"] = "transparent",
+    transient_emphasis: float = 0.0,
+    true_peak: bool = True,
+    stereo_link: float = 1.0,
+) -> AudioBuffer:
+    """Lookahead adaptive brickwall maximizer with program-dependent dual-stage release."""
+    from scipy import signal
+
+    char = str(character).strip().lower()
+    if char not in MAXIMIZER_CHARACTERS:
+        raise ValueError(
+            f"maximizer character must be one of {sorted(MAXIMIZER_CHARACTERS)}, got {character!r}"
+        )
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+
+    n = buf.num_samples
+    x = buf.data.astype(np.float64)
+    drive_db = float(ceiling_db) - float(threshold_db)
+    if drive_db > 0.0:
+        x = x * (10.0 ** (drive_db / 20.0))
+
+    ceil_lin = float(10.0 ** (float(ceiling_db) / 20.0))
+
+    # Optional transient emphasis before limiting using fast-vs-slow one-pole envelopes
+    # so sharp attacks yield a positive crest while steady tones stay near zero.
+    te = float(np.clip(transient_emphasis, 0.0, 1.0))
+    if te > 1e-6:
+        abs_mono = np.maximum(np.abs(x[0]), np.abs(x[1]))
+        alpha_fast = float(1.0 - np.exp(-1.0 / max(1.0, 0.001 * SAMPLE_RATE)))
+        alpha_slow = float(1.0 - np.exp(-1.0 / max(1.0, 0.025 * SAMPLE_RATE)))
+        fast_env = signal.lfilter([alpha_fast], [1.0, -(1.0 - alpha_fast)], abs_mono)
+        slow_env = signal.lfilter([alpha_slow], [1.0, -(1.0 - alpha_slow)], abs_mono)
+        crest = np.clip((fast_env - slow_env) / np.maximum(slow_env, 1e-6), 0.0, 2.0)
+        x = x * (1.0 + 0.35 * te * crest)[np.newaxis, :]
+
+    link = float(np.clip(stereo_link, 0.0, 1.0))
+
+    if true_peak and n > 1:
+        from vibewhl.core.dsp import measure_true_peak_dbtp, oversampled_process
+
+        os_factor = 4
+        # Small 0.05 dB margin absorbs decimation-filter Gibbs ripple so 4x VHQ true
+        # peak stays at or below ceiling_db without mix-wide post-hoc attenuation.
+        ceil_os = ceil_lin * float(10.0 ** (-0.05 / 20.0))
+
+        def _os_limit(frames_os: np.ndarray) -> np.ndarray:
+            # frames_os is (N_os, 2) float32; convert to (2, N_os) float64
+            limited_os = _maximizer_limit_core(
+                frames_os.T.astype(np.float64, copy=False),
+                sr=SAMPLE_RATE * os_factor,
+                ceil_lin=ceil_os,
+                release_ms=release_ms,
+                lookahead_ms=lookahead_ms,
+                char=char,
+                link=link,
+            )
+            return np.ascontiguousarray(limited_os.T, dtype=np.float32)
+
+        out_f32 = oversampled_process(
+            x.astype(np.float32, copy=False),
+            _os_limit,
+            oversample=os_factor,
+            frames_first=True,
+        )
+        res = AudioBuffer(np.ascontiguousarray(out_f32, dtype=np.float32))
+        tp = measure_true_peak_dbtp(res, oversample=4, quality="VHQ")
         if np.isfinite(tp) and tp > float(ceiling_db):
-            res = res.apply_gain_db((float(ceiling_db) - 0.02) - tp)
-    return res
+            res = res.apply_gain_db((float(ceiling_db) - 0.01) - tp)
+        return res
+
+    out = _maximizer_limit_core(
+        x,
+        sr=SAMPLE_RATE,
+        ceil_lin=ceil_lin,
+        release_ms=release_ms,
+        lookahead_ms=lookahead_ms,
+        char=char,
+        link=link,
+    )
+    return AudioBuffer(out.astype(np.float32))

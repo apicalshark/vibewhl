@@ -281,27 +281,38 @@ def console_strip(
     if abs(float(makeup_db)) > 1e-9:
         x = x * (10.0 ** (float(makeup_db) / 20.0))
 
-    # Subtle transformer warmth: asymmetric soft saturation blended by SIGNED amount
-    # (negative warmth extrapolates away from the saturated path, i.e. cooler/cleaner;
-    # the old abs() made warmth=-1 identical to +1). Drive follows |amount|.
+    # Transformer warmth:
+    # - Positive warmth (> 0): asymmetric soft saturation normalized by tanh(drive) and
+    #   RMS-matched to the dry input so loud tracks keep unity loudness without dipping.
+    # - Negative warmth (< 0): strictly linear gentle low-mid peaking cut (~320 Hz)
+    #   yielding a cooler, cleaner tone with zero harmonic distortion and no peak boost.
     has_warmth = abs(float(warmth)) > 1e-9
     if has_warmth:
         amount = float(np.clip(float(warmth), -1.0, 1.0))
-        drive = np.float32(1.0 + 2.0 * abs(amount))
-        even_coeff = np.float32(0.08 * abs(amount))
+        if amount > 0.0:
+            drive = np.float32(1.0 + 2.0 * amount)
+            even_coeff = np.float32(0.08 * amount)
+            norm_denom = np.float32(np.tanh(float(drive)))
 
-        def _warmth_curve(sig: np.ndarray) -> np.ndarray:
-            driven = sig * drive
-            # Keep small-signal slope unchanged while introducing 2nd/3rd harmonics.
-            return np.tanh(driven + even_coeff * np.tanh(driven * driven)) / drive
+            def _warmth_curve(sig: np.ndarray) -> np.ndarray:
+                driven = sig * drive
+                return (
+                    np.tanh(driven + even_coeff * np.tanh(driven * driven)) / norm_denom
+                )
 
-        wet = oversampled_process(
-            x.astype(np.float32, copy=False),
-            _warmth_curve,
-            oversample=factor,
-            frames_first=True,
-        )
-        x = (1.0 - amount) * x + amount * wet
+            wet = oversampled_process(
+                x.astype(np.float32, copy=False),
+                _warmth_curve,
+                oversample=factor,
+                frames_first=True,
+            )
+            rms_x = float(np.sqrt(np.mean(x * x)))
+            rms_wet = float(np.sqrt(np.mean(wet * wet)))
+            if rms_wet > 1e-12 and rms_x > 1e-12:
+                wet = wet * np.float32(rms_x / rms_wet)
+            x = (1.0 - amount) * x + amount * wet
+        else:
+            x = _apply_biquad(x, _biquad_peak(320.0, 0.8, -2.0 * abs(amount)))
 
     if not np.all(np.isfinite(x)):
         x = np.nan_to_num(x, nan=0.0, posinf=1.0, neginf=-1.0)

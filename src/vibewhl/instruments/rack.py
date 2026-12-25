@@ -46,6 +46,7 @@ from vibewhl.core._rack_primitives import (
     _zone_gain_array,
 )
 from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.errors import ParameterValidationError, TypeValidationError
 from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments.protocol import (
@@ -116,7 +117,7 @@ class RackLayer:
 
     def __post_init__(self) -> None:
         if not isinstance(self.instrument, InstrumentProtocol):
-            raise TypeError(
+            raise TypeValidationError(
                 f"RackLayer.instrument must implement InstrumentProtocol, "
                 f"got {type(self.instrument).__name__}"
             )
@@ -132,22 +133,26 @@ class RackLayer:
         self.velocity_fade = _normalize_fade_margin(self.velocity_fade, "velocity_fade")
         self.selector_fade = _normalize_fade_margin(self.selector_fade, "selector_fade")
         if self.midi_fx is not None and not isinstance(self.midi_fx, MidiFXChain):
-            raise TypeError(
+            raise TypeValidationError(
                 f"RackLayer.midi_fx must be a MidiFXChain or None, got {type(self.midi_fx).__name__}"
             )
         if self.fx is not None:
             from vibewhl.fx.chain import FXChain
 
             if not isinstance(self.fx, FXChain):
-                raise TypeError(
+                raise TypeValidationError(
                     f"RackLayer.fx must be an FXChain or None, got {type(self.fx).__name__}"
                 )
         self.gain_db = float(self.gain_db)
         if not math.isfinite(self.gain_db):
-            raise ValueError(f"RackLayer.gain_db must be finite, got {self.gain_db}")
+            raise ParameterValidationError(
+                f"RackLayer.gain_db must be finite, got {self.gain_db}"
+            )
         self.pan = float(self.pan)
         if not math.isfinite(self.pan) or not (-1.0 <= self.pan <= 1.0):
-            raise ValueError(f"RackLayer.pan must be in [-1.0, 1.0], got {self.pan}")
+            raise ParameterValidationError(
+                f"RackLayer.pan must be in [-1.0, 1.0], got {self.pan}"
+            )
         self.mute = bool(self.mute)
         self.solo = bool(self.solo)
         self.output_bus = (
@@ -206,7 +211,7 @@ def _render_child_instrument(
 
     buf = render_fn(notes, **kwargs)
     if not isinstance(buf, AudioBuffer):
-        raise TypeError(
+        raise TypeValidationError(
             f"{type(instrument).__name__}.render() returned {type(buf).__name__}, expected AudioBuffer"
         )
     return buf
@@ -237,7 +242,7 @@ class InstrumentRack(ExpressiveInstrumentMixin):
             from vibewhl.fx.chain import FXChain
 
             if not isinstance(fx, FXChain):
-                raise TypeError(
+                raise TypeValidationError(
                     f"InstrumentRack.fx must be an FXChain or None, got {type(fx).__name__}"
                 )
         self.fx: FXChain | None = fx
@@ -367,14 +372,14 @@ class InstrumentRack(ExpressiveInstrumentMixin):
                 sends=dict(sends) if sends is not None else {},
             )
         else:
-            raise TypeError(
+            raise TypeValidationError(
                 "add_layer() expects a RackLayer or InstrumentProtocol, "
                 f"got {type(layer_or_instrument).__name__}"
             )
         if not layer.name:
             layer.name = self._next_auto_layer_name()
         if any(existing.name == layer.name for existing in self.layers):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"InstrumentRack '{self.name}' already has a layer named '{layer.name}'"
             )
         self.layers.append(layer)
@@ -382,13 +387,13 @@ class InstrumentRack(ExpressiveInstrumentMixin):
 
     def _resolve_layer_index(self, key: int | str) -> int:
         if isinstance(key, bool):
-            raise TypeError(f"Invalid layer identifier {key!r}")
+            raise TypeValidationError(f"Invalid layer identifier {key!r}")
         if isinstance(key, (int, np.integer)):
             idx = int(key)
             if idx < 0:
                 idx += len(self.layers)
             if not (0 <= idx < len(self.layers)):
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Layer index {key} out of range (rack '{self.name}' has {len(self.layers)} layers)"
                 )
             return idx
@@ -403,7 +408,7 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         if name_str.isdigit():
             return self._resolve_layer_index(int(name_str))
         avail = ", ".join(layer.name for layer in self.layers) or "(none)"
-        raise ValueError(
+        raise ParameterValidationError(
             f"InstrumentRack '{self.name}' has no layer '{key}'. Available layers: {avail}"
         )
 
@@ -422,7 +427,9 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         slot = _normalize_macro_name(macro)
         v = float(value)
         if not math.isfinite(v):
-            raise ValueError(f"Macro '{slot}' value must be finite, got {value!r}")
+            raise ParameterValidationError(
+                f"Macro '{slot}' value must be finite, got {value!r}"
+            )
         self.macros[slot] = float(np.clip(v, 0.0, 1.0))
         return self
 
@@ -430,7 +437,9 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         """Set the rack ``chain_selector`` position (clamped to ``0.0..127.0``)."""
         v = float(value)
         if not math.isfinite(v):
-            raise ValueError(f"chain_selector must be finite, got {value!r}")
+            raise ParameterValidationError(
+                f"chain_selector must be finite, got {value!r}"
+            )
         self.chain_selector = float(np.clip(v, 0.0, 127.0))
         return self
 
@@ -443,7 +452,7 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         owner_label: str,
     ) -> tuple[int, str]:
         if chain is None or len(chain.stages) == 0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"MacroBinding target '{stage_spec}:{param_spec}' requires an FXChain "
                 f"with stages on {owner_label}, but none is configured"
             )
@@ -453,7 +462,7 @@ class InstrumentRack(ExpressiveInstrumentMixin):
             avail_stages = ", ".join(
                 f"{i}:{st.name}" for i, st in enumerate(chain.stages)
             )
-            raise ValueError(
+            raise ParameterValidationError(
                 f"MacroBinding FX stage '{stage_spec}' not found on {owner_label}. "
                 f"Available stages: {avail_stages}"
             ) from exc
@@ -463,7 +472,7 @@ class InstrumentRack(ExpressiveInstrumentMixin):
             slot.get_param(canon)
         except (KeyError, TypeError, ValueError) as exc:
             avail_params = ", ".join(sorted(slot.params)) or "(none)"
-            raise ValueError(
+            raise ParameterValidationError(
                 f"FX stage '{slot.name}' on {owner_label} has no automatable parameter "
                 f"'{param_spec}'. Available: {avail_params}"
             ) from exc
@@ -517,7 +526,7 @@ class InstrumentRack(ExpressiveInstrumentMixin):
                     matched_rest = tail
                 else:
                     avail = ", ".join(layer.name for layer in self.layers) or "(none)"
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Invalid MacroBinding target '{target}' on rack '{self.name}'. "
                         f"Expected 'chain_selector', 'fx:<stage>:<param>', or '<layer>.<param>' "
                         f"(available layers: {avail})"
@@ -529,7 +538,7 @@ class InstrumentRack(ExpressiveInstrumentMixin):
             rest = target
 
         if not rest:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"MacroBinding target '{target}' is missing a parameter name for layer "
                 f"'{self.layers[layer_idx].name}'"
             )
@@ -574,7 +583,7 @@ class InstrumentRack(ExpressiveInstrumentMixin):
                 inst_param = rest[len(prefix) :].strip()
                 break
         if not inst_param:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"MacroBinding target '{target}' is missing a parameter name for layer '{layer.name}'"
             )
 
@@ -597,7 +606,7 @@ class InstrumentRack(ExpressiveInstrumentMixin):
 
         if canon_inst_param is None:
             avail = ", ".join(sorted(spec_names)) or "(none)"
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Layer '{layer.name}' ({type(layer.instrument).__name__}) has no automatable "
                 f"parameter '{inst_param}'. Available: {avail}"
             )
@@ -615,7 +624,7 @@ class InstrumentRack(ExpressiveInstrumentMixin):
     def add_macro_binding(self, binding: MacroBinding) -> MacroBinding:
         """Validate and register a :class:`MacroBinding` on this rack."""
         if not isinstance(binding, MacroBinding):
-            raise TypeError(
+            raise TypeValidationError(
                 f"add_macro_binding() expects a MacroBinding, got {type(binding).__name__}"
             )
         self._resolve_binding(binding)
@@ -1171,7 +1180,7 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         build_instrument_from_preset = get_build_instrument_from_preset_handler()
 
         if preset.kind != "instrument_rack":
-            raise ValueError(
+            raise ParameterValidationError(
                 f"InstrumentRack.from_preset() requires kind='instrument_rack', got '{preset.kind}'"
             )
 

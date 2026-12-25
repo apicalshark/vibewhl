@@ -113,6 +113,20 @@ class ParallelFX:
             )
         return issues
 
+    @property
+    def latency_samples(self) -> int:
+        """Maximum reported branch latency in samples (>= 0) across active branches."""
+        if not self.enabled:
+            return 0
+        from vibewhl.fx import modular as _modular
+
+        max_lat = 0
+        for branch, weight in zip(self.chains, self.weights, strict=True):
+            if float(weight) == 0.0 or branch is None:
+                continue
+            max_lat = max(max_lat, _modular._estimate_branch_latency_samples(branch))
+        return max_lat
+
     def process(
         self,
         buf: AudioBuffer,
@@ -125,52 +139,72 @@ class ParallelFX:
             return AudioBuffer.silence(0)
         if not self.enabled or self.mix <= 0.0:
             return AudioBuffer(buf.data.copy())
+        from vibewhl.fx import modular as _modular
+
         n = buf.num_samples
-        out = np.zeros((2, n), dtype=np.float64)
+        rendered: list[tuple[int, float, np.ndarray, int]] = []
         for idx, (branch, weight) in enumerate(
             zip(self.chains, self.weights, strict=True)
         ):
             if branch is None:
-                branch_out = buf.data
-            elif hasattr(branch, "process") and callable(branch.process):
-                if getattr(branch, "_accepts_fx_context", False) or hasattr(
-                    branch, "_stages"
-                ):
-                    branch_out = (
-                        branch.process(
-                            AudioBuffer(buf.data.copy()),
-                            timeline=timeline,
-                            sidechain_trigger=sidechain_trigger,
-                        )
-                        .pad_or_trim(n)
-                        .data
-                    )
-                else:
-                    branch_out = (
-                        branch.process(AudioBuffer(buf.data.copy())).pad_or_trim(n).data
-                    )
-            elif callable(branch):
-                raw_branch_out = branch(AudioBuffer(buf.data.copy()))
-                if not isinstance(raw_branch_out, AudioBuffer):
-                    raw_branch_out = AudioBuffer.from_array(np.asarray(raw_branch_out))
-                branch_out = raw_branch_out.pad_or_trim(n).data
+                branch_out = np.asarray(buf.data, dtype=np.float64)
+                lat = 0
             else:
-                raise TypeError(
-                    f"ParallelFX branch {type(branch).__name__} is not processible"
-                )
+                if hasattr(branch, "process") and callable(branch.process):
+                    if getattr(branch, "_accepts_fx_context", False) or hasattr(
+                        branch, "_stages"
+                    ):
+                        branch_out = np.asarray(
+                            branch.process(
+                                AudioBuffer(buf.data.copy()),
+                                timeline=timeline,
+                                sidechain_trigger=sidechain_trigger,
+                            ).data,
+                            dtype=np.float64,
+                        )
+                    else:
+                        branch_out = np.asarray(
+                            branch.process(AudioBuffer(buf.data.copy())).data,
+                            dtype=np.float64,
+                        )
+                elif callable(branch):
+                    raw_branch_out = branch(AudioBuffer(buf.data.copy()))
+                    if not isinstance(raw_branch_out, AudioBuffer):
+                        raw_branch_out = AudioBuffer.from_array(
+                            np.asarray(raw_branch_out)
+                        )
+                    branch_out = np.asarray(raw_branch_out.data, dtype=np.float64)
+                else:
+                    raise TypeError(
+                        f"ParallelFX branch {type(branch).__name__} is not processible"
+                    )
+                lat = _modular._estimate_branch_latency_samples(branch)
+            rendered.append((idx, float(weight), branch_out, lat))
+
+        aligned_branches, out_len, max_lat = _modular._align_latency_branches(
+            [(arr, lat) for _, _, arr, lat in rendered], n
+        )
+        out = np.zeros((2, out_len), dtype=np.float64)
+        for (idx, weight, _, _), aligned_arr in zip(
+            rendered, aligned_branches, strict=True
+        ):
+            m = aligned_arr.shape[1]
             if weight_curves is not None and idx in weight_curves:
                 w_arr = np.asarray(weight_curves[idx], dtype=np.float64).reshape(-1)
                 if w_arr.size == 0:
-                    w_arr = np.full(n, float(weight), dtype=np.float64)
-                elif w_arr.size < n:
-                    w_arr = np.pad(w_arr, (0, n - w_arr.size), mode="edge")
+                    w_arr = np.full(m, weight, dtype=np.float64)
+                elif w_arr.size < m:
+                    w_arr = np.pad(w_arr, (0, m - w_arr.size), mode="edge")
                 else:
-                    w_arr = w_arr[:n]
-                out += w_arr[np.newaxis, :] * np.asarray(branch_out, dtype=np.float64)
+                    w_arr = w_arr[:m]
+                out[:, :m] += w_arr[np.newaxis, :] * aligned_arr
             else:
-                out += float(weight) * np.asarray(branch_out, dtype=np.float64)
+                out[:, :m] += weight * aligned_arr
         if self.mix < 1.0:
-            out = (1.0 - self.mix) * buf.data.astype(np.float64) + self.mix * out
+            aligned_dry = _modular._delay_leading_samples(
+                buf.data.astype(np.float64), max_lat, out_len
+            )
+            out = (1.0 - self.mix) * aligned_dry + self.mix * out
         return AudioBuffer(out.astype(np.float32))
 
     def inspect(self) -> dict[str, Any]:

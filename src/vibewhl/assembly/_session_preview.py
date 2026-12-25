@@ -87,9 +87,6 @@ class _SessionPreviewMixin(_SessionMixinHost):
             post_master_fx=post_master_fx,
         )
 
-        # Build a temporary Playlist with merged clips for needed_tracks (plus universal
-        # AutomationClips from all tracks), propagating Track.follow_chords and keeping
-        # spanning clips with any unmuted overlap so Playlist.slice_range() and the
         # windowed session apply consistent interval-level muting regardless of preroll.
         temp_pl = Playlist(
             sections=self.playlist.sections,
@@ -758,6 +755,14 @@ class _SessionPreviewMixin(_SessionMixinHost):
                 click_gain_db=float(click_gain_db),
                 count_in_bars=int(count_in_bars),
             )
+            if master:
+                from vibewhl.assembly._session_render_export import (
+                    _apply_post_click_ceiling_guard,
+                )
+
+                preview_audio, _ = _apply_post_click_ceiling_guard(
+                    preview_audio, float(eff_ceiling_dbtp)
+                )
 
         final_out_path: Path | None = None
         if out_path is not None:

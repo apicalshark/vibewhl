@@ -146,6 +146,212 @@ class MidiFXRack:
     def clone(self) -> MidiFXRack:
         return copy.deepcopy(self)
 
+    def __len__(self) -> int:
+        return len(self.chains)
+
+    def freeze_payload(self) -> dict[str, Any]:
+        """Return deterministic JSON-serializable state for track freeze hashing."""
+        return {
+            "type": f"{type(self).__module__}.{type(self).__qualname__}",
+            "name": self.name,
+            "seed": int(self.seed),
+            "chain_selector": float(self.chain_selector),
+            "macros": [float(v) for v in self.macros],
+            "macro_mappings": [
+                {
+                    "macro_index": int(m.macro_index),
+                    "chain_name": str(m.chain_name),
+                    "stage": m.stage,
+                    "param": str(m.param),
+                    "min_value": float(m.min_value),
+                    "max_value": float(m.max_value),
+                }
+                for m in self.macro_mappings
+            ],
+            "chains": [
+                {
+                    "name": str(c.name),
+                    "enabled": bool(c.enabled),
+                    "low_note": int(c.low_note),
+                    "high_note": int(c.high_note),
+                    "low_vel": int(c.low_vel),
+                    "high_vel": int(c.high_vel),
+                    "selector_min": float(c.selector_min),
+                    "selector_max": float(c.selector_max),
+                    "midi_fx": (
+                        c.midi_fx.freeze_payload()
+                        if hasattr(c.midi_fx, "freeze_payload")
+                        else c.midi_fx
+                    ),
+                }
+                for c in self.chains
+            ],
+        }
+
+    def validate(self, *, location: str = "midi_fx_rack") -> Any:
+        """Validate rack zones, macro mappings, and nested chains."""
+        from vibewhl.core.validation import ValidationReport
+
+        report = ValidationReport()
+        if not np.isfinite(self.chain_selector):
+            report.add_error(
+                code="invalid_midi_fx_rack",
+                location=f"{location}.chain_selector",
+                message=f"MidiFXRack '{self.name}' chain_selector must be finite, got {self.chain_selector!r}.",
+                hint="Set chain_selector to a finite value in [0.0, 127.0].",
+            )
+        chain_names: set[str] = set()
+        for idx, chain in enumerate(self.chains):
+            c_loc = f"{location}.chains[{idx}]"
+            chain_names.add(chain.name)
+            if chain.low_note > chain.high_note:
+                report.add_error(
+                    code="invalid_midi_fx_rack_zone",
+                    location=c_loc,
+                    message=(
+                        f"MidiFXRack chain '{chain.name}' has low_note ({chain.low_note}) "
+                        f"> high_note ({chain.high_note})."
+                    ),
+                    hint="Ensure 0 <= low_note <= high_note <= 127.",
+                )
+            if chain.low_vel > chain.high_vel:
+                report.add_error(
+                    code="invalid_midi_fx_rack_zone",
+                    location=c_loc,
+                    message=(
+                        f"MidiFXRack chain '{chain.name}' has low_vel ({chain.low_vel}) "
+                        f"> high_vel ({chain.high_vel})."
+                    ),
+                    hint="Ensure 0 <= low_vel <= high_vel <= 127.",
+                )
+            if chain.selector_min > chain.selector_max:
+                report.add_error(
+                    code="invalid_midi_fx_rack_zone",
+                    location=c_loc,
+                    message=(
+                        f"MidiFXRack chain '{chain.name}' has selector_min ({chain.selector_min}) "
+                        f"> selector_max ({chain.selector_max})."
+                    ),
+                    hint="Ensure selector_min <= selector_max.",
+                )
+            if chain.midi_fx is not None and hasattr(chain.midi_fx, "validate"):
+                report.extend(chain.midi_fx.validate(location=f"{c_loc}.midi_fx"))
+        for m_idx, mapping in enumerate(self.macro_mappings):
+            m_loc = f"{location}.macro_mappings[{m_idx}]"
+            if mapping.macro_index < 0 or mapping.macro_index >= self.NUM_MACROS:
+                report.add_error(
+                    code="invalid_midi_fx_rack_macro",
+                    location=m_loc,
+                    message=f"Macro index {mapping.macro_index} out of range 0..{self.NUM_MACROS - 1}.",
+                    hint=f"Use a macro_index in 0..{self.NUM_MACROS - 1}.",
+                )
+            if mapping.chain_name not in chain_names:
+                report.add_error(
+                    code="invalid_midi_fx_rack_macro",
+                    location=m_loc,
+                    message=f"Macro mapping references unknown chain '{mapping.chain_name}'.",
+                    hint=f"Available chains: {sorted(chain_names)}.",
+                )
+        return report
+
+    def to_preset(
+        self,
+        name: str | None = None,
+        *,
+        tags: list[str] | None = None,
+    ) -> Any:
+        """Serialize this MidiFXRack to a portable ``kind='midi_fx_rack'`` Preset."""
+        from vibewhl.core.presets import (
+            MidiFXRackChainSpec,
+            MidiMacroMappingSpec,
+            Preset,
+            _midi_fx_chain_to_specs,
+        )
+
+        chain_specs: list[MidiFXRackChainSpec] = []
+        for c in self.chains:
+            specs = _midi_fx_chain_to_specs(c.midi_fx) if c.midi_fx is not None else []
+            chain_specs.append(
+                MidiFXRackChainSpec(
+                    name=c.name,
+                    midi_fx=specs,
+                    midi_fx_seed=int(getattr(c.midi_fx, "seed", 0)),
+                    low_note=int(c.low_note),
+                    high_note=int(c.high_note),
+                    low_vel=int(c.low_vel),
+                    high_vel=int(c.high_vel),
+                    selector_min=float(c.selector_min),
+                    selector_max=float(c.selector_max),
+                    enabled=bool(c.enabled),
+                )
+            )
+        mapping_specs = [
+            MidiMacroMappingSpec(
+                macro_index=int(m.macro_index),
+                chain_name=str(m.chain_name),
+                stage=m.stage,
+                param=str(m.param),
+                min_value=float(m.min_value),
+                max_value=float(m.max_value),
+            )
+            for m in self.macro_mappings
+        ]
+        return Preset(
+            name=name or self.name or "midi_fx_rack",
+            kind="midi_fx_rack",
+            tags=list(tags or []),
+            chain_selector=float(self.chain_selector),
+            midi_fx_seed=int(self.seed),
+            midi_macros=[float(v) for v in self.macros],
+            midi_fx_chains=chain_specs,
+            midi_macro_mappings=mapping_specs,
+        )
+
+    @classmethod
+    def from_preset(cls, preset: Any) -> MidiFXRack:
+        """Reconstruct a MidiFXRack from a ``kind='midi_fx_rack'`` Preset."""
+        from vibewhl.core.presets import _build_midi_fx_chain_from_specs
+
+        if getattr(preset, "kind", None) != "midi_fx_rack":
+            raise ParameterValidationError(
+                f"Expected kind='midi_fx_rack' Preset, got kind={getattr(preset, 'kind', None)!r}.",
+                parameter="kind",
+                value=getattr(preset, "kind", None),
+            )
+        rack = cls(
+            name=str(preset.name),
+            chain_selector=float(preset.chain_selector),
+            macros=list(preset.midi_macros) if preset.midi_macros else None,
+            seed=int(preset.midi_fx_seed),
+        )
+        for c_spec in preset.midi_fx_chains:
+            mfx = _build_midi_fx_chain_from_specs(
+                c_spec.midi_fx,
+                f"{preset.name}:{c_spec.name}",
+                seed=int(c_spec.midi_fx_seed),
+            )
+            rack.add_chain(
+                c_spec.name,
+                mfx,
+                low_note=int(c_spec.low_note),
+                high_note=int(c_spec.high_note),
+                low_vel=int(c_spec.low_vel),
+                high_vel=int(c_spec.high_vel),
+                selector_min=float(c_spec.selector_min),
+                selector_max=float(c_spec.selector_max),
+                enabled=bool(c_spec.enabled),
+            )
+        for m_spec in preset.midi_macro_mappings:
+            rack.map_macro(
+                macro_index=int(m_spec.macro_index),
+                chain_name=str(m_spec.chain_name),
+                stage=m_spec.stage,
+                param=str(m_spec.param),
+                min_value=float(m_spec.min_value),
+                max_value=float(m_spec.max_value),
+            )
+        return rack
+
     def _apply_macros_to_chain(self, chain: MidiFXRackChain) -> Any:
         cloned = chain.midi_fx.clone()
         for m in self.macro_mappings:

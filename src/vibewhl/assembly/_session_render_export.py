@@ -642,10 +642,108 @@ def _stage_and_publish_render_outputs(
     )
 
 
-def _embed_auto_wav_metadata_and_cues(mix_path: Path, playlist: Any, tl: Any) -> None:
+def _apply_post_click_ceiling_guard(
+    audio: AudioBuffer,
+    ceiling_dbtp: float,
+) -> tuple[AudioBuffer, float]:
+    """Enforce ceiling_dbtp after click-track injection without re-running LUFS targeting.
+
+    Returns ``(audio_guarded, measured_true_peak_dbtp)``.
+    """
+    from vibewhl.core._loudness import measure_true_peak_dbtp
+
+    ceil_db = float(ceiling_dbtp)
+    tp_db = measure_true_peak_dbtp(audio, oversample=8, quality="VHQ")
+    if tp_db <= ceil_db:
+        return audio, float(tp_db)
+
+    import numpy as np
+
+    from vibewhl.fx.dynamics import adaptive_maximizer
+
+    limited = adaptive_maximizer(
+        audio,
+        threshold_db=ceil_db,
+        ceiling_db=ceil_db,
+        release_ms=40.0,
+        lookahead_ms=2.0,
+        character="transparent",
+        true_peak=True,
+    )
+    tp_after = measure_true_peak_dbtp(limited, oversample=8, quality="VHQ")
+    if tp_after > ceil_db:
+        # Final 8x VHQ safety trim guarantees zero integer-PCM or inter-sample overshoot.
+        scale = float(10.0 ** ((ceil_db - tp_after - 0.01) / 20.0))
+        limited = AudioBuffer._from_trusted(
+            (limited.data * np.float32(scale)).astype(np.float32)
+        )
+        tp_after = measure_true_peak_dbtp(limited, oversample=8, quality="VHQ")
+    return limited, float(tp_after)
+
+
+def _apply_click_track_and_count_in(
+    mix_mastered: AudioBuffer,
+    rendered_stems: dict[str, AudioBuffer],
+    rendered_buses: dict[str, AudioBuffer],
+    *,
+    tl: Any,
+    total_beats: float,
+    meter_map: Any,
+    click_track: bool,
+    click_gain_db: float,
+    count_in_bars: int,
+    bypass_mastering: bool,
+    ceiling_dbtp: float,
+    master_true_peak: float | None,
+) -> tuple[
+    AudioBuffer,
+    dict[str, AudioBuffer],
+    dict[str, AudioBuffer],
+    float | None,
+    int,
+]:
+    """Mix click track / prepend count-in and enforce post-click ceiling."""
+    if not (click_track or int(count_in_bars) > 0):
+        return mix_mastered, rendered_stems, rendered_buses, master_true_peak, 0
+
+    from vibewhl.core.metronome import mix_click_track_into_audio, prepend_count_in
+
+    mix_mastered, ci_samples = mix_click_track_into_audio(
+        mix_mastered,
+        tl,
+        total_beats,
+        meter_map=meter_map,
+        click_track=bool(click_track),
+        click_gain_db=float(click_gain_db),
+        count_in_bars=int(count_in_bars),
+    )
+    if not bypass_mastering:
+        mix_mastered, master_true_peak = _apply_post_click_ceiling_guard(
+            mix_mastered, float(ceiling_dbtp)
+        )
+    else:
+        master_true_peak = None
+    if ci_samples > 0:
+        rendered_stems = {
+            k: prepend_count_in(v, ci_samples) for k, v in rendered_stems.items()
+        }
+        rendered_buses = {
+            k: prepend_count_in(v, ci_samples) for k, v in rendered_buses.items()
+        }
+    return mix_mastered, rendered_stems, rendered_buses, master_true_peak, ci_samples
+
+
+def _embed_auto_wav_metadata_and_cues(
+    mix_path: Path,
+    playlist: Any,
+    tl: Any,
+    *,
+    count_in_samples: int = 0,
+) -> None:
     """Auto-embed key tag and section/marker RIFF cue points onto default mix.wav."""
     if mix_path.suffix.lower() != ".wav" or not mix_path.exists():
         return
+    offset_samples = max(0, int(count_in_samples))
     auto_key: str | None = None
     km = getattr(playlist, "key_map", None)
     if km is not None and getattr(km, "markers", None):
@@ -663,7 +761,9 @@ def _embed_auto_wav_metadata_and_cues(mix_path: Path, playlist: Any, tl: Any) ->
             auto_cues.append(
                 CueMarker(
                     position_samples=max(
-                        0, int(tl.beats_to_samples(float(sec_obj.start_beat)))
+                        0,
+                        offset_samples
+                        + int(tl.beats_to_samples(float(sec_obj.start_beat))),
                     ),
                     label=sec_obj.name,
                 )
@@ -672,7 +772,8 @@ def _embed_auto_wav_metadata_and_cues(mix_path: Path, playlist: Any, tl: Any) ->
             auto_cues.append(
                 CueMarker(
                     position_samples=max(
-                        0, int(tl.beats_to_samples(float(mk_obj.beat)))
+                        0,
+                        offset_samples + int(tl.beats_to_samples(float(mk_obj.beat))),
                     ),
                     label=mk_obj.name,
                 )

@@ -17,7 +17,7 @@ Large multi-track **Sessions** and long audio files exposed two scalability and 
    - Enforce ADR 0012 via keyword-only `allow_ffmpeg: bool = False` on `AudioStreamReader`, `read_audio_file()`, and `AudioBuffer.load_wav()` so host `ffmpeg` is never probed or spawned unless explicitly requested.
    - Use stateful constant-memory `soxr.ResampleStream(..., quality="VHQ")` in `AudioStreamWriter.write()` whenever `AudioBuffer.sample_rate != writer.sample_rate`, flushing pending frames on `close()` and rejecting mixed `AudioBuffer` + raw `np.ndarray` writes on a resampling writer.
 2. **Deterministic Track Freeze (`src/vibewhl/core/freeze.py`, `src/vibewhl/assembly/_session_freeze.py`)**:
-   - Keep pure Layer 1 serialization and content-addressed disk cache primitives (`FREEZE_CACHE_VERSION = 4`) in `core/freeze.py`, while `assembly/_session_freeze.py` owns `Session`/`Track`-level `track_freeze_fingerprint()` and `timeline_signature()` (zero upward coupling).
+   - Keep pure Layer 1 serialization and content-addressed disk cache primitives (`FREEZE_CACHE_VERSION = 5`) in `core/freeze.py`, while `assembly/_session_freeze.py` owns `Session`/`Track`-level `track_freeze_fingerprint()` and `timeline_signature()` (zero upward coupling).
    - Serialize dataclass fields and public `__dict__` attributes before `callable(value)` so callable stateful modulators (`LFO`, `MacroKnob`) invalidate caches on parameter edits, eliminate `repr()` heap-address fallbacks, and hash referenced file paths by chunked (1 MiB) SHA-256 content + byte size rather than `st_mtime_ns`.
 
 ## Consequences

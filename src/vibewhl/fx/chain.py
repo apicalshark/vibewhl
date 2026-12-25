@@ -104,6 +104,33 @@ class FXChain(
         cloned._param_modulations = copy.deepcopy(self._param_modulations, memo)
         return cloned
 
+    def freeze_payload(self) -> dict[str, Any]:
+        """Return deterministic JSON-serializable state for track freeze hashing."""
+        stages_payload: list[dict[str, Any]] = []
+        for st in self._stages:
+            entry: dict[str, Any] = {
+                "name": str(st.name),
+                "method_name": st.method_name,
+                "enabled": bool(st.enabled),
+                "mix": float(st.mix),
+                "params": dict(st.params),
+            }
+            proc = st.processor
+            if proc is not None and (
+                st.method_name is None
+                or hasattr(proc, "freeze_payload")
+                or hasattr(proc, "chains")
+                or hasattr(proc, "bands")
+                or hasattr(proc, "mid_chain")
+            ):
+                entry["processor"] = proc
+            stages_payload.append(entry)
+        return {
+            "type": f"{type(self).__module__}.{type(self).__qualname__}",
+            "stages": stages_payload,
+            "param_modulations": list(self._param_modulations),
+        }
+
     @classmethod
     def stage_method_names(cls) -> frozenset[str]:
         """Return the read-only allowlist of public FX stage method names."""
@@ -185,6 +212,11 @@ class FXChain(
         )
         return self.add_processor(plugin, enabled=enabled, mix=mix, name=name)
 
+    @property
+    def latency_samples(self) -> int:
+        """Total reported processing latency in samples (>= 0) across enabled stages."""
+        return sum(st.latency_samples for st in self._stages if st.enabled)
+
     def add_stage(
         self,
         fn: Callable[[AudioBuffer], AudioBuffer],
@@ -194,7 +226,16 @@ class FXChain(
         name: str | None = None,
         params: dict[str, Any] | None = None,
         stream_safe: bool = False,
+        latency_samples: int | None = None,
     ) -> FXChain:
+        if latency_samples is not None and (
+            isinstance(latency_samples, bool) or int(latency_samples) < 0
+        ):
+            from vibewhl.core.errors import ParameterValidationError
+
+            raise ParameterValidationError(
+                f"latency_samples must be a non-negative integer, got {latency_samples!r}"
+            )
         self._stages.append(
             FXStage(
                 processor=fn,
@@ -204,6 +245,9 @@ class FXChain(
                 mix=mix,
                 params=dict(params or {}),
                 stream_safe=stream_safe,
+                _latency_samples=None
+                if latency_samples is None
+                else int(latency_samples),
             )
         )
         return self

@@ -57,7 +57,10 @@ from vibewhl.assets import (
 )
 from vibewhl.core.errors import (
     AssetNotFoundError,
+    DSPExecutionError,
+    MissingDependencyError,
     ParameterValidationError,
+    TypeValidationError,
     VibewhlError,
 )
 from vibewhl.instruments.genres import (
@@ -106,6 +109,7 @@ class CLIError:
     exception_type: str | None = None
     file: str | None = None
     line: int | None = None
+    location: str | None = None
     issues: list[dict[str, Any]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -113,14 +117,13 @@ class CLIError:
         data = asdict(self)
         if data.get("issues") is None:
             data.pop("issues", None)
+        if data.get("location") is None:
+            data.pop("location", None)
         return data
 
     def to_json(self) -> str:
         """Serialize the error envelope to a compact JSON string."""
-        data = asdict(self)
-        if data.get("issues") is None:
-            data.pop("issues", None)
-        return json.dumps(data, separators=(",", ":"))
+        return json.dumps(self.to_dict(), separators=(",", ":"))
 
     def to_plain_text(self) -> str:
         """Format the error as a concise single-line summary for stderr."""
@@ -128,6 +131,8 @@ class CLIError:
         if self.file:
             loc = f"{self.file}:{self.line}" if self.line is not None else self.file
             parts.append(f"Location: {loc}")
+        elif self.location:
+            parts.append(f"Location: {self.location}")
         if self.valid_values and "Available:" not in self.message:
             parts.append(f"Valid values: {', '.join(self.valid_values)}")
         if self.hint:
@@ -135,7 +140,7 @@ class CLIError:
         return " | ".join(parts)
 
 
-class CLIInvalidArgumentError(ValueError):
+class CLIInvalidArgumentError(ParameterValidationError):
     """CLI-level invalid argument error carrying structured hint and valid values."""
 
     def __init__(
@@ -145,9 +150,14 @@ class CLIInvalidArgumentError(ValueError):
         hint: str = "",
         valid_values: list[str] | None = None,
     ) -> None:
-        super().__init__(message)
-        self.hint = hint
-        self.valid_values = valid_values
+        super().__init__(
+            message,
+            code="invalid_argument",
+            hint=hint or None,
+        )
+        self.valid_values: list[str] | None = (
+            list(valid_values) if valid_values is not None else None
+        )
 
 
 class CLIScriptError(Exception):
@@ -436,30 +446,47 @@ def _map_exception_to_cli_error(exc: Exception) -> tuple[CLIError, CLIExitCode]:
         msg = _single_line(exc.message or str(exc)) or exc.__class__.__name__
         err_code = (exc.code or "INVALID_ARGUMENT").upper()
         issues_payload: list[dict[str, Any]] | None = None
-        if isinstance(exc, SessionValidationError):
-            issues_payload = exc.to_dict().get("issues") or None
+        err_file: str | None = None
+        err_location: str | None = exc.location if exc.location else None
+        category: Literal[
+            "invalid_argument",
+            "validation",
+            "file_not_found",
+            "file_exists",
+            "corrupt_audio",
+            "io_error",
+            "runtime_error",
+        ]
         if isinstance(exc, AssetNotFoundError):
             err_code = "FILE_NOT_FOUND"
-            category: Literal[
-                "invalid_argument",
-                "file_not_found",
-                "file_exists",
-                "corrupt_audio",
-                "io_error",
-                "runtime_error",
-            ] = "file_not_found"
+            category = "file_not_found"
             exit_code = CLIExitCode.FILE_NOT_FOUND
+            if getattr(exc, "path", None):
+                err_file = str(exc.path)
         elif isinstance(exc, CorruptAudioError):
             err_code = "CORRUPT_AUDIO"
             category = "corrupt_audio"
             exit_code = CLIExitCode.CORRUPT_AUDIO
+            if getattr(exc, "path", None):
+                err_file = str(exc.path)
         elif isinstance(exc, DSPExecutionError):
             err_code = (exc.code or "DSP_EXECUTION_ERROR").upper()
             category = "runtime_error"
             exit_code = CLIExitCode.RUNTIME_ERROR
-        elif isinstance(exc, MissingDependencyError) or (
-            isinstance(exc, RuntimeError) and not isinstance(exc, ValueError)
-        ):
+        elif isinstance(exc, MissingDependencyError):
+            issues_payload = exc.to_dict().get("issues") or None
+            err_code = "MISSING_DEPENDENCY"
+            category = "runtime_error"
+            exit_code = CLIExitCode.RUNTIME_ERROR
+        elif isinstance(exc, SessionValidationError):
+            issues_payload = exc.to_dict().get("issues") or None
+            if not exc.code or exc.code == "session_validation_failed":
+                err_code = "VALIDATION_ERROR"
+            else:
+                err_code = exc.code.upper()
+            category = "validation"
+            exit_code = CLIExitCode.INVALID_ARGUMENT
+        elif isinstance(exc, RuntimeError) and not isinstance(exc, ValueError):
             category = "runtime_error"
             exit_code = CLIExitCode.RUNTIME_ERROR
         else:
@@ -468,14 +495,29 @@ def _map_exception_to_cli_error(exc: Exception) -> tuple[CLIError, CLIExitCode]:
         valid_vals = getattr(exc, "valid_values", None) or _extract_available_values(
             msg
         )
+        hint = exc.hint
+        if not hint:
+            if isinstance(exc, AssetNotFoundError):
+                hint = "Verify the file path exists and is readable."
+            else:
+                msg_lower = msg.lower()
+                if "soundfont" in msg_lower or "sfz" in msg_lower:
+                    hint = "Run 'vibewhl banks' to list available SoundFont and SFZ bank names."
+                elif "genre" in msg_lower:
+                    hint = "Run 'vibewhl genres' to list available genre palettes."
+                elif valid_vals:
+                    hint = "Choose one of the valid values and retry."
+                else:
+                    hint = "Check command arguments and retry."
         return (
             CLIError(
                 error_code=err_code,
                 category=category,
                 message=msg,
-                hint=exc.hint or "Check command arguments and retry.",
+                hint=hint,
                 valid_values=valid_vals,
-                file=exc.location if exc.location else None,
+                file=err_file,
+                location=err_location,
                 issues=issues_payload,
             ),
             exit_code,
@@ -822,7 +864,9 @@ def _json_default(obj: Any) -> Any:
         return str(obj)
     if is_dataclass(obj) and not isinstance(obj, type):
         return asdict(obj)
-    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+    raise TypeValidationError(
+        f"Object of type {type(obj).__name__} is not JSON serializable"
+    )
 
 
 def _emit_json(payload: Any, *, compact: bool | None = None) -> None:
@@ -1608,7 +1652,7 @@ def _run_user_script(
             except SystemExit as exc:
                 code = exc.code if isinstance(exc.code, int) else 1
                 if code != 0:
-                    raise RuntimeError(
+                    raise DSPExecutionError(
                         f"Script failed: exited with status {code}"
                     ) from None
                 ns = {}
@@ -1900,7 +1944,7 @@ def render(
 
     script = scripts[0]
     if not script.exists() or not script.is_file():
-        raise FileNotFoundError(f"Script not found: {script}")
+        raise AssetNotFoundError(f"Script not found: {script}", path=str(script))
 
     out_suffix = out.suffix.lower() if out is not None else ""
     out_is_file = out is not None and out_suffix in _EXTENSION_TO_FORMAT
@@ -1923,7 +1967,7 @@ def render(
     )
 
     if not dry_run and norm_fmt == ExportFormat.M4A and shutil.which("ffmpeg") is None:
-        raise RuntimeError(
+        raise MissingDependencyError(
             "ffmpeg is required for .m4a export, but 'ffmpeg' was not found on PATH."
         )
 
@@ -3844,12 +3888,18 @@ def analyze(
         )
 
     if not wav_path.exists():
-        raise FileNotFoundError(f"Audio file not found: {wav_path}")
+        raise AssetNotFoundError(
+            f"Audio file not found: {wav_path}", path=str(wav_path)
+        )
 
     if compare is not None and not compare.exists():
-        raise FileNotFoundError(f"Baseline file not found: {compare}")
+        raise AssetNotFoundError(
+            f"Baseline file not found: {compare}", path=str(compare)
+        )
     if reference is not None and not reference.exists():
-        raise FileNotFoundError(f"Reference file not found: {reference}")
+        raise AssetNotFoundError(
+            f"Reference file not found: {reference}", path=str(reference)
+        )
 
     report = analyze_audio(wav_path, include_pitch=pitch)
     musical_report = None
@@ -3917,7 +3967,7 @@ def analyze(
                 TypeError,
                 KeyError,
             ) as exc:
-                raise RuntimeError(
+                raise DSPExecutionError(
                     f"Failed to load baseline report {compare}: {exc}"
                 ) from exc
         else:
@@ -4097,7 +4147,7 @@ def export_dawproject_cmd(
     state = _get_cli_state(ctx)
     debug_active = state.debug or _env_debug_enabled()
     if not source.exists():
-        raise FileNotFoundError(f"Source file not found: {source}")
+        raise AssetNotFoundError(f"Source file not found: {source}", path=str(source))
 
     captured_stdout = ""
     if source.suffix.lower() == ".dawproject":
@@ -4220,12 +4270,9 @@ def import_dawproject_cmd(
 
     use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
     if not archive.exists():
-        raise FileNotFoundError(f"Archive not found: {archive}")
+        raise AssetNotFoundError(f"Archive not found: {archive}", path=str(archive))
 
-    try:
-        session, report = import_dawproject(archive)
-    except ValueError as exc:
-        raise ValueError(str(exc)) from exc
+    session, report = import_dawproject(archive)
 
     scaffold_info: dict[str, Any] | None = None
     if scaffold is not None:

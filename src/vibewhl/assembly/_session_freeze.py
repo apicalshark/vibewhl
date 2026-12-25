@@ -201,6 +201,8 @@ def track_freeze_fingerprint(
             track.instrument, details=inst_details
         ),
         "follow_chords": bool(track.follow_chords),
+        "follow_key": bool(track.follow_key),
+        "key_mode": str(track.key_mode),
         "chord_lane": chord_lane,
         "key_map": key_map_markers,
         "muted_sections": muted_sections,

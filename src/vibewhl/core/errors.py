@@ -110,13 +110,62 @@ class MissingDependencyError(SessionValidationError, RuntimeError):
     fully backward compatible.
     """
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        report: Any | None = None,
+        issues: list[Any] | None = None,
+        code: str | None = "missing_dependency",
+        hint: str | None = None,
+        location: str | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            report=report,
+            issues=issues,
+            code=code,
+            hint=hint,
+            location=location,
+        )
+
+
+class MacroRouteDisabledError(VibewhlError, KeyError):
+    """Raised when a MacroKnob has an explicitly disabled route matching a target."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = "macro_route_disabled",
+        hint: str | None = None,
+        location: str | None = None,
+    ) -> None:
+        super().__init__(message, code=code, hint=hint, location=location)
+
+
+class OfflineAssetError(VibewhlError, RuntimeError):
+    """Raised when an asset is missing from local cache while offline mode is enabled."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = "offline_asset_missing",
+        hint: str | None = None,
+        location: str | None = None,
+    ) -> None:
+        super().__init__(message, code=code, hint=hint, location=location)
+
 
 __all__ = [
     "AssetNotFoundError",
     "CorruptAudioError",
     "DSPExecutionError",
     "LookupValidationError",
+    "MacroRouteDisabledError",
     "MissingDependencyError",
+    "OfflineAssetError",
     "ParameterValidationError",
     "SessionValidationError",
     "TypeValidationError",

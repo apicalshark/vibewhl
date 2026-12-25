@@ -16,6 +16,7 @@ if TYPE_CHECKING:
         VCAGroup,
     )
     from vibewhl.assembly._session_monitor import ControlRoomConfig
+    from vibewhl.assembly._session_snapshots import MixSnapshot
     from vibewhl.core.automation import AutomationLane
     from vibewhl.core.buffer import AudioBuffer, PanLaw
     from vibewhl.core.playlist import Clip, Playlist
@@ -54,6 +55,8 @@ class _SessionMixinHost:
     _render_midi_cache: (
         dict[tuple[str, float], tuple[list[Any], list[Any], list[Any]]] | None
     )
+    _render_trim_leading_samples: int
+    _mix_snapshots: dict[str, MixSnapshot]
     _control_room: ControlRoomConfig | None
     _reference_audio: AudioBuffer | None
     _reference_name: str | None
@@ -182,6 +185,18 @@ class _SessionMixinHost:
         raise NotImplementedError
 
     def _midi_fx_stage_details(self, midi_fx: Any) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
+    def _collect_midi_fx_targets(
+        self,
+        owner: str,
+        chain: Any,
+        *,
+        include_aliases: bool,
+    ) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
+    def _snapshots_store(self) -> dict[str, Any]:
         raise NotImplementedError
 
     @classmethod

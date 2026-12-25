@@ -10,8 +10,10 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import oversampled_process
 from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
+from vibewhl.instruments.drumsynth import _osc_wave
 from vibewhl.instruments.protocol import (
     ExpressiveInstrumentMixin,
     ParameterSpec,
@@ -272,12 +274,15 @@ def _synth_drum_voice(
         sos_bp = butter(2, [bp_lo, bp_hi], btype="bandpass", fs=sr, output="sos")
         sig = sosfilt(sos_bp, noise) * env_c
     elif model in ("hat", "cymbal"):
-        # 6 inharmonic metallic square oscillators + high-passed noise
+        # 6 inharmonic metallic band-limited PolyBLEP square oscillators + high-passed noise
         ratios = (2.0, 3.0, 4.16, 5.43, 6.79, 8.21)
         metal = np.zeros(n, dtype=np.float64)
         base_f = max(80.0, float(patch.pitch_hz))
         for r in ratios:
-            metal += np.sign(np.sin(2.0 * np.pi * base_f * r * t))
+            freq_r = base_f * r
+            if freq_r < sr * 0.45:
+                phase_r = 2.0 * np.pi * freq_r * t
+                metal += _osc_wave(phase_r, 4, dt=freq_r / float(sr))
         metal /= float(len(ratios))
         nm = float(np.clip(patch.noise_mix, 0.0, 1.0))
         raw = (1.0 - nm) * metal + nm * noise
@@ -304,18 +309,37 @@ def _synth_drum_voice(
         sos_lp = butter(2, cut_hz, btype="lowpass", fs=sr, output="sos")
         sig = sosfilt(sos_lp, sig)
 
-    # Soft saturation drive
+    # Soft saturation drive (4x oversampled to suppress harmonic aliasing)
     drv = max(0.0, float(patch.drive))
     if drv > 1e-4:
         k = 1.0 + drv * 8.0
-        sig = np.tanh(sig * k) / np.tanh(k)
+        inv_tanh_k = 1.0 / float(np.tanh(k))
+        sig = oversampled_process(
+            sig[np.newaxis, :].astype(np.float32),
+            lambda x: np.tanh(x * k) * inv_tanh_k,
+            oversample=4,
+        )[0].astype(np.float64)
 
-    # Normalize & scale by velocity + patch gain_db
+    # Normalize with nominal per-voice headroom & scale by velocity + patch gain_db
     peak = float(np.max(np.abs(sig)))
     if peak > 1e-8:
-        sig = sig * (0.88 / peak)
+        sig = sig * (0.75 / peak)
     gain_lin = (10.0 ** (float(patch.gain_db) / 20.0)) * (0.25 + 0.75 * vel_norm)
     return (sig * gain_lin).astype(np.float32)
+
+
+def _soft_knee_bus_ceiling(arr: np.ndarray) -> np.ndarray:
+    """Apply stereo-linked smooth tanh soft-knee limiting above 0.8 linear."""
+    if arr.ndim == 2:
+        mag = np.max(np.abs(arr), axis=1, keepdims=True)
+    else:
+        mag = np.abs(arr)
+    over = mag > 0.8
+    if not np.any(over):
+        return arr
+    target = np.where(over, 0.8 + 0.2 * np.tanh((mag - 0.8) / 0.2), mag)
+    gain = np.where(over, target / np.maximum(mag, 1e-12), 1.0)
+    return arr * gain
 
 
 @dataclass
@@ -712,6 +736,14 @@ class DrumSynth(ExpressiveInstrumentMixin):
                 arr = arr * gain_curve[np.newaxis, :]
             elif abs(master_gain - 1.0) > 1e-6:
                 arr = arr * np.float32(master_gain)
+            peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+            if peak > 0.8:
+                arr = oversampled_process(
+                    arr, _soft_knee_bus_ceiling, oversample=4, frames_first=True
+                ).astype(np.float32)
+                post_peak = float(np.max(np.abs(arr)))
+                if post_peak > 1.0:
+                    arr = arr * np.float32(1.0 / post_peak)
             out_stems[k] = AudioBuffer(arr, sr)
         return out_stems
 

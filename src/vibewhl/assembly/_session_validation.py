@@ -21,6 +21,7 @@ from vibewhl.assembly._session_validation_helpers import (
     validate_channel_delays_and_offsets_helper,
     validate_control_room_helper,
     validate_export_options_helper,
+    validate_link_groups_helper,
     validate_session_mix_params_helper,
     validate_take_lanes,
 )
@@ -481,6 +482,16 @@ class _SessionValidationMixin(_SessionMixinHost):
         # 4. Sidechain routes (unknown targets/triggers and bus-to-track sidechains)
         sc_candidates = sorted(set(all_tracks) | set(all_buses))
         valid_sc_names = ", ".join(sc_candidates) or "(none)"
+
+        # 3b. MixLinkGroup member validation
+        validate_link_groups_helper(
+            self.link_groups,
+            self.tracks,
+            self.buses,
+            sc_candidates=sc_candidates,
+            valid_sc_names=valid_sc_names,
+            report=report,
+        )
         for idx, route in enumerate(self.sidechains):
             target_is_track = route.target in self.tracks
             target_is_bus = route.target in self.buses

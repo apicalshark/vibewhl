@@ -732,6 +732,13 @@ class _SessionInspectMixin(_SessionMixinHost):
                 k: {"members": v["members"], "fader_db": v["fader_db"]}
                 for k, v in summary["vca_groups"].items()
             }
+        if summary.get("link_groups"):
+            out["link_groups"] = {
+                k: {"members": v["members"], "enabled": v["enabled"]}
+                for k, v in summary["link_groups"].items()
+            }
+        if summary.get("mix_snapshots"):
+            out["mix_snapshots"] = sorted(summary["mix_snapshots"].keys())
         if summary.get("sidechains"):
             out["sidechains"] = summary["sidechains"]
         if summary.get("post_master_fx_stages"):
@@ -740,6 +747,10 @@ class _SessionInspectMixin(_SessionMixinHost):
         compact_pl: dict[str, Any] = {}
         if pl.get("sections"):
             compact_pl["sections"] = [s["name"] for s in pl["sections"]]
+        if pl.get("markers"):
+            compact_pl["markers"] = [
+                {"beat": m["beat"], "name": m["name"]} for m in pl["markers"]
+            ]
         if pl.get("key_map"):
             compact_pl["key_map"] = pl["key_map"]
         if pl.get("chord_lane"):

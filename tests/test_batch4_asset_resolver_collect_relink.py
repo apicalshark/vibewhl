@@ -521,7 +521,7 @@ def test_freeze_fingerprint_tuning_drumkit_routing_and_portable_paths(
     from vibewhl.instruments import DrumKit, SampleInstrument, Synth
     from vibewhl.theory.tuning import TuningSystem
 
-    assert FREEZE_CACHE_VERSION == 4
+    assert FREEZE_CACHE_VERSION == 5
 
     # 1. Track.tuning change invalidates freeze fingerprint
     s1 = Session(bpm=120.0, bars=1)

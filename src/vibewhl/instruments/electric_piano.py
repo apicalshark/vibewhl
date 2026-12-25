@@ -92,36 +92,36 @@ def _model_voice_faust(model: ElectricPianoModel) -> str:
         # Fundamental tine + bell overtone (approx 7th/inharmonic partial) + warm bark saturation
         return """
         fund = os.osc(f) * en.adsr(0.0015, decay * 0.85, 0.18, 0.22, gate);
-        bell = (os.osc(f * 6.98) * 0.45 + os.osc(f * 13.7) * 0.2)
+        bell = (_nyq_osc(6.98) * 0.45 + _nyq_osc(13.7) * 0.2)
                * en.ar(0.0005, max(0.015, decay * 0.12), gate)
                * tine_bell * (0.4 + 0.6 * gain);
-        harm2 = os.osc(f * 2.0) * 0.22 * en.adsr(0.002, decay * 0.45, 0.08, 0.18, gate);
+        harm2 = _nyq_osc(2.0) * 0.22 * en.adsr(0.002, decay * 0.45, 0.08, 0.18, gate);
         raw_voice = fund + harm2 + bell;
         """
     if model == "reed":
         # Asymmetric reed harmonics (2nd + 3rd) with prominent bark drive on high velocity
         return """
         fund = os.osc(f) * en.adsr(0.001, decay * 0.75, 0.14, 0.18, gate);
-        odd3 = os.osc(f * 3.01) * (0.28 + 0.35 * bark * gain)
+        odd3 = _nyq_osc(3.01) * (0.28 + 0.35 * bark * gain)
                * en.adsr(0.001, decay * 0.35, 0.05, 0.14, gate);
-        bell = os.osc(f * 5.04) * 0.18 * tine_bell * en.ar(0.0008, 0.09, gate);
+        bell = _nyq_osc(5.04) * 0.18 * tine_bell * en.ar(0.0008, 0.09, gate);
         raw_voice = fund + odd3 + bell;
         """
     if model == "clavinet":
         # Plucked string pulse/sawtooth with tight percussive decay and twangy pickup comb
         return """
         env_main = en.adsr(0.0006, decay * 0.45, 0.05, 0.08, gate);
-        plk = (os.sawtooth(f) * 0.65 - os.sawtooth(f * 2.0) * 0.35) * env_main;
-        twang = os.osc(f * 4.0) * 0.25 * tine_bell * en.ar(0.0004, 0.06, gate);
+        plk = (os.sawtooth(f) * 0.65 - _nyq_saw(2.0) * 0.35) * env_main;
+        twang = _nyq_osc(4.0) * 0.25 * tine_bell * en.ar(0.0004, 0.06, gate);
         raw_voice = plk + twang;
         """
     # acoustic_piano: rich multi-partial string resonance with slight detuned unison
     return """
     env_main = en.adsr(0.0015, decay, 0.12, 0.28, gate);
-    s1 = os.osc(f * 0.9992) + os.osc(f * 1.0008);
-    s2 = os.osc(f * 2.001) * 0.42 * en.adsr(0.001, decay * 0.65, 0.06, 0.22, gate);
-    s3 = os.osc(f * 3.003) * 0.22 * en.adsr(0.001, decay * 0.4, 0.03, 0.16, gate);
-    s4 = os.osc(f * 4.006) * 0.14 * tine_bell * en.ar(0.0008, max(0.05, decay * 0.2), gate);
+    s1 = _nyq_osc(0.9992) + _nyq_osc(1.0008);
+    s2 = _nyq_osc(2.001) * 0.42 * en.adsr(0.001, decay * 0.65, 0.06, 0.22, gate);
+    s3 = _nyq_osc(3.003) * 0.22 * en.adsr(0.001, decay * 0.4, 0.03, 0.16, gate);
+    s4 = _nyq_osc(4.006) * 0.14 * tine_bell * en.ar(0.0008, max(0.05, decay * 0.2), gate);
     raw_voice = (s1 * 0.5 + s2 + s3 + s4) * env_main;
     """
 
@@ -155,6 +155,8 @@ stereo_width = hslider("stereo_width", 0.45, 0.0, 1.0, 0.001) : si.smoo;
 {FAUST_TRUE_STEREO_WIDTH_DEF}
 
 f = max(20.0, min(ma.SR * 0.42, freq));
+_nyq_osc(ratio) = select2((f * ratio) < (0.45 * ma.SR), 0.0, os.osc(min(0.45 * ma.SR, max(20.0, f * ratio))));
+_nyq_saw(ratio) = select2((f * ratio) < (0.45 * ma.SR), 0.0, os.sawtooth(min(0.45 * ma.SR, max(20.0, f * ratio))));
 {voice_block}
 
 // Mechanical key-click transient on attack and damper thump on release
@@ -177,9 +179,12 @@ trem_lfo = os.osc(max(0.01, tremolo_rate));
 trem_l = 1.0 - tremolo_depth * 0.5 * (1.0 + trem_lfo);
 trem_r = 1.0 - tremolo_depth * 0.5 * (1.0 - trem_lfo);
 
-sig_l = _soft_lim(toned * gain * 0.72 * trem_l);
-sig_r = _soft_lim(toned * gain * 0.72 * trem_r);
-process = _ms_width_stereo(sig_l, sig_r, stereo_width);
+_clean = toned : fi.svf.hp(20.0, 0.70710678);
+sig_l = _soft_lim(_clean * gain * 0.72 * trem_l);
+sig_r = _soft_lim(_clean * gain * 0.72 * trem_r);
+_bus_lim = _ <: _, max(1.0, (abs : an.amp_follower_ud(0.0005, 0.08)) / 0.82) : / : _soft_lim;
+process = _ms_width_stereo(sig_l, sig_r, stereo_width) : (_soft_lim : fi.svf.hp(20.0, 0.70710678)), (_soft_lim : fi.svf.hp(20.0, 0.70710678));
+effect = (fi.svf.hp(20.0, 0.70710678) : _bus_lim), (fi.svf.hp(20.0, 0.70710678) : _bus_lim);
 """
     with _TOPOLOGY_DSP_CACHE_LOCK:
         _TOPOLOGY_DSP_CACHE[key] = dsp
@@ -207,9 +212,22 @@ class ElectricPianoEngine(_ParameterizedFaustSynth):
         brightness: float | Any = _UNSET,
         decay: float | Any = _UNSET,
         stereo_width: float | Any = _UNSET,
+        num_voices: int = 12,
+        oversample: int = 2,
+        voice_mode: str = "poly",
+        glide_ms: float = 0.0,
         name: str | None = None,
         **extra_params: Any,
     ) -> None:
+        if int(oversample) not in (1, 2, 4):
+            raise ParameterValidationError(
+                f"ElectricPianoEngine.oversample must be one of (1, 2, 4), got {oversample!r}"
+            )
+        if int(num_voices) < 1:
+            raise ParameterValidationError(
+                f"ElectricPianoEngine.num_voices must be >= 1, got {num_voices!r}"
+            )
+
         base: dict[str, Any] = {}
         if preset is not None:
             pkey = str(preset).strip().lower()
@@ -256,7 +274,11 @@ class ElectricPianoEngine(_ParameterizedFaustSynth):
         self.name: str = name or preset or f"electric_piano_{self.model}"
         super().__init__(
             dsp_code=dsp_code,
+            num_voices=int(num_voices),
             params=resolved,
+            oversample=int(oversample),
+            voice_mode=voice_mode,
+            glide_ms=float(glide_ms),
         )
 
     @classmethod
@@ -277,6 +299,10 @@ class ElectricPianoEngine(_ParameterizedFaustSynth):
             "engine": "ElectricPianoEngine",
             "model": self.model,
             "preset": self.preset_name,
+            "num_voices": int(self.num_voices),
+            "oversample": int(self.oversample),
+            "voice_mode": str(self.voice_mode),
+            "glide_ms": float(self.glide_ms),
             "params": dict(self.params),
         }
 
@@ -293,6 +319,10 @@ class ElectricPianoEngine(_ParameterizedFaustSynth):
             params={
                 "model": self.model,
                 "preset": self.preset_name,
+                "num_voices": int(self.num_voices),
+                "oversample": int(self.oversample),
+                "voice_mode": str(self.voice_mode),
+                "glide_ms": float(self.glide_ms),
                 **{k: float(v) for k, v in self.params.items()},
             },
         )
@@ -309,9 +339,17 @@ class ElectricPianoEngine(_ParameterizedFaustSynth):
         raw = dict(preset.params)
         mdl = raw.pop("model", "tine")
         pname = raw.pop("preset", None)
+        num_voices = int(raw.pop("num_voices", 12))
+        oversample = int(raw.pop("oversample", 2))
+        voice_mode = str(raw.pop("voice_mode", "poly"))
+        glide_ms = float(raw.pop("glide_ms", 0.0))
         return cls(
             model=mdl,
             preset=pname,
+            num_voices=num_voices,
+            oversample=oversample,
+            voice_mode=voice_mode,
+            glide_ms=glide_ms,
             name=preset.name,
             **raw,
         )

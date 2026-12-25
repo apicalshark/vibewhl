@@ -356,6 +356,51 @@ def _pad_min_length(data: np.ndarray, min_len: int) -> np.ndarray:
     return np.pad(data, ((0, 0), (0, pad)), mode="constant")
 
 
+def _delay_leading_samples(
+    data: np.ndarray, delay_samples: int, target_len: int
+) -> np.ndarray:
+    """Delay a 1D or 2D array by ``delay_samples`` leading zeros and pad to ``target_len``.
+
+    Zero-copy fast path when ``delay_samples == 0`` and ``data.shape[-1] >= target_len``.
+    """
+    d = max(0, int(delay_samples))
+    n = data.shape[-1]
+    if d == 0 and n >= target_len:
+        return data
+    out_len = max(target_len, d + n)
+    if data.ndim == 1:
+        out = np.zeros(out_len, dtype=data.dtype)
+        out[d : d + n] = data
+        return out
+    out = np.zeros((data.shape[0], out_len), dtype=data.dtype)
+    out[:, d : d + n] = data
+    return out
+
+
+def _align_latency_branches(
+    branches: list[tuple[np.ndarray, int]],
+    base_len: int,
+) -> tuple[list[np.ndarray], int, int]:
+    """Align rendered branch arrays to the maximum branch latency with zero-copy fast path.
+
+    Returns ``(aligned_arrays, out_len, max_latency)``.
+    """
+    if not branches:
+        return [], base_len, 0
+    max_lat = max(lat for _, lat in branches)
+    if max_lat == 0:
+        out_len = max(base_len, max(arr.shape[-1] for arr, _ in branches))
+        return [arr for arr, _ in branches], out_len, 0
+    out_len = max(
+        base_len + max_lat,
+        max(arr.shape[-1] + (max_lat - lat) for arr, lat in branches),
+    )
+    aligned = [
+        _delay_leading_samples(arr, max_lat - lat, out_len) for arr, lat in branches
+    ]
+    return aligned, out_len, max_lat
+
+
 def _run_branch(
     branch: Any,
     buf: AudioBuffer,
@@ -908,8 +953,7 @@ class FrequencySplitFX:
             bands = _split_lr4_bands(dry, self._crossovers)
 
         any_solo = any(self._solos)
-        band_outputs: list[tuple[float, np.ndarray]] = []
-        out_len = n
+        band_outputs: list[tuple[float, np.ndarray, int]] = []
         for band_data, branch, weight, muted, soloed in zip(
             bands, self._chains, self._weights, self._mutes, self._solos, strict=True
         ):
@@ -922,6 +966,7 @@ class FrequencySplitFX:
                 continue
             if branch is None:
                 processed = band_data
+                lat = 0
             else:
                 band_buf = AudioBuffer(band_data.astype(np.float32))
                 processed = _run_branch(
@@ -931,26 +976,61 @@ class FrequencySplitFX:
                     timeline=timeline,
                     sidechain_trigger=sidechain_trigger,
                 )
-            out_len = max(out_len, processed.shape[1])
-            band_outputs.append((weight, processed))
+                lat = _estimate_branch_latency_samples(branch)
+            band_outputs.append((weight, processed, lat))
 
+        aligned_branches, out_len, max_lat = _align_latency_branches(
+            [(proc, lat) for _, proc, lat in band_outputs], n
+        )
         out = np.zeros((2, out_len), dtype=np.float64)
-        for weight, processed in band_outputs:
-            out[:, : processed.shape[1]] += weight * processed
+        for (weight, _, _), aligned_proc in zip(
+            band_outputs, aligned_branches, strict=True
+        ):
+            out[:, : aligned_proc.shape[1]] += weight * aligned_proc
 
         if self._mix < 1.0:
             aligned_dry = (
                 dry if self._linear_phase else _align_lr4_dry(dry, self._crossovers)
             )
-            aligned_dry = _pad_min_length(aligned_dry, out_len)
+            aligned_dry = _delay_leading_samples(aligned_dry, max_lat, out_len)
             out = (1.0 - self._mix) * aligned_dry + self._mix * out
         return AudioBuffer(out.astype(np.float32))
 
+    @property
+    def latency_samples(self) -> int:
+        """Maximum reported branch latency across active bands in samples (>= 0)."""
+        if not self._enabled:
+            return 0
+        any_solo = any(self._solos)
+        max_lat = 0
+        for branch, weight, muted, soloed in zip(
+            self._chains, self._weights, self._mutes, self._solos, strict=True
+        ):
+            if any_solo:
+                if not soloed or muted:
+                    continue
+            elif muted:
+                continue
+            if weight == 0.0 or branch is None:
+                continue
+            max_lat = max(max_lat, _estimate_branch_latency_samples(branch))
+        return max_lat
+
     def align_dry(self, buf: AudioBuffer) -> AudioBuffer:
-        """Return *buf* phase-aligned to the LR4 crossover network for dry/wet blending."""
-        if self._linear_phase or not self._crossovers or buf.num_samples == 0:
+        """Return *buf* phase- and latency-aligned to the crossover network for dry/wet blending."""
+        if buf.num_samples == 0:
             return buf
-        aligned = _align_lr4_dry(buf.data.astype(np.float64), self._crossovers)
+        lat = self.latency_samples
+        needs_lr4 = not self._linear_phase and bool(self._crossovers)
+        if not needs_lr4 and lat == 0:
+            return buf
+        aligned = (
+            _align_lr4_dry(buf.data.astype(np.float64), self._crossovers)
+            if needs_lr4
+            else buf.data.astype(np.float64, copy=False)
+        )
+        if lat > 0:
+            aligned = _delay_leading_samples(aligned, lat, buf.num_samples + lat)
         return AudioBuffer(aligned.astype(np.float32))
 
     def inspect(self) -> dict[str, Any]:
@@ -1226,6 +1306,7 @@ class MidSideFX:
         mid = (dry[0] + dry[1]) * _INV_SQRT2
         side = (dry[0] - dry[1]) * _INV_SQRT2
 
+        mid_lat = 0
         if self._mid_chain is not None:
             mid_in = AudioBuffer(np.vstack([mid, mid]).astype(np.float32))
             mid_proc = _run_branch(
@@ -1236,7 +1317,9 @@ class MidSideFX:
                 sidechain_trigger=sidechain_trigger,
             )
             mid = 0.5 * (mid_proc[0] + mid_proc[1])
+            mid_lat = _estimate_branch_latency_samples(self._mid_chain)
 
+        side_lat = 0
         if self._side_chain is not None:
             side_in = AudioBuffer(np.vstack([side, side]).astype(np.float32))
             side_proc = _run_branch(
@@ -1247,8 +1330,12 @@ class MidSideFX:
                 sidechain_trigger=sidechain_trigger,
             )
             side = 0.5 * (side_proc[0] + side_proc[1])
+            side_lat = _estimate_branch_latency_samples(self._side_chain)
 
-        out_len = max(n, mid.size, side.size)
+        aligned_ms, out_len, max_lat = _align_latency_branches(
+            [(mid, mid_lat), (side, side_lat)], n
+        )
+        mid, side = aligned_ms[0], aligned_ms[1]
         if mid.size < out_len:
             mid = np.pad(mid, (0, out_len - mid.size), mode="constant")
         if side.size < out_len:
@@ -1264,8 +1351,19 @@ class MidSideFX:
         out = np.vstack([out_l, out_r])
 
         if self._mix < 1.0:
-            out = (1.0 - self._mix) * _pad_min_length(dry, out_len) + self._mix * out
+            aligned_dry = _delay_leading_samples(dry, max_lat, out_len)
+            out = (1.0 - self._mix) * aligned_dry + self._mix * out
         return AudioBuffer(out.astype(np.float32))
+
+    @property
+    def latency_samples(self) -> int:
+        """Maximum reported latency across Mid and Side chains in samples (>= 0)."""
+        if not self._enabled:
+            return 0
+        return max(
+            _estimate_branch_latency_samples(self._mid_chain),
+            _estimate_branch_latency_samples(self._side_chain),
+        )
 
     def inspect(self) -> dict[str, Any]:
         """Return structured read-only M/S rack settings and recursively serialized chains."""

@@ -33,6 +33,11 @@ from vibewhl.core.buffer import (
     _validate_fade_curve,
     _validate_finite_float,
 )
+from vibewhl.core.errors import (
+    LookupValidationError,
+    ParameterValidationError,
+    TypeValidationError,
+)
 from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.pattern import Pattern, slice_notes_to_window
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
@@ -74,7 +79,7 @@ class ClipFXProtocol(Protocol):
 def _validate_start(name: str, value: float) -> float:
     v = float(value)
     if v < 0:
-        raise ValueError(f"{name} must be >= 0, got {v}")
+        raise ParameterValidationError(f"{name} must be >= 0, got {v}")
     return v
 
 
@@ -86,7 +91,9 @@ def _validate_key_mode(mode: str) -> KeyMode:
     norm = str(mode).strip().lower()
     if norm not in _VALID_KEY_MODES:
         valid = ", ".join(_VALID_KEY_MODES)
-        raise ValueError(f"Unknown key_mode {mode!r}. Valid modes: {valid}")
+        raise ParameterValidationError(
+            f"Unknown key_mode {mode!r}. Valid modes: {valid}"
+        )
     return norm  # type: ignore[return-value]
 
 
@@ -139,11 +146,11 @@ class PatternClip(Clip):
         if isinstance(self.pattern, (list, tuple)):
             self.pattern = Pattern(notes=list(self.pattern))
         if self.length_beats is not None and float(self.length_beats) <= 0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"PatternClip.length_beats must be > 0, got {self.length_beats}"
             )
         if float(self.offset_beats) < 0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"PatternClip.offset_beats must be >= 0, got {self.offset_beats}"
             )
 
@@ -188,18 +195,18 @@ def _validate_warp_markers(
     label: str = "AudioClip warp_markers",
 ) -> tuple[np.ndarray, np.ndarray]:
     if len(markers) < 2:
-        raise ValueError(f"{label} requires at least 2 points")
+        raise ParameterValidationError(f"{label} requires at least 2 points")
     src_times = np.array([m[0] for m in markers], dtype=np.float64)
     dst_vals = np.array([m[1] for m in markers], dtype=np.float64)
     if not (np.all(np.isfinite(src_times)) and np.all(np.isfinite(dst_vals))):
-        raise ValueError(f"{label} must contain only finite timestamps")
+        raise ParameterValidationError(f"{label} must contain only finite timestamps")
     if (
         src_times[0] < 0
         or dst_vals[0] < 0
         or np.any(np.diff(dst_vals) <= 0)
         or np.any(np.diff(src_times) < 0)
     ):
-        raise ValueError(
+        raise ParameterValidationError(
             f"{label} must be non-negative and increasing in source and destination time"
         )
     return src_times, dst_vals
@@ -236,7 +243,7 @@ def _apply_warp(
     if out_len <= 0:
         return AudioBuffer.silence(0)
     if out_len > _MAX_WARP_SAMPLES:
-        raise ValueError(
+        raise ParameterValidationError(
             f"AudioClip warp output length ({out_len} samples / "
             f"{out_len / SAMPLE_RATE:.1f}s) exceeds maximum allowed limit "
             f"({_MAX_WARP_SAMPLES} samples / {_MAX_WARP_SAMPLES / SAMPLE_RATE:.1f}s)"
@@ -267,7 +274,7 @@ def _apply_beat_warp(
     if out_len <= 0:
         return AudioBuffer.silence(0)
     if out_len > _MAX_WARP_SAMPLES:
-        raise ValueError(
+        raise ParameterValidationError(
             f"AudioClip warp output length ({out_len} samples / "
             f"{out_len / SAMPLE_RATE:.1f}s) exceeds maximum allowed limit "
             f"({_MAX_WARP_SAMPLES} samples / {_MAX_WARP_SAMPLES / SAMPLE_RATE:.1f}s)"
@@ -317,7 +324,9 @@ _VALID_OVERLAP_MODES: frozenset[str] = frozenset({"crossfade", "sum"})
 def _validate_overlap_mode(mode: str) -> OverlapMode:
     if mode not in _VALID_OVERLAP_MODES:
         valid = ", ".join(sorted(_VALID_OVERLAP_MODES))
-        raise ValueError(f"Invalid overlap_mode {mode!r}; expected one of: {valid}")
+        raise ParameterValidationError(
+            f"Invalid overlap_mode {mode!r}; expected one of: {valid}"
+        )
     return mode  # type: ignore[return-value]
 
 
@@ -506,22 +515,26 @@ class AudioClip(Clip):
                         ) from None
                     raise
         if float(self.trim_start_sec) < 0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"AudioClip.trim_start_sec must be >= 0, got {self.trim_start_sec}"
             )
         if self.trim_end_sec is not None and float(self.trim_end_sec) <= float(
             self.trim_start_sec
         ):
-            raise ValueError("AudioClip.trim_end_sec must be > trim_start_sec")
+            raise ParameterValidationError(
+                "AudioClip.trim_end_sec must be > trim_start_sec"
+            )
         if float(self.stretch_rate) <= 0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"AudioClip.stretch_rate must be > 0, got {self.stretch_rate}"
             )
         if self.source_bpm is not None and float(self.source_bpm) <= 0:
-            raise ValueError(f"AudioClip.source_bpm must be > 0, got {self.source_bpm}")
+            raise ParameterValidationError(
+                f"AudioClip.source_bpm must be > 0, got {self.source_bpm}"
+            )
         self.warp_mode = validate_warp_mode(self.warp_mode)
         if self.warp_units not in ("seconds", "beats"):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"AudioClip.warp_units must be 'seconds' or 'beats', got {self.warp_units!r}"
             )
         if self.warp_markers is not None:
@@ -541,15 +554,15 @@ class AudioClip(Clip):
                 (float(a), float(b)) for a, b in self.beat_warp_markers
             ]
         if self.warp_markers is not None and self.beat_warp_markers is not None:
-            raise ValueError(
+            raise ParameterValidationError(
                 "AudioClip cannot specify both warp_markers and beat_warp_markers"
             )
         if self.follow_tempo and self.source_bpm is None and not self.beat_warp_markers:
-            raise ValueError(
+            raise ParameterValidationError(
                 "AudioClip with follow_tempo=True requires source_bpm or beat_warp_markers"
             )
         if float(self.fade_in_ms) < 0 or float(self.fade_out_ms) < 0:
-            raise ValueError("AudioClip fades must be >= 0 ms")
+            raise ParameterValidationError("AudioClip fades must be >= 0 ms")
         self.pitch_semitones = _validate_finite_float(
             "AudioClip.pitch_semitones", self.pitch_semitones
         )
@@ -566,7 +579,7 @@ class AudioClip(Clip):
                 self.loop_start_beats if self.loop_start_beats is not None else 0.0
             )
             if self.loop_end_beats <= lo_beats:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"AudioClip.loop_end_beats ({self.loop_end_beats}) must be > "
                     f"loop_start_beats ({lo_beats})"
                 )
@@ -579,21 +592,21 @@ class AudioClip(Clip):
         if self.fx is not None and not (
             callable(getattr(self.fx, "process", None)) or callable(self.fx)
         ):
-            raise TypeError(
+            raise TypeValidationError(
                 f"AudioClip.fx must have a callable process(AudioBuffer) or be callable, "
                 f"got {type(self.fx).__name__}"
             )
         if self.gain_envelope is not None and not isinstance(
             self.gain_envelope, AutomationLane
         ):
-            raise TypeError(
+            raise TypeValidationError(
                 f"AudioClip.gain_envelope must be an AutomationLane or None, "
                 f"got {type(self.gain_envelope).__name__}"
             )
         if self.pan_envelope is not None and not isinstance(
             self.pan_envelope, AutomationLane
         ):
-            raise TypeError(
+            raise TypeValidationError(
                 f"AudioClip.pan_envelope must be an AutomationLane or None, "
                 f"got {type(self.pan_envelope).__name__}"
             )
@@ -752,7 +765,7 @@ class AudioClip(Clip):
         elif self.tempo_sync:
             src_bpm = self._effective_source_bpm()
             if src_bpm is None:
-                raise ValueError(
+                raise ParameterValidationError(
                     "AudioClip with tempo_sync=True requires source_bpm "
                     "(or a BPM-tagged bundled sample or length_beats)"
                 )
@@ -829,7 +842,7 @@ class AudioClip(Clip):
                         or loop_s1 <= loop_s0
                         or loop_s1 > seg.num_samples
                     ):
-                        raise ValueError(
+                        raise ParameterValidationError(
                             f"AudioClip loop bounds [{self.loop_start_beats}, "
                             f"{self.loop_end_beats}] beats (samples [{loop_s0}, {loop_s1})) "
                             f"are out of range for segment of {seg.num_samples} samples"
@@ -1270,7 +1283,7 @@ class Section:
     def __post_init__(self) -> None:
         self.start_beat = _validate_start("Section.start_beat", self.start_beat)
         if float(self.length_beats) <= 0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Section.length_beats must be > 0, got {self.length_beats}"
             )
 
@@ -1302,13 +1315,13 @@ class SectionsLane:
             if s.name == name:
                 return s
         available = ", ".join(s.name for s in self.sections) or "(none)"
-        raise KeyError(f"Unknown section '{name}'. Available: {available}")
+        raise LookupValidationError(f"Unknown section '{name}'. Available: {available}")
 
     def add_section(
         self, name: str, start_beat: float, length_beats: float, *, mute: bool = False
     ) -> Section:
         if name in self:
-            raise ValueError(f"Section '{name}' already exists")
+            raise ParameterValidationError(f"Section '{name}' already exists")
         sec = Section(
             name=name,
             start_beat=float(start_beat),
@@ -1365,7 +1378,7 @@ class SectionsLane:
         if set(order) != {s.name for s in self.sections} or len(order) != len(
             self.sections
         ):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"reorder_sections order must list every section once; got {list(order)}, "
                 f"sections are {[s.name for s in self.sections]}"
             )
@@ -1478,7 +1491,7 @@ class ChordBlock:
     def __post_init__(self) -> None:
         self.start_beat = _validate_start("ChordBlock.start_beat", self.start_beat)
         if float(self.duration_beats) <= 0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"ChordBlock.duration_beats must be > 0, got {self.duration_beats}"
             )
         if isinstance(self.chord, str):
@@ -1527,7 +1540,7 @@ class ChordLane:
             for i, b in enumerate(self.blocks):
                 if b == chord:
                     return self.blocks.pop(i)
-            raise ValueError("ChordBlock not found in ChordLane")
+            raise ParameterValidationError("ChordBlock not found in ChordLane")
         if isinstance(chord, int) and not isinstance(chord, bool):
             return self.blocks.pop(chord)
         if isinstance(chord, float):
@@ -1537,8 +1550,8 @@ class ChordLane:
             for i, b in enumerate(self.blocks):
                 if b.start_beat <= chord < b.end_beat:
                     return self.blocks.pop(i)
-            raise KeyError(f"No chord block found at beat {chord}")
-        raise TypeError(
+            raise LookupValidationError(f"No chord block found at beat {chord}")
+        raise TypeValidationError(
             f"remove_chord() expected ChordBlock, int index, or float beat, got {type(chord).__name__}"
         )
 
@@ -1568,7 +1581,7 @@ class ChordLane:
         No-chord (`N`) and unknown (`X`) segments are skipped automatically.
         """
         if bpm <= 0:
-            raise ValueError(f"bpm must be > 0, got {bpm}")
+            raise ParameterValidationError(f"bpm must be > 0, got {bpm}")
         if isinstance(source, Path) or (
             isinstance(source, str) and "\n" not in source and Path(source).is_file()
         ):
@@ -1706,7 +1719,7 @@ def expand_pattern_clip(
     for n in notes:
         new_pitch = n.pitch + int(clip.transpose)
         if not 0 <= new_pitch <= 127:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"PatternClip transpose {clip.transpose:+d} pushes pitch {n.pitch} out of 0..127"
             )
         vel = int(np.clip(round(n.velocity * scale), 0, 127))
@@ -1911,7 +1924,7 @@ def render_instrument_notes(
     """Call `instrument.render(...)` passing only the kwargs its signature accepts."""
     render = getattr(instrument, "render", None)
     if not callable(render):
-        raise TypeError(
+        raise TypeValidationError(
             f"Instrument {type(instrument).__name__} has no callable render(notes, ...)"
         )
     params = inspect.signature(render).parameters
@@ -1959,11 +1972,11 @@ def render_instrument_notes(
             f"dropping unsupported expressive event(s)."
         )
         if strict_events:
-            raise ValueError(msg)
+            raise ParameterValidationError(msg)
         warnings.warn(msg, UserWarning, stacklevel=2)
     buf = render(notes, **kwargs)
     if not isinstance(buf, AudioBuffer):
-        raise TypeError(
+        raise TypeValidationError(
             f"Instrument.render returned {type(buf).__name__}, expected AudioBuffer"
         )
     return buf
@@ -2055,7 +2068,7 @@ def clip_summary(clip: Clip, timeline: Timeline | None = None) -> dict[str, Any]
 def _copy_clip_shifted(clip: Clip, new_start: float) -> Clip:
     if isinstance(clip, (PatternClip, AudioClip, AutomationClip)):
         return dataclasses.replace(clip, start_beat=float(new_start))
-    raise TypeError(f"Unsupported Clip subclass: {type(clip).__name__}")
+    raise TypeValidationError(f"Unsupported Clip subclass: {type(clip).__name__}")
 
 
 @dataclass(frozen=True)
@@ -2070,7 +2083,7 @@ class KeyMarker:
 
     def __post_init__(self) -> None:
         if float(self.start_beat) < 0.0:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"KeyMarker.start_beat must be >= 0, got {self.start_beat}"
             )
         # Validate tonic and mode eagerly
@@ -2130,15 +2143,17 @@ class KeyMap:
         """Insert a key marker modulated by ``semitones`` from the active key before ``start_beat``."""
         sb = float(start_beat)
         if sb < 0.0:
-            raise ValueError(f"KeyMarker.start_beat must be >= 0, got {start_beat}")
+            raise ParameterValidationError(
+                f"KeyMarker.start_beat must be >= 0, got {start_beat}"
+            )
         if sb == 0.0 and any(abs(m.start_beat) <= 1e-9 for m in self.markers):
-            raise ValueError(
+            raise ParameterValidationError(
                 "Cannot call modulate_at(0.0, ...) when a marker already exists at beat 0.0; "
                 "use add(0.0, ...) to replace the initial key."
             )
         prev = self.key_at(max(0.0, sb - 1e-6))
         if prev is None:
-            raise ValueError(
+            raise ParameterValidationError(
                 "Cannot call modulate_at() on an empty KeyMap; add an initial key first."
             )
         modulated = prev.modulate(semitones)
@@ -2183,13 +2198,13 @@ def _resolve_add_clip_args(
     if isinstance(track_name, Clip):
         resolved_clip = track_name
         if clip is not None and track is not None:
-            raise TypeError(
+            raise TypeValidationError(
                 f"{method_name}() received multiple values for track name "
                 "(both positional and keyword 'track=')"
             )
         if track is not None:
             if not isinstance(track, str):
-                raise TypeError(
+                raise TypeValidationError(
                     f"{method_name}() expected 'track' to be a str, got {type(track).__name__}"
                 )
             resolved_track = track
@@ -2202,45 +2217,45 @@ def _resolve_add_clip_args(
             )
             resolved_track = clip
         elif clip is None:
-            raise TypeError(
+            raise TypeValidationError(
                 f"{method_name}(clip, track=...) requires a track name via 'track=' "
                 f"or {method_name}(track_name, clip)"
             )
         else:
-            raise TypeError(
+            raise TypeValidationError(
                 f"{method_name}() expected track name (str) or 'track=' keyword, "
                 f"got {type(clip).__name__}"
             )
     elif track_name is None:
         if track is None:
-            raise TypeError(
+            raise TypeValidationError(
                 f"{method_name}() requires a track name via {method_name}(track_name, clip) "
                 f"or {method_name}(clip, track=...)"
             )
         if not isinstance(track, str):
-            raise TypeError(
+            raise TypeValidationError(
                 f"{method_name}() expected 'track' to be a str, got {type(track).__name__}"
             )
         if not isinstance(clip, Clip):
-            raise TypeError(
+            raise TypeValidationError(
                 f"{method_name}() expected a Clip, got {type(clip).__name__}"
             )
         resolved_track = track
         resolved_clip = clip
     elif isinstance(track_name, str):
         if track is not None:
-            raise TypeError(
+            raise TypeValidationError(
                 f"{method_name}() received multiple values for track name "
                 "(both positional 'track_name' and keyword 'track=')"
             )
         if not isinstance(clip, Clip):
-            raise TypeError(
+            raise TypeValidationError(
                 f"{method_name}() expected a Clip, got {type(clip).__name__}"
             )
         resolved_track = track_name
         resolved_clip = clip
     else:
-        raise TypeError(
+        raise TypeValidationError(
             f"{method_name}() expected 'track_name' (str) or Clip as first argument, "
             f"got {type(track_name).__name__}"
         )
@@ -2593,7 +2608,7 @@ class Playlist:
     def add_take_lane(self, track_name: str, lane: Any) -> Any:
         """Attach a :class:`TakeLane` to ``track_name`` for live comp resolution."""
         if not callable(getattr(lane, "flatten", None)):
-            raise TypeError(
+            raise TypeValidationError(
                 f"Playlist.add_take_lane expects a TakeLane with flatten(), got {type(lane).__name__}"
             )
         self.take_lanes[str(track_name)] = lane
@@ -2632,12 +2647,12 @@ class Playlist:
         """Remove and return `clip` (object or index) from `track_name`'s lane."""
         if isinstance(track_name, Clip):
             if not isinstance(clip, str):
-                raise TypeError(
+                raise TypeValidationError(
                     "remove_clip(clip, track_name) requires the track name as second argument"
                 )
             track_name, clip = clip, track_name  # type: ignore[assignment]
         if track_name not in self.clips_by_track:
-            raise KeyError(f"Unknown track '{track_name}' in Playlist")
+            raise LookupValidationError(f"Unknown track '{track_name}' in Playlist")
         lst = self.clips_by_track[track_name]
         if isinstance(clip, int) and not isinstance(clip, bool):
             return lst.pop(clip)
@@ -2648,8 +2663,8 @@ class Playlist:
             for i, c in enumerate(lst):
                 if c == clip:
                     return lst.pop(i)
-            raise ValueError(f"Clip not found on track '{track_name}'")
-        raise TypeError(
+            raise ParameterValidationError(f"Clip not found on track '{track_name}'")
+        raise TypeValidationError(
             f"remove_clip() expected a Clip or int index, got {type(clip).__name__}"
         )
 
@@ -2837,7 +2852,9 @@ class Playlist:
         tl = timeline or Timeline()
         ws, we = float(start_beat), float(end_beat)
         if we <= ws:
-            raise ValueError(f"slice_range requires end > start, got [{ws}, {we})")
+            raise ParameterValidationError(
+                f"slice_range requires end > start, got [{ws}, {we})"
+            )
         out = Playlist(sections=self.sections.slice_range(ws, we))  # type: ignore[attr-defined]
         for track, clips in self.clips_by_track.items():
             for clip in clips:
@@ -2893,7 +2910,7 @@ class Playlist:
                     )
                 elif isinstance(clip, AudioClip):
                     if clip.loop:
-                        raise ValueError(
+                        raise ParameterValidationError(
                             "Playlist.slice_range() does not yet support looped "
                             f"AudioClip at start_beat={clip.start_beat} on track '{track}'"
                         )
@@ -3037,7 +3054,7 @@ class Playlist:
                     if clip.tempo_sync:
                         src_bpm = clip._effective_source_bpm()
                         if src_bpm is None:
-                            raise ValueError(
+                            raise ParameterValidationError(
                                 "AudioClip with tempo_sync=True requires source_bpm to slice"
                             )
                         natural_beats = clip._trimmed_seconds * (src_bpm / 60.0)
@@ -3178,7 +3195,7 @@ def build_anime_structure(
     - `'full'`: 116-bar full arrangement including D-melo, Ochisabi, and +1 semitone Last Sabi lift.
     """
     if chords_per_bar <= 0 or beats_per_bar <= 0:
-        raise ValueError("chords_per_bar and beats_per_bar must be > 0")
+        raise ParameterValidationError("chords_per_bar and beats_per_bar must be > 0")
 
     sections = SectionsLane()
     chords = ChordLane()
@@ -3257,4 +3274,6 @@ def build_anime_structure(
         )
         return sections, chords
 
-    raise ValueError(f"Unknown anime form {form!r}. Available: 'tv_size', 'full'")
+    raise ParameterValidationError(
+        f"Unknown anime form {form!r}. Available: 'tv_size', 'full'"
+    )

@@ -10,6 +10,7 @@ Inspired by professional studio consoles and studio console's mix engine:
 from __future__ import annotations
 
 import copy
+import dataclasses
 import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import InitVar, dataclass, field
@@ -137,7 +138,15 @@ class Session(
     tuning_system: InitVar[Any | None] = None
     _render_midi_cache: (
         dict[tuple[str, float], tuple[list[Any], list[Any], list[Any]]] | None
-    ) = field(default=None, init=False, repr=False, compare=False)
+    ) = field(
+        default=None, init=False, repr=False, compare=False, metadata={"clone": "reset"}
+    )
+    _render_trim_leading_samples: int = field(
+        default=0, init=False, repr=False, compare=False, metadata={"clone": "reset"}
+    )
+    _mix_snapshots: dict[str, MixSnapshot] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
     _control_room: Any | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -209,36 +218,22 @@ class Session(
         # Deep-copy playlist first so Track.__deepcopy__ can bind to cloned.playlist
         # and intra-session Pattern identity is preserved across clips via memo.
         cloned_playlist = copy.deepcopy(self.playlist, memo)
-        cloned.playlist = cloned_playlist
-        cloned.bpm = float(self.bpm)
-        cloned.bars = float(self.bars)
-        cloned.beats_per_bar = int(self.beats_per_bar)
-        cloned.title = str(self.title)
-        cloned.tempo_points = copy.deepcopy(self.tempo_points, memo)
-        cloned.meter_map = copy.deepcopy(self.meter_map, memo)
-        cloned.tuning = copy.deepcopy(self.tuning, memo)
-        cloned.tracks = copy.deepcopy(self.tracks, memo)
-        cloned.buses = copy.deepcopy(self.buses, memo)
-        cloned.vca_groups = copy.deepcopy(self.vca_groups, memo)
-        cloned.sidechains = copy.deepcopy(self.sidechains, memo)
-        cloned.master_fx = copy.deepcopy(self.master_fx, memo)
-        cloned.master_gain_db = float(self.master_gain_db)
-        cloned.master_width = float(self.master_width)
-        cloned.pan_law = self.pan_law
-        cloned.modulations = copy.deepcopy(self.modulations, memo)
-        cloned.modulators = copy.deepcopy(self.modulators, memo)
-        cloned.post_master_fx = copy.deepcopy(self.post_master_fx, memo)
-        cloned.cache_dir = copy.deepcopy(self.cache_dir, memo)
-        cloned._render_midi_cache = None
-        cloned._control_room = copy.deepcopy(self._control_room, memo)
-        cloned._reference_audio = copy.deepcopy(self._reference_audio, memo)
-        cloned._reference_name = (
-            str(self._reference_name) if self._reference_name is not None else None
-        )
-        cloned._mute_overrides = copy.deepcopy(self._mute_overrides, memo)
-        cloned._last_validated_freeze_fingerprints = dict(
-            self._last_validated_freeze_fingerprints
-        )
+        object.__setattr__(cloned, "playlist", cloned_playlist)
+        for f in dataclasses.fields(cls):
+            if f.name == "playlist":
+                continue
+            if f.metadata.get("clone") == "reset":
+                if f.default_factory is not dataclasses.MISSING:
+                    val: Any = f.default_factory()
+                elif f.default is not dataclasses.MISSING:
+                    val = f.default
+                else:
+                    val = None
+                object.__setattr__(cloned, f.name, val)
+                continue
+            object.__setattr__(
+                cloned, f.name, copy.deepcopy(getattr(self, f.name), memo)
+            )
         for track in cloned.tracks.values():
             object.__setattr__(track, "_playlist", cloned_playlist)
         return cloned

@@ -88,7 +88,7 @@ vibewhl/
 │   │   ├── stems.py                # Stem separation engine & pluggable backend registry (`separate_stems`, `register_stem_backend`)
 │   │   ├── transcription.py        # Canonical `audio_to_midi()` (melody/drums/harmony) and `extract_groove_from_audio()`
 │   │   ├── stream.py               # Constant-memory `AudioStreamReader` / `AudioStreamWriter` (`soxr.ResampleStream`, opt-in `allow_ffmpeg=False`)
-│   │   ├── freeze.py               # Deterministic Track Freeze serialization primitives & content-addressed disk cache (`FREEZE_CACHE_VERSION = 4`)
+│   │   ├── freeze.py               # Deterministic Track Freeze serialization primitives & content-addressed disk cache (`FREEZE_CACHE_VERSION = 5`)
 │   │   ├── warp.py                 # Elastic audio `WarpMarker`, `apply_warp_markers`, `time_stretch_buffer`, `pitch_shift_buffer`
 │   │   ├── score_io.py             # Pure-Python MusicXML & ABC notation import/export (`ScoreData`, `import_score`, `export_score`)
 │   │   ├── interchange.py          # Structured `InterchangeReport` & `InterchangeIssue` fidelity diagnostics
@@ -170,6 +170,7 @@ vibewhl/
 │   │   ├── studio_reverb.py        # 7-algorithm `studio_reverb`, `spring_reverb`, `gated_reverb`, `STUDIO_REVERB_MODES`
 │   │   ├── creative_media.py       # Creative/media FX stages (`tape_machine`, `vinyl_emulator`, `granular_delay`, `reverse_delay`, `bbd_delay`, `stompbox_drive`, `wah_wah`, `auto_wah`, `octaver`, `step_filter`)
 │   │   ├── spectral.py             # STFT spectral FX (`spectral_freeze`, `spectral_blur`, `spectral_gate`, `spectral_resonator`, `ring_modulator`)
+│   │   ├── _fir_core.py            # Shared FIR linear-phase filter design & overlap-add convolution helpers
 │   │   ├── linear_eq.py            # Linear-phase FIR EQ & Match EQ (`linear_phase_eq`, `match_eq`, `extract_match_eq_profile`)
 │   │   ├── parametric_eq.py        # Unified multi-band parametric EQ (`parametric_eq`, `ParametricEQBand`)
 │   │   ├── routing.py              # DawDreamer DAG sidechain ducking, parallel saturation, dynamic vocal pocket

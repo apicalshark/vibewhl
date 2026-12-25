@@ -55,6 +55,44 @@ def parse_wt_bytes(raw: bytes, default_frame_size: int = 2048) -> np.ndarray:
     raise ValueError("Invalid .wt wavetable binary data.")
 
 
+def warp_rate_multiplier(warp_mode: str, warp_amount: float) -> float:
+    """Return effective phase-rate or harmonic-expansion multiplier for ``warp_mode``."""
+    amt = float(np.clip(warp_amount, 0.0, 1.0))
+    if warp_mode == "none" or amt <= 1e-6:
+        return 1.0
+    if warp_mode in ("bend", "bend_plus", "bend_minus"):
+        return 1.0 + 2.5 * amt
+    if warp_mode == "pwm":
+        return 1.0 / max(0.12, 1.0 - 0.85 * amt)
+    if warp_mode == "sync":
+        return 1.0 + 3.0 * amt
+    if warp_mode == "fm":
+        return 1.0 + 2.0 * math.pi * 0.35 * amt
+    if warp_mode == "fold":
+        return 1.0 + 4.0 * amt
+    return 1.0
+
+
+def select_warp_oversample(
+    max_freq_hz: float, warp_mode: str, peak_warp_amount: float
+) -> int:
+    """Select adaptive oversampling factor (1, 2, 4, or 8) for wavetable warp."""
+    amt = float(np.clip(peak_warp_amount, 0.0, 1.0))
+    if warp_mode == "none" or amt <= 1e-4:
+        return 1
+    mult = warp_rate_multiplier(warp_mode, amt)
+    eff_freq = float(max_freq_hz) * mult
+    if eff_freq > 4000.0 or (
+        warp_mode in ("pwm", "sync", "fold", "bend_minus")
+        and float(max_freq_hz) >= 400.0
+        and amt >= 0.4
+    ):
+        return 8
+    if eff_freq > 1800.0:
+        return 4
+    return 2
+
+
 def apply_phase_warp(
     phase: np.ndarray,
     warp_mode: str,
@@ -77,15 +115,23 @@ def apply_phase_warp(
         exp = 1.0 + amt * 2.5
         return np.power(np.clip(frac, 0.0, 1.0), exp)
     if warp_mode == "bend_minus":
-        # Inverse asymmetric phase bend- (power curve < 1)
-        exp = 1.0 / (1.0 + amt * 2.5)
-        return np.power(np.clip(frac, 0.0, 1.0), exp)
+        # Smooth bounded-derivative concave phase bend- (C^inf, f'(0) = 1 + 2.5 * amt)
+        k = amt * 2.5
+        x = np.clip(frac, 0.0, 1.0)
+        return ((1.0 + k) * x) / (1.0 + k * x)
     if warp_mode == "pwm":
-        # Compress active cycle into [0, 1 - 0.85 * amt]
+        # Compress active cycle into [0, width] with a smooth C2 knee around frac = width
         width = np.maximum(0.12, 1.0 - 0.85 * amt)
-        return np.minimum(0.999999, frac / width)
+        u = frac / width
+        r = np.minimum(0.35, np.maximum(0.05, 0.5 * amt))
+        u_lo = 1.0 - r
+        u_hi = 1.0 + r
+        t = np.clip((u - u_lo) / np.maximum(2.0 * r, 1e-6), 0.0, 1.0)
+        knee = u_lo + 2.0 * r * (t - t * t * t + 0.5 * t * t * t * t)
+        y = np.where(u <= u_lo, u, np.where(u < u_hi, knee, 0.999999))
+        return np.minimum(0.999999, y)
     if warp_mode == "sync":
-        # Hard-sync phase multiplier (1x .. 4x per cycle)
+        # Hard-sync phase multiplier (1x .. 4x per cycle); reset windowed in apply_post_wave_warp
         mult = 1.0 + 3.0 * amt
         return np.remainder(frac * mult, 1.0)
     if warp_mode == "fm":
@@ -98,8 +144,28 @@ def apply_post_wave_warp(
     sig: np.ndarray,
     warp_mode: str,
     warp_amount: float | np.ndarray,
+    phase: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Apply amplitude-domain wavefolder warp when ``warp_mode == 'fold'``."""
+    """Apply post-lookup warp: wavefolder (``fold``) or raised-cosine reset window (``sync``)."""
+    if warp_mode == "sync" and phase is not None:
+        amt_s = (
+            np.clip(warp_amount, 0.0, 1.0).astype(np.float64)
+            if isinstance(warp_amount, np.ndarray)
+            else float(np.clip(warp_amount, 0.0, 1.0))
+        )
+        if isinstance(amt_s, np.ndarray) or amt_s > 1e-6:
+            frac = np.remainder(phase, 1.0)
+            d = np.minimum(frac, 1.0 - frac)
+            eps = 0.08
+            win = np.where(d < eps, 0.5 - 0.5 * np.cos(np.pi * d / eps), 1.0)
+            blend = (
+                np.minimum(1.0, amt_s * 20.0)
+                if isinstance(amt_s, np.ndarray)
+                else min(1.0, amt_s * 20.0)
+            )
+            w_eff = 1.0 - blend * (1.0 - win)
+            return (sig * w_eff).astype(np.float32)
+        return sig
     if warp_mode != "fold":
         return sig
     amt = (

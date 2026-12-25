@@ -732,21 +732,17 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/assembly/_session_export.py": 6,
     "vibewhl/assembly/_session_mix_graph.py": 2,
     "vibewhl/assembly/_session_mix_helpers.py": 1,
-    "vibewhl/assembly/_session_mod_routes.py": 34,
     "vibewhl/assembly/_session_models.py": 5,
     "vibewhl/assembly/_session_modulation.py": 2,
     "vibewhl/assembly/_session_preview.py": 3,
     "vibewhl/assembly/_session_preview_window.py": 9,
     "vibewhl/assembly/_session_render.py": 1,
     "vibewhl/assembly/_session_routing.py": 6,
-    "vibewhl/assembly/_session_targets.py": 31,
     "vibewhl/assembly/_session_tracks.py": 18,
     "vibewhl/assembly/catalog.py": 1,
     "vibewhl/assembly/presets.py": 1,
     "vibewhl/assembly/registry.py": 3,
     "vibewhl/assembly/session.py": 1,
-    "vibewhl/assets.py": 24,
-    "vibewhl/cli.py": 11,
     "vibewhl/core/_biquad.py": 1,
     "vibewhl/core/_chain_protocol.py": 3,
     "vibewhl/core/_hooks.py": 7,
@@ -756,18 +752,15 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/core/comping.py": 1,
     "vibewhl/core/dither.py": 3,
     "vibewhl/core/dsp.py": 9,
-    "vibewhl/core/export.py": 43,
     "vibewhl/core/faust_util.py": 1,
     "vibewhl/core/freeze.py": 1,
     "vibewhl/core/midi_io.py": 17,
     "vibewhl/core/params.py": 1,
     "vibewhl/core/playback.py": 1,
-    "vibewhl/core/playlist.py": 62,
     "vibewhl/core/presets.py": 13,
     "vibewhl/core/reverse_engineer.py": 1,
     "vibewhl/core/score_io.py": 15,
     "vibewhl/core/sms_synth.py": 2,
-    "vibewhl/core/stream.py": 28,
     "vibewhl/core/timeline.py": 2,
     "vibewhl/core/transcription.py": 12,
     "vibewhl/core/warp.py": 14,
@@ -814,7 +807,6 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/instruments/genres.py": 2,
     "vibewhl/instruments/granular.py": 3,
     "vibewhl/instruments/protocol.py": 1,
-    "vibewhl/instruments/rack.py": 23,
     "vibewhl/instruments/sampler.py": 8,
     "vibewhl/instruments/sfz.py": 16,
     "vibewhl/instruments/soundfont.py": 1,
@@ -902,3 +894,77 @@ def test_file_backed_instruments_and_fx_participate_in_asset_protocol() -> None:
 
     amp_cab_src = (SRC_ROOT / "vibewhl/fx/amp_cab.py").read_text(encoding="utf-8")
     assert "resolve_asset_path" in amp_cab_src
+
+
+def _extract_module_all_and_lazy(path: Path) -> tuple[set[str], set[str]]:
+    """Statically parse __all__ and _LAZY_IMPORTS keys from a module via AST."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    all_names: set[str] = set()
+    lazy_names: set[str] = set()
+    for node in tree.body:
+        targets: list[ast.expr] = []
+        value: ast.expr | None = None
+        if isinstance(node, ast.Assign):
+            targets = list(node.targets)
+            value = node.value
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+            value = node.value
+        if value is None:
+            continue
+        for target in targets:
+            if (
+                isinstance(target, ast.Name)
+                and target.id == "__all__"
+                and isinstance(value, (ast.List, ast.Tuple, ast.Set))
+            ):
+                for elt in value.elts:
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                        all_names.add(elt.value)
+            elif (
+                isinstance(target, ast.Name)
+                and target.id == "_LAZY_IMPORTS"
+                and isinstance(value, ast.Dict)
+            ):
+                for key in value.keys:
+                    if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                        lazy_names.add(key.value)
+    return all_names, lazy_names
+
+
+def test_typed_error_exports_parity() -> None:
+    """All 11 VibewhlError classes are exported from vibewhl.core and vibewhl.core.errors."""
+    expected_errors = (
+        "AssetNotFoundError",
+        "CorruptAudioError",
+        "DSPExecutionError",
+        "LookupValidationError",
+        "MacroRouteDisabledError",
+        "MissingDependencyError",
+        "OfflineAssetError",
+        "ParameterValidationError",
+        "SessionValidationError",
+        "TypeValidationError",
+        "VibewhlError",
+    )
+    root_curated_errors = (
+        "MissingDependencyError",
+        "ParameterValidationError",
+        "SessionValidationError",
+        "VibewhlError",
+    )
+    core_errors_all, _ = _extract_module_all_and_lazy(
+        PACKAGE_ROOT / "core" / "errors.py"
+    )
+    core_pkg_all, core_pkg_lazy = _extract_module_all_and_lazy(
+        PACKAGE_ROOT / "core" / "__init__.py"
+    )
+    root_all, root_lazy = _extract_module_all_and_lazy(PACKAGE_ROOT / "__init__.py")
+
+    for name in expected_errors:
+        assert name in core_errors_all, f"{name} missing from core.errors.__all__"
+        assert name in core_pkg_all, f"{name} missing from vibewhl.core.__all__"
+        assert name in core_pkg_lazy, f"{name} missing from vibewhl.core._LAZY_IMPORTS"
+    for name in root_curated_errors:
+        assert name in root_all, f"{name} missing from vibewhl.__all__"
+        assert name in root_lazy, f"{name} missing from vibewhl._LAZY_IMPORTS"

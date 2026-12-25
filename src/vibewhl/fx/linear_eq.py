@@ -7,8 +7,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
-from scipy.fft import irfft, next_fast_len, rfft, rfftfreq
-from scipy.signal import oaconvolve
+from scipy.fft import next_fast_len, rfftfreq
 
 from vibewhl.core._biquad import (
     rbj_high_shelf_coeffs,
@@ -226,116 +225,18 @@ def _eval_curve_response(
     return np.power(10.0, interp_db / 20.0)
 
 
-def _adaptive_taps_for_bands(
-    base_taps: int,
-    bands: Sequence[dict[str, Any]] | None,
-    transition_oct: float | None,
-) -> int:
-    """Increase odd FIR tap count when narrow low-end bands require finer resolution."""
-    needed = int(base_taps)
-    if not bands:
-        return needed
-    fs = float(SAMPLE_RATE)
-    for spec in bands:
-        if not isinstance(spec, dict):
-            continue
-        raw_freq = spec.get("freq_hz", spec.get("cutoff_hz"))
-        if raw_freq is None:
-            continue
-        try:
-            freq_hz = float(raw_freq)
-        except (TypeError, ValueError):
-            continue
-        if freq_hz <= 0.0:
-            continue
-        btype = spec.get("type", spec.get("kind"))
-        if btype == "peak":
-            q = max(0.05, float(spec.get("q", 1.0)))
-            bw_hz = freq_hz / q
-            est = int(np.ceil(4.0 * fs / max(bw_hz, 4.0)))
-            needed = max(needed, est)
-        elif btype in ("highpass", "lowpass"):
-            if transition_oct is not None:
-                bw_hz = freq_hz * max(0.05, (2.0 ** float(transition_oct)) - 1.0)
-            else:
-                order = max(1.0, float(spec.get("order", 2)))
-                bw_hz = freq_hz / (0.5 * order)
-            est = int(np.ceil(3.0 * fs / max(bw_hz, 4.0)))
-            needed = max(needed, est)
-        elif btype == "low_shelf":
-            q = max(0.05, float(spec.get("q", 0.707)))
-            bw_hz = freq_hz / q
-            est = int(np.ceil(3.0 * fs / max(bw_hz, 4.0)))
-            needed = max(needed, est)
-    needed = min(32769, max(33, needed))
-    if needed % 2 == 0:
-        needed += 1
-    return needed
-
-
-def _design_linear_phase_fir(mag_response: np.ndarray, taps: int) -> np.ndarray:
-    """Build a symmetric zero-phase FIR kernel of odd length ``taps`` from ``mag_response``."""
-    nfft = (mag_response.size - 1) * 2
-    ir_full = irfft(mag_response, n=nfft)
-    half = taps // 2
-    # Circularly shift so sample 0 is at the center of the symmetric kernel
-    ir_centered = np.concatenate([ir_full[-half:], ir_full[: half + 1]])
-    window = np.kaiser(taps, beta=8.6)
-    return (ir_centered * window).astype(np.float64)
-
-
-def _design_minimum_phase_fir(mag_response: np.ndarray, taps: int) -> np.ndarray:
-    """Build a causal minimum-phase FIR kernel of length ``taps`` via real cepstrum."""
-    nfft = (mag_response.size - 1) * 2
-    log_mag = np.log(np.maximum(mag_response, 1e-6))
-    cepstrum = irfft(log_mag, n=nfft)
-    # Causal cepstral window: 1 at 0 and Nyquist, 2 for positive quefrencies, 0 for negative
-    win = np.zeros(nfft, dtype=np.float64)
-    win[0] = 1.0
-    win[1 : nfft // 2] = 2.0
-    win[nfft // 2] = 1.0
-    min_phase_spec = np.exp(rfft(cepstrum * win, n=nfft))
-    ir_full = irfft(min_phase_spec, n=nfft)
-    # Taper tail smoothly with half-Kaiser window so truncation causes minimal spectral ripple
-    kernel = ir_full[:taps].copy()
-    taper_len = max(16, taps // 8)
-    taper = np.kaiser(2 * taper_len, beta=8.6)[taper_len:]
-    kernel[-taper_len:] *= taper
-    return kernel.astype(np.float64)
-
-
-def _apply_fir_channel(
-    x: np.ndarray, kernel: np.ndarray, *, zero_phase: bool
-) -> np.ndarray:
-    """Convolve a 1D signal with ``kernel`` using reflect padding to prevent edge clicks."""
-    n = x.size
-    if n == 0:
-        return x.copy()
-    klen = kernel.size
-    if zero_phase:
-        half = klen // 2
-        pad_len = min(half, max(0, n - 1))
-        if pad_len > 0:
-            x_pad = (
-                np.pad(x, (pad_len, pad_len), mode="reflect")
-                if n > 1
-                else np.pad(x, (pad_len, pad_len), mode="edge")
-            )
-        else:
-            x_pad = x
-        if pad_len < half:
-            extra = half - pad_len
-            x_pad = np.pad(x_pad, (extra, extra), mode="constant")
-        conv = oaconvolve(x_pad, kernel, mode="same")
-        return conv[half : half + n]
-    # Causal minimum-phase convolution
-    pad_len = min(klen - 1, max(0, n - 1))
-    if pad_len > 0:
-        x_pad = np.pad(x, (pad_len, 0), mode="reflect")
-    else:
-        x_pad = x
-    conv = oaconvolve(x_pad, kernel, mode="full")
-    return conv[pad_len : pad_len + n]
+from vibewhl.fx._fir_core import (
+    adaptive_taps_for_bands as _adaptive_taps_for_bands,
+)
+from vibewhl.fx._fir_core import (
+    apply_fir_channel as _apply_fir_channel,
+)
+from vibewhl.fx._fir_core import (
+    design_linear_phase_fir as _design_linear_phase_fir,
+)
+from vibewhl.fx._fir_core import (
+    design_minimum_phase_fir as _design_minimum_phase_fir,
+)
 
 
 def _apply_eq_kernel(

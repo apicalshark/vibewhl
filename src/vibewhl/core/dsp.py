@@ -380,13 +380,54 @@ def _varispeed_stretch(buf: AudioBuffer, rate: float | np.ndarray) -> AudioBuffe
             src_pos = np.clip(
                 np.interp(out_grid, cum_out, src_edges), 0.0, float(n - 1)
             )
+            if n < 4 or out_len < 2:
+                base_idx = np.arange(n, dtype=np.float64)
+                out = np.vstack(
+                    [
+                        np.interp(src_pos, base_idx, buf.data[ch].astype(np.float64))
+                        for ch in range(2)
+                    ]
+                )
+                return AudioBuffer(np.ascontiguousarray(out, dtype=np.float32))
             base_idx = np.arange(n, dtype=np.float64)
-            out = np.vstack(
-                [
-                    np.interp(src_pos, base_idx, buf.data[ch].astype(np.float64))
-                    for ch in range(2)
-                ]
+            inst_rates = np.maximum(
+                np.interp(src_pos, base_idx, rate.astype(np.float64)),
+                1e-6,
             )
+            fc_scale = 0.90
+            max_ratio = float(np.max(inst_rates))
+            min_fc = min(1.0, fc_scale / max(1.0, max_ratio))
+            eff_half = math.ceil(_SINC_HALF_WIDTH / max(min_fc, 0.25))
+            padded = np.ascontiguousarray(
+                np.pad(
+                    buf.data.astype(np.float64, copy=False),
+                    ((0, 0), (eff_half, eff_half)),
+                    mode="edge",
+                ),
+                dtype=np.float64,
+            )
+            sinc_lut = _get_kaiser_sinc_lut()
+            pos_v = np.ascontiguousarray(src_pos, dtype=np.float64)
+            ratios_v = np.ascontiguousarray(inst_rates, dtype=np.float64)
+            kernel = _get_jit_kernel(_kaiser_sinc_pitch_bend_kernel)
+            if kernel is _kaiser_sinc_pitch_bend_kernel:
+                out = _kaiser_sinc_pitch_bend_numpy(
+                    padded, pos_v, ratios_v, eff_half, sinc_lut, fc_scale
+                )
+            else:
+                out = np.asarray(
+                    kernel(
+                        padded,
+                        pos_v,
+                        ratios_v,
+                        int(eff_half),
+                        sinc_lut,
+                        float(fc_scale),
+                        float(_SINC_OVERSAMPLE),
+                        int(_SINC_LUT_MAX),
+                    ),
+                    dtype=np.float32,
+                )
             return AudioBuffer(np.ascontiguousarray(out, dtype=np.float32))
 
     scalar_rate = float(rate)
@@ -903,7 +944,8 @@ def resample_grain_kaiser_sinc(
     if eff_len <= 0:
         return np.zeros((2, 0), dtype=np.float32)
 
-    # Unity-pitch fast path (no anti-aliasing filter needed)
+    # Unity-pitch fast path: direct copy only on exact integer offsets;
+    # fractional offsets use the 32-tap Kaiser-sinc LUT with fc=1.0.
     if abs(pitch_ratio - 1.0) < 1e-6:
         i0 = math.floor(src_start)
         frac = src_start - i0
@@ -912,18 +954,10 @@ def resample_grain_kaiser_sinc(
         take = s1 - s0
         if abs(frac) < 1e-6 and take == eff_len:
             return padded_cf[:, s0:s1].astype(np.float32, copy=True)
-        idx = np.clip(
-            np.arange(eff_len, dtype=np.int64) + i0 + pad_len,
-            0,
-            padded_cf.shape[1] - 2,
-        )
-        f32 = np.float32(frac)
-        return (
-            (np.float32(1.0) - f32) * padded_cf[:, idx] + f32 * padded_cf[:, idx + 1]
-        ).astype(np.float32, copy=False)
-
-    fc_scale = 0.84
-    fc = min(1.0, fc_scale / max(1.0, float(pitch_ratio)))
+        fc = 1.0
+    else:
+        fc_scale = 0.84
+        fc = min(1.0, fc_scale / max(1.0, float(pitch_ratio)))
     eff_half = math.ceil(_SINC_HALF_WIDTH / max(fc, 0.25))
     sinc_lut = _get_kaiser_sinc_lut()
     _ = src_len  # retained for signature clarity
@@ -1014,7 +1048,8 @@ def adsr_envelope(
     if d_end > a_end:
         if decay_curve == "exp":
             t = np.linspace(0.0, 1.0, d_end - a_end, dtype=np.float32)
-            env[a_end:d_end] = 1.0 - (1.0 - sus) * (1.0 - np.exp(-4.0 * t))
+            exp_norm = (1.0 - np.exp(-4.0 * t)) / np.float32(1.0 - math.exp(-4.0))
+            env[a_end:d_end] = 1.0 - (1.0 - sus) * exp_norm
         else:
             env[a_end:d_end] = np.linspace(1.0, sus, d_end - a_end, dtype=np.float32)
 
@@ -1037,9 +1072,11 @@ def adsr_envelope(
         if release_curve == "exp":
             if rel_start_val > 1e-6:
                 t = np.linspace(0.0, 1.0, seg_n, dtype=np.float32)
-                env[gate_end:r_end] = rel_start_val * np.exp(-5.0 * t).astype(
-                    np.float32
+                exp_tail = math.exp(-5.0)
+                rel_norm = (np.exp(-5.0 * t) - np.float32(exp_tail)) / np.float32(
+                    1.0 - exp_tail
                 )
+                env[gate_end:r_end] = rel_start_val * rel_norm.astype(np.float32)
         else:
             lin = np.linspace(1.0, 0.0, seg_n, dtype=np.float32)
             env[gate_end:r_end] = rel_start_val * (lin * np.sqrt(lin))

@@ -9,18 +9,30 @@ import subprocess
 import warnings
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Any, BinaryIO, Literal, Self
 
 import numpy as np
 import pedalboard.io as pb_io
 import soundfile as sf
 import soxr
 
-from vibewhl.core._m4a import _safe_ffmpeg_file_arg
+from vibewhl.core._m4a import (
+    _measure_true_peak_linear,
+    _resolve_aac_cutoff_hz,
+    _safe_ffmpeg_file_arg,
+)
 from vibewhl.core.buffer import CHANNELS, SAMPLE_RATE, AudioBuffer, validate_m4a_export
 from vibewhl.core.dither import DitherMode, StreamingDitherer
-from vibewhl.core.errors import DSPExecutionError
-from vibewhl.core.export import ExportFormat, _resolve_bit_depth_subtype
+from vibewhl.core.errors import (
+    AssetNotFoundError,
+    DSPExecutionError,
+    ParameterValidationError,
+)
+from vibewhl.core.export import (
+    ExportFormat,
+    _resolve_bit_depth_subtype,
+    _resolve_lossy_quality,
+)
 
 _LOSSLESS_STREAM_FORMATS: frozenset[ExportFormat] = frozenset(
     {ExportFormat.WAV, ExportFormat.FLAC, ExportFormat.AIFF}
@@ -55,9 +67,13 @@ def _normalize_channels(arr: np.ndarray) -> np.ndarray:
         if data.shape[0] == 1:
             data = np.vstack([data, data])
         elif data.shape[0] != CHANNELS:
-            raise ValueError(f"Expected 1 or 2 channels, got {data.shape[0]}")
+            raise ParameterValidationError(
+                f"Expected 1 or 2 channels, got {data.shape[0]}"
+            )
     else:
-        raise ValueError(f"Expected 1D or 2D audio array, got {data.ndim}D")
+        raise ParameterValidationError(
+            f"Expected 1D or 2D audio array, got {data.ndim}D"
+        )
     return np.ascontiguousarray(data, dtype=np.float32)
 
 
@@ -83,13 +99,13 @@ class AudioStreamReader:
             or not isinstance(target_sample_rate, int)
             or target_sample_rate <= 0
         ):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"target_sample_rate must be a positive integer, got {target_sample_rate!r}"
             )
 
         self._path = Path(path)
         if not self._path.is_file():
-            raise FileNotFoundError(f"Audio file not found: {self._path}")
+            raise AssetNotFoundError(f"Audio file not found: {self._path}")
 
         self._target_sample_rate = int(target_sample_rate)
         self._allow_ffmpeg = bool(allow_ffmpeg)
@@ -118,7 +134,9 @@ class AudioStreamReader:
         try:
             src_ch = int(raw_file.num_channels)
             if src_ch not in (1, 2):
-                raise ValueError(f"Expected 1 or 2 channels, got {src_ch}")
+                raise ParameterValidationError(
+                    f"Expected 1 or 2 channels, got {src_ch}"
+                )
             src_sr = round(float(raw_file.samplerate))
             self._source_sample_rate = src_sr
             self._source_channels = src_ch
@@ -233,13 +251,13 @@ class AudioStreamReader:
     def read_array(self, num_frames: int) -> np.ndarray:
         """Read up to ``num_frames`` frames as a canonical stereo ``(2, M)`` float32 array."""
         if self._closed:
-            raise ValueError("I/O operation on closed AudioStreamReader")
+            raise ParameterValidationError("I/O operation on closed AudioStreamReader")
         if (
             isinstance(num_frames, bool)
             or not isinstance(num_frames, int)
             or num_frames < 0
         ):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"num_frames must be a non-negative integer, got {num_frames!r}"
             )
         if num_frames == 0 or self._eof:
@@ -340,7 +358,7 @@ class AudioStreamReader:
     def read(self, num_frames: int) -> AudioBuffer:
         """Read up to ``num_frames`` frames as a canonical 48 kHz stereo ``AudioBuffer``."""
         if self._target_sample_rate != SAMPLE_RATE:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"AudioStreamReader.read() requires target_sample_rate={SAMPLE_RATE} to return "
                 f"AudioBuffer (got {self._target_sample_rate}); use read_array(), "
                 "iter_arrays(), or read_all_arrays() instead."
@@ -357,7 +375,7 @@ class AudioStreamReader:
             or not isinstance(chunk_frames, int)
             or chunk_frames <= 0
         ):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"chunk_frames must be a positive integer, got {chunk_frames!r}"
             )
         while True:
@@ -382,11 +400,11 @@ class AudioStreamReader:
             or not isinstance(chunk_frames, int)
             or chunk_frames <= 0
         ):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"chunk_frames must be a positive integer, got {chunk_frames!r}"
             )
         if self._target_sample_rate != SAMPLE_RATE:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"AudioStreamReader.iter_chunks() requires target_sample_rate={SAMPLE_RATE} "
                 f"to return AudioBuffer chunks (got {self._target_sample_rate}); "
                 "use iter_arrays() or read_all_arrays() instead."
@@ -400,7 +418,7 @@ class AudioStreamReader:
     def read_all(self, chunk_frames: int = SAMPLE_RATE) -> AudioBuffer:
         """Read the entire remaining stream into a single canonical ``AudioBuffer``."""
         if self._target_sample_rate != SAMPLE_RATE:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"AudioStreamReader.read_all() requires target_sample_rate={SAMPLE_RATE} "
                 f"to return AudioBuffer (got {self._target_sample_rate}); "
                 "use read_all_arrays() or iter_arrays() instead."
@@ -474,13 +492,15 @@ class AudioStreamWriter:
         dither: DitherMode | bool | str | None = "auto",
         dither_seed: int | None = 0,
         clip_guard: Literal["warn", "raise", "none"] = "warn",
+        m4a_max_peak_dbfs: float | None = None,
+        cutoff_hz: int | None = None,
     ) -> None:
         if (
             isinstance(sample_rate, bool)
             or not isinstance(sample_rate, int)
             or sample_rate <= 0
         ):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"sample_rate must be a positive integer, got {sample_rate!r}"
             )
         if (
@@ -488,18 +508,20 @@ class AudioStreamWriter:
             or not isinstance(num_channels, int)
             or num_channels not in (1, 2)
         ):
-            raise ValueError(f"num_channels must be 1 or 2, got {num_channels!r}")
+            raise ParameterValidationError(
+                f"num_channels must be 1 or 2, got {num_channels!r}"
+            )
 
         cg_norm = str(clip_guard).strip().lower()
         if cg_norm == "limit":
-            raise ValueError(
+            raise ParameterValidationError(
                 "clip_guard='limit' is not supported in single-pass AudioStreamWriter "
                 "because full-file peak normalization requires knowing the global peak "
                 "ahead of time; use export_buffer() or two-pass normalization."
             )
         if cg_norm not in _VALID_CLIP_GUARDS:
             valid = ", ".join(sorted(_VALID_CLIP_GUARDS))
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Unknown clip_guard={clip_guard!r}. Valid modes for AudioStreamWriter: {valid}"
             )
 
@@ -510,6 +532,7 @@ class AudioStreamWriter:
         self._closed: bool = False
         self._backend: Literal["soundfile", "pedalboard", "ffmpeg"] = "pedalboard"
         self._file: Any | None = None
+        self._raw_stream: BinaryIO | None = None
         self._sf_file: sf.SoundFile | None = None
         self._proc: subprocess.Popen[bytes] | None = None
         self._resampler: soxr.ResampleStream | None = None
@@ -519,6 +542,12 @@ class AudioStreamWriter:
         self._peak_max: float = 0.0
         self._clipped_samples: int = 0
         self._clip_warned: bool = False
+        self._m4a_max_peak_dbfs: float | None = (
+            float(m4a_max_peak_dbfs) if m4a_max_peak_dbfs is not None else None
+        )
+        self._m4a_peak_exceeded_chunks: int = 0
+        self._m4a_peak_max: float = 0.0
+        self._m4a_peak_warned: bool = False
         self._subtype: str | None = None
         self._ditherer: StreamingDitherer | None = None
 
@@ -532,8 +561,14 @@ class AudioStreamWriter:
         self._subtype = subtype
 
         if fmt == ExportFormat.M4A:
-            bitrate = str(quality) if quality is not None else "320k"
-            ffmpeg_bin = validate_m4a_export(bitrate=bitrate, codec="aac")
+            resolved_q = _resolve_lossy_quality(quality, fmt)
+            bitrate = str(resolved_q) if resolved_q is not None else "320k"
+            resolved_cutoff_hz = _resolve_aac_cutoff_hz(bitrate, cutoff_hz)
+            ffmpeg_bin = validate_m4a_export(
+                bitrate=bitrate,
+                codec="aac",
+                max_peak_dbfs=m4a_max_peak_dbfs,
+            )
             self._path.parent.mkdir(parents=True, exist_ok=True)
             cmd = [
                 ffmpeg_bin,
@@ -555,12 +590,18 @@ class AudioStreamWriter:
                 bitrate,
                 "-aac_pns",
                 "0",
-                "-movflags",
-                "+faststart",
-                "-f",
-                "ipod",
-                _safe_ffmpeg_file_arg(self._path),
             ]
+            if resolved_cutoff_hz is not None:
+                cmd.extend(["-cutoff", str(resolved_cutoff_hz)])
+            cmd.extend(
+                [
+                    "-movflags",
+                    "+faststart",
+                    "-f",
+                    "ipod",
+                    _safe_ffmpeg_file_arg(self._path),
+                ]
+            )
             self._proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.PIPE,
@@ -587,16 +628,23 @@ class AudioStreamWriter:
             )
             self._backend = "soundfile"
         else:
+            resolved_quality = _resolve_lossy_quality(quality, fmt)
             self._path.parent.mkdir(parents=True, exist_ok=True)
             kwargs: dict[str, Any] = {
                 "samplerate": self._sample_rate,
                 "num_channels": self._num_channels,
+                "format": fmt.value,
             }
-            if format is not None:
-                kwargs["format"] = fmt.value
-            if quality is not None:
-                kwargs["quality"] = quality
-            self._file = pb_io.AudioFile(str(self._path), "w", **kwargs)
+            if resolved_quality is not None:
+                kwargs["quality"] = resolved_quality
+            raw_stream = self._path.open("wb")
+            self._raw_stream = raw_stream
+            try:
+                self._file = pb_io.AudioFile(raw_stream, "w", **kwargs)
+            except Exception:
+                self._raw_stream = None
+                raw_stream.close()
+                raise
             self._backend = "pedalboard"
 
     @property
@@ -632,12 +680,35 @@ class AudioStreamWriter:
             clipped = int(np.sum(abs_arr > 1.0))
             if self._clip_guard == "raise":
                 peak_db = 20.0 * math.log10(chunk_peak)
-                raise ValueError(
+                raise ParameterValidationError(
                     f"AudioStreamWriter clip_guard='raise': peak {peak_db:+.2f} dBFS "
                     f"({clipped} clipped sample(s)) exceeds 0.0 dBFS full scale."
                 )
             self._peak_max = max(self._peak_max, chunk_peak)
             self._clipped_samples += clipped
+        if (
+            self._format == ExportFormat.M4A
+            and self._m4a_max_peak_dbfs is not None
+            and arr.shape[1] > 0
+        ):
+            tp = _measure_true_peak_linear(
+                arr.T,
+                sample_rate=self._sample_rate,
+                oversample=8,
+                quality="VHQ",
+            )
+            ceil = float(10.0 ** (self._m4a_max_peak_dbfs / 20.0))
+            if tp > ceil:
+                if self._clip_guard == "raise":
+                    tp_db = 20.0 * math.log10(max(1e-12, tp))
+                    raise ParameterValidationError(
+                        f"AudioStreamWriter clip_guard='raise': M4A 8x true peak "
+                        f"{tp_db:+.2f} dBTP exceeds m4a_max_peak_dbfs="
+                        f"{self._m4a_max_peak_dbfs:+.2f} dBFS; use export_buffer() "
+                        "for global peak trimming."
+                    )
+                self._m4a_peak_exceeded_chunks += 1
+                self._m4a_peak_max = max(self._m4a_peak_max, tp)
 
     def _write_frames(self, arr: np.ndarray) -> int:
         n = int(arr.shape[1])
@@ -674,7 +745,7 @@ class AudioStreamWriter:
         and trailing frames are flushed on :meth:`close`.
         """
         if self._closed:
-            raise ValueError("I/O operation on closed AudioStreamWriter")
+            raise ParameterValidationError("I/O operation on closed AudioStreamWriter")
         needs_resample = False
         in_rate = self._sample_rate
         if isinstance(audio, AudioBuffer):
@@ -682,7 +753,7 @@ class AudioStreamWriter:
             needs_resample = in_rate != self._sample_rate
             if needs_resample:
                 if self._input_mode == "array":
-                    raise ValueError(
+                    raise ParameterValidationError(
                         "Cannot mix AudioBuffer inputs requiring resampling with raw "
                         "np.ndarray writes on the same AudioStreamWriter instance."
                     )
@@ -690,14 +761,14 @@ class AudioStreamWriter:
                     self._resampler_in_rate is not None
                     and self._resampler_in_rate != in_rate
                 ):
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Cannot change AudioBuffer sample_rate mid-stream "
                         f"({self._resampler_in_rate} Hz -> {in_rate} Hz)."
                     )
                 self._input_mode = "buffer"
             else:
                 if self._resampler is not None:
-                    raise ValueError(
+                    raise ParameterValidationError(
                         f"Cannot change AudioBuffer sample_rate mid-stream "
                         f"({self._resampler_in_rate} Hz -> {in_rate} Hz)."
                     )
@@ -706,7 +777,7 @@ class AudioStreamWriter:
             arr = audio.data
         else:
             if self._resampler is not None:
-                raise ValueError(
+                raise ParameterValidationError(
                     "Cannot mix raw np.ndarray writes with resampled AudioBuffer "
                     "writes on the same AudioStreamWriter instance."
                 )
@@ -715,9 +786,11 @@ class AudioStreamWriter:
             if arr.ndim == 1:
                 arr = arr[np.newaxis, :]
             elif arr.ndim != 2:
-                raise ValueError(f"Expected 1D or 2D audio array, got {arr.ndim}D")
+                raise ParameterValidationError(
+                    f"Expected 1D or 2D audio array, got {arr.ndim}D"
+                )
             if not np.all(np.isfinite(arr)):
-                raise ValueError(
+                raise ParameterValidationError(
                     "AudioStreamWriter.write() received non-finite samples (NaN or Inf)."
                 )
 
@@ -727,7 +800,7 @@ class AudioStreamWriter:
             elif arr.shape[0] == 2 and self._num_channels == 1:
                 arr = (0.5 * (arr[0:1, :] + arr[1:2, :])).astype(np.float32, copy=False)
             else:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Expected {self._num_channels} channel(s), got {arr.shape[0]}"
                 )
 
@@ -752,7 +825,7 @@ class AudioStreamWriter:
                 return 0
             out_arr = np.ascontiguousarray(resampled.T, dtype=np.float32)
             if not np.all(np.isfinite(out_arr)):
-                raise ValueError(
+                raise ParameterValidationError(
                     "AudioStreamWriter.write() produced non-finite samples after resampling."
                 )
             return self._write_frames(out_arr)
@@ -761,7 +834,7 @@ class AudioStreamWriter:
 
     def flush(self) -> None:
         if self._closed:
-            raise ValueError("I/O operation on closed AudioStreamWriter")
+            raise ParameterValidationError("I/O operation on closed AudioStreamWriter")
         if self._sf_file is not None:
             self._sf_file.flush()
         elif self._file is not None:
@@ -786,7 +859,7 @@ class AudioStreamWriter:
                 if tail.shape[0] > 0:
                     tail_arr = np.ascontiguousarray(tail.T, dtype=np.float32)
                     if not np.all(np.isfinite(tail_arr)):
-                        raise ValueError(
+                        raise ParameterValidationError(
                             "AudioStreamWriter.close() produced non-finite samples during resampler flush."
                         )
                     self._write_frames(tail_arr)
@@ -800,6 +873,10 @@ class AudioStreamWriter:
                 f = self._file
                 self._file = None
                 f.close()
+            if self._raw_stream is not None:
+                raw = self._raw_stream
+                self._raw_stream = None
+                raw.close()
             if (
                 self._clip_guard == "warn"
                 and self._clipped_samples > 0
@@ -811,6 +888,22 @@ class AudioStreamWriter:
                     f"AudioStreamWriter clipped {self._clipped_samples} sample(s) "
                     f"(peak {peak_db:+.2f} dBFS) writing {self._path.name} "
                     f"({self._subtype or self._format.value}).",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            if (
+                self._clip_guard == "warn"
+                and self._m4a_peak_exceeded_chunks > 0
+                and self._m4a_max_peak_dbfs is not None
+                and not self._m4a_peak_warned
+            ):
+                self._m4a_peak_warned = True
+                tp_db = 20.0 * math.log10(max(1e-12, self._m4a_peak_max))
+                warnings.warn(
+                    f"AudioStreamWriter M4A 8x true peak ({tp_db:+.2f} dBTP) exceeded "
+                    f"m4a_max_peak_dbfs={self._m4a_max_peak_dbfs:+.2f} dBFS in "
+                    f"{self._m4a_peak_exceeded_chunks} chunk(s) writing {self._path.name}; "
+                    "use export_buffer() for global peak trimming.",
                     UserWarning,
                     stacklevel=2,
                 )

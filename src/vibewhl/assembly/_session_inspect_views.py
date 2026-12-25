@@ -166,6 +166,11 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                     "track", name, track.fx, include_aliases=include_aliases
                 )
             )
+            targets.extend(
+                self._collect_midi_fx_targets(
+                    name, track.midi_fx, include_aliases=include_aliases
+                )
+            )
             synth_defaults = self._synth_parameter_defaults(track)
             if synth_defaults:
                 for param_name in synth_defaults:
@@ -536,6 +541,29 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 }
                 for name, v in self.vca_groups.items()
             },
+            "link_groups": {
+                name: {
+                    "members": list(lg.members),
+                    "enabled": bool(lg.enabled),
+                    "link_pan": bool(lg.link_pan),
+                    "link_width": bool(lg.link_width),
+                    "link_phase": bool(lg.link_phase),
+                    "link_mute": bool(lg.link_mute),
+                    "link_solo": bool(lg.link_solo),
+                    "link_sends": bool(lg.link_sends),
+                }
+                for name, lg in self.link_groups.items()
+            },
+            "mix_snapshots": {
+                name: {
+                    "name": snap.name,
+                    "tracks": sorted(snap.tracks.keys()),
+                    "buses": sorted(snap.buses.keys()),
+                    "vca_groups": sorted(snap.vca_groups.keys()),
+                    "has_master": bool(snap.master),
+                }
+                for name, snap in self._snapshots_store().items()
+            },
             "sidechains": [
                 {
                     "target": s.target,
@@ -589,6 +617,17 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                         "mute": bool(s.mute),
                     }
                     for s in self.playlist.sections.sections
+                ],
+                "markers": [
+                    {
+                        "beat": self._json_safe(float(m.beat)),
+                        "name": m.name,
+                        "color": m.color,
+                        "comment": m.comment,
+                    }
+                    for m in getattr(
+                        getattr(self.playlist, "markers", None), "markers", ()
+                    )
                 ],
                 "key_map": [
                     {
@@ -658,6 +697,86 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
             else str(st["name"])
             for st in stage_details
         ]
+
+    def _collect_midi_fx_targets(
+        self,
+        owner: str,
+        chain: Any,
+        *,
+        include_aliases: bool,
+    ) -> list[dict[str, Any]]:
+        if chain is None:
+            return []
+        stages = getattr(chain, "stages", None)
+        if stages is None:
+            return []
+        from vibewhl.assembly._session_targets import _midi_fx_numeric_params
+
+        prefix = self._canonical_owner_prefix("track", owner)
+        sep = "" if prefix.endswith(":") else "."
+        midi_fx_prefix = f"{prefix}{sep}midi_fx:"
+        midi_fx_dot_prefix = f"{prefix}{sep}midi_fx."
+        stage_list = list(stages)
+        entries: list[dict[str, Any]] = []
+        for stage_idx, stage in enumerate(stage_list):
+            numeric_params = _midi_fx_numeric_params(stage)
+            stage_name = str(getattr(stage, "name", f"stage_{stage_idx}"))
+            method_name = getattr(stage, "method_name", None)
+            first_for_name = next(
+                (
+                    i
+                    for i, st in enumerate(stage_list)
+                    if st.name == stage_name or st.method_name == stage_name
+                ),
+                None,
+            )
+            first_for_method = (
+                next(
+                    (
+                        i
+                        for i, st in enumerate(stage_list)
+                        if st.name == method_name or st.method_name == method_name
+                    ),
+                    None,
+                )
+                if isinstance(method_name, str) and method_name
+                else None
+            )
+            for param, base_val in numeric_params.items():
+                target_str = f"{midi_fx_prefix}{stage_idx}.{param}"
+                entry: dict[str, Any] = {
+                    "target": target_str,
+                    "owner_kind": "track",
+                    "owner": owner,
+                    "category": "midi_fx",
+                    "param": param,
+                    "stage_index": int(stage_idx),
+                    "stage_name": stage_name,
+                    "base": base_val,
+                }
+                if include_aliases:
+                    target_aliases: list[str] = [
+                        f"{midi_fx_dot_prefix}{stage_idx}.{param}",
+                    ]
+                    if first_for_name == stage_idx and stage_name:
+                        target_aliases.append(f"{midi_fx_prefix}{stage_name}.{param}")
+                        target_aliases.append(
+                            f"{midi_fx_dot_prefix}{stage_name}.{param}"
+                        )
+                    if (
+                        isinstance(method_name, str)
+                        and method_name
+                        and method_name != stage_name
+                        and first_for_method == stage_idx
+                    ):
+                        target_aliases.append(f"{midi_fx_prefix}{method_name}.{param}")
+                        target_aliases.append(
+                            f"{midi_fx_dot_prefix}{method_name}.{param}"
+                        )
+                    entry["aliases"] = []
+                    entry["target_aliases"] = list(dict.fromkeys(target_aliases))
+                entries.append(entry)
+        return entries
 
     def inspect_text(self) -> str:
         """Return a compact, human-readable text summary of ``self.inspect()``."""

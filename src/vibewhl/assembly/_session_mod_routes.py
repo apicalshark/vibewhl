@@ -12,6 +12,11 @@ from vibewhl.assembly._session_targets import _has_universal_target_prefix
 from vibewhl.core.automation import (
     AutomationLane,
 )
+from vibewhl.core.errors import (
+    LookupValidationError,
+    ParameterValidationError,
+    TypeValidationError,
+)
 from vibewhl.core.modulation import MacroKnob, MacroRouteDisabledError
 from vibewhl.core.playlist import (
     AutomationClip,
@@ -77,7 +82,7 @@ class _SessionModRoutesMixin(_SessionMixinHost):
         owner_kind: str | None = None
         owner_name: str | None = None
         if track is not None and bus is not None:
-            raise TypeError(
+            raise TypeValidationError(
                 "add_modulation() accepts at most one of 'track=' or 'bus=', not both"
             )
         if track is not None:
@@ -95,26 +100,26 @@ class _SessionModRoutesMixin(_SessionMixinHost):
             mod_name = self._ensure_modulator_name(target)
             if isinstance(param_or_source, str):
                 if param is not None:
-                    raise TypeError(
+                    raise TypeValidationError(
                         "add_modulation() received multiple values for 'param'"
                     )
                 param = param_or_source
                 param_or_source = None
                 if source_arg is not None:
                     if source is not None:
-                        raise TypeError(
+                        raise TypeValidationError(
                             "add_modulation() received multiple values for 'source'"
                         )
                     source = source_arg
                     source_arg = None
             if param is None:
-                raise ValueError(
+                raise ParameterValidationError(
                     "add_modulation() targeting a modulator object requires param="
                 )
             target = f"mod:{mod_name}.{param}"
             param = None
         elif target is not None and not isinstance(target, str):
-            raise TypeError(
+            raise TypeValidationError(
                 f"add_modulation() expected 'target' to be a str, got {type(target).__name__}. "
                 "Use add_modulation(target, source) or add_modulation(target, param, source)."
             )
@@ -122,52 +127,52 @@ class _SessionModRoutesMixin(_SessionMixinHost):
         if param_or_source is not None:
             if isinstance(param_or_source, str):
                 if param is not None:
-                    raise TypeError(
+                    raise TypeValidationError(
                         "add_modulation() received multiple values for 'param' "
                         "(both positional and keyword 'param=')"
                     )
                 param = param_or_source
                 if source_arg is not None:
                     if source is not None:
-                        raise TypeError(
+                        raise TypeValidationError(
                             "add_modulation() received multiple values for 'source' "
                             "(both positional and keyword 'source=')"
                         )
                     source = source_arg
             else:
                 if source_arg is not None:
-                    raise TypeError(
+                    raise TypeValidationError(
                         "add_modulation() expected a parameter name (str) as the second argument "
                         "when three positional arguments are given; use add_modulation(target, param, source)"
                     )
                 if source is not None:
-                    raise TypeError(
+                    raise TypeValidationError(
                         "add_modulation() received multiple values for 'source' "
                         "(both positional and keyword 'source=')"
                     )
                 source = param_or_source
         elif source_arg is not None:
             if source is not None:
-                raise TypeError(
+                raise TypeValidationError(
                     "add_modulation() received multiple values for 'source' "
                     "(both positional and keyword 'source=')"
                 )
             source = source_arg
 
         if source is None:
-            raise ValueError(
+            raise ParameterValidationError(
                 "add_modulation() requires a source (Modulator or AutomationLane)"
             )
         if isinstance(source, str):
-            raise TypeError(
+            raise TypeValidationError(
                 "add_modulation() expected a Modulator or AutomationLane for 'source', got str"
             )
         if mode is not None and mode not in ("add", "replace", "multiply"):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Unknown modulation mode '{mode}'. Valid: add, replace, multiply"
             )
         if trigger_tap is not None and trigger_tap not in ("pre_fx", "post_fx", "bus"):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Unknown trigger_tap '{trigger_tap}'. Valid: pre_fx, post_fx, bus"
             )
 
@@ -180,11 +185,11 @@ class _SessionModRoutesMixin(_SessionMixinHost):
             if owner_prefix is not None:
                 target = f"{owner_prefix}.{param or 'gain_db'}"
             elif param is not None:
-                raise ValueError(
+                raise ParameterValidationError(
                     "add_modulation() needs a target/owner when param is given"
                 )
             else:
-                raise ValueError("add_modulation() requires target")
+                raise ParameterValidationError("add_modulation() requires target")
         else:
             target = str(target)
             if owner_kind is not None and owner_prefix is not None:
@@ -211,7 +216,7 @@ class _SessionModRoutesMixin(_SessionMixinHost):
                 pass
             except KeyError as exc:
                 defined = ", ".join(r.target for r in source.routes)
-                raise ValueError(
+                raise ParameterValidationError(
                     f"MacroKnob '{source.name}' has no route matching target '{target}'. "
                     f"Defined routes: [{defined}]"
                 ) from exc
@@ -241,7 +246,7 @@ class _SessionModRoutesMixin(_SessionMixinHost):
         """Attach every enabled route of a :class:`MacroKnob` as a session modulation."""
         routes = getattr(macro, "routes", None)
         if routes is None:
-            raise TypeError(
+            raise TypeValidationError(
                 f"add_macro() expects a MacroKnob-like object with routes, got {type(macro).__name__}"
             )
         added: list[ModulationRoute] = []
@@ -291,12 +296,12 @@ class _SessionModRoutesMixin(_SessionMixinHost):
     ) -> ModulationRoute:
         """Attach an :class:`AutomationLane` to any universal target."""
         if target is not None and not isinstance(target, str):
-            raise TypeError(
+            raise TypeValidationError(
                 f"add_automation() expected 'target' to be a str, got {type(target).__name__}. "
                 "Use add_automation(target, lane) or add_automation(target, param, lane)."
             )
         if lane is not None and source is not None:
-            raise TypeError(
+            raise TypeValidationError(
                 "add_automation() received both 'lane=' and 'source='; pass only 'lane='"
             )
         kw_lane: Any = lane if lane is not None else source
@@ -305,14 +310,14 @@ class _SessionModRoutesMixin(_SessionMixinHost):
         if param_or_lane is not None:
             if isinstance(param_or_lane, str):
                 if param is not None:
-                    raise TypeError(
+                    raise TypeValidationError(
                         "add_automation() received multiple values for 'param' "
                         "(both positional and keyword 'param=')"
                     )
                 param = param_or_lane
                 if lane_arg is not None:
                     if kw_lane is not None:
-                        raise TypeError(
+                        raise TypeValidationError(
                             "add_automation() received multiple values for 'lane' "
                             "(both positional and keyword)"
                         )
@@ -321,19 +326,19 @@ class _SessionModRoutesMixin(_SessionMixinHost):
                     resolved_lane = kw_lane
             else:
                 if lane_arg is not None:
-                    raise TypeError(
+                    raise TypeValidationError(
                         "add_automation() expected a parameter name (str) as the second argument "
                         "when three positional arguments are given; use add_automation(target, param, lane)"
                     )
                 if kw_lane is not None:
-                    raise TypeError(
+                    raise TypeValidationError(
                         "add_automation() received multiple values for 'lane' "
                         "(both positional and keyword)"
                     )
                 resolved_lane = param_or_lane
         elif lane_arg is not None:
             if kw_lane is not None:
-                raise TypeError(
+                raise TypeValidationError(
                     "add_automation() received multiple values for 'lane' "
                     "(both positional and keyword)"
                 )
@@ -342,9 +347,11 @@ class _SessionModRoutesMixin(_SessionMixinHost):
             resolved_lane = kw_lane
 
         if resolved_lane is None:
-            raise ValueError("add_automation() requires an AutomationLane")
+            raise ParameterValidationError(
+                "add_automation() requires an AutomationLane"
+            )
         if not isinstance(resolved_lane, AutomationLane):
-            raise TypeError(
+            raise TypeValidationError(
                 f"add_automation() expects an AutomationLane, got {type(resolved_lane).__name__}. "
                 "Use add_modulation() for modulators such as LFO or EnvelopeFollower."
             )
@@ -421,7 +428,7 @@ class _SessionModRoutesMixin(_SessionMixinHost):
                 for i, r in enumerate(bus.modulations):
                     if r is modulation:
                         return bus.modulations.pop(i)
-            raise ValueError("ModulationRoute not found in Session")
+            raise ParameterValidationError("ModulationRoute not found in Session")
         if isinstance(modulation, int) and not isinstance(modulation, bool):
             return self.modulations.pop(modulation)
         if isinstance(modulation, str):
@@ -477,9 +484,11 @@ class _SessionModRoutesMixin(_SessionMixinHost):
                     removed.extend(rem_b)
                     bus.modulations = keep_b
             if not removed:
-                raise KeyError(f"No modulation found for target '{modulation}'")
+                raise LookupValidationError(
+                    f"No modulation found for target '{modulation}'"
+                )
             return removed
-        raise TypeError(
+        raise TypeValidationError(
             f"remove_modulation() expected ModulationRoute, int, or str; got {type(modulation).__name__}"
         )
 
@@ -499,14 +508,14 @@ class _SessionModRoutesMixin(_SessionMixinHost):
                 for i, sc in enumerate(self.sidechains):
                     if sc == sidechain:
                         return self.sidechains.pop(i)
-                raise ValueError("SidechainRoute not found in Session")
+                raise ParameterValidationError("SidechainRoute not found in Session")
             if isinstance(sidechain, int) and not isinstance(sidechain, bool):
                 return self.sidechains.pop(sidechain)
-            raise TypeError(
+            raise TypeValidationError(
                 f"remove_sidechain() expected SidechainRoute or int; got {type(sidechain).__name__}"
             )
         if target is None and trigger is None:
-            raise ValueError(
+            raise ParameterValidationError(
                 "remove_sidechain() requires a SidechainRoute, index, or target=/trigger= filter"
             )
         removed: list[SidechainRoute] = []
@@ -519,7 +528,7 @@ class _SessionModRoutesMixin(_SessionMixinHost):
             else:
                 kept.append(sc)
         if not removed:
-            raise KeyError(
+            raise LookupValidationError(
                 f"No sidechain found matching target={target!r}, trigger={trigger!r}"
             )
         self.sidechains = kept

@@ -34,7 +34,6 @@ def _snapshot_channel(ch: Any) -> dict[str, Any]:
     for k, v in (getattr(ch, "sends", None) or {}).items():
         sends_snap[str(k)] = float(v.gain_db) if hasattr(v, "gain_db") else float(v)
     return {
-        "gain_db": float(ch.gain_db),
         "trim_db": float(ch.trim_db),
         "fader_db": float(ch.fader_db),
         "pan": float(ch.pan),
