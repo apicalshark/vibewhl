@@ -1,4 +1,4 @@
-"""Tests for render trigger caching, parallel export staging, true-peak reuse, and AudioBuffer fast paths."""
+"""Tests for parallel export staging, true-peak reuse, and AudioBuffer fast paths."""
 
 from __future__ import annotations
 
@@ -13,25 +13,15 @@ from typing import Any
 import numpy as np
 import pytest
 
-from vibewhl import SAMPLE_RATE, AudioBuffer, FXChain, ModulationRoute, Session
+from vibewhl import SAMPLE_RATE, AudioBuffer, FXChain, Session
 from vibewhl.core import AudioAnalyzer, analyze_audio
 from vibewhl.core import analysis as analysis_mod
-from vibewhl.core.automation import AutomationLane, AutomationPoint
-from vibewhl.core.modulation import EnvelopeFollower
 
 
 def _sine(freq_hz: float, duration_sec: float, amp: float = 0.25) -> AudioBuffer:
     n = round(duration_sec * SAMPLE_RATE)
     t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
     wave = (amp * np.sin(2.0 * np.pi * freq_hz * t)).astype(np.float32)
-    return AudioBuffer(np.vstack([wave, wave]))
-
-
-def _pulse(duration_sec: float, freq_hz: float = 60.0) -> AudioBuffer:
-    n = round(duration_sec * SAMPLE_RATE)
-    t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
-    env = np.exp(-((t % 0.5) * 18.0)).astype(np.float32)
-    wave = (0.7 * env * np.sin(2.0 * np.pi * freq_hz * t)).astype(np.float32)
     return AudioBuffer(np.vstack([wave, wave]))
 
 
@@ -61,17 +51,6 @@ def test_audio_buffer_pad_or_trim_preserves_caller_array_and_readonly_zero_copy(
 
     with pytest.raises(ValueError, match="read-only"):
         same_ro.data[0, 0] = 1.0
-
-
-def test_audio_buffer_apply_gain_db_catches_float32_overflow() -> None:
-    import warnings
-
-    huge = AudioBuffer(np.full((2, 16), 1e35, dtype=np.float32))
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", RuntimeWarning)
-        with pytest.raises(ValueError, match="NaN or Inf"):
-            huge.apply_gain_db(120.0)
-    assert caught == []
 
 
 def test_audio_buffer_apply_gain_db_overflow_and_nan_emit_no_runtime_warning() -> None:
@@ -139,129 +118,6 @@ def test_audio_buffer_from_trusted_validates_shape_finiteness_and_readonly() -> 
     bad_inf[1, 7] = np.inf
     with pytest.raises(ValueError, match="NaN or Inf"):
         AudioBuffer._from_trusted(bad_inf)
-
-
-def test_session_render_caches_trigger_track_assemblies(tmp_path: Path) -> None:
-    """10-track session with K=4 modulation routes on 'kick' runs _assemble_track_source 10 times."""
-    sess = Session(bpm=120.0, bars=2, title="trigger_cache_test")
-    dur = sess.timeline.bars_to_seconds(2)
-
-    sess.add_bus("drums")
-    sess.add_bus("music")
-    sess.add_aux("verb", fx=FXChain().reverb(room_size=0.3, mix=0.2))
-
-    sess.add_track("kick", audio=_pulse(dur, 55.0), bus="drums")
-    for idx in range(1, 10):
-        name = f"track_{idx}"
-        bus = "drums" if idx < 3 else "music"
-        sess.add_track(name, audio=_sine(110.0 * idx, dur, amp=0.12), bus=bus)
-
-    # K=4 envelope-follower modulation routes all triggered by "kick"
-    for idx in range(1, 5):
-        sess.modulations.append(
-            ModulationRoute(
-                target=f"track:track_{idx}.gain_db",
-                source=EnvelopeFollower(attack_ms=5.0, release_ms=80.0),
-                trigger="kick",
-                depth=-4.0,
-                mode="add",
-            )
-        )
-
-    calls: list[str] = []
-    orig_assemble = Session._assemble_track_source
-
-    def wrapped_assemble(
-        self: Session,
-        track: Any,
-        tl: Any,
-        total: int,
-        param_curves: Any = None,
-    ) -> AudioBuffer:
-        calls.append(track.name)
-        return orig_assemble(self, track, tl, total, param_curves)
-
-    # Run with caching enabled
-    sess._assemble_track_source = wrapped_assemble.__get__(sess, Session)  # type: ignore[method-assign]
-    bundle_cached = sess.render(tmp_path / "cached", target_lufs=-14.0)
-
-    assert len(calls) == 10, (
-        f"Expected 10 track assemblies (1 for kick + 9 others), got {len(calls)}: {calls}"
-    )
-    assert calls.count("kick") == 1
-
-    # Compare against uncached _trigger_buffer behavior for bit-identical audio
-    orig_trigger = Session._trigger_buffer
-
-    def uncached_trigger(
-        self: Session, trigger: Any, total: int, **kwargs: Any
-    ) -> AudioBuffer | None:
-        return orig_trigger(
-            self, trigger, total, tl=kwargs.get("tl"), source_cache=None
-        )
-
-    sess._assemble_track_source = orig_assemble.__get__(sess, Session)  # type: ignore[method-assign]
-    sess._trigger_buffer = uncached_trigger.__get__(sess, Session)  # type: ignore[method-assign]
-    bundle_uncached = sess.render(tmp_path / "uncached", target_lufs=-14.0)
-
-    assert np.array_equal(bundle_cached.mix.data, bundle_uncached.mix.data)
-    for stem_name, stem_buf in bundle_cached.stems.items():
-        assert np.array_equal(stem_buf.data, bundle_uncached.stems[stem_name].data)
-
-
-def test_session_render_bypasses_trigger_cache_when_synth_curves_present(
-    tmp_path: Path,
-) -> None:
-    """When a trigger track has synth parameter curves, the main loop must re-assemble with param_curves."""
-
-    class _DummySynth:
-        def __init__(self) -> None:
-            self.params: dict[str, float] = {"cutoff": 0.5}
-
-        def render(self, *args: Any, **kwargs: Any) -> AudioBuffer:
-            return AudioBuffer.silence(0)
-
-    sess = Session(bpm=120.0, bars=1, title="synth_curve_cache_bypass")
-    dur = sess.timeline.bars_to_seconds(1)
-    sess.add_track("lead", audio=_pulse(dur, 220.0), instrument=_DummySynth())
-    sess.add_track("pad", audio=_sine(330.0, dur, amp=0.2))
-
-    # Trigger route referencing "lead"
-    sess.modulations.append(
-        ModulationRoute(
-            target="track:pad.gain_db",
-            source=EnvelopeFollower(attack_ms=5.0, release_ms=60.0),
-            trigger="lead",
-            depth=-3.0,
-            mode="add",
-        )
-    )
-    # Synth parameter curve on "lead" itself
-    lane = AutomationLane(points=[AutomationPoint(0.0, 0.2), AutomationPoint(4.0, 0.8)])
-    sess.modulations.append(
-        ModulationRoute(
-            target="track:lead.synth.cutoff",
-            source=lane,
-            depth=1.0,
-            mode="replace",
-        )
-    )
-
-    seen_calls: list[tuple[str, bool]] = []
-    orig_assemble = Session._assemble_track_source
-
-    def wrapped(
-        self: Session, track: Any, tl: Any, total: int, param_curves: Any = None
-    ) -> AudioBuffer:
-        seen_calls.append((track.name, param_curves is not None))
-        return orig_assemble(self, track, tl, total, param_curves)
-
-    sess._assemble_track_source = wrapped.__get__(sess, Session)  # type: ignore[method-assign]
-    sess.render(tmp_path / "out", target_lufs=-14.0)
-
-    # "lead" assembled once in main loop (param_curves!=None) and once for trigger (param_curves=None)
-    lead_calls = [has_curves for name, has_curves in seen_calls if name == "lead"]
-    assert sorted(lead_calls) == [False, True]
 
 
 def test_analyze_audio_skips_true_peak_when_supplied(

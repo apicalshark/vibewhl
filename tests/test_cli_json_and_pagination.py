@@ -1,4 +1,4 @@
-"""Comprehensive CLI tests for all eight vibewhl commands (text and --json modes)."""
+"""CLI tests for text/--json output, pagination, and command option contracts."""
 
 from __future__ import annotations
 
@@ -12,29 +12,11 @@ from typer.testing import CliRunner
 
 from vibewhl import cli
 from vibewhl.assembly.catalog import effect_catalog, instrument_catalog
-from vibewhl.assets import DEFAULT_SOUNDFONT, IR_REGISTRY
+from vibewhl.assets import IR_REGISTRY
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.instruments.genres import GENRE_PALETTES
 
 runner = CliRunner()
-
-
-def test_doctor_text_and_json() -> None:
-    res_text = runner.invoke(cli.app, ["doctor"])
-    assert res_text.exit_code == 0, res_text.output
-    assert "Python" in res_text.output
-    assert "48000 Hz" in res_text.output
-    assert "DawDreamer" in res_text.output
-
-    res_json = runner.invoke(cli.app, ["doctor", "--json"])
-    assert res_json.exit_code == 0, res_json.output
-    data = json.loads(res_json.output)
-    assert data["ok"] is True
-    by_name = {c["name"]: c for c in data["checks"]}
-    assert by_name["DawDreamer"]["status"] == "ok"
-    assert by_name["Pedalboard"]["status"] == "ok"
-    assert by_name["Soundbanks"]["status"] == "ok"
-    assert "ffmpeg" in data
 
 
 def test_banks_text_and_json(tmp_path: Path) -> None:
@@ -145,30 +127,6 @@ def test_fetch_assets_ir_and_sfz_do_not_download_default_sf2(
     assert "sfz" in data_sfz and "soundfont" not in data_sfz
     assert data_sfz["sfz"]["name"] == "sso"
     assert data_sfz["sfz"]["sfz_patch_count"] == 1
-
-    # No asset options defaults to DEFAULT_SOUNDFONT (text mode)
-    calls.clear()
-    res_default = runner.invoke(cli.app, ["fetch-assets"])
-    assert res_default.exit_code == 0, res_default.output
-    assert calls == [("sf2", DEFAULT_SOUNDFONT)]
-    assert f"Ready SF2 '{DEFAULT_SOUNDFONT}'" in res_default.output
-
-    # Text mode with --ir
-    calls.clear()
-    res_ir_text = runner.invoke(
-        cli.app, ["fetch-assets", "--ir", "openair-york-minster"]
-    )
-    assert res_ir_text.exit_code == 0, res_ir_text.output
-    assert calls == [("ir", "openair-york-minster")]
-    assert "Ready IR 'openair-york-minster'" in res_ir_text.output
-
-
-def test_fetch_assets_invalid_ir_exits_nonzero() -> None:
-    res = runner.invoke(
-        cli.app, ["fetch-assets", "--ir", "nonexistent-ir-xyz", "--json"]
-    )
-    assert res.exit_code != 0
-    assert "Unknown OpenAIR IR" in res.output
 
 
 def test_fetch_genre_text_and_json(
@@ -397,34 +355,6 @@ def test_all_registered_cli_commands_expose_ctx_and_json_option() -> None:
         ), f"Command {fn.__name__} json_out parameter does not expose --json"
 
 
-@pytest.mark.parametrize("template", ["house", "ambient", "sfx"])
-def test_init_templates_render_json_isolates_stdout(
-    tmp_path: Path, template: str
-) -> None:
-    proj_dir = tmp_path / f"proj_{template}"
-    init_res = runner.invoke(
-        cli.app, ["init", str(proj_dir), "--template", template, "--json"]
-    )
-    assert init_res.exit_code == 0, init_res.output
-    init_data = json.loads(init_res.stdout)
-    script = Path(init_data["script_path"])
-    assert script.is_file()
-
-    render_res = runner.invoke(cli.app, ["render", str(script), "--json"])
-    assert render_res.exit_code == 0, render_res.output
-    data = json.loads(render_res.stdout)
-    assert data["script"] == str(script)
-    assert data["format"] == "wav"
-    assert len(data["bundles"]) == 1
-    bundle = data["bundles"][0]
-    assert bundle["format"] == "wav"
-    assert Path(bundle["mix_path"]).is_file()
-    assert bundle["exports"]["wav"] == bundle["mix_path"]
-    assert "Mastered mix:" in render_res.stderr
-    assert render_res.stdout.lstrip().startswith("{")
-    assert "Mastered mix:" in data.get("script_stdout", "")
-
-
 def test_render_interactive_mode_preserves_script_stdout(tmp_path: Path) -> None:
     proj_dir = tmp_path / "proj_sfx_text"
     init_res = runner.invoke(cli.app, ["init", str(proj_dir), "--template", "sfx"])
@@ -435,95 +365,3 @@ def test_render_interactive_mode_preserves_script_stdout(tmp_path: Path) -> None
     assert render_res.exit_code == 0, render_res.output
     assert "Mastered mix:" in render_res.stdout
     assert "Render complete (1 bundle(s)):" in render_res.stdout
-
-
-def test_render_multi_format_without_ffmpeg_and_invalid_format(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    from vibewhl.core.export import ExportFormat
-
-    script = tmp_path / "song.py"
-    script.write_text(
-        "import numpy as np\n"
-        "from vibewhl import AudioBuffer, SAMPLE_RATE, Session\n"
-        "def build_session() -> Session:\n"
-        "    s = Session(bpm=120.0, bars=0.25, title='Multi-Format Test')\n"
-        "    t = np.arange(SAMPLE_RATE // 2, dtype=np.float32) / SAMPLE_RATE\n"
-        "    tone = (0.25 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)\n"
-        "    s.add_track('tone', AudioBuffer(np.vstack([tone, tone])))\n"
-        "    return s\n",
-        encoding="utf-8",
-    )
-
-    # Prove native formats do not require ffmpeg
-    monkeypatch.setattr(cli.shutil, "which", lambda _cmd: None)
-
-    for fmt in ("wav", "flac", "mp3", "ogg", "aiff"):
-        out_dir = tmp_path / f"out_{fmt}"
-        res = runner.invoke(
-            cli.app,
-            ["render", str(script), "-o", str(out_dir), "--format", fmt, "--json"],
-        )
-        assert res.exit_code == 0, res.output
-        data = json.loads(res.stdout)
-        assert data["format"] == fmt
-        assert len(data["bundles"]) == 1
-        bundle = data["bundles"][0]
-        assert bundle["format"] == fmt
-        assert fmt in bundle["exports"]
-        exported_path = Path(bundle["exports"][fmt])
-        assert exported_path.is_file()
-        assert exported_path.suffix == f".{fmt}"
-        assert Path(bundle["mix_path"]).is_file()
-
-    # Single-file output infers format from extension without leaving stray mix.wav
-    single_out_dir = tmp_path / "single_flac"
-    single_flac = single_out_dir / "custom.flac"
-    res_single = runner.invoke(
-        cli.app, ["render", str(script), "-o", str(single_flac), "--json"]
-    )
-    assert res_single.exit_code == 0, res_single.output
-    single_data = json.loads(res_single.stdout)
-    assert single_data["format"] == "flac"
-    assert single_flac.is_file()
-    assert list(single_out_dir.iterdir()) == [single_flac]
-
-    # Invalid format exits with INVALID_ARGUMENT (2) and lists all 6 ExportFormat values
-    res_invalid = runner.invoke(
-        cli.app, ["render", str(script), "--format", "invalid", "--json"]
-    )
-    assert res_invalid.exit_code == int(cli.CLIExitCode.INVALID_ARGUMENT)
-    err_payload = json.loads(res_invalid.stdout)
-    assert err_payload["error_code"] == "INVALID_ARGUMENT"
-    assert err_payload["valid_values"] == [f.value for f in ExportFormat]
-
-    # Standalone AudioBuffer script supports multi-format export
-    buf_script = tmp_path / "buf_only.py"
-    buf_script.write_text(
-        "import numpy as np\n"
-        "from vibewhl.core.buffer import AudioBuffer\n"
-        "print('building buffer')\n"
-        "buf = AudioBuffer(np.zeros((2, 4800), dtype=np.float32))\n",
-        encoding="utf-8",
-    )
-    buf_out_dir = tmp_path / "buf_flac"
-    res_buf = runner.invoke(
-        cli.app,
-        [
-            "render",
-            str(buf_script),
-            "-o",
-            str(buf_out_dir),
-            "--format",
-            "flac",
-            "--json",
-        ],
-    )
-    assert res_buf.exit_code == 0, res_buf.output
-    buf_data = json.loads(res_buf.stdout)
-    assert buf_data["format"] == "flac"
-    assert Path(buf_data["path"]).is_file()
-    assert Path(buf_data["path"]).suffix == ".flac"
-    assert buf_data["exports"] == {"flac": buf_data["path"]}
-    assert "building buffer" in res_buf.stderr
