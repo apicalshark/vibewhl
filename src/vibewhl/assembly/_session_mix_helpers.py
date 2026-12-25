@@ -490,11 +490,20 @@ def apply_fader_param_helper(
     return apply_static_gain_db_helper(buf, loc, combined)
 
 
-def accum_inplace_helper(dst: np.ndarray, src: AudioBuffer) -> None:
-    """Accumulate `src` into `dst` in place up to their shared frame count."""
-    n = min(dst.shape[1], src.num_samples)
+def accum_inplace_helper(
+    dst: np.ndarray, src: AudioBuffer, offset_samples: int = 0
+) -> None:
+    """Accumulate `src` into `dst` in place starting at `offset_samples`."""
+    if offset_samples <= 0:
+        n = min(dst.shape[1], src.num_samples)
+        if n > 0:
+            dst[:, :n] += src.data[:, :n]
+        return
+    if offset_samples >= dst.shape[1]:
+        return
+    n = min(dst.shape[1] - offset_samples, src.num_samples)
     if n > 0:
-        dst[:, :n] += src.data[:, :n]
+        dst[:, offset_samples : offset_samples + n] += src.data[:, :n]
 
 
 def apply_legacy_automation_clips_helper(
@@ -607,6 +616,7 @@ def route_node_sends_helper(
     param_curves: dict[tuple[Any, ...], np.ndarray],
     total: int,
     pre_fx_buf: AudioBuffer | None = None,
+    pdc_plan: dict[str, Any] | None = None,
 ) -> None:
     """Route all post-fader, pre-fader, pre-FX, and sidechain-only sends for a track or bus."""
     label = "Track" if owner_kind == "track" else "Bus"
@@ -654,12 +664,31 @@ def route_node_sends_helper(
         )
         if send.sidechain_only:
             sc_key = f"bus:{send.target}" if is_bus_target else f"track:{send.target}"
+            src_lat = 0
+            if pdc_plan is not None and pdc_plan["max_graph_lat"] > 0:
+                if owner_kind == "track":
+                    src_lat = (
+                        0
+                        if tap == "pre_fx"
+                        else pdc_plan["track_out_lat"].get(owner_name, 0)
+                    )
+                else:
+                    src_lat = (
+                        pdc_plan["bus_in_lat"].get(owner_name, 0)
+                        if tap == "pre_fx"
+                        else pdc_plan["bus_out_lat"].get(owner_name, 0)
+                    )
             for key_name in (sc_key, send.target):
                 cur = sidechain_trigger_accum_arr.get(key_name)
                 if cur is None:
                     cur = np.zeros((CHANNELS, total), dtype=np.float32)
                     sidechain_trigger_accum_arr[key_name] = cur
-                accum_inplace_helper(cur, scaled)
+                sc_delta = (
+                    max(0, pdc_plan["sc_accum_lat"].get(key_name, 0) - src_lat)
+                    if pdc_plan is not None and pdc_plan["max_graph_lat"] > 0
+                    else 0
+                )
+                accum_inplace_helper(cur, scaled, sc_delta)
                 sidechain_trigger_accum[key_name] = AudioBuffer(cur)
                 cur_sc_contributors.setdefault(key_name, set()).add(
                     (owner_kind, owner_name)
@@ -668,7 +697,22 @@ def route_node_sends_helper(
             is_audible
             or (audible_buses is not None and send.target not in audible_buses)
         ):
-            accum_inplace_helper(bus_accum[send.target], scaled)
+            bus_delta = 0
+            if pdc_plan is not None and pdc_plan["max_graph_lat"] > 0:
+                if owner_kind == "track":
+                    src_lat = (
+                        0
+                        if tap == "pre_fx"
+                        else pdc_plan["track_out_lat"].get(owner_name, 0)
+                    )
+                else:
+                    src_lat = (
+                        pdc_plan["bus_in_lat"].get(owner_name, 0)
+                        if tap == "pre_fx"
+                        else pdc_plan["bus_out_lat"].get(owner_name, 0)
+                    )
+                bus_delta = max(0, pdc_plan["bus_in_lat"].get(send.target, 0) - src_lat)
+            accum_inplace_helper(bus_accum[send.target], scaled, bus_delta)
             cur_bus_contributors[send.target].add((owner_kind, owner_name))
 
 

@@ -52,6 +52,7 @@ class _SessionMixinHost:
     post_master_fx: FXChain | None
     playlist: Playlist
     cache_dir: str | Path | None
+    delay_compensation: bool
     _render_midi_cache: (
         dict[tuple[str, float], tuple[list[Any], list[Any], list[Any]]] | None
     )
@@ -123,6 +124,17 @@ class _SessionMixinHost:
         raise NotImplementedError
 
     def _collect_modulation_entries(self, *args: Any, **kwargs: Any) -> list[Any]:
+        raise NotImplementedError
+
+    def _compute_pdc_latency_plan(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    def _preview_delay_margins_beats(
+        self,
+        needed_tracks: set[str],
+        needed_buses: set[str],
+        tl_orig: Timeline,
+    ) -> tuple[float, float]:
         raise NotImplementedError
 
     def _commit_bounced_track_in_place(self, *args: Any, **kwargs: Any) -> Any:

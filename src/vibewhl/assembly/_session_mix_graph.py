@@ -39,6 +39,14 @@ from vibewhl.assembly._session_multiout import (
     is_live_multiout_track,
     try_render_and_route_multiout,
 )
+from vibewhl.assembly._session_pdc import (
+    finalize_pdc_outputs,
+    pdc_bus_delta,
+    pdc_master_delta,
+    resolve_pdc_sidechain_trigger,
+    resolve_shifted_bus_lane,
+    shift_pdc_curves,
+)
 from vibewhl.assembly._session_variants import MixGraphCacheState
 from vibewhl.core.automation import AutomationLane
 from vibewhl.core.buffer import (
@@ -146,6 +154,19 @@ class _SessionMixGraphMixin(_SessionMixinHost):
             needed_tracks, needed_buses, audible_tracks, audible_buses
         )
 
+        pdc_plan = self._compute_pdc_latency_plan(
+            render_waves=render_waves,
+            active_tracks=active_tracks,
+            active_buses=active_buses,
+            audible_tracks=audible_tracks,
+            audible_buses=audible_buses,
+            tracks_to_master=tracks_to_master,
+            buses_to_master=buses_to_master,
+            validated_fingerprints=validated_fingerprints,
+        )
+        max_pdc = int(pdc_plan["max_graph_lat"])
+        internal_total = total + max_pdc if max_pdc > 0 else total
+
         rendered_stems: dict[str, AudioBuffer] = {}
         rendered_post_fx: dict[str, AudioBuffer] = {}
         rendered_buses: dict[str, AudioBuffer] = {}
@@ -154,11 +175,11 @@ class _SessionMixGraphMixin(_SessionMixinHost):
             compute_mix_graph_retention_sets(self, mod_entries, out_cache)
         )
         bus_accum: dict[str, np.ndarray] = defaultdict(
-            lambda: np.zeros((CHANNELS, total), dtype=np.float32)
+            lambda: np.zeros((CHANNELS, internal_total), dtype=np.float32)
         )
         sidechain_trigger_accum_arr: dict[str, np.ndarray] = {}
         sidechain_trigger_accum: dict[str, AudioBuffer] = {}
-        mix_raw_arr = np.zeros((CHANNELS, total), dtype=np.float32)
+        mix_raw_arr = np.zeros((CHANNELS, internal_total), dtype=np.float32)
 
         param_curves: dict[tuple[Any, ...], np.ndarray] = {}
         fx_curves: dict[tuple[str, str, int], dict[str, np.ndarray]] = {}
@@ -171,12 +192,13 @@ class _SessionMixGraphMixin(_SessionMixinHost):
             active_buses,
             base_cache=base_cache,
             out_cache=out_cache,
+            pdc_plan=pdc_plan,
         )
 
         def _refresh_curves_for(nodes: set[tuple[str, str]]) -> None:
             p_c, f_c = self._build_curves(
                 tl,
-                total,
+                internal_total,
                 source_cache=source_cache,
                 entries=mod_entries,
                 post_master_fx=post_master_fx,
@@ -186,6 +208,7 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                 sidechain_trigger_accum=sidechain_trigger_accum,
                 target_nodes=nodes,
             )
+            shift_pdc_curves(p_c, f_c, pdc_plan)
             param_curves.update(p_c)
             fx_curves.update(f_c)
 
@@ -202,9 +225,19 @@ class _SessionMixGraphMixin(_SessionMixinHost):
             *,
             width_automation: AutomationLane | None = None,
         ) -> AudioBuffer:
+            w_curve, width_automation = resolve_shifted_bus_lane(
+                owner_kind,
+                owner,
+                _param_curve(owner_kind, owner, "width"),
+                width_automation,
+                tl,
+                internal_total,
+                static_width,
+                pdc_plan,
+            )
             return apply_width_only_helper(
                 buf,
-                _param_curve(owner_kind, owner, "width"),
+                w_curve,
                 static_width,
                 tl,
                 width_automation=width_automation,
@@ -226,10 +259,30 @@ class _SessionMixGraphMixin(_SessionMixinHost):
         ) -> AudioBuffer:
             pan_l_c = _param_curve(owner_kind, owner, "pan_l")
             pan_r_c = _param_curve(owner_kind, owner, "pan_r")
+            w_curve, width_automation = resolve_shifted_bus_lane(
+                owner_kind,
+                owner,
+                _param_curve(owner_kind, owner, "width"),
+                width_automation,
+                tl,
+                internal_total,
+                static_width,
+                pdc_plan,
+            )
+            p_curve, pan_automation = resolve_shifted_bus_lane(
+                owner_kind,
+                owner,
+                _param_curve(owner_kind, owner, "pan"),
+                pan_automation,
+                tl,
+                internal_total,
+                static_pan,
+                pdc_plan,
+            )
             return apply_width_pan_helper(
                 buf,
-                _param_curve(owner_kind, owner, "width"),
-                _param_curve(owner_kind, owner, "pan"),
+                w_curve,
+                p_curve,
                 static_width,
                 static_pan,
                 tl,
@@ -253,37 +306,23 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                 static_fader_db,
                 self._vca_groups_for(owner_kind, owner),
                 tl,
-                total,
+                internal_total,
             )
 
         _accum_inplace = accum_inplace_helper
 
         def _resolve_sidechain_trigger(route: SidechainRoute) -> AudioBuffer | None:
-            if route.trigger in sidechain_trigger_accum and route.trigger_tap is None:
-                return sidechain_trigger_accum[route.trigger]
-            kind, val = self._parse_trigger_spec(
-                route.trigger,
-                trigger_tap=route.trigger_tap,
-                default_track_tap="post_fx",
-            )
-            if (
-                kind == "post_fx"
-                and route.trigger_tap is None
-                and not str(route.trigger).lower().startswith(("post_fx:", "post:"))
-                and str(val) in rendered_stems
-            ):
-                return rendered_stems[str(val)]
-            return self._trigger_buffer(
-                route.trigger,
-                total,
-                source_cache=source_cache,
+            return resolve_pdc_sidechain_trigger(
+                self,
+                route,
+                internal_total=internal_total,
                 tl=tl,
+                source_cache=source_cache,
                 rendered_post_fx=rendered_post_fx,
                 rendered_buses=rendered_buses,
                 rendered_stems=rendered_stems,
                 sidechain_trigger_accum=sidechain_trigger_accum,
-                trigger_tap=route.trigger_tap,
-                default_track_tap="post_fx",
+                pdc_plan=pdc_plan,
             )
 
         # Pre-evaluate VCA group modulation curves before processing member tracks/buses.
@@ -312,7 +351,7 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                 node_name,
                 track_sends,
                 tl=tl,
-                total=total,
+                total=internal_total,
                 param_curves=param_curves,
                 fx_curves=fx_curves,
                 sidechain_trigger_accum=sidechain_trigger_accum,
@@ -322,6 +361,7 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                 resolve_sidechain_trigger=_resolve_sidechain_trigger,
                 used_frozen_fx=used_frozen_fx,
                 apply_offset=apply_offset,
+                sc_accum_lat=pdc_plan["sc_accum_lat"] if max_pdc > 0 else None,
             )
 
         def _compute_track_node(
@@ -340,7 +380,7 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                 cached_source=cached_source,
                 validated_fingerprints=validated_fingerprints,
                 tl=tl,
-                total=total,
+                total=internal_total,
                 param_curves=param_curves,
                 apply_track_channel_strip=_apply_track_channel_strip,
             )
@@ -355,7 +395,7 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                 b_buf=b_buf,
                 bus_sends=bus_sends,
                 tl=tl,
-                total=total,
+                total=internal_total,
                 param_curves=param_curves,
                 fx_curves=fx_curves,
                 sidechain_trigger_accum=sidechain_trigger_accum,
@@ -363,6 +403,8 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                 apply_width_only=_apply_width_only,
                 apply_width_pan=_apply_width_pan,
                 resolve_sidechain_trigger=_resolve_sidechain_trigger,
+                bus_in_lat=pdc_plan["bus_in_lat"].get(b_name, 0) if max_pdc > 0 else 0,
+                sc_accum_lat=pdc_plan["sc_accum_lat"] if max_pdc > 0 else None,
             )
 
         def _route_sends(
@@ -393,7 +435,8 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                 cur_bus_contributors=cache.cur_bus_contributors,
                 cur_sc_contributors=cache.cur_sc_contributors,
                 param_curves=param_curves,
-                total=total,
+                total=internal_total,
+                pdc_plan=pdc_plan if max_pdc > 0 else None,
             )
 
         # Process Tracks and Buses in deterministic bounded-RAM topological sub-waves.
@@ -456,7 +499,7 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                         b_in = (
                             AudioBuffer._from_trusted(b_raw)
                             if b_raw is not None
-                            else AudioBuffer.silence(total)
+                            else AudioBuffer.silence(internal_total)
                         )
                         b_sends = effective_sends_helper(
                             param_curves, "bus", nn, bus.sends
@@ -518,7 +561,7 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                                         mb,
                                         pf,
                                         up,
-                                        pfx.pad_or_trim(total),
+                                        pfx.pad_or_trim(internal_total),
                                         _a,
                                     )
 
@@ -532,7 +575,7 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                                 track,
                                 nn,
                                 tl,
-                                total,
+                                internal_total,
                                 param_curves,
                                 audible_tracks=audible_tracks,
                                 active_buses=active_buses,
@@ -575,7 +618,7 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                                 source_cache[nn] = new_src
                             if retain_all_intermediates or nn in retain_pfx_tracks:
                                 rendered_post_fx[nn] = post_fx
-                            pre_fx_for_sends = pre_fx_buf.pad_or_trim(total)
+                            pre_fx_for_sends = pre_fx_buf.pad_or_trim(internal_total)
                             cache.mark_changed("track", nn)
                         cache.record_track(
                             nn,
@@ -596,6 +639,7 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                             pre_fx_for_sends,
                             is_audible,
                         )
+                        t_lat = pdc_plan["track_out_lat"].get(nn, 0) if max_pdc else 0
                         if (
                             track.bus != "master"
                             and track.bus in self.buses
@@ -608,11 +652,19 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                                     and track.bus not in audible_buses
                                 )
                             ):
-                                _accum_inplace(bus_accum[track.bus], aligned)
+                                _accum_inplace(
+                                    bus_accum[track.bus],
+                                    aligned,
+                                    pdc_bus_delta(pdc_plan, track.bus, t_lat),
+                                )
                                 cache.cur_bus_contributors[track.bus].add(("track", nn))
                         elif track.bus == "master":
                             if nn in tracks_to_master:
-                                _accum_inplace(mix_raw_arr, aligned)
+                                _accum_inplace(
+                                    mix_raw_arr,
+                                    aligned,
+                                    pdc_master_delta(pdc_plan, t_lat),
+                                )
                         else:
                             target_bus = self.buses.get(track.bus)
                             if target_bus is None:
@@ -624,7 +676,11 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                                     f"Track '{nn}' cannot route main output to Aux bus '{track.bus}'."
                                 )
                             if track.bus in active_buses:
-                                _accum_inplace(bus_accum[track.bus], aligned)
+                                _accum_inplace(
+                                    bus_accum[track.bus],
+                                    aligned,
+                                    pdc_bus_delta(pdc_plan, track.bus, t_lat),
+                                )
                                 cache.cur_bus_contributors[track.bus].add(("track", nn))
                     else:
                         bus, bus_sends = meta[1], meta[2]
@@ -662,9 +718,14 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                             b_is_audible,
                         )
                         out_target = bus.output_bus
+                        b_lat = pdc_plan["bus_out_lat"].get(nn, 0) if max_pdc else 0
                         if out_target is None or out_target == "master":
                             if nn in buses_to_master:
-                                _accum_inplace(mix_raw_arr, b_buf)
+                                _accum_inplace(
+                                    mix_raw_arr,
+                                    b_buf,
+                                    pdc_master_delta(pdc_plan, b_lat),
+                                )
                         elif out_target in active_buses and (
                             b_is_audible
                             or (
@@ -672,7 +733,11 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                                 and out_target not in audible_buses
                             )
                         ):
-                            _accum_inplace(bus_accum[out_target], b_buf)
+                            _accum_inplace(
+                                bus_accum[out_target],
+                                b_buf,
+                                pdc_bus_delta(pdc_plan, out_target, b_lat),
+                            )
                             cache.cur_bus_contributors[out_target].add(("bus", nn))
                 computed.clear()
                 if len(wave) >= 2:
@@ -684,15 +749,23 @@ class _SessionMixGraphMixin(_SessionMixinHost):
         # 5a. Refresh master/post_master curves and apply optional Pre-Master Bus FX
         mix_raw = AudioBuffer._from_trusted(mix_raw_arr)
         _refresh_curves_for({("master", "master"), ("post_master", "post_master")})
-        if out_curves is not None:
-            out_curves["param"] = param_curves
-            out_curves["fx"] = fx_curves
         if self.master_fx is not None:
             mix_raw = self.master_fx.process(
                 mix_raw,
                 param_curves=self._fx_curves_for(fx_curves, "master", "master"),
                 timeline=tl,
-            ).pad_or_trim(total)
+            ).pad_or_trim(internal_total)
+
+        mix_raw = finalize_pdc_outputs(
+            mix_raw,
+            rendered_stems,
+            rendered_buses,
+            param_curves,
+            fx_curves,
+            pdc_plan,
+            total,
+            out_curves,
+        )
 
         cache.finalize_out_cache(
             active_tracks=active_tracks,

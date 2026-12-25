@@ -331,3 +331,102 @@ def test_v0lt_control_jacks_safe_arm_and_modular_compat() -> None:
 
     with pytest.raises(ParameterValidationError):
         V0ltJackConfig(mode="invalid_mode")
+
+
+def test_zahnarzt_attack_release_smoothing_and_steady_tone_sidebands() -> None:
+    """ZahnarztFX honors attack_ms/release_ms on tone bursts and keeps steady 5 kHz sidebands < -40 dBc."""
+    sr = SAMPLE_RATE
+    n = sr  # 1.0 s
+    t = np.arange(n, dtype=np.float64) / sr
+    # Tone burst of 5 kHz resonance from 0.15s to 0.45s over low-level pink-ish bed
+    rng = np.random.default_rng(7)
+    bed = (0.02 * rng.standard_normal(n)).astype(np.float64)
+    burst_mask = (t >= 0.15) & (t < 0.45)
+    sig = bed + np.where(burst_mask, 0.5 * np.sin(2.0 * np.pi * 5000.0 * t), 0.0)
+    buf = AudioBuffer(np.vstack([sig, sig]).astype(np.float32))
+
+    fast = ZahnarztFX(
+        depth=0.9,
+        sharpness=0.7,
+        flow_hz=1000.0,
+        fhigh_hz=10000.0,
+        attack_ms=1.0,
+        release_ms=20.0,
+    ).process(buf)
+    slow = ZahnarztFX(
+        depth=0.9,
+        sharpness=0.7,
+        flow_hz=1000.0,
+        fhigh_hz=10000.0,
+        attack_ms=90.0,
+        release_ms=500.0,
+    ).process(buf)
+    assert np.all(np.isfinite(fast.data))
+    assert np.all(np.isfinite(slow.data))
+
+    # During early attack (0.15s..0.19s), slow attack suppresses less than fast attack
+    att_slice = slice(round(0.15 * sr), round(0.19 * sr))
+    rms_fast_att = float(np.sqrt(np.mean(fast.data[:, att_slice] ** 2)))
+    rms_slow_att = float(np.sqrt(np.mean(slow.data[:, att_slice] ** 2)))
+    assert rms_slow_att > rms_fast_att * 1.05
+
+    # Unity check when depth==0, deess==0
+    unity = ZahnarztFX(depth=0.0, deess=0.0).process(buf)
+    np.testing.assert_allclose(unity.data, buf.data, atol=1e-4)
+
+    # Steady 5 kHz tone: sidebands outside +/-100 Hz stay well below -40 dBc
+    steady = (0.5 * np.sin(2.0 * np.pi * 5000.0 * t)).astype(np.float32)
+    steady_out = ZahnarztFX(
+        depth=0.8, sharpness=0.6, attack_ms=8.0, release_ms=90.0
+    ).process(AudioBuffer(np.vstack([steady, steady])))
+    mid = steady_out.data[0, round(0.25 * sr) : round(0.85 * sr)].astype(np.float64)
+    win = np.hanning(mid.size)
+    spec = np.abs(np.fft.rfft(mid * win)) ** 2
+    freqs = np.fft.rfftfreq(mid.size, d=1.0 / sr)
+    carrier_e = float(np.sum(spec[np.abs(freqs - 5000.0) <= 100.0]))
+    sideband_e = float(np.sum(spec[np.abs(freqs - 5000.0) > 100.0]))
+    sideband_dbc = 10.0 * np.log10(max(sideband_e, 1e-30) / max(carrier_e, 1e-30))
+    assert sideband_dbc < -40.0, (
+        f"Expected ZahnarztFX steady 5 kHz sidebands < -40 dBc, got {sideband_dbc:.2f} dBc"
+    )
+
+
+def test_timezone_chrom_causal_and_dive_cubic_interpolation() -> None:
+    """TimezoneFX chrom era has zero pre-echo before late impulse and dive avoids nearest-neighbor aliasing."""
+    sr = SAMPLE_RATE
+    n = sr  # 1.0 s
+    # Late impulse at 0.90s -> circular np.roll(step=0.03s) would wrap energy to t=0..0.03s
+    imp = np.zeros((2, n), dtype=np.float32)
+    imp_idx = round(0.90 * sr)
+    imp[:, imp_idx] = 0.8
+    out = TimezoneFX(
+        era="chrom", x_amount=0.9, mix=1.0, decay=0.6, predelay=0.0, echo=0.0
+    ).process(AudioBuffer(imp))
+    assert np.all(np.isfinite(out.data))
+    # Strictly zero circular wraparound energy in the first 0.50s (where np.roll wrapped)
+    far_pre_peak = float(np.max(np.abs(out.data[:, : round(0.50 * sr)])))
+    assert far_pre_peak == 0.0, (
+        f"Expected strictly zero circular wraparound pre-echo, got {far_pre_peak}"
+    )
+    pre_peak = float(np.max(np.abs(out.data[:, : imp_idx - 10])))
+    assert pre_peak < 1e-5, (
+        f"Expected causal pre-impulse floor < -100 dB, got {pre_peak}"
+    )
+
+    # Dive on a 5 kHz tone: Catmull-Rom cubic keeps high-frequency aliasing (> 9 kHz) low
+    t = np.arange(n, dtype=np.float64) / sr
+    tone = (0.15 * np.sin(2.0 * np.pi * 5000.0 * t)).astype(np.float32)
+    dive_out = TimezoneFX(
+        era="klar", dive=True, mix=1.0, decay=0.5, high=0.9, low=0.5, mod=0.0
+    ).process(AudioBuffer(np.vstack([tone, tone])))
+    assert np.all(np.isfinite(dive_out.data))
+    seg = dive_out.data[0, round(0.1 * sr) : round(0.8 * sr)].astype(np.float64)
+    spec = np.abs(np.fft.rfft(seg * np.hanning(seg.size))) ** 2
+    freqs = np.fft.rfftfreq(seg.size, d=1.0 / sr)
+    # 5 kHz diving down sweeps below 5 kHz; energy above 9 kHz is interpolation aliasing
+    sig_e = float(np.sum(spec[(freqs >= 500.0) & (freqs <= 6000.0)]))
+    alias_e = float(np.sum(spec[freqs >= 9000.0]))
+    alias_dbc = 10.0 * np.log10(max(alias_e, 1e-30) / max(sig_e, 1e-30))
+    assert alias_dbc < -45.0, (
+        f"Expected TimezoneFX dive aliasing < -45 dBc, got {alias_dbc:.2f} dBc"
+    )

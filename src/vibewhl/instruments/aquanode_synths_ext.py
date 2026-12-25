@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import polyblep_hard_sync_saw_os, polyblep_saw_os
 from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import resolve_note_hz
@@ -932,6 +933,13 @@ class VitaSynth(_AquanodeBaseSynth):
         self.release_s = max(0.002, float(release_s))
         self.output_gain = float(output_gain)
         self._default_release_s = self.release_s
+        from vibewhl.instruments._wavetable_bank import WavetableBank
+        from vibewhl.instruments.wavetable import build_bandlimited_mipmaps
+
+        self._wt_bank = WavetableBank(
+            [build_bandlimited_mipmaps(np.asarray(self.wavetable, dtype=np.float32))],
+            name="vita",
+        )
 
     @classmethod
     def from_vital(cls, path: str | Path, **overrides: Any) -> VitaSynth:
@@ -1008,23 +1016,67 @@ class VitaSynth(_AquanodeBaseSynth):
             if self.unison_voices > 1
             else np.array([0.0])
         )
+        from vibewhl.instruments._wavetable_bank import (
+            select_warp_oversample,
+            warp_rate_multiplier,
+        )
+        from vibewhl.instruments.wavetable import _sample_table, _select_mipmap
+
+        warp_key = self.warp_mode.lower()
+        os_warp_key = (
+            "pwm"
+            if warp_key == "asym"
+            else ("fold" if warp_key == "quantize" else warp_key)
+        )
         for note, s0, gate, n_len, freq in _render_note_spans(
             notes, tl, total, self.release_s, tuning=tuning
         ):
-            t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             env = _adsr(
                 n_len, gate, self.attack_s, self.decay_s, self.sustain, self.release_s
             )
             vel = float(note.velocity) / 127.0
-            fm_mod = np.sin(2.0 * np.pi * (freq * 2.0) * t) * (self.fm_amount * 0.15)
-            stereo = np.zeros((2, n_len), dtype=np.float64)
+            max_f = freq * (2.0 ** (self.detune_cents / 1200.0))
+            os_factor = (
+                select_warp_oversample(max_f, os_warp_key, self.warp_amount)
+                if n_len >= 8
+                else 1
+            )
+            if self.fm_amount > 1e-4 and n_len >= 8:
+                os_factor = max(os_factor, 4 if max_f >= 300.0 else 2)
+            eff_mult = (
+                warp_rate_multiplier(os_warp_key, self.warp_amount)
+                if os_factor > 1
+                else 1.0
+            )
+            mipmap_freq = max_f * eff_mult * (1.0 + self.fm_amount * 0.5)
+            n_os = n_len * os_factor
+            sr_os = float(SAMPLE_RATE * os_factor)
+            t_os = np.arange(n_os, dtype=np.float64) / sr_os
+            fm_mod = np.sin(2.0 * np.pi * (freq * 2.0) * t_os) * (self.fm_amount * 0.15)
+            stereo_os = np.zeros((2, n_os), dtype=np.float64)
             for off in offs:
                 f = freq * (2.0 ** (off * self.detune_cents / 1200.0))
-                frac = np.remainder(f * t + fm_mod, 1.0)
+                frac = np.remainder(f * t_os + fm_mod, 1.0)
                 warped = _warp_phase(frac, self.warp_mode, self.warp_amount)
-                sig = _lookup_table(self.wavetable, warped)
-                stereo[0] += sig * math.cos((off + 1.0) * 0.25 * math.pi)
-                stereo[1] += sig * math.sin((off + 1.0) * 0.25 * math.pi)
+                sig = self._wt_bank.sample_at(
+                    warped, mipmap_freq, 0.0, _select_mipmap, _sample_table
+                ).astype(np.float64)
+                stereo_os[0] += sig * math.cos((off + 1.0) * 0.25 * math.pi)
+                stereo_os[1] += sig * math.sin((off + 1.0) * 0.25 * math.pi)
+            if os_factor > 1:
+                import soxr
+
+                down = soxr.resample(
+                    np.ascontiguousarray(stereo_os.T, dtype=np.float32),
+                    SAMPLE_RATE * os_factor,
+                    SAMPLE_RATE,
+                    quality="HQ",
+                ).T.astype(np.float64)
+                if down.shape[1] < n_len:
+                    down = np.pad(down, ((0, 0), (0, n_len - down.shape[1])))
+                stereo = down[:, :n_len]
+            else:
+                stereo = stereo_os
             _mix_voice(
                 out,
                 (
@@ -1589,13 +1641,18 @@ class DualVCOSynth(_AquanodeBaseSynth):
         for note, s0, gate, n_len, freq in _render_note_spans(
             notes, tl, total, self.release_s, tuning=tuning
         ):
-            t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
-            master_frac = np.remainder(freq * t, 1.0)
-            vco1 = 2.0 * master_frac - 1.0
-            slave_frac = np.remainder(
-                master_frac * self.sync_ratio * d + self.cross_mod * 0.25 * vco1, 1.0
+            vco1 = polyblep_saw_os(
+                freq, n_len, oversample=4, sample_rate=SAMPLE_RATE
+            ).astype(np.float64)
+            slave_base = freq * self.sync_ratio * d
+            slave_freq: float | np.ndarray = (
+                np.maximum(20.0, slave_base * (1.0 + self.cross_mod * 0.25 * vco1))
+                if self.cross_mod > 1e-6
+                else slave_base
             )
-            vco2 = 2.0 * slave_frac - 1.0
+            vco2 = polyblep_hard_sync_saw_os(
+                freq, slave_freq, n_len, oversample=4, sample_rate=SAMPLE_RATE
+            ).astype(np.float64)
             env = _adsr(
                 n_len, gate, self.attack_s, self.decay_s, self.sustain, self.release_s
             )

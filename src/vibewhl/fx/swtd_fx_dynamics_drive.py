@@ -757,6 +757,7 @@ class BlutdruckFX:
     grit: float = 0.25
     sccut_hz: float = 20.0
     mix: float = 1.0
+    oversample: int = 4
     preset: str = "init"
 
     _RATIOS: ClassVar[dict[str, float]] = {
@@ -804,6 +805,9 @@ class BlutdruckFX:
         self.grit = _val_finite("grit", self.grit, 0.0, 1.0)
         self.sccut_hz = _val_finite("sccut_hz", self.sccut_hz, 20.0, 300.0)
         self.mix = _val_finite("mix", self.mix, 0.0, 1.0)
+        from vibewhl.core.dsp import validate_oversample
+
+        self.oversample = validate_oversample(self.oversample)
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -825,6 +829,13 @@ class BlutdruckFX:
             "grit": {"type": "float", "min": 0.0, "max": 1.0, "default": 0.25},
             "sccut_hz": {"type": "float", "min": 20.0, "max": 300.0, "default": 20.0},
             "mix": {"type": "float", "min": 0.0, "max": 1.0, "default": 1.0},
+            "oversample": {
+                "type": "int",
+                "value_type": "int",
+                "scale": "discrete",
+                "choices": [1, 2, 4, 8],
+                "default": 4,
+            },
             "preset": {
                 "type": "choice",
                 "choices": list(BLUTDRUCK_PRESETS),
@@ -850,11 +861,26 @@ class BlutdruckFX:
         gr_db = _env_follow_ar(gr_target, self.attack_ms, self.release_ms, sr)
         wet = driven * np.power(10.0, -gr_db / 20.0)[np.newaxis, :]
 
-        # FET output stage grit
+        # FET output stage grit (oversampled + static silence bias cancelled)
         eff_grit = min(1.0, self.grit + (0.35 if self.ratio == "all" else 0.0))
         if eff_grit > 1e-4:
-            g = 1.0 + 3.0 * eff_grit
-            wet = np.tanh(wet * g + 0.05 * eff_grit) / math.tanh(g)
+            from vibewhl.core.dsp import dc_block, oversampled_process
+
+            g = float(1.0 + 3.0 * eff_grit)
+            bias = float(0.05 * eff_grit)
+            b_tanh = np.float32(math.tanh(bias))
+            g32 = np.float32(g)
+            bias32 = np.float32(bias)
+            inv_norm = np.float32(1.0 / math.tanh(g))
+            wet = oversampled_process(
+                wet.astype(np.float32, copy=False),
+                lambda up: (np.tanh(up * g32 + bias32) - b_tanh) * inv_norm,
+                oversample=self.oversample,
+                sample_rate=sr,
+            )
+            wet = wet * _db_to_lin(self.output_db - 0.55 * self.input_db)
+            blended = _blend(x, wet, self.mix)
+            return AudioBuffer(_sanitize(dc_block(blended.data, sample_rate=sr)))
         wet = wet * _db_to_lin(self.output_db - 0.55 * self.input_db)
         return _blend(x, wet, self.mix)
 
@@ -1407,8 +1433,10 @@ class ZahnarztFX:
         if n < 64:
             return AudioBuffer(x.copy())
         nperseg = min(1024, max(64, 1 << (n.bit_length() - 1)))
-        f, _, z_l = stft(x[0], fs=sr, nperseg=nperseg, noverlap=nperseg // 2)
-        _, _, z_r = stft(x[1], fs=sr, nperseg=nperseg, noverlap=nperseg // 2)
+        noverlap = (3 * nperseg) // 4
+        hop = nperseg - noverlap
+        f, _, z_l = stft(x[0], fs=sr, nperseg=nperseg, noverlap=noverlap)
+        _, _, z_r = stft(x[1], fs=sr, nperseg=nperseg, noverlap=noverlap)
 
         mag = 0.5 * (np.abs(z_l) + np.abs(z_r)) + 1e-8
         db = 20.0 * np.log10(mag)
@@ -1428,9 +1456,22 @@ class ZahnarztFX:
             )
             cut_db = cut_db + s_mask * np.minimum(s_excess * self.deess, 12.0)
 
-        gain = np.power(10.0, -cut_db / 20.0)
-        _, y_l = istft(z_l * gain, fs=sr, nperseg=nperseg, noverlap=nperseg // 2)
-        _, y_r = istft(z_r * gain, fs=sr, nperseg=nperseg, noverlap=nperseg // 2)
+        # Smooth per-bin gain reduction across STFT frames with exponential attack/release
+        cut_arr = np.asarray(cut_db, dtype=np.float64)
+        dt = float(hop) / float(sr)
+        ka = math.exp(-dt / max(1e-4, self.attack_ms * 0.001))
+        kr = math.exp(-dt / max(1e-4, self.release_ms * 0.001))
+        smoothed_cut = np.empty_like(cut_arr)
+        cur = np.zeros(cut_arr.shape[0], dtype=np.float64)
+        for t_idx in range(cut_arr.shape[1]):
+            v = cut_arr[:, t_idx]
+            k = np.where(v > cur, ka, kr)
+            cur = v + k * (cur - v)
+            smoothed_cut[:, t_idx] = cur
+
+        gain = np.power(10.0, -smoothed_cut / 20.0)
+        _, y_l = istft(z_l * gain, fs=sr, nperseg=nperseg, noverlap=noverlap)
+        _, y_r = istft(z_r * gain, fs=sr, nperseg=nperseg, noverlap=noverlap)
         wet = np.stack([y_l[:n], y_r[:n]], axis=0).astype(np.float32)
         return _blend(x, wet, self.mix)
 

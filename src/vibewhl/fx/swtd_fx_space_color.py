@@ -359,7 +359,14 @@ def _fdn_reverb(
         out[1] += line * pan
 
     out /= max(1.0, math.sqrt(float(len(line_delays_ms))))
-    wet = np.tanh(out * 0.85).astype(np.float32)
+    from vibewhl.core.dsp import oversampled_process
+
+    wet = oversampled_process(
+        out.astype(np.float32),
+        lambda up: np.tanh(up * np.float32(0.85)),
+        oversample=4,
+        sample_rate=sr,
+    )
     if fade_out_ms > 0.0 and n > 1:
         fade_n = min(n, max(2, round(fade_out_ms * 0.001 * sr)))
         ramp = 0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fade_n, dtype=np.float32)))
@@ -681,9 +688,17 @@ class SchallRaumFX:
             wet = wet + self.shimmer * 0.6 * shifted
 
         if self.harm > 1e-4:
+            from vibewhl.core.dsp import oversampled_process
+
             focus_hz = 220.0 * (25.0**self.focus)
             band = _biquad_bp(wet, focus_hz, 1.2, sr)
-            excited = np.tanh(band * (1.5 + 4.0 * self.color)) - band
+            c_gain = np.float32(1.5 + 4.0 * self.color)
+            excited = oversampled_process(
+                band,
+                lambda up: np.tanh(up * c_gain) - up,
+                oversample=4,
+                sample_rate=sr,
+            )
             wet = wet + self.harm * 0.5 * excited
 
         if self.ring > 1e-4:
@@ -894,8 +909,8 @@ class ReplikantFX:
             tap_r = _frac_delay_line(cur_r, dr)
             # BBD compander ceiling + lifespan aging
             age_fc = max(600.0, bbd_lp * (0.86**tap))
-            tap_l = np.tanh(_lp1(tap_l, age_fc, sr) * (1.0 + 0.35 * self.lifespan))
-            tap_r = np.tanh(_lp1(tap_r, age_fc, sr) * (1.0 + 0.35 * self.lifespan))
+            tap_l = _lp1(tap_l, age_fc, sr) * (1.0 + 0.35 * self.lifespan)
+            tap_r = _lp1(tap_r, age_fc, sr) * (1.0 + 0.35 * self.lifespan)
             if abs(tilt_amt) > 1e-3:
                 tap_l = _tilt_eq(tap_l, tilt_amt, sr)
                 tap_r = _tilt_eq(tap_r, tilt_amt, sr)
@@ -922,7 +937,15 @@ class ReplikantFX:
             env = _lp1(np.max(np.abs(x), axis=0, keepdims=True), 14.0, sr)
             duck_gain = 1.0 / (1.0 + env * 12.0 * self.duck)
             wet = wet * duck_gain
-        return _blend(x, np.tanh(wet), self.mix)
+        from vibewhl.core.dsp import oversampled_process
+
+        wet_sat = oversampled_process(
+            wet.astype(np.float32, copy=False),
+            lambda up: np.tanh(up),
+            oversample=4,
+            sample_rate=sr,
+        )
+        return _blend(x, wet_sat, self.mix)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
         return self.process(buf)
@@ -1082,12 +1105,13 @@ class TimezoneFX:
                     :, ::-1
                 ]
         elif self.era == "chrom":
-            # Glassy wide + glitch micro-repeat X
+            # Glassy wide + causal glitch micro-repeat X
             if self.x_amount > 0.05:
                 step = max(64, round(0.03 * sr))
-                wet = (1.0 - 0.4 * self.x_amount) * wet + 0.4 * self.x_amount * np.roll(
-                    wet, step, axis=1
-                )
+                delayed = np.zeros_like(wet)
+                if step < wet.shape[1]:
+                    delayed[:, step:] = wet[:, :-step]
+                wet = (1.0 - 0.4 * self.x_amount) * wet + 0.4 * self.x_amount * delayed
         elif self.era == "sternstaub" and self.x_amount > 0.05:
             # Shimmer glitter X
             wet = wet + 0.55 * self.x_amount * _pitch_shift_resample(wet, 2.0)
@@ -1095,13 +1119,35 @@ class TimezoneFX:
         # Low / High tail shaping
         wet = _tilt_eq(wet, (self.high - self.low) * 0.9, sr, pivot_hz=700.0)
 
-        # DIVE: tape stop of the tail
+        # DIVE: tape stop of the tail using 4-point Catmull-Rom cubic interpolation
         out_n = wet.shape[1]
         if self.dive:
             u = np.linspace(0.0, 1.0, out_n, dtype=np.float64)
             idx = np.clip((u - 0.45 * u * u) * (out_n - 1), 0.0, out_n - 1.0)
             i0 = np.floor(idx).astype(np.int64)
-            wet = wet[:, i0] * (1.0 - 0.6 * u.astype(np.float32))
+            t = (idx - i0).astype(np.float32)
+            im1 = np.clip(i0 - 1, 0, out_n - 1)
+            i1 = np.clip(i0 + 1, 0, out_n - 1)
+            i2 = np.clip(i0 + 2, 0, out_n - 1)
+            y0 = wet[:, im1]
+            y1 = wet[:, i0]
+            y2 = wet[:, i1]
+            y3 = wet[:, i2]
+            t2 = t * t
+            t3 = t2 * t
+            interp = np.float32(0.5) * (
+                (np.float32(2.0) * y1)
+                + (-y0 + y2) * t
+                + (
+                    np.float32(2.0) * y0
+                    - np.float32(5.0) * y1
+                    + np.float32(4.0) * y2
+                    - y3
+                )
+                * t2
+                + (-y0 + np.float32(3.0) * y1 - np.float32(3.0) * y2 + y3) * t3
+            )
+            wet = interp * (np.float32(1.0) - np.float32(0.6) * u.astype(np.float32))
 
         dry_ref = np.pad(x, ((0, 0), (0, out_n - n))) if out_n > n else x
 
@@ -1131,6 +1177,7 @@ class SchlafwagenFX:
     mode: str = "compress"
     memory: float = 0.5
     sccut_hz: float = 20.0
+    oversample: int = 4
     preset: str = "init"
 
     _PRESET_MAP: ClassVar[dict[str, dict[str, Any]]] = {
@@ -1168,6 +1215,9 @@ class SchlafwagenFX:
         self.gain_db = _val_finite("gain_db", self.gain_db, -12.0, 12.0)
         self.mode = _val_choice("mode", self.mode, ("compress", "limit"))
         self.sccut_hz = _val_finite("sccut_hz", self.sccut_hz, 20.0, 300.0)
+        from vibewhl.core.dsp import validate_oversample
+
+        self.oversample = validate_oversample(self.oversample)
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -1184,6 +1234,13 @@ class SchlafwagenFX:
             "memory": {"type": "float", "min": 0.0, "max": 1.0, "default": 0.5},
             "sccut_hz": {"type": "float", "min": 20.0, "max": 300.0, "default": 20.0},
             "mix": {"type": "float", "min": 0.0, "max": 1.0, "default": 1.0},
+            "oversample": {
+                "type": "int",
+                "value_type": "int",
+                "scale": "discrete",
+                "choices": [1, 2, 4, 8],
+                "default": 4,
+            },
             "preset": {
                 "type": "choice",
                 "choices": list(SCHLAFWAGEN_PRESETS),
@@ -1213,10 +1270,22 @@ class SchlafwagenFX:
         wet = x * gr[np.newaxis, :] * _db_to_lin(self.gain_db)
 
         if self.tube > 1e-4:
-            amt = 0.8 + 2.5 * self.tube
-            wet = (
-                np.tanh(wet * amt + 0.06 * self.tube) - math.tanh(0.06 * self.tube)
-            ) / math.tanh(amt)
+            from vibewhl.core.dsp import dc_block, oversampled_process
+
+            amt = float(0.8 + 2.5 * self.tube)
+            bias = float(0.06 * self.tube)
+            amt32 = np.float32(amt)
+            bias32 = np.float32(bias)
+            b_tanh = np.float32(math.tanh(bias))
+            inv_norm = np.float32(1.0 / math.tanh(amt))
+            wet = oversampled_process(
+                wet.astype(np.float32, copy=False),
+                lambda up: (np.tanh(up * amt32 + bias32) - b_tanh) * inv_norm,
+                oversample=self.oversample,
+                sample_rate=sr,
+            )
+            blended = _blend(x, wet, self.mix)
+            return AudioBuffer(_sanitize(dc_block(blended.data, sample_rate=sr)))
         return _blend(x, wet, self.mix)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
@@ -1239,6 +1308,7 @@ class BandsalatFX:
     tone: float = 0.0
     mix: float = 1.0
     seed: int = 0
+    oversample: int = 4
     preset: str = "init"
 
     _PRESET_MAP: ClassVar[dict[str, dict[str, Any]]] = {
@@ -1276,6 +1346,9 @@ class BandsalatFX:
         for nm in ("wow", "flutter", "dropouts", "hiss", "age", "crunch", "mix"):
             setattr(self, nm, _val_finite(nm, getattr(self, nm), 0.0, 1.0))
         self.tone = _val_finite("tone", self.tone, -1.0, 1.0)
+        from vibewhl.core.dsp import validate_oversample
+
+        self.oversample = validate_oversample(self.oversample)
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -1288,6 +1361,13 @@ class BandsalatFX:
             "crunch": {"type": "float", "min": 0.0, "max": 1.0, "default": 0.3},
             "tone": {"type": "float", "min": -1.0, "max": 1.0, "default": 0.0},
             "mix": {"type": "float", "min": 0.0, "max": 1.0, "default": 1.0},
+            "oversample": {
+                "type": "int",
+                "value_type": "int",
+                "scale": "discrete",
+                "choices": [1, 2, 4, 8],
+                "default": 4,
+            },
             "preset": {
                 "type": "choice",
                 "choices": list(BANDSALAT_PRESETS),
@@ -1329,10 +1409,19 @@ class BandsalatFX:
             dull = _lp1(wet, 1600.0, sr)
             wet = wet * drop_env + dull * (1.0 - drop_env) * 0.35
 
-        # Tape crunch saturation
+        # Tape crunch saturation (oversampled)
         if self.crunch > 1e-4:
-            g = 1.0 + 4.5 * self.crunch
-            wet = np.tanh(wet * g) / math.tanh(g)
+            from vibewhl.core.dsp import oversampled_process
+
+            g = float(1.0 + 4.5 * self.crunch)
+            g32 = np.float32(g)
+            inv_norm = np.float32(1.0 / math.tanh(g))
+            wet = oversampled_process(
+                wet.astype(np.float32, copy=False),
+                lambda up: np.tanh(up * g32) * inv_norm,
+                oversample=self.oversample,
+                sample_rate=sr,
+            )
 
         # Tape age bandwidth narrowing
         if self.age > 1e-4:
@@ -1454,8 +1543,17 @@ class TiefgarageFX:
         )
         gen = sub1 + sub2
         if self.drive > 1e-4:
-            g = 1.0 + 3.5 * self.drive
-            gen = np.tanh(gen * g) / math.tanh(g)
+            from vibewhl.core.dsp import oversampled_saturate
+
+            g = float(1.0 + 3.5 * self.drive)
+            g32 = np.float32(g)
+            inv_norm = np.float32(1.0 / math.tanh(g))
+            gen = oversampled_saturate(
+                gen,
+                lambda up: np.tanh(up * g32) * inv_norm,
+                oversample=4,
+                sample_rate=sr,
+            )
 
         wet = x + gen[np.newaxis, :]
         if self.mono_hz > 21.0:
@@ -1809,7 +1907,15 @@ class KarussellFX:
             wet[0] = wet[0] + self.flanger * (fl_l + 0.5 * self.feedback * fl_l2)
             wet[1] = wet[1] + self.flanger * (fl_r + 0.5 * self.feedback * fl_r2)
 
-        return _blend(x, np.tanh(wet), self.mix)
+        from vibewhl.core.dsp import oversampled_process
+
+        wet_sat = oversampled_process(
+            wet.astype(np.float32, copy=False),
+            lambda up: np.tanh(up),
+            oversample=4,
+            sample_rate=sr,
+        )
+        return _blend(x, wet_sat, self.mix)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
         return self.process(buf)
@@ -1999,6 +2105,7 @@ class GlanzstueckFX:
     oddeven: float = 0.4
     width: float = 0.3
     mix: float = 1.0
+    oversample: int = 4
     preset: str = "init"
 
     _PRESET_MAP: ClassVar[dict[str, dict[str, Any]]] = {
@@ -2022,6 +2129,9 @@ class GlanzstueckFX:
             setattr(self, nm, _val_finite(nm, getattr(self, nm), 0.0, 1.0))
         self.tune = _val_finite("tune", self.tune, 0.5, 2.0)
         self.oddeven = _val_finite("oddeven", self.oddeven, -1.0, 1.0)
+        from vibewhl.core.dsp import validate_oversample
+
+        self.oversample = validate_oversample(self.oversample)
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -2034,6 +2144,13 @@ class GlanzstueckFX:
             "oddeven": {"type": "float", "min": -1.0, "max": 1.0, "default": 0.4},
             "width": {"type": "float", "min": 0.0, "max": 1.0, "default": 0.3},
             "mix": {"type": "float", "min": 0.0, "max": 1.0, "default": 1.0},
+            "oversample": {
+                "type": "int",
+                "value_type": "int",
+                "scale": "discrete",
+                "choices": [1, 2, 4, 8],
+                "default": 4,
+            },
             "preset": {
                 "type": "choice",
                 "choices": list(GLANZSTUECK_PRESETS),
@@ -2061,8 +2178,15 @@ class GlanzstueckFX:
         # Clean even (2nd) + odd (3rd) harmonic synthesis
         even_w = 0.5 * (1.0 + self.oddeven)
         odd_w = 0.5 * (1.0 - self.oddeven)
+        from vibewhl.core.dsp import oversampled_process
+
         h2 = _hp1(lo * lo, 60.0, sr) * 2.0
-        h3 = np.tanh(mi * 2.0) - mi
+        h3 = oversampled_process(
+            mi,
+            lambda up: np.tanh(up * np.float32(2.0)) - up,
+            oversample=self.oversample,
+            sample_rate=sr,
+        )
 
         add = self.shine * (
             self.presence * mi * lift_mi * 0.45

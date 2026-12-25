@@ -17,32 +17,22 @@ from vibewhl.core.buffer import (
     AudioBuffer,
 )
 from vibewhl.core.modulation import (
-    LFO,
-    ADSRModulator,
     EnvelopeFollower,
-    ExpressionModulator,
-    KeytrackModulator,
     MacroKnob,
     ModulatorRoute,
-    NoteRandomModulator,
-    VelocityModulator,
     evaluate_modulation_graph,
     evaluate_modulator,
-)
-
-_NOTE_MODULATOR_TYPES: tuple[type[Any], ...] = (
-    VelocityModulator,
-    KeytrackModulator,
-    ExpressionModulator,
-    NoteRandomModulator,
+    modulator_context_needs,
 )
 
 
 def _is_dynamic_modulator(mod: Any) -> bool:
     """Return True for modulators that require live audio/note/trigger evaluation in preview."""
-    return isinstance(
-        mod, (EnvelopeFollower, ADSRModulator, MacroKnob, *_NOTE_MODULATOR_TYPES)
-    ) or (isinstance(mod, LFO) and bool(mod.retrigger))
+    if mod is None:
+        return False
+    if isinstance(mod, MacroKnob):
+        return True
+    return any(modulator_context_needs(mod))
 
 
 from vibewhl.core.timeline import Timeline

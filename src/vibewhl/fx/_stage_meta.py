@@ -557,6 +557,7 @@ def deepcopy_fx_stage_helper(
     cloned.params = params
     cloned.plugin_config = plugin_cfg
     cloned.stream_safe = bool(stage.stream_safe)
+    cloned._latency_samples = getattr(stage, "_latency_samples", None)
     return cloned
 
 
@@ -610,4 +611,5 @@ def fresh_stage_helper(
         params=params,
         plugin_config=plugin_cfg,
         stream_safe=stage.stream_safe,
+        _latency_samples=getattr(stage, "_latency_samples", None),
     )

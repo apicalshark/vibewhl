@@ -1104,9 +1104,12 @@ class TreatmentFX:
     saturation: float = 0.45
     noise_level: float = 0.015
     mix: float = 0.85
+    oversample: int = 4
     seed: int = 513
 
     def __post_init__(self) -> None:
+        from vibewhl.core.dsp import validate_oversample
+
         self.hp_hz = _validate_finite("hp_hz", self.hp_hz, 20.0, 2000.0)
         self.lp_hz = _validate_finite("lp_hz", self.lp_hz, 500.0, 18000.0)
         self.wow_depth_ms = _validate_finite(
@@ -1115,6 +1118,7 @@ class TreatmentFX:
         self.saturation = _validate_finite("saturation", self.saturation, 0.0, 1.0)
         self.noise_level = _validate_finite("noise_level", self.noise_level, 0.0, 0.25)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
+        self.oversample = validate_oversample(self.oversample)
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -1125,6 +1129,12 @@ class TreatmentFX:
             "saturation": {"min": 0.0, "max": 1.0, "default": 0.45},
             "noise_level": {"min": 0.0, "max": 0.25, "default": 0.015},
             "mix": {"min": 0.0, "max": 1.0, "default": 0.85},
+            "oversample": {
+                "choices": [1, 2, 4, 8],
+                "default": 4,
+                "value_type": "int",
+                "scale": "discrete",
+            },
             "seed": {"min": 0, "max": 999999, "default": 513},
         }
 
@@ -1148,8 +1158,17 @@ class TreatmentFX:
         band = _one_pole_highpass(
             _one_pole_lowpass(wowed, self.lp_hz, sr), self.hp_hz, sr
         )
-        drive = 1.0 + 3.5 * self.saturation
-        sat = (np.tanh(band * drive) / max(1.0, drive * 0.7)).astype(np.float32)
+        from vibewhl.core.dsp import oversampled_process
+
+        drive = float(1.0 + 3.5 * self.saturation)
+        drive32 = np.float32(drive)
+        inv_norm = np.float32(1.0 / max(1.0, drive * 0.7))
+        sat = oversampled_process(
+            band,
+            lambda up: np.tanh(up * drive32) * inv_norm,
+            oversample=self.oversample,
+            sample_rate=sr,
+        )
         if self.noise_level > 0.0:
             rng = np.random.default_rng(int(self.seed))
             hiss = rng.standard_normal((2, n)).astype(np.float32) * self.noise_level

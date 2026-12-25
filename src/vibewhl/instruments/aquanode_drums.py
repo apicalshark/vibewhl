@@ -15,7 +15,12 @@ from typing import Any
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.dsp import _rbj_lowpass_sos
+from vibewhl.core.dsp import (
+    _rbj_lowpass_sos,
+    apply_onset_micro_ramp,
+    oversampled_saturate,
+    polyblep_square_os,
+)
 from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments.aquanode_synths import (
@@ -113,7 +118,17 @@ def _synth_drum_hit(
             * (0.45 if k in ("snap_kick", "kick_909") else 0.2)
             * rng.standard_normal(n_samples)
         )
-        return np.tanh((body + click) * (1.2 + 0.8 * tone))
+        drv = np.float32(1.2 + 0.8 * tone)
+        raw = oversampled_saturate(
+            body + click,
+            lambda s: np.tanh(s * drv),
+            oversample=4,
+            sample_rate=SAMPLE_RATE,
+            linear_threshold=0.05,
+        )
+        return apply_onset_micro_ramp(raw, ramp_ms=0.8, sample_rate=SAMPLE_RATE).astype(
+            np.float64
+        )
     if k in ("snare", "sd", "snare_808", "snare_909"):
         tau_a = 0.16 * decay_scale
         body = (
@@ -125,7 +140,16 @@ def _synth_drum_hit(
             rng.standard_normal(n_samples),
             axis=0,
         )
-        return np.tanh((body * 0.65 + noise * np.exp(-t / tau_a) * 0.75) * 1.2)
+        raw = oversampled_saturate(
+            body * 0.65 + noise * np.exp(-t / tau_a) * 0.75,
+            lambda s: np.tanh(s * np.float32(1.2)),
+            oversample=4,
+            sample_rate=SAMPLE_RATE,
+            linear_threshold=0.05,
+        )
+        return apply_onset_micro_ramp(raw, ramp_ms=0.8, sample_rate=SAMPLE_RATE).astype(
+            np.float64
+        )
     if k in ("clap", "cp", "snappy_clap"):
         # Multi-burst handclap envelope (3 micro-bursts + tail)
         env = np.exp(-t / (0.14 * decay_scale))
@@ -140,38 +164,65 @@ def _synth_drum_hit(
             rng.standard_normal(n_samples),
             axis=0,
         )
-        return np.tanh(noise * (0.55 * burst + 0.55 * env) * 1.6)
+        raw = oversampled_saturate(
+            noise * (0.55 * burst + 0.55 * env),
+            lambda s: np.tanh(s * np.float32(1.6)),
+            oversample=4,
+            sample_rate=SAMPLE_RATE,
+            linear_threshold=0.05,
+        )
+        return apply_onset_micro_ramp(raw, ramp_ms=0.8, sample_rate=SAMPLE_RATE).astype(
+            np.float64
+        )
     if k in ("hats", "ch", "oh", "snip_hats", "cymbal", "ride", "crash"):
-        # 6 inharmonic metallic square oscillators + highpass
+        # 6 inharmonic metallic band-limited square oscillators + highpass
         ratios = (1.0, 1.342, 1.618, 2.053, 2.571, 3.194)
         metal = np.zeros(n_samples, dtype=np.float64)
         base_f = 320.0 * pitch_scale
         for r in ratios:
-            metal += np.sign(np.sin(2.0 * np.pi * base_f * r * t))
+            metal += polyblep_square_os(
+                base_f * r, n_samples, oversample=4, sample_rate=SAMPLE_RATE
+            ).astype(np.float64)
         metal = _sosfilt(
             _biquad_highpass_sos(5200.0 + 2500.0 * tone, 0.8), metal / 6.0, axis=0
         )
         tau = (0.045 if k in ("ch", "hats", "snip_hats") else 0.35) * decay_scale
-        return metal * np.exp(-t / tau) * 0.9
+        return apply_onset_micro_ramp(
+            metal * np.exp(-t / tau) * 0.9, ramp_ms=0.8, sample_rate=SAMPLE_RATE
+        ).astype(np.float64)
     if k in ("rim", "clack", "clave", "cowbell", "cb"):
         f_a = (540.0 if k in ("cowbell", "cb") else 1650.0) * pitch_scale
         f_b = (800.0 if k in ("cowbell", "cb") else 2480.0) * pitch_scale
-        sig = np.sign(np.sin(2.0 * np.pi * f_a * t)) + 0.7 * np.sign(
-            np.sin(2.0 * np.pi * f_b * t)
-        )
+        sig = polyblep_square_os(
+            f_a, n_samples, oversample=4, sample_rate=SAMPLE_RATE
+        ).astype(np.float64) + 0.7 * polyblep_square_os(
+            f_b, n_samples, oversample=4, sample_rate=SAMPLE_RATE
+        ).astype(np.float64)
         sig = _sosfilt(_biquad_bandpass_sos(f_a * 1.3, 2.2), sig, axis=0)
-        return sig * np.exp(-t / (0.08 * decay_scale)) * 0.75
+        return apply_onset_micro_ramp(
+            sig * np.exp(-t / (0.08 * decay_scale)) * 0.75,
+            ramp_ms=0.8,
+            sample_rate=SAMPLE_RATE,
+        ).astype(np.float64)
     if k in ("tom", "lt", "mt", "ht", "conga", "modal_drum"):
         f0 = (120.0 if k == "lt" else 170.0 if k == "mt" else 235.0) * pitch_scale
         freq_t = f0 * (1.0 + 0.45 * np.exp(-t / 0.025))
         ph = 2.0 * np.pi * np.cumsum(freq_t) / float(SAMPLE_RATE)
         sig = np.sin(ph) + 0.25 * np.sin(1.59 * ph) + 0.14 * np.sin(2.14 * ph)
-        return sig * np.exp(-t / (0.22 * decay_scale)) * 0.85
+        return apply_onset_micro_ramp(
+            sig * np.exp(-t / (0.22 * decay_scale)) * 0.85,
+            ramp_ms=0.8,
+            sample_rate=SAMPLE_RATE,
+        ).astype(np.float64)
     # Fallback maraca/shaker
     noise = _sosfilt(
         _biquad_highpass_sos(4200.0, 0.9), rng.standard_normal(n_samples), axis=0
     )
-    return noise * np.exp(-t / (0.05 * decay_scale)) * 0.7
+    return apply_onset_micro_ramp(
+        noise * np.exp(-t / (0.05 * decay_scale)) * 0.7,
+        ramp_ms=0.8,
+        sample_rate=SAMPLE_RATE,
+    ).astype(np.float64)
 
 
 # ------------------------------------------------------------------ 1. Acid303Synth
@@ -715,7 +766,14 @@ class CoveGrooveSynth(_UnpitchedStudioDrumBase):
                         pan=pan,
                     )
             step_idx += 1
-        out = np.tanh(out * self.drive).astype(np.float32)
+        drv_g = np.float32(self.drive)
+        out = oversampled_saturate(
+            out,
+            lambda s: np.tanh(s * drv_g),
+            oversample=4,
+            sample_rate=SAMPLE_RATE,
+            linear_threshold=0.05,
+        ).astype(np.float32)
         return self._finalize(out, cc_events, tl, total)
 
 
@@ -815,11 +873,18 @@ class DrumResynthesizerSynth(_UnpitchedStudioDrumBase):
             noise = _sosfilt(
                 _biquad_bandpass_sos(2400.0, 1.2), rng.standard_normal(n_len), axis=0
             ) * np.exp(-t / (self.decay_s * 0.8))
-            sig = np.tanh(
+            sig = oversampled_saturate(
                 trans * 0.5
                 + body * self.body_level * 0.65
-                + noise * self.noise_level * 0.55
+                + noise * self.noise_level * 0.55,
+                np.tanh,
+                oversample=4,
+                sample_rate=SAMPLE_RATE,
+                linear_threshold=0.05,
             )
+            sig = apply_onset_micro_ramp(
+                sig, ramp_ms=0.8, sample_rate=SAMPLE_RATE
+            ).astype(np.float64)
             vel = float(note.velocity) / 127.0
             _mix_voice(
                 out, (sig * vel * 0.42 * self.output_gain).astype(np.float32), s0

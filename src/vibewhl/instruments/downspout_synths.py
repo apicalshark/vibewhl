@@ -27,6 +27,7 @@ from typing import Any
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import oversampled_saturate
 from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments.aquanode_synths import (
@@ -132,7 +133,16 @@ class BasilicoSynth(_DownspoutBaseSynth):
             ph = 2.0 * np.pi * f_hz * t
             mod = np.sin(2.0 * ph) * self.fm_amount * np.exp(-t / 0.18)
             voice = _poly_saw(ph + mod) + self.sub_level * np.sin(0.5 * ph)
-            voice = np.tanh(voice * (1.0 + 1.8 * self.warmth)) * env
+            voice = (
+                oversampled_saturate(
+                    voice * (1.0 + 1.8 * self.warmth),
+                    np.tanh,
+                    oversample=4,
+                    sample_rate=SAMPLE_RATE,
+                    linear_threshold=0.05,
+                ).astype(np.float64)
+                * env
+            )
             _mix_mono(out, s0, voice * vel * 0.58 * self.gain, pan=pan)
         out = _apply_liquid_lowpass(
             out, self.cutoff_hz, self.resonance, poles=4, drive=1.0 + self.warmth
@@ -212,17 +222,36 @@ class CampioneSynth(_DownspoutBaseSynth):
             tuning=tuning,
         )
         root_hz = 440.0 * (2.0 ** ((self.root_midi - 69) / 12.0))
-        src = self._sample
+        src = np.asarray(self._sample, dtype=np.float32)
         src_len = max(2, src.size)
-        x_src = np.arange(src_len, dtype=np.float64)
+        import soxr
+
         for s0, n_s, gate_s, f_hz, vel, pan, _mp in spans:
             rate = max(0.125, min(8.0, f_hz / root_hz))
-            pos = np.arange(n_s, dtype=np.float64) * rate
             if self.loop:
-                pos = np.mod(pos, float(src_len - 1))
-                sig = np.interp(pos, x_src, src)
+                need_src = math.ceil(n_s * rate) + 64
+                reps = max(1, (need_src + src_len - 1) // src_len)
+                tiled = np.tile(src, reps)[:need_src]
+                resamp = soxr.resample(
+                    tiled,
+                    float(SAMPLE_RATE) * rate,
+                    float(SAMPLE_RATE),
+                    quality="HQ",
+                ).astype(np.float64)
+                if resamp.size < n_s:
+                    resamp = np.pad(resamp, (0, n_s - resamp.size))
+                sig = resamp[:n_s]
             else:
-                sig = np.interp(pos, x_src, src, left=0.0, right=0.0)
+                resamp = soxr.resample(
+                    src,
+                    float(SAMPLE_RATE) * rate,
+                    float(SAMPLE_RATE),
+                    quality="HQ",
+                ).astype(np.float64)
+                if resamp.size < n_s:
+                    sig = np.pad(resamp, (0, n_s - resamp.size))
+                else:
+                    sig = resamp[:n_s]
             env = _adsr(n_s, gate_s, self.attack_s, 0.15, 0.85, self.release_s).astype(
                 np.float64
             )
@@ -543,7 +572,13 @@ class GremlinSynth(_DownspoutBaseSynth):
             for b in range(n_blk):
                 x = r * x * (1.0 - x)
                 steps[b] = x
-            c_env = np.repeat(steps, block)[:n_s]
+            if n_blk == 1:
+                c_env = np.full(n_s, steps[0], dtype=np.float64)
+            else:
+                block_x = np.linspace(
+                    0.0, float(max(1, n_s - 1)), n_blk, dtype=np.float64
+                )
+                c_env = np.interp(np.arange(n_s, dtype=np.float64), block_x, steps)
             mod = self.fm_drive * np.sin(2.0 * np.pi * f_hz * (1.5 + c_env * 2.0) * t)
             sig = np.sin(2.0 * np.pi * f_hz * t + mod) + (
                 0.18 * self.chaos * rng.standard_normal(n_s)
@@ -551,9 +586,14 @@ class GremlinSynth(_DownspoutBaseSynth):
             if self.bitcrush > 0.05:
                 levels = max(4.0, 2.0 ** (12.0 - 8.0 * self.bitcrush))
                 sig = np.round(sig * levels) / levels
-            _mix_mono(
-                out, s0, np.tanh(sig * 1.4) * env * vel * 0.58 * self.gain, pan=pan
-            )
+            sat_sig = oversampled_saturate(
+                sig,
+                lambda s: np.tanh(s * np.float32(1.4)),
+                oversample=4,
+                sample_rate=SAMPLE_RATE,
+                linear_threshold=0.05,
+            ).astype(np.float64)
+            _mix_mono(out, s0, sat_sig * env * vel * 0.58 * self.gain, pan=pan)
         return self._finalize(out, cc_events, tl, total)
 
 
@@ -635,7 +675,16 @@ class MagnetoSynth(_DownspoutBaseSynth):
                     + 0.5 * np.sin(2.0 * np.pi * 120.0 * t)
                 )
             )
-            sig = np.tanh((coil + hum) * (1.0 + 2.5 * self.coil_saturation)) * env
+            sig = (
+                oversampled_saturate(
+                    (coil + hum) * (1.0 + 2.5 * self.coil_saturation),
+                    np.tanh,
+                    oversample=4,
+                    sample_rate=SAMPLE_RATE,
+                    linear_threshold=0.05,
+                ).astype(np.float64)
+                * env
+            )
             _mix_mono(out, s0, sig * vel * 0.58 * self.gain, pan=pan)
         return self._finalize(out, cc_events, tl, total)
 
@@ -1126,8 +1175,32 @@ class TrajectorySynth(_DownspoutBaseSynth):
                 0.35,
                 np.cos((theta % (2.0 * math.pi / self.sides)) - math.pi / self.sides),
             )
-            sig_l = np.tanh(px * poly_r) * env * vel * 0.55 * self.gain
-            sig_r = np.tanh(py * poly_r) * env * vel * 0.55 * self.gain
+            sig_l = (
+                oversampled_saturate(
+                    px * poly_r,
+                    np.tanh,
+                    oversample=4,
+                    sample_rate=SAMPLE_RATE,
+                    linear_threshold=0.05,
+                ).astype(np.float64)
+                * env
+                * vel
+                * 0.55
+                * self.gain
+            )
+            sig_r = (
+                oversampled_saturate(
+                    py * poly_r,
+                    np.tanh,
+                    oversample=4,
+                    sample_rate=SAMPLE_RATE,
+                    linear_threshold=0.05,
+                ).astype(np.float64)
+                * env
+                * vel
+                * 0.55
+                * self.gain
+            )
             s1 = min(total, s0 + n_s)
             m = s1 - s0
             if m > 0:

@@ -1066,9 +1066,14 @@ def test_convolve_reverb_shared_rfft_matches_fftconvolve_and_edge_cases() -> Non
     )
     assert _ir_spectrum_cached.cache_info().hits == hits_after_first + 1
     assert np.array_equal(out4_first.data, out4_second.data)
-    assert float(np.max(np.abs(out4_first.data - ref4))) < 1e-5
+    fade_n = round(15.0 * 0.001 * SAMPLE_RATE)
+    assert (
+        float(np.max(np.abs(out4_first.data[:, : n - fade_n] - ref4[:, : n - fade_n])))
+        < 1e-5
+    )
+    assert float(np.max(np.abs(out4_first.data[:, -1]))) == 0.0
 
-    # 2. 2-channel dual-mono preset matches fftconvolve reference within 1e-5.
+    # 2. 2-channel dual-mono preset matches fftconvolve reference within 1e-5 before default fade-out.
     ir2 = generate_ir("concert_hall", true_stereo=False)
     ref2 = _ref_apply_ir(buf.data, ir2, hp_hz=250.0, lp_hz=7500.0)
     out2 = convolve_reverb(
@@ -1079,18 +1084,31 @@ def test_convolve_reverb_shared_rfft_matches_fftconvolve_and_edge_cases() -> Non
         lp_hz=7500.0,
         true_stereo=False,
     )
-    assert float(np.max(np.abs(out2.data - ref2))) < 1e-5
+    assert (
+        float(np.max(np.abs(out2.data[:, : n - fade_n] - ref2[:, : n - fade_n]))) < 1e-5
+    )
+    assert float(np.max(np.abs(out2.data[:, -1]))) == 0.0
 
-    # 3. Direct _apply_ir calls with arbitrary uncached NumPy arrays match fftconvolve.
+    # 3. Direct _apply_ir calls with arbitrary uncached NumPy arrays match fftconvolve before fade-out.
     custom_ir4 = rng.standard_normal((4, 256)).astype(np.float32) * 0.1
     custom_out4 = _apply_ir(buf, custom_ir4, hp_hz=120.0, lp_hz=9000.0)
     custom_ref4 = _ref_apply_ir(buf.data, custom_ir4, hp_hz=120.0, lp_hz=9000.0)
-    assert float(np.max(np.abs(custom_out4 - custom_ref4))) < 1e-5
+    assert (
+        float(
+            np.max(np.abs(custom_out4[:, : n - fade_n] - custom_ref4[:, : n - fade_n]))
+        )
+        < 1e-5
+    )
 
     custom_ir2 = rng.standard_normal((2, 256)).astype(np.float32) * 0.1
     custom_out2 = _apply_ir(buf, custom_ir2, hp_hz=0.0, lp_hz=24000.0)
     custom_ref2 = _ref_apply_ir(buf.data, custom_ir2, hp_hz=0.0, lp_hz=24000.0)
-    assert float(np.max(np.abs(custom_out2 - custom_ref2))) < 1e-5
+    assert (
+        float(
+            np.max(np.abs(custom_out2[:, : n - fade_n] - custom_ref2[:, : n - fade_n]))
+        )
+        < 1e-5
+    )
 
     # 4. Edge cases: zero-length input buffer and empty IRs.
     empty_buf = AudioBuffer.silence(0)
@@ -2537,3 +2555,96 @@ def test_modulated_delay_vectorized_accuracy_and_runtime() -> None:
     assert out5.shape == buf5.shape
     assert np.all(np.isfinite(out5.data))
     assert elapsed < 0.5, f"5s modulated delay took {elapsed * 1000.0:.1f} ms"
+
+
+def test_adsr_smooth_retrigger_and_mid_attack_release() -> None:
+    """Task 8: ADSRModulator retriggers smoothly from previous level without zero-drop clicks."""
+    tl = Timeline(bpm=120.0)
+    n = 4800  # 100 ms at 48 kHz
+    gate = np.zeros(n, dtype=np.float32)
+    gate[0:1000] = 1.0  # pulse 1 reaches sustain=0.6
+    # 1-sample gap at 1000 (release hasn't reached 0!)
+    gate[1001:1200] = 1.0  # pulse 2 retriggers mid-release, then releases mid-attack!
+
+    adsr = ADSRModulator(
+        attack=0.02, decay=0.005, sustain=0.6, release=0.05, unit="seconds"
+    )
+    env = adsr.evaluate(tl, n, gate=gate)
+    assert env.shape == (n,)
+    assert np.all(np.isfinite(env))
+    # No sudden drop to 0 at retrigger sample 1001
+    prev_lvl = float(env[1000])
+    assert prev_lvl > 0.5
+    assert abs(float(env[1001]) - prev_lvl) < 0.02
+    # Mid-attack release at sample 1200 starts smoothly from the in-progress attack level
+    assert abs(float(env[1200]) - float(env[1199])) < 0.02
+    assert float(env[1200]) > prev_lvl
+
+
+def test_modulator_wrapper_context_forwarding_and_cycle_safety() -> None:
+    """Task 8: Slew/Quantize/MathCombiner/MacroKnob/custom modulators forward trigger/gate/notes/cc/pb."""
+    from vibewhl.core.modulation import (
+        ExpressionModulator,
+        MacroKnob,
+        MathCombinerModulator,
+        QuantizeModulator,
+        SlewModulator,
+        VelocityModulator,
+        evaluate_modulator,
+        modulator_context_needs,
+    )
+    from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent
+
+    tl = Timeline(bpm=120.0)
+    n = 2400
+    notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100)]
+    cc = [CCEvent(beat=0.0, controller=1, value=127)]
+    pb = [PitchBendEvent(beat=0.0, semitones=2.0)]
+    trig = AudioBuffer(np.full((2, n), 0.5, dtype=np.float32))
+    gate = np.ones(n, dtype=np.float32)
+
+    vel = VelocityModulator()
+    expr = ExpressionModulator(source="cc:1")
+    env_f = EnvelopeFollower(attack_ms=1.0, release_ms=10.0)
+    adsr = ADSRModulator(
+        attack=0.005, decay=0.01, sustain=0.8, release=0.01, unit="seconds"
+    )
+
+    # Slew wrapping VelocityModulator
+    slew_vel = SlewModulator(source=vel, rise_ms=2.0, fall_ms=2.0)
+    out_sv = evaluate_modulator(slew_vel, tl, n, notes=notes)
+    assert float(np.max(out_sv)) > 0.7
+
+    # Quantize wrapping ExpressionModulator (CC forwarding)
+    q_expr = QuantizeModulator(source=expr, steps=8)
+    out_qe = evaluate_modulator(
+        q_expr, tl, n, notes=notes, cc_events=cc, pitch_bends=pb
+    )
+    assert float(np.max(out_qe)) > 0.9
+
+    # MathCombiner combining EnvelopeFollower + ADSRModulator (both trigger AND gate forwarded!)
+    comb = MathCombinerModulator(source_a=env_f, source_b=adsr, op="add")
+    needs_t, needs_g, needs_n = modulator_context_needs(comb)
+    assert needs_t and needs_g and not needs_n
+    out_c = evaluate_modulator(comb, tl, n, trigger=trig, gate=gate)
+    assert float(np.max(out_c)) > 1.2
+
+    # MacroKnob wrapping ExpressionModulator
+    mk = MacroKnob("cc_macro", automation=expr)
+    out_mk = evaluate_modulator(mk, tl, n, notes=notes, cc_events=cc, pitch_bends=pb)
+    assert float(np.max(out_mk)) > 0.9
+
+    # Custom modulator accepting cc_events and pitch_bends
+    class _CustomCCMod:
+        def evaluate(self, timeline, num_samples, *, cc_events=None, pitch_bends=None):
+            val = 0.5 if (cc_events and pitch_bends) else 0.0
+            return np.full(num_samples, val, dtype=np.float32)
+
+    out_custom = evaluate_modulator(_CustomCCMod(), tl, n, cc_events=cc, pitch_bends=pb)
+    assert np.allclose(out_custom, 0.5)
+
+    # Cycle-safe modulator_context_needs does not infinite-loop
+    a = SlewModulator(source=None)
+    b = QuantizeModulator(source=a)
+    a.source = b
+    assert modulator_context_needs(a) == (False, False, False)

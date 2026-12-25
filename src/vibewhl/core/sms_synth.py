@@ -50,6 +50,7 @@ def _ola_blocks_3d_kernel(
 def _scatter_harmonic_mag_kernel(
     peak_bins: np.ndarray,
     amps: np.ndarray,
+    w0: np.ndarray,
     wm1: np.ndarray,
     wp1: np.ndarray,
     n_bins: int,
@@ -61,18 +62,174 @@ def _scatter_harmonic_mag_kernel(
     for f in range(n_frames):
         for p in range(n_partials):
             b = int(peak_bins[f, p])
-            a0 = amps[f, p]
-            if a0 <= 0.0:
+            a_true = amps[f, p]
+            if a_true <= 0.0:
                 continue
+            a0 = a_true * w0[f, p]
             if 0 <= b <= max_b and a0 > harm_mag[b, f]:
                 harm_mag[b, f] = a0
             bm1 = b - 1 if b > 0 else 0
-            am1 = a0 * wm1[f, p]
+            am1 = a_true * wm1[f, p]
             harm_mag[bm1, f] = max(harm_mag[bm1, f], am1)
             bp1 = b + 1 if b < max_b else max_b
-            ap1 = a0 * wp1[f, p]
+            ap1 = a_true * wp1[f, p]
             harm_mag[bp1, f] = max(harm_mag[bp1, f], ap1)
     return harm_mag
+
+
+def _synthesize_sinusoids_kernel(
+    peak_freqs_hz: np.ndarray,
+    peak_amps: np.ndarray,
+    n_samples: int,
+    hop_length: int,
+    sample_rate: float,
+    harmonic_gain: float,
+) -> np.ndarray:
+    """Phase-continuous additive oscillator bank with frame-to-frame partial matching."""
+    n_frames = peak_freqs_hz.shape[0]
+    n_partials = peak_freqs_hz.shape[1]
+    out = np.zeros(n_samples, dtype=np.float64)
+    if n_samples <= 0 or n_frames <= 0 or n_partials <= 0 or harmonic_gain <= 0.0:
+        return out
+
+    two_pi = 2.0 * np.pi
+    inv_sr = 1.0 / sample_rate
+    scale = 2.0 * harmonic_gain
+
+    # Track state at current frame f
+    tr_freq = np.zeros(n_partials, dtype=np.float64)
+    tr_amp = np.zeros(n_partials, dtype=np.float64)
+    tr_phase = np.zeros(n_partials, dtype=np.float64)
+    tr_active = np.zeros(n_partials, dtype=np.int8)
+
+    nxt_freq = np.zeros(n_partials, dtype=np.float64)
+    nxt_amp = np.zeros(n_partials, dtype=np.float64)
+    nxt_phase = np.zeros(n_partials, dtype=np.float64)
+    nxt_active = np.zeros(n_partials, dtype=np.int8)
+    used_next = np.zeros(n_partials, dtype=np.int8)
+
+    # Initialize from frame 0
+    for p in range(n_partials):
+        a0 = float(peak_amps[0, p]) * scale
+        f0 = float(peak_freqs_hz[0, p])
+        if a0 > 1e-7 and f0 > 0.0:
+            tr_freq[p] = f0
+            tr_amp[p] = a0
+            tr_phase[p] = 0.0
+            tr_active[p] = 1
+
+    # Single-frame degenerate case: render constant sinusoids
+    if n_frames == 1:
+        for p in range(n_partials):
+            if tr_active[p] == 0:
+                continue
+            w = two_pi * tr_freq[p] * inv_sr
+            a = tr_amp[p]
+            ph = tr_phase[p]
+            for s in range(n_samples):
+                out[s] += a * np.cos(ph)
+                ph += w
+        return out
+
+    inv_hop = 1.0 / float(hop_length)
+
+    for f in range(n_frames - 1):
+        start = f * hop_length
+        if start >= n_samples:
+            break
+        seg_len = hop_length
+        if start + seg_len > n_samples:
+            seg_len = n_samples - start
+
+        # Reset next-frame tracking arrays
+        for p in range(n_partials):
+            nxt_active[p] = 0
+            used_next[p] = 0
+
+        # 1. Match active tracks from frame f to frame f+1 (nearest freq within tolerance)
+        for p in range(n_partials):
+            if tr_active[p] == 0:
+                continue
+            f_prev = tr_freq[p]
+            a_prev = tr_amp[p]
+            ph = tr_phase[p]
+            tol = 25.0
+            rel_tol = 0.04 * f_prev
+            tol = max(tol, rel_tol)
+
+            best_q = -1
+            best_diff = tol
+            for q in range(n_partials):
+                if used_next[q] != 0:
+                    continue
+                a_cand = float(peak_amps[f + 1, q]) * scale
+                f_cand = float(peak_freqs_hz[f + 1, q])
+                if a_cand <= 1e-7 or f_cand <= 0.0:
+                    continue
+                diff = abs(f_cand - f_prev)
+                if diff <= best_diff:
+                    best_diff = diff
+                    best_q = q
+
+            if best_q >= 0:
+                used_next[best_q] = 1
+                f_next = float(peak_freqs_hz[f + 1, best_q])
+                a_next = float(peak_amps[f + 1, best_q]) * scale
+                df_step = (f_next - f_prev) * inv_hop
+                da_step = (a_next - a_prev) * inv_hop
+                cur_f = f_prev
+                cur_a = a_prev
+                for s in range(seg_len):
+                    out[start + s] += cur_a * np.cos(ph)
+                    ph += two_pi * cur_f * inv_sr
+                    cur_f += df_step
+                    cur_a += da_step
+                # Wrap phase into [0, 2*pi)
+                ph = ph - two_pi * np.floor(ph / two_pi)
+                nxt_freq[best_q] = f_next
+                nxt_amp[best_q] = a_next
+                nxt_phase[best_q] = ph
+                nxt_active[best_q] = 1
+            else:
+                # Dying track: 1-hop linear fade-out
+                da_step = -a_prev * inv_hop
+                w = two_pi * f_prev * inv_sr
+                cur_a = a_prev
+                for s in range(seg_len):
+                    out[start + s] += cur_a * np.cos(ph)
+                    ph += w
+                    cur_a += da_step
+
+        # 2. Born partials in frame f+1: 1-hop linear fade-in
+        for q in range(n_partials):
+            if used_next[q] != 0:
+                continue
+            a_next = float(peak_amps[f + 1, q]) * scale
+            f_next = float(peak_freqs_hz[f + 1, q])
+            if a_next <= 1e-7 or f_next <= 0.0:
+                continue
+            da_step = a_next * inv_hop
+            w = two_pi * f_next * inv_sr
+            cur_a = 0.0
+            ph = 0.0
+            for s in range(seg_len):
+                out[start + s] += cur_a * np.cos(ph)
+                ph += w
+                cur_a += da_step
+            ph = ph - two_pi * np.floor(ph / two_pi)
+            nxt_freq[q] = f_next
+            nxt_amp[q] = a_next
+            nxt_phase[q] = ph
+            nxt_active[q] = 1
+
+        # Copy next state -> current state
+        for p in range(n_partials):
+            tr_freq[p] = nxt_freq[p]
+            tr_amp[p] = nxt_amp[p]
+            tr_phase[p] = nxt_phase[p]
+            tr_active[p] = nxt_active[p]
+
+    return out
 
 
 class _Float32STFTPlan:
@@ -389,19 +546,23 @@ def _reconstruct_harmonic_mag(
         np.float32(-0.5),
         np.float32(0.5),
     )
-    w0 = np.maximum(_hann_mainlobe(delta), np.float32(1e-6))
+    w0 = np.ascontiguousarray(
+        np.maximum(_hann_mainlobe(delta), np.float32(1e-6)), dtype=np.float32
+    )
     wm1 = np.ascontiguousarray(
-        _hann_mainlobe(np.float32(-1.0) - delta) / w0, dtype=np.float32
+        _hann_mainlobe(np.float32(-1.0) - delta), dtype=np.float32
     )
     wp1 = np.ascontiguousarray(
-        _hann_mainlobe(np.float32(1.0) - delta) / w0, dtype=np.float32
+        _hann_mainlobe(np.float32(1.0) - delta), dtype=np.float32
     )
     amps = np.ascontiguousarray(
         peak_amps.astype(np.float32) * np.float32(harmonic_gain), dtype=np.float32
     )
     bins_i32 = np.ascontiguousarray(peak_bins, dtype=np.int32)
     kernel = _get_jit_kernel(_scatter_harmonic_mag_kernel)
-    return np.asarray(kernel(bins_i32, amps, wm1, wp1, int(n_bins)), dtype=np.float32)
+    return np.asarray(
+        kernel(bins_i32, amps, w0, wm1, wp1, int(n_bins)), dtype=np.float32
+    )
 
 
 def _build_hybrid_band_edges(lo_hz: float, hi_hz: float, n_bands: int) -> np.ndarray:
@@ -461,24 +622,30 @@ def _analyze_channel(
     top_bins = np.take_along_axis(top_bins, order, axis=0)
     top_amps = np.take_along_axis(top_amps, order, axis=0)
 
-    # Parabolic interpolation in log-magnitude for sub-bin frequency estimation
+    # Exact Grandke (1983) Hann-window sub-bin frequency estimator:
+    # For a Hann mainlobe W(d) = sin(pi*d)/(pi*d*(1-d^2)), the adjacent-bin ratios
+    # satisfy |X[k+1]|/|X[k]| = (1+d)/(2-d) and |X[k-1]|/|X[k]| = (1-d)/(2+d) exactly.
     b_m1 = np.clip(top_bins - 1, 0, n_bins - 1)
     b_p1 = np.clip(top_bins + 1, 0, n_bins - 1)
-    alpha = np.log(mag[b_m1, frame_idx] + np.float32(1e-12))
-    beta = np.log(mag[top_bins, frame_idx] + np.float32(1e-12))
-    gamma = np.log(mag[b_p1, frame_idx] + np.float32(1e-12))
-    denom = alpha - 2.0 * beta + gamma
-    safe_denom = np.where(np.abs(denom) > 1e-12, denom, np.float32(1.0))
-    delta = np.where(
-        np.abs(denom) > 1e-12, 0.5 * (alpha - gamma) / safe_denom, np.float32(0.0)
-    )
-    delta = np.clip(delta, -0.5, 0.5)
+    m_m1 = mag[b_m1, frame_idx].astype(np.float64)
+    m_0 = np.maximum(mag[top_bins, frame_idx].astype(np.float64), 1e-12)
+    m_p1 = mag[b_p1, frame_idx].astype(np.float64)
+    r_p = m_p1 / m_0
+    r_m = m_m1 / m_0
+    delta_p = (2.0 * r_p - 1.0) / (1.0 + r_p)
+    delta_m = (1.0 - 2.0 * r_m) / (1.0 + r_m)
+    delta = np.where(m_p1 >= m_m1, delta_p, delta_m)
+    delta = np.where(top_amps > 0.0, np.clip(delta, -0.5, 0.5), 0.0)
     df = float(sample_rate) / float(n_fft)
     top_freqs = ((top_bins + delta) * df).astype(np.float32)
 
+    # Compensate Hann mainlobe discrete-bin attenuation so peak_amps stores true sub-bin amplitudes
+    w_peak = np.maximum(_hann_mainlobe(delta.astype(np.float32)), np.float32(1e-6))
+    top_amps_true = (top_amps / w_peak).astype(np.float32)
+
     peak_bins_t = top_bins.T.astype(np.int16)
     peak_freqs_t = top_freqs.T
-    peak_amps_t = top_amps.T.astype(np.float32)
+    peak_amps_t = top_amps_true.T.astype(np.float32)
 
     # Exact Serra SMS stochastic residual: magnitude not accounted for by sinusoidal peaks
     harm_mag = _reconstruct_harmonic_mag(
@@ -490,7 +657,10 @@ def _analyze_channel(
         sample_rate=sample_rate,
     )
     harm_mag = np.minimum(harm_mag, mag)
-    res_mag = np.sqrt(np.maximum(np.float32(0.0), mag**2 - harm_mag**2))
+    diff_mag = np.maximum(np.float32(0.0), mag - harm_mag)
+    # Flush 1-ULP float32 cancellation noise at exact sinusoidal peaks
+    diff_mag = np.where(diff_mag <= mag * np.float32(1e-5), np.float32(0.0), diff_mag)
+    res_mag = np.sqrt(diff_mag * (mag + harm_mag))
 
     # Summarize stochastic residual into compact log-frequency band envelopes
     bin_freqs = np.fft.rfftfreq(n_fft, 1.0 / sample_rate)
@@ -640,6 +810,51 @@ def _channel_total_mag(
     return np.sqrt(harm_mag**2 + noise_mag**2)
 
 
+def _channel_noise_mag(
+    ch: SMSChannelModel,
+    *,
+    sample_rate: int,
+    noise_gain: float = 1.0,
+) -> np.ndarray:
+    """Expand compact log-band stochastic envelopes into a linear STFT magnitude grid."""
+    n_frames = ch.peak_bins.shape[0]
+    n_bins = ch.n_fft // 2 + 1
+    noise_mag = np.zeros((n_bins, n_frames), dtype=np.float32)
+    if noise_gain <= 0.0 or ch.noise_band_env.size == 0:
+        return noise_mag
+    bin_freqs = np.fft.rfftfreq(ch.n_fft, 1.0 / sample_rate)
+    edges = ch.noise_band_edges_hz
+    ng32 = np.float32(noise_gain)
+    for b in range(ch.noise_band_env.shape[0]):
+        m = (bin_freqs >= edges[b]) & (bin_freqs < edges[b + 1])
+        if np.any(m):
+            noise_mag[m, :] = ch.noise_band_env[b, :][np.newaxis, :] * ng32
+    return noise_mag
+
+
+def _synthesize_sinusoids(
+    ch: SMSChannelModel,
+    *,
+    sample_rate: int,
+    harmonic_gain: float = 1.0,
+) -> np.ndarray:
+    """Synthesize sinusoidal partials directly via phase-continuous additive oscillator bank."""
+    if ch.n_samples <= 0 or harmonic_gain <= 0.0 or ch.peak_amps.size == 0:
+        return np.zeros(max(0, ch.n_samples), dtype=np.float32)
+    kernel = _get_jit_kernel(_synthesize_sinusoids_kernel)
+    freqs = np.ascontiguousarray(ch.peak_freqs_hz, dtype=np.float32)
+    amps = np.ascontiguousarray(ch.peak_amps, dtype=np.float32)
+    y64 = kernel(
+        freqs,
+        amps,
+        int(ch.n_samples),
+        int(ch.hop_length),
+        float(sample_rate),
+        float(harmonic_gain),
+    )
+    return np.asarray(y64, dtype=np.float32)
+
+
 def _synthesize_channel(
     ch: SMSChannelModel,
     *,
@@ -650,25 +865,38 @@ def _synthesize_channel(
     gl_iters: int = 28,
     fft_workers: int = -1,
 ) -> np.ndarray:
-    total_mag = _channel_total_mag(
-        ch,
-        sample_rate=sample_rate,
-        harmonic_gain=harmonic_gain,
-        noise_gain=noise_gain,
+    y_harm = _synthesize_sinusoids(
+        ch, sample_rate=sample_rate, harmonic_gain=harmonic_gain
     )
-    y = _fast_griffin_lim(
-        total_mag,
-        n_samples=ch.n_samples,
-        n_fft=ch.n_fft,
-        hop_length=ch.hop_length,
-        sample_rate=sample_rate,
-        n_iter=gl_iters,
-        seed=seed,
-        fft_workers=fft_workers,
-    )
-    if ch.target_rms > 1e-8:
-        cur_rms = float(np.sqrt(np.mean(y.astype(np.float64) ** 2)) + 1e-12)
-        y *= np.float32(ch.target_rms / cur_rms)
+    if noise_gain > 0.0:
+        noise_mag = _channel_noise_mag(
+            ch, sample_rate=sample_rate, noise_gain=noise_gain
+        )
+        if float(np.max(noise_mag)) > 1e-10:
+            y_noise = _fast_griffin_lim(
+                noise_mag,
+                n_samples=ch.n_samples,
+                n_fft=ch.n_fft,
+                hop_length=ch.hop_length,
+                sample_rate=sample_rate,
+                n_iter=gl_iters,
+                seed=seed,
+                fft_workers=fft_workers,
+            )
+        else:
+            y_noise = np.zeros(ch.n_samples, dtype=np.float32)
+    else:
+        y_noise = np.zeros(ch.n_samples, dtype=np.float32)
+
+    y = (y_harm + y_noise).astype(np.float32, copy=False)
+    if (
+        ch.target_rms > 1e-8
+        and abs(harmonic_gain - 1.0) < 1e-6
+        and abs(noise_gain - 1.0) < 1e-6
+    ):
+        cur_rms = float(np.sqrt(np.mean(y.astype(np.float64) ** 2)))
+        if cur_rms > 1e-8:
+            y *= np.float32(ch.target_rms / cur_rms)
     return y
 
 
@@ -683,67 +911,92 @@ def _synthesize_stereo_ms(
     gl_iters: int = 28,
     fft_workers: int = -1,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Synthesize Mid and Side channels in a single batched Fast Griffin-Lim pass when shapes match."""
-    if (
+    """Synthesize Mid and Side channels: additive oscillator bank + batched Griffin-Lim on stochastic residual."""
+    y_harm_mid = _synthesize_sinusoids(
+        mid_ch, sample_rate=sample_rate, harmonic_gain=harmonic_gain
+    )
+    y_harm_side = _synthesize_sinusoids(
+        side_ch, sample_rate=sample_rate, harmonic_gain=harmonic_gain
+    )
+
+    if noise_gain <= 0.0:
+        y_noise_mid = np.zeros(mid_ch.n_samples, dtype=np.float32)
+        y_noise_side = np.zeros(side_ch.n_samples, dtype=np.float32)
+    elif (
         mid_ch.n_samples == side_ch.n_samples
         and mid_ch.n_fft == side_ch.n_fft
         and mid_ch.hop_length == side_ch.hop_length
         and mid_ch.peak_bins.shape[0] == side_ch.peak_bins.shape[0]
     ):
-        mag_mid = _channel_total_mag(
-            mid_ch,
-            sample_rate=sample_rate,
-            harmonic_gain=harmonic_gain,
-            noise_gain=noise_gain,
+        noise_mid = _channel_noise_mag(
+            mid_ch, sample_rate=sample_rate, noise_gain=noise_gain
         )
-        mag_side = _channel_total_mag(
-            side_ch,
-            sample_rate=sample_rate,
-            harmonic_gain=harmonic_gain,
-            noise_gain=noise_gain,
+        noise_side = _channel_noise_mag(
+            side_ch, sample_rate=sample_rate, noise_gain=noise_gain
         )
-        y_ms = _fast_griffin_lim(
-            np.stack([mag_mid, mag_side], axis=0),
-            n_samples=mid_ch.n_samples,
-            n_fft=mid_ch.n_fft,
-            hop_length=mid_ch.hop_length,
-            sample_rate=sample_rate,
-            n_iter=gl_iters,
-            seed=seed,
-            fft_workers=fft_workers,
-        )
-        y_mid = y_ms[0].copy()
-        y_side = y_ms[1].copy()
-        if mid_ch.target_rms > 1e-8:
-            y_mid *= np.float32(
-                mid_ch.target_rms
-                / float(np.sqrt(np.mean(y_mid.astype(np.float64) ** 2)) + 1e-12)
+        if max(float(np.max(noise_mid)), float(np.max(noise_side))) > 1e-10:
+            y_ms = _fast_griffin_lim(
+                np.stack([noise_mid, noise_side], axis=0),
+                n_samples=mid_ch.n_samples,
+                n_fft=mid_ch.n_fft,
+                hop_length=mid_ch.hop_length,
+                sample_rate=sample_rate,
+                n_iter=gl_iters,
+                seed=seed,
+                fft_workers=fft_workers,
             )
-        if side_ch.target_rms > 1e-8:
-            y_side *= np.float32(
-                side_ch.target_rms
-                / float(np.sqrt(np.mean(y_side.astype(np.float64) ** 2)) + 1e-12)
+            y_noise_mid = y_ms[0].copy()
+            y_noise_side = y_ms[1].copy()
+        else:
+            y_noise_mid = np.zeros(mid_ch.n_samples, dtype=np.float32)
+            y_noise_side = np.zeros(side_ch.n_samples, dtype=np.float32)
+    else:
+        noise_mid = _channel_noise_mag(
+            mid_ch, sample_rate=sample_rate, noise_gain=noise_gain
+        )
+        noise_side = _channel_noise_mag(
+            side_ch, sample_rate=sample_rate, noise_gain=noise_gain
+        )
+        y_noise_mid = (
+            _fast_griffin_lim(
+                noise_mid,
+                n_samples=mid_ch.n_samples,
+                n_fft=mid_ch.n_fft,
+                hop_length=mid_ch.hop_length,
+                sample_rate=sample_rate,
+                n_iter=gl_iters,
+                seed=seed,
+                fft_workers=fft_workers,
             )
-        return y_mid, y_side
+            if float(np.max(noise_mid)) > 1e-10
+            else np.zeros(mid_ch.n_samples, dtype=np.float32)
+        )
+        y_noise_side = (
+            _fast_griffin_lim(
+                noise_side,
+                n_samples=side_ch.n_samples,
+                n_fft=side_ch.n_fft,
+                hop_length=side_ch.hop_length,
+                sample_rate=sample_rate,
+                n_iter=gl_iters,
+                seed=seed,
+                fft_workers=fft_workers,
+            )
+            if float(np.max(noise_side)) > 1e-10
+            else np.zeros(side_ch.n_samples, dtype=np.float32)
+        )
 
-    y_mid = _synthesize_channel(
-        mid_ch,
-        sample_rate=sample_rate,
-        seed=seed,
-        harmonic_gain=harmonic_gain,
-        noise_gain=noise_gain,
-        gl_iters=gl_iters,
-        fft_workers=fft_workers,
-    )
-    y_side = _synthesize_channel(
-        side_ch,
-        sample_rate=sample_rate,
-        seed=seed,
-        harmonic_gain=harmonic_gain,
-        noise_gain=noise_gain,
-        gl_iters=gl_iters,
-        fft_workers=fft_workers,
-    )
+    y_mid = (y_harm_mid + y_noise_mid).astype(np.float32, copy=False)
+    y_side = (y_harm_side + y_noise_side).astype(np.float32, copy=False)
+    if abs(harmonic_gain - 1.0) < 1e-6 and abs(noise_gain - 1.0) < 1e-6:
+        if mid_ch.target_rms > 1e-8:
+            rms_m = float(np.sqrt(np.mean(y_mid.astype(np.float64) ** 2)))
+            if rms_m > 1e-8:
+                y_mid *= np.float32(mid_ch.target_rms / rms_m)
+        if side_ch.target_rms > 1e-8:
+            rms_s = float(np.sqrt(np.mean(y_side.astype(np.float64) ** 2)))
+            if rms_s > 1e-8:
+                y_side *= np.float32(side_ch.target_rms / rms_s)
     return y_mid, y_side
 
 

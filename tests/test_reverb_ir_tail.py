@@ -189,8 +189,12 @@ def test_preserve_tail_returns_full_convolution_length_and_zero_lost_energy() ->
     assert out_trunc.num_samples == n
     assert out_full.num_samples == n + m - 1
     assert np.all(np.isfinite(out_full.data))
-    # First n samples match the truncated version
-    assert np.allclose(out_full.data[:, :n], out_trunc.data, atol=1e-6)
+    # First n - fade_n samples match the truncated version; truncated version fades cleanly to 0.0
+    fade_n = round(15.0 * 0.001 * SAMPLE_RATE)
+    assert np.allclose(
+        out_full.data[:, : n - fade_n], out_trunc.data[:, : n - fade_n], atol=1e-6
+    )
+    assert float(np.max(np.abs(out_trunc.data[:, -1]))) == 0.0
     # Tail beyond n retains > 90% of decay energy that truncation discarded
     tail_energy = float(np.sum(out_full.data[:, n:].astype(np.float64) ** 2))
     total_energy = float(np.sum(out_full.data.astype(np.float64) ** 2))
@@ -287,3 +291,56 @@ def test_fxchain_convolution_reverb_forwards_preserve_tail_and_tail_sec() -> Non
     )
     assert out_bounded.num_samples == n + SAMPLE_RATE // 2
     assert float(np.max(np.abs(out_bounded.data[:, -1]))) == 0.0
+
+
+@pytest.mark.parametrize(
+    ("fx_cls", "kwargs"),
+    [
+        ("AmboFX", {"mix": 1.0, "decay_s": 1.5}),
+        ("FrescoFX", {"mix": 1.0, "decay_s": 1.5}),
+        ("HeavyverbFX", {"mix": 1.0, "decay_s": 1.8}),
+        ("LightverbFX", {"mix": 1.0, "decay_s": 1.2}),
+        ("OrchidFX", {"mix": 1.0, "decay_s": 1.5}),
+        (
+            "LoopdelayFX",
+            {"mix": 1.0, "delay_l_ms": 120.0, "delay_r_ms": 180.0, "feedback": 0.6},
+        ),
+    ],
+)
+def test_downspout_reverbs_and_loopdelay_tail_extension_and_default_fadeout(
+    fx_cls: str, kwargs: dict[str, float]
+) -> None:
+    """Downspout reverbs & LoopdelayFX support default wet fade-out, preserve_tail, and tail_sec."""
+    import vibewhl.fx.downspout_space_time as dst
+
+    cls = getattr(dst, fx_cls)
+    n = round(0.40 * SAMPLE_RATE)
+    hit = np.zeros((2, n), dtype=np.float32)
+    hit[:, round(0.32 * SAMPLE_RATE)] = 0.8
+    buf = AudioBuffer(hit)
+
+    # 1. Default fixed-length call fades wet signal smoothly to 0.0 at final sample
+    out_def = cls(**kwargs).process(buf)
+    assert out_def.num_samples == n
+    assert np.all(np.isfinite(out_def.data))
+    assert float(np.max(np.abs(out_def.data[:, -1]))) == 0.0
+
+    # 2. preserve_tail=True extends output beyond n with audible tail energy
+    out_full = cls(**kwargs, preserve_tail=True).process(buf)
+    assert out_full.num_samples > n
+    assert np.all(np.isfinite(out_full.data))
+    assert float(np.max(np.abs(out_full.data[:, n:]))) > 1e-4
+
+    # 3. Explicit tail_sec=0.5 extends by ~0.5 s and fades to 0.0
+    out_half = cls(**kwargs, tail_sec=0.5).process(buf)
+    assert out_half.num_samples == n + round(0.5 * SAMPLE_RATE)
+    assert float(np.max(np.abs(out_half.data[:, -1]))) == 0.0
+
+    # 4. tail_sec=0.0 keeps length n
+    out_zero = cls(**kwargs, tail_sec=0.0).process(buf)
+    assert out_zero.num_samples == n
+
+    # 5. Negative or non-finite tail_sec raises ValueError
+    for bad in (-0.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="tail_sec"):
+            cls(**kwargs, tail_sec=bad)

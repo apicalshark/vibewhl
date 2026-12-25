@@ -1051,3 +1051,30 @@ def test_fxchain_user_scenarios_and_catalog_exports() -> None:
         assert hasattr(vibewhl.fx, name)
         assert name in cat
     assert CABINET_PRESETS == ("1x12_open", "2x12_combo", "4x12_vintage", "8x10_bass")
+
+
+def test_vocoder_peak_bounded_makeup_and_zero_dbfs_soft_ceiling() -> None:
+    """Vocoder keeps -3 dBFS sine modulators strictly below 0 dBFS and matches broadband RMS within 1 dB."""
+    amp_m3_dbfs = float(10.0 ** (-3.0 / 20.0))  # ~0.7079
+    for freq_hz in (440.0, 1000.0, 3500.0, 9000.0):
+        mod = _sine_buf(freq_hz, duration_sec=0.35, amp=amp_m3_dbfs)
+        for mix_val in (1.0, 0.5):
+            out = vocoder(mod, carrier="saw", bands=24, mix=mix_val)
+            assert np.all(np.isfinite(out.data))
+            peak = float(np.max(np.abs(out.data)))
+            over_count = int(np.sum(np.abs(out.data) > 1.0))
+            assert peak < 1.0, (
+                f"vocoder({freq_hz} Hz, mix={mix_val}) peak {peak:.4f} >= 1.0 (0 dBFS)"
+            )
+            assert over_count == 0
+
+    # Broadband modulator should match RMS within 1 dB when peak-unconstrained
+    broadband = _noise_buf(duration_sec=0.4, amp=0.12, seed=42)
+    out_bb = vocoder(broadband, carrier="saw_noise", bands=24, mix=1.0)
+    assert np.all(np.isfinite(out_bb.data))
+    in_rms = float(np.sqrt(np.mean(broadband.data.astype(np.float64) ** 2)))
+    out_rms = float(np.sqrt(np.mean(out_bb.data.astype(np.float64) ** 2)))
+    rms_diff_db = abs(20.0 * np.log10(max(out_rms, 1e-12) / max(in_rms, 1e-12)))
+    assert rms_diff_db < 1.0, (
+        f"Expected broadband vocoder RMS match within 1.0 dB, got {rms_diff_db:.2f} dB"
+    )

@@ -29,6 +29,11 @@ from typing import Any
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import (
+    apply_onset_micro_ramp,
+    oversampled_saturate,
+    polyblep_square_os,
+)
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments.aquanode_synths import (
     _mix_voice,
@@ -130,15 +135,31 @@ def _norm_tanh(x: np.ndarray, drive: float) -> np.ndarray:
     k = max(0.05, float(drive))
     if k <= 0.08:
         return x
-    return np.tanh(x * k) / math.tanh(k)
+    k32 = np.float32(k)
+    inv_k32 = np.float32(1.0 / math.tanh(k))
+    return oversampled_saturate(
+        x,
+        lambda s: np.tanh(s * k32) * inv_k32,
+        oversample=4,
+        sample_rate=SAMPLE_RATE,
+        linear_threshold=0.05,
+    ).astype(np.float64)
 
 
 def _asym_sat(x: np.ndarray, drive: float) -> np.ndarray:
     """Asymmetric grit saturation from ``SIX_MACHINES/dsp/engine.c``."""
     g = 1.0 + 3.5 * float(np.clip(drive, 0.0, 1.0))
-    pos = np.tanh(x * g)
-    neg = np.tanh(x * g * 0.6) * 1.3
-    return np.where(x > 0.0, pos, neg) / max(1.0, math.tanh(g))
+    g32 = np.float32(g)
+    inv_g32 = np.float32(1.0 / max(1.0, math.tanh(g)))
+
+    def _fn(s: np.ndarray) -> np.ndarray:
+        pos = np.tanh(s * g32)
+        neg = np.tanh(s * (g32 * np.float32(0.6))) * np.float32(1.3)
+        return np.where(s > 0.0, pos, neg) * inv_g32
+
+    return oversampled_saturate(
+        x, _fn, oversample=4, sample_rate=SAMPLE_RATE, linear_threshold=0.05
+    ).astype(np.float64)
 
 
 def _highpass(sig: np.ndarray, cutoff_hz: float) -> np.ndarray:
@@ -255,16 +276,27 @@ def _kick_voice(
     env = np.exp(-t / max(0.03, decay_s))
     body = np.sin(ph) * env
     if fold > 1e-4:
-        # SIX_MACHINES/dsp/kick.c tanh + sine wavefolder blend
-        body = (1.0 - fold) * np.tanh(body * drive) + fold * np.sin(
-            body * drive * (1.0 + 2.5 * fold) * (math.pi * 0.5)
-        )
+        # SIX_MACHINES/dsp/kick.c tanh + sine wavefolder blend (4x oversampled)
+        f32 = np.float32(fold)
+        d32 = np.float32(drive)
+        wf_scale = np.float32(drive * (1.0 + 2.5 * fold) * (math.pi * 0.5))
+        body = oversampled_saturate(
+            body,
+            lambda s: (
+                (np.float32(1.0) - f32) * np.tanh(s * d32) + f32 * np.sin(s * wf_scale)
+            ),
+            oversample=4,
+            sample_rate=SAMPLE_RATE,
+            linear_threshold=0.05,
+        ).astype(np.float64)
     else:
         body = _norm_tanh(body, drive)
     atk_click = (
         _highpass(rng.standard_normal(n_s), 1400.0) * np.exp(-t / 0.0032) * click
     )
-    return (body + atk_click) * vel * 0.92
+    return apply_onset_micro_ramp(
+        (body + atk_click) * vel * 0.92, ramp_ms=0.8, sample_rate=SAMPLE_RATE
+    ).astype(np.float64)
 
 
 def _snare_voice(
@@ -290,7 +322,11 @@ def _snare_voice(
         rng.standard_normal(n_s),
     )
     snap = noise * np.exp(-t / max(0.03, decay_s)) * snappy
-    return _norm_tanh(shell * 0.65 + snap * 0.85, drive) * vel * 0.88
+    return apply_onset_micro_ramp(
+        _norm_tanh(shell * 0.65 + snap * 0.85, drive) * vel * 0.88,
+        ramp_ms=0.8,
+        sample_rate=SAMPLE_RATE,
+    ).astype(np.float64)
 
 
 def _clap_voice(
@@ -316,7 +352,11 @@ def _clap_voice(
         _biquad_bandpass_sos(float(np.clip(bp_hz, 650.0, 4000.0)), 1.6),
         rng.standard_normal(n_s),
     )
-    return _norm_tanh(noise * env * 0.9, drive) * vel * 0.86
+    return apply_onset_micro_ramp(
+        _norm_tanh(noise * env * 0.9, drive) * vel * 0.86,
+        ramp_ms=0.8,
+        sample_rate=SAMPLE_RATE,
+    ).astype(np.float64)
 
 
 def _metallic_hat_voice(
@@ -329,17 +369,21 @@ def _metallic_hat_voice(
     noise_mix: float = 0.35,
     rng: np.random.Generator,
 ) -> np.ndarray:
-    """6-oscillator inharmonic square metal cluster (classic 808/LXR/HexDrums/Drumfruit)."""
+    """6-oscillator inharmonic band-limited square metal cluster (808/LXR/HexDrums/Drumfruit)."""
     t = np.arange(n_s, dtype=np.float64) / float(SAMPLE_RATE)
     base_freqs = (205.3, 304.4, 369.6, 522.7, 540.0, 800.0)
     metal = np.zeros(n_s, dtype=np.float64)
     for f0 in base_freqs:
-        metal += np.sign(np.sin(2.0 * math.pi * (f0 * pitch_scale) * t))
+        metal += polyblep_square_os(
+            f0 * pitch_scale, n_s, oversample=4, sample_rate=SAMPLE_RATE
+        ).astype(np.float64)
     metal = metal / float(len(base_freqs))
     raw = metal * (1.0 - noise_mix) + rng.standard_normal(n_s) * noise_mix
     filtered = _highpass(raw, cutoff_hz=float(np.clip(hp_hz, 1200.0, 14000.0)))
     env = np.exp(-t / max(0.012, decay_s))
-    return filtered * env * vel * 0.72
+    return apply_onset_micro_ramp(
+        filtered * env * vel * 0.72, ramp_ms=0.8, sample_rate=SAMPLE_RATE
+    ).astype(np.float64)
 
 
 def _tom_voice(
@@ -357,7 +401,11 @@ def _tom_voice(
     ph = 2.0 * math.pi * np.cumsum(freq) / float(SAMPLE_RATE)
     sig = (np.sin(ph) + 0.16 * np.sin(2.0 * ph)) * np.exp(-t / max(0.04, decay_s))
     stick = rng.standard_normal(n_s) * np.exp(-t / 0.003) * 0.12
-    return _norm_tanh(sig + stick, drive) * vel * 0.85
+    return apply_onset_micro_ramp(
+        _norm_tanh(sig + stick, drive) * vel * 0.85,
+        ramp_ms=0.8,
+        sample_rate=SAMPLE_RATE,
+    ).astype(np.float64)
 
 
 def _rim_cowbell_voice(
@@ -371,16 +419,33 @@ def _rim_cowbell_voice(
     t = np.arange(n_s, dtype=np.float64) / float(SAMPLE_RATE)
     if is_cowbell:
         s = (
-            np.sign(np.sin(2.0 * math.pi * 540.0 * pitch_scale * t))
-            + np.sign(np.sin(2.0 * math.pi * 800.0 * pitch_scale * t))
+            polyblep_square_os(
+                540.0 * pitch_scale, n_s, oversample=4, sample_rate=SAMPLE_RATE
+            ).astype(np.float64)
+            + polyblep_square_os(
+                800.0 * pitch_scale, n_s, oversample=4, sample_rate=SAMPLE_RATE
+            ).astype(np.float64)
         ) * 0.5
         s = _mono_sosfilt(_biquad_bandpass_sos(980.0 * pitch_scale, 2.2), s)
-        return s * np.exp(-t / max(0.03, decay_s)) * vel * 0.80
+        return apply_onset_micro_ramp(
+            s * np.exp(-t / max(0.03, decay_s)) * vel * 0.80,
+            ramp_ms=0.8,
+            sample_rate=SAMPLE_RATE,
+        ).astype(np.float64)
     # Rimshot: sharp dual-resonant woody ping
     s = np.sin(2.0 * math.pi * 465.0 * pitch_scale * t) * np.exp(
         -t / 0.016
     ) + 0.7 * np.sin(2.0 * math.pi * 1680.0 * pitch_scale * t) * np.exp(-t / 0.008)
-    return np.tanh(s * 1.8) * vel * 0.82
+    sat = oversampled_saturate(
+        s,
+        lambda x: np.tanh(x * np.float32(1.8)),
+        oversample=4,
+        sample_rate=SAMPLE_RATE,
+        linear_threshold=0.05,
+    )
+    return apply_onset_micro_ramp(
+        sat * vel * 0.82, ramp_ms=0.8, sample_rate=SAMPLE_RATE
+    ).astype(np.float64)
 
 
 def _fm_perc_voice(
@@ -399,7 +464,16 @@ def _fm_perc_voice(
     mod = mod_index * mod_env * np.sin(2.0 * math.pi * (carrier_hz * ratio) * t)
     sig = np.sin(2.0 * math.pi * carrier_hz * t + mod) * amp_env
     sig += rng.standard_normal(n_s) * np.exp(-t / 0.003) * 0.08
-    return np.tanh(sig * 1.3) * vel * 0.84
+    sat = oversampled_saturate(
+        sig,
+        lambda x: np.tanh(x * np.float32(1.3)),
+        oversample=4,
+        sample_rate=SAMPLE_RATE,
+        linear_threshold=0.05,
+    )
+    return apply_onset_micro_ramp(
+        sat * vel * 0.84, ramp_ms=0.8, sample_rate=SAMPLE_RATE
+    ).astype(np.float64)
 
 
 def _gm_drum_role(midi_pitch: int) -> str:
@@ -1164,14 +1238,20 @@ class HexenkesselDrumSynth(_SwtdPhysicalBase):
                 n_s_bp = _mono_sosfilt(
                     _biquad_bandpass_sos(2400.0, 1.5), rng.standard_normal(n_s)
                 )
-                v = (
-                    np.tanh(
+                v = apply_onset_micro_ramp(
+                    oversampled_saturate(
                         (0.7 * m1 + 0.45 * m2) * np.exp(-t / 0.24)
-                        + 0.35 * n_s_bp * np.exp(-t / 0.12)
+                        + 0.35 * n_s_bp * np.exp(-t / 0.12),
+                        np.tanh,
+                        oversample=4,
+                        sample_rate=SAMPLE_RATE,
+                        linear_threshold=0.05,
                     )
                     * vel
-                    * 0.85
-                )
+                    * 0.85,
+                    ramp_ms=0.8,
+                    sample_rate=SAMPLE_RATE,
+                ).astype(np.float64)
             _mix_voice(out, v, s0, pan=pan)
 
         out = _norm_tanh(out, 1.0 + 2.4 * self.drive)
@@ -1399,7 +1479,13 @@ class DampfDrumSynth(_SwtdPhysicalBase):
                 2.0 * math.pi * np.cumsum(f1) / float(SAMPLE_RATE)
                 + (4.5 * self.fm_amount) * vco2
             )
-            vco1 = np.sin(ph1) + 0.35 * np.tanh(2.5 * np.sin(ph1))
+            vco1 = oversampled_saturate(
+                np.sin(ph1),
+                lambda s: s + np.float32(0.35) * np.tanh(np.float32(2.5) * s),
+                oversample=4,
+                sample_rate=SAMPLE_RATE,
+                linear_threshold=0.05,
+            ).astype(np.float64)
             raw = (
                 0.65 * vco1 + 0.45 * vco2 + self.noise_level * rng.standard_normal(n_s)
             )
@@ -1408,11 +1494,13 @@ class DampfDrumSynth(_SwtdPhysicalBase):
                 raw = np.sin(raw * 2.8) * 0.75 + 0.45 * np.sin(0.5 * ph1)
             cut = float(np.clip(self.cutoff_hz * (0.45 + 1.2 * vel), 140.0, 14000.0))
             filt = _mono_lowpass(raw, cutoff_hz=cut, resonance=self.resonance * 0.75)
-            voice = (
+            voice = apply_onset_micro_ramp(
                 _norm_tanh(filt * vca_env, 1.5 + (1.2 if self.frankenstein else 0.0))
                 * vel
-                * 0.85
-            )
+                * 0.85,
+                ramp_ms=0.8,
+                sample_rate=SAMPLE_RATE,
+            ).astype(np.float64)
             _mix_voice(out, voice, s0, pan=pan)
 
         return self._finalize(out * self.gain, cc_events, tl, total)

@@ -305,8 +305,15 @@ class BassopsFX:
         high = dry - low
         low_mono = 0.5 * (low[0] + low[1])
         low_mono = _one_pole_highpass(low_mono[np.newaxis, :], self.hp_hz, sr)[0]
-        drive = 1.0 + 2.5 * self.tightness
-        low_tight = np.tanh(low_mono * drive) / drive
+        from vibewhl.core.dsp import oversampled_saturate
+
+        drive = np.float32(1.0 + 2.5 * self.tightness)
+        low_tight = oversampled_saturate(
+            low_mono,
+            lambda up: np.tanh(up * drive) / drive,
+            oversample=4,
+            sample_rate=sr,
+        )
         sub_gain = 10.0 ** (self.sub_gain_db / 20.0)
         low_out = (low_tight * sub_gain).astype(np.float32)
         wet = np.vstack([low_out + high[0], low_out + high[1]]).astype(np.float32)
@@ -416,7 +423,16 @@ class InfraFX:
         env = _one_pole_lowpass(np.abs(low)[np.newaxis, :], 18.0, sr)[0]
         t = np.arange(n, dtype=np.float64) / float(sr)
         sub_osc = np.sin(2.0 * math.pi * self.sub_hz * t) * env.astype(np.float64) * 2.2
-        sub_sat = np.tanh(sub_osc * self.drive) / max(1.0, self.drive * 0.8)
+        from vibewhl.core.dsp import oversampled_saturate
+
+        drive32 = np.float32(self.drive)
+        inv_norm32 = np.float32(1.0 / max(1.0, self.drive * 0.8))
+        sub_sat = oversampled_saturate(
+            sub_osc.astype(np.float32),
+            lambda up: np.tanh(up * drive32) * inv_norm32,
+            oversample=4,
+            sample_rate=sr,
+        )
         sub_clean = _one_pole_lowpass(
             sub_sat.astype(np.float32)[np.newaxis, :], self.cutoff_hz, sr
         )[0]
@@ -553,12 +569,16 @@ class LadderFX:
     resonance: float = 0.45
     drive: float = 1.6
     mix: float = 1.0
+    oversample: int = 4
 
     def __post_init__(self) -> None:
+        from vibewhl.core.dsp import validate_oversample
+
         self.cutoff_hz = _validate_finite("cutoff_hz", self.cutoff_hz, 30.0, 18000.0)
         self.resonance = _validate_finite("resonance", self.resonance, 0.0, 0.98)
         self.drive = _validate_finite("drive", self.drive, 0.25, 10.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
+        self.oversample = validate_oversample(self.oversample)
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -567,22 +587,41 @@ class LadderFX:
             "resonance": {"min": 0.0, "max": 0.98, "default": 0.45},
             "drive": {"min": 0.25, "max": 10.0, "default": 1.6},
             "mix": {"min": 0.0, "max": 1.0, "default": 1.0},
+            "oversample": {
+                "choices": [1, 2, 4, 8],
+                "default": 4,
+                "value_type": "int",
+                "scale": "discrete",
+            },
         }
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         """Apply 4-pole resonant ladder filter with pre-filter analog tanh saturation."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
+        from vibewhl.core.dsp import oversampled_process
+
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
-        driven = (np.tanh(dry * self.drive) / max(1.0, self.drive * 0.75)).astype(
-            np.float32
+        drive32 = np.float32(self.drive)
+        inv_pre = np.float32(1.0 / max(1.0, self.drive * 0.75))
+        driven = oversampled_process(
+            dry,
+            lambda up: np.tanh(up * drive32) * inv_pre,
+            oversample=self.oversample,
+            sample_rate=sr,
         )
         # 4-pole cascade (two resonant 2-pole stages) + resonant peak
         q_stage = 0.707 + 7.5 * (self.resonance**1.5)
         y = _biquad_lowpass(driven, self.cutoff_hz, q_stage, sr)
         y = _biquad_lowpass(y, self.cutoff_hz, 0.707 + 2.5 * self.resonance, sr)
-        y = np.tanh(y * (1.0 + 0.35 * self.resonance)).astype(np.float32)
+        res_g = np.float32(1.0 + 0.35 * self.resonance)
+        y = oversampled_process(
+            y,
+            lambda up: np.tanh(up * res_g),
+            oversample=self.oversample,
+            sample_rate=sr,
+        )
         return _blend(dry, y, self.mix)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:

@@ -8,6 +8,7 @@ or FXChain stage parameters through the same routing path as automation lanes.
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -768,7 +769,8 @@ class ADSRModulator:
             )
             r_n = self._dur_samples(self.release, tl, self.unit, start_beat=rel_start_b)
 
-            # Attack ramp
+            # Attack ramp (starts smoothly from previous envelope level on retrigger)
+            start_level = float(out[g0 - 1]) if g0 > 0 else 0.0
             a_end = min(seg_end, g0 + a_n)
             if a_n <= 0:
                 if g0 < seg_end:
@@ -777,7 +779,9 @@ class ADSRModulator:
             else:
                 if a_end > g0:
                     ramp_idx = np.arange(g0, a_end, dtype=np.float64) - g0
-                    out[g0:a_end] = ramp_idx / float(a_n)
+                    out[g0:a_end] = start_level + (1.0 - start_level) * (
+                        ramp_idx / float(a_n)
+                    )
                 if g0 + a_n < seg_end:
                     out[g0 + a_n] = 1.0
 
@@ -801,9 +805,11 @@ class ADSRModulator:
             # Release current level -> 0
             if gate_off < seg_end:
                 if gate_off <= g0:
-                    cur = 0.0
+                    cur = start_level
                 elif a_n > 0 and gate_off < g0 + a_n:
-                    cur = (gate_off - g0) / float(a_n)
+                    cur = start_level + (1.0 - start_level) * (
+                        (gate_off - g0) / float(a_n)
+                    )
                 elif d_n > 0 and d_start <= gate_off < d_start + d_n:
                     cur = 1.0 + (self.sustain - 1.0) * (gate_off - d_start) / float(d_n)
                 else:
@@ -1151,6 +1157,9 @@ class MacroKnob:
         curve: np.ndarray | Sequence[float] | None = None,
         trigger: AudioBuffer | None = None,
         gate: np.ndarray | Sequence[float] | None = None,
+        notes: Sequence[NoteEvent] | None = None,
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
         param_curves: Mapping[str, np.ndarray] | None = None,
     ) -> np.ndarray:
         """Evaluate the raw (or target-mapped) macro value across ``num_samples``.
@@ -1171,7 +1180,14 @@ class MacroKnob:
         if raw_curve is None and self.automation is not None:
             tl = _coerce_timeline(timeline)
             raw_curve = evaluate_modulator(
-                self.automation, tl, n, trigger=trigger, gate=gate
+                self.automation,
+                tl,
+                n,
+                trigger=trigger,
+                gate=gate,
+                notes=notes,
+                cc_events=cc_events,
+                pitch_bends=pitch_bends,
             )
 
         if raw_curve is None:
@@ -1783,6 +1799,9 @@ def evaluate_modulator(
             target=target,
             trigger=trigger,
             gate=gate,
+            notes=notes,
+            cc_events=cc_events,
+            pitch_bends=pitch_bends,
             param_curves=param_curves,
         )
     if isinstance(source, LFO):
@@ -1791,6 +1810,17 @@ def evaluate_modulator(
         )
     if isinstance(source, StepModulator):
         return source.evaluate(timeline, num_samples, param_curves=param_curves)
+    if isinstance(source, (MathCombinerModulator, SlewModulator, QuantizeModulator)):
+        return source.evaluate(
+            timeline,
+            num_samples,
+            trigger=trigger,
+            target=target,
+            gate=gate,
+            notes=notes,
+            cc_events=cc_events,
+            pitch_bends=pitch_bends,
+        )
     if type(source).__name__ == "StateMorph":
         if target is not None:
             all_keys = {k for st in source.states for k in st}
@@ -1801,14 +1831,29 @@ def evaluate_modulator(
             "state_morph.as_modulator('<param>') before passing to ModulationGraph."
         )
     if hasattr(source, "evaluate"):
+        ctx_kwargs: dict[str, Any] = {
+            "trigger": trigger,
+            "target": target,
+            "gate": gate,
+            "notes": notes,
+            "cc_events": cc_events,
+            "pitch_bends": pitch_bends,
+        }
         try:
-            out = source.evaluate(
-                timeline,
-                num_samples,
-                notes=notes,
-                gate=gate,
-                trigger=trigger,
+            sig = inspect.signature(source.evaluate)
+            params = sig.parameters
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
             )
+            call_kw = (
+                ctx_kwargs
+                if accepts_var_kw
+                else {k: v for k, v in ctx_kwargs.items() if k in params}
+            )
+        except (TypeError, ValueError):
+            call_kw = {}
+        try:
+            out = source.evaluate(timeline, num_samples, **call_kw)
         except TypeError:
             try:
                 out = source.evaluate(timeline, num_samples)
@@ -2523,6 +2568,52 @@ class QuantizeModulator:
         lv = max(2, int(self.steps))
         out = np.round(src * lv) / float(lv)
         return out.astype(np.float32)
+
+
+def modulator_context_needs(mod: Any) -> tuple[bool, bool, bool]:
+    """Cycle-safe recursive inspection returning ``(needs_trigger, needs_gate, needs_notes)``.
+
+    Inspects ``mod`` and wrapped children (``source``, ``source_a``, ``source_b``,
+    ``automation``, ``morph``) so wrapper modulators (:class:`SlewModulator`,
+    :class:`QuantizeModulator`, :class:`MathCombinerModulator`, :class:`MacroKnob`)
+    automatically receive audio triggers, note gates, and MIDI note/CC/pitch-bend context.
+    """
+    needs_trigger = False
+    needs_gate = False
+    needs_notes = False
+    visited: set[int] = set()
+    stack: list[Any] = [mod]
+    while stack:
+        cur = stack.pop()
+        if cur is None:
+            continue
+        oid = id(cur)
+        if oid in visited:
+            continue
+        visited.add(oid)
+        if isinstance(cur, EnvelopeFollower):
+            needs_trigger = True
+        if isinstance(cur, ADSRModulator) or (
+            isinstance(cur, LFO) and bool(cur.retrigger)
+        ):
+            needs_gate = True
+        if isinstance(
+            cur,
+            (
+                VelocityModulator,
+                KeytrackModulator,
+                NoteRandomModulator,
+                ExpressionModulator,
+            ),
+        ):
+            needs_notes = True
+        for attr in ("source", "source_a", "source_b", "automation", "morph"):
+            child = getattr(cur, attr, None)
+            if child is not None and not isinstance(
+                child, (int, float, str, bool, np.ndarray)
+            ):
+                stack.append(child)
+    return needs_trigger, needs_gate, needs_notes
 
 
 def serialize_modulator(mod: Any) -> dict[str, Any]:
