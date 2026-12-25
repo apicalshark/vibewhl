@@ -316,15 +316,19 @@ def test_session_render_skips_analysis_true_peak_without_post_master_fx(
     assert bundle.report is not None
     assert bundle.report.true_peak_dbtp <= -1.0 + 1e-6
 
-    # With post_master_fx, analyze_audio must measure fresh true peak
+    # With post_master_fx, MasterPipeline.process_with_true_peak already computes and
+    # returns the verified 8x VHQ true peak, so analyze_audio avoids redundant measurement.
     bundle_post = sess.render(
         tmp_path / "with_post",
         target_lufs=-14.0,
         post_master_fx=FXChain().gain(-0.5),
         write_report=True,
     )
-    assert tp_calls == 1
+    assert tp_calls == 0
     assert bundle_post.report is not None
+    assert bundle_post.report.true_peak_dbtp == pytest.approx(
+        orig_tp(bundle_post.mix, oversample=8, quality="VHQ"), abs=1e-9
+    )
 
 
 def test_parallel_staging_runs_concurrently_and_rolls_back_on_worker_error(

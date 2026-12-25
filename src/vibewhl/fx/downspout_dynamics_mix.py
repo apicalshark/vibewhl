@@ -146,24 +146,69 @@ def _biquad_peaking(
     return lfilter(b / a[0], a / a[0], x.astype(np.float64), axis=-1).astype(np.float32)
 
 
+def _envelope_follower_kernel(
+    rect: np.ndarray, a_att: float, a_rel: float
+) -> np.ndarray:
+    n = rect.shape[0]
+    env = np.empty(n, dtype=np.float64)
+    b_att = 1.0 - a_att
+    b_rel = 1.0 - a_rel
+    cur = 0.0
+    for i in range(n):
+        v = rect[i]
+        if v > cur:
+            cur = a_att * cur + b_att * v
+        else:
+            cur = a_rel * cur + b_rel * v
+        env[i] = cur
+    return env
+
+
+def _gate_gain_kernel(
+    env: np.ndarray,
+    open_thr: float,
+    close_thr: float,
+    floor_gain: float,
+    hold_samps: int,
+    a_att: float,
+    a_rel: float,
+) -> np.ndarray:
+    n = env.shape[0]
+    gain = np.empty(n, dtype=np.float64)
+    is_open = False
+    hold_rem = 0
+    g_cur = floor_gain
+    for i in range(n):
+        lv = env[i]
+        if lv >= open_thr:
+            is_open = True
+            hold_rem = hold_samps
+        elif is_open:
+            if lv < close_thr:
+                if hold_rem > 0:
+                    hold_rem -= 1
+                else:
+                    is_open = False
+            else:
+                hold_rem = hold_samps
+        target = 1.0 if is_open else floor_gain
+        coef = a_att if target > g_cur else a_rel
+        g_cur = coef * g_cur + (1.0 - coef) * target
+        gain[i] = g_cur
+    return gain
+
+
 def _envelope_follower(
     x: np.ndarray, attack_ms: float, release_ms: float, sr: int
 ) -> np.ndarray:
     """Fast deterministic attack/release peak envelope follower on 1D signal."""
-    n = x.shape[0]
+    from vibewhl.core.dsp import _get_jit_kernel
+
     a_att = math.exp(-1.0 / max(1.0, attack_ms * 0.001 * sr))
     a_rel = math.exp(-1.0 / max(1.0, release_ms * 0.001 * sr))
-    rect = np.abs(x.astype(np.float64))
-    env = np.empty(n, dtype=np.float64)
-    cur = 0.0
-    for i in range(n):
-        v = float(rect[i])
-        if v > cur:
-            cur = a_att * cur + (1.0 - a_att) * v
-        else:
-            cur = a_rel * cur + (1.0 - a_rel) * v
-        env[i] = cur
-    return env
+    rect = np.ascontiguousarray(np.abs(x.astype(np.float64)))
+    kernel = _get_jit_kernel(_envelope_follower_kernel)
+    return np.asarray(kernel(rect, float(a_att), float(a_rel)), dtype=np.float64)
 
 
 def _fractional_delay_1d(x: np.ndarray, delay_samples: np.ndarray) -> np.ndarray:
@@ -238,12 +283,16 @@ class EnergiseFX:
     punch: float = 0.45
     focus_hz: float = 2400.0
     mix: float = 0.75
+    oversample: int = 4
 
     def __post_init__(self) -> None:
+        from vibewhl.core.dsp import validate_oversample
+
         self.excite = _validate_finite("excite", self.excite, 0.0, 1.0)
         self.punch = _validate_finite("punch", self.punch, 0.0, 1.0)
         self.focus_hz = _validate_finite("focus_hz", self.focus_hz, 400.0, 12000.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
+        self.oversample = validate_oversample(self.oversample)
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -252,16 +301,29 @@ class EnergiseFX:
             "punch": {"min": 0.0, "max": 1.0, "default": 0.45},
             "focus_hz": {"min": 400.0, "max": 12000.0, "default": 2400.0, "unit": "Hz"},
             "mix": {"min": 0.0, "max": 1.0, "default": 0.75},
+            "oversample": {"choices": [1, 2, 4, 8], "default": 4},
         }
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         """Excite upper harmonics and enhance fast attack transients."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
+        from vibewhl.core.dsp import oversampled_process
+
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
         high = _one_pole_highpass(dry, self.focus_hz, sr)
-        harm = np.tanh(high * (1.0 + 4.5 * self.excite)) - high * 0.5
+        gain = np.float32(1.0 + 4.5 * self.excite)
+        if self.excite <= 1e-6:
+            harm = np.zeros_like(high)
+        else:
+            harm = oversampled_process(
+                high,
+                lambda h: (np.tanh(h * gain) - h * np.float32(0.5)).astype(np.float32),
+                oversample=self.oversample,
+                sample_rate=sr,
+                frames_first=True,
+            )
         mono = 0.5 * (dry[0] + dry[1])
         fast_env = _envelope_follower(mono, 1.5, 25.0, sr)
         slow_env = _envelope_follower(mono, 25.0, 160.0, sr)
@@ -321,7 +383,6 @@ class GateFX:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
-        n = buf.num_samples
         detector = np.maximum(np.abs(dry[0]), np.abs(dry[1]))
         env = _envelope_follower(detector, 1.0, 15.0, sr)
         open_thr = 10.0 ** (self.threshold_db / 20.0)
@@ -330,27 +391,21 @@ class GateFX:
         hold_samps = round(self.hold_ms * 0.001 * sr)
         a_att = math.exp(-1.0 / max(1.0, self.attack_ms * 0.001 * sr))
         a_rel = math.exp(-1.0 / max(1.0, self.release_ms * 0.001 * sr))
-        gain = np.empty(n, dtype=np.float64)
-        is_open = False
-        hold_rem = 0
-        g_cur = floor_gain
-        for i in range(n):
-            lv = float(env[i])
-            if lv >= open_thr:
-                is_open = True
-                hold_rem = hold_samps
-            elif is_open:
-                if lv < close_thr:
-                    if hold_rem > 0:
-                        hold_rem -= 1
-                    else:
-                        is_open = False
-                else:
-                    hold_rem = hold_samps
-            target = 1.0 if is_open else floor_gain
-            coef = a_att if target > g_cur else a_rel
-            g_cur = coef * g_cur + (1.0 - coef) * target
-            gain[i] = g_cur
+        from vibewhl.core.dsp import _get_jit_kernel
+
+        kernel = _get_jit_kernel(_gate_gain_kernel)
+        gain = np.asarray(
+            kernel(
+                np.ascontiguousarray(env, dtype=np.float64),
+                float(open_thr),
+                float(close_thr),
+                float(floor_gain),
+                int(hold_samps),
+                float(a_att),
+                float(a_rel),
+            ),
+            dtype=np.float64,
+        )
         wet = (dry * gain[np.newaxis, :]).astype(np.float32)
         return _blend(dry, wet, self.mix)
 
@@ -424,13 +479,17 @@ class GristFX:
     grit: float = 0.4
     tone_hz: float = 6500.0
     mix: float = 0.75
+    oversample: int = 4
 
     def __post_init__(self) -> None:
+        from vibewhl.core.dsp import validate_oversample
+
         self.drive = _validate_finite("drive", self.drive, 0.5, 20.0)
         self.asymmetry = _validate_finite("asymmetry", self.asymmetry, -0.8, 0.8)
         self.grit = _validate_finite("grit", self.grit, 0.0, 1.0)
         self.tone_hz = _validate_finite("tone_hz", self.tone_hz, 500.0, 20000.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
+        self.oversample = validate_oversample(self.oversample)
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -440,19 +499,37 @@ class GristFX:
             "grit": {"min": 0.0, "max": 1.0, "default": 0.4},
             "tone_hz": {"min": 500.0, "max": 20000.0, "default": 6500.0, "unit": "Hz"},
             "mix": {"min": 0.0, "max": 1.0, "default": 0.75},
+            "oversample": {"choices": [1, 2, 4, 8], "default": 4},
         }
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         """Apply asymmetric bias saturation and high-order grit waveshaping."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
+        from vibewhl.core.dsp import oversampled_process
+
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
-        x = dry.astype(np.float64) * self.drive + self.asymmetry * 0.4
-        shaped = np.tanh(x) - math.tanh(self.asymmetry * 0.4)
-        if self.grit > 0.0:
-            shaped = shaped + 0.25 * self.grit * np.sin(shaped * math.pi * 2.5)
-        wet = _one_pole_lowpass(shaped.astype(np.float32), self.tone_hz, sr)
+        bias = float(self.asymmetry * 0.4)
+        bias_tanh = math.tanh(bias)
+        grit = float(self.grit)
+        drive = float(self.drive)
+        norm = float(1.0 + 0.25 * grit)
+
+        def _grist_nl(x: np.ndarray) -> np.ndarray:
+            shaped = np.tanh(x.astype(np.float64) * drive + bias) - bias_tanh
+            if grit > 0.0:
+                shaped = shaped + 0.25 * grit * np.sin(shaped * math.pi * 2.5)
+            return (shaped / norm).astype(np.float32)
+
+        shaped = oversampled_process(
+            dry,
+            _grist_nl,
+            oversample=self.oversample,
+            sample_rate=sr,
+            frames_first=True,
+        )
+        wet = _one_pole_lowpass(shaped, self.tone_hz, sr)
         wet = _one_pole_highpass(wet, 25.0, sr)
         return _blend(dry, wet, self.mix)
 
@@ -485,19 +562,40 @@ class GuardianFX:
         }
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
-        """Sanitize NaN/Inf, remove DC offset, and brickwall-limit to ``ceiling_db``."""
+        """Sanitize NaN/Inf, remove DC offset, and brickwall true-peak limit to ``ceiling_db``."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
+        from vibewhl.core.dsp import measure_true_peak_dbtp, oversampled_process
+        from vibewhl.fx.dynamics import _maximizer_limit_core
+
         clean = _sanitize_stereo(buf.data)
         sr = buf.sample_rate
         clean = _one_pole_highpass(clean, self.dc_block_hz, sr)
-        ceiling = 10.0 ** (self.ceiling_db / 20.0)
-        peak = np.maximum(np.abs(clean[0]), np.abs(clean[1]))
-        env = _envelope_follower(peak, 0.2, self.release_ms, sr)
-        gain = np.where(env > ceiling, ceiling / np.maximum(env, 1e-9), 1.0)
-        limited = clean * gain[np.newaxis, :]
-        # Absolute brickwall safety clamp
-        limited = np.clip(limited, -ceiling, ceiling)
+        os_factor = 4
+        # 0.05 dB internal safety margin for downsampling inter-sample peaks
+        inner_ceil_lin = float(10.0 ** ((self.ceiling_db - 0.05) / 20.0))
+        limited = oversampled_process(
+            clean,
+            lambda x: _maximizer_limit_core(
+                x,
+                sr=sr * os_factor,
+                ceil_lin=inner_ceil_lin,
+                release_ms=self.release_ms,
+                lookahead_ms=1.5,
+                char="modern",
+                link=1.0,
+            ),
+            oversample=os_factor,
+            sample_rate=sr,
+            quality="VHQ",
+            frames_first=False,
+        )
+        tp_db = measure_true_peak_dbtp(limited, oversample=4, quality="VHQ")
+        if tp_db > self.ceiling_db:
+            trim = float(10.0 ** ((self.ceiling_db - tp_db - 0.01) / 20.0))
+            limited = (limited * np.float32(trim)).astype(np.float32)
+        ceiling = float(10.0 ** (self.ceiling_db / 20.0))
+        limited = np.clip(limited, -ceiling, ceiling).astype(np.float32)
         return AudioBuffer(_sanitize_stereo(limited))
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
@@ -515,12 +613,16 @@ class HelterskelterFX:
     chaos: float = 0.55
     tone_hz: float = 5500.0
     mix: float = 0.75
+    oversample: int = 8
 
     def __post_init__(self) -> None:
+        from vibewhl.core.dsp import validate_oversample
+
         self.drive = _validate_finite("drive", self.drive, 0.5, 20.0)
         self.chaos = _validate_finite("chaos", self.chaos, 0.0, 1.0)
         self.tone_hz = _validate_finite("tone_hz", self.tone_hz, 400.0, 20000.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
+        self.oversample = validate_oversample(self.oversample)
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -529,23 +631,38 @@ class HelterskelterFX:
             "chaos": {"min": 0.0, "max": 1.0, "default": 0.55},
             "tone_hz": {"min": 400.0, "max": 20000.0, "default": 5500.0, "unit": "Hz"},
             "mix": {"min": 0.0, "max": 1.0, "default": 0.75},
+            "oversample": {"choices": [1, 2, 4, 8], "default": 8},
         }
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         """Apply chaotic wavefolding and nonlinear cross-channel feedback distortion."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
+        from vibewhl.core.dsp import oversampled_process
+
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
-        x = dry.astype(np.float64) * self.drive
-        folded = np.sin(x * (1.0 + 2.5 * self.chaos))
-        cross = np.vstack(
-            [
-                folded[0] + 0.35 * self.chaos * np.tanh(folded[1] * 3.0),
-                folded[1] - 0.35 * self.chaos * np.tanh(folded[0] * 3.0),
-            ]
+        drive = float(self.drive)
+        chaos = float(self.chaos)
+
+        def _chaos_nl(x_in: np.ndarray) -> np.ndarray:
+            x = x_in.astype(np.float64) * drive
+            folded = np.sin(x * (1.0 + 2.5 * chaos))
+            cross = np.vstack(
+                [
+                    folded[0] + 0.35 * chaos * np.tanh(folded[1] * 3.0),
+                    folded[1] - 0.35 * chaos * np.tanh(folded[0] * 3.0),
+                ]
+            )
+            return np.tanh(cross * 1.25).astype(np.float32)
+
+        wet = oversampled_process(
+            dry,
+            _chaos_nl,
+            oversample=self.oversample,
+            sample_rate=sr,
+            frames_first=False,
         )
-        wet = np.tanh(cross * 1.25).astype(np.float32)
         wet = _one_pole_lowpass(wet, self.tone_hz, sr)
         return _blend(dry, wet, self.mix)
 
@@ -580,8 +697,11 @@ class NamFX:
     cab_enabled: bool = True
     weights_json: str | None = None
     mix: float = 1.0
+    oversample: int = 4
 
     def __post_init__(self) -> None:
+        from vibewhl.core.dsp import validate_oversample
+
         if self.model not in _NAM_FACTORY_MODELS:
             raise ParameterValidationError(
                 f"model must be one of {sorted(_NAM_FACTORY_MODELS)}, got {self.model!r}",
@@ -592,6 +712,7 @@ class NamFX:
         self.mid_db = _validate_finite("mid_db", self.mid_db, -12.0, 12.0)
         self.treble_db = _validate_finite("treble_db", self.treble_db, -12.0, 12.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
+        self.oversample = validate_oversample(self.oversample)
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -603,6 +724,7 @@ class NamFX:
             "treble_db": {"min": -12.0, "max": 12.0, "default": 0.0, "unit": "dB"},
             "cab_enabled": {"default": True},
             "mix": {"min": 0.0, "max": 1.0, "default": 1.0},
+            "oversample": {"choices": [1, 2, 4, 8], "default": 4},
         }
 
     def _load_mlp_weights(
@@ -636,21 +758,34 @@ class NamFX:
         """Run pure-NumPy residual neural amp model, 3-band tone stack, and cabinet."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
+        from vibewhl.core.dsp import oversampled_process
+
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
         w1, b1, w2, b2 = self._load_mlp_weights()
         h_size = min(w1.size, b1.size, w2.size)
         w1, b1, w2 = w1[:h_size], b1[:h_size], w2[:h_size]
-        x = dry.astype(np.float64) * self.drive
-        # Vectorized 1D residual MLP across samples: y = tanh(sum_k w2_k * tanh(w1_k * x + b1_k) + b2)
-        hidden = np.tanh(
-            x[:, :, np.newaxis] * w1[np.newaxis, np.newaxis, :]
-            + b1[np.newaxis, np.newaxis, :]
+        b2_0 = float(b2[0])
+        drive = float(self.drive)
+
+        def _mlp_nl(x_in: np.ndarray) -> np.ndarray:
+            x = x_in.astype(np.float64) * drive
+            hidden = np.tanh(
+                x[:, :, np.newaxis] * w1[np.newaxis, np.newaxis, :]
+                + b1[np.newaxis, np.newaxis, :]
+            )
+            return np.tanh(
+                np.sum(hidden * w2[np.newaxis, np.newaxis, :], axis=-1) + b2_0
+            ).astype(np.float32)
+
+        amp = oversampled_process(
+            dry,
+            _mlp_nl,
+            oversample=self.oversample,
+            sample_rate=sr,
+            frames_first=True,
         )
-        amp = np.tanh(
-            np.sum(hidden * w2[np.newaxis, np.newaxis, :], axis=-1) + float(b2[0])
-        )
-        amp_f = _one_pole_highpass(amp.astype(np.float32), 35.0, sr)
+        amp_f = _one_pole_highpass(amp, 35.0, sr)
         # 3-band passive tone stack
         if abs(self.bass_db) > 1e-4:
             amp_f = _biquad_peaking(amp_f, 110.0, 0.8, self.bass_db, sr)
@@ -666,6 +801,7 @@ class NamFX:
                 float(cfg["cab_hz"]),
                 sr,
             )
+            amp_f = (amp_f * np.float32(10.0 ** (-3.0 / 20.0))).astype(np.float32)
         return _blend(dry, amp_f, self.mix)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
@@ -683,12 +819,16 @@ class PaunchladFX:
     focus_hz: float = 220.0
     warmth: float = 0.5
     mix: float = 0.75
+    oversample: int = 4
 
     def __post_init__(self) -> None:
+        from vibewhl.core.dsp import validate_oversample
+
         self.fatness = _validate_finite("fatness", self.fatness, 0.0, 1.0)
         self.focus_hz = _validate_finite("focus_hz", self.focus_hz, 60.0, 800.0)
         self.warmth = _validate_finite("warmth", self.warmth, 0.0, 1.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
+        self.oversample = validate_oversample(self.oversample)
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -697,22 +837,31 @@ class PaunchladFX:
             "focus_hz": {"min": 60.0, "max": 800.0, "default": 220.0, "unit": "Hz"},
             "warmth": {"min": 0.0, "max": 1.0, "default": 0.5},
             "mix": {"min": 0.0, "max": 1.0, "default": 0.75},
+            "oversample": {"choices": [1, 2, 4, 8], "default": 4},
         }
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         """Apply punchy low-mid body boost and warm transformer saturation."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
+        from vibewhl.core.dsp import oversampled_process
+
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
         boosted = _biquad_peaking(dry, self.focus_hz, 1.1, 6.0 * self.fatness, sr)
-        drive = 1.0 + 3.2 * self.fatness
-        sat = np.tanh(boosted * drive + 0.12 * self.warmth * (boosted**2)) / max(
-            1.0, drive * 0.72
+        drive = np.float32(1.0 + 3.2 * self.fatness)
+        warmth = np.float32(0.12 * self.warmth)
+        inv_norm = np.float32(1.0 / max(1.0, float(drive) * 0.72))
+        sat = oversampled_process(
+            boosted,
+            lambda b: (np.tanh(b * drive + warmth * (b * b)) * inv_norm).astype(
+                np.float32
+            ),
+            oversample=self.oversample,
+            sample_rate=sr,
+            frames_first=True,
         )
-        wet = _one_pole_lowpass(
-            sat.astype(np.float32), 18000.0 - 11000.0 * self.warmth, sr
-        )
+        wet = _one_pole_lowpass(sat, 18000.0 - 11000.0 * self.warmth, sr)
         wet = _one_pole_highpass(wet, 22.0, sr)
         return _blend(dry, wet, self.mix)
 
@@ -731,12 +880,16 @@ class PrimefoldFX:
     symmetry: float = 0.0
     drive: float = 1.8
     mix: float = 0.75
+    oversample: int = 8
 
     def __post_init__(self) -> None:
+        from vibewhl.core.dsp import validate_oversample
+
         self.folds = _validate_finite("folds", self.folds, 0.5, 8.0)
         self.symmetry = _validate_finite("symmetry", self.symmetry, -1.0, 1.0)
         self.drive = _validate_finite("drive", self.drive, 0.25, 10.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
+        self.oversample = validate_oversample(self.oversample)
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -745,21 +898,37 @@ class PrimefoldFX:
             "symmetry": {"min": -1.0, "max": 1.0, "default": 0.0},
             "drive": {"min": 0.25, "max": 10.0, "default": 1.8},
             "mix": {"min": 0.0, "max": 1.0, "default": 0.75},
+            "oversample": {"choices": [1, 2, 4, 8], "default": 8},
         }
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         """Apply prime-harmonic (3rd, 5th, 7th) sinusoidal wavefolding."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
+        from vibewhl.core.dsp import oversampled_process
+
         dry = buf.data.astype(np.float32, copy=False)
-        x = dry.astype(np.float64) * self.drive + self.symmetry * 0.25
-        # Prime-weighted sinusoidal fold stages
-        y = (
-            0.55 * np.sin(x * math.pi * 0.5 * self.folds)
-            + 0.30 * np.sin(x * math.pi * (3.0 / 5.0) * self.folds)
-            + 0.15 * np.sin(x * math.pi * (5.0 / 7.0) * self.folds)
+        sr = buf.sample_rate
+        drive = float(self.drive)
+        bias = float(self.symmetry * 0.25)
+        folds = float(self.folds)
+
+        def _fold_nl(x_in: np.ndarray) -> np.ndarray:
+            x = x_in.astype(np.float64) * drive + bias
+            y = (
+                0.55 * np.sin(x * math.pi * 0.5 * folds)
+                + 0.30 * np.sin(x * math.pi * (3.0 / 5.0) * folds)
+                + 0.15 * np.sin(x * math.pi * (5.0 / 7.0) * folds)
+            )
+            return np.tanh(y * 1.15).astype(np.float32)
+
+        wet = oversampled_process(
+            dry,
+            _fold_nl,
+            oversample=self.oversample,
+            sample_rate=sr,
+            frames_first=True,
         )
-        wet = np.tanh(y * 1.15).astype(np.float32)
         return _blend(dry, wet, self.mix)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
@@ -777,12 +946,16 @@ class SkreamFX:
     tone_hz: float = 3200.0
     level: float = 0.85
     mix: float = 1.0
+    oversample: int = 4
 
     def __post_init__(self) -> None:
+        from vibewhl.core.dsp import validate_oversample
+
         self.drive = _validate_finite("drive", self.drive, 0.5, 20.0)
         self.tone_hz = _validate_finite("tone_hz", self.tone_hz, 600.0, 10000.0)
         self.level = _validate_finite("level", self.level, 0.0, 2.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
+        self.oversample = validate_oversample(self.oversample)
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -791,19 +964,36 @@ class SkreamFX:
             "tone_hz": {"min": 600.0, "max": 10000.0, "default": 3200.0, "unit": "Hz"},
             "level": {"min": 0.0, "max": 2.0, "default": 0.85},
             "mix": {"min": 0.0, "max": 1.0, "default": 1.0},
+            "oversample": {"choices": [1, 2, 4, 8], "default": 4},
         }
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         """Apply 720 Hz mid-hump pre-emphasis, asymmetric diode clipping, and passive tone."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
+        from vibewhl.core.dsp import oversampled_process
+
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
         pre = _biquad_peaking(_one_pole_highpass(dry, 140.0, sr), 720.0, 1.2, 7.5, sr)
-        x = pre.astype(np.float64) * self.drive
-        clipped = np.where(x >= 0.0, np.tanh(x), np.tanh(x * 0.82) * 1.08)
-        toned = (
-            _one_pole_lowpass(clipped.astype(np.float32), self.tone_hz, sr) * self.level
+        drive = float(self.drive)
+
+        def _diode_nl(x_in: np.ndarray) -> np.ndarray:
+            x = x_in.astype(np.float64) * drive
+            return np.where(x >= 0.0, np.tanh(x), np.tanh(x * 0.82) * 1.08).astype(
+                np.float32
+            )
+
+        clipped = oversampled_process(
+            pre,
+            _diode_nl,
+            oversample=self.oversample,
+            sample_rate=sr,
+            frames_first=True,
+        )
+        clipped = _one_pole_highpass(clipped, 20.0, sr)
+        toned = (_one_pole_lowpass(clipped, self.tone_hz, sr) * self.level).astype(
+            np.float32
         )
         return _blend(dry, toned, self.mix)
 
@@ -824,14 +1014,18 @@ class SpliffFX:
     mid_drive: float = 3.0
     high_drive: float = 2.0
     mix: float = 0.8
+    oversample: int = 4
 
     def __post_init__(self) -> None:
+        from vibewhl.core.dsp import validate_oversample
+
         self.low_hz = _validate_finite("low_hz", self.low_hz, 40.0, 1200.0)
         self.high_hz = _validate_finite("high_hz", self.high_hz, 800.0, 12000.0)
         self.low_drive = _validate_finite("low_drive", self.low_drive, 0.5, 12.0)
         self.mid_drive = _validate_finite("mid_drive", self.mid_drive, 0.5, 12.0)
         self.high_drive = _validate_finite("high_drive", self.high_drive, 0.5, 12.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
+        self.oversample = validate_oversample(self.oversample)
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -842,22 +1036,55 @@ class SpliffFX:
             "mid_drive": {"min": 0.5, "max": 12.0, "default": 3.0},
             "high_drive": {"min": 0.5, "max": 12.0, "default": 2.0},
             "mix": {"min": 0.0, "max": 1.0, "default": 0.8},
+            "oversample": {"choices": [1, 2, 4, 8], "default": 4},
         }
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         """Split signal into 3 bands and apply independent saturation per band."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
+        from vibewhl.core.dsp import oversampled_process
+
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
         low = _one_pole_lowpass(dry, self.low_hz, sr)
         rest = dry - low
         mid = _one_pole_lowpass(rest, self.high_hz, sr)
         high = rest - mid
-        s_low = np.tanh(low * self.low_drive) / max(1.0, self.low_drive * 0.7)
-        s_mid = np.tanh(mid * self.mid_drive) / max(1.0, self.mid_drive * 0.7)
-        s_high = np.tanh(high * self.high_drive) / max(1.0, self.high_drive * 0.7)
-        wet = (s_low + s_mid + s_high).astype(np.float32)
+        # Batch all 3 stereo bands into a single (6, N) oversampled_process call
+        stacked = np.vstack([low, mid, high]).astype(np.float32, copy=False)
+        drives = np.array(
+            [
+                self.low_drive,
+                self.low_drive,
+                self.mid_drive,
+                self.mid_drive,
+                self.high_drive,
+                self.high_drive,
+            ],
+            dtype=np.float32,
+        )
+        inv_norms = np.array(
+            [
+                1.0 / max(1.0, self.low_drive * 0.7),
+                1.0 / max(1.0, self.low_drive * 0.7),
+                1.0 / max(1.0, self.mid_drive * 0.7),
+                1.0 / max(1.0, self.mid_drive * 0.7),
+                1.0 / max(1.0, self.high_drive * 0.7),
+                1.0 / max(1.0, self.high_drive * 0.7),
+            ],
+            dtype=np.float32,
+        )
+        sat_all = oversampled_process(
+            stacked,
+            lambda x: (
+                np.tanh(x * drives[np.newaxis, :]) * inv_norms[np.newaxis, :]
+            ).astype(np.float32),
+            oversample=self.oversample,
+            sample_rate=sr,
+            frames_first=True,
+        )
+        wet = (sat_all[0:2] + sat_all[2:4] + sat_all[4:6]).astype(np.float32)
         return _blend(dry, wet, self.mix)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:

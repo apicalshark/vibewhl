@@ -55,41 +55,86 @@ def _bs1770_integrated_loudness_2d(data: np.ndarray, sample_rate: int) -> float:
     """Vectorized ITU-R BS.1770-4 DeMan integrated loudness on canonical `(C, N)` arrays."""
     from scipy import signal
 
-    arr = np.asarray(data, dtype=np.float64)
+    arr = np.asarray(data)
     if arr.ndim == 1:
         arr = arr[np.newaxis, :]
-    n_ch, n = arr.shape
-    min_frames = max(19200, int(np.ceil(0.4 * sample_rate)))
-    if n < min_frames:
-        padded = np.full((n_ch, min_frames), ANTI_DENORMAL_OFFSET, dtype=np.float64)
-        padded[:, :n] += arr
-        x64 = padded
-        n = min_frames
-    else:
-        x64 = arr + ANTI_DENORMAL_OFFSET
-
-    sos = _bs1770_deman_sos(int(sample_rate))
-    filtered = signal.sosfilt(sos, x64, axis=1)
+    n_ch, n_orig = arr.shape
+    sr_int = int(sample_rate)
+    min_frames = max(19200, int(np.ceil(0.4 * sr_int)))
+    n = max(n_orig, min_frames)
 
     t_g = 0.4
     step = 0.25
-    sr = float(sample_rate)
+    sr = float(sr_int)
     t_sec = n / sr
     num_blocks = int(np.round((t_sec - t_g) / (t_g * step))) + 1
     if num_blocks <= 0:
         return float("-inf")
 
-    j = np.arange(num_blocks, dtype=np.float64)
-    lo = (t_g * (j * step) * sr).astype(np.intp)
-    hi = np.minimum((t_g * (j * step + 1.0) * sr).astype(np.intp), n)
-
-    sq = filtered * filtered
-    cs = np.empty((n_ch, n + 1), dtype=np.float64)
-    cs[:, 0] = 0.0
-    np.cumsum(sq, axis=1, out=cs[:, 1:])
-
+    sos = _bs1770_deman_sos(sr_int)
     inv_block = 1.0 / (t_g * sr)
-    z = (cs[:, hi] - cs[:, lo]) * inv_block  # (n_ch, num_blocks)
+
+    if sr_int % 10 == 0:
+        hop = sr_int // 10
+        full_hops = n // hop
+        rem = n - full_hops * hop
+        needed_hops = num_blocks + 3
+        total_hops = min(needed_hops, full_hops + (1 if rem > 0 else 0))
+        hop_energy = np.zeros((n_ch, needed_hops), dtype=np.float64)
+        zi = np.zeros((sos.shape[0], n_ch, 2), dtype=np.float64)
+
+        chunk_hops = max(1, 65536 // hop)
+        h_idx = 0
+        while h_idx < full_hops and h_idx < total_hops:
+            m_hops = min(chunk_hops, full_hops - h_idx, total_hops - h_idx)
+            s0 = h_idx * hop
+            s1 = s0 + m_hops * hop
+            if s1 <= n_orig:
+                chunk = np.asarray(arr[:, s0:s1], dtype=np.float64)
+                chunk += ANTI_DENORMAL_OFFSET
+            else:
+                chunk = np.full((n_ch, s1 - s0), ANTI_DENORMAL_OFFSET, dtype=np.float64)
+                if s0 < n_orig:
+                    chunk[:, : n_orig - s0] += arr[:, s0:n_orig]
+            filt, zi = signal.sosfilt(sos, chunk, axis=1, zi=zi)
+            hops_view = filt.reshape(n_ch, m_hops, hop)
+            hop_energy[:, h_idx : h_idx + m_hops] = np.einsum(
+                "chi,chi->ch", hops_view, hops_view
+            )
+            h_idx += m_hops
+
+        if rem > 0 and full_hops < needed_hops:
+            s0 = full_hops * hop
+            if n <= n_orig:
+                tail = np.asarray(arr[:, s0:n], dtype=np.float64)
+                tail += ANTI_DENORMAL_OFFSET
+            else:
+                tail = np.full((n_ch, rem), ANTI_DENORMAL_OFFSET, dtype=np.float64)
+                if s0 < n_orig:
+                    tail[:, : n_orig - s0] += arr[:, s0:n_orig]
+            filt_tail, _ = signal.sosfilt(sos, tail, axis=1, zi=zi)
+            hop_energy[:, full_hops] = np.einsum("ci,ci->c", filt_tail, filt_tail)
+
+        z = (
+            hop_energy[:, :num_blocks]
+            + hop_energy[:, 1 : num_blocks + 1]
+            + hop_energy[:, 2 : num_blocks + 2]
+            + hop_energy[:, 3 : num_blocks + 3]
+        ) * inv_block
+    else:
+        if n_orig < min_frames:
+            x64 = np.full((n_ch, min_frames), ANTI_DENORMAL_OFFSET, dtype=np.float64)
+            x64[:, :n_orig] += arr
+        else:
+            x64 = np.asarray(arr, dtype=np.float64) + ANTI_DENORMAL_OFFSET
+        filtered = signal.sosfilt(sos, x64, axis=1)
+        j = np.arange(num_blocks, dtype=np.float64)
+        lo = (t_g * (j * step) * sr).astype(np.intp)
+        hi = np.minimum((t_g * (j * step + 1.0) * sr).astype(np.intp), n)
+        z = np.empty((n_ch, num_blocks), dtype=np.float64)
+        for k in range(num_blocks):
+            seg = filtered[:, lo[k] : hi[k]]
+            z[:, k] = np.einsum("ci,ci->c", seg, seg) * inv_block
 
     gains = np.array([1.0, 1.0, 1.0, 1.41, 1.41][:n_ch], dtype=np.float64)[:, None]
     z_weighted = z * gains

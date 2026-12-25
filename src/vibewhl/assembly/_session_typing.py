@@ -231,6 +231,13 @@ class _SessionMixinHost:
     ) -> list[tuple[str, str]]:
         raise NotImplementedError
 
+    def _render_waves(
+        self,
+        tl: Timeline | None = None,
+        entries: list[tuple[str | None, str | None, ModulationRoute]] | None = None,
+    ) -> list[list[tuple[str, str]]]:
+        raise NotImplementedError
+
     def _render_track_for_freeze(self, *args: Any, **kwargs: Any) -> AudioBuffer:
         raise NotImplementedError
 

@@ -116,6 +116,24 @@ class _DownspoutBaseSynth(_AquanodeBaseSynth):
             spans.append((s0, n_s, gate_s, f_hz, vel, pan, int(n.pitch)))
         return tl, out, total, spans
 
+    def _finalize(
+        self,
+        out: np.ndarray,
+        cc_events: Sequence[CCEvent] | None,
+        tl: Timeline,
+        total_samples: int,
+    ) -> AudioBuffer:
+        if out.shape[1] > 0:
+            from scipy.signal import butter, sosfilt
+
+            sos_dc = butter(
+                1, 20.0 / (0.5 * float(SAMPLE_RATE)), btype="high", output="sos"
+            )
+            out = np.asarray(
+                sosfilt(sos_dc, out.astype(np.float64), axis=-1), dtype=np.float32
+            )
+        return super()._finalize(out, cc_events, tl, total_samples)
+
 
 def _mix_mono(out: np.ndarray, s0: int, voice: np.ndarray, *, pan: float = 0.0) -> None:
     _mix_voice(out, voice, s0, pan=pan)
@@ -487,11 +505,19 @@ class CanticleSynth(_DownspoutBaseSynth):
         )
         rng = np.random.default_rng(self.seed)
         formants = _VOWEL_FORMANTS[self.vowel]
+        from vibewhl.core.dsp import synth_harmonic_series_from_phase
+
         for s0, n_s, gate_s, f_hz, vel, pan, _mp in spans:
             t = np.arange(n_s, dtype=np.float64) / float(SAMPLE_RATE)
             env = _adsr(n_s, gate_s, self.attack_s, 0.25, 0.85, self.release_s).astype(
                 np.float64
             )
+            max_h = max(1, min(12, int((SAMPLE_RATE * 0.42) / max(20.0, f_hz))))
+            h_weights = np.array(
+                [1.0 / float(h) for h in range(1, max_h + 1)], dtype=np.float64
+            )
+            note_bus = np.zeros((2, n_s), dtype=np.float64)
+            voice_scale = vel * (0.45 / math.sqrt(self.ensemble_voices)) * self.gain
             for v_i in range(self.ensemble_voices):
                 det = 2.0 ** (float(rng.uniform(-11.0, 11.0)) / 1200.0)
                 v_ph = float(rng.uniform(0.0, 2.0 * math.pi))
@@ -499,23 +525,34 @@ class CanticleSynth(_DownspoutBaseSynth):
                     2.0 * np.pi * (self.vibrato_hz + (v_i - 1.5) * 0.25) * t + v_ph
                 )
                 ph = 2.0 * np.pi * np.cumsum(f_hz * det * vib) / float(SAMPLE_RATE)
-                src = np.zeros(n_s, dtype=np.float64)
-                for h in range(1, 13):
-                    if f_hz * h < SAMPLE_RATE * 0.42:
-                        src += np.sin(h * ph) / h
+                src = synth_harmonic_series_from_phase(ph, h_weights).astype(np.float64)
                 src += rng.standard_normal(n_s) * self.breathiness * 0.35
-                voiced = _apply_body_resonances(src, formants, wet_mix=0.92) * env
-                v_pan = pan + (
-                    (v_i / max(1, self.ensemble_voices - 1) - 0.5) * 0.7
-                    if self.ensemble_voices > 1
-                    else 0.0
+                v_pan = float(
+                    np.clip(
+                        pan
+                        + (
+                            (v_i / max(1, self.ensemble_voices - 1) - 0.5) * 0.7
+                            if self.ensemble_voices > 1
+                            else 0.0
+                        ),
+                        -1.0,
+                        1.0,
+                    )
                 )
-                _mix_mono(
-                    out,
-                    s0,
-                    voiced * vel * (0.45 / math.sqrt(self.ensemble_voices)) * self.gain,
-                    pan=v_pan,
+                angle = (v_pan + 1.0) * 0.25 * math.pi
+                note_bus[0] += src * (math.cos(angle) * voice_scale)
+                note_bus[1] += src * (math.sin(angle) * voice_scale)
+            end = min(out.shape[1], s0 + n_s)
+            m_len = end - s0
+            if m_len > 0:
+                res_l = (
+                    _apply_body_resonances(note_bus[0], formants, wet_mix=0.92) * env
                 )
+                res_r = (
+                    _apply_body_resonances(note_bus[1], formants, wet_mix=0.92) * env
+                )
+                out[0, s0:end] += res_l[:m_len].astype(np.float32)
+                out[1, s0:end] += res_r[:m_len].astype(np.float32)
         out = _apply_stereo_chorus(out, rate_hz=0.45, mix=0.28)
         return self._finalize(out, cc_events, tl, total)
 
@@ -759,24 +796,35 @@ class FontanaSynth(_DownspoutBaseSynth):
         )
         rng = np.random.default_rng(self.seed)
         for s0, n_s, _g, f_hz, vel, pan, _mp in spans:
-            t = np.arange(n_s, dtype=np.float64) / float(SAMPLE_RATE)
-            bend = 1.0 + 0.012 * self.shimmer * np.sin(2.0 * np.pi * 3.8 * t) * np.exp(
-                -t / 0.8
-            )
-            ph = 2.0 * np.pi * np.cumsum(f_hz * bend) / float(SAMPLE_RATE)
+            t = np.arange(n_s, dtype=np.float32) / np.float32(SAMPLE_RATE)
+            bend = np.float32(1.0) + np.float32(0.012 * self.shimmer) * np.sin(
+                np.float32(2.0 * np.pi * 3.8) * t
+            ) * np.exp(t * np.float32(-1.0 / 0.8))
+            ph = (
+                2.0
+                * np.pi
+                * np.cumsum(f_hz * bend.astype(np.float64))
+                / float(SAMPLE_RATE)
+            ).astype(np.float32)
+            inv_dec = np.float32(-1.0 / self.decay_s)
             sig = (
-                np.sin(ph) * np.exp(-t / self.decay_s)
-                + 0.45 * np.sin(2.0 * ph) * np.exp(-t / (self.decay_s * 0.65))
-                + 0.25
-                * self.shimmer
-                * np.sin(3.01 * ph)
-                * np.exp(-t / (self.decay_s * 0.4))
+                np.sin(ph) * np.exp(t * inv_dec)
+                + np.float32(0.45)
+                * np.sin(np.float32(2.0) * ph)
+                * np.exp(t * (inv_dec / np.float32(0.65)))
+                + np.float32(0.25 * self.shimmer)
+                * np.sin(np.float32(3.01) * ph)
+                * np.exp(t * (inv_dec / np.float32(0.4)))
             )
             pluck = _karplus_strong_pluck(
                 f_hz * 2.0, n_s, damping=0.992, brightness=0.8, rng=rng
+            ).astype(np.float32)
+            sig += (
+                pluck
+                * np.float32(0.28 * self.droplet_density)
+                * np.exp(t * np.float32(-1.0 / 0.35))
             )
-            sig += pluck * (0.28 * self.droplet_density) * np.exp(-t / 0.35)
-            _mix_mono(out, s0, sig * vel * 0.55 * self.gain, pan=pan)
+            _mix_mono(out, s0, sig * np.float32(vel * 0.55 * self.gain), pan=pan)
         out = _apply_stereo_chorus(out, rate_hz=0.55, mix=0.35)
         return self._finalize(out, cc_events, tl, total)
 

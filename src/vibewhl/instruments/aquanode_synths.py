@@ -96,6 +96,38 @@ def _sosfilt(sos: np.ndarray, x: np.ndarray, *, axis: int = 1) -> np.ndarray:
     return np.asarray(signal.sosfilt(sos, x, axis=axis))
 
 
+_DC_BLOCK_SOS_20HZ: np.ndarray | None = None
+
+
+def _get_dc_block_sos_20hz() -> np.ndarray:
+    global _DC_BLOCK_SOS_20HZ
+    if _DC_BLOCK_SOS_20HZ is None:
+        from scipy import signal
+
+        _DC_BLOCK_SOS_20HZ = signal.butter(
+            2, 20.0 / (0.5 * SAMPLE_RATE), btype="highpass", output="sos"
+        )
+    return _DC_BLOCK_SOS_20HZ
+
+
+def _polyblep_2nd(t: np.ndarray, dt: np.ndarray | float) -> np.ndarray:
+    """2nd-order polynomial band-limited step (PolyBLEP) residual."""
+    dt_arr = np.maximum(np.asarray(dt, dtype=np.float64), 1e-9)
+    blep = np.zeros_like(t, dtype=np.float64)
+    is_scalar = dt_arr.ndim == 0
+    m1 = t < dt_arr
+    if np.any(m1):
+        d = dt_arr if is_scalar else dt_arr[m1]
+        x = t[m1] / d
+        blep[m1] = x + x - x * x - 1.0
+    m2 = t > (1.0 - dt_arr)
+    if np.any(m2):
+        d = dt_arr if is_scalar else dt_arr[m2]
+        x = (t[m2] - 1.0) / d
+        blep[m2] = x * x + x + x + 1.0
+    return blep
+
+
 def _apply_liquid_lowpass(
     stereo: np.ndarray,
     cutoff_hz: float,
@@ -104,7 +136,7 @@ def _apply_liquid_lowpass(
     poles: int = 4,
     drive: float = 1.0,
 ) -> np.ndarray:
-    """Apply a smooth 2-pole or 4-pole resonant lowpass filter with optional saturation."""
+    """Apply a smooth 2-pole or 4-pole resonant lowpass filter with optional oversampled saturation."""
     n = stereo.shape[1]
     if n < 8:
         return stereo
@@ -116,22 +148,48 @@ def _apply_liquid_lowpass(
     y = _sosfilt(sos, stereo.astype(np.float64), axis=1)
     if poles >= 4:
         if drive > 1.01:
-            y = np.tanh(y * drive) / math.tanh(drive)
+            from vibewhl.core.dsp import oversampled_process
+
+            drv = np.float32(drive)
+            inv_t = np.float32(1.0 / math.tanh(float(drive)))
+            y = oversampled_process(
+                y.astype(np.float32),
+                lambda s: (np.tanh(s * drv) * inv_t).astype(np.float32),
+                oversample=4,
+                sample_rate=SAMPLE_RATE,
+                frames_first=True,
+            ).astype(np.float64)
         sos2 = _rbj_lowpass_sos(fc, max(0.707, q * 0.65))
         y = _sosfilt(sos2, y, axis=1)
     return y.astype(np.float32)
 
 
 def _soft_limit_stereo(stereo: np.ndarray, *, ceiling: float = 0.92) -> AudioBuffer:
-    """Sanitize NaNs/Infs and smoothly bound peaks within ``[-ceiling, +ceiling]``."""
+    """Sanitize NaNs/Infs and transparently bound peaks within ``[-ceiling, +ceiling]``."""
     arr = np.nan_to_num(
         np.asarray(stereo, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0
     )
     if arr.ndim == 1:
         arr = np.stack([arr, arr], axis=0)
     peak = float(np.max(np.abs(arr))) if arr.size else 0.0
-    if peak > ceiling:
-        arr = (np.tanh(arr / float(ceiling)) * float(ceiling)).astype(np.float32)
+    ceil = float(ceiling)
+    if peak > ceil and arr.shape[1] > 0:
+        from scipy.ndimage import maximum_filter1d
+
+        from vibewhl.core.dsp import asymmetric_smooth_axis1
+
+        link_peak = np.maximum(np.abs(arr[0]), np.abs(arr[1])).astype(np.float64)
+        la_samples = max(1, round(0.0015 * float(SAMPLE_RATE)))
+        la_peak = maximum_filter1d(link_peak, size=la_samples, mode="nearest")
+        a_att = math.exp(-1.0 / max(1.0, 0.0005 * float(SAMPLE_RATE)))
+        a_rel = math.exp(-1.0 / max(1.0, 0.045 * float(SAMPLE_RATE)))
+        env = asymmetric_smooth_axis1(la_peak[np.newaxis, :], a_att, a_rel)[0]
+        # Ensure envelope covers instantaneous peaks so hard clip is rarely touched
+        env = np.maximum(env, link_peak)
+        gain = np.where(env > ceil, ceil / np.maximum(env, 1e-9), 1.0)
+        arr = np.clip(arr.astype(np.float64) * gain[np.newaxis, :], -ceil, ceil).astype(
+            np.float32
+        )
     return AudioBuffer(arr.astype(np.float32, copy=False), sample_rate=SAMPLE_RATE)
 
 
@@ -141,17 +199,26 @@ def _pan_gains(pan: float) -> tuple[float, float]:
 
 
 def _osc_wave(phase_rad: np.ndarray, waveform: str) -> np.ndarray:
-    """Evaluate a periodic oscillator waveform from phase in radians."""
+    """Evaluate a band-limited (2nd-order PolyBLEP) oscillator waveform from phase in radians."""
     wf = waveform.lower()
     if wf == "sine":
         return np.sin(phase_rad)
     frac = np.remainder(phase_rad / (2.0 * np.pi), 1.0)
     if wf in ("tri", "triangle"):
         return 1.0 - 4.0 * np.abs(frac - 0.5)
+    if phase_rad.size > 1:
+        dphi = np.diff(phase_rad, prepend=phase_rad[0] - (phase_rad[1] - phase_rad[0]))
+        dt = np.clip(np.abs(dphi) / (2.0 * np.pi), 1e-6, 0.49)
+    else:
+        dt = np.full_like(frac, 1e-3, dtype=np.float64)
     if wf == "saw":
-        return 2.0 * frac - 1.0
+        return (2.0 * frac - 1.0) - _polyblep_2nd(frac, dt)
     if wf == "square":
-        return np.where(frac < 0.5, 1.0, -1.0)
+        return (
+            np.where(frac < 0.5, 1.0, -1.0)
+            + _polyblep_2nd(frac, dt)
+            - _polyblep_2nd(np.remainder(frac + 0.5, 1.0), dt)
+        )
     return np.sin(phase_rad)
 
 
@@ -215,6 +282,12 @@ class _AquanodeBaseSynth(ExpressiveInstrumentMixin):
         if total_samples == 0:
             return AudioBuffer.silence(0)
         out = self._apply_expression_ccs(out, cc_events, tl, total_samples)
+        if total_samples >= 16:
+            from vibewhl.core.dsp import safe_sosfilt
+
+            out = safe_sosfilt(
+                _get_dc_block_sos_20hz(), out.astype(np.float64), axis=1
+            ).astype(np.float32)
         return _soft_limit_stereo(out)
 
 
@@ -787,7 +860,7 @@ class DX7Synth(_AquanodeBaseSynth):
             for c in carriers:
                 mix += op_outputs[c]
             mix /= max(1.0, math.sqrt(float(len(carriers))))
-            mix *= self.output_gain * (0.45 + 0.55 * vel_norm)
+            mix *= self.output_gain * (0.45 + 0.55 * vel_norm) * 0.40
             _mix_voice(out, mix.astype(np.float32), start_idx, pan=float(note.pan))
 
         if self.chorus_mix > 1e-4:
@@ -928,7 +1001,7 @@ class AliasSynth(_AquanodeBaseSynth):
             voice = (
                 raw_sig.astype(np.float32)
                 * env
-                * np.float32(self.output_gain * (0.35 + 0.65 * vel))
+                * np.float32(self.output_gain * (0.35 + 0.65 * vel) * 0.48)
             )
             _mix_voice(out, voice, start_idx, pan=float(note.pan))
 
@@ -1077,7 +1150,7 @@ class AlphaBetaSynth(_AquanodeBaseSynth):
             voice = (
                 raw.astype(np.float32)
                 * env
-                * np.float32(self.output_gain * (0.35 + 0.65 * vel))
+                * np.float32(self.output_gain * (0.35 + 0.65 * vel) * 0.54)
             )
             _mix_voice(out, voice, start_idx, pan=float(note.pan))
 
@@ -1233,13 +1306,16 @@ class CombWeaveSynth(_AquanodeBaseSynth):
             freqs, amps = self._partial_freqs_and_amps(hz)
             if freqs.size == 0:
                 continue
-            t = np.arange(voice_n, dtype=np.float64) / float(SAMPLE_RATE)
-            bank_l = np.zeros(voice_n, dtype=np.float64)
-            bank_r = np.zeros(voice_n, dtype=np.float64)
-            for f_p, a_p in zip(freqs, amps, strict=True):
-                bank_l += a_p * np.sin(2.0 * np.pi * (f_p * detune_dn) * t)
-                bank_r += a_p * np.sin(2.0 * np.pi * (f_p * detune_up) * t + 0.4)
+            from vibewhl.core.dsp import synth_stereo_detuned_bank
 
+            bank = synth_stereo_detuned_bank(
+                voice_n,
+                freqs * detune_dn,
+                freqs * detune_up,
+                amps,
+                np.zeros(freqs.size, dtype=np.float64),
+                np.full(freqs.size, 0.4, dtype=np.float64),
+            )
             env = _adsr(
                 voice_n,
                 gate_samp,
@@ -1247,11 +1323,11 @@ class CombWeaveSynth(_AquanodeBaseSynth):
                 self.decay_s,
                 self.sustain,
                 self.release_s,
-            ).astype(np.float64)
-            scale = self.output_gain * (0.4 + 0.6 * vel) * 2.2
-            stereo_v = np.stack(
-                [bank_l * env * scale, bank_r * env * scale], axis=0
-            ).astype(np.float32)
+            )
+            scale = np.float32(self.output_gain * (0.4 + 0.6 * vel) * 0.68)
+            stereo_v = (bank * (env * scale)[np.newaxis, :]).astype(
+                np.float32, copy=False
+            )
             _mix_voice(out, stereo_v, start_idx)
 
         return self._finalize(out, cc_events, tl, total_samples)
@@ -1592,7 +1668,9 @@ class FM12Synth(_AquanodeBaseSynth):
             mix = np.sum(op_sigs[carriers], axis=0) / max(
                 1.0, math.sqrt(float(len(carriers)))
             )
-            voice = (mix * self.output_gain * (0.4 + 0.6 * vel)).astype(np.float32)
+            voice = (mix * self.output_gain * (0.4 + 0.6 * vel) * 0.26).astype(
+                np.float32
+            )
             _mix_voice(out, voice, start_idx, pan=float(note.pan))
 
         if self.chorus_mix > 1e-4:
@@ -2035,6 +2113,7 @@ class SampleFieldSynth(_AquanodeBaseSynth):
                 lvl = (
                     self.output_gain
                     * (0.4 + 0.6 * vel)
+                    * 0.48
                     * float(rng.uniform(1.0 - self.level_jitter, 1.0))
                 )
                 pan = float(
@@ -2665,7 +2744,7 @@ class TablaSynth(_AquanodeBaseSynth):
                 dayan = self._synth_dayan(t, vel, rng, ring_mode="tin")
 
             # Natural stereo placement: bayan slightly left, dayan slightly right
-            gain = self.output_gain * (0.35 + 0.65 * vel)
+            gain = self.output_gain * (0.35 + 0.65 * vel) * 0.16
             stereo_v = np.zeros((2, voice_n), dtype=np.float32)
             stereo_v[0] = ((bayan * 0.78 + dayan * 0.45) * gain).astype(np.float32)
             stereo_v[1] = ((bayan * 0.45 + dayan * 0.78) * gain).astype(np.float32)

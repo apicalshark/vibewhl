@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal, overload
 
 import numpy as np
 
@@ -231,7 +231,36 @@ def _biquad_bp(x: np.ndarray, freq_hz: float, q: float, sr: int) -> np.ndarray:
     return lfilter(b, a, x.astype(np.float64), axis=-1).astype(np.float32)
 
 
-def _allpass1(x: np.ndarray, freq_hz: float, sr: int) -> np.ndarray:
+@overload
+def _allpass1(
+    x: np.ndarray,
+    freq_hz: float,
+    sr: int,
+    *,
+    zi: np.ndarray | None = None,
+    return_zf: Literal[False] = False,
+) -> np.ndarray: ...
+
+
+@overload
+def _allpass1(
+    x: np.ndarray,
+    freq_hz: float,
+    sr: int,
+    *,
+    zi: np.ndarray | None = None,
+    return_zf: Literal[True],
+) -> tuple[np.ndarray, np.ndarray]: ...
+
+
+def _allpass1(
+    x: np.ndarray,
+    freq_hz: float,
+    sr: int,
+    *,
+    zi: np.ndarray | None = None,
+    return_zf: bool = False,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     from scipy.signal import lfilter
 
     fc = float(np.clip(freq_hz, 20.0, 0.45 * sr))
@@ -239,7 +268,16 @@ def _allpass1(x: np.ndarray, freq_hz: float, sr: int) -> np.ndarray:
     coef = (t - 1.0) / (t + 1.0)
     b = np.array([coef, 1.0], dtype=np.float64)
     a = np.array([1.0, coef], dtype=np.float64)
-    return lfilter(b, a, x.astype(np.float64), axis=-1).astype(np.float32)
+    x64 = x.astype(np.float64)
+    if return_zf or zi is not None:
+        z_in = (
+            zi if zi is not None else np.zeros((*x64.shape[:-1], 1), dtype=np.float64)
+        )
+        y, zf = lfilter(b, a, x64, axis=-1, zi=z_in)
+        if return_zf:
+            return y.astype(np.float32), zf
+        return y.astype(np.float32)
+    return lfilter(b, a, x64, axis=-1).astype(np.float32)
 
 
 def _tilt_eq(
@@ -276,22 +314,28 @@ def _fdn_reverb(
     mod_depth: float = 0.25,
     width: float = 1.0,
     line_delays_ms: tuple[float, ...] = (29.7, 37.1, 41.9, 47.3, 53.7, 61.3),
+    tail_samples: int = 0,
+    fade_out_ms: float = 0.0,
 ) -> np.ndarray:
     """Fast vectorized multi-tap FDN/allpass diffuse reverb."""
-    from scipy.signal import lfilter
+    from vibewhl.core.dsp import damped_fdn_comb_1d
 
-    n = x.shape[1]
-    if n == 0:
+    n_in = x.shape[1]
+    if n_in == 0:
         return np.zeros_like(x)
+    extra = max(0, int(tail_samples))
+    n = n_in + extra
     pre_n = min(n - 1, max(0, round(predelay_ms * 0.001 * sr)))
-    inp = np.zeros_like(x)
-    if pre_n > 0:
-        inp[:, pre_n:] = x[:, : n - pre_n]
-    else:
-        inp[:] = x
+    inp = np.zeros((2, n), dtype=np.float32)
+    copy_len = min(n_in, n - pre_n)
+    if copy_len > 0:
+        inp[:, pre_n : pre_n + copy_len] = x[:, :copy_len]
 
     # Input diffusion via 2 cascaded allpasses
-    diff = _allpass1(_allpass1(inp, 830.0, sr), 2170.0, sr)
+    ap1 = _allpass1(inp, 830.0, sr)
+    assert isinstance(ap1, np.ndarray)
+    diff = _allpass1(ap1, 2170.0, sr)
+    assert isinstance(diff, np.ndarray)
     decay_s = float(np.clip(decay_s, 0.1, 18.0))
     damp_a = math.exp(-2.0 * math.pi * float(np.clip(damping_hz, 400.0, 18000.0)) / sr)
     out = np.zeros((2, n), dtype=np.float64)
@@ -303,12 +347,7 @@ def _fdn_reverb(
         g = float(np.clip(g, 0.05, 0.96))
         src = diff[k % 2].astype(np.float64)
         # Comb with 1-pole damping in feedback: y[n] = x[n-D] + g * lp(y[n-D])
-        a_poly = np.zeros(d_samp + 2, dtype=np.float64)
-        a_poly[0] = 1.0
-        a_poly[1] = -damp_a
-        a_poly[d_samp] = -g * (1.0 - damp_a)
-        b_poly = np.array([1.0, -damp_a], dtype=np.float64)
-        line = lfilter(b_poly, a_poly, src)
+        line = damped_fdn_comb_1d(src, d_samp, g, damp_a)
         if mod_depth > 1e-4:
             mod = 1.0 + 0.08 * mod_depth * np.sin(
                 2.0 * np.pi * (0.37 + 0.19 * k) * t_arr + k * 1.1
@@ -320,7 +359,12 @@ def _fdn_reverb(
         out[1] += line * pan
 
     out /= max(1.0, math.sqrt(float(len(line_delays_ms))))
-    return np.tanh(out * 0.85).astype(np.float32)
+    wet = np.tanh(out * 0.85).astype(np.float32)
+    if fade_out_ms > 0.0 and n > 1:
+        fade_n = min(n, max(2, round(fade_out_ms * 0.001 * sr)))
+        ramp = 0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fade_n, dtype=np.float32)))
+        wet[:, n - fade_n :] *= ramp[np.newaxis, :]
+    return wet
 
 
 def _pitch_shift_resample(x: np.ndarray, ratio: float) -> np.ndarray:
@@ -533,6 +577,8 @@ class SchallRaumFX:
     speed: float = 0.5
     mix: float = 0.45
     output_db: float = 0.0
+    preserve_tail: bool = False
+    tail_sec: float | None = None
 
     _SHIM_RATIOS: ClassVar[dict[str, float]] = {
         "down_oct": 0.5,
@@ -569,6 +615,9 @@ class SchallRaumFX:
             "shim_pitch", self.shim_pitch, tuple(self._SHIM_RATIOS.keys())
         )
         self.hold = bool(self.hold)
+        self.preserve_tail = bool(self.preserve_tail)
+        if self.tail_sec is not None:
+            self.tail_sec = _val_finite("tail_sec", self.tail_sec, 0.0, 16.0)
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -589,6 +638,8 @@ class SchallRaumFX:
             "width": {"type": "float", "min": 0.0, "max": 2.0, "default": 1.0},
             "mix": {"type": "float", "min": 0.0, "max": 1.0, "default": 0.45},
             "output_db": {"type": "float", "min": -24.0, "max": 12.0, "default": 0.0},
+            "preserve_tail": {"type": "bool", "default": False},
+            "tail_sec": {"type": "float", "min": 0.0, "max": 16.0, "default": None},
         }
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
@@ -604,6 +655,13 @@ class SchallRaumFX:
         damp_hz = 16000.0 * (0.06**self.damp)
         scale = 0.55 + 1.15 * self.room
         delays = tuple(d * scale for d in (23.3, 31.7, 41.1, 52.9, 63.7, 79.1))
+        if self.preserve_tail:
+            eff_tail_s = (
+                self.tail_sec if self.tail_sec is not None else min(decay_s, 16.0)
+            )
+            tail_n = round(float(np.clip(eff_tail_s, 0.0, 16.0)) * sr)
+        else:
+            tail_n = 0
         wet = _fdn_reverb(
             pre,
             sr,
@@ -613,6 +671,8 @@ class SchallRaumFX:
             mod_depth=self.mod,
             width=self.width,
             line_delays_ms=delays,
+            tail_samples=tail_n,
+            fade_out_ms=20.0,
         )
 
         if self.shimmer > 1e-4:
@@ -627,7 +687,7 @@ class SchallRaumFX:
             wet = wet + self.harm * 0.5 * excited
 
         if self.ring > 1e-4:
-            t = np.arange(x.shape[1], dtype=np.float32) / float(sr)
+            t = np.arange(wet.shape[1], dtype=np.float32) / float(sr)
             ring_f = 60.0 + 440.0 * self.color
             wet = (1.0 - 0.5 * self.ring) * wet + (0.5 * self.ring) * wet * np.sin(
                 2.0 * np.pi * ring_f * t
@@ -650,7 +710,12 @@ class SchallRaumFX:
         mid = 0.5 * (wet[0] + wet[1])
         side = 0.5 * (wet[0] - wet[1]) * self.width
         wet = np.stack([mid + side, mid - side], axis=0)
-        out = _blend(x, wet, self.mix)
+        dry_ref = (
+            np.pad(x, ((0, 0), (0, wet.shape[1] - x.shape[1])))
+            if wet.shape[1] > x.shape[1]
+            else x
+        )
+        out = _blend(dry_ref, wet, self.mix)
         return AudioBuffer(_sanitize(out.data * _db_to_lin(self.output_db)))
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
@@ -887,6 +952,8 @@ class TimezoneFX:
     swell: bool = False
     freeze: bool = False
     dive: bool = False
+    preserve_tail: bool = False
+    tail_sec: float | None = None
 
     def __post_init__(self) -> None:
         for nm in (
@@ -911,6 +978,9 @@ class TimezoneFX:
         self.swell = bool(self.swell)
         self.freeze = bool(self.freeze)
         self.dive = bool(self.dive)
+        self.preserve_tail = bool(self.preserve_tail)
+        if self.tail_sec is not None:
+            self.tail_sec = _val_finite("tail_sec", self.tail_sec, 0.0, 16.0)
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -932,6 +1002,8 @@ class TimezoneFX:
             "echo": {"type": "float", "min": 0.0, "max": 1.0, "default": 0.15},
             "width": {"type": "float", "min": 0.0, "max": 2.0, "default": 1.0},
             "mix": {"type": "float", "min": 0.0, "max": 1.0, "default": 0.45},
+            "preserve_tail": {"type": "bool", "default": False},
+            "tail_sec": {"type": "float", "min": 0.0, "max": 16.0, "default": None},
         }
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
@@ -961,6 +1033,13 @@ class TimezoneFX:
 
         # Morph across Plate (0.0) -> Hall (0.5) -> Cosmic (1.0), optionally drifting with travel
         m_eff = float(np.clip(self.morph + 0.2 * self.travel, 0.0, 1.0))
+        if self.preserve_tail:
+            eff_tail_s = (
+                self.tail_sec if self.tail_sec is not None else min(base_decay, 16.0)
+            )
+            tail_n = round(float(np.clip(eff_tail_s, 0.0, 16.0)) * sr)
+        else:
+            tail_n = 0
         plate = _fdn_reverb(
             inp,
             sr,
@@ -970,6 +1049,8 @@ class TimezoneFX:
             mod_depth=self.mod,
             width=self.width,
             line_delays_ms=(19.3, 23.7, 29.1, 34.9),
+            tail_samples=tail_n,
+            fade_out_ms=20.0,
         )
         cosmic = _fdn_reverb(
             inp,
@@ -980,6 +1061,8 @@ class TimezoneFX:
             mod_depth=self.mod * 1.4,
             width=self.width * 1.2,
             line_delays_ms=(47.1, 59.3, 71.9, 89.3, 107.1, 131.7),
+            tail_samples=tail_n,
+            fade_out_ms=20.0,
         )
         wet = (1.0 - m_eff) * plate + m_eff * cosmic
 
@@ -1013,18 +1096,21 @@ class TimezoneFX:
         wet = _tilt_eq(wet, (self.high - self.low) * 0.9, sr, pivot_hz=700.0)
 
         # DIVE: tape stop of the tail
+        out_n = wet.shape[1]
         if self.dive:
-            u = np.linspace(0.0, 1.0, n, dtype=np.float64)
-            idx = np.clip((u - 0.45 * u * u) * (n - 1), 0.0, n - 1.0)
+            u = np.linspace(0.0, 1.0, out_n, dtype=np.float64)
+            idx = np.clip((u - 0.45 * u * u) * (out_n - 1), 0.0, out_n - 1.0)
             i0 = np.floor(idx).astype(np.int64)
             wet = wet[:, i0] * (1.0 - 0.6 * u.astype(np.float32))
 
+        dry_ref = np.pad(x, ((0, 0), (0, out_n - n))) if out_n > n else x
+
         # BREATHE: tail ducks while input plays
         if self.breathe > 1e-4:
-            env = _lp1(np.max(np.abs(x), axis=0, keepdims=True), 12.0, sr)
+            env = _lp1(np.max(np.abs(dry_ref), axis=0, keepdims=True), 12.0, sr)
             wet = wet / (1.0 + env * 10.0 * self.breathe)
 
-        return _blend(x, wet, self.mix)
+        return _blend(dry_ref, wet, self.mix)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
         return self.process(buf)
@@ -1676,10 +1762,14 @@ class KarussellFX:
         t = np.arange(n, dtype=np.float64) / float(sr)
         wet = x.copy()
 
-        # 8-stage quadrature all-pass phaser (block-wise swept cutoff)
+        # 8-stage quadrature all-pass phaser (block-wise swept cutoff with state carry)
         if self.phaser > 1e-4:
             block = 256
             ph_out = np.zeros_like(x)
+            ap_states: list[list[np.ndarray | None]] = [
+                [None, None, None, None, None],
+                [None, None, None, None, None],
+            ]
             for start in range(0, n, block):
                 end = min(n, start + block)
                 tm = (start + end) * 0.5 / float(sr)
@@ -1690,10 +1780,19 @@ class KarussellFX:
                     fc = 180.0 * (22.0 ** (lfo * self.deptha))
                     seg = wet[ch, start:end]
                     ap = seg
-                    for _ in range(4):
-                        ap = _allpass1(ap, fc, sr)
+                    for st_idx in range(4):
+                        ap_res = _allpass1(
+                            ap, fc, sr, zi=ap_states[ch][st_idx], return_zf=True
+                        )
+                        assert isinstance(ap_res, tuple)
+                        ap, ap_states[ch][st_idx] = ap_res
+                    fb_res = _allpass1(
+                        ap, fc * 1.25, sr, zi=ap_states[ch][4], return_zf=True
+                    )
+                    assert isinstance(fb_res, tuple)
+                    ap_fb, ap_states[ch][4] = fb_res
                     ph_out[ch, start:end] = seg + self.phaser * (
-                        ap + 0.4 * self.feedback * _allpass1(ap, fc * 1.25, sr)
+                        ap + 0.4 * self.feedback * ap_fb
                     )
             wet = ph_out * 0.65
 

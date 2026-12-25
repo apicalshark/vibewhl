@@ -39,13 +39,19 @@ from vibewhl.instruments.aquanode_synths_ext import _biquad_bandpass_sos
 from vibewhl.instruments.downspout_physical_drums import _DownspoutBaseSynth, _mix_mono
 from vibewhl.instruments.protocol import ParameterSpec
 
+_POLY_SAW_WEIGHTS = np.array(
+    [((-1.0) ** (h + 1)) * (2.0 / math.pi) / float(h) for h in range(1, 13)],
+    dtype=np.float64,
+)
+_FLOOZY_WEIGHTS = _POLY_SAW_WEIGHTS * 0.65
+_FLOOZY_WEIGHTS[0] += 0.35
+
 
 def _poly_saw(phase: np.ndarray) -> np.ndarray:
-    """Band-softened sawtooth via 12-harmonic additive series."""
-    out = np.zeros_like(phase, dtype=np.float64)
-    for h in range(1, 13):
-        out += ((-1.0) ** (h + 1)) * np.sin(h * phase) / h
-    return out * (2.0 / math.pi)
+    """Band-softened sawtooth via 12-harmonic Chebyshev additive series."""
+    from vibewhl.core.dsp import synth_harmonic_series_from_phase
+
+    return synth_harmonic_series_from_phase(phase, _POLY_SAW_WEIGHTS).astype(np.float64)
 
 
 # ------------------------------------------------------------------ 1. BasilicoSynth
@@ -371,18 +377,22 @@ class FloozySynth(_DownspoutBaseSynth):
             cc_events=cc_events,
             tuning=tuning,
         )
+        from vibewhl.core.dsp import synth_harmonic_series_from_phase
+
         for s0, n_s, gate_s, f_hz, vel, pan, _mp in spans:
             t = np.arange(n_s, dtype=np.float64) / float(SAMPLE_RATE)
-            env = _adsr(n_s, gate_s, self.attack_s, 0.25, 0.82, self.release_s).astype(
-                np.float64
-            )
+            env = _adsr(n_s, gate_s, self.attack_s, 0.25, 0.82, self.release_s)
             wow = 1.0 + 0.008 * self.wow_depth * np.sin(2.0 * np.pi * 0.9 * t)
+            base_ph = 2.0 * np.pi * np.cumsum(f_hz * wow) / float(SAMPLE_RATE)
             for offset in (-1.0, 0.0, 1.0):
                 det = 2.0 ** ((offset * self.detune_cents) / 1200.0)
-                ph = 2.0 * np.pi * np.cumsum(f_hz * det * wow) / float(SAMPLE_RATE)
-                sig = (0.65 * _poly_saw(ph) + 0.35 * np.sin(ph)) * env
+                ph = base_ph * det
+                sig = synth_harmonic_series_from_phase(ph, _FLOOZY_WEIGHTS) * env
                 _mix_mono(
-                    out, s0, sig * vel * 0.28 * self.gain, pan=pan + offset * 0.35
+                    out,
+                    s0,
+                    sig * np.float32(vel * 0.28 * self.gain),
+                    pan=pan + offset * 0.35,
                 )
         out = _apply_liquid_lowpass(out, self.cutoff_hz, 0.22, poles=4)
         out = _apply_stereo_chorus(out, rate_hz=0.6, mix=0.45)
@@ -703,7 +713,7 @@ class MosaicSynth(_DownspoutBaseSynth):
                     if float(rng.random()) < self.scatter
                     else 1.0
                 )
-                gt = np.arange(tile_n, dtype=np.float64) / float(SAMPLE_RATE)
+                gt = (pos + np.arange(tile_n, dtype=np.float64)) / float(SAMPLE_RATE)
                 grain = (
                     np.sin(2.0 * np.pi * f_hz * ratio * gt)
                     + self.harmonic_tilt
@@ -1118,11 +1128,13 @@ class TrajectorySynth(_DownspoutBaseSynth):
             env = _adsr(n_s, gate_s, self.attack_s, 0.2, 0.8, self.release_s).astype(
                 np.float64
             )
-            vx = math.cos(self.angle_rad) * f_hz * self.speed
-            vy = math.sin(self.angle_rad) * f_hz * self.speed * (1.0 + 1.0 / self.sides)
-            px = 2.0 * np.abs(2.0 * ((vx * t) % 1.0) - 1.0) - 1.0
-            py = 2.0 * np.abs(2.0 * ((vy * t) % 1.0) - 1.0) - 1.0
-            theta = np.arctan2(py, px)
+            base_f = f_hz * self.speed
+            phase_off = 0.18 * math.sin(self.angle_rad)
+            ph_x = (base_f * t) % 1.0
+            ph_y = (base_f * t + phase_off) % 1.0
+            px = 2.0 * np.abs(2.0 * ph_x - 1.0) - 1.0
+            py = 2.0 * np.abs(2.0 * ph_y - 1.0) - 1.0
+            theta = np.arctan2(py, px) + self.angle_rad
             poly_r = np.cos(math.pi / self.sides) / np.maximum(
                 0.35,
                 np.cos((theta % (2.0 * math.pi / self.sides)) - math.pi / self.sides),
@@ -1216,14 +1228,34 @@ class TuneySynth(_DownspoutBaseSynth):
                 f_inst = f_hz * np.where(
                     arp_step == 1, 2.0 ** (self.arpeggio_semitones / 12.0), 1.0
                 )
-                ph = np.cumsum(f_inst / float(SAMPLE_RATE)) % 1.0
+                inc = np.clip(f_inst / float(SAMPLE_RATE), 1e-6, 0.45)
+                ph = np.cumsum(inc) % 1.0
             else:
+                inc = np.full(
+                    n_s,
+                    float(np.clip(f_hz / float(SAMPLE_RATE), 1e-6, 0.45)),
+                    dtype=np.float64,
+                )
                 ph = (f_hz * t) % 1.0
 
-            if self.waveform == "pulse25":
-                sig = np.where(ph < 0.25, 1.0, -1.0)
-            elif self.waveform == "pulse50":
-                sig = np.where(ph < 0.5, 1.0, -1.0)
+            def _blep_res(p_arr: np.ndarray, dt_arr: np.ndarray) -> np.ndarray:
+                res = np.zeros_like(p_arr)
+                m1 = p_arr < dt_arr
+                u1 = np.where(m1, p_arr / np.maximum(dt_arr, 1e-12), 0.0)
+                res = np.where(m1, u1 + u1 - u1 * u1 - 1.0, res)
+                m2 = p_arr > (1.0 - dt_arr)
+                u2 = np.where(m2, (p_arr - 1.0) / np.maximum(dt_arr, 1e-12), 0.0)
+                res = np.where(m2, u2 * u2 + u2 + u2 + 1.0, res)
+                return res
+
+            if self.waveform in ("pulse25", "pulse50"):
+                pw = 0.25 if self.waveform == "pulse25" else 0.5
+                sig = (
+                    np.where(ph < pw, 1.0, -1.0)
+                    + _blep_res(ph, inc)
+                    - _blep_res((ph - pw) % 1.0, inc)
+                    - (2.0 * pw - 1.0)
+                )
             elif self.waveform == "triangle":
                 sig = 2.0 * np.abs(2.0 * ph - 1.0) - 1.0
             else:

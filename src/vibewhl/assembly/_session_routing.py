@@ -1,6 +1,7 @@
 """Session mixin: _SessionRoutingMixin."""
 
 import re
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -9,7 +10,7 @@ from vibewhl.assembly._session_models import (
     ModulationRoute,
     _normalize_sends,
 )
-from vibewhl.core._dag import topological_sort_with_cycle
+from vibewhl.core._dag import topological_sort_with_cycle, topological_waves_with_cycle
 from vibewhl.core.modulation import (
     ModulatorRoute,
     evaluate_modulation_graph,
@@ -46,12 +47,18 @@ class _SessionRoutingMixin(_SessionMixinHost):
             return ("bus", raw)
         return None
 
-    def _render_order(
+    def _build_render_graph(
         self,
         tl: Timeline | None = None,
         entries: list[tuple[str | None, str | None, ModulationRoute]] | None = None,
-    ) -> list[tuple[str, str]]:
-        """Unified cycle-checked topological sort across Tracks, Buses, Sidechains, and Modulators."""
+    ) -> tuple[
+        list[tuple[str, str]],
+        dict[tuple[str, str], set[tuple[str, str]]],
+        dict[tuple[str, str], set[tuple[str, str]]],
+        Callable[[tuple[str, str]], int],
+        Callable[[tuple[str, str]], str],
+    ]:
+        """Build unified DAG across Tracks, Buses, Sidechains, and Modulators."""
         tl_eff = tl or self.timeline
         bus_names = list(self.buses)
         nodes: list[tuple[str, str]] = [
@@ -219,21 +226,52 @@ class _SessionRoutingMixin(_SessionMixinHost):
                 return 0
             return 2 if self.buses[name].is_aux else 1
 
-        result = topological_sort_with_cycle(nodes, adj, deps, priority=_priority)
-        if result.cycle is not None:
-            cycle_nodes = result.cycle
-            if all(k == "bus" for k, _ in cycle_nodes):
-                cycle_desc = " -> ".join(nm for _, nm in cycle_nodes)
-                raise ValueError(
-                    f"Bus routing cycle detected: {cycle_desc} "
-                    "(check Bus.output_bus and Bus.sends edges)"
-                )
-            cycle_desc = " -> ".join(_fmt_node(n) for n in cycle_nodes)
+        return nodes, adj, deps, _priority, _fmt_node
+
+    @staticmethod
+    def _raise_routing_cycle(
+        cycle_nodes: list[tuple[str, str]],
+        fmt_node: Callable[[tuple[str, str]], str],
+    ) -> None:
+        if all(k == "bus" for k, _ in cycle_nodes):
+            cycle_desc = " -> ".join(nm for _, nm in cycle_nodes)
             raise ValueError(
-                f"Routing cycle detected: {cycle_desc} "
-                "(check Track/Bus routing, SidechainRoute, and EnvelopeFollower triggers)"
+                f"Bus routing cycle detected: {cycle_desc} "
+                "(check Bus.output_bus and Bus.sends edges)"
             )
+        cycle_desc = " -> ".join(fmt_node(n) for n in cycle_nodes)
+        raise ValueError(
+            f"Routing cycle detected: {cycle_desc} "
+            "(check Track/Bus routing, SidechainRoute, and EnvelopeFollower triggers)"
+        )
+
+    def _render_order(
+        self,
+        tl: Timeline | None = None,
+        entries: list[tuple[str | None, str | None, ModulationRoute]] | None = None,
+    ) -> list[tuple[str, str]]:
+        """Unified cycle-checked topological sort across Tracks, Buses, Sidechains, and Modulators."""
+        nodes, adj, deps, priority, fmt_node = self._build_render_graph(
+            tl, entries=entries
+        )
+        result = topological_sort_with_cycle(nodes, adj, deps, priority=priority)
+        if result.cycle is not None:
+            self._raise_routing_cycle(result.cycle, fmt_node)
         return result.order
+
+    def _render_waves(
+        self,
+        tl: Timeline | None = None,
+        entries: list[tuple[str | None, str | None, ModulationRoute]] | None = None,
+    ) -> list[list[tuple[str, str]]]:
+        """Unified cycle-checked topological waves for parallel mix-graph execution."""
+        nodes, adj, deps, priority, fmt_node = self._build_render_graph(
+            tl, entries=entries
+        )
+        result = topological_waves_with_cycle(nodes, adj, deps, priority=priority)
+        if result.cycle is not None:
+            self._raise_routing_cycle(result.cycle, fmt_node)
+        return result.waves
 
     def _bus_order(
         self,

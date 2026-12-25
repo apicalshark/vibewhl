@@ -2,18 +2,107 @@
 
 from __future__ import annotations
 
+import math
 from typing import Annotated, Literal
 
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import (
+    _get_jit_kernel,
     oversample_pad_length,
     oversampled_process,
     safe_lfilter,
     validate_oversample,
 )
 from vibewhl.core.params import Param
+
+
+def _optical_detector_loop_impl(
+    blk_peak: np.ndarray,
+    att: float,
+    rel_fast: float,
+    rel_slow: float,
+    threshold_db: float,
+    slope: float,
+    ff_slope: float,
+    knee_db: float,
+) -> np.ndarray:
+    n_blocks = blk_peak.shape[0]
+    gain_db_blk = np.empty(n_blocks, dtype=np.float64)
+    env_fast = 0.0
+    env_slow = 0.0
+    prev_gain = 1.0
+    half_knee = knee_db * 0.5
+    inv_2knee = 1.0 / (2.0 * knee_db)
+    one_m_att = 1.0 - att
+    one_m_rf = 1.0 - rel_fast
+    one_m_rs = 1.0 - rel_slow
+    for i in range(n_blocks):
+        in_peak = float(blk_peak[i])
+        det = in_peak * prev_gain
+        if det > env_fast:
+            env_fast = att * env_fast + one_m_att * det
+        else:
+            env_fast = rel_fast * env_fast + one_m_rf * det
+        if det > env_slow:
+            env_slow = att * env_slow + one_m_att * det
+        else:
+            env_slow = rel_slow * env_slow + one_m_rs * det
+
+        env = 0.62 * env_fast + 0.38 * env_slow
+        lvl_db = 20.0 * math.log10(max(1e-12, env))
+        over = lvl_db - threshold_db
+        if over <= -half_knee:
+            target_gr = 0.0
+        elif over < half_knee:
+            d = over + half_knee
+            target_gr = -slope * d * d * inv_2knee
+        else:
+            target_gr = -slope * over
+
+        in_lvl_db = 20.0 * math.log10(max(1e-12, in_peak))
+        in_over = in_lvl_db - threshold_db
+        if in_over > -half_knee:
+            if in_over < half_knee:
+                d_in = in_over + half_knee
+                max_gr = -ff_slope * d_in * d_in * inv_2knee
+            else:
+                max_gr = -ff_slope * in_over
+            target_gr = max(target_gr, max_gr)
+
+        gain_db_blk[i] = target_gr
+        prev_gain = 10.0 ** (target_gr * 0.05)
+    return gain_db_blk
+
+
+def _maximizer_release_loop_impl(
+    req_gr: np.ndarray,
+    att_c: float,
+    fast_rel: float,
+    slow_rel: float,
+) -> np.ndarray:
+    n_blocks = req_gr.shape[0]
+    g_blk = np.empty(n_blocks, dtype=np.float32)
+    g_fast = 1.0
+    g_slow = 1.0
+    one_m_att = 1.0 - att_c
+    one_m_fast = 1.0 - fast_rel
+    one_m_slow = 1.0 - slow_rel
+    for i in range(n_blocks):
+        tgt = float(req_gr[i])
+        if tgt < g_fast:
+            g_fast = att_c * g_fast + one_m_att * tgt
+        else:
+            g_fast = fast_rel * g_fast + one_m_fast * tgt
+        if tgt < g_slow:
+            g_slow = att_c * g_slow + one_m_att * tgt
+        else:
+            g_slow = slow_rel * g_slow + one_m_slow * tgt
+        blended = 0.7 * g_fast + 0.3 * g_slow
+        g_blk[i] = np.float32(min(blended, tgt))
+    return g_blk
+
 
 OPTICAL_LEVELER_MODES: frozenset[str] = frozenset({"compress", "limit", "comp"})
 
@@ -88,19 +177,22 @@ def optical_leveler(
     if float(mix) <= 0.0:
         return AudioBuffer(buf.data.copy())
     n = buf.num_samples
-    dry = buf.data.astype(np.float64)
+    dry = np.ascontiguousarray(buf.data, dtype=np.float32)
 
-    x = dry.copy()
     det_x = (
-        sidechain.pad_or_trim(n).data.astype(np.float64) if sidechain is not None else x
+        np.ascontiguousarray(sidechain.pad_or_trim(n).data, dtype=np.float32)
+        if sidechain is not None
+        else dry
     )
     hop = 48  # 1 ms control blocks
     n_blocks = (n + hop - 1) // hop
     pad_len = n_blocks * hop - n
-    abs_sig = np.maximum(np.abs(det_x[0]), np.abs(det_x[1])).astype(np.float64)
+    abs_sig = np.maximum(np.abs(det_x[0]), np.abs(det_x[1]))
     if pad_len:
         abs_sig = np.pad(abs_sig, (0, pad_len))
-    blk_peak = abs_sig.reshape(n_blocks, hop).max(axis=1)
+    blk_peak = np.ascontiguousarray(
+        abs_sig.reshape(n_blocks, hop).max(axis=1), dtype=np.float64
+    )
 
     dt = hop / float(SAMPLE_RATE)
     eff_attack = float(attack_ms)
@@ -120,61 +212,34 @@ def optical_leveler(
     ff_slope = max(0.0, 1.0 - 1.0 / max(1.0, eff_ratio))
     knee_db = 4.0
 
-    env_fast = 0.0
-    env_slow = 0.0
-    smooth_gr_db = 0.0
-    prev_gain = 1.0
-    gain_db_blk = np.empty(n_blocks, dtype=np.float64)
+    detector_fn = _get_jit_kernel(_optical_detector_loop_impl)
+    gain_db_blk = detector_fn(
+        blk_peak,
+        att,
+        rel_fast,
+        rel_slow,
+        float(threshold_db),
+        slope,
+        ff_slope,
+        knee_db,
+    )
 
-    for i in range(n_blocks):
-        # Feedback detector: sidechain senses the *output* level from the
-        # previous block's gain, giving opto-style program-dependent action.
-        in_peak = float(blk_peak[i])
-        det = in_peak * prev_gain
-        if det > env_fast:
-            env_fast = att * env_fast + (1.0 - att) * det
-        else:
-            env_fast = rel_fast * env_fast + (1.0 - rel_fast) * det
-        if det > env_slow:
-            env_slow = att * env_slow + (1.0 - att) * det
-        else:
-            env_slow = rel_slow * env_slow + (1.0 - rel_slow) * det
-
-        # Two-stage release mix: fast component tracks quick dynamics while
-        # the slow capacitor holds a long program-dependent tail.
-        env = 0.62 * env_fast + 0.38 * env_slow
-        lvl_db = 20.0 * np.log10(max(env, 1e-12))
-        over = lvl_db - float(threshold_db)
-        if over <= -knee_db * 0.5:
-            target_gr = 0.0
-        elif over < knee_db * 0.5:
-            target_gr = -slope * ((over + knee_db * 0.5) ** 2) / (2.0 * knee_db)
-        else:
-            target_gr = -slope * over
-        in_over = 20.0 * np.log10(max(in_peak, 1e-12)) - float(threshold_db)
-        if in_over > -knee_db * 0.5:
-            if in_over < knee_db * 0.5:
-                max_gr = -ff_slope * ((in_over + knee_db * 0.5) ** 2) / (2.0 * knee_db)
-            else:
-                max_gr = -ff_slope * in_over
-            target_gr = max(target_gr, max_gr)
-        # Single smoothing stage only: the env followers above already ballistically
-        # smooth with att/rel taus. Cascading a second same-tau smoother here made
-        # the measured attack ~2x slower than labelled (Faust reference smooths once).
-        smooth_gr_db = float(target_gr)
-        gain_db_blk[i] = smooth_gr_db
-        prev_gain = 10.0 ** (smooth_gr_db / 20.0)
-
+    max_abs_gr_db = float(np.max(np.abs(gain_db_blk))) if n_blocks > 0 else 0.0
     centers = (np.arange(n_blocks, dtype=np.float64) + 0.5) * hop
     gain_db = np.interp(np.arange(n, dtype=np.float64), centers, gain_db_blk)
-    gain = np.power(10.0, (gain_db + float(makeup_db)) / 20.0)
-    x = x * gain[np.newaxis, :]
+    gain = np.power(10.0, (gain_db + float(makeup_db)) / 20.0).astype(
+        np.float32, copy=False
+    )
+    x = dry * gain[np.newaxis, :]
 
-    # Program-dependent subtle optical harmonic coloration (zero for silence).
-    if harmonics and abs(float(harmonics)) > 1e-9:
+    # Program-dependent subtle optical harmonic coloration (bypassed when harmonics
+    # are disabled or gain reduction is effectively zero).
+    if harmonics and abs(float(harmonics)) > 1e-9 and max_abs_gr_db > 1e-6:
         h = float(np.clip(harmonics, 0.0, 0.5))
         # Only colour where the opto cell is actively compressing.
-        gr_norm = np.clip(np.abs(gain_db) / 12.0, 0.0, 1.0)
+        gr_norm = np.clip(np.abs(gain_db) / 12.0, 0.0, 1.0).astype(
+            np.float32, copy=False
+        )
         pad = oversample_pad_length(n, factor)
         gr_padded = np.pad(gr_norm, (pad, pad), mode="reflect") if pad else gr_norm
         gr_x = np.arange(len(gr_padded), dtype=np.float64)
@@ -184,7 +249,7 @@ def optical_leveler(
         def _harmonics(sig: np.ndarray) -> np.ndarray:
             m_len = sig.shape[0]
             if factor == 1 or m_len == len(gr_padded):
-                gr_up = gr_padded.astype(np.float32, copy=False)
+                gr_up = gr_padded
             else:
                 gr_up = np.interp(
                     np.arange(m_len, dtype=np.float64) / float(factor),
@@ -200,11 +265,11 @@ def optical_leveler(
             )
 
         color = oversampled_process(
-            x.astype(np.float32, copy=False),
+            x,
             _harmonics,
             oversample=factor,
             frames_first=True,
-        ).astype(np.float64, copy=False)
+        )
         # Remove DC locally with a 10 Hz one-pole blocker (steady-state initialized);
         # a whole-buffer mean subtraction leaves constant DC on silent tails.
         a_dc = float(np.exp(-2.0 * np.pi * 10.0 / float(SAMPLE_RATE)))
@@ -216,14 +281,14 @@ def optical_leveler(
             axis=1,
             zi=zi[:, np.newaxis] * color[:, :1],
         )
-        color = color - lp_color
+        color = (color - lp_color).astype(np.float32, copy=False)
         x = x + color
 
-    m = float(np.clip(mix, 0.0, 1.0))
-    out = (1.0 - m) * dry + m * x
+    m = np.float32(np.clip(mix, 0.0, 1.0))
+    out = (np.float32(1.0) - m) * dry + m * x
     if not np.all(np.isfinite(out)):
         out = np.nan_to_num(out, nan=0.0, posinf=1.0, neginf=-1.0)
-    return AudioBuffer(out.astype(np.float32))
+    return AudioBuffer(np.ascontiguousarray(out, dtype=np.float32))
 
 
 MAXIMIZER_CHARACTERS: frozenset[str] = frozenset({"transparent", "punchy", "modern"})
@@ -320,21 +385,29 @@ def _maximizer_limit_core(
     """Stereo lookahead dual-stage release brickwall limiter core at sample rate ``sr``."""
     from scipy.ndimage import maximum_filter1d
 
-    n = x.shape[1]
+    x_f32 = np.asarray(x, dtype=np.float32)
+    n = x_f32.shape[1]
     if n == 0:
-        return x.copy()
+        return x_f32.copy()
     la_samples = max(1, round(float(np.clip(lookahead_ms, 0.5, 20.0)) * 1e-3 * sr))
 
-    al = np.abs(x[0])
-    ar = np.abs(x[1])
+    al = np.abs(x_f32[0])
+    ar = np.abs(x_f32[1])
     linked_abs = np.maximum(al, ar)
-    det_l = link * linked_abs + (1.0 - link) * al
-    det_r = link * linked_abs + (1.0 - link) * ar
 
-    # Centered lookahead peak window
+    # Centered lookahead peak window (single filter pass when fully stereo-linked)
     win = max(3, la_samples * 2 + 1)
-    peak_l = maximum_filter1d(det_l, size=min(n, win))
-    peak_r = maximum_filter1d(det_r, size=min(n, win))
+    win_clamped = min(n, win)
+    if link >= 1.0 - 1e-6:
+        peak_l = maximum_filter1d(linked_abs, size=win_clamped)
+        peak_r = peak_l
+    else:
+        link32 = np.float32(link)
+        one_m_link32 = np.float32(1.0 - link)
+        det_l = link32 * linked_abs + one_m_link32 * al
+        det_r = link32 * linked_abs + one_m_link32 * ar
+        peak_l = maximum_filter1d(det_l, size=win_clamped)
+        peak_r = maximum_filter1d(det_r, size=win_clamped)
 
     # Character-tuned dual-stage release constants
     rel_scale = {"transparent": 1.0, "punchy": 0.55, "modern": 0.75}[char]
@@ -347,40 +420,36 @@ def _maximizer_limit_core(
     slow_rel = float(np.exp(-dt / (eff_rel_ms * 2.2 * 1e-3)))
     att_c = float(np.exp(-dt / max(1e-5, la_samples / float(sr) * 0.5)))
 
-    out = np.empty_like(x)
-    centers = (np.arange(n_blocks, dtype=np.float64) + 0.5) * hop
-    idx_arr = np.arange(n, dtype=np.float64)
+    release_fn = _get_jit_kernel(_maximizer_release_loop_impl)
+
+    out = np.empty_like(x_f32)
+    centers = (np.arange(n_blocks, dtype=np.float32) + np.float32(0.5)) * np.float32(
+        hop
+    )
+    idx_arr = np.arange(n, dtype=np.float32)
+    ceil32 = np.float32(ceil_lin)
+    eps32 = np.float32(1e-12)
+    one32 = np.float32(1.0)
 
     gain_ch: np.ndarray | None = None
     for ch_idx, peak_ch in ((0, peak_l), (1, peak_r)):
-        if ch_idx == 1 and link >= 1.0 and gain_ch is not None:
-            inst_cap_1 = np.minimum(1.0, ceil_lin / np.maximum(np.abs(x[1]), 1e-12))
-            out[1] = x[1] * np.minimum(gain_ch, inst_cap_1)
+        if ch_idx == 1 and link >= 1.0 - 1e-6 and gain_ch is not None:
+            inst_cap_1 = np.minimum(one32, ceil32 / np.maximum(ar, eps32))
+            out[1] = x_f32[1] * np.minimum(gain_ch, inst_cap_1)
             continue
         p_pad = np.pad(peak_ch, (0, pad), mode="edge") if pad else peak_ch
         p_blk = p_pad.reshape(n_blocks, hop).max(axis=1)
-        req_gr = np.minimum(1.0, ceil_lin / np.maximum(p_blk, 1e-12))
+        req_gr = np.ascontiguousarray(
+            np.minimum(one32, ceil32 / np.maximum(p_blk, eps32)), dtype=np.float32
+        )
 
-        g_fast = 1.0
-        g_slow = 1.0
-        g_blk = np.empty(n_blocks, dtype=np.float64)
-        for i in range(n_blocks):
-            tgt = float(req_gr[i])
-            if tgt < g_fast:
-                g_fast = att_c * g_fast + (1.0 - att_c) * tgt
-            else:
-                g_fast = fast_rel * g_fast + (1.0 - fast_rel) * tgt
-            if tgt < g_slow:
-                g_slow = att_c * g_slow + (1.0 - att_c) * tgt
-            else:
-                g_slow = slow_rel * g_slow + (1.0 - slow_rel) * tgt
-            g_blk[i] = min(tgt, 0.7 * g_fast + 0.3 * g_slow)
-
-        gain_ch = np.interp(idx_arr, centers, g_blk)
+        g_blk = release_fn(req_gr, att_c, fast_rel, slow_rel)
+        gain_ch = np.interp(idx_arr, centers, g_blk).astype(np.float32, copy=False)
         # Hard instantaneous safety cap at the active processing rate
-        inst_cap = np.minimum(1.0, ceil_lin / np.maximum(np.abs(x[ch_idx]), 1e-12))
+        abs_ch = al if ch_idx == 0 else ar
+        inst_cap = np.minimum(one32, ceil32 / np.maximum(abs_ch, eps32))
         gain_ch = np.minimum(gain_ch, inst_cap)
-        out[ch_idx] = x[ch_idx] * gain_ch
+        out[ch_idx] = x_f32[ch_idx] * gain_ch
     return out
 
 
@@ -395,6 +464,7 @@ def adaptive_maximizer(
     transient_emphasis: float = 0.0,
     true_peak: bool = True,
     stereo_link: float = 1.0,
+    verify_true_peak: bool = True,
 ) -> AudioBuffer:
     """Lookahead adaptive brickwall maximizer with program-dependent dual-stage release."""
     from scipy import signal
@@ -408,10 +478,10 @@ def adaptive_maximizer(
         return AudioBuffer.silence(0)
 
     n = buf.num_samples
-    x = buf.data.astype(np.float64)
+    x = np.ascontiguousarray(buf.data, dtype=np.float32)
     drive_db = float(ceiling_db) - float(threshold_db)
     if drive_db > 0.0:
-        x = x * (10.0 ** (drive_db / 20.0))
+        x = x * np.float32(10.0 ** (drive_db / 20.0))
 
     ceil_lin = float(10.0 ** (float(ceiling_db) / 20.0))
 
@@ -419,13 +489,15 @@ def adaptive_maximizer(
     # so sharp attacks yield a positive crest while steady tones stay near zero.
     te = float(np.clip(transient_emphasis, 0.0, 1.0))
     if te > 1e-6:
-        abs_mono = np.maximum(np.abs(x[0]), np.abs(x[1]))
+        abs_mono = np.maximum(np.abs(x[0]), np.abs(x[1])).astype(np.float64)
         alpha_fast = float(1.0 - np.exp(-1.0 / max(1.0, 0.001 * SAMPLE_RATE)))
         alpha_slow = float(1.0 - np.exp(-1.0 / max(1.0, 0.025 * SAMPLE_RATE)))
         fast_env = signal.lfilter([alpha_fast], [1.0, -(1.0 - alpha_fast)], abs_mono)
         slow_env = signal.lfilter([alpha_slow], [1.0, -(1.0 - alpha_slow)], abs_mono)
         crest = np.clip((fast_env - slow_env) / np.maximum(slow_env, 1e-6), 0.0, 2.0)
-        x = x * (1.0 + 0.35 * te * crest)[np.newaxis, :]
+        x = (x * (1.0 + 0.35 * te * crest).astype(np.float32)[np.newaxis, :]).astype(
+            np.float32, copy=False
+        )
 
     link = float(np.clip(stereo_link, 0.0, 1.0))
 
@@ -438,9 +510,9 @@ def adaptive_maximizer(
         ceil_os = ceil_lin * float(10.0 ** (-0.05 / 20.0))
 
         def _os_limit(frames_os: np.ndarray) -> np.ndarray:
-            # frames_os is (N_os, 2) float32; convert to (2, N_os) float64
+            # frames_os is (N_os, 2) float32; keep oversampled buffer in float32
             limited_os = _maximizer_limit_core(
-                frames_os.T.astype(np.float64, copy=False),
+                frames_os.T,
                 sr=SAMPLE_RATE * os_factor,
                 ceil_lin=ceil_os,
                 release_ms=release_ms,
@@ -451,15 +523,16 @@ def adaptive_maximizer(
             return np.ascontiguousarray(limited_os.T, dtype=np.float32)
 
         out_f32 = oversampled_process(
-            x.astype(np.float32, copy=False),
+            x,
             _os_limit,
             oversample=os_factor,
             frames_first=True,
         )
         res = AudioBuffer(np.ascontiguousarray(out_f32, dtype=np.float32))
-        tp = measure_true_peak_dbtp(res, oversample=4, quality="VHQ")
-        if np.isfinite(tp) and tp > float(ceiling_db):
-            res = res.apply_gain_db((float(ceiling_db) - 0.01) - tp)
+        if verify_true_peak:
+            tp = measure_true_peak_dbtp(res, oversample=4, quality="VHQ")
+            if np.isfinite(tp) and tp > float(ceiling_db):
+                res = res.apply_gain_db((float(ceiling_db) - 0.01) - tp)
         return res
 
     out = _maximizer_limit_core(
@@ -471,4 +544,4 @@ def adaptive_maximizer(
         char=char,
         link=link,
     )
-    return AudioBuffer(out.astype(np.float32))
+    return AudioBuffer(np.ascontiguousarray(out, dtype=np.float32))

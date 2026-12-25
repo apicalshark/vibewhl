@@ -162,17 +162,9 @@ def _fractional_delay_1d(x: np.ndarray, delay_samples: np.ndarray) -> np.ndarray
 
 
 def _allpass_1d(x: np.ndarray, delay_samples: int, gain: float) -> np.ndarray:
-    from scipy.signal import lfilter
+    from vibewhl.core.dsp import schroeder_allpass_1d
 
-    d = max(1, int(delay_samples))
-    g = float(np.clip(gain, -0.95, 0.95))
-    b = np.zeros(d + 1, dtype=np.float64)
-    a = np.zeros(d + 1, dtype=np.float64)
-    b[0] = -g
-    b[d] = 1.0
-    a[0] = 1.0
-    a[d] = -g
-    return lfilter(b, a, x.astype(np.float64)).astype(np.float32)
+    return schroeder_allpass_1d(x, delay_samples, gain)
 
 
 def _pitch_shift_granular(

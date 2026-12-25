@@ -305,7 +305,7 @@ class AM20Synth(_AquanodeBaseSynth):
             )
             vel = float(note.velocity) / 127.0
             _mix_voice(
-                out, (raw * env * vel * 0.42 * self.output_gain).astype(np.float32), s0
+                out, (raw * env * vel * 0.21 * self.output_gain).astype(np.float32), s0
             )
         hp_q = 0.707 + 6.0 * (self.hp_resonance**1.5)
         out = _sosfilt(
@@ -432,7 +432,7 @@ class AquaVibrioSynth(_AquanodeBaseSynth):
             stereo = (
                 (stereo / math.sqrt(self.unison_voices) + sub[np.newaxis, :])
                 * env[np.newaxis, :]
-                * (vel * 0.32 * self.output_gain)
+                * (vel * 0.23 * self.output_gain)
             )
             _mix_voice(out, stereo.astype(np.float32), s0)
         out = _apply_liquid_lowpass(
@@ -753,7 +753,7 @@ class AdditiveKeysSynth(_AquanodeBaseSynth):
                 sig += amp * envs[band] * np.sin(2.0 * np.pi * freq * h * t)
             vel = float(note.velocity) / 127.0
             _mix_voice(
-                out, (sig * vel * 0.32 * self.output_gain).astype(np.float32), s0
+                out, (sig * vel * 0.27 * self.output_gain).astype(np.float32), s0
             )
         out = _apply_vowel_formants(
             out, self.vowel, resonance=3.5, mix=self.formant_mix
@@ -1418,7 +1418,24 @@ class GrowlSynth(_AquanodeBaseSynth):
                 2.0 * np.pi * freq * t + fm_idx * np.sin(2.0 * np.pi * (freq * 3.0) * t)
             )
             sub = np.sin(2.0 * np.pi * (freq * 0.5) * t) * 0.55
-            raw = np.tanh((carrier + sub) * self.drive)
+            pre = (carrier + sub).astype(np.float32)
+            if self.drive > 1.01:
+                from vibewhl.core.dsp import oversampled_process
+
+                drv = np.float32(self.drive)
+
+                def _sat_growl(x: np.ndarray, d: np.float32 = drv) -> np.ndarray:
+                    return np.tanh(x * d).astype(np.float32)
+
+                raw = oversampled_process(
+                    pre[np.newaxis, :],
+                    _sat_growl,
+                    oversample=4,
+                    sample_rate=SAMPLE_RATE,
+                    frames_first=True,
+                )[0].astype(np.float64)
+            else:
+                raw = np.tanh(pre * self.drive).astype(np.float64)
             env = _adsr(
                 n_len, gate, self.attack_s, self.decay_s, self.sustain, self.release_s
             )
@@ -1427,18 +1444,32 @@ class GrowlSynth(_AquanodeBaseSynth):
                 out, (raw * env * vel * 0.42 * self.output_gain).astype(np.float32), s0
             )
         out = _apply_vowel_formants(out, self.vowel, resonance=5.5, mix=0.75)
-        # 3-band OTT-style upward/downward squash
+        # 3-band OTT-style upward/downward squash (batched 4x oversampled tanh)
         if self.ott_depth > 1e-3 and total >= 16:
+            from vibewhl.core.dsp import oversampled_process
+
             low = _apply_liquid_lowpass(out, 220.0, 0.0, poles=2)
             high = _sosfilt(
                 _biquad_highpass_sos(2600.0, 0.707), out.astype(np.float64), axis=1
             ).astype(np.float32)
             mid = out - low - high
-            squashed = np.zeros_like(out)
+            gains = []
             for band in (low, mid, high):
                 rms = float(np.sqrt(np.mean(band.astype(np.float64) ** 2))) + 1e-5
-                gain = float(np.clip((0.18 / rms) ** 0.55, 0.4, 3.5))
-                squashed += np.tanh(band * gain) * 0.45
+                g = float(np.clip((0.18 / rms) ** 0.55, 0.4, 3.5))
+                gains.extend([g, g])
+            gains_arr = np.array(gains, dtype=np.float32)
+            stacked = np.vstack([low, mid, high]).astype(np.float32, copy=False)
+            sat_all = oversampled_process(
+                stacked,
+                lambda x: (
+                    np.tanh(x * gains_arr[np.newaxis, :]) * np.float32(0.45)
+                ).astype(np.float32),
+                oversample=4,
+                sample_rate=SAMPLE_RATE,
+                frames_first=True,
+            )
+            squashed = (sat_all[0:2] + sat_all[2:4] + sat_all[4:6]).astype(np.float32)
             out = ((1.0 - self.ott_depth) * out + self.ott_depth * squashed).astype(
                 np.float32
             )
@@ -1672,7 +1703,7 @@ class PhaseDistortSynth(_AquanodeBaseSynth):
             )
             vel = float(note.velocity) / 127.0
             _mix_voice(
-                out, (sig * env * vel * 0.44 * self.output_gain).astype(np.float32), s0
+                out, (sig * env * vel * 0.38 * self.output_gain).astype(np.float32), s0
             )
         return self._finalize(out, cc_events, tl, total)
 
@@ -2196,7 +2227,7 @@ class WavefoldSynth(_AquanodeBaseSynth):
             vel = float(note.velocity) / 127.0
             _mix_voice(
                 out,
-                (folded * env * vel * 0.45 * self.output_gain).astype(np.float32),
+                (folded * env * vel * 0.36 * self.output_gain).astype(np.float32),
                 s0,
             )
         out = _apply_liquid_lowpass(out, 3200.0, 0.2, poles=2)
@@ -2278,19 +2309,29 @@ class SyncOscSynth(_AquanodeBaseSynth):
         for note, s0, gate, n_len, freq in _render_note_spans(
             notes, tl, total, self.release_s
         ):
-            t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
-            master = np.remainder(freq * t, 1.0)
+            import soxr
+
+            os_factor = 4
+            os_sr = float(SAMPLE_RATE * os_factor)
+            n_os = n_len * os_factor
+            t_os = np.arange(n_os, dtype=np.float64) / os_sr
+            master = np.remainder(freq * t_os, 1.0)
             ratio_t = self.slave_ratio + self.sweep_amount * np.exp(
-                -t / self.sweep_decay_s
+                -t_os / self.sweep_decay_s
             )
             slave = np.remainder(master * ratio_t, 1.0)
-            sig = 2.0 * slave - 1.0
+            sig_os = (2.0 * slave - 1.0).astype(np.float32)
+            sig = soxr.resample(sig_os, int(os_sr), SAMPLE_RATE, quality="HQ")[
+                :n_len
+            ].astype(np.float64)
+            if sig.size < n_len:
+                sig = np.pad(sig, (0, n_len - sig.size))
             env = _adsr(
                 n_len, gate, self.attack_s, self.decay_s, self.sustain, self.release_s
             )
             vel = float(note.velocity) / 127.0
             _mix_voice(
-                out, (sig * env * vel * 0.42 * self.output_gain).astype(np.float32), s0
+                out, (sig * env * vel * 0.32 * self.output_gain).astype(np.float32), s0
             )
         out = _apply_liquid_lowpass(out, self.cutoff_hz, 0.25, poles=2)
         return self._finalize(out, cc_events, tl, total)
@@ -2414,7 +2455,7 @@ class WarpOscSynth(_AquanodeBaseSynth):
                     stereo
                     / math.sqrt(self.unison_voices)
                     * env[np.newaxis, :]
-                    * (vel * 0.4 * self.output_gain)
+                    * (vel * 0.34 * self.output_gain)
                 ).astype(np.float32),
                 s0,
             )
@@ -2619,7 +2660,7 @@ class SummerWindsSynth(_AquanodeBaseSynth):
             pan = float(rng.uniform(-0.65, 0.65))
             _mix_voice(
                 out,
-                (sig * vel * 0.38 * self.output_gain).astype(np.float32),
+                (sig * vel * 0.28 * self.output_gain).astype(np.float32),
                 s0,
                 pan=pan,
             )

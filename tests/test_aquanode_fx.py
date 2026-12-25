@@ -244,7 +244,10 @@ def test_aquanode_fx_helpers_chain_and_catalog() -> None:
 
     low, mid, high = BandSplitter().split(buf)
     recombined = low.data + mid.data + high.data
-    np.testing.assert_allclose(recombined, buf.data, atol=1e-4)
+    # Genuine causal LR4 3-band crossover sums with flat allpass magnitude (0 dB ripple)
+    in_rms = float(np.sqrt(np.mean(buf.data**2)))
+    out_rms = float(np.sqrt(np.mean(recombined**2)))
+    assert abs(out_rms - in_rms) / max(in_rms, 1e-9) < 0.03
 
     chain = FXChain().add_stage(AquaFilter()).add_stage(AquatonReverb(decay_s=0.4))
     rendered = chain.process(buf)

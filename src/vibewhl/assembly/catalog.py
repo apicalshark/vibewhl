@@ -9,6 +9,7 @@ upstream code does not declare them -- never invented.
 from __future__ import annotations
 
 import inspect
+import threading
 from dataclasses import dataclass
 from typing import Any, ClassVar, get_args
 
@@ -26,6 +27,29 @@ CATALOG_EFFECT_KINDS: tuple[str, ...] = (
     "track_chain_preset",
     "mastering_preset",
 )
+
+_CATALOG_CACHE_LOCK = threading.RLock()
+_EFFECT_CATALOG_CACHE: dict[tuple[bool, bool], dict[str, dict[str, Any]]] = {}
+_MIDI_FX_CATALOG_CACHE: dict[str, dict[str, Any]] | None = None
+
+
+def _clone_catalog_value(val: Any) -> Any:
+    if isinstance(val, dict):
+        return {k: _clone_catalog_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_clone_catalog_value(v) for v in val]
+    return val
+
+
+def clear_catalog_caches() -> None:
+    """Clear cached catalog snapshots for effects, MIDI FX, and instruments."""
+    global _MIDI_FX_CATALOG_CACHE
+    with _CATALOG_CACHE_LOCK:
+        _EFFECT_CATALOG_CACHE.clear()
+        _MIDI_FX_CATALOG_CACHE = None
+    from vibewhl.assembly.registry import get_instrument_registry
+
+    get_instrument_registry().invalidate_catalog_cache()
 
 
 def _matches(entry: dict[str, Any], query: str) -> bool:
@@ -224,6 +248,29 @@ def effect_catalog(
     include_deprecated: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Return structured metadata for every registered FXChain stage, studio chain builder, and standalone processor."""
+    cache_key = (bool(include_standalone), bool(include_deprecated))
+    with _CATALOG_CACHE_LOCK:
+        snapshot = _EFFECT_CATALOG_CACHE.get(cache_key)
+        if snapshot is None:
+            snapshot = _build_effect_catalog_snapshot(
+                include_standalone=cache_key[0],
+                include_deprecated=cache_key[1],
+            )
+            _EFFECT_CATALOG_CACHE[cache_key] = snapshot
+    if query:
+        return {
+            k: _clone_catalog_value(v)
+            for k, v in snapshot.items()
+            if _matches(v, query)
+        }
+    return {k: _clone_catalog_value(v) for k, v in snapshot.items()}
+
+
+def _build_effect_catalog_snapshot(
+    *,
+    include_standalone: bool = False,
+    include_deprecated: bool = False,
+) -> dict[str, dict[str, Any]]:
     from vibewhl.fx._stage_meta import ParallelFX
     from vibewhl.fx.amp_cab import cabinet_ir, guitar_amp
     from vibewhl.fx.aquanode_filters_eq import (
@@ -1011,13 +1058,27 @@ def effect_catalog(
         "render_parameters": [],
         "description": "Named mastering looks for Session.render(master_look=...).",
     }
-    if query:
-        entries = {k: v for k, v in entries.items() if _matches(v, query)}
     return entries
 
 
 def midi_fx_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     """Return structured metadata for every built-in fluent ``MidiFXChain`` stage builder."""
+    global _MIDI_FX_CATALOG_CACHE
+    with _CATALOG_CACHE_LOCK:
+        snapshot = _MIDI_FX_CATALOG_CACHE
+        if snapshot is None:
+            snapshot = _build_midi_fx_catalog_snapshot()
+            _MIDI_FX_CATALOG_CACHE = snapshot
+    if query:
+        return {
+            k: _clone_catalog_value(v)
+            for k, v in snapshot.items()
+            if _matches(v, query)
+        }
+    return {k: _clone_catalog_value(v) for k, v in snapshot.items()}
+
+
+def _build_midi_fx_catalog_snapshot() -> dict[str, dict[str, Any]]:
     from vibewhl.core.midi_fx import (
         ALLOWED_MIDI_FX_STAGES,
         ArpMode,
@@ -1398,8 +1459,6 @@ def midi_fx_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "description": doc[0] if doc else "",
         }
 
-    if query:
-        entries = {k: v for k, v in entries.items() if _matches(v, query)}
     return entries
 
 

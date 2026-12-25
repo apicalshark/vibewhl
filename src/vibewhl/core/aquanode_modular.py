@@ -401,6 +401,20 @@ class CurveCV:
         return out.astype(np.float32)
 
 
+def _slew_limiter_kernel(
+    arr: np.ndarray, a_up: float, a_dn: float, init_state: float
+) -> tuple[np.ndarray, float]:
+    n = arr.shape[0]
+    out = np.empty(n, dtype=np.float32)
+    y = init_state
+    for i in range(n):
+        x = arr[i]
+        coeff = a_up if x >= y else a_dn
+        y += coeff * (x - y)
+        out[i] = y
+    return out, y
+
+
 class SlewLimiter:
     """Asymmetric rise/fall portamento and slew-rate limiter for 1D CV signals."""
 
@@ -435,15 +449,17 @@ class SlewLimiter:
             if self.fall_s <= 1e-6
             else 1.0 - math.exp(-1.0 / (self.fall_s * self.sample_rate))
         )
-        out = np.empty(n, dtype=np.float64)
-        y = self._state
-        for i in range(n):
-            x = float(arr[i])
-            coeff = a_up if x >= y else a_dn
-            y += coeff * (x - y)
-            out[i] = y
-        self._state = y
-        return out.astype(np.float32)
+        from vibewhl.core.dsp import _get_jit_kernel
+
+        kernel = _get_jit_kernel(_slew_limiter_kernel)
+        out, y = kernel(
+            np.ascontiguousarray(arr, dtype=np.float64),
+            float(a_up),
+            float(a_dn),
+            float(self._state),
+        )
+        self._state = float(y)
+        return np.asarray(out, dtype=np.float32)
 
 
 class PitchQuantizer:
@@ -533,13 +549,8 @@ class SampleAndHold:
             edges = np.zeros(n, dtype=bool)
             edges[::period] = True
 
-        out = np.empty(n, dtype=np.float64)
-        held = float(src[0])
-        for i in range(n):
-            if edges[i]:
-                held = float(src[i])
-            out[i] = held
-        return out.astype(np.float32)
+        idx = np.maximum.accumulate(np.where(edges, np.arange(n, dtype=np.intp), 0))
+        return src[idx].astype(np.float32)
 
 
 class StateMorph:
@@ -634,43 +645,37 @@ class _FeedbackStabilizer:
         self._y_prev: np.ndarray | None = None
 
     def process(self, sig: np.ndarray) -> np.ndarray:
+        from scipy.signal import lfilter
+
         arr = np.nan_to_num(
             np.asarray(sig, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0
         )
         if arr.size == 0:
             return arr.astype(np.float32)
+
+        b = np.array([1.0, -1.0], dtype=np.float64)
+        a = np.array([1.0, -self.r], dtype=np.float64)
+        inv_ceil = 1.0 / self.ceiling
+
         if arr.ndim == 1:
             x_prev = 0.0 if self._x_prev is None else float(self._x_prev[0])
             y_prev = 0.0 if self._y_prev is None else float(self._y_prev[0])
-            out = np.empty_like(arr)
-            for i in range(arr.size):
-                x = float(arr[i])
-                y = x - x_prev + self.r * y_prev
-                x_prev = x
-                y_prev = y
-                out[i] = math.tanh(y / self.ceiling) * self.ceiling
-            self._x_prev = np.array([x_prev], dtype=np.float64)
-            self._y_prev = np.array([y_prev], dtype=np.float64)
-            return out.astype(np.float32)
+            zi = np.array([self.r * y_prev - x_prev], dtype=np.float64)
+            y, _ = lfilter(b, a, arr, zi=zi)
+            self._x_prev = np.array([float(arr[-1])], dtype=np.float64)
+            self._y_prev = np.array([float(y[-1])], dtype=np.float64)
+            return (np.tanh(y * inv_ceil) * self.ceiling).astype(np.float32)
 
-        ch, n = arr.shape
+        ch, _n = arr.shape
         if self._x_prev is None or self._x_prev.size != ch:
             self._x_prev = np.zeros(ch, dtype=np.float64)
             self._y_prev = np.zeros(ch, dtype=np.float64)
         assert self._y_prev is not None
-        out = np.empty_like(arr)
-        for c in range(ch):
-            xp = float(self._x_prev[c])
-            yp = float(self._y_prev[c])
-            for i in range(n):
-                x = float(arr[c, i])
-                y = x - xp + self.r * yp
-                xp = x
-                yp = y
-                out[c, i] = math.tanh(y / self.ceiling) * self.ceiling
-            self._x_prev[c] = xp
-            self._y_prev[c] = yp
-        return out.astype(np.float32)
+        zi = (self.r * self._y_prev - self._x_prev)[:, np.newaxis]
+        y, _ = lfilter(b, a, arr, axis=1, zi=zi)
+        self._x_prev = arr[:, -1].copy()
+        self._y_prev = y[:, -1].copy()
+        return (np.tanh(y * inv_ceil) * self.ceiling).astype(np.float32)
 
 
 class AquanodeModularPatch:

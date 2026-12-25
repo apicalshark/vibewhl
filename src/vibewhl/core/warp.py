@@ -717,26 +717,31 @@ _WARP_RUBBERBAND_PRESETS: dict[str, dict[str, str | bool]] = {
         "transient_mode": "crisp",
         "transient_detector": "percussive",
         "preserve_formants": False,
+        "high_quality": False,
     },
     "tones": {
         "transient_mode": "smooth",
         "transient_detector": "soft",
         "preserve_formants": True,
+        "high_quality": True,
     },
     "texture": {
         "transient_mode": "smooth",
         "transient_detector": "soft",
         "preserve_formants": False,
+        "high_quality": True,
     },
     "complex": {
         "transient_mode": "mixed",
         "transient_detector": "compound",
         "preserve_formants": False,
+        "high_quality": True,
     },
     "complex_pro": {
         "transient_mode": "mixed",
         "transient_detector": "compound",
         "preserve_formants": True,
+        "high_quality": True,
     },
 }
 
@@ -748,6 +753,7 @@ def _rubberband_process(
     mode: str = "complex",
     pitch_semitones: float = 0.0,
     preserve_formants: bool | None = None,
+    high_quality: bool | None = None,
     target_samples: int | None = None,
 ) -> np.ndarray | None:
     """Run bundled ``pedalboard.time_stretch`` (Rubber Band) using shared warp presets.
@@ -767,6 +773,9 @@ def _rubberband_process(
         if preserve_formants is not None
         else bool(preset["preserve_formants"])
     )
+    eff_high_quality = (
+        bool(high_quality) if high_quality is not None else bool(preset["high_quality"])
+    )
 
     stereo_in = np.ascontiguousarray(data, dtype=np.float32)
     try:
@@ -775,7 +784,7 @@ def _rubberband_process(
             samplerate=float(SAMPLE_RATE),
             stretch_factor=stretch_factor,
             pitch_shift_in_semitones=float(pitch_semitones),
-            high_quality=True,
+            high_quality=eff_high_quality,
             transient_mode=str(preset["transient_mode"]),
             transient_detector=str(preset["transient_detector"]),
             preserve_formants=eff_preserve_formants,
@@ -798,6 +807,7 @@ def time_stretch_buffer(
     *,
     mode: str = "complex",
     target_samples: int | None = None,
+    high_quality: bool | None = None,
 ) -> AudioBuffer:
     """Time-stretch ``buf`` using the selected elastic warp mode.
 
@@ -832,6 +842,7 @@ def time_stretch_buffer(
         buf.data,
         r,
         mode=warp_mode,
+        high_quality=high_quality,
         target_samples=dst_len,
     )
     if rb_out is not None:
@@ -897,6 +908,7 @@ def pitch_shift_buffer(
     detune_cents: float = 0.0,
     formant_shift: float | None = None,
     warp_mode: str = "complex",
+    high_quality: bool | None = None,
 ) -> AudioBuffer:
     """Duration-preserving stereo pitch shift with optional cepstral formant preservation.
 
@@ -935,6 +947,7 @@ def pitch_shift_buffer(
             mode=stretch_mode,
             pitch_semitones=total_semis,
             preserve_formants=preserve_formants_rb,
+            high_quality=high_quality,
             target_samples=n,
         )
         if rb_shifted is not None:
@@ -987,6 +1000,7 @@ def apply_warp_markers(
     *,
     mode: str = "complex",
     crossfade_samples: int = 256,
+    high_quality: bool | None = None,
 ) -> AudioBuffer:
     """Piecewise time-warp with Hann overlap-add crossfades across warp boundaries.
 
@@ -1037,7 +1051,13 @@ def apply_warp_markers(
             return AudioBuffer.silence(out_len)
         piece = AudioBuffer(buf.data[:, s0:s1].copy())
         rate = src_len / float(dst_len)
-        seg = time_stretch_buffer(piece, rate, mode=warp_mode, target_samples=dst_len)
+        seg = time_stretch_buffer(
+            piece,
+            rate,
+            mode=warp_mode,
+            target_samples=dst_len,
+            high_quality=high_quality,
+        )
         out = np.zeros((2, out_len), dtype=np.float32)
         out[:, d0:d1] = seg.data
         return AudioBuffer(out)
@@ -1109,7 +1129,11 @@ def apply_warp_markers(
             stretched = piece.data.astype(np.float64, copy=False)
         else:
             stretched = time_stretch_buffer(
-                piece, ext_rate, mode=warp_mode, target_samples=total_dst_len
+                piece,
+                ext_rate,
+                mode=warp_mode,
+                target_samples=total_dst_len,
+                high_quality=high_quality,
             ).data.astype(np.float64, copy=False)
         seg_data = stretched[:, ctx_l : ctx_l + ext_dst_len]
 

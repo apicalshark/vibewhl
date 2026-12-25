@@ -623,7 +623,7 @@ class _FXBuilders7Mixin(_FXChainMixinHost):
         *,
         delay_ms: float = 250.0,
         grain_ms: float = 60.0,
-        density: float = 12.0,
+        density: float = 34.0,
         pitch_semitones: float = 0.0,
         feedback: float = 0.4,
         spread: float = 0.7,

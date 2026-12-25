@@ -154,19 +154,18 @@ def _envelope_follow(
 def _allpass_notch_chain(
     x_ch: np.ndarray, lfo_hz: np.ndarray, stages: int, sr: int
 ) -> np.ndarray:
-    """Vectorized time-varying multi-stage phaser approximation via modulated notch/allpass."""
-    # Split into low/high sweep states and crossfade smoothly with LFO
-    f_lo = float(np.clip(np.min(lfo_hz), 60.0, 0.42 * sr))
-    f_hi = float(np.clip(np.max(lfo_hz), f_lo + 20.0, 0.44 * sr))
-    span = max(1e-6, f_hi - f_lo)
-    blend = np.clip((lfo_hz - f_lo) / span, 0.0, 1.0).astype(np.float32)
-    y_lo = x_ch.copy()
-    y_hi = x_ch.copy()
-    for s in range(stages):
-        ratio = 1.0 + 0.35 * s
-        y_lo = y_lo - 0.85 * _biquad_bp(y_lo, min(0.45 * sr, f_lo * ratio), 1.4, sr)
-        y_hi = y_hi - 0.85 * _biquad_bp(y_hi, min(0.45 * sr, f_hi * ratio), 1.4, sr)
-    return ((1.0 - blend) * y_lo + blend * y_hi).astype(np.float32)
+    """Per-sample time-varying cascaded 1st-order allpass phaser."""
+    from vibewhl.core.dsp import cascaded_allpass1_modulated
+
+    fc = np.clip(lfo_hz.astype(np.float64), 30.0, 0.44 * float(sr))
+    t_w = np.tan(math.pi * fc / float(sr))
+    a_coeffs = np.clip((t_w - 1.0) / (t_w + 1.0), -0.99, 0.99)
+    y_ap = cascaded_allpass1_modulated(
+        x_ch.astype(np.float64)[np.newaxis, :],
+        a_coeffs[np.newaxis, :],
+        max(1, int(stages)),
+    )[0]
+    return (0.5 * (x_ch.astype(np.float64) + y_ap)).astype(np.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -182,26 +181,45 @@ class ClipPreserve:
     knee: float = 0.35
     drive_db: float = 4.0
     mix: float = 1.0
+    oversample: int = 4
 
     def __post_init__(self) -> None:
+        from vibewhl.core.dsp import validate_oversample
+
         self.threshold_db = _validate_finite(
             "threshold_db", self.threshold_db, -36.0, 0.0
         )
         self.knee = _validate_finite("knee", self.knee, 0.0, 1.0)
         self.drive_db = _validate_finite("drive_db", self.drive_db, -12.0, 36.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
+        self.oversample = validate_oversample(self.oversample)
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
-        """Apply harmonic-preserving soft/hard clipping to ``buf``."""
+        """Apply harmonic-preserving oversampled soft/hard clipping to ``buf``."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
+        from vibewhl.core.dsp import oversampled_process
+
         dry = buf.data.astype(np.float32, copy=False)
-        thresh = 10.0 ** (self.threshold_db / 20.0)
-        drive = 10.0 ** (self.drive_db / 20.0)
-        x = dry * drive
-        hard = np.clip(x, -thresh, thresh)
-        soft = thresh * np.tanh(x / max(thresh, 1e-6))
-        wet = ((1.0 - self.knee) * hard + self.knee * soft).astype(np.float32)
+        thresh = np.float32(10.0 ** (self.threshold_db / 20.0))
+        inv_thresh = np.float32(1.0 / max(float(thresh), 1e-6))
+        drive = np.float32(10.0 ** (self.drive_db / 20.0))
+        knee = np.float32(self.knee)
+        one_m_knee = np.float32(1.0 - self.knee)
+
+        def _clip_stage(sig: np.ndarray) -> np.ndarray:
+            x = sig * drive
+            hard = np.clip(x, -thresh, thresh)
+            soft = thresh * np.tanh(x * inv_thresh)
+            return (one_m_knee * hard + knee * soft).astype(np.float32)
+
+        wet = oversampled_process(
+            dry,
+            _clip_stage,
+            oversample=self.oversample,
+            sample_rate=buf.sample_rate,
+            frames_first=True,
+        )
         return _blend(dry, wet, self.mix)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
@@ -216,22 +234,47 @@ class SplineFolder:
     folds: float = 2.0
     symmetry: float = 0.0
     mix: float = 1.0
+    oversample: int = 8
 
     def __post_init__(self) -> None:
+        from vibewhl.core.dsp import validate_oversample
+
         self.drive = _validate_finite("drive", self.drive, 0.25, 16.0)
         self.folds = _validate_finite("folds", self.folds, 0.5, 8.0)
         self.symmetry = _validate_finite("symmetry", self.symmetry, -0.5, 0.5)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
+        self.oversample = validate_oversample(self.oversample)
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
-        """Apply smooth cubic-spline triangle wavefolding."""
+        """Apply oversampled smooth cubic-spline triangle wavefolding with DC blocker."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
+        from scipy.signal import butter
+
+        from vibewhl.core.dsp import oversampled_process, safe_sosfilt
+
         dry = buf.data.astype(np.float32, copy=False)
-        x = dry.astype(np.float64) * self.drive + self.symmetry
-        # Triangle fold in [-1, 1] followed by smooth Hermite cubic shaping
-        tri = (2.0 / math.pi) * np.arcsin(np.sin(0.5 * math.pi * x * self.folds))
-        wet = (1.5 * tri - 0.5 * (tri**3)).astype(np.float32)
+        sr = buf.sample_rate
+        drv = float(self.drive)
+        sym = float(self.symmetry)
+        half_pi_folds = 0.5 * math.pi * float(self.folds)
+        two_over_pi = 2.0 / math.pi
+
+        def _fold_stage(sig: np.ndarray) -> np.ndarray:
+            x = sig.astype(np.float64) * drv + sym
+            tri = two_over_pi * np.arcsin(np.sin(half_pi_folds * x))
+            return (1.5 * tri - 0.5 * (tri**3)).astype(np.float32)
+
+        wet = oversampled_process(
+            dry,
+            _fold_stage,
+            oversample=self.oversample,
+            sample_rate=sr,
+            frames_first=True,
+        )
+        # 20 Hz 2nd-order Butterworth HPF DC blocker (removes symmetry/asymmetry DC)
+        dc_sos = butter(2, 20.0, btype="highpass", fs=float(sr), output="sos")
+        wet = safe_sosfilt(dc_sos, wet.astype(np.float64), axis=-1).astype(np.float32)
         return _blend(dry, wet, self.mix)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
@@ -285,25 +328,43 @@ class ClipFold:
     fold_blend: float = 0.5
     ceiling: float = 0.95
     mix: float = 1.0
+    oversample: int = 4
 
     def __post_init__(self) -> None:
+        from vibewhl.core.dsp import validate_oversample
+
         self.drive = _validate_finite("drive", self.drive, 0.25, 20.0)
         self.fold_blend = _validate_finite("fold_blend", self.fold_blend, 0.0, 1.0)
         self.ceiling = _validate_finite("ceiling", self.ceiling, 0.1, 1.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
+        self.oversample = validate_oversample(self.oversample)
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
-        """Blend soft clipping with sinusoidal wavefolding."""
+        """Blend oversampled soft clipping with sinusoidal wavefolding."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
+        from vibewhl.core.dsp import oversampled_process
+
         dry = buf.data.astype(np.float32, copy=False)
-        x = dry.astype(np.float64) * self.drive
-        clipped = np.tanh(x)
-        folded = np.sin(0.5 * math.pi * x)
-        wet = (
-            self.ceiling
-            * ((1.0 - self.fold_blend) * clipped + self.fold_blend * folded)
-        ).astype(np.float32)
+        drv = np.float32(self.drive)
+        fb = np.float32(self.fold_blend)
+        one_m_fb = np.float32(1.0 - self.fold_blend)
+        ceil = np.float32(self.ceiling)
+        half_pi = np.float32(0.5 * math.pi)
+
+        def _clipfold_stage(sig: np.ndarray) -> np.ndarray:
+            x = sig * drv
+            clipped = np.tanh(x)
+            folded = np.sin(half_pi * x)
+            return (ceil * (one_m_fb * clipped + fb * folded)).astype(np.float32)
+
+        wet = oversampled_process(
+            dry,
+            _clipfold_stage,
+            oversample=self.oversample,
+            sample_rate=buf.sample_rate,
+            frames_first=True,
+        )
         return _blend(dry, wet, self.mix)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
@@ -1104,20 +1165,29 @@ class VitaFX:
     phaser_mix: float = 0.25
     ott_amount: float = 0.4
     mix: float = 1.0
+    oversample: int = 4
 
     def __post_init__(self) -> None:
+        from vibewhl.core.dsp import validate_oversample
+
         self.drive = _validate_finite("drive", self.drive, 0.5, 10.0)
         self.chorus_mix = _validate_finite("chorus_mix", self.chorus_mix, 0.0, 1.0)
         self.phaser_mix = _validate_finite("phaser_mix", self.phaser_mix, 0.0, 1.0)
         self.ott_amount = _validate_finite("ott_amount", self.ott_amount, 0.0, 1.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
+        self.oversample = validate_oversample(self.oversample)
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         """Apply Vital-style multi-FX rack."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
-        cur = ClipFold(drive=self.drive, fold_blend=0.2, mix=0.65).process(buf)
+        cur = ClipFold(
+            drive=self.drive,
+            fold_blend=0.2,
+            mix=0.65,
+            oversample=self.oversample,
+        ).process(buf)
         if self.chorus_mix > 0.0:
             cur = LiquidChorus(mix=self.chorus_mix).process(cur)
         if self.phaser_mix > 0.0:
@@ -1442,19 +1512,27 @@ class BandSplitter:
         )
 
     def split(self, buf: AudioBuffer) -> tuple[AudioBuffer, AudioBuffer, AudioBuffer]:
-        """Split ``buf`` into ``(low, mid, high)`` stereo ``AudioBuffer`` bands."""
+        """Split ``buf`` into phase-aligned LR4 ``(low, mid, high)`` stereo bands."""
         if buf.num_samples == 0:
             z = AudioBuffer.silence(0)
             return z, z, z
-        x = buf.data.astype(np.float32, copy=False)
-        sr = buf.sample_rate
-        low = _one_pole_lp(
-            _one_pole_lp(x, self.low_crossover_hz, sr), self.low_crossover_hz, sr
+        from vibewhl.core.dsp import safe_sosfilt
+        from vibewhl.fx._master_dsp import (
+            _lr4_hp_sos,
+            _lr4_lp_allpass_sos,
+            _lr4_lp_sos,
         )
-        rest = x - low
-        hi_fc = max(self.high_crossover_hz, self.low_crossover_hz + 50.0)
-        mid = _one_pole_lp(_one_pole_lp(rest, hi_fc, sr), hi_fc, sr)
-        high = rest - mid
+
+        x = buf.data.astype(np.float64, copy=False)
+        sr = int(buf.sample_rate)
+        lo_fc = float(np.clip(self.low_crossover_hz, 20.0, 0.44 * sr))
+        hi_fc = float(
+            np.clip(max(self.high_crossover_hz, lo_fc + 50.0), lo_fc + 20.0, 0.45 * sr)
+        )
+        low = safe_sosfilt(_lr4_lp_allpass_sos(lo_fc, hi_fc, sr), x, axis=1)
+        hp_lo = safe_sosfilt(_lr4_hp_sos(lo_fc, sr), x, axis=1)
+        mid = safe_sosfilt(_lr4_lp_sos(hi_fc, sr), hp_lo, axis=1)
+        high = safe_sosfilt(_lr4_hp_sos(hi_fc, sr), hp_lo, axis=1)
         return (
             AudioBuffer(_sanitize_stereo(low)),
             AudioBuffer(_sanitize_stereo(mid)),
@@ -1543,51 +1621,101 @@ class LivePitchFormant:
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
-        """Independently shift pitch and spectral formant envelope."""
+        """Independently shift pitch (STFT phase vocoder) and formant (real cepstrum)."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
+        from vibewhl.core.dsp import istft_stereo_f32, stft_stereo_f32
+
         dry = buf.data.astype(np.float32, copy=False)
+        sr = buf.sample_rate
         n = buf.num_samples
         p_ratio = 2.0 ** (self.pitch_semitones / 12.0)
         f_ratio = 2.0 ** (self.formant_semitones / 12.0)
-        # Pitch shift via overlap-add granular resampling
-        grain = min(1024, max(128, 1 << int(math.log2(max(128, n // 4)))))
-        hop = grain // 4
-        win = np.hanning(grain).astype(np.float64)
-        pitched = np.zeros_like(dry, dtype=np.float64)
-        norm = np.zeros(n, dtype=np.float64)
-        pos = 0
-        while pos < n:
-            end = min(n, pos + grain)
-            length = end - pos
-            src_idx = np.clip(
-                pos + np.arange(length, dtype=np.float64) * p_ratio, 0.0, float(n - 1)
+
+        # 1. STFT phase-vocoder pitch shift (time-stretch by p_ratio, then resample back to n)
+        if abs(self.pitch_semitones) > 1e-3 and n >= 16:
+            n_fft = min(1024, max(64, 1 << int(math.log2(max(64, n)))))
+            hop_a = max(16, n_fft // 4)
+            spec, fft = stft_stereo_f32(dry, n_fft, hop_a)
+            n_frames_in = spec.shape[1]
+            n_frames_out = max(1, round(n_frames_in * p_ratio))
+            omega = (
+                2.0
+                * math.pi
+                * np.arange(fft // 2 + 1, dtype=np.float32)
+                * float(hop_a)
+                / float(fft)
             )
-            i0 = np.floor(src_idx).astype(np.int64)
-            i1 = np.minimum(i0 + 1, n - 1)
-            f = src_idx - i0
-            w = win[:length]
-            for ch in range(2):
-                pitched[ch, pos:end] += ((1.0 - f) * dry[ch, i0] + f * dry[ch, i1]) * w
-            norm[pos:end] += w
-            pos += hop
-        pitched /= np.maximum(norm, 1e-6)[np.newaxis, :]
-        # Independent formant shift via spectral envelope warping
-        if abs(self.formant_semitones) > 1e-3:
-            n_fft = 1 << math.ceil(math.log2(max(64, n)))
-            bins = np.arange(n_fft // 2 + 1, dtype=np.float64)
-            warped_bins = np.clip(bins / f_ratio, 0.0, float(bins[-1]))
-            wet = np.zeros_like(dry, dtype=np.float32)
-            for ch in range(2):
-                spec = np.fft.rfft(pitched[ch], n=n_fft)
-                mag = np.abs(spec)
-                warped_mag = np.interp(warped_bins, bins, mag)
-                # Blend warped envelope smoothly onto original phase
-                wet[ch] = np.fft.irfft(
-                    warped_mag * np.exp(1j * np.angle(spec)), n=n_fft
-                )[:n].astype(np.float32)
+            t_in = np.arange(n_frames_out, dtype=np.float64) / p_ratio
+            i0 = np.minimum(n_frames_in - 1, np.floor(t_in).astype(np.intp))
+            i1 = np.minimum(n_frames_in - 1, i0 + 1)
+            frac = (t_in - i0).astype(np.float32)[np.newaxis, :, np.newaxis]
+            mags = np.abs(spec)
+            angles = np.angle(spec)
+            out_mag = (np.float32(1.0) - frac) * mags[:, i0, :] + frac * mags[:, i1, :]
+            dphi = (
+                angles[:, i1, :] - angles[:, i0, :] - omega[np.newaxis, np.newaxis, :]
+            )
+            dphi = (
+                (dphi + np.float32(math.pi)) % np.float32(2.0 * math.pi)
+            ) - np.float32(math.pi)
+            phase_acc = angles[:, 0:1, :].astype(np.float64) + np.cumsum(
+                (omega[np.newaxis, np.newaxis, :] + dphi).astype(np.float64), axis=1
+            )
+            phase_f32 = phase_acc.astype(np.float32)
+            out_spec = (out_mag * (np.cos(phase_f32) + 1j * np.sin(phase_f32))).astype(
+                np.complex64
+            )
+            stretched_len = max(2, round(n * p_ratio))
+            stretched = istft_stereo_f32(out_spec, stretched_len, fft, hop_a)
+            # Resample stretched (length ~ n * p_ratio) back to n samples
+            import soxr
+
+            resampled = soxr.resample(
+                stretched.T,
+                in_rate=float(stretched_len),
+                out_rate=float(n),
+                quality="HQ",
+            ).T.astype(np.float32)
+            if resampled.shape[1] >= n:
+                pitched = resampled[:, :n]
+            else:
+                pitched = np.pad(
+                    resampled, ((0, 0), (0, n - resampled.shape[1])), mode="constant"
+                )
         else:
-            wet = pitched.astype(np.float32)
+            pitched = dry
+
+        # 2. Frame-wise real-cepstrum formant envelope warping
+        if abs(self.formant_semitones) > 1e-3 and n >= 16:
+            n_fft = min(1024, max(64, 1 << int(math.log2(max(64, n)))))
+            hop_f = max(16, n_fft // 4)
+            spec, fft = stft_stereo_f32(pitched, n_fft, hop_f)
+            n_bins = spec.shape[2]
+            mag = np.abs(spec).astype(np.float64)
+            log_mag = np.log(np.maximum(mag, 1e-7))
+            ceps = np.fft.irfft(log_mag, n=fft, axis=-1)
+            q_cut = max(8, min(fft // 8, round(sr / 700.0)))
+            lifter = np.zeros(fft, dtype=np.float64)
+            lifter[0] = 1.0
+            lifter[1:q_cut] = 1.0
+            lifter[fft - q_cut + 1 :] = 1.0
+            if q_cut < fft // 2:
+                lifter[q_cut] = 0.5
+                lifter[fft - q_cut] = 0.5
+            env_log = np.fft.rfft(
+                ceps * lifter[np.newaxis, np.newaxis, :], n=fft, axis=-1
+            ).real
+            bins = np.arange(n_bins, dtype=np.float64)
+            warped_bins = np.clip(bins / f_ratio, 0.0, float(n_bins - 1))
+            warped_env = np.empty_like(env_log)
+            for ch in range(2):
+                for fr in range(spec.shape[1]):
+                    warped_env[ch, fr] = np.interp(warped_bins, bins, env_log[ch, fr])
+            gain = np.exp(np.clip(warped_env - env_log, -3.0, 3.0)).astype(np.float32)
+            wet = istft_stereo_f32((spec * gain).astype(np.complex64), n, fft, hop_f)
+        else:
+            wet = pitched.astype(np.float32, copy=False)
         return _blend(dry, wet, self.mix)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:

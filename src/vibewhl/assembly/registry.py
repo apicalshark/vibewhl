@@ -19,6 +19,7 @@ bounds.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping
 from typing import Any
 
@@ -587,8 +588,32 @@ def _matches(entry: dict[str, Any], query: str) -> bool:
     return q in hay
 
 
+def _clone_catalog_value(val: Any) -> Any:
+    if isinstance(val, dict):
+        return {k: _clone_catalog_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_clone_catalog_value(v) for v in val]
+    return val
+
+
 class InstrumentRegistry:
     """Unified index aggregating all nine sound registries and all built-in generators."""
+
+    def __init__(self) -> None:
+        self._catalog_lock = threading.RLock()
+        self._catalog_version: int = 0
+        self._catalog_cache: tuple[int, dict[str, dict[str, Any]]] | None = None
+
+    @property
+    def catalog_version(self) -> int:
+        """Monotonic version counter incremented whenever the catalog cache is invalidated."""
+        return self._catalog_version
+
+    def invalidate_catalog_cache(self) -> None:
+        """Invalidate cached instrument catalog snapshots and bump the registry version."""
+        with self._catalog_lock:
+            self._catalog_version += 1
+            self._catalog_cache = None
 
     def list_registries(self) -> dict[str, Any]:
         """Return a mapping of all nine underlying sound registries."""
@@ -673,6 +698,23 @@ class InstrumentRegistry:
 
     def to_catalog(self, query: str | None = None) -> dict[str, dict[str, Any]]:
         """Build the unified metadata catalog for every instrument and sound generator."""
+        with self._catalog_lock:
+            cached = self._catalog_cache
+            if cached is None or cached[0] != self._catalog_version:
+                snapshot = self._build_unfiltered_catalog()
+                self._catalog_cache = (self._catalog_version, snapshot)
+            else:
+                snapshot = cached[1]
+        if query:
+            return {
+                k: _clone_catalog_value(v)
+                for k, v in snapshot.items()
+                if _matches(v, query)
+            }
+        return {k: _clone_catalog_value(v) for k, v in snapshot.items()}
+
+    def _build_unfiltered_catalog(self) -> dict[str, dict[str, Any]]:
+        """Build the unfiltered instrument catalog snapshot."""
         from vibewhl.assets import (
             SFZ_BANK_REGISTRY,
             SOUNDFONT_REGISTRY,
@@ -3187,7 +3229,11 @@ class InstrumentRegistry:
             "default_bol": TABLA_BOLS,
         }
         for aq_name, aq_cls, aq_cat, aq_tags, aq_presets, aq_desc in aquanode_specs:
-            aq_pspecs = aq_cls().parameter_specs()
+            aq_pspecs = (
+                aq_cls.default_parameter_specs()
+                if hasattr(aq_cls, "default_parameter_specs")
+                else aq_cls().parameter_specs()
+            )
             engine_choices = dict(_aq_extra_choices)
             engine_ranges = dict(_aq_extra_ranges)
             if aq_name == "TuneySynth":
@@ -3275,8 +3321,6 @@ class InstrumentRegistry:
             }
         for key, entry in entries.items():
             entry["capability_details"] = dict(_ENGINE_CAPABILITY_DETAILS.get(key, {}))
-        if query:
-            entries = {k: v for k, v in entries.items() if _matches(v, query)}
         return entries
 
     def get(self, name: str) -> dict[str, Any]:
