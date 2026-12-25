@@ -546,6 +546,7 @@ def _master_bus_with_true_peak(
     lufs_measure_samples: int | None = None,
     limiter_backend: Literal["brickwall", "maximizer"] = "brickwall",
     maximizer_character: Literal["transparent", "punchy", "modern"] = "transparent",
+    require_8x_true_peak: bool = False,
 ) -> tuple[AudioBuffer, float | None]:
     """Master `buf` and also return the final verified true peak in dBTP (or None for silence)."""
     from vibewhl.fx.chain import FXChain
@@ -1032,7 +1033,7 @@ def _master_bus_with_true_peak(
         logger.debug("%s", msg)
         if warn_on_tolerance_miss:
             warnings.warn(msg, UserWarning, stacklevel=warning_stacklevel)
-    if not final_tp_is_8x:
+    if require_8x_true_peak and not final_tp_is_8x:
         final_tp = measure_true_peak_dbtp(best_buf, oversample=8, quality="VHQ")
     return best_buf, float(final_tp)
 
@@ -1192,6 +1193,7 @@ class MasterPipeline:
                 lufs_measure_samples=lufs_measure_samples,
                 limiter_backend=self.limiter_backend,
                 maximizer_character=self.maximizer_character,
+                require_8x_true_peak=True,
             )
         elif effective_master_chain is not None:
             assert master_bus_fn is not None
@@ -1274,6 +1276,7 @@ class MasterPipeline:
                                 lufs_measure_samples=lufs_measure_samples,
                                 limiter_backend=self.limiter_backend,
                                 maximizer_character=self.maximizer_character,
+                                require_8x_true_peak=True,
                             )
                             tail_changed = work.num_samples != total
                             work = work.pad_or_trim(total)
