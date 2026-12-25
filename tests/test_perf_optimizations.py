@@ -581,3 +581,37 @@ def test_freeze_file_hash_cache_and_audio_buffer_memoized_sha256(
     sess.render(tmp_path / "frozen_out", bypass_mastering=True)
     # Computed once during Session.validate(), reused in _render_mix_graph_impl()
     assert fp_calls == 1
+
+
+def test_4x_streaming_expressive_lanes_chords_pan_modxy_and_multispans() -> None:
+    """Streaming 4x monophonic voice lanes handle chords, pan, mod_x/mod_y, and multi-span lanes deterministically."""
+    from vibewhl.core.timeline import Timeline
+    from vibewhl.instruments.parameterized_synths import FMSynth, SubtractiveSynth
+
+    tl = Timeline(bpm=120.0)
+    notes = [
+        # Plain chord + panned notes + mod_x/mod_y expression + multi-span gap
+        NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100, pan=-0.6),
+        NoteEvent(pitch=64, start_beat=0.0, duration_beats=0.5, velocity=95, pan=0.6),
+        NoteEvent(
+            pitch=67,
+            start_beat=0.0,
+            duration_beats=0.5,
+            velocity=90,
+            mod_x=0.8,
+            mod_y=0.3,
+        ),
+        NoteEvent(pitch=72, start_beat=2.5, duration_beats=0.5, velocity=105, pan=0.0),
+    ]
+    for inst in (
+        SubtractiveSynth(preset="analog_bass", oversample=4),
+        FMSynth(preset="epiano", oversample=4),
+    ):
+        b1 = inst.render(notes, timeline=tl, duration_beats=3.5, tail_seconds=0.3)
+        b2 = inst.render(notes, timeline=tl, duration_beats=3.5, tail_seconds=0.3)
+        assert b1.data.dtype == np.float32
+        assert np.all(np.isfinite(b1.data))
+        assert np.array_equal(b1.data, b2.data)
+        assert float(np.max(np.abs(b1.data))) > 0.01
+        # Panned chord produces distinct L/R channels
+        assert not np.allclose(b1.data[0], b1.data[1])

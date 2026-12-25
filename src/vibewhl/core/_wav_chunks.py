@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import struct
+import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from vibewhl.core._archive_security import parse_xml_bytes_safe
 from vibewhl.core.errors import ParameterValidationError
+
+_MAX_IXML_BYTES = 2 * 1024 * 1024  # 2 MiB safety cap for iXML RIFF chunks
 
 
 @dataclass(frozen=True)
@@ -112,6 +116,124 @@ class SamplerLoop:
                 value=self.midi_unity_note,
                 valid_range="[0, 127]",
             )
+
+
+@dataclass(frozen=True)
+class IxmlMetadata:
+    """Broadcast Wave iXML (v2.1) chunk metadata for film, TV, and field recording."""
+
+    project: str = ""
+    scene: str = ""
+    take: str = ""
+    tape: str = ""
+    note: str = ""
+    circled: bool = False
+    wild_track: bool = False
+    file_uid: str = ""
+    ubits: str = ""
+    timecode_rate: str = ""
+    timecode_flag: str = ""
+    track_names: tuple[str, ...] = ()
+    speed_note: str = ""
+    extra: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.track_names, tuple):
+            object.__setattr__(self, "track_names", tuple(self.track_names))
+        if not isinstance(self.extra, tuple):
+            object.__setattr__(self, "extra", tuple(self.extra))
+        for field_name in (
+            "project",
+            "scene",
+            "take",
+            "tape",
+            "note",
+            "file_uid",
+            "ubits",
+            "timecode_rate",
+            "timecode_flag",
+            "speed_note",
+        ):
+            val = getattr(self, field_name)
+            if not isinstance(val, str):
+                raise ParameterValidationError(
+                    f"IxmlMetadata.{field_name} must be a str, got {type(val).__name__}",
+                    parameter=f"IxmlMetadata.{field_name}",
+                    value=val,
+                )
+        for idx, tname in enumerate(self.track_names):
+            if not isinstance(tname, str):
+                raise ParameterValidationError(
+                    f"IxmlMetadata.track_names[{idx}] must be a str, got {type(tname).__name__}",
+                    parameter="IxmlMetadata.track_names",
+                    value=tname,
+                )
+
+
+def build_ixml_chunk(ixml: IxmlMetadata) -> bytes:
+    """Serialize ``IxmlMetadata`` into a valid RIFF ``iXML`` chunk with even-byte padding."""
+    root = ET.Element("BWFXML")
+    ver = ET.SubElement(root, "IXML_VERSION")
+    ver.text = "2.1"
+
+    simple_fields: tuple[tuple[str, str], ...] = (
+        ("PROJECT", ixml.project),
+        ("SCENE", ixml.scene),
+        ("TAKE", ixml.take),
+        ("TAPE", ixml.tape),
+        ("NOTE", ixml.note),
+        ("FILE_UID", ixml.file_uid),
+        ("UBITS", ixml.ubits),
+    )
+    for tag, value in simple_fields:
+        if value:
+            el = ET.SubElement(root, tag)
+            el.text = value
+
+    if ixml.circled:
+        el = ET.SubElement(root, "CIRCLED")
+        el.text = "TRUE"
+    if ixml.wild_track:
+        el = ET.SubElement(root, "WILD_TRACK")
+        el.text = "TRUE"
+
+    if ixml.timecode_rate or ixml.timecode_flag or ixml.speed_note:
+        speed = ET.SubElement(root, "SPEED")
+        if ixml.timecode_rate:
+            el = ET.SubElement(speed, "TIMECODE_RATE")
+            el.text = ixml.timecode_rate
+        if ixml.timecode_flag:
+            el = ET.SubElement(speed, "TIMECODE_FLAG")
+            el.text = ixml.timecode_flag
+        if ixml.speed_note:
+            el = ET.SubElement(speed, "NOTE")
+            el.text = ixml.speed_note
+
+    if ixml.track_names:
+        tlist = ET.SubElement(root, "TRACK_LIST")
+        tcount = ET.SubElement(tlist, "TRACK_COUNT")
+        tcount.text = str(len(ixml.track_names))
+        for idx, tname in enumerate(ixml.track_names, start=1):
+            trk = ET.SubElement(tlist, "TRACK")
+            ch_idx = ET.SubElement(trk, "CHANNEL_INDEX")
+            ch_idx.text = str(idx)
+            name_el = ET.SubElement(trk, "NAME")
+            name_el.text = tname
+
+    if ixml.extra:
+        user_el = ET.SubElement(root, "USER")
+        for key, value in ixml.extra:
+            safe_tag = "".join(
+                ch if (ch.isalnum() or ch in ("_", "-")) else "_"
+                for ch in str(key).strip().upper()
+            )
+            if not safe_tag or not (safe_tag[0].isalpha() or safe_tag[0] == "_"):
+                safe_tag = f"F_{safe_tag}"
+            el = ET.SubElement(user_el, safe_tag)
+            el.text = str(value)
+
+    xml_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    return _wrap_riff_chunk(b"iXML", xml_bytes)
 
 
 def _pad_ascii(text: str, length: int) -> bytes:
@@ -245,11 +367,13 @@ def append_wav_riff_chunks(
     bwf: BwfMetadata | None = None,
     cue_markers: Sequence[CueMarker] = (),
     sampler_loop: SamplerLoop | None = None,
+    ixml: IxmlMetadata | None = None,
     sample_rate: int = 48000,
 ) -> tuple[str, ...]:
     """Append requested RIFF chunks to an existing WAV file and update the RIFF header size.
 
-    Returns the tuple of logical metadata keys written (``'bwf'``, ``'cue_markers'``, ``'sampler_loop'``).
+    Returns the tuple of logical metadata keys written
+    (``'bwf'``, ``'cue_markers'``, ``'sampler_loop'``, ``'ixml'``).
     """
     chunks = bytearray()
     written: list[str] = []
@@ -262,6 +386,9 @@ def append_wav_riff_chunks(
     if sampler_loop is not None:
         chunks.extend(build_smpl_chunk(sampler_loop, sample_rate=sample_rate))
         written.append("sampler_loop")
+    if ixml is not None:
+        chunks.extend(build_ixml_chunk(ixml))
+        written.append("ixml")
 
     if not chunks:
         return ()
@@ -371,6 +498,54 @@ def read_wav_riff_chunks(wav_path: str | Path) -> dict[str, Any]:
                 "midi_unity_note": fields[3],
                 "loops": loops,
             }
+        elif cid == b"iXML" and payload:
+            xml_raw = payload.rstrip(b"\x00")
+            if xml_raw:
+                root = parse_xml_bytes_safe(
+                    xml_raw,
+                    context="WAV iXML chunk",
+                    max_xml_bytes=_MAX_IXML_BYTES,
+                    error_cls=ParameterValidationError,
+                    wrap_parse_error=True,
+                )
+
+                def _txt(parent: ET.Element | None, tag: str) -> str:
+                    if parent is None:
+                        return ""
+                    node = parent.find(tag)
+                    return (node.text or "").strip() if node is not None else ""
+
+                speed_el = root.find("SPEED")
+                tlist_el = root.find("TRACK_LIST")
+                track_names: list[str] = []
+                if tlist_el is not None:
+                    for trk in tlist_el.findall("TRACK"):
+                        tname = _txt(trk, "NAME")
+                        if tname:
+                            track_names.append(tname)
+                user_el = root.find("USER")
+                extra_map: dict[str, str] = {}
+                if user_el is not None:
+                    for child in list(user_el):
+                        extra_map[child.tag] = (child.text or "").strip()
+
+                out["ixml"] = {
+                    "version": _txt(root, "IXML_VERSION"),
+                    "project": _txt(root, "PROJECT"),
+                    "scene": _txt(root, "SCENE"),
+                    "take": _txt(root, "TAKE"),
+                    "tape": _txt(root, "TAPE"),
+                    "note": _txt(root, "NOTE"),
+                    "circled": _txt(root, "CIRCLED").upper() == "TRUE",
+                    "wild_track": _txt(root, "WILD_TRACK").upper() == "TRUE",
+                    "file_uid": _txt(root, "FILE_UID"),
+                    "ubits": _txt(root, "UBITS"),
+                    "timecode_rate": _txt(speed_el, "TIMECODE_RATE"),
+                    "timecode_flag": _txt(speed_el, "TIMECODE_FLAG"),
+                    "speed_note": _txt(speed_el, "NOTE"),
+                    "track_names": track_names,
+                    "extra": extra_map,
+                }
 
     if cue_positions:
         out["cue_markers"] = [

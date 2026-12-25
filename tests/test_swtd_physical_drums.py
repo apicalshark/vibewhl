@@ -294,3 +294,54 @@ def test_swtd_all_26_registered_in_instrument_catalog() -> None:
         assert cat[name]["kind"] == "instrument"
         assert cat[name]["engine"] == "python"
         assert "parameter_specs" in cat[name]
+
+
+def test_swtd_harmonic_series_kernels_jit_fallback_and_synth_parity() -> None:
+    """Shared harmonic-series kernels match float64 reference in JIT & fallback modes."""
+    from vibewhl.core.dsp import (
+        _harmonic_series_power_weights_kernel,
+        synth_harmonic_series_from_phase,
+        synth_harmonic_series_power_weights,
+    )
+
+    n = 4096
+    t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
+    ph = 2.0 * np.pi * 220.0 * t + 0.1 * np.sin(2.0 * np.pi * 5.0 * t)
+    exponents = np.linspace(1.2, 0.85, n, dtype=np.float64)
+    scale_w = np.ones(12, dtype=np.float64)
+    scale_w[2] = 1.18
+
+    jit_out = synth_harmonic_series_power_weights(ph, exponents, scale_w)
+    py_out = _harmonic_series_power_weights_kernel(ph, exponents, scale_w)
+    ref = np.zeros(n, dtype=np.float64)
+    for k in range(1, scale_w.size + 1):
+        ref += (scale_w[k - 1] / (float(k) ** exponents)) * np.sin(k * ph)
+
+    assert jit_out.dtype == np.float32
+    assert py_out.dtype == np.float32
+    assert np.all(np.isfinite(jit_out))
+    assert float(np.max(np.abs(jit_out - ref.astype(np.float32)))) < 1e-4
+    assert float(np.max(np.abs(py_out - ref.astype(np.float32)))) < 1e-4
+
+    # PustekuchenSynth phase-shifted harmonic series matches sin(k * ph + 0.1 * k)
+    weights = np.array([1.0 / (k**1.1) for k in range(1, 15)], dtype=np.float64)
+    pk_out = synth_harmonic_series_from_phase(ph + 0.1, weights)
+    pk_ref = np.zeros(n, dtype=np.float64)
+    for k in range(1, weights.size + 1):
+        pk_ref += weights[k - 1] * np.sin(k * ph + 0.1 * k)
+    assert float(np.max(np.abs(pk_out - pk_ref.astype(np.float32)))) < 1e-4
+
+    # Render sanity & determinism for ensemble brass and woodwind
+    tl = Timeline(bpm=120.0)
+    notes = _melody_notes()
+    hb = HeiligsBlechleSynth(voice="trumpet", ensemble=3, seed=11)
+    b1 = hb.render(notes, timeline=tl, tail_seconds=0.2)
+    b2 = hb.render(notes, timeline=tl, tail_seconds=0.2)
+    assert np.array_equal(b1.data, b2.data)
+    assert float(np.max(np.abs(b1.data))) > 0.01
+
+    pk = PustekuchenSynth(instrument="oboe", seed=11)
+    p1 = pk.render(notes, timeline=tl, tail_seconds=0.2)
+    p2 = pk.render(notes, timeline=tl, tail_seconds=0.2)
+    assert np.array_equal(p1.data, p2.data)
+    assert float(np.max(np.abs(p1.data))) > 0.01

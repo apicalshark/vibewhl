@@ -92,6 +92,27 @@ class TempoResult:
     confidence: float
     duration_analyzed_sec: float
 
+    def to_tempo_points(
+        self,
+        *,
+        mode: Literal["step", "ramp"] = "step",
+        start_beat: float = 0.0,
+        min_bpm: float = 20.0,
+        max_bpm: float = 300.0,
+        beats_per_segment: int = 1,
+    ) -> list[tuple[float, float]]:
+        """Convert detected ``beat_times`` into ``Timeline.tempo_points``."""
+        from vibewhl.core.timeline import _beat_times_to_tempo_points
+
+        return _beat_times_to_tempo_points(
+            self.beat_times,
+            mode=mode,
+            start_beat=start_beat,
+            min_bpm=min_bpm,
+            max_bpm=max_bpm,
+            beats_per_segment=beats_per_segment,
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 

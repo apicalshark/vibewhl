@@ -41,7 +41,7 @@ def create_studio_session(
     *,
     bpm: float = 120.0,
     bars: float = 16.0,
-    beats_per_bar: int = 4,
+    beats_per_bar: int | None = None,
     title: str = "vibewhl studio session",
     genre: str | None = None,
     meter_map: MeterMap | None = None,
@@ -59,22 +59,43 @@ def create_studio_session(
     - `aux_room`: Dark HPF/LPF studio room reverb (200 Hz–5.0 kHz, zero mud/fizz)
     - `aux_echo`: Tempo-synced dark ducked ping-pong echo (280 Hz–5.5 kHz)
 
-    If ``genre`` is provided (e.g. ``"jazz_lofi"``, ``"orchestral"``), ``aux_room``
-    uses that genre palette's reverb preset.
+    If ``genre`` is provided (e.g. ``"jazz_lofi"``, ``"orchestral"``, ``"south_asian"``),
+    ``aux_room`` uses that genre palette's reverb preset, ``tuning`` defaults to the
+    palette's ``default_tuning`` when not explicitly supplied, and ``meter_map`` /
+    ``beats_per_bar`` adopt the palette's ``default_meter`` (and ``default_accent_grouping``)
+    when neither ``meter_map`` nor ``beats_per_bar`` is overridden by the caller.
     """
     reverb_preset = "tight_room"
+    resolved_meter_map = meter_map
+    resolved_beats_per_bar = 4 if beats_per_bar is None else beats_per_bar
+    resolved_tuning = tuning
+
     if genre is not None:
         from vibewhl.instruments.genres import get_genre_palette
 
-        reverb_preset = get_genre_palette(genre).reverb_preset
+        palette = get_genre_palette(genre)
+        reverb_preset = palette.reverb_preset
+        if resolved_tuning is None and palette.default_tuning != "12-TET":
+            from vibewhl.theory.tuning import TuningSystem
+
+            resolved_tuning = TuningSystem.preset(palette.default_tuning)
+        if resolved_meter_map is None and beats_per_bar is None:
+            num, den = palette.default_meter
+            if (num, den) != (4, 4) or palette.default_accent_grouping is not None:
+                resolved_meter_map = MeterMap.uniform(
+                    num,
+                    den,
+                    accent_grouping=palette.default_accent_grouping,
+                )
+            resolved_beats_per_bar = num
 
     session = Session(
         bpm=bpm,
         bars=bars,
-        beats_per_bar=beats_per_bar,
+        beats_per_bar=resolved_beats_per_bar,
         title=title,
-        meter_map=meter_map,
-        tuning=tuning,
+        meter_map=resolved_meter_map,
+        tuning=resolved_tuning,
     )
     session.add_bus("drums", fx=get_track_chain("tight_kit", bpm=bpm))
     session.add_bus("bass", fx=get_track_chain("round_low", bpm=bpm))

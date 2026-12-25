@@ -106,7 +106,7 @@ __all__ = [
 
 
 _InstrumentPresetBuilder = Callable[
-    [Preset, bool, bool, str | Path | None], PlayableInstrument
+    [Preset, bool, bool, str | Path | None, bool], PlayableInstrument
 ]
 
 
@@ -118,6 +118,7 @@ def _wrap_simple_builder(
         _allow_custom_dsp: bool,
         _allow_external_paths: bool,
         _allowed_root: str | Path | None,
+        _allow_ffmpeg: bool,
     ) -> PlayableInstrument:
         return builder(preset)
 
@@ -132,6 +133,7 @@ def _wrap_path_gated_builder(
         _allow_custom_dsp: bool,
         allow_external_paths: bool,
         allowed_root: str | Path | None,
+        _allow_ffmpeg: bool,
     ) -> PlayableInstrument:
         return builder(
             preset,
@@ -142,21 +144,39 @@ def _wrap_path_gated_builder(
     return _decode
 
 
+def _wrap_sfz_builder(
+    preset: Preset,
+    _allow_custom_dsp: bool,
+    allow_external_paths: bool,
+    allowed_root: str | Path | None,
+    allow_ffmpeg: bool,
+) -> PlayableInstrument:
+    return SFZInstrument.from_preset(
+        preset,
+        allow_external_paths=allow_external_paths,
+        allowed_root=allowed_root,
+        allow_ffmpeg=allow_ffmpeg,
+    )
+
+
 _INSTRUMENT_PRESET_BUILDERS: dict[str, _InstrumentPresetBuilder] = {
-    "synth": lambda p, dsp, _ext, _root: Synth.from_preset(p, allow_custom_dsp=dsp),
+    "synth": lambda p, dsp, _ext, _root, _ff: Synth.from_preset(
+        p, allow_custom_dsp=dsp
+    ),
     "drum_kit": _wrap_path_gated_builder(DrumKit.from_preset),
     "drum_synth": _wrap_simple_builder(DrumSynth.from_preset),
     "sampler": _wrap_path_gated_builder(SampleInstrument.from_preset),
     "beat_slicer": _wrap_path_gated_builder(BeatSlicer.from_preset),
     "wavetable": _wrap_path_gated_builder(WavetableSynth.from_preset),
-    "sfz": _wrap_path_gated_builder(SFZInstrument.from_preset),
-    "sfz_instrument": _wrap_path_gated_builder(SFZInstrument.from_preset),
+    "sfz": _wrap_sfz_builder,
+    "sfz_instrument": _wrap_sfz_builder,
     "soundfont": _wrap_path_gated_builder(SoundFont.from_preset),
-    "instrument_rack": lambda p, dsp, ext, root: InstrumentRack.from_preset(
+    "instrument_rack": lambda p, dsp, ext, root, ff: InstrumentRack.from_preset(
         p,
         allow_custom_dsp=dsp,
         allow_external_paths=ext,
         allowed_root=root,
+        allow_ffmpeg=ff,
     ),
     "granular": _wrap_path_gated_builder(GranularSynth.from_preset),
     "multi_zone_sampler": _wrap_path_gated_builder(MultiZoneSampler.from_preset),
@@ -179,11 +199,18 @@ def build_instrument_from_preset(
     allow_custom_dsp: bool = False,
     allow_external_paths: bool = False,
     allowed_root: str | Path | None = None,
+    allow_ffmpeg: bool = False,
 ) -> PlayableInstrument:
     """Instantiate a vibewhl instrument from a `Preset` via the declarative codec registry."""
     builder = _INSTRUMENT_PRESET_BUILDERS.get(preset.kind)
     if builder is not None:
-        return builder(preset, allow_custom_dsp, allow_external_paths, allowed_root)
+        return builder(
+            preset,
+            allow_custom_dsp,
+            allow_external_paths,
+            allowed_root,
+            allow_ffmpeg,
+        )
     raise ValueError(
         f"Preset kind '{preset.kind}' does not define an instrument; "
         "use pattern_from_preset() for kind='pattern' or build_midi_fx_chain_from_preset() for kind='midi_fx_chain'."

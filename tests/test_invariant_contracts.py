@@ -312,10 +312,15 @@ def test_catalog_counts_and_roadmap_consistency() -> None:
 
 def test_ffmpeg_opt_in_default_and_no_package_manager_strings() -> None:
     """FFmpeg fallback must default to keyword-only allow_ffmpeg=False with no apt/brew strings."""
+    from vibewhl.assembly.presets import build_instrument_from_preset
+    from vibewhl.instruments.sfz import SFZInstrument
+
     for fn, label in (
         (AudioStreamReader.__init__, "AudioStreamReader.__init__"),
         (read_audio_file, "read_audio_file"),
         (AudioBuffer.load_wav, "AudioBuffer.load_wav"),
+        (SFZInstrument.from_preset, "SFZInstrument.from_preset"),
+        (build_instrument_from_preset, "build_instrument_from_preset"),
     ):
         sig = inspect.signature(fn)
         assert "allow_ffmpeg" in sig.parameters, (

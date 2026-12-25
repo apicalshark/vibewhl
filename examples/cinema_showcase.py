@@ -12,6 +12,7 @@ Run:
 
 from __future__ import annotations
 
+import gc
 from pathlib import Path
 
 import vibewhl  # noqa: F401
@@ -26,7 +27,9 @@ from vibewhl import (
     note_to_midi,
     voice_lead,
 )
+from vibewhl.assembly import RenderTask, render_tasks_parallel
 from vibewhl.core.timeline import expression_swell, sustain_pedal_events
+from vibewhl.instruments.sfz import clear_sfz_caches
 from vibewhl.theory import strum_chord
 
 BPM = 78.0
@@ -445,57 +448,150 @@ def main() -> None:
     celeste_sfz = StudioBundle.load_sfz("sso", "*Percussion/Celeste.sfz")
     timpani_sfz = StudioBundle.load_sfz("sso", "*Percussion/Timpani.sfz")
 
-    piano_buf = piano_sfz.render(
-        piano_notes, timeline=tl, duration_seconds=dur_sec, cc_events=piano_cc, gain=1.0
+    stems = render_tasks_parallel(
+        [
+            RenderTask(
+                "piano",
+                instrument=piano_sfz,
+                notes=piano_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "cc_events": piano_cc,
+                    "gain": 1.0,
+                },
+            ),
+            RenderTask(
+                "solo_cello",
+                instrument=solo_cello_sfz,
+                notes=solo_cello_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "cc_events": orch_cc,
+                    "gain": 0.95,
+                },
+            ),
+            RenderTask(
+                "vln_sus",
+                instrument=vln_sus_sfz,
+                notes=vln_sus_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "cc_events": orch_cc,
+                    "gain": 0.95,
+                },
+            ),
+            RenderTask(
+                "vln_pizz",
+                instrument=vln_pizz_sfz,
+                notes=vln_pizz_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "gain": 0.9,
+                },
+            ),
+            RenderTask(
+                "viola",
+                instrument=viola_sfz,
+                notes=viola_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "cc_events": orch_cc,
+                    "gain": 0.85,
+                },
+            ),
+            RenderTask(
+                "celli",
+                instrument=celli_sfz,
+                notes=celli_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "cc_events": orch_cc,
+                    "gain": 0.90,
+                },
+            ),
+            RenderTask(
+                "basses",
+                instrument=basses_sfz,
+                notes=basses_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "cc_events": orch_cc,
+                    "gain": 0.90,
+                },
+            ),
+            RenderTask(
+                "flute",
+                instrument=flute_sfz,
+                notes=flute_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "cc_events": orch_cc,
+                    "gain": 0.95,
+                },
+            ),
+            RenderTask(
+                "oboe",
+                instrument=oboe_sfz,
+                notes=oboe_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "cc_events": orch_cc,
+                    "gain": 0.90,
+                },
+            ),
+            RenderTask(
+                "horn",
+                instrument=horn_sfz,
+                notes=horn_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "cc_events": orch_cc,
+                    "gain": 0.95,
+                },
+            ),
+            RenderTask(
+                "harp",
+                instrument=harp_sfz,
+                notes=harp_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "gain": 0.95,
+                },
+            ),
+            RenderTask(
+                "celeste",
+                instrument=celeste_sfz,
+                notes=celeste_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "gain": 0.95,
+                },
+            ),
+            RenderTask(
+                "timpani",
+                instrument=timpani_sfz,
+                notes=timpani_notes,
+                render_kwargs={
+                    "timeline": tl,
+                    "duration_seconds": dur_sec,
+                    "gain": 0.95,
+                },
+            ),
+        ]
     )
-    solo_cello_buf = solo_cello_sfz.render(
-        solo_cello_notes,
-        timeline=tl,
-        duration_seconds=dur_sec,
-        cc_events=orch_cc,
-        gain=0.95,
-    )
-    vln_sus_buf = vln_sus_sfz.render(
-        vln_sus_notes,
-        timeline=tl,
-        duration_seconds=dur_sec,
-        cc_events=orch_cc,
-        gain=0.95,
-    )
-    vln_pizz_buf = vln_pizz_sfz.render(
-        vln_pizz_notes, timeline=tl, duration_seconds=dur_sec, gain=0.9
-    )
-    viola_buf = viola_sfz.render(
-        viola_notes, timeline=tl, duration_seconds=dur_sec, cc_events=orch_cc, gain=0.85
-    )
-    celli_buf = celli_sfz.render(
-        celli_notes, timeline=tl, duration_seconds=dur_sec, cc_events=orch_cc, gain=0.90
-    )
-    basses_buf = basses_sfz.render(
-        basses_notes,
-        timeline=tl,
-        duration_seconds=dur_sec,
-        cc_events=orch_cc,
-        gain=0.90,
-    )
-    flute_buf = flute_sfz.render(
-        flute_notes, timeline=tl, duration_seconds=dur_sec, cc_events=orch_cc, gain=0.95
-    )
-    oboe_buf = oboe_sfz.render(
-        oboe_notes, timeline=tl, duration_seconds=dur_sec, cc_events=orch_cc, gain=0.90
-    )
-    horn_buf = horn_sfz.render(
-        horn_notes, timeline=tl, duration_seconds=dur_sec, cc_events=orch_cc, gain=0.95
-    )
-    harp_buf = harp_sfz.render(
-        harp_notes, timeline=tl, duration_seconds=dur_sec, gain=0.95
-    )
-    celeste_buf = celeste_sfz.render(
-        celeste_notes, timeline=tl, duration_seconds=dur_sec, gain=0.95
-    )
-    timpani_buf = timpani_sfz.render(
-        timpani_notes, timeline=tl, duration_seconds=dur_sec, gain=0.95
-    )
+    clear_sfz_caches()
 
     # -----------------------------------------------------------------------
     # 4. studio console-Style Orchestral Stage Mixing Console
@@ -535,7 +631,7 @@ def main() -> None:
     # Orchestral Concert Hall Stage Positioning (Pan L -> R)
     session.add_track(
         "grand_piano",
-        piano_buf,
+        stems.pop("piano"),
         trim_db=+1.5,
         pan=-0.12,
         fx=FXChain().highpass(45.0).peak_eq(260.0, -1.2, q=1.0),
@@ -543,7 +639,7 @@ def main() -> None:
     )
     session.add_track(
         "solo_cello",
-        solo_cello_buf,
+        stems.pop("solo_cello"),
         trim_db=+0.5,
         pan=0.22,
         bus="strings",
@@ -551,7 +647,7 @@ def main() -> None:
     )
     session.add_track(
         "violins_1",
-        vln_sus_buf,
+        stems.pop("vln_sus"),
         trim_db=+0.5,
         pan=-0.48,
         bus="strings",
@@ -559,7 +655,7 @@ def main() -> None:
     )
     session.add_track(
         "violins_pizz",
-        vln_pizz_buf,
+        stems.pop("vln_pizz"),
         trim_db=-1.0,
         pan=-0.42,
         bus="strings",
@@ -567,7 +663,7 @@ def main() -> None:
     )
     session.add_track(
         "violas",
-        viola_buf,
+        stems.pop("viola"),
         trim_db=-2.0,
         pan=-0.12,
         bus="strings",
@@ -575,7 +671,7 @@ def main() -> None:
     )
     session.add_track(
         "celli",
-        celli_buf,
+        stems.pop("celli"),
         trim_db=-0.5,
         pan=0.35,
         bus="strings",
@@ -583,7 +679,7 @@ def main() -> None:
     )
     session.add_track(
         "contrabasses",
-        basses_buf,
+        stems.pop("basses"),
         trim_db=-1.0,
         pan=0.52,
         fx=FXChain().mono_below(120.0),
@@ -593,7 +689,7 @@ def main() -> None:
 
     session.add_track(
         "alto_flute",
-        flute_buf,
+        stems.pop("flute"),
         trim_db=+0.5,
         pan=-0.18,
         bus="woodwinds",
@@ -601,7 +697,7 @@ def main() -> None:
     )
     session.add_track(
         "oboe",
-        oboe_buf,
+        stems.pop("oboe"),
         trim_db=-0.5,
         pan=0.18,
         bus="woodwinds",
@@ -609,26 +705,37 @@ def main() -> None:
     )
     session.add_track(
         "french_horn",
-        horn_buf,
+        stems.pop("horn"),
         trim_db=+0.5,
         pan=-0.28,
         bus="brass_perc",
         sends={"concert_hall": -4.5},
     )
     session.add_track(
-        "concert_harp", harp_buf, trim_db=-1.0, pan=-0.55, sends={"concert_hall": -5.0}
+        "concert_harp",
+        stems.pop("harp"),
+        trim_db=-1.0,
+        pan=-0.55,
+        sends={"concert_hall": -5.0},
     )
     session.add_track(
-        "celeste", celeste_buf, trim_db=-2.0, pan=0.42, sends={"concert_hall": -4.5}
+        "celeste",
+        stems.pop("celeste"),
+        trim_db=-2.0,
+        pan=0.42,
+        sends={"concert_hall": -4.5},
     )
     session.add_track(
         "timpani",
-        timpani_buf,
+        stems.pop("timpani"),
         trim_db=-1.5,
         pan=-0.08,
         bus="brass_perc",
         sends={"concert_hall": -7.0},
     )
+
+    del stems
+    gc.collect()
 
     # Natural, open classical/film-score mastering target (-15 LUFS preserves full acoustic dynamics!)
     session.master_fx = FXChain().highpass(26.0).mono_below(130.0)

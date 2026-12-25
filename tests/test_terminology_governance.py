@@ -266,6 +266,7 @@ def test_glossary_defines_all_audited_subsystems() -> None:
         "assembly/aquanode_palettes.py": "Preset",
         "assembly/session.py": "Session",
         "assembly/dawproject.py": "DAWproject",
+        "assembly/rpp.py": "DAWproject",
         "assembly/catalog.py": "Instrument Protocol & Registry",
         "assembly/registry.py": "Instrument Protocol & Registry",
         "assembly/presets.py": "Preset",

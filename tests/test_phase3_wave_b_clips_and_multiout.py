@@ -256,3 +256,110 @@ def test_session_validate_catches_unknown_multiout_bus() -> None:
     report = sess.validate()
     assert not report.ok
     assert any(i.code == "unknown_multiout_bus" for i in report.errors)
+
+
+def test_midi_take_lane_comping_validation_linked_groups_and_dawproject(
+    tmp_path: Path,
+) -> None:
+    from vibewhl.assembly.dawproject import export_dawproject, import_dawproject
+    from vibewhl.core.comping import CompRegion, TakeLane
+    from vibewhl.core.errors import TypeValidationError
+    from vibewhl.core.pattern import Pattern
+    from vibewhl.core.playlist import AudioClip, PatternClip
+    from vibewhl.core.timeline import Timeline
+
+    # 1. Mixed AudioClip + PatternClip raises TypeValidationError
+    p1 = Pattern(
+        name="take1",
+        notes=[
+            NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100),
+            NoteEvent(pitch=62, start_beat=2.0, duration_beats=1.0, velocity=100),
+        ],
+        length_beats=4.0,
+    )
+    p2 = Pattern(
+        name="take2",
+        notes=[
+            NoteEvent(pitch=67, start_beat=0.0, duration_beats=1.0, velocity=100),
+            NoteEvent(pitch=69, start_beat=2.0, duration_beats=1.0, velocity=100),
+        ],
+        length_beats=4.0,
+    )
+    ac = AudioClip(AudioBuffer.silence(4800), start_beat=0.0)
+    pc1 = PatternClip(pattern=p1, start_beat=0.0, transpose=2, gain_db=-1.0, seed=7)
+    pc2 = PatternClip(pattern=p2, start_beat=0.0, follow_chords=True, follow_key=True)
+    with pytest.raises(TypeValidationError):
+        TakeLane(name="mixed", takes=[ac, pc1])
+    lane = TakeLane(name="lead_takes", takes=[pc1])
+    with pytest.raises(TypeValidationError):
+        lane.add_take(ac)
+    assert lane.is_midi is True
+    lane.add_take(pc2)
+    lane.add_comp_region(0.0, 2.0, take_index=0)
+    lane.add_comp_region(2.0, 4.0, take_index=1)
+
+    # 2. Flattening slices PatternClip takes and preserves properties + muted sections
+    s = Session(bpm=120.0, bars=1)
+    s.add_track("lead", instrument=WavetableSynth("saw"))
+    s.playlist.add_take_lane("lead", lane)
+    s.playlist.add_section("part_a", 0.0, 2.0, mute=False)
+    s.playlist.add_section("part_b", 2.0, 2.0, mute=True)
+
+    tl = Timeline(bpm=120.0)
+    flat_muted = s.playlist.flatten_take_lane("lead", timeline=tl)
+    assert len(flat_muted) == 1
+    assert isinstance(flat_muted[0], PatternClip)
+    assert flat_muted[0].transpose == 2
+    assert flat_muted[0].seed == 7
+    assert flat_muted[0].length_beats == pytest.approx(2.0)
+
+    # Unmute section and resolve MIDI events + render audio
+    s.playlist.mute_section("part_b", False)
+    notes, _, _ = s._resolve_track_midi_events(s.tracks["lead"], tl, total_beats=4.0)
+    # Take 0 (pitch 60 + transpose 2 = 62) at beat 0; Take 1 (pitch 69) at beat 2
+    assert [(n.pitch, n.start_beat) for n in notes] == [(62, 0.0), (69, 2.0)]
+    bundle = s.render(tmp_path / "midi_comp")
+    assert _peak(bundle.mix) > 0.02
+
+    # 3. Validation catches MIDI TakeLane on track without instrument
+    s_bad = Session(bpm=120.0, bars=1)
+    s_bad.add_track("no_inst", audio=AudioBuffer.silence(4800))
+    s_bad.playlist.add_take_lane("no_inst", TakeLane(name="m", takes=[pc1]))
+    rep_bad = s_bad.validate()
+    assert any(i.code == "midi_take_lane_without_instrument" for i in rep_bad.errors)
+
+    # 4. Phase-locked MixLinkGroup comping + bus member safety + take count mismatch
+    s_grp = Session(bpm=120.0, bars=1)
+    s_grp.add_bus("drums_bus")
+    s_grp.add_track("t1", instrument=WavetableSynth("saw"))
+    s_grp.add_track("t2", instrument=WavetableSynth("tri"))
+    s_grp.playlist.add_take_lane("t1", TakeLane(name="t1", takes=[pc1, pc2]))
+    s_grp.playlist.add_take_lane("t2", TakeLane(name="t2", takes=[pc1, pc2]))
+    s_grp.add_link_group("linked", ["t1", "t2", "drums_bus"], link_comping=True)
+    assert s_grp.validate().ok
+    s_grp.add_comp_region("t1", 0.0, 2.0, take_index=1)
+    assert len(s_grp.playlist.take_lane_for("t2").comp_regions) == 1
+    assert s_grp.playlist.take_lane_for("t2").comp_regions[0].take_index == 1
+
+    # Explicit sync_link_group_comp
+    s_grp.playlist.take_lane_for("t1").comp_regions = [
+        CompRegion(start_beat=0.0, end_beat=4.0, take_index=0)
+    ]
+    synced = s_grp.sync_link_group_comp("linked", "t1")
+    assert synced == 1
+    assert s_grp.playlist.take_lane_for("t2").comp_regions[0].take_index == 0
+
+    # DAWproject sidecar round-trip for MIDI takes & link_comping
+    dp_path = tmp_path / "midi_comp.dawproject"
+    export_dawproject(s_grp, dp_path)
+    restored, _ = import_dawproject(dp_path)
+    assert restored.link_groups["linked"].link_comping is True
+    r_lane = restored.playlist.take_lane_for("t1")
+    assert r_lane is not None and r_lane.is_midi is True
+    assert len(r_lane.takes) == 2
+    assert len(r_lane.comp_regions) == 1
+
+    # Incompatible take counts across comp-linked tracks caught by validate()
+    s_grp.playlist.take_lane_for("t2").add_take(pc1)
+    rep_mismatch = s_grp.validate()
+    assert any(i.code == "incompatible_linked_comp_takes" for i in rep_mismatch.errors)

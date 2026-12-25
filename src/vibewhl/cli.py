@@ -1455,9 +1455,11 @@ def init(
             return
         typer.echo("Available templates:")
         for entry in entries:
+            meter_txt = entry.get("meter", "4/4")
+            tuning_txt = entry.get("tuning", "12-TET")
             typer.echo(
-                f"  {entry['name']:<15} [{entry['category']}] "
-                f"{entry['bpm']:g} BPM - {entry['description']}"
+                f"  {entry['name']:<20} [{entry['category']}] "
+                f"{entry['bpm']:g} BPM | {meter_txt} | {tuning_txt} - {entry['description']}"
             )
         return
 
@@ -3199,11 +3201,13 @@ def genres(
         return
     for name, g in GENRE_PALETTES.items():
         ir_txt = f" | IR: {g.ir_name}" if g.ir_name else ""
+        meter_txt = f"{g.default_meter[0]}/{g.default_meter[1]}"
         typer.echo(
-            f"{name:15s} | SFZ: {', '.join(g.sfz_banks)} | Synths: {', '.join(g.synths) or 'none'}{ir_txt}"
+            f"{name:20s} | SFZ: {', '.join(g.sfz_banks)} | Synths: {', '.join(g.synths) or 'none'}{ir_txt}"
         )
         typer.echo(
-            f"{'':15s} | Target: {g.target_lufs} LUFS, Groove: {g.default_groove} — {g.description}"
+            f"{'':20s} | Target: {g.target_lufs} LUFS, Groove: {g.default_groove}, "
+            f"Tuning: {g.default_tuning}, Meter: {meter_txt} — {g.description}"
         )
 
 
@@ -4729,6 +4733,12 @@ def replace_drums_cmd(
         f"Replaced {len(res.analysis.hits)} drum hits using kit '{kit}' -> {out_path}"
     )
 
+
+from vibewhl.cli_interchange import (
+    register_interchange_commands as _register_interchange_commands,
+)
+
+_register_interchange_commands(app, cli=sys.modules[__name__])
 
 if __name__ == "__main__":
     app()

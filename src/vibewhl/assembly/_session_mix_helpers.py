@@ -352,7 +352,7 @@ def validate_session_tuning(report: Any, tuning: Any) -> None:
 def collect_track_audio_clips(
     clips: list[Any], playlist: Any, track_name: str, tl: Any
 ) -> list[Any]:
-    """Collect track AudioClips plus live-resolved TakeLane comp clips."""
+    """Collect track AudioClips plus live-resolved audio TakeLane comp clips."""
     from vibewhl.core.playlist import AudioClip
 
     audio_clips = [c for c in clips if isinstance(c, AudioClip)]
@@ -361,10 +361,33 @@ def collect_track_audio_clips(
         if hasattr(playlist, "take_lane_for")
         else None
     )
-    if take_lane is not None:
-        audio_clips.extend(take_lane.flatten(timeline=tl))
+    if take_lane is not None and not getattr(take_lane, "is_midi", False):
+        audio_clips.extend(
+            c for c in take_lane.flatten(timeline=tl) if isinstance(c, AudioClip)
+        )
         audio_clips.sort(key=lambda c: float(c.start_beat))
     return audio_clips
+
+
+def collect_track_pattern_clips(
+    clips: list[Any], playlist: Any, track_name: str, tl: Any
+) -> list[PatternClip]:
+    """Collect track PatternClips plus live-resolved MIDI TakeLane comp clips."""
+    pattern_clips = [c for c in clips if isinstance(c, PatternClip)]
+    take_lane = (
+        playlist.take_lane_for(track_name)
+        if hasattr(playlist, "take_lane_for")
+        else None
+    )
+    if take_lane is not None and getattr(take_lane, "is_midi", False):
+        sections = getattr(playlist, "sections", None)
+        pattern_clips.extend(
+            c
+            for c in take_lane.flatten(timeline=tl, sections=sections)
+            if isinstance(c, PatternClip)
+        )
+        pattern_clips.sort(key=lambda c: float(c.start_beat))
+    return pattern_clips
 
 
 def lookup_send_curve(

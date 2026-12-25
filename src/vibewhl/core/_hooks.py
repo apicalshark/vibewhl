@@ -173,6 +173,7 @@ class BuildInstrumentFromPresetFn(Protocol):
         allow_custom_dsp: bool = False,
         allow_external_paths: bool = False,
         allowed_root: str | Path | None = None,
+        allow_ffmpeg: bool = False,
     ) -> Any: ...
 
 
@@ -180,6 +181,9 @@ _STREAM_READ_ALL: StreamReadAllFn | None = None
 _IS_M4A_OR_AAC: IsM4AOrAACFn | None = None
 _EXPORT_BUFFER: ExportBufferFn | None = None
 _AUDIO_TO_MIDI: AudioToMidiFn | None = None
+_DETECT_TEMPO: Callable[..., Any] | None = None
+_CHORD_LANE_FACTORY: Callable[..., Any] | None = None
+_PATTERN_TO_CHORD_LANE: Callable[..., Any] | None = None
 _MIDI_FX_FACTORY: MidiFXChainFactoryFn | None = None
 _MIDI_FX_RACK_FACTORY: Callable[..., Any] | None = None
 _LOAD_SAMPLE: LoadSampleFn | None = None
@@ -276,6 +280,57 @@ def get_audio_to_midi_handler() -> AudioToMidiFn:
             "audio_to_midi handler is not registered; import vibewhl.core first."
         )
     return _AUDIO_TO_MIDI
+
+
+def register_detect_tempo_handler(handler: Callable[..., Any]) -> None:
+    """Register the lazy ``detect_tempo`` callback (populated by ``vibewhl.core``)."""
+    global _DETECT_TEMPO
+    _DETECT_TEMPO = handler
+
+
+def get_detect_tempo_handler() -> Callable[..., Any]:
+    """Return the registered ``detect_tempo`` callback."""
+    if _DETECT_TEMPO is None:
+        _ensure_hooks_bootstrapped("core")
+    if _DETECT_TEMPO is None:
+        raise DSPExecutionError(
+            "detect_tempo handler is not registered; import vibewhl.core first."
+        )
+    return _DETECT_TEMPO
+
+
+def register_chord_lane_factory(factory: Callable[..., Any]) -> None:
+    """Register the lazy ``ChordLane`` factory (populated by ``vibewhl.core``)."""
+    global _CHORD_LANE_FACTORY
+    _CHORD_LANE_FACTORY = factory
+
+
+def get_chord_lane_factory() -> Callable[..., Any]:
+    """Return the registered ``ChordLane`` factory."""
+    if _CHORD_LANE_FACTORY is None:
+        _ensure_hooks_bootstrapped("core")
+    if _CHORD_LANE_FACTORY is None:
+        raise DSPExecutionError(
+            "ChordLane factory is not registered; import vibewhl.core first."
+        )
+    return _CHORD_LANE_FACTORY
+
+
+def register_pattern_to_chord_lane_handler(handler: Callable[..., Any]) -> None:
+    """Register the lazy ``ChordLane.from_pattern`` callback (populated by ``vibewhl.core``)."""
+    global _PATTERN_TO_CHORD_LANE
+    _PATTERN_TO_CHORD_LANE = handler
+
+
+def get_pattern_to_chord_lane_handler() -> Callable[..., Any]:
+    """Return the registered ``ChordLane.from_pattern`` callback."""
+    if _PATTERN_TO_CHORD_LANE is None:
+        _ensure_hooks_bootstrapped("core")
+    if _PATTERN_TO_CHORD_LANE is None:
+        raise DSPExecutionError(
+            "pattern_to_chord_lane handler is not registered; import vibewhl.core first."
+        )
+    return _PATTERN_TO_CHORD_LANE
 
 
 def register_midi_fx_factory(factory: MidiFXChainFactoryFn) -> None:

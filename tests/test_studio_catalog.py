@@ -361,7 +361,7 @@ def test_studiobundle_all_14_methods_route_to_sfz_when_cached_and_fallback_offli
 def test_genre_palettes_reference_valid_studio_banks_and_irs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert len(GENRE_PALETTES) == 8
+    assert len(GENRE_PALETTES) == 15
     for name, pal in GENRE_PALETTES.items():
         assert pal.ir_name in IR_REGISTRY, f"Genre {name} has invalid IR {pal.ir_name}"
         assert pal.soundfont in SOUNDFONT_REGISTRY

@@ -117,10 +117,12 @@ __all__ = [
     "stft_stereo_f32",
     "synth_decaying_modal_bank",
     "synth_harmonic_series_from_phase",
+    "synth_harmonic_series_power_weights",
     "synth_organ_speech_bank",
     "synth_stereo_detuned_bank",
     "time_stretch",
     "timevarying_biquad_run",
+    "timevarying_biquad_run_stateful",
     "validate_oversample",
 ]
 
@@ -345,6 +347,65 @@ def _timevarying_biquad_kernel(x_in, b0s_, b1s_, b2s_, a1s_, a2s_):
                 v = out
             y[ch, i] = v
     return y
+
+
+def _timevarying_biquad_stateful_kernel(
+    x_in, b0s_, b1s_, b2s_, a1s_, a2s_, x1, x2, y1, y2
+):
+    n = x_in.shape[1]
+    nsec = b0s_.shape[0]
+    y = np.empty((2, n), dtype=np.float64)
+    for i in range(n):
+        for ch in range(2):
+            v = x_in[ch, i]
+            for s in range(nsec):
+                out = (
+                    b0s_[s, i] * v
+                    + b1s_[s, i] * x1[ch, s]
+                    + b2s_[s, i] * x2[ch, s]
+                    - a1s_[s, i] * y1[ch, s]
+                    - a2s_[s, i] * y2[ch, s]
+                )
+                x2[ch, s] = x1[ch, s]
+                x1[ch, s] = v
+                y2[ch, s] = y1[ch, s]
+                y1[ch, s] = out
+                v = out
+            y[ch, i] = v
+    return y
+
+
+def timevarying_biquad_run_stateful(
+    x: np.ndarray,
+    coeffs: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    state: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
+) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """Stateful cascade of per-sample-coefficient DF-I biquads for chunked streaming."""
+    b0s, b1s, b2s, a1s, a2s = [
+        np.ascontiguousarray(c, dtype=np.float64) for c in coeffs
+    ]
+    nsec = b0s.shape[0]
+    if state is None:
+        x1 = np.zeros((2, nsec), dtype=np.float64)
+        x2 = np.zeros((2, nsec), dtype=np.float64)
+        y1 = np.zeros((2, nsec), dtype=np.float64)
+        y2 = np.zeros((2, nsec), dtype=np.float64)
+    else:
+        x1, x2, y1, y2 = state
+    kernel = _get_jit_kernel(_timevarying_biquad_stateful_kernel)
+    y = kernel(
+        np.ascontiguousarray(x, dtype=np.float64),
+        b0s,
+        b1s,
+        b2s,
+        a1s,
+        a2s,
+        x1,
+        x2,
+        y1,
+        y2,
+    )
+    return y, (x1, x2, y1, y2)
 
 
 def timevarying_biquad_run(
@@ -1609,6 +1670,54 @@ def synth_harmonic_series_from_phase(
             acc += w[h] * np.sin((h + 1) * ph)
         return acc.astype(np.float32)
     return np.asarray(kernel(ph, w), dtype=np.float32)
+
+
+def _harmonic_series_power_weights_kernel(
+    phase: np.ndarray,
+    exponents: np.ndarray,
+    scale_weights: np.ndarray,
+) -> np.ndarray:
+    n = phase.shape[0]
+    n_h = scale_weights.shape[0]
+    out = np.empty(n, dtype=np.float32)
+    log_k = np.empty(n_h, dtype=np.float64)
+    for h in range(n_h):
+        log_k[h] = np.log(float(h + 1))
+    for i in range(n):
+        p = phase[i]
+        neg_exp = -exponents[i]
+        s0 = 0.0
+        s1 = np.sin(p)
+        two_c = 2.0 * np.cos(p)
+        acc = scale_weights[0] * s1
+        for h in range(1, n_h):
+            s2 = two_c * s1 - s0
+            acc += scale_weights[h] * np.exp(neg_exp * log_k[h]) * s2
+            s0 = s1
+            s1 = s2
+        out[i] = np.float32(acc)
+    return out
+
+
+def synth_harmonic_series_power_weights(
+    phase: np.ndarray,
+    exponents: np.ndarray,
+    scale_weights: np.ndarray,
+) -> np.ndarray:
+    """Evaluate sum_{k=1..H} scale_weights[k-1] * k^(-exponents[i]) * sin(k * phase[i]) -> float32."""
+    ph = np.ascontiguousarray(phase, dtype=np.float64).reshape(-1)
+    ex = np.ascontiguousarray(exponents, dtype=np.float64).reshape(-1)
+    sw = np.ascontiguousarray(scale_weights, dtype=np.float64).reshape(-1)
+    if ph.size == 0 or sw.size == 0:
+        return np.zeros(ph.size, dtype=np.float32)
+    kernel = _get_jit_kernel(_harmonic_series_power_weights_kernel)
+    if kernel is _harmonic_series_power_weights_kernel:
+        acc = np.zeros(ph.size, dtype=np.float64)
+        for h in range(sw.size):
+            k = float(h + 1)
+            acc += (sw[h] / (k**ex)) * np.sin(k * ph)
+        return acc.astype(np.float32)
+    return np.asarray(kernel(ph, ex, sw), dtype=np.float32)
 
 
 def _zdf_svf_bandpass_kernel(

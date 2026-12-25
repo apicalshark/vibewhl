@@ -1293,7 +1293,7 @@ def test_midi_interchange_report_dropped_and_approximated_features(
     mid = mido.MidiFile(type=1, ticks_per_beat=480)
     meta = mido.MidiTrack()
     meta.append(mido.MetaMessage("time_signature", numerator=5, denominator=64, time=0))
-    meta.append(mido.MetaMessage("lyrics", text="la", time=0))
+    meta.append(mido.MetaMessage("copyright", text="test", time=0))
     meta.append(mido.MetaMessage("end_of_track", time=0))
     mid.tracks.append(meta)
 
@@ -1313,3 +1313,188 @@ def test_midi_interchange_report_dropped_and_approximated_features(
     assert any(issue.category == "meter" for issue in parsed.report.approximated)
     assert any(issue.category == "meta" for issue in parsed.report.dropped)
     assert any(issue.category == "sysex" for issue in parsed.report.dropped)
+
+
+def test_midi_type0_export_and_import_roundtrip(tmp_path: Path) -> None:
+    import mido
+    import pytest
+
+    from vibewhl import NoteEvent
+
+    tracks = {
+        "lead": [
+            NoteEvent(
+                pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100, channel=0
+            ),
+            NoteEvent(
+                pitch=64, start_beat=1.0, duration_beats=1.0, velocity=95, channel=0
+            ),
+        ],
+        "bass": [
+            NoteEvent(
+                pitch=36, start_beat=0.0, duration_beats=2.0, velocity=110, channel=1
+            ),
+        ],
+    }
+    out = export_midi(
+        tracks,
+        tmp_path / "single_track.mid",
+        bpm=128.0,
+        midi_type=0,
+        markers=[(0.0, "Intro"), (2.0, "Drop")],
+    )
+    raw_mid = mido.MidiFile(str(out))
+    assert raw_mid.type == 0
+    assert len(raw_mid.tracks) == 1
+
+    parsed = import_midi(out)
+    assert parsed.bpm == pytest.approx(128.0, abs=0.1)
+    assert parsed.markers == [(0.0, "Intro"), (2.0, "Drop")]
+    all_notes = [n for ns in parsed.tracks.values() for n in ns]
+    assert len(all_notes) == 3
+    assert sorted((n.channel, n.pitch) for n in all_notes) == [
+        (0, 60),
+        (0, 64),
+        (1, 36),
+    ]
+
+
+def test_midi_mpe_roundtrip_and_overflow_report(tmp_path: Path) -> None:
+    import mido
+    import pytest
+
+    from vibewhl.core.interchange import InterchangeReport
+    from vibewhl.core.timeline import NoteEvent, NoteExpression
+
+    n1 = NoteEvent(
+        pitch=60,
+        start_beat=0.0,
+        duration_beats=2.0,
+        velocity=100,
+        fine_pitch_cents=25.0,
+        pan=-0.5,
+        expression=NoteExpression(
+            pitch=[(0.0, 0.0), (1.0, 100.0)],
+            timbre=[(0.0, 0.2), (1.0, 0.8)],
+            pressure=[(0.5, 0.6), (1.5, 0.9)],
+        ),
+    )
+    n2 = NoteEvent(
+        pitch=64,
+        start_beat=0.0,
+        duration_beats=2.0,
+        velocity=90,
+        fine_pitch_cents=-15.0,
+        mod_y=0.75,
+        pan=0.5,
+    )
+    n3 = NoteEvent(
+        pitch=67,
+        start_beat=0.5,
+        duration_beats=1.5,
+        velocity=85,
+    )
+    rep = InterchangeReport(format="midi", direction="export")
+    # Use only 2 member channels so the 3rd overlapping note triggers deterministic overflow
+    out = export_midi(
+        {"mpe_synth": [n1, n2, n3]},
+        tmp_path / "mpe_test.mid",
+        bpm=120.0,
+        mpe=True,
+        mpe_zone="lower",
+        mpe_member_channels=2,
+        mpe_pitch_bend_range=48.0,
+        report=rep,
+    )
+    # Overflow logged as approximation; MPE features not reported as dropped
+    assert any(i.category == "mpe" for i in rep.approximated)
+    dropped_items = {i.item for i in rep.dropped}
+    assert "mpe_synth:NoteExpression" not in dropped_items
+    assert "mpe_synth:fine_pitch_cents" not in dropped_items
+    assert "mpe_synth:pan" not in dropped_items
+    assert "mpe_synth:mod_y" not in dropped_items
+
+    # Verify RPN 0,6 on manager channel 0
+    raw = mido.MidiFile(str(out))
+    ch0_ccs = [
+        (m.control, m.value)
+        for m in raw.tracks[1]
+        if not m.is_meta and m.type == "control_change" and m.channel == 0
+    ]
+    assert (101, 0) in ch0_ccs and (100, 6) in ch0_ccs and (6, 2) in ch0_ccs
+
+    # Auto-detect MPE on import and reconstruct expression on non-overflowed note
+    rep2 = InterchangeReport(format="midi", direction="export")
+    out_clean = export_midi(
+        {"mpe_synth": [n1, n2]},
+        tmp_path / "mpe_clean.mid",
+        bpm=120.0,
+        mpe=True,
+        mpe_zone="lower",
+        mpe_member_channels=15,
+        mpe_pitch_bend_range=48.0,
+        report=rep2,
+    )
+    parsed = import_midi(out_clean, mpe="auto")
+    imp_notes = parsed.tracks["mpe_synth"]
+    assert len(imp_notes) == 2
+    imp_n1 = next(n for n in imp_notes if n.pitch == 60)
+    imp_n2 = next(n for n in imp_notes if n.pitch == 64)
+    assert imp_n1.fine_pitch_cents == pytest.approx(25.0, abs=1.5)
+    assert imp_n1.pan == pytest.approx(-0.5, abs=0.03)
+    assert imp_n1.expression is not None
+    assert len(imp_n1.expression.pitch) == 2
+    assert imp_n1.expression.pitch[1][1] == pytest.approx(100.0, abs=1.5)
+    assert len(imp_n1.expression.timbre) == 2
+    assert imp_n1.expression.timbre[1][1] == pytest.approx(0.8, abs=0.02)
+    assert len(imp_n1.expression.pressure) == 2
+    assert imp_n1.expression.pressure[1][1] == pytest.approx(0.9, abs=0.02)
+    assert imp_n2.fine_pitch_cents == pytest.approx(-15.0, abs=1.5)
+    assert imp_n2.pan == pytest.approx(0.5, abs=0.03)
+
+
+def test_midi_import_aftertouch_polytouch_lyrics_and_cue_markers(
+    tmp_path: Path,
+) -> None:
+    import mido
+    import pytest
+
+    from vibewhl.core.timeline import AftertouchEvent, PolyAftertouchEvent
+
+    tpb = 480
+    mid = mido.MidiFile(type=1, ticks_per_beat=tpb)
+    meta = mido.MidiTrack()
+    meta.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(120.0), time=0))
+    meta.append(mido.MetaMessage("lyrics", text="Hello", time=0))
+    meta.append(mido.MetaMessage("cue_marker", text="Cue 1", time=tpb))
+    meta.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(meta)
+
+    tr = mido.MidiTrack()
+    tr.append(mido.MetaMessage("track_name", name="keys", time=0))
+    tr.append(mido.Message("note_on", channel=0, note=60, velocity=100, time=0))
+    tr.append(mido.Message("aftertouch", channel=0, value=64, time=tpb // 2))
+    tr.append(mido.Message("polytouch", channel=0, note=60, value=100, time=tpb // 2))
+    tr.append(mido.Message("note_off", channel=0, note=60, velocity=0, time=tpb))
+    tr.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(tr)
+
+    p = tmp_path / "at_pt_lyrics.mid"
+    mid.save(str(p))
+
+    parsed = import_midi(p, mpe="auto")
+    assert parsed.lyrics == [(0.0, "Hello")]
+    assert parsed.cue_markers == [(1.0, "Cue 1")]
+    assert parsed.aftertouch_events["keys"] == [
+        AftertouchEvent(value=64, beat=0.5, channel=0)
+    ]
+    assert parsed.polytouch_events["keys"] == [
+        PolyAftertouchEvent(note=60, value=100, beat=1.0, channel=0)
+    ]
+    # Non-MPE polytouch mapped to NoteExpression.pressure while keeping raw polytouch_events
+    note = parsed.tracks["keys"][0]
+    assert note.expression is not None
+    assert len(note.expression.pressure) == 1
+    assert note.expression.pressure[0][0] == pytest.approx(1.0)
+    assert note.expression.pressure[0][1] == pytest.approx(100.0 / 127.0, abs=1e-4)
+    assert parsed.report.dropped == []

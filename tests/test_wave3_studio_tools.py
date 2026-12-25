@@ -299,6 +299,58 @@ def test_e5_audio_pitch_map_and_clip_integration() -> None:
     assert seg.num_samples == buf.num_samples
 
 
+def test_e5_audio_pitch_map_analyze_parity_and_edge_cases() -> None:
+    """Vectorized AudioPitchMap.analyze handles sustained/alternating tones, silence, short & invalid inputs."""
+    from vibewhl.core.pitch_map import _estimate_frame_f0_autocorr
+
+    # 1. Sustained A4 (440 Hz -> MIDI 69) and clip integration
+    a4 = _sine_buf(440.0, 0.8, amp=0.5)
+    pm_a4 = AudioPitchMap.analyze(a4)
+    assert len(pm_a4.notes) == 1
+    assert pm_a4.notes[0].detected_midi == pytest.approx(69.0, abs=0.1)
+    assert pm_a4.notes[0].confidence > 0.8
+
+    clip_a4 = AudioClip(source=a4, start_beat=0.0)
+    clip_pm = clip_a4.analyze_pitch_map()
+    assert clip_pm.to_dict() == pm_a4.to_dict()
+
+    # 2. Alternating two-note sequence (C4 -> G4) with silence gap
+    c4 = _sine_buf(261.6256, 0.4, amp=0.5).data
+    gap = np.zeros((2, int(0.15 * SAMPLE_RATE)), dtype=np.float32)
+    g4 = _sine_buf(391.9954, 0.4, amp=0.5).data
+    seq_buf = AudioBuffer(np.concatenate([c4, gap, g4], axis=1))
+    pm_seq = AudioPitchMap.analyze(seq_buf)
+    assert len(pm_seq.notes) == 2
+    assert pm_seq.notes[0].detected_midi == pytest.approx(60.0, abs=0.15)
+    assert pm_seq.notes[1].detected_midi == pytest.approx(67.0, abs=0.15)
+
+    # 3. Verify exact parity against per-frame _estimate_frame_f0_autocorr on first frame
+    win = 2048
+    hann = np.hanning(win)
+    mono = 0.5 * (a4.data[0].astype(np.float64) + a4.data[1].astype(np.float64))
+    hz_ref, conf_ref = _estimate_frame_f0_autocorr(
+        mono[:win] * hann, SAMPLE_RATE, 65.0, 1200.0
+    )
+    midi_ref = 69.0 + 12.0 * np.log2(hz_ref / 440.0)
+    assert abs(pm_a4.notes[0].detected_midi - midi_ref) < 0.02
+    assert abs(pm_a4.notes[0].confidence - conf_ref) < 0.02
+
+    # 4. Silence returns empty notes
+    silent = AudioBuffer(np.zeros((2, SAMPLE_RATE), dtype=np.float32))
+    assert AudioPitchMap.analyze(silent).notes == []
+
+    # 5. Short buffers: < 512 samples and 512..2047 samples
+    tiny = AudioBuffer(a4.data[:, :256].copy())
+    assert AudioPitchMap.analyze(tiny).notes == []
+    short_ok = AudioBuffer(a4.data[:, :1024].copy())
+    pm_short = AudioPitchMap.analyze(short_ok, min_note_sec=0.01)
+    assert len(pm_short.notes) == 1
+    assert pm_short.notes[0].detected_midi == pytest.approx(69.0, abs=0.2)
+
+    # 6. Invalid fmin_hz >= fmax_hz returns empty notes cleanly
+    assert AudioPitchMap.analyze(a4, fmin_hz=1200.0, fmax_hz=65.0).notes == []
+
+
 # -- E8 & E9: MidiFXRack, MPE, Session Players, Unified MIDI FX & DAWproject ---
 
 

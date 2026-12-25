@@ -8,12 +8,14 @@ exports expressive :class:`NoteEvent` sequences with :class:`NoteExpression`.
 
 from __future__ import annotations
 
+import bisect
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
+from scipy import fft as sp_fft
 
 from vibewhl.core.buffer import CHANNELS, SAMPLE_RATE, AudioBuffer
 from vibewhl.core.errors import LookupValidationError, ParameterValidationError
@@ -139,6 +141,89 @@ def _estimate_frame_f0_autocorr(
     return float(sr) / max(lag_f, 1.0), conf
 
 
+_PITCH_MAP_CHUNK_FRAMES: int = 128
+
+
+def _estimate_chunk_f0_autocorr(
+    frames_f32: np.ndarray,
+    sr: int,
+    min_lag: int,
+    max_lag: int,
+    hann_f32: np.ndarray,
+    rms_thresh: float,
+    n_fft: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized chunked float32 FFT autocorrelation F0 estimator for ``(B, W)`` frames."""
+    n_chunk = frames_f32.shape[0]
+    hz_out = np.zeros(n_chunk, dtype=np.float64)
+    conf_out = np.zeros(n_chunk, dtype=np.float64)
+    if n_chunk == 0:
+        return hz_out, conf_out
+
+    rms_sq = np.mean(frames_f32 * frames_f32, axis=1, dtype=np.float64)
+    active_idx = np.flatnonzero(rms_sq >= (rms_thresh * rms_thresh))
+    if active_idx.size == 0:
+        return hz_out, conf_out
+
+    windowed = frames_f32[active_idx] * hann_f32[np.newaxis, :]
+    energies = np.einsum("ij,ij->i", windowed, windowed, optimize=True).astype(
+        np.float64
+    )
+    en_mask = energies >= 1e-8
+    if not np.any(en_mask):
+        return hz_out, conf_out
+
+    active_idx = active_idx[en_mask]
+    w_act = windowed[en_mask]
+    x = w_act - np.mean(w_act, axis=1, keepdims=True)
+
+    spec = sp_fft.rfft(x, n=n_fft, axis=1)
+    power = spec.real * spec.real + spec.imag * spec.imag
+    ac = sp_fft.irfft(power, n=n_fft, axis=1)[:, : max_lag + 1]
+
+    ac0 = ac[:, 0].astype(np.float64)
+    ac0_mask = ac0 > 1e-12
+    if not np.any(ac0_mask):
+        return hz_out, conf_out
+
+    active_idx = active_idx[ac0_mask]
+    ac = ac[ac0_mask]
+    ac0 = ac0[ac0_mask]
+
+    sub = ac[:, min_lag : max_lag + 1].astype(np.float64) / ac0[:, np.newaxis]
+    peak_rel = np.argmax(sub, axis=1)
+    rows = np.arange(sub.shape[0])
+    conf = sub[rows, peak_rel]
+
+    voiced_mask = conf >= 0.35
+    if not np.any(voiced_mask):
+        return hz_out, conf_out
+
+    v_idx = active_idx[voiced_mask]
+    v_sub = sub[voiced_mask]
+    v_peak = peak_rel[voiced_mask]
+    v_conf = conf[voiced_mask]
+
+    lag_f = (min_lag + v_peak).astype(np.float64)
+    n_sub = v_sub.shape[1]
+    interp_mask = (v_peak > 0) & (v_peak < n_sub - 1)
+    if np.any(interp_mask):
+        im_rows = np.flatnonzero(interp_mask)
+        im_peaks = v_peak[interp_mask]
+        y0 = v_sub[im_rows, im_peaks - 1]
+        y1 = v_sub[im_rows, im_peaks]
+        y2 = v_sub[im_rows, im_peaks + 1]
+        denom = y0 - 2.0 * y1 + y2
+        good = np.abs(denom) > 1e-12
+        if np.any(good):
+            g_rows = im_rows[good]
+            lag_f[g_rows] += 0.5 * (y0[good] - y2[good]) / denom[good]
+
+    hz_out[v_idx] = float(sr) / np.maximum(lag_f, 1.0)
+    conf_out[v_idx] = v_conf
+    return hz_out, conf_out
+
+
 @dataclass
 class AudioPitchMap:
     """Non-destructive monophonic pitch-map attached to an :class:`AudioClip`."""
@@ -162,56 +247,91 @@ class AudioPitchMap:
         n = buf.num_samples
         if n < 512:
             return cls(notes=[], sample_rate=sr)
-        mono = 0.5 * (buf.data[0].astype(np.float64) + buf.data[1].astype(np.float64))
         win = 2048
         hop = 512
+        min_lag = max(2, int(sr / max(fmax_hz, 20.0)))
+        max_lag = min(win - 2, int(sr / max(fmin_hz, 20.0)))
+        if max_lag <= min_lag:
+            return cls(notes=[], sample_rate=sr)
+
+        mono = np.float32(0.5) * (
+            buf.data[0].astype(np.float32, copy=False)
+            + buf.data[1].astype(np.float32, copy=False)
+        )
         rms_thresh = 10.0 ** (float(rms_threshold_db) / 20.0)
-        n_frames = max(1, 1 + (max(0, n - win)) // hop)
+        if n < win:
+            padded = np.zeros(win, dtype=np.float32)
+            padded[:n] = mono
+            frames_view = padded[np.newaxis, :]
+        else:
+            frames_view = np.lib.stride_tricks.sliding_window_view(mono, win)[::hop]
+        n_frames = int(frames_view.shape[0])
         midis = np.full(n_frames, np.nan, dtype=np.float64)
         confs = np.zeros(n_frames, dtype=np.float64)
-        hann = np.hanning(win)
+        hann_f32 = np.hanning(win).astype(np.float32)
+        n_fft = 1 << (2 * win - 1).bit_length()
 
-        for i in range(n_frames):
-            s0 = i * hop
-            s1 = min(n, s0 + win)
-            seg = np.zeros(win, dtype=np.float64)
-            seg[: s1 - s0] = mono[s0:s1]
-            rms = math.sqrt(float(np.mean(seg * seg)))
-            if rms < rms_thresh:
-                continue
-            hz, conf = _estimate_frame_f0_autocorr(seg * hann, sr, fmin_hz, fmax_hz)
-            if hz > 0.0:
-                midis[i] = 69.0 + 12.0 * math.log2(hz / 440.0)
-                confs[i] = conf
+        for c0 in range(0, n_frames, _PITCH_MAP_CHUNK_FRAMES):
+            c1 = min(n_frames, c0 + _PITCH_MAP_CHUNK_FRAMES)
+            hz_c, conf_c = _estimate_chunk_f0_autocorr(
+                frames_view[c0:c1],
+                sr,
+                min_lag,
+                max_lag,
+                hann_f32,
+                rms_thresh,
+                n_fft,
+            )
+            voiced = hz_c > 0.0
+            if np.any(voiced):
+                midis[c0:c1][voiced] = 69.0 + 12.0 * np.log2(hz_c[voiced] / 440.0)
+                confs[c0:c1][voiced] = conf_c[voiced]
 
-        # Segment contiguous voiced frames with pitch stability
+        # Segment contiguous voiced frames with pitch stability (O(1) running median)
         notes: list[PitchNote] = []
+        pitch_tol = float(pitch_change_semitones)
+        min_note = float(min_note_sec)
         i = 0
         while i < n_frames:
-            if not math.isfinite(midis[i]):
+            m_val = float(midis[i])
+            if not math.isfinite(m_val):
                 i += 1
                 continue
             start_f = i
-            anchor = float(midis[i])
-            vals = [anchor]
-            c_vals = [float(confs[i])]
+            sorted_vals: list[float] = [m_val]
+            conf_sum = float(confs[i])
+            conf_count = 1
             i += 1
-            while i < n_frames and math.isfinite(midis[i]):
-                med = float(np.median(vals))
-                if abs(float(midis[i]) - med) > float(pitch_change_semitones):
+            while i < n_frames:
+                cur_m = float(midis[i])
+                if not math.isfinite(cur_m):
                     break
-                vals.append(float(midis[i]))
-                c_vals.append(float(confs[i]))
+                mid_idx = conf_count >> 1
+                if conf_count & 1:
+                    med = sorted_vals[mid_idx]
+                else:
+                    med = 0.5 * (sorted_vals[mid_idx - 1] + sorted_vals[mid_idx])
+                if abs(cur_m - med) > pitch_tol:
+                    break
+                bisect.insort(sorted_vals, cur_m)
+                conf_sum += float(confs[i])
+                conf_count += 1
                 i += 1
             t0 = (start_f * hop) / float(sr)
             t1 = min(n / float(sr), ((i - 1) * hop + win) / float(sr))
-            if t1 - t0 >= float(min_note_sec):
+            if t1 - t0 >= min_note:
+                mid_idx = conf_count >> 1
+                final_med = (
+                    sorted_vals[mid_idx]
+                    if (conf_count & 1)
+                    else 0.5 * (sorted_vals[mid_idx - 1] + sorted_vals[mid_idx])
+                )
                 notes.append(
                     PitchNote(
                         start_sec=round(t0, 6),
                         end_sec=round(t1, 6),
-                        detected_midi=round(float(np.median(vals)), 4),
-                        confidence=round(float(np.mean(c_vals)), 4),
+                        detected_midi=round(final_med, 4),
+                        confidence=round(conf_sum / float(conf_count), 4),
                     )
                 )
         return cls(notes=notes, sample_rate=sr)

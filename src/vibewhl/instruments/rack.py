@@ -1171,6 +1171,7 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         allow_custom_dsp: bool = False,
         allow_external_paths: bool = False,
         allowed_root: str | Any | None = None,
+        allow_ffmpeg: bool = False,
     ) -> InstrumentRack:
         """Reconstruct an ``InstrumentRack`` from a ``kind='instrument_rack'`` ``Preset``."""
         from vibewhl.core._hooks import get_build_instrument_from_preset_handler
@@ -1191,6 +1192,7 @@ class InstrumentRack(ExpressiveInstrumentMixin):
                 allow_custom_dsp=allow_custom_dsp,
                 allow_external_paths=allow_external_paths,
                 allowed_root=allowed_root,
+                allow_ffmpeg=allow_ffmpeg,
             )
             layer_midi_fx = (
                 _build_midi_fx_chain_from_specs(

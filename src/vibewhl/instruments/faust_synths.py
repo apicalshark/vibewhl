@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Annotated, Any
 
 import numpy as np
@@ -2294,7 +2292,7 @@ class Synth(ExpressiveInstrumentMixin):
                     bool,
                     np.ndarray | None,
                     bool,
-                    np.ndarray,
+                    np.ndarray | None,
                     bool,
                     list[tuple[int, int, float, float]],
                 ]
@@ -2314,7 +2312,7 @@ class Synth(ExpressiveInstrumentMixin):
                         bool,
                         np.ndarray | None,
                         bool,
-                        np.ndarray,
+                        np.ndarray | None,
                         bool,
                         list[tuple[int, int, float, float]],
                     ]
@@ -2325,15 +2323,23 @@ class Synth(ExpressiveInstrumentMixin):
                     if span_len <= 0:
                         continue
 
+                    span_has_pressure = pressure_desc is not None and any(
+                        n.expression is not None and bool(n.expression.pressure)
+                        for n, _, _ in span_notes
+                    )
                     pressure_arr: np.ndarray | None = (
                         np.zeros(span_len, dtype=np.float32)
-                        if pressure_desc is not None
+                        if span_has_pressure
                         else None
                     )
                     has_pressure_slider = False
+                    span_has_timbre = timbre_desc is not None and any(
+                        n.expression is not None and bool(n.expression.timbre)
+                        for n, _, _ in span_notes
+                    )
                     timbre_arr: np.ndarray | None = (
                         np.full(span_len, t_default, dtype=np.float32)
-                        if timbre_desc is not None
+                        if span_has_timbre
                         else None
                     )
                     has_timbre = False
@@ -2350,7 +2356,10 @@ class Synth(ExpressiveInstrumentMixin):
                         float(span_notes[0][0].velocity) / 127.0,
                         dtype=np.float32,
                     )
-                    pan_arr = np.zeros(span_len, dtype=np.float32)
+                    span_has_pan = any(abs(n.pan) > 1e-3 for n, _, _ in span_notes)
+                    pan_arr: np.ndarray | None = (
+                        np.zeros(span_len, dtype=np.float32) if span_has_pan else None
+                    )
                     has_pan = False
                     mod_xy_spans: list[tuple[int, int, float, float]] = []
 
@@ -2545,9 +2554,10 @@ class Synth(ExpressiveInstrumentMixin):
                                 if timbre_arr is not None:
                                     timbre_arr[b_prev:i0] = timbre_arr[i0]
                         gate_arr[i0:gate_end] = 1.0
-                        if abs(note.pan) > 1e-3:
-                            has_pan = True
-                        pan_arr[i0:next_i0] = float(np.clip(note.pan, -1.0, 1.0))
+                        if pan_arr is not None:
+                            if abs(note.pan) > 1e-3:
+                                has_pan = True
+                            pan_arr[i0:next_i0] = float(np.clip(note.pan, -1.0, 1.0))
                         mx_off = (
                             float(note.mod_x) - 0.5
                             if abs(float(note.mod_x) - 0.5) > 1e-4
@@ -2589,38 +2599,14 @@ class Synth(ExpressiveInstrumentMixin):
                     )
                 return prepared_spans
 
-            max_workers = min(len(lanes), os.cpu_count() or 1, 4)
-            if len(lanes) == 1 or max_workers <= 1:
-                all_prepared_lanes = [_prepare_lane_spans(ln) for ln in lanes]
-            else:
-                with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                    all_prepared_lanes = list(pool.map(_prepare_lane_spans, lanes))
-
-            all_rendered_lanes: list[
-                list[
-                    tuple[
-                        int,
-                        int,
-                        np.ndarray,
-                        np.ndarray,
-                        bool,
-                        list[tuple[int, int, float, float]],
-                    ]
-                ]
-            ] = []
-            need_post_parallel = False
+            # Stream each lane in deterministic lane_idx order so only one lane's
+            # span automation and stereo audio buffers are live at a time.
+            # DawDreamer/JUCE RenderEngine is not thread-safe under concurrent
+            # multi-thread render() calls, so single-engine streaming avoids
+            # deadlocks while keeping peak 4x RAM bounded to O(1) lane.
             rendered_any = False
-            for prepared_spans in all_prepared_lanes:
-                lane_rendered: list[
-                    tuple[
-                        int,
-                        int,
-                        np.ndarray,
-                        np.ndarray,
-                        bool,
-                        list[tuple[int, int, float, float]],
-                    ]
-                ] = []
+            for ln in lanes:
+                prepared_spans = _prepare_lane_spans(ln)
                 for (
                     span_s0,
                     span_s1,
@@ -2674,71 +2660,32 @@ class Synth(ExpressiveInstrumentMixin):
                         )
                         span_audio = np.concatenate([span_audio, pad], axis=1)
                     else:
-                        span_audio = span_audio[:, :span_len].copy()
-                    if has_pan or mod_xy_spans:
-                        need_post_parallel = True
-                    lane_rendered.append(
-                        (span_s0, span_s1, span_audio, pan_arr, has_pan, mod_xy_spans)
-                    )
-                all_rendered_lanes.append(lane_rendered)
+                        span_audio = span_audio[:, :span_len]
 
-        def _postprocess_lane_spans(
-            rendered_spans: list[
-                tuple[
-                    int,
-                    int,
-                    np.ndarray,
-                    np.ndarray,
-                    bool,
-                    list[tuple[int, int, float, float]],
-                ]
-            ],
-        ) -> list[tuple[int, int, np.ndarray]]:
-            lane_results: list[tuple[int, int, np.ndarray]] = []
-            for (
-                span_s0,
-                span_s1,
-                span_audio,
-                pan_arr,
-                has_pan,
-                mod_xy_spans,
-            ) in rendered_spans:
-                if mod_xy_spans:
-                    from vibewhl.instruments.protocol import apply_note_expression_post
+                    if mod_xy_spans:
+                        from vibewhl.instruments.protocol import (
+                            apply_note_expression_post,
+                        )
 
-                    for m0, m1, mx_off, my_off in mod_xy_spans:
-                        if m1 > m0:
-                            span_audio[:, m0:m1] = apply_note_expression_post(
-                                span_audio[:, m0:m1],
-                                mod_x_offset=mx_off,
-                                mod_y_offset=my_off,
-                                resample_pitch=False,
-                            )
+                        span_audio = span_audio.copy()
+                        for m0, m1, mx_off, my_off in mod_xy_spans:
+                            if m1 > m0:
+                                span_audio[:, m0:m1] = apply_note_expression_post(
+                                    span_audio[:, m0:m1],
+                                    mod_x_offset=mx_off,
+                                    mod_y_offset=my_off,
+                                    resample_pitch=False,
+                                )
 
-                if has_pan:
-                    angle = (pan_arr + 1.0) * (np.pi / 4.0)
-                    span_audio[0] *= np.cos(angle).astype(np.float32) * np.float32(
-                        np.sqrt(2.0)
-                    )
-                    span_audio[1] *= np.sin(angle).astype(np.float32) * np.float32(
-                        np.sqrt(2.0)
-                    )
+                    if has_pan and pan_arr is not None:
+                        if not mod_xy_spans:
+                            span_audio = span_audio.copy()
+                        angle = (pan_arr + np.float32(1.0)) * np.float32(np.pi / 4.0)
+                        s2 = np.float32(np.sqrt(2.0))
+                        span_audio[0] *= np.cos(angle) * s2
+                        span_audio[1] *= np.sin(angle) * s2
 
-                lane_results.append((span_s0, span_s1, span_audio))
-            return lane_results
-
-        if need_post_parallel and len(all_rendered_lanes) > 1 and max_workers > 1:
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                all_lane_spans = list(
-                    pool.map(_postprocess_lane_spans, all_rendered_lanes)
-                )
-        else:
-            all_lane_spans = [_postprocess_lane_spans(lr) for lr in all_rendered_lanes]
-
-        # Accumulate in deterministic lane_idx order
-        for lane_spans in all_lane_spans:
-            for s0, s1, span_audio in lane_spans:
-                out[:, s0:s1] += span_audio
+                    out[:, span_s0:span_s1] += span_audio
 
         return out
 

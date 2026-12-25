@@ -253,7 +253,8 @@ def test_unsupported_markings_logged_in_interchange_report() -> None:
     assert "<slur>" in dropped_items
     assert "<trill-mark>" in dropped_items
     assert "<grace>" in dropped_items
-    assert "<lyric>" in dropped_items
+    assert "<lyric>" not in dropped_items
+    assert any(ly.get("text") == "La" for ly in score.lyrics)
     assert "<defaults>" in dropped_items
     assert "<print>" in dropped_items
     assert "<articulations>" in approx_items
@@ -276,7 +277,8 @@ w: la la la la
     assert "slur" in abc_dropped
     assert "!trill!" in abc_dropped
     assert "grace_notes" in abc_dropped
-    assert "w:" in abc_dropped
+    assert "w:" not in abc_dropped
+    assert [ly["text"] for ly in abc_score.lyrics] == ["la", "la", "la", "la"]
     assert "guitar_chords" in abc_dropped
     assert "|:" in abc_approx or ":|" in abc_approx
 
@@ -394,3 +396,201 @@ def test_mxl_security_limits_and_malformed_archives(
         )
     with pytest.raises(ValueError, match="exceeds maximum allowed size"):
         import_musicxml(big_zip)
+
+
+def test_musicxml_transpose_sounding_and_written_pitch() -> None:
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Bb Trumpet</part-name></score-part>
+    <score-part id="P2"><part-name>Contrabass</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>1</divisions>
+        <transpose>
+          <diatonic>-1</diatonic>
+          <chromatic>-2</chromatic>
+        </transpose>
+      </attributes>
+      <note>
+        <pitch><step>C</step><octave>4</octave></pitch>
+        <duration>1</duration>
+      </note>
+    </measure>
+  </part>
+  <part id="P2">
+    <measure number="1">
+      <attributes>
+        <divisions>1</divisions>
+        <transpose>
+          <chromatic>0</chromatic>
+          <octave-change>-1</octave-change>
+        </transpose>
+      </attributes>
+      <note>
+        <pitch><step>C</step><octave>3</octave></pitch>
+        <duration>1</duration>
+      </note>
+    </measure>
+  </part>
+</score-partwise>
+"""
+    sounding, report = parse_musicxml(xml, sounding_pitch=True)
+    assert sounding.is_sounding_pitch is True
+    assert (
+        sounding.parts["Bb Trumpet"][0].pitch == 58
+    )  # written C4 (60) -> sounding Bb3 (58)
+    assert (
+        sounding.parts["Contrabass"][0].pitch == 36
+    )  # written C3 (48) -> sounding C2 (36)
+    assert sounding.part_transpositions["Bb Trumpet"]["chromatic"] == -2
+    assert sounding.part_transpositions["Contrabass"]["octave_change"] == -1
+    assert any("transpose:Bb Trumpet" in entry for entry in report.converted)
+
+    written_from_sounding = sounding.to_written_pitch()
+    assert written_from_sounding.is_sounding_pitch is False
+    assert written_from_sounding.parts["Bb Trumpet"][0].pitch == 60
+    assert written_from_sounding.parts["Contrabass"][0].pitch == 48
+
+    back_to_sounding = written_from_sounding.to_sounding_pitch()
+    assert back_to_sounding.is_sounding_pitch is True
+    assert back_to_sounding.parts["Bb Trumpet"][0].pitch == 58
+    assert back_to_sounding.parts["Contrabass"][0].pitch == 36
+
+    written_direct, _ = parse_musicxml(xml, sounding_pitch=False)
+    assert written_direct.is_sounding_pitch is False
+    assert written_direct.parts["Bb Trumpet"][0].pitch == 60
+    assert written_direct.to_sounding_pitch().parts["Bb Trumpet"][0].pitch == 58
+
+
+def test_lyrics_roundtrip_and_repeat_unrolling() -> None:
+    from vibewhl.core.score_io import ScoreData, format_abc, format_musicxml
+    from vibewhl.core.timeline import NoteEvent
+
+    score = ScoreData(
+        parts={
+            "Vocal": [
+                NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=90),
+                NoteEvent(pitch=62, start_beat=1.0, duration_beats=1.0, velocity=90),
+                NoteEvent(pitch=64, start_beat=2.0, duration_beats=2.0, velocity=90),
+            ]
+        },
+        bpm=120.0,
+        beats_per_bar=4,
+        repeats=[{"start_beat": 0.0, "end_beat": 4.0, "times": 2}],
+        lyrics=[
+            {
+                "beat": 0.0,
+                "text": "Hel",
+                "part": "Vocal",
+                "verse": 1,
+                "syllabic": "begin",
+            },
+            {"beat": 1.0, "text": "lo", "part": "Vocal", "verse": 1, "syllabic": "end"},
+            {
+                "beat": 2.0,
+                "text": "world",
+                "part": "Vocal",
+                "verse": 1,
+                "syllabic": "single",
+            },
+        ],
+    )
+
+    # MusicXML round-trip preserves lyrics
+    mxml, _ = format_musicxml(score)
+    assert "<lyric" in mxml
+    parsed_mxml, _ = parse_musicxml(mxml)
+    assert [ly["text"] for ly in parsed_mxml.lyrics] == ["Hel", "lo", "world"]
+
+    # ABC round-trip preserves lyrics
+    abc_text, _ = format_abc(score)
+    assert "w:" in abc_text
+    parsed_abc, _ = parse_abc(abc_text)
+    assert [ly["text"] for ly in parsed_abc.lyrics] == ["Hel", "lo", "world"]
+
+    # Repeat unrolling duplicates and shifts lyrics
+    unrolled = score.unroll_repeats()
+    assert len(unrolled.lyrics) == 6
+    beats = sorted(float(ly["beat"]) for ly in unrolled.lyrics)
+    assert beats == [0.0, 1.0, 2.0, 4.0, 5.0, 6.0]
+
+
+def test_musescore_mscx_and_mscz_import_and_security(tmp_path: Path) -> None:
+    from vibewhl.core import import_musescore, import_score, parse_musescore
+
+    mscx = """<?xml version="1.0" encoding="UTF-8"?>
+<museScore version="4.00">
+  <Score>
+    <metaTag name="workTitle">Muse Demo</metaTag>
+    <metaTag name="composer">Test Composer</metaTag>
+    <Part id="1">
+      <Staff id="1"/>
+      <trackName>Piano</trackName>
+    </Part>
+    <Staff id="1">
+      <Measure>
+        <voice>
+          <TimeSig><sigN>4</sigN><sigD>4</sigD></TimeSig>
+          <KeySig><accidental>0</accidental></KeySig>
+          <Tempo><tempo>2.0</tempo></Tempo>
+          <Chord>
+            <durationType>quarter</durationType>
+            <Lyrics><text>Do</text></Lyrics>
+            <Note><pitch>60</pitch></Note>
+          </Chord>
+          <Chord>
+            <durationType>quarter</durationType>
+            <Lyrics><text>Re</text></Lyrics>
+            <Note><pitch>62</pitch></Note>
+          </Chord>
+          <Rest><durationType>half</durationType></Rest>
+        </voice>
+      </Measure>
+    </Staff>
+  </Score>
+</museScore>
+"""
+    score, report = parse_musescore(mscx)
+    assert report.format == "mscx"
+    assert score.title == "Muse Demo"
+    assert score.composer == "Test Composer"
+    assert score.bpm == pytest.approx(120.0)
+    assert "Piano" in score.parts
+    assert [n.pitch for n in score.parts["Piano"]] == [60, 62]
+    assert [ly["text"] for ly in score.lyrics] == ["Do", "Re"]
+
+    # .mscx file via import_score
+    mscx_path = tmp_path / "demo.mscx"
+    mscx_path.write_text(mscx, encoding="utf-8")
+    s_mscx, r_mscx = import_score(mscx_path)
+    assert r_mscx.format == "mscx"
+    assert [n.pitch for n in s_mscx.parts["Piano"]] == [60, 62]
+
+    # .mscz ZIP archive via import_musescore and import_score
+    mscz_path = tmp_path / "demo.mscz"
+    with zipfile.ZipFile(mscz_path, "w") as zf:
+        zf.writestr(
+            "META-INF/container.xml",
+            '<container><rootfiles><rootfile full-path="score.mscx"/></rootfiles></container>',
+        )
+        zf.writestr("score.mscx", mscx)
+    s_mscz, r_mscz = import_musescore(mscz_path)
+    assert r_mscz.format == "mscz"
+    assert [n.pitch for n in s_mscz.parts["Piano"]] == [60, 62]
+    s_auto, _ = import_score(mscz_path)
+    assert len(s_auto.parts["Piano"]) == 2
+
+    # Security: path traversal in .mscz rejected
+    evil_mscz = tmp_path / "evil.mscz"
+    with zipfile.ZipFile(evil_mscz, "w") as zf:
+        zf.writestr("../escape.mscx", mscx)
+    with pytest.raises(ValueError, match="Directory traversal"):
+        import_musescore(evil_mscz)
+
+    # Security: DOCTYPE / XXE rejected
+    xxe_mscx = '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY x "y">]><museScore/>'
+    with pytest.raises(ValueError, match="Disallowed XML"):
+        parse_musescore(xxe_mscx)

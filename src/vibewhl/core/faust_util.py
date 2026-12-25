@@ -13,7 +13,7 @@ from typing import Any
 
 import numpy as np
 
-DEFAULT_POOL_MAX_SIZE: int = 32
+DEFAULT_POOL_MAX_SIZE: int = 8
 _EMPTY_STEREO: np.ndarray = np.zeros((2, 1), dtype=np.float32)
 _SILENCE_FAUST_STDERR_ENV = "VIBEWHL_SILENCE_FAUST_STDERR"
 _STDERR_REDIRECT_LOCK = threading.RLock()

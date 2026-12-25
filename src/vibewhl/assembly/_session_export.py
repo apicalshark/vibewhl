@@ -4,7 +4,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from vibewhl.core.buffer import (
     ClipGuard,
@@ -48,6 +48,11 @@ class _SessionExportMixin(_SessionMixinHost):
             Sequence[ProgramChangeEvent | tuple[float, int] | tuple[float, int, int]],
         ]
         | None = None,
+        midi_type: Literal[0, 1] = 1,
+        mpe: bool = False,
+        mpe_zone: Literal["lower", "upper"] = "lower",
+        mpe_member_channels: int = 15,
+        mpe_pitch_bend_range: float = 48.0,
         report: InterchangeReport | None = None,
     ) -> MidiExportResult:
         """Export active ``PatternClip`` tracks in this Session to a Type-1 MIDI file.
@@ -195,6 +200,11 @@ class _SessionExportMixin(_SessionMixinHost):
             key_signatures=resolved_keys,
             meter_map=self.meter_map,
             markers=pl_markers or None,
+            midi_type=midi_type,
+            mpe=mpe,
+            mpe_zone=mpe_zone,
+            mpe_member_channels=mpe_member_channels,
+            mpe_pitch_bend_range=mpe_pitch_bend_range,
             report=active_report,
         )
         return MidiExportResult(out_path, report=active_report)

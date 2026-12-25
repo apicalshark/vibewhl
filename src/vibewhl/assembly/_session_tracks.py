@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
-from vibewhl.assembly._session_mix_helpers import _clone_clip_for_attachment
+import vibewhl.assembly._session_mix_helpers as _mix_h
 from vibewhl.assembly._session_models import (
     ModulationRoute,
     SendsSpec,
@@ -121,7 +121,7 @@ class _SessionTracksMixin(_SessionMixinHost):
                     f"add_track() clips must be Clip instances, got {type(c).__name__}"
                 )
         if isolate:
-            clip_list = [_clone_clip_for_attachment(c) for c in clip_list]
+            clip_list = [_mix_h._clone_clip_for_attachment(c) for c in clip_list]
         if pattern is not None:
             pat = (
                 pattern
@@ -538,7 +538,7 @@ class _SessionTracksMixin(_SessionMixinHost):
                 f"Unknown track '{resolved_track}'. Add it with add_track() first."
             )
         if isolate:
-            resolved_clip = _clone_clip_for_attachment(resolved_clip)
+            resolved_clip = _mix_h._clone_clip_for_attachment(resolved_clip)
         return self.playlist.add_clip(resolved_track, resolved_clip)
 
     def remove_clip(self, track_name: str, clip: Clip | int) -> Clip:
@@ -642,10 +642,11 @@ class _SessionTracksMixin(_SessionMixinHost):
         notes: list[NoteEvent] = []
         cc_events: list[CCEvent] = []
         pitch_bends: list[PitchBendEvent] = []
-        for pc in self._merged_clips(track):
+        for pc in _mix_h.collect_track_pattern_clips(
+            self._merged_clips(track), self.playlist, track.name, tl
+        ):
             if (
-                not isinstance(pc, PatternClip)
-                or pc.mute
+                pc.mute
                 or float(pc.start_beat) >= limit
                 or not sections.has_unmuted_overlap(
                     float(pc.start_beat), min(float(pc.end_beat), limit)
@@ -703,10 +704,10 @@ class _SessionTracksMixin(_SessionMixinHost):
         if total <= 0:
             return AudioBuffer.silence(0)
 
-        import vibewhl.assembly._session_mix_helpers as _mix_h
-
         clips = self._merged_clips(track)
-        pattern_clips = [c for c in clips if isinstance(c, PatternClip)]
+        pattern_clips = _mix_h.collect_track_pattern_clips(
+            clips, self.playlist, track.name, tl
+        )
         audio_clips = _mix_h.collect_track_audio_clips(
             clips, self.playlist, track.name, tl
         )

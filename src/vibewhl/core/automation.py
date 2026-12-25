@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 
@@ -32,7 +33,15 @@ def _warp_tension(t: np.ndarray, tension: float) -> np.ndarray:
     clamped = float(np.clip(tension, -1.0, 1.0))
     if clamped == 0.0:
         return t
+    if t.dtype == np.float32:
+        return np.power(
+            np.clip(t, np.float32(0.0), np.float32(1.0)),
+            np.float32(2.0 ** (-2.0 * clamped)),
+        )
     return np.power(np.clip(t, 0.0, 1.0), 2.0 ** (-2.0 * clamped))
+
+
+_AUTOMATION_CHUNK_FRAMES: int = 65536
 
 
 def _eval_segment_values(
@@ -44,64 +53,61 @@ def _eval_segment_values(
 ) -> np.ndarray:
     """Evaluate a single curve/tension mode over normalized progress ``t`` in ``[0, 1]``.
 
-    For ``"exp"`` and ``"log"`` segments:
-    - When both endpoints are strictly positive (``y0 > 0`` and ``y1 > 0``, plus
-      ``y0 != y1`` for ``"log"``), exact positive-ratio exponential / logarithmic
-      interpolation is used (preserving geometric midpoints for filter sweeps).
-    - When either endpoint is ``<= 0``, normalized exponential shaping
-      ``s_exp(u) = (exp(k * u) - 1) / (exp(k) - 1)`` and its exact inverse
-      ``s_log(u) = log(1 + (exp(k) - 1) * u) / k`` are mapped onto
-      ``y0 + s(u) * (y1 - y0)`` so dB fades, 0..1 mixes, and -1..+1 pan moves retain
-      smooth non-linear curvature without NaN/Inf.
+    Preserves ``t.dtype`` (``float32`` for audio-rate chunked evaluation, ``float64``
+    for scalar/thinning paths).
     """
+    use_f32 = t.dtype == np.float32
+    dtype: Any = np.float32 if use_f32 else np.float64
     if curve == "step":
-        return np.broadcast_to(np.asarray(y0, dtype=np.float64), t.shape).copy()
+        return np.broadcast_to(np.asarray(y0, dtype=dtype), t.shape).copy()
 
     u = _warp_tension(t, tension)
+    y0_arr = np.asarray(y0, dtype=dtype)
+    y1_arr = np.asarray(y1, dtype=dtype)
     if curve == "linear":
-        return y0 + u * (y1 - y0)
+        return y0_arr + u * (y1_arr - y0_arr)
     if curve == "smooth":
-        s = u * u * (3.0 - 2.0 * u)
-        return y0 + s * (y1 - y0)
+        s = u * u * (dtype(3.0) - dtype(2.0) * u)
+        return y0_arr + s * (y1_arr - y0_arr)
+    k_val = dtype(_NORM_CURVE_K)
+    exp_k_m1 = dtype(_NORM_CURVE_EXP_K_MINUS_1)
     if curve == "exp":
-        y0_arr = np.asarray(y0, dtype=np.float64)
-        y1_arr = np.asarray(y1, dtype=np.float64)
         if y0_arr.ndim == 0 and y1_arr.ndim == 0:
             y0_f = float(y0_arr)
             y1_f = float(y1_arr)
             if y0_f > 0.0 and y1_f > 0.0:
-                return y0_f * np.power(y1_f / y0_f, u)
-            s_exp = np.expm1(_NORM_CURVE_K * u) / _NORM_CURVE_EXP_K_MINUS_1
-            return y0_f + s_exp * (y1_f - y0_f)
-        pos = (y0_arr > 0.0) & (y1_arr > 0.0)
-        safe_y0 = np.where(pos, y0_arr, 1.0)
-        safe_y1 = np.where(pos, y1_arr, 1.0)
+                return dtype(y0_f) * np.power(dtype(y1_f / y0_f), u)
+            s_exp = np.expm1(k_val * u) / exp_k_m1
+            return dtype(y0_f) + s_exp * dtype(y1_f - y0_f)
+        pos = (y0_arr > dtype(0.0)) & (y1_arr > dtype(0.0))
+        safe_y0 = np.where(pos, y0_arr, dtype(1.0))
+        safe_y1 = np.where(pos, y1_arr, dtype(1.0))
         exp_vals = safe_y0 * np.power(safe_y1 / safe_y0, u)
-        s_exp = np.expm1(_NORM_CURVE_K * u) / _NORM_CURVE_EXP_K_MINUS_1
+        s_exp = np.expm1(k_val * u) / exp_k_m1
         norm_vals = y0_arr + s_exp * (y1_arr - y0_arr)
         return np.where(pos, exp_vals, norm_vals)
     if curve == "log":
-        y0_arr = np.asarray(y0, dtype=np.float64)
-        y1_arr = np.asarray(y1, dtype=np.float64)
         if y0_arr.ndim == 0 and y1_arr.ndim == 0:
             y0_f = float(y0_arr)
             y1_f = float(y1_arr)
             if y0_f > 0.0 and y1_f > 0.0 and y0_f != y1_f:
-                lin = y0_f + u * (y1_f - y0_f)
-                s = (np.log(lin) - np.log(y0_f)) / (np.log(y1_f) - np.log(y0_f))
-                return y0_f + s * (y1_f - y0_f)
-            s_log = np.log1p(_NORM_CURVE_EXP_K_MINUS_1 * u) / _NORM_CURVE_K
-            return y0_f + s_log * (y1_f - y0_f)
-        pos = (y0_arr > 0.0) & (y1_arr > 0.0) & (y0_arr != y1_arr)
-        safe_y0 = np.where(pos, y0_arr, 1.0)
-        safe_y1 = np.where(pos, y1_arr, 2.0)
+                lin = dtype(y0_f) + u * dtype(y1_f - y0_f)
+                log_y0 = np.log(dtype(y0_f))
+                log_y1 = np.log(dtype(y1_f))
+                s = (np.log(lin) - log_y0) / (log_y1 - log_y0)
+                return dtype(y0_f) + s * dtype(y1_f - y0_f)
+            s_log = np.log1p(exp_k_m1 * u) / k_val
+            return dtype(y0_f) + s_log * dtype(y1_f - y0_f)
+        pos = (y0_arr > dtype(0.0)) & (y1_arr > dtype(0.0)) & (y0_arr != y1_arr)
+        safe_y0 = np.where(pos, y0_arr, dtype(1.0))
+        safe_y1 = np.where(pos, y1_arr, dtype(2.0))
         lin_safe = safe_y0 + u * (safe_y1 - safe_y0)
         s = (np.log(lin_safe) - np.log(safe_y0)) / (np.log(safe_y1) - np.log(safe_y0))
         log_vals = safe_y0 + s * (safe_y1 - safe_y0)
-        s_log = np.log1p(_NORM_CURVE_EXP_K_MINUS_1 * u) / _NORM_CURVE_K
+        s_log = np.log1p(exp_k_m1 * u) / k_val
         norm_vals = y0_arr + s_log * (y1_arr - y0_arr)
         return np.where(pos, log_vals, norm_vals)
-    return y0 + u * (y1 - y0)
+    return y0_arr + u * (y1_arr - y0_arr)
 
 
 def _eval_scalar_segment(
@@ -240,15 +246,6 @@ class AutomationLane:
         beats = np.array([p.beat for p in pts], dtype=np.float64)
         xs = timeline.beats_to_seconds_array(beats) * float(timeline.sample_rate)
         ys = np.array([p.value for p in pts], dtype=np.float64)
-        idx = np.clip(np.searchsorted(xs, x_pos, side="right") - 1, 0, len(xs) - 2)
-        x0 = xs[idx]
-        x1 = xs[idx + 1]
-        y0 = ys[idx]
-        y1 = ys[idx + 1]
-        dx = x1 - x0
-        safe_dx = np.where(dx > 0.0, dx, 1.0)
-        t = np.where(dx > 0.0, np.clip((x_pos - x0) / safe_dx, 0.0, 1.0), 0.0)
-
         seg_specs: list[tuple[CurveType, float]] = [
             (
                 p.curve if p.curve is not None else default_curve,
@@ -257,35 +254,58 @@ class AutomationLane:
             for p in pts[:-1]
         ]
         unique_specs = set(seg_specs)
-        if len(unique_specs) == 1:
-            spec_curve, spec_tension = next(iter(unique_specs))
-            if spec_curve == "smooth" and spec_tension == 0.0:
-                s = t * t * (3.0 - 2.0 * t)
-                out = np.where(dx > 0.0, y0 + s * (y1 - y0), y0)
-            else:
-                vals = _eval_segment_values(t, y0, y1, spec_curve, spec_tension)
-                out = np.where(dx > 0.0, vals, y0)
-        else:
-            out = np.empty(x_pos.shape, dtype=np.float64)
-            spec_groups: dict[tuple[CurveType, float], list[int]] = {}
+        spec_groups: dict[tuple[CurveType, float], list[int]] = {}
+        if len(unique_specs) > 1:
             for seg_i, spec in enumerate(seg_specs):
                 spec_groups.setdefault(spec, []).append(seg_i)
-            for (spec_curve, spec_tension), seg_indices in spec_groups.items():
-                mask = np.isin(idx, seg_indices)
-                if not np.any(mask):
-                    continue
-                vals = _eval_segment_values(
-                    t[mask], y0[mask], y1[mask], spec_curve, spec_tension
-                )
-                out[mask] = np.where(dx[mask] > 0.0, vals, y0[mask])
 
-        out[x_pos < xs[0]] = ys[0]
+        n_total = int(x_pos.size)
+        out = np.empty(x_pos.shape, dtype=np.float32)
+        out_flat = out.reshape(-1)
+        x_flat = x_pos.reshape(-1)
         last_curve = seg_specs[-1][0]
-        if last_curve == "step" and xs[-1] > xs[-2]:
-            out[x_pos >= xs[-1]] = ys[-1]
-        else:
-            out[x_pos > xs[-1]] = ys[-1]
-        return out.astype(np.float32)
+        y_first = float(ys[0])
+        y_last = float(ys[-1])
+        x_first = float(xs[0])
+        x_last = float(xs[-1])
+        step_last = last_curve == "step" and xs[-1] > xs[-2]
+
+        for c0 in range(0, n_total, _AUTOMATION_CHUNK_FRAMES):
+            c1 = min(n_total, c0 + _AUTOMATION_CHUNK_FRAMES)
+            xc = x_flat[c0:c1]
+            idx = np.clip(np.searchsorted(xs, xc, side="right") - 1, 0, len(xs) - 2)
+            x0 = xs[idx]
+            x1 = xs[idx + 1]
+            y0_c = ys[idx]
+            y1_c = ys[idx + 1]
+            dx = x1 - x0
+            safe_dx = np.where(dx > 0.0, dx, 1.0)
+            t = np.where(dx > 0.0, np.clip((xc - x0) / safe_dx, 0.0, 1.0), 0.0)
+            dx_pos = dx > 0.0
+
+            if len(unique_specs) == 1:
+                spec_curve, spec_tension = next(iter(unique_specs))
+                vals = _eval_segment_values(t, y0_c, y1_c, spec_curve, spec_tension)
+                chunk_out = np.where(dx_pos, vals, y0_c)
+            else:
+                chunk_out = np.empty(c1 - c0, dtype=np.float64)
+                for (spec_curve, spec_tension), seg_indices in spec_groups.items():
+                    mask = np.isin(idx, seg_indices)
+                    if not np.any(mask):
+                        continue
+                    vals = _eval_segment_values(
+                        t[mask], y0_c[mask], y1_c[mask], spec_curve, spec_tension
+                    )
+                    chunk_out[mask] = np.where(dx_pos[mask], vals, y0_c[mask])
+
+            chunk_out[xc < x_first] = y_first
+            if step_last:
+                chunk_out[xc >= x_last] = y_last
+            else:
+                chunk_out[xc > x_last] = y_last
+            out_flat[c0:c1] = chunk_out.astype(np.float32)
+
+        return out
 
     def evaluate(
         self, timeline: Timeline, num_samples: int, default: float = 0.0
@@ -329,36 +349,41 @@ class AutomationLane:
             idx = np.arange(num_samples, dtype=np.float64)
             return np.interp(idx, xs, ys).astype(np.float32)
 
-        out = np.empty(num_samples, dtype=np.float64)
+        out = np.empty(num_samples, dtype=np.float32)
         head_end = min(num_samples, max(0, int(np.floor(xs[0])) + 1))
         if head_end > 0:
-            out[:head_end] = ys[0]
+            out[:head_end] = np.float32(ys[0])
         tail_start = min(num_samples, max(0, int(np.ceil(xs[-1]))))
         if tail_start < num_samples:
-            out[tail_start:] = ys[-1]
+            out[tail_start:] = np.float32(ys[-1])
 
         for i in range(len(pts) - 1):
-            x0, x1 = xs[i], xs[i + 1]
-            y0, y1 = ys[i], ys[i + 1]
+            x0, x1 = float(xs[i]), float(xs[i + 1])
+            y0, y1 = float(ys[i]), float(ys[i + 1])
             pt_curve = pts[i].curve
             seg_curve: CurveType = pt_curve if pt_curve is not None else self.curve
             seg_tension = float(pts[i].tension)
-            i0 = max(0, int(np.ceil(x0)))
+            i0 = max(0, math.ceil(x0))
             # Step curves hold y0 on [x0, x1): the sample at x1 already belongs to y1.
             # Non-step curves include the endpoint at y1.
             if seg_curve == "step":
-                i1 = min(num_samples, int(np.ceil(x1)))
+                i1 = min(num_samples, math.ceil(x1))
             else:
-                i1 = min(num_samples, int(np.floor(x1)) + 1)
+                i1 = min(num_samples, math.floor(x1) + 1)
             if i0 >= i1 or x1 <= x0:
                 continue
             if seg_curve == "step" or y0 == y1:
-                out[i0:i1] = y0
+                out[i0:i1] = np.float32(y0)
             else:
-                t = (np.arange(i0, i1, dtype=np.float64) - x0) / (x1 - x0)
-                out[i0:i1] = _eval_segment_values(t, y0, y1, seg_curve, seg_tension)
+                inv_span = 1.0 / (x1 - x0)
+                for c0 in range(i0, i1, _AUTOMATION_CHUNK_FRAMES):
+                    c1 = min(i1, c0 + _AUTOMATION_CHUNK_FRAMES)
+                    t_chunk = (np.arange(c0, c1, dtype=np.float64) - x0) * inv_span
+                    out[c0:c1] = _eval_segment_values(
+                        t_chunk, y0, y1, seg_curve, seg_tension
+                    ).astype(np.float32)
 
-        return out.astype(np.float32)
+        return out
 
     def insert_time(self, at_beat: float, delta_beats: float) -> AutomationLane:
         """Shift automation breakpoints at or after ``at_beat`` forward by ``delta_beats``."""
@@ -871,13 +896,22 @@ def apply_volume_automation(
     timeline: Timeline,
 ) -> AudioBuffer:
     """Apply a dB volume automation lane sample-accurately to `buf`."""
-    if buf.num_samples == 0 or not lane.points:
+    n = buf.num_samples
+    if n == 0 or not lane.points:
         return AudioBuffer(buf.data.copy())
-    db_curve = lane.evaluate(timeline, buf.num_samples, default=0.0)
+    db_curve = lane.evaluate(timeline, n, default=0.0)
     if db_curve.size == 0:
         return AudioBuffer(buf.data.copy())
-    lin = (10.0 ** (db_curve / 20.0)).astype(np.float32)
-    return AudioBuffer(buf.data * lin[np.newaxis, :])
+    src = buf.data.astype(np.float32, copy=False)
+    out = np.empty((2, n), dtype=np.float32)
+    ten = np.float32(10.0)
+    inv_20 = np.float32(1.0 / 20.0)
+    for c0 in range(0, n, _AUTOMATION_CHUNK_FRAMES):
+        c1 = min(n, c0 + _AUTOMATION_CHUNK_FRAMES)
+        lin = np.power(ten, db_curve[c0:c1] * inv_20)
+        np.multiply(src[0, c0:c1], lin, out=out[0, c0:c1])
+        np.multiply(src[1, c0:c1], lin, out=out[1, c0:c1])
+    return AudioBuffer(out)
 
 
 def apply_pan_automation(
@@ -928,17 +962,32 @@ def apply_width_automation(
 
 def apply_gain_db_curve(buf: AudioBuffer, db_curve: np.ndarray) -> AudioBuffer:
     """Apply a sample-rate dB gain curve to `buf`."""
-    if buf.num_samples == 0:
+    n = buf.num_samples
+    if n == 0:
         return AudioBuffer(buf.data.copy())
-    curve = np.asarray(db_curve, dtype=np.float64).reshape(-1)
+    curve = np.asarray(db_curve, dtype=np.float32).reshape(-1)
     if curve.size == 0:
         return AudioBuffer(buf.data.copy())
-    if curve.size < buf.num_samples:
-        curve = np.pad(curve, (0, buf.num_samples - curve.size), mode="edge")
-    lin = np.power(10.0, curve[: buf.num_samples] / 20.0)
-    return AudioBuffer(
-        (buf.data.astype(np.float64) * lin[np.newaxis, :]).astype(np.float32)
-    )
+    src = buf.data.astype(np.float32, copy=False)
+    out = np.empty((2, n), dtype=np.float32)
+    ten = np.float32(10.0)
+    inv_20 = np.float32(1.0 / 20.0)
+    m = curve.size
+    for c0 in range(0, n, _AUTOMATION_CHUNK_FRAMES):
+        c1 = min(n, c0 + _AUTOMATION_CHUNK_FRAMES)
+        if c1 <= m:
+            db_chunk = curve[c0:c1]
+        elif c0 >= m:
+            db_chunk = np.full(c1 - c0, curve[-1], dtype=np.float32)
+        else:
+            db_chunk = np.empty(c1 - c0, dtype=np.float32)
+            avail = m - c0
+            db_chunk[:avail] = curve[c0:m]
+            db_chunk[avail:] = curve[-1]
+        lin = np.power(ten, db_chunk * inv_20)
+        np.multiply(src[0, c0:c1], lin, out=out[0, c0:c1])
+        np.multiply(src[1, c0:c1], lin, out=out[1, c0:c1])
+    return AudioBuffer(out)
 
 
 def apply_pan_curve(
@@ -953,15 +1002,13 @@ def apply_pan_curve(
     """Apply a sample-rate pan curve to `buf` with configurable mode and pan law."""
     if buf.num_samples == 0:
         return AudioBuffer(buf.data.copy())
-    curve = np.asarray(pan_curve, dtype=np.float64).reshape(-1)
+    curve = np.asarray(pan_curve).reshape(-1)
     if curve.size == 0:
         return AudioBuffer(buf.data.copy())
-    if curve.size < buf.num_samples:
-        curve = np.pad(curve, (0, buf.num_samples - curve.size), mode="edge")
     return AudioBuffer(
         apply_stereo_pan_array(
             buf.data,
-            curve[: buf.num_samples],
+            curve,
             mode=mode,
             pan_law=pan_law,
             pan_l=pan_l,

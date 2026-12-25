@@ -43,6 +43,7 @@ SAMPLE_RATE: int = 48000
 CHANNELS: int = 2
 _MAX_AUDIO_SAMPLE_RATE: int = 768000
 _LOAD_WAV_CHUNK_FRAMES: int = 65536
+_PAN_CHUNK_FRAMES: int = 65536
 _UNSET: Any = object()
 
 PanMode = Literal["balance", "stereo", "dual"]
@@ -111,24 +112,50 @@ def _pan_law_gains(
     *,
     edge_unity: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute vectorized ``(gain_l, gain_r)`` curves for ``pan`` in ``[-1, 1]``."""
-    p = np.clip(np.asarray(pan, dtype=np.float64), -1.0, 1.0)
-    angles = (p + 1.0) * (np.pi / 4.0)
+    """Compute vectorized float32 ``(gain_l, gain_r)`` curves for ``pan`` in ``[-1, 1]``."""
+    f1 = np.float32(1.0)
+    p = np.clip(np.asarray(pan, dtype=np.float32), np.float32(-1.0), f1)
+    angles = (p + f1) * np.float32(np.pi / 4.0)
     if pan_law == "-3db_compensated":
         if edge_unity:
             return np.cos(angles), np.sin(angles)
-        s2 = math.sqrt(2.0)
+        s2 = np.float32(math.sqrt(2.0))
         return np.cos(angles) * s2, np.sin(angles) * s2
     if pan_law == "-3db":
         return np.cos(angles), np.sin(angles)
     if pan_law == "0db":
-        return np.minimum(1.0, 1.0 - p), np.minimum(1.0, 1.0 + p)
-    u = 0.5 * (p + 1.0)
+        return np.minimum(f1, f1 - p), np.minimum(f1, f1 + p)
+    u = np.float32(0.5) * (p + f1)
     if pan_law == "-6db":
-        return 1.0 - u, u
-    return np.sqrt(np.maximum(0.0, np.cos(angles) * (1.0 - u))), np.sqrt(
-        np.maximum(0.0, np.sin(angles) * u)
+        return f1 - u, u
+    f0 = np.float32(0.0)
+    return np.sqrt(np.maximum(f0, np.cos(angles) * (f1 - u))), np.sqrt(
+        np.maximum(f0, np.sin(angles) * u)
     )
+
+
+def _validate_pan_curve_1d(raw: np.ndarray, err_msg: str) -> np.ndarray:
+    """Validate finiteness and return clipped 1-D float32 pan curve."""
+    arr = np.asarray(raw).reshape(-1)
+    if arr.size == 0:
+        return np.empty(0, dtype=np.float32)
+    if not np.all(np.isfinite(arr)):
+        raise ParameterValidationError(err_msg)
+    return np.clip(arr, -1.0, 1.0).astype(np.float32, copy=False)
+
+
+def _slice_edge_padded_f32(arr: np.ndarray, c0: int, c1: int) -> np.ndarray:
+    """Return slice ``[c0:c1]`` from 1-D float32 array with edge-padding beyond ``arr.size``."""
+    m = arr.size
+    if c1 <= m:
+        return arr[c0:c1]
+    if c0 >= m:
+        return np.full(c1 - c0, arr[-1], dtype=np.float32)
+    chunk = np.empty(c1 - c0, dtype=np.float32)
+    avail = m - c0
+    chunk[:avail] = arr[c0:m]
+    chunk[avail:] = arr[-1]
+    return chunk
 
 
 def apply_stereo_pan_array(
@@ -191,64 +218,109 @@ def apply_stereo_pan_array(
             out[1] = src_f32[0] * np.float32(glr_s) + src_f32[1] * np.float32(grr_s)
             return out
 
-    if pan_is_scalar:
-        p_arr = np.full(n, p_scalar, dtype=np.float64)
-    else:
-        p_raw = np.asarray(pan, dtype=np.float64).reshape(-1)
-        if p_raw.size == 0:
+    src_f32 = data.astype(np.float32, copy=False)
+    left = src_f32[0]
+    right = src_f32[1]
+
+    if v_mode in ("balance", "stereo"):
+        p_curve = _validate_pan_curve_1d(
+            np.asarray(pan), "pan curve contains non-finite values"
+        )
+        if p_curve.size == 0:
             return np.ascontiguousarray(data.copy(), dtype=np.float32)
-        if not np.all(np.isfinite(p_raw)):
-            raise ParameterValidationError("pan curve contains non-finite values")
-        if p_raw.size < n:
-            p_raw = np.pad(p_raw, (0, n - p_raw.size), mode="edge")
-        p_arr = np.clip(p_raw[:n], -1.0, 1.0)
 
-    left = data[0].astype(np.float64, copy=False)
-    right = data[1].astype(np.float64, copy=False)
-
-    if v_mode == "balance":
-        gl, gr = _pan_law_gains(p_arr, v_law, edge_unity=False)
         out = np.empty((2, n), dtype=np.float32)
-        out[0] = (left * gl).astype(np.float32)
-        out[1] = (right * gr).astype(np.float32)
+        if v_mode == "balance":
+            for c0 in range(0, n, _PAN_CHUNK_FRAMES):
+                c1 = min(n, c0 + _PAN_CHUNK_FRAMES)
+                p_chunk = _slice_edge_padded_f32(p_curve, c0, c1)
+                gl, gr = _pan_law_gains(p_chunk, v_law, edge_unity=False)
+                np.multiply(left[c0:c1], gl, out=out[0, c0:c1])
+                np.multiply(right[c0:c1], gr, out=out[1, c0:c1])
+            return out
+
+        f0 = np.float32(0.0)
+        f1 = np.float32(1.0)
+        fm1 = np.float32(-1.0)
+        f2 = np.float32(2.0)
+        for c0 in range(0, n, _PAN_CHUNK_FRAMES):
+            c1 = min(n, c0 + _PAN_CHUNK_FRAMES)
+            p_chunk = _slice_edge_padded_f32(p_curve, c0, c1)
+            pl_eff = np.where(p_chunk >= f0, f2 * p_chunk - f1, fm1)
+            pr_eff = np.where(p_chunk <= f0, f2 * p_chunk + f1, f1)
+            gll, glr = _pan_law_gains(pl_eff, v_law, edge_unity=True)
+            grl, grr = _pan_law_gains(pr_eff, v_law, edge_unity=True)
+            lc = left[c0:c1]
+            rc = right[c0:c1]
+            out[0, c0:c1] = lc * gll + rc * grl
+            out[1, c0:c1] = lc * glr + rc * grr
         return out
 
-    if v_mode == "stereo":
-        pl_eff = np.where(p_arr >= 0.0, 2.0 * p_arr - 1.0, -1.0)
-        pr_eff = np.where(p_arr <= 0.0, 2.0 * p_arr + 1.0, 1.0)
-        gll, glr = _pan_law_gains(pl_eff, v_law, edge_unity=True)
-        grl, grr = _pan_law_gains(pr_eff, v_law, edge_unity=True)
-        out = np.empty((2, n), dtype=np.float32)
-        out[0] = (left * gll + right * grl).astype(np.float32)
-        out[1] = (left * glr + right * grr).astype(np.float32)
-        return out
+    if not pan_is_scalar:
+        p_check = _validate_pan_curve_1d(
+            np.asarray(pan), "pan curve contains non-finite values"
+        )
+        if p_check.size == 0:
+            return np.ascontiguousarray(data.copy(), dtype=np.float32)
 
-    def _resolve_dual_ch(val: float | np.ndarray | None, default: float) -> np.ndarray:
+    def _resolve_dual_source(
+        val: float | np.ndarray | None, default: float
+    ) -> float | np.ndarray:
         if val is None:
-            return np.full(n, default, dtype=np.float64)
+            return default
         if np.ndim(val) == 0:
             fv = float(val)
             if not math.isfinite(fv):
                 raise ParameterValidationError(
                     f"pan_l/pan_r must be finite, got {val!r}"
                 )
-            return np.full(n, float(np.clip(fv, -1.0, 1.0)), dtype=np.float64)
-        arr_v = np.asarray(val, dtype=np.float64).reshape(-1)
-        if not np.all(np.isfinite(arr_v)):
-            raise ParameterValidationError(
-                "pan_l/pan_r curve contains non-finite values"
-            )
-        if arr_v.size < n:
-            arr_v = np.pad(arr_v, (0, n - arr_v.size), mode="edge")
-        return np.clip(arr_v[:n], -1.0, 1.0)
+            return min(1.0, max(-1.0, fv))
+        arr_v = _validate_pan_curve_1d(
+            np.asarray(val), "pan_l/pan_r curve contains non-finite values"
+        )
+        if arr_v.size == 0:
+            return default
+        return arr_v
 
-    pl_arr = _resolve_dual_ch(pan_l, -1.0)
-    pr_arr = _resolve_dual_ch(pan_r, 1.0)
-    gll, glr = _pan_law_gains(pl_arr, v_law, edge_unity=True)
-    grl, grr = _pan_law_gains(pr_arr, v_law, edge_unity=True)
+    pl_src = _resolve_dual_source(pan_l, -1.0)
+    pr_src = _resolve_dual_source(pan_r, 1.0)
     out = np.empty((2, n), dtype=np.float32)
-    out[0] = (left * gll + right * grl).astype(np.float32)
-    out[1] = (left * glr + right * grr).astype(np.float32)
+    pl_scalar_gains = (
+        tuple(
+            np.float32(g) for g in _pan_law_gains_scalar(pl_src, v_law, edge_unity=True)
+        )
+        if isinstance(pl_src, float)
+        else None
+    )
+    pr_scalar_gains = (
+        tuple(
+            np.float32(g) for g in _pan_law_gains_scalar(pr_src, v_law, edge_unity=True)
+        )
+        if isinstance(pr_src, float)
+        else None
+    )
+    for c0 in range(0, n, _PAN_CHUNK_FRAMES):
+        c1 = min(n, c0 + _PAN_CHUNK_FRAMES)
+        if pl_scalar_gains is not None:
+            gll_c: Any = pl_scalar_gains[0]
+            glr_c: Any = pl_scalar_gains[1]
+        else:
+            assert isinstance(pl_src, np.ndarray)
+            gll_c, glr_c = _pan_law_gains(
+                _slice_edge_padded_f32(pl_src, c0, c1), v_law, edge_unity=True
+            )
+        if pr_scalar_gains is not None:
+            grl_c: Any = pr_scalar_gains[0]
+            grr_c: Any = pr_scalar_gains[1]
+        else:
+            assert isinstance(pr_src, np.ndarray)
+            grl_c, grr_c = _pan_law_gains(
+                _slice_edge_padded_f32(pr_src, c0, c1), v_law, edge_unity=True
+            )
+        lc = left[c0:c1]
+        rc = right[c0:c1]
+        out[0, c0:c1] = lc * gll_c + rc * grl_c
+        out[1, c0:c1] = lc * glr_c + rc * grr_c
     return out
 
 
@@ -575,7 +647,7 @@ class AudioBuffer:
         if not self._data.flags.writeable and self._frames_channels is not None:
             return self._frames_channels
         arr = np.ascontiguousarray(self._data.T, dtype=np.float32)
-        if not self._data.flags.writeable:
+        if not self._data.flags.writeable and self._data.nbytes <= 4 * 1024 * 1024:
             arr.setflags(write=False)
             self._frames_channels = arr
         return arr
@@ -1236,55 +1308,25 @@ class AudioBuffer:
             "target" if target is not None else "target_dbfs",
             target if target is not None else target_dbfs,
         )
-        valid_modes = ("peak", "lufs", "rms", "true_peak")
-        if mode not in valid_modes:
-            raise ParameterValidationError(
-                f"Invalid normalize mode {mode!r}; expected one of: {', '.join(valid_modes)}"
-            )
         tp_cap = (
             _validate_finite_float("max_true_peak_dbtp", max_true_peak_dbtp)
             if max_true_peak_dbtp is not None
             else None
         )
-        if self.num_samples == 0:
-            return AudioBuffer._from_trusted(self._data.copy())
-        peak = float(np.max(np.abs(self._data)))
-        if peak <= 1e-12:
-            return AudioBuffer._from_trusted(self._data.copy())
 
-        from vibewhl.core._loudness import (
-            measure_integrated_lufs_array,
-            measure_true_peak_dbtp_array,
+        from vibewhl.core._loudness import compute_normalize_gain_db_array
+
+        gain_db = compute_normalize_gain_db_array(
+            self._data,
+            eff_target,
+            self.sample_rate,
+            mode=mode,
+            max_true_peak_dbtp=tp_cap,
         )
-
-        if mode == "peak":
-            scale = float(10.0 ** (eff_target / 20.0)) / peak
-        elif mode == "rms":
-            rms = float(np.sqrt(np.mean(self._data.astype(np.float64) ** 2)))
-            if rms <= 1e-12:
-                return AudioBuffer._from_trusted(self._data.copy())
-            scale = float(10.0 ** (eff_target / 20.0)) / rms
-        elif mode == "lufs":
-            cur_lufs = measure_integrated_lufs_array(self._data, self.sample_rate)
-            if not np.isfinite(cur_lufs):
-                return AudioBuffer._from_trusted(self._data.copy())
-            scale = float(10.0 ** ((eff_target - cur_lufs) / 20.0))
-        else:  # "true_peak"
-            cur_tp = measure_true_peak_dbtp_array(
-                self._data, self.sample_rate, oversample=8, quality="VHQ"
-            )
-            if not np.isfinite(cur_tp):
-                return AudioBuffer._from_trusted(self._data.copy())
-            scale = float(10.0 ** ((eff_target - cur_tp) / 20.0))
-
+        if gain_db is None:
+            return AudioBuffer._from_trusted(self._data.copy())
+        scale = float(10.0 ** (gain_db / 20.0))
         out = (self._data.astype(np.float64) * scale).astype(np.float32)
-        if tp_cap is not None:
-            scaled_tp = measure_true_peak_dbtp_array(
-                out, self.sample_rate, oversample=8, quality="VHQ"
-            )
-            if np.isfinite(scaled_tp) and scaled_tp > tp_cap:
-                cap_scale = float(10.0 ** ((tp_cap - scaled_tp) / 20.0))
-                out = (out.astype(np.float64) * cap_scale).astype(np.float32)
         return AudioBuffer(out)
 
     def trim_silence(self, threshold_db: float = -60.0) -> AudioBuffer:

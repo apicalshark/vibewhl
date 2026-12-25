@@ -13,6 +13,12 @@ from vibewhl.core._hooks import (
     register_audio_to_midi_handler as _register_audio_to_midi_handler,
 )
 from vibewhl.core._hooks import (
+    register_chord_lane_factory as _register_chord_lane_factory,
+)
+from vibewhl.core._hooks import (
+    register_detect_tempo_handler as _register_detect_tempo_handler,
+)
+from vibewhl.core._hooks import (
     register_export_handler as _register_export_handler,
 )
 from vibewhl.core._hooks import (
@@ -20,6 +26,9 @@ from vibewhl.core._hooks import (
 )
 from vibewhl.core._hooks import (
     register_midi_fx_rack_factory as _register_midi_fx_rack_factory,
+)
+from vibewhl.core._hooks import (
+    register_pattern_to_chord_lane_handler as _register_pattern_to_chord_lane_handler,
 )
 from vibewhl.core._hooks import (
     register_stream_reader_handlers as _register_stream_reader_handlers,
@@ -120,9 +129,34 @@ def _lazy_is_asset_audit_mode() -> bool:
     return is_asset_audit_mode()
 
 
+def _lazy_detect_tempo(source: Any, **kwargs: Any) -> Any:
+    from vibewhl.core.musical_analysis import detect_tempo
+
+    return detect_tempo(source, **kwargs)
+
+
+def _lazy_chord_lane_factory(block_specs: Any = ()) -> Any:
+    from vibewhl.core.playlist import ChordBlock, ChordLane
+
+    blocks = [
+        ChordBlock(start_beat=b0, duration_beats=dur, chord=chord)
+        for b0, dur, chord in block_specs
+    ]
+    return ChordLane(blocks=blocks)
+
+
+def _lazy_pattern_to_chord_lane(pattern: Any, **kwargs: Any) -> Any:
+    from vibewhl.core.playlist import ChordLane
+
+    return ChordLane.from_pattern(pattern, **kwargs)
+
+
 _register_stream_reader_handlers(_lazy_stream_read_all, _lazy_is_m4a_or_aac)
 _register_export_handler(_lazy_export_buffer)
 _register_audio_to_midi_handler(_lazy_audio_to_midi)
+_register_detect_tempo_handler(_lazy_detect_tempo)
+_register_chord_lane_factory(_lazy_chord_lane_factory)
+_register_pattern_to_chord_lane_handler(_lazy_pattern_to_chord_lane)
 _register_midi_fx_factory(_lazy_midi_fx_factory)
 _register_midi_fx_rack_factory(_lazy_midi_fx_rack_factory)
 _register_asset_resolver_handlers(
@@ -281,10 +315,13 @@ if TYPE_CHECKING:
         ExportFormat,
         ExportMetadata,
         ExportResult,
+        IxmlMetadata,
         SamplerLoop,
         export_buffer,
         export_buffer_batch,
+        format_cue_sheet,
         read_audio_metadata,
+        write_cue_sheet,
     )
     from vibewhl.core.freeze import (
         FreezeMode,
@@ -446,10 +483,12 @@ if TYPE_CHECKING:
         format_musicxml,
         import_abc,
         import_lilypond,
+        import_musescore,
         import_musicxml,
         import_score,
         parse_abc,
         parse_lilypond,
+        parse_musescore,
         parse_musicxml,
     )
     from vibewhl.core.sms_synth import (
@@ -494,10 +533,12 @@ if TYPE_CHECKING:
         V0ltJackConfig,
     )
     from vibewhl.core.timeline import (
+        AftertouchEvent,
         CCEvent,
         NoteEvent,
         NoteExpression,
         PitchBendEvent,
+        PolyAftertouchEvent,
         Timeline,
         expression_swell,
         sustain_pedal_events,
@@ -539,6 +580,7 @@ if TYPE_CHECKING:
 
 _LAZY_IMPORTS: dict[str, str] = {
     "ADSRModulator": "vibewhl.core.modulation",
+    "AftertouchEvent": "vibewhl.core.timeline",
     "ClipFXProtocol": "vibewhl.core.playlist",
     "CompRegion": "vibewhl.core.comping",
     "TakeLane": "vibewhl.core.comping",
@@ -598,6 +640,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "ISO_THIRD_OCTAVE_CENTERS_HZ": "vibewhl.core.analysis",
     "InterchangeIssue": "vibewhl.core.interchange",
     "InterchangeReport": "vibewhl.core.interchange",
+    "IxmlMetadata": "vibewhl.core._wav_chunks",
     "JointStereoSMSModel": "vibewhl.core.sms_synth",
     "KeyEstimate": "vibewhl.core.musical_analysis",
     "KeyMap": "vibewhl.core.playlist",
@@ -646,6 +689,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "PitchNote": "vibewhl.core.pitch_map",
     "PlaybackResult": "vibewhl.core.playback",
     "Playlist": "vibewhl.core.playlist",
+    "PolyAftertouchEvent": "vibewhl.core.timeline",
     "PolymeterOverlay": "vibewhl.theory.meter",
     "Preset": "vibewhl.core.presets",
     "ProcessorNode": "vibewhl.core.reverse_engineer",
@@ -741,6 +785,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "flush_subnormals": "vibewhl.core.dsp",
     "format_abc": "vibewhl.core.score_io",
     "format_bitdepth": "vibewhl.core._wildcards",
+    "format_cue_sheet": "vibewhl.core._cue_sheet",
     "format_lilypond": "vibewhl.core.score_io",
     "format_musicxml": "vibewhl.core.score_io",
     "get_stem_backend": "vibewhl.core.stems",
@@ -748,6 +793,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "import_abc": "vibewhl.core.score_io",
     "import_lilypond": "vibewhl.core.score_io",
     "import_midi": "vibewhl.core.midi_io",
+    "import_musescore": "vibewhl.core.score_io",
     "import_musicxml": "vibewhl.core.score_io",
     "import_score": "vibewhl.core.score_io",
     "load_preset": "vibewhl.core.presets",
@@ -789,6 +835,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "parse_abc": "vibewhl.core.score_io",
     "parse_faust_hsliders": "vibewhl.core.catalog",
     "parse_lilypond": "vibewhl.core.score_io",
+    "parse_musescore": "vibewhl.core.score_io",
     "parse_musicxml": "vibewhl.core.score_io",
     "parse_quantize_grid": "vibewhl.core.warp",
     "pattern_from_preset": "vibewhl.core.presets",
@@ -827,6 +874,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "time_stretch_buffer": "vibewhl.core.warp",
     "validate_m4a_export": "vibewhl.core.buffer",
     "validate_m4a_export_options": "vibewhl.core.buffer",
+    "write_cue_sheet": "vibewhl.core._cue_sheet",
     "ArpgenMidi": "vibewhl.core.downspout_midi",
     "BassgenMidi": "vibewhl.core.downspout_midi",
     "CadenceMidi": "vibewhl.core.downspout_midi",
@@ -888,6 +936,7 @@ __all__ = [
     "VALID_WARP_MODES",
     "ADSRModulator",
     "AccentLevel",
+    "AftertouchEvent",
     "AnalogEG",
     "AquanodeModularPatch",
     "ArpgenMidi",
@@ -950,6 +999,7 @@ __all__ = [
     "HarmonicAtlasMidi",
     "InterchangeIssue",
     "InterchangeReport",
+    "IxmlMetadata",
     "JointStereoSMSModel",
     "KeyEstimate",
     "KeyMap",
@@ -1017,6 +1067,7 @@ __all__ = [
     "PitchQuantizer",
     "PlaybackResult",
     "Playlist",
+    "PolyAftertouchEvent",
     "PolymeterMidi",
     "PolymeterOverlay",
     "PolyscribeAudioToMidi",
@@ -1126,6 +1177,7 @@ __all__ = [
     "flush_subnormals",
     "format_abc",
     "format_bitdepth",
+    "format_cue_sheet",
     "format_lilypond",
     "format_musicxml",
     "get_active_asset_resolver",
@@ -1134,6 +1186,7 @@ __all__ = [
     "import_abc",
     "import_lilypond",
     "import_midi",
+    "import_musescore",
     "import_musicxml",
     "import_score",
     "is_asset_audit_mode",
@@ -1153,6 +1206,7 @@ __all__ = [
     "parse_abc",
     "parse_faust_hsliders",
     "parse_lilypond",
+    "parse_musescore",
     "parse_musicxml",
     "parse_quantize_grid",
     "pattern_from_preset",
@@ -1197,6 +1251,7 @@ __all__ = [
     "time_stretch_buffer",
     "validate_m4a_export",
     "validate_m4a_export_options",
+    "write_cue_sheet",
 ]
 
 

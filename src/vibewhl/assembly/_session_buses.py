@@ -3,7 +3,7 @@
 import copy
 import warnings
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vibewhl.assembly._session_models import (
     Bus,
@@ -575,6 +575,7 @@ class _SessionBusesMixin(_SessionMixinHost):
         link_mute: bool = True,
         link_solo: bool = True,
         link_sends: bool = True,
+        link_comping: bool = False,
         enabled: bool = True,
         overwrite: bool = False,
     ) -> MixLinkGroup:
@@ -596,10 +597,88 @@ class _SessionBusesMixin(_SessionMixinHost):
             link_mute=link_mute,
             link_solo=link_solo,
             link_sends=link_sends,
+            link_comping=link_comping,
             enabled=enabled,
         )
         self.link_groups[grp_name] = group
         return group
+
+    def add_comp_region(
+        self,
+        track_name: str,
+        start_beat: float,
+        end_beat: float,
+        take_index: int,
+        *,
+        crossfade_ms: float | None = None,
+        gain_db: float = 0.0,
+        mute: bool = False,
+    ) -> Any:
+        """Add a ``CompRegion`` to ``track_name``'s TakeLane and propagate to comp-linked tracks."""
+        lane = self.playlist.take_lane_for(track_name)
+        if lane is None:
+            raise LookupValidationError(
+                f"Track '{track_name}' has no TakeLane registered on Session.playlist"
+            )
+        region = lane.add_comp_region(
+            start_beat,
+            end_beat,
+            take_index,
+            crossfade_ms=crossfade_ms,
+            gain_db=gain_db,
+            mute=mute,
+        )
+        seen: set[str] = {track_name}
+        for grp in self._link_groups_for("track", track_name):
+            if not grp.link_comping:
+                continue
+            for member in grp.members:
+                resolved = self._resolve_link_member_obj(member)
+                if resolved is None or resolved[0] != "track":
+                    continue
+                target_track = resolved[1]
+                if target_track in seen:
+                    continue
+                seen.add(target_track)
+                target_lane = self.playlist.take_lane_for(target_track)
+                if target_lane is not None:
+                    target_lane.add_comp_region(
+                        start_beat,
+                        end_beat,
+                        take_index,
+                        crossfade_ms=crossfade_ms,
+                        gain_db=gain_db,
+                        mute=mute,
+                    )
+        return region
+
+    def sync_link_group_comp(self, group_name: str, source_track: str) -> int:
+        """Copy ``source_track``'s comp regions to all track members of ``group_name`` (ignoring buses)."""
+        import copy as _copy
+
+        if group_name not in self.link_groups:
+            raise LookupValidationError(f"Unknown MixLinkGroup '{group_name}'")
+        src_lane = self.playlist.take_lane_for(source_track)
+        if src_lane is None:
+            raise LookupValidationError(
+                f"Source track '{source_track}' has no TakeLane registered on Session.playlist"
+            )
+        grp = self.link_groups[group_name]
+        synced = 0
+        seen: set[str] = {source_track}
+        for member in grp.members:
+            resolved = self._resolve_link_member_obj(member)
+            if resolved is None or resolved[0] != "track":
+                continue
+            target_track = resolved[1]
+            if target_track in seen:
+                continue
+            seen.add(target_track)
+            target_lane = self.playlist.take_lane_for(target_track)
+            if target_lane is not None:
+                target_lane.comp_regions = _copy.deepcopy(src_lane.comp_regions)
+                synced += 1
+        return synced
 
     def remove_link_group(self, name: str) -> MixLinkGroup:
         """Remove and return a registered :class:`MixLinkGroup`."""

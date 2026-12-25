@@ -12,6 +12,7 @@ import numpy as np
 from scipy import fft as sp_fft
 from scipy import signal
 
+from vibewhl.core._loudness import measure_true_peak_dbtp_array
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import measure_true_peak_dbtp, safe_sosfilt
 
@@ -1680,6 +1681,106 @@ def estimate_pitch_key_tempo(
     }
 
 
+_STEM_TP_PAD_SAMPLES: int = 512
+_STEM_TP_CANDIDATE_RATIO: float = 0.45
+
+
+def _compute_mono_third_octave_mean_db(data: np.ndarray) -> list[float]:
+    """Compute 31-band ISO 1/3-octave mean dB directly from a single mono RFFT."""
+    n = int(data.shape[1])
+    nperseg = min(4096, n)
+    if nperseg < 16:
+        return [_FLOOR_DB] * len(ISO_THIRD_OCTAVE_CENTERS_HZ)
+    hop = max(1, nperseg // 2)
+    n_frames = 1 + (n - nperseg) // hop
+    if nperseg == 4096:
+        win = _HANN_WIN_4096
+        scale = _HANN_SCALE_4096
+        slices = _THIRD_OCTAVE_SLICES_4096
+    else:
+        win = signal.windows.hann(nperseg, sym=False).astype(np.float32)
+        scale = 1.0 / float(np.sum(win) ** 2)
+        freqs = np.fft.rfftfreq(nperseg, d=1.0 / SAMPLE_RATE)
+        slices = _build_third_octave_slices(freqs)
+
+    mono = np.float32(0.5) * (
+        np.ascontiguousarray(data[0], dtype=np.float32)
+        + np.ascontiguousarray(data[1], dtype=np.float32)
+    )
+    frames = np.lib.stride_tricks.as_strided(
+        mono,
+        shape=(n_frames, nperseg),
+        strides=(mono.strides[0] * hop, mono.strides[0]),
+    )
+    spec = sp_fft.rfft(frames * win, axis=1, overwrite_x=True)
+    pxx = (
+        np.mean(
+            spec.real * spec.real + spec.imag * spec.imag,
+            axis=0,
+            dtype=np.float64,
+        )
+        * scale
+    )
+    if nperseg % 2 == 0:
+        pxx[1:-1] *= 2.0
+    else:
+        pxx[1:] *= 2.0
+    pxx = np.maximum(pxx, 0.0)
+    return [round(_pow_to_db(float(np.sum(pxx[i0:i1]))), 2) for i0, i1 in slices]
+
+
+def _measure_stem_true_peak_dbtp(
+    clean: np.ndarray,
+    sample_peak: float,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+) -> float:
+    """Measure 4x HQ stem true peak using localized peak-neighborhood oversampling."""
+    if sample_peak <= 1e-12:
+        return _FLOOR_DB
+    n = int(clean.shape[1])
+    pad = _STEM_TP_PAD_SAMPLES
+    if n <= pad * 8:
+        return float(
+            measure_true_peak_dbtp_array(
+                clean, sample_rate=sample_rate, oversample=4, quality="HQ"
+            )
+        )
+
+    abs_max = np.maximum(np.abs(clean[0]), np.abs(clean[1]))
+    thresh = np.float32(sample_peak * _STEM_TP_CANDIDATE_RATIO)
+    cand = np.flatnonzero(abs_max >= thresh)
+    if cand.size == 0:
+        return float(
+            measure_true_peak_dbtp_array(
+                clean, sample_rate=sample_rate, oversample=4, quality="HQ"
+            )
+        )
+
+    merge_gap = 2 * pad
+    splits = np.flatnonzero(np.diff(cand) > merge_gap)
+    win_starts = np.maximum(0, cand[np.concatenate(([0], splits + 1))] - pad)
+    win_ends = np.minimum(n, cand[np.concatenate((splits, [cand.size - 1]))] + pad + 1)
+    covered = int(np.sum(win_ends - win_starts))
+    if covered > n // 2:
+        return float(
+            measure_true_peak_dbtp_array(
+                clean, sample_rate=sample_rate, oversample=4, quality="HQ"
+            )
+        )
+
+    best_tp = _FLOOR_DB
+    for s0, s1 in zip(win_starts.tolist(), win_ends.tolist(), strict=True):
+        tp_win = float(
+            measure_true_peak_dbtp_array(
+                clean[:, s0:s1], sample_rate=sample_rate, oversample=4, quality="HQ"
+            )
+        )
+        if np.isfinite(tp_win) and tp_win > best_tp:
+            best_tp = tp_win
+    return best_tp
+
+
 def _compute_single_stem_diagnostics(
     name: str,
     buf: AudioBuffer,
@@ -1699,9 +1800,12 @@ def _compute_single_stem_diagnostics(
             is_clipping=False,
             third_octave_mean_db=[_FLOOR_DB] * len(ISO_THIRD_OCTAVE_CENTERS_HZ),
         )
-    clean = np.nan_to_num(raw, nan=0.0, posinf=0.0, neginf=0.0).astype(
-        np.float32, copy=False
-    )
+    if np.isfinite(raw).all():
+        clean = raw.astype(np.float32, copy=False)
+    else:
+        clean = np.nan_to_num(raw, nan=0.0, posinf=0.0, neginf=0.0).astype(
+            np.float32, copy=False
+        )
     sample_peak = float(np.max(np.abs(clean)))
     sample_peak_dbfs = round(_lin_to_db(sample_peak), 2)
     e_l = float(np.dot(clean[0], clean[0]))
@@ -1711,12 +1815,12 @@ def _compute_single_stem_diagnostics(
     crest_factor_db = round(
         float(max(0.0, sample_peak_dbfs - rms_dbfs)) if sample_peak > 0.0 else 0.0, 2
     )
-    tp = float(measure_true_peak_dbtp(AudioBuffer(clean), oversample=4, quality="HQ"))
+    tp = _measure_stem_true_peak_dbtp(clean, sample_peak, sample_rate=buf.sample_rate)
     if not np.isfinite(tp):
         tp = _FLOOR_DB
     true_peak_dbtp = round(tp, 2)
     is_clipping = bool(sample_peak >= 1.0 or true_peak_dbtp > 0.0)
-    _, _, _, _, _, third_oct_mean, _ = AudioAnalyzer._compute_spectral(clean)
+    third_oct_mean = _compute_mono_third_octave_mean_db(clean)
     return StemDiagnostics(
         name=name,
         kind=kind,

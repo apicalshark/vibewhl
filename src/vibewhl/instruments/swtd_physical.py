@@ -671,7 +671,25 @@ class HeiligsBlechleSynth(_SwtdPhysicalBase):
                 n_s, gate_s, attack_s=atk_s, decay_s=0.14, sustain=0.88, release_s=0.20
             )
             # Lip-reed brightness blooms slightly after onset (brass flare)
-            flare = np.clip(t / max(0.015, atk_s * 2.2), 0.0, 1.0)
+            flare_s = max(0.015, atk_s * 2.2)
+            flare = np.clip(t / flare_s, 0.0, 1.0)
+            flare_end = min(n_s, math.ceil(flare_s * SAMPLE_RATE))
+            from vibewhl.core.dsp import (
+                synth_harmonic_series_from_phase,
+                synth_harmonic_series_power_weights,
+            )
+
+            bright = 0.4 + 0.6 * self.brassiness * (0.45 + 0.55 * vel) * (
+                0.4 + 0.6 * flare
+            )
+            bright_mean = float(np.mean(bright))
+            bright_ss = 0.4 + 0.6 * self.brassiness * (0.45 + 0.55 * vel)
+            exp_flare = (
+                1.35 - 0.55 * bright[:flare_end]
+                if flare_end > 0
+                else np.empty(0, dtype=np.float64)
+            )
+            exp_ss = 1.35 - 0.55 * bright_ss
             for p_idx in range(self.ensemble):
                 detune_cents = 0.0 if p_idx == 0 else rng.uniform(-7.0, 7.0)
                 fp = f0 * (2.0 ** (detune_cents / 1200.0))
@@ -682,27 +700,32 @@ class HeiligsBlechleSynth(_SwtdPhysicalBase):
                 ph = 2.0 * math.pi * np.cumsum(fp * lip_blip * vib) / float(SAMPLE_RATE)
 
                 # Coupled lip-reed harmonic series (saw-like brass spectrum)
-                sig = np.zeros(n_s, dtype=np.float64)
                 n_harm = min(20, int(nyq / max(30.0, fp)))
-                bright = 0.4 + 0.6 * self.brassiness * (0.45 + 0.55 * vel) * (
-                    0.4 + 0.6 * flare
-                )
-                for k in range(1, n_harm + 1):
-                    amp_k = (1.0 / (k ** (1.35 - 0.55 * bright))) * (
-                        1.0 + 0.15 * bite * (k == 3)
-                    )
-                    sig += amp_k * np.sin(k * ph)
+                if n_harm > 0:
+                    scale_w = np.ones(n_harm, dtype=np.float64)
+                    if n_harm >= 3:
+                        scale_w[2] = 1.0 + 0.15 * bite
+                    sig_f32 = np.empty(n_s, dtype=np.float32)
+                    if flare_end > 0:
+                        sig_f32[:flare_end] = synth_harmonic_series_power_weights(
+                            ph[:flare_end], exp_flare, scale_w
+                        )
+                    if flare_end < n_s:
+                        ks = np.arange(1, n_harm + 1, dtype=np.float64)
+                        steady_w = scale_w / np.power(ks, exp_ss)
+                        sig_f32[flare_end:] = synth_harmonic_series_from_phase(
+                            ph[flare_end:], steady_w
+                        )
+                    sig = sig_f32.astype(np.float64)
+                else:
+                    sig = np.zeros(n_s, dtype=np.float64)
 
                 # Nonlinear shock-wave brassiness waveshaper
                 shaper_k = 1.0 + 2.8 * self.brassiness * bite * vel * flare
                 sig = np.tanh(sig * shaper_k) / np.tanh(shaper_k)
 
                 # Bell / mute filtering
-                cut = float(
-                    min(
-                        nyq * 0.85, cutoff_base * (0.55 + 1.65 * float(np.mean(bright)))
-                    )
-                )
+                cut = float(min(nyq * 0.85, cutoff_base * (0.55 + 1.65 * bright_mean)))
                 sig = _mono_lowpass(sig, cutoff_hz=cut, resonance=0.16)
                 if self.mute == "straight":
                     sig = _apply_body_resonances(
@@ -1143,13 +1166,21 @@ class PustekuchenSynth(_SwtdPhysicalBase):
             )
             ph = 2.0 * math.pi * np.cumsum(f_hz * vib) / float(SAMPLE_RATE)
 
-            sig = np.zeros(n_s, dtype=np.float64)
+            from vibewhl.core.dsp import synth_harmonic_series_from_phase
+
             n_harm = min(18 if is_reed else 9, int(nyq / max(28.0, f_hz)))
-            for k in range(1, n_harm + 1):
-                amp_k = 1.0 / (k**roll)
-                if is_reed and k in (2, 3, 4):
-                    amp_k *= 1.35  # double-reed nasal formant peak
-                sig += amp_k * np.sin(k * ph + 0.1 * k)
+            if n_harm > 0:
+                ks = np.arange(1, n_harm + 1, dtype=np.float64)
+                weights = 1.0 / np.power(ks, roll)
+                if is_reed:
+                    for k_idx in (1, 2, 3):
+                        if k_idx < n_harm:
+                            weights[k_idx] *= 1.35  # double-reed nasal formant peak
+                sig = synth_harmonic_series_from_phase(ph + 0.1, weights).astype(
+                    np.float64
+                )
+            else:
+                sig = np.zeros(n_s, dtype=np.float64)
             if self.instrument == "deep_choir":
                 # Signature DEEP CHOIR: detuned low tube unison + warm vowel formant
                 sig += 0.55 * np.sin(ph * 0.5) + 0.35 * np.sin(ph * 1.004)

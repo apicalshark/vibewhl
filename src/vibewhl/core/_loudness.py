@@ -6,16 +6,20 @@ share the exact same loudness and true-peak measurement code without circular im
 
 from __future__ import annotations
 
+import math
 import sys
 from functools import lru_cache
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import soxr
 
 from vibewhl.core._denormal import ANTI_DENORMAL_OFFSET, prepare_loudness_frames
+from vibewhl.core.errors import ParameterValidationError
 
 _DEFAULT_SAMPLE_RATE = 48000
+NormalizeMode = Literal["peak", "lufs", "rms", "true_peak"]
+_VALID_NORMALIZE_MODES: tuple[str, ...] = ("peak", "lufs", "rms", "true_peak")
 
 
 @lru_cache(maxsize=16)
@@ -230,6 +234,9 @@ def measure_integrated_lufs_array(
     return val2 - 20.0 * float(np.log10(scale))
 
 
+_TRUE_PEAK_CHUNK_SAMPLES = 131_072
+
+
 def measure_true_peak_dbtp_array(
     data: np.ndarray,
     sample_rate: int = _DEFAULT_SAMPLE_RATE,
@@ -237,13 +244,26 @@ def measure_true_peak_dbtp_array(
     oversample: int = 8,
     quality: str = "VHQ",
 ) -> float:
-    """Compute reflection-padded oversampled true peak in dBTP using soxr."""
+    """Compute reflection-padded oversampled true peak in dBTP using soxr.
+
+    Processes long buffers in overlapping chunks so 8x VHQ oversampling uses
+    bounded (~9 MiB) peak RAM even on multi-minute compositions.
+    """
     if data.size == 0 or data.shape[-1] == 0:
         return -np.inf
     raw = np.asarray(data, dtype=np.float32)
+    sample_peak = max(float(raw.max()), float(-raw.min()))
+    if sample_peak <= 1e-12:
+        return -120.0
     n = raw.shape[1]
-    pad = int(min(512, max(0, n - 1))) if oversample > 1 and n > 1 else 0
-    if oversample > 1:
+    if oversample <= 1:
+        peak = max(float(raw.max()), float(-raw.min()))
+        if peak <= 1e-12:
+            return -120.0
+        return float(20.0 * np.log10(peak))
+
+    pad = int(min(512, max(0, n - 1))) if n > 1 else 0
+    if n <= _TRUE_PEAK_CHUNK_SAMPLES:
         if pad:
             frames_ch = np.empty((n + 2 * pad, 2), dtype=np.float32)
             frames_ch[pad : pad + n, 0] = raw[0]
@@ -270,9 +290,65 @@ def measure_true_peak_dbtp_array(
         )
         if pad:
             os_audio = os_audio[pad * oversample : len(os_audio) - pad * oversample]
+        peak = max(float(os_audio.max()), float(-os_audio.min()))
     else:
-        os_audio = raw
-    peak = max(float(os_audio.max()), float(-os_audio.min()))
+        peak = 0.0
+        chunk_sz = _TRUE_PEAK_CHUNK_SAMPLES
+        for start in range(0, n, chunk_sz):
+            end = min(start + chunk_sz, n)
+            c_len = end - start
+            # Left context: real audio samples if available, else reflection pad at start
+            if start >= pad:
+                left_pad = pad
+                l_slice = raw[:, start - pad : start].T
+            else:
+                left_pad = pad
+                l_slice = np.empty((pad, 2), dtype=np.float32)
+                if start > 0:
+                    l_slice[pad - start :, 0] = raw[0, :start]
+                    l_slice[pad - start :, 1] = raw[1, :start]
+                need = pad - start
+                l_slice[:need, 0] = raw[0, need:0:-1]
+                l_slice[:need, 1] = raw[1, need:0:-1]
+            # Right context: real audio samples if available, else reflection pad at end
+            if end + pad <= n:
+                right_pad = pad
+                r_slice = raw[:, end : end + pad].T
+            else:
+                right_pad = pad
+                r_slice = np.empty((pad, 2), dtype=np.float32)
+                avail = n - end
+                if avail > 0:
+                    r_slice[:avail, 0] = raw[0, end:n]
+                    r_slice[:avail, 1] = raw[1, end:n]
+                need = pad - avail
+                r_slice[avail:, 0] = (
+                    raw[0, n - 2 : n - 2 - need : -1]
+                    if n - 2 - need >= 0
+                    else raw[0, n - 2 :: -1]
+                )
+                r_slice[avail:, 1] = (
+                    raw[1, n - 2 : n - 2 - need : -1]
+                    if n - 2 - need >= 0
+                    else raw[1, n - 2 :: -1]
+                )
+            frames_ch = np.empty((left_pad + c_len + right_pad, 2), dtype=np.float32)
+            frames_ch[:left_pad] = l_slice
+            frames_ch[left_pad : left_pad + c_len, 0] = raw[0, start:end]
+            frames_ch[left_pad : left_pad + c_len, 1] = raw[1, start:end]
+            frames_ch[left_pad + c_len :] = r_slice
+            os_chunk = soxr.resample(
+                frames_ch,
+                sample_rate,
+                sample_rate * oversample,
+                quality=quality,
+            )
+            os_valid = os_chunk[
+                left_pad * oversample : len(os_chunk) - right_pad * oversample
+            ]
+            c_peak = max(float(os_valid.max()), float(-os_valid.min()))
+            peak = max(peak, c_peak)
+
     if peak <= 1e-12:
         return -120.0
     return float(20.0 * np.log10(peak))
@@ -294,9 +370,90 @@ def measure_true_peak_dbtp(
     )
 
 
+def validate_normalize_mode(mode: str) -> NormalizeMode:
+    """Validate and return canonical normalization mode."""
+    if mode not in _VALID_NORMALIZE_MODES:
+        raise ParameterValidationError(
+            f"Invalid normalize mode {mode!r}; expected one of: {', '.join(_VALID_NORMALIZE_MODES)}"
+        )
+    return mode  # type: ignore[return-value]
+
+
+def measure_level_db_array(
+    data: np.ndarray,
+    sample_rate: int = _DEFAULT_SAMPLE_RATE,
+    *,
+    mode: NormalizeMode = "peak",
+) -> float:
+    """Measure canonical ``(2, N)`` array level in dB for ``peak``, ``rms``, ``lufs``, or ``true_peak``.
+
+    Returns ``-inf`` for empty or digital-silent arrays (peak ``<= 1e-12``).
+    """
+    v_mode = validate_normalize_mode(mode)
+    if data.size == 0 or data.shape[-1] == 0:
+        return float("-inf")
+    peak = max(float(data.max()), float(-data.min()))
+    if peak <= 1e-12:
+        return float("-inf")
+    if v_mode == "peak":
+        return float(20.0 * np.log10(peak))
+    if v_mode == "rms":
+        rms = float(np.sqrt(np.mean(data.astype(np.float64) ** 2)))
+        if rms <= 1e-12:
+            return float("-inf")
+        return float(20.0 * np.log10(rms))
+    if v_mode == "lufs":
+        return measure_integrated_lufs_array(data, sample_rate)
+    return measure_true_peak_dbtp_array(data, sample_rate, oversample=8, quality="VHQ")
+
+
+def compute_normalize_gain_db_array(
+    data: np.ndarray,
+    target_db: float,
+    sample_rate: int = _DEFAULT_SAMPLE_RATE,
+    *,
+    mode: NormalizeMode = "peak",
+    max_true_peak_dbtp: float | None = None,
+) -> float | None:
+    """Compute gain in dB required to normalize ``data`` to ``target_db`` with optional TP cap.
+
+    Returns ``None`` when ``data`` is empty or silent (non-finite measured level).
+    """
+    v_mode = validate_normalize_mode(mode)
+    tgt = float(target_db)
+    if not math.isfinite(tgt):
+        raise ParameterValidationError(f"target_db must be finite, got {target_db!r}")
+    tp_cap: float | None = None
+    if max_true_peak_dbtp is not None:
+        tp_cap = float(max_true_peak_dbtp)
+        if not math.isfinite(tp_cap):
+            raise ParameterValidationError(
+                f"max_true_peak_dbtp must be finite, got {max_true_peak_dbtp!r}"
+            )
+    measured = measure_level_db_array(data, sample_rate, mode=v_mode)
+    if not math.isfinite(measured):
+        return None
+    gain_db = tgt - measured
+    if tp_cap is not None:
+        cur_tp = (
+            measured
+            if v_mode == "true_peak"
+            else measure_true_peak_dbtp_array(
+                data, sample_rate, oversample=8, quality="VHQ"
+            )
+        )
+        if math.isfinite(cur_tp) and cur_tp + gain_db > tp_cap:
+            gain_db = tp_cap - cur_tp
+    return float(gain_db)
+
+
 __all__ = [
+    "NormalizeMode",
     "_measure_integrated_lufs",
+    "compute_normalize_gain_db_array",
     "measure_integrated_lufs_array",
+    "measure_level_db_array",
     "measure_true_peak_dbtp",
     "measure_true_peak_dbtp_array",
+    "validate_normalize_mode",
 ]

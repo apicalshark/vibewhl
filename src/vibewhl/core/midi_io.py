@@ -8,13 +8,21 @@ from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, Self, runtime_checkable
 
 import mido
 
 from vibewhl.core.interchange import InterchangeReport
 from vibewhl.core.pattern import Pattern
-from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
+from vibewhl.core.timeline import (
+    AftertouchEvent,
+    CCEvent,
+    NoteEvent,
+    NoteExpression,
+    PitchBendEvent,
+    PolyAftertouchEvent,
+    Timeline,
+)
 from vibewhl.theory.meter import VALID_DENOMINATORS, MeterChange, MeterMap
 
 if TYPE_CHECKING:
@@ -307,6 +315,10 @@ class MidiData:
     key_signatures: list[KeySignatureEvent] = field(default_factory=list)
     meter_map: MeterMap | None = None
     markers: list[tuple[float, str]] = field(default_factory=list)
+    aftertouch_events: dict[str, list[AftertouchEvent]] = field(default_factory=dict)
+    polytouch_events: dict[str, list[PolyAftertouchEvent]] = field(default_factory=dict)
+    lyrics: list[tuple[float, str]] = field(default_factory=list)
+    cue_markers: list[tuple[float, str]] = field(default_factory=list)
     report: InterchangeReport = field(
         default_factory=lambda: InterchangeReport(format="midi", direction="import")
     )
@@ -453,11 +465,165 @@ def _timeline_points_to_midi_tempos(
     return discrete
 
 
+def _reconstruct_mpe_and_polytouch_notes(
+    notes: list[NoteEvent],
+    *,
+    raw_pitchwheels: dict[int, list[tuple[float, int]]],
+    track_cc: list[CCEvent],
+    track_aftertouch: list[AftertouchEvent],
+    track_polytouch: list[PolyAftertouchEvent],
+    mpe_member_channels: set[int],
+    ch_bend_range: dict[int, float],
+    mpe_active: bool,
+) -> list[NoteEvent]:
+    """Attach reconstructed MPE expressions / fine_pitch_cents / pan and polytouch pressure."""
+    if not notes:
+        return notes
+
+    cc74_by_ch: dict[int, list[tuple[float, int]]] = {}
+    cc10_by_ch: dict[int, list[tuple[float, int]]] = {}
+    at_by_ch: dict[int, list[tuple[float, int]]] = {}
+    pt_by_key: dict[tuple[int, int], list[tuple[float, int]]] = {}
+
+    if mpe_active:
+        for cc in track_cc:
+            if cc.controller == 74:
+                cc74_by_ch.setdefault(cc.channel, []).append((cc.beat, cc.value))
+            elif cc.controller == 10:
+                cc10_by_ch.setdefault(cc.channel, []).append((cc.beat, cc.value))
+        for at in track_aftertouch:
+            at_by_ch.setdefault(at.channel, []).append((at.beat, at.value))
+        for lst in cc74_by_ch.values():
+            lst.sort(key=lambda item: item[0])
+        for lst in cc10_by_ch.values():
+            lst.sort(key=lambda item: item[0])
+        for lst in at_by_ch.values():
+            lst.sort(key=lambda item: item[0])
+        for lst in raw_pitchwheels.values():
+            lst.sort(key=lambda item: item[0])
+
+    for pt in track_polytouch:
+        pt_by_key.setdefault((pt.channel, pt.note), []).append((pt.beat, pt.value))
+    for lst in pt_by_key.values():
+        lst.sort(key=lambda item: item[0])
+
+    prev_end_by_ch: dict[int, float] = {}
+    out: list[NoteEvent] = []
+    eps = 1e-6
+
+    for note in notes:
+        ch = note.channel
+        s_b = float(note.start_beat)
+        e_b = s_b + float(note.duration_beats)
+        prev_end = prev_end_by_ch.get(ch, -1.0)
+        prev_end_by_ch[ch] = max(prev_end, e_b)
+
+        fine_pitch = float(note.fine_pitch_cents)
+        pan_val = float(note.pan)
+        expr_pitch: list[tuple[float, float]] = []
+        expr_timbre: list[tuple[float, float]] = []
+        expr_pressure: list[tuple[float, float]] = []
+
+        if mpe_active and ch in mpe_member_channels:
+            pb_range = ch_bend_range.get(ch, 48.0)
+            pws = raw_pitchwheels.get(ch, ())
+            # Latest pitchwheel in (prev_end, s_b] plus all within [s_b, e_b]
+            pre_pw: tuple[float, int] | None = None
+            in_pws: list[tuple[float, int]] = []
+            for b, pw_val in pws:
+                if b <= s_b + eps:
+                    if b >= prev_end - eps:
+                        pre_pw = (b, pw_val)
+                elif b <= e_b + eps:
+                    in_pws.append((b, pw_val))
+                else:
+                    break
+            combined_pws: list[tuple[float, float]] = []
+            if pre_pw is not None:
+                c0 = _midi_pitchwheel_to_semitones(pre_pw[1], pb_range) * 100.0
+                combined_pws.append((0.0, c0))
+            for b, pw_val in in_pws:
+                c = _midi_pitchwheel_to_semitones(pw_val, pb_range) * 100.0
+                combined_pws.append((max(0.0, b - s_b), c))
+            if combined_pws:
+                init_c = combined_pws[0][1]
+                if -2400.0 <= init_c <= 2400.0 and abs(init_c) > 1e-4:
+                    fine_pitch = init_c
+                rel_pts = [(off, c - fine_pitch) for off, c in combined_pws]
+                if any(abs(rc) > 1e-3 for _, rc in rel_pts):
+                    expr_pitch = rel_pts
+
+            # CC74 timbre
+            pre_t: int | None = None
+            in_t: list[tuple[float, int]] = []
+            for b, val in cc74_by_ch.get(ch, ()):
+                if b <= s_b + eps:
+                    if b >= prev_end - eps:
+                        pre_t = val
+                elif b <= e_b + eps:
+                    in_t.append((b, val))
+                else:
+                    break
+            if pre_t is not None:
+                expr_timbre.append((0.0, pre_t / 127.0))
+            for b, val in in_t:
+                expr_timbre.append((max(0.0, b - s_b), val / 127.0))
+
+            # Channel aftertouch pressure
+            for b, val in at_by_ch.get(ch, ()):
+                if s_b - eps <= b <= e_b + eps:
+                    expr_pressure.append((max(0.0, b - s_b), val / 127.0))
+
+            # CC10 pan
+            pre_pan: int | None = None
+            for b, val in cc10_by_ch.get(ch, ()):
+                if b <= s_b + eps:
+                    if b >= prev_end - eps:
+                        pre_pan = val
+                else:
+                    break
+            if pre_pan is not None:
+                pan_val = max(-1.0, min(1.0, (pre_pan / 63.5) - 1.0))
+
+        # Map polyphonic aftertouch (non-MPE or fallback when channel aftertouch absent)
+        if not expr_pressure:
+            for b, val in pt_by_key.get((ch, note.pitch), ()):
+                if s_b - eps <= b <= e_b + eps:
+                    expr_pressure.append((max(0.0, b - s_b), val / 127.0))
+
+        expr: NoteExpression | None = note.expression
+        if expr_pitch or expr_timbre or expr_pressure:
+            expr = NoteExpression(
+                pitch=expr_pitch,
+                timbre=expr_timbre,
+                pressure=expr_pressure,
+            )
+
+        if (
+            expr is not note.expression
+            or abs(fine_pitch - float(note.fine_pitch_cents)) > 1e-9
+            or abs(pan_val - float(note.pan)) > 1e-9
+        ):
+            out.append(
+                note.model_copy(
+                    update={
+                        "fine_pitch_cents": fine_pitch,
+                        "pan": pan_val,
+                        "expression": expr,
+                    }
+                )
+            )
+        else:
+            out.append(note)
+    return out
+
+
 def import_midi(
     path: str | Path,
     *,
     bend_range: float = 2.0,
     strict_meter: bool = True,
+    mpe: Literal["auto", True, False] = "auto",
 ) -> MidiData:
     """Import a Standard MIDI File (`.mid`) into per-track note, expression, and meter data.
 
@@ -472,10 +638,19 @@ def import_midi(
         When ``True`` (default), unsupported MIDI time-signature denominators outside
         ``{1, 2, 4, 8, 16, 32}`` raise ``ValueError``. When ``False``, invalid values
         fall back safely to the nearest supported denominator.
+    mpe:
+        MPE decoding mode: ``"auto"`` (default, auto-detects RPN 0,6 / RPN 0,0),
+        ``True`` (force MPE reconstruction), or ``False`` (disable MPE reconstruction).
     """
     bend_range_f = float(bend_range)
     if not math.isfinite(bend_range_f) or bend_range_f <= 0.0:
         raise ValueError(f"bend_range must be finite and positive, got {bend_range!r}")
+    if mpe not in ("auto", True, False):
+        from vibewhl.core.errors import ParameterValidationError
+
+        raise ParameterValidationError(
+            f"mpe must be 'auto', True, or False, got {mpe!r}"
+        )
 
     report = InterchangeReport(format="midi", direction="import")
     mid = mido.MidiFile(str(path))
@@ -484,15 +659,27 @@ def import_midi(
     raw_meters: list[tuple[int, int, float, int, int]] = []
     raw_keys: list[tuple[int, int, float, str]] = []
     raw_markers: list[tuple[int, int, float, str]] = []
+    raw_lyrics: list[tuple[int, int, float, str]] = []
+    raw_cues: list[tuple[int, int, float, str]] = []
     tempo_seq = 0
     meter_seq = 0
     key_seq = 0
     marker_seq = 0
+    lyric_seq = 0
+    cue_seq = 0
 
     tracks: dict[str, list[NoteEvent]] = {}
     cc_events: dict[str, list[CCEvent]] = {}
     pitch_bends: dict[str, list[PitchBendEvent]] = {}
     program_changes: dict[str, list[ProgramChangeEvent]] = {}
+    aftertouch_events: dict[str, list[AftertouchEvent]] = {}
+    polytouch_events: dict[str, list[PolyAftertouchEvent]] = {}
+
+    # Global MPE RPN detection state across tracks (conductor track may carry RPN 0,6).
+    detected_mpe_members: set[int] = set()
+    ch_bend_range: dict[int, float] = {}
+    ch_bend_msb: dict[int, int] = {}
+    per_track_raw_pws: dict[str, dict[int, list[tuple[float, int]]]] = {}
 
     for idx, track in enumerate(mid.tracks):
         abs_ticks = 0
@@ -502,6 +689,11 @@ def import_midi(
         track_cc: list[CCEvent] = []
         track_bends: list[PitchBendEvent] = []
         track_programs: list[ProgramChangeEvent] = []
+        track_aftertouch: list[AftertouchEvent] = []
+        track_polytouch: list[PolyAftertouchEvent] = []
+        track_raw_pws: dict[int, list[tuple[float, int]]] = {}
+        rpn_msb: dict[int, int] = {}
+        rpn_lsb: dict[int, int] = {}
         pending_dropped: list[tuple[str, str, str]] = []
         pending_approx: list[tuple[str, str, str]] = []
 
@@ -531,6 +723,12 @@ def import_midi(
                 elif msg.type == "marker":
                     raw_markers.append((abs_ticks, marker_seq, beat, str(msg.text)))
                     marker_seq += 1
+                elif msg.type == "lyrics":
+                    raw_lyrics.append((abs_ticks, lyric_seq, beat, str(msg.text)))
+                    lyric_seq += 1
+                elif msg.type == "cue_marker":
+                    raw_cues.append((abs_ticks, cue_seq, beat, str(msg.text)))
+                    cue_seq += 1
                 elif msg.type == "track_name":
                     if msg.name.strip():
                         track_name = msg.name.strip()
@@ -567,29 +765,74 @@ def import_midi(
                         )
                     )
             elif msg.type == "control_change":
+                ch_i = int(msg.channel)
+                ctrl_i = int(msg.control)
+                val_i = int(msg.value)
                 track_cc.append(
                     CCEvent(
-                        controller=int(msg.control),
-                        value=int(msg.value),
+                        controller=ctrl_i,
+                        value=val_i,
                         beat=beat,
-                        channel=int(msg.channel),
+                        channel=ch_i,
                     )
                 )
+                # Track RPN 0,6 (MPE Zone Configuration) and RPN 0,0 (Pitch Bend Sensitivity)
+                if ctrl_i == 101:
+                    rpn_msb[ch_i] = val_i
+                elif ctrl_i == 100:
+                    rpn_lsb[ch_i] = val_i
+                elif ctrl_i == 6:
+                    cur_rpn = (rpn_msb.get(ch_i, 127), rpn_lsb.get(ch_i, 127))
+                    if cur_rpn == (0, 6) and val_i > 0:
+                        if ch_i == 0:
+                            detected_mpe_members.update(range(1, min(16, val_i + 1)))
+                        elif ch_i == 15:
+                            detected_mpe_members.update(range(max(0, 15 - val_i), 15))
+                    elif cur_rpn == (0, 0):
+                        ch_bend_msb[ch_i] = val_i
+                        if val_i > 0:
+                            ch_bend_range[ch_i] = float(val_i)
+                elif ctrl_i == 38:
+                    cur_rpn = (rpn_msb.get(ch_i, 127), rpn_lsb.get(ch_i, 127))
+                    if cur_rpn == (0, 0):
+                        msb = ch_bend_msb.get(ch_i, 0)
+                        total_st = float(msb) + val_i / 100.0
+                        if total_st > 0.0:
+                            ch_bend_range[ch_i] = total_st
             elif msg.type == "pitchwheel":
+                ch_i = int(msg.channel)
+                pw_i = int(msg.pitch)
+                track_raw_pws.setdefault(ch_i, []).append((beat, pw_i))
+                eff_br = ch_bend_range.get(ch_i, bend_range_f)
                 track_bends.append(
                     PitchBendEvent(
-                        semitones=_midi_pitchwheel_to_semitones(
-                            int(msg.pitch), bend_range_f
-                        ),
+                        semitones=_midi_pitchwheel_to_semitones(pw_i, eff_br),
                         beat=beat,
-                        channel=int(msg.channel),
-                        bend_range=bend_range_f,
+                        channel=ch_i,
+                        bend_range=eff_br,
                     )
                 )
             elif msg.type == "program_change":
                 track_programs.append(
                     ProgramChangeEvent(
                         program=int(msg.program),
+                        beat=beat,
+                        channel=int(msg.channel),
+                    )
+                )
+            elif msg.type == "aftertouch":
+                track_aftertouch.append(
+                    AftertouchEvent(
+                        value=int(msg.value),
+                        beat=beat,
+                        channel=int(msg.channel),
+                    )
+                )
+            elif msg.type == "polytouch":
+                track_polytouch.append(
+                    PolyAftertouchEvent(
+                        note=int(msg.note),
+                        value=int(msg.value),
                         beat=beat,
                         channel=int(msg.channel),
                     )
@@ -638,13 +881,21 @@ def import_midi(
                 )
 
         final_name = track_name
-        if notes or track_cc or track_bends or track_programs:
+        if (
+            notes
+            or track_cc
+            or track_bends
+            or track_programs
+            or track_aftertouch
+            or track_polytouch
+        ):
             notes.sort(key=lambda n: (n.start_beat, n.pitch, n.channel))
             suffix = 1
             while final_name in tracks:
                 suffix += 1
                 final_name = f"{track_name}_{suffix}"
             tracks[final_name] = notes
+            per_track_raw_pws[final_name] = track_raw_pws
             report.add_converted(f"track:{final_name} ({len(notes)} notes)")
             if track_cc:
                 track_cc.sort(key=lambda e: (e.beat, e.channel, e.controller))
@@ -662,11 +913,47 @@ def import_midi(
                 report.add_converted(
                     f"program_changes:{final_name} ({len(track_programs)} events)"
                 )
+            if track_aftertouch:
+                track_aftertouch.sort(key=lambda e: (e.beat, e.channel))
+                aftertouch_events[final_name] = track_aftertouch
+                report.add_converted(
+                    f"aftertouch:{final_name} ({len(track_aftertouch)} events)"
+                )
+            if track_polytouch:
+                track_polytouch.sort(key=lambda e: (e.beat, e.channel, e.note))
+                polytouch_events[final_name] = track_polytouch
+                report.add_converted(
+                    f"polytouch:{final_name} ({len(track_polytouch)} events)"
+                )
 
         for cat, item_suffix, detail in pending_approx:
             report.add_approximated(cat, f"{final_name}:{item_suffix}", detail)
         for cat, item_suffix, detail in pending_dropped:
             report.add_dropped(cat, f"{final_name}:{item_suffix}", detail)
+
+    # Reconstruct MPE note expressions and/or polyphonic aftertouch pressure per track.
+    mpe_active = bool(mpe is True or (mpe == "auto" and detected_mpe_members))
+    effective_mpe_members = (
+        detected_mpe_members if detected_mpe_members else set(range(1, 16))
+    )
+    if mpe_active:
+        report.add_converted(
+            f"mpe:decoded ({len(effective_mpe_members)} member channels)"
+        )
+    for t_name, t_notes in list(tracks.items()):
+        if not t_notes:
+            continue
+        if mpe_active or t_name in polytouch_events:
+            tracks[t_name] = _reconstruct_mpe_and_polytouch_notes(
+                t_notes,
+                raw_pitchwheels=per_track_raw_pws.get(t_name, {}),
+                track_cc=cc_events.get(t_name, []),
+                track_aftertouch=aftertouch_events.get(t_name, []),
+                track_polytouch=polytouch_events.get(t_name, []),
+                mpe_member_channels=effective_mpe_members,
+                ch_bend_range=ch_bend_range,
+                mpe_active=mpe_active,
+            )
 
     bpm, tempo_points = _midi_tempo_steps_to_timeline_points(raw_tempos)
     if tempo_points:
@@ -693,6 +980,16 @@ def import_midi(
     if markers:
         report.add_converted(f"markers:{len(markers)}")
 
+    raw_lyrics.sort(key=lambda item: (item[0], item[1]))
+    lyrics = [(b, txt) for _, _, b, txt in raw_lyrics]
+    if lyrics:
+        report.add_converted(f"lyrics:{len(lyrics)}")
+
+    raw_cues.sort(key=lambda item: (item[0], item[1]))
+    cue_markers = [(b, txt) for _, _, b, txt in raw_cues]
+    if cue_markers:
+        report.add_converted(f"cue_markers:{len(cue_markers)}")
+
     return MidiData(
         bpm=bpm,
         beats_per_bar=beats_per_bar,
@@ -704,6 +1001,10 @@ def import_midi(
         key_signatures=key_signatures,
         meter_map=meter_map,
         markers=markers,
+        aftertouch_events=aftertouch_events,
+        polytouch_events=polytouch_events,
+        lyrics=lyrics,
+        cue_markers=cue_markers,
         report=report,
     )
 
@@ -733,6 +1034,8 @@ def _record_dropped_note_features(
     track_name: str,
     notes: Sequence[NoteEvent],
     report: InterchangeReport,
+    *,
+    mpe: bool = False,
 ) -> None:
     """Record per-note expressive fields that Standard MIDI cannot represent."""
     counts: dict[str, int] = {
@@ -745,9 +1048,9 @@ def _record_dropped_note_features(
         "NoteExpression": 0,
     }
     for note in notes:
-        if abs(float(note.fine_pitch_cents)) > 1e-9:
+        if not mpe and abs(float(note.fine_pitch_cents)) > 1e-9:
             counts["fine_pitch_cents"] += 1
-        if abs(float(note.pan)) > 1e-9:
+        if not mpe and abs(float(note.pan)) > 1e-9:
             counts["pan"] += 1
         if bool(note.slide):
             counts["slide"] += 1
@@ -755,9 +1058,9 @@ def _record_dropped_note_features(
             counts["porta"] += 1
         if abs(float(note.mod_x) - 0.5) > 1e-9:
             counts["mod_x"] += 1
-        if abs(float(note.mod_y) - 0.5) > 1e-9:
+        if not mpe and abs(float(note.mod_y) - 0.5) > 1e-9:
             counts["mod_y"] += 1
-        if note.expression is not None:
+        if not mpe and note.expression is not None:
             counts["NoteExpression"] += 1
 
     for feature, count in counts.items():
@@ -890,8 +1193,68 @@ class _ExportableSession(Protocol):
         tempo_step_beats: float = ...,
         key_signatures: Any = ...,
         program_changes: Any = ...,
+        midi_type: Literal[0, 1] = ...,
+        mpe: bool = ...,
+        mpe_zone: Literal["lower", "upper"] = ...,
+        mpe_member_channels: int = ...,
+        mpe_pitch_bend_range: float = ...,
         report: Any = ...,
     ) -> Path: ...
+
+
+def _emit_mpe_rpn_setup(
+    events: list[tuple[int, int, int, mido.Message]],
+    ev_seq: int,
+    *,
+    manager_ch: int,
+    member_channels: list[int],
+    pitch_bend_range: float,
+) -> int:
+    """Emit MPE Zone Configuration (RPN 0,6) on Manager and Pitch Bend Sensitivity (RPN 0,0) on Members."""
+    # RPN 0,6 on Manager channel
+    for ctrl, val in (
+        (101, 0),
+        (100, 6),
+        (6, len(member_channels)),
+        (101, 127),
+        (100, 127),
+    ):
+        events.append(
+            (
+                0,
+                1,
+                ev_seq,
+                mido.Message(
+                    "control_change", channel=manager_ch, control=ctrl, value=val
+                ),
+            )
+        )
+        ev_seq += 1
+
+    # RPN 0,0 on each Member channel
+    pb_msb = max(0, min(127, int(pitch_bend_range)))
+    pb_lsb = max(0, min(127, round((pitch_bend_range - int(pitch_bend_range)) * 100.0)))
+    for m_ch in member_channels:
+        for ctrl, val in (
+            (101, 0),
+            (100, 0),
+            (6, pb_msb),
+            (38, pb_lsb),
+            (101, 127),
+            (100, 127),
+        ):
+            events.append(
+                (
+                    0,
+                    1,
+                    ev_seq,
+                    mido.Message(
+                        "control_change", channel=m_ch, control=ctrl, value=val
+                    ),
+                )
+            )
+            ev_seq += 1
+    return ev_seq
 
 
 def export_midi(
@@ -920,10 +1283,33 @@ def export_midi(
     key_signatures: Sequence[KeySignatureEvent | tuple[float, str]] | None = None,
     meter_map: MeterMap | None = None,
     markers: Sequence[tuple[float, str]] | None = None,
+    midi_type: Literal[0, 1] = 1,
+    mpe: bool = False,
+    mpe_zone: Literal["lower", "upper"] = "lower",
+    mpe_member_channels: int = 15,
+    mpe_pitch_bend_range: float = 48.0,
     report: InterchangeReport | None = None,
 ) -> Path:
-    """Export notes, Patterns, a Playlist, or a Session to a Type-1 MIDI file."""
+    """Export notes, Patterns, a Playlist, or a Session to a Type-1 or Type-0 MIDI file (with opt-in MPE)."""
+    from vibewhl.core.errors import ParameterValidationError
     from vibewhl.core.playlist import Playlist
+
+    if midi_type not in (0, 1):
+        raise ParameterValidationError(f"midi_type must be 0 or 1, got {midi_type!r}")
+    if mpe_zone not in ("lower", "upper"):
+        raise ParameterValidationError(
+            f"mpe_zone must be 'lower' or 'upper', got {mpe_zone!r}"
+        )
+    mpe_n_members = int(mpe_member_channels)
+    if not (1 <= mpe_n_members <= 15):
+        raise ParameterValidationError(
+            f"mpe_member_channels must be in 1..15, got {mpe_member_channels!r}"
+        )
+    mpe_pb_range = float(mpe_pitch_bend_range)
+    if not math.isfinite(mpe_pb_range) or mpe_pb_range <= 0.0:
+        raise ParameterValidationError(
+            f"mpe_pitch_bend_range must be finite and positive, got {mpe_pitch_bend_range!r}"
+        )
 
     active_report = (
         report
@@ -943,6 +1329,11 @@ def export_midi(
             tempo_step_beats=tempo_step_beats,
             key_signatures=key_signatures,
             program_changes=pc_map,
+            midi_type=midi_type,
+            mpe=mpe,
+            mpe_zone=mpe_zone,
+            mpe_member_channels=mpe_n_members,
+            mpe_pitch_bend_range=mpe_pb_range,
             report=active_report,
         )
 
@@ -1016,7 +1407,7 @@ def export_midi(
                 track_notes[name] = []
                 ordered_track_names.append(name)
 
-    mid = mido.MidiFile(type=1, ticks_per_beat=tpb)
+    mid = mido.MidiFile(type=midi_type, ticks_per_beat=tpb)
 
     # Conductor track: merge time_signature (prio 0), key_signature (prio 1), set_tempo (prio 2)
     meta_track = mido.MidiTrack()
@@ -1115,21 +1506,50 @@ def export_midi(
         active_report.add_converted(f"markers:{len(markers)}")
 
     meta_events.sort(key=lambda item: (item[0], item[1], item[2]))
-    prev_meta_tick = 0
-    for tick, _, _, msg in meta_events:
-        delta = max(0, tick - prev_meta_tick)
-        meta_track.append(msg.copy(time=delta))
-        prev_meta_tick = tick
-    meta_track.append(mido.MetaMessage("end_of_track", time=0))
-    mid.tracks.append(meta_track)
+    if midi_type == 1:
+        prev_meta_tick = 0
+        for tick, _, _, msg in meta_events:
+            delta = max(0, tick - prev_meta_tick)
+            meta_track.append(msg.copy(time=delta))
+            prev_meta_tick = tick
+        meta_track.append(mido.MetaMessage("end_of_track", time=0))
+        mid.tracks.append(meta_track)
+
+    type0_merged: list[tuple[int, int, int, int, mido.Message | mido.MetaMessage]] = []
+    if midi_type == 0:
+        for tick, prio, seq, m_msg in meta_events:
+            type0_merged.append((tick, 0, prio, seq, m_msg))
+
+    mpe_manager_ch = 0 if mpe_zone == "lower" else 15
+    mpe_members = (
+        list(range(1, mpe_n_members + 1))
+        if mpe_zone == "lower"
+        else [15 - i for i in range(1, mpe_n_members + 1)]
+    )
+    mpe_setup_emitted = False
 
     # Channel tracks: deterministic priority at identical ticks:
-    # 0: note_off, 1: program_change, 2: control_change, 3: pitchwheel, 4: note_on
-    for name in ordered_track_names:
+    # 0: note_off, 1: program_change / MPE RPN setup, 2: control_change,
+    # 3: pitchwheel, 4: note_on, 5: aftertouch
+    for track_idx, name in enumerate(ordered_track_names):
         tr = mido.MidiTrack()
-        tr.append(mido.MetaMessage("track_name", name=str(name), time=0))
+        if midi_type == 1:
+            tr.append(mido.MetaMessage("track_name", name=str(name), time=0))
         events: list[tuple[int, int, int, mido.Message]] = []
         ev_seq = 0
+
+        if mpe and not mpe_setup_emitted:
+            ev_seq = _emit_mpe_rpn_setup(
+                events,
+                ev_seq,
+                manager_ch=mpe_manager_ch,
+                member_channels=mpe_members,
+                pitch_bend_range=mpe_pb_range,
+            )
+            mpe_setup_emitted = True
+            active_report.add_converted(
+                f"mpe:{mpe_zone}_zone ({mpe_n_members} members, ±{mpe_pb_range:g} st)"
+            )
 
         for raw_pc in programs_by_track.get(name, ()):
             pc = _coerce_program_change(raw_pc)
@@ -1192,43 +1612,232 @@ def export_midi(
             ev_seq += 1
 
         notes_for_track = track_notes.get(name, ())
-        _record_dropped_note_features(name, notes_for_track, active_report)
-        for note in notes_for_track:
-            s_tick = max(0, round(note.start_beat * tpb))
-            e_tick = max(
-                s_tick + 1, round((note.start_beat + note.duration_beats) * tpb)
-            )
-            ch = int(note.channel) & 0x0F
-            pitch = max(0, min(127, int(note.pitch)))
-            vel = max(1, min(127, int(note.velocity)))
-            events.append(
-                (
-                    s_tick,
-                    4,
-                    ev_seq,
-                    mido.Message("note_on", channel=ch, note=pitch, velocity=vel),
-                )
-            )
-            ev_seq += 1
-            events.append(
-                (
-                    e_tick,
-                    0,
-                    ev_seq,
-                    mido.Message("note_off", channel=ch, note=pitch, velocity=0),
-                )
-            )
-            ev_seq += 1
+        _record_dropped_note_features(name, notes_for_track, active_report, mpe=mpe)
 
-        events.sort(key=lambda item: (item[0], item[1], item[2]))
-        prev_tick = 0
-        for tick, _, _, msg in events:
-            delta = max(0, tick - prev_tick)
-            tr.append(msg.copy(time=delta))
-            prev_tick = tick
-        tr.append(mido.MetaMessage("end_of_track", time=0))
-        mid.tracks.append(tr)
+        if not mpe:
+            for note in notes_for_track:
+                s_tick = max(0, round(note.start_beat * tpb))
+                e_tick = max(
+                    s_tick + 1, round((note.start_beat + note.duration_beats) * tpb)
+                )
+                ch = int(note.channel) & 0x0F
+                pitch = max(0, min(127, int(note.pitch)))
+                vel = max(1, min(127, int(note.velocity)))
+                events.append(
+                    (
+                        s_tick,
+                        4,
+                        ev_seq,
+                        mido.Message("note_on", channel=ch, note=pitch, velocity=vel),
+                    )
+                )
+                ev_seq += 1
+                events.append(
+                    (
+                        e_tick,
+                        0,
+                        ev_seq,
+                        mido.Message("note_off", channel=ch, note=pitch, velocity=0),
+                    )
+                )
+                ev_seq += 1
+        else:
+            # Deterministic round-robin MPE member channel allocator
+            active_end_tick: dict[int, int] = dict.fromkeys(mpe_members, -1)
+            active_start_tick: dict[int, int] = dict.fromkeys(mpe_members, -1)
+            rr_cursor = 0
+            n_mem = len(mpe_members)
+            sorted_notes = sorted(
+                notes_for_track,
+                key=lambda n: (n.start_beat, n.pitch, n.duration_beats),
+            )
+            for note in sorted_notes:
+                s_tick = max(0, round(note.start_beat * tpb))
+                e_tick = max(
+                    s_tick + 1, round((note.start_beat + note.duration_beats) * tpb)
+                )
+                chosen_idx: int | None = None
+                for offset in range(n_mem):
+                    cand_idx = (rr_cursor + offset) % n_mem
+                    if active_end_tick[mpe_members[cand_idx]] <= s_tick:
+                        chosen_idx = cand_idx
+                        break
+                if chosen_idx is None:
+                    # Overflow: reuse oldest active note's channel deterministically
+                    chosen_idx = min(
+                        range(n_mem),
+                        key=lambda i: (active_start_tick[mpe_members[i]], i),
+                    )
+                    active_report.add_approximated(
+                        "mpe",
+                        f"{name}:overflow@{float(note.start_beat):.3f}",
+                        f"MPE polyphony exceeded {n_mem} member channels; reused oldest channel {mpe_members[chosen_idx]}.",
+                    )
+                ch = mpe_members[chosen_idx]
+                active_start_tick[ch] = s_tick
+                active_end_tick[ch] = e_tick
+                rr_cursor = (chosen_idx + 1) % n_mem
+
+                pitch = max(0, min(127, int(note.pitch)))
+                vel = max(1, min(127, int(note.velocity)))
+
+                # Pan -> CC10 before note_on
+                if abs(float(note.pan)) > 1e-9:
+                    pan_cc = max(0, min(127, round((float(note.pan) + 1.0) * 63.5)))
+                    events.append(
+                        (
+                            s_tick,
+                            2,
+                            ev_seq,
+                            mido.Message(
+                                "control_change", channel=ch, control=10, value=pan_cc
+                            ),
+                        )
+                    )
+                    ev_seq += 1
+
+                # Timbre / mod_y -> CC74
+                expr = note.expression
+                if expr is not None and expr.timbre:
+                    for b_off, val in expr.timbre:
+                        t_tick = max(s_tick, s_tick + round(float(b_off) * tpb))
+                        cc_val = max(0, min(127, round(float(val) * 127.0)))
+                        events.append(
+                            (
+                                t_tick,
+                                2 if t_tick == s_tick else 5,
+                                ev_seq,
+                                mido.Message(
+                                    "control_change",
+                                    channel=ch,
+                                    control=74,
+                                    value=cc_val,
+                                ),
+                            )
+                        )
+                        ev_seq += 1
+                elif abs(float(note.mod_y) - 0.5) > 1e-9:
+                    cc_val = max(0, min(127, round(float(note.mod_y) * 127.0)))
+                    events.append(
+                        (
+                            s_tick,
+                            2,
+                            ev_seq,
+                            mido.Message(
+                                "control_change", channel=ch, control=74, value=cc_val
+                            ),
+                        )
+                    )
+                    ev_seq += 1
+
+                # Pitch: fine_pitch_cents + NoteExpression.pitch -> 14-bit pitchwheel
+                base_cents = float(note.fine_pitch_cents)
+                if expr is not None and expr.pitch:
+                    has_zero = any(abs(float(b_off)) <= 1e-9 for b_off, _ in expr.pitch)
+                    if not has_zero:
+                        pw0, _ = _semitones_to_midi_pitchwheel_checked(
+                            base_cents / 100.0, mpe_pb_range
+                        )
+                        events.append(
+                            (
+                                s_tick,
+                                3,
+                                ev_seq,
+                                mido.Message("pitchwheel", channel=ch, pitch=pw0),
+                            )
+                        )
+                        ev_seq += 1
+                    for b_off, cents in expr.pitch:
+                        p_tick = max(s_tick, s_tick + round(float(b_off) * tpb))
+                        pw_val, _ = _semitones_to_midi_pitchwheel_checked(
+                            (base_cents + float(cents)) / 100.0, mpe_pb_range
+                        )
+                        events.append(
+                            (
+                                p_tick,
+                                3 if p_tick == s_tick else 5,
+                                ev_seq,
+                                mido.Message("pitchwheel", channel=ch, pitch=pw_val),
+                            )
+                        )
+                        ev_seq += 1
+                else:
+                    pw0, _ = _semitones_to_midi_pitchwheel_checked(
+                        base_cents / 100.0, mpe_pb_range
+                    )
+                    events.append(
+                        (
+                            s_tick,
+                            3,
+                            ev_seq,
+                            mido.Message("pitchwheel", channel=ch, pitch=pw0),
+                        )
+                    )
+                    ev_seq += 1
+
+                # Note On
+                events.append(
+                    (
+                        s_tick,
+                        4,
+                        ev_seq,
+                        mido.Message("note_on", channel=ch, note=pitch, velocity=vel),
+                    )
+                )
+                ev_seq += 1
+
+                # Pressure -> channel aftertouch
+                if expr is not None and expr.pressure:
+                    for b_off, val in expr.pressure:
+                        a_tick = max(s_tick, s_tick + round(float(b_off) * tpb))
+                        at_val = max(0, min(127, round(float(val) * 127.0)))
+                        events.append(
+                            (
+                                a_tick,
+                                5,
+                                ev_seq,
+                                mido.Message("aftertouch", channel=ch, value=at_val),
+                            )
+                        )
+                        ev_seq += 1
+
+                # Note Off
+                events.append(
+                    (
+                        e_tick,
+                        0,
+                        ev_seq,
+                        mido.Message("note_off", channel=ch, note=pitch, velocity=0),
+                    )
+                )
+                ev_seq += 1
+
+        if midi_type == 1:
+            events.sort(key=lambda item: (item[0], item[1], item[2]))
+            prev_tick = 0
+            for tick, _, _, msg in events:
+                delta = max(0, tick - prev_tick)
+                tr.append(msg.copy(time=delta))
+                prev_tick = tick
+            tr.append(mido.MetaMessage("end_of_track", time=0))
+            mid.tracks.append(tr)
+        else:
+            for tick, prio, seq, ch_msg in events:
+                type0_merged.append(
+                    (tick, 1, prio, track_idx * 10_000_000 + seq, ch_msg)
+                )
         active_report.add_converted(f"track:{name} ({len(notes_for_track)} notes)")
+
+    if midi_type == 0:
+        single_track = mido.MidiTrack()
+        type0_merged.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        prev_t0_tick = 0
+        for tick, _, _, _, msg in type0_merged:
+            delta = max(0, tick - prev_t0_tick)
+            single_track.append(msg.copy(time=delta))
+            prev_t0_tick = tick
+        single_track.append(mido.MetaMessage("end_of_track", time=0))
+        mid.tracks.append(single_track)
 
     mid.save(str(out))
     return out

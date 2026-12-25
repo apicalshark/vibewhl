@@ -1,0 +1,1316 @@
+"""Pure-Python bidirectional REAPER ``.rpp`` ASCII project import and export.
+
+Parses and serializes REAPER ``<REAPER_PROJECT ...>`` chunk trees using only the
+Python standard library plus existing ``vibewhl`` primitives—zero external
+parsers, zero VST/CLAP hosting, and strict security bounds on untrusted files.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+from vibewhl.core.automation import AutomationLane, AutomationPoint
+from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.errors import (
+    AssetNotFoundError,
+    ParameterValidationError,
+    TypeValidationError,
+)
+from vibewhl.core.interchange import InterchangeReport
+from vibewhl.core.pattern import Pattern
+from vibewhl.core.playlist import AudioClip, PatternClip
+from vibewhl.core.routing_types import SendRoute, _normalize_sends
+from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
+from vibewhl.theory.meter import MeterChange, MeterMap
+
+if TYPE_CHECKING:
+    from vibewhl.assembly.session import Bus, Session, Track
+
+__all__ = [
+    "export_rpp",
+    "import_rpp",
+]
+
+# Security limits matching dawproject.py
+_MAX_RPP_BYTES = 16 * 1024 * 1024  # 16 MiB
+_MAX_RPP_DEPTH = 32
+_MAX_RPP_TRACKS = 512
+_MAX_RPP_ITEMS = 8192
+_MAX_AUDIO_CLIP_SAMPLES = SAMPLE_RATE * 1800  # 30 min at 48 kHz
+_MAX_AUDIO_TOTAL_SAMPLES = SAMPLE_RATE * 3600  # 60 min cumulative decoded PCM
+_MAX_SESSION_SECONDS = 7200.0
+_MIN_BPM = 10.0
+_MAX_BPM = 999.0
+_MAX_METER_NUMERATOR = 64
+_DEFAULT_PPQ = 960
+
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+# ---------------------------------------------------------------------------
+# Internal ASCII chunk tree representation
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _RppChunk:
+    """One ``<TAG ...> ... >`` node in a REAPER ``.rpp`` ASCII tree."""
+
+    tag: str
+    args: list[str] = field(default_factory=list)
+    props: list[tuple[str, list[str]]] = field(default_factory=list)
+    children: list[_RppChunk] = field(default_factory=list)
+
+    def first_prop(self, key: str) -> list[str] | None:
+        for k, vals in self.props:
+            if k == key:
+                return vals
+        return None
+
+    def all_props(self, key: str) -> list[list[str]]:
+        return [vals for k, vals in self.props if k == key]
+
+    def children_named(self, tag: str) -> list[_RppChunk]:
+        return [c for c in self.children if c.tag == tag]
+
+
+def _tokenize_rpp_line(line: str) -> list[str]:
+    """Tokenize a single RPP line supporting REAPER quotes (`\"`, `'`, `` ` ``)."""
+    s = line.strip()
+    if not s:
+        return []
+    tokens: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        while i < n and s[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        ch = s[i]
+        if ch in ('"', "'", "`"):
+            quote = ch
+            i += 1
+            start = i
+            while i < n and s[i] != quote:
+                i += 1
+            tokens.append(s[start:i])
+            if i < n:
+                i += 1
+        else:
+            start = i
+            while i < n and not s[i].isspace():
+                i += 1
+            tokens.append(s[start:i])
+    return tokens
+
+
+def _quote_rpp(text: str) -> str:
+    """Quote a string safely for REAPER RPP lines."""
+    cleaned = str(text).replace("\r", " ").replace("\n", " ")
+    if not cleaned:
+        return '""'
+    if '"' not in cleaned:
+        return f'"{cleaned}"'
+    if "'" not in cleaned:
+        return f"'{cleaned}'"
+    escaped = cleaned.replace("`", "'")
+    return f"`{escaped}`"
+
+
+def _parse_rpp_tree(text: str) -> _RppChunk:
+    """Parse REAPER ASCII chunk tree with strict nesting depth enforcement."""
+    stack: list[_RppChunk] = []
+    root: _RppChunk | None = None
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line == ">":
+            if not stack:
+                raise ParameterValidationError(
+                    "Malformed RPP file: unexpected closing '>' without open chunk.",
+                    parameter="rpp",
+                )
+            closed = stack.pop()
+            if not stack:
+                root = closed
+            continue
+        if line.startswith("<"):
+            if len(stack) >= _MAX_RPP_DEPTH:
+                raise ParameterValidationError(
+                    f"RPP chunk nesting exceeds maximum depth of {_MAX_RPP_DEPTH}.",
+                    parameter="rpp",
+                    value=len(stack) + 1,
+                )
+            tokens = _tokenize_rpp_line(line[1:])
+            if not tokens:
+                raise ParameterValidationError(
+                    "Malformed RPP file: empty chunk header '<'.",
+                    parameter="rpp",
+                )
+            node = _RppChunk(tag=tokens[0].upper(), args=tokens[1:])
+            if stack:
+                stack[-1].children.append(node)
+            stack.append(node)
+            continue
+
+        if not stack:
+            continue
+        tokens = _tokenize_rpp_line(line)
+        if tokens:
+            stack[-1].props.append((tokens[0].upper(), tokens[1:]))
+
+    if stack:
+        raise ParameterValidationError(
+            f"Malformed RPP file: unclosed chunk <{stack[-1].tag}>.",
+            parameter="rpp",
+        )
+    if root is None or root.tag != "REAPER_PROJECT":
+        raise ParameterValidationError(
+            "Invalid RPP file: root chunk must be <REAPER_PROJECT>.",
+            parameter="rpp",
+        )
+    return root
+
+
+# ---------------------------------------------------------------------------
+# Numeric & path helpers
+# ---------------------------------------------------------------------------
+
+
+def _fmt_float(value: float) -> str:
+    v = float(value)
+    if not math.isfinite(v) or abs(v) < 1e-12:
+        return "0"
+    return f"{v:.6f}".rstrip("0").rstrip(".")
+
+
+def _parse_float(raw: str | None, default: float = 0.0) -> float:
+    if raw is None:
+        return default
+    try:
+        v = float(raw)
+        return v if math.isfinite(v) else default
+    except ValueError:
+        return default
+
+
+def _parse_int(raw: str | None, default: int = 0) -> int:
+    if raw is None:
+        return default
+    try:
+        return round(float(raw))
+    except ValueError:
+        return default
+
+
+def _db_to_linear(db: float) -> float:
+    if not math.isfinite(db) or db <= -120.0:
+        return 0.0
+    return float(10.0 ** (db / 20.0))
+
+
+def _linear_to_db(gain: float) -> float:
+    if not math.isfinite(gain) or gain <= 1e-6:
+        return -96.0
+    return max(-96.0, min(24.0, float(20.0 * math.log10(gain))))
+
+
+def _safe_filename(name: str, fallback: str) -> str:
+    cleaned = _SAFE_NAME_RE.sub("_", name.strip()).strip("._")
+    return cleaned or fallback
+
+
+def _validate_and_resolve_media_path(project_dir: Path, raw_ref: str) -> Path:
+    """Resolve a relative WAV reference strictly inside ``project_dir`` (no symlinks)."""
+    ref = raw_ref.strip()
+    if not ref:
+        raise ParameterValidationError(
+            "Empty media file path in RPP <SOURCE WAVE>.",
+            parameter="file",
+            value=raw_ref,
+        )
+    if "\x00" in ref:
+        raise ParameterValidationError(
+            "NUL byte in RPP media file path.",
+            parameter="file",
+            value=raw_ref,
+        )
+    norm = ref.replace("\\", "/")
+    if norm.startswith("/") or _WINDOWS_DRIVE_RE.match(norm):
+        raise ParameterValidationError(
+            f"Absolute media path is not allowed in RPP import: {raw_ref!r}",
+            parameter="file",
+            value=raw_ref,
+        )
+    parts = [p for p in norm.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        raise ParameterValidationError(
+            f"Directory traversal in RPP media path is not allowed: {raw_ref!r}",
+            parameter="file",
+            value=raw_ref,
+        )
+
+    root_resolved = project_dir.resolve()
+    cur = project_dir
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ParameterValidationError(
+                f"Symlink media path is not allowed in RPP import: {raw_ref!r}",
+                parameter="file",
+                value=raw_ref,
+            )
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(root_resolved) or resolved == root_resolved:
+        raise ParameterValidationError(
+            f"RPP media path escapes project directory: {raw_ref!r}",
+            parameter="file",
+            value=raw_ref,
+        )
+    if not resolved.exists():
+        raise AssetNotFoundError(
+            f"Referenced RPP media file not found: {resolved}",
+            path=str(resolved),
+        )
+    return resolved
+
+
+# ---------------------------------------------------------------------------
+# MIDI chunk encode / decode
+# ---------------------------------------------------------------------------
+
+
+def _encode_midi_source_lines(
+    pattern: Pattern,
+    *,
+    ppq: int = _DEFAULT_PPQ,
+    clip_length_beats: float | None = None,
+) -> list[str]:
+    """Serialize a ``Pattern`` into REAPER ``<SOURCE MIDI>`` event lines."""
+    events: list[tuple[int, int, int, int, int]] = []
+    # Tuple: (tick, sort_order, status, data1, data2)
+    for note in pattern.notes:
+        start_tick = max(0, round(float(note.start_beat) * ppq))
+        dur_ticks = max(1, round(float(note.duration_beats) * ppq))
+        pitch = max(0, min(127, int(note.pitch)))
+        vel = max(1, min(127, int(note.velocity)))
+        ch = max(0, min(15, int(getattr(note, "channel", 0))))
+        events.append((start_tick, 2, 0x90 | ch, pitch, vel))
+        events.append((start_tick + dur_ticks, 1, 0x80 | ch, pitch, 0))
+
+    for cc in getattr(pattern, "cc_events", ()):
+        tick = max(0, round(float(cc.beat) * ppq))
+        ch = max(0, min(15, int(getattr(cc, "channel", 0))))
+        events.append(
+            (
+                tick,
+                0,
+                0xB0 | ch,
+                max(0, min(127, int(cc.controller))),
+                max(0, min(127, int(cc.value))),
+            )
+        )
+
+    for pb in getattr(pattern, "pitch_bends", ()):
+        tick = max(0, round(float(pb.beat) * ppq))
+        ch = max(0, min(15, int(getattr(pb, "channel", 0))))
+        raw14 = max(0, min(16383, round((float(pb.semitones) / 2.0) * 8192.0) + 8192))
+        events.append((tick, 0, 0xE0 | ch, raw14 & 0x7F, (raw14 >> 7) & 0x7F))
+
+    events.sort(key=lambda e: (e[0], e[1]))
+    end_tick = max(
+        events[-1][0] if events else 0,
+        round((clip_length_beats or pattern.length_beats or 4.0) * ppq),
+    )
+
+    lines = [
+        f"HASDATA 1 {ppq} QN",
+        "CCINTERP 32",
+    ]
+    prev_tick = 0
+    for tick, _order, status, d1, d2 in events:
+        delta = max(0, tick - prev_tick)
+        prev_tick = tick
+        lines.append(f"E {delta} {status:02x} {d1:02x} {d2:02x}")
+    # End-of-track marker (B0 7B 00 = All Notes Off, standard REAPER convention)
+    tail_delta = max(0, end_tick - prev_tick)
+    lines.append(f"E {tail_delta} b0 7b 00")
+    return lines
+
+
+def _decode_midi_source_chunk(
+    midi_chunk: _RppChunk,
+    *,
+    fallback_length_beats: float,
+) -> Pattern:
+    """Parse a REAPER ``<SOURCE MIDI>`` chunk into a ``Pattern``."""
+    ppq = _DEFAULT_PPQ
+    hasdata = midi_chunk.first_prop("HASDATA")
+    if hasdata and len(hasdata) >= 2:
+        parsed_ppq = _parse_int(hasdata[1], _DEFAULT_PPQ)
+        if parsed_ppq > 0:
+            ppq = parsed_ppq
+
+    notes: list[NoteEvent] = []
+    cc_events: list[CCEvent] = []
+    pb_events: list[PitchBendEvent] = []
+    active: dict[tuple[int, int], list[tuple[int, int]]] = {}
+
+    cur_tick = 0
+    for key, vals in midi_chunk.props:
+        if key not in ("E", "EM") or len(vals) < 3:
+            continue
+        delta = max(0, _parse_int(vals[0], 0))
+        cur_tick += delta
+        try:
+            status = int(vals[1], 16)
+            d1 = int(vals[2], 16)
+            d2 = int(vals[3], 16) if len(vals) >= 4 else 0
+        except ValueError:
+            continue
+
+        msg_type = status & 0xF0
+        ch = status & 0x0F
+        if msg_type == 0x90 and d2 > 0:
+            active.setdefault((ch, d1), []).append((cur_tick, d2))
+        elif msg_type == 0x80 or (msg_type == 0x90 and d2 == 0):
+            stack = active.get((ch, d1))
+            if stack:
+                start_tick, vel = stack.pop(0)
+                dur_beats = max(1.0 / ppq, (cur_tick - start_tick) / ppq)
+                notes.append(
+                    NoteEvent(
+                        pitch=max(0, min(127, d1)),
+                        start_beat=start_tick / ppq,
+                        duration_beats=dur_beats,
+                        velocity=max(1, min(127, vel)),
+                        channel=ch,
+                    )
+                )
+        elif msg_type == 0xB0:
+            # Skip REAPER's synthetic All Notes Off (CC 123) end-of-item marker
+            if d1 == 123 and d2 == 0:
+                continue
+            cc_events.append(
+                CCEvent(
+                    beat=cur_tick / ppq,
+                    controller=max(0, min(127, d1)),
+                    value=max(0, min(127, d2)),
+                    channel=ch,
+                )
+            )
+        elif msg_type == 0xE0:
+            val14 = ((d2 & 0x7F) << 7) | (d1 & 0x7F)
+            semitones = max(-2.0, min(2.0, ((val14 - 8192) / 8192.0) * 2.0))
+            pb_events.append(
+                PitchBendEvent(
+                    beat=cur_tick / ppq,
+                    semitones=semitones,
+                    channel=ch,
+                )
+            )
+
+    # Close any hanging note-ons at item end
+    end_beats = max(fallback_length_beats, cur_tick / ppq if cur_tick > 0 else 0.0)
+    for (ch, pitch), pending in active.items():
+        for start_tick, vel in pending:
+            start_beat = start_tick / ppq
+            dur = max(0.25, end_beats - start_beat)
+            notes.append(
+                NoteEvent(
+                    pitch=max(0, min(127, pitch)),
+                    start_beat=start_beat,
+                    duration_beats=dur,
+                    velocity=max(1, min(127, vel)),
+                    channel=ch,
+                )
+            )
+
+    notes.sort(key=lambda n: (n.start_beat, n.pitch))
+    length_beats = max(
+        fallback_length_beats,
+        max((n.start_beat + n.duration_beats for n in notes), default=0.0),
+        0.25,
+    )
+    return Pattern(
+        notes=notes,
+        length_beats=length_beats,
+        cc_events=cc_events,
+        pitch_bends=pb_events,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Export
+# ---------------------------------------------------------------------------
+
+
+def _emit_envelope_chunk(
+    tag: str,
+    lane: AutomationLane,
+    timeline: Timeline,
+    *,
+    is_volume: bool,
+) -> list[str]:
+    """Serialize an ``AutomationLane`` into ``<VOLENV2>`` or ``<PANENV2>`` lines."""
+    lines = [
+        f"  <{tag}",
+        "    ACT 1 -1",
+        "    VIS 1 1 1",
+    ]
+    for pt in lane.points:
+        t_sec = timeline.beats_to_seconds(float(pt.beat))
+        val = _db_to_linear(float(pt.value)) if is_volume else float(pt.value)
+        shape = 1 if pt.curve == "step" else 0
+        lines.append(f"    PT {_fmt_float(t_sec)} {_fmt_float(val)} {shape}")
+    lines.append("  >")
+    return lines
+
+
+def export_rpp(
+    session: Session,
+    path: str | Path,
+) -> InterchangeReport:
+    """Export a ``Session`` to a REAPER ``.rpp`` ASCII project file.
+
+    Audio clips and pre-rendered track buffers are written as WAV files into a
+    sibling ``<stem>_media/`` directory referenced by relative paths.
+
+    Returns an ``InterchangeReport(format="rpp", direction="export", ...)``.
+    """
+    from vibewhl.assembly.session import Session as _Session
+
+    if not isinstance(session, _Session):
+        raise TypeValidationError(
+            "export_rpp expects a Session instance.",
+            expected_type="Session",
+            actual_type=type(session).__name__,
+        )
+
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    report = InterchangeReport(format="rpp", direction="export")
+
+    timeline = session.timeline
+    bpm = float(timeline.bpm)
+    meter_map = timeline.meter_map
+    if meter_map is not None and meter_map.changes:
+        init_num = int(meter_map.changes[0].numerator)
+        init_den = int(meter_map.changes[0].denominator)
+    else:
+        init_num = int(timeline.beats_per_bar)
+        init_den = 4
+
+    lines: list[str] = [
+        '<REAPER_PROJECT 0.1 "7.0/vibewhl" 0',
+        f"  SAMPLERATE {int(SAMPLE_RATE)} 0 0",
+        f"  TEMPO {_fmt_float(bpm)} {init_num} {init_den}",
+    ]
+    report.add_converted(f"tempo:{bpm:g}bpm ({init_num}/{init_den})")
+
+    # Tempo / meter envelope
+    tempo_points = list(timeline.tempo_points)
+    meter_changes = list(meter_map.changes) if meter_map is not None else []
+    if len(tempo_points) > 1 or len(meter_changes) > 1:
+        lines.append("  <TEMPOENVEX")
+        lines.append("    ACT 1 -1")
+        # Merge tempo points and meter changes by beat
+        env_beats: dict[float, tuple[float, int]] = {}
+        for beat_pos, pt_bpm in tempo_points:
+            env_beats[float(beat_pos)] = (float(pt_bpm), 0)
+        sorted_tp = sorted(tempo_points, key=lambda x: x[0])
+        for mc in meter_changes:
+            b_pos = float(timeline.bars_to_beats(mc.bar))
+            ts_packed = (int(mc.denominator) << 16) | int(mc.numerator)
+            fallback_bpm = next(
+                (float(pt_b) for bp, pt_b in reversed(sorted_tp) if float(bp) <= b_pos),
+                bpm,
+            )
+            cur_bpm = env_beats.get(b_pos, (fallback_bpm, 0))[0]
+            env_beats[b_pos] = (cur_bpm, ts_packed)
+        for b_pos in sorted(env_beats):
+            pt_bpm, ts_packed = env_beats[b_pos]
+            t_sec = timeline.beats_to_seconds(b_pos)
+            lines.append(
+                f"    PT {_fmt_float(t_sec)} {_fmt_float(pt_bpm)} 1 {ts_packed}"
+            )
+        lines.append("  >")
+        report.add_converted(f"tempo_envelope:{len(env_beats)} points")
+
+    # Section markers
+    sections_list = list(session.playlist.sections.sections)
+    for idx, section in enumerate(sections_list, start=1):
+        t_sec = timeline.beats_to_seconds(float(section.start_beat))
+        lines.append(
+            f"  MARKER {idx} {_fmt_float(t_sec)} {_quote_rpp(section.name)} 0 0 1 R"
+        )
+    if sections_list:
+        report.add_converted(f"markers:{len(sections_list)}")
+
+    # Partition buses into submix folders (tracks route into them via track.bus)
+    # and aux/return buses (tracks send to them via sends, or is_aux=True).
+    bus_children: dict[str, list[Track]] = {bname: [] for bname in session.buses}
+    root_tracks: list[Track] = []
+    for track in session.tracks.values():
+        if track.bus != "master" and track.bus in bus_children:
+            bus_children[track.bus].append(track)
+        else:
+            root_tracks.append(track)
+
+    folder_buses: list[Bus] = []
+    aux_buses: list[Bus] = []
+    for bname, bus in session.buses.items():
+        if bus_children[bname] and not bus.is_aux:
+            folder_buses.append(bus)
+        else:
+            aux_buses.append(bus)
+
+    # Build ordered RPP track list so we know 0-based track indices for AUXRECV.
+    # Each entry: (kind, obj, isbus_code, isbus_delta)
+    ordered_entries: list[tuple[str, Any, int, int]] = []
+    for fb in folder_buses:
+        children = bus_children[fb.name]
+        ordered_entries.append(("bus", fb, 1, 1))
+        for c_idx, child in enumerate(children):
+            is_last = c_idx == len(children) - 1
+            ordered_entries.append(
+                ("track", child, 2 if is_last else 0, -1 if is_last else 0)
+            )
+    for rt in root_tracks:
+        ordered_entries.append(("track", rt, 0, 0))
+    for ab in aux_buses:
+        ordered_entries.append(("bus", ab, 0, 0))
+
+    # Map source track/bus name -> 0-based RPP track index
+    name_to_rpp_idx: dict[str, int] = {}
+    for rpp_idx, (kind, obj, _ib, _delta) in enumerate(ordered_entries):
+        if kind == "track":
+            name_to_rpp_idx[f"track:{obj.name}"] = rpp_idx
+        else:
+            name_to_rpp_idx[f"bus:{obj.name}"] = rpp_idx
+
+    # Collect AUXRECV lines keyed by destination bus name
+    auxrecvs_by_bus: dict[str, list[tuple[int, SendRoute]]] = {}
+    for kind, obj, _ib, _delta in ordered_entries:
+        src_key = f"{kind}:{obj.name}"
+        src_idx = name_to_rpp_idx[src_key]
+        routes = _normalize_sends(obj.sends)
+        for route in routes.values():
+            if route.target in session.buses:
+                auxrecvs_by_bus.setdefault(route.target, []).append((src_idx, route))
+
+    media_dir = out_path.parent / f"{out_path.stem}_media"
+    media_counter = 0
+
+    def _write_wav_asset(buf: AudioBuffer, label: str) -> str:
+        nonlocal media_counter
+        media_counter += 1
+        media_dir.mkdir(parents=True, exist_ok=True)
+        fname = f"{media_counter:03d}_{_safe_filename(label, 'clip')}.wav"
+        wav_path = media_dir / fname
+        buf.save_wav(wav_path, subtype="FLOAT")
+        return f"{media_dir.name}/{fname}"
+
+    for kind, obj, isbus_code, isbus_delta in ordered_entries:
+        lines.append("  <TRACK")
+        lines.append(f"    NAME {_quote_rpp(obj.name)}")
+        vol_lin = _db_to_linear(float(obj.fader_db) + float(obj.trim_db))
+        lines.append(f"    VOLPAN {_fmt_float(vol_lin)} {_fmt_float(obj.pan)} -1 -1 1")
+        mute_i = 1 if obj.mute else 0
+        solo_i = 1 if obj.solo else 0
+        lines.append(f"    MUTESOLO {mute_i} {solo_i} 0")
+        lines.append(f"    ISBUS {isbus_code} {isbus_delta}")
+
+        # Sends targeting this bus become AUXRECV on the destination bus track
+        if kind == "bus":
+            for src_idx, route in auxrecvs_by_bus.get(obj.name, []):
+                if route.tap == "pre_fx":
+                    mode = 1
+                elif route.tap == "pre_fader" or route.pre_fader:
+                    mode = 3
+                else:
+                    mode = 0
+                send_lin = _db_to_linear(route.gain_db)
+                send_pan = 0.0 if route.pan is None else float(route.pan)
+                send_mute = 1 if route.mute else 0
+                lines.append(
+                    f"    AUXRECV {src_idx} {mode} {_fmt_float(send_lin)} "
+                    f"{_fmt_float(send_pan)} {send_mute} 0 0 0 0 -1:U 0"
+                )
+            report.add_converted(f"bus:{obj.name}")
+
+        # Automation envelopes
+        if obj.volume_automation is not None and obj.volume_automation.points:
+            lines.extend(
+                _emit_envelope_chunk(
+                    "VOLENV2", obj.volume_automation, timeline, is_volume=True
+                )
+            )
+            report.add_converted(f"automation:{obj.name}.volume")
+        if obj.pan_automation is not None and obj.pan_automation.points:
+            lines.extend(
+                _emit_envelope_chunk(
+                    "PANENV2", obj.pan_automation, timeline, is_volume=False
+                )
+            )
+            report.add_converted(f"automation:{obj.name}.pan")
+
+        # Report unsupported FX chains transparently
+        if obj.fx is not None and len(obj.fx) > 0:
+            report.add_dropped(
+                "fx",
+                f"fx:{obj.name}",
+                "Track/bus FX chains are not serialized into REAPER <FXCHAIN> chunks.",
+            )
+
+        if kind == "track":
+            track_obj: Track = obj
+            # Pre-rendered track audio buffer
+            if track_obj.audio is not None and track_obj.audio.num_samples > 0:
+                rel_wav = _write_wav_asset(track_obj.audio, track_obj.name)
+                pos_sec = max(0.0, float(track_obj.offset_samples) / SAMPLE_RATE)
+                dur_sec = track_obj.audio.duration_seconds
+                lines.extend(
+                    [
+                        "    <ITEM",
+                        f"      POSITION {_fmt_float(pos_sec)}",
+                        f"      LENGTH {_fmt_float(dur_sec)}",
+                        "      SOFFS 0",
+                        f"      NAME {_quote_rpp(track_obj.name)}",
+                        "      <SOURCE WAVE",
+                        f"        FILE {_quote_rpp(rel_wav)}",
+                        "      >",
+                        "    >",
+                    ]
+                )
+                report.add_converted(f"audio_track:{track_obj.name}")
+
+            # Playlist clips
+            for clip_idx, clip in enumerate(track_obj.clips):
+                pos_sec = timeline.beats_to_seconds(float(clip.start_beat))
+                if isinstance(clip, AudioClip):
+                    src_buf = (
+                        clip.source
+                        if isinstance(clip.source, AudioBuffer)
+                        else AudioBuffer.load_wav(clip.source)
+                    )
+                    dur_beats = (
+                        float(clip.length_beats)
+                        if clip.length_beats is not None
+                        else timeline.seconds_to_beats(src_buf.duration_seconds)
+                    )
+                    end_sec = timeline.beats_to_seconds(
+                        float(clip.start_beat) + dur_beats
+                    )
+                    dur_sec = max(0.001, end_sec - pos_sec)
+                    soffs_sec = max(0.0, float(clip.trim_start_sec))
+                    label = f"{track_obj.name}_audio_{clip_idx}"
+                    rel_wav = _write_wav_asset(src_buf, label)
+                    clip_gain = _db_to_linear(float(clip.gain_db))
+                    lines.extend(
+                        [
+                            "    <ITEM",
+                            f"      POSITION {_fmt_float(pos_sec)}",
+                            f"      LENGTH {_fmt_float(dur_sec)}",
+                            f"      SOFFS {_fmt_float(soffs_sec)}",
+                            f"      VOLPAN {_fmt_float(clip_gain)} 0 1 -1",
+                            f"      NAME {_quote_rpp(label)}",
+                            "      <SOURCE WAVE",
+                            f"        FILE {_quote_rpp(rel_wav)}",
+                            "      >",
+                            "    >",
+                        ]
+                    )
+                    report.add_converted(f"audio_clip:{track_obj.name}/{label}")
+                elif isinstance(clip, PatternClip):
+                    clip_beats = (
+                        float(clip.length_beats)
+                        if clip.length_beats is not None
+                        else float(clip.pattern.length_beats or 4.0)
+                    )
+                    end_sec = timeline.beats_to_seconds(
+                        float(clip.start_beat) + clip_beats
+                    )
+                    dur_sec = max(0.001, end_sec - pos_sec)
+                    label = f"{track_obj.name}_midi_{clip_idx}"
+                    midi_lines = _encode_midi_source_lines(
+                        clip.pattern, clip_length_beats=clip_beats
+                    )
+                    lines.extend(
+                        [
+                            "    <ITEM",
+                            f"      POSITION {_fmt_float(pos_sec)}",
+                            f"      LENGTH {_fmt_float(dur_sec)}",
+                            "      SOFFS 0",
+                            f"      NAME {_quote_rpp(label)}",
+                            "      <SOURCE MIDI",
+                            *[f"        {ml}" for ml in midi_lines],
+                            "      >",
+                            "    >",
+                        ]
+                    )
+                    report.add_converted(f"midi_clip:{track_obj.name}/{label}")
+
+            report.add_converted(f"track:{track_obj.name}")
+
+        lines.append("  >")
+
+    lines.append(">")
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return report
+
+
+# ---------------------------------------------------------------------------
+# Import
+# ---------------------------------------------------------------------------
+
+
+def _default_placeholder_instrument() -> Any:
+    from vibewhl.instruments import Synth
+
+    return Synth("epiano")
+
+
+def _parse_envelope_chunk(
+    env_chunk: _RppChunk,
+    timeline: Timeline,
+    *,
+    is_volume: bool,
+) -> AutomationLane | None:
+    points: list[AutomationPoint] = []
+    for vals in env_chunk.all_props("PT"):
+        if len(vals) < 2:
+            continue
+        t_sec = max(0.0, _parse_float(vals[0], 0.0))
+        raw_val = _parse_float(vals[1], 1.0 if is_volume else 0.0)
+        shape = _parse_int(vals[2], 0) if len(vals) >= 3 else 0
+        beat = max(0.0, float(timeline.seconds_to_beats(t_sec)))
+        val = _linear_to_db(raw_val) if is_volume else max(-1.0, min(1.0, raw_val))
+        curve: Literal["step", "linear"] = "step" if shape == 1 else "linear"
+        points.append(AutomationPoint(beat=beat, value=val, curve=curve))
+    if not points:
+        return None
+    points.sort(key=lambda p: p.beat)
+    return AutomationLane(points=points)
+
+
+def import_rpp(
+    path: str | Path,
+    *,
+    placeholder_instrument: Callable[[], Any] | None = None,
+) -> tuple[Session, InterchangeReport]:
+    """Import a REAPER ``.rpp`` ASCII project file into a ``Session``.
+
+    Returns ``(session, InterchangeReport(format="rpp", direction="import", ...))``.
+    Enforces strict file-size, chunk-depth, track/item count, decoded PCM sample,
+    and relative media path containment bounds.
+    """
+    from vibewhl.assembly.session import Session, Track
+
+    in_path = Path(path)
+    if not in_path.exists():
+        raise AssetNotFoundError(
+            f"RPP project file not found: {in_path}",
+            path=str(in_path),
+        )
+    if in_path.is_symlink():
+        raise ParameterValidationError(
+            f"Symlink RPP file is not allowed: {in_path}",
+            parameter="path",
+            value=str(in_path),
+        )
+
+    size_bytes = in_path.stat().st_size
+    if size_bytes > _MAX_RPP_BYTES:
+        raise ParameterValidationError(
+            f"RPP file size ({size_bytes} bytes) exceeds maximum allowed ({_MAX_RPP_BYTES} bytes).",
+            parameter="path",
+            value=size_bytes,
+        )
+
+    raw_text = in_path.read_text(encoding="utf-8", errors="replace")
+    root = _parse_rpp_tree(raw_text)
+    report = InterchangeReport(format="rpp", direction="import")
+
+    # Project tempo & time signature
+    bpm = 120.0
+    num = 4
+    den = 4
+    tempo_prop = root.first_prop("TEMPO")
+    if tempo_prop:
+        bpm = _parse_float(tempo_prop[0], 120.0)
+        if len(tempo_prop) >= 2:
+            num = _parse_int(tempo_prop[1], 4)
+        if len(tempo_prop) >= 3:
+            den = _parse_int(tempo_prop[2], 4)
+    if not (_MIN_BPM <= bpm <= _MAX_BPM):
+        raise ParameterValidationError(
+            f"RPP tempo {bpm} BPM is outside allowed range [{_MIN_BPM}, {_MAX_BPM}].",
+            parameter="bpm",
+            value=bpm,
+        )
+    num = max(1, min(_MAX_METER_NUMERATOR, num))
+    den = den if den in (1, 2, 4, 8, 16, 32) else 4
+
+    # Build initial timeline (then refine with TEMPOENVEX if present)
+    tempo_points: list[tuple[float, float]] = [(0.0, bpm)]
+    meter_changes: dict[int, MeterChange] = {
+        0: MeterChange(bar=0, numerator=num, denominator=den)
+    }
+
+    for env in root.children_named("TEMPOENVEX"):
+        pts_raw = env.all_props("PT")
+        if not pts_raw:
+            continue
+        parsed_pts: list[tuple[float, float, int]] = []
+        for vals in pts_raw:
+            if len(vals) < 2:
+                continue
+            t_sec = max(0.0, min(_MAX_SESSION_SECONDS, _parse_float(vals[0], 0.0)))
+            pt_bpm = _parse_float(vals[1], bpm)
+            if not (_MIN_BPM <= pt_bpm <= _MAX_BPM):
+                continue
+            ts_packed = _parse_int(vals[3], 0) if len(vals) >= 4 else 0
+            parsed_pts.append((t_sec, pt_bpm, ts_packed))
+        parsed_pts.sort(key=lambda x: x[0])
+        if parsed_pts:
+            tempo_points = []
+            cur_beat = 0.0
+            prev_t = 0.0
+            prev_bpm = parsed_pts[0][1]
+            bpm = prev_bpm
+            for t_sec, pt_bpm, ts_packed in parsed_pts:
+                if t_sec > prev_t:
+                    cur_beat += (t_sec - prev_t) * (prev_bpm / 60.0)
+                tempo_points.append((cur_beat, pt_bpm))
+                if ts_packed > 0:
+                    ts_num = max(1, min(_MAX_METER_NUMERATOR, ts_packed & 0xFFFF))
+                    ts_den = (ts_packed >> 16) & 0xFFFF
+                    if ts_den in (1, 2, 4, 8, 16, 32):
+                        bar_idx = max(0, round(cur_beat / max(1, num)))
+                        meter_changes[bar_idx] = MeterChange(
+                            bar=bar_idx, numerator=ts_num, denominator=ts_den
+                        )
+                prev_t = t_sec
+                prev_bpm = pt_bpm
+            report.add_converted(f"tempo_envelope:{len(tempo_points)} points")
+
+    ordered_mc = tuple(meter_changes[b] for b in sorted(meter_changes))
+    meter_map = MeterMap(changes=ordered_mc)
+    session = Session(
+        bpm=bpm,
+        beats_per_bar=ordered_mc[0].numerator,
+        tempo_points=tempo_points,
+        meter_map=meter_map,
+    )
+    timeline = session.timeline
+    report.add_converted(
+        f"tempo:{bpm:g}bpm ({ordered_mc[0].numerator}/{ordered_mc[0].denominator})"
+    )
+
+    # Markers (both top-level MARKER properties and <MARKER> child chunks)
+    marker_entries: list[tuple[float, str]] = []
+    for mvals in root.all_props("MARKER"):
+        if len(mvals) >= 3:
+            m_sec = max(0.0, min(_MAX_SESSION_SECONDS, _parse_float(mvals[1], 0.0)))
+            m_name = mvals[2] or f"Marker {mvals[0]}"
+            marker_entries.append((m_sec, m_name))
+    for mchunk in root.children_named("MARKER"):
+        if len(mchunk.args) >= 3:
+            m_sec = max(
+                0.0, min(_MAX_SESSION_SECONDS, _parse_float(mchunk.args[1], 0.0))
+            )
+            m_name = mchunk.args[2] or f"Marker {mchunk.args[0]}"
+            marker_entries.append((m_sec, m_name))
+    marker_entries.sort(key=lambda x: x[0])
+    for idx, (m_sec, m_name) in enumerate(marker_entries):
+        start_beat = float(timeline.seconds_to_beats(m_sec))
+        if idx + 1 < len(marker_entries):
+            end_beat = max(
+                start_beat + 0.25,
+                float(timeline.seconds_to_beats(marker_entries[idx + 1][0])),
+            )
+        else:
+            end_beat = start_beat + float(timeline.beats_per_bar)
+        session.playlist.sections.add_section(
+            m_name,
+            start_beat,
+            max(0.25, end_beat - start_beat),
+        )
+    if marker_entries:
+        report.add_converted(f"markers:{len(marker_entries)}")
+
+    # Report unknown top-level chunks
+    known_root_chunks = {"TRACK", "TEMPOENVEX", "MARKER"}
+    for child in root.children:
+        if child.tag not in known_root_chunks:
+            report.add_dropped(
+                "chunk",
+                f"chunk:<{child.tag}>",
+                f"Unsupported top-level RPP chunk <{child.tag}> ignored.",
+            )
+
+    track_chunks = root.children_named("TRACK")
+    if len(track_chunks) > _MAX_RPP_TRACKS:
+        raise ParameterValidationError(
+            f"RPP track count ({len(track_chunks)}) exceeds maximum allowed ({_MAX_RPP_TRACKS}).",
+            parameter="tracks",
+            value=len(track_chunks),
+        )
+
+    # First pass: inspect track names, folder structure (ISBUS), and AUXRECV targets
+    parsed_names: list[str] = []
+    used_names: set[str] = set()
+    is_folder: list[bool] = []
+    parent_folder_name: list[str | None] = []
+    folder_stack: list[str] = []
+    has_auxrecv: list[bool] = []
+
+    for idx, tchunk in enumerate(track_chunks):
+        name_prop = tchunk.first_prop("NAME")
+        raw_name = (
+            name_prop[0].strip()
+            if name_prop and name_prop[0].strip()
+            else f"Track_{idx + 1}"
+        )
+        unique_name = raw_name
+        suffix = 2
+        while unique_name in used_names:
+            unique_name = f"{raw_name}_{suffix}"
+            suffix += 1
+        used_names.add(unique_name)
+        parsed_names.append(unique_name)
+
+        isbus_prop = tchunk.first_prop("ISBUS")
+        ib_type = (
+            _parse_int(isbus_prop[0], 0) if isbus_prop and len(isbus_prop) >= 1 else 0
+        )
+        ib_delta = (
+            _parse_int(isbus_prop[1], 0) if isbus_prop and len(isbus_prop) >= 2 else 0
+        )
+
+        parent_folder_name.append(folder_stack[-1] if folder_stack else None)
+        if ib_type == 1 and ib_delta > 0:
+            is_folder.append(True)
+            folder_stack.append(unique_name)
+        else:
+            is_folder.append(False)
+            if ib_type == 2 and ib_delta < 0:
+                pop_count = min(len(folder_stack), abs(ib_delta))
+                for _ in range(pop_count):
+                    folder_stack.pop()
+
+        has_auxrecv.append(bool(tchunk.all_props("AUXRECV")))
+
+    # Decide which RPP tracks become Session Buses vs Tracks:
+    # - Folder tracks (`is_folder[i]`) -> Bus(is_aux=False)
+    # - Tracks with AUXRECV and no <ITEM> children -> Bus(is_aux=True)
+    is_bus_idx: list[bool] = [
+        is_folder[i] or (has_auxrecv[i] and not track_chunks[i].children_named("ITEM"))
+        for i in range(len(track_chunks))
+    ]
+
+    # Pre-create Buses so tracks can reference them by name
+    for idx, tchunk in enumerate(track_chunks):
+        if not is_bus_idx[idx]:
+            continue
+        bname = parsed_names[idx]
+        volpan = tchunk.first_prop("VOLPAN")
+        fader_db = _linear_to_db(_parse_float(volpan[0], 1.0)) if volpan else 0.0
+        pan = (
+            max(-1.0, min(1.0, _parse_float(volpan[1], 0.0)))
+            if volpan and len(volpan) >= 2
+            else 0.0
+        )
+        mutesolo = tchunk.first_prop("MUTESOLO")
+        mute = bool(_parse_int(mutesolo[0], 0)) if mutesolo else False
+        solo = (
+            bool(_parse_int(mutesolo[1], 0))
+            if mutesolo and len(mutesolo) >= 2
+            else False
+        )
+
+        vol_env = None
+        for vc in tchunk.children_named("VOLENV2"):
+            vol_env = _parse_envelope_chunk(vc, timeline, is_volume=True)
+        pan_env = None
+        for pc in tchunk.children_named("PANENV2"):
+            pan_env = _parse_envelope_chunk(pc, timeline, is_volume=False)
+
+        out_bus = parent_folder_name[idx]
+        bus_obj = session.add_bus(
+            bname,
+            fader_db=fader_db,
+            pan=pan,
+            mute=mute,
+            solo=solo,
+            output_bus=out_bus,
+            volume_automation=vol_env,
+            pan_automation=pan_env,
+        )
+        bus_obj.is_aux = not is_folder[idx]
+        report.add_converted(f"bus:{bname}")
+
+    # Create Tracks & parse items
+    total_items = 0
+    total_decoded_samples = 0
+    inst_factory = placeholder_instrument or _default_placeholder_instrument
+
+    for idx, tchunk in enumerate(track_chunks):
+        tname = parsed_names[idx]
+
+        # Report unsupported track-level chunks (<FXCHAIN>, etc.)
+        known_track_chunks = {"ITEM", "VOLENV2", "PANENV2"}
+        for child in tchunk.children:
+            if child.tag == "FXCHAIN":
+                report.add_dropped(
+                    "fxchain",
+                    f"fxchain:{tname}",
+                    "REAPER <FXCHAIN> plugins are not imported.",
+                )
+            elif child.tag not in known_track_chunks:
+                report.add_dropped(
+                    "chunk",
+                    f"chunk:{tname}/<{child.tag}>",
+                    f"Unsupported track chunk <{child.tag}> ignored.",
+                )
+
+        if is_bus_idx[idx]:
+            continue
+
+        volpan = tchunk.first_prop("VOLPAN")
+        fader_db = _linear_to_db(_parse_float(volpan[0], 1.0)) if volpan else 0.0
+        pan = (
+            max(-1.0, min(1.0, _parse_float(volpan[1], 0.0)))
+            if volpan and len(volpan) >= 2
+            else 0.0
+        )
+        mutesolo = tchunk.first_prop("MUTESOLO")
+        mute = bool(_parse_int(mutesolo[0], 0)) if mutesolo else False
+        solo = (
+            bool(_parse_int(mutesolo[1], 0))
+            if mutesolo and len(mutesolo) >= 2
+            else False
+        )
+
+        vol_env = None
+        for vc in tchunk.children_named("VOLENV2"):
+            vol_env = _parse_envelope_chunk(vc, timeline, is_volume=True)
+            if vol_env is not None:
+                report.add_converted(f"automation:{tname}.volume")
+        pan_env = None
+        for pc in tchunk.children_named("PANENV2"):
+            pan_env = _parse_envelope_chunk(pc, timeline, is_volume=False)
+            if pan_env is not None:
+                report.add_converted(f"automation:{tname}.pan")
+
+        clips: list[Any] = []
+        has_midi = False
+
+        for item_idx, item in enumerate(tchunk.children_named("ITEM")):
+            total_items += 1
+            if total_items > _MAX_RPP_ITEMS:
+                raise ParameterValidationError(
+                    f"RPP item count exceeds maximum allowed ({_MAX_RPP_ITEMS}).",
+                    parameter="items",
+                    value=total_items,
+                )
+
+            pos_prop = item.first_prop("POSITION")
+            len_prop = item.first_prop("LENGTH")
+            soffs_prop = item.first_prop("SOFFS")
+            iname_prop = item.first_prop("NAME")
+            ivolpan = item.first_prop("VOLPAN")
+
+            pos_sec = max(
+                0.0,
+                min(
+                    _MAX_SESSION_SECONDS,
+                    _parse_float(pos_prop[0] if pos_prop else None, 0.0),
+                ),
+            )
+            dur_sec = max(
+                0.001,
+                min(
+                    _MAX_SESSION_SECONDS,
+                    _parse_float(len_prop[0] if len_prop else None, 1.0),
+                ),
+            )
+            soffs_sec = max(
+                0.0, _parse_float(soffs_prop[0] if soffs_prop else None, 0.0)
+            )
+            clip_label = (
+                iname_prop[0]
+                if iname_prop and iname_prop[0]
+                else f"{tname}_item_{item_idx + 1}"
+            )
+            clip_gain_db = (
+                _linear_to_db(_parse_float(ivolpan[0], 1.0)) if ivolpan else 0.0
+            )
+
+            start_beat = float(timeline.seconds_to_beats(pos_sec))
+            end_beat = float(timeline.seconds_to_beats(pos_sec + dur_sec))
+            dur_beats = max(0.01, end_beat - start_beat)
+
+            sources = item.children_named("SOURCE")
+            if not sources:
+                report.add_dropped(
+                    "item",
+                    f"item:{tname}/{clip_label}",
+                    "Item has no <SOURCE> chunk.",
+                )
+                continue
+
+            src = sources[0]
+            src_kind = src.args[0].upper() if src.args else ""
+            if src_kind == "WAVE":
+                file_prop = src.first_prop("FILE")
+                if not file_prop or not file_prop[0]:
+                    report.add_dropped(
+                        "item",
+                        f"item:{tname}/{clip_label}",
+                        "<SOURCE WAVE> missing FILE property.",
+                    )
+                    continue
+                wav_path = _validate_and_resolve_media_path(
+                    in_path.parent, file_prop[0]
+                )
+                buf = AudioBuffer.load_wav(wav_path)
+                if buf.num_samples > _MAX_AUDIO_CLIP_SAMPLES:
+                    raise ParameterValidationError(
+                        f"Audio clip {wav_path.name!r} exceeds maximum sample limit ({_MAX_AUDIO_CLIP_SAMPLES}).",
+                        parameter="audio_samples",
+                        value=buf.num_samples,
+                    )
+                total_decoded_samples += buf.num_samples
+                if total_decoded_samples > _MAX_AUDIO_TOTAL_SAMPLES:
+                    raise ParameterValidationError(
+                        f"Cumulative decoded audio samples exceed maximum limit ({_MAX_AUDIO_TOTAL_SAMPLES}).",
+                        parameter="total_audio_samples",
+                        value=total_decoded_samples,
+                    )
+                clips.append(
+                    AudioClip(
+                        source=buf,
+                        start_beat=start_beat,
+                        trim_start_sec=soffs_sec,
+                        length_beats=dur_beats,
+                        gain_db=clip_gain_db,
+                    )
+                )
+                report.add_converted(f"audio_clip:{tname}/{clip_label}")
+            elif src_kind == "MIDI":
+                pattern = _decode_midi_source_chunk(
+                    src, fallback_length_beats=dur_beats
+                )
+                clips.append(
+                    PatternClip(
+                        pattern=pattern,
+                        start_beat=start_beat,
+                        length_beats=dur_beats,
+                    )
+                )
+                has_midi = True
+                report.add_converted(f"midi_clip:{tname}/{clip_label}")
+            else:
+                report.add_dropped(
+                    "source",
+                    f"source:{tname}/{clip_label} ({src_kind or 'unknown'})",
+                    f"Unsupported REAPER <SOURCE {src_kind}> media type.",
+                )
+
+        bus_target = parent_folder_name[idx] or "master"
+        inst = inst_factory() if has_midi else None
+        if has_midi:
+            report.add_approximated(
+                "instrument",
+                f"instrument:{tname}",
+                "Assigned placeholder instrument for imported RPP MIDI track.",
+            )
+
+        if clips or inst is not None:
+            session.add_track(
+                tname,
+                instrument=inst,
+                clips=clips,
+                fader_db=fader_db,
+                pan=pan,
+                mute=mute,
+                solo=solo,
+                bus=bus_target,
+                volume_automation=vol_env,
+                pan_automation=pan_env,
+            )
+        else:
+            session.tracks[tname] = Track(
+                name=tname,
+                fader_db=fader_db,
+                pan=pan,
+                mute=mute,
+                solo=solo,
+                bus=bus_target,
+                volume_automation=vol_env,
+                pan_automation=pan_env,
+            )
+        report.add_converted(f"track:{tname}")
+
+    # Second pass: wire AUXRECV sends onto source tracks/buses
+    for dest_idx, tchunk in enumerate(track_chunks):
+        aux_lines = tchunk.all_props("AUXRECV")
+        if not aux_lines:
+            continue
+        dest_name = parsed_names[dest_idx]
+        if dest_name not in session.buses:
+            # Ensure destination exists as an aux bus if a regular track also had AUXRECV
+            aux_bus = session.add_bus(dest_name)
+            aux_bus.is_aux = True
+        for vals in aux_lines:
+            if len(vals) < 3:
+                continue
+            src_idx = _parse_int(vals[0], -1)
+            if not (0 <= src_idx < len(parsed_names)):
+                continue
+            mode = _parse_int(vals[1], 0)
+            send_gain_db = _linear_to_db(_parse_float(vals[2], 1.0))
+            send_pan = (
+                max(-1.0, min(1.0, _parse_float(vals[3], 0.0)))
+                if len(vals) >= 4
+                else 0.0
+            )
+            send_mute = bool(_parse_int(vals[4], 0)) if len(vals) >= 5 else False
+            if mode == 1:
+                tap: Any = "pre_fx"
+            elif mode == 3:
+                tap = "pre_fader"
+            else:
+                tap = "post_fader"
+            route = SendRoute(
+                target=dest_name,
+                gain_db=send_gain_db,
+                tap=tap,
+                mute=send_mute,
+                pan=send_pan,
+            )
+            src_name = parsed_names[src_idx]
+            if src_name in session.tracks:
+                src_obj: Any = session.tracks[src_name]
+            elif src_name in session.buses:
+                src_obj = session.buses[src_name]
+            else:
+                continue
+            if isinstance(src_obj.sends, list):
+                src_obj.sends.append(route)
+            else:
+                src_obj.sends[dest_name] = route
+            report.add_converted(f"send:{src_name}->{dest_name}")
+
+    return session, report
