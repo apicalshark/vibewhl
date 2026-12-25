@@ -886,7 +886,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             ),
         ] = False,
     ) -> None:
-        """Export a vibewhl Session to a REAPER .rpp project file."""
+        """Export a vibewhl Session to a REAPER .rpp file."""
         from vibewhl.assembly.dawproject import import_dawproject
         from vibewhl.assembly.rpp import export_rpp, import_rpp
 
@@ -944,9 +944,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
     @app.command("import-rpp")
     def import_rpp_cmd(
         ctx: typer.Context,
-        project: Annotated[
-            Path, typer.Argument(help="Path to a REAPER .rpp project file.")
-        ],
+        source: Annotated[Path, typer.Argument(help="Path to a REAPER .rpp file.")],
         output: Annotated[
             Path | None,
             typer.Option(
@@ -984,20 +982,18 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             ),
         ] = False,
     ) -> None:
-        """Import a REAPER .rpp project into a vibewhl Session and print compatibility summary."""
+        """Import a REAPER .rpp file into a vibewhl Session and print compatibility summary."""
         from vibewhl.assembly.rpp import import_rpp
 
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
-        if not project.exists():
-            raise AssetNotFoundError(
-                f"RPP project not found: {project}", path=str(project)
-            )
+        if not source.exists():
+            raise AssetNotFoundError(f"RPP file not found: {source}", path=str(source))
         if output is not None:
             _guard_overwrite(cli, output, force=force, dry_run=dry_run)
 
-        session, report = import_rpp(project)
+        session, report = import_rpp(source)
         payload: dict[str, Any] = {
-            "source": str(project),
+            "source": str(source),
             "bpm": session.bpm,
             "tracks": list(session.tracks.keys()),
             "buses": list(session.buses.keys()),
@@ -1010,7 +1006,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 from vibewhl.cli_templates import scaffold_from_source
 
                 payload["scaffold"] = scaffold_from_source(
-                    project, scaffold, force=force, filename="song.py"
+                    source, scaffold, force=force, filename="song.py"
                 )
             if output is not None:
                 output.parent.mkdir(parents=True, exist_ok=True)
@@ -1023,7 +1019,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             cli._emit_json(payload)
         else:
             typer.echo(
-                f"Imported RPP: {project} ({session.bpm:g} BPM, "
+                f"Imported RPP: {source} ({session.bpm:g} BPM, "
                 f"{len(session.tracks)} track(s), {len(session.buses)} bus(es))"
             )
             typer.echo(report.summary())
