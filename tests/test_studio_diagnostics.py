@@ -288,7 +288,7 @@ def test_session_render_stem_diagnostics_rollback(
 
 
 def test_genre_palettes_and_compare_to_reference(tmp_path: Path) -> None:
-    assert len(GENRE_PALETTES) == 8
+    assert len(GENRE_PALETTES) == 15
     for name, pal in GENRE_PALETTES.items():
         assert len(pal.target_third_octave_db) == 31, f"{name} missing 31-band target"
         assert pal.target_spectral_tilt_db_per_oct < 0.0

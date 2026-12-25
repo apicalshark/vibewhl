@@ -17,6 +17,10 @@ import numpy as np
 import pedalboard.io as pb_io
 import soundfile as sf
 
+from vibewhl.core._cue_sheet import (
+    format_cue_sheet,  # noqa: F401
+    write_cue_sheet,
+)
 from vibewhl.core._tagging import (
     read_container_tags as _read_container_tags,
 )
@@ -26,6 +30,7 @@ from vibewhl.core._tagging import (
 from vibewhl.core._wav_chunks import (
     BwfMetadata,
     CueMarker,
+    IxmlMetadata,
     SamplerLoop,
     append_wav_riff_chunks,
 )
@@ -106,6 +111,7 @@ _METADATA_KEYS: frozenset[str] = frozenset(
         "bwf",
         "cue_markers",
         "sampler_loop",
+        "ixml",
     }
 )
 
@@ -245,6 +251,7 @@ class ExportMetadata:
     bwf: BwfMetadata | None = None
     cue_markers: tuple[CueMarker, ...] = ()
     sampler_loop: SamplerLoop | None = None
+    ixml: IxmlMetadata | None = None
 
     def __post_init__(self) -> None:
         for field_name in _METADATA_STRING_FIELDS:
@@ -324,6 +331,13 @@ class ExportMetadata:
                 expected="SamplerLoop | None",
                 actual=type(self.sampler_loop).__name__,
             )
+        if self.ixml is not None and not isinstance(self.ixml, IxmlMetadata):
+            raise TypeValidationError(
+                f"Metadata field 'ixml' must be IxmlMetadata or None, got {type(self.ixml).__name__}",
+                parameter="ixml",
+                expected_type="IxmlMetadata | None",
+                actual_type=type(self.ixml).__name__,
+            )
 
     @classmethod
     def coerce(
@@ -391,6 +405,7 @@ class ExportMetadata:
             bwf=self.bwf,
             cue_markers=self.cue_markers if self.cue_markers else tuple(cue_markers),
             sampler_loop=self.sampler_loop,
+            ixml=self.ixml,
         )
 
     def merged_over(self, base: ExportMetadata) -> ExportMetadata:
@@ -446,6 +461,7 @@ class ExportMetadata:
             sampler_loop=self.sampler_loop
             if self.sampler_loop is not None
             else base.sampler_loop,
+            ixml=self.ixml if self.ixml is not None else base.ixml,
         )
 
     def resolve_cover_art_bytes(self) -> bytes | None:
@@ -812,6 +828,7 @@ class ExportConfig:
     filename: str | None = None
     include_stems: bool = False
     include_bus_stems: bool = False
+    write_cue_sheet: bool = False
 
     if TYPE_CHECKING:
 
@@ -830,6 +847,7 @@ class ExportConfig:
             filename: str | None = None,
             include_stems: bool = False,
             include_bus_stems: bool = False,
+            write_cue_sheet: bool = False,
         ) -> None: ...
 
     def __post_init__(self) -> None:
@@ -1037,6 +1055,7 @@ class _ResolvedExportSpec:
     cover_bytes: bytes | None
     cover_mime: str | None
     requested_keys: dict[str, str]
+    write_cue_sheet: bool = False
 
 
 def _resolve_export_spec(
@@ -1054,6 +1073,7 @@ def _resolve_export_spec(
     m4a_max_peak_dbfs: float | None = None,
     metadata: ExportMetadata | Mapping[str, Any] | None = None,
     config: ExportConfig | None = None,
+    write_cue_sheet: bool = False,
 ) -> _ResolvedExportSpec:
     """Validate and resolve all export options without performing any I/O."""
     out = Path(path)
@@ -1087,6 +1107,7 @@ def _resolve_export_spec(
         eff_meta = (
             ExportMetadata.coerce(metadata) if metadata is not None else config.metadata
         )
+        eff_write_cue_sheet = bool(write_cue_sheet or config.write_cue_sheet)
     else:
         if quality is not None and bitrate is not None:
             raise ParameterValidationError("Pass either quality or bitrate, not both.")
@@ -1104,6 +1125,7 @@ def _resolve_export_spec(
         eff_m4a_codec = m4a_codec
         eff_m4a_max_peak_dbfs = m4a_max_peak_dbfs
         eff_meta = ExportMetadata.coerce(metadata)
+        eff_write_cue_sheet = bool(write_cue_sheet)
 
     _validate_wav_export_options(eff_clip_guard, eff_dither)
     norm_dither = normalize_dither_mode(eff_dither)
@@ -1136,6 +1158,8 @@ def _resolve_export_spec(
             requested_keys["cue_markers"] = "chunk"
         if eff_meta.sampler_loop is not None:
             requested_keys["sampler_loop"] = "chunk"
+        if eff_meta.ixml is not None:
+            requested_keys["ixml"] = "chunk"
 
     return _ResolvedExportSpec(
         out=out,
@@ -1153,6 +1177,32 @@ def _resolve_export_spec(
         cover_bytes=cover_bytes,
         cover_mime=cover_mime,
         requested_keys=requested_keys,
+        write_cue_sheet=eff_write_cue_sheet,
+    )
+
+
+def _maybe_write_sidecar_cue_sheet(spec: _ResolvedExportSpec, out_path: Path) -> None:
+    if not spec.write_cue_sheet:
+        return
+    eff_meta = spec.metadata
+    cue_path = out_path.with_suffix(".cue")
+    write_cue_sheet(
+        cue_path,
+        out_path.name,
+        markers=eff_meta.cue_markers if eff_meta is not None else (),
+        sample_rate=spec.sample_rate,
+        title=(eff_meta.album or eff_meta.title) if eff_meta is not None else None,
+        performer=(eff_meta.album_artist or eff_meta.artist)
+        if eff_meta is not None
+        else None,
+        genre=eff_meta.genre if eff_meta is not None else None,
+        date=(
+            eff_meta.date or (str(eff_meta.year) if eff_meta.year is not None else None)
+        )
+        if eff_meta is not None
+        else None,
+        comment=eff_meta.comment if eff_meta is not None else None,
+        isrc=eff_meta.isrc if eff_meta is not None else None,
     )
 
 
@@ -1198,6 +1248,7 @@ def _encode_prepared_frames(
                 m4a_written = set(tags.keys())
         else:
             m4a_written = set()
+        _maybe_write_sidecar_cue_sheet(spec, written_path)
         return _build_export_result(written_path, fmt, requested_keys, m4a_written)
 
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -1250,9 +1301,11 @@ def _encode_prepared_frames(
                 bwf=eff_meta.bwf,
                 cue_markers=eff_meta.cue_markers,
                 sampler_loop=eff_meta.sampler_loop,
+                ixml=eff_meta.ixml,
                 sample_rate=eff_sr,
             )
             chunk_written.update(riff_written)
+        _maybe_write_sidecar_cue_sheet(spec, out)
         return _build_export_result(
             out,
             fmt,
@@ -1284,6 +1337,7 @@ def _encode_prepared_frames(
                 cover_art=cover_bytes,
                 cover_art_mime=cover_mime,
             )
+        _maybe_write_sidecar_cue_sheet(spec, out)
         return _build_export_result(out, fmt, requested_keys, written_set)
 
     raise ParameterValidationError(f"Unsupported export format: {fmt!r}")
@@ -1448,6 +1502,7 @@ def export_buffer(
     ] = None,
     metadata: ExportMetadata | Mapping[str, Any] | None = None,
     config: ExportConfig | None = None,
+    write_cue_sheet: bool = False,
 ) -> ExportResult:
     """Export an AudioBuffer to WAV, FLAC, MP3, OGG, AIFF, or M4A.
 
@@ -1469,6 +1524,7 @@ def export_buffer(
         m4a_max_peak_dbfs=m4a_max_peak_dbfs,
         metadata=metadata,
         config=config,
+        write_cue_sheet=write_cue_sheet,
     )
     frames = _prepare_frames(
         buffer,

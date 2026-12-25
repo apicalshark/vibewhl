@@ -8,7 +8,10 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING, Any
 
-from vibewhl.assembly._hooks import register_dawproject_handlers
+from vibewhl.assembly._hooks import (
+    register_dawproject_handlers,
+    register_rpp_handlers,
+)
 from vibewhl.core._hooks import (
     register_build_instrument_from_preset_handler as _register_build_instrument_from_preset_handler,
 )
@@ -65,6 +68,10 @@ if TYPE_CHECKING:
         RenderQueue,
         RenderQueueSummary,
     )
+    from vibewhl.assembly.rpp import (
+        export_rpp,
+        import_rpp,
+    )
     from vibewhl.assembly.session import (
         Bus,
         ControlRoomConfig,
@@ -102,6 +109,18 @@ def _lazy_import_dawproject(*args: Any, **kwargs: Any) -> Any:
     return import_dawproject(*args, **kwargs)
 
 
+def _lazy_export_rpp(*args: Any, **kwargs: Any) -> Any:
+    from vibewhl.assembly.rpp import export_rpp
+
+    return export_rpp(*args, **kwargs)
+
+
+def _lazy_import_rpp(*args: Any, **kwargs: Any) -> Any:
+    from vibewhl.assembly.rpp import import_rpp
+
+    return import_rpp(*args, **kwargs)
+
+
 def _lazy_build_instrument_from_preset(*args: Any, **kwargs: Any) -> Any:
     from vibewhl.assembly.presets import build_instrument_from_preset
 
@@ -109,6 +128,7 @@ def _lazy_build_instrument_from_preset(*args: Any, **kwargs: Any) -> Any:
 
 
 register_dawproject_handlers(_lazy_export_dawproject, _lazy_import_dawproject)
+register_rpp_handlers(_lazy_export_rpp, _lazy_import_rpp)
 _register_build_instrument_from_preset_handler(_lazy_build_instrument_from_preset)
 
 _LAZY_IMPORTS: dict[str, str] = {
@@ -151,10 +171,12 @@ _LAZY_IMPORTS: dict[str, str] = {
     "effect_catalog": "vibewhl.assembly.catalog",
     "export_catalog": "vibewhl.assembly.catalog",
     "export_dawproject": "vibewhl.assembly.dawproject",
+    "export_rpp": "vibewhl.assembly.rpp",
     "get_aquanode_palette": "vibewhl.assembly.aquanode_palettes",
     "get_catalog_registry": "vibewhl.assembly.catalog",
     "get_instrument_registry": "vibewhl.assembly.registry",
     "import_dawproject": "vibewhl.assembly.dawproject",
+    "import_rpp": "vibewhl.assembly.rpp",
     "instrument_catalog": "vibewhl.assembly.catalog",
     "list_aquanode_palettes": "vibewhl.assembly.aquanode_palettes",
     "midi_fx_catalog": "vibewhl.assembly.catalog",
@@ -209,10 +231,12 @@ __all__ = [
     "effect_catalog",
     "export_catalog",
     "export_dawproject",
+    "export_rpp",
     "get_aquanode_palette",
     "get_catalog_registry",
     "get_instrument_registry",
     "import_dawproject",
+    "import_rpp",
     "instrument_catalog",
     "list_aquanode_palettes",
     "midi_fx_catalog",

@@ -16,7 +16,7 @@
 - **Canonical 48 kHz Stereo Float32 Engine (`AudioBuffer`)** — Every module operates deterministically on `(2, N)` `float32` stereo buffers at `48,000 Hz` with automatic boundary resampling (`soxr`) and channel normalization.
 - **86 Faust DSP Synths, Parameterized Engines & Procedural SFX** — Polyphonic JIT-compiled Faust synthesizers (`supersaw`, `reese_bass`, `acid_303`, `fm_bell`, `pluck`, `rhodes_ep`, `cinema_braaam`, `choir_pad`, etc.), parameterized engines (`SubtractiveSynth`, `FMSynth`, `DrawbarOrgan`, `GranularSynth`), procedural SFX (`riser`, `downlifter`, `sub_drop`, `impact`, `laser`, `wind`, `vinyl_crackle`, `shimmer`), and foley generators (`vibewhl.instruments`). Browse all presets with `vibewhl sounds` or `vibewhl catalog`.
 - **SoundFont2 (`.sf2`) & Multi-Sample SFZ (`.sfz`)** — Offline `.sf2` playback via vendored MIT `py-meltysynth` by default (with explicit opt-in `--extra fluidsynth` / `backend="fluidsynth"` C-speed acceleration per ADR 0012) plus a native pure-Python `.sfz` engine supporting velocity layers, round-robins, loop points, keyswitches, and CC1/CC11 expression.
-- **Bundled Offline Sound Library** — Ships with **1,014** ready-to-use bundled samples (including 764 DrumSynth `.ds` patches), **35** procedural drum presets, **4** bandlimited mipmap wavetables (`moog`, `saw`, `sqr`, `tri`), and **21** offline starter `.sfz` patches—plus CLI downloaders for **4** GM SoundFonts, **69** curated CC0/CC-BY SFZ banks, and **8** genre palettes (`vibewhl.instruments`, `vibewhl banks`, `vibewhl genres`).
+- **Bundled Offline Sound Library** — Ships with **1,014** ready-to-use bundled samples (including 764 DrumSynth `.ds` patches), **35** procedural drum presets, **4** bandlimited mipmap wavetables (`moog`, `saw`, `sqr`, `tri`), and **21** offline starter `.sfz` patches—plus CLI downloaders for **4** GM SoundFonts, **69** curated CC0/CC-BY SFZ banks, and **15** genre palettes (`vibewhl.instruments`, `vibewhl banks`, `vibewhl genres`).
 - **Console-Style Mixing, Arrangement & Mastering (`Session`)** — Full Track strips (`trim_db` pre-FX input trim, `fader_db` post-FX output fader, constant-power & dual-pan `pan_l`/`pan_r`, M/S width, phase invert, `TakeLane` comping, multi-out routing), `replace_track` / `remove_track` mutations, submix `Bus`es, shared send/return Aux `Bus`es, breakpoint `AutomationLane`s, `Playlist` / `Pattern` / `Section` arrangement, `MidiFXChain` MIDI processing, `Session.validate()`, `Session.inspect()`, `Session.inspect_text()`, and `Session.list_targets()` diagnostics, `FXChain` (297 studio FX stages across 117 `FX_STAGE_REGISTRY` stages: Pedalboard + Faust split-band de-esser + true-stereo `fftconvolve` convolution reverb + Restoration, Spatial, Spectral & Vocal FX + Aquanode FX & Spectral Suite + Downspout FX & Analyzer Suite + SWTD Audio FX Suite + `AudioEffectRack`), DawDreamer DAG `SidechainRoute` ducking, `vibewhl.core` (`AudioAnalyzer`, `compare_reports`, `analyze_musical`), and 2-pass ITU-R BS.1770 mastering with **10** mastering looks (`±0.15 LU` with `BrickwallLimiter(true_peak=True)` verified via 8× `soxr` `VHQ` oversampling `<= -1.0 dBTP`) plus delivery presets (`--delivery-preset`, `--format`, `--section`, `--bars`, `--tracks`, `--bypass-mastering`, `--master-look`, `--target-lufs`, `--ceiling-dbtp`, `--dry-run`, `--bus-stems`, `--report`, `--stem-diagnostics`, `--quiet`).
 - **Track Freeze, Streaming I/O, Elastic Warp, Restoration FX, Score Interchange & Local Playback** — Deterministic Track Freeze (`freeze_track`, `unfreeze_track`, `invalidate_freeze`, `bounce_in_place`, `bounce_tracks`), constant-memory Streaming I/O (`AudioStreamReader`, `AudioStreamWriter`), Elastic Warp (`WarpMarker`, `apply_warp_markers`, `time_stretch_buffer`, `pitch_shift_buffer`), Restoration FX (`de_hum`, `de_click`, `de_plosive`, `spectral_denoise`, `de_reverb`), MusicXML/ABC Score Interchange (`import_score`, `export_score`), and headless-safe Local Playback (`play_audio`).
 - **Music Theory, Groove & MIDI I/O** — `Key`, `Chord`, `voice_lead`, `strum_chord`, `arpeggiate`, `GrooveTemplate` (`apply_groove`), `shape_dynamics`, `.mid` import/export, and validated JSON `Preset` snapshots.
@@ -151,9 +151,18 @@ vibewhl render my_track/song.py
 # Audition any bundled synth, physical/spectral preset, drum preset, sample, or DrumSynth patch
 vibewhl preview supersaw --note C4,E4,G4 --duration 1.0 -o preview.wav
 
-# Export a Session script to DAWproject (.dawproject) or inspect an imported archive as JSON
+# Export/import DAWproject (.dawproject), REAPER (.rpp), MIDI, scores, and convert/master/transcribe audio
 vibewhl export-dawproject my_track/song.py my_track.dawproject
 vibewhl import-dawproject my_track.dawproject -o imported_session.json
+vibewhl export-rpp my_track/song.py my_track.rpp
+vibewhl import-rpp my_track.rpp -o imported_rpp.json
+vibewhl convert my_track/outputs/mix.wav my_track/outputs/mix.flac
+vibewhl master my_track/outputs/mix.wav my_track/outputs/mastered.wav --preset spotify
+vibewhl transcribe my_track/outputs/mix.wav my_track/outputs/melody.mid --mode melody
+vibewhl import-midi my_track/outputs/melody.mid --json
+vibewhl export-midi my_track/song.py my_track/outputs/song.mid
+vibewhl export-score my_track/outputs/melody.mid my_track/outputs/song.musicxml
+vibewhl import-score my_track/outputs/song.musicxml --json
 
 # Collect portable asset bundles, relink moved assets, and run batch render queues (`vibewhl render-queue queue.yaml --json`)
 vibewhl collect my_track/song.py --out my_track_bundle

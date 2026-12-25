@@ -271,6 +271,26 @@ class Session(
         _, import_dawproject = get_dawproject_handlers()
         return import_dawproject(path, placeholder_instrument=placeholder_instrument)
 
+    def export_rpp(self, path: str | Path) -> Any:
+        """Export this Session to a REAPER ``.rpp`` project and return an ``InterchangeReport``."""
+        from vibewhl.assembly._hooks import get_rpp_handlers
+
+        export_rpp, _ = get_rpp_handlers()
+        return export_rpp(self, path)
+
+    @classmethod
+    def from_rpp(
+        cls,
+        path: str | Path,
+        *,
+        placeholder_instrument: Callable[[], Any] | None = None,
+    ) -> tuple[Session, Any]:
+        """Import a REAPER ``.rpp`` project into a new ``Session`` and ``InterchangeReport``."""
+        from vibewhl.assembly._hooks import get_rpp_handlers
+
+        _, import_rpp = get_rpp_handlers()
+        return import_rpp(path, placeholder_instrument=placeholder_instrument)
+
     def __getattr__(self, name: str) -> Any:
         if name == "modulate":
 

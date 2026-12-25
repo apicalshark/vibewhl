@@ -17,6 +17,11 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+from vibewhl.core._archive_security import (
+    parse_xml_bytes_safe,
+    read_zip_member_bounded,
+    validate_zip_member_path,
+)
 from vibewhl.core.interchange import InterchangeReport
 from vibewhl.core.midi_io import KeySignatureEvent, MidiData
 from vibewhl.core.pattern import Pattern
@@ -35,10 +40,12 @@ __all__ = [
     "format_musicxml",
     "import_abc",
     "import_lilypond",
+    "import_musescore",
     "import_musicxml",
     "import_score",
     "parse_abc",
     "parse_lilypond",
+    "parse_musescore",
     "parse_musicxml",
 ]
 
@@ -164,6 +171,60 @@ class ScoreData:
     hairpins: list[dict[str, Any]] = field(default_factory=list)
     ornaments: list[dict[str, Any]] = field(default_factory=list)
     lyrics: list[dict[str, Any]] = field(default_factory=list)
+    part_transpositions: dict[str, dict[str, int]] = field(default_factory=dict)
+    is_sounding_pitch: bool = True
+
+    def _apply_transposition(self, *, to_sounding: bool) -> ScoreData:
+        if to_sounding == self.is_sounding_pitch or not self.part_transpositions:
+            return self
+        sign = 1 if to_sounding else -1
+        new_parts: dict[str, list[NoteEvent]] = {}
+        for part_name, notes in self.parts.items():
+            tr = self.part_transpositions.get(part_name)
+            semitones = (
+                sign
+                * (int(tr.get("chromatic", 0)) + 12 * int(tr.get("octave_change", 0)))
+                if tr
+                else 0
+            )
+            if semitones == 0:
+                new_parts[part_name] = [n.model_copy(deep=True) for n in notes]
+            else:
+                shifted: list[NoteEvent] = []
+                for n in notes:
+                    cp = n.model_copy(deep=True)
+                    cp.pitch = max(0, min(127, int(cp.pitch) + semitones))
+                    shifted.append(cp)
+                new_parts[part_name] = shifted
+        return ScoreData(
+            parts=new_parts,
+            bpm=self.bpm,
+            beats_per_bar=self.beats_per_bar,
+            tempo_points=list(self.tempo_points),
+            key_signatures=list(self.key_signatures),
+            meter_map=self.meter_map,
+            title=self.title,
+            composer=self.composer,
+            repeats=list(self.repeats),
+            voltas=list(self.voltas),
+            chord_symbols=list(self.chord_symbols),
+            articulations=list(self.articulations),
+            hairpins=list(self.hairpins),
+            ornaments=list(self.ornaments),
+            lyrics=[dict(ly) for ly in self.lyrics],
+            part_transpositions={
+                k: dict(v) for k, v in self.part_transpositions.items()
+            },
+            is_sounding_pitch=to_sounding,
+        )
+
+    def to_sounding_pitch(self) -> ScoreData:
+        """Return a ``ScoreData`` with transposing parts shifted to sounding (concert) pitch."""
+        return self._apply_transposition(to_sounding=True)
+
+    def to_written_pitch(self) -> ScoreData:
+        """Return a ``ScoreData`` with transposing parts shifted to written pitch."""
+        return self._apply_transposition(to_sounding=False)
 
     def unroll_repeats(self) -> ScoreData:
         """Return a new ``ScoreData`` with structured ``repeats`` (and optional ``voltas``) unrolled into linear time."""
@@ -223,6 +284,66 @@ class ScoreData:
                     out_notes.append(cp)
             out_notes.sort(key=lambda e: (e.start_beat, e.pitch))
             new_parts[part_name] = out_notes
+
+        # Unroll lyrics in repeated regions (matching note repeat/volta expansion)
+        new_lyrics: list[dict[str, Any]] = []
+        if self.lyrics:
+            l_offset = 0.0
+            l_cursor = 0.0
+            for rep in sorted_reps:
+                rs = float(rep.get("start_beat", 0.0))
+                re_b = float(rep.get("end_beat", rs))
+                times = max(1, int(rep.get("times", 2)))
+                if re_b <= rs:
+                    continue
+                for ly in self.lyrics:
+                    lb = float(ly.get("beat", 0.0))
+                    if l_cursor <= lb < rs:
+                        cp_ly = dict(ly)
+                        cp_ly["beat"] = round(lb + l_offset, 6)
+                        new_lyrics.append(cp_ly)
+                span = re_b - rs
+                seg_lyrics = [
+                    ly for ly in self.lyrics if rs <= float(ly.get("beat", 0.0)) < re_b
+                ]
+                rep_voltas = [
+                    v
+                    for v in self.voltas
+                    if float(v.get("start_beat", -1.0)) >= rs
+                    and float(v.get("end_beat", -1.0)) <= re_b + 1e-6
+                ]
+                for pass_idx in range(1, times + 1):
+                    for ly in seg_lyrics:
+                        lb = float(ly.get("beat", 0.0))
+                        skip = False
+                        for v in rep_voltas:
+                            vs = float(v["start_beat"])
+                            ve = float(v["end_beat"])
+                            endings = v.get("endings", (1,))
+                            if vs <= lb < ve and pass_idx not in endings:
+                                skip = True
+                                break
+                        if skip:
+                            continue
+                        cp_ly = dict(ly)
+                        cp_ly["beat"] = round(lb + l_offset + (pass_idx - 1) * span, 6)
+                        new_lyrics.append(cp_ly)
+                l_offset += (times - 1) * span
+                l_cursor = re_b
+            for ly in self.lyrics:
+                lb = float(ly.get("beat", 0.0))
+                if lb >= l_cursor:
+                    cp_ly = dict(ly)
+                    cp_ly["beat"] = round(lb + l_offset, 6)
+                    new_lyrics.append(cp_ly)
+            new_lyrics.sort(
+                key=lambda x: (
+                    str(x.get("part", "")),
+                    int(x.get("verse", 1)),
+                    float(x.get("beat", 0.0)),
+                )
+            )
+
         return ScoreData(
             parts=new_parts,
             bpm=self.bpm,
@@ -236,7 +357,11 @@ class ScoreData:
             articulations=list(self.articulations),
             hairpins=list(self.hairpins),
             ornaments=list(self.ornaments),
-            lyrics=list(self.lyrics),
+            lyrics=new_lyrics,
+            part_transpositions={
+                k: dict(v) for k, v in self.part_transpositions.items()
+            },
+            is_sounding_pitch=self.is_sounding_pitch,
         )
 
     def realize_expression(self) -> ScoreData:
@@ -298,7 +423,11 @@ class ScoreData:
             articulations=list(self.articulations),
             hairpins=list(self.hairpins),
             ornaments=list(self.ornaments),
-            lyrics=list(self.lyrics),
+            lyrics=[dict(ly) for ly in self.lyrics],
+            part_transpositions={
+                k: dict(v) for k, v in self.part_transpositions.items()
+            },
+            is_sounding_pitch=self.is_sounding_pitch,
         )
 
     def to_timeline(self) -> Timeline:
@@ -480,6 +609,17 @@ def _coerce_score_data(
             meter_map=eff_meter,
             title=title or source.title,
             composer=composer or source.composer,
+            repeats=list(source.repeats),
+            voltas=list(source.voltas),
+            chord_symbols=list(source.chord_symbols),
+            articulations=list(source.articulations),
+            hairpins=list(source.hairpins),
+            ornaments=list(source.ornaments),
+            lyrics=[dict(ly) for ly in source.lyrics],
+            part_transpositions={
+                k: dict(v) for k, v in source.part_transpositions.items()
+            },
+            is_sounding_pitch=source.is_sounding_pitch,
         )
     if isinstance(source, MidiData):
         sd = ScoreData.from_midi_data(source, title=title, composer=composer)
@@ -1030,6 +1170,7 @@ def parse_musicxml(
     xml_input: str | bytes,
     *,
     format_name: str = "musicxml",
+    sounding_pitch: bool = True,
 ) -> tuple[ScoreData, InterchangeReport]:
     """Parse uncompressed MusicXML text or bytes into ``(ScoreData, InterchangeReport)``."""
     raw = xml_input.encode() if isinstance(xml_input, str) else xml_input
@@ -1084,6 +1225,8 @@ def parse_musicxml(
                         pass
 
     parts_out: dict[str, list[NoteEvent]] = {}
+    part_transpositions: dict[str, dict[str, int]] = {}
+    lyrics_out: list[dict[str, Any]] = []
     tempo_marks: list[tuple[float, float]] = []
     key_sigs: list[tuple[float, Key]] = []
     meter_changes: dict[int, MeterChange] = {}
@@ -1115,6 +1258,7 @@ def parse_musicxml(
         cur_velocity = 85
         part_channel = part_channels.get(pid, 0)
         has_explicit_channel = pid in part_channels
+        transpose_semitones = 0
         part_notes: list[NoteEvent] = []
         # Active ties keyed by (midi_pitch, voice) -> index into part_notes
         active_ties: dict[tuple[int, str], int] = {}
@@ -1187,6 +1331,28 @@ def parse_musicxml(
                             if sign_txt == "percussion":
                                 part_channel = 9
                                 break
+
+                    transpose_el = _child(child, "transpose")
+                    if transpose_el is not None:
+                        chrom_txt = _child_text(transpose_el, "chromatic")
+                        diat_txt = _child_text(transpose_el, "diatonic")
+                        oct_txt = _child_text(transpose_el, "octave-change")
+                        try:
+                            chrom_v = int(chrom_txt) if chrom_txt is not None else 0
+                            diat_v = int(diat_txt) if diat_txt is not None else 0
+                            oct_v = int(oct_txt) if oct_txt is not None else 0
+                        except ValueError:
+                            chrom_v, diat_v, oct_v = 0, 0, 0
+                        transpose_semitones = chrom_v + 12 * oct_v
+                        if chrom_v != 0 or diat_v != 0 or oct_v != 0:
+                            part_transpositions[pname] = {
+                                "chromatic": chrom_v,
+                                "diatonic": diat_v,
+                                "octave_change": oct_v,
+                            }
+                            report.add_converted(
+                                f"transpose:{pname} (chromatic={chrom_v}, diatonic={diat_v}, octave_change={oct_v})"
+                            )
 
                     time_el = _child(child, "time")
                     if time_el is not None:
@@ -1349,14 +1515,6 @@ def parse_musicxml(
                         )
                         continue
 
-                    if _child(child, "lyric") is not None:
-                        _log_once(
-                            "dropped",
-                            "lyrics",
-                            "<lyric>",
-                            "Lyric text syllables are not stored in vibewhl patterns.",
-                        )
-
                     dur_txt = _child_text(child, "duration")
                     dur_beats = 0.0
                     if dur_txt is not None:
@@ -1367,6 +1525,28 @@ def parse_musicxml(
 
                     is_chord = _child(child, "chord") is not None
                     note_start = last_note_start if is_chord else cursor
+
+                    for lyric_el in _children(child, "lyric"):
+                        ly_text = _child_text(lyric_el, "text")
+                        if ly_text:
+                            syllabic = _child_text(lyric_el, "syllabic") or "single"
+                            verse_raw = lyric_el.attrib.get("number", "1")
+                            try:
+                                verse_num = int(verse_raw)
+                            except ValueError:
+                                verse_num = 1
+                            lyrics_out.append(
+                                {
+                                    "part": pname,
+                                    "beat": round(note_start, 6),
+                                    "text": ly_text,
+                                    "syllabic": syllabic,
+                                    "verse": verse_num,
+                                }
+                            )
+                            report.add_converted(
+                                f"lyric:{pname}@beat={note_start:.2f}:{ly_text}"
+                            )
 
                     if _child(child, "rest") is not None:
                         if not is_chord:
@@ -1400,6 +1580,8 @@ def parse_musicxml(
                         midi_pitch = (
                             (octave + 1) * 12 + _STEP_TO_SEMITONE.get(step, 0) + alter
                         )
+                        if sounding_pitch and transpose_semitones != 0:
+                            midi_pitch += transpose_semitones
                         midi_pitch = max(0, min(127, midi_pitch))
                     elif unpitched_el is not None:
                         channel = 9
@@ -1518,6 +1700,9 @@ def parse_musicxml(
         meter_map=meter_map,
         title=title,
         composer=composer,
+        lyrics=lyrics_out,
+        part_transpositions=part_transpositions,
+        is_sounding_pitch=sounding_pitch,
     )
     return score, report
 
@@ -1687,6 +1872,18 @@ def format_musicxml(
                     else:
                         ET.SubElement(clef_el, "sign").text = "G"
                         ET.SubElement(clef_el, "line").text = "2"
+                    tr_meta = score.part_transpositions.get(pname)
+                    if tr_meta:
+                        tr_el = ET.SubElement(attr_el, "transpose")
+                        ET.SubElement(tr_el, "diatonic").text = str(
+                            int(tr_meta.get("diatonic", 0))
+                        )
+                        ET.SubElement(tr_el, "chromatic").text = str(
+                            int(tr_meta.get("chromatic", 0))
+                        )
+                        oct_ch = int(tr_meta.get("octave_change", 0))
+                        if oct_ch != 0:
+                            ET.SubElement(tr_el, "octave-change").text = str(oct_ch)
 
             if p_idx == 1 and m_idx in tempo_by_bar:
                 t_bpm = tempo_by_bar[m_idx]
@@ -1782,6 +1979,23 @@ def format_musicxml(
                     if tie_start:
                         ET.SubElement(not_el, "tied", {"type": "start"})
 
+                if not is_chord and not tie_stop and score.lyrics:
+                    abs_beat = _m_start + (st_tick / float(div))
+                    for ly in score.lyrics:
+                        ly_part = ly.get("part")
+                        if ly_part and ly_part != pname:
+                            continue
+                        if abs(float(ly.get("beat", -1.0)) - abs_beat) <= 1e-3:
+                            ly_text = str(ly.get("text", "")).strip()
+                            if not ly_text:
+                                continue
+                            verse_num = str(int(ly.get("verse", 1)))
+                            ly_el = ET.SubElement(n_el, "lyric", {"number": verse_num})
+                            syl = str(ly.get("syllabic", "single"))
+                            if syl in ("single", "begin", "middle", "end"):
+                                ET.SubElement(ly_el, "syllabic").text = syl
+                            ET.SubElement(ly_el, "text").text = ly_text
+
                 if not is_chord:
                     prev_start_tick = st_tick
                     prev_dur_tick = dur_tick
@@ -1805,16 +2019,22 @@ def format_musicxml(
     return xml_bytes.decode("utf-8"), report
 
 
-def import_musicxml(path: Path | str) -> tuple[ScoreData, InterchangeReport]:
+def import_musicxml(
+    path: Path | str,
+    *,
+    sounding_pitch: bool = True,
+) -> tuple[ScoreData, InterchangeReport]:
     """Import an uncompressed ``.musicxml``/``.xml`` or compressed ``.mxl`` file."""
     p = Path(path)
     if not p.is_file():
         raise FileNotFoundError(f"Score file not found: {str(p)!r}")
     if p.suffix.lower() == ".mxl":
         xml_bytes = _read_mxl_root_xml(p)
-        return parse_musicxml(xml_bytes, format_name="mxl")
+        return parse_musicxml(
+            xml_bytes, format_name="mxl", sounding_pitch=sounding_pitch
+        )
     raw = p.read_bytes()
-    return parse_musicxml(raw, format_name="musicxml")
+    return parse_musicxml(raw, format_name="musicxml", sounding_pitch=sounding_pitch)
 
 
 def export_musicxml(
@@ -2039,14 +2259,6 @@ def parse_abc(abc_text: str) -> tuple[ScoreData, InterchangeReport]:
             in_body = True
             body_lines.append(line)
         else:
-            if line.startswith(("w:", "W:")):
-                _log_once(
-                    "dropped",
-                    "lyrics",
-                    "w:",
-                    "ABC lyric lines are not stored in vibewhl patterns.",
-                )
-                continue
             body_lines.append(line)
 
     if unit_len is None:
@@ -2092,6 +2304,10 @@ def parse_abc(abc_text: str) -> tuple[ScoreData, InterchangeReport]:
 
     cur_voice_id = next(iter(voice_names), "1")
     vs = _get_voice(cur_voice_id)
+    lyrics_out: list[dict[str, Any]] = []
+    last_line_note_start_idx: dict[str, int] = {}
+    w_verse_counter: dict[str, int] = {}
+    w_block_verse = 0
 
     def _apply_field(field_id: str, val: str, state: _VoiceState) -> _VoiceState:
         if field_id == "V":
@@ -2130,6 +2346,76 @@ def parse_abc(abc_text: str) -> tuple[ScoreData, InterchangeReport]:
         return state
 
     for line in body_lines:
+        # Preserve aligned (w:) and block (W:) ABC lyric lines
+        if line.startswith("w:"):
+            lyric_body = line[2:].strip()
+            if lyric_body:
+                verse_idx = w_verse_counter.get(cur_voice_id, 0) + 1
+                w_verse_counter[cur_voice_id] = verse_idx
+                start_idx = last_line_note_start_idx.get(cur_voice_id, 0)
+                line_notes = vs.notes[start_idx:]
+                # Split on whitespace and hyphens while preserving syllable boundaries
+                raw_tokens = [
+                    tok for tok in re.split(r"\s+", lyric_body) if tok and tok != "|"
+                ]
+                syllables: list[tuple[str, str]] = []
+                for tok in raw_tokens:
+                    if tok in ("*", "_", "-"):
+                        syllables.append(("", "skip"))
+                        continue
+                    parts_syl = [p for p in tok.split("-") if p]
+                    if len(parts_syl) <= 1:
+                        syllables.append((tok.rstrip("-"), "single"))
+                    else:
+                        for s_i, s_txt in enumerate(parts_syl):
+                            if s_i == 0:
+                                s_kind = "begin"
+                            elif s_i == len(parts_syl) - 1:
+                                s_kind = "end"
+                            else:
+                                s_kind = "middle"
+                            syllables.append((s_txt, s_kind))
+                note_idx = 0
+                for syl_text, syl_kind in syllables:
+                    if syl_kind == "skip":
+                        note_idx += 1
+                        continue
+                    beat_val = (
+                        float(line_notes[note_idx].start_beat)
+                        if note_idx < len(line_notes)
+                        else float(vs.cursor)
+                    )
+                    lyrics_out.append(
+                        {
+                            "part": vs.name,
+                            "beat": round(beat_val, 6),
+                            "text": syl_text,
+                            "syllabic": syl_kind,
+                            "verse": verse_idx,
+                        }
+                    )
+                    report.add_converted(
+                        f"lyric:{vs.name}@beat={beat_val:.2f}:{syl_text}"
+                    )
+                    note_idx += 1
+            continue
+
+        if line.startswith("W:"):
+            lyric_body = line[2:].strip()
+            if lyric_body:
+                w_block_verse += 1
+                lyrics_out.append(
+                    {
+                        "part": vs.name,
+                        "beat": round(float(vs.cursor), 6),
+                        "text": lyric_body,
+                        "syllabic": "line",
+                        "verse": w_block_verse,
+                    }
+                )
+                report.add_converted(f"lyric_block:{vs.name}:v{w_block_verse}")
+            continue
+
         # Standalone body header lines like V:2, M:3/4, K:Dm, Q:1/4=140
         if len(line) >= 2 and line[1] == ":" and line[0].isalpha():
             fid, fval = line[0], line[2:].strip()
@@ -2137,6 +2423,9 @@ def parse_abc(abc_text: str) -> tuple[ScoreData, InterchangeReport]:
                 cur_voice_id = fval.split(None, 1)[0]
             vs = _apply_field(fid, fval, vs)
             continue
+
+        last_line_note_start_idx[cur_voice_id] = len(vs.notes)
+        w_verse_counter[cur_voice_id] = 0
 
         pos = 0
         n_len = len(line)
@@ -2458,6 +2747,7 @@ def parse_abc(abc_text: str) -> tuple[ScoreData, InterchangeReport]:
         meter_map=meter_map,
         title=title,
         composer=composer,
+        lyrics=lyrics_out,
     )
     return score, report
 
@@ -2688,6 +2978,35 @@ def format_abc(
             bar_strs.append(" & ".join(lane_strs))
 
         lines.append(" | ".join(bar_strs) + " |]")
+        if score.lyrics:
+            part_lyrics = [
+                ly
+                for ly in score.lyrics
+                if not ly.get("part") or ly.get("part") == pname
+            ]
+            by_verse: dict[int, list[dict[str, Any]]] = {}
+            for ly in part_lyrics:
+                by_verse.setdefault(int(ly.get("verse", 1)), []).append(ly)
+            for verse_num in sorted(by_verse):
+                v_items = sorted(
+                    by_verse[verse_num], key=lambda item: float(item.get("beat", 0.0))
+                )
+                is_block = all(
+                    str(item.get("syllabic", "")) == "line" for item in v_items
+                )
+                if is_block:
+                    for item in v_items:
+                        txt = str(item.get("text", "")).strip()
+                        if txt:
+                            lines.append(f"W: {txt}")
+                else:
+                    syl_tokens = [
+                        str(item.get("text", "")).strip()
+                        for item in v_items
+                        if str(item.get("text", "")).strip()
+                    ]
+                    if syl_tokens:
+                        lines.append("w: " + " ".join(syl_tokens))
         report.add_converted(f"part:{pname} ({len(raw_notes)} notes)")
 
     return "\n".join(lines) + "\n", report
@@ -2991,8 +3310,499 @@ def import_lilypond(path: Path | str) -> tuple[ScoreData, InterchangeReport]:
     return parse_lilypond(Path(path).read_text(encoding="utf-8"))
 
 
+_MSCZ_DURATION_BEATS: dict[str, float] = {
+    "long": 16.0,
+    "breve": 8.0,
+    "whole": 4.0,
+    "half": 2.0,
+    "quarter": 1.0,
+    "eighth": 0.5,
+    "16th": 0.25,
+    "32nd": 0.125,
+    "64th": 0.0625,
+    "128th": 0.03125,
+}
+
+
+def parse_musescore(
+    xml_input: str | bytes,
+    *,
+    format_name: str = "mscx",
+    sounding_pitch: bool = True,
+) -> tuple[ScoreData, InterchangeReport]:
+    """Parse uncompressed MuseScore XML (``.mscx``) into ``(ScoreData, InterchangeReport)``.
+
+    Clean-room pure-Python parser supporting MuseScore 3/4 ``<museScore>`` XML trees:
+    metadata tags, parts & transposition, time/key signatures, tempo markings,
+    tuplets, chords, tied notes, dynamics, and lyrics.
+    """
+    raw = xml_input.encode("utf-8") if isinstance(xml_input, str) else xml_input
+    root = parse_xml_bytes_safe(
+        raw,
+        context=format_name,
+        max_xml_bytes=_MAX_XML_BYTES,
+        error_cls=ValueError,
+        reject_all_doctype=False,
+        wrap_parse_error=False,
+    )
+    report = InterchangeReport(format=format_name, direction="import")
+
+    root_tag = _local_tag(root.tag)
+    if root_tag != "museScore":
+        from vibewhl.core.errors import ParameterValidationError
+
+        raise ParameterValidationError(
+            f"Unsupported MuseScore root element <{root_tag}>; expected <museScore>.",
+            parameter="musescore",
+            value=root_tag,
+        )
+
+    score_el = _child(root, "Score")
+    if score_el is None:
+        from vibewhl.core.errors import ParameterValidationError
+
+        raise ParameterValidationError(
+            "MuseScore document contains no <Score> element.",
+            parameter="musescore",
+        )
+
+    title = ""
+    composer = ""
+    for meta_el in _children(score_el, "metaTag"):
+        mname = meta_el.attrib.get("name", "")
+        mval = (meta_el.text or "").strip()
+        if mname == "workTitle" and mval and not title:
+            title = mval
+        elif mname == "composer" and mval and not composer:
+            composer = mval
+
+    # Map staff id -> (part_name, channel, transposition_dict)
+    staff_meta: dict[str, tuple[str, int, dict[str, int]]] = {}
+    staff_order_counter = 0
+    for p_idx, part_el in enumerate(_children(score_el, "Part"), start=1):
+        inst_el = _child(part_el, "Instrument")
+        pname = (
+            _child_text(part_el, "trackName")
+            or (_child_text(inst_el, "longName") if inst_el is not None else None)
+            or (_child_text(inst_el, "trackName") if inst_el is not None else None)
+            or f"Part {p_idx}"
+        )
+        channel = 0
+        tr_dict: dict[str, int] = {}
+        if inst_el is not None:
+            ch_el = _child(inst_el, "Channel")
+            if ch_el is not None:
+                prog_el = _child(ch_el, "program")
+                if prog_el is not None and prog_el.attrib.get("value") == "128":
+                    channel = 9
+            chrom_txt = _child_text(inst_el, "transposeChromatic")
+            diat_txt = _child_text(inst_el, "transposeDiatonic")
+            if chrom_txt is not None or diat_txt is not None:
+                try:
+                    cv = int(chrom_txt) if chrom_txt is not None else 0
+                    dv = int(diat_txt) if diat_txt is not None else 0
+                except ValueError:
+                    cv, dv = 0, 0
+                if cv != 0 or dv != 0:
+                    tr_dict = {
+                        "chromatic": cv,
+                        "diatonic": dv,
+                        "octave_change": 0,
+                    }
+        part_staves = _children(part_el, "Staff")
+        if not part_staves:
+            staff_order_counter += 1
+            staff_meta[str(staff_order_counter)] = (pname, channel, tr_dict)
+        else:
+            for st_el in part_staves:
+                staff_order_counter += 1
+                sid = st_el.attrib.get("id", str(staff_order_counter))
+                staff_meta[sid] = (pname, channel, tr_dict)
+
+    parts_out: dict[str, list[NoteEvent]] = {}
+    part_transpositions: dict[str, dict[str, int]] = {}
+    lyrics_out: list[dict[str, Any]] = []
+    tempo_marks: list[tuple[float, float]] = []
+    key_sigs: list[tuple[float, Key]] = []
+    meter_changes: dict[int, MeterChange] = {}
+
+    staff_elements = _children(score_el, "Staff")
+    if not staff_elements:
+        from vibewhl.core.errors import ParameterValidationError
+
+        raise ParameterValidationError(
+            "MuseScore document contains no <Staff> elements.",
+            parameter="musescore",
+        )
+
+    for s_idx, staff_el in enumerate(staff_elements):
+        sid = staff_el.attrib.get("id", str(s_idx + 1))
+        pname, part_channel, tr_dict = staff_meta.get(sid, (f"Staff {sid}", 0, {}))
+        if tr_dict and pname not in part_transpositions:
+            part_transpositions[pname] = dict(tr_dict)
+            report.add_converted(
+                f"transpose:{pname} (chromatic={tr_dict['chromatic']}, diatonic={tr_dict['diatonic']})"
+            )
+
+        transpose_semitones = (
+            int(tr_dict.get("chromatic", 0)) + 12 * int(tr_dict.get("octave_change", 0))
+            if tr_dict
+            else 0
+        )
+
+        part_notes = parts_out.setdefault(pname, [])
+        measure_start_beat = 0.0
+        cur_bpb = 4.0
+        cur_velocity = 85
+        active_ties: dict[int, int] = {}
+
+        for m_idx, measure_el in enumerate(_children(staff_el, "Measure")):
+            voices = _children(measure_el, "voice")
+            if not voices:
+                voices = [measure_el]
+            max_cursor_in_measure = measure_start_beat
+
+            for v_el in voices:
+                cursor = measure_start_beat
+                tuplet_scale = 1.0
+
+                for elem in v_el:
+                    etag = _local_tag(elem.tag)
+
+                    if etag == "TimeSig":
+                        sn = _child_text(elem, "sigN")
+                        sd = _child_text(elem, "sigD")
+                        if sn is not None and sd is not None:
+                            try:
+                                num = max(1, int(sn))
+                                den = int(sd)
+                                if den not in VALID_DENOMINATORS:
+                                    den = min(
+                                        _SORTED_VALID_DENOMINATORS,
+                                        key=lambda d: abs(d - den),
+                                    )
+                                cur_bpb = num * (4.0 / den)
+                                if s_idx == 0:
+                                    meter_changes[m_idx] = MeterChange(
+                                        bar=m_idx, numerator=num, denominator=den
+                                    )
+                                    report.add_converted(
+                                        f"meter:{num}/{den}@bar={m_idx}"
+                                    )
+                            except ValueError:
+                                pass
+                        continue
+
+                    if etag == "KeySig":
+                        acc_txt = _child_text(elem, "concertKey") or _child_text(
+                            elem, "accidental"
+                        )
+                        if acc_txt is not None and s_idx == 0:
+                            try:
+                                k = _fifths_to_key(int(acc_txt), "major")
+                                key_sigs.append((round(cursor, 6), k))
+                                report.add_converted(
+                                    f"key:{k.tonic} {k.mode}@beat={cursor:.2f}"
+                                )
+                            except ValueError:
+                                pass
+                        continue
+
+                    if etag == "Tempo":
+                        t_txt = _child_text(elem, "tempo")
+                        if t_txt is not None and s_idx == 0:
+                            try:
+                                bps = float(t_txt)
+                                bpm_val = bps * 60.0
+                                if math.isfinite(bpm_val) and bpm_val > 0.0:
+                                    tempo_marks.append((round(cursor, 6), bpm_val))
+                                    report.add_converted(
+                                        f"tempo:{bpm_val:.2f}@beat={cursor:.2f}"
+                                    )
+                            except ValueError:
+                                pass
+                        continue
+
+                    if etag == "Dynamic":
+                        sub = (_child_text(elem, "subtype") or "").lower()
+                        if sub in _DYNAMIC_VELOCITY:
+                            cur_velocity = _DYNAMIC_VELOCITY[sub]
+                        continue
+
+                    if etag == "Tuplet":
+                        nn = _child_text(elem, "normalNotes")
+                        an = _child_text(elem, "actualNotes")
+                        try:
+                            n_val = float(nn) if nn is not None else 2.0
+                            a_val = float(an) if an is not None else 3.0
+                            if n_val > 0.0 and a_val > 0.0:
+                                tuplet_scale = n_val / a_val
+                        except ValueError:
+                            tuplet_scale = 1.0
+                        continue
+
+                    if etag == "endTuplet":
+                        tuplet_scale = 1.0
+                        continue
+
+                    if etag == "Rest":
+                        dt = (_child_text(elem, "durationType") or "quarter").lower()
+                        if dt == "measure":
+                            dur_b = cur_bpb
+                        else:
+                            dur_b = _MSCZ_DURATION_BEATS.get(dt, 1.0)
+                            dots_txt = _child_text(elem, "dots")
+                            if dots_txt:
+                                try:
+                                    dots_n = int(dots_txt)
+                                    if dots_n == 1:
+                                        dur_b *= 1.5
+                                    elif dots_n == 2:
+                                        dur_b *= 1.75
+                                except ValueError:
+                                    pass
+                        dur_b *= tuplet_scale
+                        cursor += dur_b
+                        max_cursor_in_measure = max(max_cursor_in_measure, cursor)
+                        continue
+
+                    if etag == "Chord":
+                        dt = (_child_text(elem, "durationType") or "quarter").lower()
+                        dur_b = _MSCZ_DURATION_BEATS.get(dt, 1.0)
+                        dots_txt = _child_text(elem, "dots")
+                        if dots_txt:
+                            try:
+                                dots_n = int(dots_txt)
+                                if dots_n == 1:
+                                    dur_b *= 1.5
+                                elif dots_n == 2:
+                                    dur_b *= 1.75
+                            except ValueError:
+                                pass
+                        dur_b *= tuplet_scale
+
+                        for ly_el in _children(elem, "Lyrics"):
+                            ly_text = _child_text(ly_el, "text")
+                            if ly_text:
+                                verse_txt = _child_text(ly_el, "no")
+                                try:
+                                    v_num = int(verse_txt) + 1 if verse_txt else 1
+                                except ValueError:
+                                    v_num = 1
+                                syl = _child_text(ly_el, "syllabic") or "single"
+                                lyrics_out.append(
+                                    {
+                                        "part": pname,
+                                        "beat": round(cursor, 6),
+                                        "text": ly_text,
+                                        "syllabic": syl,
+                                        "verse": v_num,
+                                    }
+                                )
+                                report.add_converted(
+                                    f"lyric:{pname}@beat={cursor:.2f}:{ly_text}"
+                                )
+
+                        for note_el in _children(elem, "Note"):
+                            p_txt = _child_text(note_el, "pitch")
+                            if p_txt is None:
+                                continue
+                            try:
+                                midi_p = int(p_txt)
+                            except ValueError:
+                                continue
+                            # MuseScore <pitch> is stored in sounding pitch; shift to written if requested
+                            if not sounding_pitch and transpose_semitones != 0:
+                                midi_p -= transpose_semitones
+                            midi_p = max(0, min(127, midi_p))
+
+                            has_tie_start = False
+                            has_tie_stop = False
+                            for sp in _children(note_el, "Spanner"):
+                                if sp.attrib.get("type") == "Tie":
+                                    if _child(sp, "Tie") is not None:
+                                        has_tie_start = True
+                                    if _child(sp, "prev") is not None:
+                                        has_tie_stop = True
+                            if _child(note_el, "Tie") is not None:
+                                has_tie_start = True
+
+                            if has_tie_stop and midi_p in active_ties:
+                                prev_idx = active_ties[midi_p]
+                                prev_n = part_notes[prev_idx]
+                                part_notes[prev_idx] = prev_n.model_copy(
+                                    update={
+                                        "duration_beats": round(
+                                            float(prev_n.duration_beats) + dur_b, 6
+                                        )
+                                    }
+                                )
+                                if not has_tie_start:
+                                    active_ties.pop(midi_p, None)
+                            else:
+                                part_notes.append(
+                                    NoteEvent(
+                                        pitch=midi_p,
+                                        start_beat=round(cursor, 6),
+                                        duration_beats=round(max(1e-4, dur_b), 6),
+                                        velocity=cur_velocity,
+                                        channel=part_channel,
+                                    )
+                                )
+                                if has_tie_start:
+                                    active_ties[midi_p] = len(part_notes) - 1
+
+                        cursor += dur_b
+                        max_cursor_in_measure = max(max_cursor_in_measure, cursor)
+
+            measure_start_beat = max(
+                measure_start_beat + cur_bpb, max_cursor_in_measure
+            )
+
+    for pname, notes_list in parts_out.items():
+        notes_list.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+        report.add_converted(f"part:{pname} ({len(notes_list)} notes)")
+
+    initial_bpm, tempo_points = _tempo_steps_to_timeline_points(tempo_marks)
+    meter_map: MeterMap | None = None
+    beats_per_bar = 4
+    if meter_changes:
+        if 0 not in meter_changes:
+            meter_changes[0] = MeterChange(bar=0, numerator=4, denominator=4)
+        ordered_mc = tuple(meter_changes[b] for b in sorted(meter_changes))
+        meter_map = MeterMap(changes=ordered_mc)
+        beats_per_bar = ordered_mc[0].numerator
+
+    score = ScoreData(
+        parts=parts_out,
+        bpm=initial_bpm,
+        beats_per_bar=beats_per_bar,
+        tempo_points=tempo_points,
+        key_signatures=key_sigs,
+        meter_map=meter_map,
+        title=title,
+        composer=composer,
+        lyrics=lyrics_out,
+        part_transpositions=part_transpositions,
+        is_sounding_pitch=sounding_pitch,
+    )
+    return score, report
+
+
+def _read_mscz_root_xml(path: Path) -> bytes:
+    """Safely extract the root ``.mscx`` XML bytes from a compressed ``.mscz`` archive."""
+    from vibewhl.core.errors import ParameterValidationError
+
+    if not zipfile.is_zipfile(path):
+        raise ParameterValidationError(
+            f"Invalid .mscz archive (not a ZIP file): {str(path)!r}",
+            parameter="path",
+            value=str(path),
+        )
+    with zipfile.ZipFile(path, "r") as zf:
+        infos = zf.infolist()
+        if len(infos) > _MAX_MXL_MEMBERS:
+            raise ParameterValidationError(
+                f".mscz archive exceeds maximum member limit ({len(infos)} > {_MAX_MXL_MEMBERS}).",
+                parameter="members",
+                value=len(infos),
+            )
+        by_canon: dict[str, zipfile.ZipInfo] = {}
+        for info in infos:
+            if info.is_dir():
+                continue
+            canon = validate_zip_member_path(
+                info.filename, error_cls=ParameterValidationError, archive_label=".mscz"
+            )
+            by_canon[canon] = info
+
+        total_budget = _MAX_MXL_TOTAL_BYTES
+        root_mscx_path: str | None = None
+        container_info = by_canon.get("META-INF/container.xml")
+        if container_info is not None:
+            container_bytes = read_zip_member_bounded(
+                zf,
+                container_info,
+                max_bytes=_MAX_XML_BYTES,
+                total_budget_remaining=total_budget,
+                total_limit=_MAX_MXL_TOTAL_BYTES,
+                error_cls=ParameterValidationError,
+                archive_label=".mscz",
+            )
+            total_budget -= len(container_bytes)
+            c_root = parse_xml_bytes_safe(
+                container_bytes,
+                context="META-INF/container.xml",
+                max_xml_bytes=_MAX_XML_BYTES,
+                error_cls=ParameterValidationError,
+            )
+            for rf in c_root.iter():
+                if _local_tag(rf.tag) == "rootfile":
+                    fp = rf.attrib.get("full-path", "").strip()
+                    if fp and fp.lower().endswith(".mscx"):
+                        root_mscx_path = validate_zip_member_path(
+                            fp,
+                            error_cls=ParameterValidationError,
+                            archive_label=".mscz",
+                        )
+                        break
+
+        if root_mscx_path is None:
+            mscx_candidates = sorted(k for k in by_canon if k.lower().endswith(".mscx"))
+            if not mscx_candidates:
+                raise ParameterValidationError(
+                    f".mscz archive {str(path)!r} contains no .mscx score XML file.",
+                    parameter="path",
+                    value=str(path),
+                )
+            root_mscx_path = mscx_candidates[0]
+
+        if root_mscx_path not in by_canon:
+            raise ParameterValidationError(
+                f".mscz container references missing rootfile {root_mscx_path!r}.",
+                parameter="rootfile",
+                value=root_mscx_path,
+            )
+        return read_zip_member_bounded(
+            zf,
+            by_canon[root_mscx_path],
+            max_bytes=_MAX_XML_BYTES,
+            total_budget_remaining=total_budget,
+            total_limit=_MAX_MXL_TOTAL_BYTES,
+            error_cls=ParameterValidationError,
+            archive_label=".mscz",
+        )
+
+
+def import_musescore(
+    path: Path | str,
+    *,
+    sounding_pitch: bool = True,
+) -> tuple[ScoreData, InterchangeReport]:
+    """Import a MuseScore ``.mscz`` (compressed) or ``.mscx`` (XML) score file."""
+    from vibewhl.core.errors import AssetNotFoundError, ParameterValidationError
+
+    p = Path(path)
+    if not p.is_file():
+        raise AssetNotFoundError(f"Score file not found: {str(p)!r}", path=str(p))
+    suffix = p.suffix.lower()
+    if suffix == ".mscz":
+        xml_bytes = _read_mscz_root_xml(p)
+        return parse_musescore(
+            xml_bytes, format_name="mscz", sounding_pitch=sounding_pitch
+        )
+    if suffix == ".mscx":
+        raw = p.read_bytes()
+        return parse_musescore(raw, format_name="mscx", sounding_pitch=sounding_pitch)
+    raise ParameterValidationError(
+        f"Unsupported MuseScore file extension {suffix!r}; expected .mscz or .mscx.",
+        parameter="path",
+        value=str(p),
+    )
+
+
 def import_score(path: Path | str) -> tuple[ScoreData, InterchangeReport]:
-    """Import a ``.musicxml``, ``.xml``, ``.mxl``, ``.abc``, or ``.ly`` score file."""
+    """Import a ``.musicxml``, ``.xml``, ``.mxl``, ``.abc``, ``.ly``, ``.mscz``, or ``.mscx`` score file."""
     p = Path(path)
     suffix = p.suffix.lower()
     if suffix in (".musicxml", ".xml", ".mxl"):
@@ -3001,8 +3811,10 @@ def import_score(path: Path | str) -> tuple[ScoreData, InterchangeReport]:
         return import_abc(p)
     if suffix == ".ly":
         return import_lilypond(p)
+    if suffix in (".mscz", ".mscx"):
+        return import_musescore(p)
     raise ValueError(
-        f"Unsupported score file extension {suffix!r}; expected .musicxml, .xml, .mxl, .abc, or .ly."
+        f"Unsupported score file extension {suffix!r}; expected .musicxml, .xml, .mxl, .abc, .ly, .mscz, or .mscx."
     )
 
 
