@@ -57,6 +57,12 @@ from vibewhl.fx._stage_meta import (
     ParallelFX,
 )
 from vibewhl.fx._stage_ops import _FXChainStageOpsMixin
+from vibewhl.fx._studio_registry import (
+    build_studio_fx_processor,
+    check_non_processor_analyzer,
+    extract_studio_fx_params,
+    resolve_studio_fx_stage_name,
+)
 
 _DEPRECATED_FXCHAIN_ALIAS_TARGETS: dict[str, str] = {
     **StageChainMixin._DEPRECATED_ALIAS_TARGETS,
@@ -162,6 +168,65 @@ class FXChain(
             return str(nm)
         return type(processor).__name__
 
+    def studio_fx(
+        self,
+        fx: str | type[Any] | Any,
+        /,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        name: str | None = None,
+        **params: Any,
+    ) -> FXChain:
+        """Attach a registered PR #203 studio FX processor by stage name, class, or instance."""
+        from vibewhl.core.errors import ParameterValidationError
+
+        check_non_processor_analyzer(fx)
+        stage_name = resolve_studio_fx_stage_name(fx)
+        if stage_name is None:
+            if isinstance(fx, str):
+                raise ParameterValidationError(
+                    f"Unknown studio FX stage {fx!r}. Use a registered studio FX class name "
+                    "from FX_STAGE_REGISTRY (e.g. 'AquatonReverb', 'ChoraleFX', 'KornkreisFX')."
+                )
+            raise ParameterValidationError(
+                f"Expected a registered studio FX name, class, or instance; got {type(fx).__name__}."
+            )
+        desc = FX_STAGE_REGISTRY[stage_name]
+        effective_stage_mix = stage_mix
+        call_params = dict(params)
+        if (
+            "mix" in call_params
+            and not desc.has_internal_mix
+            and effective_stage_mix is None
+        ):
+            effective_stage_mix = call_params.pop("mix")
+        if isinstance(fx, (str, type)):
+            processor, _ = build_studio_fx_processor(stage_name, call_params)
+        elif call_params:
+            merged = extract_studio_fx_params(fx)
+            merged.update(call_params)
+            processor, _ = build_studio_fx_processor(stage_name, merged)
+        else:
+            processor = fx
+        slot_mix = (
+            1.0
+            if effective_stage_mix is None
+            else float(np.clip(float(effective_stage_mix), 0.0, 1.0))
+        )
+        self._stages.append(
+            FXStage(
+                processor=processor,
+                is_plugin=False,
+                name=name or stage_name,
+                enabled=enabled,
+                mix=slot_mix,
+                method_name=stage_name,
+                params=extract_studio_fx_params(processor),
+            )
+        )
+        return self
+
     def add_processor(
         self,
         processor: Any,
@@ -170,7 +235,22 @@ class FXChain(
         mix: float = 1.0,
         name: str | None = None,
     ) -> FXChain:
-        """Append an external ``pedalboard`` DSP processor to this FX Chain."""
+        """Append an external ``pedalboard`` DSP processor or registered studio FX to this FX Chain."""
+        check_non_processor_analyzer(processor)
+        studio_stage = resolve_studio_fx_stage_name(processor)
+        if studio_stage is not None and not isinstance(processor, (str, type)):
+            self._stages.append(
+                FXStage(
+                    processor=processor,
+                    is_plugin=False,
+                    name=name or studio_stage,
+                    enabled=enabled,
+                    mix=mix,
+                    method_name=studio_stage,
+                    params=extract_studio_fx_params(processor),
+                )
+            )
+            return self
         params: dict[str, Any] = {}
         for attr in dir(processor):
             if attr.startswith("_") or attr in ("is_effect", "is_instrument"):
@@ -228,6 +308,7 @@ class FXChain(
         stream_safe: bool = False,
         latency_samples: int | None = None,
     ) -> FXChain:
+        check_non_processor_analyzer(fn)
         if latency_samples is not None and (
             isinstance(latency_samples, bool) or int(latency_samples) < 0
         ):
@@ -236,6 +317,27 @@ class FXChain(
             raise ParameterValidationError(
                 f"latency_samples must be a non-negative integer, got {latency_samples!r}"
             )
+        studio_stage = resolve_studio_fx_stage_name(fn)
+        if studio_stage is not None and not isinstance(fn, (str, type)):
+            stage_params = extract_studio_fx_params(fn)
+            if params:
+                stage_params.update(params)
+            self._stages.append(
+                FXStage(
+                    processor=fn,
+                    is_plugin=False,
+                    name=name or studio_stage,
+                    enabled=enabled,
+                    mix=mix,
+                    method_name=studio_stage,
+                    params=stage_params,
+                    stream_safe=stream_safe,
+                    _latency_samples=None
+                    if latency_samples is None
+                    else int(latency_samples),
+                )
+            )
+            return self
         self._stages.append(
             FXStage(
                 processor=fn,

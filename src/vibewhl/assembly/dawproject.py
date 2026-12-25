@@ -1260,6 +1260,8 @@ def _serialize_sidecar_instruments(
 
 def _build_vibewhl_sidecar_bundle(
     session: Session,
+    *,
+    report: InterchangeReport | None = None,
 ) -> tuple[bytes, list[tuple[str, AudioBuffer]]]:
     """Serialize vibewhl-specific extensions (v3) and collect embedded WAV media entries."""
     media_entries: list[tuple[str, AudioBuffer]] = []
@@ -1446,7 +1448,7 @@ def _build_vibewhl_sidecar_bundle(
                 if bus.sends
             },
         },
-        "fx_racks": _serialize_sidecar_fx_racks(session),
+        "fx_racks": _serialize_sidecar_fx_racks(session, report=report),
         "instruments": _serialize_sidecar_instruments(session, media_entries),
         "drum_kit_multi_out": _serialize_sidecar_drum_kit_multi_out(session),
         "midi_fx": _serialize_sidecar_midi_fx(session),
@@ -1644,8 +1646,34 @@ _SIDECAR_FX_METHODS: frozenset[str] = frozenset(
 )
 
 
-def _serialize_sidecar_fx_racks(session: Session) -> dict[str, Any]:
-    """Serialize FXChains with racks, container stages, Wave 1-4 EQ/dynamics (e.g. parametric_eq), and post_master_fx."""
+_PEDALBOARD_STAGE_METHODS: frozenset[str] = frozenset(
+    {
+        "highpass",
+        "lowpass",
+        "peak_eq",
+        "low_shelf",
+        "high_shelf",
+        "compressor",
+        "noise_gate",
+        "limiter",
+        "chorus",
+        "delay",
+        "reverb",
+        "distortion",
+        "gain",
+        "pitch_shift",
+        "phaser",
+    }
+)
+
+
+def _serialize_sidecar_fx_racks(
+    session: Session,
+    *,
+    report: InterchangeReport | None = None,
+) -> dict[str, Any]:
+    """Serialize FXChains with racks, container stages, registered non-Pedalboard stages, and post_master_fx."""
+    from vibewhl.fx.chain import FX_STAGE_REGISTRY
     from vibewhl.fx.presets import preset_from_fx_chain
 
     def _maybe_chain(
@@ -1660,13 +1688,25 @@ def _serialize_sidecar_fx_racks(session: Session) -> dict[str, Any]:
                     getattr(st, "processor", None), "_is_fx_container_stage", False
                 )
                 or getattr(st, "method_name", None) in _SIDECAR_FX_METHODS
+                or (
+                    not getattr(st, "is_plugin", False)
+                    and getattr(st, "method_name", None) in FX_STAGE_REGISTRY
+                    and getattr(st, "method_name", None)
+                    not in _PEDALBOARD_STAGE_METHODS
+                )
                 for st in chain.stages
             )
             if not needs_sidecar:
                 return None
         try:
             return preset_from_fx_chain(chain, name=label).model_dump(mode="json")
-        except (ValueError, TypeError, KeyError, RuntimeError):
+        except (ValueError, TypeError, KeyError, RuntimeError) as exc:
+            if report is not None:
+                report.add_dropped(
+                    "effects",
+                    label,
+                    f"Failed to serialize FXChain '{label}' to sidecar fx_racks: {exc}",
+                )
             return None
 
     out: dict[str, Any] = {"tracks": {}, "buses": {}}
@@ -3035,7 +3075,9 @@ def export_dawproject(
             zf.writestr("metadata.xml", _xml_to_bytes(metadata_el))
             zf.writestr("project.xml", _xml_to_bytes(project_el))
             if include_vibewhl_sidecar:
-                sidecar_bytes, sidecar_media = _build_vibewhl_sidecar_bundle(session)
+                sidecar_bytes, sidecar_media = _build_vibewhl_sidecar_bundle(
+                    session, report=report
+                )
                 zf.writestr(_VIBEWHL_SIDECAR_PATH, sidecar_bytes)
                 for media_rel, media_buf in sidecar_media:
                     local_media = tmp_root / Path(media_rel).name

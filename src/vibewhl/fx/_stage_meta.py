@@ -493,7 +493,12 @@ def clone_stage_processor_helper(
         return copy.deepcopy(stage.processor)
     if overrides:
         return stage.make_processor(overrides)
-    if stage.method_name is not None and stage.method_name in original_methods:
+    from vibewhl.fx._studio_registry import is_registered_studio_fx
+
+    if stage.method_name is not None and (
+        stage.method_name in original_methods
+        or is_registered_studio_fx(stage.method_name)
+    ):
         return build_method_fn(stage.method_name, dict(params))[0]
     if stage.is_plugin:
         return rebuild_plugin_fn(stage.processor, stage.plugin_config, {})

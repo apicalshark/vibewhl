@@ -486,7 +486,10 @@ def test_effect_catalog_racks_mastering_helpers_and_param_bounds() -> None:
         assert helper in master_filtered, (
             f"{helper} missing from effect_catalog('master')"
         )
-        assert ec[helper]["kind"] == "standalone"
+        expected_kind = (
+            "utility_helper" if helper == "measure_true_peak_dbtp" else "standalone"
+        )
+        assert ec[helper]["kind"] == expected_kind
         assert ec[helper]["category"] == "mastering"
         assert ec[helper]["description"].strip()
         assert ec[helper]["parameters"]

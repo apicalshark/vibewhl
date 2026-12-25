@@ -570,10 +570,11 @@ def test_build_fx_chain_from_preset_enforces_stage_allowlist(tmp_path: Path) -> 
     import inspect
 
     from vibewhl.fx._descriptors import DISALLOWED_PRESET_STAGE_PARAMS
+    from vibewhl.fx._studio_registry import load_studio_fx_class
     from vibewhl.fx.chain import FX_STAGE_REGISTRY
 
     for stage_name in FX_STAGE_REGISTRY:
-        method = getattr(FXChain, stage_name)
+        method = getattr(FXChain, stage_name, None) or load_studio_fx_class(stage_name)
         sig = inspect.signature(method)
         for pname, param in sig.parameters.items():
             if pname == "self":

@@ -162,6 +162,7 @@ _NON_STAGE_METHODS = {
     "frequency_split",
     "mid_side",
     "stages",
+    "studio_fx",
     "freeze_payload",
 }
 
@@ -252,6 +253,8 @@ def _build_method_processor_and_flag(
         )
         slot = fresh._stages[0]
         return slot.processor, slot.is_plugin
+    if method_name not in _ORIGINAL_METHODS and method_name in FX_STAGE_REGISTRY:
+        return FX_STAGE_REGISTRY[method_name].build_processor(params)
     orig = _ORIGINAL_METHODS[method_name]
     orig(fresh, **params)
     if not fresh._stages:
@@ -369,6 +372,9 @@ def _register_builtin_stages() -> None:
                 stream_safe=name in _AUTO_STREAM_SAFE_STAGES,
             )
         )
+    from vibewhl.fx._studio_registry import register_studio_fx_stages
+
+    register_studio_fx_stages(register_fx_stage, FXStageDescriptor)
 
 
 DISALLOWED_PRESET_STAGE_PARAMS: dict[str, dict[str, str]] = {
@@ -506,9 +512,12 @@ def _validate_fx_stage_spec(spec: Any) -> None:
         return
     _check_disallowed_preset_stage_params(spec.type, spec.params)
     chain = FXChain()
-    method = getattr(chain, spec.type)
+    method = getattr(chain, spec.type, None)
     try:
-        method(**spec.params)
+        if callable(method):
+            method(**spec.params)
+        else:
+            chain.studio_fx(spec.type, **spec.params)
     except (TypeError, ValueError, FileNotFoundError) as exc:
         raise ValueError(
             f"Invalid parameters for FXChain stage '{spec.type}': {exc}"
