@@ -14,20 +14,15 @@ from vibewhl.assembly._parallel_render import (
 from vibewhl.assembly._session_freeze import track_freeze_fingerprint  # noqa: F401
 from vibewhl.assembly._session_mix_helpers import (
     accum_inplace_helper,
-    accumulate_buffer_into,
     apply_fader_param_helper,
-    apply_legacy_automation_clips_helper,
-    apply_mute_gate_helper,
-    apply_node_sidechains_and_delay_helper,
-    apply_trim_param_helper,
     apply_width_only_helper,
     apply_width_pan_helper,
     effective_sends_helper,
-    lookup_send_curve,
     route_node_sends_helper,
     validate_sidechain_routes_helper,
 )
 from vibewhl.assembly._session_mix_waves import (
+    apply_track_channel_strip_helper,
     compute_bus_node_helper,
     compute_track_node_helper,
     execute_wave_jobs,
@@ -44,10 +39,7 @@ from vibewhl.assembly._session_multiout import (
     try_render_and_route_multiout,
 )
 from vibewhl.assembly._session_variants import MixGraphCacheState
-from vibewhl.core.automation import (
-    AutomationLane,
-    apply_volume_automation,
-)
+from vibewhl.core.automation import AutomationLane
 from vibewhl.core.buffer import (
     CHANNELS,
     AudioBuffer,
@@ -309,108 +301,24 @@ class _SessionMixGraphMixin(_SessionMixinHost):
             AudioBuffer | None,
             AudioBuffer | None,
         ]:
-            aligned = raw_buf
-            if apply_offset and track.offset_samples != 0:
-                shifted = np.zeros((2, total), dtype=np.float32)
-                accumulate_buffer_into(shifted, total, aligned, track.offset_samples)
-                aligned = AudioBuffer(shifted)
-            pre_fx_buf = aligned
-            if not used_frozen_fx:
-                aligned = apply_trim_param_helper(
-                    aligned, param_curves, "track", node_name, track.trim_db
-                )
-                pre_fx_buf = aligned
-                if track.fx is not None:
-                    sc_trig = sidechain_trigger_accum.get(
-                        f"track:{node_name}"
-                    ) or sidechain_trigger_accum.get(node_name)
-                    aligned = track.fx.process(
-                        aligned,
-                        param_curves=self._fx_curves_for(fx_curves, "track", node_name),
-                        timeline=tl,
-                        sidechain_trigger=sc_trig,
-                    ).pad_or_trim(total)
-                if track.phase_invert:
-                    aligned = AudioBuffer(-aligned.data)
-            post_fx = aligned.pad_or_trim(total)
-            pre_fader = aligned
-            needs_unpanned_post_fader = any(
-                (not s.pre_fader)
-                and (
-                    s.pan is not None
-                    or lookup_send_curve(
-                        param_curves, "track", node_name, "send_pan", s.target
-                    )
-                    is not None
-                )
-                for s in track_sends.values()
-            )
-            faded = _apply_fader_param(aligned, "track", node_name, track.fader_db)
-            post_fader_unpanned = (
-                _apply_width_only(
-                    faded,
-                    "track",
-                    node_name,
-                    track.width,
-                    width_automation=track.width_automation,
-                )
-                if needs_unpanned_post_fader
-                else None
-            )
-            eff_track_law: PanLaw = (
-                track.pan_law if track.pan_law is not None else self.pan_law
-            )
-            aligned = _apply_width_pan(
-                faded,
-                "track",
+            return apply_track_channel_strip_helper(
+                self,
+                raw_buf,
+                track,
                 node_name,
-                track.width,
-                track.pan,
-                pan_automation=track.pan_automation,
-                width_automation=track.width_automation,
-                pan_mode=track.pan_mode,
-                pan_law=eff_track_law,
-                pan_l=track.pan_l,
-                pan_r=track.pan_r,
+                track_sends,
+                tl=tl,
+                total=total,
+                param_curves=param_curves,
+                fx_curves=fx_curves,
+                sidechain_trigger_accum=sidechain_trigger_accum,
+                apply_fader_param=_apply_fader_param,
+                apply_width_only=_apply_width_only,
+                apply_width_pan=_apply_width_pan,
+                resolve_sidechain_trigger=_resolve_sidechain_trigger,
+                used_frozen_fx=used_frozen_fx,
+                apply_offset=apply_offset,
             )
-            if track.volume_automation is not None:
-                aligned = apply_volume_automation(aligned, track.volume_automation, tl)
-                if post_fader_unpanned is not None:
-                    post_fader_unpanned = apply_volume_automation(
-                        post_fader_unpanned, track.volume_automation, tl
-                    )
-            aligned, post_fader_unpanned = apply_legacy_automation_clips_helper(
-                self, track, node_name, aligned, post_fader_unpanned, tl, eff_track_law
-            )
-            mute_curve = param_curves.get(("track", node_name, "mute", None))
-            aligned = apply_mute_gate_helper(
-                aligned, track.mute_automation, mute_curve, tl, total
-            )
-            if post_fader_unpanned is not None:
-                post_fader_unpanned = apply_mute_gate_helper(
-                    post_fader_unpanned, track.mute_automation, mute_curve, tl, total
-                )
-            has_pre_fader_send = any(send.pre_fader for send in track_sends.values())
-            aligned = aligned.pad_or_trim(total)
-            pre_fader_aligned = (
-                pre_fader.pad_or_trim(total) if has_pre_fader_send else None
-            )
-            if post_fader_unpanned is not None:
-                post_fader_unpanned = post_fader_unpanned.pad_or_trim(total)
-            aligned, pre_fader_aligned, post_fader_unpanned = (
-                apply_node_sidechains_and_delay_helper(
-                    self,
-                    "track",
-                    node_name,
-                    aligned,
-                    post_fader_unpanned,
-                    track.delay_ms,
-                    _resolve_sidechain_trigger,
-                    total,
-                    pre_fader=pre_fader_aligned,
-                )
-            )
-            return aligned, post_fx, pre_fx_buf, pre_fader_aligned, post_fader_unpanned
 
         def _compute_track_node(
             node_name: str,
