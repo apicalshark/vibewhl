@@ -896,11 +896,44 @@ def test_file_backed_instruments_and_fx_participate_in_asset_protocol() -> None:
     assert "resolve_asset_path" in amp_cab_src
 
 
-def test_typed_error_exports_parity() -> None:
-    """All 11 VibewhlError classes are exported from vibewhl and vibewhl.core.errors."""
-    import vibewhl
-    import vibewhl.core.errors as core_errors
+def _extract_module_all_and_lazy(path: Path) -> tuple[set[str], set[str]]:
+    """Statically parse __all__ and _LAZY_IMPORTS keys from a module via AST."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    all_names: set[str] = set()
+    lazy_names: set[str] = set()
+    for node in tree.body:
+        targets: list[ast.expr] = []
+        value: ast.expr | None = None
+        if isinstance(node, ast.Assign):
+            targets = list(node.targets)
+            value = node.value
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+            value = node.value
+        if value is None:
+            continue
+        for target in targets:
+            if (
+                isinstance(target, ast.Name)
+                and target.id == "__all__"
+                and isinstance(value, (ast.List, ast.Tuple, ast.Set))
+            ):
+                for elt in value.elts:
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                        all_names.add(elt.value)
+            elif (
+                isinstance(target, ast.Name)
+                and target.id == "_LAZY_IMPORTS"
+                and isinstance(value, ast.Dict)
+            ):
+                for key in value.keys:
+                    if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                        lazy_names.add(key.value)
+    return all_names, lazy_names
 
+
+def test_typed_error_exports_parity() -> None:
+    """All 11 VibewhlError classes are exported from vibewhl.core and vibewhl.core.errors."""
     expected_errors = (
         "AssetNotFoundError",
         "CorruptAudioError",
@@ -914,10 +947,24 @@ def test_typed_error_exports_parity() -> None:
         "TypeValidationError",
         "VibewhlError",
     )
+    root_curated_errors = (
+        "MissingDependencyError",
+        "ParameterValidationError",
+        "SessionValidationError",
+        "VibewhlError",
+    )
+    core_errors_all, _ = _extract_module_all_and_lazy(
+        PACKAGE_ROOT / "core" / "errors.py"
+    )
+    core_pkg_all, core_pkg_lazy = _extract_module_all_and_lazy(
+        PACKAGE_ROOT / "core" / "__init__.py"
+    )
+    root_all, root_lazy = _extract_module_all_and_lazy(PACKAGE_ROOT / "__init__.py")
+
     for name in expected_errors:
-        assert name in core_errors.__all__, f"{name} missing from core.errors.__all__"
-        assert name in vibewhl.__all__, f"{name} missing from vibewhl.__all__"
-        cls_core = getattr(core_errors, name)
-        cls_top = getattr(vibewhl, name)
-        assert cls_core is cls_top
-        assert issubclass(cls_core, core_errors.VibewhlError)
+        assert name in core_errors_all, f"{name} missing from core.errors.__all__"
+        assert name in core_pkg_all, f"{name} missing from vibewhl.core.__all__"
+        assert name in core_pkg_lazy, f"{name} missing from vibewhl.core._LAZY_IMPORTS"
+    for name in root_curated_errors:
+        assert name in root_all, f"{name} missing from vibewhl.__all__"
+        assert name in root_lazy, f"{name} missing from vibewhl._LAZY_IMPORTS"

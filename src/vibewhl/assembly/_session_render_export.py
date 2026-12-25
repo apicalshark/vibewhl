@@ -681,6 +681,58 @@ def _apply_post_click_ceiling_guard(
     return limited, float(tp_after)
 
 
+def _apply_click_track_and_count_in(
+    mix_mastered: AudioBuffer,
+    rendered_stems: dict[str, AudioBuffer],
+    rendered_buses: dict[str, AudioBuffer],
+    *,
+    tl: Any,
+    total_beats: float,
+    meter_map: Any,
+    click_track: bool,
+    click_gain_db: float,
+    count_in_bars: int,
+    bypass_mastering: bool,
+    ceiling_dbtp: float,
+    master_true_peak: float | None,
+) -> tuple[
+    AudioBuffer,
+    dict[str, AudioBuffer],
+    dict[str, AudioBuffer],
+    float | None,
+    int,
+]:
+    """Mix click track / prepend count-in and enforce post-click ceiling."""
+    if not (click_track or int(count_in_bars) > 0):
+        return mix_mastered, rendered_stems, rendered_buses, master_true_peak, 0
+
+    from vibewhl.core.metronome import mix_click_track_into_audio, prepend_count_in
+
+    mix_mastered, ci_samples = mix_click_track_into_audio(
+        mix_mastered,
+        tl,
+        total_beats,
+        meter_map=meter_map,
+        click_track=bool(click_track),
+        click_gain_db=float(click_gain_db),
+        count_in_bars=int(count_in_bars),
+    )
+    if not bypass_mastering:
+        mix_mastered, master_true_peak = _apply_post_click_ceiling_guard(
+            mix_mastered, float(ceiling_dbtp)
+        )
+    else:
+        master_true_peak = None
+    if ci_samples > 0:
+        rendered_stems = {
+            k: prepend_count_in(v, ci_samples) for k, v in rendered_stems.items()
+        }
+        rendered_buses = {
+            k: prepend_count_in(v, ci_samples) for k, v in rendered_buses.items()
+        }
+    return mix_mastered, rendered_stems, rendered_buses, master_true_peak, ci_samples
+
+
 def _embed_auto_wav_metadata_and_cues(
     mix_path: Path,
     playlist: Any,

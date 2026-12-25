@@ -3285,7 +3285,8 @@ def import_dawproject(
         zf_ctx = zipfile.ZipFile(archive_path, "r")
     except zipfile.BadZipFile as exc:
         raise ParameterValidationError(
-            f"Invalid .dawproject ZIP archive: {archive_path}"
+            f"Invalid .dawproject ZIP archive: {archive_path}",
+            code="invalid_argument",
         ) from exc
 
     with zf_ctx as zf:

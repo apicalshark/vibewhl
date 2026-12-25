@@ -10,6 +10,10 @@ import numpy as np
 from vibewhl.assembly._session_models import (
     _normalize_sends,
 )
+from vibewhl.assembly._session_validation_helpers import (
+    _midi_fx_numeric_params,  # noqa: F401
+    _resolve_midi_fx_target,
+)
 from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.modulation import (
     _modulator_base_param,
@@ -40,24 +44,6 @@ _BARE_UNIVERSAL_OWNERS: tuple[str, ...] = (
     "post_master",
     "post_master_fx",
 )
-
-
-def _midi_fx_numeric_params(stage: Any) -> dict[str, float]:
-    """Return modulatable finite numeric parameters (excluding bools) on a MidiFXStage."""
-    stage_params = getattr(stage, "params", None)
-    if not isinstance(stage_params, Mapping):
-        return {}
-    out: dict[str, float] = {}
-    for raw_param, raw_val in stage_params.items():
-        if isinstance(raw_val, bool):
-            continue
-        if not isinstance(raw_val, (int, float)):
-            continue
-        val = float(raw_val)
-        if not math.isfinite(val):
-            continue
-        out[str(raw_param)] = val
-    return out
 
 
 def _has_universal_target_prefix(target: str) -> bool:
@@ -571,49 +557,9 @@ class _SessionTargetsMixin(_SessionMixinHost):
                 )
             mchain = self.tracks[owner].midi_fx
             assert mchain is not None
-            tail = r[8:].strip()
-            sep_idxs = [idx for idx, ch in enumerate(tail) if ch in ".:"]
-            if not sep_idxs:
-                raise ParameterValidationError(
-                    f"MIDI FX target '{raw_target}' must include stage and parameter, e.g. 'midi_fx:0.rate'"
-                )
-            s_idx = sep_idxs[0]
-            m_stage_spec = tail[:s_idx].strip()
-            m_param = tail[s_idx + 1 :].strip()
-            stages = list(mchain.stages)
-            resolved_idx: int | None = None
-            if m_stage_spec.lstrip("-").isdigit():
-                ci = int(m_stage_spec)
-                if -len(stages) <= ci < len(stages):
-                    resolved_idx = ci if ci >= 0 else len(stages) + ci
-            else:
-                for i, st in enumerate(stages):
-                    if st.name == m_stage_spec or st.method_name == m_stage_spec:
-                        resolved_idx = i
-                        break
-            if resolved_idx is None:
-                raise ParameterValidationError(
-                    f"MIDI FX stage '{m_stage_spec}' not found on track '{owner}'"
-                )
-            stage = stages[resolved_idx]
-            numeric_params = _midi_fx_numeric_params(stage)
-            avail_hint = ", ".join(sorted(numeric_params)) or "(none)"
-            if not m_param:
-                raise ParameterValidationError(
-                    f"MIDI FX target '{raw_target}' is missing a parameter name for stage "
-                    f"'{stage.name}' on track '{owner}'. Available numeric parameters: {avail_hint}"
-                )
-            if m_param not in numeric_params:
-                stage_params = getattr(stage, "params", None)
-                if isinstance(stage_params, Mapping) and m_param in stage_params:
-                    raise ParameterValidationError(
-                        f"MIDI FX stage '{stage.name}' parameter '{m_param}' on track '{owner}' "
-                        f"is not a finite numeric modulatable parameter. Available: {avail_hint}"
-                    )
-                raise ParameterValidationError(
-                    f"MIDI FX stage '{stage.name}' on track '{owner}' has no numeric parameter "
-                    f"'{m_param}'. Available: {avail_hint}"
-                )
+            resolved_idx, m_param = _resolve_midi_fx_target(
+                owner, mchain, r[8:].strip(), raw_target
+            )
             return owner_kind, owner, "midi_fx", (resolved_idx, m_param)
 
         # FX stage parameter target.

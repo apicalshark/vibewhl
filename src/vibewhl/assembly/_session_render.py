@@ -572,40 +572,30 @@ class _SessionRenderMixin(_SessionMixinHost):
                     k: v.pad_or_trim(trimmed_len) for k, v in rendered_buses.items()
                 }
 
-        ci_samples = 0
-        if click_track or int(count_in_bars) > 0:
-            from vibewhl.assembly._session_render_export import (
-                _apply_post_click_ceiling_guard,
-            )
-            from vibewhl.core.metronome import (
-                mix_click_track_into_audio,
-                prepend_count_in,
-            )
+        from vibewhl.assembly._session_render_export import (
+            _apply_click_track_and_count_in,
+        )
 
-            mix_mastered, ci_samples = mix_click_track_into_audio(
-                mix_mastered,
-                tl,
-                float(self.bars) * float(self.beats_per_bar),
-                meter_map=self.meter_map,
-                click_track=bool(click_track),
-                click_gain_db=float(click_gain_db),
-                count_in_bars=int(count_in_bars),
-            )
-            if not plan.bypass_mastering:
-                mix_mastered, master_true_peak = _apply_post_click_ceiling_guard(
-                    mix_mastered, float(plan.ceiling_dbtp)
-                )
-            else:
-                master_true_peak = None
-            if ci_samples > 0:
-                rendered_stems = {
-                    k: prepend_count_in(v, ci_samples)
-                    for k, v in rendered_stems.items()
-                }
-                rendered_buses = {
-                    k: prepend_count_in(v, ci_samples)
-                    for k, v in rendered_buses.items()
-                }
+        (
+            mix_mastered,
+            rendered_stems,
+            rendered_buses,
+            master_true_peak,
+            ci_samples,
+        ) = _apply_click_track_and_count_in(
+            mix_mastered,
+            rendered_stems,
+            rendered_buses,
+            tl=tl,
+            total_beats=float(self.bars) * float(self.beats_per_bar),
+            meter_map=self.meter_map,
+            click_track=bool(click_track),
+            click_gain_db=float(click_gain_db),
+            count_in_bars=int(count_in_bars),
+            bypass_mastering=plan.bypass_mastering,
+            ceiling_dbtp=float(plan.ceiling_dbtp),
+            master_true_peak=master_true_peak,
+        )
 
         _emit("export", 3, total_stages, "Exporting audio and reports")
 

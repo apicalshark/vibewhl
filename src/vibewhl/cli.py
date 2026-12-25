@@ -490,8 +490,6 @@ def _map_exception_to_cli_error(exc: Exception) -> tuple[CLIError, CLIExitCode]:
             category = "runtime_error"
             exit_code = CLIExitCode.RUNTIME_ERROR
         else:
-            if err_code in {"INVALID_PARAMETER", "INVALID_LOOKUP"}:
-                err_code = "INVALID_ARGUMENT"
             category = "invalid_argument"
             exit_code = CLIExitCode.INVALID_ARGUMENT
         valid_vals = getattr(exc, "valid_values", None) or _extract_available_values(
