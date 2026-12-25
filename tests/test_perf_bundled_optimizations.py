@@ -342,6 +342,7 @@ def test_parallel_mix_graph_determinism_and_faust_safety(tmp_path: Path) -> None
             instrument=SubtractiveSynth(),
             pattern=notes,
             bus="music",
+            fader_db=-6.0,
             sends={"verb": -10.0},
         )
         s.add_track(
@@ -351,12 +352,13 @@ def test_parallel_mix_graph_determinism_and_faust_safety(tmp_path: Path) -> None
                 NoteEvent(pitch=48, start_beat=0.0, duration_beats=1.5, velocity=90)
             ],
             bus="music",
+            fader_db=-6.0,
         )
         s.add_track(
             "faust_lead",
             instrument=Synth("pluck"),
             pattern=notes,
-            fader_db=-3.0,
+            fader_db=-6.0,
         )
         s.add_sidechain(target="sub1", trigger="sub2", threshold_db=-24.0, ratio=4.0)
         return s
