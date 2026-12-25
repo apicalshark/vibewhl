@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import warnings
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import numpy as np
 from pedalboard import (
@@ -613,7 +613,6 @@ def _master_bus_with_true_peak(
 
     min_gain_db = -36.0
     max_gain_db = 54.0
-    tp_verify_band_lu = tolerance_lufs
     min_bracket_width_db = 0.05
     tp8_guard_margin_db = 0.25
 
@@ -628,13 +627,39 @@ def _master_bus_with_true_peak(
             f"limiter_backend must be 'brickwall' or 'maximizer', got {limiter_backend!r}"
         )
 
-    use_glue_board = (
+    fused_glue_plugin: Any | None = None
+    if (
         not use_maximizer
         and trailing_clipper is None
         and trailing_glue is not None
-        and trailing_glue.is_plugin
         and trailing_glue.mix >= 1.0 - 1e-6
-    )
+    ):
+        if trailing_glue.is_plugin:
+            fused_glue_plugin = trailing_glue.processor
+        elif (
+            trailing_glue.name == "glue_compressor"
+            and trailing_glue.method_name == "compressor"
+        ):
+            gp = trailing_glue.params
+            if (
+                gp.get("sidechain") is None
+                and not bool(gp.get("mid_side", False))
+                and not bool(gp.get("auto_release", False))
+                and not bool(gp.get("auto_gain", False))
+                and float(gp.get("knee_db", 0.0)) == 0.0
+                and float(gp.get("makeup_db", 0.0)) == 0.0
+                and float(gp.get("sc_hpf_hz", 0.0)) == 0.0
+            ):
+                from pedalboard import Compressor as _PbCompressor
+
+                fused_glue_plugin = _PbCompressor(
+                    threshold_db=float(gp.get("threshold_db", -10.0)),
+                    ratio=float(gp.get("ratio", 2.5)),
+                    attack_ms=float(gp.get("attack_ms", 10.0)),
+                    release_ms=float(gp.get("release_ms", 80.0)),
+                )
+
+    use_glue_board = fused_glue_plugin is not None
     use_lim_only_board = not use_maximizer and (
         trailing_clipper is not None
         or (trailing_glue is not None and not use_glue_board)
@@ -662,7 +687,7 @@ def _master_bus_with_true_peak(
         Pedalboard(
             [
                 gain_plugin,
-                trailing_glue.processor,
+                fused_glue_plugin,
                 BrickwallLimiter(
                     ceiling_db=float(limiter_ceiling),
                     release_ms=release_ms,
@@ -671,7 +696,9 @@ def _master_bus_with_true_peak(
                 ),
             ]
         )
-        if (use_glue_board and trailing_glue is not None and gain_plugin is not None)
+        if (
+            use_glue_board and fused_glue_plugin is not None and gain_plugin is not None
+        )
         else None
     )
     plain_board: Pedalboard | None = (
@@ -789,22 +816,9 @@ def _master_bus_with_true_peak(
         if not np.isfinite(lufs):
             return cand, lufs, None, False
 
-        # Skip 4x VHQ true-peak verification during coarse clipper search passes;
-        # the final 4x VHQ clipper pass always verifies true peak before returning.
-        if coarse_clipper and use_coarse_clipper:
-            return cand, lufs, None, False
-
-        # Stage 4x VHQ true-peak verification: only run inside the convergence band
-        # (or when explicitly requested / beating an already-verified best candidate).
-        should_verify_tp = (
-            verify_tp
-            or abs(target_lufs - lufs) <= tp_verify_band_lu
-            or (
-                best_verified_err is not None
-                and abs(target_lufs - lufs) < best_verified_err
-            )
-        )
-        if not should_verify_tp:
+        # Decouple 4x VHQ true-peak verification from the inner monotonic solver loop:
+        # only run true-peak verification and trimming when explicitly requested.
+        if not verify_tp or (coarse_clipper and use_coarse_clipper):
             return cand, lufs, None, False
 
         tp4 = measure_true_peak_dbtp(cand, oversample=4, quality="VHQ")
@@ -969,24 +983,41 @@ def _master_bus_with_true_peak(
         best_err = abs(target_lufs - best_lufs)
         needs_refine = True
 
-    # Allow one refinement pass if a true-peak trim or coarse-to-final clipper switch
-    # moved integrated loudness outside tolerance.
+    # Allow up to 2 bounded post-trim compensation passes if a true-peak trim or
+    # coarse-to-final clipper switch moved integrated loudness outside tolerance.
     if needs_refine and best_err > tolerance_lufs:
-        rem_err = target_lufs - best_lufs
-        eff_slope = last_slope if (last_slope is not None and last_slope > 0.1) else 0.7
-        refine_step = float(np.clip(rem_err / eff_slope, -6.0, 6.0))
-        refine_g = float(np.clip(best_g + refine_step, min_gain_db, max_gain_db))
-        if abs(refine_g - best_g) >= min_bracket_width_db:
+        cur_g = best_g
+        cur_lufs = best_lufs
+        for _ in range(2):
+            if best_err <= tolerance_lufs:
+                break
+            rem_err = target_lufs - cur_lufs
+            eff_slope = (
+                last_slope if (last_slope is not None and last_slope > 0.1) else 0.7
+            )
+            refine_step = float(np.clip(rem_err / eff_slope, -6.0, 6.0))
+            refine_g = float(np.clip(cur_g + refine_step, min_gain_db, max_gain_db))
+            if abs(refine_g - cur_g) < min_bracket_width_db:
+                break
             r_cand, r_lufs, r_tp4, _ = _apply(
                 refine_g, verify_tp=True, coarse_clipper=False
             )
-            if np.isfinite(r_lufs) and r_tp4 is not None:
-                r_cand, r_lufs, r_final_tp, _ = _apply_tp8_guard(r_cand, r_tp4, r_lufs)
-                r_err = abs(target_lufs - r_lufs)
-                if r_err < best_err:
-                    best_buf = r_cand
-                    best_err = r_err
-                    final_tp = r_final_tp
+            if not np.isfinite(r_lufs) or r_tp4 is None:
+                break
+            r_cand, r_lufs, r_final_tp, _ = _apply_tp8_guard(r_cand, r_tp4, r_lufs)
+            r_err = abs(target_lufs - r_lufs)
+            if abs(refine_g - cur_g) > 1e-6:
+                new_slope = (r_lufs - cur_lufs) / (refine_g - cur_g)
+                if new_slope > 0.1:
+                    last_slope = new_slope
+            cur_g = refine_g
+            cur_lufs = r_lufs
+            if r_err < best_err:
+                best_buf = r_cand
+                best_lufs = r_lufs
+                best_err = r_err
+                best_g = refine_g
+                final_tp = r_final_tp
 
     if best_err > tolerance_lufs:
         msg = (

@@ -791,6 +791,25 @@ class SampleInstrument(ExpressiveInstrumentMixin):
             float(formant_shift) if formant_shift is not None else None
         )
         self.warp_mode: str = validate_warp_mode(warp_mode)
+        from collections import OrderedDict
+
+        self._pitch_cache: OrderedDict[tuple[float, str], np.ndarray] = OrderedDict()
+        self._pitch_cache_max_size: int = 32
+        self._pitch_cache_state: tuple[int, bool, float | None] = (
+            id(self.buffer.data),
+            self.preserve_duration,
+            self.formant_shift,
+        )
+
+    def _sync_pitch_cache(self) -> None:
+        state = (
+            id(self.buffer.data),
+            bool(self.preserve_duration),
+            self.formant_shift,
+        )
+        if state != self._pitch_cache_state:
+            self._pitch_cache.clear()
+            self._pitch_cache_state = state
 
     def inspect(self) -> dict[str, Any]:
         """Return read-only structural metadata for SampleInstrument."""
@@ -1010,7 +1029,56 @@ class SampleInstrument(ExpressiveInstrumentMixin):
         midi_cache = ChannelMidiCache(cc_events, pitch_bends, tl, total_samples)
 
         out = np.zeros((2, total_samples), dtype=np.float32)
-        pitch_cache: dict[float, np.ndarray] = {}
+        self._sync_pitch_cache()
+        warp_key = str(self.warp_mode)
+        render_pitches: dict[tuple[float, str], np.ndarray] = {}
+        missing_pitches: dict[tuple[float, str], tuple[int, float]] = {}
+        note_pitch_keys: list[tuple[int, tuple[float, str]]] = []
+        for idx_n, note in enumerate(notes):
+            start_idx = tl.beats_to_samples(note.start_beat)
+            if start_idx >= total_samples:
+                continue
+            if tuning is not None or abs(note.fine_pitch_cents) > 1e-4:
+                target_hz = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
+                semis = hz_to_semitone_offset(target_hz, self.root_note)
+            else:
+                semis = float(note.pitch - self.root_note)
+            key = (round(semis, 4), warp_key)
+            note_pitch_keys.append((idx_n, key))
+            if key in self._pitch_cache:
+                self._pitch_cache.move_to_end(key)
+                render_pitches[key] = self._pitch_cache[key]
+            elif key not in missing_pitches:
+                missing_pitches[key] = (int(note.pitch), semis)
+
+        if missing_pitches:
+            use_parallel = len(missing_pitches) >= 2 and (
+                self.preserve_duration or self.formant_shift is not None
+            )
+            if use_parallel:
+                import os
+                from concurrent.futures import ThreadPoolExecutor
+
+                max_workers = min(len(missing_pitches), os.cpu_count() or 4, 4)
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    futures = {
+                        k: pool.submit(self._pitch_sample, p, semitones=s)
+                        for k, (p, s) in missing_pitches.items()
+                    }
+                    computed = {k: fut.result() for k, fut in futures.items()}
+            else:
+                computed = {
+                    k: self._pitch_sample(p, semitones=s)
+                    for k, (p, s) in missing_pitches.items()
+                }
+            for k, arr in computed.items():
+                render_pitches[k] = arr
+                self._pitch_cache[k] = arr
+                self._pitch_cache.move_to_end(k)
+                while len(self._pitch_cache) > self._pitch_cache_max_size:
+                    self._pitch_cache.popitem(last=False)
+
+        pitch_key_by_idx = dict(note_pitch_keys)
         prev_pitch_by_ch: dict[int, float] = {}
         xf_samples_base = (
             self.loop_crossfade_samples
@@ -1018,23 +1086,13 @@ class SampleInstrument(ExpressiveInstrumentMixin):
             else round(self.loop_crossfade_ms * 0.001 * SAMPLE_RATE)
         )
 
-        for note in notes:
+        for idx_n, note in enumerate(notes):
             start_idx = tl.beats_to_samples(note.start_beat)
             if start_idx >= total_samples:
                 continue
 
             ch = int(note.channel)
-            if tuning is not None or abs(note.fine_pitch_cents) > 1e-4:
-                target_hz = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
-                semis = hz_to_semitone_offset(target_hz, self.root_note)
-            else:
-                semis = float(note.pitch - self.root_note)
-            semis_key = round(semis, 4)
-            if semis_key not in pitch_cache:
-                pitch_cache[semis_key] = self._pitch_sample(
-                    int(note.pitch), semitones=semis
-                )
-            src = pitch_cache[semis_key]
+            src = render_pitches[pitch_key_by_idx[idx_n]]
             if src.shape[1] == 0:
                 continue
 

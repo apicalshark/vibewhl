@@ -174,46 +174,17 @@ def _biquad_lowpass(x: np.ndarray, freq_hz: float, q: float, sr: int) -> np.ndar
 def _stft_stereo(
     x: np.ndarray, n_fft: int = 1024, hop: int = 256
 ) -> tuple[np.ndarray, int]:
-    n = x.shape[1]
-    fft = min(int(n_fft), max(64, 1 << int(math.log2(max(64, n)))))
-    h = min(int(hop), max(16, fft // 4))
-    pad = fft // 2
-    padded = np.pad(x.astype(np.float64), ((0, 0), (pad, pad)))
-    n_frames = max(1, 1 + (padded.shape[1] - fft) // h)
-    need = (n_frames - 1) * h + fft
-    if padded.shape[1] < need:
-        padded = np.pad(padded, ((0, 0), (0, need - padded.shape[1])))
-    win = np.hanning(fft).astype(np.float64)
-    n_bins = fft // 2 + 1
-    spec = np.empty((2, n_frames, n_bins), dtype=np.complex128)
-    for i in range(n_frames):
-        s = i * h
-        spec[0, i] = np.fft.rfft(padded[0, s : s + fft] * win)
-        spec[1, i] = np.fft.rfft(padded[1, s : s + fft] * win)
-    return spec, fft
+    from vibewhl.core.dsp import stft_stereo_f32
+
+    return stft_stereo_f32(x, n_fft=n_fft, hop=hop)
 
 
 def _istft_stereo(
     spec: np.ndarray, n_samples: int, fft: int, hop: int = 256
 ) -> np.ndarray:
-    h = min(int(hop), max(16, fft // 4))
-    pad = fft // 2
-    n_frames = spec.shape[1]
-    total = (n_frames - 1) * h + fft
-    win = np.hanning(fft).astype(np.float64)
-    out = np.zeros((2, total), dtype=np.float64)
-    norm = np.zeros(total, dtype=np.float64)
-    for i in range(n_frames):
-        s = i * h
-        out[0, s : s + fft] += np.fft.irfft(spec[0, i], n=fft) * win
-        out[1, s : s + fft] += np.fft.irfft(spec[1, i], n=fft) * win
-        norm[s : s + fft] += win**2
-    norm = np.maximum(norm, 1e-8)
-    out /= norm[np.newaxis, :]
-    cropped = out[:, pad : pad + n_samples]
-    if cropped.shape[1] < n_samples:
-        cropped = np.pad(cropped, ((0, 0), (0, n_samples - cropped.shape[1])))
-    return cropped.astype(np.float32)
+    from vibewhl.core.dsp import istft_stereo_f32
+
+    return istft_stereo_f32(spec, n_samples=n_samples, fft=fft, hop=hop)
 
 
 def _fractional_delay_1d(x: np.ndarray, delay_samples: np.ndarray) -> np.ndarray:
@@ -772,19 +743,20 @@ class QuefrencyFX:
         dry = buf.data.astype(np.float32, copy=False)
         spec, fft = _stft_stereo(dry, self.n_fft, self.n_fft // 4)
         mag = np.abs(spec)
-        phase = np.angle(spec)
-        log_mag = np.log(mag + 1e-7)
+        log_mag = np.log(mag + np.float32(1e-7))
         ceps = np.fft.irfft(log_mag, axis=-1)
         q_len = ceps.shape[-1]
         cut = min(self.cutoff_bin, q_len // 2)
-        lifter = np.full(q_len, self.fine_gain, dtype=np.float64)
+        lifter = np.full(q_len, self.fine_gain, dtype=np.float32)
         lifter[:cut] = self.envelope_gain
         if cut > 0:
             lifter[-cut:] = self.envelope_gain
         lifter[0] = 1.0  # preserve overall loudness
         lifted_log = np.fft.rfft(ceps * lifter[np.newaxis, np.newaxis, :], axis=-1).real
-        new_mag = np.exp(np.clip(lifted_log, -16.0, 12.0))
-        out_spec = new_mag * np.exp(1j * phase)
+        new_mag = np.exp(np.clip(lifted_log, -16.0, 12.0)).astype(np.float32)
+        out_spec = spec * (new_mag / np.maximum(mag, np.float32(1e-8))).astype(
+            np.float32
+        )
         wet = _istft_stereo(out_spec, buf.num_samples, fft, fft // 4)
         return _blend(dry, wet, self.mix)
 

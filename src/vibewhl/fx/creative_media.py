@@ -218,35 +218,54 @@ def octaver(
     os_sr = float(SAMPLE_RATE * os_factor)
 
     def _octaver_os(sig: np.ndarray) -> np.ndarray:
-        # sig has shape (2, N_os) where both rows hold the upsampled mono signal
+        # sig has shape (1, N_os) holding the upsampled mono signal
         m_os = sig[0].astype(np.float64, copy=False)
         n_os = m_os.size
-        sos_lp = signal.butter(
-            2, min(0.45, tone / (0.5 * os_sr)), btype="lowpass", output="sos"
-        )
-        filt = safe_sosfilt(sos_lp, m_os[np.newaxis, :], axis=1)[0]
+        wet_m = np.zeros(n_os, dtype=np.float64)
 
-        sos_env = signal.butter(1, 35.0 / (0.5 * os_sr), btype="lowpass", output="sos")
-        env = safe_sosfilt(sos_env, np.abs(filt)[np.newaxis, :], axis=1)[0]
+        if s1 > 0.0 or s2 > 0.0:
+            sos_lp = signal.butter(
+                2, min(0.45, tone / (0.5 * os_sr)), btype="lowpass", output="sos"
+            )
+            filt = safe_sosfilt(sos_lp, m_os[np.newaxis, :], axis=1)[0]
 
-        pos = filt >= 0.0
-        rising = np.zeros(n_os, dtype=np.int32)
-        rising[1:] = (pos[1:] & ~pos[:-1]).astype(np.int32)
-        count = np.cumsum(rising)
-        sq_sub1 = np.where((count & 1) == 0, 1.0, -1.0) * env * 1.4
-        sq_sub2 = np.where((count & 2) == 0, 1.0, -1.0) * env * 1.4
-        sub_pair = safe_sosfilt(sos_lp, np.vstack([sq_sub1, sq_sub2]), axis=1)
+            sos_env = signal.butter(
+                1, 35.0 / (0.5 * os_sr), btype="lowpass", output="sos"
+            )
+            env = safe_sosfilt(sos_env, np.abs(filt)[np.newaxis, :], axis=1)[0]
 
-        # Oversampled full-wave rectifier + DC block for alias-suppressed octave-up
-        rect = np.abs(m_os)
-        sos_hp = signal.butter(2, 120.0 / (0.5 * os_sr), btype="highpass", output="sos")
-        up_sig = safe_sosfilt(sos_hp, rect[np.newaxis, :], axis=1)[0]
+            pos = filt >= 0.0
+            rising = np.zeros(n_os, dtype=np.int32)
+            rising[1:] = (pos[1:] & ~pos[:-1]).astype(np.int32)
+            count = np.cumsum(rising)
 
-        wet_m = (s1 * sub_pair[0] + s2 * sub_pair[1] + u1 * up_sig).astype(np.float32)
-        return np.vstack([wet_m, wet_m])
+            if s1 > 0.0 and s2 > 0.0:
+                sq_sub1 = np.where((count & 1) == 0, 1.0, -1.0) * env * 1.4
+                sq_sub2 = np.where((count & 2) == 0, 1.0, -1.0) * env * 1.4
+                sub_pair = safe_sosfilt(sos_lp, np.vstack([sq_sub1, sq_sub2]), axis=1)
+                wet_m += s1 * sub_pair[0] + s2 * sub_pair[1]
+            elif s1 > 0.0:
+                sq_sub1 = np.where((count & 1) == 0, 1.0, -1.0) * env * 1.4
+                sub1 = safe_sosfilt(sos_lp, sq_sub1[np.newaxis, :], axis=1)[0]
+                wet_m += s1 * sub1
+            else:
+                sq_sub2 = np.where((count & 2) == 0, 1.0, -1.0) * env * 1.4
+                sub2 = safe_sosfilt(sos_lp, sq_sub2[np.newaxis, :], axis=1)[0]
+                wet_m += s2 * sub2
 
-    mono_pair = np.vstack([mono, mono]).astype(np.float32)
-    wet_os = oversampled_process(mono_pair, _octaver_os, oversample=os_factor)
+        if u1 > 0.0:
+            # Oversampled full-wave rectifier + DC block for alias-suppressed octave-up
+            rect = np.abs(m_os)
+            sos_hp = signal.butter(
+                2, 120.0 / (0.5 * os_sr), btype="highpass", output="sos"
+            )
+            up_sig = safe_sosfilt(sos_hp, rect[np.newaxis, :], axis=1)[0]
+            wet_m += u1 * up_sig
+
+        return wet_m.astype(np.float32)[np.newaxis, :]
+
+    mono_in = mono[np.newaxis, :].astype(np.float32, copy=False)
+    wet_os = oversampled_process(mono_in, _octaver_os, oversample=os_factor)
     wet = dl * dry + wet_os.astype(np.float64)
     out = (1.0 - m) * dry + m * wet
     return AudioBuffer(np.clip(out, -4.0, 4.0).astype(np.float32))

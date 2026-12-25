@@ -118,18 +118,10 @@ def _fractional_delay_line(x: np.ndarray, delay_samples: np.ndarray) -> np.ndarr
 
 
 def _allpass_filter_1d(x: np.ndarray, delay_samples: int, gain: float) -> np.ndarray:
-    """Schroeder allpass filter y[n] = -g*x[n] + x[n-D] + g*y[n-D] via lfilter."""
-    from scipy.signal import lfilter
+    """Schroeder allpass filter y[n] = -g*x[n] + x[n-D] + g*y[n-D] via stride-D recurrence."""
+    from vibewhl.core.dsp import schroeder_allpass_1d
 
-    d = max(1, int(delay_samples))
-    g = float(np.clip(gain, -0.95, 0.95))
-    b = np.zeros(d + 1, dtype=np.float64)
-    a = np.zeros(d + 1, dtype=np.float64)
-    b[0] = -g
-    b[d] = 1.0
-    a[0] = 1.0
-    a[d] = -g
-    return lfilter(b, a, x.astype(np.float64)).astype(np.float32)
+    return schroeder_allpass_1d(x, delay_samples, gain)
 
 
 def _pitch_shift_resample(x: np.ndarray, semitones: float) -> np.ndarray:
@@ -925,48 +917,43 @@ class AudioStretcher:
         """Time-stretch ``buf`` using phase-vocoder STFT synthesis."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
+        from vibewhl.core.dsp import istft_stereo_f32, stft_stereo_f32
+
         dry = buf.data.astype(np.float32, copy=False)
         n = buf.num_samples
         out_len = max(1, round(n * self.stretch_ratio))
-        n_fft = min(self.n_fft, max(64, 2 ** int(math.log2(max(64, n)))))
-        hop_a = min(self.hop_length, max(16, n_fft // 4))
-        win = np.hanning(n_fft).astype(np.float64)
-        # Frame analysis
-        pad = n_fft // 2
-        padded = np.pad(dry.astype(np.float64), ((0, 0), (pad, pad)))
-        n_frames_in = max(1, 1 + (padded.shape[1] - n_fft) // hop_a)
+        spec, fft = stft_stereo_f32(dry, self.n_fft, self.hop_length)
+        hop_a = min(self.hop_length, max(16, fft // 4))
+        n_frames_in = spec.shape[1]
         n_frames_out = max(1, round(n_frames_in * self.stretch_ratio))
-        omega = 2.0 * math.pi * np.arange(n_fft // 2 + 1) * hop_a / float(n_fft)
-        out_total = (n_frames_out - 1) * hop_a + n_fft
-        out = np.zeros((2, out_total), dtype=np.float64)
-        norm = np.zeros(out_total, dtype=np.float64)
+        omega = (
+            2.0
+            * math.pi
+            * np.arange(fft // 2 + 1, dtype=np.float32)
+            * hop_a
+            / float(fft)
+        )
 
-        for ch in range(2):
-            spec = np.empty((n_frames_in, n_fft // 2 + 1), dtype=np.complex128)
-            for i in range(n_frames_in):
-                start = i * hop_a
-                spec[i] = np.fft.rfft(padded[ch, start : start + n_fft] * win)
-            phase_acc = np.angle(spec[0])
-            for j in range(n_frames_out):
-                t_in = j / self.stretch_ratio
-                i0 = min(n_frames_in - 1, math.floor(t_in))
-                i1 = min(n_frames_in - 1, i0 + 1)
-                frac = t_in - i0
-                mag = (1.0 - frac) * np.abs(spec[i0]) + frac * np.abs(spec[i1])
-                dphi = np.angle(spec[i1]) - np.angle(spec[i0]) - omega
-                dphi = ((dphi + math.pi) % (2.0 * math.pi)) - math.pi
-                phase_acc = phase_acc + omega + dphi
-                frame = np.fft.irfft(mag * np.exp(1j * phase_acc), n=n_fft) * win
-                dst = j * hop_a
-                out[ch, dst : dst + n_fft] += frame
-                if ch == 0:
-                    norm[dst : dst + n_fft] += win**2
+        t_in = np.arange(n_frames_out, dtype=np.float64) / self.stretch_ratio
+        i0 = np.minimum(n_frames_in - 1, np.floor(t_in).astype(np.intp))
+        i1 = np.minimum(n_frames_in - 1, i0 + 1)
+        frac = (t_in - i0).astype(np.float32)[np.newaxis, :, np.newaxis]
 
-        norm = np.maximum(norm, 1e-6)
-        out = out / norm[np.newaxis, :]
-        cropped = out[:, pad : pad + out_len]
-        if cropped.shape[1] < out_len:
-            cropped = np.pad(cropped, ((0, 0), (0, out_len - cropped.shape[1])))
+        mags = np.abs(spec)
+        angles = np.angle(spec)
+        out_mag = (np.float32(1.0) - frac) * mags[:, i0, :] + frac * mags[:, i1, :]
+        dphi = angles[:, i1, :] - angles[:, i0, :] - omega[np.newaxis, np.newaxis, :]
+        dphi = ((dphi + np.float32(math.pi)) % np.float32(2.0 * math.pi)) - np.float32(
+            math.pi
+        )
+        phase_acc = angles[:, 0:1, :].astype(np.float64) + np.cumsum(
+            (omega[np.newaxis, np.newaxis, :] + dphi).astype(np.float64), axis=1
+        )
+        phase_f32 = phase_acc.astype(np.float32)
+        out_spec = (out_mag * (np.cos(phase_f32) + 1j * np.sin(phase_f32))).astype(
+            np.complex64
+        )
+        cropped = istft_stereo_f32(out_spec, out_len, fft, hop_a)
         return AudioBuffer(_sanitize_stereo(cropped))
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:

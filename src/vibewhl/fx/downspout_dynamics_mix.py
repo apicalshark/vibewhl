@@ -146,24 +146,69 @@ def _biquad_peaking(
     return lfilter(b / a[0], a / a[0], x.astype(np.float64), axis=-1).astype(np.float32)
 
 
+def _envelope_follower_kernel(
+    rect: np.ndarray, a_att: float, a_rel: float
+) -> np.ndarray:
+    n = rect.shape[0]
+    env = np.empty(n, dtype=np.float64)
+    b_att = 1.0 - a_att
+    b_rel = 1.0 - a_rel
+    cur = 0.0
+    for i in range(n):
+        v = rect[i]
+        if v > cur:
+            cur = a_att * cur + b_att * v
+        else:
+            cur = a_rel * cur + b_rel * v
+        env[i] = cur
+    return env
+
+
+def _gate_gain_kernel(
+    env: np.ndarray,
+    open_thr: float,
+    close_thr: float,
+    floor_gain: float,
+    hold_samps: int,
+    a_att: float,
+    a_rel: float,
+) -> np.ndarray:
+    n = env.shape[0]
+    gain = np.empty(n, dtype=np.float64)
+    is_open = False
+    hold_rem = 0
+    g_cur = floor_gain
+    for i in range(n):
+        lv = env[i]
+        if lv >= open_thr:
+            is_open = True
+            hold_rem = hold_samps
+        elif is_open:
+            if lv < close_thr:
+                if hold_rem > 0:
+                    hold_rem -= 1
+                else:
+                    is_open = False
+            else:
+                hold_rem = hold_samps
+        target = 1.0 if is_open else floor_gain
+        coef = a_att if target > g_cur else a_rel
+        g_cur = coef * g_cur + (1.0 - coef) * target
+        gain[i] = g_cur
+    return gain
+
+
 def _envelope_follower(
     x: np.ndarray, attack_ms: float, release_ms: float, sr: int
 ) -> np.ndarray:
     """Fast deterministic attack/release peak envelope follower on 1D signal."""
-    n = x.shape[0]
+    from vibewhl.core.dsp import _get_jit_kernel
+
     a_att = math.exp(-1.0 / max(1.0, attack_ms * 0.001 * sr))
     a_rel = math.exp(-1.0 / max(1.0, release_ms * 0.001 * sr))
-    rect = np.abs(x.astype(np.float64))
-    env = np.empty(n, dtype=np.float64)
-    cur = 0.0
-    for i in range(n):
-        v = float(rect[i])
-        if v > cur:
-            cur = a_att * cur + (1.0 - a_att) * v
-        else:
-            cur = a_rel * cur + (1.0 - a_rel) * v
-        env[i] = cur
-    return env
+    rect = np.ascontiguousarray(np.abs(x.astype(np.float64)))
+    kernel = _get_jit_kernel(_envelope_follower_kernel)
+    return np.asarray(kernel(rect, float(a_att), float(a_rel)), dtype=np.float64)
 
 
 def _fractional_delay_1d(x: np.ndarray, delay_samples: np.ndarray) -> np.ndarray:
@@ -321,7 +366,6 @@ class GateFX:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
-        n = buf.num_samples
         detector = np.maximum(np.abs(dry[0]), np.abs(dry[1]))
         env = _envelope_follower(detector, 1.0, 15.0, sr)
         open_thr = 10.0 ** (self.threshold_db / 20.0)
@@ -330,27 +374,21 @@ class GateFX:
         hold_samps = round(self.hold_ms * 0.001 * sr)
         a_att = math.exp(-1.0 / max(1.0, self.attack_ms * 0.001 * sr))
         a_rel = math.exp(-1.0 / max(1.0, self.release_ms * 0.001 * sr))
-        gain = np.empty(n, dtype=np.float64)
-        is_open = False
-        hold_rem = 0
-        g_cur = floor_gain
-        for i in range(n):
-            lv = float(env[i])
-            if lv >= open_thr:
-                is_open = True
-                hold_rem = hold_samps
-            elif is_open:
-                if lv < close_thr:
-                    if hold_rem > 0:
-                        hold_rem -= 1
-                    else:
-                        is_open = False
-                else:
-                    hold_rem = hold_samps
-            target = 1.0 if is_open else floor_gain
-            coef = a_att if target > g_cur else a_rel
-            g_cur = coef * g_cur + (1.0 - coef) * target
-            gain[i] = g_cur
+        from vibewhl.core.dsp import _get_jit_kernel
+
+        kernel = _get_jit_kernel(_gate_gain_kernel)
+        gain = np.asarray(
+            kernel(
+                np.ascontiguousarray(env, dtype=np.float64),
+                float(open_thr),
+                float(close_thr),
+                float(floor_gain),
+                int(hold_samps),
+                float(a_att),
+                float(a_rel),
+            ),
+            dtype=np.float64,
+        )
         wet = (dry * gain[np.newaxis, :]).astype(np.float32)
         return _blend(dry, wet, self.mix)
 

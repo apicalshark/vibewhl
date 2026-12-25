@@ -1,10 +1,10 @@
 """Session mixin: _SessionMixGraphMixin."""
 
+import os
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
-from vibewhl.assembly._session_freeze import track_freeze_fingerprint
 from vibewhl.assembly._session_mix_helpers import (
     accum_inplace_helper,
     accumulate_buffer_into,
@@ -20,11 +20,21 @@ from vibewhl.assembly._session_mix_helpers import (
     route_node_sends_helper,
     validate_sidechain_routes_helper,
 )
+from vibewhl.assembly._session_mix_waves import (
+    compute_bus_node_helper,
+    compute_track_node_helper,
+    execute_wave_jobs,
+    node_uses_dawdreamer,
+)
 from vibewhl.assembly._session_models import (
     ModulationRoute,
     SendRoute,
     SidechainRoute,
     Track,
+)
+from vibewhl.assembly._session_multiout import (
+    is_live_multiout_track,
+    try_render_and_route_multiout,
 )
 from vibewhl.assembly._session_variants import MixGraphCacheState
 from vibewhl.core.automation import (
@@ -117,7 +127,7 @@ class _SessionMixGraphMixin(_SessionMixinHost):
             mod_entries = self._collect_modulation_entries(
                 tl, post_master_fx=post_master_fx
             )
-        render_order = self._render_order(tl, entries=mod_entries)
+        render_waves = self._render_waves(tl, entries=mod_entries)
 
         # Validate sidechain targets/triggers up front.
         validate_sidechain_routes_helper(self)
@@ -393,379 +403,351 @@ class _SessionMixGraphMixin(_SessionMixinHost):
             )
             return aligned, post_fx, pre_fx_buf, pre_fader_aligned, post_fader_unpanned
 
-        # Process Tracks and Buses in unified cycle-checked DAG topological order.
-        for node_kind, node_name in render_order:
-            if node_kind == "track":
-                if node_name not in active_tracks:
+        def _compute_track_node(
+            node_name: str,
+            track: Track,
+            track_sends: dict[str, SendRoute],
+            has_synth_mod: bool,
+            cached_source: AudioBuffer | None,
+        ) -> tuple[Any, ...]:
+            return compute_track_node_helper(
+                self,
+                node_name=node_name,
+                track=track,
+                track_sends=track_sends,
+                has_synth_mod=has_synth_mod,
+                cached_source=cached_source,
+                validated_fingerprints=validated_fingerprints,
+                tl=tl,
+                total=total,
+                param_curves=param_curves,
+                apply_track_channel_strip=_apply_track_channel_strip,
+            )
+
+        def _compute_bus_node(
+            b_name: str, bus: Any, b_buf: AudioBuffer, bus_sends: dict[str, SendRoute]
+        ) -> tuple[AudioBuffer, AudioBuffer, AudioBuffer | None, AudioBuffer]:
+            return compute_bus_node_helper(
+                self,
+                b_name=b_name,
+                bus=bus,
+                b_buf=b_buf,
+                bus_sends=bus_sends,
+                tl=tl,
+                total=total,
+                param_curves=param_curves,
+                fx_curves=fx_curves,
+                sidechain_trigger_accum=sidechain_trigger_accum,
+                apply_fader_param=_apply_fader_param,
+                apply_width_only=_apply_width_only,
+                apply_width_pan=_apply_width_pan,
+                resolve_sidechain_trigger=_resolve_sidechain_trigger,
+            )
+
+        def _route_sends(
+            okind: str,
+            oname: str,
+            sends: dict[str, SendRoute],
+            main_b: AudioBuffer,
+            pre_f: AudioBuffer | None,
+            unp: AudioBuffer | None,
+            pre_fx: AudioBuffer | None,
+            is_aud: bool,
+        ) -> None:
+            route_node_sends_helper(
+                cast("Session", self),
+                owner_kind=okind,
+                owner_name=oname,
+                sends=sends,
+                main_buf=main_b,
+                pre_fader_buf=pre_f,
+                post_fader_unpanned=unp,
+                pre_fx_buf=pre_fx,
+                is_audible=is_aud,
+                active_buses=active_buses,
+                audible_buses=audible_buses,
+                bus_accum=bus_accum,
+                sidechain_trigger_accum_arr=sidechain_trigger_accum_arr,
+                sidechain_trigger_accum=sidechain_trigger_accum,
+                cur_bus_contributors=cache.cur_bus_contributors,
+                cur_sc_contributors=cache.cur_sc_contributors,
+                param_curves=param_curves,
+                total=total,
+            )
+
+        # Process Tracks and Buses in deterministic topological waves.
+        max_workers = max(1, min(os.cpu_count() or 1, 8))
+        executor: Any = None
+        try:
+            for wave in render_waves:
+                active_wave: list[tuple[str, str]] = []
+                for nk, nn in wave:
+                    if nk == "track":
+                        if nn in active_tracks:
+                            active_wave.append((nk, nn))
+                    elif nn in active_buses:
+                        active_wave.append((nk, nn))
+                    else:
+                        bus_accum.pop(nn, None)
+                if not active_wave:
                     continue
-                track = self.tracks[node_name]
-                _refresh_curves_for({("track", node_name)})
-                has_synth_mod = any(
-                    k == "track" and o == node_name and cat == "synth"
-                    for (k, o, cat, _) in param_curves
+                _refresh_curves_for(set(active_wave))
+
+                wave_meta: dict[tuple[str, str], Any] = {}
+                worker_jobs: list[tuple[tuple[str, str], Any]] = []
+                main_jobs: list[tuple[tuple[str, str], Any]] = []
+                for nk, nn in active_wave:
+                    if nk == "track":
+                        track = self.tracks[nn]
+                        t_sends = effective_sends_helper(
+                            param_curves, "track", nn, track.sends
+                        )
+                        if is_live_multiout_track(track):
+                            wave_meta[(nk, nn)] = ("multiout", track, t_sends)
+                            continue
+                        cached_t = cache.try_reuse_track(nn, param_curves, fx_curves)
+                        if cached_t is not None:
+                            wave_meta[(nk, nn)] = ("reused", track, t_sends, cached_t)
+                            continue
+                        has_smod = any(
+                            k == "track" and o == nn and cat == "synth"
+                            for (k, o, cat, _) in param_curves
+                        )
+                        wave_meta[(nk, nn)] = ("compute", track, t_sends)
+                        job = (
+                            (nk, nn),
+                            (
+                                _compute_track_node,
+                                nn,
+                                track,
+                                t_sends,
+                                has_smod,
+                                source_cache.get(nn),
+                            ),
+                        )
+                        if node_uses_dawdreamer(self, "track", nn, track):
+                            main_jobs.append(job)
+                        else:
+                            worker_jobs.append(job)
+                    else:
+                        bus = self.buses[nn]
+                        b_in = AudioBuffer._from_trusted(bus_accum.pop(nn))
+                        b_sends = effective_sends_helper(
+                            param_curves, "bus", nn, bus.sends
+                        )
+                        cached_b = cache.try_reuse_bus(nn, param_curves, fx_curves)
+                        if cached_b is not None:
+                            wave_meta[(nk, nn)] = ("reused", bus, b_sends, cached_b)
+                            continue
+                        wave_meta[(nk, nn)] = ("compute", bus, b_sends)
+                        b_job = ((nk, nn), (_compute_bus_node, nn, bus, b_in, b_sends))
+                        if node_uses_dawdreamer(self, "bus", nn, bus):
+                            main_jobs.append(b_job)
+                        else:
+                            worker_jobs.append(b_job)
+
+                computed, executor = execute_wave_jobs(
+                    worker_jobs, main_jobs, executor, max_workers
                 )
-                track_sends = effective_sends_helper(
-                    param_curves, "track", node_name, track.sends
-                )
-                from vibewhl.assembly._session_multiout import (
-                    try_render_and_route_multiout,
-                )
 
-                is_audible_mo = audible_tracks is None or node_name in audible_tracks
+                # Commit wave results deterministically in wave order on main thread.
+                for nk, nn in active_wave:
+                    meta = wave_meta[(nk, nn)]
+                    mode = meta[0]
+                    if nk == "track":
+                        track, track_sends = meta[1], meta[2]
+                        is_audible = audible_tracks is None or nn in audible_tracks
 
-                def _mo_strip(
-                    raw_b: AudioBuffer,
-                    _t: Track = track,
-                    _n: str = node_name,
-                    _s: dict[str, SendRoute] = track_sends,
-                ) -> tuple[
-                    AudioBuffer,
-                    AudioBuffer,
-                    AudioBuffer,
-                    AudioBuffer | None,
-                    AudioBuffer | None,
-                ]:
-                    return _apply_track_channel_strip(
-                        raw_b, _t, _n, _s, apply_offset=True
-                    )
+                        if mode == "multiout":
 
-                def _mo_sends(
-                    main_b: AudioBuffer,
-                    pre_f_b: AudioBuffer | None,
-                    unp_b: AudioBuffer | None,
-                    pre_fx_b: AudioBuffer,
-                    _n: str = node_name,
-                    _s: dict[str, SendRoute] = track_sends,
-                    _aud: bool = is_audible_mo,
-                ) -> None:
-                    route_node_sends_helper(
-                        cast("Session", self),
-                        owner_kind="track",
-                        owner_name=_n,
-                        sends=_s,
-                        main_buf=main_b,
-                        pre_fader_buf=pre_f_b,
-                        post_fader_unpanned=unp_b,
-                        pre_fx_buf=pre_fx_b.pad_or_trim(total),
-                        is_audible=_aud,
-                        active_buses=active_buses,
-                        audible_buses=audible_buses,
-                        bus_accum=bus_accum,
-                        sidechain_trigger_accum_arr=sidechain_trigger_accum_arr,
-                        sidechain_trigger_accum=sidechain_trigger_accum,
-                        cur_bus_contributors=cache.cur_bus_contributors,
-                        cur_sc_contributors=cache.cur_sc_contributors,
-                        param_curves=param_curves,
-                        total=total,
-                    )
+                            def _build_mo_callbacks(
+                                _t: Track,
+                                _n: str,
+                                _s: dict[str, SendRoute],
+                                _a: bool,
+                            ) -> tuple[Any, Any]:
+                                def _strip(
+                                    raw_b: AudioBuffer,
+                                ) -> tuple[
+                                    AudioBuffer,
+                                    AudioBuffer,
+                                    AudioBuffer,
+                                    AudioBuffer | None,
+                                    AudioBuffer | None,
+                                ]:
+                                    return _apply_track_channel_strip(
+                                        raw_b, _t, _n, _s, apply_offset=True
+                                    )
 
-                if try_render_and_route_multiout(
-                    cast("Session", self),
-                    track,
-                    node_name,
-                    tl,
-                    total,
-                    param_curves,
-                    audible_tracks=audible_tracks,
-                    active_buses=active_buses,
-                    audible_buses=audible_buses,
-                    tracks_to_master=tracks_to_master,
-                    bus_accum=bus_accum,
-                    mix_raw_arr=mix_raw_arr,
-                    rendered_post_fx=rendered_post_fx,
-                    rendered_stems=rendered_stems,
-                    accum_inplace=_accum_inplace,
-                    apply_channel_strip=_mo_strip,
-                    route_track_sends=_mo_sends,
-                ):
-                    cache.mark_changed("track", node_name)
-                    continue
+                                def _sends(
+                                    mb: AudioBuffer,
+                                    pf: AudioBuffer | None,
+                                    up: AudioBuffer | None,
+                                    pfx: AudioBuffer,
+                                ) -> None:
+                                    _route_sends(
+                                        "track",
+                                        _n,
+                                        _s,
+                                        mb,
+                                        pf,
+                                        up,
+                                        pfx.pad_or_trim(total),
+                                        _a,
+                                    )
 
-                cached_track = cache.try_reuse_track(node_name, param_curves, fx_curves)
-                reused_track = False
-                if cached_track is not None:
-                    aligned = cached_track["stem"]
-                    rendered_post_fx[node_name] = cached_track["post_fx"]
-                    pre_fader_aligned = cached_track["pre_fader"]
-                    post_fader_unpanned = cached_track["post_fader_unpanned"]
-                    if node_name in cache.base_source_cache:
-                        source_cache[node_name] = cache.base_source_cache[node_name]
-                    reused_track = True
+                                return _strip, _sends
 
-                if not reused_track:
-                    used_frozen_source = False
-                    used_frozen_fx = False
-                    if track.is_frozen and track.frozen_audio is not None:
-                        fs = track.freeze_state
-                        if fs is not None and fs.fingerprint is None:
-                            aligned = track.frozen_audio.pad_or_trim(total)
-                            used_frozen_source = True
-                            used_frozen_fx = fs.mode == "pre_fader"
-                            if not used_frozen_fx:
-                                source_cache[node_name] = aligned
-                        elif fs is not None:
-                            cached_fp_entry = (
-                                validated_fingerprints.get(node_name)
-                                if validated_fingerprints is not None
-                                else None
+                            _apply_mo_strip, _route_mo_sends = _build_mo_callbacks(
+                                track, nn, track_sends, is_audible
                             )
-                            if cached_fp_entry is not None and cached_fp_entry[0] == id(
-                                fs
+                            if try_render_and_route_multiout(
+                                cast("Session", self),
+                                track,
+                                nn,
+                                tl,
+                                total,
+                                param_curves,
+                                audible_tracks=audible_tracks,
+                                active_buses=active_buses,
+                                audible_buses=audible_buses,
+                                tracks_to_master=tracks_to_master,
+                                bus_accum=bus_accum,
+                                mix_raw_arr=mix_raw_arr,
+                                rendered_post_fx=rendered_post_fx,
+                                rendered_stems=rendered_stems,
+                                accum_inplace=_accum_inplace,
+                                apply_channel_strip=_apply_mo_strip,
+                                route_track_sends=_route_mo_sends,
                             ):
-                                cur_fp = cached_fp_entry[1]
-                            else:
-                                cur_fp = track_freeze_fingerprint(
-                                    cast("Session", self), track, fs.mode
-                                )
-                            if cur_fp == fs.fingerprint:
-                                aligned = track.frozen_audio.pad_or_trim(total)
-                                used_frozen_source = True
-                                used_frozen_fx = fs.mode == "pre_fader"
-                                if not used_frozen_fx:
-                                    source_cache[node_name] = aligned
-                            else:
+                                cache.mark_changed("track", nn)
+                                continue
+                        if mode == "reused":
+                            ct = meta[3]
+                            aligned = ct["stem"]
+                            rendered_post_fx[nn] = ct["post_fx"]
+                            pre_fader_aligned = ct["pre_fader"]
+                            post_fader_unpanned = ct["post_fader_unpanned"]
+                            if nn in cache.base_source_cache:
+                                source_cache[nn] = cache.base_source_cache[nn]
+                            pre_fx_for_sends = source_cache.get(nn)
+                        else:
+                            (
+                                aligned,
+                                post_fx,
+                                pre_fx_buf,
+                                pre_fader_aligned,
+                                post_fader_unpanned,
+                                new_src,
+                                clear_freeze,
+                            ) = computed[(nk, nn)]
+                            if clear_freeze:
                                 track.freeze_state = None
+                            if new_src is not None:
+                                source_cache[nn] = new_src
+                            rendered_post_fx[nn] = post_fx
+                            pre_fx_for_sends = pre_fx_buf.pad_or_trim(total)
+                            cache.mark_changed("track", nn)
+                        cache.record_track(
+                            nn,
+                            stem=aligned,
+                            post_fx=rendered_post_fx[nn],
+                            pre_fader=pre_fader_aligned,
+                            post_fader_unpanned=post_fader_unpanned,
+                        )
+                        if is_audible:
+                            rendered_stems[nn] = aligned
+                        _route_sends(
+                            "track",
+                            nn,
+                            track_sends,
+                            aligned,
+                            pre_fader_aligned,
+                            post_fader_unpanned,
+                            pre_fx_for_sends,
+                            is_audible,
+                        )
+                        if (
+                            track.bus != "master"
+                            and track.bus in self.buses
+                            and not self.buses[track.bus].is_aux
+                        ):
+                            if track.bus in active_buses and (
+                                is_audible
+                                or (
+                                    audible_buses is not None
+                                    and track.bus not in audible_buses
+                                )
+                            ):
+                                _accum_inplace(bus_accum[track.bus], aligned)
+                                cache.cur_bus_contributors[track.bus].add(("track", nn))
+                        elif track.bus == "master":
+                            if nn in tracks_to_master:
+                                _accum_inplace(mix_raw_arr, aligned)
                         else:
-                            track.freeze_state = None
-                    if not used_frozen_source:
-                        if node_name in source_cache and not has_synth_mod:
-                            aligned = source_cache[node_name]
+                            target_bus = self.buses.get(track.bus)
+                            if target_bus is None:
+                                raise ValueError(
+                                    f"Track '{nn}' routes to unknown Bus '{track.bus}'."
+                                )
+                            if target_bus.is_aux:
+                                raise ValueError(
+                                    f"Track '{nn}' cannot route main output to Aux bus '{track.bus}'."
+                                )
+                            if track.bus in active_buses:
+                                _accum_inplace(bus_accum[track.bus], aligned)
+                                cache.cur_bus_contributors[track.bus].add(("track", nn))
+                    else:
+                        bus, bus_sends = meta[1], meta[2]
+                        b_is_audible = audible_buses is None or nn in audible_buses
+                        if mode == "reused":
+                            cb = meta[3]
+                            b_buf = cb["buf"]
+                            bus_pre_fader = cb["pre_fader"]
+                            bus_post_fader_unpanned = cb["post_fader_unpanned"]
+                            bus_pre_fx = cb.get("pre_fx")
                         else:
-                            aligned = self._assemble_track_source(
-                                track, tl, total, param_curves
-                            )
-                            if not has_synth_mod:
-                                source_cache[node_name] = aligned
-                    (
-                        aligned,
-                        rendered_post_fx[node_name],
-                        pre_fx_buf,
-                        pre_fader_aligned,
-                        post_fader_unpanned,
-                    ) = _apply_track_channel_strip(
-                        aligned,
-                        track,
-                        node_name,
-                        track_sends,
-                        used_frozen_fx=used_frozen_fx,
-                    )
-                    cache.mark_changed("track", node_name)
-
-                cache.record_track(
-                    node_name,
-                    stem=aligned,
-                    post_fx=rendered_post_fx[node_name],
-                    pre_fader=pre_fader_aligned,
-                    post_fader_unpanned=post_fader_unpanned,
-                )
-
-                is_audible = audible_tracks is None or node_name in audible_tracks
-                if is_audible:
-                    rendered_stems[node_name] = aligned
-
-                route_node_sends_helper(
-                    cast("Session", self),
-                    owner_kind="track",
-                    owner_name=node_name,
-                    sends=track_sends,
-                    main_buf=aligned,
-                    pre_fader_buf=pre_fader_aligned,
-                    post_fader_unpanned=post_fader_unpanned,
-                    pre_fx_buf=source_cache.get(node_name)
-                    if reused_track
-                    else pre_fx_buf.pad_or_trim(total),
-                    is_audible=is_audible,
-                    active_buses=active_buses,
-                    audible_buses=audible_buses,
-                    bus_accum=bus_accum,
-                    sidechain_trigger_accum_arr=sidechain_trigger_accum_arr,
-                    sidechain_trigger_accum=sidechain_trigger_accum,
-                    cur_bus_contributors=cache.cur_bus_contributors,
-                    cur_sc_contributors=cache.cur_sc_contributors,
-                    param_curves=param_curves,
-                    total=total,
-                )
-
-                if (
-                    track.bus != "master"
-                    and track.bus in self.buses
-                    and not self.buses[track.bus].is_aux
-                ):
-                    if track.bus in active_buses and (
-                        is_audible
-                        or (
-                            audible_buses is not None and track.bus not in audible_buses
+                            (
+                                b_buf,
+                                bus_pre_fader,
+                                bus_post_fader_unpanned,
+                                bus_pre_fx,
+                            ) = computed[(nk, nn)]
+                            cache.mark_changed("bus", nn)
+                        cache.record_bus(
+                            nn,
+                            buf=b_buf,
+                            pre_fader=bus_pre_fader,
+                            post_fader_unpanned=bus_post_fader_unpanned,
+                            pre_fx=bus_pre_fx,
                         )
-                    ):
-                        _accum_inplace(bus_accum[track.bus], aligned)
-                        cache.cur_bus_contributors[track.bus].add(("track", node_name))
-                elif track.bus == "master":
-                    if node_name in tracks_to_master:
-                        _accum_inplace(mix_raw_arr, aligned)
-                else:
-                    target_bus = self.buses.get(track.bus)
-                    if target_bus is None:
-                        raise ValueError(
-                            f"Track '{node_name}' routes to unknown Bus '{track.bus}'."
-                        )
-                    if target_bus.is_aux:
-                        raise ValueError(
-                            f"Track '{node_name}' cannot route main output to Aux bus '{track.bus}'."
-                        )
-                    if track.bus in active_buses:
-                        _accum_inplace(bus_accum[track.bus], aligned)
-                        cache.cur_bus_contributors[track.bus].add(("track", node_name))
-            else:
-                b_name = node_name
-                bus = self.buses[b_name]
-                b_buf = AudioBuffer._from_trusted(bus_accum.pop(b_name))
-                if b_name not in active_buses:
-                    continue
-                b_is_audible = audible_buses is None or b_name in audible_buses
-                _refresh_curves_for({("bus", b_name)})
-                bus_sends = effective_sends_helper(
-                    param_curves, "bus", b_name, bus.sends
-                )
-
-                cached_bus = cache.try_reuse_bus(b_name, param_curves, fx_curves)
-                reused_bus = False
-                bus_pre_fx: AudioBuffer | None = None
-                if cached_bus is not None:
-                    b_buf = cached_bus["buf"]
-                    bus_pre_fader = cached_bus["pre_fader"]
-                    bus_post_fader_unpanned = cached_bus["post_fader_unpanned"]
-                    bus_pre_fx = cached_bus.get("pre_fx")
-                    reused_bus = True
-
-                if not reused_bus:
-                    # Bus strip aligned with Track: trim_db -> FX -> phase_invert -> pre-fader tap -> fader_db -> width/pan -> volume automation.
-                    b_buf = apply_trim_param_helper(
-                        b_buf, param_curves, "bus", b_name, bus.trim_db
-                    )
-                    bus_pre_fx = b_buf
-                    if bus.fx is not None:
-                        b_sc = sidechain_trigger_accum.get(
-                            f"bus:{b_name}"
-                        ) or sidechain_trigger_accum.get(b_name)
-                        b_buf = bus.fx.process(
-                            b_buf,
-                            param_curves=self._fx_curves_for(fx_curves, "bus", b_name),
-                            timeline=tl,
-                            sidechain_trigger=b_sc,
-                        ).pad_or_trim(total)
-                    if bus.phase_invert:
-                        b_buf = AudioBuffer(-b_buf.data)
-                    bus_pre_fader = b_buf
-                    bus_needs_unpanned_post_fader = any(
-                        (not s.pre_fader)
-                        and (
-                            s.pan is not None
-                            or lookup_send_curve(
-                                param_curves, "bus", b_name, "send_pan", s.target
-                            )
-                            is not None
-                        )
-                        for s in bus_sends.values()
-                    )
-                    b_faded = _apply_fader_param(b_buf, "bus", b_name, bus.fader_db)
-                    bus_post_fader_unpanned = None
-                    if bus_needs_unpanned_post_fader:
-                        bus_post_fader_unpanned = _apply_width_only(
-                            b_faded,
+                        rendered_buses[nn] = b_buf
+                        _route_sends(
                             "bus",
-                            b_name,
-                            bus.width,
-                            width_automation=bus.width_automation,
-                        )
-                    b_buf = _apply_width_pan(
-                        b_faded,
-                        "bus",
-                        b_name,
-                        bus.width,
-                        bus.pan,
-                        pan_automation=bus.pan_automation,
-                        width_automation=bus.width_automation,
-                        pan_mode=bus.pan_mode,
-                        pan_law=bus.pan_law,
-                        pan_l=bus.pan_l,
-                        pan_r=bus.pan_r,
-                    )
-                    if bus.volume_automation is not None:
-                        b_buf = apply_volume_automation(
-                            b_buf, bus.volume_automation, tl
-                        )
-                        if bus_post_fader_unpanned is not None:
-                            bus_post_fader_unpanned = apply_volume_automation(
-                                bus_post_fader_unpanned, bus.volume_automation, tl
-                            )
-                    b_mute_curve = param_curves.get(("bus", b_name, "mute", None))
-                    b_buf = apply_mute_gate_helper(
-                        b_buf, bus.mute_automation, b_mute_curve, tl, total
-                    )
-                    if bus_post_fader_unpanned is not None:
-                        bus_post_fader_unpanned = apply_mute_gate_helper(
-                            bus_post_fader_unpanned,
-                            bus.mute_automation,
-                            b_mute_curve,
-                            tl,
-                            total,
-                        )
-
-                    b_buf, _, bus_post_fader_unpanned = (
-                        apply_node_sidechains_and_delay_helper(
-                            self,
-                            "bus",
-                            b_name,
+                            nn,
+                            bus_sends,
                             b_buf,
+                            bus_pre_fader,
                             bus_post_fader_unpanned,
-                            bus.delay_ms,
-                            _resolve_sidechain_trigger,
-                            total,
+                            bus_pre_fx,
+                            b_is_audible,
                         )
-                    )
-                    cache.mark_changed("bus", b_name)
-
-                cache.record_bus(
-                    b_name,
-                    buf=b_buf,
-                    pre_fader=bus_pre_fader,
-                    post_fader_unpanned=bus_post_fader_unpanned,
-                    pre_fx=bus_pre_fx,
-                )
-
-                rendered_buses[b_name] = b_buf
-
-                route_node_sends_helper(
-                    cast("Session", self),
-                    owner_kind="bus",
-                    owner_name=b_name,
-                    sends=bus_sends,
-                    main_buf=b_buf,
-                    pre_fader_buf=bus_pre_fader,
-                    post_fader_unpanned=bus_post_fader_unpanned,
-                    pre_fx_buf=bus_pre_fx,
-                    is_audible=b_is_audible,
-                    active_buses=active_buses,
-                    audible_buses=audible_buses,
-                    bus_accum=bus_accum,
-                    sidechain_trigger_accum_arr=sidechain_trigger_accum_arr,
-                    sidechain_trigger_accum=sidechain_trigger_accum,
-                    cur_bus_contributors=cache.cur_bus_contributors,
-                    cur_sc_contributors=cache.cur_sc_contributors,
-                    param_curves=param_curves,
-                    total=total,
-                )
-
-                out_target = bus.output_bus
-                if out_target is None or out_target == "master":
-                    if b_name in buses_to_master:
-                        _accum_inplace(mix_raw_arr, b_buf)
-                elif out_target in active_buses and (
-                    b_is_audible
-                    or (audible_buses is not None and out_target not in audible_buses)
-                ):
-                    _accum_inplace(bus_accum[out_target], b_buf)
-                    cache.cur_bus_contributors[out_target].add(("bus", b_name))
+                        out_target = bus.output_bus
+                        if out_target is None or out_target == "master":
+                            if nn in buses_to_master:
+                                _accum_inplace(mix_raw_arr, b_buf)
+                        elif out_target in active_buses and (
+                            b_is_audible
+                            or (
+                                audible_buses is not None
+                                and out_target not in audible_buses
+                            )
+                        ):
+                            _accum_inplace(bus_accum[out_target], b_buf)
+                            cache.cur_bus_contributors[out_target].add(("bus", nn))
+        finally:
+            if executor is not None:
+                executor.shutdown(wait=True)
 
         # 5a. Refresh master/post_master curves and apply optional Pre-Master Bus FX
         mix_raw = AudioBuffer._from_trusted(mix_raw_arr)

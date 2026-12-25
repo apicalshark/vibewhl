@@ -99,13 +99,44 @@ def _extract_literal_choices(tp: Any) -> list[Any] | None:
     return None
 
 
+_SIG_CACHE: dict[Any, inspect.Signature | None] = {}
+_HINTS_CACHE: dict[Any, dict[str, Any]] = {}
+
+
+def _cached_signature(fn: Any) -> inspect.Signature | None:
+    try:
+        if fn in _SIG_CACHE:
+            return _SIG_CACHE[fn]
+    except TypeError:
+        try:
+            return inspect.signature(fn)
+        except (TypeError, ValueError):
+            return None
+    try:
+        sig: inspect.Signature | None = inspect.signature(fn)
+    except (TypeError, ValueError):
+        sig = None
+    _SIG_CACHE[fn] = sig
+    return sig
+
+
 def _resolve_hints(fn: Any, sig: inspect.Signature) -> dict[str, Any]:
+    try:
+        if fn in _HINTS_CACHE:
+            return _HINTS_CACHE[fn]
+    except TypeError:
+        cacheable = False
+    else:
+        cacheable = True
     unwrapped = inspect.unwrap(fn)
     if inspect.isclass(unwrapped) and not is_dataclass(unwrapped):
         unwrapped = inspect.unwrap(unwrapped.__init__)
     target = unwrapped
     with contextlib.suppress(NameError, TypeError, AttributeError, ValueError):
-        return get_type_hints(target, include_extras=True)
+        resolved = get_type_hints(target, include_extras=True)
+        if cacheable:
+            _HINTS_CACHE[fn] = resolved
+        return resolved
     # Fallback: resolve individual parameter annotations so one unresolvable
     # TYPE_CHECKING forward ref does not drop Param metadata on sibling params.
     hints: dict[str, Any] = {}
@@ -136,6 +167,8 @@ def _resolve_hints(fn: Any, sig: inspect.Signature) -> dict[str, Any]:
             NameError, TypeError, AttributeError, SyntaxError, ValueError
         ):
             hints[name] = eval(raw, globs, localns)
+    if cacheable:
+        _HINTS_CACHE[fn] = hints
     return hints
 
 
@@ -148,9 +181,8 @@ def param_meta(
 ) -> list[dict[str, Any]]:
     """Extract structured parameter metadata from signatures, ``Param`` annotations, and ``ParameterSpec`` maps."""
     out: list[dict[str, Any]] = []
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
+    sig = _cached_signature(fn)
+    if sig is None:
         return out
     hints = _resolve_hints(fn, sig)
     spec_map = dict(specs or {})
@@ -262,10 +294,9 @@ _param_meta = param_meta
 def _derive_capabilities(render_fn: Any | None) -> dict[str, bool]:
     params: set[str] = set()
     if render_fn is not None:
-        try:
-            params = set(inspect.signature(render_fn).parameters)
-        except (TypeError, ValueError):
-            params = set()
+        sig = _cached_signature(render_fn)
+        if sig is not None:
+            params = set(sig.parameters)
     return {
         "cc_events": "cc_events" in params,
         "pitch_bends": "pitch_bends" in params,

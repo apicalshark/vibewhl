@@ -1233,13 +1233,16 @@ class CombWeaveSynth(_AquanodeBaseSynth):
             freqs, amps = self._partial_freqs_and_amps(hz)
             if freqs.size == 0:
                 continue
-            t = np.arange(voice_n, dtype=np.float64) / float(SAMPLE_RATE)
-            bank_l = np.zeros(voice_n, dtype=np.float64)
-            bank_r = np.zeros(voice_n, dtype=np.float64)
-            for f_p, a_p in zip(freqs, amps, strict=True):
-                bank_l += a_p * np.sin(2.0 * np.pi * (f_p * detune_dn) * t)
-                bank_r += a_p * np.sin(2.0 * np.pi * (f_p * detune_up) * t + 0.4)
+            from vibewhl.core.dsp import synth_stereo_detuned_bank
 
+            bank = synth_stereo_detuned_bank(
+                voice_n,
+                freqs * detune_dn,
+                freqs * detune_up,
+                amps,
+                np.zeros(freqs.size, dtype=np.float64),
+                np.full(freqs.size, 0.4, dtype=np.float64),
+            )
             env = _adsr(
                 voice_n,
                 gate_samp,
@@ -1247,11 +1250,11 @@ class CombWeaveSynth(_AquanodeBaseSynth):
                 self.decay_s,
                 self.sustain,
                 self.release_s,
-            ).astype(np.float64)
-            scale = self.output_gain * (0.4 + 0.6 * vel) * 2.2
-            stereo_v = np.stack(
-                [bank_l * env * scale, bank_r * env * scale], axis=0
-            ).astype(np.float32)
+            )
+            scale = np.float32(self.output_gain * (0.4 + 0.6 * vel) * 2.2)
+            stereo_v = (bank * (env * scale)[np.newaxis, :]).astype(
+                np.float32, copy=False
+            )
             _mix_voice(out, stereo_v, start_idx)
 
         return self._finalize(out, cc_events, tl, total_samples)

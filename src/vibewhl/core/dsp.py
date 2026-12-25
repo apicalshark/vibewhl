@@ -99,7 +99,10 @@ __all__ = [
     "adsr_envelope",
     "apply_pitch_bend_resample",
     "asymmetric_smooth_axis1",
+    "damped_fdn_comb_1d",
+    "feedback_comb_1d",
     "flush_subnormals",
+    "istft_stereo_f32",
     "measure_true_peak_dbtp",
     "normalize_stereo_array",
     "oversample_pad_length",
@@ -110,6 +113,12 @@ __all__ = [
     "safe_lfilter",
     "safe_sosfilt",
     "safe_sosfiltfilt",
+    "schroeder_allpass_1d",
+    "stft_stereo_f32",
+    "synth_decaying_modal_bank",
+    "synth_harmonic_series_from_phase",
+    "synth_organ_speech_bank",
+    "synth_stereo_detuned_bank",
     "time_stretch",
     "timevarying_biquad_run",
     "validate_oversample",
@@ -1081,3 +1090,522 @@ def adsr_envelope(
             lin = np.linspace(1.0, 0.0, seg_n, dtype=np.float32)
             env[gate_end:r_end] = rel_start_val * (lin * np.sqrt(lin))
     return env
+
+
+def feedback_comb_1d(
+    x: np.ndarray,
+    delay_samples: int,
+    feedback: float,
+    feedforward: float = 0.0,
+) -> np.ndarray:
+    """Vectorized O(N) feedback/feedforward comb filter: y[n] = x[n] + ff*x[n-D] + fb*y[n-D]."""
+    arr = np.asarray(x, dtype=np.float64).reshape(-1)
+    n = arr.size
+    if n == 0:
+        return np.zeros(0, dtype=np.float32)
+    d = max(1, int(delay_samples))
+    fb = float(np.clip(feedback, -0.95, 0.95))
+    ff = float(np.clip(feedforward, -1.0, 1.0))
+
+    if d <= 8:
+        from scipy.signal import lfilter
+
+        b = np.zeros(d + 1, dtype=np.float64)
+        a = np.zeros(d + 1, dtype=np.float64)
+        b[0] = 1.0
+        b[d] = ff
+        a[0] = 1.0
+        a[d] = -fb
+        y = lfilter(b, a, arr)
+        return flush_subnormals(y).astype(np.float32)
+
+    y = arr.copy()
+    if ff != 0.0 and d < n:
+        y[d:] += ff * arr[:-d]
+    if fb != 0.0 and d < n:
+        for k in range(d, n, d):
+            end = min(k + d, n)
+            m = end - k
+            y[k:end] += fb * y[k - d : k - d + m]
+    return flush_subnormals(y).astype(np.float32)
+
+
+def schroeder_allpass_1d(
+    x: np.ndarray,
+    delay_samples: int,
+    gain: float,
+) -> np.ndarray:
+    """Vectorized O(N) Schroeder allpass filter: y[n] = -g*x[n] + x[n-D] + g*y[n-D]."""
+    arr = np.asarray(x, dtype=np.float64).reshape(-1)
+    n = arr.size
+    if n == 0:
+        return np.zeros(0, dtype=np.float32)
+    d = max(1, int(delay_samples))
+    g = float(np.clip(gain, -0.95, 0.95))
+
+    if d <= 8:
+        from scipy.signal import lfilter
+
+        b = np.zeros(d + 1, dtype=np.float64)
+        a = np.zeros(d + 1, dtype=np.float64)
+        b[0] = -g
+        b[d] = 1.0
+        a[0] = 1.0
+        a[d] = -g
+        y = lfilter(b, a, arr)
+        return flush_subnormals(y).astype(np.float32)
+
+    y = -g * arr
+    if d < n:
+        y[d:] += arr[:-d]
+        if g != 0.0:
+            for k in range(d, n, d):
+                end = min(k + d, n)
+                m = end - k
+                y[k:end] += g * y[k - d : k - d + m]
+    return flush_subnormals(y).astype(np.float32)
+
+
+def damped_fdn_comb_1d(
+    x: np.ndarray,
+    delay_samples: int,
+    feedback: float,
+    damp_a: float,
+) -> np.ndarray:
+    """Vectorized O(N) 1-pole damped FDN comb: (1 - a*z^-1)y = (1 - a*z^-1)x + g*(1-a)*z^-D*y."""
+    from scipy.signal import lfilter
+
+    arr = np.asarray(x, dtype=np.float64).reshape(-1)
+    n = arr.size
+    if n == 0:
+        return np.zeros(0, dtype=np.float64)
+    d = max(1, int(delay_samples))
+    g = float(np.clip(feedback, 0.0, 0.9999))
+    a = float(np.clip(damp_a, 0.0, 0.999999))
+
+    if d <= 8:
+        a_poly = np.zeros(d + 2, dtype=np.float64)
+        a_poly[0] = 1.0
+        a_poly[1] = -a
+        a_poly[d] -= g * (1.0 - a)
+        b_poly = np.array([1.0, -a], dtype=np.float64)
+        return flush_subnormals(lfilter(b_poly, a_poly, arr))
+
+    y = arr.copy()
+    if n <= d or g == 0.0:
+        return flush_subnormals(y)
+
+    b_lp = np.array([1.0 - a], dtype=np.float64)
+    a_lp = np.array([1.0, -a], dtype=np.float64)
+    zi = np.zeros(1, dtype=np.float64)
+    lp_prev, zi = lfilter(b_lp, a_lp, y[:d], zi=zi)
+
+    for k in range(d, n, d):
+        end = min(k + d, n)
+        m = end - k
+        y[k:end] += g * lp_prev[:m]
+        if end < n:
+            lp_prev, zi = lfilter(b_lp, a_lp, y[k:end], zi=zi)
+    return flush_subnormals(y)
+
+
+def stft_stereo_f32(
+    x: np.ndarray,
+    n_fft: int = 1024,
+    hop: int = 256,
+    *,
+    chunk_frames: int = 256,
+) -> tuple[np.ndarray, int]:
+    """Chunked float32/complex64 stereo STFT ``(2, n_frames, n_bins)`` with Hann window."""
+    from scipy import fft as sp_fft
+
+    arr = np.asarray(x, dtype=np.float32)
+    n = arr.shape[1]
+    fft = min(int(n_fft), max(64, 1 << int(math.log2(max(64, n)))))
+    h = min(int(hop), max(16, fft // 4))
+    pad = fft // 2
+    padded = np.pad(arr, ((0, 0), (pad, pad)))
+    n_frames = max(1, 1 + (padded.shape[1] - fft) // h)
+    need = (n_frames - 1) * h + fft
+    if padded.shape[1] < need:
+        padded = np.pad(padded, ((0, 0), (0, need - padded.shape[1])))
+    win = np.hanning(fft).astype(np.float32)
+    n_bins = fft // 2 + 1
+    spec = np.empty((2, n_frames, n_bins), dtype=np.complex64)
+    frames_view = np.lib.stride_tricks.sliding_window_view(padded, fft, axis=1)[
+        :, ::h, :
+    ]
+    step = max(1, int(chunk_frames))
+    for start in range(0, n_frames, step):
+        end = min(start + step, n_frames)
+        windowed = frames_view[:, start:end, :] * win
+        spec[:, start:end, :] = sp_fft.rfft(windowed, axis=-1)
+    return spec, fft
+
+
+def istft_stereo_f32(
+    spec: np.ndarray,
+    n_samples: int,
+    fft: int,
+    hop: int = 256,
+    *,
+    chunk_frames: int = 256,
+) -> np.ndarray:
+    """Chunked float32/complex64 stereo ISTFT reconstruction ``(2, n_samples)`` via COLA."""
+    from scipy import fft as sp_fft
+
+    spec_c64 = np.asarray(spec, dtype=np.complex64)
+    h = min(int(hop), max(16, fft // 4))
+    pad = fft // 2
+    n_frames = spec_c64.shape[1]
+    total = (n_frames - 1) * h + fft
+    win = np.hanning(fft).astype(np.float32)
+    win2 = win * win
+    out = np.zeros((2, total), dtype=np.float32)
+    norm = np.zeros(total, dtype=np.float32)
+
+    step = max(1, int(chunk_frames))
+    if fft % h == 0:
+        n_phases = fft // h
+        for p in range(n_phases):
+            cnt = (n_frames - p + n_phases - 1) // n_phases
+            if cnt > 0:
+                s0 = p * h
+                norm_view = norm[s0 : s0 + cnt * fft].reshape(cnt, fft)
+                norm_view += win2
+        for start in range(0, n_frames, step):
+            end = min(start + step, n_frames)
+            frames = sp_fft.irfft(spec_c64[:, start:end, :], n=fft, axis=-1)
+            frames *= win
+            m_chunk = end - start
+            for p in range(min(n_phases, m_chunk)):
+                sub = frames[:, p::n_phases, :]
+                cnt = sub.shape[1]
+                s0 = (start + p) * h
+                out_view = out[:, s0 : s0 + cnt * fft].reshape(2, cnt, fft)
+                out_view += sub
+    else:
+        for start in range(0, n_frames, step):
+            end = min(start + step, n_frames)
+            frames = sp_fft.irfft(spec_c64[:, start:end, :], n=fft, axis=-1)
+            frames *= win
+            for j in range(end - start):
+                s = (start + j) * h
+                out[:, s : s + fft] += frames[:, j, :]
+                norm[s : s + fft] += win2
+
+    np.maximum(norm, np.float32(1e-8), out=norm)
+    out /= norm[np.newaxis, :]
+    cropped = out[:, pad : pad + n_samples]
+    if cropped.shape[1] < n_samples:
+        cropped = np.pad(cropped, ((0, 0), (0, n_samples - cropped.shape[1])))
+    return np.ascontiguousarray(cropped, dtype=np.float32)
+
+
+def _decaying_modal_bank_kernel(
+    n_samples: int,
+    freqs_hz: np.ndarray,
+    amps: np.ndarray,
+    decays_s: np.ndarray,
+    phases: np.ndarray,
+    sample_rate: float,
+) -> np.ndarray:
+    out = np.zeros(n_samples, dtype=np.float32)
+    n_partials = freqs_hz.shape[0]
+    two_pi_sr = 2.0 * np.pi / sample_rate
+    inv_sr = 1.0 / sample_rate
+    for p in range(n_partials):
+        a0 = amps[p]
+        if a0 == 0.0:
+            continue
+        w = freqs_hz[p] * two_pi_sr
+        ph0 = phases[p]
+        dec = decays_s[p]
+        if dec > 0.0:
+            step = np.exp(-inv_sr / dec)
+            r_re = np.cos(w) * step
+            r_im = np.sin(w) * step
+            c_re = a0 * np.cos(ph0)
+            c_im = a0 * np.sin(ph0)
+            for i in range(n_samples):
+                out[i] += np.float32(c_im)
+                n_re = c_re * r_re - c_im * r_im
+                n_im = c_re * r_im + c_im * r_re
+                c_re = n_re
+                c_im = n_im
+        else:
+            r_re = np.cos(w)
+            r_im = np.sin(w)
+            c_re = np.cos(ph0)
+            c_im = np.sin(ph0)
+            for i in range(n_samples):
+                out[i] += np.float32(a0 * c_im)
+                n_re = c_re * r_re - c_im * r_im
+                n_im = c_re * r_im + c_im * r_re
+                c_re = n_re
+                c_im = n_im
+                if (i & 4095) == 4095:
+                    inv_m = 1.0 / np.sqrt(c_re * c_re + c_im * c_im)
+                    c_re *= inv_m
+                    c_im *= inv_m
+    return out
+
+
+def synth_decaying_modal_bank(
+    n_samples: int,
+    freqs_hz: np.ndarray,
+    amps: np.ndarray,
+    decays_s: np.ndarray,
+    phases: np.ndarray,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Synthesize sum of exponentially decaying sinusoids via float64 phasor recurrence -> float32."""
+    n = max(0, int(n_samples))
+    if n == 0 or freqs_hz.size == 0:
+        return np.zeros(n, dtype=np.float32)
+    f64 = np.ascontiguousarray(freqs_hz, dtype=np.float64)
+    a64 = np.ascontiguousarray(amps, dtype=np.float64)
+    d64 = np.ascontiguousarray(decays_s, dtype=np.float64)
+    p64 = np.ascontiguousarray(phases, dtype=np.float64)
+    kernel = _get_jit_kernel(_decaying_modal_bank_kernel)
+    if kernel is _decaying_modal_bank_kernel:
+        # Vectorized NumPy fallback when Numba is unavailable
+        t = np.arange(n, dtype=np.float64) / float(sample_rate)
+        acc = np.zeros(n, dtype=np.float64)
+        for p in range(f64.size):
+            env = np.exp(-t / d64[p]) if d64[p] > 0.0 else 1.0
+            acc += a64[p] * env * np.sin(2.0 * np.pi * f64[p] * t + p64[p])
+        return acc.astype(np.float32)
+    return np.asarray(
+        kernel(n, f64, a64, d64, p64, float(sample_rate)), dtype=np.float32
+    )
+
+
+def _organ_speech_bank_kernel(
+    n_samples: int,
+    freqs_hz: np.ndarray,
+    amps: np.ndarray,
+    tau_attack_s: np.ndarray,
+    chiff_gain: np.ndarray,
+    phases: np.ndarray,
+    chiff_tau_s: float,
+    sample_rate: float,
+) -> np.ndarray:
+    out = np.zeros(n_samples, dtype=np.float32)
+    n_partials = freqs_hz.shape[0]
+    two_pi_sr = 2.0 * np.pi / sample_rate
+    inv_sr = 1.0 / sample_rate
+    chiff_step = np.exp(-inv_sr / chiff_tau_s) if chiff_tau_s > 0.0 else 0.0
+
+    for p in range(n_partials):
+        a0 = amps[p]
+        if a0 == 0.0:
+            continue
+        w = freqs_hz[p] * two_pi_sr
+        ph0 = phases[p]
+        r_re = np.cos(w)
+        r_im = np.sin(w)
+        c_re = np.cos(ph0)
+        c_im = np.sin(ph0)
+        tau = tau_attack_s[p]
+        cg = chiff_gain[p]
+        if tau > 0.0:
+            att_step = np.exp(-inv_sr / tau)
+            att_rem = 1.0
+            if cg != 0.0:
+                ch_env = 1.0
+                for i in range(n_samples):
+                    env = a0 * (1.0 - att_rem) * (1.0 + cg * ch_env)
+                    out[i] += np.float32(env * c_im)
+                    att_rem *= att_step
+                    ch_env *= chiff_step
+                    n_re = c_re * r_re - c_im * r_im
+                    n_im = c_re * r_im + c_im * r_re
+                    c_re = n_re
+                    c_im = n_im
+                    if (i & 4095) == 4095:
+                        inv_m = 1.0 / np.sqrt(c_re * c_re + c_im * c_im)
+                        c_re *= inv_m
+                        c_im *= inv_m
+            else:
+                for i in range(n_samples):
+                    env = a0 * (1.0 - att_rem)
+                    out[i] += np.float32(env * c_im)
+                    att_rem *= att_step
+                    n_re = c_re * r_re - c_im * r_im
+                    n_im = c_re * r_im + c_im * r_re
+                    c_re = n_re
+                    c_im = n_im
+                    if (i & 4095) == 4095:
+                        inv_m = 1.0 / np.sqrt(c_re * c_re + c_im * c_im)
+                        c_re *= inv_m
+                        c_im *= inv_m
+        else:
+            for i in range(n_samples):
+                out[i] += np.float32(a0 * c_im)
+                n_re = c_re * r_re - c_im * r_im
+                n_im = c_re * r_im + c_im * r_re
+                c_re = n_re
+                c_im = n_im
+                if (i & 4095) == 4095:
+                    inv_m = 1.0 / np.sqrt(c_re * c_re + c_im * c_im)
+                    c_re *= inv_m
+                    c_im *= inv_m
+    return out
+
+
+def synth_organ_speech_bank(
+    n_samples: int,
+    freqs_hz: np.ndarray,
+    amps: np.ndarray,
+    tau_attack_s: np.ndarray,
+    chiff_gain: np.ndarray,
+    phases: np.ndarray,
+    *,
+    chiff_tau_s: float = 0.028,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Synthesize additive organ pipe partials with speech attack and chiff envelopes -> float32."""
+    n = max(0, int(n_samples))
+    if n == 0 or freqs_hz.size == 0:
+        return np.zeros(n, dtype=np.float32)
+    f64 = np.ascontiguousarray(freqs_hz, dtype=np.float64)
+    a64 = np.ascontiguousarray(amps, dtype=np.float64)
+    t64 = np.ascontiguousarray(tau_attack_s, dtype=np.float64)
+    c64 = np.ascontiguousarray(chiff_gain, dtype=np.float64)
+    p64 = np.ascontiguousarray(phases, dtype=np.float64)
+    kernel = _get_jit_kernel(_organ_speech_bank_kernel)
+    if kernel is _organ_speech_bank_kernel:
+        t = np.arange(n, dtype=np.float64) / float(sample_rate)
+        chiff_curve = np.exp(-t / float(chiff_tau_s))
+        acc = np.zeros(n, dtype=np.float64)
+        for p in range(f64.size):
+            env = a64[p]
+            if t64[p] > 0.0:
+                env = env * (1.0 - np.exp(-t / t64[p]))
+            if c64[p] != 0.0:
+                env = env * (1.0 + c64[p] * chiff_curve)
+            acc += env * np.sin(2.0 * np.pi * f64[p] * t + p64[p])
+        return acc.astype(np.float32)
+    return np.asarray(
+        kernel(n, f64, a64, t64, c64, p64, float(chiff_tau_s), float(sample_rate)),
+        dtype=np.float32,
+    )
+
+
+def _stereo_detuned_bank_kernel(
+    n_samples: int,
+    freqs_l: np.ndarray,
+    freqs_r: np.ndarray,
+    amps: np.ndarray,
+    phases_l: np.ndarray,
+    phases_r: np.ndarray,
+    sample_rate: float,
+) -> np.ndarray:
+    out = np.zeros((2, n_samples), dtype=np.float32)
+    n_partials = freqs_l.shape[0]
+    two_pi_sr = 2.0 * np.pi / sample_rate
+    for p in range(n_partials):
+        a0 = amps[p]
+        if a0 == 0.0:
+            continue
+        wl = freqs_l[p] * two_pi_sr
+        wr = freqs_r[p] * two_pi_sr
+        rl_re = np.cos(wl)
+        rl_im = np.sin(wl)
+        rr_re = np.cos(wr)
+        rr_im = np.sin(wr)
+        cl_re = np.cos(phases_l[p])
+        cl_im = np.sin(phases_l[p])
+        cr_re = np.cos(phases_r[p])
+        cr_im = np.sin(phases_r[p])
+        for i in range(n_samples):
+            out[0, i] += np.float32(a0 * cl_im)
+            out[1, i] += np.float32(a0 * cr_im)
+            nl_re = cl_re * rl_re - cl_im * rl_im
+            nl_im = cl_re * rl_im + cl_im * rl_re
+            cl_re = nl_re
+            cl_im = nl_im
+            nr_re = cr_re * rr_re - cr_im * rr_im
+            nr_im = cr_re * rr_im + cr_im * rr_re
+            cr_re = nr_re
+            cr_im = nr_im
+            if (i & 4095) == 4095:
+                inv_l = 1.0 / np.sqrt(cl_re * cl_re + cl_im * cl_im)
+                cl_re *= inv_l
+                cl_im *= inv_l
+                inv_r = 1.0 / np.sqrt(cr_re * cr_re + cr_im * cr_im)
+                cr_re *= inv_r
+                cr_im *= inv_r
+    return out
+
+
+def synth_stereo_detuned_bank(
+    n_samples: int,
+    freqs_l: np.ndarray,
+    freqs_r: np.ndarray,
+    amps: np.ndarray,
+    phases_l: np.ndarray,
+    phases_r: np.ndarray,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Synthesize stereo detuned additive phasor bank in one fused pass -> (2, N) float32."""
+    n = max(0, int(n_samples))
+    if n == 0 or freqs_l.size == 0:
+        return np.zeros((2, n), dtype=np.float32)
+    fl = np.ascontiguousarray(freqs_l, dtype=np.float64)
+    fr = np.ascontiguousarray(freqs_r, dtype=np.float64)
+    a64 = np.ascontiguousarray(amps, dtype=np.float64)
+    pl = np.ascontiguousarray(phases_l, dtype=np.float64)
+    pr = np.ascontiguousarray(phases_r, dtype=np.float64)
+    kernel = _get_jit_kernel(_stereo_detuned_bank_kernel)
+    if kernel is _stereo_detuned_bank_kernel:
+        t = np.arange(n, dtype=np.float64) / float(sample_rate)
+        out = np.zeros((2, n), dtype=np.float64)
+        for p in range(fl.size):
+            out[0] += a64[p] * np.sin(2.0 * np.pi * fl[p] * t + pl[p])
+            out[1] += a64[p] * np.sin(2.0 * np.pi * fr[p] * t + pr[p])
+        return out.astype(np.float32)
+    return np.asarray(
+        kernel(n, fl, fr, a64, pl, pr, float(sample_rate)), dtype=np.float32
+    )
+
+
+def _harmonic_series_from_phase_kernel(
+    phase: np.ndarray, weights: np.ndarray
+) -> np.ndarray:
+    n = phase.shape[0]
+    n_h = weights.shape[0]
+    out = np.empty(n, dtype=np.float32)
+    for i in range(n):
+        p = phase[i]
+        s0 = 0.0
+        s1 = np.sin(p)
+        two_c = 2.0 * np.cos(p)
+        acc = weights[0] * s1
+        for h in range(1, n_h):
+            s2 = two_c * s1 - s0
+            acc += weights[h] * s2
+            s0 = s1
+            s1 = s2
+        out[i] = np.float32(acc)
+    return out
+
+
+def synth_harmonic_series_from_phase(
+    phase: np.ndarray, weights: np.ndarray
+) -> np.ndarray:
+    """Evaluate sum_{h=1..H} weights[h-1] * sin(h * phase) via Chebyshev recurrence -> float32."""
+    ph = np.ascontiguousarray(phase, dtype=np.float64).reshape(-1)
+    w = np.ascontiguousarray(weights, dtype=np.float64).reshape(-1)
+    if ph.size == 0 or w.size == 0:
+        return np.zeros(ph.size, dtype=np.float32)
+    kernel = _get_jit_kernel(_harmonic_series_from_phase_kernel)
+    if kernel is _harmonic_series_from_phase_kernel:
+        acc = np.zeros(ph.size, dtype=np.float64)
+        for h in range(w.size):
+            acc += w[h] * np.sin((h + 1) * ph)
+        return acc.astype(np.float32)
+    return np.asarray(kernel(ph, w), dtype=np.float32)

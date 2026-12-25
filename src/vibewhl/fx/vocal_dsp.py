@@ -1299,6 +1299,20 @@ def _refine_f0_yin_parabolic(
     return refined
 
 
+_F0_CACHE_MAX_SIZE = 16
+_F0_CACHE: dict[
+    tuple[bytes, int, float, float, int, int, int], tuple[np.ndarray, np.ndarray]
+] = {}
+
+
+def _zero_phase_from_angles(phases: np.ndarray) -> np.ndarray:
+    """Shift odd frequency-bin phases by pi wrapped to (-pi, pi] without calling np.angle."""
+    zp = phases.copy()
+    odd = zp[1::2]
+    zp[1::2] = np.where(odd > 0.0, odd - np.pi, odd + np.pi)
+    return zp
+
+
 def _track_f0_downsampled(
     mono: np.ndarray,
     *,
@@ -1309,12 +1323,30 @@ def _track_f0_downsampled(
     n_frames: int,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Track F0 with coarse-to-fine ``librosa.pyin`` + parabolic YIN refinement on a downsampled signal."""
-    # Lazy imports after vibewhl.__init__ has already imported dawdreamer (ADR 0005).
-    import librosa
-    import soxr
+    import hashlib
 
     eff_fmin = float(max(30.0, fmin))
     eff_fmax = float(min(SAMPLE_RATE * 0.4, fmax))
+    mono_f32 = np.ascontiguousarray(mono, dtype=np.float32)
+
+    cache_key = (
+        hashlib.blake2b(mono_f32.tobytes(), digest_size=16).digest(),
+        int(mono_f32.size),
+        eff_fmin,
+        eff_fmax,
+        int(n_fft),
+        int(hop_length),
+        int(n_frames),
+    )
+    cached = _F0_CACHE.get(cache_key)
+    if cached is not None:
+        # Refresh LRU recency in insertion-ordered dict
+        _F0_CACHE[cache_key] = _F0_CACHE.pop(cache_key)
+        return cached[0].copy(), cached[1].copy()
+
+    # Lazy imports after vibewhl.__init__ has already imported dawdreamer (ADR 0005).
+    import librosa
+    import soxr
 
     # Adaptive 16 kHz analysis rate, scaling up when fmax is high.
     if eff_fmax <= 2000.0:
@@ -1322,7 +1354,6 @@ def _track_f0_downsampled(
     else:
         analysis_sr = min(SAMPLE_RATE, max(16000, math.ceil(eff_fmax * 4.0)))
 
-    mono_f32 = np.ascontiguousarray(mono, dtype=np.float32)
     if analysis_sr < SAMPLE_RATE:
         mono_ds = np.ascontiguousarray(
             soxr.resample(mono_f32, SAMPLE_RATE, analysis_sr, quality="HQ"),
@@ -1355,7 +1386,12 @@ def _track_f0_downsampled(
         np.asarray(voiced_flag_ds, dtype=bool) & np.isfinite(f0_ds) & (f0_ds > 0.0)
     )
     if f0_ds.size == 0 or not np.any(voiced_raw):
-        return np.zeros(n_frames, dtype=np.float64), np.zeros(n_frames, dtype=bool)
+        res_f0 = np.zeros(n_frames, dtype=np.float64)
+        res_voiced = np.zeros(n_frames, dtype=bool)
+        _F0_CACHE[cache_key] = (res_f0.copy(), res_voiced.copy())
+        if len(_F0_CACHE) > _F0_CACHE_MAX_SIZE:
+            _F0_CACHE.pop(next(iter(_F0_CACHE)))
+        return res_f0, res_voiced
 
     f0_ds = _refine_f0_yin_parabolic(
         mono_ds,
@@ -1394,6 +1430,9 @@ def _track_f0_downsampled(
         voiced = voiced_raw
 
     f0_aligned = np.where(voiced, f0_aligned, 0.0)
+    _F0_CACHE[cache_key] = (f0_aligned.copy(), voiced.copy())
+    if len(_F0_CACHE) > _F0_CACHE_MAX_SIZE:
+        _F0_CACHE.pop(next(iter(_F0_CACHE)))
     return f0_aligned, voiced
 
 
@@ -1560,17 +1599,20 @@ def _synthesize_shifted_peaks_frames_kernel(
             sc_re = scale * c_phi
             sc_im = scale * s_phi
 
+            u0 = float(p_dst) - k_dst_f
+            sin_u0 = math.sin(pi * u0)
             for dk in range(-lobe_radius, lobe_radius + 1):
                 dst_k = p_dst + dk
                 if 1 <= dst_k <= n_bins - 2:
-                    u = float(dst_k) - k_dst_f
+                    u = u0 + float(dk)
                     au = -u if u < 0.0 else u
                     if abs(au - 1.0) < 1e-6:
                         lv = 0.5
                     elif au < 1e-12:
                         lv = 1.0
                     else:
-                        lv = math.sin(pi * u) / (pi * u * (1.0 - u * u))
+                        sign_dk = 1.0 if (dk & 1) == 0 else -1.0
+                        lv = (sign_dk * sin_u0) / (pi * u * (1.0 - u * u))
                     frame_re[dst_k] += lv * sc_re
                     frame_im[dst_k] += lv * sc_im
 
@@ -1783,7 +1825,7 @@ def _phase_vocoder_frame_shift(
         dphi = in_phases[:, 1:] - in_phases[:, :-1] - expected_adv[:, np.newaxis]
         dphi -= 2.0 * np.pi * np.round(dphi / (2.0 * np.pi))
         inst_omega_all[:, 1:] = omega_nom[:, np.newaxis] + dphi / float(hop_length)
-    in_zp_phase_all = np.angle(stft_mat * zp_sign[:, np.newaxis])
+    in_zp_phase_all = _zero_phase_from_angles(in_phases)
 
     out_stft = _synthesize_shifted_peaks_frames(
         stft_mat,
@@ -1929,9 +1971,12 @@ def pitch_correct(
     wet_l = _phase_vocoder_frame_shift(
         dry[0], ratios, voiced, n_fft=n_fft, hop_length=hop_length
     )
-    wet_r = _phase_vocoder_frame_shift(
-        dry[1], ratios, voiced, n_fft=n_fft, hop_length=hop_length
-    )
+    if np.allclose(dry[0], dry[1], rtol=0.0, atol=1e-6):
+        wet_r = wet_l
+    else:
+        wet_r = _phase_vocoder_frame_shift(
+            dry[1], ratios, voiced, n_fft=n_fft, hop_length=hop_length
+        )
     wet = np.vstack([wet_l, wet_r])
 
     return _soft_ceiling(dry * (1.0 - m) + wet * m)
@@ -2094,13 +2139,15 @@ def _synthesize_harmonizer_voice(
     n_fft: int,
     hop_length: int,
     n_samples: int,
+    in_zp_phase_all: np.ndarray | None = None,
 ) -> np.ndarray:
     """Synthesize one pitch-shifted + formant-shifted voice from a shared STFT/cepstral analysis."""
     from scipy import signal
 
     formant_ratio = 2.0 ** (float(np.clip(formant_shift_st, -12.0, 12.0)) / 12.0)
 
-    in_zp_phase_all = np.angle(stft_mat * zp_sign[:, np.newaxis])
+    if in_zp_phase_all is None:
+        in_zp_phase_all = _zero_phase_from_angles(np.angle(stft_mat))
     out_stft = _synthesize_shifted_peaks_frames(
         stft_mat,
         mags,
@@ -2243,6 +2290,7 @@ def vocal_harmonizer(
     env_smooth = _cepstral_envelope(log_mags, lifter, n_fft)
 
     phases = np.angle(stft_mat)
+    in_zp_phase_all = _zero_phase_from_angles(phases)
     inst_omega_all = np.empty_like(phases)
     inst_omega_all[:, 0] = omega_nom
     if n_frames > 1:
@@ -2313,6 +2361,7 @@ def vocal_harmonizer(
             n_fft=n_fft,
             hop_length=hop_length,
             n_samples=n,
+            in_zp_phase_all=in_zp_phase_all,
         )
         # Optional humanize micro-delay
         if hum_ms > 0.0:

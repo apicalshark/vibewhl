@@ -72,49 +72,19 @@ def _blend(dry: np.ndarray, wet: np.ndarray, mix: float) -> AudioBuffer:
 def _stft_stereo(
     x: np.ndarray, n_fft: int = 1024, hop: int = 256
 ) -> tuple[np.ndarray, int]:
-    """Compute stereo STFT ``(2, n_frames, n_bins)`` complex128 with Hann window."""
-    n = x.shape[1]
-    fft = min(n_fft, max(64, 1 << int(math.log2(max(64, n)))))
-    h = min(hop, max(16, fft // 4))
-    pad = fft // 2
-    padded = np.pad(x.astype(np.float64), ((0, 0), (pad, pad)))
-    n_frames = max(1, 1 + (padded.shape[1] - fft) // h)
-    # Pad tail so last frame is always complete
-    need = (n_frames - 1) * h + fft
-    if padded.shape[1] < need:
-        padded = np.pad(padded, ((0, 0), (0, need - padded.shape[1])))
-    win = np.hanning(fft).astype(np.float64)
-    n_bins = fft // 2 + 1
-    spec = np.empty((2, n_frames, n_bins), dtype=np.complex128)
-    for i in range(n_frames):
-        s = i * h
-        spec[0, i] = np.fft.rfft(padded[0, s : s + fft] * win)
-        spec[1, i] = np.fft.rfft(padded[1, s : s + fft] * win)
-    return spec, fft
+    """Compute stereo STFT ``(2, n_frames, n_bins)`` complex64 with Hann window."""
+    from vibewhl.core.dsp import stft_stereo_f32
+
+    return stft_stereo_f32(x, n_fft=n_fft, hop=hop)
 
 
 def _istft_stereo(
     spec: np.ndarray, n_samples: int, fft: int, hop: int = 256
 ) -> np.ndarray:
     """Reconstruct stereo time-domain signal ``(2, n_samples)`` float32 via COLA."""
-    h = min(hop, max(16, fft // 4))
-    pad = fft // 2
-    n_frames = spec.shape[1]
-    total = (n_frames - 1) * h + fft
-    win = np.hanning(fft).astype(np.float64)
-    out = np.zeros((2, total), dtype=np.float64)
-    norm = np.zeros(total, dtype=np.float64)
-    for i in range(n_frames):
-        s = i * h
-        out[0, s : s + fft] += np.fft.irfft(spec[0, i], n=fft) * win
-        out[1, s : s + fft] += np.fft.irfft(spec[1, i], n=fft) * win
-        norm[s : s + fft] += win**2
-    norm = np.maximum(norm, 1e-8)
-    out /= norm[np.newaxis, :]
-    cropped = out[:, pad : pad + n_samples]
-    if cropped.shape[1] < n_samples:
-        cropped = np.pad(cropped, ((0, 0), (0, n_samples - cropped.shape[1])))
-    return cropped.astype(np.float32)
+    from vibewhl.core.dsp import istft_stereo_f32
+
+    return istft_stereo_f32(spec, n_samples=n_samples, fft=fft, hop=hop)
 
 
 def _align_second_buffer(buf: AudioBuffer, other: AudioBuffer | None) -> np.ndarray:
@@ -164,17 +134,15 @@ class SpectralCompare:
         spec_b, _ = _stft_stereo(ref, fft, self.hop_length)
         mag_a = np.abs(spec_a)
         mag_b = np.abs(spec_b)
-        phase_a = np.angle(spec_a)
         if self.mode == "diff":
             out_mag = np.maximum(0.0, mag_a - self.amount * mag_b)
+            scale = (out_mag / np.maximum(mag_a, np.float32(1e-8))).astype(np.float32)
         else:
-            prof_a = np.mean(mag_a, axis=1, keepdims=True) + 1e-6
-            prof_b = np.mean(mag_b, axis=1, keepdims=True) + 1e-6
+            prof_a = np.mean(mag_a, axis=1, keepdims=True) + np.float32(1e-6)
+            prof_b = np.mean(mag_b, axis=1, keepdims=True) + np.float32(1e-6)
             ratio = np.clip(prof_b / prof_a, 0.15, 6.0)
-            out_mag = mag_a * ((1.0 - self.amount) + self.amount * ratio)
-        wet = _istft_stereo(
-            out_mag * np.exp(1j * phase_a), buf.num_samples, fft, self.hop_length
-        )
+            scale = ((1.0 - self.amount) + self.amount * ratio).astype(np.float32)
+        wet = _istft_stereo(spec_a * scale, buf.num_samples, fft, self.hop_length)
         return _blend(dry, wet, self.mix)
 
     def __call__(
@@ -211,7 +179,6 @@ class SpectralCompress:
         dry = buf.data.astype(np.float32, copy=False)
         spec, fft = _stft_stereo(dry, self.n_fft, self.hop_length)
         mag = np.abs(spec)
-        phase = np.angle(spec)
         ref = float(np.max(mag)) + 1e-8
         db = 20.0 * np.log10(np.maximum(mag / ref, 1e-6))
         over = np.maximum(0.0, db - self.threshold_db)
@@ -220,10 +187,8 @@ class SpectralCompress:
             -over * (1.0 - 1.0 / self.ratio)
             + self.upward_amount * np.minimum(under, 18.0) * 0.4
         )
-        out_mag = mag * (10.0 ** (gain_db / 20.0))
-        wet = _istft_stereo(
-            out_mag * np.exp(1j * phase), buf.num_samples, fft, self.hop_length
-        )
+        gain = (10.0 ** (gain_db / 20.0)).astype(np.float32)
+        wet = _istft_stereo(spec * gain, buf.num_samples, fft, self.hop_length)
         return _blend(dry, wet, self.mix)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
@@ -309,15 +274,12 @@ class SpectralEnhance:
         freqs = np.fft.rfftfreq(fft, d=1.0 / float(buf.sample_rate))
         weight = np.clip(freqs / max(self.focus_hz, 100.0), 0.0, 1.5)
         mag = np.abs(spec)
-        phase = np.angle(spec)
-        mean_mag = np.mean(mag, axis=-1, keepdims=True) + 1e-8
+        mean_mag = np.mean(mag, axis=-1, keepdims=True) + np.float32(1e-8)
         prominence = np.clip(mag / mean_mag, 0.0, 4.0)
         boost = (
             1.0 + self.amount * 0.45 * prominence * weight[np.newaxis, np.newaxis, :]
-        )
-        wet = _istft_stereo(
-            (mag * boost) * np.exp(1j * phase), buf.num_samples, fft, self.hop_length
-        )
+        ).astype(np.float32)
+        wet = _istft_stereo(spec * boost, buf.num_samples, fft, self.hop_length)
         return _blend(dry, wet, self.mix)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
@@ -531,16 +493,25 @@ class SpectralMorph:
         other = _align_second_buffer(buf, target if target is not None else self.target)
         spec_a, fft = _stft_stereo(dry, self.n_fft, self.hop_length)
         spec_b, _ = _stft_stereo(other, fft, self.hop_length)
-        mag = (np.abs(spec_a) ** (1.0 - self.morph)) * (np.abs(spec_b) ** self.morph)
+        mag_a = np.abs(spec_a)
+        mag_b = np.abs(spec_b)
+        mag = (mag_a ** (1.0 - self.morph)) * (mag_b**self.morph)
         if self.phase_source == "a":
-            phase = np.angle(spec_a)
+            out_spec = spec_a * (mag / np.maximum(mag_a, np.float32(1e-8))).astype(
+                np.float32
+            )
         elif self.phase_source == "b":
-            phase = np.angle(spec_b)
+            out_spec = spec_b * (mag / np.maximum(mag_b, np.float32(1e-8))).astype(
+                np.float32
+            )
         else:
-            phase = np.angle((1.0 - self.morph) * spec_a + self.morph * spec_b)
-        wet = _istft_stereo(
-            mag * np.exp(1j * phase), buf.num_samples, fft, self.hop_length
-        )
+            blended = (np.float32(1.0 - self.morph) * spec_a) + (
+                np.float32(self.morph) * spec_b
+            )
+            out_spec = blended * (
+                mag / np.maximum(np.abs(blended), np.float32(1e-8))
+            ).astype(np.float32)
+        wet = _istft_stereo(out_spec, buf.num_samples, fft, self.hop_length)
         return _blend(dry, wet, self.mix)
 
     def __call__(
@@ -587,18 +558,24 @@ class CepstralMorph:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
-        other = _align_second_buffer(buf, target if target is not None else self.target)
+        tgt = target if target is not None else self.target
         spec_a, fft = _stft_stereo(dry, self.n_fft, self.hop_length)
-        spec_b, _ = _stft_stereo(other, fft, self.hop_length)
-        mag_a = np.abs(spec_a)
-        mag_b = np.abs(spec_b)
-        env_a = self._cepstral_envelope(mag_a, self.lifter_order)
-        env_b = self._cepstral_envelope(mag_b, self.lifter_order)
-        fine_a = mag_a / np.maximum(env_a, 1e-6)
-        blended_env = (env_a ** (1.0 - self.morph)) * (env_b**self.morph)
-        out_mag = fine_a * blended_env
+        if tgt is None:
+            out_spec = spec_a
+        else:
+            other = _align_second_buffer(buf, tgt)
+            spec_b, _ = _stft_stereo(other, fft, self.hop_length)
+            mag_a = np.abs(spec_a)
+            mag_b = np.abs(spec_b)
+            env_a = self._cepstral_envelope(mag_a, self.lifter_order)
+            env_b = self._cepstral_envelope(mag_b, self.lifter_order)
+            scale = (
+                ((env_a ** (1.0 - self.morph)) * (env_b**self.morph))
+                / np.maximum(env_a, 1e-6)
+            ).astype(np.float32)
+            out_spec = spec_a * scale
         wet = _istft_stereo(
-            out_mag * np.exp(1j * np.angle(spec_a)),
+            out_spec,
             buf.num_samples,
             fft,
             self.hop_length,
@@ -636,24 +613,24 @@ class SpectralSmoothe:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
         spec, fft = _stft_stereo(dry, self.n_fft, self.hop_length)
-        mag = np.abs(spec)
-        phase = np.angle(spec)
+        orig_mag = np.abs(spec)
+        mag = orig_mag.copy()
         # Temporal IIR smoothing
         if self.time_smooth > 0.0:
-            a = self.time_smooth
+            a = np.float32(self.time_smooth)
+            one_minus_a = np.float32(1.0 - self.time_smooth)
             for i in range(1, mag.shape[1]):
-                mag[:, i, :] = a * mag[:, i - 1, :] + (1.0 - a) * mag[:, i, :]
+                mag[:, i, :] = a * mag[:, i - 1, :] + one_minus_a * mag[:, i, :]
         # Frequency-axis boxcar smoothing
         if self.freq_smooth_bins > 1:
-            k = np.ones(self.freq_smooth_bins, dtype=np.float64) / float(
+            k = np.ones(self.freq_smooth_bins, dtype=np.float32) / np.float32(
                 self.freq_smooth_bins
             )
             for ch in range(2):
                 for i in range(mag.shape[1]):
                     mag[ch, i] = np.convolve(mag[ch, i], k, mode="same")
-        wet = _istft_stereo(
-            mag * np.exp(1j * phase), buf.num_samples, fft, self.hop_length
-        )
+        scale = (mag / np.maximum(orig_mag, np.float32(1e-8))).astype(np.float32)
+        wet = _istft_stereo(spec * scale, buf.num_samples, fft, self.hop_length)
         return _blend(dry, wet, self.mix)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
@@ -684,21 +661,19 @@ class SpectralResolve:
         dry = buf.data.astype(np.float32, copy=False)
         spec, fft = _stft_stereo(dry, self.n_fft, self.hop_length)
         mag = np.abs(spec)
-        phase = np.angle(spec)
         # Local peak prominence along frequency axis
         left = np.pad(mag[:, :, :-1], ((0, 0), (0, 0), (1, 0)))
         right = np.pad(mag[:, :, 1:], ((0, 0), (0, 0), (0, 1)))
-        local_avg = 0.5 * (left + right) + 1e-8
+        local_avg = np.float32(0.5) * (left + right) + np.float32(1e-8)
         peak_weight = np.clip(mag / local_avg, 0.5, 2.5)
-        sharpened = mag * (
-            (1.0 - self.sharpness) + self.sharpness * (peak_weight**0.65)
-        )
+        sharp_gain = (1.0 - self.sharpness) + self.sharpness * (peak_weight**0.65)
         # Subtle tonal/transient weighting via frame flux
         prev = np.pad(mag[:, :-1, :], ((0, 0), (1, 0), (0, 0)))
-        flux = np.abs(mag - prev) / (mag + prev + 1e-8)
+        flux = np.abs(mag - prev) / (mag + prev + np.float32(1e-8))
         tonal_gain = 1.0 + (self.tonal_balance - 0.5) * 0.6 * (1.0 - 2.0 * flux)
+        scale = (sharp_gain * np.clip(tonal_gain, 0.3, 1.8)).astype(np.float32)
         wet = _istft_stereo(
-            (sharpened * np.clip(tonal_gain, 0.3, 1.8)) * np.exp(1j * phase),
+            spec * scale,
             buf.num_samples,
             fft,
             self.hop_length,
@@ -776,12 +751,12 @@ class SpecDiff:
         dry = buf.data.astype(np.float32, copy=False)
         spec, fft = _stft_stereo(dry, self.n_fft, self.hop_length)
         mag = np.abs(spec)
-        phase = np.angle(spec)
         prev = np.pad(mag[:, :-1, :], ((0, 0), (1, 0), (0, 0)))
-        diff_mag = np.maximum(0.0, mag - prev) * self.sensitivity
-        wet = _istft_stereo(
-            diff_mag * np.exp(1j * phase), buf.num_samples, fft, self.hop_length
+        diff_mag = np.maximum(np.float32(0.0), mag - prev) * np.float32(
+            self.sensitivity
         )
+        scale = (diff_mag / np.maximum(mag, np.float32(1e-8))).astype(np.float32)
+        wet = _istft_stereo(spec * scale, buf.num_samples, fft, self.hop_length)
         return _blend(dry, wet, self.mix)
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:

@@ -278,7 +278,7 @@ def _fdn_reverb(
     line_delays_ms: tuple[float, ...] = (29.7, 37.1, 41.9, 47.3, 53.7, 61.3),
 ) -> np.ndarray:
     """Fast vectorized multi-tap FDN/allpass diffuse reverb."""
-    from scipy.signal import lfilter
+    from vibewhl.core.dsp import damped_fdn_comb_1d
 
     n = x.shape[1]
     if n == 0:
@@ -303,12 +303,7 @@ def _fdn_reverb(
         g = float(np.clip(g, 0.05, 0.96))
         src = diff[k % 2].astype(np.float64)
         # Comb with 1-pole damping in feedback: y[n] = x[n-D] + g * lp(y[n-D])
-        a_poly = np.zeros(d_samp + 2, dtype=np.float64)
-        a_poly[0] = 1.0
-        a_poly[1] = -damp_a
-        a_poly[d_samp] = -g * (1.0 - damp_a)
-        b_poly = np.array([1.0, -damp_a], dtype=np.float64)
-        line = lfilter(b_poly, a_poly, src)
+        line = damped_fdn_comb_1d(src, d_samp, g, damp_a)
         if mod_depth > 1e-4:
             mod = 1.0 + 0.08 * mod_depth * np.sin(
                 2.0 * np.pi * (0.37 + 0.19 * k) * t_arr + k * 1.1

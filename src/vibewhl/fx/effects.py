@@ -1900,7 +1900,13 @@ def _cubic_hermite_read(x: np.ndarray, read_pos: np.ndarray) -> np.ndarray:
 
 def _tape_delay_kernel(
     x_in: np.ndarray,
-    dly: np.ndarray,
+    base_dly: float,
+    wow_amp: float,
+    flutter_amp: float,
+    wow_inc: float,
+    flutter_inc: float,
+    wow_p0: float,
+    flutter_p0: float,
     fb_val: float,
     sat_drive: float,
     sat_norm: float,
@@ -1915,16 +1921,45 @@ def _tape_delay_kernel(
     hp_prev_in = np.zeros(2, dtype=np.float64)
     hp_prev_out = np.zeros(2, dtype=np.float64)
 
+    # Scalar unit-circle phasor state for dual LFOs (avoids full-length delay arrays)
+    w_re = np.cos(wow_p0)
+    w_im = np.sin(wow_p0)
+    w_dre = np.cos(wow_inc)
+    w_dim = np.sin(wow_inc)
+
+    f_re = np.cos(flutter_p0)
+    f_im = np.sin(flutter_p0)
+    f_dre = np.cos(flutter_inc)
+    f_dim = np.sin(flutter_inc)
+
+    # Stereo tape-head phase offsets: +0.45 rad (wow), +0.9 rad (flutter)
+    w_off_cos = np.cos(0.45)
+    w_off_sin = np.sin(0.45)
+    f_off_cos = np.cos(0.9)
+    f_off_sin = np.sin(0.9)
+
     for i in range(n):
         w = i % buf_size
+        w_sin_l = w_im
+        f_sin_l = f_im
+        w_sin_r = w_im * w_off_cos + w_re * w_off_sin
+        f_sin_r = f_im * f_off_cos + f_re * f_off_sin
+
+        dly_l = base_dly + wow_amp * w_sin_l + flutter_amp * f_sin_l
+        dly_l = max(dly_l, 1.0)
+        dly_r = base_dly + wow_amp * w_sin_r + flutter_amp * f_sin_r
+        dly_r = max(dly_r, 1.0)
+
         for ch in range(2):
-            rp = float(i) - dly[ch, i]
+            dly_ch = dly_l if ch == 0 else dly_r
+            rp = float(i) - dly_ch
             if rp < 0.0:
                 delayed = 0.0
             else:
-                i0 = int(np.floor(rp)) % buf_size
+                rp_floor = np.floor(rp)
+                i0 = int(rp_floor) % buf_size
                 i1 = (i0 + 1) % buf_size
-                frac = rp - np.floor(rp)
+                frac = rp - rp_floor
                 delayed = (1.0 - frac) * line[ch, i0] + frac * line[ch, i1]
 
             # 1-pole LP damping in feedback path
@@ -1940,6 +1975,25 @@ def _tape_delay_kernel(
             sat_val = np.tanh(hp_val * sat_drive) * sat_norm
             y[ch, i] = sat_val
             line[ch, w] = x_in[ch, i] + fb_val * sat_val
+
+        # Advance phasors
+        nw_re = w_re * w_dre - w_im * w_dim
+        nw_im = w_re * w_dim + w_im * w_dre
+        w_re = nw_re
+        w_im = nw_im
+
+        nf_re = f_re * f_dre - f_im * f_dim
+        nf_im = f_re * f_dim + f_im * f_dre
+        f_re = nf_re
+        f_im = nf_im
+
+        if (i & 4095) == 4095:
+            w_inv = 1.0 / np.sqrt(w_re * w_re + w_im * w_im)
+            w_re *= w_inv
+            w_im *= w_inv
+            f_inv = 1.0 / np.sqrt(f_re * f_re + f_im * f_im)
+            f_re *= f_inv
+            f_im *= f_inv
     return y
 
 
@@ -2024,24 +2078,25 @@ def tape_delay(
     pad_os = oversample_pad_length(out_len, os_factor) * os_factor
     kernel = _get_jit_kernel(_tape_delay_kernel)
 
+    base_dly = base_sec * float(fs_os)
+    wow_amp = wow_excursion * float(fs_os)
+    flutter_amp = flutter_excursion * float(fs_os)
+    wow_inc = 2.0 * np.pi * 0.55 / float(fs_os)
+    flutter_inc = 2.0 * np.pi * 6.8 / float(fs_os)
+    wow_p0 = -float(pad_os) * wow_inc
+    flutter_p0 = -float(pad_os) * flutter_inc
+    buf_size = int(np.ceil(max(1.0, base_dly + wow_amp + flutter_amp))) + 4
+
     def _run_tape_delay(up: np.ndarray) -> np.ndarray:
-        n_os = up.shape[1]
-        t_os = (np.arange(n_os, dtype=np.float64) - float(pad_os)) / float(fs_os)
-        dly_l = (
-            base_sec
-            + wow_excursion * np.sin(2.0 * np.pi * 0.55 * t_os)
-            + flutter_excursion * np.sin(2.0 * np.pi * 6.8 * t_os)
-        ) * float(fs_os)
-        dly_r = (
-            base_sec
-            + wow_excursion * np.sin(2.0 * np.pi * 0.55 * t_os + 0.45)
-            + flutter_excursion * np.sin(2.0 * np.pi * 6.8 * t_os + 0.9)
-        ) * float(fs_os)
-        delays = np.maximum(1.0, np.vstack([dly_l, dly_r]))
-        buf_size = int(np.ceil(float(delays.max()))) + 4
         return kernel(
             np.ascontiguousarray(up, dtype=np.float64),
-            np.ascontiguousarray(delays, dtype=np.float64),
+            base_dly,
+            wow_amp,
+            flutter_amp,
+            wow_inc,
+            flutter_inc,
+            wow_p0,
+            flutter_p0,
             fb,
             sat_drive,
             sat_norm,

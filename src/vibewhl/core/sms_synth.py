@@ -15,6 +15,8 @@ Key V12 upgrades:
 
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Annotated
 
@@ -22,7 +24,55 @@ import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
-from vibewhl.core.dsp import normalize_stereo_array, safe_sosfilt
+from vibewhl.core.dsp import (
+    _get_jit_kernel,
+    normalize_stereo_array,
+    safe_sosfilt,
+)
+
+
+def _ola_blocks_3d_kernel(
+    y_blocks: np.ndarray, inv_blocks: np.ndarray, f0: int
+) -> None:
+    b_cnt = inv_blocks.shape[0]
+    m_frames = inv_blocks.shape[1]
+    k_blk = inv_blocks.shape[2]
+    hop = inv_blocks.shape[3]
+    for b in range(b_cnt):
+        for f in range(m_frames):
+            base = f0 + f
+            for j in range(k_blk):
+                dst = base + j
+                for h in range(hop):
+                    y_blocks[b, dst, h] += inv_blocks[b, f, j, h]
+
+
+def _scatter_harmonic_mag_kernel(
+    peak_bins: np.ndarray,
+    amps: np.ndarray,
+    wm1: np.ndarray,
+    wp1: np.ndarray,
+    n_bins: int,
+) -> np.ndarray:
+    n_frames = peak_bins.shape[0]
+    n_partials = peak_bins.shape[1]
+    harm_mag = np.zeros((n_bins, n_frames), dtype=np.float32)
+    max_b = n_bins - 1
+    for f in range(n_frames):
+        for p in range(n_partials):
+            b = int(peak_bins[f, p])
+            a0 = amps[f, p]
+            if a0 <= 0.0:
+                continue
+            if 0 <= b <= max_b and a0 > harm_mag[b, f]:
+                harm_mag[b, f] = a0
+            bm1 = b - 1 if b > 0 else 0
+            am1 = a0 * wm1[f, p]
+            harm_mag[bm1, f] = max(harm_mag[bm1, f], am1)
+            bp1 = b + 1 if b < max_b else max_b
+            ap1 = a0 * wp1[f, p]
+            harm_mag[bp1, f] = max(harm_mag[bp1, f], ap1)
+    return harm_mag
 
 
 class _Float32STFTPlan:
@@ -117,6 +167,7 @@ class _Float32STFTPlan:
         x_pad_buf: np.ndarray | None = None,
         win_blk_buf: np.ndarray | None = None,
         z_out_buf: np.ndarray | None = None,
+        workers: int = -1,
     ) -> np.ndarray:
         """Compute float32->complex64 STFT in C-contiguous `(..., n_frames, n_bins)` layout."""
         from scipy import fft as sp_fft
@@ -151,10 +202,16 @@ class _Float32STFTPlan:
             ):
                 w_buf = win_blk_buf[..., :n_frames, :]
                 np.multiply(frames, self.win, out=w_buf)
-                z = sp_fft.rfft(w_buf, n=self.n_fft, axis=-1, overwrite_x=True)
+                z = sp_fft.rfft(
+                    w_buf, n=self.n_fft, axis=-1, overwrite_x=True, workers=workers
+                )
             else:
                 z = sp_fft.rfft(
-                    frames * self.win, n=self.n_fft, axis=-1, overwrite_x=True
+                    frames * self.win,
+                    n=self.n_fft,
+                    axis=-1,
+                    overwrite_x=True,
+                    workers=workers,
                 )
             z *= self.scale
             if use_out and z_out_buf is not None:
@@ -178,13 +235,16 @@ class _Float32STFTPlan:
             if can_reuse_win and win_blk_buf is not None:
                 w_buf = win_blk_buf[..., : f1 - f0, :]
                 np.multiply(frames[..., f0:f1, :], self.win, out=w_buf)
-                z_blk = sp_fft.rfft(w_buf, n=self.n_fft, axis=-1, overwrite_x=True)
+                z_blk = sp_fft.rfft(
+                    w_buf, n=self.n_fft, axis=-1, overwrite_x=True, workers=workers
+                )
             else:
                 z_blk = sp_fft.rfft(
                     frames[..., f0:f1, :] * self.win,
                     n=self.n_fft,
                     axis=-1,
                     overwrite_x=True,
+                    workers=workers,
                 )
             z_blk *= self.scale
             z_out[..., f0:f1, :] = z_blk
@@ -201,6 +261,7 @@ class _Float32STFTPlan:
         spec_frames: np.ndarray,
         *,
         y_acc_buf: np.ndarray | None = None,
+        workers: int = -1,
     ) -> np.ndarray:
         """Compute complex64->float32 ISTFT from `(..., n_frames, n_bins)` to `(..., n_samples)`."""
         from scipy import fft as sp_fft
@@ -218,21 +279,23 @@ class _Float32STFTPlan:
             y_acc.fill(0.0)
         else:
             y_acc = np.zeros(acc_shape, dtype=np.float32)
-        y_blocks = y_acc.reshape(*batch_shape, n_frames + k - 1, hop)
+        y_blocks_3d = y_acc.reshape(-1, n_frames + k - 1, hop)
+        ola_kernel = _get_jit_kernel(_ola_blocks_3d_kernel)
 
         chunk = self._FRAME_CHUNK_SIZE
         for f0 in range(0, n_frames, chunk):
             f1 = min(f0 + chunk, n_frames)
-            inv_blk = sp_fft.irfft(z[..., f0:f1, :], n=self.n_fft, axis=-1).astype(
-                np.float32, copy=False
-            )
+            inv_blk = sp_fft.irfft(
+                z[..., f0:f1, :], n=self.n_fft, axis=-1, workers=workers
+            ).astype(np.float32, copy=False)
             inv_blk *= self.synth_win
             if self._pad_extra > 0:
                 pad_width = [(0, 0)] * (inv_blk.ndim - 1) + [(0, self._pad_extra)]
                 inv_blk = np.pad(inv_blk, pad_width)
-            inv_blocks = inv_blk.reshape(*batch_shape, f1 - f0, k, hop)
-            for j in range(k):
-                y_blocks[..., f0 + j : f1 + j, :] += inv_blocks[..., :, j, :]
+            inv_blocks_4d = np.ascontiguousarray(
+                inv_blk.reshape(-1, f1 - f0, k, hop), dtype=np.float32
+            )
+            ola_kernel(y_blocks_3d, inv_blocks_4d, int(f0))
 
         y_valid = y_acc[..., :out_len]
         inv_norm = (
@@ -290,16 +353,22 @@ class MultiResSMSModel:
 
 
 def _hann_mainlobe(delta: np.ndarray) -> np.ndarray:
-    """Magnitude of the continuous Hann window mainlobe at bin offset `delta`.
+    """Magnitude of the continuous Hann window mainlobe at bin offset `delta` in float32.
 
-    Uses the sinc-sum identity sinc(d) + 0.5*sinc(d-1) + 0.5*sinc(d+1), which is
-    algebraically equal to sinc(d)/(1-d^2) but analytic everywhere -- the old
-    guarded division collapsed ~18x discontinuously at exactly |delta|=1.
+    Uses the analytic identity |sin(pi*d) / (pi*d*(1-d^2))| with smooth limit handling
+    at d=0 (1.0) and |d|=1 (0.5).
     """
-    d = delta.astype(np.float64, copy=False)
-    return np.abs(np.sinc(d) + 0.5 * np.sinc(d - 1.0) + 0.5 * np.sinc(d + 1.0)).astype(
-        np.float32
+    d = np.asarray(delta, dtype=np.float32)
+    ad = np.abs(d)
+    pi_f32 = np.float32(np.pi)
+    denom = pi_f32 * d * (np.float32(1.0) - d * d)
+    safe_denom = np.where(np.abs(denom) > np.float32(1e-12), denom, np.float32(1.0))
+    val = np.abs(np.sin(pi_f32 * d) / safe_denom)
+    val = np.where(ad < np.float32(1e-5), np.float32(1.0), val)
+    val = np.where(
+        np.abs(ad - np.float32(1.0)) < np.float32(1e-5), np.float32(0.5), val
     )
+    return val.astype(np.float32, copy=False)
 
 
 def _reconstruct_harmonic_mag(
@@ -313,28 +382,26 @@ def _reconstruct_harmonic_mag(
     harmonic_gain: float = 1.0,
 ) -> np.ndarray:
     """Reconstruct sinusoidal magnitude spectrogram using asymmetric Hann mainlobe weights."""
-    n_frames = peak_bins.shape[0]
-    df = float(sample_rate) / float(n_fft)
-    f_idx = np.arange(n_frames)[:, np.newaxis]
-    bins = peak_bins.astype(np.intp)
-    b_m1 = np.clip(bins - 1, 0, n_bins - 1)
-    b_p1 = np.clip(bins + 1, 0, n_bins - 1)
-
+    df = np.float32(float(sample_rate) / float(n_fft))
+    bins_f32 = peak_bins.astype(np.float32)
     delta = np.clip(
-        peak_freqs_hz.astype(np.float32) / np.float32(df) - bins.astype(np.float32),
-        -0.5,
-        0.5,
+        peak_freqs_hz.astype(np.float32) / df - bins_f32,
+        np.float32(-0.5),
+        np.float32(0.5),
     )
-    w0 = _hann_mainlobe(delta)
-    wm1 = _hann_mainlobe(-1.0 - delta) / np.maximum(w0, np.float32(1e-6))
-    wp1 = _hann_mainlobe(1.0 - delta) / np.maximum(w0, np.float32(1e-6))
-    amps = peak_amps.astype(np.float32) * np.float32(harmonic_gain)
-
-    harm_mag = np.zeros((n_bins, n_frames), dtype=np.float32)
-    np.maximum.at(harm_mag, (bins, f_idx), amps)
-    np.maximum.at(harm_mag, (b_m1, f_idx), amps * wm1)
-    np.maximum.at(harm_mag, (b_p1, f_idx), amps * wp1)
-    return harm_mag
+    w0 = np.maximum(_hann_mainlobe(delta), np.float32(1e-6))
+    wm1 = np.ascontiguousarray(
+        _hann_mainlobe(np.float32(-1.0) - delta) / w0, dtype=np.float32
+    )
+    wp1 = np.ascontiguousarray(
+        _hann_mainlobe(np.float32(1.0) - delta) / w0, dtype=np.float32
+    )
+    amps = np.ascontiguousarray(
+        peak_amps.astype(np.float32) * np.float32(harmonic_gain), dtype=np.float32
+    )
+    bins_i32 = np.ascontiguousarray(peak_bins, dtype=np.int32)
+    kernel = _get_jit_kernel(_scatter_harmonic_mag_kernel)
+    return np.asarray(kernel(bins_i32, amps, wm1, wp1, int(n_bins)), dtype=np.float32)
 
 
 def _build_hybrid_band_edges(lo_hz: float, hi_hz: float, n_bands: int) -> np.ndarray:
@@ -463,6 +530,7 @@ def _fast_griffin_lim(
     n_iter: int,
     seed: int,
     momentum: float = 0.99,
+    fft_workers: int = -1,
 ) -> np.ndarray:
     """Fast Griffin-Lim (Perraudin et al., 2013) in float32 from fresh PRNG initial phase.
 
@@ -504,9 +572,13 @@ def _fast_griffin_lim(
     can_swap = rebuilt_buf.shape == t_prev.shape == spec_tf.shape
 
     for _ in range(max(1, n_iter)):
-        y = plan.istft_frames(spec_tf, y_acc_buf=y_acc_buf)
+        y = plan.istft_frames(spec_tf, y_acc_buf=y_acc_buf, workers=fft_workers)
         rebuilt = plan.stft_frames(
-            y, x_pad_buf=x_pad_buf, win_blk_buf=win_blk_buf, z_out_buf=rebuilt_buf
+            y,
+            x_pad_buf=x_pad_buf,
+            win_blk_buf=win_blk_buf,
+            z_out_buf=rebuilt_buf,
+            workers=fft_workers,
         )
         cur_min_t = min(rebuilt.shape[-2], mag_tf.shape[-2])
         if cur_min_t != min_t:
@@ -530,9 +602,9 @@ def _fast_griffin_lim(
         else:
             t_prev[..., :min_t, :] = r
 
-    y_out = plan.istft_frames(spec_tf, y_acc_buf=y_acc_buf)
+    y_out = plan.istft_frames(spec_tf, y_acc_buf=y_acc_buf, workers=fft_workers)
     # Copy final output to avoid aliasing with y_acc_buf
-    return np.array(y_out[..., :n_samples], dtype=np.float64, copy=True)
+    return np.array(y_out[..., :n_samples], dtype=np.float32, copy=True)
 
 
 def _channel_total_mag(
@@ -576,6 +648,7 @@ def _synthesize_channel(
     harmonic_gain: float = 1.0,
     noise_gain: float = 1.0,
     gl_iters: int = 28,
+    fft_workers: int = -1,
 ) -> np.ndarray:
     total_mag = _channel_total_mag(
         ch,
@@ -591,10 +664,11 @@ def _synthesize_channel(
         sample_rate=sample_rate,
         n_iter=gl_iters,
         seed=seed,
+        fft_workers=fft_workers,
     )
     if ch.target_rms > 1e-8:
-        cur_rms = float(np.sqrt(np.mean(y**2)) + 1e-12)
-        y *= ch.target_rms / cur_rms
+        cur_rms = float(np.sqrt(np.mean(y.astype(np.float64) ** 2)) + 1e-12)
+        y *= np.float32(ch.target_rms / cur_rms)
     return y
 
 
@@ -607,6 +681,7 @@ def _synthesize_stereo_ms(
     harmonic_gain: float = 1.0,
     noise_gain: float = 1.0,
     gl_iters: int = 28,
+    fft_workers: int = -1,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Synthesize Mid and Side channels in a single batched Fast Griffin-Lim pass when shapes match."""
     if (
@@ -635,13 +710,20 @@ def _synthesize_stereo_ms(
             sample_rate=sample_rate,
             n_iter=gl_iters,
             seed=seed,
+            fft_workers=fft_workers,
         )
         y_mid = y_ms[0].copy()
         y_side = y_ms[1].copy()
         if mid_ch.target_rms > 1e-8:
-            y_mid *= mid_ch.target_rms / float(np.sqrt(np.mean(y_mid**2)) + 1e-12)
+            y_mid *= np.float32(
+                mid_ch.target_rms
+                / float(np.sqrt(np.mean(y_mid.astype(np.float64) ** 2)) + 1e-12)
+            )
         if side_ch.target_rms > 1e-8:
-            y_side *= side_ch.target_rms / float(np.sqrt(np.mean(y_side**2)) + 1e-12)
+            y_side *= np.float32(
+                side_ch.target_rms
+                / float(np.sqrt(np.mean(y_side.astype(np.float64) ** 2)) + 1e-12)
+            )
         return y_mid, y_side
 
     y_mid = _synthesize_channel(
@@ -651,6 +733,7 @@ def _synthesize_stereo_ms(
         harmonic_gain=harmonic_gain,
         noise_gain=noise_gain,
         gl_iters=gl_iters,
+        fft_workers=fft_workers,
     )
     y_side = _synthesize_channel(
         side_ch,
@@ -659,6 +742,7 @@ def _synthesize_stereo_ms(
         harmonic_gain=harmonic_gain,
         noise_gain=noise_gain,
         gl_iters=gl_iters,
+        fft_workers=fft_workers,
     )
     return y_mid, y_side
 
@@ -855,22 +939,30 @@ def synthesize_multires_sms(
     if model.low.mid.n_samples <= 0 or model.high.mid.n_samples <= 0:
         return AudioBuffer.silence(0)
 
-    # Synthesize raw band channels at model.sample_rate so the crossover filter
-    # runs at fs=model.sample_rate and AudioBuffer.from_array resamples once.
-    y_low_m, y_low_s = _synthesize_stereo_ms(
-        model.low.mid,
-        model.low.side,
-        sample_rate=model.sample_rate,
-        seed=seed,
-        gl_iters=low_gl_iters,
-    )
-    y_hi_m, y_hi_s = _synthesize_stereo_ms(
-        model.high.mid,
-        model.high.side,
-        sample_rate=model.sample_rate,
-        seed=seed + 503,
-        gl_iters=high_gl_iters,
-    )
+    # Synthesize raw band channels at model.sample_rate in parallel with split FFT workers
+    # so the crossover filter runs at fs=model.sample_rate without CPU oversubscription.
+    band_workers = max(1, (os.cpu_count() or 2) // 2)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_low = pool.submit(
+            _synthesize_stereo_ms,
+            model.low.mid,
+            model.low.side,
+            sample_rate=model.sample_rate,
+            seed=seed,
+            gl_iters=low_gl_iters,
+            fft_workers=band_workers,
+        )
+        fut_hi = pool.submit(
+            _synthesize_stereo_ms,
+            model.high.mid,
+            model.high.side,
+            sample_rate=model.sample_rate,
+            seed=seed + 503,
+            gl_iters=high_gl_iters,
+            fft_workers=band_workers,
+        )
+        y_low_m, y_low_s = fut_low.result()
+        y_hi_m, y_hi_s = fut_hi.result()
     n_raw = min(y_low_m.size, y_low_s.size, y_hi_m.size, y_hi_s.size)
     if n_raw == 0:
         return AudioBuffer.silence(0)

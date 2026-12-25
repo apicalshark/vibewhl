@@ -819,27 +819,43 @@ class HeilandzackSynth(_SwtdPhysicalBase):
             wide = float(np.clip((78.0 - midi_key) / 60.0, 0.12, 0.75))
             chest_pan = float(np.clip(pan * 0.35 + side * wide * 0.72, -1.0, 1.0))
 
-            pipe_sum = np.zeros(n_s, dtype=np.float64)
-            trem = 1.0 + 0.06 * self.tremulant * np.sin(2.0 * math.pi * 5.6 * t)
+            from vibewhl.core.dsp import synth_organ_speech_bank
+
+            p_freqs: list[float] = []
+            p_amps: list[float] = []
+            p_taus: list[float] = []
+            p_chiffs: list[float] = []
+            p_phases: list[float] = []
             for semis, weight, bright_exp in ranks:
                 fp = f_hz * (2.0 ** (semis / 12.0))
                 if fp < 24.0 or fp >= nyq:
                     continue
                 k_max = min(20, int(min(15500.0, nyq) / fp))
-                ph_base = 2.0 * math.pi * fp * t
-                rank_sig = np.zeros(n_s, dtype=np.float64)
                 for k in range(1, k_max + 1):
                     # Per-harmonic speech chiff (higher partials speak earlier, then settle)
-                    tau_k = 0.010 + 0.004 * k
-                    chiff = 1.0 + (0.35 if k in (2, 3, 4) else 0.0) * np.exp(-t / 0.028)
-                    amp_k = (k**bright_exp) * (1.0 - np.exp(-t / tau_k)) * chiff
-                    rank_sig += amp_k * np.sin(
-                        k * ph_base + rng.uniform(0.0, 2.0 * math.pi)
-                    )
+                    p_freqs.append(fp * k)
+                    p_amps.append(weight * (k**bright_exp))
+                    p_taus.append(0.010 + 0.004 * k)
+                    p_chiffs.append(0.35 if k in (2, 3, 4) else 0.0)
+                    p_phases.append(float(rng.uniform(0.0, 2.0 * math.pi)))
                 if self.celeste_cents > 0.2 and semis == 0:
                     fc = fp * (2.0 ** (self.celeste_cents / 1200.0))
-                    rank_sig += 0.35 * np.sin(2.0 * math.pi * fc * t)
-                pipe_sum += weight * rank_sig
+                    p_freqs.append(fc)
+                    p_amps.append(weight * 0.35)
+                    p_taus.append(0.0)
+                    p_chiffs.append(0.0)
+                    p_phases.append(0.0)
+
+            pipe_sum = synth_organ_speech_bank(
+                n_s,
+                np.array(p_freqs, dtype=np.float64),
+                np.array(p_amps, dtype=np.float64),
+                np.array(p_taus, dtype=np.float64),
+                np.array(p_chiffs, dtype=np.float64),
+                np.array(p_phases, dtype=np.float64),
+                chiff_tau_s=0.028,
+            ).astype(np.float64)
+            trem = 1.0 + 0.06 * self.tremulant * np.sin(2.0 * math.pi * 5.6 * t)
 
             # Wind speech noise bandpassed around pipe mouth
             air_amt = max(self.airy, pull_air * 0.6)
@@ -926,6 +942,8 @@ class FluegelschlagSynth(_SwtdPhysicalBase):
         vel: float,
         rng: np.random.Generator,
     ) -> np.ndarray:
+        from vibewhl.core.dsp import synth_decaying_modal_bank
+
         t = np.arange(n_s, dtype=np.float64) / float(SAMPLE_RATE)
         nyq = SAMPLE_RATE * 0.44
         # Piano inharmonicity coefficient B scales strongly with pitch
@@ -935,8 +953,12 @@ class FluegelschlagSynth(_SwtdPhysicalBase):
         n_harm = min(22, int(nyq / max(28.0, f_hz)))
         # Trichord unison detuning (two/three strings per key above bass)
         unisons = (0.0,) if midi_key < 36 else (-0.85, 0.0, 0.95)
-        sig = np.zeros(n_s, dtype=np.float64)
+        n_uni = float(len(unisons))
         base_decay = float(np.clip(5.2 * (2.0 ** (-(midi_key - 48) / 26.0)), 0.45, 7.5))
+        p_freqs: list[float] = []
+        p_amps: list[float] = []
+        p_decays: list[float] = []
+        p_phases: list[float] = []
         for k in range(1, n_harm + 1):
             fk = f_hz * k * math.sqrt(1.0 + b_coef * (k**2))
             if fk >= nyq:
@@ -945,16 +967,21 @@ class FluegelschlagSynth(_SwtdPhysicalBase):
             strike_comb = abs(math.sin(math.pi * k * 0.125)) + 0.15
             hammer_lpf = 1.0 / (1.0 + (fk * tau_contact * 1.8) ** 2.2)
             vel_tilt = (vel ** (0.4 + 0.08 * k)) * (0.45 + 0.55 * self.brightness)
-            amp_k = (strike_comb * hammer_lpf * vel_tilt) / (k**0.75)
-            dec_k = base_decay / (1.0 + 0.14 * (k**1.35))
-            env_k = np.exp(-t / max(0.03, dec_k))
+            amp_k = (strike_comb * hammer_lpf * vel_tilt) / (k**0.75) / n_uni
+            dec_k = max(0.03, base_decay / (1.0 + 0.14 * (k**1.35)))
             for u_c in unisons:
-                fu = fk * (2.0 ** (u_c / 1200.0))
-                sig += (
-                    (amp_k / len(unisons))
-                    * env_k
-                    * np.sin(2.0 * math.pi * fu * t + rng.uniform(0.0, 2.0 * math.pi))
-                )
+                p_freqs.append(fk * (2.0 ** (u_c / 1200.0)))
+                p_amps.append(amp_k)
+                p_decays.append(dec_k)
+                p_phases.append(float(rng.uniform(0.0, 2.0 * math.pi)))
+
+        sig = synth_decaying_modal_bank(
+            n_s,
+            np.array(p_freqs, dtype=np.float64),
+            np.array(p_amps, dtype=np.float64),
+            np.array(p_decays, dtype=np.float64),
+            np.array(p_phases, dtype=np.float64),
+        ).astype(np.float64)
 
         # Felt hammer thump transient
         thump = _mono_lowpass(

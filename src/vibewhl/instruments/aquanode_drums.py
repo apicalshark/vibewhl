@@ -901,6 +901,20 @@ class GrainFreezeSynth(_AquanodeBaseSynth):
         self.output_gain = float(output_gain)
         self._default_release_s = self.release_s
 
+    @classmethod
+    def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
+        return {
+            "position": ParameterSpec(
+                name="position",
+                default=0.25,
+                min_value=0.0,
+                max_value=1.0,
+            ),
+            "blur": ParameterSpec(
+                name="blur", default=0.35, min_value=0.0, max_value=1.0
+            ),
+        }
+
     def parameter_specs(self) -> dict[str, ParameterSpec]:
         return {
             "position": ParameterSpec(
@@ -999,6 +1013,32 @@ class GranulateSynth(_AquanodeBaseSynth):
         self.seed = int(seed)
         self.output_gain = float(output_gain)
         self._default_release_s = 0.35
+
+    @classmethod
+    def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
+        return {
+            "density_hz": ParameterSpec(
+                name="density_hz",
+                default=28.0,
+                min_value=2.0,
+                max_value=120.0,
+                unit="Hz",
+            ),
+            "grain_ms": ParameterSpec(
+                name="grain_ms",
+                default=55.0,
+                min_value=10.0,
+                max_value=250.0,
+                unit="ms",
+            ),
+            "pitch_scatter_cents": ParameterSpec(
+                name="pitch_scatter_cents",
+                default=25.0,
+                min_value=0.0,
+                max_value=200.0,
+                unit="cents",
+            ),
+        }
 
     def parameter_specs(self) -> dict[str, ParameterSpec]:
         return {
@@ -1231,6 +1271,23 @@ class SampleFoundrySynth(_AquanodeBaseSynth):
         self.output_gain = float(output_gain)
         self._default_release_s = 0.25
 
+    @classmethod
+    def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
+        return {
+            "stretch": ParameterSpec(
+                name="stretch",
+                default=1.0,
+                min_value=0.25,
+                max_value=8.0,
+            ),
+            "formant_shift": ParameterSpec(
+                name="formant_shift",
+                default=1.0,
+                min_value=0.5,
+                max_value=2.0,
+            ),
+        }
+
     def parameter_specs(self) -> dict[str, ParameterSpec]:
         return {
             "stretch": ParameterSpec(
@@ -1389,6 +1446,17 @@ class MultipartSamplerSynth(_AquanodeBaseSynth):
         self.seed = int(seed)
         self.output_gain = float(output_gain)
         self._default_release_s = 0.25
+
+    @classmethod
+    def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
+        return {
+            "output_gain": ParameterSpec(
+                name="output_gain",
+                default=0.85,
+                min_value=0.0,
+                max_value=2.0,
+            ),
+        }
 
     def parameter_specs(self) -> dict[str, ParameterSpec]:
         return {
@@ -1552,6 +1620,23 @@ class SlicerSynth(_AquanodeBaseSynth):
         self.output_gain = float(output_gain)
         self._default_release_s = 0.15
 
+    @classmethod
+    def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
+        return {
+            "num_slices": ParameterSpec(
+                name="num_slices",
+                default=8.0,
+                min_value=2.0,
+                max_value=32.0,
+            ),
+            "stutter_repeats": ParameterSpec(
+                name="stutter_repeats",
+                default=1.0,
+                min_value=1.0,
+                max_value=8.0,
+            ),
+        }
+
     def parameter_specs(self) -> dict[str, ParameterSpec]:
         return {
             "num_slices": ParameterSpec(
@@ -1633,6 +1718,25 @@ class PhraseMakerSynth(_AquanodeBaseSynth):
         self.seed = int(seed)
         self.output_gain = float(output_gain)
         self._default_release_s = 0.25
+
+    @classmethod
+    def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
+        return {
+            "chop_ms": ParameterSpec(
+                name="chop_ms",
+                default=65.0,
+                min_value=15.0,
+                max_value=300.0,
+                unit="ms",
+            ),
+            "crossfade_ms": ParameterSpec(
+                name="crossfade_ms",
+                default=8.0,
+                min_value=1.0,
+                max_value=40.0,
+                unit="ms",
+            ),
+        }
 
     def parameter_specs(self) -> dict[str, ParameterSpec]:
         return {

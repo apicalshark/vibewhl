@@ -111,14 +111,16 @@ def _bowed_helmholtz_voice(
         2.0 * np.pi * vibrato_hz * t
     ) * np.minimum(1.0, t / 0.25)
     phase = 2.0 * np.pi * np.cumsum(freq_hz * vib) / float(SAMPLE_RATE)
+    from vibewhl.core.dsp import synth_harmonic_series_from_phase
+
     # Helmholtz sawtooth harmonics shaped by bow-position comb sin(n * pi * beta)
-    sig = np.zeros(n_samples, dtype=np.float64)
     beta = float(np.clip(bow_pos, 0.05, 0.45))
-    max_h = min(18, int((SAMPLE_RATE * 0.42) / max(20.0, freq_hz)))
-    for h in range(1, max(2, max_h) + 1):
-        comb = abs(math.sin(h * math.pi * beta))
-        roll = 1.0 / (h ** (1.35 - 0.5 * bow_force))
-        sig += (comb * roll) * np.sin(h * phase)
+    max_h = max(2, min(18, int((SAMPLE_RATE * 0.42) / max(20.0, freq_hz))))
+    h_idx = np.arange(1, max_h + 1, dtype=np.float64)
+    weights = np.abs(np.sin(h_idx * math.pi * beta)) / (
+        h_idx ** (1.35 - 0.5 * bow_force)
+    )
+    sig = synth_harmonic_series_from_phase(phase, weights).astype(np.float64)
     # Rosin bow friction noise
     rosin = _sosfilt(
         _biquad_bandpass_sos(min(4500.0, freq_hz * 4.5), 1.8),
@@ -526,6 +528,12 @@ class StringsSectionSynth(_AquanodeBaseSynth):
                 np.float64
             )
             vel = float(note.velocity) / 127.0
+            from vibewhl.core.dsp import synth_harmonic_series_from_phase
+
+            str_weights = np.array(
+                [1.0, 0.45, 0.25 * self.bow_pressure, 0.14 * self.bow_pressure],
+                dtype=np.float64,
+            )
             stereo = np.zeros((2, n_len), dtype=np.float64)
             for p_idx in range(self.players):
                 f = freq * (2.0 ** (detunes[p_idx] / 1200.0))
@@ -533,12 +541,7 @@ class StringsSectionSynth(_AquanodeBaseSynth):
                 ph = 2.0 * np.pi * f * t + 0.008 * np.sin(
                     2.0 * np.pi * vib_rate * t + p_idx
                 )
-                s = (
-                    np.sin(ph)
-                    + 0.45 * np.sin(2.0 * ph)
-                    + 0.25 * self.bow_pressure * np.sin(3.0 * ph)
-                    + 0.14 * self.bow_pressure * np.sin(4.0 * ph)
-                )
+                s = synth_harmonic_series_from_phase(ph, str_weights).astype(np.float64)
                 pan = float(pans[p_idx])
                 stereo[0] += s * math.cos((pan + 1.0) * 0.25 * math.pi)
                 stereo[1] += s * math.sin((pan + 1.0) * 0.25 * math.pi)
@@ -862,14 +865,25 @@ class SitarSynth(_AquanodeBaseSynth):
             buzz = raw + self.jawari_buzz * (
                 np.maximum(raw, 0.0) ** 2 * 2.2 - 0.35 * np.abs(raw)
             )
-            t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
-            symp = np.zeros(n_len, dtype=np.float64)
             if self.sympathetic_mix > 1e-4:
-                for r in symp_ratios:
-                    sf = freq * r
-                    if sf < SAMPLE_RATE * 0.42:
-                        symp += np.exp(-t / 0.85) * np.sin(2.0 * np.pi * sf * t)
-                symp /= len(symp_ratios)
+                from vibewhl.core.dsp import synth_decaying_modal_bank
+
+                s_freqs = [
+                    freq * r for r in symp_ratios if freq * r < SAMPLE_RATE * 0.42
+                ]
+                if s_freqs:
+                    inv_n = 1.0 / float(len(symp_ratios))
+                    symp = synth_decaying_modal_bank(
+                        n_len,
+                        np.array(s_freqs, dtype=np.float64),
+                        np.full(len(s_freqs), inv_n, dtype=np.float64),
+                        np.full(len(s_freqs), 0.85, dtype=np.float64),
+                        np.zeros(len(s_freqs), dtype=np.float64),
+                    ).astype(np.float64)
+                else:
+                    symp = np.zeros(n_len, dtype=np.float64)
+            else:
+                symp = np.zeros(n_len, dtype=np.float64)
             sig = buzz * 0.8 + symp * (self.sympathetic_mix * 0.9)
             vel = float(note.velocity) / 127.0
             _mix_voice(
@@ -1396,36 +1410,41 @@ class PianoModelSynth(_AquanodeBaseSynth):
         for note, s0, gate, n_len, freq in _render_note_spans(
             notes, tl, total, self.release_s
         ):
-            t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
+            from vibewhl.core.dsp import synth_decaying_modal_bank
+
             vel = float(note.velocity) / 127.0
-            env = _adsr(n_len, gate, 0.002, 1.6, 0.18, self.release_s).astype(
-                np.float64
-            )
-            sig = np.zeros(n_len, dtype=np.float64)
+            env = _adsr(n_len, gate, 0.002, 1.6, 0.18, self.release_s)
+            p_freqs: list[float] = []
+            p_amps: list[float] = []
+            p_decays: list[float] = []
             # Coupled 3-string bichord/trichord with stiff-string inharmonicity sqrt(1 + B*k^2)
             for h in range(1, 12):
                 f_h = freq * h * math.sqrt(1.0 + self.inharmonicity * (h**2))
                 if f_h > SAMPLE_RATE * 0.44:
                     break
                 h_decay = 2.2 / (h ** (0.95 - 0.35 * bright))
-                h_amp = (1.0 / (h ** (1.45 - 0.7 * bright * vel))) * np.exp(
-                    -t / h_decay
-                )
+                h_amp = 1.0 / (h ** (1.45 - 0.7 * bright * vel))
                 for dc in string_offs:
-                    sig += h_amp * np.sin(
-                        2.0 * np.pi * f_h * (2.0 ** (dc / 1200.0)) * t
-                    )
+                    p_freqs.append(f_h * (2.0 ** (dc / 1200.0)))
+                    p_amps.append(h_amp)
+                    p_decays.append(h_decay)
             if self.sympathetic_mix > 1e-4:
-                sig += (
-                    self.sympathetic_mix
-                    * 0.18
-                    * np.exp(-t / 1.5)
-                    * np.sin(2.0 * np.pi * (freq * 2.0) * t)
-                )
+                p_freqs.append(freq * 2.0)
+                p_amps.append(self.sympathetic_mix * 0.18)
+                p_decays.append(1.5)
+            sig = synth_decaying_modal_bank(
+                n_len,
+                np.array(p_freqs, dtype=np.float64),
+                np.array(p_amps, dtype=np.float64),
+                np.array(p_decays, dtype=np.float64),
+                np.zeros(len(p_freqs), dtype=np.float64),
+            )
             pan = float(np.clip((int(note.pitch) - 60) / 42.0, -0.65, 0.65))
             _mix_voice(
                 out,
-                (sig * env * vel * 0.16 * self.output_gain).astype(np.float32),
+                (sig * env * np.float32(vel * 0.16 * self.output_gain)).astype(
+                    np.float32, copy=False
+                ),
                 s0,
                 pan=pan,
             )

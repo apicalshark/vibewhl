@@ -173,18 +173,9 @@ def _fft_filter_gain_curve(
 def _comb_1d(
     x: np.ndarray, delay_samples: int, feedback: float, feedforward: float
 ) -> np.ndarray:
-    from scipy.signal import lfilter
+    from vibewhl.core.dsp import feedback_comb_1d
 
-    d = max(1, int(delay_samples))
-    fb = float(np.clip(feedback, -0.95, 0.95))
-    ff = float(np.clip(feedforward, -1.0, 1.0))
-    b = np.zeros(d + 1, dtype=np.float64)
-    a = np.zeros(d + 1, dtype=np.float64)
-    b[0] = 1.0
-    b[d] = ff
-    a[0] = 1.0
-    a[d] = -fb
-    return lfilter(b, a, x.astype(np.float64)).astype(np.float32)
+    return feedback_comb_1d(x, delay_samples, feedback, feedforward)
 
 
 @dataclass
