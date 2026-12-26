@@ -9,6 +9,12 @@ from typing import Any
 import numpy as np
 
 from vibewhl.core.errors import LookupValidationError, ParameterValidationError
+from vibewhl.fx._studio_meta_a import (
+    _STUDIO_FX_DEFAULTS_A,
+    _STUDIO_FX_RANGES_A,
+)
+from vibewhl.fx._studio_meta_b import _STUDIO_FX_DEFAULTS_B
+from vibewhl.fx._studio_meta_c import _STUDIO_FX_RANGES_B
 from vibewhl.fx._studio_specs_a import _STUDIO_FX_SPECS_A
 from vibewhl.fx._studio_specs_b import _STUDIO_FX_SPECS_B
 
@@ -16,6 +22,14 @@ from vibewhl.fx._studio_specs_b import _STUDIO_FX_SPECS_B
 _STUDIO_FX_SPECS: dict[str, tuple[str, str, str, tuple[str, ...], bool]] = {
     **_STUDIO_FX_SPECS_A,
     **_STUDIO_FX_SPECS_B,
+}
+_STUDIO_FX_DEFAULTS: dict[str, dict[str, Any]] = {
+    **_STUDIO_FX_DEFAULTS_A,
+    **_STUDIO_FX_DEFAULTS_B,
+}
+_STUDIO_FX_RANGES: dict[str, dict[str, tuple[float | None, float | None]]] = {
+    **_STUDIO_FX_RANGES_A,
+    **_STUDIO_FX_RANGES_B,
 }
 
 _STUDIO_FX_BY_QUALNAME: dict[tuple[str, str], str] = {
@@ -223,12 +237,14 @@ def register_studio_fx_stages(
             descriptor_cls(
                 name=stage_name,
                 factory=_make_studio_fx_factory(stage_name),
-                defaults={},
+                defaults=dict(_STUDIO_FX_DEFAULTS.get(stage_name, {})),
+                param_ranges=dict(_STUDIO_FX_RANGES.get(stage_name, {})),
                 category=category,
                 tags=(category, "studio-fx"),
                 description=description,
                 presets=presets,
                 has_internal_mix=has_internal_mix,
                 stream_safe=False,
+                dispatch_mode="studio_fx",
             )
         )

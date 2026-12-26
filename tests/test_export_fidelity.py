@@ -628,3 +628,117 @@ def test_compute_m4a_peak_trim_db_matches_encode_m4a_frames_true_peak(
         20.0 * np.log10(float(np.max(np.abs(piped))) / float(np.max(np.abs(isp.data))))
     )
     assert reported_trim == pytest.approx(actual_trim_db, abs=0.01)
+
+
+def test_resampled_wav_cues_batch_immutability_and_session_cue_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 9: Resampled WAV cue/loop/BWF scaling, batch metadata immutability, and Session .cue sidecar publish/rollback."""
+    import os
+
+    from vibewhl.assembly import Session
+    from vibewhl.core._wav_chunks import (
+        BwfMetadata,
+        CueMarker,
+        SamplerLoop,
+        read_wav_riff_chunks,
+    )
+    from vibewhl.core.export import (
+        ExportConfig,
+        ExportMetadata,
+        export_buffer,
+        export_buffer_batch,
+    )
+
+    # 1. 48 kHz -> 44.1 kHz rescaling of CueMarker, SamplerLoop, BwfMetadata, and .cue sidecar
+    buf = AudioBuffer(np.zeros((2, 48000 * 2), dtype=np.float32))
+    meta = ExportMetadata(
+        title="ResampleTest",
+        cue_markers=(
+            CueMarker(position_samples=24000, label="Half"),
+            CueMarker(position_samples=48000, label="One"),
+        ),
+        sampler_loop=SamplerLoop(start_sample=24000, end_sample=48000),
+        bwf=BwfMetadata(time_reference=48000),
+    )
+    wav_441 = tmp_path / "resampled.wav"
+    res = export_buffer(
+        buf,
+        wav_441,
+        sample_rate=44100,
+        metadata=meta,
+        write_cue_sheet=True,
+    )
+    assert res.sidecar_paths == (wav_441.with_suffix(".cue"),)
+    assert wav_441.with_suffix(".cue").exists()
+
+    chunks = read_wav_riff_chunks(wav_441)
+    assert [c["position_samples"] for c in chunks["cue_markers"]] == [22050, 44100]
+    assert chunks["smpl"]["loops"][0]["start_sample"] == 22050
+    assert chunks["smpl"]["loops"][0]["end_sample"] == 44100
+    assert chunks["bext"]["time_reference"] == 44100
+    cue_text = wav_441.with_suffix(".cue").read_text(encoding="utf-8")
+    assert "INDEX 01 00:01:00" in cue_text
+
+    # 2. export_buffer_batch multi-rate does not mutate shared ExportMetadata
+    batch_items = [
+        (
+            tmp_path / "b48.wav",
+            ExportConfig(
+                format="wav", sample_rate=48000, metadata=meta, write_cue_sheet=True
+            ),
+        ),
+        (
+            tmp_path / "b441.wav",
+            ExportConfig(
+                format="wav", sample_rate=44100, metadata=meta, write_cue_sheet=True
+            ),
+        ),
+    ]
+    batch_results = export_buffer_batch(buf, batch_items)
+    assert len(batch_results) == 2
+    assert [c.position_samples for c in meta.cue_markers] == [24000, 48000]
+    assert (
+        read_wav_riff_chunks(tmp_path / "b48.wav")["cue_markers"][0]["position_samples"]
+        == 24000
+    )
+    assert (
+        read_wav_riff_chunks(tmp_path / "b441.wav")["cue_markers"][0][
+            "position_samples"
+        ]
+        == 22050
+    )
+
+    # 3. Session.render() at 44.1 kHz with write_cue_sheet=True publishes mix.cue with scaled Chorus cue at 88200
+    sess = Session(bpm=120.0, bars=2.0, title="CueSession")
+    sess.playlist.markers.add(4.0, "Chorus")
+    sess.add_track("Tone", AudioBuffer(np.full((2, 48000 * 4), 0.1, dtype=np.float32)))
+    out_dir = tmp_path / "render_out"
+    export_cfg = ExportConfig(format="wav", sample_rate=44100, write_cue_sheet=True)
+    sess.render(out_dir, exports=[export_cfg])
+    mix_wav = out_dir / "mix.wav"
+    mix_cue = out_dir / "mix.cue"
+    assert mix_wav.exists()
+    assert mix_cue.exists()
+    mix_chunks = read_wav_riff_chunks(mix_wav)
+    chorus_cues = [c for c in mix_chunks["cue_markers"] if c["label"] == "Chorus"]
+    assert len(chorus_cues) == 1
+    assert chorus_cues[0]["position_samples"] == 88200
+
+    # 4. Rollback test: failure during atomic publish restores prior .cue
+    mix_cue.write_text("ORIGINAL_CUE_CONTENT", encoding="utf-8")
+    real_replace = os.replace
+    calls = {"count": 0}
+
+    def _fail_second_replace(
+        src: str | os.PathLike[str], dst: str | os.PathLike[str]
+    ) -> None:
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise OSError("Simulated publish failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _fail_second_replace)
+    with pytest.raises(OSError, match="Simulated publish failure"):
+        sess.render(out_dir, exports=[export_cfg])
+    assert mix_cue.read_text(encoding="utf-8") == "ORIGINAL_CUE_CONTENT"

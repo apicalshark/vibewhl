@@ -212,3 +212,106 @@ def build_session():
     assert res_init_rpp.exit_code == 0, res_init_rpp.output
     assert json.loads(res_init_rpp.output)["source_kind"] == "rpp"
     assert (rpp_proj / "song.py").exists()
+
+
+def test_cli_export_midi_score_transcribe_fidelity_and_ext_validation(
+    tmp_path: Path,
+) -> None:
+    """Item 8: CLI export-midi/export-score Session delegation, audio drop report, transcribe BPM, and ext validation."""
+    import numpy as np
+    import pytest
+    import soundfile as sf
+
+    from vibewhl.core.midi_io import import_midi
+    from vibewhl.core.score_io import import_score
+
+    # 1. Session with muted track, tempo change, CC, marker, and audio track
+    rich_script = tmp_path / "rich_session.py"
+    rich_script.write_text(
+        """import numpy as np
+from vibewhl.assembly import Session
+from vibewhl.core import AudioBuffer, NoteEvent, Pattern, PatternClip, Marker
+from vibewhl.core.midi_io import CCEvent
+from vibewhl.instruments import Synth
+
+def build_session():
+    s = Session(bpm=120.0, bars=2.0, title="RichSession")
+    s.tempo_points = [(0.0, 120.0), (4.0, 132.0)]
+    s.playlist.markers.add(0.0, "Intro")
+    s.playlist.markers.add(4.0, "Drop")
+    pat = Pattern(
+        notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100)],
+        cc_events=[CCEvent(controller=74, value=90, beat=0.5)],
+        length_beats=4.0,
+    )
+    s.add_track("Lead", instrument=Synth("epiano"), clips=[PatternClip(pattern=pat, start_beat=0.0, length_beats=4.0, transpose=2)])
+    s.add_track("MutedTrack", instrument=Synth("epiano"), clips=[PatternClip(pattern=pat, start_beat=0.0, length_beats=4.0)], mute=True)
+    s.add_track("AudioBed", AudioBuffer(np.zeros((2, 4800), dtype=np.float32)))
+    return s
+""",
+        encoding="utf-8",
+    )
+
+    mid_out = tmp_path / "rich.mid"
+    res_mid = runner.invoke(
+        app, ["export-midi", str(rich_script), str(mid_out), "--json"]
+    )
+    assert res_mid.exit_code == 0, res_mid.output
+    mid_payload = json.loads(res_mid.output)
+    assert mid_payload["report"]["is_lossless"] is False
+    assert any(d["category"] == "audio" for d in mid_payload["report"]["dropped"])
+    loaded_mid = import_midi(mid_out)
+    assert "Lead" in loaded_mid.tracks
+    assert "MutedTrack" not in loaded_mid.tracks
+    assert loaded_mid.tracks["Lead"][0].pitch == 62  # transpose=+2 preserved
+    assert len(loaded_mid.tempo_points) >= 2
+    assert len(loaded_mid.markers) >= 2
+
+    score_out = tmp_path / "rich.musicxml"
+    res_score = runner.invoke(
+        app, ["export-score", str(rich_script), str(score_out), "--json"]
+    )
+    assert res_score.exit_code == 0, res_score.output
+    score_payload = json.loads(res_score.output)
+    assert score_payload["report"]["is_lossless"] is False
+    loaded_score, _ = import_score(score_out)
+    assert "Lead" in loaded_score.parts
+    assert "MutedTrack" not in loaded_score.parts
+
+    # 2. Reject invalid .txt extension on export-midi and transcribe without writing file
+    bad_mid = tmp_path / "bad.txt"
+    res_bad_mid = runner.invoke(app, ["export-midi", str(rich_script), str(bad_mid)])
+    assert res_bad_mid.exit_code != 0
+    assert not bad_mid.exists()
+
+    # 3. Synthesize 150 BPM rhythmic click/tone audio and transcribe without --bpm
+    sr = 48000
+    dur = 4.0
+    n = int(sr * dur)
+    audio = np.zeros((2, n), dtype=np.float32)
+    beat_sec = 60.0 / 150.0  # 0.4s per beat
+    t_note = np.arange(int(0.15 * sr), dtype=np.float32) / sr
+    env = np.exp(-12.0 * t_note)
+    burst = (0.6 * np.sin(2.0 * np.pi * 440.0 * t_note) * env).astype(np.float32)
+    for b in range(int(dur / beat_sec)):
+        start = int(b * beat_sec * sr)
+        end = min(n, start + len(burst))
+        audio[:, start:end] += burst[: end - start]
+    wav_150 = tmp_path / "pulse_150.wav"
+    sf.write(str(wav_150), audio.T, sr, subtype="FLOAT")
+
+    bad_tr = tmp_path / "tr_bad.txt"
+    res_bad_tr = runner.invoke(app, ["transcribe", str(wav_150), str(bad_tr)])
+    assert res_bad_tr.exit_code != 0
+    assert not bad_tr.exists()
+
+    tr_mid = tmp_path / "pulse_150.mid"
+    res_tr = runner.invoke(app, ["transcribe", str(wav_150), str(tr_mid), "--json"])
+    assert res_tr.exit_code == 0, res_tr.output
+    tr_payload = json.loads(res_tr.output)
+    assert tr_mid.exists()
+    tr_loaded = import_midi(tr_mid)
+    assert tr_loaded.bpm == pytest.approx(tr_payload["bpm"], abs=0.5)
+    assert (
+        abs(tr_payload["bpm"] - 150.0) <= 15.0 or abs(tr_payload["bpm"] - 75.0) <= 10.0
+    )

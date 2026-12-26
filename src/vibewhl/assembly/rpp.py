@@ -556,6 +556,68 @@ def export_rpp(
     if sections_list:
         report.add_converted(f"markers:{len(sections_list)}")
 
+    # Audit Session-level non-default settings unsupported by standard .rpp
+    if session.master_fx is not None and len(session.master_fx) > 0:
+        report.add_dropped(
+            "fx",
+            "master:fx_chain",
+            f"Master FXChain ({len(session.master_fx)} stage(s)) is not serialized to .rpp.",
+        )
+    if session.post_master_fx is not None and len(session.post_master_fx) > 0:
+        report.add_dropped(
+            "fx",
+            "master:post_master_fx",
+            f"Post-master FXChain ({len(session.post_master_fx)} stage(s)) is not serialized to .rpp.",
+        )
+    if abs(float(session.master_gain_db)) > 1e-9:
+        report.add_dropped(
+            "mix",
+            "master:master_gain_db",
+            f"Master gain ({session.master_gain_db:g} dB) is not serialized to .rpp.",
+        )
+    if abs(float(session.master_width) - 1.0) > 1e-9:
+        report.add_dropped(
+            "mix",
+            "master:master_width",
+            f"Master stereo width ({session.master_width:g}) is not serialized to .rpp.",
+        )
+    if session.pan_law != "-3db_compensated":
+        report.add_dropped(
+            "mix",
+            "master:pan_law",
+            f"Session pan_law ({session.pan_law!r}) is not serialized to .rpp.",
+        )
+    if session.sidechains:
+        report.add_dropped(
+            "routing",
+            "session:sidechains",
+            f"{len(session.sidechains)} sidechain route(s) are not serialized to .rpp.",
+        )
+    if session.modulations:
+        report.add_dropped(
+            "modulation",
+            "session:modulations",
+            f"{len(session.modulations)} session modulation route(s) are not serialized to .rpp.",
+        )
+    if session.vca_groups:
+        report.add_dropped(
+            "mix",
+            "session:vca_groups",
+            f"{len(session.vca_groups)} VCA group(s) are not serialized to .rpp.",
+        )
+    if session.link_groups:
+        report.add_dropped(
+            "mix",
+            "session:link_groups",
+            f"{len(session.link_groups)} mix link group(s) are not serialized to .rpp.",
+        )
+    if session.tuning is not None:
+        report.add_dropped(
+            "tuning",
+            "session:tuning",
+            "Microtonal session tuning is not serialized to .rpp.",
+        )
+
     # Partition buses into submix folders (tracks route into them via track.bus)
     # and aux/return buses (tracks send to them via sends, or is_aux=True).
     bus_children: dict[str, list[Track]] = {bname: [] for bname in session.buses}
@@ -664,13 +726,96 @@ def export_rpp(
             )
             report.add_converted(f"automation:{obj.name}.pan")
 
-        # Report unsupported FX chains transparently
+        # Report unsupported FX chains and non-default strip settings transparently
         if obj.fx is not None and len(obj.fx) > 0:
             report.add_dropped(
                 "fx",
                 f"fx:{obj.name}",
                 "Track/bus FX chains are not serialized into REAPER <FXCHAIN> chunks.",
             )
+        if kind == "bus" and obj.output_bus not in (None, "master"):
+            report.add_dropped(
+                "routing",
+                f"bus:{obj.name}.output_bus",
+                f"Nested bus routing ({obj.name} -> {obj.output_bus}) is not serialized to .rpp.",
+            )
+        if (
+            obj.pan_mode != "balance"
+            or abs(float(obj.pan_l) + 1.0) > 1e-9
+            or abs(float(obj.pan_r) - 1.0) > 1e-9
+        ):
+            report.add_approximated(
+                "mix",
+                f"{kind}:{obj.name}.pan_mode",
+                f"Dual-pan settings (pan_mode={obj.pan_mode!r}, pan_l={obj.pan_l:g}, pan_r={obj.pan_r:g}) approximated as single pan in .rpp.",
+            )
+        if obj.pan_law is not None:
+            report.add_dropped(
+                "mix",
+                f"{kind}:{obj.name}.pan_law",
+                f"Per-{kind} pan_law ({obj.pan_law!r}) is not serialized to .rpp.",
+            )
+        if abs(float(obj.width) - 1.0) > 1e-9:
+            report.add_dropped(
+                "mix",
+                f"{kind}:{obj.name}.width",
+                f"Stereo width ({obj.width:g}) is not serialized to .rpp.",
+            )
+        if obj.phase_invert:
+            report.add_dropped(
+                "mix",
+                f"{kind}:{obj.name}.phase_invert",
+                "Phase inversion is not serialized to .rpp.",
+            )
+        if abs(float(obj.delay_ms)) > 1e-9:
+            report.add_dropped(
+                "mix",
+                f"{kind}:{obj.name}.delay_ms",
+                f"Track/bus delay ({obj.delay_ms:g} ms) is not serialized to .rpp.",
+            )
+        if obj.solo_safe:
+            report.add_dropped(
+                "mix",
+                f"{kind}:{obj.name}.solo_safe",
+                "solo_safe flag is not serialized to .rpp.",
+            )
+        if obj.width_automation is not None and obj.width_automation.points:
+            report.add_dropped(
+                "automation",
+                f"{kind}:{obj.name}.width_automation",
+                "Width automation curve is not serialized to .rpp.",
+            )
+        if obj.mute_automation is not None and obj.mute_automation.points:
+            report.add_dropped(
+                "automation",
+                f"{kind}:{obj.name}.mute_automation",
+                "Mute automation curve is not serialized to .rpp.",
+            )
+        if obj.modulations:
+            report.add_dropped(
+                "modulation",
+                f"{kind}:{obj.name}.modulations",
+                f"{len(obj.modulations)} modulation route(s) are not serialized to .rpp.",
+            )
+        if kind == "track":
+            if obj.midi_fx is not None and len(getattr(obj.midi_fx, "stages", ())) > 0:
+                report.add_dropped(
+                    "midi_fx",
+                    f"track:{obj.name}.midi_fx",
+                    "Track MIDI FX chain is not serialized to .rpp.",
+                )
+            if obj.tuning is not None:
+                report.add_dropped(
+                    "tuning",
+                    f"track:{obj.name}.tuning",
+                    "Track microtonal tuning is not serialized to .rpp.",
+                )
+            if obj.follow_chords or obj.follow_key:
+                report.add_dropped(
+                    "harmony",
+                    f"track:{obj.name}.follow",
+                    "Track follow_chords/follow_key settings are not serialized to .rpp.",
+                )
 
         if kind == "track":
             track_obj: Track = obj
@@ -731,6 +876,9 @@ def export_rpp(
                         ]
                     )
                     report.add_converted(f"audio_clip:{track_obj.name}/{label}")
+                    _audit_audio_clip_rpp_losses(
+                        clip, f"{track_obj.name}/{label}", report
+                    )
                 elif isinstance(clip, PatternClip):
                     clip_beats = (
                         float(clip.length_beats)
@@ -759,6 +907,9 @@ def export_rpp(
                         ]
                     )
                     report.add_converted(f"midi_clip:{track_obj.name}/{label}")
+                    _audit_pattern_clip_rpp_losses(
+                        clip, f"{track_obj.name}/{label}", report
+                    )
 
             report.add_converted(f"track:{track_obj.name}")
 
@@ -767,6 +918,82 @@ def export_rpp(
     lines.append(">")
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return report
+
+
+def _audit_audio_clip_rpp_losses(
+    clip: AudioClip, label: str, report: InterchangeReport
+) -> None:
+    """Record non-default AudioClip DSP/edit fields not represented in .rpp export."""
+    dropped: list[str] = []
+    if abs(float(clip.pan)) > 1e-9:
+        dropped.append(f"pan={clip.pan:g}")
+    if (
+        abs(float(clip.fade_in_ms) - 2.0) > 1e-9
+        or abs(float(clip.fade_out_ms) - 4.0) > 1e-9
+    ):
+        dropped.append(f"fades=({clip.fade_in_ms:g}ms/{clip.fade_out_ms:g}ms)")
+    if not clip.declick or clip.fade_curve != "cosine":
+        dropped.append(f"declick={clip.declick}/fade_curve={clip.fade_curve!r}")
+    if abs(float(clip.stretch_rate) - 1.0) > 1e-9:
+        dropped.append(f"stretch_rate={clip.stretch_rate:g}")
+    if clip.reverse:
+        dropped.append("reverse=True")
+    if clip.warp_markers or clip.beat_warp_markers:
+        dropped.append("warp_markers")
+    if clip.mute:
+        dropped.append("mute=True")
+    if clip.loop:
+        dropped.append("loop=True")
+    if (
+        abs(float(clip.pitch_semitones)) > 1e-9
+        or abs(float(clip.transpose_semitones)) > 1e-9
+        or abs(float(clip.detune_cents)) > 1e-9
+        or clip.formant_shift is not None
+    ):
+        dropped.append("pitch/formant")
+    if clip.fx is not None:
+        dropped.append("clip_fx")
+    if (
+        clip.gain_envelope is not None
+        or clip.pan_envelope is not None
+        or clip.pitch_envelope is not None
+        or clip.fx_envelopes
+        or clip.pitch_map is not None
+    ):
+        dropped.append("clip_envelopes")
+    if dropped:
+        report.add_dropped(
+            "clip_dsp",
+            f"audio_clip:{label}",
+            f"AudioClip DSP/edit settings not serialized to .rpp: {', '.join(dropped)}.",
+        )
+
+
+def _audit_pattern_clip_rpp_losses(
+    clip: PatternClip, label: str, report: InterchangeReport
+) -> None:
+    """Record non-default PatternClip transform/DSP fields not represented in .rpp export."""
+    dropped: list[str] = []
+    if abs(float(clip.offset_beats)) > 1e-9:
+        dropped.append(f"offset_beats={clip.offset_beats:g}")
+    if int(clip.transpose) != 0:
+        dropped.append(f"transpose={clip.transpose}")
+    if abs(float(clip.gain_db)) > 1e-9:
+        dropped.append(f"gain_db={clip.gain_db:g}")
+    if clip.mute:
+        dropped.append("mute=True")
+    if clip.follow_chords or clip.follow_key:
+        dropped.append("follow_chords/follow_key")
+    if clip.groove is not None:
+        dropped.append("groove")
+    if clip.midi_fx is not None and len(getattr(clip.midi_fx, "stages", ())) > 0:
+        dropped.append("midi_fx")
+    if dropped:
+        report.add_dropped(
+            "clip_dsp",
+            f"midi_clip:{label}",
+            f"PatternClip transform/DSP settings not serialized to .rpp: {', '.join(dropped)}.",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -888,6 +1115,9 @@ def import_rpp(
             prev_t = 0.0
             prev_bpm = parsed_pts[0][1]
             bpm = prev_bpm
+            cur_bar_idx = 0
+            last_meter_beat = 0.0
+            cur_bpb = float(num) * (4.0 / float(den))
             for t_sec, pt_bpm, ts_packed in parsed_pts:
                 if t_sec > prev_t:
                     cur_beat += (t_sec - prev_t) * (prev_bpm / 60.0)
@@ -896,10 +1126,16 @@ def import_rpp(
                     ts_num = max(1, min(_MAX_METER_NUMERATOR, ts_packed & 0xFFFF))
                     ts_den = (ts_packed >> 16) & 0xFFFF
                     if ts_den in (1, 2, 4, 8, 16, 32):
-                        bar_idx = max(0, round(cur_beat / max(1, num)))
+                        delta_beats = max(0.0, cur_beat - last_meter_beat)
+                        bar_idx = max(
+                            0, cur_bar_idx + round(delta_beats / max(1e-6, cur_bpb))
+                        )
                         meter_changes[bar_idx] = MeterChange(
                             bar=bar_idx, numerator=ts_num, denominator=ts_den
                         )
+                        cur_bar_idx = bar_idx
+                        last_meter_beat = cur_beat
+                        cur_bpb = float(ts_num) * (4.0 / float(ts_den))
                 prev_t = t_sec
                 prev_bpm = pt_bpm
             report.add_converted(f"tempo_envelope:{len(tempo_points)} points")
@@ -1269,10 +1505,25 @@ def import_rpp(
         if not aux_lines:
             continue
         dest_name = parsed_names[dest_idx]
+        target_bus_name = dest_name
         if dest_name not in session.buses:
-            # Ensure destination exists as an aux bus if a regular track also had AUXRECV
-            aux_bus = session.add_bus(dest_name)
-            aux_bus.is_aux = True
+            if dest_name in session.tracks:
+                aux_name = f"{dest_name} (Aux)"
+                suffix = 2
+                while aux_name in session.tracks or aux_name in session.buses:
+                    aux_name = f"{dest_name} (Aux {suffix})"
+                    suffix += 1
+                aux_bus = session.add_bus(aux_name)
+                aux_bus.is_aux = True
+                target_bus_name = aux_name
+                report.add_approximated(
+                    "routing",
+                    f"auxrecv:{dest_name}",
+                    f"Track '{dest_name}' contains items and AUXRECV sends; routed sends to separate aux bus '{aux_name}'.",
+                )
+            else:
+                aux_bus = session.add_bus(dest_name)
+                aux_bus.is_aux = True
         for vals in aux_lines:
             if len(vals) < 3:
                 continue
@@ -1294,7 +1545,7 @@ def import_rpp(
             else:
                 tap = "post_fader"
             route = SendRoute(
-                target=dest_name,
+                target=target_bus_name,
                 gain_db=send_gain_db,
                 tap=tap,
                 mute=send_mute,
@@ -1310,7 +1561,58 @@ def import_rpp(
             if isinstance(src_obj.sends, list):
                 src_obj.sends.append(route)
             else:
-                src_obj.sends[dest_name] = route
-            report.add_converted(f"send:{src_name}->{dest_name}")
+                src_obj.sends[target_bus_name] = route
+            report.add_converted(f"send:{src_name}->{target_bus_name}")
+
+    # Derive session.bars from imported clips, audio, markers, tempo points, and meter changes
+    max_end_beat = 0.0
+    for tp_beat, _ in session.tempo_points:
+        max_end_beat = max(max_end_beat, float(tp_beat))
+    for mc in meter_map.changes:
+        max_end_beat = max(max_end_beat, float(timeline._bars_to_beats(mc.bar + 1)))
+    for sec in session.playlist.sections.sections:
+        max_end_beat = max(
+            max_end_beat, float(sec.start_beat) + max(0.0, float(sec.length_beats))
+        )
+    for tr in session.tracks.values():
+        if tr.audio is not None and tr.audio.num_samples > 0:
+            end_sec = (
+                max(0, int(tr.offset_samples)) + tr.audio.num_samples
+            ) / SAMPLE_RATE
+            max_end_beat = max(max_end_beat, float(timeline.seconds_to_beats(end_sec)))
+        for clip in tr.clips:
+            if isinstance(clip, AudioClip):
+                if clip.length_beats is not None:
+                    dur_b = float(clip.length_beats)
+                elif isinstance(clip.source, AudioBuffer):
+                    dur_b = float(
+                        timeline.seconds_to_beats(clip.source.duration_seconds)
+                    )
+                else:
+                    dur_b = 0.0
+                max_end_beat = max(
+                    max_end_beat, float(clip.start_beat) + max(0.0, dur_b)
+                )
+            elif isinstance(clip, PatternClip):
+                dur_b = (
+                    float(clip.length_beats)
+                    if clip.length_beats is not None
+                    else float(clip.pattern.length_beats or 0.0)
+                )
+                max_end_beat = max(
+                    max_end_beat, float(clip.start_beat) + max(0.0, dur_b)
+                )
+
+    max_allowed_beats = float(timeline.seconds_to_beats(_MAX_SESSION_SECONDS))
+    clamped_beat = min(max_end_beat, max_allowed_beats)
+    if clamped_beat > 0.0:
+        if len(meter_map.changes) > 1:
+            bars_est = 1
+            while timeline._bars_to_beats(float(bars_est)) < clamped_beat - 1e-6:
+                bars_est += 1
+            session.bars = float(bars_est)
+        else:
+            bpb = max(1e-6, float(timeline._bars_to_beats(1.0)))
+            session.bars = float(max(1, math.ceil((clamped_beat - 1e-6) / bpb)))
 
     return session, report

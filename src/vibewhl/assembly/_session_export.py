@@ -7,10 +7,18 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from vibewhl.core.buffer import (
+    AudioBuffer,
     ClipGuard,
 )
 from vibewhl.core.dither import DitherMode
-from vibewhl.core.export import ExportConfig, ExportFormat, ExportMetadata
+from vibewhl.core.export import (
+    ExportBatchItem,
+    ExportConfig,
+    ExportFormat,
+    ExportMetadata,
+    ExportResult,
+    export_buffer_batch,
+)
 from vibewhl.core.interchange import InterchangeReport
 from vibewhl.core.midi_io import (
     KeySignatureEvent,
@@ -32,42 +40,48 @@ else:
     _SessionMixinHost = object
 
 
+def _export_mix_batch_with_sidecars(
+    mix_buf: AudioBuffer,
+    items: Sequence[ExportBatchItem],
+    stage_path: Path,
+    out_root: Path,
+    staged_mix_files: list[tuple[Path, Path]],
+) -> list[ExportResult]:
+    """Export mix batch and register any written sidecar files for atomic publish/rollback."""
+    results = export_buffer_batch(mix_buf, items)
+    seen = {staged for staged, _ in staged_mix_files}
+    for res in results:
+        for sc in res.sidecar_paths:
+            if sc not in seen:
+                rel = sc.relative_to(stage_path)
+                staged_mix_files.append((sc, out_root / rel))
+                seen.add(sc)
+    return results
+
+
 class _SessionExportMixin(_SessionMixinHost):
     """Internal Session mixin."""
 
-    def export_midi(
+    def _resolve_symbolic_export(
         self,
-        path: str | Path,
         *,
-        ticks_per_beat: int = 480,
-        tempo_step_beats: float = 0.25,
+        format_name: str,
         include_muted_tracks: bool = False,
-        key_signatures: Sequence[KeySignatureEvent | tuple[float, str]] | None = None,
-        program_changes: Mapping[
-            str,
-            Sequence[ProgramChangeEvent | tuple[float, int] | tuple[float, int, int]],
-        ]
-        | None = None,
-        midi_type: Literal[0, 1] = 1,
-        mpe: bool = False,
-        mpe_zone: Literal["lower", "upper"] = "lower",
-        mpe_member_channels: int = 15,
-        mpe_pitch_bend_range: float = 48.0,
         report: InterchangeReport | None = None,
-    ) -> MidiExportResult:
-        """Export active ``PatternClip`` tracks in this Session to a Type-1 MIDI file.
-
-        Expands non-muted ``PatternClip`` instances (respecting muted sections and
-        track mute/solo state unless ``include_muted_tracks=True``), preserving
-        ``NoteEvent``, ``CCEvent``, ``PitchBendEvent``, ``tempo_points``, and
-        ``meter_map``. Audio-only ``AudioClip`` tracks, FX chains, and other
-        non-MIDI features are omitted and recorded in the returned
-        ``MidiExportResult.report`` (and in ``report`` if supplied).
-        """
+    ) -> tuple[
+        dict[str, list[NoteEvent]],
+        dict[str, list[CCEvent]],
+        dict[str, list[PitchBendEvent]],
+        list[KeySignatureEvent],
+        list[tuple[float, str]],
+        InterchangeReport,
+    ]:
+        """Resolve active symbolic tracks, controllers, keys, markers, and drop diagnostics."""
+        target_label = "Standard MIDI" if format_name == "midi" else "Score"
         active_report = (
             report
             if report is not None
-            else InterchangeReport(format="midi", direction="export")
+            else InterchangeReport(format=format_name, direction="export")
         )
         tl = self.timeline
         total_beats = tl._bars_to_beats(self.bars)
@@ -92,13 +106,13 @@ class _SessionExportMixin(_SessionMixinHost):
                 active_report.add_dropped(
                     "effects",
                     f"{track.name}:fx_chain",
-                    f"Track FXChain ({len(track.fx)} stage(s)) cannot be represented in Standard MIDI.",
+                    f"Track FXChain ({len(track.fx)} stage(s)) cannot be represented in {target_label}.",
                 )
             if track.audio is not None:
                 active_report.add_dropped(
                     "audio",
                     f"{track.name}:audio",
-                    "Pre-rendered Track.audio buffer cannot be represented in Standard MIDI.",
+                    f"Pre-rendered Track.audio buffer cannot be represented in {target_label}.",
                 )
             for lane_name, lane_obj in (
                 ("volume_automation", track.volume_automation),
@@ -109,7 +123,7 @@ class _SessionExportMixin(_SessionMixinHost):
                     active_report.add_dropped(
                         "automation",
                         f"{track.name}:{lane_name}",
-                        f"Track '{lane_name}' curve is not converted to Standard MIDI.",
+                        f"Track '{lane_name}' curve is not converted to {target_label}.",
                     )
 
             clips = self._merged_clips(track)
@@ -124,13 +138,13 @@ class _SessionExportMixin(_SessionMixinHost):
                     active_report.add_dropped(
                         "audio",
                         f"{track.name}:AudioClip@{float(c.start_beat):.3f}",
-                        "Standard MIDI cannot represent AudioClip audio lanes.",
+                        f"{target_label} cannot represent AudioClip audio lanes.",
                     )
                 elif isinstance(c, AutomationClip):
                     active_report.add_dropped(
                         "automation",
                         f"{track.name}:AutomationClip@{float(c.start_beat):.3f}",
-                        "Standard MIDI export does not convert AutomationClip parameter curves.",
+                        f"{target_label} export does not convert AutomationClip parameter curves.",
                     )
 
             raw_notes, raw_cc, raw_bends = self._resolve_track_midi_events(
@@ -155,30 +169,28 @@ class _SessionExportMixin(_SessionMixinHost):
                 active_report.add_dropped(
                     "effects",
                     f"bus:{bus.name}:fx_chain",
-                    f"Bus FXChain ({len(bus.fx)} stage(s)) cannot be represented in Standard MIDI.",
+                    f"Bus FXChain ({len(bus.fx)} stage(s)) cannot be represented in {target_label}.",
                 )
         if self.master_fx is not None and len(self.master_fx) > 0:
             active_report.add_dropped(
                 "effects",
                 "master:fx_chain",
-                f"Master FXChain ({len(self.master_fx)} stage(s)) cannot be represented in Standard MIDI.",
+                f"Master FXChain ({len(self.master_fx)} stage(s)) cannot be represented in {target_label}.",
             )
         if self.post_master_fx is not None and len(self.post_master_fx) > 0:
             active_report.add_dropped(
                 "effects",
                 "post_master:fx_chain",
-                f"Post-master FXChain ({len(self.post_master_fx)} stage(s)) cannot be represented in Standard MIDI.",
+                f"Post-master FXChain ({len(self.post_master_fx)} stage(s)) cannot be represented in {target_label}.",
             )
 
-        resolved_keys: list[KeySignatureEvent | tuple[float, str]] | None = (
-            list(key_signatures) if key_signatures is not None else None
-        )
-        if resolved_keys is None and self.playlist.key_map.markers:
-            derived_keys = _derive_key_signatures(
-                self.playlist.key_map, active_report, max_beat=total_beats
+        derived_keys: list[KeySignatureEvent] = []
+        if self.playlist.key_map.markers:
+            derived_keys = list(
+                _derive_key_signatures(
+                    self.playlist.key_map, active_report, max_beat=total_beats
+                )
             )
-            if derived_keys:
-                resolved_keys = list(derived_keys)
 
         pl_markers: list[tuple[float, str]] = [
             (float(m.beat), str(m.name))
@@ -186,6 +198,107 @@ class _SessionExportMixin(_SessionMixinHost):
             if float(m.beat) <= total_beats + 1e-6
         ]
 
+        return (
+            tracks_notes,
+            tracks_cc,
+            tracks_bends,
+            derived_keys,
+            pl_markers,
+            active_report,
+        )
+
+    def _build_score_data(
+        self,
+        *,
+        include_muted_tracks: bool = False,
+        report: InterchangeReport | None = None,
+    ) -> tuple[Any, InterchangeReport]:
+        """Build a ``ScoreData`` snapshot and ``InterchangeReport`` from this Session."""
+        from vibewhl.core.score_io import ScoreData, _parse_key_string
+        from vibewhl.theory.harmony import Key
+
+        tracks_notes, _cc, _bends, derived_keys, _markers, active_report = (
+            self._resolve_symbolic_export(
+                format_name="score",
+                include_muted_tracks=include_muted_tracks,
+                report=report,
+            )
+        )
+        key_sigs: list[tuple[float, Key]] = []
+        for ke in derived_keys:
+            try:
+                key_sigs.append((float(ke.beat), _parse_key_string(str(ke.key))))
+            except (TypeError, ValueError):
+                continue
+        score = ScoreData(
+            parts=tracks_notes,
+            bpm=float(self.bpm),
+            beats_per_bar=int(self.beats_per_bar),
+            tempo_points=list(self.tempo_points),
+            key_signatures=key_sigs,
+            meter_map=self.meter_map,
+            title=str(self.title),
+        )
+        return score, active_report
+
+    def export_score(
+        self,
+        path: str | Path,
+        *,
+        include_muted_tracks: bool = False,
+        report: InterchangeReport | None = None,
+    ) -> InterchangeReport:
+        """Export active symbolic tracks in this Session to MusicXML, MXL, ABC, or LilyPond."""
+        from vibewhl.core.score_io import export_score as _export_score_file
+
+        score, active_report = self._build_score_data(
+            include_muted_tracks=include_muted_tracks, report=report
+        )
+        file_report = _export_score_file(score, path)
+        active_report.converted.extend(file_report.converted)
+        active_report.approximated.extend(file_report.approximated)
+        active_report.dropped.extend(file_report.dropped)
+        active_report.info.extend(file_report.info)
+        return active_report
+
+    def export_midi(
+        self,
+        path: str | Path,
+        *,
+        ticks_per_beat: int = 480,
+        tempo_step_beats: float = 0.25,
+        include_muted_tracks: bool = False,
+        key_signatures: Sequence[KeySignatureEvent | tuple[float, str]] | None = None,
+        program_changes: Mapping[
+            str,
+            Sequence[ProgramChangeEvent | tuple[float, int] | tuple[float, int, int]],
+        ]
+        | None = None,
+        midi_type: Literal[0, 1] = 1,
+        mpe: bool = False,
+        mpe_zone: Literal["lower", "upper"] = "lower",
+        mpe_member_channels: int = 15,
+        mpe_pitch_bend_range: float = 48.0,
+        report: InterchangeReport | None = None,
+    ) -> MidiExportResult:
+        """Export active ``PatternClip`` tracks in this Session to a Type-1 MIDI file."""
+        (
+            tracks_notes,
+            tracks_cc,
+            tracks_bends,
+            derived_keys,
+            pl_markers,
+            active_report,
+        ) = self._resolve_symbolic_export(
+            format_name="midi",
+            include_muted_tracks=include_muted_tracks,
+            report=report,
+        )
+        resolved_keys: list[KeySignatureEvent | tuple[float, str]] | None = (
+            list(key_signatures)
+            if key_signatures is not None
+            else (list(derived_keys) if derived_keys else None)
+        )
         out_path = _export_midi_file(
             tracks_notes,
             path,

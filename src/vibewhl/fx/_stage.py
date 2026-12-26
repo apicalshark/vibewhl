@@ -236,6 +236,8 @@ class FXStage:
             ):
                 return AudioBuffer(buf.data.copy())
             out = run_pedalboard([self.processor], buf.data, SAMPLE_RATE, reset=reset)
+            if not reset:
+                return AudioBuffer(out)
             return AudioBuffer(out).pad_or_trim(buf.num_samples)
         if hasattr(self.processor, "process") and hasattr(self.processor, "reset"):
             raw_out = self.processor.process(buf, reset=reset)
@@ -422,10 +424,12 @@ class FXStage:
         ):
             params["mix"] = None
 
-    def set_param(self, param: str, value: float) -> FXStage:
+    def set_param(self, param: str, value: Any) -> FXStage:
         key = self.param_name(param)
         if key == "enabled":
-            self.enabled = bool(float(value) >= 0.5)
+            self.enabled = (
+                value if isinstance(value, bool) else bool(float(value) >= 0.5)
+            )
             return self
         if self._is_stage_mix_param(key):
             self.mix = float(np.clip(float(value), 0.0, 1.0))
@@ -469,31 +473,61 @@ class FXStage:
                 f"FX stage '{self.name}' has no parameter '{param}'. "
                 f"Available: {', '.join(self.params) or '(none)'}"
             )
-        val_f = validate_finite(str(param), value)
+        current_val = self.params[key]
+        is_numeric_val = isinstance(
+            value, (int, float, np.integer, np.floating)
+        ) and not isinstance(value, bool)
+        is_numeric_param = isinstance(
+            current_val, (int, float, np.integer, np.floating)
+        ) and not isinstance(current_val, bool)
         next_params = dict(self.params)
         self._clear_conflicting_blend_keys(next_params, key)
-        if (
-            isinstance(self.params[key], int)
-            and not isinstance(self.params[key], bool)
-            and isinstance(value, (int, np.integer))
-            and not isinstance(value, bool)
-            and not (str(param) == "sample_rate" and key == "sample_rate_div")
-        ):
-            next_params[key] = int(value)
+        if is_numeric_val:
+            val_f = validate_finite(str(param), value)
+            if (
+                isinstance(current_val, int)
+                and not isinstance(current_val, bool)
+                and not (str(param) == "sample_rate" and key == "sample_rate_div")
+            ):
+                if isinstance(value, (int, np.integer)):
+                    next_params[key] = int(value)
+                elif float(val_f).is_integer():
+                    next_params[key] = round(val_f)
+                else:
+                    from vibewhl.core.errors import ParameterValidationError
+
+                    raise ParameterValidationError(
+                        f"FX stage '{self.name}' parameter '{param}' must be an integer, got {value!r}"
+                    )
+            else:
+                next_params[key] = self._resolve_value(str(param), key, val_f)
         else:
-            next_params[key] = self._resolve_value(str(param), key, val_f)
+            desc = (
+                FX_STAGE_REGISTRY.get(self.method_name)
+                if self.method_name is not None
+                else None
+            )
+            default_allows_none = (
+                desc is not None and key in desc.defaults and desc.defaults[key] is None
+            )
+            if is_numeric_param and not (value is None and default_allows_none):
+                validate_finite(str(param), value)
+            next_params[key] = value
+        new_plugin_config = self.plugin_config
         if self.method_name is not None:
             processor, _ = _build_method_processor_and_flag(
                 self.method_name, next_params
             )
         elif self.is_plugin:
-            _validate_plugin_param(self.processor, key, next_params[key])
+            if is_numeric_val:
+                _validate_plugin_param(self.processor, key, next_params[key])
             processor = _rebuild_plugin(self.processor, self.plugin_config, next_params)
-            self.plugin_config = _capture_plugin_config(processor)
+            new_plugin_config = _capture_plugin_config(processor)
         else:
             raise KeyError(f"FX stage '{self.name}' does not support parameter updates")
         self.processor = processor
         self.params = next_params
+        self.plugin_config = new_plugin_config
         return self
 
     def make_processor(self, overrides: dict[str, float] | None = None) -> Any:
@@ -554,7 +588,14 @@ class FXStage:
                         f"Available: {', '.join(new_params)}"
                     )
                 self._clear_conflicting_blend_keys(new_params, key)
-                new_params[key] = self._resolve_value(str(raw_key), key, float(val))
+                if (
+                    isinstance(self.params.get(key), int)
+                    and not isinstance(self.params.get(key), bool)
+                    and not (str(raw_key) == "sample_rate" and key == "sample_rate_div")
+                ):
+                    new_params[key] = round(float(val))
+                else:
+                    new_params[key] = self._resolve_value(str(raw_key), key, float(val))
             return _build_method_processor_and_flag(self.method_name, new_params)[0]
         if self.is_plugin:
             params = dict(self.params)
@@ -564,7 +605,14 @@ class FXStage:
                     raise KeyError(
                         f"FX stage '{self.name}' has no parameter '{raw_key}'."
                     )
-                params[key] = self._resolve_value(str(raw_key), key, float(val))
+                if (
+                    isinstance(self.params.get(key), int)
+                    and not isinstance(self.params.get(key), bool)
+                    and not (str(raw_key) == "sample_rate" and key == "sample_rate_div")
+                ):
+                    params[key] = round(float(val))
+                else:
+                    params[key] = self._resolve_value(str(raw_key), key, float(val))
             return _rebuild_plugin(self.processor, self.plugin_config, params)
         raise KeyError(f"FX stage '{self.name}' does not expose modulatable parameters")
 

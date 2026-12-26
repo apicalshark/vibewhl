@@ -320,6 +320,7 @@ def modulate_stage_ola(
     win = 0.5 - 0.5 * np.cos(2.0 * np.pi * k / float(block))
     center = 0
     temp_stage = None
+    warned_fallbacks: set[tuple[str, tuple[str, ...]]] = set()
     while center - ola_hop < n:
         p0 = center
         seg = pad_in[:, p0 : p0 + block]
@@ -341,15 +342,29 @@ def modulate_stage_ola(
                 temp_stage.mix = 1.0
             else:
                 for _rk, _val in block_overrides.items():
-                    temp_stage.set_param(str(_rk), float(_val))
+                    _p_key = temp_stage.param_name(str(_rk))
+                    _cur = temp_stage.params.get(_p_key)
+                    if (
+                        isinstance(_cur, int)
+                        and not isinstance(_cur, bool)
+                        and not (
+                            str(_rk) == "sample_rate" and _p_key == "sample_rate_div"
+                        )
+                    ):
+                        temp_stage.set_param(str(_rk), round(float(_val)))
+                    else:
+                        temp_stage.set_param(str(_rk), float(_val))
             wet_buf = process_stage_fn(
                 temp_stage,
                 AudioBuffer(seg.copy()),
                 timeline=timeline,
                 sidechain_trigger=block_trig,
             )
-            wet_arr = wet_buf.data.astype(np.float32)
-        except (KeyError, ValueError, TypeError, RuntimeError):
+            wet_arr = wet_buf.pad_or_trim(block).data.astype(np.float32)
+        except (KeyError, ValueError, TypeError, RuntimeError) as exc:
+            _warn_modulation_fallback(
+                stage.name, block_overrides.keys(), exc, warned_fallbacks
+            )
             wet_arr = (
                 stage.process_wet(AudioBuffer(seg.copy()))
                 .pad_or_trim(block)
@@ -447,8 +462,10 @@ def _stream_process_file(
     chain.reset()
 
     out = Path(output_path)
-    first_chunk = True
     sample_offset = 0
+    total_input_samples = 0
+    written_samples = 0
+    tail_samples = round(tail_sec * SAMPLE_RATE)
     with (
         AudioStreamReader(input_path, target_sample_rate=SAMPLE_RATE) as reader,
         AudioStreamWriter(
@@ -463,33 +480,79 @@ def _stream_process_file(
         ) as writer,
     ):
         for chunk in reader.iter_chunks(chunk_frames):
-            writer.write(
-                chain.process(
-                    chunk,
-                    reset=first_chunk,
-                    allow_stateful_callables=allow_stateful_callables,
-                    sample_offset=sample_offset,
-                )
+            out_chunk = chain.process(
+                chunk,
+                reset=False,
+                allow_stateful_callables=allow_stateful_callables,
+                sample_offset=sample_offset,
             )
+            if out_chunk.num_samples > 0:
+                writer.write(out_chunk)
+                written_samples += out_chunk.num_samples
             sample_offset += chunk.num_samples
-            first_chunk = False
+            total_input_samples += chunk.num_samples
 
-        remaining_tail = round(tail_sec * SAMPLE_RATE)
+        remaining_tail = tail_samples
         while remaining_tail > 0:
             n = min(chunk_frames, remaining_tail)
-            writer.write(
-                chain.process(
-                    AudioBuffer.silence(n),
-                    reset=first_chunk,
-                    allow_stateful_callables=allow_stateful_callables,
-                    sample_offset=sample_offset,
-                )
+            out_chunk = chain.process(
+                AudioBuffer.silence(n),
+                reset=False,
+                allow_stateful_callables=allow_stateful_callables,
+                sample_offset=sample_offset,
             )
+            if out_chunk.num_samples > 0:
+                writer.write(out_chunk)
+                written_samples += out_chunk.num_samples
             sample_offset += n
-            first_chunk = False
             remaining_tail -= n
 
+        expected_total = total_input_samples + tail_samples
+        flush_iters = 0
+        while written_samples < expected_total and flush_iters < 16:
+            missing = expected_total - written_samples
+            flush_n = min(chunk_frames, max(missing, 1024))
+            flushed = chain.process(
+                AudioBuffer.silence(flush_n),
+                reset=False,
+                allow_stateful_callables=allow_stateful_callables,
+                sample_offset=sample_offset,
+            )
+            sample_offset += flush_n
+            flush_iters += 1
+            if flushed.num_samples == 0:
+                break
+            take = min(flushed.num_samples, expected_total - written_samples)
+            if take > 0:
+                writer.write(
+                    flushed.pad_or_trim(take) if take < flushed.num_samples else flushed
+                )
+                written_samples += take
+
     return out
+
+
+def _warn_modulation_fallback(
+    stage_name: str,
+    param_names: Any,
+    exc: Exception,
+    warned: set[tuple[str, tuple[str, ...]]] | None = None,
+) -> None:
+    """Emit a deduplicated UserWarning when modulation falls back to unmodulated audio."""
+    import warnings
+
+    keys = tuple(sorted(str(p) for p in param_names))
+    sig = (str(stage_name), keys)
+    if warned is not None:
+        if sig in warned:
+            return
+        warned.add(sig)
+    joined = ", ".join(keys) or "(unknown)"
+    warnings.warn(
+        f"Modulation fallback on FX stage '{stage_name}' (param(s): {joined}): {exc}",
+        UserWarning,
+        stacklevel=3,
+    )
 
 
 def _pb_stage_tail(stage: FXStage, *, reset: bool) -> tuple[int, bool]:

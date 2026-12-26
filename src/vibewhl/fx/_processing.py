@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
-from pedalboard import Pedalboard, Reverb
+from pedalboard import Pedalboard, PitchShift, Reverb
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.fx._descriptors import FX_STAGE_REGISTRY
@@ -241,8 +241,10 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                         sidechain_trigger=sidechain_trigger,
                     )
                     return _finalize(wet)
-                except (KeyError, ValueError, TypeError, RuntimeError):
-                    pass
+                except (KeyError, ValueError, TypeError, RuntimeError) as exc:
+                    from vibewhl.fx._mod_fastpath import _warn_modulation_fallback
+
+                    _warn_modulation_fallback(stage.name, const_overrides.keys(), exc)
         if not varying:
             if eff_mix is not None:
                 wet = self._process_stage_wet(
@@ -605,6 +607,8 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
     @staticmethod
     def _is_stage_stream_safe(stage: FXStage) -> tuple[bool, str]:
         """Return ``(is_safe, label)`` for streaming / ``reset=False`` execution."""
+        if isinstance(stage.processor, PitchShift):
+            return False, f"{stage.name} (Pedalboard PitchShift is not stream-safe)"
         if stage.is_plugin or stage.stream_safe:
             return True, ""
         key = stage.method_name or stage.name
@@ -680,10 +684,9 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                     out = run_pedalboard(
                         pb_batch, current.data, SAMPLE_RATE, reset=reset
                     )
-                    current = AudioBuffer(out).pad_or_trim(orig_len)
-                pb_batch = []
-                pb_tail_samples = 0
-                pb_tail_fade = False
+                    buf_out = AudioBuffer(out)
+                    current = buf_out.pad_or_trim(orig_len) if reset else buf_out
+                pb_batch, pb_tail_samples, pb_tail_fade = [], 0, False
 
         for idx, stage in enumerate(self._stages):
             stage_curves = compiled.get(idx)
@@ -723,8 +726,7 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
             if stage.is_plugin and stage.mix >= 1.0:
                 t_samps, t_fade = _pb_stage_tail(stage, reset=reset)
                 if t_samps > pb_tail_samples:
-                    pb_tail_samples = t_samps
-                    pb_tail_fade = t_fade
+                    pb_tail_samples, pb_tail_fade = t_samps, t_fade
                 pb_batch.append(stage.processor)
             else:
                 _flush_pb()

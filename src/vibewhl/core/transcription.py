@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -26,6 +27,18 @@ from vibewhl.core.timeline import NoteEvent, Timeline
 from vibewhl.theory.groove import GrooveTemplate, extract_groove
 
 TranscriptionMode = Literal["melody", "drums", "harmony"]
+
+
+@dataclass(frozen=True)
+class TranscriptionResult:
+    """Structured result returned by :func:`transcribe_audio`."""
+
+    pattern: Pattern
+    timeline: Timeline
+    bpm: float
+    mode: TranscriptionMode
+    tempo_detected: bool
+
 
 _VALID_MODES: frozenset[str] = frozenset({"melody", "drums", "harmony"})
 _DEFAULT_DRUM_PITCHES: dict[str, int] = {
@@ -659,7 +672,7 @@ def _transcribe_harmony(
     return notes
 
 
-def audio_to_midi(
+def transcribe_audio(
     source: AudioBuffer | np.ndarray | str | Path,
     *,
     mode: TranscriptionMode = "melody",
@@ -680,31 +693,8 @@ def audio_to_midi(
     chord_octave: int = 4,
     channel: int | None = None,
     quantize_beats: float | None = None,
-) -> Pattern:
-    """Transcribe an audio buffer, array, or file into a MIDI ``Pattern``.
-
-    Parameters
-    ----------
-    source:
-        An ``AudioBuffer``, 1D/2D ``np.ndarray``, path to an audio file
-        (``.wav``, ``.ogg``, ``.flac``), or bundled sample library key.
-    mode:
-        Transcription mode: ``"melody"`` (monophonic ``librosa.pyin``),
-        ``"drums"`` (percussive HPSS + onset + 3-band GM drum classification), or
-        ``"harmony"`` (harmonic HPSS + ``chroma_cqt`` polyphonic chords).
-    timeline:
-        Optional ``Timeline`` used to convert detected timestamps to musical beats.
-    bpm:
-        Optional constant tempo in BPM when ``timeline`` is not provided. If both
-        ``timeline`` and ``bpm`` are omitted, tempo is estimated via
-        ``librosa.beat.beat_track``.
-    sample_rate:
-        Sample rate for raw ``np.ndarray`` inputs (defaults to ``48000``).
-    max_duration_sec:
-        Optional positive duration cap applied after resolving paths/sample keys.
-    name:
-        Optional pattern name. Defaults to the source stem or ``f"transcribed_{mode}"``.
-    """
+) -> TranscriptionResult:
+    """Transcribe audio into a structured :class:`TranscriptionResult` with resolved timeline and BPM."""
     mode_norm = str(mode).strip().lower()
     if mode_norm not in _VALID_MODES:
         valid = ", ".join(sorted(_VALID_MODES))
@@ -720,6 +710,7 @@ def audio_to_midi(
     ):
         raise ValueError(f"quantize_beats must be finite and > 0, got {quantize_beats}")
 
+    tempo_detected = timeline is None and bpm is None
     mono, sr, _total_sec, analyzed_sec, default_label = _normalize_mono_audio(
         source, sample_rate=sample_rate, max_duration_sec=max_duration_sec
     )
@@ -734,12 +725,19 @@ def audio_to_midi(
         tl_empty = resolve_analysis_timeline(
             mono, sample_rate=sr, timeline=timeline, bpm=bpm
         )
-        return Pattern(
+        pat_empty = Pattern(
             notes=[],
             name=pat_name,
             length_beats=tl_empty.seconds_to_beats(analyzed_sec)
             if mono.size > 0
             else 0.0,
+        )
+        return TranscriptionResult(
+            pattern=pat_empty,
+            timeline=tl_empty,
+            bpm=float(tl_empty.bpm),
+            mode=mode_norm,  # type: ignore[arg-type]
+            tempo_detected=tempo_detected,
         )
 
     # Downsample >22,050 Hz once for fast librosa analysis while keeping full-rate mono/sr/duration.
@@ -798,7 +796,59 @@ def audio_to_midi(
     )
     if quantize_beats is not None:
         pattern = pattern.quantize(float(quantize_beats))
-    return pattern
+    return TranscriptionResult(
+        pattern=pattern,
+        timeline=tl,
+        bpm=float(tl.bpm),
+        mode=mode_norm,  # type: ignore[arg-type]
+        tempo_detected=tempo_detected,
+    )
+
+
+def audio_to_midi(
+    source: AudioBuffer | np.ndarray | str | Path,
+    *,
+    mode: TranscriptionMode = "melody",
+    timeline: Timeline | None = None,
+    bpm: float | None = None,
+    sample_rate: int = SAMPLE_RATE,
+    max_duration_sec: float | None = None,
+    name: str | None = None,
+    fmin: float = 65.41,
+    fmax: float = 2093.0,
+    min_note_beats: float = 0.06,
+    drum_pitches: Mapping[str, int] | None = None,
+    note_duration_beats: float = 0.25,
+    segment_by: Literal["beat", "onset"] = "beat",
+    step_beats: float = 1.0,
+    chroma_threshold: float = 0.5,
+    max_chord_notes: int = 4,
+    chord_octave: int = 4,
+    channel: int | None = None,
+    quantize_beats: float | None = None,
+) -> Pattern:
+    """Transcribe an audio buffer, array, or file into a MIDI ``Pattern``."""
+    return transcribe_audio(
+        source,
+        mode=mode,
+        timeline=timeline,
+        bpm=bpm,
+        sample_rate=sample_rate,
+        max_duration_sec=max_duration_sec,
+        name=name,
+        fmin=fmin,
+        fmax=fmax,
+        min_note_beats=min_note_beats,
+        drum_pitches=drum_pitches,
+        note_duration_beats=note_duration_beats,
+        segment_by=segment_by,
+        step_beats=step_beats,
+        chroma_threshold=chroma_threshold,
+        max_chord_notes=max_chord_notes,
+        chord_octave=chord_octave,
+        channel=channel,
+        quantize_beats=quantize_beats,
+    ).pattern
 
 
 def extract_groove_from_audio(

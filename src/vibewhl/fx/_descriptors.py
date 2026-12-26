@@ -37,6 +37,7 @@ class FXStageDescriptor:
     stream_safe: bool = False
     latency_samples: int | Callable[[dict[str, Any]], int] = 0
     deprecated: bool = False
+    dispatch_mode: str = "method"
 
     def compute_latency_samples(self, params: dict[str, Any] | None = None) -> int:
         """Compute deterministic latency in samples (>= 0) for merged stage parameters."""
@@ -161,6 +162,8 @@ _NON_STAGE_METHODS = {
     "add_parallel",
     "split_parallel",
     "stage_method_names",
+    "registered_stage_names",
+    "apply_stage",
     "frequency_split",
     "mid_side",
     "stages",
@@ -515,12 +518,12 @@ def _validate_fx_stage_spec(spec: Any) -> None:
         return
     _check_disallowed_preset_stage_params(spec.type, spec.params)
     chain = FXChain()
-    method = getattr(chain, spec.type, None)
+    desc = FX_STAGE_REGISTRY.get(spec.type)
     try:
-        if callable(method):
-            method(**spec.params)
-        else:
+        if desc is not None and desc.dispatch_mode == "studio_fx":
             chain.studio_fx(spec.type, **spec.params)
+        else:
+            getattr(chain, spec.type)(**spec.params)
     except (TypeError, ValueError, FileNotFoundError) as exc:
         raise ValueError(
             f"Invalid parameters for FXChain stage '{spec.type}': {exc}"

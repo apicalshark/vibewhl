@@ -141,8 +141,45 @@ class FXChain(
 
     @classmethod
     def stage_method_names(cls) -> frozenset[str]:
-        """Return the read-only allowlist of public FX stage method names."""
+        """Return the read-only allowlist of callable fluent FX stage method names."""
+        return frozenset(
+            name
+            for name in ALLOWED_PRESET_STAGES
+            if FX_STAGE_REGISTRY[name].dispatch_mode == "method"
+        )
+
+    @classmethod
+    def registered_stage_names(cls) -> frozenset[str]:
+        """Return the read-only allowlist of all registered FX stage names (fluent + studio)."""
         return ALLOWED_PRESET_STAGES
+
+    def apply_stage(
+        self,
+        stage_name: str,
+        /,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        name: str | None = None,
+        **params: Any,
+    ) -> FXChain:
+        """Apply any registered FX stage (fluent or studio FX) through one uniform dispatcher."""
+        from vibewhl.core.errors import LookupValidationError
+
+        desc = FX_STAGE_REGISTRY.get(stage_name)
+        if desc is None:
+            raise LookupValidationError(f"Unknown FXChain stage {stage_name!r}.")
+        if desc.dispatch_mode == "studio_fx":
+            return self.studio_fx(
+                stage_name, enabled=enabled, stage_mix=stage_mix, name=name, **params
+            )
+        kw: dict[str, Any] = {
+            **params,
+            **({"enabled": enabled} if not enabled else {}),
+            **({"stage_mix": stage_mix} if stage_mix is not None else {}),
+            **({"name": name} if name is not None else {}),
+        }
+        return getattr(self, stage_name)(**kw)
 
     def uses_dawdreamer(self, _seen: set[int] | None = None) -> bool:
         """Return True if any stage in this chain may invoke DawDreamer/Faust or an opaque callable."""
@@ -496,7 +533,7 @@ class FXChain(
         *,
         enabled: bool | None = None,
         mix: float | None = None,
-        params: dict[str, float] | None = None,
+        params: dict[str, Any] | None = None,
     ) -> FXChain:
         slot = self._apply_stage_update(stage, enabled=enabled, params=params)
         if mix is not None:

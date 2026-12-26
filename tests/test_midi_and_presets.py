@@ -370,7 +370,11 @@ def test_build_fx_chain_from_preset_enforces_stage_allowlist(tmp_path: Path) -> 
     from vibewhl.fx.chain import ALLOWED_PRESET_STAGES
 
     assert isinstance(ALLOWED_PRESET_STAGES, frozenset)
-    assert FXChain.stage_method_names() == ALLOWED_PRESET_STAGES
+    assert FXChain.registered_stage_names() == ALLOWED_PRESET_STAGES
+    assert FXChain.stage_method_names() < ALLOWED_PRESET_STAGES
+    assert all(
+        callable(getattr(FXChain(), m, None)) for m in FXChain.stage_method_names()
+    )
     assert len(ALLOWED_PRESET_STAGES) >= 48
     assert "lofi" in ALLOWED_PRESET_STAGES
     assert "lomm" in ALLOWED_PRESET_STAGES
