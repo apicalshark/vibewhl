@@ -365,3 +365,223 @@ def test_all_example_scripts_parse_cleanly() -> None:
     for path in example_files:
         source = path.read_text(encoding="utf-8")
         ast.parse(source, filename=str(path))
+
+
+def test_compute_mix_graph_retention_sets_envelope_follower_triggers() -> None:
+    """Retention sets keep pre_fx triggers in source_cache and post_fx triggers in rendered_post_fx."""
+    from vibewhl.assembly._parallel_render import compute_mix_graph_retention_sets
+    from vibewhl.assembly._session_models import ModulationRoute
+    from vibewhl.core.modulation import EnvelopeFollower
+
+    s = Session(bpm=120.0, bars=0.5)
+    s.add_track("kick", AudioBuffer.silence(24000))
+    s.add_track("snare", AudioBuffer.silence(24000))
+    s.add_track("pad", AudioBuffer.silence(24000))
+    s.add_modulator("env_kick", EnvelopeFollower(attack_ms=5.0, release_ms=40.0))
+    s.modulations.append(
+        ModulationRoute(
+            target="track:pad.fader_db",
+            source="env_kick",
+            depth=-12.0,
+            trigger="kick",
+        )
+    )
+    s.add_modulation(
+        "track:pad.pan",
+        EnvelopeFollower(attack_ms=5.0, release_ms=40.0),
+        depth=0.5,
+        trigger="post_fx:snare",
+    )
+    mod_entries = s._collect_modulation_entries(s.timeline)
+    retain_all, needed_src, needed_pfx = compute_mix_graph_retention_sets(
+        s, mod_entries, out_cache=None
+    )
+    assert retain_all is False
+    assert "kick" in needed_src
+    assert "snare" in needed_pfx
+    assert "pad" not in needed_src
+    assert "pad" not in needed_pfx
+
+
+def test_bounded_memory_render_preserves_envelope_follower_and_solo_parity(
+    tmp_path: Path,
+) -> None:
+    """Bounded-memory render retains EnvelopeFollower triggers and keeps them active under solo without leaking audio."""
+    from vibewhl.core.modulation import EnvelopeFollower
+
+    n = 48000
+    t = np.arange(n, dtype=np.float32) / 48000.0
+    trig = np.sin(2.0 * np.pi * 880.0 * t).astype(np.float32) * 0.8
+    pad = np.sin(2.0 * np.pi * 220.0 * t).astype(np.float32) * 0.5
+    trig_buf = AudioBuffer(np.vstack([trig, trig]))
+    pad_buf = AudioBuffer(np.vstack([pad, pad]))
+
+    # Track-triggered EnvelopeFollower where pad is soloed and trigger track is unsoloed.
+    s = Session(bpm=120.0, bars=0.5)
+    s.add_track("trig", AudioBuffer(trig_buf.data.copy()), solo=False)
+    s.add_track("pad", AudioBuffer(pad_buf.data.copy()), solo=True)
+    s.add_modulation(
+        "track:pad.fader_db",
+        EnvelopeFollower(attack_ms=5.0, release_ms=40.0),
+        depth=-12.0,
+        trigger="post_fx:trig",
+    )
+    res_solo = s.render(tmp_path / "solo", bypass_mastering=True)
+    # Pad must be attenuated by trig's envelope (steady-state peak < 0.35), and trig must not leak into mix.
+    assert float(np.max(np.abs(res_solo.mix.data[:, 4800:]))) < 0.35
+
+    # Compare with muted-trig non-solo render: should match bit-closely.
+    s2 = Session(bpm=120.0, bars=0.5)
+    s2.add_track("trig", AudioBuffer(trig_buf.data.copy()), mute=True)
+    s2.add_track("pad", AudioBuffer(pad_buf.data.copy()))
+    s2.add_modulation(
+        "track:pad.fader_db",
+        EnvelopeFollower(attack_ms=5.0, release_ms=40.0),
+        depth=-12.0,
+        trigger="post_fx:trig",
+    )
+    res_muted = s2.render(tmp_path / "muted", bypass_mastering=True)
+    assert np.allclose(res_solo.mix.data, res_muted.mix.data, atol=1e-5)
+
+
+def test_execute_wave_jobs_and_render_tasks_overlap_worker_and_main() -> None:
+    """Worker and main-thread jobs overlap concurrently (even with 1 worker + 1 main job)."""
+    import threading
+
+    from vibewhl.assembly._parallel_render import RenderTask, render_tasks_parallel
+    from vibewhl.assembly._session_mix_waves import execute_wave_jobs
+
+    # 1. execute_wave_jobs with 1 worker job + 1 main job must overlap (barrier proves concurrency)
+    barrier = threading.Barrier(2, timeout=3.0)
+    threads_seen: dict[str, int] = {}
+
+    def _worker_fn(val: int) -> int:
+        threads_seen["w"] = threading.get_ident()
+        barrier.wait()
+        return val * 10
+
+    def _main_fn(val: int) -> int:
+        threads_seen["m"] = threading.get_ident()
+        barrier.wait()
+        return val * 100
+
+    results, executor = execute_wave_jobs(
+        [(("track", "w1"), (_worker_fn, 3))],
+        [(("track", "m1"), (_main_fn, 4))],
+        executor=None,
+        max_workers=2,
+    )
+    try:
+        assert results == {("track", "w1"): 30, ("track", "m1"): 400}
+        assert threads_seen["m"] == threading.get_ident()
+        assert threads_seen["w"] != threads_seen["m"]
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True)
+
+    # 2. render_tasks_parallel with 1 thread task + 1 main task overlaps and preserves order
+    barrier2 = threading.Barrier(2, timeout=3.0)
+
+    def _t_task() -> AudioBuffer:
+        barrier2.wait()
+        return AudioBuffer.silence(64)
+
+    def _m_task() -> AudioBuffer:
+        barrier2.wait()
+        return AudioBuffer.silence(64)
+
+    out = render_tasks_parallel(
+        [
+            RenderTask(name="main_first", fn=_m_task, requires_main_thread=True),
+            RenderTask(name="worker_second", fn=_t_task, requires_main_thread=False),
+        ],
+        max_workers=2,
+    )
+    assert list(out.keys()) == ["main_first", "worker_second"]
+
+
+def test_fx_dawdreamer_capability_classification_and_nested_cycles() -> None:
+    """Capability-based DawDreamer classification replaces substring heuristics and handles nested containers/cycles."""
+    from vibewhl.assembly._session_mix_waves import (
+        _FAUST_FX_MODULES,
+        _fx_uses_dawdreamer,
+    )
+    from vibewhl.fx._descriptors import FX_STAGE_REGISTRY
+    from vibewhl.fx._stage_meta import ParallelFX
+    from vibewhl.fx.effect_rack import AudioEffectRack, EffectChain
+    from vibewhl.fx.modular import FrequencySplitFX, MidSideFX
+
+    assert "vibewhl.fx._builders_core" not in _FAUST_FX_MODULES
+
+    # Pedalboard Reverb (is_plugin=True) is worker-safe
+    assert not _fx_uses_dawdreamer(FXChain().reverb())
+    # de_esser with NumPy sidechain is worker-safe; without sidechain requires main thread
+    assert not _fx_uses_dawdreamer(
+        FXChain().de_esser(sidechain=AudioBuffer.silence(128))
+    )
+    assert _fx_uses_dawdreamer(FXChain().de_esser())
+
+    # True Faust stages are marked requires_main_thread=True
+    for stage_name in (
+        "studio_reverb",
+        "spring_reverb",
+        "gated_reverb",
+        "shimmer_reverb",
+        "supermassive_reverb",
+        "sidechain_duck",
+        "de_esser",
+    ):
+        assert FX_STAGE_REGISTRY[stage_name].requires_main_thread is True
+
+    assert _fx_uses_dawdreamer(FXChain().studio_reverb())
+    assert _fx_uses_dawdreamer(FXChain().sidechain_duck())
+
+    # Nested FX containers propagate DawDreamer requirement
+    faust_inner = FXChain().studio_reverb()
+    safe_inner = FXChain().reverb()
+    assert _fx_uses_dawdreamer(ParallelFX([safe_inner, faust_inner]))
+    assert not _fx_uses_dawdreamer(ParallelFX([safe_inner]))
+    assert _fx_uses_dawdreamer(AudioEffectRack(chains=[EffectChain("c1", faust_inner)]))
+    assert not _fx_uses_dawdreamer(
+        AudioEffectRack(chains=[EffectChain("c1", safe_inner)])
+    )
+    assert _fx_uses_dawdreamer(
+        FrequencySplitFX([300.0], chains=[safe_inner, faust_inner])
+    )
+    assert _fx_uses_dawdreamer(MidSideFX(mid_chain=safe_inner, side_chain=faust_inner))
+
+    # Cycle detection prevents infinite recursion
+    cyclic = FXChain()
+    cyclic.add_stage(cyclic, name="self_cycle")
+    assert not _fx_uses_dawdreamer(cyclic)
+
+
+def test_mix_graph_gc_release_gated_by_reclaimed_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """release_process_memory() is gated on reclaimed AudioBuffer bytes threshold."""
+    from vibewhl.assembly import _session_mix_graph as mg_mod
+
+    calls = 0
+
+    def _spy_release() -> None:
+        nonlocal calls
+        calls += 1
+
+    monkeypatch.setattr(mg_mod, "release_process_memory", _spy_release)
+
+    def _render_small(out_dir: Path) -> None:
+        s = Session(bpm=120.0, bars=0.5)
+        s.add_track("t1", AudioBuffer.silence(4800))
+        s.add_track("t2", AudioBuffer.silence(4800))
+        s.render(out_dir, bypass_mastering=True)
+
+    # Default 128 MiB threshold: small 2-track session should NOT trigger GC release
+    monkeypatch.delenv("VIBEWHL_GC_RECLAIM_THRESHOLD_MB", raising=False)
+    _render_small(tmp_path / "default_thresh")
+    assert calls == 0
+
+    # Tiny threshold (0 MB): triggers GC release
+    monkeypatch.setenv("VIBEWHL_GC_RECLAIM_THRESHOLD_MB", "0")
+    _render_small(tmp_path / "zero_thresh")
+    assert calls >= 1

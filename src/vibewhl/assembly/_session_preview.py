@@ -19,7 +19,10 @@ from vibewhl.assembly._session_models import (
     RenderProgressEvent,
     Track,
     VCAGroup,
-    _normalize_sends,
+)
+from vibewhl.assembly._session_preview_window import (
+    _filter_preview_sends,
+    _filter_preview_sidechains,
 )
 from vibewhl.core.buffer import (
     AudioBuffer,
@@ -232,12 +235,8 @@ class _SessionPreviewMixin(_SessionMixinHost):
                 if wr is not None:
                     t_mods.append(wr)
 
-            # Filter sends to buses present in needed_buses.
-            filtered_sends = [
-                s
-                for s in _normalize_sends(t.sends).values()
-                if s.target in needed_buses
-            ]
+            # Retain sends to needed buses and sidechain_only sends to needed tracks.
+            filtered_sends = _filter_preview_sends(t.sends, needed_tracks, needed_buses)
 
             win_clips = list(sliced_pl.clips_by_track.get(tname, []))
             if frozen_hit:
@@ -271,7 +270,7 @@ class _SessionPreviewMixin(_SessionMixinHost):
                 mute_automation=self._slice_automation_lane(
                     t.mute_automation, render_start_beat, render_end_beat, tl_orig
                 ),
-                mute=False,
+                mute=t.mute,
                 solo=False if clear_solo else t.solo,
                 modulations=t_mods,
                 instrument=None
@@ -305,11 +304,9 @@ class _SessionPreviewMixin(_SessionMixinHost):
                 if wr is not None:
                     b_mods.append(wr)
 
-            filtered_b_sends = [
-                s
-                for s in _normalize_sends(b.sends).values()
-                if s.target in needed_buses or s.target == "master"
-            ]
+            filtered_b_sends = _filter_preview_sends(
+                b.sends, needed_tracks, needed_buses, allow_master=True
+            )
             out_bus = (
                 b.output_bus
                 if b.output_bus in needed_buses or b.output_bus in (None, "master")
@@ -331,7 +328,7 @@ class _SessionPreviewMixin(_SessionMixinHost):
                 mute_automation=self._slice_automation_lane(
                     b.mute_automation, render_start_beat, render_end_beat, tl_orig
                 ),
-                mute=False,
+                mute=b.mute,
                 solo=False if clear_solo else b.solo,
                 output_bus=out_bus,
                 modulations=b_mods,
@@ -358,12 +355,9 @@ class _SessionPreviewMixin(_SessionMixinHost):
 
         # Keep any universal AutomationClips from tracks outside needed_tracks by
         # promoting them into session modulations if they were sliced into sliced_pl.
-        win_sidechains = [
-            s
-            for s in self.sidechains
-            if (s.target in needed_tracks or s.target in needed_buses)
-            and (s.trigger in needed_tracks or s.trigger in needed_buses)
-        ]
+        win_sidechains = _filter_preview_sidechains(
+            self.sidechains, needed_tracks, needed_buses
+        )
 
         # Ensure sliced_pl only lists tracks that exist in win_tracks (universal
         # AutomationClips from excluded tracks are handled below).
@@ -403,7 +397,7 @@ class _SessionPreviewMixin(_SessionMixinHost):
                 name=v.name,
                 members=list(v.members),
                 fader_db=v.fader_db,
-                mute=False,
+                mute=v.mute,
                 solo=False if clear_solo else v.solo,
                 volume_automation=self._slice_automation_lane(
                     v.volume_automation, render_start_beat, render_end_beat, tl_orig

@@ -587,3 +587,112 @@ def test_preset_rejects_custom_callables_and_disallowed_stages() -> None:
         InstrumentRack.from_preset(
             Preset(name="not_a_rack", kind="synth", instrument="supersaw")
         )
+
+
+# ---------------------------------------------------------------------------
+# 6. Generative & note-extending per-layer MidiFX (Wave 2 Item 14)
+# ---------------------------------------------------------------------------
+
+
+def test_instrument_rack_empty_input_generative_midi_fx_and_muted_layer() -> None:
+    tl = Timeline(bpm=120.0)
+    call_count = 0
+
+    def _gen_notes(notes: list[NoteEvent]) -> list[NoteEvent]:
+        nonlocal call_count
+        call_count += 1
+        return [
+            *notes,
+            NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100),
+            NoteEvent(pitch=67, start_beat=1.0, duration_beats=1.0, velocity=100),
+        ]
+
+    gen_fx = MidiFXChain().add_stage(_gen_notes, name="gen")
+    rack = InstrumentRack(
+        [RackLayer(WavetableSynth("saw"), name="gen_layer", midi_fx=gen_fx)]
+    )
+
+    # Implicit duration: empty input still renders generated notes (2 beats = 1.0s + 0.5s default release)
+    buf = rack.render([], timeline=tl, tail_seconds=0.0)
+    assert call_count == 1
+    assert buf.duration_seconds == pytest.approx(1.5, abs=0.02)
+    assert _rms(buf) > 1e-3
+
+    # Explicit duration is respected when provided
+    buf_explicit = rack.render([], timeline=tl, duration_beats=4.0, tail_seconds=0.0)
+    assert buf_explicit.duration_seconds == pytest.approx(2.0, abs=0.02)
+    assert _rms(buf_explicit) > 1e-3
+
+    # Muted generative layer must not run midi_fx or produce audio
+    call_count = 0
+    rack.get_layer("gen_layer").mute = True
+    buf_muted = rack.render([], timeline=tl, tail_seconds=0.0)
+    assert call_count == 0
+    assert _rms(buf_muted) == 0.0
+
+
+def test_instrument_rack_note_extending_midi_fx_and_selector_automation() -> None:
+    tl = Timeline(bpm=120.0)
+
+    def _echo_note(notes: list[NoteEvent]) -> list[NoteEvent]:
+        out = list(notes)
+        for n in notes:
+            out.append(
+                NoteEvent(
+                    pitch=n.pitch + 12,
+                    start_beat=n.start_beat + 3.0,
+                    duration_beats=1.0,
+                    velocity=n.velocity,
+                )
+            )
+        return out
+
+    echo_fx = MidiFXChain().add_stage(_echo_note, name="echo")
+    rack = InstrumentRack(
+        [
+            RackLayer(
+                WavetableSynth("saw"),
+                name="echo_a",
+                midi_fx=echo_fx,
+                selector_range=(0, 80),
+                selector_fade=(0, 20),
+                pan=-1.0,
+            ),
+            RackLayer(
+                WavetableSynth("tri"),
+                name="echo_b",
+                midi_fx=echo_fx,
+                selector_range=(60, 127),
+                selector_fade=(20, 0),
+                pan=1.0,
+            ),
+        ]
+    )
+
+    # Input ends at beat 1.0 (0.5s), but echo_fx extends to beat 4.0 (2.0s + 0.5s default release)
+    notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100)]
+    sel_auto = {
+        "chain_selector": AutomationLane(
+            points=[AutomationPoint(0.0, 0.0), AutomationPoint(4.0, 127.0)]
+        )
+    }
+    buf = rack.render(
+        notes,
+        timeline=tl,
+        tail_seconds=0.0,
+        param_automation=sel_auto,
+    )
+    assert buf.duration_seconds == pytest.approx(2.5, abs=0.02)
+
+    # First beat (0..0.5s): selector near 0 -> echo_a (L) dominates
+    sr = buf.sample_rate
+    first_l = float(np.sqrt(np.mean(buf.data[0, : sr // 2].astype(np.float64) ** 2)))
+    first_r = float(np.sqrt(np.mean(buf.data[1, : sr // 2].astype(np.float64) ** 2)))
+    # Echoed beat (1.5..2.0s): echoed note fires and selector near 127 -> echo_b (R) dominates
+    e0, e1 = int(1.5 * sr), int(2.0 * sr)
+    last_l = float(np.sqrt(np.mean(buf.data[0, e0:e1].astype(np.float64) ** 2)))
+    last_r = float(np.sqrt(np.mean(buf.data[1, e0:e1].astype(np.float64) ** 2)))
+    assert first_l > 1e-3
+    assert first_r < first_l * 0.1
+    assert last_r > 1e-3
+    assert last_l < last_r * 0.1

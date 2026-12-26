@@ -36,8 +36,11 @@ from vibewhl.instruments.aquanode_presets import (
     vital_preset_to_synth_config,
 )
 from vibewhl.instruments.protocol import (
+    ChannelMidiCache,
     ExpressiveInstrumentMixin,
     ParameterSpec,
+    note_duration_seconds,
+    note_gate_samples,
     resolve_render_timeline,
 )
 
@@ -1183,14 +1186,19 @@ class DX7Synth(_AquanodeBaseSynth):
             float(2.0 ** (self.feedback - 7)) * 2.2 if self.feedback > 0 else 0.0
         )
 
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for note in notes:
-            start_idx = tl.beats_to_samples(note.start_beat)
+            start_idx, gate_samp = note_gate_samples(
+                note,
+                tl,
+                min_samples=1,
+                cc_cache=cc_cache,
+                total_samples=total_samples,
+            )
             if start_idx >= total_samples:
                 continue
-            gate_samp = max(
-                1,
-                tl.beats_to_samples(note.start_beat + note.duration_beats) - start_idx,
-            )
             rel_samp = round(max_rel * SAMPLE_RATE)
             voice_n = min(total_samples - start_idx, gate_samp + rel_samp)
             if voice_n <= 0:
@@ -1350,14 +1358,19 @@ class AliasSynth(_AquanodeBaseSynth):
         levels = float(2.0 ** (self.bit_depth - 1.0))
         fold_drive = 1.0 + 4.5 * self.wavefold
 
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for note in notes:
-            start_idx = tl.beats_to_samples(note.start_beat)
+            start_idx, gate_samp = note_gate_samples(
+                note,
+                tl,
+                min_samples=1,
+                cc_cache=cc_cache,
+                total_samples=total_samples,
+            )
             if start_idx >= total_samples:
                 continue
-            gate_samp = max(
-                1,
-                tl.beats_to_samples(note.start_beat + note.duration_beats) - start_idx,
-            )
             rel_samp = round(self.release_s * SAMPLE_RATE)
             voice_n = min(total_samples - start_idx, gate_samp + rel_samp)
             if voice_n <= 0:
@@ -1505,14 +1518,19 @@ class AlphaBetaSynth(_AquanodeBaseSynth):
             return self._finalize(out, cc_events, tl, total_samples)
 
         detune_ratio = 2.0 ** (self.detune_cents / 1200.0)
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for note in notes:
-            start_idx = tl.beats_to_samples(note.start_beat)
+            start_idx, gate_samp = note_gate_samples(
+                note,
+                tl,
+                min_samples=1,
+                cc_cache=cc_cache,
+                total_samples=total_samples,
+            )
             if start_idx >= total_samples:
                 continue
-            gate_samp = max(
-                1,
-                tl.beats_to_samples(note.start_beat + note.duration_beats) - start_idx,
-            )
             rel_samp = round(self.release_s * SAMPLE_RATE)
             voice_n = min(total_samples - start_idx, gate_samp + rel_samp)
             if voice_n <= 0:
@@ -1672,14 +1690,19 @@ class CombWeaveSynth(_AquanodeBaseSynth):
         detune_up = 2.0 ** (self.bank_detune_cents / 1200.0)
         detune_dn = 2.0 ** (-self.bank_detune_cents / 1200.0)
 
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for note in notes:
-            start_idx = tl.beats_to_samples(note.start_beat)
+            start_idx, gate_samp = note_gate_samples(
+                note,
+                tl,
+                min_samples=1,
+                cc_cache=cc_cache,
+                total_samples=total_samples,
+            )
             if start_idx >= total_samples:
                 continue
-            gate_samp = max(
-                1,
-                tl.beats_to_samples(note.start_beat + note.duration_beats) - start_idx,
-            )
             rel_samp = round(self.release_s * SAMPLE_RATE)
             voice_n = min(total_samples - start_idx, gate_samp + rel_samp)
             if voice_n <= 0:
@@ -1819,8 +1842,11 @@ class DropletsSynth(_AquanodeBaseSynth):
 
         rng = np.random.default_rng(self.seed)
 
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for note in notes:
-            start_idx = tl.beats_to_samples(note.start_beat)
+            start_idx = max(0, tl.beats_to_samples(note.start_beat))
             if start_idx >= total_samples:
                 continue
             vel = float(np.clip(note.velocity, 1, 127)) / 127.0
@@ -1836,7 +1862,13 @@ class DropletsSynth(_AquanodeBaseSynth):
             _mix_voice(out, main_bubble, start_idx, pan=float(note.pan))
 
             # Secondary splash / stream / river micro-bubbles
-            span_s = max(0.08, tl.beats_to_seconds(note.duration_beats))
+            span_s = note_duration_seconds(
+                note,
+                tl,
+                min_seconds=0.08,
+                cc_cache=cc_cache,
+                total_samples=total_samples,
+            )
             base_count = {"droplet": 3, "stream": 14, "river": 28}[self.mode]
             n_splashes = max(1, round(base_count * (0.25 + self.splash_density)))
             for _ in range(n_splashes):
@@ -2002,14 +2034,19 @@ class FM12Synth(_AquanodeBaseSynth):
         if not carriers:
             carriers = [0, 2, 4, 6]
 
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for note in notes:
-            start_idx = tl.beats_to_samples(note.start_beat)
+            start_idx, gate_samp = note_gate_samples(
+                note,
+                tl,
+                min_samples=1,
+                cc_cache=cc_cache,
+                total_samples=total_samples,
+            )
             if start_idx >= total_samples:
                 continue
-            gate_samp = max(
-                1,
-                tl.beats_to_samples(note.start_beat + note.duration_beats) - start_idx,
-            )
             rel_samp = round(self.release_s * SAMPLE_RATE)
             voice_n = min(total_samples - start_idx, gate_samp + rel_samp)
             if voice_n <= 0:
@@ -2271,14 +2308,19 @@ class PhizmOscSynth(_AquanodeBaseSynth):
             return self._finalize(out, cc_events, tl, total_samples)
 
         detune_ratio = 2.0 ** (self.detune_cents / 1200.0)
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for note in notes:
-            start_idx = tl.beats_to_samples(note.start_beat)
+            start_idx, gate_samp = note_gate_samples(
+                note,
+                tl,
+                min_samples=1,
+                cc_cache=cc_cache,
+                total_samples=total_samples,
+            )
             if start_idx >= total_samples:
                 continue
-            gate_samp = max(
-                1,
-                tl.beats_to_samples(note.start_beat + note.duration_beats) - start_idx,
-            )
             rel_samp = round(self.release_s * SAMPLE_RATE)
             voice_n = min(total_samples - start_idx, gate_samp + rel_samp)
             if voice_n <= 0:
@@ -2881,14 +2923,19 @@ class TidebreezeSynth(_AquanodeBaseSynth):
             return self._finalize(out, cc_events, tl, total_samples)
 
         rng = np.random.default_rng(self.seed)
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for note in notes:
-            start_idx = tl.beats_to_samples(note.start_beat)
+            start_idx, gate_samp = note_gate_samples(
+                note,
+                tl,
+                min_samples=1,
+                cc_cache=cc_cache,
+                total_samples=total_samples,
+            )
             if start_idx >= total_samples:
                 continue
-            gate_samp = max(
-                1,
-                tl.beats_to_samples(note.start_beat + note.duration_beats) - start_idx,
-            )
             rel_samp = round(self.release_s * SAMPLE_RATE)
             voice_n = min(total_samples - start_idx, gate_samp + rel_samp)
             if voice_n <= 0:

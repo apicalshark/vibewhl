@@ -383,21 +383,31 @@ class AudioPitchMap:
         """Non-destructively render pitch, formant, gain, and timing edits onto ``buf``."""
         if not self.notes or buf.num_samples == 0:
             return buf
-        from vibewhl.core.warp import pitch_shift_buffer, time_stretch_buffer
+        from vibewhl.core.warp import (
+            _pad_or_trim_array,
+            _rubberband_process,
+            pitch_shift_buffer,
+            time_stretch_buffer,
+        )
 
         sr = int(buf.sample_rate)
         n = buf.num_samples
         out = buf.data.astype(np.float64, copy=True)
         xfade = max(32, int(0.008 * sr))
 
+        # Partition edited notes: non-overlapping in-place pitch-only notes go through
+        # a single continuous Rubber Band R3 curve pass; timing/duration/formant/overlap
+        # edits fall back cleanly to per-note processing.
+        inplace_candidates: list[tuple[int, int, PitchNote]] = []
+        fallback_notes: list[tuple[int, int, PitchNote]] = []
+
         for note in self.notes:
             s0 = max(0, min(n, round(note.start_sec * sr)))
             s1 = max(s0, min(n, round(note.end_sec * sr)))
-            seg_len = s1 - s0
-            if seg_len <= 0:
+            if s1 <= s0:
                 continue
             if note.muted:
-                out[:, s0:s1] = 0.0
+                fallback_notes.append((s0, s1, note))
                 continue
             no_op = (
                 abs(note.pitch_shift_semitones) < 1e-5
@@ -407,6 +417,71 @@ class AudioPitchMap:
                 and abs(note.duration_scale - 1.0) < 1e-5
             )
             if no_op:
+                continue
+            is_inplace_pitch_only = (
+                abs(note.time_offset_sec) < 1e-6
+                and abs(note.duration_scale - 1.0) < 1e-5
+                and abs(note.formant_shift_semitones) < 1e-5
+                and abs(note.pitch_shift_semitones) >= 1e-5
+            )
+            if is_inplace_pitch_only:
+                inplace_candidates.append((s0, s1, note))
+            else:
+                fallback_notes.append((s0, s1, note))
+
+        inplace_notes: list[tuple[int, int, PitchNote]] = []
+        if inplace_candidates:
+            inplace_candidates.sort(key=lambda item: (item[0], item[1]))
+            last_end = -1
+            for s0, s1, note in inplace_candidates:
+                if s0 < last_end:
+                    fallback_notes.append((s0, s1, note))
+                else:
+                    inplace_notes.append((s0, s1, note))
+                    last_end = s1
+
+        if inplace_notes and n >= 256:
+            curve = np.zeros(n, dtype=np.float64)
+            for s0, s1, note in inplace_notes:
+                curve[s0:s1] = float(note.pitch_shift_semitones)
+            pad = min(n - 1, 2048)
+            padded_data = np.pad(buf.data, ((0, 0), (pad, pad)), mode="reflect")
+            padded_curve = np.pad(curve, (pad, pad), mode="edge")
+            rb_out = _rubberband_process(
+                padded_data,
+                1.0,
+                mode="complex",
+                pitch_semitones=padded_curve,
+                high_quality=True,
+            )
+            if rb_out is not None:
+                rb_trimmed = _pad_or_trim_array(rb_out[:, pad : pad + n], n)
+                for s0, s1, note in inplace_notes:
+                    seg_len = s1 - s0
+                    seg = rb_trimmed[:, s0:s1].astype(np.float64, copy=True)
+                    if abs(note.gain_db) >= 1e-5:
+                        seg *= 10.0 ** (float(note.gain_db) / 20.0)
+                    fade = min(xfade, seg_len // 2)
+                    alpha = np.ones(seg_len, dtype=np.float64)
+                    if fade > 0:
+                        ramp = 0.5 - 0.5 * np.cos(
+                            np.linspace(0.0, np.pi, fade, dtype=np.float64)
+                        )
+                        alpha[:fade] = ramp
+                        alpha[-fade:] = ramp[::-1]
+                    out[:, s0:s1] = (
+                        out[:, s0:s1] * (1.0 - alpha[np.newaxis, :])
+                        + seg * alpha[np.newaxis, :]
+                    )
+            else:
+                fallback_notes.extend(inplace_notes)
+        elif inplace_notes:
+            fallback_notes.extend(inplace_notes)
+
+        for s0, s1, note in fallback_notes:
+            seg_len = s1 - s0
+            if note.muted:
+                out[:, s0:s1] = 0.0
                 continue
 
             seg_buf = AudioBuffer(

@@ -56,7 +56,11 @@ from vibewhl.instruments.aquanode_synths import (
     _sosfilt,
 )
 from vibewhl.instruments.aquanode_synths_ext import _biquad_bandpass_sos
-from vibewhl.instruments.protocol import ParameterSpec
+from vibewhl.instruments.protocol import (
+    ChannelMidiCache,
+    ParameterSpec,
+    note_gate_samples,
+)
 
 # ---------------------------------------------------------------------------
 # Public preset / mode tuples
@@ -311,10 +315,16 @@ class _SwtdPhysicalBase(_AquanodeBaseSynth):
             release_seconds=release_s,
         )
         rel_samples = max(16, round(max(0.01, float(release_s)) * float(SAMPLE_RATE)))
+        cc_cache = ChannelMidiCache(cc_events, None, tl, total) if cc_events else None
         spans: list[tuple[int, int, int, float, float, float, int]] = []
         for n in notes:
-            s0 = max(0, tl.beats_to_samples(n.start_beat))
-            gate_s = max(16, tl.beats_to_samples(n.duration_beats))
+            s0, gate_s = note_gate_samples(
+                n,
+                tl,
+                min_samples=16,
+                cc_cache=cc_cache,
+                total_samples=total,
+            )
             n_s = min(max(0, total - s0), gate_s + rel_samples)
             if n_s <= 0:
                 continue

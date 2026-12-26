@@ -38,6 +38,7 @@ class FXStageDescriptor:
     latency_samples: int | Callable[[dict[str, Any]], int] = 0
     deprecated: bool = False
     dispatch_mode: str = "method"
+    requires_main_thread: bool = False
 
     def compute_latency_samples(self, params: dict[str, Any] | None = None) -> int:
         """Compute deterministic latency in samples (>= 0) for merged stage parameters."""
@@ -215,6 +216,15 @@ def _wrap_stage_methods(fx_chain_cls: type[Any]) -> None:
                             slot.method_name = method_name
                             slot.name = method_name
                             slot.params = dict(params)
+                            desc = FX_STAGE_REGISTRY.get(method_name)
+                            if desc is not None and desc.requires_main_thread:
+                                if (
+                                    method_name == "de_esser"
+                                    and params.get("sidechain") is not None
+                                ):
+                                    slot.requires_main_thread = False
+                                else:
+                                    slot.requires_main_thread = True
                         if not enabled:
                             slot.enabled = False
                         if stage_mix is not None:
@@ -318,6 +328,19 @@ _BUILTIN_STAGE_LATENCY: dict[str, int | Callable[[dict[str, Any]], int]] = {
 }
 
 
+_REQUIRES_MAIN_THREAD_STAGES: frozenset[str] = frozenset(
+    {
+        "studio_reverb",
+        "spring_reverb",
+        "gated_reverb",
+        "shimmer_reverb",
+        "supermassive_reverb",
+        "sidechain_duck",
+        "de_esser",
+    }
+)
+
+
 def _register_builtin_stages() -> None:
     for spec in _BUILTIN_STAGE_SPECS:
         name = str(spec["name"])
@@ -344,6 +367,12 @@ def _register_builtin_stages() -> None:
                     "latency_samples", _BUILTIN_STAGE_LATENCY.get(name, 0)
                 ),
                 deprecated=bool(spec.get("deprecated", False)),
+                requires_main_thread=bool(
+                    spec.get(
+                        "requires_main_thread",
+                        name in _REQUIRES_MAIN_THREAD_STAGES,
+                    )
+                ),
             )
         )
     # Auto-register any additional FXChain stage methods (e.g. amp/cab, vocal DSP,

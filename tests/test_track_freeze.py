@@ -736,3 +736,89 @@ def test_freeze_serializer_depth_cycles_shared_refs_and_fx_containers() -> None:
     par.weights[0] = 0.25
     _, fp_par_2 = _make_session_with_fx(FXChain().add_stage(par, name="par"))
     assert fp_par_1 != fp_par_2
+
+
+def test_pre_fader_freeze_preserves_sidechain_only_fx_triggers(tmp_path: Path) -> None:
+    """Pre-fader freeze, bounce_track, and bounce_in_place preserve incoming sidechain_only FX triggers."""
+    from vibewhl.assembly._session_freeze import (
+        find_pre_fader_trigger_deps,
+        track_freeze_fingerprint,
+    )
+    from vibewhl.assembly._session_models import SendRoute
+    from vibewhl.core.errors import ParameterValidationError
+
+    n = 48000
+    t = np.arange(n, dtype=np.float32) / 48000.0
+    key_wave = np.sin(2.0 * np.pi * 440.0 * t).astype(np.float32) * 0.8
+    pad_wave = np.sin(2.0 * np.pi * 220.0 * t).astype(np.float32) * 0.4
+    key_buf = AudioBuffer(np.vstack([key_wave, key_wave]))
+    pad_buf = AudioBuffer(np.vstack([pad_wave, pad_wave]))
+
+    def _make_session(*, send_gain_db: float = 0.0, send_mute: bool = False) -> Session:
+        s = Session(bpm=120.0, bars=0.5)
+        s.add_track(
+            "key",
+            AudioBuffer(key_buf.data.copy()),
+            mute=True,
+            sends=[
+                SendRoute(
+                    target="pad",
+                    gain_db=send_gain_db,
+                    sidechain_only=True,
+                    mute=send_mute,
+                )
+            ],
+        )
+        s.add_track(
+            "pad",
+            AudioBuffer(pad_buf.data.copy()),
+            fx=FXChain().sidechain_duck(threshold_db=-24.0, ratio=8.0, release_ms=40.0),
+        )
+        return s
+
+    # 1. Dependency discovery & unfrozen guard
+    s_live = _make_session()
+    assert find_pre_fader_trigger_deps(s_live, "pad") == ["key"]
+    with pytest.raises(ParameterValidationError, match="unfrozen track"):
+        s_live.freeze_track("pad", mode="pre_fader")
+
+    # 2. Live vs frozen parity via freeze_tracks (topological ordering)
+    live_res = s_live.render(tmp_path / "live", bypass_mastering=True)
+    s_frozen = _make_session()
+    s_frozen.freeze_tracks(["pad", "key"], mode="pre_fader")
+    frozen_res = s_frozen.render(tmp_path / "frozen", bypass_mastering=True)
+    assert np.allclose(frozen_res.mix.data, live_res.mix.data, atol=1e-4)
+    assert float(np.max(np.abs(frozen_res.mix.data[:, 4800:]))) < 0.30
+
+    # 3. Fingerprint invalidates when sidechain_only send gain changes
+    fp1 = track_freeze_fingerprint(s_frozen, s_frozen.tracks["pad"], "pre_fader")
+    s_frozen.tracks["key"].sends[0].gain_db = -18.0  # type: ignore[index]
+    fp2 = track_freeze_fingerprint(s_frozen, s_frozen.tracks["pad"], "pre_fader")
+    assert fp1 != fp2
+
+    # 4. Muted sidechain_only send is ignored (no dep, no ducking)
+    s_muted = _make_session(send_mute=True)
+    assert find_pre_fader_trigger_deps(s_muted, "pad") == []
+    s_muted.freeze_track("pad", mode="pre_fader")
+    assert float(np.max(np.abs(s_muted.tracks["pad"].frozen_audio.data))) > 0.35
+
+    # 5. bounce_in_place(include_fx=True) matches live ducked render
+    s_bip = _make_session()
+    s_bip.freeze_track("key", mode="pre_fader")
+    clip = s_bip.bounce_in_place("pad", include_fx=True, keep_source=True)
+    assert np.allclose(clip.source.data, live_res.mix.data, atol=1e-4)
+
+    # 6. Bus sending sidechain_only=True into a pre_fader frozen track raises ParameterValidationError
+    s_bus = Session(bpm=120.0, bars=0.5)
+    s_bus.add_bus(
+        "drums",
+        sends=[SendRoute(target="pad", gain_db=0.0, sidechain_only=True)],
+    )
+    s_bus.add_track("kick", AudioBuffer(key_buf.data.copy()), bus="drums")
+    s_bus.add_track(
+        "pad",
+        AudioBuffer(pad_buf.data.copy()),
+        fx=FXChain().sidechain_duck(threshold_db=-24.0, ratio=8.0, release_ms=40.0),
+    )
+    with pytest.raises(ParameterValidationError, match="buses cannot be frozen"):
+        s_bus.freeze_track("pad", mode="pre_fader")

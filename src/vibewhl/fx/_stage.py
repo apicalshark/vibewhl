@@ -177,12 +177,14 @@ class FXStage:
     params: dict[str, Any] = field(default_factory=dict)
     plugin_config: dict[str, Any] = field(default_factory=dict)
     stream_safe: bool = False
+    requires_main_thread: bool = False
     _latency_samples: int | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         self.enabled = bool(self.enabled)
         self.mix = float(self.mix)
         self.stream_safe = bool(self.stream_safe)
+        self.requires_main_thread = bool(self.requires_main_thread)
         if self._latency_samples is not None:
             self._latency_samples = max(0, int(self._latency_samples))
         if not self.name:
