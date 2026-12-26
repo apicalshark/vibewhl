@@ -1491,6 +1491,11 @@ class SampleFoundrySynth(_AquanodeBaseSynth):
                         (1.0 - f) * src[1, i0] + f * src[1, i0 + 1],
                     ]
                 )
+                if abs(self.formant_shift - 1.0) > 1e-3 and n_len >= 16:
+                    fc = float(np.clip(1800.0 * self.formant_shift, 250.0, 9000.0))
+                    voice = _apply_liquid_lowpass(
+                        voice.astype(np.float32), fc, 0.35, poles=2
+                    ).astype(np.float64)
             else:
                 # Spectral STFT overlap-add for paulstretch / phase_vocoder / formant
                 n_fft = min(1024, src_n)

@@ -93,8 +93,8 @@ _BUILTIN_STAGE_SPECS_E: tuple[dict[str, Any], ...] = (
         "param_ranges": {
             "threshold_db": (-72.0, 0.0),
             "reduction_db": (0.0, 48.0),
-            "min_freq_hz": (200.0, 10000.0),
-            "max_freq_hz": (1000.0, 20000.0),
+            "min_freq_hz": (200.0, 7500.0),
+            "max_freq_hz": (1500.0, 20000.0),
             "attack_ms": (0.5, 200.0),
             "release_ms": (5.0, 1000.0),
             "mix": (0.0, 1.0),
@@ -236,8 +236,8 @@ _BUILTIN_STAGE_SPECS_E: tuple[dict[str, Any], ...] = (
         },
         "param_ranges": {
             "sensitivity": (0.0, 1.0),
-            "min_hz": (40.0, 5000.0),
-            "max_hz": (200.0, 16000.0),
+            "min_hz": (40.0, 3000.0),
+            "max_hz": (350.0, 16000.0),
             "resonance": (0.5, 16.0),
             "attack_ms": (0.5, 200.0),
             "release_ms": (5.0, 1000.0),
@@ -262,8 +262,8 @@ _BUILTIN_STAGE_SPECS_E: tuple[dict[str, Any], ...] = (
         },
         "param_ranges": {
             "position": (0.0, 1.0),
-            "min_hz": (40.0, 5000.0),
-            "max_hz": (200.0, 16000.0),
+            "min_hz": (40.0, 2400.0),
+            "max_hz": (400.0, 16000.0),
             "resonance": (0.5, 16.0),
             "lfo_rate_hz": (0.0, 12.0),
             "lfo_depth": (0.0, 1.0),
@@ -414,7 +414,7 @@ _BUILTIN_STAGE_SPECS_E: tuple[dict[str, Any], ...] = (
         "param_ranges": {
             "bpm": (20.0, 300.0),
             "min_hz": (40.0, 5000.0),
-            "max_hz": (200.0, 18000.0),
+            "max_hz": (250.0, 18000.0),
             "resonance": (0.5, 14.0),
             "glide": (0.0, 1.0),
             "mix": (0.0, 1.0),

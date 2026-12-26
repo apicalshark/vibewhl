@@ -1211,8 +1211,10 @@ class SchlafwagenFX(_CallableFX):
                 oversample=self.oversample,
                 sample_rate=sr,
             )
-            blended = _blend(x, wet, self.mix)
-            return AudioBuffer(_sanitize(dc_block(blended.data, sample_rate=sr)))
+            wet = _sanitize(
+                dc_block(wet.astype(np.float32, copy=False), sample_rate=sr)
+            )
+            return _blend(x, wet, self.mix)
         return _blend(x, wet, self.mix)
 
 
@@ -1298,6 +1300,13 @@ class BandsalatFX(_CallableFX):
                 "default": "init",
             },
         }
+
+    @property
+    def latency_samples(self) -> int:
+        """Deterministic 48 kHz processing latency in samples."""
+        if self.mix <= 0.0:
+            return 0
+        return 576
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         x = buf.data

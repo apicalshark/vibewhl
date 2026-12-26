@@ -161,19 +161,19 @@ def _apply_liquid_lowpass(
     q = float(0.65 + 7.5 * (np.clip(resonance, 0.0, 0.95) ** 1.6))
     sos = _rbj_lowpass_sos(fc, q)
     y = _sosfilt(sos, stereo.astype(np.float64), axis=1)
-    if poles >= 4:
-        if drive > 1.01:
-            from vibewhl.core.dsp import oversampled_process
+    if drive > 1.01:
+        from vibewhl.core.dsp import oversampled_process
 
-            drv = np.float32(drive)
-            inv_t = np.float32(1.0 / math.tanh(float(drive)))
-            y = oversampled_process(
-                y.astype(np.float32),
-                lambda s: (np.tanh(s * drv) * inv_t).astype(np.float32),
-                oversample=4,
-                sample_rate=SAMPLE_RATE,
-                frames_first=True,
-            ).astype(np.float64)
+        drv = np.float32(drive)
+        inv_t = np.float32(1.0 / math.tanh(float(drive)))
+        y = oversampled_process(
+            y.astype(np.float32),
+            lambda s: (np.tanh(s * drv) * inv_t).astype(np.float32),
+            oversample=4,
+            sample_rate=SAMPLE_RATE,
+            frames_first=True,
+        ).astype(np.float64)
+    if poles >= 4:
         sos2 = _rbj_lowpass_sos(fc, max(0.707, q * 0.65))
         y = _sosfilt(sos2, y, axis=1)
     return y.astype(np.float32)
@@ -300,6 +300,61 @@ def _to_json_safe_value(value: Any) -> Any:
     return None
 
 
+_MAX_ADAPTIVE_MOD_WINDOWS: int = 48
+
+
+def _select_adaptive_window_count(
+    curves: Mapping[str, np.ndarray],
+    total_samples: int,
+) -> int:
+    """Choose a deterministic, anti-aliased control-rate window count for studio modulation."""
+    if total_samples < 512:
+        return 2
+    max_wins = min(_MAX_ADAPTIVE_MOD_WINDOWS, max(2, total_samples // 256))
+    step = max(1, total_samples // 2048)
+    max_crossings = 0
+    for curve in curves.values():
+        if curve.size < 2:
+            continue
+        sub = curve[::step]
+        lo = float(np.min(sub))
+        hi = float(np.max(sub))
+        ptp = hi - lo
+        if ptp <= 1e-6:
+            continue
+        mid_val = 0.5 * (lo + hi)
+        crossings = int(np.count_nonzero(np.diff(sub >= mid_val)))
+        max_crossings = max(max_crossings, crossings)
+
+    # At least 8 windows for smooth ramps on >= 4096-sample clips, scaling with
+    # half-cycle crossing density (odd count avoids phase-locking on periodic LFOs).
+    base_wins = 8 if total_samples >= 4096 else 4
+    desired = max(base_wins, max_crossings * 3 + 1)
+    n_wins = min(max_wins, desired)
+    if n_wins >= 4 and n_wins % 2 == 0 and n_wins < max_wins:
+        n_wins += 1
+
+    # Anti-aliasing safeguard: if midpoint sampling accidentally lands on flat
+    # zero-crossings for any varying curve, bump window count by 1.
+    for _ in range(3):
+        edges = np.linspace(0, total_samples, n_wins + 1, dtype=np.int64)
+        mids = np.minimum(total_samples - 1, (edges[:-1] + edges[1:]) // 2)
+        aliased = False
+        for curve in curves.values():
+            ptp = float(np.max(curve) - np.min(curve))
+            if ptp <= 1e-6:
+                continue
+            sampled = curve[mids]
+            if float(np.max(sampled) - np.min(sampled)) < 0.1 * ptp:
+                aliased = True
+                break
+        if not aliased:
+            break
+        n_wins = n_wins + 1 if n_wins < max_wins else max(2, n_wins - 1)
+
+    return max(2, int(n_wins))
+
+
 def _wrap_studio_render(
     raw_render: Callable[..., AudioBuffer],
 ) -> Callable[..., AudioBuffer]:
@@ -348,10 +403,34 @@ def _wrap_studio_render(
         inner_kwargs["param_automation"] = None
         inner_kwargs["pitch_bends"] = None
 
-        if has_pa and total_samples > 0:
-            curves = self._evaluate_param_automation(
-                param_automation, tl, total_samples
+        curves: dict[str, np.ndarray] = (
+            self._evaluate_param_automation(param_automation, tl, total_samples)
+            if has_pa and total_samples > 0
+            else {}
+        )
+
+        # Opt-in native modulation hook on _AquanodeBaseSynth subclasses
+        if (
+            type(self)._render_modulated is not _AquanodeBaseSynth._render_modulated
+            and total_samples > 0
+        ):
+            mod_kwargs = {
+                k: v
+                for k, v in inner_kwargs.items()
+                if k not in ("timeline", "pitch_bends", "param_automation")
+            }
+            native_buf = self._render_modulated(
+                notes,
+                curves=curves,
+                pitch_bends=pitch_bends if has_pb else None,
+                timeline=tl,
+                total_samples=total_samples,
+                **mod_kwargs,
             )
+            if native_buf is not None:
+                return native_buf
+
+        if curves and total_samples > 0:
             gain_keys = {"output_gain", "gain"}
             if set(curves).issubset(gain_keys):
                 buf = raw_render(self, notes, *args, **inner_kwargs)
@@ -366,8 +445,9 @@ def _wrap_studio_render(
                         data *= (c_seg / np.float32(base_g))[np.newaxis, :]
                     buf = AudioBuffer(data, sample_rate=SAMPLE_RATE)
             else:
-                # Thread-safe multi-window crossfaded snapshot rendering on shallow copies
-                # so every synthesis parameter in parameter_specs() is genuinely automated.
+                # Thread-safe adaptive control-rate crossfaded snapshot rendering on
+                # shallow copies so every synthesis parameter in parameter_specs() is
+                # genuinely automated without rhythmic LFO aliasing.
                 is_const = all(
                     float(np.max(c) - np.min(c)) <= 1e-6 for c in curves.values()
                 )
@@ -387,11 +467,11 @@ def _wrap_studio_render(
                             )
                     buf = raw_render(snap, notes, *args, **inner_kwargs)
                 else:
-                    n_wins = 4 if total_samples >= 4096 else 2
+                    n_wins = _select_adaptive_window_count(curves, total_samples)
                     edges = np.linspace(0, total_samples, n_wins + 1, dtype=np.int64)
                     acc: np.ndarray | None = None
                     weight_sum: np.ndarray | None = None
-                    xfade = max(32, min(1024, total_samples // (n_wins * 4)))
+                    xfade = max(32, min(1024, total_samples // max(4, n_wins * 3)))
                     for w_idx in range(n_wins):
                         s0 = int(edges[w_idx])
                         s1 = int(edges[w_idx + 1])
@@ -479,6 +559,23 @@ class _AquanodeBaseSynth(ExpressiveInstrumentMixin):
             raw_render, "_studio_render_wrapped", False
         ):
             cast(Any, cls).render = _wrap_studio_render(raw_render)
+
+    def _render_modulated(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        curves: Mapping[str, np.ndarray],
+        pitch_bends: Sequence[PitchBendEvent] | None,
+        timeline: Timeline,
+        total_samples: int,
+        **kwargs: Any,
+    ) -> AudioBuffer | None:
+        """Opt-in hook for subclasses that natively consume per-sample modulation curves.
+
+        Return an ``AudioBuffer`` to bypass multi-window snapshot rendering, or
+        ``None`` to fall back to the shared adaptive control-rate wrapper.
+        """
+        return None
 
     def _preset_state(self) -> dict[str, Any]:
         """Extract JSON-safe constructor state for ``to_preset()``."""
@@ -3138,48 +3235,59 @@ class TablaSynth(_AquanodeBaseSynth):
 
         rng = np.random.default_rng(self.seed)
         hit_n = round(0.72 * SAMPLE_RATE)
+        tuning_ratio = (
+            resolve_note_hz(69, tuning=tuning) / 440.0 if tuning is not None else 1.0
+        )
+        orig_dayan = self.dayan_pitch_hz
+        orig_bayan = self.bayan_pitch_hz
+        if tuning_ratio != 1.0:
+            self.dayan_pitch_hz = orig_dayan * tuning_ratio
+            self.bayan_pitch_hz = orig_bayan * tuning_ratio
+        try:
+            for note in notes:
+                start_idx = tl.beats_to_samples(note.start_beat)
+                if start_idx >= total_samples:
+                    continue
+                voice_n = min(total_samples - start_idx, hit_n)
+                if voice_n <= 0:
+                    continue
+                vel = float(np.clip(note.velocity, 1, 127)) / 127.0
+                t = np.arange(voice_n, dtype=np.float64) / float(SAMPLE_RATE)
+                bol = (
+                    self._bol_for_pitch(note.pitch)
+                    if len(notes) > 1 or note.pitch != 60
+                    else self.default_bol
+                )
 
-        for note in notes:
-            start_idx = tl.beats_to_samples(note.start_beat)
-            if start_idx >= total_samples:
-                continue
-            voice_n = min(total_samples - start_idx, hit_n)
-            if voice_n <= 0:
-                continue
-            vel = float(np.clip(note.velocity, 1, 127)) / 127.0
-            t = np.arange(voice_n, dtype=np.float64) / float(SAMPLE_RATE)
-            bol = (
-                self._bol_for_pitch(note.pitch)
-                if len(notes) > 1 or note.pitch != 60
-                else self.default_bol
-            )
+                bayan = np.zeros(voice_n, dtype=np.float64)
+                dayan = np.zeros(voice_n, dtype=np.float64)
+                if bol == "ghe":
+                    bayan = self._synth_bayan(t, vel, damped=False)
+                elif bol == "na":
+                    dayan = self._synth_dayan(t, vel, rng, ring_mode="na")
+                elif bol == "ta":
+                    dayan = self._synth_dayan(t, vel, rng, ring_mode="ta")
+                elif bol == "tin":
+                    dayan = self._synth_dayan(t, vel, rng, ring_mode="tin")
+                elif bol == "taka":
+                    dayan = self._synth_dayan(t, vel, rng, ring_mode="taka")
+                    bayan = self._synth_bayan(t, vel, damped=True) * 0.45
+                elif bol == "dha":
+                    bayan = self._synth_bayan(t, vel, damped=False)
+                    dayan = self._synth_dayan(t, vel, rng, ring_mode="na")
+                else:  # dhin
+                    bayan = self._synth_bayan(t, vel, damped=False)
+                    dayan = self._synth_dayan(t, vel, rng, ring_mode="tin")
 
-            bayan = np.zeros(voice_n, dtype=np.float64)
-            dayan = np.zeros(voice_n, dtype=np.float64)
-            if bol == "ghe":
-                bayan = self._synth_bayan(t, vel, damped=False)
-            elif bol == "na":
-                dayan = self._synth_dayan(t, vel, rng, ring_mode="na")
-            elif bol == "ta":
-                dayan = self._synth_dayan(t, vel, rng, ring_mode="ta")
-            elif bol == "tin":
-                dayan = self._synth_dayan(t, vel, rng, ring_mode="tin")
-            elif bol == "taka":
-                dayan = self._synth_dayan(t, vel, rng, ring_mode="taka")
-                bayan = self._synth_bayan(t, vel, damped=True) * 0.45
-            elif bol == "dha":
-                bayan = self._synth_bayan(t, vel, damped=False)
-                dayan = self._synth_dayan(t, vel, rng, ring_mode="na")
-            else:  # dhin
-                bayan = self._synth_bayan(t, vel, damped=False)
-                dayan = self._synth_dayan(t, vel, rng, ring_mode="tin")
-
-            # Natural stereo placement: bayan slightly left, dayan slightly right
-            gain = self.output_gain * (0.35 + 0.65 * vel) * 0.16
-            stereo_v = np.zeros((2, voice_n), dtype=np.float32)
-            stereo_v[0] = ((bayan * 0.78 + dayan * 0.45) * gain).astype(np.float32)
-            stereo_v[1] = ((bayan * 0.45 + dayan * 0.78) * gain).astype(np.float32)
-            _mix_voice(out, stereo_v, start_idx)
+                # Natural stereo placement: bayan slightly left, dayan slightly right
+                gain = self.output_gain * (0.35 + 0.65 * vel) * 0.16
+                stereo_v = np.zeros((2, voice_n), dtype=np.float32)
+                stereo_v[0] = ((bayan * 0.78 + dayan * 0.45) * gain).astype(np.float32)
+                stereo_v[1] = ((bayan * 0.45 + dayan * 0.78) * gain).astype(np.float32)
+                _mix_voice(out, stereo_v, start_idx)
+        finally:
+            self.dayan_pitch_hz = orig_dayan
+            self.bayan_pitch_hz = orig_bayan
 
         return self._finalize(out, cc_events, tl, total_samples)
 

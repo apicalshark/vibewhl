@@ -360,7 +360,12 @@ class BubblesSynth(_DownspoutBaseSynth):
                 0.3,
             ),
         }
-        return presets[self.mode]
+        b_rate, d_rate, f_lvl, f_fc, wave_hz = presets[self.mode]
+        if self.mode != "custom":
+            b_rate = float(np.clip(b_rate * (self.bubble_rate / 18.0), 0.5, 80.0))
+            d_rate = float(np.clip(d_rate * (self.drip_rate / 5.0), 0.0, 40.0))
+            f_lvl = float(np.clip(f_lvl * (self.flow_level / 0.5), 0.0, 1.0))
+        return (b_rate, d_rate, f_lvl, f_fc, wave_hz)
 
     def render(
         self,

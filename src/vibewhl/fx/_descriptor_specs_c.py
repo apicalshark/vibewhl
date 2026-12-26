@@ -67,8 +67,8 @@ _BUILTIN_STAGE_SPECS_C: tuple[dict[str, Any], ...] = (
             "reduction_db": (0.0, 48.0),
             "floor_db": (-60.0, 0.0),
             "smoothing": (0.0, 0.98),
-            "n_fft": (256.0, 16384.0),
-            "hop_length": (32.0, 8192.0),
+            "n_fft": (1024.0, 16384.0),
+            "hop_length": (32.0, 1024.0),
             "mix": (0.0, 1.0),
         },
         "param_aliases": {
@@ -91,7 +91,7 @@ _BUILTIN_STAGE_SPECS_C: tuple[dict[str, Any], ...] = (
             "mix": 1.0,
         },
         "param_ranges": {
-            "base_hz": (20.0, 500.0),
+            "base_hz": (21.0, 499.0),
             "harmonics": (1.0, 16.0),
             "q": (2.0, 120.0),
             "depth_db": (0.0, 60.0),
@@ -131,8 +131,8 @@ _BUILTIN_STAGE_SPECS_C: tuple[dict[str, Any], ...] = (
             "amount": (0.0, 1.0),
             "decay_ms": (20.0, 2000.0),
             "floor_db": (-48.0, 0.0),
-            "n_fft": (256.0, 16384.0),
-            "hop_length": (32.0, 8192.0),
+            "n_fft": (1024.0, 16384.0),
+            "hop_length": (32.0, 1024.0),
             "mix": (0.0, 1.0),
         },
         "param_aliases": {"decay": "decay_ms", "floor": "floor_db"},
@@ -152,7 +152,7 @@ _BUILTIN_STAGE_SPECS_C: tuple[dict[str, Any], ...] = (
             "mix": 1.0,
         },
         "param_ranges": {
-            "cutoff_hz": (40.0, 400.0),
+            "cutoff_hz": (41.0, 399.0),
             "threshold_db": (-60.0, 0.0),
             "max_cut_db": (0.0, 30.0),
             "attack_ms": (0.2, 50.0),
@@ -311,7 +311,7 @@ _BUILTIN_STAGE_SPECS_C: tuple[dict[str, Any], ...] = (
         "param_ranges": {
             "ceiling_db": (-24.0, 0.0),
             "release_ms": (5.0, 2000.0),
-            "lookahead_ms": (0.0, 20.0),
+            "lookahead_ms": (0.1, 20.0),
         },
         "param_aliases": {"ceiling": "ceiling_db", "release": "release_ms"},
         "category": "dynamics",

@@ -278,6 +278,8 @@ _OPTIONAL_PARAM_DEFAULTS: dict[tuple[str, str], float] = {
     ("supermassive_reverb", "dry"): 1.0,
     ("lomm", "depth"): 0.5,
     ("dispersion", "amount"): 0.7,
+    ("sine_retuner", "target_midi"): 69.0,
+    ("SineRetuner", "target_midi"): 69.0,
 }
 
 
@@ -557,6 +559,8 @@ def deepcopy_fx_stage_helper(
     cloned.params = params
     cloned.plugin_config = plugin_cfg
     cloned.stream_safe = bool(stage.stream_safe)
+    cloned.requires_main_thread = bool(getattr(stage, "requires_main_thread", False))
+    cloned.explicit_params = set(getattr(stage, "explicit_params", ()))
     cloned._latency_samples = getattr(stage, "_latency_samples", None)
     return cloned
 
@@ -618,5 +622,7 @@ def fresh_stage_helper(
         params=params,
         plugin_config=plugin_cfg,
         stream_safe=stage.stream_safe,
+        requires_main_thread=bool(getattr(stage, "requires_main_thread", False)),
+        explicit_params=set(getattr(stage, "explicit_params", ())),
         _latency_samples=getattr(stage, "_latency_samples", None),
     )

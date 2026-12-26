@@ -868,8 +868,10 @@ class BlutdruckFX(_CallableFX):
                 sample_rate=sr,
             )
             wet = wet * _db_to_lin(self.output_db - 0.55 * self.input_db)
-            blended = _blend(x, wet, self.mix)
-            return AudioBuffer(_sanitize(dc_block(blended.data, sample_rate=sr)))
+            wet = _sanitize(
+                dc_block(wet.astype(np.float32, copy=False), sample_rate=sr)
+            )
+            return _blend(x, wet, self.mix)
         wet = wet * _db_to_lin(self.output_db - 0.55 * self.input_db)
         return _blend(x, wet, self.mix)
 

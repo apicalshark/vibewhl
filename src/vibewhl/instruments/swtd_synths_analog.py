@@ -2169,7 +2169,11 @@ class DoppelkopfSynth(_SwtdSynthBase):
             scale = 0.55 / math.sqrt(float(len(channels)))
             for ch in channels:
                 f_ch = freq * (2.0 ** (ch_det[ch] * self.detune_cents / 1200.0))
-                ph = f_ch * t + self.fm_amount * 0.15 * prev_sig
+                if len(channels) == 1 and self.fm_amount > 1e-6:
+                    fm_mod = np.sin(2.0 * math.pi * f_ch * 2.0 * t)
+                else:
+                    fm_mod = prev_sig
+                ph = f_ch * t + self.fm_amount * 0.15 * fm_mod
                 raw = _morph_wave(ph, f_ch / SAMPLE_RATE, ch_shapes[ch])
                 prev_sig = raw
                 fc = _filter_env_cutoff(

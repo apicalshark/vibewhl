@@ -1361,55 +1361,44 @@ def _build_midi_fx_catalog_snapshot() -> dict[str, dict[str, Any]]:
             "description": doc[0] if doc else "",
         }
 
+    from vibewhl.core.midi_fx_rack import MidiFXRack
+
+    rack_doc = (inspect.getdoc(MidiFXRack) or "").splitlines()
+    entries["MidiFXRack"] = {
+        "name": "MidiFXRack",
+        "kind": "midi_fx_rack",
+        "category": "routing",
+        "tags": ["midi", "midi_fx", "rack", "routing", "macros"],
+        "aliases": [],
+        "presets": [],
+        "parameters": _param_meta(MidiFXRack),
+        "description": rack_doc[0] if rack_doc else "",
+        "import_path": "vibewhl.core.midi_fx_rack.MidiFXRack",
+    }
+
     _enrich_catalog_choices(entries)
     return entries
 
 
 def modulator_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     """Return structured metadata for every built-in modulation source class."""
-    from vibewhl.core import modulation as _mod
-
-    specs: tuple[tuple[str, str, list[str]], ...] = (
-        ("LFO", "oscillator", ["modulator", "lfo", "oscillator", "tempo_sync"]),
-        (
-            "EnvelopeFollower",
-            "audio_reactive",
-            ["modulator", "envelope", "sidechain", "audio"],
-        ),
-        ("ADSRModulator", "envelope", ["modulator", "adsr", "envelope", "gate"]),
-        ("StepModulator", "sequencer", ["modulator", "step", "sequencer", "rhythm"]),
-        ("MacroKnob", "control", ["modulator", "macro", "control"]),
-        ("VelocityModulator", "note", ["modulator", "velocity", "note"]),
-        ("KeytrackModulator", "note", ["modulator", "keytrack", "pitch", "note"]),
-        ("ExpressionModulator", "note", ["modulator", "mpe", "expression", "note"]),
-        ("NoteRandomModulator", "note", ["modulator", "random", "note"]),
-        ("MSEGModulator", "envelope", ["modulator", "mseg", "curve", "envelope"]),
-        ("SmoothRandomModulator", "random", ["modulator", "random", "smooth", "drift"]),
-        (
-            "MathCombinerModulator",
-            "combiner",
-            ["modulator", "math", "combiner", "routing"],
-        ),
-        ("SlewModulator", "utility", ["modulator", "slew", "smooth", "lag"]),
-        (
-            "QuantizeModulator",
-            "utility",
-            ["modulator", "quantize", "stepped", "sample_hold"],
-        ),
+    from vibewhl.core._modulator_registry import (
+        MODULATOR_REGISTRY,
+        load_modulator_class,
     )
+
     entries: dict[str, dict[str, Any]] = {}
-    for cls_name, category, tags in specs:
-        cls = getattr(_mod, cls_name, None)
-        if cls is None:
-            continue
+    for cls_name, spec in MODULATOR_REGISTRY.items():
+        cls = load_modulator_class(cls_name)
         doc = (inspect.getdoc(cls) or "").splitlines()
         entries[cls_name] = {
             "name": cls_name,
             "kind": "modulator",
-            "category": category,
-            "tags": list(tags),
+            "category": spec.category,
+            "tags": list(spec.tags),
             "parameters": _param_meta(cls.__init__),
             "description": doc[0] if doc else "",
+            "import_path": f"{spec.module_path}.{cls_name}",
         }
     if query:
         entries = {k: v for k, v in entries.items() if _matches(v, query)}

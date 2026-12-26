@@ -1524,8 +1524,13 @@ def test_midi_fx_allowlist_parity_and_disallowed_rejection() -> None:
         _build_midi_fx_chain_from_specs,
     )
 
-    catalog_names = frozenset(midi_fx_catalog())
+    catalog = midi_fx_catalog()
+    catalog_names = frozenset(
+        name for name, entry in catalog.items() if entry.get("kind") == "midi_fx_stage"
+    )
     assert len(catalog_names) == 58
+    assert "MidiFXRack" in catalog
+    assert catalog["MidiFXRack"]["kind"] == "midi_fx_rack"
     assert MidiFXChain.stage_method_names() == MIDI_FX_ALLOWED_STAGES
     assert MIDI_FX_ALLOWED_STAGES == PRESETS_ALLOWED_MIDI_FX_STAGES
     assert PRESETS_ALLOWED_MIDI_FX_STAGES == ASSEMBLY_ALLOWED_MIDI_FX_STAGES
@@ -1561,7 +1566,9 @@ def test_midi_fx_all_58_stages_and_five_omitted_roundtrip(tmp_path: Path) -> Non
     from vibewhl.instruments.rack import InstrumentRack, RackLayer
 
     # 1. All 58 built-in stages round-trip through MidiFXChain.to_preset()
-    for stage_name in sorted(midi_fx_catalog()):
+    for stage_name, entry in sorted(midi_fx_catalog().items()):
+        if entry.get("kind") != "midi_fx_stage":
+            continue
         chain = MidiFXChain(seed=7)
         getattr(chain, stage_name)()
         preset = chain.to_preset(name=f"mfx_{stage_name}")
