@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import struct
 import xml.etree.ElementTree as ET
 import zipfile
@@ -575,11 +576,12 @@ def test_fcpxml_rejects_xxe_and_billion_laughs() -> None:
 def test_cli_master_help_and_reference_match_eq(tmp_path: Path) -> None:
     help_res = runner.invoke(cli_app, ["master", "--help"])
     assert help_res.exit_code == 0
-    assert "ebu_r128" in help_res.output
-    assert "atsc_a85" in help_res.output
-    assert "broadcast" not in help_res.output
-    assert "--reference" in help_res.output
-    assert "--match-amount" in help_res.output
+    help_text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", help_res.output)
+    assert "ebu_r128" in help_text
+    assert "atsc_a85" in help_text
+    assert "broadcast" not in help_text
+    assert "--reference" in help_text
+    assert "--match-amount" in help_text
 
     src = tmp_path / "mix.wav"
     ref = tmp_path / "ref.wav"

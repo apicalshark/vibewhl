@@ -1899,7 +1899,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
         from vibewhl.core.export import ExportFormat
         from vibewhl.fx.master import resolve_delivery_preset
 
-        use_json = bool(json_out or compact or (ctx.obj or {}).get("json"))
+        use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
         if not sources:
             raise cli.CLIInvalidArgumentError(
                 "master-album requires at least one audio source file."
