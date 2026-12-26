@@ -384,3 +384,18 @@ def test_meltysynth_oscillator_bounds_and_loop_wrap_safety() -> None:
     assert np.allclose(y_unity[:16], loop_data[:16], atol=1e-12)
     assert np.allclose(y_unity[16:24], loop_data[16:24], atol=1e-12)
     assert np.allclose(y_unity[24:32], loop_data[16:24], atol=1e-12)
+
+
+def test_meltysynth_biquad_filter_initializes_coefficients_when_inactive() -> None:
+    """Fresh _BiQuadFilter must have _a0.._a4 initialized even when cutoff bypasses filtering."""
+    from types import SimpleNamespace
+
+    from vibewhl.instruments._vendor.meltysynth import _BiQuadFilter
+
+    flt = _BiQuadFilter(SimpleNamespace(sample_rate=48000))  # type: ignore[arg-type]
+    flt.clear_buffer()
+    # Cutoff >= 0.499 * sample_rate leaves the filter inactive without calling set_coefficients().
+    flt.set_low_pass_filter(24000.0, 1.0)
+    assert flt._active is False
+    for attr in ("_a0", "_a1", "_a2", "_a3", "_a4", "_x1", "_x2", "_y1", "_y2"):
+        assert isinstance(getattr(flt, attr), float)

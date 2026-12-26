@@ -3278,12 +3278,22 @@ class _BiQuadFilter:
     def __init__(self, synthesizer: "Synthesizer") -> None:
         self._synthesizer = synthesizer
         self._resonance_peak_offset = 1.0 - 1.0 / math.sqrt(2.0)
+        self._active = False
+        self._a0 = 0.0
+        self._a1 = 0.0
+        self._a2 = 0.0
+        self._a3 = 0.0
+        self._a4 = 0.0
+        self._x1 = 0.0
+        self._x2 = 0.0
+        self._y1 = 0.0
+        self._y2 = 0.0
 
     def clear_buffer(self) -> None:
-        self._x1 = 0
-        self._x2 = 0
-        self._y1 = 0
-        self._y2 = 0
+        self._x1 = 0.0
+        self._x2 = 0.0
+        self._y1 = 0.0
+        self._y2 = 0.0
 
     def set_low_pass_filter(self, cutoff_frequency: float, resonance: float) -> None:
         if cutoff_frequency < 0.499 * self._synthesizer.sample_rate:
