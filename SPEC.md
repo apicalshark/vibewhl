@@ -193,7 +193,7 @@ vibewhl/
 │   │   ├── presets.py              # Lossless `FXChain` <-> `Preset` serialization and allowlisted builders
 │   │   ├── validation.py           # FX parameter & stage validation helpers
 │   │   ├── racks.py                # Deprecated v0.3.x compatibility shim -> `vibewhl.fx.modular`
-│   │   └── {_builders,_builders_core,_builders_creative,_builders_extra,_builders_phase3,_builders_phase3_b,_builders_phase4,_builders_studio,_builders_temporal,_chain_typing,_descriptors,_descriptor_specs_a,_descriptor_specs_b,_descriptor_specs_c,_descriptor_specs_d,_descriptor_specs_e,_dynamics,_master_dsp,_mod_fastpath,_pedalboard,_preset_hooks,_processing,_stage,_stage_meta,_stage_ops,_stage_validation,_studio_dsp,_studio_registry,_studio_specs_a,_studio_specs_b}.py  # Internal FXChain stage descriptors, builders, preset hooks, and mastering DSP leaves
+│   │   └── {_builders,_builders_core,_builders_creative,_builders_extra,_builders_phase3,_builders_phase3_b,_builders_phase4,_builders_studio,_builders_temporal,_chain_typing,_descriptors,_descriptor_specs_a,_descriptor_specs_b,_descriptor_specs_c,_descriptor_specs_d,_descriptor_specs_e,_dynamics,_master_dsp,_mod_fastpath,_pedalboard,_preset_hooks,_processing,_stage,_stage_meta,_stage_ops,_stage_validation,_studio_dsp,_studio_meta_a,_studio_meta_b,_studio_meta_c,_studio_registry,_studio_specs_a,_studio_specs_b}.py  # Internal FXChain stage descriptors, builders, preset hooks, and mastering DSP leaves
 │   └── assembly/                   # Layer 3: multi-backend orchestration, discovery catalogs, registry, workflow, and `.dawproject` interchange
 │       ├── session.py              # Session (`trim_db`/`fader_db`, `replace_track`, `remove_track`, `Session.validate()`, `Session.inspect()`, `Session.inspect_text()`, `list_targets()`), Track, Bus -> Render Bundle
 │       ├── dawproject.py           # Pure-Python `.dawproject` v1.0 XML/ZIP import and export
@@ -214,7 +214,7 @@ vibewhl/
 │       ├── _session_bounce.py      # In-place track bounce (`bounce_track`, `bounce_in_place`) and freeze-backed stems
 │       ├── _session_monitor.py     # Control Room monitoring (`ControlRoomConfig`, `set_control_room`, `set_reference`, `ReferenceABResult`)
 │       ├── _session_multiout.py    # Per-pad DrumKit and per-layer InstrumentRack multi-out routing (`render_live_multiout_stems`, `route_live_multiout_stems`, `validate_multiout_tracks`)
-│       └── _session_{buses,export,freeze,inspect,inspect_text,inspect_views,mix_graph,mix_helpers,mix_waves,mod_routes,models,modulation,pdc,preview,preview_window,render,render_export,ripple,routing,sections,snapshots,strips,targets,tracks,typing,validation,validation_helpers,variants}.py  # Modular Session mixin decomposition (28 additional internal modules; dual-pan `PanMode`, `VCAGroup`, `MixLinkGroup`, `MixSnapshot`, `MixVariant`, forward PDC)
+│       └── _session_{buses,export,freeze,freeze_sidechain,inspect,inspect_text,inspect_views,mix_graph,mix_helpers,mix_waves,mod_routes,models,modulation,pdc,preview,preview_window,render,render_export,ripple,routing,sections,snapshots,strips,targets,tracks,typing,validation,validation_helpers,variants}.py  # Modular Session mixin decomposition (29 additional internal modules; dual-pan `PanMode`, `VCAGroup`, `MixLinkGroup`, `MixSnapshot`, `MixVariant`, forward PDC)
 └── tests/
     ├── test_core_fx.py
     ├── test_instruments.py
