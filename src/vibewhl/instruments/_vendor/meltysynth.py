@@ -18,6 +18,12 @@ def create_buffer(length: int) -> MutableSequence[float]:
     return array("d", itertools.repeat(0, length))
 
 
+def _create_work_buffer(length: int) -> Any:
+    if _np is not None:
+        return _np.zeros(length, dtype=_np.float64)
+    return create_buffer(length)
+
+
 def _get_stream_length(reader: BufferedIOBase) -> Optional[int]:
     if not reader.seekable():
         return None
@@ -287,6 +293,9 @@ class _ArrayMath:
     def multiply_add(
         a: float, x: Sequence[float], destination: MutableSequence[float]
     ) -> None:
+        if _np is not None and isinstance(destination, _np.ndarray):
+            destination += a * _np.asarray(x, dtype=_np.float64)
+            return
         for i in range(len(destination)):
             destination[i] += a * x[i]
 
@@ -294,6 +303,10 @@ class _ArrayMath:
     def multiply_add_slope(
         a: float, step: float, x: Sequence[float], destination: MutableSequence[float]
     ) -> None:
+        if _np is not None and isinstance(destination, _np.ndarray):
+            gains = a + step * _np.arange(destination.shape[0], dtype=_np.float64)
+            destination += gains * _np.asarray(x, dtype=_np.float64)
+            return
         for i in range(len(destination)):
             destination[i] += a * x[i]
             a += step
@@ -2089,182 +2102,380 @@ _MELTY_JIT_INIT: bool = False
 _OSC_NO_LOOP_JIT: Any = None
 _OSC_CONTINUOUS_JIT: Any = None
 _BIQUAD_PROCESS_JIT: Any = None
+_VOICE_RENDER_MIX_JIT: Any = None
+
+
+def _osc_no_loop_kernel(
+    data: Any,
+    block: Any,
+    pos: float,
+    pitch_ratio: float,
+    min_idx: int,
+    max_idx: int,
+    end: int,
+    lut: Any,
+    lut_max: float,
+    eff_half: int,
+    step: float,
+) -> tuple[bool, float]:
+    block_len = block.shape[0]
+    for t in range(block_len):
+        index = int(pos)
+        if index >= end:
+            if t > 0:
+                for u in range(t, block_len):
+                    block[u] = 0.0
+                return True, pos
+            return False, pos
+        k_start = index - eff_half + 1
+        k_end = index + eff_half + 1
+        acc = 0.0
+        wsum = 0.0
+        if k_start >= min_idx and k_end <= max_idx + 1:
+            for k in range(k_start, k_end):
+                dist = (pos - k) * step
+                if dist < 0.0:
+                    dist = -dist
+                if dist < lut_max:
+                    li = int(dist)
+                    w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
+                    acc += data[k] * w
+                    wsum += w
+        else:
+            for k in range(k_start, k_end):
+                dist = (pos - k) * step
+                if dist < 0.0:
+                    dist = -dist
+                if dist < lut_max:
+                    li = int(dist)
+                    w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
+                    if k < min_idx:
+                        kk = min_idx
+                    elif k > max_idx:
+                        kk = max_idx
+                    else:
+                        kk = k
+                    acc += data[kk] * w
+                    wsum += w
+        block[t] = acc / wsum if abs(wsum) > 1e-12 else 0.0
+        pos += pitch_ratio
+    return True, pos
+
+
+def _osc_continuous_kernel(
+    data: Any,
+    block: Any,
+    pos: float,
+    in_loop: bool,
+    pitch_ratio: float,
+    min_idx: int,
+    max_data_idx: int,
+    start_loop: int,
+    end_loop: int,
+    loop_length: int,
+    lut: Any,
+    lut_max: float,
+    eff_half: int,
+    step: float,
+) -> tuple[float, bool]:
+    block_len = block.shape[0]
+    end_loop_position = float(end_loop)
+    for t in range(block_len):
+        if pos >= end_loop_position:
+            pos = start_loop + ((pos - start_loop) % float(loop_length))
+            if pos < start_loop:
+                pos += loop_length
+            in_loop = True
+        elif not in_loop and pos >= start_loop:
+            in_loop = True
+        index = int(pos)
+        k_start = index - eff_half + 1
+        k_end = index + eff_half + 1
+        acc = 0.0
+        wsum = 0.0
+        if in_loop and k_start >= start_loop and k_end <= end_loop:
+            for k in range(k_start, k_end):
+                dist = (pos - k) * step
+                if dist < 0.0:
+                    dist = -dist
+                if dist < lut_max:
+                    li = int(dist)
+                    w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
+                    acc += data[k] * w
+                    wsum += w
+        elif in_loop:
+            for k in range(k_start, k_end):
+                dist = (pos - k) * step
+                if dist < 0.0:
+                    dist = -dist
+                if dist < lut_max:
+                    li = int(dist)
+                    w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
+                    if k < start_loop or k >= end_loop:
+                        kk = start_loop + ((k - start_loop) % loop_length)
+                    else:
+                        kk = k
+                    acc += data[kk] * w
+                    wsum += w
+        else:
+            for k in range(k_start, k_end):
+                dist = (pos - k) * step
+                if dist < 0.0:
+                    dist = -dist
+                if dist < lut_max:
+                    li = int(dist)
+                    w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
+                    if k >= end_loop:
+                        kk = start_loop + ((k - start_loop) % loop_length)
+                    elif k < min_idx:
+                        kk = min_idx
+                    elif k > max_data_idx:
+                        kk = max_data_idx
+                    else:
+                        kk = k
+                    acc += data[kk] * w
+                    wsum += w
+        block[t] = acc / wsum if abs(wsum) > 1e-12 else 0.0
+        pos += pitch_ratio
+    return pos, in_loop
+
+
+def _biquad_kernel(
+    block: Any,
+    a0: float,
+    a1: float,
+    a2: float,
+    a3: float,
+    a4: float,
+    x1: float,
+    x2: float,
+    y1: float,
+    y2: float,
+) -> tuple[float, float, float, float]:
+    for t in range(block.shape[0]):
+        inp = block[t]
+        out = a0 * inp + a1 * x1 + a2 * x2 - a3 * y1 - a4 * y2
+        x2 = x1
+        x1 = inp
+        y2 = y1
+        y1 = out
+        block[t] = out
+    return x1, x2, y1, y2
+
+
+def _voice_render_mix_kernel(
+    data: Any,
+    voice_block: Any,
+    block_left: Any,
+    block_right: Any,
+    use_loop: bool,
+    pos: float,
+    in_loop: bool,
+    pitch_ratio: float,
+    min_idx: int,
+    max_idx: int,
+    end: int,
+    start_loop: int,
+    end_loop: int,
+    loop_length: int,
+    lut: Any,
+    lut_max: float,
+    eff_half: int,
+    step: float,
+    filter_active: bool,
+    a0: float,
+    a1: float,
+    a2: float,
+    a3: float,
+    a4: float,
+    x1: float,
+    x2: float,
+    y1: float,
+    y2: float,
+    do_left: bool,
+    gl: float,
+    step_l: float,
+    do_right: bool,
+    gr: float,
+    step_r: float,
+) -> tuple[bool, float, bool, float, float, float, float]:
+    block_len = voice_block.shape[0]
+    int_fast = abs(pitch_ratio - 1.0) < 1e-12 and pos == float(int(pos))
+    end_loop_position = float(end_loop)
+    ended = False
+    for t in range(block_len):
+        sample = 0.0
+        if not ended:
+            if not use_loop:
+                if int_fast:
+                    idx = int(pos)
+                    if idx >= end:
+                        if t == 0:
+                            return False, pos, in_loop, x1, x2, y1, y2
+                        ended = True
+                    else:
+                        if idx < min_idx:
+                            kk = min_idx
+                        elif idx > max_idx:
+                            kk = max_idx
+                        else:
+                            kk = idx
+                        sample = float(data[kk])
+                        pos = float(idx + 1)
+                else:
+                    index = int(pos)
+                    if index >= end:
+                        if t == 0:
+                            return False, pos, in_loop, x1, x2, y1, y2
+                        ended = True
+                    else:
+                        k_start = index - eff_half + 1
+                        k_end = index + eff_half + 1
+                        acc = 0.0
+                        wsum = 0.0
+                        if k_start >= min_idx and k_end <= max_idx + 1:
+                            for k in range(k_start, k_end):
+                                dist = (pos - k) * step
+                                if dist < 0.0:
+                                    dist = -dist
+                                if dist < lut_max:
+                                    li = int(dist)
+                                    w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
+                                    acc += data[k] * w
+                                    wsum += w
+                        else:
+                            for k in range(k_start, k_end):
+                                dist = (pos - k) * step
+                                if dist < 0.0:
+                                    dist = -dist
+                                if dist < lut_max:
+                                    li = int(dist)
+                                    w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
+                                    if k < min_idx:
+                                        kk = min_idx
+                                    elif k > max_idx:
+                                        kk = max_idx
+                                    else:
+                                        kk = k
+                                    acc += data[kk] * w
+                                    wsum += w
+                        sample = acc / wsum if abs(wsum) > 1e-12 else 0.0
+                        pos += pitch_ratio
+            else:
+                if int_fast:
+                    idx = int(pos)
+                    if idx >= end_loop:
+                        idx = start_loop + ((idx - start_loop) % loop_length)
+                        in_loop = True
+                    elif idx >= start_loop:
+                        in_loop = True
+                    if idx < min_idx:
+                        kk = min_idx
+                    elif idx > max_idx:
+                        kk = max_idx
+                    else:
+                        kk = idx
+                    sample = float(data[kk])
+                    pos = float(idx + 1)
+                else:
+                    if pos >= end_loop_position:
+                        pos = start_loop + ((pos - start_loop) % float(loop_length))
+                        if pos < start_loop:
+                            pos += loop_length
+                        in_loop = True
+                    elif not in_loop and pos >= start_loop:
+                        in_loop = True
+                    index = int(pos)
+                    k_start = index - eff_half + 1
+                    k_end = index + eff_half + 1
+                    acc = 0.0
+                    wsum = 0.0
+                    if in_loop and k_start >= start_loop and k_end <= end_loop:
+                        for k in range(k_start, k_end):
+                            dist = (pos - k) * step
+                            if dist < 0.0:
+                                dist = -dist
+                            if dist < lut_max:
+                                li = int(dist)
+                                w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
+                                acc += data[k] * w
+                                wsum += w
+                    elif in_loop:
+                        for k in range(k_start, k_end):
+                            dist = (pos - k) * step
+                            if dist < 0.0:
+                                dist = -dist
+                            if dist < lut_max:
+                                li = int(dist)
+                                w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
+                                if k < start_loop or k >= end_loop:
+                                    kk = start_loop + ((k - start_loop) % loop_length)
+                                else:
+                                    kk = k
+                                acc += data[kk] * w
+                                wsum += w
+                    else:
+                        for k in range(k_start, k_end):
+                            dist = (pos - k) * step
+                            if dist < 0.0:
+                                dist = -dist
+                            if dist < lut_max:
+                                li = int(dist)
+                                w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
+                                if k >= end_loop:
+                                    kk = start_loop + ((k - start_loop) % loop_length)
+                                elif k < min_idx:
+                                    kk = min_idx
+                                elif k > max_idx:
+                                    kk = max_idx
+                                else:
+                                    kk = k
+                                acc += data[kk] * w
+                                wsum += w
+                    sample = acc / wsum if abs(wsum) > 1e-12 else 0.0
+                    pos += pitch_ratio
+
+        if filter_active:
+            out = a0 * sample + a1 * x1 + a2 * x2 - a3 * y1 - a4 * y2
+            x2 = x1
+            x1 = sample
+            y2 = y1
+            y1 = out
+            sample = out
+        else:
+            x2 = x1
+            x1 = sample
+            y2 = x2
+            y1 = x1
+
+        voice_block[t] = sample
+        if do_left:
+            block_left[t] += gl * sample
+            gl += step_l
+        if do_right:
+            block_right[t] += gr * sample
+            gr += step_r
+
+    return True, pos, in_loop, x1, x2, y1, y2
 
 
 def _ensure_melty_jit() -> None:
-    """Lazily compile Numba JIT inner loops for oscillator sinc & biquad."""
-    global _MELTY_JIT_INIT, _OSC_NO_LOOP_JIT, _OSC_CONTINUOUS_JIT, _BIQUAD_PROCESS_JIT
+    """Lazily compile Numba JIT inner loops via vibewhl.core.dsp._get_jit_kernel."""
+    global _MELTY_JIT_INIT, _OSC_NO_LOOP_JIT, _OSC_CONTINUOUS_JIT, _BIQUAD_PROCESS_JIT, _VOICE_RENDER_MIX_JIT
     if _MELTY_JIT_INIT:
         return
     _MELTY_JIT_INIT = True
     if _np is None:
         return
     try:
-        from numba import njit
+        from vibewhl.core.dsp import _get_jit_kernel
     except ImportError:
         return
 
-    @njit(cache=True)
-    def _osc_no_loop_jit(
-        data: Any,
-        block: Any,
-        pos: float,
-        pitch_ratio: float,
-        min_idx: int,
-        max_idx: int,
-        end: int,
-        lut: Any,
-        lut_max: float,
-        eff_half: int,
-        step: float,
-    ) -> tuple[bool, float]:
-        block_len = block.shape[0]
-        for t in range(block_len):
-            index = int(pos)
-            if index >= end:
-                if t > 0:
-                    for u in range(t, block_len):
-                        block[u] = 0.0
-                    return True, pos
-                return False, pos
-            k_start = index - eff_half + 1
-            k_end = index + eff_half + 1
-            acc = 0.0
-            wsum = 0.0
-            if k_start >= min_idx and k_end <= max_idx + 1:
-                for k in range(k_start, k_end):
-                    dist = (pos - k) * step
-                    if dist < 0.0:
-                        dist = -dist
-                    if dist < lut_max:
-                        li = int(dist)
-                        w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
-                        acc += data[k] * w
-                        wsum += w
-            else:
-                for k in range(k_start, k_end):
-                    dist = (pos - k) * step
-                    if dist < 0.0:
-                        dist = -dist
-                    if dist < lut_max:
-                        li = int(dist)
-                        w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
-                        if k < min_idx:
-                            kk = min_idx
-                        elif k > max_idx:
-                            kk = max_idx
-                        else:
-                            kk = k
-                        acc += data[kk] * w
-                        wsum += w
-            block[t] = acc / wsum if abs(wsum) > 1e-12 else 0.0
-            pos += pitch_ratio
-        return True, pos
-
-    @njit(cache=True)
-    def _osc_continuous_jit(
-        data: Any,
-        block: Any,
-        pos: float,
-        in_loop: bool,
-        pitch_ratio: float,
-        min_idx: int,
-        max_data_idx: int,
-        start_loop: int,
-        end_loop: int,
-        loop_length: int,
-        lut: Any,
-        lut_max: float,
-        eff_half: int,
-        step: float,
-    ) -> tuple[float, bool]:
-        block_len = block.shape[0]
-        end_loop_position = float(end_loop)
-        for t in range(block_len):
-            if pos >= end_loop_position:
-                pos = start_loop + ((pos - start_loop) % float(loop_length))
-                if pos < start_loop:
-                    pos += loop_length
-                in_loop = True
-            elif not in_loop and pos >= start_loop:
-                in_loop = True
-            index = int(pos)
-            k_start = index - eff_half + 1
-            k_end = index + eff_half + 1
-            acc = 0.0
-            wsum = 0.0
-            if in_loop and k_start >= start_loop and k_end <= end_loop:
-                for k in range(k_start, k_end):
-                    dist = (pos - k) * step
-                    if dist < 0.0:
-                        dist = -dist
-                    if dist < lut_max:
-                        li = int(dist)
-                        w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
-                        acc += data[k] * w
-                        wsum += w
-            elif in_loop:
-                for k in range(k_start, k_end):
-                    dist = (pos - k) * step
-                    if dist < 0.0:
-                        dist = -dist
-                    if dist < lut_max:
-                        li = int(dist)
-                        w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
-                        if k < start_loop or k >= end_loop:
-                            kk = start_loop + ((k - start_loop) % loop_length)
-                        else:
-                            kk = k
-                        acc += data[kk] * w
-                        wsum += w
-            else:
-                for k in range(k_start, k_end):
-                    dist = (pos - k) * step
-                    if dist < 0.0:
-                        dist = -dist
-                    if dist < lut_max:
-                        li = int(dist)
-                        w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
-                        if k >= end_loop:
-                            kk = start_loop + ((k - start_loop) % loop_length)
-                        elif k < min_idx:
-                            kk = min_idx
-                        elif k > max_data_idx:
-                            kk = max_data_idx
-                        else:
-                            kk = k
-                        acc += data[kk] * w
-                        wsum += w
-            block[t] = acc / wsum if abs(wsum) > 1e-12 else 0.0
-            pos += pitch_ratio
-        return pos, in_loop
-
-    @njit(cache=True)
-    def _biquad_jit(
-        block: Any,
-        a0: float,
-        a1: float,
-        a2: float,
-        a3: float,
-        a4: float,
-        x1: float,
-        x2: float,
-        y1: float,
-        y2: float,
-    ) -> tuple[float, float, float, float]:
-        for t in range(block.shape[0]):
-            inp = block[t]
-            out = a0 * inp + a1 * x1 + a2 * x2 - a3 * y1 - a4 * y2
-            x2 = x1
-            x1 = inp
-            y2 = y1
-            y1 = out
-            block[t] = out
-        return x1, x2, y1, y2
-
-    _OSC_NO_LOOP_JIT = _osc_no_loop_jit
-    _OSC_CONTINUOUS_JIT = _osc_continuous_jit
-    _BIQUAD_PROCESS_JIT = _biquad_jit
+    _OSC_NO_LOOP_JIT = _get_jit_kernel(_osc_no_loop_kernel)
+    _OSC_CONTINUOUS_JIT = _get_jit_kernel(_osc_continuous_kernel)
+    _BIQUAD_PROCESS_JIT = _get_jit_kernel(_biquad_kernel)
+    _VOICE_RENDER_MIX_JIT = _get_jit_kernel(_voice_render_mix_kernel)
 
 
 def _get_osc_sinc_lut_np() -> Any:
@@ -2426,29 +2637,30 @@ class _Oscillator:
         )
         step = fc * _OSC_SINC_OVERSAMPLE
 
-        if (
-            self._data_np is not None
-            and _np is not None
-            and isinstance(block, array)
-            and block.typecode == "d"
-        ):
-            _ensure_melty_jit()
-            if _OSC_NO_LOOP_JIT is not None:
-                ok, pos = _OSC_NO_LOOP_JIT(
-                    self._data_np,
-                    _np.frombuffer(block, dtype=_np.float64),
-                    pos,
-                    pitch_ratio,
-                    min_idx,
-                    max_idx,
-                    end,
-                    _get_osc_sinc_lut_np(),
-                    float(lut_max),
-                    eff_half,
-                    step,
-                )
-                self._position = pos
-                return bool(ok)
+        if self._data_np is not None and _np is not None:
+            block_np = None
+            if isinstance(block, _np.ndarray) and block.dtype == _np.float64:
+                block_np = block
+            elif isinstance(block, array) and block.typecode == "d":
+                block_np = _np.frombuffer(block, dtype=_np.float64)
+            if block_np is not None:
+                _ensure_melty_jit()
+                if _OSC_NO_LOOP_JIT is not None:
+                    ok, pos = _OSC_NO_LOOP_JIT(
+                        self._data_np,
+                        block_np,
+                        pos,
+                        pitch_ratio,
+                        min_idx,
+                        max_idx,
+                        end,
+                        _get_osc_sinc_lut_np(),
+                        float(lut_max),
+                        eff_half,
+                        step,
+                    )
+                    self._position = pos
+                    return bool(ok)
 
         lut = _get_osc_sinc_lut()
 
@@ -2540,33 +2752,34 @@ class _Oscillator:
         )
         step = fc * _OSC_SINC_OVERSAMPLE
 
-        if (
-            self._data_np is not None
-            and _np is not None
-            and isinstance(block, array)
-            and block.typecode == "d"
-        ):
-            _ensure_melty_jit()
-            if _OSC_CONTINUOUS_JIT is not None:
-                pos, in_loop = _OSC_CONTINUOUS_JIT(
-                    self._data_np,
-                    _np.frombuffer(block, dtype=_np.float64),
-                    pos,
-                    in_loop,
-                    pitch_ratio,
-                    min_idx,
-                    max_data_idx,
-                    start_loop,
-                    end_loop,
-                    loop_length,
-                    _get_osc_sinc_lut_np(),
-                    float(lut_max),
-                    eff_half,
-                    step,
-                )
-                self._position = pos
-                self._in_loop = bool(in_loop)
-                return True
+        if self._data_np is not None and _np is not None:
+            block_np = None
+            if isinstance(block, _np.ndarray) and block.dtype == _np.float64:
+                block_np = block
+            elif isinstance(block, array) and block.typecode == "d":
+                block_np = _np.frombuffer(block, dtype=_np.float64)
+            if block_np is not None:
+                _ensure_melty_jit()
+                if _OSC_CONTINUOUS_JIT is not None:
+                    pos, in_loop = _OSC_CONTINUOUS_JIT(
+                        self._data_np,
+                        block_np,
+                        pos,
+                        in_loop,
+                        pitch_ratio,
+                        min_idx,
+                        max_data_idx,
+                        start_loop,
+                        end_loop,
+                        loop_length,
+                        _get_osc_sinc_lut_np(),
+                        float(lut_max),
+                        eff_half,
+                        step,
+                    )
+                    self._position = pos
+                    self._in_loop = bool(in_loop)
+                    return True
 
         lut = _get_osc_sinc_lut()
 
@@ -3098,22 +3311,28 @@ class _BiQuadFilter:
 
     def process(self, block: MutableSequence[float]) -> None:
         if self._active:
-            if _np is not None and isinstance(block, array) and block.typecode == "d":
-                _ensure_melty_jit()
-                if _BIQUAD_PROCESS_JIT is not None:
-                    self._x1, self._x2, self._y1, self._y2 = _BIQUAD_PROCESS_JIT(
-                        _np.frombuffer(block, dtype=_np.float64),
-                        self._a0,
-                        self._a1,
-                        self._a2,
-                        self._a3,
-                        self._a4,
-                        self._x1,
-                        self._x2,
-                        self._y1,
-                        self._y2,
-                    )
-                    return
+            if _np is not None:
+                block_np = None
+                if isinstance(block, _np.ndarray) and block.dtype == _np.float64:
+                    block_np = block
+                elif isinstance(block, array) and block.typecode == "d":
+                    block_np = _np.frombuffer(block, dtype=_np.float64)
+                if block_np is not None:
+                    _ensure_melty_jit()
+                    if _BIQUAD_PROCESS_JIT is not None:
+                        self._x1, self._x2, self._y1, self._y2 = _BIQUAD_PROCESS_JIT(
+                            block_np,
+                            self._a0,
+                            self._a1,
+                            self._a2,
+                            self._a3,
+                            self._a4,
+                            self._x1,
+                            self._x2,
+                            self._y1,
+                            self._y2,
+                        )
+                        return
             for t in range(len(block)):
                 input = block[t]
                 output = (
@@ -3413,7 +3632,7 @@ class _Voice:
         self._oscillator = _Oscillator(synthesizer)
         self._filter = _BiQuadFilter(synthesizer)
 
-        self._block = create_buffer(synthesizer.block_size)
+        self._block = _create_work_buffer(synthesizer.block_size)
 
         self._current_mix_gain_left = 0
         self._current_mix_gain_right = 0
@@ -3483,7 +3702,13 @@ class _Voice:
     def kill(self) -> None:
         self._note_gain = 0
 
-    def process(self) -> bool:
+    def process(
+        self,
+        block_left: Any = None,
+        block_right: Any = None,
+        master_volume: float = 0.0,
+        inv_block_size: float = 0.0,
+    ) -> bool:
         if self._note_gain < _SoundFontMath.non_audible():
             return False
 
@@ -3507,8 +3732,6 @@ class _Voice:
         )
         channel_pitch_change = channel_info.tune + channel_info.pitch_bend
         pitch = self._key + vib_pitch_change + mod_pitch_change + channel_pitch_change
-        if not self._oscillator.process(self._block, pitch):
-            return False
 
         if self._dynamic_cutoff:
             cents = (
@@ -3530,12 +3753,10 @@ class _Voice:
 
             self._filter.set_low_pass_filter(self._smoothed_cutoff, self._resonance)
 
-        self._filter.process(self._block)
-
-        self._previous_mix_gain_left = self._current_mix_gain_left
-        self._previous_mix_gain_right = self._current_mix_gain_right
-        self._previous_reverb_send = self._current_reverb_send
-        self._previous_chorus_send = self._current_chorus_send
+        prev_l = self._current_mix_gain_left
+        prev_r = self._current_mix_gain_right
+        prev_rev = self._current_reverb_send
+        prev_cho = self._current_chorus_send
 
         # According to the GM spec, the following value should be squared.
         ve = channel_info.volume * channel_info.expression
@@ -3548,29 +3769,175 @@ class _Voice:
 
         angle = (math.pi / 200.0) * (channel_info.pan + self._instrument_pan + 50.0)
         if angle <= 0:
-            self._current_mix_gain_left = mix_gain
-            self._current_mix_gain_right = 0
+            cur_l = mix_gain
+            cur_r = 0.0
         elif angle >= _SoundFontMath.half_pi():
-            self._current_mix_gain_left = 0
-            self._current_mix_gain_right = mix_gain
+            cur_l = 0.0
+            cur_r = mix_gain
         else:
-            self._current_mix_gain_left = mix_gain * math.cos(angle)
-            self._current_mix_gain_right = mix_gain * math.sin(angle)
+            cur_l = mix_gain * math.cos(angle)
+            cur_r = mix_gain * math.sin(angle)
 
-        self._current_reverb_send = _SoundFontMath.clamp(
+        cur_rev = _SoundFontMath.clamp(
             channel_info.reverb_send + self._instrument_reverb, 0, 1
         )
-        self._current_chorus_send = _SoundFontMath.clamp(
+        cur_cho = _SoundFontMath.clamp(
             channel_info.chorus_send + self._instrument_chorus, 0, 1
         )
 
         if self._voice_length == 0:
-            self._previous_mix_gain_left = self._current_mix_gain_left
-            self._previous_mix_gain_right = self._current_mix_gain_right
-            self._previous_reverb_send = self._current_reverb_send
-            self._previous_chorus_send = self._current_chorus_send
+            prev_l = cur_l
+            prev_r = cur_r
+            prev_rev = cur_rev
+            prev_cho = cur_cho
 
+        osc = self._oscillator
+        if (
+            block_left is not None
+            and block_right is not None
+            and _np is not None
+            and osc._data_np is not None
+            and isinstance(self._block, _np.ndarray)
+            and isinstance(block_left, _np.ndarray)
+            and isinstance(block_right, _np.ndarray)
+        ):
+            _ensure_melty_jit()
+            if _VOICE_RENDER_MIX_JIT is not None:
+                pitch_change = (
+                    osc._pitch_change_scale * (pitch - osc._root_key) + osc._tune
+                )
+                pitch_ratio = osc._sample_rate_ratio * math.pow(2.0, pitch_change / 12.0)
+                data_len = osc._data_np.shape[0]
+                if data_len == 0 or pitch_ratio <= 0.0:
+                    return False
+                end = min(osc._end, data_len)
+                end_loop = min(osc._end_loop, data_len)
+                start_loop = max(0, min(osc._start_loop, end_loop))
+                loop_length = end_loop - start_loop
+                use_loop = osc._looping and loop_length > 0
+                if not use_loop and end <= osc._start:
+                    return False
+                if use_loop:
+                    min_idx = max(0, min(osc._start, start_loop))
+                    max_idx = data_len - 1
+                else:
+                    min_idx = max(0, osc._start)
+                    max_idx = max(min_idx, end - 1)
+                fc = (
+                    1.0
+                    if pitch_ratio <= 1.0
+                    else min(1.0, _OSC_SINC_FC_SCALE / pitch_ratio)
+                )
+                eff_half = (
+                    _OSC_SINC_HALF_WIDTH
+                    if fc >= 1.0
+                    else math.ceil(_OSC_SINC_HALF_WIDTH / max(fc, 0.25))
+                )
+                step = fc * _OSC_SINC_OVERSAMPLE
+                non_audible = _SoundFontMath.non_audible()
+                pgl = master_volume * prev_l
+                cgl = master_volume * cur_l
+                do_left = max(pgl, cgl) >= non_audible
+                if abs(cgl - pgl) < 1.0e-3:
+                    gl = cgl
+                    step_l = 0.0
+                else:
+                    gl = pgl
+                    step_l = inv_block_size * (cgl - pgl)
+                pgr = master_volume * prev_r
+                cgr = master_volume * cur_r
+                do_right = max(pgr, cgr) >= non_audible
+                if abs(cgr - pgr) < 1.0e-3:
+                    gr = cgr
+                    step_r = 0.0
+                else:
+                    gr = pgr
+                    step_r = inv_block_size * (cgr - pgr)
+
+                flt = self._filter
+                ok, pos, in_loop, x1, x2, y1, y2 = _VOICE_RENDER_MIX_JIT(
+                    osc._data_np,
+                    self._block,
+                    block_left,
+                    block_right,
+                    use_loop,
+                    osc._position,
+                    osc._in_loop,
+                    pitch_ratio,
+                    min_idx,
+                    max_idx,
+                    end,
+                    start_loop,
+                    end_loop,
+                    loop_length,
+                    _get_osc_sinc_lut_np(),
+                    float(_OSC_SINC_LUT_MAX),
+                    eff_half,
+                    step,
+                    flt._active,
+                    flt._a0,
+                    flt._a1,
+                    flt._a2,
+                    flt._a3,
+                    flt._a4,
+                    flt._x1,
+                    flt._x2,
+                    flt._y1,
+                    flt._y2,
+                    do_left,
+                    gl,
+                    step_l,
+                    do_right,
+                    gr,
+                    step_r,
+                )
+                osc._position = pos
+                osc._in_loop = bool(in_loop)
+                if not ok:
+                    return False
+                flt._x1 = x1
+                flt._x2 = x2
+                flt._y1 = y1
+                flt._y2 = y2
+                self._previous_mix_gain_left = prev_l
+                self._previous_mix_gain_right = prev_r
+                self._previous_reverb_send = prev_rev
+                self._previous_chorus_send = prev_cho
+                self._current_mix_gain_left = cur_l
+                self._current_mix_gain_right = cur_r
+                self._current_reverb_send = cur_rev
+                self._current_chorus_send = cur_cho
+                self._voice_length += self._synthesizer.block_size
+                return True
+
+        if not self._oscillator.process(self._block, pitch):
+            return False
+
+        self._filter.process(self._block)
+
+        self._previous_mix_gain_left = prev_l
+        self._previous_mix_gain_right = prev_r
+        self._previous_reverb_send = prev_rev
+        self._previous_chorus_send = prev_cho
+        self._current_mix_gain_left = cur_l
+        self._current_mix_gain_right = cur_r
+        self._current_reverb_send = cur_rev
+        self._current_chorus_send = cur_cho
         self._voice_length += self._synthesizer.block_size
+
+        if block_left is not None and block_right is not None:
+            self._synthesizer._write_block(
+                master_volume * prev_l,
+                master_volume * cur_l,
+                self._block,
+                block_left,
+            )
+            self._synthesizer._write_block(
+                master_volume * prev_r,
+                master_volume * cur_r,
+                self._block,
+                block_right,
+            )
 
         return True
 
@@ -3709,14 +4076,22 @@ class _VoiceCollection:
 
         return candidate
 
-    def process(self) -> None:
+    def process(
+        self,
+        block_left: Any = None,
+        block_right: Any = None,
+        master_volume: float = 0.0,
+        inv_block_size: float = 0.0,
+    ) -> None:
         i = 0
 
         while True:
             if i == self._active_voice_count:
                 return
 
-            if self._voices[i].process():
+            if self._voices[i].process(
+                block_left, block_right, master_volume, inv_block_size
+            ):
                 i += 1
             else:
                 self._active_voice_count -= 1
@@ -3866,8 +4241,8 @@ class Synthesizer:
 
         self._voices = _VoiceCollection(self, self._maximum_polyphony)
 
-        self._block_left = create_buffer(self._block_size)
-        self._block_right = create_buffer(self._block_size)
+        self._block_left = _create_work_buffer(self._block_size)
+        self._block_right = _create_work_buffer(self._block_size)
 
         self._inverse_block_size = 1.0 / self._block_size
 
@@ -4045,8 +4420,8 @@ class Synthesizer:
 
     def render(
         self,
-        left: MutableSequence[float],
-        right: MutableSequence[float],
+        left: Any,
+        right: Any,
         offset: Optional[int] = None,
         count: Optional[int] = None,
     ) -> None:
@@ -4065,6 +4440,14 @@ class Synthesizer:
 
         wrote = 0
 
+        use_np_slice = (
+            _np is not None
+            and isinstance(left, _np.ndarray)
+            and isinstance(right, _np.ndarray)
+            and isinstance(self._block_left, _np.ndarray)
+            and isinstance(self._block_right, _np.ndarray)
+        )
+
         while wrote < count:
             if self._block_read == self._block_size:
                 self._render_block()
@@ -4074,33 +4457,38 @@ class Synthesizer:
             dst_rem = count - wrote
             rem = min(src_rem, dst_rem)
 
-            for t in range(rem):
-                left[offset + wrote + t] = self._block_left[self._block_read + t]
-                right[offset + wrote + t] = self._block_right[self._block_read + t]
+            if use_np_slice:
+                dst_start = offset + wrote
+                src_start = self._block_read
+                left[dst_start : dst_start + rem] = self._block_left[
+                    src_start : src_start + rem
+                ]
+                right[dst_start : dst_start + rem] = self._block_right[
+                    src_start : src_start + rem
+                ]
+            else:
+                for t in range(rem):
+                    left[offset + wrote + t] = self._block_left[self._block_read + t]
+                    right[offset + wrote + t] = self._block_right[self._block_read + t]
 
             self._block_read += rem
             wrote += rem
 
     def _render_block(self) -> None:
-        self._voices.process()
+        if _np is not None and isinstance(self._block_left, _np.ndarray):
+            self._block_left.fill(0.0)
+            self._block_right.fill(0.0)
+        else:
+            for t in range(self._block_size):
+                self._block_left[t] = 0
+                self._block_right[t] = 0
 
-        for t in range(self._block_size):
-            self._block_left[t] = 0
-            self._block_right[t] = 0
-
-        for i in range(self._voices.active_voice_count):
-            voice = self._voices._voices[i]  # type: ignore
-
-            previous_gain_left = self._master_volume * voice.previous_mix_gain_left
-            current_gain_left = self._master_volume * voice.current_mix_gain_left
-            self._write_block(
-                previous_gain_left, current_gain_left, voice.block, self._block_left
-            )
-            previous_gain_right = self._master_volume * voice.previous_mix_gain_right
-            current_gain_right = self._master_volume * voice.current_mix_gain_right
-            self._write_block(
-                previous_gain_right, current_gain_right, voice.block, self._block_right
-            )
+        self._voices.process(
+            self._block_left,
+            self._block_right,
+            self._master_volume,
+            self._inverse_block_size,
+        )
 
     def _write_block(
         self,

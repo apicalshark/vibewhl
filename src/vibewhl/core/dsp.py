@@ -672,6 +672,7 @@ def oversampled_process(
     sample_rate: int = SAMPLE_RATE,
     quality: str = "HQ",
     frames_first: bool = False,
+    chunk_size: int | None = None,
 ) -> np.ndarray:
     """Process a `(channels, frames)` buffer through a nonlinear callback with `soxr` oversampling.
 
@@ -682,6 +683,9 @@ def oversampled_process(
       without resampling.
     - When `frames_first=True`, invokes `fn` directly on the contiguous `(frames, channels)`
       `float32` buffer produced by `soxr.resample`, avoiding full-rate transpose copies.
+    - When `chunk_size` is provided (opt-in for stateless/memoryless nonlinearities) and
+      `N > chunk_size`, streams reflection-padded chunks through paired `soxr.ResampleStream`
+      instances directly into a pre-allocated `(channels, N)` `float32` array.
     - Reflection-pads buffer edges before upsampling and trims after downsampling to
       prevent `soxr` boundary click transients, returning the exact input length `N`.
     """
@@ -689,7 +693,7 @@ def oversampled_process(
     arr = np.asarray(x, dtype=np.float32)
     if arr.ndim != 2:
         raise ValueError(f"Expected 2D (channels, frames) array, got shape {arr.shape}")
-    n = arr.shape[1]
+    channels, n = arr.shape
     if arr.size == 0:
         return np.empty_like(arr, dtype=np.float32)
 
@@ -705,6 +709,84 @@ def oversampled_process(
         return np.ascontiguousarray(out, dtype=np.float32)
 
     pad = oversample_pad_length(n, factor)
+
+    if chunk_size is not None and int(chunk_size) > 0 and n > int(chunk_size):
+        step = int(chunk_size)
+        up_stream = soxr.ResampleStream(
+            sample_rate,
+            sample_rate * factor,
+            num_channels=channels,
+            dtype=np.float32,
+            quality=quality,
+        )
+        down_stream = soxr.ResampleStream(
+            sample_rate * factor,
+            sample_rate,
+            num_channels=channels,
+            dtype=np.float32,
+            quality=quality,
+        )
+        out_arr = np.zeros((channels, n), dtype=np.float32)
+        down_seen = 0
+        start = pad
+        end = pad + n
+
+        def _consume_down(down_chunk: np.ndarray) -> None:
+            nonlocal down_seen
+            m = down_chunk.shape[0]
+            if m == 0:
+                return
+            c0 = down_seen
+            c1 = down_seen + m
+            down_seen = c1
+            ov0 = max(start, c0)
+            ov1 = min(end, c1)
+            if ov1 > ov0:
+                out_arr[:, ov0 - start : ov1 - start] = down_chunk[
+                    ov0 - c0 : ov1 - c0
+                ].T
+
+        def _feed_up(in_frames: np.ndarray, *, last: bool = False) -> None:
+            up_chunk = up_stream.resample_chunk(in_frames, last=last)
+            if up_chunk.shape[0] > 0:
+                if frames_first:
+                    shaped = np.asarray(fn(up_chunk), dtype=np.float32)
+                    if not shaped.flags.c_contiguous:
+                        shaped = np.ascontiguousarray(shaped, dtype=np.float32)
+                else:
+                    up_ch = np.ascontiguousarray(up_chunk.T, dtype=np.float32)
+                    shaped_ch = np.asarray(fn(up_ch), dtype=np.float32)
+                    shaped = np.ascontiguousarray(shaped_ch.T, dtype=np.float32)
+                _consume_down(down_stream.resample_chunk(shaped, last=False))
+
+        if pad > 0:
+            head_src = arr[:, : min(n, pad + 1)].T
+            left_pad = np.ascontiguousarray(
+                np.pad(head_src, ((pad, 0), (0, 0)), mode="reflect")[:pad],
+                dtype=np.float32,
+            )
+            _feed_up(left_pad, last=False)
+
+        for c0 in range(0, n, step):
+            c1 = min(n, c0 + step)
+            chunk_in = np.ascontiguousarray(arr[:, c0:c1].T, dtype=np.float32)
+            _feed_up(chunk_in, last=(pad == 0 and c1 == n))
+
+        if pad > 0:
+            tail_src = arr[:, max(0, n - pad - 1) :].T
+            right_pad = np.ascontiguousarray(
+                np.pad(tail_src, ((0, pad), (0, 0)), mode="reflect")[-pad:],
+                dtype=np.float32,
+            )
+            _feed_up(right_pad, last=True)
+
+        _consume_down(
+            down_stream.resample_chunk(
+                np.empty((0, channels), dtype=np.float32), last=True
+            )
+        )
+        return out_arr
+
     if pad:
         work_frames = np.ascontiguousarray(
             np.pad(arr.T, ((pad, pad), (0, 0)), mode="reflect"),

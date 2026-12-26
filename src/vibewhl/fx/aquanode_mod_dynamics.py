@@ -203,15 +203,17 @@ class SplineFolder(_CallableFX):
 
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
-        drv = float(self.drive)
-        sym = float(self.symmetry)
-        half_pi_folds = 0.5 * math.pi * float(self.folds)
-        two_over_pi = 2.0 / math.pi
+        drv = np.float32(self.drive)
+        sym = np.float32(self.symmetry)
+        half_pi_folds = np.float32(0.5 * math.pi * float(self.folds))
+        two_over_pi = np.float32(2.0 / math.pi)
+        c1 = np.float32(1.5)
+        c2 = np.float32(0.5)
 
         def _fold_stage(sig: np.ndarray) -> np.ndarray:
-            x = sig.astype(np.float64) * drv + sym
+            x = sig * drv + sym
             tri = two_over_pi * np.arcsin(np.sin(half_pi_folds * x))
-            return (1.5 * tri - 0.5 * (tri**3)).astype(np.float32)
+            return c1 * tri - c2 * (tri * tri * tri)
 
         wet = oversampled_process(
             dry,
@@ -219,6 +221,7 @@ class SplineFolder(_CallableFX):
             oversample=self.oversample,
             sample_rate=sr,
             frames_first=True,
+            chunk_size=65536,
         )
         # 20 Hz 2nd-order Butterworth HPF DC blocker (removes symmetry/asymmetry DC)
         dc_sos = butter(2, 20.0, btype="highpass", fs=float(sr), output="sos")

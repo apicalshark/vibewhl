@@ -463,3 +463,52 @@ def test_stem_diagnostics_fast_paths_and_parity(
     assert diag_isp.true_peak_dbtp > 0.0
     assert diag_isp.is_clipping is True
     assert abs(diag_isp.true_peak_dbtp - round(full_tp, 2)) <= 0.05
+
+
+def test_estimate_pitch_key_tempo_bounded_memory_and_stft_cache() -> None:
+    """Item 20: batched float32 YIN/key/tempo keeps peak memory bounded and shares STFT cache without librosa."""
+    import sys
+    import tracemalloc
+
+    from vibewhl.core.analysis import AudioAnalyzer, estimate_pitch_key_tempo
+
+    sr = SAMPLE_RATE
+    # 6-second 120 BPM pulsed C-major chord (C4/E4/G4)
+    n = sr * 6
+    t = np.arange(n, dtype=np.float32) / np.float32(sr)
+    beat_phase = (t * 2.0) % 1.0  # 120 BPM = 2 beats/sec
+    env = np.exp(-beat_phase * 8.0).astype(np.float32)
+    mono = (
+        0.25
+        * env
+        * (
+            np.sin(2.0 * np.pi * 261.63 * t)
+            + 0.7 * np.sin(2.0 * np.pi * 329.63 * t)
+            + 0.7 * np.sin(2.0 * np.pi * 392.00 * t)
+        )
+    ).astype(np.float32)
+    buf = AudioBuffer(np.vstack([mono, mono]))
+
+    tracemalloc.start()
+    try:
+        res = estimate_pitch_key_tempo(buf)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert res["f0_hz"] is not None
+    # C4/E4/G4 (4:5:6) triad has fundamental C2 ≈ 65.41 Hz
+    assert 60.0 <= float(res["f0_hz"]) <= 75.0
+    assert res["musical_key"] is not None
+    assert res["estimated_bpm"] is not None
+    assert 100.0 <= float(res["estimated_bpm"]) <= 140.0
+    # Batched float32 YIN + chunked STFT should stay well below 40 MB peak for 6 s audio
+    assert peak_bytes < 40 * 1024 * 1024
+
+    # AudioAnalyzer.analyze(include_pitch=True) shares STFT cache with Stage 2 key estimation
+    had_librosa = "librosa" in sys.modules
+    report = AudioAnalyzer().analyze(buf, include_pitch=True)
+    assert report.musical_key == res["musical_key"]
+    assert report.estimated_bpm == res["estimated_bpm"]
+    if not had_librosa:
+        assert "librosa" not in sys.modules

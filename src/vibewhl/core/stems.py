@@ -196,17 +196,16 @@ def _fast_hpss_f32(mag: np.ndarray, kernel: int) -> tuple[np.ndarray, np.ndarray
     return harm, perc
 
 
-def _reconstruct_stems_batched_f32(
+def _reconstruct_stems_batched_f32_arrays(
     spec: np.ndarray,
     masks: list[np.ndarray],
     n_samples: int,
     fft: int,
     hop: int,
-    sr: int,
     *,
     chunk_frames: int = 256,
-) -> list[AudioBuffer]:
-    """Chunked float32/complex64 batched multi-stem ISTFT sharing window & COLA norm."""
+) -> list[np.ndarray]:
+    """Chunked float32/complex64 batched multi-stem ISTFT returning raw ``(2, n_samples)`` arrays."""
     from scipy import fft as sp_fft
 
     n_stems = len(masks)
@@ -239,11 +238,10 @@ def _reconstruct_stems_batched_f32(
     for start in range(0, n_frames, step):
         end = min(start + step, n_frames)
         spec_chunk = spec[:, start:end, :]
-        # Stack all stems for this chunk: (n_stems, 2, m_chunk, n_bins)
         masked = np.empty((n_stems, 2, end - start, spec.shape[2]), dtype=np.complex64)
         for s_idx, m in enumerate(masks):
             np.multiply(spec_chunk, m[None, start:end, :], out=masked[s_idx])
-        frames = sp_fft.irfft(masked, n=fft, axis=-1)
+        frames = sp_fft.irfft(masked, n=fft, axis=-1, overwrite_x=True)
         frames *= win
         m_chunk = end - start
         if divisible:
@@ -264,15 +262,34 @@ def _reconstruct_stems_batched_f32(
     )
     outs *= inv_norm[None, None, :]
 
-    result: list[AudioBuffer] = []
+    result: list[np.ndarray] = []
     sl_end = min(pad + n_samples, total)
     copy_len = max(0, sl_end - pad)
     for s_idx in range(n_stems):
         buf_arr = np.zeros((2, n_samples), dtype=np.float32)
         if copy_len > 0:
             buf_arr[:, :copy_len] = outs[s_idx, :, pad:sl_end]
-        result.append(AudioBuffer(buf_arr, sr))
+        result.append(buf_arr)
     return result
+
+
+def _reconstruct_stems_batched_f32(
+    spec: np.ndarray,
+    masks: list[np.ndarray],
+    n_samples: int,
+    fft: int,
+    hop: int,
+    sr: int,
+    *,
+    chunk_frames: int = 256,
+) -> list[AudioBuffer]:
+    """Chunked float32/complex64 batched multi-stem ISTFT sharing window & COLA norm."""
+    arrays = _reconstruct_stems_batched_f32_arrays(
+        spec, masks, n_samples, fft, hop, chunk_frames=chunk_frames
+    )
+    if sr == SAMPLE_RATE:
+        return [AudioBuffer._from_trusted(a) for a in arrays]
+    return [AudioBuffer(a, sr) for a in arrays]
 
 
 def _dsp_separate_stems(
@@ -286,26 +303,35 @@ def _dsp_separate_stems(
 ) -> StemSeparationResult:
     """Stereo-coherent STFT HPSS + Mid/Side Wiener masking stem separator.
 
-    Guaranteed exact energy-preserving sum: ``sum(stems.values()) ≈ buf``.
+    Streams audio in bounded core time windows with symmetric edge halos so peak
+    RAM stays O(1) with respect to track duration. Guaranteed exact energy-preserving
+    sum: ``sum(stems.values()) ≈ buf``.
     """
+    from scipy import fft as sp_fft
+
     if mode not in ("2stem", "4stem", "6stem"):
         raise ParameterValidationError(
             f"mode must be '2stem', '4stem', or '6stem', got {mode!r}"
         )
 
     sr = int(buf.sample_rate)
-    stereo = _ensure_stereo(buf.data)
+    stereo = np.ascontiguousarray(_ensure_stereo(buf.data), dtype=np.float32)
     n_samples = stereo.shape[1]
+    if mode == "2stem":
+        non_rem_keys: tuple[str, ...] = ("vocals",)
+        rem_key = "accompaniment"
+    elif mode == "6stem":
+        non_rem_keys = ("drums", "bass", "vocals", "guitar", "piano")
+        rem_key = "other"
+    else:
+        non_rem_keys = ("drums", "bass", "vocals")
+        rem_key = "other"
+
     if n_samples == 0:
-        if mode == "2stem":
-            keys: tuple[str, ...] = ("vocals", "accompaniment")
-        elif mode == "6stem":
-            keys = ("drums", "bass", "vocals", "guitar", "piano", "other")
-        else:
-            keys = ("drums", "bass", "vocals", "other")
+        all_keys = (*non_rem_keys, rem_key)
         return StemSeparationResult(
             stems={
-                k: AudioBuffer(np.zeros((2, 0), dtype=np.float32), sr) for k in keys
+                k: AudioBuffer(np.zeros((2, 0), dtype=np.float32), sr) for k in all_keys
             },
             mode=mode,
             backend="dsp",
@@ -317,174 +343,168 @@ def _dsp_separate_stems(
     f32_one = np.float32(1.0)
     f32_eps = np.float32(1e-10)
 
-    # Chunked float32/complex64 stereo STFT: shape (2, n_frames, n_bins)
     fft = 1 << int(np.ceil(np.log2(max(64, int(n_fft)))))
     hop = min(int(hop_length), max(16, fft // 4))
-    padded = np.pad(
-        np.ascontiguousarray(stereo, dtype=np.float32),
-        ((0, 0), (fft // 2, fft // 2)),
-        mode="reflect",
-    )
-    total_len = padded.shape[1]
-    n_frames = max(1, 1 + (total_len - fft) // hop)
-    need_len = (n_frames - 1) * hop + fft
-    if need_len > total_len:
-        padded = np.pad(padded, ((0, 0), (0, need_len - total_len)), mode="constant")
     win = np.hanning(fft).astype(np.float32)
     n_bins = fft // 2 + 1
-    Z = np.empty((2, n_frames, n_bins), dtype=np.complex64)
-    chunk = 256
-    for ch in range(2):
-        s_ch = padded[ch]
-        for start in range(0, n_frames, chunk):
-            end = min(n_frames, start + chunk)
-            idx = (
-                np.arange(start, end, dtype=np.intp)[:, np.newaxis] * hop
-                + np.arange(fft, dtype=np.intp)[np.newaxis, :]
-            )
-            Z[ch, start:end] = np.fft.rfft(s_ch[idx] * win, axis=-1).astype(
-                np.complex64
-            )
     freqs = np.linspace(0.0, float(sr) * 0.5, n_bins, dtype=np.float32)
-
-    Z_mid = f32_half * (Z[0] + Z[1])
-    Z_side = f32_half * (Z[0] - Z[1])
-
-    mag_total = f32_half * (np.abs(Z[0]) + np.abs(Z[1])) + f32_eps
-    mag_mid = np.abs(Z_mid)
-    mag_side = np.abs(Z_side)
-
-    # Harmonic-Percussive separation on shared stereo magnitude (keeps L/R phase coherent)
-    harm_mag, perc_mag = _fast_hpss_f32(mag_total, hpss_kernel)
-    m_pow = np.float32(max(1.0, float(margin)))
-    h_pow = np.power(harm_mag, m_pow)
-    p_pow = np.power(perc_mag, m_pow)
-    hp_sum = h_pow + p_pow + f32_eps
-    mask_harm = h_pow / hp_sum
-    mask_perc = p_pow / hp_sum
-
-    # Center-coherence mask in float32 (vocals & bass are typically centered in Mid)
-    tot_ms = mag_mid + mag_side
-    center_ratio = np.clip(
-        (mag_mid * mag_mid) / (tot_ms * tot_ms + f32_eps),
-        f32_zero,
-        f32_one,
-    )
-
-    # Smooth frequency weights in float32: shape (1, n_bins) broadcast over (n_frames, n_bins)
     f = freqs[None, :]
     vocal_band = np.clip(
         (f - np.float32(160.0)) / np.float32(140.0), f32_zero, f32_one
     ) * np.clip((np.float32(7500.0) - f) / np.float32(2000.0), f32_zero, f32_one)
     bass_band = np.clip((np.float32(260.0) - f) / np.float32(120.0), f32_zero, f32_one)
-
-    # Tightened center-coherence (squared) suppresses stereo accompaniment bleed in vocals
-    vocal_center = center_ratio * center_ratio
-
-    if mode == "2stem":
-        mask_voc = np.clip(mask_harm * vocal_center * vocal_band, f32_zero, f32_one)
-        (vocals_buf,) = _reconstruct_stems_batched_f32(
-            Z, [mask_voc], n_samples, fft, hop, sr
-        )
-        acc_data = (stereo - vocals_buf.data).astype(np.float32, copy=False)
-        return StemSeparationResult(
-            stems={
-                "vocals": vocals_buf,
-                "accompaniment": AudioBuffer(acc_data, sr),
-            },
-            mode="2stem",
-            backend="dsp",
-            sample_rate=sr,
-        )
-
-    w_drums = mask_perc
-    w_bass = mask_harm * bass_band * (f32_half + f32_half * center_ratio)
-    w_vocals = mask_harm * (f32_one - bass_band) * vocal_band * vocal_center
-
     if mode == "6stem":
-        # Spectral-spatial partition of non-vocal harmonic accompaniment into guitar / piano / other
-        rem_harm = np.maximum(
-            f32_zero, mask_harm * (f32_one - bass_band) * (f32_one - vocal_center)
-        )
         guitar_band = np.clip(
             (f - np.float32(220.0)) / np.float32(180.0), f32_zero, f32_one
         ) * np.clip((np.float32(4800.0) - f) / np.float32(1200.0), f32_zero, f32_one)
         piano_band = np.clip(
             (f - np.float32(120.0)) / np.float32(140.0), f32_zero, f32_one
         ) * np.clip((np.float32(3600.0) - f) / np.float32(1200.0), f32_zero, f32_one)
-        side_ratio = np.clip(f32_one - center_ratio, f32_zero, f32_one)
-        w_guitar = rem_harm * guitar_band * side_ratio
-        w_piano = rem_harm * piano_band * (f32_one - side_ratio)
-        w_other = np.maximum(
-            f32_zero, f32_one - w_drums - w_bass - w_vocals - w_guitar - w_piano
-        )
-        inv_w_sum = f32_one / (
-            w_drums + w_bass + w_vocals + w_guitar + w_piano + w_other + f32_eps
-        )
+    else:
+        guitar_band = None
+        piano_band = None
 
-        drums_buf, bass_buf, vocals_buf, guitar_buf, piano_buf = (
-            _reconstruct_stems_batched_f32(
-                Z,
-                [
-                    w_drums * inv_w_sum,
-                    w_bass * inv_w_sum,
-                    w_vocals * inv_w_sum,
-                    w_guitar * inv_w_sum,
-                    w_piano * inv_w_sum,
-                ],
-                n_samples,
-                fft,
-                hop,
-                sr,
+    m_pow = np.float32(max(1.0, float(margin)))
+    k_hpss = max(3, int(hpss_kernel) | 1)
+    # Fixed-length ~12s core windows aligned to hop_length, with symmetric halo covering
+    # STFT/ISTFT overlap plus _fast_hpss_f32 temporal median support.
+    core_len = max(fft, (round(12.0 * sr) // hop) * hop)
+    halo_frames = max(fft // hop + 2, (k_hpss // 2) + 4)
+    halo_samples = halo_frames * hop
+
+    # Pre-allocate only final (2, n_samples) float32 arrays for non-remainder stems
+    stem_out: list[np.ndarray] = [
+        np.empty((2, n_samples), dtype=np.float32) for _ in non_rem_keys
+    ]
+
+    stft_chunk = 256
+    for w_start in range(0, n_samples, core_len):
+        w_end = min(n_samples, w_start + core_len)
+        ext_start = max(0, w_start - halo_samples)
+        ext_end = min(n_samples, w_end + halo_samples)
+        seg = stereo[:, ext_start:ext_end]
+        seg_len = seg.shape[1]
+
+        if seg_len > 1:
+            padded = np.pad(seg, ((0, 0), (fft // 2, fft // 2)), mode="reflect")
+        else:
+            padded = np.pad(seg, ((0, 0), (fft // 2, fft // 2)), mode="constant")
+        total_len = padded.shape[1]
+        n_frames = max(1, 1 + (total_len - fft) // hop)
+        need_len = (n_frames - 1) * hop + fft
+        if need_len > total_len:
+            padded = np.pad(
+                padded, ((0, 0), (0, need_len - total_len)), mode="constant"
             )
+
+        # Sliding-window view STFT directly into complex64 (no int64 index matrix)
+        views = np.lib.stride_tricks.sliding_window_view(padded, fft, axis=1)[:, ::hop]
+        Z = np.empty((2, n_frames, n_bins), dtype=np.complex64)
+        for ch in range(2):
+            ch_views = views[ch]
+            for f0 in range(0, n_frames, stft_chunk):
+                f1 = min(n_frames, f0 + stft_chunk)
+                chunk_w = np.multiply(ch_views[f0:f1], win, dtype=np.float32)
+                Z[ch, f0:f1] = sp_fft.rfft(chunk_w, axis=-1, overwrite_x=True)
+        del views, padded
+
+        Z_mid = f32_half * (Z[0] + Z[1])
+        Z_side = f32_half * (Z[0] - Z[1])
+        mag_total = f32_half * (np.abs(Z[0]) + np.abs(Z[1])) + f32_eps
+        mag_mid = np.abs(Z_mid)
+        mag_side = np.abs(Z_side)
+        del Z_mid, Z_side
+
+        harm_mag, perc_mag = _fast_hpss_f32(mag_total, hpss_kernel)
+        del mag_total
+        h_pow = np.power(harm_mag, m_pow)
+        p_pow = np.power(perc_mag, m_pow)
+        del harm_mag, perc_mag
+        hp_sum = h_pow + p_pow + f32_eps
+        mask_harm = h_pow / hp_sum
+        mask_perc = p_pow / hp_sum
+        del h_pow, p_pow, hp_sum
+
+        tot_ms = mag_mid + mag_side
+        center_ratio = np.clip(
+            (mag_mid * mag_mid) / (tot_ms * tot_ms + f32_eps),
+            f32_zero,
+            f32_one,
         )
-        other_data = (
-            stereo
-            - drums_buf.data
-            - bass_buf.data
-            - vocals_buf.data
-            - guitar_buf.data
-            - piano_buf.data
-        ).astype(np.float32, copy=False)
-        return StemSeparationResult(
-            stems={
-                "drums": drums_buf,
-                "bass": bass_buf,
-                "vocals": vocals_buf,
-                "guitar": guitar_buf,
-                "piano": piano_buf,
-                "other": AudioBuffer(other_data, sr),
-            },
-            mode="6stem",
-            backend="dsp",
-            sample_rate=sr,
+        del mag_mid, mag_side, tot_ms
+        vocal_center = center_ratio * center_ratio
+
+        if mode == "2stem":
+            win_masks = [
+                np.clip(mask_harm * vocal_center * vocal_band, f32_zero, f32_one)
+            ]
+        elif mode == "6stem":
+            assert guitar_band is not None and piano_band is not None
+            w_drums = mask_perc
+            w_bass = mask_harm * bass_band * (f32_half + f32_half * center_ratio)
+            w_vocals = mask_harm * (f32_one - bass_band) * vocal_band * vocal_center
+            rem_harm = np.maximum(
+                f32_zero,
+                mask_harm * (f32_one - bass_band) * (f32_one - vocal_center),
+            )
+            side_ratio = np.clip(f32_one - center_ratio, f32_zero, f32_one)
+            w_guitar = rem_harm * guitar_band * side_ratio
+            w_piano = rem_harm * piano_band * (f32_one - side_ratio)
+            w_other = np.maximum(
+                f32_zero, f32_one - w_drums - w_bass - w_vocals - w_guitar - w_piano
+            )
+            inv_w_sum = f32_one / (
+                w_drums + w_bass + w_vocals + w_guitar + w_piano + w_other + f32_eps
+            )
+            win_masks = [
+                w_drums * inv_w_sum,
+                w_bass * inv_w_sum,
+                w_vocals * inv_w_sum,
+                w_guitar * inv_w_sum,
+                w_piano * inv_w_sum,
+            ]
+        else:
+            w_drums = mask_perc
+            w_bass = mask_harm * bass_band * (f32_half + f32_half * center_ratio)
+            w_vocals = mask_harm * (f32_one - bass_band) * vocal_band * vocal_center
+            w_other = np.maximum(f32_zero, f32_one - w_drums - w_bass - w_vocals)
+            inv_w_sum = f32_one / (w_drums + w_bass + w_vocals + w_other + f32_eps)
+            win_masks = [
+                w_drums * inv_w_sum,
+                w_bass * inv_w_sum,
+                w_vocals * inv_w_sum,
+            ]
+
+        win_arrays = _reconstruct_stems_batched_f32_arrays(
+            Z, win_masks, seg_len, fft, hop
+        )
+        del Z, win_masks
+
+        trim_l = w_start - ext_start
+        trim_r = trim_l + (w_end - w_start)
+        for s_idx, arr in enumerate(win_arrays):
+            stem_out[s_idx][:, w_start:w_end] = arr[:, trim_l:trim_r]
+        del win_arrays
+
+    # Exact time-domain subtraction for remainder stem
+    rem_data = stereo.copy()
+    for arr in stem_out:
+        rem_data -= arr
+
+    def _wrap(arr: np.ndarray) -> AudioBuffer:
+        return (
+            AudioBuffer._from_trusted(arr)
+            if sr == SAMPLE_RATE
+            else AudioBuffer(arr, sr)
         )
 
-    # 4-stem: normalize weights so masks sum strictly to 1.0 at every TF bin,
-    # then derive "other" via exact time-domain subtraction (25% fewer ISTFTs).
-    w_other = np.maximum(f32_zero, f32_one - w_drums - w_bass - w_vocals)
-    inv_w_sum = f32_one / (w_drums + w_bass + w_vocals + w_other + f32_eps)
-
-    drums_buf, bass_buf, vocals_buf = _reconstruct_stems_batched_f32(
-        Z,
-        [w_drums * inv_w_sum, w_bass * inv_w_sum, w_vocals * inv_w_sum],
-        n_samples,
-        fft,
-        hop,
-        sr,
-    )
-    other_data = (stereo - drums_buf.data - bass_buf.data - vocals_buf.data).astype(
-        np.float32, copy=False
-    )
-
+    stems_dict: dict[str, AudioBuffer] = {
+        k: _wrap(arr) for k, arr in zip(non_rem_keys, stem_out, strict=True)
+    }
+    stems_dict[rem_key] = _wrap(rem_data)
     return StemSeparationResult(
-        stems={
-            "drums": drums_buf,
-            "bass": bass_buf,
-            "vocals": vocals_buf,
-            "other": AudioBuffer(other_data, sr),
-        },
-        mode="4stem",
+        stems=stems_dict,
+        mode=mode,
         backend="dsp",
         sample_rate=sr,
     )

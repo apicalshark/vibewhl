@@ -615,3 +615,113 @@ def test_4x_streaming_expressive_lanes_chords_pan_modxy_and_multispans() -> None
         assert float(np.max(np.abs(b1.data))) > 0.01
         # Panned chord produces distinct L/R channels
         assert not np.allclose(b1.data[0], b1.data[1])
+
+
+def test_oversampled_process_chunked_matches_full_buffer() -> None:
+    """Item 24: chunked soxr.ResampleStream oversampled_process matches full-buffer within tolerance."""
+    from vibewhl.core.dsp import oversampled_process
+
+    sr = 48000
+    t = np.arange(sr // 2, dtype=np.float32) / np.float32(sr)
+    x = np.vstack(
+        [
+            (0.6 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32),
+            (0.5 * np.sin(2.0 * np.pi * 660.0 * t)).astype(np.float32),
+        ]
+    )
+
+    def _nl(s: np.ndarray) -> np.ndarray:
+        return np.tanh(s * np.float32(2.5)).astype(np.float32)
+
+    ref = oversampled_process(x, _nl, oversample=4, sample_rate=sr, frames_first=True)
+    chunked = oversampled_process(
+        x, _nl, oversample=4, sample_rate=sr, frames_first=True, chunk_size=4096
+    )
+    assert chunked.shape == ref.shape
+    assert chunked.dtype == np.float32
+    assert float(np.max(np.abs(chunked - ref))) < 1e-4
+
+
+def test_aquanode_dub_and_tape_echo_single_oversample_and_tails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 25: DubEcho and TapeEcho invoke oversampled_process once and preserve tail/oversample=1 behavior."""
+    import vibewhl.core.dsp as dsp_mod
+    from vibewhl.fx.aquanode_reverb_delay import DubEcho, TapeEcho
+
+    sr = 48000
+    x = np.zeros((2, sr // 2), dtype=np.float32)
+    x[:, :256] = 0.7
+    buf = AudioBuffer(x)
+
+    calls = 0
+    orig_os = dsp_mod.oversampled_process
+
+    def _spy_os(*args: Any, **kwargs: Any) -> np.ndarray:
+        nonlocal calls
+        calls += 1
+        return orig_os(*args, **kwargs)
+
+    monkeypatch.setattr(dsp_mod, "oversampled_process", _spy_os)
+
+    dub = DubEcho(delay_ms=100.0, feedback=0.55, spring_splash=0.0, oversample=4)
+    out_dub = dub.process(buf)
+    assert calls == 1
+    assert out_dub.num_samples == buf.num_samples
+    assert np.all(np.isfinite(out_dub.data))
+    assert float(np.max(np.abs(out_dub.data[:, 4500:5500]))) > 0.05
+
+    calls = 0
+    tape = TapeEcho(delay_ms=100.0, feedback=0.5, heads=3, oversample=4)
+    out_tape = tape.process(buf)
+    assert calls == 1
+    assert out_tape.num_samples == buf.num_samples
+    assert np.all(np.isfinite(out_tape.data))
+    assert float(np.max(np.abs(out_tape.data[:, 1400:5500]))) > 0.05
+
+    # oversample=1 bypass and preserve_tail=True
+    out_tail = TapeEcho(
+        delay_ms=80.0,
+        feedback=0.5,
+        heads=2,
+        oversample=1,
+        preserve_tail=True,
+        tail_sec=0.25,
+    ).process(buf)
+    assert out_tail.num_samples == buf.num_samples + round(0.25 * sr)
+    assert np.all(np.isfinite(out_tail.data))
+
+
+def test_faust_subtractive_and_fm_default_oversample_4x() -> None:
+    """Item 27: SubtractiveSynth and FMSynth preserve oversample=4 default."""
+    from vibewhl.instruments.parameterized_synths import FMSynth, SubtractiveSynth
+
+    assert SubtractiveSynth().oversample == 4
+    assert FMSynth().oversample == 4
+
+
+def test_windowed_dsp_stem_separation_exact_sum_conservation() -> None:
+    """Item 28: windowed _dsp_separate_stems conserves stereo mix exactly across multi-window audio."""
+    from vibewhl.core.stems import _dsp_separate_stems
+
+    sr = 48000
+    # 15-second signal (> 12 s core window) to exercise multi-window halo stitching
+    n = sr * 15
+    t = np.arange(n, dtype=np.float32) / np.float32(sr)
+    sig_l = (
+        0.3 * np.sin(2.0 * np.pi * 220.0 * t) + 0.2 * np.sin(2.0 * np.pi * 80.0 * t)
+    ).astype(np.float32)
+    sig_r = (
+        0.3 * np.sin(2.0 * np.pi * 220.0 * t) + 0.15 * np.cos(2.0 * np.pi * 440.0 * t)
+    ).astype(np.float32)
+    buf = AudioBuffer(np.vstack([sig_l, sig_r]))
+
+    res = _dsp_separate_stems(buf, mode="4stem")
+    assert set(res.stems.keys()) == {"vocals", "drums", "bass", "other"}
+    total = np.zeros_like(buf.data)
+    for stem_buf in res.stems.values():
+        assert stem_buf.num_samples == n
+        assert stem_buf.data.dtype == np.float32
+        assert np.all(np.isfinite(stem_buf.data))
+        total += stem_buf.data
+    assert float(np.max(np.abs(total - buf.data))) < 1e-5

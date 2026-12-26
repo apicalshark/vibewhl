@@ -13,7 +13,6 @@ import ctypes
 import logging
 import threading
 import weakref
-from array import array
 from collections.abc import Iterator, Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
@@ -111,8 +110,6 @@ def _render_meltysynth_core(
 
     left = np.zeros(total_samples, dtype=np.float32)
     right = np.zeros(total_samples, dtype=np.float32)
-    full_l = array("f", bytes(4 * _MELTYSYNTH_CHUNK_SAMPLES))
-    full_r = array("f", bytes(4 * _MELTYSYNTH_CHUNK_SAMPLES))
 
     def _render_span(start: int, end: int) -> None:
         if end <= start or getattr(synth, "active_voice_count", 1) == 0:
@@ -122,15 +119,7 @@ def _render_meltysynth_core(
             if getattr(synth, "active_voice_count", 1) == 0:
                 break
             chunk = min(_MELTYSYNTH_CHUNK_SAMPLES, end - pos)
-            if chunk == _MELTYSYNTH_CHUNK_SAMPLES:
-                l_arr = full_l
-                r_arr = full_r
-            else:
-                l_arr = array("f", bytes(4 * chunk))
-                r_arr = array("f", bytes(4 * chunk))
-            synth.render(l_arr, r_arr)
-            left[pos : pos + chunk] = np.frombuffer(l_arr, dtype=np.float32)
-            right[pos : pos + chunk] = np.frombuffer(r_arr, dtype=np.float32)
+            synth.render(left[pos : pos + chunk], right[pos : pos + chunk])
             pos += chunk
 
     cursor = 0

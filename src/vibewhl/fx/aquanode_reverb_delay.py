@@ -554,6 +554,144 @@ class ADelaySR(_CallableFX):
         return _blend(_pad_dry(dry, out_n), wet, self.mix)
 
 
+def _dub_echo_kernel(
+    x: np.ndarray,
+    delay_samples: int,
+    feedback: float,
+    lp_a: float,
+    hp_a: float,
+    drive: float,
+    inv_norm: float,
+    ping_pong: bool,
+    pad_os: int,
+) -> np.ndarray:
+    """Stereo feedback dub delay kernel operating on (N, 2) float32 frames."""
+    n = x.shape[0]
+    out = np.zeros((n, 2), dtype=np.float32)
+    ring_l = np.zeros(delay_samples, dtype=np.float32)
+    ring_r = np.zeros(delay_samples, dtype=np.float32)
+    lp_b = 1.0 - lp_a
+    hp_b = 1.0 - hp_a
+    lp_l = 0.0
+    lp_r = 0.0
+    hp_l = 0.0
+    hp_r = 0.0
+    w = 0
+    for i in range(pad_os, n):
+        dl = float(ring_l[w])
+        dr = float(ring_r[w])
+        out[i, 0] = np.float32(dl)
+        out[i, 1] = np.float32(dr)
+        if ping_pong:
+            src_l = float(x[i, 0]) + feedback * dr
+            src_r = float(x[i, 1]) + feedback * dl
+        else:
+            src_l = float(x[i, 0]) + feedback * dl
+            src_r = float(x[i, 1]) + feedback * dr
+        lp_l = lp_b * src_l + lp_a * lp_l
+        lp_r = lp_b * src_r + lp_a * lp_r
+        hp_l = hp_b * lp_l + hp_a * hp_l
+        hp_r = hp_b * lp_r + hp_a * hp_r
+        fl = lp_l - hp_l
+        fr = lp_r - hp_r
+        ring_l[w] = np.float32(math.tanh(fl * drive) * inv_norm)
+        ring_r[w] = np.float32(math.tanh(fr * drive) * inv_norm)
+        w += 1
+        if w >= delay_samples:
+            w = 0
+    return out
+
+
+def _tape_echo_kernel(
+    x: np.ndarray,
+    ring_len: int,
+    base_d: float,
+    head_ratios: np.ndarray,
+    feedback: float,
+    lp_a: float,
+    sat: float,
+    inv_sat: float,
+    wow_depth: float,
+    flutter_depth: float,
+    wow_cos: float,
+    wow_sin: float,
+    flut_cos: float,
+    flut_sin: float,
+    sr_os: float,
+    pad_os: int,
+) -> np.ndarray:
+    """Shared-loop multi-head tape echo kernel operating on (N, 2) float32 frames."""
+    n = x.shape[0]
+    n_heads = head_ratios.shape[0]
+    inv_heads = 1.0 / float(n_heads)
+    out = np.zeros((n, 2), dtype=np.float32)
+    ring_l = np.zeros(ring_len, dtype=np.float32)
+    ring_r = np.zeros(ring_len, dtype=np.float32)
+    lp_b = 1.0 - lp_a
+    lp_l = 0.0
+    lp_r = 0.0
+    wr = 1.0
+    wi = 0.0
+    fr = 1.0
+    fi = 0.0
+    ms_to_samp = 0.001 * sr_os
+    max_d = float(ring_len - 2)
+    w = 0
+    for i in range(pad_os, n):
+        mod_samp = (2.8 * wow_depth * wi + 0.6 * flutter_depth * fi) * ms_to_samp
+        sum_l = 0.0
+        sum_r = 0.0
+        fb_l = 0.0
+        fb_r = 0.0
+        for h in range(n_heads):
+            d_h = base_d * float(head_ratios[h]) + mod_samp * (1.0 + 0.1 * float(h))
+            if d_h < 1.0:
+                d_h = 1.0
+            elif d_h > max_d:
+                d_h = max_d
+            d_int = int(d_h)
+            frac = d_h - float(d_int)
+            idx0 = w - d_int
+            if idx0 < 0:
+                idx0 += ring_len
+            idx1 = idx0 - 1
+            if idx1 < 0:
+                idx1 += ring_len
+            tl = float(ring_l[idx0]) + frac * (
+                float(ring_l[idx1]) - float(ring_l[idx0])
+            )
+            tr = float(ring_r[idx0]) + frac * (
+                float(ring_r[idx1]) - float(ring_r[idx0])
+            )
+            sum_l += tl
+            sum_r += tr
+            if h == 0:
+                fb_l = tl
+                fb_r = tr
+        out[i, 0] = np.float32(sum_l * inv_heads)
+        out[i, 1] = np.float32(sum_r * inv_heads)
+
+        src_l = float(x[i, 0]) + feedback * fb_l
+        src_r = float(x[i, 1]) + feedback * fb_r
+        lp_l = lp_b * src_l + lp_a * lp_l
+        lp_r = lp_b * src_r + lp_a * lp_r
+        ring_l[w] = np.float32(math.tanh(lp_l * sat) * inv_sat)
+        ring_r[w] = np.float32(math.tanh(lp_r * sat) * inv_sat)
+
+        w += 1
+        if w >= ring_len:
+            w = 0
+        nwr = wr * wow_cos - wi * wow_sin
+        nwi = wr * wow_sin + wi * wow_cos
+        wr = nwr
+        wi = nwi
+        nfr = fr * flut_cos - fi * flut_sin
+        nfi = fr * flut_sin + fi * flut_cos
+        fr = nfr
+        fi = nfi
+    return out
+
+
 @dataclass
 class DubEcho(_CallableFX):
     """Tape-saturated dub feedback delay with HP/LP feedback path and spring splash."""
@@ -590,12 +728,15 @@ class DubEcho(_CallableFX):
         """Apply tape-saturated dub echo with optional spring splash to ``buf``."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
-        from vibewhl.core.dsp import oversampled_process
+        from vibewhl.core.dsp import (
+            _get_jit_kernel,
+            oversample_pad_length,
+            oversampled_process,
+        )
 
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
         n = buf.num_samples
-        d = max(1, round(self.delay_ms * 0.001 * sr))
         default_tail = _feedback_tail_sec(self.delay_ms, self.feedback) + (
             1.4 if self.spring_splash > 0.0 else 0.0
         )
@@ -603,30 +744,27 @@ class DubEcho(_CallableFX):
             self.preserve_tail, self.tail_sec, default_tail, sr
         )
         out_n = n + tail_n
-        wet = np.zeros((2, out_n), dtype=np.float32)
-        cur = dry.copy()
-        drv = np.float32(self.drive)
-        inv_norm = np.float32(1.0 / max(math.tanh(self.drive), 1e-4))
-        tap = d
-        k = 0
-        while tap < out_n and (self.feedback**k) > 1e-3:
-            cur = _one_pole_highpass(
-                _one_pole_lowpass(cur, self.lp_hz, sr), self.hp_hz, sr
-            )
-            cur = oversampled_process(
-                cur,
-                lambda s: (np.tanh(s * drv) * inv_norm).astype(np.float32),
-                oversample=self.oversample,
-                sample_rate=sr,
-                frames_first=True,
-            )
-            if self.ping_pong and (k % 2 == 1):
-                cur = cur[::-1].copy()
-            gain = float(self.feedback**k)
-            take = min(n, out_n - tap)
-            wet[:, tap : tap + take] += cur[:, :take] * gain
-            tap += d
-            k += 1
+        dry_ext = _pad_dry(dry, out_n)
+        sr_os = sr * self.oversample
+        d_os = max(1, round(self.delay_ms * 0.001 * sr_os))
+        lp_fc = float(np.clip(self.lp_hz, 20.0, 0.45 * sr_os))
+        hp_fc = float(np.clip(self.hp_hz, 20.0, 0.45 * sr_os))
+        lp_a = math.exp(-2.0 * math.pi * lp_fc / float(sr_os))
+        hp_a = math.exp(-2.0 * math.pi * hp_fc / float(sr_os))
+        drv = float(self.drive)
+        inv_norm = 1.0 / max(math.tanh(drv), 1e-4)
+        fb = float(self.feedback)
+        pp = bool(self.ping_pong)
+        pad_os = oversample_pad_length(out_n, self.oversample) * self.oversample
+        kernel = _get_jit_kernel(_dub_echo_kernel)
+
+        wet = oversampled_process(
+            dry_ext,
+            lambda s: kernel(s, d_os, fb, lp_a, hp_a, drv, inv_norm, pp, pad_os),
+            oversample=self.oversample,
+            sample_rate=sr,
+            frames_first=True,
+        )
         if self.spring_splash > 0.0:
             splash = SpringTank(
                 decay_s=1.4, drip=0.55, mix=self.spring_splash, preserve_tail=False
@@ -634,7 +772,7 @@ class DubEcho(_CallableFX):
             wet = splash.data
         if not self.preserve_tail:
             wet = _apply_tail_fade(wet, sr)
-        return _blend(_pad_dry(dry, out_n), wet, self.mix)
+        return _blend(dry_ext, wet, self.mix)
 
 
 @dataclass
@@ -674,48 +812,77 @@ class TapeEcho(_CallableFX):
         """Apply multi-head tape echo with wow/flutter to ``buf``."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
-        from vibewhl.core.dsp import oversampled_process
+        from vibewhl.core.dsp import (
+            _get_jit_kernel,
+            oversample_pad_length,
+            oversampled_process,
+        )
 
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
         n = buf.num_samples
-        head_ratios = (1.0, 0.667, 0.333, 1.333)[: self.heads]
+        head_ratios_tuple = (1.0, 0.667, 0.333, 1.333)[: self.heads]
         default_tail = _feedback_tail_sec(
-            self.delay_ms * max(head_ratios), self.feedback
+            self.delay_ms * max(head_ratios_tuple), self.feedback
         )
         tail_n = _resolve_tail_samples(
             self.preserve_tail, self.tail_sec, default_tail, sr
         )
         out_n = n + tail_n
         dry_ext = _pad_dry(dry, out_n)
-        t = np.arange(out_n, dtype=np.float64) / float(sr)
-        mod_ms = 2.8 * self.wow_depth * np.sin(
-            2.0 * math.pi * 0.65 * t
-        ) + 0.6 * self.flutter_depth * np.sin(2.0 * math.pi * 6.3 * t)
-        sat = np.float32(self.saturation)
-        inv_sat = np.float32(1.0 / max(math.tanh(self.saturation), 1e-4))
-        wet = np.zeros((2, out_n), dtype=np.float32)
-        for h_idx, ratio in enumerate(head_ratios):
-            base_d = self.delay_ms * ratio * 0.001 * sr
-            cur = dry_ext.copy()
-            echo_idx = 1
-            while echo_idx <= 64:
-                gain = (self.feedback ** (echo_idx - 1)) / float(self.heads)
-                if gain < 1e-3 or (base_d * echo_idx) >= out_n:
-                    break
-                cur = _one_pole_lowpass(cur, self.tone_hz, sr)
-                cur = oversampled_process(
-                    cur,
-                    lambda s: (np.tanh(s * sat) * inv_sat).astype(np.float32),
-                    oversample=self.oversample,
-                    sample_rate=sr,
-                    frames_first=True,
-                )
-                d_samp = np.maximum(
-                    1.0, base_d * echo_idx + mod_ms * 0.001 * sr * (1.0 + 0.1 * h_idx)
-                )
-                wet += _fractional_delay_line(cur, d_samp) * gain
-                echo_idx += 1
+        sr_os = float(sr * self.oversample)
+        base_d = self.delay_ms * 0.001 * sr_os
+        head_ratios = np.asarray(head_ratios_tuple, dtype=np.float64)
+        max_mod_ms = (2.8 * self.wow_depth + 0.6 * self.flutter_depth) * (
+            1.0 + 0.1 * float(self.heads - 1)
+        )
+        ring_len = (
+            max(
+                4,
+                math.ceil(base_d * max(head_ratios_tuple) + max_mod_ms * 0.001 * sr_os),
+            )
+            + 4
+        )
+        lp_fc = float(np.clip(self.tone_hz, 20.0, 0.45 * sr_os))
+        lp_a = math.exp(-2.0 * math.pi * lp_fc / sr_os)
+        sat = float(self.saturation)
+        inv_sat = 1.0 / max(math.tanh(sat), 1e-4)
+        fb = float(self.feedback)
+        wow_d = float(self.wow_depth)
+        flut_d = float(self.flutter_depth)
+        wow_w = 2.0 * math.pi * 0.65 / sr_os
+        flut_w = 2.0 * math.pi * 6.3 / sr_os
+        wow_cos = math.cos(wow_w)
+        wow_sin = math.sin(wow_w)
+        flut_cos = math.cos(flut_w)
+        flut_sin = math.sin(flut_w)
+        pad_os = oversample_pad_length(out_n, self.oversample) * self.oversample
+        kernel = _get_jit_kernel(_tape_echo_kernel)
+
+        wet = oversampled_process(
+            dry_ext,
+            lambda s: kernel(
+                s,
+                ring_len,
+                base_d,
+                head_ratios,
+                fb,
+                lp_a,
+                sat,
+                inv_sat,
+                wow_d,
+                flut_d,
+                wow_cos,
+                wow_sin,
+                flut_cos,
+                flut_sin,
+                sr_os,
+                pad_os,
+            ),
+            oversample=self.oversample,
+            sample_rate=sr,
+            frames_first=True,
+        )
         if not self.preserve_tail:
             wet = _apply_tail_fade(wet, sr)
         return _blend(dry_ext, wet, self.mix)
