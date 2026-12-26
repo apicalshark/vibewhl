@@ -287,6 +287,12 @@ def test_glossary_defines_all_audited_subsystems() -> None:
         "core/articulation.py": "Note Event",
         "instruments/autosampler.py": "SFZ Bank",
         "assembly/album.py": "Mix",
+        "core/multichannel.py": "Multichannel & Ambisonics Spatial Audio",
+        "core/alignment.py": "Audio Alignment",
+        "fx/ambisonics.py": "Multichannel & Ambisonics Spatial Audio",
+        "fx/control_room.py": "Control Room Monitoring DSP",
+        "fx/spectral_dynamics.py": "Spectral Dynamics",
+        "assembly/spatial_scene.py": "Multichannel & Ambisonics Spatial Audio",
     }
     src_root = REPO_ROOT / "src" / "vibewhl"
     live_public_modules: set[str] = set()
@@ -443,12 +449,23 @@ def test_public_exports_avoid_unaliased_forbidden_synonyms() -> None:
     # Intentional domain-distinct exceptions across canonical subpackages:
     # - AudioEffectRack / InstrumentRack / RackLayer / RackLayerSpec (named Rack containers)
     # - SMSChannelModel (stereo L/R audio channel model, distinct from mixer Tracks)
+    # - LAYOUT_CHANNELS / ChannelLayout (surround/Ambisonic speaker layouts, distinct from mixer Tracks)
+    # - CHANNEL_MODES / apply_channel_mode (Control Room stereo L/R/M/S monitoring modes)
     intentional_exceptions: dict[str, frozenset[str]] = {
         "vibewhl": frozenset(),
         "vibewhl.core": frozenset(
-            {"MidiFXRack", "MidiFXRackChain", "RackLayerSpec", "SMSChannelModel"}
+            {
+                "ChannelLayout",
+                "LAYOUT_CHANNELS",
+                "MidiFXRack",
+                "MidiFXRackChain",
+                "RackLayerSpec",
+                "SMSChannelModel",
+            }
         ),
-        "vibewhl.fx": frozenset({"AudioEffectRack"}),
+        "vibewhl.fx": frozenset(
+            {"AudioEffectRack", "CHANNEL_MODES", "apply_channel_mode"}
+        ),
         "vibewhl.instruments": frozenset({"InstrumentRack", "RackLayer"}),
         "vibewhl.assembly": frozenset(),
         "vibewhl.theory": frozenset(),

@@ -959,6 +959,69 @@ class TranceGate(_CallableFX):
         return _blend(dry, wet, self.mix)
 
 
+def _vocodebank_bands_kernel(
+    dry: np.ndarray,
+    car: np.ndarray,
+    b0: np.ndarray,
+    a1: np.ndarray,
+    a2: np.ndarray,
+    a_att: float,
+    a_rel: float,
+) -> np.ndarray:
+    """Fused multi-band biquad bandpass + 2-scale envelope follower + carrier modulation."""
+    n = dry.shape[1]
+    n_bands = b0.shape[0]
+    wet = np.zeros((2, n), dtype=np.float32)
+    one_m_att = 1.0 - a_att
+    one_m_rel = 1.0 - a_rel
+    for bi in range(n_bands):
+        cb0 = b0[bi]
+        ca1 = a1[bi]
+        ca2 = a2[bi]
+        # Direct Form II Transposed states for mod L/R and car L/R
+        mz1_l = 0.0
+        mz2_l = 0.0
+        mz1_r = 0.0
+        mz2_r = 0.0
+        cz1_l = 0.0
+        cz2_l = 0.0
+        cz1_r = 0.0
+        cz2_r = 0.0
+        env_fast = 0.0
+        env_slow = 0.0
+        for i in range(n):
+            ml = float(dry[0, i])
+            mr = float(dry[1, i])
+            # b = [b0, 0, -b0], a = [1, a1, a2]
+            yml = cb0 * ml + mz1_l
+            mz1_l = mz2_l - ca1 * yml
+            mz2_l = -cb0 * ml - ca2 * yml
+            ymr = cb0 * mr + mz1_r
+            mz1_r = mz2_r - ca1 * ymr
+            mz2_r = -cb0 * mr - ca2 * ymr
+
+            rect = abs(yml)
+            ar = abs(ymr)
+            rect = max(rect, ar)
+            env_fast = one_m_att * rect + a_att * env_fast
+            env_slow = one_m_rel * rect + a_rel * env_slow
+            env = max(env_slow, env_fast)
+            g = 3.0 * env
+
+            cl = float(car[0, i])
+            cr = float(car[1, i])
+            ycl = cb0 * cl + cz1_l
+            cz1_l = cz2_l - ca1 * ycl
+            cz2_l = -cb0 * cl - ca2 * ycl
+            ycr = cb0 * cr + cz1_r
+            cz1_r = cz2_r - ca1 * ycr
+            cz2_r = -cb0 * cr - ca2 * ycr
+
+            wet[0, i] += np.float32(ycl * g)
+            wet[1, i] += np.float32(ycr * g)
+    return wet
+
+
 @dataclass
 class VocodeBank:
     """16-band channel vocoder with built-in sawtooth carrier fallback."""
@@ -982,13 +1045,15 @@ class VocodeBank:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
+        if self.mix <= 0.0:
+            return AudioBuffer(dry.copy())
         sr = buf.sample_rate
         n = buf.num_samples
         car_buf = carrier if carrier is not None else self.carrier
         if car_buf is None:
             t = np.arange(n, dtype=np.float64) / float(sr)
             saw = 2.0 * ((t * self.carrier_hz) % 1.0) - 1.0
-            car = np.vstack([saw, saw]).astype(np.float32) * 0.6
+            car = np.vstack([saw, saw]).astype(np.float32) * np.float32(0.6)
         else:
             c = car_buf.data.astype(np.float32, copy=False)
             car = (
@@ -997,6 +1062,30 @@ class VocodeBank:
                 else np.pad(c, ((0, 0), (0, n - c.shape[1])))
             )
         centers = np.geomspace(120.0, 7500.0, self.bands)
+        from vibewhl.core.dsp import _get_jit_kernel
+
+        kernel = _get_jit_kernel(_vocodebank_bands_kernel)
+        if kernel is not _vocodebank_bands_kernel:
+            fc_arr = np.clip(centers, 20.0, 0.46 * sr).astype(np.float64)
+            w0 = 2.0 * math.pi * fc_arr / float(sr)
+            alpha = np.sin(w0) / (2.0 * 4.5)
+            a0 = 1.0 + alpha
+            b0 = np.ascontiguousarray(alpha / a0, dtype=np.float64)
+            a1 = np.ascontiguousarray((-2.0 * np.cos(w0)) / a0, dtype=np.float64)
+            a2 = np.ascontiguousarray((1.0 - alpha) / a0, dtype=np.float64)
+            a_att = math.exp(-1.0 / max(1.0, 5.0 * 0.001 * sr))
+            a_rel = math.exp(-1.0 / max(1.0, self.release_ms * 0.001 * sr))
+            wet = kernel(
+                np.ascontiguousarray(dry, dtype=np.float32),
+                np.ascontiguousarray(car, dtype=np.float32),
+                b0,
+                a1,
+                a2,
+                float(a_att),
+                float(a_rel),
+            )
+            return _blend(dry, wet, self.mix)
+
         wet = np.zeros_like(dry, dtype=np.float32)
         for fc in centers:
             mod_b = _biquad_bp(dry, float(fc), 4.5, sr)

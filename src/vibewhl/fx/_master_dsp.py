@@ -253,20 +253,7 @@ def _gated_band_rms(band: np.ndarray) -> float:
         frame_ms[:full_frames] = np.mean(head**2, axis=(0, 2))
     if rem > 0:
         frame_ms[full_frames] = float(np.mean(band[:, full_frames * frame_len :] ** 2))
-
-    # Stage 1: absolute activity gate at -50 dBFS
-    abs_gate_sq = float(10.0 ** (-50.0 / 20.0)) ** 2
-    active_ms = frame_ms[frame_ms > abs_gate_sq]
-    if active_ms.size == 0:
-        return ungated_rms
-
-    # Stage 2: relative gate at -10 dB below active-frame RMS
-    active_rms = float(np.sqrt(np.mean(active_ms)))
-    rel_gate_sq = (active_rms * float(10.0 ** (-10.0 / 20.0))) ** 2
-    gated_ms = active_ms[active_ms > rel_gate_sq]
-    if gated_ms.size == 0:
-        return active_rms
-    return float(np.sqrt(np.mean(gated_ms)))
+    return _gated_rms_from_frame_ms(frame_ms, ungated_rms, n, frame_len)
 
 
 def _gated_rms_from_frame_ms(
@@ -321,73 +308,15 @@ def _fused_lr4_3band_ms_kernel(
     ms_hi = np.empty(n_frames, dtype=np.float64)
 
     # Extract SOS coefficients into local scalars for register allocation
-    # sos_lo_ap: 3 sections
-    l0_b0, l0_b1, l0_b2, l0_a1, l0_a2 = (
-        sos_lo_ap[0, 0],
-        sos_lo_ap[0, 1],
-        sos_lo_ap[0, 2],
-        sos_lo_ap[0, 4],
-        sos_lo_ap[0, 5],
-    )
-    l1_b0, l1_b1, l1_b2, l1_a1, l1_a2 = (
-        sos_lo_ap[1, 0],
-        sos_lo_ap[1, 1],
-        sos_lo_ap[1, 2],
-        sos_lo_ap[1, 4],
-        sos_lo_ap[1, 5],
-    )
-    l2_b0, l2_b1, l2_b2, l2_a1, l2_a2 = (
-        sos_lo_ap[2, 0],
-        sos_lo_ap[2, 1],
-        sos_lo_ap[2, 2],
-        sos_lo_ap[2, 4],
-        sos_lo_ap[2, 5],
-    )
-    # sos_hp_lo: 2 sections
-    hl0_b0, hl0_b1, hl0_b2, hl0_a1, hl0_a2 = (
-        sos_hp_lo[0, 0],
-        sos_hp_lo[0, 1],
-        sos_hp_lo[0, 2],
-        sos_hp_lo[0, 4],
-        sos_hp_lo[0, 5],
-    )
-    hl1_b0, hl1_b1, hl1_b2, hl1_a1, hl1_a2 = (
-        sos_hp_lo[1, 0],
-        sos_hp_lo[1, 1],
-        sos_hp_lo[1, 2],
-        sos_hp_lo[1, 4],
-        sos_hp_lo[1, 5],
-    )
-    # sos_lp_hi: 2 sections
-    m0_b0, m0_b1, m0_b2, m0_a1, m0_a2 = (
-        sos_lp_hi[0, 0],
-        sos_lp_hi[0, 1],
-        sos_lp_hi[0, 2],
-        sos_lp_hi[0, 4],
-        sos_lp_hi[0, 5],
-    )
-    m1_b0, m1_b1, m1_b2, m1_a1, m1_a2 = (
-        sos_lp_hi[1, 0],
-        sos_lp_hi[1, 1],
-        sos_lp_hi[1, 2],
-        sos_lp_hi[1, 4],
-        sos_lp_hi[1, 5],
-    )
-    # sos_hp_hi: 2 sections
-    h0_b0, h0_b1, h0_b2, h0_a1, h0_a2 = (
-        sos_hp_hi[0, 0],
-        sos_hp_hi[0, 1],
-        sos_hp_hi[0, 2],
-        sos_hp_hi[0, 4],
-        sos_hp_hi[0, 5],
-    )
-    h1_b0, h1_b1, h1_b2, h1_a1, h1_a2 = (
-        sos_hp_hi[1, 0],
-        sos_hp_hi[1, 1],
-        sos_hp_hi[1, 2],
-        sos_hp_hi[1, 4],
-        sos_hp_hi[1, 5],
-    )
+    l0_b0, l0_b1, l0_b2, _, l0_a1, l0_a2 = sos_lo_ap[0]
+    l1_b0, l1_b1, l1_b2, _, l1_a1, l1_a2 = sos_lo_ap[1]
+    l2_b0, l2_b1, l2_b2, _, l2_a1, l2_a2 = sos_lo_ap[2]
+    hl0_b0, hl0_b1, hl0_b2, _, hl0_a1, hl0_a2 = sos_hp_lo[0]
+    hl1_b0, hl1_b1, hl1_b2, _, hl1_a1, hl1_a2 = sos_hp_lo[1]
+    m0_b0, m0_b1, m0_b2, _, m0_a1, m0_a2 = sos_lp_hi[0]
+    m1_b0, m1_b1, m1_b2, _, m1_a1, m1_a2 = sos_lp_hi[1]
+    h0_b0, h0_b1, h0_b2, _, h0_a1, h0_a2 = sos_hp_hi[0]
+    h1_b0, h1_b1, h1_b2, _, h1_a1, h1_a2 = sos_hp_hi[1]
 
     # Filter states for L and R (9 biquads x 2 states x 2 channels)
     z = np.zeros((2, 9, 2), dtype=np.float64)

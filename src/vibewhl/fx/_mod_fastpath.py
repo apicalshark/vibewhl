@@ -645,3 +645,25 @@ def clamp_param_curve(
     if hi is not None:
         arr = np.minimum(arr, float(hi))
     return arr
+
+
+def _is_stage_stream_safe(stage: FXStage) -> tuple[bool, str]:
+    """Return ``(is_safe, label)`` for streaming / ``reset=False`` execution."""
+    from pedalboard import PitchShift
+
+    from vibewhl.fx._descriptors import FX_STAGE_REGISTRY
+
+    if isinstance(stage.processor, PitchShift):
+        return False, f"{stage.name} (Pedalboard PitchShift is not stream-safe)"
+    if stage.is_plugin or stage.stream_safe:
+        return True, ""
+    key = stage.method_name or stage.name
+    desc = FX_STAGE_REGISTRY.get(key)
+    if desc is not None and desc.stream_safe:
+        if key == "stereo_width" and stage.params.get("mono_below_hz") is not None:
+            return (
+                False,
+                f"{stage.name} (mono_below_hz uses a stateful crossover filter)",
+            )
+        return True, ""
+    return False, stage.name

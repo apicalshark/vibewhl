@@ -311,6 +311,213 @@ def _upsample_phase_linear(
     return ph_os, inc_os
 
 
+def _polyblep_saw_4x_kernel(
+    ph: np.ndarray,
+    inc_arr: np.ndarray,
+    inc_scalar: float,
+    inc_is_arr: bool,
+) -> np.ndarray:
+    """Fused 4x phase interpolation + PolyBLEP sawtooth kernel (zero intermediate arrays)."""
+    n = ph.shape[0]
+    n_os = n * 4
+    out = np.empty(n_os, dtype=np.float32)
+    inv_4 = 0.25
+    for i in range(n):
+        p0 = ph[i]
+        d0 = inc_arr[i] if inc_is_arr else inc_scalar
+        if i + 1 < n:
+            p1 = ph[i + 1]
+            dp = p1 - p0
+            if dp < -0.5:
+                dp += 1.0
+            d1 = inc_arr[i + 1] if inc_is_arr else inc_scalar
+        else:
+            dp = d0
+            d1 = d0
+        dd = d1 - d0
+        base = i * 4
+        for j in range(4):
+            frac = j * inv_4
+            t = p0 + dp * frac
+            t = t - math.floor(t)
+            dt = (d0 + dd * frac) * inv_4
+            dt = max(dt, 1e-7)
+            y = 2.0 * t - 1.0
+            if t < dt:
+                u = t / dt
+                y -= u + u - u * u - 1.0
+            elif t > 1.0 - dt:
+                u = (t - 1.0) / dt
+                y -= u * u + u + u + 1.0
+            out[base + j] = np.float32(y)
+    return out
+
+
+def _polyblep_pulse_4x_kernel(
+    ph: np.ndarray,
+    inc_arr: np.ndarray,
+    inc_scalar: float,
+    inc_is_arr: bool,
+    pw_arr: np.ndarray,
+    pw_scalar: float,
+    pw_is_arr: bool,
+) -> np.ndarray:
+    """Fused 4x phase interpolation + PolyBLEP pulse kernel (zero intermediate arrays)."""
+    n = ph.shape[0]
+    n_os = n * 4
+    out = np.empty(n_os, dtype=np.float32)
+    inv_4 = 0.25
+    for i in range(n):
+        p0 = ph[i]
+        d0 = inc_arr[i] if inc_is_arr else inc_scalar
+        w0 = pw_arr[i] if pw_is_arr else pw_scalar
+        if i + 1 < n:
+            p1 = ph[i + 1]
+            dp = p1 - p0
+            if dp < -0.5:
+                dp += 1.0
+            d1 = inc_arr[i + 1] if inc_is_arr else inc_scalar
+            w1 = pw_arr[i + 1] if pw_is_arr else pw_scalar
+        else:
+            dp = d0
+            d1 = d0
+            w1 = w0
+        dd = d1 - d0
+        dw = w1 - w0
+        base = i * 4
+        for j in range(4):
+            frac = j * inv_4
+            t = p0 + dp * frac
+            t = t - math.floor(t)
+            dt = (d0 + dd * frac) * inv_4
+            dt = max(dt, 1e-7)
+            pw_c = w0 + dw * frac
+            if pw_c < 0.04:
+                pw_c = 0.04
+            elif pw_c > 0.96:
+                pw_c = 0.96
+            y = 1.0 if t < pw_c else -1.0
+            if t < dt:
+                u = t / dt
+                y += u + u - u * u - 1.0
+            elif t > 1.0 - dt:
+                u = (t - 1.0) / dt
+                y += u * u + u + u + 1.0
+            t2 = t - pw_c
+            if t2 < 0.0:
+                t2 += 1.0
+            if t2 < dt:
+                u = t2 / dt
+                y -= u + u - u * u - 1.0
+            elif t2 > 1.0 - dt:
+                u = (t2 - 1.0) / dt
+                y -= u * u + u + u + 1.0
+            out[base + j] = np.float32(y - (2.0 * pw_c - 1.0))
+    return out
+
+
+def _supersaw_4x_kernel(
+    freqs: np.ndarray,
+    phases0: np.ndarray,
+    gains: np.ndarray,
+    n_os: int,
+    sr_os: float,
+) -> np.ndarray:
+    """Fused 4x oversampled multi-voice supersaw oscillator bank before single decimation."""
+    out = np.zeros(n_os, dtype=np.float32)
+    inv_sr_os = 1.0 / sr_os
+    n_saws = freqs.shape[0]
+    for k in range(n_saws):
+        dt = freqs[k] * inv_sr_os
+        dt = max(dt, 1e-7)
+        inv_dt = 1.0 / dt
+        one_m_dt = 1.0 - dt
+        g = gains[k]
+        ph = phases0[k]
+        ph = ph - math.floor(ph)
+        for i in range(n_os):
+            y = 2.0 * ph - 1.0
+            if ph < dt:
+                u = ph * inv_dt
+                y -= u + u - u * u - 1.0
+            elif ph > one_m_dt:
+                u = (ph - 1.0) * inv_dt
+                y -= u * u + u + u + 1.0
+            out[i] += np.float32(y * g)
+            ph += dt
+            if ph >= 1.0:
+                ph -= 1.0
+    return out
+
+
+def _decimate_4x(out_os: np.ndarray, n: int) -> np.ndarray:
+    import soxr
+
+    down = soxr.resample(
+        np.ascontiguousarray(out_os, dtype=np.float32),
+        SAMPLE_RATE * 4,
+        SAMPLE_RATE,
+        quality="HQ",
+    ).astype(np.float64)
+    if down.shape[0] < n:
+        down = np.pad(down, (0, n - down.shape[0]))
+    return down[:n]
+
+
+def _polyblep_saw_4x_raw(phase_01: np.ndarray, inc: np.ndarray | float) -> np.ndarray:
+    from vibewhl.core.dsp import _get_jit_kernel
+
+    kernel = _get_jit_kernel(_polyblep_saw_4x_kernel)
+    if kernel is not _polyblep_saw_4x_kernel:
+        ph = np.ascontiguousarray(phase_01, dtype=np.float64)
+        if isinstance(inc, np.ndarray):
+            inc_arr = np.ascontiguousarray(inc, dtype=np.float64)
+            return np.asarray(kernel(ph, inc_arr, 0.0, True), dtype=np.float32)
+        return np.asarray(
+            kernel(ph, np.empty(1, dtype=np.float64), float(inc), False),
+            dtype=np.float32,
+        )
+    ph_os, inc_os = _upsample_phase_linear(phase_01, inc, 4)
+    return _polyblep_saw_1x(ph_os, inc_os).astype(np.float32)
+
+
+def _polyblep_pulse_4x_raw(
+    phase_01: np.ndarray, inc: np.ndarray | float, pw: np.ndarray | float = 0.5
+) -> np.ndarray:
+    from vibewhl.core.dsp import _get_jit_kernel
+
+    kernel = _get_jit_kernel(_polyblep_pulse_4x_kernel)
+    if kernel is not _polyblep_pulse_4x_kernel:
+        ph = np.ascontiguousarray(phase_01, dtype=np.float64)
+        inc_is_arr = isinstance(inc, np.ndarray)
+        inc_arr = (
+            np.ascontiguousarray(inc, dtype=np.float64)
+            if inc_is_arr
+            else np.empty(1, dtype=np.float64)
+        )
+        inc_scalar = 0.0 if inc_is_arr else float(inc)
+        pw_is_arr = isinstance(pw, np.ndarray)
+        pw_arr = (
+            np.ascontiguousarray(pw, dtype=np.float64)
+            if pw_is_arr
+            else np.empty(1, dtype=np.float64)
+        )
+        pw_scalar = 0.5 if pw_is_arr else float(pw)
+        return np.asarray(
+            kernel(ph, inc_arr, inc_scalar, inc_is_arr, pw_arr, pw_scalar, pw_is_arr),
+            dtype=np.float32,
+        )
+    ph_os, inc_os = _upsample_phase_linear(phase_01, inc, 4)
+    n = phase_01.shape[0]
+    if isinstance(pw, np.ndarray):
+        base_idx = np.arange(n, dtype=np.float64)
+        os_idx = np.arange(n * 4, dtype=np.float64) * 0.25
+        pw_os: np.ndarray | float = np.interp(os_idx, base_idx, pw)
+    else:
+        pw_os = pw
+    return _polyblep_pulse_1x(ph_os, inc_os, pw_os).astype(np.float32)
+
+
 def _polyblep_saw(phase_01: np.ndarray, inc: np.ndarray | float) -> np.ndarray:
     n = phase_01.shape[0]
     max_inc = (
@@ -319,20 +526,7 @@ def _polyblep_saw(phase_01: np.ndarray, inc: np.ndarray | float) -> np.ndarray:
         else abs(float(inc))
     )
     if n >= 8 and max_inc > 0.012:
-        os_factor = 4
-        ph_os, inc_os = _upsample_phase_linear(phase_01, inc, os_factor)
-        out_os = _polyblep_saw_1x(ph_os, inc_os)
-        import soxr
-
-        down = soxr.resample(
-            out_os.astype(np.float32),
-            SAMPLE_RATE * os_factor,
-            SAMPLE_RATE,
-            quality="HQ",
-        ).astype(np.float64)
-        if down.shape[0] < n:
-            down = np.pad(down, (0, n - down.shape[0]))
-        return down[:n]
+        return _decimate_4x(_polyblep_saw_4x_raw(phase_01, inc), n)
     return _polyblep_saw_1x(phase_01, inc)
 
 
@@ -346,26 +540,7 @@ def _polyblep_pulse(
         else abs(float(inc))
     )
     if n >= 8 and max_inc > 0.012:
-        os_factor = 4
-        ph_os, inc_os = _upsample_phase_linear(phase_01, inc, os_factor)
-        if isinstance(pw, np.ndarray):
-            base_idx = np.arange(n, dtype=np.float64)
-            os_idx = np.arange(n * os_factor, dtype=np.float64) / float(os_factor)
-            pw_os: np.ndarray | float = np.interp(os_idx, base_idx, pw)
-        else:
-            pw_os = pw
-        out_os = _polyblep_pulse_1x(ph_os, inc_os, pw_os)
-        import soxr
-
-        down = soxr.resample(
-            out_os.astype(np.float32),
-            SAMPLE_RATE * os_factor,
-            SAMPLE_RATE,
-            quality="HQ",
-        ).astype(np.float64)
-        if down.shape[0] < n:
-            down = np.pad(down, (0, n - down.shape[0]))
-        return down[:n]
+        return _decimate_4x(_polyblep_pulse_4x_raw(phase_01, inc, pw), n)
     return _polyblep_pulse_1x(phase_01, inc, pw)
 
 
@@ -384,9 +559,29 @@ def _morph_wave(
     s = float(np.clip(shape, 0.0, 1.0))
     if s <= 0.5:
         a = s * 2.0
+        if a <= 1e-6:
+            return _triangle_wave(phase_01)
+        if a >= 1.0 - 1e-6:
+            return _polyblep_saw(phase_01, inc)
         return (1.0 - a) * _triangle_wave(phase_01) + a * _polyblep_saw(phase_01, inc)
     a = (s - 0.5) * 2.0
-    return (1.0 - a) * _polyblep_saw(phase_01, inc) + a * _polyblep_pulse(
+    if a <= 1e-6:
+        return _polyblep_saw(phase_01, inc)
+    if a >= 1.0 - 1e-6:
+        return _polyblep_pulse(phase_01, inc, pw)
+    n = phase_01.shape[0]
+    max_inc = (
+        float(np.max(np.abs(inc)))
+        if isinstance(inc, np.ndarray) and inc.size > 0
+        else abs(float(inc))
+    )
+    if n >= 8 and max_inc > 0.012:
+        # Batch saw + pulse at 4x before a single decimation pass
+        mixed_4x = np.float32(1.0 - a) * _polyblep_saw_4x_raw(
+            phase_01, inc
+        ) + np.float32(a) * _polyblep_pulse_4x_raw(phase_01, inc, pw)
+        return _decimate_4x(mixed_4x, n)
+    return (1.0 - a) * _polyblep_saw_1x(phase_01, inc) + a * _polyblep_pulse_1x(
         phase_01, inc, pw
     )
 
@@ -419,24 +614,35 @@ def _supersaw(
     os_factor = 4
     sr_os = float(SAMPLE_RATE * os_factor)
     n_os = n * os_factor
-    t = np.arange(n_os, dtype=np.float64) / sr_os
-    out_os = np.zeros(n_os, dtype=np.float64)
-    for r in ratios:
-        f = max(12.0, freq_hz * (1.0 + r * det))
-        ph0 = float(rng.uniform(0.0, 1.0))
-        ph = ph0 + f * t
-        w = _polyblep_saw_1x(ph, f / sr_os)
-        out_os += w * (center_gain if r == 0.0 else side_gain / max(1, len(ratios) - 1))
-    if n < 8:
-        return out_os[::os_factor][:n]
-    import soxr
+    freqs = np.array(
+        [max(12.0, freq_hz * (1.0 + r * det)) for r in ratios], dtype=np.float64
+    )
+    phases0 = np.array([float(rng.uniform(0.0, 1.0)) for _ in ratios], dtype=np.float64)
+    gains = np.array(
+        [
+            center_gain if r == 0.0 else side_gain / max(1, len(ratios) - 1)
+            for r in ratios
+        ],
+        dtype=np.float64,
+    )
+    from vibewhl.core.dsp import _get_jit_kernel
 
-    down = soxr.resample(
-        out_os.astype(np.float32), SAMPLE_RATE * os_factor, SAMPLE_RATE, quality="HQ"
-    ).astype(np.float64)
-    if down.shape[0] < n:
-        down = np.pad(down, (0, n - down.shape[0]))
-    return down[:n]
+    kernel = _get_jit_kernel(_supersaw_4x_kernel)
+    if kernel is not _supersaw_4x_kernel:
+        out_os = np.asarray(
+            kernel(freqs, phases0, gains, n_os, sr_os), dtype=np.float32
+        )
+    else:
+        t = np.arange(n_os, dtype=np.float64) / sr_os
+        out_os_f64 = np.zeros(n_os, dtype=np.float64)
+        for k in range(len(ratios)):
+            ph = phases0[k] + freqs[k] * t
+            w = _polyblep_saw_1x(ph, freqs[k] / sr_os)
+            out_os_f64 += w * gains[k]
+        out_os = out_os_f64.astype(np.float32)
+    if n < 8:
+        return out_os[::os_factor][:n].astype(np.float64)
+    return _decimate_4x(out_os, n)
 
 
 def _wavefold(sig: np.ndarray, amount: float) -> np.ndarray:

@@ -1323,6 +1323,24 @@ class HellseherFX(_CallableFX):
 # ------------------------------------------------------------------ 8. ZahnarztFX
 
 
+def _zahnarzt_smooth_cut_kernel(
+    cut_arr: np.ndarray, ka: float, kr: float
+) -> np.ndarray:
+    n_bins = cut_arr.shape[0]
+    n_frames = cut_arr.shape[1]
+    out = np.empty((n_bins, n_frames), dtype=np.float32)
+    ka32 = np.float32(ka)
+    kr32 = np.float32(kr)
+    for b in range(n_bins):
+        cur = np.float32(0.0)
+        for t_idx in range(n_frames):
+            v = cut_arr[b, t_idx]
+            k = ka32 if v > cur else kr32
+            cur = v + k * (cur - v)
+            out[b, t_idx] = cur
+    return out
+
+
 @dataclass
 class ZahnarztFX(_CallableFX):
     """ZAHNARZT: STFT narrow-band dynamic resonance suppressor and voice-referenced de-esser."""
@@ -1406,49 +1424,81 @@ class ZahnarztFX(_CallableFX):
         x = buf.data
         sr = buf.sample_rate
         n = x.shape[1]
-        if n < 64:
+        if n < 64 or self.mix <= 0.0:
             return AudioBuffer(x.copy())
         nperseg = min(1024, max(64, 1 << (n.bit_length() - 1)))
         noverlap = (3 * nperseg) // 4
         hop = nperseg - noverlap
-        f, _, z_l = stft(x[0], fs=sr, nperseg=nperseg, noverlap=noverlap)
-        _, _, z_r = stft(x[1], fs=sr, nperseg=nperseg, noverlap=noverlap)
+        f, _, z_lr = stft(
+            x.astype(np.float32, copy=False),
+            fs=sr,
+            nperseg=nperseg,
+            noverlap=noverlap,
+            axis=1,
+        )
+        z_l = z_lr[0].astype(np.complex64, copy=False)
+        z_r = z_lr[1].astype(np.complex64, copy=False)
 
-        mag = 0.5 * (np.abs(z_l) + np.abs(z_r)) + 1e-8
-        db = 20.0 * np.log10(mag)
+        mag = (np.float32(0.5) * (np.abs(z_l) + np.abs(z_r)) + np.float32(1e-8)).astype(
+            np.float32, copy=False
+        )
+        db = (np.float32(20.0) * np.log10(mag)).astype(np.float32, copy=False)
         win = max(5, round(15 - 10 * self.sharpness)) | 1
         baseline = median_filter(db, size=(win, 1))
         in_band = ((f >= self.flow_hz) & (f <= self.fhigh_hz))[:, np.newaxis]
-        excess = np.maximum(db - baseline - 2.5, 0.0) * in_band
-        cut_db = np.minimum(excess * (1.2 * self.depth), 18.0)
+        excess = np.maximum(db - baseline - np.float32(2.5), np.float32(0.0)) * in_band
+        cut_db = np.minimum(
+            excess * np.float32(1.2 * self.depth), np.float32(18.0)
+        ).astype(np.float32, copy=False)
 
         if self.deess > 1e-4:
             s_mask = ((f >= 4500.0) & (f <= 11000.0))[:, np.newaxis]
             v_mask = ((f >= 200.0) & (f <= 2500.0))[:, np.newaxis]
             s_energy = np.mean(mag * s_mask, axis=0, keepdims=True)
-            v_energy = np.mean(mag * v_mask, axis=0, keepdims=True) + 1e-7
+            v_energy = np.mean(mag * v_mask, axis=0, keepdims=True) + np.float32(1e-7)
             s_excess = np.maximum(
-                20.0 * np.log10((s_energy + 1e-8) / v_energy) + 6.0, 0.0
+                np.float32(20.0) * np.log10((s_energy + np.float32(1e-8)) / v_energy)
+                + np.float32(6.0),
+                np.float32(0.0),
             )
-            cut_db = cut_db + s_mask * np.minimum(s_excess * self.deess, 12.0)
+            cut_db = cut_db + s_mask * np.minimum(
+                s_excess * np.float32(self.deess), np.float32(12.0)
+            )
 
         # Smooth per-bin gain reduction across STFT frames with exponential attack/release
-        cut_arr = np.asarray(cut_db, dtype=np.float64)
+        cut_arr = np.ascontiguousarray(cut_db, dtype=np.float32)
         dt = float(hop) / float(sr)
         ka = math.exp(-dt / max(1e-4, self.attack_ms * 0.001))
         kr = math.exp(-dt / max(1e-4, self.release_ms * 0.001))
-        smoothed_cut = np.empty_like(cut_arr)
-        cur = np.zeros(cut_arr.shape[0], dtype=np.float64)
-        for t_idx in range(cut_arr.shape[1]):
-            v = cut_arr[:, t_idx]
-            k = np.where(v > cur, ka, kr)
-            cur = v + k * (cur - v)
-            smoothed_cut[:, t_idx] = cur
+        from vibewhl.core.dsp import _get_jit_kernel
 
-        gain = np.power(10.0, -smoothed_cut / 20.0)
-        _, y_l = istft(z_l * gain, fs=sr, nperseg=nperseg, noverlap=noverlap)
-        _, y_r = istft(z_r * gain, fs=sr, nperseg=nperseg, noverlap=noverlap)
-        wet = np.stack([y_l[:n], y_r[:n]], axis=0).astype(np.float32)
+        smooth_kernel = _get_jit_kernel(_zahnarzt_smooth_cut_kernel)
+        if smooth_kernel is not _zahnarzt_smooth_cut_kernel:
+            smoothed_cut = smooth_kernel(cut_arr, float(ka), float(kr))
+        else:
+            smoothed_cut = np.empty_like(cut_arr)
+            cur = np.zeros(cut_arr.shape[0], dtype=np.float32)
+            ka32 = np.float32(ka)
+            kr32 = np.float32(kr)
+            for t_idx in range(cut_arr.shape[1]):
+                v = cut_arr[:, t_idx]
+                k = np.where(v > cur, ka32, kr32)
+                cur = v + k * (cur - v)
+                smoothed_cut[:, t_idx] = cur
+
+        gain = np.power(np.float32(10.0), smoothed_cut * np.float32(-0.05)).astype(
+            np.float32, copy=False
+        )
+        z_out = np.stack([z_l * gain, z_r * gain], axis=0)
+        _, y_lr = istft(
+            z_out,
+            fs=sr,
+            nperseg=nperseg,
+            noverlap=noverlap,
+            time_axis=-1,
+            freq_axis=-2,
+        )
+        wet = np.ascontiguousarray(y_lr[:, :n], dtype=np.float32)
         return _blend(x, wet, self.mix)
 
 

@@ -379,7 +379,12 @@ class AudioPitchMap:
             )
         return AudioPitchMap(notes=out, sample_rate=self.sample_rate)
 
-    def render(self, buf: AudioBuffer) -> AudioBuffer:
+    def render(
+        self,
+        buf: AudioBuffer,
+        *,
+        high_quality: bool | None = None,
+    ) -> AudioBuffer:
         """Non-destructively render pitch, formant, gain, and timing edits onto ``buf``."""
         if not self.notes or buf.num_samples == 0:
             return buf
@@ -452,7 +457,7 @@ class AudioPitchMap:
                 1.0,
                 mode="complex",
                 pitch_semitones=padded_curve,
-                high_quality=True,
+                high_quality=high_quality,
             )
             if rb_out is not None:
                 rb_trimmed = _pad_or_trim_array(rb_out[:, pad : pad + n], n)
@@ -498,10 +503,13 @@ class AudioPitchMap:
                     formant_shift=float(note.formant_shift_semitones)
                     if abs(note.formant_shift_semitones) >= 1e-5
                     else None,
+                    high_quality=high_quality,
                 )
             if abs(note.duration_scale - 1.0) >= 1e-5:
                 rate = 1.0 / max(0.25, min(4.0, float(note.duration_scale)))
-                seg_buf = time_stretch_buffer(seg_buf, rate=rate, mode="tones")
+                seg_buf = time_stretch_buffer(
+                    seg_buf, rate=rate, mode="tones", high_quality=high_quality
+                )
             if abs(note.gain_db) >= 1e-5:
                 seg_buf = seg_buf.apply_gain_db(float(note.gain_db))
 

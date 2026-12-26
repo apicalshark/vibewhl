@@ -535,25 +535,25 @@ _WARP_RUBBERBAND_PRESETS: dict[str, dict[str, str | bool]] = {
         "transient_mode": "smooth",
         "transient_detector": "soft",
         "preserve_formants": True,
-        "high_quality": True,
+        "high_quality": False,
     },
     "texture": {
         "transient_mode": "smooth",
         "transient_detector": "soft",
         "preserve_formants": False,
-        "high_quality": True,
+        "high_quality": False,
     },
     "complex": {
         "transient_mode": "mixed",
         "transient_detector": "compound",
         "preserve_formants": False,
-        "high_quality": True,
+        "high_quality": False,
     },
     "complex_pro": {
         "transient_mode": "mixed",
         "transient_detector": "compound",
         "preserve_formants": True,
-        "high_quality": True,
+        "high_quality": False,
     },
 }
 
@@ -601,6 +601,10 @@ def _rubberband_process(
     else:
         pitch_arg = float(pitch_semitones)
 
+    eff_transient_mode = str(preset["transient_mode"])
+    if not eff_high_quality and eff_transient_mode == "mixed":
+        eff_transient_mode = "smooth"
+
     stereo_in = np.ascontiguousarray(data, dtype=np.float32)
     try:
         out = pedalboard.time_stretch(
@@ -609,7 +613,7 @@ def _rubberband_process(
             stretch_factor=stretch_factor,
             pitch_shift_in_semitones=pitch_arg,
             high_quality=eff_high_quality,
-            transient_mode=str(preset["transient_mode"]),
+            transient_mode=eff_transient_mode,
             transient_detector=str(preset["transient_detector"]),
             preserve_formants=eff_preserve_formants,
         )
@@ -1305,6 +1309,7 @@ def pitch_shift_buffer_curve(
     *,
     warp_mode: str = "complex",
     formant_shift: float | None = None,
+    high_quality: bool | None = None,
 ) -> AudioBuffer:
     """Apply a continuous per-sample pitch curve (in semitones) to ``buf``.
 
@@ -1349,6 +1354,7 @@ def pitch_shift_buffer_curve(
             float(np.mean(curve)),
             formant_shift=formant_shift,
             warp_mode=mode,
+            high_quality=high_quality,
         ).pad_or_trim(n)
 
     # Single reflection-padded Rubber Band R3 pass for time-varying elastic curves
@@ -1371,7 +1377,7 @@ def pitch_shift_buffer_curve(
             mode=mode,
             pitch_semitones=padded_curve,
             preserve_formants=preserve_formants_rb,
-            high_quality=True,
+            high_quality=high_quality,
         )
         if rb_out is not None:
             trimmed = _pad_or_trim_array(rb_out[:, pad : pad + n], n)
@@ -1399,4 +1405,5 @@ def pitch_shift_buffer_curve(
         float(np.mean(curve)),
         formant_shift=formant_shift,
         warp_mode=mode,
+        high_quality=high_quality,
     ).pad_or_trim(n)

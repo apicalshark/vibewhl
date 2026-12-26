@@ -11,7 +11,6 @@ from pedalboard import (
     LowShelfFilter,
     PeakFilter,
     Pedalboard,
-    PitchShift,
     Reverb,
 )
 
@@ -612,20 +611,9 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
     @staticmethod
     def _is_stage_stream_safe(stage: FXStage) -> tuple[bool, str]:
         """Return ``(is_safe, label)`` for streaming / ``reset=False`` execution."""
-        if isinstance(stage.processor, PitchShift):
-            return False, f"{stage.name} (Pedalboard PitchShift is not stream-safe)"
-        if stage.is_plugin or stage.stream_safe:
-            return True, ""
-        key = stage.method_name or stage.name
-        desc = FX_STAGE_REGISTRY.get(key)
-        if desc is not None and desc.stream_safe:
-            if key == "stereo_width" and stage.params.get("mono_below_hz") is not None:
-                return (
-                    False,
-                    f"{stage.name} (mono_below_hz uses a stateful crossover filter)",
-                )
-            return True, ""
-        return False, stage.name
+        from vibewhl.fx._mod_fastpath import _is_stage_stream_safe
+
+        return _is_stage_stream_safe(stage)
 
     def validate_streaming(self, *, allow_stateful_callables: bool = False) -> None:
         """Raise ``NotImplementedError`` if any active stage is unsafe for chunked streaming."""

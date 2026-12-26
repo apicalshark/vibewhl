@@ -78,6 +78,7 @@ __all__ = [
     "SILENCE_FLUSH_THRESHOLD",
     "VALID_OVERSAMPLE_FACTORS",
     "VALID_WARP_MODES",
+    "_JIT_KERNEL_CACHE",
     "_SINC_BETA",
     "_SINC_HALF_WIDTH",
     "_SINC_LUT_MAX",
@@ -182,6 +183,7 @@ def normalize_stereo_array(
 
 
 from vibewhl.core._denormal import (
+    _JIT_KERNEL_CACHE,
     _get_jit_kernel,
     flush_subnormals,
     prepare_loudness_frames,
@@ -532,6 +534,8 @@ def time_stretch(
     buf: AudioBuffer,
     rate: float | np.ndarray,
     mode: str = "complex",
+    *,
+    high_quality: bool | None = None,
 ) -> AudioBuffer:
     """Time-stretch `buf` (`rate > 1.0` speeds up, `rate < 1.0` slows down).
 
@@ -546,7 +550,9 @@ def time_stretch(
         if not isinstance(rate, np.ndarray):
             from vibewhl.core.warp import time_stretch_buffer
 
-            return time_stretch_buffer(buf, float(rate), mode="complex_pro")
+            return time_stretch_buffer(
+                buf, float(rate), mode="complex_pro", high_quality=high_quality
+            )
         mode = "complex"
 
     if mode not in VALID_WARP_MODES:
@@ -585,13 +591,16 @@ def time_stretch(
 
     import pedalboard
 
-    preset = _RUBBERBAND_WARP_PRESETS[mode]
+    preset = dict(_RUBBERBAND_WARP_PRESETS[mode])
+    eff_hq = bool(high_quality) if high_quality is not None else False
+    if not eff_hq and preset.get("transient_mode") == "mixed":
+        preset["transient_mode"] = "smooth"
     stereo_in = np.ascontiguousarray(buf.data, dtype=np.float32)
     out = pedalboard.time_stretch(
         stereo_in,
         samplerate=float(SAMPLE_RATE),
         stretch_factor=stretch_arg,
-        high_quality=True,
+        high_quality=eff_hq,
         **preset,
     )
     out = np.asarray(out, dtype=np.float32)
@@ -1274,18 +1283,44 @@ def feedback_comb_1d(
     return flush_subnormals(y).astype(np.float32)
 
 
+def _schroeder_allpass_1d_kernel(
+    arr: np.ndarray,
+    d: int,
+    g: float,
+) -> np.ndarray:
+    n = arr.shape[0]
+    y = np.empty(n, dtype=np.float32)
+    neg_g = -g
+    limit = min(n, d)
+    for i in range(limit):
+        val = neg_g * arr[i]
+        if abs(val) < 1e-30:
+            val = 0.0
+        y[i] = val
+    for i in range(d, n):
+        val = neg_g * arr[i] + arr[i - d] + g * float(y[i - d])
+        if abs(val) < 1e-30:
+            val = 0.0
+        y[i] = val
+    return y
+
+
 def schroeder_allpass_1d(
     x: np.ndarray,
     delay_samples: int,
     gain: float,
 ) -> np.ndarray:
     """Vectorized O(N) Schroeder allpass filter: y[n] = -g*x[n] + x[n-D] + g*y[n-D]."""
-    arr = np.asarray(x, dtype=np.float64).reshape(-1)
+    arr = np.ascontiguousarray(np.asarray(x, dtype=np.float64).reshape(-1))
     n = arr.size
     if n == 0:
         return np.zeros(0, dtype=np.float32)
     d = max(1, int(delay_samples))
     g = float(np.clip(gain, -0.95, 0.95))
+
+    kernel = _get_jit_kernel(_schroeder_allpass_1d_kernel)
+    if kernel is not _schroeder_allpass_1d_kernel:
+        return np.asarray(kernel(arr, d, g), dtype=np.float32)
 
     if d <= 8:
         from scipy.signal import lfilter
@@ -1310,6 +1345,33 @@ def schroeder_allpass_1d(
     return flush_subnormals(y).astype(np.float32)
 
 
+def _damped_fdn_comb_1d_kernel(
+    arr: np.ndarray,
+    d: int,
+    g: float,
+    a: float,
+) -> np.ndarray:
+    n = arr.shape[0]
+    y = np.empty(n, dtype=np.float64)
+    one_minus_a = 1.0 - a
+    lp_state = 0.0
+    limit = min(n, d)
+    for i in range(limit):
+        yi = arr[i]
+        if abs(yi) < 1e-30:
+            yi = 0.0
+        y[i] = yi
+    for i in range(d, n):
+        lp_state = one_minus_a * y[i - d] + a * lp_state
+        if abs(lp_state) < 1e-30:
+            lp_state = 0.0
+        yi = arr[i] + g * lp_state
+        if abs(yi) < 1e-30:
+            yi = 0.0
+        y[i] = yi
+    return y
+
+
 def damped_fdn_comb_1d(
     x: np.ndarray,
     delay_samples: int,
@@ -1317,15 +1379,22 @@ def damped_fdn_comb_1d(
     damp_a: float,
 ) -> np.ndarray:
     """Vectorized O(N) 1-pole damped FDN comb: (1 - a*z^-1)y = (1 - a*z^-1)x + g*(1-a)*z^-D*y."""
-    from scipy.signal import lfilter
-
-    arr = np.asarray(x, dtype=np.float64).reshape(-1)
+    arr = np.ascontiguousarray(np.asarray(x, dtype=np.float64).reshape(-1))
     n = arr.size
     if n == 0:
         return np.zeros(0, dtype=np.float64)
     d = max(1, int(delay_samples))
     g = float(np.clip(feedback, 0.0, 0.9999))
     a = float(np.clip(damp_a, 0.0, 0.999999))
+
+    if n <= d or g == 0.0:
+        return flush_subnormals(arr.copy())
+
+    kernel = _get_jit_kernel(_damped_fdn_comb_1d_kernel)
+    if kernel is not _damped_fdn_comb_1d_kernel:
+        return np.asarray(kernel(arr, d, g, a), dtype=np.float64)
+
+    from scipy.signal import lfilter
 
     if d <= 8:
         a_poly = np.zeros(d + 2, dtype=np.float64)
@@ -1336,8 +1405,6 @@ def damped_fdn_comb_1d(
         return flush_subnormals(lfilter(b_poly, a_poly, arr))
 
     y = arr.copy()
-    if n <= d or g == 0.0:
-        return flush_subnormals(y)
 
     b_lp = np.array([1.0 - a], dtype=np.float64)
     a_lp = np.array([1.0, -a], dtype=np.float64)
@@ -2325,6 +2392,83 @@ def _expand_os_param(val: float | np.ndarray, n_base: int, factor: int) -> np.nd
     xp = np.linspace(0.0, 1.0, max(1, arr.size), dtype=np.float64)
     xq = np.linspace(0.0, 1.0, n_os, dtype=np.float64)
     return np.interp(xq, xp, arr)
+
+
+def _polyblep_square_bank_os_kernel(
+    freqs: np.ndarray,
+    n_os: int,
+    sr_os: float,
+) -> np.ndarray:
+    """Fuse multi-oscillator oversampled PolyBLEP square wave bank into one accumulation pass."""
+    out = np.zeros(n_os, dtype=np.float32)
+    n_osc = freqs.shape[0]
+    inv_sr_os = 1.0 / sr_os
+    for k in range(n_osc):
+        dt = freqs[k] * inv_sr_os
+        if dt < 1e-12:
+            dt = 1e-12
+        elif dt > 0.49:
+            dt = 0.49
+        inv_dt = 1.0 / dt
+        one_m_dt = 1.0 - dt
+        ph = 0.0
+        for i in range(n_os):
+            t = ph
+            y = 1.0 if t < 0.5 else -1.0
+            if t < dt:
+                x = t * inv_dt
+                y += x + x - x * x - 1.0
+            elif t > one_m_dt:
+                x = (t - 1.0) * inv_dt
+                y += x * x + x + x + 1.0
+            t2 = t - 0.5
+            if t2 < 0.0:
+                t2 += 1.0
+            if t2 < dt:
+                x = t2 * inv_dt
+                y -= x + x - x * x - 1.0
+            elif t2 > one_m_dt:
+                x = (t2 - 1.0) * inv_dt
+                y -= x * x + x + x + 1.0
+            out[i] += np.float32(y)
+            ph += dt
+            if ph >= 1.0:
+                ph -= 1.0
+    return out
+
+
+def polyblep_square_bank_os(
+    freqs_hz: list[float] | tuple[float, ...] | np.ndarray,
+    n_samples: int,
+    *,
+    oversample: int = 4,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Sum multiple oversampled PolyBLEP square oscillators before a single decimation pass."""
+    n_base = max(0, int(n_samples))
+    if n_base == 0:
+        return np.zeros(0, dtype=np.float32)
+    f_arr = np.ascontiguousarray(np.asarray(freqs_hz, dtype=np.float64).reshape(-1))
+    if f_arr.size == 0:
+        return np.zeros(n_base, dtype=np.float32)
+    factor = validate_oversample(oversample)
+    sr_os = float(sample_rate * factor)
+    n_os = n_base * factor
+    kernel = _get_jit_kernel(_polyblep_square_bank_os_kernel)
+    if kernel is not _polyblep_square_bank_os_kernel:
+        out_os = kernel(f_arr, n_os, sr_os)
+        return _decimate_os_1d(out_os, n_base, factor, sample_rate)
+    acc = np.zeros(n_os, dtype=np.float64)
+    idx = np.arange(n_os, dtype=np.float64)
+    for f_hz in f_arr:
+        dt = float(np.clip(f_hz / sr_os, 1e-12, 0.49))
+        t = np.remainder(idx * dt, 1.0)
+        dt_arr = np.full(n_os, dt, dtype=np.float64)
+        y = np.where(t < 0.5, 1.0, -1.0)
+        y += _polyblep_residual(t, dt_arr)
+        y -= _polyblep_residual(np.remainder(t - 0.5, 1.0), dt_arr)
+        acc += y
+    return _decimate_os_1d(acc, n_base, factor, sample_rate)
 
 
 def _decimate_os_1d(

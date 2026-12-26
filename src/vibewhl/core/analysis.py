@@ -553,8 +553,11 @@ class AudioAnalyzer:
             lra_lu,
         ) = self._compute_loudness(clean_f32)
 
-        # Shared L/R STFT for both spectral (6-band + 31-band) and per-band stereo correlation
+        # Shared L/R STFT and single-pass power reduction for stereo & spectral metrics
         stft_cache = self._compute_lr_stft(clean_f32)
+        stft_power_cache = (
+            self._reduce_lr_stft_power(stft_cache) if stft_cache is not None else None
+        )
 
         # 3. Stereo Metrics (whole-file, sub-bass, 100 ms phase hotspots, 6-band correlation)
         (
@@ -564,7 +567,13 @@ class AudioAnalyzer:
             sub_corr,
             phase_hotspots,
             band_phase_corr,
-        ) = self._compute_stereo(clean_f32, e_l=e_l, e_r=e_r, _stft_cache=stft_cache)
+        ) = self._compute_stereo(
+            clean_f32,
+            e_l=e_l,
+            e_r=e_r,
+            _stft_cache=stft_cache,
+            _stft_power=stft_power_cache,
+        )
 
         # 4. Spectral Metrics (6-band + 31-band ISO 1/3-octave mean & peak-hold)
         (
@@ -575,7 +584,12 @@ class AudioAnalyzer:
             harsh_db,
             third_oct_mean,
             third_oct_peak,
-        ) = self._compute_spectral(clean_f32, _stft_cache=stft_cache)
+        ) = self._compute_spectral(
+            clean_f32,
+            _stft_cache=stft_cache,
+            _stft_power=stft_power_cache,
+        )
+        stft_power_cache = None
 
         # 5. Artifact Detectors
         dc_l = float(np.mean(clean_f32[0], dtype=np.float64))
@@ -844,6 +858,39 @@ class AudioAnalyzer:
         return spec_l, spec_r, freqs, nperseg, scale
 
     @staticmethod
+    def _reduce_lr_stft_power(
+        stft_res: tuple[np.ndarray, np.ndarray, np.ndarray, int, float],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Compute shared L/R auto/cross-power and mono-sum frame power once."""
+        spec_l, spec_r, _, nperseg, scale = stft_res
+        p_ll = spec_l.real * spec_l.real + spec_l.imag * spec_l.imag
+        p_rr = spec_r.real * spec_r.real + spec_r.imag * spec_r.imag
+        p_lr = spec_l.real * spec_r.real + spec_l.imag * spec_r.imag
+
+        s_ll = np.mean(p_ll, axis=0, dtype=np.float64)
+        s_rr = np.mean(p_rr, axis=0, dtype=np.float64)
+        s_lr_re = np.mean(p_lr, axis=0, dtype=np.float64)
+
+        # |(L + R) / 2|^2 = 0.25 * (|L|^2 + |R|^2 + 2 Re(L R*))
+        frame_power = p_ll
+        frame_power += p_rr
+        frame_power += np.float32(2.0) * p_lr
+        frame_power *= np.float32(0.25 * scale)
+        if nperseg % 2 == 0:
+            frame_power[:, 1:-1] *= np.float32(2.0)
+        else:
+            frame_power[:, 1:] *= np.float32(2.0)
+        pxx = np.maximum(
+            0.25 * scale * (s_ll + s_rr + 2.0 * s_lr_re),
+            0.0,
+        )
+        if nperseg % 2 == 0:
+            pxx[1:-1] *= 2.0
+        else:
+            pxx[1:] *= 2.0
+        return s_ll, s_rr, s_lr_re, frame_power, pxx
+
+    @staticmethod
     def _compute_windowed_phase_hotspots(
         left: np.ndarray,
         right: np.ndarray,
@@ -941,6 +988,8 @@ class AudioAnalyzer:
         e_r: float | None = None,
         _stft_cache: tuple[np.ndarray, np.ndarray, np.ndarray, int, float]
         | None = None,
+        _stft_power: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+        | None = None,
     ) -> tuple[float, float, float, float, list[PhaseHotspot], dict[str, float]]:
         left, right = data[0], data[1]
         n_int = left.size
@@ -1009,21 +1058,24 @@ class AudioAnalyzer:
         }
         if stft_res is not None:
             spec_l, spec_r, freqs, _, _ = stft_res
-            s_ll = np.mean(
-                spec_l.real * spec_l.real + spec_l.imag * spec_l.imag,
-                axis=0,
-                dtype=np.float64,
-            )
-            s_rr = np.mean(
-                spec_r.real * spec_r.real + spec_r.imag * spec_r.imag,
-                axis=0,
-                dtype=np.float64,
-            )
-            s_lr_re = np.mean(
-                spec_l.real * spec_r.real + spec_l.imag * spec_r.imag,
-                axis=0,
-                dtype=np.float64,
-            )
+            if _stft_power is not None:
+                s_ll, s_rr, s_lr_re = _stft_power[0], _stft_power[1], _stft_power[2]
+            else:
+                s_ll = np.mean(
+                    spec_l.real * spec_l.real + spec_l.imag * spec_l.imag,
+                    axis=0,
+                    dtype=np.float64,
+                )
+                s_rr = np.mean(
+                    spec_r.real * spec_r.real + spec_r.imag * spec_r.imag,
+                    axis=0,
+                    dtype=np.float64,
+                )
+                s_lr_re = np.mean(
+                    spec_l.real * spec_r.real + spec_l.imag * spec_r.imag,
+                    axis=0,
+                    dtype=np.float64,
+                )
             for name, lo, hi in _SPECTRAL_BANDS:
                 mask = (freqs >= lo) & (freqs < hi)
                 el_b = float(np.sum(s_ll[mask]))
@@ -1051,6 +1103,8 @@ class AudioAnalyzer:
         *,
         _stft_cache: tuple[np.ndarray, np.ndarray, np.ndarray, int, float]
         | None = None,
+        _stft_power: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+        | None = None,
     ) -> tuple[
         dict[str, float],
         dict[str, float],
@@ -1077,18 +1131,22 @@ class AudioAnalyzer:
             )
 
         spec_l, spec_r, freqs, nperseg, scale = stft_res
-        # RFFT is linear: RFFT(0.5 * (L + R)) == 0.5 * (RFFT(L) + RFFT(R))
-        spec = 0.5 * (spec_l + spec_r)
-        frame_power = (spec.real * spec.real + spec.imag * spec.imag) * np.float32(
-            scale
-        )
-        if nperseg % 2 == 0:
-            frame_power[:, 1:-1] *= np.float32(2.0)
+        if _stft_power is not None:
+            frame_power = _stft_power[3]
+            pxx = _stft_power[4]
         else:
-            frame_power[:, 1:] *= np.float32(2.0)
+            # RFFT is linear: RFFT(0.5 * (L + R)) == 0.5 * (RFFT(L) + RFFT(R))
+            spec = 0.5 * (spec_l + spec_r)
+            frame_power = (spec.real * spec.real + spec.imag * spec.imag) * np.float32(
+                scale
+            )
+            if nperseg % 2 == 0:
+                frame_power[:, 1:-1] *= np.float32(2.0)
+            else:
+                frame_power[:, 1:] *= np.float32(2.0)
 
-        pxx = np.mean(frame_power, axis=0, dtype=np.float64)
-        pxx = np.maximum(pxx, 0.0)
+            pxx = np.mean(frame_power, axis=0, dtype=np.float64)
+            pxx = np.maximum(pxx, 0.0)
         broad_mask = (freqs >= 20.0) & (freqs <= 20000.0)
         total_energy = float(np.sum(pxx[broad_mask]))
 
@@ -1164,17 +1222,24 @@ class AudioAnalyzer:
 
         d1_signed = np.diff(data, axis=1)
         d1 = np.abs(d1_signed)
-        max_jump = float(np.max(d1))
-        # Second-order difference isolates sharp impulses/step clicks from smooth waveforms.
-        d2 = np.abs(np.diff(d1_signed, axis=1))
+        max_ch = np.max(d1, axis=1)
+        max_jump = float(max(max_ch[0], max_ch[1]))
+        # Fast gate: clean audio with no sample jump above threshold cannot contain any clicks.
+        if max_jump <= self.click_jump_threshold:
+            return max_jump, 0
+
         click_count = 0
-        stride = max(1, d2.shape[1] // 32768)
+        stride = max(1, (n - 2) // 32768)
         for ch in range(2):
-            med_d2 = float(np.median(d2[ch, ::stride]))
+            if float(max_ch[ch]) <= self.click_jump_threshold:
+                continue
+            # Second-order difference isolates sharp impulses/step clicks from smooth waveforms.
+            d2_ch = np.abs(np.diff(d1_signed[ch]))
+            med_d2 = float(np.median(d2_ch[::stride]))
             # Threshold requires both an absolute jump floor and strong outlier status vs local signal
             thresh = max(self.click_jump_threshold * 1.5, 12.0 * med_d2)
             hits = np.flatnonzero(
-                (d2[ch] > thresh) & (d1[ch, :-1] > self.click_jump_threshold)
+                (d2_ch > thresh) & (d1[ch, :-1] > self.click_jump_threshold)
             )
             if hits.size > 0:
                 # Coalesce contiguous/nearby samples (within 32 samples = 0.67 ms) into one click event

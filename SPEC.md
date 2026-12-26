@@ -66,6 +66,8 @@ vibewhl/
 │   │   └── _suggestions.py         # Leaf fuzzy-match error suggestion formatter
 │   ├── core/                       # Layer 1: audio buffer, timeline, patterns, playlist, streaming I/O, freeze, warp, score I/O, transcription, analysis, export
 │   │   ├── buffer.py               # AudioBuffer validating (2, N) float32 @ 48000 Hz + resampling/channel helpers
+│   │   ├── multichannel.py         # `MultichannelBuffer` N-channel Ambisonic/surround container (`ChannelLayout`, `resolve_channel_layout`, 5.1/7.1/7.1.4/FOA/HOA)
+│   │   ├── alignment.py            # Phase-coherent multi-mic time alignment & vocal double/harmony timing alignment (`AlignmentReport`, `align_clip_to_guide`, `align_audio_warp_markers`, `align_audio_pitch_map`)
 │   │   ├── dsp.py                  # Shared leaf DSP/metering helpers (RBJ time-varying biquads, true-peak dBTP, LUFS, time-stretch)
 │   │   ├── params.py               # Shared leaf parameter metadata (`Param`, `ParameterSpec`)
 │   │   ├── timeline.py             # BPM, bars/beats <-> exact sample index conversion, `Timeline`, `CCEvent`, `PitchBendEvent`
@@ -162,7 +164,7 @@ vibewhl/
 │   │   ├── _preset_validation.py   # Layer 2 preset source/path-gate validation (`_validate_preset_paths`, `_validate_preset_source`)
 │   │   └── {_faust_stereo,_sample_index,_tuning,_voice_mod,_wavetable_bank}.py  # Internal stereo Faust, sample index, tuning, voice modulation, and multi-frame wavetable bank helpers
 │   ├── fx/                         # Layer 2: studio effects, restoration, spatial, spectral, routing, mastering, and FX preset builders
-│   │   ├── chain.py                # Chainable Pedalboard wrapper + Faust split-band de-esser (296 cataloged FX stages) across 117 `FX_STAGE_REGISTRY` stages
+│   │   ├── chain.py                # Chainable Pedalboard wrapper + Faust split-band de-esser (298 cataloged FX stages) across 279 `FX_STAGE_REGISTRY` stages
 │   │   ├── _ecosystem_base.py      # Shared ecosystem FX parameter validation, stereo sanitization, wet/dry blend, and `_CallableFX` base mixin
 │   │   ├── aquanode_reverb_delay.py # 15 clean-room Aquanode reverbs, delays & time-stretch FX (`AquatonReverb`, `BloomReverb`, `SmoothHall`, `ShimmerReverb`, `SpringerReverb`, `SpringTank`, `ADelaySR`, `DubEcho`, `TapeEcho`, `MultibandDelay`, `FreeDelay`, `BeatRepeat`, `BeatStretcher`, `AudioStretcher`, `ChorusVerb83`)
 │   │   ├── aquanode_filters_eq.py  # 22 clean-room Aquanode filters, EQs, resonators & convolution FX (`BandpassModulator`, `AutoMorphEQ`, `FlowEQ`, `FullFilter`, `PlayableEQ`, `PitchControlEQ`, `PitchLockFilter`, `CenterComb`, `CombFilterStereo`, `EqualLoudness`, `FilterTableEQ`, `Graphic7EQ`, `ProgramEQ`, `ResonanceSuppressor`, `WarmLadder`, `AquaFilter`, `PanFilter`, `ResonateBank`, `ModalBody`, `CepstralIR`, `IRConvolve`, `IRForge`)
@@ -175,6 +177,9 @@ vibewhl/
 │   │   ├── swtd_fx_dynamics_drive.py # 13 SWTD Audio (MPL-2.0) dynamics, drive, EQ, filter, utility & sidechain FX (`DreckschleuderFX`, `KlebstoffFX`, `BlutdruckFX`, `GewaltenteilungFX`, `FaustschlagFX`, `EndstationFX`, `HellseherFX`, `ZahnarztFX`, `FettnapfFX`, `WachhundFX`, `TuersteherFX`, `LuftpumpeFX`, `Pump3FX`)
 │   │   ├── effect_rack.py          # `AudioEffectRack`, `EffectChain`, `MacroBinding` (parallel/selector chains with 8 macros & presets)
 │   │   ├── spatial.py              # Spatial audio FX (`binaural_pan`, `binaural_orbit`, `spatial_room`)
+│   │   ├── ambisonics.py           # 1st/3rd-order SN3D/ACN Ambisonics encoder, 3D rotator, binaural/speaker decoder & ADM BWF export
+│   │   ├── control_room.py         # Control Room monitoring DSP (`SPEAKER_PROFILES`, `HeadphoneCalBand`, `apply_control_room_dsp`, `apply_binaural_crossfeed`)
+│   │   ├── spectral_dynamics.py    # Dynamic spectral sidechain ducking (`spectral_sidechain_duck`) and adaptive vocal rider (`vocal_rider`)
 │   │   ├── studio_reverb.py        # 7-algorithm `studio_reverb`, `spring_reverb`, `gated_reverb`, `STUDIO_REVERB_MODES`
 │   │   ├── creative_media.py       # Creative/media FX stages (`tape_machine`, `vinyl_emulator`, `granular_delay`, `reverse_delay`, `bbd_delay`, `stompbox_drive`, `wah_wah`, `auto_wah`, `octaver`, `step_filter`)
 │   │   ├── spectral.py             # STFT spectral FX (`spectral_freeze`, `spectral_blur`, `spectral_gate`, `spectral_resonator`, `ring_modulator`)
@@ -202,7 +207,8 @@ vibewhl/
 │       ├── session.py              # Session (`trim_db`/`fader_db`, `replace_track`, `remove_track`, `Session.validate()`, `Session.inspect()`, `Session.inspect_text()`, `list_targets()`), Track, Bus -> Render Bundle
 │       ├── dawproject.py           # Pure-Python `.dawproject` v1.0 XML/ZIP import and export
 │       ├── rpp.py                  # Pure-Python bidirectional REAPER `.rpp` ASCII project import and export
-│       ├── catalog.py              # `instrument_catalog()` (190 instruments), `effect_catalog()` (296 FX stages), `midi_fx_catalog()` (58 stages), `subsystem_catalog()`, `studio_catalog()`, `CatalogRegistry`
+│       ├── catalog.py              # `instrument_catalog()` (190 instruments), `effect_catalog()` (298 FX stages), `midi_fx_catalog()` (58 stages), `subsystem_catalog()`, `studio_catalog()`, `CatalogRegistry`
+│       ├── spatial_scene.py        # 3D object-based `SpatialScene` / `SpatialSource` Ambisonic bed & binaural/surround/ADM renderer
 │       ├── aquanode_palettes.py    # Curated Aquatic, Ambient, Dub & Colorbass studio palettes (`AQUANODE_PALETTES`, `AquanodePalette`, `get_aquanode_palette`, `list_aquanode_palettes`)
 │       ├── registry.py             # `InstrumentRegistry` & `get_instrument_registry()`
 │       ├── presets.py              # Multi-instrument `build_instrument_from_preset()` and preset assembly helpers

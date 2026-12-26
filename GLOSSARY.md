@@ -352,3 +352,19 @@ _Avoid_: Raw sysex blob, unvalidated binary patch
 Pure-Python generative MIDI sequencers, harmonizers, and rhythmic processors (`ArpgenMidi`, `BassgenMidi`, `CadenceMidi`, `ConductorMidi`, `CounterpointerMidi`, `DriftMidi`, `DrumgenMidi`, `GaterMidi`, `GhostMidi` in `vibewhl.core.downspout_midi`) composable inside a **MIDI FX Chain**.
 _Avoid_: Ad-hoc note randomizer script
 
+**Multichannel & Ambisonics Spatial Audio**:
+Multi-speaker surround and First-Order Ambisonics (AmbiX ACN/SN3D) containers, encoders, rotators, binaural/surround decoders, and 3D object scenes (`MultichannelBuffer`, `ChannelLayout` in `vibewhl.core.multichannel`, `encode_foa_ambix`, `decode_foa_binaural`, `decode_foa_surround` in `vibewhl.fx.ambisonics`, and `SpatialScene`, `SpatialSource` in `vibewhl.assembly.spatial_scene`).
+_Avoid_: Raw surround array, ad-hoc 3D pan hack
+
+**Audio Alignment**:
+Deterministic cross-correlation and DTW time/pitch alignment (`AlignmentReport`, `align_clip_to_guide`, `align_audio_warp_markers`, `align_audio_pitch_map` in `vibewhl.core.alignment`) for tightening vocal doubles and multi-mic recordings.
+_Avoid_: Manual slip edit, phase hack
+
+**Control Room Monitoring DSP**:
+Speaker profile emulation, headphone calibration EQ, stereo L/R/M/S auditioning modes, and binaural crossfeed (`SPEAKER_PROFILES`, `HeadphoneCalBand`, `apply_control_room_dsp` in `vibewhl.fx.control_room`) complementing **Control Room** auditioning.
+_Avoid_: Monitor EQ hack, speaker mock
+
+**Spectral Dynamics**:
+Frequency-selective dynamic sidechain ducking and adaptive vocal level riding (`spectral_sidechain_duck`, `vocal_rider`, `analyze_vocal_rider_lane` in `vibewhl.fx.spectral_dynamics`).
+_Avoid_: Static EQ duck hack, manual gain ride
+

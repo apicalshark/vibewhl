@@ -389,6 +389,12 @@ class SpringerReverb(_CallableFX):
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
         n = buf.num_samples
+        tail_n = _resolve_tail_samples(
+            self.preserve_tail, self.tail_sec, self.decay_s, sr
+        )
+        out_n = n + tail_n
+        if self.mix <= 0.0:
+            return AudioBuffer(_pad_dry(dry, out_n))
         wet = np.zeros_like(dry, dtype=np.float32)
         base_delays = (29, 43, 67, 101, 149)
         scale = 0.7 + 0.8 * self.tension
@@ -404,24 +410,21 @@ class SpringerReverb(_CallableFX):
         # Convolve with resonant metallic tail
         ir_len = max(1, round(self.decay_s * sr))
         rng = np.random.default_rng(int(self.seed))
-        t = np.arange(ir_len, dtype=np.float64) / float(sr)
+        t = np.arange(ir_len, dtype=np.float32) / np.float32(sr)
         chirp = np.sin(
-            2.0 * math.pi * (900.0 + 1800.0 * self.tension) * t * np.exp(-2.5 * t)
+            np.float32(2.0 * math.pi * (900.0 + 1800.0 * self.tension))
+            * t
+            * np.exp(np.float32(-2.5) * t)
         )
-        env = np.exp(-6.907755 * t / self.decay_s)
+        env = np.exp(np.float32(-6.907755 / self.decay_s) * t)
         ir = (
-            0.6 * rng.standard_normal((2, ir_len)) + 0.4 * chirp[np.newaxis, :]
+            np.float32(0.6) * rng.standard_normal((2, ir_len), dtype=np.float32)
+            + np.float32(0.4) * chirp[np.newaxis, :]
         ) * env[np.newaxis, :]
-        ir_f = _one_pole_highpass(
-            _one_pole_lowpass(ir.astype(np.float32), 5200.0, sr), 180.0, sr
-        )
-        norm = float(np.sqrt(np.sum(ir_f**2) / 2.0)) + 1e-6
-        tail_n = _resolve_tail_samples(
-            self.preserve_tail, self.tail_sec, self.decay_s, sr
-        )
-        out_n = n + tail_n
+        ir_f = _one_pole_highpass(_one_pole_lowpass(ir, 5200.0, sr), 180.0, sr)
+        norm = float(np.sqrt(np.sum(ir_f * ir_f, dtype=np.float64) / 2.0)) + 1e-6
         wet = _convolve_stereo_ir(
-            wet, (ir_f / norm).astype(np.float32), out_len=out_n, apply_fade=True, sr=sr
+            wet, (ir_f / np.float32(norm)), out_len=out_n, apply_fade=True, sr=sr
         )
         return _blend(_pad_dry(dry, out_n), wet, self.mix)
 

@@ -36,10 +36,10 @@ def _soft_ceiling(
     ceiling: float = 5.0,
 ) -> AudioBuffer:
     arr = np.nan_to_num(
-        np.asarray(out, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0
+        np.asarray(out, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0
     )
-    knee_f = float(knee)
-    headroom = max(1e-6, float(ceiling) - knee_f)
+    knee_f = np.float32(knee)
+    headroom = np.float32(max(1e-6, float(ceiling) - float(knee)))
     mag = np.abs(arr)
     over = mag > knee_f
     if np.any(over):
@@ -47,7 +47,7 @@ def _soft_ceiling(
         arr[over] = np.sign(arr[over]) * (
             knee_f + headroom * np.tanh((mag[over] - knee_f) / headroom)
         )
-    return AudioBuffer(arr.astype(np.float32))
+    return AudioBuffer(np.ascontiguousarray(arr, dtype=np.float32))
 
 
 def _attack_release_envelope_blocks(
@@ -930,9 +930,9 @@ def vocoder(
         bp_pad = min(3 * (2 * sos_bp_f64.shape[0] + 1), n - 1)
         chunk_sz = _VOCODER_CHUNK_SIZE
         ov = _VOCODER_CHUNK_OVERLAP
+        chunks = list(range(0, n, chunk_sz))
 
-        # Pass 1: overlapping-chunk LR4 modulator split + block-rate rectified means
-        for c0 in range(0, n, chunk_sz):
+        def _run_pass1_chunk(c0: int) -> None:
             c1 = min(n, c0 + chunk_sz)
             in0 = max(0, c0 - ov)
             in1 = min(n, c1 + ov)
@@ -961,6 +961,18 @@ def vocoder(
                 dummy_wet,
                 c0,
             )
+
+        # Pass 1: overlapping-chunk LR4 modulator split + block-rate rectified means
+        if len(chunks) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+
+            # Warm JIT compilation on first chunk before dispatching parallel nogil workers
+            _run_pass1_chunk(chunks[0])
+            with ThreadPoolExecutor(max_workers=min(4, len(chunks) - 1)) as pool:
+                list(pool.map(_run_pass1_chunk, chunks[1:]))
+        else:
+            for c0 in chunks:
+                _run_pass1_chunk(c0)
 
         # Asymmetric attack/release envelope per band at block rate
         fs_blk = SAMPLE_RATE / float(_ENV_HOP)
@@ -993,7 +1005,8 @@ def vocoder(
 
         # Pass 2: overlapping-chunk LR4 carrier split + fused upsample & wet accumulation
         wet = np.ascontiguousarray(np.zeros((2, n), dtype=np.float32))
-        for c0 in range(0, n, chunk_sz):
+
+        def _run_pass2_chunk(c0: int) -> None:
             c1 = min(n, c0 + chunk_sz)
             in0 = max(0, c0 - ov)
             in1 = min(n, c1 + ov)
@@ -1022,6 +1035,15 @@ def vocoder(
                 wet,
                 c0,
             )
+
+        if len(chunks) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
+                list(pool.map(_run_pass2_chunk, chunks))
+        else:
+            for c0 in chunks:
+                _run_pass2_chunk(c0)
     else:
         sos_bp, sos_lps = _design_vocoder_filters(edges)
 
@@ -1806,6 +1828,7 @@ def _phase_vocoder_frame_shift(
     n_fft: int = 2048,
     hop_length: int = 512,
     cepstral_order: int = _DEFAULT_CEPSTRAL_ORDER,
+    crossfade_mask: np.ndarray | None = None,
 ) -> np.ndarray:
     """Shift voiced STFT frames with identity phase locking, cepstral formant preservation, and V/UV crossfades."""
     from scipy import signal
@@ -1933,9 +1956,12 @@ def _phase_vocoder_frame_shift(
     recon = recon[:n]
 
     # Smoothly crossfade between shifted wet signal and dry bypass at voiced/unvoiced boundaries.
-    v_blend = _voiced_crossfade_mask(voiced, n, hop_length, crossfade_ms=8.0).astype(
-        np.float32, copy=False
-    )
+    if crossfade_mask is not None and crossfade_mask.size == n:
+        v_blend = crossfade_mask.astype(np.float32, copy=False)
+    else:
+        v_blend = _voiced_crossfade_mask(
+            voiced, n, hop_length, crossfade_ms=8.0
+        ).astype(np.float32, copy=False)
     return ch_f32 * (np.float32(1.0) - v_blend) + recon * v_blend
 
 
@@ -2045,18 +2071,66 @@ def pitch_correct(
     shifts = np.clip(shifts, -6.0, 6.0)
     ratios = np.where(voiced, 2.0 ** (shifts / 12.0), 1.0)
 
-    wet_l = _phase_vocoder_frame_shift(
-        dry[0], ratios, voiced, n_fft=n_fft, hop_length=hop_length
-    )
+    # Compute voiced/unvoiced crossfade mask once in float32 and reuse across stereo channels.
+    shared_xfade = _voiced_crossfade_mask(
+        voiced, n, hop_length, crossfade_ms=8.0
+    ).astype(np.float32, copy=False)
+
     if np.allclose(dry[0], dry[1], rtol=0.0, atol=1e-6):
+        wet_l = _phase_vocoder_frame_shift(
+            dry[0],
+            ratios,
+            voiced,
+            n_fft=n_fft,
+            hop_length=hop_length,
+            crossfade_mask=shared_xfade,
+        )
         wet_r = wet_l
+    elif n >= 4096:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_l = pool.submit(
+                _phase_vocoder_frame_shift,
+                dry[0],
+                ratios,
+                voiced,
+                n_fft=n_fft,
+                hop_length=hop_length,
+                crossfade_mask=shared_xfade,
+            )
+            f_r = pool.submit(
+                _phase_vocoder_frame_shift,
+                dry[1],
+                ratios,
+                voiced,
+                n_fft=n_fft,
+                hop_length=hop_length,
+                crossfade_mask=shared_xfade,
+            )
+            wet_l = f_l.result()
+            wet_r = f_r.result()
     else:
+        wet_l = _phase_vocoder_frame_shift(
+            dry[0],
+            ratios,
+            voiced,
+            n_fft=n_fft,
+            hop_length=hop_length,
+            crossfade_mask=shared_xfade,
+        )
         wet_r = _phase_vocoder_frame_shift(
-            dry[1], ratios, voiced, n_fft=n_fft, hop_length=hop_length
+            dry[1],
+            ratios,
+            voiced,
+            n_fft=n_fft,
+            hop_length=hop_length,
+            crossfade_mask=shared_xfade,
         )
     wet = np.vstack([wet_l, wet_r])
 
-    return _soft_ceiling(dry * (1.0 - m) + wet * m)
+    m32 = np.float32(m)
+    return _soft_ceiling(dry * (np.float32(1.0) - m32) + wet * m32)
 
 
 def formant_shift(

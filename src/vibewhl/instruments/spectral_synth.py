@@ -1304,24 +1304,21 @@ class SpectralSynth(ExpressiveInstrumentMixin):
                     amps, noise_lvl = self._sample_frame_amps(
                         scan_v, tilt, odd_even, formant
                     )
-                    act_amps_list: list[float] = []
-                    act_ratios_list: list[float] = []
-                    act_signs_list: list[float] = []
-                    for p_i in range(self.num_partials):
-                        a = float(amps[p_i])
-                        if a < 1e-4:
-                            continue
-                        r = float(ratios[p_i])
-                        if f0 * r >= nyquist:
-                            break
-                        act_amps_list.append(a)
-                        act_ratios_list.append(r)
-                        act_signs_list.append(1.0 if (p_i & 1) == 0 else -1.0)
-
-                    if act_amps_list:
-                        act_amps = np.asarray(act_amps_list, dtype=np.float64)
-                        act_ratios = np.asarray(act_ratios_list, dtype=np.float64)
-                        act_signs = np.asarray(act_signs_list, dtype=np.float64)
+                    n_p = self.num_partials
+                    p_ratios = ratios[:n_p]
+                    p_amps = amps[:n_p]
+                    act_mask = (p_amps >= 1e-4) & ((f0 * p_ratios) < nyquist)
+                    if np.any(act_mask):
+                        act_idx = np.flatnonzero(act_mask)
+                        act_amps = np.ascontiguousarray(
+                            p_amps[act_idx], dtype=np.float64
+                        )
+                        act_ratios = np.ascontiguousarray(
+                            p_ratios[act_idx], dtype=np.float64
+                        )
+                        act_signs = np.where((act_idx & 1) == 0, 1.0, -1.0).astype(
+                            np.float64
+                        )
                         if not has_pitch_mod:
                             dphi_base = 2.0 * np.pi * f0 / float(SAMPLE_RATE)
                             const_kernel = _get_jit_kernel(_additive_bank_const_kernel)
@@ -1423,56 +1420,82 @@ class SpectralSynth(ExpressiveInstrumentMixin):
                 axis=0,
             )
 
-            # Post resonant multimode filter with filter ADSR & mod matrix
-            cut_curve = (
-                auto["cutoff_hz"][start_idx : start_idx + voice_n].astype(np.float64)
-                if "cutoff_hz" in auto
-                else np.full(voice_n, self.cutoff_hz, dtype=np.float64)
-            )
-            if abs(self.filter_env_amount) > 1e-4:
-                f_env = _adsr_envelope(
-                    note_n,
-                    voice_n,
-                    attack_s=self.filter_attack_s,
-                    decay_s=self.filter_decay_s,
-                    sustain=self.filter_sustain,
-                    release_s=self.filter_release_s,
-                ).astype(np.float64)
-                cut_curve = cut_curve * np.power(
-                    2.0, self.filter_env_amount * 4.0 * f_env
-                )
-            if "cutoff" in mods:
-                cut_curve = cut_curve * np.power(
-                    2.0, mods["cutoff"].astype(np.float64) * 3.0
-                )
-            if cc74_curve is not None:
-                cc_mult = np.power(
-                    2.0, (cc74_curve[start_idx : start_idx + voice_n] - 0.5) * 4.0
-                )
-                cut_curve = cut_curve * cc_mult
-            cut_curve = np.clip(cut_curve, 40.0, SAMPLE_RATE * 0.45)
+            # Post resonant multimode filter with static-filter SOS fast path
             res_val = (
                 float(auto["resonance"][mid_idx])
                 if "resonance" in auto
                 else self.resonance
             )
             rbj_mode = _SPECTRAL_FILTER_MODES[self.filter_mode]
-            if (
-                rbj_mode != 0
-                or float(np.min(cut_curve)) < SAMPLE_RATE * 0.42
-                or res_val > 0.8
-            ):
-                cb0, cb1, cb2, ca1, ca2 = _rbj_section_coeffs(
-                    cut_curve, rbj_mode, float(np.clip(res_val, 0.5, 10.0))
+            is_static_filter = (
+                "cutoff_hz" not in auto
+                and abs(self.filter_env_amount) <= 1e-4
+                and "cutoff" not in mods
+                and cc74_curve is None
+            )
+            if is_static_filter:
+                cut_val = float(np.clip(self.cutoff_hz, 40.0, SAMPLE_RATE * 0.45))
+                if rbj_mode != 0 or cut_val < SAMPLE_RATE * 0.42 or res_val > 0.8:
+                    cb0, cb1, cb2, ca1, ca2 = _rbj_section_coeffs(
+                        np.array([cut_val], dtype=np.float64),
+                        rbj_mode,
+                        float(np.clip(res_val, 0.5, 10.0)),
+                    )
+                    sos = np.array(
+                        [[cb0[0], cb1[0], cb2[0], 1.0, ca1[0], ca2[0]]],
+                        dtype=np.float64,
+                    )
+                    from vibewhl.core.dsp import safe_sosfilt
+
+                    seg = safe_sosfilt(
+                        sos, seg.astype(np.float64, copy=False), axis=1
+                    ).astype(np.float32)
+            else:
+                cut_curve = (
+                    auto["cutoff_hz"][start_idx : start_idx + voice_n].astype(
+                        np.float64
+                    )
+                    if "cutoff_hz" in auto
+                    else np.full(voice_n, self.cutoff_hz, dtype=np.float64)
                 )
-                coeffs = (
-                    cb0[None, :],
-                    cb1[None, :],
-                    cb2[None, :],
-                    ca1[None, :],
-                    ca2[None, :],
-                )
-                seg = _timevarying_biquad_run(seg, coeffs).astype(np.float32)
+                if abs(self.filter_env_amount) > 1e-4:
+                    f_env = _adsr_envelope(
+                        note_n,
+                        voice_n,
+                        attack_s=self.filter_attack_s,
+                        decay_s=self.filter_decay_s,
+                        sustain=self.filter_sustain,
+                        release_s=self.filter_release_s,
+                    ).astype(np.float64)
+                    cut_curve = cut_curve * np.power(
+                        2.0, self.filter_env_amount * 4.0 * f_env
+                    )
+                if "cutoff" in mods:
+                    cut_curve = cut_curve * np.power(
+                        2.0, mods["cutoff"].astype(np.float64) * 3.0
+                    )
+                if cc74_curve is not None:
+                    cc_mult = np.power(
+                        2.0, (cc74_curve[start_idx : start_idx + voice_n] - 0.5) * 4.0
+                    )
+                    cut_curve = cut_curve * cc_mult
+                cut_curve = np.clip(cut_curve, 40.0, SAMPLE_RATE * 0.45)
+                if (
+                    rbj_mode != 0
+                    or float(np.min(cut_curve)) < SAMPLE_RATE * 0.42
+                    or res_val > 0.8
+                ):
+                    cb0, cb1, cb2, ca1, ca2 = _rbj_section_coeffs(
+                        cut_curve, rbj_mode, float(np.clip(res_val, 0.5, 10.0))
+                    )
+                    coeffs = (
+                        cb0[None, :],
+                        cb1[None, :],
+                        cb2[None, :],
+                        ca1[None, :],
+                        ca2[None, :],
+                    )
+                    seg = _timevarying_biquad_run(seg, coeffs).astype(np.float32)
 
             amp_mod = mods.get("amp", mods.get("level"))
             if amp_mod is not None:

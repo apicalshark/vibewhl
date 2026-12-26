@@ -9,6 +9,7 @@ upstream code does not declare them -- never invented.
 from __future__ import annotations
 
 import inspect
+import json
 import threading
 from dataclasses import dataclass
 from typing import Any, ClassVar, get_args
@@ -38,8 +39,13 @@ _NON_PROCESSOR_CATALOG_KINDS: dict[str, str] = {
 }
 
 _CATALOG_CACHE_LOCK = threading.RLock()
-_EFFECT_CATALOG_CACHE: dict[tuple[bool, bool], dict[str, dict[str, Any]]] = {}
-_MIDI_FX_CATALOG_CACHE: dict[str, dict[str, Any]] | None = None
+_EFFECT_CATALOG_CACHE: dict[
+    tuple[bool, bool], tuple[dict[str, dict[str, Any]], str | None]
+] = {}
+_MIDI_FX_CATALOG_CACHE: tuple[dict[str, dict[str, Any]], str | None] | None = None
+_MODULATOR_CATALOG_CACHE: tuple[dict[str, dict[str, Any]], str | None] | None = None
+_EXPORT_CATALOG_CACHE: tuple[dict[str, dict[str, Any]], str | None] | None = None
+_SUBSYSTEM_CATALOG_CACHE: tuple[dict[str, dict[str, Any]], str | None] | None = None
 
 
 from vibewhl.assembly._catalog_choices import _enrich_catalog_choices
@@ -53,12 +59,42 @@ def _clone_catalog_value(val: Any) -> Any:
     return val
 
 
+def _try_serialize_catalog_json(snapshot: dict[str, dict[str, Any]]) -> str | None:
+    try:
+        raw = json.dumps(snapshot, allow_nan=False)
+        if json.loads(raw) == snapshot:
+            return raw
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _clone_snapshot(
+    snapshot: dict[str, dict[str, Any]],
+    cached_json: str | None,
+    query: str | None,
+) -> dict[str, dict[str, Any]]:
+    if query:
+        return {
+            k: _clone_catalog_value(v)
+            for k, v in snapshot.items()
+            if _matches(v, query)
+        }
+    if cached_json is not None:
+        return json.loads(cached_json)  # type: ignore[no-any-return]
+    return {k: _clone_catalog_value(v) for k, v in snapshot.items()}
+
+
 def clear_catalog_caches() -> None:
-    """Clear cached catalog snapshots for effects, MIDI FX, and instruments."""
-    global _MIDI_FX_CATALOG_CACHE
+    """Clear cached catalog snapshots for effects, MIDI FX, modulators, export, subsystems, and instruments."""
+    global _MIDI_FX_CATALOG_CACHE, _MODULATOR_CATALOG_CACHE
+    global _EXPORT_CATALOG_CACHE, _SUBSYSTEM_CATALOG_CACHE
     with _CATALOG_CACHE_LOCK:
         _EFFECT_CATALOG_CACHE.clear()
         _MIDI_FX_CATALOG_CACHE = None
+        _MODULATOR_CATALOG_CACHE = None
+        _EXPORT_CATALOG_CACHE = None
+        _SUBSYSTEM_CATALOG_CACHE = None
     from vibewhl.assembly.registry import get_instrument_registry
 
     get_instrument_registry().invalidate_catalog_cache()
@@ -253,6 +289,24 @@ def _stage_param_meta(fn: Any, desc: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _get_effect_catalog_snapshot(
+    *,
+    include_standalone: bool = False,
+    include_deprecated: bool = False,
+) -> tuple[dict[str, dict[str, Any]], str | None]:
+    cache_key = (bool(include_standalone), bool(include_deprecated))
+    with _CATALOG_CACHE_LOCK:
+        cached = _EFFECT_CATALOG_CACHE.get(cache_key)
+        if cached is None:
+            snapshot = _build_effect_catalog_snapshot(
+                include_standalone=cache_key[0],
+                include_deprecated=cache_key[1],
+            )
+            cached = (snapshot, _try_serialize_catalog_json(snapshot))
+            _EFFECT_CATALOG_CACHE[cache_key] = cached
+        return cached
+
+
 def effect_catalog(
     query: str | None = None,
     *,
@@ -260,22 +314,11 @@ def effect_catalog(
     include_deprecated: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Return structured metadata for every registered FXChain stage, studio chain builder, and standalone processor."""
-    cache_key = (bool(include_standalone), bool(include_deprecated))
-    with _CATALOG_CACHE_LOCK:
-        snapshot = _EFFECT_CATALOG_CACHE.get(cache_key)
-        if snapshot is None:
-            snapshot = _build_effect_catalog_snapshot(
-                include_standalone=cache_key[0],
-                include_deprecated=cache_key[1],
-            )
-            _EFFECT_CATALOG_CACHE[cache_key] = snapshot
-    if query:
-        return {
-            k: _clone_catalog_value(v)
-            for k, v in snapshot.items()
-            if _matches(v, query)
-        }
-    return {k: _clone_catalog_value(v) for k, v in snapshot.items()}
+    snapshot, cached_json = _get_effect_catalog_snapshot(
+        include_standalone=include_standalone,
+        include_deprecated=include_deprecated,
+    )
+    return _clone_snapshot(snapshot, cached_json, query)
 
 
 def _build_effect_catalog_snapshot(
@@ -963,21 +1006,21 @@ def _build_effect_catalog_snapshot(
     return entries
 
 
-def midi_fx_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
-    """Return structured metadata for every built-in fluent ``MidiFXChain`` stage builder."""
+def _get_midi_fx_catalog_snapshot() -> tuple[dict[str, dict[str, Any]], str | None]:
     global _MIDI_FX_CATALOG_CACHE
     with _CATALOG_CACHE_LOCK:
-        snapshot = _MIDI_FX_CATALOG_CACHE
-        if snapshot is None:
+        cached = _MIDI_FX_CATALOG_CACHE
+        if cached is None:
             snapshot = _build_midi_fx_catalog_snapshot()
-            _MIDI_FX_CATALOG_CACHE = snapshot
-    if query:
-        return {
-            k: _clone_catalog_value(v)
-            for k, v in snapshot.items()
-            if _matches(v, query)
-        }
-    return {k: _clone_catalog_value(v) for k, v in snapshot.items()}
+            cached = (snapshot, _try_serialize_catalog_json(snapshot))
+            _MIDI_FX_CATALOG_CACHE = cached
+        return cached
+
+
+def midi_fx_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
+    """Return structured metadata for every built-in fluent ``MidiFXChain`` stage builder."""
+    snapshot, cached_json = _get_midi_fx_catalog_snapshot()
+    return _clone_snapshot(snapshot, cached_json, query)
 
 
 def _build_midi_fx_catalog_snapshot() -> dict[str, dict[str, Any]]:
@@ -1380,8 +1423,24 @@ def _build_midi_fx_catalog_snapshot() -> dict[str, dict[str, Any]]:
     return entries
 
 
+def _get_modulator_catalog_snapshot() -> tuple[dict[str, dict[str, Any]], str | None]:
+    global _MODULATOR_CATALOG_CACHE
+    with _CATALOG_CACHE_LOCK:
+        cached = _MODULATOR_CATALOG_CACHE
+        if cached is None:
+            snapshot = _build_modulator_catalog_snapshot()
+            cached = (snapshot, _try_serialize_catalog_json(snapshot))
+            _MODULATOR_CATALOG_CACHE = cached
+        return cached
+
+
 def modulator_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     """Return structured metadata for every built-in modulation source class."""
+    snapshot, cached_json = _get_modulator_catalog_snapshot()
+    return _clone_snapshot(snapshot, cached_json, query)
+
+
+def _build_modulator_catalog_snapshot() -> dict[str, dict[str, Any]]:
     from vibewhl.core._modulator_registry import (
         MODULATOR_REGISTRY,
         load_modulator_class,
@@ -1400,13 +1459,27 @@ def modulator_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "description": doc[0] if doc else "",
             "import_path": f"{spec.module_path}.{cls_name}",
         }
-    if query:
-        entries = {k: v for k, v in entries.items() if _matches(v, query)}
     return entries
+
+
+def _get_export_catalog_snapshot() -> tuple[dict[str, dict[str, Any]], str | None]:
+    global _EXPORT_CATALOG_CACHE
+    with _CATALOG_CACHE_LOCK:
+        cached = _EXPORT_CATALOG_CACHE
+        if cached is None:
+            snapshot = _build_export_catalog_snapshot()
+            cached = (snapshot, _try_serialize_catalog_json(snapshot))
+            _EXPORT_CATALOG_CACHE = cached
+        return cached
 
 
 def export_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     """Return structured metadata for audio export formats, configs, metadata tags, and dithering."""
+    snapshot, cached_json = _get_export_catalog_snapshot()
+    return _clone_snapshot(snapshot, cached_json, query)
+
+
+def _build_export_catalog_snapshot() -> dict[str, dict[str, Any]]:
     from vibewhl.core._wildcards import ALLOWED_WILDCARDS
     from vibewhl.core.dither import (
         _FLOAT_SUBTYPES,
@@ -1578,8 +1651,6 @@ def export_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
         },
     }
 
-    if query:
-        entries = {k: v for k, v in entries.items() if _matches(v, query)}
     return entries
 
 
@@ -1610,8 +1681,24 @@ class SubsystemSpec:
         }
 
 
+def _get_subsystem_catalog_snapshot() -> tuple[dict[str, dict[str, Any]], str | None]:
+    global _SUBSYSTEM_CATALOG_CACHE
+    with _CATALOG_CACHE_LOCK:
+        cached = _SUBSYSTEM_CATALOG_CACHE
+        if cached is None:
+            snapshot = _build_subsystem_catalog_snapshot()
+            cached = (snapshot, _try_serialize_catalog_json(snapshot))
+            _SUBSYSTEM_CATALOG_CACHE = cached
+        return cached
+
+
 def subsystem_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     """Return structured metadata for high-level DAW subsystems and workflows."""
+    snapshot, cached_json = _get_subsystem_catalog_snapshot()
+    return _clone_snapshot(snapshot, cached_json, query)
+
+
+def _build_subsystem_catalog_snapshot() -> dict[str, dict[str, Any]]:
     from vibewhl.fx.master import DELIVERY_PRESETS
 
     specs: tuple[SubsystemSpec, ...] = (
@@ -1910,11 +1997,7 @@ def subsystem_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
         ),
     )
 
-    entries: dict[str, dict[str, Any]] = {spec.name: spec.to_entry() for spec in specs}
-
-    if query:
-        entries = {k: v for k, v in entries.items() if _matches(v, query)}
-    return entries
+    return {spec.name: spec.to_entry() for spec in specs}
 
 
 class CatalogRegistry:
@@ -2043,7 +2126,7 @@ class CatalogRegistry:
 
         if kind_norm in (None, "instrument", "instruments", "generator"):
             inst_reg = get_instrument_registry()
-            inst_cat = inst_reg.to_catalog()
+            inst_cat, _ = inst_reg._get_catalog_snapshot()
             if name in inst_cat:
                 return inst_reg.create(name, **kwargs)
             if kind_norm is not None:
@@ -2053,7 +2136,9 @@ class CatalogRegistry:
                 )
 
         if kind_norm in (None, "effect", "effects", *CATALOG_EFFECT_KINDS):
-            fx_cat = effect_catalog(include_standalone=True, include_deprecated=True)
+            fx_cat, _ = _get_effect_catalog_snapshot(
+                include_standalone=True, include_deprecated=True
+            )
             if name in fx_cat:
                 entry = fx_cat[name]
                 import_path = str(entry.get("import_path") or f"vibewhl.fx.{name}")
@@ -2080,7 +2165,7 @@ class CatalogRegistry:
                 )
 
         if kind_norm in (None, "midi_fx", "midi_fx_stage"):
-            mfx_cat = midi_fx_catalog()
+            mfx_cat, _ = _get_midi_fx_catalog_snapshot()
             if name in mfx_cat:
                 from vibewhl.core.midi_fx import MidiFXChain
 
@@ -2136,7 +2221,13 @@ def studio_catalog(
     q = query.strip().lower() if isinstance(query, str) and query.strip() else None
 
     if dom_filter in (None, "instrument"):
-        for name, meta in instrument_catalog(query=query).items():
+        from vibewhl.assembly.registry import _matches as _inst_matches
+        from vibewhl.assembly.registry import get_instrument_registry
+
+        inst_snap, _ = get_instrument_registry()._get_catalog_snapshot()
+        for name, meta in inst_snap.items():
+            if query and not _inst_matches(meta, query):
+                continue
             items.append(
                 {
                     "domain": "instrument",
@@ -2149,7 +2240,10 @@ def studio_catalog(
                 }
             )
     if dom_filter in (None, "effect"):
-        for name, meta in effect_catalog(query=query).items():
+        fx_snap, _ = _get_effect_catalog_snapshot()
+        for name, meta in fx_snap.items():
+            if query and not _matches(meta, query):
+                continue
             items.append(
                 {
                     "domain": "effect",
@@ -2161,7 +2255,10 @@ def studio_catalog(
                 }
             )
     if dom_filter in (None, "midi_fx"):
-        for name, meta in midi_fx_catalog(query=query).items():
+        mfx_snap, _ = _get_midi_fx_catalog_snapshot()
+        for name, meta in mfx_snap.items():
+            if query and not _matches(meta, query):
+                continue
             items.append(
                 {
                     "domain": "midi_fx",
@@ -2185,7 +2282,10 @@ def studio_catalog(
                 }
             )
     if dom_filter in (None, "modulator"):
-        for name, meta in modulator_catalog(query=query).items():
+        mod_snap, _ = _get_modulator_catalog_snapshot()
+        for name, meta in mod_snap.items():
+            if query and not _matches(meta, query):
+                continue
             items.append(
                 {
                     "domain": "modulator",
