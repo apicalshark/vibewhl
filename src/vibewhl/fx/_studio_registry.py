@@ -267,6 +267,24 @@ def extract_studio_fx_params(instance: Any) -> dict[str, Any]:
     return params
 
 
+def infer_studio_fx_explicit_params(
+    stage_name: str,
+    extracted_params: Mapping[str, Any],
+    *,
+    call_params: Mapping[str, Any] | None = None,
+    from_instance: bool = True,
+) -> set[str]:
+    """Infer explicitly overridden parameter keys for a studio FX stage."""
+    explicit: set[str] = set(call_params.keys()) if call_params else set()
+    if from_instance:
+        defaults = _STUDIO_FX_DEFAULTS.get(stage_name)
+        if defaults:
+            for k, v in extracted_params.items():
+                if k in defaults and defaults[k] != v:
+                    explicit.add(k)
+    return explicit
+
+
 def build_studio_fx_processor(
     stage_name: str,
     params: Mapping[str, Any],

@@ -114,6 +114,7 @@ vibewhl/
 │   │   ├── _loudness.py            # Loudness measurement (`measure_integrated_lufs_array`, `measure_true_peak_dbtp`) & ITU-R BS.1770 helpers
 │   │   ├── _m4a.py                 # Optional host ffmpeg M4A encoding/validation helpers (ADR 0012)
 │   │   ├── _midi_helpers.py        # Shared MIDI FX leaf helpers (`bjorklund_pattern`, `clamp_pitch`, `clamp_velocity`, `resolve_key`, callable processor mixins)
+│   │   ├── _modulator_registry.py  # Unified declarative registry & allowlisted serialization for all 29 built-in modulators
 │   │   ├── _rack_primitives.py     # Shared macro-mapping and zone crossfade helpers for instrument & audio effect racks
 │   │   ├── _suggestions.py         # Core fuzzy-match suggestion formatter
 │   │   ├── _tagging.py             # Pure-Python `mutagen` container tag & cover-art adapter (WAV/FLAC/MP3/OGG/AIFF/M4A)

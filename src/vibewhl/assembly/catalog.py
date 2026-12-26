@@ -1942,7 +1942,7 @@ class CatalogRegistry:
     GROUP_ENTRY_KINDS: ClassVar[dict[str, tuple[str, ...]]] = {
         "instruments": ("instrument", "generator"),
         "effects": CATALOG_EFFECT_KINDS,
-        "midi_fx": ("midi_fx_stage",),
+        "midi_fx": ("midi_fx_stage", "midi_fx_rack"),
         "export": (
             "export_format",
             "export_config",

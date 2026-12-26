@@ -332,3 +332,126 @@ class _FXChainStageOpsMixin(_FXChainMixinHost):
             )
         )
         return self
+
+
+def build_context_stage(
+    stage: FXStage,
+    *,
+    timeline: Timeline | None,
+    sidechain_trigger: AudioBuffer | None,
+) -> tuple[FXStage, AudioBuffer | None]:
+    """Return ``(effective_stage, process_kwarg_sidechain)`` with tempo/sidechain bound."""
+    from vibewhl.fx._descriptors import FX_STAGE_REGISTRY
+
+    desc = FX_STAGE_REGISTRY.get(stage.method_name or stage.name)
+    if desc is None:
+        return stage, None
+
+    bound_params: dict[str, Any] | None = None
+    process_sc: AudioBuffer | None = None
+
+    # 1. Timeline BPM binding (unless explicitly overridden by caller)
+    if (
+        timeline is not None
+        and desc.supports_tempo_context
+        and desc.tempo_param is not None
+        and desc.tempo_param not in getattr(stage, "explicit_params", ())
+    ):
+        t_param = desc.tempo_param
+        cur_bpm = stage.params.get(t_param)
+        default_bpm = desc.defaults.get(t_param)
+        if (
+            cur_bpm is None
+            or default_bpm is None
+            or abs(float(cur_bpm) - float(default_bpm)) <= 1e-6
+        ):
+            target_bpm = float(timeline.bpm)
+            bpm_bounds = desc.param_ranges.get(t_param)
+            if bpm_bounds is not None:
+                lo, hi = bpm_bounds
+                if lo is not None and target_bpm < float(lo):
+                    target_bpm = float(lo)
+                if hi is not None and target_bpm > float(hi):
+                    target_bpm = float(hi)
+            if cur_bpm is None or abs(float(cur_bpm) - target_bpm) > 1e-6:
+                bound_params = dict(stage.params)
+                bound_params[t_param] = target_bpm
+
+    # 2. Sidechain trigger binding (init_param vs process_kwarg)
+    if (
+        sidechain_trigger is not None
+        and desc.supports_sidechain_context
+        and desc.sidechain_param is not None
+    ):
+        if desc.sidechain_delivery == "process_kwarg":
+            process_sc = sidechain_trigger
+            if (
+                desc.name == "Pump3FX"
+                and "source" not in stage.explicit_params
+                and stage.params.get("source") != "audio"
+            ):
+                if bound_params is None:
+                    bound_params = dict(stage.params)
+                bound_params["source"] = "audio"
+        elif stage.params.get(desc.sidechain_param) is None:
+            if bound_params is None:
+                bound_params = dict(stage.params)
+            bound_params[desc.sidechain_param] = sidechain_trigger
+
+    if bound_params is None:
+        return stage, process_sc
+
+    processor, is_plugin = desc.build_processor(bound_params)
+    temp = FXStage(
+        processor=processor,
+        is_plugin=is_plugin,
+        name=stage.name,
+        enabled=True,
+        mix=1.0,
+        method_name=stage.method_name,
+        params=bound_params,
+        explicit_params=set(stage.explicit_params),
+    )
+    return temp, process_sc
+
+
+def build_studio_fx_stage(
+    processor: Any,
+    stage_name: str,
+    *,
+    name: str | None = None,
+    enabled: bool = True,
+    mix: float = 1.0,
+    call_params: dict[str, Any] | None = None,
+    extra_params: dict[str, Any] | None = None,
+    from_instance: bool = True,
+    stream_safe: bool = False,
+    latency_samples: int | None = None,
+) -> FXStage:
+    """Construct an ``FXStage`` for a registered studio FX instance."""
+    from vibewhl.fx._studio_registry import (
+        extract_studio_fx_params,
+        infer_studio_fx_explicit_params,
+    )
+
+    extracted = extract_studio_fx_params(processor)
+    if extra_params:
+        extracted.update(extra_params)
+    explicit_keys = infer_studio_fx_explicit_params(
+        stage_name,
+        extracted,
+        call_params=call_params if call_params is not None else extra_params,
+        from_instance=from_instance,
+    )
+    return FXStage(
+        processor=processor,
+        is_plugin=False,
+        name=name or stage_name,
+        enabled=enabled,
+        mix=mix,
+        method_name=stage_name,
+        params=extracted,
+        stream_safe=stream_safe,
+        _latency_samples=None if latency_samples is None else int(latency_samples),
+        explicit_params=explicit_keys,
+    )

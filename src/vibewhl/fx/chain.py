@@ -56,7 +56,7 @@ from vibewhl.fx._stage_meta import (
     _PLUGIN_ATTR_MAP,
     ParallelFX,
 )
-from vibewhl.fx._stage_ops import _FXChainStageOpsMixin
+from vibewhl.fx._stage_ops import _FXChainStageOpsMixin, build_studio_fx_stage
 from vibewhl.fx._studio_registry import (
     build_studio_fx_processor,
     check_non_processor_analyzer,
@@ -293,24 +293,15 @@ class FXChain(
             if effective_stage_mix is None
             else float(np.clip(float(effective_stage_mix), 0.0, 1.0))
         )
-        extracted_params = extract_studio_fx_params(processor)
-        explicit_keys: set[str] = set(call_params.keys())
-        if not isinstance(fx, (str, type)):
-            stage_desc = FX_STAGE_REGISTRY.get(stage_name)
-            if stage_desc is not None:
-                for k, v in extracted_params.items():
-                    if k in stage_desc.defaults and stage_desc.defaults[k] != v:
-                        explicit_keys.add(k)
         self._stages.append(
-            FXStage(
-                processor=processor,
-                is_plugin=False,
-                name=name or stage_name,
+            build_studio_fx_stage(
+                processor,
+                stage_name,
+                name=name,
                 enabled=enabled,
                 mix=slot_mix,
-                method_name=stage_name,
-                params=extracted_params,
-                explicit_params=explicit_keys,
+                call_params=call_params,
+                from_instance=not isinstance(fx, (str, type)),
             )
         )
         return self
@@ -327,27 +318,9 @@ class FXChain(
         check_non_processor_analyzer(processor)
         studio_stage = resolve_studio_fx_stage_name(processor)
         if studio_stage is not None and not isinstance(processor, (str, type)):
-            extracted = extract_studio_fx_params(processor)
-            desc = FX_STAGE_REGISTRY.get(studio_stage)
-            explicit_keys = (
-                {
-                    k
-                    for k, v in extracted.items()
-                    if k in desc.defaults and desc.defaults[k] != v
-                }
-                if desc is not None
-                else set()
-            )
             self._stages.append(
-                FXStage(
-                    processor=processor,
-                    is_plugin=False,
-                    name=name or studio_stage,
-                    enabled=enabled,
-                    mix=mix,
-                    method_name=studio_stage,
-                    params=extracted,
-                    explicit_params=explicit_keys,
+                build_studio_fx_stage(
+                    processor, studio_stage, name=name, enabled=enabled, mix=mix
                 )
             )
             return self
@@ -419,29 +392,16 @@ class FXChain(
             )
         studio_stage = resolve_studio_fx_stage_name(fn)
         if studio_stage is not None and not isinstance(fn, (str, type)):
-            stage_params = extract_studio_fx_params(fn)
-            explicit_keys = set(params.keys()) if params else set()
-            if params:
-                stage_params.update(params)
-            desc = FX_STAGE_REGISTRY.get(studio_stage)
-            if desc is not None:
-                for k, v in stage_params.items():
-                    if k in desc.defaults and desc.defaults[k] != v:
-                        explicit_keys.add(k)
             self._stages.append(
-                FXStage(
-                    processor=fn,
-                    is_plugin=False,
-                    name=name or studio_stage,
+                build_studio_fx_stage(
+                    fn,
+                    studio_stage,
+                    name=name,
                     enabled=enabled,
                     mix=mix,
-                    method_name=studio_stage,
-                    params=stage_params,
+                    extra_params=params,
                     stream_safe=stream_safe,
-                    _latency_samples=None
-                    if latency_samples is None
-                    else int(latency_samples),
-                    explicit_params=explicit_keys,
+                    latency_samples=latency_samples,
                 )
             )
             return self

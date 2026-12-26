@@ -613,3 +613,35 @@ def _pb_stage_tail(stage: FXStage, *, reset: bool) -> tuple[int, bool]:
         return samps, samps > 0
     samps = round(nat_sec * SAMPLE_RATE)
     return samps, samps > 0
+
+
+def clamp_param_curve(
+    arr: np.ndarray,
+    desc: Any,
+    param: str,
+    raw_param: Any,
+    *,
+    was_f32: bool = False,
+) -> np.ndarray:
+    """Clamp a modulated float64 parameter curve to descriptor ``param_ranges``."""
+    if desc is None:
+        return arr
+    bounds = desc.param_ranges.get(param) or desc.param_ranges.get(str(raw_param))
+    if bounds is None:
+        return arr
+    lo, hi = bounds
+    if was_f32:
+        arr = arr.copy()
+        if lo is not None:
+            lo_f = float(lo)
+            tol_lo = max(1e-6, abs(lo_f) * 1e-5)
+            arr = np.where(np.abs(arr - lo_f) <= tol_lo, lo_f, arr)
+        if hi is not None:
+            hi_f = float(hi)
+            tol_hi = max(1e-6, abs(hi_f) * 1e-5)
+            arr = np.where(np.abs(arr - hi_f) <= tol_hi, hi_f, arr)
+    if lo is not None:
+        arr = np.maximum(arr, float(lo))
+    if hi is not None:
+        arr = np.minimum(arr, float(hi))
+    return arr

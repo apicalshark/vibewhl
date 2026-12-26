@@ -50,79 +50,11 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         sidechain_trigger: AudioBuffer | None,
     ) -> tuple[FXStage, AudioBuffer | None]:
         """Return ``(effective_stage, process_kwarg_sidechain)`` with tempo/sidechain bound."""
-        desc = FX_STAGE_REGISTRY.get(stage.method_name or stage.name)
-        if desc is None:
-            return stage, None
+        from vibewhl.fx._stage_ops import build_context_stage
 
-        bound_params: dict[str, Any] | None = None
-        process_sc: AudioBuffer | None = None
-
-        # 1. Timeline BPM binding (unless explicitly overridden by caller)
-        if (
-            timeline is not None
-            and desc.supports_tempo_context
-            and desc.tempo_param is not None
-            and desc.tempo_param not in getattr(stage, "explicit_params", ())
-        ):
-            t_param = desc.tempo_param
-            cur_bpm = stage.params.get(t_param)
-            default_bpm = desc.defaults.get(t_param)
-            # Also respect explicit overrides passed via core fluent methods
-            if (
-                cur_bpm is None
-                or default_bpm is None
-                or abs(float(cur_bpm) - float(default_bpm)) <= 1e-6
-            ):
-                target_bpm = float(timeline.bpm)
-                bpm_bounds = desc.param_ranges.get(t_param)
-                if bpm_bounds is not None:
-                    lo, hi = bpm_bounds
-                    if lo is not None and target_bpm < float(lo):
-                        target_bpm = float(lo)
-                    if hi is not None and target_bpm > float(hi):
-                        target_bpm = float(hi)
-                if cur_bpm is None or abs(float(cur_bpm) - target_bpm) > 1e-6:
-                    bound_params = dict(stage.params)
-                    bound_params[t_param] = target_bpm
-
-        # 2. Sidechain trigger binding (init_param vs process_kwarg)
-        if (
-            sidechain_trigger is not None
-            and desc.supports_sidechain_context
-            and desc.sidechain_param is not None
-        ):
-            if desc.sidechain_delivery == "process_kwarg":
-                process_sc = sidechain_trigger
-                # For Pump3FX, automatically switch source="audio" when sidechain is routed
-                # unless the caller explicitly chose another source mode.
-                if (
-                    desc.name == "Pump3FX"
-                    and "source" not in stage.explicit_params
-                    and stage.params.get("source") != "audio"
-                ):
-                    if bound_params is None:
-                        bound_params = dict(stage.params)
-                    bound_params["source"] = "audio"
-            elif stage.params.get(desc.sidechain_param) is None:
-                if bound_params is None:
-                    bound_params = dict(stage.params)
-                bound_params[desc.sidechain_param] = sidechain_trigger
-
-        if bound_params is None:
-            return stage, process_sc
-
-        processor, is_plugin = desc.build_processor(bound_params)
-        temp = FXStage(
-            processor=processor,
-            is_plugin=is_plugin,
-            name=stage.name,
-            enabled=True,
-            mix=1.0,
-            method_name=stage.method_name,
-            params=bound_params,
-            explicit_params=set(stage.explicit_params),
+        return build_context_stage(
+            stage, timeline=timeline, sidechain_trigger=sidechain_trigger
         )
-        return temp, process_sc
 
     def _process_stage(
         self,
@@ -238,26 +170,9 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
             if w_idx is not None:
                 parallel_weight_curves[w_idx] = arr
                 continue
-            if desc is not None:
-                bounds = desc.param_ranges.get(param) or desc.param_ranges.get(
-                    str(raw_param)
-                )
-                if bounds is not None:
-                    lo, hi = bounds
-                    if was_f32:
-                        arr = arr.copy()
-                        if lo is not None:
-                            lo_f = float(lo)
-                            tol_lo = max(1e-6, abs(lo_f) * 1e-5)
-                            arr = np.where(np.abs(arr - lo_f) <= tol_lo, lo_f, arr)
-                        if hi is not None:
-                            hi_f = float(hi)
-                            tol_hi = max(1e-6, abs(hi_f) * 1e-5)
-                            arr = np.where(np.abs(arr - hi_f) <= tol_hi, hi_f, arr)
-                    if lo is not None:
-                        arr = np.maximum(arr, float(lo))
-                    if hi is not None:
-                        arr = np.minimum(arr, float(hi))
+            from vibewhl.fx._mod_fastpath import clamp_param_curve
+
+            arr = clamp_param_curve(arr, desc, param, raw_param, was_f32=was_f32)
             if float(np.ptp(arr)) < 1e-9:
                 const_overrides[param] = float(arr[0])
             else:

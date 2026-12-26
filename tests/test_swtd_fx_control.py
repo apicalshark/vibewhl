@@ -257,7 +257,9 @@ def test_swtd_fx_validation_errors() -> None:
 def test_t0x1c_sequencer_and_midi_fx_chain() -> None:
     """T0x1cSequencer generates deterministic patterns and wires into MidiFXChain & catalog."""
     cat = midi_fx_catalog()
-    assert len(cat) == 58
+    stage_entries = {k: v for k, v in cat.items() if v.get("kind") == "midi_fx_stage"}
+    assert len(stage_entries) == 58
+    assert "MidiFXRack" in cat
     assert "t0x1c" in cat
 
     for mode in ("mono", "chord", "poly", "drum", "euclid"):
