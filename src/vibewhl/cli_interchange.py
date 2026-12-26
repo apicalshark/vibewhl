@@ -3,12 +3,14 @@
 Registers flat commands on the root Typer ``app`` via
 :func:`register_interchange_commands`:
 
-- ``convert`` (audio WAV/FLAC/MP3/OGG/AIFF/M4A & symbolic MIDI/MusicXML/MXL/ABC/LilyPond/MuseScore)
-- ``master`` (wraps ``master_bus`` + ``DELIVERY_PRESETS``)
+- ``convert`` (audio WAV/FLAC/MP3/OGG/OPUS/AIFF/M4A/RF64/W64 & symbolic MIDI/MusicXML/MXL/ABC/LilyPond/MuseScore)
+- ``master`` (wraps ``master_bus`` + ``DELIVERY_PRESETS`` + optional reference Match EQ)
 - ``transcribe`` (wraps ``audio_to_midi``)
 - ``import-midi``, ``export-midi``
 - ``import-score``, ``export-score``
 - ``import-rpp``, ``export-rpp``
+- ``import-cues``, ``export-cues``
+- ``inspect``, ``validate``, ``restore``, ``tag``
 """
 
 from __future__ import annotations
@@ -23,24 +25,28 @@ import typer
 from vibewhl.core.errors import AssetNotFoundError
 
 _AUDIO_EXTS: frozenset[str] = frozenset(
-    {".wav", ".flac", ".mp3", ".ogg", ".aiff", ".aif", ".m4a"}
+    {".wav", ".flac", ".mp3", ".ogg", ".opus", ".aiff", ".aif", ".m4a", ".rf64", ".w64"}
 )
 _AUDIO_EXT_TO_FORMAT: dict[str, str] = {
     ".wav": "wav",
     ".flac": "flac",
     ".mp3": "mp3",
     ".ogg": "ogg",
+    ".opus": "opus",
     ".aiff": "aiff",
     ".aif": "aiff",
     ".m4a": "m4a",
+    ".rf64": "rf64",
+    ".w64": "w64",
 }
 _MIDI_EXTS: frozenset[str] = frozenset({".mid", ".midi"})
 _SCORE_IN_EXTS: frozenset[str] = frozenset(
     {".musicxml", ".xml", ".mxl", ".abc", ".ly", ".mscz", ".mscx"}
 )
 _SCORE_OUT_EXTS: frozenset[str] = frozenset(
-    {".musicxml", ".xml", ".mxl", ".abc", ".ly"}
+    {".musicxml", ".xml", ".mxl", ".abc", ".ly", ".mscz", ".mscx"}
 )
+_CUE_EXTS: frozenset[str] = frozenset({".csv", ".edl", ".fcpxml", ".srt", ".vtt"})
 _SYMBOLIC_IN_EXTS: frozenset[str] = _MIDI_EXTS | _SCORE_IN_EXTS
 _SYMBOLIC_OUT_EXTS: frozenset[str] = _MIDI_EXTS | _SCORE_OUT_EXTS
 
@@ -88,7 +94,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
         source: Annotated[
             Path,
             typer.Argument(
-                help="Input audio (.wav/.flac/.mp3/.ogg/.aiff/.m4a) or symbolic (.mid/.musicxml/.mxl/.abc/.ly/.mscz/.mscx) file."
+                help="Input audio (.wav/.flac/.mp3/.ogg/.opus/.aiff/.m4a/.rf64/.w64) or symbolic (.mid/.musicxml/.mxl/.abc/.ly/.mscz/.mscx) file."
             ),
         ],
         output: Annotated[
@@ -135,7 +141,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             ),
         ] = False,
     ) -> None:
-        """Convert audio files across WAV/FLAC/MP3/OGG/AIFF/M4A or symbolic files across MIDI and score formats."""
+        """Convert audio files across WAV/FLAC/MP3/OGG/OPUS/AIFF/M4A/RF64/W64 or symbolic files across MIDI and score formats."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
         if not source.exists():
             raise AssetNotFoundError(
@@ -245,7 +251,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
 
         raise cli.CLIInvalidArgumentError(
             f"Unsupported conversion from '{src_ext}' to '{dst_ext}'. "
-            "Provide matching audio formats (.wav/.flac/.mp3/.ogg/.aiff/.m4a) "
+            "Provide matching audio formats (.wav/.flac/.mp3/.ogg/.opus/.aiff/.m4a/.rf64/.w64) "
             "or symbolic formats (.mid/.musicxml/.mxl/.abc/.ly/.mscz/.mscx)."
         )
 
@@ -261,7 +267,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             typer.Option(
                 "--preset",
                 "-p",
-                help="Delivery preset name from DELIVERY_PRESETS (e.g. spotify, apple_music, club, broadcast).",
+                help="Delivery preset name from DELIVERY_PRESETS (e.g. spotify, apple_music, club, ebu_r128, atsc_a85).",
             ),
         ] = None,
         target_lufs: Annotated[
@@ -281,6 +287,20 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             str | None,
             typer.Option("--look", help="Optional master look preset name."),
         ] = None,
+        reference: Annotated[
+            Path | None,
+            typer.Option(
+                "--reference",
+                help="Optional reference audio file for tonal balance Match EQ before mastering.",
+            ),
+        ] = None,
+        match_amount: Annotated[
+            float,
+            typer.Option(
+                "--match-amount",
+                help="Match EQ blend strength in [0.0, 1.0] when --reference is provided.",
+            ),
+        ] = 0.5,
         dry_run: Annotated[
             bool,
             typer.Option(
@@ -312,6 +332,14 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
         if not source.exists():
             raise AssetNotFoundError(
                 f"Source file not found: {source}", path=str(source)
+            )
+        if reference is not None and not reference.exists():
+            raise AssetNotFoundError(
+                f"Reference file not found: {reference}", path=str(reference)
+            )
+        if not (0.0 <= float(match_amount) <= 1.0):
+            raise cli.CLIInvalidArgumentError(
+                f"--match-amount must be in [0.0, 1.0]; got {match_amount!r}."
             )
         _guard_overwrite(cli, output, force=force, dry_run=dry_run)
 
@@ -345,12 +373,20 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 "look": look,
                 "would_overwrite": output.exists(),
             }
+            if reference is not None:
+                payload["reference"] = str(reference)
+                payload["match_amount"] = float(match_amount)
             if use_json:
                 cli._emit_json(payload)
             else:
+                ref_note = (
+                    f", reference={reference} (match={float(match_amount):.2f})"
+                    if reference is not None
+                    else ""
+                )
                 typer.echo(
                     f"[dry-run] Would master {source} -> {output} "
-                    f"(target={resolved_lufs:.1f} LUFS, ceiling={resolved_ceil:.1f} dBTP)"
+                    f"(target={resolved_lufs:.1f} LUFS, ceiling={resolved_ceil:.1f} dBTP{ref_note})"
                 )
             return
 
@@ -358,6 +394,11 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
         from vibewhl.core.stream import read_audio_file
 
         buf = read_audio_file(source)
+        if reference is not None:
+            from vibewhl.fx.linear_eq import match_eq
+
+            ref_buf = read_audio_file(reference)
+            buf = match_eq(buf, reference=ref_buf, amount=float(match_amount))
         mastered = master_bus(
             buf,
             target_lufs=resolved_lufs,
@@ -378,6 +419,9 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             "peak_dbfs": round(float(mastered.peak_dbfs()), 2),
             "duration_sec": round(float(mastered.duration_seconds), 4),
         }
+        if reference is not None:
+            payload["reference"] = str(reference)
+            payload["match_amount"] = float(match_amount)
         if use_json:
             cli._emit_json(payload)
         else:
@@ -809,7 +853,9 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
         ],
         output: Annotated[
             Path,
-            typer.Argument(help="Destination score path (.musicxml/.mxl/.abc/.ly)."),
+            typer.Argument(
+                help="Destination score path (.musicxml/.mxl/.abc/.ly/.mscz/.mscx)."
+            ),
         ],
         dry_run: Annotated[
             bool,
@@ -834,7 +880,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             ),
         ] = False,
     ) -> None:
-        """Export a Session script, MIDI file, or score to MusicXML, MXL, ABC, or LilyPond."""
+        """Export a Session script, MIDI file, or score to MusicXML, MXL, ABC, LilyPond, or MuseScore."""
         from vibewhl.core.midi_io import import_midi
         from vibewhl.core.score_io import ScoreData, export_score, import_score
 
@@ -1074,3 +1120,676 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 f"{len(session.tracks)} track(s), {len(session.buses)} bus(es))"
             )
             typer.echo(report.summary())
+
+    @app.command("export-cues")
+    def export_cues_cmd(
+        ctx: typer.Context,
+        source: Annotated[
+            Path,
+            typer.Argument(
+                help="Path to a Session script (.py) or timeline cue file (.csv/.edl/.fcpxml/.srt/.vtt)."
+            ),
+        ],
+        output: Annotated[
+            Path,
+            typer.Argument(help="Destination cue file (.csv/.edl/.fcpxml/.srt/.vtt)."),
+        ],
+        fmt: Annotated[
+            str | None,
+            typer.Option(
+                "--format",
+                help="Explicit cue format override (csv, edl, fcpxml, srt, vtt).",
+            ),
+        ] = None,
+        fps: Annotated[
+            float,
+            typer.Option(
+                "--fps",
+                help="Frame rate for EDL/FCPXML timecode formatting (default 24.0).",
+            ),
+        ] = 24.0,
+        dry_run: Annotated[
+            bool,
+            typer.Option(
+                "--dry-run", help="Validate inputs without writing the cue file."
+            ),
+        ] = False,
+        force: Annotated[
+            bool,
+            typer.Option(
+                "-f", "--force", help="Overwrite existing output file if present."
+            ),
+        ] = False,
+        json_out: Annotated[
+            bool,
+            typer.Option("--json", help="Print structured JSON output."),
+        ] = False,
+        compact: Annotated[
+            bool,
+            typer.Option(
+                "--compact", help="Emit single-line compact JSON without indentation."
+            ),
+        ] = False,
+    ) -> None:
+        """Export Session markers and sections (or convert cues) to CSV, CMX3600 EDL, FCPXML, SRT, or WebVTT."""
+        from vibewhl.core.timeline_interchange import (
+            TIMELINE_CUE_FORMATS,
+            cues_from_lanes,
+            export_timeline_cues,
+            import_timeline_cues,
+        )
+
+        use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
+        state = cli._get_cli_state(ctx)
+        debug_active = state.debug or cli._env_debug_enabled()
+        if not source.exists():
+            raise AssetNotFoundError(
+                f"Source file not found: {source}", path=str(source)
+            )
+        if fmt is not None and fmt.strip().lower() not in TIMELINE_CUE_FORMATS:
+            valid = ", ".join(sorted(TIMELINE_CUE_FORMATS))
+            raise cli.CLIInvalidArgumentError(
+                f"Unsupported cue format '{fmt}'. Expected one of: {valid}"
+            )
+        if fmt is None and output.suffix.lower() not in _CUE_EXTS:
+            raise cli.CLIInvalidArgumentError(
+                f"Unsupported cue output extension '{output.suffix}'. "
+                f"Expected one of: {', '.join(sorted(_CUE_EXTS))}"
+            )
+        _guard_overwrite(cli, output, force=force, dry_run=dry_run)
+
+        captured_stdout = ""
+        report_obj: Any = None
+        if source.suffix.lower() in _CUE_EXTS:
+            cues, _ = import_timeline_cues(source, fps=fps)
+            if not dry_run:
+                output.parent.mkdir(parents=True, exist_ok=True)
+                report_obj = export_timeline_cues(
+                    cues, output, format=fmt, fps=fps, title=source.stem
+                )
+        else:
+            session, captured_stdout = cli._load_session_from_script_with_stdout(
+                source, capture_stdout=use_json, debug=debug_active
+            )
+            cues = cues_from_lanes(
+                session.timeline,
+                markers=session.playlist.markers,
+                sections=session.playlist.sections,
+            )
+            if not dry_run:
+                output.parent.mkdir(parents=True, exist_ok=True)
+                report_obj = session.export_cues(output, format=fmt, fps=fps)
+
+        payload: dict[str, Any] = {
+            "source": str(source),
+            "output": str(output),
+            "format": (
+                fmt.strip().lower() if fmt else output.suffix.lstrip(".").lower()
+            ),
+            "cue_count": len(cues),
+            "fps": float(fps),
+            "dry_run": dry_run,
+        }
+        if report_obj is not None:
+            payload["report"] = cli._serialize_interchange_report(report_obj)
+        if use_json:
+            if captured_stdout:
+                sys.stderr.write(captured_stdout)
+            cli._emit_json(payload)
+        else:
+            prefix = "[dry-run] Would export" if dry_run else "Exported"
+            typer.echo(f"{prefix} {len(cues)} cue(s) -> {output}")
+
+    @app.command("import-cues")
+    def import_cues_cmd(
+        ctx: typer.Context,
+        source: Annotated[
+            Path,
+            typer.Argument(
+                help="Path to a timeline cue file (.csv/.edl/.fcpxml/.srt/.vtt)."
+            ),
+        ],
+        output: Annotated[
+            Path | None,
+            typer.Option(
+                "-o", "--output", help="Optional path to write parsed cues JSON."
+            ),
+        ] = None,
+        fmt: Annotated[
+            str | None,
+            typer.Option(
+                "--format",
+                help="Explicit cue format override (csv, edl, fcpxml, srt, vtt).",
+            ),
+        ] = None,
+        fps: Annotated[
+            float,
+            typer.Option(
+                "--fps",
+                help="Frame rate for EDL/FCPXML timecode parsing (default 24.0).",
+            ),
+        ] = 24.0,
+        dry_run: Annotated[
+            bool,
+            typer.Option("--dry-run", help="Parse cues without writing output JSON."),
+        ] = False,
+        force: Annotated[
+            bool,
+            typer.Option(
+                "-f", "--force", help="Overwrite existing output file if present."
+            ),
+        ] = False,
+        json_out: Annotated[
+            bool,
+            typer.Option("--json", help="Print structured JSON output."),
+        ] = False,
+        compact: Annotated[
+            bool,
+            typer.Option(
+                "--compact", help="Emit single-line compact JSON without indentation."
+            ),
+        ] = False,
+    ) -> None:
+        """Import timeline cues from CSV, CMX3600 EDL, FCPXML, SRT, or WebVTT."""
+        from vibewhl.core.timeline_interchange import import_timeline_cues
+
+        use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
+        if not source.exists():
+            raise AssetNotFoundError(f"Cue file not found: {source}", path=str(source))
+        if output is not None:
+            _guard_overwrite(cli, output, force=force, dry_run=dry_run)
+
+        cues, report = import_timeline_cues(source, format=fmt, fps=fps)
+        cues_payload = [
+            {
+                "label": c.label,
+                "start_seconds": round(float(c.start_seconds), 6),
+                "end_seconds": (
+                    round(float(c.end_seconds), 6)
+                    if c.end_seconds is not None
+                    else None
+                ),
+                "kind": c.kind,
+                "color": c.color,
+                "notes": c.notes,
+                "track": c.track,
+            }
+            for c in cues
+        ]
+        payload: dict[str, Any] = {
+            "source": str(source),
+            "cue_count": len(cues),
+            "cues": cues_payload,
+            "report": cli._serialize_interchange_report(report),
+            "dry_run": dry_run,
+        }
+        if not dry_run and output is not None:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            payload["output"] = str(output)
+        if use_json:
+            cli._emit_json(payload)
+        else:
+            typer.echo(f"Imported {len(cues)} cue(s) from {source}")
+            if not report.is_lossless:
+                typer.echo(report.summary())
+
+    @app.command("inspect")
+    def inspect_cmd(
+        ctx: typer.Context,
+        source: Annotated[
+            Path,
+            typer.Argument(help="Path to a Session script (.py) to inspect."),
+        ],
+        sections: Annotated[
+            list[str] | None,
+            typer.Option(
+                "--section",
+                help="Optional inspection section(s) to include (repeatable).",
+            ),
+        ] = None,
+        tracks: Annotated[
+            list[str] | None,
+            typer.Option(
+                "--track",
+                help="Optional track name(s) to include (repeatable).",
+            ),
+        ] = None,
+        buses: Annotated[
+            list[str] | None,
+            typer.Option(
+                "--bus",
+                help="Optional bus name(s) to include (repeatable).",
+            ),
+        ] = None,
+        summary: Annotated[
+            bool,
+            typer.Option(
+                "--summary",
+                help="Emit compact Session inspection view.",
+            ),
+        ] = False,
+        include_targets: Annotated[
+            bool,
+            typer.Option(
+                "--include-targets",
+                help="Include automatable parameter targets in inspection output.",
+            ),
+        ] = False,
+        json_out: Annotated[
+            bool,
+            typer.Option("--json", help="Print structured JSON output."),
+        ] = False,
+        compact: Annotated[
+            bool,
+            typer.Option(
+                "--compact", help="Emit single-line compact JSON without indentation."
+            ),
+        ] = False,
+    ) -> None:
+        """Inspect a vibewhl Session script without rendering audio."""
+        use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
+        state = cli._get_cli_state(ctx)
+        debug_active = state.debug or cli._env_debug_enabled()
+        if not source.exists():
+            raise AssetNotFoundError(
+                f"Session script not found: {source}", path=str(source)
+            )
+        session, captured_stdout = cli._load_session_from_script_with_stdout(
+            source, capture_stdout=use_json, debug=debug_active
+        )
+        data = session.inspect(
+            include_targets=include_targets,
+            sections=sections,
+            tracks=tracks,
+            buses=buses,
+            compact=summary,
+        )
+        if use_json:
+            if captured_stdout:
+                sys.stderr.write(captured_stdout)
+            cli._emit_json(data)
+        else:
+            if sections or tracks or buses or summary or include_targets:
+                typer.echo(json.dumps(data, indent=2, default=str))
+            else:
+                typer.echo(session.inspect_text())
+
+    @app.command("validate")
+    def validate_cmd(
+        ctx: typer.Context,
+        source: Annotated[
+            Path,
+            typer.Argument(
+                help="Path to a Session script (.py) to preflight-validate."
+            ),
+        ],
+        strict: Annotated[
+            bool,
+            typer.Option(
+                "--strict",
+                help="Fail with non-zero exit code on validation warnings as well as errors.",
+            ),
+        ] = False,
+        json_out: Annotated[
+            bool,
+            typer.Option("--json", help="Print structured JSON output."),
+        ] = False,
+        compact: Annotated[
+            bool,
+            typer.Option(
+                "--compact", help="Emit single-line compact JSON without indentation."
+            ),
+        ] = False,
+    ) -> None:
+        """Preflight-validate a vibewhl Session script without compiling DSP or writing files."""
+        use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
+        state = cli._get_cli_state(ctx)
+        debug_active = state.debug or cli._env_debug_enabled()
+        if not source.exists():
+            raise AssetNotFoundError(
+                f"Session script not found: {source}", path=str(source)
+            )
+        session, captured_stdout = cli._load_session_from_script_with_stdout(
+            source, capture_stdout=use_json, debug=debug_active
+        )
+        report = session.validate()
+        errors = [
+            {
+                "code": i.code,
+                "location": i.location,
+                "message": i.message,
+                "hint": i.hint,
+            }
+            for i in report.errors
+        ]
+        warnings_list = [
+            {
+                "code": i.code,
+                "location": i.location,
+                "message": i.message,
+                "hint": i.hint,
+            }
+            for i in report.warnings
+        ]
+        passed = bool(report.ok) and (not strict or len(warnings_list) == 0)
+        payload: dict[str, Any] = {
+            "source": str(source),
+            "ok": passed,
+            "strict": strict,
+            "error_count": len(errors),
+            "warning_count": len(warnings_list),
+            "errors": errors,
+            "warnings": warnings_list,
+        }
+        if use_json:
+            if captured_stdout:
+                sys.stderr.write(captured_stdout)
+            cli._emit_json(payload)
+        else:
+            status = "OK" if passed else "FAILED"
+            typer.echo(
+                f"Validation {status}: {source} "
+                f"({len(errors)} error(s), {len(warnings_list)} warning(s))"
+            )
+            for item in errors:
+                typer.echo(f"  [ERROR] {item['location']}: {item['message']}")
+            for item in warnings_list:
+                typer.echo(f"  [WARN]  {item['location']}: {item['message']}")
+        if not passed:
+            raise typer.Exit(code=1)
+
+    @app.command("restore")
+    def restore_cmd(
+        ctx: typer.Context,
+        source: Annotated[Path, typer.Argument(help="Input audio file to restore.")],
+        output: Annotated[
+            Path, typer.Argument(help="Destination restored audio file.")
+        ],
+        mode: Annotated[
+            str,
+            typer.Option(
+                "--mode",
+                "-m",
+                help="Restoration processor or comma-separated chain: denoise, de_hum, de_click, de_reverb, de_plosive, de_clip, de_breath.",
+            ),
+        ] = "denoise",
+        reduction_db: Annotated[
+            float,
+            typer.Option(
+                "--reduction-db",
+                help="Noise reduction depth in dB for denoise mode (default 12.0).",
+            ),
+        ] = 12.0,
+        hum_hz: Annotated[
+            float,
+            typer.Option(
+                "--hum-hz",
+                help="Mains hum fundamental in Hz for de_hum mode (50.0 or 60.0).",
+            ),
+        ] = 60.0,
+        mix: Annotated[
+            float,
+            typer.Option(
+                "--mix",
+                help="Dry/wet blend in [0.0, 1.0] (default 1.0).",
+            ),
+        ] = 1.0,
+        dry_run: Annotated[
+            bool,
+            typer.Option(
+                "--dry-run", help="Validate restoration options without writing output."
+            ),
+        ] = False,
+        force: Annotated[
+            bool,
+            typer.Option(
+                "-f", "--force", help="Overwrite existing output file if present."
+            ),
+        ] = False,
+        json_out: Annotated[
+            bool,
+            typer.Option("--json", help="Print structured JSON output."),
+        ] = False,
+        compact: Annotated[
+            bool,
+            typer.Option(
+                "--compact", help="Emit single-line compact JSON without indentation."
+            ),
+        ] = False,
+    ) -> None:
+        """Apply pure-Python audio restoration DSP stages to an audio file."""
+        use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
+        if not source.exists():
+            raise AssetNotFoundError(
+                f"Source file not found: {source}", path=str(source)
+            )
+        if not (0.0 <= float(mix) <= 1.0):
+            raise cli.CLIInvalidArgumentError(
+                f"--mix must be in [0.0, 1.0]; got {mix!r}."
+            )
+        valid_modes = {
+            "denoise",
+            "de_hum",
+            "de_click",
+            "de_reverb",
+            "de_plosive",
+            "de_clip",
+            "de_breath",
+        }
+        stages = [s.strip().lower() for s in mode.split(",") if s.strip()]
+        if not stages or any(s not in valid_modes for s in stages):
+            raise cli.CLIInvalidArgumentError(
+                f"Unknown restoration mode '{mode}'. "
+                f"Expected comma-separated stages from: {', '.join(sorted(valid_modes))}"
+            )
+        _guard_overwrite(cli, output, force=force, dry_run=dry_run)
+
+        if dry_run:
+            payload: dict[str, Any] = {
+                "dry_run": True,
+                "source": str(source),
+                "output": str(output),
+                "stages": stages,
+                "mix": float(mix),
+                "would_overwrite": output.exists(),
+            }
+            if use_json:
+                cli._emit_json(payload)
+            else:
+                typer.echo(
+                    f"[dry-run] Would restore {source} -> {output} ({', '.join(stages)})"
+                )
+            return
+
+        from vibewhl.core.export import ExportConfig, export_buffer
+        from vibewhl.core.stream import read_audio_file
+        from vibewhl.fx import restoration as _rest
+
+        buf = read_audio_file(source)
+        for stage in stages:
+            if stage == "denoise":
+                buf = _rest.spectral_denoise(
+                    buf, reduction_db=float(reduction_db), mix=float(mix)
+                )
+            elif stage == "de_hum":
+                buf = _rest.de_hum(buf, base_hz=float(hum_hz), mix=float(mix))
+            elif stage == "de_click":
+                buf = _rest.de_click(buf, mix=float(mix))
+            elif stage == "de_reverb":
+                buf = _rest.de_reverb(buf, mix=float(mix))
+            elif stage == "de_plosive":
+                buf = _rest.de_plosive(buf, mix=float(mix))
+            elif stage == "de_clip":
+                buf = _rest.de_clip(buf, mix=float(mix))
+            elif stage == "de_breath":
+                buf = _rest.de_breath(buf, mix=float(mix))
+
+        output.parent.mkdir(parents=True, exist_ok=True)
+        target_fmt = _AUDIO_EXT_TO_FORMAT.get(output.suffix.lower(), "wav")
+        export_buffer(buf, output, config=ExportConfig(format=target_fmt))
+        payload = {
+            "source": str(source),
+            "output": str(output),
+            "stages": stages,
+            "peak_dbfs": round(float(buf.peak_dbfs()), 2),
+            "duration_sec": round(float(buf.duration_seconds), 4),
+        }
+        if use_json:
+            cli._emit_json(payload)
+        else:
+            typer.echo(f"Restored {source} -> {output} ({', '.join(stages)})")
+
+    @app.command("tag")
+    def tag_cmd(
+        ctx: typer.Context,
+        source: Annotated[
+            Path,
+            typer.Argument(
+                help="Audio file (.wav/.flac/.mp3/.ogg/.opus/.aiff/.m4a) to read or tag."
+            ),
+        ],
+        title: Annotated[
+            str | None, typer.Option("--title", help="Set track title tag.")
+        ] = None,
+        artist: Annotated[
+            str | None, typer.Option("--artist", help="Set artist tag.")
+        ] = None,
+        album: Annotated[
+            str | None, typer.Option("--album", help="Set album tag.")
+        ] = None,
+        genre: Annotated[
+            str | None, typer.Option("--genre", help="Set genre tag.")
+        ] = None,
+        year: Annotated[
+            str | None, typer.Option("--year", help="Set release year/date tag.")
+        ] = None,
+        bpm: Annotated[str | None, typer.Option("--bpm", help="Set BPM tag.")] = None,
+        key: Annotated[
+            str | None, typer.Option("--key", help="Set initial musical key tag.")
+        ] = None,
+        comment: Annotated[
+            str | None, typer.Option("--comment", help="Set comment tag.")
+        ] = None,
+        isrc: Annotated[
+            str | None, typer.Option("--isrc", help="Set ISRC tag.")
+        ] = None,
+        composer: Annotated[
+            str | None, typer.Option("--composer", help="Set composer tag.")
+        ] = None,
+        replaygain: Annotated[
+            bool,
+            typer.Option(
+                "--replaygain",
+                help="Measure loudness and write ReplayGain and R128 tags.",
+            ),
+        ] = False,
+        dry_run: Annotated[
+            bool,
+            typer.Option(
+                "--dry-run", help="Report tag changes without modifying the file."
+            ),
+        ] = False,
+        json_out: Annotated[
+            bool,
+            typer.Option("--json", help="Print structured JSON output."),
+        ] = False,
+        compact: Annotated[
+            bool,
+            typer.Option(
+                "--compact", help="Emit single-line compact JSON without indentation."
+            ),
+        ] = False,
+    ) -> None:
+        """Read or write container metadata tags (ID3, Vorbis, Opus, MP4) on an audio file."""
+        from vibewhl.core._tagging import write_container_tags
+        from vibewhl.core.export import _compute_replaygain_tags, read_audio_metadata
+
+        use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
+        if not source.exists():
+            raise AssetNotFoundError(
+                f"Audio file not found: {source}", path=str(source)
+            )
+        ext = source.suffix.lower()
+        fmt = _AUDIO_EXT_TO_FORMAT.get(ext)
+        if fmt is None or fmt in {"rf64", "w64"}:
+            raise cli.CLIInvalidArgumentError(
+                f"Unsupported tag container format '{source.suffix}'. "
+                "Supported formats: .wav, .flac, .mp3, .ogg, .opus, .aiff, .m4a."
+            )
+
+        updates: dict[str, str] = {}
+        for k, v in (
+            ("title", title),
+            ("artist", artist),
+            ("album", album),
+            ("genre", genre),
+            ("year", year),
+            ("bpm", bpm),
+            ("key", key),
+            ("comment", comment),
+            ("isrc", isrc),
+            ("composer", composer),
+        ):
+            if v is not None:
+                updates[k] = v
+
+        if replaygain:
+            from vibewhl.core.export import ExportFormat
+            from vibewhl.core.stream import read_audio_file
+
+            buf = read_audio_file(source)
+            rg = _compute_replaygain_tags(
+                buf.data.T, sample_rate=buf.sample_rate, fmt=ExportFormat(fmt)
+            )
+            updates.update(rg)
+
+        if not updates:
+            tags = read_audio_metadata(source)
+            payload: dict[str, Any] = {
+                "source": str(source),
+                "format": fmt,
+                "mode": "read",
+                "tags": tags,
+            }
+            if use_json:
+                cli._emit_json(payload)
+            else:
+                if not tags:
+                    typer.echo(f"No metadata tags found in {source}")
+                else:
+                    typer.echo(f"Metadata tags for {source}:")
+                    for tk, tv in sorted(tags.items()):
+                        typer.echo(f"  {tk}: {tv}")
+            return
+
+        if dry_run:
+            payload = {
+                "dry_run": True,
+                "source": str(source),
+                "format": fmt,
+                "mode": "write",
+                "updates": updates,
+            }
+            if use_json:
+                cli._emit_json(payload)
+            else:
+                typer.echo(
+                    f"[dry-run] Would write {len(updates)} tag(s) to {source}: "
+                    + ", ".join(sorted(updates))
+                )
+            return
+
+        written = sorted(write_container_tags(source, fmt, updates))
+        after = read_audio_metadata(source)
+        payload = {
+            "source": str(source),
+            "format": fmt,
+            "mode": "write",
+            "written": written,
+            "tags": after,
+        }
+        if use_json:
+            cli._emit_json(payload)
+        else:
+            typer.echo(f"Wrote {len(written)} tag(s) to {source}: {', '.join(written)}")

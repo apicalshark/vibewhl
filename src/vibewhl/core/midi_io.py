@@ -1073,7 +1073,11 @@ def _record_dropped_note_features(
             counts["mod_x"] += 1
         if not mpe and abs(float(note.mod_y) - 0.5) > 1e-9:
             counts["mod_y"] += 1
-        if not mpe and note.expression is not None:
+        if (
+            not mpe
+            and note.expression is not None
+            and (note.expression.pitch or note.expression.timbre)
+        ):
             counts["NoteExpression"] += 1
 
     for feature, count in counts.items():
@@ -1206,6 +1210,10 @@ class _ExportableSession(Protocol):
         tempo_step_beats: float = ...,
         key_signatures: Any = ...,
         program_changes: Any = ...,
+        lyrics: Any = ...,
+        cue_markers: Any = ...,
+        aftertouch_events: Any = ...,
+        polytouch_events: Any = ...,
         midi_type: Literal[0, 1] = ...,
         mpe: bool = ...,
         mpe_zone: Literal["lower", "upper"] = ...,
@@ -1296,6 +1304,14 @@ def export_midi(
     key_signatures: Sequence[KeySignatureEvent | tuple[float, str]] | None = None,
     meter_map: MeterMap | None = None,
     markers: Sequence[tuple[float, str]] | None = None,
+    lyrics: Sequence[tuple[float, str]] | None = None,
+    cue_markers: Sequence[tuple[float, str]] | None = None,
+    aftertouch_events: Mapping[str, Sequence[AftertouchEvent]]
+    | Sequence[AftertouchEvent]
+    | None = None,
+    polytouch_events: Mapping[str, Sequence[PolyAftertouchEvent]]
+    | Sequence[PolyAftertouchEvent]
+    | None = None,
     midi_type: Literal[0, 1] = 1,
     mpe: bool = False,
     mpe_zone: Literal["lower", "upper"] = "lower",
@@ -1342,6 +1358,10 @@ def export_midi(
             tempo_step_beats=tempo_step_beats,
             key_signatures=key_signatures,
             program_changes=pc_map,
+            lyrics=lyrics,
+            cue_markers=cue_markers,
+            aftertouch_events=aftertouch_events,
+            polytouch_events=polytouch_events,
             midi_type=midi_type,
             mpe=mpe,
             mpe_zone=mpe_zone,
@@ -1412,9 +1432,17 @@ def export_midi(
         embedded_bends, _normalize_per_track_events(pitch_bends, default_track)
     )
     programs_by_track = _normalize_per_track_events(program_changes, default_track)
+    aftertouch_by_track = _normalize_per_track_events(aftertouch_events, default_track)
+    polytouch_by_track = _normalize_per_track_events(polytouch_events, default_track)
 
     ordered_track_names: list[str] = list(track_notes.keys())
-    for extra_map in (cc_by_track, bends_by_track, programs_by_track):
+    for extra_map in (
+        cc_by_track,
+        bends_by_track,
+        programs_by_track,
+        aftertouch_by_track,
+        polytouch_by_track,
+    ):
         for name in extra_map:
             if name not in track_notes:
                 track_notes[name] = []
@@ -1517,6 +1545,34 @@ def export_midi(
             )
             meta_seq += 1
         active_report.add_converted(f"markers:{len(markers)}")
+
+    if lyrics:
+        for ly_beat, ly_text in lyrics:
+            tick = max(0, round(float(ly_beat) * tpb))
+            meta_events.append(
+                (
+                    tick,
+                    4,
+                    meta_seq,
+                    mido.MetaMessage("lyrics", text=str(ly_text), time=0),
+                )
+            )
+            meta_seq += 1
+        active_report.add_converted(f"lyrics:{len(lyrics)}")
+
+    if cue_markers:
+        for cm_beat, cm_text in cue_markers:
+            tick = max(0, round(float(cm_beat) * tpb))
+            meta_events.append(
+                (
+                    tick,
+                    5,
+                    meta_seq,
+                    mido.MetaMessage("cue_marker", text=str(cm_text), time=0),
+                )
+            )
+            meta_seq += 1
+        active_report.add_converted(f"cue_markers:{len(cue_markers)}")
 
     meta_events.sort(key=lambda item: (item[0], item[1], item[2]))
     if midi_type == 1:
@@ -1624,6 +1680,43 @@ def export_midi(
             )
             ev_seq += 1
 
+        for at in aftertouch_by_track.get(name, ()):
+            tick = max(0, round(float(at.beat) * tpb))
+            events.append(
+                (
+                    tick,
+                    5,
+                    ev_seq,
+                    mido.Message(
+                        "aftertouch",
+                        channel=int(at.channel) & 0x0F,
+                        value=max(0, min(127, int(at.value))),
+                    ),
+                )
+            )
+            ev_seq += 1
+
+        emitted_polytouch_keys: set[tuple[int, int, int]] = set()
+        for pt in polytouch_by_track.get(name, ()):
+            tick = max(0, round(float(pt.beat) * tpb))
+            ch = int(pt.channel) & 0x0F
+            pt_note = max(0, min(127, int(pt.note)))
+            emitted_polytouch_keys.add((tick, ch, pt_note))
+            events.append(
+                (
+                    tick,
+                    5,
+                    ev_seq,
+                    mido.Message(
+                        "polytouch",
+                        channel=ch,
+                        note=pt_note,
+                        value=max(0, min(127, int(pt.value))),
+                    ),
+                )
+            )
+            ev_seq += 1
+
         notes_for_track = track_notes.get(name, ())
         _record_dropped_note_features(name, notes_for_track, active_report, mpe=mpe)
 
@@ -1645,6 +1738,28 @@ def export_midi(
                     )
                 )
                 ev_seq += 1
+                if note.expression is not None and note.expression.pressure:
+                    for b_off, val in note.expression.pressure:
+                        p_tick = max(s_tick, s_tick + round(float(b_off) * tpb))
+                        pt_key = (p_tick, ch, pitch)
+                        if pt_key in emitted_polytouch_keys:
+                            continue
+                        emitted_polytouch_keys.add(pt_key)
+                        pt_val = max(0, min(127, round(float(val) * 127.0)))
+                        events.append(
+                            (
+                                p_tick,
+                                5,
+                                ev_seq,
+                                mido.Message(
+                                    "polytouch",
+                                    channel=ch,
+                                    note=pitch,
+                                    value=pt_val,
+                                ),
+                            )
+                        )
+                        ev_seq += 1
                 events.append(
                     (
                         e_tick,

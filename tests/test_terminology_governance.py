@@ -283,6 +283,7 @@ def test_glossary_defines_all_audited_subsystems() -> None:
         "core/midi_fx_rack.py": "MIDI FX Chain",
         "core/pitch_map.py": "Elastic Warp",
         "core/scene_matrix.py": "Playlist",
+        "core/timeline_interchange.py": "Timeline",
     }
     src_root = REPO_ROOT / "src" / "vibewhl"
     live_public_modules: set[str] = set()

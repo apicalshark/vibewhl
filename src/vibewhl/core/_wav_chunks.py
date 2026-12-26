@@ -361,6 +361,26 @@ def _wrap_riff_chunk(chunk_id: bytes, payload: bytes) -> bytes:
     return chunk_id + struct.pack("<I", len(payload)) + payload + pad
 
 
+_RF64_SIZE_SENTINEL = 0xFFFFFFFF
+
+
+def _read_rf64_ds64(fh: Any) -> tuple[int, int, int, int] | None:
+    """Read (ds64_payload_offset, riff_size, data_size, sample_count) from an open RF64 file."""
+    fh.seek(12)
+    hdr = fh.read(8)
+    if len(hdr) < 8 or hdr[:4] != b"ds64":
+        return None
+    ds64_size = struct.unpack_from("<I", hdr, 4)[0]
+    if ds64_size < 28:
+        return None
+    payload_offset = 20
+    body = fh.read(24)
+    if len(body) < 24:
+        return None
+    riff_size, data_size, sample_count = struct.unpack_from("<QQQ", body, 0)
+    return payload_offset, riff_size, data_size, sample_count
+
+
 def append_wav_riff_chunks(
     wav_path: Path,
     *,
@@ -370,7 +390,11 @@ def append_wav_riff_chunks(
     ixml: IxmlMetadata | None = None,
     sample_rate: int = 48000,
 ) -> tuple[str, ...]:
-    """Append requested RIFF chunks to an existing WAV file and update the RIFF header size.
+    """Append requested chunks in-place to an existing WAV (RIFF) or RF64 file.
+
+    Updates the 32-bit RIFF header size for standard WAV files, or the 64-bit
+    ``ds64`` ``riffSize`` field in-place for RF64 files without reading audio
+    frames into memory.
 
     Returns the tuple of logical metadata keys written
     (``'bwf'``, ``'cue_markers'``, ``'sampler_loop'``, ``'ixml'``).
@@ -393,159 +417,259 @@ def append_wav_riff_chunks(
     if not chunks:
         return ()
 
-    raw = bytearray(wav_path.read_bytes())
-    if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
-        return ()
+    with wav_path.open("r+b") as fh:
+        header = fh.read(12)
+        if len(header) < 12 or header[8:12] != b"WAVE":
+            return ()
+        magic = header[:4]
+        if magic not in (b"RIFF", b"RF64"):
+            return ()
 
-    if len(raw) % 2 == 1:
-        raw.append(0)
-    raw.extend(chunks)
-    new_riff_size = len(raw) - 8
-    struct.pack_into("<I", raw, 4, new_riff_size)
-    wav_path.write_bytes(bytes(raw))
+        ds64_info = _read_rf64_ds64(fh) if magic == b"RF64" else None
+        if magic == b"RF64" and ds64_info is None:
+            return ()
+
+        fh.seek(0, 2)
+        end_pos = fh.tell()
+        if end_pos % 2 == 1:
+            fh.write(b"\x00")
+            end_pos += 1
+        fh.write(chunks)
+        new_size = end_pos + len(chunks)
+        new_riff_size = new_size - 8
+
+        if magic == b"RIFF":
+            if new_riff_size > _RF64_SIZE_SENTINEL:
+                raise ParameterValidationError(
+                    "Standard RIFF WAV cannot exceed 4 GiB after appending metadata chunks; "
+                    "export as RF64 instead.",
+                    parameter="wav_path",
+                    value=str(wav_path),
+                )
+            fh.seek(4)
+            fh.write(struct.pack("<I", new_riff_size))
+        else:
+            assert ds64_info is not None
+            payload_offset = ds64_info[0]
+            fh.seek(4)
+            fh.write(struct.pack("<I", _RF64_SIZE_SENTINEL))
+            fh.seek(payload_offset)
+            fh.write(struct.pack("<Q", new_riff_size))
+
     return tuple(written)
 
 
 def read_wav_riff_chunks(wav_path: str | Path) -> dict[str, Any]:
-    """Parse ``bext``, ``cue ``, ``LIST adtl`` (``labl``), and ``smpl`` chunks from a WAV file."""
-    raw = Path(wav_path).read_bytes()
-    if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
-        return {}
-
+    """Parse ``bext``, ``cue ``, ``LIST adtl`` (``labl``), ``smpl``, ``iXML``, and ``ds64`` chunks from a WAV or RF64 file."""
+    p = Path(wav_path)
     out: dict[str, Any] = {}
     cue_positions: dict[int, int] = {}
     cue_labels: dict[int, str] = {}
-    pos = 12
-    while pos + 8 <= len(raw):
-        cid = raw[pos : pos + 4]
-        csize = struct.unpack_from("<I", raw, pos + 4)[0]
-        pos += 8
-        payload = raw[pos : pos + csize]
-        pos += csize + (csize % 2)
 
-        if cid == b"bext" and len(payload) >= 348:
-            desc = payload[0:256].split(b"\x00", 1)[0].decode("ascii", errors="replace")
-            orig = (
-                payload[256:288].split(b"\x00", 1)[0].decode("ascii", errors="replace")
-            )
-            orig_ref = (
-                payload[288:320].split(b"\x00", 1)[0].decode("ascii", errors="replace")
-            )
-            orig_date = (
-                payload[320:330].split(b"\x00", 1)[0].decode("ascii", errors="replace")
-            )
-            orig_time = (
-                payload[330:338].split(b"\x00", 1)[0].decode("ascii", errors="replace")
-            )
-            t_lo, t_hi, ver = struct.unpack_from("<IIH", payload, 338)
-            out["bext"] = {
-                "description": desc,
-                "originator": orig,
-                "originator_reference": orig_ref,
-                "origination_date": orig_date,
-                "origination_time": orig_time,
-                "time_reference": (t_hi << 32) | t_lo,
-                "version": ver,
-            }
-        elif cid == b"cue " and len(payload) >= 4:
-            count = struct.unpack_from("<I", payload, 0)[0]
-            cpos = 4
-            for _ in range(count):
-                if cpos + 24 > len(payload):
-                    break
-                cue_id, sample_pos = struct.unpack_from("<II", payload, cpos)
-                cue_positions[cue_id] = sample_pos
-                cpos += 24
-        elif cid == b"LIST" and len(payload) >= 4 and payload[:4] == b"adtl":
-            apos = 4
-            while apos + 8 <= len(payload):
-                sub_id = payload[apos : apos + 4]
-                sub_sz = struct.unpack_from("<I", payload, apos + 4)[0]
-                apos += 8
-                sub_data = payload[apos : apos + sub_sz]
-                apos += sub_sz + (sub_sz % 2)
-                if sub_id == b"labl" and len(sub_data) >= 4:
-                    cue_id = struct.unpack_from("<I", sub_data, 0)[0]
-                    lbl = (
-                        sub_data[4:]
-                        .split(b"\x00", 1)[0]
-                        .decode("utf-8", errors="replace")
-                    )
-                    cue_labels[cue_id] = lbl
-        elif cid == b"smpl" and len(payload) >= 36:
-            fields = struct.unpack_from("<9I", payload, 0)
-            num_loops = fields[7]
-            loops: list[dict[str, int]] = []
-            lpos = 36
-            for _ in range(num_loops):
-                if lpos + 24 > len(payload):
-                    break
-                l_id, l_type, l_start, l_end, _frac, l_count = struct.unpack_from(
-                    "<6I", payload, lpos
+    with p.open("rb") as fh:
+        fh.seek(0, 2)
+        file_len = fh.tell()
+        fh.seek(0)
+        header = fh.read(12)
+        if len(header) < 12 or header[8:12] != b"WAVE":
+            return {}
+        magic = header[:4]
+        if magic not in (b"RIFF", b"RF64"):
+            return {}
+
+        ds64_data_size: int | None = None
+        ds64_table: dict[bytes, int] = {}
+        pos = 12
+        while pos + 8 <= file_len:
+            fh.seek(pos)
+            ch_hdr = fh.read(8)
+            if len(ch_hdr) < 8:
+                break
+            cid = ch_hdr[:4]
+            csize = struct.unpack_from("<I", ch_hdr, 4)[0]
+            effective_size = csize
+            if csize == _RF64_SIZE_SENTINEL:
+                if cid == b"data" and ds64_data_size is not None:
+                    effective_size = ds64_data_size
+                elif cid in ds64_table:
+                    effective_size = ds64_table[cid]
+            data_start = pos + 8
+            next_pos = data_start + effective_size + (effective_size % 2)
+            if next_pos <= pos:
+                break
+
+            if cid == b"ds64" and effective_size >= 28:
+                payload = fh.read(min(effective_size, 65536))
+                riff_sz, data_sz, sample_cnt, tbl_len = struct.unpack_from(
+                    "<QQQI", payload, 0
                 )
-                loops.append(
-                    {
-                        "id": l_id,
-                        "type": l_type,
-                        "start_sample": l_start,
-                        "end_sample": l_end,
-                        "play_count": l_count,
-                    }
-                )
-                lpos += 24
-            out["smpl"] = {
-                "sample_period_ns": fields[2],
-                "midi_unity_note": fields[3],
-                "loops": loops,
-            }
-        elif cid == b"iXML" and payload:
-            xml_raw = payload.rstrip(b"\x00")
-            if xml_raw:
-                root = parse_xml_bytes_safe(
-                    xml_raw,
-                    context="WAV iXML chunk",
-                    max_xml_bytes=_MAX_IXML_BYTES,
-                    error_cls=ParameterValidationError,
-                    wrap_parse_error=True,
-                )
-
-                def _txt(parent: ET.Element | None, tag: str) -> str:
-                    if parent is None:
-                        return ""
-                    node = parent.find(tag)
-                    return (node.text or "").strip() if node is not None else ""
-
-                speed_el = root.find("SPEED")
-                tlist_el = root.find("TRACK_LIST")
-                track_names: list[str] = []
-                if tlist_el is not None:
-                    for trk in tlist_el.findall("TRACK"):
-                        tname = _txt(trk, "NAME")
-                        if tname:
-                            track_names.append(tname)
-                user_el = root.find("USER")
-                extra_map: dict[str, str] = {}
-                if user_el is not None:
-                    for child in list(user_el):
-                        extra_map[child.tag] = (child.text or "").strip()
-
-                out["ixml"] = {
-                    "version": _txt(root, "IXML_VERSION"),
-                    "project": _txt(root, "PROJECT"),
-                    "scene": _txt(root, "SCENE"),
-                    "take": _txt(root, "TAKE"),
-                    "tape": _txt(root, "TAPE"),
-                    "note": _txt(root, "NOTE"),
-                    "circled": _txt(root, "CIRCLED").upper() == "TRUE",
-                    "wild_track": _txt(root, "WILD_TRACK").upper() == "TRUE",
-                    "file_uid": _txt(root, "FILE_UID"),
-                    "ubits": _txt(root, "UBITS"),
-                    "timecode_rate": _txt(speed_el, "TIMECODE_RATE"),
-                    "timecode_flag": _txt(speed_el, "TIMECODE_FLAG"),
-                    "speed_note": _txt(speed_el, "NOTE"),
-                    "track_names": track_names,
-                    "extra": extra_map,
+                ds64_data_size = data_sz
+                out["ds64"] = {
+                    "riff_size": riff_sz,
+                    "data_size": data_sz,
+                    "sample_count": sample_cnt,
+                    "table_length": tbl_len,
                 }
+                tpos = 28
+                for _ in range(tbl_len):
+                    if tpos + 12 > len(payload):
+                        break
+                    tid = payload[tpos : tpos + 4]
+                    tsz = struct.unpack_from("<Q", payload, tpos + 4)[0]
+                    ds64_table[tid] = tsz
+                    tpos += 12
+                pos = next_pos
+                continue
+
+            if cid not in (b"bext", b"cue ", b"LIST", b"smpl", b"iXML"):
+                pos = next_pos
+                continue
+
+            if cid == b"iXML" and effective_size > _MAX_IXML_BYTES:
+                raise ParameterValidationError(
+                    f"WAV iXML chunk exceeds maximum size ({_MAX_IXML_BYTES} bytes).",
+                    parameter="iXML",
+                    value=effective_size,
+                )
+
+            payload = fh.read(effective_size)
+            pos = next_pos
+
+            if cid == b"bext" and len(payload) >= 348:
+                desc = (
+                    payload[0:256]
+                    .split(b"\x00", 1)[0]
+                    .decode("ascii", errors="replace")
+                )
+                orig = (
+                    payload[256:288]
+                    .split(b"\x00", 1)[0]
+                    .decode("ascii", errors="replace")
+                )
+                orig_ref = (
+                    payload[288:320]
+                    .split(b"\x00", 1)[0]
+                    .decode("ascii", errors="replace")
+                )
+                orig_date = (
+                    payload[320:330]
+                    .split(b"\x00", 1)[0]
+                    .decode("ascii", errors="replace")
+                )
+                orig_time = (
+                    payload[330:338]
+                    .split(b"\x00", 1)[0]
+                    .decode("ascii", errors="replace")
+                )
+                t_lo, t_hi, ver = struct.unpack_from("<IIH", payload, 338)
+                out["bext"] = {
+                    "description": desc,
+                    "originator": orig,
+                    "originator_reference": orig_ref,
+                    "origination_date": orig_date,
+                    "origination_time": orig_time,
+                    "time_reference": (t_hi << 32) | t_lo,
+                    "version": ver,
+                }
+            elif cid == b"cue " and len(payload) >= 4:
+                count = struct.unpack_from("<I", payload, 0)[0]
+                cpos = 4
+                for _ in range(count):
+                    if cpos + 24 > len(payload):
+                        break
+                    cue_id, sample_pos = struct.unpack_from("<II", payload, cpos)
+                    cue_positions[cue_id] = sample_pos
+                    cpos += 24
+            elif cid == b"LIST" and len(payload) >= 4 and payload[:4] == b"adtl":
+                apos = 4
+                while apos + 8 <= len(payload):
+                    sub_id = payload[apos : apos + 4]
+                    sub_sz = struct.unpack_from("<I", payload, apos + 4)[0]
+                    apos += 8
+                    sub_data = payload[apos : apos + sub_sz]
+                    apos += sub_sz + (sub_sz % 2)
+                    if sub_id == b"labl" and len(sub_data) >= 4:
+                        cue_id = struct.unpack_from("<I", sub_data, 0)[0]
+                        lbl = (
+                            sub_data[4:]
+                            .split(b"\x00", 1)[0]
+                            .decode("utf-8", errors="replace")
+                        )
+                        cue_labels[cue_id] = lbl
+            elif cid == b"smpl" and len(payload) >= 36:
+                fields = struct.unpack_from("<9I", payload, 0)
+                num_loops = fields[7]
+                loops: list[dict[str, int]] = []
+                lpos = 36
+                for _ in range(num_loops):
+                    if lpos + 24 > len(payload):
+                        break
+                    l_id, l_type, l_start, l_end, _frac, l_count = struct.unpack_from(
+                        "<6I", payload, lpos
+                    )
+                    loops.append(
+                        {
+                            "id": l_id,
+                            "type": l_type,
+                            "start_sample": l_start,
+                            "end_sample": l_end,
+                            "play_count": l_count,
+                        }
+                    )
+                    lpos += 24
+                out["smpl"] = {
+                    "sample_period_ns": fields[2],
+                    "midi_unity_note": fields[3],
+                    "loops": loops,
+                }
+            elif cid == b"iXML" and payload:
+                xml_raw = payload.rstrip(b"\x00")
+                if xml_raw:
+                    root = parse_xml_bytes_safe(
+                        xml_raw,
+                        context="WAV iXML chunk",
+                        max_xml_bytes=_MAX_IXML_BYTES,
+                        error_cls=ParameterValidationError,
+                        wrap_parse_error=True,
+                    )
+
+                    def _txt(parent: ET.Element | None, tag: str) -> str:
+                        if parent is None:
+                            return ""
+                        node = parent.find(tag)
+                        return (node.text or "").strip() if node is not None else ""
+
+                    speed_el = root.find("SPEED")
+                    tlist_el = root.find("TRACK_LIST")
+                    track_names: list[str] = []
+                    if tlist_el is not None:
+                        for trk in tlist_el.findall("TRACK"):
+                            tname = _txt(trk, "NAME")
+                            if tname:
+                                track_names.append(tname)
+                    user_el = root.find("USER")
+                    extra_map: dict[str, str] = {}
+                    if user_el is not None:
+                        for child in list(user_el):
+                            extra_map[child.tag] = (child.text or "").strip()
+
+                    out["ixml"] = {
+                        "version": _txt(root, "IXML_VERSION"),
+                        "project": _txt(root, "PROJECT"),
+                        "scene": _txt(root, "SCENE"),
+                        "take": _txt(root, "TAKE"),
+                        "tape": _txt(root, "TAPE"),
+                        "note": _txt(root, "NOTE"),
+                        "circled": _txt(root, "CIRCLED").upper() == "TRUE",
+                        "wild_track": _txt(root, "WILD_TRACK").upper() == "TRUE",
+                        "file_uid": _txt(root, "FILE_UID"),
+                        "ubits": _txt(root, "UBITS"),
+                        "timecode_rate": _txt(speed_el, "TIMECODE_RATE"),
+                        "timecode_flag": _txt(speed_el, "TIMECODE_FLAG"),
+                        "speed_note": _txt(speed_el, "NOTE"),
+                        "track_names": track_names,
+                        "extra": extra_map,
+                    }
 
     if cue_positions:
         out["cue_markers"] = [

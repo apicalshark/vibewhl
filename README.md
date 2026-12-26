@@ -166,6 +166,12 @@ vibewhl import-midi my_track/outputs/melody.mid --json
 vibewhl export-midi my_track/song.py my_track/outputs/song.mid
 vibewhl export-score my_track/outputs/melody.mid my_track/outputs/song.musicxml
 vibewhl import-score my_track/outputs/song.musicxml --json
+vibewhl export-cues my_track/song.py my_track/outputs/cues.edl
+vibewhl import-cues my_track/outputs/cues.edl --json
+vibewhl inspect my_track/song.py --json
+vibewhl validate my_track/song.py --strict
+vibewhl restore my_track/outputs/mix.wav my_track/outputs/restored.wav --mode denoise
+vibewhl tag my_track/outputs/mix.flac --title "Demo" --replaygain
 
 # Collect portable asset bundles, relink moved assets, and run batch render queues (`vibewhl render-queue queue.yaml --json`)
 vibewhl collect my_track/song.py --out my_track_bundle
