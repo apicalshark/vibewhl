@@ -424,10 +424,18 @@ class FaustEnginePool:
                 )
                 cached_bc = _load_bitcode_from_disk(cache_path)
                 if cached_bc is not None:
+                    orig_opt_level = getattr(proc, "opt_level", None)
                     try:
+                        # Exported bitcode is already LLVM-optimized from proc.compile().
+                        # Skip redundant re-optimization during deserialization so cached
+                        # renders stay bit-exact with cold proc.compile() and load faster.
+                        if hasattr(proc, "opt_level"):
+                            proc.opt_level = 0
                         compiled_from_cache = bool(proc.compile_from_bitcode(cached_bc))
                     except (RuntimeError, ValueError, TypeError, OSError):
                         compiled_from_cache = False
+                    if not compiled_from_cache and orig_opt_level is not None:
+                        proc.opt_level = orig_opt_level
 
         if not compiled_from_cache:
             proc.set_dsp_string(dsp_code)
