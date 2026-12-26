@@ -1,16 +1,19 @@
-"""Leaf mutagen tagging adapter for WAV, FLAC, MP3, OGG, AIFF, and M4A (#46)."""
+"""Leaf mutagen tagging adapter for WAV, FLAC, MP3, OGG, OPUS, AIFF, and M4A (#46)."""
 
 from __future__ import annotations
 
 import base64
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 from mutagen.aiff import AIFF
 from mutagen.flac import FLAC, Picture
 from mutagen.id3 import (
     APIC,
+    CHAP,
     COMM,
+    CTOC,
     ID3,
     TALB,
     TBPM,
@@ -33,11 +36,14 @@ from mutagen.id3 import (
     TRCK,
     TSRC,
     TSSE,
+    TXXX,
     USLT,
     WOAR,
+    CTOCFlags,
 )
 from mutagen.mp3 import MP3
 from mutagen.mp4 import MP4, MP4Cover
+from mutagen.oggopus import OggOpus
 from mutagen.oggvorbis import OggVorbis
 from mutagen.wave import WAVE
 
@@ -62,6 +68,15 @@ _ID3_TEXT_FRAMES: dict[str, type] = {
     "copyright": TCOP,
     "publisher": TPUB,
     "encoder": TSSE,
+}
+
+_REPLAYGAIN_TXXX_MAP: dict[str, str] = {
+    "replaygain_track_gain": "REPLAYGAIN_TRACK_GAIN",
+    "replaygain_track_peak": "REPLAYGAIN_TRACK_PEAK",
+    "replaygain_album_gain": "REPLAYGAIN_ALBUM_GAIN",
+    "replaygain_album_peak": "REPLAYGAIN_ALBUM_PEAK",
+    "r128_track_gain": "R128_TRACK_GAIN",
+    "r128_album_gain": "R128_ALBUM_GAIN",
 }
 
 _VORBIS_MAP: dict[str, str] = {
@@ -92,6 +107,12 @@ _VORBIS_MAP: dict[str, str] = {
     "track_total": "TRACKTOTAL",
     "disc_number": "DISCNUMBER",
     "disc_total": "DISCTOTAL",
+    "replaygain_track_gain": "REPLAYGAIN_TRACK_GAIN",
+    "replaygain_track_peak": "REPLAYGAIN_TRACK_PEAK",
+    "replaygain_album_gain": "REPLAYGAIN_ALBUM_GAIN",
+    "replaygain_album_peak": "REPLAYGAIN_ALBUM_PEAK",
+    "r128_track_gain": "R128_TRACK_GAIN",
+    "r128_album_gain": "R128_ALBUM_GAIN",
 }
 
 _MP4_TEXT_MAP: dict[str, str] = {
@@ -110,6 +131,52 @@ _MP4_TEXT_MAP: dict[str, str] = {
     "lyrics": "\xa9lyr",
 }
 
+_MP4_FREEFORM_MAP: tuple[tuple[str, str], ...] = (
+    ("isrc", "----:com.apple.iTunes:ISRC"),
+    ("key", "----:com.apple.iTunes:initialkey"),
+    ("mood", "----:com.apple.iTunes:MOOD"),
+    ("publisher", "----:com.apple.iTunes:PUBLISHER"),
+    ("songwriter", "----:com.apple.iTunes:LYRICIST"),
+    ("producer", "----:com.apple.iTunes:PRODUCER"),
+    ("arranger", "----:com.apple.iTunes:ARRANGER"),
+    ("original_artist", "----:com.apple.iTunes:ORIGINALARTIST"),
+    ("website", "----:com.apple.iTunes:WEBSITE"),
+    ("replaygain_track_gain", "----:com.apple.iTunes:replaygain_track_gain"),
+    ("replaygain_track_peak", "----:com.apple.iTunes:replaygain_track_peak"),
+    ("replaygain_album_gain", "----:com.apple.iTunes:replaygain_album_gain"),
+    ("replaygain_album_peak", "----:com.apple.iTunes:replaygain_album_peak"),
+    ("r128_track_gain", "----:com.apple.iTunes:R128_TRACK_GAIN"),
+    ("r128_album_gain", "----:com.apple.iTunes:R128_ALBUM_GAIN"),
+)
+
+
+def _format_vorbis_chapter_time(seconds: float) -> str:
+    total_ms = max(0, round(float(seconds) * 1000.0))
+    hours, rem = divmod(total_ms, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    secs, ms = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}.{ms:03d}"
+
+
+def _resolve_chapter_bounds(
+    chapters: Sequence[tuple[float, float | None, str]],
+    duration_seconds: float | None,
+) -> list[tuple[float, float, str]]:
+    ordered = sorted(chapters, key=lambda c: float(c[0]))
+    resolved: list[tuple[float, float, str]] = []
+    for idx, (start_s, end_s, title) in enumerate(ordered):
+        s = max(0.0, float(start_s))
+        if end_s is not None:
+            e = max(s, float(end_s))
+        elif idx + 1 < len(ordered):
+            e = max(s, float(ordered[idx + 1][0]))
+        elif duration_seconds is not None:
+            e = max(s, float(duration_seconds))
+        else:
+            e = s
+        resolved.append((s, e, str(title)))
+    return resolved
+
 
 def detect_cover_art_mime(data: bytes, explicit_mime: str | None = None) -> str:
     """Detect PNG or JPEG MIME type from cover art bytes or explicit override."""
@@ -127,12 +194,20 @@ def _apply_id3_tags(
     tags: Mapping[str, str],
     cover_art: bytes | None,
     cover_mime: str | None,
+    chapters: Sequence[tuple[float, float | None, str]] = (),
+    duration_seconds: float | None = None,
 ) -> set[str]:
     written: set[str] = set()
     for key, frame_cls in _ID3_TEXT_FRAMES.items():
         val = tags.get(key)
         if val is not None:
             id3.add(frame_cls(encoding=3, text=val))
+            written.add(key)
+
+    for key, desc in _REPLAYGAIN_TXXX_MAP.items():
+        val = tags.get(key)
+        if val is not None:
+            id3.add(TXXX(encoding=3, desc=desc, text=[val]))
             written.add(key)
 
     if "comment" in tags:
@@ -180,7 +255,50 @@ def _apply_id3_tags(
         )
         written.add("cover_art")
 
+    if chapters:
+        resolved_chapters = _resolve_chapter_bounds(chapters, duration_seconds)
+        child_ids: list[str] = []
+        for idx, (start_s, end_s, ch_title) in enumerate(resolved_chapters, start=1):
+            elem_id = f"chp{idx}"
+            child_ids.append(elem_id)
+            sub_frames: list[object] = []
+            if ch_title:
+                sub_frames.append(TIT2(encoding=3, text=[ch_title]))
+            id3.add(
+                CHAP(
+                    element_id=elem_id,
+                    start_time=round(start_s * 1000.0),
+                    end_time=round(end_s * 1000.0),
+                    start_offset=0xFFFFFFFF,
+                    end_offset=0xFFFFFFFF,
+                    sub_frames=sub_frames,
+                )
+            )
+        id3.add(
+            CTOC(
+                element_id="toc",
+                flags=CTOCFlags.TOP_LEVEL | CTOCFlags.ORDERED,
+                child_element_ids=child_ids,
+                sub_frames=[],
+            )
+        )
+        written.add("chapters")
+
     return written
+
+
+def _apply_vorbis_chapters(
+    container: object,
+    chapters: Sequence[tuple[float, float | None, str]],
+) -> bool:
+    if not chapters:
+        return False
+    ordered = sorted(chapters, key=lambda c: float(c[0]))
+    for idx, (start_s, _end_s, ch_title) in enumerate(ordered, start=1):
+        prefix = f"CHAPTER{idx:03d}"
+        container[prefix] = [_format_vorbis_chapter_time(start_s)]  # type: ignore[index]
+        container[f"{prefix}NAME"] = [str(ch_title)]  # type: ignore[index]
+    return True
 
 
 def write_container_tags(
@@ -190,12 +308,14 @@ def write_container_tags(
     *,
     cover_art: bytes | None = None,
     cover_art_mime: str | None = None,
+    chapters: Sequence[tuple[float, float | None, str]] = (),
+    duration_seconds: float | None = None,
 ) -> set[str]:
-    """Write container metadata tags and optional cover art via mutagen.
+    """Write container metadata tags, optional cover art, and chapters via mutagen.
 
     Returns the set of logical field keys written to ``path``.
     """
-    if not tags and cover_art is None:
+    if not tags and cover_art is None and not chapters:
         return set()
 
     fmt_low = fmt.lower()
@@ -204,7 +324,14 @@ def write_container_tags(
         if audio.tags is None:
             audio.add_tags()
         assert audio.tags is not None
-        written = _apply_id3_tags(audio.tags, tags, cover_art, cover_art_mime)
+        written = _apply_id3_tags(
+            audio.tags,
+            tags,
+            cover_art,
+            cover_art_mime,
+            chapters=chapters,
+            duration_seconds=duration_seconds,
+        )
         audio.save(v2_version=3)
         return written
 
@@ -213,7 +340,14 @@ def write_container_tags(
         if audio_aif.tags is None:
             audio_aif.add_tags()
         assert audio_aif.tags is not None
-        written = _apply_id3_tags(audio_aif.tags, tags, cover_art, cover_art_mime)
+        written = _apply_id3_tags(
+            audio_aif.tags,
+            tags,
+            cover_art,
+            cover_art_mime,
+            chapters=chapters,
+            duration_seconds=duration_seconds,
+        )
         audio_aif.save(v2_version=3)
         return written
 
@@ -222,7 +356,14 @@ def write_container_tags(
         if audio_mp3.tags is None:
             audio_mp3.add_tags()
         assert audio_mp3.tags is not None
-        written = _apply_id3_tags(audio_mp3.tags, tags, cover_art, cover_art_mime)
+        written = _apply_id3_tags(
+            audio_mp3.tags,
+            tags,
+            cover_art,
+            cover_art_mime,
+            chapters=chapters,
+            duration_seconds=duration_seconds,
+        )
         audio_mp3.save(v2_version=3)
         return written
 
@@ -242,11 +383,15 @@ def write_container_tags(
             pic.data = cover_art
             audio_flac.add_picture(pic)
             written.add("cover_art")
+        if _apply_vorbis_chapters(audio_flac, chapters):
+            written.add("chapters")
         audio_flac.save()
         return written
 
-    if fmt_low == "ogg":
-        audio_ogg = OggVorbis(str(path))
+    if fmt_low in ("ogg", "opus"):
+        audio_ogg: OggVorbis | OggOpus = (
+            OggOpus(str(path)) if fmt_low == "opus" else OggVorbis(str(path))
+        )
         written = set()
         for key, vkey in _VORBIS_MAP.items():
             val = tags.get(key)
@@ -263,6 +408,8 @@ def write_container_tags(
                 base64.b64encode(pic.write()).decode("ascii")
             ]
             written.add("cover_art")
+        if _apply_vorbis_chapters(audio_ogg, chapters):
+            written.add("chapters")
         audio_ogg.save()
         return written
 
@@ -300,17 +447,7 @@ def write_container_tags(
                     written.add("disc_total")
             except ValueError:
                 pass
-        for freeform_key, atom_name in (
-            ("isrc", "----:com.apple.iTunes:ISRC"),
-            ("key", "----:com.apple.iTunes:initialkey"),
-            ("mood", "----:com.apple.iTunes:MOOD"),
-            ("publisher", "----:com.apple.iTunes:PUBLISHER"),
-            ("songwriter", "----:com.apple.iTunes:LYRICIST"),
-            ("producer", "----:com.apple.iTunes:PRODUCER"),
-            ("arranger", "----:com.apple.iTunes:ARRANGER"),
-            ("original_artist", "----:com.apple.iTunes:ORIGINALARTIST"),
-            ("website", "----:com.apple.iTunes:WEBSITE"),
-        ):
+        for freeform_key, atom_name in _MP4_FREEFORM_MAP:
             if freeform_key in tags:
                 audio_mp4[atom_name] = [tags[freeform_key].encode("utf-8")]
                 written.add(freeform_key)
@@ -361,6 +498,11 @@ def read_container_tags(path: str | Path) -> dict[str, str]:
             frame = id3.get(fid)
             if frame is not None and getattr(frame, "text", None):
                 out[key] = str(frame.text[0])
+        rev_txxx = {v.lower(): k for k, v in _REPLAYGAIN_TXXX_MAP.items()}
+        for frame in id3.getall("TXXX"):
+            desc = str(getattr(frame, "desc", "")).strip().lower()
+            if desc in rev_txxx and getattr(frame, "text", None):
+                out[rev_txxx[desc]] = str(frame.text[0])
         for frame in id3.getall("COMM"):
             if getattr(frame, "text", None):
                 out["comment"] = str(frame.text[0])
@@ -389,17 +531,42 @@ def read_container_tags(path: str | Path) -> dict[str, str]:
                 out["disc_total"] = parts[1]
         if id3.getall("APIC"):
             out["cover_art"] = "present"
+        chaps = id3.getall("CHAP")
+        if chaps:
+            out["chapters"] = str(len(chaps))
+
+    def _read_vorbis_mapping(container: Any) -> None:
+        rev_v = {v.lower(): k for k, v in _VORBIS_MAP.items() if k != "year"}
+        for k, vals in container.items():
+            if not vals:
+                continue
+            kl = k.lower()
+            if kl == "metadata_block_picture":
+                continue
+            if kl in rev_v:
+                out[rev_v[kl]] = str(vals[0])
+            else:
+                out[kl] = str(vals[0])
 
     try:
-        if suffix not in (".wav", ".aif", ".aiff", ".mp3", ".flac", ".ogg", ".m4a"):
+        if suffix not in (
+            ".wav",
+            ".aif",
+            ".aiff",
+            ".mp3",
+            ".flac",
+            ".ogg",
+            ".opus",
+            ".m4a",
+        ):
             with p.open("rb") as fh:
-                hdr = fh.read(12)
+                hdr = fh.read(36)
             if hdr.startswith(b"ID3"):
                 suffix = ".mp3"
             elif hdr.startswith(b"fLaC"):
                 suffix = ".flac"
             elif hdr.startswith(b"OggS"):
-                suffix = ".ogg"
+                suffix = ".opus" if b"OpusHead" in hdr else ".ogg"
             elif len(hdr) >= 12 and hdr[:4] == b"RIFF" and hdr[8:12] == b"WAVE":
                 suffix = ".wav"
             elif (
@@ -416,33 +583,18 @@ def read_container_tags(path: str | Path) -> dict[str, str]:
             _read_id3(MP3(str(p)).tags)
         elif suffix == ".flac":
             fl = FLAC(str(p))
-            rev_v = {v.lower(): k for k, v in _VORBIS_MAP.items() if k != "year"}
-            for k, vals in fl.items():
-                if not vals:
-                    continue
-                kl = k.lower()
-                if kl == "metadata_block_picture":
-                    continue
-                if kl in rev_v:
-                    out[rev_v[kl]] = str(vals[0])
-                else:
-                    out[kl] = str(vals[0])
+            _read_vorbis_mapping(fl)
             if fl.pictures:
                 out["cover_art"] = "present"
         elif suffix == ".ogg":
             og = OggVorbis(str(p))
-            rev_v = {v.lower(): k for k, v in _VORBIS_MAP.items() if k != "year"}
-            for k, vals in og.items():
-                if not vals:
-                    continue
-                kl = k.lower()
-                if kl == "metadata_block_picture":
-                    continue
-                if kl in rev_v:
-                    out[rev_v[kl]] = str(vals[0])
-                else:
-                    out[kl] = str(vals[0])
+            _read_vorbis_mapping(og)
             if "metadata_block_picture" in {k.lower() for k in og}:
+                out["cover_art"] = "present"
+        elif suffix == ".opus":
+            op = OggOpus(str(p))
+            _read_vorbis_mapping(op)
+            if "metadata_block_picture" in {k.lower() for k in op}:
                 out["cover_art"] = "present"
         elif suffix == ".m4a":
             mp4 = MP4(str(p))
@@ -465,17 +617,7 @@ def read_container_tags(path: str | Path) -> dict[str, str]:
                     out["disc_number"] = str(dn)
                 if dt:
                     out["disc_total"] = str(dt)
-            for key, atom in (
-                ("isrc", "----:com.apple.iTunes:ISRC"),
-                ("key", "----:com.apple.iTunes:initialkey"),
-                ("mood", "----:com.apple.iTunes:MOOD"),
-                ("publisher", "----:com.apple.iTunes:PUBLISHER"),
-                ("songwriter", "----:com.apple.iTunes:LYRICIST"),
-                ("producer", "----:com.apple.iTunes:PRODUCER"),
-                ("arranger", "----:com.apple.iTunes:ARRANGER"),
-                ("original_artist", "----:com.apple.iTunes:ORIGINALARTIST"),
-                ("website", "----:com.apple.iTunes:WEBSITE"),
-            ):
+            for key, atom in _MP4_FREEFORM_MAP:
                 if mp4.get(atom):
                     out[key] = bytes(mp4[atom][0]).decode("utf-8", errors="replace")
             if mp4.get("covr"):

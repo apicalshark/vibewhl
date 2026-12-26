@@ -137,20 +137,44 @@ class AudioStreamReader:
         self._source_channels: int = CHANNELS
         self._frames: int | None = None
 
+        raw_file: Any
         try:
             raw_file = pb_io.AudioFile(str(self._path), "r")
-        except Exception as exc:
-            if not _is_m4a_or_aac_file(self._path):
+        except Exception as exc:  # noqa: BLE001
+            if _is_m4a_or_aac_file(self._path):
+                self._open_ffmpeg_pipe()
+                return
+            try:
+                import soundfile as sf
+
+                sf_obj = sf.SoundFile(str(self._path), mode="r")
+
+                class _SoundFileStreamAdapter:
+                    def __init__(self, f: Any) -> None:
+                        self._f = f
+                        self.num_channels = int(f.channels)
+                        self.samplerate = float(f.samplerate)
+                        self.frames = int(f.frames)
+
+                    def read(self, n: int) -> np.ndarray:
+                        arr = self._f.read(int(n), dtype="float32", always_2d=True)
+                        if arr.size == 0:
+                            return np.zeros((self.num_channels, 0), dtype=np.float32)
+                        return np.ascontiguousarray(arr.T, dtype=np.float32)
+
+                    def close(self) -> None:
+                        self._f.close()
+
+                raw_file = _SoundFileStreamAdapter(sf_obj)
+            except Exception:  # noqa: BLE001
                 raise CorruptAudioError(
                     f"Failed to open/decode audio file '{self._path}': {exc}",
                     path=str(self._path),
                     hint=(
-                        "Verify the file is a valid, uncorrupted WAV/FLAC/MP3/OGG/AIFF "
+                        "Verify the file is a valid, uncorrupted WAV/RF64/W64/FLAC/MP3/OGG/OPUS/AIFF "
                         "audio file or re-export it."
                     ),
                 ) from exc
-            self._open_ffmpeg_pipe()
-            return
 
         try:
             src_ch = int(raw_file.num_channels)

@@ -153,3 +153,41 @@ def test_vita_from_vital_and_special_modes(tmp_path: Path) -> None:
             notes, duration_seconds=0.15
         )
         assert float(np.max(np.abs(b.data))) > 1e-4
+
+
+@pytest.mark.parametrize(
+    "synth_cls",
+    [AM20Synth, AquanovaSynth, AdditiveKeysSynth, GrowlSynth],
+    ids=lambda c: c.__name__,
+)
+def test_aquanode_ext_empty_and_zero_duration_renders(synth_cls: type) -> None:
+    """Empty note lists and zero-duration renders return clean (2, 0) silence without ValueError."""
+    synth = synth_cls()
+    tl = Timeline(bpm=120.0)
+    note = NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100)
+
+    buf_empty = synth.render([], timeline=tl)
+    assert isinstance(buf_empty, AudioBuffer)
+    assert buf_empty.sample_rate == SAMPLE_RATE
+    assert buf_empty.data.dtype == np.float32
+    assert buf_empty.data.shape == (2, 0)
+
+    buf_zero = synth.render([note], timeline=tl, duration_beats=0.0)
+    assert isinstance(buf_zero, AudioBuffer)
+    assert buf_zero.sample_rate == SAMPLE_RATE
+    assert buf_zero.data.dtype == np.float32
+    assert buf_zero.data.shape == (2, 0)
+
+
+def test_sosfilt_guards_empty_arrays() -> None:
+    """_sosfilt returns empty float64 arrays cleanly for 1D and 2D zero-length inputs."""
+    from vibewhl.instruments.aquanode_synths import _sosfilt
+
+    sos = np.array([[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]], dtype=np.float64)
+    out_2d = _sosfilt(sos, np.zeros((2, 0), dtype=np.float32), axis=1)
+    assert out_2d.shape == (2, 0)
+    assert out_2d.dtype == np.float64
+
+    out_1d = _sosfilt(sos, np.zeros((0,), dtype=np.float32), axis=-1)
+    assert out_1d.shape == (0,)
+    assert out_1d.dtype == np.float64

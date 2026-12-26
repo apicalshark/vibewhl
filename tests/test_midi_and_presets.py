@@ -1795,3 +1795,61 @@ def test_midi_fx_rack_session_integration_validate_strips_and_inspect(
     sess_flat2.apply_channel_strip("lead", flat_preset)
     assert isinstance(sess_flat2.tracks["lead"].midi_fx, MidiFXChain)
     assert len(sess_flat2.tracks["lead"].midi_fx) == 1
+
+
+def test_namfx_weights_json_disallowed_in_presets_and_track_templates(
+    tmp_path: Path,
+) -> None:
+    """NamFX weights_json is blocked in FXStageSpec, presets, and TrackTemplates."""
+    import json
+
+    import pytest
+
+    from vibewhl.assembly.track_template import TrackTemplate
+    from vibewhl.core.presets import FXStageSpec, Preset
+    from vibewhl.fx import FXChain
+    from vibewhl.fx.presets import build_fx_chain_from_preset, fx_chain_to_specs
+
+    canary = tmp_path / "inert_nam_canary.json"
+    canary.write_text(json.dumps({"w1": [1.0, 1.0, 1.0, 1.0]}), encoding="utf-8")
+
+    # 1. FXStageSpec rejects weights_json (including empty string)
+    with pytest.raises(ValueError, match="weights_json"):
+        FXStageSpec(type="NamFX", params={"weights_json": str(canary)})
+    with pytest.raises(ValueError, match="weights_json"):
+        FXStageSpec(type="NamFX", params={"weights_json": ""})
+
+    # 2. build_fx_chain_from_preset rejects weights_json even if model_construct bypassed validation
+    bypassed_stage = FXStageSpec.model_construct(
+        type="NamFX", params={"weights_json": str(canary)}
+    )
+    bypassed_preset = Preset.model_construct(
+        name="untrusted_nam_preset",
+        kind="fx_chain",
+        effects=[bypassed_stage],
+        params={},
+    )
+    with pytest.raises(ValueError, match="weights_json"):
+        build_fx_chain_from_preset(bypassed_preset)
+
+    # 3. TrackTemplate.load(...).to_track_kwargs() rejects NamFX weights_json
+    tpl_path = tmp_path / "untrusted_nam.template.json"
+    tpl_payload = {
+        "name": "untrusted_nam_track",
+        "effects": [{"type": "NamFX", "params": {"weights_json": str(canary)}}],
+    }
+    tpl_path.write_text(json.dumps(tpl_payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="weights_json"):
+        TrackTemplate.load(tpl_path).to_track_kwargs()
+
+    # 4. Factory NamFX preset and fx_chain_to_specs round-trip still succeed
+    valid_preset = Preset(
+        name="valid_nam_preset",
+        kind="fx_chain",
+        effects=[FXStageSpec(type="NamFX", params={"model": "crunch_plex"})],
+    )
+    chain = build_fx_chain_from_preset(valid_preset)
+    assert isinstance(chain, FXChain)
+    specs = fx_chain_to_specs(chain)
+    assert len(specs) == 1
+    assert specs[0].type == "NamFX"

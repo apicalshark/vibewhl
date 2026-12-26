@@ -31,6 +31,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -599,6 +601,9 @@ _NAM_FACTORY_MODELS: dict[str, dict[str, Any]] = {
 }
 
 
+_MAX_NAM_WEIGHTS_JSON_BYTES = 10 * 1024 * 1024  # 10 MiB cap for local JSON weights
+
+
 @dataclass
 class NamFX(_CallableFX):
     """Lightweight pure-NumPy neural amp/cabinet waveshaper + tonal stack (``danja/downspout`` ``nam``, MIT)."""
@@ -646,12 +651,45 @@ class NamFX(_CallableFX):
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         if self.weights_json is not None:
             path = Path(self.weights_json)
-            if not path.is_file():
+            try:
+                st = path.stat()
+            except OSError as exc:
                 raise ParameterValidationError(
                     f"weights_json file not found: {self.weights_json!r}",
                     code="invalid_fx_parameter",
+                ) from exc
+            if not stat.S_ISREG(st.st_mode):
+                raise ParameterValidationError(
+                    f"weights_json must be a regular file: {self.weights_json!r}",
+                    code="invalid_fx_parameter",
                 )
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            if st.st_size > _MAX_NAM_WEIGHTS_JSON_BYTES:
+                raise ParameterValidationError(
+                    f"weights_json file exceeds maximum allowed size "
+                    f"({_MAX_NAM_WEIGHTS_JSON_BYTES} bytes): {self.weights_json!r}",
+                    code="invalid_fx_parameter",
+                )
+            with path.open("rb") as fh:
+                fstat = os.fstat(fh.fileno())
+                if not stat.S_ISREG(fstat.st_mode):
+                    raise ParameterValidationError(
+                        f"weights_json must be a regular file: {self.weights_json!r}",
+                        code="invalid_fx_parameter",
+                    )
+                if fstat.st_size > _MAX_NAM_WEIGHTS_JSON_BYTES:
+                    raise ParameterValidationError(
+                        f"weights_json file exceeds maximum allowed size "
+                        f"({_MAX_NAM_WEIGHTS_JSON_BYTES} bytes): {self.weights_json!r}",
+                        code="invalid_fx_parameter",
+                    )
+                raw_bytes = fh.read(_MAX_NAM_WEIGHTS_JSON_BYTES + 1)
+            if len(raw_bytes) > _MAX_NAM_WEIGHTS_JSON_BYTES:
+                raise ParameterValidationError(
+                    f"weights_json file exceeds maximum allowed size "
+                    f"({_MAX_NAM_WEIGHTS_JSON_BYTES} bytes): {self.weights_json!r}",
+                    code="invalid_fx_parameter",
+                )
+            raw = json.loads(raw_bytes.decode("utf-8"))
             w1 = np.asarray(
                 raw.get("w1", [[1.2], [-0.9], [1.8], [0.6]]), dtype=np.float32
             )

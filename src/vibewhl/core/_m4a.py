@@ -6,12 +6,14 @@ form a strictly one-way dependency (``buffer -> export -> _m4a`` and ``buffer ->
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 import warnings
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -33,9 +35,76 @@ __all__ = [
     "_safe_ffmpeg_file_arg",
     "_safe_player_file_arg",
     "compute_m4a_peak_trim_db",
+    "format_ffmetadata",
     "validate_m4a_export",
     "validate_m4a_export_options",
 ]
+
+
+def _escape_ffmetadata_value(value: str) -> str:
+    return (
+        str(value)
+        .replace("\\", "\\\\")
+        .replace("=", "\\=")
+        .replace(";", "\\;")
+        .replace("#", "\\#")
+        .replace("\n", "\\\n")
+    )
+
+
+def format_ffmetadata(
+    *,
+    tags: Mapping[str, str] | None = None,
+    chapters: Sequence[tuple[float, float | None, str]] = (),
+    duration_seconds: float | None = None,
+) -> str:
+    """Format an FFmpeg ``FFMETADATA1`` text document with global tags and chapters."""
+    lines: list[str] = [";FFMETADATA1"]
+    if tags:
+        meta_key_map = {
+            "title": "title",
+            "artist": "artist",
+            "album": "album",
+            "album_artist": "album_artist",
+            "composer": "composer",
+            "genre": "genre",
+            "date": "date",
+            "comment": "comment",
+            "bpm": "TBPM",
+            "replaygain_track_gain": "replaygain_track_gain",
+            "replaygain_track_peak": "replaygain_track_peak",
+            "replaygain_album_gain": "replaygain_album_gain",
+            "replaygain_album_peak": "replaygain_album_peak",
+            "r128_track_gain": "R128_TRACK_GAIN",
+            "r128_album_gain": "R128_ALBUM_GAIN",
+        }
+        for key, value in tags.items():
+            ff_key = meta_key_map.get(key)
+            if ff_key is not None:
+                lines.append(f"{ff_key}={_escape_ffmetadata_value(value)}")
+
+    ordered = sorted(chapters, key=lambda c: float(c[0]))
+    for idx, (start_s, end_s, title) in enumerate(ordered):
+        s_ms = max(0, round(float(start_s) * 1000.0))
+        if end_s is not None:
+            e_ms = max(s_ms, round(float(end_s) * 1000.0))
+        elif idx + 1 < len(ordered):
+            e_ms = max(s_ms, round(float(ordered[idx + 1][0]) * 1000.0))
+        elif duration_seconds is not None:
+            e_ms = max(s_ms, round(float(duration_seconds) * 1000.0))
+        else:
+            e_ms = s_ms
+        lines.extend(
+            [
+                "",
+                "[CHAPTER]",
+                "TIMEBASE=1/1000",
+                f"START={s_ms}",
+                f"END={e_ms}",
+                f"title={_escape_ffmetadata_value(title)}",
+            ]
+        )
+    return "\n".join(lines) + "\n"
 
 
 def _safe_player_file_arg(path: str | Path) -> str:
@@ -113,6 +182,7 @@ def _encode_m4a_frames(
     max_peak_dbfs: float | None = None,
     cutoff_hz: int | None = None,
     tags: Mapping[str, str] | None = None,
+    chapters: Sequence[tuple[float, float | None, str]] = (),
     warn_on_trim: bool = True,
 ) -> Path:
     """Shared ffmpeg M4A encoder used by AudioBuffer.save_m4a and core.export."""
@@ -166,27 +236,68 @@ def _encode_m4a_frames(
         str(CHANNELS),
         "-i",
         "pipe:0",
-        "-c:a",
-        codec,
-        "-b:a",
-        bitrate,
-        *codec_flags,
     ]
-    if tags:
-        meta_key_map = {
-            "title": "title",
-            "artist": "artist",
-            "album": "album",
-            "comment": "comment",
-            "bpm": "TBPM",
-        }
-        for key, value in tags.items():
-            ff_key = meta_key_map.get(key)
-            if ff_key is not None:
-                cmd.extend(["-metadata", f"{ff_key}={value}"])
-    safe_out = _safe_ffmpeg_file_arg(out)
-    cmd.extend(["-movflags", "+faststart", "-f", "ipod", safe_out])
-    proc = subprocess.run(cmd, input=pcm, capture_output=True, check=False)
+    ffmeta_tmp: Path | None = None
+    try:
+        if chapters:
+            duration_s = (
+                float(work.shape[0]) / float(sample_rate) if sample_rate > 0 else None
+            )
+            ffmeta_text = format_ffmetadata(
+                tags=tags,
+                chapters=chapters,
+                duration_seconds=duration_s,
+            )
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                suffix=".ffmeta",
+                delete=False,
+            ) as tmp_fh:
+                tmp_fh.write(ffmeta_text)
+                ffmeta_tmp = Path(tmp_fh.name)
+            cmd.extend(
+                [
+                    "-f",
+                    "ffmetadata",
+                    "-i",
+                    _safe_ffmpeg_file_arg(ffmeta_tmp),
+                    "-map",
+                    "0:a",
+                    "-map_metadata",
+                    "1",
+                    "-map_chapters",
+                    "1",
+                ]
+            )
+        cmd.extend(
+            [
+                "-c:a",
+                codec,
+                "-b:a",
+                bitrate,
+                *codec_flags,
+            ]
+        )
+        if tags and not chapters:
+            meta_key_map = {
+                "title": "title",
+                "artist": "artist",
+                "album": "album",
+                "comment": "comment",
+                "bpm": "TBPM",
+            }
+            for key, value in tags.items():
+                ff_key = meta_key_map.get(key)
+                if ff_key is not None:
+                    cmd.extend(["-metadata", f"{ff_key}={value}"])
+        safe_out = _safe_ffmpeg_file_arg(out)
+        cmd.extend(["-movflags", "+faststart", "-f", "ipod", safe_out])
+        proc = subprocess.run(cmd, input=pcm, capture_output=True, check=False)
+    finally:
+        if ffmeta_tmp is not None:
+            with contextlib.suppress(OSError):
+                ffmeta_tmp.unlink()
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(

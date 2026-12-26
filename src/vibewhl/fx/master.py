@@ -25,7 +25,7 @@ from vibewhl.core.dsp import (
     measure_true_peak_dbtp,
     validate_oversample,
 )
-from vibewhl.core.errors import DSPExecutionError
+from vibewhl.core.errors import DSPExecutionError, ParameterValidationError
 from vibewhl.core.params import Param
 from vibewhl.fx._master_dsp import (  # noqa: F401
     _apply_3band_mbc,
@@ -46,7 +46,7 @@ from vibewhl.fx._pedalboard import run_pedalboard
 register_soft_clip_resolver(lambda: _oversampled_soft_clip)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from vibewhl.core.timeline import Timeline
     from vibewhl.fx.chain import FXChain, FXStage
@@ -1343,3 +1343,148 @@ class MasterPipeline:
             lufs_measure_samples=lufs_measure_samples,
         )
         return mastered
+
+
+@dataclass
+class AlbumMasterResult:
+    """Result returned by :func:`master_album` with mastered tracks, loudness stats, and ReplayGain metadata."""
+
+    tracks: list[AudioBuffer]
+    track_lufs: list[float]
+    track_true_peaks_dbtp: list[float]
+    album_lufs: float
+    album_true_peak_dbtp: float
+    replaygain_album_gain: str
+    replaygain_album_peak: str
+    replaygain_track_gains: list[str]
+    replaygain_track_peaks: list[str]
+    applied_gain_db: list[float]
+
+
+def _format_rg_gain(lufs: float) -> str:
+    if not np.isfinite(lufs):
+        return "+0.00 dB"
+    return f"{(-18.0 - float(lufs)):+.2f} dB"
+
+
+def _format_rg_peak(buf: AudioBuffer) -> str:
+    peak = float(np.max(np.abs(buf.data))) if buf.num_samples > 0 else 0.0
+    return f"{peak:.6f}"
+
+
+def master_album(
+    tracks: Sequence[AudioBuffer],
+    *,
+    target_lufs: float = -14.0,
+    ceiling_dbtp: float = -1.0,
+    preserve_relative_loudness: bool = True,
+    max_relative_spread_db: float | None = None,
+    look: MasterLook | str | FXChain | None = None,
+    delivery_preset: DeliveryPreset | str | None = None,
+    tolerance_lufs: float = 0.5,
+) -> AlbumMasterResult:
+    """Master a sequence of album tracks with optional relative-loudness preservation and ReplayGain metadata.
+
+    When ``preserve_relative_loudness=True`` (the default), each track's loudness
+    offset relative to the album's energy-weighted mean LUFS is preserved while
+    anchoring the album average to ``target_lufs`` and enforcing ``ceiling_dbtp``
+    via the ADR 0003 8x VHQ true-peak brickwall limiter.
+    """
+    if not tracks:
+        raise ParameterValidationError(
+            "master_album() requires at least one AudioBuffer track",
+            parameter="tracks",
+            value=0,
+        )
+
+    eff_target = float(target_lufs)
+    eff_ceiling = float(ceiling_dbtp)
+    eff_tol = float(tolerance_lufs)
+    if delivery_preset is not None:
+        preset = resolve_delivery_preset(delivery_preset)
+        eff_target = float(preset.target_lufs)
+        eff_ceiling = float(preset.ceiling_dbtp)
+        eff_tol = float(preset.tolerance_lufs)
+
+    if max_relative_spread_db is not None and float(max_relative_spread_db) < 0.0:
+        raise ParameterValidationError(
+            f"max_relative_spread_db must be >= 0, got {max_relative_spread_db}",
+            parameter="max_relative_spread_db",
+            value=max_relative_spread_db,
+        )
+
+    pre_lufs: list[float] = [float(_measure_integrated_lufs(t)) for t in tracks]
+    finite_lufs = [v for v in pre_lufs if np.isfinite(v)]
+    if finite_lufs:
+        # Energy-weighted mean LUFS across non-silent tracks
+        mean_energy = float(np.mean([10.0 ** (v / 10.0) for v in finite_lufs]))
+        album_pre_lufs = float(10.0 * np.log10(max(mean_energy, 1e-12)))
+    else:
+        album_pre_lufs = eff_target
+
+    mastered_tracks: list[AudioBuffer] = []
+    post_lufs: list[float] = []
+    post_peaks_dbtp: list[float] = []
+    applied_gains: list[float] = []
+    rg_track_gains: list[str] = []
+    rg_track_peaks: list[str] = []
+
+    for buf, raw_lufs in zip(tracks, pre_lufs, strict=True):
+        if not np.isfinite(raw_lufs) or buf.num_samples == 0:
+            mastered_tracks.append(buf)
+            post_lufs.append(float("-inf"))
+            post_peaks_dbtp.append(float("-inf"))
+            applied_gains.append(0.0)
+            rg_track_gains.append("+0.00 dB")
+            rg_track_peaks.append(_format_rg_peak(buf))
+            continue
+
+        if preserve_relative_loudness:
+            offset_db = float(raw_lufs - album_pre_lufs)
+            if max_relative_spread_db is not None:
+                spread = float(max_relative_spread_db)
+                offset_db = float(np.clip(offset_db, -spread, spread))
+            track_target = eff_target + offset_db
+        else:
+            track_target = eff_target
+
+        m_buf = master_bus(
+            buf,
+            target_lufs=track_target,
+            ceiling_dbtp=eff_ceiling,
+            tolerance_lufs=eff_tol,
+            look=look,
+        )
+        m_lufs = float(_measure_integrated_lufs(m_buf))
+        m_tp = float(measure_true_peak_dbtp(m_buf, oversample=8, quality="VHQ"))
+        mastered_tracks.append(m_buf)
+        post_lufs.append(m_lufs)
+        post_peaks_dbtp.append(m_tp)
+        applied_gains.append(float(m_lufs - raw_lufs) if np.isfinite(m_lufs) else 0.0)
+        rg_track_gains.append(_format_rg_gain(m_lufs))
+        rg_track_peaks.append(_format_rg_peak(m_buf))
+
+    non_empty = [t.data for t in mastered_tracks if t.num_samples > 0]
+    if non_empty:
+        concat_buf = AudioBuffer(np.concatenate(non_empty, axis=1))
+        album_lufs = float(_measure_integrated_lufs(concat_buf))
+        album_lin_peak = float(np.max(np.abs(concat_buf.data)))
+    else:
+        album_lufs = float("-inf")
+        album_lin_peak = 0.0
+
+    finite_tps = [tp for tp in post_peaks_dbtp if np.isfinite(tp)]
+    album_tp = max(finite_tps) if finite_tps else float("-inf")
+
+    return AlbumMasterResult(
+        tracks=mastered_tracks,
+        track_lufs=post_lufs,
+        track_true_peaks_dbtp=post_peaks_dbtp,
+        album_lufs=album_lufs,
+        album_true_peak_dbtp=album_tp,
+        replaygain_album_gain=_format_rg_gain(album_lufs),
+        replaygain_album_peak=f"{album_lin_peak:.6f}",
+        replaygain_track_gains=rg_track_gains,
+        replaygain_track_peaks=rg_track_peaks,
+        applied_gain_db=applied_gains,
+    )

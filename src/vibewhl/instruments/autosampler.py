@@ -1,0 +1,296 @@
+"""Pure-Python SFZ auto-sampler for capturing any Instrument into WAV + SFZ (ADR 0007 / 0012)."""
+
+from __future__ import annotations
+
+import inspect
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.errors import ParameterValidationError, TypeValidationError
+from vibewhl.core.timeline import NoteEvent, Timeline
+from vibewhl.instruments.sfz import SFZRegion, write_sfz
+
+__all__ = [
+    "AutoSampleConfig",
+    "AutoSampleResult",
+    "auto_sample",
+]
+
+
+@dataclass(frozen=True)
+class AutoSampleConfig:
+    """Configuration for :func:`auto_sample` note/velocity/round-robin capture grids."""
+
+    low_note: int = 36
+    high_note: int = 84
+    note_step: int = 6
+    velocity_layers: tuple[int, ...] = (64, 112)
+    round_robins: int = 1
+    note_duration_s: float = 1.5
+    tail_s: float = 0.5
+    bpm: float = 120.0
+    sample_rate: int = SAMPLE_RATE
+    subtype: str = "PCM_24"
+    normalize_peak_db: float | None = None
+    ampeg_release: float = 0.25
+    samples_subdir: str = "samples"
+    name: str = "autosampled"
+
+    def __post_init__(self) -> None:
+        if not (0 <= int(self.low_note) <= 127):
+            raise ParameterValidationError(
+                f"AutoSampleConfig.low_note must be in 0..127, got {self.low_note}",
+                parameter="low_note",
+                value=self.low_note,
+                valid_range="0..127",
+            )
+        if not (0 <= int(self.high_note) <= 127):
+            raise ParameterValidationError(
+                f"AutoSampleConfig.high_note must be in 0..127, got {self.high_note}",
+                parameter="high_note",
+                value=self.high_note,
+                valid_range="0..127",
+            )
+        if int(self.low_note) > int(self.high_note):
+            raise ParameterValidationError(
+                f"AutoSampleConfig.low_note ({self.low_note}) must be <= high_note ({self.high_note})",
+                parameter="low_note",
+                value=self.low_note,
+            )
+        if int(self.note_step) < 1:
+            raise ParameterValidationError(
+                f"AutoSampleConfig.note_step must be >= 1, got {self.note_step}",
+                parameter="note_step",
+                value=self.note_step,
+                valid_range=">= 1",
+            )
+        if not self.velocity_layers:
+            raise ParameterValidationError(
+                "AutoSampleConfig.velocity_layers must contain at least one velocity",
+                parameter="velocity_layers",
+            )
+        for v in self.velocity_layers:
+            if not (1 <= int(v) <= 127):
+                raise ParameterValidationError(
+                    f"AutoSampleConfig velocity must be in 1..127, got {v}",
+                    parameter="velocity_layers",
+                    value=v,
+                    valid_range="1..127",
+                )
+        if int(self.round_robins) < 1:
+            raise ParameterValidationError(
+                f"AutoSampleConfig.round_robins must be >= 1, got {self.round_robins}",
+                parameter="round_robins",
+                value=self.round_robins,
+                valid_range=">= 1",
+            )
+        if float(self.note_duration_s) <= 0.0:
+            raise ParameterValidationError(
+                f"AutoSampleConfig.note_duration_s must be > 0, got {self.note_duration_s}",
+                parameter="note_duration_s",
+                value=self.note_duration_s,
+            )
+        if float(self.tail_s) < 0.0:
+            raise ParameterValidationError(
+                f"AutoSampleConfig.tail_s must be >= 0, got {self.tail_s}",
+                parameter="tail_s",
+                value=self.tail_s,
+            )
+        if float(self.bpm) <= 0.0:
+            raise ParameterValidationError(
+                f"AutoSampleConfig.bpm must be > 0, got {self.bpm}",
+                parameter="bpm",
+                value=self.bpm,
+            )
+
+
+@dataclass
+class AutoSampleResult:
+    """Output bundle returned by :func:`auto_sample`."""
+
+    sfz_path: Path
+    samples_dir: Path
+    sample_paths: list[Path]
+    regions: list[SFZRegion]
+    note_count: int
+    velocity_layer_count: int
+    round_robin_count: int
+
+
+def _compute_note_zones(notes: list[int]) -> list[tuple[int, int, int]]:
+    """Partition MIDI note range into contiguous ``(lokey, hikey, root)`` zones."""
+    zones: list[tuple[int, int, int]] = []
+    for i, root in enumerate(notes):
+        if i == 0:
+            lokey = 0
+        else:
+            prev = notes[i - 1]
+            lokey = prev + (root - prev) // 2 + 1
+        if i == len(notes) - 1:
+            hikey = 127
+        else:
+            nxt = notes[i + 1]
+            hikey = root + (nxt - root) // 2
+        zones.append((max(0, lokey), min(127, hikey), root))
+    return zones
+
+
+def _compute_velocity_zones(velocities: list[int]) -> list[tuple[int, int, int]]:
+    """Partition MIDI velocities ``0..127`` into ``(lovel, hivel, sample_vel)``."""
+    sorted_vels = sorted(dict.fromkeys(int(v) for v in velocities))
+    zones: list[tuple[int, int, int]] = []
+    prev_hi = -1
+    for i, vel in enumerate(sorted_vels):
+        lovel = 0 if i == 0 else prev_hi + 1
+        hivel = 127 if i == len(sorted_vels) - 1 else vel
+        hivel = max(lovel, min(127, hivel))
+        zones.append((lovel, hivel, vel))
+        prev_hi = hivel
+    return zones
+
+
+def _render_single_sample(
+    instrument: Any,
+    note_event: NoteEvent,
+    timeline: Timeline,
+    total_samples: int,
+) -> AudioBuffer:
+    render_fn = getattr(instrument, "render", None)
+    if not callable(render_fn):
+        raise TypeValidationError(
+            "auto_sample() requires an instrument with a callable render() method",
+            expected_type="InstrumentProtocol",
+            actual_type=type(instrument).__name__,
+        )
+    sig = inspect.signature(render_fn)
+    params = sig.parameters
+    accepts_var_kw = any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    kwargs: dict[str, Any] = {}
+    if "timeline" in params or accepts_var_kw:
+        kwargs["timeline"] = timeline
+    if "total_samples" in params or accepts_var_kw:
+        kwargs["total_samples"] = total_samples
+    buf = render_fn([note_event], **kwargs)
+    if not isinstance(buf, AudioBuffer):
+        raise TypeValidationError(
+            "Instrument.render() must return an AudioBuffer",
+            expected_type="AudioBuffer",
+            actual_type=type(buf).__name__,
+        )
+    if buf.num_samples < total_samples or buf.num_samples > total_samples:
+        buf = buf.pad_or_trim(total_samples)
+    return buf
+
+
+def auto_sample(
+    instrument: Any,
+    output_dir: str | Path,
+    config: AutoSampleConfig | None = None,
+    *,
+    sfz_filename: str | None = None,
+) -> AutoSampleResult:
+    """Capture any :class:`InstrumentProtocol` across a note/velocity/round-robin grid into WAV + SFZ."""
+    cfg = config if config is not None else AutoSampleConfig()
+    out_root = Path(output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    samples_dir = out_root / cfg.samples_subdir
+    samples_dir.mkdir(parents=True, exist_ok=True)
+
+    sampled_notes = list(
+        range(int(cfg.low_note), int(cfg.high_note) + 1, int(cfg.note_step))
+    )
+    if sampled_notes[-1] != int(cfg.high_note):
+        sampled_notes.append(int(cfg.high_note))
+
+    note_zones = _compute_note_zones(sampled_notes)
+    vel_zones = _compute_velocity_zones(list(cfg.velocity_layers))
+    rr_count = int(cfg.round_robins)
+
+    tl = Timeline(bpm=float(cfg.bpm))
+    dur_beats = float(cfg.note_duration_s) * (float(cfg.bpm) / 60.0)
+    total_samples = max(
+        1, round((float(cfg.note_duration_s) + float(cfg.tail_s)) * SAMPLE_RATE)
+    )
+
+    regions: list[SFZRegion] = []
+    sample_paths: list[Path] = []
+    safe_prefix = (
+        "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in cfg.name)
+        or "autosampled"
+    )
+
+    for lokey, hikey, root_note in note_zones:
+        for lovel, hivel, sample_vel in vel_zones:
+            for rr_idx in range(1, rr_count + 1):
+                note_evt = NoteEvent(
+                    pitch=root_note,
+                    start_beat=0.0,
+                    duration_beats=max(1e-3, dur_beats),
+                    velocity=sample_vel,
+                )
+                buf = _render_single_sample(instrument, note_evt, tl, total_samples)
+                if cfg.normalize_peak_db is not None:
+                    peak = (
+                        float(np.max(np.abs(buf.data))) if buf.num_samples > 0 else 0.0
+                    )
+                    if peak > 1e-8:
+                        target_lin = float(
+                            10.0 ** (float(cfg.normalize_peak_db) / 20.0)
+                        )
+                        buf = AudioBuffer(
+                            np.clip(buf.data * (target_lin / peak), -1.0, 1.0).astype(
+                                np.float32
+                            ),
+                            sample_rate=buf.sample_rate,
+                        )
+
+                rr_suffix = f"_rr{rr_idx}" if rr_count > 1 else ""
+                wav_name = (
+                    f"{safe_prefix}_n{root_note:03d}_v{sample_vel:03d}{rr_suffix}.wav"
+                )
+                wav_path = samples_dir / wav_name
+                buf.save_wav(wav_path, subtype=cfg.subtype)
+                sample_paths.append(wav_path)
+
+                regions.append(
+                    SFZRegion(
+                        sample=wav_path,
+                        lokey=lokey,
+                        hikey=hikey,
+                        pitch_keycenter=root_note,
+                        lovel=lovel,
+                        hivel=hivel,
+                        seq_length=rr_count,
+                        seq_position=rr_idx,
+                        ampeg_release=float(cfg.ampeg_release),
+                    )
+                )
+
+    sfz_name = sfz_filename or f"{safe_prefix}.sfz"
+    if not sfz_name.lower().endswith(".sfz"):
+        sfz_name = f"{sfz_name}.sfz"
+    sfz_path = out_root / sfz_name
+    write_sfz(
+        regions,
+        sfz_path,
+        comment=(
+            f"Auto-sampled by vibewhl ({len(sampled_notes)} notes x "
+            f"{len(vel_zones)} velocity layers x {rr_count} RR)"
+        ),
+    )
+
+    return AutoSampleResult(
+        sfz_path=sfz_path,
+        samples_dir=samples_dir,
+        sample_paths=sample_paths,
+        regions=regions,
+        note_count=len(sampled_notes),
+        velocity_layer_count=len(vel_zones),
+        round_robin_count=rr_count,
+    )

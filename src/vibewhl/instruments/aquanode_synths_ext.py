@@ -73,6 +73,8 @@ def _apply_vowel_formants(
     stereo: np.ndarray, vowel: float, *, resonance: float = 4.5, mix: float = 0.65
 ) -> np.ndarray:
     """Morph across a-e-i-o-u vowel formants using parallel bandpass resonators."""
+    if stereo.shape[1] == 0:
+        return stereo.astype(np.float32, copy=True)
     anchors = np.array(
         [
             [730.0, 1090.0, 2440.0],  # a
@@ -308,6 +310,8 @@ class AM20Synth(_AquanodeBaseSynth):
             tail_seconds=tail_seconds,
             cc_events=cc_events,
         )
+        if total <= 0:
+            return self._finalize(out, cc_events, tl, total)
         ratio = 2.0 ** (self.osc2_semitones / 12.0)
         for note, s0, gate, n_len, freq in _render_note_spans(
             notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
@@ -543,6 +547,8 @@ class AquanovaSynth(_AquanodeBaseSynth):
             tail_seconds=tail_seconds,
             cc_events=cc_events,
         )
+        if total <= 0:
+            return self._finalize(out, cc_events, tl, total)
         d = 2.0 ** (self.detune_cents / 1200.0)
         for note, s0, gate, n_len, freq in _render_note_spans(
             notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
@@ -754,6 +760,8 @@ class AdditiveKeysSynth(_AquanodeBaseSynth):
             tail_seconds=tail_seconds,
             cc_events=cc_events,
         )
+        if total <= 0:
+            return self._finalize(out, cc_events, tl, total)
         for note, s0, gate, n_len, freq in _render_note_spans(
             notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):
@@ -1497,6 +1505,8 @@ class GrowlSynth(_AquanodeBaseSynth):
             tail_seconds=tail_seconds,
             cc_events=cc_events,
         )
+        if total <= 0:
+            return self._finalize(out, cc_events, tl, total)
         for note, s0, gate, n_len, freq in _render_note_spans(
             notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):

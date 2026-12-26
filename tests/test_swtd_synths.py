@@ -490,3 +490,33 @@ def test_swtd_synths_catalog_registration() -> None:
         assert entry["kind"] == "instrument"
         assert entry["category"] == "synth"
         assert "swtd" in entry["tags"]
+
+
+def test_offworld_synth_empty_and_zero_duration_render() -> None:
+    """OffworldSynth and _highpass_12db handle empty note lists and zero-duration clips cleanly."""
+    from vibewhl.core.buffer import AudioBuffer
+    from vibewhl.instruments.swtd_synths_analog import _highpass_12db
+
+    synth = OffworldSynth(rain_level=0.5)
+    tl = Timeline(bpm=120.0)
+    note = NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100)
+
+    buf_empty = synth.render([], timeline=tl)
+    assert isinstance(buf_empty, AudioBuffer)
+    assert buf_empty.sample_rate == SAMPLE_RATE
+    assert buf_empty.data.dtype == np.float32
+    assert buf_empty.data.shape == (2, 0)
+
+    buf_zero = synth.render([note], timeline=tl, duration_beats=0.0)
+    assert isinstance(buf_zero, AudioBuffer)
+    assert buf_zero.sample_rate == SAMPLE_RATE
+    assert buf_zero.data.dtype == np.float32
+    assert np.all(np.isfinite(buf_zero.data))
+
+    hp_2d = _highpass_12db(np.zeros((2, 0), dtype=np.float64), 2800.0, 0.1)
+    assert hp_2d.shape == (2, 0)
+    assert hp_2d.dtype == np.float64
+
+    hp_1d = _highpass_12db(np.zeros((0,), dtype=np.float64), 2800.0, 0.1)
+    assert hp_1d.shape == (0,)
+    assert hp_1d.dtype == np.float64

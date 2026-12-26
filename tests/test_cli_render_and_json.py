@@ -286,7 +286,17 @@ def test_render_rejects_invalid_format_before_running_script(tmp_path: Path) -> 
     assert res.exit_code == int(cli.CLIExitCode.INVALID_ARGUMENT)
     err = json.loads(res.stdout)
     assert err["error_code"] == "INVALID_ARGUMENT"
-    assert set(err["valid_values"]) == {"wav", "flac", "mp3", "ogg", "aiff", "m4a"}
+    assert set(err["valid_values"]) == {
+        "wav",
+        "rf64",
+        "w64",
+        "flac",
+        "mp3",
+        "ogg",
+        "opus",
+        "aiff",
+        "m4a",
+    }
 
 
 # --- Requirement 5: --dry-run, --bars, and --tracks ---

@@ -19,6 +19,7 @@ from vibewhl.core._asset_resolver import (
     resolve_asset_path,
 )
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.params import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments.protocol import (
@@ -982,6 +983,7 @@ class DrumPad:
     vel_to_filter_hz: float = 0.0
     vel_to_decay: float = 0.0
     vel_to_gain_db: float = 0.0
+    name: str | None = None
 
     def uses_dawdreamer(self, _seen: set[int] | None = None) -> bool:
         """Return True if this pad's FX or any layer generator invokes DawDreamer/Faust."""
@@ -1231,6 +1233,7 @@ class DrumKit(ExpressiveInstrumentMixin):
                 cfg = self._pad_configs[note_id]
                 pads_info[str(note_id)] = {
                     "materialized": True,
+                    "name": getattr(cfg, "name", None),
                     "gain_db": float(getattr(cfg, "gain_db", 0.0)),
                     "pan": float(getattr(cfg, "pan", 0.0)),
                     "tune_semitones": float(getattr(cfg, "tune_semitones", 0.0)),
@@ -1259,6 +1262,189 @@ class DrumKit(ExpressiveInstrumentMixin):
             },
             "pads": pads_info,
         }
+
+    @property
+    def pad_names(self) -> dict[int, str]:
+        """Mapping of MIDI note number to optional human-readable pad name."""
+        return {
+            note_id: cfg.name
+            for note_id, cfg in sorted(self._pad_configs.items())
+            if cfg.name is not None
+        }
+
+    @classmethod
+    def from_audio_slices(
+        cls,
+        slices: Sequence[AudioBuffer],
+        *,
+        start_note: int = 36,
+        midi_notes: Sequence[int] | None = None,
+        mapping: Literal["chromatic", "gm"] = "chromatic",
+        pad_names: Sequence[str] | None = None,
+        gain_db: float | Sequence[float] | Mapping[int, float] = 0.0,
+        pan: float | Sequence[float] | Mapping[int, float] = 0.0,
+        tune_semitones: float | Sequence[float] | Mapping[int, float] = 0.0,
+        vel_to_gain_db: float = 0.0,
+        choke_groups: Mapping[int, Sequence[int]] | None = None,
+        exclusive: bool = False,
+        choke_fade_ms: float = 4.0,
+        skip_empty: bool = True,
+    ) -> DrumKit:
+        """Build a :class:`DrumKit` from an ordered sequence of audio slices.
+
+        Parameters
+        ----------
+        slices:
+            Audio slices to map onto drum pads. Empty (zero-sample) slices are
+            skipped cleanly when ``skip_empty=True`` (the default).
+        start_note:
+            Starting MIDI note for ``mapping="chromatic"`` (default ``36`` / C1).
+        midi_notes:
+            Optional explicit MIDI note numbers (one per slice). Overrides
+            ``start_note`` and ``mapping``.
+        mapping:
+            ``"chromatic"`` (default, starting at ``start_note``) or ``"gm"``
+            (standard General MIDI percussion layout starting at 36, 38, 42, ...).
+        pad_names:
+            Optional human-readable names for each pad (defaults to ``"slice_00"``, ...).
+        gain_db, pan, tune_semitones:
+            Scalar, per-slice sequence, or ``{slice_index: value}`` mapping.
+        vel_to_gain_db:
+            Optional velocity-to-gain sensitivity in dB applied to every pad.
+        choke_groups:
+            Optional explicit choke group mapping ``{trigger_note: [target_notes]}``.
+        exclusive:
+            If True, every created pad chokes all other pads in the kit.
+        choke_fade_ms:
+            Choke fade-out duration in milliseconds.
+        skip_empty:
+            When True (default), skip slices with zero samples instead of adding
+            silent pads.
+        """
+        if mapping not in ("chromatic", "gm"):
+            raise ParameterValidationError(
+                f"DrumKit.from_audio_slices mapping must be 'chromatic' or 'gm', got {mapping!r}",
+                parameter="mapping",
+                value=mapping,
+            )
+        base_note = int(start_note)
+        if not (0 <= base_note <= 127):
+            raise ParameterValidationError(
+                f"DrumKit.from_audio_slices start_note must be in 0..127, got {start_note}",
+                parameter="start_note",
+                value=start_note,
+                valid_range="0..127",
+            )
+
+        gm_order: tuple[int, ...] = (
+            36,
+            38,
+            42,
+            46,
+            39,
+            37,
+            41,
+            45,
+            48,
+            49,
+            51,
+            43,
+            47,
+            50,
+            52,
+            55,
+        )
+
+        def _pick_float(
+            spec: float | Sequence[float] | Mapping[int, float],
+            idx: int,
+            default: float,
+        ) -> float:
+            if isinstance(spec, Mapping):
+                return float(spec.get(idx, default))
+            if isinstance(spec, Sequence) and not isinstance(spec, (str, bytes)):
+                return float(spec[idx]) if idx < len(spec) else default
+            return float(spec)
+
+        def _note_for_index(idx: int) -> int:
+            if midi_notes is not None:
+                if idx >= len(midi_notes):
+                    raise ParameterValidationError(
+                        f"midi_notes has {len(midi_notes)} entries, fewer than slice index {idx}",
+                        parameter="midi_notes",
+                        value=len(midi_notes),
+                    )
+                note_val = int(midi_notes[idx])
+            elif mapping == "gm":
+                if idx < len(gm_order):
+                    note_val = gm_order[idx]
+                else:
+                    note_val = 56 + (idx - len(gm_order))
+            else:
+                note_val = base_note + idx
+            if not (0 <= note_val <= 127):
+                raise ParameterValidationError(
+                    f"Mapped MIDI note {note_val} for slice {idx} is out of range 0..127",
+                    parameter="start_note",
+                    value=note_val,
+                    valid_range="0..127",
+                )
+            return note_val
+
+        kit = cls(
+            pads={},
+            choke_groups={} if choke_groups is None else choke_groups,
+            choke_fade_ms=choke_fade_ms,
+        )
+        assigned_notes: list[int] = []
+        for idx, sl in enumerate(slices):
+            if not isinstance(sl, AudioBuffer):
+                raise ParameterValidationError(
+                    f"Slice {idx} must be an AudioBuffer, got {type(sl).__name__}",
+                    parameter="slices",
+                )
+            if skip_empty and sl.num_samples == 0:
+                continue
+            note_id = _note_for_index(idx)
+            g_db = _pick_float(gain_db, idx, 0.0)
+            p_val = float(np.clip(_pick_float(pan, idx, 0.0), -1.0, 1.0))
+            t_st = _pick_float(tune_semitones, idx, 0.0)
+            pad_name = (
+                str(pad_names[idx])
+                if pad_names is not None and idx < len(pad_names)
+                else f"slice_{idx:02d}"
+            )
+            proc = (
+                _process_pad_buffer(
+                    sl,
+                    gain_db=g_db,
+                    pan=p_val,
+                    tune_semitones=t_st,
+                )
+                if sl.num_samples > 0
+                else AudioBuffer.silence(0)
+            )
+            kit.set_pad(
+                note_id,
+                DrumPad(
+                    layers=[DrumPadLayer(buffer=proc, lovel=0, hivel=127)],
+                    gain_db=g_db,
+                    pan=p_val,
+                    tune_semitones=t_st,
+                    vel_to_gain_db=float(vel_to_gain_db),
+                    name=pad_name,
+                ),
+            )
+            assigned_notes.append(note_id)
+
+        if exclusive and len(assigned_notes) > 1:
+            for note_id in assigned_notes:
+                others = [n for n in assigned_notes if n != note_id]
+                existing = kit.choke_groups.get(note_id, [])
+                merged = list(dict.fromkeys([*existing, *others]))
+                kit.choke_groups[note_id] = merged
+
+        return kit
 
     def _get_pad_config(self, note_id: int) -> DrumPad | None:
         cfg = self._pad_configs.get(note_id)
@@ -1721,6 +1907,11 @@ class DrumKit(ExpressiveInstrumentMixin):
                 filter_mode=(
                     filter_mode if filter_mode != "lowpass" else source.filter_mode
                 ),
+                vel_to_pitch_st=float(source.vel_to_pitch_st),
+                vel_to_filter_hz=float(source.vel_to_filter_hz),
+                vel_to_decay=float(source.vel_to_decay),
+                vel_to_gain_db=float(source.vel_to_gain_db),
+                name=source.name,
             )
         elif isinstance(source, (list, tuple)) and not isinstance(source, (str, bytes)):
             if not source:

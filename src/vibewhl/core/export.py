@@ -68,6 +68,19 @@ _MP3_VALID_CBR_KBPS: frozenset[int] = frozenset(
 _OGG_VALID_KBPS: frozenset[int] = frozenset(
     {64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 500}
 )
+_OPUS_VALID_SAMPLE_RATES: frozenset[int] = frozenset({8000, 12000, 16000, 24000, 48000})
+_OPUS_MIN_KBPS: int = 6
+_OPUS_MAX_KBPS: int = 510
+_WAV_RF64_PROMOTION_BYTES: int = 0xFFFFFFFF
+_SUBTYPE_BYTES_PER_SAMPLE: dict[str, int] = {
+    "PCM_U8": 1,
+    "PCM_S8": 1,
+    "PCM_16": 2,
+    "PCM_24": 3,
+    "PCM_32": 4,
+    "FLOAT": 4,
+    "DOUBLE": 8,
+}
 _PEDALBOARD_NAMED_QUALITIES: frozenset[str] = frozenset(
     {"best", "worst", "fastest", "slowest"}
 )
@@ -112,21 +125,31 @@ _METADATA_KEYS: frozenset[str] = frozenset(
         "cue_markers",
         "sampler_loop",
         "ixml",
+        "replaygain_track_gain",
+        "replaygain_track_peak",
+        "replaygain_album_gain",
+        "replaygain_album_peak",
+        "r128_track_gain",
+        "r128_album_gain",
+        "chapters",
     }
 )
 
 _EXTENSION_TO_FORMAT: dict[str, str] = {
     ".wav": "wav",
+    ".rf64": "rf64",
+    ".w64": "w64",
     ".flac": "flac",
     ".mp3": "mp3",
     ".ogg": "ogg",
+    ".opus": "opus",
     ".aif": "aiff",
     ".aiff": "aiff",
     ".m4a": "m4a",
 }
 
-_LOSSLESS_FORMATS: frozenset[str] = frozenset({"wav", "flac", "aiff"})
-_LOSSY_FORMATS: frozenset[str] = frozenset({"mp3", "ogg", "m4a"})
+_LOSSLESS_FORMATS: frozenset[str] = frozenset({"wav", "rf64", "w64", "flac", "aiff"})
+_LOSSY_FORMATS: frozenset[str] = frozenset({"mp3", "ogg", "opus", "m4a"})
 
 _BITRATE_RE = re.compile(r"^\s*(\d+)\s*(?:k|kbps)?\s*$", re.IGNORECASE)
 _VBR_RE = re.compile(r"^\s*v([0-9])\s*$", re.IGNORECASE)
@@ -136,9 +159,12 @@ class ExportFormat(StrEnum):
     """Supported audio export container formats."""
 
     WAV = "wav"
+    RF64 = "rf64"
+    W64 = "w64"
     FLAC = "flac"
     MP3 = "mp3"
     OGG = "ogg"
+    OPUS = "opus"
     AIFF = "aiff"
     M4A = "m4a"
 
@@ -210,8 +236,120 @@ class ExportResult(os.PathLike[str]):
 
 
 @dataclass(frozen=True)
+class ChapterMarker:
+    """Timed chapter marker for MP3 (ID3 CHAP/CTOC), Vorbis/FLAC/Opus, and M4A exports."""
+
+    start_seconds: float
+    end_seconds: float | None = None
+    title: str = ""
+
+    def __post_init__(self) -> None:
+        if isinstance(self.start_seconds, bool) or not isinstance(
+            self.start_seconds, (int, float)
+        ):
+            raise TypeValidationError(
+                f"ChapterMarker.start_seconds must be a float, got {type(self.start_seconds).__name__}",
+                parameter="ChapterMarker.start_seconds",
+                expected_type="float",
+                actual_type=type(self.start_seconds).__name__,
+            )
+        start_f = float(self.start_seconds)
+        if not math.isfinite(start_f) or start_f < 0.0:
+            raise ParameterValidationError(
+                f"ChapterMarker.start_seconds must be finite and >= 0, got {self.start_seconds!r}",
+                parameter="ChapterMarker.start_seconds",
+                value=self.start_seconds,
+            )
+        object.__setattr__(self, "start_seconds", start_f)
+        if self.end_seconds is not None:
+            if isinstance(self.end_seconds, bool) or not isinstance(
+                self.end_seconds, (int, float)
+            ):
+                raise TypeValidationError(
+                    f"ChapterMarker.end_seconds must be a float or None, got {type(self.end_seconds).__name__}",
+                    parameter="ChapterMarker.end_seconds",
+                    expected_type="float | None",
+                    actual_type=type(self.end_seconds).__name__,
+                )
+            end_f = float(self.end_seconds)
+            if not math.isfinite(end_f) or end_f < start_f:
+                raise ParameterValidationError(
+                    f"ChapterMarker.end_seconds ({end_f}) must be finite and >= start_seconds ({start_f})",
+                    parameter="ChapterMarker.end_seconds",
+                    value=self.end_seconds,
+                )
+            object.__setattr__(self, "end_seconds", end_f)
+        if not isinstance(self.title, str):
+            raise TypeValidationError(
+                f"ChapterMarker.title must be a str, got {type(self.title).__name__}",
+                parameter="ChapterMarker.title",
+                expected_type="str",
+                actual_type=type(self.title).__name__,
+            )
+
+
+def _format_replaygain_db(value: float | str) -> str:
+    if isinstance(value, bool):
+        raise TypeValidationError(
+            f"ReplayGain gain must be a float or str, got {type(value).__name__}",
+            expected_type="float | str",
+            actual_type=type(value).__name__,
+        )
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            raise ParameterValidationError("ReplayGain gain string must be non-empty.")
+        return s
+    num = float(value)
+    if not math.isfinite(num):
+        raise ParameterValidationError(f"ReplayGain gain must be finite, got {value!r}")
+    return f"{num:+.2f} dB"
+
+
+def _format_replaygain_peak(value: float | str) -> str:
+    if isinstance(value, bool):
+        raise TypeValidationError(
+            f"ReplayGain peak must be a float or str, got {type(value).__name__}",
+            expected_type="float | str",
+            actual_type=type(value).__name__,
+        )
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            raise ParameterValidationError("ReplayGain peak string must be non-empty.")
+        return s
+    num = float(value)
+    if not math.isfinite(num) or num < 0.0:
+        raise ParameterValidationError(
+            f"ReplayGain peak must be finite and >= 0, got {value!r}"
+        )
+    return f"{num:.6f}"
+
+
+def _format_r128_gain(value: float | str) -> str:
+    """Format RFC 7845 / EBU R128 Q7.8 fixed-point gain integer string."""
+    if isinstance(value, bool):
+        raise TypeValidationError(
+            f"R128 gain must be an int, float, or str, got {type(value).__name__}",
+            expected_type="int | float | str",
+            actual_type=type(value).__name__,
+        )
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            raise ParameterValidationError("R128 gain string must be non-empty.")
+        return s
+    if isinstance(value, int):
+        return str(max(-32768, min(32767, value)))
+    num = float(value)
+    if not math.isfinite(num):
+        raise ParameterValidationError(f"R128 gain must be finite, got {value!r}")
+    return str(max(-32768, min(32767, round(num * 256.0))))
+
+
+@dataclass(frozen=True)
 class ExportMetadata:
-    """Container metadata tags, cover art, and WAV RIFF chunk metadata."""
+    """Container metadata tags, cover art, ReplayGain/R128, chapters, and WAV RIFF chunk metadata."""
 
     title: str | None = None
     artist: str | None = None
@@ -254,6 +392,61 @@ class ExportMetadata:
     cue_markers: tuple[CueMarker, ...] = ()
     sampler_loop: SamplerLoop | None = None
     ixml: IxmlMetadata | None = None
+    replaygain_track_gain: Annotated[
+        float | str | None,
+        Param(
+            min=-60.0,
+            max=60.0,
+            unit="dB",
+            description="ReplayGain 2.0 track gain adjustment",
+        ),
+    ] = None
+    replaygain_track_peak: Annotated[
+        float | str | None,
+        Param(
+            min=0.0,
+            max=10.0,
+            unit="linear",
+            description="ReplayGain 2.0 track sample peak",
+        ),
+    ] = None
+    replaygain_album_gain: Annotated[
+        float | str | None,
+        Param(
+            min=-60.0,
+            max=60.0,
+            unit="dB",
+            description="ReplayGain 2.0 album gain adjustment",
+        ),
+    ] = None
+    replaygain_album_peak: Annotated[
+        float | str | None,
+        Param(
+            min=0.0,
+            max=10.0,
+            unit="linear",
+            description="ReplayGain 2.0 album sample peak",
+        ),
+    ] = None
+    r128_track_gain: Annotated[
+        int | float | str | None,
+        Param(
+            min=-128.0,
+            max=128.0,
+            unit="dB",
+            description="RFC 7845 / EBU R128 track gain",
+        ),
+    ] = None
+    r128_album_gain: Annotated[
+        int | float | str | None,
+        Param(
+            min=-128.0,
+            max=128.0,
+            unit="dB",
+            description="RFC 7845 / EBU R128 album gain",
+        ),
+    ] = None
+    chapters: tuple[ChapterMarker, ...] = ()
 
     def __post_init__(self) -> None:
         for field_name in _METADATA_STRING_FIELDS:
@@ -340,6 +533,29 @@ class ExportMetadata:
                 expected_type="IxmlMetadata | None",
                 actual_type=type(self.ixml).__name__,
             )
+        if self.replaygain_track_gain is not None:
+            _format_replaygain_db(self.replaygain_track_gain)
+        if self.replaygain_album_gain is not None:
+            _format_replaygain_db(self.replaygain_album_gain)
+        if self.replaygain_track_peak is not None:
+            _format_replaygain_peak(self.replaygain_track_peak)
+        if self.replaygain_album_peak is not None:
+            _format_replaygain_peak(self.replaygain_album_peak)
+        if self.r128_track_gain is not None:
+            _format_r128_gain(self.r128_track_gain)
+        if self.r128_album_gain is not None:
+            _format_r128_gain(self.r128_album_gain)
+        if self.chapters:
+            norm_chaps = tuple(self.chapters)
+            for ch in norm_chaps:
+                if not isinstance(ch, ChapterMarker):
+                    raise TypeValidationError(
+                        f"chapters entries must be ChapterMarker instances, got {type(ch).__name__}",
+                        parameter="chapters",
+                        expected_type="ChapterMarker",
+                        actual_type=type(ch).__name__,
+                    )
+            object.__setattr__(self, "chapters", norm_chaps)
 
     @classmethod
     def coerce(
@@ -360,6 +576,8 @@ class ExportMetadata:
             kwargs: dict[str, Any] = {k: value[k] for k in value}
             if "cue_markers" in kwargs and kwargs["cue_markers"] is not None:
                 kwargs["cue_markers"] = tuple(kwargs["cue_markers"])
+            if "chapters" in kwargs and kwargs["chapters"] is not None:
+                kwargs["chapters"] = tuple(kwargs["chapters"])
             return cls(**kwargs)
         raise ParameterValidationError(
             f"metadata must be ExportMetadata, mapping, or None; got {type(value).__name__}"
@@ -408,6 +626,13 @@ class ExportMetadata:
             cue_markers=self.cue_markers if self.cue_markers else tuple(cue_markers),
             sampler_loop=self.sampler_loop,
             ixml=self.ixml,
+            replaygain_track_gain=self.replaygain_track_gain,
+            replaygain_track_peak=self.replaygain_track_peak,
+            replaygain_album_gain=self.replaygain_album_gain,
+            replaygain_album_peak=self.replaygain_album_peak,
+            r128_track_gain=self.r128_track_gain,
+            r128_album_gain=self.r128_album_gain,
+            chapters=self.chapters,
         )
 
     def merged_over(self, base: ExportMetadata) -> ExportMetadata:
@@ -464,6 +689,25 @@ class ExportMetadata:
             if self.sampler_loop is not None
             else base.sampler_loop,
             ixml=self.ixml if self.ixml is not None else base.ixml,
+            replaygain_track_gain=self.replaygain_track_gain
+            if self.replaygain_track_gain is not None
+            else base.replaygain_track_gain,
+            replaygain_track_peak=self.replaygain_track_peak
+            if self.replaygain_track_peak is not None
+            else base.replaygain_track_peak,
+            replaygain_album_gain=self.replaygain_album_gain
+            if self.replaygain_album_gain is not None
+            else base.replaygain_album_gain,
+            replaygain_album_peak=self.replaygain_album_peak
+            if self.replaygain_album_peak is not None
+            else base.replaygain_album_peak,
+            r128_track_gain=self.r128_track_gain
+            if self.r128_track_gain is not None
+            else base.r128_track_gain,
+            r128_album_gain=self.r128_album_gain
+            if self.r128_album_gain is not None
+            else base.r128_album_gain,
+            chapters=self.chapters if self.chapters else base.chapters,
         )
 
     def resolve_cover_art_bytes(self) -> bytes | None:
@@ -493,6 +737,26 @@ class ExportMetadata:
                 tags[field_name] = str(val)
         if self.bpm is not None:
             tags["bpm"] = _format_bpm(self.bpm)
+        if self.replaygain_track_gain is not None:
+            tags["replaygain_track_gain"] = _format_replaygain_db(
+                self.replaygain_track_gain
+            )
+        if self.replaygain_track_peak is not None:
+            tags["replaygain_track_peak"] = _format_replaygain_peak(
+                self.replaygain_track_peak
+            )
+        if self.replaygain_album_gain is not None:
+            tags["replaygain_album_gain"] = _format_replaygain_db(
+                self.replaygain_album_gain
+            )
+        if self.replaygain_album_peak is not None:
+            tags["replaygain_album_peak"] = _format_replaygain_peak(
+                self.replaygain_album_peak
+            )
+        if self.r128_track_gain is not None:
+            tags["r128_track_gain"] = _format_r128_gain(self.r128_track_gain)
+        if self.r128_album_gain is not None:
+            tags["r128_album_gain"] = _format_r128_gain(self.r128_album_gain)
         return tags
 
 
@@ -527,6 +791,11 @@ def _validate_sample_rate(sample_rate: int, fmt: ExportFormat) -> int:
         valid = ", ".join(str(r) for r in sorted(_MP3_VALID_SAMPLE_RATES))
         raise ParameterValidationError(
             f"MP3 does not support sample_rate={sample_rate}. Supported MP3 rates: {valid}."
+        )
+    if fmt == ExportFormat.OPUS and sample_rate not in _OPUS_VALID_SAMPLE_RATES:
+        valid = ", ".join(str(r) for r in sorted(_OPUS_VALID_SAMPLE_RATES))
+        raise ParameterValidationError(
+            f"Opus does not support sample_rate={sample_rate}. Supported Opus rates: {valid}."
         )
     return sample_rate
 
@@ -575,7 +844,11 @@ def _resolve_bit_depth_subtype(
             "PCM_S8": "PCM_S8",
         }
         subtype = mapping_str.get(norm)
-        if subtype is None and fmt == ExportFormat.WAV and sf.check_format("WAV", norm):
+        if (
+            subtype is None
+            and fmt in (ExportFormat.WAV, ExportFormat.RF64, ExportFormat.W64)
+            and sf.check_format(fmt.value.upper(), norm)
+        ):
             subtype = norm
     else:
         subtype = None
@@ -673,6 +946,39 @@ def _resolve_lossy_quality(
                 return f"{kbps} kbps"
         raise ParameterValidationError(
             f"Unsupported OGG quality {quality!r}. Use a bitrate (e.g. 128, '192k', 320) "
+            "or 'best'/'worst'/'fastest'/'slowest'."
+        )
+
+    if fmt == ExportFormat.OPUS:
+        if quality is None:
+            return "128k"
+        if isinstance(quality, bool):
+            raise ParameterValidationError(f"Invalid Opus quality: {quality!r}")
+        if isinstance(quality, (int, float)):
+            kbps = int(quality)
+            if float(quality) != float(kbps) or not (
+                _OPUS_MIN_KBPS <= kbps <= _OPUS_MAX_KBPS
+            ):
+                raise ParameterValidationError(
+                    f"Unsupported Opus bitrate {quality!r}. "
+                    f"Valid range: {_OPUS_MIN_KBPS}..{_OPUS_MAX_KBPS} kbps."
+                )
+            return f"{kbps}k"
+        if isinstance(quality, str):
+            low = quality.strip().lower()
+            if low in _PEDALBOARD_NAMED_QUALITIES:
+                return low
+            br_m = _BITRATE_RE.match(quality)
+            if br_m:
+                kbps = int(br_m.group(1))
+                if not (_OPUS_MIN_KBPS <= kbps <= _OPUS_MAX_KBPS):
+                    raise ParameterValidationError(
+                        f"Unsupported Opus bitrate {quality!r}. "
+                        f"Valid range: {_OPUS_MIN_KBPS}..{_OPUS_MAX_KBPS} kbps."
+                    )
+                return f"{kbps}k"
+        raise ParameterValidationError(
+            f"Unsupported Opus quality {quality!r}. Use a bitrate (e.g. 96, '128k', 256) "
             "or 'best'/'worst'/'fastest'/'slowest'."
         )
 
@@ -831,6 +1137,7 @@ class ExportConfig:
     include_stems: bool = False
     include_bus_stems: bool = False
     write_cue_sheet: bool = False
+    write_replaygain: bool = False
 
     if TYPE_CHECKING:
 
@@ -850,6 +1157,7 @@ class ExportConfig:
             include_stems: bool = False,
             include_bus_stems: bool = False,
             write_cue_sheet: bool = False,
+            write_replaygain: bool = False,
         ) -> None: ...
 
     def __post_init__(self) -> None:
@@ -982,6 +1290,7 @@ def _export_m4a_ffmpeg(
     codec: str = "aac",
     max_peak_dbfs: float | None = None,
     tags: Mapping[str, str] | None = None,
+    chapters: Sequence[tuple[float, float | None, str]] = (),
     warn_on_trim: bool = True,
 ) -> Path:
     from vibewhl.core._m4a import _encode_m4a_frames
@@ -994,6 +1303,7 @@ def _export_m4a_ffmpeg(
         codec=codec,
         max_peak_dbfs=max_peak_dbfs,
         tags=tags,
+        chapters=chapters,
         warn_on_trim=warn_on_trim,
     )
 
@@ -1060,6 +1370,7 @@ class _ResolvedExportSpec:
     cover_mime: str | None
     requested_keys: dict[str, str]
     write_cue_sheet: bool = False
+    write_replaygain: bool = False
 
 
 def _resolve_export_spec(
@@ -1078,6 +1389,7 @@ def _resolve_export_spec(
     metadata: ExportMetadata | Mapping[str, Any] | None = None,
     config: ExportConfig | None = None,
     write_cue_sheet: bool = False,
+    write_replaygain: bool = False,
 ) -> _ResolvedExportSpec:
     """Validate and resolve all export options without performing any I/O."""
     out = Path(path)
@@ -1112,6 +1424,7 @@ def _resolve_export_spec(
             ExportMetadata.coerce(metadata) if metadata is not None else config.metadata
         )
         eff_write_cue_sheet = bool(write_cue_sheet or config.write_cue_sheet)
+        eff_write_replaygain = bool(write_replaygain or config.write_replaygain)
     else:
         if quality is not None and bitrate is not None:
             raise ParameterValidationError("Pass either quality or bitrate, not both.")
@@ -1130,6 +1443,7 @@ def _resolve_export_spec(
         eff_m4a_max_peak_dbfs = m4a_max_peak_dbfs
         eff_meta = ExportMetadata.coerce(metadata)
         eff_write_cue_sheet = bool(write_cue_sheet)
+        eff_write_replaygain = bool(write_replaygain)
 
     _validate_wav_export_options(eff_clip_guard, eff_dither)
     norm_dither = normalize_dither_mode(eff_dither)
@@ -1164,6 +1478,8 @@ def _resolve_export_spec(
             requested_keys["sampler_loop"] = "chunk"
         if eff_meta.ixml is not None:
             requested_keys["ixml"] = "chunk"
+        if eff_meta.chapters:
+            requested_keys["chapters"] = "chapters"
 
     return _ResolvedExportSpec(
         out=out,
@@ -1182,6 +1498,7 @@ def _resolve_export_spec(
         cover_mime=cover_mime,
         requested_keys=requested_keys,
         write_cue_sheet=eff_write_cue_sheet,
+        write_replaygain=eff_write_replaygain,
     )
 
 
@@ -1267,6 +1584,59 @@ def _maybe_write_sidecar_cue_sheet(
     return cue_path
 
 
+def _compute_replaygain_tags(
+    frames: np.ndarray,
+    *,
+    sample_rate: int,
+    fmt: ExportFormat,
+) -> dict[str, str]:
+    """Compute ReplayGain 2.0 (-18 LUFS) and R128 (-23 LUFS, Q7.8) tags from `(N, C)` frames."""
+    from vibewhl.core._loudness import measure_integrated_lufs_array
+
+    if frames.size == 0 or frames.shape[0] == 0:
+        return {}
+    ch_first = np.ascontiguousarray(frames.T, dtype=np.float32)
+    lufs = measure_integrated_lufs_array(ch_first, sample_rate=sample_rate)
+    peak = float(np.max(np.abs(frames))) if frames.size > 0 else 0.0
+    out: dict[str, str] = {}
+    if math.isfinite(lufs):
+        rg_gain = -18.0 - lufs
+        r128_q78 = max(-32768, min(32767, round((-23.0 - lufs) * 256.0)))
+        if fmt == ExportFormat.OPUS:
+            out["r128_track_gain"] = str(r128_q78)
+        else:
+            out["replaygain_track_gain"] = f"{rg_gain:+.2f} dB"
+            out["replaygain_track_peak"] = f"{peak:.6f}"
+            if fmt in (ExportFormat.OGG, ExportFormat.FLAC):
+                out["r128_track_gain"] = str(r128_q78)
+    return out
+
+
+def _estimate_wav_total_bytes(
+    num_frames: int, channels: int, subtype: str | None
+) -> int:
+    bps = _SUBTYPE_BYTES_PER_SAMPLE.get((subtype or "PCM_24").upper(), 4)
+    return 44 + int(num_frames) * int(channels) * bps
+
+
+def _opus_compression_level(resolved_quality: Any) -> float | None:
+    if resolved_quality is None:
+        return None
+    if isinstance(resolved_quality, str):
+        low = resolved_quality.strip().lower()
+        named = {"best": 1.0, "slowest": 1.0, "worst": 0.1, "fastest": 0.3}
+        if low in named:
+            return named[low]
+        m = _BITRATE_RE.match(low)
+        if m:
+            kbps = int(m.group(1))
+            return max(
+                0.0,
+                min(1.0, (kbps - _OPUS_MIN_KBPS) / (_OPUS_MAX_KBPS - _OPUS_MIN_KBPS)),
+            )
+    return None
+
+
 def _encode_prepared_frames(
     frames: np.ndarray,
     spec: _ResolvedExportSpec,
@@ -1279,10 +1649,11 @@ def _encode_prepared_frames(
     eff_sr = spec.sample_rate
     subtype = spec.subtype
     resolved_quality = spec.resolved_quality
-    tags = spec.tags
+    tags = dict(spec.tags)
     cover_bytes = spec.cover_bytes
     cover_mime = spec.cover_mime
-    requested_keys = spec.requested_keys
+    requested_keys = dict(spec.requested_keys)
+    extra_warnings: list[str] = []
     eff_meta = (
         _rescale_metadata_for_sample_rate(
             spec.metadata,
@@ -1294,6 +1665,24 @@ def _encode_prepared_frames(
         else spec.metadata
     )
 
+    if spec.write_replaygain:
+        computed_rg = _compute_replaygain_tags(frames, sample_rate=eff_sr, fmt=fmt)
+        for rg_key, rg_val in computed_rg.items():
+            if rg_key not in tags:
+                tags[rg_key] = rg_val
+                requested_keys[rg_key] = rg_val
+
+    chapters_tuples: tuple[tuple[float, float | None, str], ...] = (
+        tuple((c.start_seconds, c.end_seconds, c.title) for c in eff_meta.chapters)
+        if eff_meta is not None and eff_meta.chapters
+        else ()
+    )
+    duration_seconds = (
+        float(frames.shape[0]) / float(eff_sr)
+        if eff_sr > 0 and frames.shape[0] > 0
+        else 0.0
+    )
+
     if fmt == ExportFormat.M4A:
         written_path = _export_m4a_ffmpeg(
             frames,
@@ -1303,13 +1692,16 @@ def _encode_prepared_frames(
             codec=spec.m4a_codec or "aac",
             max_peak_dbfs=spec.m4a_max_peak_dbfs,
             tags=tags,
+            chapters=chapters_tuples,
         )
-        m4a_written: set[str]
+        m4a_written: set[str] = set()
+        if chapters_tuples:
+            m4a_written.add("chapters")
         if tags or cover_bytes is not None:
             from mutagen import MutagenError
 
             try:
-                m4a_written = _write_container_tags(
+                m4a_written |= _write_container_tags(
                     written_path,
                     "m4a",
                     tags,
@@ -1317,22 +1709,38 @@ def _encode_prepared_frames(
                     cover_art_mime=cover_mime,
                 )
             except MutagenError:
-                m4a_written = set(tags.keys())
-        else:
-            m4a_written = set()
+                m4a_written |= set(tags.keys())
         cue_path = _maybe_write_sidecar_cue_sheet(spec, written_path, eff_meta=eff_meta)
         return _build_export_result(
             written_path,
             fmt,
             requested_keys,
             m4a_written,
+            extra_warnings=extra_warnings,
             sidecar_paths=(cue_path,) if cue_path is not None else (),
         )
 
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    if fmt in (ExportFormat.WAV, ExportFormat.FLAC, ExportFormat.AIFF):
-        sf_format = fmt.value.upper()
+    effective_fmt = fmt
+    if (
+        fmt == ExportFormat.WAV
+        and _estimate_wav_total_bytes(int(frames.shape[0]), CHANNELS, subtype)
+        > _WAV_RF64_PROMOTION_BYTES
+    ):
+        effective_fmt = ExportFormat.RF64
+        extra_warnings.append(
+            "WAV export exceeded 4 GiB RIFF limit; automatically promoted container to RF64."
+        )
+
+    if effective_fmt in (
+        ExportFormat.WAV,
+        ExportFormat.RF64,
+        ExportFormat.W64,
+        ExportFormat.FLAC,
+        ExportFormat.AIFF,
+    ):
+        sf_format = effective_fmt.value.upper()
         native_attempted: set[str] = set()
         native_errors: dict[str, str] = {}
         with sf.SoundFile(
@@ -1365,15 +1773,24 @@ def _encode_prepared_frames(
                 }
 
         chunk_written: set[str] = set()
-        if tags or cover_bytes is not None:
+        if effective_fmt in (
+            ExportFormat.WAV,
+            ExportFormat.FLAC,
+            ExportFormat.AIFF,
+        ) and (tags or cover_bytes is not None or chapters_tuples):
             chunk_written |= _write_container_tags(
                 out,
-                fmt.value,
+                effective_fmt.value,
                 tags,
                 cover_art=cover_bytes,
                 cover_art_mime=cover_mime,
+                chapters=chapters_tuples,
+                duration_seconds=duration_seconds,
             )
-        if fmt == ExportFormat.WAV and eff_meta is not None:
+        if (
+            effective_fmt in (ExportFormat.WAV, ExportFormat.RF64)
+            and eff_meta is not None
+        ):
             riff_written = append_wav_riff_chunks(
                 out,
                 bwf=eff_meta.bwf,
@@ -1386,10 +1803,48 @@ def _encode_prepared_frames(
         cue_path = _maybe_write_sidecar_cue_sheet(spec, out, eff_meta=eff_meta)
         return _build_export_result(
             out,
-            fmt,
+            effective_fmt,
             requested_keys,
             native_written | chunk_written,
             native_errors=native_errors,
+            extra_warnings=extra_warnings,
+            sidecar_paths=(cue_path,) if cue_path is not None else (),
+        )
+
+    if fmt == ExportFormat.OPUS:
+        comp_level = _opus_compression_level(resolved_quality)
+        with sf.SoundFile(
+            str(out),
+            mode="w",
+            samplerate=eff_sr,
+            channels=CHANNELS,
+            format="OGG",
+            subtype="OPUS",
+        ) as f:
+            if comp_level is not None:
+                with contextlib.suppress(
+                    AttributeError, sf.LibsndfileError, RuntimeError, ValueError
+                ):
+                    f.compression_level = comp_level
+            f.write(np.ascontiguousarray(frames, dtype=np.float32))
+        written_set: set[str] = set()
+        if tags or cover_bytes is not None or chapters_tuples:
+            written_set = _write_container_tags(
+                out,
+                "opus",
+                tags,
+                cover_art=cover_bytes,
+                cover_art_mime=cover_mime,
+                chapters=chapters_tuples,
+                duration_seconds=duration_seconds,
+            )
+        cue_path = _maybe_write_sidecar_cue_sheet(spec, out, eff_meta=eff_meta)
+        return _build_export_result(
+            out,
+            fmt,
+            requested_keys,
+            written_set,
+            extra_warnings=extra_warnings,
             sidecar_paths=(cue_path,) if cue_path is not None else (),
         )
 
@@ -1407,14 +1862,16 @@ def _encode_prepared_frames(
             if ch_first.shape[1] > 0:
                 f.write(ch_first)
         out.write_bytes(buf.getvalue())
-        written_set: set[str] = set()
-        if tags or cover_bytes is not None:
+        written_set = set()
+        if tags or cover_bytes is not None or chapters_tuples:
             written_set = _write_container_tags(
                 out,
                 fmt.value,
                 tags,
                 cover_art=cover_bytes,
                 cover_art_mime=cover_mime,
+                chapters=chapters_tuples,
+                duration_seconds=duration_seconds,
             )
         cue_path = _maybe_write_sidecar_cue_sheet(spec, out, eff_meta=eff_meta)
         return _build_export_result(
@@ -1422,6 +1879,7 @@ def _encode_prepared_frames(
             fmt,
             requested_keys,
             written_set,
+            extra_warnings=extra_warnings,
             sidecar_paths=(cue_path,) if cue_path is not None else (),
         )
 
@@ -1590,8 +2048,9 @@ def export_buffer(
     metadata: ExportMetadata | Mapping[str, Any] | None = None,
     config: ExportConfig | None = None,
     write_cue_sheet: bool = False,
+    write_replaygain: bool = False,
 ) -> ExportResult:
-    """Export an AudioBuffer to WAV, FLAC, MP3, OGG, AIFF, or M4A.
+    """Export an AudioBuffer to WAV, RF64, W64, FLAC, MP3, OGG, OPUS, AIFF, or M4A.
 
     Validates all parameters before creating parent directories or writing any file,
     and returns a ``PathLike`` ``ExportResult`` with written/dropped metadata tags
@@ -1612,6 +2071,7 @@ def export_buffer(
         metadata=metadata,
         config=config,
         write_cue_sheet=write_cue_sheet,
+        write_replaygain=write_replaygain,
     )
     frames = _prepare_frames(
         buffer,

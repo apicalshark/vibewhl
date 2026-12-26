@@ -481,12 +481,14 @@ def _biquad_highpass_sos(cutoff_hz: float, q: float = 0.707) -> np.ndarray:
 def _highpass_12db(
     sig: np.ndarray, cutoff_hz: float, resonance: float = 0.05
 ) -> np.ndarray:
+    arr = np.asarray(sig, dtype=np.float64)
+    if arr.size == 0 or (arr.ndim > 0 and arr.shape[-1] == 0):
+        return arr.copy()
     fc = float(np.clip(cutoff_hz, 18.0, SAMPLE_RATE * 0.44))
     if fc <= 22.0 and resonance <= 0.05:
-        return np.asarray(sig, dtype=np.float64)
+        return arr
     q = 0.65 + 4.0 * (float(np.clip(resonance, 0.0, 0.9)) ** 1.5)
     sos = _biquad_highpass_sos(fc, q)
-    arr = np.asarray(sig, dtype=np.float64)
     return _sosfilt(sos, arr, axis=-1)
 
 

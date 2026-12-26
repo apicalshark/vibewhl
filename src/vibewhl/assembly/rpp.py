@@ -1420,7 +1420,15 @@ def import_rpp(
                 wav_path = _validate_and_resolve_media_path(
                     in_path.parent, file_prop[0]
                 )
-                buf = AudioBuffer.load_wav(wav_path)
+                remaining_samples = _MAX_AUDIO_TOTAL_SAMPLES - total_decoded_samples
+                if remaining_samples <= 0:
+                    raise ParameterValidationError(
+                        f"Cumulative decoded audio samples exceed maximum limit ({_MAX_AUDIO_TOTAL_SAMPLES}).",
+                        parameter="total_audio_samples",
+                        value=total_decoded_samples,
+                    )
+                per_clip_limit = min(_MAX_AUDIO_CLIP_SAMPLES, remaining_samples)
+                buf = AudioBuffer.load_wav(wav_path, max_samples=per_clip_limit)
                 if buf.num_samples > _MAX_AUDIO_CLIP_SAMPLES:
                     raise ParameterValidationError(
                         f"Audio clip {wav_path.name!r} exceeds maximum sample limit ({_MAX_AUDIO_CLIP_SAMPLES}).",

@@ -205,6 +205,33 @@ class Session(
     def total_samples(self) -> int:
         return self.timeline.bars_to_samples(self.bars)
 
+    def apply_scene_matrix(
+        self,
+        matrix: Any,
+        *,
+        bars: float | None = None,
+        start_scene: int = 0,
+        seed: int = 0,
+        replace_clips: bool = True,
+        update_bars: bool = True,
+        apply_tempo: bool = True,
+        apply_meter: bool = True,
+    ) -> Any:
+        """Compile and apply a :class:`SceneMatrix` arrangement to this Session."""
+        from vibewhl.assembly._session_scene import apply_scene_matrix_to_session
+
+        return apply_scene_matrix_to_session(
+            self,
+            matrix,
+            bars=bars,
+            start_scene=start_scene,
+            seed=seed,
+            replace_clips=replace_clips,
+            update_bars=update_bars,
+            apply_tempo=apply_tempo,
+            apply_meter=apply_meter,
+        )
+
     def clone(self) -> Session:
         """Return an independent deep copy of this Session with isolated FX, tracks, buses, and playlist.
 

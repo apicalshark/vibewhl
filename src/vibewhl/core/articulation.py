@@ -1,0 +1,343 @@
+"""Core articulation mapping pipeline (keyswitches, CC switches, velocity/duration rules).
+
+Lives in Layer 1 (``vibewhl.core``) with zero upward dependencies on ``fx``,
+``instruments``, or ``assembly`` (ADR 0010).
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from vibewhl.core.errors import AssetNotFoundError, ParameterValidationError
+from vibewhl.core.timeline import CCEvent, NoteEvent
+from vibewhl.theory.harmony import note_to_midi
+
+__all__ = [
+    "ArticulationMap",
+    "ArticulationRule",
+]
+
+_SFZ_HEADER_RE = re.compile(
+    r"<(control|global|group|region|master|curve)>", re.IGNORECASE
+)
+_SFZ_OPCODE_RE = re.compile(r"([a-zA-Z0-9_$]+)\s*=")
+
+
+def _parse_sfz_note_value(raw: str) -> int | None:
+    s = raw.strip()
+    if not s:
+        return None
+    if s.lstrip("+-").isdigit():
+        val = int(s)
+        return val if 0 <= val <= 127 else None
+    try:
+        val = int(note_to_midi(s))
+        return val if 0 <= val <= 127 else None
+    except (ValueError, KeyError):
+        return None
+
+
+def _strip_sfz_comments(text: str) -> str:
+    return "\n".join(line.split("//", 1)[0] for line in text.splitlines())
+
+
+def _parse_opcodes_block(block: str) -> dict[str, str]:
+    matches = list(_SFZ_OPCODE_RE.finditer(block))
+    out: dict[str, str] = {}
+    for i, m in enumerate(matches):
+        key = m.group(1).lower()
+        val_start = m.end()
+        val_end = matches[i + 1].start() if i + 1 < len(matches) else len(block)
+        out[key] = block[val_start:val_end].strip()
+    return out
+
+
+@dataclass(frozen=True)
+class ArticulationRule:
+    """Realization rule for a named articulation (keyswitch, CC, velocity/duration/transpose)."""
+
+    name: str
+    keyswitch: int | None = None
+    keyswitch_velocity: int = 100
+    keyswitch_lead_beats: float = 0.01
+    keyswitch_duration_beats: float = 0.05
+    cc: dict[int, int] = field(default_factory=dict)
+    program: int | None = None
+    channel: int | None = None
+    velocity_scale: float = 1.0
+    velocity_offset: int = 0
+    duration_scale: float = 1.0
+    transpose: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.name or not str(self.name).strip():
+            raise ParameterValidationError(
+                "ArticulationRule.name must be a non-empty string",
+                parameter="name",
+                value=self.name,
+            )
+        if self.keyswitch is not None and not (0 <= int(self.keyswitch) <= 127):
+            raise ParameterValidationError(
+                f"ArticulationRule.keyswitch must be in 0..127, got {self.keyswitch}",
+                parameter="keyswitch",
+                value=self.keyswitch,
+                valid_range="0..127",
+            )
+        if not (1 <= int(self.keyswitch_velocity) <= 127):
+            raise ParameterValidationError(
+                f"ArticulationRule.keyswitch_velocity must be in 1..127, got {self.keyswitch_velocity}",
+                parameter="keyswitch_velocity",
+                value=self.keyswitch_velocity,
+                valid_range="1..127",
+            )
+        if float(self.keyswitch_lead_beats) < 0.0:
+            raise ParameterValidationError(
+                f"ArticulationRule.keyswitch_lead_beats must be >= 0, got {self.keyswitch_lead_beats}",
+                parameter="keyswitch_lead_beats",
+                value=self.keyswitch_lead_beats,
+            )
+        if float(self.keyswitch_duration_beats) <= 0.0:
+            raise ParameterValidationError(
+                f"ArticulationRule.keyswitch_duration_beats must be > 0, got {self.keyswitch_duration_beats}",
+                parameter="keyswitch_duration_beats",
+                value=self.keyswitch_duration_beats,
+            )
+        for cc_num, cc_val in self.cc.items():
+            if not (0 <= int(cc_num) <= 127) or not (0 <= int(cc_val) <= 127):
+                raise ParameterValidationError(
+                    f"ArticulationRule.cc entries must be in 0..127, got ({cc_num}: {cc_val})",
+                    parameter="cc",
+                    value=(cc_num, cc_val),
+                )
+        if self.channel is not None and not (0 <= int(self.channel) <= 15):
+            raise ParameterValidationError(
+                f"ArticulationRule.channel must be in 0..15, got {self.channel}",
+                parameter="channel",
+                value=self.channel,
+                valid_range="0..15",
+            )
+        if float(self.velocity_scale) <= 0.0:
+            raise ParameterValidationError(
+                f"ArticulationRule.velocity_scale must be > 0, got {self.velocity_scale}",
+                parameter="velocity_scale",
+                value=self.velocity_scale,
+            )
+        if float(self.duration_scale) <= 0.0:
+            raise ParameterValidationError(
+                f"ArticulationRule.duration_scale must be > 0, got {self.duration_scale}",
+                parameter="duration_scale",
+                value=self.duration_scale,
+            )
+
+
+@dataclass
+class ArticulationMap:
+    """Maps articulation names on :class:`NoteEvent` to keyswitches, CC switches, and expressive transforms."""
+
+    name: str = "default"
+    rules: dict[str, ArticulationRule] = field(default_factory=dict)
+    default_articulation: str | None = None
+
+    def __post_init__(self) -> None:
+        normalized: dict[str, ArticulationRule] = {}
+        for k, rule in self.rules.items():
+            normalized[str(k).strip().lower()] = rule
+        self.rules = normalized
+        if self.default_articulation is not None:
+            self.default_articulation = (
+                self.default_articulation.strip().lower() or None
+            )
+
+    def add_rule(self, rule: ArticulationRule) -> ArticulationMap:
+        """Register ``rule`` under its normalized lowercase name and return ``self``."""
+        self.rules[rule.name.strip().lower()] = rule
+        return self
+
+    def get_rule(self, name: str | None) -> ArticulationRule | None:
+        """Look up an :class:`ArticulationRule` by case-insensitive name."""
+        if not name:
+            return None
+        return self.rules.get(name.strip().lower())
+
+    def realize_events(
+        self,
+        notes: Sequence[NoteEvent],
+        cc_events: Sequence[CCEvent] = (),
+        *,
+        clear_articulation: bool = False,
+    ) -> tuple[list[NoteEvent], list[CCEvent]]:
+        """Apply articulation rules to ``notes`` and ``cc_events``, emitting keyswitches and CC switches."""
+        ordered_notes = sorted(
+            notes, key=lambda n: (float(n.start_beat), int(n.pitch), int(n.channel))
+        )
+        out_notes: list[NoteEvent] = []
+        out_cc: list[CCEvent] = [c.model_copy(deep=True) for c in cc_events]
+
+        active_keyswitch: dict[int, int | None] = {}
+        active_cc: dict[tuple[int, int], int] = {}
+
+        for note in ordered_notes:
+            art_name = note.articulation or self.default_articulation
+            rule = self.get_rule(art_name)
+            if rule is None:
+                out_notes.append(note.model_copy(deep=True))
+                continue
+
+            eff_channel = (
+                int(rule.channel) if rule.channel is not None else int(note.channel)
+            )
+            switch_beat = max(
+                0.0, float(note.start_beat) - float(rule.keyswitch_lead_beats)
+            )
+
+            if rule.keyswitch is not None:
+                ks_note = int(rule.keyswitch)
+                if active_keyswitch.get(eff_channel) != ks_note:
+                    out_notes.append(
+                        NoteEvent(
+                            pitch=ks_note,
+                            start_beat=switch_beat,
+                            duration_beats=float(rule.keyswitch_duration_beats),
+                            velocity=int(rule.keyswitch_velocity),
+                            channel=eff_channel,
+                        )
+                    )
+                    active_keyswitch[eff_channel] = ks_note
+
+            for cc_num, cc_val in sorted(rule.cc.items()):
+                key = (eff_channel, int(cc_num))
+                if active_cc.get(key) != int(cc_val):
+                    out_cc.append(
+                        CCEvent(
+                            controller=int(cc_num),
+                            value=int(cc_val),
+                            beat=switch_beat,
+                            channel=eff_channel,
+                        )
+                    )
+                    active_cc[key] = int(cc_val)
+
+            new_pitch = max(0, min(127, int(note.pitch) + int(rule.transpose)))
+            new_vel = max(
+                1,
+                min(
+                    127,
+                    round(float(note.velocity) * float(rule.velocity_scale))
+                    + int(rule.velocity_offset),
+                ),
+            )
+            new_dur = max(1e-3, float(note.duration_beats) * float(rule.duration_scale))
+            update: dict[str, object] = {
+                "pitch": new_pitch,
+                "velocity": new_vel,
+                "duration_beats": new_dur,
+                "channel": eff_channel,
+            }
+            if clear_articulation:
+                update["articulation"] = None
+            out_notes.append(note.model_copy(deep=True, update=update))
+
+        out_notes.sort(
+            key=lambda n: (float(n.start_beat), int(n.pitch), int(n.channel))
+        )
+        out_cc.sort(key=lambda c: (float(c.beat), int(c.controller), int(c.channel)))
+        return out_notes, out_cc
+
+    @classmethod
+    def from_sfz(
+        cls,
+        sfz_path: str | Path,
+        *,
+        name: str | None = None,
+    ) -> ArticulationMap:
+        """Build an :class:`ArticulationMap` from keyswitch opcodes in an SFZ file (pure Layer 1 parser)."""
+        path = Path(sfz_path)
+        if not path.is_file():
+            raise AssetNotFoundError(
+                f"SFZ file not found for ArticulationMap.from_sfz: '{path}'",
+                path=str(path),
+                location="ArticulationMap.from_sfz",
+            )
+        text = _strip_sfz_comments(path.read_text(encoding="utf-8", errors="replace"))
+        headers = list(_SFZ_HEADER_RE.finditer(text))
+
+        global_ops: dict[str, str] = {}
+        group_ops: dict[str, str] = {}
+        sw_default: int | None = None
+        ks_labels: dict[int, str] = {}
+        discovered_ks: list[int] = []
+
+        for idx, h_match in enumerate(headers):
+            kind = h_match.group(1).lower()
+            start = h_match.end()
+            end = headers[idx + 1].start() if idx + 1 < len(headers) else len(text)
+            ops = _parse_opcodes_block(text[start:end])
+
+            if kind == "global":
+                global_ops = dict(ops)
+                group_ops = {}
+            elif kind == "group":
+                group_ops = dict(ops)
+            elif kind == "region":
+                merged: dict[str, str] = {**global_ops, **group_ops, **ops}
+                if "sw_default" in merged:
+                    parsed_def = _parse_sfz_note_value(merged["sw_default"])
+                    if parsed_def is not None:
+                        sw_default = parsed_def
+                if "sw_last" in merged:
+                    ks = _parse_sfz_note_value(merged["sw_last"])
+                    if ks is not None:
+                        if ks not in discovered_ks:
+                            discovered_ks.append(ks)
+                        label = (
+                            merged.get("sw_label")
+                            or merged.get("group_label")
+                            or merged.get("region_label")
+                        )
+                        if label and ks not in ks_labels:
+                            ks_labels[ks] = label.strip().lower()
+            elif kind in ("control", "master") and "sw_default" in ops:
+                parsed_def = _parse_sfz_note_value(ops["sw_default"])
+                if parsed_def is not None:
+                    sw_default = parsed_def
+
+        rules: dict[str, ArticulationRule] = {}
+        default_art: str | None = None
+        for ks in discovered_ks:
+            art_name = ks_labels.get(ks, f"ks_{ks}")
+            base_name = art_name
+            suffix = 2
+            while art_name in rules:
+                art_name = f"{base_name}_{suffix}"
+                suffix += 1
+            rules[art_name] = ArticulationRule(name=art_name, keyswitch=ks)
+            if sw_default is not None and ks == sw_default:
+                default_art = art_name
+
+        return cls(
+            name=name or path.stem or "sfz",
+            rules=rules,
+            default_articulation=default_art,
+        )
+
+    @classmethod
+    def from_mapping(
+        cls,
+        mapping: Mapping[str, ArticulationRule | Mapping[str, object]],
+        *,
+        name: str = "default",
+        default_articulation: str | None = None,
+    ) -> ArticulationMap:
+        """Construct an :class:`ArticulationMap` from a dict of rule names to rules or kwargs dicts."""
+        rules: dict[str, ArticulationRule] = {}
+        for k, v in mapping.items():
+            if isinstance(v, ArticulationRule):
+                rules[str(k).strip().lower()] = v
+            else:
+                kw = dict(v)
+                kw.setdefault("name", str(k))
+                rules[str(k).strip().lower()] = ArticulationRule(**kw)  # type: ignore[arg-type]
+        return cls(name=name, rules=rules, default_articulation=default_articulation)

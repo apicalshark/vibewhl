@@ -274,6 +274,10 @@ class _SessionExportMixin(_SessionMixinHost):
             Sequence[ProgramChangeEvent | tuple[float, int] | tuple[float, int, int]],
         ]
         | None = None,
+        lyrics: Sequence[tuple[float, str]] | None = None,
+        cue_markers: Sequence[tuple[float, str]] | None = None,
+        aftertouch_events: Mapping[str, Sequence[Any]] | Sequence[Any] | None = None,
+        polytouch_events: Mapping[str, Sequence[Any]] | Sequence[Any] | None = None,
         midi_type: Literal[0, 1] = 1,
         mpe: bool = False,
         mpe_zone: Literal["lower", "upper"] = "lower",
@@ -313,6 +317,10 @@ class _SessionExportMixin(_SessionMixinHost):
             key_signatures=resolved_keys,
             meter_map=self.meter_map,
             markers=pl_markers or None,
+            lyrics=lyrics,
+            cue_markers=cue_markers,
+            aftertouch_events=aftertouch_events,
+            polytouch_events=polytouch_events,
             midi_type=midi_type,
             mpe=mpe,
             mpe_zone=mpe_zone,
@@ -321,6 +329,60 @@ class _SessionExportMixin(_SessionMixinHost):
             report=active_report,
         )
         return MidiExportResult(out_path, report=active_report)
+
+    def export_cues(
+        self,
+        path: str | Path,
+        *,
+        format: str | None = None,
+        fps: float = 24.0,
+        include_sections: bool = True,
+        include_markers: bool = True,
+        report: InterchangeReport | None = None,
+    ) -> InterchangeReport:
+        """Export Session markers and/or sections to CSV, EDL, FCPXML, SRT, or WebVTT."""
+        from vibewhl.core.timeline_interchange import (
+            cues_from_lanes,
+            export_timeline_cues,
+        )
+
+        cues = cues_from_lanes(
+            self.timeline,
+            markers=self.playlist.markers if include_markers else None,
+            sections=self.playlist.sections if include_sections else None,
+        )
+        return export_timeline_cues(
+            cues,
+            path,
+            format=format,
+            fps=fps,
+            title=str(self.title),
+            report=report,
+        )
+
+    def import_cues(
+        self,
+        path: str | Path,
+        *,
+        format: str | None = None,
+        fps: float = 24.0,
+        replace: bool = False,
+    ) -> InterchangeReport:
+        """Import timeline cues from CSV, EDL, FCPXML, SRT, or WebVTT onto this Session."""
+        from vibewhl.core.timeline_interchange import (
+            apply_cues_to_lanes,
+            import_timeline_cues,
+        )
+
+        cues, report = import_timeline_cues(path, format=format, fps=fps)
+        return apply_cues_to_lanes(
+            cues,
+            self.timeline,
+            markers=self.playlist.markers,
+            sections=self.playlist.sections,
+            replace=replace,
+            report=report,
+        )
 
     def _resolve_export_plan(
         self,
@@ -400,7 +462,14 @@ class _SessionExportMixin(_SessionMixinHost):
             bit_depth = cfg.bit_depth
             if (
                 bit_depth is None
-                and fmt in (ExportFormat.WAV, ExportFormat.FLAC, ExportFormat.AIFF)
+                and fmt
+                in (
+                    ExportFormat.WAV,
+                    ExportFormat.RF64,
+                    ExportFormat.W64,
+                    ExportFormat.FLAC,
+                    ExportFormat.AIFF,
+                )
                 and not (
                     fmt == ExportFormat.FLAC
                     and default_subtype.strip().upper() in ("FLOAT", "DOUBLE")

@@ -336,3 +336,48 @@ def test_quefrency_fx_energy_stabilization_and_no_runaway_gain() -> None:
     imp_out = QuefrencyFX(envelope_gain=1.5, fine_gain=1.5).process(AudioBuffer(imp))
     assert np.all(np.isfinite(imp_out.data))
     assert float(np.max(np.abs(imp_out.data[:, :2048]))) == 0.0
+
+
+def test_namfx_weights_json_direct_python_and_bounds(tmp_path: Path) -> None:
+    """Direct NamFX(weights_json=...) works for valid files and rejects non-regular or >10 MiB files."""
+    import json
+    import os
+
+    n = 1024
+    t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
+    sig = 0.25 * np.sin(2.0 * np.pi * 220.0 * t)
+    buf = AudioBuffer(np.stack([sig, sig]).astype(np.float32))
+
+    # 1. Valid bounded JSON weights load cleanly for direct Python callers
+    weights_path = tmp_path / "custom_nam.json"
+    weights_path.write_text(
+        json.dumps(
+            {
+                "w1": [1.5, -1.1, 2.0, 0.7],
+                "b1": [0.05, -0.05, 0.1, 0.0],
+                "w2": [0.45, -0.35, 0.3, 0.2],
+                "b2": [0.0],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = NamFX(weights_json=str(weights_path)).process(buf)
+    assert np.all(np.isfinite(out.data))
+    assert float(np.max(np.abs(out.data))) > 1e-3
+
+    # 2. Oversized (> 10 MiB) regular file rejected before reading
+    oversized_path = tmp_path / "oversized_nam.json"
+    with oversized_path.open("wb") as fh:
+        fh.seek(10 * 1024 * 1024)
+        fh.write(b"x")
+    with pytest.raises(ParameterValidationError, match="exceeds maximum allowed size"):
+        NamFX(weights_json=str(oversized_path)).process(buf)
+
+    # 3. Non-regular files (directory and POSIX FIFO) rejected immediately without blocking
+    with pytest.raises(ParameterValidationError, match="regular file"):
+        NamFX(weights_json=str(tmp_path)).process(buf)
+
+    fifo_path = tmp_path / "nam_fifo"
+    os.mkfifo(fifo_path)
+    with pytest.raises(ParameterValidationError, match="regular file"):
+        NamFX(weights_json=str(fifo_path)).process(buf)

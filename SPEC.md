@@ -78,7 +78,8 @@ vibewhl/
 │   │   ├── midi_fx_rack.py         # `MidiFXRack`, `MidiFXRackChain`, `MidiMacroMapping`, MPE expression & session players
 │   │   ├── metronome.py            # Tempo/meter-aware click track & count-in synthesizer (`render_click_track`, `prepend_count_in`)
 │   │   ├── pitch_map.py            # Non-destructive note-level audio pitch/timing/formant map (`AudioPitchMap`, `PitchNote`)
-│   │   ├── scene_matrix.py         # Clip-matrix arrangement compiler (`SceneMatrix`, `Scene`, `ClipSlot`, `FollowAction`)
+│   │   ├── scene_matrix.py         # Clip-matrix arrangement compiler (`SceneMatrix`, `Scene`, `ClipSlot`, `FollowAction`, `CompiledSceneMatrix`)
+│   │   ├── articulation.py         # Pure-Python keyswitch/CC articulation mapping (`ArticulationMap`, `ArticulationRule`, `ArticulationMap.from_sfz`)
 │   │   ├── midi_io.py              # Standard MIDI File (SMF) Type-1 import/export preserving CC, pitch bend, tempo/meter
 │   │   ├── pattern.py              # Reusable `Pattern` note/CC/pitch-bend containers and pure value transforms
 │   │   ├── playlist.py             # Hybrid `Playlist`, `PatternClip`/`AudioClip`/`AutomationClip` (per-clip FX & gain/pan envelopes), `Section` lane, and `ChordLane`
@@ -91,7 +92,8 @@ vibewhl/
 │   │   ├── stream.py               # Constant-memory `AudioStreamReader` / `AudioStreamWriter` (`soxr.ResampleStream`, opt-in `allow_ffmpeg=False`)
 │   │   ├── freeze.py               # Deterministic Track Freeze serialization primitives & content-addressed disk cache (`FREEZE_CACHE_VERSION = 6`)
 │   │   ├── warp.py                 # Elastic audio `WarpMarker`, `apply_warp_markers`, `time_stretch_buffer`, `pitch_shift_buffer`
-│   │   ├── score_io.py             # Pure-Python MusicXML & ABC notation import/export (`ScoreData`, `import_score`, `export_score`)
+│   │   ├── score_io.py             # Pure-Python MusicXML, ABC, LilyPond & MuseScore import/export (`ScoreData`, `import_score`, `export_score`)
+│   │   ├── timeline_interchange.py # Pure-Python timeline cue interchange (`TimelineCue`, CSV, CMX3600 EDL, FCPXML, SRT, WebVTT)
 │   │   ├── interchange.py          # Structured `InterchangeReport` & `InterchangeIssue` fidelity diagnostics
 │   │   ├── export.py               # Unified multi-format `ExportConfig`, `ExportFormat`, `ExportMetadata`, `read_audio_metadata`
 │   │   ├── dither.py               # Deterministic TPDF & noise-shaped quantization dithering (`DitherMode`, `apply_dither`)
@@ -125,7 +127,8 @@ vibewhl/
 │   │   ├── rack.py                 # Multi-layer `InstrumentRack`, `RackLayer`, `MacroBinding`
 │   │   ├── studio.py               # `StudioBundle` unified soundbank & starter-patch loader
 │   │   ├── soundfont.py            # SF2 engine (vendored `py-meltysynth` default + opt-in `--extra fluidsynth` backend)
-│   │   ├── sfz.py                  # Pure-Python multi-sample `.sfz` parser & renderer (`SFZInstrument`, `SFZRegion`)
+│   │   ├── sfz.py                  # Pure-Python multi-sample `.sfz` parser, serializer & renderer (`SFZInstrument`, `SFZRegion`, `write_sfz`)
+│   │   ├── autosampler.py          # Pure-Python multi-velocity SFZ auto-sampler (`auto_sample`, `AutoSampleConfig`, `AutoSampleResult`)
 │   │   ├── sampler.py              # `SampleInstrument`, `MultiZoneSampler`, `BeatSlicer`, `time_stretch`, `reverse_buffer`
 │   │   ├── sample_library.py       # Bundled sample & wavetable index (`load_sample`, `resolve_sample`, `list_samples`)
 │   │   ├── drum_kit.py             # `DrumKit` + 35 procedural `DRUM_PRESETS`
@@ -207,6 +210,7 @@ vibewhl/
 │       ├── asset_bundle.py         # Portable asset bundle collection (`collect_session_assets`) and SHA-256/filename relinking (`relink_session_assets`)
 │       ├── render_queue.py         # Declarative YAML/JSON batch `RenderQueue`, `RenderJob`, and isolated worker execution
 │       ├── track_template.py       # Reusable `TrackTemplate` capture/instantiation schema
+│       ├── album.py                # Album mastering & montage sequencer (`AlbumMontage`, `AlbumTrack`, `AlbumMasterReport`, DDP 2.00 + CUE export)
 │       ├── _catalog_choices.py     # Canonical enum choices and metadata tables for cataloged instruments and effects
 │       ├── _hooks.py               # Typed hook storage breaking `assembly.session` <-> `assembly.dawproject` cycle
 │       ├── _parallel_render.py     # Unified parallel rendering engine (`RenderTask`, `render_tasks_parallel`, `resolve_render_workers`, BLAS guard, Faust main-thread serialization, spawn SF2 pool)
@@ -214,6 +218,7 @@ vibewhl/
 │       ├── _session_bounce.py      # In-place track bounce (`bounce_track`, `bounce_in_place`) and freeze-backed stems
 │       ├── _session_monitor.py     # Control Room monitoring (`ControlRoomConfig`, `set_control_room`, `set_reference`, `ReferenceABResult`)
 │       ├── _session_multiout.py    # Per-pad DrumKit and per-layer InstrumentRack multi-out routing (`render_live_multiout_stems`, `route_live_multiout_stems`, `validate_multiout_tracks`)
+│       ├── _session_scene.py       # Scene matrix session application & track articulation post-processing (`apply_scene_matrix_to_session`, `apply_track_midi_post`)
 │       └── _session_{buses,export,freeze,freeze_sidechain,inspect,inspect_text,inspect_views,mix_graph,mix_helpers,mix_waves,mod_routes,models,modulation,pdc,preview,preview_window,render,render_export,ripple,routing,sections,snapshots,strips,targets,tracks,typing,validation,validation_helpers,variants}.py  # Modular Session mixin decomposition (29 additional internal modules; dual-pan `PanMode`, `VCAGroup`, `MixLinkGroup`, `MixSnapshot`, `MixVariant`, forward PDC)
 └── tests/
     ├── test_core_fx.py
@@ -245,5 +250,5 @@ theory (0) -> core (1) -> fx / instruments / assets (2; instruments -> fx allowe
    - Vendored `py-meltysynth` SF2 renderer (`array("f")` zero-copy bridge), 86 polyphonic Faust synths (`SYNTH_PRESETS`, e.g. `supersaw`, `reese_bass`, `fm_bell`, `pluck`, `acid_303`), 35 procedural drum presets (`DRUM_PRESETS`), 10 mastering looks (`MASTER_LOOKS`), 15 genre palettes (`GENRE_PALETTES`), and 8 procedural Faust SFX (`riser`, `downlifter`, `sub_drop`, `impact`, `laser`, `wind`, `vinyl_crackle`, `shimmer`).
    - Gate: `uv run pytest tests/test_instruments.py` rendering an 8-bar arrangement mixing SF2 drums, Faust bass/lead, and a 4-bar riser.
 3. **Milestone 3 — CLI (`cli.py`):**
-   - CLI: `uv run vibewhl doctor`, `uv run vibewhl init <dir>`, `uv run vibewhl render <script>`, `uv run vibewhl render-queue <manifest>`, `uv run vibewhl collect <script> --out <dir>`, `uv run vibewhl relink <target> --search-dir <dir>`, `uv run vibewhl preview <sound_id>`, `uv run vibewhl fetch-assets [--dry-run]`, `uv run vibewhl banks`, `uv run vibewhl genres`, `uv run vibewhl fetch-genre <genre> [--dry-run]`, `uv run vibewhl sounds`, `uv run vibewhl catalog`, `uv run vibewhl analyze <wav> [--compare <baseline>] [--curve-mode full|downsampled|none] [--musical] [--musical-events full|summary|none]`, `uv run vibewhl extract-groove <wav>`, `uv run vibewhl warp <input> <output> [--speed <ratio>] [--semitones <n>] [--mode <mode>]`, `uv run vibewhl reverse-engineer <wav>`, `uv run vibewhl separate-stems <wav> --out <dir> [--mode 2stem|4stem|6stem]`, `uv run vibewhl replace-drums <wav> --out <wav> [--bpm <bpm>] [--kit <name>]`, `uv run vibewhl export-dawproject <script> <output.dawproject>`, `uv run vibewhl import-dawproject <archive.dawproject> [-o <session.json>]`, `uv run vibewhl export-rpp <script> <output.rpp>`, `uv run vibewhl import-rpp <project.rpp> [-o <session.json>]`, `uv run vibewhl convert <input> <output>`, `uv run vibewhl master <input> <output> [--preset <name>]`, `uv run vibewhl transcribe <audio> <output.mid>`, `uv run vibewhl import-midi <file.mid>`, `uv run vibewhl export-midi <source> <output.mid>`, `uv run vibewhl import-score <file>`, `uv run vibewhl export-score <source> <output>`.
+   - CLI: `uv run vibewhl doctor`, `uv run vibewhl init <dir>`, `uv run vibewhl render <script>`, `uv run vibewhl render-queue <manifest>`, `uv run vibewhl collect <script> --out <dir>`, `uv run vibewhl relink <target> --search-dir <dir>`, `uv run vibewhl preview <sound_id>`, `uv run vibewhl fetch-assets [--dry-run]`, `uv run vibewhl banks`, `uv run vibewhl genres`, `uv run vibewhl fetch-genre <genre> [--dry-run]`, `uv run vibewhl sounds`, `uv run vibewhl catalog`, `uv run vibewhl analyze <wav> [--compare <baseline>] [--curve-mode full|downsampled|none] [--musical] [--musical-events full|summary|none]`, `uv run vibewhl extract-groove <wav>`, `uv run vibewhl warp <input> <output> [--speed <ratio>] [--semitones <n>] [--mode <mode>]`, `uv run vibewhl reverse-engineer <wav>`, `uv run vibewhl separate-stems <wav> --out <dir> [--mode 2stem|4stem|6stem]`, `uv run vibewhl replace-drums <wav> --out <wav> [--bpm <bpm>] [--kit <name>]`, `uv run vibewhl export-dawproject <script> <output.dawproject>`, `uv run vibewhl import-dawproject <archive.dawproject> [-o <session.json>]`, `uv run vibewhl export-rpp <script> <output.rpp>`, `uv run vibewhl import-rpp <project.rpp> [-o <session.json>]`, `uv run vibewhl convert <input> <output>`, `uv run vibewhl master <input> <output> [--preset <name>]`, `uv run vibewhl master-album <sources...> --out <dir>`, `uv run vibewhl transcribe <audio> <output.mid>`, `uv run vibewhl import-midi <file.mid>`, `uv run vibewhl export-midi <source> <output.mid>`, `uv run vibewhl import-score <file>`, `uv run vibewhl export-score <source> <output>`, `uv run vibewhl export-cues <source> <output>`, `uv run vibewhl import-cues <file>`, `uv run vibewhl inspect <script>`, `uv run vibewhl validate <script>`, `uv run vibewhl restore <input> <output>`, `uv run vibewhl tag <audio>`.
    - Ecosystem Subsystems: `AQUANODE_PALETTES` / `AquanodePalette` (`vibewhl.assembly.aquanode_palettes`), `DX7Patch` / `VitalPreset` / `load_dx7_bank` / `load_vital_preset` (`vibewhl.instruments.aquanode_presets`), and `ArpgenMidi` / `BassgenMidi` / `DrumgenMidi` (`vibewhl.core.downspout_midi`).

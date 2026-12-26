@@ -38,10 +38,12 @@ __all__ = [
     "ScoreData",
     "export_abc",
     "export_lilypond",
+    "export_musescore",
     "export_musicxml",
     "export_score",
     "format_abc",
     "format_lilypond",
+    "format_musescore",
     "format_musicxml",
     "import_abc",
     "import_lilypond",
@@ -369,9 +371,20 @@ class ScoreData:
             is_sounding_pitch=self.is_sounding_pitch,
         )
 
-    def realize_expression(self) -> ScoreData:
-        """Apply articulations (staccato/accent/tenuto/marcato) and hairpins (crescendo/diminuendo) to note velocities & durations."""
-        if not self.articulations and not self.hairpins:
+    def realize_expression(
+        self,
+        *,
+        articulation_map: Any | None = None,
+    ) -> ScoreData:
+        """Apply articulations (staccato/accent/tenuto/marcato or ``articulation_map``) and hairpins to note velocities & durations."""
+        has_note_arts = any(
+            n.articulation is not None for notes in self.parts.values() for n in notes
+        )
+        if (
+            not self.articulations
+            and not self.hairpins
+            and (articulation_map is None or not has_note_arts)
+        ):
             return self
         new_parts: dict[str, list[NoteEvent]] = {}
         for part_name, notes in self.parts.items():
@@ -384,7 +397,12 @@ class ScoreData:
                         continue
                     if abs(float(art.get("beat", -1.0)) - nb) < 1e-4:
                         kind = str(art.get("kind", "")).lower()
-                        if kind == "staccato":
+                        if (
+                            articulation_map is not None
+                            and articulation_map.get_rule(kind) is not None
+                        ):
+                            cp = cp.model_copy(update={"articulation": kind})
+                        elif kind == "staccato":
                             cp.duration_beats = max(
                                 0.05, float(cp.duration_beats) * 0.5
                             )
@@ -412,6 +430,8 @@ class ScoreData:
                             shift = delta * t
                         cp.velocity = max(1, min(127, round(cp.velocity + shift)))
                 realized.append(cp)
+            if articulation_map is not None:
+                realized, _ = articulation_map.realize_events(realized)
             new_parts[part_name] = realized
         return ScoreData(
             parts=new_parts,
@@ -3823,6 +3843,374 @@ def import_score(path: Path | str) -> tuple[ScoreData, InterchangeReport]:
     )
 
 
+_MSCZ_EXPORT_DURATIONS: tuple[tuple[float, str, int], ...] = (
+    (4.0, "whole", 0),
+    (3.0, "half", 1),
+    (2.0, "half", 0),
+    (1.5, "quarter", 1),
+    (1.0, "quarter", 0),
+    (0.75, "eighth", 1),
+    (0.5, "eighth", 0),
+    (0.375, "16th", 1),
+    (0.25, "16th", 0),
+    (0.125, "32nd", 0),
+)
+
+_PC_TO_TPC: dict[int, int] = {
+    0: 14,  # C
+    1: 21,  # C#
+    2: 16,  # D
+    3: 11,  # Eb
+    4: 18,  # E
+    5: 13,  # F
+    6: 20,  # F#
+    7: 15,  # G
+    8: 10,  # Ab
+    9: 17,  # A
+    10: 12,  # Bb
+    11: 19,  # B
+}
+
+
+def _decompose_musescore_duration(beats: float) -> list[tuple[str, int, float]]:
+    """Decompose a positive beat duration into standard MuseScore (durationType, dots, beats) chunks."""
+    remaining = max(0.125, round(float(beats) * 8.0) / 8.0)
+    chunks: list[tuple[str, int, float]] = []
+    guard = 0
+    while remaining >= 0.125 - 1e-6 and guard < 64:
+        guard += 1
+        matched = False
+        for dur_b, dtype, dots in _MSCZ_EXPORT_DURATIONS:
+            if remaining >= dur_b - 1e-6:
+                chunks.append((dtype, dots, dur_b))
+                remaining = round((remaining - dur_b) * 8.0) / 8.0
+                matched = True
+                break
+        if not matched:
+            chunks.append(("32nd", 0, 0.125))
+            break
+    return chunks or [("quarter", 0, 1.0)]
+
+
+def format_musescore(
+    source: ScoreData | MidiData | Pattern | Mapping[str, Pattern],
+    *,
+    timeline: Timeline | None = None,
+    bpm: float | None = None,
+    key: Key | str | None = None,
+    title: str = "",
+    composer: str = "",
+) -> tuple[str, InterchangeReport]:
+    """Serialize ``source`` into pure-Python MuseScore 4 XML (``.mscx``).
+
+    Returns ``(xml_text, InterchangeReport)``. No external binaries required.
+    """
+    score = _coerce_score_data(
+        source,
+        timeline=timeline,
+        bpm=bpm,
+        key=key,
+        title=title,
+        composer=composer,
+    )
+    report = InterchangeReport(format="mscx", direction="export")
+
+    root = ET.Element("museScore", {"version": "4.00"})
+    score_el = ET.SubElement(root, "Score")
+
+    if score.title:
+        mt_title = ET.SubElement(score_el, "metaTag", {"name": "workTitle"})
+        mt_title.text = score.title
+    if score.composer:
+        mt_comp = ET.SubElement(score_el, "metaTag", {"name": "composer"})
+        mt_comp.text = score.composer
+
+    part_items = list(score.parts.items())
+    if not part_items:
+        part_items = [("Part 1", [])]
+
+    # Build meter schedule
+    meter_by_bar: dict[int, tuple[int, int]] = {0: (int(score.beats_per_bar), 4)}
+    if score.meter_map is not None:
+        for mc in score.meter_map.changes:
+            meter_by_bar[int(mc.bar)] = (int(mc.numerator), int(mc.denominator))
+
+    max_beat = 0.0
+    for _pname, pnotes in part_items:
+        for n in pnotes:
+            end_b = float(n.start_beat) + max(0.125, float(n.duration_beats))
+            max_beat = max(max_beat, end_b)
+    if max_beat <= 0.0:
+        max_beat = float(meter_by_bar[0][0]) * (4.0 / float(meter_by_bar[0][1]))
+
+    # Precompute bar boundaries [(bar_idx, start_beat, length_beats, num, den)]
+    bars: list[tuple[int, float, float, int, int]] = []
+    cur_beat = 0.0
+    bar_idx = 0
+    cur_num, cur_den = meter_by_bar[0]
+    while cur_beat < max_beat - 1e-6 or bar_idx == 0:
+        if bar_idx in meter_by_bar:
+            cur_num, cur_den = meter_by_bar[bar_idx]
+        bar_len = float(cur_num) * (4.0 / float(cur_den))
+        bars.append((bar_idx, cur_beat, bar_len, cur_num, cur_den))
+        cur_beat += bar_len
+        bar_idx += 1
+        if bar_idx > 4096:
+            break
+
+    # Key signature fifths by beat
+    key_fifths_by_beat: list[tuple[float, int]] = []
+    for k_beat, k_obj in score.key_signatures:
+        fifths_val, _mode = _key_to_fifths(k_obj)
+        key_fifths_by_beat.append((float(k_beat), int(fifths_val)))
+
+    # Tempo events by beat
+    tempo_by_beat: list[tuple[float, float]] = [(0.0, float(score.bpm))]
+    for t_beat, t_bpm in score.tempo_points:
+        if float(t_bpm) > 0.0:
+            if abs(float(t_beat)) < 1e-6:
+                tempo_by_beat[0] = (0.0, float(t_bpm))
+            else:
+                tempo_by_beat.append((float(t_beat), float(t_bpm)))
+
+    # Emit <Part> definitions
+    for idx, (pname, pnotes) in enumerate(part_items, start=1):
+        part_el = ET.SubElement(score_el, "Part")
+        ET.SubElement(part_el, "Staff", {"id": str(idx)})
+        tn_el = ET.SubElement(part_el, "trackName")
+        tn_el.text = pname
+        inst_el = ET.SubElement(part_el, "Instrument")
+        ln_el = ET.SubElement(inst_el, "longName")
+        ln_el.text = pname
+        tr_dict = score.part_transpositions.get(pname)
+        if tr_dict:
+            ch_v = int(tr_dict.get("chromatic", 0))
+            di_v = int(tr_dict.get("diatonic", 0))
+            if ch_v != 0:
+                tc_el = ET.SubElement(inst_el, "transposeChromatic")
+                tc_el.text = str(ch_v)
+            if di_v != 0:
+                td_el = ET.SubElement(inst_el, "transposeDiatonic")
+                td_el.text = str(di_v)
+        ch_el = ET.SubElement(inst_el, "Channel")
+        is_drums = any(int(n.channel) == 9 for n in pnotes)
+        ET.SubElement(ch_el, "program", {"value": "128" if is_drums else "0"})
+
+    # Index lyrics by (part, quantized beat)
+    lyrics_by_part_beat: dict[tuple[str, float], list[dict[str, Any]]] = {}
+    for ly in score.lyrics:
+        lp = str(ly.get("part", part_items[0][0]))
+        lb = round(float(ly.get("beat", 0.0)) * 8.0) / 8.0
+        lyrics_by_part_beat.setdefault((lp, lb), []).append(ly)
+
+    # Emit <Staff> content
+    for idx, (pname, pnotes) in enumerate(part_items, start=1):
+        staff_el = ET.SubElement(score_el, "Staff", {"id": str(idx)})
+        sorted_notes = sorted(pnotes, key=lambda n: (float(n.start_beat), int(n.pitch)))
+        emitted_notes = 0
+
+        for b_idx, bar_start, bar_len, b_num, b_den in bars:
+            bar_end = bar_start + bar_len
+            measure_el = ET.SubElement(staff_el, "Measure")
+            voice_el = ET.SubElement(measure_el, "voice")
+
+            # TimeSig on bar 0 or whenever meter changes
+            if b_idx == 0 or b_idx in meter_by_bar:
+                ts_el = ET.SubElement(voice_el, "TimeSig")
+                sn = ET.SubElement(ts_el, "sigN")
+                sn.text = str(b_num)
+                sd = ET.SubElement(ts_el, "sigD")
+                sd.text = str(b_den)
+
+            # KeySig on bar 0 or within bar
+            if idx == 1:
+                for kb, fifths in key_fifths_by_beat:
+                    if bar_start - 1e-6 <= kb < bar_end - 1e-6:
+                        ks_el = ET.SubElement(voice_el, "KeySig")
+                        ck = ET.SubElement(ks_el, "concertKey")
+                        ck.text = str(fifths)
+                        break
+
+            # Tempo on bar 0 or within bar
+            if idx == 1:
+                for tb, tbpm in tempo_by_beat:
+                    if bar_start - 1e-6 <= tb < bar_end - 1e-6:
+                        t_el = ET.SubElement(voice_el, "Tempo")
+                        tv = ET.SubElement(t_el, "tempo")
+                        tv.text = f"{tbpm / 60.0:.6f}"
+                        tt = ET.SubElement(t_el, "text")
+                        tt.text = f"q = {round(tbpm)}"
+                        break
+
+            # Collect note segments overlapping this bar (handle ties across barlines)
+            segments_by_onset: dict[float, list[tuple[int, float, bool, bool]]] = {}
+            for n in sorted_notes:
+                ns = round(float(n.start_beat) * 8.0) / 8.0
+                ne = (
+                    round(
+                        (float(n.start_beat) + max(0.125, float(n.duration_beats)))
+                        * 8.0
+                    )
+                    / 8.0
+                )
+                if ne <= bar_start + 1e-6 or ns >= bar_end - 1e-6:
+                    continue
+                seg_start = max(bar_start, ns)
+                seg_end = min(bar_end, ne)
+                seg_dur = round((seg_end - seg_start) * 8.0) / 8.0
+                if seg_dur < 0.125 - 1e-6:
+                    continue
+                tie_stop = ns < bar_start - 1e-6
+                tie_start = ne > bar_end + 1e-6
+                onset_rel = round((seg_start - bar_start) * 8.0) / 8.0
+                segments_by_onset.setdefault(onset_rel, []).append(
+                    (max(0, min(127, int(n.pitch))), seg_dur, tie_start, tie_stop)
+                )
+
+            if not segments_by_onset:
+                rest_el = ET.SubElement(voice_el, "Rest")
+                dt_el = ET.SubElement(rest_el, "durationType")
+                dt_el.text = "measure"
+                continue
+
+            cursor_rel = 0.0
+            for onset_rel in sorted(segments_by_onset):
+                if onset_rel > cursor_rel + 1e-6:
+                    gap = onset_rel - cursor_rel
+                    for dtype, dots, chunk_b in _decompose_musescore_duration(gap):
+                        rest_el = ET.SubElement(voice_el, "Rest")
+                        dt_el = ET.SubElement(rest_el, "durationType")
+                        dt_el.text = dtype
+                        if dots:
+                            d_el = ET.SubElement(rest_el, "dots")
+                            d_el.text = str(dots)
+                        cursor_rel = round((cursor_rel + chunk_b) * 8.0) / 8.0
+
+                chord_items = segments_by_onset[onset_rel]
+                # Use minimum duration among simultaneous notes so chord advances cleanly
+                chord_dur = min(item[1] for item in chord_items)
+                max_avail = round((bar_len - cursor_rel) * 8.0) / 8.0
+                if max_avail <= 1e-6:
+                    break
+                chord_dur = min(chord_dur, max_avail)
+                dur_chunks = _decompose_musescore_duration(chord_dur)
+                abs_onset = round((bar_start + cursor_rel) * 8.0) / 8.0
+
+                for c_idx, (dtype, dots, chunk_b) in enumerate(dur_chunks):
+                    chord_el = ET.SubElement(voice_el, "Chord")
+                    if dots:
+                        d_el = ET.SubElement(chord_el, "dots")
+                        d_el.text = str(dots)
+                    dt_el = ET.SubElement(chord_el, "durationType")
+                    dt_el.text = dtype
+
+                    if c_idx == 0:
+                        for ly in lyrics_by_part_beat.get((pname, abs_onset), ()):
+                            ly_el = ET.SubElement(chord_el, "Lyrics")
+                            verse_num = int(ly.get("verse", 1))
+                            if verse_num > 1:
+                                no_el = ET.SubElement(ly_el, "no")
+                                no_el.text = str(verse_num - 1)
+                            syl = str(ly.get("syllabic", "single"))
+                            if syl and syl != "single":
+                                sy_el = ET.SubElement(ly_el, "syllabic")
+                                sy_el.text = syl
+                            tx_el = ET.SubElement(ly_el, "text")
+                            tx_el.text = str(ly.get("text", ""))
+
+                    for pitch, _seg_dur, seg_tie_start, seg_tie_stop in chord_items:
+                        note_el = ET.SubElement(chord_el, "Note")
+                        is_tie_stop = (seg_tie_stop and c_idx == 0) or (c_idx > 0)
+                        is_tie_start = (
+                            seg_tie_start and c_idx == len(dur_chunks) - 1
+                        ) or (c_idx < len(dur_chunks) - 1)
+                        if is_tie_start:
+                            sp_s = ET.SubElement(note_el, "Spanner", {"type": "Tie"})
+                            ET.SubElement(sp_s, "Tie")
+                            nxt = ET.SubElement(sp_s, "next")
+                            ET.SubElement(nxt, "location")
+                        if is_tie_stop:
+                            sp_p = ET.SubElement(note_el, "Spanner", {"type": "Tie"})
+                            prv = ET.SubElement(sp_p, "prev")
+                            ET.SubElement(prv, "location")
+                        p_el = ET.SubElement(note_el, "pitch")
+                        p_el.text = str(pitch)
+                        tpc_el = ET.SubElement(note_el, "tpc")
+                        tpc_el.text = str(_PC_TO_TPC.get(pitch % 12, 14))
+                        if not is_tie_stop:
+                            emitted_notes += 1
+
+                    cursor_rel = round((cursor_rel + chunk_b) * 8.0) / 8.0
+
+            if bar_len - cursor_rel >= 0.125 - 1e-6:
+                for dtype, dots, _chunk_b in _decompose_musescore_duration(
+                    bar_len - cursor_rel
+                ):
+                    rest_el = ET.SubElement(voice_el, "Rest")
+                    dt_el = ET.SubElement(rest_el, "durationType")
+                    dt_el.text = dtype
+                    if dots:
+                        d_el = ET.SubElement(rest_el, "dots")
+                        d_el.text = str(dots)
+
+        report.add_converted(f"part:{pname} ({emitted_notes} notes)")
+
+    ET.indent(root, space="  ")
+    xml_text = ET.tostring(root, encoding="unicode", xml_declaration=True) + "\n"
+    return xml_text, report
+
+
+def export_musescore(
+    source: ScoreData | MidiData | Pattern | Mapping[str, Pattern],
+    path: Path | str,
+    *,
+    timeline: Timeline | None = None,
+    bpm: float | None = None,
+    key: Key | str | None = None,
+    title: str = "",
+    composer: str = "",
+) -> InterchangeReport:
+    """Export a score to pure-Python MuseScore ``.mscx`` (XML) or ``.mscz`` (ZIP container)."""
+    p = Path(path)
+    suffix = p.suffix.lower()
+    if suffix not in (".mscx", ".mscz"):
+        raise ParameterValidationError(
+            f"Unsupported MuseScore output extension {suffix!r}; expected .mscx or .mscz.",
+            parameter="path",
+            value=str(p),
+        )
+    eff_title = title or (
+        source.title if isinstance(source, ScoreData) and source.title else p.stem
+    )
+    xml_text, report = format_musescore(
+        source,
+        timeline=timeline,
+        bpm=bpm,
+        key=key,
+        title=eff_title,
+        composer=composer,
+    )
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if suffix == ".mscx":
+        p.write_text(xml_text, encoding="utf-8")
+        return report
+
+    report.format = "mscz"
+    inner_name = f"{p.stem}.mscx"
+    container_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<container>\n"
+        "  <rootfiles>\n"
+        f'    <rootfile full-path="{inner_name}"/>\n'
+        "  </rootfiles>\n"
+        "</container>\n"
+    )
+    with zipfile.ZipFile(p, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("META-INF/container.xml", container_xml.encode("utf-8"))
+        zf.writestr(inner_name, xml_text.encode("utf-8"))
+    return report
+
+
 def export_score(
     source: ScoreData | MidiData | Pattern | Mapping[str, Pattern],
     path: Path | str,
@@ -3834,7 +4222,7 @@ def export_score(
     composer: str = "",
     **kwargs: Any,
 ) -> InterchangeReport:
-    """Export a score to ``.musicxml``, ``.xml``, ``.mxl``, ``.abc``, or ``.ly`` based on file extension."""
+    """Export a score to ``.musicxml``, ``.xml``, ``.mxl``, ``.abc``, ``.ly``, ``.mscz``, or ``.mscx`` based on file extension."""
     p = Path(path)
     suffix = p.suffix.lower()
     if suffix in (".musicxml", ".xml", ".mxl"):
@@ -3868,6 +4256,16 @@ def export_score(
             title=title,
             composer=composer,
         )
+    if suffix in (".mscz", ".mscx"):
+        return export_musescore(
+            source,
+            p,
+            timeline=timeline,
+            bpm=bpm,
+            key=key,
+            title=title,
+            composer=composer,
+        )
     raise ParameterValidationError(
-        f"Unsupported score file extension {suffix!r}; expected .musicxml, .xml, .mxl, .abc, or .ly."
+        f"Unsupported score file extension {suffix!r}; expected .musicxml, .xml, .mxl, .abc, .ly, .mscz, or .mscx."
     )

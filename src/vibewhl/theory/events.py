@@ -97,3 +97,7 @@ class NoteEvent(BaseModel):
     expression: NoteExpression | None = Field(
         default=None, description="Optional per-note pitch/timbre/pressure curves"
     )
+    articulation: str | None = Field(
+        default=None,
+        description="Optional articulation name (e.g. 'staccato', 'legato', 'pizzicato')",
+    )

@@ -170,6 +170,11 @@ if TYPE_CHECKING:
         WavefoldSynth,
         WavetableMorphSynth,
     )
+    from vibewhl.instruments.autosampler import (
+        AutoSampleConfig,
+        AutoSampleResult,
+        auto_sample,
+    )
     from vibewhl.instruments.downspout_physical_drums import (
         BUBBLES_MODES,
         CANTICLE_VOWELS,
@@ -309,7 +314,7 @@ if TYPE_CHECKING:
         reverse_buffer,
         time_stretch,
     )
-    from vibewhl.instruments.sfz import SFZInstrument, SFZRegion, parse_sfz
+    from vibewhl.instruments.sfz import SFZInstrument, SFZRegion, parse_sfz, write_sfz
     from vibewhl.instruments.soundfont import SoundFont
     from vibewhl.instruments.spectral_synth import (
         SPECTRAL_PRESETS,
@@ -572,6 +577,8 @@ _LAZY_IMPORTS: dict[str, str] = {
     "DRUM909_VOICES": "vibewhl.instruments.aquanode_drums",
     "SAMPLE_FOUNDRY_MODES": "vibewhl.instruments.aquanode_drums",
     "Acid303Synth": "vibewhl.instruments.aquanode_drums",
+    "AutoSampleConfig": "vibewhl.instruments.autosampler",
+    "AutoSampleResult": "vibewhl.instruments.autosampler",
     "AquaDrumkitSynth": "vibewhl.instruments.aquanode_drums",
     "CoveGrooveSynth": "vibewhl.instruments.aquanode_drums",
     "Drum808Synth": "vibewhl.instruments.aquanode_drums",
@@ -675,6 +682,8 @@ _LAZY_IMPORTS: dict[str, str] = {
     "SFZInstrument": "vibewhl.instruments.sfz",
     "SFZRegion": "vibewhl.instruments.sfz",
     "parse_sfz": "vibewhl.instruments.sfz",
+    "auto_sample": "vibewhl.instruments.autosampler",
+    "write_sfz": "vibewhl.instruments.sfz",
     "SoundFont": "vibewhl.instruments.soundfont",
     "SPECTRAL_PRESETS": "vibewhl.instruments.spectral_synth",
     "SpectralSynth": "vibewhl.instruments.spectral_synth",
@@ -1020,6 +1029,8 @@ __all__ = [
     "AquanovaSynth",
     "AquatiqueSynth",
     "Ar5chSynth",
+    "AutoSampleConfig",
+    "AutoSampleResult",
     "Ba55Synth",
     "BasilicoSynth",
     "BeatSlicer",
@@ -1212,6 +1223,7 @@ __all__ = [
     "WindSynth",
     "WuestenwindSynth",
     "Yr1998Synth",
+    "auto_sample",
     "bed_squeak",
     "boing",
     "cartoon_pop",
@@ -1262,6 +1274,7 @@ __all__ = [
     "water_drop",
     "white_noise_downlifter",
     "white_noise_riser",
+    "write_sfz",
 ]
 
 

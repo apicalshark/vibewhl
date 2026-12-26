@@ -99,9 +99,16 @@ def _apply_stereo_chorus(
 
 def _sosfilt(sos: np.ndarray, x: np.ndarray, *, axis: int = 1) -> np.ndarray:
     """Apply scipy.signal.sosfilt lazily so module import does not pull in scipy."""
+    arr = np.asarray(x)
+    if arr.size == 0:
+        return np.asarray(arr, dtype=np.float64).copy()
+    if arr.ndim > 0:
+        norm_axis = axis + arr.ndim if axis < 0 else axis
+        if 0 <= norm_axis < arr.ndim and arr.shape[norm_axis] == 0:
+            return np.asarray(arr, dtype=np.float64).copy()
     from scipy import signal
 
-    return np.asarray(signal.sosfilt(sos, x, axis=axis))
+    return np.asarray(signal.sosfilt(sos, arr, axis=axis))
 
 
 _DC_BLOCK_SOS_20HZ: np.ndarray | None = None
