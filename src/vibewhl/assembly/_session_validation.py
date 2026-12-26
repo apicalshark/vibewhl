@@ -487,30 +487,29 @@ class _SessionValidationMixin(_SessionMixinHost):
             report=report,
         )
         for idx, route in enumerate(self.sidechains):
-            target_is_track = route.target in self.tracks
-            target_is_bus = route.target in self.buses
-            trigger_is_track = route.trigger in self.tracks
-            trigger_is_bus = route.trigger in self.buses
-
-            if not (target_is_track or target_is_bus):
+            trig_k, trig_v = self._parse_trigger_spec(
+                route.trigger,
+                trigger_tap=route.trigger_tap,
+                default_track_tap="post_fx",
+            )
+            trigger_ok = (
+                trig_k in ("pre_fx", "post_fx") and str(trig_v) in self.tracks
+            ) or (trig_k == "bus" and str(trig_v) in self.buses)
+            if self._resolve_sidechain_target_node(route.target) is None:
                 report.add_error(
                     code="unknown_sidechain_target",
                     location=f"sidechain[{idx}].target",
                     message=format_unknown_name_error(
-                        "Sidechain target",
-                        route.target,
-                        sc_candidates,
+                        "Sidechain target", route.target, sc_candidates
                     ),
                     hint=f"Use an existing Track or Bus name: {valid_sc_names}.",
                 )
-            if not (trigger_is_track or trigger_is_bus):
+            if not trigger_ok:
                 report.add_error(
                     code="unknown_sidechain_trigger",
                     location=f"sidechain[{idx}].trigger",
                     message=format_unknown_name_error(
-                        "Sidechain trigger",
-                        route.trigger,
-                        sc_candidates,
+                        "Sidechain trigger", route.trigger, sc_candidates
                     ),
                     hint=f"Use an existing Track or Bus name: {valid_sc_names}.",
                 )

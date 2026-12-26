@@ -587,8 +587,10 @@ if TYPE_CHECKING:
         sustain_pedal_events,
     )
     from vibewhl.core.transcription import (
+        TranscriptionResult,
         audio_to_midi,
         extract_groove_from_audio,
+        transcribe_audio,
     )
     from vibewhl.core.validation import (
         ValidationIssue,
@@ -776,6 +778,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "TempoResult": "vibewhl.core.musical_analysis",
     "Timeline": "vibewhl.core.timeline",
     "TrackFreezeState": "vibewhl.core.freeze",
+    "TranscriptionResult": "vibewhl.core.transcription",
     "VALID_DENOMINATORS": "vibewhl.theory.meter",
     "VALID_WARP_MODES": "vibewhl.core.warp",
     "ValidationIssue": "vibewhl.core.validation",
@@ -958,6 +961,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "synthesize_multires_sms": "vibewhl.core.sms_synth",
     "synthesize_sms": "vibewhl.core.sms_synth",
     "time_stretch_buffer": "vibewhl.core.warp",
+    "transcribe_audio": "vibewhl.core.transcription",
     "validate_m4a_export": "vibewhl.core.buffer",
     "validate_m4a_export_options": "vibewhl.core.buffer",
     "write_cue_sheet": "vibewhl.core._cue_sheet",
@@ -1202,6 +1206,7 @@ __all__ = [
     "TempoResult",
     "Timeline",
     "TrackFreezeState",
+    "TranscriptionResult",
     "TypeValidationError",
     "V0ltControl",
     "V0ltJackConfig",
@@ -1377,6 +1382,7 @@ __all__ = [
     "time_stretch_buffer",
     "timevarying_biquad_run",
     "timevarying_biquad_run_stateful",
+    "transcribe_audio",
     "validate_m4a_export",
     "validate_m4a_export_options",
     "validate_oversample",

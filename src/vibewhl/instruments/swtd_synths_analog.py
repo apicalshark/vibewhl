@@ -64,7 +64,11 @@ from vibewhl.instruments.aquanode_synths import (
     _sosfilt,
 )
 from vibewhl.instruments.aquanode_synths_ext import _biquad_bandpass_sos
-from vibewhl.instruments.protocol import ParameterSpec
+from vibewhl.instruments.protocol import (
+    ChannelMidiCache,
+    ParameterSpec,
+    note_gate_samples,
+)
 from vibewhl.instruments.swtd_physical import (
     _church_room,
     _mono_lowpass,
@@ -750,9 +754,17 @@ class _SwtdSynthBase(_AquanodeBaseSynth):
         note: NoteEvent,
         tl: Timeline,
         release_s: float,
+        *,
+        cc_cache: ChannelMidiCache | None = None,
+        total_samples: int | None = None,
     ) -> tuple[int, int, int]:
-        start = max(0, tl.beats_to_samples(note.start_beat))
-        gate = max(16, tl.beats_to_samples(note.duration_beats))
+        start, gate = note_gate_samples(
+            note,
+            tl,
+            min_samples=16,
+            cc_cache=cc_cache,
+            total_samples=total_samples,
+        )
         rel = max(16, round(max(0.01, float(release_s)) * float(SAMPLE_RATE)))
         return start, gate, gate + rel
 
@@ -868,8 +880,13 @@ class PapageiSynth(_SwtdSynthBase):
         )
         out = np.zeros((2, total_samples), dtype=np.float64)
         rng = np.random.default_rng(self.seed)
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for note in notes:
-            start, gate, n = self._note_window(note, tl, self.release_s)
+            start, gate, n = self._note_window(
+                note, tl, self.release_s, cc_cache=cc_cache, total_samples=total_samples
+            )
             if n <= 0 or start >= total_samples:
                 continue
             freq = self._note_hz(note, tuning) * _vintage_factor(rng, self.drift, 9.0)
@@ -1033,8 +1050,13 @@ class VorspielSynth(_SwtdSynthBase):
         )
         out = np.zeros((2, total_samples), dtype=np.float64)
         rng = np.random.default_rng(self.seed)
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for i, note in enumerate(notes):
-            start, gate, n = self._note_window(note, tl, self.release_s)
+            start, gate, n = self._note_window(
+                note, tl, self.release_s, cc_cache=cc_cache, total_samples=total_samples
+            )
             if n <= 0 or start >= total_samples:
                 continue
             freq = self._note_hz(note, tuning)
@@ -1218,8 +1240,13 @@ class Ar5chSynth(_SwtdSynthBase):
             release_s=self.release_s,
         )
         out = np.zeros((2, total_samples), dtype=np.float64)
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for note in notes:
-            start, gate, n = self._note_window(note, tl, self.release_s)
+            start, gate, n = self._note_window(
+                note, tl, self.release_s, cc_cache=cc_cache, total_samples=total_samples
+            )
             if n <= 0 or start >= total_samples:
                 continue
             freq = self._note_hz(note, tuning)
@@ -1422,8 +1449,13 @@ class HeulsuseSynth(_SwtdSynthBase):
             (1.0, 0.35, 0.18, 0.12, 0.28, 0.10, 0.05),  # blade/bell/piano
         )
         harm = spectra[min(self._source_kind, len(spectra) - 1)]
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for i, note in enumerate(notes):
-            start, gate, n = self._note_window(note, tl, self.release_s)
+            start, gate, n = self._note_window(
+                note, tl, self.release_s, cc_cache=cc_cache, total_samples=total_samples
+            )
             if n <= 0 or start >= total_samples:
                 continue
             freq = self._note_hz(note, tuning)
@@ -1590,8 +1622,13 @@ class GargoyleSynth(_SwtdSynthBase):
             release_s=self.release_s,
         )
         out = np.zeros((2, total_samples), dtype=np.float64)
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for note in notes:
-            start, gate, n = self._note_window(note, tl, self.release_s)
+            start, gate, n = self._note_window(
+                note, tl, self.release_s, cc_cache=cc_cache, total_samples=total_samples
+            )
             if n <= 0 or start >= total_samples:
                 continue
             freq = self._note_hz(note, tuning)
@@ -1785,8 +1822,13 @@ class Ba55Synth(_SwtdSynthBase):
         )
         out = np.zeros((2, total_samples), dtype=np.float64)
         rng = np.random.default_rng(self.seed)
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for note in notes:
-            start, gate, n = self._note_window(note, tl, self.release_s)
+            start, gate, n = self._note_window(
+                note, tl, self.release_s, cc_cache=cc_cache, total_samples=total_samples
+            )
             if n <= 0 or start >= total_samples:
                 continue
             freq = self._note_hz(note, tuning)
@@ -1946,8 +1988,13 @@ class OberbuergermeisterSynth(_SwtdSynthBase):
         )
         out = np.zeros((2, total_samples), dtype=np.float64)
         rng = np.random.default_rng(self.seed)
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for i, note in enumerate(notes):
-            start, gate, n = self._note_window(note, tl, self.release_s)
+            start, gate, n = self._note_window(
+                note, tl, self.release_s, cc_cache=cc_cache, total_samples=total_samples
+            )
             if n <= 0 or start >= total_samples:
                 continue
             freq = self._note_hz(note, tuning) * _vintage_factor(
@@ -2096,8 +2143,13 @@ class DoppelkopfSynth(_SwtdSynthBase):
         ch_shapes = (0.5, 0.85, 0.25, 0.65)
         ch_pans = (-0.55, -0.18, 0.18, 0.55)
         ch_det = (-1.0, -0.35, 0.35, 1.0)
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for i, note in enumerate(notes):
-            start, gate, n = self._note_window(note, tl, self.release_s)
+            start, gate, n = self._note_window(
+                note, tl, self.release_s, cc_cache=cc_cache, total_samples=total_samples
+            )
             if n <= 0 or start >= total_samples:
                 continue
             freq = self._note_hz(note, tuning)
@@ -2251,8 +2303,13 @@ class BrutkastenSynth(_SwtdSynthBase):
             release_s=self.release_s,
         )
         out = np.zeros((2, total_samples), dtype=np.float64)
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for i, note in enumerate(notes):
-            start, gate, n = self._note_window(note, tl, self.release_s)
+            start, gate, n = self._note_window(
+                note, tl, self.release_s, cc_cache=cc_cache, total_samples=total_samples
+            )
             if n <= 0 or start >= total_samples:
                 continue
             freq = self._note_hz(note, tuning)
@@ -2406,8 +2463,13 @@ class PonyhofSynth(_SwtdSynthBase):
             (1.0, 1.0, 1.0),
             (2.0, 0.4, 0.35),
         )
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for note in notes:
-            start, gate, n = self._note_window(note, tl, self.release_s)
+            start, gate, n = self._note_window(
+                note, tl, self.release_s, cc_cache=cc_cache, total_samples=total_samples
+            )
             if n <= 0 or start >= total_samples:
                 continue
             freq = self._note_hz(note, tuning)
@@ -2541,8 +2603,13 @@ class Stablo9000Synth(_SwtdSynthBase):
             release_s=self.release_s,
         )
         out = np.zeros((2, total_samples), dtype=np.float64)
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for i, note in enumerate(notes):
-            start, gate, n = self._note_window(note, tl, self.release_s)
+            start, gate, n = self._note_window(
+                note, tl, self.release_s, cc_cache=cc_cache, total_samples=total_samples
+            )
             if n <= 0 or start >= total_samples:
                 continue
             freq = self._note_hz(note, tuning)
@@ -2711,8 +2778,13 @@ class DiggatoniSynth(_SwtdSynthBase):
         )
         out = np.zeros((2, total_samples), dtype=np.float64)
         rng = np.random.default_rng(self.seed)
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for i, note in enumerate(notes):
-            start, gate, n = self._note_window(note, tl, self.release_s)
+            start, gate, n = self._note_window(
+                note, tl, self.release_s, cc_cache=cc_cache, total_samples=total_samples
+            )
             if n <= 0 or start >= total_samples:
                 continue
             freq = self._note_hz(note, tuning)
@@ -2854,8 +2926,13 @@ class SzpiegSynth(_SwtdSynthBase):
         rng = np.random.default_rng(self.seed)
         # Battery sag lowers pitch & compresses headroom
         sag = 0.94 + 0.06 * self.battery_charge
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for note in notes:
-            start, gate, n = self._note_window(note, tl, self.release_s)
+            start, gate, n = self._note_window(
+                note, tl, self.release_s, cc_cache=cc_cache, total_samples=total_samples
+            )
             if n <= 0 or start >= total_samples:
                 continue
             freq = self._note_hz(note, tuning) * sag
@@ -3021,8 +3098,13 @@ class GelenkbusfahrerSynth(_SwtdSynthBase):
             release_s=self.release_s,
         )
         out = np.zeros((2, total_samples), dtype=np.float64)
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for note in notes:
-            start, gate, n = self._note_window(note, tl, self.release_s)
+            start, gate, n = self._note_window(
+                note, tl, self.release_s, cc_cache=cc_cache, total_samples=total_samples
+            )
             if n <= 0 or start >= total_samples:
                 continue
             freq = self._note_hz(note, tuning)
@@ -3185,8 +3267,13 @@ class Fr4nkySynth(_SwtdSynthBase):
         )
         out = np.zeros((2, total_samples), dtype=np.float64)
         rng = np.random.default_rng(self.seed)
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for i, note in enumerate(notes):
-            start, gate, n = self._note_window(note, tl, self.release_s)
+            start, gate, n = self._note_window(
+                note, tl, self.release_s, cc_cache=cc_cache, total_samples=total_samples
+            )
             if n <= 0 or start >= total_samples:
                 continue
             freq = self._note_hz(note, tuning)
@@ -3361,8 +3448,13 @@ class MatratzeSynth(_SwtdSynthBase):
             release_s=self.release_s,
         )
         out = np.zeros((2, total_samples), dtype=np.float64)
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for note in notes:
-            start, gate, n = self._note_window(note, tl, self.release_s)
+            start, gate, n = self._note_window(
+                note, tl, self.release_s, cc_cache=cc_cache, total_samples=total_samples
+            )
             if n <= 0 or start >= total_samples:
                 continue
             freq = self._note_hz(note, tuning)
@@ -3598,8 +3690,13 @@ class Problem6Synth(_SwtdSynthBase):
         )
         out = np.zeros((2, total_samples), dtype=np.float64)
         rng = np.random.default_rng(self.seed)
+        cc_cache = (
+            ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+        )
         for i, note in enumerate(notes):
-            start, gate, n = self._note_window(note, tl, self.release_s)
+            start, gate, n = self._note_window(
+                note, tl, self.release_s, cc_cache=cc_cache, total_samples=total_samples
+            )
             if n <= 0 or start >= total_samples:
                 continue
             freq = self._note_hz(note, tuning) * _vintage_factor(

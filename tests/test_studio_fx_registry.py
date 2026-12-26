@@ -370,3 +370,195 @@ def test_effect_catalog_classification_and_master_helpers_facade_parity() -> Non
         assert helper_name in fx_pkg.__all__
         resolved = getattr(fx_pkg, helper_name)
         assert callable(resolved)
+
+
+def test_apply_stage_dispatch_catalog_and_lazy_registry_metadata() -> None:
+    """Item 1: FXChain.apply_stage, stage_method_names/registered_stage_names, catalog dispatch, and lazy metadata."""
+    import subprocess
+    import sys
+
+    from vibewhl.fx import (
+        ALLOWED_PRESET_STAGES,
+        FX_STAGE_REGISTRY,
+        ChoraleFX,
+    )
+
+    # apply_stage parity on built-in and studio FX
+    c_builtin = FXChain().apply_stage("reverb", room_size=0.4, mix=0.3)
+    assert len(c_builtin.stages) == 1
+    assert c_builtin.stages[0].method_name == "reverb"
+    assert c_builtin.stages[0].params["room_size"] == pytest.approx(0.4)
+
+    c_studio = FXChain().apply_stage("ChoraleFX", voices=3)
+    assert len(c_studio.stages) == 1
+    assert c_studio.stages[0].method_name == "ChoraleFX"
+    assert isinstance(c_studio.stages[0].processor, ChoraleFX)
+    assert c_studio.stages[0].params["voices"] == 3
+
+    # stage_method_names vs registered_stage_names
+    method_names = FXChain.stage_method_names()
+    reg_names = FXChain.registered_stage_names()
+    assert reg_names == ALLOWED_PRESET_STAGES
+    assert set(method_names) < set(reg_names)
+    for m in method_names:
+        assert callable(getattr(FXChain, m))
+    for s in _STUDIO_FX_NAMES:
+        assert not hasattr(FXChain, s)
+        assert s in reg_names
+        assert s not in method_names
+
+    # Catalog dispatch block
+    ec = effect_catalog()
+    for name, desc in FX_STAGE_REGISTRY.items():
+        if name not in ec:
+            continue
+        assert ec[name]["kind"] == "fx_chain_stage"
+        dispatch = ec[name]["dispatch"]
+        assert dispatch["mode"] == desc.dispatch_mode
+        assert dispatch["unified_method"] == "apply_stage"
+        if desc.dispatch_mode == "method":
+            assert dispatch["chain_method"] == name
+        else:
+            assert dispatch["chain_method"] == "studio_fx"
+
+    # Subprocess lazy-import check: reading .defaults and .param_ranges for all stages loads zero scipy / studio FX
+    code = (
+        "import sys; "
+        "from vibewhl.fx import FX_STAGE_REGISTRY; "
+        "counts = [(k, len(v.defaults), len(v.param_ranges)) for k, v in FX_STAGE_REGISTRY.items()]; "
+        "assert len(counts) >= 270; "
+        "bad = [m for m in sys.modules if m == 'scipy' or m.startswith('scipy.') "
+        "or 'downspout' in m or 'aquanode' in m or 'swtd' in m]; "
+        "assert not bad, f'Unexpected eager imports: {bad}'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_non_numeric_stage_param_updates_and_transactional_rollback() -> None:
+    """Item 2: FXChain/FXStage non-numeric param updates and transactional rollback."""
+    from vibewhl.core.errors import ParameterValidationError
+    from vibewhl.core.modulation import LFO
+    from vibewhl.fx import AutoMorphEQ, SieveFX
+
+    # Non-numeric tuple updates on studio FX + stage metadata preservation
+    chain = FXChain().add_stage(AutoMorphEQ())
+    chain.modulate_param(0, "mix", LFO(rate_hz=1.0), base=0.5, depth=0.3)
+    new_freqs = (120.0, 900.0, 4800.0)
+    chain.set_stage(0, params={"freqs_hz": new_freqs}, mix=0.75, enabled=True)
+    assert chain.stages[0].params["freqs_hz"] == new_freqs
+    assert chain.stages[0].mix == pytest.approx(0.75)
+
+    # Built-in stage with bool param (limiter true_peak) and default round-trip
+    c_lim = FXChain().limiter(ceiling_db=-1.0, true_peak=True)
+    c_lim.set_stage_param(0, "true_peak", False)
+    assert c_lim.stages[0].params["true_peak"] is False
+    c_sieve = FXChain().add_stage(SieveFX(step_bins=4))
+    c_sieve.set_stage(0, params=dict(c_sieve.stages[0].params))
+    assert c_sieve.stages[0].params["step_bins"] == 4
+
+    # Transactional rollback on invalid numeric param (nan, inf, bool on float, str on numeric)
+    c_eq = FXChain().lowpass(cutoff_hz=2000.0)
+    c_eq.modulate_param(0, "cutoff_hz", LFO(rate_hz=1.0), base=2000.0, depth=500.0)
+    orig_cutoff = c_eq.stages[0].params["cutoff_hz"]
+    for bad_val in (float("nan"), float("inf"), True, "not_a_number"):
+        with pytest.raises((ParameterValidationError, TypeError, ValueError)):
+            c_eq.set_stage_param(0, "cutoff_hz", bad_val)
+        assert c_eq.stages[0].params["cutoff_hz"] == orig_cutoff
+        assert len(c_eq.stages) == 1
+        assert len(c_eq._param_modulations) == 1
+
+
+def test_integer_studio_fx_modulation_and_coercion() -> None:
+    """Item 3: Integer studio FX modulation quantization, whole-float coercion, and fallback warning."""
+    import warnings
+
+    from vibewhl.core.errors import ParameterValidationError
+    from vibewhl.core.modulation import LFO
+    from vibewhl.fx import (
+        ChipperFX,
+        ChoraleFX,
+        InterleaverFX,
+        QuefrencyFX,
+        SieveFX,
+        SinevoxFX,
+    )
+
+    t = np.arange(24000, dtype=np.float32) / SAMPLE_RATE
+    sig = 0.4 * np.sin(2.0 * np.pi * 220.0 * t) + 0.2 * np.sin(2.0 * np.pi * 660.0 * t)
+    buf = AudioBuffer(np.stack([sig, sig]).astype(np.float32))
+
+    # Whole-number float coercion on int param; fractional float rejected
+    c_coerce = FXChain().add_stage(ChoraleFX(voices=2))
+    c_coerce.set_stage_param(0, "voices", 3.0)
+    assert c_coerce.stages[0].params["voices"] == 3
+    assert type(c_coerce.stages[0].params["voices"]) is int
+    with pytest.raises(ParameterValidationError):
+        c_coerce.set_stage_param(0, "voices", 2.5)
+
+    # Integer modulation produces audible difference vs unmodulated across 6 studio FX
+    cases = [
+        (ChoraleFX(voices=2), "voices", 2.0, 6.0),
+        (SinevoxFX(partials=4), "partials", 2.0, 12.0),
+        (ChipperFX(downsample=2), "downsample", 1.0, 8.0),
+        (SieveFX(step_bins=4), "step_bins", 2.0, 10.0),
+        (QuefrencyFX(cutoff_bin=12), "cutoff_bin", 4.0, 32.0),
+        (InterleaverFX(group_size=4), "group_size", 2.0, 16.0),
+    ]
+    for fx_obj, pname, lo, hi in cases:
+        base_out = FXChain().add_stage(fx_obj).process(buf)
+        mod_chain = FXChain().add_stage(fx_obj)
+        mid = 0.5 * (lo + hi)
+        amp = 0.5 * (hi - lo)
+        mod_chain.modulate_param(
+            0, pname, LFO(rate_hz=2.0), base=mid, depth=amp, min_value=lo, max_value=hi
+        )
+        mod_out = mod_chain.process(buf)
+        assert np.all(np.isfinite(mod_out.data))
+        max_diff = float(np.max(np.abs(mod_out.data - base_out.data)))
+        assert max_diff > 0.0, (
+            f"Expected modulation effect on {type(fx_obj).__name__}.{pname}"
+        )
+
+    # Out-of-domain modulated override emits UserWarning
+    warn_chain = FXChain().add_stage(ChipperFX(downsample=2))
+    warn_chain.modulate_param(0, "downsample", LFO(rate_hz=1.0), base=-3.0, depth=2.0)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        warn_out = warn_chain.process(buf)
+    assert np.all(np.isfinite(warn_out.data))
+    assert any(issubclass(w.category, UserWarning) for w in caught)
+
+
+def test_ola_modulation_on_length_shortening_studio_fx() -> None:
+    """Item 4: OLA modulation on length-shortening studio FX (AudioStretcher, BeatStretcher)."""
+    from vibewhl.core.modulation import LFO
+    from vibewhl.fx import AudioStretcher, BeatStretcher
+
+    t = np.arange(16000, dtype=np.float32) / SAMPLE_RATE
+    sig = 0.4 * np.sin(2.0 * np.pi * 330.0 * t)
+    buf = AudioBuffer(np.stack([sig, sig]).astype(np.float32))
+
+    for fx_obj, base_ratio in (
+        (AudioStretcher(stretch_ratio=0.5), 0.5),
+        (BeatStretcher(stretch_ratio=0.5), 0.5),
+        (AudioStretcher(stretch_ratio=1.25), 1.25),
+    ):
+        chain = FXChain().add_stage(fx_obj)
+        chain.modulate_param(
+            0,
+            "stretch_ratio",
+            LFO(rate_hz=1.0),
+            base=base_ratio,
+            depth=0.1,
+            min_value=0.35,
+            max_value=1.5,
+        )
+        out = chain.process(buf)
+        assert out.data.shape == buf.data.shape
+        assert np.all(np.isfinite(out.data))

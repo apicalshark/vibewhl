@@ -751,25 +751,111 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         param_automation: Mapping[str, Any] | None = None,
     ) -> dict[str, AudioBuffer]:
         """Render active rack layers into a single mix or per-bus stereo stems."""
+        from vibewhl.instruments.protocol import max_sustain_end_seconds
+
         tl = timeline or Timeline(bpm=120.0)
         note_list = list(notes)
+        cc_base = list(cc_events) if cc_events else None
+        bend_base = list(pitch_bends) if pitch_bends else None
+        key = default_bus if collect_stems else "mix"
 
+        any_solo = any(layer.solo for layer in self.layers)
+        active_layers: list[tuple[int, RackLayer]] = [
+            (idx, layer)
+            for idx, layer in enumerate(self.layers)
+            if not layer.mute and (not any_solo or layer.solo)
+        ]
+
+        # Phase 1: Upfront MIDI preparation pass (zone grouping + single-pass layer midi_fx).
+        # Do not early-return on empty note_list when any active layer has generative midi_fx.
+        prepared_layers: dict[
+            int,
+            list[
+                tuple[
+                    float,
+                    list[NoteEvent],
+                    list[CCEvent] | None,
+                    list[PitchBendEvent] | None,
+                ]
+            ],
+        ] = {}
+        all_post_notes: list[NoteEvent] = []
+        max_post_end_s = 0.0
+
+        for idx, layer in active_layers:
+            k_lo, k_hi = layer.key_range
+            kf_lo, kf_hi = layer.key_fade
+            v_lo, v_hi = layer.velocity_range
+            vf_lo, vf_hi = layer.velocity_fade
+
+            grouped: dict[float, list[NoteEvent]] = {}
+            for note in note_list:
+                g_key = _zone_gain(
+                    float(note.pitch), float(k_lo), float(k_hi), kf_lo, kf_hi
+                )
+                if g_key <= 0.0:
+                    continue
+                g_vel = _zone_gain(
+                    float(note.velocity), float(v_lo), float(v_hi), vf_lo, vf_hi
+                )
+                note_gain = g_key * g_vel
+                if note_gain <= 0.0:
+                    continue
+                gain_key = round(note_gain, 4)
+                grouped.setdefault(gain_key, []).append(note.model_copy(deep=True))
+
+            if not grouped:
+                if layer.midi_fx is not None:
+                    grouped[1.0] = []
+                else:
+                    continue
+
+            layer_groups: list[
+                tuple[
+                    float,
+                    list[NoteEvent],
+                    list[CCEvent] | None,
+                    list[PitchBendEvent] | None,
+                ]
+            ] = []
+            for gain_val in sorted(grouped.keys()):
+                group_notes = grouped[gain_val]
+                group_cc = (
+                    [c.model_copy(deep=True) for c in cc_base] if cc_base else None
+                )
+                group_bends = (
+                    [b.model_copy(deep=True) for b in bend_base] if bend_base else None
+                )
+                if layer.midi_fx is not None:
+                    group_notes, group_cc, group_bends = layer.midi_fx.process(
+                        group_notes,
+                        group_cc,
+                        group_bends,
+                    )
+                if not group_notes:
+                    continue
+                layer_groups.append((gain_val, group_notes, group_cc, group_bends))
+                all_post_notes.extend(group_notes)
+                group_end_s = max_sustain_end_seconds(group_notes, group_cc, tl)
+                max_post_end_s = max(max_post_end_s, group_end_s)
+            if layer_groups:
+                prepared_layers[idx] = layer_groups
+
+        # Phase 2: Resolve final render duration from explicit args or post-midi_fx notes.
         if duration_seconds is not None:
             total_sec = float(duration_seconds) + float(tail_seconds)
         elif duration_beats is not None:
             total_sec = tl.beats_to_seconds(float(duration_beats)) + float(tail_seconds)
+        elif all_post_notes:
+            total_sec = max_post_end_s + max(0.5, float(tail_seconds))
         elif note_list:
-            from vibewhl.instruments.protocol import max_sustain_end_seconds
-
             max_end_s = max_sustain_end_seconds(note_list, cc_events, tl)
             total_sec = max_end_s + max(0.5, float(tail_seconds))
         else:
-            key = default_bus if collect_stems else "mix"
             return {key: AudioBuffer.silence(0)}
 
         total_samples = tl.seconds_to_samples(total_sec)
         if total_samples <= 0:
-            key = default_bus if collect_stems else "mix"
             return {key: AudioBuffer.silence(0)}
 
         # Validate & evaluate rack-level param_automation (macro_1..macro_8, chain_selector).
@@ -796,6 +882,7 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         if self.modulators and self.mod_routes:
             from vibewhl.core.modulation import evaluate_modulator
 
+            mod_notes = all_post_notes if all_post_notes else note_list
             mod_cache: dict[str, np.ndarray] = {}
             for route in self.mod_routes:
                 if not route.get("enabled", True):
@@ -805,7 +892,7 @@ class InstrumentRack(ExpressiveInstrumentMixin):
                     continue
                 if src_name not in mod_cache:
                     mod_cache[src_name] = evaluate_modulator(
-                        self.modulators[src_name], tl, total_samples, notes=note_list
+                        self.modulators[src_name], tl, total_samples, notes=mod_notes
                     )
                 sig = mod_cache[src_name].astype(np.float64) * float(
                     route.get("amount", 1.0)
@@ -859,13 +946,9 @@ class InstrumentRack(ExpressiveInstrumentMixin):
                 assert rb.layer_idx is not None and rb.param_name is not None
                 layer_inst_auto.setdefault(rb.layer_idx, {})[rb.param_name] = mapped
 
-        if not self.layers or not note_list:
-            key = default_bus if collect_stems else "mix"
+        if not self.layers or not prepared_layers:
             return {key: AudioBuffer.silence(total_samples)}
 
-        any_solo = any(layer.solo for layer in self.layers)
-        cc_base = list(cc_events) if cc_events else None
-        bend_base = list(pitch_bends) if pitch_bends else None
         stem_accums: dict[str, np.ndarray] = {}
 
         def _get_stem(bus_key: str) -> np.ndarray:
@@ -875,8 +958,9 @@ class InstrumentRack(ExpressiveInstrumentMixin):
                 stem_accums[bus_key] = arr
             return arr
 
-        for idx, layer in enumerate(self.layers):
-            if layer.mute or (any_solo and not layer.solo):
+        for idx, layer in active_layers:
+            synth_groups = prepared_layers.get(idx)
+            if not synth_groups:
                 continue
 
             sel_lo, sel_hi = layer.selector_range
@@ -887,65 +971,29 @@ class InstrumentRack(ExpressiveInstrumentMixin):
             if float(np.max(sel_gain_curve)) <= 0.0:
                 continue
 
-            k_lo, k_hi = layer.key_range
-            kf_lo, kf_hi = layer.key_fade
-            v_lo, v_hi = layer.velocity_range
-            vf_lo, vf_hi = layer.velocity_fade
-
-            # Filter notes by key/velocity zones and active selector window.
-            grouped: dict[float, list[NoteEvent]] = {}
-            for note in note_list:
-                g_key = _zone_gain(
-                    float(note.pitch), float(k_lo), float(k_hi), kf_lo, kf_hi
-                )
-                if g_key <= 0.0:
-                    continue
-                g_vel = _zone_gain(
-                    float(note.velocity), float(v_lo), float(v_hi), vf_lo, vf_hi
-                )
-                note_gain = g_key * g_vel
-                if note_gain <= 0.0:
-                    continue
-                s_start = tl.beats_to_samples(note.start_beat)
-                if s_start >= total_samples:
-                    continue
-                s_end = min(
-                    total_samples, s_start + max(1, tl.note_duration_samples(note))
-                )
-                if not np.any(sel_gain_curve[s_start:s_end] > 0.0):
-                    continue
-                gain_key = round(note_gain, 4)
-                grouped.setdefault(gain_key, []).append(note.model_copy(deep=True))
-
-            if not grouped:
-                if layer.midi_fx is not None:
-                    grouped[1.0] = []
-                else:
-                    continue
-
             layer_data = np.zeros((2, total_samples), dtype=np.float32)
             inst_auto = layer_inst_auto.get(idx)
+            rendered_any = False
 
-            for gain_val in sorted(grouped.keys()):
-                group_notes = grouped[gain_val]
-                group_cc = (
-                    [c.model_copy(deep=True) for c in cc_base] if cc_base else None
-                )
-                group_bends = (
-                    [b.model_copy(deep=True) for b in bend_base] if bend_base else None
-                )
-                if layer.midi_fx is not None:
-                    group_notes, group_cc, group_bends = layer.midi_fx.process(
-                        group_notes,
-                        group_cc,
-                        group_bends,
+            for gain_val, group_notes, group_cc, group_bends in synth_groups:
+                active_notes: list[NoteEvent] = []
+                for note in group_notes:
+                    s_start = tl.beats_to_samples(note.start_beat)
+                    if s_start >= total_samples:
+                        continue
+                    s_end = min(
+                        total_samples, s_start + max(1, tl.note_duration_samples(note))
                     )
-                if not group_notes:
+                    if not np.any(sel_gain_curve[s_start:s_end] > 0.0):
+                        continue
+                    active_notes.append(note)
+                if not active_notes:
                     continue
 
+                rendered_any = True
                 rendered = _render_child_instrument(
                     layer.instrument,
-                    group_notes,
+                    active_notes,
                     timeline=tl,
                     duration_seconds=total_sec,
                     cc_events=group_cc,
@@ -958,6 +1006,9 @@ class InstrumentRack(ExpressiveInstrumentMixin):
                     layer_data += rendered.data * np.float32(gain_val)
                 else:
                     layer_data += rendered.data
+
+            if not rendered_any:
+                continue
 
             layer_buf = AudioBuffer(layer_data)
 

@@ -302,3 +302,37 @@ def test_downspout_fx_parameter_validation_errors() -> None:
         GuardianFX(ceiling_db=3.0)
     with pytest.raises(ParameterValidationError):
         ScopeAnalyzer(trace_points=2)
+
+
+def test_quefrency_fx_energy_stabilization_and_no_runaway_gain() -> None:
+    """Item 6: QuefrencyFX stays finite and bounded for gains up to 2.0, preserves silence, unity, and impulse."""
+    n = 16384
+    t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
+    sig = 0.35 * np.sin(2.0 * np.pi * 220.0 * t) + 0.2 * np.sin(2.0 * np.pi * 660.0 * t)
+    buf = AudioBuffer(np.stack([sig, sig]).astype(np.float32))
+    in_rms = float(np.sqrt(np.mean(buf.data**2)))
+
+    # Sweeping envelope_gain and fine_gain across [0.0, 2.0] including 1.5 and 2.0
+    for env_g in (0.0, 0.5, 1.0, 1.5, 2.0):
+        for fine_g in (0.0, 0.5, 1.0, 1.5, 2.0):
+            out = QuefrencyFX(envelope_gain=env_g, fine_gain=fine_g).process(buf)
+            assert np.all(np.isfinite(out.data))
+            peak = float(np.max(np.abs(out.data)))
+            assert peak < 5.0, f"Runaway peak {peak} for env={env_g}, fine={fine_g}"
+
+    # Silence stays strictly zero
+    silent = AudioBuffer(np.zeros((2, 8192), dtype=np.float32))
+    silent_out = QuefrencyFX(envelope_gain=2.0, fine_gain=2.0).process(silent)
+    assert float(np.max(np.abs(silent_out.data))) == 0.0
+
+    # Unity (1.0, 1.0) preserves RMS energy closely
+    unity_out = QuefrencyFX(envelope_gain=1.0, fine_gain=1.0).process(buf)
+    unity_rms = float(np.sqrt(np.mean(unity_out.data**2)))
+    assert unity_rms == pytest.approx(in_rms, rel=0.25)
+
+    # Delayed impulse has zero energy well before the impulse window
+    imp = np.zeros((2, 8192), dtype=np.float32)
+    imp[:, 4096] = 0.8
+    imp_out = QuefrencyFX(envelope_gain=1.5, fine_gain=1.5).process(AudioBuffer(imp))
+    assert np.all(np.isfinite(imp_out.data))
+    assert float(np.max(np.abs(imp_out.data[:, :2048]))) == 0.0

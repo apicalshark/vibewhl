@@ -1772,39 +1772,34 @@ class KarussellFX(_CallableFX):
         t = np.arange(n, dtype=np.float64) / float(sr)
         wet = x.copy()
 
-        # 8-stage quadrature all-pass phaser (block-wise swept cutoff with state carry)
+        # 8-stage quadrature all-pass phaser (block-wise swept cutoff via JIT kernel)
         if self.phaser > 1e-4:
+            from vibewhl.core.dsp import cascaded_allpass1_modulated
+
             block = 256
-            ph_out = np.zeros_like(x)
-            ap_states: list[list[np.ndarray | None]] = [
-                [None, None, None, None, None],
-                [None, None, None, None, None],
-            ]
-            for start in range(0, n, block):
-                end = min(n, start + block)
-                tm = (start + end) * 0.5 / float(sr)
-                for ch in range(2):
-                    lfo = 0.5 + 0.5 * math.sin(
-                        2.0 * math.pi * self.speeda_hz * tm + ch * 0.5 * math.pi
-                    )
-                    fc = 180.0 * (22.0 ** (lfo * self.deptha))
-                    seg = wet[ch, start:end]
-                    ap = seg
-                    for st_idx in range(4):
-                        ap_res = _allpass1(
-                            ap, fc, sr, zi=ap_states[ch][st_idx], return_zf=True
-                        )
-                        assert isinstance(ap_res, tuple)
-                        ap, ap_states[ch][st_idx] = ap_res
-                    fb_res = _allpass1(
-                        ap, fc * 1.25, sr, zi=ap_states[ch][4], return_zf=True
-                    )
-                    assert isinstance(fb_res, tuple)
-                    ap_fb, ap_states[ch][4] = fb_res
-                    ph_out[ch, start:end] = seg + self.phaser * (
-                        ap + 0.4 * self.feedback * ap_fb
-                    )
-            wet = ph_out * 0.65
+            starts = np.arange(0, n, block, dtype=np.int64)
+            ends = np.minimum(n, starts + block)
+            lengths = ends - starts
+            tm = (starts + ends) * (0.5 / float(sr))
+            phase_offsets = np.array([[0.0], [0.5 * math.pi]], dtype=np.float64)
+            lfo_blk = 0.5 + 0.5 * np.sin(
+                2.0 * math.pi * self.speeda_hz * tm[np.newaxis, :] + phase_offsets
+            )
+            fc_raw = 180.0 * np.power(22.0, lfo_blk * self.deptha)
+            fc4 = np.clip(fc_raw, 20.0, 0.45 * sr)
+            fc_fb = np.clip(fc_raw * 1.25, 20.0, 0.45 * sr)
+            t4 = np.tan(math.pi * fc4 / float(sr))
+            a4_blk = (t4 - 1.0) / (t4 + 1.0)
+            tfb = np.tan(math.pi * fc_fb / float(sr))
+            afb_blk = (tfb - 1.0) / (tfb + 1.0)
+            a4 = np.repeat(a4_blk, lengths, axis=1)
+            a_fb = np.repeat(afb_blk, lengths, axis=1)
+            # Negate coefficients to match _allpass1 (b=[coef, 1], a=[1, coef])
+            ap = cascaded_allpass1_modulated(wet, -a4, 4)
+            ap_fb = cascaded_allpass1_modulated(ap, -a_fb, 1)
+            wet = (
+                (wet + self.phaser * (ap + 0.4 * self.feedback * ap_fb)) * 0.65
+            ).astype(np.float32)
 
         # Quadrature stereo flanger (0.2..7.0 ms)
         if self.flanger > 1e-4:

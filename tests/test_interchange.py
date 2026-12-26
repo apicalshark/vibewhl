@@ -1732,3 +1732,107 @@ def test_dawproject_legacy_v2_take_lane_without_takes_is_quarantined_with_warnin
         for issue in report.dropped
     )
     assert imported.validate().ok is True
+
+
+def test_dawproject_zero_temp_wav_staging_and_bit_exact_roundtrip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Export and import of audio clips + sidecar take lanes use zero TemporaryDirectory WAV staging."""
+    import tempfile as tempfile_mod
+
+    sr = SAMPLE_RATE
+    t = np.arange(sr // 4, dtype=np.float32) / float(sr)
+    tone_arr = np.vstack(
+        [0.35 * np.sin(2.0 * np.pi * 440.0 * t), 0.25 * np.cos(2.0 * np.pi * 330.0 * t)]
+    )
+    clip_buf = AudioBuffer(tone_arr)
+
+    from vibewhl.core.comping import TakeLane
+
+    session = Session(bpm=120.0, bars=2.0, title="Zero Temp Staging")
+    session.add_track(
+        "vox",
+        clips=[AudioClip(source=clip_buf, start_beat=0.0, length_beats=1.0)],
+    )
+    session.playlist.take_lanes["vox"] = TakeLane(
+        name="vox",
+        takes=[AudioClip(source=clip_buf, start_beat=0.0, length_beats=1.0)],
+    )
+
+    def _forbid_tempdir(*args, **kwargs):
+        raise AssertionError("TemporaryDirectory must not be used for WAV staging")
+
+    monkeypatch.setattr(tempfile_mod, "TemporaryDirectory", _forbid_tempdir)
+
+    archive = tmp_path / "in_memory.dawproject"
+    session.export_dawproject(archive, include_vibewhl_sidecar=True)
+
+    with zipfile.ZipFile(archive, "r") as zf:
+        wav_infos = [info for info in zf.infolist() if info.filename.endswith(".wav")]
+        assert wav_infos, "Expected embedded WAV assets in .dawproject archive"
+        for info in wav_infos:
+            assert info.compress_type == zipfile.ZIP_STORED
+
+    imported, _ = Session.from_dawproject(archive)
+    imp_clips = imported.playlist.clips_for("vox")
+    assert len(imp_clips) == 1
+    assert isinstance(imp_clips[0], AudioClip)
+    assert imp_clips[0].source.num_samples == clip_buf.num_samples
+    assert np.allclose(imp_clips[0].source.data, clip_buf.data, atol=1e-5)
+    assert "vox" in imported.playlist.take_lanes
+    assert len(imported.playlist.take_lanes["vox"].takes) == 1
+
+
+def test_audio_buffer_from_array_single_copy_and_caller_immutability(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AudioBuffer.from_array avoids double copy when non-aliasing and never freezes caller arrays."""
+    import io as io_mod
+
+    # 1. Aliasing C-contiguous (2, N) float32 caller array must NOT be frozen or shared
+    caller_c = np.ascontiguousarray(np.ones((2, 128), dtype=np.float32) * 0.25)
+    buf_c = AudioBuffer.from_array(caller_c)
+    assert caller_c.flags.writeable is True
+    assert not np.shares_memory(buf_c.data, caller_c)
+    caller_c[0, 0] = -1.0
+    assert float(buf_c.data[0, 0]) == pytest.approx(0.25)
+
+    # 2. Non-aliasing (N, 2) channel-last array uses _from_trusted (single copy)
+    trusted_calls: list[int] = []
+    orig_trusted = AudioBuffer._from_trusted
+
+    @classmethod  # type: ignore[misc]
+    def _spy_trusted(cls, arr: np.ndarray) -> AudioBuffer:
+        trusted_calls.append(arr.shape[1])
+        return orig_trusted.__func__(cls, arr)
+
+    monkeypatch.setattr(AudioBuffer, "_from_trusted", _spy_trusted)
+    frames_ch = np.ascontiguousarray(np.ones((256, 2), dtype=np.float32) * 0.5)
+    buf_fc = AudioBuffer.from_frames_channels(frames_ch)
+    assert trusted_calls == [256]
+    assert buf_fc.data.flags.writeable is False
+    assert frames_ch.flags.writeable is True
+
+    # 3. Single-open load_wav (does not call sf.info) and bounded load_wav_bytes
+    def _forbid_sf_info(*args, **kwargs):
+        raise AssertionError("sf.info should not be called by load_wav")
+
+    monkeypatch.setattr(sf, "info", _forbid_sf_info)
+    wav_path = tmp_path / "bounded.wav"
+    buf_fc.save_wav(wav_path, subtype="PCM_24")
+    loaded = AudioBuffer.load_wav(wav_path, max_samples=512)
+    assert loaded.num_samples == 256
+    assert np.allclose(loaded.data, buf_fc.data, atol=1e-5)
+
+    with pytest.raises(ValueError, match="exceeds maximum allowed limit"):
+        AudioBuffer.load_wav(wav_path, max_samples=100)
+
+    wav_io = io_mod.BytesIO()
+    buf_fc.save_wav_file(wav_io, subtype="FLOAT")
+    raw = wav_io.getvalue()
+    loaded_mem = AudioBuffer.load_wav_bytes(raw, max_samples=512, name="mem.wav")
+    assert np.array_equal(loaded_mem.data, buf_fc.data)
+    with pytest.raises(ValueError, match="exceeds maximum allowed limit"):
+        AudioBuffer.load_wav_bytes(raw, max_samples=100, name="mem.wav")

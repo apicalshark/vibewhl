@@ -303,6 +303,7 @@ class _SessionRoutingMixin(_SessionMixinHost):
         needed_buses: set[str] | None,
         audible_tracks: set[str] | None,
         audible_buses: set[str] | None,
+        mod_entries: list[tuple[str | None, str | None, ModulationRoute]] | None = None,
     ) -> tuple[set[str], set[str], set[str], set[str], set[str], set[str]]:
         """Resolve rendered (active) vs audible vs master-routed tracks and buses."""
         solo_tracks = {
@@ -487,6 +488,27 @@ class _SessionRoutingMixin(_SessionMixinHost):
                         q_up.append(prev)
                 return changed_local
 
+            eff_mod_entries = (
+                mod_entries
+                if mod_entries is not None
+                else self._collect_modulation_entries(self.timeline)
+            )
+            mod_trigger_edges: list[tuple[str, str, str, str | None]] = []
+            for ctx_kind, ctx_owner, m_route in eff_mod_entries:
+                if not m_route.enabled or not isinstance(m_route.trigger, str):
+                    continue
+                try:
+                    m_okind, m_owner, _, _ = self._resolve_target(
+                        m_route.target,
+                        default_owner_kind=ctx_kind,
+                        default_owner=ctx_owner,
+                    )
+                except ValueError:
+                    continue
+                mod_trigger_edges.append(
+                    (m_okind, m_owner, m_route.trigger, m_route.trigger_tap)
+                )
+
             sc_changed = True
             while sc_changed:
                 sc_changed = False
@@ -506,6 +528,33 @@ class _SessionRoutingMixin(_SessionMixinHost):
                         sc_route.trigger,
                         trigger_tap=sc_route.trigger_tap,
                         default_track_tap="post_fx",
+                    )
+                    if (
+                        trig_kind in ("pre_fx", "post_fx")
+                        and str(trig_val) in self.tracks
+                        and str(trig_val) not in active_tracks
+                    ):
+                        active_tracks.add(str(trig_val))
+                        sc_changed = True
+                    elif trig_kind == "bus" and str(trig_val) in self.buses:
+                        bn = str(trig_val)
+                        if bn not in active_buses:
+                            active_buses.add(bn)
+                            sc_changed = True
+                        if _pull_bus_upstream(bn):
+                            sc_changed = True
+                for m_okind, m_owner, m_trig, m_tap in mod_trigger_edges:
+                    m_target_active = (
+                        (m_okind == "track" and m_owner in active_tracks)
+                        or (m_okind == "bus" and m_owner in active_buses)
+                        or m_okind in ("master", "post_master", "mod")
+                    )
+                    if not m_target_active:
+                        continue
+                    trig_kind, trig_val = self._parse_trigger_spec(
+                        m_trig,
+                        trigger_tap=m_tap,
+                        default_track_tap="pre_fx",
                     )
                     if (
                         trig_kind in ("pre_fx", "post_fx")
@@ -559,10 +608,15 @@ class _SessionRoutingMixin(_SessionMixinHost):
         needed_buses: set[str] | None,
         audible_tracks: set[str] | None,
         audible_buses: set[str] | None,
+        mod_entries: list[tuple[str | None, str | None, ModulationRoute]] | None = None,
     ) -> tuple[set[str], set[str], set[str], set[str]]:
         active_t, active_b, _, _, to_master_t, to_master_b = (
             self._resolve_mix_graph_nodes(
-                needed_tracks, needed_buses, audible_tracks, audible_buses
+                needed_tracks,
+                needed_buses,
+                audible_tracks,
+                audible_buses,
+                mod_entries=mod_entries,
             )
         )
         return active_t, active_b, to_master_t, to_master_b

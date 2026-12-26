@@ -755,7 +755,16 @@ class QuefrencyFX(_CallableFX):
             lifter[-cut:] = self.envelope_gain
         lifter[0] = 1.0  # preserve overall loudness
         lifted_log = np.fft.rfft(ceps * lifter[np.newaxis, np.newaxis, :], axis=-1).real
-        new_mag = np.exp(np.clip(lifted_log, -16.0, 12.0)).astype(np.float32)
+        shifted_log = lifted_log - np.max(lifted_log, axis=-1, keepdims=True)
+        raw_mag = np.exp(np.clip(shifted_log, -30.0, 0.0)).astype(np.float32)
+        in_energy = np.sqrt(np.sum(mag * mag, axis=-1, keepdims=True))
+        out_energy = np.sqrt(np.sum(raw_mag * raw_mag, axis=-1, keepdims=True))
+        scale = np.where(
+            in_energy > np.float32(1e-8),
+            in_energy / np.maximum(out_energy, np.float32(1e-12)),
+            np.float32(0.0),
+        )
+        new_mag = (raw_mag * scale).astype(np.float32)
         out_spec = spec * (new_mag / np.maximum(mag, np.float32(1e-8))).astype(
             np.float32
         )

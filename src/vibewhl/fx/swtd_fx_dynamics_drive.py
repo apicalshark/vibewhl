@@ -444,6 +444,8 @@ class DreckschleuderFX(_CallableFX):
                 y,
                 lambda up: np.tanh(up * t_gain32) * inv_t_norm,
                 oversample=self.oversample,
+                frames_first=True,
+                chunk_size=65536,
             )
         if self.age > 1e-4:
             y = _lp1(y, 16500.0 * (0.2**self.age), sr)
@@ -457,71 +459,108 @@ class DreckschleuderFX(_CallableFX):
         web_mod = (eff_chaos * 0.35) * env * np.sin(2.0 * np.pi * web_f * t)
 
         # 3. Five overdrive topologies (nonlinearities inside oversampled_process)
+        # Pack bias_1x as channel 2 of a (3, N) buffer so soxr upsamples it alongside stereo audio.
         gain = 1.2 + 12.0 * (eff_drive**1.6)
-        bias_1x = (0.08 * web_mod).astype(np.float32)
-
-        def _interp_bias(m_len: int) -> np.ndarray:
-            if m_len == n:
-                return bias_1x[np.newaxis, :]
-            xp = np.linspace(0.0, float(n - 1), n, dtype=np.float64)
-            xq = np.linspace(0.0, float(n - 1), m_len, dtype=np.float64)
-            return np.interp(xq, xp, bias_1x).astype(np.float32)[np.newaxis, :]
+        bias_row = (0.08 * web_mod).astype(np.float32)[np.newaxis, :]
 
         if self.drive_type == "scream":
             lo = _lp1(y, 260.0, sr)
             hi = _biquad_peak(y - lo, 950.0, 0.85, 5.0 * eff_drive, sr)
             g32 = np.float32(gain)
             inv_g = np.float32(1.0 / math.tanh(gain))
+
+            def _scream_fn(up: np.ndarray) -> np.ndarray:
+                out = np.empty_like(up)
+                out[:, :2] = np.tanh(up[:, :2] * g32 + up[:, 2:3]) * inv_g
+                out[:, 2] = np.float32(0.0)
+                return out
+
             hi_sat = oversampled_process(
-                hi,
-                lambda up: np.tanh(up * g32 + _interp_bias(up.shape[1])) * inv_g,
+                np.vstack([hi, bias_row]),
+                _scream_fn,
                 oversample=self.oversample,
-            )
+                frames_first=True,
+                chunk_size=65536,
+            )[:2]
             d = lo + hi_sat
         elif self.drive_type == "od":
             hp = _hp1(y, 180.0, sr)
             g32 = np.float32(gain)
 
             def _od_fn(up: np.ndarray) -> np.ndarray:
-                u = up * g32 + np.float32(0.18) + _interp_bias(up.shape[1])
-                return np.where(
+                out = np.empty_like(up)
+                u = up[:, :2] * g32 + np.float32(0.18) + up[:, 2:3]
+                out[:, :2] = np.where(
                     u >= np.float32(0.0),
                     np.tanh(u * np.float32(1.15)),
                     np.tanh(u * np.float32(0.85)),
                 )
+                out[:, 2] = np.float32(0.0)
+                return out
 
-            d = oversampled_process(hp, _od_fn, oversample=self.oversample)
+            d = oversampled_process(
+                np.vstack([hp, bias_row]),
+                _od_fn,
+                oversample=self.oversample,
+                frames_first=True,
+                chunk_size=65536,
+            )[:2]
         elif self.drive_type == "blues":
             g_b = np.float32(1.0 + 4.0 * eff_drive)
 
             def _blues_fn(up: np.ndarray) -> np.ndarray:
-                s1 = np.tanh(up * g_b)
-                return np.tanh(s1 * g_b + _interp_bias(up.shape[1]))
+                out = np.empty_like(up)
+                s1 = np.tanh(up[:, :2] * g_b)
+                out[:, :2] = np.tanh(s1 * g_b + up[:, 2:3])
+                out[:, 2] = np.float32(0.0)
+                return out
 
-            d = oversampled_process(y, _blues_fn, oversample=self.oversample)
+            d = oversampled_process(
+                np.vstack([y, bias_row]),
+                _blues_fn,
+                oversample=self.oversample,
+                frames_first=True,
+                chunk_size=65536,
+            )[:2]
         elif self.drive_type == "gold":
             clean = y
             g_gd = np.float32(1.0 + 6.0 * eff_drive)
+
+            def _gold_fn(up: np.ndarray) -> np.ndarray:
+                out = np.empty_like(up)
+                out[:, :2] = np.tanh(up[:, :2] * g_gd + up[:, 2:3]) * np.float32(0.9)
+                out[:, 2] = np.float32(0.0)
+                return out
+
             dirty = oversampled_process(
-                y,
-                lambda up: (
-                    np.tanh(up * g_gd + _interp_bias(up.shape[1])) * np.float32(0.9)
-                ),
+                np.vstack([y, bias_row]),
+                _gold_fn,
                 oversample=self.oversample,
-            )
+                frames_first=True,
+                chunk_size=65536,
+            )[:2]
             d = (1.0 - eff_drive) * clean + eff_drive * dirty
         else:
             # rodent: hard symmetric clipping (oversampled) + 1x filter
             g_r = np.float32(gain * 1.35)
-            d = oversampled_process(
-                y,
-                lambda up: np.clip(
-                    up * g_r + _interp_bias(up.shape[1]),
+
+            def _rodent_fn(up: np.ndarray) -> np.ndarray:
+                out = np.empty_like(up)
+                out[:, :2] = np.clip(
+                    up[:, :2] * g_r + up[:, 2:3],
                     np.float32(-0.85),
                     np.float32(0.85),
-                ),
+                )
+                out[:, 2] = np.float32(0.0)
+                return out
+
+            d = oversampled_process(
+                np.vstack([y, bias_row]),
+                _rodent_fn,
                 oversample=self.oversample,
-            )
+                frames_first=True,
+                chunk_size=65536,
+            )[:2]
             d = _lp1(d, 900.0 + 12000.0 * self.tone, sr)
 
         # Post tone shaping (linear 1x)

@@ -288,3 +288,137 @@ def test_rpp_security_limits_and_path_traversal(
     # 7. Export type validation
     with pytest.raises(TypeValidationError):
         export_rpp("not_a_session", tmp_path / "bad.rpp")  # type: ignore[arg-type]
+
+
+def test_rpp_16_bar_roundtrip_multi_meter_auxrecv_and_lossless_audit(
+    tmp_path: Path,
+) -> None:
+    """Item 7: 16-bar round-trip, cumulative multi-meter, AUXRECV collision avoidance, lossless audit, and CLI warnings."""
+    import json
+
+    from typer.testing import CliRunner
+
+    from vibewhl.cli import app
+    from vibewhl.core.playlist import MeterMap, PatternClip
+    from vibewhl.fx import FXChain
+    from vibewhl.instruments import Synth
+    from vibewhl.theory.meter import MeterChange
+
+    # 1. 16-bar session round-trip + audible render
+    s16 = Session(bpm=120.0, bars=16.0, title="SixteenBars")
+    pat = Pattern(
+        notes=[
+            NoteEvent(pitch=60, start_beat=0.0, duration_beats=2.0, velocity=100),
+            NoteEvent(pitch=64, start_beat=60.0, duration_beats=4.0, velocity=100),
+        ],
+        length_beats=64.0,
+    )
+    s16.add_track(
+        "Lead",
+        instrument=Synth("epiano"),
+        clips=[PatternClip(pattern=pat, start_beat=0.0, length_beats=64.0)],
+    )
+    rpp_16 = tmp_path / "sixteen.rpp"
+    export_rpp(s16, rpp_16)
+    imp_16, _ = import_rpp(rpp_16)
+    assert imp_16.bars >= 16.0
+    imp_16.tracks["Lead"].instrument = Synth("epiano")
+    rendered = imp_16.render_preview()
+    assert float(np.max(np.abs(rendered.mix.data))) > 0.01
+
+    # 2. Cumulative multi-meter 4/4 bar 0, 3/4 bar 2, 5/4 bar 4
+    mm = MeterMap(
+        changes=[
+            MeterChange(bar=0, numerator=4, denominator=4),
+            MeterChange(bar=2, numerator=3, denominator=4),
+            MeterChange(bar=4, numerator=5, denominator=4),
+        ]
+    )
+    s_meter = Session(bpm=120.0, bars=6.0, meter_map=mm, title="MultiMeter")
+    s_meter.add_track(
+        "Keys",
+        clips=[
+            PatternClip(
+                pattern=Pattern(
+                    notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0)],
+                    length_beats=4.0,
+                ),
+                start_beat=0.0,
+                length_beats=4.0,
+            )
+        ],
+    )
+    rpp_meter = tmp_path / "meter.rpp"
+    export_rpp(s_meter, rpp_meter)
+    imp_meter, _ = import_rpp(rpp_meter)
+    changes = [(c.bar, c.numerator, c.denominator) for c in imp_meter.meter_map.changes]
+    assert changes == [(0, 4, 4), (2, 3, 4), (4, 5, 4)]
+
+    # 3. AUXRECV targeting a track that also has items avoids Track/Bus collision
+    aux_rpp = tmp_path / "aux_collision.rpp"
+    aux_rpp.write_text(
+        """<REAPER_PROJECT 0.1 "7.0" 0
+  TEMPO 120 4 4
+  <TRACK
+    NAME "Guitar"
+    <ITEM
+      POSITION 0
+      LENGTH 2
+      <SOURCE MIDI
+        HASDATA 1 960 QN
+        E 0 90 3c 64
+        E 960 80 3c 00
+      >
+    >
+  >
+  <TRACK
+    NAME "DelayTrack"
+    AUXRECV 0 0 0.5 0 0 0 0 0 0 -1:U 0
+    <ITEM
+      POSITION 0
+      LENGTH 2
+      <SOURCE MIDI
+        HASDATA 1 960 QN
+        E 0 90 40 64
+        E 960 80 40 00
+      >
+    >
+  >
+>
+""",
+        encoding="utf-8",
+    )
+    imp_aux, aux_rep = import_rpp(aux_rpp)
+    assert "DelayTrack" in imp_aux.tracks
+    assert "DelayTrack (Aux)" in imp_aux.buses
+    assert any(
+        i.category == "routing" and "DelayTrack" in i.item for i in aux_rep.approximated
+    )
+
+    # 4. Unsupported non-default mix state returns is_lossless=False
+    s_fx = Session(bpm=120.0, bars=2.0, title="WithFX")
+    s_fx.add_track(
+        "Pad",
+        clips=[
+            PatternClip(
+                pattern=Pattern(
+                    notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0)],
+                    length_beats=4.0,
+                ),
+                start_beat=0.0,
+                length_beats=4.0,
+            )
+        ],
+        fx=FXChain().reverb(room_size=0.5),
+    )
+    rep_fx = export_rpp(s_fx, tmp_path / "with_fx.rpp")
+    assert rep_fx.is_lossless is False
+    assert rep_fx.dropped or rep_fx.approximated
+
+    # 5. CLI init --from project.rpp --json surfaces non-empty warnings
+    runner = CliRunner()
+    proj_dir = tmp_path / "proj_from_aux"
+    res = runner.invoke(app, ["init", str(proj_dir), "--from", str(aux_rpp), "--json"])
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.output)
+    assert payload["warnings"], f"Expected non-empty warnings, got {payload}"

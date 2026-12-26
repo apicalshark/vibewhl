@@ -8,16 +8,14 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from vibewhl.assembly._session_models import (
-    Track,
+from vibewhl.assembly._session_freeze_sidechain import (
+    assemble_freeze_sidechain_trigger,
+    collect_incoming_sidechain_sends,
+    serialize_incoming_sidechain_sends,
 )
-from vibewhl.core.automation import (
-    apply_gain_db_curve,
-)
-from vibewhl.core.buffer import (
-    SAMPLE_RATE,
-    AudioBuffer,
-)
+from vibewhl.assembly._session_models import Track
+from vibewhl.core.automation import apply_gain_db_curve
+from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.freeze import (
     FREEZE_CACHE_VERSION,
     FreezeMode,
@@ -33,11 +31,7 @@ from vibewhl.core.freeze import (
     serialize_midi_fx,
     validate_freeze_mode,
 )
-from vibewhl.core.playlist import (
-    AudioClip,
-    AutomationClip,
-    PatternClip,
-)
+from vibewhl.core.playlist import AudioClip, AutomationClip, PatternClip
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 
 if TYPE_CHECKING:
@@ -212,6 +206,16 @@ def track_freeze_fingerprint(
         "take_lane": _serialize_value(session.playlist.take_lane_for(track.name)),
         "modulations": relevant_mods,
     }
+    if mode == "pre_fader":
+        sc_sends_payload, sc_dep_modes = serialize_incoming_sidechain_sends(
+            session, track.name
+        )
+        for dep_name, dep_m in sc_dep_modes.items():
+            if trigger_track_modes.get(dep_name) != "pre_fader":
+                trigger_track_modes[dep_name] = dep_m
+    else:
+        sc_sends_payload = []
+
     if trigger_track_modes:
         next_visited = _visited | {track.name}
         trigger_fps: dict[str, str] = {}
@@ -251,6 +255,7 @@ def track_freeze_fingerprint(
                 "phase_invert": bool(track.phase_invert),
                 "fx": fx_payload,
                 "automation_clips": relevant_auto_clips,
+                "incoming_sidechain_sends": sc_sends_payload,
             }
         )
     return _hash_json(payload)
@@ -293,6 +298,12 @@ def find_pre_fader_trigger_deps(
             ):
                 seen.add(trig_track_name)
                 deps.append(trig_track_name)
+    for sender_name, _send in collect_incoming_sidechain_sends(
+        session, track_name, reject_bus_senders=True
+    ):
+        if sender_name not in seen:
+            seen.add(sender_name)
+            deps.append(sender_name)
     return deps
 
 
@@ -511,10 +522,14 @@ class _SessionFreezeMixin(_SessionMixinHost):
             aligned = aligned.apply_gain_db(float(track.trim_db))
 
         if track.fx is not None:
+            sc_trigger = assemble_freeze_sidechain_trigger(
+                self, track.name, tl, render_samples
+            )
             aligned = track.fx.process(
                 aligned,
                 param_curves=self._fx_curves_for(fx_curves, "track", track.name),
                 timeline=tl,
+                sidechain_trigger=sc_trigger,
             ).pad_or_trim(render_samples)
 
         if track.phase_invert:

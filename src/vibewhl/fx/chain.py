@@ -141,8 +141,45 @@ class FXChain(
 
     @classmethod
     def stage_method_names(cls) -> frozenset[str]:
-        """Return the read-only allowlist of public FX stage method names."""
+        """Return the read-only allowlist of callable fluent FX stage method names."""
+        return frozenset(
+            name
+            for name in ALLOWED_PRESET_STAGES
+            if FX_STAGE_REGISTRY[name].dispatch_mode == "method"
+        )
+
+    @classmethod
+    def registered_stage_names(cls) -> frozenset[str]:
+        """Return the read-only allowlist of all registered FX stage names (fluent + studio)."""
         return ALLOWED_PRESET_STAGES
+
+    def apply_stage(
+        self,
+        stage_name: str,
+        /,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        name: str | None = None,
+        **params: Any,
+    ) -> FXChain:
+        """Apply any registered FX stage (fluent or studio FX) through one uniform dispatcher."""
+        from vibewhl.core.errors import LookupValidationError
+
+        desc = FX_STAGE_REGISTRY.get(stage_name)
+        if desc is None:
+            raise LookupValidationError(f"Unknown FXChain stage {stage_name!r}.")
+        if desc.dispatch_mode == "studio_fx":
+            return self.studio_fx(
+                stage_name, enabled=enabled, stage_mix=stage_mix, name=name, **params
+            )
+        kw: dict[str, Any] = {
+            **params,
+            **({"enabled": enabled} if not enabled else {}),
+            **({"stage_mix": stage_mix} if stage_mix is not None else {}),
+            **({"name": name} if name is not None else {}),
+        }
+        return getattr(self, stage_name)(**kw)
 
     def uses_dawdreamer(self, _seen: set[int] | None = None) -> bool:
         """Return True if any stage in this chain may invoke DawDreamer/Faust or an opaque callable."""
@@ -150,43 +187,36 @@ class FXChain(
 
         seen = set() if _seen is None else _seen
         seen.add(id(self))
-        faust_fx_mods = (
-            "vibewhl.fx.reverb",
-            "vibewhl.fx.studio_reverb",
-            "vibewhl.fx.routing",
-        )
         for st in self._stages:
             proc = getattr(st, "processor", None)
             if proc is not None and callable(getattr(proc, "uses_dawdreamer", None)):
+                if id(proc) in seen:
+                    continue
                 if proc.uses_dawdreamer(seen):
                     return True
                 continue
             if getattr(st, "is_plugin", False):
                 continue
+            if getattr(st, "requires_main_thread", False):
+                return True
             mname = getattr(st, "method_name", None)
-            nm = str(getattr(st, "name", "")).lower()
-            proc_mod = getattr(proc, "__module__", "") if proc is not None else ""
-            proc_type_mod = type(proc).__module__ if proc is not None else ""
-            if proc_mod in faust_fx_mods or proc_type_mod in faust_fx_mods:
-                return True
-            if mname in (
-                "studio_reverb",
-                "faust_reverb",
-                "faust_dsp",
-                "sidechain_compress",
-                "zita_rev1",
-                "gated_reverb",
-            ):
-                return True
-            if any(tok in nm for tok in ("faust", "zita", "sidechain")):
-                return True
-            if "reverb" in nm and not (
-                mname is not None
-                and mname in FX_STAGE_REGISTRY
-                and proc_type_mod.startswith("vibewhl.fx.")
-                and proc_type_mod not in faust_fx_mods
-            ):
-                return True
+            if mname is not None:
+                desc = FX_STAGE_REGISTRY.get(mname)
+                if desc is not None:
+                    if desc.requires_main_thread:
+                        if (
+                            mname == "de_esser"
+                            and st.params.get("sidechain") is not None
+                        ):
+                            continue
+                        return True
+                    if (
+                        proc is not None
+                        and not callable(proc)
+                        and object_uses_dawdreamer(proc, seen)
+                    ):
+                        return True
+                    continue
             if proc is not None and object_uses_dawdreamer(proc, seen):
                 return True
         return False
@@ -496,7 +526,7 @@ class FXChain(
         *,
         enabled: bool | None = None,
         mix: float | None = None,
-        params: dict[str, float] | None = None,
+        params: dict[str, Any] | None = None,
     ) -> FXChain:
         slot = self._apply_stage_update(stage, enabled=enabled, params=params)
         if mix is not None:

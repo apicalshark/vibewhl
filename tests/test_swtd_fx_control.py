@@ -432,3 +432,52 @@ def test_timezone_chrom_causal_and_dive_cubic_interpolation() -> None:
     assert alias_dbc < -45.0, (
         f"Expected TimezoneFX dive aliasing < -45 dBc, got {alias_dbc:.2f} dBc"
     )
+
+
+def test_karussell_fx_phaser_allpass_parity_and_determinism() -> None:
+    """Item 22: KarussellFX cascaded_allpass1_modulated phaser matches _allpass1 recurrence and is deterministic."""
+    from vibewhl.fx.swtd_fx_space_color import KarussellFX, _allpass1
+
+    sr = 48000
+    n = 4096
+    t = np.arange(n, dtype=np.float32) / np.float32(sr)
+    sig = (
+        0.35 * np.sin(2.0 * np.pi * 330.0 * t) + 0.25 * np.sin(2.0 * np.pi * 880.0 * t)
+    ).astype(np.float32)
+    buf = AudioBuffer(np.vstack([sig, sig * np.float32(0.8)]))
+
+    # Pure phaser (zero flanger, zero feedback, zero deptha -> constant fc = 180 Hz)
+    fx = KarussellFX(
+        speeda_hz=0.31,
+        deptha=0.0,
+        phaser=1.0,
+        feedback=0.0,
+        flanger=0.0,
+        mix=1.0,
+    )
+    out1 = fx.process(buf)
+    out2 = fx.process(buf)
+    assert np.array_equal(out1.data, out2.data)
+    assert out1.data.dtype == np.float32
+    assert np.all(np.isfinite(out1.data))
+
+    # Compare against 4-stage _allpass1 reference at constant fc = 180 Hz + 4x tanh stage
+    from vibewhl.core.dsp import oversampled_process
+
+    ref = buf.data.astype(np.float32).copy()
+    for ch in range(2):
+        y = ref[ch].copy()
+        for _ in range(4):
+            y = _allpass1(y, 180.0, sr)
+        ref[ch] = ((ref[ch] + y) * 0.65).astype(np.float32)
+    ref = oversampled_process(ref, lambda up: np.tanh(up), oversample=4, sample_rate=sr)
+    assert float(np.max(np.abs(out1.data - ref))) < 1e-4
+
+    # Modulated stereo phaser with feedback and presets are deterministic and finite
+    for preset in ("sunday_ride", "jet_over_the_fair"):
+        mod_fx = KarussellFX(preset=preset)
+        m1 = mod_fx.process(buf)
+        m2 = mod_fx.process(buf)
+        assert np.array_equal(m1.data, m2.data)
+        assert np.all(np.isfinite(m1.data))
+        assert not np.allclose(m1.data[0], m1.data[1])

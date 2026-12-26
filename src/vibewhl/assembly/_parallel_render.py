@@ -33,8 +33,43 @@ if TYPE_CHECKING:
     from vibewhl.core.timeline import NoteEvent
 
 _DEFAULT_MAX_WORKERS_CAP = 8
+_DEFAULT_GC_RECLAIM_THRESHOLD_BYTES = 128 * 1024 * 1024  # 128 MiB
 _LIBC: Any | None = None
 _LIBC_PROBED: bool = False
+
+
+def resolve_gc_reclaim_threshold_bytes(threshold_bytes: int | None = None) -> int:
+    """Return accumulated reclaimed buffer bytes threshold before calling ``release_process_memory()``."""
+    if threshold_bytes is not None:
+        return max(0, int(threshold_bytes))
+    env_val = os.environ.get("VIBEWHL_GC_RECLAIM_THRESHOLD_MB", "").strip()
+    if env_val:
+        try:
+            mb = float(env_val)
+            if mb >= 0.0:
+                return int(mb * 1024 * 1024)
+        except ValueError:
+            pass
+    return _DEFAULT_GC_RECLAIM_THRESHOLD_BYTES
+
+
+def estimate_reclaimed_buffer_bytes(container: Any) -> int:
+    """Sum ``data.nbytes`` for temporary ``AudioBuffer`` objects held in a wave result mapping."""
+    total_bytes = 0
+    seen_ids: set[int] = set()
+    stack: list[Any] = [container]
+    while stack:
+        obj = stack.pop()
+        if isinstance(obj, AudioBuffer):
+            oid = id(obj.data)
+            if oid not in seen_ids:
+                seen_ids.add(oid)
+                total_bytes += int(obj.data.nbytes)
+        elif isinstance(obj, dict):
+            stack.extend(obj.values())
+        elif isinstance(obj, (list, tuple)):
+            stack.extend(obj)
+    return total_bytes
 
 
 def release_process_memory() -> None:
@@ -211,7 +246,12 @@ def render_tasks_parallel(
 
     raw_results: dict[str, AudioBuffer] = {}
 
-    if sf2_tasks or len(thread_tasks) > 1:
+    can_overlap_threads = (
+        bool(thread_tasks)
+        and workers > 1
+        and (len(thread_tasks) > 1 or bool(main_tasks))
+    )
+    if sf2_tasks or can_overlap_threads:
         ensure_dawdreamer_preloaded()
 
     # 1. Dispatch GIL-bound MeltySynth SF2 tasks to spawn ProcessPoolExecutor.
@@ -245,31 +285,37 @@ def render_tasks_parallel(
                 )
             )
 
-    # 2. Run thread-safe tasks concurrently while SF2 processes run (if any).
+    # 2. Run thread-safe tasks concurrently WITH main-thread Faust tasks and SF2 processes.
     try:
-        if len(thread_tasks) > 1 and workers > 1:
-            t_workers = min(workers, len(thread_tasks))
+        if can_overlap_threads:
+            worker_cap = max(1, workers - 1) if main_tasks else workers
+            t_workers = min(worker_cap, len(thread_tasks))
             with (
                 single_threaded_blas_guard(),
                 ThreadPoolExecutor(max_workers=t_workers) as tpool,
             ):
                 tfuts = [(t, tpool.submit(t.run_direct)) for t in thread_tasks]
+                try:
+                    for t in main_tasks:
+                        raw_results[t.name] = t.run_direct()
+                except BaseException:
+                    for _, fut in tfuts:
+                        fut.cancel()
+                    raise
                 for t, fut in tfuts:
                     raw_results[t.name] = fut.result()
         else:
             for t in thread_tasks:
                 raw_results[t.name] = t.run_direct()
+            for t in main_tasks:
+                raw_results[t.name] = t.run_direct()
 
-        # 3. Run DawDreamer/Faust tasks deterministically on the main thread
-        #    (overlaps with background SF2 worker processes!).
-        for t in main_tasks:
-            raw_results[t.name] = t.run_direct()
         if len(main_tasks) >= 4:
             from vibewhl.core.faust_util import clear_faust_engine_pool
 
             clear_faust_engine_pool()
 
-        # 4. Collect SF2 process-pool results and apply any postprocess hooks.
+        # 3. Collect SF2 process-pool results and apply any postprocess hooks.
         for task, fut in sf2_futures:
             arr = fut.result()
             buf = AudioBuffer._from_trusted(arr)
@@ -326,23 +372,88 @@ def compute_mix_graph_retention_sets(
 
     needed_source: set[str] = set()
     needed_post_fx: set[str] = set()
+    parse_trigger = getattr(session, "_parse_trigger_spec", None)
+    modulators = getattr(session, "modulators", None)
+
+    def _record_trigger(
+        trig: str,
+        trig_tap: str | None,
+        *,
+        default_track_tap: str,
+    ) -> None:
+        kind: str | None = None
+        val: Any = None
+        if callable(parse_trigger):
+            kind, val = parse_trigger(
+                trig,
+                trigger_tap=trig_tap,
+                default_track_tap=default_track_tap,
+            )
+        else:
+            raw = trig.strip()
+            if ":" in raw:
+                pfx, rest = raw.split(":", 1)
+                pfx_l = pfx.lower().strip()
+                val = rest.strip()
+                if pfx_l in ("pre_fx", "post_fx", "bus"):
+                    kind = pfx_l
+                elif pfx_l == "aux":
+                    kind = "bus"
+                elif pfx_l == "track":
+                    kind = (
+                        trig_tap
+                        if trig_tap in ("pre_fx", "post_fx")
+                        else default_track_tap
+                    )
+                else:
+                    kind = default_track_tap
+            else:
+                kind = (
+                    trig_tap if trig_tap in ("pre_fx", "post_fx") else default_track_tap
+                )
+                val = raw
+
+        tname = str(val) if val is not None else ""
+        if kind == "pre_fx" and tname in session.tracks:
+            needed_source.add(tname)
+        elif kind == "post_fx" and tname in session.tracks:
+            needed_post_fx.add(tname)
+        elif trig in session.tracks:
+            if trig_tap == "post_fx" or (
+                trig_tap is None and default_track_tap == "post_fx"
+            ):
+                needed_post_fx.add(trig)
+            else:
+                needed_source.add(trig)
 
     for _, _, route in mod_entries:
-        src = getattr(route, "source", None)
-        if src is None:
+        if not getattr(route, "enabled", True):
             continue
+        raw_src = getattr(route, "source", None)
+        if raw_src is None:
+            continue
+        src = (
+            modulators.get(raw_src, raw_src)
+            if isinstance(raw_src, str) and isinstance(modulators, Mapping)
+            else raw_src
+        )
+        trig = getattr(route, "trigger", None)
+        trig_tap = getattr(route, "trigger_tap", None)
+        if isinstance(trig, str):
+            _record_trigger(trig, trig_tap, default_track_tap="pre_fx")
+
+        # Keep legacy source_track / track support on modulator objects.
         track_name = getattr(src, "source_track", None) or getattr(src, "track", None)
         if isinstance(track_name, str) and track_name in session.tracks:
             needed_source.add(track_name)
             needed_post_fx.add(track_name)
-        else:
-            # Conservative fallback if an audio-reactive modulator doesn't expose source_track
-            if getattr(src, "kind", None) in (
-                "envelope_follower",
-                "audio",
-                "sidechain",
-            ):
-                return True, set(), set()
+        elif trig is None and getattr(src, "kind", None) in (
+            "envelope_follower",
+            "audio",
+            "sidechain",
+        ):
+            # Conservative fallback if an audio-reactive modulator doesn't expose trigger/source_track.
+            return True, set(), set()
 
     for sc in getattr(session, "sidechains", ()):
         trig = getattr(sc, "trigger", None)

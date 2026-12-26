@@ -594,7 +594,14 @@ def fresh_stage_helper(
             continue
         if key not in params:
             raise KeyError(f"FX stage '{stage.name}' has no parameter '{raw_key}'.")
-        params[key] = stage._resolve_value(str(raw_key), key, float(value))
+        if (
+            isinstance(params[key], int)
+            and not isinstance(params[key], bool)
+            and not (str(raw_key) == "sample_rate" and key == "sample_rate_div")
+        ):
+            params[key] = round(float(value))
+        else:
+            params[key] = stage._resolve_value(str(raw_key), key, float(value))
     processor = stage._clone_processor(params, overrides=overrides)
     plugin_cfg = (
         capture_plugin_config_fn(processor)

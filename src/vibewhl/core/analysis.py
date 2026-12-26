@@ -592,13 +592,20 @@ class AudioAnalyzer:
         musical_key: str | None = None
         estimated_bpm: float | None = None
         if include_pitch:
-            pkt = estimate_pitch_key_tempo(clean_f32, sample_rate=SAMPLE_RATE)
+            stft_for_key = stft_cache
+            stft_cache = None
+            pkt = estimate_pitch_key_tempo(
+                clean_f32, sample_rate=SAMPLE_RATE, _stft_cache=stft_for_key
+            )
+            del stft_for_key
             f0_hz = pkt["f0_hz"]
             nearest_midi_note = pkt["nearest_midi_note"]
             cents_deviation = pkt["cents_deviation"]
             pitch_confidence = pkt["pitch_confidence"]
             musical_key = pkt["musical_key"]
             estimated_bpm = pkt["estimated_bpm"]
+        else:
+            stft_cache = None
 
         return AudioAnalysisReport(
             sample_rate=SAMPLE_RATE,
@@ -1439,12 +1446,314 @@ def compare_reports(
     )
 
 
+_YIN_BATCH_SIZE: int = 64
+_KEY_STFT_CHUNK: int = 256
+_TEMPO_STFT_CHUNK: int = 512
+
+
+def _estimate_yin_pitch(
+    mono: np.ndarray,
+    *,
+    sample_rate: int,
+    fmin_hz: float,
+    fmax_hz: float,
+) -> tuple[float | None, str | None, float | None, float]:
+    """Stage 1: Batched FFT-accelerated YIN pitch & tuner estimation."""
+    n = mono.size
+    win_len = min(4096, n)
+    tau_min = max(2, int(sample_rate / max(fmax_hz, 1.0)))
+    tau_max = min(win_len // 2, int(sample_rate / max(fmin_hz, 1.0)))
+    if tau_max <= tau_min + 2:
+        return None, None, None, 0.0
+
+    m_len = win_len - tau_max
+    hop_yin = max(256, win_len // 2)
+    n_frames = 1 + (n - win_len) // hop_yin
+    if n_frames > 400:
+        starts = np.linspace(0, n - win_len, 400, dtype=np.int64)
+    else:
+        starts = np.arange(n_frames, dtype=np.int64) * hop_yin
+
+    n_fft = 1 << int(np.ceil(np.log2(win_len + m_len)))
+    taus = np.arange(tau_max + 1, dtype=np.int64)
+    tau_scale = np.arange(1, tau_max + 1, dtype=np.float64)
+    yin_thresh = 0.15
+
+    f0_vals: list[float] = []
+    confs: list[float] = []
+
+    for b0 in range(0, starts.size, _YIN_BATCH_SIZE):
+        b_starts = starts[b0 : b0 + _YIN_BATCH_SIZE]
+        batch = np.empty((b_starts.size, win_len), dtype=np.float32)
+        for idx_b, s in enumerate(b_starts):
+            s_i = int(s)
+            batch[idx_b] = mono[s_i : s_i + win_len]
+
+        rms_frames = np.sqrt(np.mean(batch * batch, axis=1, dtype=np.float64))
+        voiced_mask = rms_frames >= 1e-4
+        if not np.any(voiced_mask):
+            continue
+
+        v_frames = np.ascontiguousarray(batch[voiced_mask], dtype=np.float32)
+        v_count = v_frames.shape[0]
+
+        # Float64 cumulative energy accumulation before overwriting v_frames in rfft
+        cs = np.zeros((v_count, win_len + 1), dtype=np.float64)
+        np.cumsum(
+            np.square(v_frames.astype(np.float64)),
+            axis=1,
+            out=cs[:, 1:],
+        )
+        e0 = cs[:, m_len : m_len + 1]
+        e_tau = cs[:, taus + m_len] - cs[:, taus]
+
+        prefix = np.ascontiguousarray(v_frames[:, :m_len], dtype=np.float32)
+        fft_full = sp_fft.rfft(v_frames, n=n_fft, axis=1, overwrite_x=True)
+        fft_pref = sp_fft.rfft(prefix, n=n_fft, axis=1, overwrite_x=True)
+        fft_full *= np.conj(fft_pref)
+        del fft_pref, prefix
+        xcorr = sp_fft.irfft(fft_full, n=n_fft, axis=1, overwrite_x=True)[
+            :, : tau_max + 1
+        ]
+        del fft_full
+
+        diff = np.maximum(e0 + e_tau - 2.0 * xcorr.astype(np.float64), 0.0)
+        cmndf = np.ones_like(diff)
+        cum_diff = np.cumsum(diff[:, 1:], axis=1)
+        denom = np.where(cum_diff > 1e-18, cum_diff, 1.0)
+        cmndf[:, 1:] = diff[:, 1:] * tau_scale / denom
+
+        for row in cmndf:
+            sub = row[tau_min : tau_max + 1]
+            below = np.flatnonzero(sub < yin_thresh)
+            if below.size > 0:
+                idx = int(below[0]) + tau_min
+                while idx + 1 <= tau_max and row[idx + 1] < row[idx]:
+                    idx += 1
+            else:
+                idx = int(np.argmin(sub)) + tau_min
+
+            d_val = float(row[idx])
+            conf = float(np.clip(1.0 - d_val, 0.0, 1.0))
+            if tau_min < idx < tau_max:
+                y0, y1, y2 = (
+                    float(row[idx - 1]),
+                    float(row[idx]),
+                    float(row[idx + 1]),
+                )
+                denom_p = y0 - 2.0 * y1 + y2
+                delta = 0.5 * (y0 - y2) / denom_p if abs(denom_p) > 1e-12 else 0.0
+                tau_hat = float(idx) + float(np.clip(delta, -0.5, 0.5))
+            else:
+                tau_hat = float(idx)
+            if tau_hat > 0.0:
+                f0_vals.append(float(sample_rate) / tau_hat)
+                confs.append(conf)
+
+    if not f0_vals:
+        return None, None, None, 0.0
+
+    f0_arr = np.asarray(f0_vals, dtype=np.float64)
+    conf_arr = np.asarray(confs, dtype=np.float64)
+    strong = conf_arr >= 0.5
+    if np.any(strong):
+        sel_f0 = f0_arr[strong]
+        sel_conf = conf_arr[strong]
+    else:
+        sel_f0 = f0_arr
+        sel_conf = conf_arr
+    f0_est = float(np.median(sel_f0))
+    conf_est = float(np.median(sel_conf))
+    f0_hz = round(f0_est, 2)
+    pitch_confidence = round(conf_est, 4)
+    midi_f = 69.0 + 12.0 * float(np.log2(f0_est / 440.0))
+    nearest_midi = round(midi_f)
+    cents_deviation = round(float((midi_f - nearest_midi) * 100.0), 2)
+    nearest_midi_note = _midi_to_note_name(nearest_midi)
+    return f0_hz, nearest_midi_note, cents_deviation, pitch_confidence
+
+
+def _estimate_musical_key(
+    mono: np.ndarray,
+    *,
+    sample_rate: int,
+    _stft_cache: tuple[np.ndarray, np.ndarray, np.ndarray, int, float] | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Stage 2: Chunked chromagram + Krumhansl-Schmuckler key estimation."""
+    n = mono.size
+    nperseg_k = min(4096, n)
+    if nperseg_k < 256:
+        return None, None, None
+
+    mean_pow: np.ndarray
+    freqs_k: np.ndarray
+    if (
+        _stft_cache is not None
+        and sample_rate == SAMPLE_RATE
+        and _stft_cache[3] == nperseg_k
+    ):
+        spec_l, spec_r, freqs_k, _nperseg_c, _scale_c = _stft_cache
+        n_frames_c = spec_l.shape[0]
+        sum_pow = np.zeros(spec_l.shape[1], dtype=np.float64)
+        for s0 in range(0, n_frames_c, _KEY_STFT_CHUNK):
+            s1 = min(n_frames_c, s0 + _KEY_STFT_CHUNK)
+            spec_m = np.float32(0.5) * (spec_l[s0:s1] + spec_r[s0:s1])
+            sum_pow += np.sum(
+                spec_m.real * spec_m.real + spec_m.imag * spec_m.imag,
+                axis=0,
+                dtype=np.float64,
+            )
+        mean_pow = sum_pow / float(max(1, n_frames_c))
+    else:
+        hop_k = max(1, nperseg_k // 2)
+        n_frames_k = 1 + (n - nperseg_k) // hop_k
+        win_k = (
+            _HANN_WIN_4096
+            if nperseg_k == 4096
+            else signal.windows.hann(nperseg_k, sym=False).astype(np.float32)
+        )
+        frames_k = np.lib.stride_tricks.as_strided(
+            mono,
+            shape=(n_frames_k, nperseg_k),
+            strides=(mono.strides[0] * hop_k, mono.strides[0]),
+        )
+        sum_pow = np.zeros(nperseg_k // 2 + 1, dtype=np.float64)
+        for s0 in range(0, n_frames_k, _KEY_STFT_CHUNK):
+            s1 = min(n_frames_k, s0 + _KEY_STFT_CHUNK)
+            chunk_w = np.multiply(frames_k[s0:s1], win_k, dtype=np.float32)
+            spec_k = sp_fft.rfft(chunk_w, axis=1, overwrite_x=True)
+            sum_pow += np.sum(
+                spec_k.real * spec_k.real + spec_k.imag * spec_k.imag,
+                axis=0,
+                dtype=np.float64,
+            )
+        mean_pow = sum_pow / float(n_frames_k)
+        freqs_k = (
+            _RFFT_FREQS_4096
+            if (nperseg_k == 4096 and sample_rate == SAMPLE_RATE)
+            else np.fft.rfftfreq(nperseg_k, d=1.0 / sample_rate)
+        )
+
+    chroma_mask = (freqs_k >= 65.0) & (freqs_k <= 4200.0)
+    if not np.any(chroma_mask):
+        return None, None, None
+
+    c_freqs = freqs_k[chroma_mask]
+    c_pow = mean_pow[chroma_mask]
+    pcs = np.rint(69.0 + 12.0 * np.log2(c_freqs / 440.0)).astype(np.int64) % 12
+    chroma = np.bincount(pcs, weights=c_pow, minlength=12).astype(np.float64)
+    chroma_std = float(np.std(chroma))
+    if float(np.sum(chroma)) <= 1e-18 or chroma_std <= 1e-18:
+        return None, None, None
+
+    chroma_z = (chroma - float(np.mean(chroma))) / chroma_std
+    best_corr = -2.0
+    best_pc = 0
+    best_mode = "major"
+    for mode_name, prof in (
+        ("major", _KS_MAJOR_PROFILE),
+        ("minor", _KS_MINOR_PROFILE),
+    ):
+        prof_z = (prof - float(np.mean(prof))) / float(np.std(prof))
+        for shift in range(12):
+            rot = np.roll(prof_z, shift)
+            corr = float(np.dot(chroma_z, rot) / 12.0)
+            if corr > best_corr:
+                best_corr = corr
+                best_pc = shift
+                best_mode = mode_name
+    key_center_pc = _NOTE_NAMES_SHARP[best_pc]
+    musical_key = f"{key_center_pc} {best_mode}"
+    return musical_key, key_center_pc, best_mode
+
+
+def _estimate_tempo_bpm(
+    mono: np.ndarray,
+    *,
+    sample_rate: int,
+) -> float | None:
+    """Stage 3: Chunked spectral flux autocorrelation BPM estimation."""
+    n = mono.size
+    nperseg_t = min(2048, n)
+    if nperseg_t < 256:
+        return None
+    hop_t = max(1, nperseg_t // 4)
+    n_frames_t = 1 + (n - nperseg_t) // hop_t
+    if n_frames_t < 16:
+        return None
+
+    win_t = signal.windows.hann(nperseg_t, sym=False).astype(np.float32)
+    frames_t = np.lib.stride_tricks.as_strided(
+        mono,
+        shape=(n_frames_t, nperseg_t),
+        strides=(mono.strides[0] * hop_t, mono.strides[0]),
+    )
+    flux = np.empty(n_frames_t - 1, dtype=np.float64)
+    prev_log_mag: np.ndarray | None = None
+    ten_f32 = np.float32(10.0)
+    zero_f32 = np.float32(0.0)
+
+    for s0 in range(0, n_frames_t, _TEMPO_STFT_CHUNK):
+        s1 = min(n_frames_t, s0 + _TEMPO_STFT_CHUNK)
+        chunk_w = np.multiply(frames_t[s0:s1], win_t, dtype=np.float32)
+        spec_t = sp_fft.rfft(chunk_w, axis=1, overwrite_x=True)
+        mag_t = np.abs(spec_t)
+        del spec_t
+        log_mag = np.log1p(ten_f32 * mag_t)
+        del mag_t
+        if prev_log_mag is not None:
+            flux[s0 - 1] = float(
+                np.sum(
+                    np.maximum(zero_f32, log_mag[0] - prev_log_mag), dtype=np.float64
+                )
+            )
+        if s1 - s0 > 1:
+            flux[s0 : s1 - 1] = np.sum(
+                np.maximum(zero_f32, np.diff(log_mag, axis=0)),
+                axis=1,
+                dtype=np.float64,
+            )
+        prev_log_mag = log_mag[-1].copy()
+        del log_mag
+
+    flux = flux - float(np.mean(flux))
+    if float(np.std(flux)) <= 1e-9:
+        return None
+
+    frame_rate = float(sample_rate) / float(hop_t)
+    n_ac = 1 << int(np.ceil(np.log2(2 * flux.size)))
+    f_fft = sp_fft.rfft(flux, n=n_ac)
+    ac = sp_fft.irfft(f_fft * np.conj(f_fft), n=n_ac)[: flux.size]
+    lag_min = max(1, int(np.floor(frame_rate * 60.0 / 210.0)))
+    lag_max = min(flux.size - 1, int(np.ceil(frame_rate * 60.0 / 55.0)))
+    if lag_max <= lag_min:
+        return None
+
+    lags = np.arange(lag_min, lag_max + 1, dtype=np.float64)
+    bpms = 60.0 * frame_rate / lags
+    prior = np.exp(-0.5 * (np.log2(bpms / 120.0) / 0.85) ** 2)
+    scores = ac[lag_min : lag_max + 1] * prior
+    best_i = int(np.argmax(scores))
+    best_lag = float(lag_min + best_i)
+    if 0 < best_i < scores.size - 1:
+        y0, y1, y2 = (
+            float(scores[best_i - 1]),
+            float(scores[best_i]),
+            float(scores[best_i + 1]),
+        )
+        denom_t = y0 - 2.0 * y1 + y2
+        if abs(denom_t) > 1e-12:
+            best_lag += float(np.clip(0.5 * (y0 - y2) / denom_t, -0.5, 0.5))
+    return round(float(60.0 * frame_rate / best_lag), 2)
+
+
 def estimate_pitch_key_tempo(
     source: AudioBuffer | np.ndarray,
     *,
     sample_rate: int = SAMPLE_RATE,
     fmin_hz: float = 40.0,
     fmax_hz: float = 2000.0,
+    _stft_cache: tuple[np.ndarray, np.ndarray, np.ndarray, int, float] | None = None,
 ) -> dict[str, Any]:
     """Estimate pitch/tuner (YIN), musical key (Krumhansl-Schmuckler), and BPM using pure NumPy/SciPy.
 
@@ -1456,9 +1765,16 @@ def estimate_pitch_key_tempo(
         else np.asarray(source, dtype=np.float32)
     )
     if arr.ndim == 2:
-        mono = (0.5 * (arr[0] + arr[1])).astype(np.float64, copy=False)
+        mono = np.ascontiguousarray(
+            np.float32(0.5)
+            * (
+                arr[0].astype(np.float32, copy=False)
+                + arr[1].astype(np.float32, copy=False)
+            ),
+            dtype=np.float32,
+        )
     else:
-        mono = arr.astype(np.float64, copy=False)
+        mono = np.ascontiguousarray(arr, dtype=np.float32)
 
     n = mono.size
     if n < 256 or float(np.max(np.abs(mono))) < 1e-6:
@@ -1473,208 +1789,19 @@ def estimate_pitch_key_tempo(
             "estimated_bpm": None,
         }
 
-    # --- 1. Pitch & Tuner via FFT-accelerated YIN ---
-    f0_hz: float | None = None
-    nearest_midi_note: str | None = None
-    cents_deviation: float | None = None
-    pitch_confidence: float = 0.0
+    # Run Stage 2 key first when _stft_cache is provided so it can be released immediately
+    musical_key, key_center_pc, key_mode = _estimate_musical_key(
+        mono, sample_rate=sample_rate, _stft_cache=_stft_cache
+    )
+    _stft_cache = None
 
-    win_len = min(4096, n)
-    tau_min = max(2, int(sample_rate / max(fmax_hz, 1.0)))
-    tau_max = min(win_len // 2, int(sample_rate / max(fmin_hz, 1.0)))
-    if tau_max > tau_min + 2:
-        m_len = win_len - tau_max
-        hop_yin = max(256, win_len // 2)
-        n_frames = 1 + (n - win_len) // hop_yin
-        # Subsample evenly only if clip is very long (> 400 frames) to keep memory bounded
-        # while still spanning the entire clip without truncation.
-        if n_frames > 400:
-            starts = np.linspace(0, n - win_len, 400, dtype=np.int64)
-            frames = np.stack([mono[s : s + win_len] for s in starts], axis=0)
-        else:
-            frames = np.lib.stride_tricks.as_strided(
-                mono,
-                shape=(n_frames, win_len),
-                strides=(mono.strides[0] * hop_yin, mono.strides[0]),
-            )
+    # Stage 1: Pitch & Tuner via batched FFT-accelerated YIN
+    f0_hz, nearest_midi_note, cents_deviation, pitch_confidence = _estimate_yin_pitch(
+        mono, sample_rate=sample_rate, fmin_hz=fmin_hz, fmax_hz=fmax_hz
+    )
 
-        rms_frames = np.sqrt(np.mean(frames * frames, axis=1))
-        voiced_mask = rms_frames >= 1e-4
-        if np.any(voiced_mask):
-            v_frames = np.ascontiguousarray(frames[voiced_mask], dtype=np.float64)
-            n_fft = 1 << int(np.ceil(np.log2(win_len + m_len)))
-            prefix = v_frames[:, :m_len]
-            fft_full = sp_fft.rfft(v_frames, n=n_fft, axis=1)
-            fft_pref = sp_fft.rfft(prefix, n=n_fft, axis=1)
-            # Cross-correlation sum_{j=0}^{M-1} x[j] * x[j + tau]
-            xcorr = sp_fft.irfft(fft_full * np.conj(fft_pref), n=n_fft, axis=1)[
-                :, : tau_max + 1
-            ]
-
-            sq = v_frames * v_frames
-            cs = np.concatenate(
-                [
-                    np.zeros((v_frames.shape[0], 1), dtype=np.float64),
-                    np.cumsum(sq, axis=1),
-                ],
-                axis=1,
-            )
-            e0 = cs[:, m_len : m_len + 1]
-            taus = np.arange(tau_max + 1, dtype=np.int64)
-            e_tau = cs[:, taus + m_len] - cs[:, taus]
-            diff = np.maximum(e0 + e_tau - 2.0 * xcorr, 0.0)
-
-            # Cumulative mean normalized difference function (CMNDF)
-            cmndf = np.ones_like(diff)
-            cum_diff = np.cumsum(diff[:, 1:], axis=1)
-            denom = np.where(cum_diff > 1e-18, cum_diff, 1.0)
-            cmndf[:, 1:] = (
-                diff[:, 1:] * np.arange(1, tau_max + 1, dtype=np.float64) / denom
-            )
-
-            f0_vals: list[float] = []
-            confs: list[float] = []
-            yin_thresh = 0.15
-            for row in cmndf:
-                sub = row[tau_min : tau_max + 1]
-                below = np.flatnonzero(sub < yin_thresh)
-                if below.size > 0:
-                    idx = int(below[0]) + tau_min
-                    # Walk to local minimum
-                    while idx + 1 <= tau_max and row[idx + 1] < row[idx]:
-                        idx += 1
-                else:
-                    idx = int(np.argmin(sub)) + tau_min
-
-                d_val = float(row[idx])
-                conf = float(np.clip(1.0 - d_val, 0.0, 1.0))
-                # Parabolic interpolation around idx
-                if tau_min < idx < tau_max:
-                    y0, y1, y2 = (
-                        float(row[idx - 1]),
-                        float(row[idx]),
-                        float(row[idx + 1]),
-                    )
-                    denom_p = y0 - 2.0 * y1 + y2
-                    delta = 0.5 * (y0 - y2) / denom_p if abs(denom_p) > 1e-12 else 0.0
-                    tau_hat = float(idx) + float(np.clip(delta, -0.5, 0.5))
-                else:
-                    tau_hat = float(idx)
-                if tau_hat > 0.0:
-                    f0_vals.append(float(sample_rate) / tau_hat)
-                    confs.append(conf)
-
-            if f0_vals:
-                f0_arr = np.asarray(f0_vals, dtype=np.float64)
-                conf_arr = np.asarray(confs, dtype=np.float64)
-                strong = conf_arr >= 0.5
-                if np.any(strong):
-                    sel_f0 = f0_arr[strong]
-                    sel_conf = conf_arr[strong]
-                else:
-                    sel_f0 = f0_arr
-                    sel_conf = conf_arr
-                f0_est = float(np.median(sel_f0))
-                conf_est = float(np.median(sel_conf))
-                f0_hz = round(f0_est, 2)
-                pitch_confidence = round(conf_est, 4)
-                midi_f = 69.0 + 12.0 * float(np.log2(f0_est / 440.0))
-                nearest_midi = round(midi_f)
-                cents_deviation = round(float((midi_f - nearest_midi) * 100.0), 2)
-                nearest_midi_note = _midi_to_note_name(nearest_midi)
-
-    # --- 2. Musical Key via Full-Clip Chromagram + Krumhansl-Schmuckler ---
-    musical_key: str | None = None
-    key_center_pc: str | None = None
-    key_mode: str | None = None
-
-    nperseg_k = min(4096, n)
-    if nperseg_k >= 256:
-        hop_k = max(1, nperseg_k // 2)
-        n_frames_k = 1 + (n - nperseg_k) // hop_k
-        win_k = signal.windows.hann(nperseg_k, sym=False)
-        frames_k = np.lib.stride_tricks.as_strided(
-            mono,
-            shape=(n_frames_k, nperseg_k),
-            strides=(mono.strides[0] * hop_k, mono.strides[0]),
-        )
-        spec_k = sp_fft.rfft(frames_k * win_k, axis=1)
-        mag_sq = spec_k.real * spec_k.real + spec_k.imag * spec_k.imag
-        mean_pow = np.mean(mag_sq, axis=0)
-        freqs_k = np.fft.rfftfreq(nperseg_k, d=1.0 / sample_rate)
-
-        chroma_mask = (freqs_k >= 65.0) & (freqs_k <= 4200.0)
-        if np.any(chroma_mask):
-            c_freqs = freqs_k[chroma_mask]
-            c_pow = mean_pow[chroma_mask]
-            pcs = np.rint(69.0 + 12.0 * np.log2(c_freqs / 440.0)).astype(np.int64) % 12
-            chroma = np.bincount(pcs, weights=c_pow, minlength=12).astype(np.float64)
-            chroma_std = float(np.std(chroma))
-            if float(np.sum(chroma)) > 1e-18 and chroma_std > 1e-18:
-                chroma_z = (chroma - float(np.mean(chroma))) / chroma_std
-                best_corr = -2.0
-                best_pc = 0
-                best_mode = "major"
-                for mode_name, prof in (
-                    ("major", _KS_MAJOR_PROFILE),
-                    ("minor", _KS_MINOR_PROFILE),
-                ):
-                    prof_z = (prof - float(np.mean(prof))) / float(np.std(prof))
-                    for shift in range(12):
-                        rot = np.roll(prof_z, shift)
-                        corr = float(np.dot(chroma_z, rot) / 12.0)
-                        if corr > best_corr:
-                            best_corr = corr
-                            best_pc = shift
-                            best_mode = mode_name
-                key_center_pc = _NOTE_NAMES_SHARP[best_pc]
-                key_mode = best_mode
-                musical_key = f"{key_center_pc} {key_mode}"
-
-    # --- 3. Tempo (BPM) via Full-Clip Spectral Flux Autocorrelation ---
-    estimated_bpm: float | None = None
-    nperseg_t = min(2048, n)
-    if nperseg_t >= 256:
-        hop_t = max(1, nperseg_t // 4)
-        n_frames_t = 1 + (n - nperseg_t) // hop_t
-        if n_frames_t >= 16:
-            win_t = signal.windows.hann(nperseg_t, sym=False)
-            frames_t = np.lib.stride_tricks.as_strided(
-                mono,
-                shape=(n_frames_t, nperseg_t),
-                strides=(mono.strides[0] * hop_t, mono.strides[0]),
-            )
-            mag_t = np.abs(sp_fft.rfft(frames_t * win_t, axis=1))
-            log_mag = np.log1p(10.0 * mag_t)
-            flux = np.sum(np.maximum(0.0, np.diff(log_mag, axis=0)), axis=1)
-            flux = flux - float(np.mean(flux))
-            if float(np.std(flux)) > 1e-9:
-                frame_rate = float(sample_rate) / float(hop_t)
-                n_ac = 1 << int(np.ceil(np.log2(2 * flux.size)))
-                f_fft = sp_fft.rfft(flux, n=n_ac)
-                ac = sp_fft.irfft(f_fft * np.conj(f_fft), n=n_ac)[: flux.size]
-                lag_min = max(1, int(np.floor(frame_rate * 60.0 / 210.0)))
-                lag_max = min(flux.size - 1, int(np.ceil(frame_rate * 60.0 / 55.0)))
-                if lag_max > lag_min:
-                    lags = np.arange(lag_min, lag_max + 1, dtype=np.float64)
-                    bpms = 60.0 * frame_rate / lags
-                    # Mild log-normal tempo prior centered at 120 BPM (reduces octave ambiguity)
-                    prior = np.exp(-0.5 * (np.log2(bpms / 120.0) / 0.85) ** 2)
-                    scores = ac[lag_min : lag_max + 1] * prior
-                    best_i = int(np.argmax(scores))
-                    best_lag = float(lag_min + best_i)
-                    if 0 < best_i < scores.size - 1:
-                        y0, y1, y2 = (
-                            float(scores[best_i - 1]),
-                            float(scores[best_i]),
-                            float(scores[best_i + 1]),
-                        )
-                        denom_t = y0 - 2.0 * y1 + y2
-                        if abs(denom_t) > 1e-12:
-                            best_lag += float(
-                                np.clip(0.5 * (y0 - y2) / denom_t, -0.5, 0.5)
-                            )
-                    estimated_bpm = round(float(60.0 * frame_rate / best_lag), 2)
+    # Stage 3: Tempo (BPM) via chunked spectral flux autocorrelation
+    estimated_bpm = _estimate_tempo_bpm(mono, sample_rate=sample_rate)
 
     return {
         "f0_hz": f0_hz,

@@ -861,6 +861,16 @@ def _format_module_docstring(text: str) -> str:
     return repr(text)
 
 
+def _extract_interchange_warnings(report: Any) -> list[str]:
+    """Extract formatted warning/drop/info strings from an InterchangeReport."""
+    warnings_out: list[str] = []
+    for attr in ("approximated", "dropped", "info"):
+        for issue in getattr(report, attr, ()):
+            detail = getattr(issue, "detail", "") or getattr(issue, "message", "")
+            warnings_out.append(f"[{issue.severity}] {issue.item}: {detail}")
+    return warnings_out
+
+
 def scaffold_from_source(
     source: Path,
     directory: Path,
@@ -1043,10 +1053,7 @@ if __name__ == "__main__":
 
         # Reuse full ZIP validation and InterchangeReport warning extraction
         _sess, report = import_dawproject(src)
-        warnings_out = [
-            f"[{issue.severity}] {issue.item}: {issue.message}"
-            for issue in getattr(report, "issues", ())
-        ]
+        warnings_out = _extract_interchange_warnings(report)
         source_kind = "dawproject"
         target_dir.mkdir(parents=True, exist_ok=True)
         assets_dir.mkdir(parents=True, exist_ok=True)
@@ -1093,10 +1100,7 @@ if __name__ == "__main__":
         from vibewhl.core.score_io import import_score
 
         score, report = import_score(src)
-        warnings_out = [
-            f"[{issue.severity}] {issue.item}: {issue.message}"
-            for issue in getattr(report, "issues", ())
-        ]
+        warnings_out = _extract_interchange_warnings(report)
         source_kind = "score"
         target_dir.mkdir(parents=True, exist_ok=True)
         assets_dir.mkdir(parents=True, exist_ok=True)
@@ -1159,10 +1163,7 @@ if __name__ == "__main__":
         from vibewhl.assembly.rpp import import_rpp
 
         _sess, report = import_rpp(src)
-        warnings_out = [
-            f"[{issue.severity}] {issue.item}: {issue.message}"
-            for issue in getattr(report, "issues", ())
-        ]
+        warnings_out = _extract_interchange_warnings(report)
         source_kind = "rpp"
         target_dir.mkdir(parents=True, exist_ok=True)
         assets_dir.mkdir(parents=True, exist_ok=True)

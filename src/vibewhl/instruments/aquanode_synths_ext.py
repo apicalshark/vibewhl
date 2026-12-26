@@ -31,7 +31,11 @@ from vibewhl.instruments.aquanode_synths import (
     _osc_wave,
     _sosfilt,
 )
-from vibewhl.instruments.protocol import ParameterSpec
+from vibewhl.instruments.protocol import (
+    ChannelMidiCache,
+    ParameterSpec,
+    note_gate_samples,
+)
 
 # ------------------------------------------------------------------ Shared Ext Helpers
 
@@ -185,14 +189,23 @@ def _render_note_spans(
     release_s: float,
     *,
     tuning: Any | None = None,
+    cc_events: Sequence[CCEvent] | None = None,
 ) -> list[tuple[NoteEvent, int, int, int, float]]:
     spans: list[tuple[NoteEvent, int, int, int, float]] = []
     rel_samp = max(1, int(release_s * SAMPLE_RATE))
+    cc_cache = (
+        ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
+    )
     for note in notes:
-        s0 = max(0, int(tl.beats_to_samples(float(note.start_beat))))
+        s0, gate = note_gate_samples(
+            note,
+            tl,
+            min_samples=1,
+            cc_cache=cc_cache,
+            total_samples=total_samples,
+        )
         if s0 >= total_samples:
             continue
-        gate = max(1, int(tl.beats_to_samples(max(0.01, float(note.duration_beats)))))
         n_len = min(total_samples - s0, gate + rel_samp)
         if n_len <= 0:
             continue
@@ -297,7 +310,7 @@ class AM20Synth(_AquanodeBaseSynth):
         )
         ratio = 2.0 ** (self.osc2_semitones / 12.0)
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s, tuning=tuning
+            notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             v1 = _osc_wave(2.0 * np.pi * freq * t, self.osc1_wave)
@@ -420,7 +433,7 @@ class AquaVibrioSynth(_AquanodeBaseSynth):
             else np.array([0.0])
         )
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s, tuning=tuning
+            notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             env = _adsr(
@@ -532,7 +545,7 @@ class AquanovaSynth(_AquanodeBaseSynth):
         )
         d = 2.0 ** (self.detune_cents / 1200.0)
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s, tuning=tuning
+            notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             o1 = _osc_wave(2.0 * np.pi * freq * t, "saw")
@@ -643,7 +656,7 @@ class AquatiqueSynth(_AquanodeBaseSynth):
         tb = _build_wavetable(self.table_b)
         tc = _build_wavetable(self.table_c)
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s, tuning=tuning
+            notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             lfo = 0.5 * (1.0 + np.sin(2.0 * np.pi * self.lfo_rate_hz * t))
@@ -742,7 +755,7 @@ class AdditiveKeysSynth(_AquanodeBaseSynth):
             cc_events=cc_events,
         )
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s, tuning=tuning
+            notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             # 4 harmonic band envelopes (fundamental, low, mid, upper)
@@ -860,7 +873,7 @@ class PhizmoSynth(_AquanodeBaseSynth):
         ]
         voice_detunes = (-1.0, -0.33, 0.33, 1.0)
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s, tuning=tuning
+            notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             env = _adsr(
@@ -1029,7 +1042,7 @@ class VitaSynth(_AquanodeBaseSynth):
             else ("fold" if warp_key == "quantize" else warp_key)
         )
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s, tuning=tuning
+            notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):
             env = _adsr(
                 n_len, gate, self.attack_s, self.decay_s, self.sustain, self.release_s
@@ -1160,7 +1173,7 @@ class VirtualK5Synth(_AquanodeBaseSynth):
             cc_events=cc_events,
         )
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s, tuning=tuning
+            notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             env_odd = _adsr(
@@ -1266,7 +1279,7 @@ class ReflexSynth(_AquanodeBaseSynth):
             cc_events=cc_events,
         )
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s, tuning=tuning
+            notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             env_c = _adsr(
@@ -1378,7 +1391,7 @@ class SupersawSynth(_AquanodeBaseSynth):
         # JP-8000 inspired 7-voice detune ratios
         ratios = (-1.0, -0.62, -0.28, 0.0, 0.28, 0.62, 1.0)
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s, tuning=tuning
+            notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             env = _adsr(
@@ -1485,7 +1498,7 @@ class GrowlSynth(_AquanodeBaseSynth):
             cc_events=cc_events,
         )
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s, tuning=tuning
+            notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             lfo = 0.5 * (1.0 + np.sin(2.0 * np.pi * self.wobble_rate_hz * t))
@@ -1639,7 +1652,7 @@ class DualVCOSynth(_AquanodeBaseSynth):
         )
         d = 2.0 ** (self.detune_cents / 1200.0)
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s, tuning=tuning
+            notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):
             vco1 = polyblep_saw_os(
                 freq, n_len, oversample=4, sample_rate=SAMPLE_RATE
@@ -1753,7 +1766,7 @@ class PhaseDistortSynth(_AquanodeBaseSynth):
             cc_events=cc_events,
         )
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s, tuning=tuning
+            notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             ph = np.remainder(freq * t, 1.0)
@@ -1869,7 +1882,7 @@ class FormantFMSynth(_AquanodeBaseSynth):
         rng = np.random.default_rng(self.seed)
         base_formants = (280.0, 540.0, 880.0, 1320.0, 1950.0, 2650.0, 3400.0, 4600.0)
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s, tuning=tuning
+            notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             env = _adsr(
@@ -1980,7 +1993,7 @@ class ChordWavetableSynth(_AquanodeBaseSynth):
         for _ in range(self.inversion % max(1, len(ivs))):
             ivs.append(ivs.pop(0) + 12)
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s, tuning=tuning
+            notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             env = _adsr(
@@ -2076,7 +2089,7 @@ class AdditiveWavetableSynth(_AquanodeBaseSynth):
             wt += amp * np.sin(idx * x)
         wt /= max(float(np.max(np.abs(wt))), 1e-6)
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s, tuning=tuning
+            notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             sig = _lookup_table(wt, freq * t)
@@ -2213,7 +2226,7 @@ class WavetableMorphSynth(_AquanodeBaseSynth):
         )
         wt = self._build_morphed_table()
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s, tuning=tuning
+            notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             sig = _lookup_table(wt, freq * t)
@@ -2305,7 +2318,7 @@ class WavefoldSynth(_AquanodeBaseSynth):
             cc_events=cc_events,
         )
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s, tuning=tuning
+            notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             lpg = np.exp(-t / self.lpg_decay_s)
@@ -2404,7 +2417,7 @@ class SyncOscSynth(_AquanodeBaseSynth):
             cc_events=cc_events,
         )
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s, tuning=tuning
+            notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):
             import soxr
 
@@ -2532,7 +2545,7 @@ class WarpOscSynth(_AquanodeBaseSynth):
             else np.array([0.0])
         )
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s, tuning=tuning
+            notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             env = _adsr(
@@ -2641,7 +2654,7 @@ class SoftPadSynth(_AquanodeBaseSynth):
         )
         rng = np.random.default_rng(self.seed)
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s, tuning=tuning
+            notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             env = _adsr(
@@ -2745,7 +2758,7 @@ class SummerWindsSynth(_AquanodeBaseSynth):
         # Tubular chime / wind-bell inharmonic modal ratios
         modes = ((1.0, 1.0), (2.756, 0.55), (5.404, 0.35), (8.933, 0.2))
         for note, s0, _gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.decay_s, tuning=tuning
+            notes, tl, total, self.decay_s, tuning=tuning, cc_events=cc_events
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             sig = np.zeros(n_len, dtype=np.float64)

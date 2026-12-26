@@ -563,15 +563,16 @@ def _rubberband_process(
     stretch_factor: float | np.ndarray,
     *,
     mode: str = "complex",
-    pitch_semitones: float = 0.0,
+    pitch_semitones: float | np.ndarray = 0.0,
     preserve_formants: bool | None = None,
     high_quality: bool | None = None,
     target_samples: int | None = None,
 ) -> np.ndarray | None:
     """Run bundled ``pedalboard.time_stretch`` (Rubber Band) using shared warp presets.
 
-    Returns ``None`` if input is too short (< 256 samples) or Rubber Band fails so callers
-    can fall back cleanly to the internal phase vocoder.
+    ``pitch_semitones`` may be a scalar float or a 1D ``float64`` curve whose length
+    matches ``data.shape[1]``. Returns ``None`` if input is too short (< 256 samples)
+    or Rubber Band fails so callers can fall back cleanly to the internal phase vocoder.
     """
     n = int(data.shape[1])
     if n < 256:
@@ -589,13 +590,24 @@ def _rubberband_process(
         bool(high_quality) if high_quality is not None else bool(preset["high_quality"])
     )
 
+    pitch_arg: float | np.ndarray
+    if isinstance(pitch_semitones, np.ndarray):
+        pitch_arr = np.asarray(pitch_semitones, dtype=np.float64).reshape(-1)
+        if pitch_arr.shape[0] != n:
+            return None
+        if not np.all(np.isfinite(pitch_arr)):
+            pitch_arr = np.nan_to_num(pitch_arr, nan=0.0, posinf=0.0, neginf=0.0)
+        pitch_arg = np.ascontiguousarray(pitch_arr, dtype=np.float64)
+    else:
+        pitch_arg = float(pitch_semitones)
+
     stereo_in = np.ascontiguousarray(data, dtype=np.float32)
     try:
         out = pedalboard.time_stretch(
             stereo_in,
             samplerate=float(SAMPLE_RATE),
             stretch_factor=stretch_factor,
-            pitch_shift_in_semitones=float(pitch_semitones),
+            pitch_shift_in_semitones=pitch_arg,
             high_quality=eff_high_quality,
             transient_mode=str(preset["transient_mode"]),
             transient_detector=str(preset["transient_detector"]),
@@ -1224,6 +1236,69 @@ def quantize_audio_warp_markers(
     return markers
 
 
+def _resample_varispeed_sinc(
+    data: np.ndarray,
+    pos: np.ndarray,
+    rates: np.ndarray,
+    *,
+    half_width: int = 16,
+    beta: float = 8.5,
+    cutoff_ratio: float = 0.92,
+) -> np.ndarray:
+    """Band-limited Kaiser-windowed sinc varispeed resampler with dynamic anti-aliasing."""
+    n_ch, n_in = data.shape
+    n_out = int(pos.shape[0])
+    out = np.zeros((n_ch, n_out), dtype=np.float32)
+    if n_in == 0 or n_out == 0:
+        return out
+
+    src = np.asarray(data, dtype=np.float64)
+    k_offsets = np.arange(-half_width + 1, half_width + 1, dtype=np.float64)
+    i0_beta = float(np.i0(beta))
+    chunk = 4096
+
+    for start in range(0, n_out, chunk):
+        end = min(n_out, start + chunk)
+        p_blk = pos[start:end]
+        r_blk = rates[start:end]
+        in_bounds = (p_blk >= 0.0) & (p_blk < float(n_in))
+        if not np.any(in_bounds):
+            continue
+
+        base = np.floor(p_blk)
+        frac = p_blk - base  # [0, 1)
+        # Dynamic low-pass cutoff prevents aliasing whenever instantaneous rate > 1.0
+        fc = np.minimum(1.0, cutoff_ratio / np.maximum(1e-6, r_blk))[:, np.newaxis]
+        # d = p - (base + k) = frac - k
+        d = frac[:, np.newaxis] - k_offsets[np.newaxis, :]
+        # Kaiser window argument normalized to [-1, 1] across [-half_width, half_width]
+        u = d / float(half_width)
+        inside_win = np.abs(u) < 1.0
+        win_arg = np.sqrt(np.maximum(0.0, 1.0 - u * u))
+        kaiser = np.where(inside_win, np.i0(beta * win_arg) / i0_beta, 0.0)
+        weights = fc * np.sinc(fc * d) * kaiser
+        w_sum = np.sum(weights, axis=1, keepdims=True)
+        weights = np.where(
+            np.abs(w_sum) > 1e-9,
+            weights / np.where(np.abs(w_sum) > 1e-9, w_sum, 1.0),
+            0.0,
+        )
+
+        idx = (
+            base.astype(np.int64)[:, np.newaxis]
+            + k_offsets.astype(np.int64)[np.newaxis, :]
+        )
+        valid_tap = (idx >= 0) & (idx < n_in)
+        safe_idx = np.clip(idx, 0, n_in - 1)
+        eff_w = np.where(valid_tap & in_bounds[:, np.newaxis], weights, 0.0)
+
+        for ch in range(n_ch):
+            samples = src[ch, safe_idx]
+            out[ch, start:end] = np.sum(samples * eff_w, axis=1).astype(np.float32)
+
+    return out
+
+
 def pitch_shift_buffer_curve(
     buf: AudioBuffer,
     semitones_curve: np.ndarray,
@@ -1233,11 +1308,12 @@ def pitch_shift_buffer_curve(
 ) -> AudioBuffer:
     """Apply a continuous per-sample pitch curve (in semitones) to ``buf``.
 
-    - When ``warp_mode == "repitch"``, performs phase-integrated varispeed
-      resampling so instantaneous pitch tracks ``2 ** (semitones / 12)``.
+    - When ``warp_mode == "repitch"``, performs band-limited varispeed
+      resampling (``soxr`` VHQ for constant curves; rate-scaled Kaiser-windowed
+      sinc resampling for time-varying curves).
     - For all elastic warp modes (``"beats"``, ``"tones"``, ``"texture"``,
-      ``"complex"``, ``"complex_pro"``), performs duration-preserving
-      Hann overlap-add pitch shifting via :func:`pitch_shift_buffer`.
+      ``"complex"``, ``"complex_pro"``), performs a single reflection-padded
+      Rubber Band R3 pass with latency-compensated trimming to exact length ``n``.
     """
     n = buf.num_samples
     if n == 0:
@@ -1256,17 +1332,15 @@ def pitch_shift_buffer_curve(
         return AudioBuffer(buf.data.copy())
 
     if mode == "repitch":
-        rates = np.power(2.0, np.clip(curve, -36.0, 36.0) / 12.0)
+        clipped = np.clip(curve, -36.0, 36.0)
+        if float(np.ptp(clipped)) < 1e-3:
+            const_rate = float(2.0 ** (float(np.mean(clipped)) / 12.0))
+            return AudioBuffer._from_trusted(
+                _stretch_repitch_data(buf.data, const_rate, target_samples=n)
+            )
+        rates = np.power(2.0, clipped / 12.0)
         pos = np.cumsum(rates) - rates[0]
-        idx = np.arange(n, dtype=np.float64)
-        out = np.empty((2, n), dtype=np.float32)
-        out[0] = np.interp(
-            pos, idx, buf.data[0].astype(np.float64), left=0.0, right=0.0
-        )
-        out[1] = np.interp(
-            pos, idx, buf.data[1].astype(np.float64), left=0.0, right=0.0
-        )
-        return AudioBuffer._from_trusted(out)
+        return AudioBuffer._from_trusted(_resample_varispeed_sinc(buf.data, pos, rates))
 
     # Constant-curve fast path for elastic modes
     if float(np.ptp(curve)) < 1e-3:
@@ -1277,52 +1351,52 @@ def pitch_shift_buffer_curve(
             warp_mode=mode,
         ).pad_or_trim(n)
 
-    # Duration-preserving Hann overlap-add pitch shifting for time-varying curves
-    block_size = min(4096, max(512, n))
-    if n <= block_size:
-        return pitch_shift_buffer(
-            buf,
-            float(np.mean(curve)),
-            formant_shift=formant_shift,
-            warp_mode=mode,
-        ).pad_or_trim(n)
+    # Single reflection-padded Rubber Band R3 pass for time-varying elastic curves
+    want_nonzero_formant = (
+        formant_shift is not None and abs(float(formant_shift)) >= 1e-4
+    )
+    preserve_formants_rb: bool | None = (
+        True
+        if (formant_shift is not None and not want_nonzero_formant)
+        else (False if want_nonzero_formant else None)
+    )
 
-    hop = max(256, block_size // 2)
-    win = np.hanning(block_size).astype(np.float32)
-    out_acc = np.zeros((2, n), dtype=np.float32)
-    win_acc = np.zeros(n, dtype=np.float32)
-
-    starts = list(range(0, max(1, n - block_size + 1), hop))
-    if starts[-1] + block_size < n:
-        starts.append(n - block_size)
-
-    for s0 in starts:
-        s1 = min(n, s0 + block_size)
-        blk_len = s1 - s0
-        local_semi = float(np.mean(curve[s0:s1]))
-        blk = buf.data[:, s0:s1]
-        if abs(local_semi) < 1e-4 and formant_shift is None:
-            shifted = blk
-        else:
-            shifted = (
-                pitch_shift_buffer(
-                    AudioBuffer._from_trusted(blk.copy()),
-                    local_semi,
-                    formant_shift=formant_shift,
-                    warp_mode=mode,
+    if n >= 256:
+        pad = min(n - 1, 2048)
+        padded_data = np.pad(buf.data, ((0, 0), (pad, pad)), mode="reflect")
+        padded_curve = np.pad(curve, (pad, pad), mode="edge")
+        rb_out = _rubberband_process(
+            padded_data,
+            1.0,
+            mode=mode,
+            pitch_semitones=padded_curve,
+            preserve_formants=preserve_formants_rb,
+            high_quality=True,
+        )
+        if rb_out is not None:
+            trimmed = _pad_or_trim_array(rb_out[:, pad : pad + n], n)
+            if want_nonzero_formant:
+                assert formant_shift is not None
+                pre_rms = float(np.sqrt(np.mean(np.square(trimmed), dtype=np.float64)))
+                trimmed = _apply_cepstral_formant_envelope(
+                    buf.data,
+                    trimmed,
+                    formant_shift_semitones=float(formant_shift),
                 )
-                .pad_or_trim(blk_len)
-                .data
+                post_rms = float(np.sqrt(np.mean(np.square(trimmed), dtype=np.float64)))
+                if pre_rms > 1e-7 and post_rms > 1e-7:
+                    gain = float(np.clip(pre_rms / post_rms, 0.25, 4.0))
+                    trimmed = (trimmed * np.float32(gain)).astype(
+                        np.float32, copy=False
+                    )
+            return AudioBuffer._from_trusted(
+                np.ascontiguousarray(trimmed, dtype=np.float32)
             )
-        w = win if blk_len == block_size else np.hanning(blk_len).astype(np.float32)
-        out_acc[:, s0:s1] += shifted * w[np.newaxis, :]
-        win_acc[s0:s1] += w
 
-    # Ensure boundary samples (where Hann window hits 0) stay clean
-    safe_win = np.where(win_acc > 1e-5, win_acc, 1.0)
-    out_acc /= safe_win[np.newaxis, :]
-    if win_acc[0] <= 1e-5:
-        out_acc[:, 0] = buf.data[:, 0]
-    if win_acc[-1] <= 1e-5:
-        out_acc[:, -1] = buf.data[:, -1]
-    return AudioBuffer._from_trusted(out_acc.astype(np.float32, copy=False))
+    # Short-buffer (<256 samples) or Rubber Band error fallback
+    return pitch_shift_buffer(
+        buf,
+        float(np.mean(curve)),
+        formant_shift=formant_shift,
+        warp_mode=mode,
+    ).pad_or_trim(n)

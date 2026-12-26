@@ -558,26 +558,27 @@ class HelterskelterFX(_CallableFX):
 
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
-        drive = float(self.drive)
-        chaos = float(self.chaos)
+        drive_scale = np.float32(float(self.drive) * (1.0 + 2.5 * float(self.chaos)))
+        cross_amt = np.float32(0.35 * float(self.chaos))
+        three = np.float32(3.0)
+        out_scale = np.float32(1.25)
 
         def _chaos_nl(x_in: np.ndarray) -> np.ndarray:
-            x = x_in.astype(np.float64) * drive
-            folded = np.sin(x * (1.0 + 2.5 * chaos))
-            cross = np.vstack(
-                [
-                    folded[0] + 0.35 * chaos * np.tanh(folded[1] * 3.0),
-                    folded[1] - 0.35 * chaos * np.tanh(folded[0] * 3.0),
-                ]
-            )
-            return np.tanh(cross * 1.25).astype(np.float32)
+            folded = np.sin(x_in * drive_scale)
+            out = np.empty_like(folded)
+            out[:, 0] = folded[:, 0] + cross_amt * np.tanh(folded[:, 1] * three)
+            out[:, 1] = folded[:, 1] - cross_amt * np.tanh(folded[:, 0] * three)
+            out *= out_scale
+            np.tanh(out, out=out)
+            return out
 
         wet = oversampled_process(
             dry,
             _chaos_nl,
             oversample=self.oversample,
             sample_rate=sr,
-            frames_first=False,
+            frames_first=True,
+            chunk_size=65536,
         )
         wet = _one_pole_lowpass(wet, self.tone_hz, sr)
         return _blend(dry, wet, self.mix)
@@ -652,19 +653,19 @@ class NamFX(_CallableFX):
                 )
             raw = json.loads(path.read_text(encoding="utf-8"))
             w1 = np.asarray(
-                raw.get("w1", [[1.2], [-0.9], [1.8], [0.6]]), dtype=np.float64
+                raw.get("w1", [[1.2], [-0.9], [1.8], [0.6]]), dtype=np.float32
             )
-            b1 = np.asarray(raw.get("b1", [0.1, -0.1, 0.2, 0.0]), dtype=np.float64)
-            w2 = np.asarray(raw.get("w2", [0.4, -0.3, 0.35, 0.25]), dtype=np.float64)
-            b2 = np.asarray(raw.get("b2", [0.0]), dtype=np.float64)
+            b1 = np.asarray(raw.get("b1", [0.1, -0.1, 0.2, 0.0]), dtype=np.float32)
+            w2 = np.asarray(raw.get("w2", [0.4, -0.3, 0.35, 0.25]), dtype=np.float32)
+            b2 = np.asarray(raw.get("b2", [0.0]), dtype=np.float32)
             return w1.reshape(-1), b1.reshape(-1), w2.reshape(-1), b2.reshape(-1)
         cfg = _NAM_FACTORY_MODELS[self.model]
         g = float(cfg["pre_gain"])
         asym = float(cfg["asym"])
-        w1 = np.array([g * 0.7, g * 1.15, -g * 0.85, g * 1.6], dtype=np.float64)
-        b1 = np.array([asym, -asym * 0.5, asym * 0.8, 0.0], dtype=np.float64)
-        w2 = np.array([0.38, 0.32, -0.28, 0.24], dtype=np.float64)
-        b2 = np.array([0.0], dtype=np.float64)
+        w1 = np.array([g * 0.7, g * 1.15, -g * 0.85, g * 1.6], dtype=np.float32)
+        b1 = np.array([asym, -asym * 0.5, asym * 0.8, 0.0], dtype=np.float32)
+        w2 = np.array([0.38, 0.32, -0.28, 0.24], dtype=np.float32)
+        b2 = np.array([0.0], dtype=np.float32)
         return w1, b1, w2, b2
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
@@ -677,19 +678,24 @@ class NamFX(_CallableFX):
         sr = buf.sample_rate
         w1, b1, w2, b2 = self._load_mlp_weights()
         h_size = min(w1.size, b1.size, w2.size)
-        w1, b1, w2 = w1[:h_size], b1[:h_size], w2[:h_size]
-        b2_0 = float(b2[0])
-        drive = float(self.drive)
+        w1_s = [np.float32(w1[i]) for i in range(h_size)]
+        b1_s = [np.float32(b1[i]) for i in range(h_size)]
+        w2_s = [np.float32(w2[i]) for i in range(h_size)]
+        b2_0 = np.float32(b2[0])
+        drive = np.float32(self.drive)
 
         def _mlp_nl(x_in: np.ndarray) -> np.ndarray:
-            x = x_in.astype(np.float64) * drive
-            hidden = np.tanh(
-                x[:, :, np.newaxis] * w1[np.newaxis, np.newaxis, :]
-                + b1[np.newaxis, np.newaxis, :]
-            )
-            return np.tanh(
-                np.sum(hidden * w2[np.newaxis, np.newaxis, :], axis=-1) + b2_0
-            ).astype(np.float32)
+            x = x_in * drive
+            acc = np.full(x.shape, b2_0, dtype=np.float32)
+            tmp = np.empty_like(x)
+            for i in range(h_size):
+                np.multiply(x, w1_s[i], out=tmp)
+                tmp += b1_s[i]
+                np.tanh(tmp, out=tmp)
+                tmp *= w2_s[i]
+                acc += tmp
+            np.tanh(acc, out=acc)
+            return acc
 
         amp = oversampled_process(
             dry,
@@ -697,6 +703,7 @@ class NamFX(_CallableFX):
             oversample=self.oversample,
             sample_rate=sr,
             frames_first=True,
+            chunk_size=65536,
         )
         amp_f = _one_pole_highpass(amp, 35.0, sr)
         # 3-band passive tone stack
@@ -816,18 +823,22 @@ class PrimefoldFX(_CallableFX):
 
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
-        drive = float(self.drive)
-        bias = float(self.symmetry * 0.25)
-        folds = float(self.folds)
+        drive = np.float32(self.drive)
+        bias = np.float32(self.symmetry * 0.25)
+        k1 = np.float32(math.pi * 0.5 * float(self.folds))
+        k2 = np.float32(math.pi * (3.0 / 5.0) * float(self.folds))
+        k3 = np.float32(math.pi * (5.0 / 7.0) * float(self.folds))
+        w_a = np.float32(0.55)
+        w_b = np.float32(0.30)
+        w_c = np.float32(0.15)
+        g_out = np.float32(1.15)
 
         def _fold_nl(x_in: np.ndarray) -> np.ndarray:
-            x = x_in.astype(np.float64) * drive + bias
-            y = (
-                0.55 * np.sin(x * math.pi * 0.5 * folds)
-                + 0.30 * np.sin(x * math.pi * (3.0 / 5.0) * folds)
-                + 0.15 * np.sin(x * math.pi * (5.0 / 7.0) * folds)
-            )
-            return np.tanh(y * 1.15).astype(np.float32)
+            x = x_in * drive + bias
+            y = w_a * np.sin(x * k1) + w_b * np.sin(x * k2) + w_c * np.sin(x * k3)
+            y *= g_out
+            np.tanh(y, out=y)
+            return y
 
         wet = oversampled_process(
             dry,
@@ -835,6 +846,7 @@ class PrimefoldFX(_CallableFX):
             oversample=self.oversample,
             sample_rate=sr,
             frames_first=True,
+            chunk_size=65536,
         )
         return _blend(dry, wet, self.mix)
 

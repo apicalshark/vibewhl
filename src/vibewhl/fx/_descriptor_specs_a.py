@@ -237,7 +237,7 @@ _BUILTIN_STAGE_SPECS_A: tuple[dict[str, Any], ...] = (
         "category": "pitch",
         "tags": ("pitch", "formant"),
         "description": "Pitch shifter in semitones with optional formant preservation and algorithm selection.",
-        "stream_safe": True,
+        "stream_safe": False,
     },
     {
         "name": "de_esser",

@@ -230,8 +230,8 @@ def _build_chain_from_specs(specs: list[FXStageSpec], preset_name: str) -> FXCha
                 f"Unknown or disallowed FXChain stage '{stage_type}' in preset '{preset_name}'. "
                 f"Supported stages: {valid}"
             )
-        method = getattr(chain, stage_type, None)
-        if not callable(method):
+        desc = FX_STAGE_REGISTRY[stage_type]
+        if desc.dispatch_mode == "studio_fx":
             from vibewhl.fx._studio_registry import load_studio_fx_class
 
             studio_cls = load_studio_fx_class(stage_type)
@@ -254,6 +254,7 @@ def _build_chain_from_specs(specs: list[FXStageSpec], preset_name: str) -> FXCha
                 if "stage_mix" not in studio_params:
                     slot.mix = float(stage.mix)
             continue
+        method = getattr(chain, stage_type)
         if (
             stage_type == "effect_rack"
             and isinstance(stage.params, Mapping)

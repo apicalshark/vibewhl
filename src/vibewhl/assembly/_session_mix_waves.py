@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, cast
 
@@ -35,7 +37,6 @@ _FAUST_FX_MODULES = frozenset(
         "vibewhl.fx.reverb",
         "vibewhl.fx.studio_reverb",
         "vibewhl.fx.routing",
-        "vibewhl.fx._builders_core",
     }
 )
 
@@ -88,26 +89,51 @@ def execute_wave_jobs(
     executor: Any,
     max_workers: int,
 ) -> tuple[dict[tuple[str, str], Any], Any]:
-    """Run worker-safe wave jobs concurrently, then run main-thread-only jobs on the caller thread."""
+    """Run worker-safe wave jobs concurrently with main-thread-only jobs on the caller thread."""
     from vibewhl.core.faust_util import wave_execution_guard
 
     results: dict[tuple[str, str], Any] = {}
-    if len(worker_jobs) > 1:
+    can_parallel = (
+        bool(worker_jobs)
+        and max_workers > 1
+        and (len(worker_jobs) > 1 or bool(main_jobs))
+    )
+    if can_parallel:
         ensure_dawdreamer_on_main_thread()
         if executor is None:
             executor = ThreadPoolExecutor(max_workers=max_workers)
+        worker_cap = max(1, max_workers - 1) if main_jobs else max_workers
+        sem = threading.Semaphore(worker_cap) if len(worker_jobs) > worker_cap else None
+
+        def _run_capped(jfn: Any, jargs: tuple[Any, ...]) -> Any:
+            if sem is None:
+                return jfn(*jargs)
+            with sem:
+                return jfn(*jargs)
+
         with single_threaded_blas_guard(), wave_execution_guard():
             futs = [
-                (jkey, executor.submit(jfn, *jargs))
+                (jkey, executor.submit(_run_capped, jfn, tuple(jargs)))
                 for jkey, (jfn, *jargs) in worker_jobs
             ]
+            try:
+                for jkey, (jfn, *jargs) in main_jobs:
+                    results[jkey] = jfn(*jargs)
+            except BaseException:
+                for _, fut in futs:
+                    fut.cancel()
+                for _, fut in futs:
+                    if not fut.cancelled():
+                        with contextlib.suppress(Exception):
+                            fut.result()
+                raise
             for jkey, fut in futs:
                 results[jkey] = fut.result()
     else:
         for jkey, (jfn, *jargs) in worker_jobs:
             results[jkey] = jfn(*jargs)
-    for jkey, (jfn, *jargs) in main_jobs:
-        results[jkey] = jfn(*jargs)
+        for jkey, (jfn, *jargs) in main_jobs:
+            results[jkey] = jfn(*jargs)
     return results, executor
 
 

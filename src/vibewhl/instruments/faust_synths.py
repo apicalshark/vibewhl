@@ -1694,6 +1694,59 @@ def _has_non_identity_effect(dsp_code: str) -> bool:
     return expr not in ("_,_", "(_,_)")
 
 
+def _stream_downsample_add(
+    src_os: np.ndarray,
+    render_sr: int,
+    target_sr: int,
+    out_1x: np.ndarray,
+    dst_start_1x: int,
+    *,
+    os_factor: int,
+    block_peaks: np.ndarray | None = None,
+    chunk_frames: int = 65536,
+) -> None:
+    """Stream-downsample a `(2, N_os)` float32 span via `soxr.ResampleStream` and accumulate into `out_1x`."""
+    n_os = src_os.shape[1]
+    if n_os <= 0:
+        return
+    total_1x = out_1x.shape[1]
+    if dst_start_1x >= total_1x:
+        return
+
+    if block_peaks is not None and block_peaks.size > 0:
+        blk_os = 4096 * os_factor
+        n_blks = block_peaks.shape[0]
+        pos = 0
+        while pos < n_os:
+            b_idx = (dst_start_1x + (pos // os_factor)) // 4096
+            if b_idx >= n_blks:
+                break
+            b_end_1x = (b_idx + 1) * 4096 - dst_start_1x
+            next_pos = min(n_os, max(pos + blk_os, b_end_1x * os_factor))
+            seg = src_os[:, pos:next_pos]
+            if seg.size:
+                block_peaks[b_idx] += np.float32(np.max(np.abs(seg)))
+            pos = next_pos
+
+    rs = soxr.ResampleStream(
+        render_sr, target_sr, num_channels=2, dtype=np.float32, quality="HQ"
+    )
+    w = 0
+    for s in range(0, n_os, chunk_frames):
+        s_end = min(n_os, s + chunk_frames)
+        y = rs.resample_chunk(
+            np.ascontiguousarray(src_os[:, s:s_end].T, dtype=np.float32),
+            last=(s_end >= n_os),
+        )
+        if y.shape[0] > 0:
+            dst_pos = dst_start_1x + w
+            if dst_pos >= total_1x:
+                break
+            take = min(y.shape[0], total_1x - dst_pos)
+            out_1x[:, dst_pos : dst_pos + take] += y[:take].T
+            w += take
+
+
 def _build_pitch_bend_curve_sr(
     pitch_bends: Sequence[PitchBendEvent] | None,
     tl: Timeline,
@@ -2156,6 +2209,10 @@ class Synth(ExpressiveInstrumentMixin):
         allow_missing_auto: bool = False,
         matched_auto_keys: set[str] | None = None,
         available_param_names: set[str] | None = None,
+        out: np.ndarray | None = None,
+        down_out: np.ndarray | None = None,
+        cc_gain_curves: tuple[np.ndarray | None, np.ndarray | None] = (None, None),
+        block_peaks: np.ndarray | None = None,
     ) -> np.ndarray:
         """Render notes across monophonic voice lanes for exact microtonal/slide/bend/pan accuracy."""
         from vibewhl.core.faust_util import acquire_faust_engine
@@ -2203,15 +2260,25 @@ class Synth(ExpressiveInstrumentMixin):
             lane_free_s[chosen] = s_off + release_margin_s
             last_lane_idx = chosen
 
-        pb_semis = _build_pitch_bend_curve_sr(
-            pitch_bends, tl, render_samples, render_sr
-        )
-        pb_ratio = np.power(2.0, pb_semis.astype(np.float64) / 12.0)
+        pb_ratio: np.ndarray | None = None
+        if pitch_bends:
+            pb_semis = _build_pitch_bend_curve_sr(
+                pitch_bends, tl, render_samples, render_sr
+            )
+            pb_ratio = np.power(
+                np.float32(2.0), pb_semis.astype(np.float32) / np.float32(12.0)
+            )
 
         block_size = self.EXPRESSIVE_BLOCK_SIZE * os_factor
-        out = np.zeros((2, render_samples), dtype=np.float32)
+        if down_out is not None:
+            result_buf = down_out
+        elif out is not None:
+            result_buf = out
+        else:
+            out = np.zeros((2, render_samples), dtype=np.float32)
+            result_buf = out
         if not lanes:
-            return out
+            return result_buf
 
         with acquire_faust_engine(
             self.dsp_code,
@@ -2298,6 +2365,12 @@ class Synth(ExpressiveInstrumentMixin):
                     i1 = max(i0 + 1, min(render_samples, round(s_off * render_sr)))
                     span_s0 = (i0 // block_size) * block_size
                     span_s1 = min(render_samples, max(i1, i1 + release_margin_samples))
+                    if down_out is not None and os_factor > 1:
+                        rem_os = (span_s1 - span_s0) % os_factor
+                        if rem_os != 0:
+                            span_s1 = min(
+                                render_samples, span_s1 + (os_factor - rem_os)
+                            )
                     if spans and span_s0 <= spans[-1][1]:
                         prev_s0, prev_s1, prev_entries = spans[-1]
                         prev_entries.append(entry)
@@ -2376,7 +2449,7 @@ class Synth(ExpressiveInstrumentMixin):
                         span_notes[0][0].fine_pitch_cents,
                         tuning,
                     )
-                    freq_arr = np.full(span_len, first_hz, dtype=np.float64)
+                    freq_arr = np.full(span_len, first_hz, dtype=np.float32)
                     gate_arr = np.zeros(span_len, dtype=np.float32)
                     gain_arr = np.full(
                         span_len,
@@ -2432,10 +2505,13 @@ class Synth(ExpressiveInstrumentMixin):
                                 else min(i1 - i0, slide_samples_default)
                             )
                             glide_len = max(1, glide_len)
-                            t_ramp = np.linspace(0.0, 1.0, glide_len, dtype=np.float64)
-                            glide_hz = prev_hz * np.power(
-                                target_hz / max(1e-3, prev_hz), t_ramp
-                            )
+                            t_ramp = np.linspace(0.0, 1.0, glide_len, dtype=np.float32)
+                            glide_hz = (
+                                np.float32(prev_hz)
+                                * np.power(
+                                    np.float32(target_hz / max(1e-3, prev_hz)), t_ramp
+                                )
+                            ).astype(np.float32, copy=False)
                             freq_arr[i0 : i0 + glide_len] = glide_hz
                             if i0 + glide_len < next_i0:
                                 freq_arr[i0 + glide_len : next_i0] = target_hz
@@ -2476,7 +2552,10 @@ class Synth(ExpressiveInstrumentMixin):
                                 expr_ys = [float(c) for _, c in sorted_pitch]
                                 seg_idx = np.arange(i0, i1, dtype=np.float64)
                                 cents_curve = np.interp(seg_idx, expr_xs, expr_ys)
-                                freq_arr[i0:i1] *= np.power(2.0, cents_curve / 1200.0)
+                                freq_arr[i0:i1] *= np.power(
+                                    np.float32(2.0),
+                                    (cents_curve / 1200.0).astype(np.float32),
+                                )
                             if note.expression.pressure:
                                 sorted_pres = sorted(
                                     note.expression.pressure, key=lambda pt: pt[0]
@@ -2602,12 +2681,16 @@ class Synth(ExpressiveInstrumentMixin):
                         prev_end_idx = max(i1, gate_end)
 
                     # Apply continuous pitch bend curve across this active span
-                    if pitch_bends:
+                    if pb_ratio is not None:
                         freq_arr *= pb_ratio[span_s0:span_s1]
 
-                    freq_final = np.clip(freq_arr, freq_min, freq_max).astype(
-                        np.float32
+                    np.clip(
+                        freq_arr,
+                        np.float32(freq_min),
+                        np.float32(freq_max),
+                        out=freq_arr,
                     )
+                    freq_final = freq_arr
                     prepared_spans.append(
                         (
                             span_s0,
@@ -2712,9 +2795,26 @@ class Synth(ExpressiveInstrumentMixin):
                         span_audio[0] *= np.cos(angle) * s2
                         span_audio[1] *= np.sin(angle) * s2
 
-                    out[:, span_s0:span_s1] += span_audio
+                    cc11_curve, cc7_curve = cc_gain_curves
+                    if cc11_curve is not None:
+                        span_audio *= cc11_curve[np.newaxis, span_s0:span_s1]
+                    if cc7_curve is not None:
+                        span_audio *= cc7_curve[np.newaxis, span_s0:span_s1]
 
-        return out
+                    if down_out is not None and os_factor > 1:
+                        _stream_downsample_add(
+                            span_audio,
+                            render_sr,
+                            SAMPLE_RATE,
+                            down_out,
+                            span_s0 // os_factor,
+                            os_factor=os_factor,
+                            block_peaks=block_peaks,
+                        )
+                    elif out is not None:
+                        out[:, span_s0:span_s1] += span_audio
+
+        return result_buf
 
     def _apply_global_faust_effect(
         self,
@@ -2732,8 +2832,17 @@ class Synth(ExpressiveInstrumentMixin):
         available_param_names: set[str],
         voice_descs_inspected: bool,
         voice_dsp: str,
+        downsample_to_samples: int | None = None,
+        peak_tracker: list[float] | None = None,
     ) -> np.ndarray:
-        """Apply the DSP's global `effect` once to the summed voice mix, with full param automation."""
+        """Apply the DSP's global `effect` once to the summed voice mix, with full param automation.
+
+        When ``downsample_to_samples`` is provided and ``render_sr > SAMPLE_RATE``,
+        processes long buffers in overlap-save chunks (with a 1.5 s warm-up halo so
+        reverb/delay tails carry cleanly across chunk boundaries) and streams each
+        completed chunk through a stateful ``soxr.ResampleStream`` directly into the
+        final 48 kHz stereo ``float32`` output buffer.
+        """
         from vibewhl.core.faust_util import acquire_faust_engine
 
         fx_dsp = _rewrite_dsp_for_effect(self.dsp_code)
@@ -2747,7 +2856,6 @@ class Synth(ExpressiveInstrumentMixin):
         ) as pooled_fx:
             fx_engine = pooled_fx.engine
             fx_proc = pooled_fx.processor
-            pb_proc = pooled_fx.set_playback_data("summed_voices", summed_audio)
 
             fx_descs = list(pooled_fx.params_desc)
             if self.params and fx_descs:
@@ -2806,12 +2914,79 @@ class Synth(ExpressiveInstrumentMixin):
                             f"Synth '{self.preset}' has no Faust hslider parameter '{key}'. "
                             f"Available: {available}"
                         )
+
+            os_factor = max(1, render_sr // SAMPLE_RATE)
+            chunk_os = 131072 * os_factor
+            use_stream_down = (
+                downsample_to_samples is not None and render_sr > SAMPLE_RATE
+            )
+
+            if use_stream_down and downsample_to_samples is not None:
+                out_1x = np.zeros((2, downsample_to_samples), dtype=np.float32)
+                rs = soxr.ResampleStream(
+                    render_sr,
+                    SAMPLE_RATE,
+                    num_channels=2,
+                    dtype=np.float32,
+                    quality="HQ",
+                )
+                write_pos = 0
+                pre_peak = 0.0
+                halo_os = round(1.5 * render_sr) if render_samples > chunk_os else 0
+                c0 = 0
+                while c0 < render_samples:
+                    c1 = min(render_samples, c0 + chunk_os)
+                    h0 = max(0, c0 - halo_os)
+                    seg_len = c1 - h0
+                    pb_proc = pooled_fx.set_playback_data(
+                        "summed_voices", summed_audio[:, h0:c1]
+                    )
+                    for target_name, arr in fx_auto_map.items():
+                        fx_proc.set_automation(target_name, arr[h0:c1])
+                    fx_engine.load_graph([(pb_proc, []), (fx_proc, ["summed_voices"])])
+                    fx_engine.render(seg_len / float(render_sr))
+                    fx_seg = fx_engine.get_audio().astype(np.float32, copy=False)
+                    trim_start = c0 - h0
+                    trim_end = c1 - h0
+                    if fx_seg.shape[1] < trim_end:
+                        valid = np.zeros((2, c1 - c0), dtype=np.float32)
+                        avail = max(0, fx_seg.shape[1] - trim_start)
+                        if avail > 0:
+                            valid[:, :avail] = fx_seg[
+                                :, trim_start : trim_start + avail
+                            ]
+                    else:
+                        valid = fx_seg[:, trim_start:trim_end]
+                    if valid.size:
+                        seg_peak = float(np.max(np.abs(valid)))
+                        pre_peak = max(pre_peak, seg_peak)
+                    is_last = c1 >= render_samples
+                    # Feed in 65536-frame sub-blocks to keep transpose memory tiny
+                    sub_step = 65536
+                    n_valid = valid.shape[1]
+                    for s in range(0, n_valid, sub_step):
+                        s_end = min(n_valid, s + sub_step)
+                        sub_last = is_last and (s_end >= n_valid)
+                        y = rs.resample_chunk(
+                            np.ascontiguousarray(valid[:, s:s_end].T, dtype=np.float32),
+                            last=sub_last,
+                        )
+                        if y.shape[0] > 0 and write_pos < downsample_to_samples:
+                            take = min(y.shape[0], downsample_to_samples - write_pos)
+                            out_1x[:, write_pos : write_pos + take] = y[:take].T
+                            write_pos += take
+                    c0 = c1
+                if peak_tracker is not None:
+                    peak_tracker[0] = max(peak_tracker[0], pre_peak)
+                return out_1x
+
+            pb_proc = pooled_fx.set_playback_data("summed_voices", summed_audio)
             for target_name, arr in fx_auto_map.items():
                 fx_proc.set_automation(target_name, arr)
 
             fx_engine.load_graph([(pb_proc, []), (fx_proc, ["summed_voices"])])
             fx_engine.render(total_sec)
-            fx_audio = fx_engine.get_audio().astype(np.float32)
+            fx_audio = fx_engine.get_audio().astype(np.float32, copy=False)
         if fx_audio.shape[1] < render_samples:
             pad = np.zeros((2, render_samples - fx_audio.shape[1]), dtype=np.float32)
             return np.concatenate([fx_audio, pad], axis=1)
@@ -2995,7 +3170,21 @@ class Synth(ExpressiveInstrumentMixin):
         used_expressive = False
         voice_descs_inspected = False
 
-        mixed_render = np.zeros((2, render_samples), dtype=np.float32)
+        stream_direct_1x = (not run_global_fx) and (os_factor > 1)
+        mixed_out: np.ndarray | None = (
+            np.zeros((2, total_samples), dtype=np.float32) if stream_direct_1x else None
+        )
+        mixed_render: np.ndarray | None = (
+            None
+            if stream_direct_1x
+            else np.zeros((2, render_samples), dtype=np.float32)
+        )
+        block_peaks: np.ndarray | None = (
+            np.zeros((total_samples + 4095) // 4096, dtype=np.float32)
+            if stream_direct_1x
+            else None
+        )
+        pre_peak_box = [0.0]
 
         for ch in channels_present:
             ch_notes = [n for n in notes if int(n.channel) == ch] if notes else []
@@ -3004,12 +3193,27 @@ class Synth(ExpressiveInstrumentMixin):
             sustain_downs_s = ch_sustain_downs[ch]
             sustain_ups_s = ch_sustain_ups[ch]
 
+            cc11_curve: np.ndarray | None = None
+            cc7_curve: np.ndarray | None = None
+            if ch_cc:
+                if any(c.controller == 11 for c in ch_cc):
+                    from vibewhl.core.catalog import parse_faust_hsliders
+
+                    if "cc11" not in parse_faust_hsliders(voice_poly_dsp):
+                        cc11_curve = _build_cc_curve_sr(
+                            ch_cc, 11, 127, tl, render_samples, render_sr
+                        )
+                if any(c.controller == 7 for c in ch_cc):
+                    cc7_curve = _build_cc_curve_sr(
+                        ch_cc, 7, 100, tl, render_samples, render_sr
+                    )
+
             if ch_notes and (
                 use_mono_lanes_for_high_sr
                 or self._needs_expressive_lanes(ch_notes, ch_pb, tuning)
             ):
                 used_expressive = True
-                audio = self._render_expressive_lanes(
+                self._render_expressive_lanes(
                     ch_notes,
                     tl=tl,
                     total_sec=total_sec,
@@ -3029,6 +3233,10 @@ class Synth(ExpressiveInstrumentMixin):
                     available_param_names=available_param_names
                     if run_global_fx
                     else None,
+                    out=mixed_render,
+                    down_out=mixed_out,
+                    cc_gain_curves=(cc11_curve, cc7_curve),
+                    block_peaks=block_peaks,
                 )
             else:
                 from vibewhl.core.faust_util import acquire_faust_engine
@@ -3108,36 +3316,30 @@ class Synth(ExpressiveInstrumentMixin):
 
                     engine.load_graph([(proc, [])])
                     engine.render(total_sec)
-                    audio = engine.get_audio().astype(np.float32)
+                    audio = engine.get_audio().astype(np.float32, copy=False)
 
-            if audio.shape[1] < render_samples:
-                pad = np.zeros((2, render_samples - audio.shape[1]), dtype=np.float32)
-                ch_data = np.concatenate([audio, pad], axis=1)
-            else:
-                ch_data = audio[:, :render_samples].copy()
-
-            # Apply channel-scoped CC11 Expression and CC7 Channel Volume before mixing.
-            # Skip post-render CC11 scaling when the DSP already exposes a `cc11` slider
-            # (e.g. routed inside a modulation matrix) so CC11 is not double-applied.
-            if ch_cc:
-                if any(c.controller == 11 for c in ch_cc):
-                    from vibewhl.core.catalog import parse_faust_hsliders
-
-                    if "cc11" not in parse_faust_hsliders(voice_poly_dsp):
-                        cc11 = _build_cc_curve_sr(
-                            ch_cc, 11, 127, tl, render_samples, render_sr
+                take_n = min(audio.shape[1], render_samples)
+                if take_n > 0:
+                    ch_view = audio[:, :take_n]
+                    if cc11_curve is not None:
+                        ch_view = ch_view * cc11_curve[np.newaxis, :take_n]
+                    if cc7_curve is not None:
+                        ch_view = ch_view * cc7_curve[np.newaxis, :take_n]
+                    if stream_direct_1x and mixed_out is not None:
+                        _stream_downsample_add(
+                            ch_view,
+                            render_sr,
+                            SAMPLE_RATE,
+                            mixed_out,
+                            0,
+                            os_factor=os_factor,
+                            block_peaks=block_peaks,
                         )
-                        ch_data *= cc11[np.newaxis, :]
-                if any(c.controller == 7 for c in ch_cc):
-                    cc7 = _build_cc_curve_sr(
-                        ch_cc, 7, 100, tl, render_samples, render_sr
-                    )
-                    ch_data *= cc7[np.newaxis, :]
-
-            mixed_render += ch_data
+                    elif mixed_render is not None:
+                        mixed_render[:, :take_n] += ch_view
 
         # Apply global Faust `effect` once to the summed mix across all channels
-        if run_global_fx:
+        if run_global_fx and mixed_render is not None:
             fx_block = (
                 self.EXPRESSIVE_BLOCK_SIZE
                 if used_expressive
@@ -3150,28 +3352,50 @@ class Synth(ExpressiveInstrumentMixin):
             )
             if available_param_names:
                 voice_descs_inspected = True
-            mixed_render = self._apply_global_faust_effect(
-                mixed_render,
-                tl=tl,
-                total_sec=total_sec,
-                total_samples=total_samples,
-                render_sr=render_sr,
-                render_samples=render_samples,
-                block_size=fx_block,
-                cc_events=fx_cc,
-                param_automation=param_automation,
-                matched_auto_keys=matched_auto_keys,
-                available_param_names=available_param_names,
-                voice_descs_inspected=voice_descs_inspected,
-                voice_dsp=voice_poly_dsp,
-            )
+            if os_factor > 1:
+                mixed_out = self._apply_global_faust_effect(
+                    mixed_render,
+                    tl=tl,
+                    total_sec=total_sec,
+                    total_samples=total_samples,
+                    render_sr=render_sr,
+                    render_samples=render_samples,
+                    block_size=fx_block,
+                    cc_events=fx_cc,
+                    param_automation=param_automation,
+                    matched_auto_keys=matched_auto_keys,
+                    available_param_names=available_param_names,
+                    voice_descs_inspected=voice_descs_inspected,
+                    voice_dsp=voice_poly_dsp,
+                    downsample_to_samples=total_samples,
+                    peak_tracker=pre_peak_box,
+                )
+                mixed_render = None
+            else:
+                mixed_out = self._apply_global_faust_effect(
+                    mixed_render,
+                    tl=tl,
+                    total_sec=total_sec,
+                    total_samples=total_samples,
+                    render_sr=render_sr,
+                    render_samples=render_samples,
+                    block_size=fx_block,
+                    cc_events=fx_cc,
+                    param_automation=param_automation,
+                    matched_auto_keys=matched_auto_keys,
+                    available_param_names=available_param_names,
+                    voice_descs_inspected=voice_descs_inspected,
+                    voice_dsp=voice_poly_dsp,
+                )
+        elif mixed_out is None:
+            assert mixed_render is not None
+            mixed_out = mixed_render
 
         if os_factor > 1:
-            pre_peak = float(np.max(np.abs(mixed_render))) if mixed_render.size else 0.0
-            down = soxr.resample(
-                mixed_render.T, render_sr, SAMPLE_RATE, quality="HQ"
-            ).astype(np.float32)
-            mixed_out = np.ascontiguousarray(down.T, dtype=np.float32)
+            if block_peaks is not None and block_peaks.size:
+                pre_peak = float(np.max(block_peaks))
+            else:
+                pre_peak = pre_peak_box[0]
             if (
                 pre_peak <= 1.0
                 and mixed_out.size
@@ -3188,8 +3412,6 @@ class Synth(ExpressiveInstrumentMixin):
                     * (knee + headroom * np.tanh((abs_x - knee) / headroom)),
                     mixed_out,
                 ).astype(np.float32)
-        else:
-            mixed_out = mixed_render
 
         out_buf = AudioBuffer(mixed_out).pad_or_trim(total_samples)
         if self.preset in SYNTH_PRESETS and out_buf.num_samples >= 64:

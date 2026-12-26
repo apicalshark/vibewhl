@@ -1056,6 +1056,7 @@ def test_build_preview_session_dataclass_field_parity() -> None:
         pan=0.25,
         width=0.8,
         phase_invert=True,
+        mute=True,
     )
     session.add_track(
         "lead",
@@ -1065,6 +1066,7 @@ def test_build_preview_session_dataclass_field_parity() -> None:
         pan=-0.3,
         width=1.2,
         phase_invert=True,
+        mute=True,
         fx=track_fx,
         midi_fx=midi_fx,
         bus="sub",
@@ -1112,7 +1114,6 @@ def test_build_preview_session_dataclass_field_parity() -> None:
         "volume_automation",
         "pan_automation",
         "width_automation",
-        "mute",
         "solo",
         "modulations",
         "clips",
@@ -1131,7 +1132,6 @@ def test_build_preview_session_dataclass_field_parity() -> None:
         "volume_automation",
         "pan_automation",
         "width_automation",
-        "mute",
         "solo",
         "output_bus",
         "modulations",
@@ -1161,3 +1161,98 @@ def test_build_preview_session_dataclass_field_parity() -> None:
         assert getattr(win, f.name) == getattr(session, f.name), (
             f"Session.{f.name} was not preserved in preview clone"
         )
+
+
+def test_preview_preserves_muted_ghost_sidechain_and_prefixed_routes(
+    tmp_path: Path,
+) -> None:
+    """Muted ghost SidechainRoute triggers (including prefixed names) stay silent while ducking target."""
+    tl = Timeline(bpm=120.0)
+    dur = tl.bars_to_seconds(2.0)
+    # Ghost trigger is a loud high-frequency tone; bass is a lower-frequency steady tone.
+    ghost_kick = _sine_buf(880.0, dur, amp=0.8)
+    bass = _sine_buf(110.0, dur, amp=0.5)
+
+    session = Session(bpm=120.0, bars=2.0)
+    session.playlist.sections.add_section("part2", 4.0, 4.0)
+    session.add_track("ghost", ghost_kick, mute=True)
+    session.add_track("bass", bass)
+    session.add_sidechain(
+        target="track:bass",
+        trigger="post_fx:ghost",
+        threshold_db=-24.0,
+        ratio=8.0,
+        attack_ms=2.0,
+        release_ms=40.0,
+    )
+
+    ref = session.render(tmp_path / "ref", bypass_mastering=True)
+    s0 = tl.beats_to_samples(4.0)
+    s1 = tl.beats_to_samples(8.0)
+    ref_slice = ref.mix.data[:, s0:s1]
+
+    # Full-mix section preview must match full render (ghost stays muted, bass stays ducked).
+    prev_full = session.render_preview(section="part2", preroll_beats=4.0)
+    assert np.allclose(prev_full.audio.data, ref_slice, atol=1e-3)
+    # Verify bass was actually ducked below un-ducked 0.5 peak.
+    assert float(np.max(np.abs(prev_full.audio.data))) < 0.35
+
+    # Subset preview of bass alone must also pull in muted ghost trigger without unmuting it.
+    prev_sub = session.render_preview(
+        section="part2", preroll_beats=4.0, tracks=["bass"]
+    )
+    assert np.allclose(prev_sub.audio.data, ref_slice, atol=1e-3)
+
+
+def test_preview_retains_track_targeted_sidechain_only_send_and_muted_env_follower(
+    tmp_path: Path,
+) -> None:
+    """Windowed previews retain track-targeted sidechain_only sends and muted EnvelopeFollower triggers."""
+    from vibewhl.assembly._session_models import SendRoute
+    from vibewhl.core.modulation import EnvelopeFollower
+
+    tl = Timeline(bpm=120.0)
+    dur = tl.bars_to_seconds(2.0)
+    trig = _sine_buf(440.0, dur, amp=0.8)
+    pad = _sine_buf(220.0, dur, amp=0.4)
+
+    # 1. Track-targeted sidechain_only send from a muted ghost track into an FX compressor.
+    s_sc = Session(bpm=120.0, bars=2.0)
+    s_sc.add_track(
+        "ghost_key",
+        trig,
+        mute=True,
+        sends=[SendRoute(target="pad", gain_db=0.0, sidechain_only=True)],
+    )
+    s_sc.add_track(
+        "pad",
+        pad,
+        fx=FXChain().sidechain_duck(threshold_db=-24.0, ratio=8.0, release_ms=40.0),
+    )
+
+    ref_sc = s_sc.render(tmp_path / "ref_sc", bypass_mastering=True)
+    s0, s1 = tl.beats_to_samples(4.0), tl.beats_to_samples(8.0)
+    prev_sc_full = s_sc.render_preview(bars=(1, 2), preroll_beats=4.0)
+    prev_sc_sub = s_sc.render_preview(bars=(1, 2), preroll_beats=4.0, tracks=["pad"])
+    assert np.allclose(prev_sc_full.audio.data, ref_sc.mix.data[:, s0:s1], atol=1e-3)
+    assert np.allclose(prev_sc_sub.audio.data, ref_sc.mix.data[:, s0:s1], atol=1e-3)
+    assert float(np.max(np.abs(prev_sc_sub.audio.data))) < 0.30
+
+    # 2. Muted EnvelopeFollower trigger driving track fader_db.
+    s_env = Session(bpm=120.0, bars=2.0)
+    s_env.add_track("ghost_env", trig, mute=True)
+    s_env.add_track("pad", pad)
+    s_env.add_modulation(
+        "track:pad.fader_db",
+        EnvelopeFollower(attack_ms=5.0, release_ms=40.0),
+        depth=-12.0,
+        trigger="ghost_env",
+    )
+
+    ref_env = s_env.render(tmp_path / "ref_env", bypass_mastering=True)
+    prev_env_full = s_env.render_preview(bars=(1, 2), preroll_beats=4.0)
+    prev_env_sub = s_env.render_preview(bars=(1, 2), preroll_beats=4.0, tracks=["pad"])
+    assert np.allclose(prev_env_full.audio.data, ref_env.mix.data[:, s0:s1], atol=1e-3)
+    assert np.allclose(prev_env_sub.audio.data, ref_env.mix.data[:, s0:s1], atol=1e-3)
+    # Pad should be attenuated by the envelope follower without ghost_env leaking in.
+    assert float(np.max(np.abs(prev_env_sub.audio.data))) < 0.30

@@ -1,5 +1,6 @@
 """Session mixin: _SessionPreviewWindowMixin."""
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
@@ -8,6 +9,8 @@ import numpy as np
 
 from vibewhl.assembly._session_models import (
     ModulationRoute,
+    SendRoute,
+    SidechainRoute,
     _normalize_sends,
 )
 from vibewhl.core.automation import (
@@ -33,6 +36,66 @@ def _is_dynamic_modulator(mod: Any) -> bool:
     if isinstance(mod, MacroKnob):
         return True
     return any(modulator_context_needs(mod))
+
+
+_SIDECHAIN_PREFIX_RE = re.compile(
+    r"^(track|bus|aux|pre_fx|post_fx):(.*)$", flags=re.IGNORECASE
+)
+
+
+def _normalize_preview_sidechain_ref(raw: str) -> tuple[str | None, str]:
+    """Strip ``track:``/``bus:``/``aux:``/``pre_fx:``/``post_fx:`` prefix into ``(kind_hint, name)``."""
+    text = str(raw).strip()
+    m = _SIDECHAIN_PREFIX_RE.match(text)
+    if m:
+        tag = m.group(1).lower()
+        name = m.group(2).strip()
+        kind = "bus" if tag in ("bus", "aux") else "track"
+        return kind, name
+    return None, text
+
+
+def _preview_sidechain_ref_in_sets(
+    raw: str, needed_tracks: set[str], needed_buses: set[str]
+) -> bool:
+    """Return True if a (possibly prefixed) sidechain ref resolves into needed tracks/buses."""
+    kind_hint, name = _normalize_preview_sidechain_ref(raw)
+    if kind_hint == "track":
+        return name in needed_tracks
+    if kind_hint == "bus":
+        return name in needed_buses
+    return name in needed_tracks or name in needed_buses
+
+
+def _filter_preview_sends(
+    sends: Any,
+    needed_tracks: set[str],
+    needed_buses: set[str],
+    *,
+    allow_master: bool = False,
+) -> list[SendRoute]:
+    """Retain active sends targeting needed buses, optional master, or sidechain_only needed tracks."""
+    return [
+        s
+        for s in _normalize_sends(sends).values()
+        if s.target in needed_buses
+        or (allow_master and s.target == "master")
+        or (s.sidechain_only and s.target in needed_tracks)
+    ]
+
+
+def _filter_preview_sidechains(
+    sidechains: Sequence[SidechainRoute],
+    needed_tracks: set[str],
+    needed_buses: set[str],
+) -> list[SidechainRoute]:
+    """Retain SidechainRoutes whose normalized target and trigger are in needed sets."""
+    return [
+        sc
+        for sc in sidechains
+        if _preview_sidechain_ref_in_sets(sc.target, needed_tracks, needed_buses)
+        and _preview_sidechain_ref_in_sets(sc.trigger, needed_tracks, needed_buses)
+    ]
 
 
 from vibewhl.core.timeline import Timeline
@@ -178,7 +241,7 @@ class _SessionPreviewWindowMixin(_SessionMixinHost):
 
         # Collect sends driven by modulation/automation routes as well as static sends.
         mod_sends: dict[tuple[str, str], set[str]] = {}
-        env_triggers: dict[tuple[str, str], set[str]] = {}
+        env_triggers: dict[tuple[str, str], set[tuple[str, str]]] = {}
         for ctx_kind, ctx_owner, route in mod_entries:
             if not route.enabled:
                 continue
@@ -202,9 +265,21 @@ class _SessionPreviewWindowMixin(_SessionMixinHost):
                     route.trigger, trigger_tap=route.trigger_tap
                 )
                 if trig_kind in ("pre_fx", "post_fx") and trig_name in self.tracks:
-                    env_triggers.setdefault((okind, owner), set()).add(trig_name)
+                    env_triggers.setdefault((okind, owner), set()).add(
+                        ("track", trig_name)
+                    )
+                elif trig_kind == "bus" and trig_name in self.buses:
+                    env_triggers.setdefault((okind, owner), set()).add(
+                        ("bus", trig_name)
+                    )
                 elif route.trigger in self.tracks:
-                    env_triggers.setdefault((okind, owner), set()).add(route.trigger)
+                    env_triggers.setdefault((okind, owner), set()).add(
+                        ("track", route.trigger)
+                    )
+                elif route.trigger in self.buses:
+                    env_triggers.setdefault((okind, owner), set()).add(
+                        ("bus", route.trigger)
+                    )
 
         # 1. Reachable audible buses from audible_tracks.
         audible_buses = set()
@@ -301,54 +376,69 @@ class _SessionPreviewWindowMixin(_SessionMixinHost):
         while changed:
             changed = False
             for route in self.sidechains:
-                if route.target in needed_tracks or route.target in needed_buses:
+                if _preview_sidechain_ref_in_sets(
+                    route.target, needed_tracks, needed_buses
+                ):
+                    trig_hint, trig_name = _normalize_preview_sidechain_ref(
+                        route.trigger
+                    )
                     if (
-                        route.trigger in self.tracks
-                        and not self.tracks[route.trigger].mute
-                        and route.trigger not in needed_tracks
+                        trig_hint in (None, "track")
+                        and trig_name in self.tracks
+                        and trig_name not in needed_tracks
                     ):
-                        needed_tracks.add(route.trigger)
+                        needed_tracks.add(trig_name)
                         changed = True
                     if (
-                        route.trigger in self.buses
-                        and not self.buses[route.trigger].mute
-                        and route.trigger not in needed_buses
+                        trig_hint in (None, "bus")
+                        and trig_name in self.buses
+                        and trig_name not in needed_buses
                     ):
-                        needed_buses.add(route.trigger)
+                        needed_buses.add(trig_name)
                         changed = True
             # Trigger-only buses need their feeding tracks/buses rendered.
             for bname in list(needed_buses):
                 if bname not in audible_buses and _add_feeders_of_bus(bname):
                     changed = True
-            # sidechain_only sends into any needed bus.
+            # sidechain_only sends into any needed track or bus (including muted ghost senders).
             for tname, t in self.tracks.items():
-                if t.mute or tname in needed_tracks:
+                if tname in needed_tracks:
                     continue
                 if any(
-                    s.sidechain_only and s.target in needed_buses
+                    s.sidechain_only
+                    and not s.mute
+                    and (s.target in needed_buses or s.target in needed_tracks)
                     for s in _normalize_sends(t.sends).values()
                 ):
                     needed_tracks.add(tname)
                     changed = True
             for bname, b in self.buses.items():
-                if b.mute or bname in needed_buses:
+                if bname in needed_buses:
                     continue
                 if any(
-                    s.sidechain_only and s.target in needed_buses
+                    s.sidechain_only
+                    and not s.mute
+                    and (s.target in needed_buses or s.target in needed_tracks)
                     for s in _normalize_sends(b.sends).values()
                 ):
                     needed_buses.add(bname)
                     changed = True
-            # EnvelopeFollower track triggers for any needed track/bus.
+            # EnvelopeFollower track/bus triggers for any needed track/bus (including muted triggers).
             for tname in list(needed_tracks):
-                for trig in env_triggers.get(("track", tname), ()):
-                    if not self.tracks[trig].mute and trig not in needed_tracks:
+                for tkind, trig in env_triggers.get(("track", tname), ()):
+                    if tkind == "track" and trig not in needed_tracks:
                         needed_tracks.add(trig)
                         changed = True
+                    elif tkind == "bus" and trig not in needed_buses:
+                        needed_buses.add(trig)
+                        changed = True
             for bname in list(needed_buses):
-                for trig in env_triggers.get(("bus", bname), ()):
-                    if not self.tracks[trig].mute and trig not in needed_tracks:
+                for tkind, trig in env_triggers.get(("bus", bname), ()):
+                    if tkind == "track" and trig not in needed_tracks:
                         needed_tracks.add(trig)
+                        changed = True
+                    elif tkind == "bus" and trig not in needed_buses:
+                        needed_buses.add(trig)
                         changed = True
 
         return audible_tracks, needed_tracks, audible_buses, needed_buses

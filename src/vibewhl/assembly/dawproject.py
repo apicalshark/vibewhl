@@ -8,6 +8,7 @@ hosting, and zero proprietary binary parsers.
 from __future__ import annotations
 
 import copy
+import io
 import json
 import math
 import re
@@ -3150,31 +3151,35 @@ def export_dawproject(
 
     metadata_el = _build_metadata_xml(session, metadata)
 
-    # Package ZIP archive using AudioBuffer.save_wav for all embedded WAV assets
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_root = Path(tmpdir)
-        with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("metadata.xml", _xml_to_bytes(metadata_el))
-            zf.writestr("project.xml", _xml_to_bytes(project_el))
-            if include_vibewhl_sidecar:
-                sidecar_bytes, sidecar_media = _build_vibewhl_sidecar_bundle(
-                    session, report=report
+    # Package ZIP archive directly in memory via AudioBuffer.save_wav_file (zero temp WAV files)
+    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("metadata.xml", _xml_to_bytes(metadata_el))
+        zf.writestr("project.xml", _xml_to_bytes(project_el))
+        if include_vibewhl_sidecar:
+            sidecar_bytes, sidecar_media = _build_vibewhl_sidecar_bundle(
+                session, report=report
+            )
+            zf.writestr(_VIBEWHL_SIDECAR_PATH, sidecar_bytes)
+            for media_rel, media_buf in sidecar_media:
+                wav_io = io.BytesIO()
+                media_buf.save_wav_file(
+                    wav_io, subtype="FLOAT", name=Path(media_rel).name
                 )
-                zf.writestr(_VIBEWHL_SIDECAR_PATH, sidecar_bytes)
-                for media_rel, media_buf in sidecar_media:
-                    local_media = tmp_root / Path(media_rel).name
-                    media_buf.save_wav(local_media, subtype="FLOAT")
-                    zf.write(
-                        local_media,
-                        arcname=media_rel,
-                        compress_type=zipfile.ZIP_STORED,
-                    )
-                report.add_converted(f"sidecar:{_VIBEWHL_SIDECAR_PATH}")
-            for arc_path, buf in audio_entries:
-                local_wav = tmp_root / Path(arc_path).name
-                subtype = "FLOAT" if buf.peak_dbfs() > 0.0 else "PCM_24"
-                buf.save_wav(local_wav, subtype=subtype)
-                zf.write(local_wav, arcname=arc_path, compress_type=zipfile.ZIP_STORED)
+                zf.writestr(
+                    media_rel,
+                    wav_io.getvalue(),
+                    compress_type=zipfile.ZIP_STORED,
+                )
+            report.add_converted(f"sidecar:{_VIBEWHL_SIDECAR_PATH}")
+        for arc_path, buf in audio_entries:
+            subtype = "FLOAT" if buf.peak_dbfs() > 0.0 else "PCM_24"
+            wav_io = io.BytesIO()
+            buf.save_wav_file(wav_io, subtype=subtype, name=Path(arc_path).name)
+            zf.writestr(
+                arc_path,
+                wav_io.getvalue(),
+                compress_type=zipfile.ZIP_STORED,
+            )
 
     return report
 
@@ -4009,522 +4014,495 @@ def import_dawproject(
         # <Arrangement>: Clips, Automation, Markers
         max_beat = 0.0
         cumulative_audio_samples = 0
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_root = Path(tmpdir)
-            extracted_audio_cache: dict[str, AudioBuffer] = {}
+        extracted_audio_cache: dict[str, AudioBuffer] = {}
 
-            def _load_embedded_audio(
-                file_el: ET.Element, context: str
-            ) -> AudioBuffer | None:
-                nonlocal cumulative_audio_samples
-                if _parse_bool(file_el.attrib.get("external"), False):
-                    report.add_dropped(
-                        "audio",
-                        context,
-                        f"External audio file reference '{file_el.attrib.get('path', '')}' rejected for security.",
-                    )
-                    return None
-                raw_path = file_el.attrib.get("path", "")
-                try:
-                    norm_path = _validate_zip_member_path(raw_path)
-                except ValueError as exc:
-                    raise ParameterValidationError(
-                        f"Unsafe audio file reference in project.xml ({context}): {exc}"
-                    ) from exc
-                if norm_path in extracted_audio_cache:
-                    return extracted_audio_cache[norm_path]
-                if norm_path not in validated_members:
-                    report.add_dropped(
-                        "audio",
-                        context,
-                        f"Referenced audio file '{norm_path}' not found in .dawproject archive.",
-                    )
-                    return None
-                remaining_samples = _MAX_AUDIO_TOTAL_SAMPLES - cumulative_audio_samples
-                if remaining_samples <= 0:
-                    raise ParameterValidationError(
-                        f"Archive '{archive_path}' cumulative decoded audio exceeds "
-                        f"maximum allowed limit ({_MAX_AUDIO_TOTAL_SAMPLES} samples at "
-                        f"{SAMPLE_RATE} Hz)."
-                    )
-                per_clip_limit = min(_MAX_AUDIO_CLIP_SAMPLES, remaining_samples)
-                local_path = tmp_root / f"audio_{len(extracted_audio_cache)}.wav"
-                local_path.write_bytes(_safe_read(norm_path))
-                buf = AudioBuffer.load_wav(local_path, max_samples=per_clip_limit)
-                cumulative_audio_samples += buf.num_samples
-                if cumulative_audio_samples > _MAX_AUDIO_TOTAL_SAMPLES:
-                    raise ParameterValidationError(
-                        f"Archive '{archive_path}' cumulative decoded audio exceeds "
-                        f"maximum allowed limit ({_MAX_AUDIO_TOTAL_SAMPLES} samples at "
-                        f"{SAMPLE_RATE} Hz)."
-                    )
-                extracted_audio_cache[norm_path] = buf
-                return buf
-
-            def _import_clip(
-                clip_el: ET.Element,
-                track_name: str,
-                inherited_unit: str | None,
-            ) -> None:
-                nonlocal max_beat
-                unit = inherited_unit or "beats"
-                start_raw = max(0.0, _parse_float(clip_el.attrib.get("time"), 0.0))
-                start_beat = _time_to_beats(
-                    start_raw, unit, tl, context=f"Clip({track_name}).time"
+        def _load_embedded_audio(
+            file_el: ET.Element, context: str
+        ) -> AudioBuffer | None:
+            nonlocal cumulative_audio_samples
+            if _parse_bool(file_el.attrib.get("external"), False):
+                report.add_dropped(
+                    "audio",
+                    context,
+                    f"External audio file reference '{file_el.attrib.get('path', '')}' rejected for security.",
                 )
-                dur_attr = clip_el.attrib.get("duration")
-                dur_beats: float | None = None
-                if dur_attr is not None:
-                    d_raw = _parse_float(dur_attr, 0.0)
-                    if d_raw > 0.0:
-                        if unit == "seconds":
-                            _validate_seconds_bound(
-                                d_raw, f"Clip({track_name}).duration"
-                            )
-                            _validate_seconds_bound(
-                                start_raw + d_raw, f"Clip({track_name}).end"
-                            )
-                            end_beat = _validate_beat_bound(
-                                tl.seconds_to_beats(start_raw + d_raw),
-                                f"Clip({track_name}).end",
-                            )
-                            dur_beats = max(1e-4, end_beat - start_beat)
-                        else:
-                            dur_beats = _validate_beat_bound(
-                                d_raw, f"Clip({track_name}).duration"
-                            )
-                            _validate_beat_bound(
-                                start_beat + dur_beats, f"Clip({track_name}).end"
-                            )
-                mute = not _parse_bool(clip_el.attrib.get("enable"), True)
-                content_unit = clip_el.attrib.get("contentTimeUnit") or "beats"
-                clip_name = clip_el.attrib.get("name", track_name)
+                return None
+            raw_path = file_el.attrib.get("path", "")
+            try:
+                norm_path = _validate_zip_member_path(raw_path)
+            except ValueError as exc:
+                raise ParameterValidationError(
+                    f"Unsafe audio file reference in project.xml ({context}): {exc}"
+                ) from exc
+            if norm_path in extracted_audio_cache:
+                return extracted_audio_cache[norm_path]
+            if norm_path not in validated_members:
+                report.add_dropped(
+                    "audio",
+                    context,
+                    f"Referenced audio file '{norm_path}' not found in .dawproject archive.",
+                )
+                return None
+            remaining_samples = _MAX_AUDIO_TOTAL_SAMPLES - cumulative_audio_samples
+            if remaining_samples <= 0:
+                raise ParameterValidationError(
+                    f"Archive '{archive_path}' cumulative decoded audio exceeds "
+                    f"maximum allowed limit ({_MAX_AUDIO_TOTAL_SAMPLES} samples at "
+                    f"{SAMPLE_RATE} Hz)."
+                )
+            per_clip_limit = min(_MAX_AUDIO_CLIP_SAMPLES, remaining_samples)
+            buf = AudioBuffer.load_wav_bytes(
+                _safe_read(norm_path),
+                max_samples=per_clip_limit,
+                name=Path(norm_path).name,
+            )
+            cumulative_audio_samples += buf.num_samples
+            if cumulative_audio_samples > _MAX_AUDIO_TOTAL_SAMPLES:
+                raise ParameterValidationError(
+                    f"Archive '{archive_path}' cumulative decoded audio exceeds "
+                    f"maximum allowed limit ({_MAX_AUDIO_TOTAL_SAMPLES} samples at "
+                    f"{SAMPLE_RATE} Hz)."
+                )
+            extracted_audio_cache[norm_path] = buf
+            return buf
 
-                children = list(clip_el)
-                if not children:
-                    return
-                child = children[0]
-
-                if child.tag in ("Notes", "Lanes"):
-                    notes, ccs, bends = _parse_notes_and_expressions(
-                        child, content_unit, tl
-                    )
-                    if not notes and not ccs and not bends:
-                        return
-                    play_start_attr = clip_el.attrib.get("playStart")
-                    play_stop_attr = clip_el.attrib.get("playStop")
-                    offset_beats = 0.0
-                    eff_len_beats = dur_beats
-                    if play_start_attr is not None:
-                        ps_raw = max(0.0, _parse_float(play_start_attr, 0.0))
-                        offset_beats = _time_to_beats(
-                            ps_raw,
-                            content_unit,
-                            tl,
-                            context=f"Clip({clip_name}).playStart",
+        def _import_clip(
+            clip_el: ET.Element,
+            track_name: str,
+            inherited_unit: str | None,
+        ) -> None:
+            nonlocal max_beat
+            unit = inherited_unit or "beats"
+            start_raw = max(0.0, _parse_float(clip_el.attrib.get("time"), 0.0))
+            start_beat = _time_to_beats(
+                start_raw, unit, tl, context=f"Clip({track_name}).time"
+            )
+            dur_attr = clip_el.attrib.get("duration")
+            dur_beats: float | None = None
+            if dur_attr is not None:
+                d_raw = _parse_float(dur_attr, 0.0)
+                if d_raw > 0.0:
+                    if unit == "seconds":
+                        _validate_seconds_bound(d_raw, f"Clip({track_name}).duration")
+                        _validate_seconds_bound(
+                            start_raw + d_raw, f"Clip({track_name}).end"
                         )
-                    if play_stop_attr is not None:
-                        pe_raw = max(0.0, _parse_float(play_stop_attr, 0.0))
-                        pe_beats = _time_to_beats(
-                            pe_raw,
-                            content_unit,
-                            tl,
-                            context=f"Clip({clip_name}).playStop",
+                        end_beat = _validate_beat_bound(
+                            tl.seconds_to_beats(start_raw + d_raw),
+                            f"Clip({track_name}).end",
                         )
-                        if pe_beats > offset_beats:
-                            eff_len_beats = pe_beats - offset_beats
-                    pat_len: float | None = None
-                    if offset_beats <= 0.0 and play_stop_attr is None:
-                        pat_len = dur_beats
-                    pat = Pattern(
-                        notes=notes,
-                        cc_events=ccs,
-                        pitch_bends=bends,
-                        name=clip_name,
-                        length_beats=pat_len,
-                    )
-                    pclip = PatternClip(
-                        pattern=pat,
-                        start_beat=start_beat,
-                        offset_beats=offset_beats,
-                        length_beats=eff_len_beats,
-                        mute=mute,
-                    )
-                    _validate_beat_bound(
-                        pclip.end_beat, f"PatternClip({track_name}).end"
-                    )
-                    session.tracks[track_name].clips.append(pclip)
-                    session.playlist.clips_by_track[track_name].append(pclip)
-                    max_beat = max(max_beat, pclip.end_beat)
-                    report.add_converted(f"midi_clip:{track_name}@{start_beat}")
-                elif child.tag in ("Audio", "Warps"):
-                    warp_markers: list[tuple[float, float]] | None = None
-                    beat_warp_markers: list[tuple[float, float]] | None = None
-                    follow_tempo = False
-                    if child.tag == "Warps":
-                        audio_el = child.find("Audio")
-                        warps = child.findall("Warp")
-                        warp_time_unit = child.attrib.get("timeUnit", "seconds")
-                        warp_content_unit = child.attrib.get(
-                            "contentTimeUnit", "seconds"
-                        )
-                        parsed_warps: list[tuple[float, float]] = []
-                        for w in warps:
-                            c_time = _parse_float(w.attrib.get("contentTime"), 0.0)
-                            d_time = _parse_float(w.attrib.get("time"), 0.0)
-                            if warp_content_unit == "beats":
-                                c_time = tl.beats_to_seconds(c_time)
-                            d_sec = (
-                                tl.beats_to_seconds(d_time)
-                                if warp_time_unit == "beats"
-                                else d_time
-                            )
-                            if (
-                                c_time < 0.0
-                                or d_time < 0.0
-                                or c_time > _MAX_WARP_SECONDS
-                                or d_sec > _MAX_WARP_SECONDS
-                            ):
-                                raise ParameterValidationError(
-                                    f"Warp marker ({c_time}s -> {d_time}) in clip "
-                                    f"'{clip_name}' exceeds maximum allowed warp duration "
-                                    f"({_MAX_WARP_SECONDS}s)."
-                                )
-                            parsed_warps.append((c_time, d_time))
-                        if len(parsed_warps) >= 2:
-                            if warp_time_unit == "beats":
-                                beat_warp_markers = parsed_warps
-                                follow_tempo = True
-                            else:
-                                warp_markers = parsed_warps
+                        dur_beats = max(1e-4, end_beat - start_beat)
                     else:
-                        audio_el = child
-                    if audio_el is None:
-                        return
-                    file_el = audio_el.find("File")
-                    if file_el is None:
-                        return
-                    buf = _load_embedded_audio(file_el, f"{track_name}:{clip_name}")
-                    if buf is None:
-                        return
-
-                    play_start = max(
-                        0.0, _parse_float(clip_el.attrib.get("playStart"), 0.0)
-                    )
-                    _validate_seconds_bound(play_start, f"Clip({clip_name}).playStart")
-                    play_stop_attr = clip_el.attrib.get("playStop")
-                    play_stop: float | None = None
-                    if play_stop_attr is not None:
-                        cand_stop = _parse_float(play_stop_attr, buf.duration_seconds)
-                        _validate_seconds_bound(
-                            max(0.0, cand_stop), f"Clip({clip_name}).playStop"
+                        dur_beats = _validate_beat_bound(
+                            d_raw, f"Clip({track_name}).duration"
                         )
-                        if cand_stop > play_start:
-                            play_stop = cand_stop
-
-                    fade_unit = clip_el.attrib.get("fadeTimeUnit", "seconds")
-                    fin_raw = max(
-                        0.0, _parse_float(clip_el.attrib.get("fadeInTime"), 0.0)
-                    )
-                    fout_raw = max(
-                        0.0, _parse_float(clip_el.attrib.get("fadeOutTime"), 0.0)
-                    )
-                    if fade_unit == "beats":
-                        _validate_beat_bound(fin_raw, f"Clip({clip_name}).fadeInTime")
-                        _validate_beat_bound(fout_raw, f"Clip({clip_name}).fadeOutTime")
-                        fin_ms = tl.beats_to_seconds(fin_raw) * 1000.0
-                        fout_ms = tl.beats_to_seconds(fout_raw) * 1000.0
-                    else:
-                        _validate_seconds_bound(
-                            fin_raw, f"Clip({clip_name}).fadeInTime"
+                        _validate_beat_bound(
+                            start_beat + dur_beats, f"Clip({track_name}).end"
                         )
-                        _validate_seconds_bound(
-                            fout_raw, f"Clip({clip_name}).fadeOutTime"
-                        )
-                        fin_ms = fin_raw * 1000.0
-                        fout_ms = fout_raw * 1000.0
+            mute = not _parse_bool(clip_el.attrib.get("enable"), True)
+            content_unit = clip_el.attrib.get("contentTimeUnit") or "beats"
+            clip_name = clip_el.attrib.get("name", track_name)
 
-                    loop_start_attr = clip_el.attrib.get("loopStart")
-                    loop_end_attr = clip_el.attrib.get("loopEnd")
-                    loop_enabled = False
-                    loop_start_beats: float | None = None
-                    loop_end_beats: float | None = None
-                    if loop_start_attr is not None or loop_end_attr is not None:
-                        ls_raw = max(
-                            0.0,
-                            _parse_float(loop_start_attr, play_start)
-                            if loop_start_attr is not None
-                            else play_start,
-                        )
-                        le_default = (
-                            play_stop if play_stop is not None else buf.duration_seconds
-                        )
-                        le_raw = max(
-                            0.0,
-                            _parse_float(loop_end_attr, le_default)
-                            if loop_end_attr is not None
-                            else le_default,
-                        )
-                        if content_unit == "beats":
-                            _validate_beat_bound(ls_raw, f"Clip({clip_name}).loopStart")
-                            _validate_beat_bound(le_raw, f"Clip({clip_name}).loopEnd")
-                            if le_raw > ls_raw:
-                                loop_enabled = True
-                                loop_start_beats = ls_raw
-                                loop_end_beats = le_raw
-                        else:
-                            _validate_seconds_bound(
-                                ls_raw, f"Clip({clip_name}).loopStart"
-                            )
-                            _validate_seconds_bound(
-                                le_raw, f"Clip({clip_name}).loopEnd"
-                            )
-                            if le_raw > ls_raw:
-                                loop_enabled = True
-                                c_start_sec = tl.beats_to_seconds(start_beat)
-                                ls_rel = max(0.0, ls_raw - play_start)
-                                le_rel = max(ls_rel, le_raw - play_start)
-                                loop_start_beats = max(
-                                    0.0,
-                                    tl.seconds_to_beats(c_start_sec + ls_rel)
-                                    - start_beat,
-                                )
-                                loop_end_beats = max(
-                                    loop_start_beats,
-                                    tl.seconds_to_beats(c_start_sec + le_rel)
-                                    - start_beat,
-                                )
+            children = list(clip_el)
+            if not children:
+                return
+            child = children[0]
 
-                    aclip = AudioClip(
-                        source=buf,
-                        start_beat=start_beat,
-                        trim_start_sec=play_start,
-                        trim_end_sec=play_stop,
-                        fade_in_ms=fin_ms,
-                        fade_out_ms=fout_ms,
-                        mute=mute,
-                        length_beats=dur_beats,
-                        loop=loop_enabled,
-                        loop_start_beats=loop_start_beats,
-                        loop_end_beats=loop_end_beats,
-                        warp_markers=warp_markers,
-                        beat_warp_markers=beat_warp_markers,
-                        follow_tempo=follow_tempo,
-                    )
-                    clip_end_beat = _validate_beat_bound(
-                        aclip.end_beat_for(tl), f"AudioClip({clip_name}).end"
-                    )
-                    session.tracks[track_name].clips.append(aclip)
-                    session.playlist.clips_by_track[track_name].append(aclip)
-                    max_beat = max(max_beat, clip_end_beat)
-                    report.add_converted(f"audio_clip:{track_name}@{start_beat}")
-
-            def _import_points_lane(
-                pts_el: ET.Element, inherited_unit: str | None
-            ) -> None:
-                nonlocal max_beat
-                from vibewhl.assembly._session_models import ModulationRoute
-
-                target_el = pts_el.find("Target")
-                if target_el is None:
+            if child.tag in ("Notes", "Lanes"):
+                notes, ccs, bends = _parse_notes_and_expressions(
+                    child, content_unit, tl
+                )
+                if not notes and not ccs and not bends:
                     return
-                param_ref = target_el.attrib.get("parameter")
-                if not param_ref or param_ref not in param_id_to_meta:
-                    report.add_dropped(
-                        "automation",
-                        f"Points(parameter={param_ref})",
-                        "Automation lane targets an unmapped parameter.",
+                play_start_attr = clip_el.attrib.get("playStart")
+                play_stop_attr = clip_el.attrib.get("playStop")
+                offset_beats = 0.0
+                eff_len_beats = dur_beats
+                if play_start_attr is not None:
+                    ps_raw = max(0.0, _parse_float(play_start_attr, 0.0))
+                    offset_beats = _time_to_beats(
+                        ps_raw,
+                        content_unit,
+                        tl,
+                        context=f"Clip({clip_name}).playStart",
                     )
-                    return
-                kind, owner_name, ptype, p_unit, p_min, p_max, extra = param_id_to_meta[
-                    param_ref
-                ]
-                lane_unit = pts_el.attrib.get("timeUnit") or inherited_unit or "beats"
-                val_unit = pts_el.attrib.get("unit") or p_unit
-
-                points: list[AutomationPoint] = []
-                interps: set[str] = set()
-                for bp in pts_el.findall("BoolPoint"):
-                    t_raw = max(0.0, _parse_float(bp.attrib.get("time"), 0.0))
-                    beat = _time_to_beats(t_raw, lane_unit, tl)
-                    bval = 1.0 if _parse_bool(bp.attrib.get("value"), False) else 0.0
-                    points.append(AutomationPoint(beat=beat, value=bval, curve="step"))
-                    interps.add("hold")
-                    max_beat = max(max_beat, beat)
-
-                for rp in pts_el.findall("RealPoint"):
-                    t_raw = max(0.0, _parse_float(rp.attrib.get("time"), 0.0))
-                    beat = _time_to_beats(t_raw, lane_unit, tl)
-                    v_raw = _parse_float(rp.attrib.get("value"), 0.0)
-                    if ptype in ("volume", "send"):
-                        val = _volume_to_db(v_raw, val_unit)
-                    elif ptype == "pan":
-                        val = _normalized_to_pan(v_raw, val_unit, p_min, p_max)
-                    elif ptype == "mute":
-                        val = 1.0 if v_raw >= 0.5 else 0.0
-                    elif ptype == "fx":
-                        _st_idx, pname = extra
+                if play_stop_attr is not None:
+                    pe_raw = max(0.0, _parse_float(play_stop_attr, 0.0))
+                    pe_beats = _time_to_beats(
+                        pe_raw,
+                        content_unit,
+                        tl,
+                        context=f"Clip({clip_name}).playStop",
+                    )
+                    if pe_beats > offset_beats:
+                        eff_len_beats = pe_beats - offset_beats
+                pat_len: float | None = None
+                if offset_beats <= 0.0 and play_stop_attr is None:
+                    pat_len = dur_beats
+                pat = Pattern(
+                    notes=notes,
+                    cc_events=ccs,
+                    pitch_bends=bends,
+                    name=clip_name,
+                    length_beats=pat_len,
+                )
+                pclip = PatternClip(
+                    pattern=pat,
+                    start_beat=start_beat,
+                    offset_beats=offset_beats,
+                    length_beats=eff_len_beats,
+                    mute=mute,
+                )
+                _validate_beat_bound(pclip.end_beat, f"PatternClip({track_name}).end")
+                session.tracks[track_name].clips.append(pclip)
+                session.playlist.clips_by_track[track_name].append(pclip)
+                max_beat = max(max_beat, pclip.end_beat)
+                report.add_converted(f"midi_clip:{track_name}@{start_beat}")
+            elif child.tag in ("Audio", "Warps"):
+                warp_markers: list[tuple[float, float]] | None = None
+                beat_warp_markers: list[tuple[float, float]] | None = None
+                follow_tempo = False
+                if child.tag == "Warps":
+                    audio_el = child.find("Audio")
+                    warps = child.findall("Warp")
+                    warp_time_unit = child.attrib.get("timeUnit", "seconds")
+                    warp_content_unit = child.attrib.get("contentTimeUnit", "seconds")
+                    parsed_warps: list[tuple[float, float]] = []
+                    for w in warps:
+                        c_time = _parse_float(w.attrib.get("contentTime"), 0.0)
+                        d_time = _parse_float(w.attrib.get("time"), 0.0)
+                        if warp_content_unit == "beats":
+                            c_time = tl.beats_to_seconds(c_time)
+                        d_sec = (
+                            tl.beats_to_seconds(d_time)
+                            if warp_time_unit == "beats"
+                            else d_time
+                        )
                         if (
-                            pname in ("attack_ms", "release_ms")
-                            and val_unit == "seconds"
+                            c_time < 0.0
+                            or d_time < 0.0
+                            or c_time > _MAX_WARP_SECONDS
+                            or d_sec > _MAX_WARP_SECONDS
                         ):
-                            val = v_raw * 1000.0
+                            raise ParameterValidationError(
+                                f"Warp marker ({c_time}s -> {d_time}) in clip "
+                                f"'{clip_name}' exceeds maximum allowed warp duration "
+                                f"({_MAX_WARP_SECONDS}s)."
+                            )
+                        parsed_warps.append((c_time, d_time))
+                    if len(parsed_warps) >= 2:
+                        if warp_time_unit == "beats":
+                            beat_warp_markers = parsed_warps
+                            follow_tempo = True
                         else:
-                            val = v_raw
+                            warp_markers = parsed_warps
+                else:
+                    audio_el = child
+                if audio_el is None:
+                    return
+                file_el = audio_el.find("File")
+                if file_el is None:
+                    return
+                buf = _load_embedded_audio(file_el, f"{track_name}:{clip_name}")
+                if buf is None:
+                    return
+
+                play_start = max(
+                    0.0, _parse_float(clip_el.attrib.get("playStart"), 0.0)
+                )
+                _validate_seconds_bound(play_start, f"Clip({clip_name}).playStart")
+                play_stop_attr = clip_el.attrib.get("playStop")
+                play_stop: float | None = None
+                if play_stop_attr is not None:
+                    cand_stop = _parse_float(play_stop_attr, buf.duration_seconds)
+                    _validate_seconds_bound(
+                        max(0.0, cand_stop), f"Clip({clip_name}).playStop"
+                    )
+                    if cand_stop > play_start:
+                        play_stop = cand_stop
+
+                fade_unit = clip_el.attrib.get("fadeTimeUnit", "seconds")
+                fin_raw = max(0.0, _parse_float(clip_el.attrib.get("fadeInTime"), 0.0))
+                fout_raw = max(
+                    0.0, _parse_float(clip_el.attrib.get("fadeOutTime"), 0.0)
+                )
+                if fade_unit == "beats":
+                    _validate_beat_bound(fin_raw, f"Clip({clip_name}).fadeInTime")
+                    _validate_beat_bound(fout_raw, f"Clip({clip_name}).fadeOutTime")
+                    fin_ms = tl.beats_to_seconds(fin_raw) * 1000.0
+                    fout_ms = tl.beats_to_seconds(fout_raw) * 1000.0
+                else:
+                    _validate_seconds_bound(fin_raw, f"Clip({clip_name}).fadeInTime")
+                    _validate_seconds_bound(fout_raw, f"Clip({clip_name}).fadeOutTime")
+                    fin_ms = fin_raw * 1000.0
+                    fout_ms = fout_raw * 1000.0
+
+                loop_start_attr = clip_el.attrib.get("loopStart")
+                loop_end_attr = clip_el.attrib.get("loopEnd")
+                loop_enabled = False
+                loop_start_beats: float | None = None
+                loop_end_beats: float | None = None
+                if loop_start_attr is not None or loop_end_attr is not None:
+                    ls_raw = max(
+                        0.0,
+                        _parse_float(loop_start_attr, play_start)
+                        if loop_start_attr is not None
+                        else play_start,
+                    )
+                    le_default = (
+                        play_stop if play_stop is not None else buf.duration_seconds
+                    )
+                    le_raw = max(
+                        0.0,
+                        _parse_float(loop_end_attr, le_default)
+                        if loop_end_attr is not None
+                        else le_default,
+                    )
+                    if content_unit == "beats":
+                        _validate_beat_bound(ls_raw, f"Clip({clip_name}).loopStart")
+                        _validate_beat_bound(le_raw, f"Clip({clip_name}).loopEnd")
+                        if le_raw > ls_raw:
+                            loop_enabled = True
+                            loop_start_beats = ls_raw
+                            loop_end_beats = le_raw
+                    else:
+                        _validate_seconds_bound(ls_raw, f"Clip({clip_name}).loopStart")
+                        _validate_seconds_bound(le_raw, f"Clip({clip_name}).loopEnd")
+                        if le_raw > ls_raw:
+                            loop_enabled = True
+                            c_start_sec = tl.beats_to_seconds(start_beat)
+                            ls_rel = max(0.0, ls_raw - play_start)
+                            le_rel = max(ls_rel, le_raw - play_start)
+                            loop_start_beats = max(
+                                0.0,
+                                tl.seconds_to_beats(c_start_sec + ls_rel) - start_beat,
+                            )
+                            loop_end_beats = max(
+                                loop_start_beats,
+                                tl.seconds_to_beats(c_start_sec + le_rel) - start_beat,
+                            )
+
+                aclip = AudioClip(
+                    source=buf,
+                    start_beat=start_beat,
+                    trim_start_sec=play_start,
+                    trim_end_sec=play_stop,
+                    fade_in_ms=fin_ms,
+                    fade_out_ms=fout_ms,
+                    mute=mute,
+                    length_beats=dur_beats,
+                    loop=loop_enabled,
+                    loop_start_beats=loop_start_beats,
+                    loop_end_beats=loop_end_beats,
+                    warp_markers=warp_markers,
+                    beat_warp_markers=beat_warp_markers,
+                    follow_tempo=follow_tempo,
+                )
+                clip_end_beat = _validate_beat_bound(
+                    aclip.end_beat_for(tl), f"AudioClip({clip_name}).end"
+                )
+                session.tracks[track_name].clips.append(aclip)
+                session.playlist.clips_by_track[track_name].append(aclip)
+                max_beat = max(max_beat, clip_end_beat)
+                report.add_converted(f"audio_clip:{track_name}@{start_beat}")
+
+        def _import_points_lane(pts_el: ET.Element, inherited_unit: str | None) -> None:
+            nonlocal max_beat
+            from vibewhl.assembly._session_models import ModulationRoute
+
+            target_el = pts_el.find("Target")
+            if target_el is None:
+                return
+            param_ref = target_el.attrib.get("parameter")
+            if not param_ref or param_ref not in param_id_to_meta:
+                report.add_dropped(
+                    "automation",
+                    f"Points(parameter={param_ref})",
+                    "Automation lane targets an unmapped parameter.",
+                )
+                return
+            kind, owner_name, ptype, p_unit, p_min, p_max, extra = param_id_to_meta[
+                param_ref
+            ]
+            lane_unit = pts_el.attrib.get("timeUnit") or inherited_unit or "beats"
+            val_unit = pts_el.attrib.get("unit") or p_unit
+
+            points: list[AutomationPoint] = []
+            interps: set[str] = set()
+            for bp in pts_el.findall("BoolPoint"):
+                t_raw = max(0.0, _parse_float(bp.attrib.get("time"), 0.0))
+                beat = _time_to_beats(t_raw, lane_unit, tl)
+                bval = 1.0 if _parse_bool(bp.attrib.get("value"), False) else 0.0
+                points.append(AutomationPoint(beat=beat, value=bval, curve="step"))
+                interps.add("hold")
+                max_beat = max(max_beat, beat)
+
+            for rp in pts_el.findall("RealPoint"):
+                t_raw = max(0.0, _parse_float(rp.attrib.get("time"), 0.0))
+                beat = _time_to_beats(t_raw, lane_unit, tl)
+                v_raw = _parse_float(rp.attrib.get("value"), 0.0)
+                if ptype in ("volume", "send"):
+                    val = _volume_to_db(v_raw, val_unit)
+                elif ptype == "pan":
+                    val = _normalized_to_pan(v_raw, val_unit, p_min, p_max)
+                elif ptype == "mute":
+                    val = 1.0 if v_raw >= 0.5 else 0.0
+                elif ptype == "fx":
+                    _st_idx, pname = extra
+                    if pname in ("attack_ms", "release_ms") and val_unit == "seconds":
+                        val = v_raw * 1000.0
                     else:
                         val = v_raw
-                    interp_raw = (
-                        (rp.attrib.get("interpolation") or "linear").strip().lower()
-                    )
-                    pt_curve: Literal["step", "linear"] = (
-                        "step"
-                        if (interp_raw == "hold" or ptype == "mute")
-                        else "linear"
-                    )
-                    points.append(AutomationPoint(beat=beat, value=val, curve=pt_curve))
-                    interps.add("hold" if pt_curve == "step" else interp_raw)
-                    max_beat = max(max_beat, beat)
-
-                if not points:
-                    return
-                points.sort(key=lambda p: p.beat)
-                curve: Literal["step", "linear"] = (
-                    "step" if interps == {"hold"} else "linear"
+                else:
+                    val = v_raw
+                interp_raw = (
+                    (rp.attrib.get("interpolation") or "linear").strip().lower()
                 )
-                lane = AutomationLane(points=points, curve=curve)
-                if ptype == "volume" and kind in ("track", "bus"):
-                    owner_obj: Track | Bus = (
-                        session.tracks[owner_name]
-                        if kind == "track"
-                        else session.buses[owner_name]
-                    )
-                    owner_obj.volume_automation = lane
-                    report.add_converted(f"automation:{owner_name}.volume_automation")
-                elif ptype == "volume" and kind == "master":
-                    session.modulations.append(
-                        ModulationRoute(
-                            target="master.gain_db",
-                            source=lane,
-                            depth=1.0,
-                            mode="replace",
-                        )
-                    )
-                    report.add_converted("automation:master.gain_db")
-                elif ptype == "pan" and kind in ("track", "bus"):
-                    owner_obj = (
-                        session.tracks[owner_name]
-                        if kind == "track"
-                        else session.buses[owner_name]
-                    )
-                    owner_obj.pan_automation = lane
-                    report.add_converted(f"automation:{owner_name}.pan_automation")
-                elif ptype == "mute" and kind in ("track", "bus"):
-                    owner_obj = (
-                        session.tracks[owner_name]
-                        if kind == "track"
-                        else session.buses[owner_name]
-                    )
-                    owner_obj.mute_automation = lane
-                    report.add_converted(f"automation:{owner_name}.mute_automation")
-                elif ptype == "send" and kind in ("track", "bus"):
-                    dest_bus = str(extra)
-                    prefix = (
-                        f"track:{owner_name}"
-                        if kind == "track"
-                        else f"bus:{owner_name}"
-                    )
-                    session.modulations.append(
-                        ModulationRoute(
-                            target=f"{prefix}.send:{dest_bus}",
-                            source=lane,
-                            depth=1.0,
-                            mode="replace",
-                        )
-                    )
-                    report.add_converted(f"automation:{prefix}.send:{dest_bus}")
-                elif ptype == "fx":
-                    st_idx, pname = extra
-                    if kind == "master":
-                        target_str = f"master.fx:{st_idx}.{pname}"
-                    elif kind == "bus":
-                        target_str = f"bus:{owner_name}.fx:{st_idx}.{pname}"
-                    else:
-                        target_str = f"track:{owner_name}.fx:{st_idx}.{pname}"
-                    session.modulations.append(
-                        ModulationRoute(
-                            target=target_str,
-                            source=lane,
-                            depth=1.0,
-                            mode="replace",
-                        )
-                    )
-                    report.add_converted(f"automation:{target_str}")
+                pt_curve: Literal["step", "linear"] = (
+                    "step" if (interp_raw == "hold" or ptype == "mute") else "linear"
+                )
+                points.append(AutomationPoint(beat=beat, value=val, curve=pt_curve))
+                interps.add("hold" if pt_curve == "step" else interp_raw)
+                max_beat = max(max_beat, beat)
 
-            def _walk_lanes(
-                el: ET.Element,
-                inherited_track: str | None,
-                inherited_unit: str | None,
-            ) -> None:
-                nonlocal max_beat
-                unit = el.attrib.get("timeUnit") or inherited_unit or "beats"
-                trk_ref = el.attrib.get("track")
-                cur_track = inherited_track
-                if trk_ref and trk_ref in track_id_to_target:
-                    t_kind, t_name = track_id_to_target[trk_ref]
-                    if t_kind == "track":
-                        cur_track = t_name
-
-                if el.tag == "Lanes":
-                    for child in list(el):
-                        _walk_lanes(child, cur_track, unit)
-                elif el.tag == "Clips":
-                    if cur_track and cur_track in session.tracks:
-                        for clip_el in el.findall("Clip"):
-                            _import_clip(clip_el, cur_track, unit)
-                elif el.tag == "Points":
-                    _import_points_lane(el, unit)
-                elif el.tag == "Notes" and cur_track and cur_track in session.tracks:
-                    notes, ccs, bends = _parse_notes_and_expressions(el, unit, tl)
-                    if notes or ccs or bends:
-                        pat = Pattern(notes=notes, cc_events=ccs, pitch_bends=bends)
-                        pclip = PatternClip(pattern=pat, start_beat=0.0)
-                        session.tracks[cur_track].clips.append(pclip)
-                        session.playlist.clips_by_track[cur_track].append(pclip)
-                        max_beat = max(max_beat, pclip.end_beat)
-
-            if arrangement_el is not None:
-                root_lanes = arrangement_el.find("Lanes")
-                if root_lanes is not None:
-                    _walk_lanes(
-                        root_lanes, None, root_lanes.attrib.get("timeUnit", "beats")
+            if not points:
+                return
+            points.sort(key=lambda p: p.beat)
+            curve: Literal["step", "linear"] = (
+                "step" if interps == {"hold"} else "linear"
+            )
+            lane = AutomationLane(points=points, curve=curve)
+            if ptype == "volume" and kind in ("track", "bus"):
+                owner_obj: Track | Bus = (
+                    session.tracks[owner_name]
+                    if kind == "track"
+                    else session.buses[owner_name]
+                )
+                owner_obj.volume_automation = lane
+                report.add_converted(f"automation:{owner_name}.volume_automation")
+            elif ptype == "volume" and kind == "master":
+                session.modulations.append(
+                    ModulationRoute(
+                        target="master.gain_db",
+                        source=lane,
+                        depth=1.0,
+                        mode="replace",
                     )
+                )
+                report.add_converted("automation:master.gain_db")
+            elif ptype == "pan" and kind in ("track", "bus"):
+                owner_obj = (
+                    session.tracks[owner_name]
+                    if kind == "track"
+                    else session.buses[owner_name]
+                )
+                owner_obj.pan_automation = lane
+                report.add_converted(f"automation:{owner_name}.pan_automation")
+            elif ptype == "mute" and kind in ("track", "bus"):
+                owner_obj = (
+                    session.tracks[owner_name]
+                    if kind == "track"
+                    else session.buses[owner_name]
+                )
+                owner_obj.mute_automation = lane
+                report.add_converted(f"automation:{owner_name}.mute_automation")
+            elif ptype == "send" and kind in ("track", "bus"):
+                dest_bus = str(extra)
+                prefix = (
+                    f"track:{owner_name}" if kind == "track" else f"bus:{owner_name}"
+                )
+                session.modulations.append(
+                    ModulationRoute(
+                        target=f"{prefix}.send:{dest_bus}",
+                        source=lane,
+                        depth=1.0,
+                        mode="replace",
+                    )
+                )
+                report.add_converted(f"automation:{prefix}.send:{dest_bus}")
+            elif ptype == "fx":
+                st_idx, pname = extra
+                if kind == "master":
+                    target_str = f"master.fx:{st_idx}.{pname}"
+                elif kind == "bus":
+                    target_str = f"bus:{owner_name}.fx:{st_idx}.{pname}"
+                else:
+                    target_str = f"track:{owner_name}.fx:{st_idx}.{pname}"
+                session.modulations.append(
+                    ModulationRoute(
+                        target=target_str,
+                        source=lane,
+                        depth=1.0,
+                        mode="replace",
+                    )
+                )
+                report.add_converted(f"automation:{target_str}")
 
-                markers_el = arrangement_el.find("Markers")
-                if markers_el is not None:
-                    m_unit = markers_el.attrib.get("timeUnit", "beats")
-                    raw_markers: list[tuple[float, str]] = []
-                    for m_el in markers_el.findall("Marker"):
-                        m_beat = _time_to_beats(
-                            max(0.0, _parse_float(m_el.attrib.get("time"), 0.0)),
-                            m_unit,
-                            tl,
-                        )
-                        raw_markers.append((m_beat, m_el.attrib.get("name", "Section")))
-                    raw_markers.sort(key=lambda item: item[0])
-                    used_sec_names: set[str] = set()
-                    for idx, (m_beat, m_name) in enumerate(raw_markers):
-                        next_beat = (
-                            raw_markers[idx + 1][0]
-                            if idx + 1 < len(raw_markers)
-                            else max(m_beat + beats_per_bar, max_beat)
-                        )
-                        sec_len = max(0.25, next_beat - m_beat)
-                        sec_name = _unique_name(m_name, used_sec_names)
-                        session.playlist.sections.add_section(
-                            name=sec_name, start_beat=m_beat, length_beats=sec_len
-                        )
-                    if raw_markers:
-                        report.add_converted(f"markers:{len(raw_markers)}")
+        def _walk_lanes(
+            el: ET.Element,
+            inherited_track: str | None,
+            inherited_unit: str | None,
+        ) -> None:
+            nonlocal max_beat
+            unit = el.attrib.get("timeUnit") or inherited_unit or "beats"
+            trk_ref = el.attrib.get("track")
+            cur_track = inherited_track
+            if trk_ref and trk_ref in track_id_to_target:
+                t_kind, t_name = track_id_to_target[trk_ref]
+                if t_kind == "track":
+                    cur_track = t_name
+
+            if el.tag == "Lanes":
+                for child in list(el):
+                    _walk_lanes(child, cur_track, unit)
+            elif el.tag == "Clips":
+                if cur_track and cur_track in session.tracks:
+                    for clip_el in el.findall("Clip"):
+                        _import_clip(clip_el, cur_track, unit)
+            elif el.tag == "Points":
+                _import_points_lane(el, unit)
+            elif el.tag == "Notes" and cur_track and cur_track in session.tracks:
+                notes, ccs, bends = _parse_notes_and_expressions(el, unit, tl)
+                if notes or ccs or bends:
+                    pat = Pattern(notes=notes, cc_events=ccs, pitch_bends=bends)
+                    pclip = PatternClip(pattern=pat, start_beat=0.0)
+                    session.tracks[cur_track].clips.append(pclip)
+                    session.playlist.clips_by_track[cur_track].append(pclip)
+                    max_beat = max(max_beat, pclip.end_beat)
+
+        if arrangement_el is not None:
+            root_lanes = arrangement_el.find("Lanes")
+            if root_lanes is not None:
+                _walk_lanes(
+                    root_lanes, None, root_lanes.attrib.get("timeUnit", "beats")
+                )
+
+            markers_el = arrangement_el.find("Markers")
+            if markers_el is not None:
+                m_unit = markers_el.attrib.get("timeUnit", "beats")
+                raw_markers: list[tuple[float, str]] = []
+                for m_el in markers_el.findall("Marker"):
+                    m_beat = _time_to_beats(
+                        max(0.0, _parse_float(m_el.attrib.get("time"), 0.0)),
+                        m_unit,
+                        tl,
+                    )
+                    raw_markers.append((m_beat, m_el.attrib.get("name", "Section")))
+                raw_markers.sort(key=lambda item: item[0])
+                used_sec_names: set[str] = set()
+                for idx, (m_beat, m_name) in enumerate(raw_markers):
+                    next_beat = (
+                        raw_markers[idx + 1][0]
+                        if idx + 1 < len(raw_markers)
+                        else max(m_beat + beats_per_bar, max_beat)
+                    )
+                    sec_len = max(0.25, next_beat - m_beat)
+                    sec_name = _unique_name(m_name, used_sec_names)
+                    session.playlist.sections.add_section(
+                        name=sec_name, start_beat=m_beat, length_beats=sec_len
+                    )
+                if raw_markers:
+                    report.add_converted(f"markers:{len(raw_markers)}")
 
         # Compute session length in bars from imported content
         for sec in session.playlist.sections.sections:
@@ -4666,187 +4644,194 @@ def import_dawproject(
                         return [_rebase_sidecar_media_paths(v, media_root) for v in obj]
                     return obj
 
-                with tempfile.TemporaryDirectory(
-                    prefix="vibewhl-dawproject-media-"
-                ) as media_tmpdir:
-                    media_root = Path(media_tmpdir).resolve()
-                    for member_name in validated_members:
-                        if member_name.startswith(
-                            _VIBEWHL_MEDIA_PREFIX
-                        ) and not member_name.endswith("/"):
-                            dest = (media_root / member_name).resolve()
-                            if not dest.is_relative_to(media_root):
+                for t_name, tl_data in parsed_sidecar.get("take_lanes", {}).items():
+                    if t_name in session.tracks and isinstance(tl_data, dict):
+                        restored_takes: list[AudioClip | PatternClip] = []
+                        for take_entry in tl_data.get("takes", []):
+                            if not isinstance(take_entry, dict):
                                 continue
-                            dest.parent.mkdir(parents=True, exist_ok=True)
-                            dest.write_bytes(_safe_read(member_name))
-
-                    for t_name, tl_data in parsed_sidecar.get("take_lanes", {}).items():
-                        if t_name in session.tracks and isinstance(tl_data, dict):
-                            restored_takes: list[AudioClip | PatternClip] = []
-                            for take_entry in tl_data.get("takes", []):
-                                if not isinstance(take_entry, dict):
-                                    continue
-                                if take_entry.get("kind") == "midi" and isinstance(
-                                    take_entry.get("pattern"), dict
-                                ):
-                                    p_data = take_entry["pattern"]
-                                    pat = Pattern(
-                                        name=str(p_data.get("name", "")),
-                                        notes=[
-                                            NoteEvent(**n)
-                                            for n in p_data.get("notes", [])
-                                            if isinstance(n, dict)
-                                        ],
-                                        cc_events=[
-                                            CCEvent(**c)
-                                            for c in p_data.get("cc_events", [])
-                                            if isinstance(c, dict)
-                                        ],
-                                        pitch_bends=[
-                                            PitchBendEvent(**pb)
-                                            for pb in p_data.get("pitch_bends", [])
-                                            if isinstance(pb, dict)
-                                        ],
-                                        length_beats=None
-                                        if p_data.get("length_beats") is None
-                                        else float(p_data["length_beats"]),
-                                    )
-                                    raw_km = str(take_entry.get("key_mode", "snap"))
-                                    km_val: Literal["snap", "transpose"] = (
-                                        "transpose" if raw_km == "transpose" else "snap"
-                                    )
-                                    restored_takes.append(
-                                        PatternClip(
-                                            pattern=pat,
-                                            start_beat=float(
-                                                take_entry.get("start_beat", 0.0)
-                                            ),
-                                            length_beats=None
-                                            if take_entry.get("length_beats") is None
-                                            else float(take_entry["length_beats"]),
-                                            offset_beats=float(
-                                                take_entry.get("offset_beats", 0.0)
-                                            ),
-                                            transpose=int(
-                                                take_entry.get("transpose", 0)
-                                            ),
-                                            gain_db=float(
-                                                take_entry.get("gain_db", 0.0)
-                                            ),
-                                            mute=bool(take_entry.get("mute", False)),
-                                            follow_chords=bool(
-                                                take_entry.get("follow_chords", False)
-                                            ),
-                                            follow_key=bool(
-                                                take_entry.get("follow_key", False)
-                                            ),
-                                            key_mode=km_val,
-                                            seed=int(take_entry.get("seed", 0)),
-                                            track_lane=take_entry.get("track_lane"),
-                                        )
-                                    )
-                                    continue
-                                m_path = take_entry.get("media_path")
-                                if not isinstance(m_path, str) or not m_path.startswith(
-                                    _VIBEWHL_MEDIA_PREFIX
-                                ):
-                                    continue
-                                local_file = (media_root / m_path).resolve()
-                                if (
-                                    not local_file.is_relative_to(media_root)
-                                    or not local_file.is_file()
-                                ):
-                                    continue
-                                take_buf = AudioBuffer.load_wav(local_file)
-                                raw_fc = str(take_entry.get("fade_curve", "cosine"))
-                                fade_curve: Literal[
-                                    "cosine", "linear", "equal_power", "exp"
-                                ] = (
-                                    raw_fc  # type: ignore[assignment]
-                                    if raw_fc
-                                    in ("cosine", "linear", "equal_power", "exp")
-                                    else "cosine"
+                            if take_entry.get("kind") == "midi" and isinstance(
+                                take_entry.get("pattern"), dict
+                            ):
+                                p_data = take_entry["pattern"]
+                                pat = Pattern(
+                                    name=str(p_data.get("name", "")),
+                                    notes=[
+                                        NoteEvent(**n)
+                                        for n in p_data.get("notes", [])
+                                        if isinstance(n, dict)
+                                    ],
+                                    cc_events=[
+                                        CCEvent(**c)
+                                        for c in p_data.get("cc_events", [])
+                                        if isinstance(c, dict)
+                                    ],
+                                    pitch_bends=[
+                                        PitchBendEvent(**pb)
+                                        for pb in p_data.get("pitch_bends", [])
+                                        if isinstance(pb, dict)
+                                    ],
+                                    length_beats=None
+                                    if p_data.get("length_beats") is None
+                                    else float(p_data["length_beats"]),
+                                )
+                                raw_km = str(take_entry.get("key_mode", "snap"))
+                                km_val: Literal["snap", "transpose"] = (
+                                    "transpose" if raw_km == "transpose" else "snap"
                                 )
                                 restored_takes.append(
-                                    AudioClip(
-                                        source=take_buf,
+                                    PatternClip(
+                                        pattern=pat,
                                         start_beat=float(
                                             take_entry.get("start_beat", 0.0)
                                         ),
                                         length_beats=None
                                         if take_entry.get("length_beats") is None
                                         else float(take_entry["length_beats"]),
-                                        trim_start_sec=float(
-                                            take_entry.get("trim_start_sec", 0.0)
+                                        offset_beats=float(
+                                            take_entry.get("offset_beats", 0.0)
                                         ),
-                                        trim_end_sec=None
-                                        if take_entry.get("trim_end_sec") is None
-                                        else float(take_entry["trim_end_sec"]),
+                                        transpose=int(take_entry.get("transpose", 0)),
                                         gain_db=float(take_entry.get("gain_db", 0.0)),
-                                        pan=float(take_entry.get("pan", 0.0)),
-                                        fade_in_ms=float(
-                                            take_entry.get("fade_in_ms", 2.0)
-                                        ),
-                                        fade_out_ms=float(
-                                            take_entry.get("fade_out_ms", 4.0)
-                                        ),
-                                        fade_curve=fade_curve,
                                         mute=bool(take_entry.get("mute", False)),
-                                        pitch_semitones=float(
-                                            take_entry.get("pitch_semitones", 0.0)
+                                        follow_chords=bool(
+                                            take_entry.get("follow_chords", False)
                                         ),
-                                        warp_mode=str(
-                                            take_entry.get("warp_mode", "complex")
+                                        follow_key=bool(
+                                            take_entry.get("follow_key", False)
                                         ),
+                                        key_mode=km_val,
+                                        seed=int(take_entry.get("seed", 0)),
+                                        track_lane=take_entry.get("track_lane"),
                                     )
                                 )
-                            regions = [
-                                CompRegion(
-                                    start_beat=float(cr["start_beat"]),
-                                    end_beat=float(cr["end_beat"]),
-                                    take_index=int(cr["take_index"]),
-                                    crossfade_ms=None
-                                    if cr.get("crossfade_ms") is None
-                                    else float(cr["crossfade_ms"]),
-                                    gain_db=float(cr.get("gain_db", 0.0)),
-                                    mute=bool(cr.get("mute", False)),
+                                continue
+                            m_path = take_entry.get("media_path")
+                            if not isinstance(m_path, str) or not m_path.startswith(
+                                _VIBEWHL_MEDIA_PREFIX
+                            ):
+                                continue
+                            try:
+                                norm_m_path = _validate_zip_member_path(m_path)
+                            except ValueError:
+                                continue
+                            if norm_m_path not in validated_members:
+                                continue
+                            remaining_take_samples = (
+                                _MAX_AUDIO_TOTAL_SAMPLES - cumulative_audio_samples
+                            )
+                            if remaining_take_samples <= 0:
+                                raise ParameterValidationError(
+                                    f"Archive '{archive_path}' cumulative decoded audio exceeds "
+                                    f"maximum allowed limit ({_MAX_AUDIO_TOTAL_SAMPLES} samples at "
+                                    f"{SAMPLE_RATE} Hz)."
                                 )
-                                for cr in tl_data.get("comp_regions", [])
-                                if isinstance(cr, dict)
-                                and "start_beat" in cr
-                                and "end_beat" in cr
-                                and "take_index" in cr
-                            ]
-                            invalid_refs = [
-                                cr.take_index
-                                for cr in regions
-                                if cr.take_index >= len(restored_takes)
-                            ]
-                            if regions and invalid_refs:
-                                report.add_dropped(
-                                    "take_lane",
-                                    t_name,
-                                    (
-                                        f"Quarantined TakeLane '{t_name}' from sidecar v{parsed_sidecar['schema_version']}: "
-                                        f"comp_regions reference missing take indices {sorted(set(invalid_refs))} "
-                                        f"(available takes: {len(restored_takes)})."
+                            take_limit = min(
+                                _MAX_AUDIO_CLIP_SAMPLES, remaining_take_samples
+                            )
+                            take_buf = AudioBuffer.load_wav_bytes(
+                                _safe_read(norm_m_path),
+                                max_samples=take_limit,
+                                name=Path(norm_m_path).name,
+                            )
+                            cumulative_audio_samples += take_buf.num_samples
+                            raw_fc = str(take_entry.get("fade_curve", "cosine"))
+                            fade_curve: Literal[
+                                "cosine", "linear", "equal_power", "exp"
+                            ] = (
+                                raw_fc  # type: ignore[assignment]
+                                if raw_fc in ("cosine", "linear", "equal_power", "exp")
+                                else "cosine"
+                            )
+                            restored_takes.append(
+                                AudioClip(
+                                    source=take_buf,
+                                    start_beat=float(take_entry.get("start_beat", 0.0)),
+                                    length_beats=None
+                                    if take_entry.get("length_beats") is None
+                                    else float(take_entry["length_beats"]),
+                                    trim_start_sec=float(
+                                        take_entry.get("trim_start_sec", 0.0)
+                                    ),
+                                    trim_end_sec=None
+                                    if take_entry.get("trim_end_sec") is None
+                                    else float(take_entry["trim_end_sec"]),
+                                    gain_db=float(take_entry.get("gain_db", 0.0)),
+                                    pan=float(take_entry.get("pan", 0.0)),
+                                    fade_in_ms=float(take_entry.get("fade_in_ms", 2.0)),
+                                    fade_out_ms=float(
+                                        take_entry.get("fade_out_ms", 4.0)
+                                    ),
+                                    fade_curve=fade_curve,
+                                    mute=bool(take_entry.get("mute", False)),
+                                    pitch_semitones=float(
+                                        take_entry.get("pitch_semitones", 0.0)
+                                    ),
+                                    warp_mode=str(
+                                        take_entry.get("warp_mode", "complex")
                                     ),
                                 )
-                                continue
-                            lane = TakeLane(
-                                name=str(tl_data.get("name", t_name)),
-                                takes=restored_takes,
-                                comp_regions=regions,
-                                default_crossfade_ms=float(
-                                    tl_data.get("default_crossfade_ms", 10.0)
-                                ),
-                                mute=bool(tl_data.get("mute", False)),
                             )
-                            session.playlist.take_lanes[t_name] = lane
-                            report.add_converted(f"sidecar:take_lanes:{t_name}")
+                        regions = [
+                            CompRegion(
+                                start_beat=float(cr["start_beat"]),
+                                end_beat=float(cr["end_beat"]),
+                                take_index=int(cr["take_index"]),
+                                crossfade_ms=None
+                                if cr.get("crossfade_ms") is None
+                                else float(cr["crossfade_ms"]),
+                                gain_db=float(cr.get("gain_db", 0.0)),
+                                mute=bool(cr.get("mute", False)),
+                            )
+                            for cr in tl_data.get("comp_regions", [])
+                            if isinstance(cr, dict)
+                            and "start_beat" in cr
+                            and "end_beat" in cr
+                            and "take_index" in cr
+                        ]
+                        invalid_refs = [
+                            cr.take_index
+                            for cr in regions
+                            if cr.take_index >= len(restored_takes)
+                        ]
+                        if regions and invalid_refs:
+                            report.add_dropped(
+                                "take_lane",
+                                t_name,
+                                (
+                                    f"Quarantined TakeLane '{t_name}' from sidecar v{parsed_sidecar['schema_version']}: "
+                                    f"comp_regions reference missing take indices {sorted(set(invalid_refs))} "
+                                    f"(available takes: {len(restored_takes)})."
+                                ),
+                            )
+                            continue
+                        lane = TakeLane(
+                            name=str(tl_data.get("name", t_name)),
+                            takes=restored_takes,
+                            comp_regions=regions,
+                            default_crossfade_ms=float(
+                                tl_data.get("default_crossfade_ms", 10.0)
+                            ),
+                            mute=bool(tl_data.get("mute", False)),
+                        )
+                        session.playlist.take_lanes[t_name] = lane
+                        report.add_converted(f"sidecar:take_lanes:{t_name}")
 
-                    sidecar_instruments = parsed_sidecar.get("instruments", {})
-                    if isinstance(sidecar_instruments, dict) and sidecar_instruments:
+                sidecar_instruments = parsed_sidecar.get("instruments", {})
+                if isinstance(sidecar_instruments, dict) and sidecar_instruments:
+                    with tempfile.TemporaryDirectory(
+                        prefix="vibewhl-dawproject-media-"
+                    ) as media_tmpdir:
+                        media_root = Path(media_tmpdir).resolve()
+                        for member_name in validated_members:
+                            if member_name.startswith(
+                                _VIBEWHL_MEDIA_PREFIX
+                            ) and not member_name.endswith("/"):
+                                dest = (media_root / member_name).resolve()
+                                if not dest.is_relative_to(media_root):
+                                    continue
+                                dest.parent.mkdir(parents=True, exist_ok=True)
+                                dest.write_bytes(_safe_read(member_name))
                         from vibewhl.assembly.presets import (
                             build_instrument_from_preset,
                         )

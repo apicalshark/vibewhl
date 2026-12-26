@@ -53,7 +53,14 @@ def _guard_overwrite(cli: Any, output: Path, *, force: bool, dry_run: bool) -> N
 
 
 def _session_to_notes_map(session: Any) -> dict[str, list[Any]]:
-    """Extract per-track NoteEvents from PatternClips in a Session."""
+    """Deprecated helper to extract per-track NoteEvents from PatternClips in a Session."""
+    import warnings
+
+    warnings.warn(
+        "_session_to_notes_map is deprecated; use Session.export_midi() or Session.export_score() instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     from vibewhl.core.playlist import PatternClip
 
     tracks_notes: dict[str, list[Any]] = {}
@@ -434,6 +441,12 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             raise AssetNotFoundError(
                 f"Source file not found: {source}", path=str(source)
             )
+        valid_transcribe_exts = _MIDI_EXTS | {".json"}
+        if output.suffix.lower() not in valid_transcribe_exts:
+            raise cli.CLIInvalidArgumentError(
+                f"Unsupported transcription output format '{output.suffix}'. "
+                f"Expected one of: {', '.join(sorted(valid_transcribe_exts))}"
+            )
         _guard_overwrite(cli, output, force=force, dry_run=dry_run)
 
         if dry_run:
@@ -453,15 +466,16 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             return
 
         from vibewhl.core.midi_io import export_midi
-        from vibewhl.core.transcription import audio_to_midi
+        from vibewhl.core.transcription import transcribe_audio
 
-        pattern = audio_to_midi(
+        result = transcribe_audio(
             source,
             mode=mode,
             bpm=bpm,
             quantize_beats=quantize,
         )
-        eff_bpm = float(bpm or 120.0)
+        pattern = result.pattern
+        eff_bpm = float(result.bpm)
         output.parent.mkdir(parents=True, exist_ok=True)
         if output.suffix.lower() == ".json":
             notes_data = [
@@ -475,7 +489,13 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             ]
             output.write_text(
                 json.dumps(
-                    {"mode": mode, "bpm": eff_bpm, "notes": notes_data}, indent=2
+                    {
+                        "mode": mode,
+                        "bpm": eff_bpm,
+                        "tempo_detected": result.tempo_detected,
+                        "notes": notes_data,
+                    },
+                    indent=2,
                 )
                 + "\n",
                 encoding="utf-8",
@@ -488,6 +508,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             "output": str(output),
             "mode": mode,
             "bpm": eff_bpm,
+            "tempo_detected": result.tempo_detected,
             "note_count": len(pattern.notes),
         }
         if use_json:
@@ -623,23 +644,38 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             raise AssetNotFoundError(
                 f"Source file not found: {source}", path=str(source)
             )
+        if output.suffix.lower() not in _MIDI_EXTS:
+            raise cli.CLIInvalidArgumentError(
+                f"Unsupported MIDI output format '{output.suffix}'. "
+                f"Expected one of: {', '.join(sorted(_MIDI_EXTS))}"
+            )
         _guard_overwrite(cli, output, force=force, dry_run=dry_run)
 
         captured_stdout = ""
+        report_obj: Any = None
         if source.suffix.lower() in _SCORE_IN_EXTS:
-            score, _ = import_score(source)
+            score, report_obj = import_score(source)
             tracks_notes = score.parts
             bpm = score.bpm
+            if not dry_run:
+                output.parent.mkdir(parents=True, exist_ok=True)
+                export_midi(tracks_notes, output, bpm=bpm)
         else:
             session, captured_stdout = cli._load_session_from_script_with_stdout(
                 source, capture_stdout=use_json, debug=debug_active
             )
-            tracks_notes = _session_to_notes_map(session)
             bpm = float(session.bpm)
-
-        if not dry_run:
-            output.parent.mkdir(parents=True, exist_ok=True)
-            export_midi(tracks_notes, output, bpm=bpm)
+            if dry_run:
+                tracks_notes, _, _, _, _, report_obj = session._resolve_symbolic_export(
+                    format_name="midi"
+                )
+            else:
+                output.parent.mkdir(parents=True, exist_ok=True)
+                tracks_notes, _, _, _, _, _ = session._resolve_symbolic_export(
+                    format_name="midi"
+                )
+                res = session.export_midi(output)
+                report_obj = res.report
 
         payload: dict[str, Any] = {
             "source": str(source),
@@ -648,6 +684,8 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             "tracks": {k: len(v) for k, v in tracks_notes.items()},
             "dry_run": dry_run,
         }
+        if report_obj is not None:
+            payload["report"] = cli._serialize_interchange_report(report_obj)
         if use_json:
             if captured_stdout:
                 sys.stderr.write(captured_stdout)
@@ -655,6 +693,8 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
         else:
             prefix = "[dry-run] Would export" if dry_run else "Exported"
             typer.echo(f"{prefix} MIDI: {output} ({len(tracks_notes)} track(s))")
+            if report_obj is not None and not report_obj.is_lossless:
+                typer.echo(report_obj.summary())
 
     @app.command("import-score")
     def import_score_cmd(
@@ -814,32 +854,41 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
 
         captured_stdout = ""
         src_ext = source.suffix.lower()
+        report_obj: Any = None
         if src_ext in _MIDI_EXTS:
             midi_data = import_midi(source)
             score = ScoreData.from_midi_data(midi_data, title=source.stem)
+            if not dry_run:
+                output.parent.mkdir(parents=True, exist_ok=True)
+                report_obj = export_score(score, output)
+            parts_list = list(score.parts.keys())
         elif src_ext in _SCORE_IN_EXTS:
             score, _ = import_score(source)
+            if not dry_run:
+                output.parent.mkdir(parents=True, exist_ok=True)
+                report_obj = export_score(score, output)
+            parts_list = list(score.parts.keys())
         else:
             session, captured_stdout = cli._load_session_from_script_with_stdout(
                 source, capture_stdout=use_json, debug=debug_active
             )
-            score = ScoreData(
-                parts=_session_to_notes_map(session),
-                bpm=float(session.bpm),
-                beats_per_bar=int(session.beats_per_bar),
-                title=session.title,
-            )
+            score, session_report = session._build_score_data()
+            parts_list = list(score.parts.keys())
+            if dry_run:
+                report_obj = session_report
+            else:
+                output.parent.mkdir(parents=True, exist_ok=True)
+                report_obj = session.export_score(output)
 
-        report_data: dict[str, Any] | None = None
-        if not dry_run:
-            output.parent.mkdir(parents=True, exist_ok=True)
-            report = export_score(score, output)
-            report_data = cli._serialize_interchange_report(report)
-
+        report_data = (
+            cli._serialize_interchange_report(report_obj)
+            if report_obj is not None
+            else None
+        )
         payload: dict[str, Any] = {
             "source": str(source),
             "output": str(output),
-            "parts": list(score.parts.keys()),
+            "parts": parts_list,
             "dry_run": dry_run,
         }
         if report_data is not None:
@@ -852,6 +901,8 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
         else:
             prefix = "[dry-run] Would export" if dry_run else "Exported"
             typer.echo(f"{prefix} score: {output}")
+            if report_obj is not None and not report_obj.is_lossless:
+                typer.echo(report_obj.summary())
 
     @app.command("export-rpp")
     def export_rpp_cmd(

@@ -445,3 +445,171 @@ def test_sampler_beatslicer_and_fxchain_elastic_options() -> None:
     pb_chain = FXChain().pitch_shift(5.0)
     pb_out = pb_chain.process(vocal)
     assert pb_out.num_samples == vocal.num_samples
+
+
+# ------------------------------------------------------------------ 7. Continuous R3 curve, band-limited repitch, single-pass AudioPitchMap
+
+
+def test_pitch_shift_buffer_curve_r3_low_ripple_no_edge_steps_and_formants() -> None:
+    from vibewhl.core.warp import pitch_shift_buffer_curve
+
+    sr = SAMPLE_RATE
+    tone = _sine_buf(440.0, 1.0, amp=0.5)
+    n = tone.num_samples
+    curve = np.linspace(0.0, 4.0, n, dtype=np.float64)
+
+    out = pitch_shift_buffer_curve(tone, curve, warp_mode="complex")
+    assert out.num_samples == n
+    assert np.all(np.isfinite(out.data))
+
+    # Measure RMS ripple across interior 1024-sample windows (no 4096-sample Hann OLA dip)
+    interior = out.data[0, 2048 : n - 2048].astype(np.float64)
+    win = 1024
+    win_rms = np.array(
+        [
+            float(np.sqrt(np.mean(interior[i : i + win] ** 2)))
+            for i in range(0, len(interior) - win, win)
+        ]
+    )
+    assert float(np.min(win_rms)) > 0.2
+    ripple_db = 20.0 * np.log10(float(np.max(win_rms)) / float(np.min(win_rms)))
+    assert ripple_db < 3.0, f"Excessive RMS ripple: {ripple_db:.2f} dB"
+
+    # No raw edge overwrite step discontinuities at sample 0 or sample n-1
+    step_start = abs(float(out.data[0, 1]) - float(out.data[0, 0]))
+    step_end = abs(float(out.data[0, -1]) - float(out.data[0, -2]))
+    assert step_start < 0.15
+    assert step_end < 0.15
+
+    # Formant preservation (0.0) and non-zero formant shift (+2.0) both succeed
+    out_f0 = pitch_shift_buffer_curve(
+        tone, curve, warp_mode="complex", formant_shift=0.0
+    )
+    out_f2 = pitch_shift_buffer_curve(
+        tone, curve, warp_mode="complex", formant_shift=2.0
+    )
+    assert out_f0.num_samples == n and np.all(np.isfinite(out_f0.data))
+    assert out_f2.num_samples == n and np.all(np.isfinite(out_f2.data))
+
+    # Short buffer (< 256 samples) fallback
+    short_tone = _sine_buf(440.0, 200 / sr, amp=0.5)
+    short_curve = np.linspace(0.0, 2.0, short_tone.num_samples, dtype=np.float64)
+    out_short = pitch_shift_buffer_curve(short_tone, short_curve, warp_mode="complex")
+    assert out_short.num_samples == short_tone.num_samples
+    assert np.all(np.isfinite(out_short.data))
+
+
+def test_pitch_shift_buffer_curve_repitch_bandlimited_antialiasing() -> None:
+    from vibewhl.core.warp import pitch_shift_buffer_curve
+
+    # 1. Constant repitch curve uses soxr VHQ and tracks shifted frequency cleanly
+    tone_1k = _sine_buf(1000.0, 0.5, amp=0.5)
+    const_curve = np.full(tone_1k.num_samples, 7.0, dtype=np.float64)
+    out_const = pitch_shift_buffer_curve(tone_1k, const_curve, warp_mode="repitch")
+    assert out_const.num_samples == tone_1k.num_samples
+    assert np.all(np.isfinite(out_const.data))
+
+    # 2. Time-varying pitch-up of a 15 kHz sine by +12..+14 semitones (30..33.7 kHz > Nyquist 24 kHz)
+    # Must be strongly attenuated by dynamic Kaiser-sinc anti-aliasing instead of aliasing!
+    hi_tone = _sine_buf(15000.0, 0.25, amp=0.5)
+    n = hi_tone.num_samples
+    up_curve = np.linspace(12.0, 14.0, n, dtype=np.float64)
+    out_aa = pitch_shift_buffer_curve(hi_tone, up_curve, warp_mode="repitch")
+    assert out_aa.num_samples == n
+    in_rms = float(np.sqrt(np.mean(hi_tone.data[0].astype(np.float64) ** 2)))
+    # Measure interior where source samples are still in-bounds (rate ~2.1 -> first ~40% of buffer)
+    aa_rms = float(
+        np.sqrt(np.mean(out_aa.data[0, 128 : n // 3].astype(np.float64) ** 2))
+    )
+    assert aa_rms < in_rms * 0.05, (
+        f"Expected >26 dB anti-alias attenuation, got {aa_rms / in_rms:.4f}"
+    )
+
+    # 3. Passband 1 kHz tone with gentle +1..+3 semitone ramp keeps strong clean energy
+    ramp_curve = np.linspace(1.0, 3.0, tone_1k.num_samples, dtype=np.float64)
+    out_pb = pitch_shift_buffer_curve(tone_1k, ramp_curve, warp_mode="repitch")
+    pb_rms = float(
+        np.sqrt(
+            np.mean(
+                out_pb.data[0, 128 : tone_1k.num_samples // 2].astype(np.float64) ** 2
+            )
+        )
+    )
+    assert pb_rms > 0.25
+
+
+def test_audio_pitch_map_render_single_pass_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vibewhl.core.warp as warp_mod
+    from vibewhl.core.pitch_map import AudioPitchMap, PitchNote
+
+    tone = _sine_buf(440.0, 1.0, amp=0.5)
+    calls: list[bool] = []
+    orig_rb = warp_mod._rubberband_process
+
+    def _spy_rb(*args, **kwargs):
+        calls.append(isinstance(kwargs.get("pitch_semitones"), np.ndarray))
+        return orig_rb(*args, **kwargs)
+
+    monkeypatch.setattr(warp_mod, "_rubberband_process", _spy_rb)
+
+    # Three non-overlapping in-place pitch-only notes + one muted note -> single curve pass!
+    pm = AudioPitchMap(
+        notes=[
+            PitchNote(
+                start_sec=0.05,
+                end_sec=0.25,
+                detected_midi=69.0,
+                pitch_shift_semitones=2.0,
+            ),
+            PitchNote(
+                start_sec=0.30,
+                end_sec=0.50,
+                detected_midi=69.0,
+                pitch_shift_semitones=-3.0,
+                gain_db=-6.0,
+            ),
+            PitchNote(
+                start_sec=0.55,
+                end_sec=0.75,
+                detected_midi=69.0,
+                pitch_shift_semitones=4.0,
+            ),
+            PitchNote(start_sec=0.80, end_sec=0.95, detected_midi=69.0, muted=True),
+        ],
+        sample_rate=SAMPLE_RATE,
+    )
+    rendered = pm.render(tone)
+    assert rendered.num_samples == tone.num_samples
+    assert np.all(np.isfinite(rendered.data))
+    assert calls == [True], f"Expected single array-curve Rubber Band pass, got {calls}"
+    # Muted region is silent
+    m0, m1 = int(0.81 * SAMPLE_RATE), int(0.94 * SAMPLE_RATE)
+    assert float(np.max(np.abs(rendered.data[:, m0:m1]))) < 1e-6
+
+    # Fallback path for timing/duration/formant/overlap edits still works cleanly
+    calls.clear()
+    pm_mixed = AudioPitchMap(
+        notes=[
+            PitchNote(
+                start_sec=0.10,
+                end_sec=0.35,
+                detected_midi=69.0,
+                pitch_shift_semitones=2.0,
+            ),
+            PitchNote(
+                start_sec=0.45,
+                end_sec=0.70,
+                detected_midi=69.0,
+                pitch_shift_semitones=3.0,
+                time_offset_sec=0.02,
+                formant_shift_semitones=1.5,
+            ),
+        ],
+        sample_rate=SAMPLE_RATE,
+    )
+    rendered_mixed = pm_mixed.render(tone)
+    assert rendered_mixed.num_samples == tone.num_samples
+    assert np.all(np.isfinite(rendered_mixed.data))
+    assert True in calls and False in calls

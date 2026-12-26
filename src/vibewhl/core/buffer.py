@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import math
 import warnings
 from collections.abc import Mapping
@@ -43,6 +44,12 @@ SAMPLE_RATE: int = 48000
 CHANNELS: int = 2
 _MAX_AUDIO_SAMPLE_RATE: int = 768000
 _LOAD_WAV_CHUNK_FRAMES: int = 65536
+_UNCOMPRESSED_PCM_FORMATS: frozenset[str] = frozenset(
+    {"WAV", "WAVEX", "AIFF", "AU", "RAW", "RF64", "W64"}
+)
+_UNCOMPRESSED_PCM_SUBTYPES: frozenset[str] = frozenset(
+    {"PCM_S8", "PCM_U8", "PCM_16", "PCM_24", "PCM_32", "FLOAT", "DOUBLE"}
+)
 _PAN_CHUNK_FRAMES: int = 65536
 _UNSET: Any = object()
 
@@ -704,7 +711,12 @@ class AudioBuffer:
                 quality="VHQ",
             )
 
-        return cls(np.ascontiguousarray(frames_ch.T, dtype=np.float32))
+        out = np.ascontiguousarray(frames_ch.T, dtype=np.float32)
+        if isinstance(data, np.ndarray) and (
+            out is data or np.shares_memory(out, data)
+        ):
+            return cls(out)
+        return cls._from_trusted(out)
 
     @classmethod
     def from_frames_channels(
@@ -712,6 +724,115 @@ class AudioBuffer:
     ) -> AudioBuffer:
         """Construct from a channel-last (N, C) array."""
         return cls.from_array(data, sample_rate=sample_rate, channels_last=True)
+
+    @classmethod
+    def _load_soundfile_bounded(
+        cls,
+        source: str | io.BytesIO,
+        *,
+        label: str,
+        max_samples: int | None = None,
+    ) -> AudioBuffer:
+        """Open ``source`` once via ``sf.SoundFile`` and decode with optional ``max_samples`` cap."""
+        if max_samples is not None and max_samples < 0:
+            raise ParameterValidationError(
+                f"max_samples must be >= 0, got {max_samples}"
+            )
+
+        with sf.SoundFile(source, "r") as f:
+            sr = int(f.samplerate)
+            channels = int(f.channels)
+            if max_samples is None:
+                frames_ch = f.read(dtype="float32", always_2d=True)
+                return cls.from_frames_channels(frames_ch, sample_rate=sr)
+
+            if sr <= 0 or sr > _MAX_AUDIO_SAMPLE_RATE:
+                raise ParameterValidationError(
+                    f"Audio file '{label}' has unsupported sample rate: {sr} Hz"
+                )
+            if channels not in (1, 2):
+                raise ParameterValidationError(
+                    f"Audio file '{label}' has unsupported channel count: "
+                    f"{channels} (expected 1 or 2)"
+                )
+            if f.frames > 0:
+                projected_frames = (f.frames * SAMPLE_RATE + sr - 1) // sr
+                if projected_frames > max_samples:
+                    raise ParameterValidationError(
+                        f"Audio file '{label}' decoded sample count exceeds "
+                        f"maximum allowed limit ({projected_frames} > {max_samples} "
+                        f"samples at {SAMPLE_RATE} Hz)."
+                    )
+
+            max_raw_frames = (max_samples * sr) // SAMPLE_RATE
+            chunks: list[np.ndarray] = []
+            total_raw = 0
+
+            is_uncompressed_pcm = (
+                f.format in _UNCOMPRESSED_PCM_FORMATS
+                and f.subtype in _UNCOMPRESSED_PCM_SUBTYPES
+            )
+            if is_uncompressed_pcm and 0 < f.frames <= max_raw_frames:
+                block = f.read(f.frames, dtype="float32", always_2d=True)
+                total_raw = block.shape[0]
+                if total_raw > 0:
+                    chunks.append(block)
+                # 1-frame overflow check catches headers that under-report frame count
+                extra = f.read(1, dtype="float32", always_2d=True)
+                if extra.shape[0] > 0:
+                    total_raw += extra.shape[0]
+                    projected = (total_raw * SAMPLE_RATE + sr - 1) // sr
+                    if total_raw > max_raw_frames or projected > max_samples:
+                        raise ParameterValidationError(
+                            f"Audio file '{label}' decoded sample count exceeds "
+                            f"maximum allowed limit ({projected} > {max_samples} "
+                            f"samples at {SAMPLE_RATE} Hz)."
+                        )
+                    chunks.append(extra)
+                else:
+                    frames_ch = (
+                        chunks[0]
+                        if chunks
+                        else np.empty((0, channels), dtype=np.float32)
+                    )
+                    return cls.from_frames_channels(frames_ch, sample_rate=sr)
+
+            while True:
+                remaining = max_raw_frames - total_raw
+                to_read = min(_LOAD_WAV_CHUNK_FRAMES, remaining + 1)
+                block = f.read(to_read, dtype="float32", always_2d=True)
+                if block.shape[0] == 0:
+                    break
+                total_raw += block.shape[0]
+                projected = (total_raw * SAMPLE_RATE + sr - 1) // sr
+                if total_raw > max_raw_frames or projected > max_samples:
+                    raise ParameterValidationError(
+                        f"Audio file '{label}' decoded sample count exceeds "
+                        f"maximum allowed limit ({projected} > {max_samples} "
+                        f"samples at {SAMPLE_RATE} Hz)."
+                    )
+                chunks.append(block)
+
+        if len(chunks) == 1:
+            frames_ch = chunks[0]
+        elif chunks:
+            frames_ch = np.concatenate(chunks, axis=0)
+        else:
+            frames_ch = np.empty((0, channels), dtype=np.float32)
+        return cls.from_frames_channels(frames_ch, sample_rate=sr)
+
+    @classmethod
+    def load_wav_bytes(
+        cls,
+        raw_bytes: bytes | bytearray | memoryview,
+        *,
+        max_samples: int | None = None,
+        name: str = "<bytes>",
+    ) -> AudioBuffer:
+        """Decode an in-memory WAV/FLAC/OGG/AIFF byte buffer into a canonical AudioBuffer."""
+        return cls._load_soundfile_bounded(
+            io.BytesIO(raw_bytes), label=name, max_samples=max_samples
+        )
 
     @classmethod
     def load_wav(
@@ -723,9 +844,8 @@ class AudioBuffer:
     ) -> AudioBuffer:
         """Read an audio file (WAV, FLAC, MP3, OGG, AIFF, or M4A) into a canonical AudioBuffer.
 
-        When ``max_samples`` is provided, inspects audio metadata via ``sf.info``
-        before decoding and streams frames in bounded chunks so compressed or
-        malformed files cannot exceed ``max_samples`` frames at canonical
+        When ``max_samples`` is provided, validates audio metadata in a single
+        ``sf.SoundFile`` open and enforces ``max_samples`` frames at canonical
         ``SAMPLE_RATE`` (48 kHz).
 
         Pass ``allow_ffmpeg=True`` to opt into host ``ffmpeg`` decoding for
@@ -745,8 +865,9 @@ class AudioBuffer:
                     allow_ffmpeg=allow_ffmpeg,
                 )
             try:
-                frames_ch, sr = sf.read(path_str, dtype="float32", always_2d=True)
-                return cls.from_frames_channels(frames_ch, sample_rate=int(sr))
+                return cls._load_soundfile_bounded(
+                    path_str, label=p.name, max_samples=None
+                )
             except sf.LibsndfileError as sf_exc:
                 if not p.is_file():
                     raise
@@ -764,56 +885,9 @@ class AudioBuffer:
                         raise sf_exc from None
                     raise
 
-        if max_samples < 0:
-            raise ParameterValidationError(
-                f"max_samples must be >= 0, got {max_samples}"
-            )
-
-        info = sf.info(path_str)
-        sr = int(info.samplerate)
-        if sr <= 0 or sr > _MAX_AUDIO_SAMPLE_RATE:
-            raise ParameterValidationError(
-                f"Audio file '{Path(path).name}' has unsupported sample rate: {sr} Hz"
-            )
-        if info.channels not in (1, 2):
-            raise ParameterValidationError(
-                f"Audio file '{Path(path).name}' has unsupported channel count: "
-                f"{info.channels} (expected 1 or 2)"
-            )
-        if info.frames > 0:
-            projected_frames = (info.frames * SAMPLE_RATE + sr - 1) // sr
-            if projected_frames > max_samples:
-                raise ParameterValidationError(
-                    f"Audio file '{Path(path).name}' decoded sample count exceeds "
-                    f"maximum allowed limit ({projected_frames} > {max_samples} "
-                    f"samples at {SAMPLE_RATE} Hz)."
-                )
-
-        max_raw_frames = (max_samples * sr) // SAMPLE_RATE
-        chunks: list[np.ndarray] = []
-        total_raw = 0
-        with sf.SoundFile(path_str, "r") as f:
-            while True:
-                remaining = max_raw_frames - total_raw
-                to_read = min(_LOAD_WAV_CHUNK_FRAMES, remaining + 1)
-                block = f.read(to_read, dtype="float32", always_2d=True)
-                if block.shape[0] == 0:
-                    break
-                total_raw += block.shape[0]
-                projected = (total_raw * SAMPLE_RATE + sr - 1) // sr
-                if total_raw > max_raw_frames or projected > max_samples:
-                    raise ParameterValidationError(
-                        f"Audio file '{Path(path).name}' decoded sample count exceeds "
-                        f"maximum allowed limit ({projected} > {max_samples} "
-                        f"samples at {SAMPLE_RATE} Hz)."
-                    )
-                chunks.append(block)
-
-        if chunks:
-            frames_ch = np.concatenate(chunks, axis=0)
-        else:
-            frames_ch = np.empty((0, info.channels), dtype=np.float32)
-        return cls.from_frames_channels(frames_ch, sample_rate=sr)
+        return cls._load_soundfile_bounded(
+            path_str, label=p.name, max_samples=max_samples
+        )
 
     def _prepare_wav_frames(
         self,

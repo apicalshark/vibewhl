@@ -9,7 +9,9 @@ import numpy as np
 from vibewhl.assembly._parallel_render import (
     chunk_render_waves,
     compute_mix_graph_retention_sets,
+    estimate_reclaimed_buffer_bytes,
     release_process_memory,
+    resolve_gc_reclaim_threshold_bytes,
     resolve_render_workers,
 )
 from vibewhl.assembly._session_freeze import track_freeze_fingerprint  # noqa: F401
@@ -151,7 +153,11 @@ class _SessionMixGraphMixin(_SessionMixinHost):
             tracks_to_master,
             buses_to_master,
         ) = cast(Any, self)._resolve_mix_graph_nodes(
-            needed_tracks, needed_buses, audible_tracks, audible_buses
+            needed_tracks,
+            needed_buses,
+            audible_tracks,
+            audible_buses,
+            mod_entries=mod_entries,
         )
 
         pdc_plan = self._compute_pdc_latency_plan(
@@ -441,6 +447,8 @@ class _SessionMixGraphMixin(_SessionMixinHost):
 
         # Process Tracks and Buses in deterministic bounded-RAM topological sub-waves.
         max_workers = resolve_render_workers()
+        gc_threshold_bytes = resolve_gc_reclaim_threshold_bytes()
+        reclaimed_bytes = 0
         executor: Any = None
         try:
             for wave in chunk_render_waves(render_waves, max_workers):
@@ -739,9 +747,11 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                                 pdc_bus_delta(pdc_plan, out_target, b_lat),
                             )
                             cache.cur_bus_contributors[out_target].add(("bus", nn))
+                reclaimed_bytes += estimate_reclaimed_buffer_bytes(computed)
                 computed.clear()
-                if len(wave) >= 2:
+                if reclaimed_bytes >= gc_threshold_bytes:
                     release_process_memory()
+                    reclaimed_bytes = 0
         finally:
             if executor is not None:
                 executor.shutdown(wait=True)

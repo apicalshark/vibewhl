@@ -8,7 +8,7 @@ import math
 import os
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Annotated, Any
@@ -183,6 +183,7 @@ class ExportResult(os.PathLike[str]):
     written_tags: tuple[str, ...] = ()
     dropped_tags: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+    sidecar_paths: tuple[Path, ...] = ()
 
     def __fspath__(self) -> str:
         return os.fspath(self.path)
@@ -198,6 +199,7 @@ class ExportResult(os.PathLike[str]):
                 and self.written_tags == other.written_tags
                 and self.dropped_tags == other.dropped_tags
                 and self.warnings == other.warnings
+                and self.sidecar_paths == other.sidecar_paths
             )
         if isinstance(other, PurePath):
             return self.path == other
@@ -1003,6 +1005,7 @@ def _build_export_result(
     written_set: set[str],
     native_errors: Mapping[str, str] | None = None,
     extra_warnings: Sequence[str] = (),
+    sidecar_paths: tuple[Path, ...] = (),
 ) -> ExportResult:
     written = tuple(k for k in tags if k in written_set)
     dropped = tuple(k for k in tags if k not in written_set)
@@ -1024,6 +1027,7 @@ def _build_export_result(
         written_tags=written,
         dropped_tags=dropped,
         warnings=tuple(warn_list),
+        sidecar_paths=sidecar_paths,
     )
 
 
@@ -1181,34 +1185,93 @@ def _resolve_export_spec(
     )
 
 
-def _maybe_write_sidecar_cue_sheet(spec: _ResolvedExportSpec, out_path: Path) -> None:
+def _rescale_metadata_for_sample_rate(
+    metadata: ExportMetadata | None,
+    *,
+    source_sr: int,
+    target_sr: int,
+    target_frame_count: int,
+) -> ExportMetadata | None:
+    """Return a non-mutating copy of ``metadata`` with sample-indexed fields scaled to ``target_sr``."""
+    if metadata is None or source_sr == target_sr or source_sr <= 0 or target_sr <= 0:
+        return metadata
+    scale = float(target_sr) / float(source_sr)
+    max_frame = max(0, int(target_frame_count))
+
+    new_cues = metadata.cue_markers
+    if metadata.cue_markers:
+        new_cues = tuple(
+            replace(
+                cm,
+                position_samples=max(
+                    0, min(max_frame, round(cm.position_samples * scale))
+                ),
+            )
+            for cm in metadata.cue_markers
+        )
+
+    new_loop = metadata.sampler_loop
+    if metadata.sampler_loop is not None:
+        sl = metadata.sampler_loop
+        scaled_start = max(0, round(sl.start_sample * scale))
+        scaled_end = max(1, round(sl.end_sample * scale))
+        if max_frame >= 2:
+            scaled_start = min(scaled_start, max_frame - 1)
+            scaled_end = max(scaled_start + 1, min(max_frame, scaled_end))
+        elif max_frame == 1:
+            scaled_start = 0
+            scaled_end = 1
+        else:
+            scaled_end = max(scaled_start + 1, scaled_end)
+        new_loop = replace(sl, start_sample=scaled_start, end_sample=scaled_end)
+
+    new_bwf = metadata.bwf
+    if metadata.bwf is not None and metadata.bwf.time_reference:
+        new_bwf = replace(
+            metadata.bwf,
+            time_reference=max(0, round(metadata.bwf.time_reference * scale)),
+        )
+
+    return replace(
+        metadata,
+        cue_markers=new_cues,
+        sampler_loop=new_loop,
+        bwf=new_bwf,
+    )
+
+
+def _maybe_write_sidecar_cue_sheet(
+    spec: _ResolvedExportSpec,
+    out_path: Path,
+    *,
+    eff_meta: ExportMetadata | None = None,
+) -> Path | None:
     if not spec.write_cue_sheet:
-        return
-    eff_meta = spec.metadata
+        return None
+    meta = eff_meta if eff_meta is not None else spec.metadata
     cue_path = out_path.with_suffix(".cue")
     write_cue_sheet(
         cue_path,
         out_path.name,
-        markers=eff_meta.cue_markers if eff_meta is not None else (),
+        markers=meta.cue_markers if meta is not None else (),
         sample_rate=spec.sample_rate,
-        title=(eff_meta.album or eff_meta.title) if eff_meta is not None else None,
-        performer=(eff_meta.album_artist or eff_meta.artist)
-        if eff_meta is not None
+        title=(meta.album or meta.title) if meta is not None else None,
+        performer=(meta.album_artist or meta.artist) if meta is not None else None,
+        genre=meta.genre if meta is not None else None,
+        date=(meta.date or (str(meta.year) if meta.year is not None else None))
+        if meta is not None
         else None,
-        genre=eff_meta.genre if eff_meta is not None else None,
-        date=(
-            eff_meta.date or (str(eff_meta.year) if eff_meta.year is not None else None)
-        )
-        if eff_meta is not None
-        else None,
-        comment=eff_meta.comment if eff_meta is not None else None,
-        isrc=eff_meta.isrc if eff_meta is not None else None,
+        comment=meta.comment if meta is not None else None,
+        isrc=meta.isrc if meta is not None else None,
     )
+    return cue_path
 
 
 def _encode_prepared_frames(
     frames: np.ndarray,
     spec: _ResolvedExportSpec,
+    *,
+    source_sample_rate: int | None = None,
 ) -> ExportResult:
     """Encode already-prepared ``(N, 2)`` frames to the container specified by ``spec``."""
     out = spec.out
@@ -1220,7 +1283,16 @@ def _encode_prepared_frames(
     cover_bytes = spec.cover_bytes
     cover_mime = spec.cover_mime
     requested_keys = spec.requested_keys
-    eff_meta = spec.metadata
+    eff_meta = (
+        _rescale_metadata_for_sample_rate(
+            spec.metadata,
+            source_sr=source_sample_rate,
+            target_sr=eff_sr,
+            target_frame_count=int(frames.shape[0]),
+        )
+        if source_sample_rate is not None
+        else spec.metadata
+    )
 
     if fmt == ExportFormat.M4A:
         written_path = _export_m4a_ffmpeg(
@@ -1248,8 +1320,14 @@ def _encode_prepared_frames(
                 m4a_written = set(tags.keys())
         else:
             m4a_written = set()
-        _maybe_write_sidecar_cue_sheet(spec, written_path)
-        return _build_export_result(written_path, fmt, requested_keys, m4a_written)
+        cue_path = _maybe_write_sidecar_cue_sheet(spec, written_path, eff_meta=eff_meta)
+        return _build_export_result(
+            written_path,
+            fmt,
+            requested_keys,
+            m4a_written,
+            sidecar_paths=(cue_path,) if cue_path is not None else (),
+        )
 
     out.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1305,13 +1383,14 @@ def _encode_prepared_frames(
                 sample_rate=eff_sr,
             )
             chunk_written.update(riff_written)
-        _maybe_write_sidecar_cue_sheet(spec, out)
+        cue_path = _maybe_write_sidecar_cue_sheet(spec, out, eff_meta=eff_meta)
         return _build_export_result(
             out,
             fmt,
             requested_keys,
             native_written | chunk_written,
             native_errors=native_errors,
+            sidecar_paths=(cue_path,) if cue_path is not None else (),
         )
 
     if fmt in (ExportFormat.MP3, ExportFormat.OGG):
@@ -1337,8 +1416,14 @@ def _encode_prepared_frames(
                 cover_art=cover_bytes,
                 cover_art_mime=cover_mime,
             )
-        _maybe_write_sidecar_cue_sheet(spec, out)
-        return _build_export_result(out, fmt, requested_keys, written_set)
+        cue_path = _maybe_write_sidecar_cue_sheet(spec, out, eff_meta=eff_meta)
+        return _build_export_result(
+            out,
+            fmt,
+            requested_keys,
+            written_set,
+            sidecar_paths=(cue_path,) if cue_path is not None else (),
+        )
 
     raise ParameterValidationError(f"Unsupported export format: {fmt!r}")
 
@@ -1435,7 +1520,9 @@ def export_buffer_batch(
                 warn_stacklevel=4,
             )
             for idx in q_indices:
-                results[idx] = _encode_prepared_frames(prepared, resolved[idx])
+                results[idx] = _encode_prepared_frames(
+                    prepared, resolved[idx], source_sample_rate=buffer.sample_rate
+                )
             del prepared
 
         del resampled
@@ -1536,4 +1623,4 @@ def export_buffer(
         context=f"export_buffer({spec.out.name!r}, format={spec.fmt.value!r})",
         warn_stacklevel=4,
     )
-    return _encode_prepared_frames(frames, spec)
+    return _encode_prepared_frames(frames, spec, source_sample_rate=buffer.sample_rate)

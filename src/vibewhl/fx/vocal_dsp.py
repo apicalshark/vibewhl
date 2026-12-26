@@ -124,13 +124,23 @@ def _cepstral_lifter(fft_size: int, cepstral_order: int) -> np.ndarray:
 
 
 def _cepstral_envelope(
-    log_mag: np.ndarray, lifter: np.ndarray, fft_size: int
+    log_mag: np.ndarray, lifter: np.ndarray, fft_size: int, *, axis: int = 0
 ) -> np.ndarray:
-    """Extract smooth log-magnitude spectral envelope via real cepstrum along axis 0."""
-    cep = np.fft.irfft(log_mag, n=fft_size, axis=0)
+    """Extract smooth log-magnitude spectral envelope via real cepstrum along ``axis``."""
+    from scipy import fft as sp_fft
+
+    cep = sp_fft.irfft(log_mag, n=fft_size, axis=axis)
+    lifter_typed = lifter.astype(cep.dtype, copy=False)
     if log_mag.ndim == 2:
-        return np.fft.rfft(cep * lifter[:, np.newaxis], n=fft_size, axis=0).real
-    return np.fft.rfft(cep * lifter, n=fft_size, axis=0).real
+        if axis in (1, -1):
+            cep = cep * lifter_typed[np.newaxis, :]
+        else:
+            cep = cep * lifter_typed[:, np.newaxis]
+    else:
+        cep = cep * lifter_typed
+    return sp_fft.rfft(cep, n=fft_size, axis=axis).real.astype(
+        log_mag.dtype, copy=False
+    )
 
 
 @functools.lru_cache(maxsize=64)
@@ -1330,11 +1340,17 @@ _F0_CACHE: dict[
 ] = {}
 
 
-def _zero_phase_from_angles(phases: np.ndarray) -> np.ndarray:
+def _zero_phase_from_angles(phases: np.ndarray, *, axis: int = 0) -> np.ndarray:
     """Shift odd frequency-bin phases by pi wrapped to (-pi, pi] without calling np.angle."""
     zp = phases.copy()
-    odd = zp[1::2]
-    zp[1::2] = np.where(odd > 0.0, odd - np.pi, odd + np.pi)
+    pi_val = np.float32(np.pi) if zp.dtype == np.float32 else np.pi
+    zero_val = np.float32(0.0) if zp.dtype == np.float32 else 0.0
+    if zp.ndim == 2 and axis in (1, -1):
+        odd = zp[:, 1::2]
+        zp[:, 1::2] = np.where(odd > zero_val, odd - pi_val, odd + pi_val)
+    else:
+        odd = zp[1::2]
+        zp[1::2] = np.where(odd > zero_val, odd - pi_val, odd + pi_val)
     return zp
 
 
@@ -1474,25 +1490,24 @@ def _synthesize_shifted_peaks_frames_kernel(
     zp_sign: np.ndarray,
     ratios: np.ndarray,
     active: np.ndarray,
+    out_buf: np.ndarray,
     n_fft: int,
     hop_length: int,
     lobe_radius: int,
     suppress_sidelobes: bool,
     formant_ratio: float,
     normalize_energy: bool,
-) -> tuple[np.ndarray, np.ndarray]:
-    """JIT-compiled frame loop for peak detection, IPL, cepstral envelope, and Hann-lobe scatter."""
-    n_bins = stft_re.shape[0]
-    n_frames = stft_re.shape[1]
-    out_re_all = np.zeros((n_bins, n_frames), dtype=np.float64)
-    out_im_all = np.zeros((n_bins, n_frames), dtype=np.float64)
+) -> np.ndarray:
+    """JIT-compiled frame-major ``(n_frames, n_bins)`` float32 loop with float64 phase accumulators."""
+    n_frames = stft_re.shape[0]
+    n_bins = stft_re.shape[1]
     if n_frames == 0:
-        return out_re_all, out_im_all
+        return out_buf
 
     prev_phase = np.empty(n_bins, dtype=np.float64)
     next_phase = np.empty(n_bins, dtype=np.float64)
     for k in range(n_bins):
-        prev_phase[k] = in_zp_phase_all[k, 0]
+        prev_phase[k] = float(in_zp_phase_all[0, k])
     prev_was_shifted = False
 
     peaks_buf = np.empty(n_bins, dtype=np.int64)
@@ -1505,23 +1520,26 @@ def _synthesize_shifted_peaks_frames_kernel(
     omega_scale = two_pi / float(n_fft)
     hop_f = float(hop_length)
     max_bin_f = float(n_bins - 1)
+    c_zero = np.complex64(0.0 + 0.0j)
 
     for t in range(n_frames):
-        r = ratios[t]
+        r = float(ratios[t])
         if (not active[t]) or abs(r - 1.0) < 1e-4:
             for k in range(n_bins):
-                out_re_all[k, t] = stft_re[k, t]
-                out_im_all[k, t] = stft_im[k, t]
-                prev_phase[k] = in_zp_phase_all[k, t]
+                out_buf[t, k] = np.complex64(
+                    complex(float(stft_re[t, k]), float(stft_im[t, k]))
+                )
+                prev_phase[k] = float(in_zp_phase_all[t, k])
             prev_was_shifted = False
             continue
 
         max_mag = 0.0
         for k in range(n_bins):
-            mv = mags[k, t]
+            mv = float(mags[t, k])
             max_mag = max(max_mag, mv)
         if max_mag <= 1e-12:
             for k in range(n_bins):
+                out_buf[t, k] = c_zero
                 prev_phase[k] = 0.0
             prev_was_shifted = False
             continue
@@ -1529,20 +1547,20 @@ def _synthesize_shifted_peaks_frames_kernel(
         peak_thresh = max_mag * 1e-4
         n_peaks = 0
         for k in range(2, n_bins - 2):
-            c = mags[k, t]
+            c = float(mags[t, k])
             if (
                 c > peak_thresh
-                and c >= mags[k - 1, t]
-                and c > mags[k + 1, t]
-                and c >= mags[k - 2, t]
-                and c > mags[k + 2, t]
+                and c >= float(mags[t, k - 1])
+                and c > float(mags[t, k + 1])
+                and c >= float(mags[t, k - 2])
+                and c > float(mags[t, k + 2])
             ):
                 if suppress_sidelobes:
                     lo = k - 3 if k >= 3 else 0
                     hi = k + 3 if k + 3 < n_bins else n_bins - 1
                     local_max = c
                     for j in range(lo, hi + 1):
-                        mj = mags[j, t]
+                        mj = float(mags[t, j])
                         local_max = max(local_max, mj)
                     if c < 0.05 * local_max:
                         continue
@@ -1551,9 +1569,10 @@ def _synthesize_shifted_peaks_frames_kernel(
 
         if n_peaks == 0:
             for k in range(n_bins):
-                out_re_all[k, t] = stft_re[k, t]
-                out_im_all[k, t] = stft_im[k, t]
-                prev_phase[k] = in_zp_phase_all[k, t]
+                out_buf[t, k] = np.complex64(
+                    complex(float(stft_re[t, k]), float(stft_im[t, k]))
+                )
+                prev_phase[k] = float(in_zp_phase_all[t, k])
             prev_was_shifted = False
             continue
 
@@ -1565,7 +1584,7 @@ def _synthesize_shifted_peaks_frames_kernel(
         for idx in range(n_peaks):
             p = peaks_buf[idx]
             p_f = float(p)
-            k_src_f = inst_omega_all[p, t] * bin_scale
+            k_src_f = float(inst_omega_all[t, p]) * bin_scale
             if k_src_f < p_f - 0.55:
                 k_src_f = p_f - 0.55
             elif k_src_f > p_f + 0.55:
@@ -1578,7 +1597,7 @@ def _synthesize_shifted_peaks_frames_kernel(
 
             dst_w_p = k_dst_f * omega_scale
             if (not prev_was_shifted) or t == 0:
-                phi_raw = in_zp_phase_all[p, t]
+                phi_raw = float(in_zp_phase_all[t, p])
             else:
                 phi_raw = prev_phase[p_dst] + dst_w_p * hop_f
 
@@ -1595,7 +1614,7 @@ def _synthesize_shifted_peaks_frames_kernel(
             else:
                 w_p = math.sin(pi * u0) / (pi * u0 * (1.0 - u0 * u0))
             w_p = max(w_p, 0.25)
-            amp_p = mags[p, t] / w_p
+            amp_p = float(mags[t, p]) / w_p
 
             # Linear interpolation of cepstral log-envelope at k_src_f and env_lookup
             ks_c = k_src_f
@@ -1606,7 +1625,8 @@ def _synthesize_shifted_peaks_frames_kernel(
             i0 = int(ks_c)
             i1 = i0 + 1 if i0 + 1 < n_bins else n_bins - 1
             fr = ks_c - float(i0)
-            env_src = env_smooth[i0, t] + fr * (env_smooth[i1, t] - env_smooth[i0, t])
+            es0 = float(env_smooth[t, i0])
+            env_src = es0 + fr * (float(env_smooth[t, i1]) - es0)
 
             env_lookup = k_dst_f / formant_ratio if formant_ratio != 1.0 else k_dst_f
             if env_lookup < 0.0:
@@ -1616,7 +1636,8 @@ def _synthesize_shifted_peaks_frames_kernel(
             j0 = int(env_lookup)
             j1 = j0 + 1 if j0 + 1 < n_bins else n_bins - 1
             fr2 = env_lookup - float(j0)
-            env_dst = env_smooth[j0, t] + fr2 * (env_smooth[j1, t] - env_smooth[j0, t])
+            ed0 = float(env_smooth[t, j0])
+            env_dst = ed0 + fr2 * (float(env_smooth[t, j1]) - ed0)
 
             de = env_dst - env_src
             if de < -3.5:
@@ -1654,7 +1675,7 @@ def _synthesize_shifted_peaks_frames_kernel(
             in_e = 0.0
             out_e = 0.0
             for k in range(1, n_bins - 1):
-                mv = mags[k, t]
+                mv = float(mags[t, k])
                 in_e += mv * mv
                 out_e += frame_re[k] * frame_re[k] + frame_im[k] * frame_im[k]
             if in_e > 1e-24 and out_e > 1e-24:
@@ -1666,17 +1687,17 @@ def _synthesize_shifted_peaks_frames_kernel(
                 e_gain = g
 
         for k in range(n_bins):
-            zs = zp_sign[k] * e_gain
-            out_re_all[k, t] = frame_re[k] * zs
-            out_im_all[k, t] = frame_im[k] * zs
+            zs = float(zp_sign[k]) * e_gain
+            out_buf[t, k] = np.complex64(complex(frame_re[k] * zs, frame_im[k] * zs))
             prev_phase[k] = next_phase[k]
         prev_was_shifted = True
 
-    return out_re_all, out_im_all
+    return out_buf
 
 
 def _synthesize_shifted_peaks_frames(
-    stft_mat: np.ndarray,
+    stft_re: np.ndarray,
+    stft_im: np.ndarray,
     mags: np.ndarray,
     in_zp_phase_all: np.ndarray,
     inst_omega_all: np.ndarray,
@@ -1692,20 +1713,28 @@ def _synthesize_shifted_peaks_frames(
     suppress_sidelobes: bool,
     formant_ratio: float,
     normalize_energy: bool = False,
+    out_buf: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Run peak-shifted STFT synthesis via JIT kernel with vectorized NumPy fallback."""
+    """Run peak-shifted STFT synthesis on frame-major ``(n_frames, n_bins)`` float32 arrays."""
+    n_frames, n_bins = stft_re.shape
+    if out_buf is None or out_buf.shape != (n_frames, n_bins):
+        out_stft = np.empty((n_frames, n_bins), dtype=np.complex64)
+    else:
+        out_stft = out_buf
+
     kernel = _get_jit_kernel(_synthesize_shifted_peaks_frames_kernel)
     if kernel is not _synthesize_shifted_peaks_frames_kernel:
-        out_re, out_im = kernel(
-            np.ascontiguousarray(stft_mat.real, dtype=np.float64),
-            np.ascontiguousarray(stft_mat.imag, dtype=np.float64),
-            np.ascontiguousarray(mags, dtype=np.float64),
-            np.ascontiguousarray(in_zp_phase_all, dtype=np.float64),
-            np.ascontiguousarray(inst_omega_all, dtype=np.float64),
-            np.ascontiguousarray(env_smooth, dtype=np.float64),
-            np.ascontiguousarray(zp_sign, dtype=np.float64),
+        return kernel(
+            stft_re,
+            stft_im,
+            mags,
+            in_zp_phase_all,
+            inst_omega_all,
+            env_smooth,
+            zp_sign,
             np.ascontiguousarray(ratios, dtype=np.float64),
             np.ascontiguousarray(active, dtype=np.bool_),
+            out_stft,
             int(n_fft),
             int(hop_length),
             int(lobe_radius),
@@ -1713,37 +1742,37 @@ def _synthesize_shifted_peaks_frames(
             float(formant_ratio),
             bool(normalize_energy),
         )
-        return out_re + 1j * out_im
 
-    n_bins, n_frames = stft_mat.shape
-    out_stft = np.zeros_like(stft_mat)
-    prev_out_zp_phase = in_zp_phase_all[:, 0].copy()
+    out_stft.fill(np.complex64(0.0 + 0.0j))
+    if n_frames == 0:
+        return out_stft
+
+    prev_out_zp_phase = in_zp_phase_all[0].astype(np.float64, copy=True)
     prev_was_shifted = False
 
     for t in range(n_frames):
-        frame = stft_mat[:, t]
-        in_mag = mags[:, t]
-        in_zp_phase = in_zp_phase_all[:, t]
+        in_mag = mags[t]
+        in_zp_phase = in_zp_phase_all[t]
 
         r = float(ratios[t])
         if (not bool(active[t])) or abs(r - 1.0) < 1e-4:
-            out_stft[:, t] = frame
-            prev_out_zp_phase = in_zp_phase.copy()
+            out_stft[t] = stft_re[t] + np.complex64(1j) * stft_im[t]
+            prev_out_zp_phase = in_zp_phase.astype(np.float64, copy=True)
             prev_was_shifted = False
             continue
 
         max_mag = float(np.max(in_mag))
         if max_mag <= 1e-12:
-            out_stft[:, t] = 0.0
+            out_stft[t] = np.complex64(0.0 + 0.0j)
             prev_out_zp_phase = np.zeros(n_bins, dtype=np.float64)
             prev_was_shifted = False
             continue
 
         out_zp, next_out_zp_phase = _synthesize_shifted_peaks_frame(
-            in_mag=in_mag,
-            in_zp_phase=in_zp_phase,
-            inst_omega=inst_omega_all[:, t],
-            env_log=env_smooth[:, t],
+            in_mag=in_mag.astype(np.float64, copy=False),
+            in_zp_phase=in_zp_phase.astype(np.float64, copy=False),
+            inst_omega=inst_omega_all[t].astype(np.float64, copy=False),
+            env_log=env_smooth[t].astype(np.float64, copy=False),
             prev_out_zp_phase=prev_out_zp_phase,
             r=r,
             t=t,
@@ -1757,12 +1786,12 @@ def _synthesize_shifted_peaks_frames(
             normalize_energy=normalize_energy,
         )
         if out_zp is None:
-            out_stft[:, t] = frame
-            prev_out_zp_phase = in_zp_phase.copy()
+            out_stft[t] = stft_re[t] + np.complex64(1j) * stft_im[t]
+            prev_out_zp_phase = in_zp_phase.astype(np.float64, copy=True)
             prev_was_shifted = False
             continue
 
-        out_stft[:, t] = out_zp * zp_sign
+        out_stft[t] = (out_zp * zp_sign).astype(np.complex64, copy=False)
         prev_out_zp_phase = next_out_zp_phase
         prev_was_shifted = True
 
@@ -1781,9 +1810,10 @@ def _phase_vocoder_frame_shift(
     """Shift voiced STFT frames with identity phase locking, cepstral formant preservation, and V/UV crossfades."""
     from scipy import signal
 
-    n = ch_data.size
-    _, _, stft_mat = signal.stft(
-        ch_data,
+    ch_f32 = np.asarray(ch_data, dtype=np.float32)
+    n = ch_f32.size
+    _, _, stft_raw = signal.stft(
+        ch_f32,
         fs=SAMPLE_RATE,
         window="hann",
         nperseg=n_fft,
@@ -1791,7 +1821,7 @@ def _phase_vocoder_frame_shift(
         boundary="zeros",
         padded=True,
     )
-    n_bins, n_frames = stft_mat.shape
+    n_bins, n_frames = stft_raw.shape
 
     # Align frame-level pitch curves to exact STFT frame count.
     if shift_ratios.size != n_frames:
@@ -1821,42 +1851,56 @@ def _phase_vocoder_frame_shift(
             ext_ratios[t] = ext_ratios[t + 1]
 
     bin_indices = np.arange(n_bins, dtype=np.float64)
-    omega_nom = 2.0 * np.pi * bin_indices / float(n_fft)
-    expected_adv = omega_nom * float(hop_length)
+    omega_nom = (2.0 * np.pi * bin_indices / float(n_fft)).astype(np.float32)
+    expected_adv = (omega_nom * np.float32(hop_length)).astype(np.float32)
     # Zero-phase window centering factor (-1)^k converts causal Hann STFT lobes to constant phase.
-    zp_sign = np.where((np.arange(n_bins) & 1) == 0, 1.0, -1.0)
+    zp_sign = np.where((np.arange(n_bins) & 1) == 0, np.float32(1.0), np.float32(-1.0))
     lifter = _cepstral_lifter(n_fft, cepstral_order)
+
+    # Frame-major C-contiguous (n_frames, n_bins) float32 views
+    stft_re = np.ascontiguousarray(stft_raw.real.T, dtype=np.float32)
+    stft_im = np.ascontiguousarray(stft_raw.imag.T, dtype=np.float32)
+    mags = np.ascontiguousarray(np.abs(stft_raw).T, dtype=np.float32)
+    in_phases = np.ascontiguousarray(np.angle(stft_raw).T, dtype=np.float32)
+    del stft_raw
 
     # Precompute relative-floored cepstral envelopes with a zero-Nyquist 5-frame temporal
     # smoother so inter-harmonic valley flicker does not modulate harmonic amplitudes.
-    mags = np.abs(stft_mat)
-    frame_peaks = np.maximum(np.max(mags, axis=0, keepdims=True), 1e-12)
-    log_mags = np.log(np.maximum(mags, frame_peaks * 1e-4))
-    env_logs = _cepstral_envelope(log_mags, lifter, n_fft)
+    frame_peaks = np.maximum(np.max(mags, axis=1, keepdims=True), np.float32(1e-12))
+    log_mags = np.log(np.maximum(mags, frame_peaks * np.float32(1e-4)))
+    env_logs = _cepstral_envelope(log_mags, lifter, n_fft, axis=1)
+    del log_mags
     if n_frames >= 2:
-        t_kernel = np.array([0.125, 0.25, 0.25, 0.25, 0.125], dtype=np.float64)
-        padded_env = np.pad(env_logs, ((0, 0), (2, 2)), mode="edge")
-        env_smooth = (
-            t_kernel[0] * padded_env[:, :-4]
-            + t_kernel[1] * padded_env[:, 1:-3]
-            + t_kernel[2] * padded_env[:, 2:-2]
-            + t_kernel[3] * padded_env[:, 3:-1]
-            + t_kernel[4] * padded_env[:, 4:]
+        t_kernel = np.array([0.125, 0.25, 0.25, 0.25, 0.125], dtype=np.float32)
+        padded_env = np.pad(env_logs, ((2, 2), (0, 0)), mode="edge")
+        env_smooth = np.ascontiguousarray(
+            t_kernel[0] * padded_env[:-4]
+            + t_kernel[1] * padded_env[1:-3]
+            + t_kernel[2] * padded_env[2:-2]
+            + t_kernel[3] * padded_env[3:-1]
+            + t_kernel[4] * padded_env[4:],
+            dtype=np.float32,
         )
+        del padded_env, env_logs
     else:
-        env_smooth = env_logs
+        env_smooth = np.ascontiguousarray(env_logs, dtype=np.float32)
 
-    in_phases = np.angle(stft_mat)
-    inst_omega_all = np.empty_like(mags)
-    inst_omega_all[:, 0] = omega_nom
+    inst_omega_all = np.empty((n_frames, n_bins), dtype=np.float32)
+    inst_omega_all[0] = omega_nom
     if n_frames > 1:
-        dphi = in_phases[:, 1:] - in_phases[:, :-1] - expected_adv[:, np.newaxis]
-        dphi -= 2.0 * np.pi * np.round(dphi / (2.0 * np.pi))
-        inst_omega_all[:, 1:] = omega_nom[:, np.newaxis] + dphi / float(hop_length)
-    in_zp_phase_all = _zero_phase_from_angles(in_phases)
+        two_pi_f32 = np.float32(2.0 * np.pi)
+        inv_two_pi_f32 = np.float32(1.0 / (2.0 * np.pi))
+        inv_hop_f32 = np.float32(1.0 / float(hop_length))
+        dphi = in_phases[1:] - in_phases[:-1] - expected_adv[np.newaxis, :]
+        dphi -= two_pi_f32 * np.round(dphi * inv_two_pi_f32)
+        inst_omega_all[1:] = omega_nom[np.newaxis, :] + dphi * inv_hop_f32
+        del dphi
+    in_zp_phase_all = _zero_phase_from_angles(in_phases, axis=1)
+    del in_phases
 
     out_stft = _synthesize_shifted_peaks_frames(
-        stft_mat,
+        stft_re,
+        stft_im,
         mags,
         in_zp_phase_all,
         inst_omega_all,
@@ -1880,14 +1924,19 @@ def _phase_vocoder_frame_shift(
         noverlap=n_fft - hop_length,
         input_onesided=True,
         boundary=True,
+        time_axis=0,
+        freq_axis=1,
     )
+    recon = recon.astype(np.float32, copy=False)
     if recon.size < n:
         recon = np.pad(recon, (0, n - recon.size))
     recon = recon[:n]
 
     # Smoothly crossfade between shifted wet signal and dry bypass at voiced/unvoiced boundaries.
-    v_blend = _voiced_crossfade_mask(voiced, n, hop_length, crossfade_ms=8.0)
-    return ch_data * (1.0 - v_blend) + recon * v_blend
+    v_blend = _voiced_crossfade_mask(voiced, n, hop_length, crossfade_ms=8.0).astype(
+        np.float32, copy=False
+    )
+    return ch_f32 * (np.float32(1.0) - v_blend) + recon * v_blend
 
 
 def pitch_correct(
@@ -1945,9 +1994,9 @@ def pitch_correct(
     if n < n_fft:
         return AudioBuffer(buf.data.copy())
 
-    dry = buf.data.astype(np.float64)
-    mono = 0.5 * (dry[0] + dry[1])
-    if float(np.sqrt(np.mean(mono**2))) <= 1e-6:
+    dry = buf.data.astype(np.float32, copy=False)
+    mono = np.float32(0.5) * (dry[0] + dry[1])
+    if float(np.sqrt(np.mean(mono * mono, dtype=np.float64))) <= 1e-6:
         return AudioBuffer(buf.data.copy())
 
     expected_frames = n // hop_length + 1
@@ -2050,8 +2099,8 @@ def formant_shift(
     fft_size = max(256, int(n_fft))
     hop = max(64, min(fft_size // 2, int(hop_length)))
 
-    dry = buf.data.astype(np.float64)
-    if float(np.sqrt(np.mean(dry**2))) <= 1e-12:
+    dry = buf.data.astype(np.float32, copy=False)
+    if float(np.sqrt(np.mean(dry * dry, dtype=np.float64))) <= 1e-12:
         return AudioBuffer(buf.data.copy())
 
     # Pad very short buffers to at least one full FFT window.
@@ -2066,6 +2115,20 @@ def formant_shift(
     # Clamp source bin coordinates into valid range; attenuate extrapolated top gently.
     src_clamped = np.clip(src_bins, 0.0, float(n_bins - 1))
     out_of_range = src_bins > float(n_bins - 1)
+    idx0 = np.floor(src_clamped).astype(np.int64)
+    idx1 = np.minimum(idx0 + 1, n_bins - 1)
+    frac = (src_clamped - idx0).astype(np.float32)[:, np.newaxis]
+    one_minus_frac = np.float32(1.0) - frac
+    if np.any(out_of_range):
+        excess_rolloff = np.minimum(
+            np.float32(6.0),
+            np.maximum(0.0, src_bins[out_of_range] - float(n_bins - 1)).astype(
+                np.float32
+            )[:, np.newaxis]
+            * np.float32(0.05),
+        )
+    else:
+        excess_rolloff = None
 
     wet_channels: list[np.ndarray] = []
     for ch in range(2):
@@ -2079,27 +2142,24 @@ def formant_shift(
             padded=True,
         )
         mag = np.abs(z)
-        phase = np.angle(z)
-        log_mag = np.log(np.maximum(mag, 1e-7))
+        log_mag = np.log(np.maximum(mag, np.float32(1e-7)))
+        del mag
 
         # Extract smooth spectral envelope via real cepstrum
-        env_log = _cepstral_envelope(log_mag, lifter, fft_size)
-        fine_log = log_mag - env_log
+        env_log = _cepstral_envelope(log_mag, lifter, fft_size, axis=0)
+        del log_mag
 
         # Vectorized linear interpolation of spectral envelope along frequency axis
-        idx0 = np.floor(src_clamped).astype(np.int64)
-        idx1 = np.minimum(idx0 + 1, n_bins - 1)
-        frac = (src_clamped - idx0)[:, np.newaxis]
-        warped_env = (1.0 - frac) * env_log[idx0, :] + frac * env_log[idx1, :]
-        if np.any(out_of_range):
+        warped_env = one_minus_frac * env_log[idx0, :] + frac * env_log[idx1, :]
+        if excess_rolloff is not None:
             # Gentle roll-off for frequencies mapped above Nyquist when shifting down
-            excess = np.maximum(0.0, src_bins[out_of_range] - float(n_bins - 1))
-            warped_env[out_of_range, :] -= np.minimum(6.0, excess[:, np.newaxis] * 0.05)
+            warped_env[out_of_range, :] -= excess_rolloff
 
-        # Clamp envelope delta to avoid extreme resonant spikes
-        delta_env = np.clip(warped_env - env_log, -3.5, 3.5)
-        new_mag = np.exp(fine_log + env_log + delta_env)
-        z_new = new_mag * np.exp(1j * phase)
+        # Apply warped cepstral gain directly in complex64 without phase decomposition
+        delta_env = np.clip(warped_env - env_log, np.float32(-3.5), np.float32(3.5))
+        del warped_env, env_log
+        z_new = (z * np.exp(delta_env)).astype(np.complex64, copy=False)
+        del z, delta_env
 
         _, recon = signal.istft(
             z_new,
@@ -2110,12 +2170,14 @@ def formant_shift(
             input_onesided=True,
             boundary=True,
         )
+        del z_new
+        recon = recon.astype(np.float32, copy=False)
         if recon.size < n:
             recon = np.pad(recon, (0, n - recon.size))
         wet_channels.append(recon[:n])
 
     wet = np.vstack(wet_channels)
-    return _soft_ceiling(dry * (1.0 - m) + wet * m)
+    return _soft_ceiling(dry * np.float32(1.0 - m) + wet * np.float32(m))
 
 
 def _diatonic_step_shift(
@@ -2154,7 +2216,8 @@ def _diatonic_step_shift(
 
 
 def _synthesize_harmonizer_voice(
-    stft_mat: np.ndarray,
+    stft_re: np.ndarray,
+    stft_im: np.ndarray,
     mags: np.ndarray,
     env_smooth: np.ndarray,
     inst_omega_all: np.ndarray,
@@ -2167,17 +2230,17 @@ def _synthesize_harmonizer_voice(
     n_fft: int,
     hop_length: int,
     n_samples: int,
-    in_zp_phase_all: np.ndarray | None = None,
+    in_zp_phase_all: np.ndarray,
+    out_buf: np.ndarray | None = None,
 ) -> np.ndarray:
     """Synthesize one pitch-shifted + formant-shifted voice from a shared STFT/cepstral analysis."""
     from scipy import signal
 
     formant_ratio = 2.0 ** (float(np.clip(formant_shift_st, -12.0, 12.0)) / 12.0)
 
-    if in_zp_phase_all is None:
-        in_zp_phase_all = _zero_phase_from_angles(np.angle(stft_mat))
     out_stft = _synthesize_shifted_peaks_frames(
-        stft_mat,
+        stft_re,
+        stft_im,
         mags,
         in_zp_phase_all,
         inst_omega_all,
@@ -2192,6 +2255,7 @@ def _synthesize_harmonizer_voice(
         suppress_sidelobes=False,
         formant_ratio=formant_ratio,
         normalize_energy=True,
+        out_buf=out_buf,
     )
 
     _, recon = signal.istft(
@@ -2202,7 +2266,10 @@ def _synthesize_harmonizer_voice(
         noverlap=n_fft - hop_length,
         input_onesided=True,
         boundary=True,
+        time_axis=0,
+        freq_axis=1,
     )
+    recon = recon.astype(np.float32, copy=False)
     if recon.size < n_samples:
         recon = np.pad(recon, (0, n_samples - recon.size))
     return recon[:n_samples]
@@ -2291,13 +2358,13 @@ def vocal_harmonizer(
     n = buf.num_samples
     n_fft = 2048
     hop_length = 512
-    dry = buf.data.astype(np.float64)
-    mono = 0.5 * (dry[0] + dry[1])
-    if n < n_fft or float(np.sqrt(np.mean(mono**2))) <= 1e-6:
+    dry = buf.data.astype(np.float32, copy=False)
+    mono = np.float32(0.5) * (dry[0] + dry[1])
+    if n < n_fft or float(np.sqrt(np.mean(mono * mono, dtype=np.float64))) <= 1e-6:
         return AudioBuffer(buf.data.copy())
 
-    # Single-pass shared STFT + cepstral envelope + instantaneous frequency analysis
-    _, _, stft_mat = signal.stft(
+    # Single-pass shared STFT + cepstral envelope + instantaneous frequency analysis (frame-major float32)
+    _, _, stft_raw = signal.stft(
         mono,
         fs=SAMPLE_RATE,
         window="hann",
@@ -2306,25 +2373,38 @@ def vocal_harmonizer(
         boundary="zeros",
         padded=True,
     )
-    n_bins, n_frames = stft_mat.shape
+    n_bins, n_frames = stft_raw.shape
     bin_indices = np.arange(n_bins, dtype=np.float64)
-    omega_nom = 2.0 * np.pi * bin_indices / float(n_fft)
-    expected_adv = omega_nom * float(hop_length)
-    zp_sign = np.where((np.arange(n_bins) & 1) == 0, 1.0, -1.0)
-    mags = np.abs(stft_mat)
-    frame_peaks = np.maximum(np.max(mags, axis=0, keepdims=True), 1e-12)
-    log_mags = np.log(np.maximum(mags, frame_peaks * 1e-4))
-    lifter = _cepstral_lifter(n_fft, _DEFAULT_CEPSTRAL_ORDER)
-    env_smooth = _cepstral_envelope(log_mags, lifter, n_fft)
+    omega_nom = (2.0 * np.pi * bin_indices / float(n_fft)).astype(np.float32)
+    expected_adv = (omega_nom * np.float32(hop_length)).astype(np.float32)
+    zp_sign = np.where((np.arange(n_bins) & 1) == 0, np.float32(1.0), np.float32(-1.0))
 
-    phases = np.angle(stft_mat)
-    in_zp_phase_all = _zero_phase_from_angles(phases)
-    inst_omega_all = np.empty_like(phases)
-    inst_omega_all[:, 0] = omega_nom
+    stft_re = np.ascontiguousarray(stft_raw.real.T, dtype=np.float32)
+    stft_im = np.ascontiguousarray(stft_raw.imag.T, dtype=np.float32)
+    mags = np.ascontiguousarray(np.abs(stft_raw).T, dtype=np.float32)
+    phases = np.ascontiguousarray(np.angle(stft_raw).T, dtype=np.float32)
+    del stft_raw
+
+    frame_peaks = np.maximum(np.max(mags, axis=1, keepdims=True), np.float32(1e-12))
+    log_mags = np.log(np.maximum(mags, frame_peaks * np.float32(1e-4)))
+    lifter = _cepstral_lifter(n_fft, _DEFAULT_CEPSTRAL_ORDER)
+    env_smooth = np.ascontiguousarray(
+        _cepstral_envelope(log_mags, lifter, n_fft, axis=1), dtype=np.float32
+    )
+    del log_mags
+
+    in_zp_phase_all = _zero_phase_from_angles(phases, axis=1)
+    inst_omega_all = np.empty((n_frames, n_bins), dtype=np.float32)
+    inst_omega_all[0] = omega_nom
     if n_frames > 1:
-        dphi = phases[:, 1:] - phases[:, :-1] - expected_adv[:, np.newaxis]
-        dphi = dphi - 2.0 * np.pi * np.round(dphi / (2.0 * np.pi))
-        inst_omega_all[:, 1:] = omega_nom[:, np.newaxis] + dphi / float(hop_length)
+        two_pi_f32 = np.float32(2.0 * np.pi)
+        inv_two_pi_f32 = np.float32(1.0 / (2.0 * np.pi))
+        inv_hop_f32 = np.float32(1.0 / float(hop_length))
+        dphi = phases[1:] - phases[:-1] - expected_adv[np.newaxis, :]
+        dphi -= two_pi_f32 * np.round(dphi * inv_two_pi_f32)
+        inst_omega_all[1:] = omega_nom[np.newaxis, :] + dphi * inv_hop_f32
+        del dphi
+    del phases
 
     if mode_norm == "diatonic":
         f0_aligned, voiced = _track_f0_downsampled(
@@ -2347,7 +2427,8 @@ def vocal_harmonizer(
     rng = np.random.default_rng(int(seed))
     hum_ms = max(0.0, float(humanize_ms))
     hum_cents = max(0.0, float(humanize_cents))
-    wet = np.zeros((2, n), dtype=np.float64)
+    wet = np.zeros((2, n), dtype=np.float32)
+    out_buf = np.empty((n_frames, n_bins), dtype=np.complex64)
 
     for v_val, pan_v, gain_db_v, fmt_v in zip(
         voice_list, voice_pans, voice_gains, voice_formants, strict=True
@@ -2377,7 +2458,8 @@ def vocal_harmonizer(
         shifts = np.clip(shifts, -24.0, 24.0)
         ratios = np.where(voiced, 2.0 ** (shifts / 12.0), 1.0)
         sig = _synthesize_harmonizer_voice(
-            stft_mat,
+            stft_re,
+            stft_im,
             mags,
             env_smooth,
             inst_omega_all,
@@ -2390,20 +2472,21 @@ def vocal_harmonizer(
             hop_length=hop_length,
             n_samples=n,
             in_zp_phase_all=in_zp_phase_all,
+            out_buf=out_buf,
         )
         # Optional humanize micro-delay
         if hum_ms > 0.0:
             delay_samps = round(float(rng.uniform(0.0, hum_ms)) * 1e-3 * SAMPLE_RATE)
             if 0 < delay_samps < n:
                 sig = np.concatenate(
-                    [np.zeros(delay_samps, dtype=np.float64), sig[:-delay_samps]]
+                    [np.zeros(delay_samps, dtype=np.float32), sig[:-delay_samps]]
                 )
         gain_lin = 10.0 ** (gain_db_v / 20.0)
         angle = (pan_v + 1.0) * (math.pi * 0.25)
-        wet[0] += sig * (gain_lin * math.cos(angle))
-        wet[1] += sig * (gain_lin * math.sin(angle))
+        wet[0] += sig * np.float32(gain_lin * math.cos(angle))
+        wet[1] += sig * np.float32(gain_lin * math.sin(angle))
 
-    return _soft_ceiling(dry * (1.0 - m) + wet * m)
+    return _soft_ceiling(dry * np.float32(1.0 - m) + wet * np.float32(m))
 
 
 def vocal_doubler(

@@ -246,6 +246,55 @@ def resolve_render_timeline(
     return tl, tl.seconds_to_samples(total_sec)
 
 
+def note_gate_samples(
+    note: NoteEvent,
+    tl: Timeline,
+    *,
+    min_samples: int = 1,
+    cc_cache: ChannelMidiCache | None = None,
+    total_samples: int | None = None,
+) -> tuple[int, int]:
+    """Return ``(start_sample, gate_samples)`` for ``note`` on ``tl`` (tempo-map & CC64 aware)."""
+    start_beat = float(note.start_beat)
+    start = max(0, int(tl.beats_to_samples(start_beat)))
+    s_off = int(tl.beats_to_samples(start_beat + float(note.duration_beats)))
+    if cc_cache is not None:
+        s_downs, s_ups = cc_cache.sustain(int(note.channel))
+        if s_downs:
+            cap = total_samples if total_samples is not None else s_off
+            s_off = extend_for_sustain(s_off, s_downs, s_ups, cap)
+    gate = max(int(min_samples), s_off - start)
+    return start, gate
+
+
+def note_duration_seconds(
+    note: NoteEvent,
+    tl: Timeline,
+    *,
+    min_seconds: float = 0.0,
+    cc_cache: ChannelMidiCache | None = None,
+    total_samples: int | None = None,
+) -> float:
+    """Return tempo-map-aware duration in seconds for ``note`` on ``tl`` (with optional CC64 sustain)."""
+    start_beat = float(note.start_beat)
+    end_beat = start_beat + float(note.duration_beats)
+    if cc_cache is not None:
+        s_downs, s_ups = cc_cache.sustain(int(note.channel))
+        if s_downs:
+            start_s = max(0, int(tl.beats_to_samples(start_beat)))
+            s_off = int(tl.beats_to_samples(end_beat))
+            cap = total_samples if total_samples is not None else s_off
+            s_off_ext = extend_for_sustain(s_off, s_downs, s_ups, cap)
+            if s_off_ext > s_off:
+                return max(
+                    float(min_seconds), float(s_off_ext - start_s) / float(SAMPLE_RATE)
+                )
+    dur_s = float(tl.beats_to_seconds(end_beat)) - float(
+        tl.beats_to_seconds(start_beat)
+    )
+    return max(float(min_seconds), dur_s)
+
+
 class ChannelMidiCache:
     """Lazy per-channel cache for MIDI CC curves, CC64 sustain windows, and pitch bends."""
 

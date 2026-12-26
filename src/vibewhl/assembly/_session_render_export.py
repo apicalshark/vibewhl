@@ -382,9 +382,18 @@ def _stage_and_publish_render_outputs(
                     ExportBatchItem(path=staged_file, config=cfg, metadata=eff_meta)
                 )
             if mix_batch_items:
+                from vibewhl.assembly._session_export import (
+                    _export_mix_batch_with_sidecars,
+                )
+
                 export_tasks.append(
                     functools.partial(
-                        export_buffer_batch, mix_mastered, mix_batch_items
+                        _export_mix_batch_with_sidecars,
+                        mix_mastered,
+                        mix_batch_items,
+                        stage_path,
+                        out_root,
+                        staged_mix_files,
                     )
                 )
 

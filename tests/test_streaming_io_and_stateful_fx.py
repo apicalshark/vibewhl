@@ -393,7 +393,6 @@ def test_registry_streaming_safety_classification() -> None:
         "reverb",
         "distortion",
         "gain",
-        "pitch_shift",
         "phaser",
         "limiter",
         "noise_gate",
@@ -403,6 +402,7 @@ def test_registry_streaming_safety_classification() -> None:
         assert FX_STAGE_REGISTRY[name].stream_safe is True, (
             f"{name} should be stream_safe"
         )
+    assert FX_STAGE_REGISTRY["pitch_shift"].stream_safe is False
 
     assert FX_STAGE_REGISTRY["stereo_matrix"].stream_safe is True
     assert FX_STAGE_REGISTRY["stereo_width"].stream_safe is True
@@ -713,3 +713,46 @@ def test_stream_reader_soxr_vhq_44100_to_48000_low_aliasing_and_no_clicks(
     noise_power = float(np.sum(spec[~carrier_mask] ** 2)) + 1e-30
     snr_db = 10.0 * np.log10(carrier_power / noise_power)
     assert snr_db > 85.0
+
+
+def test_stream_process_file_limiter_continuity_tail_and_pitch_shift_guard(
+    tmp_path: Path,
+) -> None:
+    """Item 5: Streaming limiter continuity at chunk boundary, tail_seconds, and pitch_shift rejection."""
+    from vibewhl.fx import FX_STAGE_REGISTRY
+
+    n = SAMPLE_RATE * 3
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    sig = (0.8 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    stereo = np.stack([sig, sig])
+    in_wav = tmp_path / "sine_3s.wav"
+    sf.write(str(in_wav), stereo.T, SAMPLE_RATE, subtype="FLOAT")
+
+    out_wav = tmp_path / "limited_stream.wav"
+    FXChain().limiter(ceiling_db=-6.0).process_file(
+        in_wav, out_wav, chunk_frames=SAMPLE_RATE
+    )
+    streamed_data, sr = sf.read(str(out_wav), dtype="float32", always_2d=True)
+    assert sr == SAMPLE_RATE
+    assert streamed_data.shape[0] == n
+
+    single_shot = FXChain().limiter(ceiling_db=-6.0).process(AudioBuffer(stereo))
+    # Zero dropout at chunk boundary 48000..48240
+    boundary = streamed_data[48000:48240, 0]
+    assert float(np.max(np.abs(boundary))) > 0.25
+    np.testing.assert_allclose(streamed_data[:, 0], single_shot.data[0], atol=2e-2)
+
+    # tail_seconds > 0 extends output duration as requested
+    out_tail = tmp_path / "limited_tail.wav"
+    FXChain().limiter(ceiling_db=-6.0).process_file(
+        in_wav, out_tail, chunk_frames=SAMPLE_RATE, tail_seconds=0.5
+    )
+    tail_data, _ = sf.read(str(out_tail), dtype="float32", always_2d=True)
+    assert tail_data.shape[0] == n + SAMPLE_RATE // 2
+
+    # pitch_shift is marked non-stream-safe and rejected by process_file
+    assert FX_STAGE_REGISTRY["pitch_shift"].stream_safe is False
+    with pytest.raises(NotImplementedError):
+        FXChain().pitch_shift(semitones=2.0).process_file(
+            in_wav, tmp_path / "ps.wav", chunk_frames=SAMPLE_RATE
+        )
