@@ -182,6 +182,11 @@ if TYPE_CHECKING:
         record_asset_trace,
         resolve_asset_path,
     )
+    from vibewhl.core._cue_sheet import (
+        CueTrack,
+        format_album_cue_sheet,
+        write_album_cue_sheet,
+    )
     from vibewhl.core._wav_chunks import read_wav_riff_chunks
     from vibewhl.core._wildcards import (
         ALLOWED_WILDCARDS,
@@ -222,6 +227,10 @@ if TYPE_CHECKING:
         SkewLFO,
         SlewLimiter,
         StateMorph,
+    )
+    from vibewhl.core.articulation import (
+        ArticulationMap,
+        ArticulationRule,
     )
     from vibewhl.core.automation import (
         AutomationLane,
@@ -512,6 +521,7 @@ if TYPE_CHECKING:
     )
     from vibewhl.core.scene_matrix import (
         ClipSlot,
+        CompiledSceneMatrix,
         FollowAction,
         Scene,
         SceneMatrix,
@@ -674,6 +684,8 @@ _LAZY_IMPORTS: dict[str, str] = {
     "ANTI_DENORMAL_OFFSET": "vibewhl.core.dsp",
     "AccentLevel": "vibewhl.theory.meter",
     "AssetNotFoundError": "vibewhl.core.errors",
+    "ArticulationMap": "vibewhl.core.articulation",
+    "ArticulationRule": "vibewhl.core.articulation",
     "AudioAnalysisReport": "vibewhl.core.analysis",
     "AudioAnalyzer": "vibewhl.core.analysis",
     "AudioBuffer": "vibewhl.core.buffer",
@@ -693,7 +705,9 @@ _LAZY_IMPORTS: dict[str, str] = {
     "Clip": "vibewhl.core.playlist",
     "ClipSlot": "vibewhl.core.scene_matrix",
     "CorruptAudioError": "vibewhl.core.errors",
+    "CompiledSceneMatrix": "vibewhl.core.scene_matrix",
     "CueMarker": "vibewhl.core._wav_chunks",
+    "CueTrack": "vibewhl.core._cue_sheet",
     "DSPExecutionError": "vibewhl.core.errors",
     "DitherMode": "vibewhl.core.dither",
     "EnvelopeFollower": "vibewhl.core.modulation",
@@ -855,6 +869,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "flush_subnormals": "vibewhl.core.dsp",
     "format_abc": "vibewhl.core.score_io",
     "format_bitdepth": "vibewhl.core._wildcards",
+    "format_album_cue_sheet": "vibewhl.core._cue_sheet",
     "format_cue_sheet": "vibewhl.core._cue_sheet",
     "format_cues_csv": "vibewhl.core.timeline_interchange",
     "format_cues_edl": "vibewhl.core.timeline_interchange",
@@ -995,6 +1010,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "transcribe_audio": "vibewhl.core.transcription",
     "validate_m4a_export": "vibewhl.core.buffer",
     "validate_m4a_export_options": "vibewhl.core.buffer",
+    "write_album_cue_sheet": "vibewhl.core._cue_sheet",
     "write_cue_sheet": "vibewhl.core._cue_sheet",
     "ArpgenMidi": "vibewhl.core.downspout_midi",
     "BassgenMidi": "vibewhl.core.downspout_midi",
@@ -1072,6 +1088,8 @@ __all__ = [
     "AnalogEG",
     "AquanodeModularPatch",
     "ArpgenMidi",
+    "ArticulationMap",
+    "ArticulationRule",
     "AssetNotFoundError",
     "AssetProviderProtocol",
     "AssetRecord",
@@ -1099,10 +1117,12 @@ __all__ = [
     "ClipFXProtocol",
     "ClipSlot",
     "CompRegion",
+    "CompiledSceneMatrix",
     "ConductorMidi",
     "CorruptAudioError",
     "CounterpointerMidi",
     "CueMarker",
+    "CueTrack",
     "CurveCV",
     "DSPExecutionError",
     "DXEnvelope",
@@ -1326,6 +1346,7 @@ __all__ = [
     "flam_notes",
     "flush_subnormals",
     "format_abc",
+    "format_album_cue_sheet",
     "format_bitdepth",
     "format_cue_sheet",
     "format_cues_csv",
@@ -1445,6 +1466,7 @@ __all__ = [
     "validate_m4a_export",
     "validate_m4a_export_options",
     "validate_oversample",
+    "write_album_cue_sheet",
     "write_cue_sheet",
 ]
 

@@ -2457,6 +2457,79 @@ class SFZInstrument(ExpressiveInstrumentMixin):
 
         return AudioBuffer(out)
 
+    def export_sfz(
+        self,
+        path: str | Path,
+        *,
+        copy_samples: bool = False,
+        samples_dir: str = "samples",
+        comment: str | None = None,
+    ) -> Path:
+        """Serialize this instrument's regions to an SFZ file at ``path``.
+
+        When ``copy_samples=True``, copies referenced sample files into
+        ``Path(path).parent / samples_dir`` so the exported SFZ is self-contained.
+        """
+        out_path = Path(path)
+        out_dir = out_path.parent
+        out_dir.mkdir(parents=True, exist_ok=True)
+        export_regions: list[SFZRegion] = []
+        if copy_samples:
+            dest_samples = out_dir / samples_dir
+            dest_samples.mkdir(parents=True, exist_ok=True)
+            copied: dict[Path, Path] = {}
+            for reg in self.regions:
+                src_p = Path(reg.sample)
+                if src_p not in copied:
+                    dst_p = dest_samples / src_p.name
+                    if dst_p.exists() and dst_p.resolve() != src_p.resolve():
+                        stem, suf = src_p.stem, src_p.suffix
+                        n = 2
+                        while (dest_samples / f"{stem}_{n}{suf}").exists():
+                            n += 1
+                        dst_p = dest_samples / f"{stem}_{n}{suf}"
+                    if src_p.is_file() and (
+                        not dst_p.exists() or dst_p.resolve() != src_p.resolve()
+                    ):
+                        shutil.copy2(src_p, dst_p)
+                    copied[src_p] = dst_p
+                reg_copy = copy.deepcopy(reg)
+                reg_copy.sample = copied[src_p]
+                export_regions.append(reg_copy)
+        else:
+            export_regions = list(self.regions)
+        return write_sfz(export_regions, out_path, comment=comment)
+
+    def to_articulation_map(self) -> Any:
+        """Extract an :class:`ArticulationMap` from this instrument's SFZ keyswitches."""
+        from vibewhl.core.articulation import ArticulationMap, ArticulationRule
+
+        if self.sfz_path.is_file():
+            art_map = ArticulationMap.from_sfz(self.sfz_path, name=self.sfz_path.stem)
+            if art_map.rules:
+                return art_map
+
+        rules: dict[str, ArticulationRule] = {}
+        default_art: str | None = None
+        seen_ks: set[int] = set()
+        for reg in self.regions:
+            if reg.sw_last is not None and reg.sw_last not in seen_ks:
+                seen_ks.add(reg.sw_last)
+                art_name = f"ks_{reg.sw_last}"
+                rules[art_name] = ArticulationRule(
+                    name=art_name,
+                    keyswitch=int(reg.sw_last),
+                )
+                if reg.sw_default is not None and int(reg.sw_default) == int(
+                    reg.sw_last
+                ):
+                    default_art = art_name
+        return ArticulationMap(
+            name=self.sfz_path.stem or "sfz",
+            rules=rules,
+            default_articulation=default_art,
+        )
+
     def iter_assets(self) -> Iterator[AssetReference]:
         """Yield the SFZ definition file and all referenced region sample files."""
         orig = getattr(self, "source_path", None) or str(getattr(self, "sfz_path", ""))
@@ -2490,3 +2563,128 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                         resolved_path=p.resolve() if p.is_file() else None,
                         sfz_root=sfz_root,
                     )
+
+
+def _format_sfz_number(value: float) -> str:
+    if abs(value - round(value)) < 1e-6:
+        return str(round(value))
+    return f"{value:.6f}".rstrip("0").rstrip(".")
+
+
+def write_sfz(
+    regions: Sequence[SFZRegion],
+    path: str | Path,
+    *,
+    global_opcodes: Mapping[str, Any] | None = None,
+    default_path: str | None = None,
+    comment: str | None = None,
+) -> Path:
+    """Serialize a sequence of :class:`SFZRegion` objects to a pure-Python SFZ v2 file."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_dir = out_path.parent.resolve()
+
+    lines: list[str] = []
+    if comment:
+        for line in str(comment).splitlines():
+            lines.append(f"// {line}")
+        lines.append("")
+
+    if default_path:
+        clean_dp = str(default_path).replace("\\", "/")
+        if not clean_dp.endswith("/"):
+            clean_dp += "/"
+        lines.append("<control>")
+        lines.append(f"default_path={clean_dp}")
+        lines.append("")
+
+    if global_opcodes:
+        lines.append("<global>")
+        for k, v in global_opcodes.items():
+            if v is not None:
+                lines.append(f"{k}={v}")
+        lines.append("")
+
+    for reg in regions:
+        sample_p = Path(reg.sample)
+        try:
+            rel_sample = sample_p.resolve().relative_to(out_dir).as_posix()
+        except ValueError:
+            rel_sample = sample_p.as_posix()
+        if default_path:
+            dp_prefix = str(default_path).replace("\\", "/").rstrip("/") + "/"
+            rel_sample = rel_sample.removeprefix(dp_prefix)
+
+        tokens: list[str] = [
+            f"sample={rel_sample}",
+            f"lokey={int(reg.lokey)}",
+            f"hikey={int(reg.hikey)}",
+            f"pitch_keycenter={int(reg.pitch_keycenter)}",
+        ]
+        if int(reg.lovel) != 0 or int(reg.hivel) != 127:
+            tokens.append(f"lovel={int(reg.lovel)}")
+            tokens.append(f"hivel={int(reg.hivel)}")
+        if int(reg.seq_length) > 1:
+            tokens.append(f"seq_length={int(reg.seq_length)}")
+            tokens.append(f"seq_position={int(reg.seq_position)}")
+        if abs(float(reg.volume_db)) > 1e-6:
+            tokens.append(f"volume={_format_sfz_number(float(reg.volume_db))}")
+        if abs(float(reg.pan)) > 1e-6:
+            tokens.append(f"pan={_format_sfz_number(float(reg.pan))}")
+        if abs(float(reg.width) - 100.0) > 1e-6:
+            tokens.append(f"width={_format_sfz_number(float(reg.width))}")
+        if abs(float(reg.tune_cents)) > 1e-6:
+            tokens.append(f"tune={_format_sfz_number(float(reg.tune_cents))}")
+        if int(reg.transpose) != 0:
+            tokens.append(f"transpose={int(reg.transpose)}")
+        if reg.amp_veltrack_explicit or abs(float(reg.amp_veltrack) - 100.0) > 1e-6:
+            tokens.append(f"amp_veltrack={_format_sfz_number(float(reg.amp_veltrack))}")
+        if abs(float(reg.ampeg_attack) - 0.005) > 1e-6:
+            tokens.append(f"ampeg_attack={_format_sfz_number(float(reg.ampeg_attack))}")
+        if abs(float(reg.ampeg_decay)) > 1e-6:
+            tokens.append(f"ampeg_decay={_format_sfz_number(float(reg.ampeg_decay))}")
+        if abs(float(reg.ampeg_sustain) - 100.0) > 1e-6:
+            tokens.append(
+                f"ampeg_sustain={_format_sfz_number(float(reg.ampeg_sustain))}"
+            )
+        if abs(float(reg.ampeg_release) - 0.35) > 1e-6:
+            tokens.append(
+                f"ampeg_release={_format_sfz_number(float(reg.ampeg_release))}"
+            )
+        if reg.loop_mode and reg.loop_mode != "no_loop":
+            tokens.append(f"loop_mode={reg.loop_mode}")
+            if reg.loop_start is not None:
+                tokens.append(f"loop_start={int(reg.loop_start)}")
+            if reg.loop_end is not None:
+                tokens.append(f"loop_end={int(reg.loop_end)}")
+        if int(reg.offset) > 0:
+            tokens.append(f"offset={int(reg.offset)}")
+        if reg.trigger and reg.trigger != "attack":
+            tokens.append(f"trigger={reg.trigger}")
+        if reg.sw_lokey is not None:
+            tokens.append(f"sw_lokey={int(reg.sw_lokey)}")
+        if reg.sw_hikey is not None:
+            tokens.append(f"sw_hikey={int(reg.sw_hikey)}")
+        if reg.sw_last is not None:
+            tokens.append(f"sw_last={int(reg.sw_last)}")
+        if reg.sw_default is not None:
+            tokens.append(f"sw_default={int(reg.sw_default)}")
+        if reg.group is not None:
+            tokens.append(f"group={int(reg.group)}")
+        if reg.off_by is not None:
+            tokens.append(f"off_by={int(reg.off_by)}")
+            if reg.off_mode and reg.off_mode != "fast":
+                tokens.append(f"off_mode={reg.off_mode}")
+        if reg.cutoff is not None:
+            tokens.append(f"cutoff={_format_sfz_number(float(reg.cutoff))}")
+            if abs(float(reg.resonance)) > 1e-6:
+                tokens.append(f"resonance={_format_sfz_number(float(reg.resonance))}")
+            if reg.fil_type and reg.fil_type != "lpf_2p":
+                tokens.append(f"fil_type={reg.fil_type}")
+
+        lines.append("<region>")
+        lines.extend(tokens)
+        lines.append("")
+
+    out_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    return out_path

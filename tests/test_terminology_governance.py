@@ -284,6 +284,9 @@ def test_glossary_defines_all_audited_subsystems() -> None:
         "core/pitch_map.py": "Elastic Warp",
         "core/scene_matrix.py": "Playlist",
         "core/timeline_interchange.py": "Timeline",
+        "core/articulation.py": "Note Event",
+        "instruments/autosampler.py": "SFZ Bank",
+        "assembly/album.py": "Mix",
     }
     src_root = REPO_ROOT / "src" / "vibewhl"
     live_public_modules: set[str] = set()

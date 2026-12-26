@@ -515,7 +515,17 @@ def test_export_catalog_formats_dither_metadata_and_functions() -> None:
         assert entry["description"].strip(), f"{name} has empty description"
 
     all_formats = [fmt.value for fmt in ExportFormat]
-    assert all_formats == ["wav", "flac", "mp3", "ogg", "aiff", "m4a"]
+    assert all_formats == [
+        "wav",
+        "rf64",
+        "w64",
+        "flac",
+        "mp3",
+        "ogg",
+        "opus",
+        "aiff",
+        "m4a",
+    ]
     assert xc["ExportFormat"]["presets"] == all_formats
     formats_meta = xc["ExportFormat"]["formats"]
     assert set(formats_meta) == set(all_formats)

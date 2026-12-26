@@ -22,6 +22,7 @@ from vibewhl.core.playlist import (
     Playlist,
     SectionsLane,
 )
+from vibewhl.theory.meter import MeterChange, MeterMap
 
 FollowActionKind = Literal[
     "none",
@@ -92,6 +93,72 @@ class Scene:
             raise ParameterValidationError(
                 f"Scene.length_bars must be > 0, got {self.length_bars}"
             )
+
+
+@dataclass
+class CompiledSceneMatrix:
+    """Full arrangement compilation result from :meth:`SceneMatrix.compile_arrangement`."""
+
+    playlist: Playlist
+    sections: SectionsLane
+    tempo_points: list[tuple[float, float]] = field(default_factory=list)
+    meter_changes: list[tuple[int, tuple[int, int]]] = field(default_factory=list)
+    total_bars: float = 0.0
+    total_beats: float = 0.0
+    scene_sequence: list[str] = field(default_factory=list)
+
+    def to_meter_map(self) -> MeterMap | None:
+        """Convert ``meter_changes`` into a :class:`MeterMap`, or ``None`` if empty."""
+        if not self.meter_changes:
+            return None
+        dedup: dict[int, tuple[int, int]] = {}
+        for bar_idx, (num, den) in self.meter_changes:
+            dedup[max(0, int(bar_idx))] = (int(num), int(den))
+        if 0 not in dedup:
+            first_bar = min(dedup)
+            dedup[0] = dedup[first_bar]
+        changes = tuple(
+            MeterChange(bar=bar, numerator=num, denominator=den)
+            for bar, (num, den) in sorted(dedup.items())
+        )
+        return MeterMap(changes=changes)
+
+
+def _add_slot_clip_to_playlist(
+    playlist: Playlist,
+    track_name: str,
+    slot: ClipSlot,
+    start_beat: float,
+    max_length_beats: float,
+    bpb: float,
+) -> None:
+    if slot.mute or slot.clip is None or max_length_beats <= 1e-9:
+        return
+    clip_len_beats = (
+        float(slot.length_bars) * bpb
+        if slot.length_bars is not None
+        else max_length_beats
+    )
+    clip_len_beats = min(clip_len_beats, max_length_beats)
+    if clip_len_beats <= 1e-9:
+        return
+    if isinstance(slot.clip, Pattern):
+        pclip = PatternClip(
+            pattern=copy.deepcopy(slot.clip),
+            start_beat=start_beat,
+            length_beats=clip_len_beats,
+        )
+        playlist.add_clip(track_name, pclip)
+    elif isinstance(slot.clip, PatternClip):
+        pclip = copy.deepcopy(slot.clip)
+        pclip.start_beat = start_beat
+        pclip.length_beats = clip_len_beats
+        playlist.add_clip(track_name, pclip)
+    elif isinstance(slot.clip, AudioClip):
+        aclip = copy.deepcopy(slot.clip)
+        aclip.start_beat = start_beat
+        aclip.length_beats = clip_len_beats
+        playlist.add_clip(track_name, aclip)
 
 
 def _resolve_next_index(
@@ -255,9 +322,177 @@ class SceneMatrix:
         playlist.sections = sections
         return playlist, sections
 
+    def compile_arrangement(
+        self,
+        *,
+        bars: float = 16.0,
+        start_scene: int = 0,
+        seed: int = 0,
+        default_bpm: float | None = None,
+        default_meter: tuple[int, int] | None = None,
+    ) -> CompiledSceneMatrix:
+        """Compile scenes, per-scene tempo/meter, and clip/scene follow-actions into a :class:`CompiledSceneMatrix`."""
+        total_bars = float(bars)
+        if total_bars <= 0.0:
+            raise ParameterValidationError(
+                f"SceneMatrix.compile_arrangement bars must be > 0, got {bars}"
+            )
+        playlist = Playlist()
+        sections = SectionsLane()
+        if not self.scenes:
+            playlist.sections = sections
+            return CompiledSceneMatrix(playlist=playlist, sections=sections)
+
+        rng = np.random.default_rng(int(seed))
+        cur_idx: int | None = max(0, min(len(self.scenes) - 1, int(start_scene)))
+        cur_bar = 0.0
+        cur_beat = 0.0
+        active_bpb = float(self.beats_per_bar)
+        active_meter: tuple[int, int] | None = default_meter
+        if active_meter is not None:
+            num_d, den_d = int(active_meter[0]), int(active_meter[1])
+            active_bpb = float(num_d) * (4.0 / float(den_d))
+
+        tempo_points: list[tuple[float, float]] = []
+        meter_changes: list[tuple[int, tuple[int, int]]] = []
+        scene_sequence: list[str] = []
+
+        while cur_bar < total_bars - 1e-9 and cur_idx is not None:
+            scene = self.scenes[cur_idx]
+            scene_fa = scene.follow_action
+            raw_step_bars = (
+                float(scene_fa.after_bars)
+                if scene_fa is not None
+                else float(scene.length_bars)
+            )
+            step_bars = min(raw_step_bars, total_bars - cur_bar)
+            if step_bars <= 1e-9:
+                break
+
+            if scene.meter is not None:
+                m_num, m_den = int(scene.meter[0]), int(scene.meter[1])
+                if m_num < 1 or m_den not in (1, 2, 4, 8, 16, 32):
+                    raise ParameterValidationError(
+                        f"Invalid Scene.meter {scene.meter!r} on scene '{scene.name}'"
+                    )
+                if not meter_changes and cur_bar > 1e-9 and active_meter is not None:
+                    meter_changes.append((0, active_meter))
+                active_meter = (m_num, m_den)
+                active_bpb = float(m_num) * (4.0 / float(m_den))
+                bar_int = round(cur_bar)
+                if not meter_changes or meter_changes[-1][1] != active_meter:
+                    meter_changes.append((bar_int, active_meter))
+
+            if scene.tempo is not None:
+                bpm_val = float(scene.tempo)
+                if bpm_val <= 0.0:
+                    raise ParameterValidationError(
+                        f"Scene.tempo must be > 0 on scene '{scene.name}', got {scene.tempo}"
+                    )
+                if (
+                    not tempo_points
+                    and cur_beat > 1e-9
+                    and default_bpm is not None
+                    and float(default_bpm) > 0.0
+                ):
+                    tempo_points.append((0.0, float(default_bpm)))
+                if not tempo_points or abs(tempo_points[-1][1] - bpm_val) > 1e-9:
+                    tempo_points.append((cur_beat, bpm_val))
+
+            start_beat = cur_beat
+            length_beats = step_bars * active_bpb
+
+            sec_name = scene.name
+            if sec_name in sections:
+                suffix = 2
+                while f"{scene.name}_{suffix}" in sections:
+                    suffix += 1
+                sec_name = f"{scene.name}_{suffix}"
+            sections.add_section(
+                name=sec_name,
+                start_beat=start_beat,
+                length_beats=length_beats,
+            )
+            scene_sequence.append(scene.name)
+
+            for track_name, initial_slot in scene.slots.items():
+                slot_bar_offset = 0.0
+                active_slot_scene_idx: int | None = cur_idx
+                cur_slot: ClipSlot | None = initial_slot
+
+                while (
+                    slot_bar_offset < step_bars - 1e-9
+                    and cur_slot is not None
+                    and active_slot_scene_idx is not None
+                ):
+                    rem_bars = step_bars - slot_bar_offset
+                    slot_fa = cur_slot.follow_action
+                    if slot_fa is None:
+                        _add_slot_clip_to_playlist(
+                            playlist,
+                            track_name,
+                            cur_slot,
+                            start_beat + slot_bar_offset * active_bpb,
+                            rem_bars * active_bpb,
+                            active_bpb,
+                        )
+                        break
+
+                    sub_bars = min(float(slot_fa.after_bars), rem_bars)
+                    _add_slot_clip_to_playlist(
+                        playlist,
+                        track_name,
+                        cur_slot,
+                        start_beat + slot_bar_offset * active_bpb,
+                        sub_bars * active_bpb,
+                        active_bpb,
+                    )
+                    slot_bar_offset += sub_bars
+                    if slot_bar_offset >= step_bars - 1e-9:
+                        break
+                    chosen_slot_act = (
+                        slot_fa.action
+                        if float(rng.random()) <= float(slot_fa.chance)
+                        else slot_fa.alt_action
+                    )
+                    next_slot_idx = _resolve_next_index(
+                        chosen_slot_act,
+                        active_slot_scene_idx,
+                        len(self.scenes),
+                        rng,
+                    )
+                    if next_slot_idx is None:
+                        break
+                    active_slot_scene_idx = next_slot_idx
+                    cur_slot = self.scenes[next_slot_idx].slots.get(track_name)
+
+            cur_bar += step_bars
+            cur_beat += length_beats
+            if scene_fa is None:
+                cur_idx = (cur_idx + 1) % len(self.scenes)
+            else:
+                chosen = (
+                    scene_fa.action
+                    if float(rng.random()) <= float(scene_fa.chance)
+                    else scene_fa.alt_action
+                )
+                cur_idx = _resolve_next_index(chosen, cur_idx, len(self.scenes), rng)
+
+        playlist.sections = sections
+        return CompiledSceneMatrix(
+            playlist=playlist,
+            sections=sections,
+            tempo_points=tempo_points,
+            meter_changes=meter_changes,
+            total_bars=cur_bar,
+            total_beats=cur_beat,
+            scene_sequence=scene_sequence,
+        )
+
 
 __all__ = [
     "ClipSlot",
+    "CompiledSceneMatrix",
     "FollowAction",
     "FollowActionKind",
     "Scene",

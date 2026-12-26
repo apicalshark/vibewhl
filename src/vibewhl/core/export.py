@@ -392,12 +392,60 @@ class ExportMetadata:
     cue_markers: tuple[CueMarker, ...] = ()
     sampler_loop: SamplerLoop | None = None
     ixml: IxmlMetadata | None = None
-    replaygain_track_gain: float | str | None = None
-    replaygain_track_peak: float | str | None = None
-    replaygain_album_gain: float | str | None = None
-    replaygain_album_peak: float | str | None = None
-    r128_track_gain: int | float | str | None = None
-    r128_album_gain: int | float | str | None = None
+    replaygain_track_gain: Annotated[
+        float | str | None,
+        Param(
+            min=-60.0,
+            max=60.0,
+            unit="dB",
+            description="ReplayGain 2.0 track gain adjustment",
+        ),
+    ] = None
+    replaygain_track_peak: Annotated[
+        float | str | None,
+        Param(
+            min=0.0,
+            max=10.0,
+            unit="linear",
+            description="ReplayGain 2.0 track sample peak",
+        ),
+    ] = None
+    replaygain_album_gain: Annotated[
+        float | str | None,
+        Param(
+            min=-60.0,
+            max=60.0,
+            unit="dB",
+            description="ReplayGain 2.0 album gain adjustment",
+        ),
+    ] = None
+    replaygain_album_peak: Annotated[
+        float | str | None,
+        Param(
+            min=0.0,
+            max=10.0,
+            unit="linear",
+            description="ReplayGain 2.0 album sample peak",
+        ),
+    ] = None
+    r128_track_gain: Annotated[
+        int | float | str | None,
+        Param(
+            min=-128.0,
+            max=128.0,
+            unit="dB",
+            description="RFC 7845 / EBU R128 track gain",
+        ),
+    ] = None
+    r128_album_gain: Annotated[
+        int | float | str | None,
+        Param(
+            min=-128.0,
+            max=128.0,
+            unit="dB",
+            description="RFC 7845 / EBU R128 album gain",
+        ),
+    ] = None
     chapters: tuple[ChapterMarker, ...] = ()
 
     def __post_init__(self) -> None:

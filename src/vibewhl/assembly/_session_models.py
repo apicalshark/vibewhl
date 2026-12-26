@@ -14,6 +14,7 @@ from vibewhl.core.analysis import (
     StemDiagnostics,
     StemMaskingEntry,
 )
+from vibewhl.core.articulation import ArticulationMap
 from vibewhl.core.automation import AutomationLane
 from vibewhl.core.buffer import (
     AudioBuffer,
@@ -229,6 +230,7 @@ class Track:
     key_mode: KeyMode = "snap"
     fader_db: float = 0.0
     midi_fx: MidiFXChain | MidiFXRack | None = None
+    articulation_map: ArticulationMap | None = None
     tuning: TuningProtocol | Callable[[int], float] | None = None
     overlap_mode: OverlapMode = "crossfade"
     gain_db: InitVar[float | None] = None

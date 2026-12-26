@@ -15,6 +15,8 @@ from vibewhl.assembly._session_models import (
     Track,
     _snapshot_sends,
 )
+from vibewhl.assembly._session_scene import apply_track_midi_post
+from vibewhl.core.articulation import ArticulationMap
 from vibewhl.core.automation import AutomationLane
 from vibewhl.core.buffer import AudioBuffer, PanLaw, PanMode
 from vibewhl.core.errors import (
@@ -76,6 +78,7 @@ class _SessionTracksMixin(_SessionMixinHost):
         delay_ms: float = 0.0,
         fx: FXChain | None = None,
         midi_fx: MidiFXChain | None = None,
+        articulation_map: ArticulationMap | None = None,
         tuning: TuningProtocol | Callable[[int], float] | None = None,
         bus: str = "master",
         sends: SendsSpec = None,
@@ -202,6 +205,7 @@ class _SessionTracksMixin(_SessionMixinHost):
             key_mode=key_mode,
             fader_db=fader_db,
             midi_fx=midi_fx,
+            articulation_map=articulation_map,
             tuning=tuning,
             overlap_mode=overlap_mode,
         )
@@ -672,20 +676,17 @@ class _SessionTracksMixin(_SessionMixinHost):
             )
         if notes:
             notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
-        if track.midi_fx is not None:
-            notes, cc_events, pitch_bends = track.midi_fx.process(
+        if track.midi_fx is not None or track.articulation_map is not None:
+            notes, cc_events, pitch_bends = apply_track_midi_post(
+                track,
                 notes,
                 cc_events,
                 pitch_bends,
-                key_resolver=self.playlist.key_map.key_at,
+                sections,
+                self.playlist.key_map.key_at,
+                limit,
+                clip_ctrl,
             )
-            notes, cc_events, pitch_bends = filter_events_for_muted_sections(
-                notes, cc_events, pitch_bends, sections
-            )
-            notes = [e for e in notes if float(e.start_beat) < limit]
-            if clip_ctrl:
-                cc_events = [e for e in cc_events if float(e.beat) < limit]
-                pitch_bends = [e for e in pitch_bends if float(e.beat) < limit]
         result = (notes, cc_events, pitch_bends)
         if cache is not None:
             with cache_lock:

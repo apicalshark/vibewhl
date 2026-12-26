@@ -2970,6 +2970,93 @@ class BeatSlicer(ExpressiveInstrumentMixin):
 
         return AudioBuffer(out)
 
+    def to_drum_kit(
+        self,
+        *,
+        start_note: int | None = None,
+        midi_notes: Sequence[int] | None = None,
+        mapping: str = "chromatic",
+        pad_names: Sequence[str] | None = None,
+        gain_db: float | Sequence[float] | Mapping[int, float] | None = None,
+        pan: float | Sequence[float] | Mapping[int, float] | None = None,
+        tune_semitones: float | Sequence[float] | Mapping[int, float] | None = None,
+        vel_to_gain_db: float = 0.0,
+        choke_groups: Mapping[int, Sequence[int]] | None = None,
+        exclusive: bool | None = None,
+        choke_fade_ms: float | None = None,
+        include_fx: bool = True,
+        skip_empty: bool = True,
+    ) -> Any:
+        """Convert this slicer's slices into a playable :class:`DrumKit`.
+
+        Inherits per-slice gain, pan, tuning, FX, choke groups, and exclusivity
+        from the :class:`BeatSlicer` unless explicitly overridden.
+        """
+        from typing import cast
+
+        from vibewhl.instruments.drum_kit import DrumKit, _process_pad_buffer
+
+        eff_start = self.base_note if start_note is None else int(start_note)
+        eff_exclusive = self.exclusive if exclusive is None else bool(exclusive)
+        eff_choke_fade = (
+            self.choke_fade_ms if choke_fade_ms is None else float(choke_fade_ms)
+        )
+        eff_gain: float | Sequence[float] | Mapping[int, float] = (
+            {idx: cfg.gain_db for idx, cfg in self.slice_configs.items()}
+            if gain_db is None
+            else gain_db
+        )
+        eff_pan: float | Sequence[float] | Mapping[int, float] = (
+            {idx: cfg.pan for idx, cfg in self.slice_configs.items()}
+            if pan is None
+            else pan
+        )
+        eff_tune: float | Sequence[float] | Mapping[int, float] = (
+            {idx: cfg.tune_semitones for idx, cfg in self.slice_configs.items()}
+            if tune_semitones is None
+            else tune_semitones
+        )
+        eff_choke = self.choke_groups if choke_groups is None else choke_groups
+        kit = DrumKit.from_audio_slices(
+            self.slices,
+            start_note=eff_start,
+            midi_notes=midi_notes,
+            mapping=cast(Any, mapping),
+            pad_names=pad_names,
+            gain_db=eff_gain,
+            pan=eff_pan,
+            tune_semitones=eff_tune,
+            vel_to_gain_db=vel_to_gain_db,
+            choke_groups=eff_choke,
+            exclusive=eff_exclusive,
+            choke_fade_ms=eff_choke_fade,
+            skip_empty=skip_empty,
+        )
+        if include_fx and self.slice_fx:
+            pad_notes = sorted(kit._pad_configs)
+            for idx, sl in enumerate(self.slices):
+                if skip_empty and sl.num_samples == 0:
+                    continue
+                fx_chain = self.slice_fx.get(idx)
+                if fx_chain is None:
+                    continue
+                target_note = (
+                    int(midi_notes[idx])
+                    if midi_notes is not None and idx < len(midi_notes)
+                    else (pad_notes[idx] if idx < len(pad_notes) else eff_start + idx)
+                )
+                pad = kit._pad_configs.get(target_note)
+                if pad is not None and pad.layers and pad.layers[0].buffer is not None:
+                    pad.fx = fx_chain
+                    pad.layers[0].buffer = _process_pad_buffer(
+                        sl,
+                        gain_db=pad.gain_db,
+                        pan=pad.pan,
+                        tune_semitones=pad.tune_semitones,
+                        fx=fx_chain,
+                    )
+        return kit
+
     def iter_assets(self) -> Iterator[AssetReference]:
         """Yield external filesystem audio source and any per-slice FX assets."""
         src = getattr(self, "source", None)

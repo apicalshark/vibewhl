@@ -41,6 +41,7 @@ _NOTE_FIELDS = {
     "mod_x",
     "mod_y",
     "expression",
+    "articulation",
 }
 
 
@@ -1751,6 +1752,26 @@ class Pattern:
             track=track,
             qualities=qualities,
             min_notes=min_notes,
+        )
+
+    def apply_articulation_map(
+        self,
+        articulation_map: Any,
+        *,
+        clear_articulation: bool = False,
+    ) -> Pattern:
+        """Return a new :class:`Pattern` with ``articulation_map`` realized into keyswitches, CC switches, and note transforms."""
+        new_notes, new_cc = articulation_map.realize_events(
+            self.notes,
+            self.cc_events,
+            clear_articulation=clear_articulation,
+        )
+        return Pattern(
+            notes=new_notes,
+            name=self.name,
+            cc_events=new_cc,
+            pitch_bends=[pb.model_copy(deep=True) for pb in self.pitch_bends],
+            length_beats=self.length_beats,
         )
 
     @classmethod

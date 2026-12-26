@@ -371,9 +371,20 @@ class ScoreData:
             is_sounding_pitch=self.is_sounding_pitch,
         )
 
-    def realize_expression(self) -> ScoreData:
-        """Apply articulations (staccato/accent/tenuto/marcato) and hairpins (crescendo/diminuendo) to note velocities & durations."""
-        if not self.articulations and not self.hairpins:
+    def realize_expression(
+        self,
+        *,
+        articulation_map: Any | None = None,
+    ) -> ScoreData:
+        """Apply articulations (staccato/accent/tenuto/marcato or ``articulation_map``) and hairpins to note velocities & durations."""
+        has_note_arts = any(
+            n.articulation is not None for notes in self.parts.values() for n in notes
+        )
+        if (
+            not self.articulations
+            and not self.hairpins
+            and (articulation_map is None or not has_note_arts)
+        ):
             return self
         new_parts: dict[str, list[NoteEvent]] = {}
         for part_name, notes in self.parts.items():
@@ -386,7 +397,12 @@ class ScoreData:
                         continue
                     if abs(float(art.get("beat", -1.0)) - nb) < 1e-4:
                         kind = str(art.get("kind", "")).lower()
-                        if kind == "staccato":
+                        if (
+                            articulation_map is not None
+                            and articulation_map.get_rule(kind) is not None
+                        ):
+                            cp = cp.model_copy(update={"articulation": kind})
+                        elif kind == "staccato":
                             cp.duration_beats = max(
                                 0.05, float(cp.duration_beats) * 0.5
                             )
@@ -414,6 +430,8 @@ class ScoreData:
                             shift = delta * t
                         cp.velocity = max(1, min(127, round(cp.velocity + shift)))
                 realized.append(cp)
+            if articulation_map is not None:
+                realized, _ = articulation_map.realize_events(realized)
             new_parts[part_name] = realized
         return ScoreData(
             parts=new_parts,

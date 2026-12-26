@@ -1793,3 +1793,188 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             cli._emit_json(payload)
         else:
             typer.echo(f"Wrote {len(written)} tag(s) to {source}: {', '.join(written)}")
+
+    @app.command("master-album")
+    def master_album_cmd(
+        ctx: typer.Context,
+        sources: Annotated[
+            list[Path],
+            typer.Argument(
+                help="Ordered audio files to master and sequence into an album.",
+            ),
+        ],
+        out: Annotated[
+            Path,
+            typer.Option(
+                "--out",
+                "-o",
+                help="Output directory for mastered tracks, continuous master, CUE, and optional DDP.",
+            ),
+        ],
+        title: str = typer.Option(
+            "Untitled Album",
+            "--title",
+            help="Album title for metadata, CUE sheet, and continuous master filename.",
+        ),
+        artist: str = typer.Option(
+            "",
+            "--artist",
+            help="Album artist / performer name.",
+        ),
+        preset: str | None = typer.Option(
+            None,
+            "--preset",
+            help=(
+                "Optional delivery preset (spotify, apple_music, youtube, club, "
+                "ebu_r128, atsc_a85, podcast_stereo, cd_master)."
+            ),
+        ),
+        target_lufs: float = typer.Option(
+            -14.0,
+            "--target-lufs",
+            help="Target album integrated loudness in LUFS (overridden by --preset).",
+        ),
+        ceiling_dbtp: float = typer.Option(
+            -1.0,
+            "--ceiling-dbtp",
+            help="True-peak ceiling in dBTP (overridden by --preset).",
+        ),
+        gap: float = typer.Option(
+            2.0,
+            "--gap",
+            help="Silence gap in seconds between consecutive tracks (ignored when --crossfade > 0).",
+        ),
+        crossfade: float = typer.Option(
+            0.0,
+            "--crossfade",
+            help="Equal-power crossfade overlap in seconds between consecutive tracks.",
+        ),
+        formats: Annotated[
+            list[str] | None,
+            typer.Option(
+                "--format",
+                "-f",
+                help="Output audio format(s), e.g. wav, flac, mp3, opus (repeatable).",
+            ),
+        ] = None,
+        no_relative: bool = typer.Option(
+            False,
+            "--no-relative",
+            help="Master each track independently instead of preserving relative album loudness.",
+        ),
+        ddp: bool = typer.Option(
+            False,
+            "--ddp",
+            help="Also write a pure-Python DDP 2.00 image directory.",
+        ),
+        no_cue: bool = typer.Option(
+            False,
+            "--no-cue",
+            help="Skip generating the multi-track .cue sidecar sheet.",
+        ),
+        dry_run: bool = typer.Option(
+            False,
+            "--dry-run",
+            help="Preview album mastering plan without writing output files.",
+        ),
+        force: bool = typer.Option(
+            False,
+            "--force",
+            help="Overwrite existing files in the output directory.",
+        ),
+        json_out: bool = typer.Option(
+            False,
+            "--json",
+            help="Emit machine-readable JSON output.",
+        ),
+        compact: bool = typer.Option(
+            False,
+            "--compact",
+            help="Emit compact JSON summary (implies --json).",
+        ),
+    ) -> None:
+        """Master and sequence multiple audio files into an album with CUE, chapters, ReplayGain, and optional DDP."""
+        from vibewhl.assembly.album import AlbumMontage
+        from vibewhl.core.errors import AssetNotFoundError
+        from vibewhl.core.export import ExportFormat
+        from vibewhl.fx.master import resolve_delivery_preset
+
+        use_json = bool(json_out or compact or (ctx.obj or {}).get("json"))
+        if not sources:
+            raise cli.CLIInvalidArgumentError(
+                "master-album requires at least one audio source file."
+            )
+        for src in sources:
+            if not src.is_file():
+                raise AssetNotFoundError(f"Audio file not found: {src}", path=str(src))
+
+        norm_formats = [
+            ExportFormat(str(f).strip().lower()).value for f in (formats or ["wav"])
+        ]
+        eff_target = float(target_lufs)
+        eff_ceiling = float(ceiling_dbtp)
+        if preset is not None:
+            resolved = resolve_delivery_preset(preset)
+            eff_target = float(resolved.target_lufs)
+            eff_ceiling = float(resolved.ceiling_dbtp)
+
+        if dry_run:
+            payload: dict[str, Any] = {
+                "dry_run": True,
+                "title": title,
+                "artist": artist,
+                "out": str(out),
+                "track_count": len(sources),
+                "tracks": [str(s) for s in sources],
+                "formats": norm_formats,
+                "preset": preset,
+                "target_lufs": eff_target,
+                "ceiling_dbtp": eff_ceiling,
+                "preserve_relative_loudness": not no_relative,
+                "gap_seconds": float(gap),
+                "crossfade_seconds": float(crossfade),
+                "write_cue": not no_cue,
+                "write_ddp": bool(ddp),
+            }
+            if use_json:
+                cli._emit_json(payload)
+            else:
+                typer.echo(
+                    f"[dry-run] Would master {len(sources)} track(s) for '{title}' "
+                    f"to {out} ({', '.join(norm_formats)}, target {eff_target:.1f} LUFS / "
+                    f"{eff_ceiling:.1f} dBTP)."
+                )
+            return
+
+        if out.exists() and any(out.iterdir()) and not force:
+            raise cli.CLIInvalidArgumentError(
+                f"Output directory '{out}' is not empty; pass --force to overwrite."
+            )
+
+        montage = AlbumMontage(title=title, artist=artist)
+        for idx, src in enumerate(sources):
+            montage.add_track(
+                title=src.stem,
+                audio=src,
+                gap_seconds=0.0 if idx == 0 else float(gap),
+                crossfade_seconds=0.0 if idx == 0 else float(crossfade),
+            )
+
+        report = montage.export(
+            out,
+            formats=norm_formats,
+            target_lufs=eff_target,
+            ceiling_dbtp=eff_ceiling,
+            preserve_relative_loudness=not no_relative,
+            delivery_preset=preset,
+            write_cue=not no_cue,
+            write_ddp=ddp,
+        )
+        rep_dict = report.to_dict()
+        if use_json:
+            cli._emit_json(rep_dict)
+        else:
+            typer.echo(
+                f"Mastered album '{report.title}' ({len(report.tracks)} tracks, "
+                f"{report.album_lufs:.2f} LUFS, {report.album_true_peak_dbtp:.2f} dBTP) -> {out}"
+            )

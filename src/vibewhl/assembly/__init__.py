@@ -22,6 +22,11 @@ if TYPE_CHECKING:
         render_tasks_parallel,
         resolve_render_workers,
     )
+    from vibewhl.assembly.album import (
+        AlbumMasterReport,
+        AlbumMontage,
+        AlbumTrack,
+    )
     from vibewhl.assembly.aquanode_palettes import (
         AQUANODE_PALETTES,
         AquanodePalette,
@@ -138,6 +143,9 @@ _register_build_instrument_from_preset_handler(_lazy_build_instrument_from_prese
 
 _LAZY_IMPORTS: dict[str, str] = {
     "AQUANODE_PALETTES": "vibewhl.assembly.aquanode_palettes",
+    "AlbumMasterReport": "vibewhl.assembly.album",
+    "AlbumMontage": "vibewhl.assembly.album",
+    "AlbumTrack": "vibewhl.assembly.album",
     "AquanodePalette": "vibewhl.assembly.aquanode_palettes",
     "Bus": "vibewhl.assembly.session",
     "CatalogRegistry": "vibewhl.assembly.catalog",
@@ -202,6 +210,9 @@ _LAZY_IMPORTS: dict[str, str] = {
 
 __all__ = [
     "AQUANODE_PALETTES",
+    "AlbumMasterReport",
+    "AlbumMontage",
+    "AlbumTrack",
     "AquanodePalette",
     "Bus",
     "CatalogRegistry",
