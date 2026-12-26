@@ -422,3 +422,104 @@ def test_rpp_16_bar_roundtrip_multi_meter_auxrecv_and_lossless_audit(
     assert res.exit_code == 0, res.output
     payload = json.loads(res.output)
     assert payload["warnings"], f"Expected non-empty warnings, got {payload}"
+
+
+def test_rpp_import_bounds_audio_decode_before_full_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Oversized clips and cumulative multi-clip budgets fail fast before full decode."""
+    import soundfile as sf
+
+    from vibewhl.assembly import rpp as rpp_mod
+    from vibewhl.core.buffer import SAMPLE_RATE
+
+    # 1. Single oversized FLAC clip rejected before SoundFile.read decodes frames
+    clip_limit = SAMPLE_RATE // 4  # 0.25s limit for fast test
+    monkeypatch.setattr(rpp_mod, "_MAX_AUDIO_CLIP_SAMPLES", clip_limit)
+    monkeypatch.setattr(rpp_mod, "_MAX_AUDIO_TOTAL_SAMPLES", clip_limit * 2)
+
+    flac_path = tmp_path / "oversized.flac"
+    sf.write(
+        str(flac_path),
+        np.zeros((clip_limit + 1024, 2), dtype=np.float32),
+        SAMPLE_RATE,
+        format="FLAC",
+    )
+    rpp_oversized = tmp_path / "oversized.rpp"
+    rpp_oversized.write_text(
+        """<REAPER_PROJECT 0.1 "7.0" 0
+  TEMPO 120 4 4
+  <TRACK
+    NAME "Audio"
+    <ITEM
+      POSITION 0
+      LENGTH 1
+      <SOURCE WAVE
+        FILE "oversized.flac"
+      >
+    >
+  >
+>
+""",
+        encoding="utf-8",
+    )
+
+    read_frames = 0
+    orig_read = sf.SoundFile.read
+
+    def spy_read(self: sf.SoundFile, *args: object, **kwargs: object) -> np.ndarray:
+        nonlocal read_frames
+        data = orig_read(self, *args, **kwargs)
+        read_frames += int(data.shape[0])
+        return data
+
+    monkeypatch.setattr(sf.SoundFile, "read", spy_read)
+    with pytest.raises(ParameterValidationError, match="exceeds maximum"):
+        import_rpp(rpp_oversized)
+    assert read_frames == 0
+
+    # 2. Cumulative multi-clip budget rejects clip exceeding remaining_samples and zero-budget clip
+    half_path = tmp_path / "half.flac"
+    sf.write(
+        str(half_path),
+        np.zeros((clip_limit, 2), dtype=np.float32),
+        SAMPLE_RATE,
+        format="FLAC",
+    )
+    rpp_cum = tmp_path / "cumulative.rpp"
+    rpp_cum.write_text(
+        """<REAPER_PROJECT 0.1 "7.0" 0
+  TEMPO 120 4 4
+  <TRACK
+    NAME "Audio"
+    <ITEM
+      POSITION 0
+      LENGTH 0.25
+      <SOURCE WAVE
+        FILE "half.flac"
+      >
+    >
+    <ITEM
+      POSITION 0.5
+      LENGTH 0.25
+      <SOURCE WAVE
+        FILE "half.flac"
+      >
+    >
+    <ITEM
+      POSITION 1.0
+      LENGTH 0.25
+      <SOURCE WAVE
+        FILE "half.flac"
+      >
+    >
+  >
+>
+""",
+        encoding="utf-8",
+    )
+    read_frames = 0
+    with pytest.raises(ParameterValidationError, match="exceed"):
+        import_rpp(rpp_cum)
+    # Only the first two valid clips were decoded; the third failed before load_wav
+    assert read_frames == clip_limit * 2

@@ -365,3 +365,94 @@ class TestTask43ScaffoldingAndGenreTemplates:
         )
         assert res_dp_dry.exit_code == 0, res_dp_dry.output
         assert not canary.exists()
+
+    def test_rpp_scaffolding_rejects_symlinks_and_allows_regular_media(
+        self, tmp_path: Path
+    ) -> None:
+        """RPP scaffolding rejects symlinked media dirs/files and still copies regular media."""
+        from vibewhl.cli_templates import scaffold_from_source
+        from vibewhl.core.errors import ParameterValidationError
+
+        runner = CliRunner()
+        external_dir = tmp_path / "external_outside"
+        external_dir.mkdir()
+        canary = external_dir / "canary.txt"
+        canary.write_text("inert-canary-marker\n", encoding="utf-8")
+
+        minimal_rpp = '<REAPER_PROJECT 0.1 "7.0" 0\n  TEMPO 120 4 4\n>\n'
+
+        # 1. Symlinked file inside <stem>_media/ rejected via init --from and direct call
+        untrusted_a = tmp_path / "untrusted_a"
+        (untrusted_a / "demo_media").mkdir(parents=True)
+        (untrusted_a / "demo.rpp").write_text(minimal_rpp, encoding="utf-8")
+        (untrusted_a / "demo_media" / "canary.txt").symlink_to(canary)
+
+        out_a = tmp_path / "out_a"
+        with pytest.raises(ParameterValidationError, match="Symlink"):
+            scaffold_from_source(untrusted_a / "demo.rpp", out_a)
+        assert not (out_a / "assets" / "demo_media").exists()
+
+        res_a = runner.invoke(
+            app,
+            [
+                "init",
+                str(tmp_path / "cli_out_a"),
+                "--from",
+                str(untrusted_a / "demo.rpp"),
+            ],
+        )
+        assert res_a.exit_code != 0
+        assert not (
+            tmp_path / "cli_out_a" / "assets" / "demo_media" / "canary.txt"
+        ).exists()
+
+        # 2. Symlinked <stem>_media directory rejected via import-rpp --scaffold
+        untrusted_b = tmp_path / "untrusted_b"
+        untrusted_b.mkdir()
+        (untrusted_b / "demo.rpp").write_text(minimal_rpp, encoding="utf-8")
+        (untrusted_b / "demo_media").symlink_to(external_dir)
+
+        out_b = tmp_path / "out_b"
+        res_b = runner.invoke(
+            app,
+            ["import-rpp", str(untrusted_b / "demo.rpp"), "--scaffold", str(out_b)],
+        )
+        assert res_b.exit_code != 0
+        assert not (out_b / "assets" / "demo_media" / "canary.txt").exists()
+
+        # 3. Nested symlinked subdirectory rejected
+        untrusted_c = tmp_path / "untrusted_c"
+        (untrusted_c / "demo_media").mkdir(parents=True)
+        (untrusted_c / "demo.rpp").write_text(minimal_rpp, encoding="utf-8")
+        (untrusted_c / "demo_media" / "nested_link").symlink_to(external_dir)
+
+        out_c = tmp_path / "out_c"
+        with pytest.raises(ParameterValidationError, match="Symlink"):
+            scaffold_from_source(untrusted_c / "demo.rpp", out_c)
+        assert not (out_c / "assets" / "demo_media").exists()
+
+        # 4. Broken symlink inside <stem>_media/ rejected
+        untrusted_d = tmp_path / "untrusted_d"
+        (untrusted_d / "demo_media").mkdir(parents=True)
+        (untrusted_d / "demo.rpp").write_text(minimal_rpp, encoding="utf-8")
+        (untrusted_d / "demo_media" / "broken.wav").symlink_to(
+            tmp_path / "does_not_exist.wav"
+        )
+
+        out_d = tmp_path / "out_d"
+        with pytest.raises(ParameterValidationError, match="Symlink"):
+            scaffold_from_source(untrusted_d / "demo.rpp", out_d)
+        assert not (out_d / "assets" / "demo_media").exists()
+
+        # 5. Valid regular <stem>_media/ directory scaffolds cleanly
+        valid_dir = tmp_path / "valid_rpp"
+        (valid_dir / "demo_media" / "sub").mkdir(parents=True)
+        (valid_dir / "demo.rpp").write_text(minimal_rpp, encoding="utf-8")
+        _tone(0.1).save_wav(valid_dir / "demo_media" / "sub" / "clip.wav")
+
+        out_ok = tmp_path / "out_ok"
+        res_ok = runner.invoke(
+            app, ["init", str(out_ok), "--from", str(valid_dir / "demo.rpp")]
+        )
+        assert res_ok.exit_code == 0, res_ok.output
+        assert (out_ok / "assets" / "demo_media" / "sub" / "clip.wav").is_file()

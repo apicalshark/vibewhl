@@ -421,6 +421,11 @@ DISALLOWED_PRESET_STAGE_PARAMS: dict[str, dict[str, str]] = {
             "use 'preset' ('1x12_open', '2x12_combo', '4x12_vintage', '8x10_bass') instead."
         ),
     },
+    "NamFX": {
+        "weights_json": (
+            "use 'model' ('clean_twin', 'crunch_plex', 'high_gain_5150', or 'warm_bass') instead."
+        ),
+    },
 }
 
 

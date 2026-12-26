@@ -2394,6 +2394,8 @@ class OffworldSynth(_SwtdSynthBase):
             release_s=self.release_s,
         )
         out = np.zeros((2, total_samples), dtype=np.float64)
+        if total_samples <= 0:
+            return self._finalize_swtd(out, cc_events, tl, total_samples)
         rng = np.random.default_rng(self.seed)
         for note in notes:
             start, gate, n = self._note_window(note, tl, self.release_s)
