@@ -77,11 +77,21 @@ class MixGraphCacheState:
         *,
         base_cache: dict[str, Any] | None,
         out_cache: dict[str, Any] | None,
+        pdc_plan: dict[str, Any] | None = None,
     ) -> None:
         self.session = session
         self.total = total
         self.out_cache = out_cache
-        self.use_cache = base_cache is not None and base_cache.get("total") == total
+        self.pdc_plan = pdc_plan
+        base_pdc = base_cache.get("pdc_plan") if base_cache is not None else None
+        pdc_total_ok = (base_pdc is None and pdc_plan is None) or (
+            base_pdc is not None
+            and pdc_plan is not None
+            and base_pdc.get("max_graph_lat") == pdc_plan.get("max_graph_lat")
+        )
+        self.use_cache = (
+            base_cache is not None and base_cache.get("total") == total and pdc_total_ok
+        )
         self.base_track_cache: dict[str, dict[str, Any]] = (
             base_cache["track_cache"]
             if self.use_cache and base_cache is not None
@@ -119,6 +129,21 @@ class MixGraphCacheState:
                 self.changed_nodes.add(("track", tn))
             for bn in base_cache["active_buses"] ^ active_buses:
                 self.changed_nodes.add(("bus", bn))
+            if base_pdc is not None and pdc_plan is not None:
+                b_tlat = base_pdc.get("track_out_lat", {})
+                c_tlat = pdc_plan.get("track_out_lat", {})
+                for tn in set(b_tlat) | set(c_tlat):
+                    if b_tlat.get(tn, 0) != c_tlat.get(tn, 0):
+                        self.changed_nodes.add(("track", tn))
+                b_bin = base_pdc.get("bus_in_lat", {})
+                c_bin = pdc_plan.get("bus_in_lat", {})
+                b_bout = base_pdc.get("bus_out_lat", {})
+                c_bout = pdc_plan.get("bus_out_lat", {})
+                for bn in set(b_bin) | set(c_bin) | set(b_bout) | set(c_bout):
+                    if b_bin.get(bn, 0) != c_bin.get(bn, 0) or b_bout.get(
+                        bn, 0
+                    ) != c_bout.get(bn, 0):
+                        self.changed_nodes.add(("bus", bn))
 
         self.cur_track_cache: dict[str, dict[str, Any]] = {}
         self.cur_bus_cache: dict[str, dict[str, Any]] = {}
@@ -290,6 +315,7 @@ class MixGraphCacheState:
                 "param_curves": param_curves,
                 "fx_curves": fx_curves,
                 "mix_raw": mix_raw,
+                "pdc_plan": self.pdc_plan,
             }
         )
 
@@ -329,7 +355,6 @@ def render_session_variants(
     m4a_max_peak_dbfs: float | None,
     mix_subtype: str,
     stem_subtype: str,
-    wav_subtype: str | None,
     dither: DitherMode,
     dither_seed: int | None,
     clip_guard: ClipGuard,
@@ -403,7 +428,6 @@ def render_session_variants(
             save_bus_stems=save_bus_stems,
             mix_subtype=mix_subtype,
             stem_subtype=stem_subtype,
-            wav_subtype=wav_subtype,
             dither=dither,
             clip_guard=clip_guard,
             preserve_tail=preserve_tail,

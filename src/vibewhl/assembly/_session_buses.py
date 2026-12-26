@@ -72,7 +72,7 @@ class _SessionBusesMixin(_SessionMixinHost):
         """
         existed = name in self.buses
         if existed and not overwrite:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Bus '{name}' already exists; pass overwrite=True or use replace_bus()"
             )
         if gain_db is not None:
@@ -86,7 +86,7 @@ class _SessionBusesMixin(_SessionMixinHost):
                 abs(float(fader_db)) > 1e-12
                 and abs(float(fader_db) - float(gain_db)) > 1e-12
             ):
-                raise ValueError(
+                raise ParameterValidationError(
                     "add_bus() received both 'fader_db' and deprecated 'gain_db' with different values."
                 )
             fader_db = float(gain_db)
@@ -166,7 +166,7 @@ class _SessionBusesMixin(_SessionMixinHost):
         """
         existed = name in self.buses
         if existed and not overwrite:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Bus '{name}' already exists; pass overwrite=True or use replace_bus()"
             )
         if gain_db is not None:
@@ -180,7 +180,7 @@ class _SessionBusesMixin(_SessionMixinHost):
                 abs(float(fader_db)) > 1e-12
                 and abs(float(fader_db) - float(gain_db)) > 1e-12
             ):
-                raise ValueError(
+                raise ParameterValidationError(
                     "add_aux() received both 'fader_db' and deprecated 'gain_db' with different values."
                 )
             fader_db = float(gain_db)
@@ -251,7 +251,7 @@ class _SessionBusesMixin(_SessionMixinHost):
     ) -> Bus:
         """Replace an existing Bus/Aux in place and prune stale modulation targets."""
         if name not in self.buses:
-            raise KeyError(f"Unknown bus '{name}'")
+            raise LookupValidationError(f"Unknown bus '{name}'")
         resolved_aux = self.buses[name].is_aux if is_aux is None else bool(is_aux)
         fn = self.add_aux if resolved_aux else self.add_bus
         return fn(
@@ -277,7 +277,7 @@ class _SessionBusesMixin(_SessionMixinHost):
     def remove_bus(self, name: str) -> Bus:
         """Remove a Bus/Aux and cascade cleanup across tracks, buses, sends, modulations, automation clips, and sidechains."""
         if name not in self.buses:
-            raise KeyError(f"Unknown bus '{name}'")
+            raise LookupValidationError(f"Unknown bus '{name}'")
         drop_session = self._routes_matching(
             self.modulations, owner_kind="bus", owner=name, send_target=name
         )
@@ -352,14 +352,14 @@ class _SessionBusesMixin(_SessionMixinHost):
     def rename_bus(self, old_name: str, new_name: str) -> Bus:
         """Rename a Bus/Aux and cascade across track.bus, sends, output_bus, modulations, automation clips, and sidechains."""
         if old_name not in self.buses:
-            raise KeyError(f"Unknown bus '{old_name}'")
+            raise LookupValidationError(f"Unknown bus '{old_name}'")
         new_name = str(new_name).strip()
         if not new_name:
-            raise ValueError("Bus name cannot be empty")
+            raise ParameterValidationError("Bus name cannot be empty")
         if new_name == old_name:
             return self.buses[old_name]
         if new_name in self.buses:
-            raise ValueError(f"Bus '{new_name}' already exists")
+            raise ParameterValidationError(f"Bus '{new_name}' already exists")
 
         session_owner_hits = self._routes_matching(
             self.modulations, owner_kind="bus", owner=old_name
@@ -486,19 +486,21 @@ class _SessionBusesMixin(_SessionMixinHost):
     def _validate_vca_member(self, member: str) -> str:
         raw = str(member).strip()
         if not raw:
-            raise ValueError("VCA member name cannot be empty")
+            raise ParameterValidationError("VCA member name cannot be empty")
         if raw.startswith("track:"):
             tname = raw[6:].strip()
             if tname not in self.tracks:
-                raise KeyError(f"Unknown track '{tname}' for VCA group")
+                raise LookupValidationError(f"Unknown track '{tname}' for VCA group")
             return f"track:{tname}"
         if raw.startswith("bus:"):
             bname = raw[4:].strip()
             if bname not in self.buses:
-                raise KeyError(f"Unknown bus '{bname}' for VCA group")
+                raise LookupValidationError(f"Unknown bus '{bname}' for VCA group")
             return f"bus:{bname}"
         if raw not in self.tracks and raw not in self.buses:
-            raise KeyError(f"Unknown track or bus '{raw}' for VCA group; add it first.")
+            raise LookupValidationError(
+                f"Unknown track or bus '{raw}' for VCA group; add it first."
+            )
         return raw
 
     def add_vca_group(
@@ -515,9 +517,9 @@ class _SessionBusesMixin(_SessionMixinHost):
         """Register a :class:`VCAGroup` linking member Track/Bus faders."""
         vca_name = str(name).strip()
         if not vca_name:
-            raise ValueError("VCA group name cannot be empty")
+            raise ParameterValidationError("VCA group name cannot be empty")
         if vca_name in self.vca_groups and not overwrite:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"VCA group '{vca_name}' already exists; pass overwrite=True to replace."
             )
         validated = [self._validate_vca_member(m) for m in members]
@@ -539,7 +541,7 @@ class _SessionBusesMixin(_SessionMixinHost):
     ) -> VCAGroup:
         """Assign one or more Track/Bus names to an existing :class:`VCAGroup`."""
         if vca_name not in self.vca_groups:
-            raise KeyError(f"Unknown VCA group '{vca_name}'")
+            raise LookupValidationError(f"Unknown VCA group '{vca_name}'")
         group = self.vca_groups[vca_name]
         flat: list[str] = []
         for item in members:

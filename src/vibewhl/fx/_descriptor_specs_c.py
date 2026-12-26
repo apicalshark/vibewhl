@@ -201,6 +201,7 @@ _BUILTIN_STAGE_SPECS_C: tuple[dict[str, Any], ...] = (
         "category": "utility",
         "tags": ("utility", "gain", "phase", "mono"),
         "description": "Deprecated alias for track_utility.",
+        "deprecated": True,
     },
     {
         "name": "track_utility",

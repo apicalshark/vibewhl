@@ -38,7 +38,17 @@ from typing import Any
 import numpy as np
 
 from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.dsp import fractional_delay_line as _fractional_delay_1d
+from vibewhl.core.dsp import one_pole_highpass as _one_pole_highpass
+from vibewhl.core.dsp import one_pole_lowpass as _one_pole_lowpass
 from vibewhl.core.errors import ParameterValidationError
+from vibewhl.fx._ecosystem_base import (
+    _blend,
+    _CallableFX,
+    _sanitize_stereo,
+    _validate_finite,
+    _validate_int,
+)
 
 __all__ = [
     "ChipperFX",
@@ -60,68 +70,6 @@ __all__ = [
     "TMixFX",
     "TreatmentFX",
 ]
-
-
-def _validate_finite(
-    name: str, value: float, lo: float | None = None, hi: float | None = None
-) -> float:
-    val = float(value)
-    if not math.isfinite(val):
-        raise ParameterValidationError(
-            f"{name} must be finite, got {value!r}",
-            code="invalid_fx_parameter",
-        )
-    if lo is not None and val < lo:
-        raise ParameterValidationError(
-            f"{name} must be >= {lo}, got {val}",
-            code="invalid_fx_parameter",
-        )
-    if hi is not None and val > hi:
-        raise ParameterValidationError(
-            f"{name} must be <= {hi}, got {val}",
-            code="invalid_fx_parameter",
-        )
-    return val
-
-
-def _validate_int(name: str, value: int, lo: int, hi: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
-        raise ParameterValidationError(
-            f"{name} must be an integer, got {value!r}",
-            code="invalid_fx_parameter",
-        )
-    iv = int(value)
-    if iv < lo or iv > hi:
-        raise ParameterValidationError(
-            f"{name} must be in [{lo}, {hi}], got {iv}",
-            code="invalid_fx_parameter",
-        )
-    return iv
-
-
-def _sanitize_stereo(data: np.ndarray) -> np.ndarray:
-    arr = np.asarray(data, dtype=np.float32)
-    arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
-    return np.ascontiguousarray(arr, dtype=np.float32)
-
-
-def _blend(dry: np.ndarray, wet: np.ndarray, mix: float) -> AudioBuffer:
-    m = float(np.clip(mix, 0.0, 1.0))
-    return AudioBuffer(_sanitize_stereo((1.0 - m) * dry + m * wet))
-
-
-def _one_pole_lowpass(x: np.ndarray, cutoff_hz: float, sr: int) -> np.ndarray:
-    from scipy.signal import lfilter
-
-    fc = float(np.clip(cutoff_hz, 20.0, 0.45 * sr))
-    a = math.exp(-2.0 * math.pi * fc / float(sr))
-    b = np.array([1.0 - a], dtype=np.float64)
-    a_coef = np.array([1.0, -a], dtype=np.float64)
-    return lfilter(b, a_coef, x.astype(np.float64), axis=-1).astype(np.float32)
-
-
-def _one_pole_highpass(x: np.ndarray, cutoff_hz: float, sr: int) -> np.ndarray:
-    return (x - _one_pole_lowpass(x, cutoff_hz, sr)).astype(np.float32)
 
 
 def _biquad_peaking(
@@ -211,25 +159,11 @@ def _envelope_follower(
     return np.asarray(kernel(rect, float(a_att), float(a_rel)), dtype=np.float64)
 
 
-def _fractional_delay_1d(x: np.ndarray, delay_samples: np.ndarray) -> np.ndarray:
-    n = x.shape[0]
-    idx = np.arange(n, dtype=np.float64) - delay_samples
-    i0 = np.floor(idx).astype(np.int64)
-    frac = idx - i0
-    valid0 = (i0 >= 0) & (i0 < n)
-    valid1 = (i0 + 1 >= 0) & (i0 + 1 < n)
-    c0 = np.clip(i0, 0, max(0, n - 1))
-    c1 = np.clip(i0 + 1, 0, max(0, n - 1))
-    y0 = np.where(valid0, x[c0], 0.0)
-    y1 = np.where(valid1, x[c1], 0.0)
-    return ((1.0 - frac) * y0 + frac * y1).astype(np.float32)
-
-
 # ---------------------------------------------------------------------- 1. ChipperFX
 
 
 @dataclass
-class ChipperFX:
+class ChipperFX(_CallableFX):
     """Chiptune bitcrusher / sample-rate decimator / DAC grit (``danja/downspout`` ``chipper``, MIT)."""
 
     bits: float = 8.0
@@ -268,15 +202,12 @@ class ChipperFX:
         wet = np.clip(quant, -1.0, 1.0).astype(np.float32)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 2. EnergiseFX
 
 
 @dataclass
-class EnergiseFX:
+class EnergiseFX(_CallableFX):
     """Harmonic exciter / transient energizer (``danja/downspout`` ``energise``, MIT)."""
 
     excite: float = 0.55
@@ -333,15 +264,12 @@ class EnergiseFX:
         )
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 3. GateFX
 
 
 @dataclass
-class GateFX:
+class GateFX(_CallableFX):
     """Lookahead noise gate with hold/hysteresis/range (``danja/downspout`` ``gate``, MIT)."""
 
     threshold_db: float = -36.0
@@ -409,15 +337,12 @@ class GateFX:
         wet = (dry * gain[np.newaxis, :]).astype(np.float32)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 4. GlueFX
 
 
 @dataclass
-class GlueFX:
+class GlueFX(_CallableFX):
     """Bus glue VCA compressor with auto-release & mix (``danja/downspout`` ``glue``, MIT)."""
 
     threshold_db: float = -16.0
@@ -463,15 +388,12 @@ class GlueFX:
         wet = (dry * gain[np.newaxis, :]).astype(np.float32)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 5. GristFX
 
 
 @dataclass
-class GristFX:
+class GristFX(_CallableFX):
     """Granular/asymmetric saturation & grit shaper (``danja/downspout`` ``grist``, MIT)."""
 
     drive: float = 3.5
@@ -533,15 +455,12 @@ class GristFX:
         wet = _one_pole_highpass(wet, 25.0, sr)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 6. GuardianFX
 
 
 @dataclass
-class GuardianFX:
+class GuardianFX(_CallableFX):
     """Brickwall true-peak safety limiter & DC/NaN guard (``danja/downspout`` ``guardian``, MIT)."""
 
     ceiling_db: float = -0.3
@@ -598,15 +517,12 @@ class GuardianFX:
         limited = np.clip(limited, -ceiling, ceiling).astype(np.float32)
         return AudioBuffer(_sanitize_stereo(limited))
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 7. HelterskelterFX
 
 
 @dataclass
-class HelterskelterFX:
+class HelterskelterFX(_CallableFX):
     """Chaotic waveshaper / feedback distortion (``danja/downspout`` ``helterskelter``, MIT)."""
 
     drive: float = 4.0
@@ -666,9 +582,6 @@ class HelterskelterFX:
         wet = _one_pole_lowpass(wet, self.tone_hz, sr)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 8. NamFX
 
@@ -686,7 +599,7 @@ _NAM_FACTORY_MODELS: dict[str, dict[str, Any]] = {
 
 
 @dataclass
-class NamFX:
+class NamFX(_CallableFX):
     """Lightweight pure-NumPy neural amp/cabinet waveshaper + tonal stack (``danja/downspout`` ``nam``, MIT)."""
 
     model: str = "crunch_plex"
@@ -804,15 +717,12 @@ class NamFX:
             amp_f = (amp_f * np.float32(10.0 ** (-3.0 / 20.0))).astype(np.float32)
         return _blend(dry, amp_f, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 9. PaunchladFX
 
 
 @dataclass
-class PaunchladFX:
+class PaunchladFX(_CallableFX):
     """Warm punchy low-mid saturator / fatness shaper (``danja/downspout`` ``paunchlad``, MIT)."""
 
     fatness: float = 0.55
@@ -865,15 +775,12 @@ class PaunchladFX:
         wet = _one_pole_highpass(wet, 22.0, sr)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 10. PrimefoldFX
 
 
 @dataclass
-class PrimefoldFX:
+class PrimefoldFX(_CallableFX):
     """Prime-harmonic wavefolder (``danja/downspout`` ``primefold``, MIT)."""
 
     folds: float = 2.5
@@ -931,15 +838,12 @@ class PrimefoldFX:
         )
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 11. SkreamFX
 
 
 @dataclass
-class SkreamFX:
+class SkreamFX(_CallableFX):
     """Tube-screamer style mid-hump asymmetric overdrive (``danja/downspout`` ``skream``, MIT)."""
 
     drive: float = 4.5
@@ -997,15 +901,12 @@ class SkreamFX:
         )
         return _blend(dry, toned, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 12. SpliffFX
 
 
 @dataclass
-class SpliffFX:
+class SpliffFX(_CallableFX):
     """Multiband split-and-saturate processor (``danja/downspout`` ``spliff``, MIT)."""
 
     low_hz: float = 220.0
@@ -1087,15 +988,12 @@ class SpliffFX:
         wet = (sat_all[0:2] + sat_all[2:4] + sat_all[4:6]).astype(np.float32)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 13. TreatmentFX
 
 
 @dataclass
-class TreatmentFX:
+class TreatmentFX(_CallableFX):
     """Lo-fi tape/vinyl/radio treatment chain (``danja/downspout`` ``treatment``, MIT)."""
 
     hp_hz: float = 220.0
@@ -1104,9 +1002,12 @@ class TreatmentFX:
     saturation: float = 0.45
     noise_level: float = 0.015
     mix: float = 0.85
+    oversample: int = 4
     seed: int = 513
 
     def __post_init__(self) -> None:
+        from vibewhl.core.dsp import validate_oversample
+
         self.hp_hz = _validate_finite("hp_hz", self.hp_hz, 20.0, 2000.0)
         self.lp_hz = _validate_finite("lp_hz", self.lp_hz, 500.0, 18000.0)
         self.wow_depth_ms = _validate_finite(
@@ -1115,6 +1016,7 @@ class TreatmentFX:
         self.saturation = _validate_finite("saturation", self.saturation, 0.0, 1.0)
         self.noise_level = _validate_finite("noise_level", self.noise_level, 0.0, 0.25)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
+        self.oversample = validate_oversample(self.oversample)
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -1125,6 +1027,12 @@ class TreatmentFX:
             "saturation": {"min": 0.0, "max": 1.0, "default": 0.45},
             "noise_level": {"min": 0.0, "max": 0.25, "default": 0.015},
             "mix": {"min": 0.0, "max": 1.0, "default": 0.85},
+            "oversample": {
+                "choices": [1, 2, 4, 8],
+                "default": 4,
+                "value_type": "int",
+                "scale": "discrete",
+            },
             "seed": {"min": 0, "max": 999999, "default": 513},
         }
 
@@ -1148,8 +1056,17 @@ class TreatmentFX:
         band = _one_pole_highpass(
             _one_pole_lowpass(wowed, self.lp_hz, sr), self.hp_hz, sr
         )
-        drive = 1.0 + 3.5 * self.saturation
-        sat = (np.tanh(band * drive) / max(1.0, drive * 0.7)).astype(np.float32)
+        from vibewhl.core.dsp import oversampled_process
+
+        drive = float(1.0 + 3.5 * self.saturation)
+        drive32 = np.float32(drive)
+        inv_norm = np.float32(1.0 / max(1.0, drive * 0.7))
+        sat = oversampled_process(
+            band,
+            lambda up: np.tanh(up * drive32) * inv_norm,
+            oversample=self.oversample,
+            sample_rate=sr,
+        )
         if self.noise_level > 0.0:
             rng = np.random.default_rng(int(self.seed))
             hiss = rng.standard_normal((2, n)).astype(np.float32) * self.noise_level
@@ -1157,15 +1074,12 @@ class TreatmentFX:
             sat = (sat + hiss).astype(np.float32)
         return _blend(dry, sat, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 14. EMixFX
 
 
 @dataclass
-class EMixFX:
+class EMixFX(_CallableFX):
     """Equal-power stereo wet/dry & channel-balance mixer utility (``danja/downspout`` ``e-mix``, MIT)."""
 
     balance: float = 0.0
@@ -1205,15 +1119,12 @@ class EMixFX:
         out = math.cos(m * math.pi * 0.5) * dry + math.sin(m * math.pi * 0.5) * wet
         return AudioBuffer(_sanitize_stereo(out))
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 15. PMixFX
 
 
 @dataclass
-class PMixFX:
+class PMixFX(_CallableFX):
     """Parallel/mid-side matrix mixer utility (``danja/downspout`` ``p-mix``, MIT)."""
 
     mid_db: float = 0.0
@@ -1252,15 +1163,12 @@ class PMixFX:
         wet = (ms_out + self.parallel_gain * dry).astype(np.float32)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 16. TMixFX
 
 
 @dataclass
-class TMixFX:
+class TMixFX(_CallableFX):
     """3-band crossover trim/tilt mixer utility (``danja/downspout`` ``t-mix``, MIT)."""
 
     low_hz: float = 250.0
@@ -1306,9 +1214,6 @@ class TMixFX:
         out = (gl * low + gm * mid + gh * high) * go
         return AudioBuffer(_sanitize_stereo(out))
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ---------------------------------------------------------------------- 17. ScopeAnalyzer
 
@@ -1353,7 +1258,7 @@ class ScopeResult:
 
 
 @dataclass
-class ScopeAnalyzer:
+class ScopeAnalyzer(_CallableFX):
     """Deterministic waveform/oscilloscope & stereo analyzer (``danja/downspout`` ``scope``, MIT)."""
 
     trace_points: int = 128
@@ -1437,9 +1342,6 @@ class ScopeAnalyzer:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         return AudioBuffer(_sanitize_stereo(buf.data))
-
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
 
     def summary(self, buf: AudioBuffer) -> dict[str, Any]:
         """Return a JSON-serializable oscilloscope analysis summary."""

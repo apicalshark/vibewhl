@@ -118,6 +118,32 @@ class EffectChain:
         self.mute = bool(self.mute)
         self.solo = bool(self.solo)
 
+    def uses_dawdreamer(self, _seen: set[int] | None = None) -> bool:
+        """Return True if this chain's FX invokes DawDreamer/Faust."""
+        from vibewhl.core.faust_util import object_uses_dawdreamer
+
+        seen = set() if _seen is None else _seen
+        seen.add(id(self))
+        return object_uses_dawdreamer(self.fx, seen)
+
+    def freeze_payload(self) -> dict[str, Any]:
+        """Return deterministic state for track freeze fingerprinting."""
+        return {
+            "type": f"{type(self).__module__}.{type(self).__qualname__}",
+            "name": self.name,
+            "fx": self.fx,
+            "selector_range": list(self.selector_range),
+            "selector_fade": (
+                list(self.selector_fade)
+                if isinstance(self.selector_fade, tuple)
+                else float(self.selector_fade)
+            ),
+            "gain_db": float(self.gain_db),
+            "pan": float(self.pan),
+            "mute": bool(self.mute),
+            "solo": bool(self.solo),
+        }
+
 
 @runtime_checkable
 class ContainerStageProtocol(Protocol):
@@ -205,6 +231,31 @@ class AudioEffectRack:
     @post_fx.setter
     def post_fx(self, value: Any) -> None:
         self._post_fx = _validate_branch(value)
+
+    def uses_dawdreamer(self, _seen: set[int] | None = None) -> bool:
+        """Return True if any parallel chain or post_fx invokes DawDreamer/Faust."""
+        from vibewhl.core.faust_util import object_uses_dawdreamer
+
+        seen = set() if _seen is None else _seen
+        seen.add(id(self))
+        if object_uses_dawdreamer(self._post_fx, seen):
+            return True
+        return any(ch.uses_dawdreamer(seen) for ch in self._chains)
+
+    def freeze_payload(self) -> dict[str, Any]:
+        """Return deterministic state for track freeze fingerprinting."""
+        return {
+            "type": f"{type(self).__module__}.{type(self).__qualname__}",
+            "chains": list(self._chains),
+            "post_fx": self._post_fx,
+            "macros": dict(self._macros),
+            "macro_bindings": list(self._macro_bindings),
+            "chain_selector": float(self._chain_selector),
+            "enabled": bool(self._enabled),
+            "mix": float(self._mix),
+            "modulators": dict(self._modulators),
+            "mod_routes": list(self._mod_routes),
+        }
 
     @property
     def macros(self) -> dict[str, float]:

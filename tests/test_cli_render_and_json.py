@@ -47,7 +47,7 @@ def test_starter_templates_render_json_cleanly_without_warnings_or_clipping(
     )
 
     assert render_res.stdout.lstrip().startswith("{")
-    assert "Mastered mix:" in render_res.stderr
+    assert render_res.stderr == ""
     payload = json.loads(render_res.stdout)
     assert payload["script"] == str(script)
     assert payload["format"] == "wav"
@@ -274,7 +274,8 @@ def test_render_standalone_audio_buffer_multi_format_json(
     assert Path(buf_data["path"]).is_file()
     assert Path(buf_data["path"]).suffix == ".flac"
     assert buf_data["exports"] == {"flac": buf_data["path"]}
-    assert "building buffer" in res_buf.stderr
+    assert res_buf.stderr == ""
+    assert "building buffer" in buf_data.get("script_stdout", "")
 
 
 def test_render_rejects_invalid_format_before_running_script(tmp_path: Path) -> None:

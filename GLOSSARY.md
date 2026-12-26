@@ -336,3 +336,19 @@ _Avoid_: Raw zipfile extract, unchecked XML parse
 Typed dependency-inversion callbacks (`vibewhl.core._hooks`, `register_hook_bootstrapper`) allowing `vibewhl.core` modules to invoke sibling or upstream subpackage implementations lazily without upward runtime imports or import cycles.
 _Avoid_: Circular import hack, global monkeypatch
 
+**Modular CV**:
+Fixed-48 kHz deterministic control-voltage blocks (`AquanodeModularPatch`, `AquanodeModularPatchModulator`, `SkewLFO`, `StateMorphModulator` in `vibewhl.core.aquanode_modular` and `V0ltControl`, `V0ltJackModulator` in `vibewhl.core.swtd_control`) unified with **Modulation Graph** evaluation, JSON serialization, and third-party ecosystem boundaries (ADR 0025).
+_Avoid_: Arbitrary-rate CV script, unserializable patch blob
+
+**Aquanode Palettes**:
+Curated multi-track genre palettes (`AQUANODE_PALETTES`, `AquanodePalette`, `get_aquanode_palette`, `list_aquanode_palettes` in `vibewhl.assembly.aquanode_palettes`) pairing Aquanode synthesizers, drum kits, and **FX Chains**.
+_Avoid_: Hardcoded synth preset dict
+
+**Aquanode Presets**:
+Binary preset importers (`AlphaPreset`, `DX7Patch`, `VitalPreset`, `load_alpha_fxp`, `load_dx7_bank`, `load_vital_preset`, `load_aquanode_midi_pattern` in `vibewhl.instruments.aquanode_presets`) for DX7 SysEx banks, Vital presets, Alpha FXP patches, and MIDI patterns.
+_Avoid_: Raw sysex blob, unvalidated binary patch
+
+**Downspout MIDI**:
+Pure-Python generative MIDI sequencers, harmonizers, and rhythmic processors (`ArpgenMidi`, `BassgenMidi`, `CadenceMidi`, `ConductorMidi`, `CounterpointerMidi`, `DriftMidi`, `DrumgenMidi`, `GaterMidi`, `GhostMidi` in `vibewhl.core.downspout_midi`) composable inside a **MIDI FX Chain**.
+_Avoid_: Ad-hoc note randomizer script
+

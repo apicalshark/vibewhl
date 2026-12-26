@@ -190,8 +190,11 @@ def test_cli_analyze_curve_modes_and_compare(tmp_path: Path) -> None:
     )
     assert res_none.exit_code == 0, res_none.output
     data_none = json.loads(res_none.output)
+    assert data_none["ok"] is True
     assert "short_term_lufs_curve" not in data_none
-    assert json.loads(out_none.read_text(encoding="utf-8")) == data_none
+    assert json.loads(out_none.read_text(encoding="utf-8")) == {
+        k: v for k, v in data_none.items() if k != "ok"
+    }
 
     # --curve-mode downsampled applies to stdout and -o
     out_ds = tmp_path / "report_ds.json"
@@ -209,10 +212,13 @@ def test_cli_analyze_curve_modes_and_compare(tmp_path: Path) -> None:
     )
     assert res_ds.exit_code == 0, res_ds.output
     data_ds = json.loads(res_ds.output)
+    assert data_ds["ok"] is True
     assert "short_term_lufs_curve" in data_ds
     assert "short_term_lufs_curve_hop_sec" in data_ds
     assert len(data_ds["short_term_lufs_curve"]) <= 60
-    assert json.loads(out_ds.read_text(encoding="utf-8")) == data_ds
+    assert json.loads(out_ds.read_text(encoding="utf-8")) == {
+        k: v for k, v in data_ds.items() if k != "ok"
+    }
 
     # Invalid --curve-mode exits non-zero
     res_bad = runner.invoke(app, ["analyze", str(wav_a), "--curve-mode", "bogus"])
@@ -230,8 +236,11 @@ def test_cli_analyze_curve_modes_and_compare(tmp_path: Path) -> None:
     )
     assert res_cmp_json.exit_code == 0, res_cmp_json.output
     diff_data = json.loads(res_cmp_json.output)
+    assert diff_data["ok"] is True
     assert diff_data["integrated_lufs_delta"] == pytest.approx(6.02, abs=0.3)
-    assert json.loads(out_diff.read_text(encoding="utf-8")) == diff_data
+    assert json.loads(out_diff.read_text(encoding="utf-8")) == {
+        k: v for k, v in diff_data.items() if k != "ok"
+    }
 
     # --compare against baseline JSON (including curve_mode="none" report)
     res_cmp_from_json = runner.invoke(

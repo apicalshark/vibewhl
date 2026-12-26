@@ -79,6 +79,32 @@ class StemSeparationResult:
     def piano(self) -> AudioBuffer | None:
         return self.stems.get("piano")
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize stem separation metadata (no raw PCM arrays) to a JSON-safe dictionary."""
+        return {
+            "mode": str(self.mode),
+            "backend": str(self.backend),
+            "sample_rate": int(self.sample_rate),
+            "stem_names": list(self.stems.keys()),
+            "stems": {
+                str(name): {
+                    "channels": int(buf.data.shape[0]),
+                    "num_samples": int(buf.num_samples),
+                    "duration_seconds": float(buf.duration_seconds),
+                    "sample_rate": int(buf.sample_rate),
+                }
+                for name, buf in self.stems.items()
+            },
+        }
+
+    def to_json(self, *, compact: bool = False) -> str:
+        """Serialize stem separation metadata to a JSON string."""
+        import json
+
+        if compact:
+            return json.dumps(self.to_dict(), separators=(",", ":"), allow_nan=False)
+        return json.dumps(self.to_dict(), indent=2, allow_nan=False)
+
 
 @runtime_checkable
 class StemSeparationBackend(Protocol):
@@ -109,13 +135,6 @@ def _ensure_stereo(data: np.ndarray) -> np.ndarray:
     if arr.shape[1] == 1:
         return np.repeat(arr.T, 2, axis=0)
     return arr[:2, :]
-
-
-def _soft_mask(target: np.ndarray, total: np.ndarray, power: float = 2.0) -> np.ndarray:
-    eps = 1e-10
-    t_p = np.power(np.maximum(target, 0.0), power)
-    tot_p = np.power(np.maximum(total, 0.0), power) + eps
-    return np.clip(t_p / tot_p, 0.0, 1.0)
 
 
 def _upsample_2x_f32(arr: np.ndarray, target_h: int, target_w: int) -> np.ndarray:
@@ -751,6 +770,41 @@ class DrumHit:
     midi_note: int
     spectral_centroid_hz: float
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this drum hit to a JSON-safe dictionary."""
+        return {
+            "time_sec": float(self.time_sec),
+            "beat": float(self.beat),
+            "sample_index": int(self.sample_index),
+            "peak_db": float(self.peak_db),
+            "velocity": int(self.velocity),
+            "drum_class": str(self.drum_class),
+            "midi_note": int(self.midi_note),
+            "spectral_centroid_hz": float(self.spectral_centroid_hz),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DrumHit:
+        """Reconstruct a :class:`DrumHit` from a serialized dictionary."""
+        return cls(
+            time_sec=float(data["time_sec"]),
+            beat=float(data["beat"]),
+            sample_index=int(data["sample_index"]),
+            peak_db=float(data["peak_db"]),
+            velocity=int(data["velocity"]),
+            drum_class=data["drum_class"],  # type: ignore[arg-type]
+            midi_note=int(data["midi_note"]),
+            spectral_centroid_hz=float(data["spectral_centroid_hz"]),
+        )
+
+    def to_json(self, *, compact: bool = False) -> str:
+        """Serialize this drum hit to a JSON string."""
+        import json
+
+        if compact:
+            return json.dumps(self.to_dict(), separators=(",", ":"), allow_nan=False)
+        return json.dumps(self.to_dict(), indent=2, allow_nan=False)
+
 
 @dataclass(frozen=True)
 class DrumTransientAnalysis:
@@ -766,6 +820,36 @@ class DrumTransientAnalysis:
         for h in self.hits:
             counts[h.drum_class] = counts.get(h.drum_class, 0) + 1
         return counts
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this transient analysis to a JSON-safe dictionary."""
+        return {
+            "bpm": float(self.bpm),
+            "sample_rate": int(self.sample_rate),
+            "duration_sec": float(self.duration_sec),
+            "counts_by_class": dict(self.counts_by_class()),
+            "hits": [h.to_dict() for h in self.hits],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DrumTransientAnalysis:
+        """Reconstruct a :class:`DrumTransientAnalysis` from a serialized dictionary."""
+        raw_hits = data.get("hits") or []
+        hits = [h if isinstance(h, DrumHit) else DrumHit.from_dict(h) for h in raw_hits]
+        return cls(
+            hits=hits,
+            bpm=float(data.get("bpm", 120.0)),
+            sample_rate=int(data.get("sample_rate", SAMPLE_RATE)),
+            duration_sec=float(data.get("duration_sec", 0.0)),
+        )
+
+    def to_json(self, *, compact: bool = False) -> str:
+        """Serialize this transient analysis to a JSON string."""
+        import json
+
+        if compact:
+            return json.dumps(self.to_dict(), separators=(",", ":"), allow_nan=False)
+        return json.dumps(self.to_dict(), indent=2, allow_nan=False)
 
 
 def analyze_drum_transients(

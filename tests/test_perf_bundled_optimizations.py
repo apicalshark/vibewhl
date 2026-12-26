@@ -193,7 +193,9 @@ def test_stft_istft_stereo_f32_roundtrip_and_cepstral_self_reuse() -> None:
         call_count += 1
         return orig_stft(*args, **kwargs)  # type: ignore[arg-type]
 
-    with patch("vibewhl.fx.aquanode_spectral._stft_stereo", side_effect=_counting_stft):
+    with patch(
+        "vibewhl.fx.aquanode_spectral.stft_stereo_f32", side_effect=_counting_stft
+    ):
         cm_out = CepstralMorph(morph=0.5).process(buf, target=None)
     assert call_count == 1
     assert cm_out.data.shape == (2, n)

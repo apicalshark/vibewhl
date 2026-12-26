@@ -20,6 +20,14 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 import numpy as np
 
 from vibewhl.core._chain_protocol import StageChainMixin
+from vibewhl.core._midi_helpers import (
+    _CallableNoteProcessor,
+    _SeededCallableNoteProcessor,
+)
+from vibewhl.core._midi_helpers import bjorklund_pattern as _bjorklund_pattern
+from vibewhl.core._midi_helpers import clamp_pitch as _clamp_pitch
+from vibewhl.core._midi_helpers import clamp_velocity as _clamp_velocity
+from vibewhl.core._midi_helpers import resolve_key as _resolve_key
 from vibewhl.core.catalog import Param
 from vibewhl.core.errors import (
     LookupValidationError,
@@ -36,68 +44,7 @@ if TYPE_CHECKING:
 
 _UNSET: Any = object()
 
-ALLOWED_MIDI_FX_STAGES: frozenset[str] = frozenset(
-    {
-        "arpeggiator",
-        "chord_generator",
-        "scale_quantizer",
-        "velocity_processor",
-        "note_length",
-        "random_probability",
-        "humanizer",
-        "note_chop",
-        "note_flam",
-        "note_echo",
-        "pitch_transpose",
-        "note_filter",
-        "cc_mapper",
-        "euclidean_generator",
-        "strum",
-        "melody_generator",
-        "chord_stacks",
-        "rhythm_generator",
-        "cc_modulator",
-        "quantize",
-        "groove",
-        "mpe_expression",
-        "note_adder",
-        "midi_bloom",
-        "midi_rain",
-        "midi_stamp",
-        "note_random",
-        "super_midi",
-        "euclid_seq",
-        "step_seq",
-        "arpgen",
-        "bassgen",
-        "cadence",
-        "conductor",
-        "counterpointer",
-        "drift",
-        "drumgen",
-        "ghost",
-        "harmonic_atlas",
-        "lifeform",
-        "markov",
-        "melevolve",
-        "melgen",
-        "mnemosyne",
-        "oracle",
-        "padseq",
-        "polymeter",
-        "sprout",
-        "worms",
-        "xoxolo",
-        "gater",
-        "gremlin_driver",
-        "ground",
-        "m_mix",
-        "mixgen",
-        "retune",
-        "sidecar",
-        "t0x1c",
-    }
-)
+from vibewhl.core.presets import ALLOWED_MIDI_FX_STAGES
 
 ArpMode = Literal["up", "down", "up_down", "down_up", "random", "as_played"]
 QuantizeDirection = Literal["nearest", "down", "up"]
@@ -115,14 +62,6 @@ _VALID_OUT_OF_RANGE_MODES: tuple[str, ...] = ("clamp", "drop", "wrap")
 
 
 # ------------------------------------------------------------------ Sanitization helpers
-
-
-def _clamp_pitch(pitch: float) -> int:
-    return max(0, min(127, round(float(pitch))))
-
-
-def _clamp_velocity(velocity: float) -> int:
-    return max(1, min(127, round(float(velocity))))
 
 
 def _sanitize_notes(notes: Sequence[NoteEvent]) -> list[NoteEvent]:
@@ -311,16 +250,6 @@ def humanize_notes(
 
 
 # ------------------------------------------------------------------ Built-in MIDI FX Transform Functions
-
-
-def _resolve_key(key: Key | str, mode: str) -> Key:
-    if isinstance(key, Key):
-        return key
-    raw = str(key).strip()
-    parts = raw.split(None, 1)
-    if len(parts) == 2:
-        return Key(parts[0], parts[1])
-    return Key(raw, mode)
 
 
 def _quantize_pitch_to_scale(
@@ -1918,22 +1847,6 @@ def _apply_cc_mapper(
     return notes, out_cc, pitch_bends
 
 
-def _bjorklund_pattern(pulses: int, steps: int, rotation: int = 0) -> list[bool]:
-    """Compute a deterministic Euclidean rhythm bitmask of length ``steps``."""
-    if steps <= 0:
-        return []
-    if pulses <= 0:
-        return [False] * steps
-    if pulses >= steps:
-        return [True] * steps
-    # Bresenham / Bjorklund evenly-spaced pulse distribution
-    pattern = [((i * pulses) % steps) < pulses for i in range(steps)]
-    rot = int(rotation) % steps
-    if rot:
-        pattern = pattern[-rot:] + pattern[:-rot]
-    return pattern
-
-
 def _apply_euclidean_generator(
     notes: list[NoteEvent],
     *,
@@ -2635,26 +2548,6 @@ class MidiFXStage:
         return self.process(notes, cc_events, pitch_bends, seed=seed)
 
 
-_MIDI_FX_STAGE_METHODS: frozenset[str] = frozenset(
-    {
-        "arpeggiator",
-        "chord_generator",
-        "scale_quantizer",
-        "velocity_processor",
-        "note_length",
-        "random_probability",
-        "humanizer",
-        "note_chop",
-        "note_flam",
-        "note_echo",
-        "pitch_transpose",
-        "note_filter",
-        "cc_mapper",
-        "euclidean_generator",
-    }
-)
-
-
 class MidiFXChain(StageChainMixin[MidiFXStage]):
     """Fluent, ordered MIDI FX chain operating non-destructively on MIDI event streams."""
 
@@ -2699,7 +2592,7 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
     @classmethod
     def stage_method_names(cls) -> frozenset[str]:
         """Return the read-only allowlist of built-in MIDI FX stage method names."""
-        return _MIDI_FX_STAGE_METHODS
+        return ALLOWED_MIDI_FX_STAGES
 
     def _coerce_stage(
         self,
@@ -5791,7 +5684,7 @@ def _scale_degree_pitch(
     return scale_notes[target_idx]
 
 
-class NoteAdder:
+class NoteAdder(_SeededCallableNoteProcessor):
     """Aquanode-inspired MIDI chord/cluster expander supporting ``scale``, ``manual``, and ``cluster`` modes.
 
     Expands incoming :class:`NoteEvent` streams into diatonic voicings, manual interval
@@ -5967,14 +5860,6 @@ class NoteAdder:
             _copy_bends(pitch_bends),
         )
 
-    def __call__(
-        self,
-        notes: Sequence[NoteEvent],
-        *,
-        seed: int | None = None,
-    ) -> list[NoteEvent]:
-        return self.process_notes(notes, seed=seed)
-
 
 def note_adder(
     notes: Sequence[NoteEvent],
@@ -6014,7 +5899,7 @@ def note_adder(
 # ------------------------------------------------------------------ Wave 2 Aquanode MIDI FX Suite
 
 
-class MidiBloom:
+class MidiBloom(_SeededCallableNoteProcessor):
     """Organic expanding harmonic/arpeggiated note blooms."""
 
     def __init__(
@@ -6077,11 +5962,6 @@ class MidiBloom:
         out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
         return out
 
-    def __call__(
-        self, notes: Sequence[NoteEvent], *, seed: int | None = None
-    ) -> list[NoteEvent]:
-        return self.process_notes(notes, seed=seed)
-
 
 def midi_bloom(
     notes: Sequence[NoteEvent],
@@ -6105,7 +5985,7 @@ def midi_bloom(
     ).process_notes(notes)
 
 
-class MidiRain:
+class MidiRain(_SeededCallableNoteProcessor):
     """Stochastic rainfall note generator constrained to scale and density."""
 
     def __init__(
@@ -6176,11 +6056,6 @@ class MidiRain:
             return _sanitize_notes([n.model_copy(deep=True) for n in notes] + generated)
         return _sanitize_notes(generated)
 
-    def __call__(
-        self, notes: Sequence[NoteEvent], *, seed: int | None = None
-    ) -> list[NoteEvent]:
-        return self.process_notes(notes, seed=seed)
-
 
 def midi_rain(
     notes: Sequence[NoteEvent],
@@ -6214,7 +6089,7 @@ def midi_rain(
     ).process_notes(notes)
 
 
-class MidiStamp:
+class MidiStamp(_CallableNoteProcessor):
     """Rhythmic pattern stamper that slices/retriggers incoming pitches onto a step grid."""
 
     def __init__(
@@ -6278,9 +6153,6 @@ class MidiStamp:
         out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
         return out
 
-    def __call__(self, notes: Sequence[NoteEvent]) -> list[NoteEvent]:
-        return self.process_notes(notes)
-
 
 def midi_stamp(
     notes: Sequence[NoteEvent],
@@ -6298,7 +6170,7 @@ def midi_stamp(
     ).process_notes(notes)
 
 
-class NoteRandom:
+class NoteRandom(_SeededCallableNoteProcessor):
     """Seeded random pitch, octave, velocity, and probability mutator."""
 
     def __init__(
@@ -6356,11 +6228,6 @@ class NoteRandom:
             )
         return _sanitize_notes(out)
 
-    def __call__(
-        self, notes: Sequence[NoteEvent], *, seed: int | None = None
-    ) -> list[NoteEvent]:
-        return self.process_notes(notes, seed=seed)
-
 
 def note_random(
     notes: Sequence[NoteEvent],
@@ -6384,7 +6251,7 @@ def note_random(
     ).process_notes(notes)
 
 
-class SuperMidi:
+class SuperMidi(_SeededCallableNoteProcessor):
     """Multi-lane chord + strum + arpeggiator + echo MIDI transformer."""
 
     def __init__(
@@ -6443,11 +6310,6 @@ class SuperMidi:
         out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
         return out
 
-    def __call__(
-        self, notes: Sequence[NoteEvent], *, seed: int | None = None
-    ) -> list[NoteEvent]:
-        return self.process_notes(notes, seed=seed)
-
 
 def super_midi(
     notes: Sequence[NoteEvent],
@@ -6471,7 +6333,7 @@ def super_midi(
     ).process_notes(notes)
 
 
-class EuclidSeq:
+class EuclidSeq(_CallableNoteProcessor):
     """Euclidean rhythm sequencer stage using Bjorklund distribution."""
 
     def __init__(
@@ -6534,9 +6396,6 @@ class EuclidSeq:
             return _sanitize_notes([n.model_copy(deep=True) for n in notes] + generated)
         return _sanitize_notes(generated)
 
-    def __call__(self, notes: Sequence[NoteEvent]) -> list[NoteEvent]:
-        return self.process_notes(notes)
-
 
 def euclid_seq(
     notes: Sequence[NoteEvent],
@@ -6566,7 +6425,7 @@ def euclid_seq(
     ).process_notes(notes)
 
 
-class StepSeq:
+class StepSeq(_CallableNoteProcessor):
     """Programmable melodic/rhythmic step sequencer MIDI stage with swing."""
 
     def __init__(
@@ -6631,9 +6490,6 @@ class StepSeq:
         if self.merge:
             return _sanitize_notes([n.model_copy(deep=True) for n in notes] + generated)
         return _sanitize_notes(generated)
-
-    def __call__(self, notes: Sequence[NoteEvent]) -> list[NoteEvent]:
-        return self.process_notes(notes)
 
 
 def step_seq(

@@ -24,6 +24,7 @@ from vibewhl.core.freeze import (
     TrackFreezeState,
     _hash_audio_buffer,
     _hash_json,
+    _normalize_path_fields,
     _serialize_value,
     load_cached_freeze,
     save_cached_freeze,
@@ -240,10 +241,7 @@ def track_freeze_fingerprint(
         payload["trigger_tracks"] = trigger_fps
     if mode == "pre_fader":
         fx_payload = (
-            {
-                "stages": session._fx_stage_names(track.fx),
-                "details": _serialize_value(session._fx_stage_details(track.fx)),
-            }
+            _normalize_path_fields(_serialize_value(track.fx))
             if track.fx is not None
             else None
         )

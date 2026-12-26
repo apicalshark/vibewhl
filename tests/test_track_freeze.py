@@ -597,7 +597,7 @@ def test_freeze_fingerprint_invalidates_on_callable_modulators_and_custom_object
     from vibewhl.core.freeze import FREEZE_CACHE_VERSION, _serialize_value
     from vibewhl.core.modulation import LFO, MacroKnob, MacroRoute
 
-    assert FREEZE_CACHE_VERSION == 5
+    assert FREEZE_CACHE_VERSION == 6
 
     # 1. Callable dataclass (LFO) and callable public-__dict__ object (MacroKnob)
     lfo_a = LFO(waveform="sine", rate_hz=2.0, depth=0.5)
@@ -666,3 +666,73 @@ def test_freeze_fingerprint_invalidates_on_callable_modulators_and_custom_object
     wav_path.write_bytes(bytes(raw_bytes))
     fp_after_byte_flip = track_freeze_fingerprint(sess, track, "source_only")
     assert fp_after_byte_flip != fp_initial
+
+
+def test_freeze_serializer_depth_cycles_shared_refs_and_fx_containers() -> None:
+    from vibewhl.assembly._session_freeze import track_freeze_fingerprint
+    from vibewhl.core.freeze import (
+        FreezeSerializationError,
+        _serialize_value,
+    )
+    from vibewhl.fx._stage_meta import ParallelFX
+    from vibewhl.fx.effect_rack import AudioEffectRack, EffectChain
+    from vibewhl.fx.modular import FrequencySplitFX, MidSideFX
+
+    # 1. Shared sibling references are serialized fully (not falsely marked as cycles)
+    shared = {"gain": 0.5, "cutoff": 1200.0}
+    serialized_shared = _serialize_value({"a": shared, "b": shared})
+    assert serialized_shared["a"] == {"cutoff": 1200.0, "gain": 0.5}
+    assert serialized_shared["b"] == {"cutoff": 1200.0, "gain": 0.5}
+
+    # 2. Cyclic references emit deterministic cycle markers without infinite recursion
+    cyclic: dict[str, Any] = {"name": "root"}
+    cyclic["self"] = cyclic
+    serialized_cyclic = _serialize_value(cyclic)
+    assert serialized_cyclic["name"] == "root"
+    assert serialized_cyclic["self"]["cycle"] is True
+
+    # 3. Excessive nesting depth raises FreezeSerializationError instead of silent truncation
+    deep: Any = 1
+    for _ in range(70):
+        deep = [deep]
+    with pytest.raises(FreezeSerializationError):
+        _serialize_value(deep)
+
+    # 4. AudioEffectRack, FrequencySplitFX, MidSideFX, ParallelFX implement FreezeSerializable
+    def _make_session_with_fx(fx_chain: FXChain) -> tuple[Session, str]:
+        s = Session(bpm=120.0, bars=1.0)
+        s.add_track("t", audio=AudioBuffer.silence(4800), fx=fx_chain)
+        return s, track_freeze_fingerprint(s, s.tracks["t"], "pre_fader")
+
+    # AudioEffectRack
+    rack = AudioEffectRack(
+        chains=[EffectChain("c1", FXChain().gain(1.0))],
+        post_fx=FXChain().highpass(80.0),
+    )
+    _, fp_rack_1 = _make_session_with_fx(FXChain().add_stage(rack, name="rack"))
+    rack.chains[0].gain_db = -3.0
+    _, fp_rack_2 = _make_session_with_fx(FXChain().add_stage(rack, name="rack"))
+    assert fp_rack_1 != fp_rack_2
+
+    # FrequencySplitFX
+    fsplit = FrequencySplitFX(
+        [250.0], chains=[FXChain().gain(0.0), FXChain().gain(1.0)]
+    )
+    _, fp_fs_1 = _make_session_with_fx(FXChain().add_stage(fsplit, name="fsplit"))
+    fsplit._weights[1] = 0.5
+    _, fp_fs_2 = _make_session_with_fx(FXChain().add_stage(fsplit, name="fsplit"))
+    assert fp_fs_1 != fp_fs_2
+
+    # MidSideFX
+    ms = MidSideFX(mid_chain=FXChain().gain(0.0), side_chain=FXChain().gain(0.0))
+    _, fp_ms_1 = _make_session_with_fx(FXChain().add_stage(ms, name="ms"))
+    ms.side_gain_db = 2.0
+    _, fp_ms_2 = _make_session_with_fx(FXChain().add_stage(ms, name="ms"))
+    assert fp_ms_1 != fp_ms_2
+
+    # ParallelFX
+    par = ParallelFX([FXChain().gain(0.0), FXChain().gain(1.0)], weights=[0.5, 0.5])
+    _, fp_par_1 = _make_session_with_fx(FXChain().add_stage(par, name="par"))
+    par.weights[0] = 0.25
+    _, fp_par_2 = _make_session_with_fx(FXChain().add_stage(par, name="par"))
+    assert fp_par_1 != fp_par_2

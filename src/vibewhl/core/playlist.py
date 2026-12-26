@@ -12,7 +12,7 @@ import copy
 import dataclasses
 import inspect
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
@@ -2253,30 +2253,39 @@ def render_instrument_notes(
         kwargs["duration_beats"] = float(total_beats)
     elif "duration_seconds" in params or accepts_any:
         kwargs["duration_seconds"] = timeline.beats_to_seconds(float(total_beats))
+    caps_fn = getattr(instrument, "render_capabilities", None)
+    caps: Mapping[str, bool] = caps_fn() if callable(caps_fn) else {}
     omitted: list[str] = []
     if cc_events:
-        if "cc_events" in params or accepts_any:
+        if ("cc_events" in params or accepts_any) and caps.get("cc_events", True):
             kwargs["cc_events"] = list(cc_events)
         else:
             omitted.append("cc_events")
     if pitch_bends:
-        if "pitch_bends" in params or accepts_any:
+        if ("pitch_bends" in params or accepts_any) and caps.get("pitch_bends", True):
             kwargs["pitch_bends"] = list(pitch_bends)
         else:
             omitted.append("pitch_bends")
     if param_automation:
-        if "param_automation" in params or accepts_any:
+        if ("param_automation" in params or accepts_any) and caps.get(
+            "param_automation", True
+        ):
             kwargs["param_automation"] = dict(param_automation)
         else:
             omitted.append("param_automation")
     if tuning is not None:
-        if "tuning" in params or accepts_any:
+        if ("tuning" in params or accepts_any) and caps.get("tuning", True):
             kwargs["tuning"] = tuning
         else:
             inst_name = type(instrument).__name__
-            warnings.warn(
+            msg_tuning = (
                 f"{inst_name}.render() does not accept 'tuning'; "
-                f"rendering in default 12-TET instead.",
+                "rendering in default 12-TET instead."
+            )
+            if strict_events:
+                raise ParameterValidationError(msg_tuning)
+            warnings.warn(
+                msg_tuning,
                 UserWarning,
                 stacklevel=2,
             )
@@ -2323,10 +2332,20 @@ def clip_summary(clip: Clip, timeline: Timeline | None = None) -> dict[str, Any]
                 else clip.groove,
                 "groove_amount": float(clip.groove_amount),
                 "groove_quantize": float(clip.groove_quantize),
-                "midi_fx_stages": [
-                    st.name
-                    for st in (clip.midi_fx.stages if clip.midi_fx is not None else [])
-                ],
+                "midi_fx_stages": (
+                    [st.name for st in clip.midi_fx.stages]
+                    if clip.midi_fx is not None and hasattr(clip.midi_fx, "stages")
+                    else (
+                        [
+                            f"{c.name}:{st.name}"
+                            for c in clip.midi_fx.chains
+                            for st in getattr(c.midi_fx, "stages", ())
+                        ]
+                        or [f"MidiFXRack({getattr(clip.midi_fx, 'name', 'rack')})"]
+                        if clip.midi_fx is not None and hasattr(clip.midi_fx, "chains")
+                        else []
+                    )
+                ),
                 "midi_fx_stage_details": (
                     clip.midi_fx.inspect() if clip.midi_fx is not None else []
                 ),

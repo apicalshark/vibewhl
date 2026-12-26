@@ -15,6 +15,7 @@ from typing import Any, ClassVar, get_args
 
 from vibewhl.core.catalog import (
     _param_meta,
+    matches_tokenized_query,
     param_meta,
     parse_faust_hsliders,  # noqa: F401
 )
@@ -41,6 +42,9 @@ _EFFECT_CATALOG_CACHE: dict[tuple[bool, bool], dict[str, dict[str, Any]]] = {}
 _MIDI_FX_CATALOG_CACHE: dict[str, dict[str, Any]] | None = None
 
 
+from vibewhl.assembly._catalog_choices import _enrich_catalog_choices
+
+
 def _clone_catalog_value(val: Any) -> Any:
     if isinstance(val, dict):
         return {k: _clone_catalog_value(v) for k, v in val.items()}
@@ -61,7 +65,6 @@ def clear_catalog_caches() -> None:
 
 
 def _matches(entry: dict[str, Any], query: str) -> bool:
-    q = query.lower()
     preset_tag_tokens = [
         str(t) for tags in (entry.get("preset_tags") or {}).values() for t in tags
     ]
@@ -75,8 +78,8 @@ def _matches(entry: dict[str, Any], query: str) -> bool:
             str(entry.get("category", "")),
             str(entry.get("description", "")),
         ]
-    ).lower()
-    return q in hay
+    )
+    return matches_tokenized_query(hay, query)
 
 
 def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
@@ -101,21 +104,22 @@ def soundbank_catalog(
 
     entries = list_soundbanks(tier=tier, kind=kind)  # type: ignore[arg-type]
     if query:
-        q = query.strip().lower()
         entries = {
             k: v
             for k, v in entries.items()
-            if q
-            in " ".join(
-                [
-                    k,
-                    str(v.get("category", "")),
-                    str(v.get("tier", "")),
-                    str(v.get("description", "")),
-                    str(v.get("license", "")),
-                    str(v.get("attribution", "")),
-                ]
-            ).lower()
+            if matches_tokenized_query(
+                " ".join(
+                    [
+                        k,
+                        str(v.get("category", "")),
+                        str(v.get("tier", "")),
+                        str(v.get("description", "")),
+                        str(v.get("license", "")),
+                        str(v.get("attribution", "")),
+                    ]
+                ),
+                query,
+            )
         }
     return entries
 
@@ -521,6 +525,8 @@ def _build_effect_catalog_snapshot(
     entries: dict[str, dict[str, Any]] = {}
     for name in sorted(FX_STAGE_REGISTRY):
         desc = FX_STAGE_REGISTRY[name]
+        if desc.deprecated and not include_deprecated:
+            continue
         fn = getattr(FXChain, name, None)
         params = _stage_param_meta(fn, desc) if callable(fn) else []
         presets = list(desc.presets)
@@ -530,7 +536,7 @@ def _build_effect_catalog_snapshot(
         tags = list(desc.tags)
         if category == "utility" and name in _EFFECT_TAGS:
             category, tags = _EFFECT_TAGS[name]
-        entries[name] = {
+        entry: dict[str, Any] = {
             "name": name,
             "kind": "fx_chain_stage",
             "category": category,
@@ -547,6 +553,9 @@ def _build_effect_catalog_snapshot(
             "param_aliases": dict(desc.param_aliases),
             "description": desc.description,
         }
+        if desc.deprecated:
+            entry["deprecated"] = True
+        entries[name] = entry
     extras: list[tuple[str, str, Any, list[str]]] = [
         ("master_bus", "mastering", master_bus, []),
         ("transient_shaper", "dynamics", transient_shaper, []),
@@ -1077,6 +1086,29 @@ def _build_effect_catalog_snapshot(
         "render_parameters": [],
         "description": "Named mastering looks for Session.render(master_look=...).",
     }
+    import vibewhl.fx as _fx_pkg
+
+    fx_exports = set(_fx_pkg.__all__)
+    special_import_paths: dict[str, str] = {
+        "get_channel_chain": "vibewhl.fx.studio_chains.get_channel_chain",
+        "CHANNEL_CHAIN_PRESETS": "vibewhl.fx.studio_chains.CHANNEL_CHAIN_PRESETS",
+        "master_looks": "vibewhl.fx.MASTER_LOOKS",
+    }
+    for key, entry in entries.items():
+        if "import_path" in entry:
+            continue
+        if key in special_import_paths:
+            entry["import_path"] = special_import_paths[key]
+        elif key.startswith("standalone:"):
+            base = key.split(":", 1)[1]
+            entry["import_path"] = f"vibewhl.fx.{base}"
+        elif key in fx_exports:
+            entry["import_path"] = f"vibewhl.fx.{key}"
+        elif hasattr(FXChain, key):
+            entry["import_path"] = f"vibewhl.fx.FXChain.{key}"
+        else:
+            entry["import_path"] = f"vibewhl.fx.{key}"
+    _enrich_catalog_choices(entries)
     return entries
 
 
@@ -1478,6 +1510,7 @@ def _build_midi_fx_catalog_snapshot() -> dict[str, dict[str, Any]]:
             "description": doc[0] if doc else "",
         }
 
+    _enrich_catalog_choices(entries)
     return entries
 
 
@@ -1976,6 +2009,65 @@ def subsystem_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             ),
             description="Control Room monitoring (dim, mono, monitor FX) and loudness-matched A/B reference comparison.",
         ),
+        SubsystemSpec(
+            name="modular_cv",
+            category="modulation",
+            tags=("modular", "cv", "lfo", "envelope", "v0lt", "aquanode", "patch"),
+            symbol_refs=(
+                ("vibewhl.core.aquanode_modular", "AquanodeModularPatch"),
+                ("vibewhl.core.aquanode_modular", "AquanodeModularPatchModulator"),
+                ("vibewhl.core.aquanode_modular", "SkewLFO"),
+                ("vibewhl.core.aquanode_modular", "StateMorphModulator"),
+                ("vibewhl.core.swtd_control", "V0ltControl"),
+                ("vibewhl.core.swtd_control", "V0ltJackModulator"),
+                ("vibewhl.core.swtd_control", "T0x1cSequencer"),
+            ),
+            description="Fixed-48 kHz modular CV blocks, patch graphs, and Eurorack V0ltControl/T0x1c adapters unified with ModulationGraph.",
+        ),
+        SubsystemSpec(
+            name="aquanode_palettes",
+            category="sound-design",
+            tags=("aquanode", "palette", "genre", "presets", "synths", "fx"),
+            symbol_refs=(
+                ("vibewhl.assembly.aquanode_palettes", "AQUANODE_PALETTES"),
+                ("vibewhl.assembly.aquanode_palettes", "AquanodePalette"),
+                ("vibewhl.assembly.aquanode_palettes", "get_aquanode_palette"),
+                ("vibewhl.assembly.aquanode_palettes", "list_aquanode_palettes"),
+            ),
+            description="Curated multi-track Aquanode synth, drum, and FX genre palettes.",
+        ),
+        SubsystemSpec(
+            name="aquanode_presets",
+            category="presets",
+            tags=("aquanode", "dx7", "vital", "fxp", "sysex", "preset", "wavetable"),
+            symbol_refs=(
+                ("vibewhl.instruments.aquanode_presets", "AlphaPreset"),
+                ("vibewhl.instruments.aquanode_presets", "DX7Patch"),
+                ("vibewhl.instruments.aquanode_presets", "VitalPreset"),
+                ("vibewhl.instruments.aquanode_presets", "load_alpha_fxp"),
+                ("vibewhl.instruments.aquanode_presets", "load_dx7_bank"),
+                ("vibewhl.instruments.aquanode_presets", "load_vital_preset"),
+                ("vibewhl.instruments.aquanode_presets", "load_aquanode_midi_pattern"),
+            ),
+            description="Binary preset importers for DX7 SysEx banks, Vital presets/wavetables, Alpha FXP, and Aquanode MIDI patterns.",
+        ),
+        SubsystemSpec(
+            name="downspout_midi",
+            category="midi-fx",
+            tags=("downspout", "midi", "generative", "sequencer", "harmony", "rhythm"),
+            symbol_refs=(
+                ("vibewhl.core.downspout_midi", "ArpgenMidi"),
+                ("vibewhl.core.downspout_midi", "BassgenMidi"),
+                ("vibewhl.core.downspout_midi", "CadenceMidi"),
+                ("vibewhl.core.downspout_midi", "ConductorMidi"),
+                ("vibewhl.core.downspout_midi", "CounterpointerMidi"),
+                ("vibewhl.core.downspout_midi", "DriftMidi"),
+                ("vibewhl.core.downspout_midi", "DrumgenMidi"),
+                ("vibewhl.core.downspout_midi", "GaterMidi"),
+                ("vibewhl.core.downspout_midi", "GhostMidi"),
+            ),
+            description="Pure-Python generative MIDI sequencers, harmonizers, and rhythmic processors.",
+        ),
     )
 
     entries: dict[str, dict[str, Any]] = {spec.name: spec.to_entry() for spec in specs}
@@ -2093,6 +2185,76 @@ class CatalogRegistry:
             }
 
         return out
+
+    def create(
+        self,
+        name: str,
+        *,
+        kind: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Lazily instantiate a cataloged instrument, effect, or MIDI FX stage by name."""
+        from vibewhl.assembly.registry import get_instrument_registry
+        from vibewhl.core.errors import LookupValidationError
+
+        kind_norm = (
+            kind.strip().lower() if isinstance(kind, str) and kind.strip() else None
+        )
+
+        if kind_norm in (None, "instrument", "instruments", "generator"):
+            inst_reg = get_instrument_registry()
+            inst_cat = inst_reg.to_catalog()
+            if name in inst_cat:
+                return inst_reg.create(name, **kwargs)
+            if kind_norm is not None:
+                raise LookupValidationError(
+                    f"Unknown instrument '{name}'.",
+                    valid_values=sorted(inst_cat),
+                )
+
+        if kind_norm in (None, "effect", "effects", *CATALOG_EFFECT_KINDS):
+            fx_cat = effect_catalog(include_standalone=True, include_deprecated=True)
+            if name in fx_cat:
+                entry = fx_cat[name]
+                import_path = str(entry.get("import_path") or f"vibewhl.fx.{name}")
+                attr_name = import_path.rsplit(".", 1)[-1]
+                if import_path.startswith("vibewhl.fx.FXChain."):
+                    from vibewhl.fx.chain import FXChain
+
+                    return getattr(FXChain(), attr_name)(**kwargs)
+                if import_path.startswith("vibewhl.fx.studio_chains."):
+                    import vibewhl.fx.studio_chains as _studio_chains_mod
+
+                    target = getattr(_studio_chains_mod, attr_name)
+                else:
+                    import vibewhl.fx as _fx_pkg
+
+                    target = getattr(_fx_pkg, attr_name)
+                if callable(target):
+                    return target(**kwargs)
+                return target
+            if kind_norm is not None:
+                raise LookupValidationError(
+                    f"Unknown effect '{name}'.",
+                    valid_values=sorted(fx_cat),
+                )
+
+        if kind_norm in (None, "midi_fx", "midi_fx_stage"):
+            mfx_cat = midi_fx_catalog()
+            if name in mfx_cat:
+                from vibewhl.core.midi_fx import MidiFXChain
+
+                return getattr(MidiFXChain(), name)(**kwargs)
+            if kind_norm is not None:
+                raise LookupValidationError(
+                    f"Unknown MIDI FX stage '{name}'.",
+                    valid_values=sorted(mfx_cat),
+                )
+
+        raise LookupValidationError(
+            f"Unknown catalog entry '{name}'"
+            + (f" for kind '{kind}'." if kind else "."),
+        )
 
 
 _DEFAULT_CATALOG_REGISTRY = CatalogRegistry()

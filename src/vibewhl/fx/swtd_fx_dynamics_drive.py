@@ -32,8 +32,16 @@ from typing import Any, ClassVar
 import numpy as np
 
 from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.dsp import one_pole_highpass, one_pole_lowpass
 from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.timeline import CCEvent
+from vibewhl.fx._ecosystem_base import (
+    _blend,
+    _CallableFX,
+)
+from vibewhl.fx._ecosystem_base import _sanitize_stereo as _sanitize
+from vibewhl.fx._ecosystem_base import _validate_choice as _val_choice
+from vibewhl.fx._ecosystem_base import _validate_finite as _val_finite
 
 __all__ = [
     "BLUTDRUCK_PRESETS",
@@ -134,49 +142,6 @@ PUMP3_SHAPES: tuple[str, ...] = ("pump", "smooth", "linear", "gate", "bounce")
 # ------------------------------------------------------------------ Shared Helpers
 
 
-def _val_finite(
-    name: str, value: float, lo: float | None = None, hi: float | None = None
-) -> float:
-    val = float(value)
-    if not math.isfinite(val):
-        raise ParameterValidationError(
-            f"{name} must be finite, got {value!r}",
-            code="invalid_fx_parameter",
-        )
-    if lo is not None and val < lo:
-        raise ParameterValidationError(
-            f"{name} must be >= {lo}, got {val}",
-            code="invalid_fx_parameter",
-        )
-    if hi is not None and val > hi:
-        raise ParameterValidationError(
-            f"{name} must be <= {hi}, got {val}",
-            code="invalid_fx_parameter",
-        )
-    return val
-
-
-def _val_choice(name: str, value: str, choices: tuple[str, ...]) -> str:
-    norm = str(value).strip().lower().replace(" ", "_").replace("-", "_")
-    if norm not in choices:
-        raise ParameterValidationError(
-            f"{name} must be one of {choices}, got {value!r}",
-            code="invalid_fx_parameter",
-        )
-    return norm
-
-
-def _sanitize(data: np.ndarray) -> np.ndarray:
-    arr = np.asarray(data, dtype=np.float32)
-    arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
-    return np.ascontiguousarray(arr, dtype=np.float32)
-
-
-def _blend(dry: np.ndarray, wet: np.ndarray, mix: float) -> AudioBuffer:
-    m = float(np.clip(mix, 0.0, 1.0))
-    return AudioBuffer(_sanitize((1.0 - m) * dry + m * wet))
-
-
 def _db_to_lin(db: float) -> float:
     return float(10.0 ** (float(db) / 20.0))
 
@@ -186,20 +151,11 @@ def _lin_to_db(x: np.ndarray) -> np.ndarray:
 
 
 def _lp1(x: np.ndarray, cutoff_hz: float, sr: int) -> np.ndarray:
-    from scipy.signal import lfilter
-
-    fc = float(np.clip(cutoff_hz, 10.0, 0.45 * sr))
-    a = math.exp(-2.0 * math.pi * fc / float(sr))
-    return lfilter(
-        np.array([1.0 - a], dtype=np.float64),
-        np.array([1.0, -a], dtype=np.float64),
-        x.astype(np.float64),
-        axis=-1,
-    ).astype(np.float32)
+    return one_pole_lowpass(x, cutoff_hz, sr, min_cutoff_hz=10.0)
 
 
 def _hp1(x: np.ndarray, cutoff_hz: float, sr: int) -> np.ndarray:
-    return (x - _lp1(x, cutoff_hz, sr)).astype(np.float32)
+    return one_pole_highpass(x, cutoff_hz, sr, min_cutoff_hz=10.0)
 
 
 def _biquad_peak(
@@ -352,7 +308,7 @@ def _pump3_shape_at(shape: str, tension: float, x: np.ndarray) -> np.ndarray:
 
 
 @dataclass
-class DreckschleuderFX:
+class DreckschleuderFX(_CallableFX):
     """DRECKSCHLEUDER: tape-in-front + 5-type stereo overdrive + 5-mass spring web + spread."""
 
     push: float = 0.35
@@ -595,15 +551,12 @@ class DreckschleuderFX:
         )
         return _blend(x, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ------------------------------------------------------------------ 2. KlebstoffFX
 
 
 @dataclass
-class KlebstoffFX:
+class KlebstoffFX(_CallableFX):
     """KLEBSTOFF: SSL-style console bus compressor with HOLD->PUMP macro and 2-stage AUTO release."""
 
     pump: float = 0.35
@@ -738,15 +691,12 @@ class KlebstoffFX:
         wet = x * gain[np.newaxis, :]
         return _blend(x, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ------------------------------------------------------------------ 3. BlutdruckFX
 
 
 @dataclass
-class BlutdruckFX:
+class BlutdruckFX(_CallableFX):
     """BLUTDRUCK: fast 1176-style feedback FET compressor with RATIO ALL-buttons-in mode."""
 
     input_db: float = 14.0
@@ -757,6 +707,7 @@ class BlutdruckFX:
     grit: float = 0.25
     sccut_hz: float = 20.0
     mix: float = 1.0
+    oversample: int = 4
     preset: str = "init"
 
     _RATIOS: ClassVar[dict[str, float]] = {
@@ -804,6 +755,9 @@ class BlutdruckFX:
         self.grit = _val_finite("grit", self.grit, 0.0, 1.0)
         self.sccut_hz = _val_finite("sccut_hz", self.sccut_hz, 20.0, 300.0)
         self.mix = _val_finite("mix", self.mix, 0.0, 1.0)
+        from vibewhl.core.dsp import validate_oversample
+
+        self.oversample = validate_oversample(self.oversample)
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -825,6 +779,13 @@ class BlutdruckFX:
             "grit": {"type": "float", "min": 0.0, "max": 1.0, "default": 0.25},
             "sccut_hz": {"type": "float", "min": 20.0, "max": 300.0, "default": 20.0},
             "mix": {"type": "float", "min": 0.0, "max": 1.0, "default": 1.0},
+            "oversample": {
+                "type": "int",
+                "value_type": "int",
+                "scale": "discrete",
+                "choices": [1, 2, 4, 8],
+                "default": 4,
+            },
             "preset": {
                 "type": "choice",
                 "choices": list(BLUTDRUCK_PRESETS),
@@ -850,23 +811,35 @@ class BlutdruckFX:
         gr_db = _env_follow_ar(gr_target, self.attack_ms, self.release_ms, sr)
         wet = driven * np.power(10.0, -gr_db / 20.0)[np.newaxis, :]
 
-        # FET output stage grit
+        # FET output stage grit (oversampled + static silence bias cancelled)
         eff_grit = min(1.0, self.grit + (0.35 if self.ratio == "all" else 0.0))
         if eff_grit > 1e-4:
-            g = 1.0 + 3.0 * eff_grit
-            wet = np.tanh(wet * g + 0.05 * eff_grit) / math.tanh(g)
+            from vibewhl.core.dsp import dc_block, oversampled_process
+
+            g = float(1.0 + 3.0 * eff_grit)
+            bias = float(0.05 * eff_grit)
+            b_tanh = np.float32(math.tanh(bias))
+            g32 = np.float32(g)
+            bias32 = np.float32(bias)
+            inv_norm = np.float32(1.0 / math.tanh(g))
+            wet = oversampled_process(
+                wet.astype(np.float32, copy=False),
+                lambda up: (np.tanh(up * g32 + bias32) - b_tanh) * inv_norm,
+                oversample=self.oversample,
+                sample_rate=sr,
+            )
+            wet = wet * _db_to_lin(self.output_db - 0.55 * self.input_db)
+            blended = _blend(x, wet, self.mix)
+            return AudioBuffer(_sanitize(dc_block(blended.data, sample_rate=sr)))
         wet = wet * _db_to_lin(self.output_db - 0.55 * self.input_db)
         return _blend(x, wet, self.mix)
-
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
 
 
 # ------------------------------------------------------------------ 4. GewaltenteilungFX
 
 
 @dataclass
-class GewaltenteilungFX:
+class GewaltenteilungFX(_CallableFX):
     """GEWALTENTEILUNG: 3-band Linkwitz-Riley 24 dB/oct OTT-style upward/downward compressor."""
 
     low: float = 0.5
@@ -960,15 +933,12 @@ class GewaltenteilungFX:
         )
         return AudioBuffer(_sanitize(out * _db_to_lin(self.output_db)))
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ------------------------------------------------------------------ 5. FaustschlagFX
 
 
 @dataclass
-class FaustschlagFX:
+class FaustschlagFX(_CallableFX):
     """FAUSTSCHLAG: level-independent dual-envelope dB transient designer with peak clipper."""
 
     punch: float = 0.4
@@ -1060,15 +1030,12 @@ class FaustschlagFX:
         wet = wet * _db_to_lin(self.output_db)
         return _blend(x, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ------------------------------------------------------------------ 6. EndstationFX
 
 
 @dataclass
-class EndstationFX:
+class EndstationFX(_CallableFX):
     """ENDSTATION: mastering clipper + 4x-oversampled look-ahead brickwall limiter + TPDF dither."""
 
     gain_db: float = 0.0
@@ -1209,15 +1176,12 @@ class EndstationFX:
 
         return AudioBuffer(_sanitize(out))
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ------------------------------------------------------------------ 7. HellseherFX
 
 
 @dataclass
-class HellseherFX:
+class HellseherFX(_CallableFX):
     """HELLSEHER: 40-band adaptive spectral balance equalizer (RECOVER / TAME / BRIGHTEN)."""
 
     recover: float = 0.35
@@ -1314,15 +1278,12 @@ class HellseherFX:
         )
         return _blend(x, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ------------------------------------------------------------------ 8. ZahnarztFX
 
 
 @dataclass
-class ZahnarztFX:
+class ZahnarztFX(_CallableFX):
     """ZAHNARZT: STFT narrow-band dynamic resonance suppressor and voice-referenced de-esser."""
 
     depth: float = 0.4
@@ -1407,8 +1368,10 @@ class ZahnarztFX:
         if n < 64:
             return AudioBuffer(x.copy())
         nperseg = min(1024, max(64, 1 << (n.bit_length() - 1)))
-        f, _, z_l = stft(x[0], fs=sr, nperseg=nperseg, noverlap=nperseg // 2)
-        _, _, z_r = stft(x[1], fs=sr, nperseg=nperseg, noverlap=nperseg // 2)
+        noverlap = (3 * nperseg) // 4
+        hop = nperseg - noverlap
+        f, _, z_l = stft(x[0], fs=sr, nperseg=nperseg, noverlap=noverlap)
+        _, _, z_r = stft(x[1], fs=sr, nperseg=nperseg, noverlap=noverlap)
 
         mag = 0.5 * (np.abs(z_l) + np.abs(z_r)) + 1e-8
         db = 20.0 * np.log10(mag)
@@ -1428,21 +1391,31 @@ class ZahnarztFX:
             )
             cut_db = cut_db + s_mask * np.minimum(s_excess * self.deess, 12.0)
 
-        gain = np.power(10.0, -cut_db / 20.0)
-        _, y_l = istft(z_l * gain, fs=sr, nperseg=nperseg, noverlap=nperseg // 2)
-        _, y_r = istft(z_r * gain, fs=sr, nperseg=nperseg, noverlap=nperseg // 2)
+        # Smooth per-bin gain reduction across STFT frames with exponential attack/release
+        cut_arr = np.asarray(cut_db, dtype=np.float64)
+        dt = float(hop) / float(sr)
+        ka = math.exp(-dt / max(1e-4, self.attack_ms * 0.001))
+        kr = math.exp(-dt / max(1e-4, self.release_ms * 0.001))
+        smoothed_cut = np.empty_like(cut_arr)
+        cur = np.zeros(cut_arr.shape[0], dtype=np.float64)
+        for t_idx in range(cut_arr.shape[1]):
+            v = cut_arr[:, t_idx]
+            k = np.where(v > cur, ka, kr)
+            cur = v + k * (cur - v)
+            smoothed_cut[:, t_idx] = cur
+
+        gain = np.power(10.0, -smoothed_cut / 20.0)
+        _, y_l = istft(z_l * gain, fs=sr, nperseg=nperseg, noverlap=noverlap)
+        _, y_r = istft(z_r * gain, fs=sr, nperseg=nperseg, noverlap=noverlap)
         wet = np.stack([y_l[:n], y_r[:n]], axis=0).astype(np.float32)
         return _blend(x, wet, self.mix)
-
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
 
 
 # ------------------------------------------------------------------ 9. FettnapfFX
 
 
 @dataclass
-class FettnapfFX:
+class FettnapfFX(_CallableFX):
     """FETTNAPF: analog input channel with asymmetric tube (>110 Hz), iron transformer, 75 Hz bump & air."""
 
     fat: float = 0.4
@@ -1555,15 +1528,12 @@ class FettnapfFX:
             )
         return AudioBuffer(_sanitize(out * _db_to_lin(self.output_db)))
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ------------------------------------------------------------------ 10. WachhundFX
 
 
 @dataclass
-class WachhundFX:
+class WachhundFX(_CallableFX):
     """WACHHUND: 3-band parallel resonant SVF with envelope follower and automatic resonance leash."""
 
     bite: float = 0.4
@@ -1686,15 +1656,12 @@ class WachhundFX:
         wet = wet * leash[np.newaxis, :]
         return _blend(x, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ------------------------------------------------------------------ 11. TuersteherFX
 
 
 @dataclass
-class TuersteherFX:
+class TuersteherFX(_CallableFX):
     """TUERSTEHER: 16-step beat-synced rhythmic gate with 3 dB hysteresis threshold."""
 
     threshold_db: float = -80.0
@@ -1826,15 +1793,12 @@ class TuersteherFX:
         wet = x * y_gain[np.newaxis, :]
         return _blend(x, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ------------------------------------------------------------------ 12. LuftpumpeFX
 
 
 @dataclass
-class LuftpumpeFX:
+class LuftpumpeFX(_CallableFX):
     """LUFTPUMPE: 16-point monotone-cubic volume shaper with optional low-only crossover."""
 
     pump: float = 0.7
@@ -2013,15 +1977,12 @@ class LuftpumpeFX:
             wet = x * g[np.newaxis, :]
         return _blend(x, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 # ------------------------------------------------------------------ 13. Pump3FX
 
 
 @dataclass
-class Pump3FX:
+class Pump3FX(_CallableFX):
     """PUMP3: kick/grid/MIDI sidechain ducker & envelope-curve pumper with 5 curve shapes."""
 
     amount: float = 1.0
@@ -2197,6 +2158,3 @@ class Pump3FX:
             gain = np.clip(1.0 - d, 0.0, 1.25)
         wet = x * gain[np.newaxis, :]
         return _blend(x, wet, self.mix)
-
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)

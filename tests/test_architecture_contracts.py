@@ -728,7 +728,6 @@ _RAW_BUILTIN_EXCEPTION_NAMES: frozenset[str] = frozenset(
 _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/assembly/_hooks.py": 1,
     "vibewhl/assembly/_session_bounce.py": 8,
-    "vibewhl/assembly/_session_buses.py": 16,
     "vibewhl/assembly/_session_export.py": 6,
     "vibewhl/assembly/_session_mix_graph.py": 2,
     "vibewhl/assembly/_session_mix_helpers.py": 1,
@@ -738,7 +737,6 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/assembly/_session_preview_window.py": 9,
     "vibewhl/assembly/_session_render.py": 1,
     "vibewhl/assembly/_session_routing.py": 6,
-    "vibewhl/assembly/_session_tracks.py": 18,
     "vibewhl/assembly/catalog.py": 1,
     "vibewhl/assembly/presets.py": 1,
     "vibewhl/assembly/registry.py": 3,
@@ -747,19 +745,16 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/core/_chain_protocol.py": 3,
     "vibewhl/core/_hooks.py": 7,
     "vibewhl/core/_m4a.py": 8,
-    "vibewhl/core/analysis.py": 16,
     "vibewhl/core/automation.py": 1,
     "vibewhl/core/comping.py": 1,
     "vibewhl/core/dither.py": 3,
     "vibewhl/core/dsp.py": 9,
     "vibewhl/core/faust_util.py": 1,
     "vibewhl/core/freeze.py": 1,
-    "vibewhl/core/midi_io.py": 17,
     "vibewhl/core/params.py": 1,
     "vibewhl/core/playback.py": 1,
     "vibewhl/core/presets.py": 13,
     "vibewhl/core/reverse_engineer.py": 1,
-    "vibewhl/core/score_io.py": 15,
     "vibewhl/core/sms_synth.py": 2,
     "vibewhl/core/timeline.py": 2,
     "vibewhl/core/transcription.py": 12,
@@ -808,7 +803,6 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/instruments/granular.py": 3,
     "vibewhl/instruments/protocol.py": 1,
     "vibewhl/instruments/sampler.py": 8,
-    "vibewhl/instruments/sfz.py": 16,
     "vibewhl/instruments/soundfont.py": 1,
     "vibewhl/instruments/studio.py": 5,
     "vibewhl/instruments/wavetable.py": 8,
@@ -968,3 +962,261 @@ def test_typed_error_exports_parity() -> None:
     for name in root_curated_errors:
         assert name in root_all, f"{name} missing from vibewhl.__all__"
         assert name in root_lazy, f"{name} missing from vibewhl._LAZY_IMPORTS"
+
+
+_STUDIO_INSTRUMENT_MODULES: tuple[str, ...] = (
+    "aquanode_synths",
+    "aquanode_synths_ext",
+    "aquanode_physical",
+    "aquanode_drums",
+    "downspout_physical_drums",
+    "downspout_synths",
+    "swtd_physical",
+    "swtd_drums",
+    "swtd_synths_analog",
+    "swtd_synths_poly",
+    "swtd_synths_digital",
+)
+
+
+def test_studio_instruments_expressive_signature_parity_ast() -> None:
+    """AST contract (zero vibewhl imports): all 165 studio instruments accept expressive kwargs with zero discards."""
+    total = 0
+    missing_kwargs: list[str] = []
+    discards: list[str] = []
+    for mod in _STUDIO_INSTRUMENT_MODULES:
+        path = PACKAGE_ROOT / "instruments" / f"{mod}.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and item.name == "render":
+                        total += 1
+                        args = {a.arg for a in item.args.args + item.args.kwonlyargs}
+                        for req in ("pitch_bends", "param_automation", "tuning"):
+                            if req not in args:
+                                missing_kwargs.append(
+                                    f"{mod}.{node.name}: missing {req}"
+                                )
+                        for stmt in ast.walk(item):
+                            if (
+                                isinstance(stmt, ast.Assign)
+                                and len(stmt.targets) == 1
+                                and isinstance(stmt.targets[0], ast.Name)
+                                and stmt.targets[0].id == "_"
+                            ):
+                                rendered = ast.unparse(stmt)
+                                if (
+                                    "pitch_bends" in rendered
+                                    or "param_automation" in rendered
+                                ):
+                                    discards.append(f"{mod}.{node.name}: {rendered}")
+
+    assert total == 165, f"Expected 165 studio instrument classes, found {total}"
+    assert not missing_kwargs, (
+        "Studio instruments missing expressive kwargs:\n"
+        + "\n".join(missing_kwargs[:20])
+    )
+    assert not discards, (
+        "Studio instruments discarding expressive kwargs:\n" + "\n".join(discards[:20])
+    )
+
+
+@pytest.mark.runtime
+def test_all_165_studio_instruments_preset_roundtrip_and_path_confinement(
+    tmp_path: Path,
+) -> None:
+    """Every studio instrument round-trips through Preset(kind='studio_instrument') and enforces path confinement."""
+    import importlib
+    import inspect
+    import json
+
+    from vibewhl.assembly.presets import build_instrument_from_preset
+    from vibewhl.core.buffer import AudioBuffer
+    from vibewhl.core.errors import ParameterValidationError
+    from vibewhl.core.presets import Preset, preset_from_instrument
+    from vibewhl.instruments.aquanode_drums import GrainFreezeSynth
+    from vibewhl.instruments.aquanode_synths import _AquanodeBaseSynth
+
+    count = 0
+    for mod_name in _STUDIO_INSTRUMENT_MODULES:
+        mod = importlib.import_module(f"vibewhl.instruments.{mod_name}")
+        for cls_name, cls in inspect.getmembers(mod, inspect.isclass):
+            if (
+                issubclass(cls, _AquanodeBaseSynth)
+                and cls.__module__ == mod.__name__
+                and not cls_name.startswith("_")
+            ):
+                count += 1
+                inst = cls()
+                preset = preset_from_instrument(inst, name=f"test_{cls_name}")
+                assert preset.kind == "studio_instrument"
+                raw = json.loads(json.dumps(preset.model_dump(mode="json")))
+                reloaded = build_instrument_from_preset(Preset.model_validate(raw))
+                assert type(reloaded) is cls
+
+    assert count == 165
+
+    # Verify strict allow_external_paths=False path confinement for sample-bearing studio instruments
+    import numpy as np
+
+    wav_path = tmp_path / "ext_sample.wav"
+    AudioBuffer(np.full((2, 4800), 0.1, dtype=np.float32), sample_rate=48000).save_wav(
+        wav_path
+    )
+    gfs = GrainFreezeSynth()
+    gfs._source_ref = str(wav_path)
+    p = gfs.to_preset(name="ext_gfs")
+    with pytest.raises((ValueError, ParameterValidationError)):
+        build_instrument_from_preset(p, allow_external_paths=False)
+    ok = build_instrument_from_preset(p, allowed_root=tmp_path)
+    assert isinstance(ok, GrainFreezeSynth)
+
+
+@pytest.mark.runtime
+def test_studio_instruments_expressive_render_and_dawproject_roundtrip(
+    tmp_path: Path,
+) -> None:
+    """Representative studio instruments across all 11 modules support expressive render, TrackTemplate, and .dawproject."""
+    import numpy as np
+
+    from vibewhl.assembly.dawproject import export_dawproject, import_dawproject
+    from vibewhl.assembly.session import Session
+    from vibewhl.assembly.track_template import TrackTemplate
+    from vibewhl.core.automation import AutomationLane, AutomationPoint
+    from vibewhl.core.errors import ParameterValidationError
+    from vibewhl.core.pattern import Pattern
+    from vibewhl.core.playlist import PatternClip, render_instrument_notes
+    from vibewhl.core.timeline import NoteEvent, PitchBendEvent, Timeline
+    from vibewhl.instruments.aquanode_drums import Acid303Synth, Drum808Synth
+    from vibewhl.instruments.aquanode_physical import AcousticGuitarSynth
+    from vibewhl.instruments.aquanode_synths import DX7Synth
+    from vibewhl.instruments.aquanode_synths_ext import AM20Synth
+    from vibewhl.instruments.downspout_physical_drums import (
+        BoreSynth,
+        DownspoutDrumkitSynth,
+    )
+    from vibewhl.instruments.downspout_synths import BasilicoSynth
+    from vibewhl.instruments.swtd_drums import DichtDrumSynth
+    from vibewhl.instruments.swtd_physical import PequodSynth
+    from vibewhl.instruments.swtd_synths_analog import Ba55Synth
+    from vibewhl.instruments.swtd_synths_digital import FikhStSynth
+    from vibewhl.instruments.swtd_synths_poly import SaunaSynth
+
+    tl = Timeline(bpm=120.0)
+    notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100)]
+    bends = [
+        PitchBendEvent(beat=0.0, semitones=0.0),
+        PitchBendEvent(beat=0.5, semitones=4.0),
+    ]
+    custom_tuning = lambda midi: 440.0 * (2.0 ** ((int(midi) - 69) / 19.0))
+
+    pitched_reps = [
+        DX7Synth(),
+        AM20Synth(),
+        AcousticGuitarSynth(),
+        Acid303Synth(),
+        BoreSynth(),
+        BasilicoSynth(),
+        PequodSynth(),
+        DichtDrumSynth(),
+        Ba55Synth(),
+        SaunaSynth(),
+        FikhStSynth(),
+    ]
+
+    for inst in pitched_reps:
+        # 1. Bit-identical deterministic fast path
+        base1 = inst.render(notes, timeline=tl, duration_beats=1.5)
+        base2 = inst.render(notes, timeline=tl, duration_beats=1.5)
+        np.testing.assert_array_equal(base1.data, base2.data)
+        assert float(np.max(np.abs(base1.data))) > 1e-4
+
+        # 2. Pitch bends alter rendered output
+        bent = inst.render(notes, timeline=tl, duration_beats=1.5, pitch_bends=bends)
+        assert not np.array_equal(base1.data, bent.data), (
+            f"{type(inst).__name__} pitch_bends did not affect audio"
+        )
+
+        # 3. Parameter automation alters rendered output
+        specs = inst.parameter_specs()
+        preferred = ("cutoff_hz", "field_hz", "drive", "output_gain", "gain")
+        auto_param = next(
+            (k for k in preferred if k in specs),
+            next(
+                (
+                    k
+                    for k, v in specs.items()
+                    if k != "impact"
+                    and v.min_value is not None
+                    and v.max_value is not None
+                    and isinstance(getattr(inst, k, None), float)
+                ),
+                next(iter(specs)),
+            ),
+        )
+        sp = specs[auto_param]
+        lo = 0.1 if sp.min_value is None else float(sp.min_value)
+        hi = 0.9 if sp.max_value is None else float(sp.max_value)
+        lane = AutomationLane(
+            points=[AutomationPoint(0.0, lo), AutomationPoint(1.0, hi)]
+        )
+        auto_buf = inst.render(
+            notes,
+            timeline=tl,
+            duration_beats=1.5,
+            param_automation={auto_param: lane},
+        )
+        assert not np.array_equal(base1.data, auto_buf.data), (
+            f"{type(inst).__name__} param_automation on {auto_param!r} did not affect audio"
+        )
+
+        # 4. Custom tuning alters rendered output on pitched synths
+        if not isinstance(inst, DichtDrumSynth):
+            tuned = inst.render(
+                notes, timeline=tl, duration_beats=1.5, tuning=custom_tuning
+            )
+            assert not np.array_equal(base1.data, tuned.data), (
+                f"{type(inst).__name__} tuning did not affect audio"
+            )
+
+    # 5. TrackTemplate + .dawproject round-trip preserves exact studio instrument class
+    s = Session(bpm=120.0)
+    s.add_track("dx", DX7Synth(output_gain=0.65))
+    s.add_clip("dx", PatternClip(Pattern(notes=notes), start_beat=0.0))
+    tmpl = TrackTemplate.from_track(s.tracks["dx"], name="dx_tpl")
+    tpl_path = tmp_path / "dx_tpl.json"
+    tmpl.save(tpl_path)
+    loaded_tpl = TrackTemplate.load(tpl_path)
+    s2 = Session(bpm=120.0)
+    s2.add_track("dx_copy", **loaded_tpl.to_track_kwargs())
+    assert isinstance(s2.tracks["dx_copy"].instrument, DX7Synth)
+
+    dp_path = tmp_path / "studio_roundtrip.dawproject"
+    export_dawproject(s, dp_path)
+    s_imp, report = import_dawproject(dp_path)
+    assert isinstance(s_imp.tracks["dx"].instrument, DX7Synth)
+    assert not any("fallback placeholder" in iss.message for iss in report.approximated)
+
+    # 6. Unpitched drum engines declare opt-out via render_capabilities()
+    for drum_inst in (Drum808Synth(), DownspoutDrumkitSynth()):
+        caps = drum_inst.render_capabilities()
+        assert caps["pitch_bends"] is False
+        assert caps["tuning"] is False
+        with pytest.warns(UserWarning):
+            render_instrument_notes(
+                drum_inst, notes, tl, 1.5, pitch_bends=bends, strict_events=False
+            )
+        with pytest.raises(ParameterValidationError):
+            render_instrument_notes(
+                drum_inst, notes, tl, 1.5, pitch_bends=bends, strict_events=True
+            )
+        with pytest.raises(ParameterValidationError):
+            render_instrument_notes(
+                drum_inst,
+                notes,
+                tl,
+                1.5,
+                tuning=custom_tuning,
+                strict_events=True,
+            )

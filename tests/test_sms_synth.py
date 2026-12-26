@@ -222,3 +222,125 @@ def test_joint_stereo_reuses_single_batched_stft(monkeypatch) -> None:
     out_a = synthesize_joint_stereo_sms(joint_model, seed=77, gl_iters=6)
     out_b = synthesize_joint_stereo_sms(joint_model, seed=77, gl_iters=6)
     np.testing.assert_array_equal(out_a.data, out_b.data)
+
+
+def _measure_peak_freq_and_purity(
+    sig: np.ndarray, target_hz: float, sr: int = SAMPLE_RATE
+) -> tuple[float, float]:
+    """Return (estimated_freq_hz, in_band_to_out_of_band_db) around target_hz."""
+    n = sig.size
+    trim = max(2048, n // 8)
+    seg = sig[trim : n - trim].astype(np.float64)
+    win = np.hanning(seg.size)
+    # 4x zero-padded FFT for sub-cent parabolic peak estimation
+    n_fft = 1 << int(np.ceil(np.log2(seg.size * 4)))
+    spec = np.abs(np.fft.rfft(seg * win, n=n_fft))
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr))
+
+    band = np.abs(freqs - target_hz) <= 15.0
+    band_idx = np.where(band)[0]
+    peak_i = int(band_idx[int(np.argmax(spec[band_idx]))])
+    # Parabolic log-mag refinement
+    if 0 < peak_i < spec.size - 1:
+        a = np.log(spec[peak_i - 1] + 1e-18)
+        b = np.log(spec[peak_i] + 1e-18)
+        c = np.log(spec[peak_i + 1] + 1e-18)
+        denom = a - 2.0 * b + c
+        delta = 0.5 * (a - c) / denom if abs(denom) > 1e-18 else 0.0
+    else:
+        delta = 0.0
+    est_hz = float((peak_i + delta) * (sr / n_fft))
+
+    power = spec**2
+    in_band_energy = float(np.sum(power[band]))
+    out_band_energy = float(np.sum(power[~band]))
+    purity_db = float(
+        10.0 * np.log10(max(in_band_energy, 1e-24) / max(out_band_energy, 1e-24))
+    )
+    return est_hz, purity_db
+
+
+def test_sms_additive_pitch_accuracy_purity_and_peak_level() -> None:
+    """Task 5: sinusoidal additive oscillator bank achieves <=1 cent error, >45 dB purity, <=0.5 dB peak error."""
+    n = SAMPLE_RATE
+    t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
+
+    for freq_hz in (110.0, 440.0, 1000.0):
+        amp = 0.5
+        sine = (amp * np.sin(2.0 * np.pi * freq_hz * t)).astype(np.float32)
+        src = AudioBuffer(np.vstack([sine, sine]))
+
+        # Standard SMS
+        model = analyze_sms(
+            src, n_fft=2048, hop_length=256, n_partials=32, n_noise_bands=32
+        )
+        resyn = synthesize_sms(model, seed=42, noise_gain=0.0, normalize_peak=False)
+        est_hz, purity_db = _measure_peak_freq_and_purity(resyn.data[0], freq_hz)
+        cents_err = abs(1200.0 * np.log2(est_hz / freq_hz))
+        assert cents_err <= 1.0, (
+            f"Standard SMS {freq_hz} Hz error {cents_err:.3f} cents"
+        )
+        assert purity_db > 45.0, f"Standard SMS {freq_hz} Hz purity {purity_db:.1f} dB"
+
+        # Steady-state peak amplitude accuracy within +/- 0.5 dB
+        steady = resyn.data[0, n // 4 : (3 * n) // 4]
+        peak_db_err = abs(20.0 * np.log10(float(np.max(np.abs(steady))) / amp))
+        assert peak_db_err <= 0.5, (
+            f"Standard SMS {freq_hz} Hz peak err {peak_db_err:.3f} dB"
+        )
+
+        # Multi-resolution SMS
+        mr_model = analyze_multires_sms(
+            src,
+            crossover_hz=1200.0,
+            low_n_fft=4096,
+            low_hop=512,
+            low_partials=32,
+            low_noise_bands=16,
+            high_n_fft=512,
+            high_hop=128,
+            high_partials=32,
+            high_noise_bands=16,
+        )
+        mr_resyn = synthesize_multires_sms(
+            mr_model, seed=42, low_gl_iters=8, high_gl_iters=8
+        )
+        mr_est_hz, _ = _measure_peak_freq_and_purity(mr_resyn.data[0], freq_hz)
+        mr_cents_err = abs(1200.0 * np.log2(mr_est_hz / freq_hz))
+        assert mr_cents_err <= 1.0, (
+            f"MultiRes SMS {freq_hz} Hz error {mr_cents_err:.3f} cents"
+        )
+
+    # 440 + 880 Hz dyad (standard & multires)
+    dyad = (
+        0.3 * np.sin(2.0 * np.pi * 440.0 * t) + 0.3 * np.sin(2.0 * np.pi * 880.0 * t)
+    ).astype(np.float32)
+    src_dyad = AudioBuffer(np.vstack([dyad, dyad]))
+    dyad_model = analyze_sms(
+        src_dyad, n_fft=2048, hop_length=256, n_partials=32, n_noise_bands=32
+    )
+    dyad_resyn = synthesize_sms(
+        dyad_model, seed=42, noise_gain=0.0, normalize_peak=False
+    )
+    for f0 in (440.0, 880.0):
+        est_hz, _ = _measure_peak_freq_and_purity(dyad_resyn.data[0], f0)
+        cents_err = abs(1200.0 * np.log2(est_hz / f0))
+        assert cents_err <= 1.0, f"Dyad {f0} Hz error {cents_err:.3f} cents"
+
+
+def test_sms_skips_griffin_lim_when_noise_gain_zero(monkeypatch) -> None:
+    import vibewhl.core.sms_synth as sms_mod
+
+    def _fail_gl(*args, **kwargs):
+        raise AssertionError(
+            "_fast_griffin_lim should not be called when noise_gain == 0.0"
+        )
+
+    monkeypatch.setattr(sms_mod, "_fast_griffin_lim", _fail_gl)
+    src = _make_stereo_test_signal(0.3)
+    model = analyze_sms(
+        src, n_fft=1024, hop_length=128, n_partials=32, n_noise_bands=24
+    )
+    out = synthesize_sms(model, seed=7, noise_gain=0.0)
+    assert out.data.shape == src.data.shape
+    assert np.all(np.isfinite(out.data))

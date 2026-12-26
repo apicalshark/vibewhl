@@ -67,7 +67,9 @@ def test_cli_catalog_json() -> None:
     res = runner.invoke(app, ["catalog", "--json", "--full"])
     assert res.exit_code == 0, res.output
     data = json.loads(res.output)
+    assert data["ok"] is True
     assert set(data.keys()) == {
+        "ok",
         "instruments",
         "effects",
         "midi_fx",
@@ -178,7 +180,9 @@ def test_cli_banks_filters_json_and_errors(tmp_path: Path) -> None:
         app, ["banks", "--dir", str(tmp_path), "--kind", "sf2", "--json"]
     )
     assert res_sf2.exit_code == 0, res_sf2.output
-    sf2_data = json.loads(res_sf2.output)
+    sf2_envelope = json.loads(res_sf2.output)
+    assert sf2_envelope["ok"] is True
+    sf2_data = sf2_envelope["items"]
     assert sf2_data
     assert all(k.startswith("sf2:") for k in sf2_data)
 
@@ -187,7 +191,7 @@ def test_cli_banks_filters_json_and_errors(tmp_path: Path) -> None:
         app, ["banks", "--dir", str(tmp_path), "--kind", "sfz", "--json"]
     )
     assert res_sfz.exit_code == 0, res_sfz.output
-    sfz_data = json.loads(res_sfz.output)
+    sfz_data = json.loads(res_sfz.output)["items"]
     assert sfz_data
     assert all(k.startswith("sfz:") for k in sfz_data)
 
@@ -205,7 +209,7 @@ def test_cli_banks_filters_json_and_errors(tmp_path: Path) -> None:
         ],
     )
     assert res_starter.exit_code == 0, res_starter.output
-    starter_data = json.loads(res_starter.output)
+    starter_data = json.loads(res_starter.output)["items"]
     assert starter_data
     assert all(
         k.startswith("starter-sfz:") and v["cached"] is True
@@ -217,7 +221,7 @@ def test_cli_banks_filters_json_and_errors(tmp_path: Path) -> None:
         app, ["banks", "--dir", str(tmp_path), "--query", "piano", "--json"]
     )
     assert res_piano.exit_code == 0, res_piano.output
-    piano_data = json.loads(res_piano.output)
+    piano_data = json.loads(res_piano.output)["items"]
     assert piano_data
     assert all("piano" in f"{k} {json.dumps(v)}".lower() for k, v in piano_data.items())
 

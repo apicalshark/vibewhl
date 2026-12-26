@@ -21,7 +21,8 @@ from vibewhl.assembly._session_mix_helpers import (
     apply_trim_param_helper,
     lookup_send_curve,
 )
-from vibewhl.core.automation import apply_volume_automation
+from vibewhl.assembly._session_pdc import align_buffer_latency, shift_curve_right
+from vibewhl.core.automation import apply_gain_db_curve, apply_volume_automation
 from vibewhl.core.buffer import AudioBuffer, PanLaw
 
 if TYPE_CHECKING:
@@ -43,30 +44,33 @@ def _obj_uses_dawdreamer(obj: Any, _seen: set[int] | None = None) -> bool:
     return object_requires_main_thread(obj, _seen)
 
 
-def _fx_uses_dawdreamer(fx: Any) -> bool:
+def _fx_uses_dawdreamer(fx: Any, _seen: set[int] | None = None) -> bool:
     if fx is None:
         return False
-    for st in getattr(fx, "_stages", ()):
-        proc = getattr(st, "processor", None)
-        if proc is not None and (
-            getattr(proc, "__module__", "") in _FAUST_FX_MODULES
-            or type(proc).__module__ in _FAUST_FX_MODULES
-        ):
-            return True
-        nm = str(getattr(st, "name", "")).lower()
-        if any(tok in nm for tok in ("faust", "reverb", "zita", "sidechain")):
-            return True
-    return False
+    return object_requires_main_thread(fx, _seen)
 
 
 def node_uses_dawdreamer(
     session: Any, node_kind: str, node_name: str, node: Any
 ) -> bool:
     """Return True if a track or bus node may invoke DawDreamer/Faust (requires main thread)."""
-    if node_kind == "track" and _obj_uses_dawdreamer(getattr(node, "instrument", None)):
+    seen: set[int] = set()
+    if node_kind == "track" and _obj_uses_dawdreamer(
+        getattr(node, "instrument", None), seen
+    ):
         return True
-    if _fx_uses_dawdreamer(getattr(node, "fx", None)):
+    if _fx_uses_dawdreamer(getattr(node, "fx", None), seen):
         return True
+    if node_kind == "track":
+        merged_clips = (
+            session._merged_clips(node)
+            if callable(getattr(session, "_merged_clips", None))
+            else getattr(node, "clips", ())
+        )
+        for clip in merged_clips:
+            clip_fx = getattr(clip, "fx", None)
+            if clip_fx is not None and _fx_uses_dawdreamer(clip_fx, seen):
+                return True
     return any(
         session._resolve_sidechain_target_node(sc.target) == (node_kind, node_name)
         for sc in session.sidechains
@@ -85,12 +89,14 @@ def execute_wave_jobs(
     max_workers: int,
 ) -> tuple[dict[tuple[str, str], Any], Any]:
     """Run worker-safe wave jobs concurrently, then run main-thread-only jobs on the caller thread."""
+    from vibewhl.core.faust_util import wave_execution_guard
+
     results: dict[tuple[str, str], Any] = {}
     if len(worker_jobs) > 1:
         ensure_dawdreamer_on_main_thread()
         if executor is None:
             executor = ThreadPoolExecutor(max_workers=max_workers)
-        with single_threaded_blas_guard():
+        with single_threaded_blas_guard(), wave_execution_guard():
             futs = [
                 (jkey, executor.submit(jfn, *jargs))
                 for jkey, (jfn, *jargs) in worker_jobs
@@ -191,14 +197,21 @@ def compute_bus_node_helper(
     apply_width_only: Any,
     apply_width_pan: Any,
     resolve_sidechain_trigger: Any,
+    bus_in_lat: int = 0,
+    sc_accum_lat: dict[str, int] | None = None,
 ) -> tuple[AudioBuffer, AudioBuffer, AudioBuffer | None, AudioBuffer]:
     """Compute a single bus node (FX + fader/pan/width/sidechain/delay) for wave execution."""
     b_buf = apply_trim_param_helper(b_buf, param_curves, "bus", b_name, bus.trim_db)
     bus_pre_fx = b_buf
     if bus.fx is not None:
-        b_sc = sidechain_trigger_accum.get(
-            f"bus:{b_name}"
-        ) or sidechain_trigger_accum.get(b_name)
+        sc_key = (
+            f"bus:{b_name}" if f"bus:{b_name}" in sidechain_trigger_accum else b_name
+        )
+        b_sc = sidechain_trigger_accum.get(sc_key)
+        if b_sc is not None and sc_accum_lat is not None:
+            b_sc = align_buffer_latency(
+                b_sc, sc_accum_lat.get(sc_key, 0), bus_in_lat, total
+            )
         b_buf = bus.fx.process(
             b_buf,
             param_curves=session._fx_curves_for(fx_curves, "bus", b_name),
@@ -243,16 +256,31 @@ def compute_bus_node_helper(
         pan_r=bus.pan_r,
     )
     if bus.volume_automation is not None:
-        b_buf = apply_volume_automation(b_buf, bus.volume_automation, tl)
-        if bus_post_fader_unp is not None:
-            bus_post_fader_unp = apply_volume_automation(
-                bus_post_fader_unp, bus.volume_automation, tl
+        if bus_in_lat > 0:
+            vol_curve = shift_curve_right(
+                bus.volume_automation.evaluate(tl, total, default=0.0), bus_in_lat
             )
+            b_buf = apply_gain_db_curve(b_buf, vol_curve)
+            if bus_post_fader_unp is not None:
+                bus_post_fader_unp = apply_gain_db_curve(bus_post_fader_unp, vol_curve)
+        else:
+            b_buf = apply_volume_automation(b_buf, bus.volume_automation, tl)
+            if bus_post_fader_unp is not None:
+                bus_post_fader_unp = apply_volume_automation(
+                    bus_post_fader_unp, bus.volume_automation, tl
+                )
     b_mute_c = param_curves.get(("bus", b_name, "mute", None))
-    b_buf = apply_mute_gate_helper(b_buf, bus.mute_automation, b_mute_c, tl, total)
+    if bus_in_lat > 0 and b_mute_c is None and bus.mute_automation is not None:
+        b_mute_c = shift_curve_right(
+            bus.mute_automation.evaluate(tl, total, default=0.0), bus_in_lat
+        )
+        b_mute_lane = None
+    else:
+        b_mute_lane = bus.mute_automation
+    b_buf = apply_mute_gate_helper(b_buf, b_mute_lane, b_mute_c, tl, total)
     if bus_post_fader_unp is not None:
         bus_post_fader_unp = apply_mute_gate_helper(
-            bus_post_fader_unp, bus.mute_automation, b_mute_c, tl, total
+            bus_post_fader_unp, b_mute_lane, b_mute_c, tl, total
         )
     b_buf, _, bus_post_fader_unp = apply_node_sidechains_and_delay_helper(
         session,
@@ -285,6 +313,7 @@ def apply_track_channel_strip_helper(
     resolve_sidechain_trigger: Any,
     used_frozen_fx: bool = False,
     apply_offset: bool = False,
+    sc_accum_lat: dict[str, int] | None = None,
 ) -> tuple[
     AudioBuffer,
     AudioBuffer,
@@ -305,9 +334,16 @@ def apply_track_channel_strip_helper(
         )
         pre_fx_buf = aligned
         if track.fx is not None:
-            sc_trig = sidechain_trigger_accum.get(
+            sc_key = (
                 f"track:{node_name}"
-            ) or sidechain_trigger_accum.get(node_name)
+                if f"track:{node_name}" in sidechain_trigger_accum
+                else node_name
+            )
+            sc_trig = sidechain_trigger_accum.get(sc_key)
+            if sc_trig is not None and sc_accum_lat is not None:
+                sc_trig = align_buffer_latency(
+                    sc_trig, sc_accum_lat.get(sc_key, 0), 0, total
+                )
             aligned = track.fx.process(
                 aligned,
                 param_curves=session._fx_curves_for(fx_curves, "track", node_name),

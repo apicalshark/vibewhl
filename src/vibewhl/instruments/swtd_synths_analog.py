@@ -45,7 +45,7 @@ license; zero samples, strictly lazy ``scipy`` imports):
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -265,12 +265,12 @@ def _polyblep_residual(t: np.ndarray, dt: np.ndarray | float) -> np.ndarray:
     return out
 
 
-def _polyblep_saw(phase_01: np.ndarray, inc: np.ndarray | float) -> np.ndarray:
+def _polyblep_saw_1x(phase_01: np.ndarray, inc: np.ndarray | float) -> np.ndarray:
     t = np.remainder(phase_01, 1.0)
     return (2.0 * t - 1.0) - _polyblep_residual(t, inc)
 
 
-def _polyblep_pulse(
+def _polyblep_pulse_1x(
     phase_01: np.ndarray, inc: np.ndarray | float, pw: np.ndarray | float = 0.5
 ) -> np.ndarray:
     t = np.remainder(phase_01, 1.0)
@@ -279,6 +279,90 @@ def _polyblep_pulse(
     y += _polyblep_residual(t, inc)
     y -= _polyblep_residual(np.remainder(t - pw_c, 1.0), inc)
     return y - (2.0 * pw_c - 1.0)
+
+
+def _upsample_phase_linear(
+    phase_01: np.ndarray, inc: np.ndarray | float, factor: int
+) -> tuple[np.ndarray, np.ndarray | float]:
+    n = phase_01.shape[0]
+    ph = np.asarray(phase_01, dtype=np.float64)
+    if n > 1 and float(np.min(np.diff(ph))) < -0.5:
+        ph = np.unwrap(ph * (2.0 * math.pi)) / (2.0 * math.pi)
+    base_idx = np.arange(n, dtype=np.float64)
+    os_idx = np.arange(n * factor, dtype=np.float64) / float(factor)
+    ph_os = np.interp(os_idx, base_idx, ph)
+    inc_last = (
+        float(inc[-1]) if isinstance(inc, np.ndarray) and inc.size > 0 else float(inc)
+    )
+    tail_start = (n - 1) * factor
+    if tail_start < n * factor:
+        ph_os[tail_start:] = ph[-1] + (
+            np.arange(n * factor - tail_start, dtype=np.float64)
+            * (inc_last / float(factor))
+        )
+    if isinstance(inc, np.ndarray):
+        inc_os: np.ndarray | float = np.interp(os_idx, base_idx, inc) / float(factor)
+    else:
+        inc_os = float(inc) / float(factor)
+    return ph_os, inc_os
+
+
+def _polyblep_saw(phase_01: np.ndarray, inc: np.ndarray | float) -> np.ndarray:
+    n = phase_01.shape[0]
+    max_inc = (
+        float(np.max(np.abs(inc)))
+        if isinstance(inc, np.ndarray) and inc.size > 0
+        else abs(float(inc))
+    )
+    if n >= 8 and max_inc > 0.012:
+        os_factor = 4
+        ph_os, inc_os = _upsample_phase_linear(phase_01, inc, os_factor)
+        out_os = _polyblep_saw_1x(ph_os, inc_os)
+        import soxr
+
+        down = soxr.resample(
+            out_os.astype(np.float32),
+            SAMPLE_RATE * os_factor,
+            SAMPLE_RATE,
+            quality="HQ",
+        ).astype(np.float64)
+        if down.shape[0] < n:
+            down = np.pad(down, (0, n - down.shape[0]))
+        return down[:n]
+    return _polyblep_saw_1x(phase_01, inc)
+
+
+def _polyblep_pulse(
+    phase_01: np.ndarray, inc: np.ndarray | float, pw: np.ndarray | float = 0.5
+) -> np.ndarray:
+    n = phase_01.shape[0]
+    max_inc = (
+        float(np.max(np.abs(inc)))
+        if isinstance(inc, np.ndarray) and inc.size > 0
+        else abs(float(inc))
+    )
+    if n >= 8 and max_inc > 0.012:
+        os_factor = 4
+        ph_os, inc_os = _upsample_phase_linear(phase_01, inc, os_factor)
+        if isinstance(pw, np.ndarray):
+            base_idx = np.arange(n, dtype=np.float64)
+            os_idx = np.arange(n * os_factor, dtype=np.float64) / float(os_factor)
+            pw_os: np.ndarray | float = np.interp(os_idx, base_idx, pw)
+        else:
+            pw_os = pw
+        out_os = _polyblep_pulse_1x(ph_os, inc_os, pw_os)
+        import soxr
+
+        down = soxr.resample(
+            out_os.astype(np.float32),
+            SAMPLE_RATE * os_factor,
+            SAMPLE_RATE,
+            quality="HQ",
+        ).astype(np.float64)
+        if down.shape[0] < n:
+            down = np.pad(down, (0, n - down.shape[0]))
+        return down[:n]
+    return _polyblep_pulse_1x(phase_01, inc, pw)
 
 
 def _triangle_wave(phase_01: np.ndarray) -> np.ndarray:
@@ -312,7 +396,7 @@ def _supersaw(
     *,
     n_saws: int = 7,
 ) -> np.ndarray:
-    """JP-8080 / Hypersaw detuned sawtooth stack synthesized at 2x and downsampled via soxr."""
+    """JP-8080 / Hypersaw detuned sawtooth stack synthesized at 4x and downsampled via soxr."""
     if n <= 0:
         return np.zeros(0, dtype=np.float64)
     ratios_7 = (
@@ -328,7 +412,7 @@ def _supersaw(
     det = float(np.clip(detune, 0.0, 1.0)) * 0.45
     side_gain = float(np.clip(mix, 0.0, 1.0)) * 0.72
     center_gain = 1.0 - 0.35 * float(np.clip(mix, 0.0, 1.0))
-    os_factor = 2
+    os_factor = 4
     sr_os = float(SAMPLE_RATE * os_factor)
     n_os = n * os_factor
     t = np.arange(n_os, dtype=np.float64) / sr_os
@@ -337,7 +421,7 @@ def _supersaw(
         f = max(12.0, freq_hz * (1.0 + r * det))
         ph0 = float(rng.uniform(0.0, 1.0))
         ph = ph0 + f * t
-        w = _polyblep_saw(ph, f / sr_os)
+        w = _polyblep_saw_1x(ph, f / sr_os)
         out_os += w * (center_gain if r == 0.0 else side_gain / max(1, len(ratios) - 1))
     if n < 8:
         return out_os[::os_factor][:n]
@@ -463,23 +547,12 @@ def _comb_filter(
     *,
     invert: bool = False,
 ) -> np.ndarray:
-    """Vectorized tuned comb resonator (positive or negative feedback)."""
-    arr = np.asarray(sig, dtype=np.float64)
-    n = arr.shape[-1]
-    delay = max(4, min(n // 2, round(SAMPLE_RATE / max(30.0, float(freq_hz)))))
+    """Fractional-delay tuned comb resonator (Layer 1 core.dsp)."""
+    from vibewhl.core.dsp import fractional_comb_filter
+
+    delay_samples = float(SAMPLE_RATE) / max(30.0, float(freq_hz))
     fb = float(np.clip(feedback, 0.0, 0.92)) * (-1.0 if invert else 1.0)
-    out = arr.copy()
-    g = fb
-    for k in range(1, 7):
-        d = k * delay
-        if d >= n:
-            break
-        if arr.ndim == 1:
-            out[d:] += g * arr[: n - d]
-        else:
-            out[:, d:] += g * arr[:, : n - d]
-        g *= fb
-    return out
+    return fractional_comb_filter(sig, delay_samples, fb).astype(np.float64)
 
 
 def _stereo_delay(
@@ -782,6 +855,7 @@ class PapageiSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -946,6 +1020,7 @@ class VorspielSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -1131,6 +1206,7 @@ class Ar5chSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -1324,6 +1400,7 @@ class HeulsuseSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -1388,9 +1465,7 @@ class HeulsuseSynth(_SwtdSynthBase):
 # ---------------------------------------------------------------------------
 
 
-def _chip_osc(
-    chip: str, phase: np.ndarray, rune: float, rng: np.random.Generator
-) -> np.ndarray:
+def _chip_osc(chip: str, phase: np.ndarray, rune: float) -> np.ndarray:
     """Port of ``dsp/Chips.h`` & ``dsp/chip_core.c`` 16 retro sound chip generators."""
     p = np.remainder(phase, 1.0)
     r = float(np.clip(rune, 0.0, 1.0))
@@ -1503,6 +1578,7 @@ class GargoyleSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -1514,7 +1590,6 @@ class GargoyleSynth(_SwtdSynthBase):
             release_s=self.release_s,
         )
         out = np.zeros((2, total_samples), dtype=np.float64)
-        rng = np.random.default_rng(self.seed)
         for note in notes:
             start, gate, n = self._note_window(note, tl, self.release_s)
             if n <= 0 or start >= total_samples:
@@ -1524,8 +1599,8 @@ class GargoyleSynth(_SwtdSynthBase):
             t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
             wander = 1.0 + 0.012 * self.melt * np.sin(2.0 * math.pi * 0.7 * t)
             ph = np.cumsum(freq * wander) / float(SAMPLE_RATE)
-            wa = _chip_osc(self.chip_a, ph, self.rune, rng)
-            wb = _chip_osc(self.chip_b, ph * 1.003, 1.0 - self.rune * 0.5, rng)
+            wa = _chip_osc(self.chip_a, ph, self.rune)
+            wb = _chip_osc(self.chip_b, ph * 1.003, 1.0 - self.rune * 0.5)
             raw = (1.0 - self.quest) * wa + self.quest * wb
             crushed = _bitcrush(
                 raw, bits=self.bits, rate_div=1 + round(self.melt * 3.0)
@@ -1697,6 +1772,7 @@ class Ba55Synth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -1857,6 +1933,7 @@ class OberbuergermeisterSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -2003,6 +2080,7 @@ class DoppelkopfSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -2161,6 +2239,7 @@ class BrutkastenSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -2308,6 +2387,7 @@ class PonyhofSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -2449,6 +2529,7 @@ class Stablo9000Synth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -2617,6 +2698,7 @@ class DiggatoniSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -2757,6 +2839,7 @@ class SzpiegSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -2926,6 +3009,7 @@ class GelenkbusfahrerSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -3088,6 +3172,7 @@ class Fr4nkySynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -3264,6 +3349,7 @@ class MatratzeSynth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,
@@ -3499,6 +3585,7 @@ class Problem6Synth(_SwtdSynthBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, total_samples = self._resolve_total_samples(
             notes,

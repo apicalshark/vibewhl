@@ -160,7 +160,12 @@ def test_session_render_metadata_preserves_mix_and_stem_subtypes(
             metadata={"title": "Test"},
             **mix_kwargs,
         )
-    assert not caught
+    if "wav_subtype" in mix_kwargs:
+        assert len(caught) == 1
+        assert issubclass(caught[0].category, DeprecationWarning)
+        assert "mix_subtype" in str(caught[0].message)
+    else:
+        assert not caught
     assert sf.info(str(bundle.mix_path)).subtype == expected_mix_subtype
     assert read_audio_metadata(bundle.mix_path).get("title") == "Test"
 
@@ -430,3 +435,52 @@ def test_session_render_omits_m4a_trim_db_when_no_m4a_written(tmp_path: Path) ->
     assert bundle.report.m4a_trim_db is None
     report_data = json.loads(bundle.report_path.read_text(encoding="utf-8"))  # type: ignore[union-attr]
     assert report_data.get("m4a_trim_db") is None
+
+
+def test_deprecated_get_cache_dir_warns_and_delegates(tmp_path: Path) -> None:
+    from vibewhl.assets import get_assets_dir, get_cache_dir
+
+    target = tmp_path / "custom_assets"
+    with pytest.warns(DeprecationWarning, match="get_assets_dir"):
+        resolved = get_cache_dir(target)
+    assert resolved == get_assets_dir(target, create=False)
+    assert not target.exists()
+
+
+def test_session_wav_subtype_deprecation_and_conflict(tmp_path: Path) -> None:
+    sess = Session(bpm=120.0, bars=0.5, title="wav_subtype_dep")
+    sess.add_track("tone", _sine_buffer(seconds=1.0, amplitude=0.3))
+
+    with pytest.warns(DeprecationWarning, match="mix_subtype") as rec:
+        report = sess.validate(wav_subtype="PCM_16")
+    assert len(rec) == 1
+    assert report.ok
+
+    with (
+        pytest.warns(DeprecationWarning, match="mix_subtype"),
+        pytest.raises(ValueError, match="Conflicting mix_subtype"),
+    ):
+        sess.validate(mix_subtype="PCM_24", wav_subtype="PCM_16")
+
+    with (
+        pytest.warns(DeprecationWarning, match="mix_subtype"),
+        pytest.raises(ValueError, match="Conflicting mix_subtype"),
+    ):
+        sess.render(tmp_path / "conflict", mix_subtype="PCM_24", wav_subtype="PCM_16")
+
+
+@pytest.mark.parametrize("fn_name", ["water_drop", "bed_squeak", "sparkle_chime"])
+def test_foley_duration_alias_deprecation_and_conflict(fn_name: str) -> None:
+    from vibewhl.instruments import foley
+
+    fn = getattr(foley, fn_name)
+    with pytest.warns(DeprecationWarning, match="duration_seconds"):
+        buf_legacy = fn(duration=0.15)
+    buf_canon = fn(duration_seconds=0.15)
+    assert buf_legacy.num_samples == buf_canon.num_samples
+
+    with (
+        pytest.warns(DeprecationWarning, match="duration_seconds"),
+        pytest.raises(ValueError, match="conflicting duration_seconds"),
+    ):
+        fn(duration_seconds=0.20, duration=0.15)

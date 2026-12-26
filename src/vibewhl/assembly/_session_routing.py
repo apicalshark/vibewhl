@@ -566,3 +566,79 @@ class _SessionRoutingMixin(_SessionMixinHost):
             )
         )
         return active_t, active_b, to_master_t, to_master_b
+
+    def _compute_pdc_latency_plan(
+        self,
+        *,
+        render_waves: list[list[tuple[str, str]]],
+        active_tracks: set[str],
+        active_buses: set[str],
+        audible_tracks: set[str] | None,
+        audible_buses: set[str] | None,
+        tracks_to_master: set[str],
+        buses_to_master: set[str],
+        validated_fingerprints: dict[str, tuple[int, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Compute DAG-wide forward plugin delay compensation (PDC) offsets in samples."""
+        from vibewhl.assembly._session_pdc import compute_pdc_latency_plan
+
+        return compute_pdc_latency_plan(
+            self,
+            render_waves=render_waves,
+            active_tracks=active_tracks,
+            active_buses=active_buses,
+            audible_tracks=audible_tracks,
+            audible_buses=audible_buses,
+            tracks_to_master=tracks_to_master,
+            buses_to_master=buses_to_master,
+            validated_fingerprints=validated_fingerprints,
+        )
+
+    def _preview_delay_margins_beats(
+        self,
+        needed_tracks: set[str],
+        needed_buses: set[str],
+        tl_orig: Timeline,
+    ) -> tuple[float, float]:
+        """Compute preview preroll/postroll margins (in beats) from channel delays and PDC latency."""
+        from vibewhl.core.buffer import SAMPLE_RATE
+
+        max_pos_delay_sec = max(
+            [0.0]
+            + [max(0.0, float(self.tracks[n].delay_ms)) / 1000.0 for n in needed_tracks]
+            + [max(0.0, float(self.buses[n].delay_ms)) / 1000.0 for n in needed_buses]
+        )
+        max_neg_delay_sec = max(
+            [0.0]
+            + [
+                max(0.0, -float(self.tracks[n].delay_ms)) / 1000.0
+                for n in needed_tracks
+            ]
+            + [max(0.0, -float(self.buses[n].delay_ms)) / 1000.0 for n in needed_buses]
+        )
+        if getattr(self, "delay_compensation", True):
+            waves = self._render_waves(tl_orig)
+            pdc = self._compute_pdc_latency_plan(
+                render_waves=waves,
+                active_tracks=needed_tracks,
+                active_buses=needed_buses,
+                audible_tracks=needed_tracks,
+                audible_buses=needed_buses,
+                tracks_to_master=needed_tracks,
+                buses_to_master=needed_buses,
+            )
+            pdc_sec = float(pdc["max_graph_lat"]) / float(SAMPLE_RATE)
+            if pdc_sec > 0.0:
+                max_pos_delay_sec += pdc_sec
+                max_neg_delay_sec += pdc_sec
+        pos_margin_beats = (
+            tl_orig.seconds_to_beats(max_pos_delay_sec)
+            if max_pos_delay_sec > 0.0
+            else 0.0
+        )
+        neg_margin_beats = (
+            tl_orig.seconds_to_beats(max_neg_delay_sec)
+            if max_neg_delay_sec > 0.0
+            else 0.0
+        )
+        return pos_margin_beats, neg_margin_beats

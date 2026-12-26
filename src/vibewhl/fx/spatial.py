@@ -12,7 +12,7 @@ from collections.abc import Sequence
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.dsp import safe_sosfilt
+from vibewhl.core.dsp import fractional_delay_line, safe_sosfilt
 from vibewhl.fx.validation import validate_range
 
 _SPEED_OF_SOUND_MPS = 343.0
@@ -95,15 +95,7 @@ def _fractional_delay_1d(
             out[dst_s0:dst_e0] += d_frac * x[dst_s0 - k0 : dst_e0 - k0]
         return out
 
-    idx = np.arange(n, dtype=np.float64)
-    pos = idx - delay_samples
-    i0 = np.floor(pos).astype(np.int64)
-    frac = pos - i0
-    valid0 = (i0 >= 0) & (i0 < n)
-    valid1 = (i0 + 1 >= 0) & (i0 + 1 < n)
-    s0 = np.where(valid0, x[np.clip(i0, 0, n - 1)], 0.0)
-    s1 = np.where(valid1, x[np.clip(i0 + 1, 0, n - 1)], 0.0)
-    return (1.0 - frac) * s0 + frac * s1
+    return fractional_delay_line(x, delay_samples, output_dtype=np.float64)
 
 
 def _biquad_shelf_or_peak_sos(

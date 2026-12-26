@@ -949,6 +949,14 @@ class DrumPadLayer:
     def is_live(self) -> bool:
         return self.generator is not None
 
+    def uses_dawdreamer(self, _seen: set[int] | None = None) -> bool:
+        """Return True if this pad layer's generator invokes DawDreamer/Faust."""
+        from vibewhl.core.faust_util import object_uses_dawdreamer
+
+        seen = set() if _seen is None else _seen
+        seen.add(id(self))
+        return object_uses_dawdreamer(self.generator, seen)
+
 
 @dataclass
 class DrumPad:
@@ -974,6 +982,16 @@ class DrumPad:
     vel_to_filter_hz: float = 0.0
     vel_to_decay: float = 0.0
     vel_to_gain_db: float = 0.0
+
+    def uses_dawdreamer(self, _seen: set[int] | None = None) -> bool:
+        """Return True if this pad's FX or any layer generator invokes DawDreamer/Faust."""
+        from vibewhl.core.faust_util import object_uses_dawdreamer
+
+        seen = set() if _seen is None else _seen
+        seen.add(id(self))
+        if object_uses_dawdreamer(self.fx, seen):
+            return True
+        return any(layer.uses_dawdreamer(seen) for layer in self.layers)
 
     @property
     def primary_buffer(self) -> AudioBuffer:
@@ -1253,6 +1271,16 @@ class DrumKit(ExpressiveInstrumentMixin):
     def _materialize_all_pads(self) -> None:
         for note_id in list(self._lazy_default_pads):
             self._get_pad_config(note_id)
+
+    def uses_dawdreamer(self, _seen: set[int] | None = None) -> bool:
+        """Return True if any configured drum pad or layer invokes DawDreamer/Faust."""
+        from vibewhl.core.faust_util import object_uses_dawdreamer
+
+        seen = set() if _seen is None else _seen
+        seen.add(id(self))
+        if object_uses_dawdreamer(getattr(self, "fx", None), seen):
+            return True
+        return any(pad.uses_dawdreamer(seen) for pad in self._pad_configs.values())
 
     @classmethod
     def default_parameter_specs(cls) -> dict[str, ParameterSpec]:

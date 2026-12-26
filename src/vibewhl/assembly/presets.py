@@ -38,6 +38,7 @@ from vibewhl.instruments._preset_validation import (
     _validate_preset_paths,
     _validate_preset_source,
 )
+from vibewhl.instruments.aquanode_synths import _AquanodeBaseSynth
 from vibewhl.instruments.drum_kit import DrumKit
 from vibewhl.instruments.drum_synth import DrumSynth
 from vibewhl.instruments.electric_piano import ElectricPianoEngine
@@ -58,6 +59,7 @@ from vibewhl.instruments.wavetable import WavetableSynth
 
 PlayableInstrument: TypeAlias = (
     Synth
+    | _AquanodeBaseSynth
     | DrumKit
     | SampleInstrument
     | BeatSlicer
@@ -159,6 +161,70 @@ def _wrap_sfz_builder(
     )
 
 
+_STUDIO_INSTRUMENT_MODULE_NAMES: frozenset[str] = frozenset(
+    {
+        "vibewhl.instruments.aquanode_synths",
+        "vibewhl.instruments.aquanode_synths_ext",
+        "vibewhl.instruments.aquanode_physical",
+        "vibewhl.instruments.aquanode_drums",
+        "vibewhl.instruments.downspout_physical_drums",
+        "vibewhl.instruments.downspout_synths",
+        "vibewhl.instruments.swtd_physical",
+        "vibewhl.instruments.swtd_drums",
+        "vibewhl.instruments.swtd_synths_analog",
+        "vibewhl.instruments.swtd_synths_poly",
+        "vibewhl.instruments.swtd_synths_digital",
+    }
+)
+
+
+def _ensure_studio_instruments_loaded() -> None:
+    """Statically import all 11 studio instrument modules so subclasses self-register."""
+    from vibewhl.instruments import (  # noqa: F401
+        aquanode_drums,
+        aquanode_physical,
+        aquanode_synths,
+        aquanode_synths_ext,
+        downspout_physical_drums,
+        downspout_synths,
+        swtd_drums,
+        swtd_physical,
+        swtd_synths_analog,
+        swtd_synths_digital,
+        swtd_synths_poly,
+    )
+
+
+def _wrap_studio_instrument_builder(
+    preset: Preset,
+    _allow_custom_dsp: bool,
+    allow_external_paths: bool,
+    allowed_root: str | Path | None,
+    _allow_ffmpeg: bool,
+) -> PlayableInstrument:
+    from vibewhl.instruments.aquanode_synths import (
+        _STUDIO_INSTRUMENT_CLASSES,
+        _AquanodeBaseSynth,
+    )
+
+    engine_class = str(preset.params.get("engine_class", "")).strip()
+    target_cls = _STUDIO_INSTRUMENT_CLASSES.get(engine_class)
+    if target_cls is None:
+        _ensure_studio_instruments_loaded()
+        target_cls = _STUDIO_INSTRUMENT_CLASSES.get(engine_class)
+    if target_cls is None:
+        return _AquanodeBaseSynth.from_preset(
+            preset,
+            allow_external_paths=allow_external_paths,
+            allowed_root=allowed_root,
+        )
+    return target_cls.from_preset(
+        preset,
+        allow_external_paths=allow_external_paths,
+        allowed_root=allowed_root,
+    )
+
+
 _INSTRUMENT_PRESET_BUILDERS: dict[str, _InstrumentPresetBuilder] = {
     "synth": lambda p, dsp, _ext, _root, _ff: Synth.from_preset(
         p, allow_custom_dsp=dsp
@@ -190,6 +256,7 @@ _INSTRUMENT_PRESET_BUILDERS: dict[str, _InstrumentPresetBuilder] = {
     "spectral_synth": _wrap_path_gated_builder(SpectralSynth.from_preset),
     "spectral": _wrap_path_gated_builder(SpectralSynth.from_preset),
     "electric_piano": _wrap_simple_builder(ElectricPianoEngine.from_preset),
+    "studio_instrument": _wrap_studio_instrument_builder,
 }
 
 

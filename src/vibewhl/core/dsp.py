@@ -9,6 +9,7 @@ pitch-preserving time-stretching without upward or private cross-layer imports.
 from __future__ import annotations
 
 import math
+import threading
 from collections.abc import Callable
 from typing import Any, Literal
 
@@ -26,6 +27,7 @@ ANTI_DENORMAL_OFFSET: float = 1e-24
 SILENCE_FLUSH_THRESHOLD: float = 1e-20
 
 _JIT_KERNEL_CACHE: dict[str, Any] = {}
+_JIT_LOCK = threading.Lock()
 
 WarpMode = Literal["beats", "tones", "texture", "complex", "complex_pro", "repitch"]
 VALID_WARP_MODES: tuple[str, ...] = (
@@ -97,19 +99,37 @@ __all__ = [
     "_timevarying_biquad_run",
     "_varispeed_stretch",
     "adsr_envelope",
+    "apply_onset_micro_ramp",
     "apply_pitch_bend_resample",
+    "apply_tail_fade_out",
     "asymmetric_smooth_axis1",
+    "convolve_stereo_ir",
     "damped_fdn_comb_1d",
+    "dc_block",
+    "estimate_delay_tail_sec",
     "feedback_comb_1d",
     "flush_subnormals",
+    "fractional_comb_filter",
+    "fractional_delay_line",
     "istft_stereo_f32",
+    "karplus_strong_waveguide",
     "measure_true_peak_dbtp",
     "normalize_stereo_array",
+    "one_pole_highpass",
+    "one_pole_lowpass",
     "oversample_pad_length",
     "oversampled_process",
+    "oversampled_saturate",
+    "pad_dry_to_length",
+    "pitch_shift_overlap_add",
+    "polyblep_hard_sync_saw_os",
+    "polyblep_pulse_os",
+    "polyblep_saw_os",
+    "polyblep_square_os",
     "prepare_loudness_frames",
     "rbj_section_coeffs",
     "resample_grain_kaiser_sinc",
+    "resolve_tail_samples",
     "safe_lfilter",
     "safe_sosfilt",
     "safe_sosfiltfilt",
@@ -180,14 +200,18 @@ def _get_jit_kernel(fn: Any) -> Any:
     cached = _JIT_KERNEL_CACHE.get(key)
     if cached is not None:
         return cached
-    try:
-        import numba
-    except ImportError:
-        _JIT_KERNEL_CACHE[key] = fn
-        return fn
-    compiled = numba.njit(cache=True)(fn)
-    _JIT_KERNEL_CACHE[key] = compiled
-    return compiled
+    with _JIT_LOCK:
+        cached = _JIT_KERNEL_CACHE.get(key)
+        if cached is not None:
+            return cached
+        try:
+            import numba
+        except ImportError:
+            _JIT_KERNEL_CACHE[key] = fn
+            return fn
+        compiled = numba.njit(cache=True)(fn)
+        _JIT_KERNEL_CACHE[key] = compiled
+        return compiled
 
 
 def _decoupled_ar_envelope_kernel(
@@ -1806,3 +1830,745 @@ def cascaded_allpass1_modulated(
     st = max(1, int(stages))
     kernel = _get_jit_kernel(_cascaded_allpass1_kernel)
     return np.asarray(kernel(arr, ac, st), dtype=np.float64)
+
+
+# ------------------------------------------------------------------ DC Block, Oversampled Saturation & Onset Ramps
+
+
+def dc_block(
+    x: np.ndarray,
+    *,
+    cutoff_hz: float = 10.0,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """10 Hz one-pole highpass DC blocker matching ``fx/reverb.py`` post-blend pattern.
+
+    Supports 1-D ``(N,)`` and 2-D ``(C, N)`` arrays; initializes filter state from
+    the first sample so static DC offsets are cancelled from sample 0 without an
+    initial transient.
+    """
+    arr = np.asarray(x, dtype=np.float64)
+    if arr.size == 0:
+        return np.zeros_like(arr, dtype=np.float32)
+    is_1d = arr.ndim == 1
+    work = arr[np.newaxis, :] if is_1d else arr
+    if work.shape[1] == 0:
+        return np.zeros_like(arr, dtype=np.float32)
+
+    from scipy.signal import lfilter_zi
+
+    fc = float(np.clip(cutoff_hz, 1.0, 0.25 * float(sample_rate)))
+    a_dc = float(math.exp(-2.0 * math.pi * fc / float(sample_rate)))
+    b_lp = np.array([1.0 - a_dc], dtype=np.float64)
+    a_lp = np.array([1.0, -a_dc], dtype=np.float64)
+    zi_dc = lfilter_zi(b_lp, a_lp)
+    lp_out, _ = safe_lfilter(
+        b_lp,
+        a_lp,
+        work,
+        axis=1,
+        zi=zi_dc[np.newaxis, :] * work[:, :1],
+    )
+    out = flush_subnormals(work - lp_out).astype(np.float32)
+    return out[0] if is_1d else out
+
+
+def oversampled_saturate(
+    x: np.ndarray,
+    fn: Callable[[np.ndarray], np.ndarray],
+    *,
+    oversample: int = 4,
+    sample_rate: int = SAMPLE_RATE,
+    quality: str = "HQ",
+    frames_first: bool = False,
+    linear_threshold: float = 0.0,
+) -> np.ndarray:
+    """Convenience wrapper over :func:`oversampled_process` supporting 1-D and 2-D arrays.
+
+    Short-circuits on exact silence (peak <= 1e-12) and optionally bypasses
+    oversampling when peak amplitude is within ``linear_threshold``.
+    """
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.size == 0:
+        return np.empty_like(arr, dtype=np.float32)
+    peak = float(np.max(np.abs(arr)))
+    if peak <= 1e-12:
+        return np.zeros_like(arr, dtype=np.float32)
+    is_1d = arr.ndim == 1
+    if linear_threshold > 0.0 and peak <= linear_threshold:
+        out_lin = np.asarray(fn(arr), dtype=np.float32)
+        return np.ascontiguousarray(out_lin, dtype=np.float32)
+    work = arr[np.newaxis, :] if is_1d else arr
+    out = oversampled_process(
+        work,
+        fn,
+        oversample=oversample,
+        sample_rate=sample_rate,
+        quality=quality,
+        frames_first=frames_first,
+    )
+    return out[0] if is_1d else out
+
+
+def apply_onset_micro_ramp(
+    x: np.ndarray,
+    *,
+    ramp_ms: float = 1.0,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Apply a smooth raised-cosine onset micro-ramp starting at exact 0.0.
+
+    Supports 1-D ``(N,)`` and 2-D ``(C, N)`` arrays; returns a float32 copy with
+    sample 0 multiplied by 0.0 to eliminate step-discontinuity clicks.
+    """
+    arr = np.array(x, dtype=np.float32, copy=True)
+    n = arr.shape[-1]
+    if n == 0:
+        return arr
+    ramp_n = min(n, max(2, round(float(ramp_ms) * 0.001 * float(sample_rate))))
+    if ramp_n <= 1:
+        arr[..., 0] = np.float32(0.0)
+        return arr
+    u = np.linspace(0.0, math.pi, ramp_n, dtype=np.float64)
+    ramp = (0.5 * (1.0 - np.cos(u))).astype(np.float32)
+    ramp[0] = np.float32(0.0)
+    ramp[-1] = np.float32(1.0)
+    if arr.ndim == 1:
+        arr[:ramp_n] *= ramp
+    else:
+        arr[:, :ramp_n] *= ramp[np.newaxis, :]
+    return arr
+
+
+# ------------------------------------------------------------------ Tail-Handling Utilities
+
+
+_MAX_TAIL_SEC: float = 16.0
+
+
+def estimate_delay_tail_sec(
+    delay_seconds: float,
+    feedback: float,
+    *,
+    max_sec: float = _MAX_TAIL_SEC,
+) -> float:
+    """Estimate bounded deterministic -60 dB decay tail for a feedback delay."""
+    d = max(0.0, float(delay_seconds))
+    if d <= 0.0:
+        return 0.0
+    fb = float(np.clip(feedback, 0.0, 0.99))
+    if fb <= 1e-6:
+        return min(float(max_sec), d)
+    repeats = math.ceil(-3.0 / math.log10(fb))
+    return min(float(max_sec), max(d, repeats * d))
+
+
+def resolve_tail_samples(
+    n: int,
+    *,
+    natural_tail_samples: int,
+    preserve_tail: bool,
+    tail_sec: float | None,
+    is_iir: bool = False,
+    sample_rate: int = SAMPLE_RATE,
+    max_tail_sec: float = _MAX_TAIL_SEC,
+) -> tuple[int, bool]:
+    """Resolve ``(out_len, apply_fade)`` for a reverb or delay processor.
+
+    - ``tail_sec`` (if not ``None``) must be finite and non-negative; it extends
+      output by ``min(max_tail_sec, tail_sec)`` seconds (or up to ``n + nat`` for
+      FIR convolution) and applies a wet fade-out whenever truncated.
+    - ``preserve_tail=True`` extends output by up to ``min(nat, max_tail_sec * sr)``.
+    - Default (``preserve_tail=False`` and ``tail_sec=None``) keeps length ``n``
+      and flags ``apply_fade=True`` whenever a non-zero tail is truncated.
+    """
+    if tail_sec is not None:
+        val = float(tail_sec)
+        if not math.isfinite(val) or val < 0.0:
+            from vibewhl.core.errors import ParameterValidationError
+
+            raise ParameterValidationError(
+                f"tail_sec must be a non-negative finite duration in seconds; got {tail_sec}"
+            )
+        capped = min(val, float(max_tail_sec))
+        tail_samps = round(capped * float(sample_rate))
+        if is_iir:
+            return n + tail_samps, (natural_tail_samples > 0)
+        full_len = n + max(0, int(natural_tail_samples))
+        out_len = min(full_len, n + tail_samps)
+        return out_len, (out_len < full_len)
+    nat = min(
+        max(0, int(natural_tail_samples)),
+        round(float(max_tail_sec) * float(sample_rate)),
+    )
+    if preserve_tail:
+        if is_iir:
+            return n + nat, (nat > 0)
+        full_len = n + max(0, int(natural_tail_samples))
+        out_len = min(full_len, n + nat)
+        return out_len, (out_len < full_len)
+    return n, (natural_tail_samples > 0)
+
+
+def pad_dry_to_length(dry: np.ndarray, out_len: int) -> np.ndarray:
+    """Zero-pad ``(C, N)`` dry audio to ``out_len`` if ``out_len > N``."""
+    n = dry.shape[1]
+    if out_len <= n:
+        return dry
+    out = np.zeros((dry.shape[0], out_len), dtype=dry.dtype)
+    out[:, :n] = dry
+    return out
+
+
+def apply_tail_fade_out(
+    arr: np.ndarray,
+    *,
+    fade_ms: float = 15.0,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Apply a raised-cosine fade-out reaching exact 0.0 at the final sample."""
+    n = arr.shape[-1]
+    if n == 0:
+        return arr
+    if not arr.flags.writeable:
+        arr = arr.copy()
+    fade_len = min(max(1, round(float(fade_ms) * 0.001 * float(sample_rate))), n)
+    if fade_len == 1:
+        arr[..., -1] = 0.0
+        return arr
+    u = np.linspace(0.0, math.pi, fade_len, dtype=np.float64)
+    ramp = (0.5 * (1.0 + np.cos(u))).astype(arr.dtype)
+    ramp[-1] = 0.0
+    if arr.ndim == 1:
+        arr[-fade_len:] *= ramp
+    else:
+        arr[:, -fade_len:] *= ramp[np.newaxis, :]
+    return arr
+
+
+# ------------------------------------------------------------------ Fractional-Delay Waveguide & Comb
+
+
+def _karplus_strong_waveguide_kernel(
+    excitation: np.ndarray,
+    n_samples: int,
+    d_int: int,
+    lp_a: float,
+    damping: float,
+    c_ap: float,
+    flush_thresh: float,
+) -> np.ndarray:
+    out = np.zeros(n_samples, dtype=np.float64)
+    buf_len = d_int + 2
+    ring = np.zeros(buf_len, dtype=np.float64)
+    ex_len = excitation.shape[0]
+    w_idx = 0
+    lp_prev = 0.0
+    ap_x_prev = 0.0
+    ap_y_prev = 0.0
+    one_minus_a = 1.0 - lp_a
+    for i in range(n_samples):
+        r_idx = w_idx - d_int
+        if r_idx < 0:
+            r_idx += buf_len
+        delayed = ring[r_idx]
+        # 1st-order Thiran allpass fractional delay
+        ap_out = c_ap * delayed + ap_x_prev - c_ap * ap_y_prev
+        ap_x_prev = delayed
+        ap_y_prev = ap_out
+        if abs(ap_y_prev) < flush_thresh:
+            ap_y_prev = 0.0
+        # 1-zero loop lowpass + damping
+        lp_out = (one_minus_a * ap_out + lp_a * lp_prev) * damping
+        lp_prev = ap_out
+        if abs(lp_out) < flush_thresh:
+            lp_out = 0.0
+        val = lp_out
+        if i < ex_len:
+            val += excitation[i]
+        ring[w_idx] = val
+        w_idx += 1
+        if w_idx >= buf_len:
+            w_idx = 0
+        out[i] = val
+    return out
+
+
+def karplus_strong_waveguide(
+    excitation: np.ndarray,
+    freq_hz: float,
+    *,
+    n_samples: int,
+    damping: float = 0.996,
+    brightness: float = 0.5,
+    sample_rate: int = SAMPLE_RATE,
+    onset_fade_ms: float = 1.5,
+) -> np.ndarray:
+    """Fractional-delay Karplus-Strong waveguide with Thiran allpass and loop-LP phase compensation.
+
+    - Exact loop delay ``sample_rate / freq_hz`` compensated for the 1-zero loop
+      lowpass phase delay and split into integer delay ``D`` plus fractional
+      Thiran allpass offset ``eta in [0.5, 1.5)``.
+    - Flushes subnormals and applies a raised-cosine onset fade-in starting at ``out[0] == 0.0``.
+    """
+    n = max(0, int(n_samples))
+    if n == 0:
+        return np.zeros(0, dtype=np.float32)
+    ex = np.ascontiguousarray(np.asarray(excitation, dtype=np.float64).reshape(-1))
+    f0 = float(np.clip(freq_hz, 20.0, 0.42 * float(sample_rate)))
+    damp = float(np.clip(damping, 0.5, 0.9999))
+    bright = float(np.clip(brightness, 0.0, 1.0))
+    lp_a = 0.5 * (1.0 - bright)
+
+    # Exact phase delay of 1-zero lowpass H(z) = (1 - lp_a) + lp_a * z^-1 at w0
+    w0 = 2.0 * math.pi * f0 / float(sample_rate)
+    phase_delay_lp = (
+        math.atan2(lp_a * math.sin(w0), (1.0 - lp_a) + lp_a * math.cos(w0)) / w0
+        if w0 > 1e-9
+        else lp_a
+    )
+    total_delay = float(sample_rate) / f0
+    rem_delay = max(1.5, total_delay - phase_delay_lp)
+    d_int = max(1, math.floor(rem_delay - 0.5))
+    eta = rem_delay - float(d_int)
+    c_ap = (1.0 - eta) / (1.0 + eta)
+
+    kernel = _get_jit_kernel(_karplus_strong_waveguide_kernel)
+    raw = np.asarray(
+        kernel(ex, n, d_int, lp_a, damp, c_ap, float(SILENCE_FLUSH_THRESHOLD)),
+        dtype=np.float64,
+    )
+    out = flush_subnormals(raw).astype(np.float32)
+    if onset_fade_ms > 0.0:
+        out = apply_onset_micro_ramp(
+            out, ramp_ms=onset_fade_ms, sample_rate=sample_rate
+        )
+    return out
+
+
+def _fractional_comb_1d_kernel(
+    x: np.ndarray,
+    d_int: int,
+    c_ap: float,
+    feedback: float,
+    feedforward: float,
+    flush_thresh: float,
+) -> np.ndarray:
+    n = x.shape[0]
+    out = np.empty(n, dtype=np.float64)
+    buf_len = d_int + 2
+    ring_x = np.zeros(buf_len, dtype=np.float64)
+    ring_y = np.zeros(buf_len, dtype=np.float64)
+    w_idx = 0
+    apx_x_prev = 0.0
+    apx_y_prev = 0.0
+    apy_x_prev = 0.0
+    apy_y_prev = 0.0
+    use_ap = abs(c_ap) > 1e-12
+    for i in range(n):
+        r_idx = w_idx - d_int
+        if r_idx < 0:
+            r_idx += buf_len
+        dx = ring_x[r_idx]
+        dy = ring_y[r_idx]
+        if use_ap:
+            dx_f = c_ap * dx + apx_x_prev - c_ap * apx_y_prev
+            apx_x_prev = dx
+            apx_y_prev = dx_f
+            if abs(apx_y_prev) < flush_thresh:
+                apx_y_prev = 0.0
+            dy_f = c_ap * dy + apy_x_prev - c_ap * apy_y_prev
+            apy_x_prev = dy
+            apy_y_prev = dy_f
+            if abs(apy_y_prev) < flush_thresh:
+                apy_y_prev = 0.0
+        else:
+            dx_f = dx
+            dy_f = dy
+        xi = x[i]
+        yi = xi + feedforward * dx_f + feedback * dy_f
+        if abs(yi) < flush_thresh:
+            yi = 0.0
+        ring_x[w_idx] = xi
+        ring_y[w_idx] = yi
+        w_idx += 1
+        if w_idx >= buf_len:
+            w_idx = 0
+        out[i] = yi
+    return out
+
+
+def fractional_comb_filter(
+    x: np.ndarray,
+    delay_samples: float,
+    feedback: float,
+    *,
+    feedforward: float = 0.0,
+) -> np.ndarray:
+    """Fractional-delay tuned comb filter supporting 1-D ``(N,)`` and 2-D ``(C, N)`` arrays."""
+    arr = np.asarray(x, dtype=np.float64)
+    if arr.size == 0:
+        return np.zeros_like(arr, dtype=np.float32)
+    is_1d = arr.ndim == 1
+    work = arr[np.newaxis, :] if is_1d else arr
+    fb = float(np.clip(feedback, -0.98, 0.98))
+    ff = float(np.clip(feedforward, -1.0, 1.0))
+    delay_f = max(1.0, float(delay_samples))
+    nearest = round(delay_f)
+    if abs(delay_f - nearest) < 1e-6 or delay_f < 1.5:
+        d_int = max(1, int(nearest))
+        c_ap = 0.0
+    else:
+        d_int = max(1, math.floor(delay_f - 0.5))
+        eta = delay_f - float(d_int)
+        c_ap = (1.0 - eta) / (1.0 + eta)
+    kernel = _get_jit_kernel(_fractional_comb_1d_kernel)
+    out = np.empty_like(work, dtype=np.float32)
+    for ch in range(work.shape[0]):
+        ch_in = np.ascontiguousarray(work[ch], dtype=np.float64)
+        res = np.asarray(
+            kernel(ch_in, d_int, c_ap, fb, ff, float(SILENCE_FLUSH_THRESHOLD)),
+            dtype=np.float64,
+        )
+        out[ch] = flush_subnormals(res).astype(np.float32)
+    return out[0] if is_1d else out
+
+
+# ------------------------------------------------------------------ 4x Oversampled PolyBLEP Oscillators
+
+
+def _polyblep_residual(t: np.ndarray, dt: np.ndarray) -> np.ndarray:
+    out = np.zeros_like(t, dtype=np.float64)
+    m1 = t < dt
+    if np.any(m1):
+        x = t[m1] / np.maximum(dt[m1], 1e-12)
+        out[m1] = x + x - x * x - 1.0
+    m2 = t > (1.0 - dt)
+    if np.any(m2):
+        x = (t[m2] - 1.0) / np.maximum(dt[m2], 1e-12)
+        out[m2] = x * x + x + x + 1.0
+    return out
+
+
+def _expand_os_param(val: float | np.ndarray, n_base: int, factor: int) -> np.ndarray:
+    n_os = n_base * factor
+    if np.ndim(val) == 0:
+        return np.full(n_os, float(val), dtype=np.float64)
+    arr = np.asarray(val, dtype=np.float64).reshape(-1)
+    if arr.size == n_os:
+        return arr
+    if arr.size == n_base:
+        if factor == 1 or n_base <= 1:
+            return np.resize(arr, n_os)
+        xp = np.arange(n_base, dtype=np.float64)
+        xq = np.linspace(0.0, float(n_base - 1), n_os, dtype=np.float64)
+        return np.interp(xq, xp, arr)
+    xp = np.linspace(0.0, 1.0, max(1, arr.size), dtype=np.float64)
+    xq = np.linspace(0.0, 1.0, n_os, dtype=np.float64)
+    return np.interp(xq, xp, arr)
+
+
+def _decimate_os_1d(
+    sig_os: np.ndarray, n_base: int, factor: int, sr: int
+) -> np.ndarray:
+    if factor <= 1:
+        return sig_os[:n_base].astype(np.float32, copy=False)
+    down = soxr.resample(
+        np.ascontiguousarray(sig_os, dtype=np.float32),
+        sr * factor,
+        sr,
+        quality="HQ",
+    )
+    if down.shape[0] < n_base:
+        down = np.pad(down, (0, n_base - down.shape[0]))
+    return np.ascontiguousarray(down[:n_base], dtype=np.float32)
+
+
+def polyblep_saw_os(
+    freq_hz: float | np.ndarray,
+    n_samples: int,
+    *,
+    oversample: int = 4,
+    phase0: float = 0.0,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """4x oversampled PolyBLEP sawtooth oscillator with ``soxr`` decimation -> ``(N,)`` float32."""
+    n = max(0, int(n_samples))
+    if n == 0:
+        return np.zeros(0, dtype=np.float32)
+    factor = validate_oversample(oversample)
+    sr_os = float(sample_rate * factor)
+    f_os = np.clip(_expand_os_param(freq_hz, n, factor), 0.0, 0.48 * sr_os)
+    dt = f_os / sr_os
+    phase = (float(phase0) + np.cumsum(dt) - dt) % 1.0
+    raw = 2.0 * phase - 1.0 - _polyblep_residual(phase, dt)
+    return _decimate_os_1d(raw, n, factor, sample_rate)
+
+
+def polyblep_pulse_os(
+    freq_hz: float | np.ndarray,
+    n_samples: int,
+    *,
+    duty: float | np.ndarray = 0.5,
+    oversample: int = 4,
+    phase0: float = 0.0,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """4x oversampled PolyBLEP variable-duty pulse oscillator with ``soxr`` decimation."""
+    n = max(0, int(n_samples))
+    if n == 0:
+        return np.zeros(0, dtype=np.float32)
+    factor = validate_oversample(oversample)
+    sr_os = float(sample_rate * factor)
+    f_os = np.clip(_expand_os_param(freq_hz, n, factor), 0.0, 0.48 * sr_os)
+    pw_os = np.clip(_expand_os_param(duty, n, factor), 0.02, 0.98)
+    dt = f_os / sr_os
+    phase = (float(phase0) + np.cumsum(dt) - dt) % 1.0
+    raw = np.where(phase < pw_os, 1.0, -1.0)
+    raw = raw + _polyblep_residual(phase, dt)
+    raw = raw - _polyblep_residual((phase - pw_os) % 1.0, dt)
+    return _decimate_os_1d(raw, n, factor, sample_rate)
+
+
+def polyblep_square_os(
+    freq_hz: float | np.ndarray,
+    n_samples: int,
+    *,
+    oversample: int = 4,
+    phase0: float = 0.0,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """4x oversampled PolyBLEP 50% duty square oscillator with ``soxr`` decimation."""
+    return polyblep_pulse_os(
+        freq_hz,
+        n_samples,
+        duty=0.5,
+        oversample=oversample,
+        phase0=phase0,
+        sample_rate=sample_rate,
+    )
+
+
+def _hard_sync_saw_kernel(
+    m_dt: np.ndarray,
+    s_dt: np.ndarray,
+) -> np.ndarray:
+    n = m_dt.shape[0]
+    out = np.empty(n, dtype=np.float64)
+    pm = 0.0
+    ps = 0.0
+    pending_blep = 0.0
+    just_reset = False
+    for i in range(n):
+        dm = m_dt[i]
+        ds = s_dt[i]
+        pm_next = pm + dm
+        ps_next = ps + ds
+        val = 2.0 * ps - 1.0 + pending_blep
+        pending_blep = 0.0
+        # Standard PolyBLEP at slave wrap (skip post-wrap if just reset; skip pre-wrap if master resets this step)
+        if not just_reset and ps < ds and ds > 1e-12:
+            x = ps / ds
+            val -= x + x - x * x - 1.0
+        elif pm_next < 1.0 and ps > 1.0 - ds and ds > 1e-12:
+            x = (ps - 1.0) / ds
+            val -= x * x + x + x + 1.0
+        just_reset = False
+        if pm_next >= 1.0:
+            # Master wrapped: reset slave phase proportionally to sub-sample offset
+            frac = (pm_next - 1.0) / max(dm, 1e-12)
+            alpha = 1.0 - frac
+            ps_raw = ps + ds * alpha
+            if ps_raw > 1.0 + 1e-9:
+                # Slave wrapped before master reset within this sample interval
+                s_frac = (ps_raw - 1.0) / max(ds, 1e-12)
+                val -= s_frac * s_frac
+                ps_at_reset = ps_raw - math.floor(ps_raw)
+            else:
+                ps_at_reset = min(1.0, ps_raw)
+            # Complete 2-sample PolyBLEP for downward step of height 2 * ps_at_reset
+            val -= ps_at_reset * (frac * frac)
+            pending_blep = ps_at_reset * (alpha * alpha)
+            just_reset = True
+            pm = pm_next - math.floor(pm_next)
+            ps = (frac * ds) % 1.0
+        else:
+            pm = pm_next
+            ps = ps_next - math.floor(ps_next)
+        out[i] = val
+    return out
+
+
+def polyblep_hard_sync_saw_os(
+    master_freq_hz: float | np.ndarray,
+    slave_freq_hz: float | np.ndarray,
+    n_samples: int,
+    *,
+    oversample: int = 4,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """4x oversampled hard-sync PolyBLEP sawtooth oscillator with ``soxr`` decimation."""
+    n = max(0, int(n_samples))
+    if n == 0:
+        return np.zeros(0, dtype=np.float32)
+    factor = validate_oversample(oversample)
+    sr_os = float(sample_rate * factor)
+    mf = np.clip(_expand_os_param(master_freq_hz, n, factor), 0.0, 0.48 * sr_os)
+    sf = np.clip(_expand_os_param(slave_freq_hz, n, factor), 0.0, 0.48 * sr_os)
+    kernel = _get_jit_kernel(_hard_sync_saw_kernel)
+    raw = np.asarray(
+        kernel(
+            np.ascontiguousarray(mf / sr_os, dtype=np.float64),
+            np.ascontiguousarray(sf / sr_os, dtype=np.float64),
+        ),
+        dtype=np.float64,
+    )
+    return _decimate_os_1d(raw, n, factor, sample_rate)
+
+
+def one_pole_lowpass(
+    x: np.ndarray,
+    cutoff_hz: float,
+    sr: int = SAMPLE_RATE,
+    *,
+    min_cutoff_hz: float = 20.0,
+) -> np.ndarray:
+    """One-pole exponential low-pass filter along the last axis (float32 output)."""
+    from scipy.signal import lfilter
+
+    fc = float(np.clip(cutoff_hz, min_cutoff_hz, 0.45 * sr))
+    a = math.exp(-2.0 * math.pi * fc / float(sr))
+    b = np.array([1.0 - a], dtype=np.float64)
+    a_coef = np.array([1.0, -a], dtype=np.float64)
+    return lfilter(b, a_coef, np.asarray(x, dtype=np.float64), axis=-1).astype(
+        np.float32
+    )
+
+
+def one_pole_highpass(
+    x: np.ndarray,
+    cutoff_hz: float,
+    sr: int = SAMPLE_RATE,
+    *,
+    min_cutoff_hz: float = 20.0,
+) -> np.ndarray:
+    """Complementary one-pole high-pass filter along the last axis (float32 output)."""
+    return (x - one_pole_lowpass(x, cutoff_hz, sr, min_cutoff_hz=min_cutoff_hz)).astype(
+        np.float32
+    )
+
+
+def fractional_delay_line(
+    x: np.ndarray,
+    delay_samples: float | np.ndarray,
+    *,
+    frac_dtype: Any = np.float64,
+    output_dtype: Any = np.float32,
+) -> np.ndarray:
+    """Vectorized linear-interpolated fractional delay line on 1-D ``(N,)`` or 2-D ``(C, N)`` audio."""
+    n = x.shape[-1]
+    if n == 0:
+        return np.zeros_like(x, dtype=output_dtype)
+    idx = np.arange(n, dtype=np.float64) - np.asarray(delay_samples, dtype=np.float64)
+    i0 = np.floor(idx).astype(np.int64)
+    frac = (idx - i0).astype(frac_dtype, copy=False)
+    valid0 = (i0 >= 0) & (i0 < n)
+    valid1 = (i0 + 1 >= 0) & (i0 + 1 < n)
+    c0 = np.clip(i0, 0, n - 1)
+    c1 = np.clip(i0 + 1, 0, n - 1)
+    if x.ndim == 1:
+        y0 = np.where(valid0, x[c0], 0.0)
+        y1 = np.where(valid1, x[c1], 0.0)
+        return ((1.0 - frac) * y0 + frac * y1).astype(output_dtype, copy=False)
+    out = np.zeros_like(x, dtype=output_dtype)
+    for ch in range(x.shape[0]):
+        y0 = np.where(valid0, x[ch, c0], 0.0)
+        y1 = np.where(valid1, x[ch, c1], 0.0)
+        out[ch] = ((1.0 - frac) * y0 + frac * y1).astype(output_dtype, copy=False)
+    return out
+
+
+def pitch_shift_overlap_add(
+    x: np.ndarray,
+    *,
+    semitones: float | None = None,
+    ratio: float | None = None,
+    grain_size: int = 2048,
+    min_grain: int = 256,
+    min_samples: int = 16,
+    norm_floor: float = 1e-6,
+    work_dtype: Any = np.float64,
+    min_chunk_len: int = 0,
+    power_of_two_grain: bool = True,
+    ratio_tol: float = 1e-4,
+) -> np.ndarray:
+    """Deterministic time-preserving granular overlap-add pitch shift on 1-D or 2-D audio."""
+    n = x.shape[-1]
+    if ratio is not None:
+        r = float(ratio)
+        if n < min_samples or abs(r - 1.0) < ratio_tol:
+            return x.astype(np.float32, copy=True)
+    else:
+        st = 0.0 if semitones is None else float(semitones)
+        if n < min_samples or abs(st) < ratio_tol:
+            return x.astype(np.float32, copy=True)
+        r = 2.0 ** (st / 12.0)
+
+    if power_of_two_grain:
+        grain = min(
+            int(grain_size),
+            max(int(min_grain), 1 << int(math.log2(max(int(min_grain), n // 4)))),
+        )
+    else:
+        grain = min(int(grain_size), max(int(min_grain), n // 4))
+    hop = max(32, grain // 4)
+    win = np.hanning(grain).astype(work_dtype)
+    is_1d = x.ndim == 1
+    arr = x[np.newaxis, :] if is_1d else x
+    out = np.zeros_like(arr, dtype=work_dtype)
+    norm = np.zeros(n, dtype=work_dtype)
+    grid = np.arange(grain, dtype=np.float64) * r
+    for pos in range(0, n, hop):
+        end = min(n, pos + grain)
+        length = end - pos
+        if min_chunk_len > 0 and length < min_chunk_len:
+            break
+        src_idx = np.clip(pos + grid[:length], 0.0, float(n - 1))
+        i0 = np.floor(src_idx).astype(np.int64)
+        i1 = np.minimum(i0 + 1, n - 1)
+        f = (src_idx - i0).astype(work_dtype, copy=False)
+        w = win[:length]
+        for ch in range(arr.shape[0]):
+            seg = (1.0 - f) * arr[ch, i0] + f * arr[ch, i1]
+            out[ch, pos:end] += seg * w
+        norm[pos:end] += w
+    norm = np.maximum(norm, work_dtype(norm_floor))
+    res = (out / norm[np.newaxis, :]).astype(np.float32)
+    return res[0] if is_1d else res
+
+
+def convolve_stereo_ir(
+    dry: np.ndarray,
+    ir: np.ndarray,
+    *,
+    out_len: int | None = None,
+    apply_fade: bool = False,
+    sr: int = SAMPLE_RATE,
+    fade_ms: float = 20.0,
+) -> np.ndarray:
+    """FFT-convolve stereo ``dry`` with stereo ``ir``, optionally applying a tail fade-out."""
+    from scipy.signal import fftconvolve
+
+    n = dry.shape[1]
+    target_n = n if out_len is None else max(1, int(out_len))
+    full_n = n + max(0, ir.shape[1] - 1)
+    out = np.zeros((2, target_n), dtype=np.float32)
+    for ch in range(2):
+        conv = fftconvolve(
+            dry[ch].astype(np.float64), ir[ch].astype(np.float64), mode="full"
+        )
+        take = min(target_n, conv.shape[0])
+        out[ch, :take] = conv[:take].astype(np.float32)
+    if apply_fade and target_n < full_n:
+        out = apply_tail_fade_out(out, sample_rate=sr, fade_ms=fade_ms)
+    return out

@@ -111,12 +111,16 @@ def test_glossary_defines_all_audited_subsystems() -> None:
 
     # 1. Every live subsystem_catalog() key must map to a canonical GLOSSARY.md term.
     subsystem_to_glossary: dict[str, str] = {
+        "aquanode_palettes": "Aquanode Palettes",
+        "aquanode_presets": "Aquanode Presets",
         "asset_bundle": "Asset Bundle",
         "comping": "Comping",
         "delivery_presets": "Delivery Preset",
+        "downspout_midi": "Downspout MIDI",
         "drum_replacement": "Stem Separation & Drum Replacement",
         "elastic_warp": "Elastic Warp",
         "hook_registries": "Session",
+        "modular_cv": "Modular CV",
         "multiout_routing": "Multi-Out Routing",
         "musical_analysis": "Audio-to-MIDI Transcription",
         "per_note_expression": "Per-Note Expression",
@@ -575,3 +579,28 @@ def test_adr_index_documents_all_adrs_and_0004_gap() -> None:
     assert len(adr_files) >= 23
     for fname in adr_files:
         assert fname in content, f"docs/adr/README.md does not list {fname}"
+
+
+def test_deprecated_fx_stage_aliases_excluded_from_default_discovery() -> None:
+    from vibewhl.assembly.catalog import effect_catalog
+    from vibewhl.fx.chain import (
+        _DEPRECATED_FXCHAIN_ALIAS_TARGETS,
+        ALLOWED_PRESET_STAGES,
+        FX_STAGE_REGISTRY,
+    )
+
+    assert "channel_utility" in FX_STAGE_REGISTRY
+    assert FX_STAGE_REGISTRY["channel_utility"].deprecated is True
+    assert FX_STAGE_REGISTRY["track_utility"].deprecated is False
+    assert "channel_utility" not in ALLOWED_PRESET_STAGES
+    assert "track_utility" in ALLOWED_PRESET_STAGES
+    assert _DEPRECATED_FXCHAIN_ALIAS_TARGETS["channel_utility"] == "track_utility"
+    assert _DEPRECATED_FXCHAIN_ALIAS_TARGETS["add_plugin"] == "add_processor"
+
+    default_cat = effect_catalog()
+    assert "channel_utility" not in default_cat
+    assert "track_utility" in default_cat
+
+    dep_cat = effect_catalog(include_deprecated=True)
+    assert "channel_utility" in dep_cat
+    assert dep_cat["channel_utility"].get("deprecated") is True

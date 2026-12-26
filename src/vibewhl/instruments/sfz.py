@@ -45,7 +45,12 @@ from vibewhl.core.dsp import (
 )
 from vibewhl.core.dsp import rbj_section_coeffs as _rbj_section_coeffs
 from vibewhl.core.dsp import timevarying_biquad_run as _timevarying_biquad_run
-from vibewhl.core.errors import DSPExecutionError
+from vibewhl.core.errors import (
+    AssetNotFoundError,
+    DSPExecutionError,
+    ParameterValidationError,
+    TypeValidationError,
+)
 from vibewhl.core.params import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
@@ -345,13 +350,15 @@ def _resolve_within_root(base_dir: Path, raw_rel: str, allowed_root: Path) -> Pa
     """Resolve an SFZ-relative path and enforce containment within `allowed_root`."""
     norm = raw_rel.replace("\\", "/")
     if _is_absolute_sfz_path(norm):
-        raise ValueError(
+        raise ParameterValidationError(
             f"SFZ path '{raw_rel}' must be relative to the soundbank root '{allowed_root}'"
         )
     root = allowed_root.resolve()
     candidate = (base_dir / norm).resolve()
     if not candidate.is_relative_to(root):
-        raise ValueError(f"SFZ path '{raw_rel}' escapes allowed root '{root}'")
+        raise ParameterValidationError(
+            f"SFZ path '{raw_rel}' escapes allowed root '{root}'"
+        )
     return candidate
 
 
@@ -361,7 +368,7 @@ def _default_allowed_root(sfz_path: Path, root_dir: str | Path | None = None) ->
     if root_dir is not None:
         allowed_root = Path(root_dir).expanduser().resolve()
         if not resolved_sfz.is_relative_to(allowed_root):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"SFZ file '{resolved_sfz}' escapes allowed root '{allowed_root}'"
             )
         return allowed_root
@@ -396,25 +403,25 @@ def _expand_sfz_text(
         allowed_root.resolve() if allowed_root is not None else root_dir.resolve()
     )
     if not resolved.is_relative_to(effective_root):
-        raise ValueError(
+        raise ParameterValidationError(
             f"SFZ include '{sfz_path}' escapes allowed root '{effective_root}'"
         )
     if resolved in stack:
         return ""
     if len(stack) >= _MAX_SFZ_INCLUDE_DEPTH:
-        raise ValueError(
+        raise ParameterValidationError(
             f"SFZ preprocessor exceeded maximum #include depth ({_MAX_SFZ_INCLUDE_DEPTH}) "
             f"while including {resolved.name!r}"
         )
     next_stack = (*stack, resolved)
     if resolved.stat().st_size > budget.remaining_chars:
-        raise ValueError(
+        raise ParameterValidationError(
             f"SFZ preprocessor exceeded maximum expanded size ({_MAX_SFZ_EXPANDED_CHARS} chars) "
             f"while reading {resolved.name!r}"
         )
     text = resolved.read_text(encoding="utf-8", errors="replace")
     if len(text) > budget.remaining_chars:
-        raise ValueError(
+        raise ParameterValidationError(
             f"SFZ preprocessor exceeded maximum expanded size ({_MAX_SFZ_EXPANDED_CHARS} chars) "
             f"while reading {resolved.name!r}"
         )
@@ -438,7 +445,7 @@ def _expand_sfz_text(
                     val = defines[k]
                     projected_len = len(line) + count * (len(val) - len(k))
                     if projected_len > budget.remaining_chars:
-                        raise ValueError(
+                        raise ParameterValidationError(
                             f"SFZ preprocessor exceeded maximum expanded size "
                             f"({_MAX_SFZ_EXPANDED_CHARS} chars) during #define expansion"
                         )
@@ -485,7 +492,7 @@ def _expand_sfz_text(
                         source_surface="SFZInstrument",
                     )
                     if budget.remaining_includes <= 0:
-                        raise ValueError(
+                        raise ParameterValidationError(
                             f"SFZ preprocessor exceeded maximum #include count "
                             f"({_MAX_SFZ_INCLUDES})"
                         )
@@ -516,7 +523,7 @@ def _expand_sfz_text(
 
         added_chars = len(line) - included_chars + (1 if out_lines else 0)
         if added_chars > budget.remaining_chars:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"SFZ preprocessor exceeded maximum expanded size "
                 f"({_MAX_SFZ_EXPANDED_CHARS} chars)"
             )
@@ -545,7 +552,7 @@ def parse_sfz(
     """Parse an `.sfz` file into a list of resolved `SFZRegion` records."""
     path = Path(sfz_path).expanduser().resolve()
     if not path.exists():
-        raise FileNotFoundError(f"SFZ file not found: {path}")
+        raise AssetNotFoundError(f"SFZ file not found: {path}")
 
     allowed_root = _default_allowed_root(path, root_dir)
     defines: dict[str, str] = {}
@@ -599,7 +606,7 @@ def parse_sfz(
             if not sample_rel or sample_rel.startswith("*"):
                 continue
             if _is_absolute_sfz_path(sample_rel):
-                raise ValueError(
+                raise ParameterValidationError(
                     f"SFZ sample path '{sample_rel}' must be relative to the soundbank root '{allowed_root}'"
                 )
             combined_rel = (
@@ -1020,7 +1027,7 @@ def _normalize_stereo_array(buf: AudioBuffer | np.ndarray) -> np.ndarray:
             return np.ascontiguousarray(
                 np.vstack([arr[:, 0], arr[:, 0]]), dtype=np.float32
             )
-    raise ValueError(
+    raise ParameterValidationError(
         f"Expected AudioBuffer or 1D/2D stereo/mono ndarray, got shape {arr.shape}"
     )
 
@@ -1349,7 +1356,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                 parsed_regions.append(reg)
                 continue
             if not isinstance(reg, Mapping):
-                raise TypeError(
+                raise TypeValidationError(
                     f"from_regions() expects SFZRegion or Mapping entries, got {type(reg).__name__}"
                 )
             d = dict(reg)
@@ -1376,7 +1383,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             elif sample_val is not None:
                 d["sample"] = Path(sample_val)
             else:
-                raise ValueError(
+                raise ParameterValidationError(
                     "Region mapping in from_regions() must specify 'sample'."
                 )
 
@@ -1403,7 +1410,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         if resolved_sample in self._sample_cache:
             return self._sample_cache[resolved_sample]
         if not resolved_sample.is_relative_to(self.root_dir):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"SFZ sample path '{sample_path}' escapes allowed root '{self.root_dir}'"
             )
 

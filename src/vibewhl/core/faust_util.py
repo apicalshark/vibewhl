@@ -9,14 +9,114 @@ from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from vibewhl.core.errors import DSPExecutionError
 
 DEFAULT_POOL_MAX_SIZE: int = 8
 _EMPTY_STEREO: np.ndarray = np.zeros((2, 1), dtype=np.float32)
 _SILENCE_FAUST_STDERR_ENV = "VIBEWHL_SILENCE_FAUST_STDERR"
 _STDERR_REDIRECT_LOCK = threading.RLock()
+_WAVE_EXECUTION_LOCK = threading.Lock()
+_WAVE_EXECUTION_DEPTH: int = 0
+
+_FAUST_OBJECT_MODULES: frozenset[str] = frozenset(
+    {
+        "vibewhl.instruments.faust_synths",
+        "vibewhl.instruments.faust_sfx",
+        "vibewhl.instruments.parameterized_synths",
+        "vibewhl.instruments.electric_piano",
+        "vibewhl.instruments.physical_synth",
+        "vibewhl.fx.reverb",
+        "vibewhl.fx.studio_reverb",
+        "vibewhl.fx.routing",
+    }
+)
+
+
+def is_wave_execution_active() -> bool:
+    """Return True while parallel wave execution is dispatching worker threads."""
+    return _WAVE_EXECUTION_DEPTH > 0
+
+
+@contextmanager
+def wave_execution_guard() -> Iterator[None]:
+    """Mark parallel wave execution active so worker-thread Faust acquires fail fast."""
+    global _WAVE_EXECUTION_DEPTH
+    with _WAVE_EXECUTION_LOCK:
+        _WAVE_EXECUTION_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _WAVE_EXECUTION_LOCK:
+            _WAVE_EXECUTION_DEPTH = max(0, _WAVE_EXECUTION_DEPTH - 1)
+
+
+def object_uses_dawdreamer(obj: Any, _seen: set[int] | None = None) -> bool:
+    """Recursively return True if *obj* (instrument, FX, or container) may invoke DawDreamer/Faust."""
+    if obj is None:
+        return False
+    if _seen is None:
+        _seen = set()
+    oid = id(obj)
+    if oid in _seen:
+        return False
+    _seen.add(oid)
+
+    hook = getattr(obj, "uses_dawdreamer", None)
+    if callable(hook):
+        try:
+            return bool(hook(_seen))
+        except TypeError:
+            return bool(hook())
+
+    explicit = getattr(obj, "_uses_dawdreamer", None)
+    if explicit is not None:
+        return bool(explicit)
+
+    if getattr(obj, "_worker_safe", False):
+        return False
+
+    if any(cls.__module__ in _FAUST_OBJECT_MODULES for cls in type(obj).__mro__):
+        return True
+    obj_mod = getattr(obj, "__module__", "")
+    if obj_mod in _FAUST_OBJECT_MODULES:
+        return True
+
+    for attr in (
+        "instrument",
+        "_synth",
+        "_inner",
+        "fx",
+        "generator",
+        "post_fx",
+        "mid_chain",
+        "side_chain",
+        "fn",
+    ):
+        sub = getattr(obj, attr, None)
+        if sub is not None and object_uses_dawdreamer(sub, _seen):
+            return True
+
+    for attr in ("layers", "instruments", "children", "chains"):
+        sub = getattr(obj, attr, None)
+        if isinstance(sub, (list, tuple)):
+            for item in sub:
+                if object_uses_dawdreamer(item, _seen):
+                    return True
+
+    if callable(obj) and not isinstance(obj, type):
+        mod_name = obj_mod or type(obj).__module__
+        if not (
+            mod_name.startswith(("vibewhl.", "pedalboard"))
+            or mod_name in ("builtins", "functools")
+        ):
+            return True
+
+    return False
 
 
 def make_faust_processor_quiet(engine: Any, name: str) -> Any:
@@ -37,7 +137,7 @@ def make_faust_processor_quiet(engine: Any, name: str) -> Any:
             return engine.make_faust_processor(name)
 
         try:
-            with open(os.devnull, "w", encoding="utf-8") as devnull:
+            with Path(os.devnull).open("w", encoding="utf-8") as devnull:
                 os.dup2(devnull.fileno(), 2)
                 return engine.make_faust_processor(name)
         finally:
@@ -256,6 +356,15 @@ class FaustEnginePool:
         processor_name: str = "faust",
     ) -> Iterator[PooledFaustEngine]:
         """Acquire a compiled Faust engine from the pool, resetting state before reuse."""
+        if (
+            is_wave_execution_active()
+            and threading.current_thread() is not threading.main_thread()
+        ):
+            raise DSPExecutionError(
+                "FaustEnginePool.acquire() cannot run on a worker thread during "
+                "parallel wave execution (ADR 0005 / JUCE main-thread rule).",
+                code="dawdreamer_worker_thread",
+            )
         key = self._make_key(
             dsp_code,
             sample_rate=sample_rate,

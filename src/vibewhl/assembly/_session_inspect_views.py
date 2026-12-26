@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from vibewhl.assembly._session_models import (
     _normalize_sends,
 )
+from vibewhl.core.midi_fx_rack import MidiFXRack
 from vibewhl.core.modulation import (
     _modulator_params,
 )
@@ -385,6 +386,9 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 "fx_stage_details": self._fx_stage_details(t.fx),
                 "midi_fx_stages": self._fx_stage_names(t.midi_fx),
                 "midi_fx_stage_details": self._midi_fx_stage_details(t.midi_fx),
+                "midi_fx_rack": self._json_safe(t.midi_fx.inspect())
+                if isinstance(t.midi_fx, MidiFXRack)
+                else None,
                 "instrument": type(t.instrument).__name__
                 if t.instrument is not None
                 else None,

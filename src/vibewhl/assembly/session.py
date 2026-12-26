@@ -137,6 +137,7 @@ class Session(
     post_master_fx: FXChain | None = None
     playlist: Playlist = field(default_factory=Playlist)
     cache_dir: str | Path | None = None
+    delay_compensation: bool = True
     tuning_system: InitVar[Any | None] = None
     _render_midi_cache: (
         dict[tuple[str, float], tuple[list[Any], list[Any], list[Any]]] | None

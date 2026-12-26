@@ -9,7 +9,7 @@ import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Annotated, Any
 
@@ -132,7 +132,7 @@ _BITRATE_RE = re.compile(r"^\s*(\d+)\s*(?:k|kbps)?\s*$", re.IGNORECASE)
 _VBR_RE = re.compile(r"^\s*v([0-9])\s*$", re.IGNORECASE)
 
 
-class ExportFormat(str, Enum):
+class ExportFormat(StrEnum):
     """Supported audio export container formats."""
 
     WAV = "wav"

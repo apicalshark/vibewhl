@@ -27,6 +27,11 @@ from typing import Any
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import (
+    apply_onset_micro_ramp,
+    oversampled_saturate,
+    polyblep_square_os,
+)
 from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import resolve_note_hz
@@ -132,7 +137,16 @@ class _DownspoutBaseSynth(_AquanodeBaseSynth):
             out = np.asarray(
                 sosfilt(sos_dc, out.astype(np.float64), axis=-1), dtype=np.float32
             )
-        return super()._finalize(out, cc_events, tl, total_samples)
+        buf = super()._finalize(out, cc_events, tl, total_samples)
+        if buf.num_samples >= 64:
+            tail_peak = float(np.max(np.abs(buf.data[:, -64:])))
+            if tail_peak > 1e-3:
+                from vibewhl.core.dsp import apply_tail_fade_out
+
+                buf = AudioBuffer(
+                    apply_tail_fade_out(buf.data, fade_ms=12.0, sample_rate=SAMPLE_RATE)
+                )
+        return buf
 
 
 def _mix_mono(out: np.ndarray, s0: int, voice: np.ndarray, *, pan: float = 0.0) -> None:
@@ -223,7 +237,6 @@ class BoreSynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
@@ -251,7 +264,16 @@ class BoreSynth(_DownspoutBaseSynth):
                 h_env = np.power(np.clip(env, 0.0, 1.0), 0.7 + 0.22 * (h - 1))
                 brassy += (1.0 / (h**slope)) * np.sin(h * ph + 0.1 * h) * h_env
             drive = 1.2 + 2.0 * self.lip_tension * self.breath_pressure
-            voice = np.tanh(brassy * drive) * env
+            voice = (
+                oversampled_saturate(
+                    brassy * drive,
+                    np.tanh,
+                    oversample=4,
+                    sample_rate=SAMPLE_RATE,
+                    linear_threshold=0.05,
+                ).astype(np.float64)
+                * env
+            )
             breath = _sosfilt(
                 _biquad_bandpass_sos(min(3200.0, f_hz * 3.5), 1.4),
                 rng.standard_normal(n_s),
@@ -343,7 +365,6 @@ class BubblesSynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
@@ -492,7 +513,6 @@ class CanticleSynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
@@ -597,7 +617,6 @@ class ClatterSynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
@@ -643,6 +662,14 @@ class ClatterSynth(_DownspoutBaseSynth):
 class DownspoutDrumkitSynth(_DownspoutBaseSynth):
     """Multi-voice analog / physical drumkit mapped across standard GM drum notes."""
 
+    def render_capabilities(self) -> dict[str, bool]:
+        return {
+            "cc_events": True,
+            "pitch_bends": False,
+            "param_automation": True,
+            "tuning": False,
+        }
+
     def __init__(
         self,
         *,
@@ -682,7 +709,6 @@ class DownspoutDrumkitSynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
@@ -699,9 +725,14 @@ class DownspoutDrumkitSynth(_DownspoutBaseSynth):
             if midi_p in (35, 36):
                 f_inst = 48.0 + (120.0 + 140.0 * self.punch) * np.exp(-t / 0.022)
                 ph = 2.0 * np.pi * np.cumsum(f_inst) / float(SAMPLE_RATE)
-                sig = np.tanh(np.sin(ph) * (1.2 + 1.5 * self.punch)) * np.exp(
-                    -t / (0.22 * self.decay_scale)
-                )
+                drv_k = 1.2 + 1.5 * self.punch
+                sig = oversampled_saturate(
+                    np.sin(ph) * drv_k,
+                    np.tanh,
+                    oversample=4,
+                    sample_rate=SAMPLE_RATE,
+                    linear_threshold=0.05,
+                ).astype(np.float64) * np.exp(-t / (0.22 * self.decay_scale))
             elif midi_p in (38, 39, 40):
                 body = (
                     np.sin(2.0 * np.pi * 185.0 * t) * 0.65
@@ -724,19 +755,21 @@ class DownspoutDrumkitSynth(_DownspoutBaseSynth):
                     rng.standard_normal(n_s),
                     axis=0,
                 )
-                metal = (
-                    sum(
-                        np.sign(np.sin(2.0 * np.pi * f * t))
-                        for f in (310.0, 465.0, 622.0, 811.0, 1043.0)
-                    )
-                    * 0.08
-                )
+                metal = np.zeros(n_s, dtype=np.float64)
+                for f in (310.0, 465.0, 622.0, 811.0, 1043.0):
+                    metal += polyblep_square_os(
+                        f, n_s, oversample=4, sample_rate=SAMPLE_RATE
+                    ).astype(np.float64)
+                metal *= 0.08
                 sig = (noise + metal) * np.exp(-t / tau)
             else:
                 f0 = float(np.clip(f_hz, 70.0, 520.0))
                 f_inst = f0 * (1.0 + 0.65 * np.exp(-t / 0.03))
                 ph = 2.0 * np.pi * np.cumsum(f_inst) / float(SAMPLE_RATE)
                 sig = np.sin(ph) * np.exp(-t / (0.24 * self.decay_scale))
+            sig = apply_onset_micro_ramp(
+                sig, ramp_ms=0.8, sample_rate=SAMPLE_RATE
+            ).astype(np.float64)
             _mix_mono(out, s0, sig * vel * 0.65 * self.gain, pan=pan)
         return self._finalize(out, cc_events, tl, total)
 
@@ -783,14 +816,13 @@ class FontanaSynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
             duration_beats=duration_beats,
             duration_seconds=duration_seconds,
             tail_seconds=tail_seconds,
-            release_s=self.decay_s,
+            release_s=min(6.0, 6.91 * self.decay_s),
             cc_events=cc_events,
             tuning=tuning,
         )
@@ -871,14 +903,13 @@ class MokaSynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
             duration_beats=duration_beats,
             duration_seconds=duration_seconds,
             tail_seconds=tail_seconds,
-            release_s=self.decay_s,
+            release_s=min(6.0, 6.91 * self.decay_s),
             cc_events=cc_events,
             tuning=tuning,
         )
@@ -958,7 +989,6 @@ class MonochordSynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
@@ -1040,14 +1070,13 @@ class PlankSynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
             duration_beats=duration_beats,
             duration_seconds=duration_seconds,
             tail_seconds=tail_seconds,
-            release_s=self.decay_s,
+            release_s=min(6.0, 6.91 * self.decay_s),
             cc_events=cc_events,
             tuning=tuning,
         )
@@ -1124,7 +1153,6 @@ class QuartetSynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
@@ -1215,7 +1243,6 @@ class SyrinxSynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
@@ -1296,14 +1323,13 @@ class ThumperSynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
             duration_beats=duration_beats,
             duration_seconds=duration_seconds,
             tail_seconds=tail_seconds,
-            release_s=self.decay_s,
+            release_s=min(6.0, 6.91 * self.decay_s),
             cc_events=cc_events,
             tuning=tuning,
         )
@@ -1315,7 +1341,16 @@ class ThumperSynth(_DownspoutBaseSynth):
             sig = np.sin(ph) * np.exp(-t / self.decay_s)
             if self.drive > 0.01:
                 g = 1.0 + 3.5 * self.drive
-                sig = np.tanh(sig * g) / math.tanh(g)
+                sig = oversampled_saturate(
+                    sig * g,
+                    np.tanh,
+                    oversample=4,
+                    sample_rate=SAMPLE_RATE,
+                    linear_threshold=0.05,
+                ).astype(np.float64) / math.tanh(g)
+            sig = apply_onset_micro_ramp(
+                sig, ramp_ms=0.8, sample_rate=SAMPLE_RATE
+            ).astype(np.float64)
             _mix_mono(out, s0, sig * vel * 0.82 * self.gain, pan=pan)
         return self._finalize(out, cc_events, tl, total)
 
@@ -1360,14 +1395,13 @@ class TopsSynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
             duration_beats=duration_beats,
             duration_seconds=duration_seconds,
             tail_seconds=tail_seconds,
-            release_s=self.decay_s,
+            release_s=min(6.0, 6.91 * self.decay_s),
             cc_events=cc_events,
             tuning=tuning,
         )
@@ -1381,7 +1415,9 @@ class TopsSynth(_DownspoutBaseSynth):
             scale = float(np.clip(f_hz / 261.63, 0.5, 2.5))
             metal = np.zeros(n_s, dtype=np.float64)
             for f in (296.0, 412.0, 563.0, 741.0, 968.0, 1291.0):
-                metal += np.sign(np.sin(2.0 * np.pi * f * scale * t))
+                metal += polyblep_square_os(
+                    f * scale, n_s, oversample=4, sample_rate=SAMPLE_RATE
+                ).astype(np.float64)
             metal /= 6.0
             metal = _sosfilt(_biquad_bandpass_sos(fc * 0.9, 1.5), metal, axis=0)
             hat_env = np.exp(-t / self.decay_s)
@@ -1391,6 +1427,9 @@ class TopsSynth(_DownspoutBaseSynth):
             sig = (1.0 - self.shaker_mix) * (metal * 0.55 + noise * 0.45) * hat_env + (
                 self.shaker_mix * noise * np.clip(shaker_env, 0.0, 1.5)
             )
+            sig = apply_onset_micro_ramp(
+                sig, ramp_ms=0.8, sample_rate=SAMPLE_RATE
+            ).astype(np.float64)
             _mix_mono(out, s0, sig * vel * 0.65 * self.gain, pan=pan)
         return self._finalize(out, cc_events, tl, total)
 
@@ -1442,7 +1481,6 @@ class WheelhouseSynth(_DownspoutBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        _ = (pitch_bends, param_automation)
         tl, out, total, spans = self._prepare_spans(
             notes,
             timeline=timeline,
@@ -1479,8 +1517,15 @@ class WheelhouseSynth(_DownspoutBaseSynth):
                 rng=rng,
             )
             t = np.arange(n_s, dtype=np.float64) / float(SAMPLE_RATE)
+            buzz_raw = oversampled_saturate(
+                np.sin(2.0 * np.pi * (f_hz * 1.5) * t),
+                lambda s: np.tanh(s * np.float32(4.5)),
+                oversample=4,
+                sample_rate=SAMPLE_RATE,
+                linear_threshold=0.05,
+            ).astype(np.float64)
             buzz = (
-                np.tanh(np.sin(2.0 * np.pi * (f_hz * 1.5) * t) * 4.5)
+                buzz_raw
                 * (0.5 + 0.5 * np.sin(2.0 * np.pi * 6.0 * t))
                 * self.trompette_buzz
                 * 0.25

@@ -13,7 +13,19 @@ from dataclasses import dataclass
 import numpy as np
 
 from vibewhl.core.buffer import AudioBuffer
-from vibewhl.core.errors import ParameterValidationError
+from vibewhl.core.dsp import (
+    convolve_stereo_ir,
+    pitch_shift_overlap_add,
+)
+from vibewhl.core.dsp import fractional_delay_line as _fractional_delay_line
+from vibewhl.core.dsp import one_pole_highpass as _one_pole_highpass
+from vibewhl.core.dsp import one_pole_lowpass as _one_pole_lowpass
+from vibewhl.fx._ecosystem_base import (
+    _blend,
+    _CallableFX,
+    _sanitize_stereo,
+    _validate_finite,
+)
 
 __all__ = [
     "ADelaySR",
@@ -32,54 +44,6 @@ __all__ = [
     "SpringerReverb",
     "TapeEcho",
 ]
-
-
-def _validate_finite(
-    name: str, value: float, lo: float | None = None, hi: float | None = None
-) -> float:
-    val = float(value)
-    if not math.isfinite(val):
-        raise ParameterValidationError(
-            f"{name} must be finite, got {value!r}",
-            code="invalid_fx_parameter",
-        )
-    if lo is not None and val < lo:
-        raise ParameterValidationError(
-            f"{name} must be >= {lo}, got {val}",
-            code="invalid_fx_parameter",
-        )
-    if hi is not None and val > hi:
-        raise ParameterValidationError(
-            f"{name} must be <= {hi}, got {val}",
-            code="invalid_fx_parameter",
-        )
-    return val
-
-
-def _sanitize_stereo(data: np.ndarray) -> np.ndarray:
-    arr = np.asarray(data, dtype=np.float32)
-    arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
-    return np.ascontiguousarray(arr, dtype=np.float32)
-
-
-def _blend(dry: np.ndarray, wet: np.ndarray, mix: float) -> AudioBuffer:
-    m = float(np.clip(mix, 0.0, 1.0))
-    out = (1.0 - m) * dry + m * wet
-    return AudioBuffer(_sanitize_stereo(out))
-
-
-def _one_pole_lowpass(x: np.ndarray, cutoff_hz: float, sr: int) -> np.ndarray:
-    from scipy.signal import lfilter
-
-    fc = float(np.clip(cutoff_hz, 20.0, 0.45 * sr))
-    a = math.exp(-2.0 * math.pi * fc / float(sr))
-    b = np.array([1.0 - a], dtype=np.float64)
-    a_coef = np.array([1.0, -a], dtype=np.float64)
-    return lfilter(b, a_coef, x, axis=-1).astype(np.float32)
-
-
-def _one_pole_highpass(x: np.ndarray, cutoff_hz: float, sr: int) -> np.ndarray:
-    return (x - _one_pole_lowpass(x, cutoff_hz, sr)).astype(np.float32)
 
 
 def _resolve_tail_samples(
@@ -138,43 +102,7 @@ def _convolve_stereo_ir(
     apply_fade: bool = True,
     sr: int = 48000,
 ) -> np.ndarray:
-    from scipy.signal import fftconvolve
-
-    n = dry.shape[1]
-    target_n = n if out_len is None else max(1, int(out_len))
-    full_n = n + max(0, ir.shape[1] - 1)
-    out = np.zeros((2, target_n), dtype=np.float32)
-    for ch in range(2):
-        conv = fftconvolve(
-            dry[ch].astype(np.float64), ir[ch].astype(np.float64), mode="full"
-        )
-        take = min(target_n, conv.shape[0])
-        out[ch, :take] = conv[:take].astype(np.float32)
-    if apply_fade and target_n < full_n:
-        out = _apply_tail_fade(out, sr)
-    return out
-
-
-def _fractional_delay_line(x: np.ndarray, delay_samples: np.ndarray) -> np.ndarray:
-    """Vectorized linear-interpolated fractional delay line per channel."""
-    n = x.shape[-1]
-    idx = np.arange(n, dtype=np.float64) - delay_samples
-    i0 = np.floor(idx).astype(np.int64)
-    frac = idx - i0
-    valid0 = (i0 >= 0) & (i0 < n)
-    valid1 = (i0 + 1 >= 0) & (i0 + 1 < n)
-    c0 = np.clip(i0, 0, max(0, n - 1))
-    c1 = np.clip(i0 + 1, 0, max(0, n - 1))
-    if x.ndim == 1:
-        y0 = np.where(valid0, x[c0], 0.0)
-        y1 = np.where(valid1, x[c1], 0.0)
-        return ((1.0 - frac) * y0 + frac * y1).astype(np.float32)
-    out = np.zeros_like(x, dtype=np.float32)
-    for ch in range(x.shape[0]):
-        y0 = np.where(valid0, x[ch, c0], 0.0)
-        y1 = np.where(valid1, x[ch, c1], 0.0)
-        out[ch] = ((1.0 - frac) * y0 + frac * y1).astype(np.float32)
-    return out
+    return convolve_stereo_ir(dry, ir, out_len=out_len, apply_fade=apply_fade, sr=sr)
 
 
 def _allpass_filter_1d(x: np.ndarray, delay_samples: int, gain: float) -> np.ndarray:
@@ -185,38 +113,11 @@ def _allpass_filter_1d(x: np.ndarray, delay_samples: int, gain: float) -> np.nda
 
 
 def _pitch_shift_resample(x: np.ndarray, semitones: float) -> np.ndarray:
-    """Deterministic time-preserving pitch shift via STFT phase scaling / overlap-add."""
-    n = x.shape[-1]
-    if n < 16 or abs(semitones) < 1e-4:
-        return x.astype(np.float32, copy=True)
-    ratio = 2.0 ** (float(semitones) / 12.0)
-    # Granular PSOLA-style pitch shift preserving duration N
-    grain = min(2048, max(256, 2 ** int(math.log2(max(256, n // 4)))))
-    hop = grain // 4
-    win = np.hanning(grain).astype(np.float64)
-    out = np.zeros_like(x, dtype=np.float64)
-    norm = np.zeros(n, dtype=np.float64)
-    pos = 0
-    while pos < n:
-        end = min(n, pos + grain)
-        length = end - pos
-        src_t = pos + np.arange(length, dtype=np.float64) * ratio
-        src_idx = np.clip(src_t, 0.0, float(n - 1))
-        i0 = np.floor(src_idx).astype(np.int64)
-        i1 = np.minimum(i0 + 1, n - 1)
-        f = src_idx - i0
-        w = win[:length]
-        for ch in range(x.shape[0]):
-            seg = (1.0 - f) * x[ch, i0] + f * x[ch, i1]
-            out[ch, pos:end] += seg * w
-        norm[pos:end] += w
-        pos += hop
-    norm = np.maximum(norm, 1e-6)
-    return (out / norm[np.newaxis, :]).astype(np.float32)
+    return pitch_shift_overlap_add(x, semitones=semitones)
 
 
 @dataclass
-class AquatonReverb:
+class AquatonReverb(_CallableFX):
     """Deep underwater algorithmic FDN/diffuser reverb with dark damping and modulation."""
 
     decay_s: float = 3.2
@@ -292,12 +193,9 @@ class AquatonReverb:
             )
         return _blend(_pad_dry(dry, out_n), wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class BloomReverb:
+class BloomReverb(_CallableFX):
     """Slow-attack blooming diffuse reverb tail."""
 
     decay_s: float = 4.0
@@ -343,12 +241,9 @@ class BloomReverb:
         )
         return _blend(_pad_dry(dry, out_n), wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class SmoothHall:
+class SmoothHall(_CallableFX):
     """Lush dense concert-hall algorithmic reverb with early reflections and smooth tail."""
 
     decay_s: float = 2.6
@@ -405,12 +300,9 @@ class SmoothHall:
         )
         return _blend(_pad_dry(dry, out_n), wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class ShimmerReverb:
+class ShimmerReverb(_CallableFX):
     """Pitch-shifted octave/fifth feedback shimmer reverb."""
 
     decay_s: float = 3.5
@@ -469,12 +361,9 @@ class ShimmerReverb:
             wet = base_wet
         return _blend(_pad_dry(dry, out_n), wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class SpringerReverb:
+class SpringerReverb(_CallableFX):
     """Metallic dispersive allpass spring reverb."""
 
     decay_s: float = 1.8
@@ -536,12 +425,9 @@ class SpringerReverb:
         )
         return _blend(_pad_dry(dry, out_n), wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class SpringTank:
+class SpringTank(_CallableFX):
     """Physical multi-spring tank with chirp dispersion and surf-style drip."""
 
     decay_s: float = 2.2
@@ -603,12 +489,9 @@ class SpringTank:
         )
         return _blend(_pad_dry(dry, out_n), wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class ADelaySR:
+class ADelaySR(_CallableFX):
     """Sample-rate-coupled / aliasing stereo delay."""
 
     delay_ms: float = 280.0
@@ -670,12 +553,9 @@ class ADelaySR:
             wet = _apply_tail_fade(wet, sr)
         return _blend(_pad_dry(dry, out_n), wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class DubEcho:
+class DubEcho(_CallableFX):
     """Tape-saturated dub feedback delay with HP/LP feedback path and spring splash."""
 
     delay_ms: float = 375.0
@@ -756,12 +636,9 @@ class DubEcho:
             wet = _apply_tail_fade(wet, sr)
         return _blend(_pad_dry(dry, out_n), wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class TapeEcho:
+class TapeEcho(_CallableFX):
     """Multi-head tape echo with wow/flutter and magnetic saturation."""
 
     delay_ms: float = 320.0
@@ -843,12 +720,9 @@ class TapeEcho:
             wet = _apply_tail_fade(wet, sr)
         return _blend(dry_ext, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class MultibandDelay:
+class MultibandDelay(_CallableFX):
     """3-band crossover independent stereo delay with per-band feedback."""
 
     low_delay_ms: float = 180.0
@@ -938,12 +812,9 @@ class MultibandDelay:
             wet = _apply_tail_fade(wet, sr)
         return _blend(_pad_dry(dry, out_n), wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class FreeDelay:
+class FreeDelay(_CallableFX):
     """Fractional-sample smoothly modulated stereo delay."""
 
     delay_l_ms: float = 210.0
@@ -1003,12 +874,9 @@ class FreeDelay:
             wet = _apply_tail_fade(wet, sr)
         return _blend(dry_ext, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class BeatRepeat:
+class BeatRepeat(_CallableFX):
     """Tempo-synced beat-repeat / pitch-decay stutter looper."""
 
     bpm: float = 120.0
@@ -1069,12 +937,9 @@ class BeatRepeat:
             pos += cycle_samps
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class BeatStretcher:
+class BeatStretcher(_CallableFX):
     """Rhythmic beat time-stretcher preserving transient rhythm via windowed grains."""
 
     stretch_ratio: float = 1.5
@@ -1119,12 +984,9 @@ class BeatStretcher:
         norm = np.maximum(norm, 1e-6)
         return AudioBuffer(_sanitize_stereo(out / norm[np.newaxis, :]))
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class AudioStretcher:
+class AudioStretcher(_CallableFX):
     """Phase-vocoder / granular offline audio time-stretcher."""
 
     stretch_ratio: float = 1.25
@@ -1183,12 +1045,9 @@ class AudioStretcher:
         cropped = istft_stereo_f32(out_spec, out_len, fft, hop_a)
         return AudioBuffer(_sanitize_stereo(cropped))
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class ChorusVerb83:
+class ChorusVerb83(_CallableFX):
     """Vintage 1983 stereo chorus-into-reverb ambient unit."""
 
     chorus_rate_hz: float = 0.6
@@ -1257,6 +1116,3 @@ class ChorusVerb83:
             tail_sec=self.tail_sec,
         ).process(AudioBuffer(chorused.astype(np.float32)))
         return _blend(_pad_dry(dry, verb.num_samples), verb.data, self.mix)
-
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)

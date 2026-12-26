@@ -29,6 +29,7 @@ from vibewhl.core.errors import (
 )
 from vibewhl.core.freeze import FreezeMode, TrackFreezeState
 from vibewhl.core.midi_fx import MidiFXChain
+from vibewhl.core.midi_fx_rack import MidiFXRack
 from vibewhl.core.playlist import (
     Clip,
     KeyMode,
@@ -227,7 +228,7 @@ class Track:
     follow_key: bool = False
     key_mode: KeyMode = "snap"
     fader_db: float = 0.0
-    midi_fx: MidiFXChain | None = None
+    midi_fx: MidiFXChain | MidiFXRack | None = None
     tuning: TuningProtocol | Callable[[int], float] | None = None
     overlap_mode: OverlapMode = "crossfade"
     gain_db: InitVar[float | None] = None

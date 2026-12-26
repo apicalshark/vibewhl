@@ -541,3 +541,64 @@ def test_e7_channel_bus_strips_and_studio_catalog(tmp_path: Path) -> None:
 
     cat = studio_catalog(user_preset_dirs=[str(tmp_path)], query="lead")
     assert len(cat) >= 1
+
+
+def test_task8_session_wrapped_modulator_context_and_preview_detection(
+    tmp_path: Path,
+) -> None:
+    """Task 8: Session resolves trigger/gate/notes for wrapped modulators and preview marks them dynamic."""
+    from vibewhl.assembly._session_preview_window import _is_dynamic_modulator
+    from vibewhl.core.modulation import (
+        ADSRModulator,
+        EnvelopeFollower,
+        MathCombinerModulator,
+        SlewModulator,
+        VelocityModulator,
+    )
+
+    slew_env = SlewModulator(source=EnvelopeFollower(attack_ms=2.0, release_ms=30.0))
+    comb_adsr = MathCombinerModulator(
+        source_a=ADSRModulator(
+            attack=0.01, decay=0.05, sustain=0.5, release=0.05, unit="seconds"
+        ),
+        source_b=VelocityModulator(),
+        op="add",
+    )
+    assert _is_dynamic_modulator(slew_env)
+    assert _is_dynamic_modulator(comb_adsr)
+
+    from vibewhl.core.pattern import Pattern
+
+    sess = Session(bpm=120.0, bars=1.0)
+    sess.add_track(
+        "kick",
+        AudioBuffer(np.full((2, SAMPLE_RATE * 2), 0.5, dtype=np.float32)),
+    )
+    sess.add_track(
+        "pad",
+        Synth("supersaw"),
+        pattern=Pattern(
+            notes=[
+                NoteEvent(pitch=60, start_beat=0.0, duration_beats=2.0, velocity=110)
+            ]
+        ),
+    )
+    sess.add_modulation(
+        "pad.gain_db",
+        source=slew_env,
+        trigger="kick",
+        depth=-6.0,
+        mode="add",
+    )
+    sess.add_modulation(
+        "pad.pan",
+        source=comb_adsr,
+        depth=0.25,
+        mode="add",
+    )
+    bundle = sess.render(tmp_path, bypass_mastering=True)
+    assert bundle.mix.num_samples > 0
+    assert np.all(np.isfinite(bundle.mix.data))
+    prev = sess.render_preview(beats=(0.0, 2.0))
+    assert prev.mix.num_samples > 0
+    assert np.all(np.isfinite(prev.mix.data))

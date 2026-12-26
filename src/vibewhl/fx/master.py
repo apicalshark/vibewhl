@@ -768,7 +768,6 @@ def _master_bus_with_true_peak(
         gain_db: float,
         *,
         verify_tp: bool = False,
-        best_verified_err: float | None = None,
         coarse_clipper: bool = False,
     ) -> tuple[AudioBuffer, float, float | None, bool]:
         if trailing_clipper is not None:
@@ -866,7 +865,6 @@ def _master_bus_with_true_peak(
     for _ in range(max_iters):
         cand, measured, tp4, trimmed = _apply(
             g,
-            best_verified_err=best_err if best_tp4 is not None else None,
             coarse_clipper=use_coarse_clipper,
         )
         if not np.isfinite(measured):

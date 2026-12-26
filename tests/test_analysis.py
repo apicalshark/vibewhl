@@ -201,5 +201,8 @@ def test_session_render_write_report_and_cli_analyze(tmp_path) -> None:
     )
     assert res_json.exit_code == 0, res_json.output
     parsed = json.loads(res_json.output)
+    assert parsed["ok"] is True
     assert parsed["sample_rate"] == SAMPLE_RATE
-    assert json.loads(out_json.read_text(encoding="utf-8")) == parsed
+    assert json.loads(out_json.read_text(encoding="utf-8")) == {
+        k: v for k, v in parsed.items() if k != "ok"
+    }

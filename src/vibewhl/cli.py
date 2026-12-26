@@ -114,7 +114,7 @@ class CLIError:
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary for this error envelope."""
-        data = asdict(self)
+        data: dict[str, Any] = {"ok": False, **asdict(self)}
         if data.get("issues") is None:
             data.pop("issues", None)
         if data.get("location") is None:
@@ -123,7 +123,7 @@ class CLIError:
 
     def to_json(self) -> str:
         """Serialize the error envelope to a compact JSON string."""
-        return json.dumps(self.to_dict(), separators=(",", ":"))
+        return json.dumps(self.to_dict(), separators=(",", ":"), allow_nan=False)
 
     def to_plain_text(self) -> str:
         """Format the error as a concise single-line summary for stderr."""
@@ -745,6 +745,13 @@ class VibewhlGroup(TyperGroup):
 
     _json_requested: bool = False
 
+    @staticmethod
+    def _emit_error(cli_error: CLIError, *, json_mode: bool) -> None:
+        if json_mode:
+            typer.echo(cli_error.to_json())
+        else:
+            typer.echo(cli_error.to_plain_text(), err=True)
+
     def main(
         self,
         args: Sequence[str] | None = None,
@@ -771,7 +778,7 @@ class VibewhlGroup(TyperGroup):
             if not json_requested:
                 raise
             cli_error, exit_code = _map_click_exception_to_cli_error(exc)
-            typer.echo(cli_error.to_json())
+            self._emit_error(cli_error, json_mode=True)
             if standalone_mode:
                 sys.exit(int(exit_code))
             return int(exit_code)
@@ -793,7 +800,7 @@ class VibewhlGroup(TyperGroup):
             if not json_requested:
                 raise
             cli_error, exit_code = _map_click_exception_to_cli_error(exc)
-            typer.echo(cli_error.to_json())
+            self._emit_error(cli_error, json_mode=True)
             raise typer.Exit(code=int(exit_code)) from None
 
     def invoke(self, ctx: Any) -> Any:
@@ -806,7 +813,7 @@ class VibewhlGroup(TyperGroup):
             if not (state.json_out or self._json_requested):
                 raise
             cli_error, exit_code = _map_click_exception_to_cli_error(exc)
-            typer.echo(cli_error.to_json())
+            self._emit_error(cli_error, json_mode=True)
             raise typer.Exit(code=int(exit_code)) from None
         except Exception as exc:
             state = ctx.obj if isinstance(ctx.obj, _CLIState) else _CLIState()
@@ -820,7 +827,7 @@ class VibewhlGroup(TyperGroup):
                         message=f"{type(exc).__name__}: {exc}",
                         hint="Re-run with --debug or VIBEWHL_DEBUG=1 for a full traceback.",
                     )
-                    typer.echo(fallback_error.to_json())
+                    self._emit_error(fallback_error, json_mode=True)
                     raise typer.Exit(code=int(CLIExitCode.RUNTIME_ERROR)) from None
                 raise
             if state.debug or _env_debug_enabled():
@@ -828,10 +835,9 @@ class VibewhlGroup(TyperGroup):
                     raise exc.original
                 raise
             cli_error, exit_code = _map_exception_to_cli_error(exc)
-            if state.json_out or self._json_requested:
-                typer.echo(cli_error.to_json())
-            else:
-                typer.echo(cli_error.to_plain_text(), err=True)
+            self._emit_error(
+                cli_error, json_mode=bool(state.json_out or self._json_requested)
+            )
             raise typer.Exit(code=int(exit_code)) from None
 
 
@@ -869,12 +875,56 @@ def _json_default(obj: Any) -> Any:
     )
 
 
+@contextlib.contextmanager
+def _suppress_native_stderr(enabled: bool) -> Any:
+    """Suppress C-level stderr (e.g. libmpg123 warnings) while decoding in --json mode."""
+    if not enabled:
+        yield
+        return
+    saved_fd: int | None = None
+    devnull_fd: int | None = None
+    try:
+        with contextlib.suppress(OSError, ValueError):
+            sys.stderr.flush()
+        saved_fd = os.dup(2)
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull_fd, 2)
+    except OSError:
+        if saved_fd is not None:
+            os.close(saved_fd)
+            saved_fd = None
+        if devnull_fd is not None:
+            os.close(devnull_fd)
+            devnull_fd = None
+    try:
+        yield
+    finally:
+        if saved_fd is not None:
+            try:
+                os.dup2(saved_fd, 2)
+            finally:
+                os.close(saved_fd)
+        if devnull_fd is not None:
+            os.close(devnull_fd)
+
+
 def _emit_json(payload: Any, *, compact: bool | None = None) -> None:
+    if isinstance(payload, dict) and "ok" not in payload:
+        payload = {"ok": True, **payload}
     use_compact = _COMPACT_JSON if compact is None else compact
     if use_compact:
-        typer.echo(json.dumps(payload, separators=(",", ":"), default=_json_default))
+        typer.echo(
+            json.dumps(
+                payload,
+                separators=(",", ":"),
+                default=_json_default,
+                allow_nan=False,
+            )
+        )
     else:
-        typer.echo(json.dumps(payload, indent=2, default=_json_default))
+        typer.echo(
+            json.dumps(payload, indent=2, default=_json_default, allow_nan=False)
+        )
 
 
 def _format_param(param: dict[str, Any]) -> str:
@@ -885,9 +935,24 @@ def _format_param(param: dict[str, Any]) -> str:
         sig += " (required)"
     else:
         sig += f" = {param.get('default')!r}"
+    meta_bits: list[str] = []
+    unit = param.get("unit")
+    if isinstance(unit, str) and unit and unit != "none":
+        meta_bits.append(f"unit={unit}")
+    scale = param.get("scale")
+    if isinstance(scale, str) and scale:
+        meta_bits.append(f"scale={scale}")
+    if meta_bits:
+        sig += f" ({', '.join(meta_bits)})"
     choices = param.get("choices")
     if choices:
-        sig += f" [choices: {', '.join(str(c) for c in choices)}]"
+        preview = ", ".join(str(c) for c in choices[:8])
+        if len(choices) > 8:
+            preview += f", +{len(choices) - 8} more"
+        sig += f" [choices: {preview}]"
+    desc = param.get("description")
+    if isinstance(desc, str) and desc.strip():
+        sig += f" — {desc.strip()}"
     return sig
 
 
@@ -1397,7 +1462,7 @@ def init(
     ctx: typer.Context,
     directory: Annotated[
         Path, typer.Argument(help="Directory to create the starter Session in.")
-    ] = Path("."),
+    ] = Path(),
     template: Annotated[
         str,
         typer.Option(
@@ -1884,7 +1949,6 @@ def render(
 
     if len(scripts) > 1:
         from vibewhl.assembly.render_queue import RenderJob, RenderQueue
-        from vibewhl.core.errors import AssetNotFoundError
 
         jobs: list[RenderJob] = []
         for idx, sc in enumerate(scripts):
@@ -2354,8 +2418,6 @@ def render(
             out_path = base_dir / f"mix.{norm_fmt.value}"
         exported = export_buffer(standalone_buf, out_path, format=norm_fmt)
         if use_json:
-            if captured_stdout:
-                sys.stderr.write(captured_stdout)
             audio_payload: dict[str, Any] = {
                 "script": str(script),
                 "format": norm_fmt.value,
@@ -2431,8 +2493,6 @@ def render(
             )
             dry_error_fields = cli_err.to_dict()
         if use_json:
-            if captured_stdout:
-                sys.stderr.write(captured_stdout)
             dry_payload: dict[str, Any] = {
                 "script": str(script),
                 "dry_run": True,
@@ -2454,8 +2514,6 @@ def render(
         return
 
     if use_json:
-        if captured_stdout:
-            sys.stderr.write(captured_stdout)
         bundles_payload = []
         for bundle in captured_bundles:
             export_path = bundle.exports.get(norm_fmt.value, bundle.mix_path)
@@ -3165,7 +3223,7 @@ def banks(
                 }
             )
         else:
-            _emit_json(filtered)
+            _emit_json({"items": filtered})
         return
 
     if not filtered:
@@ -3197,7 +3255,7 @@ def genres(
     """List curated music-genre soundbank & production palettes."""
     use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
     if use_json:
-        _emit_json({name: asdict(g) for name, g in GENRE_PALETTES.items()})
+        _emit_json({"items": {name: asdict(g) for name, g in GENRE_PALETTES.items()}})
         return
     for name, g in GENRE_PALETTES.items():
         ir_txt = f" | IR: {g.ir_name}" if g.ir_name else ""
@@ -3537,7 +3595,8 @@ def catalog(
     _INLINE_PRESET_CAP = 48
 
     def _project_entry(entry: dict[str, Any]) -> dict[str, Any]:
-        if summary:
+        use_summary = summary or (use_json and not full and selected_fields is None)
+        if use_summary:
             projected: dict[str, Any] = {
                 "name": entry.get("name"),
                 "kind": entry.get("kind"),
@@ -3547,6 +3606,8 @@ def catalog(
                 "preset_count": len(entry.get("presets") or []),
                 "parameter_count": len(entry.get("parameters") or []),
             }
+            if "import_path" in entry:
+                projected["import_path"] = entry["import_path"]
         elif not full:
             projected = dict(entry)
             # Deduplicate redundant render_parameters when identical to parameters.
@@ -3905,16 +3966,18 @@ def analyze(
             f"Reference file not found: {reference}", path=str(reference)
         )
 
-    report = analyze_audio(wav_path, include_pitch=pitch)
-    musical_report = None
-    if musical:
-        from vibewhl.core.musical_analysis import analyze_musical
+    with _suppress_native_stderr(use_json):
+        report = analyze_audio(wav_path, include_pitch=pitch)
+        musical_report = None
+        if musical:
+            from vibewhl.core.musical_analysis import analyze_musical
 
-        musical_report = analyze_musical(wav_path)
+            musical_report = analyze_musical(wav_path)
 
     compact_json = _is_compact(ctx)
     if reference is not None or genre is not None:
-        comp = compare_to_reference(report, reference=reference, genre=genre)
+        with _suppress_native_stderr(use_json):
+            comp = compare_to_reference(report, reference=reference, genre=genre)
         comp_dict = comp.to_dict(curve_mode=curve_mode)  # type: ignore[arg-type]
         if pitch:
             comp_dict["pitch"] = {
@@ -3930,16 +3993,16 @@ def analyze(
                 event_mode=musical_events_norm,  # type: ignore[arg-type]
                 max_events=max_events,
             )
-        comp_json = (
-            json.dumps(comp_dict, separators=(",", ":"), allow_nan=False)
-            if compact_json
-            else json.dumps(comp_dict, indent=2, allow_nan=False)
-        )
         if output is not None:
+            comp_json = (
+                json.dumps(comp_dict, separators=(",", ":"), allow_nan=False)
+                if compact_json
+                else json.dumps(comp_dict, indent=2, allow_nan=False)
+            )
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(comp_json + "\n", encoding="utf-8")
         if use_json:
-            typer.echo(comp_json)
+            _emit_json(comp_dict, compact=compact_json)
         else:
             text = comp.summary_text()
             if pitch and (
@@ -3975,7 +4038,8 @@ def analyze(
                     f"Failed to load baseline report {compare}: {exc}"
                 ) from exc
         else:
-            baseline_report = analyze_audio(compare)
+            with _suppress_native_stderr(use_json):
+                baseline_report = analyze_audio(compare)
             diff = compare_reports(baseline_report, report)
 
         diff_dict = diff.to_dict()
@@ -3984,22 +4048,25 @@ def analyze(
                 event_mode=musical_events_norm,  # type: ignore[arg-type]
                 max_events=max_events,
             )
-        diff_json = (
-            json.dumps(diff_dict, separators=(",", ":"), allow_nan=False)
-            if compact_json
-            else json.dumps(diff_dict, indent=2, allow_nan=False)
-        )
         if output is not None:
+            diff_json = (
+                json.dumps(diff_dict, separators=(",", ":"), allow_nan=False)
+                if compact_json
+                else json.dumps(diff_dict, indent=2, allow_nan=False)
+            )
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(diff_json + "\n", encoding="utf-8")
-        text_out = diff.summary_text()
-        if musical_report is not None:
-            text_out = text_out + "\n" + musical_report.summary_text()
-        typer.echo(diff_json if use_json else text_out)
+        if use_json:
+            _emit_json(diff_dict, compact=compact_json)
+        else:
+            text_out = diff.summary_text()
+            if musical_report is not None:
+                text_out = text_out + "\n" + musical_report.summary_text()
+            typer.echo(text_out)
         return
 
+    report_dict = report.to_dict(curve_mode=curve_mode)  # type: ignore[arg-type]
     if musical_report is not None:
-        report_dict = report.to_dict(curve_mode=curve_mode)  # type: ignore[arg-type]
         report_dict["musical"] = musical_report.to_dict(
             event_mode=musical_events_norm,  # type: ignore[arg-type]
             max_events=max_events,
@@ -4016,7 +4083,10 @@ def analyze(
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(report_json + "\n", encoding="utf-8")
-    typer.echo(report_json if use_json else text_out)
+    if use_json:
+        _emit_json(report_dict, compact=compact_json)
+    else:
+        typer.echo(text_out)
 
 
 def _discover_session_safely(
@@ -4163,8 +4233,6 @@ def export_dawproject_cmd(
     report = export_dawproject(session, output)
 
     if use_json:
-        if captured_stdout:
-            sys.stderr.write(captured_stdout)
         daw_payload: dict[str, Any] = {
             "source": str(source),
             "output": str(output),
@@ -4591,7 +4659,8 @@ def separate_stems_cmd(
                 f"Output stem file already exists: {existing[0]}. Pass --force to overwrite."
             )
 
-    buf = AudioBuffer.load_wav(audio_path)
+    with _suppress_native_stderr(use_json):
+        buf = AudioBuffer.load_wav(audio_path)
     res = separate_stems(buf, mode=cast(Any, mode), backend=backend)
     out_dir.mkdir(parents=True, exist_ok=True)
     written: dict[str, str] = {}
@@ -4702,7 +4771,8 @@ def replace_drums_cmd(
             f"Output file already exists: {out_path}. Pass --force to overwrite."
         )
 
-    buf = AudioBuffer.load_wav(audio_path)
+    with _suppress_native_stderr(use_json):
+        buf = AudioBuffer.load_wav(audio_path)
     inst = DrumSynth(name=kit)
     res = replace_drums(
         buf,
@@ -4731,6 +4801,411 @@ def replace_drums_cmd(
         return
     typer.echo(
         f"Replaced {len(res.analysis.hits)} drum hits using kit '{kit}' -> {out_path}"
+    )
+
+
+@app.command(name="extract-groove")
+def extract_groove_cmd(
+    ctx: typer.Context,
+    source_path: Annotated[
+        Path,
+        typer.Argument(help="Path to input audio file or MIDI (.mid) file."),
+    ],
+    out_path: Annotated[
+        Path | None,
+        typer.Option(
+            "--out", "-o", help="Optional output JSON path for GrooveTemplate."
+        ),
+    ] = None,
+    bpm: Annotated[
+        float,
+        typer.Option("--bpm", help="Tempo in BPM for transient grid alignment."),
+    ] = 120.0,
+    grid_beats: Annotated[
+        float,
+        typer.Option(
+            "--grid-beats", help="Groove grid spacing in beats (default 0.25 = 16th)."
+        ),
+    ] = 0.25,
+    name: Annotated[
+        str | None,
+        typer.Option("--name", help="Name for the extracted GrooveTemplate."),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Validate inputs and preview planned output without extracting groove.",
+        ),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option("-f", "--force", help="Overwrite existing output file at --out."),
+    ] = False,
+    json_out: Annotated[
+        bool,
+        typer.Option("--json", help="Print structured JSON output."),
+    ] = False,
+    compact: Annotated[
+        bool,
+        typer.Option(
+            "--compact", help="Emit single-line compact JSON without indentation."
+        ),
+    ] = False,
+) -> None:
+    """Extract a reusable GrooveTemplate from an audio drum loop or MIDI file."""
+    use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
+    if bpm <= 0:
+        raise CLIInvalidArgumentError(
+            f"BPM must be positive, got {bpm}.",
+            hint="Pass a positive --bpm value such as 120.0.",
+        )
+    if grid_beats <= 0:
+        raise CLIInvalidArgumentError(
+            f"grid_beats must be positive, got {grid_beats}.",
+            hint="Pass a positive --grid-beats value such as 0.25.",
+        )
+    if not source_path.is_file():
+        raise AssetNotFoundError(
+            f"Source file not found: {source_path}", path=str(source_path)
+        )
+    groove_name = name or source_path.stem
+    if dry_run:
+        dry_payload: dict[str, Any] = {
+            "dry_run": True,
+            "input": str(source_path),
+            "output": str(out_path) if out_path is not None else None,
+            "name": groove_name,
+            "bpm": bpm,
+            "grid_beats": grid_beats,
+            "would_overwrite": bool(out_path is not None and out_path.exists()),
+        }
+        if use_json:
+            _emit_json(dry_payload)
+            return
+        typer.echo(
+            f"[dry-run] Would extract groove '{groove_name}' from {source_path} -> {out_path or 'stdout'}"
+        )
+        return
+
+    if out_path is not None and out_path.exists() and not force:
+        raise FileExistsError(
+            f"Output file already exists: {out_path}. Pass --force to overwrite."
+        )
+
+    from vibewhl.theory.events import NoteEvent
+    from vibewhl.theory.groove import extract_groove
+
+    if source_path.suffix.lower() in (".mid", ".midi"):
+        from vibewhl.core.midi_io import import_midi
+
+        midi_data = import_midi(source_path)
+        notes = [n for trk_notes in midi_data.tracks.values() for n in trk_notes]
+    else:
+        from vibewhl.core.buffer import AudioBuffer
+        from vibewhl.core.stems import analyze_drum_transients
+
+        with _suppress_native_stderr(use_json):
+            buf = AudioBuffer.load_wav(source_path)
+        analysis = analyze_drum_transients(buf, bpm=bpm)
+        notes = [
+            NoteEvent(
+                pitch=h.midi_note,
+                start_beat=max(0.0, h.beat),
+                duration_beats=0.25,
+                velocity=max(1, min(127, h.velocity)),
+            )
+            for h in analysis.hits
+        ]
+
+    groove = extract_groove(notes, name=groove_name, grid_beats=grid_beats)
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            groove.to_json(compact=_is_compact(ctx)) + "\n", encoding="utf-8"
+        )
+
+    payload: dict[str, Any] = {
+        "input": str(source_path),
+        "output": str(out_path) if out_path is not None else None,
+        "note_count": len(notes),
+        "groove": groove.to_dict(),
+    }
+    if use_json:
+        _emit_json(payload)
+        return
+    typer.echo(
+        f"Extracted groove '{groove.name}' from {len(notes)} hits"
+        + (f" -> {out_path}" if out_path is not None else "")
+    )
+
+
+@app.command(name="warp")
+def warp_cmd(
+    ctx: typer.Context,
+    audio_path: Annotated[
+        Path,
+        typer.Argument(help="Path to input audio file."),
+    ],
+    out_path: Annotated[
+        Path,
+        typer.Option("--out", "-o", help="Output warped WAV file path."),
+    ] = Path("warped.wav"),
+    source_bpm: Annotated[
+        float,
+        typer.Option("--source-bpm", help="Original tempo of the input audio in BPM."),
+    ] = 120.0,
+    target_bpm: Annotated[
+        float,
+        typer.Option("--target-bpm", help="Target tempo in BPM."),
+    ] = 120.0,
+    mode: Annotated[
+        str,
+        typer.Option(
+            "--mode",
+            "-m",
+            help="Warp algorithm mode (beats, tones, texture, repitch, complex, complex_pro).",
+        ),
+    ] = "complex",
+    pitch_semitones: Annotated[
+        float,
+        typer.Option(
+            "--pitch-semitones",
+            help="Optional pitch shift in semitones applied after time-stretching.",
+        ),
+    ] = 0.0,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Validate parameters and preview planned output without writing audio.",
+        ),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "-f", "--force", help="Overwrite existing output WAV file at --out."
+        ),
+    ] = False,
+    json_out: Annotated[
+        bool,
+        typer.Option("--json", help="Print structured JSON output."),
+    ] = False,
+    compact: Annotated[
+        bool,
+        typer.Option(
+            "--compact", help="Emit single-line compact JSON without indentation."
+        ),
+    ] = False,
+) -> None:
+    """Time-stretch and optionally pitch-shift an audio file to a target BPM."""
+    from vibewhl.core.warp import (
+        VALID_WARP_MODES,
+        pitch_shift_buffer,
+        time_stretch_buffer,
+        validate_warp_mode,
+    )
+
+    use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
+    if source_bpm <= 0 or target_bpm <= 0:
+        raise CLIInvalidArgumentError(
+            f"source_bpm and target_bpm must be positive (got {source_bpm}, {target_bpm}).",
+            hint="Pass positive BPM values such as --source-bpm 120 --target-bpm 128.",
+        )
+    try:
+        warp_mode = validate_warp_mode(mode)
+    except ValueError as exc:
+        raise CLIInvalidArgumentError(
+            str(exc),
+            hint="Choose one of the valid warp modes.",
+            valid_values=list(VALID_WARP_MODES),
+        ) from exc
+    if not audio_path.is_file():
+        raise AssetNotFoundError(
+            f"Audio file not found: {audio_path}", path=str(audio_path)
+        )
+    rate = float(target_bpm) / float(source_bpm)
+    if dry_run:
+        dry_payload: dict[str, Any] = {
+            "dry_run": True,
+            "input": str(audio_path),
+            "output": str(out_path),
+            "source_bpm": source_bpm,
+            "target_bpm": target_bpm,
+            "rate": rate,
+            "mode": warp_mode,
+            "pitch_semitones": pitch_semitones,
+            "would_overwrite": out_path.exists(),
+        }
+        if use_json:
+            _emit_json(dry_payload)
+            return
+        typer.echo(
+            f"[dry-run] Would warp {audio_path} ({source_bpm} -> {target_bpm} BPM, mode={warp_mode}) -> {out_path}"
+        )
+        return
+
+    if out_path.exists() and not force:
+        raise FileExistsError(
+            f"Output file already exists: {out_path}. Pass --force to overwrite."
+        )
+
+    from vibewhl.core.buffer import AudioBuffer
+
+    with _suppress_native_stderr(use_json):
+        buf = AudioBuffer.load_wav(audio_path)
+    warped = time_stretch_buffer(buf, rate=rate, mode=warp_mode)
+    if abs(pitch_semitones) > 1e-6:
+        warped = pitch_shift_buffer(warped, semitones=pitch_semitones)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    warped.save_wav(out_path)
+
+    payload: dict[str, Any] = {
+        "input": str(audio_path),
+        "output": str(out_path),
+        "source_bpm": source_bpm,
+        "target_bpm": target_bpm,
+        "rate": rate,
+        "mode": warp_mode,
+        "pitch_semitones": pitch_semitones,
+        "duration_seconds": warped.duration_seconds,
+        "sample_rate": warped.sample_rate,
+    }
+    if use_json:
+        _emit_json(payload)
+        return
+    typer.echo(
+        f"Warped {audio_path} ({source_bpm} -> {target_bpm} BPM, mode={warp_mode}) -> {out_path}"
+    )
+
+
+@app.command(name="reverse-engineer")
+def reverse_engineer_cmd(
+    ctx: typer.Context,
+    audio_path: Annotated[
+        Path,
+        typer.Argument(help="Path to reference audio file."),
+    ],
+    stems_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--stems-dir",
+            help="Optional directory of stem WAV files to reverse-engineer a mixing graph against the reference.",
+        ),
+    ] = None,
+    out_path: Annotated[
+        Path | None,
+        typer.Option("--out", "-o", help="Optional output JSON report path."),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Validate inputs and preview planned analysis without running optimization.",
+        ),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option("-f", "--force", help="Overwrite existing output file at --out."),
+    ] = False,
+    json_out: Annotated[
+        bool,
+        typer.Option("--json", help="Print structured JSON output."),
+    ] = False,
+    compact: Annotated[
+        bool,
+        typer.Option(
+            "--compact", help="Emit single-line compact JSON without indentation."
+        ),
+    ] = False,
+) -> None:
+    """Analyze reference timbre/stereo metrics or reverse-engineer a stem mix graph."""
+    use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
+    if not audio_path.is_file():
+        raise AssetNotFoundError(
+            f"Audio file not found: {audio_path}", path=str(audio_path)
+        )
+    if stems_dir is not None and not stems_dir.is_dir():
+        raise AssetNotFoundError(
+            f"Stems directory not found: {stems_dir}", path=str(stems_dir)
+        )
+    if dry_run:
+        dry_payload: dict[str, Any] = {
+            "dry_run": True,
+            "input": str(audio_path),
+            "stems_dir": str(stems_dir) if stems_dir is not None else None,
+            "output": str(out_path) if out_path is not None else None,
+            "mode": "mix_graph" if stems_dir is not None else "reference_timbre",
+            "would_overwrite": bool(out_path is not None and out_path.exists()),
+        }
+        if use_json:
+            _emit_json(dry_payload)
+            return
+        typer.echo(
+            f"[dry-run] Would reverse-engineer {audio_path} ({dry_payload['mode']})"
+        )
+        return
+
+    if out_path is not None and out_path.exists() and not force:
+        raise FileExistsError(
+            f"Output file already exists: {out_path}. Pass --force to overwrite."
+        )
+
+    from vibewhl.core.buffer import AudioBuffer
+    from vibewhl.core.reverse_engineer import (
+        analyze_reference_timbre,
+        reverse_engineer_mix,
+        stereo_metrics,
+    )
+
+    with _suppress_native_stderr(use_json):
+        ref_buf = AudioBuffer.load_wav(audio_path)
+
+    if stems_dir is not None:
+        stem_files = sorted(stems_dir.glob("*.wav"))
+        if not stem_files:
+            raise AssetNotFoundError(
+                f"No .wav stem files found in {stems_dir}", path=str(stems_dir)
+            )
+        with _suppress_native_stderr(use_json):
+            stems = {p.stem: AudioBuffer.load_wav(p) for p in stem_files}
+        re_res = reverse_engineer_mix(stems, ref_buf)
+        payload: dict[str, Any] = {
+            "input": str(audio_path),
+            "stems_dir": str(stems_dir),
+            "output": str(out_path) if out_path is not None else None,
+            "mode": "mix_graph",
+            "result": re_res.to_dict(),
+        }
+    else:
+        with _suppress_native_stderr(use_json):
+            timbre = analyze_reference_timbre(ref_buf)
+        stereo = stereo_metrics(ref_buf)
+        payload = {
+            "input": str(audio_path),
+            "output": str(out_path) if out_path is not None else None,
+            "mode": "reference_timbre",
+            "timbre": timbre,
+            "stereo": stereo,
+        }
+
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        raw_json = (
+            json.dumps(
+                payload, separators=(",", ":"), default=_json_default, allow_nan=False
+            )
+            if _is_compact(ctx)
+            else json.dumps(payload, indent=2, default=_json_default, allow_nan=False)
+        )
+        out_path.write_text(raw_json + "\n", encoding="utf-8")
+
+    if use_json:
+        _emit_json(payload)
+        return
+    typer.echo(
+        f"Reverse-engineered {audio_path} ({payload['mode']})"
+        + (f" -> {out_path}" if out_path is not None else "")
     )
 
 

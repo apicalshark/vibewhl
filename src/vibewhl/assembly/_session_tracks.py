@@ -3,6 +3,7 @@
 import copy
 import warnings
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -16,6 +17,11 @@ from vibewhl.assembly._session_models import (
 )
 from vibewhl.core.automation import AutomationLane
 from vibewhl.core.buffer import AudioBuffer, PanLaw, PanMode
+from vibewhl.core.errors import (
+    LookupValidationError,
+    ParameterValidationError,
+    TypeValidationError,
+)
 from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.playlist import (
@@ -85,39 +91,32 @@ class _SessionTracksMixin(_SessionMixinHost):
         overwrite: bool = False,
         isolate: bool = True,
     ) -> Track:
-        """Add a Track from a pre-rendered buffer (v1/v2), an instrument, and/or clips.
-
-        Backward compatible: ``add_track(name, audio_buffer)`` is unchanged.
-        An instrument passed positionally (any object with ``render(notes, ...)``)
-        is treated as ``instrument=``. ``pattern=`` wraps a Pattern/notes in a
-        PatternClip at beat 0. At least one source is required.
-        Raises ``ValueError`` if ``name`` already exists unless ``overwrite=True``.
-        """
+        """Add a Track from an AudioBuffer, instrument, pattern, and/or clips (raises on duplicate name unless overwrite=True)."""
         existed = name in self.tracks
         if existed and not overwrite:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Track '{name}' already exists; pass overwrite=True or use replace_track()"
             )
         if audio is not None and not isinstance(audio, AudioBuffer):
             if callable(getattr(audio, "render", None)):
                 if instrument is not None:
-                    raise TypeError(
+                    raise TypeValidationError(
                         "add_track(): pass the instrument either positionally or as instrument="
                     )
                 instrument, audio = audio, None
             else:
-                raise TypeError(
+                raise TypeValidationError(
                     "add_track() audio must be an AudioBuffer or an instrument with render(); "
                     f"got {type(audio).__name__}"
                 )
         if instrument is not None and not callable(getattr(instrument, "render", None)):
-            raise TypeError(
+            raise TypeValidationError(
                 f"add_track() instrument {type(instrument).__name__} has no callable render(notes, ...)"
             )
         clip_list: list[Clip] = list(clips or [])
         for c in clip_list:
             if not isinstance(c, Clip):
-                raise TypeError(
+                raise TypeValidationError(
                     f"add_track() clips must be Clip instances, got {type(c).__name__}"
                 )
         if isolate:
@@ -130,7 +129,7 @@ class _SessionTracksMixin(_SessionMixinHost):
             )
             clip_list.append(PatternClip(pattern=pat, start_beat=0.0))
         if audio is None and instrument is None and not clip_list:
-            raise ValueError(
+            raise ParameterValidationError(
                 "add_track() requires an audio buffer, instrument, pattern, or clips"
             )
         if not existed and name in self.playlist.clips_by_track:
@@ -150,7 +149,7 @@ class _SessionTracksMixin(_SessionMixinHost):
                 abs(float(trim_db)) > 1e-12
                 and abs(float(trim_db) - float(gain_db)) > 1e-12
             ):
-                raise ValueError(
+                raise ParameterValidationError(
                     "add_track() received both 'trim_db' and deprecated 'gain_db' with different values."
                 )
             trim_db = float(gain_db)
@@ -253,7 +252,7 @@ class _SessionTracksMixin(_SessionMixinHost):
     ) -> Track:
         """Replace an existing Track in place and prune stale modulation targets."""
         if name not in self.tracks:
-            raise KeyError(f"Unknown track '{name}'")
+            raise LookupValidationError(f"Unknown track '{name}'")
         return self.add_track(
             name,
             audio,
@@ -288,7 +287,7 @@ class _SessionTracksMixin(_SessionMixinHost):
     def remove_track(self, name: str) -> Track:
         """Remove a Track, its playlist clips, and dependent modulations/sidechains/automation clips."""
         if name not in self.tracks:
-            raise KeyError(f"Unknown track '{name}'")
+            raise LookupValidationError(f"Unknown track '{name}'")
         # Classify routes and AutomationClips before mutating self.tracks so target ownership is exact.
         drop_session = self._routes_matching(
             self.modulations,
@@ -362,14 +361,14 @@ class _SessionTracksMixin(_SessionMixinHost):
     def rename_track(self, old_name: str, new_name: str) -> Track:
         """Rename a Track and cascade the rename across clips, modulations, and sidechains."""
         if old_name not in self.tracks:
-            raise KeyError(f"Unknown track '{old_name}'")
+            raise LookupValidationError(f"Unknown track '{old_name}'")
         new_name = str(new_name).strip()
         if not new_name:
-            raise ValueError("Track name cannot be empty")
+            raise ParameterValidationError("Track name cannot be empty")
         if new_name == old_name:
             return self.tracks[old_name]
         if new_name in self.tracks:
-            raise ValueError(f"Track '{new_name}' already exists")
+            raise ParameterValidationError(f"Track '{new_name}' already exists")
 
         # Resolve modulation and AutomationClip ownership before renaming.
         session_hits = self._routes_matching(
@@ -512,7 +511,7 @@ class _SessionTracksMixin(_SessionMixinHost):
     def add_take_lane(self, track_name: str, lane: Any) -> Any:
         """Attach a ``TakeLane`` to ``track_name`` on this session's playlist."""
         if track_name not in self.tracks:
-            raise KeyError(f"Track '{track_name}' not found.")
+            raise LookupValidationError(f"Track '{track_name}' not found.")
         return self.playlist.add_take_lane(track_name, lane)
 
     def add_clip(
@@ -534,7 +533,7 @@ class _SessionTracksMixin(_SessionMixinHost):
             track_name, clip, track, method_name="Session.add_clip"
         )
         if resolved_track not in self.tracks:
-            raise KeyError(
+            raise LookupValidationError(
                 f"Unknown track '{resolved_track}'. Add it with add_track() first."
             )
         if isolate:
@@ -544,7 +543,7 @@ class _SessionTracksMixin(_SessionMixinHost):
     def remove_clip(self, track_name: str, clip: Clip | int) -> Clip:
         """Remove a clip (object or index) from a track's canonical Playlist lane."""
         if track_name not in self.tracks:
-            raise KeyError(f"Unknown track '{track_name}'")
+            raise LookupValidationError(f"Unknown track '{track_name}'")
         return self.playlist.remove_clip(track_name, clip)
 
     def place_pattern(
@@ -572,7 +571,7 @@ class _SessionTracksMixin(_SessionMixinHost):
                 lane_to_track = {str(name): str(name) for name in tracks}
         else:
             if not tracks or isinstance(tracks, Mapping):
-                raise ValueError(
+                raise ParameterValidationError(
                     "place_pattern() requires tracks=[...] for a single-track Pattern"
                 )
             lane_to_track = {str(name): str(name) for name in tracks}
@@ -580,7 +579,9 @@ class _SessionTracksMixin(_SessionMixinHost):
         placed: list[PatternClip] = []
         for lane_name, target_track in lane_to_track.items():
             if target_track not in self.tracks:
-                raise KeyError(f"Unknown Track '{target_track}' in place_pattern()")
+                raise LookupValidationError(
+                    f"Unknown Track '{target_track}' in place_pattern()"
+                )
             clip = PatternClip(
                 pattern=pattern,
                 start_beat=float(start_beat),
@@ -624,19 +625,18 @@ class _SessionTracksMixin(_SessionMixinHost):
         total_beats: float | None = None,
         clip_controllers: bool = False,
     ) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
-        """Resolve post-MIDI-FX note, CC, and pitch-bend events for ``track``.
-
-        Caches per ``(track.name, total_beats, clip_controllers)`` when
-        ``self._render_midi_cache`` is active.
-        """
+        """Resolve post-MIDI-FX note, CC, and pitch-bend events for ``track``."""
         limit = float(
             total_beats if total_beats is not None else tl.bars_to_beats(self.bars)
         )
         clip_ctrl = bool(clip_controllers)
         cache = getattr(self, "_render_midi_cache", None)
+        cache_lock = getattr(self, "_render_midi_cache_lock", None) or nullcontext()
         cache_key = (track.name, round(limit, 9), clip_ctrl)
-        if cache is not None and cache_key in cache:
-            return cache[cache_key]
+        if cache is not None:
+            with cache_lock:
+                if (hit := cache.get(cache_key)) is not None:
+                    return hit
 
         sections = self.playlist.sections
         notes: list[NoteEvent] = []
@@ -688,7 +688,8 @@ class _SessionTracksMixin(_SessionMixinHost):
                 pitch_bends = [e for e in pitch_bends if float(e.beat) < limit]
         result = (notes, cc_events, pitch_bends)
         if cache is not None:
-            cache[cache_key] = result
+            with cache_lock:
+                cache[cache_key] = result
         return result
 
     def _assemble_track_source(
@@ -729,7 +730,7 @@ class _SessionTracksMixin(_SessionMixinHost):
             for c in pattern_clips
         ):
             if track.instrument is None:
-                raise ValueError(
+                raise ParameterValidationError(
                     f"Track '{track.name}' has PatternClips but no instrument; "
                     "pass instrument= to add_track()/add_instrument_track()"
                 )

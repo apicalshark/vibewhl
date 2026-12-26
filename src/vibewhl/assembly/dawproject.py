@@ -20,6 +20,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+import numpy as np
 from pedalboard import (
     Compressor as PbCompressor,
 )
@@ -1205,6 +1206,8 @@ def _safe_media_token(name: str) -> str:
 def _serialize_sidecar_instruments(
     session: Session,
     media_entries: list[tuple[str, AudioBuffer]],
+    *,
+    report: InterchangeReport | None = None,
 ) -> dict[str, Any]:
     """Serialize all track instruments into v3 sidecar presets, externalizing raw AudioBuffers."""
     from vibewhl.core.presets import preset_from_instrument
@@ -1248,9 +1251,63 @@ def _serialize_sidecar_instruments(
                     if hasattr(inst, "_source_ref"):
                         restores.append((inst, "_source_ref", inst._source_ref))
                         inst._source_ref = rel_path
+                elif hasattr(inst, "_preset_state"):
+                    # Externalize custom in-memory audio buffers on sample-bearing studio instruments
+                    for attr_name in ("_source", "_sample", "_buf"):
+                        arr = getattr(inst, attr_name, None)
+                        if isinstance(arr, np.ndarray) and arr.size > 0:
+                            arr2d = (
+                                np.vstack([arr, arr]) if arr.ndim == 1 else arr[:2]
+                            ).astype(np.float32, copy=False)
+                            rel_path = (
+                                f"{_VIBEWHL_MEDIA_PREFIX}inst_{idx}_{safe_t}_src.wav"
+                            )
+                            media_entries.append(
+                                (rel_path, AudioBuffer(arr2d, sample_rate=SAMPLE_RATE))
+                            )
+                            prev_ref = getattr(inst, "_source_ref", None)
+                            restores.append((inst, "_source_ref", prev_ref))
+                            inst._source_ref = rel_path
+                            break
+                    else:
+                        for list_attr in ("_pool", "_layers"):
+                            items = getattr(inst, list_attr, None)
+                            if (
+                                isinstance(items, (list, tuple))
+                                and items
+                                and all(
+                                    isinstance(x, np.ndarray) and x.size > 0
+                                    for x in items
+                                )
+                            ):
+                                rel_paths: list[str] = []
+                                for li, item_arr in enumerate(items):
+                                    arr2d = (
+                                        np.vstack([item_arr, item_arr])
+                                        if item_arr.ndim == 1
+                                        else item_arr[:2]
+                                    ).astype(np.float32, copy=False)
+                                    rel_p = f"{_VIBEWHL_MEDIA_PREFIX}inst_{idx}_{safe_t}_src_{li}.wav"
+                                    media_entries.append(
+                                        (
+                                            rel_p,
+                                            AudioBuffer(arr2d, sample_rate=SAMPLE_RATE),
+                                        )
+                                    )
+                                    rel_paths.append(rel_p)
+                                prev_refs = getattr(inst, "_source_refs", None)
+                                restores.append((inst, "_source_refs", prev_refs))
+                                inst._source_refs = rel_paths
+                                break
             preset = preset_from_instrument(inst, name=f"track_{t_name}_inst")
             out[t_name] = preset.model_dump(mode="json")
-        except (ValueError, TypeError, KeyError, RuntimeError):
+        except (ValueError, TypeError, KeyError, RuntimeError) as exc:
+            if report is not None:
+                report.add_dropped(
+                    "instrument",
+                    t_name,
+                    f"Failed to serialize track instrument '{type(inst).__name__}' to sidecar: {exc}",
+                )
             continue
         finally:
             for obj, attr, prev_val in restores:
@@ -1449,10 +1506,12 @@ def _build_vibewhl_sidecar_bundle(
             },
         },
         "fx_racks": _serialize_sidecar_fx_racks(session, report=report),
-        "instruments": _serialize_sidecar_instruments(session, media_entries),
+        "instruments": _serialize_sidecar_instruments(
+            session, media_entries, report=report
+        ),
         "drum_kit_multi_out": _serialize_sidecar_drum_kit_multi_out(session),
-        "midi_fx": _serialize_sidecar_midi_fx(session),
-        "audio_clips": _serialize_sidecar_audio_clips(session),
+        "midi_fx": _serialize_sidecar_midi_fx(session, report=report),
+        "audio_clips": _serialize_sidecar_audio_clips(session, report=report),
         "link_groups": [
             {
                 "name": str(lg.name),
@@ -1519,7 +1578,11 @@ def _deserialize_sidecar_automation_lane(data: Mapping[str, Any]) -> Any:
     )
 
 
-def _serialize_sidecar_audio_clips(session: Session) -> dict[str, list[dict[str, Any]]]:
+def _serialize_sidecar_audio_clips(
+    session: Session,
+    *,
+    report: InterchangeReport | None = None,
+) -> dict[str, list[dict[str, Any]]]:
     """Serialize Wave 1-4 AudioClip extensions (pitch_map, fx, envelopes, gain/pan/fade_curve)."""
     from vibewhl.fx.chain import FXChain
     from vibewhl.fx.presets import preset_from_fx_chain
@@ -1546,8 +1609,13 @@ def _serialize_sidecar_audio_clips(session: Session) -> dict[str, list[dict[str,
                     entry["fx"] = preset_from_fx_chain(
                         clip.fx, name=f"{t_name}_clip_{audio_idx}_fx"
                     ).model_dump(mode="json")
-                except (ValueError, TypeError, KeyError, RuntimeError):
-                    pass
+                except (ValueError, TypeError, KeyError, RuntimeError) as exc:
+                    if report is not None:
+                        report.add_dropped(
+                            "audio_clip",
+                            f"{t_name}_clip_{audio_idx}_fx",
+                            f"Failed to serialize AudioClip FX chain to sidecar: {exc}",
+                        )
             if clip.gain_envelope is not None:
                 entry["gain_envelope"] = _serialize_sidecar_automation_lane(
                     clip.gain_envelope
@@ -1578,7 +1646,11 @@ def _serialize_sidecar_audio_clips(session: Session) -> dict[str, list[dict[str,
     return out
 
 
-def _serialize_sidecar_midi_fx(session: Session) -> dict[str, Any]:
+def _serialize_sidecar_midi_fx(
+    session: Session,
+    *,
+    report: InterchangeReport | None = None,
+) -> dict[str, Any]:
     """Serialize track-level and pattern-clip-level MidiFXChain or MidiFXRack specs for sidecar round-trip."""
     from vibewhl.core.midi_fx_rack import MidiFXRack
     from vibewhl.core.presets import _midi_fx_chain_to_specs
@@ -1606,8 +1678,13 @@ def _serialize_sidecar_midi_fx(session: Session) -> dict[str, Any]:
                 encoded = _encode_mfx(trk.midi_fx, f"{t_name}_midi_fx")
                 if encoded is not None:
                     track_chains[t_name] = encoded
-            except Exception:  # noqa: BLE001, S110 - skip custom non-serializable callables
-                pass
+            except (ValueError, TypeError, KeyError, RuntimeError) as exc:
+                if report is not None:
+                    report.add_dropped(
+                        "midi_fx",
+                        f"{t_name}_midi_fx",
+                        f"Failed to serialize track MIDI FX chain to sidecar: {exc}",
+                    )
         c_entries: list[dict[str, Any]] = []
         for c_idx, clip in enumerate(session._merged_clips(trk)):
             if (
@@ -1627,8 +1704,13 @@ def _serialize_sidecar_midi_fx(session: Session) -> dict[str, Any]:
                                 **encoded,
                             }
                         )
-                except Exception:  # noqa: BLE001, S110 - skip custom non-serializable callables
-                    pass
+                except (ValueError, TypeError, KeyError, RuntimeError) as exc:
+                    if report is not None:
+                        report.add_dropped(
+                            "midi_fx",
+                            f"{t_name}_clip_{c_idx}_midi_fx",
+                            f"Failed to serialize clip MIDI FX chain to sidecar: {exc}",
+                        )
         if c_entries:
             clip_chains[t_name] = c_entries
     return {"tracks": track_chains, "clips": clip_chains}

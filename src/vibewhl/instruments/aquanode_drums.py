@@ -9,12 +9,18 @@ RawDataSynth, SlicerSynth, and PhraseMakerSynth.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.dsp import _rbj_lowpass_sos
+from vibewhl.core.dsp import (
+    _rbj_lowpass_sos,
+    apply_onset_micro_ramp,
+    oversampled_saturate,
+    polyblep_square_os,
+)
 from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments.aquanode_synths import (
@@ -112,7 +118,17 @@ def _synth_drum_hit(
             * (0.45 if k in ("snap_kick", "kick_909") else 0.2)
             * rng.standard_normal(n_samples)
         )
-        return np.tanh((body + click) * (1.2 + 0.8 * tone))
+        drv = np.float32(1.2 + 0.8 * tone)
+        raw = oversampled_saturate(
+            body + click,
+            lambda s: np.tanh(s * drv),
+            oversample=4,
+            sample_rate=SAMPLE_RATE,
+            linear_threshold=0.05,
+        )
+        return apply_onset_micro_ramp(raw, ramp_ms=0.8, sample_rate=SAMPLE_RATE).astype(
+            np.float64
+        )
     if k in ("snare", "sd", "snare_808", "snare_909"):
         tau_a = 0.16 * decay_scale
         body = (
@@ -124,7 +140,16 @@ def _synth_drum_hit(
             rng.standard_normal(n_samples),
             axis=0,
         )
-        return np.tanh((body * 0.65 + noise * np.exp(-t / tau_a) * 0.75) * 1.2)
+        raw = oversampled_saturate(
+            body * 0.65 + noise * np.exp(-t / tau_a) * 0.75,
+            lambda s: np.tanh(s * np.float32(1.2)),
+            oversample=4,
+            sample_rate=SAMPLE_RATE,
+            linear_threshold=0.05,
+        )
+        return apply_onset_micro_ramp(raw, ramp_ms=0.8, sample_rate=SAMPLE_RATE).astype(
+            np.float64
+        )
     if k in ("clap", "cp", "snappy_clap"):
         # Multi-burst handclap envelope (3 micro-bursts + tail)
         env = np.exp(-t / (0.14 * decay_scale))
@@ -139,38 +164,65 @@ def _synth_drum_hit(
             rng.standard_normal(n_samples),
             axis=0,
         )
-        return np.tanh(noise * (0.55 * burst + 0.55 * env) * 1.6)
+        raw = oversampled_saturate(
+            noise * (0.55 * burst + 0.55 * env),
+            lambda s: np.tanh(s * np.float32(1.6)),
+            oversample=4,
+            sample_rate=SAMPLE_RATE,
+            linear_threshold=0.05,
+        )
+        return apply_onset_micro_ramp(raw, ramp_ms=0.8, sample_rate=SAMPLE_RATE).astype(
+            np.float64
+        )
     if k in ("hats", "ch", "oh", "snip_hats", "cymbal", "ride", "crash"):
-        # 6 inharmonic metallic square oscillators + highpass
+        # 6 inharmonic metallic band-limited square oscillators + highpass
         ratios = (1.0, 1.342, 1.618, 2.053, 2.571, 3.194)
         metal = np.zeros(n_samples, dtype=np.float64)
         base_f = 320.0 * pitch_scale
         for r in ratios:
-            metal += np.sign(np.sin(2.0 * np.pi * base_f * r * t))
+            metal += polyblep_square_os(
+                base_f * r, n_samples, oversample=4, sample_rate=SAMPLE_RATE
+            ).astype(np.float64)
         metal = _sosfilt(
             _biquad_highpass_sos(5200.0 + 2500.0 * tone, 0.8), metal / 6.0, axis=0
         )
         tau = (0.045 if k in ("ch", "hats", "snip_hats") else 0.35) * decay_scale
-        return metal * np.exp(-t / tau) * 0.9
+        return apply_onset_micro_ramp(
+            metal * np.exp(-t / tau) * 0.9, ramp_ms=0.8, sample_rate=SAMPLE_RATE
+        ).astype(np.float64)
     if k in ("rim", "clack", "clave", "cowbell", "cb"):
         f_a = (540.0 if k in ("cowbell", "cb") else 1650.0) * pitch_scale
         f_b = (800.0 if k in ("cowbell", "cb") else 2480.0) * pitch_scale
-        sig = np.sign(np.sin(2.0 * np.pi * f_a * t)) + 0.7 * np.sign(
-            np.sin(2.0 * np.pi * f_b * t)
-        )
+        sig = polyblep_square_os(
+            f_a, n_samples, oversample=4, sample_rate=SAMPLE_RATE
+        ).astype(np.float64) + 0.7 * polyblep_square_os(
+            f_b, n_samples, oversample=4, sample_rate=SAMPLE_RATE
+        ).astype(np.float64)
         sig = _sosfilt(_biquad_bandpass_sos(f_a * 1.3, 2.2), sig, axis=0)
-        return sig * np.exp(-t / (0.08 * decay_scale)) * 0.75
+        return apply_onset_micro_ramp(
+            sig * np.exp(-t / (0.08 * decay_scale)) * 0.75,
+            ramp_ms=0.8,
+            sample_rate=SAMPLE_RATE,
+        ).astype(np.float64)
     if k in ("tom", "lt", "mt", "ht", "conga", "modal_drum"):
         f0 = (120.0 if k == "lt" else 170.0 if k == "mt" else 235.0) * pitch_scale
         freq_t = f0 * (1.0 + 0.45 * np.exp(-t / 0.025))
         ph = 2.0 * np.pi * np.cumsum(freq_t) / float(SAMPLE_RATE)
         sig = np.sin(ph) + 0.25 * np.sin(1.59 * ph) + 0.14 * np.sin(2.14 * ph)
-        return sig * np.exp(-t / (0.22 * decay_scale)) * 0.85
+        return apply_onset_micro_ramp(
+            sig * np.exp(-t / (0.22 * decay_scale)) * 0.85,
+            ramp_ms=0.8,
+            sample_rate=SAMPLE_RATE,
+        ).astype(np.float64)
     # Fallback maraca/shaker
     noise = _sosfilt(
         _biquad_highpass_sos(4200.0, 0.9), rng.standard_normal(n_samples), axis=0
     )
-    return noise * np.exp(-t / (0.05 * decay_scale)) * 0.7
+    return apply_onset_micro_ramp(
+        noise * np.exp(-t / (0.05 * decay_scale)) * 0.7,
+        ramp_ms=0.8,
+        sample_rate=SAMPLE_RATE,
+    ).astype(np.float64)
 
 
 # ------------------------------------------------------------------ 1. Acid303Synth
@@ -239,6 +291,8 @@ class Acid303Synth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -251,7 +305,7 @@ class Acid303Synth(_AquanodeBaseSynth):
         ordered = sorted(notes, key=lambda n: (n.start_beat, n.pitch))
         prev_freq: float | None = None
         for note, s0, gate, n_len, freq in _render_note_spans(
-            ordered, tl, total, self._default_release_s
+            ordered, tl, total, self._default_release_s, tuning=tuning
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             if prev_freq is not None and self.slide_ms > 1.0:
@@ -339,7 +393,19 @@ DRUM808_VOICES: tuple[str, ...] = (
 )
 
 
-class Drum808Synth(_AquanodeBaseSynth):
+class _UnpitchedStudioDrumBase(_AquanodeBaseSynth):
+    """Base for unpitched pad-mapped drum machines declaring pitch_bends/tuning opt-out."""
+
+    def render_capabilities(self) -> dict[str, bool]:
+        return {
+            "cc_events": True,
+            "pitch_bends": False,
+            "param_automation": True,
+            "tuning": False,
+        }
+
+
+class Drum808Synth(_UnpitchedStudioDrumBase):
     """16 classic analog-modeled TR-808 drum voices mapped across MIDI notes."""
 
     def __init__(
@@ -376,6 +442,8 @@ class Drum808Synth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -430,7 +498,7 @@ DRUM909_VOICES: tuple[str, ...] = (
 )
 
 
-class Drum909Synth(_AquanodeBaseSynth):
+class Drum909Synth(_UnpitchedStudioDrumBase):
     """16 classic hybrid TR-909 drum voices mapped across MIDI notes."""
 
     def __init__(
@@ -467,6 +535,8 @@ class Drum909Synth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -514,7 +584,7 @@ AQUA_DRUMKIT_ENGINES: tuple[str, ...] = (
 )
 
 
-class AquaDrumkitSynth(_AquanodeBaseSynth):
+class AquaDrumkitSynth(_UnpitchedStudioDrumBase):
     """9-engine synthesized drumkit (`kick`, `snap_kick`, `snare`, `clap`, `snappy_clap`, `clack`, `hats`, `snip_hats`, `modal_drum`)."""
 
     def __init__(
@@ -561,6 +631,8 @@ class AquaDrumkitSynth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -596,7 +668,7 @@ class AquaDrumkitSynth(_AquanodeBaseSynth):
 # ------------------------------------------------------------------ 5. CoveGrooveSynth
 
 
-class CoveGrooveSynth(_AquanodeBaseSynth):
+class CoveGrooveSynth(_UnpitchedStudioDrumBase):
     """Hardgroove 8-lane procedural drum loop generator synced to tempo & seed."""
 
     def __init__(
@@ -641,6 +713,8 @@ class CoveGrooveSynth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -692,14 +766,21 @@ class CoveGrooveSynth(_AquanodeBaseSynth):
                         pan=pan,
                     )
             step_idx += 1
-        out = np.tanh(out * self.drive).astype(np.float32)
+        drv_g = np.float32(self.drive)
+        out = oversampled_saturate(
+            out,
+            lambda s: np.tanh(s * drv_g),
+            oversample=4,
+            sample_rate=SAMPLE_RATE,
+            linear_threshold=0.05,
+        ).astype(np.float32)
         return self._finalize(out, cc_events, tl, total)
 
 
 # ------------------------------------------------------------------ 6. DrumResynthesizerSynth
 
 
-class DrumResynthesizerSynth(_AquanodeBaseSynth):
+class DrumResynthesizerSynth(_UnpitchedStudioDrumBase):
     """Transient + sinusoidal partials + shaped noise drum resynthesis engine."""
 
     def __init__(
@@ -759,6 +840,8 @@ class DrumResynthesizerSynth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -770,7 +853,7 @@ class DrumResynthesizerSynth(_AquanodeBaseSynth):
         )
         rng = np.random.default_rng(self.seed)
         for note, s0, _gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.decay_s
+            notes, tl, total, self.decay_s, tuning=tuning
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             # 1. Transient click
@@ -790,11 +873,18 @@ class DrumResynthesizerSynth(_AquanodeBaseSynth):
             noise = _sosfilt(
                 _biquad_bandpass_sos(2400.0, 1.2), rng.standard_normal(n_len), axis=0
             ) * np.exp(-t / (self.decay_s * 0.8))
-            sig = np.tanh(
+            sig = oversampled_saturate(
                 trans * 0.5
                 + body * self.body_level * 0.65
-                + noise * self.noise_level * 0.55
+                + noise * self.noise_level * 0.55,
+                np.tanh,
+                oversample=4,
+                sample_rate=SAMPLE_RATE,
+                linear_threshold=0.05,
             )
+            sig = apply_onset_micro_ramp(
+                sig, ramp_ms=0.8, sample_rate=SAMPLE_RATE
+            ).astype(np.float64)
             vel = float(note.velocity) / 127.0
             _mix_voice(
                 out, (sig * vel * 0.42 * self.output_gain).astype(np.float32), s0
@@ -805,7 +895,7 @@ class DrumResynthesizerSynth(_AquanodeBaseSynth):
 # ------------------------------------------------------------------ 7. DrumMorpherSynth
 
 
-class DrumMorpherSynth(_AquanodeBaseSynth):
+class DrumMorpherSynth(_UnpitchedStudioDrumBase):
     """4-corner XY cepstral/spectral drum morphing between kick, snare, clap, and hat archetypes."""
 
     def __init__(
@@ -853,6 +943,8 @@ class DrumMorpherSynth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -961,6 +1053,8 @@ class GrainFreezeSynth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -980,7 +1074,7 @@ class GrainFreezeSynth(_AquanodeBaseSynth):
         mag_l, mag_r = np.abs(frame_l), np.abs(frame_r)
         hop = max(64, n_fft // 4)
         for note, s0, gate, n_len, _freq in _render_note_spans(
-            notes, tl, total, self.release_s
+            notes, tl, total, self.release_s, tuning=tuning
         ):
             buf = np.zeros((2, n_len + n_fft), dtype=np.float64)
             pos = 0
@@ -1098,6 +1192,8 @@ class GranulateSynth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -1114,7 +1210,7 @@ class GranulateSynth(_AquanodeBaseSynth):
         win = np.hanning(g_len).astype(np.float64)
         hop = max(32, int(float(SAMPLE_RATE) / self.density_hz))
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self._default_release_s
+            notes, tl, total, self._default_release_s, tuning=tuning
         ):
             ratio_base = freq / 261.625565
             env = _adsr(n_len, gate, 0.03, 0.15, 0.85, self._default_release_s)
@@ -1211,6 +1307,8 @@ class FrequencyDrawerSynth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -1223,7 +1321,7 @@ class FrequencyDrawerSynth(_AquanodeBaseSynth):
         n_bins, n_cols = self.canvas.shape
         freqs = np.geomspace(self.min_hz, self.max_hz, n_bins)
         for note, s0, gate, n_len, note_freq in _render_note_spans(
-            notes, tl, total, self._default_release_s
+            notes, tl, total, self._default_release_s, tuning=tuning
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             col_pos = np.linspace(0.0, max(0.0, float(n_cols - 1)), n_len)
@@ -1337,6 +1435,8 @@ class SampleFoundrySynth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         if self.warp_mode == "freeze":
             return GrainFreezeSynth(
@@ -1374,7 +1474,7 @@ class SampleFoundrySynth(_AquanodeBaseSynth):
         src = self._source
         src_n = src.shape[1]
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self._default_release_s
+            notes, tl, total, self._default_release_s, tuning=tuning
         ):
             ratio = freq / 261.625565
             env = _adsr(n_len, gate, 0.008, 0.1, 0.9, self._default_release_s)
@@ -1501,6 +1601,8 @@ class MultipartSamplerSynth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -1512,7 +1614,7 @@ class MultipartSamplerSynth(_AquanodeBaseSynth):
         )
         n_layers = len(self._layers)
         for idx, (note, s0, gate, n_len, freq) in enumerate(
-            _render_note_spans(notes, tl, total, self._default_release_s)
+            _render_note_spans(notes, tl, total, self._default_release_s, tuning=tuning)
         ):
             vel = float(note.velocity) / 127.0
             layer_idx = (
@@ -1591,6 +1693,8 @@ class RawDataSynth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -1605,7 +1709,7 @@ class RawDataSynth(_AquanodeBaseSynth):
         ) / 127.5
         m = wave.size
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s
+            notes, tl, total, self.release_s, tuning=tuning
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             idx = np.floor(np.remainder(freq * t * 0.25, 1.0) * m).astype(np.int64) % m
@@ -1686,6 +1790,8 @@ class SlicerSynth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -1698,7 +1804,7 @@ class SlicerSynth(_AquanodeBaseSynth):
         src = self._source
         slice_len = max(64, src.shape[1] // self.num_slices)
         for note, s0, gate, n_len, _freq in _render_note_spans(
-            notes, tl, total, self._default_release_s
+            notes, tl, total, self._default_release_s, tuning=tuning
         ):
             sl_idx = int(note.pitch) % self.num_slices
             sl = src[:, sl_idx * slice_len : (sl_idx + 1) * slice_len].copy()
@@ -1789,6 +1895,8 @@ class PhraseMakerSynth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -1807,7 +1915,7 @@ class PhraseMakerSynth(_AquanodeBaseSynth):
         win[:xf_n] = np.linspace(0.0, 1.0, xf_n)
         win[-xf_n:] = np.linspace(1.0, 0.0, xf_n)
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self._default_release_s
+            notes, tl, total, self._default_release_s, tuning=tuning
         ):
             ratio = freq / 261.625565
             voice = np.zeros((2, n_len), dtype=np.float64)

@@ -402,7 +402,8 @@ def test_global_json_works_for_subcommands() -> None:
     res = runner.invoke(app, ["--json", "genres"])
     assert res.exit_code == 0, res.output
     data = json.loads(res.stdout)
-    assert "orchestral" in data
+    assert data["ok"] is True
+    assert "orchestral" in data["items"]
 
     res_doc = runner.invoke(app, ["--json", "doctor"])
     assert res_doc.exit_code == 0, res_doc.output

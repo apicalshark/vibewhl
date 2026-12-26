@@ -6,13 +6,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from vibewhl.core.errors import LookupValidationError, ParameterValidationError
+from vibewhl.core.midi_fx_rack import MidiFXRack
 from vibewhl.core.presets import (
     MidiFXStageSpec,
     Preset,
     _build_midi_fx_chain_from_specs,
     _midi_fx_chain_to_specs,
+    build_midi_fx_rack_from_preset,
     load_preset,
     preset_from_instrument,
+    preset_from_midi_fx_rack,
     save_preset,
 )
 from vibewhl.fx.presets import build_fx_chain_from_preset, fx_chain_to_specs
@@ -61,11 +64,18 @@ class _SessionStripsMixin(_SessionMixinHost):
                 track.instrument, name=f"{track_name}_instrument"
             ).model_dump()
 
-        midi_fx_specs = (
-            _midi_fx_chain_to_specs(track.midi_fx)
-            if track.midi_fx is not None and len(track.midi_fx) > 0
-            else []
-        )
+        midi_fx_rack_dict: dict[str, Any] | None = None
+        if isinstance(track.midi_fx, MidiFXRack):
+            midi_fx_rack_dict = preset_from_midi_fx_rack(
+                track.midi_fx, name=track.midi_fx.name or f"{track_name}_midi_fx_rack"
+            ).model_dump()
+            midi_fx_specs = []
+        else:
+            midi_fx_specs = (
+                _midi_fx_chain_to_specs(track.midi_fx)
+                if track.midi_fx is not None and len(track.midi_fx) > 0
+                else []
+            )
         fx_specs = fx_chain_to_specs(track.fx) if track.fx is not None else []
         sends_map: dict[str, Any] = {}
         raw_sends = track.sends
@@ -97,6 +107,7 @@ class _SessionStripsMixin(_SessionMixinHost):
             else 0,
             params={
                 "instrument_preset": inst_dict,
+                "midi_fx_rack_preset": midi_fx_rack_dict,
                 "trim_db": float(track.trim_db),
                 "fader_db": float(track.fader_db),
                 "pan": float(track.pan),
@@ -139,7 +150,10 @@ class _SessionStripsMixin(_SessionMixinHost):
                 allow_external_paths=allow_external_paths,
             )
         if replace_midi_fx:
-            if preset.midi_fx:
+            if isinstance(raw.get("midi_fx_rack_preset"), dict):
+                rack_p = Preset.model_validate(raw["midi_fx_rack_preset"])
+                track.midi_fx = build_midi_fx_rack_from_preset(rack_p)
+            elif preset.midi_fx:
                 specs = [
                     s
                     if isinstance(s, MidiFXStageSpec)

@@ -500,7 +500,7 @@ def test_rank1_15_session_deepcopy_isolates_mix_snapshots() -> None:
 
 
 def test_rank1_16_17_midi_fx_rack_serialization_and_freeze_version() -> None:
-    assert FREEZE_CACHE_VERSION == 5
+    assert FREEZE_CACHE_VERSION == 6
     rack = MidiFXRack(name="split_rack")
     rack.add_chain(
         "low", MidiFXChain().arpeggiator(rate_beats=0.5), low_note=0, high_note=59

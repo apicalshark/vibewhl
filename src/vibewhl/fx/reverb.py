@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import warnings
 from functools import lru_cache
 from pathlib import Path
@@ -12,7 +11,10 @@ import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import (
+    apply_tail_fade_out,
+    estimate_delay_tail_sec,
     oversampled_process,
+    resolve_tail_samples,
     safe_lfilter,
     safe_sosfilt,
     safe_sosfiltfilt,
@@ -387,12 +389,8 @@ def _validate_tail_sec(tail_sec: float | None) -> float | None:
 
 
 def _apply_tail_fade_out(arr: np.ndarray, fade_ms: float = _TAIL_FADE_MS) -> np.ndarray:
-    """Apply a short cosine fade-out at the end of a ``(2, N)`` array in-place."""
-    fade_len = min(round(fade_ms * 0.001 * SAMPLE_RATE), arr.shape[1])
-    if fade_len > 1:
-        t = np.linspace(0.0, np.pi * 0.5, fade_len, dtype=arr.dtype)
-        arr[:, -fade_len:] *= np.cos(t)
-    return arr
+    """Apply a short raised-cosine fade-out reaching 0.0 at the end of a ``(2, N)`` array."""
+    return apply_tail_fade_out(arr, fade_ms=fade_ms, sample_rate=SAMPLE_RATE)
 
 
 def _estimate_delay_tail_sec(
@@ -402,14 +400,7 @@ def _estimate_delay_tail_sec(
     max_sec: float = _MAX_AUTO_TAIL_SEC,
 ) -> float:
     """Estimate bounded deterministic -60 dB decay tail for a feedback delay."""
-    d = max(0.0, float(delay_seconds))
-    if d <= 0.0:
-        return 0.0
-    fb = float(np.clip(feedback, 0.0, 0.99))
-    if fb <= 1e-6:
-        return min(max_sec, d)
-    repeats = math.ceil(-3.0 / math.log10(fb))
-    return min(max_sec, max(d, repeats * d))
+    return estimate_delay_tail_sec(delay_seconds, feedback, max_sec=max_sec)
 
 
 def _resolve_tail_samples(
@@ -421,18 +412,15 @@ def _resolve_tail_samples(
     is_iir: bool = False,
 ) -> tuple[int, bool]:
     """Return ``(out_len, apply_fade)`` for a time-based FX processor."""
-    validated_tail = _validate_tail_sec(tail_sec)
-    nat = max(0, int(natural_tail_samples))
-    if validated_tail is not None:
-        tail_samps = round(validated_tail * SAMPLE_RATE)
-        if is_iir:
-            return n + tail_samps, tail_samps > 0
-        full_len = n + nat
-        out_len = min(full_len, n + tail_samps)
-        return out_len, (tail_samps > 0 and out_len < full_len)
-    if preserve_tail:
-        return n + nat, (is_iir and nat > 0)
-    return n, False
+    return resolve_tail_samples(
+        n,
+        natural_tail_samples=natural_tail_samples,
+        preserve_tail=preserve_tail,
+        tail_sec=tail_sec,
+        is_iir=is_iir,
+        sample_rate=SAMPLE_RATE,
+        max_tail_sec=_MAX_AUTO_TAIL_SEC,
+    )
 
 
 def _apply_ir(
@@ -463,16 +451,13 @@ def _apply_ir(
         return np.zeros((2, n), dtype=np.float32)
 
     full_len = n + m - 1
-    if validated_tail is not None:
-        tail_samples = round(validated_tail * SAMPLE_RATE)
-        out_len = min(full_len, n + tail_samples)
-        apply_fade = tail_samples > 0 and out_len < full_len
-    elif preserve_tail:
-        out_len = full_len
-        apply_fade = False
-    else:
-        out_len = n
-        apply_fade = False
+    out_len, apply_fade = _resolve_tail_samples(
+        n,
+        natural_tail_samples=max(0, m - 1),
+        preserve_tail=preserve_tail,
+        tail_sec=validated_tail,
+        is_iir=False,
+    )
 
     n_fft = next_fast_len(full_len, real=True)
     x_spec = rfft(buf.data, n=n_fft, axis=1)
@@ -505,15 +490,7 @@ def _apply_ir(
         wet_arr = safe_sosfilt(sos_lp, wet_arr, axis=1).astype(np.float32)
 
     if apply_fade:
-        fade_len = min(round(0.015 * SAMPLE_RATE), out_len - n)
-        if fade_len == 1:
-            wet_arr[:, -1] = 0.0
-        elif fade_len > 1:
-            fade = 0.5 * (
-                1.0 + np.cos(np.pi * np.linspace(0.0, 1.0, fade_len, dtype=np.float64))
-            )
-            fade[-1] = 0.0
-            wet_arr[:, -fade_len:] *= fade.astype(np.float32)[np.newaxis, :]
+        wet_arr = _apply_tail_fade_out(wet_arr, fade_ms=_TAIL_FADE_MS)
     return wet_arr
 
 

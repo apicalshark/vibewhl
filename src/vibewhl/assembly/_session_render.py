@@ -8,7 +8,12 @@ from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import numpy as np
 
-from vibewhl.assembly._render_plan import TailMode, resolve_render_plan
+from vibewhl.assembly._render_plan import (
+    _UNSET_MIX_SUBTYPE,
+    TailMode,
+    resolve_mix_subtype_alias,
+    resolve_render_plan,
+)
 from vibewhl.assembly._session_models import (
     _DEFAULT_MASTER_BUS,
     MixVariant,
@@ -250,7 +255,7 @@ class _SessionRenderMixin(_SessionMixinHost):
         m4a_bitrate: str = "320k",
         m4a_codec: str = "aac",
         m4a_max_peak_dbfs: float | None = None,
-        mix_subtype: str = "PCM_24",
+        mix_subtype: str = _UNSET_MIX_SUBTYPE,
         stem_subtype: str = "PCM_24",
         wav_subtype: str | None = None,
         dither: DitherMode = "auto",
@@ -295,6 +300,7 @@ class _SessionRenderMixin(_SessionMixinHost):
         Outputs are staged in a temporary directory and atomically ``os.replace``-d
         into place with rollback on failure.
         """
+        mix_subtype = resolve_mix_subtype_alias(mix_subtype, wav_subtype, stacklevel=2)
         progress_lock = threading.Lock()
         total_stages = 5 if variants else 4
 
@@ -343,7 +349,6 @@ class _SessionRenderMixin(_SessionMixinHost):
                 m4a_max_peak_dbfs=m4a_max_peak_dbfs,
                 mix_subtype=mix_subtype,
                 stem_subtype=stem_subtype,
-                wav_subtype=wav_subtype,
                 dither=dither,
                 clip_guard=clip_guard,
                 exports=exports,
@@ -376,7 +381,6 @@ class _SessionRenderMixin(_SessionMixinHost):
             save_bus_stems=save_bus_stems,
             mix_subtype=mix_subtype,
             stem_subtype=stem_subtype,
-            wav_subtype=wav_subtype,
             dither=dither,
             clip_guard=clip_guard,
             preserve_tail=preserve_tail,
@@ -695,7 +699,6 @@ class _SessionRenderMixin(_SessionMixinHost):
                 m4a_max_peak_dbfs=m4a_max_peak_dbfs,
                 mix_subtype=mix_subtype,
                 stem_subtype=stem_subtype,
-                wav_subtype=wav_subtype,
                 dither=dither,
                 dither_seed=dither_seed,
                 clip_guard=clip_guard,
@@ -749,7 +752,6 @@ class _SessionRenderMixin(_SessionMixinHost):
                 mix_subtype=mix_subtype,
                 effective_mix_subtype=effective_mix_subtype,
                 stem_subtype=stem_subtype,
-                wav_subtype=wav_subtype,
                 dither=dither,
                 norm_dither=norm_dither,
                 dither_seed=dither_seed,

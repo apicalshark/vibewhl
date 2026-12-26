@@ -642,6 +642,20 @@ class ExpressiveInstrumentMixin:
         """Return the set of per-note expression fields supported by this instrument."""
         return ALL_NOTE_EXPRESSIONS
 
+    def render_capabilities(self) -> dict[str, bool]:
+        """Declare which expressive render inputs this instrument honors.
+
+        Unpitched percussion engines may override this to declare
+        ``{"pitch_bends": False, "tuning": False}`` so ``render_instrument_notes()``
+        emits a clear warning (or raises under ``strict_events=True``).
+        """
+        return {
+            "cc_events": True,
+            "pitch_bends": True,
+            "param_automation": True,
+            "tuning": True,
+        }
+
 
 ALL_NOTE_EXPRESSIONS: frozenset[str] = frozenset(
     {"expression", "slide", "porta", "mod_x", "mod_y"}

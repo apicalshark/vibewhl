@@ -237,6 +237,7 @@ def test_cli_error_dataclass_serialization() -> None:
     )
     payload = json.loads(err.to_json())
     assert payload == {
+        "ok": False,
         "error_code": "INVALID_ARGUMENT",
         "category": "invalid_argument",
         "message": "Unknown genre 'polka'.",
@@ -258,6 +259,7 @@ def test_cli_error_dataclass_serialization() -> None:
         message="Boom.",
     )
     assert json.loads(minimal.to_json()) == {
+        "ok": False,
         "error_code": "RUNTIME_ERROR",
         "category": "runtime_error",
         "message": "Boom.",

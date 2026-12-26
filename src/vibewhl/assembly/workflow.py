@@ -10,14 +10,13 @@ Provides reusable production helpers for every future `vibewhl` session:
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vibewhl.assembly.session import Session
 from vibewhl.core.midi_fx import chop_notes, flam_notes
 from vibewhl.core.workflow import (
     _ROLE_MAP,  # noqa: F401
     RoleSpec,
-    humanize_notes,
     preset_for_role,
 )
 from vibewhl.fx.chain import FXChain
@@ -32,7 +31,6 @@ __all__ = [
     "chop_notes",
     "create_studio_session",
     "flam_notes",
-    "humanize_notes",
     "preset_for_role",
 ]
 
@@ -132,3 +130,11 @@ def create_studio_session(
         fader_db=-8.0,
     )
     return session
+
+
+def __getattr__(name: str) -> Any:
+    if name == "humanize_notes":
+        import vibewhl.core.midi_fx as _midi_fx
+
+        return getattr(_midi_fx, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

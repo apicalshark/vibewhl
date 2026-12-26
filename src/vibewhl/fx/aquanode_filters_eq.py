@@ -7,12 +7,18 @@ All processors operate deterministically on canonical ``(2, N)`` float32
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.errors import ParameterValidationError
+from vibewhl.fx._ecosystem_base import (
+    _blend,
+    _CallableFX,
+    _sanitize_stereo,
+    _validate_finite,
+)
 
 __all__ = [
     "AquaFilter",
@@ -38,39 +44,6 @@ __all__ = [
     "ResonateBank",
     "WarmLadder",
 ]
-
-
-def _validate_finite(
-    name: str, value: float, lo: float | None = None, hi: float | None = None
-) -> float:
-    val = float(value)
-    if not math.isfinite(val):
-        raise ParameterValidationError(
-            f"{name} must be finite, got {value!r}",
-            code="invalid_fx_parameter",
-        )
-    if lo is not None and val < lo:
-        raise ParameterValidationError(
-            f"{name} must be >= {lo}, got {val}",
-            code="invalid_fx_parameter",
-        )
-    if hi is not None and val > hi:
-        raise ParameterValidationError(
-            f"{name} must be <= {hi}, got {val}",
-            code="invalid_fx_parameter",
-        )
-    return val
-
-
-def _sanitize_stereo(data: np.ndarray) -> np.ndarray:
-    arr = np.asarray(data, dtype=np.float32)
-    arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
-    return np.ascontiguousarray(arr, dtype=np.float32)
-
-
-def _blend(dry: np.ndarray, wet: np.ndarray, mix: float) -> AudioBuffer:
-    m = float(np.clip(mix, 0.0, 1.0))
-    return AudioBuffer(_sanitize_stereo((1.0 - m) * dry + m * wet))
 
 
 def _biquad_coeffs(
@@ -179,7 +152,7 @@ def _comb_1d(
 
 
 @dataclass
-class BandpassModulator:
+class BandpassModulator(_CallableFX):
     """LFO/envelope-modulated stereo bandpass bank."""
 
     center_hz: float = 900.0
@@ -248,12 +221,9 @@ class BandpassModulator:
             wet[1] += yr * inv_bands
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class AutoMorphEQ:
+class AutoMorphEQ(_CallableFX):
     """Continuous spectral/parametric EQ curve morpher between A/B EQ snapshots."""
 
     morph: float = 0.5
@@ -284,12 +254,9 @@ class AutoMorphEQ:
                 wet = _apply_biquad(wet, "peak", float(self.freqs_hz[i]), self.q, g, sr)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class FlowEQ:
+class FlowEQ(_CallableFX):
     """Dynamic fluid-following multiband EQ."""
 
     low_gain_db: float = 2.0
@@ -331,12 +298,9 @@ class FlowEQ:
         )
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class FullFilter:
+class FullFilter(_CallableFX):
     """Multimode SVF/ladder filter supporting lp/bp/hp/notch/peak/comb with drive."""
 
     mode: str = "lp"
@@ -395,12 +359,9 @@ class FullFilter:
             )
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class PlayableEQ:
+class PlayableEQ(_CallableFX):
     """MIDI-note-tracked harmonic peaking/comb EQ."""
 
     midi_note: int = 60
@@ -437,12 +398,9 @@ class PlayableEQ:
             )
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class PitchControlEQ:
+class PitchControlEQ(_CallableFX):
     """Fundamental-pitch-tracking dynamic EQ."""
 
     gain_db: float = 4.5
@@ -473,12 +431,9 @@ class PitchControlEQ:
             wet = _apply_biquad(wet, "peak", fh, self.q, self.gain_db / float(h), sr)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class PitchLockFilter:
+class PitchLockFilter(_CallableFX):
     """Pitch-locked resonant filter tracking input f0."""
 
     mode: str = "lp"
@@ -510,12 +465,9 @@ class PitchLockFilter:
         wet = _apply_biquad(dry, self.mode, cutoff, self.q, 0.0, sr)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class CenterComb:
+class CenterComb(_CallableFX):
     """Mid/side center-focused stereo comb resonator."""
 
     freq_hz: float = 240.0
@@ -549,12 +501,9 @@ class CenterComb:
         wet = np.vstack([mid_c + side_c, mid_c - side_c]).astype(np.float32)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class CombFilterStereo:
+class CombFilterStereo(_CallableFX):
     """Dual stereo feedforward/feedback comb filter with polarity and damping."""
 
     freq_l_hz: float = 180.0
@@ -591,12 +540,9 @@ class CombFilterStereo:
         )
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class EqualLoudness:
+class EqualLoudness(_CallableFX):
     """ISO-226 Fletcher-Munson equal-loudness contour compensator."""
 
     reference_phon: float = 80.0
@@ -643,12 +589,9 @@ class EqualLoudness:
         wet = _fft_filter_gain_curve(dry, freqs, gains, sr)
         return AudioBuffer(_sanitize_stereo(wet))
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class FilterTableEQ:
+class FilterTableEQ(_CallableFX):
     """Arbitrary drawn frequency-response FIR/FFT table EQ."""
 
     freqs_hz: tuple[float, ...] = (20.0, 100.0, 500.0, 2000.0, 8000.0, 20000.0)
@@ -677,12 +620,9 @@ class FilterTableEQ:
         wet = _fft_filter_gain_curve(dry, f_arr[order], g_arr[order], sr)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class Graphic7EQ:
+class Graphic7EQ(_CallableFX):
     """7-band constant-Q graphic equalizer (63, 160, 400, 1k, 2.5k, 6.3k, 16k Hz)."""
 
     gains_db: tuple[float, float, float, float, float, float, float] = (
@@ -720,12 +660,9 @@ class Graphic7EQ:
                 wet = _apply_biquad(wet, "peak", fc, self.q, gv, sr)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class ProgramEQ:
+class ProgramEQ(_CallableFX):
     """Pultec-style passive simultaneous boost/attenuate program equalizer."""
 
     low_freq_hz: float = 60.0
@@ -789,12 +726,9 @@ class ProgramEQ:
             )
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class ResonanceSuppressor:
+class ResonanceSuppressor(_CallableFX):
     """Dynamic harsh-resonance spectral suppressor."""
 
     threshold_db: float = -18.0
@@ -836,12 +770,9 @@ class ResonanceSuppressor:
             wet[ch] = np.fft.irfft(spec * atten, n=n_fft)[:n].astype(np.float32)
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class WarmLadder:
+class WarmLadder(_CallableFX):
     """Nonlinear 4-pole transistor ladder lowpass filter with warm saturation."""
 
     cutoff_hz: float = 1400.0
@@ -893,12 +824,9 @@ class WarmLadder:
         y = np.clip(y * comp, -1.0, 1.0).astype(np.float32)
         return _blend(dry, y, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class AquaFilter:
+class AquaFilter(_CallableFX):
     """Liquid resonant aquatic formant/LP filter."""
 
     cutoff_hz: float = 1100.0
@@ -949,12 +877,9 @@ class AquaFilter:
         wet = y1 * (1.0 - 0.35 * lfo[np.newaxis, :]) + y2 * (0.45 * lfo[np.newaxis, :])
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class PanFilter:
+class PanFilter(_CallableFX):
     """Frequency-dependent stereo panning / binaural crossover filter."""
 
     crossover_hz: float = 800.0
@@ -989,12 +914,9 @@ class PanFilter:
         )
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class ResonateBank:
+class ResonateBank(_CallableFX):
     """Parallel pitched modal resonator bank, chord/scale-tunable (colorbass staple)."""
 
     midi_notes: tuple[int, ...] = (48, 55, 60, 64, 67, 71)
@@ -1035,12 +957,9 @@ class ResonateBank:
         wet *= 2.5 / math.sqrt(max(1, count))
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class ModalBody:
+class ModalBody(_CallableFX):
     """Physical acoustic body modal resonator filter (guitar, cello, marimba, glass)."""
 
     body_type: str = "acoustic_guitar"
@@ -1086,12 +1005,9 @@ class ModalBody:
         wet *= 0.85
         return _blend(dry, wet, self.mix)
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
-
 
 @dataclass
-class IRForge:
+class IRForge(_CallableFX):
     """Procedural impulse-response generator: room/hall/plate/spring/cab/underwater."""
 
     ir_type: str = "hall"
@@ -1168,9 +1084,6 @@ class IRForge:
             preserve_tail=self.preserve_tail,
             tail_sec=self.tail_sec,
         ).process(buf)
-
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
 
 
 @dataclass
@@ -1251,7 +1164,6 @@ class CepstralIR:
     ir: AudioBuffer | None = None
     ir_len: int = 512
     mix: float = 0.6
-    _cached_min_phase: np.ndarray | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.ir_len = int(_validate_finite("ir_len", float(self.ir_len), 32.0, 8192.0))

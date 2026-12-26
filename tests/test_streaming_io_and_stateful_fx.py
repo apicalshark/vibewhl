@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import resource
 import shutil
 import stat
@@ -479,7 +478,7 @@ def test_stream_writer_supports_native_formats(tmp_path: Path) -> None:
         assert decoded.sample_rate == SAMPLE_RATE
         assert decoded.data.shape[0] == 2
         assert float(np.max(np.abs(decoded.data))) > 0.1
-        os.unlink(out)
+        out.unlink()
 
 
 def test_m4a_decode_disallows_ffmpeg_by_default_without_probing(

@@ -1033,13 +1033,23 @@ def render_drums_and_foley(
     shaker = soft_polish_transient(render_drum_preset("b-shaker"), lp_hz=15500.0)
 
     # Pre-render kawaii foley & transition FX
-    f_water_hi = render_foley("water_drop", f_start=620.0, f_end=2150.0, duration=0.20)
-    f_water_lo = render_foley("water_drop", f_start=460.0, f_end=1550.0, duration=0.22)
-    f_squeak = render_foley("bed_squeak", base_hz=1520.0, duration=0.24)
+    f_water_hi = render_foley(
+        "water_drop", f_start=620.0, f_end=2150.0, duration_seconds=0.20
+    )
+    f_water_lo = render_foley(
+        "water_drop", f_start=460.0, f_end=1550.0, duration_seconds=0.22
+    )
+    f_squeak = render_foley("bed_squeak", base_hz=1520.0, duration_seconds=0.24)
     f_pop = render_foley("cartoon_pop")
-    f_sparkle_eb = render_foley("sparkle_chime", root_midi=m("Eb6"), duration=0.90)
-    f_sparkle_f = render_foley("sparkle_chime", root_midi=m("F6"), duration=0.95)
-    f_sparkle_ab = render_foley("sparkle_chime", root_midi=m("Ab5"), duration=0.85)
+    f_sparkle_eb = render_foley(
+        "sparkle_chime", root_midi=m("Eb6"), duration_seconds=0.90
+    )
+    f_sparkle_f = render_foley(
+        "sparkle_chime", root_midi=m("F6"), duration_seconds=0.95
+    )
+    f_sparkle_ab = render_foley(
+        "sparkle_chime", root_midi=m("Ab5"), duration_seconds=0.85
+    )
     f_quiz = render_foley("quiz_correct")
     f_rev_suck = render_foley("reverse_suck", duration_seconds=0.70, root_midi=m("Eb4"))
     f_rev_suck_f = render_foley(

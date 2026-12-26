@@ -9,11 +9,13 @@ coupled multi-string piano models.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import oversampled_saturate
 from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments.aquanode_synths import (
@@ -41,11 +43,13 @@ def _karplus_strong_pluck(
     pick_pos: float = 0.25,
     rng: np.random.Generator,
 ) -> np.ndarray:
-    """Fast period-vectorized Karplus-Strong plucked string waveguide."""
+    """Fractional-delay Karplus-Strong plucked string waveguide (Layer 1 core.dsp)."""
+    from vibewhl.core.dsp import karplus_strong_waveguide
+
     if n_samples <= 0:
         return np.zeros(0, dtype=np.float64)
-    period = max(4, round(float(SAMPLE_RATE) / max(20.0, float(freq_hz))))
-    # Noise burst shaped with pick-position comb notch
+    f0 = max(20.0, float(freq_hz))
+    period = max(4, round(float(SAMPLE_RATE) / f0))
     exc = rng.uniform(-1.0, 1.0, size=period).astype(np.float64)
     exc -= float(np.mean(exc))
     pick_delay = max(
@@ -53,22 +57,18 @@ def _karplus_strong_pluck(
     )
     comb = exc.copy()
     comb[pick_delay:] -= 0.75 * exc[:-pick_delay]
-    # Initial brightness lowpass
     b = float(np.clip(brightness, 0.05, 0.99))
     for _ in range(max(0, round((1.0 - b) * 4))):
         comb = 0.5 * (comb + np.roll(comb, 1))
-
-    out = np.zeros(n_samples, dtype=np.float64)
-    buf = comb.copy()
-    decay = float(np.clip(damping, 0.90, 0.9995))
-    lp_mix = float(np.clip(0.5 * (1.0 - b) + 0.12, 0.08, 0.48))
-    pos = 0
-    while pos < n_samples:
-        chunk = min(period, n_samples - pos)
-        out[pos : pos + chunk] = buf[:chunk]
-        # 1-zero loop filter + damping per period
-        buf = decay * ((1.0 - lp_mix) * buf + lp_mix * np.roll(buf, 1))
-        pos += chunk
+    out = karplus_strong_waveguide(
+        comb,
+        f0,
+        n_samples=n_samples,
+        damping=float(np.clip(damping, 0.90, 0.9995)),
+        brightness=b,
+        sample_rate=SAMPLE_RATE,
+        onset_fade_ms=1.5,
+    ).astype(np.float64)
     peak = float(np.max(np.abs(out))) if out.size else 1.0
     return out / max(peak, 1e-6)
 
@@ -127,7 +127,14 @@ def _bowed_helmholtz_voice(
         rng.standard_normal(n_samples),
         axis=0,
     )
-    sig = np.tanh((sig * 0.9 + rosin * (0.08 * bow_force)) * (1.0 + 0.8 * bow_force))
+    drv_bow = np.float32(1.0 + 0.8 * bow_force)
+    sig = oversampled_saturate(
+        sig * 0.9 + rosin * (0.08 * bow_force),
+        lambda s: np.tanh(s * drv_bow),
+        oversample=4,
+        sample_rate=SAMPLE_RATE,
+        linear_threshold=0.05,
+    ).astype(np.float64)
     return sig * env
 
 
@@ -196,6 +203,8 @@ class AcousticGuitarSynth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -212,7 +221,7 @@ class AcousticGuitarSynth(_AquanodeBaseSynth):
         eff_bright = self.brightness * (1.0 - 0.55 * self.palm_mute)
         strum_samp = int(self.strum_ms * 0.001 * SAMPLE_RATE)
         for idx, (note, s0, _gate, n_len, freq) in enumerate(
-            _render_note_spans(notes, tl, total, self._default_release_s)
+            _render_note_spans(notes, tl, total, self._default_release_s, tuning=tuning)
         ):
             offset = min(total - 1, s0 + (idx % 6) * strum_samp)
             span = min(n_len, total - offset)
@@ -298,6 +307,8 @@ class ElectricGuitarSynth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -310,7 +321,7 @@ class ElectricGuitarSynth(_AquanodeBaseSynth):
         rng = np.random.default_rng(self.seed)
         damp = 0.996 - 0.06 * self.palm_mute
         for note, s0, _gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self._default_release_s
+            notes, tl, total, self._default_release_s, tuning=tuning
         ):
             sig = _karplus_strong_pluck(
                 freq,
@@ -326,8 +337,19 @@ class ElectricGuitarSynth(_AquanodeBaseSynth):
             )
             if d_samp < n_len:
                 sig[d_samp:] -= 0.55 * sig[:-d_samp]
-            # Tube amp asymmetric clipping
-            amp = np.tanh((sig * self.drive) + 0.12 * (sig**2))
+            # Tube amp asymmetric clipping (4x oversampled)
+            drv_eg = np.float32(self.drive)
+
+            def _amp_fn(s: np.ndarray, d: np.float32 = drv_eg) -> np.ndarray:
+                return np.tanh(s * d + np.float32(0.12) * (s * s))
+
+            amp = oversampled_saturate(
+                sig,
+                _amp_fn,
+                oversample=4,
+                sample_rate=SAMPLE_RATE,
+                linear_threshold=0.05,
+            ).astype(np.float64)
             vel = float(note.velocity) / 127.0
             _mix_voice(
                 out, (amp * vel * 0.32 * self.output_gain).astype(np.float32), s0
@@ -401,6 +423,8 @@ class CelloSynth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -418,7 +442,7 @@ class CelloSynth(_AquanodeBaseSynth):
             (720.0, 3.5, 0.4),
         )
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self._default_release_s
+            notes, tl, total, self._default_release_s, tuning=tuning
         ):
             if self.articulation == "pizzicato":
                 sig = _karplus_strong_pluck(
@@ -509,6 +533,8 @@ class StringsSectionSynth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -521,7 +547,7 @@ class StringsSectionSynth(_AquanodeBaseSynth):
         pans = np.linspace(-self.room_width, self.room_width, self.players)
         detunes = np.linspace(-self.detune_cents, self.detune_cents, self.players)
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s
+            notes, tl, total, self.release_s, tuning=tuning
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             env = _adsr(n_len, gate, self.attack_s, 0.25, 0.86, self.release_s).astype(
@@ -618,6 +644,8 @@ class ClarinetSynth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -629,7 +657,7 @@ class ClarinetSynth(_AquanodeBaseSynth):
         )
         rng = np.random.default_rng(self.seed)
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s
+            notes, tl, total, self.release_s, tuning=tuning
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             env = _adsr(n_len, gate, self.attack_s, 0.12, 0.88, self.release_s).astype(
@@ -647,8 +675,14 @@ class ClarinetSynth(_AquanodeBaseSynth):
                 + 0.12 * self.reed_stiffness * np.sin(7.0 * ph)
                 + 0.06 * np.sin(2.0 * ph)
             )
-            # Single-reed cubic saturation
-            reed = np.tanh(bore * (1.2 + 1.4 * self.reed_stiffness))
+            # Single-reed cubic saturation (4x oversampled)
+            reed = oversampled_saturate(
+                bore * (1.2 + 1.4 * self.reed_stiffness),
+                np.tanh,
+                oversample=4,
+                sample_rate=SAMPLE_RATE,
+                linear_threshold=0.05,
+            ).astype(np.float64)
             if self.breath_noise > 1e-4:
                 breath = _sosfilt(
                     _biquad_bandpass_sos(min(3200.0, freq * 3.0), 2.0),
@@ -725,6 +759,8 @@ class WindSynth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         if self.model == "clarinet":
             return ClarinetSynth(
@@ -753,7 +789,7 @@ class WindSynth(_AquanodeBaseSynth):
         )
         rng = np.random.default_rng(self.seed)
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s
+            notes, tl, total, self.release_s, tuning=tuning
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             env = _adsr(n_len, gate, self.attack_s, 0.15, 0.85, self.release_s).astype(
@@ -838,6 +874,8 @@ class SitarSynth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -851,7 +889,7 @@ class SitarSynth(_AquanodeBaseSynth):
         # 11 sympathetic string scale ratios (Bhairav / Bilawal inspired)
         symp_ratios = (1.0, 1.125, 1.25, 1.333, 1.5, 1.667, 1.875, 2.0, 2.25, 2.5, 3.0)
         for note, s0, _gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self._default_release_s
+            notes, tl, total, self._default_release_s, tuning=tuning
         ):
             raw = _karplus_strong_pluck(
                 freq,
@@ -973,6 +1011,8 @@ class BowedSynth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -984,7 +1024,7 @@ class BowedSynth(_AquanodeBaseSynth):
         )
         rng = np.random.default_rng(self.seed)
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s
+            notes, tl, total, self.release_s, tuning=tuning
         ):
             sig = _bowed_helmholtz_voice(
                 freq,
@@ -1062,6 +1102,8 @@ class PluckHarpSynth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -1073,7 +1115,7 @@ class PluckHarpSynth(_AquanodeBaseSynth):
         )
         rng = np.random.default_rng(self.seed)
         for note, s0, _gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self._default_release_s
+            notes, tl, total, self._default_release_s, tuning=tuning
         ):
             sig = _karplus_strong_pluck(
                 freq,
@@ -1175,6 +1217,8 @@ class DrawbarOrganSynth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -1188,7 +1232,7 @@ class DrawbarOrganSynth(_AquanodeBaseSynth):
         # Classic Hammond tonewheel footage ratios: 16', 5-1/3', 8', 4', 2-2/3', 2', 1-3/5', 1-1/3', 1'
         ratios = (0.5, 1.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0)
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self._default_release_s
+            notes, tl, total, self._default_release_s, tuning=tuning
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             env = _adsr(n_len, gate, 0.004, 0.01, 1.0, 0.04).astype(np.float64)
@@ -1293,6 +1337,8 @@ class ElectricPianoSynth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -1303,7 +1349,7 @@ class ElectricPianoSynth(_AquanodeBaseSynth):
             cc_events=cc_events,
         )
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s
+            notes, tl, total, self.release_s, tuning=tuning
         ):
             t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             vel = float(note.velocity) / 127.0
@@ -1324,10 +1370,22 @@ class ElectricPianoSynth(_AquanodeBaseSynth):
                 * np.exp(-t / 0.06)
             )
             raw = fund + bark + tine
-            # Pickup asymmetry + tube saturation
-            shaped = np.tanh(
-                (raw + self.pickup_asymmetry * 0.35 * (raw**2)) * self.tube_warmth
-            )
+            # Pickup asymmetry + tube saturation (4x oversampled)
+            asym32 = np.float32(self.pickup_asymmetry * 0.35)
+            warm32 = np.float32(self.tube_warmth)
+
+            def _ep_sat(
+                s: np.ndarray, a: np.float32 = asym32, w: np.float32 = warm32
+            ) -> np.ndarray:
+                return np.tanh((s + a * (s * s)) * w)
+
+            shaped = oversampled_saturate(
+                raw,
+                _ep_sat,
+                oversample=4,
+                sample_rate=SAMPLE_RATE,
+                linear_threshold=0.05,
+            ).astype(np.float64)
             _mix_voice(
                 out,
                 (shaped * env * vel * 0.39 * self.output_gain).astype(np.float32),
@@ -1410,6 +1468,8 @@ class PianoModelSynth(_AquanodeBaseSynth):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         tl, out, total = self._prepare_buffer(
             notes,
@@ -1429,7 +1489,7 @@ class PianoModelSynth(_AquanodeBaseSynth):
         bright = bright_map[self.voicing]
         string_offs = (-self.unison_detune_cents, 0.0, self.unison_detune_cents)
         for note, s0, gate, n_len, freq in _render_note_spans(
-            notes, tl, total, self.release_s
+            notes, tl, total, self.release_s, tuning=tuning
         ):
             from vibewhl.core.dsp import synth_decaying_modal_bank
 

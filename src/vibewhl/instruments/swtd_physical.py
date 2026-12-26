@@ -33,12 +33,13 @@ GPL-3.0-or-later license; zero samples, strictly lazy ``scipy`` imports):
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import oversampled_saturate
 from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import resolve_note_hz
@@ -218,9 +219,15 @@ def _tape_saturate(stereo: np.ndarray, drive: float, wobble: float = 0.0) -> np.
         for ch in range(2):
             out[ch] = np.interp(shift, idx, out[ch])
     if drive > 1e-4:
-        k = 1.0 + 3.2 * float(np.clip(drive, 0.0, 1.0))
-        norm = math.tanh(k)
-        out = np.tanh(out * k) / norm
+        k = np.float32(1.0 + 3.2 * float(np.clip(drive, 0.0, 1.0)))
+        inv_norm = np.float32(1.0 / math.tanh(float(k)))
+        out = oversampled_saturate(
+            out,
+            lambda s: np.tanh(s * k) * inv_norm,
+            oversample=4,
+            sample_rate=SAMPLE_RATE,
+            linear_threshold=0.05,
+        ).astype(np.float64)
     return out
 
 
@@ -391,6 +398,7 @@ class PequodSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -519,6 +527,7 @@ class HeisseLuftSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -556,8 +565,20 @@ class HeisseLuftSynth(_SwtdPhysicalBase):
                 bore += amp_k * np.sin(k * phase + 0.12 * k)
 
             # Single-reed asymmetric nonlinear table + vocal growl AM (32 Hz flutter)
-            drive = 1.1 + 2.4 * bite * self.reed_stiffness * (0.45 + 0.55 * vel)
-            reed = np.tanh(bore * drive + 0.12 * (bore**2))
+            drive = np.float32(
+                1.1 + 2.4 * bite * self.reed_stiffness * (0.45 + 0.55 * vel)
+            )
+
+            def _reed_sat(s: np.ndarray, d: np.float32 = drive) -> np.ndarray:
+                return np.tanh(s * d + np.float32(0.12) * (s * s))
+
+            reed = oversampled_saturate(
+                bore,
+                _reed_sat,
+                oversample=4,
+                sample_rate=SAMPLE_RATE,
+                linear_threshold=0.05,
+            ).astype(np.float64)
             if self.growl > 1e-4:
                 growl_mod = 1.0 - 0.42 * self.growl * (
                     0.5 + 0.5 * np.sin(2.0 * math.pi * 31.0 * t)
@@ -650,6 +671,7 @@ class HeiligsBlechleSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -720,9 +742,15 @@ class HeiligsBlechleSynth(_SwtdPhysicalBase):
                 else:
                     sig = np.zeros(n_s, dtype=np.float64)
 
-                # Nonlinear shock-wave brassiness waveshaper
+                # Nonlinear shock-wave brassiness waveshaper (4x oversampled)
                 shaper_k = 1.0 + 2.8 * self.brassiness * bite * vel * flare
-                sig = np.tanh(sig * shaper_k) / np.tanh(shaper_k)
+                sig = oversampled_saturate(
+                    sig * shaper_k,
+                    np.tanh,
+                    oversample=4,
+                    sample_rate=SAMPLE_RATE,
+                    linear_threshold=0.05,
+                ).astype(np.float64) / np.tanh(shaper_k)
 
                 # Bell / mute filtering
                 cut = float(min(nyq * 0.85, cutoff_base * (0.55 + 1.65 * bright_mean)))
@@ -818,6 +846,7 @@ class HeilandzackSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -1051,6 +1080,7 @@ class FluegelschlagSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -1136,6 +1166,7 @@ class PustekuchenSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -1188,7 +1219,13 @@ class PustekuchenSynth(_SwtdPhysicalBase):
                     sig, ((420.0, 3.5, 0.70), (920.0, 4.0, 0.45))
                 )
             elif is_reed:
-                sig = np.tanh(sig * 1.55) * 0.85
+                sig = oversampled_saturate(
+                    sig,
+                    lambda s: np.tanh(s * np.float32(1.55)) * np.float32(0.85),
+                    oversample=4,
+                    sample_rate=SAMPLE_RATE,
+                    linear_threshold=0.05,
+                ).astype(np.float64)
                 sig = _apply_body_resonances(
                     sig, ((formant_hz, 3.8, 0.65), (formant_hz * 2.1, 4.5, 0.35))
                 )
@@ -1293,6 +1330,7 @@ class NachteuleSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -1337,9 +1375,25 @@ class NachteuleSynth(_SwtdPhysicalBase):
 
             # Magnetic pickup nonlinear asymmetry -> classic Rhodes bark on hard strikes
             bark = 0.85 + 2.6 * (vel**1.8) + 1.8 * self.drive
-            pickup = np.tanh(tine * bark + 0.22 * (tine**2) * vel) / math.tanh(
-                max(1.0, bark * 0.85)
-            )
+            b32 = np.float32(bark)
+            v32 = np.float32(0.22 * vel)
+            inv_b32 = np.float32(1.0 / math.tanh(max(1.0, bark * 0.85)))
+
+            def _rhodes_sat(
+                s: np.ndarray,
+                b: np.float32 = b32,
+                v: np.float32 = v32,
+                inv: np.float32 = inv_b32,
+            ) -> np.ndarray:
+                return np.tanh(s * b + v * (s * s)) * inv
+
+            pickup = oversampled_saturate(
+                tine,
+                _rhodes_sat,
+                oversample=4,
+                sample_rate=SAMPLE_RATE,
+                linear_threshold=0.05,
+            ).astype(np.float64)
             # Key-off damper release
             if gate_s < n_s:
                 rel_t = np.arange(n_s - gate_s, dtype=np.float64) / float(SAMPLE_RATE)
@@ -1462,6 +1516,7 @@ class GrainPianoSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -1629,6 +1684,7 @@ class SaitensprungSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -1721,6 +1777,7 @@ class WuestenwindSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -1851,7 +1908,13 @@ class TrauerklossSynth(_SwtdPhysicalBase):
             odd_boost = 1.25 if (k % 2 == 1) else 0.55
             amp_k = odd_boost / (k**1.15)
             sig += amp_k * np.sin(k * ph + 0.08 * k)
-        sig = np.tanh(sig * 1.35) * 0.82
+        sig = oversampled_saturate(
+            sig,
+            lambda s: np.tanh(s * np.float32(1.35)) * np.float32(0.82),
+            oversample=4,
+            sample_rate=SAMPLE_RATE,
+            linear_threshold=0.05,
+        ).astype(np.float64)
         # Warm vocal-like apricot-wood formants (550 Hz & 1350 Hz)
         sig = _apply_body_resonances(sig, ((560.0, 3.4, 0.65), (1320.0, 4.0, 0.35)))
         sig = _mono_lowpass(sig, cutoff_hz=min(nyq * 0.75, 2400.0), resonance=0.10)
@@ -1872,6 +1935,7 @@ class TrauerklossSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,
@@ -1972,6 +2036,7 @@ class SandmanSynth(_SwtdPhysicalBase):
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         tl, out, total, spans = self._prepare_spans(
             notes,

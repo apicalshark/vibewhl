@@ -36,6 +36,7 @@ class FXStageDescriptor:
     sidechain_param: str | None = None
     stream_safe: bool = False
     latency_samples: int | Callable[[dict[str, Any]], int] = 0
+    deprecated: bool = False
 
     def compute_latency_samples(self, params: dict[str, Any] | None = None) -> int:
         """Compute deterministic latency in samples (>= 0) for merged stage parameters."""
@@ -128,6 +129,7 @@ _NON_STAGE_METHODS = {
     "clone",
     "process",
     "validate",
+    "uses_dawdreamer",
     "process_file",
     "reset",
     "validate_streaming",
@@ -338,6 +340,7 @@ def _register_builtin_stages() -> None:
                 latency_samples=spec.get(
                     "latency_samples", _BUILTIN_STAGE_LATENCY.get(name, 0)
                 ),
+                deprecated=bool(spec.get("deprecated", False)),
             )
         )
     # Auto-register any additional FXChain stage methods (e.g. amp/cab, vocal DSP,

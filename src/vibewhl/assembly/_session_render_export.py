@@ -554,41 +554,41 @@ def _stage_and_publish_render_outputs(
                 # 1. Publish track stems
                 old_stems = stage_path / "previous_stems"
                 if stems_dir.exists():
-                    os.replace(stems_dir, old_stems)
+                    stems_dir.replace(old_stems)
                     backups.append((stems_dir, old_stems))
                 else:
                     backups.append((stems_dir, None))
-                os.replace(staged_stems_dir, stems_dir)
+                staged_stems_dir.replace(stems_dir)
 
                 # 2. Publish bus stems (if requested)
                 if staged_bus_dir is not None and bus_stems_dir is not None:
                     old_bus = stage_path / "previous_bus_stems"
                     if bus_stems_dir.exists():
-                        os.replace(bus_stems_dir, old_bus)
+                        bus_stems_dir.replace(old_bus)
                         backups.append((bus_stems_dir, old_bus))
                     else:
                         backups.append((bus_stems_dir, None))
-                    os.replace(staged_bus_dir, bus_stems_dir)
+                    staged_bus_dir.replace(bus_stems_dir)
 
                 # 3. Publish mix outputs
                 for idx, (staged_file, final_file) in enumerate(staged_mix_files):
                     old_file = stage_path / f"previous_mix_{idx}_{final_file.name}"
                     if final_file.exists():
-                        os.replace(final_file, old_file)
+                        final_file.replace(old_file)
                         backups.append((final_file, old_file))
                     else:
                         backups.append((final_file, None))
-                    os.replace(staged_file, final_file)
+                    staged_file.replace(final_file)
 
                 # 4. Publish report.json and optional report_diff.json (if requested)
                 if staged_report is not None and final_report_path is not None:
                     old_report = stage_path / "previous_report.json"
                     if final_report_path.exists():
-                        os.replace(final_report_path, old_report)
+                        final_report_path.replace(old_report)
                         backups.append((final_report_path, old_report))
                     else:
                         backups.append((final_report_path, None))
-                    os.replace(staged_report, final_report_path)
+                    staged_report.replace(final_report_path)
 
                     if (
                         staged_report_diff is not None
@@ -596,21 +596,21 @@ def _stage_and_publish_render_outputs(
                     ):
                         old_report_diff = stage_path / "previous_report_diff.json"
                         if final_report_diff_path.exists():
-                            os.replace(final_report_diff_path, old_report_diff)
+                            final_report_diff_path.replace(old_report_diff)
                             backups.append((final_report_diff_path, old_report_diff))
                         else:
                             backups.append((final_report_diff_path, None))
-                        os.replace(staged_report_diff, final_report_diff_path)
+                        staged_report_diff.replace(final_report_diff_path)
 
                 # 5. Publish stem_diagnostics.json (if requested)
                 if staged_stem_diag is not None and final_stem_diag_path is not None:
                     old_stem_diag = stage_path / "previous_stem_diagnostics.json"
                     if final_stem_diag_path.exists():
-                        os.replace(final_stem_diag_path, old_stem_diag)
+                        final_stem_diag_path.replace(old_stem_diag)
                         backups.append((final_stem_diag_path, old_stem_diag))
                     else:
                         backups.append((final_stem_diag_path, None))
-                    os.replace(staged_stem_diag, final_stem_diag_path)
+                    staged_stem_diag.replace(final_stem_diag_path)
             except BaseException:
                 for dst, bkp in reversed(backups):
                     if dst.exists():
@@ -619,7 +619,7 @@ def _stage_and_publish_render_outputs(
                         else:
                             dst.unlink(missing_ok=True)
                     if bkp is not None and bkp.exists():
-                        os.replace(bkp, dst)
+                        bkp.replace(dst)
                 raise
         finally:
             if tmp_mix_path is not None:

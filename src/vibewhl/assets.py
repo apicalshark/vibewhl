@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import uuid
+import warnings
 import zipfile
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -1777,6 +1778,12 @@ def get_assets_dir(
 
 def get_cache_dir(cache_dir: str | Path | None = None) -> Path:
     """Backward-compatible alias for `get_assets_dir()` (never uses `~/.cache`)."""
+    warnings.warn(
+        "get_cache_dir() is deprecated and will be removed in v0.4.0; "
+        "use get_assets_dir() instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     return get_assets_dir(cache_dir, create=False)
 
 

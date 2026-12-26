@@ -6,6 +6,7 @@ and emit canonical stereo (2, N) float32 @ 48 kHz AudioBuffers.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable
 from typing import Any, Literal
 
@@ -13,6 +14,7 @@ import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import _rbj_section_coeffs, _timevarying_biquad_run
+from vibewhl.core.errors import ParameterValidationError
 from vibewhl.fx.reverb import convolve_reverb
 from vibewhl.instruments.drum_kit import synth_cymbal
 
@@ -679,9 +681,41 @@ def coin_pendulum(
     return _normalize_stereo(out[0], out[1], peak_target=0.80)
 
 
+_UNSET_DURATION: Any = object()
+
+
+def _resolve_foley_duration(
+    duration_seconds: Any,
+    duration: float | None,
+    *,
+    default: float,
+    func_name: str,
+) -> float:
+    if duration is None:
+        return (
+            default if duration_seconds is _UNSET_DURATION else float(duration_seconds)
+        )
+    warnings.warn(
+        f"{func_name}(duration=...) is deprecated and will be removed in v0.4.0; "
+        "use duration_seconds=... instead.",
+        DeprecationWarning,
+        stacklevel=3,
+    )
+    if duration_seconds is not _UNSET_DURATION and float(duration_seconds) != float(
+        duration
+    ):
+        raise ParameterValidationError(
+            f"{func_name}() received conflicting duration_seconds={duration_seconds!r} "
+            f"and deprecated duration={duration!r}; pass only duration_seconds.",
+            parameter="duration",
+            value=duration,
+        )
+    return float(duration)
+
+
 def water_drop(
     *,
-    duration_seconds: float = 0.22,
+    duration_seconds: float = _UNSET_DURATION,
     duration: float | None = None,  # legacy alias
     f_start: float = 540.0,
     f_end: float = 1950.0,
@@ -689,8 +723,9 @@ def water_drop(
 ) -> AudioBuffer:
     """Kawaii water droplet bloop: fast exponential sine chirp with liquid bubble ring."""
     _ = seed
-    if duration is not None:
-        duration_seconds = duration
+    duration_seconds = _resolve_foley_duration(
+        duration_seconds, duration, default=0.22, func_name="water_drop"
+    )
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     u = t / max(1e-6, duration_seconds)
@@ -710,7 +745,7 @@ def water_drop(
 
 def bed_squeak(
     *,
-    duration_seconds: float = 0.26,
+    duration_seconds: float = _UNSET_DURATION,
     duration: float | None = None,  # legacy alias
     base_hz: float = 1480.0,
     seed: int = 0,
@@ -719,8 +754,9 @@ def bed_squeak(
     from scipy import signal
 
     rng = np.random.default_rng(seed)
-    if duration is not None:
-        duration_seconds = duration
+    duration_seconds = _resolve_foley_duration(
+        duration_seconds, duration, default=0.26, func_name="bed_squeak"
+    )
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     u = t / max(1e-6, duration_seconds)
@@ -756,7 +792,7 @@ def bed_squeak(
 
 def sparkle_chime(
     *,
-    duration_seconds: float = 0.85,
+    duration_seconds: float = _UNSET_DURATION,
     duration: float | None = None,  # legacy alias
     root_midi: int = 84,
     notes_semitones: tuple[int, ...] = (0, 2, 4, 7, 9, 12, 14, 16),
@@ -764,8 +800,9 @@ def sparkle_chime(
 ) -> AudioBuffer:
     """Cascading kawaii major-pentatonic bell glissando with stereo pan sweep."""
     _ = seed
-    if duration is not None:
-        duration_seconds = duration
+    duration_seconds = _resolve_foley_duration(
+        duration_seconds, duration, default=0.85, func_name="sparkle_chime"
+    )
     duration = duration_seconds
     n = max(128, round(duration * SAMPLE_RATE))
     l_out = np.zeros(n, dtype=np.float64)
@@ -823,3 +860,17 @@ def render_foley(kind: str, **kwargs: Any) -> AudioBuffer:
         valid = ", ".join(sorted(FOLEY_PRESETS))
         raise ValueError(f"Unknown foley/SFX kind '{kind}'. Available: {valid}")
     return FOLEY_PRESETS[kind](**kwargs)
+
+
+class Foley:
+    """Namespace facade for procedural foley one-shots (``Foley.render(kind, **kwargs)``)."""
+
+    PRESETS = FOLEY_PRESETS
+
+    @classmethod
+    def render(cls, kind: str, **kwargs: Any) -> AudioBuffer:
+        """Render a named procedural foley clip."""
+        return render_foley(kind, **kwargs)
+
+    def __call__(self, kind: str, **kwargs: Any) -> AudioBuffer:
+        return render_foley(kind, **kwargs)

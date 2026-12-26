@@ -26,6 +26,42 @@ else:
     _FXChainMixinHost = object
 
 
+class _WindowedFXStage:
+    """Callable wrapper for ``FXChain.windowed()`` that preserves thread-affinity inspection."""
+
+    def __init__(
+        self,
+        *,
+        start_beat: float,
+        end_beat: float,
+        timeline: Timeline,
+        fn: Callable[[AudioBuffer], AudioBuffer],
+        fade_ms: float = 10.0,
+    ) -> None:
+        self.start_beat = float(start_beat)
+        self.end_beat = float(end_beat)
+        self.timeline = timeline
+        self.fn = fn
+        self.fade_ms = float(fade_ms)
+
+    def uses_dawdreamer(self, _seen: set[int] | None = None) -> bool:
+        from vibewhl.core.faust_util import object_uses_dawdreamer
+
+        seen = set() if _seen is None else _seen
+        seen.add(id(self))
+        return object_uses_dawdreamer(self.fn, seen)
+
+    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
+        return _ext_fx.windowed_fx(
+            buf,
+            start_beat=self.start_beat,
+            end_beat=self.end_beat,
+            timeline=self.timeline,
+            fn=self.fn,
+            fade_ms=self.fade_ms,
+        )
+
+
 class _FXBuilders4Mixin(_FXChainMixinHost):
     """Mixin providing fluent FXChain temporal and dynamic stage builder methods."""
 
@@ -281,14 +317,14 @@ class _FXBuilders4Mixin(_FXChainMixinHost):
         if not callable(fn):
             raise TypeError(f"windowed() fn must be callable, got {type(fn).__name__}")
         return self.add_stage(
-            lambda b: _ext_fx.windowed_fx(
-                b,
+            _WindowedFXStage(
                 start_beat=start_beat,
                 end_beat=end_beat,
                 timeline=timeline,
                 fn=fn,
                 fade_ms=fade_ms,
-            )
+            ),
+            name="windowed",
         )
 
     def dynamic_eq(

@@ -20,6 +20,13 @@ from typing import ClassVar
 
 import numpy as np
 
+from vibewhl.core._midi_helpers import (
+    _CallableNoteProcessor,
+    _SeededCallableNoteProcessor,
+)
+from vibewhl.core._midi_helpers import bjorklund_pattern as _bjorklund
+from vibewhl.core._midi_helpers import clamp_pitch as _clamp_pitch
+from vibewhl.core._midi_helpers import clamp_velocity as _clamp_vel
 from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent
@@ -60,14 +67,6 @@ _NOTE_PC: dict[str, int] = {
     "BB": 10,
     "B": 11,
 }
-
-
-def _clamp_pitch(pitch: float) -> int:
-    return max(0, min(127, round(float(pitch))))
-
-
-def _clamp_vel(vel: float) -> int:
-    return max(1, min(127, round(float(vel))))
 
 
 def _clamp_cc(val: float) -> int:
@@ -121,20 +120,6 @@ def _sort_notes(notes: Sequence[NoteEvent]) -> list[NoteEvent]:
     )
 
 
-def _bjorklund(pulses: int, steps: int, rotation: int = 0) -> list[bool]:
-    if steps <= 0:
-        return []
-    if pulses <= 0:
-        return [False] * steps
-    if pulses >= steps:
-        return [True] * steps
-    pat = [((i * pulses) % steps) < pulses for i in range(steps)]
-    rot = int(rotation) % steps
-    if rot:
-        pat = pat[-rot:] + pat[:-rot]
-    return pat
-
-
 def _encode_vlq(value: int) -> bytes:
     val = max(0, int(value))
     buf = [val & 0x7F]
@@ -149,7 +134,7 @@ def _encode_vlq(value: int) -> bytes:
 # ------------------------------------------------------------------ 1. ArpgenMidi
 
 
-class ArpgenMidi:
+class ArpgenMidi(_SeededCallableNoteProcessor):
     """Multi-pattern arpeggiator with octave span, direction, gate, and swing."""
 
     PATTERNS: tuple[str, ...] = (
@@ -266,16 +251,11 @@ class ArpgenMidi:
                 t = t0 + idx * self.step_beats
         return _sort_notes(out)
 
-    def __call__(
-        self, notes: Sequence[NoteEvent], *, seed: int | None = None
-    ) -> list[NoteEvent]:
-        return self.process_notes(notes, seed=seed)
-
 
 # ------------------------------------------------------------------ 2. BassgenMidi
 
 
-class BassgenMidi:
+class BassgenMidi(_SeededCallableNoteProcessor):
     """Style- and scale-aware generative bassline MIDI event generator."""
 
     STYLES: tuple[str, ...] = (
@@ -391,16 +371,11 @@ class BassgenMidi:
             return _sort_notes([*notes, *generated])
         return _sort_notes(generated)
 
-    def __call__(
-        self, notes: Sequence[NoteEvent], *, seed: int | None = None
-    ) -> list[NoteEvent]:
-        return self.process_notes(notes, seed=seed)
-
 
 # ------------------------------------------------------------------ 3. CadenceMidi
 
 
-class CadenceMidi:
+class CadenceMidi(_SeededCallableNoteProcessor):
     """Functional harmony / chord-progression cadence MIDI generator."""
 
     CADENCE_TYPES: tuple[str, ...] = (
@@ -475,16 +450,11 @@ class CadenceMidi:
             return _sort_notes([*notes, *out])
         return _sort_notes(out)
 
-    def __call__(
-        self, notes: Sequence[NoteEvent], *, seed: int | None = None
-    ) -> list[NoteEvent]:
-        return self.process_notes(notes, seed=seed)
-
 
 # ------------------------------------------------------------------ 4. ConductorMidi
 
 
-class ConductorMidi:
+class ConductorMidi(_CallableNoteProcessor):
     """Macro phrasing, velocity arc, and rubato/agogic dynamics conductor."""
 
     CURVES: tuple[str, ...] = ("arch", "crescendo", "decrescendo", "wave", "swell")
@@ -543,14 +513,11 @@ class ConductorMidi:
             )
         return _sort_notes(out)
 
-    def __call__(self, notes: Sequence[NoteEvent]) -> list[NoteEvent]:
-        return self.process_notes(notes)
-
 
 # ------------------------------------------------------------------ 5. CounterpointerMidi
 
 
-class CounterpointerMidi:
+class CounterpointerMidi(_SeededCallableNoteProcessor):
     """Species counterpoint melodic line generator (1st, 2nd, 3rd, and 4th species)."""
 
     def __init__(
@@ -641,16 +608,11 @@ class CounterpointerMidi:
             return _sort_notes([*cantus, *cp])
         return _sort_notes(cp)
 
-    def __call__(
-        self, notes: Sequence[NoteEvent], *, seed: int | None = None
-    ) -> list[NoteEvent]:
-        return self.process_notes(notes, seed=seed)
-
 
 # ------------------------------------------------------------------ 6. DriftMidi
 
 
-class DriftMidi:
+class DriftMidi(_SeededCallableNoteProcessor):
     """Slow stochastic pitch, timing, and velocity evolutionary drift processor."""
 
     def __init__(
@@ -698,16 +660,11 @@ class DriftMidi:
             )
         return _sort_notes(out)
 
-    def __call__(
-        self, notes: Sequence[NoteEvent], *, seed: int | None = None
-    ) -> list[NoteEvent]:
-        return self.process_notes(notes, seed=seed)
-
 
 # ------------------------------------------------------------------ 7. DrumgenMidi
 
 
-class DrumgenMidi:
+class DrumgenMidi(_SeededCallableNoteProcessor):
     """Multi-kit generative drum pattern MIDI generator (GM-mapped)."""
 
     STYLES: tuple[str, ...] = (
@@ -825,16 +782,11 @@ class DrumgenMidi:
             return _sort_notes([*notes, *out])
         return _sort_notes(out)
 
-    def __call__(
-        self, notes: Sequence[NoteEvent], *, seed: int | None = None
-    ) -> list[NoteEvent]:
-        return self.process_notes(notes, seed=seed)
-
 
 # ------------------------------------------------------------------ 8. GhostMidi
 
 
-class GhostMidi:
+class GhostMidi(_SeededCallableNoteProcessor):
     """Subtle syncopated ghost-note and grace-note injector."""
 
     def __init__(
@@ -874,16 +826,11 @@ class GhostMidi:
                 )
         return _sort_notes(out)
 
-    def __call__(
-        self, notes: Sequence[NoteEvent], *, seed: int | None = None
-    ) -> list[NoteEvent]:
-        return self.process_notes(notes, seed=seed)
-
 
 # ------------------------------------------------------------------ 9. HarmonicAtlasMidi
 
 
-class HarmonicAtlasMidi:
+class HarmonicAtlasMidi(_CallableNoteProcessor):
     """Tonnetz / Neo-Riemannian harmonic lattice navigator (P, L, R transforms)."""
 
     def __init__(
@@ -948,14 +895,11 @@ class HarmonicAtlasMidi:
             return _sort_notes([*notes, *out])
         return _sort_notes(out)
 
-    def __call__(self, notes: Sequence[NoteEvent]) -> list[NoteEvent]:
-        return self.process_notes(notes)
-
 
 # ------------------------------------------------------------------ 10. LifeformMidi
 
 
-class LifeformMidi:
+class LifeformMidi(_SeededCallableNoteProcessor):
     """Conway's Game of Life cellular-automaton step sequencer."""
 
     def __init__(
@@ -1029,16 +973,11 @@ class LifeformMidi:
             return _sort_notes([*notes, *out])
         return _sort_notes(out)
 
-    def __call__(
-        self, notes: Sequence[NoteEvent], *, seed: int | None = None
-    ) -> list[NoteEvent]:
-        return self.process_notes(notes, seed=seed)
-
 
 # ------------------------------------------------------------------ 11. MarkovMidi
 
 
-class MarkovMidi:
+class MarkovMidi(_SeededCallableNoteProcessor):
     """First-order transition-matrix Markov chain melody/rhythm generator."""
 
     def __init__(
@@ -1102,16 +1041,11 @@ class MarkovMidi:
             return _sort_notes([*notes, *out])
         return _sort_notes(out)
 
-    def __call__(
-        self, notes: Sequence[NoteEvent], *, seed: int | None = None
-    ) -> list[NoteEvent]:
-        return self.process_notes(notes, seed=seed)
-
 
 # ------------------------------------------------------------------ 12. MelevolveMidi
 
 
-class MelevolveMidi:
+class MelevolveMidi(_SeededCallableNoteProcessor):
     """Genetic-algorithm / evolutionary melody mutator."""
 
     def __init__(
@@ -1184,16 +1118,11 @@ class MelevolveMidi:
             for n, p in zip(ordered, best, strict=False)
         ]
 
-    def __call__(
-        self, notes: Sequence[NoteEvent], *, seed: int | None = None
-    ) -> list[NoteEvent]:
-        return self.process_notes(notes, seed=seed)
-
 
 # ------------------------------------------------------------------ 13. MelgenMidi
 
 
-class MelgenMidi:
+class MelgenMidi(_SeededCallableNoteProcessor):
     """Contour-driven generative melody composer."""
 
     CONTOURS: tuple[str, ...] = ("arch", "ascending", "descending", "wave", "zigzag")
@@ -1271,16 +1200,11 @@ class MelgenMidi:
             return _sort_notes([*notes, *out])
         return _sort_notes(out)
 
-    def __call__(
-        self, notes: Sequence[NoteEvent], *, seed: int | None = None
-    ) -> list[NoteEvent]:
-        return self.process_notes(notes, seed=seed)
-
 
 # ------------------------------------------------------------------ 14. MnemosyneMidi
 
 
-class MnemosyneMidi:
+class MnemosyneMidi(_CallableNoteProcessor):
     """Motif memory / thematic recall and variation MIDI processor."""
 
     VARIATIONS: tuple[str, ...] = ("repeat", "transpose", "invert", "retrograde")
@@ -1339,14 +1263,11 @@ class MnemosyneMidi:
             cursor += span + self.gap_beats
         return _sort_notes(out)
 
-    def __call__(self, notes: Sequence[NoteEvent]) -> list[NoteEvent]:
-        return self.process_notes(notes)
-
 
 # ------------------------------------------------------------------ 15. OracleMidi
 
 
-class OracleMidi:
+class OracleMidi(_SeededCallableNoteProcessor):
     """Factor-oracle improvisational continuation MIDI generator."""
 
     def __init__(
@@ -1413,16 +1334,11 @@ class OracleMidi:
             cursor += self.step_beats
         return _sort_notes(out)
 
-    def __call__(
-        self, notes: Sequence[NoteEvent], *, seed: int | None = None
-    ) -> list[NoteEvent]:
-        return self.process_notes(notes, seed=seed)
-
 
 # ------------------------------------------------------------------ 16. PadseqMidi
 
 
-class PadseqMidi:
+class PadseqMidi(_CallableNoteProcessor):
     """Evolving chord-pad step sequencer with minimal-motion voice-leading."""
 
     def __init__(
@@ -1484,14 +1400,11 @@ class PadseqMidi:
             return _sort_notes([*notes, *out])
         return _sort_notes(out)
 
-    def __call__(self, notes: Sequence[NoteEvent]) -> list[NoteEvent]:
-        return self.process_notes(notes)
-
 
 # ------------------------------------------------------------------ 17. PolymeterMidi
 
 
-class PolymeterMidi:
+class PolymeterMidi(_CallableNoteProcessor):
     """Multi-lane Euclidean / polymetric polyrhythm MIDI generator."""
 
     def __init__(
@@ -1548,14 +1461,11 @@ class PolymeterMidi:
             return _sort_notes([*notes, *out])
         return _sort_notes(out)
 
-    def __call__(self, notes: Sequence[NoteEvent]) -> list[NoteEvent]:
-        return self.process_notes(notes)
-
 
 # ------------------------------------------------------------------ 18. SproutMidi
 
 
-class SproutMidi:
+class SproutMidi(_CallableNoteProcessor):
     """L-system (Lindenmayer grammar) fractal melody & rhythm generator."""
 
     def __init__(
@@ -1627,14 +1537,11 @@ class SproutMidi:
             return _sort_notes([*notes, *out])
         return _sort_notes(out)
 
-    def __call__(self, notes: Sequence[NoteEvent]) -> list[NoteEvent]:
-        return self.process_notes(notes)
-
 
 # ------------------------------------------------------------------ 19. WormsMidi
 
 
-class WormsMidi:
+class WormsMidi(_SeededCallableNoteProcessor):
     """2D pitch-time worm trajectory (ToneWorm) MIDI generator."""
 
     def __init__(
@@ -1691,16 +1598,11 @@ class WormsMidi:
             return _sort_notes([*notes, *out])
         return _sort_notes(out)
 
-    def __call__(
-        self, notes: Sequence[NoteEvent], *, seed: int | None = None
-    ) -> list[NoteEvent]:
-        return self.process_notes(notes, seed=seed)
-
 
 # ------------------------------------------------------------------ 20. XoxoloMidi
 
 
-class XoxoloMidi:
+class XoxoloMidi(_SeededCallableNoteProcessor):
     """x0x-style multi-lane accent, ratchet, and probability step sequencer."""
 
     def __init__(
@@ -1774,16 +1676,11 @@ class XoxoloMidi:
             return _sort_notes([*notes, *out])
         return _sort_notes(out)
 
-    def __call__(
-        self, notes: Sequence[NoteEvent], *, seed: int | None = None
-    ) -> list[NoteEvent]:
-        return self.process_notes(notes, seed=seed)
-
 
 # ------------------------------------------------------------------ 21. GaterMidi
 
 
-class GaterMidi:
+class GaterMidi(_CallableNoteProcessor):
     """MIDI-controlled stereo audio/note router splitting even vs odd notes."""
 
     def __init__(
@@ -1848,14 +1745,11 @@ class GaterMidi:
         even_n, odd_n = self.split_notes(notes)
         return _sort_notes([*even_n, *odd_n])
 
-    def __call__(self, notes: Sequence[NoteEvent]) -> list[NoteEvent]:
-        return self.process_notes(notes)
-
 
 # ------------------------------------------------------------------ 22. GremlinDriverMidi
 
 
-class GremlinDriverMidi:
+class GremlinDriverMidi(_SeededCallableNoteProcessor):
     """Chaotic/glitch modulation and parameter-jitter driver for Gremlin/synths."""
 
     def __init__(
@@ -1922,16 +1816,11 @@ class GremlinDriverMidi:
             )
         return _sort_notes(out)
 
-    def __call__(
-        self, notes: Sequence[NoteEvent], *, seed: int | None = None
-    ) -> list[NoteEvent]:
-        return self.process_notes(notes, seed=seed)
-
 
 # ------------------------------------------------------------------ 23. GroundMidi
 
 
-class GroundMidi:
+class GroundMidi(_CallableNoteProcessor):
     """Bass-root / pedal-tone extractor and harmonic grounding processor."""
 
     def __init__(
@@ -1978,9 +1867,6 @@ class GroundMidi:
         if self.keep_input:
             return _sort_notes([*ordered, *pedal])
         return _sort_notes(pedal)
-
-    def __call__(self, notes: Sequence[NoteEvent]) -> list[NoteEvent]:
-        return self.process_notes(notes)
 
 
 # ------------------------------------------------------------------ 24. LumaMidi
@@ -2046,7 +1932,7 @@ class LumaMidi:
 # ------------------------------------------------------------------ 25. MMixMidi
 
 
-class MMixMidi:
+class MMixMidi(_SeededCallableNoteProcessor):
     """Probabilistic / weighted MIDI stream mixer and merger."""
 
     def __init__(
@@ -2111,11 +1997,6 @@ class MMixMidi:
         self, notes: Sequence[NoteEvent], *, seed: int | None = None
     ) -> list[NoteEvent]:
         return self.mix_streams([notes], weights=[self.keep_probability], seed=seed)
-
-    def __call__(
-        self, notes: Sequence[NoteEvent], *, seed: int | None = None
-    ) -> list[NoteEvent]:
-        return self.process_notes(notes, seed=seed)
 
 
 # ------------------------------------------------------------------ 26. MidiScribe
@@ -2204,7 +2085,7 @@ class MidiScribe:
 # ------------------------------------------------------------------ 27. MixgenMidi
 
 
-class MixgenMidi:
+class MixgenMidi(_CallableNoteProcessor):
     """Automated macro mix/CC curve generator across song sections."""
 
     SHAPES: tuple[str, ...] = ("ramp_up", "ramp_down", "arch", "step_sections", "wave")
@@ -2280,9 +2161,6 @@ class MixgenMidi:
                 )
             )
         return out
-
-    def __call__(self, notes: Sequence[NoteEvent]) -> list[NoteEvent]:
-        return self.process_notes(notes)
 
 
 # ------------------------------------------------------------------ 28. PolyscribeAudioToMidi
@@ -2416,7 +2294,7 @@ class PolyscribeAudioToMidi:
 # ------------------------------------------------------------------ 29. RetuneMidi
 
 
-class RetuneMidi:
+class RetuneMidi(_CallableNoteProcessor):
     """Microtonal / Scala / Just Intonation / EDO pitch-bend & expression retuner."""
 
     SYSTEMS: tuple[str, ...] = ("edo", "just", "pythagorean", "scala")
@@ -2518,14 +2396,11 @@ class RetuneMidi:
             out.append(n.model_copy(deep=True, update={"fine_pitch_cents": cents}))
         return out
 
-    def __call__(self, notes: Sequence[NoteEvent]) -> list[NoteEvent]:
-        return self.process_notes(notes)
-
 
 # ------------------------------------------------------------------ 30. SidecarMidi
 
 
-class SidecarMidi:
+class SidecarMidi(_CallableNoteProcessor):
     """Companion harmony / counter-melody / CC follower track generator."""
 
     MODES: tuple[str, ...] = ("thirds", "fifths", "octaves", "shadow", "counter")
@@ -2583,9 +2458,6 @@ class SidecarMidi:
         if self.keep_input:
             return _sort_notes([*ordered, *companion])
         return _sort_notes(companion)
-
-    def __call__(self, notes: Sequence[NoteEvent]) -> list[NoteEvent]:
-        return self.process_notes(notes)
 
 
 __all__ = [

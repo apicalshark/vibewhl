@@ -51,6 +51,24 @@ class ParallelFX:
         self.enabled = bool(enabled)
         self.mix = float(np.clip(float(mix), 0.0, 1.0))
 
+    def uses_dawdreamer(self, _seen: set[int] | None = None) -> bool:
+        """Return True if any parallel branch invokes DawDreamer/Faust."""
+        from vibewhl.core.faust_util import object_uses_dawdreamer
+
+        seen = set() if _seen is None else _seen
+        seen.add(id(self))
+        return any(object_uses_dawdreamer(ch, seen) for ch in self.chains)
+
+    def freeze_payload(self) -> dict[str, Any]:
+        """Return deterministic state for track freeze fingerprinting."""
+        return {
+            "type": f"{type(self).__module__}.{type(self).__qualname__}",
+            "chains": list(self.chains),
+            "weights": [float(w) for w in self.weights],
+            "enabled": bool(self.enabled),
+            "mix": float(self.mix),
+        }
+
     def validate(self, *, location: str = "parallel") -> list[ValidationIssue]:
         """Preflight-validate parallel branch chains, weights, and mix without DSP."""
         issues: list[ValidationIssue] = []
@@ -539,6 +557,7 @@ def deepcopy_fx_stage_helper(
     cloned.params = params
     cloned.plugin_config = plugin_cfg
     cloned.stream_safe = bool(stage.stream_safe)
+    cloned._latency_samples = getattr(stage, "_latency_samples", None)
     return cloned
 
 
@@ -592,4 +611,5 @@ def fresh_stage_helper(
         params=params,
         plugin_config=plugin_cfg,
         stream_safe=stage.stream_safe,
+        _latency_samples=getattr(stage, "_latency_samples", None),
     )

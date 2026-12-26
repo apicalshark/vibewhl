@@ -7,7 +7,11 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from pydantic import ValidationError as PydanticValidationError
 
 import vibewhl.assembly._session_validation_helpers as _val_h
-from vibewhl.assembly._render_plan import validate_session_preflight_fields
+from vibewhl.assembly._render_plan import (
+    _UNSET_MIX_SUBTYPE,
+    resolve_mix_subtype_alias,
+    validate_session_preflight_fields,
+)
 from vibewhl.assembly._session_freeze import (
     timeline_signature,
     track_freeze_fingerprint,
@@ -67,7 +71,7 @@ class _SessionValidationMixin(_SessionMixinHost):
         m4a_bitrate: str = "320k",
         m4a_codec: str = "aac",
         m4a_max_peak_dbfs: float | None = None,
-        mix_subtype: str = "PCM_24",
+        mix_subtype: str = _UNSET_MIX_SUBTYPE,
         stem_subtype: str = "PCM_24",
         wav_subtype: str | None = None,
         dither: DitherMode = "auto",
@@ -86,6 +90,7 @@ class _SessionValidationMixin(_SessionMixinHost):
 
         Performs zero Faust compilation, zero audio synthesis, and zero disk writes.
         """
+        mix_subtype = resolve_mix_subtype_alias(mix_subtype, wav_subtype, stacklevel=2)
         report = ValidationReport()
         timeline_valid = True
         try:
@@ -108,9 +113,6 @@ class _SessionValidationMixin(_SessionMixinHost):
             delivery_preset=delivery_preset,
             mix_subtype=mix_subtype,
             stem_subtype=stem_subtype,
-            wav_subtype=wav_subtype,
-            dither=dither,
-            clip_guard=clip_guard,
             save_bus_stems=save_bus_stems,
             preserve_tail=preserve_tail,
             tail_mode=tail_mode,
@@ -323,10 +325,10 @@ class _SessionValidationMixin(_SessionMixinHost):
                         code="invalid_track_midi_fx",
                         location=f"track:{name}.midi_fx",
                         message=(
-                            f"Track '{name}' midi_fx must be a MidiFXChain or None, "
+                            f"Track '{name}' midi_fx must be a MidiFXChain, MidiFXRack, or None, "
                             f"got {type(track.midi_fx).__name__}."
                         ),
-                        hint="Pass a MidiFXChain instance or None for track midi_fx.",
+                        hint="Pass a MidiFXChain, MidiFXRack, or None for track midi_fx.",
                     )
 
             for clip_idx, clip in enumerate(clips):
@@ -349,9 +351,9 @@ class _SessionValidationMixin(_SessionMixinHost):
                             location=f"track:{name}.clips[{clip_idx}].midi_fx",
                             message=(
                                 f"PatternClip[{clip_idx}] midi_fx on track '{name}' must be a "
-                                f"MidiFXChain or None, got {type(clip.midi_fx).__name__}."
+                                f"MidiFXChain, MidiFXRack, or None, got {type(clip.midi_fx).__name__}."
                             ),
-                            hint="Pass a MidiFXChain instance or None for PatternClip.midi_fx.",
+                            hint="Pass a MidiFXChain, MidiFXRack, or None for PatternClip.midi_fx.",
                         )
 
             if track.fx is not None:

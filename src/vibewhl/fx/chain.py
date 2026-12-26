@@ -70,6 +70,8 @@ _DEPRECATED_FXCHAIN_ALIAS_TARGETS: dict[str, str] = {
     "modulate": "modulate_param",
     "add_param_modulation": "modulate_param",
     "automate_param": "modulate_param",
+    "channel_utility": "track_utility",
+    "add_plugin": "add_processor",
 }
 _DEPRECATED_FXCHAIN_ALIASES: frozenset[str] = (
     StageChainMixin._DEPRECATED_ALIASES | frozenset(_DEPRECATED_FXCHAIN_ALIAS_TARGETS)
@@ -141,6 +143,53 @@ class FXChain(
     def stage_method_names(cls) -> frozenset[str]:
         """Return the read-only allowlist of public FX stage method names."""
         return ALLOWED_PRESET_STAGES
+
+    def uses_dawdreamer(self, _seen: set[int] | None = None) -> bool:
+        """Return True if any stage in this chain may invoke DawDreamer/Faust or an opaque callable."""
+        from vibewhl.core.faust_util import object_uses_dawdreamer
+
+        seen = set() if _seen is None else _seen
+        seen.add(id(self))
+        faust_fx_mods = (
+            "vibewhl.fx.reverb",
+            "vibewhl.fx.studio_reverb",
+            "vibewhl.fx.routing",
+        )
+        for st in self._stages:
+            proc = getattr(st, "processor", None)
+            if proc is not None and callable(getattr(proc, "uses_dawdreamer", None)):
+                if proc.uses_dawdreamer(seen):
+                    return True
+                continue
+            if getattr(st, "is_plugin", False):
+                continue
+            mname = getattr(st, "method_name", None)
+            nm = str(getattr(st, "name", "")).lower()
+            proc_mod = getattr(proc, "__module__", "") if proc is not None else ""
+            proc_type_mod = type(proc).__module__ if proc is not None else ""
+            if proc_mod in faust_fx_mods or proc_type_mod in faust_fx_mods:
+                return True
+            if mname in (
+                "studio_reverb",
+                "faust_reverb",
+                "faust_dsp",
+                "sidechain_compress",
+                "zita_rev1",
+                "gated_reverb",
+            ):
+                return True
+            if any(tok in nm for tok in ("faust", "zita", "sidechain")):
+                return True
+            if "reverb" in nm and not (
+                mname is not None
+                and mname in FX_STAGE_REGISTRY
+                and proc_type_mod.startswith("vibewhl.fx.")
+                and proc_type_mod not in faust_fx_mods
+            ):
+                return True
+            if proc is not None and object_uses_dawdreamer(proc, seen):
+                return True
+        return False
 
     def _infer_name(self, processor: Any) -> str:
         mapping = {
@@ -484,7 +533,9 @@ FXChain.mid_side = _DualStageDescriptor(  # type: ignore[attr-defined]
 _wrap_stage_methods(FXChain)
 _register_builtin_stages()
 
-ALLOWED_PRESET_STAGES: frozenset[str] = frozenset(FX_STAGE_REGISTRY)
+ALLOWED_PRESET_STAGES: frozenset[str] = frozenset(
+    name for name, desc in FX_STAGE_REGISTRY.items() if not desc.deprecated
+)
 SUPPORTED_FX_STAGES: frozenset[str] = ALLOWED_PRESET_STAGES
 
 _register_fx_stage_validator(_validate_fx_stage_spec)

@@ -384,13 +384,13 @@ def test_dither_pcm24_determinism_float_skip_and_session_export(tmp_path: Path) 
 
     b_a = sess.render(
         tmp_path / "s1",
-        wav_subtype="PCM_16",
+        mix_subtype="PCM_16",
         dither="tpdf",
         dither_seed=42,
     )
     b_b = sess.render(
         tmp_path / "s2",
-        wav_subtype="PCM_16",
+        mix_subtype="PCM_16",
         dither="tpdf",
         dither_seed=42,
     )

@@ -27,7 +27,9 @@ def test_banks_text_and_json(tmp_path: Path) -> None:
 
     res_json = runner.invoke(cli.app, ["banks", "--dir", str(tmp_path), "--json"])
     assert res_json.exit_code == 0, res_json.output
-    data = json.loads(res_json.output)
+    envelope = json.loads(res_json.output)
+    assert envelope["ok"] is True
+    data = envelope["items"]
     assert len(data) == 103
 
     required_fields = {"kind", "version", "cached", "license", "path"}
@@ -55,7 +57,9 @@ def test_genres_text_and_json() -> None:
 
     res_json = runner.invoke(cli.app, ["genres", "--json"])
     assert res_json.exit_code == 0, res_json.output
-    data = json.loads(res_json.output)
+    envelope = json.loads(res_json.output)
+    assert envelope["ok"] is True
+    data = envelope["items"]
     assert set(data.keys()) == set(GENRE_PALETTES.keys())
     for name, palette in data.items():
         expected = GENRE_PALETTES[name]
@@ -338,7 +342,7 @@ def test_all_registered_cli_commands_expose_ctx_and_json_option() -> None:
     import typer
 
     commands = cli.app.registered_commands
-    assert len(commands) == 27
+    assert len(commands) == 30
     for cmd_info in commands:
         fn = cmd_info.callback
         assert fn is not None
@@ -365,3 +369,237 @@ def test_render_interactive_mode_preserves_script_stdout(tmp_path: Path) -> None
     assert render_res.exit_code == 0, render_res.output
     assert "Mastered mix:" in render_res.stdout
     assert "Render complete (1 bundle(s)):" in render_res.stdout
+
+
+def test_task6_render_missing_script_json_stderr_and_ok_envelope(
+    tmp_path: Path,
+) -> None:
+    # 1. Missing single script exits with FILE_NOT_FOUND (code 3) and ok=False.
+    missing = tmp_path / "does_not_exist.py"
+    res_missing = runner.invoke(cli.app, ["render", str(missing), "--json"])
+    assert res_missing.exit_code == int(cli.CLIExitCode.FILE_NOT_FOUND)
+    err_payload = json.loads(res_missing.stdout)
+    assert err_payload["ok"] is False
+    assert err_payload["error_code"] == "FILE_NOT_FOUND"
+
+    # 2. render --json keeps script print() in script_stdout and does not pollute stderr.
+    script = tmp_path / "noisy_render.py"
+    script.write_text(
+        "import numpy as np\n"
+        "from vibewhl.core.buffer import AudioBuffer\n"
+        "print('hello from script stdout')\n"
+        "audio = AudioBuffer(np.zeros((2, 4800), dtype=np.float32), sample_rate=48000)\n",
+        encoding="utf-8",
+    )
+    out_wav = tmp_path / "out.wav"
+    res_render = runner.invoke(
+        cli.app, ["render", str(script), "-o", str(out_wav), "--json"]
+    )
+    assert res_render.exit_code == 0, res_render.output
+    render_payload = json.loads(res_render.stdout)
+    assert render_payload["ok"] is True
+    assert "hello from script stdout" in render_payload.get("script_stdout", "")
+    assert "hello from script stdout" not in (res_render.stderr or "")
+
+    # 3. analyze --json emits ok=True on stdout while -o report.json stays unwrapped for --compare.
+    rep_file = tmp_path / "baseline_report.json"
+    res_an = runner.invoke(
+        cli.app, ["analyze", str(out_wav), "--json", "-o", str(rep_file)]
+    )
+    assert res_an.exit_code == 0, res_an.output
+    an_stdout = json.loads(res_an.stdout)
+    assert an_stdout["ok"] is True
+    saved_report = json.loads(rep_file.read_text(encoding="utf-8"))
+    assert "ok" not in saved_report
+
+    res_cmp = runner.invoke(
+        cli.app, ["analyze", str(out_wav), "--compare", str(rep_file), "--json"]
+    )
+    assert res_cmp.exit_code == 0, res_cmp.output
+    cmp_payload = json.loads(res_cmp.stdout)
+    assert cmp_payload["ok"] is True
+
+    # 4. Corrupt audio file exits with CORRUPT_AUDIO (code 4) and ok=False.
+    corrupt_mp3 = tmp_path / "corrupt.mp3"
+    corrupt_mp3.write_bytes(b"not valid mp3 audio data at all" * 10)
+    res_corrupt = runner.invoke(cli.app, ["analyze", str(corrupt_mp3), "--json"])
+    assert res_corrupt.exit_code == int(cli.CLIExitCode.CORRUPT_AUDIO)
+    corrupt_payload = json.loads(res_corrupt.stdout)
+    assert corrupt_payload["ok"] is False
+    assert corrupt_payload["error_code"] == "CORRUPT_AUDIO"
+
+
+def test_task8_serialization_finite_guards_and_workflow_cli_commands(
+    tmp_path: Path,
+) -> None:
+    import math
+
+    import numpy as np
+
+    from vibewhl.core.buffer import AudioBuffer
+    from vibewhl.core.pattern import CCEvent, Pattern, PitchBendEvent
+    from vibewhl.core.reverse_engineer import mrstft_mel_loss, stereo_metrics
+    from vibewhl.core.stems import DrumHit, DrumTransientAnalysis, StemSeparationResult
+    from vibewhl.core.warp import WarpMarker
+    from vibewhl.theory.events import NoteEvent
+    from vibewhl.theory.groove import GrooveTemplate
+
+    # 1. Dataclass to_dict / from_dict / to_json round-trips
+    hit = DrumHit(
+        time_sec=0.5,
+        beat=1.0,
+        sample_index=24000,
+        peak_db=-3.0,
+        velocity=110,
+        drum_class="kick",
+        midi_note=36,
+        spectral_centroid_hz=95.0,
+    )
+    assert DrumHit.from_dict(json.loads(hit.to_json())) == hit
+
+    dta = DrumTransientAnalysis(
+        hits=[hit], bpm=120.0, sample_rate=48000, duration_sec=2.0
+    )
+    assert DrumTransientAnalysis.from_dict(json.loads(dta.to_json())) == dta
+
+    wm = WarpMarker(source_sec=1.25, dest_beat=2.5)
+    assert WarpMarker.from_dict(json.loads(wm.to_json())) == wm
+
+    pat = Pattern(
+        name="lead",
+        notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100)],
+        cc_events=[CCEvent(controller=74, value=64, beat=0.5)],
+        pitch_bends=[PitchBendEvent(semitones=1.0, beat=0.25)],
+        length_beats=4.0,
+        tracks={
+            "alt": [
+                NoteEvent(pitch=64, start_beat=1.0, duration_beats=0.5, velocity=90)
+            ]
+        },
+    )
+    pat_rt = Pattern.from_dict(json.loads(pat.to_json()))
+    assert pat_rt == pat
+
+    gt = GrooveTemplate(
+        name="custom",
+        swing_16th=0.12,
+        timing_offsets_beats=(0.0, 0.02),
+        velocity_scales=(1.0, 0.9),
+    )
+    assert GrooveTemplate.from_dict(json.loads(gt.to_json())) == gt
+
+    buf = AudioBuffer(np.zeros((2, 4800), dtype=np.float32), sample_rate=48000)
+    ssr = StemSeparationResult(
+        stems={"drums": buf, "bass": buf},
+        mode="2stem",
+        backend="spectral",
+        sample_rate=48000,
+    )
+    ssr_dict = json.loads(ssr.to_json())
+    assert ssr_dict["mode"] == "2stem"
+    assert ssr_dict["stems"]["drums"]["num_samples"] == 4800
+    assert "data" not in ssr_dict["stems"]["drums"]
+
+    # 2. Finite guards in mrstft_mel_loss, stereo_metrics, and _emit_json(allow_nan=False)
+    bad_arr = np.full((2, 2048), np.nan, dtype=np.float32)
+    bad_arr[0, :10] = np.inf
+    bad_arr[1, :10] = -np.inf
+    loss = mrstft_mel_loss(bad_arr, bad_arr)
+    assert all(math.isfinite(v) for v in loss.values())
+    sm = stereo_metrics(bad_arr)
+    assert all(math.isfinite(v) for v in sm.values())
+
+    with pytest.raises(ValueError):
+        cli._emit_json({"bad": float("nan")})
+
+    # 3. Four new thin CLI workflow commands: transcribe, extract-groove, warp, reverse-engineer
+    t = np.linspace(0.0, 0.5, 24000, endpoint=False, dtype=np.float32)
+    tone = (0.4 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    wav_in = tmp_path / "tone.wav"
+    AudioBuffer(np.vstack([tone, tone]), sample_rate=48000).save_wav(wav_in)
+
+    # Dry-run checks for all 4 commands
+    for cmd_args in (
+        [
+            "transcribe",
+            str(wav_in),
+            str(tmp_path / "tr_dry.json"),
+            "--dry-run",
+            "--json",
+            "--compact",
+        ],
+        ["extract-groove", str(wav_in), "--dry-run", "--json", "--compact"],
+        [
+            "warp",
+            str(wav_in),
+            "-o",
+            str(tmp_path / "warped.wav"),
+            "--source-bpm",
+            "120",
+            "--target-bpm",
+            "128",
+            "--dry-run",
+            "--json",
+            "--compact",
+        ],
+        ["reverse-engineer", str(wav_in), "--dry-run", "--json", "--compact"],
+    ):
+        res = runner.invoke(cli.app, cmd_args)
+        assert res.exit_code == 0, f"{cmd_args}: {res.output}"
+        d = json.loads(res.stdout)
+        assert d["ok"] is True
+        assert d["dry_run"] is True
+
+    # Real execution for extract-groove, warp, reverse-engineer, transcribe
+    groove_out = tmp_path / "groove.json"
+    res_g = runner.invoke(
+        cli.app,
+        ["extract-groove", str(wav_in), "-o", str(groove_out), "--json", "--compact"],
+    )
+    assert res_g.exit_code == 0, res_g.output
+    assert json.loads(res_g.stdout)["ok"] is True
+    assert groove_out.exists()
+
+    # Existing output without --force exits with FILE_EXISTS error envelope
+    res_g_exists = runner.invoke(
+        cli.app,
+        ["extract-groove", str(wav_in), "-o", str(groove_out), "--json"],
+    )
+    assert res_g_exists.exit_code != 0
+    g_exists_payload = json.loads(res_g_exists.stdout)
+    assert g_exists_payload["ok"] is False
+    assert g_exists_payload["error_code"] == "FILE_EXISTS"
+
+    warp_out = tmp_path / "warped.wav"
+    res_w = runner.invoke(
+        cli.app,
+        [
+            "warp",
+            str(wav_in),
+            "-o",
+            str(warp_out),
+            "--source-bpm",
+            "120",
+            "--target-bpm",
+            "130",
+            "--json",
+        ],
+    )
+    assert res_w.exit_code == 0, res_w.output
+    assert json.loads(res_w.stdout)["ok"] is True
+    assert warp_out.exists()
+
+    res_re = runner.invoke(cli.app, ["reverse-engineer", str(wav_in), "--json"])
+    assert res_re.exit_code == 0, res_re.output
+    re_data = json.loads(res_re.stdout)
+    assert re_data["ok"] is True
+    assert "stereo" in re_data
+
+    tr_out = tmp_path / "transcribed.json"
+    res_tr = runner.invoke(
+        cli.app,
+        ["transcribe", str(wav_in), str(tr_out), "--mode", "drums", "--json"],
+    )
+    assert res_tr.exit_code == 0, res_tr.output
+    assert json.loads(res_tr.stdout)["ok"] is True
+    assert tr_out.exists()

@@ -600,28 +600,8 @@ class _SessionPreviewMixin(_SessionMixinHost):
             self._resolve_preview_routing(tracks, tl_orig)
         )
 
-        max_pos_delay_sec = max(
-            [0.0]
-            + [max(0.0, float(self.tracks[n].delay_ms)) / 1000.0 for n in needed_tracks]
-            + [max(0.0, float(self.buses[n].delay_ms)) / 1000.0 for n in needed_buses]
-        )
-        max_neg_delay_sec = max(
-            [0.0]
-            + [
-                max(0.0, -float(self.tracks[n].delay_ms)) / 1000.0
-                for n in needed_tracks
-            ]
-            + [max(0.0, -float(self.buses[n].delay_ms)) / 1000.0 for n in needed_buses]
-        )
-        pos_margin_beats = (
-            tl_orig.seconds_to_beats(max_pos_delay_sec)
-            if max_pos_delay_sec > 0.0
-            else 0.0
-        )
-        neg_margin_beats = (
-            tl_orig.seconds_to_beats(max_neg_delay_sec)
-            if max_neg_delay_sec > 0.0
-            else 0.0
+        pos_margin_beats, neg_margin_beats = self._preview_delay_margins_beats(
+            needed_tracks, needed_buses, tl_orig
         )
         render_start_beat = max(0.0, req_start_beat - preroll - pos_margin_beats)
         render_end_beat = req_end_beat + neg_margin_beats
@@ -780,7 +760,7 @@ class _SessionPreviewMixin(_SessionMixinHost):
                 preview_audio.save_wav(tmp_path)
                 if target_path.exists():
                     tmp_path.chmod(stat.S_IMODE(target_path.stat().st_mode))
-                os.replace(tmp_path, target_path)
+                tmp_path.replace(target_path)
             finally:
                 tmp_path.unlink(missing_ok=True)
             final_out_path = target_path

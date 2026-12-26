@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import math
+import threading
 from collections.abc import Iterator
 from typing import Any, Literal
 
@@ -28,13 +29,25 @@ _SAW_TABLE_SIZE: int = 8192
 _SAW_TABLE_MASK: int = _SAW_TABLE_SIZE - 1
 
 
-def _soft_ceiling(out: np.ndarray) -> AudioBuffer:
-    mag = np.abs(out)
-    over = mag > 4.0
+def _soft_ceiling(
+    out: np.ndarray,
+    *,
+    knee: float = 4.0,
+    ceiling: float = 5.0,
+) -> AudioBuffer:
+    arr = np.nan_to_num(
+        np.asarray(out, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0
+    )
+    knee_f = float(knee)
+    headroom = max(1e-6, float(ceiling) - knee_f)
+    mag = np.abs(arr)
+    over = mag > knee_f
     if np.any(over):
-        out = out.copy()
-        out[over] = np.sign(out[over]) * (4.0 + np.tanh(mag[over] - 4.0))
-    return AudioBuffer(out.astype(np.float32))
+        arr = arr.copy()
+        arr[over] = np.sign(arr[over]) * (
+            knee_f + headroom * np.tanh((mag[over] - knee_f) / headroom)
+        )
+    return AudioBuffer(arr.astype(np.float32))
 
 
 def _attack_release_envelope_blocks(
@@ -880,7 +893,11 @@ def vocoder(
     car_rms = float(np.sqrt(np.mean(car * car, dtype=np.float64)))
     if mod_rms <= 1e-12 or car_rms <= 1e-12:
         wet = np.zeros((2, n), dtype=np.float32)
-        return _soft_ceiling(mod * np.float32(1.0 - m) + wet * np.float32(m))
+        return _soft_ceiling(
+            mod * np.float32(1.0 - m) + wet * np.float32(m),
+            knee=0.90,
+            ceiling=0.995,
+        )
 
     edges = np.geomspace(f_lo, f_hi, n_bands + 1)
     edges_key = tuple(round(float(e), 6) for e in edges)
@@ -1029,12 +1046,19 @@ def vocoder(
             env_k = _upsample_block_envelope(env_blk, n, dtype=np.float32)
             wet += c_band * env_k
 
-    # Level-match wet output RMS to modulator RMS so vocoded track sits cleanly in the mix.
+    # Level-match wet output RMS to modulator RMS, peak-bounded to ~ -0.5 dBFS.
     wet_rms = float(np.sqrt(np.mean(wet * wet, dtype=np.float64)))
-    if wet_rms > 1e-12:
-        wet *= np.float32(mod_rms / wet_rms)
+    wet_peak = float(np.max(np.abs(wet)))
+    if wet_rms > 1e-12 and wet_peak > 1e-12:
+        peak_target = 0.944  # ~ -0.5 dBFS
+        makeup = min(mod_rms / wet_rms, peak_target / wet_peak)
+        wet *= np.float32(makeup)
 
-    return _soft_ceiling(mod * np.float32(1.0 - m) + wet * np.float32(m))
+    return _soft_ceiling(
+        mod * np.float32(1.0 - m) + wet * np.float32(m),
+        knee=0.90,
+        ceiling=0.995,
+    )
 
 
 def _nearest_scale_midi(midi_val: float, allowed_pcs: set[int]) -> float:
@@ -1300,6 +1324,7 @@ def _refine_f0_yin_parabolic(
 
 
 _F0_CACHE_MAX_SIZE = 16
+_F0_CACHE_LOCK = threading.Lock()
 _F0_CACHE: dict[
     tuple[bytes, int, float, float, int, int, int], tuple[np.ndarray, np.ndarray]
 ] = {}
@@ -1338,11 +1363,12 @@ def _track_f0_downsampled(
         int(hop_length),
         int(n_frames),
     )
-    cached = _F0_CACHE.get(cache_key)
-    if cached is not None:
-        # Refresh LRU recency in insertion-ordered dict
-        _F0_CACHE[cache_key] = _F0_CACHE.pop(cache_key)
-        return cached[0].copy(), cached[1].copy()
+    with _F0_CACHE_LOCK:
+        cached = _F0_CACHE.get(cache_key)
+        if cached is not None:
+            # Refresh LRU recency in insertion-ordered dict
+            _F0_CACHE[cache_key] = _F0_CACHE.pop(cache_key)
+            return cached[0].copy(), cached[1].copy()
 
     # Lazy imports after vibewhl.__init__ has already imported dawdreamer (ADR 0005).
     import librosa
@@ -1388,9 +1414,10 @@ def _track_f0_downsampled(
     if f0_ds.size == 0 or not np.any(voiced_raw):
         res_f0 = np.zeros(n_frames, dtype=np.float64)
         res_voiced = np.zeros(n_frames, dtype=bool)
-        _F0_CACHE[cache_key] = (res_f0.copy(), res_voiced.copy())
-        if len(_F0_CACHE) > _F0_CACHE_MAX_SIZE:
-            _F0_CACHE.pop(next(iter(_F0_CACHE)))
+        with _F0_CACHE_LOCK:
+            _F0_CACHE[cache_key] = (res_f0.copy(), res_voiced.copy())
+            if len(_F0_CACHE) > _F0_CACHE_MAX_SIZE:
+                _F0_CACHE.pop(next(iter(_F0_CACHE)))
         return res_f0, res_voiced
 
     f0_ds = _refine_f0_yin_parabolic(
@@ -1430,9 +1457,10 @@ def _track_f0_downsampled(
         voiced = voiced_raw
 
     f0_aligned = np.where(voiced, f0_aligned, 0.0)
-    _F0_CACHE[cache_key] = (f0_aligned.copy(), voiced.copy())
-    if len(_F0_CACHE) > _F0_CACHE_MAX_SIZE:
-        _F0_CACHE.pop(next(iter(_F0_CACHE)))
+    with _F0_CACHE_LOCK:
+        _F0_CACHE[cache_key] = (f0_aligned.copy(), voiced.copy())
+        if len(_F0_CACHE) > _F0_CACHE_MAX_SIZE:
+            _F0_CACHE.pop(next(iter(_F0_CACHE)))
     return f0_aligned, voiced
 
 

@@ -1401,10 +1401,11 @@ def _clip_to_desc(desc: dict, val: float) -> float:
 def _preset_release_seconds(
     dsp_code: str, params: dict[str, float] | None = None
 ) -> float:
-    """Longest `en.adsr` release time in a Faust DSP string (seconds).
+    """Longest release or resonator decay time in a Faust DSP string (seconds).
 
-    Resolves both numeric literals and slider-variable release arguments (using
-    `params` overrides when provided, falling back to the `hslider` default).
+    Resolves `en.adsr` release arguments (numeric literals, `params` overrides,
+    and `hslider` defaults), `decay_s`/`decay` sliders, and `pm.modeFilter`
+    numeric T60 decay literals.
     """
     import re
 
@@ -1427,7 +1428,33 @@ def _preset_release_seconds(
         )
         if slider_match:
             vals.append(float(slider_match.group(1)))
-    return float(np.clip(max(vals) if vals else 0.5, 0.08, 2.0))
+
+    # Resonator decay sliders (e.g. PhysicalSynth decay_s or custom decay sliders)
+    for decay_key in ("decay_s", "decay"):
+        if params and decay_key in params:
+            try:
+                vals.append(float(params[decay_key]))
+            except (TypeError, ValueError):
+                pass
+        else:
+            dm = re.search(
+                rf'hslider\(\s*"{decay_key}"\s*,\s*([0-9]*\.?[0-9]+)',
+                dsp_code,
+            )
+            if dm:
+                vals.append(float(dm.group(1)))
+
+    # Explicit pm.modeFilter(freq_expr, t60_literal, gain) decay literals
+    for raw_t60 in re.findall(
+        r"pm\.modeFilter\(\s*(?:[^,()]|\([^()]*\))+\s*,\s*([0-9]*\.?[0-9]+)\s*,",
+        dsp_code,
+    ):
+        try:
+            vals.append(float(raw_t60))
+        except ValueError:
+            pass
+
+    return float(np.clip(max(vals) if vals else 0.5, 0.08, 6.0))
 
 
 _COMPILED_PARAM_DEFAULTS_CACHE: dict[tuple[str, int], dict[str, float]] = {}
@@ -2903,7 +2930,7 @@ class Synth(ExpressiveInstrumentMixin):
             # (previously last sample was a hard cut mid-release when tail_seconds=0).
             inferred_tail = max(
                 float(tail_seconds),
-                min(2.0, _preset_release_seconds(self.dsp_code, self.params) + 0.1),
+                min(6.0, _preset_release_seconds(self.dsp_code, self.params) + 0.1),
             )
             total_sec = max_end_s + inferred_tail
         else:
@@ -3164,4 +3191,15 @@ class Synth(ExpressiveInstrumentMixin):
         else:
             mixed_out = mixed_render
 
-        return AudioBuffer(mixed_out).pad_or_trim(total_samples)
+        out_buf = AudioBuffer(mixed_out).pad_or_trim(total_samples)
+        if self.preset in SYNTH_PRESETS and out_buf.num_samples >= 64:
+            tail_peak = float(np.max(np.abs(out_buf.data[:, -64:])))
+            if tail_peak > 1e-3:
+                from vibewhl.core.dsp import apply_tail_fade_out
+
+                out_buf = AudioBuffer(
+                    apply_tail_fade_out(
+                        out_buf.data, fade_ms=12.0, sample_rate=SAMPLE_RATE
+                    )
+                )
+        return out_buf

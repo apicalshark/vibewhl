@@ -31,13 +31,11 @@ GOAL_KNOB_NAMES: tuple[str, ...] = (
 )
 
 __all__ = [
-    "CHANNEL_CHAIN_PRESETS",
     "GOAL_KNOB_NAMES",
     "TRACK_CHAIN_PRESETS",
     "console_strip",
     "de_harsh_eq",
     "ducked_dark_echo",
-    "get_channel_chain",
     "get_track_chain",
     "goal_knob",
     "transient_shaper",
@@ -404,4 +402,8 @@ def __getattr__(name: str) -> Any:
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | {"CHANNEL_CHAIN_PRESETS"})
+    return sorted(
+        name
+        for name in globals()
+        if name not in {"CHANNEL_CHAIN_PRESETS", "get_channel_chain"}
+    )
