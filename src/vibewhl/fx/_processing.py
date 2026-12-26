@@ -6,7 +6,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
-from pedalboard import Pedalboard, PitchShift, Reverb
+from pedalboard import (
+    HighShelfFilter,
+    LowShelfFilter,
+    PeakFilter,
+    Pedalboard,
+    PitchShift,
+    Reverb,
+)
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.fx._descriptors import FX_STAGE_REGISTRY
@@ -719,6 +726,14 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                 and isinstance(stage.processor, Reverb)
                 and stage.params.get("mix") is not None
                 and float(stage.params["mix"]) <= 0.0
+            ):
+                continue
+            if (
+                stage.is_plugin
+                and isinstance(
+                    stage.processor, (PeakFilter, LowShelfFilter, HighShelfFilter)
+                )
+                and abs(float(getattr(stage.processor, "gain_db", 0.0))) < 1e-6
             ):
                 continue
             if stage.is_plugin and stage.mix >= 1.0:

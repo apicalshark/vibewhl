@@ -736,6 +736,7 @@ class ResonanceSuppressor(_CallableFX):
     min_hz: float = 800.0
     max_hz: float = 12000.0
     mix: float = 1.0
+    sidechain: AudioBuffer | None = None
 
     def __post_init__(self) -> None:
         self.threshold_db = _validate_finite(
@@ -746,13 +747,21 @@ class ResonanceSuppressor(_CallableFX):
         self.max_hz = _validate_finite("max_hz", self.max_hz, 500.0, 22000.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
 
-    def process(self, buf: AudioBuffer) -> AudioBuffer:
-        """Attenuate narrowband harsh spectral peaks exceeding local median."""
+    def process(
+        self, buf: AudioBuffer, *, sidechain: AudioBuffer | None = None
+    ) -> AudioBuffer:
+        """Attenuate narrowband harsh spectral peaks exceeding local median (or external sidechain)."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
         n = buf.num_samples
+        sc = sidechain if sidechain is not None else self.sidechain
+        key_arr = (
+            sc.pad_or_trim(n).data.astype(np.float32, copy=False)
+            if (sc is not None and sc.num_samples > 0)
+            else dry
+        )
         n_fft = 1 << math.ceil(math.log2(max(64, n)))
         freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr))
         band_mask = (freqs >= self.min_hz) & (freqs <= self.max_hz)
@@ -761,7 +770,12 @@ class ResonanceSuppressor(_CallableFX):
         kernel = np.ones(15, dtype=np.float64) / 15.0
         for ch in range(2):
             spec = np.fft.rfft(dry[ch].astype(np.float64), n=n_fft)
-            mag = np.abs(spec)
+            key_spec = (
+                spec
+                if key_arr is dry
+                else np.fft.rfft(key_arr[ch].astype(np.float64), n=n_fft)
+            )
+            mag = np.abs(key_spec)
             smooth = np.convolve(mag, kernel, mode="same") + 1e-9
             peak_ratio = mag / smooth
             excess = np.maximum(0.0, peak_ratio - 1.6)

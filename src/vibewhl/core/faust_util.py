@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import platform
+import sys
+import tempfile
 import threading
 from collections import OrderedDict
 from collections.abc import Iterator
@@ -216,6 +220,108 @@ class PooledFaustEngine:
         return pb
 
 
+_FAUST_CACHE_SCHEMA_VERSION: int = 1
+_FAUST_CACHE_ENV = "VIBEWHL_FAUST_CACHE"
+_FAUST_CACHE_DIR_ENV = "VIBEWHL_FAUST_CACHE_DIR"
+_FAUST_CACHE_DISABLE_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
+
+
+def _resolve_faust_bitcode_cache_dir() -> Path | None:
+    """Return the Faust LLVM bitcode disk cache directory, or None if disabled."""
+    raw_flag = os.environ.get(_FAUST_CACHE_ENV, "").strip().lower()
+    if raw_flag in _FAUST_CACHE_DISABLE_VALUES:
+        return None
+    override = os.environ.get(_FAUST_CACHE_DIR_ENV, "").strip()
+    if override:
+        return Path(override).expanduser()
+    try:
+        from platformdirs import user_cache_dir
+
+        return Path(user_cache_dir("vibewhl")) / "faust_bitcode"
+    except (ImportError, OSError, RuntimeError, ValueError):
+        return None
+
+
+def _bitcode_cache_key(
+    dsp_code: str,
+    *,
+    sample_rate: int,
+    compile_flags: tuple[str, ...],
+    daw_module: Any,
+) -> str:
+    """Compute a stable, environment-scoped SHA-256 key for Faust LLVM bitcode."""
+    daw_ver = str(getattr(daw_module, "__version__", "unknown"))
+    faust_ver = str(
+        getattr(
+            daw_module, "FAUST_VERSION", getattr(daw_module, "__faust_version__", "")
+        )
+    )
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
+    plat = f"{sys.platform}-{platform.machine()}"
+    payload = json.dumps(
+        {
+            "v": _FAUST_CACHE_SCHEMA_VERSION,
+            "dsp": dsp_code,
+            "sr": int(sample_rate),
+            "flags": list(compile_flags),
+            "daw": daw_ver,
+            "faust": faust_ver,
+            "py": py_ver,
+            "plat": plat,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _load_bitcode_from_disk(cache_path: Path) -> str | None:
+    """Read and validate cached LLVM bitcode from disk, returning None on miss or error."""
+    try:
+        raw = cache_path.read_text(encoding="utf-8")
+        obj = json.loads(raw)
+        if not isinstance(obj, dict):
+            return None
+        if obj.get("v") != _FAUST_CACHE_SCHEMA_VERSION:
+            return None
+        bc = obj.get("bitcode")
+        if isinstance(bc, str) and bc:
+            return bc
+    except (OSError, ValueError, TypeError, UnicodeDecodeError):
+        return None
+    return None
+
+
+def _save_bitcode_to_disk(cache_path: Path, bitcode: str) -> None:
+    """Atomically persist LLVM bitcode to disk (mkstemp + fsync + Path.replace)."""
+    tmp_path: Path | None = None
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(
+            {"v": _FAUST_CACHE_SCHEMA_VERSION, "bitcode": bitcode},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".faust_bc_", suffix=".tmp", dir=str(cache_path.parent)
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            tmp_path.replace(cache_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    except (OSError, ValueError, TypeError):
+        return
+
+
 class FaustEnginePool:
     """Bounded, thread-safe LRU pool of compiled DawDreamer Faust engines."""
 
@@ -293,9 +399,56 @@ class FaustEnginePool:
             proc.group_voices = key.group_voices
             if key.sample_rate > 96000:
                 proc.dynamic_voices = False
+        compile_flags = ("-ftz", "2")
         if hasattr(proc, "compile_flags"):
-            proc.compile_flags = ["-ftz", "2"]
-        proc.compile()
+            proc.compile_flags = list(compile_flags)
+
+        # Transparent on-demand LLVM bitcode disk cache for non-polyphonic DSPs.
+        cache_path: Path | None = None
+        compiled_from_cache = False
+        if (
+            key.num_voices == 0
+            and hasattr(proc, "compile_from_bitcode")
+            and hasattr(proc, "__getstate__")
+        ):
+            cache_dir = _resolve_faust_bitcode_cache_dir()
+            if cache_dir is not None:
+                cache_key = _bitcode_cache_key(
+                    dsp_code,
+                    sample_rate=key.sample_rate,
+                    compile_flags=compile_flags,
+                    daw_module=daw,
+                )
+                cache_path = (
+                    cache_dir / f"v{_FAUST_CACHE_SCHEMA_VERSION}_{cache_key}.json"
+                )
+                cached_bc = _load_bitcode_from_disk(cache_path)
+                if cached_bc is not None:
+                    try:
+                        compiled_from_cache = bool(proc.compile_from_bitcode(cached_bc))
+                    except (RuntimeError, ValueError, TypeError, OSError):
+                        compiled_from_cache = False
+
+        if not compiled_from_cache:
+            proc.set_dsp_string(dsp_code)
+            proc.num_voices = key.num_voices
+            if key.num_voices > 0:
+                proc.group_voices = key.group_voices
+                if key.sample_rate > 96000:
+                    proc.dynamic_voices = False
+            if hasattr(proc, "compile_flags"):
+                proc.compile_flags = list(compile_flags)
+            proc.compile()
+            if cache_path is not None:
+                try:
+                    state = proc.__getstate__()
+                    if isinstance(state, dict):
+                        bc = state.get("bitcode")
+                        if isinstance(bc, str) and bc:
+                            _save_bitcode_to_disk(cache_path, bc)
+                except (RuntimeError, ValueError, TypeError, OSError, AttributeError):
+                    return_bc_err = True
+                    _ = return_bc_err
         raw_descs = proc.get_parameters_description()
         params_desc = tuple(dict(d) for d in raw_descs)
         default_params = tuple((str(d["name"]), float(d["value"])) for d in params_desc)

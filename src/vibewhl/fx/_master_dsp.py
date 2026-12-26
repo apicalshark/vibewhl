@@ -269,6 +269,281 @@ def _gated_band_rms(band: np.ndarray) -> float:
     return float(np.sqrt(np.mean(gated_ms)))
 
 
+def _gated_rms_from_frame_ms(
+    frame_ms: np.ndarray, ungated_rms: float, n_samples: int, frame_len: int
+) -> float:
+    """Compute 2-stage (-50 dBFS / -10 dB) gated RMS from pre-accumulated 50 ms frame MS."""
+    if n_samples == 0:
+        return 0.0
+    if n_samples < frame_len or frame_ms.size == 0:
+        return ungated_rms
+    abs_gate_sq = float(10.0 ** (-50.0 / 20.0)) ** 2
+    active_ms = frame_ms[frame_ms > abs_gate_sq]
+    if active_ms.size == 0:
+        return ungated_rms
+    active_rms = float(np.sqrt(np.mean(active_ms)))
+    rel_gate_sq = (active_rms * float(10.0 ** (-10.0 / 20.0))) ** 2
+    gated_ms = active_ms[active_ms > rel_gate_sq]
+    if gated_ms.size == 0:
+        return active_rms
+    return float(np.sqrt(np.mean(gated_ms)))
+
+
+def _fused_lr4_3band_ms_kernel(
+    data: np.ndarray,
+    sos_lo_ap: np.ndarray,
+    sos_hp_lo: np.ndarray,
+    sos_lp_hi: np.ndarray,
+    sos_hp_hi: np.ndarray,
+    frame_len: int,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    float,
+    float,
+    float,
+]:
+    """Single-pass 3-band LR4 crossover + 50 ms stereo frame MS accumulation."""
+    n = data.shape[1]
+    b_lo = np.empty((2, n), dtype=np.float32)
+    b_mid = np.empty((2, n), dtype=np.float32)
+    b_hi = np.empty((2, n), dtype=np.float32)
+
+    full_frames = n // frame_len
+    rem = n - full_frames * frame_len
+    n_frames = full_frames + (1 if rem > 0 else 0)
+    ms_lo = np.empty(n_frames, dtype=np.float64)
+    ms_mid = np.empty(n_frames, dtype=np.float64)
+    ms_hi = np.empty(n_frames, dtype=np.float64)
+
+    # Extract SOS coefficients into local scalars for register allocation
+    # sos_lo_ap: 3 sections
+    l0_b0, l0_b1, l0_b2, l0_a1, l0_a2 = (
+        sos_lo_ap[0, 0],
+        sos_lo_ap[0, 1],
+        sos_lo_ap[0, 2],
+        sos_lo_ap[0, 4],
+        sos_lo_ap[0, 5],
+    )
+    l1_b0, l1_b1, l1_b2, l1_a1, l1_a2 = (
+        sos_lo_ap[1, 0],
+        sos_lo_ap[1, 1],
+        sos_lo_ap[1, 2],
+        sos_lo_ap[1, 4],
+        sos_lo_ap[1, 5],
+    )
+    l2_b0, l2_b1, l2_b2, l2_a1, l2_a2 = (
+        sos_lo_ap[2, 0],
+        sos_lo_ap[2, 1],
+        sos_lo_ap[2, 2],
+        sos_lo_ap[2, 4],
+        sos_lo_ap[2, 5],
+    )
+    # sos_hp_lo: 2 sections
+    hl0_b0, hl0_b1, hl0_b2, hl0_a1, hl0_a2 = (
+        sos_hp_lo[0, 0],
+        sos_hp_lo[0, 1],
+        sos_hp_lo[0, 2],
+        sos_hp_lo[0, 4],
+        sos_hp_lo[0, 5],
+    )
+    hl1_b0, hl1_b1, hl1_b2, hl1_a1, hl1_a2 = (
+        sos_hp_lo[1, 0],
+        sos_hp_lo[1, 1],
+        sos_hp_lo[1, 2],
+        sos_hp_lo[1, 4],
+        sos_hp_lo[1, 5],
+    )
+    # sos_lp_hi: 2 sections
+    m0_b0, m0_b1, m0_b2, m0_a1, m0_a2 = (
+        sos_lp_hi[0, 0],
+        sos_lp_hi[0, 1],
+        sos_lp_hi[0, 2],
+        sos_lp_hi[0, 4],
+        sos_lp_hi[0, 5],
+    )
+    m1_b0, m1_b1, m1_b2, m1_a1, m1_a2 = (
+        sos_lp_hi[1, 0],
+        sos_lp_hi[1, 1],
+        sos_lp_hi[1, 2],
+        sos_lp_hi[1, 4],
+        sos_lp_hi[1, 5],
+    )
+    # sos_hp_hi: 2 sections
+    h0_b0, h0_b1, h0_b2, h0_a1, h0_a2 = (
+        sos_hp_hi[0, 0],
+        sos_hp_hi[0, 1],
+        sos_hp_hi[0, 2],
+        sos_hp_hi[0, 4],
+        sos_hp_hi[0, 5],
+    )
+    h1_b0, h1_b1, h1_b2, h1_a1, h1_a2 = (
+        sos_hp_hi[1, 0],
+        sos_hp_hi[1, 1],
+        sos_hp_hi[1, 2],
+        sos_hp_hi[1, 4],
+        sos_hp_hi[1, 5],
+    )
+
+    # Filter states for L and R (9 biquads x 2 states x 2 channels)
+    z = np.zeros((2, 9, 2), dtype=np.float64)
+
+    tot_lo = 0.0
+    tot_mid = 0.0
+    tot_hi = 0.0
+    f_idx = 0
+    f_cnt = 0
+    acc_lo = 0.0
+    acc_mid = 0.0
+    acc_hi = 0.0
+
+    for i in range(n):
+        dither = 1e-200 if (i & 31) == 0 else 0.0
+        for ch in range(2):
+            x = float(data[ch, i]) + dither
+
+            # Low band (3 sections: LR4 LP + allpass)
+            y = l0_b0 * x + z[ch, 0, 0]
+            z[ch, 0, 0] = l0_b1 * x - l0_a1 * y + z[ch, 0, 1]
+            z[ch, 0, 1] = l0_b2 * x - l0_a2 * y
+            y2 = l1_b0 * y + z[ch, 1, 0]
+            z[ch, 1, 0] = l1_b1 * y - l1_a1 * y2 + z[ch, 1, 1]
+            z[ch, 1, 1] = l1_b2 * y - l1_a2 * y2
+            ylo = l2_b0 * y2 + z[ch, 2, 0]
+            z[ch, 2, 0] = l2_b1 * y2 - l2_a1 * ylo + z[ch, 2, 1]
+            z[ch, 2, 1] = l2_b2 * y2 - l2_a2 * ylo
+
+            # HP at lo_cut -> rest
+            r1 = hl0_b0 * x + z[ch, 3, 0]
+            z[ch, 3, 0] = hl0_b1 * x - hl0_a1 * r1 + z[ch, 3, 1]
+            z[ch, 3, 1] = hl0_b2 * x - hl0_a2 * r1
+            rest = hl1_b0 * r1 + z[ch, 4, 0]
+            z[ch, 4, 0] = hl1_b1 * r1 - hl1_a1 * rest + z[ch, 4, 1]
+            z[ch, 4, 1] = hl1_b2 * r1 - hl1_a2 * rest
+
+            # Mid band (LP at hi_cut on rest)
+            m1 = m0_b0 * rest + z[ch, 5, 0]
+            z[ch, 5, 0] = m0_b1 * rest - m0_a1 * m1 + z[ch, 5, 1]
+            z[ch, 5, 1] = m0_b2 * rest - m0_a2 * m1
+            ymid = m1_b0 * m1 + z[ch, 6, 0]
+            z[ch, 6, 0] = m1_b1 * m1 - m1_a1 * ymid + z[ch, 6, 1]
+            z[ch, 6, 1] = m1_b2 * m1 - m1_a2 * ymid
+
+            # Hi band (HP at hi_cut on rest)
+            h1 = h0_b0 * rest + z[ch, 7, 0]
+            z[ch, 7, 0] = h0_b1 * rest - h0_a1 * h1 + z[ch, 7, 1]
+            z[ch, 7, 1] = h0_b2 * rest - h0_a2 * h1
+            yhi = h1_b0 * h1 + z[ch, 8, 0]
+            z[ch, 8, 0] = h1_b1 * h1 - h1_a1 * yhi + z[ch, 8, 1]
+            z[ch, 8, 1] = h1_b2 * h1 - h1_a2 * yhi
+
+            flo = np.float32(ylo)
+            fmid = np.float32(ymid)
+            fhi = np.float32(yhi)
+            b_lo[ch, i] = flo
+            b_mid[ch, i] = fmid
+            b_hi[ch, i] = fhi
+
+            dlo = float(flo)
+            dmid = float(fmid)
+            dhi = float(fhi)
+            acc_lo += dlo * dlo
+            acc_mid += dmid * dmid
+            acc_hi += dhi * dhi
+
+        f_cnt += 1
+        if f_cnt == frame_len:
+            inv_denom = 1.0 / (2.0 * frame_len)
+            ms_lo[f_idx] = acc_lo * inv_denom
+            ms_mid[f_idx] = acc_mid * inv_denom
+            ms_hi[f_idx] = acc_hi * inv_denom
+            tot_lo += acc_lo
+            tot_mid += acc_mid
+            tot_hi += acc_hi
+            acc_lo = 0.0
+            acc_mid = 0.0
+            acc_hi = 0.0
+            f_cnt = 0
+            f_idx += 1
+
+    if f_cnt > 0:
+        inv_denom = 1.0 / (2.0 * f_cnt)
+        ms_lo[f_idx] = acc_lo * inv_denom
+        ms_mid[f_idx] = acc_mid * inv_denom
+        ms_hi[f_idx] = acc_hi * inv_denom
+        tot_lo += acc_lo
+        tot_mid += acc_mid
+        tot_hi += acc_hi
+
+    inv_tot = 1.0 / (2.0 * n) if n > 0 else 0.0
+    return (
+        b_lo,
+        b_mid,
+        b_hi,
+        ms_lo,
+        ms_mid,
+        ms_hi,
+        np.sqrt(tot_lo * inv_tot),
+        np.sqrt(tot_mid * inv_tot),
+        np.sqrt(tot_hi * inv_tot),
+    )
+
+
+def _fused_comp_band_kernel(
+    band: np.ndarray,
+    thresh: float,
+    ratio_exp: float,
+    a_att: float,
+    b_att: float,
+    a_rel: float,
+    b_rel: float,
+    hop: int,
+) -> None:
+    """Single-pass fused linked detector, block-rate causal AR envelope, and gain."""
+    n = band.shape[1]
+    if n == 0:
+        return
+    inv_thresh = 1.0 / thresh
+    inv_hop = 1.0 / float(hop)
+    y1 = 0.0
+    yl = 0.0
+    k0 = 0.0
+    k1 = 0.0
+
+    start = 0
+    while start < n:
+        end = min(start + hop, n)
+        c_len = end - start
+
+        # Block mean of stereo-linked |L|, |R|
+        s = 0.0
+        for i in range(start, end):
+            s += 0.5 * (abs(float(band[0, i])) + abs(float(band[1, i])))
+        v = s / float(c_len)
+
+        # Apply strictly causal ramp from previous knots (k0 -> k1)
+        dk = (k1 - k0) * inv_hop
+        if k0 > thresh or k1 > thresh:
+            for j in range(c_len):
+                env = k0 + dk * j
+                if env > thresh:
+                    g = np.float32(np.exp(np.log(env * inv_thresh) * ratio_exp))
+                    band[0, start + j] = np.float32(band[0, start + j] * g)
+                    band[1, start + j] = np.float32(band[1, start + j] * g)
+
+        # Advance decoupled AR peak detector for subsequent blocks
+        y1_rel = a_rel * y1 + b_rel * v
+        y1 = max(y1_rel, v)
+        yl = a_att * yl + b_att * y1
+        k0 = k1
+        k1 = yl
+        start = end
+
+
 def _apply_3band_mbc(
     data: np.ndarray,
     *,
@@ -295,52 +570,39 @@ def _apply_3band_mbc(
     ):
         return data.astype(np.float32, copy=True)
 
-    from scipy import signal
+    from vibewhl.core._denormal import _get_jit_kernel
 
     n = int(data.shape[1])
-    n_ch = int(data.shape[0])
     lo_cut = float(np.clip(low_hz, 30.0, 2000.0))
     hi_cut = float(np.clip(high_hz, max(lo_cut + 100.0, 500.0), 18000.0))
 
-    # Fused 3-section SOS for low-band LP + hi_cut allpass, processed in 32,768-sample
-    # float64 chunks with carried zi state to keep working set in L2 cache.
     sos_lo_ap = _lr4_lp_allpass_sos(lo_cut, hi_cut)
     sos_hp_lo = _lr4_hp_sos(lo_cut)
     sos_lp_hi = _lr4_lp_sos(hi_cut)
     sos_hp_hi = _lr4_hp_sos(hi_cut)
 
-    b_lo = np.empty((n_ch, n), dtype=np.float32)
-    b_mid = np.empty((n_ch, n), dtype=np.float32)
-    b_hi = np.empty((n_ch, n), dtype=np.float32)
+    frame_len = max(1, round(0.050 * SAMPLE_RATE))
+    xover_kernel = _get_jit_kernel(_fused_lr4_3band_ms_kernel)
+    (
+        b_lo,
+        b_mid,
+        b_hi,
+        ms_lo,
+        ms_mid,
+        ms_hi,
+        ungated_lo,
+        ungated_mid,
+        ungated_hi,
+    ) = xover_kernel(data, sos_lo_ap, sos_hp_lo, sos_lp_hi, sos_hp_hi, frame_len)
 
-    zi_lo = np.zeros((sos_lo_ap.shape[0], n_ch, 2), dtype=np.float64)
-    zi_hp = np.zeros((sos_hp_lo.shape[0], n_ch, 2), dtype=np.float64)
-    zi_mid = np.zeros((sos_lp_hi.shape[0], n_ch, 2), dtype=np.float64)
-    zi_hi = np.zeros((sos_hp_hi.shape[0], n_ch, 2), dtype=np.float64)
-
-    chunk = 32768
-    x_buf = np.empty((n_ch, min(chunk, n)), dtype=np.float64)
-    for start in range(0, n, chunk):
-        end = min(start + chunk, n)
-        c_len = end - start
-        x_blk = x_buf[:, :c_len]
-        np.copyto(x_blk, data[:, start:end])
-        # Period-32 impulse train at 1e-200 prevents float64 LR4 subnormals on silent tails
-        # while rounding to exact 0.0 when cast to float32 on silent prefixes.
-        phase = (-start) % 32
-        x_blk[:, phase::32] += 1e-200
-
-        lo_blk, zi_lo = signal.sosfilt(sos_lo_ap, x_blk, axis=1, zi=zi_lo)
-        rest_blk, zi_hp = signal.sosfilt(sos_hp_lo, x_blk, axis=1, zi=zi_hp)
-        mid_blk, zi_mid = signal.sosfilt(sos_lp_hi, rest_blk, axis=1, zi=zi_mid)
-        hi_blk, zi_hi = signal.sosfilt(sos_hp_hi, rest_blk, axis=1, zi=zi_hi)
-
-        b_lo[:, start:end] = lo_blk
-        b_mid[:, start:end] = mid_blk
-        b_hi[:, start:end] = hi_blk
+    comp_kernel = _get_jit_kernel(_fused_comp_band_kernel)
+    hop = 16
+    fs_blk = SAMPLE_RATE / float(hop)
 
     def _comp_band_inplace(
         band: np.ndarray,
+        frame_ms: np.ndarray,
+        ungated_rms: float,
         ratio: float,
         rel_thresh_db: float,
         attack_ms: float,
@@ -349,7 +611,7 @@ def _apply_3band_mbc(
     ) -> None:
         if ratio <= 1.01:
             return
-        band_rms = _gated_band_rms(band)
+        band_rms = _gated_rms_from_frame_ms(frame_ms, ungated_rms, n, frame_len)
         if band_rms <= 1e-6:
             return
         if abs_thresh is not None and abs_thresh > 0.0:
@@ -359,28 +621,27 @@ def _apply_3band_mbc(
             )
         else:
             thresh = max(band_rms * float(10.0 ** (rel_thresh_db / 20.0)), 1e-4)
-        linked = np.abs(band[0])
-        linked += np.abs(band[1])
-        linked *= np.float32(0.5)
-        env = _causal_ar_envelope(linked, attack_ms=attack_ms, release_ms=release_ms)
-        thresh_f32 = np.float32(thresh)
-        mask = env > thresh_f32
-        if np.any(mask):
-            g = env[mask].astype(np.float32, copy=True)
-            g *= np.float32(1.0 / thresh)
-            np.log(g, out=g)
-            g *= np.float32(1.0 / float(ratio) - 1.0)
-            np.exp(g, out=g)
-            if g.size * 4 >= band.shape[1]:
-                gain_full = np.ones(band.shape[1], dtype=np.float32)
-                gain_full[mask] = g
-                band *= gain_full
-            else:
-                band[0, mask] *= g
-                band[1, mask] *= g
+        a_att = float(
+            np.exp(-1.0 / max(1e-3, (max(0.1, float(attack_ms)) / 1000.0) * fs_blk))
+        )
+        a_rel = float(
+            np.exp(-1.0 / max(1e-3, (max(0.1, float(release_ms)) / 1000.0) * fs_blk))
+        )
+        comp_kernel(
+            band,
+            float(thresh),
+            float(1.0 / float(ratio) - 1.0),
+            a_att,
+            1.0 - a_att,
+            a_rel,
+            1.0 - a_rel,
+            hop,
+        )
 
     _comp_band_inplace(
         b_lo,
+        ms_lo,
+        ungated_lo,
         ratio_lo,
         rel_thresh_db=-4.0,
         attack_ms=15.0,
@@ -389,6 +650,8 @@ def _apply_3band_mbc(
     )
     _comp_band_inplace(
         b_mid,
+        ms_mid,
+        ungated_mid,
         ratio_mid,
         rel_thresh_db=-5.0,
         attack_ms=10.0,
@@ -398,6 +661,8 @@ def _apply_3band_mbc(
     b_lo += b_mid
     _comp_band_inplace(
         b_hi,
+        ms_hi,
+        ungated_hi,
         ratio_hi,
         rel_thresh_db=-6.0,
         attack_ms=5.0,

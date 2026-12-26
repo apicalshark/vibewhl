@@ -884,6 +884,7 @@ class InstrumentRegistry:
                         "num_voices": (1.0, None),
                         "oversample": (1.0, 4.0),
                     },
+                    extra_choices={"adaptive_oversample": [False, True]},
                 ),
                 "render_parameters": param_meta(
                     SubtractiveSynth.render,
@@ -916,6 +917,7 @@ class InstrumentRegistry:
                         "num_voices": (1.0, None),
                         "oversample": (1.0, 4.0),
                     },
+                    extra_choices={"adaptive_oversample": [False, True]},
                 ),
                 "render_parameters": param_meta(
                     FMSynth.render,
@@ -947,6 +949,7 @@ class InstrumentRegistry:
                         "num_voices": (1.0, None),
                         "oversample": (1.0, 4.0),
                     },
+                    extra_choices={"adaptive_oversample": [False, True]},
                 ),
                 "render_parameters": param_meta(
                     DrawbarOrgan.render,

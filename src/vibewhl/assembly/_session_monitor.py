@@ -1,23 +1,38 @@
-"""Non-printing Control Room bus and loudness-matched Reference A/B mixin for Session."""
+"""Non-printing Control Room bus, Cue Mixes, PFL/AFL Listen bus, and Reference A/B mixin for Session."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
 from vibewhl.core.analysis import analyze_audio, compare_to_reference
 from vibewhl.core.buffer import AudioBuffer
-from vibewhl.core.errors import ParameterValidationError, validate_finite_float
+from vibewhl.core.errors import (
+    LookupValidationError,
+    ParameterValidationError,
+    validate_finite_float,
+)
+from vibewhl.core.routing_types import SendRoute
 from vibewhl.fx.chain import FXChain
+from vibewhl.fx.control_room import (
+    HeadphoneCalBand,
+    apply_control_room_dsp,
+    validate_channel_mode,
+    validate_speaker_profile,
+)
 from vibewhl.fx.effect_rack import normalize_fx_chain
 
 if TYPE_CHECKING:
     from vibewhl.assembly._session_typing import _SessionMixinHost
 else:
     _SessionMixinHost = object
+
+ListenMode = Literal["pfl", "afl"]
+_VALID_LISTEN_MODES: frozenset[str] = frozenset({"pfl", "afl"})
 
 
 @dataclass
@@ -28,11 +43,74 @@ class ControlRoomConfig:
     dim_db: float = 0.0
     mono: bool = False
     enabled: bool = True
+    speaker_profile: str = "nearfield"
+    headphone_cal: tuple[HeadphoneCalBand, ...] | None = None
+    crossfeed: bool = False
+    crossfeed_cutoff_hz: float = 700.0
+    crossfeed_feed_db: float = -4.5
+    channel_mode: str = "stereo"
 
     def __post_init__(self) -> None:
         self.dim_db = validate_finite_float("ControlRoomConfig.dim_db", self.dim_db)
         self.mono = bool(self.mono)
         self.enabled = bool(self.enabled)
+        self.speaker_profile = validate_speaker_profile(self.speaker_profile)
+        self.channel_mode = validate_channel_mode(self.channel_mode)
+        self.crossfeed = bool(self.crossfeed)
+        self.crossfeed_cutoff_hz = validate_finite_float(
+            "ControlRoomConfig.crossfeed_cutoff_hz", self.crossfeed_cutoff_hz
+        )
+        self.crossfeed_feed_db = validate_finite_float(
+            "ControlRoomConfig.crossfeed_feed_db", self.crossfeed_feed_db
+        )
+        if self.headphone_cal is not None:
+            self.headphone_cal = tuple(self.headphone_cal)
+
+
+@dataclass
+class CueMix:
+    """Non-printing performer headphone / studio cue mix reusing ``SendRoute`` tap modes."""
+
+    name: str
+    sends: dict[str, SendRoute] = field(default_factory=dict)
+    fader_db: float = 0.0
+    fx: FXChain | None = None
+    muted: bool = False
+
+    def __post_init__(self) -> None:
+        self.name = str(self.name).strip()
+        if not self.name:
+            raise ParameterValidationError(
+                "CueMix.name must be a non-empty string",
+                parameter="name",
+                value=self.name,
+            )
+        self.fader_db = validate_finite_float("CueMix.fader_db", self.fader_db)
+        self.muted = bool(self.muted)
+        if self.fx is not None:
+            self.fx = normalize_fx_chain(self.fx)
+
+
+@dataclass
+class ListenConfig:
+    """Non-printing PFL/AFL listen bus configuration."""
+
+    target: str | None = None
+    mode: ListenMode = "afl"
+    dim_others_db: float = -120.0
+
+    def __post_init__(self) -> None:
+        norm = str(self.mode).strip().lower()
+        if norm not in _VALID_LISTEN_MODES:
+            raise ParameterValidationError(
+                f"ListenConfig.mode must be 'pfl' or 'afl', got {self.mode!r}",
+                parameter="mode",
+                value=self.mode,
+            )
+        self.mode = norm  # type: ignore[assignment]
+        self.dim_others_db = validate_finite_float(
+            "ListenConfig.dim_others_db", self.dim_others_db
+        )
 
 
 @dataclass(frozen=True)
@@ -49,14 +127,48 @@ class ReferenceABResult:
     comparison: Any
 
 
+def _normalize_cue_sends(
+    sends: Mapping[str, float | SendRoute] | Sequence[SendRoute] | None,
+) -> dict[str, SendRoute]:
+    out: dict[str, SendRoute] = {}
+    if sends is None:
+        return out
+    if isinstance(sends, Mapping):
+        for src_name, val in sends.items():
+            if isinstance(val, SendRoute):
+                out[str(src_name)] = val
+            else:
+                out[str(src_name)] = SendRoute(
+                    target=str(src_name), gain_db=float(val), tap="post_fader"
+                )
+    else:
+        for route in sends:
+            out[str(route.target)] = route
+    return out
+
+
 class _SessionMonitorMixin(_SessionMixinHost):
-    """Non-printing Control Room monitoring and loudness-matched Reference A/B."""
+    """Non-printing Control Room monitoring, Cue Mixes, PFL/AFL listen bus, and Reference A/B."""
 
     def _ensure_monitor_state(self) -> ControlRoomConfig:
         cfg = getattr(self, "_control_room", None)
         if cfg is None:
             cfg = ControlRoomConfig()
             object.__setattr__(self, "_control_room", cfg)
+        return cfg
+
+    def _ensure_cue_mixes(self) -> dict[str, CueMix]:
+        cues = getattr(self, "_cue_mixes", None)
+        if cues is None:
+            cues = {}
+            object.__setattr__(self, "_cue_mixes", cues)
+        return cues
+
+    def _ensure_listen_config(self) -> ListenConfig:
+        cfg = getattr(self, "_listen_config", None)
+        if cfg is None:
+            cfg = ListenConfig()
+            object.__setattr__(self, "_listen_config", cfg)
         return cfg
 
     @property
@@ -74,14 +186,31 @@ class _SessionMonitorMixin(_SessionMixinHost):
 
     def set_control_room(
         self,
+        config: ControlRoomConfig | None = None,
         *,
         fx: Any = None,
         dim_db: float | None = None,
         mono: bool | None = None,
         enabled: bool | None = None,
+        speaker_profile: str | None = None,
+        headphone_cal: Sequence[HeadphoneCalBand] | None = None,
+        crossfeed: bool | None = None,
+        crossfeed_cutoff_hz: float | None = None,
+        crossfeed_feed_db: float | None = None,
+        channel_mode: str | None = None,
     ) -> Any:
         """Configure the non-printing Control Room monitoring bus."""
-        cfg = self._ensure_monitor_state()
+        if config is not None:
+            if not isinstance(config, ControlRoomConfig):
+                raise ParameterValidationError(
+                    f"config must be a ControlRoomConfig or None, got {type(config).__name__}",
+                    parameter="config",
+                    value=config,
+                )
+            object.__setattr__(self, "_control_room", config)
+            cfg = config
+        else:
+            cfg = self._ensure_monitor_state()
         if fx is not None:
             cfg.fx = normalize_fx_chain(fx)
         if dim_db is not None:
@@ -90,6 +219,22 @@ class _SessionMonitorMixin(_SessionMixinHost):
             cfg.mono = bool(mono)
         if enabled is not None:
             cfg.enabled = bool(enabled)
+        if speaker_profile is not None:
+            cfg.speaker_profile = validate_speaker_profile(speaker_profile)
+        if headphone_cal is not None:
+            cfg.headphone_cal = tuple(headphone_cal)
+        if crossfeed is not None:
+            cfg.crossfeed = bool(crossfeed)
+        if crossfeed_cutoff_hz is not None:
+            cfg.crossfeed_cutoff_hz = validate_finite_float(
+                "crossfeed_cutoff_hz", crossfeed_cutoff_hz
+            )
+        if crossfeed_feed_db is not None:
+            cfg.crossfeed_feed_db = validate_finite_float(
+                "crossfeed_feed_db", crossfeed_feed_db
+            )
+        if channel_mode is not None:
+            cfg.channel_mode = validate_channel_mode(channel_mode)
         return self
 
     def monitor(
@@ -106,14 +251,257 @@ class _SessionMonitorMixin(_SessionMixinHost):
         cfg = self._ensure_monitor_state()
         if not cfg.enabled:
             return out
-        cur = out
-        if cfg.fx is not None:
-            cur = cfg.fx.process(cur)
-        if cfg.mono:
-            cur = cur.apply_width(0.0)
-        if abs(cfg.dim_db) > 1e-9:
-            cur = cur.apply_gain_db(cfg.dim_db)
-        return cur
+        return apply_control_room_dsp(
+            out,
+            speaker_profile=cfg.speaker_profile,
+            headphone_cal=cfg.headphone_cal,
+            crossfeed=cfg.crossfeed,
+            crossfeed_cutoff_hz=cfg.crossfeed_cutoff_hz,
+            crossfeed_feed_db=cfg.crossfeed_feed_db,
+            channel_mode=cfg.channel_mode,
+            mono=cfg.mono,
+            dim_db=cfg.dim_db,
+            fx=cfg.fx,
+        )
+
+    # ------------------------------------------------------------------
+    # Cue Mixes (non-printing performer / headphone mixes)
+    # ------------------------------------------------------------------
+
+    @property
+    def cue_mixes(self) -> dict[str, CueMix]:
+        """Mapping of named non-printing CueMix configurations."""
+        return dict(self._ensure_cue_mixes())
+
+    def add_cue_mix(
+        self,
+        name: str,
+        *,
+        sends: Mapping[str, float | SendRoute] | Sequence[SendRoute] | None = None,
+        fader_db: float = 0.0,
+        fx: Any = None,
+        muted: bool = False,
+    ) -> CueMix:
+        """Register or update a non-printing studio cue mix."""
+        cue = CueMix(
+            name=name,
+            sends=_normalize_cue_sends(sends),
+            fader_db=fader_db,
+            fx=normalize_fx_chain(fx) if fx is not None else None,
+            muted=muted,
+        )
+        self._ensure_cue_mixes()[cue.name] = cue
+        return cue
+
+    def remove_cue_mix(self, name: str) -> Any:
+        """Remove a registered cue mix by name."""
+        cues = self._ensure_cue_mixes()
+        if name not in cues:
+            raise LookupValidationError(
+                f"Unknown cue mix {name!r}; available: {sorted(cues)}"
+            )
+        del cues[name]
+        return self
+
+    def _tap_track_audio(
+        self, track_name: str, tap: str, *, duration_beats: float | None = None
+    ) -> AudioBuffer:
+        """Render a single track tapped at ``pre_fx``, ``pre_fader``, or ``post_fader``."""
+        tracks = getattr(self, "tracks", {})
+        if track_name not in tracks:
+            raise LookupValidationError(
+                f"Unknown track {track_name!r}; available: {sorted(tracks)}"
+            )
+        trk = tracks[track_name]
+        tl = self.timeline
+        total_beats = (
+            float(duration_beats)
+            if duration_beats is not None
+            else float(getattr(self, "duration_beats", None) or 4.0)
+        )
+        total_samples = max(1, tl.beats_to_samples(total_beats))
+
+        # Render raw track clips/instrument audio (pre-FX)
+        raw = self._render_single_track_raw(trk, total_beats, total_samples)
+        if abs(float(trk.trim_db)) > 1e-9:
+            raw = raw.apply_gain_db(float(trk.trim_db))
+        if tap == "pre_fx":
+            return raw.pad_or_trim(total_samples)
+
+        post_fx = raw
+        if trk.fx is not None:
+            post_fx = trk.fx.process(post_fx, timeline=tl)
+        if tap == "pre_fader":
+            return post_fx.pad_or_trim(total_samples)
+
+        # post_fader: apply width, pan, and fader_db
+        out = post_fx
+        if abs(float(trk.width) - 1.0) > 1e-6:
+            out = out.apply_width(float(trk.width))
+        if abs(float(trk.pan)) > 1e-6:
+            out = out.apply_pan(float(trk.pan))
+        if abs(float(trk.fader_db)) > 1e-9:
+            out = out.apply_gain_db(float(trk.fader_db))
+        return out.pad_or_trim(total_samples)
+
+    def _render_single_track_raw(
+        self, trk: Any, total_beats: float, total_samples: int
+    ) -> AudioBuffer:
+        """Render a track's dry instrument/clips/audio without mutating session state."""
+        tl = self.timeline
+        acc = np.zeros((2, total_samples), dtype=np.float32)
+        if isinstance(getattr(trk, "audio", None), AudioBuffer):
+            take = min(trk.audio.num_samples, total_samples)
+            if take > 0:
+                acc[:, :take] += trk.audio.data[:, :take]
+        if trk.instrument is not None and getattr(trk, "notes", None):
+            buf = trk.instrument.render(
+                trk.notes, timeline=tl, duration_beats=total_beats
+            )
+            take = min(buf.num_samples, total_samples)
+            if take > 0:
+                acc[:, :take] += buf.data[:, :take]
+        for clip in getattr(trk, "clips", ()):
+            if hasattr(clip, "render") and callable(clip.render):
+                c_buf = clip.render(tl)
+            elif isinstance(getattr(clip, "source", None), AudioBuffer):
+                c_buf = clip.source
+            elif getattr(clip, "source", None) is not None:
+                from vibewhl.core.stream import read_audio_file
+
+                c_buf = read_audio_file(clip.source)
+            else:
+                continue
+            start_samp = max(0, tl.beats_to_samples(float(clip.start_beat)))
+            take = min(c_buf.num_samples, total_samples - start_samp)
+            if take > 0:
+                acc[:, start_samp : start_samp + take] += c_buf.data[:, :take]
+        return AudioBuffer(acc)
+
+    def render_cue(
+        self,
+        name: str,
+        *,
+        duration_beats: float | None = None,
+    ) -> AudioBuffer:
+        """Render a named non-printing CueMix reusing ``SendRoute`` tap modes."""
+        cues = self._ensure_cue_mixes()
+        if name not in cues:
+            raise LookupValidationError(
+                f"Unknown cue mix {name!r}; available: {sorted(cues)}"
+            )
+        cue = cues[name]
+        tl = self.timeline
+        total_beats = (
+            float(duration_beats)
+            if duration_beats is not None
+            else float(getattr(self, "duration_beats", None) or 4.0)
+        )
+        total_samples = max(1, tl.beats_to_samples(total_beats))
+        if cue.muted or not cue.sends:
+            return AudioBuffer.silence(total_samples)
+
+        acc = np.zeros((2, total_samples), dtype=np.float32)
+        for src_name, route in cue.sends.items():
+            if route.mute:
+                continue
+            tap_mode = str(route.tap or "post_fader")
+            tapped = self._tap_track_audio(
+                src_name, tap_mode, duration_beats=total_beats
+            )
+            if abs(float(route.gain_db)) > 1e-9:
+                tapped = tapped.apply_gain_db(float(route.gain_db))
+            take = min(tapped.num_samples, total_samples)
+            if take > 0:
+                acc[:, :take] += tapped.data[:, :take]
+
+        out = AudioBuffer(acc)
+        if cue.fx is not None:
+            out = cue.fx.process(out, timeline=tl).pad_or_trim(total_samples)
+        if abs(float(cue.fader_db)) > 1e-9:
+            out = out.apply_gain_db(float(cue.fader_db))
+        return out
+
+    # ------------------------------------------------------------------
+    # PFL / AFL Listen Bus (non-printing)
+    # ------------------------------------------------------------------
+
+    @property
+    def listen_config(self) -> ListenConfig:
+        """Current non-printing PFL/AFL listen bus configuration."""
+        return self._ensure_listen_config()
+
+    def set_listen(
+        self,
+        target: str | None,
+        *,
+        mode: ListenMode = "afl",
+        dim_others_db: float = -120.0,
+    ) -> Any:
+        """Configure the non-printing PFL/AFL listen bus target and mode."""
+        if target is not None:
+            tracks = getattr(self, "tracks", {})
+            if target not in tracks:
+                raise LookupValidationError(
+                    f"Unknown listen target track {target!r}; available: {sorted(tracks)}"
+                )
+        cfg = ListenConfig(target=target, mode=mode, dim_others_db=dim_others_db)
+        object.__setattr__(self, "_listen_config", cfg)
+        return self
+
+    def clear_listen(self) -> Any:
+        """Clear the active PFL/AFL listen bus target."""
+        return self.set_listen(None)
+
+    def listen(
+        self,
+        target: str | None = None,
+        *,
+        mode: ListenMode | None = None,
+        duration_beats: float | None = None,
+        apply_control_room: bool = True,
+    ) -> AudioBuffer:
+        """Render the non-printing PFL/AFL listen bus for ``target`` (or active listen target)."""
+        cfg = self._ensure_listen_config()
+        eff_target = target if target is not None else cfg.target
+        eff_mode: str = str(mode).strip().lower() if mode is not None else cfg.mode
+        if eff_mode not in _VALID_LISTEN_MODES:
+            raise ParameterValidationError(
+                f"listen mode must be 'pfl' or 'afl', got {eff_mode!r}",
+                parameter="mode",
+                value=eff_mode,
+            )
+        if eff_target is None:
+            raise ParameterValidationError(
+                "No listen target specified. Pass target=... or call session.set_listen(...).",
+                parameter="target",
+                value=None,
+            )
+        tap = "pre_fader" if eff_mode == "pfl" else "post_fader"
+        solo_buf = self._tap_track_audio(eff_target, tap, duration_beats=duration_beats)
+        out = solo_buf
+        if cfg.dim_others_db > -100.0:
+            # Blend dimmed full mix behind the listened track (SIP / Listen Dim)
+            tracks = getattr(self, "tracks", {})
+            dim_acc = np.zeros_like(solo_buf.data)
+            for other_name in tracks:
+                if other_name == eff_target:
+                    continue
+                other_buf = self._tap_track_audio(
+                    other_name, "post_fader", duration_beats=duration_beats
+                )
+                take = min(other_buf.num_samples, dim_acc.shape[1])
+                if take > 0:
+                    dim_acc[:, :take] += other_buf.data[:, :take]
+            dim_gain = float(10.0 ** (cfg.dim_others_db / 20.0))
+            out = AudioBuffer((solo_buf.data + dim_acc * dim_gain).astype(np.float32))
+        if apply_control_room:
+            return self.monitor(out)
+        return out
+
+    # ------------------------------------------------------------------
+    # Reference A/B
+    # ------------------------------------------------------------------
 
     @property
     def reference_audio(self) -> AudioBuffer | None:

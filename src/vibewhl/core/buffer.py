@@ -558,6 +558,72 @@ def prepare_export_frames(
     )
 
 
+def _apply_width_mono_below_kernel(
+    data: np.ndarray,
+    w: float,
+    ap_b0: float,
+    ap_b1: float,
+    ap_b2: float,
+    ap_a1: float,
+    ap_a2: float,
+    hp_b0: float,
+    hp_b1: float,
+    hp_b2: float,
+    hp_a1: float,
+    hp_a2: float,
+) -> np.ndarray:
+    """Single-pass fused M/S split, LR4 allpass on mid, LR4 HPF on side, and recombine."""
+    n = data.shape[1]
+    out = np.empty((2, n), dtype=np.float32)
+    # Direct Form II Transposed states
+    z_ap1 = 0.0
+    z_ap2 = 0.0
+    z_hp1_1 = 0.0
+    z_hp1_2 = 0.0
+    z_hp2_1 = 0.0
+    z_hp2_2 = 0.0
+    offset = 1e-24
+    flush = 1e-20
+    if w == 0.0:
+        for i in range(n):
+            m = 0.5 * (float(data[0, i]) + float(data[1, i])) + offset
+            y_ap = ap_b0 * m + z_ap1
+            z_ap1 = ap_b1 * m - ap_a1 * y_ap + z_ap2
+            z_ap2 = ap_b2 * m - ap_a2 * y_ap
+            if abs(y_ap) < flush:
+                y_ap = 0.0
+            v = np.float32(y_ap)
+            out[0, i] = v
+            out[1, i] = v
+        return out
+    for i in range(n):
+        l_val = float(data[0, i])
+        r_val = float(data[1, i])
+        m = 0.5 * (l_val + r_val) + offset
+        s = 0.5 * (l_val - r_val) + offset
+
+        y_ap = ap_b0 * m + z_ap1
+        z_ap1 = ap_b1 * m - ap_a1 * y_ap + z_ap2
+        z_ap2 = ap_b2 * m - ap_a2 * y_ap
+        if abs(y_ap) < flush:
+            y_ap = 0.0
+
+        y1 = hp_b0 * s + z_hp1_1
+        z_hp1_1 = hp_b1 * s - hp_a1 * y1 + z_hp1_2
+        z_hp1_2 = hp_b2 * s - hp_a2 * y1
+
+        y_hp = hp_b0 * y1 + z_hp2_1
+        z_hp2_1 = hp_b1 * y1 - hp_a1 * y_hp + z_hp2_2
+        z_hp2_2 = hp_b2 * y1 - hp_a2 * y_hp
+        if abs(y_hp) < flush:
+            y_hp = 0.0
+
+        s_scaled = y_hp * w
+        out[0, i] = np.float32(y_ap + s_scaled)
+        out[1, i] = np.float32(y_ap - s_scaled)
+    return out
+
+
 class AudioBuffer:
     """Canonical stereo audio buffer enforcing shape (2, N), float32, and 48000 Hz."""
 
@@ -1116,35 +1182,34 @@ class AudioBuffer:
 
         from scipy import signal
 
-        from vibewhl.core._denormal import safe_sosfilt
+        from vibewhl.core._denormal import _get_jit_kernel
 
         fc = float(np.clip(mono_below_hz, 20.0, SAMPLE_RATE * 0.45))
         sec_lp = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-        a0, a1, a2 = sec_lp[0, 3], sec_lp[0, 4], sec_lp[0, 5]
-        sos_ap = np.array([[a2, a1, a0, 1.0, a1, a2]], dtype=np.float64)
-
-        l_f64 = self._data[0].astype(np.float64)
-        r_f64 = self._data[1].astype(np.float64)
-        mid = 0.5 * (l_f64 + r_f64)
-        mid_ap = safe_sosfilt(sos_ap, mid)
-
-        if w == 0.0:
-            mid_f32 = mid_ap.astype(np.float32)
-            out = np.empty_like(self._data)
-            out[0] = mid_f32
-            out[1] = mid_f32
-            return AudioBuffer._from_trusted(out)
-
-        side = 0.5 * (l_f64 - r_f64)
+        a0, a1, a2 = float(sec_lp[0, 3]), float(sec_lp[0, 4]), float(sec_lp[0, 5])
         sec_hp = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
-        sos_hp = np.vstack((sec_hp, sec_hp))
-        side_hp = safe_sosfilt(sos_hp, side)
-        if w != 1.0:
-            side_hp *= w
+        hp_b0, hp_b1, hp_b2 = (
+            float(sec_hp[0, 0]),
+            float(sec_hp[0, 1]),
+            float(sec_hp[0, 2]),
+        )
+        hp_a1, hp_a2 = float(sec_hp[0, 4]), float(sec_hp[0, 5])
 
-        out = np.empty_like(self._data)
-        out[0] = (mid_ap + side_hp).astype(np.float32)
-        out[1] = (mid_ap - side_hp).astype(np.float32)
+        kernel = _get_jit_kernel(_apply_width_mono_below_kernel)
+        out = kernel(
+            self._data,
+            w,
+            a2,
+            a1,
+            a0,
+            a1,
+            a2,
+            hp_b0,
+            hp_b1,
+            hp_b2,
+            hp_a1,
+            hp_a2,
+        )
         return AudioBuffer._from_trusted(out)
 
     def pad_or_trim(self, num_samples: int) -> AudioBuffer:

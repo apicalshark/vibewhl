@@ -38,8 +38,8 @@ ADR_0017_PATH = (
 DSP_STACK_REF_PATH = REPO_ROOT / "reference" / "dsp-and-fx-stack.md"
 
 _EXPECTED_LIBROSA_NUMBA_IMPORTERS: dict[str, frozenset[str]] = {
+    "vibewhl.core._denormal": frozenset({"numba"}),
     "vibewhl.core.dither": frozenset({"numba"}),
-    "vibewhl.core.dsp": frozenset({"numba"}),
     "vibewhl.core.musical_analysis": frozenset({"librosa"}),
     "vibewhl.core.reverse_engineer": frozenset({"librosa"}),
     "vibewhl.core.stems": frozenset({"librosa"}),

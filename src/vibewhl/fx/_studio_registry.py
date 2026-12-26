@@ -62,6 +62,8 @@ _STREAM_SAFE_STUDIO_FX: frozenset[str] = frozenset(
 _SIDECHAIN_STUDIO_FX: dict[str, tuple[str, str]] = {
     "SidechainComp": ("sidechain", "init_param"),
     "Pump3FX": ("sidechain", "process_kwarg"),
+    "SpectralCompress": ("sidechain", "process_kwarg"),
+    "ResonanceSuppressor": ("sidechain", "process_kwarg"),
 }
 
 # Studio FX whose ``bpm`` parameter follows Timeline.bpm unless explicitly overridden.

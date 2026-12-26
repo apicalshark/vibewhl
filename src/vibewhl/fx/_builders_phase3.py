@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, Any
 
 from vibewhl.core.catalog import Param
 
@@ -581,4 +581,185 @@ class _FXBuilders5Mixin:
                 mix=mix,
             ),
             name="spectral_gate",
+        )
+
+    def spectral_sidechain_duck(
+        self,
+        *,
+        sidechain: Any = None,
+        threshold_db: Annotated[
+            float,
+            Param(min=-80.0, max=0.0, unit="dB", description="Sidechain bin threshold"),
+        ] = -24.0,
+        ratio: Annotated[
+            float,
+            Param(
+                min=1.0, max=20.0, unit="ratio", description="Spectral ducking ratio"
+            ),
+        ] = 4.0,
+        max_reduction_db: Annotated[
+            float,
+            Param(
+                min=0.0, max=48.0, unit="dB", description="Maximum per-bin attenuation"
+            ),
+        ] = 12.0,
+        min_hz: Annotated[
+            float,
+            Param(
+                min=20.0, max=20000.0, unit="Hz", description="Lower frequency bound"
+            ),
+        ] = 200.0,
+        max_hz: Annotated[
+            float,
+            Param(
+                min=40.0, max=22000.0, unit="Hz", description="Upper frequency bound"
+            ),
+        ] = 8000.0,
+        attack_ms: Annotated[
+            float,
+            Param(min=0.5, max=500.0, unit="ms", description="Attack smoothing time"),
+        ] = 10.0,
+        release_ms: Annotated[
+            float,
+            Param(min=5.0, max=2000.0, unit="ms", description="Release smoothing time"),
+        ] = 80.0,
+        n_fft: Annotated[
+            int,
+            Param(min=512, max=4096, unit="samples", description="STFT FFT size"),
+        ] = 1024,
+        hop_length: Annotated[
+            int,
+            Param(min=64, max=256, unit="samples", description="STFT hop size"),
+        ] = 256,
+        mix: Annotated[
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix ratio"),
+        ] = 1.0,
+    ) -> FXChain:
+        """Frequency-selective STFT sidechain ducker carving space for a sidechain signal."""
+        from vibewhl.fx import spectral_dynamics as _sd
+        from vibewhl.fx.validation import validate_int_range, validate_range
+
+        validate_range(
+            "threshold_db", threshold_db, min_value=-80.0, max_value=0.0, unit="dB"
+        )
+        validate_range("ratio", ratio, min_value=1.0, max_value=20.0)
+        validate_range(
+            "max_reduction_db",
+            max_reduction_db,
+            min_value=0.0,
+            max_value=48.0,
+            unit="dB",
+        )
+        validate_range("min_hz", min_hz, min_value=20.0, max_value=20000.0, unit="Hz")
+        validate_range("max_hz", max_hz, min_value=40.0, max_value=22000.0, unit="Hz")
+        validate_range(
+            "attack_ms", attack_ms, min_value=0.5, max_value=500.0, unit="ms"
+        )
+        validate_range(
+            "release_ms", release_ms, min_value=5.0, max_value=2000.0, unit="ms"
+        )
+        fft_size = validate_int_range("n_fft", n_fft, min_value=512, max_value=4096)
+        validate_int_range(
+            "hop_length", hop_length, min_value=64, max_value=min(256, fft_size // 2)
+        )
+        validate_range("mix", mix, min_value=0.0, max_value=1.0)
+        return self.add_stage(  # type: ignore[attr-defined, no-any-return]
+            lambda b: _sd.spectral_sidechain_duck(
+                b,
+                sidechain=sidechain,
+                threshold_db=threshold_db,
+                ratio=ratio,
+                max_reduction_db=max_reduction_db,
+                min_hz=min_hz,
+                max_hz=max_hz,
+                attack_ms=attack_ms,
+                release_ms=release_ms,
+                n_fft=n_fft,
+                hop_length=hop_length,
+                mix=mix,
+            ),
+            name="spectral_sidechain_duck",
+        )
+
+    def vocal_rider(
+        self,
+        *,
+        sidechain: Any = None,
+        target_db: Annotated[
+            float,
+            Param(
+                min=-48.0, max=0.0, unit="dBFS", description="Target vocal RMS level"
+            ),
+        ] = -18.0,
+        sensitivity: Annotated[
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Riding responsiveness"),
+        ] = 0.7,
+        max_boost_db: Annotated[
+            float,
+            Param(
+                min=0.0, max=24.0, unit="dB", description="Maximum upward fader boost"
+            ),
+        ] = 6.0,
+        max_cut_db: Annotated[
+            float,
+            Param(
+                min=0.0, max=24.0, unit="dB", description="Maximum downward fader cut"
+            ),
+        ] = 6.0,
+        speed_ms: Annotated[
+            float,
+            Param(
+                min=5.0,
+                max=2000.0,
+                unit="ms",
+                description="Fader smoothing time constant",
+            ),
+        ] = 80.0,
+        silence_threshold_db: Annotated[
+            float,
+            Param(min=-96.0, max=-10.0, unit="dBFS", description="Silence gate floor"),
+        ] = -50.0,
+        mix: Annotated[
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix ratio"),
+        ] = 1.0,
+    ) -> FXChain:
+        """Automatic vocal fader rider with optional backing-mix sidechain target tracking."""
+        from vibewhl.fx import spectral_dynamics as _sd
+        from vibewhl.fx.validation import validate_range
+
+        validate_range(
+            "target_db", target_db, min_value=-48.0, max_value=0.0, unit="dB"
+        )
+        validate_range("sensitivity", sensitivity, min_value=0.0, max_value=1.0)
+        validate_range(
+            "max_boost_db", max_boost_db, min_value=0.0, max_value=24.0, unit="dB"
+        )
+        validate_range(
+            "max_cut_db", max_cut_db, min_value=0.0, max_value=24.0, unit="dB"
+        )
+        validate_range("speed_ms", speed_ms, min_value=5.0, max_value=2000.0, unit="ms")
+        validate_range(
+            "silence_threshold_db",
+            silence_threshold_db,
+            min_value=-96.0,
+            max_value=-10.0,
+            unit="dB",
+        )
+        validate_range("mix", mix, min_value=0.0, max_value=1.0)
+        return self.add_stage(  # type: ignore[attr-defined, no-any-return]
+            lambda b: _sd.vocal_rider(
+                b,
+                sidechain=sidechain,
+                target_db=target_db,
+                sensitivity=sensitivity,
+                max_boost_db=max_boost_db,
+                max_cut_db=max_cut_db,
+                speed_ms=speed_ms,
+                silence_threshold_db=silence_threshold_db,
+                mix=mix,
+            ),
+            name="vocal_rider",
         )

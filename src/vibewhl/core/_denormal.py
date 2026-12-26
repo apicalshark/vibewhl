@@ -7,6 +7,7 @@ filtering without circular imports.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Sequence
 from typing import Any, overload
 
@@ -23,12 +24,36 @@ SILENCE_FLUSH_THRESHOLD: float = 1e-20
 __all__ = [
     "ANTI_DENORMAL_OFFSET",
     "SILENCE_FLUSH_THRESHOLD",
+    "_get_jit_kernel",
     "flush_subnormals",
     "prepare_loudness_frames",
     "safe_lfilter",
     "safe_sosfilt",
     "safe_sosfiltfilt",
 ]
+
+_JIT_KERNEL_CACHE: dict[str, Any] = {}
+_JIT_LOCK = threading.Lock()
+
+
+def _get_jit_kernel(fn: Any) -> Any:
+    """Lazily compile a module-level kernel once with Numba (cached), or fall back to Python."""
+    key = f"{fn.__module__}.{fn.__qualname__}"
+    cached = _JIT_KERNEL_CACHE.get(key)
+    if cached is not None:
+        return cached
+    with _JIT_LOCK:
+        cached = _JIT_KERNEL_CACHE.get(key)
+        if cached is not None:
+            return cached
+        try:
+            import numba
+        except ImportError:
+            _JIT_KERNEL_CACHE[key] = fn
+            return fn
+        compiled = numba.njit(cache=True)(fn)
+        _JIT_KERNEL_CACHE[key] = compiled
+        return compiled
 
 
 def flush_subnormals(

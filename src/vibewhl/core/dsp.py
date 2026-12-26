@@ -9,7 +9,6 @@ pitch-preserving time-stretching without upward or private cross-layer imports.
 from __future__ import annotations
 
 import math
-import threading
 from collections.abc import Callable
 from typing import Any, Literal
 
@@ -25,9 +24,6 @@ ANTI_DENORMAL_OFFSET: float = 1e-24
 # -400 dBFS: safely flushes filter residuals from ANTI_DENORMAL_OFFSET back to
 # exact digital silence (0.0) while remaining 256 dB below 24-bit PCM noise.
 SILENCE_FLUSH_THRESHOLD: float = 1e-20
-
-_JIT_KERNEL_CACHE: dict[str, Any] = {}
-_JIT_LOCK = threading.Lock()
 
 WarpMode = Literal["beats", "tones", "texture", "complex", "complex_pro", "repitch"]
 VALID_WARP_MODES: tuple[str, ...] = (
@@ -186,32 +182,13 @@ def normalize_stereo_array(
 
 
 from vibewhl.core._denormal import (
+    _get_jit_kernel,
     flush_subnormals,
     prepare_loudness_frames,
     safe_lfilter,
     safe_sosfilt,
     safe_sosfiltfilt,
 )
-
-
-def _get_jit_kernel(fn: Any) -> Any:
-    """Lazily compile a module-level kernel once with Numba (cached), or fall back to Python."""
-    key = fn.__qualname__
-    cached = _JIT_KERNEL_CACHE.get(key)
-    if cached is not None:
-        return cached
-    with _JIT_LOCK:
-        cached = _JIT_KERNEL_CACHE.get(key)
-        if cached is not None:
-            return cached
-        try:
-            import numba
-        except ImportError:
-            _JIT_KERNEL_CACHE[key] = fn
-            return fn
-        compiled = numba.njit(cache=True)(fn)
-        _JIT_KERNEL_CACHE[key] = compiled
-        return compiled
 
 
 def _decoupled_ar_envelope_kernel(
