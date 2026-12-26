@@ -19,6 +19,7 @@ bounds.
 
 from __future__ import annotations
 
+import json
 import threading
 from collections.abc import Mapping
 from typing import Any
@@ -615,13 +616,25 @@ def _clone_catalog_value(val: Any) -> Any:
     return val
 
 
+def _try_serialize_catalog_json(snapshot: dict[str, dict[str, Any]]) -> str | None:
+    try:
+        raw = json.dumps(snapshot, allow_nan=False)
+        if json.loads(raw) == snapshot:
+            return raw
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
 class InstrumentRegistry:
     """Unified index aggregating all nine sound registries and all built-in generators."""
 
     def __init__(self) -> None:
         self._catalog_lock = threading.RLock()
         self._catalog_version: int = 0
-        self._catalog_cache: tuple[int, dict[str, dict[str, Any]]] | None = None
+        self._catalog_cache: (
+            tuple[int, dict[str, dict[str, Any]], str | None] | None
+        ) = None
 
     @property
     def catalog_version(self) -> int:
@@ -715,21 +728,27 @@ class InstrumentRegistry:
             "Valid namespaces: faust_sfx, drum_kit, sfxr, foley."
         )
 
-    def to_catalog(self, query: str | None = None) -> dict[str, dict[str, Any]]:
-        """Build the unified metadata catalog for every instrument and sound generator."""
+    def _get_catalog_snapshot(self) -> tuple[dict[str, dict[str, Any]], str | None]:
         with self._catalog_lock:
             cached = self._catalog_cache
             if cached is None or cached[0] != self._catalog_version:
                 snapshot = self._build_unfiltered_catalog()
-                self._catalog_cache = (self._catalog_version, snapshot)
-            else:
-                snapshot = cached[1]
+                cached_json = _try_serialize_catalog_json(snapshot)
+                self._catalog_cache = (self._catalog_version, snapshot, cached_json)
+                return snapshot, cached_json
+            return cached[1], cached[2]
+
+    def to_catalog(self, query: str | None = None) -> dict[str, dict[str, Any]]:
+        """Build the unified metadata catalog for every instrument and sound generator."""
+        snapshot, cached_json = self._get_catalog_snapshot()
         if query:
             return {
                 k: _clone_catalog_value(v)
                 for k, v in snapshot.items()
                 if _matches(v, query)
             }
+        if cached_json is not None:
+            return json.loads(cached_json)  # type: ignore[no-any-return]
         return {k: _clone_catalog_value(v) for k, v in snapshot.items()}
 
     def _build_unfiltered_catalog(self) -> dict[str, dict[str, Any]]:
@@ -884,6 +903,7 @@ class InstrumentRegistry:
                         "num_voices": (1.0, None),
                         "oversample": (1.0, 4.0),
                     },
+                    extra_choices={"adaptive_oversample": [False, True]},
                 ),
                 "render_parameters": param_meta(
                     SubtractiveSynth.render,
@@ -916,6 +936,7 @@ class InstrumentRegistry:
                         "num_voices": (1.0, None),
                         "oversample": (1.0, 4.0),
                     },
+                    extra_choices={"adaptive_oversample": [False, True]},
                 ),
                 "render_parameters": param_meta(
                     FMSynth.render,
@@ -947,6 +968,7 @@ class InstrumentRegistry:
                         "num_voices": (1.0, None),
                         "oversample": (1.0, 4.0),
                     },
+                    extra_choices={"adaptive_oversample": [False, True]},
                 ),
                 "render_parameters": param_meta(
                     DrawbarOrgan.render,
@@ -3351,7 +3373,7 @@ class InstrumentRegistry:
         import vibewhl.instruments as _instruments_pkg
         from vibewhl.core.errors import LookupValidationError
 
-        cat = self.to_catalog()
+        cat, _ = self._get_catalog_snapshot()
         if name not in cat:
             raise LookupValidationError(
                 f"Unknown instrument/generator '{name}'. Available: {', '.join(sorted(cat))}",
@@ -3366,12 +3388,12 @@ class InstrumentRegistry:
 
     def get(self, name: str) -> dict[str, Any]:
         """Return catalog metadata for a single registered instrument/generator."""
-        cat = self.to_catalog()
+        cat, _ = self._get_catalog_snapshot()
         if name not in cat:
             raise KeyError(
                 f"Unknown instrument/generator '{name}'. Available: {', '.join(sorted(cat))}"
             )
-        return cat[name]
+        return _clone_catalog_value(cat[name])  # type: ignore[no-any-return]
 
     def list_entries(
         self,

@@ -965,6 +965,8 @@ class TimezoneFX(_CallableFX):
         n = x.shape[1]
         if n == 0:
             return AudioBuffer(x.copy())
+        if self.mix <= 0.0 and not self.preserve_tail:
+            return AudioBuffer(x.copy())
         inp = x.copy()
         if self.swell:
             ramp = np.minimum(1.0, np.arange(n, dtype=np.float32) / max(1.0, 0.25 * sr))
@@ -993,31 +995,67 @@ class TimezoneFX(_CallableFX):
             tail_n = round(float(np.clip(eff_tail_s, 0.0, 16.0)) * sr)
         else:
             tail_n = 0
-        plate = _fdn_reverb(
-            inp,
-            sr,
-            decay_s=base_decay * 0.75,
-            damping_hz=damp_hz,
-            predelay_ms=pre_ms * 0.5,
-            mod_depth=self.mod,
-            width=self.width,
-            line_delays_ms=(19.3, 23.7, 29.1, 34.9),
-            tail_samples=tail_n,
-            fade_out_ms=20.0,
-        )
-        cosmic = _fdn_reverb(
-            inp,
-            sr,
-            decay_s=base_decay * 1.35,
-            damping_hz=damp_hz * 0.85,
-            predelay_ms=pre_ms,
-            mod_depth=self.mod * 1.4,
-            width=self.width * 1.2,
-            line_delays_ms=(47.1, 59.3, 71.9, 89.3, 107.1, 131.7),
-            tail_samples=tail_n,
-            fade_out_ms=20.0,
-        )
-        wet = (1.0 - m_eff) * plate + m_eff * cosmic
+        if self.mix <= 0.0:
+            out = (
+                np.pad(x, ((0, 0), (0, tail_n)), mode="constant")
+                if tail_n > 0
+                else x.copy()
+            )
+            return AudioBuffer(out.astype(np.float32, copy=False))
+        if m_eff >= 1.0 - 1e-6:
+            wet = _fdn_reverb(
+                inp,
+                sr,
+                decay_s=base_decay * 1.35,
+                damping_hz=damp_hz * 0.85,
+                predelay_ms=pre_ms,
+                mod_depth=self.mod * 1.4,
+                width=self.width * 1.2,
+                line_delays_ms=(47.1, 59.3, 71.9, 89.3, 107.1, 131.7),
+                tail_samples=tail_n,
+                fade_out_ms=20.0,
+            )
+        elif m_eff <= 1e-6:
+            wet = _fdn_reverb(
+                inp,
+                sr,
+                decay_s=base_decay * 0.75,
+                damping_hz=damp_hz,
+                predelay_ms=pre_ms * 0.5,
+                mod_depth=self.mod,
+                width=self.width,
+                line_delays_ms=(19.3, 23.7, 29.1, 34.9),
+                tail_samples=tail_n,
+                fade_out_ms=20.0,
+            )
+        else:
+            plate = _fdn_reverb(
+                inp,
+                sr,
+                decay_s=base_decay * 0.75,
+                damping_hz=damp_hz,
+                predelay_ms=pre_ms * 0.5,
+                mod_depth=self.mod,
+                width=self.width,
+                line_delays_ms=(19.3, 23.7, 29.1, 34.9),
+                tail_samples=tail_n,
+                fade_out_ms=20.0,
+            )
+            cosmic = _fdn_reverb(
+                inp,
+                sr,
+                decay_s=base_decay * 1.35,
+                damping_hz=damp_hz * 0.85,
+                predelay_ms=pre_ms,
+                mod_depth=self.mod * 1.4,
+                width=self.width * 1.2,
+                line_delays_ms=(47.1, 59.3, 71.9, 89.3, 107.1, 131.7),
+                tail_samples=tail_n,
+                fade_out_ms=20.0,
+            )
+            wet = (np.float32(1.0 - m_eff) * plate + np.float32(m_eff) * cosmic).astype(
+                np.float32, copy=False
+            )
 
         # Era coloration & X modifier
         if self.era == "neon":
@@ -1211,8 +1249,10 @@ class SchlafwagenFX(_CallableFX):
                 oversample=self.oversample,
                 sample_rate=sr,
             )
-            blended = _blend(x, wet, self.mix)
-            return AudioBuffer(_sanitize(dc_block(blended.data, sample_rate=sr)))
+            wet = _sanitize(
+                dc_block(wet.astype(np.float32, copy=False), sample_rate=sr)
+            )
+            return _blend(x, wet, self.mix)
         return _blend(x, wet, self.mix)
 
 
@@ -1298,6 +1338,13 @@ class BandsalatFX(_CallableFX):
                 "default": "init",
             },
         }
+
+    @property
+    def latency_samples(self) -> int:
+        """Deterministic 48 kHz processing latency in samples."""
+        if self.mix <= 0.0:
+            return 0
+        return 576
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         x = buf.data

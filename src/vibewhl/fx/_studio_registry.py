@@ -48,6 +48,73 @@ _NON_PROCESSOR_ANALYZER_NAMES: dict[str, str] = {
 
 _STUDIO_FX_CLASS_CACHE: dict[str, type[Any]] = {}
 
+# Verified mathematically memoryless (odd-chunk invariant) studio FX.
+_STREAM_SAFE_STUDIO_FX: frozenset[str] = frozenset(
+    {
+        "EMixFX",
+        "PMixFX",
+        "ScopeAnalyzer",
+    }
+)
+
+# Studio FX supporting Session/FXChain sidechain_trigger routing:
+# stage_name -> (sidechain_param, sidechain_delivery)
+_SIDECHAIN_STUDIO_FX: dict[str, tuple[str, str]] = {
+    "SidechainComp": ("sidechain", "init_param"),
+    "Pump3FX": ("sidechain", "process_kwarg"),
+    "SpectralCompress": ("sidechain", "process_kwarg"),
+    "ResonanceSuppressor": ("sidechain", "process_kwarg"),
+}
+
+# Studio FX whose ``bpm`` parameter follows Timeline.bpm unless explicitly overridden.
+_TEMPO_CONTEXT_STUDIO_FX: frozenset[str] = frozenset(
+    {
+        "BeatRepeat",
+        "BeatStretcher",
+        "LuftpumpeFX",
+        "Pump3FX",
+        "Reverser",
+        "SchluckaufFX",
+        "Stutter",
+        "TranceGate",
+        "TuersteherFX",
+    }
+)
+
+
+def _bandsalat_latency_samples(params: dict[str, Any]) -> int:
+    if float(params.get("mix", 1.0)) <= 0.0:
+        return 0
+    oversample = int(params.get("oversample", 4))
+    crunch = float(params.get("crunch", 0.3))
+    os_extra = 5 if (crunch > 1e-4 and oversample > 1) else 0
+    return 633 + os_extra
+
+
+def _spindown_latency_samples(params: dict[str, Any]) -> int:
+    if float(params.get("mix", 1.0)) <= 0.0:
+        return 0
+    return 306
+
+
+# Deterministic 48 kHz impulse latencies for non-delay latency-introducing studio FX.
+_STUDIO_FX_LATENCY: dict[str, int | Callable[[dict[str, Any]], int]] = {
+    "BandsalatFX": _bandsalat_latency_samples,
+    "Circulator": lambda p: 149 if float(p.get("mix", 1.0)) > 0.0 else 0,
+    "LadderFX": lambda p: 16 if float(p.get("mix", 1.0)) > 0.0 else 0,
+    "PitchLockFilter": lambda p: 25 if float(p.get("mix", 1.0)) > 0.0 else 0,
+    "Rotary": lambda p: 116 if float(p.get("mix", 1.0)) > 0.0 else 0,
+    "SpenseFX": lambda p: 190 if float(p.get("mix", 1.0)) > 0.0 else 0,
+    "SpindownFX": _spindown_latency_samples,
+    "SplayFX": lambda p: 47 if float(p.get("mix", 1.0)) > 0.0 else 0,
+    "TapeWobble": lambda p: 314 if float(p.get("mix", 1.0)) > 0.0 else 0,
+    "TreatmentFX": lambda p: 154 if float(p.get("mix", 1.0)) > 0.0 else 0,
+    "VocodeBank": lambda p: 271 if float(p.get("mix", 1.0)) > 0.0 else 0,
+    "VoxmodFX": lambda p: 106 if float(p.get("mix", 1.0)) > 0.0 else 0,
+    "WarmLadder": lambda p: 16 if float(p.get("mix", 1.0)) > 0.0 else 0,
+    "WhirligigFX": lambda p: 71 if float(p.get("mix", 1.0)) > 0.0 else 0,
+}
+
 
 def _import_studio_fx_module(mod_path: str) -> Any:
     """Lazily import one of the 9 PR #203 studio FX submodules using static imports."""
@@ -202,6 +269,24 @@ def extract_studio_fx_params(instance: Any) -> dict[str, Any]:
     return params
 
 
+def infer_studio_fx_explicit_params(
+    stage_name: str,
+    extracted_params: Mapping[str, Any],
+    *,
+    call_params: Mapping[str, Any] | None = None,
+    from_instance: bool = True,
+) -> set[str]:
+    """Infer explicitly overridden parameter keys for a studio FX stage."""
+    explicit: set[str] = set(call_params.keys()) if call_params else set()
+    if from_instance:
+        defaults = _STUDIO_FX_DEFAULTS.get(stage_name)
+        if defaults:
+            for k, v in extracted_params.items():
+                if k in defaults and defaults[k] != v:
+                    explicit.add(k)
+    return explicit
+
+
 def build_studio_fx_processor(
     stage_name: str,
     params: Mapping[str, Any],
@@ -233,6 +318,8 @@ def register_studio_fx_stages(
         presets,
         has_internal_mix,
     ) in _STUDIO_FX_SPECS.items():
+        sc_meta = _SIDECHAIN_STUDIO_FX.get(stage_name)
+        has_tempo = stage_name in _TEMPO_CONTEXT_STUDIO_FX
         register_fn(
             descriptor_cls(
                 name=stage_name,
@@ -244,7 +331,13 @@ def register_studio_fx_stages(
                 description=description,
                 presets=presets,
                 has_internal_mix=has_internal_mix,
-                stream_safe=False,
+                supports_sidechain_context=sc_meta is not None,
+                sidechain_param=sc_meta[0] if sc_meta is not None else None,
+                sidechain_delivery=sc_meta[1] if sc_meta is not None else "init_param",
+                supports_tempo_context=has_tempo,
+                tempo_param="bpm" if has_tempo else None,
+                stream_safe=stage_name in _STREAM_SAFE_STUDIO_FX,
+                latency_samples=_STUDIO_FX_LATENCY.get(stage_name, 0),
                 dispatch_mode="studio_fx",
             )
         )

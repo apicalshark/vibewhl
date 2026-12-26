@@ -108,20 +108,48 @@ class MidiFXRack:
         )
         return self
 
+    @classmethod
+    def _resolve_macro_index(cls, macro_index: int | str) -> int:
+        """Resolve 0-based int ``0..7`` or ``'macro_1'``..``'macro_8'`` to ``0..7``."""
+        if isinstance(macro_index, bool):
+            raise ParameterValidationError(
+                f"MidiFXRack macro_index must be an int in 0..{cls.NUM_MACROS - 1} "
+                f"or 'macro_1'..'macro_{cls.NUM_MACROS}', got bool {macro_index!r}"
+            )
+        if isinstance(macro_index, (int, np.integer)):
+            idx = int(macro_index)
+            if 0 <= idx < cls.NUM_MACROS:
+                return idx
+            raise ParameterValidationError(
+                f"MidiFXRack macro_index must be in 0..{cls.NUM_MACROS - 1}, got {macro_index}"
+            )
+        if isinstance(macro_index, str):
+            norm = macro_index.strip().lower()
+            if norm.startswith("macro_"):
+                suffix = norm[len("macro_") :]
+                if suffix.isdigit():
+                    one_based = int(suffix)
+                    if 1 <= one_based <= cls.NUM_MACROS:
+                        return one_based - 1
+            raise ParameterValidationError(
+                f"MidiFXRack macro must be in 0..{cls.NUM_MACROS - 1} or "
+                f"'macro_1'..'macro_{cls.NUM_MACROS}', got {macro_index!r}"
+            )
+        raise ParameterValidationError(
+            f"MidiFXRack macro_index must be an int in 0..{cls.NUM_MACROS - 1} "
+            f"or 'macro_1'..'macro_{cls.NUM_MACROS}', got {type(macro_index).__name__}"
+        )
+
     def map_macro(
         self,
-        macro_index: int,
+        macro_index: int | str,
         chain_name: str,
         stage: int | str,
         param: str,
         min_value: float,
         max_value: float,
     ) -> MidiFXRack:
-        idx = int(macro_index)
-        if idx < 0 or idx >= self.NUM_MACROS:
-            raise ParameterValidationError(
-                f"MidiFXRack macro_index must be in 0..{self.NUM_MACROS - 1}, got {macro_index}"
-            )
+        idx = self._resolve_macro_index(macro_index)
         self.macro_mappings.append(
             MidiMacroMapping(
                 macro_index=idx,
@@ -134,12 +162,27 @@ class MidiFXRack:
         )
         return self
 
-    def set_macro(self, macro_index: int, value: float) -> MidiFXRack:
-        idx = int(macro_index)
-        if idx < 0 or idx >= self.NUM_MACROS:
-            raise ParameterValidationError(
-                f"MidiFXRack macro_index must be in 0..{self.NUM_MACROS - 1}, got {macro_index}"
-            )
+    def bind_macro(
+        self,
+        macro_index: int | str,
+        chain_name: str,
+        stage: int | str,
+        param: str,
+        min_value: float,
+        max_value: float,
+    ) -> MidiFXRack:
+        """Bind a macro slot (``0..7`` or ``'macro_1'``..``'macro_8'``) to a chain stage param."""
+        return self.map_macro(
+            macro_index=macro_index,
+            chain_name=chain_name,
+            stage=stage,
+            param=param,
+            min_value=min_value,
+            max_value=max_value,
+        )
+
+    def set_macro(self, macro_index: int | str, value: float) -> MidiFXRack:
+        idx = self._resolve_macro_index(macro_index)
         self.macros[idx] = float(np.clip(float(value), 0.0, 1.0))
         return self
 
@@ -369,7 +412,11 @@ class MidiFXRack:
                         target_idx = i
                         break
             if target_idx is not None:
-                stages[target_idx].params[m.param] = val
+                cur_val = stages[target_idx].params.get(m.param)
+                if isinstance(cur_val, int) and not isinstance(cur_val, bool):
+                    stages[target_idx].params[m.param] = round(val)
+                else:
+                    stages[target_idx].params[m.param] = val
         return cloned
 
     def process(
@@ -404,6 +451,21 @@ class MidiFXRack:
         out_cc.sort(key=lambda e: (e.beat, e.channel, e.controller))
         out_bends.sort(key=lambda e: (e.beat, e.channel))
         return out_notes, out_cc, out_bends
+
+    def process_notes(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        seed: int | None = None,
+        key_resolver: Callable[[float], Any] | None = None,
+    ) -> list[NoteEvent]:
+        """Convenience wrapper returning only transformed notes."""
+        out_notes, _, _ = self.process(
+            notes,
+            seed=seed,
+            key_resolver=key_resolver,
+        )
+        return out_notes
 
     def inspect(self) -> dict[str, Any]:
         return {

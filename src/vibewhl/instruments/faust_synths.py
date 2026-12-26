@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Any
 
@@ -1796,6 +1797,95 @@ def _resample_control_array(arr: np.ndarray, target_len: int) -> np.ndarray:
     return np.interp(x_new, x_old, arr.astype(np.float64)).astype(np.float32)
 
 
+_NONLINEAR_EFFECT_RE = re.compile(
+    r"\b(?:tanh|atan|atan2|cubicnl|softclip|hardclip|clip|fold|dist|overdrive|pow|aa\.\w+)\b|\^",
+    re.IGNORECASE,
+)
+
+
+def _global_effect_is_linear(dsp_code: str) -> bool:
+    """Return True if the Faust ``effect = ...;`` clause contains only linear DSP."""
+    m = re.search(r"^\s*effect\s*=(.+?);", dsp_code, re.MULTILINE | re.DOTALL)
+    if not m:
+        return True
+    body = m.group(1)
+    return _NONLINEAR_EFFECT_RE.search(body) is None
+
+
+def _estimate_peak_polyphony(
+    notes: Sequence[NoteEvent], tl: Timeline, release_sec: float
+) -> int:
+    """Return maximum simultaneous active+releasing note count via sweep-line."""
+    if not notes:
+        return 0
+    events: list[tuple[float, int]] = []
+    rel = max(0.0, float(release_sec))
+    for n in notes:
+        s = tl.note_start_seconds(n)
+        e = s + tl.note_duration_seconds(n) + rel
+        events.append((s, 1))
+        events.append((e, -1))
+    events.sort(key=lambda item: (item[0], item[1]))
+    cur = 0
+    peak = 0
+    for _t, delta in events:
+        cur += delta
+        peak = max(peak, cur)
+    return peak
+
+
+def _preallocate_poly_note_batches(
+    scheduled: Sequence[tuple[int, int, float, float]],
+    *,
+    max_voices: int,
+    release_sec: float,
+    static_voices: bool = False,
+) -> list[list[tuple[int, int, float, float]]]:
+    """Partition scheduled notes into voice-safe batches so DawDreamer never steals releasing voices.
+
+    Each returned batch has at most ``max_voices`` simultaneously active+releasing
+    notes at any point in time (and at most ``max_voices`` total notes when
+    ``static_voices=True``, because DawDreamer with ``dynamic_voices=False`` never
+    returns released voices to the free pool), eliminating DawDreamer C++
+    ``Steal release voice`` messages without mutating file descriptors or dropping notes.
+    """
+    if not scheduled or max_voices <= 0:
+        return [list(scheduled)] if scheduled else []
+    ordered = sorted(scheduled, key=lambda item: (item[2], item[0]))
+    if static_voices:
+        return [ordered[i : i + max_voices] for i in range(0, len(ordered), max_voices)]
+    # Safety margin slightly above DawDreamer's release_length window
+    rel_pad = max(0.0, float(release_sec)) + 0.02
+    batches: list[list[tuple[int, int, float, float]]] = []
+    batch_slots: list[list[float]] = []
+
+    for note_tuple in ordered:
+        _pitch, _vel, start_s, dur_s = note_tuple
+        busy_until = start_s + dur_s + rel_pad
+        placed = False
+        for b_idx, slots in enumerate(batch_slots):
+            # Find a slot that is free before start_s
+            best_slot = -1
+            for s_idx, free_at in enumerate(slots):
+                if free_at <= start_s:
+                    best_slot = s_idx
+                    break
+            if best_slot >= 0:
+                slots[best_slot] = busy_until
+                batches[b_idx].append(note_tuple)
+                placed = True
+                break
+            if len(slots) < max_voices:
+                slots.append(busy_until)
+                batches[b_idx].append(note_tuple)
+                placed = True
+                break
+        if not placed:
+            batches.append([note_tuple])
+            batch_slots.append([busy_until])
+    return batches
+
+
 class Synth(ExpressiveInstrumentMixin):
     """Polyphonic Faust DSP synthesizer backed by DawDreamer.
 
@@ -1832,6 +1922,7 @@ class Synth(ExpressiveInstrumentMixin):
         ] = 1,
         voice_mode: str = "poly",
         glide_ms: float = 0.0,
+        adaptive_oversample: bool = True,
     ) -> None:
         from vibewhl.instruments._voice_mod import validate_voice_mode
 
@@ -1854,6 +1945,86 @@ class Synth(ExpressiveInstrumentMixin):
         self.oversample = int(oversample)
         self.voice_mode = validate_voice_mode(voice_mode)
         self.glide_ms = max(0.0, float(glide_ms))
+        self.adaptive_oversample = bool(adaptive_oversample)
+
+    def _resolve_effective_oversample(
+        self,
+        requested_os: int,
+        notes: Sequence[NoteEvent],
+        param_automation: Mapping[str, Any] | None,
+        pitch_bends: Sequence[PitchBendEvent] | None,
+    ) -> int:
+        """Choose effective oversampling factor, stepping down only for provably low-aliasing cases."""
+        if requested_os <= 1 or not self.adaptive_oversample:
+            return requested_os
+        if not notes:
+            return 1
+        max_midi = max(int(n.pitch) for n in notes)
+        if pitch_bends:
+            max_midi += 12
+        has_auto = bool(param_automation)
+
+        cls_name = type(self).__name__
+        if cls_name == "SubtractiveSynth":
+            drive = float(self.params.get("drive", 1.0))
+            sync = float(self.params.get("osc_sync", 0.0))
+            fm_amt = float(self.params.get("osc_fm_amount", 0.0))
+            ring = float(self.params.get("ring_mod_amount", 0.0))
+            res = float(self.params.get("resonance", 0.0))
+            topo: tuple[Any, ...] = tuple(getattr(self, "topology_key", ()))
+            osc1_w = str(topo[1]).lower() if len(topo) > 2 else "saw"
+            osc2_w = str(topo[2]).lower() if len(topo) > 2 else "saw"
+            osc2_lvl = float(self.params.get("osc2_level", 0.0))
+            sub_lvl = float(self.params.get("sub_level", 0.0))
+            sub_w = str(topo[3]).lower() if len(topo) > 3 else "sine"
+            if (
+                has_auto
+                or drive > 1.05
+                or sync > 0.0
+                or fm_amt > 0.0
+                or ring > 0.0
+                or res > 0.75
+            ):
+                return requested_os
+            if (
+                osc1_w == "sine"
+                and (osc2_lvl <= 1e-4 or osc2_w == "sine")
+                and (sub_lvl <= 1e-4 or sub_w == "sine")
+            ):
+                return 1
+            return requested_os
+
+        if cls_name == "FMSynth":
+            mod_index = float(self.params.get("mod_index", 1.0))
+            feedback = float(self.params.get("feedback", 0.0))
+            drive = float(self.params.get("drive", 1.0))
+            if (
+                has_auto
+                or feedback > 0.01
+                or drive > 1.05
+                or mod_index > 0.1
+                or max_midi > 60
+            ):
+                return requested_os
+            return 1
+
+        if cls_name == "ElectricPianoEngine":
+            bark = float(self.params.get("bark", 0.0))
+            bell = float(self.params.get("tine_bell", 0.0))
+            if has_auto or bark > 0.35 or bell > 0.35 or max_midi > 60:
+                return requested_os
+            return 1
+
+        # Generic Synth: only step down for very low-pitch, strictly linear DSPs
+        if (
+            not has_auto
+            and max_midi <= 45
+            and _NONLINEAR_EFFECT_RE.search(self.dsp_code) is None
+            and "saw" not in self.dsp_code.lower()
+            and "square" not in self.dsp_code.lower()
+        ):
+            return 1
+        return requested_os
 
     def inspect(self) -> dict[str, Any]:
         """Return read-only zero-compile structural metadata for Synth."""
@@ -3052,6 +3223,10 @@ class Synth(ExpressiveInstrumentMixin):
         os_factor = self.oversample if oversample is None else int(oversample)
         if os_factor not in (1, 2, 4):
             raise ValueError(f"oversample must be 1, 2, or 4, got {os_factor}")
+        if oversample is None and self.adaptive_oversample:
+            os_factor = self._resolve_effective_oversample(
+                os_factor, notes, param_automation, pitch_bends
+            )
 
         tl = timeline or Timeline()
 
@@ -3130,15 +3305,28 @@ class Synth(ExpressiveInstrumentMixin):
                 )
             ]
 
+        preset_rel_sec = _preset_release_seconds(self.dsp_code, self.params)
+        peak_poly = _estimate_peak_polyphony(notes, tl, preset_rel_sec)
+        # Cost-aware high-SR mono-lane dispatch: at >96 kHz DawDreamer disables
+        # dynamic_voices (allocating all num_voices statically). Use mono lanes
+        # only when actual peak polyphony is small enough to beat static polyphony,
+        # or when mono/legato/glide voice allocation is explicitly required.
         use_mono_lanes_for_high_sr = bool(
-            (render_sr > 96000 and self.num_voices > 0) or force_voice_alloc
+            force_voice_alloc
+            or (
+                render_sr > 96000
+                and self.num_voices > 0
+                and 0 < peak_poly <= max(2, self.num_voices // 3)
+            )
         )
         has_global_fx = _has_non_identity_effect(self.dsp_code)
+        linear_global_fx = has_global_fx and _global_effect_is_linear(self.dsp_code)
         use_unified_engine = False
         if (
             has_global_fx
             and len(channels_present) == 1
             and not use_mono_lanes_for_high_sr
+            and not (os_factor > 1 and linear_global_fx)
         ):
             only_ch = channels_present[0]
             only_notes = (
@@ -3303,6 +3491,7 @@ class Synth(ExpressiveInstrumentMixin):
                     for target_name, arr in auto_map.items():
                         proc.set_automation(target_name, arr)
 
+                    scheduled_notes: list[tuple[int, int, float, float]] = []
                     for note in ch_notes:
                         start_s = tl.note_start_seconds(note)
                         end_s = start_s + tl.note_duration_seconds(note)
@@ -3310,13 +3499,69 @@ class Synth(ExpressiveInstrumentMixin):
                             end_s, sustain_downs_s, sustain_ups_s, total_sec
                         )
                         dur_s = max(1e-4, end_s - start_s)
-                        proc.add_midi_note(
-                            int(note.pitch), int(note.velocity), start_s, dur_s
+                        scheduled_notes.append(
+                            (int(note.pitch), int(note.velocity), start_s, dur_s)
                         )
 
-                    engine.load_graph([(proc, [])])
-                    engine.render(total_sec)
-                    audio = engine.get_audio().astype(np.float32, copy=False)
+                    rel_len_s = _preset_release_seconds(voice_poly_dsp, self.params)
+                    note_batches = _preallocate_poly_note_batches(
+                        scheduled_notes,
+                        max_voices=self.num_voices,
+                        release_sec=rel_len_s,
+                        static_voices=(render_sr > 96000),
+                    )
+                    if not note_batches:
+                        engine.load_graph([(proc, [])])
+                        engine.render(total_sec)
+                        audio = engine.get_audio().astype(np.float32, copy=False)
+                    else:
+                        audio = np.zeros((2, render_samples), dtype=np.float32)
+                        for b_idx, batch in enumerate(note_batches):
+                            if b_idx > 0:
+                                pooled.reset()
+                                if self.params:
+                                    for desc in descs:
+                                        name = str(desc["name"])
+                                        norm_name = (
+                                            _normalize_effect_param_key(name)
+                                            if use_unified_engine
+                                            else name
+                                        )
+                                        for key, val in self.params.items():
+                                            raw_key = str(key)
+                                            norm_key = (
+                                                _normalize_effect_param_key(raw_key)
+                                                if use_unified_engine
+                                                else raw_key
+                                            )
+                                            if (
+                                                use_unified_engine
+                                                and norm_key.startswith("/")
+                                            ):
+                                                if (
+                                                    name == raw_key
+                                                    or norm_name == norm_key
+                                                ):
+                                                    proc.set_parameter(
+                                                        name, _clip_to_desc(desc, val)
+                                                    )
+                                            elif (
+                                                name.endswith(f"/{norm_key}")
+                                                or name == norm_key
+                                            ):
+                                                proc.set_parameter(
+                                                    name, _clip_to_desc(desc, val)
+                                                )
+                                for target_name, arr in auto_map.items():
+                                    proc.set_automation(target_name, arr)
+                            for p_midi, v_midi, st_s, du_s in batch:
+                                proc.add_midi_note(p_midi, v_midi, st_s, du_s)
+                            engine.load_graph([(proc, [])])
+                            engine.render(total_sec)
+                            b_audio = engine.get_audio().astype(np.float32, copy=False)
+                            take_b = min(b_audio.shape[1], render_samples)
+                            if take_b > 0:
+                                audio[:, :take_b] += b_audio[:, :take_b]
 
                 take_n = min(audio.shape[1], render_samples)
                 if take_n > 0:
@@ -3352,7 +3597,43 @@ class Synth(ExpressiveInstrumentMixin):
             )
             if available_param_names:
                 voice_descs_inspected = True
-            if os_factor > 1:
+            if os_factor > 1 and linear_global_fx:
+                # Downsample summed voices to 48 kHz before running linear global Faust FX at 1x.
+                pre_peak_box[0] = max(
+                    pre_peak_box[0],
+                    float(np.max(np.abs(mixed_render))) if mixed_render.size else 0.0,
+                )
+                down_1x = np.zeros((2, total_samples), dtype=np.float32)
+                _stream_downsample_add(
+                    mixed_render,
+                    render_sr,
+                    SAMPLE_RATE,
+                    down_1x,
+                    0,
+                    os_factor=os_factor,
+                )
+                mixed_render = None
+                fx_block_1x = (
+                    self.EXPRESSIVE_BLOCK_SIZE
+                    if used_expressive
+                    else self.AUTOMATION_BLOCK_SIZE
+                )
+                mixed_out = self._apply_global_faust_effect(
+                    down_1x,
+                    tl=tl,
+                    total_sec=total_sec,
+                    total_samples=total_samples,
+                    render_sr=SAMPLE_RATE,
+                    render_samples=total_samples,
+                    block_size=fx_block_1x,
+                    cc_events=fx_cc,
+                    param_automation=param_automation,
+                    matched_auto_keys=matched_auto_keys,
+                    available_param_names=available_param_names,
+                    voice_descs_inspected=voice_descs_inspected,
+                    voice_dsp=voice_poly_dsp,
+                )
+            elif os_factor > 1:
                 mixed_out = self._apply_global_faust_effect(
                     mixed_render,
                     tl=tl,

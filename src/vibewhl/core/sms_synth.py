@@ -126,9 +126,19 @@ def _synthesize_sinusoids_kernel(
             w = two_pi * tr_freq[p] * inv_sr
             a = tr_amp[p]
             ph = tr_phase[p]
+            c = np.cos(ph)
+            s_val = np.sin(ph)
+            cw = np.cos(w)
+            sw = np.sin(w)
             for s in range(n_samples):
-                out[s] += a * np.cos(ph)
-                ph += w
+                out[s] += a * c
+                nc = c * cw - s_val * sw
+                s_val = s_val * cw + c * sw
+                c = nc
+                if (s & 4095) == 4095:
+                    inv_r = 1.0 / np.sqrt(c * c + s_val * s_val)
+                    c *= inv_r
+                    s_val *= inv_r
         return out
 
     inv_hop = 1.0 / float(hop_length)
@@ -177,13 +187,38 @@ def _synthesize_sinusoids_kernel(
                 a_next = float(peak_amps[f + 1, best_q]) * scale
                 df_step = (f_next - f_prev) * inv_hop
                 da_step = (a_next - a_prev) * inv_hop
-                cur_f = f_prev
+                w0 = two_pi * f_prev * inv_sr
+                dw = two_pi * df_step * inv_sr
+                c = np.cos(ph)
+                s_val = np.sin(ph)
+                cw = np.cos(w0)
+                sw = np.sin(w0)
                 cur_a = a_prev
-                for s in range(seg_len):
-                    out[start + s] += cur_a * np.cos(ph)
-                    ph += two_pi * cur_f * inv_sr
-                    cur_f += df_step
-                    cur_a += da_step
+                if abs(dw) <= 1e-12:
+                    for s in range(seg_len):
+                        out[start + s] += cur_a * c
+                        nc = c * cw - s_val * sw
+                        s_val = s_val * cw + c * sw
+                        c = nc
+                        cur_a += da_step
+                    ph = ph + w0 * float(seg_len)
+                else:
+                    cdw = np.cos(dw)
+                    sdw = np.sin(dw)
+                    for s in range(seg_len):
+                        out[start + s] += cur_a * c
+                        nc = c * cw - s_val * sw
+                        s_val = s_val * cw + c * sw
+                        c = nc
+                        ncw = cw * cdw - sw * sdw
+                        sw = sw * cdw + cw * sdw
+                        cw = ncw
+                        cur_a += da_step
+                    ph = (
+                        ph
+                        + w0 * float(seg_len)
+                        + 0.5 * dw * float(seg_len) * float(seg_len - 1)
+                    )
                 # Wrap phase into [0, 2*pi)
                 ph = ph - two_pi * np.floor(ph / two_pi)
                 nxt_freq[best_q] = f_next
@@ -194,10 +229,16 @@ def _synthesize_sinusoids_kernel(
                 # Dying track: 1-hop linear fade-out
                 da_step = -a_prev * inv_hop
                 w = two_pi * f_prev * inv_sr
+                c = np.cos(ph)
+                s_val = np.sin(ph)
+                cw = np.cos(w)
+                sw = np.sin(w)
                 cur_a = a_prev
                 for s in range(seg_len):
-                    out[start + s] += cur_a * np.cos(ph)
-                    ph += w
+                    out[start + s] += cur_a * c
+                    nc = c * cw - s_val * sw
+                    s_val = s_val * cw + c * sw
+                    c = nc
                     cur_a += da_step
 
         # 2. Born partials in frame f+1: 1-hop linear fade-in
@@ -210,12 +251,18 @@ def _synthesize_sinusoids_kernel(
                 continue
             da_step = a_next * inv_hop
             w = two_pi * f_next * inv_sr
+            c = 1.0
+            s_val = 0.0
+            cw = np.cos(w)
+            sw = np.sin(w)
             cur_a = 0.0
-            ph = 0.0
             for s in range(seg_len):
-                out[start + s] += cur_a * np.cos(ph)
-                ph += w
+                out[start + s] += cur_a * c
+                nc = c * cw - s_val * sw
+                s_val = s_val * cw + c * sw
+                c = nc
                 cur_a += da_step
+            ph = w * float(seg_len)
             ph = ph - two_pi * np.floor(ph / two_pi)
             nxt_freq[q] = f_next
             nxt_amp[q] = a_next
@@ -855,6 +902,30 @@ def _synthesize_sinusoids(
     return np.asarray(y64, dtype=np.float32)
 
 
+def _synthesize_noise_ola(
+    target_mag: np.ndarray,
+    *,
+    n_samples: int,
+    n_fft: int,
+    hop_length: int,
+    seed: int,
+    fft_workers: int = -1,
+) -> np.ndarray:
+    """Single-pass random-phase overlap-add synthesis for incoherent stochastic noise residuals."""
+    rng = np.random.default_rng(seed)
+    plan = _Float32STFTPlan(n_fft=n_fft, hop_length=hop_length, n_samples=n_samples)
+    mag32 = target_mag.astype(np.float32, copy=False)
+    n_bins, n_frames = mag32.shape[-2], mag32.shape[-1]
+    angles = np.exp(
+        1j * rng.uniform(-np.pi, np.pi, size=(n_bins, n_frames)).astype(np.float32)
+    ).astype(np.complex64)
+    spec_tf = np.ascontiguousarray(
+        np.swapaxes(mag32 * angles, -1, -2), dtype=np.complex64
+    )
+    y_out = plan.istft_frames(spec_tf, workers=fft_workers)
+    return np.array(y_out[..., :n_samples], dtype=np.float32, copy=True)
+
+
 def _synthesize_channel(
     ch: SMSChannelModel,
     *,
@@ -865,6 +936,7 @@ def _synthesize_channel(
     gl_iters: int = 28,
     fft_workers: int = -1,
 ) -> np.ndarray:
+    _ = gl_iters
     y_harm = _synthesize_sinusoids(
         ch, sample_rate=sample_rate, harmonic_gain=harmonic_gain
     )
@@ -873,13 +945,11 @@ def _synthesize_channel(
             ch, sample_rate=sample_rate, noise_gain=noise_gain
         )
         if float(np.max(noise_mag)) > 1e-10:
-            y_noise = _fast_griffin_lim(
+            y_noise = _synthesize_noise_ola(
                 noise_mag,
                 n_samples=ch.n_samples,
                 n_fft=ch.n_fft,
                 hop_length=ch.hop_length,
-                sample_rate=sample_rate,
-                n_iter=gl_iters,
                 seed=seed,
                 fft_workers=fft_workers,
             )
@@ -911,13 +981,39 @@ def _synthesize_stereo_ms(
     gl_iters: int = 28,
     fft_workers: int = -1,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Synthesize Mid and Side channels: additive oscillator bank + batched Griffin-Lim on stochastic residual."""
-    y_harm_mid = _synthesize_sinusoids(
-        mid_ch, sample_rate=sample_rate, harmonic_gain=harmonic_gain
-    )
-    y_harm_side = _synthesize_sinusoids(
-        side_ch, sample_rate=sample_rate, harmonic_gain=harmonic_gain
-    )
+    """Synthesize Mid and Side channels: parallel additive oscillator bank + single-pass noise OLA."""
+    _ = gl_iters
+    # Warm lazy-JIT kernel before dispatching parallel nogil Mid/Side threads
+    _get_jit_kernel(_synthesize_sinusoids_kernel)
+    if (
+        harmonic_gain > 0.0
+        and mid_ch.n_samples >= 4096
+        and side_ch.n_samples >= 4096
+        and mid_ch.peak_amps.size > 0
+        and side_ch.peak_amps.size > 0
+    ):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_mid = pool.submit(
+                _synthesize_sinusoids,
+                mid_ch,
+                sample_rate=sample_rate,
+                harmonic_gain=harmonic_gain,
+            )
+            f_side = pool.submit(
+                _synthesize_sinusoids,
+                side_ch,
+                sample_rate=sample_rate,
+                harmonic_gain=harmonic_gain,
+            )
+            y_harm_mid = f_mid.result()
+            y_harm_side = f_side.result()
+    else:
+        y_harm_mid = _synthesize_sinusoids(
+            mid_ch, sample_rate=sample_rate, harmonic_gain=harmonic_gain
+        )
+        y_harm_side = _synthesize_sinusoids(
+            side_ch, sample_rate=sample_rate, harmonic_gain=harmonic_gain
+        )
 
     if noise_gain <= 0.0:
         y_noise_mid = np.zeros(mid_ch.n_samples, dtype=np.float32)
@@ -935,13 +1031,11 @@ def _synthesize_stereo_ms(
             side_ch, sample_rate=sample_rate, noise_gain=noise_gain
         )
         if max(float(np.max(noise_mid)), float(np.max(noise_side))) > 1e-10:
-            y_ms = _fast_griffin_lim(
+            y_ms = _synthesize_noise_ola(
                 np.stack([noise_mid, noise_side], axis=0),
                 n_samples=mid_ch.n_samples,
                 n_fft=mid_ch.n_fft,
                 hop_length=mid_ch.hop_length,
-                sample_rate=sample_rate,
-                n_iter=gl_iters,
                 seed=seed,
                 fft_workers=fft_workers,
             )
@@ -958,13 +1052,11 @@ def _synthesize_stereo_ms(
             side_ch, sample_rate=sample_rate, noise_gain=noise_gain
         )
         y_noise_mid = (
-            _fast_griffin_lim(
+            _synthesize_noise_ola(
                 noise_mid,
                 n_samples=mid_ch.n_samples,
                 n_fft=mid_ch.n_fft,
                 hop_length=mid_ch.hop_length,
-                sample_rate=sample_rate,
-                n_iter=gl_iters,
                 seed=seed,
                 fft_workers=fft_workers,
             )
@@ -972,13 +1064,11 @@ def _synthesize_stereo_ms(
             else np.zeros(mid_ch.n_samples, dtype=np.float32)
         )
         y_noise_side = (
-            _fast_griffin_lim(
+            _synthesize_noise_ola(
                 noise_side,
                 n_samples=side_ch.n_samples,
                 n_fft=side_ch.n_fft,
                 hop_length=side_ch.hop_length,
-                sample_rate=sample_rate,
-                n_iter=gl_iters,
                 seed=seed,
                 fft_workers=fft_workers,
             )

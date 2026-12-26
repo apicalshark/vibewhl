@@ -376,8 +376,11 @@ class FikhStSynth(_SwtdSynthBase):
                 )
             elif self.algorithm in ("sine_cluster", "multi_sine_bank"):
                 sig = np.zeros(n, dtype=np.float64)
+                warp_detune = (self.warp - 0.45) * 0.18
                 for k in range(1, 8):
-                    ratio = 1.0 + (k - 1) * (0.04 + 0.45 * self.span)
+                    ratio = 1.0 + (k - 1) * (0.04 + 0.45 * self.span) * (
+                        1.0 + warp_detune
+                    )
                     sig += (0.28 / math.sqrt(float(k))) * np.sin(
                         2.0 * math.pi * freq * ratio * t + self.morph * k
                     )

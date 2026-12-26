@@ -525,14 +525,14 @@ def test_integer_studio_fx_modulation_and_coercion() -> None:
             f"Expected modulation effect on {type(fx_obj).__name__}.{pname}"
         )
 
-    # Out-of-domain modulated override emits UserWarning
+    # Out-of-domain modulated override clamps smoothly to param_ranges without fallback warnings
     warn_chain = FXChain().add_stage(ChipperFX(downsample=2))
     warn_chain.modulate_param(0, "downsample", LFO(rate_hz=1.0), base=-3.0, depth=2.0)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         warn_out = warn_chain.process(buf)
     assert np.all(np.isfinite(warn_out.data))
-    assert any(issubclass(w.category, UserWarning) for w in caught)
+    assert not any("Modulation fallback" in str(w.message) for w in caught)
 
 
 def test_ola_modulation_on_length_shortening_studio_fx() -> None:

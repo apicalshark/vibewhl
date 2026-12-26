@@ -670,53 +670,69 @@ def _master_bus_with_true_peak(
     )
 
     gain_plugin = Gain(gain_db=0.0) if (use_glue_board or use_plain_board) else None
-    lim_only_board: Pedalboard | None = (
-        Pedalboard(
-            [
-                BrickwallLimiter(
-                    ceiling_db=float(limiter_ceiling),
-                    release_ms=release_ms,
-                    lookahead_ms=lookahead_ms,
-                    true_peak=True,
-                ),
-            ]
+    search_gain_plugin = (
+        Gain(gain_db=0.0) if (use_glue_board or use_plain_board) else None
+    )
+    bypass_gain_plugin = Gain(gain_db=0.0) if use_glue_board else None
+
+    def _make_lim(tp: bool) -> BrickwallLimiter:
+        return BrickwallLimiter(
+            ceiling_db=float(limiter_ceiling),
+            release_ms=release_ms,
+            lookahead_ms=lookahead_ms,
+            true_peak=tp,
         )
-        if use_lim_only_board
-        else None
+
+    lim_only_board: Pedalboard | None = (
+        Pedalboard([_make_lim(True)]) if use_lim_only_board else None
+    )
+    lim_only_search_board: Pedalboard | None = (
+        Pedalboard([_make_lim(False)]) if use_lim_only_board else None
     )
     glue_board: Pedalboard | None = (
-        Pedalboard(
-            [
-                gain_plugin,
-                fused_glue_plugin,
-                BrickwallLimiter(
-                    ceiling_db=float(limiter_ceiling),
-                    release_ms=release_ms,
-                    lookahead_ms=lookahead_ms,
-                    true_peak=True,
-                ),
-            ]
-        )
+        Pedalboard([gain_plugin, fused_glue_plugin, _make_lim(True)])
         if (
             use_glue_board and fused_glue_plugin is not None and gain_plugin is not None
         )
         else None
     )
-    plain_board: Pedalboard | None = (
-        Pedalboard(
-            [
-                gain_plugin,
-                BrickwallLimiter(
-                    ceiling_db=float(limiter_ceiling),
-                    release_ms=release_ms,
-                    lookahead_ms=lookahead_ms,
-                    true_peak=True,
-                ),
-            ]
+    glue_search_board: Pedalboard | None = (
+        Pedalboard([search_gain_plugin, fused_glue_plugin, _make_lim(False)])
+        if (
+            use_glue_board
+            and fused_glue_plugin is not None
+            and search_gain_plugin is not None
         )
+        else None
+    )
+    glue_bypass_board: Pedalboard | None = (
+        Pedalboard([bypass_gain_plugin, fused_glue_plugin])
+        if (
+            use_glue_board
+            and fused_glue_plugin is not None
+            and bypass_gain_plugin is not None
+        )
+        else None
+    )
+    plain_board: Pedalboard | None = (
+        Pedalboard([gain_plugin, _make_lim(True)])
         if (use_plain_board and gain_plugin is not None)
         else None
     )
+    plain_search_board: Pedalboard | None = (
+        Pedalboard([search_gain_plugin, _make_lim(False)])
+        if (use_plain_board and search_gain_plugin is not None)
+        else None
+    )
+
+    # Pre-compute work_buf sample peak for >= 6.0 dB low-peak limiter bypass.
+    _work_peak_lin = (
+        float(np.max(np.abs(work_buf.data))) if work_buf.num_samples else 0.0
+    )
+    _work_peak_dbfs = (
+        20.0 * float(np.log10(_work_peak_lin)) if _work_peak_lin > 1e-12 else -240.0
+    )
+    _low_peak_bypass_margin_db = 6.0
 
     use_coarse_clipper = (
         trailing_clipper is not None
@@ -746,30 +762,45 @@ def _master_bus_with_true_peak(
         else 1.0
     )
 
-    def _run_limiter(sig_buf: AudioBuffer) -> np.ndarray:
+    def _peak_dbfs(arr: np.ndarray) -> float:
+        pk = float(np.max(np.abs(arr))) if arr.size else 0.0
+        return 20.0 * float(np.log10(pk)) if pk > 1e-12 else -240.0
+
+    def _run_limiter(
+        sig_buf: AudioBuffer, *, fast_limiter: bool = False
+    ) -> tuple[np.ndarray, bool]:
         if use_maximizer:
             from vibewhl.fx.dynamics import adaptive_maximizer
 
-            return adaptive_maximizer(
-                sig_buf,
-                threshold_db=float(limiter_ceiling),
-                ceiling_db=float(limiter_ceiling),
-                release_ms=release_ms,
-                lookahead_ms=lookahead_ms,
-                character=maximizer_character,
-                true_peak=True,
-                verify_true_peak=False,
-            ).data
-        assert lim_only_board is not None
-        lim_only_board.reset()
-        return run_pedalboard(lim_only_board, sig_buf.data, SAMPLE_RATE, reset=True)
+            return (
+                adaptive_maximizer(
+                    sig_buf,
+                    threshold_db=float(limiter_ceiling),
+                    ceiling_db=float(limiter_ceiling),
+                    release_ms=release_ms,
+                    lookahead_ms=lookahead_ms,
+                    character=maximizer_character,
+                    true_peak=not fast_limiter,
+                    verify_true_peak=False,
+                ).data,
+                True,
+            )
+        if _peak_dbfs(sig_buf.data) <= limiter_ceiling - _low_peak_bypass_margin_db:
+            return sig_buf.data.copy(), False
+        board = lim_only_search_board if fast_limiter else lim_only_board
+        assert board is not None
+        board.reset()
+        return run_pedalboard(board, sig_buf.data, SAMPLE_RATE, reset=True), True
 
     def _apply(
         gain_db: float,
         *,
         verify_tp: bool = False,
         coarse_clipper: bool = False,
-    ) -> tuple[AudioBuffer, float, float | None, bool]:
+        fast_limiter: bool = False,
+    ) -> tuple[AudioBuffer, float, float | None, bool, bool, bool]:
+        """Return ``(cand, lufs, tp, trimmed, tp_is_8x, limiter_active)``."""
+        limiter_active = True
         if trailing_clipper is not None:
             driven = work_buf.apply_gain_db(float(gain_db))
             if coarse_clipper and use_coarse_clipper:
@@ -793,34 +824,73 @@ def _master_bus_with_true_peak(
                 )
             else:
                 clipped = trailing_clipper.process(driven).pad_or_trim(buf.num_samples)
-            out = _run_limiter(clipped)
+            out, limiter_active = _run_limiter(clipped, fast_limiter=fast_limiter)
         elif trailing_glue is not None:
-            if glue_board is not None and gain_plugin is not None and not use_maximizer:
-                glue_board.reset()
-                gain_plugin.gain_db = float(gain_db)
-                out = run_pedalboard(glue_board, work_buf.data, SAMPLE_RATE, reset=True)
+            if glue_board is not None and not use_maximizer:
+                if (
+                    _work_peak_dbfs + float(gain_db)
+                    <= limiter_ceiling - _low_peak_bypass_margin_db
+                    and glue_bypass_board is not None
+                    and bypass_gain_plugin is not None
+                ):
+                    glue_bypass_board.reset()
+                    bypass_gain_plugin.gain_db = float(gain_db)
+                    out = run_pedalboard(
+                        glue_bypass_board, work_buf.data, SAMPLE_RATE, reset=True
+                    )
+                    limiter_active = False
+                else:
+                    g_board = glue_search_board if fast_limiter else glue_board
+                    g_plug = search_gain_plugin if fast_limiter else gain_plugin
+                    assert g_board is not None and g_plug is not None
+                    g_board.reset()
+                    g_plug.gain_db = float(gain_db)
+                    out = run_pedalboard(
+                        g_board, work_buf.data, SAMPLE_RATE, reset=True
+                    )
             else:
                 driven = work_buf.apply_gain_db(float(gain_db))
                 glued = trailing_glue.process(driven).pad_or_trim(buf.num_samples)
-                out = _run_limiter(glued)
+                out, limiter_active = _run_limiter(glued, fast_limiter=fast_limiter)
         elif use_maximizer:
             driven = work_buf.apply_gain_db(float(gain_db))
-            out = _run_limiter(driven)
+            out, limiter_active = _run_limiter(driven, fast_limiter=fast_limiter)
         else:
-            assert plain_board is not None and gain_plugin is not None
-            plain_board.reset()
-            gain_plugin.gain_db = float(gain_db)
-            out = run_pedalboard(plain_board, work_buf.data, SAMPLE_RATE, reset=True)
+            if (
+                _work_peak_dbfs + float(gain_db)
+                <= limiter_ceiling - _low_peak_bypass_margin_db
+            ):
+                scale = np.float32(10.0 ** (float(gain_db) / 20.0))
+                out = (work_buf.data * scale).astype(np.float32)
+                limiter_active = False
+            else:
+                p_board = plain_search_board if fast_limiter else plain_board
+                p_plug = search_gain_plugin if fast_limiter else gain_plugin
+                assert p_board is not None and p_plug is not None
+                p_board.reset()
+                p_plug.gain_db = float(gain_db)
+                out = run_pedalboard(p_board, work_buf.data, SAMPLE_RATE, reset=True)
 
         cand = AudioBuffer(out).pad_or_trim(buf.num_samples)
         lufs = _lufs_of(cand)
         if not np.isfinite(lufs):
-            return cand, lufs, None, False
+            return cand, lufs, None, False, False, limiter_active
 
-        # Decouple 4x VHQ true-peak verification from the inner monotonic solver loop:
+        # Decouple true-peak verification from the inner monotonic solver loop:
         # only run true-peak verification and trimming when explicitly requested.
         if not verify_tp or (coarse_clipper and use_coarse_clipper):
-            return cand, lufs, None, False
+            return cand, lufs, None, False, False, limiter_active
+
+        if require_8x_true_peak:
+            tp8 = measure_true_peak_dbtp(cand, oversample=8, quality="VHQ")
+            trimmed = False
+            if tp8 > ceiling_dbtp:
+                trim_db = (ceiling_dbtp - 0.05) - tp8
+                cand = cand.apply_gain_db(trim_db)
+                tp8 = ceiling_dbtp - 0.05
+                lufs = _lufs_of(cand)
+                trimmed = True
+            return cand, lufs, float(tp8), trimmed, True, limiter_active
 
         tp4 = measure_true_peak_dbtp(cand, oversample=4, quality="VHQ")
         trimmed = False
@@ -830,19 +900,29 @@ def _master_bus_with_true_peak(
             tp4 = ceiling_dbtp - 0.05
             lufs = _lufs_of(cand)
             trimmed = True
-        return cand, lufs, tp4, trimmed
+        return cand, lufs, float(tp4), trimmed, False, limiter_active
 
     def _apply_tp8_guard(
-        cand: AudioBuffer, tp4: float, current_lufs: float
+        cand: AudioBuffer,
+        tp_val: float,
+        current_lufs: float,
+        *,
+        already_8x: bool = False,
     ) -> tuple[AudioBuffer, float, float, bool, bool]:
         """Run 8x VHQ true-peak guard whenever 4x peak is within 0.25 dB of ceiling (ADR 0003)."""
-        if tp4 < ceiling_dbtp - tp8_guard_margin_db:
-            return cand, current_lufs, tp4, False, False
+        if already_8x:
+            if tp_val > ceiling_dbtp:
+                trim_db = (ceiling_dbtp - 0.05) - tp_val
+                cand = cand.apply_gain_db(trim_db)
+                return cand, _lufs_of(cand), float(ceiling_dbtp - 0.05), True, True
+            return cand, current_lufs, float(tp_val), False, True
+        if tp_val < ceiling_dbtp - tp8_guard_margin_db:
+            return cand, current_lufs, tp_val, False, False
         tp8 = measure_true_peak_dbtp(cand, oversample=8, quality="VHQ")
         if tp8 > ceiling_dbtp:
             trim_db = (ceiling_dbtp - 0.05) - tp8
             cand = cand.apply_gain_db(trim_db)
-            return cand, _lufs_of(cand), float(ceiling_dbtp - 0.05), True, False
+            return cand, _lufs_of(cand), float(ceiling_dbtp - 0.05), True, True
         return cand, current_lufs, float(tp8), False, True
 
     # Start at the linear gain estimate and solve with bracketed damped secant updates
@@ -858,26 +938,33 @@ def _master_bus_with_true_peak(
     best_buf: AudioBuffer | None = None
     best_err = float("inf")
     best_lufs = float("-inf")
-    best_tp4: float | None = None
+    best_tp: float | None = None
+    best_tp_is_8x = False
     best_g = g
     best_trimmed = False
+    best_limiter_active = False
+
+    use_fast_search_limiter = not use_maximizer
 
     for _ in range(max_iters):
-        cand, measured, tp4, trimmed = _apply(
+        cand, measured, tp_meas, trimmed, tp_is_8x, lim_active = _apply(
             g,
             coarse_clipper=use_coarse_clipper,
+            fast_limiter=use_fast_search_limiter,
         )
         if not np.isfinite(measured):
             break
 
         err = target_lufs - measured
-        if abs(err) < best_err and (tp4 is not None or best_tp4 is None):
+        if abs(err) < best_err and (tp_meas is not None or best_tp is None):
             best_err = abs(err)
             best_buf = cand
             best_lufs = measured
-            best_tp4 = tp4
+            best_tp = tp_meas
+            best_tp_is_8x = tp_is_8x
             best_g = g
             best_trimmed = trimmed
+            best_limiter_active = lim_active
         if abs(err) <= tolerance_lufs:
             break
 
@@ -952,39 +1039,49 @@ def _master_bus_with_true_peak(
             "master_bus failed to produce a finite loudness measurement for non-silent audio"
         )
 
-    # When the inner loop searched with the coarse soft clipper, render the final
-    # candidate through the full 4x VHQ soft clipper and 4x VHQ true-peak verification.
+    # Phase 2: when the inner loop searched with the coarse soft clipper or
+    # fast (true_peak=False) limiter on an active limiter path, render the final
+    # candidate through the full true_peak=True limiter and true-peak verification.
     needs_refine = best_trimmed
-    if use_coarse_clipper:
-        best_buf, best_lufs, best_tp4, best_trimmed = _apply(
-            best_g, verify_tp=True, coarse_clipper=False
+    needs_final_pass = use_coarse_clipper or (
+        use_fast_search_limiter and best_limiter_active
+    )
+    if needs_final_pass:
+        best_buf, best_lufs, best_tp, best_trimmed, best_tp_is_8x, _ = _apply(
+            best_g, verify_tp=True, coarse_clipper=False, fast_limiter=False
         )
-        if not np.isfinite(best_lufs) or best_tp4 is None:
+        if not np.isfinite(best_lufs) or best_tp is None:
             raise DSPExecutionError(
                 "master_bus failed to produce a finite loudness measurement for non-silent audio"
             )
         best_err = abs(target_lufs - best_lufs)
         needs_refine = True
-    elif best_tp4 is None:
-        best_tp4 = measure_true_peak_dbtp(best_buf, oversample=4, quality="VHQ")
-        if best_tp4 > ceiling_dbtp:
-            trim_db = (ceiling_dbtp - 0.05) - best_tp4
+    elif best_tp is None:
+        if require_8x_true_peak:
+            best_tp = measure_true_peak_dbtp(best_buf, oversample=8, quality="VHQ")
+            best_tp_is_8x = True
+        else:
+            best_tp = measure_true_peak_dbtp(best_buf, oversample=4, quality="VHQ")
+            best_tp_is_8x = False
+        if best_tp > ceiling_dbtp:
+            trim_db = (ceiling_dbtp - 0.05) - best_tp
             best_buf = best_buf.apply_gain_db(trim_db)
-            best_tp4 = ceiling_dbtp - 0.05
+            best_tp = ceiling_dbtp - 0.05
             best_lufs = _lufs_of(best_buf)
             best_err = abs(target_lufs - best_lufs)
             needs_refine = True
 
-    # Conditional 8x VHQ safety guard only when 4x peak is within 0.25 dB of ceiling.
+    # Conditional 8x VHQ safety guard (skipped if already measured at 8x VHQ).
     best_buf, best_lufs, final_tp, trimmed_tp8, final_tp_is_8x = _apply_tp8_guard(
-        best_buf, best_tp4, best_lufs
+        best_buf, best_tp, best_lufs, already_8x=best_tp_is_8x
     )
     if trimmed_tp8:
         best_err = abs(target_lufs - best_lufs)
         needs_refine = True
 
-    # Allow up to 2 bounded post-trim compensation passes if a true-peak trim or
-    # coarse-to-final clipper switch moved integrated loudness outside tolerance.
+    # Allow up to 2 bounded post-trim compensation passes if a true-peak trim,
+    # fast-to-true-peak limiter switch, or coarse-to-final clipper switch moved
+    # integrated loudness outside tolerance.
     if needs_refine and best_err > tolerance_lufs:
         cur_g = best_g
         cur_lufs = best_lufs
@@ -999,13 +1096,13 @@ def _master_bus_with_true_peak(
             refine_g = float(np.clip(cur_g + refine_step, min_gain_db, max_gain_db))
             if abs(refine_g - cur_g) < min_bracket_width_db:
                 break
-            r_cand, r_lufs, r_tp4, _ = _apply(
-                refine_g, verify_tp=True, coarse_clipper=False
+            r_cand, r_lufs, r_tp, _, r_is_8x, _ = _apply(
+                refine_g, verify_tp=True, coarse_clipper=False, fast_limiter=False
             )
-            if not np.isfinite(r_lufs) or r_tp4 is None:
+            if not np.isfinite(r_lufs) or r_tp is None:
                 break
             r_cand, r_lufs, r_final_tp, _, r_tp_is_8x = _apply_tp8_guard(
-                r_cand, r_tp4, r_lufs
+                r_cand, r_tp, r_lufs, already_8x=r_is_8x
             )
             r_err = abs(target_lufs - r_lufs)
             if abs(refine_g - cur_g) > 1e-6:

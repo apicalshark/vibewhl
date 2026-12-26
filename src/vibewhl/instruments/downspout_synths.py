@@ -445,12 +445,23 @@ class GenieSynth(_DownspoutBaseSynth):
         self.complexity: float = float(np.clip(complexity, 0.0, 1.0))
         self.attack_s: float = max(0.002, float(attack_s))
         self.release_s: float = max(0.01, float(release_s))
-        prng = np.random.default_rng(self.patch_seed)
-        self._fm_ratio: float = float(prng.choice([1.0, 1.5, 2.0, 3.0, 2.5, 0.5]))
-        self._fm_index: float = float(prng.uniform(0.2, 3.5)) * (0.4 + self.complexity)
-        self._cutoff_hz: float = float(prng.uniform(600.0, 8500.0))
-        self._resonance: float = float(prng.uniform(0.05, 0.65))
-        self._chorus_mix: float = float(prng.uniform(0.1, 0.55))
+        self._derive_patch()
+
+    def _derive_patch(self) -> tuple[float, float, float, float, float]:
+        prng = np.random.default_rng(round(self.patch_seed))
+        fm_ratio = float(prng.choice([1.0, 1.5, 2.0, 3.0, 2.5, 0.5]))
+        fm_index = float(prng.uniform(0.2, 3.5)) * (
+            0.4 + float(np.clip(self.complexity, 0.0, 1.0))
+        )
+        cutoff_hz = float(prng.uniform(600.0, 8500.0))
+        resonance = float(prng.uniform(0.05, 0.65))
+        chorus_mix = float(prng.uniform(0.1, 0.55))
+        self._fm_ratio = fm_ratio
+        self._fm_index = fm_index
+        self._cutoff_hz = cutoff_hz
+        self._resonance = resonance
+        self._chorus_mix = chorus_mix
+        return fm_ratio, fm_index, cutoff_hz, resonance, chorus_mix
 
     def parameter_specs(self) -> dict[str, ParameterSpec]:
         return {
@@ -487,16 +498,17 @@ class GenieSynth(_DownspoutBaseSynth):
             cc_events=cc_events,
             tuning=tuning,
         )
+        fm_ratio, fm_index, cutoff_hz, resonance, chorus_mix = self._derive_patch()
         for s0, n_s, gate_s, f_hz, vel, pan, _mp in spans:
             t = np.arange(n_s, dtype=np.float64) / float(SAMPLE_RATE)
             env = _adsr(n_s, gate_s, self.attack_s, 0.2, 0.72, self.release_s).astype(
                 np.float64
             )
-            mod = self._fm_index * np.sin(2.0 * np.pi * f_hz * self._fm_ratio * t) * env
+            mod = fm_index * np.sin(2.0 * np.pi * f_hz * fm_ratio * t) * env
             sig = np.sin(2.0 * np.pi * f_hz * t + mod) * env
             _mix_mono(out, s0, sig * vel * 0.65 * self.gain, pan=pan)
-        out = _apply_liquid_lowpass(out, self._cutoff_hz, self._resonance, poles=2)
-        out = _apply_stereo_chorus(out, mix=self._chorus_mix)
+        out = _apply_liquid_lowpass(out, cutoff_hz, resonance, poles=2)
+        out = _apply_stereo_chorus(out, mix=chorus_mix)
         return self._finalize(out, cc_events, tl, total)
 
 
@@ -1001,13 +1013,25 @@ class SnatchSynth(_DownspoutBaseSynth):
         )
         rng = np.random.default_rng(self.seed)
         slice_len = max(64, self._buf.size // self.slices)
-        for s0, n_s, gate_s, _f, vel, pan, midi_p in spans:
+        for s0, n_s, gate_s, f_hz, vel, pan, midi_p in spans:
             sl_i = midi_p % self.slices
             seg = self._buf[sl_i * slice_len : (sl_i + 1) * slice_len].copy()
             if float(rng.random()) < self.reverse_chance:
                 seg = seg[::-1]
-            reps = (n_s + seg.size - 1) // max(1, seg.size)
-            sig = np.tile(seg, reps)[:n_s]
+            if tuning is not None and seg.size > 1:
+                std_hz = 440.0 * (2.0 ** ((midi_p - 69) / 12.0))
+                ratio = float(np.clip(f_hz / max(std_hz, 1e-6), 0.25, 4.0))
+                if abs(ratio - 1.0) > 1e-4:
+                    pos = np.remainder(
+                        np.arange(n_s, dtype=np.float64) * ratio, float(seg.size - 1)
+                    )
+                    sig = np.interp(pos, np.arange(seg.size, dtype=np.float64), seg)
+                else:
+                    reps = (n_s + seg.size - 1) // max(1, seg.size)
+                    sig = np.tile(seg, reps)[:n_s]
+            else:
+                reps = (n_s + seg.size - 1) // max(1, seg.size)
+                sig = np.tile(seg, reps)[:n_s]
             env = _adsr(n_s, gate_s, self.attack_s, 0.08, 0.9, self.release_s).astype(
                 np.float64
             )

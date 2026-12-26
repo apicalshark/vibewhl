@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from functools import lru_cache
@@ -11,7 +12,9 @@ from typing import Literal
 import numpy as np
 
 DATA_DIR: Path = Path(__file__).resolve().parent.parent / "data"
-SAMPLES_DIR: Path = DATA_DIR / "samples"
+_DEFAULT_SAMPLES_DIR: Path = DATA_DIR / "samples"
+SAMPLES_DIR: Path = _DEFAULT_SAMPLES_DIR
+_SAMPLES_MANIFEST_PATH: Path = DATA_DIR / "samples_manifest.json"
 WAVETABLES_DIR: Path = DATA_DIR / "wavetables"
 
 AUDIO_EXTENSIONS: frozenset[str] = frozenset({".ogg", ".flac", ".wav"})
@@ -53,10 +56,29 @@ class SoundEntry:
 
 @lru_cache(maxsize=1)
 def _scan_library() -> tuple[SoundEntry, ...]:
-    entries: list[SoundEntry] = []
     if not SAMPLES_DIR.exists():
         return ()
 
+    if SAMPLES_DIR == _DEFAULT_SAMPLES_DIR and _SAMPLES_MANIFEST_PATH.is_file():
+        try:
+            raw = json.loads(_SAMPLES_MANIFEST_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, list) and raw:
+                return tuple(
+                    SoundEntry(
+                        id=item["id"],
+                        name=item["name"],
+                        category=item["category"],
+                        kind=item["kind"],
+                        path=SAMPLES_DIR / item["rel"],
+                        tags=tuple(item["tags"]),
+                        bpm=item["bpm"],
+                    )
+                    for item in raw
+                )
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+    entries: list[SoundEntry] = []
     for path in sorted(SAMPLES_DIR.rglob("*")):
         if not path.is_file():
             continue

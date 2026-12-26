@@ -1122,6 +1122,7 @@ class SubtractiveSynth(_ParameterizedFaustSynth):
                 description="Portamento glide time in milliseconds",
             ),
         ] = 0.0,
+        adaptive_oversample: bool = True,
     ) -> None:
         raw_cfg: dict[str, Any] = {
             "osc1_waveform": osc1_waveform,
@@ -1284,6 +1285,7 @@ class SubtractiveSynth(_ParameterizedFaustSynth):
             params=slider_params,
             num_voices=num_voices,
             oversample=oversample,
+            adaptive_oversample=adaptive_oversample,
             voice_mode=voice_mode,
             glide_ms=glide_ms,
         )
@@ -2188,6 +2190,7 @@ class FMSynth(_ParameterizedFaustSynth):
                 description="Portamento glide time in milliseconds",
             ),
         ] = 0.0,
+        adaptive_oversample: bool = True,
     ) -> None:
         base_ops = (
             FMOperator(
@@ -2383,6 +2386,7 @@ class FMSynth(_ParameterizedFaustSynth):
             params=slider_params,
             num_voices=num_voices,
             oversample=oversample,
+            adaptive_oversample=adaptive_oversample,
             voice_mode=voice_mode,
             glide_ms=glide_ms,
         )
@@ -2877,6 +2881,7 @@ class DrawbarOrgan(_ParameterizedFaustSynth):
                 description="Oversampling factor",
             ),
         ] = 1,
+        adaptive_oversample: bool = True,
         voice_mode: Annotated[
             str,
             Param(
@@ -2969,6 +2974,7 @@ class DrawbarOrgan(_ParameterizedFaustSynth):
             params=slider_params,
             num_voices=num_voices,
             oversample=oversample,
+            adaptive_oversample=adaptive_oversample,
             voice_mode=voice_mode,
             glide_ms=glide_ms,
         )

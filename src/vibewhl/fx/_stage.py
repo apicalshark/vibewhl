@@ -158,6 +158,23 @@ def _rebuild_plugin(
         return inst
 
 
+def align_dry_for_stage(stage: FXStage | None, dry: AudioBuffer) -> AudioBuffer:
+    """Align dry audio to wet latency using custom ``align_dry`` or ``stage.latency_samples``."""
+    if stage is None or dry.num_samples == 0:
+        return dry
+    align_fn = getattr(stage.processor, "align_dry", None)
+    if callable(align_fn):
+        return align_fn(dry)
+    lat = stage.latency_samples
+    if lat > 0:
+        n = dry.num_samples
+        shifted = np.zeros((2, n), dtype=np.float32)
+        if lat < n:
+            shifted[:, lat:] = dry.data[:, : n - lat].astype(np.float32, copy=False)
+        return AudioBuffer(shifted, sample_rate=dry.sample_rate)
+    return dry
+
+
 @dataclass
 class FXStage:
     """One wrapped FXChain slot with per-slot ``enabled`` and wet/dry ``mix``.
@@ -179,6 +196,7 @@ class FXStage:
     stream_safe: bool = False
     requires_main_thread: bool = False
     _latency_samples: int | None = field(default=None, repr=False)
+    explicit_params: set[str] = field(default_factory=set, repr=False)
 
     def __post_init__(self) -> None:
         self.enabled = bool(self.enabled)
@@ -193,7 +211,7 @@ class FXStage:
     @property
     def latency_samples(self) -> int:
         """Reported processing latency in samples (>= 0) for this stage."""
-        if not self.enabled:
+        if not self.enabled or self.mix <= 0.0:
             return 0
         if self._latency_samples is not None:
             return self._latency_samples
@@ -259,8 +277,7 @@ class FXStage:
         wet = self.process_wet(buf, reset=reset)
         if self.mix < 1.0:
             m = float(np.clip(self.mix, 0.0, 1.0))
-            align_fn = getattr(self.processor, "align_dry", None)
-            dry_src = align_fn(buf) if callable(align_fn) else buf
+            dry_src = align_dry_for_stage(self, buf)
             length = max(dry_src.num_samples, wet.num_samples)
             dry_aligned = dry_src.pad_or_trim(length)
             wet_aligned = wet.pad_or_trim(length)
@@ -530,6 +547,7 @@ class FXStage:
         self.processor = processor
         self.params = next_params
         self.plugin_config = new_plugin_config
+        self.explicit_params.add(key)
         return self
 
     def make_processor(self, overrides: dict[str, float] | None = None) -> Any:

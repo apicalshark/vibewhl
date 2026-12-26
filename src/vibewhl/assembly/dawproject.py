@@ -1538,10 +1538,217 @@ def _build_vibewhl_sidecar_bundle(
             }
             for snap in getattr(session, "_mix_snapshots", {}).values()
         ],
+        **_serialize_sidecar_modulations(session, report=report),
     }
     return (
         (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"),
         media_entries,
+    )
+
+
+def _serialize_sidecar_modulation_route(
+    route: Any,
+    *,
+    label: str,
+    report: InterchangeReport | None = None,
+) -> dict[str, Any] | None:
+    from vibewhl.core._modulator_registry import serialize_modulator
+    from vibewhl.core.automation import AutomationLane
+
+    src = route.source
+    encoded_source: dict[str, Any]
+    if isinstance(src, str):
+        encoded_source = {"kind": "ref", "name": src}
+    elif isinstance(src, AutomationLane):
+        encoded_source = {
+            "kind": "automation_lane",
+            "lane": _serialize_sidecar_automation_lane(src),
+        }
+    else:
+        ser = serialize_modulator(src)
+        if ser is None:
+            if report is not None:
+                report.add_dropped(
+                    "modulation",
+                    f"{label}:{route.target}",
+                    f"Modulation source {type(src).__name__!r} is not in the built-in modulator registry.",
+                )
+            return None
+        encoded_source = {"kind": "inline", "modulator": ser}
+
+    trigger_val: str | None = None
+    if isinstance(route.trigger, str):
+        trigger_val = route.trigger
+    elif route.trigger is not None and report is not None:
+        report.add_approximated(
+            "modulation",
+            f"{label}:{route.target}",
+            f"Non-string modulation trigger {type(route.trigger).__name__!r} omitted from sidecar.",
+        )
+
+    return {
+        "target": str(route.target),
+        "source": encoded_source,
+        "depth": float(route.depth),
+        "base": None if route.base is None else float(route.base),
+        "mode": None if route.mode is None else str(route.mode),
+        "enabled": bool(route.enabled),
+        "min_value": None if route.min_value is None else float(route.min_value),
+        "max_value": None if route.max_value is None else float(route.max_value),
+        "trigger": trigger_val,
+        "sample_range": (
+            [int(route.sample_range[0]), int(route.sample_range[1])]
+            if route.sample_range is not None
+            else None
+        ),
+        "trigger_tap": None if route.trigger_tap is None else str(route.trigger_tap),
+    }
+
+
+def _serialize_sidecar_modulations(
+    session: Session,
+    *,
+    report: InterchangeReport | None = None,
+) -> dict[str, Any]:
+    from vibewhl.core._modulator_registry import serialize_modulator
+
+    modulators_out: dict[str, Any] = {}
+    for mod_name, mod_obj in getattr(session, "modulators", {}).items():
+        ser = serialize_modulator(mod_obj)
+        if ser is None:
+            if report is not None:
+                report.add_dropped(
+                    "modulator",
+                    str(mod_name),
+                    f"Custom or unsupported modulator {type(mod_obj).__name__!r} cannot be serialized in sidecar.",
+                )
+            continue
+        modulators_out[str(mod_name)] = ser
+
+    session_mods_out: list[dict[str, Any]] = []
+    for route in getattr(session, "modulations", []):
+        enc = _serialize_sidecar_modulation_route(route, label="session", report=report)
+        if enc is not None:
+            session_mods_out.append(enc)
+
+    track_mods_out: dict[str, list[dict[str, Any]]] = {}
+    for t_name, trk in session.tracks.items():
+        t_routes: list[dict[str, Any]] = []
+        for route in getattr(trk, "modulations", []):
+            enc = _serialize_sidecar_modulation_route(
+                route, label=f"track:{t_name}", report=report
+            )
+            if enc is not None:
+                t_routes.append(enc)
+        if t_routes:
+            track_mods_out[t_name] = t_routes
+
+    bus_mods_out: dict[str, list[dict[str, Any]]] = {}
+    for b_name, bus in session.buses.items():
+        b_routes: list[dict[str, Any]] = []
+        for route in getattr(bus, "modulations", []):
+            enc = _serialize_sidecar_modulation_route(
+                route, label=f"bus:{b_name}", report=report
+            )
+            if enc is not None:
+                b_routes.append(enc)
+        if b_routes:
+            bus_mods_out[b_name] = b_routes
+
+    return {
+        "modulators": modulators_out,
+        "modulations": session_mods_out,
+        "track_modulations": track_mods_out,
+        "bus_modulations": bus_mods_out,
+    }
+
+
+def _parse_sidecar_modulation_route(item: Any, label: str) -> Any:
+    from vibewhl.assembly._session_models import ModulationRoute
+    from vibewhl.core._modulator_registry import deserialize_modulator
+
+    if not isinstance(item, dict):
+        raise TypeValidationError(f"Sidecar {label} must be an object.")
+    target = item.get("target")
+    if not isinstance(target, str) or not target:
+        raise ParameterValidationError(
+            f"Sidecar {label}.target must be a non-empty string."
+        )
+    src_obj = item.get("source")
+    if not isinstance(src_obj, dict):
+        raise TypeValidationError(f"Sidecar {label}.source must be an object.")
+    kind = src_obj.get("kind")
+    source: Any
+    if kind == "ref":
+        ref_name = src_obj.get("name")
+        if not isinstance(ref_name, str) or not ref_name:
+            raise ParameterValidationError(
+                f"Sidecar {label}.source.name must be a non-empty string."
+            )
+        source = ref_name
+    elif kind == "inline":
+        mod_data = src_obj.get("modulator")
+        if not isinstance(mod_data, Mapping):
+            raise TypeValidationError(
+                f"Sidecar {label}.source.modulator must be an object."
+            )
+        source = deserialize_modulator(mod_data)
+    elif kind == "automation_lane":
+        lane_data = src_obj.get("lane")
+        if not isinstance(lane_data, Mapping):
+            raise TypeValidationError(f"Sidecar {label}.source.lane must be an object.")
+        source = _deserialize_sidecar_automation_lane(lane_data)
+    else:
+        raise ParameterValidationError(
+            f"Unsupported sidecar {label}.source.kind {kind!r}."
+        )
+
+    sr_raw = item.get("sample_range")
+    sample_range: tuple[int, int] | None = None
+    if sr_raw is not None:
+        if (
+            not isinstance(sr_raw, list)
+            or len(sr_raw) != 2
+            or isinstance(sr_raw[0], bool)
+            or isinstance(sr_raw[1], bool)
+        ):
+            raise ParameterValidationError(
+                f"Sidecar {label}.sample_range must be a 2-element integer list."
+            )
+        sample_range = (int(sr_raw[0]), int(sr_raw[1]))
+
+    mode_raw = item.get("mode")
+    if mode_raw is not None and mode_raw not in ("add", "replace", "multiply"):
+        raise ParameterValidationError(f"Invalid sidecar {label}.mode {mode_raw!r}.")
+    tap_raw = item.get("trigger_tap")
+    if tap_raw is not None and tap_raw not in ("pre_fx", "post_fx", "bus"):
+        raise ParameterValidationError(
+            f"Invalid sidecar {label}.trigger_tap {tap_raw!r}."
+        )
+    return ModulationRoute(
+        target=target,
+        source=source,
+        depth=_require_finite_float(item.get("depth", 1.0), f"{label}.depth"),
+        base=(
+            None
+            if item.get("base") is None
+            else _require_finite_float(item["base"], f"{label}.base")
+        ),
+        mode=mode_raw,
+        enabled=bool(item.get("enabled", True)),
+        min_value=(
+            None
+            if item.get("min_value") is None
+            else _require_finite_float(item["min_value"], f"{label}.min_value")
+        ),
+        max_value=(
+            None
+            if item.get("max_value") is None
+            else _require_finite_float(item["max_value"], f"{label}.max_value")
+        ),
+        trigger=None if item.get("trigger") is None else str(item["trigger"]),
+        sample_range=sample_range,
+        trigger_tap=tap_raw,
     )
 
 
@@ -2040,6 +2247,78 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
         "mix_snapshots": data.get("mix_snapshots", [])
         if isinstance(data.get("mix_snapshots"), list)
         else [],
+        **_parse_sidecar_modulations_block(data),
+    }
+
+
+def _parse_sidecar_modulations_block(data: Mapping[str, Any]) -> dict[str, Any]:
+    from vibewhl.core._modulator_registry import deserialize_modulator
+
+    parsed_modulators: dict[str, Any] = {}
+    raw_mods = data.get("modulators")
+    if raw_mods is not None:
+        if not isinstance(raw_mods, dict):
+            raise TypeValidationError("Sidecar 'modulators' field must be an object.")
+        for mod_name, mod_spec in raw_mods.items():
+            if not isinstance(mod_name, str) or not mod_name:
+                raise ParameterValidationError(
+                    "Sidecar modulator name must be a non-empty string."
+                )
+            parsed_modulators[mod_name] = deserialize_modulator(mod_spec)
+
+    parsed_modulations: list[Any] = []
+    raw_routes = data.get("modulations")
+    if raw_routes is not None:
+        if not isinstance(raw_routes, list):
+            raise TypeValidationError("Sidecar 'modulations' field must be a list.")
+        for idx, item in enumerate(raw_routes):
+            parsed_modulations.append(
+                _parse_sidecar_modulation_route(item, f"modulations[{idx}]")
+            )
+
+    parsed_track_mods: dict[str, list[Any]] = {}
+    raw_tmods = data.get("track_modulations")
+    if raw_tmods is not None:
+        if not isinstance(raw_tmods, dict):
+            raise TypeValidationError(
+                "Sidecar 'track_modulations' field must be an object."
+            )
+        for t_name, r_list in raw_tmods.items():
+            if not isinstance(r_list, list):
+                raise TypeValidationError(
+                    f"Sidecar track_modulations[{t_name!r}] must be a list."
+                )
+            parsed_track_mods[str(t_name)] = [
+                _parse_sidecar_modulation_route(
+                    item, f"track_modulations[{t_name!r}][{idx}]"
+                )
+                for idx, item in enumerate(r_list)
+            ]
+
+    parsed_bus_mods: dict[str, list[Any]] = {}
+    raw_bmods = data.get("bus_modulations")
+    if raw_bmods is not None:
+        if not isinstance(raw_bmods, dict):
+            raise TypeValidationError(
+                "Sidecar 'bus_modulations' field must be an object."
+            )
+        for b_name, r_list in raw_bmods.items():
+            if not isinstance(r_list, list):
+                raise TypeValidationError(
+                    f"Sidecar bus_modulations[{b_name!r}] must be a list."
+                )
+            parsed_bus_mods[str(b_name)] = [
+                _parse_sidecar_modulation_route(
+                    item, f"bus_modulations[{b_name!r}][{idx}]"
+                )
+                for idx, item in enumerate(r_list)
+            ]
+
+    return {
+        "modulators": parsed_modulators,
+        "modulations": parsed_modulations,
+        "track_modulations": parsed_track_mods,
+        "bus_modulations": parsed_bus_mods,
     }
 
 
@@ -3171,6 +3450,27 @@ def export_dawproject(
                     compress_type=zipfile.ZIP_STORED,
                 )
             report.add_converted(f"sidecar:{_VIBEWHL_SIDECAR_PATH}")
+        else:
+            if session.modulators or session.modulations:
+                report.add_dropped(
+                    "modulations",
+                    "session",
+                    "Session modulators/modulations require include_vibewhl_sidecar=True to round-trip.",
+                )
+            for track in session.tracks.values():
+                if getattr(track, "modulations", None):
+                    report.add_dropped(
+                        "modulations",
+                        f"track:{track.name}",
+                        "Track modulations require include_vibewhl_sidecar=True to round-trip.",
+                    )
+            for bus_name, bus in session.buses.items():
+                if getattr(bus, "modulations", None):
+                    report.add_dropped(
+                        "modulations",
+                        f"bus:{bus_name}",
+                        "Bus modulations require include_vibewhl_sidecar=True to round-trip.",
+                    )
         for arc_path, buf in audio_entries:
             subtype = "FLOAT" if buf.peak_dbfs() > 0.0 else "PCM_24"
             wav_io = io.BytesIO()
@@ -5157,6 +5457,29 @@ def import_dawproject(
                         )
                         session._mix_snapshots[snap_obj.name] = snap_obj
                         report.add_converted(f"sidecar:mix_snapshot:{snap_obj.name}")
+                for mod_name, mod_obj in parsed_sidecar.get("modulators", {}).items():
+                    session.modulators[str(mod_name)] = mod_obj
+                    report.add_converted(f"sidecar:modulator:{mod_name}")
+                sidecar_mod_routes = parsed_sidecar.get("modulations", [])
+                if sidecar_mod_routes:
+                    session.modulations.extend(sidecar_mod_routes)
+                    report.add_converted(
+                        f"sidecar:modulations:{len(sidecar_mod_routes)}"
+                    )
+                for t_name, r_list in parsed_sidecar.get(
+                    "track_modulations", {}
+                ).items():
+                    if t_name in session.tracks and r_list:
+                        session.tracks[t_name].modulations.extend(r_list)
+                        report.add_converted(
+                            f"sidecar:track_modulations:{t_name}:{len(r_list)}"
+                        )
+                for b_name, r_list in parsed_sidecar.get("bus_modulations", {}).items():
+                    if b_name in session.buses and r_list:
+                        session.buses[b_name].modulations.extend(r_list)
+                        report.add_converted(
+                            f"sidecar:bus_modulations:{b_name}:{len(r_list)}"
+                        )
                 report.add_converted(f"sidecar:{_VIBEWHL_SIDECAR_PATH}")
 
         # Attach fallback placeholder instrument to tracks with live PatternClip notes

@@ -6,12 +6,18 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
-from pedalboard import Pedalboard, PitchShift, Reverb
+from pedalboard import (
+    HighShelfFilter,
+    LowShelfFilter,
+    PeakFilter,
+    Pedalboard,
+    Reverb,
+)
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.fx._descriptors import FX_STAGE_REGISTRY
 from vibewhl.fx._pedalboard import run_pedalboard
-from vibewhl.fx._stage import FXStage
+from vibewhl.fx._stage import FXStage, align_dry_for_stage
 from vibewhl.fx._stage_meta import _PLUGIN_ATTR_MAP, ParallelFX
 
 if TYPE_CHECKING:
@@ -32,12 +38,7 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         if stage.mix >= 1.0:
             return wet
         m = float(np.clip(stage.mix, 0.0, 1.0))
-        dry_src = (
-            stage.processor.align_dry(dry)
-            if hasattr(stage.processor, "align_dry")
-            and callable(stage.processor.align_dry)
-            else dry
-        )
+        dry_src = align_dry_for_stage(stage, dry)
         length = max(dry_src.num_samples, wet.num_samples)
         dry_aligned = dry_src.pad_or_trim(length)
         wet_aligned = wet.pad_or_trim(length)
@@ -46,6 +47,20 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
             + wet_aligned.data.astype(np.float32) * m
         )
         return AudioBuffer(out.astype(np.float32))
+
+    @staticmethod
+    def _build_context_stage(
+        stage: FXStage,
+        *,
+        timeline: Timeline | None,
+        sidechain_trigger: AudioBuffer | None,
+    ) -> tuple[FXStage, AudioBuffer | None]:
+        """Return ``(effective_stage, process_kwarg_sidechain)`` with tempo/sidechain bound."""
+        from vibewhl.fx._stage_ops import build_context_stage
+
+        return build_context_stage(
+            stage, timeline=timeline, sidechain_trigger=sidechain_trigger
+        )
 
     def _process_stage(
         self,
@@ -63,27 +78,16 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                 current, timeline=timeline, sidechain_trigger=sidechain_trigger
             )
             return self._apply_stage_mix(stage, current, wet)
-        desc = FX_STAGE_REGISTRY.get(stage.method_name or stage.name)
-        if (
-            sidechain_trigger is not None
-            and desc is not None
-            and desc.supports_sidechain_context
-            and desc.sidechain_param is not None
-            and stage.params.get(desc.sidechain_param) is None
-        ):
-            bound_params = dict(stage.params)
-            bound_params[desc.sidechain_param] = sidechain_trigger
-            processor, is_plugin = desc.build_processor(bound_params)
-            temp = FXStage(
-                processor=processor,
-                is_plugin=is_plugin,
-                name=stage.name,
-                enabled=True,
-                mix=1.0,
-                method_name=stage.method_name,
-                params=bound_params,
-            )
-            wet = temp.process_wet(current, reset=reset)
+        eff_stage, process_sc = self._build_context_stage(
+            stage, timeline=timeline, sidechain_trigger=sidechain_trigger
+        )
+        if process_sc is not None:
+            desc = FX_STAGE_REGISTRY.get(eff_stage.method_name or eff_stage.name)
+            sc_kw = desc.sidechain_param if desc is not None else "sidechain"
+            wet = eff_stage.processor.process(current, **{str(sc_kw): process_sc})
+            return self._apply_stage_mix(stage, current, wet)
+        if eff_stage is not stage:
+            wet = eff_stage.process_wet(current, reset=reset)
             return self._apply_stage_mix(stage, current, wet)
         return stage.process(current, reset=reset)
 
@@ -120,27 +124,15 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
             return stage.processor.process(
                 current, timeline=timeline, sidechain_trigger=sidechain_trigger
             )
-        desc = FX_STAGE_REGISTRY.get(stage.method_name or stage.name)
-        if (
-            sidechain_trigger is not None
-            and desc is not None
-            and desc.supports_sidechain_context
-            and desc.sidechain_param is not None
-            and stage.params.get(desc.sidechain_param) is None
-        ):
-            bound_params = dict(stage.params)
-            bound_params[desc.sidechain_param] = sidechain_trigger
-            processor, is_plugin = desc.build_processor(bound_params)
-            temp = FXStage(
-                processor=processor,
-                is_plugin=is_plugin,
-                name=stage.name,
-                enabled=True,
-                mix=1.0,
-                method_name=stage.method_name,
-                params=bound_params,
-            )
-            return temp.process_wet(current, reset=reset)
+        eff_stage, process_sc = self._build_context_stage(
+            stage, timeline=timeline, sidechain_trigger=sidechain_trigger
+        )
+        if process_sc is not None:
+            desc = FX_STAGE_REGISTRY.get(eff_stage.method_name or eff_stage.name)
+            sc_kw = desc.sidechain_param if desc is not None else "sidechain"
+            return eff_stage.processor.process(current, **{str(sc_kw): process_sc})
+        if eff_stage is not stage:
+            return eff_stage.process_wet(current, reset=reset)
         return stage.process_wet(current, reset=reset)
 
     def _process_stage_modulated(
@@ -162,9 +154,12 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         const_overrides: dict[str, float] = {}
         varying: dict[str, np.ndarray] = {}
 
+        desc = FX_STAGE_REGISTRY.get(stage.method_name or stage.name)
         for raw_param, raw_curve in curves.items():
             param = stage.param_name(raw_param)
-            arr = np.asarray(raw_curve, dtype=np.float32).reshape(-1)
+            raw_arr = np.asarray(raw_curve)
+            was_f32 = raw_arr.dtype == np.float32
+            arr = raw_arr.astype(np.float64, copy=False).reshape(-1)
             if arr.size == 0:
                 continue
             if arr.size < n:
@@ -181,6 +176,9 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
             if w_idx is not None:
                 parallel_weight_curves[w_idx] = arr
                 continue
+            from vibewhl.fx._mod_fastpath import clamp_param_curve
+
+            arr = clamp_param_curve(arr, desc, param, raw_param, was_f32=was_f32)
             if float(np.ptp(arr)) < 1e-9:
                 const_overrides[param] = float(arr[0])
             else:
@@ -231,7 +229,13 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                 const_overrides = {}
             elif not varying:
                 try:
-                    temp = stage.fresh_stage(const_overrides)
+                    from vibewhl.fx._mod_fastpath import clamp_stage_param_value
+
+                    clamped_const: dict[str, Any] = {
+                        p: clamp_stage_param_value(stage, p, val)
+                        for p, val in const_overrides.items()
+                    }
+                    temp = stage.fresh_stage(clamped_const)
                     temp.enabled = True
                     temp.mix = 1.0
                     wet = self._process_stage_wet(
@@ -519,9 +523,9 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                     if isinstance(val, np.ndarray):
                         arr = val
                     elif isinstance(val, (int, float, np.floating)):
-                        arr = np.full(1, float(val), dtype=np.float32)
+                        arr = np.full(1, float(val), dtype=np.float64)
                     else:
-                        arr = np.asarray(val, dtype=np.float32).reshape(-1)
+                        arr = np.asarray(val, dtype=np.float64).reshape(-1)
                     if offset > 0 and num_samples is not None and arr.size > 1:
                         end = offset + int(num_samples)
                         if arr.size < end:
@@ -595,7 +599,7 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                     vals = np.maximum(vals, float(entry["min_value"]))
                 if entry.get("max_value") is not None:
                     vals = np.minimum(vals, float(entry["max_value"]))
-                compiled.setdefault(idx, {})[entry["param"]] = vals.astype(np.float32)
+                compiled.setdefault(idx, {})[entry["param"]] = vals.astype(np.float64)
         return compiled
 
     def reset(self) -> FXChain:
@@ -607,20 +611,9 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
     @staticmethod
     def _is_stage_stream_safe(stage: FXStage) -> tuple[bool, str]:
         """Return ``(is_safe, label)`` for streaming / ``reset=False`` execution."""
-        if isinstance(stage.processor, PitchShift):
-            return False, f"{stage.name} (Pedalboard PitchShift is not stream-safe)"
-        if stage.is_plugin or stage.stream_safe:
-            return True, ""
-        key = stage.method_name or stage.name
-        desc = FX_STAGE_REGISTRY.get(key)
-        if desc is not None and desc.stream_safe:
-            if key == "stereo_width" and stage.params.get("mono_below_hz") is not None:
-                return (
-                    False,
-                    f"{stage.name} (mono_below_hz uses a stateful crossover filter)",
-                )
-            return True, ""
-        return False, stage.name
+        from vibewhl.fx._mod_fastpath import _is_stage_stream_safe
+
+        return _is_stage_stream_safe(stage)
 
     def validate_streaming(self, *, allow_stateful_callables: bool = False) -> None:
         """Raise ``NotImplementedError`` if any active stage is unsafe for chunked streaming."""
@@ -721,6 +714,14 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                 and isinstance(stage.processor, Reverb)
                 and stage.params.get("mix") is not None
                 and float(stage.params["mix"]) <= 0.0
+            ):
+                continue
+            if (
+                stage.is_plugin
+                and isinstance(
+                    stage.processor, (PeakFilter, LowShelfFilter, HighShelfFilter)
+                )
+                and abs(float(getattr(stage.processor, "gain_db", 0.0))) < 1e-6
             ):
                 continue
             if stage.is_plugin and stage.mix >= 1.0:

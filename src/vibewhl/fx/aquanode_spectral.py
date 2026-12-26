@@ -116,6 +116,7 @@ class SpectralCompress(_CallableFX):
     n_fft: int = 1024
     hop_length: int = 256
     mix: float = 1.0
+    sidechain: AudioBuffer | None = None
 
     def __post_init__(self) -> None:
         self.threshold_db = _validate_finite(
@@ -127,13 +128,23 @@ class SpectralCompress(_CallableFX):
         )
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
 
-    def process(self, buf: AudioBuffer) -> AudioBuffer:
-        """Apply per-bin upward/downward spectral compression."""
+    def process(
+        self, buf: AudioBuffer, *, sidechain: AudioBuffer | None = None
+    ) -> AudioBuffer:
+        """Apply per-bin upward/downward spectral compression (self-keyed or external sidechain)."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
         spec, fft = stft_stereo_f32(dry, self.n_fft, self.hop_length)
-        mag = np.abs(spec)
+        sc = sidechain if sidechain is not None else self.sidechain
+        if sc is not None and sc.num_samples > 0:
+            sc_aligned = sc.pad_or_trim(buf.num_samples).data.astype(
+                np.float32, copy=False
+            )
+            sc_spec, _ = stft_stereo_f32(sc_aligned, self.n_fft, self.hop_length)
+            mag = np.abs(sc_spec)
+        else:
+            mag = np.abs(spec)
         ref = float(np.max(mag)) + 1e-8
         db = 20.0 * np.log10(np.maximum(mag / ref, 1e-6))
         over = np.maximum(0.0, db - self.threshold_db)

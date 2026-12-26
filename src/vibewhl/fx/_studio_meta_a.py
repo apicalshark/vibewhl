@@ -721,7 +721,12 @@ _STUDIO_FX_DEFAULTS_A: dict[str, dict[str, Any]] = {
     },
 }
 
+from vibewhl.fx._studio_meta_c import _AQUANODE_FX_RANGE_OVERRIDES
+
 _STUDIO_FX_RANGES_A: dict[str, dict[str, tuple[float | None, float | None]]] = {
-    name: {p: _AQUANODE_FX_RANGES[p] for p in params if p in _AQUANODE_FX_RANGES}
+    name: {
+        **{p: _AQUANODE_FX_RANGES[p] for p in params if p in _AQUANODE_FX_RANGES},
+        **_AQUANODE_FX_RANGE_OVERRIDES.get(name, {}),
+    }
     for name, params in _STUDIO_FX_DEFAULTS_A.items()
 }

@@ -32,7 +32,7 @@ from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import (
     apply_onset_micro_ramp,
     oversampled_saturate,
-    polyblep_square_os,
+    polyblep_square_bank_os,
 )
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments.aquanode_synths import (
@@ -372,12 +372,12 @@ def _metallic_hat_voice(
     """6-oscillator inharmonic band-limited square metal cluster (808/LXR/HexDrums/Drumfruit)."""
     t = np.arange(n_s, dtype=np.float64) / float(SAMPLE_RATE)
     base_freqs = (205.3, 304.4, 369.6, 522.7, 540.0, 800.0)
-    metal = np.zeros(n_s, dtype=np.float64)
-    for f0 in base_freqs:
-        metal += polyblep_square_os(
-            f0 * pitch_scale, n_s, oversample=4, sample_rate=SAMPLE_RATE
-        ).astype(np.float64)
-    metal = metal / float(len(base_freqs))
+    metal = polyblep_square_bank_os(
+        [f0 * pitch_scale for f0 in base_freqs],
+        n_s,
+        oversample=4,
+        sample_rate=SAMPLE_RATE,
+    ).astype(np.float64) / float(len(base_freqs))
     raw = metal * (1.0 - noise_mix) + rng.standard_normal(n_s) * noise_mix
     filtered = _highpass(raw, cutoff_hz=float(np.clip(hp_hz, 1200.0, 14000.0)))
     env = np.exp(-t / max(0.012, decay_s))
@@ -419,13 +419,14 @@ def _rim_cowbell_voice(
     t = np.arange(n_s, dtype=np.float64) / float(SAMPLE_RATE)
     if is_cowbell:
         s = (
-            polyblep_square_os(
-                540.0 * pitch_scale, n_s, oversample=4, sample_rate=SAMPLE_RATE
+            polyblep_square_bank_os(
+                (540.0 * pitch_scale, 800.0 * pitch_scale),
+                n_s,
+                oversample=4,
+                sample_rate=SAMPLE_RATE,
             ).astype(np.float64)
-            + polyblep_square_os(
-                800.0 * pitch_scale, n_s, oversample=4, sample_rate=SAMPLE_RATE
-            ).astype(np.float64)
-        ) * 0.5
+            * 0.5
+        )
         s = _mono_sosfilt(_biquad_bandpass_sos(980.0 * pitch_scale, 2.2), s)
         return apply_onset_micro_ramp(
             s * np.exp(-t / max(0.03, decay_s)) * vel * 0.80,

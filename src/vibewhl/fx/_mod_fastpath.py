@@ -44,13 +44,9 @@ def _apply_stage_mix_curve(
     *,
     stage: FXStage | None = None,
 ) -> AudioBuffer:
-    dry_src = (
-        stage.processor.align_dry(dry)
-        if stage is not None
-        and hasattr(stage.processor, "align_dry")
-        and callable(stage.processor.align_dry)
-        else dry
-    )
+    from vibewhl.fx._stage import align_dry_for_stage
+
+    dry_src = align_dry_for_stage(stage, dry)
     length = max(dry_src.num_samples, wet.num_samples)
     dry_aligned = dry_src.pad_or_trim(length)
     wet_aligned = wet.pad_or_trim(length)
@@ -294,6 +290,42 @@ def try_modulate_stage_fastpath(
     return None
 
 
+def clamp_stage_param_value(stage: FXStage, raw_param: str, val: float) -> float | int:
+    """Clamp a modulated parameter value to ``FXStageDescriptor.param_ranges``."""
+    from vibewhl.fx._descriptors import FX_STAGE_REGISTRY
+
+    p_key = stage.param_name(str(raw_param))
+    desc = FX_STAGE_REGISTRY.get(stage.method_name or stage.name)
+    clamped = float(val)
+    if desc is not None:
+        bounds = desc.param_ranges.get(p_key) or desc.param_ranges.get(str(raw_param))
+        if bounds is not None:
+            lo, hi = bounds
+            if lo is not None and clamped < float(lo):
+                clamped = float(lo)
+            if hi is not None and clamped > float(hi):
+                clamped = float(hi)
+    cur = stage.params.get(p_key)
+    if (
+        isinstance(cur, int)
+        and not isinstance(cur, bool)
+        and not (str(raw_param) == "sample_rate" and p_key == "sample_rate_div")
+    ):
+        rounded = round(clamped)
+        if desc is not None:
+            bounds = desc.param_ranges.get(p_key) or desc.param_ranges.get(
+                str(raw_param)
+            )
+            if bounds is not None:
+                lo, hi = bounds
+                if lo is not None and rounded < float(lo):
+                    rounded = int(np.ceil(float(lo)))
+                if hi is not None and rounded > float(hi):
+                    rounded = int(np.floor(float(hi)))
+        return int(rounded)
+    return clamped
+
+
 def modulate_stage_ola(
     stage: FXStage,
     current: AudioBuffer,
@@ -334,26 +366,18 @@ def modulate_stage_ola(
             block_trig = AudioBuffer(t_seg.copy())
         sample_idx = min(n - 1, max(0, center))
         overrides = {p: float(v[sample_idx]) for p, v in varying.items()}
+        block_overrides: dict[str, Any] = {
+            _rk: clamp_stage_param_value(stage, str(_rk), float(_val))
+            for _rk, _val in {**const_overrides, **overrides}.items()
+        }
         try:
-            block_overrides = {**const_overrides, **overrides}
             if temp_stage is None:
                 temp_stage = stage.fresh_stage(block_overrides)
                 temp_stage.enabled = True
                 temp_stage.mix = 1.0
             else:
                 for _rk, _val in block_overrides.items():
-                    _p_key = temp_stage.param_name(str(_rk))
-                    _cur = temp_stage.params.get(_p_key)
-                    if (
-                        isinstance(_cur, int)
-                        and not isinstance(_cur, bool)
-                        and not (
-                            str(_rk) == "sample_rate" and _p_key == "sample_rate_div"
-                        )
-                    ):
-                        temp_stage.set_param(str(_rk), round(float(_val)))
-                    else:
-                        temp_stage.set_param(str(_rk), float(_val))
+                    temp_stage.set_param(str(_rk), _val)
             wet_buf = process_stage_fn(
                 temp_stage,
                 AudioBuffer(seg.copy()),
@@ -589,3 +613,57 @@ def _pb_stage_tail(stage: FXStage, *, reset: bool) -> tuple[int, bool]:
         return samps, samps > 0
     samps = round(nat_sec * SAMPLE_RATE)
     return samps, samps > 0
+
+
+def clamp_param_curve(
+    arr: np.ndarray,
+    desc: Any,
+    param: str,
+    raw_param: Any,
+    *,
+    was_f32: bool = False,
+) -> np.ndarray:
+    """Clamp a modulated float64 parameter curve to descriptor ``param_ranges``."""
+    if desc is None:
+        return arr
+    bounds = desc.param_ranges.get(param) or desc.param_ranges.get(str(raw_param))
+    if bounds is None:
+        return arr
+    lo, hi = bounds
+    if was_f32:
+        arr = arr.copy()
+        if lo is not None:
+            lo_f = float(lo)
+            tol_lo = max(1e-6, abs(lo_f) * 1e-5)
+            arr = np.where(np.abs(arr - lo_f) <= tol_lo, lo_f, arr)
+        if hi is not None:
+            hi_f = float(hi)
+            tol_hi = max(1e-6, abs(hi_f) * 1e-5)
+            arr = np.where(np.abs(arr - hi_f) <= tol_hi, hi_f, arr)
+    if lo is not None:
+        arr = np.maximum(arr, float(lo))
+    if hi is not None:
+        arr = np.minimum(arr, float(hi))
+    return arr
+
+
+def _is_stage_stream_safe(stage: FXStage) -> tuple[bool, str]:
+    """Return ``(is_safe, label)`` for streaming / ``reset=False`` execution."""
+    from pedalboard import PitchShift
+
+    from vibewhl.fx._descriptors import FX_STAGE_REGISTRY
+
+    if isinstance(stage.processor, PitchShift):
+        return False, f"{stage.name} (Pedalboard PitchShift is not stream-safe)"
+    if stage.is_plugin or stage.stream_safe:
+        return True, ""
+    key = stage.method_name or stage.name
+    desc = FX_STAGE_REGISTRY.get(key)
+    if desc is not None and desc.stream_safe:
+        if key == "stereo_width" and stage.params.get("mono_below_hz") is not None:
+            return (
+                False,
+                f"{stage.name} (mono_below_hz uses a stateful crossover filter)",
+            )
+        return True, ""
+    return False, stage.name

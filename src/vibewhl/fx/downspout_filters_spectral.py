@@ -894,6 +894,26 @@ class SieveFX(_CallableFX):
 # ---------------------------------------------------------------------- 13. SinevoxFX
 
 
+def _sinevox_causal_smooth_kernel(raw_mask: np.ndarray) -> np.ndarray:
+    n_ch = raw_mask.shape[0]
+    n_frames = raw_mask.shape[1]
+    n_bins = raw_mask.shape[2]
+    out = np.empty((n_ch, n_frames, n_bins), dtype=np.float32)
+    a_up = np.float32(0.65)
+    b_up = np.float32(0.35)
+    for ch in range(n_ch):
+        for bi in range(n_bins):
+            prev_m = np.float32(0.0)
+            for fi in range(n_frames):
+                cur = raw_mask[ch, fi, bi]
+                if cur >= prev_m:
+                    prev_m = a_up * cur + b_up * prev_m
+                else:
+                    prev_m = b_up * cur + a_up * prev_m
+                out[ch, fi, bi] = prev_m
+    return out
+
+
 @dataclass
 class SinevoxFX(_CallableFX):
     """Sinusoidal partial resynthesis / vocoder-like sine bank (``danja/downspout`` ``sinevox``, MIT)."""
@@ -925,38 +945,52 @@ class SinevoxFX(_CallableFX):
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
+        if self.mix <= 0.0:
+            return AudioBuffer(dry.copy())
         spec, win_len, hop_len = _stft_stereo_zp(dry, self.n_fft, self.n_fft // 4)
-        mag = np.abs(spec)
+        mag = np.abs(spec).astype(np.float32, copy=False)
         peak_ref = float(np.max(mag)) + 1e-9
-        thresh = peak_ref * (10.0 ** (self.threshold_db / 20.0))
+        thresh = np.float32(peak_ref * (10.0 ** (self.threshold_db / 20.0)))
         n_frames = spec.shape[1]
         n_bins = spec.shape[2]
         k = min(self.partials, n_bins)
-        mask = np.zeros((2, n_frames, n_bins), dtype=np.float32)
-        for ch in range(2):
-            prev_m = np.zeros(n_bins, dtype=np.float32)
-            for fi in range(n_frames):
-                row_mag = mag[ch, fi]
-                top_idx = np.argpartition(row_mag, -k)[-k:]
-                valid = top_idx[row_mag[top_idx] >= thresh]
-                cur = np.zeros(n_bins, dtype=np.float32)
-                if valid.size > 0:
-                    cur[valid] = 1.0
-                    # Soft raised-cosine bin-neighborhood taper around selected partials
-                    left_idx = valid[valid > 0] - 1
-                    right_idx = valid[valid < n_bins - 1] + 1
-                    if left_idx.size > 0:
-                        cur[left_idx] = np.maximum(cur[left_idx], np.float32(0.5))
-                    if right_idx.size > 0:
-                        cur[right_idx] = np.maximum(cur[right_idx], np.float32(0.5))
-                # Causal attack/release smoothing across frames
-                smoothed = np.where(
-                    cur >= prev_m,
-                    np.float32(0.65) * cur + np.float32(0.35) * prev_m,
-                    np.float32(0.35) * cur + np.float32(0.65) * prev_m,
-                )
-                mask[ch, fi] = smoothed
-                prev_m = smoothed
+
+        # Vectorized top-K selection + raised-cosine bin-neighborhood taper
+        raw_mask = np.zeros((2, n_frames, n_bins), dtype=np.float32)
+        if k >= n_bins:
+            sel = mag >= thresh
+            raw_mask[sel] = np.float32(1.0)
+        else:
+            top_idx = np.argpartition(mag, -k, axis=2)[:, :, -k:]
+            top_vals = np.take_along_axis(mag, top_idx, axis=2)
+            valid = (top_vals >= thresh).astype(np.float32)
+            np.put_along_axis(raw_mask, top_idx, valid, axis=2)
+        if n_bins > 1:
+            taper_l = np.zeros_like(raw_mask)
+            taper_l[:, :, :-1] = raw_mask[:, :, 1:] * np.float32(0.5)
+            taper_r = np.zeros_like(raw_mask)
+            taper_r[:, :, 1:] = raw_mask[:, :, :-1] * np.float32(0.5)
+            np.maximum(raw_mask, taper_l, out=raw_mask)
+            np.maximum(raw_mask, taper_r, out=raw_mask)
+
+        from vibewhl.core.dsp import _get_jit_kernel
+
+        smooth_kernel = _get_jit_kernel(_sinevox_causal_smooth_kernel)
+        if smooth_kernel is not _sinevox_causal_smooth_kernel:
+            mask = smooth_kernel(np.ascontiguousarray(raw_mask, dtype=np.float32))
+        else:
+            mask = np.empty_like(raw_mask)
+            for ch in range(2):
+                prev_m = np.zeros(n_bins, dtype=np.float32)
+                for fi in range(n_frames):
+                    cur = raw_mask[ch, fi]
+                    smoothed = np.where(
+                        cur >= prev_m,
+                        np.float32(0.65) * cur + np.float32(0.35) * prev_m,
+                        np.float32(0.35) * cur + np.float32(0.65) * prev_m,
+                    )
+                    mask[ch, fi] = smoothed
+                    prev_m = smoothed
         out_spec = spec * mask
         wet = _istft_stereo_zp(out_spec, buf.num_samples, win_len, hop_len)
         return _blend(dry, wet, self.mix)

@@ -56,6 +56,8 @@ from vibewhl.assembly._session_models import (
 from vibewhl.assembly._session_modulation import _SessionModulationMixin
 from vibewhl.assembly._session_monitor import (
     ControlRoomConfig,
+    CueMix,
+    ListenConfig,
     ReferenceABResult,
     _SessionMonitorMixin,
 )
@@ -697,6 +699,8 @@ __all__ = [
     "_DEFAULT_MASTER_BUS",
     "Bus",
     "ControlRoomConfig",
+    "CueMix",
+    "ListenConfig",
     "MixLinkGroup",
     "MixSnapshot",
     "MixVariant",

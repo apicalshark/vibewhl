@@ -214,6 +214,7 @@ class ElectricPianoEngine(_ParameterizedFaustSynth):
         stereo_width: float | Any = _UNSET,
         num_voices: int = 12,
         oversample: int = 2,
+        adaptive_oversample: bool = True,
         voice_mode: str = "poly",
         glide_ms: float = 0.0,
         name: str | None = None,
@@ -277,6 +278,7 @@ class ElectricPianoEngine(_ParameterizedFaustSynth):
             num_voices=int(num_voices),
             params=resolved,
             oversample=int(oversample),
+            adaptive_oversample=bool(adaptive_oversample),
             voice_mode=voice_mode,
             glide_ms=float(glide_ms),
         )

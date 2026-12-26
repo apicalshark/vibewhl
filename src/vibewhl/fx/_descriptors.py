@@ -34,6 +34,9 @@ class FXStageDescriptor:
     has_internal_mix: bool = False
     supports_sidechain_context: bool = False
     sidechain_param: str | None = None
+    sidechain_delivery: str = "init_param"
+    supports_tempo_context: bool = False
+    tempo_param: str | None = None
     stream_safe: bool = False
     latency_samples: int | Callable[[dict[str, Any]], int] = 0
     deprecated: bool = False
@@ -325,7 +328,24 @@ _BUILTIN_STAGE_LATENCY: dict[str, int | Callable[[dict[str, Any]], int]] = {
     "binaural_pan": _binaural_pan_latency_samples,
     "stompbox_drive": lambda p: 3 if float(p.get("mix", 1.0)) > 0.0 else 0,
     "guitar_amp": lambda p: 2 if float(p.get("mix", 1.0)) > 0.0 else 0,
+    "lofi": lambda p: 205 if float(p.get("mix", 1.0)) > 0.0 else 0,
+    "resonant_filter": lambda p: 8 if float(p.get("mix", 1.0)) > 0.0 else 0,
+    "rotary_speaker": lambda p: 91 if float(p.get("mix", 1.0)) > 0.0 else 0,
+    "step_filter": lambda p: 22 if float(p.get("mix", 1.0)) > 0.0 else 0,
+    "vibrato": lambda p: 118 if float(p.get("mix", 1.0)) > 0.0 else 0,
+    "vinyl_emulator": lambda p: 20 if float(p.get("mix", 1.0)) > 0.0 else 0,
+    "vocoder": lambda p: 265 if float(p.get("mix", 1.0)) > 0.0 else 0,
 }
+
+_TEMPO_CONTEXT_BUILTIN_STAGES: frozenset[str] = frozenset(
+    {
+        "tempo_delay",
+        "auto_pan",
+        "ducked_dark_echo",
+        "binaural_orbit",
+        "step_filter",
+    }
+)
 
 
 _REQUIRES_MAIN_THREAD_STAGES: frozenset[str] = frozenset(
@@ -360,6 +380,17 @@ def _register_builtin_stages() -> None:
                     spec.get("supports_sidechain_context", False)
                 ),
                 sidechain_param=spec.get("sidechain_param"),
+                sidechain_delivery=str(spec.get("sidechain_delivery", "init_param")),
+                supports_tempo_context=bool(
+                    spec.get(
+                        "supports_tempo_context",
+                        name in _TEMPO_CONTEXT_BUILTIN_STAGES,
+                    )
+                ),
+                tempo_param=spec.get(
+                    "tempo_param",
+                    "bpm" if name in _TEMPO_CONTEXT_BUILTIN_STAGES else None,
+                ),
                 stream_safe=bool(
                     spec.get("stream_safe", name in _AUTO_STREAM_SAFE_STAGES)
                 ),

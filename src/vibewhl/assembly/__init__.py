@@ -85,6 +85,8 @@ if TYPE_CHECKING:
     from vibewhl.assembly.session import (
         Bus,
         ControlRoomConfig,
+        CueMix,
+        ListenConfig,
         MixLinkGroup,
         MixSnapshot,
         MixVariant,
@@ -103,6 +105,7 @@ if TYPE_CHECKING:
         ValidationReport,
         VCAGroup,
     )
+    from vibewhl.assembly.spatial_scene import SpatialScene, SpatialSource
     from vibewhl.assembly.track_template import TrackTemplate
     from vibewhl.assembly.workflow import create_studio_session
 
@@ -150,8 +153,10 @@ _LAZY_IMPORTS: dict[str, str] = {
     "Bus": "vibewhl.assembly.session",
     "CatalogRegistry": "vibewhl.assembly.catalog",
     "ControlRoomConfig": "vibewhl.assembly.session",
+    "CueMix": "vibewhl.assembly.session",
     "DrumReplaceResult": "vibewhl.assembly.drum_replace",
     "InstrumentRegistry": "vibewhl.assembly.registry",
+    "ListenConfig": "vibewhl.assembly.session",
     "MixLinkGroup": "vibewhl.assembly.session",
     "MixSnapshot": "vibewhl.assembly.session",
     "MixVariant": "vibewhl.assembly.session",
@@ -170,6 +175,8 @@ _LAZY_IMPORTS: dict[str, str] = {
     "SendTap": "vibewhl.assembly.session",
     "Session": "vibewhl.assembly.session",
     "SidechainRoute": "vibewhl.assembly.session",
+    "SpatialScene": "vibewhl.assembly.spatial_scene",
+    "SpatialSource": "vibewhl.assembly.spatial_scene",
     "Track": "vibewhl.assembly.session",
     "TrackTemplate": "vibewhl.assembly.track_template",
     "VCAGroup": "vibewhl.assembly.session",
@@ -217,8 +224,10 @@ __all__ = [
     "Bus",
     "CatalogRegistry",
     "ControlRoomConfig",
+    "CueMix",
     "DrumReplaceResult",
     "InstrumentRegistry",
+    "ListenConfig",
     "MixLinkGroup",
     "MixSnapshot",
     "MixVariant",
@@ -237,6 +246,8 @@ __all__ = [
     "SendTap",
     "Session",
     "SidechainRoute",
+    "SpatialScene",
+    "SpatialSource",
     "Track",
     "TrackTemplate",
     "VCAGroup",

@@ -218,7 +218,7 @@ _BUILTIN_STAGE_SPECS_A: tuple[dict[str, Any], ...] = (
     {
         "name": "gain",
         "defaults": {"gain_db": 0.0},
-        "param_ranges": {"gain_db": (-60.0, 36.0)},
+        "param_ranges": {"gain_db": (-120.0, 96.0)},
         "param_aliases": {"gain": "gain_db"},
         "category": "utility",
         "tags": ("level",),

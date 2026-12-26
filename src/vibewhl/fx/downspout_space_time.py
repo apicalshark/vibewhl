@@ -1125,6 +1125,13 @@ class SpindownFX(_CallableFX):
             "mix": {"min": 0.0, "max": 1.0, "default": 1.0},
         }
 
+    @property
+    def latency_samples(self) -> int:
+        """Deterministic 48 kHz processing latency in samples."""
+        if self.mix <= 0.0:
+            return 0
+        return 306
+
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         """Apply turntable motor spindown deceleration to ``buf``."""
         if buf.num_samples == 0:

@@ -196,6 +196,12 @@ if TYPE_CHECKING:
         resolve_wildcard_template,
         sanitize_token_value,
     )
+    from vibewhl.core.alignment import (
+        AlignmentReport,
+        align_audio_pitch_map,
+        align_audio_warp_markers,
+        align_clip_to_guide,
+    )
     from vibewhl.core.analysis import (
         ISO_THIRD_OCTAVE_CENTERS_HZ,
         AudioAnalysisReport,
@@ -453,6 +459,11 @@ if TYPE_CHECKING:
         note_value_to_beats,
         notes_to_gate_array,
         serialize_modulator,
+    )
+    from vibewhl.core.multichannel import (
+        LAYOUT_CHANNELS,
+        ChannelLayout,
+        MultichannelBuffer,
     )
     from vibewhl.core.musical_analysis import (
         KeyEstimate,
@@ -1060,6 +1071,13 @@ _LAZY_IMPORTS: dict[str, str] = {
     "parse_cues_fcpxml": "vibewhl.core.timeline_interchange",
     "parse_cues_srt": "vibewhl.core.timeline_interchange",
     "parse_cues_vtt": "vibewhl.core.timeline_interchange",
+    "AlignmentReport": "vibewhl.core.alignment",
+    "align_audio_pitch_map": "vibewhl.core.alignment",
+    "align_audio_warp_markers": "vibewhl.core.alignment",
+    "align_clip_to_guide": "vibewhl.core.alignment",
+    "ChannelLayout": "vibewhl.core.multichannel",
+    "LAYOUT_CHANNELS": "vibewhl.core.multichannel",
+    "MultichannelBuffer": "vibewhl.core.multichannel",
 }
 
 __all__ = [
@@ -1068,6 +1086,7 @@ __all__ = [
     "ASSET_DIRS_ENV_VAR",
     "DRUM_CLASS_MIDI_NOTES",
     "ISO_THIRD_OCTAVE_CENTERS_HZ",
+    "LAYOUT_CHANNELS",
     "LFO",
     "MANIFEST_FILENAME",
     "SAMPLE_RATE",
@@ -1085,6 +1104,7 @@ __all__ = [
     "ADSRModulator",
     "AccentLevel",
     "AftertouchEvent",
+    "AlignmentReport",
     "AnalogEG",
     "AquanodeModularPatch",
     "ArpgenMidi",
@@ -1110,6 +1130,7 @@ __all__ = [
     "CCEvent",
     "CCSpec",
     "CadenceMidi",
+    "ChannelLayout",
     "ChapterMarker",
     "ChordBlock",
     "ChordLane",
@@ -1197,6 +1218,7 @@ __all__ = [
     "ModulationGraph",
     "ModulatorRoute",
     "MultiResSMSModel",
+    "MultichannelBuffer",
     "MusicalAnalysisReport",
     "NoteAdder",
     "NoteEvent",
@@ -1283,6 +1305,9 @@ __all__ = [
     "WormsMidi",
     "XoxoloMidi",
     "adsr_envelope",
+    "align_audio_pitch_map",
+    "align_audio_warp_markers",
+    "align_clip_to_guide",
     "analyze_audio",
     "analyze_drum_transients",
     "analyze_joint_stereo_sms",

@@ -143,9 +143,9 @@ def test_swtd_fx_contract_determinism_and_specs(fx_cls: type) -> None:
 
 
 def test_swtd_fx_registered_in_effect_catalog() -> None:
-    """All 26 Wave 8 SWTD FX are registered in effect_catalog() (296 active)."""
+    """All 26 Wave 8 SWTD FX are registered in effect_catalog() (298 active)."""
     cat = effect_catalog()
-    assert len(cat) == 296
+    assert len(cat) == 298
     assert "channel_utility" not in cat
     assert "channel_utility" in effect_catalog(include_deprecated=True)
     for cls in ALL_SWTD_FX_CLASSES:
@@ -257,7 +257,9 @@ def test_swtd_fx_validation_errors() -> None:
 def test_t0x1c_sequencer_and_midi_fx_chain() -> None:
     """T0x1cSequencer generates deterministic patterns and wires into MidiFXChain & catalog."""
     cat = midi_fx_catalog()
-    assert len(cat) == 58
+    stage_entries = {k: v for k, v in cat.items() if v.get("kind") == "midi_fx_stage"}
+    assert len(stage_entries) == 58
+    assert "MidiFXRack" in cat
     assert "t0x1c" in cat
 
     for mode in ("mono", "chord", "poly", "drum", "euclid"):
