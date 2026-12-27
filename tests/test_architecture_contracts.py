@@ -45,7 +45,6 @@ _EXPECTED_LIBROSA_NUMBA_IMPORTERS: dict[str, frozenset[str]] = {
     "vibewhl.core.stems": frozenset({"librosa"}),
     "vibewhl.core.transcription": frozenset({"librosa"}),
     "vibewhl.core.warp": frozenset({"librosa"}),
-    "vibewhl.fx.vocal_dsp": frozenset({"librosa"}),
 }
 
 _LLVM_LAZY_PACKAGES: frozenset[str] = frozenset(

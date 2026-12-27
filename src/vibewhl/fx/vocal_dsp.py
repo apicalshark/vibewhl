@@ -15,6 +15,8 @@ from vibewhl.core.dsp import (
     ANTI_DENORMAL_OFFSET,
     SILENCE_FLUSH_THRESHOLD,
     _get_jit_kernel,
+    istft_f32,
+    stft_f32,
 )
 from vibewhl.theory.harmony import SCALES, pitch_class
 
@@ -1132,25 +1134,61 @@ def _voiced_crossfade_mask(
     if n_frames == 0:
         return np.zeros(num_samples, dtype=np.float64)
 
-    # Map frame-level voiced flags to sample positions centered at each STFT hop.
-    sample_idx = np.arange(num_samples, dtype=np.float64)
-    frame_idx = np.clip(
-        np.rint(sample_idx / float(hop_length)).astype(np.int64), 0, n_frames - 1
-    )
-    raw_mask = voiced_frames[frame_idx].astype(np.float64)
+    v_bool = np.asarray(voiced_frames, dtype=bool)
+    first_val = 1.0 if bool(v_bool[0]) else 0.0
 
-    # Smooth transitions with a short Hann (raised-cosine) moving average kernel.
+    # Fast path: constant voiced or unvoiced across entire buffer
+    if n_frames == 1 or bool(np.all(v_bool == v_bool[0])):
+        return np.full(num_samples, first_val, dtype=np.float64)
+
     xfade_samples = max(3, round(crossfade_ms * 1e-3 * SAMPLE_RATE))
     if xfade_samples % 2 == 0:
         xfade_samples += 1
-    if xfade_samples >= num_samples:
-        return raw_mask
 
+    # Locate exact sample indices where np.rint(i / hop_length) crosses from f-1 to f
+    t_frames = np.flatnonzero(v_bool[1:] != v_bool[:-1]) + 1
+    hop_f = float(hop_length)
+    transitions: list[tuple[int, float]] = []
+    for f_raw in t_frames:
+        f = int(f_raw)
+        # Nominal boundary is (f - 0.5) * hop_length; verify exact banker's rounding point
+        cand = max(0, int((f - 0.5) * hop_f) - 1)
+        while cand < num_samples and round(cand / hop_f) < f:
+            cand += 1
+        if 0 < cand < num_samples:
+            delta = 1.0 if bool(v_bool[f]) else -1.0
+            transitions.append((cand, delta))
+
+    # Build piecewise-constant raw mask via slice fills (O(N), zero index arrays)
+    out = np.empty(num_samples, dtype=np.float64)
+    cur_pos = 0
+    cur_val = first_val
+    for s_idx, delta in transitions:
+        out[cur_pos:s_idx] = cur_val
+        cur_pos = s_idx
+        cur_val += delta
+    out[cur_pos:] = cur_val
+
+    if xfade_samples >= num_samples or not transitions:
+        return out
+
+    # Exact linear decomposition: convolving a step at s with symmetric Hann kernel of
+    # length 2*pad+1 equals step(i - s) + diff_ramp[i - (s - pad)] on [s - pad, s + pad].
     kernel = np.hanning(xfade_samples + 2)[1:-1]
     kernel /= float(np.sum(kernel))
     pad = xfade_samples // 2
-    padded = np.pad(raw_mask, (pad, pad), mode="edge")
-    return np.clip(np.convolve(padded, kernel, mode="valid")[:num_samples], 0.0, 1.0)
+    diff_ramp = np.cumsum(kernel)
+    diff_ramp[pad:] -= 1.0
+
+    for s_idx, delta in transitions:
+        w0 = s_idx - pad
+        w1 = s_idx + pad + 1
+        lo = max(w0, 0)
+        hi = min(w1, num_samples)
+        out[lo:hi] += delta * diff_ramp[lo - w0 : hi - w0]
+
+    np.clip(out, 0.0, 1.0, out=out)
+    return out
 
 
 _PHASE_LOCK_OFFSETS: np.ndarray = np.arange(-2, 3, dtype=np.int64)
@@ -1376,6 +1414,188 @@ def _zero_phase_from_angles(phases: np.ndarray, *, axis: int = 0) -> np.ndarray:
     return zp
 
 
+def _yin_cmnd_and_viterbi_kernel(
+    diff_mat: np.ndarray,
+    frame_rms: np.ndarray,
+    rms_thresh: float,
+    min_tau: int,
+    max_tau: int,
+    analysis_sr: float,
+    eff_fmin: float,
+    n_pitch: int,
+    bins_per_semitone: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute YIN CMND observation log-likelihoods and decode F0 via Viterbi HMM."""
+    n_frames = diff_mat.shape[0]
+    n_states = n_pitch + 1
+    uv_state = n_pitch
+
+    # Precompute pitch-grid frequencies in Hz
+    grid_hz = np.empty(n_pitch, dtype=np.float64)
+    inv_bps = 1.0 / bins_per_semitone
+    for s in range(n_pitch):
+        grid_hz[s] = eff_fmin * (2.0 ** (float(s) * inv_bps / 12.0))
+
+    # Build per-frame observation log-probabilities
+    obs = np.full((n_frames, n_states), -18.0, dtype=np.float64)
+    cmnd = np.empty(max_tau + 1, dtype=np.float64)
+    log2_fmin = math.log(eff_fmin) / math.log(2.0)
+    log2_scale = 12.0 * bins_per_semitone / math.log(2.0)
+
+    for fi in range(n_frames):
+        if frame_rms[fi] < rms_thresh:
+            obs[fi, uv_state] = 0.0
+            continue
+
+        # Cumulative mean normalized difference (CMND)
+        cmnd[0] = 1.0
+        running = 0.0
+        for tau in range(1, max_tau + 1):
+            d_val = diff_mat[fi, tau]
+            d_val = max(d_val, 0.0)
+            running += d_val
+            if running > 1e-18:
+                cmnd[tau] = d_val * float(tau) / running
+            else:
+                cmnd[tau] = 1.0
+
+        # Extract local minima in [min_tau, max_tau]
+        best_cmnd = 1.0
+        found_cand = False
+        for tau in range(min_tau, max_tau + 1):
+            c_cur = cmnd[tau]
+            best_cmnd = min(best_cmnd, c_cur)
+            left_ok = tau == min_tau or c_cur <= cmnd[tau - 1]
+            right_ok = tau == max_tau or c_cur < cmnd[tau + 1]
+            if left_ok and right_ok and c_cur < 0.45:
+                # Parabolic sub-lag refinement
+                tau_f = float(tau)
+                if min_tau < tau < max_tau:
+                    y0 = cmnd[tau - 1]
+                    y1 = c_cur
+                    y2 = cmnd[tau + 1]
+                    denom = 2.0 * (y0 - 2.0 * y1 + y2)
+                    if denom > 1e-18 and y0 >= y1 and y2 >= y1:
+                        delta = (y0 - y2) / denom
+                        if delta < -0.5:
+                            delta = -0.5
+                        elif delta > 0.5:
+                            delta = 0.5
+                        tau_f += delta
+                f_cand = analysis_sr / tau_f
+                if f_cand >= eff_fmin:
+                    s_pos = (math.log(f_cand) / math.log(2.0) - log2_fmin) * (
+                        12.0 * bins_per_semitone
+                    )
+                    s_idx = int(round(s_pos))  # noqa: RUF046
+                    if 0 <= s_idx < n_pitch:
+                        # Favor deep troughs; slight bias toward shorter lag (higher f0)
+                        # prevents subharmonic octave locking on periodic tones.
+                        score = -c_cur / 0.08 - 0.15 * float(tau - min_tau) / float(
+                            max(1, max_tau - min_tau)
+                        )
+                        # Spread slightly onto immediate +/-1 neighbors for smooth Viterbi tracking
+                        obs[fi, s_idx] = max(obs[fi, s_idx], score)
+                        if s_idx > 0 and (score - 1.5) > obs[fi, s_idx - 1]:
+                            obs[fi, s_idx - 1] = score - 1.5
+                        if s_idx + 1 < n_pitch and (score - 1.5) > obs[fi, s_idx + 1]:
+                            obs[fi, s_idx + 1] = score - 1.5
+                        found_cand = True
+
+        # Voiced vs unvoiced log-likelihood balance
+        if not found_cand or best_cmnd >= 0.42:
+            obs[fi, uv_state] = 0.0
+        else:
+            # When best_cmnd is small (e.g. <0.15), voiced strongly beats unvoiced.
+            # Around best_cmnd ~ 0.30, unvoiced becomes competitive.
+            obs[fi, uv_state] = -3.8 * (0.35 - best_cmnd) / 0.35
+
+    # Viterbi decoding over n_pitch voiced states + 1 unvoiced state
+    max_jump = int(round(12.0 * bins_per_semitone))  # noqa: RUF046
+    dp_prev = np.empty(n_states, dtype=np.float64)
+    dp_curr = np.empty(n_states, dtype=np.float64)
+    backptr = np.zeros((n_frames, n_states), dtype=np.int32)
+
+    for s in range(n_states):
+        dp_prev[s] = obs[0, s]
+
+    stay_uv = -0.05
+    switch_v_to_uv = -2.2
+    switch_uv_to_v = -2.2
+    pitch_step_pen = 0.45 / bins_per_semitone  # penalty per bin of pitch jump
+    # Precompute small quadratic + linear pitch transition cost
+    trans_pen = np.empty(max_jump + 1, dtype=np.float64)
+    for d in range(max_jump + 1):
+        semis_d = float(d) * inv_bps
+        trans_pen[d] = -0.35 * semis_d - 0.04 * semis_d * semis_d
+
+    # Unused variable guard for numba
+    _ = log2_scale + pitch_step_pen
+
+    for fi in range(1, n_frames):
+        # Best previous voiced state for voiced -> unvoiced transition
+        best_v_score = -1e30
+        best_v_idx = 0
+        for s in range(n_pitch):
+            if dp_prev[s] > best_v_score:
+                best_v_score = dp_prev[s]
+                best_v_idx = s
+
+        # Unvoiced state update
+        from_uv = dp_prev[uv_state] + stay_uv
+        from_v = best_v_score + switch_v_to_uv
+        if from_uv >= from_v:
+            dp_curr[uv_state] = from_uv + obs[fi, uv_state]
+            backptr[fi, uv_state] = uv_state
+        else:
+            dp_curr[uv_state] = from_v + obs[fi, uv_state]
+            backptr[fi, uv_state] = best_v_idx
+
+        # Voiced state updates (banded within +/- max_jump + uv -> v entry)
+        uv_entry = dp_prev[uv_state] + switch_uv_to_v
+        for s in range(n_pitch):
+            best_sc = uv_entry
+            best_p = uv_state
+            lo = s - max_jump
+            lo = max(lo, 0)
+            hi = s + max_jump
+            if hi >= n_pitch:
+                hi = n_pitch - 1
+            for p in range(lo, hi + 1):
+                d = s - p if s >= p else p - s
+                sc = dp_prev[p] + trans_pen[d]
+                if sc > best_sc:
+                    best_sc = sc
+                    best_p = p
+            dp_curr[s] = best_sc + obs[fi, s]
+            backptr[fi, s] = best_p
+
+        for s in range(n_states):
+            dp_prev[s] = dp_curr[s]
+
+    # Backtrack optimal state sequence
+    best_last = 0
+    best_last_sc = dp_prev[0]
+    for s in range(1, n_states):
+        if dp_prev[s] > best_last_sc:
+            best_last_sc = dp_prev[s]
+            best_last = s
+
+    f0_out = np.zeros(n_frames, dtype=np.float64)
+    voiced_out = np.zeros(n_frames, dtype=np.bool_)
+    cur_s = best_last
+    for fi in range(n_frames - 1, -1, -1):
+        if cur_s != uv_state:
+            f0_out[fi] = grid_hz[cur_s]
+            voiced_out[fi] = True
+        else:
+            f0_out[fi] = 0.0
+            voiced_out[fi] = False
+        cur_s = int(backptr[fi, cur_s])
+
+    return f0_out, voiced_out
+
+
 def _track_f0_downsampled(
     mono: np.ndarray,
     *,
@@ -1385,8 +1605,10 @@ def _track_f0_downsampled(
     hop_length: int,
     n_frames: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Track F0 with coarse-to-fine ``librosa.pyin`` + parabolic YIN refinement on a downsampled signal."""
+    """Track F0 with native YIN CMND + Viterbi HMM + parabolic YIN refinement on a downsampled signal."""
     import hashlib
+
+    from scipy import fft as sp_fft
 
     eff_fmin = float(max(30.0, fmin))
     eff_fmax = float(min(SAMPLE_RATE * 0.4, fmax))
@@ -1408,8 +1630,6 @@ def _track_f0_downsampled(
             _F0_CACHE[cache_key] = _F0_CACHE.pop(cache_key)
             return cached[0].copy(), cached[1].copy()
 
-    # Lazy imports after vibewhl.__init__ has already imported dawdreamer (ADR 0005).
-    import librosa
     import soxr
 
     # Adaptive 16 kHz analysis rate, scaling up when fmax is high.
@@ -1427,7 +1647,6 @@ def _track_f0_downsampled(
         mono_ds = mono_f32
 
     scale_ratio = float(analysis_sr) / float(SAMPLE_RATE)
-    # Doubled downsampled hop length paired with coarse resolution=0.25 and parabolic YIN refinement.
     ds_hop = max(128, round(hop_length * scale_ratio) * 2)
     min_frame_for_fmin = math.ceil(3.0 * float(analysis_sr) / eff_fmin)
     raw_frame = max(round(n_fft * scale_ratio), min_frame_for_fmin)
@@ -1436,19 +1655,77 @@ def _track_f0_downsampled(
         ds_frame <<= 1
     ds_frame = min(ds_frame, max(512, mono_ds.size))
 
-    f0_ds, voiced_flag_ds, _ = librosa.pyin(
-        mono_ds,
-        fmin=eff_fmin,
-        fmax=min(eff_fmax, analysis_sr * 0.45),
-        sr=analysis_sr,
-        frame_length=ds_frame,
-        hop_length=ds_hop,
-        resolution=0.25,
+    max_f = min(eff_fmax, analysis_sr * 0.45)
+    min_tau = max(2, math.floor(float(analysis_sr) / max_f))
+    max_tau = min(ds_frame // 2, math.ceil(float(analysis_sr) / eff_fmin))
+    w_len = ds_frame - max_tau - 1
+
+    if w_len < 16 or max_tau <= min_tau + 1 or mono_ds.size == 0:
+        res_f0 = np.zeros(n_frames, dtype=np.float64)
+        res_voiced = np.zeros(n_frames, dtype=bool)
+        with _F0_CACHE_LOCK:
+            _F0_CACHE[cache_key] = (res_f0.copy(), res_voiced.copy())
+            if len(_F0_CACHE) > _F0_CACHE_MAX_SIZE:
+                _F0_CACHE.pop(next(iter(_F0_CACHE)))
+        return res_f0, res_voiced
+
+    # Centered framing matching librosa.pyin frame grid
+    half_frame = ds_frame // 2
+    n_ds_frames = 1 + mono_ds.size // ds_hop
+    pad_right = max(
+        half_frame, (n_ds_frames - 1) * ds_hop + ds_frame - half_frame - mono_ds.size
+    )
+    x_pad = np.pad(mono_ds.astype(np.float64), (half_frame, pad_right), mode="constant")
+    frames = np.lib.stride_tricks.sliding_window_view(x_pad, ds_frame)[::ds_hop][
+        :n_ds_frames
+    ]
+    actual_ds_frames = frames.shape[0]
+
+    # Batched FFT YIN difference function d(tau) = E0 + E(tau) - 2 * R(tau)
+    nfft_yin = 1 << math.ceil(math.log2(ds_frame + w_len))
+    diff_mat = np.empty((actual_ds_frames, max_tau + 1), dtype=np.float64)
+    frame_rms = np.empty(actual_ds_frames, dtype=np.float64)
+    chunk_sz = 128
+    for c0 in range(0, actual_ds_frames, chunk_sz):
+        c1 = min(actual_ds_frames, c0 + chunk_sz)
+        blk = np.ascontiguousarray(frames[c0:c1], dtype=np.float64)
+        blk_w = blk[:, :w_len]
+        sq = blk * blk
+        csum = np.empty((c1 - c0, ds_frame + 1), dtype=np.float64)
+        csum[:, 0] = 0.0
+        np.cumsum(sq, axis=1, out=csum[:, 1:])
+        e0 = csum[:, w_len : w_len + 1]
+        frame_rms[c0:c1] = np.sqrt(np.maximum(e0[:, 0] / float(w_len), 0.0))
+        # Energy of shifted windows [tau : tau + w_len] for tau in 0..max_tau
+        e_tau = csum[:, w_len : w_len + max_tau + 1] - csum[:, : max_tau + 1]
+        f_full = sp_fft.rfft(blk, n=nfft_yin, axis=1)
+        f_w = sp_fft.rfft(blk_w, n=nfft_yin, axis=1)
+        acf = sp_fft.irfft(f_full * np.conj(f_w), n=nfft_yin, axis=1)[:, : max_tau + 1]
+        diff_mat[c0:c1] = np.maximum(e0 + e_tau - 2.0 * acf, 0.0)
+
+    peak_rms = float(np.max(frame_rms)) if frame_rms.size > 0 else 0.0
+    rms_thresh = max(1e-5, peak_rms * 0.01)  # -40 dB relative silence gate
+
+    bins_per_semitone = 4.0  # 0.25-semitone resolution
+    n_pitch = max(
+        2, math.ceil(12.0 * math.log2(max_f / eff_fmin) * bins_per_semitone) + 1
     )
 
-    voiced_raw = (
-        np.asarray(voiced_flag_ds, dtype=bool) & np.isfinite(f0_ds) & (f0_ds > 0.0)
+    viterbi_kernel = _get_jit_kernel(_yin_cmnd_and_viterbi_kernel)
+    f0_ds, voiced_raw = viterbi_kernel(
+        diff_mat,
+        frame_rms,
+        float(rms_thresh),
+        int(min_tau),
+        int(max_tau),
+        float(analysis_sr),
+        float(eff_fmin),
+        int(n_pitch),
+        float(bins_per_semitone),
     )
+    f0_ds = np.asarray(f0_ds, dtype=np.float64)
+    voiced_raw = np.asarray(voiced_raw, dtype=bool) & np.isfinite(f0_ds) & (f0_ds > 0.0)
+
     if f0_ds.size == 0 or not np.any(voiced_raw):
         res_f0 = np.zeros(n_frames, dtype=np.float64)
         res_voiced = np.zeros(n_frames, dtype=bool)
@@ -1831,20 +2108,16 @@ def _phase_vocoder_frame_shift(
     crossfade_mask: np.ndarray | None = None,
 ) -> np.ndarray:
     """Shift voiced STFT frames with identity phase locking, cepstral formant preservation, and V/UV crossfades."""
-    from scipy import signal
-
     ch_f32 = np.asarray(ch_data, dtype=np.float32)
     n = ch_f32.size
-    _, _, stft_raw = signal.stft(
-        ch_f32,
-        fs=SAMPLE_RATE,
-        window="hann",
-        nperseg=n_fft,
-        noverlap=n_fft - hop_length,
-        boundary="zeros",
-        padded=True,
+    stft_3d, _ = stft_f32(
+        ch_f32[np.newaxis, :],
+        n_fft=n_fft,
+        hop=hop_length,
+        scipy_scaling=True,
     )
-    n_bins, n_frames = stft_raw.shape
+    stft_fm = stft_3d[0]  # (n_frames, n_bins) complex64
+    n_frames, n_bins = stft_fm.shape
 
     # Align frame-level pitch curves to exact STFT frame count.
     if shift_ratios.size != n_frames:
@@ -1880,12 +2153,12 @@ def _phase_vocoder_frame_shift(
     zp_sign = np.where((np.arange(n_bins) & 1) == 0, np.float32(1.0), np.float32(-1.0))
     lifter = _cepstral_lifter(n_fft, cepstral_order)
 
-    # Frame-major C-contiguous (n_frames, n_bins) float32 views
-    stft_re = np.ascontiguousarray(stft_raw.real.T, dtype=np.float32)
-    stft_im = np.ascontiguousarray(stft_raw.imag.T, dtype=np.float32)
-    mags = np.ascontiguousarray(np.abs(stft_raw).T, dtype=np.float32)
-    in_phases = np.ascontiguousarray(np.angle(stft_raw).T, dtype=np.float32)
-    del stft_raw
+    # Frame-major C-contiguous (n_frames, n_bins) float32 views (no transpose needed)
+    stft_re = np.ascontiguousarray(stft_fm.real, dtype=np.float32)
+    stft_im = np.ascontiguousarray(stft_fm.imag, dtype=np.float32)
+    mags = np.abs(stft_fm).astype(np.float32, copy=False)
+    in_phases = np.angle(stft_fm).astype(np.float32, copy=False)
+    del stft_3d, stft_fm
 
     # Precompute relative-floored cepstral envelopes with a zero-Nyquist 5-frame temporal
     # smoother so inter-harmonic valley flicker does not modulate harmonic amplitudes.
@@ -1939,21 +2212,9 @@ def _phase_vocoder_frame_shift(
         formant_ratio=1.0,
     )
 
-    _, recon = signal.istft(
-        out_stft,
-        fs=SAMPLE_RATE,
-        window="hann",
-        nperseg=n_fft,
-        noverlap=n_fft - hop_length,
-        input_onesided=True,
-        boundary=True,
-        time_axis=0,
-        freq_axis=1,
-    )
-    recon = recon.astype(np.float32, copy=False)
-    if recon.size < n:
-        recon = np.pad(recon, (0, n - recon.size))
-    recon = recon[:n]
+    recon = istft_f32(
+        out_stft[np.newaxis, :, :], n, n_fft, hop_length, scipy_scaling=True
+    )[0]
 
     # Smoothly crossfade between shifted wet signal and dry bypass at voiced/unvoiced boundaries.
     if crossfade_mask is not None and crossfade_mask.size == n:
@@ -2039,23 +2300,32 @@ def pitch_correct(
     if not np.any(voiced):
         return AudioBuffer(buf.data.copy())
 
-    # Compute per-frame target semitone shifts for voiced frames.
+    # Vectorized per-frame target semitone shifts for voiced frames.
     raw_shifts = np.zeros(n_frames, dtype=np.float64)
-    for t in range(n_frames):
-        if voiced[t]:
-            midi_val = 69.0 + 12.0 * np.log2(float(f0[t]) / 440.0)
-            target_midi = _nearest_scale_midi(midi_val, allowed_pcs)
-            delta = target_midi - midi_val
-            # Humanize eases off gentle micro-vibrato/drift near the target note.
-            if hum > 0.0:
-                deadzone = 0.15 * hum
-                if abs(delta) <= deadzone:
-                    delta = 0.0
-                else:
-                    delta = (
-                        np.sign(delta) * (abs(delta) - deadzone) * (1.0 - 0.35 * hum)
-                    )
-            raw_shifts[t] = delta * speed
+    v_idx = np.flatnonzero(voiced)
+    if v_idx.size > 0:
+        midi_v = 69.0 + 12.0 * np.log2(f0[v_idx] / 440.0)
+        allowed_sorted = np.array(sorted(allowed_pcs), dtype=np.float64)
+        scale_grid = (
+            np.arange(-2, 13, dtype=np.float64)[:, np.newaxis] * 12.0
+            + allowed_sorted[np.newaxis, :]
+        ).ravel()
+        pos = np.searchsorted(scale_grid, midi_v)
+        hi_i = np.minimum(pos, scale_grid.size - 1)
+        lo_i = np.maximum(pos - 1, 0)
+        d_lo = np.abs(midi_v - scale_grid[lo_i])
+        d_hi = np.abs(scale_grid[hi_i] - midi_v)
+        target_v = np.where(d_lo <= d_hi, scale_grid[lo_i], scale_grid[hi_i])
+        delta_v = target_v - midi_v
+        if hum > 0.0:
+            deadzone = 0.15 * hum
+            abs_d = np.abs(delta_v)
+            delta_v = np.where(
+                abs_d <= deadzone,
+                0.0,
+                np.sign(delta_v) * (abs_d - deadzone) * (1.0 - 0.35 * hum),
+            )
+        raw_shifts[v_idx] = delta_v * speed
 
     # Smooth shift trajectory across consecutive voiced frames based on retune_speed.
     smooth_alpha = float(np.clip(1.0 - speed * 0.85, 0.0, 0.88))
@@ -2316,8 +2586,6 @@ def _synthesize_harmonizer_voice(
     out_buf: np.ndarray | None = None,
 ) -> np.ndarray:
     """Synthesize one pitch-shifted + formant-shifted voice from a shared STFT/cepstral analysis."""
-    from scipy import signal
-
     formant_ratio = 2.0 ** (float(np.clip(formant_shift_st, -12.0, 12.0)) / 12.0)
 
     out_stft = _synthesize_shifted_peaks_frames(
@@ -2340,21 +2608,9 @@ def _synthesize_harmonizer_voice(
         out_buf=out_buf,
     )
 
-    _, recon = signal.istft(
-        out_stft,
-        fs=SAMPLE_RATE,
-        window="hann",
-        nperseg=n_fft,
-        noverlap=n_fft - hop_length,
-        input_onesided=True,
-        boundary=True,
-        time_axis=0,
-        freq_axis=1,
-    )
-    recon = recon.astype(np.float32, copy=False)
-    if recon.size < n_samples:
-        recon = np.pad(recon, (0, n_samples - recon.size))
-    return recon[:n_samples]
+    return istft_f32(
+        out_stft[np.newaxis, :, :], n_samples, n_fft, hop_length, scipy_scaling=True
+    )[0]
 
 
 def vocal_harmonizer(
@@ -2379,8 +2635,6 @@ def vocal_harmonizer(
     Supports +/-24 semitone harmony shifts with per-voice pan, gain_db, formant shift,
     and micro-timing/detune humanization, while keeping ``pitch_correct``'s +/-6 st clamp untouched.
     """
-    from scipy import signal
-
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
 
@@ -2446,26 +2700,24 @@ def vocal_harmonizer(
         return AudioBuffer(buf.data.copy())
 
     # Single-pass shared STFT + cepstral envelope + instantaneous frequency analysis (frame-major float32)
-    _, _, stft_raw = signal.stft(
-        mono,
-        fs=SAMPLE_RATE,
-        window="hann",
-        nperseg=n_fft,
-        noverlap=n_fft - hop_length,
-        boundary="zeros",
-        padded=True,
+    stft_3d, _ = stft_f32(
+        mono[np.newaxis, :],
+        n_fft=n_fft,
+        hop=hop_length,
+        scipy_scaling=True,
     )
-    n_bins, n_frames = stft_raw.shape
+    stft_fm = stft_3d[0]  # (n_frames, n_bins) complex64
+    n_frames, n_bins = stft_fm.shape
     bin_indices = np.arange(n_bins, dtype=np.float64)
     omega_nom = (2.0 * np.pi * bin_indices / float(n_fft)).astype(np.float32)
     expected_adv = (omega_nom * np.float32(hop_length)).astype(np.float32)
     zp_sign = np.where((np.arange(n_bins) & 1) == 0, np.float32(1.0), np.float32(-1.0))
 
-    stft_re = np.ascontiguousarray(stft_raw.real.T, dtype=np.float32)
-    stft_im = np.ascontiguousarray(stft_raw.imag.T, dtype=np.float32)
-    mags = np.ascontiguousarray(np.abs(stft_raw).T, dtype=np.float32)
-    phases = np.ascontiguousarray(np.angle(stft_raw).T, dtype=np.float32)
-    del stft_raw
+    stft_re = np.ascontiguousarray(stft_fm.real, dtype=np.float32)
+    stft_im = np.ascontiguousarray(stft_fm.imag, dtype=np.float32)
+    mags = np.abs(stft_fm).astype(np.float32, copy=False)
+    phases = np.angle(stft_fm).astype(np.float32, copy=False)
+    del stft_3d, stft_fm
 
     frame_peaks = np.maximum(np.max(mags, axis=1, keepdims=True), np.float32(1e-12))
     log_mags = np.log(np.maximum(mags, frame_peaks * np.float32(1e-4)))
@@ -2512,6 +2764,28 @@ def vocal_harmonizer(
     wet = np.zeros((2, n), dtype=np.float32)
     out_buf = np.empty((n_frames, n_bins), dtype=np.complex64)
 
+    diatonic_grid: np.ndarray | None = None
+    diatonic_v_idx: np.ndarray | None = None
+    diatonic_nearest_idx: np.ndarray | None = None
+    if mode_norm == "diatonic":
+        iv_arr = np.asarray(scale_intervals, dtype=np.float64)
+        diatonic_grid = (
+            np.arange(-4, 15, dtype=np.float64)[:, np.newaxis] * 12.0
+            + float(root_pc)
+            + iv_arr[np.newaxis, :]
+        ).ravel()
+        diatonic_v_idx = np.flatnonzero(voiced)
+        if diatonic_v_idx.size > 0:
+            mv = midi_frames[diatonic_v_idx]
+            pos = np.searchsorted(diatonic_grid, mv)
+            hi_i = np.minimum(pos, diatonic_grid.size - 1)
+            lo_i = np.maximum(pos - 1, 0)
+            diatonic_nearest_idx = np.where(
+                np.abs(mv - diatonic_grid[lo_i]) <= np.abs(diatonic_grid[hi_i] - mv),
+                lo_i,
+                hi_i,
+            )
+
     for v_val, pan_v, gain_db_v, fmt_v in zip(
         voice_list, voice_pans, voice_gains, voice_formants, strict=True
     ):
@@ -2522,18 +2796,26 @@ def vocal_harmonizer(
         )
         if mode_norm == "diatonic":
             step_int = round(v_val)
-            shifts = np.array(
-                [
-                    _diatonic_step_shift(
-                        float(midi_frames[t]), step_int, root_pc, scale_intervals
-                    )
-                    + detune_st
-                    if voiced[t]
-                    else 0.0
-                    for t in range(n_frames)
-                ],
-                dtype=np.float64,
-            )
+            if step_int > 0:
+                deg_offset = step_int - 1
+            elif step_int < 0:
+                deg_offset = step_int + 1
+            else:
+                deg_offset = 0
+            shifts = np.zeros(n_frames, dtype=np.float64)
+            if (
+                diatonic_grid is not None
+                and diatonic_v_idx is not None
+                and diatonic_nearest_idx is not None
+                and diatonic_v_idx.size > 0
+            ):
+                tgt_idx = np.clip(
+                    diatonic_nearest_idx + deg_offset, 0, diatonic_grid.size - 1
+                )
+                raw_st = np.clip(
+                    diatonic_grid[tgt_idx] - midi_frames[diatonic_v_idx], -24.0, 24.0
+                )
+                shifts[diatonic_v_idx] = raw_st + detune_st
         else:
             clamped_st = float(np.clip(v_val + detune_st, -24.0, 24.0))
             shifts = np.full(n_frames, clamped_st, dtype=np.float64)

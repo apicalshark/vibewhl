@@ -9,6 +9,7 @@ import numpy as np
 
 from vibewhl.core.automation import AutomationLane, AutomationPoint
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer, validate_audio_buffer
+from vibewhl.core.dsp import asymmetric_smooth_axis1, istft_f32, stft_f32
 from vibewhl.core.errors import ParameterValidationError, validate_finite_float
 
 if TYPE_CHECKING:
@@ -83,7 +84,6 @@ def spectral_sidechain_duck(
         return AudioBuffer(buf.data.copy())
 
     from scipy import fft as sp_fft
-    from scipy import signal
 
     n = buf.num_samples
     sr = buf.sample_rate
@@ -94,24 +94,33 @@ def spectral_sidechain_duck(
     noverlap = min(nperseg - 1, max(0, nperseg - min(hop, max(16, nperseg // 2))))
     eff_hop = max(1, nperseg - noverlap)
 
-    freqs, _, z_buf_l = signal.stft(
-        dry[0], fs=sr, nperseg=nperseg, noverlap=noverlap, nfft=nfft, window="hann"
+    key_mono = np.float32(0.5) * (key_arr[0] + key_arr[1])
+    stacked = np.empty((3, n), dtype=np.float32)
+    stacked[0] = dry[0]
+    stacked[1] = dry[1]
+    stacked[2] = key_mono
+    z_all, _ = stft_f32(
+        stacked,
+        n_fft=nperseg,
+        hop=eff_hop,
+        zero_pad=2,
+        scipy_scaling=True,
     )
-    _, _, z_buf_r = signal.stft(
-        dry[1], fs=sr, nperseg=nperseg, noverlap=noverlap, nfft=nfft, window="hann"
-    )
-    key_mono = 0.5 * (key_arr[0] + key_arr[1])
-    _, _, z_key = signal.stft(
-        key_mono, fs=sr, nperseg=nperseg, noverlap=noverlap, nfft=nfft, window="hann"
-    )
+    z_buf = z_all[:2]  # (2, n_frames, n_bins) complex64
+    z_key = z_all[2].T  # (n_bins, n_frames) complex64
+    freqs = np.linspace(0.0, 0.5 * float(sr), nfft // 2 + 1, dtype=np.float64)
 
-    # Parseval calibration for Hann window at nfft = 2 * nperseg so a 0 dBFS sine
+    # Parseval calibration for periodic Hann window at nfft = 2 * nperseg so a 0 dBFS sine
     # or broadband signal registers accurately in dBFS inside its perceptual band.
-    win = signal.get_window("hann", nperseg, fftbins=True).astype(np.float64)
+    win = 0.5 - 0.5 * np.cos(
+        2.0 * np.pi * np.arange(nperseg, dtype=np.float64) / float(nperseg)
+    )
     parseval_scale = (float(np.sum(win)) ** 2) / max(
         float(0.25 * nfft * np.sum(win * win)), 1e-12
     )
-    power_key = (np.abs(z_key).astype(np.float64) ** 2) * parseval_scale
+    power_key = (
+        z_key.real.astype(np.float64) ** 2 + z_key.imag.astype(np.float64) ** 2
+    ) * parseval_scale
 
     # Overlapping perceptual ERB triangular filterbank
     nyq = 0.5 * float(sr)
@@ -155,17 +164,17 @@ def spectral_sidechain_duck(
     )
     raw_band_red_db = np.minimum(max_red, over * (1.0 - 1.0 / rat))
 
-    # Frame-rate attack/release smoothing per perceptual band
+    # Frame-rate attack/release smoothing per perceptual band via JIT asymmetric_smooth_axis1
     frame_sr = float(sr) / float(eff_hop)
     a_att = math.exp(-1.0 / max(1e-3, (att_ms / 1000.0) * frame_sr))
     a_rel = math.exp(-1.0 / max(1e-3, (rel_ms / 1000.0) * frame_sr))
-    smooth_band_red = np.empty_like(raw_band_red_db)
-    prev = np.zeros(n_bands, dtype=np.float64)
-    for t_idx in range(raw_band_red_db.shape[1]):
-        cur = raw_band_red_db[:, t_idx]
-        coeff = np.where(cur > prev, a_att, a_rel)
-        prev = coeff * prev + (1.0 - coeff) * cur
-        smooth_band_red[:, t_idx] = prev
+    if raw_band_red_db.shape[1] > 0:
+        padded_red = np.empty((n_bands, raw_band_red_db.shape[1] + 1), dtype=np.float64)
+        padded_red[:, 0] = 0.0
+        padded_red[:, 1:] = raw_band_red_db
+        smooth_band_red = asymmetric_smooth_axis1(padded_red, a_att, a_rel)[:, 1:]
+    else:
+        smooth_band_red = raw_band_red_db
 
     # Smoothly project per-band reduction back to STFT bins
     fb_col_sum = np.sum(fb, axis=0, keepdims=True)
@@ -200,28 +209,13 @@ def spectral_sidechain_duck(
     ceps *= w_mp[:, np.newaxis]
     gain_mp = np.exp(sp_fft.rfft(ceps, n=nfft, axis=0)).astype(np.complex64)
 
-    _, wet_l = signal.istft(
-        z_buf_l * gain_mp,
-        fs=sr,
-        nperseg=nperseg,
-        noverlap=noverlap,
-        nfft=nfft,
-        window="hann",
-    )
-    _, wet_r = signal.istft(
-        z_buf_r * gain_mp,
-        fs=sr,
-        nperseg=nperseg,
-        noverlap=noverlap,
-        nfft=nfft,
-        window="hann",
-    )
-    wet = np.vstack([wet_l[:n], wet_r[:n]]).astype(np.float32)
-    if wet.shape[1] < n:
-        wet = np.pad(wet, ((0, 0), (0, n - wet.shape[1])))
+    z_buf *= gain_mp.T[np.newaxis, :, :]
+    wet = istft_f32(z_buf, n, nperseg, eff_hop, scipy_scaling=True)
     if m >= 1.0 - 1e-6:
         return AudioBuffer(wet)
-    return AudioBuffer((dry * (1.0 - m) + wet * m).astype(np.float32))
+    return AudioBuffer(
+        (dry * np.float32(1.0 - m) + wet * np.float32(m)).astype(np.float32)
+    )
 
 
 def _compute_vocal_rider_gain_db_frames(

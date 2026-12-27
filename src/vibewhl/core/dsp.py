@@ -115,6 +115,7 @@ __all__ = [
     "flush_subnormals",
     "fractional_comb_filter",
     "fractional_delay_line",
+    "istft_f32",
     "istft_stereo_f32",
     "karplus_strong_waveguide",
     "loop_with_crossfade",
@@ -141,6 +142,7 @@ __all__ = [
     "safe_sosfiltfilt",
     "schroeder_allpass_1d",
     "smooth_stft_gain",
+    "stft_f32",
     "stft_stereo_f32",
     "synth_decaying_modal_bank",
     "synth_harmonic_series_from_phase",
@@ -1442,6 +1444,181 @@ def damped_fdn_comb_1d(
     return flush_subnormals(y)
 
 
+def _hann_window_f32(fft: int, *, periodic: bool = False) -> np.ndarray:
+    """Return a float32 Hann window (periodic when ``periodic=True``, symmetric otherwise)."""
+    if periodic:
+        return (
+            0.5
+            - 0.5
+            * np.cos(
+                2.0 * np.pi * np.arange(fft, dtype=np.float64) / float(max(1, fft))
+            )
+        ).astype(np.float32)
+    return np.hanning(fft).astype(np.float32)
+
+
+def stft_f32(
+    x: np.ndarray,
+    n_fft: int = 1024,
+    hop: int = 256,
+    *,
+    chunk_frames: int = 256,
+    zero_pad: int = 1,
+    scipy_scaling: bool = False,
+    clamp_fft: bool = False,
+) -> tuple[np.ndarray, int]:
+    """Chunked float32/complex64 multi-channel STFT ``(C, n_frames, n_bins)`` with Hann window.
+
+    Supports arbitrary ``(C, N)`` float32 arrays (1-D ``(N,)`` is promoted to ``(1, N)``).
+    When ``zero_pad > 1`` (e.g. ``zero_pad=2``), each Hann-windowed frame of length
+    ``fft`` is zero-padded to ``nfft = fft * zero_pad`` prior to ``rfft``.
+    When ``scipy_scaling=True``, uses a periodic Hann window scaled by ``1 / sum(win)``
+    and right-pads the final frame to match ``scipy.signal.stft(..., window="hann",
+    boundary="zeros", padded=True)`` magnitude conventions.
+    """
+    from scipy import fft as sp_fft
+
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr[np.newaxis, :]
+    elif arr.ndim != 2:
+        raise ParameterValidationError(
+            f"stft_f32 expects a 1-D or 2-D (C, N) array, got {arr.ndim}-D"
+        )
+    n_ch, n = arr.shape
+    if clamp_fft:
+        fft = min(int(n_fft), max(64, 1 << int(math.log2(max(64, n)))))
+        h = min(int(hop), max(16, fft // 4))
+    else:
+        fft = max(2, int(n_fft))
+        h = max(1, min(int(hop), fft))
+    zp = max(1, int(zero_pad))
+    nfft = fft * zp
+    pad = fft // 2
+    padded = np.pad(arr, ((0, 0), (pad, pad)))
+    if scipy_scaling:
+        n_frames = max(1, 1 + (padded.shape[1] - fft + h - 1) // h)
+    else:
+        n_frames = max(1, 1 + (padded.shape[1] - fft) // h)
+    need = (n_frames - 1) * h + fft
+    if padded.shape[1] < need:
+        padded = np.pad(padded, ((0, 0), (0, need - padded.shape[1])))
+    win = _hann_window_f32(fft, periodic=scipy_scaling)
+    if scipy_scaling:
+        win_sum = float(np.sum(win, dtype=np.float64))
+        if win_sum > 0.0:
+            win = (win * np.float32(1.0 / win_sum)).astype(np.float32)
+    n_bins = nfft // 2 + 1
+    spec = np.empty((n_ch, n_frames, n_bins), dtype=np.complex64)
+    frames_view = np.lib.stride_tricks.sliding_window_view(padded, fft, axis=1)[
+        :, ::h, :
+    ]
+    step = max(1, int(chunk_frames))
+    win_buf = np.empty((n_ch, min(step, n_frames), fft), dtype=np.float32)
+    for start in range(0, n_frames, step):
+        end = min(start + step, n_frames)
+        m_chunk = end - start
+        buf_slice = win_buf[:, :m_chunk, :]
+        np.multiply(frames_view[:, start:end, :], win, out=buf_slice)
+        spec[:, start:end, :] = sp_fft.rfft(
+            buf_slice, n=nfft, axis=-1, overwrite_x=True
+        )
+    return spec, fft
+
+
+def istft_f32(
+    spec: np.ndarray,
+    n_samples: int,
+    fft: int,
+    hop: int = 256,
+    *,
+    chunk_frames: int = 256,
+    scipy_scaling: bool = False,
+    clamp_hop: bool = False,
+) -> np.ndarray:
+    """Chunked float32/complex64 multi-channel ISTFT reconstruction ``(C, n_samples)`` via COLA.
+
+    Supports arbitrary ``(C, n_frames, n_bins)`` complex spectra (2-D ``(n_frames, n_bins)``
+    is treated as ``(1, n_frames, n_bins)``). Automatically handles zero-padded spectra
+    produced by ``stft_f32(..., zero_pad=2)``.
+    """
+    from scipy import fft as sp_fft
+
+    spec_c64 = np.asarray(spec, dtype=np.complex64)
+    if spec_c64.ndim == 2:
+        spec_c64 = spec_c64[np.newaxis, :, :]
+    elif spec_c64.ndim != 3:
+        raise ParameterValidationError(
+            f"istft_f32 expects a 2-D or 3-D (C, n_frames, n_bins) array, got {spec_c64.ndim}-D"
+        )
+    n_ch, n_frames, n_bins = spec_c64.shape
+    fft_i = max(2, int(fft))
+    nfft = max(fft_i, (n_bins - 1) * 2)
+    h = (
+        min(int(hop), max(16, fft_i // 4))
+        if clamp_hop
+        else max(1, min(int(hop), fft_i))
+    )
+    pad = fft_i // 2
+    total = (n_frames - 1) * h + fft_i
+    win = _hann_window_f32(fft_i, periodic=scipy_scaling)
+    win2 = win * win
+    if scipy_scaling:
+        win_sum = float(np.sum(win, dtype=np.float64))
+        synth_win = (win * np.float32(win_sum)).astype(np.float32)
+    else:
+        synth_win = win
+    out = np.zeros((n_ch, total), dtype=np.float32)
+    norm = np.zeros(total, dtype=np.float32)
+
+    step = max(1, int(chunk_frames))
+    chunk_in = np.empty((n_ch, min(step, max(1, n_frames)), n_bins), dtype=np.complex64)
+    if fft_i % h == 0:
+        n_phases = fft_i // h
+        for p in range(n_phases):
+            cnt = (n_frames - p + n_phases - 1) // n_phases
+            if cnt > 0:
+                s0 = p * h
+                norm_view = norm[s0 : s0 + cnt * fft_i].reshape(cnt, fft_i)
+                norm_view += win2
+        for start in range(0, n_frames, step):
+            end = min(start + step, n_frames)
+            m_chunk = end - start
+            in_slice = chunk_in[:, :m_chunk, :]
+            np.copyto(in_slice, spec_c64[:, start:end, :])
+            frames = sp_fft.irfft(in_slice, n=nfft, axis=-1, overwrite_x=True)[
+                :, :, :fft_i
+            ]
+            frames *= synth_win
+            for p in range(min(n_phases, m_chunk)):
+                sub = frames[:, p::n_phases, :]
+                cnt = sub.shape[1]
+                s0 = (start + p) * h
+                out_view = out[:, s0 : s0 + cnt * fft_i].reshape(n_ch, cnt, fft_i)
+                out_view += sub
+    else:
+        for start in range(0, n_frames, step):
+            end = min(start + step, n_frames)
+            m_chunk = end - start
+            in_slice = chunk_in[:, :m_chunk, :]
+            np.copyto(in_slice, spec_c64[:, start:end, :])
+            frames = sp_fft.irfft(in_slice, n=nfft, axis=-1, overwrite_x=True)[
+                :, :, :fft_i
+            ]
+            frames *= synth_win
+            for j in range(m_chunk):
+                s = (start + j) * h
+                out[:, s : s + fft_i] += frames[:, j, :]
+                norm[s : s + fft_i] += win2
+
+    np.maximum(norm, np.float32(1e-8), out=norm)
+    out /= norm[np.newaxis, :]
+    cropped = out[:, pad : pad + n_samples]
+    if cropped.shape[1] < n_samples:
+        cropped = np.pad(cropped, ((0, 0), (0, n_samples - cropped.shape[1])))
+    return np.ascontiguousarray(cropped, dtype=np.float32)
+
+
 def stft_stereo_f32(
     x: np.ndarray,
     n_fft: int = 1024,
@@ -1449,6 +1626,7 @@ def stft_stereo_f32(
     *,
     chunk_frames: int = 256,
     zero_pad: int = 1,
+    scipy_scaling: bool = False,
 ) -> tuple[np.ndarray, int]:
     """Chunked float32/complex64 stereo STFT ``(2, n_frames, n_bins)`` with Hann window.
 
@@ -1457,32 +1635,15 @@ def stft_stereo_f32(
     spectral filtering avoids circular-convolution wrap-around. Returns ``(spec, fft)``
     where ``fft`` is the analysis/synthesis window length.
     """
-    from scipy import fft as sp_fft
-
-    arr = np.asarray(x, dtype=np.float32)
-    n = arr.shape[1]
-    fft = min(int(n_fft), max(64, 1 << int(math.log2(max(64, n)))))
-    zp = max(1, int(zero_pad))
-    nfft = fft * zp
-    h = min(int(hop), max(16, fft // 4))
-    pad = fft // 2
-    padded = np.pad(arr, ((0, 0), (pad, pad)))
-    n_frames = max(1, 1 + (padded.shape[1] - fft) // h)
-    need = (n_frames - 1) * h + fft
-    if padded.shape[1] < need:
-        padded = np.pad(padded, ((0, 0), (0, need - padded.shape[1])))
-    win = np.hanning(fft).astype(np.float32)
-    n_bins = nfft // 2 + 1
-    spec = np.empty((2, n_frames, n_bins), dtype=np.complex64)
-    frames_view = np.lib.stride_tricks.sliding_window_view(padded, fft, axis=1)[
-        :, ::h, :
-    ]
-    step = max(1, int(chunk_frames))
-    for start in range(0, n_frames, step):
-        end = min(start + step, n_frames)
-        windowed = frames_view[:, start:end, :] * win
-        spec[:, start:end, :] = sp_fft.rfft(windowed, n=nfft, axis=-1)
-    return spec, fft
+    return stft_f32(
+        x,
+        n_fft=n_fft,
+        hop=hop,
+        chunk_frames=chunk_frames,
+        zero_pad=zero_pad,
+        scipy_scaling=scipy_scaling,
+        clamp_fft=True,
+    )
 
 
 def istft_stereo_f32(
@@ -1492,6 +1653,7 @@ def istft_stereo_f32(
     hop: int = 256,
     *,
     chunk_frames: int = 256,
+    scipy_scaling: bool = False,
 ) -> np.ndarray:
     """Chunked float32/complex64 stereo ISTFT reconstruction ``(2, n_samples)`` via COLA.
 
@@ -1499,59 +1661,15 @@ def istft_stereo_f32(
     by running ``irfft`` at ``nfft = max(fft, (spec.shape[-1] - 1) * 2)`` and windowing
     the valid ``[:fft]`` support before COLA overlap-add.
     """
-    from scipy import fft as sp_fft
-
-    spec_c64 = np.asarray(spec, dtype=np.complex64)
-    nfft = max(int(fft), (spec_c64.shape[-1] - 1) * 2)
-    h = min(int(hop), max(16, fft // 4))
-    pad = fft // 2
-    n_frames = spec_c64.shape[1]
-    total = (n_frames - 1) * h + fft
-    win = np.hanning(fft).astype(np.float32)
-    win2 = win * win
-    out = np.zeros((2, total), dtype=np.float32)
-    norm = np.zeros(total, dtype=np.float32)
-
-    step = max(1, int(chunk_frames))
-    if fft % h == 0:
-        n_phases = fft // h
-        for p in range(n_phases):
-            cnt = (n_frames - p + n_phases - 1) // n_phases
-            if cnt > 0:
-                s0 = p * h
-                norm_view = norm[s0 : s0 + cnt * fft].reshape(cnt, fft)
-                norm_view += win2
-        for start in range(0, n_frames, step):
-            end = min(start + step, n_frames)
-            frames = sp_fft.irfft(spec_c64[:, start:end, :], n=nfft, axis=-1)[
-                :, :, :fft
-            ]
-            frames *= win
-            m_chunk = end - start
-            for p in range(min(n_phases, m_chunk)):
-                sub = frames[:, p::n_phases, :]
-                cnt = sub.shape[1]
-                s0 = (start + p) * h
-                out_view = out[:, s0 : s0 + cnt * fft].reshape(2, cnt, fft)
-                out_view += sub
-    else:
-        for start in range(0, n_frames, step):
-            end = min(start + step, n_frames)
-            frames = sp_fft.irfft(spec_c64[:, start:end, :], n=nfft, axis=-1)[
-                :, :, :fft
-            ]
-            frames *= win
-            for j in range(end - start):
-                s = (start + j) * h
-                out[:, s : s + fft] += frames[:, j, :]
-                norm[s : s + fft] += win2
-
-    np.maximum(norm, np.float32(1e-8), out=norm)
-    out /= norm[np.newaxis, :]
-    cropped = out[:, pad : pad + n_samples]
-    if cropped.shape[1] < n_samples:
-        cropped = np.pad(cropped, ((0, 0), (0, n_samples - cropped.shape[1])))
-    return np.ascontiguousarray(cropped, dtype=np.float32)
+    return istft_f32(
+        spec,
+        n_samples=n_samples,
+        fft=fft,
+        hop=hop,
+        chunk_frames=chunk_frames,
+        scipy_scaling=scipy_scaling,
+        clamp_hop=True,
+    )
 
 
 def condition_stft_mask(

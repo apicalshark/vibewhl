@@ -725,9 +725,11 @@ def _master_bus_with_true_peak(
         else None
     )
 
-    # Pre-compute work_buf sample peak for >= 6.0 dB low-peak limiter bypass.
+    # Pre-compute work_buf sample peak (zero-allocation) for >= 6.0 dB low-peak limiter bypass.
     _work_peak_lin = (
-        float(np.max(np.abs(work_buf.data))) if work_buf.num_samples else 0.0
+        max(float(work_buf.data.max()), float(-work_buf.data.min()))
+        if work_buf.num_samples
+        else 0.0
     )
     _work_peak_dbfs = (
         20.0 * float(np.log10(_work_peak_lin)) if _work_peak_lin > 1e-12 else -240.0
@@ -763,8 +765,18 @@ def _master_bus_with_true_peak(
     )
 
     def _peak_dbfs(arr: np.ndarray) -> float:
-        pk = float(np.max(np.abs(arr))) if arr.size else 0.0
+        pk = max(float(arr.max()), float(-arr.min())) if arr.size else 0.0
         return 20.0 * float(np.log10(pk)) if pk > 1e-12 else -240.0
+
+    def _lufs_after_trim(
+        cand_buf: AudioBuffer, prev_lufs: float, trim_db: float
+    ) -> float:
+        # BS.1770 integrated loudness shifts analytically by trim_db when safely above
+        # the -70 LUFS absolute gate; only re-scan near/below the gate.
+        est = prev_lufs + trim_db
+        if np.isfinite(est) and est > -60.0:
+            return float(est)
+        return _lufs_of(cand_buf)
 
     def _run_limiter(
         sig_buf: AudioBuffer, *, fast_limiter: bool = False
@@ -881,14 +893,20 @@ def _master_bus_with_true_peak(
         if not verify_tp or (coarse_clipper and use_coarse_clipper):
             return cand, lufs, None, False, False, limiter_active
 
-        if require_8x_true_peak:
+        # Skip throwaway 4x scan before 8x VHQ scan on hot or active-limiter mixes.
+        use_direct_8x = (
+            require_8x_true_peak
+            or limiter_active
+            or _peak_dbfs(cand.data) >= ceiling_dbtp - tp8_guard_margin_db
+        )
+        if use_direct_8x:
             tp8 = measure_true_peak_dbtp(cand, oversample=8, quality="VHQ")
             trimmed = False
             if tp8 > ceiling_dbtp:
                 trim_db = (ceiling_dbtp - 0.05) - tp8
                 cand = cand.apply_gain_db(trim_db)
                 tp8 = ceiling_dbtp - 0.05
-                lufs = _lufs_of(cand)
+                lufs = _lufs_after_trim(cand, lufs, trim_db)
                 trimmed = True
             return cand, lufs, float(tp8), trimmed, True, limiter_active
 
@@ -898,7 +916,7 @@ def _master_bus_with_true_peak(
             trim_db = (ceiling_dbtp - 0.05) - tp4
             cand = cand.apply_gain_db(trim_db)
             tp4 = ceiling_dbtp - 0.05
-            lufs = _lufs_of(cand)
+            lufs = _lufs_after_trim(cand, lufs, trim_db)
             trimmed = True
         return cand, lufs, float(tp4), trimmed, False, limiter_active
 
@@ -914,7 +932,13 @@ def _master_bus_with_true_peak(
             if tp_val > ceiling_dbtp:
                 trim_db = (ceiling_dbtp - 0.05) - tp_val
                 cand = cand.apply_gain_db(trim_db)
-                return cand, _lufs_of(cand), float(ceiling_dbtp - 0.05), True, True
+                return (
+                    cand,
+                    _lufs_after_trim(cand, current_lufs, trim_db),
+                    float(ceiling_dbtp - 0.05),
+                    True,
+                    True,
+                )
             return cand, current_lufs, float(tp_val), False, True
         if tp_val < ceiling_dbtp - tp8_guard_margin_db:
             return cand, current_lufs, tp_val, False, False
@@ -922,7 +946,13 @@ def _master_bus_with_true_peak(
         if tp8 > ceiling_dbtp:
             trim_db = (ceiling_dbtp - 0.05) - tp8
             cand = cand.apply_gain_db(trim_db)
-            return cand, _lufs_of(cand), float(ceiling_dbtp - 0.05), True, True
+            return (
+                cand,
+                _lufs_after_trim(cand, current_lufs, trim_db),
+                float(ceiling_dbtp - 0.05),
+                True,
+                True,
+            )
         return cand, current_lufs, float(tp8), False, True
 
     # Start at the linear gain estimate and solve with bracketed damped secant updates
@@ -1042,9 +1072,15 @@ def _master_bus_with_true_peak(
     # Phase 2: when the inner loop searched with the coarse soft clipper or
     # fast (true_peak=False) limiter on an active limiter path, render the final
     # candidate through the full true_peak=True limiter and true-peak verification.
+    # Gate Phase 2 limiter re-render on converged post-glue peak so mixes that
+    # settled safely below the limiter threshold bypass the redundant pass.
     needs_refine = best_trimmed
+    best_peak_dbfs = _peak_dbfs(best_buf.data)
+    converged_below_limiter = (
+        best_peak_dbfs <= limiter_ceiling - _low_peak_bypass_margin_db
+    )
     needs_final_pass = use_coarse_clipper or (
-        use_fast_search_limiter and best_limiter_active
+        use_fast_search_limiter and best_limiter_active and not converged_below_limiter
     )
     if needs_final_pass:
         best_buf, best_lufs, best_tp, best_trimmed, best_tp_is_8x, _ = _apply(
@@ -1055,9 +1091,14 @@ def _master_bus_with_true_peak(
                 "master_bus failed to produce a finite loudness measurement for non-silent audio"
             )
         best_err = abs(target_lufs - best_lufs)
-        needs_refine = True
+        needs_refine = best_err > tolerance_lufs
     elif best_tp is None:
-        if require_8x_true_peak:
+        direct_8x = (
+            require_8x_true_peak
+            or best_limiter_active
+            or best_peak_dbfs >= ceiling_dbtp - tp8_guard_margin_db
+        )
+        if direct_8x:
             best_tp = measure_true_peak_dbtp(best_buf, oversample=8, quality="VHQ")
             best_tp_is_8x = True
         else:
@@ -1067,9 +1108,9 @@ def _master_bus_with_true_peak(
             trim_db = (ceiling_dbtp - 0.05) - best_tp
             best_buf = best_buf.apply_gain_db(trim_db)
             best_tp = ceiling_dbtp - 0.05
-            best_lufs = _lufs_of(best_buf)
+            best_lufs = _lufs_after_trim(best_buf, best_lufs, trim_db)
             best_err = abs(target_lufs - best_lufs)
-            needs_refine = True
+            needs_refine = best_err > tolerance_lufs
 
     # Conditional 8x VHQ safety guard (skipped if already measured at 8x VHQ).
     best_buf, best_lufs, final_tp, trimmed_tp8, final_tp_is_8x = _apply_tp8_guard(
@@ -1077,7 +1118,7 @@ def _master_bus_with_true_peak(
     )
     if trimmed_tp8:
         best_err = abs(target_lufs - best_lufs)
-        needs_refine = True
+        needs_refine = best_err > tolerance_lufs
 
     # Allow up to 2 bounded post-trim compensation passes if a true-peak trim,
     # fast-to-true-peak limiter switch, or coarse-to-final clipper switch moved
@@ -1086,8 +1127,6 @@ def _master_bus_with_true_peak(
         cur_g = best_g
         cur_lufs = best_lufs
         for _ in range(2):
-            if best_err <= tolerance_lufs:
-                break
             rem_err = target_lufs - cur_lufs
             eff_slope = (
                 last_slope if (last_slope is not None and last_slope > 0.1) else 0.7
@@ -1101,9 +1140,13 @@ def _master_bus_with_true_peak(
             )
             if not np.isfinite(r_lufs) or r_tp is None:
                 break
-            r_cand, r_lufs, r_final_tp, _, r_tp_is_8x = _apply_tp8_guard(
-                r_cand, r_tp, r_lufs, already_8x=r_is_8x
-            )
+            if not r_is_8x:
+                r_cand, r_lufs, r_final_tp, _, r_tp_is_8x = _apply_tp8_guard(
+                    r_cand, r_tp, r_lufs, already_8x=False
+                )
+            else:
+                r_final_tp = r_tp
+                r_tp_is_8x = True
             r_err = abs(target_lufs - r_lufs)
             if abs(refine_g - cur_g) > 1e-6:
                 new_slope = (r_lufs - cur_lufs) / (refine_g - cur_g)
@@ -1118,6 +1161,8 @@ def _master_bus_with_true_peak(
                 best_g = refine_g
                 final_tp = r_final_tp
                 final_tp_is_8x = r_tp_is_8x
+            if best_err <= tolerance_lufs:
+                break
 
     if best_err > tolerance_lufs:
         msg = (

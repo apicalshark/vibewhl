@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import inspect
 import math
+import os
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
@@ -85,6 +88,7 @@ class AutoSampleConfig:
     ampeg_release: float = 0.25
     samples_subdir: str = "samples"
     name: str = "autosampled"
+    max_workers: int | None = None
 
     def __post_init__(self) -> None:
         if not (0 <= int(self.low_note) <= 127):
@@ -180,6 +184,17 @@ class AutoSampleConfig:
                 value=self.tail_fade_ms,
                 valid_range=">= 0",
             )
+        if self.max_workers is not None and (
+            type(self.max_workers) is bool
+            or not isinstance(self.max_workers, (int, np.integer))
+            or int(self.max_workers) < 1
+        ):
+            raise ParameterValidationError(
+                f"AutoSampleConfig.max_workers must be an integer >= 1 or None, got {self.max_workers!r}",
+                parameter="max_workers",
+                value=self.max_workers,
+                valid_range=">= 1",
+            )
 
 
 @dataclass
@@ -227,12 +242,10 @@ def _compute_velocity_zones(velocities: list[int]) -> list[tuple[int, int, int]]
     return zones
 
 
-def _render_single_sample(
+def _resolve_render_callable(
     instrument: Any,
-    note_event: NoteEvent,
-    timeline: Timeline,
-    total_samples: int,
-) -> AudioBuffer:
+) -> tuple[Callable[..., Any], bool, bool]:
+    """Validate and inspect ``instrument.render`` once per auto-sampling run."""
     render_fn = getattr(instrument, "render", None)
     if not callable(render_fn):
         raise TypeValidationError(
@@ -245,10 +258,29 @@ def _render_single_sample(
     accepts_var_kw = any(
         p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
     )
+    accepts_timeline = "timeline" in params or accepts_var_kw
+    accepts_total_samples = "total_samples" in params or accepts_var_kw
+    return render_fn, accepts_timeline, accepts_total_samples
+
+
+def _render_single_sample(
+    instrument: Any,
+    note_event: NoteEvent,
+    timeline: Timeline,
+    total_samples: int,
+    *,
+    _resolved_render: tuple[Callable[..., Any], bool, bool] | None = None,
+) -> AudioBuffer:
+    if _resolved_render is None:
+        render_fn, accepts_timeline, accepts_total_samples = _resolve_render_callable(
+            instrument
+        )
+    else:
+        render_fn, accepts_timeline, accepts_total_samples = _resolved_render
     kwargs: dict[str, Any] = {}
-    if "timeline" in params or accepts_var_kw:
+    if accepts_timeline:
         kwargs["timeline"] = timeline
-    if "total_samples" in params or accepts_var_kw:
+    if accepts_total_samples:
         kwargs["total_samples"] = total_samples
     buf = render_fn([note_event], **kwargs)
     if not isinstance(buf, AudioBuffer):
@@ -309,74 +341,144 @@ def auto_sample(
         1, round((float(cfg.note_duration_s) + float(cfg.tail_s)) * SAMPLE_RATE)
     )
 
-    regions: list[SFZRegion] = []
-    sample_paths: list[Path] = []
+    resolved_render = _resolve_render_callable(instrument)
+    export_sr = int(cfg.sample_rate)
+    eff_veltrack = (
+        float(cfg.amp_veltrack)
+        if cfg.amp_veltrack is not None
+        else (0.0 if cfg.normalize_peak_db is None else 100.0)
+    )
+    target_lin = (
+        float(10.0 ** (float(cfg.normalize_peak_db) / 20.0))
+        if cfg.normalize_peak_db is not None
+        else None
+    )
+    tail_fade_s = float(cfg.tail_fade_ms) / 1000.0
 
+    jobs: list[tuple[int, int, int, int, int, int, int, Path]] = []
     for lokey, hikey, root_note in note_zones:
         for lovel, hivel, sample_vel in vel_zones:
             for rr_idx in range(1, rr_count + 1):
-                note_evt = NoteEvent(
-                    pitch=root_note,
-                    start_beat=0.0,
-                    duration_beats=max(1e-3, dur_beats),
-                    velocity=sample_vel,
-                )
-                buf = _render_single_sample(instrument, note_evt, tl, total_samples)
-                if cfg.normalize_peak_db is not None:
-                    peak = (
-                        float(np.max(np.abs(buf.data))) if buf.num_samples > 0 else 0.0
-                    )
-                    if peak > 1e-8:
-                        target_lin = float(
-                            10.0 ** (float(cfg.normalize_peak_db) / 20.0)
-                        )
-                        buf = AudioBuffer(
-                            np.clip(buf.data * (target_lin / peak), -1.0, 1.0).astype(
-                                np.float32
-                            ),
-                            sample_rate=buf.sample_rate,
-                        )
-
-                if float(cfg.tail_fade_ms) > 0.0 and buf.num_samples > 0:
-                    buf = buf.fade_out(float(cfg.tail_fade_ms) / 1000.0, curve="cosine")
-
                 rr_suffix = f"_rr{rr_idx}" if rr_count > 1 else ""
                 wav_name = (
                     f"{safe_prefix}_n{root_note:03d}_v{sample_vel:03d}{rr_suffix}.wav"
                 )
-                wav_path = samples_dir / wav_name
-                export_sr = int(cfg.sample_rate)
-                frames = prepare_export_frames(
-                    buf,
-                    sample_rate=export_sr,
-                    subtype=cfg.subtype,
-                    clip_guard="warn",
-                    dither="none",
-                    context="auto_sample",
-                )
-                sf.write(str(wav_path), frames, export_sr, subtype=cfg.subtype)
-                sample_paths.append(wav_path)
-
-                eff_veltrack = (
-                    float(cfg.amp_veltrack)
-                    if cfg.amp_veltrack is not None
-                    else (0.0 if cfg.normalize_peak_db is None else 100.0)
-                )
-                regions.append(
-                    SFZRegion(
-                        sample=wav_path,
-                        lokey=lokey,
-                        hikey=hikey,
-                        pitch_keycenter=root_note,
-                        lovel=lovel,
-                        hivel=hivel,
-                        seq_length=rr_count,
-                        seq_position=rr_idx,
-                        ampeg_release=float(cfg.ampeg_release),
-                        amp_veltrack=eff_veltrack,
-                        amp_veltrack_explicit=True,
+                jobs.append(
+                    (
+                        lokey,
+                        hikey,
+                        root_note,
+                        lovel,
+                        hivel,
+                        sample_vel,
+                        rr_idx,
+                        samples_dir / wav_name,
                     )
                 )
+
+    def _postprocess(buf: AudioBuffer) -> AudioBuffer:
+        if target_lin is not None and buf.num_samples > 0:
+            data = buf.data
+            peak = max(float(data.max()), float(-data.min()))
+            if peak > 1e-8:
+                scale = np.float32(target_lin / peak)
+                buf = AudioBuffer(
+                    np.clip(data * scale, np.float32(-1.0), np.float32(1.0)).astype(
+                        np.float32, copy=False
+                    ),
+                    sample_rate=buf.sample_rate,
+                )
+        if tail_fade_s > 0.0 and buf.num_samples > 0:
+            buf = buf.fade_out(tail_fade_s, curve="cosine")
+        return buf
+
+    def _encode_and_write(buf: AudioBuffer, wav_path: Path) -> None:
+        frames = prepare_export_frames(
+            buf,
+            sample_rate=export_sr,
+            subtype=cfg.subtype,
+            clip_guard="warn",
+            dither="none",
+            context="auto_sample",
+        )
+        sf.write(str(wav_path), frames, export_sr, subtype=cfg.subtype)
+
+    def _render_and_write(
+        job: tuple[int, int, int, int, int, int, int, Path],
+    ) -> None:
+        _, _, root_note, _, _, sample_vel, _, wav_path = job
+        note_evt = NoteEvent(
+            pitch=root_note,
+            start_beat=0.0,
+            duration_beats=max(1e-3, dur_beats),
+            velocity=sample_vel,
+        )
+        buf = _render_single_sample(
+            instrument,
+            note_evt,
+            tl,
+            total_samples,
+            _resolved_render=resolved_render,
+        )
+        buf = _postprocess(buf)
+        _encode_and_write(buf, wav_path)
+
+    n_workers = (
+        int(cfg.max_workers)
+        if cfg.max_workers is not None
+        else min(4, max(1, os.cpu_count() or 1))
+    )
+    thread_safe_inst = bool(getattr(instrument, "_thread_safe", False))
+
+    if n_workers > 1 and len(jobs) > 1:
+        if thread_safe_inst:
+            with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                list(pool.map(_render_and_write, jobs))
+        else:
+            write_futures: list[Future[None]] = []
+            with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                for job in jobs:
+                    _, _, root_note, _, _, sample_vel, _, wav_path = job
+                    note_evt = NoteEvent(
+                        pitch=root_note,
+                        start_beat=0.0,
+                        duration_beats=max(1e-3, dur_beats),
+                        velocity=sample_vel,
+                    )
+                    buf = _render_single_sample(
+                        instrument,
+                        note_evt,
+                        tl,
+                        total_samples,
+                        _resolved_render=resolved_render,
+                    )
+                    buf = _postprocess(buf)
+                    write_futures.append(pool.submit(_encode_and_write, buf, wav_path))
+                for fut in write_futures:
+                    fut.result()
+    else:
+        for job in jobs:
+            _render_and_write(job)
+
+    sample_paths: list[Path] = []
+    regions: list[SFZRegion] = []
+    for lokey, hikey, root_note, lovel, hivel, _, rr_idx, wav_path in jobs:
+        sample_paths.append(wav_path)
+        regions.append(
+            SFZRegion(
+                sample=wav_path,
+                lokey=lokey,
+                hikey=hikey,
+                pitch_keycenter=root_note,
+                lovel=lovel,
+                hivel=hivel,
+                seq_length=rr_count,
+                seq_position=rr_idx,
+                ampeg_release=float(cfg.ampeg_release),
+                amp_veltrack=eff_veltrack,
+                amp_veltrack_explicit=True,
+            )
+        )
 
     write_sfz(
         regions,

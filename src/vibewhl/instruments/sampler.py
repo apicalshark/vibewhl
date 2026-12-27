@@ -247,15 +247,25 @@ def _apply_equal_power_pan(voice: np.ndarray, pan: float | np.ndarray) -> None:
         voice[1] *= float(np.sin(angle_f)) * math.sqrt(2.0)
 
 
-def _pitch_resample_stereo(stereo: np.ndarray, semitones: float) -> np.ndarray:
+def _pitch_resample_stereo(
+    stereo: np.ndarray,
+    semitones: float,
+    *,
+    max_output_frames: int | None = None,
+) -> np.ndarray:
     """Resample `(2, N)` float32 stereo audio by `semitones` using soxr VHQ float rates."""
     if abs(semitones) < 1e-4 or stereo.shape[1] == 0:
         return stereo
     ratio = float(2.0 ** (semitones / 12.0))
+    src = stereo
+    if max_output_frames is not None and max_output_frames > 0:
+        in_need = math.ceil(max_output_frames * ratio) + 256
+        if in_need < src.shape[1]:
+            src = src[:, :in_need]
     # Resample from effective rate `SAMPLE_RATE * ratio` to `SAMPLE_RATE` -> plays faster (higher pitch)
     src_rate = max(1.0, float(SAMPLE_RATE) * ratio)
     pitched_fc = soxr.resample(
-        np.ascontiguousarray(stereo.T), src_rate, float(SAMPLE_RATE), quality="VHQ"
+        np.ascontiguousarray(src.T), src_rate, float(SAMPLE_RATE), quality="VHQ"
     )
     return np.ascontiguousarray(pitched_fc.T, dtype=np.float32)
 
@@ -903,6 +913,7 @@ class SampleInstrument(ExpressiveInstrumentMixin):
         fine_pitch_cents: float = 0.0,
         *,
         semitones: float | None = None,
+        max_output_frames: int | None = None,
     ) -> np.ndarray:
         if semitones is not None:
             semis = float(semitones)
@@ -915,7 +926,9 @@ class SampleInstrument(ExpressiveInstrumentMixin):
                 formant_shift=self.formant_shift,
                 warp_mode=self.warp_mode,
             ).data
-        return _pitch_resample_stereo(self.buffer.data, semis)
+        return _pitch_resample_stereo(
+            self.buffer.data, semis, max_output_frames=max_output_frames
+        )
 
     def render(
         self,
@@ -972,6 +985,10 @@ class SampleInstrument(ExpressiveInstrumentMixin):
         render_pitches: dict[tuple[float, str], np.ndarray] = {}
         missing_pitches: dict[tuple[float, str], tuple[int, float]] = {}
         note_pitch_keys: list[tuple[int, tuple[float, str]]] = []
+        can_bound_repitch = not (
+            self.preserve_duration or self.formant_shift is not None
+        ) and not (self.loop and self.loop_end is None)
+        key_req_frames: dict[tuple[float, str], int | None] = {}
         for idx_n, note in enumerate(notes):
             start_idx = tl.beats_to_samples(note.start_beat)
             if start_idx >= total_samples:
@@ -983,31 +1000,102 @@ class SampleInstrument(ExpressiveInstrumentMixin):
                 semis = float(note.pitch - self.root_note)
             key = (round(semis, 4), warp_key)
             note_pitch_keys.append((idx_n, key))
-            if key in self._pitch_cache:
-                self._pitch_cache.move_to_end(key)
-                render_pitches[key] = self._pitch_cache[key]
-            elif key not in missing_pitches:
+
+            req_n: int | None = None
+            if can_bound_repitch and abs(semis) >= 1e-4:
+                ch = int(note.channel)
+                pb_curve_n, _ = midi_cache.pitch_bend(ch)
+                has_expr_p = (
+                    (note.expression is not None and bool(note.expression.pitch))
+                    or note.slide
+                    or note.porta
+                    or pb_curve_n is not None
+                )
+                if not has_expr_p:
+                    max_f = total_samples - start_idx
+                    if self.one_shot:
+                        req_n = max_f
+                    else:
+                        end_i = tl.beats_to_samples(
+                            note.start_beat + note.duration_beats
+                        )
+                        s_downs, s_ups = midi_cache.sustain(ch)
+                        end_i = extend_for_sustain(end_i, s_downs, s_ups, total_samples)
+                        rel_s_n = (
+                            float(rel_full[start_idx])
+                            if rel_full is not None
+                            else self.release_s
+                        )
+                        req_n = min(
+                            max(1, end_i - start_idx)
+                            + round(rel_s_n * SAMPLE_RATE)
+                            + 64,
+                            max_f,
+                        )
+                        if self.loop and self.loop_end is not None:
+                            ratio_n = float(2.0 ** (semis / 12.0))
+                            req_n = max(req_n, math.ceil(self.loop_end / ratio_n) + 64)
+            prev_req = key_req_frames.get(key, 0)
+            if prev_req is None or req_n is None:
+                key_req_frames[key] = None
+            else:
+                key_req_frames[key] = max(prev_req, req_n)
+
+            if key not in missing_pitches:
                 missing_pitches[key] = (int(note.pitch), semis)
 
-        if missing_pitches:
-            use_parallel = len(missing_pitches) >= 2 and (
+        # Resolve cache hits (growing cached prefix if a longer note arrives)
+        to_compute: dict[tuple[float, str], tuple[int, float, int | None]] = {}
+        for key, (p_int, s_val) in missing_pitches.items():
+            req_k = key_req_frames.get(key)
+            ratio_k = float(2.0 ** (s_val / 12.0))
+            full_len_k = (
+                self.buffer.num_samples
+                if (
+                    self.preserve_duration
+                    or self.formant_shift is not None
+                    or abs(s_val) < 1e-4
+                )
+                else max(1, round(self.buffer.num_samples / ratio_k))
+            )
+            if req_k is not None and req_k >= full_len_k - 256:
+                req_k = None
+            min_cached_k = (
+                max(1, full_len_k - 8)
+                if req_k is None
+                else min(req_k, max(1, full_len_k - 8))
+            )
+            cached_arr = self._pitch_cache.get(key)
+            if cached_arr is not None and cached_arr.shape[1] >= min_cached_k:
+                self._pitch_cache.move_to_end(key)
+                render_pitches[key] = cached_arr
+            else:
+                to_compute[key] = (p_int, s_val, req_k)
+
+        if to_compute:
+            use_parallel = len(to_compute) >= 2 and (
                 self.preserve_duration or self.formant_shift is not None
             )
             if use_parallel:
                 import os
                 from concurrent.futures import ThreadPoolExecutor
 
-                max_workers = min(len(missing_pitches), os.cpu_count() or 4, 4)
+                max_workers = min(len(to_compute), os.cpu_count() or 4, 4)
                 with ThreadPoolExecutor(max_workers=max_workers) as pool:
                     futures = {
-                        k: pool.submit(self._pitch_sample, p, semitones=s)
-                        for k, (p, s) in missing_pitches.items()
+                        k: pool.submit(
+                            self._pitch_sample,
+                            p,
+                            semitones=s,
+                            max_output_frames=req_k,
+                        )
+                        for k, (p, s, req_k) in to_compute.items()
                     }
                     computed = {k: fut.result() for k, fut in futures.items()}
             else:
                 computed = {
-                    k: self._pitch_sample(p, semitones=s)
-                    for k, (p, s) in missing_pitches.items()
+                    k: self._pitch_sample(p, semitones=s, max_output_frames=req_k)
+                    for k, (p, s, req_k) in to_compute.items()
                 }
             for k, arr in computed.items():
                 render_pitches[k] = arr
@@ -1872,23 +1960,6 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                 else:
                     semis = float(note.pitch - zone.root_note) + zone.tune_cents / 100.0
 
-                use_warp_pitch = (
-                    zone.preserve_duration or zone.warp_mode != "repitch"
-                ) and abs(semis) > 1e-4
-                pkey = (z_idx, round(semis, 4))
-                src = self._pitched_cache.get(pkey)
-                if src is None:
-                    if use_warp_pitch:
-                        wm = (
-                            "complex" if zone.warp_mode == "repitch" else zone.warp_mode
-                        )
-                        src = pitch_shift_buffer(zone.buffer, semis, warp_mode=wm).data
-                    else:
-                        src = _pitch_resample_stereo(zone.buffer.data, semis)
-                    self._pitched_cache[pkey] = src
-                if src.shape[1] == 0:
-                    continue
-
                 eff_att = (
                     zone.attack_s
                     if zone.attack_s is not None
@@ -1909,6 +1980,71 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                     if zone.release_s is not None
                     else (auto_rel if auto_rel is not None else self.release_s)
                 )
+
+                use_warp_pitch = (
+                    zone.preserve_duration or zone.warp_mode != "repitch"
+                ) and abs(semis) > 1e-4
+                z_one_shot = True if is_release_trig else zone.one_shot
+                z_loop = False if is_release_trig else zone.loop
+                z_ratio = 1.0 if use_warp_pitch else float(2.0 ** (semis / 12.0))
+                z_full_len = (
+                    zone.buffer.num_samples
+                    if (use_warp_pitch or abs(semis) < 1e-4)
+                    else max(1, round(zone.buffer.num_samples / z_ratio))
+                )
+                z_req: int | None = None
+                if (
+                    not use_warp_pitch
+                    and abs(semis) >= 1e-4
+                    and not (z_loop and zone.loop_end is None)
+                    and pb_curve is None
+                    and not (
+                        (note.expression is not None and bool(note.expression.pitch))
+                        or note.slide
+                        or note.porta
+                    )
+                ):
+                    z_max_f = total_samples - start_idx
+                    if z_one_shot:
+                        z_req = z_max_f
+                    else:
+                        z_end_i = (
+                            end_idx
+                            if is_release_trig
+                            else extend_for_sustain(
+                                end_idx, sustain_downs, sustain_ups, total_samples
+                            )
+                        )
+                        z_req = min(
+                            max(1, z_end_i - start_idx)
+                            + round(eff_rel * SAMPLE_RATE)
+                            + 64,
+                            z_max_f,
+                        )
+                        if z_loop and zone.loop_end is not None:
+                            z_req = max(z_req, math.ceil(zone.loop_end / z_ratio) + 64)
+                    if z_req >= z_full_len - 256:
+                        z_req = None
+                z_min_cached = (
+                    max(1, z_full_len - 8)
+                    if z_req is None
+                    else min(z_req, max(1, z_full_len - 8))
+                )
+                pkey = (z_idx, round(semis, 4))
+                src = self._pitched_cache.get(pkey)
+                if src is None or src.shape[1] < z_min_cached:
+                    if use_warp_pitch:
+                        wm = (
+                            "complex" if zone.warp_mode == "repitch" else zone.warp_mode
+                        )
+                        src = pitch_shift_buffer(zone.buffer, semis, warp_mode=wm).data
+                    else:
+                        src = _pitch_resample_stereo(
+                            zone.buffer.data, semis, max_output_frames=z_req
+                        )
+                    self._pitched_cache[pkey] = src
+                if src.shape[1] == 0:
+                    continue
 
                 voice = _render_sampler_voice(
                     src,

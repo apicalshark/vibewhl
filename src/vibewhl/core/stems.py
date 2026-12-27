@@ -14,9 +14,9 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 
 import numpy as np
-from scipy.ndimage import median_filter
 from scipy.signal import stft
 
+from vibewhl.core._denormal import _get_jit_kernel
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.errors import (
     MissingDependencyError,
@@ -168,6 +168,50 @@ def _upsample_2x_f32(arr: np.ndarray, target_h: int, target_w: int) -> np.ndarra
     return out
 
 
+def _median_filter_1d_axis1_kernel(x: np.ndarray, k: int) -> np.ndarray:
+    """Reflect-padded 1D sliding median along axis 1 (lazily Numba-compiled)."""
+    rows, cols = x.shape
+    out = np.empty((rows, cols), dtype=np.float32)
+    half = k // 2
+    buf = np.empty(k, dtype=np.float32)
+    for r in range(rows):
+        for c in range(cols):
+            for j in range(k):
+                p = c + j - half
+                if cols <= 1:
+                    p = 0
+                else:
+                    while p < 0 or p >= cols:
+                        if p < 0:
+                            p = -p - 1
+                        if p >= cols:
+                            p = 2 * cols - 1 - p
+                val = x[r, p]
+                # Insertion sort into buf[0..j]
+                pos = j
+                while pos > 0 and buf[pos - 1] > val:
+                    buf[pos] = buf[pos - 1]
+                    pos -= 1
+                buf[pos] = val
+            out[r, c] = buf[half]
+    return out
+
+
+def _median_filter_1d_axis1_f32(x: np.ndarray, k: int) -> np.ndarray:
+    """Fast reflect-padded 1D median along axis 1 for float32 2D arrays."""
+    x_c = np.ascontiguousarray(x, dtype=np.float32)
+    if k <= 1 or x_c.shape[1] <= 1:
+        return x_c.copy()
+    kernel = _get_jit_kernel(_median_filter_1d_axis1_kernel)
+    if kernel is not _median_filter_1d_axis1_kernel:
+        return np.asarray(kernel(x_c, int(k)), dtype=np.float32)
+    # Fast vectorized NumPy fallback when Numba is unavailable
+    half = k // 2
+    padded = np.pad(x_c, ((0, 0), (half, half)), mode="symmetric")
+    win = np.lib.stride_tricks.sliding_window_view(padded, k, axis=1)
+    return np.partition(win, half, axis=-1)[..., half].astype(np.float32, copy=False)
+
+
 def _fast_hpss_f32(mag: np.ndarray, kernel: int) -> tuple[np.ndarray, np.ndarray]:
     """Compute float32 harmonic & percussive median magnitudes, 2x-pooled for large grids.
 
@@ -185,14 +229,18 @@ def _fast_hpss_f32(mag: np.ndarray, kernel: int) -> tuple[np.ndarray, np.ndarray
             + mag[1 : 2 * t_ds : 2, 1 : 2 * f_ds : 2]
         )
         k_ds = max(3, (k // 2) | 1)
-        harm_ds = median_filter(mag_ds, size=(k_ds, 1))
-        perc_ds = median_filter(mag_ds, size=(1, k_ds))
+        harm_ds = np.ascontiguousarray(
+            _median_filter_1d_axis1_f32(mag_ds.T, k_ds).T, dtype=np.float32
+        )
+        perc_ds = _median_filter_1d_axis1_f32(mag_ds, k_ds)
         return (
             _upsample_2x_f32(harm_ds, n_frames, n_bins),
             _upsample_2x_f32(perc_ds, n_frames, n_bins),
         )
-    harm = median_filter(mag, size=(k, 1))
-    perc = median_filter(mag, size=(1, k))
+    harm = np.ascontiguousarray(
+        _median_filter_1d_axis1_f32(mag.T, k).T, dtype=np.float32
+    )
+    perc = _median_filter_1d_axis1_f32(mag, k)
     return harm, perc
 
 
@@ -204,6 +252,7 @@ def _reconstruct_stems_batched_f32_arrays(
     hop: int,
     *,
     chunk_frames: int = 256,
+    _scratch: dict[str, np.ndarray] | None = None,
 ) -> list[np.ndarray]:
     """Chunked float32/complex64 batched multi-stem ISTFT returning raw ``(2, n_samples)`` arrays."""
     from scipy import fft as sp_fft
@@ -218,8 +267,28 @@ def _reconstruct_stems_batched_f32_arrays(
     total = (n_frames - 1) * h + fft
     win = np.hanning(fft).astype(np.float32)
     win2 = win * win
-    norm = np.zeros(total, dtype=np.float32)
-    outs = np.zeros((n_stems, 2, total), dtype=np.float32)
+
+    if _scratch is not None:
+        norm_buf = _scratch.get("norm")
+        if norm_buf is None or norm_buf.shape[0] < total:
+            norm_buf = np.zeros(total, dtype=np.float32)
+            _scratch["norm"] = norm_buf
+        norm = norm_buf[:total]
+        norm.fill(np.float32(0.0))
+
+        outs_buf = _scratch.get("outs")
+        if (
+            outs_buf is None
+            or outs_buf.shape[0] != n_stems
+            or outs_buf.shape[2] < total
+        ):
+            outs_buf = np.zeros((n_stems, 2, total), dtype=np.float32)
+            _scratch["outs"] = outs_buf
+        outs = outs_buf[:, :, :total]
+        outs.fill(np.float32(0.0))
+    else:
+        norm = np.zeros(total, dtype=np.float32)
+        outs = np.zeros((n_stems, 2, total), dtype=np.float32)
 
     divisible = fft % h == 0
     n_phases = fft // h if divisible else 0
@@ -235,15 +304,33 @@ def _reconstruct_stems_batched_f32_arrays(
             norm[s0 : s0 + fft] += win2
 
     step = max(1, int(chunk_frames))
+    max_chunk = min(step, n_frames)
+    if _scratch is not None:
+        masked_buf = _scratch.get("masked")
+        if (
+            masked_buf is None
+            or masked_buf.shape[0] != n_stems
+            or masked_buf.shape[2] < max_chunk
+            or masked_buf.shape[3] != spec.shape[2]
+        ):
+            masked_buf = np.empty(
+                (n_stems, 2, max_chunk, spec.shape[2]), dtype=np.complex64
+            )
+            _scratch["masked"] = masked_buf
+    else:
+        masked_buf = np.empty(
+            (n_stems, 2, max_chunk, spec.shape[2]), dtype=np.complex64
+        )
+
     for start in range(0, n_frames, step):
         end = min(start + step, n_frames)
+        m_chunk = end - start
         spec_chunk = spec[:, start:end, :]
-        masked = np.empty((n_stems, 2, end - start, spec.shape[2]), dtype=np.complex64)
+        masked = masked_buf[:, :, :m_chunk, :]
         for s_idx, m in enumerate(masks):
             np.multiply(spec_chunk, m[None, start:end, :], out=masked[s_idx])
         frames = sp_fft.irfft(masked, n=fft, axis=-1, overwrite_x=True)
         frames *= win
-        m_chunk = end - start
         if divisible:
             for p in range(min(n_phases, m_chunk)):
                 sub = frames[:, :, p::n_phases, :]
@@ -266,10 +353,13 @@ def _reconstruct_stems_batched_f32_arrays(
     sl_end = min(pad + n_samples, total)
     copy_len = max(0, sl_end - pad)
     for s_idx in range(n_stems):
-        buf_arr = np.zeros((2, n_samples), dtype=np.float32)
-        if copy_len > 0:
-            buf_arr[:, :copy_len] = outs[s_idx, :, pad:sl_end]
-        result.append(buf_arr)
+        if _scratch is not None and copy_len == n_samples:
+            result.append(outs[s_idx, :, pad:sl_end])
+        else:
+            buf_arr = np.zeros((2, n_samples), dtype=np.float32)
+            if copy_len > 0:
+                buf_arr[:, :copy_len] = outs[s_idx, :, pad:sl_end]
+            result.append(buf_arr)
     return result
 
 
@@ -378,6 +468,8 @@ def _dsp_separate_stems(
     ]
 
     stft_chunk = 256
+    chunk_w_buf = np.empty((stft_chunk, fft), dtype=np.float32)
+    ola_scratch: dict[str, np.ndarray] = {}
     for w_start in range(0, n_samples, core_len):
         w_end = min(n_samples, w_start + core_len)
         ext_start = max(0, w_start - halo_samples)
@@ -404,79 +496,104 @@ def _dsp_separate_stems(
             ch_views = views[ch]
             for f0 in range(0, n_frames, stft_chunk):
                 f1 = min(n_frames, f0 + stft_chunk)
-                chunk_w = np.multiply(ch_views[f0:f1], win, dtype=np.float32)
-                Z[ch, f0:f1] = sp_fft.rfft(chunk_w, axis=-1, overwrite_x=True)
+                cw = chunk_w_buf[: f1 - f0]
+                np.multiply(ch_views[f0:f1], win, out=cw)
+                Z[ch, f0:f1] = sp_fft.rfft(cw, axis=-1, overwrite_x=True)
         del views, padded
 
         Z_mid = f32_half * (Z[0] + Z[1])
         Z_side = f32_half * (Z[0] - Z[1])
-        mag_total = f32_half * (np.abs(Z[0]) + np.abs(Z[1])) + f32_eps
+        mag_total = np.abs(Z[0])
+        mag_total += np.abs(Z[1])
+        mag_total *= f32_half
+        mag_total += f32_eps
         mag_mid = np.abs(Z_mid)
         mag_side = np.abs(Z_side)
         del Z_mid, Z_side
 
         harm_mag, perc_mag = _fast_hpss_f32(mag_total, hpss_kernel)
         del mag_total
-        h_pow = np.power(harm_mag, m_pow)
-        p_pow = np.power(perc_mag, m_pow)
-        del harm_mag, perc_mag
-        hp_sum = h_pow + p_pow + f32_eps
-        mask_harm = h_pow / hp_sum
-        mask_perc = p_pow / hp_sum
-        del h_pow, p_pow, hp_sum
+        np.power(harm_mag, m_pow, out=harm_mag)
+        np.power(perc_mag, m_pow, out=perc_mag)
+        hp_sum = harm_mag + perc_mag
+        hp_sum += f32_eps
+        mask_harm = np.divide(harm_mag, hp_sum, out=harm_mag)
+        mask_perc = np.divide(perc_mag, hp_sum, out=perc_mag)
+        del hp_sum
 
         tot_ms = mag_mid + mag_side
-        center_ratio = np.clip(
-            (mag_mid * mag_mid) / (tot_ms * tot_ms + f32_eps),
-            f32_zero,
-            f32_one,
-        )
-        del mag_mid, mag_side, tot_ms
+        np.multiply(tot_ms, tot_ms, out=tot_ms)
+        tot_ms += f32_eps
+        np.multiply(mag_mid, mag_mid, out=mag_mid)
+        center_ratio = np.divide(mag_mid, tot_ms, out=mag_mid)
+        np.clip(center_ratio, f32_zero, f32_one, out=center_ratio)
+        del mag_side, tot_ms
         vocal_center = center_ratio * center_ratio
 
         if mode == "2stem":
-            win_masks = [
-                np.clip(mask_harm * vocal_center * vocal_band, f32_zero, f32_one)
-            ]
+            m_voc = mask_harm * vocal_center
+            m_voc *= vocal_band
+            np.clip(m_voc, f32_zero, f32_one, out=m_voc)
+            win_masks = [m_voc]
         elif mode == "6stem":
             assert guitar_band is not None and piano_band is not None
             w_drums = mask_perc
-            w_bass = mask_harm * bass_band * (f32_half + f32_half * center_ratio)
-            w_vocals = mask_harm * (f32_one - bass_band) * vocal_band * vocal_center
-            rem_harm = np.maximum(
-                f32_zero,
-                mask_harm * (f32_one - bass_band) * (f32_one - vocal_center),
-            )
+            w_bass = mask_harm * bass_band
+            w_bass *= f32_half + f32_half * center_ratio
+            one_minus_bass = f32_one - bass_band
+            w_vocals = mask_harm * one_minus_bass
+            w_vocals *= vocal_band
+            w_vocals *= vocal_center
+            rem_harm = mask_harm * one_minus_bass
+            rem_harm *= f32_one - vocal_center
+            np.maximum(f32_zero, rem_harm, out=rem_harm)
             side_ratio = np.clip(f32_one - center_ratio, f32_zero, f32_one)
-            w_guitar = rem_harm * guitar_band * side_ratio
-            w_piano = rem_harm * piano_band * (f32_one - side_ratio)
-            w_other = np.maximum(
-                f32_zero, f32_one - w_drums - w_bass - w_vocals - w_guitar - w_piano
-            )
-            inv_w_sum = f32_one / (
-                w_drums + w_bass + w_vocals + w_guitar + w_piano + w_other + f32_eps
-            )
-            win_masks = [
-                w_drums * inv_w_sum,
-                w_bass * inv_w_sum,
-                w_vocals * inv_w_sum,
-                w_guitar * inv_w_sum,
-                w_piano * inv_w_sum,
-            ]
+            w_guitar = rem_harm * guitar_band
+            w_guitar *= side_ratio
+            w_piano = rem_harm * piano_band
+            w_piano *= f32_one - side_ratio
+            w_other = f32_one - w_drums
+            w_other -= w_bass
+            w_other -= w_vocals
+            w_other -= w_guitar
+            w_other -= w_piano
+            np.maximum(f32_zero, w_other, out=w_other)
+            w_sum = w_drums + w_bass
+            w_sum += w_vocals
+            w_sum += w_guitar
+            w_sum += w_piano
+            w_sum += w_other
+            w_sum += f32_eps
+            inv_w_sum = np.divide(f32_one, w_sum, out=w_sum)
+            w_drums *= inv_w_sum
+            w_bass *= inv_w_sum
+            w_vocals *= inv_w_sum
+            w_guitar *= inv_w_sum
+            w_piano *= inv_w_sum
+            win_masks = [w_drums, w_bass, w_vocals, w_guitar, w_piano]
         else:
             w_drums = mask_perc
-            w_bass = mask_harm * bass_band * (f32_half + f32_half * center_ratio)
-            w_vocals = mask_harm * (f32_one - bass_band) * vocal_band * vocal_center
-            w_other = np.maximum(f32_zero, f32_one - w_drums - w_bass - w_vocals)
-            inv_w_sum = f32_one / (w_drums + w_bass + w_vocals + w_other + f32_eps)
-            win_masks = [
-                w_drums * inv_w_sum,
-                w_bass * inv_w_sum,
-                w_vocals * inv_w_sum,
-            ]
+            w_bass = mask_harm * bass_band
+            w_bass *= f32_half + f32_half * center_ratio
+            w_vocals = mask_harm * (f32_one - bass_band)
+            w_vocals *= vocal_band
+            w_vocals *= vocal_center
+            w_other = f32_one - w_drums
+            w_other -= w_bass
+            w_other -= w_vocals
+            np.maximum(f32_zero, w_other, out=w_other)
+            w_sum = w_drums + w_bass
+            w_sum += w_vocals
+            w_sum += w_other
+            w_sum += f32_eps
+            inv_w_sum = np.divide(f32_one, w_sum, out=w_sum)
+            w_drums *= inv_w_sum
+            w_bass *= inv_w_sum
+            w_vocals *= inv_w_sum
+            win_masks = [w_drums, w_bass, w_vocals]
 
         win_arrays = _reconstruct_stems_batched_f32_arrays(
-            Z, win_masks, seg_len, fft, hop
+            Z, win_masks, seg_len, fft, hop, _scratch=ola_scratch
         )
         del Z, win_masks
 

@@ -191,7 +191,7 @@ def measure_integrated_lufs_array(
     """Integrated LUFS (ITU-R BS.1770, DeMan) tolerant of short and sub-gate audio."""
     if data.size == 0 or data.shape[-1] == 0:
         return float("-inf")
-    peak = float(np.max(np.abs(data)))
+    peak = max(float(data.max()), float(-data.min()))
     if peak <= 1e-12:
         return float("-inf")
     if meter is None:

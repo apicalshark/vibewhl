@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -554,14 +554,15 @@ class _SessionMonitorMixin(_SessionMixinHost):
                 hint="Pass reference=AudioBuffer/path to compare_ab() or call session.set_reference(...).",
             )
 
-        mix_rep = analyze_audio(mix_buf)
-        ref_rep = analyze_audio(ref_buf)
+        mix_rep = analyze_audio(mix_buf, true_peak_dbtp=0.0)
+        ref_rep = analyze_audio(ref_buf, true_peak_dbtp=0.0)
         mix_lufs = float(mix_rep.integrated_lufs)
         ref_lufs = float(ref_rep.integrated_lufs)
 
         gain_offset_db = 0.0
         matched = False
         ref_matched = ref_buf
+        ref_rep_matched = ref_rep
         if (
             match_loudness
             and np.isfinite(mix_lufs)
@@ -572,8 +573,24 @@ class _SessionMonitorMixin(_SessionMixinHost):
             gain_offset_db = float(np.clip(mix_lufs - ref_lufs, -36.0, 36.0))
             ref_matched = ref_buf.apply_gain_db(gain_offset_db)
             matched = True
+            ref_rep_matched = replace(
+                ref_rep,
+                integrated_lufs=ref_lufs + gain_offset_db,
+                rms_dbfs=(
+                    ref_rep.rms_dbfs + gain_offset_db
+                    if ref_rep.rms_dbfs > -119.5
+                    else ref_rep.rms_dbfs
+                ),
+                third_octave_mean_db=[
+                    (v + gain_offset_db if v > -119.5 else v)
+                    for v in ref_rep.third_octave_mean_db
+                ],
+            )
 
-        comp = compare_to_reference(mix_buf, reference=ref_matched)
+        comp = replace(
+            compare_to_reference(mix_rep, reference=ref_rep_matched),
+            target_label="reference_buffer",
+        )
         return ReferenceABResult(
             mix=mix_buf,
             reference=ref_buf,
