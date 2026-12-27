@@ -45,7 +45,6 @@ _EXPECTED_LIBROSA_NUMBA_IMPORTERS: dict[str, frozenset[str]] = {
     "vibewhl.core.stems": frozenset({"librosa"}),
     "vibewhl.core.transcription": frozenset({"librosa"}),
     "vibewhl.core.warp": frozenset({"librosa"}),
-    "vibewhl.fx._dynamics": frozenset({"numba"}),
     "vibewhl.fx.vocal_dsp": frozenset({"librosa"}),
 }
 
@@ -1220,3 +1219,80 @@ def test_studio_instruments_expressive_render_and_dawproject_roundtrip(
                 tuning=custom_tuning,
                 strict_events=True,
             )
+
+
+def test_track_freeze_field_classification_contract() -> None:
+    """Every Track dataclass field is explicitly classified in TRACK_FREEZE_FIELD_CLASSIFICATION."""
+    import dataclasses
+
+    from vibewhl.assembly._session_freeze import TRACK_FREEZE_FIELD_CLASSIFICATION
+    from vibewhl.assembly._session_models import Track
+
+    valid_categories = frozenset(
+        {"source_only", "pre_fader", "post_strip_live", "internal_state"}
+    )
+    track_fields = {f.name for f in dataclasses.fields(Track)}
+    classified_fields = set(TRACK_FREEZE_FIELD_CLASSIFICATION)
+
+    missing = sorted(track_fields - classified_fields)
+    extra = sorted(classified_fields - track_fields)
+    invalid_vals = {
+        k: v
+        for k, v in TRACK_FREEZE_FIELD_CLASSIFICATION.items()
+        if v not in valid_categories
+    }
+
+    assert not missing, (
+        "Unclassified Track field(s) missing from TRACK_FREEZE_FIELD_CLASSIFICATION: "
+        f"{missing}"
+    )
+    assert not extra, (
+        f"Stale field(s) in TRACK_FREEZE_FIELD_CLASSIFICATION not on Track: {extra}"
+    )
+    assert not invalid_vals, f"Invalid freeze classification categories: {invalid_vals}"
+
+
+def test_dawproject_interchange_field_coverage_contract() -> None:
+    """Every Session, Track, and NoteEvent field has an explicit DAWproject coverage classification (ADR 0025)."""
+    import dataclasses
+
+    from vibewhl.assembly._dawproject_sidecar_v5 import (
+        DAWPROJECT_NOTE_FIELD_COVERAGE,
+        DAWPROJECT_SESSION_FIELD_COVERAGE,
+        DAWPROJECT_TRACK_FIELD_COVERAGE,
+    )
+    from vibewhl.assembly._session_models import Track
+    from vibewhl.assembly.session import Session
+    from vibewhl.theory.events import NoteEvent
+
+    valid_modes = frozenset({"xml", "sidecar", "xml+sidecar", "dropped", "transient"})
+
+    for model_name, actual_fields, manifest in (
+        (
+            "Session",
+            {f.name for f in dataclasses.fields(Session)},
+            DAWPROJECT_SESSION_FIELD_COVERAGE,
+        ),
+        (
+            "Track",
+            {f.name for f in dataclasses.fields(Track)},
+            DAWPROJECT_TRACK_FIELD_COVERAGE,
+        ),
+        (
+            "NoteEvent",
+            set(NoteEvent.model_fields.keys()),
+            DAWPROJECT_NOTE_FIELD_COVERAGE,
+        ),
+    ):
+        missing = sorted(actual_fields - set(manifest))
+        extra = sorted(set(manifest) - actual_fields)
+        invalid = {k: v for k, v in manifest.items() if v not in valid_modes}
+        assert not missing, (
+            f"Unclassified {model_name} field(s) missing from DAWproject coverage manifest: {missing}"
+        )
+        assert not extra, (
+            f"Stale {model_name} field(s) in DAWproject coverage manifest: {extra}"
+        )
+        assert not invalid, (
+            f"Invalid DAWproject coverage modes for {model_name}: {invalid}"
+        )

@@ -29,7 +29,7 @@ def _tone_buffer(
 
 
 def test_freeze_cache_version_is_5() -> None:
-    assert FREEZE_CACHE_VERSION == 6
+    assert FREEZE_CACHE_VERSION == 7
 
 
 def test_serialize_clip_pattern_clip_and_expression_fields() -> None:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import numpy as np
@@ -13,6 +13,48 @@ from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.errors import ParameterValidationError, TypeValidationError
 from vibewhl.core.timeline import NoteEvent, Timeline
 from vibewhl.instruments.sfz import SFZRegion, write_sfz
+
+
+def _validate_autosample_rel_path(
+    out_root_resolved: Path, raw_rel: str, *, parameter: str
+) -> Path:
+    """Validate that a relative autosampler output path stays strictly within ``out_root_resolved``."""
+    if not isinstance(raw_rel, str) or not raw_rel.strip():
+        raise ParameterValidationError(
+            f"{parameter} must be a non-empty relative path.",
+            parameter=parameter,
+            value=raw_rel,
+        )
+    if "\x00" in raw_rel or "\n" in raw_rel or "\r" in raw_rel:
+        raise ParameterValidationError(
+            f"{parameter} contains invalid control characters: {raw_rel!r}",
+            parameter=parameter,
+            value=raw_rel,
+        )
+    norm = raw_rel.replace("\\", "/")
+    win = PureWindowsPath(norm)
+    if PurePosixPath(norm).is_absolute() or win.is_absolute() or bool(win.drive):
+        raise ParameterValidationError(
+            f"{parameter} must be relative to output_dir '{out_root_resolved}', got {raw_rel!r}",
+            parameter=parameter,
+            value=raw_rel,
+        )
+    candidate = out_root_resolved / norm
+    if candidate.is_symlink():
+        raise ParameterValidationError(
+            f"Refusing to write through symlink for {parameter}: {candidate}",
+            parameter=parameter,
+            value=raw_rel,
+        )
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(out_root_resolved):
+        raise ParameterValidationError(
+            f"{parameter} escapes output_dir '{out_root_resolved}': {raw_rel!r}",
+            parameter=parameter,
+            value=raw_rel,
+        )
+    return resolved
+
 
 __all__ = [
     "AutoSampleConfig",
@@ -198,8 +240,25 @@ def auto_sample(
     """Capture any :class:`InstrumentProtocol` across a note/velocity/round-robin grid into WAV + SFZ."""
     cfg = config if config is not None else AutoSampleConfig()
     out_root = Path(output_dir)
+    out_root_resolved = out_root.resolve()
+    safe_prefix = (
+        "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in cfg.name)
+        or "autosampled"
+    )
+    sfz_name = sfz_filename if sfz_filename is not None else f"{safe_prefix}.sfz"
+    if (
+        isinstance(sfz_name, str)
+        and sfz_name.strip()
+        and not sfz_name.lower().endswith(".sfz")
+    ):
+        sfz_name = f"{sfz_name}.sfz"
+    samples_dir = _validate_autosample_rel_path(
+        out_root_resolved, cfg.samples_subdir, parameter="samples_subdir"
+    )
+    sfz_path = _validate_autosample_rel_path(
+        out_root_resolved, sfz_name, parameter="sfz_filename"
+    )
     out_root.mkdir(parents=True, exist_ok=True)
-    samples_dir = out_root / cfg.samples_subdir
     samples_dir.mkdir(parents=True, exist_ok=True)
 
     sampled_notes = list(
@@ -220,10 +279,6 @@ def auto_sample(
 
     regions: list[SFZRegion] = []
     sample_paths: list[Path] = []
-    safe_prefix = (
-        "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in cfg.name)
-        or "autosampled"
-    )
 
     for lokey, hikey, root_note in note_zones:
         for lovel, hivel, sample_vel in vel_zones:
@@ -272,10 +327,6 @@ def auto_sample(
                     )
                 )
 
-    sfz_name = sfz_filename or f"{safe_prefix}.sfz"
-    if not sfz_name.lower().endswith(".sfz"):
-        sfz_name = f"{sfz_name}.sfz"
-    sfz_path = out_root / sfz_name
     write_sfz(
         regions,
         sfz_path,

@@ -597,7 +597,7 @@ def test_freeze_fingerprint_invalidates_on_callable_modulators_and_custom_object
     from vibewhl.core.freeze import FREEZE_CACHE_VERSION, _serialize_value
     from vibewhl.core.modulation import LFO, MacroKnob, MacroRoute
 
-    assert FREEZE_CACHE_VERSION == 6
+    assert FREEZE_CACHE_VERSION == 7
 
     # 1. Callable dataclass (LFO) and callable public-__dict__ object (MacroKnob)
     lfo_a = LFO(waveform="sine", rate_hz=2.0, depth=0.5)
@@ -822,3 +822,134 @@ def test_pre_fader_freeze_preserves_sidechain_only_fx_triggers(tmp_path: Path) -
     )
     with pytest.raises(ParameterValidationError, match="buses cannot be frozen"):
         s_bus.freeze_track("pad", mode="pre_fader")
+
+
+def test_freeze_fingerprint_v7_articulation_overlap_modulators_and_transitive_mod_routes(
+    tmp_path: Path,
+) -> None:
+    """Wave 1 Task 8: FREEZE_CACHE_VERSION=7 covers articulation, overlap_mode, modulators, and mod chains."""
+    from vibewhl.assembly._session_freeze import track_freeze_fingerprint
+    from vibewhl.assembly._session_models import ModulationRoute
+    from vibewhl.core.articulation import ArticulationMap, ArticulationRule
+    from vibewhl.core.freeze import FREEZE_CACHE_VERSION
+    from vibewhl.core.modulation import LFO
+
+    assert FREEZE_CACHE_VERSION == 7
+
+    # 1. Disk-cache invalidation for Track.articulation_map & NoteEvent.articulation
+    cache_dir = tmp_path / "art_cache"
+    note_a = NoteEvent(
+        pitch=60,
+        start_beat=0.0,
+        duration_beats=1.0,
+        velocity=100,
+        articulation="legato",
+    )
+    s1 = Session(bpm=120.0, bars=1.0, cache_dir=cache_dir)
+    inst1 = CountingSineInstrument()
+    s1.add_track(
+        "lead",
+        instrument=inst1,
+        pattern=[note_a],
+        articulation_map=ArticulationMap(
+            rules={"legato": ArticulationRule(name="legato", duration_scale=1.05)}
+        ),
+    )
+    s1.freeze_track("lead")
+    assert inst1.render_calls == 1
+
+    # Same articulation -> disk cache hit
+    s2 = Session(bpm=120.0, bars=1.0, cache_dir=cache_dir)
+    inst2 = CountingSineInstrument()
+    s2.add_track(
+        "lead",
+        instrument=inst2,
+        pattern=[note_a],
+        articulation_map=ArticulationMap(
+            rules={"legato": ArticulationRule(name="legato", duration_scale=1.05)}
+        ),
+    )
+    s2.freeze_track("lead")
+    assert inst2.render_calls == 0
+
+    # Mutate Track.articulation_map -> cache miss
+    s3 = Session(bpm=120.0, bars=1.0, cache_dir=cache_dir)
+    inst3 = CountingSineInstrument()
+    s3.add_track(
+        "lead",
+        instrument=inst3,
+        pattern=[note_a],
+        articulation_map=ArticulationMap(
+            rules={"legato": ArticulationRule(name="legato", duration_scale=0.5)}
+        ),
+    )
+    s3.freeze_track("lead")
+    assert inst3.render_calls == 1
+
+    # Mutate NoteEvent.articulation -> cache miss (via NoteEvent.model_fields)
+    note_b = NoteEvent(
+        pitch=60,
+        start_beat=0.0,
+        duration_beats=1.0,
+        velocity=100,
+        articulation="staccato",
+    )
+    s4 = Session(bpm=120.0, bars=1.0, cache_dir=cache_dir)
+    inst4 = CountingSineInstrument()
+    s4.add_track(
+        "lead",
+        instrument=inst4,
+        pattern=[note_b],
+        articulation_map=ArticulationMap(
+            rules={"legato": ArticulationRule(name="legato", duration_scale=0.5)}
+        ),
+    )
+    s4.freeze_track("lead")
+    assert inst4.render_calls == 1
+
+    # 2. Track.overlap_mode invalidates fingerprint
+    s_ov = Session(bpm=120.0, bars=1.0)
+    s_ov.add_track("t", audio=AudioBuffer.silence(4800), overlap_mode="crossfade")
+    fp_cf = track_freeze_fingerprint(s_ov, s_ov.tracks["t"], "pre_fader")
+    s_ov.tracks["t"].overlap_mode = "sum"
+    fp_sum = track_freeze_fingerprint(s_ov, s_ov.tracks["t"], "pre_fader")
+    assert fp_cf != fp_sum
+
+    # 3. String-referenced session.modulators + multi-hop mod chain + isolation
+    s_mod = Session(bpm=120.0, bars=1.0)
+    s_mod.modulators["lfo_a"] = LFO(waveform="sine", rate_hz=1.0, depth=0.5)
+    s_mod.modulators["lfo_b"] = LFO(waveform="sine", rate_hz=2.0, depth=0.5)
+    s_mod.modulators["lfo_unrelated"] = LFO(waveform="sine", rate_hz=3.0, depth=0.5)
+    s_mod.add_track(
+        "synth",
+        audio=AudioBuffer.silence(4800),
+        fx=FXChain().lowpass(cutoff_hz=1000.0),
+    )
+    # Multi-hop: lfo_a -> mod:lfo_b.depth -> track:synth.fx:0.cutoff_hz
+    s_mod.modulations.append(
+        ModulationRoute(source="lfo_a", target="mod:lfo_b.depth", depth=0.5)
+    )
+    s_mod.modulations.append(
+        ModulationRoute(
+            source="lfo_b", target="track:synth.fx:0.cutoff_hz", depth=500.0
+        )
+    )
+    fp_m1 = track_freeze_fingerprint(s_mod, s_mod.tracks["synth"], "pre_fader")
+
+    # Mutating unrelated modulator leaves fingerprint unchanged
+    s_mod.modulators["lfo_unrelated"].rate_hz = 9.0  # type: ignore[union-attr]
+    fp_m_unrel = track_freeze_fingerprint(s_mod, s_mod.tracks["synth"], "pre_fader")
+    assert fp_m_unrel == fp_m1
+
+    # Mutating upstream lfo_a invalidates synth fingerprint transitively
+    s_mod.modulators["lfo_a"].rate_hz = 4.0  # type: ignore[union-attr]
+    fp_m2 = track_freeze_fingerprint(s_mod, s_mod.tracks["synth"], "pre_fader")
+    assert fp_m2 != fp_m1
+
+    # 4. Cyclic okind=="mod" graph terminates deterministically
+    s_mod.modulations.append(
+        ModulationRoute(source="lfo_b", target="mod:lfo_a.rate_hz", depth=0.25)
+    )
+    fp_cyc1 = track_freeze_fingerprint(s_mod, s_mod.tracks["synth"], "pre_fader")
+    fp_cyc2 = track_freeze_fingerprint(s_mod, s_mod.tracks["synth"], "pre_fader")
+    assert fp_cyc1 == fp_cyc2

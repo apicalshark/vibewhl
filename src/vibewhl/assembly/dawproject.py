@@ -70,8 +70,8 @@ __all__ = [
 DAWPROJECT_VERSION = "1.0"
 _VIBEWHL_SIDECAR_PATH = "vibewhl/extensions.json"
 _VIBEWHL_MEDIA_PREFIX = "vibewhl/media/"
-_VIBEWHL_SIDECAR_SCHEMA_VERSION = 4
-_SUPPORTED_SIDECAR_VERSIONS: tuple[int, ...] = (1, 2, 3, 4)
+_VIBEWHL_SIDECAR_SCHEMA_VERSION = 5
+_SUPPORTED_SIDECAR_VERSIONS: tuple[int, ...] = (1, 2, 3, 4, 5)
 _BAR_BEAT_EPS = 1e-5
 
 # Security limits for untrusted .dawproject ZIP/XML archives
@@ -1413,11 +1413,15 @@ def _build_vibewhl_sidecar_bundle(
             ],
         }
 
+    from vibewhl.assembly._dawproject_sidecar_v5 import (
+        serialize_sidecar_v5_note_articulations,
+        serialize_sidecar_v5_session_fields,
+        serialize_sidecar_v5_track_fields,
+    )
+
     payload: dict[str, Any] = {
         "schema_version": _VIBEWHL_SIDECAR_SCHEMA_VERSION,
-        "session": {
-            "bars": float(session.bars),
-        },
+        "session": serialize_sidecar_v5_session_fields(session, report=report),
         "sections": [
             {
                 "name": str(sec.name),
@@ -1457,13 +1461,8 @@ def _build_vibewhl_sidecar_bundle(
             }
             for marker in session.playlist.key_map.markers
         ],
-        "tracks": {
-            track_name: {
-                "trim_db": float(track.trim_db),
-                "fader_db": float(track.fader_db),
-            }
-            for track_name, track in session.tracks.items()
-        },
+        "tracks": serialize_sidecar_v5_track_fields(session, report=report),
+        "note_articulations": serialize_sidecar_v5_note_articulations(session),
         "buses": {
             bus_name: {
                 "trim_db": float(bus.trim_db),
@@ -2081,6 +2080,10 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
                 raise ParameterValidationError(
                     f"Sidecar 'session.bars' must be > 0, got {bars}."
                 )
+            if bars > _MAX_SESSION_BARS:
+                raise ParameterValidationError(
+                    f"Sidecar 'session.bars' ({bars}) exceeds maximum allowed limit ({_MAX_SESSION_BARS})."
+                )
 
     sections: list[Section] = []
     raw_sections = data.get("sections", [])
@@ -2203,8 +2206,11 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
             parsed[name] = (trim_db, fader_db)
         return parsed
 
+    from vibewhl.assembly._dawproject_sidecar_v5 import parse_sidecar_v5_extensions
+
     tracks = _parse_gain_map(data.get("tracks", {}), "tracks")
     buses = _parse_gain_map(data.get("buses", {}), "buses")
+    v5_parsed = parse_sidecar_v5_extensions(data)
 
     return {
         "schema_version": version,
@@ -2247,6 +2253,7 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
         "mix_snapshots": data.get("mix_snapshots", [])
         if isinstance(data.get("mix_snapshots"), list)
         else [],
+        **v5_parsed,
         **_parse_sidecar_modulations_block(data),
     }
 
@@ -3451,6 +3458,11 @@ def export_dawproject(
                 )
             report.add_converted(f"sidecar:{_VIBEWHL_SIDECAR_PATH}")
         else:
+            from vibewhl.assembly._dawproject_sidecar_v5 import (
+                report_sidecar_v5_dropped_fields,
+            )
+
+            report_sidecar_v5_dropped_fields(session, report)
             if session.modulators or session.modulations:
                 report.add_dropped(
                     "modulations",
@@ -4906,7 +4918,21 @@ def import_dawproject(
                         f"sidecar:markers:{len(session.playlist.markers.markers)}"
                     )
                 if parsed_sidecar["bars"] is not None:
-                    session.bars = float(parsed_sidecar["bars"])
+                    candidate_bars = float(parsed_sidecar["bars"])
+                    if candidate_bars > _MAX_SESSION_BARS:
+                        raise ParameterValidationError(
+                            f"Sidecar session length ({candidate_bars} bars) exceeds maximum "
+                            f"allowed limit ({_MAX_SESSION_BARS} bars)."
+                        )
+                    candidate_samples = session.timeline.bars_to_samples(candidate_bars)
+                    if candidate_samples > effective_max_samples:
+                        raise ParameterValidationError(
+                            f"Sidecar session duration ({candidate_samples} samples / "
+                            f"{candidate_samples / SAMPLE_RATE:.1f}s) exceeds maximum "
+                            f"allowed limit ({effective_max_samples} samples / "
+                            f"{effective_max_samples / SAMPLE_RATE:.1f}s)."
+                        )
+                    session.bars = candidate_bars
                     report.add_converted(f"sidecar:bars:{session.bars:g}")
                 # Restore v2 sidecar extensions (vca_groups, take_lanes, send_options, fx_racks, drum_kit_multi_out)
                 for vca_entry in parsed_sidecar.get("vca_groups", []):
@@ -5480,6 +5506,11 @@ def import_dawproject(
                         report.add_converted(
                             f"sidecar:bus_modulations:{b_name}:{len(r_list)}"
                         )
+                from vibewhl.assembly._dawproject_sidecar_v5 import (
+                    apply_sidecar_v5_extensions,
+                )
+
+                apply_sidecar_v5_extensions(session, parsed_sidecar, report)
                 report.add_converted(f"sidecar:{_VIBEWHL_SIDECAR_PATH}")
 
         # Attach fallback placeholder instrument to tracks with live PatternClip notes

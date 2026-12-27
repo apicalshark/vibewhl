@@ -40,6 +40,47 @@ else:
     _SessionMixinHost = object
 
 
+# Explicit partition of every Track dataclass field for freeze fingerprinting
+# (enforced by tests/test_architecture_contracts.py).
+TRACK_FREEZE_FIELD_CLASSIFICATION: dict[str, str] = {
+    "name": "source_only",
+    "audio": "source_only",
+    "trim_db": "pre_fader",
+    "pan": "post_strip_live",
+    "pan_mode": "post_strip_live",
+    "pan_law": "post_strip_live",
+    "pan_l": "post_strip_live",
+    "pan_r": "post_strip_live",
+    "width": "post_strip_live",
+    "phase_invert": "pre_fader",
+    "offset_samples": "source_only",
+    "delay_ms": "post_strip_live",
+    "fx": "pre_fader",
+    "bus": "post_strip_live",
+    "sends": "post_strip_live",
+    "volume_automation": "post_strip_live",
+    "pan_automation": "post_strip_live",
+    "mute": "post_strip_live",
+    "solo": "post_strip_live",
+    "solo_safe": "post_strip_live",
+    "width_automation": "post_strip_live",
+    "mute_automation": "post_strip_live",
+    "modulations": "source_only",
+    "instrument": "source_only",
+    "clips": "source_only",
+    "follow_chords": "source_only",
+    "follow_key": "source_only",
+    "key_mode": "source_only",
+    "fader_db": "post_strip_live",
+    "midi_fx": "source_only",
+    "articulation_map": "source_only",
+    "tuning": "source_only",
+    "overlap_mode": "source_only",
+    "_playlist": "internal_state",
+    "freeze_state": "internal_state",
+}
+
+
 def timeline_signature(session: Any) -> str:
     """Compute a deterministic SHA-256 signature of session timeline & tuning state."""
     tl = session.timeline
@@ -130,8 +171,38 @@ def track_freeze_fingerprint(
     relevant_categories = (
         {"synth"} if mode == "source_only" else {"synth", "trim_db", "gain_db", "fx"}
     )
+    mod_registry: dict[str, Any] = dict(getattr(session, "modulators", None) or {})
+    mod_by_id: dict[int, str] = {
+        id(mod_obj): mname for mname, mod_obj in mod_registry.items()
+    }
+
+    def _resolve_mod_source(src: Any) -> tuple[str | None, Any]:
+        if isinstance(src, str) and src in mod_registry:
+            return src, mod_registry[src]
+        if id(src) in mod_by_id:
+            return mod_by_id[id(src)], src
+        return None, src
+
+    def _record_trigger_dep(route_obj: Any) -> None:
+        if route_obj.trigger is None:
+            return
+        t_kind, t_val = session._parse_trigger_spec(
+            route_obj.trigger, trigger_tap=route_obj.trigger_tap
+        )
+        if t_kind in ("pre_fx", "post_fx"):
+            trig_name = str(t_val)
+            if trig_name != track.name and trig_name in session.tracks:
+                dep_mode: FreezeMode = (
+                    "pre_fader" if t_kind == "post_fx" else "source_only"
+                )
+                if trigger_track_modes.get(trig_name) != "pre_fader":
+                    trigger_track_modes[trig_name] = dep_mode
+
     relevant_mods: list[dict[str, Any]] = []
     trigger_track_modes: dict[str, FreezeMode] = {}
+    mod_routes_by_target: dict[str, list[tuple[Any, Any]]] = {}
+    seed_mod_names: list[str] = []
+
     for ctx_kind, ctx_owner, route in session._collect_modulation_entries(
         session.timeline
     ):
@@ -145,34 +216,62 @@ def track_freeze_fingerprint(
             )
         except ValueError:
             continue
-        if okind == "track" and owner == track.name and cat in relevant_categories:
-            relevant_mods.append(
-                {
-                    "target": route.target,
-                    "category": cat,
-                    "extra": _serialize_value(extra),
-                    "source": _serialize_value(route.source),
-                    "depth": _serialize_value(route.depth),
-                    "base": _serialize_value(route.base),
-                    "mode": route.mode,
-                    "min_value": _serialize_value(route.min_value),
-                    "max_value": _serialize_value(route.max_value),
-                    "trigger": _serialize_value(route.trigger),
-                    "trigger_tap": route.trigger_tap,
-                }
-            )
-            if route.trigger is not None:
-                t_kind, t_val = session._parse_trigger_spec(
-                    route.trigger, trigger_tap=route.trigger_tap
-                )
-                if t_kind in ("pre_fx", "post_fx"):
-                    trig_name = str(t_val)
-                    if trig_name != track.name and trig_name in session.tracks:
-                        dep_mode: FreezeMode = (
-                            "pre_fader" if t_kind == "post_fx" else "source_only"
-                        )
-                        if trigger_track_modes.get(trig_name) != "pre_fader":
-                            trigger_track_modes[trig_name] = dep_mode
+        if okind == "mod":
+            mod_routes_by_target.setdefault(str(owner), []).append((route, extra))
+        elif okind == "track" and owner == track.name and cat in relevant_categories:
+            src_mod_name, resolved_src = _resolve_mod_source(route.source)
+            mod_entry: dict[str, Any] = {
+                "target": route.target,
+                "category": cat,
+                "extra": _serialize_value(extra),
+                "source": _serialize_value(resolved_src),
+                "depth": _serialize_value(route.depth),
+                "base": _serialize_value(route.base),
+                "mode": route.mode,
+                "min_value": _serialize_value(route.min_value),
+                "max_value": _serialize_value(route.max_value),
+                "trigger": _serialize_value(route.trigger),
+                "trigger_tap": route.trigger_tap,
+            }
+            if src_mod_name is not None:
+                mod_entry["source_name"] = src_mod_name
+                seed_mod_names.append(src_mod_name)
+            relevant_mods.append(mod_entry)
+            _record_trigger_dep(route)
+
+    # Cycle-safe transitive closure over upstream okind == "mod" routes reachable from this track.
+    upstream_modulators: dict[str, Any] = {}
+    upstream_mod_routes: list[dict[str, Any]] = []
+    visited_mods: set[str] = set()
+    queue_mods: list[str] = list(seed_mod_names)
+    while queue_mods:
+        mname = queue_mods.pop(0)
+        if mname in visited_mods:
+            continue
+        visited_mods.add(mname)
+        if mname in mod_registry:
+            upstream_modulators[mname] = _serialize_value(mod_registry[mname])
+        for up_route, up_extra in mod_routes_by_target.get(mname, ()):
+            up_src_name, up_resolved_src = _resolve_mod_source(up_route.source)
+            up_entry: dict[str, Any] = {
+                "target": up_route.target,
+                "target_mod": mname,
+                "param": _serialize_value(up_extra),
+                "source": _serialize_value(up_resolved_src),
+                "depth": _serialize_value(up_route.depth),
+                "base": _serialize_value(up_route.base),
+                "mode": up_route.mode,
+                "min_value": _serialize_value(up_route.min_value),
+                "max_value": _serialize_value(up_route.max_value),
+                "trigger": _serialize_value(up_route.trigger),
+                "trigger_tap": up_route.trigger_tap,
+            }
+            if up_src_name is not None:
+                up_entry["source_name"] = up_src_name
+                if up_src_name not in visited_mods:
+                    queue_mods.append(up_src_name)
+            upstream_mod_routes.append(up_entry)
+            _record_trigger_dep(up_route)
 
     relevant_auto_clips = [
         serialize_clip(c) for c in clips if isinstance(c, AutomationClip)
@@ -198,6 +297,8 @@ def track_freeze_fingerprint(
         "follow_chords": bool(track.follow_chords),
         "follow_key": bool(track.follow_key),
         "key_mode": str(track.key_mode),
+        "articulation_map": _serialize_value(track.articulation_map),
+        "overlap_mode": str(track.overlap_mode),
         "chord_lane": chord_lane,
         "key_map": key_map_markers,
         "muted_sections": muted_sections,
@@ -205,6 +306,8 @@ def track_freeze_fingerprint(
         "clips": source_clips,
         "take_lane": _serialize_value(session.playlist.take_lane_for(track.name)),
         "modulations": relevant_mods,
+        "upstream_modulators": upstream_modulators,
+        "upstream_mod_routes": upstream_mod_routes,
     }
     if mode == "pre_fader":
         sc_sends_payload, sc_dep_modes = serialize_incoming_sidechain_sends(

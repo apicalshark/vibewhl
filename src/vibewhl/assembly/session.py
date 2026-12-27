@@ -155,6 +155,12 @@ class Session(
     _control_room: Any | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    _cue_mixes: dict[str, Any] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _listen_config: Any | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     _reference_audio: Any | None = field(
         default=None, init=False, repr=False, compare=False
     )

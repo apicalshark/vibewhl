@@ -32,7 +32,7 @@ from vibewhl.core.errors import ParameterValidationError
 
 FreezeMode = Literal["source_only", "pre_fader"]
 VALID_FREEZE_MODES: tuple[FreezeMode, ...] = ("source_only", "pre_fader")
-FREEZE_CACHE_VERSION = 6
+FREEZE_CACHE_VERSION = 7
 _MAX_SERIALIZE_DEPTH = 64
 
 
@@ -413,23 +413,42 @@ def serialize_instrument_state(
 _IGNORED_CLIP_FIELDS: dict[str, frozenset[str]] = {}
 
 
+_FALLBACK_NOTE_FIELDS: tuple[tuple[str, Any], ...] = (
+    ("pitch", 0),
+    ("start_beat", 0.0),
+    ("duration_beats", 0.0),
+    ("velocity", 100),
+    ("channel", 0),
+    ("fine_pitch_cents", 0.0),
+    ("pan", 0.0),
+    ("slide", False),
+    ("porta", False),
+    ("chance", 1.0),
+    ("velocity_range", 0),
+    ("mod_x", 0.5),
+    ("mod_y", 0.5),
+    ("expression", None),
+    ("articulation", None),
+)
+
+
 def _serialize_pattern_note(n: Any) -> dict[str, Any]:
-    return {
-        "pitch": int(n.pitch),
-        "start_beat": _serialize_value(n.start_beat),
-        "duration_beats": _serialize_value(n.duration_beats),
-        "velocity": int(n.velocity),
-        "channel": int(getattr(n, "channel", 0)),
-        "fine_pitch_cents": _serialize_value(getattr(n, "fine_pitch_cents", 0.0)),
-        "pan": _serialize_value(getattr(n, "pan", 0.0)),
-        "slide": bool(getattr(n, "slide", False)),
-        "porta": bool(getattr(n, "porta", False)),
-        "chance": _serialize_value(getattr(n, "chance", 1.0)),
-        "velocity_range": int(getattr(n, "velocity_range", 0)),
-        "mod_x": _serialize_value(getattr(n, "mod_x", 0.5)),
-        "mod_y": _serialize_value(getattr(n, "mod_y", 0.5)),
-        "expression": _serialize_value(getattr(n, "expression", None)),
+    model_fields = getattr(type(n), "model_fields", None)
+    if isinstance(model_fields, Mapping):
+        return {
+            field_name: _serialize_value(getattr(n, field_name))
+            for field_name in sorted(model_fields)
+        }
+    out: dict[str, Any] = {
+        field_name: _serialize_value(getattr(n, field_name, default))
+        for field_name, default in _FALLBACK_NOTE_FIELDS
     }
+    raw_dict = getattr(n, "__dict__", None)
+    if isinstance(raw_dict, Mapping):
+        for k in sorted(raw_dict):
+            if not str(k).startswith("_") and k not in out:
+                out[str(k)] = _serialize_value(raw_dict[k])
+    return out
 
 
 def _serialize_pattern_for_freeze(pat: Any) -> dict[str, Any]:

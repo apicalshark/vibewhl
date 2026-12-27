@@ -641,3 +641,55 @@ def test_task16_master_fast_paths_and_invariants() -> None:
     assert abs(analyze_audio(mastered).integrated_lufs - (-14.0)) <= 0.15
     mastered_bus = master_bus(mix, target_lufs=-14.0, ceiling_dbtp=-1.0)
     assert abs(analyze_audio(mastered_bus).integrated_lufs - (-14.0)) <= 0.15
+
+
+def test_multichannel_buffer_finite_readonly_and_gain_hardening(
+    tmp_path: Path,
+) -> None:
+    """Wave 1 Task 11: MultichannelBuffer enforces finite samples, read-only data, and overflow-safe gain."""
+    import soundfile as sf
+
+    from vibewhl.core.errors import ParameterValidationError
+
+    # 1. NaN / +Inf / -Inf rejected in __init__ and from_frames_channels
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        arr = np.zeros((4, 64), dtype=np.float32)
+        arr[0, 10] = bad_val
+        with pytest.raises(ParameterValidationError, match="NaN or Inf"):
+            MultichannelBuffer(arr, layout=ChannelLayout.FOA_AMBIX)
+        with pytest.raises(ParameterValidationError, match="NaN or Inf"):
+            MultichannelBuffer.from_frames_channels(
+                arr.T, layout=ChannelLayout.FOA_AMBIX
+            )
+
+    # 2. Read-only enforcement on .data and .channel()
+    src = np.ones((4, 64), dtype=np.float32) * 0.25
+    buf = MultichannelBuffer(src, layout=ChannelLayout.FOA_AMBIX)
+    assert buf.data.flags.writeable is False
+    with pytest.raises(ValueError, match="read-only"):
+        buf.data[0, 0] = 0.5
+    ch0 = buf.channel(0)
+    assert ch0.flags.writeable is False
+    with pytest.raises(ValueError, match="read-only"):
+        ch0[0] = 0.5
+
+    # 3. apply_gain_db overflow protection & silent/empty preservation
+    with pytest.raises(ParameterValidationError, match="finite"):
+        buf.apply_gain_db(float("nan"))
+    with pytest.raises(ParameterValidationError, match="finite"):
+        buf.apply_gain_db(float("inf"))
+    with pytest.raises(ParameterValidationError, match="overflow|non-finite|NaN"):
+        buf.apply_gain_db(800.0)
+
+    silent = MultichannelBuffer.silence(ChannelLayout.FOA_AMBIX, 64)
+    assert np.all(silent.apply_gain_db(800.0).data == 0.0)
+    empty = MultichannelBuffer.silence(ChannelLayout.FOA_AMBIX, 0)
+    assert empty.apply_gain_db(800.0).num_samples == 0
+
+    # 4. load_wav rejects float32 WAV containing NaN
+    nan_wav = tmp_path / "nan.wav"
+    nan_data = np.zeros((64, 4), dtype=np.float32)
+    nan_data[5, 0] = np.nan
+    sf.write(str(nan_wav), nan_data, SAMPLE_RATE, subtype="FLOAT")
+    with pytest.raises(ParameterValidationError, match="NaN or Inf|non-finite"):
+        MultichannelBuffer.load_wav(nan_wav, layout=ChannelLayout.FOA_AMBIX)

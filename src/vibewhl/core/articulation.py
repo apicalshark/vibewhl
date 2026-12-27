@@ -10,8 +10,13 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
-from vibewhl.core.errors import AssetNotFoundError, ParameterValidationError
+from vibewhl.core.errors import (
+    AssetNotFoundError,
+    ParameterValidationError,
+    TypeValidationError,
+)
 from vibewhl.core.timeline import CCEvent, NoteEvent
 from vibewhl.theory.harmony import note_to_midi
 
@@ -131,6 +136,74 @@ class ArticulationRule:
                 parameter="duration_scale",
                 value=self.duration_scale,
             )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this rule to a deterministic JSON-safe dictionary."""
+        return {
+            "name": str(self.name),
+            "keyswitch": None if self.keyswitch is None else int(self.keyswitch),
+            "keyswitch_velocity": int(self.keyswitch_velocity),
+            "keyswitch_lead_beats": float(self.keyswitch_lead_beats),
+            "keyswitch_duration_beats": float(self.keyswitch_duration_beats),
+            "cc": {str(int(k)): int(v) for k, v in sorted(self.cc.items())},
+            "program": None if self.program is None else int(self.program),
+            "channel": None if self.channel is None else int(self.channel),
+            "velocity_scale": float(self.velocity_scale),
+            "velocity_offset": int(self.velocity_offset),
+            "duration_scale": float(self.duration_scale),
+            "transpose": int(self.transpose),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ArticulationRule:
+        """Reconstruct and validate an :class:`ArticulationRule` from a dictionary."""
+        if not isinstance(data, Mapping):
+            raise TypeValidationError(
+                f"ArticulationRule.from_dict expects a mapping, got {type(data).__name__}."
+            )
+        raw_cc = data.get("cc", {})
+        if not isinstance(raw_cc, Mapping):
+            raise TypeValidationError("ArticulationRule 'cc' must be a mapping.")
+        cc_map: dict[int, int] = {}
+        for k, v in raw_cc.items():
+            if isinstance(v, bool) or not isinstance(v, int):
+                raise TypeValidationError(
+                    f"ArticulationRule.cc[{k!r}] must be an integer."
+                )
+            try:
+                cc_num = int(k)
+            except (TypeError, ValueError) as exc:
+                raise ParameterValidationError(
+                    f"ArticulationRule.cc key must be an integer, got {k!r}",
+                    parameter="cc",
+                    value=k,
+                ) from exc
+            cc_map[cc_num] = v
+
+        def _opt_int(field_name: str) -> int | None:
+            val = data.get(field_name)
+            if val is None:
+                return None
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise TypeValidationError(
+                    f"ArticulationRule.{field_name} must be an integer or None."
+                )
+            return val
+
+        return cls(
+            name=str(data.get("name", "")),
+            keyswitch=_opt_int("keyswitch"),
+            keyswitch_velocity=int(data.get("keyswitch_velocity", 100)),
+            keyswitch_lead_beats=float(data.get("keyswitch_lead_beats", 0.01)),
+            keyswitch_duration_beats=float(data.get("keyswitch_duration_beats", 0.05)),
+            cc=cc_map,
+            program=_opt_int("program"),
+            channel=_opt_int("channel"),
+            velocity_scale=float(data.get("velocity_scale", 1.0)),
+            velocity_offset=int(data.get("velocity_offset", 0)),
+            duration_scale=float(data.get("duration_scale", 1.0)),
+            transpose=int(data.get("transpose", 0)),
+        )
 
 
 @dataclass
@@ -341,3 +414,43 @@ class ArticulationMap:
                 kw.setdefault("name", str(k))
                 rules[str(k).strip().lower()] = ArticulationRule(**kw)  # type: ignore[arg-type]
         return cls(name=name, rules=rules, default_articulation=default_articulation)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this articulation map to a deterministic JSON-safe dictionary."""
+        return {
+            "name": str(self.name),
+            "default_articulation": self.default_articulation,
+            "rules": {k: rule.to_dict() for k, rule in sorted(self.rules.items())},
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ArticulationMap:
+        """Reconstruct and validate an :class:`ArticulationMap` from a dictionary."""
+        if not isinstance(data, Mapping):
+            raise TypeValidationError(
+                f"ArticulationMap.from_dict expects a mapping, got {type(data).__name__}."
+            )
+        name = data.get("name", "default")
+        if not isinstance(name, str):
+            raise TypeValidationError("ArticulationMap.name must be a string.")
+        default_art = data.get("default_articulation")
+        if default_art is not None and not isinstance(default_art, str):
+            raise TypeValidationError(
+                "ArticulationMap.default_articulation must be a string or None."
+            )
+        raw_rules = data.get("rules", {})
+        if not isinstance(raw_rules, Mapping):
+            raise TypeValidationError("ArticulationMap.rules must be a mapping.")
+        rules: dict[str, ArticulationRule] = {}
+        for k, raw_rule in raw_rules.items():
+            if isinstance(raw_rule, ArticulationRule):
+                rules[str(k).strip().lower()] = raw_rule
+            elif isinstance(raw_rule, Mapping):
+                rule_dict = dict(raw_rule)
+                rule_dict.setdefault("name", str(k))
+                rules[str(k).strip().lower()] = ArticulationRule.from_dict(rule_dict)
+            else:
+                raise TypeValidationError(
+                    f"ArticulationMap.rules[{k!r}] must be a mapping."
+                )
+        return cls(name=name, rules=rules, default_articulation=default_art)

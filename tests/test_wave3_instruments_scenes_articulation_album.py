@@ -552,3 +552,63 @@ def test_cli_master_album_dry_run_and_execute(tmp_path: Path) -> None:
     assert len(rep["tracks"]) == 2
     assert Path(rep["cue_path"]).is_file()
     assert Path(rep["ddp_dir"]).is_dir()
+
+
+def test_autosample_and_sfz_export_reject_path_traversal_and_symlinks(
+    tmp_path: Path,
+) -> None:
+    """Wave 1 Task 3: auto_sample and SFZInstrument.export_sfz enforce output containment."""
+    from vibewhl.core.errors import ParameterValidationError
+
+    synth = _SimpleToneSynth()
+    out_dir = tmp_path / "sfz_out"
+    out_dir.mkdir()
+
+    # 1. auto_sample rejects escaping samples_subdir
+    for bad_subdir in ("../escape_samples", str(tmp_path / "abs_samples"), r"..\win"):
+        cfg = AutoSampleConfig(
+            low_note=60,
+            high_note=60,
+            velocity_layers=(100,),
+            note_duration_s=0.05,
+            tail_s=0.02,
+            samples_subdir=bad_subdir,
+        )
+        with pytest.raises(ParameterValidationError):
+            auto_sample(synth, out_dir, config=cfg)
+
+    # 2. auto_sample rejects escaping sfz_filename
+    for bad_sfz in ("../escape.sfz", str(tmp_path / "abs.sfz"), r"..\escape.sfz"):
+        cfg = AutoSampleConfig(
+            low_note=60,
+            high_note=60,
+            velocity_layers=(100,),
+            note_duration_s=0.05,
+            tail_s=0.02,
+        )
+        with pytest.raises(ParameterValidationError):
+            auto_sample(synth, out_dir, config=cfg, sfz_filename=bad_sfz)
+
+    assert not (tmp_path / "escape_samples").exists()
+    assert not (tmp_path / "escape.sfz").exists()
+
+    # 3. SFZInstrument.export_sfz rejects escaping samples_dir
+    sample_wav = tmp_path / "tone.wav"
+    _make_sine(440.0, 0.05).save_wav(sample_wav)
+    inst = SFZInstrument.from_regions(
+        [SFZRegion(sample=str(sample_wav), lokey=60, hikey=60, pitch_keycenter=60)]
+    )
+    export_target = tmp_path / "sfz_export" / "inst.sfz"
+    for bad_sdir in ("../escape_dir", str(tmp_path / "abs_dir"), r"..\win_dir"):
+        with pytest.raises(ParameterValidationError):
+            inst.export_sfz(export_target, samples_dir=bad_sdir, copy_samples=True)
+    assert not (tmp_path / "escape_dir").exists()
+
+    # 4. SFZInstrument.export_sfz rejects symlinked sample source
+    sym_wav = tmp_path / "sym_tone.wav"
+    sym_wav.symlink_to(sample_wav)
+    sym_inst = SFZInstrument.from_regions(
+        [SFZRegion(sample=str(sym_wav), lokey=60, hikey=60, pitch_keycenter=60)]
+    )
+    with pytest.raises(ParameterValidationError, match="(?i)symlink"):
+        sym_inst.export_sfz(tmp_path / "sfz_export_sym" / "inst.sfz", copy_samples=True)

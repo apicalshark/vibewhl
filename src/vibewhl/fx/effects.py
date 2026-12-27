@@ -253,9 +253,6 @@ def tremolo(
     return AudioBuffer(out.astype(np.float32))
 
 
-_JIT_KERNEL_CACHE: dict[str, object] = {}
-
-
 def _flanger_feedback_kernel(x_in, dly, fb_val, buf_size):
     n = x_in.shape[1]
     y = np.empty((2, n), dtype=np.float64)

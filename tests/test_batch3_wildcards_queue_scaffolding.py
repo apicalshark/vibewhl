@@ -456,3 +456,109 @@ class TestTask43ScaffoldingAndGenreTemplates:
         )
         assert res_ok.exit_code == 0, res_ok.output
         assert (out_ok / "assets" / "demo_media" / "sub" / "clip.wav").is_file()
+
+    def test_scaffold_from_source_rejects_symlinks_across_all_source_types(
+        self, tmp_path: Path
+    ) -> None:
+        """Wave 1 Task 1: scaffold_from_source rejects symlinked sources and stem entries."""
+        from vibewhl.cli_templates import scaffold_from_source
+        from vibewhl.core.errors import ParameterValidationError
+
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        secret_wav = outside / "secret.wav"
+        _tone(0.1).save_wav(secret_wav)
+
+        # 1. Symlinked stem file inside stem directory
+        stems_sym_file = tmp_path / "stems_sym_file"
+        stems_sym_file.mkdir()
+        (stems_sym_file / "kick.wav").symlink_to(secret_wav)
+        out_1 = tmp_path / "out_sym_file"
+        with pytest.raises(ParameterValidationError, match="Symlink"):
+            scaffold_from_source(stems_sym_file, out_1)
+        assert not (out_1 / "assets").exists()
+
+        # 2. Broken symlink inside stem directory (even non-audio extension)
+        stems_broken = tmp_path / "stems_broken"
+        stems_broken.mkdir()
+        _tone(0.1).save_wav(stems_broken / "good.wav")
+        (stems_broken / "dangling.wav").symlink_to(tmp_path / "missing_target.wav")
+        out_2 = tmp_path / "out_broken"
+        with pytest.raises(ParameterValidationError, match="Symlink"):
+            scaffold_from_source(stems_broken, out_2)
+        assert not (out_2 / "assets").exists()
+
+        # 3. Symlinked stem directory itself (both API and CLI)
+        real_stems = tmp_path / "real_stems"
+        real_stems.mkdir()
+        _tone(0.1).save_wav(real_stems / "bass.wav")
+        sym_stems = tmp_path / "sym_stems"
+        sym_stems.symlink_to(real_stems)
+        out_3 = tmp_path / "out_sym_dir"
+        with pytest.raises(ParameterValidationError, match="Symlink"):
+            scaffold_from_source(sym_stems, out_3)
+        res_cli = runner.invoke(
+            app, ["init", str(tmp_path / "cli_sym_dir"), "--from", str(sym_stems)]
+        )
+        assert res_cli.exit_code != 0
+
+        # 4. Symlinked single-file source (.mid)
+        real_mid = tmp_path / "real.mid"
+        export_midi(
+            {"lead": [NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0)]},
+            real_mid,
+            bpm=120.0,
+        )
+        sym_mid = tmp_path / "sym.mid"
+        sym_mid.symlink_to(real_mid)
+        with pytest.raises(ParameterValidationError, match="Symlink"):
+            scaffold_from_source(sym_mid, tmp_path / "out_sym_mid")
+
+        # 5. Valid regular stem directory still succeeds
+        out_ok = tmp_path / "out_valid_stems"
+        info = scaffold_from_source(real_stems, out_ok)
+        assert (out_ok / "assets" / "bass.wav").is_file()
+        assert Path(info["script_path"]).is_file()
+
+    def test_scaffold_rejects_filename_path_traversal(self, tmp_path: Path) -> None:
+        """Wave 1 Task 6: scaffold_session & scaffold_from_source reject escaping filenames."""
+        from vibewhl.cli_templates import scaffold_from_source, scaffold_session
+        from vibewhl.core.errors import ParameterValidationError
+
+        midi_path = tmp_path / "src.mid"
+        export_midi(
+            {"lead": [NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0)]},
+            midi_path,
+            bpm=120.0,
+        )
+
+        bad_names = [
+            "../escaped.py",
+            str(tmp_path / "abs_escaped.py"),
+            "sub/song.py",
+            r"sub\song.py",
+            "song\x00.py",
+            "",
+            ".",
+            "..",
+        ]
+        proj = tmp_path / "proj"
+        for bad in bad_names:
+            with pytest.raises(ParameterValidationError):
+                scaffold_session(proj, template="house", filename=bad)
+            with pytest.raises(ParameterValidationError):
+                scaffold_from_source(midi_path, proj, filename=bad)
+
+        assert not (tmp_path / "escaped.py").exists()
+        assert not (tmp_path / "abs_escaped.py").exists()
+
+        # Symlink target at destination script path is also rejected
+        proj.mkdir(parents=True, exist_ok=True)
+        outside_target = tmp_path / "outside_script.py"
+        outside_target.write_text("# original\n", encoding="utf-8")
+        (proj / "song.py").symlink_to(outside_target)
+        with pytest.raises(ParameterValidationError, match="symlink"):
+            scaffold_session(proj, template="house", filename="song.py", force=True)
+        with pytest.raises(ParameterValidationError, match="symlink"):
+            scaffold_from_source(midi_path, proj, filename="song.py", force=True)
+        assert outside_target.read_text(encoding="utf-8") == "# original\n"

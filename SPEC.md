@@ -92,7 +92,7 @@ vibewhl/
 │   │   ├── stems.py                # Stem separation engine & pluggable backend registry (`separate_stems`, `register_stem_backend`)
 │   │   ├── transcription.py        # Canonical `audio_to_midi()` (melody/drums/harmony) and `extract_groove_from_audio()`
 │   │   ├── stream.py               # Constant-memory `AudioStreamReader` / `AudioStreamWriter` (`soxr.ResampleStream`, opt-in `allow_ffmpeg=False`)
-│   │   ├── freeze.py               # Deterministic Track Freeze serialization primitives & content-addressed disk cache (`FREEZE_CACHE_VERSION = 6`)
+│   │   ├── freeze.py               # Deterministic Track Freeze serialization primitives & content-addressed disk cache (`FREEZE_CACHE_VERSION = 7`)
 │   │   ├── warp.py                 # Elastic audio `WarpMarker`, `apply_warp_markers`, `time_stretch_buffer`, `pitch_shift_buffer`
 │   │   ├── score_io.py             # Pure-Python MusicXML, ABC, LilyPond & MuseScore import/export (`ScoreData`, `import_score`, `export_score`)
 │   │   ├── timeline_interchange.py # Pure-Python timeline cue interchange (`TimelineCue`, CSV, CMX3600 EDL, FCPXML, SRT, WebVTT)

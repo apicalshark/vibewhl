@@ -3,35 +3,11 @@
 from __future__ import annotations
 
 import math
-import threading
-from typing import Any
 
 import numpy as np
 
+from vibewhl.core._denormal import _get_jit_kernel
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-
-_JIT_LOCK = threading.Lock()
-_JIT_KERNEL_CACHE: dict[str, Any] = {}
-
-
-def _get_jit_kernel(fn: Any) -> Any:
-    """Lazily compile a module-level dynamics kernel once with Numba, or fall back to Python."""
-    key = fn.__qualname__
-    cached = _JIT_KERNEL_CACHE.get(key)
-    if cached is not None:
-        return cached
-    with _JIT_LOCK:
-        cached = _JIT_KERNEL_CACHE.get(key)
-        if cached is not None:
-            return cached
-        try:
-            from numba import njit
-        except ImportError:  # pragma: no cover - optional JIT fallback
-            _JIT_KERNEL_CACHE[key] = fn
-            return fn
-        compiled = njit(cache=True)(fn)
-        _JIT_KERNEL_CACHE[key] = compiled
-        return compiled
 
 
 def _compressor_kernel(
