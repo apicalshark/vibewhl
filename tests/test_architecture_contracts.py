@@ -1221,6 +1221,7 @@ def test_studio_instruments_expressive_render_and_dawproject_roundtrip(
             )
 
 
+@pytest.mark.runtime
 def test_track_freeze_field_classification_contract() -> None:
     """Every Track dataclass field is explicitly classified in TRACK_FREEZE_FIELD_CLASSIFICATION."""
     import dataclasses
@@ -1252,6 +1253,7 @@ def test_track_freeze_field_classification_contract() -> None:
     assert not invalid_vals, f"Invalid freeze classification categories: {invalid_vals}"
 
 
+@pytest.mark.runtime
 def test_dawproject_interchange_field_coverage_contract() -> None:
     """Every Session, Track, and NoteEvent field has an explicit DAWproject coverage classification (ADR 0025)."""
     import dataclasses

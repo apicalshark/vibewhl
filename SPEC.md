@@ -219,6 +219,7 @@ vibewhl/
 │       ├── track_template.py       # Reusable `TrackTemplate` capture/instantiation schema
 │       ├── album.py                # Album mastering & montage sequencer (`AlbumMontage`, `AlbumTrack`, `AlbumMasterReport`, DDP 2.00 + CUE export)
 │       ├── _catalog_choices.py     # Canonical enum choices and metadata tables for cataloged instruments and effects
+│       ├── _dawproject_sidecar_v5.py  # DAWproject sidecar v5 serialization, restoration, drop reporting, and ADR 0025 field-coverage manifests
 │       ├── _hooks.py               # Typed hook storage breaking `assembly.session` <-> `assembly.dawproject` cycle
 │       ├── _parallel_render.py     # Unified parallel rendering engine (`RenderTask`, `render_tasks_parallel`, `resolve_render_workers`, BLAS guard, Faust main-thread serialization, spawn SF2 pool)
 │       ├── _render_plan.py         # Pure-Python `RenderPlan` preflight planner & `MixVariant` descriptors
@@ -226,7 +227,7 @@ vibewhl/
 │       ├── _session_monitor.py     # Control Room monitoring (`ControlRoomConfig`, `set_control_room`, `set_reference`, `ReferenceABResult`)
 │       ├── _session_multiout.py    # Per-pad DrumKit and per-layer InstrumentRack multi-out routing (`render_live_multiout_stems`, `route_live_multiout_stems`, `validate_multiout_tracks`)
 │       ├── _session_scene.py       # Scene matrix session application & track articulation post-processing (`apply_scene_matrix_to_session`, `apply_track_midi_post`)
-│       └── _session_{buses,export,freeze,freeze_sidechain,inspect,inspect_text,inspect_views,mix_graph,mix_helpers,mix_waves,mod_routes,models,modulation,pdc,preview,preview_window,render,render_export,ripple,routing,sections,snapshots,strips,targets,tracks,typing,validation,validation_helpers,variants}.py  # Modular Session mixin decomposition (29 additional internal modules; dual-pan `PanMode`, `VCAGroup`, `MixLinkGroup`, `MixSnapshot`, `MixVariant`, forward PDC)
+│       └── _session_{buses,export,freeze,freeze_fingerprint,freeze_sidechain,inspect,inspect_text,inspect_views,mix_graph,mix_helpers,mix_waves,mod_routes,models,modulation,pdc,preview,preview_window,render,render_export,ripple,routing,sections,snapshots,strips,targets,tracks,typing,validation,validation_helpers,variants}.py  # Modular Session mixin decomposition (30 additional internal modules; dual-pan `PanMode`, `VCAGroup`, `MixLinkGroup`, `MixSnapshot`, `MixVariant`, forward PDC)
 └── tests/
     ├── test_core_fx.py
     ├── test_instruments.py
