@@ -60,6 +60,10 @@ if TYPE_CHECKING:
         replace_session_drums,
         separate_session_stems,
     )
+    from vibewhl.assembly.otio import (
+        export_otio,
+        import_otio,
+    )
     from vibewhl.assembly.presets import (
         build_effect_rack_from_preset,
         build_fx_chain_from_preset,
@@ -202,6 +206,8 @@ _LAZY_IMPORTS: dict[str, str] = {
     "effect_catalog": "vibewhl.assembly.catalog",
     "export_catalog": "vibewhl.assembly.catalog",
     "export_dawproject": "vibewhl.assembly.dawproject",
+    "export_otio": "vibewhl.assembly.otio",
+    "import_otio": "vibewhl.assembly.otio",
     "export_rpp": "vibewhl.assembly.rpp",
     "get_aquanode_palette": "vibewhl.assembly.aquanode_palettes",
     "get_catalog_registry": "vibewhl.assembly.catalog",
@@ -275,11 +281,13 @@ __all__ = [
     "effect_catalog",
     "export_catalog",
     "export_dawproject",
+    "export_otio",
     "export_rpp",
     "get_aquanode_palette",
     "get_catalog_registry",
     "get_instrument_registry",
     "import_dawproject",
+    "import_otio",
     "import_rpp",
     "instrument_catalog",
     "list_aquanode_palettes",

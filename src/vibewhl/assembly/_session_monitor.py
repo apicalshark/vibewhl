@@ -338,7 +338,9 @@ class _SessionMonitorMixin(_SessionMixinHost):
             ):
                 out = downmix_surround_to_stereo(out)
             else:
-                out = out.to_stereo()
+                ch_l = out.channel(0)
+                ch_r = out.channel(1 if out.num_channels > 1 else 0)
+                out = AudioBuffer(np.vstack([ch_l, ch_r]))
             if fold == "mono":
                 m = (0.5 * (out.data[0] + out.data[1])).astype(np.float32)
                 out = AudioBuffer(np.vstack([m, m]))
@@ -702,4 +704,52 @@ class _SessionMonitorMixin(_SessionMixinHost):
             gain_offset_db=round(gain_offset_db, 3),
             loudness_matched=matched,
             comparison=comp,
+        )
+
+    def null_test(
+        self,
+        mix: AudioBuffer | None = None,
+        *,
+        reference: AudioBuffer | str | Path | None = None,
+        align: bool = False,
+        max_shift_ms: float = 20.0,
+        polarity_check: bool = True,
+        sub_sample: bool = True,
+        gain_match: Literal["none", "rms", "lufs"] = "none",
+        residual_out: str | Path | None = None,
+        **render_kwargs: Any,
+    ) -> Any:
+        """Run a null test between ``mix`` (or rendered session) and ``reference``."""
+        from vibewhl.core._null_test import null_test as _core_null_test
+
+        if mix is not None:
+            mix_buf = mix
+        else:
+            prev = self.render_preview(**render_kwargs)
+            mix_buf = prev.audio if hasattr(prev, "audio") else prev
+        ref_buf: AudioBuffer | None
+        if reference is not None:
+            ref_buf = (
+                reference
+                if isinstance(reference, AudioBuffer)
+                else AudioBuffer.load_wav(reference)
+            )
+        else:
+            ref_buf = self.reference_audio
+        if ref_buf is None:
+            raise ParameterValidationError(
+                "No reference audio provided. Pass reference=... or call session.set_reference(...).",
+                parameter="reference",
+                value=None,
+                hint="Pass reference=AudioBuffer/path to null_test() or call session.set_reference(...).",
+            )
+        return _core_null_test(
+            mix_buf,
+            ref_buf,
+            align=align,
+            max_shift_ms=max_shift_ms,
+            polarity_check=polarity_check,
+            sub_sample=sub_sample,
+            gain_match=gain_match,
+            residual_out=residual_out,
         )

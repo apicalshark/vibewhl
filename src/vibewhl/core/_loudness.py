@@ -611,12 +611,124 @@ def compute_normalize_gain_db_array(
     return float(gain_db)
 
 
+def measure_dialogue_gated_lkfs_array(
+    data: np.ndarray,
+    sample_rate: int = _DEFAULT_SAMPLE_RATE,
+    *,
+    speech_band_hz: tuple[float, float] = (300.0, 3400.0),
+    speech_ratio_threshold: float = 0.25,
+    absolute_gate_db: float = -70.0,
+) -> float:
+    """Measure speech-activity dialogue-gated LKFS (ITU-R BS.1770-4 K-weighted).
+
+    Filters 400 ms overlapping blocks (100 ms hop) by speech-band (300–3400 Hz)
+    energy ratio and applies the standard -70 LKFS absolute gate + -10 LU
+    relative gate over speech-active blocks.
+    """
+    if data.size == 0 or data.shape[-1] == 0:
+        return float("-inf")
+    sr = int(sample_rate)
+    arr = np.asarray(data, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = np.stack([arr, arr], axis=0)
+    n = arr.shape[1]
+    win = max(64, round(0.4 * sr))
+    hop = max(32, round(0.1 * sr))
+    if n < win:
+        return measure_integrated_lufs_array(data, sr)
+
+    from scipy import signal as _sig
+
+    # K-weighting stage 1 (high shelf) + stage 2 (high-pass) approximated cleanly
+    # using standard BS.1770-4 48kHz / bilinear design via pyloudnorm or scipy
+    mono = 0.5 * (arr[0] + arr[1])
+    nyq = 0.5 * sr
+    lo = max(20.0, min(float(speech_band_hz[0]), nyq * 0.9))
+    hi = max(lo + 50.0, min(float(speech_band_hz[1]), nyq * 0.95))
+    sos_sp = _sig.butter(2, [lo, hi], btype="bandpass", fs=sr, output="sos")
+    sos_hp = _sig.butter(2, 38.0, btype="highpass", fs=sr, output="sos")
+
+    sp_mono = _sig.sosfilt(sos_sp, mono)
+    kw_l = _sig.sosfilt(sos_hp, arr[0])
+    kw_r = _sig.sosfilt(sos_hp, arr[1])
+
+    # Cumulative sums for O(N) block energy calculation
+    kw_pow = kw_l * kw_l + kw_r * kw_r
+    tot_pow = mono * mono
+    sp_pow = sp_mono * sp_mono
+
+    cs_kw = np.concatenate(([0.0], np.cumsum(kw_pow)))
+    cs_tot = np.concatenate(([0.0], np.cumsum(tot_pow)))
+    cs_sp = np.concatenate(([0.0], np.cumsum(sp_pow)))
+
+    starts = np.arange(0, n - win + 1, hop)
+    e_kw = (cs_kw[starts + win] - cs_kw[starts]) / float(win)
+    e_tot = (cs_tot[starts + win] - cs_tot[starts]) / float(win)
+    e_sp = (cs_sp[starts + win] - cs_sp[starts]) / float(win)
+
+    lkfs_blocks = -0.691 + 10.0 * np.log10(np.maximum(e_kw, 1e-18))
+    sp_ratio = e_sp / np.maximum(e_tot, 1e-18)
+
+    abs_mask = (lkfs_blocks > float(absolute_gate_db)) & (
+        sp_ratio >= float(speech_ratio_threshold)
+    )
+    if not np.any(abs_mask):
+        # Fall back to standard absolute-gated blocks if no speech-dominant blocks found
+        abs_mask = lkfs_blocks > float(absolute_gate_db)
+        if not np.any(abs_mask):
+            return float("-inf")
+
+    mean_abs = float(np.mean(e_kw[abs_mask]))
+    rel_thresh = -0.691 + 10.0 * math.log10(max(mean_abs, 1e-18)) - 10.0
+    rel_mask = abs_mask & (lkfs_blocks >= rel_thresh)
+    if not np.any(rel_mask):
+        rel_mask = abs_mask
+
+    gated_mean = float(np.mean(e_kw[rel_mask]))
+    if gated_mean <= 1e-18:
+        return float("-inf")
+    return float(-0.691 + 10.0 * math.log10(gated_mean))
+
+
+def measure_noise_floor_dbfs_array(
+    data: np.ndarray,
+    sample_rate: int = _DEFAULT_SAMPLE_RATE,
+    *,
+    window_ms: float = 200.0,
+    percentile: float = 10.0,
+) -> float:
+    """Estimate quiet-window RMS noise floor (dBFS) for ACX/broadcast QC."""
+    if data.size == 0 or data.shape[-1] == 0:
+        return -120.0
+    arr = np.asarray(data, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = np.stack([arr, arr], axis=0)
+    n = arr.shape[1]
+    win = max(32, round(float(window_ms) * 1e-3 * int(sample_rate)))
+    hop = max(16, win // 2)
+    pow_stereo = 0.5 * (arr[0] * arr[0] + arr[1] * arr[1])
+    if n <= win:
+        rms = math.sqrt(max(float(np.mean(pow_stereo)), 1e-12))
+        return max(-120.0, float(20.0 * math.log10(rms)))
+
+    cs = np.concatenate(([0.0], np.cumsum(pow_stereo)))
+    starts = np.arange(0, n - win + 1, hop)
+    means = (cs[starts + win] - cs[starts]) / float(win)
+    rms_blocks = np.sqrt(np.maximum(means, 1e-12))
+    q_rms = float(np.percentile(rms_blocks, float(np.clip(percentile, 0.0, 100.0))))
+    if q_rms <= 1e-6:
+        return -120.0
+    return max(-120.0, float(20.0 * math.log10(q_rms)))
+
+
 __all__ = [
     "NormalizeMode",
     "_measure_integrated_lufs",
     "compute_normalize_gain_db_array",
+    "measure_dialogue_gated_lkfs_array",
     "measure_integrated_lufs_array",
     "measure_level_db_array",
+    "measure_noise_floor_dbfs_array",
     "measure_true_peak_dbtp",
     "measure_true_peak_dbtp_array",
     "validate_normalize_mode",

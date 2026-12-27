@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import math
 import re
 import xml.etree.ElementTree as ET
@@ -16,7 +17,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from vibewhl.core._archive_security import parse_xml_bytes_safe
 from vibewhl.core.errors import (
@@ -39,21 +40,24 @@ __all__ = [
     "format_cues_csv",
     "format_cues_edl",
     "format_cues_fcpxml",
+    "format_cues_otio",
     "format_cues_srt",
     "format_cues_vtt",
     "import_timeline_cues",
     "parse_cues_csv",
     "parse_cues_edl",
     "parse_cues_fcpxml",
+    "parse_cues_otio",
     "parse_cues_srt",
     "parse_cues_vtt",
 ]
 
-TimelineCueFormat = Literal["csv", "edl", "fcpxml", "srt", "vtt"]
+TimelineCueFormat = Literal["csv", "edl", "fcpxml", "otio", "srt", "vtt"]
 TIMELINE_CUE_FORMATS: tuple[TimelineCueFormat, ...] = (
     "csv",
     "edl",
     "fcpxml",
+    "otio",
     "srt",
     "vtt",
 )
@@ -63,10 +67,13 @@ _EXT_TO_FORMAT: dict[str, TimelineCueFormat] = {
     ".edl": "edl",
     ".fcpxml": "fcpxml",
     ".xml": "fcpxml",
+    ".otio": "otio",
     ".srt": "srt",
     ".vtt": "vtt",
     ".webvtt": "vtt",
 }
+
+_MAX_OTIO_DEPTH = 64
 
 _MAX_TIMELINE_XML_BYTES = 16 * 1024 * 1024
 _MAX_TIMELINE_TEXT_BYTES = 16 * 1024 * 1024
@@ -802,6 +809,223 @@ def parse_cues_vtt(
 
 
 # ---------------------------------------------------------------------------
+# OpenTimelineIO (.otio) Cue Formatter & Parser
+# ---------------------------------------------------------------------------
+
+
+def _otio_check_depth(obj: Any, *, max_depth: int = _MAX_OTIO_DEPTH) -> None:
+    stack: list[tuple[Any, int]] = [(obj, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            raise ParameterValidationError(
+                f"OTIO JSON nesting depth exceeds maximum allowed ({max_depth}).",
+                parameter="raw",
+            )
+        if isinstance(cur, dict):
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append((v, depth + 1))
+        elif isinstance(cur, list):
+            for item in cur:
+                if isinstance(item, (dict, list)):
+                    stack.append((item, depth + 1))
+
+
+def _otio_rational_time(seconds: float, fps: float) -> dict[str, Any]:
+    frac_rate = Fraction(fps).limit_denominator(1001)
+    frac_val = Fraction(seconds).limit_denominator(1000000) * frac_rate
+    return {
+        "OTIO_SCHEMA": "RationalTime.1",
+        "rate": float(frac_rate),
+        "value": float(frac_val),
+    }
+
+
+def _otio_parse_rational_seconds(rt: Any, default_fps: float = 24.0) -> float:
+    if not isinstance(rt, dict):
+        return 0.0
+    val = rt.get("value", 0.0)
+    rate = rt.get("rate", default_fps)
+    try:
+        v_frac = Fraction(float(val)).limit_denominator(1000000)
+        r_frac = Fraction(float(rate)).limit_denominator(1000000)
+        if r_frac <= 0:
+            return 0.0
+        return float(v_frac / r_frac)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return 0.0
+
+
+def format_cues_otio(
+    cues: Sequence[TimelineCue],
+    *,
+    fps: float = 24.0,
+    title: str = "vibewhl",
+    report: InterchangeReport | None = None,
+) -> str:
+    """Serialize ``TimelineCue`` items into a pure-Python OpenTimelineIO ``.otio`` JSON string."""
+    if not math.isfinite(fps) or fps <= 0.0:
+        raise ParameterValidationError(
+            f"fps must be finite and > 0, got {fps}", parameter="fps", value=fps
+        )
+    active_report = (
+        report
+        if report is not None
+        else InterchangeReport(format="otio", direction="export")
+    )
+    markers_json: list[dict[str, Any]] = []
+    for cue in sorted(cues, key=lambda c: c.start_seconds):
+        dur_s = (
+            max(0.0, cue.end_seconds - cue.start_seconds)
+            if cue.end_seconds is not None
+            else 0.0
+        )
+        markers_json.append(
+            {
+                "OTIO_SCHEMA": "Marker.2",
+                "name": cue.label,
+                "color": (cue.color or "GREEN").upper(),
+                "comment": cue.notes,
+                "marked_range": {
+                    "OTIO_SCHEMA": "TimeRange.1",
+                    "start_time": _otio_rational_time(cue.start_seconds, fps),
+                    "duration": _otio_rational_time(dur_s, fps),
+                },
+                "metadata": {
+                    "vibewhl": {
+                        "kind": cue.kind,
+                        "color": cue.color,
+                    }
+                },
+            }
+        )
+        active_report.add_converted(
+            f"otio:{cue.label or 'unnamed'}@{cue.start_seconds:.3f}s"
+        )
+    doc = {
+        "OTIO_SCHEMA": "Timeline.1",
+        "name": title or "vibewhl",
+        "global_start_time": _otio_rational_time(0.0, fps),
+        "tracks": {
+            "OTIO_SCHEMA": "Stack.1",
+            "name": "tracks",
+            "children": [],
+            "markers": markers_json,
+            "metadata": {},
+        },
+        "metadata": {"vibewhl": {"fps": float(fps)}},
+    }
+    return json.dumps(doc, indent=2) + "\n"
+
+
+def parse_cues_otio(
+    raw: str | bytes,
+    *,
+    fps: float = 24.0,
+    report: InterchangeReport | None = None,
+) -> tuple[list[TimelineCue], InterchangeReport]:
+    """Parse ``TimelineCue`` items from an OpenTimelineIO ``.otio`` JSON document."""
+    active_report = (
+        report
+        if report is not None
+        else InterchangeReport(format="otio", direction="import")
+    )
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+    if len(text.encode("utf-8")) > _MAX_TIMELINE_TEXT_BYTES:
+        raise ParameterValidationError(
+            f"OTIO payload exceeds {_MAX_TIMELINE_TEXT_BYTES} bytes.",
+            parameter="raw",
+        )
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ParameterValidationError(
+            f"Invalid OTIO JSON: {exc}", parameter="raw"
+        ) from exc
+    if not isinstance(doc, dict):
+        raise ParameterValidationError(
+            "OTIO document root must be a JSON object.", parameter="raw"
+        )
+    _otio_check_depth(doc)
+
+    cues: list[TimelineCue] = []
+
+    def _collect_markers(node: Any, offset_s: float) -> None:
+        if not isinstance(node, dict):
+            return
+        markers = node.get("markers")
+        if isinstance(markers, list):
+            for mk in markers:
+                if not isinstance(mk, dict):
+                    continue
+                mr = mk.get("marked_range")
+                start_s = offset_s
+                dur_s = 0.0
+                if isinstance(mr, dict):
+                    start_s = offset_s + _otio_parse_rational_seconds(
+                        mr.get("start_time"), fps
+                    )
+                    dur_s = _otio_parse_rational_seconds(mr.get("duration"), fps)
+                meta = mk.get("metadata")
+                v_meta = meta.get("vibewhl") if isinstance(meta, dict) else None
+                raw_kind = (
+                    str(v_meta.get("kind"))
+                    if isinstance(v_meta, dict) and v_meta.get("kind")
+                    else ("section" if dur_s > 0.0 else "marker")
+                )
+                kind: Literal["marker", "section", "chapter", "subtitle"]
+                if raw_kind == "marker":
+                    kind = "marker"
+                elif raw_kind == "section":
+                    kind = "section"
+                elif raw_kind == "chapter":
+                    kind = "chapter"
+                elif raw_kind == "subtitle":
+                    kind = "subtitle"
+                else:
+                    kind = "section" if dur_s > 0.0 else "marker"
+                color = (
+                    str(v_meta.get("color"))
+                    if isinstance(v_meta, dict) and v_meta.get("color") is not None
+                    else str(mk.get("color", ""))
+                )
+                label = str(mk.get("name", "") or "")
+                notes = str(mk.get("comment", "") or "")
+                cues.append(
+                    TimelineCue(
+                        start_seconds=max(0.0, start_s),
+                        end_seconds=(start_s + dur_s if dur_s > 0.0 else None),
+                        label=label,
+                        kind=kind,
+                        notes=notes,
+                        color=color,
+                    )
+                )
+                active_report.add_converted(f"otio:{label or 'unnamed'}@{start_s:.3f}s")
+        children = node.get("children")
+        if isinstance(children, list):
+            schema = str(node.get("OTIO_SCHEMA", ""))
+            child_offset = offset_s
+            is_track = schema.startswith("Track.")
+            for ch in children:
+                _collect_markers(ch, child_offset)
+                if is_track and isinstance(ch, dict):
+                    sr = ch.get("source_range")
+                    if isinstance(sr, dict):
+                        child_offset += _otio_parse_rational_seconds(
+                            sr.get("duration"), fps
+                        )
+
+    _collect_markers(doc, 0.0)
+    if isinstance(doc.get("tracks"), dict):
+        _collect_markers(doc["tracks"], 0.0)
+
+    cues.sort(key=lambda c: c.start_seconds)
+    return cues, active_report
+
+
+# ---------------------------------------------------------------------------
 # File I/O & Lane Helpers
 # ---------------------------------------------------------------------------
 
@@ -831,6 +1055,10 @@ def export_timeline_cues(
         )
     elif fmt == "fcpxml":
         content = format_cues_fcpxml(
+            cues, fps=fps, title=title or p.stem, report=active_report
+        )
+    elif fmt == "otio":
+        content = format_cues_otio(
             cues, fps=fps, title=title or p.stem, report=active_report
         )
     elif fmt == "srt":
@@ -869,6 +1097,8 @@ def import_timeline_cues(
         return parse_cues_csv(text)
     if fmt == "edl":
         return parse_cues_edl(text, fps=fps)
+    if fmt == "otio":
+        return parse_cues_otio(text, fps=fps)
     if fmt == "srt":
         return parse_cues_srt(text)
     if fmt == "vtt":

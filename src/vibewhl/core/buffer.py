@@ -1482,6 +1482,98 @@ class AudioBuffer:
         end = int(indices[-1]) + 1
         return AudioBuffer._from_trusted(self._data[:, start:end].copy())
 
+    def split_on_silence(
+        self,
+        threshold_db: float = -60.0,
+        min_silence_ms: float = 250.0,
+        min_clip_ms: float = 50.0,
+        keep_silence_ms: float = 20.0,
+    ) -> list[AudioBuffer]:
+        """Split this buffer into non-silent segments separated by silence runs.
+
+        Parameters
+        ----------
+        threshold_db:
+            Peak level (dBFS) below which samples are considered silent.
+        min_silence_ms:
+            Minimum contiguous silence duration (ms) required to split.
+        min_clip_ms:
+            Minimum active segment duration (ms) to keep.
+        keep_silence_ms:
+            Optional silence padding (ms) retained at each segment's start and end.
+        """
+        thresh_db = _validate_finite_float("threshold_db", threshold_db)
+        min_sil = _validate_finite_float("min_silence_ms", min_silence_ms)
+        min_clp = _validate_finite_float("min_clip_ms", min_clip_ms)
+        keep_sil = _validate_finite_float("keep_silence_ms", keep_silence_ms)
+        if min_sil <= 0.0:
+            raise ParameterValidationError(
+                f"min_silence_ms must be > 0, got {min_sil}",
+                parameter="min_silence_ms",
+                value=min_sil,
+            )
+        if min_clp < 0.0:
+            raise ParameterValidationError(
+                f"min_clip_ms must be >= 0, got {min_clp}",
+                parameter="min_clip_ms",
+                value=min_clp,
+            )
+        if keep_sil < 0.0:
+            raise ParameterValidationError(
+                f"keep_silence_ms must be >= 0, got {keep_sil}",
+                parameter="keep_silence_ms",
+                value=keep_sil,
+            )
+        n = self.num_samples
+        if n == 0:
+            return []
+
+        thresh_linear = float(10.0 ** (thresh_db / 20.0))
+        active = np.max(np.abs(self._data), axis=0) > thresh_linear
+        if not np.any(active):
+            return []
+
+        min_sil_samples = max(1, round(min_sil * 1e-3 * self.sample_rate))
+        min_clip_samples = max(1, round(min_clp * 1e-3 * self.sample_rate))
+        keep_samples = round(keep_sil * 1e-3 * self.sample_rate)
+
+        # Find contiguous silent runs using transitions
+        padded = np.concatenate(([True], active, [True]))
+        diff = np.diff(padded.astype(np.int8))
+        # silent runs start where active goes True -> False (diff == -1)
+        sil_starts = np.flatnonzero(diff == -1)
+        sil_ends = np.flatnonzero(diff == 1)
+
+        split_gaps: list[tuple[int, int]] = []
+        for s_start, s_end in zip(sil_starts, sil_ends, strict=True):
+            if int(s_end - s_start) >= min_sil_samples:
+                split_gaps.append((int(s_start), int(s_end)))
+
+        # Build active intervals between qualifying silent gaps
+        raw_segments: list[tuple[int, int]] = []
+        cursor = 0
+        for g_start, g_end in split_gaps:
+            if g_start > cursor:
+                raw_segments.append((cursor, g_start))
+            cursor = g_end
+        if cursor < n:
+            raw_segments.append((cursor, n))
+
+        out: list[AudioBuffer] = []
+        for seg_start, seg_end in raw_segments:
+            # Trim leading/trailing silence inside this segment first
+            seg_active = np.flatnonzero(active[seg_start:seg_end])
+            if seg_active.size == 0:
+                continue
+            a_start = seg_start + int(seg_active[0])
+            a_end = seg_start + int(seg_active[-1]) + 1
+            if (a_end - a_start) < min_clip_samples:
+                continue
+            p_start = max(0, a_start - keep_samples)
+            p_end = min(n, a_end + keep_samples)
+            out.append(AudioBuffer._from_trusted(self._data[:, p_start:p_end].copy()))
+        return out
+
 
 def validate_audio_buffer(value: Any, *, parameter: str = "buf") -> AudioBuffer:
     """Validate that ``value`` is a canonical :class:`AudioBuffer` (never a raw ndarray)."""

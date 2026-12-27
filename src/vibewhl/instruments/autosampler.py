@@ -5,9 +5,9 @@ from __future__ import annotations
 import inspect
 import math
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -269,6 +269,7 @@ class AutoSampleResult:
     note_count: int
     velocity_layer_count: int
     round_robin_count: int
+    extra_paths: dict[str, Path] = field(default_factory=dict)
 
     def to_sfz_instrument(self) -> Any:
         """Load the generated SFZ file as an :class:`SFZInstrument`."""
@@ -485,8 +486,18 @@ def auto_sample(
     *,
     sfz_filename: str | None = None,
     renderer: Callable[[NoteEvent, Timeline, int], AudioBuffer] | None = None,
+    export_formats: Sequence[str] = ("sfz",),
 ) -> AutoSampleResult:
     """Capture any :class:`InstrumentProtocol` across a note/velocity/round-robin grid into WAV + SFZ."""
+    norm_formats = tuple(str(f).strip().lower() for f in export_formats)
+    valid_fmts = ("sfz", "multisample", "dspreset")
+    for fmt in norm_formats:
+        if fmt not in valid_fmts:
+            raise ParameterValidationError(
+                f"Unsupported auto_sample export format {fmt!r}; expected one of {valid_fmts}.",
+                parameter="export_formats",
+                value=fmt,
+            )
     cfg = config if config is not None else AutoSampleConfig()
     out_root = Path(output_dir)
     out_root_resolved = out_root.resolve()
@@ -811,7 +822,7 @@ def auto_sample(
         ),
     )
 
-    return AutoSampleResult(
+    result = AutoSampleResult(
         sfz_path=sfz_path,
         samples_dir=samples_dir,
         sample_paths=sample_paths,
@@ -820,3 +831,14 @@ def auto_sample(
         velocity_layer_count=len(vel_zones),
         round_robin_count=rr_count,
     )
+    if any(f in ("multisample", "dspreset") for f in norm_formats):
+        sampler_obj = result.to_sampler()
+        if "multisample" in norm_formats:
+            ms_path = out_root / f"{safe_prefix}.multisample"
+            sampler_obj.to_multisample(ms_path, name=cfg.name)
+            result.extra_paths["multisample"] = ms_path
+        if "dspreset" in norm_formats:
+            ds_path = out_root / f"{safe_prefix}.dspreset"
+            sampler_obj.to_dspreset(ds_path, name=cfg.name)
+            result.extra_paths["dspreset"] = ds_path
+    return result

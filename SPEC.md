@@ -68,6 +68,9 @@ vibewhl/
 │   │   ├── buffer.py               # AudioBuffer validating (2, N) float32 @ 48000 Hz + resampling/channel helpers
 │   │   ├── multichannel.py         # `MultichannelBuffer` N-channel Ambisonic/surround container (`ChannelLayout`, `resolve_channel_layout`, 5.1/7.1/7.1.4/FOA/HOA)
 │   │   ├── alignment.py            # Phase-coherent multi-mic time alignment & vocal double/harmony timing alignment (`AlignmentReport`, `align_clip_to_guide`, `align_audio_warp_markers`, `align_audio_pitch_map`)
+│   │   ├── _null_test.py           # Pure-core audio null-test (`null_test`, `NullTestReport`) & Layer 1 GCC-PHAT alignment (`gcc_phat_align`)
+│   │   ├── plotting.py             # Zero-dependency PNG/SVG audio plotting (`render_spectrogram_png`, `render_waveform_png`, `render_waveform_svg`, `render_loudness_svg`, `render_spectrum_svg`)
+│   │   ├── ir_capture.py           # Farina log-sine-sweep IR capture & deconvolution (`generate_log_sine_sweep`, `deconvolve_sine_sweep`)
 │   │   ├── dsp.py                  # Shared leaf DSP/metering helpers (RBJ time-varying biquads, true-peak dBTP, LUFS, time-stretch)
 │   │   ├── params.py               # Shared leaf parameter metadata (`Param`, `ParameterSpec`)
 │   │   ├── timeline.py             # BPM, bars/beats <-> exact sample index conversion, `Timeline`, `CCEvent`, `PitchBendEvent`
@@ -135,6 +138,8 @@ vibewhl/
 │   │   ├── soundfont.py            # SF2 engine (vendored `py-meltysynth` default + opt-in `--extra fluidsynth` backend)
 │   │   ├── sfz.py                  # Pure-Python multi-sample `.sfz` parser, serializer & renderer (`SFZInstrument`, `SFZRegion`, `write_sfz`)
 │   │   ├── autosampler.py          # Pure-Python multi-velocity SFZ auto-sampler (`auto_sample`, `AutoSampleConfig`, `AutoSampleResult`)
+│   │   ├── _multisample_codec.py   # Low-level Bitwig `.multisample` & DecentSampler `.dspreset` XML/ZIP codec
+│   │   ├── multisample_io.py       # Pure-Python Bitwig `.multisample` & DecentSampler `.dspreset` I/O (`export_multisample`, `import_multisample`, `export_dspreset`, `import_dspreset`)
 │   │   ├── sampler.py              # `SampleInstrument`, `MultiZoneSampler`, `BeatSlicer`, `time_stretch`, `reverse_buffer`
 │   │   ├── sample_library.py       # Bundled sample & wavetable index (`load_sample`, `resolve_sample`, `list_samples`)
 │   │   ├── drum_kit.py             # `DrumKit` + 35 procedural `DRUM_PRESETS`
@@ -210,6 +215,7 @@ vibewhl/
 │   └── assembly/                   # Layer 3: multi-backend orchestration, discovery catalogs, registry, workflow, and `.dawproject` interchange
 │       ├── session.py              # Session (`trim_db`/`fader_db`, `replace_track`, `remove_track`, `Session.validate()`, `Session.inspect()`, `Session.inspect_text()`, `list_targets()`), Track, Bus -> Render Bundle
 │       ├── dawproject.py           # Pure-Python `.dawproject` v1.0 XML/ZIP import and export
+│       ├── otio.py                 # Pure-Python OpenTimelineIO `.otio` Session interchange (`export_otio`, `import_otio`)
 │       ├── rpp.py                  # Pure-Python bidirectional REAPER `.rpp` ASCII project import and export (`export_rpp`, `import_rpp`)
 │       ├── catalog.py              # `instrument_catalog()` (190 instruments), `effect_catalog()` (299 FX stages), `midi_fx_catalog()` (59 entries: 58 stages + MidiFXRack), `modulator_catalog()` (29 modulators), `subsystem_catalog()`, `studio_catalog()`, `CatalogRegistry`
 │       ├── spatial_scene.py        # 3D object-based `SpatialScene` / `SpatialSource` Ambisonic bed & binaural/surround/ADM renderer

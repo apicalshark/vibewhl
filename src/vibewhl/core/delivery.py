@@ -13,7 +13,10 @@ import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from vibewhl.core.analysis import AudioAnalysisReport
 
 import numpy as np
 
@@ -41,6 +44,14 @@ class DeliveryPreset:
     ceiling_dbtp: float
     tolerance_lufs: float = 0.5
     description: str = ""
+    dialogue_gated: bool = False
+    max_lra_lu: float | None = None
+    min_lra_lu: float | None = None
+    max_noise_floor_dbfs: float | None = None
+    min_rms_dbfs: float | None = None
+    max_rms_dbfs: float | None = None
+    max_short_term_lufs: float | None = None
+    max_momentary_lufs: float | None = None
 
 
 DELIVERY_PRESETS: dict[str, DeliveryPreset] = {
@@ -99,6 +110,25 @@ DELIVERY_PRESETS: dict[str, DeliveryPreset] = {
         ceiling_dbtp=-0.3,
         tolerance_lufs=0.5,
         description="Commercial CD master (-9.5 LUFS, -0.3 dBTP)",
+    ),
+    "netflix": DeliveryPreset(
+        name="netflix",
+        target_lufs=-27.0,
+        ceiling_dbtp=-2.0,
+        tolerance_lufs=2.0,
+        description="Netflix dialogue-gated delivery (-27 LKFS +/-2 LU, -2.0 dBTP)",
+        dialogue_gated=True,
+        max_lra_lu=18.0,
+    ),
+    "acx": DeliveryPreset(
+        name="acx",
+        target_lufs=-20.5,
+        ceiling_dbtp=-3.0,
+        tolerance_lufs=2.5,
+        description="ACX / Audible audiobook standard (-23 to -18 dBFS RMS, -3.0 dBTP, <= -60 dBFS noise floor)",
+        min_rms_dbfs=-23.0,
+        max_rms_dbfs=-18.0,
+        max_noise_floor_dbfs=-60.0,
     ),
 }
 
@@ -404,10 +434,215 @@ def roundtrip_lossy_codec(
     )
 
 
+# ---------------------------------------------------------------------------
+# Delivery Compliance Validation
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ComplianceRule:
+    """Single numeric threshold check against an ``AudioAnalysisReport`` metric."""
+
+    metric: str
+    min_value: float | None = None
+    max_value: float | None = None
+    unit: str = ""
+    description: str = ""
+
+
+@dataclass(frozen=True)
+class ComplianceCheck:
+    """Evaluated outcome for one :class:`ComplianceRule`."""
+
+    metric: str
+    measured: float
+    passed: bool
+    min_value: float | None = None
+    max_value: float | None = None
+    unit: str = ""
+    message: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "metric": self.metric,
+            "measured": round(float(self.measured), 4)
+            if math.isfinite(self.measured)
+            else None,
+            "passed": self.passed,
+            "min_value": self.min_value,
+            "max_value": self.max_value,
+            "unit": self.unit,
+            "message": self.message,
+        }
+
+
+@dataclass(frozen=True)
+class ComplianceReport:
+    """Aggregated delivery compliance QC report for a :class:`DeliveryPreset`."""
+
+    preset: DeliveryPreset
+    passed: bool
+    checks: tuple[ComplianceCheck, ...]
+    summary: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "preset": self.preset.name,
+            "passed": self.passed,
+            "summary": self.summary,
+            "checks": [c.to_dict() for c in self.checks],
+        }
+
+
+def _evaluate_rule(
+    report: AudioAnalysisReport, rule: ComplianceRule
+) -> ComplianceCheck:
+    raw = getattr(report, rule.metric, None)
+    measured = float(raw) if raw is not None else float("nan")
+    ok = math.isfinite(measured)
+    if ok and rule.min_value is not None and measured < rule.min_value - 1e-6:
+        ok = False
+    if ok and rule.max_value is not None and measured > rule.max_value + 1e-6:
+        ok = False
+    bounds: list[str] = []
+    if rule.min_value is not None:
+        bounds.append(f">= {rule.min_value:.2f}{rule.unit}")
+    if rule.max_value is not None:
+        bounds.append(f"<= {rule.max_value:.2f}{rule.unit}")
+    bound_str = " and ".join(bounds) if bounds else "finite"
+    status = "PASS" if ok else "FAIL"
+    msg = f"{status}: {rule.metric}={measured:.2f}{rule.unit} (expected {bound_str})"
+    return ComplianceCheck(
+        metric=rule.metric,
+        measured=measured,
+        passed=ok,
+        min_value=rule.min_value,
+        max_value=rule.max_value,
+        unit=rule.unit,
+        message=msg,
+    )
+
+
+def validate_delivery(
+    audio_or_report: AudioBuffer | AudioAnalysisReport,
+    preset: str | DeliveryPreset = "spotify",
+    *,
+    extra_rules: Sequence[ComplianceRule] = (),
+) -> ComplianceReport:
+    """Validate an ``AudioBuffer`` or ``AudioAnalysisReport`` against a delivery preset."""
+    from vibewhl.core.analysis import AudioAnalysisReport, analyze_audio
+
+    dp = resolve_delivery_preset(preset)
+    if isinstance(audio_or_report, AudioAnalysisReport):
+        rep = audio_or_report
+    elif isinstance(audio_or_report, AudioBuffer):
+        rep = analyze_audio(audio_or_report)
+    else:
+        raise TypeValidationError(
+            f"validate_delivery expects AudioBuffer or AudioAnalysisReport, got {type(audio_or_report).__name__}."
+        )
+
+    rules: list[ComplianceRule] = []
+    if dp.dialogue_gated:
+        rules.append(
+            ComplianceRule(
+                metric="dialogue_gated_lkfs",
+                min_value=dp.target_lufs - dp.tolerance_lufs,
+                max_value=dp.target_lufs + dp.tolerance_lufs,
+                unit=" LKFS",
+                description="Dialogue-gated loudness target",
+            )
+        )
+    elif dp.min_rms_dbfs is None and dp.max_rms_dbfs is None:
+        rules.append(
+            ComplianceRule(
+                metric="integrated_lufs",
+                min_value=dp.target_lufs - dp.tolerance_lufs,
+                max_value=dp.target_lufs + dp.tolerance_lufs,
+                unit=" LUFS",
+                description="Integrated loudness target",
+            )
+        )
+
+    rules.append(
+        ComplianceRule(
+            metric="true_peak_dbtp",
+            max_value=dp.ceiling_dbtp,
+            unit=" dBTP",
+            description="Maximum true-peak ceiling",
+        )
+    )
+    if dp.min_rms_dbfs is not None or dp.max_rms_dbfs is not None:
+        rules.append(
+            ComplianceRule(
+                metric="rms_dbfs",
+                min_value=dp.min_rms_dbfs,
+                max_value=dp.max_rms_dbfs,
+                unit=" dBFS",
+                description="RMS level bounds",
+            )
+        )
+    if dp.max_noise_floor_dbfs is not None:
+        rules.append(
+            ComplianceRule(
+                metric="noise_floor_dbfs",
+                max_value=dp.max_noise_floor_dbfs,
+                unit=" dBFS",
+                description="Quiet-window RMS noise floor ceiling",
+            )
+        )
+    if dp.min_lra_lu is not None or dp.max_lra_lu is not None:
+        rules.append(
+            ComplianceRule(
+                metric="lra_lu",
+                min_value=dp.min_lra_lu,
+                max_value=dp.max_lra_lu,
+                unit=" LU",
+                description="Loudness range bounds",
+            )
+        )
+    if dp.max_short_term_lufs is not None:
+        rules.append(
+            ComplianceRule(
+                metric="short_term_lufs_max",
+                max_value=dp.max_short_term_lufs,
+                unit=" LUFS",
+                description="Max short-term loudness",
+            )
+        )
+    if dp.max_momentary_lufs is not None:
+        rules.append(
+            ComplianceRule(
+                metric="momentary_lufs_max",
+                max_value=dp.max_momentary_lufs,
+                unit=" LUFS",
+                description="Max momentary loudness",
+            )
+        )
+    rules.extend(extra_rules)
+
+    checks = tuple(_evaluate_rule(rep, r) for r in rules)
+    passed = all(c.passed for c in checks)
+    n_pass = sum(1 for c in checks if c.passed)
+    summary = (
+        f"Delivery '{dp.name}': {'PASS' if passed else 'FAIL'} "
+        f"({n_pass}/{len(checks)} checks passed)"
+    )
+    return ComplianceReport(
+        preset=dp,
+        passed=passed,
+        checks=checks,
+        summary=summary,
+    )
+
+
 __all__ = [
     "DELIVERY_PRESETS",
     "LOSSY_PREVIEW_CODECS",
     "CodecRoundtripReport",
+    "ComplianceCheck",
+    "ComplianceReport",
+    "ComplianceRule",
     "DeliveryPreset",
     "LossyPreviewCodec",
     "LoudnessPenaltyReport",
@@ -416,5 +651,6 @@ __all__ = [
     "apply_streaming_normalization",
     "resolve_delivery_preset",
     "roundtrip_lossy_codec",
+    "validate_delivery",
     "validate_lossy_codec",
 ]

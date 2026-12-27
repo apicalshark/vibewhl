@@ -278,6 +278,12 @@ if TYPE_CHECKING:
         ModularSynth,
         build_modular_starter_patch,
     )
+    from vibewhl.instruments.multisample_io import (
+        export_dspreset,
+        export_multisample,
+        import_dspreset,
+        import_multisample,
+    )
     from vibewhl.instruments.parameterized_synths import (
         DRAWBAR_NAMES,
         DRAWBAR_RATIOS,
@@ -693,6 +699,10 @@ _LAZY_IMPORTS: dict[str, str] = {
     "SFZRegion": "vibewhl.instruments.sfz",
     "parse_sfz": "vibewhl.instruments.sfz",
     "auto_sample": "vibewhl.instruments.autosampler",
+    "export_dspreset": "vibewhl.instruments.multisample_io",
+    "export_multisample": "vibewhl.instruments.multisample_io",
+    "import_dspreset": "vibewhl.instruments.multisample_io",
+    "import_multisample": "vibewhl.instruments.multisample_io",
     "write_sfz": "vibewhl.instruments.sfz",
     "SoundFont": "vibewhl.instruments.soundfont",
     "SPECTRAL_PRESETS": "vibewhl.instruments.spectral_synth",
@@ -1247,9 +1257,13 @@ __all__ = [
     "design_sound",
     "ds_patch",
     "ensure_genre_banks",
+    "export_dspreset",
+    "export_multisample",
     "extract_vital_wavetables",
     "faust_compile_cache_stats",
     "get_genre_palette",
+    "import_dspreset",
+    "import_multisample",
     "list_sample_categories",
     "list_samples",
     "list_wavetables",

@@ -3012,6 +3012,7 @@ class Playlist:
     chord_lane: ChordLane = field(default_factory=ChordLane)
     key_map: KeyMap = field(default_factory=KeyMap)
     take_lanes: dict[str, Any] = field(default_factory=dict)
+    comp_groups: dict[str, Any] = field(default_factory=dict)
 
     if TYPE_CHECKING:
 
@@ -3023,6 +3024,7 @@ class Playlist:
             chord_lane: ChordLane | list[ChordBlock] = ...,
             key_map: KeyMap | list[KeyMarker] = ...,
             take_lanes: dict[str, Any] = ...,
+            comp_groups: dict[str, Any] = ...,
         ) -> None: ...
 
     def __post_init__(self) -> None:
@@ -3051,6 +3053,7 @@ class Playlist:
         cloned.chord_lane = copy.deepcopy(self.chord_lane, memo)
         cloned.key_map = copy.deepcopy(self.key_map, memo)
         cloned.take_lanes = copy.deepcopy(self.take_lanes, memo)
+        cloned.comp_groups = copy.deepcopy(self.comp_groups, memo)
         return cloned
 
     def insert_time(
@@ -3303,6 +3306,52 @@ class Playlist:
             lst = self.clips_by_track.setdefault(str(track_name), [])
             lst.extend(flattened)
             lst.sort(key=lambda c: float(c.start_beat))
+        return flattened
+
+    def add_comp_group(self, group: Any) -> Any:
+        """Register a :class:`PhaseLockedCompGroup` on this playlist."""
+        if not callable(getattr(group, "flatten", None)) or not getattr(
+            group, "name", ""
+        ):
+            raise TypeValidationError(
+                f"Playlist.add_comp_group expects a PhaseLockedCompGroup, got {type(group).__name__}"
+            )
+        self.comp_groups[str(group.name)] = group
+        return group
+
+    def get_comp_group(self, name: str) -> Any | None:
+        """Return the :class:`PhaseLockedCompGroup` registered under ``name``, or ``None``."""
+        return self.comp_groups.get(str(name))
+
+    def flatten_comp_group(
+        self,
+        name: str,
+        *,
+        timeline: Timeline,
+        replace: bool = False,
+        quantize_grid_beats: float | None = None,
+        quantize_strength: float = 1.0,
+    ) -> dict[str, list[AudioClip | PatternClip]]:
+        """Flatten all tracks in comp group ``name`` synchronously."""
+        group = self.comp_groups.get(str(name))
+        if group is None:
+            raise ParameterValidationError(
+                f"Unknown comp group {name!r}.",
+                parameter="name",
+                value=name,
+            )
+        flattened: dict[str, list[AudioClip | PatternClip]] = group.flatten(
+            self.take_lanes,
+            timeline,
+            quantize_grid_beats=quantize_grid_beats,
+            quantize_strength=quantize_strength,
+        )
+        if replace:
+            for tname, clips in flattened.items():
+                self.take_lanes.pop(tname, None)
+                lst = self.clips_by_track.setdefault(tname, [])
+                lst.extend(clips)
+                lst.sort(key=lambda c: float(c.start_beat))
         return flattened
 
     def remove_clip(

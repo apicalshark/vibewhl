@@ -3949,6 +3949,27 @@ def analyze(
             help="Maximum beats/onsets to emit when --musical-events=summary.",
         ),
     ] = 64,
+    plot_spectrogram: Annotated[
+        Path | None,
+        typer.Option(
+            "--plot-spectrogram",
+            help="Optional PNG output path for a zero-dependency spectrogram plot.",
+        ),
+    ] = None,
+    plot_waveform: Annotated[
+        Path | None,
+        typer.Option(
+            "--plot-waveform",
+            help="Optional PNG/SVG output path for a zero-dependency waveform plot.",
+        ),
+    ] = None,
+    plot_loudness: Annotated[
+        Path | None,
+        typer.Option(
+            "--plot-loudness",
+            help="Optional SVG output path for a zero-dependency loudness curve plot.",
+        ),
+    ] = None,
 ) -> None:
     """Run deterministic AudioAnalyzer metering on a WAV file."""
     from vibewhl.core.analysis import (
@@ -4004,6 +4025,34 @@ def analyze(
             from vibewhl.core.musical_analysis import analyze_musical
 
             musical_report = analyze_musical(wav_path)
+
+    generated_plots: dict[str, str] = {}
+    if (
+        plot_spectrogram is not None
+        or plot_waveform is not None
+        or plot_loudness is not None
+    ):
+        from vibewhl.core.plotting import (
+            render_loudness_svg,
+            render_spectrogram_png,
+            render_waveform_png,
+            render_waveform_svg,
+        )
+        from vibewhl.core.stream import read_audio_file
+
+        plot_buf = read_audio_file(wav_path)
+        if plot_spectrogram is not None:
+            render_spectrogram_png(plot_buf, plot_spectrogram)
+            generated_plots["spectrogram"] = str(plot_spectrogram)
+        if plot_waveform is not None:
+            if plot_waveform.suffix.lower() == ".svg":
+                render_waveform_svg(plot_buf, plot_waveform)
+            else:
+                render_waveform_png(plot_buf, plot_waveform)
+            generated_plots["waveform"] = str(plot_waveform)
+        if plot_loudness is not None:
+            render_loudness_svg(plot_buf, plot_loudness)
+            generated_plots["loudness"] = str(plot_loudness)
 
     compact_json = _is_compact(ctx)
     if reference is not None or genre is not None:
@@ -4097,6 +4146,8 @@ def analyze(
         return
 
     report_dict = report.to_dict(curve_mode=curve_mode)  # type: ignore[arg-type]
+    if generated_plots:
+        report_dict["plots"] = generated_plots
     if musical_report is not None:
         report_dict["musical"] = musical_report.to_dict(
             event_mode=musical_events_norm,  # type: ignore[arg-type]

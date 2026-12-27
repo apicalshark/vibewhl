@@ -2223,6 +2223,102 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                     resolved_path=resolved,
                 )
 
+    @classmethod
+    def from_multisample(
+        cls,
+        path: str | Path,
+        *,
+        return_report: bool = False,
+    ) -> MultiZoneSampler | tuple[MultiZoneSampler, Any]:
+        """Load a :class:`MultiZoneSampler` from a Bitwig ``.multisample`` archive."""
+        from vibewhl.instruments._multisample_codec import read_multisample_zones
+
+        zone_records, report = read_multisample_zones(path)
+        sampler = cls(
+            zones=[
+                SampleZone(
+                    source=z.buffer,
+                    lokey=z.lokey,
+                    hikey=z.hikey,
+                    root_note=z.root_note,
+                    lovel=z.lovel,
+                    hivel=z.hivel,
+                    rr_group=z.rr_group,
+                    gain_db=z.gain_db,
+                    tune_cents=z.tune_cents,
+                    loop=z.loop,
+                    loop_start=z.loop_start,
+                    loop_end=z.loop_end,
+                )
+                for z in zone_records
+            ]
+        )
+        return (sampler, report) if return_report else sampler
+
+    def to_multisample(
+        self,
+        path: str | Path,
+        *,
+        name: str = "",
+        category: str = "Synth",
+        creator: str = "vibewhl",
+    ) -> Any:
+        """Export this sampler to a Bitwig ``.multisample`` archive."""
+        from vibewhl.instruments._multisample_codec import write_multisample_zones
+
+        return write_multisample_zones(
+            self.zones, path, name=name, category=category, creator=creator
+        )
+
+    @classmethod
+    def from_dspreset(
+        cls,
+        path: str | Path,
+        *,
+        allow_external_paths: bool = False,
+        return_report: bool = False,
+    ) -> MultiZoneSampler | tuple[MultiZoneSampler, Any]:
+        """Load a :class:`MultiZoneSampler` from a DecentSampler ``.dspreset`` file."""
+        from vibewhl.instruments._multisample_codec import read_dspreset_zones
+
+        zone_records, report = read_dspreset_zones(
+            path, allow_external_paths=allow_external_paths
+        )
+        sampler = cls(
+            zones=[
+                SampleZone(
+                    source=z.buffer,
+                    lokey=z.lokey,
+                    hikey=z.hikey,
+                    root_note=z.root_note,
+                    lovel=z.lovel,
+                    hivel=z.hivel,
+                    rr_group=z.rr_group,
+                    gain_db=z.gain_db,
+                    tune_cents=z.tune_cents,
+                    loop=z.loop,
+                    loop_start=z.loop_start,
+                    loop_end=z.loop_end,
+                )
+                for z in zone_records
+            ]
+        )
+        return (sampler, report) if return_report else sampler
+
+    def to_dspreset(
+        self,
+        path: str | Path,
+        *,
+        samples_dir: str = "Samples",
+        name: str = "",
+    ) -> Any:
+        """Export this sampler to a DecentSampler ``.dspreset`` XML preset + WAVs."""
+        from vibewhl.instruments._multisample_codec import write_dspreset_zones
+
+        return write_dspreset_zones(
+            self.zones, path, samples_dir=samples_dir, name=name
+        )
+
 
 @dataclass
 class SliceConfig:

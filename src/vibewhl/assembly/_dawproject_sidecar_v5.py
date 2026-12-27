@@ -393,6 +393,15 @@ def serialize_sidecar_v5_session_fields(
             for fname, f in folders.items()
         }
 
+    pl = getattr(session, "playlist", None)
+    comp_groups = getattr(pl, "comp_groups", None) if pl is not None else None
+    if isinstance(comp_groups, Mapping) and comp_groups:
+        out["comp_groups"] = {
+            str(gname): grp.to_dict()
+            for gname, grp in comp_groups.items()
+            if callable(getattr(grp, "to_dict", None))
+        }
+
     return out
 
 
@@ -657,6 +666,22 @@ def parse_sidecar_v5_extensions(data: Mapping[str, Any]) -> dict[str, Any]:
                     color=fdata.get("color"),
                 )
             session_v5["folders"] = parsed_folders
+        if "comp_groups" in session_meta and session_meta["comp_groups"] is not None:
+            from vibewhl.core.comping import PhaseLockedCompGroup
+
+            raw_cg = session_meta["comp_groups"]
+            if not isinstance(raw_cg, Mapping):
+                raise TypeValidationError(
+                    "Sidecar session.comp_groups must be an object."
+                )
+            parsed_cg: dict[str, PhaseLockedCompGroup] = {}
+            for gname, gdata in raw_cg.items():
+                if not isinstance(gdata, Mapping):
+                    raise TypeValidationError(
+                        f"Sidecar session.comp_groups[{gname!r}] must be an object."
+                    )
+                parsed_cg[str(gname)] = PhaseLockedCompGroup.from_dict(gdata)
+            session_v5["comp_groups"] = parsed_cg
 
     track_v5: dict[str, dict[str, Any]] = {}
     raw_tracks = data.get("tracks")
@@ -828,6 +853,17 @@ def apply_sidecar_v5_extensions(
             report.add_converted(
                 f"sidecar:session:folders:{len(session_v5['folders'])}"
             )
+        if session_v5.get("comp_groups"):
+            from vibewhl.core.playlist import Playlist
+
+            if getattr(session, "playlist", None) is None:
+                session.playlist = Playlist()
+            assert session.playlist is not None
+            for gname, grp in session_v5["comp_groups"].items():
+                session.playlist.comp_groups[str(gname)] = grp
+            report.add_converted(
+                f"sidecar:session:comp_groups:{len(session_v5['comp_groups'])}"
+            )
 
     track_v5 = parsed_sidecar.get("track_v5", {})
     if isinstance(track_v5, Mapping):
@@ -950,6 +986,13 @@ def report_sidecar_v5_dropped_fields(
             "folders",
             "session.folders",
             f"FolderTrack hierarchy ({len(session.folders)}) requires include_vibewhl_sidecar=True to round-trip.",
+        )
+    pl_drop = getattr(session, "playlist", None)
+    if pl_drop is not None and getattr(pl_drop, "comp_groups", None):
+        report.add_dropped(
+            "comping",
+            "session.playlist.comp_groups",
+            f"PhaseLockedCompGroup entries ({len(pl_drop.comp_groups)}) require include_vibewhl_sidecar=True to round-trip.",
         )
 
     for track_name, track in session.tracks.items():
