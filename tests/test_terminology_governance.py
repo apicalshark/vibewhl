@@ -306,6 +306,10 @@ def test_glossary_defines_all_audited_subsystems() -> None:
         "core/delivery.py": "Export Config & Dither Mode",
         "core/session_players.py": "Playlist",
         "instruments/modular_synth.py": "Modulation Graph",
+        "assembly/otio.py": "Timeline",
+        "core/ir_capture.py": "Convolution Reverb",
+        "core/plotting.py": "Audio Analyzer",
+        "instruments/multisample_io.py": "Sample Instrument",
     }
     src_root = REPO_ROOT / "src" / "vibewhl"
     live_public_modules: set[str] = set()

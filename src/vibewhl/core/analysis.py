@@ -434,6 +434,7 @@ class AudioAnalysisReport:
             data["short_term_lufs_curve_hop_sec"] = hop_sec
             data.pop("third_octave_mean_db", None)
             data.pop("third_octave_peak_db", None)
+            data.pop("band_phase_correlation", None)
             _cap_phase_hotspots(data, max_phase_hotspots)
             for k in (
                 "f0_hz",

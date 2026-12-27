@@ -157,6 +157,8 @@ vibewhl export-dawproject my_track/song.py my_track.dawproject
 vibewhl import-dawproject my_track.dawproject -o imported_session.json
 vibewhl export-rpp my_track/song.py my_track.rpp
 vibewhl import-rpp my_track.rpp -o imported_rpp.json
+vibewhl export-otio my_track/song.py my_track.otio
+vibewhl import-otio my_track.otio --json
 vibewhl convert my_track/outputs/mix.wav my_track/outputs/mix.flac
 vibewhl master my_track/outputs/mix.wav my_track/outputs/mastered.wav --preset spotify
 vibewhl transcribe my_track/outputs/mix.wav my_track/outputs/melody.mid --mode melody
@@ -183,6 +185,13 @@ vibewhl relink my_track_bundle --search-dir ./soundbanks --dry-run
 vibewhl analyze my_track/outputs/mix.wav
 vibewhl analyze my_track/outputs/mix.wav --json --curve-mode downsampled -o my_track/outputs/report.json
 vibewhl analyze my_track/outputs/mix.wav --compare my_track/outputs/report.json
+vibewhl diff my_track/outputs/mix.wav my_track/outputs/restored.wav --align --json
+vibewhl trim my_track/outputs/mix.wav my_track/outputs/trimmed.wav
+vibewhl split my_track/outputs/mix.wav my_track/outputs/split_clips
+vibewhl concat my_track/outputs/mix.wav my_track/outputs/trimmed.wav -o my_track/outputs/concat.wav
+vibewhl normalize my_track/outputs/mix.wav my_track/outputs/normalized.wav --mode lufs --target -14.0
+vibewhl plot my_track/outputs/mix.wav my_track/outputs/spectrogram.png --kind spectrogram
+vibewhl ir-capture sweep -o my_track/outputs/sweep.wav --duration 1.0
 
 # Separate mixes into 4- or 6-stem WAVs and replace/double drum transients (`vibewhl separate-stems`, `vibewhl replace-drums`)
 vibewhl separate-stems my_track/outputs/mix.wav --out-dir my_track/outputs/sep_stems --mode 4stem
