@@ -328,7 +328,7 @@ class _FXBuilders6Mixin:
         selectivity: float = 0.5,
         max_reduction_db: float = 18.0,
         stereo_link: float = 0.5,
-        stereo_mode: str = "lr",
+        stereo_mode: Literal["lr", "ms"] = "lr",
         stereo_balance: float = 0.0,
         delta: bool = False,
         emphasis_bands: Any | None = None,

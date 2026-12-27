@@ -532,7 +532,7 @@ class Pattern:
                     raise ParameterValidationError(
                         f"transpose({semis:+d}) pushes pitch {n.pitch} out of 0..127"
                     )
-                out.append(n.model_copy(deep=True, update={"note": new_pitch}))
+                out.append(n.model_copy(deep=True, update={"pitch": new_pitch}))
             return out
 
         poly: list[PolyAftertouchEvent] = []

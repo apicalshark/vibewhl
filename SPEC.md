@@ -168,7 +168,7 @@ vibewhl/
 │   │   ├── _preset_validation.py   # Layer 2 preset source/path-gate validation (`_validate_preset_paths`, `_validate_preset_source`)
 │   │   └── {_faust_stereo,_sample_index,_tuning,_voice_mod,_wavetable_bank}.py  # Internal stereo Faust, sample index, tuning, voice modulation, and multi-frame wavetable bank helpers
 │   ├── fx/                         # Layer 2: studio effects, restoration, spatial, spectral, routing, mastering, and FX preset builders
-│   │   ├── chain.py                # Chainable Pedalboard wrapper + Faust split-band de-esser (298 cataloged FX stages) across 279 `FX_STAGE_REGISTRY` stages
+│   │   ├── chain.py                # Chainable Pedalboard wrapper + Faust split-band de-esser (299 cataloged FX stages) across 280 `FX_STAGE_REGISTRY` stages
 │   │   ├── _ecosystem_base.py      # Shared ecosystem FX parameter validation, stereo sanitization, wet/dry blend, and `_CallableFX` base mixin
 │   │   ├── aquanode_reverb_delay.py # 15 clean-room Aquanode reverbs, delays & time-stretch FX (`AquatonReverb`, `BloomReverb`, `SmoothHall`, `ShimmerReverb`, `SpringerReverb`, `SpringTank`, `ADelaySR`, `DubEcho`, `TapeEcho`, `MultibandDelay`, `FreeDelay`, `BeatRepeat`, `BeatStretcher`, `AudioStretcher`, `ChorusVerb83`)
 │   │   ├── aquanode_filters_eq.py  # 22 clean-room Aquanode filters, EQs, resonators & convolution FX (`BandpassModulator`, `AutoMorphEQ`, `FlowEQ`, `FullFilter`, `PlayableEQ`, `PitchControlEQ`, `PitchLockFilter`, `CenterComb`, `CombFilterStereo`, `EqualLoudness`, `FilterTableEQ`, `Graphic7EQ`, `ProgramEQ`, `ResonanceSuppressor`, `WarmLadder`, `AquaFilter`, `PanFilter`, `ResonateBank`, `ModalBody`, `CepstralIR`, `IRConvolve`, `IRForge`)
@@ -211,7 +211,7 @@ vibewhl/
 │       ├── session.py              # Session (`trim_db`/`fader_db`, `replace_track`, `remove_track`, `Session.validate()`, `Session.inspect()`, `Session.inspect_text()`, `list_targets()`), Track, Bus -> Render Bundle
 │       ├── dawproject.py           # Pure-Python `.dawproject` v1.0 XML/ZIP import and export
 │       ├── rpp.py                  # Pure-Python bidirectional REAPER `.rpp` ASCII project import and export (`export_rpp`, `import_rpp`)
-│       ├── catalog.py              # `instrument_catalog()` (190 instruments), `effect_catalog()` (298 FX stages), `midi_fx_catalog()` (59 entries: 58 stages + MidiFXRack), `modulator_catalog()` (29 modulators), `subsystem_catalog()`, `studio_catalog()`, `CatalogRegistry`
+│       ├── catalog.py              # `instrument_catalog()` (190 instruments), `effect_catalog()` (299 FX stages), `midi_fx_catalog()` (59 entries: 58 stages + MidiFXRack), `modulator_catalog()` (29 modulators), `subsystem_catalog()`, `studio_catalog()`, `CatalogRegistry`
 │       ├── spatial_scene.py        # 3D object-based `SpatialScene` / `SpatialSource` Ambisonic bed & binaural/surround/ADM renderer
 │       ├── aquanode_palettes.py    # Curated Aquatic, Ambient, Dub & Colorbass studio palettes (`AQUANODE_PALETTES`, `AquanodePalette`, `get_aquanode_palette`, `list_aquanode_palettes`)
 │       ├── registry.py             # `InstrumentRegistry` & `get_instrument_registry()`

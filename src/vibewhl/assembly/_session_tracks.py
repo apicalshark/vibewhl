@@ -14,6 +14,7 @@ from vibewhl.assembly._session_models import (
     Track,
     _snapshot_sends,
 )
+from vibewhl.assembly._session_pdc import rewrite_session_fx_sidechain_keys
 from vibewhl.assembly._session_scene import (
     resolve_track_aftertouch_events,
     resolve_track_midi_events,
@@ -376,8 +377,6 @@ class _SessionTracksMixin(_SessionMixinHost):
             self.sidechains = [
                 sc for sc in self.sidechains if sc.target != name and sc.trigger != name
             ]
-        from vibewhl.assembly._session_pdc import rewrite_session_fx_sidechain_keys
-
         rewrite_session_fx_sidechain_keys(self, name, None, kind="track")
         for vca in self.vca_groups.values():
             vca.members = [m for m in vca.members if m not in (name, f"track:{name}")]
@@ -481,8 +480,6 @@ class _SessionTracksMixin(_SessionMixinHost):
                     sc.target = new_name
                 if sc.trigger == old_name:
                     sc.trigger = new_name
-        from vibewhl.assembly._session_pdc import rewrite_session_fx_sidechain_keys
-
         rewrite_session_fx_sidechain_keys(self, old_name, new_name, kind="track")
         for vca in self.vca_groups.values():
             vca.members = [

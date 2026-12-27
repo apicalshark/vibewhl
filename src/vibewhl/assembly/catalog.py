@@ -571,24 +571,7 @@ def _build_effect_catalog_snapshot(
         if desc.deprecated and not include_deprecated:
             continue
         fn = getattr(FXChain, name, None)
-        if callable(fn):
-            params = _stage_param_meta(fn, desc)
-        else:
-            params = [
-                {
-                    "name": pname,
-                    "default": pval,
-                    **(
-                        {
-                            "min": desc.param_ranges[pname][0],
-                            "max": desc.param_ranges[pname][1],
-                        }
-                        if pname in desc.param_ranges
-                        else {}
-                    ),
-                }
-                for pname, pval in desc.defaults.items()
-            ]
+        params = _stage_param_meta(fn, desc) if callable(fn) else []
         presets = list(desc.presets)
         if name == "master_bus" and not presets:
             presets = sorted(MASTER_LOOKS)

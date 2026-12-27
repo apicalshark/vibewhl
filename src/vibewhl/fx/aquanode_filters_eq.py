@@ -762,10 +762,6 @@ class ResonanceSuppressor(_CallableFX):
         self.depth = _validate_finite("depth", self.depth, 0.0, 1.0)
         self.min_hz = _validate_finite("min_hz", self.min_hz, 20.0, 18000.0)
         self.max_hz = _validate_finite("max_hz", self.max_hz, 100.0, 22000.0)
-        if self.min_hz >= self.max_hz:
-            raise ParameterValidationError(
-                f"ResonanceSuppressor min_hz ({self.min_hz}) must be < max_hz ({self.max_hz})"
-            )
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
         self.attack_ms = _validate_finite("attack_ms", self.attack_ms, 0.1, 500.0)
         self.release_ms = _validate_finite("release_ms", self.release_ms, 1.0, 2000.0)

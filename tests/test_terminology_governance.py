@@ -303,6 +303,9 @@ def test_glossary_defines_all_audited_subsystems() -> None:
         "fx/control_room.py": "Control Room Monitoring DSP",
         "fx/spectral_dynamics.py": "Spectral Dynamics",
         "assembly/spatial_scene.py": "Multichannel & Ambisonics Spatial Audio",
+        "core/delivery.py": "Export Config & Dither Mode",
+        "core/session_players.py": "Playlist",
+        "instruments/modular_synth.py": "Modulation Graph",
     }
     src_root = REPO_ROOT / "src" / "vibewhl"
     live_public_modules: set[str] = set()
@@ -474,10 +477,23 @@ def test_public_exports_avoid_unaliased_forbidden_synonyms() -> None:
             }
         ),
         "vibewhl.fx": frozenset(
-            {"AudioEffectRack", "CHANNEL_MODES", "apply_channel_mode"}
+            {
+                "AudioEffectRack",
+                "CHANNEL_MODES",
+                "apply_channel_mode",
+                "build_effect_rack_from_preset",
+                "preset_from_effect_rack",
+            }
         ),
         "vibewhl.instruments": frozenset({"InstrumentRack", "RackLayer"}),
-        "vibewhl.assembly": frozenset(),
+        "vibewhl.assembly": frozenset(
+            {
+                "build_effect_rack_from_preset",
+                "build_midi_fx_rack_from_preset",
+                "preset_from_effect_rack",
+                "preset_from_midi_fx_rack",
+            }
+        ),
         "vibewhl.theory": frozenset(),
     }
     packages = (
