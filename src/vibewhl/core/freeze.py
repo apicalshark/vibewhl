@@ -488,6 +488,23 @@ def _serialize_pattern_for_freeze(pat: Any) -> dict[str, Any]:
             }
             for b in getattr(pat, "pitch_bends", [])
         ],
+        "aftertouch_events": [
+            {
+                "value": _serialize_value(getattr(e, "value", 0)),
+                "beat": _serialize_value(getattr(e, "beat", 0.0)),
+                "channel": int(getattr(e, "channel", 0)),
+            }
+            for e in getattr(pat, "aftertouch_events", [])
+        ],
+        "polytouch_events": [
+            {
+                "pitch": int(getattr(e, "pitch", 0)),
+                "value": _serialize_value(getattr(e, "value", 0)),
+                "beat": _serialize_value(getattr(e, "beat", 0.0)),
+                "channel": int(getattr(e, "channel", 0)),
+            }
+            for e in getattr(pat, "polytouch_events", [])
+        ],
     }
 
 

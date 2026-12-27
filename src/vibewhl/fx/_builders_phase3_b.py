@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from vibewhl.core.catalog import Param
 
@@ -311,4 +311,54 @@ class _FXBuilders6Mixin:
                 mix=mix,
             ),
             name="vocal_doubler",
+        )
+
+    def resonance_suppressor(
+        self,
+        *,
+        threshold_db: float = -18.0,
+        depth: float = 0.65,
+        min_hz: float = 800.0,
+        max_hz: float = 12000.0,
+        mix: float = 1.0,
+        sidechain: Any | None = None,
+        attack_ms: float = 10.0,
+        release_ms: float = 80.0,
+        sharpness: float = 0.5,
+        selectivity: float = 0.5,
+        max_reduction_db: float = 18.0,
+        stereo_link: float = 0.5,
+        stereo_mode: str = "lr",
+        stereo_balance: float = 0.0,
+        delta: bool = False,
+        emphasis_bands: Any | None = None,
+        n_fft: int = 2048,
+        hop_length: int = 512,
+    ) -> FXChain:
+        """Studio-grade Hann-STFT dynamic harsh-resonance suppressor."""
+        from vibewhl.fx.aquanode_filters_eq import ResonanceSuppressor
+
+        proc = ResonanceSuppressor(
+            threshold_db=threshold_db,
+            depth=depth,
+            min_hz=min_hz,
+            max_hz=max_hz,
+            mix=mix,
+            sidechain=sidechain,
+            attack_ms=attack_ms,
+            release_ms=release_ms,
+            sharpness=sharpness,
+            selectivity=selectivity,
+            max_reduction_db=max_reduction_db,
+            stereo_link=stereo_link,
+            stereo_mode=stereo_mode,  # type: ignore[arg-type]
+            stereo_balance=stereo_balance,
+            delta=delta,
+            emphasis_bands=emphasis_bands,
+            n_fft=n_fft,
+            hop_length=hop_length,
+        )
+        return self.add_stage(  # type: ignore[attr-defined, no-any-return]
+            lambda b: proc.process(b),
+            name="resonance_suppressor",
         )

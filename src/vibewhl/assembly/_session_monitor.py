@@ -11,6 +11,11 @@ import numpy as np
 
 from vibewhl.core.analysis import analyze_audio, compare_to_reference
 from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.delivery import (
+    DeliveryPreset,
+    resolve_delivery_preset,
+    validate_lossy_codec,
+)
 from vibewhl.core.errors import (
     LookupValidationError,
     ParameterValidationError,
@@ -33,6 +38,10 @@ else:
 
 ListenMode = Literal["pfl", "afl"]
 _VALID_LISTEN_MODES: frozenset[str] = frozenset({"pfl", "afl"})
+SpatialFolddownMode = Literal["none", "stereo", "binaural", "mono"]
+_VALID_SPATIAL_FOLDDOWN_MODES: frozenset[str] = frozenset(
+    {"none", "stereo", "binaural", "mono"}
+)
 
 
 @dataclass
@@ -49,6 +58,12 @@ class ControlRoomConfig:
     crossfeed_cutoff_hz: float = 700.0
     crossfeed_feed_db: float = -4.5
     channel_mode: str = "stereo"
+    codec_preview: str | None = None
+    codec_bitrate: str | int = "128k"
+    codec_artifacts_only: bool = False
+    loudness_target: str | DeliveryPreset | None = None
+    loudness_allow_boost: bool = False
+    spatial_folddown: SpatialFolddownMode = "none"
 
     def __post_init__(self) -> None:
         self.dim_db = validate_finite_float("ControlRoomConfig.dim_db", self.dim_db)
@@ -65,6 +80,20 @@ class ControlRoomConfig:
         )
         if self.headphone_cal is not None:
             self.headphone_cal = tuple(self.headphone_cal)
+        if self.codec_preview is not None:
+            self.codec_preview = validate_lossy_codec(self.codec_preview)
+        self.codec_artifacts_only = bool(self.codec_artifacts_only)
+        if self.loudness_target is not None:
+            self.loudness_target = resolve_delivery_preset(self.loudness_target)
+        self.loudness_allow_boost = bool(self.loudness_allow_boost)
+        sf_norm = str(self.spatial_folddown).strip().lower()
+        if sf_norm not in _VALID_SPATIAL_FOLDDOWN_MODES:
+            raise ParameterValidationError(
+                f"ControlRoomConfig.spatial_folddown must be one of {sorted(_VALID_SPATIAL_FOLDDOWN_MODES)}, got {self.spatial_folddown!r}",
+                parameter="spatial_folddown",
+                value=self.spatial_folddown,
+            )
+        self.spatial_folddown = sf_norm  # type: ignore[assignment]
 
 
 @dataclass
@@ -198,6 +227,12 @@ class _SessionMonitorMixin(_SessionMixinHost):
         crossfeed_cutoff_hz: float | None = None,
         crossfeed_feed_db: float | None = None,
         channel_mode: str | None = None,
+        codec_preview: str | None = None,
+        codec_bitrate: str | int | None = None,
+        codec_artifacts_only: bool | None = None,
+        loudness_target: str | DeliveryPreset | None = None,
+        loudness_allow_boost: bool | None = None,
+        spatial_folddown: str | None = None,
     ) -> Any:
         """Configure the non-printing Control Room monitoring bus."""
         if config is not None:
@@ -235,20 +270,82 @@ class _SessionMonitorMixin(_SessionMixinHost):
             )
         if channel_mode is not None:
             cfg.channel_mode = validate_channel_mode(channel_mode)
+        if codec_preview is not None:
+            cfg.codec_preview = (
+                None
+                if str(codec_preview).strip().lower() in ("", "none", "off")
+                else validate_lossy_codec(codec_preview)
+            )
+        if codec_bitrate is not None:
+            cfg.codec_bitrate = codec_bitrate
+        if codec_artifacts_only is not None:
+            cfg.codec_artifacts_only = bool(codec_artifacts_only)
+        if loudness_target is not None:
+            if isinstance(loudness_target, str) and loudness_target.strip().lower() in (
+                "",
+                "none",
+                "off",
+            ):
+                cfg.loudness_target = None
+            else:
+                cfg.loudness_target = resolve_delivery_preset(loudness_target)
+        if loudness_allow_boost is not None:
+            cfg.loudness_allow_boost = bool(loudness_allow_boost)
+        if spatial_folddown is not None:
+            sf_norm = str(spatial_folddown).strip().lower()
+            if sf_norm not in _VALID_SPATIAL_FOLDDOWN_MODES:
+                raise ParameterValidationError(
+                    f"spatial_folddown must be one of {sorted(_VALID_SPATIAL_FOLDDOWN_MODES)}, got {spatial_folddown!r}",
+                    parameter="spatial_folddown",
+                    value=spatial_folddown,
+                )
+            cfg.spatial_folddown = sf_norm  # type: ignore[assignment]
         return self
 
     def monitor(
         self,
-        buf: AudioBuffer | None = None,
+        buf: Any = None,
         **render_kwargs: Any,
     ) -> AudioBuffer:
-        """Audition a rendered mix through the non-printing Control Room bus."""
+        """Audition a rendered mix (or multichannel spatial buffer) through the non-printing Control Room bus."""
+        cfg = self._ensure_monitor_state()
         if buf is not None:
             out = buf
         else:
             prev = self.render_preview(**render_kwargs)
             out = prev.audio if hasattr(prev, "audio") else prev
-        cfg = self._ensure_monitor_state()
+
+        from vibewhl.core.multichannel import ChannelLayout, MultichannelBuffer
+
+        if isinstance(out, MultichannelBuffer):
+            from vibewhl.fx.ambisonics import (
+                decode_foa_binaural,
+                decode_foa_surround,
+                downmix_surround_to_stereo,
+            )
+
+            fold = cfg.spatial_folddown if cfg.spatial_folddown != "none" else "stereo"
+            if out.layout in (ChannelLayout.FOA_AMBIX, ChannelLayout.FOA_FUMA):
+                if fold == "binaural":
+                    out = decode_foa_binaural(out)
+                else:
+                    out = downmix_surround_to_stereo(
+                        decode_foa_surround(out, layout=ChannelLayout.SURROUND_5_1)
+                    )
+            elif out.layout in (
+                ChannelLayout.SURROUND_5_1,
+                ChannelLayout.SURROUND_7_1,
+            ):
+                out = downmix_surround_to_stereo(out)
+            else:
+                out = out.to_stereo()
+            if fold == "mono":
+                m = (0.5 * (out.data[0] + out.data[1])).astype(np.float32)
+                out = AudioBuffer(np.vstack([m, m]))
+        elif cfg.spatial_folddown == "mono" and isinstance(out, AudioBuffer):
+            m = (0.5 * (out.data[0] + out.data[1])).astype(np.float32)
+            out = AudioBuffer(np.vstack([m, m]))
+
         if not cfg.enabled:
             return out
         return apply_control_room_dsp(
@@ -262,6 +359,11 @@ class _SessionMonitorMixin(_SessionMixinHost):
             mono=cfg.mono,
             dim_db=cfg.dim_db,
             fx=cfg.fx,
+            loudness_target=cfg.loudness_target,
+            loudness_allow_boost=cfg.loudness_allow_boost,
+            codec_preview=cfg.codec_preview,
+            codec_bitrate=cfg.codec_bitrate,
+            codec_artifacts_only=cfg.codec_artifacts_only,
         )
 
     # ------------------------------------------------------------------

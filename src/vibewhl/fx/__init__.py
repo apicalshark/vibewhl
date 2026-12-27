@@ -345,7 +345,9 @@ if TYPE_CHECKING:
         parametric_eq,
     )
     from vibewhl.fx.presets import (
+        build_effect_rack_from_preset,
         build_fx_chain_from_preset,
+        preset_from_effect_rack,
         preset_from_fx_chain,
     )
     from vibewhl.fx.restoration import (
@@ -517,6 +519,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "automated_filter": "vibewhl.fx.effects",
     "bass_booster": "vibewhl.fx.effects",
     "bitcrusher": "vibewhl.fx.effects",
+    "build_effect_rack_from_preset": "vibewhl.fx.presets",
     "build_fx_chain_from_preset": "vibewhl.fx.presets",
     "dispersion": "vibewhl.fx.effects",
     "dynamic_eq": "vibewhl.fx.effects",
@@ -528,6 +531,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "lomm": "vibewhl.fx.effects",
     "multiband_compressor": "vibewhl.fx.effects",
     "multitap_echo": "vibewhl.fx.effects",
+    "preset_from_effect_rack": "vibewhl.fx.presets",
     "preset_from_fx_chain": "vibewhl.fx.presets",
     "resonant_filter": "vibewhl.fx.effects",
     "rotary_speaker": "vibewhl.fx.effects",
@@ -1055,6 +1059,7 @@ __all__ = [
     "binaural_orbit",
     "binaural_pan",
     "bitcrusher",
+    "build_effect_rack_from_preset",
     "build_fx_chain_from_preset",
     "build_master_chain",
     "build_master_look_chain",
@@ -1114,6 +1119,7 @@ __all__ = [
     "phase_align",
     "ping_pong_delay",
     "pitch_correct",
+    "preset_from_effect_rack",
     "preset_from_fx_chain",
     "register_fx_stage",
     "resolve_delivery_preset",

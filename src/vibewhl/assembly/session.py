@@ -23,6 +23,7 @@ from vibewhl.assembly._render_plan import RenderPlan
 from vibewhl.assembly._session_bounce import _SessionBounceMixin
 from vibewhl.assembly._session_buses import _SessionBusesMixin
 from vibewhl.assembly._session_export import _SessionExportMixin
+from vibewhl.assembly._session_folders import _SessionFoldersMixin
 from vibewhl.assembly._session_freeze import _SessionFreezeMixin
 from vibewhl.assembly._session_inspect import _SessionInspectMixin
 from vibewhl.assembly._session_inspect_views import _SessionInspectViewsMixin
@@ -31,6 +32,7 @@ from vibewhl.assembly._session_mod_routes import _SessionModRoutesMixin
 from vibewhl.assembly._session_models import (
     _DEFAULT_MASTER_BUS,
     Bus,
+    FolderTrack,
     MixLinkGroup,
     MixVariant,
     ModulationRoute,
@@ -67,6 +69,7 @@ from vibewhl.assembly._session_render import _SessionRenderMixin
 from vibewhl.assembly._session_ripple import _SessionRippleMixin
 from vibewhl.assembly._session_routing import _SessionRoutingMixin
 from vibewhl.assembly._session_snapshots import MixSnapshot, _SessionSnapshotMixin
+from vibewhl.assembly._session_spatial import _SessionSpatialMixin
 from vibewhl.assembly._session_strips import _SessionStripsMixin
 from vibewhl.assembly._session_targets import _SessionTargetsMixin
 from vibewhl.assembly._session_tracks import _SessionTracksMixin
@@ -106,6 +109,8 @@ class Session(
     _SessionModulationMixin,
     _SessionRoutingMixin,
     _SessionMonitorMixin,
+    _SessionSpatialMixin,
+    _SessionFoldersMixin,
     _SessionInspectMixin,
     _SessionInspectViewsMixin,
     _SessionValidationMixin,
@@ -129,6 +134,7 @@ class Session(
     buses: dict[str, Bus] = field(default_factory=dict)
     vca_groups: dict[str, VCAGroup] = field(default_factory=dict)
     link_groups: dict[str, MixLinkGroup] = field(default_factory=dict)
+    folders: dict[str, FolderTrack] = field(default_factory=dict)
     sidechains: list[SidechainRoute] = field(default_factory=list)
     master_fx: FXChain | None = None
     master_gain_db: float = 0.0

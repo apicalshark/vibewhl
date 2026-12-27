@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 if TYPE_CHECKING:
     from vibewhl.assembly._session_models import (
         Bus,
+        FolderTrack,
         MixLinkGroup,
         ModulationRoute,
         SidechainRoute,
@@ -46,6 +47,7 @@ class _SessionMixinHost:
     buses: dict[str, Bus]
     vca_groups: dict[str, VCAGroup]
     link_groups: dict[str, MixLinkGroup]
+    folders: dict[str, FolderTrack]
     sidechains: list[SidechainRoute]
     master_fx: FXChain | None
     master_gain_db: float
@@ -90,6 +92,15 @@ class _SessionMixinHost:
 
     # Cross-mixin helper method protocols (implemented on sibling mixins).
     def _apply_sidechain_route(self, *args: Any, **kwargs: Any) -> AudioBuffer:
+        raise NotImplementedError
+
+    def render(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    def get_track(self, name: str) -> Track:
+        raise NotImplementedError
+
+    def get_folder_tree(self) -> list[dict[str, Any]]:
         raise NotImplementedError
 
     def _assemble_track_source(self, *args: Any, **kwargs: Any) -> AudioBuffer:

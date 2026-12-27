@@ -16,19 +16,23 @@ from vibewhl.core.presets import (
     Preset,
     PresetKind,
     build_midi_fx_chain_from_preset,
+    build_midi_fx_rack_from_preset,
     load_preset,
     notes_from_preset,
     pattern_from_preset,
     preset_from_instrument,
     preset_from_midi_fx_chain,
+    preset_from_midi_fx_rack,
     preset_from_pattern,
     save_preset,
 )
 from vibewhl.fx.presets import (
     _build_chain_from_specs,
     _fx_chain_to_specs,
+    build_effect_rack_from_preset,
     build_fx_chain_from_preset,
     fx_chain_to_specs,
+    preset_from_effect_rack,
     preset_from_fx_chain,
 )
 from vibewhl.instruments._preset_validation import (
@@ -44,6 +48,7 @@ from vibewhl.instruments.drum_synth import DrumSynth
 from vibewhl.instruments.electric_piano import ElectricPianoEngine
 from vibewhl.instruments.faust_synths import Synth
 from vibewhl.instruments.granular import GranularSynth
+from vibewhl.instruments.modular_synth import ModularSynth
 from vibewhl.instruments.parameterized_synths import (
     DrawbarOrgan,
     FMSynth,
@@ -76,6 +81,7 @@ PlayableInstrument: TypeAlias = (
     | SpectralSynth
     | DrumSynth
     | ElectricPianoEngine
+    | ModularSynth
 )
 
 __all__ = [
@@ -92,16 +98,20 @@ __all__ = [
     "_fx_chain_to_specs",
     "_validate_preset_paths",
     "_validate_preset_source",
+    "build_effect_rack_from_preset",
     "build_fx_chain_from_preset",
     "build_instrument_from_preset",
     "build_midi_fx_chain_from_preset",
+    "build_midi_fx_rack_from_preset",
     "fx_chain_to_specs",
     "load_preset",
     "notes_from_preset",
     "pattern_from_preset",
+    "preset_from_effect_rack",
     "preset_from_fx_chain",
     "preset_from_instrument",
     "preset_from_midi_fx_chain",
+    "preset_from_midi_fx_rack",
     "preset_from_pattern",
     "save_preset",
 ]
@@ -256,6 +266,7 @@ _INSTRUMENT_PRESET_BUILDERS: dict[str, _InstrumentPresetBuilder] = {
     "spectral_synth": _wrap_path_gated_builder(SpectralSynth.from_preset),
     "spectral": _wrap_path_gated_builder(SpectralSynth.from_preset),
     "electric_piano": _wrap_simple_builder(ElectricPianoEngine.from_preset),
+    "modular_synth": _wrap_simple_builder(ModularSynth.from_preset),
     "studio_instrument": _wrap_studio_instrument_builder,
 }
 

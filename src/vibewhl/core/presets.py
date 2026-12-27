@@ -56,6 +56,7 @@ PresetKind = Literal[
     "spectral_synth",
     "spectral",
     "electric_piano",
+    "modular_synth",
     "studio_instrument",
     "channel_strip",
     "bus_strip",
@@ -276,6 +277,7 @@ class RackLayerSpec(BaseModel):
     selector_fade: tuple[float, float] = (0.0, 0.0)
     midi_fx: list[MidiFXStageSpec] = Field(default_factory=list)
     midi_fx_seed: int = 0
+    midi_fx_rack: Preset | None = None
     effects: list[FXStageSpec] = Field(default_factory=list)
     gain_db: float = 0.0
     pan: float = Field(default=0.0, ge=-1.0, le=1.0)

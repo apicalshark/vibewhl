@@ -3102,6 +3102,8 @@ class Synth(ExpressiveInstrumentMixin):
         ] = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        aftertouch_events: Sequence[Any] | None = None,
+        polytouch_events: Sequence[Any] | None = None,
         param_automation: Mapping[str, Any] | None = None,
         tuning: Any | None = None,
         oversample: Annotated[
@@ -3127,6 +3129,8 @@ class Synth(ExpressiveInstrumentMixin):
         - ``cc_events``: CC64 sustain pedal, CC11/CC7 expression/volume, CC1 mod/vibrato/vowel,
           CC74 cutoff/brightness.
         - ``pitch_bends``: continuous ``PitchBendEvent`` curves in semitones.
+        - ``aftertouch_events`` & ``polytouch_events``: channel and polyphonic aftertouch
+          routed natively to ``pressure`` modulation routes (poly > channel).
         - Per-note ``fine_pitch_cents``, ``slide``, ``porta``, ``pan``, and ``expression``
           (``NoteExpression.timbre`` maps to a supported timbre control such as ``vowel``,
           ``cutoff``, ``brightness``, ``bow_pressure``, or ``breath`` when present on the
@@ -3136,6 +3140,14 @@ class Synth(ExpressiveInstrumentMixin):
           ``AutomationLane``, ``Modulator``, or sample-indexed control array.
         - ``oversample``: optional 1, 2, or 4x Python-side oversampling via ``soxr`` downsampling.
         """
+        if aftertouch_events or polytouch_events:
+            from vibewhl.core.playlist import project_aftertouch_to_notes
+
+            notes = project_aftertouch_to_notes(
+                notes,
+                aftertouch_events=aftertouch_events,
+                polytouch_events=polytouch_events,
+            )
         os_factor = self.oversample if oversample is None else int(oversample)
         if os_factor not in (1, 2, 4):
             raise ValueError(f"oversample must be 1, 2, or 4, got {os_factor}")

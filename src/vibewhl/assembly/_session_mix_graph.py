@@ -34,7 +34,6 @@ from vibewhl.assembly._session_mix_waves import (
 from vibewhl.assembly._session_models import (
     ModulationRoute,
     SendRoute,
-    SidechainRoute,
     Track,
 )
 from vibewhl.assembly._session_multiout import (
@@ -45,7 +44,6 @@ from vibewhl.assembly._session_pdc import (
     finalize_pdc_outputs,
     pdc_bus_delta,
     pdc_master_delta,
-    resolve_pdc_sidechain_trigger,
     resolve_shifted_bus_lane,
     shift_pdc_curves,
 )
@@ -317,10 +315,11 @@ class _SessionMixGraphMixin(_SessionMixinHost):
 
         _accum_inplace = accum_inplace_helper
 
-        def _resolve_sidechain_trigger(route: SidechainRoute) -> AudioBuffer | None:
-            return resolve_pdc_sidechain_trigger(
+        from vibewhl.assembly._session_pdc import make_mix_graph_sidechain_resolvers
+
+        _resolve_sidechain_trigger, _make_fx_sc_res = (
+            make_mix_graph_sidechain_resolvers(
                 self,
-                route,
                 internal_total=internal_total,
                 tl=tl,
                 source_cache=source_cache,
@@ -330,6 +329,7 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                 sidechain_trigger_accum=sidechain_trigger_accum,
                 pdc_plan=pdc_plan,
             )
+        )
 
         # Pre-evaluate VCA group modulation curves before processing member tracks/buses.
         if self.vca_groups:
@@ -368,6 +368,7 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                 used_frozen_fx=used_frozen_fx,
                 apply_offset=apply_offset,
                 sc_accum_lat=pdc_plan["sc_accum_lat"] if max_pdc > 0 else None,
+                sidechain_resolver=_make_fx_sc_res(0),
             )
 
         def _compute_track_node(
@@ -394,6 +395,7 @@ class _SessionMixGraphMixin(_SessionMixinHost):
         def _compute_bus_node(
             b_name: str, bus: Any, b_buf: AudioBuffer, bus_sends: dict[str, SendRoute]
         ) -> tuple[AudioBuffer, AudioBuffer, AudioBuffer | None, AudioBuffer]:
+            b_lat = pdc_plan["bus_in_lat"].get(b_name, 0) if max_pdc > 0 else 0
             return compute_bus_node_helper(
                 self,
                 b_name=b_name,
@@ -409,8 +411,9 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                 apply_width_only=_apply_width_only,
                 apply_width_pan=_apply_width_pan,
                 resolve_sidechain_trigger=_resolve_sidechain_trigger,
-                bus_in_lat=pdc_plan["bus_in_lat"].get(b_name, 0) if max_pdc > 0 else 0,
+                bus_in_lat=b_lat,
                 sc_accum_lat=pdc_plan["sc_accum_lat"] if max_pdc > 0 else None,
+                sidechain_resolver=_make_fx_sc_res(b_lat),
             )
 
         def _route_sends(

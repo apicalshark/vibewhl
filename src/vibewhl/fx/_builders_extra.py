@@ -395,11 +395,12 @@ class _FXBuilders3Mixin(_FXChainMixinHost):
         formant_shift_bands: float = 0.0,
         carrier_freq_hz: float = 110.0,
         mix: float = 1.0,
-        sidechain: AudioBuffer | None = None,
+        sidechain: AudioBuffer | str | None = None,
     ) -> FXChain:
         """16-to-32-band Linkwitz-Riley (LR4) channel vocoder with external or internal carrier."""
         from vibewhl.fx.vocal_dsp import vocoder as _vocoder
 
+        eff_sc = sidechain if isinstance(sidechain, AudioBuffer) else None
         return self.add_stage(
             lambda b: _vocoder(
                 b,
@@ -412,7 +413,7 @@ class _FXBuilders3Mixin(_FXChainMixinHost):
                 formant_shift_bands=formant_shift_bands,
                 carrier_freq_hz=carrier_freq_hz,
                 mix=mix,
-                sidechain=sidechain,
+                sidechain=eff_sc,
             ),
             name="vocoder",
         )

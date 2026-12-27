@@ -21,7 +21,14 @@ from vibewhl.core.dsp import (
     _rbj_lowpass_sos,
 )
 from vibewhl.core.params import ParameterSpec
-from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
+from vibewhl.core.timeline import (
+    AftertouchEvent,
+    CCEvent,
+    NoteEvent,
+    PitchBendEvent,
+    PolyAftertouchEvent,
+    Timeline,
+)
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
 
 
@@ -39,6 +46,8 @@ class InstrumentProtocol(Protocol):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        aftertouch_events: Sequence[AftertouchEvent] | None = None,
+        polytouch_events: Sequence[PolyAftertouchEvent] | None = None,
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer: ...
@@ -63,6 +72,8 @@ class MultiOutInstrumentProtocol(InstrumentProtocol, Protocol):
         default_bus: str = "master",
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        aftertouch_events: Sequence[AftertouchEvent] | None = None,
+        polytouch_events: Sequence[PolyAftertouchEvent] | None = None,
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> dict[str, AudioBuffer]: ...
@@ -304,14 +315,21 @@ class ChannelMidiCache:
         pitch_bends: Sequence[PitchBendEvent] | None,
         tl: Timeline,
         total_samples: int,
+        *,
+        aftertouch_events: Sequence[AftertouchEvent] | None = None,
+        polytouch_events: Sequence[PolyAftertouchEvent] | None = None,
     ) -> None:
         self._cc_events = cc_events
         self._pitch_bends = pitch_bends
+        self._aftertouch_events = aftertouch_events
+        self._polytouch_events = polytouch_events
         self._tl = tl
         self._total_samples = total_samples
         self._cc_cache: dict[tuple[int, int, int, bool], np.ndarray | None] = {}
         self._sustain_cache: dict[int, tuple[list[int], list[int]]] = {}
         self._pb_cache: dict[int, tuple[np.ndarray | None, float]] = {}
+        self._at_cache: dict[int, np.ndarray | None] = {}
+        self._poly_cache: dict[tuple[int, int], np.ndarray | None] = {}
 
     def cc_curve(
         self,
@@ -383,6 +401,120 @@ class ChannelMidiCache:
             else:
                 self._pb_cache[channel] = (None, 1.0)
         return self._pb_cache[channel]
+
+    def aftertouch(self, channel: int) -> np.ndarray | None:
+        """Return cached normalized ``[0.0, 1.0]`` channel aftertouch curve for ``channel``."""
+        if not self._aftertouch_events:
+            return None
+        if channel not in self._at_cache:
+            ch_ev = [
+                e for e in self._aftertouch_events if int(e.channel) == int(channel)
+            ]
+            self._at_cache[channel] = (
+                build_aftertouch_curve(ch_ev, self._tl, self._total_samples)
+                if ch_ev
+                else None
+            )
+        return self._at_cache[channel]
+
+    def polytouch(self, channel: int, pitch: int) -> np.ndarray | None:
+        """Return cached normalized ``[0.0, 1.0]`` polyphonic aftertouch curve for ``(channel, pitch)``."""
+        if not self._polytouch_events:
+            return None
+        key = (int(channel), int(pitch))
+        if key not in self._poly_cache:
+            ev = [
+                e
+                for e in self._polytouch_events
+                if int(e.channel) == key[0] and int(e.note) == key[1]
+            ]
+            self._poly_cache[key] = (
+                build_polytouch_curve(ev, self._tl, self._total_samples) if ev else None
+            )
+        return self._poly_cache[key]
+
+    def pressure_for_note(self, channel: int, pitch: int) -> np.ndarray | None:
+        """Return effective pressure curve for ``(channel, pitch)`` with poly > channel precedence."""
+        poly = self.polytouch(channel, pitch)
+        if poly is not None:
+            return poly
+        return self.aftertouch(channel)
+
+
+def build_aftertouch_curve(
+    aftertouch_events: Sequence[AftertouchEvent] | None,
+    tl: Timeline,
+    total_samples: int,
+    *,
+    channel: int | None = None,
+) -> np.ndarray:
+    """Build a normalized ``[0.0, 1.0]`` sample-accurate channel aftertouch curve."""
+    if total_samples <= 0:
+        return np.zeros(0, dtype=np.float32)
+    if not aftertouch_events:
+        return np.zeros(total_samples, dtype=np.float32)
+    pts = sorted(
+        [
+            (tl.beats_to_samples(e.beat), float(np.clip(e.value, 0, 127)) / 127.0)
+            for e in aftertouch_events
+            if channel is None or int(e.channel) == int(channel)
+        ],
+        key=lambda x: x[0],
+    )
+    if not pts:
+        return np.zeros(total_samples, dtype=np.float32)
+    if pts[0][0] > 0:
+        xs = np.array(
+            [0, max(0, pts[0][0] - 1)] + [p[0] for p in pts] + [total_samples],
+            dtype=np.float64,
+        )
+        ys = np.array([0.0, 0.0] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+    else:
+        xs = np.array([0] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
+        ys = np.array(
+            [pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64
+        )
+    idx = np.arange(total_samples, dtype=np.float64)
+    return np.interp(idx, xs, ys).astype(np.float32)
+
+
+def build_polytouch_curve(
+    polytouch_events: Sequence[PolyAftertouchEvent] | None,
+    tl: Timeline,
+    total_samples: int,
+    *,
+    channel: int | None = None,
+    pitch: int | None = None,
+) -> np.ndarray:
+    """Build a normalized ``[0.0, 1.0]`` sample-accurate polyphonic aftertouch curve."""
+    if total_samples <= 0:
+        return np.zeros(0, dtype=np.float32)
+    if not polytouch_events:
+        return np.zeros(total_samples, dtype=np.float32)
+    pts = sorted(
+        [
+            (tl.beats_to_samples(e.beat), float(np.clip(e.value, 0, 127)) / 127.0)
+            for e in polytouch_events
+            if (channel is None or int(e.channel) == int(channel))
+            and (pitch is None or int(e.note) == int(pitch))
+        ],
+        key=lambda x: x[0],
+    )
+    if not pts:
+        return np.zeros(total_samples, dtype=np.float32)
+    if pts[0][0] > 0:
+        xs = np.array(
+            [0, max(0, pts[0][0] - 1)] + [p[0] for p in pts] + [total_samples],
+            dtype=np.float64,
+        )
+        ys = np.array([0.0, 0.0] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+    else:
+        xs = np.array([0] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
+        ys = np.array(
+            [pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64
+        )
+    idx = np.arange(total_samples, dtype=np.float64)
+    return np.interp(idx, xs, ys).astype(np.float32)
 
 
 def build_pitch_bend_curve(

@@ -78,6 +78,7 @@ vibewhl/
 │   │   ├── modulation.py           # `LFO`, `ADSRModulator`, `EnvelopeFollower`, `StepModulator`, `MacroKnob`, `ModulationGraph`
 │   │   ├── midi_fx.py              # `MidiFXChain` non-destructive MIDI FX processing
 │   │   ├── midi_fx_rack.py         # `MidiFXRack`, `MidiFXRackChain`, `MidiMacroMapping`, MPE expression & session players
+│   │   ├── session_players.py      # Arrangement-aware `SessionPlayer` accompaniment generators (`ArrangementContext`, `SectionProfile`, `BassPlayer`, `KeyboardPlayer`, `GuitarPlayer`, `DrummerPlayer`)
 │   │   ├── metronome.py            # Tempo/meter-aware click track & count-in synthesizer (`render_click_track`, `prepend_count_in`)
 │   │   ├── pitch_map.py            # Non-destructive note-level audio pitch/timing/formant map (`AudioPitchMap`, `PitchNote`)
 │   │   ├── scene_matrix.py         # Clip-matrix arrangement compiler (`SceneMatrix`, `Scene`, `ClipSlot`, `FollowAction`, `CompiledSceneMatrix`)
@@ -97,7 +98,8 @@ vibewhl/
 │   │   ├── score_io.py             # Pure-Python MusicXML, ABC, LilyPond & MuseScore import/export (`ScoreData`, `import_score`, `export_score`)
 │   │   ├── timeline_interchange.py # Pure-Python timeline cue interchange (`TimelineCue`, CSV, CMX3600 EDL, FCPXML, SRT, WebVTT)
 │   │   ├── interchange.py          # Structured `InterchangeReport` & `InterchangeIssue` fidelity diagnostics
-│   │   ├── export.py               # Unified multi-format `ExportConfig`, `ExportFormat`, `ExportMetadata`, `read_audio_metadata`
+│   │   ├── export.py               # Unified multi-format `ExportConfig`, `ExportFormat`, `ExportMetadata`, `read_audio_metadata`, `export_adm_bwf`
+│   │   ├── delivery.py             # Streaming/broadcast `DeliveryPreset` / `DELIVERY_PRESETS`, loudness penalty analysis, and lossy codec roundtrip preview (`roundtrip_lossy_codec`, `CodecRoundtripReport`)
 │   │   ├── dither.py               # Deterministic TPDF & noise-shaped quantization dithering (`DitherMode`, `apply_dither`)
 │   │   ├── playback.py             # Optional local OS CLI / `sounddevice` auditioning (`play_audio`) with headless fallback
 │   │   ├── sms_synth.py            # Sinusoidal + Stochastic Spectral Modeling Synthesis (`SMSModel`, `analyze_sms`, `synthesize_sms`)
@@ -145,6 +147,7 @@ vibewhl/
 │   │   ├── physical_synth.py       # Parameterized exciter + resonator physical-modeling Faust synthesizer (`PhysicalSynth`, `PHYSICAL_PRESETS`)
 │   │   ├── spectral_synth.py       # Polyphonic additive / SMS spectral resynthesis instrument (`SpectralSynth`, `SPECTRAL_PRESETS`)
 │   │   ├── granular.py             # `GranularSynth`
+│   │   ├── modular_synth.py        # Playable modular synthesizer instrument (`ModularSynth`, `MODULAR_SYNTH_PRESETS`, `build_modular_starter_patch`) backed by `AquanodeModularPatch`
 │   │   ├── wavetable.py            # Multi-frame bandlimited mipmap `WavetableSynth` (`.wt` loader, warp modes, unison, Osc 2, Sub, multi-mode filter, mod matrix)
 │   │   ├── aquanode_presets.py     # Pure-Python preset & MIDI loaders for Aquanode packs (`.syx` DX7, `.vital` wavetable/synth, `.fxp` Alpha 3, `.mid` patterns)
 │   │   ├── aquanode_synths.py      # 11 clean-room pure-Python/NumPy/SciPy Aquanode synths (`DX7Synth`, `AliasSynth`, `AlphaBetaSynth`, `CombWeaveSynth`, `DropletsSynth`, `FM12Synth`, `PhizmOscSynth`, `SampleFieldSynth`, `SoundscapeEcologySynth`, `TidebreezeSynth`, `TablaSynth`)
@@ -225,7 +228,9 @@ vibewhl/
 │       ├── _parallel_render.py     # Unified parallel rendering engine (`RenderTask`, `render_tasks_parallel`, `resolve_render_workers`, BLAS guard, Faust main-thread serialization, spawn SF2 pool)
 │       ├── _render_plan.py         # Pure-Python `RenderPlan` preflight planner & `MixVariant` descriptors
 │       ├── _session_bounce.py      # In-place track bounce (`bounce_track`, `bounce_in_place`) and freeze-backed stems
+│       ├── _session_folders.py     # Hierarchical `FolderTrack` management (`add_folder`, `remove_folder`, `assign_to_folder`, `get_folder_tree`) and phase-locked multitrack warp quantization
 │       ├── _session_monitor.py     # Control Room monitoring (`ControlRoomConfig`, `set_control_room`, `set_reference`, `ReferenceABResult`)
+│       ├── _session_spatial.py     # Opt-in spatial Session mixin (`set_track_spatial`, `get_track_spatial`, `build_spatial_scene`, `render_spatial`, `export_adm_bwf`)
 │       ├── _session_multiout.py    # Per-pad DrumKit and per-layer InstrumentRack multi-out routing (`render_live_multiout_stems`, `route_live_multiout_stems`, `validate_multiout_tracks`)
 │       ├── _session_scene.py       # Scene matrix session application & track articulation post-processing (`apply_scene_matrix_to_session`, `apply_track_midi_post`)
 │       └── _session_{buses,export,freeze,freeze_fingerprint,freeze_sidechain,inspect,inspect_text,inspect_views,mix_graph,mix_helpers,mix_waves,mod_routes,models,modulation,pdc,preview,preview_window,render,render_export,ripple,routing,sections,snapshots,strips,targets,tracks,typing,validation,validation_helpers,variants}.py  # Modular Session mixin decomposition (30 additional internal modules; dual-pan `PanMode`, `VCAGroup`, `MixLinkGroup`, `MixSnapshot`, `MixVariant`, forward PDC)

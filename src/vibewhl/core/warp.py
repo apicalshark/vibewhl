@@ -1414,3 +1414,152 @@ def pitch_shift_buffer_curve(
         warp_mode=mode,
         high_quality=high_quality,
     ).pad_or_trim(n)
+
+
+def quantize_multitrack_warp_markers(
+    buffers: Mapping[str, AudioBuffer] | Sequence[AudioBuffer],
+    *,
+    bpm: float | None = None,
+    timeline: Timeline | None = None,
+    grid: str | float = "1/16",
+    strength: float = 1.0,
+    swing: float = 0.0,
+    groove: Any | None = None,
+    threshold_db: float = -24.0,
+    min_gap_ms: float = 40.0,
+    sensitivity: float = 0.5,
+    master_key: str | int | None = None,
+) -> list[WarpMarker]:
+    """Compute a single phase-locked list of :class:`WarpMarker`s for a multitrack group.
+
+    Detects transients on either ``master_key`` or an energy-normalized composite
+    sum of all buffers in ``buffers``, then quantizes those transients to ``grid``
+    so that applying the returned markers to every track preserves inter-channel
+    phase alignment.
+    """
+    from vibewhl.core.errors import LookupValidationError
+
+    if isinstance(buffers, Mapping):
+        items = list(buffers.items())
+        if not items:
+            return []
+        if master_key is not None:
+            if str(master_key) not in buffers:
+                raise LookupValidationError(
+                    f"Unknown master_key {master_key!r} in buffers"
+                )
+            guide = buffers[str(master_key)]
+        else:
+            buf_list = [b for _, b in items]
+            guide = _build_multitrack_guide_buffer(buf_list)
+    else:
+        buf_list = list(buffers)
+        if not buf_list:
+            return []
+        if master_key is not None:
+            idx = int(master_key)
+            guide = buf_list[idx]
+        else:
+            guide = _build_multitrack_guide_buffer(buf_list)
+
+    eff_bpm = (
+        float(bpm)
+        if bpm is not None
+        else (float(timeline.bpm) if timeline is not None else 120.0)
+    )
+    return quantize_audio_warp_markers(
+        guide,
+        bpm=eff_bpm,
+        timeline=timeline,
+        grid=grid,
+        amount=strength,
+        swing=swing,
+        groove=groove,
+        threshold_db=threshold_db,
+        min_gap_ms=min_gap_ms,
+        sensitivity=sensitivity,
+    )
+
+
+def _build_multitrack_guide_buffer(buf_list: Sequence[AudioBuffer]) -> AudioBuffer:
+    max_n = max((b.num_samples for b in buf_list), default=0)
+    if max_n == 0:
+        return AudioBuffer.silence(0)
+    acc = np.zeros((2, max_n), dtype=np.float64)
+    for b in buf_list:
+        if b.num_samples == 0:
+            continue
+        peak = float(np.max(np.abs(b.data)))
+        scale = (1.0 / peak) if peak > 1e-7 else 0.0
+        acc[:, : b.num_samples] += b.data.astype(np.float64) * scale
+    acc /= max(1, len(buf_list))
+    return AudioBuffer(acc.astype(np.float32))
+
+
+def apply_phase_locked_warp(
+    buffers: Mapping[str, AudioBuffer] | Sequence[AudioBuffer],
+    warp_markers: Sequence[WarpMarker | tuple[float, float]],
+    *,
+    bpm: float | None = None,
+    timeline: Timeline | None = None,
+    warp_mode: str = "beats",
+    start_beat: float = 0.0,
+) -> dict[str, AudioBuffer] | list[AudioBuffer]:
+    """Apply identical ``warp_markers`` to every buffer in a multitrack group.
+
+    Converts beat-anchored :class:`WarpMarker` entries to seconds via ``timeline``
+    or ``bpm`` (defaulting to ``120.0``) once, then warps every track with the
+    exact same time map and pads/trims all outputs to an identical sample count
+    so phase coherence across microphones is preserved.
+    """
+    is_mapping = isinstance(buffers, Mapping)
+    if isinstance(buffers, Mapping):
+        keys = list(buffers.keys())
+        buf_list = [buffers[k] for k in keys]
+    else:
+        keys = []
+        buf_list = list(buffers)
+
+    if not buf_list:
+        return {} if is_mapping else []
+
+    eff_bpm = (
+        float(bpm)
+        if bpm is not None
+        else (float(timeline.bpm) if timeline is not None else 120.0)
+    )
+    sec_per_beat = 60.0 / max(1e-6, eff_bpm)
+
+    sec_markers: list[tuple[float, float]] = []
+    start_s = (
+        float(timeline.beats_to_seconds(float(start_beat)))
+        if timeline is not None
+        else float(start_beat) * sec_per_beat
+    )
+    for m in warp_markers:
+        if isinstance(m, WarpMarker):
+            src_s = float(m.source_sec)
+            dst_s = (
+                float(timeline.beats_to_seconds(float(start_beat) + float(m.dest_beat)))
+                - start_s
+                if timeline is not None
+                else float(m.dest_beat) * sec_per_beat
+            )
+            sec_markers.append((src_s, max(0.0, dst_s)))
+        else:
+            sec_markers.append((float(m[0]), float(m[1])))
+
+    mode = validate_warp_mode(warp_mode)
+    warped: list[AudioBuffer] = []
+    for buf in buf_list:
+        if len(sec_markers) < 2 or buf.num_samples == 0:
+            warped.append(AudioBuffer(buf.data.copy()))
+        else:
+            warped.append(apply_warp_markers(buf, sec_markers, mode=mode))
+
+    target_n = max((b.num_samples for b in warped), default=0)
+    aligned = [b.pad_or_trim(target_n) for b in warped]
+
+    if is_mapping:
+        return dict(zip(keys, aligned, strict=True))
+    return aligned

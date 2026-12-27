@@ -347,6 +347,9 @@ class _SessionBusesMixin(_SessionMixinHost):
             self.sidechains = [
                 sc for sc in self.sidechains if sc.target != name and sc.trigger != name
             ]
+        from vibewhl.assembly._session_pdc import rewrite_session_fx_sidechain_keys
+
+        rewrite_session_fx_sidechain_keys(self, name, None, kind="bus")
         return removed
 
     def rename_bus(self, old_name: str, new_name: str) -> Bus:
@@ -481,6 +484,9 @@ class _SessionBusesMixin(_SessionMixinHost):
                     sc.target = new_name
                 if sc.trigger == old_name:
                     sc.trigger = new_name
+        from vibewhl.assembly._session_pdc import rewrite_session_fx_sidechain_keys
+
+        rewrite_session_fx_sidechain_keys(self, old_name, new_name, kind="bus")
         return bus
 
     def _validate_vca_member(self, member: str) -> str:

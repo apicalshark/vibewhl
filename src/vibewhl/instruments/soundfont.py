@@ -417,9 +417,11 @@ class SoundFont(ExpressiveInstrumentMixin):
         total_samples: int,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        aftertouch_events: Sequence[Any] | None = None,
+        polytouch_events: Sequence[Any] | None = None,
     ) -> list[tuple[int, int, str, int, int, int]]:
         events: list[tuple[int, int, str, int, int, int]] = []
-        # Priority order at identical sample: 0=noteoff, 1=cc/bend, 2=noteon
+        # Priority order at identical sample: 0=noteoff, 1=cc/bend/pressure, 2=noteon
         for note in notes:
             s_on = tl.beats_to_samples(note.start_beat)
             s_off = max(
@@ -441,6 +443,27 @@ class SoundFont(ExpressiveInstrumentMixin):
                     norm = float(np.clip(pb.semitones / pb.bend_range, -1.0, 1.0))
                     bend_val = round(norm * 8191)
                     events.append((s, 1, "bend", pb.channel, bend_val, 0))
+        if aftertouch_events:
+            for at in aftertouch_events:
+                s = tl.beats_to_samples(at.beat)
+                if 0 <= s < total_samples:
+                    events.append(
+                        (s, 1, "aftertouch", int(at.channel), int(at.value), 0)
+                    )
+        if polytouch_events:
+            for pe in polytouch_events:
+                s = tl.beats_to_samples(pe.beat)
+                if 0 <= s < total_samples:
+                    events.append(
+                        (
+                            s,
+                            1,
+                            "polytouch",
+                            int(pe.channel),
+                            int(pe.pitch),
+                            int(pe.value),
+                        )
+                    )
         events.sort(key=lambda e: (e[0], e[1]))
         return events
 
@@ -611,6 +634,28 @@ class SoundFont(ExpressiveInstrumentMixin):
                         synth.cc(ch, pitch, vel)
                     elif kind == "bend":
                         synth.pitch_bend(ch, pitch)
+                    elif kind == "aftertouch":
+                        if hasattr(synth, "channel_pressure"):
+                            synth.channel_pressure(ch, pitch)
+                        elif (
+                            fl is not None
+                            and synth_ptr is not None
+                            and hasattr(fl, "fluid_synth_channel_pressure")
+                        ):
+                            fl.fluid_synth_channel_pressure(
+                                synth_ptr, int(ch), int(pitch)
+                            )
+                    elif kind == "polytouch":
+                        if hasattr(synth, "key_pressure"):
+                            synth.key_pressure(ch, pitch, vel)
+                        elif (
+                            fl is not None
+                            and synth_ptr is not None
+                            and hasattr(fl, "fluid_synth_key_pressure")
+                        ):
+                            fl.fluid_synth_key_pressure(
+                                synth_ptr, int(ch), int(pitch), int(vel)
+                            )
 
                 if cursor < total_samples:
                     _render_span(cursor, total_samples)
@@ -700,6 +745,8 @@ class SoundFont(ExpressiveInstrumentMixin):
         ] = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        aftertouch_events: Sequence[Any] | None = None,
+        polytouch_events: Sequence[Any] | None = None,
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
@@ -755,6 +802,14 @@ class SoundFont(ExpressiveInstrumentMixin):
 
         # Handle per-note expressions (NoteExpression, slide, porta, mod_x, mod_y)
         # via isolated per-note render passes and post-voice DSP, leaving neutral notes untouched.
+        if (aftertouch_events or polytouch_events) and self.backend != "fluidsynth":
+            from vibewhl.core.playlist import project_aftertouch_to_notes
+
+            notes = project_aftertouch_to_notes(
+                notes,
+                aftertouch_events=aftertouch_events,
+                polytouch_events=polytouch_events,
+            )
         has_expr = any(has_note_expression(n) for n in notes)
         if has_expr and notes:
             acc = np.zeros((2, total_samples), dtype=np.float32)
@@ -777,6 +832,8 @@ class SoundFont(ExpressiveInstrumentMixin):
                     total_samples,
                     cc_events=eff_cc or None,
                     pitch_bends=pitch_bends,
+                    aftertouch_events=aftertouch_events,
+                    polytouch_events=polytouch_events,
                 )
                 acc += self._render_backend(
                     plain_events,
@@ -797,6 +854,8 @@ class SoundFont(ExpressiveInstrumentMixin):
                     total_samples,
                     cc_events=eff_cc or None,
                     pitch_bends=pitch_bends,
+                    aftertouch_events=aftertouch_events,
+                    polytouch_events=polytouch_events,
                 )
                 rendered = self._render_backend(
                     single_events,
@@ -901,6 +960,8 @@ class SoundFont(ExpressiveInstrumentMixin):
                 total_samples,
                 cc_events=eff_cc or None,
                 pitch_bends=pitch_bends,
+                aftertouch_events=aftertouch_events,
+                polytouch_events=polytouch_events,
             )
             stereo = self._render_backend(
                 events,

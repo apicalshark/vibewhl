@@ -221,6 +221,7 @@ def compute_bus_node_helper(
     resolve_sidechain_trigger: Any,
     bus_in_lat: int = 0,
     sc_accum_lat: dict[str, int] | None = None,
+    sidechain_resolver: Any = None,
 ) -> tuple[AudioBuffer, AudioBuffer, AudioBuffer | None, AudioBuffer]:
     """Compute a single bus node (FX + fader/pan/width/sidechain/delay) for wave execution."""
     b_buf = apply_trim_param_helper(b_buf, param_curves, "bus", b_name, bus.trim_db)
@@ -239,6 +240,7 @@ def compute_bus_node_helper(
             param_curves=session._fx_curves_for(fx_curves, "bus", b_name),
             timeline=tl,
             sidechain_trigger=b_sc,
+            sidechain_resolver=sidechain_resolver,
         ).pad_or_trim(total)
     if bus.phase_invert:
         b_buf = AudioBuffer(-b_buf.data)
@@ -336,6 +338,7 @@ def apply_track_channel_strip_helper(
     used_frozen_fx: bool = False,
     apply_offset: bool = False,
     sc_accum_lat: dict[str, int] | None = None,
+    sidechain_resolver: Any = None,
 ) -> tuple[
     AudioBuffer,
     AudioBuffer,
@@ -371,6 +374,7 @@ def apply_track_channel_strip_helper(
                 param_curves=session._fx_curves_for(fx_curves, "track", node_name),
                 timeline=tl,
                 sidechain_trigger=sc_trig,
+                sidechain_resolver=sidechain_resolver,
             ).pad_or_trim(total)
         if track.phase_invert:
             aligned = AudioBuffer(-aligned.data)

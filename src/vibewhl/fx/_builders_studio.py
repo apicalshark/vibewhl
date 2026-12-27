@@ -528,7 +528,7 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
 
     def sidechain_duck(
         self,
-        trigger: AudioBuffer | None = None,
+        trigger: AudioBuffer | str | None = None,
         *,
         threshold_db: float = -24.0,
         ratio: float = 6.0,
@@ -539,7 +539,7 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
         from vibewhl.fx.routing import sidechain_duck as _sidechain_duck
 
         def _run(buf: AudioBuffer) -> AudioBuffer:
-            if trigger is None:
+            if not isinstance(trigger, AudioBuffer):
                 return AudioBuffer(buf.data.copy())
             return _sidechain_duck(
                 buf,
@@ -567,7 +567,7 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
 
     def dynamic_vocal_pocket(
         self,
-        vocal: AudioBuffer | None = None,
+        vocal: AudioBuffer | str | None = None,
         *,
         threshold_db: float = -24.0,
         ratio: float = 3.0,
@@ -578,7 +578,7 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
         from vibewhl.fx.routing import dynamic_vocal_pocket as _dynamic_vocal_pocket
 
         def _run(buf: AudioBuffer) -> AudioBuffer:
-            if vocal is None:
+            if not isinstance(vocal, AudioBuffer):
                 return AudioBuffer(buf.data.copy())
             return _dynamic_vocal_pocket(
                 buf,
@@ -593,7 +593,7 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
 
     def multiband_sidechain_duck(
         self,
-        trigger: AudioBuffer | None = None,
+        trigger: AudioBuffer | str | None = None,
         *,
         threshold_db: float = -24.0,
         ratio: float = 4.0,
@@ -611,7 +611,7 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
         )
 
         def _run(buf: AudioBuffer) -> AudioBuffer:
-            if trigger is None:
+            if not isinstance(trigger, AudioBuffer):
                 return AudioBuffer(buf.data.copy())
             return _multiband_sidechain_duck(
                 buf,

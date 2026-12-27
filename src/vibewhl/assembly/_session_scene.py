@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import copy
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+import vibewhl.assembly._session_mix_helpers as _mix_h
 from vibewhl.core.errors import TypeValidationError
 from vibewhl.core.scene_matrix import CompiledSceneMatrix, SceneMatrix
+from vibewhl.core.timeline import Timeline
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -97,7 +99,6 @@ def apply_track_midi_post(
     clip_ctrl: bool,
 ) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
     """Apply optional track ``midi_fx`` and ``articulation_map`` to collected MIDI events."""
-    from typing import Any
 
     from vibewhl.core.playlist import filter_events_for_muted_sections
 
@@ -144,7 +145,6 @@ def resolve_track_midi_events(
 ) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
     """Resolve post-MIDI-FX note, CC, and pitch-bend events for ``track``."""
     from contextlib import nullcontext
-    from typing import Any
 
     import vibewhl.assembly._session_mix_helpers as _mix_h
     from vibewhl.core.playlist import (
@@ -215,3 +215,47 @@ def resolve_track_midi_events(
         with cache_lock:
             cache[cache_key] = result
     return result
+
+
+def resolve_track_aftertouch_events(
+    session: Any,
+    track: Any,
+    tl: Timeline,
+    *,
+    total_beats: float | None = None,
+    clip_controllers: bool = False,
+) -> tuple[list[Any], list[Any]]:
+    """Resolve clip-offset and muted-section-filtered channel & polyphonic aftertouch for ``track``."""
+    from vibewhl.core.playlist import (
+        expand_pattern_clip_aftertouch,
+        filter_aftertouch_for_muted_sections,
+    )
+
+    s: Any = session
+    t: Any = track
+    timeline: Any = tl
+    limit = float(
+        total_beats if total_beats is not None else timeline.bars_to_beats(s.bars)
+    )
+    clip_ctrl = bool(clip_controllers)
+    sections = s.playlist.sections
+    at_events: list[Any] = []
+    poly_events: list[Any] = []
+    for pc in _mix_h.collect_track_pattern_clips(
+        s._merged_clips(t), s.playlist, t.name, timeline
+    ):
+        if (
+            pc.mute
+            or float(pc.start_beat) >= limit
+            or not sections.has_unmuted_overlap(
+                float(pc.start_beat), min(float(pc.end_beat), limit)
+            )
+        ):
+            continue
+        at, poly = expand_pattern_clip_aftertouch(pc)
+        at, poly = filter_aftertouch_for_muted_sections(at, poly, sections)
+        at_events.extend(e for e in at if not clip_ctrl or float(e.beat) < limit)
+        poly_events.extend(e for e in poly if not clip_ctrl or float(e.beat) < limit)
+    at_events.sort(key=lambda e: float(e.beat))
+    poly_events.sort(key=lambda e: (float(e.beat), int(e.pitch)))
+    return at_events, poly_events

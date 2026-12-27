@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -54,12 +55,16 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         *,
         timeline: Timeline | None,
         sidechain_trigger: AudioBuffer | None,
+        sidechain_resolver: Callable[[str], AudioBuffer | None] | None = None,
     ) -> tuple[FXStage, AudioBuffer | None]:
         """Return ``(effective_stage, process_kwarg_sidechain)`` with tempo/sidechain bound."""
         from vibewhl.fx._stage_ops import build_context_stage
 
         return build_context_stage(
-            stage, timeline=timeline, sidechain_trigger=sidechain_trigger
+            stage,
+            timeline=timeline,
+            sidechain_trigger=sidechain_trigger,
+            sidechain_resolver=sidechain_resolver,
         )
 
     def _process_stage(
@@ -69,17 +74,24 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         *,
         timeline: Timeline | None = None,
         sidechain_trigger: AudioBuffer | None = None,
+        sidechain_resolver: Callable[[str], AudioBuffer | None] | None = None,
         reset: bool = True,
     ) -> AudioBuffer:
         if not stage.enabled or stage.mix <= 0.0 or current.num_samples == 0:
             return current
         if getattr(stage.processor, "_accepts_fx_context", False):
             wet = stage.processor.process(
-                current, timeline=timeline, sidechain_trigger=sidechain_trigger
+                current,
+                timeline=timeline,
+                sidechain_trigger=sidechain_trigger,
+                sidechain_resolver=sidechain_resolver,
             )
             return self._apply_stage_mix(stage, current, wet)
         eff_stage, process_sc = self._build_context_stage(
-            stage, timeline=timeline, sidechain_trigger=sidechain_trigger
+            stage,
+            timeline=timeline,
+            sidechain_trigger=sidechain_trigger,
+            sidechain_resolver=sidechain_resolver,
         )
         if process_sc is not None:
             desc = FX_STAGE_REGISTRY.get(eff_stage.method_name or eff_stage.name)
@@ -116,16 +128,23 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         *,
         timeline: Timeline | None = None,
         sidechain_trigger: AudioBuffer | None = None,
+        sidechain_resolver: Callable[[str], AudioBuffer | None] | None = None,
         reset: bool = True,
     ) -> AudioBuffer:
         if current.num_samples == 0:
             return current
         if getattr(stage.processor, "_accepts_fx_context", False):
             return stage.processor.process(
-                current, timeline=timeline, sidechain_trigger=sidechain_trigger
+                current,
+                timeline=timeline,
+                sidechain_trigger=sidechain_trigger,
+                sidechain_resolver=sidechain_resolver,
             )
         eff_stage, process_sc = self._build_context_stage(
-            stage, timeline=timeline, sidechain_trigger=sidechain_trigger
+            stage,
+            timeline=timeline,
+            sidechain_trigger=sidechain_trigger,
+            sidechain_resolver=sidechain_resolver,
         )
         if process_sc is not None:
             desc = FX_STAGE_REGISTRY.get(eff_stage.method_name or eff_stage.name)
@@ -143,6 +162,7 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         *,
         timeline: Timeline | None = None,
         sidechain_trigger: AudioBuffer | None = None,
+        sidechain_resolver: Callable[[str], AudioBuffer | None] | None = None,
     ) -> AudioBuffer:
         n = current.num_samples
         if n == 0:
@@ -218,6 +238,7 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                 weight_curves=parallel_weight_curves,
                 timeline=timeline,
                 sidechain_trigger=sidechain_trigger,
+                sidechain_resolver=sidechain_resolver,
             )
             return _finalize(wet)
 
@@ -243,6 +264,7 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                         current,
                         timeline=timeline,
                         sidechain_trigger=sidechain_trigger,
+                        sidechain_resolver=sidechain_resolver,
                     )
                     return _finalize(wet)
                 except (KeyError, ValueError, TypeError, RuntimeError) as exc:
@@ -256,147 +278,27 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                     current,
                     timeline=timeline,
                     sidechain_trigger=sidechain_trigger,
+                    sidechain_resolver=sidechain_resolver,
                 )
                 return _finalize(wet)
             return self._process_stage(
-                stage, current, timeline=timeline, sidechain_trigger=sidechain_trigger
+                stage,
+                current,
+                timeline=timeline,
+                sidechain_trigger=sidechain_trigger,
+                sidechain_resolver=sidechain_resolver,
             )
 
-        # Pedalboard Delay is stateful. Rebuilding a processor for overlapping
-        # modulation blocks resets its delay line and drops all feedback repeats.
-        # Evaluate the delay recurrence continuously across the full buffer for
-        # varying delay_seconds, feedback, mix, simultaneous curves, and constant overrides.
         if stage.name == "delay" and set(varying) <= {
             "delay_seconds",
             "feedback",
             "mix",
         }:
-            if "feedback" in varying:
-                feedback = np.clip(varying["feedback"], 0.0, 0.999).astype(
-                    np.float32, copy=False
-                )
-            else:
-                fb_val = float(
-                    np.clip(
-                        const_overrides.get("feedback", stage.get_param("feedback")),
-                        0.0,
-                        0.999,
-                    )
-                )
-                feedback = np.full(n, fb_val, dtype=np.float32)
-            if "mix" in varying:
-                internal_mix = np.clip(varying["mix"], 0.0, 1.0)[np.newaxis, :]
-            else:
-                internal_mix = float(
-                    np.clip(
-                        const_overrides.get("mix", stage.get_param("mix")), 0.0, 1.0
-                    )
-                )
+            from vibewhl.fx._stage_ops import modulate_delay_stage
 
-            if "delay_seconds" not in varying:
-                eff_delay_sec = float(
-                    const_overrides.get(
-                        "delay_seconds", stage.get_param("delay_seconds")
-                    )
-                )
-                delay_samples = round(eff_delay_sec * SAMPLE_RATE)
-                if delay_samples <= 0:
-                    return AudioBuffer(current.data.copy())
-                delayed = np.zeros_like(current.data, dtype=np.float32)
-                for start in range(delay_samples, n, delay_samples):
-                    indices = np.arange(start, min(start + delay_samples, n))
-                    previous = indices - delay_samples
-                    delayed[:, indices] = (
-                        current.data[:, previous]
-                        + delayed[:, previous] * feedback[previous][np.newaxis, :]
-                    )
-            else:
-                # Continuous time-varying delay line with linear interpolation so
-                # delay history persists across arbitrary delay lengths and curves.
-                # Adaptive block stepping processes floor(min_delay) - 1 samples at a
-                # time with vectorized NumPy indexing, falling back to single-sample
-                # evaluation whenever delay drops below 2 samples.
-                in_data = current.data.astype(np.float32, copy=False)
-                delayed = np.zeros((2, n), dtype=np.float32)
-                delay_samps = np.maximum(
-                    0.0, varying["delay_seconds"].astype(np.float64)
-                ) * float(SAMPLE_RATE)
-                pos = 0
-                max_block = 8192
-                while pos < n:
-                    d0 = float(delay_samps[pos])
-                    if d0 < 2.0:
-                        if d0 <= 0.0:
-                            delayed[0, pos] = in_data[0, pos]
-                            delayed[1, pos] = in_data[1, pos]
-                            pos += 1
-                            continue
-                        src = pos - d0
-                        if src < 0.0:
-                            pos += 1
-                            continue
-                        k0 = int(src)
-                        frac = src - k0
-                        if k0 >= pos:
-                            delayed[0, pos] = in_data[0, pos]
-                            delayed[1, pos] = in_data[1, pos]
-                            pos += 1
-                            continue
-                        fb0 = float(feedback[k0])
-                        v0_l = float(in_data[0, k0]) + float(delayed[0, k0]) * fb0
-                        v0_r = float(in_data[1, k0]) + float(delayed[1, k0]) * fb0
-                        if frac <= 0.0 or k0 + 1 >= pos:
-                            delayed[0, pos] = v0_l
-                            delayed[1, pos] = v0_r
-                        else:
-                            k1 = k0 + 1
-                            fb1 = float(feedback[k1])
-                            v1_l = float(in_data[0, k1]) + float(delayed[0, k1]) * fb1
-                            v1_r = float(in_data[1, k1]) + float(delayed[1, k1]) * fb1
-                            w0 = 1.0 - frac
-                            delayed[0, pos] = w0 * v0_l + frac * v1_l
-                            delayed[1, pos] = w0 * v0_r + frac * v1_r
-                        pos += 1
-                        continue
-
-                    cand_step = min(n - pos, max_block, int(np.floor(d0)) - 1)
-                    sub_d = delay_samps[pos : pos + cand_step]
-                    min_d = float(np.min(sub_d))
-                    if min_d < 2.0:
-                        cand_step = int(np.argmax(sub_d < 2.0))
-                        sub_d = delay_samps[pos : pos + cand_step]
-                        min_d = float(np.min(sub_d))
-                    step = min(cand_step, int(np.floor(min_d)) - 1)
-
-                    idx = np.arange(pos, pos + step, dtype=np.int64)
-                    src_arr = idx.astype(np.float64) - delay_samps[pos : pos + step]
-                    valid = src_arr >= 0.0
-                    if np.any(valid):
-                        v_idx = idx[valid]
-                        v_src = src_arr[valid]
-                        k0_arr = np.floor(v_src).astype(np.int64)
-                        frac_arr = v_src - k0_arr
-                        k1_arr = k0_arr + 1
-                        fb0_arr = feedback[k0_arr].astype(np.float64)[np.newaxis, :]
-                        fb1_arr = feedback[k1_arr].astype(np.float64)[np.newaxis, :]
-                        v0_arr = (
-                            in_data[:, k0_arr].astype(np.float64)
-                            + delayed[:, k0_arr].astype(np.float64) * fb0_arr
-                        )
-                        v1_arr = (
-                            in_data[:, k1_arr].astype(np.float64)
-                            + delayed[:, k1_arr].astype(np.float64) * fb1_arr
-                        )
-                        w1_arr = frac_arr[np.newaxis, :]
-                        delayed[:, v_idx] = (
-                            (1.0 - w1_arr) * v0_arr + w1_arr * v1_arr
-                        ).astype(np.float32)
-                    pos += step
-            plugin_out = (
-                current.data.astype(np.float32) * (1.0 - internal_mix)
-                + delayed.astype(np.float32) * internal_mix
+            return _finalize(
+                modulate_delay_stage(stage, current, varying, const_overrides, n)
             )
-            return _finalize(AudioBuffer(plugin_out))
 
         from vibewhl.fx._mod_fastpath import try_modulate_stage_fastpath
 
@@ -630,6 +532,7 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         param_curves: dict[Any, dict[str, Any]] | None = None,
         timeline: Timeline | None = None,
         sidechain_trigger: AudioBuffer | None = None,
+        sidechain_resolver: Callable[[str], AudioBuffer | None] | None = None,
         reset: bool = True,
         allow_stateful_callables: bool = False,
         sample_offset: int = 0,
@@ -705,6 +608,7 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                     stage_curves,  # type: ignore[arg-type]
                     timeline=timeline,
                     sidechain_trigger=sidechain_trigger,
+                    sidechain_resolver=sidechain_resolver,
                 )
                 continue
             if stage.mix <= 0.0:
@@ -746,6 +650,7 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                     stage_in,
                     timeline=timeline,
                     sidechain_trigger=sidechain_trigger,
+                    sidechain_resolver=sidechain_resolver,
                     reset=reset,
                 )
                 if t_samps > 0 and t_fade:

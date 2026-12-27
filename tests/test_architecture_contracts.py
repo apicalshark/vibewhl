@@ -776,7 +776,7 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/fx/creative_media.py": 7,
     "vibewhl/fx/dynamics.py": 2,
     "vibewhl/fx/linear_eq.py": 11,
-    "vibewhl/fx/master.py": 7,
+    "vibewhl/fx/master.py": 5,
     "vibewhl/fx/modular.py": 1,
     "vibewhl/fx/presets.py": 14,
     "vibewhl/fx/restoration.py": 1,

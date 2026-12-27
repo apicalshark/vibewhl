@@ -408,6 +408,7 @@ def _run_branch(
     *,
     timeline: Timeline | None = None,
     sidechain_trigger: AudioBuffer | None = None,
+    sidechain_resolver: Callable[[str], AudioBuffer | None] | None = None,
 ) -> np.ndarray:
     """Execute a branch processor (`None`, `FXChain`, container, or callable) and return (2, >=n) float64."""
     if branch is None:
@@ -418,6 +419,7 @@ def _run_branch(
                 AudioBuffer(buf.data.copy()),
                 timeline=timeline,
                 sidechain_trigger=sidechain_trigger,
+                sidechain_resolver=sidechain_resolver,
             )
         else:
             out = branch.process(AudioBuffer(buf.data.copy()))
@@ -937,6 +939,7 @@ class FrequencySplitFX:
         *,
         timeline: Timeline | None = None,
         sidechain_trigger: AudioBuffer | None = None,
+        sidechain_resolver: Callable[[str], AudioBuffer | None] | None = None,
     ) -> AudioBuffer:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
@@ -975,6 +978,7 @@ class FrequencySplitFX:
                     n,
                     timeline=timeline,
                     sidechain_trigger=sidechain_trigger,
+                    sidechain_resolver=sidechain_resolver,
                 )
                 lat = _estimate_branch_latency_samples(branch)
             band_outputs.append((weight, processed, lat))
@@ -1340,6 +1344,7 @@ class MidSideFX:
         *,
         timeline: Timeline | None = None,
         sidechain_trigger: AudioBuffer | None = None,
+        sidechain_resolver: Callable[[str], AudioBuffer | None] | None = None,
     ) -> AudioBuffer:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
@@ -1360,6 +1365,7 @@ class MidSideFX:
                 n,
                 timeline=timeline,
                 sidechain_trigger=sidechain_trigger,
+                sidechain_resolver=sidechain_resolver,
             )
             mid = 0.5 * (mid_proc[0] + mid_proc[1])
             mid_lat = _estimate_branch_latency_samples(self._mid_chain)
@@ -1373,6 +1379,7 @@ class MidSideFX:
                 n,
                 timeline=timeline,
                 sidechain_trigger=sidechain_trigger,
+                sidechain_resolver=sidechain_resolver,
             )
             side = 0.5 * (side_proc[0] + side_proc[1])
             side_lat = _estimate_branch_latency_samples(self._side_chain)

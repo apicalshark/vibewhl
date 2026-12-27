@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import numpy as np
 
@@ -16,6 +16,27 @@ if TYPE_CHECKING:
 
 MACRO_NAMES: tuple[str, ...] = tuple(f"macro_{i}" for i in range(1, 9))
 _MACRO_NAME_SET: frozenset[str] = frozenset(MACRO_NAMES)
+
+
+@runtime_checkable
+class RackProtocol(Protocol):
+    """Structural protocol satisfied by InstrumentRack, AudioEffectRack, and MidiFXRack."""
+
+    def set_macro(self, macro: Any, value: float) -> Any:
+        """Set a rack macro value in [0.0, 1.0]."""
+        ...
+
+    def bind_macro(self, macro: Any, target: str, *args: Any, **kwargs: Any) -> Any:
+        """Bind a rack macro slot to a target parameter."""
+        ...
+
+    def to_preset(self, *args: Any, **kwargs: Any) -> Any:
+        """Serialize this rack into a Preset."""
+        ...
+
+    def clone(self) -> Any:
+        """Return a deep copy of this rack."""
+        ...
 
 
 def _normalize_macro_name(macro: str | int) -> str:

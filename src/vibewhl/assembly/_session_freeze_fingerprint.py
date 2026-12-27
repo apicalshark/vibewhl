@@ -58,6 +58,7 @@ TRACK_FREEZE_FIELD_CLASSIFICATION: dict[str, str] = {
     "articulation_map": "source_only",
     "tuning": "source_only",
     "overlap_mode": "source_only",
+    "folder": "post_strip_live",
     "_playlist": "internal_state",
     "freeze_state": "internal_state",
 }

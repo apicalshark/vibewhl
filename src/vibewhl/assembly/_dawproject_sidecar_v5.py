@@ -38,6 +38,7 @@ DAWPROJECT_SESSION_FIELD_COVERAGE: dict[str, str] = {
     "buses": "xml+sidecar",
     "vca_groups": "sidecar",
     "link_groups": "sidecar",
+    "folders": "sidecar",
     "sidechains": "dropped",
     "master_fx": "xml+sidecar",
     "master_gain_db": "xml",
@@ -95,6 +96,7 @@ DAWPROJECT_TRACK_FIELD_COVERAGE: dict[str, str] = {
     "articulation_map": "sidecar",
     "tuning": "sidecar",
     "overlap_mode": "sidecar",
+    "folder": "sidecar",
     "_playlist": "transient",
     "freeze_state": "transient",
 }
@@ -373,6 +375,24 @@ def serialize_sidecar_v5_session_fields(
             "dim_others_db": float(listen.dim_others_db),
         }
 
+    folders = getattr(session, "folders", None)
+    if isinstance(folders, Mapping) and folders:
+        out["folders"] = {
+            str(fname): {
+                "name": str(f.name),
+                "kind": str(f.kind),
+                "parent": f.parent,
+                "children": list(f.children),
+                "bus": f.bus,
+                "gain_db": float(f.gain_db),
+                "pan": float(f.pan),
+                "muted": bool(f.muted),
+                "solo": bool(f.solo),
+                "color": f.color,
+            }
+            for fname, f in folders.items()
+        }
+
     return out
 
 
@@ -395,6 +415,7 @@ def serialize_sidecar_v5_track_fields(
             "solo_safe": bool(track.solo_safe),
             "follow_key": bool(track.follow_key),
             "key_mode": str(track.key_mode),
+            "folder": track.folder,
         }
         if track.articulation_map is not None:
             entry["articulation_map"] = track.articulation_map.to_dict()
@@ -599,6 +620,43 @@ def parse_sidecar_v5_extensions(data: Mapping[str, Any]) -> dict[str, Any]:
                     "session.listen_config.dim_others_db",
                 ),
             )
+        if "folders" in session_meta and session_meta["folders"] is not None:
+            from vibewhl.assembly._session_models import FolderTrack
+
+            raw_folders = session_meta["folders"]
+            if not isinstance(raw_folders, Mapping):
+                raise TypeValidationError("Sidecar session.folders must be an object.")
+            parsed_folders: dict[str, FolderTrack] = {}
+            for fname, fdata in raw_folders.items():
+                if not isinstance(fdata, Mapping):
+                    raise TypeValidationError(
+                        f"Sidecar session.folders[{fname!r}] must be an object."
+                    )
+                parsed_folders[str(fname)] = FolderTrack(
+                    name=str(fdata.get("name", fname)),
+                    kind=str(fdata.get("kind", "organizational")),  # type: ignore[arg-type]
+                    parent=fdata.get("parent"),
+                    children=[str(c) for c in fdata.get("children", [])],
+                    bus=fdata.get("bus"),
+                    gain_db=_req_finite(
+                        fdata.get("gain_db", 0.0),
+                        f"session.folders[{fname!r}].gain_db",
+                    ),
+                    pan=_req_finite(
+                        fdata.get("pan", 0.0),
+                        f"session.folders[{fname!r}].pan",
+                    ),
+                    muted=_req_bool(
+                        fdata.get("muted", False),
+                        f"session.folders[{fname!r}].muted",
+                    ),
+                    solo=_req_bool(
+                        fdata.get("solo", False),
+                        f"session.folders[{fname!r}].solo",
+                    ),
+                    color=fdata.get("color"),
+                )
+            session_v5["folders"] = parsed_folders
 
     track_v5: dict[str, dict[str, Any]] = {}
     raw_tracks = data.get("tracks")
@@ -668,6 +726,13 @@ def parse_sidecar_v5_extensions(data: Mapping[str, Any]) -> dict[str, Any]:
                 extras["tuning"] = _deserialize_tuning(
                     entry["tuning"], f"tracks[{t_name!r}].tuning"
                 )
+            if "folder" in entry:
+                raw_fld = entry["folder"]
+                if raw_fld is not None and not isinstance(raw_fld, str):
+                    raise TypeValidationError(
+                        f"Sidecar tracks[{t_name!r}].folder must be a string or None."
+                    )
+                extras["folder"] = raw_fld
             if extras:
                 track_v5[t_name] = extras
 
@@ -758,6 +823,11 @@ def apply_sidecar_v5_extensions(
         if "listen_config" in session_v5 and session_v5["listen_config"] is not None:
             object.__setattr__(session, "_listen_config", session_v5["listen_config"])
             report.add_converted("sidecar:session:listen_config")
+        if session_v5.get("folders"):
+            session.folders = dict(session_v5["folders"])
+            report.add_converted(
+                f"sidecar:session:folders:{len(session_v5['folders'])}"
+            )
 
     track_v5 = parsed_sidecar.get("track_v5", {})
     if isinstance(track_v5, Mapping):
@@ -776,6 +846,7 @@ def apply_sidecar_v5_extensions(
                 "key_mode",
                 "articulation_map",
                 "tuning",
+                "folder",
             ):
                 if attr in extras:
                     setattr(trk, attr, extras[attr])
@@ -874,6 +945,12 @@ def report_sidecar_v5_dropped_fields(
             "session.listen_config",
             "PFL/AFL listen configuration requires include_vibewhl_sidecar=True to round-trip.",
         )
+    if getattr(session, "folders", None):
+        report.add_dropped(
+            "folders",
+            "session.folders",
+            f"FolderTrack hierarchy ({len(session.folders)}) requires include_vibewhl_sidecar=True to round-trip.",
+        )
 
     for track_name, track in session.tracks.items():
         if track.articulation_map is not None:
@@ -935,6 +1012,12 @@ def report_sidecar_v5_dropped_fields(
                 "tuning",
                 f"{track_name}.tuning",
                 "Track microtonal tuning requires include_vibewhl_sidecar=True to round-trip.",
+            )
+        if track.folder is not None:
+            report.add_dropped(
+                "folders",
+                f"{track_name}.folder",
+                f"Track folder assignment ({track.folder!r}) requires include_vibewhl_sidecar=True to round-trip.",
             )
         for clip in session._merged_clips(track):
             if not isinstance(clip, PatternClip):

@@ -2733,6 +2733,17 @@ def write_sfz(
         if int(reg.lovel) != 0 or int(reg.hivel) != 127:
             tokens.append(f"lovel={int(reg.lovel)}")
             tokens.append(f"hivel={int(reg.hivel)}")
+        has_vel_xfade = False
+        if int(reg.xfin_hivel) > int(reg.xfin_lovel):
+            tokens.append(f"xfin_lovel={int(reg.xfin_lovel)}")
+            tokens.append(f"xfin_hivel={int(reg.xfin_hivel)}")
+            has_vel_xfade = True
+        if int(reg.xfout_hivel) > int(reg.xfout_lovel):
+            tokens.append(f"xfout_lovel={int(reg.xfout_lovel)}")
+            tokens.append(f"xfout_hivel={int(reg.xfout_hivel)}")
+            has_vel_xfade = True
+        if has_vel_xfade and reg.xf_velcurve and reg.xf_velcurve != "power":
+            tokens.append(f"xf_velcurve={reg.xf_velcurve}")
         if int(reg.seq_length) > 1:
             tokens.append(f"seq_length={int(reg.seq_length)}")
             tokens.append(f"seq_position={int(reg.seq_position)}")
@@ -2770,6 +2781,8 @@ def write_sfz(
             tokens.append(f"offset={int(reg.offset)}")
         if reg.trigger and reg.trigger != "attack":
             tokens.append(f"trigger={reg.trigger}")
+        if float(reg.rt_decay) > 1e-6:
+            tokens.append(f"rt_decay={_format_sfz_number(float(reg.rt_decay))}")
         if reg.sw_lokey is not None:
             tokens.append(f"sw_lokey={int(reg.sw_lokey)}")
         if reg.sw_hikey is not None:

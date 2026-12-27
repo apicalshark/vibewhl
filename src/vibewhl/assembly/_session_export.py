@@ -303,6 +303,49 @@ class _SessionExportMixin(_SessionMixinHost):
             if key_signatures is not None
             else (list(derived_keys) if derived_keys else None)
         )
+        from vibewhl.assembly._session_scene import resolve_track_aftertouch_events
+
+        tl_export = self.timeline
+        total_export_beats = float(tl_export.bars_to_beats(self.bars))
+        tracks_at: dict[str, list[Any]] = {}
+        tracks_poly: dict[str, list[Any]] = {}
+        for trk in self.tracks.values():
+            if trk.mute and not include_muted_tracks:
+                continue
+            if trk.name not in tracks_notes:
+                continue
+            at_ev, poly_ev = resolve_track_aftertouch_events(
+                self,
+                trk,
+                tl_export,
+                total_beats=total_export_beats,
+                clip_controllers=True,
+            )
+            if at_ev:
+                tracks_at[trk.name] = at_ev
+            if poly_ev:
+                tracks_poly[trk.name] = poly_ev
+
+        eff_at: Mapping[str, Sequence[Any]] | Sequence[Any] | None = aftertouch_events
+        if aftertouch_events is None:
+            eff_at = tracks_at or None
+        elif isinstance(aftertouch_events, Mapping) and tracks_at:
+            merged_at: dict[str, list[Any]] = {k: list(v) for k, v in tracks_at.items()}
+            for k, v in aftertouch_events.items():
+                merged_at[str(k)] = list(v)
+            eff_at = merged_at
+
+        eff_poly: Mapping[str, Sequence[Any]] | Sequence[Any] | None = polytouch_events
+        if polytouch_events is None:
+            eff_poly = tracks_poly or None
+        elif isinstance(polytouch_events, Mapping) and tracks_poly:
+            merged_poly: dict[str, list[Any]] = {
+                k: list(v) for k, v in tracks_poly.items()
+            }
+            for k, v in polytouch_events.items():
+                merged_poly[str(k)] = list(v)
+            eff_poly = merged_poly
+
         out_path = _export_midi_file(
             tracks_notes,
             path,
@@ -319,8 +362,8 @@ class _SessionExportMixin(_SessionMixinHost):
             markers=pl_markers or None,
             lyrics=lyrics,
             cue_markers=cue_markers,
-            aftertouch_events=aftertouch_events,
-            polytouch_events=polytouch_events,
+            aftertouch_events=eff_at,
+            polytouch_events=eff_poly,
             midi_type=midi_type,
             mpe=mpe,
             mpe_zone=mpe_zone,
@@ -675,3 +718,64 @@ class _SessionExportMixin(_SessionMixinHost):
         stem_cfgs = [c for c in configs if c.include_stems]
         bus_cfgs = [c for c in configs if c.include_bus_stems or c.include_stems]
         return mix_plan, _build_stem_plan(stem_cfgs), _build_stem_plan(bus_cfgs)
+
+    def auto_sample_track(
+        self,
+        track_name: str,
+        output_dir: str | Path,
+        config: Any | None = None,
+        *,
+        include_fx: bool = True,
+        replace_track: bool = False,
+        sfz_filename: str | None = None,
+    ) -> Any:
+        """Auto-sample an instrument track (optionally baking its FXChain) into WAV + SFZ."""
+        from vibewhl.core.errors import ParameterValidationError
+        from vibewhl.core.timeline import Timeline
+        from vibewhl.instruments.autosampler import (
+            AutoSampleConfig,
+            _resolve_render_callable,
+            auto_sample,
+        )
+
+        track = self.get_track(track_name)
+        if track.instrument is None:
+            raise ParameterValidationError(
+                f"Track {track_name!r} has no instrument to auto-sample."
+            )
+        cfg = (
+            config
+            if config is not None
+            else AutoSampleConfig(name=track.name, bpm=float(self.bpm))
+        )
+        inst = track.instrument
+        fx_chain = track.fx if (include_fx and track.fx is not None) else None
+        resolved_render = _resolve_render_callable(inst)
+
+        def _track_renderer(
+            note_evt: Any, tl: Timeline, total_samples: int
+        ) -> AudioBuffer:
+            render_fn, accepts_tl, accepts_ts = resolved_render
+            kwargs: dict[str, Any] = {}
+            if accepts_tl:
+                kwargs["timeline"] = tl
+            if accepts_ts:
+                kwargs["total_samples"] = total_samples
+            buf = render_fn([note_evt], **kwargs).pad_or_trim(total_samples)
+            if fx_chain is not None:
+                buf = fx_chain.process(buf, timeline=tl).pad_or_trim(total_samples)
+            return buf
+
+        result = auto_sample(
+            inst,
+            output_dir,
+            config=cfg,
+            sfz_filename=sfz_filename,
+            renderer=_track_renderer,
+        )
+        if replace_track:
+            track.instrument = result.to_sfz_instrument()
+            if include_fx:
+                track.fx = None
+            track.freeze_state = None
+        return result

@@ -28,6 +28,7 @@ from vibewhl.core._tagging import (
     write_container_tags as _write_container_tags,
 )
 from vibewhl.core._wav_chunks import (
+    AdmMetadata,
     BwfMetadata,
     CueMarker,
     IxmlMetadata,
@@ -2092,3 +2093,47 @@ def export_buffer(
         warn_stacklevel=4,
     )
     return _encode_prepared_frames(frames, spec, source_sample_rate=buffer.sample_rate)
+
+
+def export_adm_bwf(
+    buffer: Any,
+    path: str | Path,
+    *,
+    adm: AdmMetadata,
+    rf64: bool = False,
+    bit_depth: int | str = 24,
+    sample_rate: int | None = None,
+    bwf: BwfMetadata | None = None,
+) -> Path:
+    """Write a multichannel PCM WAV/RF64 file with embedded ADM ``chna`` and ``axml`` chunks."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    data = np.asarray(buffer.data, dtype=np.float32)
+    if data.ndim == 1:
+        data = data[np.newaxis, :]
+    sr = int(
+        sample_rate
+        if sample_rate is not None
+        else getattr(buffer, "sample_rate", SAMPLE_RATE)
+    )
+
+    if isinstance(bit_depth, int):
+        subtype_map = {16: "PCM_16", 24: "PCM_24", 32: "FLOAT"}
+        subtype = subtype_map.get(bit_depth, "PCM_24")
+    else:
+        subtype = str(bit_depth).strip().upper()
+
+    frames = np.ascontiguousarray(data.T, dtype=np.float32)
+    bytes_per_sample = _SUBTYPE_BYTES_PER_SAMPLE.get(subtype, 3)
+    estimated_bytes = int(frames.size) * bytes_per_sample
+    use_rf64 = bool(rf64) or (estimated_bytes >= _WAV_RF64_PROMOTION_BYTES)
+    sf_format = "RF64" if use_rf64 else "WAV"
+
+    sf.write(str(out_path), frames, sr, subtype=subtype, format=sf_format)
+    append_wav_riff_chunks(
+        out_path,
+        bwf=bwf if bwf is not None else BwfMetadata(description=adm.programme_name),
+        adm=adm,
+        sample_rate=sr,
+    )
+    return out_path

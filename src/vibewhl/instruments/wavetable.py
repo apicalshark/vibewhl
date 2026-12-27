@@ -1643,6 +1643,8 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         ] = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        aftertouch_events: Sequence[Any] | None = None,
+        polytouch_events: Sequence[Any] | None = None,
         param_automation: Mapping[str, Any] | None = None,
         tuning: Any | None = None,
     ) -> AudioBuffer:
@@ -1898,6 +1900,21 @@ class WavetableSynth(ExpressiveInstrumentMixin):
                     voice_len=voice_n,
                     tl=tl,
                 )
+                if expr_pres is None and (aftertouch_events or polytouch_events):
+                    from vibewhl.instruments.protocol import ChannelMidiCache
+
+                    if "_at_midi_cache" not in locals():
+                        _at_midi_cache = ChannelMidiCache(
+                            None,
+                            None,
+                            tl,
+                            total_samples,
+                            aftertouch_events=aftertouch_events,
+                            polytouch_events=polytouch_events,
+                        )
+                    p_full = _at_midi_cache.pressure_for_note(ch, int(note.pitch))
+                    if p_full is not None:
+                        expr_pres = p_full[start_idx : start_idx + voice_n]
                 if expr_pb is not None:
                     pb_seg = expr_pb if pb_seg is None else (pb_seg + expr_pb)
                 elif prev_pitch_alloc is not None and self.glide_ms > 1e-3:

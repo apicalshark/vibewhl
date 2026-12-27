@@ -344,9 +344,14 @@ class MidiData:
         )
 
     def to_patterns(self) -> dict[str, Pattern]:
-        """Build per-track `Pattern` instances containing imported notes, CC, and pitch bends."""
+        """Build per-track `Pattern` instances containing imported notes, CC, bends, and aftertouch."""
         track_names: list[str] = list(self.tracks.keys())
-        for extra in (self.cc_events, self.pitch_bends):
+        for extra in (
+            self.cc_events,
+            self.pitch_bends,
+            self.aftertouch_events,
+            self.polytouch_events,
+        ):
             for name in extra:
                 if name not in self.tracks and name not in track_names:
                     track_names.append(name)
@@ -359,6 +364,13 @@ class MidiData:
                 ],
                 pitch_bends=[
                     e.model_copy(deep=True) for e in self.pitch_bends.get(name, ())
+                ],
+                aftertouch_events=[
+                    e.model_copy(deep=True)
+                    for e in self.aftertouch_events.get(name, ())
+                ],
+                polytouch_events=[
+                    e.model_copy(deep=True) for e in self.polytouch_events.get(name, ())
                 ],
             )
             for name in track_names

@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 
 from vibewhl.core._hooks import get_midi_fx_factory
-from vibewhl.core.errors import ParameterValidationError
+from vibewhl.core.errors import ParameterValidationError, TypeValidationError
 from vibewhl.core.timeline import CCEvent, NoteEvent, NoteExpression, PitchBendEvent
 
 
@@ -164,21 +164,107 @@ class MidiFXRack:
 
     def bind_macro(
         self,
-        macro_index: int | str,
-        chain_name: str,
-        stage: int | str,
-        param: str,
-        min_value: float,
-        max_value: float,
+        macro: int | str,
+        target: str,
+        min_value: float | str = 0.0,
+        max_value: float | str = 1.0,
+        *legacy_args: Any,
+        curve: float = 1.0,
+        layer: str | int | None = None,
+        enabled: bool = True,
+        **legacy_kwargs: Any,
     ) -> MidiFXRack:
-        """Bind a macro slot (``0..7`` or ``'macro_1'``..``'macro_8'``) to a chain stage param."""
+        """Bind a macro slot to a chain stage target (canonical ``AudioEffectRack``/``InstrumentRack`` signature).
+
+        Canonical form:
+            ``bind_macro("macro_1", "chain.stage.param", min_value=..., max_value=..., curve=1.0, layer=None, enabled=True)``
+            or ``bind_macro(0, "stage.param", 0.0, 1.0, layer="chain")``.
+
+        Legacy 6-argument positional form (deprecated):
+            ``bind_macro(macro_index, chain_name, stage, param, min_value, max_value)``
+        """
+        import warnings
+
+        # Support legacy 6-arg positional or legacy keyword invocation with DeprecationWarning.
+        if (
+            legacy_args
+            or "chain_name" in legacy_kwargs
+            or "macro_index" in legacy_kwargs
+        ):
+            warnings.warn(
+                "MidiFXRack.bind_macro(macro_index, chain_name, stage, param, min_value, max_value) "
+                "is deprecated; use canonical bind_macro(macro, 'chain.stage.param', min_value, max_value).",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            if legacy_args:
+                if len(legacy_args) != 2:
+                    raise TypeValidationError(
+                        f"Legacy MidiFXRack.bind_macro expects 6 positional args, got {4 + len(legacy_args)}"
+                    )
+                l_chain = str(target)
+                l_stage: int | str = (
+                    min_value if isinstance(min_value, (int, str)) else str(min_value)
+                )
+                l_param = str(max_value)
+                l_min = float(legacy_args[0])
+                l_max = float(legacy_args[1])
+                return self.map_macro(
+                    macro_index=macro,
+                    chain_name=l_chain,
+                    stage=l_stage,
+                    param=l_param,
+                    min_value=l_min,
+                    max_value=l_max,
+                )
+            return self.map_macro(
+                macro_index=legacy_kwargs.get("macro_index", macro),
+                chain_name=str(legacy_kwargs.get("chain_name", target)),
+                stage=legacy_kwargs["stage"],
+                param=str(legacy_kwargs["param"]),
+                min_value=float(legacy_kwargs.get("min_value", min_value)),
+                max_value=float(legacy_kwargs.get("max_value", max_value)),
+            )
+
+        if not enabled:
+            return self
+        _ = float(curve)
+        raw_target = str(target).strip()
+        parts = [p.strip() for p in raw_target.split(".") if p.strip()]
+        if layer is not None:
+            if isinstance(layer, int) and not isinstance(layer, bool):
+                if not (0 <= layer < len(self.chains)):
+                    raise ParameterValidationError(
+                        f"Chain index {layer} out of range for MidiFXRack '{self.name}'"
+                    )
+                chain_name = self.chains[layer].name
+            else:
+                chain_name = str(layer).strip()
+            if len(parts) < 2:
+                raise ParameterValidationError(
+                    f"MidiFXRack.bind_macro target '{target}' with layer='{layer}' must be '<stage>.<param>'"
+                )
+            stage_spec_str, param_name = parts[0], ".".join(parts[1:])
+        else:
+            if len(parts) < 3:
+                raise ParameterValidationError(
+                    f"MidiFXRack.bind_macro target '{target}' must be '<chain>.<stage>.<param>' (or pass layer=...)"
+                )
+            chain_name = parts[0]
+            stage_spec_str = parts[1]
+            param_name = ".".join(parts[2:])
+        stage_spec: int | str = (
+            int(stage_spec_str)
+            if stage_spec_str.lstrip("-").isdigit()
+            else stage_spec_str
+        )
         return self.map_macro(
-            macro_index=macro_index,
+            macro_index=macro,
             chain_name=chain_name,
-            stage=stage,
-            param=param,
-            min_value=min_value,
-            max_value=max_value,
+            stage=stage_spec,
+            param=param_name,
+            min_value=float(min_value),
+            max_value=float(max_value),
         )
 
     def set_macro(self, macro_index: int | str, value: float) -> MidiFXRack:

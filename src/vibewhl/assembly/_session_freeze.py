@@ -297,7 +297,14 @@ class _SessionFreezeMixin(_SessionMixinHost):
             aligned = aligned.apply_gain_db(float(track.trim_db))
 
         if track.fx is not None:
+            from vibewhl.assembly._session_freeze_sidechain import (
+                make_freeze_sidechain_resolver,
+            )
+
             sc_trigger = assemble_freeze_sidechain_trigger(
+                self, track.name, tl, render_samples
+            )
+            sc_resolver = make_freeze_sidechain_resolver(
                 self, track.name, tl, render_samples
             )
             aligned = track.fx.process(
@@ -305,6 +312,7 @@ class _SessionFreezeMixin(_SessionMixinHost):
                 param_curves=self._fx_curves_for(fx_curves, "track", track.name),
                 timeline=tl,
                 sidechain_trigger=sc_trigger,
+                sidechain_resolver=sc_resolver,
             ).pad_or_trim(render_samples)
 
         if track.phase_invert:

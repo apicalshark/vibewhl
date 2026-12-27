@@ -380,7 +380,9 @@ class _SessionModRoutesMixin(_SessionMixinHost):
         ratio: float = 6.0,
         attack_ms: float = 5.0,
         release_ms: float = 120.0,
-        mode: Literal["fullband", "multiband", "dynamic_eq"] = "fullband",
+        mode: Literal[
+            "fullband", "multiband", "dynamic_eq", "spectral", "vocal_rider"
+        ] = "fullband",
         trigger_tap: Literal["pre_fx", "post_fx", "bus"] | None = None,
         low_hz: float | None = None,
         high_hz: float | None = None,
@@ -390,6 +392,11 @@ class _SessionModRoutesMixin(_SessionMixinHost):
         freq_hz: float = 3200.0,
         q: float = 1.4,
         max_cut_db: float = 5.0,
+        target_db: float = -18.0,
+        sensitivity: float = 0.7,
+        max_boost_db: float = 6.0,
+        speed_ms: float = 80.0,
+        silence_threshold_db: float = -50.0,
     ) -> SidechainRoute:
         route = SidechainRoute(
             target=target,
@@ -408,6 +415,11 @@ class _SessionModRoutesMixin(_SessionMixinHost):
             freq_hz=freq_hz,
             q=q,
             max_cut_db=max_cut_db,
+            target_db=target_db,
+            sensitivity=sensitivity,
+            max_boost_db=max_boost_db,
+            speed_ms=speed_ms,
+            silence_threshold_db=silence_threshold_db,
         )
         self.sidechains.append(route)
         return route

@@ -360,13 +360,53 @@ _REQUIRES_MAIN_THREAD_STAGES: frozenset[str] = frozenset(
 )
 
 
+def _make_function_stage_factory(
+    stage_name: str,
+) -> Callable[[dict[str, Any]], tuple[Any, bool]]:
+    """Build a lazy callable processor wrapping a function-mode spatial or Control Room DSP."""
+
+    def _factory(params: dict[str, Any]) -> tuple[Any, bool]:
+        from vibewhl.fx import ambisonics as _amb
+        from vibewhl.fx import control_room as _cr
+
+        fn_map: dict[str, Callable[..., Any]] = {
+            "encode_foa_ambix": _amb.encode_foa_ambix,
+            "fuma_to_ambix": _amb.fuma_to_ambix,
+            "rotate_foa_ambix": _amb.rotate_foa_ambix,
+            "convolve_foa_bformat": _amb.convolve_foa_bformat,
+            "decode_foa_binaural": _amb.decode_foa_binaural,
+            "decode_foa_surround": _amb.decode_foa_surround,
+            "downmix_surround_to_stereo": _amb.downmix_surround_to_stereo,
+            "apply_speaker_profile": _cr.apply_speaker_profile,
+            "apply_headphone_cal": _cr.apply_headphone_cal,
+            "apply_binaural_crossfeed": _cr.apply_binaural_crossfeed,
+            "apply_channel_mode": _cr.apply_channel_mode,
+            "apply_control_room_dsp": _cr.apply_control_room_dsp,
+        }
+        fn = fn_map[stage_name]
+        bound = dict(params)
+
+        def _proc(buf: Any) -> Any:
+            return fn(buf, **bound)
+
+        return _proc, False
+
+    return _factory
+
+
 def _register_builtin_stages() -> None:
     for spec in _BUILTIN_STAGE_SPECS:
         name = str(spec["name"])
+        dispatch_mode = str(spec.get("dispatch_mode", "method"))
+        factory = (
+            _make_function_stage_factory(name)
+            if dispatch_mode == "function"
+            else _make_stage_factory(name)
+        )
         register_fx_stage(
             FXStageDescriptor(
                 name=name,
-                factory=_make_stage_factory(name),
+                factory=factory,
                 defaults=dict(spec.get("defaults", {})),
                 param_ranges=dict(spec.get("param_ranges", {})),
                 param_aliases=dict(spec.get("param_aliases", {})),
@@ -397,6 +437,7 @@ def _register_builtin_stages() -> None:
                     "latency_samples", _BUILTIN_STAGE_LATENCY.get(name, 0)
                 ),
                 deprecated=bool(spec.get("deprecated", False)),
+                dispatch_mode=dispatch_mode,
                 requires_main_thread=bool(
                     spec.get(
                         "requires_main_thread",

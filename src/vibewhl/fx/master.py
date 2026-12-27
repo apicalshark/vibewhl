@@ -20,6 +20,11 @@ from pedalboard import (
 
 from vibewhl.core.automation import apply_gain_db_curve, apply_width_curve
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.delivery import (
+    DELIVERY_PRESETS,  # noqa: F401
+    DeliveryPreset,
+    resolve_delivery_preset,
+)
 from vibewhl.core.dsp import (
     _measure_integrated_lufs,
     measure_true_peak_dbtp,
@@ -52,92 +57,6 @@ if TYPE_CHECKING:
     from vibewhl.fx.chain import FXChain, FXStage
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class DeliveryPreset:
-    """Loudness and true-peak delivery target preset for streaming/broadcast/mastering."""
-
-    name: str
-    target_lufs: float
-    ceiling_dbtp: float
-    tolerance_lufs: float = 0.5
-    description: str = ""
-
-
-DELIVERY_PRESETS: dict[str, DeliveryPreset] = {
-    "spotify": DeliveryPreset(
-        name="spotify",
-        target_lufs=-14.0,
-        ceiling_dbtp=-1.0,
-        tolerance_lufs=0.5,
-        description="Spotify / streaming standard (-14 LUFS, -1.0 dBTP)",
-    ),
-    "apple_music": DeliveryPreset(
-        name="apple_music",
-        target_lufs=-16.0,
-        ceiling_dbtp=-1.0,
-        tolerance_lufs=0.5,
-        description="Apple Music Sound Check target (-16 LUFS, -1.0 dBTP)",
-    ),
-    "youtube": DeliveryPreset(
-        name="youtube",
-        target_lufs=-14.0,
-        ceiling_dbtp=-1.0,
-        tolerance_lufs=0.5,
-        description="YouTube loudness normalization target (-14 LUFS, -1.0 dBTP)",
-    ),
-    "club": DeliveryPreset(
-        name="club",
-        target_lufs=-9.0,
-        ceiling_dbtp=-0.5,
-        tolerance_lufs=0.5,
-        description="Club / DJ dancefloor master (-9 LUFS, -0.5 dBTP)",
-    ),
-    "ebu_r128": DeliveryPreset(
-        name="ebu_r128",
-        target_lufs=-23.0,
-        ceiling_dbtp=-1.0,
-        tolerance_lufs=0.5,
-        description="EBU R128 European broadcast standard (-23 LUFS, -1.0 dBTP)",
-    ),
-    "atsc_a85": DeliveryPreset(
-        name="atsc_a85",
-        target_lufs=-24.0,
-        ceiling_dbtp=-2.0,
-        tolerance_lufs=0.5,
-        description="ATSC A/85 North American broadcast standard (-24 LKFS, -2.0 dBTP)",
-    ),
-    "podcast_stereo": DeliveryPreset(
-        name="podcast_stereo",
-        target_lufs=-16.0,
-        ceiling_dbtp=-1.5,
-        tolerance_lufs=0.5,
-        description="Stereo podcast delivery (-16 LUFS, -1.5 dBTP)",
-    ),
-    "cd_master": DeliveryPreset(
-        name="cd_master",
-        target_lufs=-9.5,
-        ceiling_dbtp=-0.3,
-        tolerance_lufs=0.5,
-        description="Commercial CD master (-9.5 LUFS, -0.3 dBTP)",
-    ),
-}
-
-
-def resolve_delivery_preset(preset: str | DeliveryPreset) -> DeliveryPreset:
-    """Resolve a delivery preset name or :class:`DeliveryPreset` instance."""
-    if isinstance(preset, DeliveryPreset):
-        return preset
-    if not isinstance(preset, str):
-        raise TypeError(
-            f"delivery_preset must be a preset name or DeliveryPreset; got {type(preset).__name__}"
-        )
-    key = preset.strip().lower()
-    if key in DELIVERY_PRESETS:
-        return DELIVERY_PRESETS[key]
-    valid = ", ".join(sorted(DELIVERY_PRESETS))
-    raise ValueError(f"Unknown delivery_preset {preset!r}; expected one of: {valid}")
 
 
 @dataclass(frozen=True)

@@ -13,6 +13,260 @@ from vibewhl.core._archive_security import parse_xml_bytes_safe
 from vibewhl.core.errors import ParameterValidationError
 
 _MAX_IXML_BYTES = 2 * 1024 * 1024  # 2 MiB safety cap for iXML RIFF chunks
+_MAX_AXML_BYTES = 8 * 1024 * 1024  # 8 MiB safety cap for ADM axml RIFF chunks
+
+
+@dataclass(frozen=True)
+class AdmTrackSpec:
+    """Single ADM BWF audio track/object specification for ``axml`` and ``chna`` chunks."""
+
+    track_index: int  # 1-based channel index in the multichannel WAV
+    name: str
+    role: str = "object"  # "bed" or "object"
+    azimuth_deg: float = 0.0
+    elevation_deg: float = 0.0
+    distance_m: float = 1.0
+    gain_db: float = 0.0
+    lfe_send: float = 0.0
+    keyframes: tuple[tuple[float, float, float, float], ...] = ()
+
+    def __post_init__(self) -> None:
+        if isinstance(self.track_index, bool) or not isinstance(self.track_index, int):
+            raise ParameterValidationError(
+                f"AdmTrackSpec.track_index must be an int, got {self.track_index!r}",
+                parameter="AdmTrackSpec.track_index",
+                value=self.track_index,
+            )
+        if self.track_index < 1:
+            raise ParameterValidationError(
+                f"AdmTrackSpec.track_index must be >= 1, got {self.track_index}",
+                parameter="AdmTrackSpec.track_index",
+                value=self.track_index,
+            )
+        role_norm = str(self.role).strip().lower()
+        if role_norm not in ("bed", "object"):
+            raise ParameterValidationError(
+                f"AdmTrackSpec.role must be 'bed' or 'object', got {self.role!r}",
+                parameter="AdmTrackSpec.role",
+                value=self.role,
+            )
+        object.__setattr__(self, "role", role_norm)
+        if not isinstance(self.keyframes, tuple):
+            object.__setattr__(self, "keyframes", tuple(self.keyframes))
+
+
+@dataclass(frozen=True)
+class AdmMetadata:
+    """ITU-R BS.2076 ADM BWF metadata container for ``axml`` and ``chna`` chunks."""
+
+    programme_name: str = "vibewhl_spatial"
+    duration_s: float = 0.0
+    tracks: tuple[AdmTrackSpec, ...] = ()
+    sample_rate: int = 48000
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.tracks, tuple):
+            object.__setattr__(self, "tracks", tuple(self.tracks))
+
+
+def _format_adm_time(seconds: float) -> str:
+    """Format seconds as ITU-R BS.2076 ``HH:MM:SS.SSSSS``."""
+    s = max(0.0, float(seconds))
+    hours = int(s // 3600)
+    rem = s - hours * 3600
+    minutes = int(rem // 60)
+    secs = rem - minutes * 60
+    return f"{hours:02d}:{minutes:02d}:{secs:08.5f}"
+
+
+def _adm_ids_for_track(spec: AdmTrackSpec, ordinal: int) -> dict[str, str]:
+    """Generate deterministic ITU-R BS.2076 IDs for one ADM track."""
+    type_hex = "0001" if spec.role == "bed" else "0003"
+    idx_hex = f"{0x1000 + ordinal:04x}"
+    return {
+        "uid": f"ATU_{ordinal:08x}",
+        "object_id": f"AO_{0x1000 + ordinal:04x}",
+        "pack_id": f"AP_{type_hex}{idx_hex}",
+        "channel_id": f"AC_{type_hex}{idx_hex}",
+        "stream_id": f"AS_{type_hex}{idx_hex}",
+        "track_fmt_id": f"AT_{type_hex}{idx_hex}_01",
+        "block_prefix": f"AB_{type_hex}{idx_hex}",
+    }
+
+
+def build_axml_chunk(adm: AdmMetadata) -> bytes:
+    """Serialize ``AdmMetadata`` into an ITU-R BS.2076 RIFF ``axml`` chunk."""
+    root = ET.Element(
+        "ebuCoreMain",
+        attrib={"xmlns": "urn:ebu:metadata-schema:ebuCore_2014"},
+    )
+    core_meta = ET.SubElement(root, "coreMetadata")
+    fmt = ET.SubElement(core_meta, "format")
+    afe = ET.SubElement(
+        fmt, "audioFormatExtended", attrib={"version": "ITU-R_BS.2076-2"}
+    )
+
+    prog = ET.SubElement(
+        afe,
+        "audioProgramme",
+        attrib={
+            "audioProgrammeID": "APR_1001",
+            "audioProgrammeName": adm.programme_name or "vibewhl_spatial",
+            "start": _format_adm_time(0.0),
+            "end": _format_adm_time(adm.duration_s),
+        },
+    )
+    ET.SubElement(prog, "audioContentIDRef").text = "ACO_1001"
+
+    content = ET.SubElement(
+        afe,
+        "audioContent",
+        attrib={
+            "audioContentID": "ACO_1001",
+            "audioContentName": adm.programme_name or "vibewhl_spatial",
+        },
+    )
+
+    for ordinal, spec in enumerate(adm.tracks, start=1):
+        ids = _adm_ids_for_track(spec, ordinal)
+        ET.SubElement(content, "audioObjectIDRef").text = ids["object_id"]
+
+    for ordinal, spec in enumerate(adm.tracks, start=1):
+        ids = _adm_ids_for_track(spec, ordinal)
+        ao = ET.SubElement(
+            afe,
+            "audioObject",
+            attrib={
+                "audioObjectID": ids["object_id"],
+                "audioObjectName": spec.name,
+                "start": _format_adm_time(0.0),
+                "duration": _format_adm_time(adm.duration_s),
+            },
+        )
+        ET.SubElement(ao, "audioPackFormatIDRef").text = ids["pack_id"]
+        ET.SubElement(ao, "audioTrackUIDRef").text = ids["uid"]
+
+    for ordinal, spec in enumerate(adm.tracks, start=1):
+        ids = _adm_ids_for_track(spec, ordinal)
+        type_label = "0001" if spec.role == "bed" else "0003"
+        type_def = "DirectSpeakers" if spec.role == "bed" else "Objects"
+        apf = ET.SubElement(
+            afe,
+            "audioPackFormat",
+            attrib={
+                "audioPackFormatID": ids["pack_id"],
+                "audioPackFormatName": spec.name,
+                "typeLabel": type_label,
+                "typeDefinition": type_def,
+            },
+        )
+        ET.SubElement(apf, "audioChannelFormatIDRef").text = ids["channel_id"]
+
+    for ordinal, spec in enumerate(adm.tracks, start=1):
+        ids = _adm_ids_for_track(spec, ordinal)
+        type_label = "0001" if spec.role == "bed" else "0003"
+        type_def = "DirectSpeakers" if spec.role == "bed" else "Objects"
+        acf = ET.SubElement(
+            afe,
+            "audioChannelFormat",
+            attrib={
+                "audioChannelFormatID": ids["channel_id"],
+                "audioChannelFormatName": spec.name,
+                "typeLabel": type_label,
+                "typeDefinition": type_def,
+            },
+        )
+        kfs = spec.keyframes or (
+            (0.0, spec.azimuth_deg, spec.elevation_deg, spec.distance_m),
+        )
+        gain_lin = 10.0 ** (float(spec.gain_db) / 20.0)
+        for b_idx, kf in enumerate(kfs, start=1):
+            t0, az, el, dist = kf
+            t1 = kfs[b_idx][0] if b_idx < len(kfs) else max(t0, adm.duration_s)
+            dur = max(0.0, t1 - t0)
+            abf = ET.SubElement(
+                acf,
+                "audioBlockFormat",
+                attrib={
+                    "audioBlockFormatID": f"{ids['block_prefix']}_{b_idx:08x}",
+                    "rtime": _format_adm_time(t0),
+                    "duration": _format_adm_time(dur),
+                },
+            )
+            pos_az = ET.SubElement(abf, "position", attrib={"coordinate": "azimuth"})
+            pos_az.text = f"{-float(az):.4f}"
+            pos_el = ET.SubElement(abf, "position", attrib={"coordinate": "elevation"})
+            pos_el.text = f"{float(el):.4f}"
+            pos_d = ET.SubElement(abf, "position", attrib={"coordinate": "distance"})
+            pos_d.text = f"{float(dist):.4f}"
+            gain_el = ET.SubElement(abf, "gain", attrib={"gainUnit": "linear"})
+            gain_el.text = f"{gain_lin:.6f}"
+
+    for ordinal, spec in enumerate(adm.tracks, start=1):
+        ids = _adm_ids_for_track(spec, ordinal)
+        asf = ET.SubElement(
+            afe,
+            "audioStreamFormat",
+            attrib={
+                "audioStreamFormatID": ids["stream_id"],
+                "audioStreamFormatName": spec.name,
+                "formatLabel": "0001",
+                "formatDefinition": "PCM",
+            },
+        )
+        ET.SubElement(asf, "audioChannelFormatIDRef").text = ids["channel_id"]
+        ET.SubElement(asf, "audioPackFormatIDRef").text = ids["pack_id"]
+        ET.SubElement(asf, "audioTrackFormatIDRef").text = ids["track_fmt_id"]
+
+    for ordinal, spec in enumerate(adm.tracks, start=1):
+        ids = _adm_ids_for_track(spec, ordinal)
+        atf = ET.SubElement(
+            afe,
+            "audioTrackFormat",
+            attrib={
+                "audioTrackFormatID": ids["track_fmt_id"],
+                "audioTrackFormatName": spec.name,
+                "formatLabel": "0001",
+                "formatDefinition": "PCM",
+            },
+        )
+        ET.SubElement(atf, "audioStreamFormatIDRef").text = ids["stream_id"]
+
+    for ordinal, spec in enumerate(adm.tracks, start=1):
+        ids = _adm_ids_for_track(spec, ordinal)
+        atu = ET.SubElement(
+            afe,
+            "audioTrackUID",
+            attrib={
+                "UID": ids["uid"],
+                "sampleRate": str(int(adm.sample_rate)),
+            },
+        )
+        ET.SubElement(atu, "audioTrackFormatIDRef").text = ids["track_fmt_id"]
+        ET.SubElement(atu, "audioPackFormatIDRef").text = ids["pack_id"]
+
+    xml_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    return _wrap_riff_chunk(b"axml", xml_bytes)
+
+
+def build_chna_chunk(adm: AdmMetadata) -> bytes:
+    """Serialize ``AdmMetadata`` into an ITU-R BS.2076 binary RIFF ``chna`` chunk."""
+    num_tracks = len({t.track_index for t in adm.tracks})
+    num_uids = len(adm.tracks)
+    body = bytearray(struct.pack("<HH", num_tracks, num_uids))
+    for ordinal, spec in enumerate(adm.tracks, start=1):
+        ids = _adm_ids_for_track(spec, ordinal)
+        body.extend(
+            struct.pack(
+                "<H12s14s11sB",
+                int(spec.track_index),
+                _pad_ascii(ids["uid"], 12),
+                _pad_ascii(ids["track_fmt_id"], 14),
+                _pad_ascii(ids["pack_id"], 11),
+                0,
+            )
+        )
+    return _wrap_riff_chunk(b"chna", bytes(body))
 
 
 @dataclass(frozen=True)
@@ -388,6 +642,7 @@ def append_wav_riff_chunks(
     cue_markers: Sequence[CueMarker] = (),
     sampler_loop: SamplerLoop | None = None,
     ixml: IxmlMetadata | None = None,
+    adm: AdmMetadata | None = None,
     sample_rate: int = 48000,
 ) -> tuple[str, ...]:
     """Append requested chunks in-place to an existing WAV (RIFF) or RF64 file.
@@ -397,7 +652,7 @@ def append_wav_riff_chunks(
     frames into memory.
 
     Returns the tuple of logical metadata keys written
-    (``'bwf'``, ``'cue_markers'``, ``'sampler_loop'``, ``'ixml'``).
+    (``'bwf'``, ``'cue_markers'``, ``'sampler_loop'``, ``'ixml'``, ``'adm'``).
     """
     chunks = bytearray()
     written: list[str] = []
@@ -413,6 +668,10 @@ def append_wav_riff_chunks(
     if ixml is not None:
         chunks.extend(build_ixml_chunk(ixml))
         written.append("ixml")
+    if adm is not None:
+        chunks.extend(build_chna_chunk(adm))
+        chunks.extend(build_axml_chunk(adm))
+        written.append("adm")
 
     if not chunks:
         return ()
@@ -521,7 +780,15 @@ def read_wav_riff_chunks(wav_path: str | Path) -> dict[str, Any]:
                 pos = next_pos
                 continue
 
-            if cid not in (b"bext", b"cue ", b"LIST", b"smpl", b"iXML"):
+            if cid not in (
+                b"bext",
+                b"cue ",
+                b"LIST",
+                b"smpl",
+                b"iXML",
+                b"axml",
+                b"chna",
+            ):
                 pos = next_pos
                 continue
 
@@ -529,6 +796,12 @@ def read_wav_riff_chunks(wav_path: str | Path) -> dict[str, Any]:
                 raise ParameterValidationError(
                     f"WAV iXML chunk exceeds maximum size ({_MAX_IXML_BYTES} bytes).",
                     parameter="iXML",
+                    value=effective_size,
+                )
+            if cid == b"axml" and effective_size > _MAX_AXML_BYTES:
+                raise ParameterValidationError(
+                    f"WAV ADM axml chunk exceeds maximum size ({_MAX_AXML_BYTES} bytes).",
+                    parameter="axml",
                     value=effective_size,
                 )
 
@@ -670,6 +943,107 @@ def read_wav_riff_chunks(wav_path: str | Path) -> dict[str, Any]:
                         "track_names": track_names,
                         "extra": extra_map,
                     }
+            elif cid == b"chna" and len(payload) >= 4:
+                num_tracks, num_uids = struct.unpack_from("<HH", payload, 0)
+                entries: list[dict[str, Any]] = []
+                cpos = 4
+                for _ in range(num_uids):
+                    if cpos + 40 > len(payload):
+                        break
+                    trk_idx, uid_b, tfmt_b, pfmt_b, _pad = struct.unpack_from(
+                        "<H12s14s11sB", payload, cpos
+                    )
+                    entries.append(
+                        {
+                            "track_index": int(trk_idx),
+                            "uid": uid_b.split(b"\x00", 1)[0].decode(
+                                "ascii", errors="replace"
+                            ),
+                            "track_format_id": tfmt_b.split(b"\x00", 1)[0].decode(
+                                "ascii", errors="replace"
+                            ),
+                            "pack_format_id": pfmt_b.split(b"\x00", 1)[0].decode(
+                                "ascii", errors="replace"
+                            ),
+                        }
+                    )
+                    cpos += 40
+                out["chna"] = {
+                    "num_tracks": int(num_tracks),
+                    "num_uids": int(num_uids),
+                    "tracks": entries,
+                }
+            elif cid == b"axml" and payload:
+                xml_raw = payload.rstrip(b"\x00")
+                if xml_raw:
+                    root = parse_xml_bytes_safe(
+                        xml_raw,
+                        context="WAV ADM axml chunk",
+                        max_xml_bytes=_MAX_AXML_BYTES,
+                        error_cls=ParameterValidationError,
+                        wrap_parse_error=True,
+                    )
+
+                    # Strip XML namespace prefixes for clean querying
+                    def _local(tag: str) -> str:
+                        return tag.split("}", 1)[-1] if "}" in tag else tag
+
+                    prog_name = ""
+                    objects: list[dict[str, Any]] = []
+                    channels: list[dict[str, Any]] = []
+                    for el in root.iter():
+                        lt = _local(el.tag)
+                        if lt == "audioProgramme" and not prog_name:
+                            prog_name = el.attrib.get("audioProgrammeName", "")
+                        elif lt == "audioObject":
+                            objects.append(
+                                {
+                                    "id": el.attrib.get("audioObjectID", ""),
+                                    "name": el.attrib.get("audioObjectName", ""),
+                                    "start": el.attrib.get("start", ""),
+                                    "duration": el.attrib.get("duration", ""),
+                                }
+                            )
+                        elif lt == "audioChannelFormat":
+                            blocks: list[dict[str, Any]] = []
+                            for child in list(el):
+                                if _local(child.tag) == "audioBlockFormat":
+                                    coords: dict[str, float] = {}
+                                    for bch in list(child):
+                                        if _local(bch.tag) == "position" and bch.text:
+                                            cname = bch.attrib.get("coordinate", "")
+                                            try:
+                                                coords[cname] = float(bch.text.strip())
+                                            except ValueError:
+                                                pass
+                                    blocks.append(
+                                        {
+                                            "id": child.attrib.get(
+                                                "audioBlockFormatID", ""
+                                            ),
+                                            "rtime": child.attrib.get("rtime", ""),
+                                            "duration": child.attrib.get(
+                                                "duration", ""
+                                            ),
+                                            "position": coords,
+                                        }
+                                    )
+                            channels.append(
+                                {
+                                    "id": el.attrib.get("audioChannelFormatID", ""),
+                                    "name": el.attrib.get("audioChannelFormatName", ""),
+                                    "type_definition": el.attrib.get(
+                                        "typeDefinition", ""
+                                    ),
+                                    "blocks": blocks,
+                                }
+                            )
+                    out["axml"] = {
+                        "programme_name": prog_name,
+                        "objects": objects,
+                        "channels": channels,
+                        "xml": xml_raw.decode("utf-8", errors="replace"),
+                    }
 
     if cue_positions:
         out["cue_markers"] = [
@@ -681,3 +1055,13 @@ def read_wav_riff_chunks(wav_path: str | Path) -> dict[str, Any]:
             for cid, pos_val in sorted(cue_positions.items())
         ]
     return out
+
+
+def read_adm_chunks(wav_path: str | Path) -> dict[str, Any]:
+    """Read ADM BWF chunks (``axml``, ``chna``, and optional RF64 ``ds64``) from a WAV/RF64 file."""
+    chunks = read_wav_riff_chunks(wav_path)
+    result: dict[str, Any] = {}
+    for key in ("axml", "chna", "ds64", "bext"):
+        if key in chunks:
+            result[key] = chunks[key]
+    return result
