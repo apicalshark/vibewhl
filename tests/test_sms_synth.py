@@ -331,12 +331,12 @@ def test_sms_additive_pitch_accuracy_purity_and_peak_level() -> None:
 def test_sms_skips_griffin_lim_when_noise_gain_zero(monkeypatch) -> None:
     import vibewhl.core.sms_synth as sms_mod
 
-    def _fail_gl(*args, **kwargs):
+    def _fail_noise_ola(*args, **kwargs):
         raise AssertionError(
-            "_fast_griffin_lim should not be called when noise_gain == 0.0"
+            "_synthesize_noise_ola should not be called when noise_gain == 0.0"
         )
 
-    monkeypatch.setattr(sms_mod, "_fast_griffin_lim", _fail_gl)
+    monkeypatch.setattr(sms_mod, "_synthesize_noise_ola", _fail_noise_ola)
     src = _make_stereo_test_signal(0.3)
     model = analyze_sms(
         src, n_fft=1024, hop_length=128, n_partials=32, n_noise_bands=24

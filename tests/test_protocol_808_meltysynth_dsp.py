@@ -161,8 +161,11 @@ def test_protocol_apply_block_lowpass_eliminates_375hz_block_zipper() -> None:
     stereo = np.vstack([sig, sig])
     fc_sweep = np.geomspace(250.0, 12000.0, n, dtype=np.float32)
 
-    # Backward-compatible block_size kwarg must still be accepted
-    out = apply_block_lowpass(stereo, fc_sweep, resonance_q=4.0, block_size=128)
+    # Backward-compatible block_size kwarg must still be accepted (with deprecation warning)
+    from vibewhl.core.errors import VibewhlDeprecationWarning
+
+    with pytest.warns(VibewhlDeprecationWarning, match="block_size"):
+        out = apply_block_lowpass(stereo, fc_sweep, resonance_q=4.0, block_size=128)
     assert out.shape == stereo.shape
     assert out.dtype == np.float32
     assert np.all(np.isfinite(out))

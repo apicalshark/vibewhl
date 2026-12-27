@@ -32,6 +32,7 @@ from vibewhl.core.buffer import (
     validate_m4a_export,
 )
 from vibewhl.core.dither import DitherMode
+from vibewhl.core.dsp import MAX_AUTO_TAIL_SEC, estimate_delay_tail_sec
 from vibewhl.core.export import ExportConfig, ExportFormat, ExportMetadata
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
@@ -41,11 +42,7 @@ from vibewhl.fx.master import (
     MasterPipeline,
     master_bus,
 )
-from vibewhl.fx.reverb import (
-    _MAX_AUTO_TAIL_SEC,
-    REVERB_PRESETS,
-    _estimate_delay_tail_sec,
-)
+from vibewhl.fx.reverb import REVERB_PRESETS
 
 if TYPE_CHECKING:
     from vibewhl.assembly._session_typing import _SessionMixinHost
@@ -93,7 +90,7 @@ def _estimate_chain_tail_sec(chain: FXChain | None) -> float:
                 )
             )
             fb = float(params.get("feedback", 0.4))
-            total_tail += _estimate_delay_tail_sec(d_sec, fb)
+            total_tail += estimate_delay_tail_sec(d_sec, fb, max_sec=MAX_AUTO_TAIL_SEC)
         elif mname == "multitap_echo":
             taps_ms = params.get("taps_ms")
             if isinstance(taps_ms, Sequence) and taps_ms:
@@ -101,7 +98,7 @@ def _estimate_chain_tail_sec(chain: FXChain | None) -> float:
                 total_tail += max_ms / 1000.0
             else:
                 total_tail += 1.0
-    return min(_MAX_AUTO_TAIL_SEC, total_tail)
+    return min(MAX_AUTO_TAIL_SEC, total_tail)
 
 
 def _trim_tail_silence(
@@ -300,7 +297,7 @@ class _SessionRenderMixin(_SessionMixinHost):
         Outputs are staged in a temporary directory and atomically ``os.replace``-d
         into place with rollback on failure.
         """
-        mix_subtype = resolve_mix_subtype_alias(mix_subtype, wav_subtype, stacklevel=2)
+        mix_subtype = resolve_mix_subtype_alias(mix_subtype, wav_subtype)
         progress_lock = threading.Lock()
         total_stages = 5 if variants else 4
 
@@ -457,7 +454,7 @@ class _SessionRenderMixin(_SessionMixinHost):
                 self.master_fx
             ) + _estimate_chain_tail_sec(effective_post)
             resolved_tail_sec = min(
-                _MAX_AUTO_TAIL_SEC, max(track_tail, bus_tail) + master_tail
+                MAX_AUTO_TAIL_SEC, max(track_tail, bus_tail) + master_tail
             )
         else:
             resolved_tail_sec = 0.0

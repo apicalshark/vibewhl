@@ -590,24 +590,25 @@ def _pb_stage_tail(stage: FXStage, *, reset: bool) -> tuple[int, bool]:
     from pedalboard import Delay as _PBDelay
     from pedalboard import Reverb as _PBReverb
 
-    from vibewhl.fx.reverb import (
-        _MAX_AUTO_TAIL_SEC,
-        _estimate_delay_tail_sec,
-        _validate_tail_sec,
+    from vibewhl.core.dsp import (
+        MAX_AUTO_TAIL_SEC,
+        estimate_delay_tail_sec,
+        validate_tail_sec,
     )
 
     proc = stage.processor
     if isinstance(proc, _PBDelay):
-        nat_sec = _estimate_delay_tail_sec(
+        nat_sec = estimate_delay_tail_sec(
             float(getattr(proc, "delay_seconds", 0.25)),
             float(getattr(proc, "feedback", 0.25)),
+            max_sec=MAX_AUTO_TAIL_SEC,
         )
     elif isinstance(proc, _PBReverb):
         room = float(getattr(proc, "room_size", 0.5))
-        nat_sec = min(_MAX_AUTO_TAIL_SEC, 0.5 + 8.0 * max(0.0, room))
+        nat_sec = min(MAX_AUTO_TAIL_SEC, 0.5 + 8.0 * max(0.0, room))
     else:
         return 0, False
-    val_sec = _validate_tail_sec(t_sec)
+    val_sec = validate_tail_sec(t_sec)
     if val_sec is not None:
         samps = round(val_sec * SAMPLE_RATE)
         return samps, samps > 0

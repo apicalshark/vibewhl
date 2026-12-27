@@ -263,25 +263,6 @@ def _reconstruct_stems_batched_f32_arrays(
     return result
 
 
-def _reconstruct_stems_batched_f32(
-    spec: np.ndarray,
-    masks: list[np.ndarray],
-    n_samples: int,
-    fft: int,
-    hop: int,
-    sr: int,
-    *,
-    chunk_frames: int = 256,
-) -> list[AudioBuffer]:
-    """Chunked float32/complex64 batched multi-stem ISTFT sharing window & COLA norm."""
-    arrays = _reconstruct_stems_batched_f32_arrays(
-        spec, masks, n_samples, fft, hop, chunk_frames=chunk_frames
-    )
-    if sr == SAMPLE_RATE:
-        return [AudioBuffer._from_trusted(a) for a in arrays]
-    return [AudioBuffer(a, sr) for a in arrays]
-
-
 def _dsp_separate_stems(
     buf: AudioBuffer,
     *,

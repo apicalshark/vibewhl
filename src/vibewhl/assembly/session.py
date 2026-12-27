@@ -75,6 +75,7 @@ from vibewhl.assembly._session_targets import _SessionTargetsMixin
 from vibewhl.assembly._session_tracks import _SessionTracksMixin
 from vibewhl.assembly._session_validation import _SessionValidationMixin
 from vibewhl.core.buffer import PanLaw, validate_pan_law
+from vibewhl.core.errors import VibewhlDeprecationWarning
 from vibewhl.core.playlist import Playlist
 from vibewhl.core.timeline import Timeline
 from vibewhl.core.validation import ValidationIssue, ValidationReport
@@ -85,7 +86,7 @@ from vibewhl.theory.meter import MeterMap
 if TYPE_CHECKING:
     from vibewhl.instruments._tuning import TuningProtocol
 
-_DEPRECATED_SESSION_ALIASES: frozenset[str] = frozenset({"modulate"})
+_DEPRECATED_SESSION_ALIASES: frozenset[str] = frozenset({"modulate", "tuning_system"})
 
 
 class _SessionMeta(type):
@@ -192,8 +193,8 @@ class Session(
         if tuning_system is not None:
             warnings.warn(
                 "Session 'tuning_system' is deprecated; use 'tuning' instead.",
-                DeprecationWarning,
-                stacklevel=2,
+                VibewhlDeprecationWarning,
+                stacklevel=3,
             )
             if (
                 self.tuning is not None
@@ -339,7 +340,7 @@ class Session(
             def _modulate(*args: Any, **kwargs: Any) -> ModulationRoute:
                 warnings.warn(
                     "Session.modulate() is deprecated; use Session.add_modulation() instead.",
-                    DeprecationWarning,
+                    VibewhlDeprecationWarning,
                     stacklevel=2,
                 )
                 return self.add_modulation(*args, **kwargs)
@@ -698,8 +699,8 @@ def _session_get_tuning_system(
 def _session_set_tuning_system(self: Session, value: Any | None) -> None:
     warnings.warn(
         "Session.tuning_system is deprecated; use 'tuning' instead.",
-        DeprecationWarning,
-        stacklevel=2,
+        VibewhlDeprecationWarning,
+        stacklevel=3,
     )
     self.tuning = value
 

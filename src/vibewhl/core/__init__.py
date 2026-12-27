@@ -334,7 +334,9 @@ if TYPE_CHECKING:
     )
     from vibewhl.core.dsp import (
         ANTI_DENORMAL_OFFSET,
+        MAX_AUTO_TAIL_SEC,
         SILENCE_FLUSH_THRESHOLD,
+        TAIL_FADE_MS,
         VALID_OVERSAMPLE_FACTORS,
         WarpMode,
         adaa1_abs,
@@ -397,6 +399,7 @@ if TYPE_CHECKING:
         timevarying_biquad_run,
         timevarying_biquad_run_stateful,
         validate_oversample,
+        validate_tail_sec,
     )
     from vibewhl.core.errors import (
         AssetNotFoundError,
@@ -408,6 +411,7 @@ if TYPE_CHECKING:
         ParameterValidationError,
         SessionValidationError,
         TypeValidationError,
+        VibewhlDeprecationWarning,
         VibewhlError,
     )
     from vibewhl.core.export import (
@@ -933,6 +937,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "VALID_WARP_MODES": "vibewhl.core.warp",
     "ValidationIssue": "vibewhl.core.validation",
     "ValidationReport": "vibewhl.core.validation",
+    "VibewhlDeprecationWarning": "vibewhl.core.errors",
     "VibewhlError": "vibewhl.core.errors",
     "WarpMarker": "vibewhl.core.warp",
     "WildcardContext": "vibewhl.core._wildcards",
@@ -1109,6 +1114,8 @@ _LAZY_IMPORTS: dict[str, str] = {
     "rbj_section_coeffs": "vibewhl.core.dsp",
     "resample_grain_kaiser_sinc": "vibewhl.core.dsp",
     "resample_mono_bandlimited": "vibewhl.core.dsp",
+    "MAX_AUTO_TAIL_SEC": "vibewhl.core.dsp",
+    "TAIL_FADE_MS": "vibewhl.core.dsp",
     "resolve_tail_samples": "vibewhl.core.dsp",
     "schroeder_allpass_1d": "vibewhl.core.dsp",
     "smooth_stft_gain": "vibewhl.core.dsp",
@@ -1124,6 +1131,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "timevarying_biquad_run": "vibewhl.core.dsp",
     "timevarying_biquad_run_stateful": "vibewhl.core.dsp",
     "validate_oversample": "vibewhl.core.dsp",
+    "validate_tail_sec": "vibewhl.core.dsp",
     "sanitize_token_value": "vibewhl.core._wildcards",
     "save_preset": "vibewhl.core.presets",
     "separate_stems": "vibewhl.core.stems",
@@ -1219,12 +1227,14 @@ __all__ = [
     "LFO",
     "LOSSY_PREVIEW_CODECS",
     "MANIFEST_FILENAME",
+    "MAX_AUTO_TAIL_SEC",
     "SAMPLE_RATE",
     "SILENCE_FLUSH_THRESHOLD",
     "T0X1C_CHORD_TYPES",
     "T0X1C_DRUM_STYLES",
     "T0X1C_MODES",
     "T0X1C_PROGRESSIONS",
+    "TAIL_FADE_MS",
     "TIMELINE_CUE_FORMATS",
     "V0LT_LFO_SHAPES",
     "V0LT_MODES",
@@ -1446,6 +1456,7 @@ __all__ = [
     "ValidationIssue",
     "ValidationReport",
     "VelocityModulator",
+    "VibewhlDeprecationWarning",
     "VibewhlError",
     "WarpMarker",
     "WarpMode",
@@ -1677,6 +1688,7 @@ __all__ = [
     "validate_m4a_export",
     "validate_m4a_export_options",
     "validate_oversample",
+    "validate_tail_sec",
     "write_album_cue_sheet",
     "write_cue_sheet",
 ]
@@ -1723,10 +1735,12 @@ def __getattr__(name: str) -> Any:
         return getattr(module, name)
     target_facade = _DEPRECATED_EXPORTS.get(name)
     if target_facade is not None:
+        from vibewhl.theory._errors import VibewhlDeprecationWarning
+
         warnings.warn(
             f"Importing {name!r} from 'vibewhl.core' is deprecated and will be "
             f"removed in v0.4.0; import it from '{target_facade}' instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
         module = importlib.import_module(target_facade)

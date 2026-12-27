@@ -25,6 +25,11 @@ from typing import TYPE_CHECKING, Annotated, Any, BinaryIO, Literal, Self, TextI
 import typer
 from typer.core import TyperGroup
 
+from vibewhl.cli_common import (
+    CompactOption,
+    JsonOutOption,
+)
+
 try:
     from typer._click import exceptions as _click_exceptions
 except ImportError:  # pragma: no cover - fallback for Typer < 0.29 backed by click
@@ -1419,12 +1424,7 @@ def doctor(
     json_out: Annotated[
         bool, typer.Option("--json", help="Print structured JSON health report.")
     ] = False,
-    compact: Annotated[
-        bool,
-        typer.Option(
-            "--compact", help="Emit single-line compact JSON without indentation."
-        ),
-    ] = False,
+    compact: CompactOption = False,
 ) -> None:
     """Verify native DSP wheels, Faust JIT, soundbanks, and optional accelerator health."""
     use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
@@ -1498,12 +1498,7 @@ def init(
     json_out: Annotated[
         bool, typer.Option("--json", help="Print structured JSON output.")
     ] = False,
-    compact: Annotated[
-        bool,
-        typer.Option(
-            "--compact", help="Emit single-line compact JSON without indentation."
-        ),
-    ] = False,
+    compact: CompactOption = False,
 ) -> None:
     """Scaffold an offline starter Session script or import from MIDI/DAWproject/stems."""
     from vibewhl.cli_templates import (
@@ -1885,12 +1880,7 @@ def render(
     json_out: Annotated[
         bool, typer.Option("--json", help="Print structured JSON output.")
     ] = False,
-    compact: Annotated[
-        bool,
-        typer.Option(
-            "--compact", help="Emit single-line compact JSON without indentation."
-        ),
-    ] = False,
+    compact: CompactOption = False,
 ) -> None:
     """Execute a vibewhl Session script and report rendered audio outputs."""
     from vibewhl.assembly.session import RenderBundle, Session, ValidationReport
@@ -2631,12 +2621,7 @@ def preview(
     json_out: Annotated[
         bool, typer.Option("--json", help="Print structured JSON output.")
     ] = False,
-    compact: Annotated[
-        bool,
-        typer.Option(
-            "--compact", help="Emit single-line compact JSON without indentation."
-        ),
-    ] = False,
+    compact: CompactOption = False,
 ) -> None:
     """Audition any bundled synth, drum preset, audio sample, or DrumSynth patch."""
     use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
@@ -2853,16 +2838,8 @@ def fetch_assets(
             help="Preview planned downloads, paths, cache status, and size estimates without network or disk writes.",
         ),
     ] = False,
-    json_out: Annotated[
-        bool,
-        typer.Option("--json", help="Print structured JSON output."),
-    ] = False,
-    compact: Annotated[
-        bool,
-        typer.Option(
-            "--compact", help="Emit single-line compact JSON without indentation."
-        ),
-    ] = False,
+    json_out: JsonOutOption = False,
+    compact: CompactOption = False,
     quiet: Annotated[
         bool,
         typer.Option("-q", "--quiet", help="Suppress progress bars and status output."),
@@ -3139,12 +3116,7 @@ def banks(
     json_out: Annotated[
         bool, typer.Option("--json", help="Print JSON output instead of text.")
     ] = False,
-    compact: Annotated[
-        bool,
-        typer.Option(
-            "--compact", help="Emit single-line compact JSON without indentation."
-        ),
-    ] = False,
+    compact: CompactOption = False,
 ) -> None:
     """List bundled starter SFZ patches and registered downloadable SF2/SFZ/IR soundbanks."""
     use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
@@ -3245,12 +3217,7 @@ def genres(
     json_out: Annotated[
         bool, typer.Option("--json", help="Print JSON output instead of text.")
     ] = False,
-    compact: Annotated[
-        bool,
-        typer.Option(
-            "--compact", help="Emit single-line compact JSON without indentation."
-        ),
-    ] = False,
+    compact: CompactOption = False,
 ) -> None:
     """List curated music-genre soundbank & production palettes."""
     use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
@@ -3305,16 +3272,8 @@ def fetch_genre(
             help="Preview genre SFZ banks, cache status, paths, and size estimates without downloading.",
         ),
     ] = False,
-    json_out: Annotated[
-        bool,
-        typer.Option("--json", help="Print structured JSON output."),
-    ] = False,
-    compact: Annotated[
-        bool,
-        typer.Option(
-            "--compact", help="Emit single-line compact JSON without indentation."
-        ),
-    ] = False,
+    json_out: JsonOutOption = False,
+    compact: CompactOption = False,
     quiet: Annotated[
         bool,
         typer.Option("-q", "--quiet", help="Suppress progress bars and status output."),
@@ -3402,12 +3361,7 @@ def sounds(
     json_out: Annotated[
         bool, typer.Option("--json", help="Print JSON output instead of text.")
     ] = False,
-    compact: Annotated[
-        bool,
-        typer.Option(
-            "--compact", help="Emit single-line compact JSON without indentation."
-        ),
-    ] = False,
+    compact: CompactOption = False,
 ) -> None:
     """Browse bundled samples/DrumSynth patches, vibewhl kits, synths, physical/spectral models, and wavetables."""
     from vibewhl.cli_preview import SOUND_FAMILIES, SOUND_FAMILY_CATEGORIES
@@ -3554,12 +3508,7 @@ def catalog(
             "--json", help="Print full structured JSON catalog instead of text."
         ),
     ] = False,
-    compact: Annotated[
-        bool,
-        typer.Option(
-            "--compact", help="Emit single-line compact JSON without indentation."
-        ),
-    ] = False,
+    compact: CompactOption = False,
 ) -> None:
     """List built-in instrument engines, FXChain stages, MIDI FX stages, modulators, export/dither APIs, and subsystems."""
     use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
@@ -3876,12 +3825,7 @@ def analyze(
     json_out: Annotated[
         bool, typer.Option("--json", help="Print JSON report instead of summary text.")
     ] = False,
-    compact: Annotated[
-        bool,
-        typer.Option(
-            "--compact", help="Emit single-line compact JSON without indentation."
-        ),
-    ] = False,
+    compact: CompactOption = False,
     output: Annotated[
         Path | None,
         typer.Option("-o", "--output", help="Optional path to write report.json."),
@@ -4298,16 +4242,8 @@ def export_dawproject_cmd(
             "-f", "--force", help="Overwrite existing output file if present."
         ),
     ] = False,
-    json_out: Annotated[
-        bool,
-        typer.Option("--json", help="Print structured JSON output."),
-    ] = False,
-    compact: Annotated[
-        bool,
-        typer.Option(
-            "--compact", help="Emit single-line compact JSON without indentation."
-        ),
-    ] = False,
+    json_out: JsonOutOption = False,
+    compact: CompactOption = False,
 ) -> None:
     """Export a vibewhl Session to a .dawproject v1.0 archive."""
     from vibewhl.assembly.dawproject import export_dawproject, import_dawproject
@@ -4388,12 +4324,7 @@ def render_queue_cmd(
         bool,
         typer.Option("--json", help="Print structured JSON summary."),
     ] = False,
-    compact: Annotated[
-        bool,
-        typer.Option(
-            "--compact", help="Emit single-line compact JSON without indentation."
-        ),
-    ] = False,
+    compact: CompactOption = False,
 ) -> None:
     """Execute a declarative YAML/JSON batch render queue with isolated workers."""
     from vibewhl.assembly.render_queue import RenderQueue
@@ -4453,16 +4384,8 @@ def import_dawproject_cmd(
             help="Overwrite existing output or scaffold files if present.",
         ),
     ] = False,
-    json_out: Annotated[
-        bool,
-        typer.Option("--json", help="Print structured JSON output."),
-    ] = False,
-    compact: Annotated[
-        bool,
-        typer.Option(
-            "--compact", help="Emit single-line compact JSON without indentation."
-        ),
-    ] = False,
+    json_out: JsonOutOption = False,
+    compact: CompactOption = False,
 ) -> None:
     """Import a .dawproject v1.0 archive into a vibewhl Session and print compatibility summary."""
     from vibewhl.assembly.dawproject import import_dawproject
@@ -4590,16 +4513,8 @@ def collect_cmd(
             help="Overwrite an existing vibewhl.assets.json bundle in --out.",
         ),
     ] = False,
-    json_out: Annotated[
-        bool,
-        typer.Option("--json", help="Print structured JSON output."),
-    ] = False,
-    compact: Annotated[
-        bool,
-        typer.Option(
-            "--compact", help="Emit single-line compact JSON without indentation."
-        ),
-    ] = False,
+    json_out: JsonOutOption = False,
+    compact: CompactOption = False,
 ) -> None:
     """Collect a session script and all referenced external assets into a portable bundle."""
     from vibewhl.assembly.asset_bundle import MANIFEST_FILENAME, collect_session_assets
@@ -4688,16 +4603,8 @@ def relink_cmd(
             help="Allow overwriting existing manifest entries when relinking.",
         ),
     ] = False,
-    json_out: Annotated[
-        bool,
-        typer.Option("--json", help="Print structured JSON output."),
-    ] = False,
-    compact: Annotated[
-        bool,
-        typer.Option(
-            "--compact", help="Emit single-line compact JSON without indentation."
-        ),
-    ] = False,
+    json_out: JsonOutOption = False,
+    compact: CompactOption = False,
 ) -> None:
     """Relink missing assets in vibewhl.assets.json by SHA-256 hash or filename."""
     from vibewhl.assembly.asset_bundle import relink_session_assets
@@ -4759,16 +4666,8 @@ def separate_stems_cmd(
             "-f", "--force", help="Overwrite existing stem WAV files in --out-dir."
         ),
     ] = False,
-    json_out: Annotated[
-        bool,
-        typer.Option("--json", help="Print structured JSON output."),
-    ] = False,
-    compact: Annotated[
-        bool,
-        typer.Option(
-            "--compact", help="Emit single-line compact JSON without indentation."
-        ),
-    ] = False,
+    json_out: JsonOutOption = False,
+    compact: CompactOption = False,
 ) -> None:
     """Separate an audio file into 2, 4, or 6 stereo WAV stems."""
     from vibewhl.core.buffer import AudioBuffer
@@ -4882,16 +4781,8 @@ def replace_drums_cmd(
             "-f", "--force", help="Overwrite existing output WAV file at --out."
         ),
     ] = False,
-    json_out: Annotated[
-        bool,
-        typer.Option("--json", help="Print structured JSON output."),
-    ] = False,
-    compact: Annotated[
-        bool,
-        typer.Option(
-            "--compact", help="Emit single-line compact JSON without indentation."
-        ),
-    ] = False,
+    json_out: JsonOutOption = False,
+    compact: CompactOption = False,
 ) -> None:
     """Detect drum transients and replace/double them using a DrumSynth kit."""
     from vibewhl.assembly.drum_replace import replace_drums
@@ -4999,16 +4890,8 @@ def extract_groove_cmd(
         bool,
         typer.Option("-f", "--force", help="Overwrite existing output file at --out."),
     ] = False,
-    json_out: Annotated[
-        bool,
-        typer.Option("--json", help="Print structured JSON output."),
-    ] = False,
-    compact: Annotated[
-        bool,
-        typer.Option(
-            "--compact", help="Emit single-line compact JSON without indentation."
-        ),
-    ] = False,
+    json_out: JsonOutOption = False,
+    compact: CompactOption = False,
 ) -> None:
     """Extract a reusable GrooveTemplate from an audio drum loop or MIDI file."""
     use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
@@ -5144,16 +5027,8 @@ def warp_cmd(
             "-f", "--force", help="Overwrite existing output WAV file at --out."
         ),
     ] = False,
-    json_out: Annotated[
-        bool,
-        typer.Option("--json", help="Print structured JSON output."),
-    ] = False,
-    compact: Annotated[
-        bool,
-        typer.Option(
-            "--compact", help="Emit single-line compact JSON without indentation."
-        ),
-    ] = False,
+    json_out: JsonOutOption = False,
+    compact: CompactOption = False,
 ) -> None:
     """Time-stretch and optionally pitch-shift an audio file to a target BPM."""
     from vibewhl.core.warp import (
@@ -5265,16 +5140,8 @@ def reverse_engineer_cmd(
         bool,
         typer.Option("-f", "--force", help="Overwrite existing output file at --out."),
     ] = False,
-    json_out: Annotated[
-        bool,
-        typer.Option("--json", help="Print structured JSON output."),
-    ] = False,
-    compact: Annotated[
-        bool,
-        typer.Option(
-            "--compact", help="Emit single-line compact JSON without indentation."
-        ),
-    ] = False,
+    json_out: JsonOutOption = False,
+    compact: CompactOption = False,
 ) -> None:
     """Analyze reference timbre/stereo metrics or reverse-engineer a stem mix graph."""
     use_json = _enable_json_if_requested(ctx, json_out, compact=compact)

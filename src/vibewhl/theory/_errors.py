@@ -23,6 +23,16 @@ def _json_safe_value(value: Any) -> Any:
     return repr(value)
 
 
+class VibewhlDeprecationWarning(DeprecationWarning):
+    """Deprecation warning emitted by vibewhl APIs, shims, and legacy parameters.
+
+    Subclasses :class:`DeprecationWarning` so existing ``DeprecationWarning``
+    filters and ``pytest.warns(DeprecationWarning)`` assertions continue to match,
+    while allowing callers and test suites to target vibewhl deprecations cleanly
+    without coupling to third-party library warnings.
+    """
+
+
 class VibewhlError(Exception):
     """Base structured domain exception for all vibewhl errors.
 
@@ -403,6 +413,7 @@ __all__ = [
     "LookupValidationError",
     "ParameterValidationError",
     "TypeValidationError",
+    "VibewhlDeprecationWarning",
     "VibewhlError",
     "_json_safe_value",
     "validate_finite_float",

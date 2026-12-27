@@ -17,7 +17,7 @@ from typing import Any, Literal
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.errors import ParameterValidationError
+from vibewhl.core.errors import ParameterValidationError, VibewhlDeprecationWarning
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.transcription import (
     _compute_safe_chroma,
@@ -712,7 +712,7 @@ def transcribe_melody(
         "vibewhl.core.musical_analysis.transcribe_melody() is deprecated; "
         "use vibewhl.core.transcription.audio_to_midi(..., mode='melody') instead. "
         "Scheduled for removal in v0.4.0.",
-        DeprecationWarning,
+        VibewhlDeprecationWarning,
         stacklevel=2,
     )
     return _canonical_audio_to_midi(
@@ -754,7 +754,7 @@ def transcribe_drums(
         "vibewhl.core.musical_analysis.transcribe_drums() is deprecated; "
         "use vibewhl.core.transcription.audio_to_midi(..., mode='drums') instead. "
         "Scheduled for removal in v0.4.0.",
-        DeprecationWarning,
+        VibewhlDeprecationWarning,
         stacklevel=2,
     )
     return _canonical_audio_to_midi(
@@ -797,7 +797,7 @@ def transcribe_harmony(
         "vibewhl.core.musical_analysis.transcribe_harmony() is deprecated; "
         "use vibewhl.core.transcription.audio_to_midi(..., mode='harmony') instead. "
         "Scheduled for removal in v0.4.0.",
-        DeprecationWarning,
+        VibewhlDeprecationWarning,
         stacklevel=2,
     )
     return _canonical_audio_to_midi(
@@ -835,7 +835,7 @@ def audio_to_midi(
         "vibewhl.core.musical_analysis.audio_to_midi() is deprecated; "
         "import audio_to_midi from vibewhl.core.transcription (or vibewhl.core) instead. "
         "Scheduled for removal in v0.4.0.",
-        DeprecationWarning,
+        VibewhlDeprecationWarning,
         stacklevel=2,
     )
     return _canonical_audio_to_midi(

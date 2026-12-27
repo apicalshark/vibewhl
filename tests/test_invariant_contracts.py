@@ -353,7 +353,8 @@ def test_ffmpeg_opt_in_default_and_no_package_manager_strings() -> None:
 def _node_emits_deprecation_warning(node: ast.AST) -> bool:
     """Return True if an AST subtree references DeprecationWarning."""
     return any(
-        isinstance(child, ast.Name) and child.id == "DeprecationWarning"
+        isinstance(child, ast.Name)
+        and child.id in {"DeprecationWarning", "VibewhlDeprecationWarning"}
         for child in ast.walk(node)
     )
 

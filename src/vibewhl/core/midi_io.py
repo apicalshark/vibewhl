@@ -23,6 +23,7 @@ from vibewhl.core.timeline import (
     PitchBendEvent,
     PolyAftertouchEvent,
     Timeline,
+    _build_timeline,
 )
 from vibewhl.theory.meter import VALID_DENOMINATORS, MeterChange, MeterMap
 
@@ -336,10 +337,10 @@ class MidiData:
 
     def to_timeline(self) -> Timeline:
         """Build a `Timeline` preserving imported stepwise tempo and meter changes."""
-        return Timeline(
+        return _build_timeline(
             bpm=self.bpm,
             beats_per_bar=self.beats_per_bar,
-            tempo_points=list(self.tempo_points),
+            tempo_points=self.tempo_points,
             meter_map=self.meter_map,
         )
 

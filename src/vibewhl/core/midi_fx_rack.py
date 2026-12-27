@@ -10,7 +10,11 @@ from typing import Any
 import numpy as np
 
 from vibewhl.core._hooks import get_midi_fx_factory
-from vibewhl.core.errors import ParameterValidationError, TypeValidationError
+from vibewhl.core.errors import (
+    ParameterValidationError,
+    TypeValidationError,
+    VibewhlDeprecationWarning,
+)
 from vibewhl.core.timeline import CCEvent, NoteEvent, NoteExpression, PitchBendEvent
 
 
@@ -194,7 +198,7 @@ class MidiFXRack:
             warnings.warn(
                 "MidiFXRack.bind_macro(macro_index, chain_name, stage, param, min_value, max_value) "
                 "is deprecated; use canonical bind_macro(macro, 'chain.stage.param', min_value, max_value).",
-                DeprecationWarning,
+                VibewhlDeprecationWarning,
                 stacklevel=2,
             )
             if legacy_args:

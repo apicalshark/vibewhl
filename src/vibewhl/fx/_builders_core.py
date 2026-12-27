@@ -24,6 +24,7 @@ from pedalboard import (
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import oversampled_process
+from vibewhl.core.errors import VibewhlDeprecationWarning
 from vibewhl.core.faust_util import acquire_faust_engine
 from vibewhl.core.params import Param
 from vibewhl.fx import effects as _ext_fx
@@ -397,14 +398,14 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
         ] = None,
     ) -> FXChain:
         """Apply a Pedalboard stereo feedback delay line."""
-        from vibewhl.fx.reverb import _validate_tail_sec
+        from vibewhl.core.dsp import validate_tail_sec
 
         delay_seconds = validate_time(
             "delay_seconds", delay_seconds, allow_zero=True, unit="s"
         )
         feedback = validate_range("feedback", feedback, min_value=0.0, max_value=1.0)
         mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
-        _validate_tail_sec(tail_sec)
+        validate_tail_sec(tail_sec)
         return self.add_processor(
             Delay(delay_seconds=delay_seconds, feedback=feedback, mix=mix)
         )
@@ -460,9 +461,9 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
         ] = None,
     ) -> FXChain:
         """Apply a Pedalboard algorithmic Freeverb stereo reverb."""
-        from vibewhl.fx.reverb import _validate_tail_sec
+        from vibewhl.core.dsp import validate_tail_sec
 
-        _validate_tail_sec(tail_sec)
+        validate_tail_sec(tail_sec)
         room_size = validate_range("room_size", room_size, min_value=0.0, max_value=1.0)
         damping = validate_range("damping", damping, min_value=0.0, max_value=1.0)
         width = validate_range("width", width, min_value=0.0, max_value=1.0)
@@ -478,7 +479,7 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
             if wet_level is not None or dry_level is not None:
                 warnings.warn(
                     "FXChain.reverb: 'wet_level'/'dry_level' parameters are deprecated; use 'mix' instead.",
-                    DeprecationWarning,
+                    VibewhlDeprecationWarning,
                     stacklevel=2,
                 )
             eff_wet = (
@@ -727,7 +728,7 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
         if has_legacy_blend:
             warnings.warn(
                 "FXChain.convolution_reverb: 'wet'/'dry' parameters are deprecated; use 'mix' instead.",
-                DeprecationWarning,
+                VibewhlDeprecationWarning,
                 stacklevel=2,
             )
         hp_hz = validate_hz("hp_hz", hp_hz, allow_zero=True)
@@ -759,7 +760,7 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
         def _apply_conv(b: AudioBuffer) -> AudioBuffer:
             with warnings.catch_warnings():
                 if has_legacy_blend:
-                    warnings.simplefilter("ignore", DeprecationWarning)
+                    warnings.simplefilter("ignore", VibewhlDeprecationWarning)
                 return convolve_reverb(
                     b,
                     preset=preset,

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import numpy as np
 
+from vibewhl.core.errors import VibewhlDeprecationWarning
 from vibewhl.core.params import Param
 from vibewhl.fx._studio_dsp import de_harsh_eq, ducked_dark_echo, transient_shaper
 from vibewhl.fx.chain import FXChain
@@ -380,7 +381,7 @@ def get_channel_chain(
     """Deprecated alias for :func:`get_track_chain`."""
     warnings.warn(
         "get_channel_chain() is deprecated; use get_track_chain() instead.",
-        DeprecationWarning,
+        VibewhlDeprecationWarning,
         stacklevel=2,
     )
     return get_track_chain(name, bpm=bpm)
@@ -394,7 +395,7 @@ def __getattr__(name: str) -> Any:
     if name == "CHANNEL_CHAIN_PRESETS":
         warnings.warn(
             "CHANNEL_CHAIN_PRESETS is deprecated; use TRACK_CHAIN_PRESETS instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
         return TRACK_CHAIN_PRESETS

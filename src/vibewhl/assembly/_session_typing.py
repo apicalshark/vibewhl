@@ -42,7 +42,6 @@ class _SessionMixinHost:
     tempo_points: list[tuple[float, float]]
     meter_map: MeterMap | None
     tuning: TuningProtocol | Callable[[int], float] | None
-    tuning_system: Any
     tracks: dict[str, Track]
     buses: dict[str, Bus]
     vca_groups: dict[str, VCAGroup]

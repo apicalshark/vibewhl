@@ -28,6 +28,7 @@ from pedalboard import (
 
 from vibewhl.core._chain_protocol import StageChainMixin
 from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.errors import VibewhlDeprecationWarning
 from vibewhl.core.presets import (
     register_fx_stage_validator as _register_fx_stage_validator,
 )
@@ -360,7 +361,7 @@ class FXChain(
         """Deprecated alias for :meth:`add_processor`."""
         warnings.warn(
             "FXChain.add_plugin() is deprecated; use FXChain.add_processor() instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
         return self.add_processor(plugin, enabled=enabled, mix=mix, name=name)

@@ -614,3 +614,19 @@ class Timeline(BaseModel):
         if self.meter_map is not None:
             self.meter_map = self.meter_map.delete_range(s_b, e_b)
         return self
+
+
+def _build_timeline(
+    *,
+    bpm: float,
+    beats_per_bar: int,
+    tempo_points: Sequence[tuple[float, float]] = (),
+    meter_map: MeterMap | None = None,
+) -> Timeline:
+    """Build a :class:`Timeline` from imported score/MIDI tempo and meter metadata."""
+    return Timeline(
+        bpm=bpm,
+        beats_per_bar=beats_per_bar,
+        tempo_points=list(tempo_points),
+        meter_map=meter_map,
+    )

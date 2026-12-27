@@ -95,11 +95,7 @@ def timeline_signature(session: Any) -> str:
             for p in session.tempo_points
         ],
         "meter_map": meter_changes,
-        "tuning": _serialize_value(
-            session._tuning_for_inspect(
-                session.tuning if session.tuning is not None else session.tuning_system
-            )
-        ),
+        "tuning": _serialize_value(session._tuning_for_inspect(session.tuning)),
     }
     return _hash_json(payload)
 

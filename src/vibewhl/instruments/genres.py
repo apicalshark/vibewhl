@@ -19,6 +19,7 @@ from vibewhl.assets import (
     ensure_sfz_bank,
     is_ir_cached,
 )
+from vibewhl.core.errors import VibewhlDeprecationWarning
 
 if TYPE_CHECKING:
     import httpx
@@ -736,7 +737,7 @@ def configure_genre_console(
     warnings.warn(
         "configure_genre_console() is deprecated; use create_studio_session(..., genre=...) "
         "with canonical buses ('drums', 'bass', 'keys', 'leads', 'aux_room', 'aux_echo') instead.",
-        DeprecationWarning,
+        VibewhlDeprecationWarning,
         stacklevel=2,
     )
 

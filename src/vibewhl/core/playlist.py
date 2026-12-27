@@ -38,6 +38,7 @@ from vibewhl.core.errors import (
     LookupValidationError,
     ParameterValidationError,
     TypeValidationError,
+    VibewhlDeprecationWarning,
 )
 from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.pattern import Pattern, slice_notes_to_window
@@ -2814,7 +2815,7 @@ def _resolve_add_clip_args(
             warnings.warn(
                 f"Passing (clip, track_name) positionally to {method_name}() is deprecated; "
                 f"use {method_name}(track_name, clip) or {method_name}(clip, track=...) instead.",
-                DeprecationWarning,
+                VibewhlDeprecationWarning,
                 stacklevel=3,
             )
             resolved_track = clip
@@ -3170,7 +3171,7 @@ class Playlist:
     def chordlane(self) -> ChordLane:  # deprecated alias spelling
         warnings.warn(
             "Playlist.chordlane is deprecated; use Playlist.chord_lane instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
         return self.chord_lane  # type: ignore[return-value]
@@ -3179,7 +3180,7 @@ class Playlist:
     def chordlane(self, value: ChordLane) -> None:
         warnings.warn(
             "Playlist.chordlane is deprecated; use Playlist.chord_lane instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
         self.chord_lane = value

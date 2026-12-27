@@ -22,6 +22,7 @@ from vibewhl.core.errors import (
     LookupValidationError,
     ParameterValidationError,
     TypeValidationError,
+    VibewhlDeprecationWarning,
 )
 from vibewhl.core.timeline import (
     AftertouchEvent,
@@ -784,28 +785,28 @@ class Pattern:
         if "timing_jitter_beats" in kwargs:
             warnings.warn(
                 "Pattern.humanize() argument 'timing_jitter_beats' is deprecated; use 'timing_beats' instead.",
-                DeprecationWarning,
+                VibewhlDeprecationWarning,
                 stacklevel=2,
             )
             timing_beats = float(kwargs.pop("timing_jitter_beats"))
         if "timing_jitter" in kwargs:
             warnings.warn(
                 "Pattern.humanize() argument 'timing_jitter' is deprecated; use 'timing_beats' instead.",
-                DeprecationWarning,
+                VibewhlDeprecationWarning,
                 stacklevel=2,
             )
             timing_beats = float(kwargs.pop("timing_jitter"))
         if "vel_jitter" in kwargs:
             warnings.warn(
                 "Pattern.humanize() argument 'vel_jitter' is deprecated; use 'velocity_range' instead.",
-                DeprecationWarning,
+                VibewhlDeprecationWarning,
                 stacklevel=2,
             )
             velocity_range = int(kwargs.pop("vel_jitter"))
         if "velocity_jitter" in kwargs:
             warnings.warn(
                 "Pattern.humanize() argument 'velocity_jitter' is deprecated; use 'velocity_range' instead.",
-                DeprecationWarning,
+                VibewhlDeprecationWarning,
                 stacklevel=2,
             )
             velocity_range = int(kwargs.pop("velocity_jitter"))

@@ -19,7 +19,11 @@ from pedalboard import (
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
 from vibewhl.core.dsp import safe_sosfilt
-from vibewhl.core.errors import ParameterValidationError, TypeValidationError
+from vibewhl.core.errors import (
+    ParameterValidationError,
+    TypeValidationError,
+    VibewhlDeprecationWarning,
+)
 from vibewhl.core.validation import ValidationIssue
 from vibewhl.fx._pedalboard import run_pedalboard
 from vibewhl.fx.routing import _smooth_band_mask
@@ -1677,7 +1681,7 @@ def channel_utility(
     """Deprecated alias for :func:`track_utility`."""
     warnings.warn(
         "channel_utility() is deprecated; use track_utility() instead.",
-        DeprecationWarning,
+        VibewhlDeprecationWarning,
         stacklevel=2,
     )
     return track_utility(

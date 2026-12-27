@@ -15,6 +15,7 @@ from collections.abc import Mapping
 from functools import lru_cache
 from typing import Any
 
+from vibewhl.core.errors import VibewhlDeprecationWarning
 from vibewhl.core.params import ParameterSpec
 
 _LITERAL_RE = re.compile(r"Literal\[(.+)\]")
@@ -74,37 +75,16 @@ def param_meta(
     specs: Mapping[str, ParameterSpec] | None = None,
     extra_ranges: Mapping[str, tuple[float | None, float | None]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Extract structured parameter metadata from a callable signature and optional ParameterSpecs."""
-    try:
-        base_items = _param_meta_base_cached(fn)
-    except TypeError:
-        base_items = _extract_param_meta_base(fn)
-    if not base_items:
-        return []
-    spec_map = dict(specs or {})
-    range_map = dict(extra_ranges or {})
-    out: list[dict[str, Any]] = []
-    for item in base_items:
-        name = item["name"]
-        param_range: tuple[float | None, float | None] | None = None
-        if name in spec_map:
-            param_range = spec_map[name].range
-        elif name in range_map:
-            lo, hi = range_map[name]
-            param_range = None if (lo is None and hi is None) else (lo, hi)
+    """Deprecated compatibility shim delegating to :func:`vibewhl.core.catalog.param_meta`."""
+    warnings.warn(
+        "Importing or calling 'vibewhl.core.registry.param_meta' is deprecated and will be "
+        "removed in v0.4.0; use 'vibewhl.core.catalog.param_meta' instead.",
+        VibewhlDeprecationWarning,
+        stacklevel=2,
+    )
+    from vibewhl.core.catalog import param_meta as _canonical_param_meta
 
-        choices = item["choices"]
-        out.append(
-            {
-                "name": name,
-                "annotation": item["annotation"],
-                "default": item["default"],
-                "required": item["required"],
-                "range": param_range,
-                "choices": list(choices) if choices is not None else None,
-            }
-        )
-    return out
+    return _canonical_param_meta(fn, specs=specs, extra_ranges=extra_ranges)
 
 
 _COMPAT_ASSEMBLY_EXPORTS: frozenset[str] = frozenset(
@@ -120,7 +100,7 @@ def __getattr__(name: str) -> Any:
         warnings.warn(
             f"Importing {name!r} from 'vibewhl.core.registry' is deprecated and will be removed in v0.4.0; "
             "import it from 'vibewhl.assembly.registry' instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
         mod = importlib.import_module("vibewhl.assembly.registry")

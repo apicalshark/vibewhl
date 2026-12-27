@@ -90,7 +90,7 @@ class _SessionValidationMixin(_SessionMixinHost):
 
         Performs zero Faust compilation, zero audio synthesis, and zero disk writes.
         """
-        mix_subtype = resolve_mix_subtype_alias(mix_subtype, wav_subtype, stacklevel=2)
+        mix_subtype = resolve_mix_subtype_alias(mix_subtype, wav_subtype)
         report = ValidationReport()
         timeline_valid = True
         try:

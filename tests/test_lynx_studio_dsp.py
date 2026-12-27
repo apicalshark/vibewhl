@@ -371,7 +371,7 @@ def test_automated_filter_state_continuity_no_block_clicks() -> None:
         ).astype(np.float32)
     )
     lane = AutomationLane.from_pairs([(0.0, 1200.0), (2.0, 1200.0)], curve="linear")
-    out = automated_filter(tone, mode="lowpass", cutoff_lane=lane, timeline=tl, hop=512)
+    out = automated_filter(tone, mode="lowpass", cutoff_lane=lane, timeline=tl)
     # Check max sample-to-sample diff across steady-state block boundaries (no reset clicks)
     steady = out.data[0, 2048:]
     max_diff = float(np.max(np.abs(np.diff(steady))))

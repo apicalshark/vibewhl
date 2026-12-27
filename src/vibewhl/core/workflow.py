@@ -12,6 +12,7 @@ import warnings
 from dataclasses import dataclass
 from typing import Any
 
+from vibewhl.core.errors import VibewhlDeprecationWarning
 from vibewhl.core.midi_fx import chop_notes, flam_notes
 
 __all__ = [
@@ -91,7 +92,7 @@ def __getattr__(name: str) -> Any:
         warnings.warn(
             "Importing 'create_studio_session' from 'vibewhl.core.workflow' is deprecated "
             "and will be removed in v0.4.0; import it from 'vibewhl.assembly.workflow' instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
         mod = importlib.import_module("vibewhl.assembly.workflow")

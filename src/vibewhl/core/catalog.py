@@ -19,6 +19,7 @@ from dataclasses import is_dataclass
 from enum import Enum
 from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
 
+from vibewhl.core.errors import VibewhlDeprecationWarning
 from vibewhl.core.params import Param, infer_param_metadata
 
 _LITERAL_RE = re.compile(r"Literal\[(.+)\]")
@@ -250,6 +251,9 @@ def param_meta(
         value_type: str | None = (
             param_spec.value_type if param_spec is not None else None
         )
+        deprecated: bool = (
+            bool(param_spec.deprecated) if param_spec is not None else False
+        )
 
         if name in spec_map:
             pspec = spec_map[name]
@@ -305,21 +309,22 @@ def param_meta(
             )
         )
 
-        out.append(
-            {
-                "name": name,
-                "annotation": ann or None,
-                "default": default,
-                "required": required,
-                "range": param_range,
-                "unit": resolved_unit,
-                "scale": resolved_scale,
-                "value_type": resolved_vtype,
-                "step": step,
-                "description": resolved_desc,
-                "choices": choices,
-            }
-        )
+        param_entry: dict[str, Any] = {
+            "name": name,
+            "annotation": ann or None,
+            "default": default,
+            "required": required,
+            "range": param_range,
+            "unit": resolved_unit,
+            "scale": resolved_scale,
+            "value_type": resolved_vtype,
+            "step": step,
+            "description": resolved_desc,
+            "choices": choices,
+        }
+        if deprecated:
+            param_entry["deprecated"] = True
+        out.append(param_entry)
     return out
 
 
@@ -376,7 +381,7 @@ def __getattr__(name: str) -> Any:
         warnings.warn(
             f"Importing {name!r} from 'vibewhl.core.catalog' is deprecated and will be removed in v0.4.0; "
             "import it from 'vibewhl.assembly.catalog' instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
         mod = importlib.import_module("vibewhl.assembly.catalog")

@@ -198,9 +198,13 @@ def test_foley_rbj_sweeps_direction_determinism_and_edge_cases() -> None:
         assert out.shape == (2, 2048)
         assert np.all(np.isfinite(out))
 
-    # Backward-compatible hop parameter is accepted and ignored
-    out_h1 = _sweep_bandpass_noise(nz, 240.0, 4800.0, q=1.2, hop=128)
-    out_h2 = _sweep_bandpass_noise(nz, 240.0, 4800.0, q=1.2, hop=1024)
+    # Backward-compatible hop parameter is accepted (deprecated) and ignored
+    from vibewhl.core.errors import VibewhlDeprecationWarning
+
+    with pytest.warns(VibewhlDeprecationWarning, match="hop"):
+        out_h1 = _sweep_bandpass_noise(nz, 240.0, 4800.0, q=1.2, hop=128)
+    with pytest.warns(VibewhlDeprecationWarning, match="hop"):
+        out_h2 = _sweep_bandpass_noise(nz, 240.0, 4800.0, q=1.2, hop=1024)
     assert np.array_equal(out_h1, out_h2)
 
 

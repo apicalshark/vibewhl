@@ -76,7 +76,9 @@ _RUBBERBAND_WARP_PRESETS: dict[str, dict[str, Any]] = {
 
 __all__ = [
     "ANTI_DENORMAL_OFFSET",
+    "MAX_AUTO_TAIL_SEC",
     "SILENCE_FLUSH_THRESHOLD",
+    "TAIL_FADE_MS",
     "VALID_OVERSAMPLE_FACTORS",
     "VALID_WARP_MODES",
     "_JIT_KERNEL_CACHE",
@@ -156,6 +158,7 @@ __all__ = [
     "timevarying_biquad_run",
     "timevarying_biquad_run_stateful",
     "validate_oversample",
+    "validate_tail_sec",
 ]
 
 
@@ -2742,6 +2745,22 @@ def apply_onset_micro_ramp(
 
 
 _MAX_TAIL_SEC: float = 16.0
+MAX_AUTO_TAIL_SEC: float = 30.0
+TAIL_FADE_MS: float = 15.0
+
+
+def validate_tail_sec(tail_sec: float | None) -> float | None:
+    """Validate optional ``tail_sec`` duration (must be finite and non-negative)."""
+    if tail_sec is None:
+        return None
+    val = float(tail_sec)
+    if not math.isfinite(val) or val < 0.0:
+        from vibewhl.core.errors import ParameterValidationError
+
+        raise ParameterValidationError(
+            f"tail_sec must be a non-negative finite duration in seconds; got {tail_sec}"
+        )
+    return val
 
 
 def estimate_delay_tail_sec(

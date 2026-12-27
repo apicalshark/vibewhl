@@ -25,6 +25,7 @@ from vibewhl.core.buffer import (
 )
 from vibewhl.core.errors import (
     ParameterValidationError,
+    VibewhlDeprecationWarning,
     validate_finite_float,
     validate_optional_finite_float,
 )
@@ -306,7 +307,7 @@ class Track:
             warnings.warn(
                 "Track 'gain_db' is deprecated and applies pre-FX (input trim). "
                 "Use 'trim_db' for pre-FX input trim or 'fader_db' for post-FX level.",
-                DeprecationWarning,
+                VibewhlDeprecationWarning,
                 stacklevel=3,
             )
             gain_val = validate_finite_float("Track.gain_db", gain_db)
@@ -374,8 +375,8 @@ def _track_set_gain_db(self: Track, value: float) -> None:
     warnings.warn(
         "Track.gain_db is deprecated and applies pre-FX (input trim). "
         "Use 'trim_db' for pre-FX input trim or 'fader_db' for post-FX level.",
-        DeprecationWarning,
-        stacklevel=2,
+        VibewhlDeprecationWarning,
+        stacklevel=3,
     )
     self.trim_db = validate_finite_float("Track.gain_db", value)
 
@@ -547,7 +548,7 @@ class Bus:
             warnings.warn(
                 "Bus 'gain_db' is deprecated and applies post-FX (output fader). "
                 "Use 'fader_db' for post-FX level or 'trim_db' for pre-FX input trim.",
-                DeprecationWarning,
+                VibewhlDeprecationWarning,
                 stacklevel=3,
             )
             gain_val = validate_finite_float("Bus.gain_db", gain_db)
@@ -581,7 +582,7 @@ def _bus_set_gain_db(self: Bus, value: float) -> None:
     warnings.warn(
         "Bus.gain_db is deprecated and applies post-FX (output fader). "
         "Use 'fader_db' for post-FX level or 'trim_db' for pre-FX input trim.",
-        DeprecationWarning,
+        VibewhlDeprecationWarning,
         stacklevel=2,
     )
     self.fader_db = validate_finite_float("Bus.gain_db", value)

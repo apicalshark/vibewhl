@@ -18,6 +18,7 @@ from vibewhl.fx._ecosystem_base import (
     _blend,
     _CallableFX,
     _sanitize_stereo,
+    _TailPreservingFX,
     _validate_finite,
 )
 
@@ -1210,7 +1211,7 @@ class ModalBody(_CallableFX):
 
 
 @dataclass
-class IRForge(_CallableFX):
+class IRForge(_TailPreservingFX):
     """Procedural impulse-response generator: room/hall/plate/spring/cab/underwater."""
 
     ir_type: str = "hall"
@@ -1231,8 +1232,7 @@ class IRForge(_CallableFX):
         self.damping_hz = _validate_finite(
             "damping_hz", self.damping_hz, 300.0, 20000.0
         )
-        if self.tail_sec is not None:
-            self.tail_sec = _validate_finite("tail_sec", self.tail_sec, 0.0, 16.0)
+        self._validate_tail_params()
 
     def generate(self, sample_rate: int = SAMPLE_RATE) -> AudioBuffer:
         """Synthesize a deterministic stereo impulse response ``AudioBuffer``."""
@@ -1290,7 +1290,7 @@ class IRForge(_CallableFX):
 
 
 @dataclass
-class IRConvolve:
+class IRConvolve(_TailPreservingFX):
     """Partitioned FFT stereo impulse-response convolver."""
 
     ir: AudioBuffer | None = None
@@ -1302,8 +1302,7 @@ class IRConvolve:
 
     def __post_init__(self) -> None:
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
-        if self.tail_sec is not None:
-            self.tail_sec = _validate_finite("tail_sec", self.tail_sec, 0.0, 16.0)
+        self._validate_tail_params()
 
     def process(self, buf: AudioBuffer, ir: AudioBuffer | None = None) -> AudioBuffer:
         """Convolve ``buf`` with ``ir`` (or procedurally forged fallback IR)."""
@@ -1325,18 +1324,11 @@ class IRConvolve:
             max_mag = float(np.max(np.abs(np.fft.rfft(ir_data, n=n_fft, axis=-1))))
             ir_data = ir_data / max(max_mag, 1e-6)
         n = buf.num_samples
+        max_tail = max(0, ir_data.shape[1] - 1)
         if self.preserve_tail:
-            max_tail = max(0, ir_data.shape[1] - 1)
-            if self.tail_sec is not None:
-                tail_n = min(max_tail, round(self.tail_sec * sr))
-            else:
-                tail_n = min(max_tail, round(16.0 * sr))
+            tail_n = min(max_tail, self._resolve_tail_samples(max_tail / float(sr), sr))
             out_n = n + tail_n
-            dry_ext = (
-                np.pad(dry, ((0, 0), (0, tail_n)), mode="constant")
-                if tail_n > 0
-                else dry
-            )
+            dry_ext = self._pad_dry_for_tail(dry, out_n)
         else:
             out_n = n
             dry_ext = dry
@@ -1345,15 +1337,8 @@ class IRConvolve:
             conv = fftconvolve(dry[ch].astype(np.float64), ir_data[ch], mode="full")
             take = min(out_n, conv.shape[0])
             wet[ch, :take] = conv[:take].astype(np.float32)
-        fade_n = min(out_n, round(0.02 * sr))
-        if fade_n > 1 and (
-            not self.preserve_tail or out_n < n + max(0, ir_data.shape[1] - 1)
-        ):
-            fade = (
-                0.5
-                * (1.0 + np.cos(np.linspace(0.0, math.pi, fade_n, dtype=np.float32)))
-            ).astype(np.float32)
-            wet[:, -fade_n:] *= fade[np.newaxis, :]
+        if not self.preserve_tail or out_n < n + max_tail:
+            wet = self._apply_tail_fade(wet, sr, fade_ms=20.0)
         return _blend(dry_ext, wet, self.mix)
 
     def __call__(self, buf: AudioBuffer, ir: AudioBuffer | None = None) -> AudioBuffer:

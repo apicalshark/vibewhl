@@ -566,13 +566,13 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
             if pb_batch:
                 orig_len = current.num_samples
                 if pb_tail_samples > 0:
-                    from vibewhl.fx.reverb import _apply_tail_fade_out
+                    from vibewhl.core.dsp import apply_tail_fade_out
 
                     padded = np.zeros((2, orig_len + pb_tail_samples), dtype=np.float32)
                     padded[:, :orig_len] = current.data
                     out = run_pedalboard(pb_batch, padded, SAMPLE_RATE, reset=reset)
                     if pb_tail_fade:
-                        out = _apply_tail_fade_out(
+                        out = apply_tail_fade_out(
                             out.astype(np.float64, copy=True)
                         ).astype(np.float32)
                     current = AudioBuffer(out).pad_or_trim(orig_len + pb_tail_samples)
@@ -654,9 +654,9 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                     reset=reset,
                 )
                 if t_samps > 0 and t_fade:
-                    from vibewhl.fx.reverb import _apply_tail_fade_out
+                    from vibewhl.core.dsp import apply_tail_fade_out
 
-                    arr = _apply_tail_fade_out(res.data.astype(np.float64, copy=True))
+                    arr = apply_tail_fade_out(res.data.astype(np.float64, copy=True))
                     res = AudioBuffer(arr.astype(np.float32))
                 current = res
 

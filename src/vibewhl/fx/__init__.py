@@ -6,6 +6,7 @@ import importlib
 import warnings
 from typing import TYPE_CHECKING, Any
 
+from vibewhl.core.errors import VibewhlDeprecationWarning
 from vibewhl.fx._descriptors import (
     register_fx_chain_factory as _register_fx_chain_factory,
 )
@@ -1203,7 +1204,7 @@ def __getattr__(name: str) -> Any:
         warnings.warn(
             f"Importing {name!r} from 'vibewhl.fx' is deprecated and will be "
             f"removed in v0.4.0; import it from {target_module!r} instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
         module = importlib.import_module(target_module)

@@ -780,7 +780,7 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/fx/modular.py": 1,
     "vibewhl/fx/presets.py": 14,
     "vibewhl/fx/restoration.py": 1,
-    "vibewhl/fx/reverb.py": 13,
+    "vibewhl/fx/reverb.py": 12,
     "vibewhl/fx/saturation.py": 10,
     "vibewhl/fx/spatial.py": 2,
     "vibewhl/fx/spectral.py": 1,
@@ -1331,3 +1331,67 @@ def test_docs_canonical_symbols_and_cli_flags_no_drift() -> None:
     assert "vibewhl catalog --kind modulators" in readme
     assert "59 MIDI FX" in skill
     assert "--kind modulators" in skill
+
+
+def test_deprecation_policy_ast_compliance() -> None:
+    """Verify all internal deprecation warnings use VibewhlDeprecationWarning and shims are TID251-banned."""
+    import tomllib
+
+    violations: list[str] = []
+    for py_path in sorted(PACKAGE_ROOT.rglob("*.py")):
+        if "_vendor" in py_path.parts:
+            continue
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                is_warn = (
+                    isinstance(func, ast.Attribute)
+                    and func.attr == "warn"
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id == "warnings"
+                )
+                if not is_warn:
+                    continue
+                all_args = list(node.args) + [kw.value for kw in node.keywords]
+                for arg in all_args:
+                    if isinstance(arg, ast.Name) and arg.id == "DeprecationWarning":
+                        rel = py_path.relative_to(REPO_ROOT)
+                        violations.append(f"{rel}:{node.lineno}")
+    assert not violations, (
+        "Use VibewhlDeprecationWarning instead of raw DeprecationWarning in "
+        f"warnings.warn(): {violations}"
+    )
+
+    pyproject = tomllib.loads(
+        (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    banned = (
+        pyproject.get("tool", {})
+        .get("ruff", {})
+        .get("lint", {})
+        .get("flake8-tidy-imports", {})
+        .get("banned-api", {})
+    )
+    required_shim_bans = (
+        "vibewhl.analysis",
+        "vibewhl.foley",
+        "vibewhl.genres",
+        "vibewhl.fx.racks",
+        "vibewhl.core.session",
+        "vibewhl.core.dawproject",
+        "vibewhl.core.meter",
+        "vibewhl.fx.oversample",
+    )
+    missing = [m for m in required_shim_bans if m not in banned]
+    assert not missing, (
+        f"Deprecated shim modules missing from Ruff TID251 bans: {missing}"
+    )
+
+    filters = (
+        pyproject.get("tool", {})
+        .get("pytest", {})
+        .get("ini_options", {})
+        .get("filterwarnings", [])
+    )
+    assert "error::vibewhl.theory._errors.VibewhlDeprecationWarning" in filters

@@ -44,6 +44,7 @@ from vibewhl.core.dsp import pitch_shift_overlap_add
 from vibewhl.fx._ecosystem_base import (
     _blend,
     _CallableFX,
+    _TailPreservingFX,
     _validate_finite,
     _validate_int,
 )
@@ -100,7 +101,7 @@ def _pitch_shift_granular(
 
 
 @dataclass
-class AmboFX(_CallableFX):
+class AmboFX(_TailPreservingFX):
     """Ambient stereo/spatial processor (``danja/downspout`` ``ambo``, MIT)."""
 
     space: float = 0.65
@@ -120,9 +121,7 @@ class AmboFX(_CallableFX):
         )
         self.width = _validate_finite("width", self.width, 0.0, 2.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
-        self.preserve_tail = bool(self.preserve_tail)
-        if self.tail_sec is not None:
-            self.tail_sec = _validate_finite("tail_sec", self.tail_sec, 0.0, 16.0)
+        self._validate_tail_params()
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -157,23 +156,16 @@ class AmboFX(_CallableFX):
         """Apply lush ambient spatial reflections and diffuse tail to ``buf``."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
-        from vibewhl.core.dsp import (
-            apply_tail_fade_out,
-            pad_dry_to_length,
-            resolve_tail_samples,
-        )
 
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
         n = buf.num_samples
         ir_len = min(int((0.4 + self.decay_s * (0.4 + 0.6 * self.space)) * sr), 3 * sr)
-        out_len, apply_fade = resolve_tail_samples(
+        out_len, apply_fade = self._resolve_tail_plan(
             n,
             natural_tail_samples=max(0, ir_len - 1),
-            preserve_tail=self.preserve_tail,
-            tail_sec=self.tail_sec,
+            sr=sr,
             is_iir=False,
-            sample_rate=sr,
         )
         rng = np.random.default_rng(int(self.seed))
         t = np.arange(ir_len, dtype=np.float64) / float(sr)
@@ -196,8 +188,8 @@ class AmboFX(_CallableFX):
         side = 0.5 * (wet[0] - wet[1]) * float(self.width)
         wet = np.vstack([mid + side, mid - side]).astype(np.float32)
         if apply_fade:
-            wet = apply_tail_fade_out(wet, sample_rate=sr)
-        return _blend(pad_dry_to_length(dry, out_len), wet, self.mix)
+            wet = self._apply_tail_fade(wet, sr, fade_ms=15.0)
+        return _blend(self._pad_dry_for_tail(dry, out_len), wet, self.mix)
 
 
 # ---------------------------------------------------------------------- 2. BoxFX
@@ -338,7 +330,7 @@ class ChoraleFX(_CallableFX):
 
 
 @dataclass
-class FrescoFX(_CallableFX):
+class FrescoFX(_TailPreservingFX):
     """Bright diffuse hall / fresco reverb (``danja/downspout`` ``fresco``, MIT)."""
 
     decay_s: float = 2.6
@@ -356,9 +348,7 @@ class FrescoFX(_CallableFX):
         self.predelay_ms = _validate_finite("predelay_ms", self.predelay_ms, 0.0, 200.0)
         self.diffusion = _validate_finite("diffusion", self.diffusion, 0.0, 0.95)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
-        self.preserve_tail = bool(self.preserve_tail)
-        if self.tail_sec is not None:
-            self.tail_sec = _validate_finite("tail_sec", self.tail_sec, 0.0, 16.0)
+        self._validate_tail_params()
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -388,23 +378,16 @@ class FrescoFX(_CallableFX):
         """Apply bright diffuse hall fresco reverb to ``buf``."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
-        from vibewhl.core.dsp import (
-            apply_tail_fade_out,
-            pad_dry_to_length,
-            resolve_tail_samples,
-        )
 
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
         n = buf.num_samples
         ir_len = min(int(self.decay_s * sr), 3 * sr)
-        out_len, apply_fade = resolve_tail_samples(
+        out_len, apply_fade = self._resolve_tail_plan(
             n,
             natural_tail_samples=max(0, ir_len - 1),
-            preserve_tail=self.preserve_tail,
-            tail_sec=self.tail_sec,
+            sr=sr,
             is_iir=False,
-            sample_rate=sr,
         )
         rng = np.random.default_rng(int(self.seed))
         t = np.arange(ir_len, dtype=np.float64) / float(sr)
@@ -427,15 +410,15 @@ class FrescoFX(_CallableFX):
             wet[0] = _allpass_1d(wet[0], 149, 0.5 * self.diffusion)
             wet[1] = _allpass_1d(wet[1], 193, 0.5 * self.diffusion)
         if apply_fade:
-            wet = apply_tail_fade_out(wet, sample_rate=sr)
-        return _blend(pad_dry_to_length(dry, out_len), wet, self.mix)
+            wet = self._apply_tail_fade(wet, sr, fade_ms=15.0)
+        return _blend(self._pad_dry_for_tail(dry, out_len), wet, self.mix)
 
 
 # ---------------------------------------------------------------------- 5. HeavyverbFX
 
 
 @dataclass
-class HeavyverbFX(_CallableFX):
+class HeavyverbFX(_TailPreservingFX):
     """Dense long-tail FDN reverb (``danja/downspout`` ``heavyverb``, MIT)."""
 
     decay_s: float = 6.5
@@ -455,9 +438,7 @@ class HeavyverbFX(_CallableFX):
         )
         self.mod_depth = _validate_finite("mod_depth", self.mod_depth, 0.0, 1.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
-        self.preserve_tail = bool(self.preserve_tail)
-        if self.tail_sec is not None:
-            self.tail_sec = _validate_finite("tail_sec", self.tail_sec, 0.0, 16.0)
+        self._validate_tail_params()
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -492,23 +473,16 @@ class HeavyverbFX(_CallableFX):
         """Apply dense 4-channel Hadamard FDN + diffused long-tail reverb."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
-        from vibewhl.core.dsp import (
-            apply_tail_fade_out,
-            pad_dry_to_length,
-            resolve_tail_samples,
-        )
 
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
         n = buf.num_samples
         ir_len = min(int(self.decay_s * sr), 4 * sr)
-        out_len, apply_fade = resolve_tail_samples(
+        out_len, apply_fade = self._resolve_tail_plan(
             n,
             natural_tail_samples=max(0, ir_len - 1),
-            preserve_tail=self.preserve_tail,
-            tail_sec=self.tail_sec,
+            sr=sr,
             is_iir=False,
-            sample_rate=sr,
         )
         # Input allpass diffusion cascade
         diff = np.empty_like(dry)
@@ -547,15 +521,15 @@ class HeavyverbFX(_CallableFX):
                 [_fractional_delay_1d(wet[0], dl), _fractional_delay_1d(wet[1], dr)]
             )
         if apply_fade:
-            wet = apply_tail_fade_out(wet, sample_rate=sr)
-        return _blend(pad_dry_to_length(dry, out_len), wet, self.mix)
+            wet = self._apply_tail_fade(wet, sr, fade_ms=15.0)
+        return _blend(self._pad_dry_for_tail(dry, out_len), wet, self.mix)
 
 
 # ---------------------------------------------------------------------- 6. LightverbFX
 
 
 @dataclass
-class LightverbFX(_CallableFX):
+class LightverbFX(_TailPreservingFX):
     """Lightweight airy early-reflection/plate reverb (``danja/downspout`` ``lightverb``, MIT)."""
 
     decay_s: float = 1.4
@@ -571,9 +545,7 @@ class LightverbFX(_CallableFX):
         self.air_hz = _validate_finite("air_hz", self.air_hz, 1000.0, 20000.0)
         self.hp_hz = _validate_finite("hp_hz", self.hp_hz, 20.0, 2000.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
-        self.preserve_tail = bool(self.preserve_tail)
-        if self.tail_sec is not None:
-            self.tail_sec = _validate_finite("tail_sec", self.tail_sec, 0.0, 16.0)
+        self._validate_tail_params()
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -602,23 +574,16 @@ class LightverbFX(_CallableFX):
         """Apply crisp lightweight plate/early-reflection reverb."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
-        from vibewhl.core.dsp import (
-            apply_tail_fade_out,
-            pad_dry_to_length,
-            resolve_tail_samples,
-        )
 
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
         n = buf.num_samples
         ir_len = min(int(self.decay_s * sr), 2 * sr)
-        out_len, apply_fade = resolve_tail_samples(
+        out_len, apply_fade = self._resolve_tail_plan(
             n,
             natural_tail_samples=max(0, ir_len - 1),
-            preserve_tail=self.preserve_tail,
-            tail_sec=self.tail_sec,
+            sr=sr,
             is_iir=False,
-            sample_rate=sr,
         )
         rng = np.random.default_rng(int(self.seed))
         t = np.arange(ir_len, dtype=np.float64) / float(sr)
@@ -632,15 +597,15 @@ class LightverbFX(_CallableFX):
         wet[0] = _allpass_1d(wet[0], 89, 0.48)
         wet[1] = _allpass_1d(wet[1], 107, 0.48)
         if apply_fade:
-            wet = apply_tail_fade_out(wet, sample_rate=sr)
-        return _blend(pad_dry_to_length(dry, out_len), wet, self.mix)
+            wet = self._apply_tail_fade(wet, sr, fade_ms=15.0)
+        return _blend(self._pad_dry_for_tail(dry, out_len), wet, self.mix)
 
 
 # ---------------------------------------------------------------------- 7. LoopdelayFX
 
 
 @dataclass
-class LoopdelayFX(_CallableFX):
+class LoopdelayFX(_TailPreservingFX):
     """Feedback stereo loop delay with tape/filter feedback path (``danja/downspout`` ``loopdelay``, MIT)."""
 
     delay_l_ms: float = 240.0
@@ -669,9 +634,7 @@ class LoopdelayFX(_CallableFX):
         self.drive = _validate_finite("drive", self.drive, 0.5, 8.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
         self.oversample = validate_oversample(self.oversample)
-        self.preserve_tail = bool(self.preserve_tail)
-        if self.tail_sec is not None:
-            self.tail_sec = _validate_finite("tail_sec", self.tail_sec, 0.0, 16.0)
+        self._validate_tail_params()
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -710,11 +673,8 @@ class LoopdelayFX(_CallableFX):
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         from vibewhl.core.dsp import (
-            apply_tail_fade_out,
             estimate_delay_tail_sec,
             oversampled_process,
-            pad_dry_to_length,
-            resolve_tail_samples,
         )
 
         dry = buf.data.astype(np.float32, copy=False)
@@ -726,15 +686,13 @@ class LoopdelayFX(_CallableFX):
         nat_tail_s = estimate_delay_tail_sec(
             max(self.delay_l_ms, self.delay_r_ms) * 0.001, fb_scale, max_sec=16.0
         )
-        out_len, apply_fade = resolve_tail_samples(
+        out_len, apply_fade = self._resolve_tail_plan(
             n,
             natural_tail_samples=round(nat_tail_s * sr),
-            preserve_tail=self.preserve_tail,
-            tail_sec=self.tail_sec,
+            sr=sr,
             is_iir=True,
-            sample_rate=sr,
         )
-        dry_ext = pad_dry_to_length(dry, out_len)
+        dry_ext = self._pad_dry_for_tail(dry, out_len)
         wet = np.zeros((2, out_len), dtype=np.float32)
         tap = dry_ext.copy()
         max_echoes = min(24, max(1, int(out_len / max(1, min(dl, dr))) + 1))
@@ -769,7 +727,7 @@ class LoopdelayFX(_CallableFX):
             sample_rate=sr,
         )
         if apply_fade:
-            wet = apply_tail_fade_out(wet, sample_rate=sr)
+            wet = self._apply_tail_fade(wet, sr, fade_ms=15.0)
         return _blend(dry_ext, wet, self.mix)
 
 
@@ -836,7 +794,7 @@ class OrbitFX(_CallableFX):
 
 
 @dataclass
-class OrchidFX(_CallableFX):
+class OrchidFX(_TailPreservingFX):
     """Blooming harmonic shimmer/mod reverb (``danja/downspout`` ``orchid``, MIT)."""
 
     decay_s: float = 4.2
@@ -856,9 +814,7 @@ class OrchidFX(_CallableFX):
             "pitch_semitones", self.pitch_semitones, -12.0, 24.0
         )
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
-        self.preserve_tail = bool(self.preserve_tail)
-        if self.tail_sec is not None:
-            self.tail_sec = _validate_finite("tail_sec", self.tail_sec, 0.0, 16.0)
+        self._validate_tail_params()
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -893,23 +849,16 @@ class OrchidFX(_CallableFX):
         """Apply slow-blooming harmonic shimmer reverb to ``buf``."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
-        from vibewhl.core.dsp import (
-            apply_tail_fade_out,
-            pad_dry_to_length,
-            resolve_tail_samples,
-        )
 
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
         n = buf.num_samples
         ir_len = min(int(self.decay_s * sr), 3 * sr)
-        out_len, apply_fade = resolve_tail_samples(
+        out_len, apply_fade = self._resolve_tail_plan(
             n,
             natural_tail_samples=max(0, ir_len - 1),
-            preserve_tail=self.preserve_tail,
-            tail_sec=self.tail_sec,
+            sr=sr,
             is_iir=False,
-            sample_rate=sr,
         )
         rng = np.random.default_rng(int(self.seed))
         t = np.arange(ir_len, dtype=np.float64) / float(sr)
@@ -927,8 +876,8 @@ class OrchidFX(_CallableFX):
         else:
             wet = base_wet
         if apply_fade:
-            wet = apply_tail_fade_out(wet, sample_rate=sr)
-        return _blend(pad_dry_to_length(dry, out_len), wet, self.mix)
+            wet = self._apply_tail_fade(wet, sr, fade_ms=15.0)
+        return _blend(self._pad_dry_for_tail(dry, out_len), wet, self.mix)
 
 
 # ---------------------------------------------------------------------- 10. ResonanceGardenFX

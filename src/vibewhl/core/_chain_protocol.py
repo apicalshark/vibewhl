@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 import numpy as np
 
-from vibewhl.core.errors import TypeValidationError
+from vibewhl.core.errors import TypeValidationError, VibewhlDeprecationWarning
 from vibewhl.core.validation import ValidationIssue
 
 
@@ -232,7 +232,7 @@ class StageChainMixin(Generic[StageT], metaclass=_StageChainMeta):
         cls_name = type(self).__name__
         warnings.warn(
             f"{cls_name}.bypass_stage() is deprecated; use {cls_name}.set_enabled() instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
         return self.set_enabled(stage, not bool(bypassed))
@@ -242,7 +242,7 @@ class StageChainMixin(Generic[StageT], metaclass=_StageChainMeta):
         cls_name = type(self).__name__
         warnings.warn(
             f"{cls_name}.bypass() is deprecated; use {cls_name}.set_enabled() instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
         return self.set_enabled(stage, not bool(bypassed))
@@ -282,7 +282,7 @@ class StageChainMixin(Generic[StageT], metaclass=_StageChainMeta):
         cls_name = type(self).__name__
         warnings.warn(
             f"{cls_name}.reorder_stage() is deprecated; use {cls_name}.move_stage() instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
         return self.move_stage(stage, to_index)
@@ -292,7 +292,7 @@ class StageChainMixin(Generic[StageT], metaclass=_StageChainMeta):
         cls_name = type(self).__name__
         warnings.warn(
             f"{cls_name}.reorder() is deprecated; use {cls_name}.move_stage() instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
         return self.move_stage(stage, to_index)
@@ -329,7 +329,7 @@ class StageChainMixin(Generic[StageT], metaclass=_StageChainMeta):
             def _alias(*args: Any, **kwargs: Any) -> Any:
                 warnings.warn(
                     f"{cls_name}.{name}() is deprecated; use {cls_name}.{target}() instead.",
-                    DeprecationWarning,
+                    VibewhlDeprecationWarning,
                     stacklevel=2,
                 )
                 return getattr(self, target)(*args, **kwargs)

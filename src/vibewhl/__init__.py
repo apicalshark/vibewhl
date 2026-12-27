@@ -530,14 +530,16 @@ def __getattr__(name: str) -> Any:
         return value
     target_module = _DEPRECATED_EXPORTS.get(name)
     if target_module is not None:
+        from vibewhl.theory._errors import VibewhlDeprecationWarning
+
         warnings.warn(
             f"Importing {name!r} from top-level 'vibewhl' is deprecated; "
             f"import it from {target_module!r} instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
         with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
+            warnings.simplefilter("ignore", VibewhlDeprecationWarning)
             module = importlib.import_module(target_module)
             return getattr(module, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

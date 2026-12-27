@@ -26,6 +26,7 @@ from vibewhl.core.errors import (
     LookupValidationError,
     ParameterValidationError,
     TypeValidationError,
+    VibewhlDeprecationWarning,
 )
 from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.pattern import Pattern
@@ -146,7 +147,7 @@ class _SessionTracksMixin(_SessionMixinHost):
             warnings.warn(
                 "Session.add_track() argument 'gain_db' is deprecated and applies pre-FX "
                 "(input trim). Use 'trim_db' for pre-FX input trim or 'fader_db' for post-FX level.",
-                DeprecationWarning,
+                VibewhlDeprecationWarning,
                 stacklevel=2,
             )
             if (
@@ -746,11 +747,6 @@ class _SessionTracksMixin(_SessionMixinHost):
                     else {}
                 )
                 session_tuning = self.tuning
-                if session_tuning is None and (
-                    isinstance(self.tuning_system, TuningProtocol)
-                    or callable(self.tuning_system)
-                ):
-                    session_tuning = self.tuning_system
 
                 for span_tuning, span_notes in _mix_h.split_notes_by_keymap_tuning(
                     notes, track.tuning, session_tuning, self.playlist.key_map

@@ -6,6 +6,7 @@ Scheduled for removal in v0.4.0 (ADR 0011).
 
 import warnings
 
+from vibewhl.core.errors import VibewhlDeprecationWarning
 from vibewhl.instruments.foley import (
     FOLEY_PRESETS,
     bed_squeak,
@@ -32,7 +33,7 @@ from vibewhl.instruments.foley import (
 warnings.warn(
     "Importing from 'vibewhl.foley' is deprecated and will be removed in v0.4.0; "
     "import directly from 'vibewhl.instruments' instead.",
-    DeprecationWarning,
+    VibewhlDeprecationWarning,
     stacklevel=2,
 )
 

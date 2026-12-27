@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import warnings
 
+from vibewhl.core.errors import VibewhlDeprecationWarning
 from vibewhl.fx.modular import (
     FrequencySplitFX,
     MidSideFX,
@@ -15,9 +16,9 @@ from vibewhl.fx.modular import (
 )
 
 warnings.warn(
-    "Importing from 'vibewhl.fx.racks' is deprecated; import from 'vibewhl.fx.modular' "
-    "or 'vibewhl.fx' instead.",
-    DeprecationWarning,
+    "Importing from 'vibewhl.fx.racks' is deprecated and will be removed in v0.4.0; "
+    "import from 'vibewhl.fx.modular' or 'vibewhl.fx' instead.",
+    VibewhlDeprecationWarning,
     stacklevel=2,
 )
 

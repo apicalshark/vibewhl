@@ -11,6 +11,7 @@ All seven playable instruments (`Synth`, `WavetableSynth`, `SFZInstrument`,
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Mapping, Sequence
 from typing import Any, Protocol, runtime_checkable
 
@@ -20,6 +21,7 @@ from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import (
     _rbj_lowpass_sos,
 )
+from vibewhl.core.errors import VibewhlDeprecationWarning
 from vibewhl.core.params import ParameterSpec
 from vibewhl.core.timeline import (
     AftertouchEvent,
@@ -567,21 +569,30 @@ def apply_pitch_bend_resample(
     return _shared_pb_resample(stereo, pb_semitones, out_len)
 
 
+_BLOCK_SIZE_UNSET: Any = object()
+
+
 def apply_block_lowpass(
     stereo: np.ndarray,
     cutoff_curve_hz: np.ndarray,
     resonance_q: float = 0.707,
     *,
-    block_size: int = 128,
+    block_size: int | None = _BLOCK_SIZE_UNSET,
 ) -> np.ndarray:
     """Apply a static or per-sample time-varying 2-pole RBJ low-pass filter to ``(2, N)`` stereo audio.
 
-    ``block_size`` is retained for backward compatibility; modulated curves are filtered
+    ``block_size`` is deprecated and ignored; modulated curves are filtered
     per-sample via time-varying DF-I biquad coefficients to prevent block-boundary zipper noise.
     """
     from scipy import signal
 
-    _ = block_size
+    if block_size is not _BLOCK_SIZE_UNSET:
+        warnings.warn(
+            "apply_block_lowpass() argument 'block_size' is deprecated and ignored "
+            "(coefficients are evaluated per-sample); omit 'block_size'.",
+            VibewhlDeprecationWarning,
+            stacklevel=2,
+        )
     n = stereo.shape[1]
     if n == 0 or cutoff_curve_hz.size == 0:
         return stereo

@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from vibewhl.core.errors import VibewhlDeprecationWarning
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.timeline import CCEvent, NoteEvent, NoteExpression, PitchBendEvent
 
@@ -635,7 +636,7 @@ def __getattr__(name: str) -> Any:
         warnings.warn(
             f"Importing {name!r} from 'vibewhl.core.presets' is deprecated and will be removed in v0.4.0; "
             f"import it from {target_mod!r} instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
         mod = importlib.import_module("vibewhl.assembly.presets")

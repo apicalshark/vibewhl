@@ -156,9 +156,9 @@ class _FXBuilders3Mixin(_FXChainMixinHost):
         ] = None,
     ) -> FXChain:
         """Analog tape delay with wow/flutter LFOs, feedback saturation, and LP/HP damping."""
-        from vibewhl.fx.reverb import _validate_tail_sec
+        from vibewhl.core.dsp import validate_tail_sec
 
-        _validate_tail_sec(tail_sec)
+        validate_tail_sec(tail_sec)
         return self.add_stage(
             lambda b: _ext_fx.tape_delay(
                 b,

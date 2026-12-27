@@ -49,6 +49,7 @@ vibewhl/
 │   ├── __init__.py                 # Installs `_DawdreamerLLVMImportGuard`; exports Session, Synth, SoundFont, SFX, FXChain, Playlist, Pattern, Section, audio_to_midi, extract_groove_from_audio
 │   ├── __main__.py                 # `python -m vibewhl` CLI entrypoint
 │   ├── cli.py                      # `vibewhl doctor`, `vibewhl init`, `vibewhl render`, `vibewhl render-queue`, `vibewhl collect`, `vibewhl relink`, `vibewhl preview`, `vibewhl fetch-assets`, `vibewhl banks`, `vibewhl genres`, `vibewhl fetch-genre`, `vibewhl sounds`, `vibewhl catalog`, `vibewhl analyze`, `vibewhl separate-stems`, `vibewhl replace-drums`, `vibewhl export-dawproject`, `vibewhl import-dawproject`
+│   ├── cli_common.py               # Acyclic shared Typer option aliases (`JsonOutOption`, `CompactOption`, `ForceOutputOption`, `ForceScaffoldOption`, `ScaffoldOption`) and CLI import/session helpers
 │   ├── cli_preview.py              # CLI preview rendering helpers for `vibewhl preview`
 │   ├── cli_interchange.py          # Dedicated CLI interchange, conversion, mastering, transcription, and RPP commands
 │   ├── cli_templates.py            # Offline starter `Session` templates for `vibewhl init`
@@ -228,6 +229,7 @@ vibewhl/
 │       ├── render_queue.py         # Declarative YAML/JSON batch `RenderQueue`, `RenderJob`, and isolated worker execution
 │       ├── track_template.py       # Reusable `TrackTemplate` capture/instantiation schema
 │       ├── album.py                # Album mastering & montage sequencer (`AlbumMontage`, `AlbumTrack`, `AlbumMasterReport`, DDP 2.00 + CUE export)
+│       ├── _catalog_cache.py       # Shared thread-safe catalog snapshot cache (`_CatalogSnapshotCache`), deep-clone, JSON fast-path, and tokenized entry matching helpers
 │       ├── _catalog_choices.py     # Canonical enum choices and metadata tables for cataloged instruments and effects
 │       ├── _dawproject_sidecar_v5.py  # DAWproject sidecar v5 serialization, restoration, drop reporting, and ADR 0025 field-coverage manifests
 │       ├── _hooks.py               # Typed hook storage breaking `assembly.session` <-> `assembly.dawproject` cycle

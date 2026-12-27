@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.errors import VibewhlDeprecationWarning
 from vibewhl.core.params import Param
 from vibewhl.fx import effects as _ext_fx
 from vibewhl.fx.validation import (
@@ -18,6 +20,9 @@ if TYPE_CHECKING:
     from vibewhl.core.automation import AutomationLane
     from vibewhl.core.timeline import Timeline
     from vibewhl.fx.chain import FXChain
+
+
+_HOP_UNSET: Any = object()
 
 
 if TYPE_CHECKING:
@@ -240,10 +245,23 @@ class _FXBuilders4Mixin(_FXChainMixinHost):
             int, Param(min=1, unit="order", description="Filter cascade order")
         ] = 2,
         hop: Annotated[
-            int, Param(min=1, unit="samples", description="Coefficient update hop size")
-        ] = 512,
+            int | None,
+            Param(
+                min=1,
+                unit="samples",
+                description="Deprecated; ignored (filter updates per-sample)",
+                deprecated=True,
+            ),
+        ] = _HOP_UNSET,
     ) -> FXChain:
         """Click-free time-varying LP/HP/BP filter sweep driven by AutomationLane(s)."""
+        if hop is not _HOP_UNSET:
+            warnings.warn(
+                "FXChain.automated_filter() argument 'hop' is deprecated and ignored "
+                "(coefficients are evaluated per-sample); omit 'hop'.",
+                VibewhlDeprecationWarning,
+                stacklevel=2,
+            )
         _ext_fx.validate_automated_filter_params(mode=mode)
         return self.add_stage(
             lambda b: _ext_fx.automated_filter(
@@ -255,7 +273,6 @@ class _FXBuilders4Mixin(_FXChainMixinHost):
                 mix_lane=mix_lane,
                 q=q,
                 order=order,
-                hop=hop,
             )
         )
 

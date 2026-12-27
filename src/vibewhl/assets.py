@@ -28,6 +28,7 @@ from vibewhl.core.errors import (
     LookupValidationError,
     OfflineAssetError,
     ParameterValidationError,
+    VibewhlDeprecationWarning,
 )
 from vibewhl.theory._suggestions import format_unknown_name_error
 
@@ -1781,7 +1782,7 @@ def get_cache_dir(cache_dir: str | Path | None = None) -> Path:
     warnings.warn(
         "get_cache_dir() is deprecated and will be removed in v0.4.0; "
         "use get_assets_dir() instead.",
-        DeprecationWarning,
+        VibewhlDeprecationWarning,
         stacklevel=2,
     )
     return get_assets_dir(cache_dir, create=False)

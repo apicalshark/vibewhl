@@ -23,7 +23,16 @@ from typing import Annotated, Any, Literal
 
 import typer
 
-from vibewhl.core.errors import AssetNotFoundError
+from vibewhl.cli_common import (
+    CompactOption,
+    ForceOutputOption,
+    ForceScaffoldOption,
+    JsonOutOption,
+    ScaffoldOption,
+    finalize_import_outputs,
+    require_source_exists,
+)
+from vibewhl.core.errors import AssetNotFoundError, VibewhlDeprecationWarning
 
 _AUDIO_EXTS: frozenset[str] = frozenset(
     {".wav", ".flac", ".mp3", ".ogg", ".opus", ".aiff", ".aif", ".m4a", ".rf64", ".w64"}
@@ -60,33 +69,6 @@ def _guard_overwrite(cli: Any, output: Path, *, force: bool, dry_run: bool) -> N
         raise cli.CLIInvalidArgumentError(
             f"Output file already exists: {output}. Pass --force to overwrite."
         )
-
-
-def _session_to_notes_map(session: Any) -> dict[str, list[Any]]:
-    """Deprecated helper to extract per-track NoteEvents from PatternClips in a Session."""
-    import warnings
-
-    warnings.warn(
-        "_session_to_notes_map is deprecated; use Session.export_midi() or Session.export_score() instead.",
-        DeprecationWarning,
-        stacklevel=2,
-    )
-    from vibewhl.core.playlist import PatternClip
-
-    tracks_notes: dict[str, list[Any]] = {}
-    for tname, track in session.tracks.items():
-        collected: list[Any] = []
-        for clip in getattr(track, "clips", ()):
-            if isinstance(clip, PatternClip):
-                offset = float(clip.start_beat)
-                for note in clip.pattern.notes:
-                    cp = note.model_copy(deep=True)
-                    cp.start_beat = float(cp.start_beat) + offset
-                    collected.append(cp)
-        if collected:
-            collected.sort(key=lambda n: (n.start_beat, n.pitch))
-            tracks_notes[tname] = collected
-    return tracks_notes
 
 
 def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
@@ -128,29 +110,13 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 help="Validate inputs and report planned conversion without writing files.",
             ),
         ] = False,
-        force: Annotated[
-            bool,
-            typer.Option(
-                "-f", "--force", help="Overwrite existing output file if present."
-            ),
-        ] = False,
-        json_out: Annotated[
-            bool,
-            typer.Option("--json", help="Print structured JSON output."),
-        ] = False,
-        compact: Annotated[
-            bool,
-            typer.Option(
-                "--compact", help="Emit single-line compact JSON without indentation."
-            ),
-        ] = False,
+        force: ForceOutputOption = False,
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Convert audio files across WAV/FLAC/MP3/OGG/OPUS/AIFF/M4A/RF64/W64 or symbolic files across MIDI and score formats."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
-        if not source.exists():
-            raise AssetNotFoundError(
-                f"Source file not found: {source}", path=str(source)
-            )
+        require_source_exists(source, label="Source file")
 
         src_ext = source.suffix.lower()
         dst_ext = output.suffix.lower()
@@ -312,31 +278,15 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 help="Validate mastering parameters without writing output.",
             ),
         ] = False,
-        force: Annotated[
-            bool,
-            typer.Option(
-                "-f", "--force", help="Overwrite existing output file if present."
-            ),
-        ] = False,
-        json_out: Annotated[
-            bool,
-            typer.Option("--json", help="Print structured JSON output."),
-        ] = False,
-        compact: Annotated[
-            bool,
-            typer.Option(
-                "--compact", help="Emit single-line compact JSON without indentation."
-            ),
-        ] = False,
+        force: ForceOutputOption = False,
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Master an audio file using master_bus and DELIVERY_PRESETS."""
         from vibewhl.fx.master import DELIVERY_PRESETS, master_bus
 
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
-        if not source.exists():
-            raise AssetNotFoundError(
-                f"Source file not found: {source}", path=str(source)
-            )
+        require_source_exists(source, label="Source file")
         if reference is not None and not reference.exists():
             raise AssetNotFoundError(
                 f"Reference file not found: {reference}", path=str(reference)
@@ -466,29 +416,13 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 help="Validate inputs without transcribing or writing files.",
             ),
         ] = False,
-        force: Annotated[
-            bool,
-            typer.Option(
-                "-f", "--force", help="Overwrite existing output file if present."
-            ),
-        ] = False,
-        json_out: Annotated[
-            bool,
-            typer.Option("--json", help="Print structured JSON output."),
-        ] = False,
-        compact: Annotated[
-            bool,
-            typer.Option(
-                "--compact", help="Emit single-line compact JSON without indentation."
-            ),
-        ] = False,
+        force: ForceOutputOption = False,
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Transcribe an audio file to MIDI notes using audio_to_midi."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
-        if not source.exists():
-            raise AssetNotFoundError(
-                f"Source file not found: {source}", path=str(source)
-            )
+        require_source_exists(source, label="Source file")
         valid_transcribe_exts = _MIDI_EXTS | {".json"}
         if output.suffix.lower() not in valid_transcribe_exts:
             raise cli.CLIInvalidArgumentError(
@@ -574,13 +508,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 "-o", "--output", help="Optional path to write MIDI inspection JSON."
             ),
         ] = None,
-        scaffold: Annotated[
-            Path | None,
-            typer.Option(
-                "--scaffold",
-                help="Optional directory to scaffold a runnable Session script.",
-            ),
-        ] = None,
+        scaffold: ScaffoldOption = None,
         dry_run: Annotated[
             bool,
             typer.Option(
@@ -588,29 +516,15 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 help="Inspect MIDI file without writing output or scaffold files.",
             ),
         ] = False,
-        force: Annotated[
-            bool,
-            typer.Option(
-                "-f", "--force", help="Overwrite existing output/scaffold files."
-            ),
-        ] = False,
-        json_out: Annotated[
-            bool,
-            typer.Option("--json", help="Print structured JSON output."),
-        ] = False,
-        compact: Annotated[
-            bool,
-            typer.Option(
-                "--compact", help="Emit single-line compact JSON without indentation."
-            ),
-        ] = False,
+        force: ForceScaffoldOption = False,
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Import and inspect a Standard MIDI File (.mid/.midi), optionally scaffolding a Session."""
         from vibewhl.core.midi_io import import_midi
 
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
-        if not source.exists():
-            raise AssetNotFoundError(f"MIDI file not found: {source}", path=str(source))
+        require_source_exists(source, label="MIDI file")
         if output is not None:
             _guard_overwrite(cli, output, force=force, dry_run=dry_run)
 
@@ -626,19 +540,14 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             "dry_run": dry_run,
         }
 
-        if not dry_run:
-            if scaffold is not None:
-                from vibewhl.cli_templates import scaffold_from_source
-
-                payload["scaffold"] = scaffold_from_source(
-                    source, scaffold, force=force, filename="song.py"
-                )
-            if output is not None:
-                output.parent.mkdir(parents=True, exist_ok=True)
-                output.write_text(
-                    json.dumps(payload, indent=2) + "\n", encoding="utf-8"
-                )
-                payload["output"] = str(output)
+        finalize_import_outputs(
+            payload,
+            source=source,
+            output=output,
+            scaffold=scaffold,
+            dry_run=dry_run,
+            force=force,
+        )
 
         if use_json:
             cli._emit_json(payload)
@@ -664,22 +573,9 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 "--dry-run", help="Validate inputs without writing the MIDI file."
             ),
         ] = False,
-        force: Annotated[
-            bool,
-            typer.Option(
-                "-f", "--force", help="Overwrite existing output file if present."
-            ),
-        ] = False,
-        json_out: Annotated[
-            bool,
-            typer.Option("--json", help="Print structured JSON output."),
-        ] = False,
-        compact: Annotated[
-            bool,
-            typer.Option(
-                "--compact", help="Emit single-line compact JSON without indentation."
-            ),
-        ] = False,
+        force: ForceOutputOption = False,
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Export a vibewhl Session script or score file to a Standard MIDI File (.mid)."""
         from vibewhl.core.midi_io import export_midi
@@ -688,10 +584,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
         state = cli._get_cli_state(ctx)
         debug_active = state.debug or cli._env_debug_enabled()
-        if not source.exists():
-            raise AssetNotFoundError(
-                f"Source file not found: {source}", path=str(source)
-            )
+        require_source_exists(source, label="Source file")
         if output.suffix.lower() not in _MIDI_EXTS:
             raise cli.CLIInvalidArgumentError(
                 f"Unsupported MIDI output format '{output.suffix}'. "
@@ -759,13 +652,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 "-o", "--output", help="Optional path to write score inspection JSON."
             ),
         ] = None,
-        scaffold: Annotated[
-            Path | None,
-            typer.Option(
-                "--scaffold",
-                help="Optional directory to scaffold a runnable Session script.",
-            ),
-        ] = None,
+        scaffold: ScaffoldOption = None,
         written_pitch: Annotated[
             bool,
             typer.Option(
@@ -780,31 +667,15 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 help="Inspect score without writing output or scaffold files.",
             ),
         ] = False,
-        force: Annotated[
-            bool,
-            typer.Option(
-                "-f", "--force", help="Overwrite existing output/scaffold files."
-            ),
-        ] = False,
-        json_out: Annotated[
-            bool,
-            typer.Option("--json", help="Print structured JSON output."),
-        ] = False,
-        compact: Annotated[
-            bool,
-            typer.Option(
-                "--compact", help="Emit single-line compact JSON without indentation."
-            ),
-        ] = False,
+        force: ForceScaffoldOption = False,
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Import a MusicXML, MXL, ABC, LilyPond, or MuseScore file and report compatibility."""
         from vibewhl.core.score_io import import_score
 
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
-        if not source.exists():
-            raise AssetNotFoundError(
-                f"Score file not found: {source}", path=str(source)
-            )
+        require_source_exists(source, label="Score file")
         if output is not None:
             _guard_overwrite(cli, output, force=force, dry_run=dry_run)
 
@@ -823,19 +694,14 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             "report": cli._serialize_interchange_report(report),
             "dry_run": dry_run,
         }
-        if not dry_run:
-            if scaffold is not None:
-                from vibewhl.cli_templates import scaffold_from_source
-
-                payload["scaffold"] = scaffold_from_source(
-                    source, scaffold, force=force, filename="song.py"
-                )
-            if output is not None:
-                output.parent.mkdir(parents=True, exist_ok=True)
-                output.write_text(
-                    json.dumps(payload, indent=2) + "\n", encoding="utf-8"
-                )
-                payload["output"] = str(output)
+        finalize_import_outputs(
+            payload,
+            source=source,
+            output=output,
+            scaffold=scaffold,
+            dry_run=dry_run,
+            force=force,
+        )
 
         if use_json:
             cli._emit_json(payload)
@@ -867,22 +733,9 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 "--dry-run", help="Validate inputs without writing the score file."
             ),
         ] = False,
-        force: Annotated[
-            bool,
-            typer.Option(
-                "-f", "--force", help="Overwrite existing output file if present."
-            ),
-        ] = False,
-        json_out: Annotated[
-            bool,
-            typer.Option("--json", help="Print structured JSON output."),
-        ] = False,
-        compact: Annotated[
-            bool,
-            typer.Option(
-                "--compact", help="Emit single-line compact JSON without indentation."
-            ),
-        ] = False,
+        force: ForceOutputOption = False,
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Export a Session script, MIDI file, or score to MusicXML, MXL, ABC, LilyPond, or MuseScore."""
         from vibewhl.core.midi_io import import_midi
@@ -891,10 +744,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
         state = cli._get_cli_state(ctx)
         debug_active = state.debug or cli._env_debug_enabled()
-        if not source.exists():
-            raise AssetNotFoundError(
-                f"Source file not found: {source}", path=str(source)
-            )
+        require_source_exists(source, label="Source file")
         if output.suffix.lower() not in _SCORE_OUT_EXTS:
             raise cli.CLIInvalidArgumentError(
                 f"Unsupported score output format '{output.suffix}'. "
@@ -970,22 +820,9 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 "--dry-run", help="Validate source without writing the .rpp file."
             ),
         ] = False,
-        force: Annotated[
-            bool,
-            typer.Option(
-                "-f", "--force", help="Overwrite existing output file if present."
-            ),
-        ] = False,
-        json_out: Annotated[
-            bool,
-            typer.Option("--json", help="Print structured JSON output."),
-        ] = False,
-        compact: Annotated[
-            bool,
-            typer.Option(
-                "--compact", help="Emit single-line compact JSON without indentation."
-            ),
-        ] = False,
+        force: ForceOutputOption = False,
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Export a vibewhl Session to a REAPER .rpp file."""
         from vibewhl.assembly.dawproject import import_dawproject
@@ -994,10 +831,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
         state = cli._get_cli_state(ctx)
         debug_active = state.debug or cli._env_debug_enabled()
-        if not source.exists():
-            raise AssetNotFoundError(
-                f"Source file not found: {source}", path=str(source)
-            )
+        require_source_exists(source, label="Source file")
         _guard_overwrite(cli, output, force=force, dry_run=dry_run)
 
         captured_stdout = ""
@@ -1052,13 +886,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 "-o", "--output", help="Optional path to write Session inspection JSON."
             ),
         ] = None,
-        scaffold: Annotated[
-            Path | None,
-            typer.Option(
-                "--scaffold",
-                help="Optional directory to scaffold a runnable Session script.",
-            ),
-        ] = None,
+        scaffold: ScaffoldOption = None,
         dry_run: Annotated[
             bool,
             typer.Option(
@@ -1066,29 +894,15 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 help="Import and inspect without writing output or scaffold files.",
             ),
         ] = False,
-        force: Annotated[
-            bool,
-            typer.Option(
-                "-f", "--force", help="Overwrite existing output/scaffold files."
-            ),
-        ] = False,
-        json_out: Annotated[
-            bool,
-            typer.Option("--json", help="Print structured JSON output."),
-        ] = False,
-        compact: Annotated[
-            bool,
-            typer.Option(
-                "--compact", help="Emit single-line compact JSON without indentation."
-            ),
-        ] = False,
+        force: ForceScaffoldOption = False,
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Import a REAPER .rpp file into a vibewhl Session and print compatibility summary."""
         from vibewhl.assembly.rpp import import_rpp
 
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
-        if not source.exists():
-            raise AssetNotFoundError(f"RPP file not found: {source}", path=str(source))
+        require_source_exists(source, label="RPP file")
         if output is not None:
             _guard_overwrite(cli, output, force=force, dry_run=dry_run)
 
@@ -1158,22 +972,9 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 "--dry-run", help="Validate inputs without writing the cue file."
             ),
         ] = False,
-        force: Annotated[
-            bool,
-            typer.Option(
-                "-f", "--force", help="Overwrite existing output file if present."
-            ),
-        ] = False,
-        json_out: Annotated[
-            bool,
-            typer.Option("--json", help="Print structured JSON output."),
-        ] = False,
-        compact: Annotated[
-            bool,
-            typer.Option(
-                "--compact", help="Emit single-line compact JSON without indentation."
-            ),
-        ] = False,
+        force: ForceOutputOption = False,
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Export Session markers and sections (or convert cues) to CSV, CMX3600 EDL, FCPXML, SRT, or WebVTT."""
         from vibewhl.core.timeline_interchange import (
@@ -1186,10 +987,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
         state = cli._get_cli_state(ctx)
         debug_active = state.debug or cli._env_debug_enabled()
-        if not source.exists():
-            raise AssetNotFoundError(
-                f"Source file not found: {source}", path=str(source)
-            )
+        require_source_exists(source, label="Source file")
         if fmt is not None and fmt.strip().lower() not in TIMELINE_CUE_FORMATS:
             valid = ", ".join(sorted(TIMELINE_CUE_FORMATS))
             raise cli.CLIInvalidArgumentError(
@@ -1281,29 +1079,15 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             bool,
             typer.Option("--dry-run", help="Parse cues without writing output JSON."),
         ] = False,
-        force: Annotated[
-            bool,
-            typer.Option(
-                "-f", "--force", help="Overwrite existing output file if present."
-            ),
-        ] = False,
-        json_out: Annotated[
-            bool,
-            typer.Option("--json", help="Print structured JSON output."),
-        ] = False,
-        compact: Annotated[
-            bool,
-            typer.Option(
-                "--compact", help="Emit single-line compact JSON without indentation."
-            ),
-        ] = False,
+        force: ForceOutputOption = False,
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Import timeline cues from CSV, CMX3600 EDL, FCPXML, SRT, or WebVTT."""
         from vibewhl.core.timeline_interchange import import_timeline_cues
 
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
-        if not source.exists():
-            raise AssetNotFoundError(f"Cue file not found: {source}", path=str(source))
+        require_source_exists(source, label="Cue file")
         if output is not None:
             _guard_overwrite(cli, output, force=force, dry_run=dry_run)
 
@@ -1384,25 +1168,14 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 help="Include automatable parameter targets in inspection output.",
             ),
         ] = False,
-        json_out: Annotated[
-            bool,
-            typer.Option("--json", help="Print structured JSON output."),
-        ] = False,
-        compact: Annotated[
-            bool,
-            typer.Option(
-                "--compact", help="Emit single-line compact JSON without indentation."
-            ),
-        ] = False,
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Inspect a vibewhl Session script without rendering audio."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
         state = cli._get_cli_state(ctx)
         debug_active = state.debug or cli._env_debug_enabled()
-        if not source.exists():
-            raise AssetNotFoundError(
-                f"Session script not found: {source}", path=str(source)
-            )
+        require_source_exists(source, label="Session script")
         session, captured_stdout = cli._load_session_from_script_with_stdout(
             source, capture_stdout=use_json, debug=debug_active
         )
@@ -1439,25 +1212,14 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 help="Fail with non-zero exit code on validation warnings as well as errors.",
             ),
         ] = False,
-        json_out: Annotated[
-            bool,
-            typer.Option("--json", help="Print structured JSON output."),
-        ] = False,
-        compact: Annotated[
-            bool,
-            typer.Option(
-                "--compact", help="Emit single-line compact JSON without indentation."
-            ),
-        ] = False,
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Preflight-validate a vibewhl Session script without compiling DSP or writing files."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
         state = cli._get_cli_state(ctx)
         debug_active = state.debug or cli._env_debug_enabled()
-        if not source.exists():
-            raise AssetNotFoundError(
-                f"Session script not found: {source}", path=str(source)
-            )
+        require_source_exists(source, label="Session script")
         session, captured_stdout = cli._load_session_from_script_with_stdout(
             source, capture_stdout=use_json, debug=debug_active
         )
@@ -1577,29 +1339,13 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 "--dry-run", help="Validate restoration options without writing output."
             ),
         ] = False,
-        force: Annotated[
-            bool,
-            typer.Option(
-                "-f", "--force", help="Overwrite existing output file if present."
-            ),
-        ] = False,
-        json_out: Annotated[
-            bool,
-            typer.Option("--json", help="Print structured JSON output."),
-        ] = False,
-        compact: Annotated[
-            bool,
-            typer.Option(
-                "--compact", help="Emit single-line compact JSON without indentation."
-            ),
-        ] = False,
+        force: ForceOutputOption = False,
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Apply pure-Python audio restoration DSP stages to an audio file."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
-        if not source.exists():
-            raise AssetNotFoundError(
-                f"Source file not found: {source}", path=str(source)
-            )
+        require_source_exists(source, label="Source file")
         if not (0.0 <= float(mix) <= 1.0):
             raise cli.CLIInvalidArgumentError(
                 f"--mix must be in [0.0, 1.0]; got {mix!r}."
@@ -1758,26 +1504,15 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 "--dry-run", help="Report tag changes without modifying the file."
             ),
         ] = False,
-        json_out: Annotated[
-            bool,
-            typer.Option("--json", help="Print structured JSON output."),
-        ] = False,
-        compact: Annotated[
-            bool,
-            typer.Option(
-                "--compact", help="Emit single-line compact JSON without indentation."
-            ),
-        ] = False,
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Read or write container metadata tags (ID3, Vorbis, Opus, MP4) on an audio file."""
         from vibewhl.core._tagging import write_container_tags
         from vibewhl.core.export import _compute_replaygain_tags, read_audio_metadata
 
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
-        if not source.exists():
-            raise AssetNotFoundError(
-                f"Audio file not found: {source}", path=str(source)
-            )
+        require_source_exists(source, label="Audio file")
         ext = source.suffix.lower()
         fmt = _AUDIO_EXT_TO_FORMAT.get(ext)
         if fmt is None or fmt in {"rf64", "w64"}:
@@ -1989,7 +1724,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
 
             warnings.warn(
                 "Option '-f' in 'master-album' is deprecated; use '--format' or '--fmt' instead.",
-                DeprecationWarning,
+                VibewhlDeprecationWarning,
                 stacklevel=2,
             )
         combined_formats = [*(formats or []), *(legacy_formats or [])]
@@ -2134,12 +1869,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
         json_out: Annotated[
             bool, typer.Option("--json", help="Print structured JSON output.")
         ] = False,
-        compact: Annotated[
-            bool,
-            typer.Option(
-                "--compact", help="Emit single-line compact JSON without indentation."
-            ),
-        ] = False,
+        compact: CompactOption = False,
     ) -> None:
         """Run a pure-core audio null test (A - B) with optional alignment and gain matching."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
@@ -2233,10 +1963,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
     ) -> None:
         """Trim leading/trailing silence or slice an audio file by time range."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
-        if not source.exists():
-            raise AssetNotFoundError(
-                f"Source file not found: {source}", path=str(source)
-            )
+        require_source_exists(source, label="Source file")
         _guard_overwrite(cli, output, force=force, dry_run=dry_run)
         if dry_run:
             payload: dict[str, Any] = {
@@ -2339,10 +2066,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
     ) -> None:
         """Split an audio file on silence into numbered WAV segments."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
-        if not source.exists():
-            raise AssetNotFoundError(
-                f"Source file not found: {source}", path=str(source)
-            )
+        require_source_exists(source, label="Source file")
         stem = prefix or source.stem
         if dry_run:
             payload: dict[str, Any] = {
@@ -2527,10 +2251,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
     ) -> None:
         """Normalize an audio file by peak, RMS, integrated LUFS, or 8x true peak."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
-        if not source.exists():
-            raise AssetNotFoundError(
-                f"Source file not found: {source}", path=str(source)
-            )
+        require_source_exists(source, label="Source file")
         m_norm = mode.strip().lower()
         if m_norm not in ("peak", "lufs", "rms", "true_peak"):
             raise cli.CLIInvalidArgumentError(
@@ -2707,10 +2428,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
     ) -> None:
         """Render a zero-dependency PNG or SVG audio plot."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
-        if not source.exists():
-            raise AssetNotFoundError(
-                f"Source file not found: {source}", path=str(source)
-            )
+        require_source_exists(source, label="Source file")
         k_norm = kind.strip().lower()
         if k_norm not in ("spectrogram", "waveform", "loudness", "spectrum"):
             raise cli.CLIInvalidArgumentError(

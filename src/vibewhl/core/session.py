@@ -11,10 +11,12 @@ import importlib
 import sys
 import warnings
 
+from vibewhl.core.errors import VibewhlDeprecationWarning
+
 warnings.warn(
     "Importing 'vibewhl.core.session' is deprecated and will be removed in v0.4.0; "
     "import from 'vibewhl.assembly.session' or 'vibewhl.assembly' instead.",
-    DeprecationWarning,
+    VibewhlDeprecationWarning,
     stacklevel=2,
 )
 

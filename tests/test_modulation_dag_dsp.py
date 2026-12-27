@@ -42,7 +42,6 @@ from vibewhl.fx.reverb import (
 )
 from vibewhl.fx.saturation import multiband_saturator
 from vibewhl.fx.studio_chains import transient_shaper
-from vibewhl.instruments import configure_genre_console
 
 
 def _sine_buffer(
@@ -69,8 +68,9 @@ def _stereo_buffer(duration: float = 1.0) -> AudioBuffer:
 def test_phase2_exports_and_catalog_metadata() -> None:
     import vibewhl
     from vibewhl import fx
+    from vibewhl.assembly.workflow import create_studio_session
 
-    assert callable(configure_genre_console)
+    assert callable(create_studio_session)
     for name in (
         "LFO",
         "EnvelopeFollower",

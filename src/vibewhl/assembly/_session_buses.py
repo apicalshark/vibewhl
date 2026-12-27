@@ -19,7 +19,11 @@ from vibewhl.core.automation import (
     AutomationLane,
 )
 from vibewhl.core.buffer import PanLaw, PanMode
-from vibewhl.core.errors import LookupValidationError, ParameterValidationError
+from vibewhl.core.errors import (
+    LookupValidationError,
+    ParameterValidationError,
+    VibewhlDeprecationWarning,
+)
 from vibewhl.core.playlist import (
     AutomationClip,
 )
@@ -79,7 +83,7 @@ class _SessionBusesMixin(_SessionMixinHost):
             warnings.warn(
                 "Session.add_bus() argument 'gain_db' is deprecated and applies post-FX "
                 "(output fader). Use 'fader_db' for post-FX level or 'trim_db' for pre-FX input trim.",
-                DeprecationWarning,
+                VibewhlDeprecationWarning,
                 stacklevel=2,
             )
             if (
@@ -173,7 +177,7 @@ class _SessionBusesMixin(_SessionMixinHost):
             warnings.warn(
                 "Session.add_aux() argument 'gain_db' is deprecated and applies post-FX "
                 "(output fader). Use 'fader_db' for post-FX level or 'trim_db' for pre-FX input trim.",
-                DeprecationWarning,
+                VibewhlDeprecationWarning,
                 stacklevel=2,
             )
             if (
