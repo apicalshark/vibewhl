@@ -292,3 +292,150 @@ def test_mute_automation_step_gate_and_dawproject_roundtrip(tmp_path: Path) -> N
     assert imp_pclip.offset_beats == pytest.approx(1.0, abs=1e-3)
     assert imp_pclip.length_beats == pytest.approx(2.0, abs=1e-3)
     assert len(imp_pclip.pattern.notes) == 2
+
+
+def test_dawproject_sidecar_v5_roundtrip_drop_reporting_and_backward_compat(
+    tmp_path: Path,
+) -> None:
+    """Wave 1 Task 7: sidecar v5 round-trips all 17 Session/Track/NoteEvent fields and reports drops."""
+    import json
+    import zipfile
+
+    from vibewhl.assembly import ControlRoomConfig, CueMix, ListenConfig
+    from vibewhl.assembly.dawproject import _VIBEWHL_SIDECAR_PATH
+    from vibewhl.core import ArticulationMap, ArticulationRule
+    from vibewhl.theory.tuning import TuningSystem
+
+    sess = Session(
+        bpm=120.0,
+        bars=2.0,
+        title="SidecarV5",
+        pan_law="-4.5db",
+        delay_compensation=False,
+        tuning=TuningSystem.preset("12tet", reference_hz=432.0),
+    )
+    sess.set_control_room(
+        ControlRoomConfig(
+            enabled=True, dim_db=-9.0, mono=True, speaker_profile="mono_cube"
+        )
+    )
+    sess.add_cue_mix("vox_cue", fader_db=-3.0)
+
+    art_map = ArticulationMap(
+        rules={
+            "staccato": ArticulationRule(
+                name="staccato", duration_scale=0.5, velocity_scale=1.1
+            )
+        }
+    )
+    note = NoteEvent(
+        pitch=60,
+        start_beat=0.0,
+        duration_beats=1.0,
+        velocity=100,
+        articulation="staccato",
+    )
+    sess.add_track(
+        "lead",
+        instrument=Synth("epiano"),
+        pattern=[note],
+        articulation_map=art_map,
+        overlap_mode="sum",
+        pan_mode="dual",
+        pan_l=-0.6,
+        pan_r=0.4,
+        pan_law="-3db",
+        solo_safe=True,
+        follow_key=True,
+        key_mode="transpose",
+        tuning=TuningSystem.preset("12tet", reference_hz=442.0),
+    )
+    sess.set_listen("lead", mode="pfl", dim_others_db=-6.0)
+
+    # 1. With sidecar v5: all 17 fields round-trip faithfully
+    v5_archive = tmp_path / "v5.dawproject"
+    exp_v5 = export_dawproject(sess, v5_archive, include_vibewhl_sidecar=True)
+    assert exp_v5.format == "dawproject"
+
+    imp, _ = import_dawproject(v5_archive)
+    assert imp.pan_law == "-4.5db"
+    assert imp.delay_compensation is False
+    assert isinstance(imp.tuning, TuningSystem)
+    assert imp.tuning.reference_hz == pytest.approx(432.0)
+    assert imp._control_room is not None and imp._control_room.mono is True
+    assert "vox_cue" in imp._cue_mixes
+    assert isinstance(imp._cue_mixes["vox_cue"], CueMix)
+    assert imp._cue_mixes["vox_cue"].fader_db == pytest.approx(-3.0)
+    assert imp._listen_config == ListenConfig(
+        target="lead", mode="pfl", dim_others_db=-6.0
+    )
+
+    imp_trk = imp.tracks["lead"]
+    assert imp_trk.articulation_map is not None
+    assert "staccato" in imp_trk.articulation_map.rules
+    assert imp_trk.overlap_mode == "sum"
+    assert imp_trk.pan_mode == "dual"
+    assert imp_trk.pan_l == pytest.approx(-0.6)
+    assert imp_trk.pan_r == pytest.approx(0.4)
+    assert imp_trk.pan_law == "-3db"
+    assert imp_trk.solo_safe is True
+    assert imp_trk.follow_key is True
+    assert imp_trk.key_mode == "transpose"
+    assert isinstance(imp_trk.tuning, TuningSystem)
+    assert imp_trk.tuning.reference_hz == pytest.approx(442.0)
+
+    imp_notes = [
+        n for c in imp_trk.clips if isinstance(c, PatternClip) for n in c.pattern.notes
+    ]
+    assert len(imp_notes) == 1
+    assert imp_notes[0].articulation == "staccato"
+
+    # 2. Without sidecar: ADR 0025 drop reporting flags all 17 non-native fields
+    no_sc_archive = tmp_path / "no_sidecar.dawproject"
+    exp_no_sc = export_dawproject(sess, no_sc_archive, include_vibewhl_sidecar=False)
+    assert exp_no_sc.is_lossless is False
+    dropped_items = {d.item for d in exp_no_sc.dropped}
+    for expected in (
+        "session.pan_law",
+        "session.delay_compensation",
+        "session.tuning",
+        "session.control_room",
+        "session.cue_mixes",
+        "session.listen_config",
+        "lead.articulation_map",
+        "lead.overlap_mode",
+        "lead.pan_mode",
+        "lead.pan_l",
+        "lead.pan_r",
+        "lead.pan_law",
+        "lead.solo_safe",
+        "lead.follow_key",
+        "lead.key_mode",
+        "lead.tuning",
+        "lead:note@0.00",
+    ):
+        assert expected in dropped_items
+
+    # 3. Callable tuning records a dropped issue while preserving other fields
+    sess_call = Session(bpm=120.0, bars=1.0, tuning=lambda pitch: 440.0)
+    sess_call.add_track("t", AudioBuffer.silence(sess_call.total_samples))
+    call_archive = tmp_path / "callable_tuning.dawproject"
+    exp_call = export_dawproject(sess_call, call_archive, include_vibewhl_sidecar=True)
+    assert any(d.item == "session.tuning" for d in exp_call.dropped)
+
+    # 4. Backward compatibility with v4 sidecars
+    v4_archive = tmp_path / "v4_compat.dawproject"
+    with (
+        zipfile.ZipFile(v5_archive, "r") as zin,
+        zipfile.ZipFile(v4_archive, "w", compression=zipfile.ZIP_DEFLATED) as zout,
+    ):
+        for item in zin.infolist():
+            raw = zin.read(item.filename)
+            if item.filename == _VIBEWHL_SIDECAR_PATH:
+                meta = json.loads(raw.decode("utf-8"))
+                meta["schema_version"] = 4
+                meta.pop("v5", None)
+                raw = json.dumps(meta).encode("utf-8")
+            zout.writestr(item, raw)
+    imp_v4, _ = import_dawproject(v4_archive)
+    assert imp_v4.title == "SidecarV5"

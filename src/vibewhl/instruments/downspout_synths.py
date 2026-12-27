@@ -177,13 +177,16 @@ class CampioneSynth(_DownspoutBaseSynth):
         if sample is not None:
             self._sample = np.mean(np.asarray(sample.data, dtype=np.float64), axis=0)
         else:
-            n_wt = int(0.5 * SAMPLE_RATE)
-            t = np.arange(n_wt, dtype=np.float64) / float(SAMPLE_RATE)
             f0 = 440.0 * (2.0 ** ((self.root_midi - 69) / 12.0))
+            cycles = max(1, round(0.5 * f0))
+            n_wt = max(64, round(cycles * float(SAMPLE_RATE) / f0))
+            # Exact integer cycles over n_wt samples for seamless periodic looping
+            f0_aligned = float(cycles) * float(SAMPLE_RATE) / float(n_wt)
+            t = np.arange(n_wt, dtype=np.float64) / float(SAMPLE_RATE)
             self._sample = (
-                0.6 * np.sin(2.0 * np.pi * f0 * t)
-                + 0.3 * np.sin(2.0 * np.pi * 2.0 * f0 * t) * np.exp(-t / 0.35)
-                + 0.18 * np.sin(2.0 * np.pi * 3.0 * f0 * t) * np.exp(-t / 0.2)
+                0.6 * np.sin(2.0 * np.pi * f0_aligned * t)
+                + 0.3 * np.sin(2.0 * np.pi * 2.0 * f0_aligned * t) * np.exp(-t / 0.35)
+                + 0.18 * np.sin(2.0 * np.pi * 3.0 * f0_aligned * t) * np.exp(-t / 0.2)
             )
 
     def parameter_specs(self) -> dict[str, ParameterSpec]:
@@ -224,29 +227,27 @@ class CampioneSynth(_DownspoutBaseSynth):
         root_hz = 440.0 * (2.0 ** ((self.root_midi - 69) / 12.0))
         src = np.asarray(self._sample, dtype=np.float32)
         src_len = max(2, src.size)
-        import soxr
+        from vibewhl.core.dsp import loop_with_crossfade, resample_mono_bandlimited
 
         for s0, n_s, gate_s, f_hz, vel, pan, _mp in spans:
             rate = max(0.125, min(8.0, f_hz / root_hz))
             if self.loop:
                 need_src = math.ceil(n_s * rate) + 64
-                reps = max(1, (need_src + src_len - 1) // src_len)
-                tiled = np.tile(src, reps)[:need_src]
-                resamp = soxr.resample(
-                    tiled,
-                    float(SAMPLE_RATE) * rate,
-                    float(SAMPLE_RATE),
-                    quality="HQ",
+                xfade_samps = min(256, max(16, src_len // 16))
+                tiled = loop_with_crossfade(
+                    src,
+                    need_src,
+                    crossfade_samples=xfade_samps,
+                )
+                resamp = resample_mono_bandlimited(
+                    tiled, rate, sample_rate=SAMPLE_RATE, quality="HQ"
                 ).astype(np.float64)
                 if resamp.size < n_s:
                     resamp = np.pad(resamp, (0, n_s - resamp.size))
                 sig = resamp[:n_s]
             else:
-                resamp = soxr.resample(
-                    src,
-                    float(SAMPLE_RATE) * rate,
-                    float(SAMPLE_RATE),
-                    quality="HQ",
+                resamp = resample_mono_bandlimited(
+                    src, rate, sample_rate=SAMPLE_RATE, quality="HQ"
                 ).astype(np.float64)
                 if resamp.size < n_s:
                     sig = np.pad(resamp, (0, n_s - resamp.size))

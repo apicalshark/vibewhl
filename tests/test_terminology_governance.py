@@ -111,10 +111,15 @@ def test_glossary_defines_all_audited_subsystems() -> None:
 
     # 1. Every live subsystem_catalog() key must map to a canonical GLOSSARY.md term.
     subsystem_to_glossary: dict[str, str] = {
+        "album_mastering": "Mix",
         "aquanode_palettes": "Aquanode Palettes",
         "aquanode_presets": "Aquanode Presets",
+        "articulation_maps": "Note Event",
         "asset_bundle": "Asset Bundle",
+        "audio_alignment": "Audio Alignment",
+        "autosampler": "SFZ Bank",
         "comping": "Comping",
+        "control_room_dsp": "Control Room Monitoring DSP",
         "delivery_presets": "Delivery Preset",
         "downspout_midi": "Downspout MIDI",
         "drum_replacement": "Stem Separation & Drum Replacement",
@@ -124,12 +129,17 @@ def test_glossary_defines_all_audited_subsystems() -> None:
         "multiout_routing": "Multi-Out Routing",
         "musical_analysis": "Audio-to-MIDI Transcription",
         "per_note_expression": "Per-Note Expression",
+        "reaper_rpp": "DAWproject",
         "render_queue": "Render Queue",
+        "scene_matrix": "Playlist",
         "score_and_dawproject": "Score Interchange",
         "session_monitor": "Control Room",
+        "spatial_ambisonics": "Multichannel & Ambisonics Spatial Audio",
+        "spectral_dynamics": "Spectral Dynamics",
         "stem_separation": "Stem Separation & Drum Replacement",
         "stereo_pan_modes": "Pan Mode",
         "streaming_io": "Audio Stream I/O",
+        "timeline_interchange": "Timeline",
         "track_freeze": "Track Freeze",
         "transcription": "Audio-to-MIDI Transcription",
     }

@@ -1481,3 +1481,14 @@ class AudioBuffer:
         start = int(indices[0])
         end = int(indices[-1]) + 1
         return AudioBuffer._from_trusted(self._data[:, start:end].copy())
+
+
+def validate_audio_buffer(value: Any, *, parameter: str = "buf") -> AudioBuffer:
+    """Validate that ``value`` is a canonical :class:`AudioBuffer` (never a raw ndarray)."""
+    if not isinstance(value, AudioBuffer):
+        raise TypeValidationError(
+            f"{parameter} must be an AudioBuffer, got {type(value).__name__}. "
+            "Wrap raw NumPy arrays with AudioBuffer(arr).",
+            parameter=parameter,
+        )
+    return value

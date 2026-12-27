@@ -14,7 +14,6 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import numpy as np
-from scipy.signal import lfilter
 
 from vibewhl.core._dag import topological_sort_with_cycle
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
@@ -1220,6 +1219,8 @@ def _apply_slew_ms(arr: np.ndarray, slew_ms: float, sr: int) -> np.ndarray:
     tau_s = max(1e-6, float(slew_ms) * 0.001)
     alpha = float(1.0 - np.exp(-1.0 / (tau_s * float(sr))))
     zi = np.array([float(arr[0]) * (1.0 - alpha)], dtype=np.float64)
+    from scipy.signal import lfilter
+
     out, _ = lfilter([alpha], [1.0, -(1.0 - alpha)], arr, zi=zi)
     return np.asarray(out, dtype=np.float64)
 

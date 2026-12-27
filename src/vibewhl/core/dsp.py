@@ -16,6 +16,7 @@ import numpy as np
 import soxr
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.errors import ParameterValidationError
 
 # -480 dBFS: far above float64 subnormal boundary (~2.225e-308), yet far below
 # float32 precision (~1e-7), 24-bit PCM (-144 dBFS), and BS.1770 (-70 LUFS).
@@ -95,11 +96,17 @@ __all__ = [
     "_timevarying_biquad_kernel",
     "_timevarying_biquad_run",
     "_varispeed_stretch",
+    "adaa1_abs",
+    "adaa1_asym_tanh",
+    "adaa1_hard_clip",
+    "adaa1_sin_fold",
+    "adaa1_tanh",
     "adsr_envelope",
     "apply_onset_micro_ramp",
     "apply_pitch_bend_resample",
     "apply_tail_fade_out",
     "asymmetric_smooth_axis1",
+    "condition_stft_mask",
     "convolve_stereo_ir",
     "damped_fdn_comb_1d",
     "dc_block",
@@ -110,6 +117,7 @@ __all__ = [
     "fractional_delay_line",
     "istft_stereo_f32",
     "karplus_strong_waveguide",
+    "loop_with_crossfade",
     "measure_true_peak_dbtp",
     "normalize_stereo_array",
     "one_pole_highpass",
@@ -126,11 +134,13 @@ __all__ = [
     "prepare_loudness_frames",
     "rbj_section_coeffs",
     "resample_grain_kaiser_sinc",
+    "resample_mono_bandlimited",
     "resolve_tail_samples",
     "safe_lfilter",
     "safe_sosfilt",
     "safe_sosfiltfilt",
     "schroeder_allpass_1d",
+    "smooth_stft_gain",
     "stft_stereo_f32",
     "synth_decaying_modal_bank",
     "synth_harmonic_series_from_phase",
@@ -652,13 +662,14 @@ def _rms_float64(arr: np.ndarray) -> float:
 
 def oversampled_process(
     x: np.ndarray,
-    fn: Callable[[np.ndarray], np.ndarray],
+    fn: Callable[..., Any],
     *,
     oversample: int = 4,
     sample_rate: int = SAMPLE_RATE,
     quality: str = "HQ",
     frames_first: bool = False,
     chunk_size: int | None = None,
+    stateful: bool = False,
 ) -> np.ndarray:
     """Process a `(channels, frames)` buffer through a nonlinear callback with `soxr` oversampling.
 
@@ -669,9 +680,11 @@ def oversampled_process(
       without resampling.
     - When `frames_first=True`, invokes `fn` directly on the contiguous `(frames, channels)`
       `float32` buffer produced by `soxr.resample`, avoiding full-rate transpose copies.
-    - When `chunk_size` is provided (opt-in for stateless/memoryless nonlinearities) and
-      `N > chunk_size`, streams reflection-padded chunks through paired `soxr.ResampleStream`
-      instances directly into a pre-allocated `(channels, N)` `float32` array.
+    - When `chunk_size` is provided and `N > chunk_size`, streams reflection-padded chunks
+      through paired `soxr.ResampleStream` instances directly into a pre-allocated
+      `(channels, N)` `float32` array. When `stateful=True`, invokes `fn(chunk, state)`
+      returning `(out_chunk, new_state)` so stateful nonlinearities (e.g. ADAA1 `x_prev`
+      or inter-stage filter states) carry seamlessly across chunk boundaries.
     - Reflection-pads buffer edges before upsampling and trims after downsampling to
       prevent `soxr` boundary click transients, returning the exact input length `N`.
     """
@@ -686,12 +699,21 @@ def oversampled_process(
     if _rms_float64(arr) <= _SILENCE_RMS_THRESHOLD:
         return np.zeros_like(arr, dtype=np.float32)
 
+    cb_state: Any = None
+
+    def _invoke(buf_in: np.ndarray) -> np.ndarray:
+        nonlocal cb_state
+        if stateful:
+            out_val, cb_state = fn(buf_in, cb_state)
+            return np.asarray(out_val, dtype=np.float32)
+        return np.asarray(fn(buf_in), dtype=np.float32)
+
     if factor == 1:
         if frames_first:
             frames_in = np.ascontiguousarray(arr.T, dtype=np.float32)
-            out_frames = np.asarray(fn(frames_in), dtype=np.float32)
+            out_frames = _invoke(frames_in)
             return np.ascontiguousarray(out_frames.T, dtype=np.float32)
-        out = np.asarray(fn(arr), dtype=np.float32)
+        out = _invoke(arr)
         return np.ascontiguousarray(out, dtype=np.float32)
 
     pad = oversample_pad_length(n, factor)
@@ -736,12 +758,12 @@ def oversampled_process(
             up_chunk = up_stream.resample_chunk(in_frames, last=last)
             if up_chunk.shape[0] > 0:
                 if frames_first:
-                    shaped = np.asarray(fn(up_chunk), dtype=np.float32)
+                    shaped = _invoke(up_chunk)
                     if not shaped.flags.c_contiguous:
                         shaped = np.ascontiguousarray(shaped, dtype=np.float32)
                 else:
                     up_ch = np.ascontiguousarray(up_chunk.T, dtype=np.float32)
-                    shaped_ch = np.asarray(fn(up_ch), dtype=np.float32)
+                    shaped_ch = _invoke(up_ch)
                     shaped = np.ascontiguousarray(shaped_ch.T, dtype=np.float32)
                 _consume_down(down_stream.resample_chunk(shaped, last=False))
 
@@ -788,12 +810,12 @@ def oversampled_process(
         quality=quality,
     )
     if frames_first:
-        shaped_frames = np.asarray(fn(up_frames), dtype=np.float32)
+        shaped_frames = _invoke(up_frames)
         if not shaped_frames.flags.c_contiguous:
             shaped_frames = np.ascontiguousarray(shaped_frames, dtype=np.float32)
     else:
         up_ch = np.ascontiguousarray(up_frames.T, dtype=np.float32)
-        shaped_ch = np.asarray(fn(up_ch), dtype=np.float32)
+        shaped_ch = _invoke(up_ch)
         shaped_frames = np.ascontiguousarray(shaped_ch.T, dtype=np.float32)
 
     down_frames = soxr.resample(
@@ -1426,13 +1448,22 @@ def stft_stereo_f32(
     hop: int = 256,
     *,
     chunk_frames: int = 256,
+    zero_pad: int = 1,
 ) -> tuple[np.ndarray, int]:
-    """Chunked float32/complex64 stereo STFT ``(2, n_frames, n_bins)`` with Hann window."""
+    """Chunked float32/complex64 stereo STFT ``(2, n_frames, n_bins)`` with Hann window.
+
+    When ``zero_pad > 1`` (e.g. ``zero_pad=2``), each Hann-windowed frame of length
+    ``fft`` is zero-padded to ``nfft = fft * zero_pad`` prior to ``rfft`` so linear
+    spectral filtering avoids circular-convolution wrap-around. Returns ``(spec, fft)``
+    where ``fft`` is the analysis/synthesis window length.
+    """
     from scipy import fft as sp_fft
 
     arr = np.asarray(x, dtype=np.float32)
     n = arr.shape[1]
     fft = min(int(n_fft), max(64, 1 << int(math.log2(max(64, n)))))
+    zp = max(1, int(zero_pad))
+    nfft = fft * zp
     h = min(int(hop), max(16, fft // 4))
     pad = fft // 2
     padded = np.pad(arr, ((0, 0), (pad, pad)))
@@ -1441,7 +1472,7 @@ def stft_stereo_f32(
     if padded.shape[1] < need:
         padded = np.pad(padded, ((0, 0), (0, need - padded.shape[1])))
     win = np.hanning(fft).astype(np.float32)
-    n_bins = fft // 2 + 1
+    n_bins = nfft // 2 + 1
     spec = np.empty((2, n_frames, n_bins), dtype=np.complex64)
     frames_view = np.lib.stride_tricks.sliding_window_view(padded, fft, axis=1)[
         :, ::h, :
@@ -1450,7 +1481,7 @@ def stft_stereo_f32(
     for start in range(0, n_frames, step):
         end = min(start + step, n_frames)
         windowed = frames_view[:, start:end, :] * win
-        spec[:, start:end, :] = sp_fft.rfft(windowed, axis=-1)
+        spec[:, start:end, :] = sp_fft.rfft(windowed, n=nfft, axis=-1)
     return spec, fft
 
 
@@ -1462,10 +1493,16 @@ def istft_stereo_f32(
     *,
     chunk_frames: int = 256,
 ) -> np.ndarray:
-    """Chunked float32/complex64 stereo ISTFT reconstruction ``(2, n_samples)`` via COLA."""
+    """Chunked float32/complex64 stereo ISTFT reconstruction ``(2, n_samples)`` via COLA.
+
+    Automatically handles zero-padded spectra produced by ``stft_stereo_f32(..., zero_pad=2)``
+    by running ``irfft`` at ``nfft = max(fft, (spec.shape[-1] - 1) * 2)`` and windowing
+    the valid ``[:fft]`` support before COLA overlap-add.
+    """
     from scipy import fft as sp_fft
 
     spec_c64 = np.asarray(spec, dtype=np.complex64)
+    nfft = max(int(fft), (spec_c64.shape[-1] - 1) * 2)
     h = min(int(hop), max(16, fft // 4))
     pad = fft // 2
     n_frames = spec_c64.shape[1]
@@ -1486,7 +1523,9 @@ def istft_stereo_f32(
                 norm_view += win2
         for start in range(0, n_frames, step):
             end = min(start + step, n_frames)
-            frames = sp_fft.irfft(spec_c64[:, start:end, :], n=fft, axis=-1)
+            frames = sp_fft.irfft(spec_c64[:, start:end, :], n=nfft, axis=-1)[
+                :, :, :fft
+            ]
             frames *= win
             m_chunk = end - start
             for p in range(min(n_phases, m_chunk)):
@@ -1498,7 +1537,9 @@ def istft_stereo_f32(
     else:
         for start in range(0, n_frames, step):
             end = min(start + step, n_frames)
-            frames = sp_fft.irfft(spec_c64[:, start:end, :], n=fft, axis=-1)
+            frames = sp_fft.irfft(spec_c64[:, start:end, :], n=nfft, axis=-1)[
+                :, :, :fft
+            ]
             frames *= win
             for j in range(end - start):
                 s = (start + j) * h
@@ -1511,6 +1552,84 @@ def istft_stereo_f32(
     if cropped.shape[1] < n_samples:
         cropped = np.pad(cropped, ((0, 0), (0, n_samples - cropped.shape[1])))
     return np.ascontiguousarray(cropped, dtype=np.float32)
+
+
+def condition_stft_mask(
+    mask: np.ndarray,
+    *,
+    max_ir_half_len: int | None = None,
+    n_fft: int | None = None,
+) -> np.ndarray:
+    """Time-limit a frequency-domain STFT mask ``(..., n_bins)`` to prevent circular wrap-around.
+
+    Transforms ``mask`` into the time domain via ``irfft``, applies a symmetric raised-cosine
+    taper truncating the impulse response to ``|n| <= max_ir_half_len`` (default ``nfft // 4``),
+    and transforms back via ``rfft``. Supports both real and complex Hermitian masks.
+    """
+    from scipy import fft as sp_fft
+
+    is_complex = np.iscomplexobj(mask)
+    arr = np.asarray(mask, dtype=np.complex128 if is_complex else np.float64)
+    n_bins = arr.shape[-1]
+    if n_bins <= 2:
+        return mask.copy()
+    nfft = int(n_fft) if n_fft is not None else (n_bins - 1) * 2
+    half = (
+        max(4, min(nfft // 2 - 1, int(max_ir_half_len)))
+        if max_ir_half_len is not None
+        else max(4, nfft // 4)
+    )
+    ir = sp_fft.irfft(arr, n=nfft, axis=-1)
+    win = np.zeros(nfft, dtype=np.float64)
+    win[0] = 1.0
+    if half > 1:
+        k = np.arange(1, half, dtype=np.float64)
+        taper = 0.5 * (1.0 + np.cos(math.pi * k / float(half)))
+        win[1:half] = taper
+        win[nfft - half + 1 :] = taper[::-1]
+    ir *= win
+    cond = sp_fft.rfft(ir, n=nfft, axis=-1)
+    if is_complex:
+        return cond.astype(np.complex64, copy=False)
+    return cond.real.astype(np.float32, copy=False)
+
+
+def smooth_stft_gain(
+    gain: np.ndarray,
+    *,
+    attack_ms: float = 5.0,
+    release_ms: float = 40.0,
+    hop: int = 256,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Per-bin asymmetric temporal attack/release smoother along the STFT frame axis.
+
+    Supports 2-D ``(n_frames, n_bins)`` and 3-D ``(C, n_frames, n_bins)`` gain masks.
+    Decreasing gain transitions (gain reduction attack) use ``attack_ms``; increasing
+    gain transitions (release/recovery) use ``release_ms``.
+    """
+    arr = np.asarray(gain, dtype=np.float64)
+    if arr.ndim not in (2, 3):
+        raise ParameterValidationError(
+            f"smooth_stft_gain expects 2-D or 3-D array, got {arr.ndim}-D"
+        )
+    n_frames = arr.shape[-2]
+    if n_frames <= 1:
+        return arr.astype(np.float32, copy=True)
+    frame_sr = float(sample_rate) / float(max(1, int(hop)))
+    a_att = math.exp(-1.0 / max(1e-3, (max(0.0, float(attack_ms)) * 0.001) * frame_sr))
+    a_rel = math.exp(-1.0 / max(1e-3, (max(0.0, float(release_ms)) * 0.001) * frame_sr))
+    if arr.ndim == 2:
+        # Transpose to (n_bins, n_frames); in asymmetric_smooth_axis1, curr > prev uses first coeff
+        smoothed = asymmetric_smooth_axis1(arr.T, a_rel, a_att).T
+        return smoothed.astype(np.float32, copy=False)
+    # 3-D: (C, n_frames, n_bins) -> reshape to (C * n_bins, n_frames)
+    c, f, b = arr.shape
+    flat = np.ascontiguousarray(np.transpose(arr, (0, 2, 1)).reshape(c * b, f))
+    smoothed_flat = asymmetric_smooth_axis1(flat, a_rel, a_att)
+    return np.transpose(smoothed_flat.reshape(c, b, f), (0, 2, 1)).astype(
+        np.float32, copy=False
+    )
 
 
 def _decaying_modal_bank_kernel(
@@ -2034,6 +2153,293 @@ def oversampled_saturate(
         frames_first=frames_first,
     )
     return out[0] if is_1d else out
+
+
+# ------------------------------------------------------------------ ADAA1 Nonlinear Primitives
+
+
+_ADAA1_DELTA_EPS: float = 1e-5
+_LN2: float = math.log(2.0)
+
+
+def _adaa1_eval(
+    x: np.ndarray,
+    f_fn: Callable[[np.ndarray], np.ndarray],
+    f1_fn: Callable[[np.ndarray], np.ndarray],
+    *,
+    axis: int = -1,
+    x_prev: np.ndarray | None = None,
+    eps: float = _ADAA1_DELTA_EPS,
+    return_state: bool = False,
+) -> Any:
+    """Evaluate 1st-order Antiderivative Anti-Aliasing (ADAA1) in float64 along ``axis``."""
+    arr = np.asarray(x, dtype=np.float64)
+    if arr.size == 0:
+        empty = np.empty_like(arr, dtype=np.float32)
+        return (empty, x_prev) if return_state else empty
+    ax = axis % arr.ndim
+    n = arr.shape[ax]
+    if n == 0:
+        empty = np.empty_like(arr, dtype=np.float32)
+        return (empty, x_prev) if return_state else empty
+
+    # Move time axis to axis 0 for uniform indexing
+    x_t = np.moveaxis(arr, ax, 0)
+    x_p = np.empty_like(x_t)
+    if x_prev is not None:
+        x_p[0] = np.asarray(x_prev, dtype=np.float64)
+    else:
+        x_p[0] = x_t[0]
+    if n > 1:
+        x_p[1:] = x_t[:-1]
+
+    dx = x_t - x_p
+    small = np.abs(dx) <= eps
+    safe_dx = np.where(small, 1.0, dx)
+    f1_curr = f1_fn(x_t)
+    f1_prev = f1_fn(x_p)
+    mid = 0.5 * (x_t + x_p)
+    y_t = np.where(small, f_fn(mid), (f1_curr - f1_prev) / safe_dx)
+    last_x = x_t[-1].copy()
+    y = np.ascontiguousarray(np.moveaxis(y_t, 0, ax), dtype=np.float32)
+    if return_state:
+        return y, last_x
+    return y
+
+
+def _f1_log_cosh(u: np.ndarray) -> np.ndarray:
+    """Overflow-free float64 antiderivative ``log(cosh(u))`` of ``tanh(u)``."""
+    au = np.abs(u)
+    return au + np.log1p(np.exp(-2.0 * au)) - _LN2
+
+
+def adaa1_hard_clip(
+    x: np.ndarray,
+    limit: float = 1.0,
+    *,
+    axis: int = -1,
+    x_prev: np.ndarray | None = None,
+    return_state: bool = False,
+) -> Any:
+    """First-order ADAA symmetric hard clipper ``clip(x, -limit, limit)``."""
+    lim = max(1e-6, float(limit))
+    half_lim2 = 0.5 * lim * lim
+
+    def _f(u: np.ndarray) -> np.ndarray:
+        return np.clip(u, -lim, lim)
+
+    def _f1(u: np.ndarray) -> np.ndarray:
+        au = np.abs(u)
+        return np.where(au <= lim, 0.5 * u * u, lim * au - half_lim2)
+
+    return _adaa1_eval(x, _f, _f1, axis=axis, x_prev=x_prev, return_state=return_state)
+
+
+def adaa1_tanh(
+    x: np.ndarray,
+    *,
+    axis: int = -1,
+    x_prev: np.ndarray | None = None,
+    return_state: bool = False,
+) -> Any:
+    """First-order ADAA hyperbolic tangent soft clipper ``tanh(x)``."""
+    return _adaa1_eval(
+        x, np.tanh, _f1_log_cosh, axis=axis, x_prev=x_prev, return_state=return_state
+    )
+
+
+def adaa1_asym_tanh(
+    x: np.ndarray,
+    pos_gain: float = 1.15,
+    neg_gain: float = 0.85,
+    *,
+    axis: int = -1,
+    x_prev: np.ndarray | None = None,
+    return_state: bool = False,
+) -> Any:
+    """First-order ADAA asymmetric hyperbolic tangent (``tanh(pos_gain*x)`` / ``tanh(neg_gain*x)``)."""
+    pg = max(1e-6, float(pos_gain))
+    ng = max(1e-6, float(neg_gain))
+    inv_pg = 1.0 / pg
+    inv_ng = 1.0 / ng
+
+    def _f(u: np.ndarray) -> np.ndarray:
+        return np.where(u >= 0.0, np.tanh(u * pg), np.tanh(u * ng))
+
+    def _f1(u: np.ndarray) -> np.ndarray:
+        return np.where(
+            u >= 0.0,
+            _f1_log_cosh(u * pg) * inv_pg,
+            _f1_log_cosh(u * ng) * inv_ng,
+        )
+
+    return _adaa1_eval(x, _f, _f1, axis=axis, x_prev=x_prev, return_state=return_state)
+
+
+def adaa1_sin_fold(
+    x: np.ndarray,
+    *,
+    axis: int = -1,
+    x_prev: np.ndarray | None = None,
+    return_state: bool = False,
+) -> Any:
+    """First-order ADAA sinusoidal wavefolder ``sin(x)`` (antiderivative ``-cos(x)``)."""
+    return _adaa1_eval(
+        x,
+        np.sin,
+        lambda u: -np.cos(u),
+        axis=axis,
+        x_prev=x_prev,
+        return_state=return_state,
+    )
+
+
+def adaa1_abs(
+    x: np.ndarray,
+    *,
+    axis: int = -1,
+    x_prev: np.ndarray | None = None,
+    return_state: bool = False,
+) -> Any:
+    """First-order ADAA full-wave rectifier ``|x|`` (antiderivative ``0.5 * x * |x|``)."""
+    return _adaa1_eval(
+        x,
+        np.abs,
+        lambda u: 0.5 * u * np.abs(u),
+        axis=axis,
+        x_prev=x_prev,
+        return_state=return_state,
+    )
+
+
+# ------------------------------------------------------------------ Shared Looping & Bandlimited Mono Resampling
+
+
+def loop_with_crossfade(
+    src: np.ndarray,
+    target_len: int,
+    *,
+    loop_start: int = 0,
+    loop_end: int | None = None,
+    crossfade_samples: int = 0,
+) -> np.ndarray:
+    """Loop 1-D mono ``(N,)`` or 2-D ``(C, N)`` array to ``target_len`` with smooth crossfades."""
+    arr = np.asarray(src, dtype=np.float32)
+    is_1d = arr.ndim == 1
+    if is_1d:
+        work = arr[np.newaxis, :]
+    elif arr.ndim == 2:
+        work = arr
+    else:
+        raise ParameterValidationError(
+            f"loop_with_crossfade expects 1-D or 2-D array, got {arr.ndim}-D"
+        )
+    channels, src_len = work.shape
+    tlen = max(0, int(target_len))
+    if src_len == 0 or tlen <= 0:
+        empty = np.zeros((channels, tlen), dtype=np.float32)
+        return empty[0] if is_1d else empty
+
+    ls = max(0, min(int(loop_start), max(0, src_len - 2)))
+    le_raw = src_len if loop_end is None or loop_end <= ls else int(loop_end)
+    le = max(min(src_len, ls + 2), min(le_raw, src_len))
+    if tlen <= le:
+        res = work[:, :tlen].copy()
+        return res[0] if is_1d else res
+
+    loop_seg = work[:, ls:le]
+    loop_len = loop_seg.shape[1]
+    if loop_len <= 0:
+        res = np.zeros((channels, tlen), dtype=np.float32)
+        return res[0] if is_1d else res
+
+    max_xf = loop_len // 4 if loop_len >= 8 else loop_len // 2
+    xf = max(0, min(int(crossfade_samples), max_xf))
+    out = np.zeros((channels, tlen), dtype=np.float32)
+    head = min(le, tlen)
+    out[:, :head] = work[:, :head]
+    pos = head
+
+    if xf > 1:
+        pre_c = min(xf, ls)
+        use_pre_loop = False
+        if pre_c >= 2:
+            boundary_jump = float(np.max(np.abs(work[:, ls] - work[:, ls - 1])))
+            local_diffs = np.abs(np.diff(loop_seg[:, : min(loop_len, 64)], axis=1))
+            local_step = float(np.median(local_diffs)) if local_diffs.size > 0 else 0.0
+            local_max = float(np.max(local_diffs)) if local_diffs.size > 0 else 0.0
+            use_pre_loop = boundary_jump <= max(4.0 * local_max, 8.0 * local_step, 1e-4)
+
+        if use_pre_loop:
+            pre_loop = work[:, ls - pre_c : ls]
+            fade_in = (
+                0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, pre_c, dtype=np.float32)))
+            )[np.newaxis, :]
+            fade_out = 1.0 - fade_in
+            while pos < tlen:
+                if pos >= pre_c:
+                    out[:, pos - pre_c : pos] = (
+                        out[:, pos - pre_c : pos] * fade_out + pre_loop * fade_in
+                    )
+                take = min(loop_len, tlen - pos)
+                if take <= 0:
+                    break
+                out[:, pos : pos + take] = loop_seg[:, :take]
+                pos += take
+        else:
+            fade_in = (
+                0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, xf, dtype=np.float32)))
+            )[np.newaxis, :]
+            fade_out = 1.0 - fade_in
+            stride = max(1, loop_len - xf)
+            while pos < tlen:
+                c = min(xf, pos)
+                if c > 0:
+                    out[:, pos - c : pos] = (
+                        out[:, pos - c : pos] * fade_out[:, :c]
+                        + loop_seg[:, :c] * fade_in[:, :c]
+                    )
+                rem_need = tlen - pos
+                copy_n = min(stride, rem_need)
+                if copy_n > 0:
+                    out[:, pos : pos + copy_n] = loop_seg[:, xf : xf + copy_n]
+                pos += max(1, copy_n)
+    else:
+        while pos < tlen:
+            take = min(loop_len, tlen - pos)
+            out[:, pos : pos + take] = loop_seg[:, :take]
+            pos += take
+
+    return out[0] if is_1d else out
+
+
+def resample_mono_bandlimited(
+    mono: np.ndarray,
+    rate: float,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+    quality: str = "HQ",
+) -> np.ndarray:
+    """Bandlimited mono varispeed resampling using ``soxr`` (``rate > 1`` pitches up/shortens)."""
+    arr = np.asarray(mono, dtype=np.float32).reshape(-1)
+    n_in = arr.size
+    if n_in == 0:
+        return np.empty(0, dtype=np.float32)
+    eff_rate = max(0.0625, min(16.0, float(rate)))
+    if abs(eff_rate - 1.0) < 1e-6:
+        return arr.copy()
+    n_out = max(1, round(float(n_in) / eff_rate))
+    if n_in < 4 or n_out < 2:
+        x_old = np.linspace(0.0, 1.0, n_in, endpoint=False)
+        x_new = np.linspace(0.0, 1.0, n_out, endpoint=False)
+        return np.interp(x_new, x_old, arr.astype(np.float64)).astype(np.float32)
+    resamp = soxr.resample(
+        arr,
+        float(sample_rate) * eff_rate,
+        float(sample_rate),
+        quality=quality,
+    )
+    return np.ascontiguousarray(resamp, dtype=np.float32).reshape(-1)
 
 
 def apply_onset_micro_ramp(

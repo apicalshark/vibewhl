@@ -45,7 +45,6 @@ _EXPECTED_LIBROSA_NUMBA_IMPORTERS: dict[str, frozenset[str]] = {
     "vibewhl.core.stems": frozenset({"librosa"}),
     "vibewhl.core.transcription": frozenset({"librosa"}),
     "vibewhl.core.warp": frozenset({"librosa"}),
-    "vibewhl.fx._dynamics": frozenset({"numba"}),
     "vibewhl.fx.vocal_dsp": frozenset({"librosa"}),
 }
 
@@ -1220,3 +1219,116 @@ def test_studio_instruments_expressive_render_and_dawproject_roundtrip(
                 tuning=custom_tuning,
                 strict_events=True,
             )
+
+
+@pytest.mark.runtime
+def test_track_freeze_field_classification_contract() -> None:
+    """Every Track dataclass field is explicitly classified in TRACK_FREEZE_FIELD_CLASSIFICATION."""
+    import dataclasses
+
+    from vibewhl.assembly._session_freeze import TRACK_FREEZE_FIELD_CLASSIFICATION
+    from vibewhl.assembly._session_models import Track
+
+    valid_categories = frozenset(
+        {"source_only", "pre_fader", "post_strip_live", "internal_state"}
+    )
+    track_fields = {f.name for f in dataclasses.fields(Track)}
+    classified_fields = set(TRACK_FREEZE_FIELD_CLASSIFICATION)
+
+    missing = sorted(track_fields - classified_fields)
+    extra = sorted(classified_fields - track_fields)
+    invalid_vals = {
+        k: v
+        for k, v in TRACK_FREEZE_FIELD_CLASSIFICATION.items()
+        if v not in valid_categories
+    }
+
+    assert not missing, (
+        "Unclassified Track field(s) missing from TRACK_FREEZE_FIELD_CLASSIFICATION: "
+        f"{missing}"
+    )
+    assert not extra, (
+        f"Stale field(s) in TRACK_FREEZE_FIELD_CLASSIFICATION not on Track: {extra}"
+    )
+    assert not invalid_vals, f"Invalid freeze classification categories: {invalid_vals}"
+
+
+@pytest.mark.runtime
+def test_dawproject_interchange_field_coverage_contract() -> None:
+    """Every Session, Track, and NoteEvent field has an explicit DAWproject coverage classification (ADR 0025)."""
+    import dataclasses
+
+    from vibewhl.assembly._dawproject_sidecar_v5 import (
+        DAWPROJECT_NOTE_FIELD_COVERAGE,
+        DAWPROJECT_SESSION_FIELD_COVERAGE,
+        DAWPROJECT_TRACK_FIELD_COVERAGE,
+    )
+    from vibewhl.assembly._session_models import Track
+    from vibewhl.assembly.session import Session
+    from vibewhl.theory.events import NoteEvent
+
+    valid_modes = frozenset({"xml", "sidecar", "xml+sidecar", "dropped", "transient"})
+
+    for model_name, actual_fields, manifest in (
+        (
+            "Session",
+            {f.name for f in dataclasses.fields(Session)},
+            DAWPROJECT_SESSION_FIELD_COVERAGE,
+        ),
+        (
+            "Track",
+            {f.name for f in dataclasses.fields(Track)},
+            DAWPROJECT_TRACK_FIELD_COVERAGE,
+        ),
+        (
+            "NoteEvent",
+            set(NoteEvent.model_fields.keys()),
+            DAWPROJECT_NOTE_FIELD_COVERAGE,
+        ),
+    ):
+        missing = sorted(actual_fields - set(manifest))
+        extra = sorted(set(manifest) - actual_fields)
+        invalid = {k: v for k, v in manifest.items() if v not in valid_modes}
+        assert not missing, (
+            f"Unclassified {model_name} field(s) missing from DAWproject coverage manifest: {missing}"
+        )
+        assert not extra, (
+            f"Stale {model_name} field(s) in DAWproject coverage manifest: {extra}"
+        )
+        assert not invalid, (
+            f"Invalid DAWproject coverage modes for {model_name}: {invalid}"
+        )
+
+
+def test_docs_canonical_symbols_and_cli_flags_no_drift() -> None:
+    """Verify GLOSSARY.md, SPEC.md, AGENTS.md, README.md, and SKILL.md stay in sync with live CLI/API contracts."""
+    glossary = (REPO_ROOT / "GLOSSARY.md").read_text(encoding="utf-8")
+    spec = (REPO_ROOT / "SPEC.md").read_text(encoding="utf-8")
+    agents = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    skill = (REPO_ROOT / ".agents" / "skills" / "vibe-producer" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+
+    # GLOSSARY.md PanMode & Delivery Preset canonical refs
+    assert "stereo_combined" not in glossary
+    assert "dual_pan" not in glossary
+    assert "`PanMode`: `balance`, `stereo`, `dual`" in glossary
+    assert "vibewhl.core._loudness" not in glossary
+    assert "vibewhl.fx.master" in glossary
+
+    # SPEC.md CLI flags & catalog counts
+    assert "warp <input> <output> [--speed" not in spec
+    assert "separate-stems <wav> --out <dir>" not in spec
+    assert "separate-stems <wav> --out-dir <dir>" in spec
+    assert "modulator_catalog()" in spec
+    assert "59 entries" in spec
+
+    # AGENTS.md, README.md, and SKILL.md document modulators catalog
+    assert "modulator_catalog" in agents
+    assert (
+        "--kind all|instruments|effects|midi_fx|modulators|export|subsystems" in agents
+    )
+    assert "vibewhl catalog --kind modulators" in readme
+    assert "59 MIDI FX" in skill
+    assert "--kind modulators" in skill

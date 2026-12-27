@@ -417,12 +417,19 @@ def _index_search_dirs(
         root_resolved = root.resolve()
         candidates: list[tuple[str, Path]] = []
         for p in root_resolved.rglob("*"):
-            if p.is_file():
-                try:
-                    rel_key = p.relative_to(root_resolved).as_posix()
-                except ValueError:
-                    rel_key = p.as_posix()
-                candidates.append((rel_key, p.resolve()))
+            try:
+                resolved_p = p.resolve()
+                if not resolved_p.is_relative_to(root_resolved):
+                    continue
+                if not resolved_p.is_file():
+                    continue
+            except OSError:
+                continue
+            try:
+                rel_key = p.relative_to(root_resolved).as_posix()
+            except ValueError:
+                rel_key = p.as_posix()
+            candidates.append((rel_key, resolved_p))
         candidates.sort(key=lambda item: item[0])
         for _rel_key, resolved_p in candidates:
             by_name.setdefault(resolved_p.name.lower(), []).append(resolved_p)
@@ -578,6 +585,15 @@ def relink_session_assets(
             match_method = "filename"
 
         if matched_path is not None:
+            if not any(matched_path.is_relative_to(d) for d in resolved_dirs):
+                still_missing.append(
+                    {
+                        "original_path": orig_key,
+                        "previous_path": cur_target,
+                        "expected_sha256": expected_sha,
+                    }
+                )
+                continue
             matched_hash = _get_hash(matched_path)
             resolved_target_path = matched_path
             try:
@@ -589,6 +605,7 @@ def relink_session_assets(
                     relinked_dir = base_dir / "assets" / "relinked"
                     dest_name = f"{matched_hash[:12]}_{matched_path.name}"
                     dest_file = relinked_dir / dest_name
+                    _assert_contained(dest_file, base_dir)
                     if not dry_run:
                         relinked_dir.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(matched_path, dest_file)

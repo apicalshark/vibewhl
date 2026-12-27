@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -149,20 +150,30 @@ class ClipPreserve(_CallableFX):
         """Apply harmonic-preserving oversampled soft/hard clipping to ``buf``."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
-        from vibewhl.core.dsp import oversampled_process
+        from vibewhl.core.dsp import adaa1_hard_clip, adaa1_tanh, oversampled_process
 
         dry = buf.data.astype(np.float32, copy=False)
-        thresh = np.float32(10.0 ** (self.threshold_db / 20.0))
-        inv_thresh = np.float32(1.0 / max(float(thresh), 1e-6))
+        thresh_f = float(10.0 ** (self.threshold_db / 20.0))
+        thresh = np.float32(thresh_f)
+        inv_thresh = np.float32(1.0 / max(thresh_f, 1e-6))
         drive = np.float32(10.0 ** (self.drive_db / 20.0))
         knee = np.float32(self.knee)
         one_m_knee = np.float32(1.0 - self.knee)
 
-        def _clip_stage(sig: np.ndarray) -> np.ndarray:
+        def _clip_stage(sig: np.ndarray, st: Any) -> tuple[np.ndarray, Any]:
+            st_h, st_s = st if st is not None else (None, None)
             x = sig * drive
-            hard = np.clip(x, -thresh, thresh)
-            soft = thresh * np.tanh(x * inv_thresh)
-            return (one_m_knee * hard + knee * soft).astype(np.float32)
+            hard, st_h_new = adaa1_hard_clip(
+                x, limit=thresh_f, axis=0, x_prev=st_h, return_state=True
+            )
+            soft_u, st_s_new = adaa1_tanh(
+                x * inv_thresh, axis=0, x_prev=st_s, return_state=True
+            )
+            soft = thresh * soft_u
+            return (one_m_knee * hard + knee * soft).astype(np.float32), (
+                st_h_new,
+                st_s_new,
+            )
 
         wet = oversampled_process(
             dry,
@@ -170,6 +181,7 @@ class ClipPreserve(_CallableFX):
             oversample=self.oversample,
             sample_rate=buf.sample_rate,
             frames_first=True,
+            stateful=True,
         )
         return _blend(dry, wet, self.mix)
 
@@ -1241,7 +1253,7 @@ class AnyFM:
 
 @dataclass
 class FETComp(_CallableFX):
-    """Fast 1176-style FET compressor with subtle transistor saturation."""
+    """Fast 1176-style FET compressor with subtle anti-aliased transistor saturation."""
 
     threshold_db: float = -18.0
     ratio: float = 8.0
@@ -1249,8 +1261,11 @@ class FETComp(_CallableFX):
     release_ms: float = 65.0
     makeup_db: float = 3.0
     mix: float = 1.0
+    oversample: int = 4
 
     def __post_init__(self) -> None:
+        from vibewhl.core.dsp import validate_oversample
+
         self.threshold_db = _validate_finite(
             "threshold_db", self.threshold_db, -60.0, 0.0
         )
@@ -1259,18 +1274,33 @@ class FETComp(_CallableFX):
         self.release_ms = _validate_finite("release_ms", self.release_ms, 10.0, 1200.0)
         self.makeup_db = _validate_finite("makeup_db", self.makeup_db, -12.0, 24.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
+        self.oversample = validate_oversample(self.oversample)
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
-        """Apply fast 1176-style FET compression."""
+        """Apply fast 1176-style FET compression with oversampled ADAA1 transistor saturation."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
+        from vibewhl.core.dsp import adaa1_tanh, oversampled_process
+
         dry = buf.data.astype(np.float32, copy=False)
         env = _envelope_follow(dry, self.attack_ms, self.release_ms, buf.sample_rate)
         env_db = 20.0 * np.log10(np.maximum(env, 1e-6))
         over = np.maximum(0.0, env_db - self.threshold_db)
         gr_db = -over * (1.0 - 1.0 / self.ratio)
         gain = (10.0 ** ((gr_db + self.makeup_db) / 20.0)).astype(np.float32)
-        wet = np.tanh(dry * gain[np.newaxis, :] * 1.05).astype(np.float32)
+        driven = (dry * gain[np.newaxis, :] * np.float32(1.05)).astype(np.float32)
+
+        def _sat_stage(sig: np.ndarray, st: Any) -> tuple[np.ndarray, Any]:
+            return adaa1_tanh(sig, axis=0, x_prev=st, return_state=True)
+
+        wet = oversampled_process(
+            driven,
+            _sat_stage,
+            oversample=self.oversample,
+            sample_rate=buf.sample_rate,
+            frames_first=True,
+            stateful=True,
+        )
         return _blend(dry, wet, self.mix)
 
 

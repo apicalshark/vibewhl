@@ -2472,22 +2472,58 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         """
         out_path = Path(path)
         out_dir = out_path.parent
-        out_dir.mkdir(parents=True, exist_ok=True)
         export_regions: list[SFZRegion] = []
         if copy_samples:
-            dest_samples = out_dir / samples_dir
+            if not isinstance(samples_dir, str) or not samples_dir.strip():
+                raise ParameterValidationError(
+                    "samples_dir must be a non-empty relative path.",
+                    parameter="samples_dir",
+                    value=samples_dir,
+                )
+            out_dir_resolved = out_dir.resolve()
+            dest_samples = _resolve_within_root(
+                out_dir_resolved, samples_dir, out_dir_resolved
+            )
+            for reg in self.regions:
+                src_p = Path(reg.sample)
+                if src_p.is_symlink():
+                    raise ParameterValidationError(
+                        f"Symlink sample source is not allowed in SFZ export: {src_p}",
+                        parameter="sample",
+                        value=str(src_p),
+                    )
+            out_dir.mkdir(parents=True, exist_ok=True)
             dest_samples.mkdir(parents=True, exist_ok=True)
+            dest_samples_resolved = dest_samples.resolve()
             copied: dict[Path, Path] = {}
             for reg in self.regions:
                 src_p = Path(reg.sample)
                 if src_p not in copied:
                     dst_p = dest_samples / src_p.name
+                    if dst_p.is_symlink():
+                        raise ParameterValidationError(
+                            f"Refusing to overwrite symlink in SFZ export: {dst_p}",
+                            parameter="samples_dir",
+                            value=str(dst_p),
+                        )
                     if dst_p.exists() and dst_p.resolve() != src_p.resolve():
                         stem, suf = src_p.stem, src_p.suffix
                         n = 2
                         while (dest_samples / f"{stem}_{n}{suf}").exists():
                             n += 1
                         dst_p = dest_samples / f"{stem}_{n}{suf}"
+                        if dst_p.is_symlink():
+                            raise ParameterValidationError(
+                                f"Refusing to overwrite symlink in SFZ export: {dst_p}",
+                                parameter="samples_dir",
+                                value=str(dst_p),
+                            )
+                    if not dst_p.resolve().is_relative_to(dest_samples_resolved):
+                        raise ParameterValidationError(
+                            f"SFZ export target escapes samples_dir '{dest_samples_resolved}': {dst_p}",
+                            parameter="samples_dir",
+                            value=str(dst_p),
+                        )
                     if src_p.is_file() and (
                         not dst_p.exists() or dst_p.resolve() != src_p.resolve()
                     ):
@@ -2497,6 +2533,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                 reg_copy.sample = copied[src_p]
                 export_regions.append(reg_copy)
         else:
+            out_dir.mkdir(parents=True, exist_ok=True)
             export_regions = list(self.regions)
         return write_sfz(export_regions, out_path, comment=comment)
 

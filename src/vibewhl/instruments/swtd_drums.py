@@ -965,6 +965,8 @@ class CollapseDrumSynth(_SwtdPhysicalBase):
         phys_scale = math.sqrt((0.35 + 2.2 * self.stiffness) / (0.35 + 1.8 * self.mass))
         # Coupled 3D membrane/web eigenmode ratios
         mode_ratios = (1.0, 1.594, 2.136, 2.296, 2.653, 2.918, 3.501, 4.15)
+        from vibewhl.core.dsp import apply_onset_micro_ramp, apply_tail_fade_out
+
         for s0, n_s, _, f_hz, vel, pan, pitch in spans:
             t = np.arange(n_s, dtype=np.float64) / float(SAMPLE_RATE)
             role = _gm_drum_role(pitch)
@@ -992,6 +994,13 @@ class CollapseDrumSynth(_SwtdPhysicalBase):
                 sig += w * np.exp(-t / tau_m) * np.sin(ph + rng.uniform(0.0, 0.8))
             mallet = rng.standard_normal(n_s) * np.exp(-t / 0.004) * 0.25
             sig = _norm_tanh(sig + mallet, 1.1 + 1.8 * self.nonlinearity) * vel * 0.80
+            sig = apply_onset_micro_ramp(
+                sig, ramp_ms=0.8, sample_rate=SAMPLE_RATE
+            ).astype(np.float64)
+            if s0 + n_s >= total or (n_s > 0 and abs(float(sig[-1])) > 1e-4):
+                sig = apply_tail_fade_out(
+                    sig, fade_ms=5.0, sample_rate=SAMPLE_RATE
+                ).astype(np.float64)
             _mix_voice(out, sig, s0, pan=pan)
 
         return self._finalize(out * self.gain, cc_events, tl, total)

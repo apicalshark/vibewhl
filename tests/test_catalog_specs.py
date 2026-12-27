@@ -585,7 +585,7 @@ def test_export_catalog_formats_dither_metadata_and_functions() -> None:
 def test_cli_catalog_midi_fx_and_export_kinds() -> None:
     runner = CliRunner()
 
-    # Full JSON includes all five top-level keys
+    # Full JSON includes all six top-level keys
     res_all_json = runner.invoke(cli_app, ["catalog", "--json", "--full"])
     assert res_all_json.exit_code == 0, res_all_json.output
     data_all = json.loads(res_all_json.output)
@@ -595,6 +595,7 @@ def test_cli_catalog_midi_fx_and_export_kinds() -> None:
         "instruments",
         "effects",
         "midi_fx",
+        "modulators",
         "export",
         "subsystems",
     }

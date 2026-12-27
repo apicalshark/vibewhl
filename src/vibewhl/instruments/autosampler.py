@@ -3,16 +3,60 @@
 from __future__ import annotations
 
 import inspect
+import math
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import numpy as np
+import soundfile as sf
 
-from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer, prepare_export_frames
 from vibewhl.core.errors import ParameterValidationError, TypeValidationError
 from vibewhl.core.timeline import NoteEvent, Timeline
 from vibewhl.instruments.sfz import SFZRegion, write_sfz
+
+
+def _validate_autosample_rel_path(
+    out_root_resolved: Path, raw_rel: str, *, parameter: str
+) -> Path:
+    """Validate that a relative autosampler output path stays strictly within ``out_root_resolved``."""
+    if not isinstance(raw_rel, str) or not raw_rel.strip():
+        raise ParameterValidationError(
+            f"{parameter} must be a non-empty relative path.",
+            parameter=parameter,
+            value=raw_rel,
+        )
+    if "\x00" in raw_rel or "\n" in raw_rel or "\r" in raw_rel:
+        raise ParameterValidationError(
+            f"{parameter} contains invalid control characters: {raw_rel!r}",
+            parameter=parameter,
+            value=raw_rel,
+        )
+    norm = raw_rel.replace("\\", "/")
+    win = PureWindowsPath(norm)
+    if PurePosixPath(norm).is_absolute() or win.is_absolute() or bool(win.drive):
+        raise ParameterValidationError(
+            f"{parameter} must be relative to output_dir '{out_root_resolved}', got {raw_rel!r}",
+            parameter=parameter,
+            value=raw_rel,
+        )
+    candidate = out_root_resolved / norm
+    if candidate.is_symlink():
+        raise ParameterValidationError(
+            f"Refusing to write through symlink for {parameter}: {candidate}",
+            parameter=parameter,
+            value=raw_rel,
+        )
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(out_root_resolved):
+        raise ParameterValidationError(
+            f"{parameter} escapes output_dir '{out_root_resolved}': {raw_rel!r}",
+            parameter=parameter,
+            value=raw_rel,
+        )
+    return resolved
+
 
 __all__ = [
     "AutoSampleConfig",
@@ -36,6 +80,8 @@ class AutoSampleConfig:
     sample_rate: int = SAMPLE_RATE
     subtype: str = "PCM_24"
     normalize_peak_db: float | None = None
+    amp_veltrack: float | None = None
+    tail_fade_ms: float = 15.0
     ampeg_release: float = 0.25
     samples_subdir: str = "samples"
     name: str = "autosampled"
@@ -105,6 +151,34 @@ class AutoSampleConfig:
                 f"AutoSampleConfig.bpm must be > 0, got {self.bpm}",
                 parameter="bpm",
                 value=self.bpm,
+            )
+        if (
+            type(self.sample_rate) is bool
+            or not isinstance(self.sample_rate, (int, np.integer))
+            or not (8000 <= int(self.sample_rate) <= 384000)
+        ):
+            raise ParameterValidationError(
+                f"AutoSampleConfig.sample_rate must be an integer in 8000..384000, got {self.sample_rate!r}",
+                parameter="sample_rate",
+                value=self.sample_rate,
+                valid_range="8000..384000",
+            )
+        if self.amp_veltrack is not None:
+            vt = float(self.amp_veltrack)
+            if not math.isfinite(vt) or not (-100.0 <= vt <= 100.0):
+                raise ParameterValidationError(
+                    f"AutoSampleConfig.amp_veltrack must be in -100..100, got {self.amp_veltrack}",
+                    parameter="amp_veltrack",
+                    value=self.amp_veltrack,
+                    valid_range="-100..100",
+                )
+        tf = float(self.tail_fade_ms)
+        if not math.isfinite(tf) or tf < 0.0:
+            raise ParameterValidationError(
+                f"AutoSampleConfig.tail_fade_ms must be finite and >= 0, got {self.tail_fade_ms}",
+                parameter="tail_fade_ms",
+                value=self.tail_fade_ms,
+                valid_range=">= 0",
             )
 
 
@@ -198,8 +272,25 @@ def auto_sample(
     """Capture any :class:`InstrumentProtocol` across a note/velocity/round-robin grid into WAV + SFZ."""
     cfg = config if config is not None else AutoSampleConfig()
     out_root = Path(output_dir)
+    out_root_resolved = out_root.resolve()
+    safe_prefix = (
+        "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in cfg.name)
+        or "autosampled"
+    )
+    sfz_name = sfz_filename if sfz_filename is not None else f"{safe_prefix}.sfz"
+    if (
+        isinstance(sfz_name, str)
+        and sfz_name.strip()
+        and not sfz_name.lower().endswith(".sfz")
+    ):
+        sfz_name = f"{sfz_name}.sfz"
+    samples_dir = _validate_autosample_rel_path(
+        out_root_resolved, cfg.samples_subdir, parameter="samples_subdir"
+    )
+    sfz_path = _validate_autosample_rel_path(
+        out_root_resolved, sfz_name, parameter="sfz_filename"
+    )
     out_root.mkdir(parents=True, exist_ok=True)
-    samples_dir = out_root / cfg.samples_subdir
     samples_dir.mkdir(parents=True, exist_ok=True)
 
     sampled_notes = list(
@@ -220,10 +311,6 @@ def auto_sample(
 
     regions: list[SFZRegion] = []
     sample_paths: list[Path] = []
-    safe_prefix = (
-        "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in cfg.name)
-        or "autosampled"
-    )
 
     for lokey, hikey, root_note in note_zones:
         for lovel, hivel, sample_vel in vel_zones:
@@ -250,14 +337,31 @@ def auto_sample(
                             sample_rate=buf.sample_rate,
                         )
 
+                if float(cfg.tail_fade_ms) > 0.0 and buf.num_samples > 0:
+                    buf = buf.fade_out(float(cfg.tail_fade_ms) / 1000.0, curve="cosine")
+
                 rr_suffix = f"_rr{rr_idx}" if rr_count > 1 else ""
                 wav_name = (
                     f"{safe_prefix}_n{root_note:03d}_v{sample_vel:03d}{rr_suffix}.wav"
                 )
                 wav_path = samples_dir / wav_name
-                buf.save_wav(wav_path, subtype=cfg.subtype)
+                export_sr = int(cfg.sample_rate)
+                frames = prepare_export_frames(
+                    buf,
+                    sample_rate=export_sr,
+                    subtype=cfg.subtype,
+                    clip_guard="warn",
+                    dither="none",
+                    context="auto_sample",
+                )
+                sf.write(str(wav_path), frames, export_sr, subtype=cfg.subtype)
                 sample_paths.append(wav_path)
 
+                eff_veltrack = (
+                    float(cfg.amp_veltrack)
+                    if cfg.amp_veltrack is not None
+                    else (0.0 if cfg.normalize_peak_db is None else 100.0)
+                )
                 regions.append(
                     SFZRegion(
                         sample=wav_path,
@@ -269,13 +373,11 @@ def auto_sample(
                         seq_length=rr_count,
                         seq_position=rr_idx,
                         ampeg_release=float(cfg.ampeg_release),
+                        amp_veltrack=eff_veltrack,
+                        amp_veltrack_explicit=True,
                     )
                 )
 
-    sfz_name = sfz_filename or f"{safe_prefix}.sfz"
-    if not sfz_name.lower().endswith(".sfz"):
-        sfz_name = f"{sfz_name}.sfz"
-    sfz_path = out_root / sfz_name
     write_sfz(
         regions,
         sfz_path,

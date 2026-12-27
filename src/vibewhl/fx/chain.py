@@ -382,6 +382,15 @@ class FXChain(
         latency_samples: int | None = None,
     ) -> FXChain:
         check_non_processor_analyzer(fn)
+        has_process = callable(getattr(fn, "process", None))
+        if isinstance(fn, (str, bytes)) or (not callable(fn) and not has_process):
+            from vibewhl.core.errors import TypeValidationError
+
+            raise TypeValidationError(
+                f"FXChain.add_stage() expects a callable or processor with a process() method, "
+                f"got {type(fn).__name__} ({fn!r}).",
+                parameter="fn",
+            )
         if latency_samples is not None and (
             isinstance(latency_samples, bool) or int(latency_samples) < 0
         ):

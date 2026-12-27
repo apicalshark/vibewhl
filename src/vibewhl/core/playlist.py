@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import inspect
+import math
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -82,12 +83,45 @@ def _eval_clip_envelope(
     clip_tl: Timeline,
     total_samples: int,
     loop_cycle_samples: int | None,
+    *,
+    loop_crossfade_ms: float = 0.0,
 ) -> np.ndarray:
-    """Evaluate a clip-relative AutomationLane, tiling across loop cycles when looped."""
+    """Evaluate a clip-relative AutomationLane, tiling across loop cycles with optional wrap smoothing."""
     if loop_cycle_samples is not None and 0 < loop_cycle_samples < total_samples:
-        cycle = lane.evaluate(clip_tl, loop_cycle_samples)
+        cycle = lane.evaluate(clip_tl, loop_cycle_samples).astype(
+            np.float64, copy=False
+        )
         reps = (total_samples + loop_cycle_samples - 1) // loop_cycle_samples
-        return np.tile(cycle, reps)[:total_samples]
+        tiled = np.tile(cycle, reps)[:total_samples].copy()
+        xfade = min(
+            round(max(0.0, float(loop_crossfade_ms)) * SAMPLE_RATE / 1000.0),
+            loop_cycle_samples // 2,
+        )
+        if xfade >= 2 and abs(float(cycle[-1]) - float(cycle[0])) > 1e-9:
+            half_l = xfade // 2
+            half_r = xfade - half_l
+            # Smooth cosine interpolation across each loop wrap boundary k * loop_cycle_samples
+            t_ramp = 0.5 * (
+                1.0 - np.cos(np.linspace(0.0, math.pi, xfade, dtype=np.float64))
+            )
+            pos = loop_cycle_samples
+            while pos < total_samples:
+                s0 = max(0, pos - half_l)
+                s1 = min(total_samples, pos + half_r)
+                span = s1 - s0
+                if span >= 2:
+                    v0 = float(tiled[s0])
+                    v1 = float(tiled[s1 - 1])
+                    if span == xfade:
+                        tiled[s0:s1] = v0 + (v1 - v0) * t_ramp
+                    else:
+                        sub_ramp = 0.5 * (
+                            1.0
+                            - np.cos(np.linspace(0.0, math.pi, span, dtype=np.float64))
+                        )
+                        tiled[s0:s1] = v0 + (v1 - v0) * sub_ramp
+                pos += loop_cycle_samples
+        return tiled
     return lane.evaluate(clip_tl, total_samples)
 
 
@@ -346,9 +380,21 @@ def _validate_overlap_mode(mode: str) -> OverlapMode:
 
 
 def _tile_loop_region(
-    seg: AudioBuffer, target_samples: int, loop_crossfade_ms: float
+    seg: AudioBuffer,
+    target_samples: int,
+    loop_crossfade_ms: float,
+    *,
+    post_handle: np.ndarray | None = None,
 ) -> AudioBuffer:
-    """Tile `seg` to fill `target_samples` with optional seam micro-crossfades."""
+    """Tile `seg` to fill `target_samples` advancing by exact nominal period `seg.num_samples`.
+
+    - When ``loop_crossfade_ms <= 0.0``: exact hard-cut tiling.
+    - When ``post_handle`` (source audio immediately after loop end) is available:
+      crossfades the post-loop handle into the start of each subsequent cycle using
+      equal-power ramps while preserving exact period ``src_len``.
+    - When full-source (no ``post_handle``): applies a symmetric seam micro-fade of
+      width ``xfade`` centered on each loop boundary while preserving exact period ``src_len``.
+    """
     if target_samples <= 0:
         return AudioBuffer.silence(0)
     src_len = seg.num_samples
@@ -358,7 +404,7 @@ def _tile_loop_region(
         return seg.pad_or_trim(target_samples)
 
     xfade = min(
-        round(float(loop_crossfade_ms) * SAMPLE_RATE / 1000.0),
+        round(max(0.0, float(loop_crossfade_ms)) * SAMPLE_RATE / 1000.0),
         src_len // 2,
     )
     if xfade <= 0:
@@ -366,24 +412,47 @@ def _tile_loop_region(
         tiled = np.tile(seg.data, (1, reps))[:, :target_samples]
         return AudioBuffer._from_trusted(tiled.copy())
 
-    out = np.zeros((2, target_samples), dtype=np.float32)
-    first_end = min(src_len, target_samples)
-    out[:, :first_end] = seg.data[:, :first_end]
+    reps = (target_samples + src_len - 1) // src_len
+    out = np.tile(seg.data, (1, reps))[:, :target_samples].astype(np.float32, copy=True)
 
-    fade_out_ramp, fade_in_ramp = _crossfade_ramps(xfade, "equal_power")
-    stride = src_len - xfade
-    pos = stride
-    while pos < target_samples:
-        ov = min(xfade, target_samples - pos)
-        out[:, pos : pos + ov] = (
-            out[:, pos : pos + ov] * fade_out_ramp[np.newaxis, :ov]
-            + seg.data[:, :ov] * fade_in_ramp[np.newaxis, :ov]
-        )
-        body_start = pos + ov
-        body_end = min(pos + src_len, target_samples)
-        if body_end > body_start:
-            out[:, body_start:body_end] = seg.data[:, ov : body_end - pos]
-        pos += stride
+    handle_len = (
+        int(post_handle.shape[1])
+        if post_handle is not None and post_handle.ndim == 2
+        else 0
+    )
+    if post_handle is not None and handle_len >= 2:
+        ov_full = min(xfade, handle_len)
+        fade_out_ramp, fade_in_ramp = _crossfade_ramps(ov_full, "equal_power")
+        handle_slice = post_handle[:, :ov_full].astype(np.float32, copy=False)
+        pos = src_len
+        while pos < target_samples:
+            ov = min(ov_full, target_samples - pos)
+            out[:, pos : pos + ov] = (
+                handle_slice[:, :ov] * fade_out_ramp[np.newaxis, :ov]
+                + seg.data[:, :ov] * fade_in_ramp[np.newaxis, :ov]
+            )
+            pos += src_len
+    else:
+        # Full-source loop: symmetric cosine micro-fade of total width `xfade` centered at `k * src_len`
+        half_l = max(1, xfade // 2)
+        half_r = max(1, xfade - half_l)
+        u_out = np.linspace(0.0, math.pi, half_l, dtype=np.float64)
+        u_in = np.linspace(0.0, math.pi, half_r, dtype=np.float64)
+        ramp_out = (0.5 * (1.0 + np.cos(u_out))).astype(np.float32)[np.newaxis, :]
+        ramp_in = (0.5 * (1.0 - np.cos(u_in))).astype(np.float32)[np.newaxis, :]
+        ramp_out[0, -1] = np.float32(0.0)
+        ramp_in[0, 0] = np.float32(0.0)
+        pos = src_len
+        while pos < target_samples:
+            l0 = max(0, pos - half_l)
+            l_len = pos - l0
+            if l_len > 0:
+                out[:, l0:pos] *= ramp_out[:, half_l - l_len :]
+            r1 = min(target_samples, pos + half_r)
+            r_len = r1 - pos
+            if r_len > 0:
+                out[:, pos:r1] *= ramp_in[:, :r_len]
+            pos += src_len
     return AudioBuffer(out)
 
 
@@ -908,9 +977,15 @@ class AudioClip(Clip):
                     loop_region = AudioBuffer._from_trusted(
                         seg.data[:, loop_s0:loop_s1].copy()
                     )
+                    post_handle = (
+                        seg.data[:, loop_s1:] if loop_s1 < seg.num_samples else None
+                    )
                     loop_cycle_samples = loop_region.num_samples
                     seg = _tile_loop_region(
-                        loop_region, target_samples, float(self.loop_crossfade_ms)
+                        loop_region,
+                        target_samples,
+                        float(self.loop_crossfade_ms),
+                        post_handle=post_handle,
                     )
                 elif target_samples > seg.num_samples:
                     loop_cycle_samples = seg.num_samples
@@ -934,7 +1009,11 @@ class AudioClip(Clip):
         if self.pitch_envelope is not None and seg.num_samples > 0:
             clip_tl = Timeline(bpm=tl.bpm, beats_per_bar=tl.beats_per_bar)
             pitch_curve = _eval_clip_envelope(
-                self.pitch_envelope, clip_tl, seg.num_samples, loop_cycle_samples
+                self.pitch_envelope,
+                clip_tl,
+                seg.num_samples,
+                loop_cycle_samples,
+                loop_crossfade_ms=float(self.loop_crossfade_ms),
             )
             seg = pitch_shift_buffer_curve(
                 seg,
@@ -953,12 +1032,20 @@ class AudioClip(Clip):
                 clip_tl = Timeline(bpm=tl.bpm, beats_per_bar=tl.beats_per_bar)
             if self.gain_envelope is not None:
                 gain_curve = _eval_clip_envelope(
-                    self.gain_envelope, clip_tl, seg.num_samples, loop_cycle_samples
+                    self.gain_envelope,
+                    clip_tl,
+                    seg.num_samples,
+                    loop_cycle_samples,
+                    loop_crossfade_ms=float(self.loop_crossfade_ms),
                 )
                 seg = apply_gain_db_curve(seg, gain_curve)
             if self.pan_envelope is not None:
                 pan_curve = _eval_clip_envelope(
-                    self.pan_envelope, clip_tl, seg.num_samples, loop_cycle_samples
+                    self.pan_envelope,
+                    clip_tl,
+                    seg.num_samples,
+                    loop_cycle_samples,
+                    loop_crossfade_ms=float(self.loop_crossfade_ms),
                 )
                 seg = apply_pan_curve(seg, pan_curve)
         if self.fx is not None and seg.num_samples > 0:
@@ -977,7 +1064,11 @@ class AudioClip(Clip):
                     stage_out: dict[str, np.ndarray] = {}
                     for param_name, lane in pmap.items():
                         arr = _eval_clip_envelope(
-                            lane, clip_tl, pre_tail_samples, loop_cycle_samples
+                            lane,
+                            clip_tl,
+                            pre_tail_samples,
+                            loop_cycle_samples,
+                            loop_crossfade_ms=float(self.loop_crossfade_ms),
                         )
                         if pad_n > 0 and arr.size > 0:
                             arr = np.pad(arr, (0, pad_n), mode="edge")

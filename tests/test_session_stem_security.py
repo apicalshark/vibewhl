@@ -118,12 +118,23 @@ def test_resolve_contained_stem_path_rejects_escapes(tmp_path: Path) -> None:
 
 
 def test_session_clone_preserves_monitor_state() -> None:
-    """Session.clone() preserves control-room, reference track, and mute overrides."""
+    """Session.clone() preserves control-room, reference track, mute overrides, cue mixes, and listen config."""
+    from vibewhl.assembly import SendRoute
+    from vibewhl.fx import FXChain
+
     ref_buf = AudioBuffer.silence(1024)
-    session = Session(bpm=120.0)
+    session = Session(bpm=120.0, bars=0.25)
+    session.add_track("lead", AudioBuffer.silence(session.total_samples))
     session.set_control_room(dim_db=-12.0, mono=True, enabled=True)
     session.set_reference(ref_buf, name="ref_a")
     session._mute_overrides = {"lead": True}
+    session.add_cue_mix(
+        "drums_cue",
+        sends=[SendRoute(target="lead", gain_db=-3.0)],
+        fx=FXChain().gain(-1.5),
+        fader_db=-2.0,
+    )
+    session.set_listen("lead", mode="pfl", dim_others_db=-9.0)
 
     cloned = session.clone()
     assert cloned._control_room is not session._control_room
@@ -137,6 +148,97 @@ def test_session_clone_preserves_monitor_state() -> None:
     assert cloned._reference_audio.num_samples == ref_buf.num_samples
     assert cloned._mute_overrides == {"lead": True}
     assert cloned._mute_overrides is not session._mute_overrides
+
+    # Wave 1 Task 9: _cue_mixes and _listen_config deep-copied & functional
+    assert set(cloned._cue_mixes.keys()) == {"drums_cue"}
+    assert cloned._cue_mixes is not session._cue_mixes
+    assert cloned._cue_mixes["drums_cue"] is not session._cue_mixes["drums_cue"]
+    assert cloned._cue_mixes["drums_cue"].fader_db == pytest.approx(-2.0)
+    assert cloned._listen_config is not session._listen_config
+    assert cloned._listen_config.target == "lead"
+    assert cloned._listen_config.mode == "pfl"
+    assert cloned._listen_config.dim_others_db == pytest.approx(-9.0)
+
+    # Mutating clone does not leak back to original
+    cloned._cue_mixes["drums_cue"].fader_db = -12.0
+    cloned._listen_config.mode = "afl"
+    assert session._cue_mixes["drums_cue"].fader_db == pytest.approx(-2.0)
+    assert session._listen_config.mode == "pfl"
+
+    # render_cue() and listen() execute on the clone
+    cue_buf = cloned.render_cue("drums_cue")
+    assert cue_buf.num_samples >= cloned.total_samples
+    listen_buf = cloned.listen("lead")
+    assert listen_buf.num_samples >= cloned.total_samples
+
+    # Unconfigured session clone preserves defaults
+    bare = Session(bpm=120.0, bars=0.25)
+    bare_clone = bare.clone()
+    assert bare_clone._cue_mixes == {}
+    assert bare_clone._listen_config is None
+
+
+def test_dawproject_sidecar_enforces_bars_and_sample_length_limits(
+    tmp_path: Path,
+) -> None:
+    """Wave 1 Task 4: .dawproject sidecar bars cannot bypass _MAX_SESSION_BARS or max_audio_seconds."""
+    import json
+    import zipfile
+
+    from vibewhl.assembly.dawproject import (
+        _VIBEWHL_SIDECAR_PATH,
+        _parse_vibewhl_sidecar,
+        export_dawproject,
+        import_dawproject,
+    )
+    from vibewhl.core.errors import ParameterValidationError
+
+    base_sess = Session(bpm=120.0, bars=1.0, title="SidecarLimit")
+    base_sess.add_track("tone", AudioBuffer.silence(base_sess.total_samples))
+    valid_path = tmp_path / "valid.dawproject"
+    export_dawproject(base_sess, valid_path, include_vibewhl_sidecar=True)
+
+    # Helper to rewrite sidecar JSON in a copy of valid.dawproject
+    def _rewrite_sidecar(dest: Path, *, bars: float, bpm: float | None = None) -> None:
+        with (
+            zipfile.ZipFile(valid_path, "r") as zin,
+            zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zout,
+        ):
+            for item in zin.infolist():
+                raw = zin.read(item.filename)
+                if item.filename == _VIBEWHL_SIDECAR_PATH:
+                    data = json.loads(raw.decode("utf-8"))
+                    data.setdefault("session", {})["bars"] = bars
+                    raw = json.dumps(data).encode("utf-8")
+                elif item.filename == "project.xml" and bpm is not None:
+                    text = raw.decode("utf-8").replace(
+                        'value="120.0"', f'value="{bpm}"'
+                    )
+                    raw = text.encode("utf-8")
+                zout.writestr(item, raw)
+
+    # 1. Absurd bars > _MAX_SESSION_BARS rejected by _parse_vibewhl_sidecar and dropped safely on import
+    huge_bars_path = tmp_path / "huge_bars.dawproject"
+    _rewrite_sidecar(huge_bars_path, bars=1e9)
+    with zipfile.ZipFile(huge_bars_path, "r") as zf:
+        raw_huge = zf.read(_VIBEWHL_SIDECAR_PATH)
+    with pytest.raises(ParameterValidationError, match="bars"):
+        _parse_vibewhl_sidecar(raw_huge)
+    restored_huge, rep_huge = import_dawproject(huge_bars_path)
+    assert restored_huge.bars == pytest.approx(1.0)
+    assert any(d.category == "sidecar" for d in rep_huge.dropped)
+
+    # 2. Low-BPM bars <= _MAX_SESSION_BARS that still exceed effective_max_samples rejected
+    low_bpm_path = tmp_path / "low_bpm.dawproject"
+    _rewrite_sidecar(low_bpm_path, bars=16000.0, bpm=20.0)
+    with pytest.raises(ParameterValidationError, match="maximum allowed limit"):
+        import_dawproject(low_bpm_path)
+
+    # 3. Valid sidecar bars=4.0 restores cleanly
+    ok_path = tmp_path / "ok_bars.dawproject"
+    _rewrite_sidecar(ok_path, bars=4.0)
+    restored, _ = import_dawproject(ok_path)
+    assert restored.bars == pytest.approx(4.0)
 
 
 def test_dawproject_archive_rejects_symlink_entries(tmp_path: Path) -> None:

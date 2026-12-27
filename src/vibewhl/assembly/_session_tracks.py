@@ -3,7 +3,6 @@
 import copy
 import warnings
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -15,7 +14,7 @@ from vibewhl.assembly._session_models import (
     Track,
     _snapshot_sends,
 )
-from vibewhl.assembly._session_scene import apply_track_midi_post
+from vibewhl.assembly._session_scene import resolve_track_midi_events
 from vibewhl.core.articulation import ArticulationMap
 from vibewhl.core.automation import AutomationLane
 from vibewhl.core.buffer import AudioBuffer, PanLaw, PanMode
@@ -34,8 +33,6 @@ from vibewhl.core.playlist import (
     PatternClip,
     _resolve_add_clip_args,
     assemble_audio_clips,
-    expand_pattern_clip,
-    filter_events_for_muted_sections,
     mask_audio_for_muted_sections,
     render_instrument_notes,
 )
@@ -232,16 +229,23 @@ class _SessionTracksMixin(_SessionMixinHost):
         clips: list[Clip] | None = None,
         pattern: Pattern | list[NoteEvent] | None = None,
         follow_chords: bool = False,
+        follow_key: bool = False,
+        key_mode: KeyMode = "snap",
         trim_db: float = 0.0,
         fader_db: float = 0.0,
         gain_db: float | None = None,
         pan: float = 0.0,
+        pan_mode: PanMode = "balance",
+        pan_law: PanLaw | None = None,
+        pan_l: float = -1.0,
+        pan_r: float = 1.0,
         width: float = 1.0,
         phase_invert: bool = False,
         offset_beats: float = 0.0,
         delay_ms: float = 0.0,
         fx: FXChain | None = None,
         midi_fx: MidiFXChain | None = None,
+        articulation_map: ArticulationMap | None = None,
         tuning: TuningProtocol | Callable[[int], float] | None = None,
         bus: str = "master",
         sends: SendsSpec = None,
@@ -252,7 +256,9 @@ class _SessionTracksMixin(_SessionMixinHost):
         modulations: Sequence[ModulationRoute] | None = None,
         mute: bool = False,
         solo: bool = False,
+        solo_safe: bool = False,
         overlap_mode: OverlapMode = "crossfade",
+        isolate: bool = True,
     ) -> Track:
         """Replace an existing Track in place and prune stale modulation targets."""
         if name not in self.tracks:
@@ -264,16 +270,23 @@ class _SessionTracksMixin(_SessionMixinHost):
             clips=clips,
             pattern=pattern,
             follow_chords=follow_chords,
+            follow_key=follow_key,
+            key_mode=key_mode,
             trim_db=trim_db,
             fader_db=fader_db,
             gain_db=gain_db,
             pan=pan,
+            pan_mode=pan_mode,
+            pan_law=pan_law,
+            pan_l=pan_l,
+            pan_r=pan_r,
             width=width,
             phase_invert=phase_invert,
             offset_beats=offset_beats,
             delay_ms=delay_ms,
             fx=fx,
             midi_fx=midi_fx,
+            articulation_map=articulation_map,
             tuning=tuning,
             bus=bus,
             sends=sends,
@@ -284,8 +297,10 @@ class _SessionTracksMixin(_SessionMixinHost):
             modulations=modulations,
             mute=mute,
             solo=solo,
+            solo_safe=solo_safe,
             overlap_mode=overlap_mode,
             overwrite=True,
+            isolate=isolate,
         )
 
     def remove_track(self, name: str) -> Track:
@@ -360,6 +375,16 @@ class _SessionTracksMixin(_SessionMixinHost):
             ]
         for vca in self.vca_groups.values():
             vca.members = [m for m in vca.members if m not in (name, f"track:{name}")]
+        if name not in self.buses:
+            for cm in getattr(self, "_cue_mixes", {}).values():
+                if name in cm.sends:
+                    cm.sends.pop(name, None)
+        lc = getattr(self, "_listen_config", None)
+        if lc is not None and (
+            lc.target == f"track:{name}"
+            or (lc.target == name and name not in self.buses)
+        ):
+            lc.target = None
         return removed
 
     def rename_track(self, old_name: str, new_name: str) -> Track:
@@ -459,6 +484,24 @@ class _SessionTracksMixin(_SessionMixinHost):
                 )
                 for m in vca.members
             ]
+        if old_name not in self.buses:
+            for cm in getattr(self, "_cue_mixes", {}).values():
+                if old_name in cm.sends:
+                    rebuilt_sends = {}
+                    for k, send_route in cm.sends.items():
+                        if k == old_name:
+                            if getattr(send_route, "target", None) == old_name:
+                                send_route.target = new_name
+                            rebuilt_sends[new_name] = send_route
+                        else:
+                            rebuilt_sends[k] = send_route
+                    cm.sends = rebuilt_sends
+        lc = getattr(self, "_listen_config", None)
+        if lc is not None:
+            if lc.target == f"track:{old_name}":
+                lc.target = f"track:{new_name}"
+            elif lc.target == old_name and old_name not in self.buses:
+                lc.target = new_name
         return track
 
     def add_instrument_track(
@@ -630,68 +673,13 @@ class _SessionTracksMixin(_SessionMixinHost):
         clip_controllers: bool = False,
     ) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
         """Resolve post-MIDI-FX note, CC, and pitch-bend events for ``track``."""
-        limit = float(
-            total_beats if total_beats is not None else tl.bars_to_beats(self.bars)
+        return resolve_track_midi_events(
+            self,
+            track,
+            tl,
+            total_beats=total_beats,
+            clip_controllers=clip_controllers,
         )
-        clip_ctrl = bool(clip_controllers)
-        cache = getattr(self, "_render_midi_cache", None)
-        cache_lock = getattr(self, "_render_midi_cache_lock", None) or nullcontext()
-        cache_key = (track.name, round(limit, 9), clip_ctrl)
-        if cache is not None:
-            with cache_lock:
-                if (hit := cache.get(cache_key)) is not None:
-                    return hit
-
-        sections = self.playlist.sections
-        notes: list[NoteEvent] = []
-        cc_events: list[CCEvent] = []
-        pitch_bends: list[PitchBendEvent] = []
-        for pc in _mix_h.collect_track_pattern_clips(
-            self._merged_clips(track), self.playlist, track.name, tl
-        ):
-            if (
-                pc.mute
-                or float(pc.start_beat) >= limit
-                or not sections.has_unmuted_overlap(
-                    float(pc.start_beat), min(float(pc.end_beat), limit)
-                )
-            ):
-                continue
-            follow = bool(pc.follow_chords or track.follow_chords)
-            n, cc, bends = expand_pattern_clip(
-                pc,
-                chord_lane=self.playlist.chord_lane if follow else None,
-                follow_chords=follow,
-                key_map=self.playlist.key_map,
-                follow_key=bool(pc.follow_key or track.follow_key),
-                key_mode=pc.key_mode if pc.follow_key else track.key_mode,
-                track_name=track.name,
-                meter_map=tl.meter_map,
-            )
-            n, cc, bends = filter_events_for_muted_sections(n, cc, bends, sections)
-            notes.extend(e for e in n if float(e.start_beat) < limit)
-            cc_events.extend(e for e in cc if not clip_ctrl or float(e.beat) < limit)
-            pitch_bends.extend(
-                e for e in bends if not clip_ctrl or float(e.beat) < limit
-            )
-        if notes:
-            notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
-        if track.midi_fx is not None or track.articulation_map is not None:
-            notes, cc_events, pitch_bends = apply_track_midi_post(
-                track,
-                notes,
-                cc_events,
-                pitch_bends,
-                sections,
-                self.playlist.key_map.key_at,
-                limit,
-                clip_ctrl,
-            )
-        result = (notes, cc_events, pitch_bends)
-        if cache is not None:
-            with cache_lock:
-                cache[cache_key] = result
-        return result
 
     def _assemble_track_source(
         self,

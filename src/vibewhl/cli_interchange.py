@@ -16,6 +16,7 @@ Registers flat commands on the root Typer ``app`` via
 from __future__ import annotations
 
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -52,7 +53,8 @@ _SYMBOLIC_OUT_EXTS: frozenset[str] = _MIDI_EXTS | _SCORE_OUT_EXTS
 
 
 def _guard_overwrite(cli: Any, output: Path, *, force: bool, dry_run: bool) -> None:
-    if not dry_run and output.exists() and not force:
+    _ = dry_run
+    if output.exists() and not force:
         raise cli.CLIInvalidArgumentError(
             f"Output file already exists: {output}. Pass --force to overwrite."
         )
@@ -1196,6 +1198,10 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 f"Unsupported cue output extension '{output.suffix}'. "
                 f"Expected one of: {', '.join(sorted(_CUE_EXTS))}"
             )
+        if not math.isfinite(float(fps)) or float(fps) <= 0.0:
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --fps value {fps!r}; expected a positive finite number."
+            )
         _guard_overwrite(cli, output, force=force, dry_run=dry_run)
 
         captured_stdout = ""
@@ -1853,8 +1859,16 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             list[str] | None,
             typer.Option(
                 "--format",
-                "-f",
+                "--fmt",
                 help="Output audio format(s), e.g. wav, flac, mp3, opus (repeatable).",
+            ),
+        ] = None,
+        legacy_formats: Annotated[
+            list[str] | None,
+            typer.Option(
+                "-f",
+                hidden=True,
+                help="Deprecated alias for --format/--fmt.",
             ),
         ] = None,
         no_relative: bool = typer.Option(
@@ -1908,9 +1922,35 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             if not src.is_file():
                 raise AssetNotFoundError(f"Audio file not found: {src}", path=str(src))
 
+        if legacy_formats:
+            import warnings
+
+            warnings.warn(
+                "Option '-f' in 'master-album' is deprecated; use '--format' or '--fmt' instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        combined_formats = [*(formats or []), *(legacy_formats or [])]
         norm_formats = [
-            ExportFormat(str(f).strip().lower()).value for f in (formats or ["wav"])
+            ExportFormat(str(f).strip().lower()).value
+            for f in (combined_formats or ["wav"])
         ]
+        if not math.isfinite(float(gap)) or float(gap) < 0.0:
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --gap value {gap!r}; expected a non-negative finite number."
+            )
+        if not math.isfinite(float(crossfade)) or float(crossfade) < 0.0:
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --crossfade value {crossfade!r}; expected a non-negative finite number."
+            )
+        if out.exists() and not out.is_dir():
+            raise cli.CLIInvalidArgumentError(
+                f"Output path exists and is not a directory: {out}"
+            )
+        if out.exists() and any(out.iterdir()) and not force:
+            raise cli.CLIInvalidArgumentError(
+                f"Output directory {out} is not empty. Pass --force to overwrite."
+            )
         eff_target = float(target_lufs)
         eff_ceiling = float(ceiling_dbtp)
         if preset is not None:
@@ -1945,11 +1985,6 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                     f"{eff_ceiling:.1f} dBTP)."
                 )
             return
-
-        if out.exists() and any(out.iterdir()) and not force:
-            raise cli.CLIInvalidArgumentError(
-                f"Output directory '{out}' is not empty; pass --force to overwrite."
-            )
 
         montage = AlbumMontage(title=title, artist=artist)
         for idx, src in enumerate(sources):

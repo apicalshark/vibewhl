@@ -594,3 +594,53 @@ def test_musescore_mscx_and_mscz_import_and_security(tmp_path: Path) -> None:
     xxe_mscx = '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY x "y">]><museScore/>'
     with pytest.raises(ValueError, match="Disallowed XML"):
         parse_musescore(xxe_mscx)
+
+
+def test_uncompressed_score_importers_enforce_16mib_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1 Task 5: uncompressed score importers cap reads at 16 MiB without full OOM read."""
+    import tracemalloc
+
+    from vibewhl.core import (
+        import_abc,
+        import_lilypond,
+        import_musescore,
+        parse_lilypond,
+        score_io,
+    )
+    from vibewhl.core.errors import AssetNotFoundError, ParameterValidationError
+
+    oversized_bytes = score_io._MAX_XML_BYTES + 4096
+
+    for ext, fn in (
+        (".musicxml", import_musicxml),
+        (".xml", import_musicxml),
+        (".mscx", import_musescore),
+        (".abc", import_abc),
+        (".ly", import_lilypond),
+    ):
+        big_file = tmp_path / f"huge{ext}"
+        with big_file.open("wb") as fh:
+            fh.truncate(oversized_bytes)
+
+        tracemalloc.start()
+        try:
+            with pytest.raises(ParameterValidationError, match="exceed"):
+                fn(big_file)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        # Must reject before reading > 17 MiB into Python heap
+        assert peak < 17 * 1024 * 1024
+
+    # Oversized in-memory text in parse_abc and parse_lilypond rejected
+    monkeypatch.setattr(score_io, "_MAX_XML_BYTES", 256)
+    with pytest.raises(ParameterValidationError, match="exceed"):
+        parse_abc("X:1\n" + "C" * 512)
+    with pytest.raises(ParameterValidationError, match="exceed"):
+        parse_lilypond("{ " + "c4 " * 200 + "}")
+
+    # Missing .ly file raises AssetNotFoundError
+    with pytest.raises(AssetNotFoundError):
+        import_lilypond(tmp_path / "missing.ly")

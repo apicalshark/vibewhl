@@ -1624,16 +1624,19 @@ def _opus_compression_level(resolved_quality: Any) -> float | None:
         return None
     if isinstance(resolved_quality, str):
         low = resolved_quality.strip().lower()
-        named = {"best": 1.0, "slowest": 1.0, "worst": 0.1, "fastest": 0.3}
+        # libsndfile compression_level: 0.0 = highest quality / lowest compression,
+        # 1.0 = lowest quality / highest compression.
+        named = {"best": 0.0, "slowest": 0.0, "fastest": 0.7, "worst": 0.9}
         if low in named:
             return named[low]
         m = _BITRATE_RE.match(low)
         if m:
             kbps = int(m.group(1))
-            return max(
+            norm = max(
                 0.0,
                 min(1.0, (kbps - _OPUS_MIN_KBPS) / (_OPUS_MAX_KBPS - _OPUS_MIN_KBPS)),
             )
+            return 1.0 - norm
     return None
 
 
@@ -1813,19 +1816,24 @@ def _encode_prepared_frames(
 
     if fmt == ExportFormat.OPUS:
         comp_level = _opus_compression_level(resolved_quality)
-        with sf.SoundFile(
-            str(out),
-            mode="w",
-            samplerate=eff_sr,
-            channels=CHANNELS,
-            format="OGG",
-            subtype="OPUS",
-        ) as f:
-            if comp_level is not None:
-                with contextlib.suppress(
-                    AttributeError, sf.LibsndfileError, RuntimeError, ValueError
-                ):
-                    f.compression_level = comp_level
+        opus_kwargs: dict[str, Any] = {
+            "mode": "w",
+            "samplerate": eff_sr,
+            "channels": CHANNELS,
+            "format": "OGG",
+            "subtype": "OPUS",
+        }
+        if comp_level is not None:
+            opus_kwargs["compression_level"] = comp_level
+        try:
+            sf_ctx = sf.SoundFile(str(out), **opus_kwargs)
+        except TypeError:
+            opus_kwargs.pop("compression_level", None)
+            extra_warnings.append(
+                "Installed soundfile does not support compression_level for OPUS; using default quality."
+            )
+            sf_ctx = sf.SoundFile(str(out), **opus_kwargs)
+        with sf_ctx as f:
             f.write(np.ascontiguousarray(frames, dtype=np.float32))
         written_set: set[str] = set()
         if tags or cover_bytes is not None or chapters_tuples:

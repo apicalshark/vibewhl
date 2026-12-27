@@ -403,6 +403,15 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 "tuning": self._tuning_for_inspect(t.tuning)["name"]
                 if t.tuning is not None
                 else None,
+                "articulation_map": (
+                    {
+                        "name": t.articulation_map.name,
+                        "default_articulation": t.articulation_map.default_articulation,
+                        "rules": sorted(t.articulation_map.rules.keys()),
+                    }
+                    if t.articulation_map is not None
+                    else None
+                ),
                 "is_frozen": t.is_frozen,
                 "freeze_include_fx": t.freeze_include_fx if t.is_frozen else None,
                 "freeze_hash": t.freeze_hash,
@@ -601,9 +610,50 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 "enabled": bool(self.control_room.enabled),
                 "dim_db": self._json_safe(self.control_room.dim_db),
                 "mono": bool(self.control_room.mono),
+                "speaker_profile": self.control_room.speaker_profile,
+                "channel_mode": self.control_room.channel_mode,
+                "crossfeed": bool(self.control_room.crossfeed),
+                "crossfeed_cutoff_hz": self._json_safe(
+                    self.control_room.crossfeed_cutoff_hz
+                ),
+                "crossfeed_feed_db": self._json_safe(
+                    self.control_room.crossfeed_feed_db
+                ),
+                "headphone_cal": (
+                    [
+                        {
+                            "freq_hz": self._json_safe(b.freq_hz),
+                            "gain_db": self._json_safe(b.gain_db),
+                            "q": self._json_safe(b.q),
+                        }
+                        for b in self.control_room.headphone_cal
+                    ]
+                    if self.control_room.headphone_cal is not None
+                    else None
+                ),
                 "fx_stages": self._fx_stage_names(self.control_room.fx),
                 "fx_stage_details": self._fx_stage_details(self.control_room.fx),
             },
+            "cue_mixes": {
+                cname: {
+                    "name": cm.name,
+                    "fader_db": self._json_safe(cm.fader_db),
+                    "muted": bool(cm.muted),
+                    "sends": self._json_safe(self._sends_for_inspect(cm.sends)),
+                    "fx_stages": self._fx_stage_names(cm.fx),
+                    "fx_stage_details": self._fx_stage_details(cm.fx),
+                }
+                for cname, cm in getattr(self, "_cue_mixes", {}).items()
+            },
+            "listen_config": (
+                {
+                    "target": lc.target,
+                    "mode": lc.mode,
+                    "dim_others_db": self._json_safe(lc.dim_others_db),
+                }
+                if (lc := getattr(self, "_listen_config", None)) is not None
+                else None
+            ),
             "reference": {
                 "loaded": self.reference_audio is not None,
                 "name": self.reference_name,
@@ -709,78 +759,14 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
         *,
         include_aliases: bool,
     ) -> list[dict[str, Any]]:
-        if chain is None:
-            return []
-        stages = getattr(chain, "stages", None)
-        if stages is None:
-            return []
-        from vibewhl.assembly._session_targets import _midi_fx_numeric_params
+        from vibewhl.assembly._session_inspect_text import collect_midi_fx_targets
 
-        prefix = self._canonical_owner_prefix("track", owner)
-        sep = "" if prefix.endswith(":") else "."
-        midi_fx_prefix = f"{prefix}{sep}midi_fx:"
-        midi_fx_dot_prefix = f"{prefix}{sep}midi_fx."
-        stage_list = list(stages)
-        entries: list[dict[str, Any]] = []
-        for stage_idx, stage in enumerate(stage_list):
-            numeric_params = _midi_fx_numeric_params(stage)
-            stage_name = str(getattr(stage, "name", f"stage_{stage_idx}"))
-            method_name = getattr(stage, "method_name", None)
-            first_for_name = next(
-                (
-                    i
-                    for i, st in enumerate(stage_list)
-                    if st.name == stage_name or st.method_name == stage_name
-                ),
-                None,
-            )
-            first_for_method = (
-                next(
-                    (
-                        i
-                        for i, st in enumerate(stage_list)
-                        if st.name == method_name or st.method_name == method_name
-                    ),
-                    None,
-                )
-                if isinstance(method_name, str) and method_name
-                else None
-            )
-            for param, base_val in numeric_params.items():
-                target_str = f"{midi_fx_prefix}{stage_idx}.{param}"
-                entry: dict[str, Any] = {
-                    "target": target_str,
-                    "owner_kind": "track",
-                    "owner": owner,
-                    "category": "midi_fx",
-                    "param": param,
-                    "stage_index": int(stage_idx),
-                    "stage_name": stage_name,
-                    "base": base_val,
-                }
-                if include_aliases:
-                    target_aliases: list[str] = [
-                        f"{midi_fx_dot_prefix}{stage_idx}.{param}",
-                    ]
-                    if first_for_name == stage_idx and stage_name:
-                        target_aliases.append(f"{midi_fx_prefix}{stage_name}.{param}")
-                        target_aliases.append(
-                            f"{midi_fx_dot_prefix}{stage_name}.{param}"
-                        )
-                    if (
-                        isinstance(method_name, str)
-                        and method_name
-                        and method_name != stage_name
-                        and first_for_method == stage_idx
-                    ):
-                        target_aliases.append(f"{midi_fx_prefix}{method_name}.{param}")
-                        target_aliases.append(
-                            f"{midi_fx_dot_prefix}{method_name}.{param}"
-                        )
-                    entry["aliases"] = []
-                    entry["target_aliases"] = list(dict.fromkeys(target_aliases))
-                entries.append(entry)
-        return entries
+        return collect_midi_fx_targets(
+            self._canonical_owner_prefix("track", owner),
+            owner,
+            chain,
+            include_aliases=include_aliases,
+        )
 
     def inspect_text(self) -> str:
         """Return a compact, human-readable text summary of ``self.inspect()``."""

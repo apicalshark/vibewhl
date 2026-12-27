@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import threading
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -34,7 +35,9 @@ VALID_WARP_MODES: tuple[WarpMode, ...] = (
 )
 
 _ANALYSIS_CACHE_MAX = 32
+_ONSET_CACHE_LOCK = threading.Lock()
 _ONSET_CACHE: OrderedDict[tuple[bytes, int, int, int], tuple[int, ...]] = OrderedDict()
+_STFT_CACHE_LOCK = threading.Lock()
 _STFT_CACHE: OrderedDict[tuple[bytes, int, int, int], tuple[np.ndarray, np.ndarray]] = (
     OrderedDict()
 )
@@ -109,10 +112,11 @@ def _compute_stft_cached(
     if use_cache:
         fp = _buffer_fingerprint(data)
         key = (fp, int(n_fft), int(hop), int(data.shape[1]))
-        cached = _STFT_CACHE.get(key)
-        if cached is not None:
-            _STFT_CACHE.move_to_end(key)
-            return cached
+        with _STFT_CACHE_LOCK:
+            cached = _STFT_CACHE.get(key)
+            if cached is not None:
+                _STFT_CACHE.move_to_end(key)
+                return cached
 
     import scipy.signal
 
@@ -140,10 +144,11 @@ def _compute_stft_cached(
         s_r.astype(np.complex64, copy=False),
     )
     if key is not None:
-        _STFT_CACHE[key] = result
-        _STFT_CACHE.move_to_end(key)
-        while len(_STFT_CACHE) > _ANALYSIS_CACHE_MAX:
-            _STFT_CACHE.popitem(last=False)
+        with _STFT_CACHE_LOCK:
+            _STFT_CACHE[key] = result
+            _STFT_CACHE.move_to_end(key)
+            while len(_STFT_CACHE) > _ANALYSIS_CACHE_MAX:
+                _STFT_CACHE.popitem(last=False)
     return result
 
 
@@ -164,10 +169,11 @@ def detect_onsets_cached(
     hop = max(1, int(hop_length))
     fp = _buffer_fingerprint(data)
     key = (fp, int(sample_rate), 1 if backtrack else 0, hop)
-    cached = _ONSET_CACHE.get(key)
-    if cached is not None:
-        _ONSET_CACHE.move_to_end(key)
-        return cached
+    with _ONSET_CACHE_LOCK:
+        cached = _ONSET_CACHE.get(key)
+        if cached is not None:
+            _ONSET_CACHE.move_to_end(key)
+            return cached
 
     import librosa
 
@@ -180,10 +186,11 @@ def detect_onsets_cached(
         backtrack=backtrack,
     )
     pts = tuple(sorted({int(x) for x in onsets if 0 < int(x) < n}))
-    _ONSET_CACHE[key] = pts
-    _ONSET_CACHE.move_to_end(key)
-    while len(_ONSET_CACHE) > _ANALYSIS_CACHE_MAX:
-        _ONSET_CACHE.popitem(last=False)
+    with _ONSET_CACHE_LOCK:
+        _ONSET_CACHE[key] = pts
+        _ONSET_CACHE.move_to_end(key)
+        while len(_ONSET_CACHE) > _ANALYSIS_CACHE_MAX:
+            _ONSET_CACHE.popitem(last=False)
     return pts
 
 

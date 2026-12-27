@@ -378,6 +378,8 @@ class FXStage:
         if getattr(self.processor, "_is_fx_container_stage", False):
             if key == "chain_selector":
                 return float(self.processor.chain_selector)
+            if key == "mix":
+                return float(getattr(self.processor, "mix", self.mix))
             macros = getattr(self.processor, "macros", None)
             if isinstance(macros, dict) and key in macros:
                 return float(macros[key])
@@ -471,6 +473,15 @@ class FXStage:
             val_f = validate_finite(str(param), value)
             if key == "chain_selector":
                 self.processor.chain_selector = val_f
+                return self
+            if key == "mix":
+                clipped = float(np.clip(val_f, 0.0, 1.0))
+                if hasattr(self.processor, "mix"):
+                    self.processor.mix = clipped
+                else:
+                    self.mix = clipped
+                if "mix" in self.params:
+                    self.params["mix"] = clipped
                 return self
             macros = getattr(self.processor, "macros", None)
             if isinstance(macros, dict) and key in macros:
@@ -585,7 +596,7 @@ class FXStage:
             return self.processor
         if getattr(self.processor, "_is_fx_container_stage", False):
             macros = getattr(self.processor, "macros", None)
-            valid_keys = {"chain_selector", *(macros or ())}
+            valid_keys = {"chain_selector", "mix", *(macros or ())}
             resolved_overrides: dict[str, float] = {}
             for raw_key, val in inner_overrides.items():
                 key = self.param_name(raw_key)

@@ -339,3 +339,66 @@ def test_session_midi_cache_and_f0_cache_thread_safety() -> None:
         with vocal_dsp._F0_CACHE_LOCK:
             vocal_dsp._F0_CACHE.clear()
             vocal_dsp._F0_CACHE.update(saved)
+
+
+def test_warp_stft_and_onset_caches_are_thread_safe_under_concurrent_eviction() -> None:
+    """Wave 1 Task 10: _STFT_CACHE and _ONSET_CACHE are lock-protected and _dynamics shares _denormal cache."""
+    from vibewhl.core import _denormal, warp
+    from vibewhl.fx import _dynamics, effects
+
+    # Verify JIT kernel cache consolidation
+    assert _dynamics._get_jit_kernel is _denormal._get_jit_kernel
+    assert not hasattr(effects, "_JIT_KERNEL_CACHE")
+
+    saved_stft = dict(warp._STFT_CACHE)
+    saved_onset = dict(warp._ONSET_CACHE)
+    try:
+        with warp._STFT_CACHE_LOCK:
+            warp._STFT_CACHE.clear()
+        with warp._ONSET_CACHE_LOCK:
+            warp._ONSET_CACHE.clear()
+
+        signals = [
+            np.vstack(
+                [
+                    np.sin(
+                        2.0
+                        * np.pi
+                        * (220.0 + i * 25.0)
+                        * np.arange(4096, dtype=np.float32)
+                        / float(SAMPLE_RATE)
+                    ).astype(np.float32)
+                ]
+                * 2
+            )
+            for i in range(16)
+        ]
+
+        with patch.object(warp, "_ANALYSIS_CACHE_MAX", 4):
+            barrier = threading.Barrier(4)
+
+            def _worker(tid: int) -> None:
+                barrier.wait()
+                for step in range(12):
+                    sig = signals[(tid + step) % len(signals)]
+                    s_l, s_r = warp._compute_stft_cached(sig, 512, 128)
+                    assert s_l.ndim == 2 and s_r.ndim == 2
+                    onset_res = warp.detect_onsets_cached(
+                        sig, sample_rate=SAMPLE_RATE, hop_length=128
+                    )
+                    assert isinstance(onset_res, tuple)
+
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                list(ex.map(_worker, range(4)))
+
+            with warp._STFT_CACHE_LOCK:
+                assert len(warp._STFT_CACHE) <= 4
+            with warp._ONSET_CACHE_LOCK:
+                assert len(warp._ONSET_CACHE) <= 4
+    finally:
+        with warp._STFT_CACHE_LOCK:
+            warp._STFT_CACHE.clear()
+            warp._STFT_CACHE.update(saved_stft)
+        with warp._ONSET_CACHE_LOCK:
+            warp._ONSET_CACHE.clear()
+            warp._ONSET_CACHE.update(saved_onset)

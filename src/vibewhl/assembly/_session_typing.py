@@ -15,7 +15,11 @@ if TYPE_CHECKING:
         Track,
         VCAGroup,
     )
-    from vibewhl.assembly._session_monitor import ControlRoomConfig
+    from vibewhl.assembly._session_monitor import (
+        ControlRoomConfig,
+        CueMix,
+        ListenConfig,
+    )
     from vibewhl.assembly._session_snapshots import MixSnapshot
     from vibewhl.core.automation import AutomationLane
     from vibewhl.core.buffer import AudioBuffer, PanLaw
@@ -59,6 +63,8 @@ class _SessionMixinHost:
     _render_trim_leading_samples: int
     _mix_snapshots: dict[str, MixSnapshot]
     _control_room: ControlRoomConfig | None
+    _cue_mixes: dict[str, CueMix]
+    _listen_config: ListenConfig | None
     _reference_audio: AudioBuffer | None
     _reference_name: str | None
     _mute_overrides: dict[str, bool] | None

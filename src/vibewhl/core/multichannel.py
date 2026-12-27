@@ -8,11 +8,16 @@ from __future__ import annotations
 
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE
-from vibewhl.core.errors import ParameterValidationError, validate_finite_float
+from vibewhl.core.errors import (
+    ParameterValidationError,
+    TypeValidationError,
+    validate_finite_float,
+)
 
 
 class ChannelLayout(StrEnum):
@@ -76,7 +81,14 @@ class MultichannelBuffer:
                 parameter="data",
                 value=arr.shape,
             )
-        self._data: np.ndarray = np.ascontiguousarray(arr, dtype=np.float32)
+        if not np.all(np.isfinite(arr)):
+            raise ParameterValidationError(
+                "MultichannelBuffer contains NaN or Inf samples.",
+                parameter="data",
+            )
+        owned = np.array(arr, dtype=np.float32, copy=True, order="C")
+        owned.setflags(write=False)
+        self._data: np.ndarray = owned
         self._layout: ChannelLayout = resolved
         self._sample_rate: int = SAMPLE_RATE
 
@@ -192,15 +204,41 @@ class MultichannelBuffer:
     def apply_gain_db(self, gain_db: float) -> MultichannelBuffer:
         """Return a copy scaled by ``gain_db``."""
         g = validate_finite_float("gain_db", gain_db)
-        scale = np.float32(10.0 ** (g / 20.0))
-        return MultichannelBuffer(
-            (self._data * scale).astype(np.float32), layout=self._layout
-        )
+        try:
+            linear = float(10.0 ** (g / 20.0))
+        except OverflowError as exc:
+            if self.num_samples == 0 or not np.any(self._data):
+                return MultichannelBuffer(self._data.copy(), layout=self._layout)
+            raise ParameterValidationError(
+                "MultichannelBuffer contains NaN or Inf samples.",
+                parameter="gain_db",
+                value=gain_db,
+            ) from exc
+        if linear <= 1.0:
+            scaled = (self._data * np.float32(linear)).astype(np.float32)
+            return MultichannelBuffer(scaled, layout=self._layout)
+        with np.errstate(over="ignore", invalid="ignore"):
+            scale32 = np.float32(linear)
+            if not np.isfinite(scale32):
+                if self.num_samples == 0 or not np.any(self._data):
+                    return MultichannelBuffer(self._data.copy(), layout=self._layout)
+                raise ParameterValidationError(
+                    "MultichannelBuffer contains NaN or Inf samples.",
+                    parameter="gain_db",
+                    value=gain_db,
+                )
+            scaled = (self._data * scale32).astype(np.float32)
+        return MultichannelBuffer(scaled, layout=self._layout)
 
     def save_wav(self, path: str | Path, *, subtype: str = "PCM_24") -> Path:
         """Export multichannel WAV file via ``soundfile``."""
         import soundfile as sf
 
+        if not np.all(np.isfinite(self._data)):
+            raise ParameterValidationError(
+                "MultichannelBuffer contains NaN or Inf samples.",
+                parameter="data",
+            )
         dest = Path(path)
         dest.parent.mkdir(parents=True, exist_ok=True)
         sf.write(
@@ -217,6 +255,11 @@ class MultichannelBuffer:
 
         src = Path(path)
         frames, sr = sf.read(str(src), dtype="float32", always_2d=True)
+        if not np.all(np.isfinite(frames)):
+            raise ParameterValidationError(
+                f"Multichannel WAV '{src}' contains NaN or Inf samples.",
+                parameter="data",
+            )
         if int(sr) != SAMPLE_RATE:
             import soxr
 
@@ -226,9 +269,23 @@ class MultichannelBuffer:
         return cls.from_frames_channels(frames, layout=layout, sample_rate=SAMPLE_RATE)
 
 
+def validate_multichannel_buffer(
+    value: Any, *, parameter: str = "buf"
+) -> MultichannelBuffer:
+    """Validate that ``value`` is a :class:`MultichannelBuffer` (never a raw ndarray)."""
+    if not isinstance(value, MultichannelBuffer):
+        raise TypeValidationError(
+            f"{parameter} must be a MultichannelBuffer, got {type(value).__name__}. "
+            "Wrap raw NumPy arrays with MultichannelBuffer(arr, layout=...).",
+            parameter=parameter,
+        )
+    return value
+
+
 __all__ = [
     "LAYOUT_CHANNELS",
     "ChannelLayout",
     "MultichannelBuffer",
     "resolve_channel_layout",
+    "validate_multichannel_buffer",
 ]

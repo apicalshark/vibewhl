@@ -521,7 +521,7 @@ def test_freeze_fingerprint_tuning_drumkit_routing_and_portable_paths(
     from vibewhl.instruments import DrumKit, SampleInstrument, Synth
     from vibewhl.theory.tuning import TuningSystem
 
-    assert FREEZE_CACHE_VERSION == 6
+    assert FREEZE_CACHE_VERSION == 7
 
     # 1. Track.tuning change invalidates freeze fingerprint
     s1 = Session(bpm=120.0, bars=1)
@@ -646,3 +646,62 @@ def test_relink_deterministic_sorted_tiebreak_and_export_date_override(
     assert "alt" in bundle.variants
     assert bundle.variants["alt"].mix_path is not None
     assert Path(bundle.variants["alt"].mix_path).name == "demo_alt_2026-01-15.wav"
+
+
+def test_relink_ignores_out_of_root_symlinks_in_search_dirs(tmp_path: Path) -> None:
+    """Wave 1 Task 2: out-of-root symlinks in search_dirs are never indexed or relinked."""
+    from vibewhl.assembly.asset_bundle import relink_session_assets
+
+    outside_dir = tmp_path / "outside_secret"
+    outside_wav = _write_test_wav(outside_dir / "secret.wav", freq=440.0)
+    outside_hash = compute_file_sha256(outside_wav)
+
+    search_root = tmp_path / "search_root"
+    search_root.mkdir()
+    # Out-of-root symlink matching by name AND by SHA-256
+    (search_root / "secret.wav").symlink_to(outside_wav)
+    # Dangling symlink must be skipped cleanly without raising
+    (search_root / "dangling.wav").symlink_to(tmp_path / "does_not_exist.wav")
+
+    # In-root regular file + in-root symlink (resolved name is legit.wav)
+    in_root_dir = search_root / "sub"
+    in_root_dir.mkdir()
+    in_root_wav = _write_test_wav(in_root_dir / "legit.wav", freq=220.0)
+    (search_root / "legit_link.wav").symlink_to(in_root_wav)
+
+    for allow_ext in (False, True):
+        proj_dir = tmp_path / f"proj_{allow_ext}"
+        proj_dir.mkdir()
+        manifest = proj_dir / MANIFEST_FILENAME
+        manifest.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "assets": {
+                        "/missing/secret.wav": {
+                            "path": "assets/audio/secret.wav",
+                            "sha256": outside_hash,
+                            "type": "audio",
+                        },
+                        "/missing/legit.wav": {
+                            "path": "assets/audio/legit.wav",
+                            "type": "audio",
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        res = relink_session_assets(
+            manifest,
+            search_dirs=[search_root],
+            allow_external_paths=allow_ext,
+        )
+        relinked_keys = {r["original_path"] for r in res["relinked"]}
+        missing_keys = {m["original_path"] for m in res["still_missing"]}
+        # Out-of-root symlink must NEVER be relinked (neither by name nor SHA-256)
+        assert "/missing/secret.wav" not in relinked_keys
+        assert "/missing/secret.wav" in missing_keys
+        assert not (proj_dir / "assets" / "audio" / "secret.wav").exists()
+        # In-root file / symlink still relinks cleanly
+        assert "/missing/legit.wav" in relinked_keys

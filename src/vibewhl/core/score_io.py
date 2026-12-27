@@ -62,6 +62,46 @@ _MAX_MXL_ENTRY_BYTES = 16 * 1024 * 1024  # 16 MiB per archive entry
 _MAX_MXL_TOTAL_BYTES = 64 * 1024 * 1024  # 64 MiB cumulative uncompressed
 _MAX_XML_BYTES = 16 * 1024 * 1024  # 16 MiB per XML document
 
+
+def _read_file_bytes_bounded(
+    path: Path,
+    *,
+    max_bytes: int = _MAX_XML_BYTES,
+    label: str = "score file",
+) -> bytes:
+    """Read at most ``max_bytes`` from ``path``, failing fast before buffering oversized files."""
+    st_size = path.stat().st_size
+    if st_size > max_bytes:
+        raise ParameterValidationError(
+            f"{label} '{path}' is {st_size} bytes, exceeding maximum allowed size of {max_bytes} bytes.",
+            parameter="path",
+            value=str(path),
+        )
+    with path.open("rb") as fh:
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ParameterValidationError(
+            f"{label} '{path}' exceeds maximum allowed size of {max_bytes} bytes.",
+            parameter="path",
+            value=str(path),
+        )
+    return data
+
+
+def _validate_text_size_bounded(
+    text: str,
+    *,
+    max_bytes: int = _MAX_XML_BYTES,
+    label: str = "score text",
+) -> None:
+    """Reject text score inputs whose UTF-8 byte length exceeds ``max_bytes``."""
+    if len(text) > max_bytes or len(text.encode("utf-8")) > max_bytes:
+        raise ParameterValidationError(
+            f"{label} exceeds maximum allowed size of {max_bytes} bytes.",
+            parameter="text",
+        )
+
+
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 _STEP_TO_SEMITONE: dict[str, int] = {
@@ -2058,7 +2098,7 @@ def import_musicxml(
         return parse_musicxml(
             xml_bytes, format_name="mxl", sounding_pitch=sounding_pitch
         )
-    raw = p.read_bytes()
+    raw = _read_file_bytes_bounded(p, max_bytes=_MAX_XML_BYTES, label="MusicXML file")
     return parse_musicxml(raw, format_name="musicxml", sounding_pitch=sounding_pitch)
 
 
@@ -2215,6 +2255,9 @@ def _abc_note_to_midi(
 
 def parse_abc(abc_text: str) -> tuple[ScoreData, InterchangeReport]:
     """Parse ABC notation text into ``(ScoreData, InterchangeReport)``."""
+    _validate_text_size_bounded(
+        abc_text, max_bytes=_MAX_XML_BYTES, label="ABC score text"
+    )
     report = InterchangeReport(format="abc", direction="import")
     title = ""
     composer = ""
@@ -3042,7 +3085,9 @@ def import_abc(path: Path | str) -> tuple[ScoreData, InterchangeReport]:
     p = Path(path)
     if not p.is_file():
         raise AssetNotFoundError(f"ABC score file not found: {str(p)!r}")
-    text = p.read_text(encoding="utf-8")
+    text = _read_file_bytes_bounded(
+        p, max_bytes=_MAX_XML_BYTES, label="ABC score file"
+    ).decode("utf-8")
     return parse_abc(text)
 
 
@@ -3206,7 +3251,7 @@ def _parse_lily_pitch(tok: str) -> int | None:
         return None
     step, acc, oct_str = m.group(1), m.group(2) or "", m.group(3) or ""
     octave = 4 + oct_str.count("'") - oct_str.count(",")
-    midi = (octave - 1) * 12 + _LY_STEP_PC[step] + _LY_ACC_SEMI.get(acc, 0)
+    midi = octave * 12 + _LY_STEP_PC[step] + _LY_ACC_SEMI.get(acc, 0)
     return max(0, min(127, midi))
 
 
@@ -3227,6 +3272,9 @@ def _parse_lily_dur(dur_tok: str | None, last_beats: float) -> float:
 
 def parse_lilypond(text: str) -> tuple[ScoreData, InterchangeReport]:
     """Parse a pure-Python subset of LilyPond (``.ly``) into ``ScoreData``."""
+    _validate_text_size_bounded(
+        text, max_bytes=_MAX_XML_BYTES, label="LilyPond score text"
+    )
     report = InterchangeReport(format="lilypond", direction="import")
     title = ""
     composer = ""
@@ -3332,7 +3380,15 @@ def parse_lilypond(text: str) -> tuple[ScoreData, InterchangeReport]:
 
 def import_lilypond(path: Path | str) -> tuple[ScoreData, InterchangeReport]:
     """Read and parse a LilyPond (``.ly``) file into ``ScoreData``."""
-    return parse_lilypond(Path(path).read_text(encoding="utf-8"))
+    p = Path(path)
+    if not p.is_file():
+        raise AssetNotFoundError(
+            f"LilyPond score file not found: {str(p)!r}", path=str(p)
+        )
+    text = _read_file_bytes_bounded(
+        p, max_bytes=_MAX_XML_BYTES, label="LilyPond score file"
+    ).decode("utf-8")
+    return parse_lilypond(text)
 
 
 _MSCZ_DURATION_BEATS: dict[str, float] = {
@@ -3817,7 +3873,9 @@ def import_musescore(
             xml_bytes, format_name="mscz", sounding_pitch=sounding_pitch
         )
     if suffix == ".mscx":
-        raw = p.read_bytes()
+        raw = _read_file_bytes_bounded(
+            p, max_bytes=_MAX_XML_BYTES, label="MuseScore file"
+        )
         return parse_musescore(raw, format_name="mscx", sounding_pitch=sounding_pitch)
     raise ParameterValidationError(
         f"Unsupported MuseScore file extension {suffix!r}; expected .mscz or .mscx.",

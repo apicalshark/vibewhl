@@ -1511,10 +1511,15 @@ def master_album(
         )
 
     pre_lufs: list[float] = [float(_measure_integrated_lufs(t)) for t in tracks]
-    finite_lufs = [v for v in pre_lufs if np.isfinite(v)]
-    if finite_lufs:
-        # Energy-weighted mean LUFS across non-silent tracks
-        mean_energy = float(np.mean([10.0 ** (v / 10.0) for v in finite_lufs]))
+    weighted_terms = [
+        (float(t.num_samples), 10.0 ** (v / 10.0))
+        for t, v in zip(tracks, pre_lufs, strict=True)
+        if np.isfinite(v) and t.num_samples > 0
+    ]
+    if weighted_terms:
+        # Duration-weighted energy mean LUFS across non-silent tracks
+        total_w = sum(w for w, _ in weighted_terms)
+        mean_energy = sum(w * e for w, e in weighted_terms) / max(total_w, 1.0)
         album_pre_lufs = float(10.0 * np.log10(max(mean_energy, 1e-12)))
     else:
         album_pre_lufs = eff_target

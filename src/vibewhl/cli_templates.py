@@ -6,10 +6,91 @@ import contextlib
 import os
 import shutil
 import warnings
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from vibewhl.core.errors import AssetNotFoundError, ParameterValidationError
+
+
+def _validate_scaffold_source_path(
+    path: Path,
+    *,
+    source_root: Path | None = None,
+    parameter: str = "source",
+) -> None:
+    """Reject symlinks and out-of-root escapes in scaffolding source paths."""
+    if path.is_symlink():
+        raise ParameterValidationError(
+            f"Symlink path is not allowed in project scaffolding: {path}",
+            parameter=parameter,
+            value=str(path),
+        )
+    if source_root is not None:
+        root_resolved = source_root.resolve()
+        try:
+            path_resolved = path.resolve()
+        except OSError as exc:
+            raise ParameterValidationError(
+                f"Unable to resolve scaffolding source path: {path}",
+                parameter=parameter,
+                value=str(path),
+            ) from exc
+        if not path_resolved.is_relative_to(root_resolved):
+            raise ParameterValidationError(
+                f"Scaffolding source path escapes source directory: {path}",
+                parameter=parameter,
+                value=str(path),
+            )
+
+
+def _resolve_scaffold_script_path(target_dir: Path, filename: str) -> Path:
+    """Validate that ``filename`` is a single safe relative filename inside ``target_dir``."""
+    if not isinstance(filename, str) or not filename.strip():
+        raise ParameterValidationError(
+            "Scaffold filename must be a non-empty relative filename.",
+            parameter="filename",
+            value=filename,
+        )
+    if "\x00" in filename or "\n" in filename or "\r" in filename:
+        raise ParameterValidationError(
+            f"Scaffold filename contains invalid control characters: {filename!r}",
+            parameter="filename",
+            value=filename,
+        )
+    if "/" in filename or "\\" in filename:
+        raise ParameterValidationError(
+            f"Scaffold filename must not contain path separators: {filename!r}",
+            parameter="filename",
+            value=filename,
+        )
+    win = PureWindowsPath(filename)
+    if (
+        PurePosixPath(filename).is_absolute()
+        or win.is_absolute()
+        or bool(win.drive)
+        or filename in (".", "..")
+    ):
+        raise ParameterValidationError(
+            f"Scaffold filename must be a single relative filename inside the target directory: {filename!r}",
+            parameter="filename",
+            value=filename,
+        )
+    script_path = target_dir / filename
+    if script_path.is_symlink():
+        raise ParameterValidationError(
+            f"Refusing to write scaffold script through symlink: {script_path}",
+            parameter="filename",
+            value=filename,
+        )
+    root_resolved = target_dir.resolve()
+    script_resolved = script_path.resolve()
+    if not script_resolved.is_relative_to(root_resolved):
+        raise ParameterValidationError(
+            f"Scaffold filename escapes target directory '{root_resolved}': {filename!r}",
+            parameter="filename",
+            value=filename,
+        )
+    return script_path
 
 
 def _copy_rpp_sibling_media(
@@ -949,6 +1030,7 @@ def scaffold_from_source(
 ) -> dict[str, Any]:
     """Scaffold a runnable offline Session project from a MIDI file, .dawproject, or audio stem dir."""
     src = Path(source)
+    _validate_scaffold_source_path(src, parameter="source")
     if not src.exists():
         raise AssetNotFoundError(
             f"Import source not found: {src}",
@@ -956,7 +1038,7 @@ def scaffold_from_source(
         )
 
     target_dir = Path(directory)
-    script_path = target_dir / filename
+    script_path = _resolve_scaffold_script_path(target_dir, filename)
     if script_path.exists() and not force:
         raise FileExistsError(
             f"Refusing to overwrite existing file: {script_path} (pass --force to overwrite)"
@@ -968,11 +1050,16 @@ def scaffold_from_source(
     source_kind: str
 
     if src.is_dir():
-        audio_files = sorted(
-            p
-            for p in src.iterdir()
-            if p.is_file() and p.suffix.lower() in _AUDIO_STEM_EXTENSIONS
-        )
+        candidate_entries = sorted(src.iterdir())
+        audio_files: list[Path] = []
+        for p in candidate_entries:
+            if p.suffix.lower() not in _AUDIO_STEM_EXTENSIONS:
+                continue
+            if p.is_symlink():
+                _validate_scaffold_source_path(p, source_root=src, parameter="source")
+            if p.is_file():
+                _validate_scaffold_source_path(p, source_root=src, parameter="source")
+                audio_files.append(p)
         if not audio_files:
             raise ParameterValidationError(
                 f"No supported audio stem files found in directory: {src}",
@@ -1311,7 +1398,7 @@ def scaffold_session(
         )
 
     target_dir = Path(directory)
-    script_path = target_dir / filename
+    script_path = _resolve_scaffold_script_path(target_dir, filename)
     if script_path.exists() and not force:
         raise FileExistsError(
             f"Refusing to overwrite existing file: {script_path} (pass --force to overwrite)"

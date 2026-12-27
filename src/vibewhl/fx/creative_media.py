@@ -219,6 +219,8 @@ def octaver(
     os_sr = float(SAMPLE_RATE * os_factor)
 
     def _octaver_os(sig: np.ndarray) -> np.ndarray:
+        from vibewhl.core.dsp import adaa1_abs
+
         # sig has shape (1, N_os) holding the upsampled mono signal
         m_os = sig[0].astype(np.float64, copy=False)
         n_os = m_os.size
@@ -236,27 +238,51 @@ def octaver(
             env = safe_sosfilt(sos_env, np.abs(filt)[np.newaxis, :], axis=1)[0]
 
             pos = filt >= 0.0
-            rising = np.zeros(n_os, dtype=np.int32)
-            rising[1:] = (pos[1:] & ~pos[:-1]).astype(np.int32)
-            count = np.cumsum(rising)
+            rising_mask = np.zeros(n_os, dtype=bool)
+            rising_mask[1:] = pos[1:] & ~pos[:-1]
+            rising_idx = np.flatnonzero(rising_mask)
+            count = np.cumsum(rising_mask.astype(np.int32))
+
+            def _polyblep_flipflop(bit_mask: int) -> np.ndarray:
+                sq = np.where((count & bit_mask) == 0, 1.0, -1.0)
+                # Apply 2-sample PolyBLEP residual at each fractional zero-crossing transition
+                for idx_raw in rising_idx:
+                    idx = int(idx_raw)
+                    prev_state = 1.0 if ((count[idx - 1] & bit_mask) == 0) else -1.0
+                    curr_state = 1.0 if ((count[idx] & bit_mask) == 0) else -1.0
+                    step = curr_state - prev_state
+                    if step == 0.0:
+                        continue
+                    f0 = float(filt[idx - 1])
+                    f1 = float(filt[idx])
+                    denom = f1 - f0
+                    # Fractional position d in [0, 1) of crossing between idx-1 and idx
+                    d = (-f0 / denom) if abs(denom) > 1e-12 else 0.5
+                    d = max(0.0, min(1.0, d))
+                    # PolyBLEP step correction on the two samples straddling the crossing
+                    # Sample idx-1 (just before crossing): +0.5 * step * (1 - d)^2
+                    # Sample idx   (just after crossing):  -0.5 * step * d^2
+                    sq[idx - 1] += 0.5 * step * (1.0 - d) * (1.0 - d)
+                    sq[idx] -= 0.5 * step * d * d
+                return sq * env * 1.4
 
             if s1 > 0.0 and s2 > 0.0:
-                sq_sub1 = np.where((count & 1) == 0, 1.0, -1.0) * env * 1.4
-                sq_sub2 = np.where((count & 2) == 0, 1.0, -1.0) * env * 1.4
+                sq_sub1 = _polyblep_flipflop(1)
+                sq_sub2 = _polyblep_flipflop(2)
                 sub_pair = safe_sosfilt(sos_lp, np.vstack([sq_sub1, sq_sub2]), axis=1)
                 wet_m += s1 * sub_pair[0] + s2 * sub_pair[1]
             elif s1 > 0.0:
-                sq_sub1 = np.where((count & 1) == 0, 1.0, -1.0) * env * 1.4
+                sq_sub1 = _polyblep_flipflop(1)
                 sub1 = safe_sosfilt(sos_lp, sq_sub1[np.newaxis, :], axis=1)[0]
                 wet_m += s1 * sub1
             else:
-                sq_sub2 = np.where((count & 2) == 0, 1.0, -1.0) * env * 1.4
+                sq_sub2 = _polyblep_flipflop(2)
                 sub2 = safe_sosfilt(sos_lp, sq_sub2[np.newaxis, :], axis=1)[0]
                 wet_m += s2 * sub2
 
         if u1 > 0.0:
-            # Oversampled full-wave rectifier + DC block for alias-suppressed octave-up
-            rect = np.abs(m_os)
+            # Oversampled ADAA1 full-wave rectifier + DC block for alias-suppressed octave-up
+            rect = adaa1_abs(m_os, axis=0).astype(np.float64)
             sos_hp = signal.butter(
                 2, 120.0 / (0.5 * os_sr), btype="highpass", output="sos"
             )
@@ -314,27 +340,50 @@ def stompbox_drive(
         )
     )
 
-    def _shaper(sig: np.ndarray) -> np.ndarray:
-        g = np.float32(gain)
-        x = sig * g
-        if model_key == "overdrive":
-            return np.tanh(x + np.float32(0.18) * np.tanh(x * x))
-        if model_key == "distortion":
-            # Smooth C-infinity hard-knee style saturation (avoids np.clip corner aliasing)
-            return np.float32(0.98) * np.tanh(
-                np.tanh(x * np.float32(1.4)) * np.float32(1.18)
-            )
-        # Smooth silicon fuzz with octave-up asymmetry (replaces sharp |x| kink)
-        smooth_abs = np.sqrt(x * x + np.float32(1e-4)) - np.float32(1e-2)
-        return np.tanh(
-            x * np.float32(2.2) + np.float32(0.35) * smooth_abs
-        ) * np.float32(0.85)
-
     eff_factor = (
         max(factor, 8)
         if (model_key in ("distortion", "fuzz") and factor >= 2)
         else factor
     )
+    os_sr = float(SAMPLE_RATE * eff_factor)
+    inter_sos = (
+        signal.butter(
+            4,
+            min(0.45, (0.42 * float(SAMPLE_RATE)) / (0.5 * os_sr)),
+            btype="lowpass",
+            output="sos",
+        )
+        if (model_key in ("distortion", "fuzz") and eff_factor >= 2)
+        else None
+    )
+
+    from vibewhl.core.dsp import adaa1_abs, adaa1_tanh
+
+    def _shaper(sig: np.ndarray) -> np.ndarray:
+        g = np.float32(gain)
+        x = sig * g
+        if model_key == "overdrive":
+            # ADAA1 tanh + smooth even-harmonic asymmetry
+            s1 = adaa1_tanh(x, axis=0)
+            asym = np.float32(0.18) * adaa1_tanh(s1 * s1, axis=0)
+            return adaa1_tanh(s1 + asym, axis=0)
+        if model_key == "distortion":
+            # Two-stage inter-stage-filtered ADAA1 saturation in 8x
+            s1 = adaa1_tanh(x * np.float32(1.4), axis=0)
+            if inter_sos is not None:
+                s1 = safe_sosfilt(inter_sos, s1.astype(np.float64), axis=0).astype(
+                    np.float32
+                )
+            return np.float32(0.98) * adaa1_tanh(s1 * np.float32(1.18), axis=0)
+        # Silicon fuzz: two-stage inter-stage-filtered ADAA1 saturation with ADAA1 octave-up asymmetry
+        s1 = adaa1_tanh(x * np.float32(1.6), axis=0)
+        if inter_sos is not None:
+            s1 = safe_sosfilt(inter_sos, s1.astype(np.float64), axis=0).astype(
+                np.float32
+            )
+        rect_bias = np.float32(0.35) * adaa1_abs(s1, axis=0)
+        return adaa1_tanh(s1 * np.float32(1.5) + rect_bias, axis=0) * np.float32(0.85)
+
     wet_f32 = oversampled_process(
         dry, _shaper, oversample=eff_factor, frames_first=True
     )
@@ -559,13 +608,24 @@ def bbd_delay(
     mod_r = m_dep * 1e-3 * SAMPLE_RATE * np.cos(2.0 * np.pi * m_rate * t)
     idx_base = np.arange(n, dtype=np.float64)
 
+    from vibewhl.core.dsp import adaa1_tanh, oversampled_saturate
+
     wet = np.zeros((2, n), dtype=np.float64)
     tap_sig = dry.copy()
     gain = 1.0
     for _ in range(6):
         if gain < 1e-3:
             break
-        tap_filt = np.tanh(safe_sosfilt(sos_lp, tap_sig, axis=1) * 1.15) * 0.92
+        lp_tap = safe_sosfilt(sos_lp, tap_sig, axis=1).astype(np.float32)
+        tap_filt = (
+            oversampled_saturate(
+                lp_tap * np.float32(1.15),
+                lambda up: adaa1_tanh(up, axis=-1),
+                oversample=2,
+                sample_rate=SAMPLE_RATE,
+            ).astype(np.float64)
+            * 0.92
+        )
         nxt = np.zeros((2, n), dtype=np.float64)
         for ch, mod in ((0, mod_l), (1, mod_r)):
             rd = idx_base - (base_d + mod)

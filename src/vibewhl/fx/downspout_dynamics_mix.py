@@ -556,23 +556,62 @@ class HelterskelterFX(_CallableFX):
         """Apply chaotic wavefolding and nonlinear cross-channel feedback distortion."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
-        from vibewhl.core.dsp import oversampled_process
+        from scipy import signal as sp_signal
+
+        from vibewhl.core.dsp import (
+            adaa1_sin_fold,
+            adaa1_tanh,
+            oversampled_process,
+        )
 
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
+        os_sr = float(sr * self.oversample)
         drive_scale = np.float32(float(self.drive) * (1.0 + 2.5 * float(self.chaos)))
         cross_amt = np.float32(0.35 * float(self.chaos))
         three = np.float32(3.0)
         out_scale = np.float32(1.25)
 
-        def _chaos_nl(x_in: np.ndarray) -> np.ndarray:
-            folded = np.sin(x_in * drive_scale)
-            out = np.empty_like(folded)
-            out[:, 0] = folded[:, 0] + cross_amt * np.tanh(folded[:, 1] * three)
-            out[:, 1] = folded[:, 1] - cross_amt * np.tanh(folded[:, 0] * three)
-            out *= out_scale
-            np.tanh(out, out=out)
-            return out
+        # Inter-stage lowpass at oversampled rate to suppress high-order fold products before 2nd stage
+        inter_sos = (
+            sp_signal.butter(
+                4,
+                min(0.45, (0.42 * float(sr)) / (0.5 * os_sr)),
+                btype="lowpass",
+                output="sos",
+            )
+            if self.oversample >= 2
+            else None
+        )
+
+        def _chaos_nl(x_in: np.ndarray, st: Any) -> tuple[np.ndarray, Any]:
+            st_fold, st_lp, st_cross, st_out = (
+                st if st is not None else (None, None, None, None)
+            )
+            folded, st_fold_new = adaa1_sin_fold(
+                x_in * drive_scale, axis=0, x_prev=st_fold, return_state=True
+            )
+            if inter_sos is not None:
+                if st_lp is None:
+                    st_lp = np.zeros(
+                        (inter_sos.shape[0], 2, folded.shape[1]), dtype=np.float64
+                    )
+                f_lp, st_lp_new = sp_signal.sosfilt(
+                    inter_sos, folded.astype(np.float64), axis=0, zi=st_lp
+                )
+                folded = f_lp.astype(np.float32)
+            else:
+                st_lp_new = None
+            cross_sat, st_cross_new = adaa1_tanh(
+                folded * three, axis=0, x_prev=st_cross, return_state=True
+            )
+            mixed = np.empty_like(folded)
+            mixed[:, 0] = folded[:, 0] + cross_amt * cross_sat[:, 1]
+            mixed[:, 1] = folded[:, 1] - cross_amt * cross_sat[:, 0]
+            out, st_out_new = adaa1_tanh(
+                mixed * out_scale, axis=0, x_prev=st_out, return_state=True
+            )
+            return out, (st_fold_new, st_lp_new, st_cross_new, st_out_new)
 
         wet = oversampled_process(
             dry,
@@ -581,6 +620,7 @@ class HelterskelterFX(_CallableFX):
             sample_rate=sr,
             frames_first=True,
             chunk_size=65536,
+            stateful=True,
         )
         wet = _one_pole_lowpass(wet, self.tone_hz, sr)
         return _blend(dry, wet, self.mix)
