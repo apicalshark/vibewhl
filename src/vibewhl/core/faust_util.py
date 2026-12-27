@@ -36,7 +36,6 @@ _FAUST_OBJECT_MODULES: frozenset[str] = frozenset(
         "vibewhl.instruments.physical_synth",
         "vibewhl.fx.reverb",
         "vibewhl.fx.studio_reverb",
-        "vibewhl.fx.routing",
     }
 )
 

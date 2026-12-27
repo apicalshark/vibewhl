@@ -245,23 +245,21 @@ def _env_follow_ar(
     if n == 0:
         return np.zeros(0, dtype=np.float32)
     hop = 16
-    nb = (n + hop - 1) // hop
-    pad = nb * hop - n
+    n_full, rem = divmod(n, hop)
+    nb = n_full + (1 if rem else 0)
     a = np.abs(x)
-    if pad > 0:
-        a = np.concatenate([a, np.zeros(pad, dtype=a.dtype)])
-    blk = a.reshape(nb, hop).max(axis=1).astype(np.float64)
+    blk = np.empty((1, nb), dtype=np.float64)
+    if n_full > 0:
+        blk[0, :n_full] = a[: n_full * hop].reshape(n_full, hop).max(axis=1)
+    if rem > 0:
+        blk[0, n_full] = float(np.max(a[n_full * hop :]))
     dt = float(hop) / float(sr)
     ka = math.exp(-dt / max(1e-4, attack_ms * 0.001))
     kr = math.exp(-dt / max(1e-4, release_ms * 0.001))
-    env = np.empty(nb, dtype=np.float64)
-    cur = 0.0
-    for i in range(nb):
-        v = float(blk[i])
-        k = ka if v > cur else kr
-        cur = v + k * (cur - v)
-        env[i] = cur
-    return np.repeat(env, hop)[:n].astype(np.float32)
+    from vibewhl.core.dsp import _asymmetric_ar_envelope_blocks
+
+    env = _asymmetric_ar_envelope_blocks(blk, ka, kr)[0].astype(np.float32)
+    return np.repeat(env, hop)[:n]
 
 
 def _monotone_cubic_curve(points: tuple[float, ...], t_arr: np.ndarray) -> np.ndarray:

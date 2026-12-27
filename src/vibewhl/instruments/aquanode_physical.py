@@ -921,6 +921,7 @@ class SitarSynth(_AquanodeBaseSynth):
                     oversample=4,
                     sample_rate=SAMPLE_RATE,
                     frames_first=True,
+                    chunk_size=65536,
                 )[0].astype(np.float64)
             else:
                 buzz = raw

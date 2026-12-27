@@ -106,6 +106,7 @@ __all__ = [
     "apply_pitch_bend_resample",
     "apply_tail_fade_out",
     "asymmetric_smooth_axis1",
+    "cepstral_lifter_f32",
     "condition_stft_mask",
     "convolve_stereo_ir",
     "damped_fdn_comb_1d",
@@ -117,6 +118,7 @@ __all__ = [
     "fractional_delay_line",
     "istft_f32",
     "istft_stereo_f32",
+    "istft_stereo_zp_f32",
     "karplus_strong_waveguide",
     "loop_with_crossfade",
     "measure_true_peak_dbtp",
@@ -144,6 +146,7 @@ __all__ = [
     "smooth_stft_gain",
     "stft_f32",
     "stft_stereo_f32",
+    "stft_stereo_zp_f32",
     "synth_decaying_modal_bank",
     "synth_harmonic_series_from_phase",
     "synth_harmonic_series_power_weights",
@@ -268,6 +271,75 @@ def _asymmetric_ar_envelope_kernel(
                 y = 0.0
             env_blk[ch, i] = y
     return env_blk
+
+
+def _sidechain_duck_1pole_kernel(
+    tl: np.ndarray,
+    tr: np.ndarray,
+    kl: np.ndarray,
+    kr: np.ndarray,
+    thresh_db: float,
+    ratio: float,
+    att_coeff: float,
+    rel_coeff: float,
+) -> np.ndarray:
+    """Thread-safe 1-pole sidechain ducking kernel matching co.compression_gain_mono."""
+    n = tl.shape[0]
+    out = np.empty((2, n), dtype=np.float32)
+    slope = 1.0 / ratio - 1.0
+    thresh_lin = 10.0 ** (thresh_db / 20.0)
+    env = 0.0
+    for i in range(n):
+        key = 0.5 * (abs(float(kl[i])) + abs(float(kr[i])))
+        if key > env:
+            env = att_coeff * env + (1.0 - att_coeff) * key
+        else:
+            env = rel_coeff * env + (1.0 - rel_coeff) * key
+        if env < 1e-30:
+            env = 0.0
+        if env > thresh_lin and slope < 0.0:
+            over_db = 20.0 * math.log10(env) - thresh_db
+            g = 10.0 ** (over_db * slope * 0.05)
+        else:
+            g = 1.0
+        out[0, i] = np.float32(float(tl[i]) * g)
+        out[1, i] = np.float32(float(tr[i]) * g)
+    return out
+
+
+def sidechain_duck_stereo(
+    target: np.ndarray,
+    trigger: np.ndarray,
+    *,
+    threshold_db: float = -24.0,
+    ratio: float = 6.0,
+    attack_ms: float = 5.0,
+    release_ms: float = 120.0,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Apply thread-safe 1-pole sidechain ducking to canonical ``(2, N)`` stereo arrays."""
+    t_arr = np.ascontiguousarray(target, dtype=np.float32)
+    k_arr = np.ascontiguousarray(trigger, dtype=np.float32)
+    n = t_arr.shape[1]
+    if n == 0:
+        return np.zeros((2, 0), dtype=np.float32)
+    sr = float(sample_rate)
+    att_coeff = math.exp(-1.0 / max(1e-6, float(attack_ms) * 0.001 * sr))
+    rel_coeff = math.exp(-1.0 / max(1e-6, float(release_ms) * 0.001 * sr))
+    kernel = _get_jit_kernel(_sidechain_duck_1pole_kernel)
+    return np.asarray(
+        kernel(
+            t_arr[0],
+            t_arr[1],
+            k_arr[0],
+            k_arr[1],
+            float(threshold_db),
+            float(ratio),
+            att_coeff,
+            rel_coeff,
+        ),
+        dtype=np.float32,
+    )
 
 
 def _asymmetric_ar_envelope_blocks(
@@ -1672,6 +1744,80 @@ def istft_stereo_f32(
     )
 
 
+def stft_stereo_zp_f32(
+    x: np.ndarray,
+    n_fft: int = 1024,
+    hop: int | None = None,
+    *,
+    chunk_frames: int = 256,
+) -> tuple[np.ndarray, int, int]:
+    """2x zero-padded linear-convolution stereo STFT in native float32/complex64."""
+    win_len = max(int(n_fft), 64)
+    hop_len = max(1, win_len // 4) if hop is None else max(1, int(hop))
+    spec, fft_win = stft_stereo_f32(
+        x,
+        n_fft=win_len,
+        hop=hop_len,
+        chunk_frames=chunk_frames,
+        zero_pad=2,
+    )
+    return spec, fft_win, hop_len
+
+
+def istft_stereo_zp_f32(
+    spec: np.ndarray,
+    n_samples: int,
+    win_len: int,
+    hop_len: int,
+    *,
+    chunk_frames: int = 256,
+) -> np.ndarray:
+    """Inverse 2x zero-padded stereo ISTFT matching :func:`stft_stereo_zp_f32`."""
+    return istft_stereo_f32(
+        spec,
+        n_samples=n_samples,
+        fft=win_len,
+        hop=hop_len,
+        chunk_frames=chunk_frames,
+    )
+
+
+def cepstral_lifter_f32(
+    log_mag: np.ndarray,
+    lifter: np.ndarray,
+    *,
+    n: int | None = None,
+    chunk_frames: int = 256,
+) -> np.ndarray:
+    """Chunked native-float32 real-cepstrum liftering via ``scipy.fft.irfft`` / ``rfft``."""
+    from scipy import fft as sp_fft
+
+    arr = np.asarray(log_mag, dtype=np.float32)
+    if arr.size == 0:
+        return np.empty_like(arr, dtype=np.float32)
+    lifter_f32 = np.asarray(lifter, dtype=np.float32)
+    n_fft = int(n) if n is not None else (arr.shape[-1] - 1) * 2
+    if arr.ndim == 1 or arr.shape[-2] <= chunk_frames:
+        ceps = sp_fft.irfft(arr, n=n_fft, axis=-1)
+        ceps *= lifter_f32
+        return np.asarray(
+            sp_fft.rfft(ceps, n=n_fft, axis=-1, overwrite_x=True).real,
+            dtype=np.float32,
+        )
+
+    out = np.empty_like(arr, dtype=np.float32)
+    n_frames = arr.shape[-2]
+    step = max(1, int(chunk_frames))
+    for start in range(0, n_frames, step):
+        end = min(start + step, n_frames)
+        ceps = sp_fft.irfft(arr[..., start:end, :], n=n_fft, axis=-1)
+        ceps *= lifter_f32
+        out[..., start:end, :] = sp_fft.rfft(
+            ceps, n=n_fft, axis=-1, overwrite_x=True
+        ).real
+    return out
+
+
 def condition_stft_mask(
     mask: np.ndarray,
     *,
@@ -2243,7 +2389,8 @@ def oversampled_saturate(
     oversample: int = 4,
     sample_rate: int = SAMPLE_RATE,
     quality: str = "HQ",
-    frames_first: bool = False,
+    frames_first: bool = True,
+    chunk_size: int | None = 65536,
     linear_threshold: float = 0.0,
 ) -> np.ndarray:
     """Convenience wrapper over :func:`oversampled_process` supporting 1-D and 2-D arrays.
@@ -2254,7 +2401,7 @@ def oversampled_saturate(
     arr = np.asarray(x, dtype=np.float32)
     if arr.size == 0:
         return np.empty_like(arr, dtype=np.float32)
-    peak = float(np.max(np.abs(arr)))
+    peak = max(float(arr.max()), float(-arr.min()))
     if peak <= 1e-12:
         return np.zeros_like(arr, dtype=np.float32)
     is_1d = arr.ndim == 1
@@ -2269,6 +2416,7 @@ def oversampled_saturate(
         sample_rate=sample_rate,
         quality=quality,
         frames_first=frames_first,
+        chunk_size=chunk_size,
     )
     return out[0] if is_1d else out
 
@@ -2920,14 +3068,18 @@ def _expand_os_param(val: float | np.ndarray, n_base: int, factor: int) -> np.nd
 
 def _polyblep_square_bank_os_kernel(
     freqs: np.ndarray,
+    weights: np.ndarray,
     n_os: int,
     sr_os: float,
 ) -> np.ndarray:
-    """Fuse multi-oscillator oversampled PolyBLEP square wave bank into one accumulation pass."""
+    """Fuse multi-oscillator weighted oversampled PolyBLEP square bank into one pass."""
     out = np.zeros(n_os, dtype=np.float32)
     n_osc = freqs.shape[0]
     inv_sr_os = 1.0 / sr_os
     for k in range(n_osc):
+        w = weights[k]
+        if w == 0.0:
+            continue
         dt = freqs[k] * inv_sr_os
         if dt < 1e-12:
             dt = 1e-12
@@ -2954,7 +3106,7 @@ def _polyblep_square_bank_os_kernel(
             elif t2 > one_m_dt:
                 x = (t2 - 1.0) * inv_dt
                 y -= x * x + x + x + 1.0
-            out[i] += np.float32(y)
+            out[i] += np.float32(y * w)
             ph += dt
             if ph >= 1.0:
                 ph -= 1.0
@@ -2965,33 +3117,44 @@ def polyblep_square_bank_os(
     freqs_hz: list[float] | tuple[float, ...] | np.ndarray,
     n_samples: int,
     *,
+    weights: list[float] | tuple[float, ...] | np.ndarray | None = None,
     oversample: int = 4,
     sample_rate: int = SAMPLE_RATE,
 ) -> np.ndarray:
-    """Sum multiple oversampled PolyBLEP square oscillators before a single decimation pass."""
+    """Sum multiple (optionally weighted) oversampled PolyBLEP square oscillators before one decimation pass."""
     n_base = max(0, int(n_samples))
     if n_base == 0:
         return np.zeros(0, dtype=np.float32)
     f_arr = np.ascontiguousarray(np.asarray(freqs_hz, dtype=np.float64).reshape(-1))
     if f_arr.size == 0:
         return np.zeros(n_base, dtype=np.float32)
+    if weights is None:
+        w_arr = np.ones(f_arr.size, dtype=np.float64)
+    else:
+        w_arr = np.ascontiguousarray(np.asarray(weights, dtype=np.float64).reshape(-1))
+        if w_arr.size != f_arr.size:
+            raise ParameterValidationError(
+                f"polyblep_square_bank_os weights length ({w_arr.size}) must match freqs_hz ({f_arr.size})"
+            )
     factor = validate_oversample(oversample)
     sr_os = float(sample_rate * factor)
     n_os = n_base * factor
     kernel = _get_jit_kernel(_polyblep_square_bank_os_kernel)
     if kernel is not _polyblep_square_bank_os_kernel:
-        out_os = kernel(f_arr, n_os, sr_os)
+        out_os = kernel(f_arr, w_arr, n_os, sr_os)
         return _decimate_os_1d(out_os, n_base, factor, sample_rate)
     acc = np.zeros(n_os, dtype=np.float64)
     idx = np.arange(n_os, dtype=np.float64)
-    for f_hz in f_arr:
+    for f_hz, w in zip(f_arr, w_arr, strict=True):
+        if w == 0.0:
+            continue
         dt = float(np.clip(f_hz / sr_os, 1e-12, 0.49))
         t = np.remainder(idx * dt, 1.0)
         dt_arr = np.full(n_os, dt, dtype=np.float64)
         y = np.where(t < 0.5, 1.0, -1.0)
         y += _polyblep_residual(t, dt_arr)
         y -= _polyblep_residual(np.remainder(t - 0.5, 1.0), dt_arr)
-        acc += y
+        acc += y * float(w)
     return _decimate_os_1d(acc, n_base, factor, sample_rate)
 
 
@@ -3011,6 +3174,61 @@ def _decimate_os_1d(
     return np.ascontiguousarray(down[:n_base], dtype=np.float32)
 
 
+def _polyblep_saw_os_scalar_kernel(
+    dt: float,
+    n_os: int,
+    phase0: float,
+) -> np.ndarray:
+    out = np.empty(n_os, dtype=np.float32)
+    ph = phase0 - math.floor(phase0)
+    if dt <= 1e-12:
+        val = np.float32(2.0 * ph - 1.0)
+        for i in range(n_os):
+            out[i] = val
+        return out
+    inv_dt = 1.0 / dt
+    one_m_dt = 1.0 - dt
+    for i in range(n_os):
+        t = ph
+        y = 2.0 * t - 1.0
+        if t < dt:
+            x = t * inv_dt
+            y -= x + x - x * x - 1.0
+        elif t > one_m_dt:
+            x = (t - 1.0) * inv_dt
+            y -= x * x + x + x + 1.0
+        out[i] = np.float32(y)
+        ph += dt
+        if ph >= 1.0:
+            ph -= 1.0
+    return out
+
+
+def _polyblep_saw_os_array_kernel(
+    dt_arr: np.ndarray,
+    phase0: float,
+) -> np.ndarray:
+    n_os = dt_arr.shape[0]
+    out = np.empty(n_os, dtype=np.float32)
+    ph = phase0 - math.floor(phase0)
+    for i in range(n_os):
+        dt = dt_arr[i]
+        t = ph
+        y = 2.0 * t - 1.0
+        if dt > 1e-12:
+            if t < dt:
+                x = t / dt
+                y -= x + x - x * x - 1.0
+            elif t > 1.0 - dt:
+                x = (t - 1.0) / dt
+                y -= x * x + x + x + 1.0
+        out[i] = np.float32(y)
+        ph += dt
+        if ph >= 1.0:
+            ph -= math.floor(ph)
+    return out
+
+
 def polyblep_saw_os(
     freq_hz: float | np.ndarray,
     n_samples: int,
@@ -3025,11 +3243,98 @@ def polyblep_saw_os(
         return np.zeros(0, dtype=np.float32)
     factor = validate_oversample(oversample)
     sr_os = float(sample_rate * factor)
+    n_os = n * factor
+    if np.ndim(freq_hz) == 0:
+        dt_val = float(np.clip(float(freq_hz), 0.0, 0.48 * sr_os)) / sr_os
+        kernel_s = _get_jit_kernel(_polyblep_saw_os_scalar_kernel)
+        if kernel_s is not _polyblep_saw_os_scalar_kernel:
+            raw = kernel_s(dt_val, n_os, float(phase0))
+            return _decimate_os_1d(raw, n, factor, sample_rate)
     f_os = np.clip(_expand_os_param(freq_hz, n, factor), 0.0, 0.48 * sr_os)
-    dt = f_os / sr_os
+    dt = np.ascontiguousarray(f_os / sr_os, dtype=np.float64)
+    kernel_a = _get_jit_kernel(_polyblep_saw_os_array_kernel)
+    if kernel_a is not _polyblep_saw_os_array_kernel:
+        raw = kernel_a(dt, float(phase0))
+        return _decimate_os_1d(raw, n, factor, sample_rate)
     phase = (float(phase0) + np.cumsum(dt) - dt) % 1.0
     raw = 2.0 * phase - 1.0 - _polyblep_residual(phase, dt)
     return _decimate_os_1d(raw, n, factor, sample_rate)
+
+
+def _polyblep_pulse_os_scalar_kernel(
+    dt: float,
+    pw: float,
+    n_os: int,
+    phase0: float,
+) -> np.ndarray:
+    out = np.empty(n_os, dtype=np.float32)
+    ph = phase0 - math.floor(phase0)
+    if dt <= 1e-12:
+        val = np.float32(1.0 if ph < pw else -1.0)
+        for i in range(n_os):
+            out[i] = val
+        return out
+    inv_dt = 1.0 / dt
+    one_m_dt = 1.0 - dt
+    for i in range(n_os):
+        t = ph
+        y = 1.0 if t < pw else -1.0
+        if t < dt:
+            x = t * inv_dt
+            y += x + x - x * x - 1.0
+        elif t > one_m_dt:
+            x = (t - 1.0) * inv_dt
+            y += x * x + x + x + 1.0
+        t2 = t - pw
+        if t2 < 0.0:
+            t2 += 1.0
+        if t2 < dt:
+            x = t2 * inv_dt
+            y -= x + x - x * x - 1.0
+        elif t2 > one_m_dt:
+            x = (t2 - 1.0) * inv_dt
+            y -= x * x + x + x + 1.0
+        out[i] = np.float32(y)
+        ph += dt
+        if ph >= 1.0:
+            ph -= 1.0
+    return out
+
+
+def _polyblep_pulse_os_array_kernel(
+    dt_arr: np.ndarray,
+    pw_arr: np.ndarray,
+    phase0: float,
+) -> np.ndarray:
+    n_os = dt_arr.shape[0]
+    out = np.empty(n_os, dtype=np.float32)
+    ph = phase0 - math.floor(phase0)
+    for i in range(n_os):
+        dt = dt_arr[i]
+        pw = pw_arr[i]
+        t = ph
+        y = 1.0 if t < pw else -1.0
+        if dt > 1e-12:
+            if t < dt:
+                x = t / dt
+                y += x + x - x * x - 1.0
+            elif t > 1.0 - dt:
+                x = (t - 1.0) / dt
+                y += x * x + x + x + 1.0
+            t2 = t - pw
+            if t2 < 0.0:
+                t2 += 1.0
+            if t2 < dt:
+                x = t2 / dt
+                y -= x + x - x * x - 1.0
+            elif t2 > 1.0 - dt:
+                x = (t2 - 1.0) / dt
+                y -= x * x + x + x + 1.0
+        out[i] = np.float32(y)
+        ph += dt
+        if ph >= 1.0:
+            ph -= math.floor(ph)
+    return out
 
 
 def polyblep_pulse_os(
@@ -3047,9 +3352,23 @@ def polyblep_pulse_os(
         return np.zeros(0, dtype=np.float32)
     factor = validate_oversample(oversample)
     sr_os = float(sample_rate * factor)
+    n_os = n * factor
+    if np.ndim(freq_hz) == 0 and np.ndim(duty) == 0:
+        dt_val = float(np.clip(float(freq_hz), 0.0, 0.48 * sr_os)) / sr_os
+        pw_val = float(np.clip(float(duty), 0.02, 0.98))
+        kernel_s = _get_jit_kernel(_polyblep_pulse_os_scalar_kernel)
+        if kernel_s is not _polyblep_pulse_os_scalar_kernel:
+            raw = kernel_s(dt_val, pw_val, n_os, float(phase0))
+            return _decimate_os_1d(raw, n, factor, sample_rate)
     f_os = np.clip(_expand_os_param(freq_hz, n, factor), 0.0, 0.48 * sr_os)
-    pw_os = np.clip(_expand_os_param(duty, n, factor), 0.02, 0.98)
-    dt = f_os / sr_os
+    pw_os = np.ascontiguousarray(
+        np.clip(_expand_os_param(duty, n, factor), 0.02, 0.98), dtype=np.float64
+    )
+    dt = np.ascontiguousarray(f_os / sr_os, dtype=np.float64)
+    kernel_a = _get_jit_kernel(_polyblep_pulse_os_array_kernel)
+    if kernel_a is not _polyblep_pulse_os_array_kernel:
+        raw = kernel_a(dt, pw_os, float(phase0))
+        return _decimate_os_1d(raw, n, factor, sample_rate)
     phase = (float(phase0) + np.cumsum(dt) - dt) % 1.0
     raw = np.where(phase < pw_os, 1.0, -1.0)
     raw = raw + _polyblep_residual(phase, dt)

@@ -30,7 +30,7 @@ from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import (
     apply_onset_micro_ramp,
     oversampled_saturate,
-    polyblep_square_os,
+    polyblep_square_bank_os,
 )
 from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
@@ -782,11 +782,12 @@ class DownspoutDrumkitSynth(_DownspoutBaseSynth):
                     rng.standard_normal(n_s),
                     axis=0,
                 )
-                metal = np.zeros(n_s, dtype=np.float64)
-                for f in (310.0, 465.0, 622.0, 811.0, 1043.0):
-                    metal += polyblep_square_os(
-                        f, n_s, oversample=4, sample_rate=SAMPLE_RATE
-                    ).astype(np.float64)
+                metal = polyblep_square_bank_os(
+                    (310.0, 465.0, 622.0, 811.0, 1043.0),
+                    n_s,
+                    oversample=4,
+                    sample_rate=SAMPLE_RATE,
+                ).astype(np.float64)
                 metal *= 0.08
                 sig = (noise + metal) * np.exp(-t / tau)
             else:
@@ -1440,11 +1441,12 @@ class TopsSynth(_DownspoutBaseSynth):
                 _biquad_bandpass_sos(fc, 1.2), rng.standard_normal(n_s), axis=0
             )
             scale = float(np.clip(f_hz / 261.63, 0.5, 2.5))
-            metal = np.zeros(n_s, dtype=np.float64)
-            for f in (296.0, 412.0, 563.0, 741.0, 968.0, 1291.0):
-                metal += polyblep_square_os(
-                    f * scale, n_s, oversample=4, sample_rate=SAMPLE_RATE
-                ).astype(np.float64)
+            metal = polyblep_square_bank_os(
+                [f * scale for f in (296.0, 412.0, 563.0, 741.0, 968.0, 1291.0)],
+                n_s,
+                oversample=4,
+                sample_rate=SAMPLE_RATE,
+            ).astype(np.float64)
             metal /= 6.0
             metal = _sosfilt(_biquad_bandpass_sos(fc * 0.9, 1.5), metal, axis=0)
             hat_env = np.exp(-t / self.decay_s)

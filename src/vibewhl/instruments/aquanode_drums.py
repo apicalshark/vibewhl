@@ -19,7 +19,7 @@ from vibewhl.core.dsp import (
     _rbj_lowpass_sos,
     apply_onset_micro_ramp,
     oversampled_saturate,
-    polyblep_square_os,
+    polyblep_square_bank_os,
 )
 from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
@@ -177,12 +177,13 @@ def _synth_drum_hit(
     if k in ("hats", "ch", "oh", "snip_hats", "cymbal", "ride", "crash"):
         # 6 inharmonic metallic band-limited square oscillators + highpass
         ratios = (1.0, 1.342, 1.618, 2.053, 2.571, 3.194)
-        metal = np.zeros(n_samples, dtype=np.float64)
         base_f = 320.0 * pitch_scale
-        for r in ratios:
-            metal += polyblep_square_os(
-                base_f * r, n_samples, oversample=4, sample_rate=SAMPLE_RATE
-            ).astype(np.float64)
+        metal = polyblep_square_bank_os(
+            [base_f * r for r in ratios],
+            n_samples,
+            oversample=4,
+            sample_rate=SAMPLE_RATE,
+        ).astype(np.float64)
         metal = _sosfilt(
             _biquad_highpass_sos(5200.0 + 2500.0 * tone, 0.8), metal / 6.0, axis=0
         )
@@ -193,10 +194,12 @@ def _synth_drum_hit(
     if k in ("rim", "clack", "clave", "cowbell", "cb"):
         f_a = (540.0 if k in ("cowbell", "cb") else 1650.0) * pitch_scale
         f_b = (800.0 if k in ("cowbell", "cb") else 2480.0) * pitch_scale
-        sig = polyblep_square_os(
-            f_a, n_samples, oversample=4, sample_rate=SAMPLE_RATE
-        ).astype(np.float64) + 0.7 * polyblep_square_os(
-            f_b, n_samples, oversample=4, sample_rate=SAMPLE_RATE
+        sig = polyblep_square_bank_os(
+            (f_a, f_b),
+            n_samples,
+            weights=(1.0, 0.7),
+            oversample=4,
+            sample_rate=SAMPLE_RATE,
         ).astype(np.float64)
         sig = _sosfilt(_biquad_bandpass_sos(f_a * 1.3, 2.2), sig, axis=0)
         return apply_onset_micro_ramp(
@@ -357,6 +360,7 @@ class Acid303Synth(_AquanodeBaseSynth):
                     oversample=4,
                     sample_rate=SAMPLE_RATE,
                     frames_first=True,
+                    chunk_size=65536,
                 )[0].astype(np.float64)
             else:
                 y = np.tanh(y * eff_drive)

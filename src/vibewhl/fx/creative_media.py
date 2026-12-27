@@ -869,6 +869,7 @@ def bbd_delay(
                 lambda up: adaa1_tanh(up, axis=-1),
                 oversample=2,
                 sample_rate=SAMPLE_RATE,
+                frames_first=False,
             )
             clen = c1 - c0
             tap_sig[:, c0:c1] = sat_seg[:, trim0 : trim0 + clen] * np.float32(0.92)

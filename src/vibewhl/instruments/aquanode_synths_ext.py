@@ -1532,6 +1532,7 @@ class GrowlSynth(_AquanodeBaseSynth):
                     oversample=4,
                     sample_rate=SAMPLE_RATE,
                     frames_first=True,
+                    chunk_size=65536,
                 )[0].astype(np.float64)
             else:
                 raw = np.tanh(pre * self.drive).astype(np.float64)
@@ -1567,6 +1568,7 @@ class GrowlSynth(_AquanodeBaseSynth):
                 oversample=4,
                 sample_rate=SAMPLE_RATE,
                 frames_first=True,
+                chunk_size=32768,
             )
             squashed = (sat_all[0:2] + sat_all[2:4] + sat_all[4:6]).astype(np.float32)
             out = ((1.0 - self.ott_depth) * out + self.ott_depth * squashed).astype(

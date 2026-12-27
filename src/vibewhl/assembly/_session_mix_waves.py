@@ -36,7 +36,6 @@ _FAUST_FX_MODULES = frozenset(
     {
         "vibewhl.fx.reverb",
         "vibewhl.fx.studio_reverb",
-        "vibewhl.fx.routing",
     }
 )
 
@@ -72,10 +71,7 @@ def node_uses_dawdreamer(
             clip_fx = getattr(clip, "fx", None)
             if clip_fx is not None and _fx_uses_dawdreamer(clip_fx, seen):
                 return True
-    return any(
-        session._resolve_sidechain_target_node(sc.target) == (node_kind, node_name)
-        for sc in session.sidechains
-    )
+    return False
 
 
 def ensure_dawdreamer_on_main_thread() -> None:

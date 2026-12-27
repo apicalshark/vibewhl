@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Sequence
+import os
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -168,19 +170,22 @@ def _sequence_buffers(
         n = arr.shape[1]
         if n == 0:
             continue
-        seg = arr.copy()
+        overlap = 0
         if i > 0:
             prev_end = starts[i - 1] + arrays[i - 1].shape[1]
             overlap = max(0, prev_end - s0)
-            if overlap > 1:
-                t = np.linspace(0.0, math.pi * 0.5, overlap, dtype=np.float32)
-                fade_out = np.cos(t)[np.newaxis, :]
-                fade_in = np.sin(t)[np.newaxis, :]
-                out[:, s0 : s0 + overlap] *= fade_out
-                seg[:, :overlap] *= fade_in
-        out[:, s0 : s0 + n] += seg
+        if overlap > 1:
+            t = np.linspace(0.0, math.pi * 0.5, overlap, dtype=np.float32)
+            fade_out = np.cos(t)[np.newaxis, :]
+            fade_in = np.sin(t)[np.newaxis, :]
+            out[:, s0 : s0 + overlap] *= fade_out
+            out[:, s0 : s0 + overlap] += arr[:, :overlap] * fade_in
+            if overlap < n:
+                out[:, s0 + overlap : s0 + n] = arr[:, overlap:]
+        else:
+            out[:, s0 : s0 + n] = arr
 
-    return AudioBuffer(out.astype(np.float32)), starts, pregaps
+    return AudioBuffer._from_trusted(out), starts, pregaps
 
 
 def _apply_montage_true_peak_guard(
@@ -470,6 +475,7 @@ class AlbumMontage:
         write_replaygain: bool = True,
         dither: DitherMode = "none",
         dither_seed: int | None = 0,
+        max_workers: int | None = None,
     ) -> AlbumMasterReport:
         """Master, sequence, and export individual tracks, continuous album master, CUE sheet, chapters, and optional DDP."""
         out_root = Path(output_dir)
@@ -499,6 +505,7 @@ class AlbumMontage:
         exported_files: list[str] = []
         track_reports: list[dict[str, Any]] = []
         album_slug = _safe_filename(self.title, "album")
+        write_jobs: list[Callable[[], Any]] = []
 
         for idx, (spec, m_buf, ct) in enumerate(
             zip(self.tracks, mastered_tracks, cue_tracks, strict=True), start=1
@@ -542,7 +549,9 @@ class AlbumMontage:
                         metadata=meta,
                         write_replaygain=False,
                     )
-                    export_buffer(m_buf, out_p, config=cfg)
+                    write_jobs.append(
+                        lambda b=m_buf, p=out_p, c=cfg: export_buffer(b, p, config=c)  # type: ignore[misc]
+                    )
                     t_files.append(str(out_p))
                     exported_files.append(str(out_p))
 
@@ -588,39 +597,61 @@ class AlbumMontage:
                     metadata=album_meta,
                     write_replaygain=False,
                 )
-                export_buffer(continuous, out_p, config=cfg)
+                write_jobs.append(
+                    lambda b=continuous, p=out_p, c=cfg: export_buffer(b, p, config=c)  # type: ignore[misc]
+                )
                 exported_files.append(str(out_p))
 
         cue_path_str: str | None = None
         if write_cue:
-            cue_p = write_album_cue_sheet(
-                out_root / f"{album_slug}.cue",
-                continuous_primary_name,
-                cue_tracks,
-                sample_rate=SAMPLE_RATE,
-                title=self.title,
-                performer=self.artist or None,
-                genre=self.genre,
-                date=self.year,
-                comment=self.comment,
-                catalog=self.catalog,
-            )
-            cue_path_str = str(cue_p)
+            cue_target = out_root / f"{album_slug}.cue"
+            cue_path_str = str(cue_target)
             exported_files.append(cue_path_str)
+            write_jobs.append(
+                lambda p=cue_target: write_album_cue_sheet(  # type: ignore[misc]
+                    p,
+                    continuous_primary_name,
+                    cue_tracks,
+                    sample_rate=SAMPLE_RATE,
+                    title=self.title,
+                    performer=self.artist or None,
+                    genre=self.genre,
+                    date=self.year,
+                    comment=self.comment,
+                    catalog=self.catalog,
+                )
+            )
 
         ddp_dir_str: str | None = None
         if write_ddp:
-            ddp_p = _write_ddp_200(
-                out_root / "ddp",
-                continuous,
-                cue_tracks,
-                title=self.title,
-                artist=self.artist,
-                catalog=self.catalog,
-                dither=dither,
-                dither_seed=dither_seed,
+            ddp_target = out_root / "ddp"
+            ddp_dir_str = str(ddp_target)
+            write_jobs.append(
+                lambda p=ddp_target: _write_ddp_200(  # type: ignore[misc]
+                    p,
+                    continuous,
+                    cue_tracks,
+                    title=self.title,
+                    artist=self.artist,
+                    catalog=self.catalog,
+                    dither=dither,
+                    dither_seed=dither_seed,
+                )
             )
-            ddp_dir_str = str(ddp_p)
+
+        default_cap = min(os.cpu_count() or 1, 4)
+        workers = (
+            max(1, int(max_workers)) if max_workers is not None else max(1, default_cap)
+        )
+        eff_workers = min(workers, len(write_jobs)) if write_jobs else 1
+        if eff_workers > 1 and len(write_jobs) > 1:
+            with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                futs = [pool.submit(job) for job in write_jobs]
+                for fut in futs:
+                    fut.result()
+        else:
+            for job in write_jobs:
+                job()
 
         return AlbumMasterReport(
             title=self.title,

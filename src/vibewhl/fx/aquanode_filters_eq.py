@@ -131,15 +131,19 @@ def _estimate_f0_hz(
 def _fft_filter_gain_curve(
     x: np.ndarray, freqs_hz: np.ndarray, gains_lin: np.ndarray, sr: int
 ) -> np.ndarray:
-    """Apply an arbitrary frequency-response magnitude curve via real FFT."""
+    """Apply an arbitrary frequency-response magnitude curve via native float32 real FFT."""
+    from scipy import fft as sp_fft
+
     n = x.shape[1]
-    n_fft = 1 << math.ceil(math.log2(max(64, n)))
-    bin_freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr))
-    curve = np.interp(bin_freqs, freqs_hz, gains_lin)
-    out = np.zeros_like(x, dtype=np.float32)
+    n_fft = sp_fft.next_fast_len(max(64, n), real=True)
+    bin_freqs = sp_fft.rfftfreq(n_fft, d=1.0 / float(sr))
+    curve = np.interp(bin_freqs, freqs_hz, gains_lin).astype(np.float32)
+    x_f32 = np.asarray(x, dtype=np.float32)
+    out = np.empty_like(x_f32, dtype=np.float32)
     for ch in range(2):
-        spec = np.fft.rfft(x[ch].astype(np.float64), n=n_fft)
-        out[ch] = np.fft.irfft(spec * curve, n=n_fft)[:n].astype(np.float32)
+        spec = sp_fft.rfft(x_f32[ch], n=n_fft)
+        spec *= curve
+        out[ch] = sp_fft.irfft(spec, n=n_fft, overwrite_x=True)[:n]
     return out
 
 
@@ -762,26 +766,30 @@ class ResonanceSuppressor(_CallableFX):
             if (sc is not None and sc.num_samples > 0)
             else dry
         )
-        n_fft = 1 << math.ceil(math.log2(max(64, n)))
-        freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr))
+        from scipy import fft as sp_fft
+
+        n_fft = sp_fft.next_fast_len(max(64, n), real=True)
+        freqs = sp_fft.rfftfreq(n_fft, d=1.0 / float(sr))
         band_mask = (freqs >= self.min_hz) & (freqs <= self.max_hz)
-        thresh_lin = 10.0 ** (self.threshold_db / 20.0)
-        wet = np.zeros_like(dry, dtype=np.float32)
-        kernel = np.ones(15, dtype=np.float64) / 15.0
+        thresh_lin = np.float32(10.0 ** (self.threshold_db / 20.0))
+        depth_f32 = np.float32(self.depth)
+        wet = np.empty_like(dry, dtype=np.float32)
+        kernel = np.ones(15, dtype=np.float32) / np.float32(15.0)
         for ch in range(2):
-            spec = np.fft.rfft(dry[ch].astype(np.float64), n=n_fft)
-            key_spec = (
-                spec
-                if key_arr is dry
-                else np.fft.rfft(key_arr[ch].astype(np.float64), n=n_fft)
-            )
+            spec = sp_fft.rfft(dry[ch], n=n_fft)
+            key_spec = spec if key_arr is dry else sp_fft.rfft(key_arr[ch], n=n_fft)
             mag = np.abs(key_spec)
-            smooth = np.convolve(mag, kernel, mode="same") + 1e-9
+            smooth = np.convolve(mag, kernel, mode="same") + np.float32(1e-9)
             peak_ratio = mag / smooth
-            excess = np.maximum(0.0, peak_ratio - 1.6)
-            active = band_mask & (mag > thresh_lin * np.max(mag) * 0.05)
-            atten = np.where(active, 1.0 / (1.0 + self.depth * excess), 1.0)
-            wet[ch] = np.fft.irfft(spec * atten, n=n_fft)[:n].astype(np.float32)
+            excess = np.maximum(np.float32(0.0), peak_ratio - np.float32(1.6))
+            active = band_mask & (mag > thresh_lin * np.max(mag) * np.float32(0.05))
+            atten = np.where(
+                active,
+                np.float32(1.0) / (np.float32(1.0) + depth_f32 * excess),
+                np.float32(1.0),
+            )
+            spec *= atten
+            wet[ch] = sp_fft.irfft(spec, n=n_fft, overwrite_x=True)[:n]
         return _blend(dry, wet, self.mix)
 
 

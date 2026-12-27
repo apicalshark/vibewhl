@@ -8,8 +8,12 @@ import numpy as np
 from pedalboard import Distortion
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.dsp import _rms_float64, oversampled_process, validate_oversample
-from vibewhl.core.faust_util import acquire_faust_engine
+from vibewhl.core.dsp import (
+    _rms_float64,
+    oversampled_process,
+    sidechain_duck_stereo,
+    validate_oversample,
+)
 from vibewhl.core.params import Param
 from vibewhl.fx._pedalboard import run_pedalboard
 from vibewhl.fx.validation import (
@@ -19,24 +23,6 @@ from vibewhl.fx.validation import (
     validate_ratio,
     validate_time,
 )
-
-_FAUST_SIDECHAIN_DSP = """
-declare name "sidechain";
-import("stdfaust.lib");
-
-thresh = hslider("thresh", -24.0, -60.0, 0.0, 0.5);
-ratio  = hslider("ratio", 6.0, 1.0, 20.0, 0.1);
-att    = hslider("attack", 0.005, 0.0005, 0.2, 0.0005);
-rel    = hslider("release", 0.12, 0.01, 1.0, 0.005);
-
-// 4 inputs: target L/R (ch 0-1), trigger L/R (ch 2-3) -> 2 outputs: ducked target L/R
-process(tl, tr, kl, kr) = tl * g, tr * g
-with {
-    // Rectify BEFORE summing: a signed L+R key cancels completely on antiphase triggers.
-    key = 0.5 * (abs(kl) + abs(kr));
-    g = key : co.compression_gain_mono(ratio, thresh, att, rel);
-};
-"""
 
 
 def sidechain_duck(
@@ -61,7 +47,7 @@ def sidechain_duck(
         Param(min=10.0, max=1000.0, unit="ms", description="Ducking release time"),
     ] = 120.0,
 ) -> AudioBuffer:
-    """Duck `target` stereo audio using `trigger` stereo audio via a 4-in/2-out Faust DAG."""
+    """Duck `target` stereo audio using `trigger` stereo audio via a thread-safe 1-pole detector."""
     threshold_db = validate_db(
         "threshold_db", threshold_db, min_db=MIN_THRESHOLD_DB, max_db=MAX_THRESHOLD_DB
     )
@@ -75,41 +61,16 @@ def sidechain_duck(
     t_buf = target.pad_or_trim(n)
     k_buf = trigger.pad_or_trim(n)
 
-    params = {
-        "thresh": float(threshold_db),
-        "ratio": float(ratio),
-        "attack": float(attack_ms) / 1000.0,
-        "release": float(release_ms) / 1000.0,
-    }
-    with acquire_faust_engine(
-        _FAUST_SIDECHAIN_DSP,
+    out = sidechain_duck_stereo(
+        t_buf.data,
+        k_buf.data,
+        threshold_db=float(threshold_db),
+        ratio=float(ratio),
+        attack_ms=float(attack_ms),
+        release_ms=float(release_ms),
         sample_rate=SAMPLE_RATE,
-        block_size=512,
-        num_voices=0,
-        playback_names=("target", "trigger"),
-        processor_name="sidechain",
-    ) as pooled:
-        engine = pooled.engine
-        sc = pooled.processor
-        p_target = pooled.set_playback_data("target", t_buf.data)
-        p_trigger = pooled.set_playback_data("trigger", k_buf.data)
-
-        for desc in pooled.params_desc:
-            name = desc["name"]
-            for key, val in params.items():
-                if name.endswith(f"/{key}"):
-                    sc.set_parameter(name, val)
-
-        engine.load_graph(
-            [
-                (p_target, []),
-                (p_trigger, []),
-                (sc, ["target", "trigger"]),
-            ]
-        )
-        engine.render(n / float(SAMPLE_RATE))
-        out = engine.get_audio().astype(np.float32)
-    return AudioBuffer(out).pad_or_trim(n)
+    )
+    return AudioBuffer(out)
 
 
 def parallel_saturate(

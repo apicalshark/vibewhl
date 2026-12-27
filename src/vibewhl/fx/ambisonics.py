@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -287,6 +288,93 @@ def _nearest_hrir(
     return np.asarray(hrirs[idx], dtype=np.float64)
 
 
+_WOODWORTH_IR_LEN = 512
+
+
+@lru_cache(maxsize=1)
+def _octahedral_foa_decode_matrix() -> np.ndarray:
+    """Return static ``(6, 4)`` float64 FOA AmbiX (W, Y, Z, X) -> 6-speaker decode matrix.
+
+    Preserves exact 3D SN3D dipole factor ``3`` multiplied by 3D max-rE weight ``1/sqrt(3)``.
+    """
+    n_spk = len(_OCTAHEDRAL_SPEAKERS)
+    spk_scale = 1.0 / float(n_spk)
+    re_3d = 1.0 / math.sqrt(3.0)
+    dipole_gain = 3.0 * re_3d
+    mat = np.empty((n_spk, 4), dtype=np.float64)
+    for s_idx, (az_deg, el_deg) in enumerate(_OCTAHEDRAL_SPEAKERS):
+        az = -math.radians(az_deg)
+        el = math.radians(el_deg)
+        cos_el = math.cos(el)
+        mat[s_idx, 0] = spk_scale
+        mat[s_idx, 1] = spk_scale * dipole_gain * math.sin(az) * cos_el
+        mat[s_idx, 2] = spk_scale * dipole_gain * math.sin(el)
+        mat[s_idx, 3] = spk_scale * dipole_gain * math.cos(az) * cos_el
+    mat.setflags(write=False)
+    return mat
+
+
+@lru_cache(maxsize=16)
+def _cached_foa_binaural_filter_bank(
+    cache_key: tuple[str, int, int] | None,
+) -> np.ndarray:
+    """Build and cache precombined ``(4, 2, L)`` float32 FOA-to-binaural filter bank."""
+    decode_mat = _octahedral_foa_decode_matrix()
+    if cache_key is not None:
+        sofa_str, _mtime_ns, _size = cache_key
+        positions, hrirs = _load_sofa_hrir_table(sofa_str)
+        spk_hrirs = np.stack(
+            [
+                _nearest_hrir(positions, hrirs, -az_deg, el_deg)
+                for az_deg, el_deg in _OCTAHEDRAL_SPEAKERS
+            ],
+            axis=0,
+        )  # (6, 2, L)
+    else:
+        from vibewhl.fx.spatial import _apply_binaural_static
+
+        imp = np.zeros(_WOODWORTH_IR_LEN, dtype=np.float64)
+        imp[0] = 1.0
+        spk_hrirs = np.stack(
+            [
+                _apply_binaural_static(
+                    imp,
+                    azimuth_deg=float(az_deg),
+                    elevation_deg=float(el_deg),
+                    distance_m=1.0,
+                    head_radius_m=0.0875,
+                )
+                for az_deg, el_deg in _OCTAHEDRAL_SPEAKERS
+            ],
+            axis=0,
+        )  # (6, 2, L)
+
+    bank = np.ascontiguousarray(
+        np.einsum("sc,sel->cel", decode_mat, spk_hrirs), dtype=np.float32
+    )
+    bank.setflags(write=False)
+    return bank
+
+
+def _get_foa_binaural_filter_bank(
+    sofa_path: str | Path | None = None,
+) -> np.ndarray:
+    """Resolve stat-keyed LRU-cached ``(4, 2, L)`` float32 FOA binaural filter bank."""
+    if sofa_path is None:
+        return _cached_foa_binaural_filter_bank(None)
+    path = Path(sofa_path)
+    try:
+        st = path.stat()
+    except OSError as exc:
+        raise ParameterValidationError(
+            f"HRTF/SOFA file not found: {path}",
+            parameter="sofa_path",
+            value=str(path),
+        ) from exc
+    key = (str(path.resolve()), int(st.st_mtime_ns), int(st.st_size))
+    return _cached_foa_binaural_filter_bank(key)
+
+
 def decode_foa_binaural(
     buf: MultichannelBuffer,
     *,
@@ -305,62 +393,21 @@ def decode_foa_binaural(
     if n == 0:
         return AudioBuffer.silence(0)
 
-    # Decode FOA to 6 octahedral virtual speakers (mode-matching weights)
-    w_sig = src.data[0].astype(np.float64)
-    y_sig = src.data[1].astype(np.float64)
-    z_sig = src.data[2].astype(np.float64)
-    x_sig = src.data[3].astype(np.float64)
+    from scipy import signal
 
-    n_spk = len(_OCTAHEDRAL_SPEAKERS)
-    spk_scale = 1.0 / float(n_spk)
-    # Exact 3D SN3D dipole factor (2*l + 1 = 3 for l=1) * 3D max-rE (1/sqrt(3)) = sqrt(3)
-    re_3d = 1.0 / math.sqrt(3.0)
-    dipole_gain = 3.0 * re_3d
-    spk_signals: list[np.ndarray] = []
-    for az_deg, el_deg in _OCTAHEDRAL_SPEAKERS:
-        az = -math.radians(az_deg)
-        el = math.radians(el_deg)
-        cos_el = math.cos(el)
-        sig = spk_scale * (
-            w_sig
-            + dipole_gain
-            * (
-                math.sin(az) * cos_el * y_sig
-                + math.sin(el) * z_sig
-                + math.cos(az) * cos_el * x_sig
-            )
-        )
-        spk_signals.append(sig)
-
-    if sofa_path is not None:
-        from scipy import signal
-
-        positions, hrirs = _load_sofa_hrir_table(sofa_path)
-        acc = np.zeros((2, n), dtype=np.float64)
-        for (az_deg, el_deg), sig in zip(
-            _OCTAHEDRAL_SPEAKERS, spk_signals, strict=True
-        ):
-            # SOFA azimuth convention is CCW (+left)
-            hrir = _nearest_hrir(positions, hrirs, -az_deg, el_deg)
-            for ear in range(2):
-                conv = signal.fftconvolve(sig, hrir[ear], mode="full")[:n]
-                acc[ear] += conv
-        return AudioBuffer(acc.astype(np.float32))
-
-    # Deterministic Woodworth ITD/ILD binaural fallback reusing vibewhl.fx.spatial
-    from vibewhl.fx.spatial import _apply_binaural_static
-
-    acc = np.zeros((2, n), dtype=np.float64)
-    for (az_deg, el_deg), sig in zip(_OCTAHEDRAL_SPEAKERS, spk_signals, strict=True):
-        rendered = _apply_binaural_static(
-            sig,
-            azimuth_deg=float(az_deg),
-            elevation_deg=float(el_deg),
-            distance_m=1.0,
-            head_radius_m=0.0875,
-        )
-        acc += rendered
-    return AudioBuffer(acc.astype(np.float32))
+    bank = _get_foa_binaural_filter_bank(sofa_path)
+    acc = np.zeros((2, n), dtype=np.float32)
+    for ch in range(4):
+        sig_ch = src.data[ch]
+        if not np.any(sig_ch):
+            continue
+        for ear in range(2):
+            filt = bank[ch, ear]
+            if not np.any(filt):
+                continue
+            conv = signal.oaconvolve(sig_ch, filt, mode="full")[:n]
+            acc[ear] += np.asarray(conv, dtype=np.float32)
+    return AudioBuffer(acc)
 
 
 def _compute_2d_allrad_matrix(main_az_deg: list[float]) -> np.ndarray:

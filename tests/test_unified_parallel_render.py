@@ -528,13 +528,15 @@ def test_fx_dawdreamer_capability_classification_and_nested_cycles() -> None:
         "gated_reverb",
         "shimmer_reverb",
         "supermassive_reverb",
-        "sidechain_duck",
         "de_esser",
     ):
         assert FX_STAGE_REGISTRY[stage_name].requires_main_thread is True
 
+    # sidechain_duck uses thread-safe JIT 1-pole detector (no longer Faust)
+    assert FX_STAGE_REGISTRY["sidechain_duck"].requires_main_thread is False
+
     assert _fx_uses_dawdreamer(FXChain().studio_reverb())
-    assert _fx_uses_dawdreamer(FXChain().sidechain_duck())
+    assert not _fx_uses_dawdreamer(FXChain().sidechain_duck())
 
     # Nested FX containers propagate DawDreamer requirement
     faust_inner = FXChain().studio_reverb()

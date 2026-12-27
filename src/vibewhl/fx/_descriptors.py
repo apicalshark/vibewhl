@@ -355,7 +355,6 @@ _REQUIRES_MAIN_THREAD_STAGES: frozenset[str] = frozenset(
         "gated_reverb",
         "shimmer_reverb",
         "supermassive_reverb",
-        "sidechain_duck",
         "de_esser",
     }
 )

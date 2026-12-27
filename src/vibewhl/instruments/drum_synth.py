@@ -326,6 +326,8 @@ def _synth_drum_voice(
             sig[np.newaxis, :].astype(np.float32),
             lambda x: np.tanh(x * k) * inv_tanh_k,
             oversample=4,
+            frames_first=True,
+            chunk_size=65536,
         )[0].astype(np.float64)
 
     # Normalize with nominal per-voice headroom & scale by velocity + patch gain_db
@@ -749,7 +751,11 @@ class DrumSynth(ExpressiveInstrumentMixin):
             peak = float(np.max(np.abs(arr))) if arr.size else 0.0
             if peak > 0.8:
                 arr = oversampled_process(
-                    arr, _soft_knee_bus_ceiling, oversample=4, frames_first=True
+                    arr,
+                    _soft_knee_bus_ceiling,
+                    oversample=4,
+                    frames_first=True,
+                    chunk_size=65536,
                 ).astype(np.float32)
                 post_peak = float(np.max(np.abs(arr)))
                 if post_peak > 1.0:

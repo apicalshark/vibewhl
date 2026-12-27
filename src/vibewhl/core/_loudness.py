@@ -234,6 +234,170 @@ def measure_integrated_lufs_array(
     return val2 - 20.0 * float(np.log10(scale))
 
 
+def _bs1770_integrated_loudness_sequence_2d(
+    arrays: list[np.ndarray],
+    sample_rate: int,
+    *,
+    scale: float = 1.0,
+) -> float:
+    """Streaming ITU-R BS.1770-4 DeMan integrated loudness across a sequence of ``(C, N_i)`` arrays."""
+    from scipy import signal
+
+    if not arrays:
+        return float("-inf")
+    n_ch = int(arrays[0].shape[0])
+    n_orig = sum(int(a.shape[1]) for a in arrays)
+    sr_int = int(sample_rate)
+    min_frames = max(19200, int(np.ceil(0.4 * sr_int)))
+    n = max(n_orig, min_frames)
+
+    t_g = 0.4
+    step = 0.25
+    sr = float(sr_int)
+    t_sec = n / sr
+    num_blocks = int(np.round((t_sec - t_g) / (t_g * step))) + 1
+    if num_blocks <= 0:
+        return float("-inf")
+
+    if sr_int % 10 != 0:
+        concat = np.concatenate(arrays, axis=1)
+        if scale != 1.0:
+            concat = (concat.astype(np.float64) * scale).astype(np.float32)
+        return _bs1770_integrated_loudness_2d(concat, sr_int)
+
+    sos = _bs1770_deman_sos(sr_int)
+    inv_block = 1.0 / (t_g * sr)
+    hop = sr_int // 10
+    needed_hops = num_blocks + 3
+    hop_energy = np.zeros((n_ch, needed_hops), dtype=np.float64)
+    zi = np.zeros((sos.shape[0], n_ch, 2), dtype=np.float64)
+
+    hop_buf = np.empty((n_ch, hop), dtype=np.float64)
+    hop_fill = 0
+    hop_idx = 0
+    chunk_samples = max(hop, (65536 // hop) * hop)
+
+    def _feed_segment(seg64: np.ndarray) -> None:
+        nonlocal hop_fill, hop_idx, zi
+        pos = 0
+        seg_len = seg64.shape[1]
+        while pos < seg_len and hop_idx < needed_hops:
+            if hop_fill > 0:
+                take = min(hop - hop_fill, seg_len - pos)
+                hop_buf[:, hop_fill : hop_fill + take] = seg64[:, pos : pos + take]
+                hop_fill += take
+                pos += take
+                if hop_fill == hop:
+                    filt_h, zi = signal.sosfilt(sos, hop_buf, axis=1, zi=zi)
+                    hop_energy[:, hop_idx] = np.einsum("ci,ci->c", filt_h, filt_h)
+                    hop_idx += 1
+                    hop_fill = 0
+                continue
+
+            avail_hops = min((seg_len - pos) // hop, needed_hops - hop_idx)
+            if avail_hops > 0:
+                m_hops = min(avail_hops, chunk_samples // hop)
+                s1 = pos + m_hops * hop
+                filt, zi = signal.sosfilt(sos, seg64[:, pos:s1], axis=1, zi=zi)
+                hops_view = filt.reshape(n_ch, m_hops, hop)
+                hop_energy[:, hop_idx : hop_idx + m_hops] = np.einsum(
+                    "chi,chi->ch", hops_view, hops_view
+                )
+                hop_idx += m_hops
+                pos = s1
+            else:
+                rem = seg_len - pos
+                hop_buf[:, :rem] = seg64[:, pos:seg_len]
+                hop_fill = rem
+                pos = seg_len
+
+    for arr in arrays:
+        a_len = int(arr.shape[1])
+        if a_len == 0:
+            continue
+        p = 0
+        while p < a_len and hop_idx < needed_hops:
+            end = min(p + chunk_samples, a_len)
+            seg = np.asarray(arr[:, p:end], dtype=np.float64)
+            if scale != 1.0:
+                seg = seg * scale
+            seg = seg + ANTI_DENORMAL_OFFSET
+            _feed_segment(seg)
+            p = end
+
+    if n > n_orig and hop_idx < needed_hops:
+        pad_rem = n - n_orig
+        while pad_rem > 0 and hop_idx < needed_hops:
+            step_n = min(pad_rem, chunk_samples)
+            pad_seg = np.full((n_ch, step_n), ANTI_DENORMAL_OFFSET, dtype=np.float64)
+            _feed_segment(pad_seg)
+            pad_rem -= step_n
+
+    if hop_fill > 0 and hop_idx < needed_hops:
+        filt_tail, _ = signal.sosfilt(sos, hop_buf[:, :hop_fill], axis=1, zi=zi)
+        hop_energy[:, hop_idx] = np.einsum("ci,ci->c", filt_tail, filt_tail)
+
+    z = (
+        hop_energy[:, :num_blocks]
+        + hop_energy[:, 1 : num_blocks + 1]
+        + hop_energy[:, 2 : num_blocks + 2]
+        + hop_energy[:, 3 : num_blocks + 3]
+    ) * inv_block
+
+    gains = np.array([1.0, 1.0, 1.0, 1.41, 1.41][:n_ch], dtype=np.float64)[:, None]
+    z_weighted = z * gains
+    block_sum = np.sum(z_weighted, axis=0)
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        l_j = -0.691 + 10.0 * np.log10(block_sum)
+
+    abs_mask = l_j >= -70.0
+    if not np.any(abs_mask):
+        return float("-inf")
+
+    z_avg_abs = np.mean(z_weighted[:, abs_mask], axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        gamma_r = -0.691 + 10.0 * np.log10(float(np.sum(z_avg_abs))) - 10.0
+
+    rel_mask = (l_j > gamma_r) & (l_j > -70.0)
+    if not np.any(rel_mask):
+        return float("-inf")
+
+    z_avg_rel = np.mean(z_weighted[:, rel_mask], axis=1)
+    total = float(np.sum(z_avg_rel))
+    if total <= 0.0:
+        return float("-inf")
+    return float(-0.691 + 10.0 * np.log10(total))
+
+
+def measure_integrated_lufs_sequence(
+    arrays: list[np.ndarray] | tuple[np.ndarray, ...],
+    sample_rate: int = _DEFAULT_SAMPLE_RATE,
+) -> float:
+    """Measure ITU-R BS.1770-4 integrated LUFS across concatenated arrays without allocating a joined buffer."""
+    non_empty: list[np.ndarray] = []
+    peak = 0.0
+    for a in arrays:
+        arr = np.asarray(a)
+        if arr.ndim == 1:
+            arr = arr[np.newaxis, :]
+        if arr.size == 0 or arr.shape[1] == 0:
+            continue
+        non_empty.append(arr)
+        p = max(float(arr.max()), float(-arr.min()))
+        peak = max(peak, p)
+    if not non_empty or peak <= 1e-12:
+        return float("-inf")
+    val = _bs1770_integrated_loudness_sequence_2d(non_empty, sample_rate)
+    if np.isfinite(val):
+        return val
+    scale = 0.5 / peak
+    val2 = _bs1770_integrated_loudness_sequence_2d(non_empty, sample_rate, scale=scale)
+    if not np.isfinite(val2):
+        return val2
+    return val2 - 20.0 * float(np.log10(scale))
+
+
 _TRUE_PEAK_CHUNK_SAMPLES = 131_072
 
 

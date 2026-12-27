@@ -547,6 +547,7 @@ def _master_bus_with_true_peak(
     limiter_backend: Literal["brickwall", "maximizer"] = "brickwall",
     maximizer_character: Literal["transparent", "punchy", "modern"] = "transparent",
     require_8x_true_peak: bool = False,
+    metrics_out: dict[str, float] | None = None,
 ) -> tuple[AudioBuffer, float | None]:
     """Master `buf` and also return the final verified true peak in dBTP (or None for silence)."""
     from vibewhl.fx.chain import FXChain
@@ -1175,6 +1176,9 @@ def _master_bus_with_true_peak(
             warnings.warn(msg, UserWarning, stacklevel=warning_stacklevel)
     if require_8x_true_peak and not final_tp_is_8x:
         final_tp = measure_true_peak_dbtp(best_buf, oversample=8, quality="VHQ")
+    if metrics_out is not None:
+        metrics_out["lufs"] = float(best_lufs)
+        metrics_out["true_peak_dbtp"] = float(final_tp)
     return best_buf, float(final_tp)
 
 
@@ -1524,6 +1528,7 @@ def master_album(
     look: MasterLook | str | FXChain | None = None,
     delivery_preset: DeliveryPreset | str | None = None,
     tolerance_lufs: float = 0.5,
+    max_workers: int | None = None,
 ) -> AlbumMasterResult:
     """Master a sequence of album tracks with optional relative-loudness preservation and ReplayGain metadata.
 
@@ -1532,6 +1537,12 @@ def master_album(
     anchoring the album average to ``target_lufs`` and enforcing ``ceiling_dbtp``
     via the ADR 0003 8x VHQ true-peak brickwall limiter.
     """
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vibewhl.core._loudness import measure_integrated_lufs_sequence
+    from vibewhl.core.faust_util import object_uses_dawdreamer
+
     if not tracks:
         raise ParameterValidationError(
             "master_album() requires at least one AudioBuffer track",
@@ -1555,7 +1566,21 @@ def master_album(
             value=max_relative_spread_db,
         )
 
-    pre_lufs: list[float] = [float(_measure_integrated_lufs(t)) for t in tracks]
+    n_tracks = len(tracks)
+    default_cap = min(os.cpu_count() or 1, 4)
+    workers = (
+        max(1, int(max_workers)) if max_workers is not None else max(1, default_cap)
+    )
+    eff_workers = min(workers, n_tracks)
+
+    if eff_workers > 1 and n_tracks > 1:
+        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+            pre_lufs: list[float] = list(
+                pool.map(lambda t: float(_measure_integrated_lufs(t)), tracks)
+            )
+    else:
+        pre_lufs = [float(_measure_integrated_lufs(t)) for t in tracks]
+
     weighted_terms = [
         (float(t.num_samples), 10.0 ** (v / 10.0))
         for t, v in zip(tracks, pre_lufs, strict=True)
@@ -1569,22 +1594,25 @@ def master_album(
     else:
         album_pre_lufs = eff_target
 
-    mastered_tracks: list[AudioBuffer] = []
-    post_lufs: list[float] = []
-    post_peaks_dbtp: list[float] = []
-    applied_gains: list[float] = []
-    rg_track_gains: list[str] = []
-    rg_track_peaks: list[str] = []
-
-    for buf, raw_lufs in zip(tracks, pre_lufs, strict=True):
+    def _master_one(
+        item: tuple[AudioBuffer, float],
+    ) -> tuple[AudioBuffer, float, float, float, str, str, float]:
+        buf, raw_lufs = item
         if not np.isfinite(raw_lufs) or buf.num_samples == 0:
-            mastered_tracks.append(buf)
-            post_lufs.append(float("-inf"))
-            post_peaks_dbtp.append(float("-inf"))
-            applied_gains.append(0.0)
-            rg_track_gains.append("+0.00 dB")
-            rg_track_peaks.append(_format_rg_peak(buf))
-            continue
+            lin_pk = (
+                max(float(buf.data.max()), float(-buf.data.min()))
+                if buf.num_samples > 0
+                else 0.0
+            )
+            return (
+                buf,
+                float("-inf"),
+                float("-inf"),
+                0.0,
+                "+0.00 dB",
+                f"{lin_pk:.6f}",
+                lin_pk,
+            )
 
         if preserve_relative_loudness:
             offset_db = float(raw_lufs - album_pre_lufs)
@@ -1595,27 +1623,66 @@ def master_album(
         else:
             track_target = eff_target
 
-        m_buf = master_bus(
+        metrics: dict[str, float] = {}
+        m_buf, m_tp_opt = _master_bus_with_true_peak(
             buf,
             target_lufs=track_target,
             ceiling_dbtp=eff_ceiling,
             tolerance_lufs=eff_tol,
             look=look,
+            require_8x_true_peak=True,
+            metrics_out=metrics,
         )
-        m_lufs = float(_measure_integrated_lufs(m_buf))
-        m_tp = float(measure_true_peak_dbtp(m_buf, oversample=8, quality="VHQ"))
-        mastered_tracks.append(m_buf)
-        post_lufs.append(m_lufs)
-        post_peaks_dbtp.append(m_tp)
-        applied_gains.append(float(m_lufs - raw_lufs) if np.isfinite(m_lufs) else 0.0)
-        rg_track_gains.append(_format_rg_gain(m_lufs))
-        rg_track_peaks.append(_format_rg_peak(m_buf))
+        m_lufs = (
+            float(metrics["lufs"])
+            if "lufs" in metrics
+            else float(_measure_integrated_lufs(m_buf))
+        )
+        m_tp = (
+            float(m_tp_opt)
+            if m_tp_opt is not None
+            else float(measure_true_peak_dbtp(m_buf, oversample=8, quality="VHQ"))
+        )
+        lin_pk = (
+            max(float(m_buf.data.max()), float(-m_buf.data.min()))
+            if m_buf.num_samples > 0
+            else 0.0
+        )
+        return (
+            m_buf,
+            m_lufs,
+            m_tp,
+            float(m_lufs - raw_lufs) if np.isfinite(m_lufs) else 0.0,
+            _format_rg_gain(m_lufs),
+            f"{lin_pk:.6f}",
+            lin_pk,
+        )
+
+    can_parallel_master = (
+        eff_workers > 1
+        and n_tracks > 1
+        and not (look is not None and object_uses_dawdreamer(look))
+    )
+    items = list(zip(tracks, pre_lufs, strict=True))
+    if can_parallel_master:
+        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+            results = list(pool.map(_master_one, items))
+    else:
+        results = [_master_one(it) for it in items]
+
+    mastered_tracks = [r[0] for r in results]
+    post_lufs = [r[1] for r in results]
+    post_peaks_dbtp = [r[2] for r in results]
+    applied_gains = [r[3] for r in results]
+    rg_track_gains = [r[4] for r in results]
+    rg_track_peaks = [r[5] for r in results]
+    track_lin_peaks = [r[6] for r in results]
 
     non_empty = [t.data for t in mastered_tracks if t.num_samples > 0]
     if non_empty:
-        concat_buf = AudioBuffer(np.concatenate(non_empty, axis=1))
-        album_lufs = float(_measure_integrated_lufs(concat_buf))
-        album_lin_peak = float(np.max(np.abs(concat_buf.data)))
+        sr = int(mastered_tracks[0].sample_rate)
+        album_lufs = float(measure_integrated_lufs_sequence(non_empty, sample_rate=sr))
+        album_lin_peak = max(track_lin_peaks) if track_lin_peaks else 0.0
     else:
         album_lufs = float("-inf")
         album_lin_peak = 0.0

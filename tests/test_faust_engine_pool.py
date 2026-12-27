@@ -171,13 +171,13 @@ def test_consecutive_sidechain_duck_hits_cache_and_matches_cold(
     k2 = AudioBuffer(k2_arr)
 
     _ = sidechain_duck(t1, k1, threshold_db=-20.0, ratio=8.0)
-    assert compile_calls == 1
+    assert compile_calls == 0, "sidechain_duck should use thread-safe JIT, not Faust"
 
     warm = sidechain_duck(
         t2, k2, threshold_db=-28.0, ratio=4.0, attack_ms=8.0, release_ms=90.0
     )
-    assert compile_calls == 1, "Warm sidechain_duck should reuse compiled engine"
-    assert get_faust_engine_pool_stats()["hits"] == 1
+    assert compile_calls == 0
+    assert get_faust_engine_pool_stats()["hits"] == 0
 
     clear_faust_engine_pool()
     cold = sidechain_duck(

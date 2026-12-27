@@ -113,6 +113,7 @@ vibewhl/
 │   │   ├── _chain_protocol.py      # Structural protocol for FX chain metadata
 │   │   ├── _dag.py                 # Cycle-detecting topological sort for mixer/modulation DAGs
 │   │   ├── _denormal.py            # Subnormal flush & anti-denormal safety helpers
+│   │   ├── _hpss.py                # Shared 2x-decimated float32 HPSS & JIT 1D sliding median helpers
 │   │   ├── _loudness.py            # Loudness measurement (`measure_integrated_lufs_array`, `measure_true_peak_dbtp`) & ITU-R BS.1770 helpers
 │   │   ├── _m4a.py                 # Optional host ffmpeg M4A encoding/validation helpers (ADR 0012)
 │   │   ├── _midi_helpers.py        # Shared MIDI FX leaf helpers (`bjorklund_pattern`, `clamp_pitch`, `clamp_velocity`, `resolve_key`, callable processor mixins)

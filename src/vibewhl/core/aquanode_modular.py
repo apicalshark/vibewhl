@@ -312,6 +312,24 @@ class RandomSweep:
         self.bipolar: bool = bool(bipolar)
         self.seed: int = int(seed)
         self.sample_rate: int = _validate_sample_rate(sample_rate, owner="RandomSweep")
+        self._knot_seed: int = self.seed
+        self._knot_rng: np.random.Generator = np.random.default_rng(self.seed)
+        self._knots: np.ndarray = np.empty(0, dtype=np.float64)
+
+    def _ensure_knots(self, num_knots: int) -> np.ndarray:
+        """Incrementally grow the deterministic random knot table in O(N) total work."""
+        if self._knot_seed != self.seed:
+            self._knot_seed = self.seed
+            self._knot_rng = np.random.default_rng(self.seed)
+            self._knots = np.empty(0, dtype=np.float64)
+        cur_len = self._knots.size
+        if num_knots > cur_len:
+            target_len = max(num_knots, cur_len * 2 if cur_len > 0 else num_knots)
+            extra = self._knot_rng.uniform(-1.0, 1.0, size=target_len - cur_len)
+            self._knots = (
+                extra if cur_len == 0 else np.concatenate((self._knots, extra))
+            )
+        return self._knots
 
     def generate(self, num_samples: int, *, start_sample: int = 0) -> np.ndarray:
         """Evaluate ``num_samples`` of smooth deterministic random CV."""
@@ -321,8 +339,7 @@ class RandomSweep:
         total_span = n + max(0, int(start_sample))
         step_samples = max(1.0, float(self.sample_rate) / self.rate_hz)
         num_knots = math.ceil(total_span / step_samples) + 3
-        rng = np.random.default_rng(self.seed)
-        knots = rng.uniform(-1.0, 1.0, size=num_knots)
+        knots = self._ensure_knots(num_knots)
         pos = (np.arange(n, dtype=np.float64) + float(start_sample)) / step_samples
         i0 = np.floor(pos).astype(np.int64)
         i1 = np.minimum(i0 + 1, num_knots - 1)
@@ -806,20 +823,40 @@ class PitchQuantizer:
             sorted({(self.root + iv) % 12 for iv in _SCALE_INTERVALS[sc]}),
             dtype=np.float64,
         )
+        self._candidates: np.ndarray = np.concatenate(
+            [self._pcs - 12.0, self._pcs, self._pcs + 12.0]
+        )
+        self._midpoints: np.ndarray = 0.5 * (
+            self._candidates[:-1] + self._candidates[1:]
+        )
 
     def process(self, cv: np.ndarray) -> np.ndarray:
         """Quantize pitch CV values to nearest scale tone."""
-        arr = np.asarray(cv, dtype=np.float64)
-        semitones = arr * 12.0 if self.volts_per_octave else arr
-        octaves = np.floor(semitones / 12.0)
-        rem = semitones - octaves * 12.0
-        # Build candidate offsets across adjacent octaves to handle wraparound cleanly
-        candidates = np.concatenate([self._pcs - 12.0, self._pcs, self._pcs + 12.0])
-        diffs = np.abs(rem[..., np.newaxis] - candidates)
-        best_idx = np.argmin(diffs, axis=-1)
-        quant_semi = octaves * 12.0 + candidates[best_idx]
-        res = quant_semi / 12.0 if self.volts_per_octave else quant_semi
-        return res.astype(np.float32)
+        arr_in = np.asarray(cv)
+        orig_shape = arr_in.shape
+        n_total = arr_in.size
+        if n_total == 0:
+            return np.empty(orig_shape, dtype=np.float32)
+
+        flat_in = arr_in.reshape(-1)
+        out = np.empty(n_total, dtype=np.float32)
+        chunk_size = 65536
+        candidates = self._candidates
+        midpoints = self._midpoints
+        v_per_oct = self.volts_per_octave
+
+        for start in range(0, n_total, chunk_size):
+            end = min(start + chunk_size, n_total)
+            chunk = np.asarray(flat_in[start:end], dtype=np.float64)
+            semitones = chunk * 12.0 if v_per_oct else chunk
+            octaves = np.floor(semitones / 12.0)
+            rem = semitones - octaves * 12.0
+            best_idx = np.searchsorted(midpoints, rem, side="left")
+            quant_semi = octaves * 12.0 + candidates[best_idx]
+            if v_per_oct:
+                quant_semi = quant_semi / 12.0
+            out[start:end] = quant_semi.astype(np.float32)
+        return out.reshape(orig_shape)
 
     def evaluate(self, timeline: Any, num_samples: int, **kwargs: Any) -> np.ndarray:
         """Evaluate as a :class:`~vibewhl.core.modulation.ModulationGraph` modulator."""
@@ -1128,6 +1165,27 @@ def register_modular_processor(
     return processor
 
 
+def _eval_cv_block_instance(
+    block: Any,
+    inputs: Mapping[str, Any],
+    block_size: int,
+    pos: int,
+) -> np.ndarray:
+    """Evaluate a pre-instantiated CV block for one modular render block."""
+    if isinstance(block, (SkewLFO, DrawLFO, RandomSweep)):
+        return block.generate(block_size, start_sample=pos)
+    if isinstance(block, (DXEnvelope, DXPitchEG, AnalogEG, CurveCV)):
+        return block.generate(block_size)
+    if isinstance(block, (SlewLimiter, PitchQuantizer)):
+        cv_in = inputs.get("in", np.zeros(block_size, dtype=np.float32))
+        return block.process(cv_in)
+    if isinstance(block, SampleAndHold):
+        cv_in = inputs.get("in")
+        trig_in = inputs.get("trig")
+        return block.process(cv_in, num_samples=block_size, trigger=trig_in)
+    return np.zeros(block_size, dtype=np.float32)
+
+
 def _cv_block_node_processor(
     inputs: Mapping[str, Any],
     block_size: int,
@@ -1141,18 +1199,7 @@ def _cv_block_node_processor(
     if not isinstance(block_data, Mapping):
         return np.zeros(block_size, dtype=np.float32)
     block = _deserialize_local_cv(block_data)
-    if isinstance(block, (SkewLFO, DrawLFO, RandomSweep)):
-        return block.generate(block_size, start_sample=pos)
-    if isinstance(block, (DXEnvelope, DXPitchEG, AnalogEG, CurveCV)):
-        return block.generate(block_size)
-    if isinstance(block, (SlewLimiter, PitchQuantizer)):
-        cv_in = inputs.get("in", np.zeros(block_size, dtype=np.float32))
-        return block.process(cv_in)
-    if isinstance(block, SampleAndHold):
-        cv_in = inputs.get("in")
-        trig_in = inputs.get("trig")
-        return block.process(cv_in, num_samples=block_size, trigger=trig_in)
-    return np.zeros(block_size, dtype=np.float32)
+    return _eval_cv_block_instance(block, inputs, block_size, pos)
 
 
 def _gain_cv_processor(
@@ -1223,6 +1270,62 @@ class ModularCable:
             )
 
 
+def _feedback_stabilizer_1d_kernel(
+    arr: np.ndarray,
+    r: float,
+    ceiling: float,
+    x_prev: float,
+    y_prev: float,
+) -> tuple[np.ndarray, float, float]:
+    n = arr.shape[0]
+    out = np.empty(n, dtype=np.float32)
+    inv_ceil = 1.0 / ceiling
+    xp = x_prev
+    yp = y_prev
+    for i in range(n):
+        x = float(arr[i])
+        y = x - xp + r * yp
+        xp = x
+        yp = y
+        out[i] = math.tanh(y * inv_ceil) * ceiling
+    return out, xp, yp
+
+
+def _feedback_stabilizer_2d_kernel(
+    arr: np.ndarray,
+    r: float,
+    ceiling: float,
+    x_prev: np.ndarray,
+    y_prev: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    ch = arr.shape[0]
+    n = arr.shape[1]
+    out = np.empty((ch, n), dtype=np.float32)
+    xp_out = np.empty(ch, dtype=np.float64)
+    yp_out = np.empty(ch, dtype=np.float64)
+    inv_ceil = 1.0 / ceiling
+    for c in range(ch):
+        xp = float(x_prev[c])
+        yp = float(y_prev[c])
+        for i in range(n):
+            x = float(arr[c, i])
+            y = x - xp + r * yp
+            xp = x
+            yp = y
+            out[c, i] = math.tanh(y * inv_ceil) * ceiling
+        xp_out[c] = xp
+        yp_out[c] = yp
+    return out, xp_out, yp_out
+
+
+def _ensure_finite_f32(arr: np.ndarray) -> np.ndarray:
+    """Return float32 array, skipping nan_to_num copy when all samples are finite."""
+    a = np.asarray(arr, dtype=np.float32)
+    if not np.all(np.isfinite(a)):
+        return np.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0)
+    return a
+
+
 class _FeedbackStabilizer:
     """1-pole DC-blocker + soft tanh limiter for feedback-loop cables."""
 
@@ -1233,37 +1336,45 @@ class _FeedbackStabilizer:
         self._y_prev: np.ndarray | None = None
 
     def process(self, sig: np.ndarray) -> np.ndarray:
-        from scipy.signal import lfilter
+        from vibewhl.core.dsp import _get_jit_kernel
 
-        arr = np.nan_to_num(
-            np.asarray(sig, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0
-        )
+        arr = np.asarray(sig, dtype=np.float64)
         if arr.size == 0:
             return arr.astype(np.float32)
-
-        b = np.array([1.0, -1.0], dtype=np.float64)
-        a = np.array([1.0, -self.r], dtype=np.float64)
-        inv_ceil = 1.0 / self.ceiling
+        if not np.all(np.isfinite(arr)):
+            arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
 
         if arr.ndim == 1:
             x_prev = 0.0 if self._x_prev is None else float(self._x_prev[0])
             y_prev = 0.0 if self._y_prev is None else float(self._y_prev[0])
-            zi = np.array([self.r * y_prev - x_prev], dtype=np.float64)
-            y, _ = lfilter(b, a, arr, zi=zi)
-            self._x_prev = np.array([float(arr[-1])], dtype=np.float64)
-            self._y_prev = np.array([float(y[-1])], dtype=np.float64)
-            return (np.tanh(y * inv_ceil) * self.ceiling).astype(np.float32)
+            kernel_1d = _get_jit_kernel(_feedback_stabilizer_1d_kernel)
+            out, xp, yp = kernel_1d(
+                np.ascontiguousarray(arr, dtype=np.float64),
+                self.r,
+                self.ceiling,
+                x_prev,
+                y_prev,
+            )
+            self._x_prev = np.array([float(xp)], dtype=np.float64)
+            self._y_prev = np.array([float(yp)], dtype=np.float64)
+            return np.asarray(out, dtype=np.float32)
 
         ch, _n = arr.shape
         if self._x_prev is None or self._x_prev.size != ch:
             self._x_prev = np.zeros(ch, dtype=np.float64)
             self._y_prev = np.zeros(ch, dtype=np.float64)
         assert self._y_prev is not None
-        zi = (self.r * self._y_prev - self._x_prev)[:, np.newaxis]
-        y, _ = lfilter(b, a, arr, axis=1, zi=zi)
-        self._x_prev = arr[:, -1].copy()
-        self._y_prev = y[:, -1].copy()
-        return (np.tanh(y * inv_ceil) * self.ceiling).astype(np.float32)
+        kernel_2d = _get_jit_kernel(_feedback_stabilizer_2d_kernel)
+        out, xp_arr, yp_arr = kernel_2d(
+            np.ascontiguousarray(arr, dtype=np.float64),
+            self.r,
+            self.ceiling,
+            self._x_prev,
+            self._y_prev,
+        )
+        self._x_prev = np.asarray(xp_arr, dtype=np.float64)
+        self._y_prev = np.asarray(yp_arr, dtype=np.float64)
+        return np.asarray(out, dtype=np.float32)
 
 
 class AquanodeModularPatch:
@@ -1448,19 +1559,32 @@ class AquanodeModularPatch:
         stabilizers: dict[int, _FeedbackStabilizer] = {
             idx: _FeedbackStabilizer() for idx in feedback_indices
         }
+        # Per-render compiled CV block session: instantiate each cv_block once per process() call
+        compiled_cv_blocks: dict[str, Any] = {}
+        for nid in order:
+            node = self._nodes[nid]
+            if node.processor is _cv_block_node_processor:
+                block_data = node.params.get("block")
+                if isinstance(block_data, Mapping):
+                    compiled_cv_blocks[nid] = _deserialize_local_cv(block_data)
+
         prev_block: dict[str, Any] = {}
-        full_audio_cv: dict[str, list[np.ndarray]] = {
-            nid: [] for nid in order if self._nodes[nid].signal_kind in ("audio", "cv")
-        }
-        midi_outputs: dict[str, list[NoteEvent]] = {
-            nid: [] for nid in order if self._nodes[nid].signal_kind == "midi"
-        }
+        outputs: dict[str, Any] = {}
+        for nid in order:
+            kind = self._nodes[nid].signal_kind
+            if kind == "audio":
+                outputs[nid] = np.empty((2, total), dtype=np.float32)
+            elif kind == "cv":
+                outputs[nid] = np.empty(total, dtype=np.float32)
+            else:
+                outputs[nid] = []
 
         base_midi = list(midi_notes or ())
         bs = self.block_size
         pos = 0
         while pos < total:
             cur_bs = min(bs, total - pos)
+            end_pos = pos + cur_bs
             cur_block: dict[str, Any] = {}
             for nid in order:
                 node = self._nodes[nid]
@@ -1515,49 +1639,38 @@ class AquanodeModularPatch:
                 if node.signal_kind == "midi" and "in" not in inputs:
                     inputs["in"] = base_midi
 
-                res = node.processor(
-                    inputs,
-                    cur_bs,
-                    pos,
-                    self.sample_rate,
-                    node.params,
-                )
-                if node.signal_kind == "audio":
-                    arr = np.nan_to_num(
-                        np.asarray(res, dtype=np.float32),
-                        nan=0.0,
-                        posinf=0.0,
-                        neginf=0.0,
+                compiled_blk = compiled_cv_blocks.get(nid)
+                if compiled_blk is not None:
+                    res = _eval_cv_block_instance(compiled_blk, inputs, cur_bs, pos)
+                else:
+                    res = node.processor(
+                        inputs,
+                        cur_bs,
+                        pos,
+                        self.sample_rate,
+                        node.params,
                     )
+                if node.signal_kind == "audio":
+                    arr = _ensure_finite_f32(res)
                     if arr.ndim == 1:
                         arr = np.vstack([arr, arr])
-                    cur_block[nid] = arr[:, :cur_bs]
-                    full_audio_cv[nid].append(cur_block[nid])
+                    blk_view = arr[:, :cur_bs]
+                    outputs[nid][:, pos:end_pos] = blk_view
+                    cur_block[nid] = outputs[nid][:, pos:end_pos]
                 elif node.signal_kind == "cv":
-                    arr = np.nan_to_num(
-                        np.asarray(res, dtype=np.float32).reshape(-1),
-                        nan=0.0,
-                        posinf=0.0,
-                        neginf=0.0,
+                    arr = _ensure_finite_f32(
+                        np.asarray(res, dtype=np.float32).reshape(-1)
                     )
-                    cur_block[nid] = arr[:cur_bs]
-                    full_audio_cv[nid].append(cur_block[nid])
+                    blk_view = arr[:cur_bs]
+                    outputs[nid][pos:end_pos] = blk_view
+                    cur_block[nid] = outputs[nid][pos:end_pos]
                 else:
                     cur_block[nid] = list(res) if res is not None else []
                     if pos == 0:
-                        midi_outputs[nid] = list(cur_block[nid])
+                        outputs[nid] = list(cur_block[nid])
             prev_block = cur_block
-            pos += cur_bs
+            pos = end_pos
 
-        outputs: dict[str, Any] = {}
-        for nid in order:
-            kind = self._nodes[nid].signal_kind
-            if kind == "audio":
-                outputs[nid] = np.concatenate(full_audio_cv[nid], axis=1)
-            elif kind == "cv":
-                outputs[nid] = np.concatenate(full_audio_cv[nid], axis=0)
-            else:
-                outputs[nid] = midi_outputs[nid]
         return outputs
 
     def render(
