@@ -466,9 +466,15 @@ def _transcribe_drums(
     # Use 75% overlap (hop >= n_fft // 4) to avoid 8x+ oversampled HPSS median filtering.
     ana_hop = max(n_fft // 4, scaled_hop)
 
-    # Spectrogram-domain HPSS avoids ISTFT + re-STFT round-trips.
-    stft_mag = np.abs(librosa.stft(y_ana, n_fft=n_fft, hop_length=ana_hop))
-    _, s_perc = librosa.decompose.hpss(stft_mag)
+    # Spectrogram-domain decimated float32 HPSS avoids ISTFT + re-STFT round-trips.
+    from vibewhl.core._hpss import hpss_spectrogram_f32
+
+    stft_mag = np.abs(
+        librosa.stft(
+            y_ana.astype(np.float32, copy=False), n_fft=n_fft, hop_length=ana_hop
+        )
+    ).astype(np.float32, copy=False)
+    _, s_perc = hpss_spectrogram_f32(stft_mag)
     s_use = s_perc if float(np.sqrt(np.mean(s_perc**2))) > _SILENCE_RMS else stft_mag
     mel_s = librosa.feature.melspectrogram(S=s_use**2, sr=sr_ana)
     onset_env = librosa.onset.onset_strength(
@@ -544,12 +550,29 @@ def _transcribe_harmony(
 
     import librosa
 
-    n_fft = 2048 if mono.size >= 2048 else 1024
+    from vibewhl.core._hpss import hpss_spectrogram_f32
+
+    eff_total_sec = (
+        float(total_sec) if total_sec is not None else mono.size / float(sample_rate)
+    )
+    y_ana, sr_ana = _resample_for_analysis(mono, int(sample_rate))
+    if y_ana.size < 1024:
+        return []
+    scaled_hop = (
+        max(64, round(int(hop_length) * (float(sr_ana) / float(sample_rate))))
+        if sr_ana != int(sample_rate)
+        else int(hop_length)
+    )
+    n_fft = 2048 if y_ana.size >= 2048 else 1024
     # Use 75% overlap (hop >= n_fft // 4) to avoid 8x+ oversampled HPSS median filtering.
-    eff_hop = max(int(hop_length), n_fft // 4)
-    # Spectrogram-domain HPSS avoids ISTFT + re-STFT round-trips.
-    stft_mag = np.abs(librosa.stft(mono, n_fft=n_fft, hop_length=eff_hop))
-    s_harm, _ = librosa.decompose.hpss(stft_mag)
+    eff_hop = max(scaled_hop, n_fft // 4)
+    # Spectrogram-domain decimated float32 HPSS avoids ISTFT + re-STFT round-trips.
+    stft_mag = np.abs(
+        librosa.stft(
+            y_ana.astype(np.float32, copy=False), n_fft=n_fft, hop_length=eff_hop
+        )
+    ).astype(np.float32, copy=False)
+    s_harm, _ = hpss_spectrogram_f32(stft_mag)
     rms = librosa.feature.rms(S=s_harm, frame_length=n_fft, hop_length=eff_hop)[0]
     if (
         rms.size == 0
@@ -558,7 +581,7 @@ def _transcribe_harmony(
         return []
 
     chroma = librosa.feature.chroma_stft(
-        S=s_harm**2, sr=sample_rate, n_fft=n_fft, hop_length=eff_hop
+        S=s_harm**2, sr=sr_ana, n_fft=n_fft, hop_length=eff_hop
     )
     n_frames = chroma.shape[1]
     if n_frames == 0:
@@ -572,12 +595,9 @@ def _transcribe_harmony(
         return []
 
     frame_times = librosa.frames_to_time(
-        np.arange(n_frames), sr=sample_rate, hop_length=eff_hop
+        np.arange(n_frames), sr=sr_ana, hop_length=eff_hop
     )
     frame_beats = tl.seconds_to_beats_array(frame_times)
-    eff_total_sec = (
-        float(total_sec) if total_sec is not None else mono.size / float(sample_rate)
-    )
     total_beats = tl.seconds_to_beats(eff_total_sec)
     if total_beats <= 0.0:
         return []
@@ -1035,26 +1055,33 @@ def extract_chords_from_audio(
 
     import librosa
 
-    hop_length = 512
-    try:
-        y_harm = librosa.effects.harmonic(y)
-    except (ValueError, RuntimeError):
-        y_harm = y
+    from vibewhl.core._hpss import hpss_spectrogram_f32
 
-    chroma = _compute_safe_chroma(y_harm, sample_rate=ana_sr, hop_length=hop_length)
+    hop_length = 512
+    n_fft = min(4096, max(512, 1 << (int(y.size) - 1).bit_length()))
+    y_f32 = y.astype(np.float32, copy=False)
+    y_in = np.pad(y_f32, (0, n_fft - y_f32.size)) if y_f32.size < n_fft else y_f32
+    stft_mag = np.abs(librosa.stft(y_in, n_fft=n_fft, hop_length=hop_length)).astype(
+        np.float32, copy=False
+    )
+    s_harm, _ = hpss_spectrogram_f32(stft_mag)
+    if float(np.sqrt(np.mean(s_harm.astype(np.float64) ** 2))) <= _SILENCE_RMS:
+        s_harm = stft_mag
+
+    chroma = librosa.feature.chroma_stft(
+        S=s_harm**2, sr=ana_sr, n_fft=n_fft, hop_length=hop_length
+    )
     n_frames = chroma.shape[1]
     if n_frames == 0:
         return build_chord_lane()
 
     # Low-frequency bass chroma (< 260 Hz) for slash-bass detection
-    n_fft = min(4096, max(512, 1 << (int(y_harm.size) - 1).bit_length()))
-    stft_mag = np.abs(librosa.stft(y_harm, n_fft=n_fft, hop_length=hop_length))
     freqs = librosa.fft_frequencies(sr=ana_sr, n_fft=n_fft)
     bass_mask = (freqs >= 35.0) & (freqs <= 260.0)
-    bass_chroma = np.zeros((12, stft_mag.shape[1]), dtype=np.float64)
+    bass_chroma = np.zeros((12, s_harm.shape[1]), dtype=np.float64)
     if np.any(bass_mask):
         bass_freqs = freqs[bass_mask]
-        bass_mags = stft_mag[bass_mask, :]
+        bass_mags = s_harm[bass_mask, :]
         midi_bins = np.round(
             69.0 + 12.0 * np.log2(np.maximum(bass_freqs, 1.0) / 440.0)
         ).astype(int)
@@ -1069,10 +1096,8 @@ def extract_chords_from_audio(
         chroma = chroma[:, :m]
         n_frames = m
 
-    # Frame RMS energy for silence gating
-    rms = librosa.feature.rms(
-        y=y_harm, frame_length=min(2048, y_harm.size), hop_length=hop_length
-    )[0]
+    # Frame RMS energy for silence gating directly from harmonic spectrogram
+    rms = librosa.feature.rms(S=s_harm, frame_length=n_fft, hop_length=hop_length)[0]
     if rms.size != n_frames:
         m = min(rms.size, n_frames)
         rms = rms[:m]

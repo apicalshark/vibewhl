@@ -23,6 +23,7 @@ from vibewhl.assembly._render_plan import RenderPlan
 from vibewhl.assembly._session_bounce import _SessionBounceMixin
 from vibewhl.assembly._session_buses import _SessionBusesMixin
 from vibewhl.assembly._session_export import _SessionExportMixin
+from vibewhl.assembly._session_folders import _SessionFoldersMixin
 from vibewhl.assembly._session_freeze import _SessionFreezeMixin
 from vibewhl.assembly._session_inspect import _SessionInspectMixin
 from vibewhl.assembly._session_inspect_views import _SessionInspectViewsMixin
@@ -31,6 +32,7 @@ from vibewhl.assembly._session_mod_routes import _SessionModRoutesMixin
 from vibewhl.assembly._session_models import (
     _DEFAULT_MASTER_BUS,
     Bus,
+    FolderTrack,
     MixLinkGroup,
     MixVariant,
     ModulationRoute,
@@ -67,11 +69,13 @@ from vibewhl.assembly._session_render import _SessionRenderMixin
 from vibewhl.assembly._session_ripple import _SessionRippleMixin
 from vibewhl.assembly._session_routing import _SessionRoutingMixin
 from vibewhl.assembly._session_snapshots import MixSnapshot, _SessionSnapshotMixin
+from vibewhl.assembly._session_spatial import _SessionSpatialMixin
 from vibewhl.assembly._session_strips import _SessionStripsMixin
 from vibewhl.assembly._session_targets import _SessionTargetsMixin
 from vibewhl.assembly._session_tracks import _SessionTracksMixin
 from vibewhl.assembly._session_validation import _SessionValidationMixin
 from vibewhl.core.buffer import PanLaw, validate_pan_law
+from vibewhl.core.errors import VibewhlDeprecationWarning
 from vibewhl.core.playlist import Playlist
 from vibewhl.core.timeline import Timeline
 from vibewhl.core.validation import ValidationIssue, ValidationReport
@@ -82,7 +86,7 @@ from vibewhl.theory.meter import MeterMap
 if TYPE_CHECKING:
     from vibewhl.instruments._tuning import TuningProtocol
 
-_DEPRECATED_SESSION_ALIASES: frozenset[str] = frozenset({"modulate"})
+_DEPRECATED_SESSION_ALIASES: frozenset[str] = frozenset({"modulate", "tuning_system"})
 
 
 class _SessionMeta(type):
@@ -106,6 +110,8 @@ class Session(
     _SessionModulationMixin,
     _SessionRoutingMixin,
     _SessionMonitorMixin,
+    _SessionSpatialMixin,
+    _SessionFoldersMixin,
     _SessionInspectMixin,
     _SessionInspectViewsMixin,
     _SessionValidationMixin,
@@ -129,6 +135,7 @@ class Session(
     buses: dict[str, Bus] = field(default_factory=dict)
     vca_groups: dict[str, VCAGroup] = field(default_factory=dict)
     link_groups: dict[str, MixLinkGroup] = field(default_factory=dict)
+    folders: dict[str, FolderTrack] = field(default_factory=dict)
     sidechains: list[SidechainRoute] = field(default_factory=list)
     master_fx: FXChain | None = None
     master_gain_db: float = 0.0
@@ -186,8 +193,8 @@ class Session(
         if tuning_system is not None:
             warnings.warn(
                 "Session 'tuning_system' is deprecated; use 'tuning' instead.",
-                DeprecationWarning,
-                stacklevel=2,
+                VibewhlDeprecationWarning,
+                stacklevel=3,
             )
             if (
                 self.tuning is not None
@@ -333,7 +340,7 @@ class Session(
             def _modulate(*args: Any, **kwargs: Any) -> ModulationRoute:
                 warnings.warn(
                     "Session.modulate() is deprecated; use Session.add_modulation() instead.",
-                    DeprecationWarning,
+                    VibewhlDeprecationWarning,
                     stacklevel=2,
                 )
                 return self.add_modulation(*args, **kwargs)
@@ -692,8 +699,8 @@ def _session_get_tuning_system(
 def _session_set_tuning_system(self: Session, value: Any | None) -> None:
     warnings.warn(
         "Session.tuning_system is deprecated; use 'tuning' instead.",
-        DeprecationWarning,
-        stacklevel=2,
+        VibewhlDeprecationWarning,
+        stacklevel=3,
     )
     self.tuning = value
 

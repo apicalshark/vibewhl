@@ -7,6 +7,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
+from vibewhl.core.errors import VibewhlDeprecationWarning
+
 if TYPE_CHECKING:
     from vibewhl.core.timeline import Timeline
 
@@ -39,6 +41,9 @@ if TYPE_CHECKING:
     from vibewhl.fx._chain_typing import _FXChainMixinHost
 else:
     _FXChainMixinHost = object
+
+
+_HOP_UNSET: Any = object()
 
 
 class _FXBuilders2Mixin(_FXChainMixinHost):
@@ -370,7 +375,8 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
         ] = None,
     ) -> FXChain:
         """Shimmer / supermassive lush pitch-shifted feedback reverb."""
-        from vibewhl.fx.reverb import _validate_tail_sec, shimmer_reverb
+        from vibewhl.core.dsp import validate_tail_sec
+        from vibewhl.fx.reverb import shimmer_reverb
 
         if mix is not None and (wet is not None or dry is not None):
             raise ValueError(
@@ -380,16 +386,16 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
         if has_legacy_blend:
             warnings.warn(
                 "FXChain.shimmer_reverb: 'wet'/'dry' parameters are deprecated; use 'mix' instead.",
-                DeprecationWarning,
+                VibewhlDeprecationWarning,
                 stacklevel=2,
             )
         validate_shimmer_reverb_preset(preset)
-        _validate_tail_sec(tail_sec)
+        validate_tail_sec(tail_sec)
 
         def _apply_shimmer(b: AudioBuffer) -> AudioBuffer:
             with warnings.catch_warnings():
                 if has_legacy_blend:
-                    warnings.simplefilter("ignore", DeprecationWarning)
+                    warnings.simplefilter("ignore", VibewhlDeprecationWarning)
                 return shimmer_reverb(
                     b,
                     preset=preset,
@@ -471,7 +477,7 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
         ] = None,
     ) -> FXChain:
         """Supermassive wall-of-sound shimmer reverb."""
-        from vibewhl.fx.reverb import _validate_tail_sec
+        from vibewhl.core.dsp import validate_tail_sec
         from vibewhl.fx.reverb import supermassive_reverb as _supermassive_reverb
 
         if mix is not None and (wet is not None or dry is not None):
@@ -482,16 +488,16 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
         if has_legacy_blend:
             warnings.warn(
                 "FXChain.supermassive_reverb: 'wet'/'dry' parameters are deprecated; use 'mix' instead.",
-                DeprecationWarning,
+                VibewhlDeprecationWarning,
                 stacklevel=2,
             )
         validate_shimmer_reverb_preset(preset)
-        _validate_tail_sec(tail_sec)
+        validate_tail_sec(tail_sec)
 
         def _apply_supermassive(b: AudioBuffer) -> AudioBuffer:
             with warnings.catch_warnings():
                 if has_legacy_blend:
-                    warnings.simplefilter("ignore", DeprecationWarning)
+                    warnings.simplefilter("ignore", VibewhlDeprecationWarning)
                 return _supermassive_reverb(
                     b,
                     preset=preset,
@@ -515,20 +521,35 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
         segments: Sequence[tuple[float, float, float, str, float, float, float]],
         timeline: Timeline,
         q: float = 1.1,
-        hop: int = 64,
+        hop: Annotated[
+            int | None,
+            Param(
+                min=1,
+                unit="samples",
+                description="Deprecated; ignored (filter updates per-sample)",
+                deprecated=True,
+            ),
+        ] = _HOP_UNSET,
     ) -> FXChain:
         """Tempo-synced future-bass LFO lowpass wobble filter."""
+        if hop is not _HOP_UNSET:
+            warnings.warn(
+                "FXChain.future_bass_wobble() argument 'hop' is deprecated and ignored "
+                "(coefficients are evaluated per-sample); omit 'hop'.",
+                VibewhlDeprecationWarning,
+                stacklevel=2,
+            )
         segs = list(segments)
         return self.add_stage(
             lambda b: _ext_fx.future_bass_wobble(
-                b, segments=segs, timeline=timeline, q=float(q), hop=int(hop)
+                b, segments=segs, timeline=timeline, q=float(q)
             ),
             name="future_bass_wobble",
         )
 
     def sidechain_duck(
         self,
-        trigger: AudioBuffer | None = None,
+        trigger: AudioBuffer | str | None = None,
         *,
         threshold_db: float = -24.0,
         ratio: float = 6.0,
@@ -539,7 +560,7 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
         from vibewhl.fx.routing import sidechain_duck as _sidechain_duck
 
         def _run(buf: AudioBuffer) -> AudioBuffer:
-            if trigger is None:
+            if not isinstance(trigger, AudioBuffer):
                 return AudioBuffer(buf.data.copy())
             return _sidechain_duck(
                 buf,
@@ -567,7 +588,7 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
 
     def dynamic_vocal_pocket(
         self,
-        vocal: AudioBuffer | None = None,
+        vocal: AudioBuffer | str | None = None,
         *,
         threshold_db: float = -24.0,
         ratio: float = 3.0,
@@ -578,7 +599,7 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
         from vibewhl.fx.routing import dynamic_vocal_pocket as _dynamic_vocal_pocket
 
         def _run(buf: AudioBuffer) -> AudioBuffer:
-            if vocal is None:
+            if not isinstance(vocal, AudioBuffer):
                 return AudioBuffer(buf.data.copy())
             return _dynamic_vocal_pocket(
                 buf,
@@ -593,7 +614,7 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
 
     def multiband_sidechain_duck(
         self,
-        trigger: AudioBuffer | None = None,
+        trigger: AudioBuffer | str | None = None,
         *,
         threshold_db: float = -24.0,
         ratio: float = 4.0,
@@ -611,7 +632,7 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
         )
 
         def _run(buf: AudioBuffer) -> AudioBuffer:
-            if trigger is None:
+            if not isinstance(trigger, AudioBuffer):
                 return AudioBuffer(buf.data.copy())
             return _multiband_sidechain_duck(
                 buf,

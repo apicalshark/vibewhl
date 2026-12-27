@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import warnings
 
+from vibewhl.core.errors import VibewhlDeprecationWarning
 from vibewhl.theory.meter import (
     VALID_DENOMINATORS,
     AccentLevel,
@@ -17,7 +18,7 @@ from vibewhl.theory.meter import (
 warnings.warn(
     "Importing from 'vibewhl.core.meter' is deprecated and will be removed in v0.4.0; "
     "import from 'vibewhl.theory.meter' or 'vibewhl.theory' instead.",
-    DeprecationWarning,
+    VibewhlDeprecationWarning,
     stacklevel=2,
 )
 

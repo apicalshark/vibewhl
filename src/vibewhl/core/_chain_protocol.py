@@ -3,12 +3,25 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Iterator, Mapping
-from typing import Any, ClassVar, Generic, Protocol, Self, TypeVar, runtime_checkable
+from collections.abc import Iterator, Mapping, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Generic,
+    Protocol,
+    Self,
+    TypeVar,
+    runtime_checkable,
+)
+
+if TYPE_CHECKING:
+    from vibewhl.core.buffer import AudioBuffer
+    from vibewhl.core.timeline import NoteEvent, Timeline
 
 import numpy as np
 
-from vibewhl.core.errors import TypeValidationError
+from vibewhl.core.errors import TypeValidationError, VibewhlDeprecationWarning
 from vibewhl.core.validation import ValidationIssue
 
 
@@ -219,7 +232,7 @@ class StageChainMixin(Generic[StageT], metaclass=_StageChainMeta):
         cls_name = type(self).__name__
         warnings.warn(
             f"{cls_name}.bypass_stage() is deprecated; use {cls_name}.set_enabled() instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
         return self.set_enabled(stage, not bool(bypassed))
@@ -229,7 +242,7 @@ class StageChainMixin(Generic[StageT], metaclass=_StageChainMeta):
         cls_name = type(self).__name__
         warnings.warn(
             f"{cls_name}.bypass() is deprecated; use {cls_name}.set_enabled() instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
         return self.set_enabled(stage, not bool(bypassed))
@@ -269,7 +282,7 @@ class StageChainMixin(Generic[StageT], metaclass=_StageChainMeta):
         cls_name = type(self).__name__
         warnings.warn(
             f"{cls_name}.reorder_stage() is deprecated; use {cls_name}.move_stage() instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
         return self.move_stage(stage, to_index)
@@ -279,7 +292,7 @@ class StageChainMixin(Generic[StageT], metaclass=_StageChainMeta):
         cls_name = type(self).__name__
         warnings.warn(
             f"{cls_name}.reorder() is deprecated; use {cls_name}.move_stage() instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
         return self.move_stage(stage, to_index)
@@ -316,7 +329,7 @@ class StageChainMixin(Generic[StageT], metaclass=_StageChainMeta):
             def _alias(*args: Any, **kwargs: Any) -> Any:
                 warnings.warn(
                     f"{cls_name}.{name}() is deprecated; use {cls_name}.{target}() instead.",
-                    DeprecationWarning,
+                    VibewhlDeprecationWarning,
                     stacklevel=2,
                 )
                 return getattr(self, target)(*args, **kwargs)
@@ -328,3 +341,36 @@ class StageChainMixin(Generic[StageT], metaclass=_StageChainMeta):
 
     def __dir__(self) -> list[str]:
         return sorted(set(super().__dir__()) - self._DEPRECATED_ALIASES)
+
+
+@runtime_checkable
+class AudioChainProtocol(Protocol):
+    """Structural protocol satisfied by ``FXChain``, ``AudioEffectRack``, and custom audio chains."""
+
+    def process(self, buf: AudioBuffer, *args: Any, **kwargs: Any) -> AudioBuffer:
+        """Process stereo audio and return an ``AudioBuffer``."""
+        ...
+
+
+@runtime_checkable
+class MidiProcessorProtocol(Protocol):
+    """Structural protocol satisfied by ``MidiFXChain``, ``MidiFXRack``, and MIDI processors."""
+
+    def process(
+        self,
+        notes: Sequence[NoteEvent],
+        timeline: Timeline | None = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> list[NoteEvent]:
+        """Transform a sequence of MIDI ``NoteEvent`` items."""
+        ...
+
+
+@runtime_checkable
+class MidiChainProtocol(MidiProcessorProtocol, Protocol):
+    """Structural protocol for MIDI chains supporting cloning and validation."""
+
+    def clone(self) -> Any:
+        """Return a deep copy of the MIDI processor."""
+        ...

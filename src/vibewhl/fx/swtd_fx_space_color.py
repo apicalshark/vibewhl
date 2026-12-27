@@ -42,6 +42,7 @@ from vibewhl.core.errors import ParameterValidationError
 from vibewhl.fx._ecosystem_base import (
     _blend,
     _CallableFX,
+    _TailPreservingFX,
 )
 from vibewhl.fx._ecosystem_base import _sanitize_stereo as _sanitize
 from vibewhl.fx._ecosystem_base import _validate_choice as _val_choice
@@ -496,7 +497,7 @@ class KornkreisFX(_CallableFX):
 
 
 @dataclass
-class SchallRaumFX(_CallableFX):
+class SchallRaumFX(_TailPreservingFX):
     """SCHALL-RAUM: stereo algorithmic shimmer hall with harmonic exciter and output compressor."""
 
     pre_low: float = 0.15
@@ -558,9 +559,7 @@ class SchallRaumFX(_CallableFX):
             "shim_pitch", self.shim_pitch, tuple(self._SHIM_RATIOS.keys())
         )
         self.hold = bool(self.hold)
-        self.preserve_tail = bool(self.preserve_tail)
-        if self.tail_sec is not None:
-            self.tail_sec = _val_finite("tail_sec", self.tail_sec, 0.0, 16.0)
+        self._validate_tail_params()
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -598,13 +597,7 @@ class SchallRaumFX(_CallableFX):
         damp_hz = 16000.0 * (0.06**self.damp)
         scale = 0.55 + 1.15 * self.room
         delays = tuple(d * scale for d in (23.3, 31.7, 41.1, 52.9, 63.7, 79.1))
-        if self.preserve_tail:
-            eff_tail_s = (
-                self.tail_sec if self.tail_sec is not None else min(decay_s, 16.0)
-            )
-            tail_n = round(float(np.clip(eff_tail_s, 0.0, 16.0)) * sr)
-        else:
-            tail_n = 0
+        tail_n = self._resolve_tail_samples(decay_s, sr)
         wet = _fdn_reverb(
             pre,
             sr,
@@ -885,7 +878,7 @@ class ReplikantFX(_CallableFX):
 
 
 @dataclass
-class TimezoneFX(_CallableFX):
+class TimezoneFX(_TailPreservingFX):
     """TIMEZONE: 5-era morphing stereo reverb (plate/hall/cosmic) with travel, breathe, and dive."""
 
     morph: float = 0.5
@@ -931,9 +924,7 @@ class TimezoneFX(_CallableFX):
         self.swell = bool(self.swell)
         self.freeze = bool(self.freeze)
         self.dive = bool(self.dive)
-        self.preserve_tail = bool(self.preserve_tail)
-        if self.tail_sec is not None:
-            self.tail_sec = _val_finite("tail_sec", self.tail_sec, 0.0, 16.0)
+        self._validate_tail_params()
 
     @classmethod
     def parameter_specs(cls) -> dict[str, dict[str, Any]]:
@@ -988,19 +979,9 @@ class TimezoneFX(_CallableFX):
 
         # Morph across Plate (0.0) -> Hall (0.5) -> Cosmic (1.0), optionally drifting with travel
         m_eff = float(np.clip(self.morph + 0.2 * self.travel, 0.0, 1.0))
-        if self.preserve_tail:
-            eff_tail_s = (
-                self.tail_sec if self.tail_sec is not None else min(base_decay, 16.0)
-            )
-            tail_n = round(float(np.clip(eff_tail_s, 0.0, 16.0)) * sr)
-        else:
-            tail_n = 0
+        tail_n = self._resolve_tail_samples(base_decay, sr)
         if self.mix <= 0.0:
-            out = (
-                np.pad(x, ((0, 0), (0, tail_n)), mode="constant")
-                if tail_n > 0
-                else x.copy()
-            )
+            out = self._pad_dry_for_tail(x, n + tail_n) if tail_n > 0 else x.copy()
             return AudioBuffer(out.astype(np.float32, copy=False))
         if m_eff >= 1.0 - 1e-6:
             wet = _fdn_reverb(

@@ -125,43 +125,20 @@ def _stft_stereo_zp(
     x: np.ndarray, n_fft: int = 1024, hop: int | None = None
 ) -> tuple[np.ndarray, int, int]:
     """Zero-padded linear-convolution STFT (2x FFT length) in float32/complex64."""
-    arr = np.asarray(x, dtype=np.float32)
-    win_len = max(int(n_fft), 64)
-    hop_len = max(1, win_len // 4) if hop is None else max(1, int(hop))
-    fft_len = win_len * 2
-    padded = np.pad(arr, ((0, 0), (win_len, win_len)), mode="constant")
-    total_len = padded.shape[1]
-    n_frames = max(1, (total_len - win_len) // hop_len + 1)
-    # Periodic Hann window gives exact COLA sum = win_len / (2 * hop_len)
-    win = (
-        0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(win_len, dtype=np.float32) / win_len)
-    ).astype(np.float32)
-    strides = (padded.strides[0], padded.strides[1] * hop_len, padded.strides[1])
-    frames = np.lib.stride_tricks.as_strided(
-        padded, shape=(arr.shape[0], n_frames, win_len), strides=strides
-    )
-    windowed = frames * win[np.newaxis, np.newaxis, :]
-    spec = np.fft.rfft(windowed, n=fft_len, axis=-1).astype(np.complex64, copy=False)
-    return spec, win_len, hop_len
+    from vibewhl.core.dsp import stft_stereo_zp_f32
+
+    return stft_stereo_zp_f32(x, n_fft=n_fft, hop=hop)
 
 
 def _istft_stereo_zp(
     spec: np.ndarray, n_samples: int, win_len: int, hop_len: int
 ) -> np.ndarray:
     """Inverse zero-padded OLA STFT matching ``_stft_stereo_zp`` (no circular wrap)."""
-    fft_len = win_len * 2
-    n_ch, n_frames, _ = spec.shape
-    time_frames = np.fft.irfft(spec, n=fft_len, axis=-1).astype(np.float32, copy=False)
-    out_len = (n_frames - 1) * hop_len + fft_len
-    out = np.zeros((n_ch, out_len), dtype=np.float32)
-    for fi in range(n_frames):
-        s = fi * hop_len
-        out[:, s : s + fft_len] += time_frames[:, fi, :]
-    cola_norm = np.float32(win_len / (2.0 * hop_len))
-    end = win_len + n_samples
-    if out.shape[1] < end:
-        out = np.pad(out, ((0, 0), (0, end - out.shape[1])))
-    return np.ascontiguousarray(out[:, win_len:end] / cola_norm, dtype=np.float32)
+    from vibewhl.core.dsp import istft_stereo_zp_f32
+
+    return istft_stereo_zp_f32(
+        spec, n_samples=n_samples, win_len=win_len, hop_len=hop_len
+    )
 
 
 def _min_phase_spectrum(mag: np.ndarray) -> np.ndarray:
@@ -743,20 +720,22 @@ class QuefrencyFX(_CallableFX):
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
+        from vibewhl.core.dsp import cepstral_lifter_f32
+
         spec, fft = stft_stereo_f32(dry, self.n_fft, self.n_fft // 4)
         mag = np.abs(spec)
         log_mag = np.log(mag + np.float32(1e-7))
-        ceps = np.fft.irfft(log_mag, axis=-1)
-        q_len = ceps.shape[-1]
+        q_len = (log_mag.shape[-1] - 1) * 2
         cut = min(self.cutoff_bin, q_len // 2)
         lifter = np.full(q_len, self.fine_gain, dtype=np.float32)
         lifter[:cut] = self.envelope_gain
         if cut > 0:
             lifter[-cut:] = self.envelope_gain
         lifter[0] = 1.0  # preserve overall loudness
-        lifted_log = np.fft.rfft(ceps * lifter[np.newaxis, np.newaxis, :], axis=-1).real
+        lifted_log = cepstral_lifter_f32(log_mag, lifter, n=q_len)
         shifted_log = lifted_log - np.max(lifted_log, axis=-1, keepdims=True)
-        raw_mag = np.exp(np.clip(shifted_log, -30.0, 0.0)).astype(np.float32)
+        np.clip(shifted_log, np.float32(-30.0), np.float32(0.0), out=shifted_log)
+        raw_mag = np.exp(shifted_log)
         in_energy = np.sqrt(np.sum(mag * mag, axis=-1, keepdims=True))
         out_energy = np.sqrt(np.sum(raw_mag * raw_mag, axis=-1, keepdims=True))
         scale = np.where(
@@ -764,11 +743,10 @@ class QuefrencyFX(_CallableFX):
             in_energy / np.maximum(out_energy, np.float32(1e-12)),
             np.float32(0.0),
         )
-        new_mag = (raw_mag * scale).astype(np.float32)
-        out_spec = spec * (new_mag / np.maximum(mag, np.float32(1e-8))).astype(
-            np.float32
-        )
-        wet = istft_stereo_f32(out_spec, buf.num_samples, fft, fft // 4)
+        raw_mag *= scale
+        raw_mag /= np.maximum(mag, np.float32(1e-8))
+        spec *= raw_mag
+        wet = istft_stereo_f32(spec, buf.num_samples, fft, fft // 4)
         return _blend(dry, wet, self.mix)
 
 
@@ -966,12 +944,14 @@ class SinevoxFX(_CallableFX):
             valid = (top_vals >= thresh).astype(np.float32)
             np.put_along_axis(raw_mask, top_idx, valid, axis=2)
         if n_bins > 1:
-            taper_l = np.zeros_like(raw_mask)
-            taper_l[:, :, :-1] = raw_mask[:, :, 1:] * np.float32(0.5)
-            taper_r = np.zeros_like(raw_mask)
-            taper_r[:, :, 1:] = raw_mask[:, :, :-1] * np.float32(0.5)
-            np.maximum(raw_mask, taper_l, out=raw_mask)
-            np.maximum(raw_mask, taper_r, out=raw_mask)
+            half = np.float32(0.5)
+            for ch in range(2):
+                for start in range(0, n_frames, 256):
+                    end = min(start + 256, n_frames)
+                    blk = raw_mask[ch, start:end]
+                    orig = blk.copy()
+                    np.maximum(blk[:, :-1], orig[:, 1:] * half, out=blk[:, :-1])
+                    np.maximum(blk[:, 1:], orig[:, :-1] * half, out=blk[:, 1:])
 
         from vibewhl.core.dsp import _get_jit_kernel
 
@@ -991,8 +971,8 @@ class SinevoxFX(_CallableFX):
                     )
                     mask[ch, fi] = smoothed
                     prev_m = smoothed
-        out_spec = spec * mask
-        wet = _istft_stereo_zp(out_spec, buf.num_samples, win_len, hop_len)
+        spec *= mask
+        wet = _istft_stereo_zp(spec, buf.num_samples, win_len, hop_len)
         return _blend(dry, wet, self.mix)
 
 

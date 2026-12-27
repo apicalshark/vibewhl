@@ -21,6 +21,7 @@ from vibewhl.core.analysis import (
     compare_to_reference,
     estimate_pitch_key_tempo,
 )
+from vibewhl.core.errors import VibewhlDeprecationWarning
 from vibewhl.core.musical_analysis import (
     KeyEstimate,
     MusicalAnalysisReport,
@@ -59,7 +60,7 @@ from vibewhl.core.transcription import audio_to_midi
 warnings.warn(
     "Importing from 'vibewhl.analysis' is deprecated and will be removed in v0.4.0; "
     "import directly from 'vibewhl.core' instead.",
-    DeprecationWarning,
+    VibewhlDeprecationWarning,
     stacklevel=2,
 )
 

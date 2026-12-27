@@ -152,6 +152,7 @@ class ParallelFX:
         weight_curves: Mapping[int, np.ndarray] | None = None,
         timeline: Timeline | None = None,
         sidechain_trigger: AudioBuffer | None = None,
+        sidechain_resolver: Callable[[str], AudioBuffer | None] | None = None,
     ) -> AudioBuffer:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
@@ -177,6 +178,7 @@ class ParallelFX:
                                 AudioBuffer(buf.data.copy()),
                                 timeline=timeline,
                                 sidechain_trigger=sidechain_trigger,
+                                sidechain_resolver=sidechain_resolver,
                             ).data,
                             dtype=np.float64,
                         )

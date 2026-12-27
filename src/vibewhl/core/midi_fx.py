@@ -33,6 +33,7 @@ from vibewhl.core.errors import (
     LookupValidationError,
     ParameterValidationError,
     TypeValidationError,
+    VibewhlDeprecationWarning,
 )
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent
@@ -235,7 +236,7 @@ def humanize_notes(
     warnings.warn(
         "humanize_notes() is deprecated; use Pattern.humanize("
         "timing_beats=..., velocity_range=..., seed=...) or apply_groove() instead.",
-        DeprecationWarning,
+        VibewhlDeprecationWarning,
         stacklevel=2,
     )
     return (
@@ -4137,6 +4138,76 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
                 chain.stages[-1].set_seed(int(stage_seed))
         return chain
 
+    def _add_forwarded_stage(
+        self,
+        fn: Callable[..., list[NoteEvent]],
+        stage_name: str,
+        params: dict[str, Any],
+        *,
+        pass_seed: bool = False,
+        skip_empty: bool = False,
+        positional_key: str | None = None,
+        enabled: bool = True,
+        name: str | None = None,
+        seed: int | None = None,
+    ) -> MidiFXChain:
+        """Register a built-in stage forwarding validated kwargs directly to ``fn``."""
+
+        def _stage_fn(notes: list[NoteEvent], **kwargs: Any) -> list[NoteEvent]:
+            if skip_empty and not notes:
+                return notes
+            call_kwargs = dict(kwargs)
+            if not pass_seed:
+                call_kwargs.pop("seed", None)
+            if positional_key is not None:
+                pos_val = call_kwargs.pop(positional_key)
+                return fn(notes, pos_val, **call_kwargs)
+            return fn(notes, **call_kwargs)
+
+        return self._add_builtin(
+            _stage_fn,
+            stage_name,
+            params,
+            enabled=enabled,
+            name=name,
+            seed=seed,
+        )
+
+    def _add_lazy_class_stage(
+        self,
+        stage_name: str,
+        cls_loader: Callable[[], type[Any]],
+        params: dict[str, Any],
+        *,
+        process_method: str = "process_notes",
+        has_seed_param: bool = True,
+        default_seed: int | None = None,
+        enabled: bool = True,
+        name: str | None = None,
+        seed: int | None = None,
+    ) -> MidiFXChain:
+        """Register a stage backed by a lazily imported processor class."""
+
+        def _stage_fn(notes: list[NoteEvent], **kwargs: Any) -> list[NoteEvent]:
+            cls = cls_loader()
+            call_kwargs = {k: v for k, v in kwargs.items() if k != "seed"}
+            if has_seed_param:
+                if "seed" in kwargs:
+                    call_kwargs["seed"] = kwargs["seed"]
+                elif default_seed is not None:
+                    call_kwargs["seed"] = default_seed
+            instance = cls(**call_kwargs)
+            return list(getattr(instance, process_method)(notes))
+
+        return self._add_builtin(
+            _stage_fn,
+            stage_name,
+            params,
+            enabled=enabled,
+            name=name,
+            seed=seed,
+        )
+
     def quantize(
         self,
         *,
@@ -4163,28 +4234,9 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             "quantize_end": bool(quantize_end),
             "sensitivity": float(np.clip(sensitivity, 0.0, 1.0)),
         }
-
-        def _fn(
-            notes: list[NoteEvent],
-            *,
-            grid_beats: float,
-            strength: float,
-            swing: float,
-            quantize_end: bool,
-            sensitivity: float,
-            seed: int = 0,
-        ) -> list[NoteEvent]:
-            _ = seed
-            return quantize_notes(
-                notes,
-                grid_beats=float(grid_beats),
-                strength=float(strength),
-                swing=float(swing),
-                quantize_end=bool(quantize_end),
-                sensitivity=float(sensitivity),
-            )
-
-        return self._add_builtin(_fn, "quantize", params, enabled=enabled, name=name)
+        return self._add_forwarded_stage(
+            quantize_notes, "quantize", params, enabled=enabled, name=name
+        )
 
     def groove(
         self,
@@ -4206,29 +4258,16 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             "global_amount": float(np.clip(global_amount, 0.0, 2.0)),
             "beats_per_bar": max(1, int(beats_per_bar)),
         }
-
-        def _fn(
-            notes: list[NoteEvent],
-            *,
-            groove: str,
-            quantize: float,
-            global_amount: float,
-            beats_per_bar: int,
-            seed: int = 0,
-        ) -> list[NoteEvent]:
-            if not notes:
-                return notes
-            return apply_groove(
-                notes,
-                str(groove),
-                beats_per_bar=int(beats_per_bar),
-                quantize=float(quantize),
-                global_amount=float(global_amount),
-                seed=int(seed),
-            )
-
-        return self._add_builtin(
-            _fn, "groove", params, enabled=enabled, name=name, seed=seed
+        return self._add_forwarded_stage(
+            apply_groove,
+            "groove",
+            params,
+            pass_seed=True,
+            skip_empty=True,
+            positional_key="groove",
+            enabled=enabled,
+            name=name,
+            seed=seed,
         )
 
     def mpe_expression(
@@ -4258,35 +4297,8 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             "pan_spread": float(pan_spread),
             "assign_mpe_channels": bool(assign_mpe_channels),
         }
-
-        def _fn(
-            notes: list[NoteEvent],
-            *,
-            pitch_bend_scale: float,
-            pitch_bend_offset: float,
-            timbre_scale: float,
-            timbre_offset: float,
-            pressure_scale: float,
-            pressure_offset: float,
-            pan_spread: float,
-            assign_mpe_channels: bool,
-            seed: int = 0,
-        ) -> list[NoteEvent]:
-            _ = seed
-            return apply_mpe_expression(
-                notes,
-                pitch_bend_scale=pitch_bend_scale,
-                pitch_bend_offset=pitch_bend_offset,
-                timbre_scale=timbre_scale,
-                timbre_offset=timbre_offset,
-                pressure_scale=pressure_scale,
-                pressure_offset=pressure_offset,
-                pan_spread=pan_spread,
-                assign_mpe_channels=assign_mpe_channels,
-            )
-
-        return self._add_builtin(
-            _fn, "mpe_expression", params, enabled=enabled, name=name
+        return self._add_forwarded_stage(
+            apply_mpe_expression, "mpe_expression", params, enabled=enabled, name=name
         )
 
     def note_adder(
@@ -4339,43 +4351,14 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             "humanize_velocity": int(adder.humanize_velocity),
             "include_root": bool(adder.include_root),
         }
-
-        def _fn(
-            notes: list[NoteEvent],
-            *,
-            mode: Literal["scale", "manual", "cluster"],
-            key: str,
-            scale_mode: str,
-            intervals: Sequence[int] | None,
-            cluster_size: int,
-            cluster_spread: int,
-            animate_beats: float,
-            animate_mode: Literal["up", "down", "spread", "random"],
-            velocity_decay: float,
-            humanize_beats: float,
-            humanize_velocity: int,
-            include_root: bool,
-            seed: int = 0,
-        ) -> list[NoteEvent]:
-            return note_adder(
-                notes,
-                mode=mode,
-                key=key,
-                scale_mode=scale_mode,
-                intervals=intervals,
-                cluster_size=cluster_size,
-                cluster_spread=cluster_spread,
-                animate_beats=animate_beats,
-                animate_mode=animate_mode,
-                velocity_decay=velocity_decay,
-                humanize_beats=humanize_beats,
-                humanize_velocity=humanize_velocity,
-                include_root=include_root,
-                seed=seed,
-            )
-
-        return self._add_builtin(
-            _fn, "note_adder", params, enabled=enabled, name=name, seed=seed
+        return self._add_forwarded_stage(
+            note_adder,
+            "note_adder",
+            params,
+            pass_seed=True,
+            enabled=enabled,
+            name=name,
+            seed=seed,
         )
 
     def midi_bloom(
@@ -4410,31 +4393,14 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             "octave_span": int(bloom.octave_span),
             "velocity_curve": float(bloom.velocity_curve),
         }
-
-        def _fn(
-            notes: list[NoteEvent],
-            *,
-            bloom_voices: int,
-            spread_beats: float,
-            key: str,
-            scale_mode: str,
-            octave_span: int,
-            velocity_curve: float,
-            seed: int = 0,
-        ) -> list[NoteEvent]:
-            return midi_bloom(
-                notes,
-                bloom_voices=bloom_voices,
-                spread_beats=spread_beats,
-                key=key,
-                scale_mode=scale_mode,
-                octave_span=octave_span,
-                velocity_curve=velocity_curve,
-                seed=seed,
-            )
-
-        return self._add_builtin(
-            _fn, "midi_bloom", params, enabled=enabled, name=name, seed=seed
+        return self._add_forwarded_stage(
+            midi_bloom,
+            "midi_bloom",
+            params,
+            pass_seed=True,
+            enabled=enabled,
+            name=name,
+            seed=seed,
         )
 
     def midi_rain(
@@ -4484,41 +4450,14 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             "note_beats": float(rain.note_beats),
             "merge": bool(rain.merge),
         }
-
-        def _fn(
-            notes: list[NoteEvent],
-            *,
-            density: float,
-            bars: float,
-            beats_per_bar: float,
-            key: str,
-            scale_mode: str,
-            low_pitch: int,
-            high_pitch: int,
-            min_velocity: int,
-            max_velocity: int,
-            note_beats: float,
-            merge: bool,
-            seed: int = 0,
-        ) -> list[NoteEvent]:
-            return midi_rain(
-                notes,
-                density=density,
-                bars=bars,
-                beats_per_bar=beats_per_bar,
-                key=key,
-                scale_mode=scale_mode,
-                low_pitch=low_pitch,
-                high_pitch=high_pitch,
-                min_velocity=min_velocity,
-                max_velocity=max_velocity,
-                note_beats=note_beats,
-                merge=merge,
-                seed=seed,
-            )
-
-        return self._add_builtin(
-            _fn, "midi_rain", params, enabled=enabled, name=name, seed=seed
+        return self._add_forwarded_stage(
+            midi_rain,
+            "midi_rain",
+            params,
+            pass_seed=True,
+            enabled=enabled,
+            name=name,
+            seed=seed,
         )
 
     def midi_stamp(
@@ -4544,26 +4483,9 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             "gate": float(stamp.gate),
             "accent_boost": float(stamp.accent_boost),
         }
-
-        def _fn(
-            notes: list[NoteEvent],
-            *,
-            pattern: Sequence[int | float] | str,
-            step_beats: float,
-            gate: float,
-            accent_boost: float,
-            seed: int = 0,
-        ) -> list[NoteEvent]:
-            _ = seed
-            return midi_stamp(
-                notes,
-                pattern=pattern,
-                step_beats=step_beats,
-                gate=gate,
-                accent_boost=accent_boost,
-            )
-
-        return self._add_builtin(_fn, "midi_stamp", params, enabled=enabled, name=name)
+        return self._add_forwarded_stage(
+            midi_stamp, "midi_stamp", params, enabled=enabled, name=name
+        )
 
     def note_random(
         self,
@@ -4601,31 +4523,14 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             "key": key_str,
             "scale_mode": nr.scale_mode,
         }
-
-        def _fn(
-            notes: list[NoteEvent],
-            *,
-            pitch_range: int,
-            octave_chance: float,
-            velocity_jitter: int,
-            probability: float,
-            key: str | None,
-            scale_mode: str,
-            seed: int = 0,
-        ) -> list[NoteEvent]:
-            return note_random(
-                notes,
-                pitch_range=pitch_range,
-                octave_chance=octave_chance,
-                velocity_jitter=velocity_jitter,
-                probability=probability,
-                key=key,
-                scale_mode=scale_mode,
-                seed=seed,
-            )
-
-        return self._add_builtin(
-            _fn, "note_random", params, enabled=enabled, name=name, seed=seed
+        return self._add_forwarded_stage(
+            note_random,
+            "note_random",
+            params,
+            pass_seed=True,
+            enabled=enabled,
+            name=name,
+            seed=seed,
         )
 
     def super_midi(
@@ -4661,31 +4566,14 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             "echo_decay": float(sm.echo_decay),
             "arp_step_beats": float(sm.arp_step_beats),
         }
-
-        def _fn(
-            notes: list[NoteEvent],
-            *,
-            chord_intervals: Sequence[int],
-            strum_beats: float,
-            echo_repeats: int,
-            echo_delay_beats: float,
-            echo_decay: float,
-            arp_step_beats: float,
-            seed: int = 0,
-        ) -> list[NoteEvent]:
-            return super_midi(
-                notes,
-                chord_intervals=chord_intervals,
-                strum_beats=strum_beats,
-                echo_repeats=echo_repeats,
-                echo_delay_beats=echo_delay_beats,
-                echo_decay=echo_decay,
-                arp_step_beats=arp_step_beats,
-                seed=seed,
-            )
-
-        return self._add_builtin(
-            _fn, "super_midi", params, enabled=enabled, name=name, seed=seed
+        return self._add_forwarded_stage(
+            super_midi,
+            "super_midi",
+            params,
+            pass_seed=True,
+            enabled=enabled,
+            name=name,
+            seed=seed,
         )
 
     def euclid_seq(
@@ -4729,38 +4617,9 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             "gate": float(eq.gate),
             "merge": bool(eq.merge),
         }
-
-        def _fn(
-            notes: list[NoteEvent],
-            *,
-            steps: int,
-            pulses: int,
-            rotation: int,
-            step_beats: float,
-            bars: float,
-            beats_per_bar: float,
-            pitches: Sequence[int],
-            velocity: int,
-            gate: float,
-            merge: bool,
-            seed: int = 0,
-        ) -> list[NoteEvent]:
-            _ = seed
-            return euclid_seq(
-                notes,
-                steps=steps,
-                pulses=pulses,
-                rotation=rotation,
-                step_beats=step_beats,
-                bars=bars,
-                beats_per_bar=beats_per_bar,
-                pitches=pitches,
-                velocity=velocity,
-                gate=gate,
-                merge=merge,
-            )
-
-        return self._add_builtin(_fn, "euclid_seq", params, enabled=enabled, name=name)
+        return self._add_forwarded_stage(
+            euclid_seq, "euclid_seq", params, enabled=enabled, name=name
+        )
 
     def step_seq(
         self,
@@ -4797,34 +4656,9 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             "swing": float(sq.swing),
             "merge": bool(sq.merge),
         }
-
-        def _fn(
-            notes: list[NoteEvent],
-            *,
-            pitches: Sequence[int | None],
-            velocities: Sequence[int] | None,
-            step_beats: float,
-            bars: float,
-            beats_per_bar: float,
-            gate: float,
-            swing: float,
-            merge: bool,
-            seed: int = 0,
-        ) -> list[NoteEvent]:
-            _ = seed
-            return step_seq(
-                notes,
-                pitches=pitches,
-                velocities=velocities,
-                step_beats=step_beats,
-                bars=bars,
-                beats_per_bar=beats_per_bar,
-                gate=gate,
-                swing=swing,
-                merge=merge,
-            )
-
-        return self._add_builtin(_fn, "step_seq", params, enabled=enabled, name=name)
+        return self._add_forwarded_stage(
+            step_seq, "step_seq", params, enabled=enabled, name=name
+        )
 
     def _add_downspout_stage(
         self,
@@ -4837,7 +4671,6 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         seed: int | None = None,
     ) -> MidiFXChain:
         """Internal helper delegating a Downspout MIDI stage to ``vibewhl.core.downspout_midi``."""
-
         has_seed_param = "seed" in params
         clean_params = {k: v for k, v in params.items() if k != "seed"}
         stage_seed = (
@@ -4846,17 +4679,21 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             else (int(params["seed"]) if has_seed_param else None)
         )
 
-        def _fn(notes: list[NoteEvent], **kwargs: Any) -> list[NoteEvent]:
+        def _load_cls() -> type[Any]:
             from vibewhl.core import downspout_midi as _dm
 
-            cls = getattr(_dm, cls_name)
-            call_kwargs = {k: v for k, v in kwargs.items() if k != "seed"}
-            if has_seed_param:
-                call_kwargs["seed"] = kwargs.get("seed", params["seed"])
-            return list(cls(**call_kwargs).process_notes(notes))
+            return getattr(_dm, cls_name)
 
-        return self._add_builtin(
-            _fn, stage_name, clean_params, enabled=enabled, name=name, seed=stage_seed
+        return self._add_lazy_class_stage(
+            stage_name,
+            _load_cls,
+            clean_params,
+            process_method="process_notes",
+            has_seed_param=has_seed_param,
+            default_seed=int(params["seed"]) if has_seed_param else None,
+            enabled=enabled,
+            name=name,
+            seed=stage_seed,
         )
 
     def arpgen(
@@ -5643,17 +5480,18 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             "bars": int(bars),
         }
 
-        def _fn(notes: list[NoteEvent], **kwargs: Any) -> list[NoteEvent]:
+        def _load_t0x1c() -> type[Any]:
             from vibewhl.core.swtd_control import T0x1cSequencer
 
-            call_kwargs = dict(kwargs)
-            call_kwargs.setdefault("seed", int(seed))
-            return T0x1cSequencer(**call_kwargs).process(notes)
+            return T0x1cSequencer
 
-        return self._add_builtin(
-            _fn,
+        return self._add_lazy_class_stage(
             "t0x1c",
+            _load_t0x1c,
             params,
+            process_method="process",
+            has_seed_param=True,
+            default_seed=int(seed),
             enabled=enabled,
             name=name,
             seed=int(seed),

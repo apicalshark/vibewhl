@@ -58,6 +58,7 @@ TRACK_FREEZE_FIELD_CLASSIFICATION: dict[str, str] = {
     "articulation_map": "source_only",
     "tuning": "source_only",
     "overlap_mode": "source_only",
+    "folder": "post_strip_live",
     "_playlist": "internal_state",
     "freeze_state": "internal_state",
 }
@@ -94,11 +95,7 @@ def timeline_signature(session: Any) -> str:
             for p in session.tempo_points
         ],
         "meter_map": meter_changes,
-        "tuning": _serialize_value(
-            session._tuning_for_inspect(
-                session.tuning if session.tuning is not None else session.tuning_system
-            )
-        ),
+        "tuning": _serialize_value(session._tuning_for_inspect(session.tuning)),
     }
     return _hash_json(payload)
 

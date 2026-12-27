@@ -396,6 +396,30 @@ class _SessionPreviewWindowMixin(_SessionMixinHost):
                     ):
                         needed_buses.add(trig_name)
                         changed = True
+            from vibewhl.fx._stage_ops import collect_fx_sidechain_keys
+
+            for sc_fx in [
+                *(self.tracks[tn].fx for tn in list(needed_tracks)),
+                *(self.buses[bn].fx for bn in list(needed_buses)),
+            ]:
+                for sc_key in collect_fx_sidechain_keys(sc_fx):
+                    k_kind, k_val = self._parse_trigger_spec(
+                        sc_key, default_track_tap="post_fx"
+                    )
+                    if (
+                        k_kind in ("pre_fx", "post_fx")
+                        and str(k_val) in self.tracks
+                        and str(k_val) not in needed_tracks
+                    ):
+                        needed_tracks.add(str(k_val))
+                        changed = True
+                    elif (
+                        k_kind == "bus"
+                        and str(k_val) in self.buses
+                        and str(k_val) not in needed_buses
+                    ):
+                        needed_buses.add(str(k_val))
+                        changed = True
             # Trigger-only buses need their feeding tracks/buses rendered.
             for bname in list(needed_buses):
                 if bname not in audible_buses and _add_feeders_of_bus(bname):

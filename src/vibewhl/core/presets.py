@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from vibewhl.core.errors import VibewhlDeprecationWarning
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.timeline import CCEvent, NoteEvent, NoteExpression, PitchBendEvent
 
@@ -56,6 +57,7 @@ PresetKind = Literal[
     "spectral_synth",
     "spectral",
     "electric_piano",
+    "modular_synth",
     "studio_instrument",
     "channel_strip",
     "bus_strip",
@@ -276,6 +278,7 @@ class RackLayerSpec(BaseModel):
     selector_fade: tuple[float, float] = (0.0, 0.0)
     midi_fx: list[MidiFXStageSpec] = Field(default_factory=list)
     midi_fx_seed: int = 0
+    midi_fx_rack: Preset | None = None
     effects: list[FXStageSpec] = Field(default_factory=list)
     gain_db: float = 0.0
     pan: float = Field(default=0.0, ge=-1.0, le=1.0)
@@ -633,7 +636,7 @@ def __getattr__(name: str) -> Any:
         warnings.warn(
             f"Importing {name!r} from 'vibewhl.core.presets' is deprecated and will be removed in v0.4.0; "
             f"import it from {target_mod!r} instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
         mod = importlib.import_module("vibewhl.assembly.presets")

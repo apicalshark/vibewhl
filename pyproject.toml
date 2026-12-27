@@ -93,14 +93,8 @@ markers = [
     "runtime: tests that import runtime DSP stacks or spawn Python subprocesses",
 ]
 filterwarnings = [
+    "error::vibewhl.theory._errors.VibewhlDeprecationWarning",
     "error::DeprecationWarning:vibewhl",
-    "error:Importing .* from top-level 'vibewhl' is deprecated:DeprecationWarning",
-    "error:.*'gain_db' is deprecated:DeprecationWarning",
-    "error:.*\\.gain_db is deprecated:DeprecationWarning",
-    "error:configure_genre_console\\(\\) is deprecated:DeprecationWarning",
-    "error:humanize_notes\\(\\) is deprecated:DeprecationWarning",
-    "error:FXChain\\.set_stage_enabled\\(\\) is deprecated:DeprecationWarning",
-    "error:Session\\.modulate\\(\\) is deprecated:DeprecationWarning",
 ]
 
 [tool.ruff]
@@ -122,13 +116,34 @@ extend-select = ["TID251", "UP", "PTH"]
 "vibewhl.core.midi_fx.humanize_notes".msg = "Deprecated; use Pattern.humanize() or apply_groove() instead."
 "vibewhl.core.workflow.humanize_notes".msg = "Deprecated; use Pattern.humanize() or apply_groove() instead."
 "vibewhl.assembly.workflow.humanize_notes".msg = "Deprecated; use Pattern.humanize() or apply_groove() instead."
+"vibewhl.configure_genre_console".msg = "Deprecated; use create_studio_session(..., genre=...) from vibewhl.assembly instead."
+"vibewhl.instruments.configure_genre_console".msg = "Deprecated; use create_studio_session(..., genre=...) from vibewhl.assembly instead."
+"vibewhl.instruments.genres.configure_genre_console".msg = "Deprecated; use create_studio_session(..., genre=...) from vibewhl.assembly instead."
+"vibewhl.assets.get_cache_dir".msg = "Deprecated; use get_assets_dir() from vibewhl.assets instead."
+"vibewhl.fx.channel_utility".msg = "Deprecated alias; use track_utility from vibewhl.fx.modular instead."
+"vibewhl.fx.modular.channel_utility".msg = "Deprecated alias; use track_utility from vibewhl.fx.modular instead."
+"vibewhl.fx.track_chain_presets".msg = "Deprecated alias; use get_track_chain from vibewhl.fx.studio_chains instead."
+"vibewhl.fx.studio_chains.track_chain_presets".msg = "Deprecated alias; use get_track_chain from vibewhl.fx.studio_chains instead."
+"vibewhl.cli_templates.scaffold_project".msg = "Deprecated alias; use scaffold_session from vibewhl.cli_templates instead."
+"vibewhl.analysis".msg = "Deprecated shim scheduled for removal in v0.4.0; import from vibewhl.core instead."
+"vibewhl.foley".msg = "Deprecated shim scheduled for removal in v0.4.0; import from vibewhl.instruments instead."
+"vibewhl.genres".msg = "Deprecated shim scheduled for removal in v0.4.0; import from vibewhl.instruments instead."
+"vibewhl.fx.racks".msg = "Deprecated shim scheduled for removal in v0.4.0; import from vibewhl.fx.modular instead."
 "vibewhl.core.session".msg = "Deprecated shim scheduled for removal in v0.4.0; import from vibewhl.assembly.session instead."
 "vibewhl.core.dawproject".msg = "Deprecated shim scheduled for removal in v0.4.0; import from vibewhl.assembly.dawproject instead."
 "vibewhl.core.meter".msg = "Deprecated shim scheduled for removal in v0.4.0; import from vibewhl.theory.meter instead."
 "vibewhl.fx.oversample".msg = "Deprecated shim scheduled for removal in v0.4.0; import from vibewhl.core.dsp instead."
 
 [tool.ruff.lint.per-file-ignores]
+"src/vibewhl/fx/racks.py" = ["TID251"]
+"src/vibewhl/genres.py" = ["TID251"]
 "tests/test_api_facade_deprecations.py" = ["TID251"]
+"tests/test_export_parity.py" = ["TID251"]
+"tests/test_genres.py" = ["TID251"]
+"tests/test_public_api_boundaries.py" = ["TID251"]
+"tests/test_studio_catalog.py" = ["TID251"]
+"tests/test_terminology_governance.py" = ["TID251"]
+"tests/test_wave8_code_health.py" = ["TID251"]
 
 [tool.importlinter]
 root_package = "vibewhl"

@@ -19,7 +19,11 @@ from pedalboard import (
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
 from vibewhl.core.dsp import safe_sosfilt
-from vibewhl.core.errors import ParameterValidationError, TypeValidationError
+from vibewhl.core.errors import (
+    ParameterValidationError,
+    TypeValidationError,
+    VibewhlDeprecationWarning,
+)
 from vibewhl.core.validation import ValidationIssue
 from vibewhl.fx._pedalboard import run_pedalboard
 from vibewhl.fx.routing import _smooth_band_mask
@@ -408,6 +412,7 @@ def _run_branch(
     *,
     timeline: Timeline | None = None,
     sidechain_trigger: AudioBuffer | None = None,
+    sidechain_resolver: Callable[[str], AudioBuffer | None] | None = None,
 ) -> np.ndarray:
     """Execute a branch processor (`None`, `FXChain`, container, or callable) and return (2, >=n) float64."""
     if branch is None:
@@ -418,6 +423,7 @@ def _run_branch(
                 AudioBuffer(buf.data.copy()),
                 timeline=timeline,
                 sidechain_trigger=sidechain_trigger,
+                sidechain_resolver=sidechain_resolver,
             )
         else:
             out = branch.process(AudioBuffer(buf.data.copy()))
@@ -937,6 +943,7 @@ class FrequencySplitFX:
         *,
         timeline: Timeline | None = None,
         sidechain_trigger: AudioBuffer | None = None,
+        sidechain_resolver: Callable[[str], AudioBuffer | None] | None = None,
     ) -> AudioBuffer:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
@@ -975,6 +982,7 @@ class FrequencySplitFX:
                     n,
                     timeline=timeline,
                     sidechain_trigger=sidechain_trigger,
+                    sidechain_resolver=sidechain_resolver,
                 )
                 lat = _estimate_branch_latency_samples(branch)
             band_outputs.append((weight, processed, lat))
@@ -1340,6 +1348,7 @@ class MidSideFX:
         *,
         timeline: Timeline | None = None,
         sidechain_trigger: AudioBuffer | None = None,
+        sidechain_resolver: Callable[[str], AudioBuffer | None] | None = None,
     ) -> AudioBuffer:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
@@ -1360,6 +1369,7 @@ class MidSideFX:
                 n,
                 timeline=timeline,
                 sidechain_trigger=sidechain_trigger,
+                sidechain_resolver=sidechain_resolver,
             )
             mid = 0.5 * (mid_proc[0] + mid_proc[1])
             mid_lat = _estimate_branch_latency_samples(self._mid_chain)
@@ -1373,6 +1383,7 @@ class MidSideFX:
                 n,
                 timeline=timeline,
                 sidechain_trigger=sidechain_trigger,
+                sidechain_resolver=sidechain_resolver,
             )
             side = 0.5 * (side_proc[0] + side_proc[1])
             side_lat = _estimate_branch_latency_samples(self._side_chain)
@@ -1670,7 +1681,7 @@ def channel_utility(
     """Deprecated alias for :func:`track_utility`."""
     warnings.warn(
         "channel_utility() is deprecated; use track_utility() instead.",
-        DeprecationWarning,
+        VibewhlDeprecationWarning,
         stacklevel=2,
     )
     return track_utility(
@@ -1694,68 +1705,19 @@ def phase_align(
     mix: float = 1.0,
 ) -> AudioBuffer:
     """Time- and polarity-align ``buf`` to a ``reference`` AudioBuffer via GCC-PHAT cross-correlation."""
-    from scipy.fft import irfft, next_fast_len, rfft, rfftfreq
+    from vibewhl.core._null_test import gcc_phat_align
 
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     m = float(np.clip(float(mix), 0.0, 1.0))
     if reference is None or reference.num_samples == 0 or m <= 0.0:
         return AudioBuffer(buf.data.copy())
-    max_ms = float(np.clip(float(max_shift_ms), 0.1, 100.0))
-    max_lag = min(buf.num_samples - 1, max(1, round(max_ms * 1e-3 * SAMPLE_RATE)))
-
-    n = buf.num_samples
-    dry = buf.data.astype(np.float64)
-    ref_n = min(n, reference.num_samples)
-    sig_m = 0.5 * (dry[0, :ref_n] + dry[1, :ref_n])
-    ref_m = 0.5 * (
-        reference.data[0, :ref_n].astype(np.float64)
-        + reference.data[1, :ref_n].astype(np.float64)
+    aligned, _, _ = gcc_phat_align(
+        buf,
+        reference,
+        max_shift_ms=max_shift_ms,
+        polarity_check=polarity_check,
+        sub_sample=sub_sample,
+        mix=m,
     )
-    if (
-        float(np.sqrt(np.mean(sig_m**2))) <= 1e-12
-        or float(np.sqrt(np.mean(ref_m**2))) <= 1e-12
-    ):
-        return AudioBuffer(buf.data.copy())
-
-    nfft = int(next_fast_len(ref_n * 2))
-    s_fft = rfft(sig_m, n=nfft)
-    r_fft = rfft(ref_m, n=nfft)
-    cross = r_fft * np.conj(s_fft)
-    # Mild PHAT weighting keeps sharp transient peaks without amplifying silent bins
-    denom = np.maximum(np.abs(cross), 1e-9 * np.max(np.abs(cross)) + 1e-15)
-    cc = irfft(cross / np.sqrt(denom), n=nfft)
-
-    # Extract lag window [-max_lag, +max_lag]
-    pos = cc[: max_lag + 1]
-    neg = cc[nfft - max_lag :]
-    window = np.concatenate([neg, pos])  # index k corresponds to lag = k - max_lag
-
-    if polarity_check:
-        idx = int(np.argmax(np.abs(window)))
-        invert = bool(window[idx] < 0.0)
-    else:
-        idx = int(np.argmax(window))
-        invert = False
-
-    lag = float(idx - max_lag)
-    if sub_sample and 0 < idx < window.size - 1:
-        y_m1 = abs(float(window[idx - 1]))
-        y_0 = abs(float(window[idx]))
-        y_p1 = abs(float(window[idx + 1]))
-        denom_p = y_m1 - 2.0 * y_0 + y_p1
-        if abs(denom_p) > 1e-12:
-            delta = float(np.clip(0.5 * (y_m1 - y_p1) / denom_p, -0.5, 0.5))
-            lag += delta
-
-    # Shift dry by +lag samples (positive lag means buf was early relative to reference -> delay it)
-    nfft_shift = int(next_fast_len(n + max_lag + 64))
-    freqs = rfftfreq(nfft_shift, d=1.0)
-    phase_ramp = np.exp(-2j * np.pi * freqs * lag)
-    wet = np.empty_like(dry)
-    for ch in range(2):
-        shifted = irfft(rfft(dry[ch], n=nfft_shift) * phase_ramp, n=nfft_shift)[:n]
-        wet[ch] = -shifted if invert else shifted
-
-    out = (1.0 - m) * dry + m * wet
-    return AudioBuffer(out.astype(np.float32))
+    return aligned

@@ -68,6 +68,43 @@ def _adsr(
     return env.astype(np.float32, copy=False)
 
 
+def _chunked_stereo_rbj_lowpass(
+    stereo: np.ndarray,
+    *,
+    cutoff_hz: float,
+    resonance: float = 0.05,
+    poles: int = 4,
+    chunk_size: int = 32768,
+) -> np.ndarray:
+    """Apply 2- or 4-pole RBJ lowpass to ``(2, N)`` float32 stereo in chunks with float64 ``zi``."""
+    arr = np.asarray(stereo, dtype=np.float32)
+    n = arr.shape[1]
+    if n < 8:
+        return arr
+    fc = float(np.clip(cutoff_hz, 35.0, SAMPLE_RATE * 0.44))
+    if fc >= SAMPLE_RATE * 0.43 and resonance <= 0.05:
+        return arr
+    q = float(0.65 + 7.5 * (np.clip(resonance, 0.0, 0.95) ** 1.6))
+    sos1 = _rbj_lowpass_sos(fc, q)
+    if poles >= 4:
+        sos2 = _rbj_lowpass_sos(fc, max(0.707, q * 0.65))
+        sos = np.vstack([sos1, sos2])
+    else:
+        sos = sos1
+    from scipy import signal
+
+    zi = np.zeros((sos.shape[0], arr.shape[0], 2), dtype=np.float64)
+    out = np.empty_like(arr, dtype=np.float32)
+    step = max(256, int(chunk_size))
+    for start in range(0, n, step):
+        end = min(n, start + step)
+        y_blk, zi = signal.sosfilt(
+            sos, arr[:, start:end].astype(np.float64), axis=1, zi=zi
+        )
+        out[:, start:end] = y_blk.astype(np.float32)
+    return out
+
+
 def _apply_stereo_chorus(
     stereo: np.ndarray,
     *,
@@ -76,24 +113,35 @@ def _apply_stereo_chorus(
     mix: float = 0.3,
 ) -> np.ndarray:
     """Clean-room stereo BBD-style modulated delay chorus on ``(2, N)`` float32 audio."""
+    arr = np.asarray(stereo, dtype=np.float32)
     wet_mix = float(np.clip(mix, 0.0, 1.0))
-    n = stereo.shape[1]
+    n = arr.shape[1]
     if wet_mix <= 1e-4 or n < 16:
-        return stereo
-    t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
+        return arr
     base_delay = 0.012 * float(SAMPLE_RATE)
     depth_samp = float(np.clip(depth_ms, 0.2, 20.0)) * 0.001 * float(SAMPLE_RATE)
-    lfo_l = np.sin(2.0 * np.pi * float(rate_hz) * t)
-    lfo_r = np.sin(2.0 * np.pi * float(rate_hz) * t + 0.5 * np.pi)
-    idx = np.arange(n, dtype=np.float64)
-    pos_l = np.clip(idx - (base_delay + depth_samp * lfo_l), 0.0, float(n - 1))
-    pos_r = np.clip(idx - (base_delay + depth_samp * lfo_r), 0.0, float(n - 1))
-    wet_l = np.interp(pos_l, idx, stereo[0].astype(np.float64))
-    wet_r = np.interp(pos_r, idx, stereo[1].astype(np.float64))
-    dry_gain = 1.0 - 0.5 * wet_mix
-    out = np.empty_like(stereo, dtype=np.float32)
-    out[0] = (dry_gain * stereo[0] + wet_mix * wet_l).astype(np.float32)
-    out[1] = (dry_gain * stereo[1] + wet_mix * wet_r).astype(np.float32)
+    omega = 2.0 * math.pi * float(rate_hz) / float(SAMPLE_RATE)
+    dry_gain = np.float32(1.0 - 0.5 * wet_mix)
+    wet_gain = np.float32(wet_mix)
+    max_idx = float(n - 1)
+    out = np.empty((2, n), dtype=np.float32)
+    chunk = 32768
+    for start in range(0, n, chunk):
+        end = min(n, start + chunk)
+        idx = np.arange(start, end, dtype=np.float64)
+        phase = omega * idx
+        pos_l = np.clip(idx - (base_delay + depth_samp * np.sin(phase)), 0.0, max_idx)
+        pos_r = np.clip(idx - (base_delay + depth_samp * np.cos(phase)), 0.0, max_idx)
+        i0_l = pos_l.astype(np.intp)
+        i1_l = np.minimum(i0_l + 1, n - 1)
+        frac_l = (pos_l - i0_l).astype(np.float32)
+        wet_l = arr[0, i0_l] + frac_l * (arr[0, i1_l] - arr[0, i0_l])
+        i0_r = pos_r.astype(np.intp)
+        i1_r = np.minimum(i0_r + 1, n - 1)
+        frac_r = (pos_r - i0_r).astype(np.float32)
+        wet_r = arr[1, i0_r] + frac_r * (arr[1, i1_r] - arr[1, i0_r])
+        out[0, start:end] = dry_gain * arr[0, start:end] + wet_gain * wet_l
+        out[1, start:end] = dry_gain * arr[1, start:end] + wet_gain * wet_r
     return out
 
 
@@ -172,6 +220,7 @@ def _apply_liquid_lowpass(
             oversample=4,
             sample_rate=SAMPLE_RATE,
             frames_first=True,
+            chunk_size=65536,
         ).astype(np.float64)
     if poles >= 4:
         sos2 = _rbj_lowpass_sos(fc, max(0.707, q * 0.65))

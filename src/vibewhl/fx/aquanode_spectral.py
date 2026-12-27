@@ -586,16 +586,18 @@ class CepstralMorph:
 
     @staticmethod
     def _cepstral_envelope(mag: np.ndarray, lifter: int) -> np.ndarray:
-        log_m = np.log(np.maximum(mag, 1e-6))
-        ceps = np.fft.irfft(log_m, axis=-1)
-        n_c = ceps.shape[-1]
+        from vibewhl.core.dsp import cepstral_lifter_f32
+
+        log_m = np.log(np.maximum(np.asarray(mag, dtype=np.float32), np.float32(1e-6)))
+        n_c = (log_m.shape[-1] - 1) * 2
         k = min(lifter, n_c // 2)
-        mask = np.zeros(n_c, dtype=np.float64)
-        mask[:k] = 1.0
+        mask = np.zeros(n_c, dtype=np.float32)
+        mask[:k] = np.float32(1.0)
         if k > 1:
-            mask[-k + 1 :] = 1.0
-        smooth_log = np.fft.rfft(ceps * mask, axis=-1).real
-        return np.exp(np.clip(smooth_log, -20.0, 20.0))
+            mask[-k + 1 :] = np.float32(1.0)
+        smooth_log = cepstral_lifter_f32(log_m, mask, n=n_c)
+        np.clip(smooth_log, np.float32(-20.0), np.float32(20.0), out=smooth_log)
+        return np.exp(smooth_log)
 
     def process(
         self, buf: AudioBuffer, target: AudioBuffer | None = None

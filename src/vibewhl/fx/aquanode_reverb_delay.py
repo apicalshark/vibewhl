@@ -15,6 +15,7 @@ import numpy as np
 from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.dsp import (
     convolve_stereo_ir,
+    estimate_delay_tail_sec,
     pitch_shift_overlap_add,
 )
 from vibewhl.core.dsp import fractional_delay_line as _fractional_delay_line
@@ -24,6 +25,7 @@ from vibewhl.fx._ecosystem_base import (
     _blend,
     _CallableFX,
     _sanitize_stereo,
+    _TailPreservingFX,
     _validate_finite,
 )
 
@@ -46,52 +48,13 @@ __all__ = [
 ]
 
 
-def _resolve_tail_samples(
-    preserve_tail: bool,
-    tail_sec: float | None,
-    default_tail_s: float,
-    sr: int,
-    max_tail_s: float = 16.0,
-) -> int:
-    """Resolve tail extension length in samples when ``preserve_tail=True``."""
-    if not preserve_tail:
-        return 0
-    sec = float(default_tail_s if tail_sec is None else tail_sec)
-    sec = max(0.0, min(sec, float(max_tail_s)))
-    return round(sec * sr)
-
-
 def _feedback_tail_sec(
     delay_ms: float, feedback: float, max_tail_s: float = 16.0
 ) -> float:
     """Estimate -60 dB decay time in seconds for a feedback delay line."""
-    d_s = max(0.001, float(delay_ms) * 0.001)
-    fb = float(np.clip(feedback, 0.0, 0.99))
-    if fb <= 1e-4:
-        return min(max_tail_s, d_s)
-    # fb^k = 1e-3 => k = -3 / log10(fb)
-    n_taps = math.ceil(-3.0 / math.log10(fb))
-    return min(max_tail_s, float(n_taps) * d_s)
-
-
-def _apply_tail_fade(wet: np.ndarray, sr: int, fade_ms: float = 20.0) -> np.ndarray:
-    """Apply a raised-cosine fade-out on the tail of ``wet`` to prevent hard-cut clicks."""
-    out_n = wet.shape[1]
-    fade_n = min(out_n, round(fade_ms * 0.001 * sr))
-    if fade_n <= 1:
-        return wet
-    out = wet.copy()
-    fade = (
-        0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fade_n, dtype=np.float32)))
-    ).astype(np.float32)
-    out[:, -fade_n:] *= fade[np.newaxis, :]
-    return out
-
-
-def _pad_dry(dry: np.ndarray, out_n: int) -> np.ndarray:
-    if out_n <= dry.shape[1]:
-        return dry[:, :out_n]
-    return np.pad(dry, ((0, 0), (0, out_n - dry.shape[1])), mode="constant")
+    return estimate_delay_tail_sec(
+        max(0.001, float(delay_ms) * 0.001), feedback, max_sec=max_tail_s
+    )
 
 
 def _convolve_stereo_ir(
@@ -117,7 +80,7 @@ def _pitch_shift_resample(x: np.ndarray, semitones: float) -> np.ndarray:
 
 
 @dataclass
-class AquatonReverb(_CallableFX):
+class AquatonReverb(_TailPreservingFX):
     """Deep underwater algorithmic FDN/diffuser reverb with dark damping and modulation."""
 
     decay_s: float = 3.2
@@ -139,8 +102,7 @@ class AquatonReverb(_CallableFX):
         self.mod_rate_hz = _validate_finite("mod_rate_hz", self.mod_rate_hz, 0.05, 8.0)
         self.predelay_ms = _validate_finite("predelay_ms", self.predelay_ms, 0.0, 250.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
-        if self.tail_sec is not None:
-            self.tail_sec = _validate_finite("tail_sec", self.tail_sec, 0.0, 16.0)
+        self._validate_tail_params()
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         """Apply deep underwater algorithmic reverb to ``buf``."""
@@ -171,9 +133,7 @@ class AquatonReverb(_CallableFX):
             )
         norm = float(np.sqrt(np.mean(ir_f**2) * ir_len)) + 1e-6
         ir_f = (ir_f / norm).astype(np.float32)
-        tail_n = _resolve_tail_samples(
-            self.preserve_tail, self.tail_sec, self.decay_s, sr
-        )
+        tail_n = self._resolve_tail_samples(self.decay_s, sr)
         out_n = n + tail_n
         wet = _convolve_stereo_ir(dry, ir_f, out_len=out_n, apply_fade=True, sr=sr)
         # Subtle underwater chorus modulation on wet path
@@ -191,11 +151,11 @@ class AquatonReverb(_CallableFX):
                     _fractional_delay_line(wet[1], d_r),
                 ]
             )
-        return _blend(_pad_dry(dry, out_n), wet, self.mix)
+        return _blend(self._pad_dry_for_tail(dry, out_n), wet, self.mix)
 
 
 @dataclass
-class BloomReverb(_CallableFX):
+class BloomReverb(_TailPreservingFX):
     """Slow-attack blooming diffuse reverb tail."""
 
     decay_s: float = 4.0
@@ -213,8 +173,7 @@ class BloomReverb(_CallableFX):
             "damping_hz", self.damping_hz, 400.0, 20000.0
         )
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
-        if self.tail_sec is not None:
-            self.tail_sec = _validate_finite("tail_sec", self.tail_sec, 0.0, 16.0)
+        self._validate_tail_params()
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         """Apply slow-attack blooming reverb to ``buf``."""
@@ -232,18 +191,16 @@ class BloomReverb(_CallableFX):
         ir = rng.standard_normal((2, ir_len)) * env[np.newaxis, :]
         ir_f = _one_pole_lowpass(ir.astype(np.float32), self.damping_hz, sr)
         norm = float(np.sqrt(np.sum(ir_f**2) / 2.0)) + 1e-6
-        tail_n = _resolve_tail_samples(
-            self.preserve_tail, self.tail_sec, self.decay_s + self.bloom_s, sr
-        )
+        tail_n = self._resolve_tail_samples(self.decay_s + self.bloom_s, sr)
         out_n = n + tail_n
         wet = _convolve_stereo_ir(
             dry, (ir_f / norm).astype(np.float32), out_len=out_n, apply_fade=True, sr=sr
         )
-        return _blend(_pad_dry(dry, out_n), wet, self.mix)
+        return _blend(self._pad_dry_for_tail(dry, out_n), wet, self.mix)
 
 
 @dataclass
-class SmoothHall(_CallableFX):
+class SmoothHall(_TailPreservingFX):
     """Lush dense concert-hall algorithmic reverb with early reflections and smooth tail."""
 
     decay_s: float = 2.6
@@ -263,8 +220,7 @@ class SmoothHall(_CallableFX):
         )
         self.width = _validate_finite("width", self.width, 0.0, 1.5)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
-        if self.tail_sec is not None:
-            self.tail_sec = _validate_finite("tail_sec", self.tail_sec, 0.0, 16.0)
+        self._validate_tail_params()
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         """Apply dense concert-hall reverb to ``buf``."""
@@ -291,18 +247,16 @@ class SmoothHall(_CallableFX):
         side = 0.5 * (ir_f[0] - ir_f[1]) * float(self.width)
         ir_w = np.vstack([mid + side, mid - side])
         norm = float(np.sqrt(np.sum(ir_w**2) / 2.0)) + 1e-6
-        tail_n = _resolve_tail_samples(
-            self.preserve_tail, self.tail_sec, self.decay_s, sr
-        )
+        tail_n = self._resolve_tail_samples(self.decay_s, sr)
         out_n = n + tail_n
         wet = _convolve_stereo_ir(
             dry, (ir_w / norm).astype(np.float32), out_len=out_n, apply_fade=True, sr=sr
         )
-        return _blend(_pad_dry(dry, out_n), wet, self.mix)
+        return _blend(self._pad_dry_for_tail(dry, out_n), wet, self.mix)
 
 
 @dataclass
-class ShimmerReverb(_CallableFX):
+class ShimmerReverb(_TailPreservingFX):
     """Pitch-shifted octave/fifth feedback shimmer reverb."""
 
     decay_s: float = 3.5
@@ -326,8 +280,7 @@ class ShimmerReverb(_CallableFX):
             "damping_hz", self.damping_hz, 500.0, 20000.0
         )
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
-        if self.tail_sec is not None:
-            self.tail_sec = _validate_finite("tail_sec", self.tail_sec, 0.0, 16.0)
+        self._validate_tail_params()
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         """Apply pitch-shifted shimmer reverb to ``buf``."""
@@ -359,11 +312,11 @@ class ShimmerReverb(_CallableFX):
             ) * shifted_wet
         else:
             wet = base_wet
-        return _blend(_pad_dry(dry, out_n), wet, self.mix)
+        return _blend(self._pad_dry_for_tail(dry, out_n), wet, self.mix)
 
 
 @dataclass
-class SpringerReverb(_CallableFX):
+class SpringerReverb(_TailPreservingFX):
     """Metallic dispersive allpass spring reverb."""
 
     decay_s: float = 1.8
@@ -379,8 +332,7 @@ class SpringerReverb(_CallableFX):
         self.dispersion = _validate_finite("dispersion", self.dispersion, 0.0, 0.95)
         self.tension = _validate_finite("tension", self.tension, 0.0, 1.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
-        if self.tail_sec is not None:
-            self.tail_sec = _validate_finite("tail_sec", self.tail_sec, 0.0, 16.0)
+        self._validate_tail_params()
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         """Apply dispersive allpass metallic spring reverb to ``buf``."""
@@ -389,12 +341,10 @@ class SpringerReverb(_CallableFX):
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
         n = buf.num_samples
-        tail_n = _resolve_tail_samples(
-            self.preserve_tail, self.tail_sec, self.decay_s, sr
-        )
+        tail_n = self._resolve_tail_samples(self.decay_s, sr)
         out_n = n + tail_n
         if self.mix <= 0.0:
-            return AudioBuffer(_pad_dry(dry, out_n))
+            return AudioBuffer(self._pad_dry_for_tail(dry, out_n))
         wet = np.zeros_like(dry, dtype=np.float32)
         base_delays = (29, 43, 67, 101, 149)
         scale = 0.7 + 0.8 * self.tension
@@ -426,11 +376,11 @@ class SpringerReverb(_CallableFX):
         wet = _convolve_stereo_ir(
             wet, (ir_f / np.float32(norm)), out_len=out_n, apply_fade=True, sr=sr
         )
-        return _blend(_pad_dry(dry, out_n), wet, self.mix)
+        return _blend(self._pad_dry_for_tail(dry, out_n), wet, self.mix)
 
 
 @dataclass
-class SpringTank(_CallableFX):
+class SpringTank(_TailPreservingFX):
     """Physical multi-spring tank with chirp dispersion and surf-style drip."""
 
     decay_s: float = 2.2
@@ -448,8 +398,7 @@ class SpringTank(_CallableFX):
         self.springs = int(_validate_finite("springs", float(self.springs), 1.0, 6.0))
         self.tone_hz = _validate_finite("tone_hz", self.tone_hz, 500.0, 14000.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
-        if self.tail_sec is not None:
-            self.tail_sec = _validate_finite("tail_sec", self.tail_sec, 0.0, 16.0)
+        self._validate_tail_params()
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         """Apply physical multi-spring tank reverb with drip to ``buf``."""
@@ -483,18 +432,16 @@ class SpringTank(_CallableFX):
             _one_pole_lowpass(ir.astype(np.float32), self.tone_hz, sr), 140.0, sr
         )
         norm = float(np.sqrt(np.sum(ir_f**2) / 2.0)) + 1e-6
-        tail_n = _resolve_tail_samples(
-            self.preserve_tail, self.tail_sec, self.decay_s, sr
-        )
+        tail_n = self._resolve_tail_samples(self.decay_s, sr)
         out_n = n + tail_n
         wet = _convolve_stereo_ir(
             dry, (ir_f / norm).astype(np.float32), out_len=out_n, apply_fade=True, sr=sr
         )
-        return _blend(_pad_dry(dry, out_n), wet, self.mix)
+        return _blend(self._pad_dry_for_tail(dry, out_n), wet, self.mix)
 
 
 @dataclass
-class ADelaySR(_CallableFX):
+class ADelaySR(_TailPreservingFX):
     """Sample-rate-coupled / aliasing stereo delay."""
 
     delay_ms: float = 280.0
@@ -517,8 +464,7 @@ class ADelaySR(_CallableFX):
             "stereo_offset_ms", self.stereo_offset_ms, -200.0, 200.0
         )
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
-        if self.tail_sec is not None:
-            self.tail_sec = _validate_finite("tail_sec", self.tail_sec, 0.0, 16.0)
+        self._validate_tail_params()
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         """Apply sample-rate-coupled aliasing stereo delay to ``buf``."""
@@ -539,9 +485,7 @@ class ADelaySR(_CallableFX):
         default_tail = _feedback_tail_sec(
             max(self.delay_ms, self.delay_ms + self.stereo_offset_ms), self.feedback
         )
-        tail_n = _resolve_tail_samples(
-            self.preserve_tail, self.tail_sec, default_tail, sr
-        )
+        tail_n = self._resolve_tail_samples(default_tail, sr)
         out_n = n + tail_n
         wet = np.zeros((2, out_n), dtype=np.float32)
         for ch, d in ((0, d_l), (1, d_r)):
@@ -553,8 +497,8 @@ class ADelaySR(_CallableFX):
                 tap += d
                 gain *= self.feedback
         if not self.preserve_tail:
-            wet = _apply_tail_fade(wet, sr)
-        return _blend(_pad_dry(dry, out_n), wet, self.mix)
+            wet = self._apply_tail_fade(wet, sr)
+        return _blend(self._pad_dry_for_tail(dry, out_n), wet, self.mix)
 
 
 def _dub_echo_kernel(
@@ -696,7 +640,7 @@ def _tape_echo_kernel(
 
 
 @dataclass
-class DubEcho(_CallableFX):
+class DubEcho(_TailPreservingFX):
     """Tape-saturated dub feedback delay with HP/LP feedback path and spring splash."""
 
     delay_ms: float = 375.0
@@ -723,8 +667,7 @@ class DubEcho(_CallableFX):
             "spring_splash", self.spring_splash, 0.0, 1.0
         )
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
-        if self.tail_sec is not None:
-            self.tail_sec = _validate_finite("tail_sec", self.tail_sec, 0.0, 16.0)
+        self._validate_tail_params()
         self.oversample = validate_oversample(self.oversample)
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
@@ -743,11 +686,9 @@ class DubEcho(_CallableFX):
         default_tail = _feedback_tail_sec(self.delay_ms, self.feedback) + (
             1.4 if self.spring_splash > 0.0 else 0.0
         )
-        tail_n = _resolve_tail_samples(
-            self.preserve_tail, self.tail_sec, default_tail, sr
-        )
+        tail_n = self._resolve_tail_samples(default_tail, sr)
         out_n = n + tail_n
-        dry_ext = _pad_dry(dry, out_n)
+        dry_ext = self._pad_dry_for_tail(dry, out_n)
         sr_os = sr * self.oversample
         d_os = max(1, round(self.delay_ms * 0.001 * sr_os))
         lp_fc = float(np.clip(self.lp_hz, 20.0, 0.45 * sr_os))
@@ -774,12 +715,12 @@ class DubEcho(_CallableFX):
             ).process(AudioBuffer(wet))
             wet = splash.data
         if not self.preserve_tail:
-            wet = _apply_tail_fade(wet, sr)
+            wet = self._apply_tail_fade(wet, sr)
         return _blend(dry_ext, wet, self.mix)
 
 
 @dataclass
-class TapeEcho(_CallableFX):
+class TapeEcho(_TailPreservingFX):
     """Multi-head tape echo with wow/flutter and magnetic saturation."""
 
     delay_ms: float = 320.0
@@ -807,8 +748,7 @@ class TapeEcho(_CallableFX):
         self.saturation = _validate_finite("saturation", self.saturation, 0.5, 8.0)
         self.tone_hz = _validate_finite("tone_hz", self.tone_hz, 500.0, 18000.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
-        if self.tail_sec is not None:
-            self.tail_sec = _validate_finite("tail_sec", self.tail_sec, 0.0, 16.0)
+        self._validate_tail_params()
         self.oversample = validate_oversample(self.oversample)
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
@@ -828,11 +768,9 @@ class TapeEcho(_CallableFX):
         default_tail = _feedback_tail_sec(
             self.delay_ms * max(head_ratios_tuple), self.feedback
         )
-        tail_n = _resolve_tail_samples(
-            self.preserve_tail, self.tail_sec, default_tail, sr
-        )
+        tail_n = self._resolve_tail_samples(default_tail, sr)
         out_n = n + tail_n
-        dry_ext = _pad_dry(dry, out_n)
+        dry_ext = self._pad_dry_for_tail(dry, out_n)
         sr_os = float(sr * self.oversample)
         base_d = self.delay_ms * 0.001 * sr_os
         head_ratios = np.asarray(head_ratios_tuple, dtype=np.float64)
@@ -887,12 +825,12 @@ class TapeEcho(_CallableFX):
             frames_first=True,
         )
         if not self.preserve_tail:
-            wet = _apply_tail_fade(wet, sr)
+            wet = self._apply_tail_fade(wet, sr)
         return _blend(dry_ext, wet, self.mix)
 
 
 @dataclass
-class MultibandDelay(_CallableFX):
+class MultibandDelay(_TailPreservingFX):
     """3-band crossover independent stereo delay with per-band feedback."""
 
     low_delay_ms: float = 180.0
@@ -933,8 +871,7 @@ class MultibandDelay(_CallableFX):
             "high_crossover_hz", self.high_crossover_hz, 400.0, 16000.0
         )
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
-        if self.tail_sec is not None:
-            self.tail_sec = _validate_finite("tail_sec", self.tail_sec, 0.0, 16.0)
+        self._validate_tail_params()
 
     def _delay_band(
         self, band: np.ndarray, delay_ms: float, feedback: float, sr: int, out_n: int
@@ -963,9 +900,7 @@ class MultibandDelay(_CallableFX):
             _feedback_tail_sec(self.mid_delay_ms, self.mid_feedback),
             _feedback_tail_sec(self.high_delay_ms, self.high_feedback),
         )
-        tail_n = _resolve_tail_samples(
-            self.preserve_tail, self.tail_sec, default_tail, sr
-        )
+        tail_n = self._resolve_tail_samples(default_tail, sr)
         out_n = n + tail_n
         low = _one_pole_lowpass(dry, self.low_crossover_hz, sr)
         rest = dry - low
@@ -979,12 +914,12 @@ class MultibandDelay(_CallableFX):
             + self._delay_band(high, self.high_delay_ms, self.high_feedback, sr, out_n)
         )
         if not self.preserve_tail:
-            wet = _apply_tail_fade(wet, sr)
-        return _blend(_pad_dry(dry, out_n), wet, self.mix)
+            wet = self._apply_tail_fade(wet, sr)
+        return _blend(self._pad_dry_for_tail(dry, out_n), wet, self.mix)
 
 
 @dataclass
-class FreeDelay(_CallableFX):
+class FreeDelay(_TailPreservingFX):
     """Fractional-sample smoothly modulated stereo delay."""
 
     delay_l_ms: float = 210.0
@@ -1005,8 +940,7 @@ class FreeDelay(_CallableFX):
             "mod_depth_ms", self.mod_depth_ms, 0.0, 50.0
         )
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
-        if self.tail_sec is not None:
-            self.tail_sec = _validate_finite("tail_sec", self.tail_sec, 0.0, 16.0)
+        self._validate_tail_params()
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         """Apply smoothly modulated fractional-sample stereo delay to ``buf``."""
@@ -1018,11 +952,9 @@ class FreeDelay(_CallableFX):
         default_tail = _feedback_tail_sec(
             max(self.delay_l_ms, self.delay_r_ms), self.feedback
         )
-        tail_n = _resolve_tail_samples(
-            self.preserve_tail, self.tail_sec, default_tail, sr
-        )
+        tail_n = self._resolve_tail_samples(default_tail, sr)
         out_n = n + tail_n
-        dry_ext = _pad_dry(dry, out_n)
+        dry_ext = self._pad_dry_for_tail(dry, out_n)
         t = np.arange(out_n, dtype=np.float64) / float(sr)
         mod_l = self.mod_depth_ms * np.sin(2.0 * math.pi * self.mod_rate_hz * t)
         mod_r = self.mod_depth_ms * np.cos(2.0 * math.pi * self.mod_rate_hz * t)
@@ -1041,7 +973,7 @@ class FreeDelay(_CallableFX):
                 gain *= self.feedback
                 k += 1
         if not self.preserve_tail:
-            wet = _apply_tail_fade(wet, sr)
+            wet = self._apply_tail_fade(wet, sr)
         return _blend(dry_ext, wet, self.mix)
 
 
@@ -1217,7 +1149,7 @@ class AudioStretcher(_CallableFX):
 
 
 @dataclass
-class ChorusVerb83(_CallableFX):
+class ChorusVerb83(_TailPreservingFX):
     """Vintage 1983 stereo chorus-into-reverb ambient unit."""
 
     chorus_rate_hz: float = 0.6
@@ -1241,8 +1173,7 @@ class ChorusVerb83(_CallableFX):
             "damping_hz", self.damping_hz, 400.0, 18000.0
         )
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
-        if self.tail_sec is not None:
-            self.tail_sec = _validate_finite("tail_sec", self.tail_sec, 0.0, 16.0)
+        self._validate_tail_params()
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         """Apply vintage 1983 chorus-into-reverb processing to ``buf``."""
@@ -1285,4 +1216,6 @@ class ChorusVerb83(_CallableFX):
             preserve_tail=self.preserve_tail,
             tail_sec=self.tail_sec,
         ).process(AudioBuffer(chorused.astype(np.float32)))
-        return _blend(_pad_dry(dry, verb.num_samples), verb.data, self.mix)
+        return _blend(
+            self._pad_dry_for_tail(dry, verb.num_samples), verb.data, self.mix
+        )

@@ -13,9 +13,9 @@ from vibewhl import AudioBuffer, Session, Timeline
 
 def test_configure_genre_console_and_catalogs_importable() -> None:
     from vibewhl.assembly.catalog import effect_catalog, instrument_catalog
-    from vibewhl.instruments import configure_genre_console
+    from vibewhl.assembly.workflow import create_studio_session
 
-    assert callable(configure_genre_console)
+    assert callable(create_studio_session)
     instruments = instrument_catalog()
     assert "Synth" in instruments
     assert "supersaw" in instruments["Synth"]["presets"]

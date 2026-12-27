@@ -9,7 +9,11 @@ import warnings
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
-from vibewhl.core.errors import AssetNotFoundError, ParameterValidationError
+from vibewhl.core.errors import (
+    AssetNotFoundError,
+    ParameterValidationError,
+    VibewhlDeprecationWarning,
+)
 
 
 def _validate_scaffold_source_path(
@@ -1419,7 +1423,7 @@ def scaffold_project(
     """Deprecated alias for :func:`scaffold_session`."""
     warnings.warn(
         "scaffold_project() is deprecated; use scaffold_session() instead.",
-        DeprecationWarning,
+        VibewhlDeprecationWarning,
         stacklevel=2,
     )
     return scaffold_session(

@@ -14,11 +14,11 @@ from vibewhl.assembly._session_models import RenderBundle
 from vibewhl.assembly._session_render_export import _stage_and_publish_render_outputs
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer, ClipGuard
 from vibewhl.core.dither import DitherMode
+from vibewhl.core.dsp import MAX_AUTO_TAIL_SEC
 from vibewhl.core.export import ExportConfig, ExportMetadata
 from vibewhl.core.timeline import Timeline
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.master import DeliveryPreset, MasterLook, MasterPipeline
-from vibewhl.fx.reverb import _MAX_AUTO_TAIL_SEC
 
 if TYPE_CHECKING:
     from vibewhl.assembly.session import Session
@@ -451,7 +451,7 @@ def render_session_variants(
                 session.master_fx
             ) + estimate_chain_tail_sec(var_effective_post)
             var_tail_sec = min(
-                _MAX_AUTO_TAIL_SEC,
+                MAX_AUTO_TAIL_SEC,
                 max(v_track_tail, v_bus_tail) + v_master_tail,
             )
         else:

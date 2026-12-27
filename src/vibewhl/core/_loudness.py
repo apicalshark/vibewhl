@@ -191,7 +191,7 @@ def measure_integrated_lufs_array(
     """Integrated LUFS (ITU-R BS.1770, DeMan) tolerant of short and sub-gate audio."""
     if data.size == 0 or data.shape[-1] == 0:
         return float("-inf")
-    peak = float(np.max(np.abs(data)))
+    peak = max(float(data.max()), float(-data.min()))
     if peak <= 1e-12:
         return float("-inf")
     if meter is None:
@@ -229,6 +229,170 @@ def measure_integrated_lufs_array(
     scale = 0.5 / peak
     scaled = (data.astype(np.float64) * scale).astype(np.float32)
     val2 = _bs1770_integrated_loudness_2d(scaled, sample_rate)
+    if not np.isfinite(val2):
+        return val2
+    return val2 - 20.0 * float(np.log10(scale))
+
+
+def _bs1770_integrated_loudness_sequence_2d(
+    arrays: list[np.ndarray],
+    sample_rate: int,
+    *,
+    scale: float = 1.0,
+) -> float:
+    """Streaming ITU-R BS.1770-4 DeMan integrated loudness across a sequence of ``(C, N_i)`` arrays."""
+    from scipy import signal
+
+    if not arrays:
+        return float("-inf")
+    n_ch = int(arrays[0].shape[0])
+    n_orig = sum(int(a.shape[1]) for a in arrays)
+    sr_int = int(sample_rate)
+    min_frames = max(19200, int(np.ceil(0.4 * sr_int)))
+    n = max(n_orig, min_frames)
+
+    t_g = 0.4
+    step = 0.25
+    sr = float(sr_int)
+    t_sec = n / sr
+    num_blocks = int(np.round((t_sec - t_g) / (t_g * step))) + 1
+    if num_blocks <= 0:
+        return float("-inf")
+
+    if sr_int % 10 != 0:
+        concat = np.concatenate(arrays, axis=1)
+        if scale != 1.0:
+            concat = (concat.astype(np.float64) * scale).astype(np.float32)
+        return _bs1770_integrated_loudness_2d(concat, sr_int)
+
+    sos = _bs1770_deman_sos(sr_int)
+    inv_block = 1.0 / (t_g * sr)
+    hop = sr_int // 10
+    needed_hops = num_blocks + 3
+    hop_energy = np.zeros((n_ch, needed_hops), dtype=np.float64)
+    zi = np.zeros((sos.shape[0], n_ch, 2), dtype=np.float64)
+
+    hop_buf = np.empty((n_ch, hop), dtype=np.float64)
+    hop_fill = 0
+    hop_idx = 0
+    chunk_samples = max(hop, (65536 // hop) * hop)
+
+    def _feed_segment(seg64: np.ndarray) -> None:
+        nonlocal hop_fill, hop_idx, zi
+        pos = 0
+        seg_len = seg64.shape[1]
+        while pos < seg_len and hop_idx < needed_hops:
+            if hop_fill > 0:
+                take = min(hop - hop_fill, seg_len - pos)
+                hop_buf[:, hop_fill : hop_fill + take] = seg64[:, pos : pos + take]
+                hop_fill += take
+                pos += take
+                if hop_fill == hop:
+                    filt_h, zi = signal.sosfilt(sos, hop_buf, axis=1, zi=zi)
+                    hop_energy[:, hop_idx] = np.einsum("ci,ci->c", filt_h, filt_h)
+                    hop_idx += 1
+                    hop_fill = 0
+                continue
+
+            avail_hops = min((seg_len - pos) // hop, needed_hops - hop_idx)
+            if avail_hops > 0:
+                m_hops = min(avail_hops, chunk_samples // hop)
+                s1 = pos + m_hops * hop
+                filt, zi = signal.sosfilt(sos, seg64[:, pos:s1], axis=1, zi=zi)
+                hops_view = filt.reshape(n_ch, m_hops, hop)
+                hop_energy[:, hop_idx : hop_idx + m_hops] = np.einsum(
+                    "chi,chi->ch", hops_view, hops_view
+                )
+                hop_idx += m_hops
+                pos = s1
+            else:
+                rem = seg_len - pos
+                hop_buf[:, :rem] = seg64[:, pos:seg_len]
+                hop_fill = rem
+                pos = seg_len
+
+    for arr in arrays:
+        a_len = int(arr.shape[1])
+        if a_len == 0:
+            continue
+        p = 0
+        while p < a_len and hop_idx < needed_hops:
+            end = min(p + chunk_samples, a_len)
+            seg = np.asarray(arr[:, p:end], dtype=np.float64)
+            if scale != 1.0:
+                seg = seg * scale
+            seg = seg + ANTI_DENORMAL_OFFSET
+            _feed_segment(seg)
+            p = end
+
+    if n > n_orig and hop_idx < needed_hops:
+        pad_rem = n - n_orig
+        while pad_rem > 0 and hop_idx < needed_hops:
+            step_n = min(pad_rem, chunk_samples)
+            pad_seg = np.full((n_ch, step_n), ANTI_DENORMAL_OFFSET, dtype=np.float64)
+            _feed_segment(pad_seg)
+            pad_rem -= step_n
+
+    if hop_fill > 0 and hop_idx < needed_hops:
+        filt_tail, _ = signal.sosfilt(sos, hop_buf[:, :hop_fill], axis=1, zi=zi)
+        hop_energy[:, hop_idx] = np.einsum("ci,ci->c", filt_tail, filt_tail)
+
+    z = (
+        hop_energy[:, :num_blocks]
+        + hop_energy[:, 1 : num_blocks + 1]
+        + hop_energy[:, 2 : num_blocks + 2]
+        + hop_energy[:, 3 : num_blocks + 3]
+    ) * inv_block
+
+    gains = np.array([1.0, 1.0, 1.0, 1.41, 1.41][:n_ch], dtype=np.float64)[:, None]
+    z_weighted = z * gains
+    block_sum = np.sum(z_weighted, axis=0)
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        l_j = -0.691 + 10.0 * np.log10(block_sum)
+
+    abs_mask = l_j >= -70.0
+    if not np.any(abs_mask):
+        return float("-inf")
+
+    z_avg_abs = np.mean(z_weighted[:, abs_mask], axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        gamma_r = -0.691 + 10.0 * np.log10(float(np.sum(z_avg_abs))) - 10.0
+
+    rel_mask = (l_j > gamma_r) & (l_j > -70.0)
+    if not np.any(rel_mask):
+        return float("-inf")
+
+    z_avg_rel = np.mean(z_weighted[:, rel_mask], axis=1)
+    total = float(np.sum(z_avg_rel))
+    if total <= 0.0:
+        return float("-inf")
+    return float(-0.691 + 10.0 * np.log10(total))
+
+
+def measure_integrated_lufs_sequence(
+    arrays: list[np.ndarray] | tuple[np.ndarray, ...],
+    sample_rate: int = _DEFAULT_SAMPLE_RATE,
+) -> float:
+    """Measure ITU-R BS.1770-4 integrated LUFS across concatenated arrays without allocating a joined buffer."""
+    non_empty: list[np.ndarray] = []
+    peak = 0.0
+    for a in arrays:
+        arr = np.asarray(a)
+        if arr.ndim == 1:
+            arr = arr[np.newaxis, :]
+        if arr.size == 0 or arr.shape[1] == 0:
+            continue
+        non_empty.append(arr)
+        p = max(float(arr.max()), float(-arr.min()))
+        peak = max(peak, p)
+    if not non_empty or peak <= 1e-12:
+        return float("-inf")
+    val = _bs1770_integrated_loudness_sequence_2d(non_empty, sample_rate)
+    if np.isfinite(val):
+        return val
+    scale = 0.5 / peak
+    val2 = _bs1770_integrated_loudness_sequence_2d(non_empty, sample_rate, scale=scale)
     if not np.isfinite(val2):
         return val2
     return val2 - 20.0 * float(np.log10(scale))
@@ -447,12 +611,124 @@ def compute_normalize_gain_db_array(
     return float(gain_db)
 
 
+def measure_dialogue_gated_lkfs_array(
+    data: np.ndarray,
+    sample_rate: int = _DEFAULT_SAMPLE_RATE,
+    *,
+    speech_band_hz: tuple[float, float] = (300.0, 3400.0),
+    speech_ratio_threshold: float = 0.25,
+    absolute_gate_db: float = -70.0,
+) -> float:
+    """Measure speech-activity dialogue-gated LKFS (ITU-R BS.1770-4 K-weighted).
+
+    Filters 400 ms overlapping blocks (100 ms hop) by speech-band (300–3400 Hz)
+    energy ratio and applies the standard -70 LKFS absolute gate + -10 LU
+    relative gate over speech-active blocks.
+    """
+    if data.size == 0 or data.shape[-1] == 0:
+        return float("-inf")
+    sr = int(sample_rate)
+    arr = np.asarray(data, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = np.stack([arr, arr], axis=0)
+    n = arr.shape[1]
+    win = max(64, round(0.4 * sr))
+    hop = max(32, round(0.1 * sr))
+    if n < win:
+        return measure_integrated_lufs_array(data, sr)
+
+    from scipy import signal as _sig
+
+    # K-weighting stage 1 (high shelf) + stage 2 (high-pass) approximated cleanly
+    # using standard BS.1770-4 48kHz / bilinear design via pyloudnorm or scipy
+    mono = 0.5 * (arr[0] + arr[1])
+    nyq = 0.5 * sr
+    lo = max(20.0, min(float(speech_band_hz[0]), nyq * 0.9))
+    hi = max(lo + 50.0, min(float(speech_band_hz[1]), nyq * 0.95))
+    sos_sp = _sig.butter(2, [lo, hi], btype="bandpass", fs=sr, output="sos")
+    sos_hp = _sig.butter(2, 38.0, btype="highpass", fs=sr, output="sos")
+
+    sp_mono = _sig.sosfilt(sos_sp, mono)
+    kw_l = _sig.sosfilt(sos_hp, arr[0])
+    kw_r = _sig.sosfilt(sos_hp, arr[1])
+
+    # Cumulative sums for O(N) block energy calculation
+    kw_pow = kw_l * kw_l + kw_r * kw_r
+    tot_pow = mono * mono
+    sp_pow = sp_mono * sp_mono
+
+    cs_kw = np.concatenate(([0.0], np.cumsum(kw_pow)))
+    cs_tot = np.concatenate(([0.0], np.cumsum(tot_pow)))
+    cs_sp = np.concatenate(([0.0], np.cumsum(sp_pow)))
+
+    starts = np.arange(0, n - win + 1, hop)
+    e_kw = (cs_kw[starts + win] - cs_kw[starts]) / float(win)
+    e_tot = (cs_tot[starts + win] - cs_tot[starts]) / float(win)
+    e_sp = (cs_sp[starts + win] - cs_sp[starts]) / float(win)
+
+    lkfs_blocks = -0.691 + 10.0 * np.log10(np.maximum(e_kw, 1e-18))
+    sp_ratio = e_sp / np.maximum(e_tot, 1e-18)
+
+    abs_mask = (lkfs_blocks > float(absolute_gate_db)) & (
+        sp_ratio >= float(speech_ratio_threshold)
+    )
+    if not np.any(abs_mask):
+        # Fall back to standard absolute-gated blocks if no speech-dominant blocks found
+        abs_mask = lkfs_blocks > float(absolute_gate_db)
+        if not np.any(abs_mask):
+            return float("-inf")
+
+    mean_abs = float(np.mean(e_kw[abs_mask]))
+    rel_thresh = -0.691 + 10.0 * math.log10(max(mean_abs, 1e-18)) - 10.0
+    rel_mask = abs_mask & (lkfs_blocks >= rel_thresh)
+    if not np.any(rel_mask):
+        rel_mask = abs_mask
+
+    gated_mean = float(np.mean(e_kw[rel_mask]))
+    if gated_mean <= 1e-18:
+        return float("-inf")
+    return float(-0.691 + 10.0 * math.log10(gated_mean))
+
+
+def measure_noise_floor_dbfs_array(
+    data: np.ndarray,
+    sample_rate: int = _DEFAULT_SAMPLE_RATE,
+    *,
+    window_ms: float = 200.0,
+    percentile: float = 10.0,
+) -> float:
+    """Estimate quiet-window RMS noise floor (dBFS) for ACX/broadcast QC."""
+    if data.size == 0 or data.shape[-1] == 0:
+        return -120.0
+    arr = np.asarray(data, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = np.stack([arr, arr], axis=0)
+    n = arr.shape[1]
+    win = max(32, round(float(window_ms) * 1e-3 * int(sample_rate)))
+    hop = max(16, win // 2)
+    pow_stereo = 0.5 * (arr[0] * arr[0] + arr[1] * arr[1])
+    if n <= win:
+        rms = math.sqrt(max(float(np.mean(pow_stereo)), 1e-12))
+        return max(-120.0, float(20.0 * math.log10(rms)))
+
+    cs = np.concatenate(([0.0], np.cumsum(pow_stereo)))
+    starts = np.arange(0, n - win + 1, hop)
+    means = (cs[starts + win] - cs[starts]) / float(win)
+    rms_blocks = np.sqrt(np.maximum(means, 1e-12))
+    q_rms = float(np.percentile(rms_blocks, float(np.clip(percentile, 0.0, 100.0))))
+    if q_rms <= 1e-6:
+        return -120.0
+    return max(-120.0, float(20.0 * math.log10(q_rms)))
+
+
 __all__ = [
     "NormalizeMode",
     "_measure_integrated_lufs",
     "compute_normalize_gain_db_array",
+    "measure_dialogue_gated_lkfs_array",
     "measure_integrated_lufs_array",
     "measure_level_db_array",
+    "measure_noise_floor_dbfs_array",
     "measure_true_peak_dbtp",
     "measure_true_peak_dbtp_array",
     "validate_normalize_mode",

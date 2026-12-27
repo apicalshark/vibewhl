@@ -659,6 +659,7 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 "name": self.reference_name,
             },
             "take_lanes": take_lanes_info,
+            "folder_tree": self.get_folder_tree(),
             "playlist": {
                 "clips": playlist_clips,
                 "take_lanes": take_lanes_info,

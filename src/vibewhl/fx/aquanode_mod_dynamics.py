@@ -1677,32 +1677,36 @@ class LivePitchFormant(_CallableFX):
 
         # 2. Frame-wise real-cepstrum formant envelope warping
         if abs(self.formant_semitones) > 1e-3 and n >= 16:
+            from vibewhl.core.dsp import cepstral_lifter_f32
+
             n_fft = min(1024, max(64, 1 << int(math.log2(max(64, n)))))
             hop_f = max(16, n_fft // 4)
             spec, fft = stft_stereo_f32(pitched, n_fft, hop_f)
             n_bins = spec.shape[2]
-            mag = np.abs(spec).astype(np.float64)
-            log_mag = np.log(np.maximum(mag, 1e-7))
-            ceps = np.fft.irfft(log_mag, n=fft, axis=-1)
+            mag = np.abs(spec)
+            log_mag = np.log(np.maximum(mag, np.float32(1e-7)))
             q_cut = max(8, min(fft // 8, round(sr / 700.0)))
-            lifter = np.zeros(fft, dtype=np.float64)
-            lifter[0] = 1.0
-            lifter[1:q_cut] = 1.0
-            lifter[fft - q_cut + 1 :] = 1.0
+            lifter = np.zeros(fft, dtype=np.float32)
+            lifter[0] = np.float32(1.0)
+            lifter[1:q_cut] = np.float32(1.0)
+            lifter[fft - q_cut + 1 :] = np.float32(1.0)
             if q_cut < fft // 2:
-                lifter[q_cut] = 0.5
-                lifter[fft - q_cut] = 0.5
-            env_log = np.fft.rfft(
-                ceps * lifter[np.newaxis, np.newaxis, :], n=fft, axis=-1
-            ).real
-            bins = np.arange(n_bins, dtype=np.float64)
-            warped_bins = np.clip(bins / f_ratio, 0.0, float(n_bins - 1))
-            warped_env = np.empty_like(env_log)
-            for ch in range(2):
-                for fr in range(spec.shape[1]):
-                    warped_env[ch, fr] = np.interp(warped_bins, bins, env_log[ch, fr])
-            gain = np.exp(np.clip(warped_env - env_log, -3.0, 3.0)).astype(np.float32)
-            wet = istft_stereo_f32((spec * gain).astype(np.complex64), n, fft, hop_f)
+                lifter[q_cut] = np.float32(0.5)
+                lifter[fft - q_cut] = np.float32(0.5)
+            env_log = cepstral_lifter_f32(log_mag, lifter, n=fft)
+            bins = np.arange(n_bins, dtype=np.float32)
+            warped_bins = np.clip(
+                bins / np.float32(f_ratio), np.float32(0.0), np.float32(n_bins - 1)
+            )
+            i0 = warped_bins.astype(np.intp)
+            i1 = np.minimum(i0 + 1, n_bins - 1)
+            frac = (warped_bins - i0.astype(np.float32))[np.newaxis, np.newaxis, :]
+            warped_env = (
+                env_log[:, :, i0] * (np.float32(1.0) - frac) + env_log[:, :, i1] * frac
+            )
+            diff = np.clip(warped_env - env_log, np.float32(-3.0), np.float32(3.0))
+            spec *= np.exp(diff)
+            wet = istft_stereo_f32(spec, n, fft, hop_f)
         else:
             wet = pitched.astype(np.float32, copy=False)
         return _blend(dry, wet, self.mix)

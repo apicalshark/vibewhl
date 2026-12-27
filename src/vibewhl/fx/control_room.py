@@ -336,11 +336,27 @@ def apply_control_room_dsp(
     mono: bool = False,
     dim_db: float = 0.0,
     fx: Any = None,
+    loudness_target: Any = None,
+    loudness_allow_boost: bool = False,
+    codec_preview: str | None = None,
+    codec_bitrate: str | int = "128k",
+    codec_artifacts_only: bool = False,
 ) -> AudioBuffer:
     """Run the full non-printing Control Room monitoring DSP chain on ``buf``."""
     cur = buf
     if fx is not None:
         cur = fx.process(cur)
+    if loudness_target is not None:
+        from vibewhl.core.delivery import apply_streaming_normalization
+
+        cur = apply_streaming_normalization(
+            cur, loudness_target, allow_boost=loudness_allow_boost
+        )
+    if codec_preview is not None:
+        from vibewhl.core.delivery import roundtrip_lossy_codec
+
+        report = roundtrip_lossy_codec(cur, codec_preview, bitrate=codec_bitrate)
+        cur = report.artifact_delta if codec_artifacts_only else report.decoded
     if speaker_profile != "nearfield":
         cur = apply_speaker_profile(cur, speaker_profile)
     if headphone_cal:

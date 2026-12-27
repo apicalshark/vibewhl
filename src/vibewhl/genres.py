@@ -8,6 +8,7 @@ Scheduled for removal in v0.4.0 (ADR 0011).
 
 import warnings
 
+from vibewhl.core.errors import VibewhlDeprecationWarning
 from vibewhl.core.playlist import build_anime_structure
 from vibewhl.fx.effects import (
     future_bass_wobble,
@@ -35,7 +36,7 @@ from vibewhl.theory import (
 warnings.warn(
     "Importing from 'vibewhl.genres' is deprecated and will be removed in v0.4.0; "
     "import from 'vibewhl.instruments', 'vibewhl.core', 'vibewhl.fx', or 'vibewhl.theory' instead.",
-    DeprecationWarning,
+    VibewhlDeprecationWarning,
     stacklevel=2,
 )
 

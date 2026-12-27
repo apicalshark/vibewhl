@@ -162,6 +162,10 @@ def validate_session_mix_params_helper(session: Any, report: Any) -> None:
     for v_name, vca in session.vca_groups.items():
         _chk(f"vca:{v_name}.fader_db", "VCAGroup.fader_db", vca.fader_db)
 
+    from vibewhl.assembly._session_folders import validate_folders_helper
+
+    validate_folders_helper(session, report)
+
     for kind, mapping in (("track", session.tracks), ("bus", session.buses)):
         label = "Track" if kind == "track" else "Bus"
         for name, obj in mapping.items():
@@ -203,12 +207,18 @@ def validate_session_mix_params_helper(session: Any, report: Any) -> None:
                     )
 
     for idx, route in enumerate(session.sidechains):
-        if route.mode not in ("fullband", "multiband", "dynamic_eq"):
+        if route.mode not in (
+            "fullband",
+            "multiband",
+            "dynamic_eq",
+            "spectral",
+            "vocal_rider",
+        ):
             report.add_error(
                 code="invalid_sidechain_mode",
                 location=f"sidechain[{idx}].mode",
                 message=f"Unknown SidechainRoute mode '{route.mode}'.",
-                hint="Use one of: fullband, multiband, dynamic_eq.",
+                hint="Use one of: fullband, multiband, dynamic_eq, spectral, vocal_rider.",
             )
         if route.trigger_tap is not None and route.trigger_tap not in (
             "pre_fx",
@@ -280,6 +290,41 @@ def validate_session_mix_params_helper(session: Any, report: Any) -> None:
                 ),
                 hint="Set key_hp_hz < key_lp_hz for the sidechain detector bandpass filter.",
             )
+
+    from vibewhl.fx._stage_ops import collect_fx_sidechain_keys
+
+    fx_owners: list[tuple[str, Any]] = [
+        *((f"track:{tname}.fx", trk.fx) for tname, trk in session.tracks.items()),
+        *((f"bus:{bname}.fx", bus.fx) for bname, bus in session.buses.items()),
+    ]
+    if getattr(session, "master_fx", None) is not None:
+        fx_owners.append(("master_fx", session.master_fx))
+    for loc, fx_obj in fx_owners:
+        for sc_key in collect_fx_sidechain_keys(fx_obj):
+            kind, val = session._parse_trigger_spec(sc_key, default_track_tap="post_fx")
+            if kind == "bus":
+                if str(val) not in session.buses:
+                    report.add_error(
+                        code="unknown_fx_sidechain_key",
+                        location=loc,
+                        message=f"FX stage references unknown sidechain bus '{sc_key}'.",
+                        hint=f"Add bus '{val}' or update the symbolic sidechain key.",
+                    )
+            elif kind in ("pre_fx", "post_fx"):
+                if str(val) not in session.tracks:
+                    report.add_error(
+                        code="unknown_fx_sidechain_key",
+                        location=loc,
+                        message=f"FX stage references unknown sidechain track '{sc_key}'.",
+                        hint=f"Add track '{val}' or update the symbolic sidechain key.",
+                    )
+            else:
+                report.add_error(
+                    code="unknown_fx_sidechain_key",
+                    location=loc,
+                    message=f"FX stage references unknown sidechain key '{sc_key}'.",
+                    hint="Use a valid track name, 'pre_fx:<track>', 'post_fx:<track>', or 'bus:<bus>'.",
+                )
 
 
 def validate_export_options_helper(
@@ -596,8 +641,48 @@ def _resolve_midi_fx_target(
     mchain: Any,
     tail: str,
     raw_target: str,
-) -> tuple[int, str]:
-    """Resolve and validate a MIDI FX stage parameter target like '0.rate'."""
+) -> tuple[Any, ...]:
+    """Resolve and validate a MIDI FX target on ``MidiFXChain`` or ``MidiFXRack``."""
+    from vibewhl.core.midi_fx_rack import MidiFXRack
+
+    if isinstance(mchain, MidiFXRack):
+        cleaned = tail.strip()
+        low = cleaned.lower()
+        if low == "chain_selector":
+            return ("chain_selector", "chain_selector")
+        if low.startswith("macro_") and low[6:].isdigit():
+            m_idx = int(low[6:]) - 1
+            if 0 <= m_idx < 8:
+                return ("macro", m_idx)
+            raise ParameterValidationError(
+                f"MIDI FX rack macro '{cleaned}' out of range on track '{owner}' (expected macro_1..macro_8)"
+            )
+        parts = [p.strip() for p in cleaned.replace(":", ".").split(".") if p.strip()]
+        if len(parts) < 3:
+            raise ParameterValidationError(
+                f"MidiFXRack target '{raw_target}' on track '{owner}' must be "
+                "'macro_1..8', 'chain_selector', or '<chain>.<stage>.<param>'"
+            )
+        c_spec, s_spec, p_name = parts[0], parts[1], ".".join(parts[2:])
+        c_idx: int | None = None
+        if c_spec.lstrip("-").isdigit():
+            ci = int(c_spec)
+            if -len(mchain.chains) <= ci < len(mchain.chains):
+                c_idx = ci if ci >= 0 else len(mchain.chains) + ci
+        else:
+            for i, ch in enumerate(mchain.chains):
+                if ch.name == c_spec:
+                    c_idx = i
+                    break
+        if c_idx is None:
+            raise ParameterValidationError(
+                f"MidiFXRack chain '{c_spec}' not found on track '{owner}'"
+            )
+        st_idx, st_param = _resolve_midi_fx_target(
+            owner, mchain.chains[c_idx].midi_fx, f"{s_spec}.{p_name}", raw_target
+        )
+        return ("chain_stage", c_idx, int(st_idx), str(st_param))
+
     sep_idxs = [idx for idx, ch in enumerate(tail) if ch in ".:"]
     if not sep_idxs:
         raise ParameterValidationError(

@@ -701,12 +701,22 @@ class _SessionTargetsMixin(_SessionMixinHost):
             assert obj.fx is not None
             return float(obj.fx.get_stage(int(stage_idx)).get_param(str(param)))
         if category == "midi_fx":
-            stage_idx, param = extra
             mchain = getattr(obj, "midi_fx", None)
             if mchain is None:
                 raise ParameterValidationError(
-                    f"Track '{owner}' has no midi_fx chain for parameter '{param}'"
+                    f"Track '{owner}' has no midi_fx chain for target '{extra}'"
                 )
+            if isinstance(extra, tuple) and extra and isinstance(extra[0], str):
+                rk = extra[0]
+                if rk == "chain_selector":
+                    return float(getattr(mchain, "chain_selector", 0.0))
+                if rk == "macro":
+                    return float(mchain.macros[int(extra[1])])
+                if rk == "chain_stage":
+                    _, c_idx, s_idx, p_name = extra
+                    st = mchain.chains[int(c_idx)].midi_fx.stages[int(s_idx)]
+                    return float(st.get_param(str(p_name)))
+            stage_idx, param = extra
             st = mchain.stages[int(stage_idx)]
             val = st.get_param(str(param))
             if isinstance(val, bool) or not isinstance(val, (int, float)):

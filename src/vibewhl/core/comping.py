@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from dataclasses import dataclass, field
+import math
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -819,8 +820,259 @@ def split_on_transients(
     return slices
 
 
+@dataclass
+class PhaseLockedCompGroup:
+    """Phase-locked multitrack comp group sharing identical cut/crossfade boundaries.
+
+    Ensures multi-mic recordings (e.g. drum kits, stereo acoustic pairs) switch
+    takes at identical sample boundaries and optionally propagates warp markers
+    from ``q_reference_track`` across all member tracks.
+    """
+
+    name: str
+    track_names: list[str]
+    comp_regions: list[CompRegion] = field(default_factory=list)
+    default_crossfade_ms: float = 15.0
+    phase_locked: bool = True
+    q_reference_track: str | None = None
+
+    def __post_init__(self) -> None:
+        self.name = str(self.name).strip()
+        if not self.name:
+            raise ParameterValidationError(
+                "PhaseLockedCompGroup.name must be non-empty.",
+                parameter="name",
+                value=self.name,
+            )
+        cleaned = [str(t).strip() for t in self.track_names if str(t).strip()]
+        if not cleaned:
+            raise ParameterValidationError(
+                "PhaseLockedCompGroup.track_names must contain at least one track name.",
+                parameter="track_names",
+                value=self.track_names,
+            )
+        # Preserve order while deduplicating
+        self.track_names = list(dict.fromkeys(cleaned))
+        if (
+            not math.isfinite(float(self.default_crossfade_ms))
+            or float(self.default_crossfade_ms) < 0.0
+        ):
+            raise ParameterValidationError(
+                f"default_crossfade_ms must be >= 0, got {self.default_crossfade_ms}",
+                parameter="default_crossfade_ms",
+                value=self.default_crossfade_ms,
+            )
+        self.default_crossfade_ms = float(self.default_crossfade_ms)
+        self.phase_locked = bool(self.phase_locked)
+        if self.q_reference_track is not None:
+            ref = str(self.q_reference_track).strip()
+            if ref not in self.track_names:
+                raise ParameterValidationError(
+                    f"q_reference_track {ref!r} must be one of track_names {self.track_names}.",
+                    parameter="q_reference_track",
+                    value=ref,
+                )
+            self.q_reference_track = ref
+
+    def add_region(
+        self,
+        start_beat: float,
+        end_beat: float,
+        take_index: int,
+        *,
+        crossfade_ms: float | None = None,
+        gain_db: float = 0.0,
+    ) -> CompRegion:
+        """Add a shared :class:`CompRegion` synchronized across all member tracks."""
+        reg = CompRegion(
+            start_beat=float(start_beat),
+            end_beat=float(end_beat),
+            take_index=int(take_index),
+            crossfade_ms=(
+                self.default_crossfade_ms
+                if crossfade_ms is None
+                else float(crossfade_ms)
+            ),
+            gain_db=float(gain_db),
+        )
+        self.comp_regions.append(reg)
+        self.comp_regions.sort(key=lambda r: float(r.start_beat))
+        return reg
+
+    def validate_take_lanes(
+        self,
+        take_lanes: Mapping[str, TakeLane],
+        *,
+        strict: bool = False,
+    ) -> list[str]:
+        """Validate that all member tracks exist in ``take_lanes`` and have compatible takes."""
+        issues: list[str] = []
+        counts: dict[str, int] = {}
+        for tname in self.track_names:
+            lane = take_lanes.get(tname)
+            if lane is None:
+                issues.append(f"Missing TakeLane for group member track {tname!r}.")
+                continue
+            counts[tname] = len(lane.takes)
+            for reg in self.comp_regions:
+                if reg.take_index < 0 or reg.take_index >= len(lane.takes):
+                    issues.append(
+                        f"Track {tname!r} has {len(lane.takes)} take(s); "
+                        f"comp region references take_index={reg.take_index}."
+                    )
+        if self.phase_locked and len(set(counts.values())) > 1:
+            issues.append(
+                f"Phase-locked comp group {self.name!r} has mismatched take counts: {counts}."
+            )
+        if strict and issues:
+            raise ParameterValidationError(
+                "; ".join(issues),
+                parameter="take_lanes",
+            )
+        return issues
+
+    def flatten(
+        self,
+        take_lanes: Mapping[str, TakeLane],
+        timeline: Timeline,
+        *,
+        quantize_grid_beats: float | None = None,
+        quantize_strength: float = 1.0,
+    ) -> dict[str, list[AudioClip | PatternClip]]:
+        """Flatten all member tracks with synchronized comp regions and optional Q-reference warp."""
+        self.validate_take_lanes(take_lanes, strict=True)
+
+        # Optional phase-locked warp propagation from q_reference_track
+        warped_lanes: dict[str, TakeLane] = {}
+        if self.q_reference_track is not None and quantize_grid_beats is not None:
+            from vibewhl.core.warp import (
+                apply_phase_locked_warp,
+                quantize_multitrack_warp_markers,
+            )
+
+            ref_lane = take_lanes[self.q_reference_track]
+            n_takes = len(ref_lane.takes)
+            per_track_takes: dict[str, list[AudioClip | PatternClip]] = {
+                tname: list(take_lanes[tname].takes) for tname in self.track_names
+            }
+            for take_idx in range(n_takes):
+                ref_clip = per_track_takes[self.q_reference_track][take_idx]
+                if not isinstance(ref_clip, AudioClip):
+                    continue
+                member_bufs: dict[str, AudioBuffer] = {}
+                for tname in self.track_names:
+                    c = per_track_takes[tname][take_idx]
+                    if isinstance(c, AudioClip):
+                        if isinstance(c.source, AudioBuffer):
+                            member_bufs[tname] = c.source
+                        else:
+                            member_bufs[tname] = AudioBuffer.load_wav(c.source)
+                if len(member_bufs) >= 1 and self.q_reference_track in member_bufs:
+                    markers = quantize_multitrack_warp_markers(
+                        member_bufs,
+                        timeline=timeline,
+                        grid=float(quantize_grid_beats),
+                        strength=float(quantize_strength),
+                        master_key=self.q_reference_track,
+                    )
+                    if markers:
+                        warped = apply_phase_locked_warp(
+                            member_bufs,
+                            markers,
+                            timeline=timeline,
+                        )
+                        if isinstance(warped, dict):
+                            for tname, w_buf in warped.items():
+                                orig = per_track_takes[tname][take_idx]
+                                if isinstance(orig, AudioClip):
+                                    per_track_takes[tname][take_idx] = replace(
+                                        orig,
+                                        source=w_buf,
+                                    )
+            for tname in self.track_names:
+                orig_lane = take_lanes[tname]
+                warped_lanes[tname] = TakeLane(
+                    takes=per_track_takes[tname],
+                    comp_regions=list(self.comp_regions),
+                    default_crossfade_ms=self.default_crossfade_ms,
+                    mute=orig_lane.mute,
+                    name=orig_lane.name,
+                )
+        else:
+            for tname in self.track_names:
+                orig_lane = take_lanes[tname]
+                warped_lanes[tname] = TakeLane(
+                    takes=list(orig_lane.takes),
+                    comp_regions=list(self.comp_regions),
+                    default_crossfade_ms=self.default_crossfade_ms,
+                    mute=orig_lane.mute,
+                    name=orig_lane.name,
+                )
+
+        return {
+            tname: list(warped_lanes[tname].flatten(timeline=timeline))
+            for tname in self.track_names
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "track_names": list(self.track_names),
+            "comp_regions": [
+                {
+                    "start_beat": float(r.start_beat),
+                    "end_beat": float(r.end_beat),
+                    "take_index": int(r.take_index),
+                    "crossfade_ms": (
+                        float(r.crossfade_ms) if r.crossfade_ms is not None else None
+                    ),
+                    "gain_db": float(r.gain_db),
+                }
+                for r in self.comp_regions
+            ],
+            "default_crossfade_ms": float(self.default_crossfade_ms),
+            "phase_locked": bool(self.phase_locked),
+            "q_reference_track": self.q_reference_track,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PhaseLockedCompGroup:
+        if not isinstance(data, Mapping):
+            raise TypeValidationError(
+                f"PhaseLockedCompGroup.from_dict expects a mapping, got {type(data).__name__}."
+            )
+        regions = [
+            CompRegion(
+                start_beat=float(r["start_beat"]),
+                end_beat=float(r["end_beat"]),
+                take_index=int(r["take_index"]),
+                crossfade_ms=(
+                    float(r["crossfade_ms"])
+                    if r.get("crossfade_ms") is not None
+                    else None
+                ),
+                gain_db=float(r.get("gain_db", 0.0)),
+            )
+            for r in data.get("comp_regions", [])
+            if isinstance(r, Mapping)
+        ]
+        return cls(
+            name=str(data["name"]),
+            track_names=[str(t) for t in data.get("track_names", [])],
+            comp_regions=regions,
+            default_crossfade_ms=float(data.get("default_crossfade_ms", 15.0)),
+            phase_locked=bool(data.get("phase_locked", True)),
+            q_reference_track=(
+                str(data["q_reference_track"])
+                if data.get("q_reference_track") is not None
+                else None
+            ),
+        )
+
+
 __all__ = [
     "CompRegion",
+    "PhaseLockedCompGroup",
     "TakeLane",
     "split_on_transients",
     "strip_silence",

@@ -113,6 +113,22 @@ def serialize_incoming_sidechain_sends(
             }
         serialized.append(entry)
 
+    # Also track symbolic sidechain keys inside track.fx stages.
+    from vibewhl.fx._stage_ops import collect_fx_sidechain_keys
+
+    trk = session.tracks.get(track_name)
+    if trk is not None and trk.fx is not None:
+        for sc_key in collect_fx_sidechain_keys(trk.fx):
+            kind, val = session._parse_trigger_spec(sc_key, default_track_tap="post_fx")
+            if kind in ("pre_fx", "post_fx") and str(val) in session.tracks:
+                s_name = str(val)
+                dep_m: FreezeMode = "source_only" if kind == "pre_fx" else "pre_fader"
+                if dep_modes.get(s_name) != "pre_fader":
+                    dep_modes[s_name] = dep_m
+                serialized.append(
+                    {"fx_symbolic_key": sc_key, "sender": s_name, "tap": kind}
+                )
+
     return serialized, dep_modes
 
 
@@ -219,3 +235,43 @@ def assemble_freeze_sidechain_trigger(
         accum += scaled.data
 
     return AudioBuffer._from_trusted(accum)
+
+
+def make_freeze_sidechain_resolver(
+    session: Any,
+    track_name: str,
+    tl: Timeline,
+    render_samples: int,
+) -> Any:
+    """Build a sidechain_resolver for freezing ``track_name`` in ``pre_fader`` mode."""
+    from vibewhl.fx._stage_ops import collect_fx_sidechain_keys
+
+    trk = session.tracks.get(track_name)
+    if trk is None or trk.fx is None or not collect_fx_sidechain_keys(trk.fx):
+        return None
+
+    def _resolve(key: str) -> AudioBuffer | None:
+        raw = str(key).strip()
+        if not raw:
+            return None
+        kind, val = session._parse_trigger_spec(raw, default_track_tap="post_fx")
+        if kind == "bus":
+            raise ParameterValidationError(
+                f"Cannot freeze track '{track_name}' in 'pre_fader' mode because "
+                f"its FX references bus sidechain '{raw}', and buses cannot be frozen.",
+                parameter="mode",
+                value="pre_fader",
+                location=f"track:{track_name}",
+            )
+        s_name = str(val)
+        if s_name not in session.tracks:
+            return None
+        tap: Any = "pre_fx" if kind == "pre_fx" else "pre_fader"
+        dummy_send = SendRoute(
+            target=track_name, gain_db=0.0, pre_fader=True, tap=tap, sidechain_only=True
+        )
+        return _extract_sender_tap_buffer(
+            session, s_name, dummy_send, tl, render_samples
+        )
+
+    return _resolve

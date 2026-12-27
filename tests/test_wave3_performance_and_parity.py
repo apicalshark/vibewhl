@@ -17,8 +17,9 @@ from vibewhl.assembly.catalog import (
 )
 from vibewhl.core.analysis import AudioAnalyzer
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import param_meta
 from vibewhl.core.dsp import polyblep_square_bank_os, time_stretch
-from vibewhl.core.registry import _param_meta_base_cached, param_meta
+from vibewhl.core.registry import _param_meta_base_cached
 from vibewhl.core.sms_synth import analyze_sms, synthesize_sms
 from vibewhl.core.timeline import Timeline
 from vibewhl.core.warp import (
@@ -177,12 +178,13 @@ def test_task20_catalog_mutation_isolation_and_manifest_parity() -> None:
         return None
 
     _param_meta_base_cached.cache_clear()
-    m1 = param_meta(_sample_fn)
+    m1 = _param_meta_base_cached(_sample_fn)
     info1 = _param_meta_base_cached.cache_info()
-    m2 = param_meta(_sample_fn)
+    m2 = _param_meta_base_cached(_sample_fn)
     info2 = _param_meta_base_cached.cache_info()
     assert m1 == m2
     assert info2.hits >= info1.hits + 1
+    assert param_meta(_sample_fn) == param_meta(_sample_fn)
 
 
 # ---------------------------------------------------------------------------

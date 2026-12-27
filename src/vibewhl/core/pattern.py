@@ -22,8 +22,15 @@ from vibewhl.core.errors import (
     LookupValidationError,
     ParameterValidationError,
     TypeValidationError,
+    VibewhlDeprecationWarning,
 )
-from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent
+from vibewhl.core.timeline import (
+    AftertouchEvent,
+    CCEvent,
+    NoteEvent,
+    PitchBendEvent,
+    PolyAftertouchEvent,
+)
 from vibewhl.theory.harmony import Key
 
 _NOTE_FIELDS = {
@@ -139,6 +146,8 @@ class Pattern:
     name: str = ""
     cc_events: list[CCEvent] = field(default_factory=list)
     pitch_bends: list[PitchBendEvent] = field(default_factory=list)
+    aftertouch_events: list[AftertouchEvent] = field(default_factory=list)
+    polytouch_events: list[PolyAftertouchEvent] = field(default_factory=list)
     length_beats: float | None = None
     tracks: dict[str, list[NoteEvent]] = field(default_factory=dict)
 
@@ -166,6 +175,8 @@ class Pattern:
             event_ends.extend(n.start_beat + n.duration_beats for n in lane)
         event_ends.extend(e.beat for e in self.cc_events)
         event_ends.extend(e.beat for e in self.pitch_bends)
+        event_ends.extend(e.beat for e in self.aftertouch_events)
+        event_ends.extend(e.beat for e in self.polytouch_events)
         return max(event_ends, default=0.0)
 
     # Duration alias (musical length of this pattern in beats).
@@ -204,6 +215,8 @@ class Pattern:
             "notes": [n.model_dump() for n in self.notes],
             "cc_events": [e.model_dump() for e in self.cc_events],
             "pitch_bends": [e.model_dump() for e in self.pitch_bends],
+            "aftertouch_events": [e.model_dump() for e in self.aftertouch_events],
+            "polytouch_events": [e.model_dump() for e in self.polytouch_events],
             "tracks": {
                 str(tname): [n.model_dump() for n in lane]
                 for tname, lane in self.tracks.items()
@@ -225,6 +238,16 @@ class Pattern:
             e if isinstance(e, PitchBendEvent) else PitchBendEvent.model_validate(e)
             for e in (data.get("pitch_bends") or [])
         ]
+        aftertouch_events = [
+            e if isinstance(e, AftertouchEvent) else AftertouchEvent.model_validate(e)
+            for e in (data.get("aftertouch_events") or [])
+        ]
+        polytouch_events = [
+            e
+            if isinstance(e, PolyAftertouchEvent)
+            else PolyAftertouchEvent.model_validate(e)
+            for e in (data.get("polytouch_events") or [])
+        ]
         raw_tracks = data.get("tracks") or {}
         tracks: dict[str, list[NoteEvent]] = {
             str(tname): [
@@ -239,6 +262,8 @@ class Pattern:
             name=str(data.get("name", "")),
             cc_events=cc_events,
             pitch_bends=pitch_bends,
+            aftertouch_events=aftertouch_events,
+            polytouch_events=polytouch_events,
             length_beats=float(raw_len) if raw_len is not None else None,
             tracks=tracks,
         )
@@ -407,12 +432,64 @@ class Pattern:
 
     add_pitch_bend_event = add_pitch_bend
 
+    def add_aftertouch(
+        self,
+        event_or_value: AftertouchEvent | int,
+        beat: float | None = None,
+        channel: int = 0,
+    ) -> Pattern:
+        """Append an AftertouchEvent (event object or ``(value, beat)``). Returns self."""
+        if isinstance(event_or_value, AftertouchEvent):
+            ev = event_or_value.model_copy(deep=True)
+        else:
+            if beat is None:
+                raise TypeValidationError("add_aftertouch(value, ...) requires beat")
+            ev = AftertouchEvent(
+                value=int(event_or_value),
+                beat=float(beat),
+                channel=channel,
+            )
+        self.aftertouch_events.append(ev)
+        self.aftertouch_events.sort(key=lambda e: e.beat)
+        return self
+
+    add_aftertouch_event = add_aftertouch
+
+    def add_polytouch(
+        self,
+        event_or_pitch: PolyAftertouchEvent | int | str,
+        value: int | None = None,
+        beat: float | None = None,
+        channel: int = 0,
+    ) -> Pattern:
+        """Append a PolyAftertouchEvent (event object or ``(pitch, value, beat)``). Returns self."""
+        if isinstance(event_or_pitch, PolyAftertouchEvent):
+            ev = event_or_pitch.model_copy(deep=True)
+        else:
+            if value is None or beat is None:
+                raise TypeValidationError(
+                    "add_polytouch(pitch, ...) requires value and beat"
+                )
+            ev = PolyAftertouchEvent(
+                note=_coerce_pitch(event_or_pitch),
+                value=int(value),
+                beat=float(beat),
+                channel=channel,
+            )
+        self.polytouch_events.append(ev)
+        self.polytouch_events.sort(key=lambda e: e.beat)
+        return self
+
+    add_polytouch_event = add_polytouch
+
     # -- transforms (pure: return new Patterns) ----------------------------
     def _spawn(
         self,
         notes=None,
         cc_events=None,
         pitch_bends=None,
+        aftertouch_events=None,
+        polytouch_events=None,
         length_beats="keep",
         tracks=None,
     ) -> Pattern:  # type: ignore[no-untyped-def]
@@ -421,6 +498,16 @@ class Pattern:
             name=self.name,
             cc_events=list(self.cc_events) if cc_events is None else cc_events,
             pitch_bends=list(self.pitch_bends) if pitch_bends is None else pitch_bends,
+            aftertouch_events=(
+                list(self.aftertouch_events)
+                if aftertouch_events is None
+                else aftertouch_events
+            ),
+            polytouch_events=(
+                list(self.polytouch_events)
+                if polytouch_events is None
+                else polytouch_events
+            ),
             length_beats=self.length_beats if length_beats == "keep" else length_beats,
             tracks={k: list(v) for k, v in self.tracks.items()}
             if tracks is None
@@ -449,9 +536,19 @@ class Pattern:
                 out.append(n.model_copy(deep=True, update={"pitch": new_pitch}))
             return out
 
+        poly: list[PolyAftertouchEvent] = []
+        for pe in self.polytouch_events:
+            new_pitch = pe.note + semis
+            if not 0 <= new_pitch <= 127:
+                raise ParameterValidationError(
+                    f"transpose({semis:+d}) pushes polytouch pitch {pe.note} out of 0..127"
+                )
+            poly.append(pe.model_copy(deep=True, update={"note": new_pitch}))
+
         return self._spawn(
             notes=_tx(self.notes),
             tracks={k: _tx(v) for k, v in self.tracks.items()},
+            polytouch_events=poly,
         )
 
     def shift(self, beats: float = 0.0, **kwargs: Any) -> Pattern:
@@ -494,6 +591,22 @@ class Pattern:
                     f"shift({delta:+g}) moves pitch bend at beat {pb.beat} below 0"
                 )
             bends.append(pb.model_copy(deep=True, update={"beat": new_beat}))
+        at_events: list[AftertouchEvent] = []
+        for at in self.aftertouch_events:
+            new_beat = at.beat + delta
+            if new_beat < 0.0:
+                raise ParameterValidationError(
+                    f"shift({delta:+g}) moves aftertouch at beat {at.beat} below 0"
+                )
+            at_events.append(at.model_copy(deep=True, update={"beat": new_beat}))
+        poly_events: list[PolyAftertouchEvent] = []
+        for pe in self.polytouch_events:
+            new_beat = pe.beat + delta
+            if new_beat < 0.0:
+                raise ParameterValidationError(
+                    f"shift({delta:+g}) moves polytouch at beat {pe.beat} below 0"
+                )
+            poly_events.append(pe.model_copy(deep=True, update={"beat": new_beat}))
         length = None if self.length_beats is None else self.length_beats + delta
         if length is not None and length < 0.0:
             raise ParameterValidationError(
@@ -503,6 +616,8 @@ class Pattern:
             notes=notes,
             cc_events=cc,
             pitch_bends=bends,
+            aftertouch_events=at_events,
+            polytouch_events=poly_events,
             length_beats=length,
             tracks=tracks,
         )
@@ -518,6 +633,8 @@ class Pattern:
         tracks: dict[str, list[NoteEvent]] = {k: [] for k in self.tracks}
         cc: list[CCEvent] = []
         bends: list[PitchBendEvent] = []
+        at_events: list[AftertouchEvent] = []
+        poly_events: list[PolyAftertouchEvent] = []
         for i in range(int(times)):
             off = i * span
             notes.extend(
@@ -537,6 +654,14 @@ class Pattern:
                 e.model_copy(deep=True, update={"beat": e.beat + off})
                 for e in self.pitch_bends
             )
+            at_events.extend(
+                e.model_copy(deep=True, update={"beat": e.beat + off})
+                for e in self.aftertouch_events
+            )
+            poly_events.extend(
+                e.model_copy(deep=True, update={"beat": e.beat + off})
+                for e in self.polytouch_events
+            )
         length = (
             None
             if self.length_beats is None
@@ -548,6 +673,8 @@ class Pattern:
             notes=notes,
             cc_events=cc,
             pitch_bends=bends,
+            aftertouch_events=at_events,
+            polytouch_events=poly_events,
             length_beats=length,
             tracks=tracks,
         )
@@ -571,11 +698,23 @@ class Pattern:
             for e in self.pitch_bends
             if float(start_beat) <= e.beat < float(end_beat)
         ]
+        at_events = [
+            e.model_copy(deep=True, update={"beat": e.beat - float(start_beat)})
+            for e in self.aftertouch_events
+            if float(start_beat) <= e.beat < float(end_beat)
+        ]
+        poly_events = [
+            e.model_copy(deep=True, update={"beat": e.beat - float(start_beat)})
+            for e in self.polytouch_events
+            if float(start_beat) <= e.beat < float(end_beat)
+        ]
         return Pattern(
             notes=notes,
             name=self.name,
             cc_events=cc,
             pitch_bends=bends,
+            aftertouch_events=at_events,
+            polytouch_events=poly_events,
             length_beats=max(0.0, float(end_beat) - float(start_beat)),
             tracks=tracks,
         )
@@ -588,6 +727,8 @@ class Pattern:
         }
         cc = [e.model_copy(deep=True) for e in self.cc_events]
         bends = [e.model_copy(deep=True) for e in self.pitch_bends]
+        at_events = [e.model_copy(deep=True) for e in self.aftertouch_events]
+        poly_events = [e.model_copy(deep=True) for e in self.polytouch_events]
         for pat in (other, *more):
             if not isinstance(pat, Pattern):
                 raise TypeValidationError(
@@ -598,11 +739,15 @@ class Pattern:
                 tracks.setdefault(k, []).extend(n.model_copy(deep=True) for n in lane)
             cc.extend(e.model_copy(deep=True) for e in pat.cc_events)
             bends.extend(e.model_copy(deep=True) for e in pat.pitch_bends)
+            at_events.extend(e.model_copy(deep=True) for e in pat.aftertouch_events)
+            poly_events.extend(e.model_copy(deep=True) for e in pat.polytouch_events)
         notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
         for lane in tracks.values():
             lane.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
         cc.sort(key=lambda e: e.beat)
         bends.sort(key=lambda e: e.beat)
+        at_events.sort(key=lambda e: e.beat)
+        poly_events.sort(key=lambda e: e.beat)
         pats = (self, other, *more)
         if any(p.length_beats is not None for p in pats):
             length: float | None = max(
@@ -615,6 +760,8 @@ class Pattern:
             notes=notes,
             cc_events=cc,
             pitch_bends=bends,
+            aftertouch_events=at_events,
+            polytouch_events=poly_events,
             length_beats=length,
             tracks=tracks,
         )
@@ -638,28 +785,28 @@ class Pattern:
         if "timing_jitter_beats" in kwargs:
             warnings.warn(
                 "Pattern.humanize() argument 'timing_jitter_beats' is deprecated; use 'timing_beats' instead.",
-                DeprecationWarning,
+                VibewhlDeprecationWarning,
                 stacklevel=2,
             )
             timing_beats = float(kwargs.pop("timing_jitter_beats"))
         if "timing_jitter" in kwargs:
             warnings.warn(
                 "Pattern.humanize() argument 'timing_jitter' is deprecated; use 'timing_beats' instead.",
-                DeprecationWarning,
+                VibewhlDeprecationWarning,
                 stacklevel=2,
             )
             timing_beats = float(kwargs.pop("timing_jitter"))
         if "vel_jitter" in kwargs:
             warnings.warn(
                 "Pattern.humanize() argument 'vel_jitter' is deprecated; use 'velocity_range' instead.",
-                DeprecationWarning,
+                VibewhlDeprecationWarning,
                 stacklevel=2,
             )
             velocity_range = int(kwargs.pop("vel_jitter"))
         if "velocity_jitter" in kwargs:
             warnings.warn(
                 "Pattern.humanize() argument 'velocity_jitter' is deprecated; use 'velocity_range' instead.",
-                DeprecationWarning,
+                VibewhlDeprecationWarning,
                 stacklevel=2,
             )
             velocity_range = int(kwargs.pop("velocity_jitter"))
@@ -919,15 +1066,37 @@ class Pattern:
                 ),
                 key=lambda e: (e.beat, e.channel),
             )
+            rev_at = sorted(
+                (
+                    e.model_copy(
+                        deep=True, update={"beat": max(0.0, span - float(e.beat))}
+                    )
+                    for e in self.aftertouch_events
+                ),
+                key=lambda e: (e.beat, e.channel),
+            )
+            rev_poly = sorted(
+                (
+                    e.model_copy(
+                        deep=True, update={"beat": max(0.0, span - float(e.beat))}
+                    )
+                    for e in self.polytouch_events
+                ),
+                key=lambda e: (e.beat, e.channel, e.note),
+            )
         else:
             rev_cc = [e.model_copy(deep=True) for e in self.cc_events]
             rev_bends = [e.model_copy(deep=True) for e in self.pitch_bends]
+            rev_at = [e.model_copy(deep=True) for e in self.aftertouch_events]
+            rev_poly = [e.model_copy(deep=True) for e in self.polytouch_events]
 
         return self._spawn(
             notes=_rev_notes(self.notes),
             tracks={k: _rev_notes(v) for k, v in self.tracks.items()},
             cc_events=rev_cc,
             pitch_bends=rev_bends,
+            aftertouch_events=rev_at,
+            polytouch_events=rev_poly,
         )
 
     def legato(
@@ -1019,6 +1188,22 @@ class Pattern:
             if include_cc
             else [e.model_copy(deep=True) for e in self.pitch_bends]
         )
+        at_events = (
+            [
+                e.model_copy(deep=True, update={"beat": max(0.0, float(e.beat) * f)})
+                for e in self.aftertouch_events
+            ]
+            if include_cc
+            else [e.model_copy(deep=True) for e in self.aftertouch_events]
+        )
+        poly_events = (
+            [
+                e.model_copy(deep=True, update={"beat": max(0.0, float(e.beat) * f)})
+                for e in self.polytouch_events
+            ]
+            if include_cc
+            else [e.model_copy(deep=True) for e in self.polytouch_events]
+        )
         new_len = (
             float(self.length_beats) * f if self.length_beats is not None else None
         )
@@ -1028,6 +1213,8 @@ class Pattern:
             length_beats=new_len,
             cc_events=cc,
             pitch_bends=bends,
+            aftertouch_events=at_events,
+            polytouch_events=poly_events,
         )
 
     def time_warp(
@@ -1115,11 +1302,35 @@ class Pattern:
             if include_cc
             else [e.model_copy(deep=True) for e in self.pitch_bends]
         )
+        at_events = (
+            sorted(
+                (
+                    e.model_copy(deep=True, update={"beat": _map_beat(float(e.beat))})
+                    for e in self.aftertouch_events
+                ),
+                key=lambda e: (e.beat, e.channel),
+            )
+            if include_cc
+            else [e.model_copy(deep=True) for e in self.aftertouch_events]
+        )
+        poly_events = (
+            sorted(
+                (
+                    e.model_copy(deep=True, update={"beat": _map_beat(float(e.beat))})
+                    for e in self.polytouch_events
+                ),
+                key=lambda e: (e.beat, e.channel, e.note),
+            )
+            if include_cc
+            else [e.model_copy(deep=True) for e in self.polytouch_events]
+        )
         return self._spawn(
             notes=_warp_notes(self.notes),
             tracks={k: _warp_notes(v) for k, v in self.tracks.items()},
             cc_events=cc,
             pitch_bends=bends,
+            aftertouch_events=at_events,
+            polytouch_events=poly_events,
         )
 
     def strum(
@@ -1670,9 +1881,21 @@ class Pattern:
                     for e in self.pitch_bends
                     if e.channel in channels
                 ]
+                at_copy = [
+                    e.model_copy(deep=True)
+                    for e in self.aftertouch_events
+                    if e.channel in channels
+                ]
+                poly_copy = [
+                    e.model_copy(deep=True)
+                    for e in self.polytouch_events
+                    if e.note == pitch and e.channel in channels
+                ]
             else:
                 cc_copy = []
                 pb_copy = []
+                at_copy = []
+                poly_copy = []
             label = (
                 str(pitch_names[pitch])
                 if pitch_names is not None and pitch in pitch_names
@@ -1684,6 +1907,8 @@ class Pattern:
                 name=sub_name,
                 cc_events=cc_copy,
                 pitch_bends=pb_copy,
+                aftertouch_events=at_copy,
+                polytouch_events=poly_copy,
                 length_beats=self.length_beats,
             )
         return result
@@ -1711,6 +1936,8 @@ class Pattern:
         if track is None:
             channels.update(int(e.channel) for e in self.cc_events)
             channels.update(int(e.channel) for e in self.pitch_bends)
+            channels.update(int(e.channel) for e in self.aftertouch_events)
+            channels.update(int(e.channel) for e in self.polytouch_events)
 
         result: dict[int, Pattern] = {}
         for ch in sorted(channels):
@@ -1724,6 +1951,16 @@ class Pattern:
             pb_copy = [
                 e.model_copy(deep=True) for e in self.pitch_bends if e.channel == ch
             ]
+            at_copy = [
+                e.model_copy(deep=True)
+                for e in self.aftertouch_events
+                if e.channel == ch
+            ]
+            poly_copy = [
+                e.model_copy(deep=True)
+                for e in self.polytouch_events
+                if e.channel == ch
+            ]
             label = f"ch{ch + 1}"
             sub_name = f"{self.name}_{label}" if self.name else label
             result[ch] = Pattern(
@@ -1731,6 +1968,8 @@ class Pattern:
                 name=sub_name,
                 cc_events=cc_copy,
                 pitch_bends=pb_copy,
+                aftertouch_events=at_copy,
+                polytouch_events=poly_copy,
                 length_beats=self.length_beats,
             )
         return result
@@ -1771,6 +2010,8 @@ class Pattern:
             name=self.name,
             cc_events=new_cc,
             pitch_bends=[pb.model_copy(deep=True) for pb in self.pitch_bends],
+            aftertouch_events=[e.model_copy(deep=True) for e in self.aftertouch_events],
+            polytouch_events=[e.model_copy(deep=True) for e in self.polytouch_events],
             length_beats=self.length_beats,
         )
 

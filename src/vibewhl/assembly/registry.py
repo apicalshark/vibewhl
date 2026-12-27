@@ -19,16 +19,19 @@ bounds.
 
 from __future__ import annotations
 
-import json
 import threading
 from collections.abc import Mapping
 from typing import Any
 
+from vibewhl.assembly._catalog_cache import (
+    _CatalogSnapshotCache,
+    clone_catalog_value,
+    matches_catalog_entry,
+)
 from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.catalog import (
     _POLY_VOICE_PARAMS,
     _derive_capabilities,
-    matches_tokenized_query,
     param_meta,
     parse_faust_hsliders,
 )
@@ -589,41 +592,8 @@ def _serialize_specs(specs: Mapping[str, ParameterSpec]) -> dict[str, dict[str, 
     return out
 
 
-def _matches(entry: dict[str, Any], query: str) -> bool:
-    preset_tag_tokens = [
-        str(t) for tags in (entry.get("preset_tags") or {}).values() for t in tags
-    ]
-    hay = " ".join(
-        [
-            str(entry.get("name", "")),
-            str(entry.get("namespace", "")),
-            " ".join(str(t) for t in entry.get("tags", [])),
-            " ".join(preset_tag_tokens),
-            " ".join(str(p) for p in entry.get("presets", [])),
-            " ".join(str(p) for p in entry.get("qualified_presets", [])),
-            str(entry.get("category", "")),
-            str(entry.get("description", "")),
-        ]
-    )
-    return matches_tokenized_query(hay, query)
-
-
-def _clone_catalog_value(val: Any) -> Any:
-    if isinstance(val, dict):
-        return {k: _clone_catalog_value(v) for k, v in val.items()}
-    if isinstance(val, list):
-        return [_clone_catalog_value(v) for v in val]
-    return val
-
-
-def _try_serialize_catalog_json(snapshot: dict[str, dict[str, Any]]) -> str | None:
-    try:
-        raw = json.dumps(snapshot, allow_nan=False)
-        if json.loads(raw) == snapshot:
-            return raw
-    except (TypeError, ValueError):
-        pass
-    return None
+_matches = matches_catalog_entry
+_clone_catalog_value = clone_catalog_value
 
 
 class InstrumentRegistry:
@@ -632,9 +602,7 @@ class InstrumentRegistry:
     def __init__(self) -> None:
         self._catalog_lock = threading.RLock()
         self._catalog_version: int = 0
-        self._catalog_cache: (
-            tuple[int, dict[str, dict[str, Any]], str | None] | None
-        ) = None
+        self._catalog_cache = _CatalogSnapshotCache()
 
     @property
     def catalog_version(self) -> int:
@@ -645,7 +613,7 @@ class InstrumentRegistry:
         """Invalidate cached instrument catalog snapshots and bump the registry version."""
         with self._catalog_lock:
             self._catalog_version += 1
-            self._catalog_cache = None
+            self._catalog_cache.clear()
 
     def list_registries(self) -> dict[str, Any]:
         """Return a mapping of all nine underlying sound registries."""
@@ -730,26 +698,15 @@ class InstrumentRegistry:
 
     def _get_catalog_snapshot(self) -> tuple[dict[str, dict[str, Any]], str | None]:
         with self._catalog_lock:
-            cached = self._catalog_cache
-            if cached is None or cached[0] != self._catalog_version:
-                snapshot = self._build_unfiltered_catalog()
-                cached_json = _try_serialize_catalog_json(snapshot)
-                self._catalog_cache = (self._catalog_version, snapshot, cached_json)
-                return snapshot, cached_json
-            return cached[1], cached[2]
+            version = self._catalog_version
+            return self._catalog_cache.get_or_build(
+                version, self._build_unfiltered_catalog
+            )
 
     def to_catalog(self, query: str | None = None) -> dict[str, dict[str, Any]]:
         """Build the unified metadata catalog for every instrument and sound generator."""
         snapshot, cached_json = self._get_catalog_snapshot()
-        if query:
-            return {
-                k: _clone_catalog_value(v)
-                for k, v in snapshot.items()
-                if _matches(v, query)
-            }
-        if cached_json is not None:
-            return json.loads(cached_json)  # type: ignore[no-any-return]
-        return {k: _clone_catalog_value(v) for k, v in snapshot.items()}
+        return self._catalog_cache.clone_snapshot(snapshot, cached_json, query)
 
     def _build_unfiltered_catalog(self) -> dict[str, dict[str, Any]]:
         """Build the unfiltered instrument catalog snapshot."""

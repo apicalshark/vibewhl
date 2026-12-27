@@ -1349,9 +1349,7 @@ def make_wobble_fizz_layer(
             (TOTAL_BEATS, -80.0),
         ],
     )
-    wob_fizz = future_bass_wobble(
-        gate, segments=wobble_segs, timeline=tl, q=0.8, hop=64
-    )
+    wob_fizz = future_bass_wobble(gate, segments=wobble_segs, timeline=tl, q=0.8)
     return sidechain_duck(
         wob_fizz,
         kick_buf,
@@ -1545,7 +1543,7 @@ def main() -> None:
         buf = automated_filter(
             saw_raw, mode="lowpass", cutoff_lane=build_lp_lane, timeline=tl, q=0.95
         )
-        buf = future_bass_wobble(buf, segments=wobble_segs, timeline=tl, q=1.0, hop=64)
+        buf = future_bass_wobble(buf, segments=wobble_segs, timeline=tl, q=1.0)
         buf = lomm(buf, mix=0.42, low_hz=230.0, high_hz=2400.0)
         saw_eq = Pedalboard(
             [

@@ -27,6 +27,7 @@ class ChannelLayout(StrEnum):
     FOA_FUMA = "foa_fuma"
     SURROUND_5_1 = "surround_5_1"
     SURROUND_7_1 = "surround_7_1"
+    TRUE_STEREO_IR = "true_stereo_ir"
 
 
 LAYOUT_CHANNELS: dict[ChannelLayout, tuple[str, ...]] = {
@@ -34,6 +35,7 @@ LAYOUT_CHANNELS: dict[ChannelLayout, tuple[str, ...]] = {
     ChannelLayout.FOA_FUMA: ("W", "X", "Y", "Z"),
     ChannelLayout.SURROUND_5_1: ("L", "R", "C", "LFE", "Ls", "Rs"),
     ChannelLayout.SURROUND_7_1: ("L", "R", "C", "LFE", "Ls", "Rs", "Lrs", "Rrs"),
+    ChannelLayout.TRUE_STEREO_IR: ("LL", "LR", "RL", "RR"),
 }
 
 

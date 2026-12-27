@@ -211,17 +211,33 @@ def _apply_maqam_pitch(freq_hz: float, midi_pitch: int, maqam: str) -> float:
 
 def _tape_saturate(stereo: np.ndarray, drive: float, wobble: float = 0.0) -> np.ndarray:
     """Port of ``dsp/tape.h`` warm tape saturation + subtle wow/flutter."""
-    out = np.asarray(stereo, dtype=np.float64).copy()
-    if wobble > 1e-4 and out.shape[1] > 32:
-        n = out.shape[1]
-        idx = np.arange(n, dtype=np.float64)
-        mod = (
-            np.sin(2.0 * math.pi * 0.55 * idx / SAMPLE_RATE) * 0.65
-            + np.sin(2.0 * math.pi * 4.3 * idx / SAMPLE_RATE + 1.1) * 0.35
-        )
-        shift = np.clip(idx + mod * (wobble * 18.0), 0.0, float(n - 1))
-        for ch in range(2):
-            out[ch] = np.interp(shift, idx, out[ch])
+    out = np.asarray(stereo, dtype=np.float32)
+    n = out.shape[1]
+    if wobble > 1e-4 and n > 32:
+        wobbled = np.empty_like(out)
+        chunk_size = 32768
+        wob_amp = np.float32(wobble * 18.0)
+        c1 = 2.0 * math.pi * 0.55 / float(SAMPLE_RATE)
+        c2 = 2.0 * math.pi * 4.3 / float(SAMPLE_RATE)
+        max_idx = float(n - 1)
+        for start in range(0, n, chunk_size):
+            end = min(start + chunk_size, n)
+            idx = np.arange(start, end, dtype=np.float64)
+            mod = (np.sin(c1 * idx) * 0.65 + np.sin(c2 * idx + 1.1) * 0.35).astype(
+                np.float32
+            )
+            pos = np.clip(
+                idx.astype(np.float32) + mod * wob_amp,
+                np.float32(0.0),
+                np.float32(max_idx),
+            )
+            i0 = pos.astype(np.intp)
+            i1 = np.minimum(i0 + 1, n - 1)
+            frac = pos - i0.astype(np.float32)
+            one_m = np.float32(1.0) - frac
+            wobbled[0, start:end] = out[0, i0] * one_m + out[0, i1] * frac
+            wobbled[1, start:end] = out[1, i0] * one_m + out[1, i1] * frac
+        out = wobbled
     if drive > 1e-4:
         k = np.float32(1.0 + 3.2 * float(np.clip(drive, 0.0, 1.0)))
         inv_norm = np.float32(1.0 / math.tanh(float(k)))
@@ -231,7 +247,7 @@ def _tape_saturate(stereo: np.ndarray, drive: float, wobble: float = 0.0) -> np.
             oversample=4,
             sample_rate=SAMPLE_RATE,
             linear_threshold=0.05,
-        ).astype(np.float64)
+        )
     return out
 
 
@@ -243,34 +259,60 @@ def _church_room(
     tone: float = 0.55,
 ) -> np.ndarray:
     """Fast vectorized Schroeder/FDN multi-tap room inspired by ``dsp/room.h``."""
+    arr = np.asarray(stereo, dtype=np.float32)
     m = float(np.clip(mix, 0.0, 0.95))
-    if m <= 1e-4 or stereo.shape[1] < 32:
-        return stereo
-    n = stereo.shape[1]
+    if m <= 1e-4 or arr.shape[1] < 32:
+        return arr
+    n = arr.shape[1]
     taps_ms = (17.3, 29.1, 43.7, 61.9, 83.3, 111.7, 149.3, 193.1)
-    wet = np.zeros_like(stereo, dtype=np.float64)
+    wet = np.zeros((2, n), dtype=np.float32)
     dec = max(0.15, float(decay_s))
+    chunk = 32768
     for i, ms in enumerate(taps_ms):
         d = round(ms * 0.001 * SAMPLE_RATE)
         if d <= 0 or d >= n:
             continue
-        g = math.exp(-ms * 0.001 / dec) * (0.42 / math.sqrt(float(len(taps_ms))))
-        sign = 1.0 if (i % 2 == 0) else -1.0
+        g = np.float32(
+            math.exp(-ms * 0.001 / dec) * (0.42 / math.sqrt(float(len(taps_ms))))
+        )
+        sg = g if (i % 2 == 0) else -g
         ch_src = i % 2
-        wet[0, d:] += sign * g * stereo[ch_src, : n - d]
-        wet[1, d:] -= sign * g * stereo[1 - ch_src, : n - d]
-    # Add second-generation diffuse tail
+        ch_alt = 1 - ch_src
+        for start in range(d, n, chunk):
+            end = min(n, start + chunk)
+            wet[0, start:end] += sg * arr[ch_src, start - d : end - d]
+            wet[1, start:end] -= sg * arr[ch_alt, start - d : end - d]
+    # Add second-generation diffuse tail (reverse chunks <= d preserve non-recursive read)
     for j, ms in enumerate((251.0, 337.0, 443.0)):
         d = round(ms * 0.001 * SAMPLE_RATE)
         if d <= 0 or d >= n:
             continue
-        g = math.exp(-ms * 0.001 / dec) * 0.28
-        wet[0, d:] += g * (wet[1, : n - d] if j % 2 else wet[0, : n - d])
-        wet[1, d:] += g * (wet[0, : n - d] if j % 2 else wet[1, : n - d])
+        g = np.float32(math.exp(-ms * 0.001 / dec) * 0.28)
+        step = min(chunk, d)
+        end = n
+        while end > d:
+            start = max(d, end - step)
+            if j % 2:
+                src0 = wet[1, start - d : end - d]
+                src1 = wet[0, start - d : end - d]
+            else:
+                src0 = wet[0, start - d : end - d]
+                src1 = wet[1, start - d : end - d]
+            wet[0, start:end] += g * src0
+            wet[1, start:end] += g * src1
+            end = start
     cutoff = 900.0 + 7500.0 * float(np.clip(tone, 0.0, 1.0))
-    wet[0] = _mono_lowpass(wet[0], cutoff_hz=cutoff, resonance=0.05)
-    wet[1] = _mono_lowpass(wet[1], cutoff_hz=cutoff, resonance=0.05)
-    return stereo * (1.0 - 0.35 * m) + wet * m
+    from vibewhl.instruments.aquanode_synths import _chunked_stereo_rbj_lowpass
+
+    wet = _chunked_stereo_rbj_lowpass(
+        wet, cutoff_hz=cutoff, resonance=0.05, poles=4, chunk_size=chunk
+    )
+    dry_g = np.float32(1.0 - 0.35 * m)
+    wet_g = np.float32(m)
+    for start in range(0, n, chunk):
+        end = min(n, start + chunk)
+        wet[:, start:end] = dry_g * arr[:, start:end] + wet_g * wet[:, start:end]
+    return wet
 
 
 def _validate_choice(name: str, value: str, valid: Sequence[str]) -> str:

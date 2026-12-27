@@ -663,7 +663,9 @@ def _wavefold(sig: np.ndarray, amount: float) -> np.ndarray:
     def _fold_fn(up: np.ndarray) -> np.ndarray:
         return np.sin(up * drive) * scale
 
-    out_2d = oversampled_process(arr_2d, _fold_fn, oversample=4)
+    out_2d = oversampled_process(
+        arr_2d, _fold_fn, oversample=4, frames_first=True, chunk_size=65536
+    )
     out = out_2d[0] if is_1d else out_2d
     return out.astype(np.float64, copy=False)
 
@@ -777,28 +779,43 @@ def _stereo_delay(
     damping_hz: float = 5500.0,
 ) -> np.ndarray:
     """Vectorized stereo / ping-pong / BBD delay with damping."""
+    arr = np.asarray(stereo, dtype=np.float32)
     m = float(np.clip(mix, 0.0, 0.95))
-    if m <= 1e-4 or stereo.shape[1] < 32:
-        return stereo
-    n = stereo.shape[1]
+    if m <= 1e-4 or arr.shape[1] < 32:
+        return arr
+    n = arr.shape[1]
     d_l = max(8, round(float(np.clip(delay_ms, 8.0, 1200.0)) * 0.001 * SAMPLE_RATE))
     d_r = max(8, round(d_l * (1.25 if ping_pong else 1.03)))
     fb = float(np.clip(feedback, 0.0, 0.85))
-    wet = np.zeros_like(stereo, dtype=np.float64)
+    wet = np.zeros((2, n), dtype=np.float32)
+    chunk = 32768
     g = 1.0
     for tap in range(1, 7):
         off_l = tap * d_l
         off_r = tap * d_r
+        gf = np.float32(g)
         if off_l < n:
-            src_l = stereo[1 if (ping_pong and tap % 2 == 1) else 0]
-            wet[0, off_l:] += g * src_l[: n - off_l]
+            src_l = arr[1 if (ping_pong and tap % 2 == 1) else 0]
+            for start in range(off_l, n, chunk):
+                end = min(n, start + chunk)
+                wet[0, start:end] += gf * src_l[start - off_l : end - off_l]
         if off_r < n:
-            src_r = stereo[0 if (ping_pong and tap % 2 == 1) else 1]
-            wet[1, off_r:] += g * src_r[: n - off_r]
+            src_r = arr[0 if (ping_pong and tap % 2 == 1) else 1]
+            for start in range(off_r, n, chunk):
+                end = min(n, start + chunk)
+                wet[1, start:end] += gf * src_r[start - off_r : end - off_r]
         g *= fb
-    wet[0] = _mono_lowpass(wet[0], cutoff_hz=damping_hz, resonance=0.04)
-    wet[1] = _mono_lowpass(wet[1], cutoff_hz=damping_hz, resonance=0.04)
-    return (1.0 - 0.35 * m) * stereo + m * wet
+    from vibewhl.instruments.aquanode_synths import _chunked_stereo_rbj_lowpass
+
+    wet = _chunked_stereo_rbj_lowpass(
+        wet, cutoff_hz=damping_hz, resonance=0.04, poles=4, chunk_size=chunk
+    )
+    dry_g = np.float32(1.0 - 0.35 * m)
+    wet_g = np.float32(m)
+    for start in range(0, n, chunk):
+        end = min(n, start + chunk)
+        wet[:, start:end] = dry_g * arr[:, start:end] + wet_g * wet[:, start:end]
+    return wet
 
 
 def _stereo_phaser(
@@ -863,7 +880,9 @@ def _soft_clip(sig: np.ndarray, drive: float = 1.0) -> np.ndarray:
     def _clip_fn(up: np.ndarray) -> np.ndarray:
         return np.tanh(up * d32) * inv_norm
 
-    out_2d = oversampled_process(arr_2d, _clip_fn, oversample=4)
+    out_2d = oversampled_process(
+        arr_2d, _clip_fn, oversample=4, frames_first=True, chunk_size=65536
+    )
     out = out_2d[0] if is_1d else out_2d
     return out.astype(np.float64, copy=False)
 

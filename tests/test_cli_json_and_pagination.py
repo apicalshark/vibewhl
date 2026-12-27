@@ -342,7 +342,7 @@ def test_all_registered_cli_commands_expose_ctx_and_json_option() -> None:
     import typer
 
     commands = cli.app.registered_commands
-    assert len(commands) == 37
+    assert len(commands) == 46
     for cmd_info in commands:
         fn = cmd_info.callback
         assert fn is not None
@@ -353,9 +353,20 @@ def test_all_registered_cli_commands_expose_ctx_and_json_option() -> None:
         )
         json_param = sig.parameters["json_out"]
         # Verify --json is declared in the Annotated OptionInfo metadata
-        annotation_str = str(json_param.annotation)
-        assert "--json" in annotation_str or isinstance(
-            json_param.default, typer.models.OptionInfo
+        from typing import get_args, get_type_hints
+
+        resolved_hint = get_type_hints(fn, include_extras=True).get(
+            "json_out", json_param.annotation
+        )
+        has_json_opt = any(
+            isinstance(meta, typer.models.OptionInfo)
+            and (meta.default == "--json" or "--json" in (meta.param_decls or ()))
+            for meta in get_args(resolved_hint)[1:]
+        )
+        assert (
+            has_json_opt
+            or "--json" in str(json_param.annotation)
+            or isinstance(json_param.default, typer.models.OptionInfo)
         ), f"Command {fn.__name__} json_out parameter does not expose --json"
 
 

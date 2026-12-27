@@ -26,8 +26,10 @@ from vibewhl.fx.master import MasterLook
 __all__ = [
     "_build_chain_from_specs",
     "_fx_chain_to_specs",
+    "build_effect_rack_from_preset",
     "build_fx_chain_from_preset",
     "fx_chain_to_specs",
+    "preset_from_effect_rack",
     "preset_from_fx_chain",
 ]
 
@@ -197,18 +199,49 @@ def _fx_chain_to_specs(chain: FXChain) -> list[FXStageSpec]:
 
 
 def preset_from_fx_chain(
-    chain: FXChain,
+    chain: Any,
     name: str = "fx_chain",
     *,
     tags: list[str] | None = None,
 ) -> Preset:
-    """Capture an ``FXChain`` as a lossless, JSON round-trippable ``kind='fx_chain'`` Preset."""
+    """Capture an ``FXChain`` (or ``AudioEffectRack``) as a lossless JSON ``Preset``."""
+    if getattr(chain, "_is_audio_effect_rack", False):
+        chain = FXChain().effect_rack(chain)
     return Preset(
         name=name,
         kind="fx_chain",
         tags=list(tags or []),
         effects=_fx_chain_to_specs(chain),
     )
+
+
+def preset_from_effect_rack(
+    rack: Any,
+    name: str = "effect_rack",
+    *,
+    tags: list[str] | None = None,
+) -> Preset:
+    """Capture an ``AudioEffectRack`` as a lossless ``kind='audio_effect_rack'`` ``Preset``."""
+    from vibewhl.core.errors import TypeValidationError
+    from vibewhl.fx.effect_rack import AudioEffectRack
+
+    if not isinstance(rack, AudioEffectRack):
+        raise TypeValidationError(
+            f"preset_from_effect_rack() expects AudioEffectRack, got {type(rack).__name__}"
+        )
+    return rack.to_preset(name=name, tags=tags)
+
+
+def build_effect_rack_from_preset(preset: Preset) -> Any:
+    """Reconstruct an ``AudioEffectRack`` from an ``audio_effect_rack`` ``Preset``."""
+    from vibewhl.core.errors import ParameterValidationError
+    from vibewhl.fx.effect_rack import AudioEffectRack
+
+    if preset.kind not in ("audio_effect_rack", "effect_rack"):
+        raise ParameterValidationError(
+            f"build_effect_rack_from_preset() requires kind='audio_effect_rack', got '{preset.kind}'"
+        )
+    return AudioEffectRack.from_preset(preset)
 
 
 def _build_chain_from_specs(specs: list[FXStageSpec], preset_name: str) -> FXChain:

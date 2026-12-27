@@ -50,6 +50,7 @@ class Param:
     step: float | None = None
     scale: str | None = None
     value_type: str | None = None
+    deprecated: bool = False
 
     @property
     def range(self) -> list[float | None] | None:

@@ -937,18 +937,63 @@ DEFAULT_DRUM_MAP: dict[int, str] = {
 
 
 @dataclass
+class DrumMicBus:
+    """Acoustic drum microphone bleed bus (e.g. overhead, room, snare-bottom) with delay and optional FX."""
+
+    name: str
+    delay_ms: float = 0.0
+    gain_db: float = 0.0
+    pan: float = 0.0
+    fx: Any | None = None
+    output_bus: str | None = None
+
+    def __post_init__(self) -> None:
+        self.name = str(self.name).strip()
+        if not self.name:
+            raise ParameterValidationError(
+                "DrumMicBus.name must be non-empty",
+                parameter="name",
+                value=self.name,
+            )
+        self.delay_ms = max(0.0, float(self.delay_ms))
+        self.gain_db = float(self.gain_db)
+        self.pan = float(np.clip(self.pan, -1.0, 1.0))
+
+
+@dataclass
 class DrumPadLayer:
-    """A single resolved static buffer or live per-hit generator layer with velocity bounds and source ID."""
+    """A single resolved static buffer or live per-hit generator layer with velocity bounds, crossfades, RR group, and per-layer controls."""
 
     buffer: AudioBuffer | None = None
     lovel: int = 0
     hivel: int = 127
     generator: Any | None = None
     source: str | None = None
+    rr_group: str | int | None = None
+    lo_vel_xfade: int = 0
+    hi_vel_xfade: int = 0
+    gain_db: float = 0.0
+    pan: float = 0.0
+    tune_semitones: float = 0.0
+    start_offset_ms: float = 0.0
+    mic_channel: str | None = None
 
     @property
     def is_live(self) -> bool:
         return self.generator is not None
+
+    def velocity_xfade_gain(self, velocity: int) -> float:
+        """Compute linear velocity crossfade gain in ``[0.0, 1.0]`` for ``velocity``."""
+        gain = 1.0
+        if self.lo_vel_xfade > 0 and velocity < self.lovel + self.lo_vel_xfade:
+            gain *= float(
+                np.clip((velocity - self.lovel) / float(self.lo_vel_xfade), 0.0, 1.0)
+            )
+        if self.hi_vel_xfade > 0 and velocity > self.hivel - self.hi_vel_xfade:
+            gain *= float(
+                np.clip((self.hivel - velocity) / float(self.hi_vel_xfade), 0.0, 1.0)
+            )
+        return gain
 
     def uses_dawdreamer(self, _seen: set[int] | None = None) -> bool:
         """Return True if this pad layer's generator invokes DawDreamer/Faust."""
@@ -961,7 +1006,7 @@ class DrumPadLayer:
 
 @dataclass
 class DrumPad:
-    """Configured drum pad supporting static or live layers, envelopes, filter, mute/solo, sends, FX, and output_bus."""
+    """Configured drum pad supporting static or live layers, stacking, velocity crossfades, mic bleed, envelopes, filter, mute/solo, sends, FX, and output_bus."""
 
     layers: list[DrumPadLayer]
     gain_db: float = 0.0
@@ -984,6 +1029,10 @@ class DrumPad:
     vel_to_decay: float = 0.0
     vel_to_gain_db: float = 0.0
     name: str | None = None
+    layer_mode: Literal["round_robin", "stack"] = "round_robin"
+    rr_mode: Literal["cycle", "random", "random_no_repeat"] = "cycle"
+    rr_seed: int = 0
+    mic_bleed: dict[str, float] = field(default_factory=dict)
 
     def uses_dawdreamer(self, _seen: set[int] | None = None) -> bool:
         """Return True if this pad's FX or any layer generator invokes DawDreamer/Faust."""
@@ -1210,6 +1259,7 @@ class DrumKit(ExpressiveInstrumentMixin):
             float,
             Param(min=0.5, unit="ms", description="Choke group fade-out duration"),
         ] = 4.0,
+        mic_buses: Mapping[str, DrumMicBus] | Sequence[DrumMicBus] | None = None,
     ) -> None:
         self._pad_configs: dict[int, DrumPad] = {}
         self._lazy_default_pads: dict[int, str] = {}
@@ -1219,11 +1269,24 @@ class DrumKit(ExpressiveInstrumentMixin):
             else {int(k): list(v) for k, v in DEFAULT_CHOKE_GROUPS.items()}
         )
         self.choke_fade_ms: float = max(0.5, float(choke_fade_ms))
+        self.mic_buses: dict[str, DrumMicBus] = {}
+        if mic_buses is not None:
+            if isinstance(mic_buses, Mapping):
+                for mname, mbus in mic_buses.items():
+                    self.mic_buses[str(mname)] = mbus
+            else:
+                for mbus in mic_buses:
+                    self.mic_buses[mbus.name] = mbus
         if pads is None:
             self._lazy_default_pads = dict(DEFAULT_DRUM_MAP)
         else:
             for midi_note, source in pads.items():
                 self.set_pad(midi_note, source)
+
+    def add_mic_bus(self, bus: DrumMicBus) -> DrumKit:
+        """Register or replace a :class:`DrumMicBus` for acoustic drum bleed routing."""
+        self.mic_buses[bus.name] = bus
+        return self
 
     def inspect(self) -> dict[str, Any]:
         """Return read-only structural metadata for DrumKit without materializing lazy pads."""
@@ -1231,6 +1294,21 @@ class DrumKit(ExpressiveInstrumentMixin):
         for note_id in sorted(set(self._pad_configs) | set(self._lazy_default_pads)):
             if note_id in self._pad_configs:
                 cfg = self._pad_configs[note_id]
+                layers = cfg.layers or []
+                vel_ranges = {(int(ly.lovel), int(ly.hivel)) for ly in layers}
+                rr_groups = {ly.rr_group for ly in layers if ly.rr_group is not None}
+                if rr_groups:
+                    rr_count = max(
+                        sum(1 for ly in layers if ly.rr_group == g) for g in rr_groups
+                    )
+                elif len(layers) > 1 and len(vel_ranges) < len(layers):
+                    rr_count = len(layers) - len(vel_ranges) + 1
+                else:
+                    rr_count = (
+                        len(layers)
+                        if len(layers) > 1 and len(vel_ranges) == 1
+                        else (1 if layers else 0)
+                    )
                 pads_info[str(note_id)] = {
                     "materialized": True,
                     "name": getattr(cfg, "name", None),
@@ -1243,8 +1321,17 @@ class DrumKit(ExpressiveInstrumentMixin):
                         str(k): float(v)
                         for k, v in sorted((getattr(cfg, "sends", None) or {}).items())
                     },
-                    "velocity_layers": len(getattr(cfg, "velocity_layers", ()) or ()),
-                    "round_robin_count": len(getattr(cfg, "round_robin", ()) or ()),
+                    "layer_count": len(layers),
+                    "layer_mode": str(getattr(cfg, "layer_mode", "round_robin")),
+                    "rr_mode": str(getattr(cfg, "rr_mode", "cycle")),
+                    "velocity_layers": len(vel_ranges),
+                    "round_robin_count": int(rr_count),
+                    "mic_bleed": {
+                        str(k): float(v)
+                        for k, v in sorted(
+                            (getattr(cfg, "mic_bleed", None) or {}).items()
+                        )
+                    },
                 }
             else:
                 pads_info[str(note_id)] = {
@@ -1259,6 +1346,16 @@ class DrumKit(ExpressiveInstrumentMixin):
             "choke_groups": {
                 str(k): [int(t) for t in v]
                 for k, v in sorted(self.choke_groups.items())
+            },
+            "mic_buses": {
+                mname: {
+                    "delay_ms": float(mb.delay_ms),
+                    "gain_db": float(mb.gain_db),
+                    "pan": float(mb.pan),
+                    "has_fx": mb.fx is not None,
+                    "output_bus": mb.output_bus,
+                }
+                for mname, mb in sorted(self.mic_buses.items())
             },
             "pads": pads_info,
         }
@@ -1869,6 +1966,14 @@ class DrumKit(ExpressiveInstrumentMixin):
                         hivel=layer.hivel,
                         generator=layer.generator,
                         source=layer.source,
+                        rr_group=layer.rr_group,
+                        lo_vel_xfade=layer.lo_vel_xfade,
+                        hi_vel_xfade=layer.hi_vel_xfade,
+                        gain_db=layer.gain_db,
+                        pan=layer.pan,
+                        tune_semitones=layer.tune_semitones,
+                        start_offset_ms=layer.start_offset_ms,
+                        mic_channel=layer.mic_channel,
                     )
                     for layer in source.layers
                 ],
@@ -1912,6 +2017,10 @@ class DrumKit(ExpressiveInstrumentMixin):
                 vel_to_decay=float(source.vel_to_decay),
                 vel_to_gain_db=float(source.vel_to_gain_db),
                 name=source.name,
+                layer_mode=source.layer_mode,
+                rr_mode=source.rr_mode,
+                rr_seed=int(source.rr_seed),
+                mic_bleed=dict(source.mic_bleed),
             )
         elif isinstance(source, (list, tuple)) and not isinstance(source, (str, bytes)):
             if not source:
@@ -2155,9 +2264,12 @@ class DrumKit(ExpressiveInstrumentMixin):
             if trig in present_pitches
             for target in targets
         }
-        rr_counter: dict[tuple[int, tuple[int, ...]], int] = {}
+        rr_counter: dict[tuple[Any, ...], int] = {}
+        rr_last_pick: dict[tuple[Any, ...], int] = {}
+        rr_rngs: dict[int, np.random.Generator] = {}
         prev_pitch_by_ch: dict[int, float] = {}
         bus_buffers: dict[str, np.ndarray] = {}
+        mic_bleed_accum: dict[str, np.ndarray] = {}
         if not collect_stems:
             bus_buffers["mix"] = np.zeros((2, total_samples), dtype=np.float32)
 
@@ -2167,6 +2279,35 @@ class DrumKit(ExpressiveInstrumentMixin):
                 arr = np.zeros((2, total_samples), dtype=np.float32)
                 bus_buffers[bus_name] = arr
             return arr
+
+        def _pick_rr(
+            key: tuple[Any, ...],
+            candidates: tuple[int, ...],
+            pad_cfg_ref: DrumPad,
+            pitch_val: int,
+        ) -> int:
+            if len(candidates) <= 1:
+                return candidates[0]
+            mode = str(getattr(pad_cfg_ref, "rr_mode", "cycle")).strip().lower()
+            if mode == "cycle":
+                idx = rr_counter.get(key, 0)
+                rr_counter[key] = idx + 1
+                return candidates[idx % len(candidates)]
+            rng = rr_rngs.get(pitch_val)
+            if rng is None:
+                rng = np.random.default_rng(
+                    int(getattr(pad_cfg_ref, "rr_seed", 0)) * 997 + pitch_val
+                )
+                rr_rngs[pitch_val] = rng
+            if mode == "random_no_repeat":
+                prev = rr_last_pick.get(key)
+                pool = [c for c in candidates if c != prev] or list(candidates)
+                choice = int(pool[int(rng.integers(0, len(pool)))])
+                rr_last_pick[key] = choice
+                return choice
+            choice = int(candidates[int(rng.integers(0, len(candidates)))])
+            rr_last_pick[key] = choice
+            return choice
 
         # Active hits that may still be choked: list of [midi_note, bus_name, start_idx, seg_copy]
         scheduled: list[list[Any]] = []
@@ -2236,227 +2377,336 @@ class DrumKit(ExpressiveInstrumentMixin):
             )
             if not matching_indices:
                 matching_indices = tuple(range(len(pad_cfg.layers)))
-            rr_key = (pitch, matching_indices)
-            rr_idx = rr_counter.get(rr_key, 0)
-            rr_counter[rr_key] = rr_idx + 1
-            chosen_layer = pad_cfg.layers[
-                matching_indices[rr_idx % len(matching_indices)]
-            ]
 
-            if chosen_layer.is_live:
-                pad_buf, handles_velocity = _render_live_pad_hit(
-                    chosen_layer.generator, note, tl, pad_cfg
-                )
-                vel_gain = 1.0 if handles_velocity else (vel / 127.0)
-            else:
-                assert chosen_layer.buffer is not None
-                pad_buf = chosen_layer.buffer
-                vel_gain = vel / 127.0
-
-            max_len = min(total_samples - start_idx, pad_buf.num_samples)
-            if max_len <= 0:
-                continue
-
-            # Per-pad velocity modulation + pad_<note>.* automation keys
-            vel_norm = (float(vel) - 64.0) / 63.0
-            pad_auto_gain_db = 0.0
-            pad_auto_pan = 0.0
-            pad_auto_tune_st = float(pad_cfg.vel_to_pitch_st) * vel_norm
-            pad_auto_cutoff_hz = pad_cfg.filter_cutoff_hz
-            if (
-                pad_auto_cutoff_hz is not None
-                and abs(float(pad_cfg.vel_to_filter_hz)) > 1e-4
-            ):
-                pad_auto_cutoff_hz = float(
-                    np.clip(
-                        float(pad_auto_cutoff_hz)
-                        + float(pad_cfg.vel_to_filter_hz) * vel_norm,
-                        40.0,
-                        SAMPLE_RATE * 0.45,
-                    )
-                )
-            pad_auto_decay_ms = pad_cfg.decay_ms
-            if (
-                pad_auto_decay_ms is not None
-                and abs(float(pad_cfg.vel_to_decay)) > 1e-4
-            ):
-                pad_auto_decay_ms = max(
-                    5.0,
-                    float(pad_auto_decay_ms)
-                    * (1.0 + float(pad_cfg.vel_to_decay) * vel_norm),
-                )
-            if abs(float(pad_cfg.vel_to_gain_db)) > 1e-4:
-                pad_auto_gain_db += float(pad_cfg.vel_to_gain_db) * vel_norm
-            if param_automation:
-                pad_prefix = f"pad_{pitch}."
-                for a_key, a_val in param_automation.items():
-                    if not str(a_key).startswith(pad_prefix):
-                        continue
-                    sub_key = str(a_key)[len(pad_prefix) :]
-                    if isinstance(a_val, (int, float)):
-                        v_at = float(a_val)
-                    elif hasattr(a_val, "evaluate"):
-                        arr_v = a_val.evaluate(tl, total_samples, default=0.0)
-                        v_at = float(arr_v[min(start_idx, len(arr_v) - 1)])
+            # Select active layers: support simultaneous stacking + per-rr_group round-robin
+            has_rr_groups = any(
+                pad_cfg.layers[i].rr_group is not None for i in matching_indices
+            )
+            if pad_cfg.layer_mode == "stack" or has_rr_groups:
+                selected_indices: list[int] = []
+                grouped: dict[Any, list[int]] = {}
+                ungrouped: list[int] = []
+                for idx_i in matching_indices:
+                    grp = pad_cfg.layers[idx_i].rr_group
+                    if grp is None:
+                        ungrouped.append(idx_i)
                     else:
-                        arr_v = np.asarray(a_val, dtype=np.float32).reshape(-1)
-                        v_at = (
-                            float(arr_v[min(start_idx, arr_v.size - 1)])
-                            if arr_v.size
-                            else 0.0
+                        grouped.setdefault(grp, []).append(idx_i)
+                if pad_cfg.layer_mode == "stack":
+                    selected_indices.extend(ungrouped)
+                elif ungrouped:
+                    selected_indices.append(
+                        _pick_rr(
+                            (pitch, None, tuple(ungrouped)),
+                            tuple(ungrouped),
+                            pad_cfg,
+                            pitch,
                         )
-                    if sub_key == "gain_db":
-                        pad_auto_gain_db += v_at
-                    elif sub_key == "pan":
-                        pad_auto_pan += v_at
-                    elif sub_key in ("tune_semitones", "tune_st", "pitch_st"):
-                        pad_auto_tune_st += v_at
-                    elif sub_key in ("filter_cutoff_hz", "cutoff_hz", "filter_hz"):
-                        pad_auto_cutoff_hz = float(
-                            np.clip(v_at, 40.0, SAMPLE_RATE * 0.45)
+                    )
+                for grp_key, grp_idxs in grouped.items():
+                    selected_indices.append(
+                        _pick_rr(
+                            (pitch, grp_key, tuple(grp_idxs)),
+                            tuple(grp_idxs),
+                            pad_cfg,
+                            pitch,
                         )
-                    elif sub_key == "decay_ms":
-                        pad_auto_decay_ms = max(1.0, v_at)
-
-            tuning_semis = (
-                self._resolve_semitone_offset(
-                    pitch, pitch, note.fine_pitch_cents, tuning
-                )
-                + pad_auto_tune_st
-            )
-            ch = int(note.channel)
-            pb_curve = pb_by_ch.get(ch)
-            need_len = min(total_samples - start_idx, max(pad_buf.num_samples, max_len))
-            (
-                expr_pb,
-                expr_timbre,
-                expr_pres,
-                mod_x_off,
-                mod_y_off,
-            ) = build_note_expression_curves(
-                note,
-                prev_pitch=prev_pitch_by_ch.get(ch),
-                start_idx=start_idx,
-                voice_len=need_len,
-                tl=tl,
-            )
-            prev_pitch_by_ch[ch] = float(pitch)
-            has_pitch_mod = (
-                abs(tuning_semis) > 1e-4
-                or pb_curve is not None
-                or pitch_auto is not None
-                or expr_pb is not None
-            )
-
-            if has_pitch_mod:
-                shift_curve = np.full(need_len, tuning_semis, dtype=np.float32)
-                if pb_curve is not None:
-                    shift_curve += pb_curve[start_idx : start_idx + need_len]
-                if pitch_auto is not None:
-                    shift_curve += pitch_auto[start_idx : start_idx + need_len]
-                if expr_pb is not None:
-                    shift_curve += expr_pb[:need_len]
-                seg = (
-                    self._apply_pitch_bend_resample(pad_buf.data, shift_curve, need_len)
-                    * vel_gain
-                )
-                seg_len = seg.shape[1]
+                    )
             else:
-                seg_len = max_len
-                seg = (pad_buf.data[:, :seg_len] * vel_gain).copy()
-
-            if seg_len <= 0:
-                continue
-            # Per-pad pitch envelope (exponential decay from pitch_env_semitones -> 0)
-            if abs(float(pad_cfg.pitch_env_semitones)) > 1e-4 and seg_len > 1:
-                tau_samps = max(1.0, float(pad_cfg.pitch_env_ms) * 1e-3 * SAMPLE_RATE)
-                t_idx = np.arange(seg_len, dtype=np.float32)
-                p_env = np.float32(pad_cfg.pitch_env_semitones) * np.exp(
-                    -t_idx / np.float32(tau_samps)
-                )
-                seg = self._apply_pitch_bend_resample(seg, p_env, seg_len)
-                seg_len = seg.shape[1]
-            # Per-pad amp envelope (linear attack + optional exponential decay)
-            if float(pad_cfg.attack_ms) > 0.0 and seg_len > 1:
-                att_n = min(
-                    seg_len,
-                    max(1, round(float(pad_cfg.attack_ms) * 1e-3 * SAMPLE_RATE)),
-                )
-                seg[:, :att_n] *= np.linspace(0.0, 1.0, att_n, dtype=np.float32)[
-                    np.newaxis, :
+                selected_indices = [
+                    _pick_rr(
+                        (pitch, matching_indices), matching_indices, pad_cfg, pitch
+                    )
                 ]
-            if abs(pad_auto_gain_db) > 1e-4:
-                seg *= float(10.0 ** (pad_auto_gain_db / 20.0))
-            if (
-                pad_auto_decay_ms is not None
-                and float(pad_auto_decay_ms) > 0.0
-                and seg_len > 1
-            ):
-                dec_tau = max(1.0, float(pad_auto_decay_ms) * 1e-3 * SAMPLE_RATE)
-                env_dec = np.exp(
-                    -np.arange(seg_len, dtype=np.float32) / np.float32(dec_tau)
-                )
-                seg *= env_dec[np.newaxis, :]
-            # Per-pad resonant biquad filter
-            if pad_auto_cutoff_hz is not None and seg_len > 1:
-                from scipy import signal as _sp_sig
 
-                fc = float(np.clip(pad_auto_cutoff_hz, 20.0, SAMPLE_RATE * 0.45))
-                w0 = 2.0 * np.pi * fc / float(SAMPLE_RATE)
-                cw, sw = float(np.cos(w0)), float(np.sin(w0))
-                alpha = sw / (2.0 * max(0.1, float(pad_cfg.filter_q)))
-                mode_f = str(pad_cfg.filter_mode).strip().lower()
-                if mode_f == "highpass":
-                    b0, b1, b2 = (1.0 + cw) * 0.5, -(1.0 + cw), (1.0 + cw) * 0.5
-                elif mode_f == "bandpass":
-                    b0, b1, b2 = alpha, 0.0, -alpha
+            for layer_idx in selected_indices:
+                chosen_layer = pad_cfg.layers[layer_idx]
+                xf_gain = chosen_layer.velocity_xfade_gain(vel)
+                if xf_gain <= 1e-6:
+                    continue
+
+                if chosen_layer.is_live:
+                    pad_buf, handles_velocity = _render_live_pad_hit(
+                        chosen_layer.generator, note, tl, pad_cfg
+                    )
+                    vel_gain = (1.0 if handles_velocity else (vel / 127.0)) * xf_gain
                 else:
-                    b0, b1, b2 = (1.0 - cw) * 0.5, 1.0 - cw, (1.0 - cw) * 0.5
-                a0, a1, a2 = 1.0 + alpha, -2.0 * cw, 1.0 - alpha
-                sos = np.array(
-                    [[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]],
-                    dtype=np.float64,
-                )
-                seg = _sp_sig.sosfilt(sos, seg.astype(np.float64), axis=1).astype(
-                    np.float32
-                )
-            seg = apply_note_expression_post(
-                seg,
-                timbre_curve=expr_timbre,
-                pressure_curve=expr_pres,
-                mod_x_offset=mod_x_off,
-                mod_y_offset=mod_y_off,
-                resample_pitch=False,
-            )
-            eff_pan = float(note.pan) + pad_auto_pan
-            if abs(eff_pan) > 1e-3:
-                p_norm = float(np.clip(eff_pan, -1.0, 1.0))
-                angle = (p_norm + 1.0) * (np.pi / 4.0)
-                seg[0] *= float(np.cos(angle)) * np.sqrt(2.0)
-                seg[1] *= float(np.sin(angle)) * np.sqrt(2.0)
+                    assert chosen_layer.buffer is not None
+                    pad_buf = chosen_layer.buffer
+                    vel_gain = (vel / 127.0) * xf_gain
 
-            expr_gain = expr_gain_by_ch.get(int(note.channel))
-            if expr_gain is not None:
-                seg *= expr_gain[start_idx : start_idx + seg_len][np.newaxis, :]
+                # Per-layer start offset
+                start_off_ms = max(0.0, float(chosen_layer.start_offset_ms))
+                if start_off_ms > 0.0 and pad_buf.num_samples > 0:
+                    off_samps = round(start_off_ms * 1e-3 * SAMPLE_RATE)
+                    if off_samps >= pad_buf.num_samples:
+                        continue
+                    pad_buf = AudioBuffer(pad_buf.data[:, off_samps:])
 
-            if collect_stems:
-                if pad_cfg.output_bus is not None:
-                    bus_name = pad_cfg.output_bus
-                elif per_pad:
-                    bus_name = f"pad_{pitch}"
+                max_len = min(total_samples - start_idx, pad_buf.num_samples)
+                if max_len <= 0:
+                    continue
+
+                # Per-pad velocity modulation + pad_<note>.* automation keys
+                vel_norm = (float(vel) - 64.0) / 63.0
+                pad_auto_gain_db = float(chosen_layer.gain_db)
+                pad_auto_pan = float(chosen_layer.pan)
+                pad_auto_tune_st = float(pad_cfg.vel_to_pitch_st) * vel_norm + float(
+                    chosen_layer.tune_semitones
+                )
+                pad_auto_cutoff_hz = pad_cfg.filter_cutoff_hz
+                if (
+                    pad_auto_cutoff_hz is not None
+                    and abs(float(pad_cfg.vel_to_filter_hz)) > 1e-4
+                ):
+                    pad_auto_cutoff_hz = float(
+                        np.clip(
+                            float(pad_auto_cutoff_hz)
+                            + float(pad_cfg.vel_to_filter_hz) * vel_norm,
+                            40.0,
+                            SAMPLE_RATE * 0.45,
+                        )
+                    )
+                pad_auto_decay_ms = pad_cfg.decay_ms
+                if (
+                    pad_auto_decay_ms is not None
+                    and abs(float(pad_cfg.vel_to_decay)) > 1e-4
+                ):
+                    pad_auto_decay_ms = max(
+                        5.0,
+                        float(pad_auto_decay_ms)
+                        * (1.0 + float(pad_cfg.vel_to_decay) * vel_norm),
+                    )
+                if abs(float(pad_cfg.vel_to_gain_db)) > 1e-4:
+                    pad_auto_gain_db += float(pad_cfg.vel_to_gain_db) * vel_norm
+                if param_automation:
+                    pad_prefix = f"pad_{pitch}."
+                    for a_key, a_val in param_automation.items():
+                        if not str(a_key).startswith(pad_prefix):
+                            continue
+                        sub_key = str(a_key)[len(pad_prefix) :]
+                        if isinstance(a_val, (int, float)):
+                            v_at = float(a_val)
+                        elif hasattr(a_val, "evaluate"):
+                            arr_v = a_val.evaluate(tl, total_samples, default=0.0)
+                            v_at = float(arr_v[min(start_idx, len(arr_v) - 1)])
+                        else:
+                            arr_v = np.asarray(a_val, dtype=np.float32).reshape(-1)
+                            v_at = (
+                                float(arr_v[min(start_idx, arr_v.size - 1)])
+                                if arr_v.size
+                                else 0.0
+                            )
+                        if sub_key == "gain_db":
+                            pad_auto_gain_db += v_at
+                        elif sub_key == "pan":
+                            pad_auto_pan += v_at
+                        elif sub_key in ("tune_semitones", "tune_st", "pitch_st"):
+                            pad_auto_tune_st += v_at
+                        elif sub_key in ("filter_cutoff_hz", "cutoff_hz", "filter_hz"):
+                            pad_auto_cutoff_hz = float(
+                                np.clip(v_at, 40.0, SAMPLE_RATE * 0.45)
+                            )
+                        elif sub_key == "decay_ms":
+                            pad_auto_decay_ms = max(1.0, v_at)
+
+                tuning_semis = (
+                    self._resolve_semitone_offset(
+                        pitch, pitch, note.fine_pitch_cents, tuning
+                    )
+                    + pad_auto_tune_st
+                )
+                ch = int(note.channel)
+                pb_curve = pb_by_ch.get(ch)
+                need_len = min(
+                    total_samples - start_idx, max(pad_buf.num_samples, max_len)
+                )
+                (
+                    expr_pb,
+                    expr_timbre,
+                    expr_pres,
+                    mod_x_off,
+                    mod_y_off,
+                ) = build_note_expression_curves(
+                    note,
+                    prev_pitch=prev_pitch_by_ch.get(ch),
+                    start_idx=start_idx,
+                    voice_len=need_len,
+                    tl=tl,
+                )
+                prev_pitch_by_ch[ch] = float(pitch)
+                has_pitch_mod = (
+                    abs(tuning_semis) > 1e-4
+                    or pb_curve is not None
+                    or pitch_auto is not None
+                    or expr_pb is not None
+                )
+
+                if has_pitch_mod:
+                    shift_curve = np.full(need_len, tuning_semis, dtype=np.float32)
+                    if pb_curve is not None:
+                        shift_curve += pb_curve[start_idx : start_idx + need_len]
+                    if pitch_auto is not None:
+                        shift_curve += pitch_auto[start_idx : start_idx + need_len]
+                    if expr_pb is not None:
+                        shift_curve += expr_pb[:need_len]
+                    seg = (
+                        self._apply_pitch_bend_resample(
+                            pad_buf.data, shift_curve, need_len
+                        )
+                        * vel_gain
+                    )
+                    seg_len = seg.shape[1]
                 else:
-                    bus_name = default_bus
-            else:
-                bus_name = "mix"
+                    seg_len = max_len
+                    seg = (pad_buf.data[:, :seg_len] * vel_gain).copy()
 
-            if pitch in chokable_pitches:
-                scheduled.append([pitch, bus_name, start_idx, seg])
-            else:
-                _get_bus_arr(bus_name)[:, start_idx : start_idx + seg_len] += seg
+                if seg_len <= 0:
+                    continue
+                # Per-pad pitch envelope (exponential decay from pitch_env_semitones -> 0)
+                if abs(float(pad_cfg.pitch_env_semitones)) > 1e-4 and seg_len > 1:
+                    tau_samps = max(
+                        1.0, float(pad_cfg.pitch_env_ms) * 1e-3 * SAMPLE_RATE
+                    )
+                    t_idx = np.arange(seg_len, dtype=np.float32)
+                    p_env = np.float32(pad_cfg.pitch_env_semitones) * np.exp(
+                        -t_idx / np.float32(tau_samps)
+                    )
+                    seg = self._apply_pitch_bend_resample(seg, p_env, seg_len)
+                    seg_len = seg.shape[1]
+                # Per-pad amp envelope (linear attack + optional exponential decay)
+                if float(pad_cfg.attack_ms) > 0.0 and seg_len > 1:
+                    att_n = min(
+                        seg_len,
+                        max(1, round(float(pad_cfg.attack_ms) * 1e-3 * SAMPLE_RATE)),
+                    )
+                    seg[:, :att_n] *= np.linspace(0.0, 1.0, att_n, dtype=np.float32)[
+                        np.newaxis, :
+                    ]
+                if abs(pad_auto_gain_db) > 1e-4:
+                    seg *= float(10.0 ** (pad_auto_gain_db / 20.0))
+                if (
+                    pad_auto_decay_ms is not None
+                    and float(pad_auto_decay_ms) > 0.0
+                    and seg_len > 1
+                ):
+                    dec_tau = max(1.0, float(pad_auto_decay_ms) * 1e-3 * SAMPLE_RATE)
+                    env_dec = np.exp(
+                        -np.arange(seg_len, dtype=np.float32) / np.float32(dec_tau)
+                    )
+                    seg *= env_dec[np.newaxis, :]
+                # Per-pad resonant biquad filter
+                if pad_auto_cutoff_hz is not None and seg_len > 1:
+                    from scipy import signal as _sp_sig
+
+                    fc = float(np.clip(pad_auto_cutoff_hz, 20.0, SAMPLE_RATE * 0.45))
+                    w0 = 2.0 * np.pi * fc / float(SAMPLE_RATE)
+                    cw, sw = float(np.cos(w0)), float(np.sin(w0))
+                    alpha = sw / (2.0 * max(0.1, float(pad_cfg.filter_q)))
+                    mode_f = str(pad_cfg.filter_mode).strip().lower()
+                    if mode_f == "highpass":
+                        b0, b1, b2 = (1.0 + cw) * 0.5, -(1.0 + cw), (1.0 + cw) * 0.5
+                    elif mode_f == "bandpass":
+                        b0, b1, b2 = alpha, 0.0, -alpha
+                    else:
+                        b0, b1, b2 = (1.0 - cw) * 0.5, 1.0 - cw, (1.0 - cw) * 0.5
+                    a0, a1, a2 = 1.0 + alpha, -2.0 * cw, 1.0 - alpha
+                    sos = np.array(
+                        [[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]],
+                        dtype=np.float64,
+                    )
+                    seg = _sp_sig.sosfilt(sos, seg.astype(np.float64), axis=1).astype(
+                        np.float32
+                    )
+                seg = apply_note_expression_post(
+                    seg,
+                    timbre_curve=expr_timbre,
+                    pressure_curve=expr_pres,
+                    mod_x_offset=mod_x_off,
+                    mod_y_offset=mod_y_off,
+                    resample_pitch=False,
+                )
+                eff_pan = float(note.pan) + pad_auto_pan
+                if abs(eff_pan) > 1e-3:
+                    p_norm = float(np.clip(eff_pan, -1.0, 1.0))
+                    angle = (p_norm + 1.0) * (np.pi / 4.0)
+                    seg[0] *= float(np.cos(angle)) * np.sqrt(2.0)
+                    seg[1] *= float(np.sin(angle)) * np.sqrt(2.0)
+
+                expr_gain = expr_gain_by_ch.get(int(note.channel))
+                if expr_gain is not None:
+                    seg *= expr_gain[start_idx : start_idx + seg_len][np.newaxis, :]
+
+                if collect_stems:
+                    if chosen_layer.mic_channel is not None:
+                        bus_name = str(chosen_layer.mic_channel)
+                    elif pad_cfg.output_bus is not None:
+                        bus_name = pad_cfg.output_bus
+                    elif per_pad:
+                        bus_name = f"pad_{pitch}"
+                    else:
+                        bus_name = default_bus
+                else:
+                    bus_name = "mix"
+
+                if pitch in chokable_pitches:
+                    scheduled.append([pitch, bus_name, start_idx, seg])
+                else:
+                    _get_bus_arr(bus_name)[:, start_idx : start_idx + seg_len] += seg
+
+                # Route delayed acoustic mic bleed to configured DrumMicBus channels
+                if pad_cfg.mic_bleed:
+                    for mic_name, bleed_amt in pad_cfg.mic_bleed.items():
+                        b_gain = float(bleed_amt)
+                        if b_gain <= 0.0:
+                            continue
+                        mb = self.mic_buses.get(mic_name)
+                        delay_samps = (
+                            round(float(mb.delay_ms) * 1e-3 * SAMPLE_RATE)
+                            if mb is not None
+                            else 0
+                        )
+                        b_start = start_idx + delay_samps
+                        if b_start >= total_samples:
+                            continue
+                        b_len = min(seg_len, total_samples - b_start)
+                        if b_len <= 0:
+                            continue
+                        m_arr = mic_bleed_accum.get(mic_name)
+                        if m_arr is None:
+                            m_arr = np.zeros((2, total_samples), dtype=np.float32)
+                            mic_bleed_accum[mic_name] = m_arr
+                        m_arr[:, b_start : b_start + b_len] += seg[
+                            :, :b_len
+                        ] * np.float32(b_gain)
 
         for _, h_bus, start_idx, seg in scheduled:
             seg_len = seg.shape[1]
             _get_bus_arr(h_bus)[:, start_idx : start_idx + seg_len] += seg
+
+        # Process and route accumulated DrumMicBus bleed stems
+        for mic_name, m_arr in mic_bleed_accum.items():
+            mb = self.mic_buses.get(mic_name)
+            m_buf = AudioBuffer(m_arr)
+            if mb is not None:
+                if mb.fx is not None:
+                    m_buf = mb.fx.process(m_buf)
+                m_data = m_buf.data.copy()
+                if abs(mb.gain_db) > 1e-4:
+                    m_data *= float(10.0 ** (mb.gain_db / 20.0))
+                if abs(mb.pan) > 1e-3:
+                    p_norm = float(np.clip(mb.pan, -1.0, 1.0))
+                    angle = (p_norm + 1.0) * (np.pi / 4.0)
+                    m_data[0] *= float(np.cos(angle)) * np.sqrt(2.0)
+                    m_data[1] *= float(np.sin(angle)) * np.sqrt(2.0)
+            else:
+                m_data = m_buf.data
+            target_bus = (
+                (mb.output_bus or mic_name)
+                if (collect_stems and mb is not None)
+                else (mic_name if collect_stems else "mix")
+            )
+            _get_bus_arr(target_bus)[:, : m_data.shape[1]] += m_data[:, :total_samples]
 
         out_buffers: dict[str, AudioBuffer] = {}
         for name, arr in bus_buffers.items():

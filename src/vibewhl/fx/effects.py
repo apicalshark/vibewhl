@@ -10,7 +10,11 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import numpy as np
 
-from vibewhl.core.errors import ParameterValidationError, TypeValidationError
+from vibewhl.core.errors import (
+    ParameterValidationError,
+    TypeValidationError,
+    VibewhlDeprecationWarning,
+)
 
 
 class _LazyScipySignal:
@@ -563,7 +567,7 @@ def lomm(
     if depth is not None:
         warnings.warn(
             "lomm: 'depth' parameter is deprecated; use 'mix' instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
     eff_depth = (
@@ -670,7 +674,7 @@ def dispersion(
     if amount is not None:
         warnings.warn(
             "dispersion: 'amount' parameter is deprecated; use 'mix' instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
     eff_amount = (
@@ -751,13 +755,15 @@ def multitap_echo(
     tail_sec: float | None = None,
 ) -> AudioBuffer:
     """multitap echo: multi-tap stereo delay line."""
-    from vibewhl.fx.reverb import (
-        _apply_tail_fade_out,
-        _resolve_tail_samples,
-        _validate_tail_sec,
+    from vibewhl.core.dsp import (
+        MAX_AUTO_TAIL_SEC,
+        TAIL_FADE_MS,
+        apply_tail_fade_out,
+        resolve_tail_samples,
+        validate_tail_sec,
     )
 
-    _validate_tail_sec(tail_sec)
+    validate_tail_sec(tail_sec)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     x = buf.data.astype(np.float64)
@@ -767,12 +773,14 @@ def multitap_echo(
         for ms, g in zip(taps_ms, gains, strict=False)
     ]
     max_tap = max((d_n for d_n, _ in tap_pairs), default=0)
-    out_len, apply_fade = _resolve_tail_samples(
+    out_len, apply_fade = resolve_tail_samples(
         n,
         natural_tail_samples=max_tap,
         preserve_tail=preserve_tail,
         tail_sec=tail_sec,
         is_iir=False,
+        sample_rate=SAMPLE_RATE,
+        max_tail_sec=MAX_AUTO_TAIL_SEC,
     )
     wet = np.zeros((2, out_len), dtype=np.float64)
     for idx_t, (d_n, g) in enumerate(tap_pairs):
@@ -785,7 +793,7 @@ def multitap_echo(
                 wet[0, d_n : d_n + copy_len] += x[0, :copy_len] * g_l
                 wet[1, d_n : d_n + copy_len] += x[1, :copy_len] * g_r
     if apply_fade:
-        wet = _apply_tail_fade_out(wet)
+        wet = apply_tail_fade_out(wet, fade_ms=TAIL_FADE_MS, sample_rate=SAMPLE_RATE)
     dry = np.zeros((2, out_len), dtype=np.float64)
     dry[:, :n] = x
     return _wet_dry(dry, wet, mix)
@@ -1078,6 +1086,9 @@ def trance_gate(
     return AudioBuffer(buf.data * gate[np.newaxis, :])
 
 
+_HOP_UNSET: Any = object()
+
+
 def automated_filter(
     buf: AudioBuffer,
     *,
@@ -1088,7 +1099,15 @@ def automated_filter(
     mix_lane: AutomationLane | None = None,
     q: float = 1.6,
     order: int = 2,
-    hop: int = 512,
+    hop: Annotated[
+        int | None,
+        Param(
+            min=1,
+            unit="samples",
+            description="Deprecated; ignored (filter updates per-sample)",
+            deprecated=True,
+        ),
+    ] = _HOP_UNSET,
 ) -> AudioBuffer:
     """Click-free time-varying LP/HP/BP filter sweep driven by AutomationLane(s).
 
@@ -1106,6 +1125,13 @@ def automated_filter(
     """
     from scipy import signal
 
+    if hop is not _HOP_UNSET:
+        warnings.warn(
+            "automated_filter() argument 'hop' is deprecated and ignored "
+            "(coefficients are evaluated per-sample); omit 'hop'.",
+            VibewhlDeprecationWarning,
+            stacklevel=2,
+        )
     validate_automated_filter_params(mode=mode)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
@@ -1396,45 +1422,6 @@ def dynamic_eq(
     return AudioBuffer(out.astype(np.float32, copy=False))
 
 
-def _wobble_lp_kernel(x_left, x_right, cutoff, qv, sr):
-    n = x_left.shape[0]
-    y_left = np.empty(n, dtype=np.float64)
-    y_right = np.empty(n, dtype=np.float64)
-    xl1 = xl2 = yl1 = yl2 = 0.0
-    xr1 = xr2 = yr1 = yr2 = 0.0
-    max_f = 0.45 * sr
-    for i in range(n):
-        f = cutoff[i]
-        if f < 60.0:
-            f = 60.0
-        elif f > max_f:
-            f = max_f
-        w0 = 2.0 * np.pi * f / sr
-        cw = np.cos(w0)
-        alpha = np.sin(w0) / (2.0 * qv)
-        a0 = 1.0 + alpha
-        b0 = ((1.0 - cw) * 0.5) / a0
-        b1 = (1.0 - cw) / a0
-        b2 = ((1.0 - cw) * 0.5) / a0
-        a1 = (-2.0 * cw) / a0
-        a2 = (1.0 - alpha) / a0
-        xa = x_left[i]
-        ya = b0 * xa + b1 * xl1 + b2 * xl2 - a1 * yl1 - a2 * yl2
-        y_left[i] = ya
-        xl2 = xl1
-        xl1 = xa
-        yl2 = yl1
-        yl1 = ya
-        xb = x_right[i]
-        yb = b0 * xb + b1 * xr1 + b2 * xr2 - a1 * yr1 - a2 * yr2
-        y_right[i] = yb
-        xr2 = xr1
-        xr1 = xb
-        yr2 = yr1
-        yr1 = yb
-    return y_left, y_right
-
-
 def _wobble_lp_stateful_kernel(x_left, x_right, cutoff, qv, sr, state):
     n = x_left.shape[0]
     y_left = np.empty(n, dtype=np.float64)
@@ -1504,19 +1491,6 @@ def _wobble_lp_run_stateful(
     return np.vstack([yl, yr])
 
 
-def _wobble_lp_run(x: np.ndarray, fc: np.ndarray, q_val: float) -> np.ndarray:
-    """Per-sample time-varying RBJ lowpass (Direct Form I); state is never reset."""
-    kernel = _get_jit_kernel(_wobble_lp_kernel)
-    yl, yr = kernel(
-        np.ascontiguousarray(x[0], dtype=np.float64),
-        np.ascontiguousarray(x[1], dtype=np.float64),
-        np.ascontiguousarray(fc, dtype=np.float64),
-        float(q_val),
-        float(SAMPLE_RATE),
-    )
-    return np.vstack([yl, yr])
-
-
 def future_bass_wobble(
     buf: AudioBuffer,
     *,
@@ -1526,8 +1500,14 @@ def future_bass_wobble(
         float, Param(min=0.1, unit="Q", description="Low-pass filter resonance Q")
     ] = 1.1,
     hop: Annotated[
-        int, Param(min=1, unit="samples", description="Legacy hop parameter (ignored)")
-    ] = 64,
+        int | None,
+        Param(
+            min=1,
+            unit="samples",
+            description="Deprecated; ignored (filter updates per-sample)",
+            deprecated=True,
+        ),
+    ] = _HOP_UNSET,
 ) -> AudioBuffer:
     """Tempo-synced future-bass wobble: timbre-only LFO -> lowpass cutoff modulation.
 
@@ -1554,6 +1534,13 @@ def future_bass_wobble(
     """
     from scipy import signal
 
+    if hop is not _HOP_UNSET:
+        warnings.warn(
+            "future_bass_wobble() argument 'hop' is deprecated and ignored "
+            "(coefficients are evaluated per-sample); omit 'hop'.",
+            VibewhlDeprecationWarning,
+            stacklevel=2,
+        )
     n = buf.num_samples
     if n == 0 or not segments:
         return AudioBuffer(buf.data.copy())
@@ -2227,14 +2214,16 @@ def tape_delay(
         preserve_tail: Retain bounded echo tail beyond input length.
         tail_sec: Optional explicit tail duration in seconds.
     """
-    from vibewhl.fx.reverb import (
-        _apply_tail_fade_out,
-        _estimate_delay_tail_sec,
-        _resolve_tail_samples,
-        _validate_tail_sec,
+    from vibewhl.core.dsp import (
+        MAX_AUTO_TAIL_SEC,
+        TAIL_FADE_MS,
+        apply_tail_fade_out,
+        estimate_delay_tail_sec,
+        resolve_tail_samples,
+        validate_tail_sec,
     )
 
-    _validate_tail_sec(tail_sec)
+    validate_tail_sec(tail_sec)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
 
@@ -2242,13 +2231,15 @@ def tape_delay(
     m = float(np.clip(mix, 0.0, 1.0))
     base_sec = float(np.clip(delay_seconds, 0.01, 2.5))
     fb = float(np.clip(feedback, 0.0, 0.98))
-    natural_tail_sec = _estimate_delay_tail_sec(base_sec, fb)
-    out_len, apply_fade = _resolve_tail_samples(
+    natural_tail_sec = estimate_delay_tail_sec(base_sec, fb, max_sec=MAX_AUTO_TAIL_SEC)
+    out_len, apply_fade = resolve_tail_samples(
         n,
         natural_tail_samples=round(natural_tail_sec * SAMPLE_RATE),
         preserve_tail=preserve_tail,
         tail_sec=tail_sec,
         is_iir=True,
+        sample_rate=SAMPLE_RATE,
+        max_tail_sec=MAX_AUTO_TAIL_SEC,
     )
     if m <= 0.0:
         return buf.pad_or_trim(out_len)
@@ -2308,7 +2299,7 @@ def tape_delay(
 
     wet = oversampled_process(x, _run_tape_delay, oversample=os_factor)
     if apply_fade:
-        wet = _apply_tail_fade_out(wet)
+        wet = apply_tail_fade_out(wet, fade_ms=TAIL_FADE_MS, sample_rate=SAMPLE_RATE)
     return _wet_dry(x, wet, m)
 
 

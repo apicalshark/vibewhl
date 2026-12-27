@@ -38,10 +38,19 @@ from vibewhl.core.errors import (
     LookupValidationError,
     ParameterValidationError,
     TypeValidationError,
+    VibewhlDeprecationWarning,
 )
 from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.pattern import Pattern, slice_notes_to_window
-from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
+from vibewhl.core.timeline import (
+    AftertouchEvent,
+    CCEvent,
+    NoteEvent,
+    NoteExpression,
+    PitchBendEvent,
+    PolyAftertouchEvent,
+    Timeline,
+)
 from vibewhl.core.warp import (
     WarpMarker,
     apply_warp_markers,
@@ -1190,6 +1199,8 @@ class AudioClip(Clip):
         fmin_hz: float = 65.0,
         fmax_hz: float = 1200.0,
         min_note_sec: float = 0.05,
+        mode: Literal["monophonic", "polyphonic"] = "monophonic",
+        max_polyphony: int = 6,
     ) -> Any:
         """Analyze this clip's audio into a non-destructive :class:`AudioPitchMap`."""
         from vibewhl.core.pitch_map import AudioPitchMap
@@ -1200,6 +1211,8 @@ class AudioClip(Clip):
             fmin_hz=fmin_hz,
             fmax_hz=fmax_hz,
             min_note_sec=min_note_sec,
+            mode=mode,
+            max_polyphony=max_polyphony,
         )
 
     def quantize(
@@ -2259,6 +2272,144 @@ def filter_events_for_muted_sections(
     return out_notes, out_cc, out_bends
 
 
+def expand_pattern_clip_aftertouch(
+    clip: PatternClip,
+) -> tuple[list[AftertouchEvent], list[PolyAftertouchEvent]]:
+    """Expand a PatternClip's channel and polyphonic aftertouch events with offset/length/transpose."""
+    if clip.mute:
+        return [], []
+    length = clip.effective_length_beats
+    if length <= 0.0:
+        return [], []
+    pat = clip.pattern
+    lo = float(clip.offset_beats)
+    hi = lo + length
+    start = float(clip.start_beat)
+    transpose = int(clip.transpose)
+    at_out = [
+        e.model_copy(deep=True, update={"beat": float(e.beat) - lo + start})
+        for e in pat.aftertouch_events
+        if lo <= e.beat < hi or (clip.length_beats is None and lo <= e.beat <= hi)
+    ]
+    poly_out: list[PolyAftertouchEvent] = []
+    for e in pat.polytouch_events:
+        if not (
+            lo <= e.beat < hi or (clip.length_beats is None and lo <= e.beat <= hi)
+        ):
+            continue
+        new_pitch = int(e.note) + transpose
+        if not 0 <= new_pitch <= 127:
+            raise ParameterValidationError(
+                f"PatternClip transpose {transpose:+d} pushes polytouch note {e.note} out of 0..127"
+            )
+        poly_out.append(
+            e.model_copy(
+                deep=True,
+                update={"beat": float(e.beat) - lo + start, "note": new_pitch},
+            )
+        )
+    at_out.sort(key=lambda e: e.beat)
+    poly_out.sort(key=lambda e: (e.beat, e.note))
+    return at_out, poly_out
+
+
+def filter_aftertouch_for_muted_sections(
+    aftertouch_events: Sequence[AftertouchEvent],
+    polytouch_events: Sequence[PolyAftertouchEvent],
+    sections: SectionsLane,
+) -> tuple[list[AftertouchEvent], list[PolyAftertouchEvent]]:
+    """Drop channel and polyphonic aftertouch events falling inside muted intervals."""
+    muted = sections.muted_intervals()
+    if not muted:
+        return list(aftertouch_events), list(polytouch_events)
+
+    def _in_muted(beat: float) -> bool:
+        return any(m_lo <= beat < m_hi for m_lo, m_hi in muted)
+
+    return (
+        [e for e in aftertouch_events if not _in_muted(float(e.beat))],
+        [e for e in polytouch_events if not _in_muted(float(e.beat))],
+    )
+
+
+def project_aftertouch_to_notes(
+    notes: Sequence[NoteEvent],
+    aftertouch_events: Sequence[AftertouchEvent] | None = None,
+    polytouch_events: Sequence[PolyAftertouchEvent] | None = None,
+) -> list[NoteEvent]:
+    """Project channel/polyphonic aftertouch onto copied ``NoteEvent.expression.pressure`` (poly > channel)."""
+    if not notes or (not aftertouch_events and not polytouch_events):
+        return list(notes)
+
+    ch_at: dict[int, list[tuple[float, float]]] = {}
+    for ev in aftertouch_events or ():
+        ch_at.setdefault(int(ev.channel), []).append(
+            (float(ev.beat), float(ev.value) / 127.0)
+        )
+    for pts in ch_at.values():
+        pts.sort(key=lambda p: p[0])
+
+    ch_poly: dict[tuple[int, int], list[tuple[float, float]]] = {}
+    for pev in polytouch_events or ():
+        ch_poly.setdefault((int(pev.channel), int(pev.note)), []).append(
+            (float(pev.beat), float(pev.value) / 127.0)
+        )
+    for pts in ch_poly.values():
+        pts.sort(key=lambda p: p[0])
+
+    out: list[NoteEvent] = []
+    for note in notes:
+        if note.expression is not None and note.expression.pressure:
+            out.append(note.model_copy(deep=True))
+            continue
+        ch = int(note.channel)
+        pitch = int(note.pitch)
+        ns = float(note.start_beat)
+        dur = float(note.duration_beats)
+        ne = ns + dur
+
+        # Polyphonic aftertouch takes precedence over channel aftertouch when present in note span.
+        poly_pts = ch_poly.get((ch, pitch))
+        src_pts: list[tuple[float, float]] | None = None
+        if poly_pts:
+            in_poly = [p for p in poly_pts if ns <= p[0] <= ne]
+            prior_poly = [p for p in poly_pts if p[0] < ns]
+            if in_poly or prior_poly:
+                src_pts = poly_pts
+        if src_pts is None:
+            at_pts = ch_at.get(ch)
+            if at_pts:
+                in_at = [p for p in at_pts if ns <= p[0] <= ne]
+                prior_at = [p for p in at_pts if p[0] < ns]
+                if in_at or prior_at:
+                    src_pts = at_pts
+
+        if src_pts is None:
+            out.append(note.model_copy(deep=True))
+            continue
+
+        xs = np.asarray([p[0] for p in src_pts], dtype=np.float64)
+        ys = np.asarray([p[1] for p in src_pts], dtype=np.float64)
+        start_val = float(np.interp(ns, xs, ys)) if ns >= xs[0] else 0.0
+        rel_pts: list[tuple[float, float]] = [(0.0, start_val)]
+        for bx, by in src_pts:
+            if ns < bx < ne:
+                rel_pts.append((bx - ns, by))
+        end_val = float(np.interp(ne, xs, ys)) if ne >= xs[0] else 0.0
+        rel_pts.append((dur, end_val))
+
+        if note.expression is not None:
+            expr = NoteExpression(
+                pitch=list(note.expression.pitch),
+                timbre=list(note.expression.timbre),
+                pressure=rel_pts,
+            )
+        else:
+            expr = NoteExpression(pressure=rel_pts)
+        out.append(note.model_copy(deep=True, update={"expression": expr}))
+    return out
+
+
 def mask_audio_for_muted_sections(
     seg: AudioBuffer,
     *,
@@ -2325,6 +2476,8 @@ def render_instrument_notes(
     *,
     cc_events: list[CCEvent] | None = None,
     pitch_bends: list[PitchBendEvent] | None = None,
+    aftertouch_events: Sequence[AftertouchEvent] | None = None,
+    polytouch_events: Sequence[PolyAftertouchEvent] | None = None,
     param_automation: dict[str, Any] | None = None,
     strict_events: bool = False,
     tuning: TuningProtocol | Callable[[int], float] | None = None,
@@ -2357,6 +2510,29 @@ def render_instrument_notes(
             kwargs["pitch_bends"] = list(pitch_bends)
         else:
             omitted.append("pitch_bends")
+    eff_notes = notes
+    unhandled_at: Sequence[AftertouchEvent] | None = None
+    unhandled_poly: Sequence[PolyAftertouchEvent] | None = None
+    if aftertouch_events:
+        if ("aftertouch_events" in params or accepts_any) and caps.get(
+            "aftertouch_events", True
+        ):
+            kwargs["aftertouch_events"] = list(aftertouch_events)
+        else:
+            unhandled_at = aftertouch_events
+    if polytouch_events:
+        if ("polytouch_events" in params or accepts_any) and caps.get(
+            "polytouch_events", True
+        ):
+            kwargs["polytouch_events"] = list(polytouch_events)
+        else:
+            unhandled_poly = polytouch_events
+    if unhandled_at or unhandled_poly:
+        eff_notes = project_aftertouch_to_notes(
+            eff_notes,
+            aftertouch_events=unhandled_at,
+            polytouch_events=unhandled_poly,
+        )
     if param_automation:
         if ("param_automation" in params or accepts_any) and caps.get(
             "param_automation", True
@@ -2391,7 +2567,7 @@ def render_instrument_notes(
         if strict_events:
             raise ParameterValidationError(msg)
         warnings.warn(msg, UserWarning, stacklevel=2)
-    buf = render(notes, **kwargs)
+    buf = render(eff_notes, **kwargs)
     if not isinstance(buf, AudioBuffer):
         raise TypeValidationError(
             f"Instrument.render returned {type(buf).__name__}, expected AudioBuffer"
@@ -2639,7 +2815,7 @@ def _resolve_add_clip_args(
             warnings.warn(
                 f"Passing (clip, track_name) positionally to {method_name}() is deprecated; "
                 f"use {method_name}(track_name, clip) or {method_name}(clip, track=...) instead.",
-                DeprecationWarning,
+                VibewhlDeprecationWarning,
                 stacklevel=3,
             )
             resolved_track = clip
@@ -2837,6 +3013,7 @@ class Playlist:
     chord_lane: ChordLane = field(default_factory=ChordLane)
     key_map: KeyMap = field(default_factory=KeyMap)
     take_lanes: dict[str, Any] = field(default_factory=dict)
+    comp_groups: dict[str, Any] = field(default_factory=dict)
 
     if TYPE_CHECKING:
 
@@ -2848,6 +3025,7 @@ class Playlist:
             chord_lane: ChordLane | list[ChordBlock] = ...,
             key_map: KeyMap | list[KeyMarker] = ...,
             take_lanes: dict[str, Any] = ...,
+            comp_groups: dict[str, Any] = ...,
         ) -> None: ...
 
     def __post_init__(self) -> None:
@@ -2876,6 +3054,7 @@ class Playlist:
         cloned.chord_lane = copy.deepcopy(self.chord_lane, memo)
         cloned.key_map = copy.deepcopy(self.key_map, memo)
         cloned.take_lanes = copy.deepcopy(self.take_lanes, memo)
+        cloned.comp_groups = copy.deepcopy(self.comp_groups, memo)
         return cloned
 
     def insert_time(
@@ -2992,7 +3171,7 @@ class Playlist:
     def chordlane(self) -> ChordLane:  # deprecated alias spelling
         warnings.warn(
             "Playlist.chordlane is deprecated; use Playlist.chord_lane instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
         return self.chord_lane  # type: ignore[return-value]
@@ -3001,7 +3180,7 @@ class Playlist:
     def chordlane(self, value: ChordLane) -> None:
         warnings.warn(
             "Playlist.chordlane is deprecated; use Playlist.chord_lane instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
         self.chord_lane = value
@@ -3031,6 +3210,59 @@ class Playlist:
 
     def clips_for(self, track_name: str) -> list[Clip]:
         return list(self.clips_by_track.get(track_name, []))
+
+    def add_session_player(
+        self,
+        track_name: str,
+        player: Any,
+        *,
+        context: Any | None = None,
+        start_beat: float = 0.0,
+        duration_beats: float | None = None,
+        tempo_bpm: float = 120.0,
+        beats_per_bar: float = 4.0,
+        groove_swing: float = 0.0,
+        key_root: int = 60,
+        scale_intervals: tuple[int, ...] = (0, 2, 4, 5, 7, 9, 11),
+        name: str | None = None,
+        replace_existing: bool = False,
+    ) -> PatternClip:
+        """Generate a Pattern from a :class:`SessionPlayer` and place it as a :class:`PatternClip`.
+
+        If ``context`` is omitted, an :class:`ArrangementContext` is built from
+        this playlist's ``chord_lane`` and ``sections``.
+        """
+        from vibewhl.core.session_players import ArrangementContext, SessionPlayer
+
+        if not isinstance(player, SessionPlayer) and not callable(
+            getattr(player, "generate", None)
+        ):
+            raise TypeValidationError(
+                f"Playlist.add_session_player expects a SessionPlayer with generate(), "
+                f"got {type(player).__name__}"
+            )
+        ctx = context
+        if ctx is None:
+            ctx = ArrangementContext.from_playlist(
+                self,
+                tempo_bpm=float(tempo_bpm),
+                beats_per_bar=float(beats_per_bar),
+                total_beats=duration_beats,
+                groove_swing=float(groove_swing),
+                key_root=int(key_root),
+                scale_intervals=tuple(int(i) for i in scale_intervals),
+            )
+        pattern = player.generate(ctx, start_beat=0.0, duration_beats=duration_beats)
+        clip = PatternClip(
+            pattern=pattern,
+            start_beat=float(start_beat),
+            track_lane=name,
+        )
+        if replace_existing:
+            self.clips_by_track[str(track_name)] = [clip]
+        else:
+            self.add_clip(str(track_name), clip)
+        return clip
 
     def add_take_lane(self, track_name: str, lane: Any) -> Any:
         """Attach a :class:`TakeLane` to ``track_name`` for live comp resolution."""
@@ -3075,6 +3307,52 @@ class Playlist:
             lst = self.clips_by_track.setdefault(str(track_name), [])
             lst.extend(flattened)
             lst.sort(key=lambda c: float(c.start_beat))
+        return flattened
+
+    def add_comp_group(self, group: Any) -> Any:
+        """Register a :class:`PhaseLockedCompGroup` on this playlist."""
+        if not callable(getattr(group, "flatten", None)) or not getattr(
+            group, "name", ""
+        ):
+            raise TypeValidationError(
+                f"Playlist.add_comp_group expects a PhaseLockedCompGroup, got {type(group).__name__}"
+            )
+        self.comp_groups[str(group.name)] = group
+        return group
+
+    def get_comp_group(self, name: str) -> Any | None:
+        """Return the :class:`PhaseLockedCompGroup` registered under ``name``, or ``None``."""
+        return self.comp_groups.get(str(name))
+
+    def flatten_comp_group(
+        self,
+        name: str,
+        *,
+        timeline: Timeline,
+        replace: bool = False,
+        quantize_grid_beats: float | None = None,
+        quantize_strength: float = 1.0,
+    ) -> dict[str, list[AudioClip | PatternClip]]:
+        """Flatten all tracks in comp group ``name`` synchronously."""
+        group = self.comp_groups.get(str(name))
+        if group is None:
+            raise ParameterValidationError(
+                f"Unknown comp group {name!r}.",
+                parameter="name",
+                value=name,
+            )
+        flattened: dict[str, list[AudioClip | PatternClip]] = group.flatten(
+            self.take_lanes,
+            timeline,
+            quantize_grid_beats=quantize_grid_beats,
+            quantize_strength=quantize_strength,
+        )
+        if replace:
+            for tname, clips in flattened.items():
+                self.take_lanes.pop(tname, None)
+                lst = self.clips_by_track.setdefault(tname, [])
+                lst.extend(clips)
+                lst.sort(key=lambda c: float(c.start_beat))
         return flattened
 
     def remove_clip(

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Sequence
+from typing import Any, Literal
 
 import numpy as np
 
@@ -17,7 +18,8 @@ class _LazyScipySignal:
 signal: Any = _LazyScipySignal()
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.dsp import asymmetric_smooth_axis1
+from vibewhl.core.dsp import asymmetric_smooth_axis1, istft_f32, stft_f32
+from vibewhl.core.errors import ParameterValidationError
 from vibewhl.fx.validation import (
     validate_hz,
     validate_int_range,
@@ -118,8 +120,8 @@ def spectral_denoise(
     if m <= 0.0 or red_db <= 0.0:
         return AudioBuffer(buf.data.copy())
 
-    dry = buf.data.astype(np.float64)
-    if float(np.sqrt(np.mean(dry**2))) <= 1e-12:
+    dry = buf.data.astype(np.float32, copy=False)
+    if float(np.sqrt(np.mean(dry * dry, dtype=np.float64))) <= 1e-12:
         return AudioBuffer(buf.data.copy())
 
     n = buf.num_samples
@@ -127,49 +129,50 @@ def spectral_denoise(
 
     profile_arr: np.ndarray | None = None
     if noise_profile is not None and noise_profile.num_samples > 0:
-        prof = noise_profile.data.astype(np.float64)
+        prof = noise_profile.data.astype(np.float32, copy=False)
         if prof.shape[1] < fft_size:
             prof = np.pad(prof, ((0, 0), (0, fft_size - prof.shape[1])))
         profile_arr = prof
 
-    g_floor = float(10.0 ** (fl_db / 20.0))
-    g_target = float(10.0 ** (-red_db / 20.0))
-    g_min = max(g_floor, g_target)
+    g_floor = np.float32(10.0 ** (fl_db / 20.0))
+    g_target = np.float32(10.0 ** (-red_db / 20.0))
+    g_min = np.float32(max(float(g_floor), float(g_target)))
+    one_minus_gmin = np.float32(1.0) - g_min
     # Oversubtraction factor scales gently with requested reduction depth.
-    alpha = 1.0 + 0.12 * red_db
+    alpha = np.float32(1.0 + 0.12 * red_db)
+    f32_eps = np.float32(1e-18)
 
-    wet_channels: list[np.ndarray] = []
-    for ch in range(2):
-        _, _, z = signal.stft(
-            padded[ch],
-            fs=SAMPLE_RATE,
-            window="hann",
-            nperseg=fft_size,
-            noverlap=fft_size - hop,
-            boundary="zeros",
-            padded=True,
+    # Batched stereo float32/complex64 STFT matching scipy.signal.stft scaling
+    z_all, _ = stft_f32(padded, n_fft=fft_size, hop=hop, scipy_scaling=True)
+    z_noise_all: np.ndarray | None = None
+    if profile_arr is not None:
+        z_noise_all, _ = stft_f32(
+            profile_arr, n_fft=fft_size, hop=hop, scipy_scaling=True
         )
-        power = (z.real * z.real) + (z.imag * z.imag)
-        n_bins, n_frames = power.shape
 
-        if profile_arr is not None:
-            _, _, z_noise = signal.stft(
-                profile_arr[ch],
-                fs=SAMPLE_RATE,
-                window="hann",
-                nperseg=fft_size,
-                noverlap=fft_size - hop,
-                boundary="zeros",
-                padded=True,
-            )
-            noise_power = (z_noise.real * z_noise.real) + (z_noise.imag * z_noise.imag)
-            # Exclude zero-padded edge frames when interior frames exist.
+    n_frames, n_bins = z_all.shape[1], z_all.shape[2]
+    b_sm = np.array([1.0 - smooth], dtype=np.float32)
+    a_sm = np.array([1.0, -smooth], dtype=np.float32)
+    smooth_f32 = np.float32(smooth)
+
+    for ch in range(2):
+        # Transpose to (n_bins, n_frames) for bin-axis median/frequency ops
+        z_ch = z_all[ch]  # (n_frames, n_bins)
+        power = (z_ch.real * z_ch.real + z_ch.imag * z_ch.imag).T  # (n_bins, n_frames)
+
+        if z_noise_all is not None:
+            zn = z_noise_all[ch]
+            noise_power = (zn.real * zn.real + zn.imag * zn.imag).T
             if noise_power.shape[1] > 4:
-                noise_psd = np.mean(noise_power[:, 1:-1], axis=1, keepdims=True)
+                noise_psd = np.mean(
+                    noise_power[:, 1:-1], axis=1, keepdims=True, dtype=np.float64
+                ).astype(np.float32)
             else:
-                noise_psd = np.mean(noise_power, axis=1, keepdims=True)
+                noise_psd = np.mean(
+                    noise_power, axis=1, keepdims=True, dtype=np.float64
+                ).astype(np.float32)
         else:
-            frame_energy = np.mean(power, axis=0)
+            frame_energy = np.mean(power, axis=0, dtype=np.float64)
             if n_frames > 4:
                 valid = np.arange(1, n_frames - 1)
             else:
@@ -182,7 +185,7 @@ def spectral_denoise(
 
             # Per-frame spectral flatness (Wiener entropy) on non-DC bins:
             # tonal signals have SFM << 0.02; broadband noise has SFM ~ 0.3..0.9.
-            p_ac = np.maximum(power[1:, non_silent], 1e-18)
+            p_ac = np.maximum(power[1:, non_silent].astype(np.float64), 1e-18)
             geo_mean = np.exp(np.mean(np.log(p_ac), axis=0))
             arith_mean = np.maximum(np.mean(p_ac, axis=0), 1e-18)
             frame_sfm = geo_mean / arith_mean
@@ -192,7 +195,7 @@ def spectral_denoise(
             quiet_rel = order[:k]
             quiet_idx = non_silent[quiet_rel]
             quiet_sfm = float(np.median(frame_sfm[quiet_rel]))
-            raw_noise_psd = np.mean(power[:, quiet_idx], axis=1)
+            raw_noise_psd = np.mean(power[:, quiet_idx], axis=1, dtype=np.float64)
 
             # Strip narrowband harmonic peaks via frequency-axis median floor filter.
             med_k = min(21, n_bins if n_bins % 2 == 1 else max(1, n_bins - 1))
@@ -205,53 +208,42 @@ def spectral_denoise(
             # scale the automatic noise estimate down toward zero so clean sustained
             # tones pass near unity gain.
             tonal_scale = float(np.clip((quiet_sfm - 0.002) / 0.03, 0.0, 1.0))
-            noise_psd = (floor_psd * tonal_scale)[:, np.newaxis]
+            noise_psd = (floor_psd * tonal_scale).astype(np.float32)[:, np.newaxis]
 
-        # Wiener-style spectral subtraction magnitude gain.
-        excess = np.maximum(power - alpha * noise_psd, 0.0)
-        g_mag = np.sqrt(excess / np.maximum(power, 1e-18))
-        g_raw = g_min + (1.0 - g_min) * g_mag
+        # Wiener-style spectral subtraction magnitude gain in float32.
+        excess = np.maximum(power - alpha * noise_psd, np.float32(0.0))
+        g_mag = np.sqrt(excess / np.maximum(power, f32_eps))
+        g_raw = g_min + one_minus_gmin * g_mag
 
         # Temporal smoothing across frames to suppress musical noise.
         if smooth > 0.0 and n_frames > 1:
             g_time, _ = signal.lfilter(
-                np.array([1.0 - smooth], dtype=np.float64),
-                np.array([1.0, -smooth], dtype=np.float64),
+                b_sm,
+                a_sm,
                 g_raw,
                 axis=1,
-                zi=g_raw[:, :1] * smooth,
+                zi=g_raw[:, :1] * smooth_f32,
             )
+            g_time = g_time.astype(np.float32, copy=False)
         else:
             g_time = g_raw
 
         # Light 3-bin frequency smoothing scaled by smoothing factor.
         if smooth > 0.0 and n_bins >= 3:
-            w = 0.2 * smooth
+            w = np.float32(0.2 * smooth)
+            w_mid = np.float32(1.0) - np.float32(2.0) * w
             g_smooth = g_time.copy()
             g_smooth[1:-1, :] = (
-                w * g_time[:-2, :]
-                + (1.0 - 2.0 * w) * g_time[1:-1, :]
-                + w * g_time[2:, :]
+                w * g_time[:-2, :] + w_mid * g_time[1:-1, :] + w * g_time[2:, :]
             )
         else:
             g_smooth = g_time
 
-        z_clean = z * g_smooth
-        _, recon = signal.istft(
-            z_clean,
-            fs=SAMPLE_RATE,
-            window="hann",
-            nperseg=fft_size,
-            noverlap=fft_size - hop,
-            input_onesided=True,
-            boundary=True,
-        )
-        if recon.size < n:
-            recon = np.pad(recon, (0, n - recon.size))
-        wet_channels.append(recon[:n])
+        z_all[ch] *= g_smooth.T
 
-    wet = np.vstack(wet_channels)
-    return _soft_ceiling(dry * (1.0 - m) + wet * m)
+    wet = istft_f32(z_all, n, fft_size, hop, scipy_scaling=True)
+    m32 = np.float32(m)
+    return _soft_ceiling(dry * (np.float32(1.0) - m32) + wet * m32)
 
 
 def de_hum(
@@ -517,21 +509,13 @@ def de_reverb(
     b_coh = np.array([0.35], dtype=np.float32)
     a_coh = np.array([1.0, -0.65], dtype=np.float32)
 
-    wet_channels: list[np.ndarray] = []
+    z_all, _ = stft_f32(padded, n_fft=fft_size, hop=hop, scipy_scaling=True)
+    n_frames, n_bins = z_all.shape[1], z_all.shape[2]
+
     for ch in range(2):
-        _, _, z = signal.stft(
-            padded[ch],
-            fs=SAMPLE_RATE,
-            window="hann",
-            nperseg=fft_size,
-            noverlap=fft_size - hop,
-            boundary="zeros",
-            padded=True,
-        )
-        z = z.astype(np.complex64, copy=False)
+        z = np.ascontiguousarray(z_all[ch].T, dtype=np.complex64)
         power = np.multiply(z.real, z.real)
         power += z.imag * z.imag
-        n_bins, n_frames = power.shape
 
         # Track exponential late-reverb energy delayed by early_frames in float32.
         reverb_est = np.zeros_like(power)
@@ -608,22 +592,9 @@ def de_reverb(
         else:
             g_freq = g_smooth
 
-        z *= g_freq
-        _, recon = signal.istft(
-            z,
-            fs=SAMPLE_RATE,
-            window="hann",
-            nperseg=fft_size,
-            noverlap=fft_size - hop,
-            input_onesided=True,
-            boundary=True,
-        )
-        recon_f32 = recon.astype(np.float32, copy=False)
-        if recon_f32.size < n:
-            recon_f32 = np.pad(recon_f32, (0, n - recon_f32.size))
-        wet_channels.append(recon_f32[:n])
+        z_all[ch] *= g_freq.T
 
-    wet = np.vstack(wet_channels)
+    wet = istft_f32(z_all, n, fft_size, hop, scipy_scaling=True)
     m32 = np.float32(m)
     return _soft_ceiling(dry * (f32_one - m32) + wet * m32)
 
@@ -858,3 +829,217 @@ def de_breath(
     gain = np.power(10.0, (-red_db * prob_full) / 20.0)
     wet = dry * gain[np.newaxis, :]
     return _soft_ceiling(dry * (1.0 - m) + wet * m)
+
+
+def spectral_repair(
+    buf: AudioBuffer,
+    *,
+    regions: Sequence[tuple[float, float, float, float]],
+    mode: Literal["attenuate", "replace"] = "attenuate",
+    attenuation_db: float = 24.0,
+    time_feather_ms: float = 15.0,
+    freq_feather_hz: float = 80.0,
+    fft_size: int = 2048,
+    hop_size: int = 512,
+    mix: float = 1.0,
+) -> AudioBuffer:
+    """2D STFT spectral repair over explicit ``(start_s, end_s, low_hz, high_hz)`` regions.
+
+    Supports ``"attenuate"`` (feathered attenuation in dB) and ``"replace"``
+    (time-axis spectral magnitude interpolation from bordering frames).
+    """
+    if mode not in ("attenuate", "replace"):
+        raise ParameterValidationError(
+            f"spectral_repair mode must be 'attenuate' or 'replace', got {mode!r}",
+            parameter="mode",
+            value=mode,
+        )
+    att_db = validate_range(
+        "attenuation_db", attenuation_db, min_value=0.0, max_value=96.0, unit="dB"
+    )
+    t_feath_s = (
+        validate_range(
+            "time_feather_ms",
+            time_feather_ms,
+            min_value=0.0,
+            max_value=500.0,
+            unit="ms",
+        )
+        * 1e-3
+    )
+    f_feath = validate_range(
+        "freq_feather_hz", freq_feather_hz, min_value=0.0, max_value=4000.0, unit="Hz"
+    )
+    n_fft = validate_int_range("fft_size", fft_size, min_value=256, max_value=8192)
+    hop = validate_int_range("hop_size", hop_size, min_value=64, max_value=n_fft // 2)
+    m = validate_range("mix", mix, min_value=0.0, max_value=1.0)
+
+    validated_regions: list[tuple[float, float, float, float]] = []
+    for idx, reg in enumerate(regions):
+        if len(reg) != 4:
+            raise ParameterValidationError(
+                f"Region {idx} must be a 4-tuple (start_s, end_s, low_hz, high_hz).",
+                parameter="regions",
+                value=reg,
+            )
+        t0, t1, f0, f1 = (float(reg[0]), float(reg[1]), float(reg[2]), float(reg[3]))
+        if t0 < 0.0 or t1 <= t0:
+            raise ParameterValidationError(
+                f"Region {idx} time range invalid: ({t0}, {t1}).",
+                parameter="regions",
+                value=reg,
+            )
+        if f0 < 0.0 or f1 <= f0:
+            raise ParameterValidationError(
+                f"Region {idx} frequency range invalid: ({f0}, {f1}).",
+                parameter="regions",
+                value=reg,
+            )
+        validated_regions.append((t0, t1, f0, f1))
+
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+    if m <= 0.0 or not validated_regions:
+        return AudioBuffer(buf.data.copy())
+
+    n = buf.num_samples
+    dry = buf.data.astype(np.float32)
+    att_lin = float(10.0 ** (-att_db / 20.0))
+
+    z_all, _ = stft_f32(dry, n_fft=n_fft, hop=hop, scipy_scaling=True)
+    n_frames, n_bins = z_all.shape[1], z_all.shape[2]
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / SAMPLE_RATE).astype(np.float64)
+    times = (np.arange(n_frames, dtype=np.float64) * hop) / float(SAMPLE_RATE)
+
+    mod_all = z_all.copy()
+    for t0, t1, f0, f1 in validated_regions:
+        # Smooth raised-cosine 1D time mask
+        t_mask = np.zeros(n_frames, dtype=np.float64)
+        inside_t = (times >= t0) & (times <= t1)
+        t_mask[inside_t] = 1.0
+        if t_feath_s > 0.0:
+            left = (times >= t0 - t_feath_s) & (times < t0)
+            right = (times > t1) & (times <= t1 + t_feath_s)
+            if np.any(left):
+                u = (times[left] - (t0 - t_feath_s)) / t_feath_s
+                t_mask[left] = 0.5 * (1.0 - np.cos(np.pi * u))
+            if np.any(right):
+                u = (times[right] - t1) / t_feath_s
+                t_mask[right] = 0.5 * (1.0 + np.cos(np.pi * u))
+
+        # Smooth raised-cosine 1D frequency mask
+        f_mask = np.zeros(n_bins, dtype=np.float64)
+        inside_f = (freqs >= f0) & (freqs <= f1)
+        f_mask[inside_f] = 1.0
+        if f_feath > 0.0:
+            below = (freqs >= f0 - f_feath) & (freqs < f0)
+            above = (freqs > f1) & (freqs <= f1 + f_feath)
+            if np.any(below):
+                u = (freqs[below] - (f0 - f_feath)) / f_feath
+                f_mask[below] = 0.5 * (1.0 - np.cos(np.pi * u))
+            if np.any(above):
+                u = (freqs[above] - f1) / f_feath
+                f_mask[above] = 0.5 * (1.0 + np.cos(np.pi * u))
+
+        mask_2d = (t_mask[:, None] * f_mask[None, :]).astype(np.float32)
+        if not np.any(mask_2d > 0.0):
+            continue
+
+        if mode == "attenuate":
+            gain = (1.0 - mask_2d) + mask_2d * att_lin
+            mod_all *= gain[None, :, :]
+        else:
+            # Replace mode: interpolate magnitude across time from left/right boundary frames
+            active_rows = np.flatnonzero(t_mask > 0.01)
+            if active_rows.size == 0:
+                continue
+            r0 = int(active_rows[0])
+            r1 = int(active_rows[-1])
+            left_idx = max(0, r0 - 1)
+            right_idx = min(n_frames - 1, r1 + 1)
+            alpha = np.linspace(0.0, 1.0, r1 - r0 + 1, dtype=np.float32)[:, None]
+            sub_mask = mask_2d[r0 : r1 + 1, :]
+            for ch in range(2):
+                mag_left = np.abs(mod_all[ch, left_idx, :])
+                mag_right = np.abs(mod_all[ch, right_idx, :])
+                cur_mag = np.abs(mod_all[ch, r0 : r1 + 1, :])
+                cur_phase = np.angle(mod_all[ch, r0 : r1 + 1, :])
+                if r0 == 0 and r1 < n_frames - 1:
+                    interp_mag = np.broadcast_to(mag_right[None, :], cur_mag.shape)
+                elif r1 == n_frames - 1 and r0 > 0:
+                    interp_mag = np.broadcast_to(mag_left[None, :], cur_mag.shape)
+                else:
+                    interp_mag = (1.0 - alpha) * mag_left[None, :] + alpha * mag_right[
+                        None, :
+                    ]
+                new_mag = (1.0 - sub_mask) * cur_mag + sub_mask * interp_mag
+                mod_all[ch, r0 : r1 + 1, :] = new_mag * np.exp(1j * cur_phase)
+
+    wet = istft_f32(mod_all, n, n_fft, hop, scipy_scaling=True)
+
+    out = dry.astype(np.float64) * (1.0 - m) + wet.astype(np.float64) * m
+    return _soft_ceiling(out)
+
+
+def phase_rotation(
+    buf: AudioBuffer,
+    *,
+    mode: Literal["adaptive", "static"] = "adaptive",
+    angle_deg: float = 0.0,
+    mix: float = 1.0,
+) -> AudioBuffer:
+    """All-pass / analytic-signal phase rotation for waveform peak symmetrization.
+
+    Preserves the magnitude spectrum while rotating phase to reduce asymmetric
+    waveform peaks (common in brass, vocals, and analog sawtooth waves).
+    """
+    if mode not in ("adaptive", "static"):
+        raise ParameterValidationError(
+            f"phase_rotation mode must be 'adaptive' or 'static', got {mode!r}",
+            parameter="mode",
+            value=mode,
+        )
+    ang_deg = validate_range(
+        "angle_deg", angle_deg, min_value=-360.0, max_value=360.0, unit="deg"
+    )
+    m = validate_range("mix", mix, min_value=0.0, max_value=1.0)
+
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+    if m <= 0.0:
+        return AudioBuffer(buf.data.copy())
+
+    dry = buf.data.astype(np.float64)
+    if float(np.sqrt(np.mean(dry**2))) <= 1e-12:
+        return AudioBuffer(buf.data.copy())
+
+    # Compute analytic signal per channel via Hilbert transform (exact unit-magnitude allpass)
+    analytic = signal.hilbert(dry, axis=1)
+
+    if mode == "static":
+        theta = np.deg2rad(ang_deg)
+        wet = np.real(analytic * np.exp(1j * theta))
+    else:
+        # Coarse-to-fine search minimizing peak amplitude across stereo pair
+        # (shared angle preserves stereo phase coherence).
+        coarse_angles = np.linspace(0.0, np.pi, 36, endpoint=False)
+        best_theta = 0.0
+        best_peak = float(np.max(np.abs(dry)))
+        for theta in coarse_angles:
+            cand = np.real(analytic * np.exp(1j * theta))
+            pk = float(np.max(np.abs(cand)))
+            if pk < best_peak:
+                best_peak = pk
+                best_theta = float(theta)
+        # Fine search ±5 degrees around best_theta
+        fine_step = np.pi / 36.0
+        for theta in np.linspace(best_theta - fine_step, best_theta + fine_step, 17):
+            cand = np.real(analytic * np.exp(1j * theta))
+            pk = float(np.max(np.abs(cand)))
+            if pk < best_peak:
+                best_peak = pk
+                best_theta = float(theta)
+        wet = np.real(analytic * np.exp(1j * best_theta))
+
+    out = dry * (1.0 - m) + wet * m
+    return _soft_ceiling(out)

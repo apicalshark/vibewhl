@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -339,6 +340,66 @@ class AudioAnalysisReport:
     musical_key: str | None = None
     estimated_bpm: float | None = None
 
+    # Dialogue-gated LKFS & Noise-Floor QC (Wave 7)
+    dialogue_gated_lkfs: float | None = None
+    noise_floor_dbfs: float | None = None
+
+    def to_loudness_csv(
+        self,
+        path: str | Path | None = None,
+        *,
+        hop_seconds: float = 1.0,
+    ) -> str:
+        """Export time-indexed loudness curve and summary metrics as CSV."""
+        import csv
+        import io
+
+        buf_io = io.StringIO()
+        writer = csv.writer(buf_io)
+        writer.writerow(
+            [
+                "time_s",
+                "short_term_lufs",
+                "integrated_lufs",
+                "dialogue_gated_lkfs",
+                "true_peak_dbtp",
+                "lra_lu",
+                "noise_floor_dbfs",
+            ]
+        )
+        dlg_str = (
+            f"{self.dialogue_gated_lkfs:.3f}"
+            if self.dialogue_gated_lkfs is not None
+            and math.isfinite(self.dialogue_gated_lkfs)
+            else ""
+        )
+        nf_str = (
+            f"{self.noise_floor_dbfs:.3f}"
+            if self.noise_floor_dbfs is not None
+            and math.isfinite(self.noise_floor_dbfs)
+            else ""
+        )
+        curve = self.short_term_lufs_curve or [self.integrated_lufs]
+        step = max(0.01, float(hop_seconds))
+        for idx, st_val in enumerate(curve):
+            writer.writerow(
+                [
+                    f"{idx * step:.3f}",
+                    f"{float(st_val):.3f}",
+                    f"{float(self.integrated_lufs):.3f}",
+                    dlg_str,
+                    f"{float(self.true_peak_dbtp):.3f}",
+                    f"{float(self.lra_lu):.3f}",
+                    nf_str,
+                ]
+            )
+        csv_text = buf_io.getvalue()
+        if path is not None:
+            dest = Path(path)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(csv_text, encoding="utf-8")
+        return csv_text
+
     def to_dict(
         self,
         *,
@@ -373,6 +434,7 @@ class AudioAnalysisReport:
             data["short_term_lufs_curve_hop_sec"] = hop_sec
             data.pop("third_octave_mean_db", None)
             data.pop("third_octave_peak_db", None)
+            data.pop("band_phase_correlation", None)
             _cap_phase_hotspots(data, max_phase_hotspots)
             for k in (
                 "f0_hz",
@@ -621,6 +683,19 @@ class AudioAnalyzer:
         else:
             stft_cache = None
 
+        from vibewhl.core._loudness import (
+            measure_dialogue_gated_lkfs_array,
+            measure_noise_floor_dbfs_array,
+        )
+
+        raw_dlg = measure_dialogue_gated_lkfs_array(clean_f32, SAMPLE_RATE)
+        dialogue_gated_lkfs = (
+            round(float(raw_dlg), 3) if math.isfinite(raw_dlg) else _FLOOR_DB
+        )
+        noise_floor_dbfs = round(
+            float(measure_noise_floor_dbfs_array(clean_f32, SAMPLE_RATE)), 3
+        )
+
         return AudioAnalysisReport(
             sample_rate=SAMPLE_RATE,
             num_samples=n,
@@ -664,6 +739,8 @@ class AudioAnalyzer:
             pitch_confidence=pitch_confidence,
             musical_key=musical_key,
             estimated_bpm=estimated_bpm,
+            dialogue_gated_lkfs=dialogue_gated_lkfs,
+            noise_floor_dbfs=noise_floor_dbfs,
         )
 
     def _empty_report(self, *, has_nan_or_inf: bool) -> AudioAnalysisReport:

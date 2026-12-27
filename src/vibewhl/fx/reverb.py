@@ -11,6 +11,8 @@ import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import (
+    MAX_AUTO_TAIL_SEC,
+    TAIL_FADE_MS,
     apply_tail_fade_out,
     estimate_delay_tail_sec,
     oversampled_process,
@@ -19,7 +21,9 @@ from vibewhl.core.dsp import (
     safe_sosfilt,
     safe_sosfiltfilt,
     validate_oversample,
+    validate_tail_sec,
 )
+from vibewhl.core.errors import VibewhlDeprecationWarning
 from vibewhl.core.params import Param
 from vibewhl.fx.validation import (
     validate_drive_db,
@@ -372,24 +376,29 @@ def _ir_spectrum_cached(ir_cache_key: tuple[object, ...], n_fft: int) -> np.ndar
     return spec
 
 
-_MAX_AUTO_TAIL_SEC: float = 30.0
-_TAIL_FADE_MS: float = 15.0
+_MAX_AUTO_TAIL_SEC: float = MAX_AUTO_TAIL_SEC
+_TAIL_FADE_MS: float = TAIL_FADE_MS
 
 
 def _validate_tail_sec(tail_sec: float | None) -> float | None:
-    """Validate optional tail_sec duration (must be finite and non-negative)."""
-    if tail_sec is None:
-        return None
-    val = float(tail_sec)
-    if not np.isfinite(val) or val < 0.0:
-        raise ValueError(
-            f"tail_sec must be a non-negative finite duration in seconds; got {tail_sec}"
-        )
-    return val
+    """Deprecated private shim; use :func:`vibewhl.core.dsp.validate_tail_sec`."""
+    warnings.warn(
+        "vibewhl.fx.reverb._validate_tail_sec is deprecated; "
+        "import validate_tail_sec from vibewhl.core.dsp instead.",
+        VibewhlDeprecationWarning,
+        stacklevel=2,
+    )
+    return validate_tail_sec(tail_sec)
 
 
 def _apply_tail_fade_out(arr: np.ndarray, fade_ms: float = _TAIL_FADE_MS) -> np.ndarray:
-    """Apply a short raised-cosine fade-out reaching 0.0 at the end of a ``(2, N)`` array."""
+    """Deprecated private shim; use :func:`vibewhl.core.dsp.apply_tail_fade_out`."""
+    warnings.warn(
+        "vibewhl.fx.reverb._apply_tail_fade_out is deprecated; "
+        "import apply_tail_fade_out from vibewhl.core.dsp instead.",
+        VibewhlDeprecationWarning,
+        stacklevel=2,
+    )
     return apply_tail_fade_out(arr, fade_ms=fade_ms, sample_rate=SAMPLE_RATE)
 
 
@@ -399,7 +408,13 @@ def _estimate_delay_tail_sec(
     *,
     max_sec: float = _MAX_AUTO_TAIL_SEC,
 ) -> float:
-    """Estimate bounded deterministic -60 dB decay tail for a feedback delay."""
+    """Deprecated private shim; use :func:`vibewhl.core.dsp.estimate_delay_tail_sec`."""
+    warnings.warn(
+        "vibewhl.fx.reverb._estimate_delay_tail_sec is deprecated; "
+        "import estimate_delay_tail_sec from vibewhl.core.dsp instead.",
+        VibewhlDeprecationWarning,
+        stacklevel=2,
+    )
     return estimate_delay_tail_sec(delay_seconds, feedback, max_sec=max_sec)
 
 
@@ -411,7 +426,13 @@ def _resolve_tail_samples(
     tail_sec: float | None,
     is_iir: bool = False,
 ) -> tuple[int, bool]:
-    """Return ``(out_len, apply_fade)`` for a time-based FX processor."""
+    """Deprecated private shim; use :func:`vibewhl.core.dsp.resolve_tail_samples`."""
+    warnings.warn(
+        "vibewhl.fx.reverb._resolve_tail_samples is deprecated; "
+        "import resolve_tail_samples from vibewhl.core.dsp instead.",
+        VibewhlDeprecationWarning,
+        stacklevel=2,
+    )
     return resolve_tail_samples(
         n,
         natural_tail_samples=natural_tail_samples,
@@ -444,19 +465,21 @@ def _apply_ir(
     from scipy.fft import irfft, next_fast_len, rfft
     from scipy.signal import butter
 
-    validated_tail = _validate_tail_sec(tail_sec)
+    validated_tail = validate_tail_sec(tail_sec)
     n = buf.num_samples
     m = ir.shape[1]
     if n == 0 or m == 0:
         return np.zeros((2, n), dtype=np.float32)
 
     full_len = n + m - 1
-    out_len, apply_fade = _resolve_tail_samples(
+    out_len, apply_fade = resolve_tail_samples(
         n,
         natural_tail_samples=max(0, m - 1),
         preserve_tail=preserve_tail,
         tail_sec=validated_tail,
         is_iir=False,
+        sample_rate=SAMPLE_RATE,
+        max_tail_sec=MAX_AUTO_TAIL_SEC,
     )
 
     n_fft = next_fast_len(full_len, real=True)
@@ -490,7 +513,9 @@ def _apply_ir(
         wet_arr = safe_sosfilt(sos_lp, wet_arr, axis=1).astype(np.float32)
 
     if apply_fade:
-        wet_arr = _apply_tail_fade_out(wet_arr, fade_ms=_TAIL_FADE_MS)
+        wet_arr = apply_tail_fade_out(
+            wet_arr, fade_ms=TAIL_FADE_MS, sample_rate=SAMPLE_RATE
+        )
     return wet_arr
 
 
@@ -516,7 +541,7 @@ def _resolve_wet_dry_mix(
     if wet is not None or dry is not None:
         warnings.warn(
             f"{fn_name}: '{wet_name}'/'{dry_name}' parameters are deprecated; use 'mix' instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=3,
         )
     return (
@@ -601,7 +626,7 @@ def convolve_reverb(
     wet_eff, dry_eff = _resolve_wet_dry_mix(
         mix, wet, dry, default_wet=0.28, default_dry=1.0, fn_name="convolve_reverb"
     )
-    _validate_tail_sec(tail_sec)
+    validate_tail_sec(tail_sec)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     if wet_eff == 0.0 and dry_eff == 1.0 and not preserve_tail and tail_sec is None:
@@ -824,7 +849,7 @@ def shimmer_reverb(
     soft-saturated feedback loop.
     """
     key = validate_shimmer_reverb_preset(preset)
-    _validate_tail_sec(tail_sec)
+    validate_tail_sec(tail_sec)
     wet_eff, dry_eff = _resolve_wet_dry_mix(
         mix, wet, dry, default_wet=0.35, default_dry=1.0, fn_name="shimmer_reverb"
     )
@@ -839,14 +864,16 @@ def shimmer_reverb(
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     natural_tail_sec = min(
-        _MAX_AUTO_TAIL_SEC, rt60_eff * (1.0 + 0.5 * float(np.clip(feedback, 0.0, 0.85)))
+        MAX_AUTO_TAIL_SEC, rt60_eff * (1.0 + 0.5 * float(np.clip(feedback, 0.0, 0.85)))
     )
-    out_len, apply_fade = _resolve_tail_samples(
+    out_len, apply_fade = resolve_tail_samples(
         buf.num_samples,
         natural_tail_samples=round(natural_tail_sec * SAMPLE_RATE),
         preserve_tail=preserve_tail,
         tail_sec=tail_sec,
         is_iir=True,
+        sample_rate=SAMPLE_RATE,
+        max_tail_sec=MAX_AUTO_TAIL_SEC,
     )
     if wet_eff == 0.0 and dry_eff == 1.0 and out_len == buf.num_samples:
         return AudioBuffer(buf.data.copy())
@@ -871,7 +898,11 @@ def shimmer_reverb(
     if peak > 1.0:
         wet_arr = wet_arr * (1.0 / peak)
     if apply_fade:
-        wet_arr = _apply_tail_fade_out(wet_arr.astype(np.float64, copy=True))
+        wet_arr = apply_tail_fade_out(
+            wet_arr.astype(np.float64, copy=True),
+            fade_ms=TAIL_FADE_MS,
+            sample_rate=SAMPLE_RATE,
+        )
     out = dry_eff * work_buf.data.astype(np.float64) + wet_eff * wet_arr.astype(
         np.float64
     )
@@ -990,19 +1021,23 @@ def ping_pong_delay(
     mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
     hp_hz = validate_hz("hp_hz", hp_hz, allow_zero=True)
     lp_hz = validate_hz("lp_hz", lp_hz, allow_zero=False)
-    _validate_tail_sec(tail_sec)
+    validate_tail_sec(tail_sec)
     if buf.num_samples == 0 or (mix <= 0.0 and not preserve_tail and tail_sec is None):
         return AudioBuffer(buf.data.copy())
     n = buf.num_samples
     d_samps = max(1, round(delay_seconds * SAMPLE_RATE))
     fb = float(np.clip(feedback, 0.0, 0.85))
-    natural_tail_sec = _estimate_delay_tail_sec(delay_seconds, fb)
-    out_len, apply_fade = _resolve_tail_samples(
+    natural_tail_sec = estimate_delay_tail_sec(
+        delay_seconds, fb, max_sec=MAX_AUTO_TAIL_SEC
+    )
+    out_len, apply_fade = resolve_tail_samples(
         n,
         natural_tail_samples=round(natural_tail_sec * SAMPLE_RATE),
         preserve_tail=preserve_tail,
         tail_sec=tail_sec,
         is_iir=True,
+        sample_rate=SAMPLE_RATE,
+        max_tail_sec=MAX_AUTO_TAIL_SEC,
     )
     if mix <= 0.0:
         return buf.pad_or_trim(out_len)
@@ -1051,7 +1086,7 @@ def ping_pong_delay(
 
     wet = np.vstack([wet_l, wet_r])
     if apply_fade:
-        wet = _apply_tail_fade_out(wet)
+        wet = apply_tail_fade_out(wet, fade_ms=TAIL_FADE_MS, sample_rate=SAMPLE_RATE)
     dry = np.zeros((2, out_len), dtype=np.float64)
     dry[:, :n] = buf.data.astype(np.float64)
     m = float(np.clip(mix, 0.0, 1.0))

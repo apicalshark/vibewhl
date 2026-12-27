@@ -418,7 +418,7 @@ def test_task6_midi_fx_rack_macros_process_notes_and_catalog() -> None:
     """MidiFXRack supports 0..7 and 'macro_1'..'macro_8', rejects bool, and is cataloged."""
     rack = MidiFXRack()
     rack.add_chain("main", MidiFXChain().pitch_transpose(semitones=0))
-    rack.bind_macro("macro_1", "main", 0, "semitones", 0.0, 12.0)
+    rack.bind_macro("macro_1", "main.0.semitones", 0.0, 12.0)
     rack.set_macro("macro_1", 0.5)
     assert rack.macros[0] == pytest.approx(0.5)
 

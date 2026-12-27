@@ -20,6 +20,11 @@ from pedalboard import (
 
 from vibewhl.core.automation import apply_gain_db_curve, apply_width_curve
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.delivery import (
+    DELIVERY_PRESETS,  # noqa: F401
+    DeliveryPreset,
+    resolve_delivery_preset,
+)
 from vibewhl.core.dsp import (
     _measure_integrated_lufs,
     measure_true_peak_dbtp,
@@ -52,92 +57,6 @@ if TYPE_CHECKING:
     from vibewhl.fx.chain import FXChain, FXStage
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class DeliveryPreset:
-    """Loudness and true-peak delivery target preset for streaming/broadcast/mastering."""
-
-    name: str
-    target_lufs: float
-    ceiling_dbtp: float
-    tolerance_lufs: float = 0.5
-    description: str = ""
-
-
-DELIVERY_PRESETS: dict[str, DeliveryPreset] = {
-    "spotify": DeliveryPreset(
-        name="spotify",
-        target_lufs=-14.0,
-        ceiling_dbtp=-1.0,
-        tolerance_lufs=0.5,
-        description="Spotify / streaming standard (-14 LUFS, -1.0 dBTP)",
-    ),
-    "apple_music": DeliveryPreset(
-        name="apple_music",
-        target_lufs=-16.0,
-        ceiling_dbtp=-1.0,
-        tolerance_lufs=0.5,
-        description="Apple Music Sound Check target (-16 LUFS, -1.0 dBTP)",
-    ),
-    "youtube": DeliveryPreset(
-        name="youtube",
-        target_lufs=-14.0,
-        ceiling_dbtp=-1.0,
-        tolerance_lufs=0.5,
-        description="YouTube loudness normalization target (-14 LUFS, -1.0 dBTP)",
-    ),
-    "club": DeliveryPreset(
-        name="club",
-        target_lufs=-9.0,
-        ceiling_dbtp=-0.5,
-        tolerance_lufs=0.5,
-        description="Club / DJ dancefloor master (-9 LUFS, -0.5 dBTP)",
-    ),
-    "ebu_r128": DeliveryPreset(
-        name="ebu_r128",
-        target_lufs=-23.0,
-        ceiling_dbtp=-1.0,
-        tolerance_lufs=0.5,
-        description="EBU R128 European broadcast standard (-23 LUFS, -1.0 dBTP)",
-    ),
-    "atsc_a85": DeliveryPreset(
-        name="atsc_a85",
-        target_lufs=-24.0,
-        ceiling_dbtp=-2.0,
-        tolerance_lufs=0.5,
-        description="ATSC A/85 North American broadcast standard (-24 LKFS, -2.0 dBTP)",
-    ),
-    "podcast_stereo": DeliveryPreset(
-        name="podcast_stereo",
-        target_lufs=-16.0,
-        ceiling_dbtp=-1.5,
-        tolerance_lufs=0.5,
-        description="Stereo podcast delivery (-16 LUFS, -1.5 dBTP)",
-    ),
-    "cd_master": DeliveryPreset(
-        name="cd_master",
-        target_lufs=-9.5,
-        ceiling_dbtp=-0.3,
-        tolerance_lufs=0.5,
-        description="Commercial CD master (-9.5 LUFS, -0.3 dBTP)",
-    ),
-}
-
-
-def resolve_delivery_preset(preset: str | DeliveryPreset) -> DeliveryPreset:
-    """Resolve a delivery preset name or :class:`DeliveryPreset` instance."""
-    if isinstance(preset, DeliveryPreset):
-        return preset
-    if not isinstance(preset, str):
-        raise TypeError(
-            f"delivery_preset must be a preset name or DeliveryPreset; got {type(preset).__name__}"
-        )
-    key = preset.strip().lower()
-    if key in DELIVERY_PRESETS:
-        return DELIVERY_PRESETS[key]
-    valid = ", ".join(sorted(DELIVERY_PRESETS))
-    raise ValueError(f"Unknown delivery_preset {preset!r}; expected one of: {valid}")
 
 
 @dataclass(frozen=True)
@@ -547,6 +466,7 @@ def _master_bus_with_true_peak(
     limiter_backend: Literal["brickwall", "maximizer"] = "brickwall",
     maximizer_character: Literal["transparent", "punchy", "modern"] = "transparent",
     require_8x_true_peak: bool = False,
+    metrics_out: dict[str, float] | None = None,
 ) -> tuple[AudioBuffer, float | None]:
     """Master `buf` and also return the final verified true peak in dBTP (or None for silence)."""
     from vibewhl.fx.chain import FXChain
@@ -725,9 +645,11 @@ def _master_bus_with_true_peak(
         else None
     )
 
-    # Pre-compute work_buf sample peak for >= 6.0 dB low-peak limiter bypass.
+    # Pre-compute work_buf sample peak (zero-allocation) for >= 6.0 dB low-peak limiter bypass.
     _work_peak_lin = (
-        float(np.max(np.abs(work_buf.data))) if work_buf.num_samples else 0.0
+        max(float(work_buf.data.max()), float(-work_buf.data.min()))
+        if work_buf.num_samples
+        else 0.0
     )
     _work_peak_dbfs = (
         20.0 * float(np.log10(_work_peak_lin)) if _work_peak_lin > 1e-12 else -240.0
@@ -763,8 +685,18 @@ def _master_bus_with_true_peak(
     )
 
     def _peak_dbfs(arr: np.ndarray) -> float:
-        pk = float(np.max(np.abs(arr))) if arr.size else 0.0
+        pk = max(float(arr.max()), float(-arr.min())) if arr.size else 0.0
         return 20.0 * float(np.log10(pk)) if pk > 1e-12 else -240.0
+
+    def _lufs_after_trim(
+        cand_buf: AudioBuffer, prev_lufs: float, trim_db: float
+    ) -> float:
+        # BS.1770 integrated loudness shifts analytically by trim_db when safely above
+        # the -70 LUFS absolute gate; only re-scan near/below the gate.
+        est = prev_lufs + trim_db
+        if np.isfinite(est) and est > -60.0:
+            return float(est)
+        return _lufs_of(cand_buf)
 
     def _run_limiter(
         sig_buf: AudioBuffer, *, fast_limiter: bool = False
@@ -881,14 +813,20 @@ def _master_bus_with_true_peak(
         if not verify_tp or (coarse_clipper and use_coarse_clipper):
             return cand, lufs, None, False, False, limiter_active
 
-        if require_8x_true_peak:
+        # Skip throwaway 4x scan before 8x VHQ scan on hot or active-limiter mixes.
+        use_direct_8x = (
+            require_8x_true_peak
+            or limiter_active
+            or _peak_dbfs(cand.data) >= ceiling_dbtp - tp8_guard_margin_db
+        )
+        if use_direct_8x:
             tp8 = measure_true_peak_dbtp(cand, oversample=8, quality="VHQ")
             trimmed = False
             if tp8 > ceiling_dbtp:
                 trim_db = (ceiling_dbtp - 0.05) - tp8
                 cand = cand.apply_gain_db(trim_db)
                 tp8 = ceiling_dbtp - 0.05
-                lufs = _lufs_of(cand)
+                lufs = _lufs_after_trim(cand, lufs, trim_db)
                 trimmed = True
             return cand, lufs, float(tp8), trimmed, True, limiter_active
 
@@ -898,7 +836,7 @@ def _master_bus_with_true_peak(
             trim_db = (ceiling_dbtp - 0.05) - tp4
             cand = cand.apply_gain_db(trim_db)
             tp4 = ceiling_dbtp - 0.05
-            lufs = _lufs_of(cand)
+            lufs = _lufs_after_trim(cand, lufs, trim_db)
             trimmed = True
         return cand, lufs, float(tp4), trimmed, False, limiter_active
 
@@ -914,7 +852,13 @@ def _master_bus_with_true_peak(
             if tp_val > ceiling_dbtp:
                 trim_db = (ceiling_dbtp - 0.05) - tp_val
                 cand = cand.apply_gain_db(trim_db)
-                return cand, _lufs_of(cand), float(ceiling_dbtp - 0.05), True, True
+                return (
+                    cand,
+                    _lufs_after_trim(cand, current_lufs, trim_db),
+                    float(ceiling_dbtp - 0.05),
+                    True,
+                    True,
+                )
             return cand, current_lufs, float(tp_val), False, True
         if tp_val < ceiling_dbtp - tp8_guard_margin_db:
             return cand, current_lufs, tp_val, False, False
@@ -922,7 +866,13 @@ def _master_bus_with_true_peak(
         if tp8 > ceiling_dbtp:
             trim_db = (ceiling_dbtp - 0.05) - tp8
             cand = cand.apply_gain_db(trim_db)
-            return cand, _lufs_of(cand), float(ceiling_dbtp - 0.05), True, True
+            return (
+                cand,
+                _lufs_after_trim(cand, current_lufs, trim_db),
+                float(ceiling_dbtp - 0.05),
+                True,
+                True,
+            )
         return cand, current_lufs, float(tp8), False, True
 
     # Start at the linear gain estimate and solve with bracketed damped secant updates
@@ -1042,9 +992,15 @@ def _master_bus_with_true_peak(
     # Phase 2: when the inner loop searched with the coarse soft clipper or
     # fast (true_peak=False) limiter on an active limiter path, render the final
     # candidate through the full true_peak=True limiter and true-peak verification.
+    # Gate Phase 2 limiter re-render on converged post-glue peak so mixes that
+    # settled safely below the limiter threshold bypass the redundant pass.
     needs_refine = best_trimmed
+    best_peak_dbfs = _peak_dbfs(best_buf.data)
+    converged_below_limiter = (
+        best_peak_dbfs <= limiter_ceiling - _low_peak_bypass_margin_db
+    )
     needs_final_pass = use_coarse_clipper or (
-        use_fast_search_limiter and best_limiter_active
+        use_fast_search_limiter and best_limiter_active and not converged_below_limiter
     )
     if needs_final_pass:
         best_buf, best_lufs, best_tp, best_trimmed, best_tp_is_8x, _ = _apply(
@@ -1055,9 +1011,14 @@ def _master_bus_with_true_peak(
                 "master_bus failed to produce a finite loudness measurement for non-silent audio"
             )
         best_err = abs(target_lufs - best_lufs)
-        needs_refine = True
+        needs_refine = best_err > tolerance_lufs
     elif best_tp is None:
-        if require_8x_true_peak:
+        direct_8x = (
+            require_8x_true_peak
+            or best_limiter_active
+            or best_peak_dbfs >= ceiling_dbtp - tp8_guard_margin_db
+        )
+        if direct_8x:
             best_tp = measure_true_peak_dbtp(best_buf, oversample=8, quality="VHQ")
             best_tp_is_8x = True
         else:
@@ -1067,9 +1028,9 @@ def _master_bus_with_true_peak(
             trim_db = (ceiling_dbtp - 0.05) - best_tp
             best_buf = best_buf.apply_gain_db(trim_db)
             best_tp = ceiling_dbtp - 0.05
-            best_lufs = _lufs_of(best_buf)
+            best_lufs = _lufs_after_trim(best_buf, best_lufs, trim_db)
             best_err = abs(target_lufs - best_lufs)
-            needs_refine = True
+            needs_refine = best_err > tolerance_lufs
 
     # Conditional 8x VHQ safety guard (skipped if already measured at 8x VHQ).
     best_buf, best_lufs, final_tp, trimmed_tp8, final_tp_is_8x = _apply_tp8_guard(
@@ -1077,7 +1038,7 @@ def _master_bus_with_true_peak(
     )
     if trimmed_tp8:
         best_err = abs(target_lufs - best_lufs)
-        needs_refine = True
+        needs_refine = best_err > tolerance_lufs
 
     # Allow up to 2 bounded post-trim compensation passes if a true-peak trim,
     # fast-to-true-peak limiter switch, or coarse-to-final clipper switch moved
@@ -1086,8 +1047,6 @@ def _master_bus_with_true_peak(
         cur_g = best_g
         cur_lufs = best_lufs
         for _ in range(2):
-            if best_err <= tolerance_lufs:
-                break
             rem_err = target_lufs - cur_lufs
             eff_slope = (
                 last_slope if (last_slope is not None and last_slope > 0.1) else 0.7
@@ -1101,9 +1060,13 @@ def _master_bus_with_true_peak(
             )
             if not np.isfinite(r_lufs) or r_tp is None:
                 break
-            r_cand, r_lufs, r_final_tp, _, r_tp_is_8x = _apply_tp8_guard(
-                r_cand, r_tp, r_lufs, already_8x=r_is_8x
-            )
+            if not r_is_8x:
+                r_cand, r_lufs, r_final_tp, _, r_tp_is_8x = _apply_tp8_guard(
+                    r_cand, r_tp, r_lufs, already_8x=False
+                )
+            else:
+                r_final_tp = r_tp
+                r_tp_is_8x = True
             r_err = abs(target_lufs - r_lufs)
             if abs(refine_g - cur_g) > 1e-6:
                 new_slope = (r_lufs - cur_lufs) / (refine_g - cur_g)
@@ -1118,6 +1081,8 @@ def _master_bus_with_true_peak(
                 best_g = refine_g
                 final_tp = r_final_tp
                 final_tp_is_8x = r_tp_is_8x
+            if best_err <= tolerance_lufs:
+                break
 
     if best_err > tolerance_lufs:
         msg = (
@@ -1130,6 +1095,9 @@ def _master_bus_with_true_peak(
             warnings.warn(msg, UserWarning, stacklevel=warning_stacklevel)
     if require_8x_true_peak and not final_tp_is_8x:
         final_tp = measure_true_peak_dbtp(best_buf, oversample=8, quality="VHQ")
+    if metrics_out is not None:
+        metrics_out["lufs"] = float(best_lufs)
+        metrics_out["true_peak_dbtp"] = float(final_tp)
     return best_buf, float(final_tp)
 
 
@@ -1479,6 +1447,7 @@ def master_album(
     look: MasterLook | str | FXChain | None = None,
     delivery_preset: DeliveryPreset | str | None = None,
     tolerance_lufs: float = 0.5,
+    max_workers: int | None = None,
 ) -> AlbumMasterResult:
     """Master a sequence of album tracks with optional relative-loudness preservation and ReplayGain metadata.
 
@@ -1487,6 +1456,12 @@ def master_album(
     anchoring the album average to ``target_lufs`` and enforcing ``ceiling_dbtp``
     via the ADR 0003 8x VHQ true-peak brickwall limiter.
     """
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vibewhl.core._loudness import measure_integrated_lufs_sequence
+    from vibewhl.core.faust_util import object_uses_dawdreamer
+
     if not tracks:
         raise ParameterValidationError(
             "master_album() requires at least one AudioBuffer track",
@@ -1510,7 +1485,21 @@ def master_album(
             value=max_relative_spread_db,
         )
 
-    pre_lufs: list[float] = [float(_measure_integrated_lufs(t)) for t in tracks]
+    n_tracks = len(tracks)
+    default_cap = min(os.cpu_count() or 1, 4)
+    workers = (
+        max(1, int(max_workers)) if max_workers is not None else max(1, default_cap)
+    )
+    eff_workers = min(workers, n_tracks)
+
+    if eff_workers > 1 and n_tracks > 1:
+        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+            pre_lufs: list[float] = list(
+                pool.map(lambda t: float(_measure_integrated_lufs(t)), tracks)
+            )
+    else:
+        pre_lufs = [float(_measure_integrated_lufs(t)) for t in tracks]
+
     weighted_terms = [
         (float(t.num_samples), 10.0 ** (v / 10.0))
         for t, v in zip(tracks, pre_lufs, strict=True)
@@ -1524,22 +1513,25 @@ def master_album(
     else:
         album_pre_lufs = eff_target
 
-    mastered_tracks: list[AudioBuffer] = []
-    post_lufs: list[float] = []
-    post_peaks_dbtp: list[float] = []
-    applied_gains: list[float] = []
-    rg_track_gains: list[str] = []
-    rg_track_peaks: list[str] = []
-
-    for buf, raw_lufs in zip(tracks, pre_lufs, strict=True):
+    def _master_one(
+        item: tuple[AudioBuffer, float],
+    ) -> tuple[AudioBuffer, float, float, float, str, str, float]:
+        buf, raw_lufs = item
         if not np.isfinite(raw_lufs) or buf.num_samples == 0:
-            mastered_tracks.append(buf)
-            post_lufs.append(float("-inf"))
-            post_peaks_dbtp.append(float("-inf"))
-            applied_gains.append(0.0)
-            rg_track_gains.append("+0.00 dB")
-            rg_track_peaks.append(_format_rg_peak(buf))
-            continue
+            lin_pk = (
+                max(float(buf.data.max()), float(-buf.data.min()))
+                if buf.num_samples > 0
+                else 0.0
+            )
+            return (
+                buf,
+                float("-inf"),
+                float("-inf"),
+                0.0,
+                "+0.00 dB",
+                f"{lin_pk:.6f}",
+                lin_pk,
+            )
 
         if preserve_relative_loudness:
             offset_db = float(raw_lufs - album_pre_lufs)
@@ -1550,27 +1542,66 @@ def master_album(
         else:
             track_target = eff_target
 
-        m_buf = master_bus(
+        metrics: dict[str, float] = {}
+        m_buf, m_tp_opt = _master_bus_with_true_peak(
             buf,
             target_lufs=track_target,
             ceiling_dbtp=eff_ceiling,
             tolerance_lufs=eff_tol,
             look=look,
+            require_8x_true_peak=True,
+            metrics_out=metrics,
         )
-        m_lufs = float(_measure_integrated_lufs(m_buf))
-        m_tp = float(measure_true_peak_dbtp(m_buf, oversample=8, quality="VHQ"))
-        mastered_tracks.append(m_buf)
-        post_lufs.append(m_lufs)
-        post_peaks_dbtp.append(m_tp)
-        applied_gains.append(float(m_lufs - raw_lufs) if np.isfinite(m_lufs) else 0.0)
-        rg_track_gains.append(_format_rg_gain(m_lufs))
-        rg_track_peaks.append(_format_rg_peak(m_buf))
+        m_lufs = (
+            float(metrics["lufs"])
+            if "lufs" in metrics
+            else float(_measure_integrated_lufs(m_buf))
+        )
+        m_tp = (
+            float(m_tp_opt)
+            if m_tp_opt is not None
+            else float(measure_true_peak_dbtp(m_buf, oversample=8, quality="VHQ"))
+        )
+        lin_pk = (
+            max(float(m_buf.data.max()), float(-m_buf.data.min()))
+            if m_buf.num_samples > 0
+            else 0.0
+        )
+        return (
+            m_buf,
+            m_lufs,
+            m_tp,
+            float(m_lufs - raw_lufs) if np.isfinite(m_lufs) else 0.0,
+            _format_rg_gain(m_lufs),
+            f"{lin_pk:.6f}",
+            lin_pk,
+        )
+
+    can_parallel_master = (
+        eff_workers > 1
+        and n_tracks > 1
+        and not (look is not None and object_uses_dawdreamer(look))
+    )
+    items = list(zip(tracks, pre_lufs, strict=True))
+    if can_parallel_master:
+        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+            results = list(pool.map(_master_one, items))
+    else:
+        results = [_master_one(it) for it in items]
+
+    mastered_tracks = [r[0] for r in results]
+    post_lufs = [r[1] for r in results]
+    post_peaks_dbtp = [r[2] for r in results]
+    applied_gains = [r[3] for r in results]
+    rg_track_gains = [r[4] for r in results]
+    rg_track_peaks = [r[5] for r in results]
+    track_lin_peaks = [r[6] for r in results]
 
     non_empty = [t.data for t in mastered_tracks if t.num_samples > 0]
     if non_empty:
-        concat_buf = AudioBuffer(np.concatenate(non_empty, axis=1))
-        album_lufs = float(_measure_integrated_lufs(concat_buf))
-        album_lin_peak = float(np.max(np.abs(concat_buf.data)))
+        sr = int(mastered_tracks[0].sample_rate)
+        album_lufs = float(measure_integrated_lufs_sequence(non_empty, sample_rate=sr))
+        album_lin_peak = max(track_lin_peaks) if track_lin_peaks else 0.0
     else:
         album_lufs = float("-inf")
         album_lin_peak = 0.0

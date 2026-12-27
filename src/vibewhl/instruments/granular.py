@@ -1215,7 +1215,11 @@ class GranularSynth(ExpressiveInstrumentMixin):
         peak = float(np.max(np.abs(out))) if out.size else 0.0
         if peak > 0.8:
             out = oversampled_process(
-                out, _soft_knee_ceiling, oversample=4, frames_first=True
+                out,
+                _soft_knee_ceiling,
+                oversample=4,
+                frames_first=True,
+                chunk_size=65536,
             ).astype(np.float32)
             post_peak = float(np.max(np.abs(out)))
             if post_peak > 1.0:

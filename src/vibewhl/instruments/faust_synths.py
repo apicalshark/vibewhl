@@ -2295,6 +2295,7 @@ class Synth(ExpressiveInstrumentMixin):
         down_out: np.ndarray | None = None,
         cc_gain_curves: tuple[np.ndarray | None, np.ndarray | None] = (None, None),
         block_peaks: np.ndarray | None = None,
+        use_coarse_block: bool = False,
     ) -> np.ndarray:
         """Render notes across monophonic voice lanes for exact microtonal/slide/bend/pan accuracy."""
         from vibewhl.core.faust_util import acquire_faust_engine
@@ -2351,7 +2352,11 @@ class Synth(ExpressiveInstrumentMixin):
                 np.float32(2.0), pb_semis.astype(np.float32) / np.float32(12.0)
             )
 
-        block_size = self.EXPRESSIVE_BLOCK_SIZE * os_factor
+        block_size = (
+            self.AUTOMATION_BLOCK_SIZE * os_factor
+            if use_coarse_block
+            else self.EXPRESSIVE_BLOCK_SIZE * os_factor
+        )
         if down_out is not None:
             result_buf = down_out
         elif out is not None:
@@ -3097,6 +3102,8 @@ class Synth(ExpressiveInstrumentMixin):
         ] = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        aftertouch_events: Sequence[Any] | None = None,
+        polytouch_events: Sequence[Any] | None = None,
         param_automation: Mapping[str, Any] | None = None,
         tuning: Any | None = None,
         oversample: Annotated[
@@ -3122,6 +3129,8 @@ class Synth(ExpressiveInstrumentMixin):
         - ``cc_events``: CC64 sustain pedal, CC11/CC7 expression/volume, CC1 mod/vibrato/vowel,
           CC74 cutoff/brightness.
         - ``pitch_bends``: continuous ``PitchBendEvent`` curves in semitones.
+        - ``aftertouch_events`` & ``polytouch_events``: channel and polyphonic aftertouch
+          routed natively to ``pressure`` modulation routes (poly > channel).
         - Per-note ``fine_pitch_cents``, ``slide``, ``porta``, ``pan``, and ``expression``
           (``NoteExpression.timbre`` maps to a supported timbre control such as ``vowel``,
           ``cutoff``, ``brightness``, ``bow_pressure``, or ``breath`` when present on the
@@ -3131,6 +3140,14 @@ class Synth(ExpressiveInstrumentMixin):
           ``AutomationLane``, ``Modulator``, or sample-indexed control array.
         - ``oversample``: optional 1, 2, or 4x Python-side oversampling via ``soxr`` downsampling.
         """
+        if aftertouch_events or polytouch_events:
+            from vibewhl.core.playlist import project_aftertouch_to_notes
+
+            notes = project_aftertouch_to_notes(
+                notes,
+                aftertouch_events=aftertouch_events,
+                polytouch_events=polytouch_events,
+            )
         os_factor = self.oversample if oversample is None else int(oversample)
         if os_factor not in (1, 2, 4):
             raise ValueError(f"oversample must be 1, 2, or 4, got {os_factor}")
@@ -3218,18 +3235,31 @@ class Synth(ExpressiveInstrumentMixin):
 
         preset_rel_sec = _preset_release_seconds(self.dsp_code, self.params)
         peak_poly = _estimate_peak_polyphony(notes, tl, preset_rel_sec)
-        # Cost-aware high-SR mono-lane dispatch: at >96 kHz DawDreamer disables
-        # dynamic_voices (allocating all num_voices statically). Use mono lanes
-        # only when actual peak polyphony is small enough to beat static polyphony,
-        # or when mono/legato/glide voice allocation is explicitly required.
-        use_mono_lanes_for_high_sr = bool(
-            force_voice_alloc
-            or (
-                render_sr > 96000
-                and self.num_voices > 0
-                and 0 < peak_poly <= max(2, self.num_voices // 3)
+        # Work-based high-SR mono-lane dispatch: at >96 kHz DawDreamer disables
+        # dynamic_voices (evaluating all num_voices statically across the buffer).
+        # Compare active voice-seconds of bitcode-cached mono voice lanes against
+        # static polyphonic voice-seconds so sparse/moderate polyphony avoids
+        # compiling and running idle voices.
+        use_mono_lanes_for_high_sr = bool(force_voice_alloc)
+        if not use_mono_lanes_for_high_sr and (
+            render_sr > 96000 and self.num_voices > 0 and peak_poly > 0
+        ):
+            active_voice_sec = 0.0
+            for n in notes:
+                s_on = max(0.0, tl.note_start_seconds(n))
+                s_off = min(
+                    total_sec,
+                    tl.note_start_seconds(n)
+                    + tl.note_duration_seconds(n)
+                    + preset_rel_sec,
+                )
+                if s_off > s_on:
+                    active_voice_sec += s_off - s_on
+            poly_batches_est = max(
+                1, (peak_poly + self.num_voices - 1) // self.num_voices
             )
-        )
+            static_poly_work = poly_batches_est * self.num_voices * max(1e-3, total_sec)
+            use_mono_lanes_for_high_sr = active_voice_sec <= static_poly_work * 0.95
         has_global_fx = _has_non_identity_effect(self.dsp_code)
         linear_global_fx = has_global_fx and _global_effect_is_linear(self.dsp_code)
         use_unified_engine = False
@@ -3307,10 +3337,10 @@ class Synth(ExpressiveInstrumentMixin):
                         ch_cc, 7, 100, tl, render_samples, render_sr
                     )
 
-            if ch_notes and (
-                use_mono_lanes_for_high_sr
-                or self._needs_expressive_lanes(ch_notes, ch_pb, tuning)
-            ):
+            ch_needs_expr = bool(
+                ch_notes and self._needs_expressive_lanes(ch_notes, ch_pb, tuning)
+            )
+            if ch_notes and (use_mono_lanes_for_high_sr or ch_needs_expr):
                 used_expressive = True
                 self._render_expressive_lanes(
                     ch_notes,
@@ -3336,6 +3366,7 @@ class Synth(ExpressiveInstrumentMixin):
                     down_out=mixed_out,
                     cc_gain_curves=(cc11_curve, cc7_curve),
                     block_peaks=block_peaks,
+                    use_coarse_block=(use_mono_lanes_for_high_sr and not ch_needs_expr),
                 )
             else:
                 from vibewhl.core.faust_util import acquire_faust_engine
@@ -3427,7 +3458,33 @@ class Synth(ExpressiveInstrumentMixin):
                         audio = engine.get_audio().astype(np.float32, copy=False)
                     else:
                         audio = np.zeros((2, render_samples), dtype=np.float32)
+                        poly_block = self.AUTOMATION_BLOCK_SIZE * os_factor
                         for b_idx, batch in enumerate(note_batches):
+                            b_start_raw = max(0.0, min(st_s for _, _, st_s, _ in batch))
+                            b_s0 = (
+                                int(b_start_raw * render_sr) // poly_block
+                            ) * poly_block
+                            b_s0 = max(0, min(b_s0, render_samples))
+                            b_start_aligned = b_s0 / float(render_sr)
+                            if use_unified_engine:
+                                b_s1 = render_samples
+                            else:
+                                b_end_raw = min(
+                                    total_sec,
+                                    max(st_s + du_s for _, _, st_s, du_s in batch)
+                                    + rel_len_s
+                                    + 0.05,
+                                )
+                                b_s1 = min(
+                                    render_samples,
+                                    max(
+                                        b_s0 + poly_block, round(b_end_raw * render_sr)
+                                    ),
+                                )
+                            b_len = b_s1 - b_s0
+                            if b_len <= 0:
+                                continue
+                            b_dur_s = b_len / float(render_sr)
                             if b_idx > 0:
                                 pooled.reset()
                                 if self.params:
@@ -3463,16 +3520,22 @@ class Synth(ExpressiveInstrumentMixin):
                                                 proc.set_parameter(
                                                     name, _clip_to_desc(desc, val)
                                                 )
+                            if b_idx > 0 or b_s0 > 0 or b_s1 < render_samples:
                                 for target_name, arr in auto_map.items():
-                                    proc.set_automation(target_name, arr)
+                                    proc.set_automation(target_name, arr[b_s0:b_s1])
                             for p_midi, v_midi, st_s, du_s in batch:
-                                proc.add_midi_note(p_midi, v_midi, st_s, du_s)
+                                proc.add_midi_note(
+                                    p_midi,
+                                    v_midi,
+                                    max(0.0, st_s - b_start_aligned),
+                                    du_s,
+                                )
                             engine.load_graph([(proc, [])])
-                            engine.render(total_sec)
+                            engine.render(b_dur_s)
                             b_audio = engine.get_audio().astype(np.float32, copy=False)
-                            take_b = min(b_audio.shape[1], render_samples)
+                            take_b = min(b_audio.shape[1], render_samples - b_s0)
                             if take_b > 0:
-                                audio[:, :take_b] += b_audio[:, :take_b]
+                                audio[:, b_s0 : b_s0 + take_b] += b_audio[:, :take_b]
 
                 take_n = min(audio.shape[1], render_samples)
                 if take_n > 0:

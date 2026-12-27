@@ -482,6 +482,7 @@ class AudioEffectRack:
         *,
         timeline: Timeline | None = None,
         sidechain_trigger: AudioBuffer | None = None,
+        sidechain_resolver: Any = None,
     ) -> np.ndarray:
         if branch is None:
             return _pad_min_length(buf.data.astype(np.float64, copy=False), n)
@@ -495,6 +496,7 @@ class AudioEffectRack:
                 param_curves=resolved,
                 timeline=timeline,
                 sidechain_trigger=sidechain_trigger,
+                sidechain_resolver=sidechain_resolver,
             )
             return _pad_min_length(out.data.astype(np.float64, copy=False), n)
         return _run_branch(
@@ -503,6 +505,7 @@ class AudioEffectRack:
             n,
             timeline=timeline,
             sidechain_trigger=sidechain_trigger,
+            sidechain_resolver=sidechain_resolver,
         )
 
     def process(
@@ -512,6 +515,7 @@ class AudioEffectRack:
         param_curves: Mapping[str, np.ndarray | float] | None = None,
         timeline: Timeline | None = None,
         sidechain_trigger: AudioBuffer | None = None,
+        sidechain_resolver: Any = None,
     ) -> AudioBuffer:
         """Process stereo audio through active chains, macro bindings, and post_fx."""
         if buf.num_samples == 0:
@@ -691,6 +695,7 @@ class AudioEffectRack:
                     chain_fx_curves.get(idx, {}),
                     timeline=timeline,
                     sidechain_trigger=sidechain_trigger,
+                    sidechain_resolver=sidechain_resolver,
                 )
                 eff_gain = chain_gain_override.get(idx, ch.gain_db)
                 eff_pan = chain_pan_override.get(idx, ch.pan)
@@ -750,6 +755,7 @@ class AudioEffectRack:
                 ext_curves,
                 timeline=timeline,
                 sidechain_trigger=sidechain_trigger,
+                sidechain_resolver=sidechain_resolver,
             )
 
         if self._mix < 1.0:

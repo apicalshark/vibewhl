@@ -18,11 +18,12 @@ from vibewhl.core.dsp import (
     oversampled_process,
     validate_oversample,
 )
+from vibewhl.core.errors import VibewhlDeprecationWarning
 
 warnings.warn(
     "Importing from 'vibewhl.fx.oversample' is deprecated and will be removed in v0.4.0; "
     "import from 'vibewhl.core.dsp' or 'vibewhl.core' instead.",
-    DeprecationWarning,
+    VibewhlDeprecationWarning,
     stacklevel=2,
 )
 

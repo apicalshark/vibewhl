@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
 
 import numpy as np
@@ -333,12 +333,124 @@ class _FXChainStageOpsMixin(_FXChainMixinHost):
         )
         return self
 
+    @property
+    def referenced_sidechain_keys(self) -> tuple[str, ...]:
+        """Return unique symbolic string sidechain keys referenced by stages in this chain."""
+        return collect_fx_sidechain_keys(self)
+
+
+def _iter_fx_stages_recursive(fx: Any) -> list[FXStage]:
+    """Yield all FXStages in an FXChain or FX container recursively."""
+    out: list[FXStage] = []
+    if fx is None:
+        return out
+    stages = getattr(fx, "_stages", None)
+    if stages is None and hasattr(fx, "stages"):
+        stages = fx.stages
+    if isinstance(stages, (list, tuple)):
+        for st in stages:
+            if isinstance(st, FXStage):
+                out.append(st)
+                out.extend(_iter_fx_stages_recursive(st.processor))
+        return out
+    # Container processors (ParallelFX, FrequencySplitFX, MidSideFX, AudioEffectRack)
+    for attr in ("chains", "branches"):
+        sub = getattr(fx, attr, None)
+        if isinstance(sub, (list, tuple)):
+            for item in sub:
+                chain_obj = getattr(item, "chain", item)
+                out.extend(_iter_fx_stages_recursive(chain_obj))
+    for attr in ("mid_chain", "side_chain"):
+        sub = getattr(fx, attr, None)
+        if sub is not None:
+            out.extend(_iter_fx_stages_recursive(sub))
+    return out
+
+
+def collect_fx_sidechain_keys(fx: Any) -> tuple[str, ...]:
+    """Collect unique symbolic string sidechain keys referenced by ``fx`` stages."""
+    from vibewhl.fx._descriptors import FX_STAGE_REGISTRY
+
+    keys: list[str] = []
+    seen: set[str] = set()
+    for stage in _iter_fx_stages_recursive(fx):
+        desc = FX_STAGE_REGISTRY.get(stage.method_name or stage.name)
+        if (
+            desc is None
+            or not desc.supports_sidechain_context
+            or desc.sidechain_param is None
+        ):
+            continue
+        raw = stage.params.get(desc.sidechain_param)
+        if isinstance(raw, str):
+            k = raw.strip()
+            if k and k not in seen:
+                seen.add(k)
+                keys.append(k)
+    return tuple(keys)
+
+
+def _rewrite_symbolic_sc_key(
+    key: str,
+    old_name: str,
+    new_name: str | None,
+    *,
+    kind: Literal["track", "bus"],
+) -> str | None:
+    """Rewrite or clear a symbolic sidechain key on track/bus rename or removal."""
+    raw = key.strip()
+    low = raw.lower()
+    if kind == "bus":
+        if low.startswith("bus:"):
+            target = raw[4:].strip()
+            if target == old_name:
+                return None if new_name is None else f"bus:{new_name}"
+        elif raw == old_name:
+            return new_name
+        return key
+    # kind == "track"
+    for prefix in ("pre_fx:", "pre:", "post_fx:", "post:", "track:"):
+        if low.startswith(prefix):
+            target = raw[len(prefix) :].strip()
+            if target == old_name:
+                return None if new_name is None else f"{raw[: len(prefix)]}{new_name}"
+            return key
+    if not low.startswith("bus:") and raw == old_name:
+        return new_name
+    return key
+
+
+def rewrite_fx_sidechain_keys(
+    fx: Any,
+    old_name: str,
+    new_name: str | None,
+    *,
+    kind: Literal["track", "bus"],
+) -> None:
+    """Update or clear symbolic string sidechain keys in ``fx`` on rename/remove."""
+    from vibewhl.fx._descriptors import FX_STAGE_REGISTRY
+
+    for stage in _iter_fx_stages_recursive(fx):
+        desc = FX_STAGE_REGISTRY.get(stage.method_name or stage.name)
+        if (
+            desc is None
+            or not desc.supports_sidechain_context
+            or desc.sidechain_param is None
+        ):
+            continue
+        raw = stage.params.get(desc.sidechain_param)
+        if isinstance(raw, str):
+            updated = _rewrite_symbolic_sc_key(raw, old_name, new_name, kind=kind)
+            if updated != raw:
+                stage.params[desc.sidechain_param] = updated
+
 
 def build_context_stage(
     stage: FXStage,
     *,
     timeline: Timeline | None,
     sidechain_trigger: AudioBuffer | None,
+    sidechain_resolver: Callable[[str], AudioBuffer | None] | None = None,
 ) -> tuple[FXStage, AudioBuffer | None]:
     """Return ``(effective_stage, process_kwarg_sidechain)`` with tempo/sidechain bound."""
     from vibewhl.fx._descriptors import FX_STAGE_REGISTRY
@@ -377,26 +489,47 @@ def build_context_stage(
                 bound_params = dict(stage.params)
                 bound_params[t_param] = target_bpm
 
-    # 2. Sidechain trigger binding (init_param vs process_kwarg)
-    if (
-        sidechain_trigger is not None
-        and desc.supports_sidechain_context
-        and desc.sidechain_param is not None
-    ):
-        if desc.sidechain_delivery == "process_kwarg":
-            process_sc = sidechain_trigger
-            if (
-                desc.name == "Pump3FX"
-                and "source" not in stage.explicit_params
-                and stage.params.get("source") != "audio"
-            ):
+    # 2. Sidechain trigger binding (symbolic key resolution + init_param vs process_kwarg)
+    if desc.supports_sidechain_context and desc.sidechain_param is not None:
+        raw_sc = stage.params.get(desc.sidechain_param)
+        effective_sc: AudioBuffer | None = None
+        if isinstance(raw_sc, str):
+            resolved = (
+                sidechain_resolver(raw_sc.strip())
+                if sidechain_resolver is not None and raw_sc.strip()
+                else None
+            )
+            effective_sc = resolved if resolved is not None else sidechain_trigger
+            if desc.sidechain_delivery == "process_kwarg":
+                process_sc = effective_sc
+                if (
+                    effective_sc is not None
+                    and desc.name == "Pump3FX"
+                    and "source" not in stage.explicit_params
+                    and stage.params.get("source") != "audio"
+                ):
+                    if bound_params is None:
+                        bound_params = dict(stage.params)
+                    bound_params["source"] = "audio"
+            else:
                 if bound_params is None:
                     bound_params = dict(stage.params)
-                bound_params["source"] = "audio"
-        elif stage.params.get(desc.sidechain_param) is None:
-            if bound_params is None:
-                bound_params = dict(stage.params)
-            bound_params[desc.sidechain_param] = sidechain_trigger
+                bound_params[desc.sidechain_param] = effective_sc
+        elif sidechain_trigger is not None:
+            if desc.sidechain_delivery == "process_kwarg":
+                process_sc = sidechain_trigger
+                if (
+                    desc.name == "Pump3FX"
+                    and "source" not in stage.explicit_params
+                    and stage.params.get("source") != "audio"
+                ):
+                    if bound_params is None:
+                        bound_params = dict(stage.params)
+                    bound_params["source"] = "audio"
+            elif raw_sc is None:
+                if bound_params is None:
+                    bound_params = dict(stage.params)
+                bound_params[desc.sidechain_param] = sidechain_trigger
 
     if bound_params is None:
         return stage, process_sc
@@ -455,3 +588,132 @@ def build_studio_fx_stage(
         _latency_samples=None if latency_samples is None else int(latency_samples),
         explicit_params=explicit_keys,
     )
+
+
+def modulate_delay_stage(
+    stage: FXStage,
+    current: AudioBuffer,
+    varying: dict[str, np.ndarray],
+    const_overrides: dict[str, float],
+    n: int,
+) -> AudioBuffer:
+    """Evaluate Pedalboard Delay continuously across varying delay_seconds/feedback/mix."""
+    from vibewhl.core.buffer import SAMPLE_RATE
+
+    if "feedback" in varying:
+        feedback = np.clip(varying["feedback"], 0.0, 0.999).astype(
+            np.float32, copy=False
+        )
+    else:
+        fb_val = float(
+            np.clip(
+                const_overrides.get("feedback", stage.get_param("feedback")),
+                0.0,
+                0.999,
+            )
+        )
+        feedback = np.full(n, fb_val, dtype=np.float32)
+    if "mix" in varying:
+        internal_mix: Any = np.clip(varying["mix"], 0.0, 1.0)[np.newaxis, :]
+    else:
+        internal_mix = float(
+            np.clip(const_overrides.get("mix", stage.get_param("mix")), 0.0, 1.0)
+        )
+
+    if "delay_seconds" not in varying:
+        eff_delay_sec = float(
+            const_overrides.get("delay_seconds", stage.get_param("delay_seconds"))
+        )
+        delay_samples = round(eff_delay_sec * SAMPLE_RATE)
+        if delay_samples <= 0:
+            return AudioBuffer(current.data.copy())
+        delayed = np.zeros_like(current.data, dtype=np.float32)
+        for start in range(delay_samples, n, delay_samples):
+            indices = np.arange(start, min(start + delay_samples, n))
+            previous = indices - delay_samples
+            delayed[:, indices] = (
+                current.data[:, previous]
+                + delayed[:, previous] * feedback[previous][np.newaxis, :]
+            )
+    else:
+        in_data = current.data.astype(np.float32, copy=False)
+        delayed = np.zeros((2, n), dtype=np.float32)
+        delay_samps = np.maximum(
+            0.0, varying["delay_seconds"].astype(np.float64)
+        ) * float(SAMPLE_RATE)
+        pos = 0
+        max_block = 8192
+        while pos < n:
+            d0 = float(delay_samps[pos])
+            if d0 < 2.0:
+                if d0 <= 0.0:
+                    delayed[0, pos] = in_data[0, pos]
+                    delayed[1, pos] = in_data[1, pos]
+                    pos += 1
+                    continue
+                src = pos - d0
+                if src < 0.0:
+                    pos += 1
+                    continue
+                k0 = int(src)
+                frac = src - k0
+                if k0 >= pos:
+                    delayed[0, pos] = in_data[0, pos]
+                    delayed[1, pos] = in_data[1, pos]
+                    pos += 1
+                    continue
+                fb0 = float(feedback[k0])
+                v0_l = float(in_data[0, k0]) + float(delayed[0, k0]) * fb0
+                v0_r = float(in_data[1, k0]) + float(delayed[1, k0]) * fb0
+                if frac <= 0.0 or k0 + 1 >= pos:
+                    delayed[0, pos] = v0_l
+                    delayed[1, pos] = v0_r
+                else:
+                    k1 = k0 + 1
+                    fb1 = float(feedback[k1])
+                    v1_l = float(in_data[0, k1]) + float(delayed[0, k1]) * fb1
+                    v1_r = float(in_data[1, k1]) + float(delayed[1, k1]) * fb1
+                    w0 = 1.0 - frac
+                    delayed[0, pos] = w0 * v0_l + frac * v1_l
+                    delayed[1, pos] = w0 * v0_r + frac * v1_r
+                pos += 1
+                continue
+
+            cand_step = min(n - pos, max_block, int(np.floor(d0)) - 1)
+            sub_d = delay_samps[pos : pos + cand_step]
+            min_d = float(np.min(sub_d))
+            if min_d < 2.0:
+                cand_step = int(np.argmax(sub_d < 2.0))
+                sub_d = delay_samps[pos : pos + cand_step]
+                min_d = float(np.min(sub_d))
+            step = min(cand_step, int(np.floor(min_d)) - 1)
+
+            idx = np.arange(pos, pos + step, dtype=np.int64)
+            src_arr = idx.astype(np.float64) - delay_samps[pos : pos + step]
+            valid = src_arr >= 0.0
+            if np.any(valid):
+                v_idx = idx[valid]
+                v_src = src_arr[valid]
+                k0_arr = np.floor(v_src).astype(np.int64)
+                frac_arr = v_src - k0_arr
+                k1_arr = k0_arr + 1
+                fb0_arr = feedback[k0_arr].astype(np.float64)[np.newaxis, :]
+                fb1_arr = feedback[k1_arr].astype(np.float64)[np.newaxis, :]
+                v0_arr = (
+                    in_data[:, k0_arr].astype(np.float64)
+                    + delayed[:, k0_arr].astype(np.float64) * fb0_arr
+                )
+                v1_arr = (
+                    in_data[:, k1_arr].astype(np.float64)
+                    + delayed[:, k1_arr].astype(np.float64) * fb1_arr
+                )
+                w1_arr = frac_arr[np.newaxis, :]
+                delayed[:, v_idx] = ((1.0 - w1_arr) * v0_arr + w1_arr * v1_arr).astype(
+                    np.float32
+                )
+            pos += step
+    plugin_out = (
+        current.data.astype(np.float32) * (1.0 - internal_mix)
+        + delayed.astype(np.float32) * internal_mix
+    )
+    return AudioBuffer(plugin_out)

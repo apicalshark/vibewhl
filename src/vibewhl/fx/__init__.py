@@ -6,6 +6,7 @@ import importlib
 import warnings
 from typing import TYPE_CHECKING, Any
 
+from vibewhl.core.errors import VibewhlDeprecationWarning
 from vibewhl.fx._descriptors import (
     register_fx_chain_factory as _register_fx_chain_factory,
 )
@@ -345,7 +346,9 @@ if TYPE_CHECKING:
         parametric_eq,
     )
     from vibewhl.fx.presets import (
+        build_effect_rack_from_preset,
         build_fx_chain_from_preset,
+        preset_from_effect_rack,
         preset_from_fx_chain,
     )
     from vibewhl.fx.restoration import (
@@ -355,7 +358,9 @@ if TYPE_CHECKING:
         de_hum,
         de_plosive,
         de_reverb,
+        phase_rotation,
         spectral_denoise,
+        spectral_repair,
     )
     from vibewhl.fx.reverb import (
         analog_saturate,
@@ -517,6 +522,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "automated_filter": "vibewhl.fx.effects",
     "bass_booster": "vibewhl.fx.effects",
     "bitcrusher": "vibewhl.fx.effects",
+    "build_effect_rack_from_preset": "vibewhl.fx.presets",
     "build_fx_chain_from_preset": "vibewhl.fx.presets",
     "dispersion": "vibewhl.fx.effects",
     "dynamic_eq": "vibewhl.fx.effects",
@@ -528,6 +534,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "lomm": "vibewhl.fx.effects",
     "multiband_compressor": "vibewhl.fx.effects",
     "multitap_echo": "vibewhl.fx.effects",
+    "preset_from_effect_rack": "vibewhl.fx.presets",
     "preset_from_fx_chain": "vibewhl.fx.presets",
     "resonant_filter": "vibewhl.fx.effects",
     "rotary_speaker": "vibewhl.fx.effects",
@@ -570,6 +577,8 @@ _LAZY_IMPORTS: dict[str, str] = {
     "phase_align": "vibewhl.fx.modular",
     "track_utility": "vibewhl.fx.modular",
     "de_breath": "vibewhl.fx.restoration",
+    "phase_rotation": "vibewhl.fx.restoration",
+    "spectral_repair": "vibewhl.fx.restoration",
     "de_click": "vibewhl.fx.restoration",
     "de_clip": "vibewhl.fx.restoration",
     "linear_phase_eq": "vibewhl.fx.linear_eq",
@@ -1055,6 +1064,7 @@ __all__ = [
     "binaural_orbit",
     "binaural_pan",
     "bitcrusher",
+    "build_effect_rack_from_preset",
     "build_fx_chain_from_preset",
     "build_master_chain",
     "build_master_look_chain",
@@ -1112,8 +1122,10 @@ __all__ = [
     "parallel_saturate",
     "parametric_eq",
     "phase_align",
+    "phase_rotation",
     "ping_pong_delay",
     "pitch_correct",
+    "preset_from_effect_rack",
     "preset_from_fx_chain",
     "register_fx_stage",
     "resolve_delivery_preset",
@@ -1131,6 +1143,7 @@ __all__ = [
     "spectral_denoise",
     "spectral_freeze",
     "spectral_gate",
+    "spectral_repair",
     "spectral_resonator",
     "spectral_sidechain_duck",
     "spring_reverb",
@@ -1191,7 +1204,7 @@ def __getattr__(name: str) -> Any:
         warnings.warn(
             f"Importing {name!r} from 'vibewhl.fx' is deprecated and will be "
             f"removed in v0.4.0; import it from {target_module!r} instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
         module = importlib.import_module(target_module)

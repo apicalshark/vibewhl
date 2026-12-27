@@ -6,12 +6,15 @@ Lives in Layer 1 (``vibewhl.core``) with zero upward dependencies on ``fx``,
 
 from __future__ import annotations
 
+import plistlib
 import re
+import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from vibewhl.core._archive_security import parse_xml_bytes_safe
 from vibewhl.core.errors import (
     AssetNotFoundError,
     ParameterValidationError,
@@ -501,3 +504,360 @@ class ArticulationMap:
                     f"ArticulationMap.rules[{k!r}] must be a mapping."
                 )
         return cls(name=name, rules=rules, default_articulation=default_art)
+
+    # ------------------------------------------------------------------
+    # Cubase .expressionmap XML & Logic Pro .plist I/O
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def from_expressionmap(
+        cls,
+        path_or_xml: str | Path | bytes,
+        *,
+        max_bytes: int = 8 * 1024 * 1024,
+    ) -> ArticulationMap:
+        """Load an :class:`ArticulationMap` from a Cubase ``.expressionmap`` XML file or payload."""
+        if isinstance(path_or_xml, bytes):
+            raw_bytes = path_or_xml
+            ctx = "expressionmap"
+        elif isinstance(path_or_xml, str) and path_or_xml.lstrip().startswith("<"):
+            raw_bytes = path_or_xml.encode("utf-8")
+            ctx = "expressionmap"
+        else:
+            p = Path(path_or_xml)
+            if not p.is_file():
+                raise AssetNotFoundError(
+                    f"Expression map file not found: {p}", path=str(p)
+                )
+            if p.stat().st_size > max_bytes:
+                raise ParameterValidationError(
+                    f"Expression map file exceeds {max_bytes} bytes: {p}",
+                    parameter="path",
+                    value=str(p),
+                )
+            raw_bytes = p.read_bytes()
+            ctx = p.name
+
+        root = parse_xml_bytes_safe(
+            raw_bytes,
+            context=ctx,
+            max_xml_bytes=max_bytes,
+            error_cls=ParameterValidationError,
+            reject_all_doctype=True,
+            wrap_parse_error=True,
+        )
+
+        map_name = "expressionmap"
+        for child in root:
+            if child.tag == "string" and child.attrib.get("name") == "name":
+                val = child.attrib.get("value", "").strip()
+                if val:
+                    map_name = val
+                break
+
+        rules: dict[str, ArticulationRule] = {}
+        slots = [
+            el
+            for el in root.findall(".//obj")
+            if el.attrib.get("class") == "PSoundSlot"
+        ]
+        for idx, slot in enumerate(slots):
+            slot_name = ""
+            name_member = slot.find("./member[@name='name']")
+            if name_member is not None:
+                s_el = name_member.find("./string[@name='s']")
+                if s_el is not None:
+                    slot_name = s_el.attrib.get("value", "").strip()
+            if not slot_name:
+                for s_el in slot.findall("./string"):
+                    if s_el.attrib.get("name") in ("name", "s"):
+                        slot_name = s_el.attrib.get("value", "").strip()
+                        if slot_name:
+                            break
+            if not slot_name:
+                slot_name = f"slot_{idx + 1}"
+
+            keyswitch: int | None = None
+            ks_vel = 100
+            cc_map: dict[int, int] = {}
+            program: int | None = None
+            channel: int | None = None
+
+            for ev in slot.findall(".//obj[@class='POutputEvent']"):
+                ints: dict[str, int] = {}
+                for i_el in ev.findall("./int"):
+                    iname = i_el.attrib.get("name", "")
+                    ival = i_el.attrib.get("value", "")
+                    try:
+                        ints[iname] = int(ival)
+                    except ValueError:
+                        continue
+                status = ints.get("status", 0)
+                data1 = ints.get("data1", 0)
+                data2 = ints.get("data2", 100)
+                status_hi = status & 0xF0
+                if status_hi == 0x90:  # Note On keyswitch
+                    if 0 <= data1 <= 127:
+                        keyswitch = data1
+                        ks_vel = max(1, min(127, data2 if data2 > 0 else 100))
+                elif status_hi == 0xB0:  # Control Change
+                    if 0 <= data1 <= 127 and 0 <= data2 <= 127:
+                        cc_map[data1] = data2
+                elif status_hi == 0xC0 and 0 <= data1 <= 127:  # Program Change
+                    program = data1
+                if status > 0 and (status & 0x0F) > 0:
+                    channel = status & 0x0F
+
+            key = slot_name.strip().lower()
+            rules[key] = ArticulationRule(
+                name=slot_name,
+                keyswitch=keyswitch,
+                keyswitch_velocity=ks_vel,
+                cc=cc_map,
+                program=program,
+                channel=channel,
+            )
+
+        return cls(name=map_name, rules=rules)
+
+    def to_expressionmap(self, path: str | Path | None = None) -> str:
+        """Serialize this :class:`ArticulationMap` to Cubase ``.expressionmap`` XML."""
+        root = ET.Element("InstrumentMap")
+        ET.SubElement(root, "string", {"name": "name", "value": str(self.name)})
+        slots_member = ET.SubElement(root, "member", {"name": "slots"})
+        slots_list = ET.SubElement(slots_member, "list", {"name": "obj", "type": "obj"})
+
+        for _, rule in sorted(self.rules.items()):
+            slot_obj = ET.SubElement(slots_list, "obj", {"class": "PSoundSlot"})
+            action = ET.SubElement(
+                slot_obj,
+                "obj",
+                {"class": "PSlotMidiAction", "name": "midiaction"},
+            )
+            msgs_member = ET.SubElement(action, "member", {"name": "midiMessages"})
+            msgs_list = ET.SubElement(
+                msgs_member, "list", {"name": "obj", "type": "obj"}
+            )
+            ch_nib = int(rule.channel) & 0x0F if rule.channel is not None else 0
+
+            if rule.keyswitch is not None:
+                ev = ET.SubElement(msgs_list, "obj", {"class": "POutputEvent"})
+                ET.SubElement(
+                    ev, "int", {"name": "status", "value": str(0x90 | ch_nib)}
+                )
+                ET.SubElement(
+                    ev, "int", {"name": "data1", "value": str(int(rule.keyswitch))}
+                )
+                ET.SubElement(
+                    ev,
+                    "int",
+                    {"name": "data2", "value": str(int(rule.keyswitch_velocity))},
+                )
+            for cc_num, cc_val in sorted(rule.cc.items()):
+                ev = ET.SubElement(msgs_list, "obj", {"class": "POutputEvent"})
+                ET.SubElement(
+                    ev, "int", {"name": "status", "value": str(0xB0 | ch_nib)}
+                )
+                ET.SubElement(ev, "int", {"name": "data1", "value": str(int(cc_num))})
+                ET.SubElement(ev, "int", {"name": "data2", "value": str(int(cc_val))})
+            if rule.program is not None:
+                ev = ET.SubElement(msgs_list, "obj", {"class": "POutputEvent"})
+                ET.SubElement(
+                    ev, "int", {"name": "status", "value": str(0xC0 | ch_nib)}
+                )
+                ET.SubElement(
+                    ev, "int", {"name": "data1", "value": str(int(rule.program))}
+                )
+                ET.SubElement(ev, "int", {"name": "data2", "value": "0"})
+
+            name_mem = ET.SubElement(slot_obj, "member", {"name": "name"})
+            ET.SubElement(name_mem, "string", {"name": "s", "value": str(rule.name)})
+
+        xml_str = ET.tostring(root, encoding="unicode", xml_declaration=True)
+        if path is not None:
+            out_p = Path(path)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(xml_str, encoding="utf-8")
+        return xml_str
+
+    @classmethod
+    def from_logic_plist(
+        cls,
+        path_or_bytes: str | Path | bytes,
+        *,
+        max_bytes: int = 8 * 1024 * 1024,
+    ) -> ArticulationMap:
+        """Load an :class:`ArticulationMap` from a Logic Pro Articulation Set ``.plist``."""
+        if isinstance(path_or_bytes, bytes):
+            raw_bytes = path_or_bytes
+        else:
+            p = Path(path_or_bytes)
+            if not p.is_file():
+                raise AssetNotFoundError(
+                    f"Logic Pro articulation plist not found: {p}", path=str(p)
+                )
+            if p.stat().st_size > max_bytes:
+                raise ParameterValidationError(
+                    f"Logic Pro plist exceeds {max_bytes} bytes: {p}",
+                    parameter="path",
+                    value=str(p),
+                )
+            raw_bytes = p.read_bytes()
+
+        if len(raw_bytes) > max_bytes:
+            raise ParameterValidationError(
+                f"Logic Pro plist payload exceeds {max_bytes} bytes.",
+                parameter="path_or_bytes",
+            )
+
+        # Guard XML plists against XXE / <!ENTITY / internal DTD subsets while allowing
+        # the standard Apple plist DOCTYPE header.
+        if not raw_bytes.startswith(b"bplist"):
+            upper = raw_bytes.upper()
+            if b"<!ENTITY" in upper or b"<!NOTATION" in upper:
+                raise ParameterValidationError(
+                    "Disallowed XML <!ENTITY or <!NOTATION declaration rejected in Logic Pro plist.",
+                    parameter="path_or_bytes",
+                )
+            dt_idx = upper.find(b"<!DOCTYPE")
+            if dt_idx != -1:
+                dt_end = raw_bytes.find(b">", dt_idx)
+                dt_slice = raw_bytes[
+                    dt_idx : (dt_end + 1 if dt_end != -1 else len(raw_bytes))
+                ]
+                if b"[" in dt_slice or b"APPLE//DTD PLIST" not in dt_slice.upper():
+                    raise ParameterValidationError(
+                        "Disallowed XML <!DOCTYPE declaration rejected in Logic Pro plist.",
+                        parameter="path_or_bytes",
+                    )
+
+        try:
+            doc = plistlib.loads(raw_bytes)
+        except Exception as exc:
+            raise ParameterValidationError(
+                f"Failed to parse Logic Pro articulation plist: {exc}",
+                parameter="path_or_bytes",
+            ) from exc
+
+        if not isinstance(doc, Mapping):
+            raise ParameterValidationError(
+                "Logic Pro articulation plist root must be a dict.",
+                parameter="path_or_bytes",
+            )
+
+        map_name = str(doc.get("Name", "logic_articulations") or "logic_articulations")
+        art_list = doc.get("Articulations", [])
+        if not isinstance(art_list, list):
+            raise ParameterValidationError(
+                "Logic Pro plist 'Articulations' must be a list.",
+                parameter="path_or_bytes",
+            )
+
+        rules: dict[str, ArticulationRule] = {}
+        for idx, entry in enumerate(art_list):
+            if not isinstance(entry, Mapping):
+                continue
+            art_name = str(entry.get("Name", "") or f"articulation_{idx + 1}")
+            outputs_raw = entry.get("Output", [])
+            if isinstance(outputs_raw, Mapping):
+                outputs: list[Mapping[str, Any]] = [outputs_raw]
+            elif isinstance(outputs_raw, list):
+                outputs = [o for o in outputs_raw if isinstance(o, Mapping)]
+            else:
+                outputs = []
+
+            keyswitch: int | None = None
+            ks_vel = 100
+            cc_map: dict[int, int] = {}
+            program: int | None = None
+            channel: int | None = None
+
+            for out_ev in outputs:
+                status = str(out_ev.get("Status", "")).strip().lower()
+                mb1 = out_ev.get("MB1")
+                val_lo = out_ev.get("ValueLow", out_ev.get("MB2"))
+                ch_raw = out_ev.get("Channel")
+                if isinstance(ch_raw, int) and 1 <= ch_raw <= 16:
+                    channel = ch_raw - 1
+
+                if status in ("note on", "noteon", "144") and isinstance(mb1, int):
+                    if 0 <= mb1 <= 127:
+                        keyswitch = mb1
+                        if isinstance(val_lo, int) and 1 <= val_lo <= 127:
+                            ks_vel = val_lo
+                elif status in (
+                    "controller",
+                    "control change",
+                    "cc",
+                    "176",
+                ) and isinstance(mb1, int):
+                    cc_v = int(val_lo) if isinstance(val_lo, int) else 0
+                    if 0 <= mb1 <= 127 and 0 <= cc_v <= 127:
+                        cc_map[mb1] = cc_v
+                elif (
+                    status in ("program", "program change", "192")
+                    and isinstance(mb1, int)
+                    and 0 <= mb1 <= 127
+                ):
+                    program = mb1
+
+            rules[art_name.strip().lower()] = ArticulationRule(
+                name=art_name,
+                keyswitch=keyswitch,
+                keyswitch_velocity=ks_vel,
+                cc=cc_map,
+                program=program,
+                channel=channel,
+            )
+
+        return cls(name=map_name, rules=rules)
+
+    def to_logic_plist(self, path: str | Path | None = None) -> bytes:
+        """Serialize this :class:`ArticulationMap` to a Logic Pro Articulation Set ``.plist``."""
+        articulations: list[dict[str, Any]] = []
+        for idx, (_, rule) in enumerate(sorted(self.rules.items()), start=1):
+            outputs: list[dict[str, Any]] = []
+            ch_1based = int(rule.channel) + 1 if rule.channel is not None else 1
+            if rule.keyswitch is not None:
+                outputs.append(
+                    {
+                        "Status": "Note On",
+                        "MB1": int(rule.keyswitch),
+                        "ValueLow": int(rule.keyswitch_velocity),
+                        "Channel": ch_1based,
+                    }
+                )
+            for cc_num, cc_val in sorted(rule.cc.items()):
+                outputs.append(
+                    {
+                        "Status": "Controller",
+                        "MB1": int(cc_num),
+                        "ValueLow": int(cc_val),
+                        "Channel": ch_1based,
+                    }
+                )
+            if rule.program is not None:
+                outputs.append(
+                    {
+                        "Status": "Program",
+                        "MB1": int(rule.program),
+                        "Channel": ch_1based,
+                    }
+                )
+            articulations.append(
+                {
+                    "ArticulationID": idx,
+                    "Name": str(rule.name),
+                    "Output": outputs,
+                }
+            )
+        payload = {
+            "Name": str(self.name),
+            "Articulations": articulations,
+        }
+        raw = plistlib.dumps(payload, fmt=plistlib.FMT_XML)
+        if path is not None:
+            out_p = Path(path)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_bytes(raw)
+        return raw

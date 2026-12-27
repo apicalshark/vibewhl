@@ -16,6 +16,7 @@ from pedalboard import (
 )
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.errors import VibewhlDeprecationWarning
 from vibewhl.core.params import Param
 from vibewhl.fx import effects as _ext_fx
 from vibewhl.fx import modular as _modular
@@ -94,7 +95,7 @@ class _FXBuilders1Mixin(_FXChainMixinHost):
         """Deprecated alias for :meth:`track_utility`."""
         warnings.warn(
             "FXChain.channel_utility() is deprecated; use FXChain.track_utility() instead.",
-            DeprecationWarning,
+            VibewhlDeprecationWarning,
             stacklevel=2,
         )
         return self.add_stage(
@@ -181,7 +182,7 @@ class _FXBuilders1Mixin(_FXChainMixinHost):
         ] = None,
     ) -> FXChain:
         """Filtered stereo ping-pong delay."""
-        from vibewhl.fx.reverb import _validate_tail_sec
+        from vibewhl.core.dsp import validate_tail_sec
 
         delay_seconds = validate_time(
             "delay_seconds", delay_seconds, allow_zero=False, unit="s"
@@ -190,7 +191,7 @@ class _FXBuilders1Mixin(_FXChainMixinHost):
         mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
         hp_hz = validate_hz("hp_hz", hp_hz, allow_zero=True)
         lp_hz = validate_hz("lp_hz", lp_hz, allow_zero=False)
-        _validate_tail_sec(tail_sec)
+        validate_tail_sec(tail_sec)
         return self.add_stage(
             lambda b: ping_pong_delay(
                 b,
@@ -560,14 +561,14 @@ class _FXBuilders1Mixin(_FXChainMixinHost):
         if depth is not None:
             warnings.warn(
                 "FXChain.lomm: 'depth' parameter is deprecated; use 'mix' instead.",
-                DeprecationWarning,
+                VibewhlDeprecationWarning,
                 stacklevel=2,
             )
 
         def _apply_lomm(b: AudioBuffer) -> AudioBuffer:
             if depth is not None:
                 with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", DeprecationWarning)
+                    warnings.simplefilter("ignore", VibewhlDeprecationWarning)
                     return _ext_fx.lomm(
                         b,
                         depth=depth,
@@ -626,14 +627,14 @@ class _FXBuilders1Mixin(_FXChainMixinHost):
         if amount is not None:
             warnings.warn(
                 "FXChain.dispersion: 'amount' parameter is deprecated; use 'mix' instead.",
-                DeprecationWarning,
+                VibewhlDeprecationWarning,
                 stacklevel=2,
             )
 
         def _apply_dispersion(b: AudioBuffer) -> AudioBuffer:
             if amount is not None:
                 with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", DeprecationWarning)
+                    warnings.simplefilter("ignore", VibewhlDeprecationWarning)
                     return _ext_fx.dispersion(
                         b, freq_hz=freq_hz, stages=stages, amount=amount, mix=mix
                     )
@@ -697,9 +698,9 @@ class _FXBuilders1Mixin(_FXChainMixinHost):
         ] = None,
     ) -> FXChain:
         """Multi-tap stereo delay (multitap echo)."""
-        from vibewhl.fx.reverb import _validate_tail_sec
+        from vibewhl.core.dsp import validate_tail_sec
 
-        _validate_tail_sec(tail_sec)
+        validate_tail_sec(tail_sec)
         return self.add_stage(
             lambda b: _ext_fx.multitap_echo(
                 b,

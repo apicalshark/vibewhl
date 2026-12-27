@@ -63,6 +63,11 @@ def format_session_inspect_text(
         lines.append(f"Tracks ({len(info['tracks'])}):")
         for name, t in info["tracks"].items():
             lines.append(format_track_line(name, t, format_fx_stages))
+    if info.get("folder_tree"):
+        from vibewhl.assembly._session_folders import format_folder_tree_lines
+
+        lines.append(f"Folders ({len(info['folder_tree'])}):")
+        lines.extend(format_folder_tree_lines(info["folder_tree"]))
     if info["buses"]:
         lines.append(f"Buses ({len(info['buses'])}):")
         for name, b in info["buses"].items():
@@ -212,14 +217,66 @@ def collect_midi_fx_targets(
     """Collect inspectable numeric MIDI FX stage parameter targets for a track."""
     if chain is None:
         return []
+    from vibewhl.core.midi_fx_rack import MidiFXRack
+
+    sep = "" if prefix.endswith(":") else "."
+    midi_fx_prefix = f"{prefix}{sep}midi_fx:"
+    midi_fx_dot_prefix = f"{prefix}{sep}midi_fx."
+    if isinstance(chain, MidiFXRack):
+        from vibewhl.assembly._session_targets import _midi_fx_numeric_params
+
+        rack_entries: list[dict[str, Any]] = []
+        for mi in range(8):
+            m_name = f"macro_{mi + 1}"
+            rec: dict[str, Any] = {
+                "target": f"{midi_fx_prefix}{m_name}",
+                "owner_kind": "track",
+                "owner": owner,
+                "category": "midi_fx",
+                "param": m_name,
+                "current": float(chain.macros[mi]),
+            }
+            if include_aliases:
+                rec["aliases"] = [f"{midi_fx_dot_prefix}{m_name}"]
+            rack_entries.append(rec)
+        sel_rec: dict[str, Any] = {
+            "target": f"{midi_fx_prefix}chain_selector",
+            "owner_kind": "track",
+            "owner": owner,
+            "category": "midi_fx",
+            "param": "chain_selector",
+            "current": float(chain.chain_selector),
+        }
+        if include_aliases:
+            sel_rec["aliases"] = [f"{midi_fx_dot_prefix}chain_selector"]
+        rack_entries.append(sel_rec)
+        for ch in chain.chains:
+            for s_idx, st in enumerate(list(ch.midi_fx.stages)):
+                s_name = str(getattr(st, "name", f"stage_{s_idx}"))
+                for p_name, p_val in sorted(_midi_fx_numeric_params(st).items()):
+                    t_str = f"{midi_fx_prefix}{ch.name}.{s_name}.{p_name}"
+                    p_rec: dict[str, Any] = {
+                        "target": t_str,
+                        "owner_kind": "track",
+                        "owner": owner,
+                        "category": "midi_fx",
+                        "chain": ch.name,
+                        "stage": s_name,
+                        "param": p_name,
+                        "current": float(p_val),
+                    }
+                    if include_aliases:
+                        p_rec["aliases"] = [
+                            f"{midi_fx_prefix}{ch.name}.{s_idx}.{p_name}",
+                            f"{midi_fx_dot_prefix}{ch.name}.{s_name}.{p_name}",
+                        ]
+                    rack_entries.append(p_rec)
+        return rack_entries
     stages = getattr(chain, "stages", None)
     if stages is None:
         return []
     from vibewhl.assembly._session_targets import _midi_fx_numeric_params
 
-    sep = "" if prefix.endswith(":") else "."
-    midi_fx_prefix = f"{prefix}{sep}midi_fx:"
-    midi_fx_dot_prefix = f"{prefix}{sep}midi_fx."
     stage_list = list(stages)
     entries: list[dict[str, Any]] = []
     for stage_idx, stage in enumerate(stage_list):

@@ -30,7 +30,7 @@ from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import (
     apply_onset_micro_ramp,
     oversampled_saturate,
-    polyblep_square_os,
+    polyblep_square_bank_os,
 )
 from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
@@ -174,21 +174,33 @@ def _modal_strike(
     rng: np.random.Generator,
 ) -> np.ndarray:
     """Synthesize a damped modal resonator bar/plate/membrane strike."""
-    t = np.arange(n_samples, dtype=np.float64) / float(SAMPLE_RATE)
-    out = np.zeros(n_samples, dtype=np.float64)
+    out = np.zeros(n_samples, dtype=np.float32)
+    if n_samples <= 0:
+        return out
+    t_full = np.arange(n_samples, dtype=np.float32) * np.float32(1.0 / SAMPLE_RATE)
     nyq = SAMPLE_RATE * 0.44
     for r, d_s, a in zip(ratios, decays_s, amps, strict=True):
         f = freq_hz * r
         if f >= nyq or f <= 15.0:
             continue
-        env = np.exp(-t / max(0.005, float(d_s)))
-        out += a * np.sin(2.0 * np.pi * f * t) * env
+        d_eff = max(0.005, float(d_s))
+        # -120 dB decay horizon: exp(-13.82) ~= 1e-6
+        n_mode = min(n_samples, max(1, int(np.ceil(13.82 * d_eff * SAMPLE_RATE))))
+        t_m = t_full[:n_mode]
+        env = np.exp(t_m * np.float32(-1.0 / d_eff))
+        out[:n_mode] += np.float32(a) * np.sin(t_m * np.float32(2.0 * np.pi * f)) * env
     if strike_noise > 1e-4:
-        click_env = np.exp(-t / 0.004)
-        noise = rng.standard_normal(n_samples) * click_env * strike_noise
-        out += _sosfilt(
-            _biquad_bandpass_sos(min(6000.0, freq_hz * 3.0), 1.2), noise, axis=0
+        n_click = min(n_samples, max(1, round(0.080 * SAMPLE_RATE)))
+        t_c = t_full[:n_click]
+        click_env = np.exp(t_c * np.float32(-1.0 / 0.004))
+        noise = (
+            rng.standard_normal(n_click).astype(np.float32)
+            * click_env
+            * np.float32(strike_noise)
         )
+        out[:n_click] += _sosfilt(
+            _biquad_bandpass_sos(min(6000.0, freq_hz * 3.0), 1.2), noise, axis=0
+        ).astype(np.float32, copy=False)
     return out
 
 
@@ -770,11 +782,12 @@ class DownspoutDrumkitSynth(_DownspoutBaseSynth):
                     rng.standard_normal(n_s),
                     axis=0,
                 )
-                metal = np.zeros(n_s, dtype=np.float64)
-                for f in (310.0, 465.0, 622.0, 811.0, 1043.0):
-                    metal += polyblep_square_os(
-                        f, n_s, oversample=4, sample_rate=SAMPLE_RATE
-                    ).astype(np.float64)
+                metal = polyblep_square_bank_os(
+                    (310.0, 465.0, 622.0, 811.0, 1043.0),
+                    n_s,
+                    oversample=4,
+                    sample_rate=SAMPLE_RATE,
+                ).astype(np.float64)
                 metal *= 0.08
                 sig = (noise + metal) * np.exp(-t / tau)
             else:
@@ -1428,11 +1441,12 @@ class TopsSynth(_DownspoutBaseSynth):
                 _biquad_bandpass_sos(fc, 1.2), rng.standard_normal(n_s), axis=0
             )
             scale = float(np.clip(f_hz / 261.63, 0.5, 2.5))
-            metal = np.zeros(n_s, dtype=np.float64)
-            for f in (296.0, 412.0, 563.0, 741.0, 968.0, 1291.0):
-                metal += polyblep_square_os(
-                    f * scale, n_s, oversample=4, sample_rate=SAMPLE_RATE
-                ).astype(np.float64)
+            metal = polyblep_square_bank_os(
+                [f * scale for f in (296.0, 412.0, 563.0, 741.0, 968.0, 1291.0)],
+                n_s,
+                oversample=4,
+                sample_rate=SAMPLE_RATE,
+            ).astype(np.float64)
             metal /= 6.0
             metal = _sosfilt(_biquad_bandpass_sos(fc * 0.9, 1.5), metal, axis=0)
             hat_env = np.exp(-t / self.decay_s)

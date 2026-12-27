@@ -114,6 +114,77 @@ def _extract_alignment_features(
     return (feats - mean) / std
 
 
+def _sakoe_chiba_banded_dtw_kernel(
+    feat_guide: np.ndarray,
+    feat_target: np.ndarray,
+    centers: np.ndarray,
+    radius: int,
+) -> tuple[np.ndarray, float]:
+    """O(R) rolling-row Sakoe-Chiba banded DTW kernel with compact int8 backpointers."""
+    n_g = feat_guide.shape[0]
+    n_t = feat_target.shape[0]
+    n_f = feat_guide.shape[1]
+    width = 2 * radius + 1
+    inf = np.inf
+
+    prev_cost = np.full(width, inf, dtype=np.float64)
+    curr_cost = np.full(width, inf, dtype=np.float64)
+    ptr = np.full((n_t, width), -1, dtype=np.int8)
+
+    prev_base = 0
+    for i in range(n_t):
+        for w in range(width):
+            curr_cost[w] = inf
+        center_j = int(centers[i])
+        base_i = center_j - radius
+        j_lo = max(base_i, 0)
+        j_hi = center_j + radius
+        if j_hi >= n_g:
+            j_hi = n_g - 1
+
+        for j in range(j_lo, j_hi + 1):
+            col = j - base_i
+            dist_sq = 0.0
+            for f in range(n_f):
+                diff = feat_guide[j, f] - feat_target[i, f]
+                dist_sq += diff * diff
+            d = math.sqrt(dist_sq)
+
+            if i == 0 and j == 0:
+                curr_cost[col] = d
+                ptr[0, col] = 0
+                continue
+
+            best_prev = inf
+            best_dir = -1
+            if i > 0 and j > 0:
+                pcol = (j - 1) - prev_base
+                if 0 <= pcol < width and prev_cost[pcol] < best_prev:
+                    best_prev = prev_cost[pcol]
+                    best_dir = 0
+            if i > 0:
+                pcol = j - prev_base
+                if 0 <= pcol < width and prev_cost[pcol] < best_prev:
+                    best_prev = prev_cost[pcol]
+                    best_dir = 1
+            if j > 0:
+                lcol = col - 1
+                if lcol >= 0 and curr_cost[lcol] < best_prev:
+                    best_prev = curr_cost[lcol]
+                    best_dir = 2
+
+            if best_dir >= 0:
+                curr_cost[col] = d + best_prev
+                ptr[i, col] = best_dir
+
+        prev_cost, curr_cost = curr_cost, prev_cost
+        prev_base = base_i
+
+    end_col = (n_g - 1) - prev_base
+    total_cost = prev_cost[end_col] if 0 <= end_col < width else inf
+    return ptr, total_cost
+
+
 def _sakoe_chiba_banded_dtw(
     feat_guide: np.ndarray,
     feat_target: np.ndarray,
@@ -124,6 +195,8 @@ def _sakoe_chiba_banded_dtw(
     Returns ``(guide_idx, target_idx, normalized_cost)`` where both index arrays
     are non-decreasing from ``(0, 0)`` to ``(n_guide - 1, n_target - 1)``.
     """
+    from vibewhl.core._denormal import _get_jit_kernel
+
     n_g = feat_guide.shape[0]
     n_t = feat_target.shape[0]
     if n_g == 0 or n_t == 0:
@@ -135,50 +208,15 @@ def _sakoe_chiba_banded_dtw(
 
     # Ensure band is wide enough to connect (0, 0) to (n_g - 1, n_t - 1)
     radius = max(int(band_radius), abs(n_g - n_t) + 1, 1)
-
-    inf = np.inf
-    cost = np.full((n_t, n_g), inf, dtype=np.float64)
-    # Backpointer: 0 = diag (i-1, j-1), 1 = up (i-1, j), 2 = left (i, j-1)
-    ptr = np.full((n_t, n_g), -1, dtype=np.int8)
-
     ratio = (n_g - 1) / max(n_t - 1, 1)
+    centers = np.rint(np.arange(n_t, dtype=np.float64) * ratio).astype(np.int64)
 
-    # First cell (0, 0)
-    cost[0, 0] = float(np.linalg.norm(feat_target[0] - feat_guide[0]))
-    ptr[0, 0] = 0
+    fg = np.ascontiguousarray(feat_guide, dtype=np.float64)
+    ft = np.ascontiguousarray(feat_target, dtype=np.float64)
+    kernel = _get_jit_kernel(_sakoe_chiba_banded_dtw_kernel)
+    ptr, total_cost_raw = kernel(fg, ft, centers, radius)
+    total_cost = float(total_cost_raw)
 
-    for i in range(n_t):
-        center_j = round(i * ratio)
-        j_lo = max(0, center_j - radius)
-        j_hi = min(n_g - 1, center_j + radius)
-        # Vectorized local distances for row i across the active band
-        diffs = feat_guide[j_lo : j_hi + 1] - feat_target[i]
-        row_dist = np.sqrt(np.sum(diffs * diffs, axis=1))
-        for k, j in enumerate(range(j_lo, j_hi + 1)):
-            if i == 0 and j == 0:
-                continue
-            d = float(row_dist[k])
-            best_prev = inf
-            best_dir = -1
-            if i > 0 and j > 0 and cost[i - 1, j - 1] < best_prev:
-                best_prev = cost[i - 1, j - 1]
-                best_dir = 0
-            if i > 0 and cost[i - 1, j] < best_prev:
-                best_prev = cost[i - 1, j]
-                best_dir = 1
-            if j > 0 and cost[i, j - 1] < best_prev:
-                best_prev = cost[i, j - 1]
-                best_dir = 2
-            if best_dir >= 0:
-                cost[i, j] = d + best_prev
-                ptr[i, j] = best_dir
-
-    # Backtrack from (n_t - 1, n_g - 1)
-    g_path: list[int] = []
-    t_path: list[int] = []
-    i = n_t - 1
-    j = n_g - 1
-    total_cost = float(cost[i, j])
     if not math.isfinite(total_cost):
         # Fallback to linear diagonal if disconnected
         steps = max(n_g, n_t)
@@ -188,10 +226,19 @@ def _sakoe_chiba_banded_dtw(
             0.0,
         )
 
+    # Backtrack from (n_t - 1, n_g - 1)
+    g_path: list[int] = []
+    t_path: list[int] = []
+    i = n_t - 1
+    j = n_g - 1
+    width = 2 * radius + 1
     while i > 0 or j > 0:
         g_path.append(j)
         t_path.append(i)
-        direction = int(ptr[i, j])
+        col = j - (int(centers[i]) - radius)
+        if not (0 <= col < width):
+            break
+        direction = int(ptr[i, col])
         if direction == 0:
             i -= 1
             j -= 1

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 
@@ -17,6 +18,7 @@ from vibewhl.fx._ecosystem_base import (
     _blend,
     _CallableFX,
     _sanitize_stereo,
+    _TailPreservingFX,
     _validate_finite,
 )
 
@@ -131,15 +133,19 @@ def _estimate_f0_hz(
 def _fft_filter_gain_curve(
     x: np.ndarray, freqs_hz: np.ndarray, gains_lin: np.ndarray, sr: int
 ) -> np.ndarray:
-    """Apply an arbitrary frequency-response magnitude curve via real FFT."""
+    """Apply an arbitrary frequency-response magnitude curve via native float32 real FFT."""
+    from scipy import fft as sp_fft
+
     n = x.shape[1]
-    n_fft = 1 << math.ceil(math.log2(max(64, n)))
-    bin_freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr))
-    curve = np.interp(bin_freqs, freqs_hz, gains_lin)
-    out = np.zeros_like(x, dtype=np.float32)
+    n_fft = sp_fft.next_fast_len(max(64, n), real=True)
+    bin_freqs = sp_fft.rfftfreq(n_fft, d=1.0 / float(sr))
+    curve = np.interp(bin_freqs, freqs_hz, gains_lin).astype(np.float32)
+    x_f32 = np.asarray(x, dtype=np.float32)
+    out = np.empty_like(x_f32, dtype=np.float32)
     for ch in range(2):
-        spec = np.fft.rfft(x[ch].astype(np.float64), n=n_fft)
-        out[ch] = np.fft.irfft(spec * curve, n=n_fft)[:n].astype(np.float32)
+        spec = sp_fft.rfft(x_f32[ch], n=n_fft)
+        spec *= curve
+        out[ch] = sp_fft.irfft(spec, n=n_fft, overwrite_x=True)[:n]
     return out
 
 
@@ -729,60 +735,244 @@ class ProgramEQ(_CallableFX):
 
 @dataclass
 class ResonanceSuppressor(_CallableFX):
-    """Dynamic harsh-resonance spectral suppressor."""
+    """Studio-grade dynamic harsh-resonance spectral suppressor (Hann STFT)."""
 
     threshold_db: float = -18.0
     depth: float = 0.65
     min_hz: float = 800.0
     max_hz: float = 12000.0
     mix: float = 1.0
-    sidechain: AudioBuffer | None = None
+    sidechain: AudioBuffer | str | None = None
+    attack_ms: float = 10.0
+    release_ms: float = 80.0
+    sharpness: float = 0.5
+    selectivity: float = 0.5
+    max_reduction_db: float = 18.0
+    stereo_link: float = 0.5
+    stereo_mode: Literal["lr", "ms"] = "lr"
+    stereo_balance: float = 0.0
+    delta: bool = False
+    emphasis_bands: tuple[tuple[float, float, float], ...] | None = None
+    n_fft: int = 2048
+    hop_length: int = 512
 
     def __post_init__(self) -> None:
         self.threshold_db = _validate_finite(
             "threshold_db", self.threshold_db, -60.0, 0.0
         )
         self.depth = _validate_finite("depth", self.depth, 0.0, 1.0)
-        self.min_hz = _validate_finite("min_hz", self.min_hz, 100.0, 16000.0)
-        self.max_hz = _validate_finite("max_hz", self.max_hz, 500.0, 22000.0)
+        self.min_hz = _validate_finite("min_hz", self.min_hz, 20.0, 18000.0)
+        self.max_hz = _validate_finite("max_hz", self.max_hz, 100.0, 22000.0)
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
+        self.attack_ms = _validate_finite("attack_ms", self.attack_ms, 0.1, 500.0)
+        self.release_ms = _validate_finite("release_ms", self.release_ms, 1.0, 2000.0)
+        self.sharpness = _validate_finite("sharpness", self.sharpness, 0.0, 1.0)
+        self.selectivity = _validate_finite("selectivity", self.selectivity, 0.0, 1.0)
+        self.max_reduction_db = _validate_finite(
+            "max_reduction_db", self.max_reduction_db, 0.0, 36.0
+        )
+        self.stereo_link = _validate_finite("stereo_link", self.stereo_link, 0.0, 1.0)
+        mode_norm = str(self.stereo_mode).strip().lower()
+        if mode_norm not in ("lr", "ms"):
+            raise ParameterValidationError(
+                f"ResonanceSuppressor stereo_mode must be 'lr' or 'ms', got {self.stereo_mode!r}"
+            )
+        self.stereo_mode = mode_norm  # type: ignore[assignment]
+        self.stereo_balance = _validate_finite(
+            "stereo_balance", self.stereo_balance, -1.0, 1.0
+        )
+        self.delta = bool(self.delta)
+        self.n_fft = int(_validate_finite("n_fft", float(self.n_fft), 256.0, 8192.0))
+        self.hop_length = int(
+            _validate_finite("hop_length", float(self.hop_length), 64.0, 4096.0)
+        )
+        if self.emphasis_bands is not None:
+            norm_bands: list[tuple[float, float, float]] = []
+            for item in self.emphasis_bands:
+                if len(item) != 3:
+                    raise ParameterValidationError(
+                        "ResonanceSuppressor emphasis_bands entries must be (freq_hz, q, gain_db)"
+                    )
+                f_hz = _validate_finite("emphasis_band.freq_hz", item[0], 20.0, 22000.0)
+                q_val = _validate_finite("emphasis_band.q", item[1], 0.1, 20.0)
+                g_db = _validate_finite("emphasis_band.gain_db", item[2], -24.0, 24.0)
+                norm_bands.append((f_hz, q_val, g_db))
+            self.emphasis_bands = tuple(norm_bands)
 
     def process(
         self, buf: AudioBuffer, *, sidechain: AudioBuffer | None = None
     ) -> AudioBuffer:
-        """Attenuate narrowband harsh spectral peaks exceeding local median (or external sidechain)."""
+        """Attenuate narrowband harsh spectral resonances via Hann STFT + log-f prominence."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
+        from vibewhl.core.dsp import istft_stereo_f32, stft_stereo_f32
+
         dry = buf.data.astype(np.float32, copy=False)
-        sr = buf.sample_rate
+        sr = int(buf.sample_rate)
         n = buf.num_samples
-        sc = sidechain if sidechain is not None else self.sidechain
-        key_arr = (
-            sc.pad_or_trim(n).data.astype(np.float32, copy=False)
-            if (sc is not None and sc.num_samples > 0)
+        sc_obj = sidechain if sidechain is not None else self.sidechain
+        sc_buf = sc_obj if isinstance(sc_obj, AudioBuffer) else None
+        key_in = (
+            sc_buf.pad_or_trim(n).data.astype(np.float32, copy=False)
+            if (sc_buf is not None and sc_buf.num_samples > 0)
             else dry
         )
-        n_fft = 1 << math.ceil(math.log2(max(64, n)))
-        freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr))
+
+        inv_sqrt2 = np.float32(1.0 / math.sqrt(2.0))
+        if self.stereo_mode == "ms":
+            proc_in = np.empty_like(dry)
+            proc_in[0] = (dry[0] + dry[1]) * inv_sqrt2
+            proc_in[1] = (dry[0] - dry[1]) * inv_sqrt2
+            if key_in is dry:
+                key_proc = proc_in
+            else:
+                key_proc = np.empty_like(key_in)
+                key_proc[0] = (key_in[0] + key_in[1]) * inv_sqrt2
+                key_proc[1] = (key_in[0] - key_in[1]) * inv_sqrt2
+        else:
+            proc_in = dry
+            key_proc = key_in
+
+        eff_hop = max(32, min(int(self.hop_length), int(self.n_fft) // 2))
+        spec, fft_len = stft_stereo_f32(proc_in, n_fft=int(self.n_fft), hop=eff_hop)
+        key_spec = (
+            spec
+            if key_proc is proc_in
+            else stft_stereo_f32(key_proc, n_fft=int(self.n_fft), hop=eff_hop)[0]
+        )
+
+        _, n_frames, n_bins = spec.shape
+        freqs = np.fft.rfftfreq(fft_len, d=1.0 / float(sr)).astype(np.float64)
         band_mask = (freqs >= self.min_hz) & (freqs <= self.max_hz)
-        thresh_lin = 10.0 ** (self.threshold_db / 20.0)
-        wet = np.zeros_like(dry, dtype=np.float32)
-        kernel = np.ones(15, dtype=np.float64) / 15.0
+
+        # Build log-frequency smoothing grid for constant-Q prominence estimation
+        pos_bins = np.arange(1, n_bins)
+        log_freqs = np.log2(np.maximum(freqs[pos_bins], 1.0))
+        n_log = min(256, max(64, n_bins // 2))
+        log_grid = np.linspace(float(log_freqs[0]), float(log_freqs[-1]), n_log)
+        smooth_width = max(3, round(19 - 12 * self.sharpness)) | 1
+        kernel = np.hanning(smooth_width + 2)[1:-1].astype(np.float32)
+        kernel /= np.maximum(np.sum(kernel), np.float32(1e-9))
+
+        # Optional per-bin emphasis weight in dB
+        emph_db = np.zeros(n_bins, dtype=np.float32)
+        if self.emphasis_bands:
+            safe_f = np.maximum(freqs, 1.0)
+            for f_hz, q_val, g_db in self.emphasis_bands:
+                log_dist = np.log2(safe_f / f_hz)
+                sigma = max(0.05, 1.0 / (2.0 * q_val))
+                emph_db += np.float32(g_db) * np.exp(
+                    -0.5 * (log_dist / sigma) ** 2
+                ).astype(np.float32)
+
+        mag = np.abs(key_spec).astype(np.float32)
+        mag_db = np.float32(20.0) * np.log10(mag + np.float32(1e-7))
+
+        # Compute log-frequency smoothed baseline per channel & frame
+        baseline_db = np.empty_like(mag_db)
+        baseline_db[:, :, 0] = mag_db[:, :, 0]
+        # Vectorized linear interpolation onto log grid and back
+        idx_hi = np.clip(
+            np.searchsorted(log_freqs, log_grid, side="right"), 1, len(log_freqs) - 1
+        )
+        idx_lo = idx_hi - 1
+        w_log = (
+            (log_grid - log_freqs[idx_lo])
+            / np.maximum(log_freqs[idx_hi] - log_freqs[idx_lo], 1e-12)
+        ).astype(np.float32)
+
+        inv_hi = np.clip(
+            np.searchsorted(log_grid, log_freqs, side="right"), 1, n_log - 1
+        )
+        inv_lo = inv_hi - 1
+        w_inv = (
+            (log_freqs - log_grid[inv_lo])
+            / np.maximum(log_grid[inv_hi] - log_grid[inv_lo], 1e-12)
+        ).astype(np.float32)
+
+        pad = smooth_width // 2
         for ch in range(2):
-            spec = np.fft.rfft(dry[ch].astype(np.float64), n=n_fft)
-            key_spec = (
-                spec
-                if key_arr is dry
-                else np.fft.rfft(key_arr[ch].astype(np.float64), n=n_fft)
+            pos_db = mag_db[ch, :, 1:]  # (n_frames, n_bins - 1)
+            on_log = pos_db[:, idx_lo] * (1.0 - w_log) + pos_db[:, idx_hi] * w_log
+            # Pad edge values along log-frequency axis and convolve
+            padded = np.pad(on_log, ((0, 0), (pad, pad)), mode="edge")
+            smoothed = np.zeros_like(on_log)
+            for k_i, k_w in enumerate(kernel):
+                smoothed += k_w * padded[:, k_i : k_i + n_log]
+            baseline_db[ch, :, 1:] = (
+                smoothed[:, inv_lo] * (1.0 - w_inv) + smoothed[:, inv_hi] * w_inv
             )
-            mag = np.abs(key_spec)
-            smooth = np.convolve(mag, kernel, mode="same") + 1e-9
-            peak_ratio = mag / smooth
-            excess = np.maximum(0.0, peak_ratio - 1.6)
-            active = band_mask & (mag > thresh_lin * np.max(mag) * 0.05)
-            atten = np.where(active, 1.0 / (1.0 + self.depth * excess), 1.0)
-            wet[ch] = np.fft.irfft(spec * atten, n=n_fft)[:n].astype(np.float32)
-        return _blend(dry, wet, self.mix)
+
+        prom_db = (mag_db - baseline_db) + emph_db[np.newaxis, np.newaxis, :]
+        # Frame-relative threshold gate
+        frame_peak = np.max(mag_db, axis=2, keepdims=True)
+        level_gate = mag_db > (frame_peak + np.float32(self.threshold_db - 18.0))
+        prom_thresh = np.float32(1.5 + 8.5 * self.selectivity)
+        slope = np.float32(self.depth * (0.65 + 1.35 * self.sharpness))
+        raw_gr_db = np.where(
+            band_mask[np.newaxis, np.newaxis, :] & level_gate,
+            np.clip(
+                np.maximum(np.float32(0.0), prom_db - prom_thresh) * slope,
+                np.float32(0.0),
+                np.float32(self.max_reduction_db),
+            ),
+            np.float32(0.0),
+        )
+
+        # Stereo link + stereo balance
+        link = np.float32(self.stereo_link)
+        if link > 0.0:
+            linked = np.maximum(raw_gr_db[0], raw_gr_db[1])
+            gr_db = np.empty_like(raw_gr_db)
+            gr_db[0] = (np.float32(1.0) - link) * raw_gr_db[0] + link * linked
+            gr_db[1] = (np.float32(1.0) - link) * raw_gr_db[1] + link * linked
+        else:
+            gr_db = raw_gr_db
+
+        if abs(self.stereo_balance) > 1e-6:
+            bal = float(self.stereo_balance)
+            gr_db[0] *= np.float32(1.0 - max(0.0, bal))
+            gr_db[1] *= np.float32(1.0 - max(0.0, -bal))
+
+        # Asymmetric per-bin attack/release ballistics across STFT frames
+        frame_dt = float(eff_hop) / float(sr)
+        atk_a = np.float32(math.exp(-frame_dt / max(1e-4, self.attack_ms / 1000.0)))
+        rel_a = np.float32(math.exp(-frame_dt / max(1e-4, self.release_ms / 1000.0)))
+        one_minus_atk = np.float32(1.0) - atk_a
+        one_minus_rel = np.float32(1.0) - rel_a
+
+        env = np.zeros((2, n_bins), dtype=np.float32)
+        env_gr = np.empty_like(gr_db)
+        for t in range(n_frames):
+            cur = gr_db[:, t, :]
+            attacking = cur > env
+            env = np.where(
+                attacking,
+                atk_a * env + one_minus_atk * cur,
+                rel_a * env + one_minus_rel * cur,
+            )
+            env_gr[:, t, :] = env
+
+        gain = np.power(np.float32(10.0), -env_gr * np.float32(0.05)).astype(
+            np.float32, copy=False
+        )
+        out_spec = spec * gain
+        wet_proc = istft_stereo_f32(out_spec, n, fft_len, hop=eff_hop)
+
+        if self.stereo_mode == "ms":
+            wet = np.empty_like(wet_proc)
+            wet[0] = (wet_proc[0] + wet_proc[1]) * inv_sqrt2
+            wet[1] = (wet_proc[0] - wet_proc[1]) * inv_sqrt2
+        else:
+            wet = wet_proc
+
+        blended = _blend(dry, wet, self.mix)
+        if self.delta:
+            return AudioBuffer(
+                (dry - blended.data).astype(np.float32, copy=False),
+                sample_rate=sr,
+            )
+        return blended
 
 
 @dataclass
@@ -1021,7 +1211,7 @@ class ModalBody(_CallableFX):
 
 
 @dataclass
-class IRForge(_CallableFX):
+class IRForge(_TailPreservingFX):
     """Procedural impulse-response generator: room/hall/plate/spring/cab/underwater."""
 
     ir_type: str = "hall"
@@ -1042,8 +1232,7 @@ class IRForge(_CallableFX):
         self.damping_hz = _validate_finite(
             "damping_hz", self.damping_hz, 300.0, 20000.0
         )
-        if self.tail_sec is not None:
-            self.tail_sec = _validate_finite("tail_sec", self.tail_sec, 0.0, 16.0)
+        self._validate_tail_params()
 
     def generate(self, sample_rate: int = SAMPLE_RATE) -> AudioBuffer:
         """Synthesize a deterministic stereo impulse response ``AudioBuffer``."""
@@ -1101,7 +1290,7 @@ class IRForge(_CallableFX):
 
 
 @dataclass
-class IRConvolve:
+class IRConvolve(_TailPreservingFX):
     """Partitioned FFT stereo impulse-response convolver."""
 
     ir: AudioBuffer | None = None
@@ -1113,8 +1302,7 @@ class IRConvolve:
 
     def __post_init__(self) -> None:
         self.mix = _validate_finite("mix", self.mix, 0.0, 1.0)
-        if self.tail_sec is not None:
-            self.tail_sec = _validate_finite("tail_sec", self.tail_sec, 0.0, 16.0)
+        self._validate_tail_params()
 
     def process(self, buf: AudioBuffer, ir: AudioBuffer | None = None) -> AudioBuffer:
         """Convolve ``buf`` with ``ir`` (or procedurally forged fallback IR)."""
@@ -1136,18 +1324,11 @@ class IRConvolve:
             max_mag = float(np.max(np.abs(np.fft.rfft(ir_data, n=n_fft, axis=-1))))
             ir_data = ir_data / max(max_mag, 1e-6)
         n = buf.num_samples
+        max_tail = max(0, ir_data.shape[1] - 1)
         if self.preserve_tail:
-            max_tail = max(0, ir_data.shape[1] - 1)
-            if self.tail_sec is not None:
-                tail_n = min(max_tail, round(self.tail_sec * sr))
-            else:
-                tail_n = min(max_tail, round(16.0 * sr))
+            tail_n = min(max_tail, self._resolve_tail_samples(max_tail / float(sr), sr))
             out_n = n + tail_n
-            dry_ext = (
-                np.pad(dry, ((0, 0), (0, tail_n)), mode="constant")
-                if tail_n > 0
-                else dry
-            )
+            dry_ext = self._pad_dry_for_tail(dry, out_n)
         else:
             out_n = n
             dry_ext = dry
@@ -1156,15 +1337,8 @@ class IRConvolve:
             conv = fftconvolve(dry[ch].astype(np.float64), ir_data[ch], mode="full")
             take = min(out_n, conv.shape[0])
             wet[ch, :take] = conv[:take].astype(np.float32)
-        fade_n = min(out_n, round(0.02 * sr))
-        if fade_n > 1 and (
-            not self.preserve_tail or out_n < n + max(0, ir_data.shape[1] - 1)
-        ):
-            fade = (
-                0.5
-                * (1.0 + np.cos(np.linspace(0.0, math.pi, fade_n, dtype=np.float32)))
-            ).astype(np.float32)
-            wet[:, -fade_n:] *= fade[np.newaxis, :]
+        if not self.preserve_tail or out_n < n + max_tail:
+            wet = self._apply_tail_fade(wet, sr, fade_ms=20.0)
         return _blend(dry_ext, wet, self.mix)
 
     def __call__(self, buf: AudioBuffer, ir: AudioBuffer | None = None) -> AudioBuffer:

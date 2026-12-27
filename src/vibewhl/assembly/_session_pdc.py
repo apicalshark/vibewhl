@@ -416,3 +416,199 @@ def resolve_pdc_sidechain_trigger(
                 trig_buf, trig_lat, target_lat, internal_total
             )
     return trig_buf
+
+
+def make_fx_sidechain_resolver(
+    session: Any,
+    *,
+    target_in_lat: int,
+    internal_total: int,
+    tl: Any,
+    source_cache: dict[str, AudioBuffer],
+    rendered_post_fx: dict[str, AudioBuffer],
+    rendered_buses: dict[str, AudioBuffer],
+    rendered_stems: dict[str, AudioBuffer],
+    sidechain_trigger_accum: dict[str, AudioBuffer],
+    pdc_plan: dict[str, Any],
+) -> Any:
+    """Build a PDC-aligned ``sidechain_resolver(key) -> AudioBuffer | None`` callback."""
+
+    def _resolve(key: str) -> AudioBuffer | None:
+        raw = str(key).strip()
+        if not raw:
+            return None
+        trig_buf: AudioBuffer | None = None
+        trig_lat = 0
+        if raw in sidechain_trigger_accum:
+            trig_buf = sidechain_trigger_accum[raw]
+            trig_lat = pdc_plan["sc_accum_lat"].get(raw, 0)
+        else:
+            kind, val = session._parse_trigger_spec(raw, default_track_tap="post_fx")
+            if kind == "post_fx":
+                trig_lat = pdc_plan["track_out_lat"].get(str(val), 0)
+            elif kind == "bus":
+                trig_lat = pdc_plan["bus_out_lat"].get(str(val), 0)
+            if (
+                kind == "post_fx"
+                and not raw.lower().startswith(("post_fx:", "post:"))
+                and str(val) in rendered_stems
+            ):
+                trig_buf = rendered_stems[str(val)]
+            else:
+                trig_buf = session._trigger_buffer(
+                    raw,
+                    internal_total,
+                    source_cache=source_cache,
+                    tl=tl,
+                    rendered_post_fx=rendered_post_fx,
+                    rendered_buses=rendered_buses,
+                    rendered_stems=rendered_stems,
+                    sidechain_trigger_accum=sidechain_trigger_accum,
+                    default_track_tap="post_fx",
+                )
+        if trig_buf is not None and pdc_plan["max_graph_lat"] > 0:
+            trig_buf = align_buffer_latency(
+                trig_buf, trig_lat, target_in_lat, internal_total
+            )
+        return trig_buf
+
+    return _resolve
+
+
+def make_mix_graph_sidechain_resolvers(
+    session: Any,
+    *,
+    internal_total: int,
+    tl: Any,
+    source_cache: dict[str, AudioBuffer],
+    rendered_post_fx: dict[str, AudioBuffer],
+    rendered_buses: dict[str, AudioBuffer],
+    rendered_stems: dict[str, AudioBuffer],
+    sidechain_trigger_accum: dict[str, AudioBuffer],
+    pdc_plan: dict[str, Any],
+) -> tuple[Any, Any]:
+    """Return ``(resolve_route_trigger, make_fx_sc_resolver)`` for ``_session_mix_graph``."""
+
+    def _resolve_route(route: Any) -> AudioBuffer | None:
+        return resolve_pdc_sidechain_trigger(
+            session,
+            route,
+            internal_total=internal_total,
+            tl=tl,
+            source_cache=source_cache,
+            rendered_post_fx=rendered_post_fx,
+            rendered_buses=rendered_buses,
+            rendered_stems=rendered_stems,
+            sidechain_trigger_accum=sidechain_trigger_accum,
+            pdc_plan=pdc_plan,
+        )
+
+    def _make_fx_res(lat: int) -> Any:
+        return make_fx_sidechain_resolver(
+            session,
+            target_in_lat=lat,
+            internal_total=internal_total,
+            tl=tl,
+            source_cache=source_cache,
+            rendered_post_fx=rendered_post_fx,
+            rendered_buses=rendered_buses,
+            rendered_stems=rendered_stems,
+            sidechain_trigger_accum=sidechain_trigger_accum,
+            pdc_plan=pdc_plan,
+        )
+
+    return _resolve_route, _make_fx_res
+
+
+def apply_sidechain_route_helper(
+    target_buf: AudioBuffer,
+    trigger_buf: AudioBuffer,
+    route: Any,
+    total: int,
+) -> AudioBuffer:
+    """Apply a SidechainRoute (fullband, multiband, dynamic_eq, spectral, vocal_rider)."""
+    from vibewhl.fx.effects import dynamic_eq
+    from vibewhl.fx.routing import multiband_sidechain_duck, sidechain_duck
+
+    if route.mode == "multiband":
+        return multiband_sidechain_duck(
+            target=target_buf,
+            trigger=trigger_buf,
+            threshold_db=route.threshold_db,
+            ratio=route.ratio,
+            max_depth_db=route.max_depth_db,
+            attack_ms=route.attack_ms,
+            release_ms=route.release_ms,
+            low_hz=route.low_hz,
+            high_hz=route.high_hz,
+            key_hp_hz=route.key_hp_hz,
+            key_lp_hz=route.key_lp_hz,
+        ).pad_or_trim(total)
+    if route.mode == "dynamic_eq":
+        return dynamic_eq(
+            target_buf,
+            freq_hz=route.freq_hz,
+            q=route.q,
+            threshold_db=route.threshold_db,
+            max_cut_db=route.max_cut_db,
+            ratio=route.ratio,
+            attack_ms=route.attack_ms,
+            release_ms=route.release_ms,
+            trigger=trigger_buf,
+        ).pad_or_trim(total)
+    if route.mode == "spectral":
+        from vibewhl.fx.spectral_dynamics import spectral_sidechain_duck
+
+        return spectral_sidechain_duck(
+            target_buf,
+            sidechain=trigger_buf,
+            threshold_db=route.threshold_db,
+            ratio=route.ratio,
+            max_reduction_db=route.max_depth_db,
+            min_hz=route.low_hz if route.low_hz is not None else 200.0,
+            max_hz=route.high_hz if route.high_hz is not None else 8000.0,
+            attack_ms=route.attack_ms,
+            release_ms=route.release_ms,
+        ).pad_or_trim(total)
+    if route.mode == "vocal_rider":
+        from vibewhl.fx.spectral_dynamics import vocal_rider
+
+        return vocal_rider(
+            target_buf,
+            sidechain=trigger_buf,
+            target_db=route.target_db,
+            sensitivity=route.sensitivity,
+            max_boost_db=route.max_boost_db,
+            max_cut_db=route.max_cut_db,
+            speed_ms=route.speed_ms,
+            silence_threshold_db=route.silence_threshold_db,
+        ).pad_or_trim(total)
+    return sidechain_duck(
+        target=target_buf,
+        trigger=trigger_buf,
+        threshold_db=route.threshold_db,
+        ratio=route.ratio,
+        attack_ms=route.attack_ms,
+        release_ms=route.release_ms,
+    ).pad_or_trim(total)
+
+
+def rewrite_session_fx_sidechain_keys(
+    session: Any,
+    old_name: str,
+    new_name: str | None,
+    *,
+    kind: str,
+) -> None:
+    """Cascade track/bus rename or removal to symbolic sidechain keys in all FXChains."""
+    from vibewhl.fx._stage_ops import rewrite_fx_sidechain_keys
+
+    eff_kind = "bus" if kind == "bus" else "track"
+    for trk in session.tracks.values():
+        if trk.fx is not None:
+            rewrite_fx_sidechain_keys(trk.fx, old_name, new_name, kind=eff_kind)  # type: ignore[arg-type]
+    for bus in session.buses.values():
+        if bus.fx is not None:
+            rewrite_fx_sidechain_keys(bus.fx, old_name, new_name, kind=eff_kind)  # type: ignore[arg-type]
+    if getattr(session, "master_fx", None) is not None:
+        rewrite_fx_sidechain_keys(session.master_fx, old_name, new_name, kind=eff_kind)  # type: ignore[arg-type]

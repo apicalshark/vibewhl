@@ -1472,13 +1472,24 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         self._sample_meta_cache[sample_path] = cache_key
         return stereo
 
-    def _pitch_shift_sample(self, stereo: np.ndarray, semitones: float) -> np.ndarray:
+    def _pitch_shift_sample(
+        self,
+        stereo: np.ndarray,
+        semitones: float,
+        *,
+        max_output_frames: int | None = None,
+    ) -> np.ndarray:
         if abs(semitones) < 1e-4:
             return stereo
         ratio = float(2.0 ** (semitones / 12.0))
+        src = stereo
+        if max_output_frames is not None and max_output_frames > 0:
+            in_need = math.ceil(max_output_frames * ratio) + 256
+            if in_need < src.shape[1]:
+                src = src[:, :in_need]
         src_rate = max(1.0, float(SAMPLE_RATE) * ratio)
         shifted = soxr.resample(
-            np.ascontiguousarray(stereo.T, dtype=np.float32),
+            np.ascontiguousarray(src.T, dtype=np.float32),
             src_rate,
             float(SAMPLE_RATE),
             quality="VHQ",
@@ -1856,15 +1867,76 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             else:
                 base_semis = float(note.pitch - region.pitch_keycenter)
 
+            max_frames = total_samples - s_start
+            if max_frames <= 0:
+                return None
+
+            ch_pb_curve, ch_has_pb, ch_min_ratio = (
+                (None, False, 1.0) if is_release else _get_channel_pb(int(note.channel))
+            )
+
             semis = base_semis + region.transpose + (region.tune_cents / 100.0)
             ratio = 2.0 ** (semis / 12.0)
             if abs(semis) < 1e-4:
                 pitched = raw
             else:
+                full_pitched_len = max(1, round(raw.shape[1] / ratio))
+                has_expr_pitch = not is_release and (
+                    (note.expression is not None and bool(note.expression.pitch))
+                    or note.slide
+                    or note.porta
+                )
+                is_looped = not is_release and region.loop_mode in (
+                    "loop_continuous",
+                    "loop_sustain",
+                )
+                req_frames: int | None
+                if is_looped and region.loop_start is None and region.loop_end is None:
+                    # Implicit loop points depend on full resampled length.
+                    req_frames = None
+                elif has_expr_pitch:
+                    req_frames = None
+                elif is_release or region.loop_mode == "one_shot":
+                    req_frames = (
+                        None if ch_has_pb else min(full_pitched_len, max_frames)
+                    )
+                else:
+                    hold_est = max(1, s_end - s_start)
+                    rel_sec_est = (
+                        max(0.002, float(eff_release_override))
+                        if eff_release_override is not None
+                        else region.ampeg_release
+                    )
+                    rel_est = round(rel_sec_est * SAMPLE_RATE)
+                    need_est = min(hold_est + rel_est, max_frames)
+                    rate_mult = 1.0
+                    if ch_has_pb and ch_pb_curve is not None:
+                        seg_pb = ch_pb_curve[s_start : s_start + need_est]
+                        if seg_pb.size > 0:
+                            max_pb_st = float(np.max(seg_pb))
+                            if max_pb_st > 0.0:
+                                rate_mult *= float(2.0 ** (max_pb_st / 12.0))
+                    if region.pitchlfo_freq > 0.0 and abs(region.pitchlfo_depth) > 1e-4:
+                        rate_mult *= float(2.0 ** (abs(region.pitchlfo_depth) / 1200.0))
+                    req_frames = math.ceil(need_est * rate_mult) + 64
+                    if is_looped and region.loop_end is not None:
+                        le_48k = max(0, round(region.loop_end * sr_scale) - offset_48k)
+                        le_pitched = math.ceil(le_48k / ratio) + 64
+                        if region.loop_mode == "loop_sustain":
+                            le_pitched += rel_est
+                        req_frames = max(req_frames, le_pitched)
+                    if req_frames >= full_pitched_len - 256:
+                        req_frames = None
+
+                min_cached = (
+                    max(1, full_pitched_len - 8)
+                    if req_frames is None
+                    else min(req_frames, max(1, full_pitched_len - 8))
+                )
                 semis_key = round(semis, 3)
                 pkey = (region.sample, offset_48k, semis_key)
                 cached_pitched = self._pitched_cache.get(pkey)
-                if cached_pitched is not None:
+                if cached_pitched is not None and cached_pitched.shape[1] >= min_cached:
                     pitched = cached_pitched
                 else:
                     meta = self._sample_meta_cache.get(region.sample)
@@ -1873,30 +1945,30 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                         global_pkey = (resolved_sample, mtime_ns, offset_48k, semis_key)
                         with _SFZ_PITCHED_CACHE_LOCK:
                             g_cached = _SFZ_PITCHED_CACHE.get(global_pkey)
-                            if g_cached is not None:
+                            if g_cached is not None and g_cached.shape[1] >= min_cached:
                                 _SFZ_PITCHED_CACHE.move_to_end(global_pkey)
+                            else:
+                                g_cached = None
                         if g_cached is not None:
                             pitched = g_cached
                         else:
                             pitched = np.ascontiguousarray(
-                                self._pitch_shift_sample(raw, semis), dtype=np.float32
+                                self._pitch_shift_sample(
+                                    raw, semis, max_output_frames=req_frames
+                                ),
+                                dtype=np.float32,
                             )
                             pitched.setflags(write=False)
                             _sfz_pitched_cache_put(global_pkey, pitched)
                     else:
                         pitched = np.ascontiguousarray(
-                            self._pitch_shift_sample(raw, semis), dtype=np.float32
+                            self._pitch_shift_sample(
+                                raw, semis, max_output_frames=req_frames
+                            ),
+                            dtype=np.float32,
                         )
                         pitched.setflags(write=False)
                         self._pitched_cache[pkey] = pitched
-
-            max_frames = total_samples - s_start
-            if max_frames <= 0:
-                return None
-
-            ch_pb_curve, ch_has_pb, ch_min_ratio = (
-                (None, False, 1.0) if is_release else _get_channel_pb(int(note.channel))
-            )
 
             if is_release:
                 hold = pitched.shape[1]
@@ -2661,6 +2733,17 @@ def write_sfz(
         if int(reg.lovel) != 0 or int(reg.hivel) != 127:
             tokens.append(f"lovel={int(reg.lovel)}")
             tokens.append(f"hivel={int(reg.hivel)}")
+        has_vel_xfade = False
+        if int(reg.xfin_hivel) > int(reg.xfin_lovel):
+            tokens.append(f"xfin_lovel={int(reg.xfin_lovel)}")
+            tokens.append(f"xfin_hivel={int(reg.xfin_hivel)}")
+            has_vel_xfade = True
+        if int(reg.xfout_hivel) > int(reg.xfout_lovel):
+            tokens.append(f"xfout_lovel={int(reg.xfout_lovel)}")
+            tokens.append(f"xfout_hivel={int(reg.xfout_hivel)}")
+            has_vel_xfade = True
+        if has_vel_xfade and reg.xf_velcurve and reg.xf_velcurve != "power":
+            tokens.append(f"xf_velcurve={reg.xf_velcurve}")
         if int(reg.seq_length) > 1:
             tokens.append(f"seq_length={int(reg.seq_length)}")
             tokens.append(f"seq_position={int(reg.seq_position)}")
@@ -2698,6 +2781,8 @@ def write_sfz(
             tokens.append(f"offset={int(reg.offset)}")
         if reg.trigger and reg.trigger != "attack":
             tokens.append(f"trigger={reg.trigger}")
+        if float(reg.rt_decay) > 1e-6:
+            tokens.append(f"rt_decay={_format_sfz_number(float(reg.rt_decay))}")
         if reg.sw_lokey is not None:
             tokens.append(f"sw_lokey={int(reg.sw_lokey)}")
         if reg.sw_hikey is not None:

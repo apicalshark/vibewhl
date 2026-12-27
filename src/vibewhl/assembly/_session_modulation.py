@@ -33,8 +33,6 @@ from vibewhl.core.playlist import (
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
-from vibewhl.fx.effects import dynamic_eq
-from vibewhl.fx.routing import multiband_sidechain_duck, sidechain_duck
 
 if TYPE_CHECKING:
     from vibewhl.assembly._session_typing import _SessionMixinHost
@@ -243,40 +241,9 @@ class _SessionModulationMixin(_SessionMixinHost):
         route: SidechainRoute,
         total: int,
     ) -> AudioBuffer:
-        if route.mode == "multiband":
-            return multiband_sidechain_duck(
-                target=target_buf,
-                trigger=trigger_buf,
-                threshold_db=route.threshold_db,
-                ratio=route.ratio,
-                max_depth_db=route.max_depth_db,
-                attack_ms=route.attack_ms,
-                release_ms=route.release_ms,
-                low_hz=route.low_hz,
-                high_hz=route.high_hz,
-                key_hp_hz=route.key_hp_hz,
-                key_lp_hz=route.key_lp_hz,
-            ).pad_or_trim(total)
-        if route.mode == "dynamic_eq":
-            return dynamic_eq(
-                target_buf,
-                freq_hz=route.freq_hz,
-                q=route.q,
-                threshold_db=route.threshold_db,
-                max_cut_db=route.max_cut_db,
-                ratio=route.ratio,
-                attack_ms=route.attack_ms,
-                release_ms=route.release_ms,
-                trigger=trigger_buf,
-            ).pad_or_trim(total)
-        return sidechain_duck(
-            target=target_buf,
-            trigger=trigger_buf,
-            threshold_db=route.threshold_db,
-            ratio=route.ratio,
-            attack_ms=route.attack_ms,
-            release_ms=route.release_ms,
-        ).pad_or_trim(total)
+        from vibewhl.assembly._session_pdc import apply_sidechain_route_helper
+
+        return apply_sidechain_route_helper(target_buf, trigger_buf, route, total)
 
     def _collect_modulation_entries(
         self,

@@ -156,6 +156,7 @@ def _osc_wave(
     phase_f = np.asarray(phase, dtype=np.float64)
     if phase_f.size == 0:
         return np.empty_like(phase_f, dtype=np.float64)
+    dt_is_scalar = dt is not None and np.ndim(dt) == 0
     if dt is None:
         if phase_f.size >= 2:
             dphi = np.empty_like(phase_f, dtype=np.float64)
@@ -164,10 +165,19 @@ def _osc_wave(
             dt_arr = np.abs(dphi) / (2.0 * np.pi)
         else:
             dt_arr = np.full_like(phase_f, 1e-9, dtype=np.float64)
+    elif dt_is_scalar:
+        dt_arr = np.empty(0, dtype=np.float64)
     else:
         dt_arr = np.broadcast_to(np.asarray(dt, dtype=np.float64), phase_f.shape)
     if phase_f.size == 1:
-        dt_clamped = np.clip(np.abs(dt_arr), 1e-9, 0.49)
+        if dt_is_scalar:
+            dt_clamped = np.full(
+                phase_f.shape,
+                float(np.clip(abs(float(dt)), 1e-9, 0.49)),  # type: ignore[arg-type]
+                dtype=np.float64,
+            )
+        else:
+            dt_clamped = np.clip(np.abs(dt_arr), 1e-9, 0.49)
         return _osc_wave_raw(phase_f, wave_type, dt_clamped)
 
     os_factor = 4
@@ -182,17 +192,25 @@ def _osc_wave(
     pre = phase_f[0] + d0 * np.arange(-pad, 0, dtype=np.float64)
     post = phase_f[-1] + d1 * np.arange(1, pad + 2, dtype=np.float64)
     phase_ext = np.concatenate((pre, phase_f, post))
-    dt_ext = np.pad(dt_arr, (pad, pad + 1), mode="edge")
 
     x_1x = np.arange(n_pad + 1, dtype=np.float64)
     x_os = np.arange(n_pad * os_factor, dtype=np.float64) / os_factor
     phase_os = np.interp(x_os, x_1x, phase_ext)
-    dt_os = np.interp(x_os, x_1x, dt_ext) / os_factor
-    dt_os_clamped = np.clip(np.abs(dt_os), 1e-9, 0.49)
+    if dt_is_scalar:
+        dt_os_clamped = np.broadcast_to(
+            np.float64(
+                np.clip(abs(float(dt)) / os_factor, 1e-9, 0.49)  # type: ignore[arg-type]
+            ),
+            phase_os.shape,
+        )
+    else:
+        dt_ext = np.pad(dt_arr, (pad, pad + 1), mode="edge")
+        dt_os = np.interp(x_os, x_1x, dt_ext) / os_factor
+        dt_os_clamped = np.clip(np.abs(dt_os), 1e-9, 0.49)
 
     y_os = _osc_wave_raw(phase_os, wave_type, dt_os_clamped)
     down = soxr.resample(
-        np.ascontiguousarray(y_os),
+        np.ascontiguousarray(y_os, dtype=np.float32),
         SAMPLE_RATE * os_factor,
         SAMPLE_RATE,
         quality="HQ",

@@ -10,10 +10,9 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.dsp import oversampled_process
+from vibewhl.core.dsp import oversampled_process, polyblep_square_bank_os
 from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
-from vibewhl.instruments.drumsynth import _osc_wave
 from vibewhl.instruments.protocol import (
     ExpressiveInstrumentMixin,
     ParameterSpec,
@@ -216,6 +215,7 @@ def _synth_drum_voice(
     velocity: int = 100,
     sr: int = SAMPLE_RATE,
     hit_index: int = 0,
+    _metal_cache: dict[tuple[float, int], np.ndarray] | None = None,
 ) -> np.ndarray:
     """Synthesize one mono float32 drum hit for ``patch``."""
     from scipy.signal import butter, sosfilt
@@ -276,14 +276,22 @@ def _synth_drum_voice(
     elif model in ("hat", "cymbal"):
         # 6 inharmonic metallic band-limited PolyBLEP square oscillators + high-passed noise
         ratios = (2.0, 3.0, 4.16, 5.43, 6.79, 8.21)
-        metal = np.zeros(n, dtype=np.float64)
         base_f = max(80.0, float(patch.pitch_hz))
-        for r in ratios:
-            freq_r = base_f * r
-            if freq_r < sr * 0.45:
-                phase_r = 2.0 * np.pi * freq_r * t
-                metal += _osc_wave(phase_r, 4, dt=freq_r / float(sr))
-        metal /= float(len(ratios))
+        cache_key = (base_f, sr)
+        cached = _metal_cache.get(cache_key) if _metal_cache is not None else None
+        if cached is not None and cached.size >= n:
+            metal = cached[:n]
+        else:
+            freqs = tuple(base_f * r for r in ratios if base_f * r < sr * 0.45)
+            if freqs:
+                bank = polyblep_square_bank_os(
+                    freqs, n, sample_rate=sr, oversample=4
+                ).astype(np.float64, copy=False)
+                metal = bank * (float(len(freqs)) / float(len(ratios)))
+            else:
+                metal = np.zeros(n, dtype=np.float64)
+            if _metal_cache is not None:
+                _metal_cache[cache_key] = metal
         nm = float(np.clip(patch.noise_mix, 0.0, 1.0))
         raw = (1.0 - nm) * metal + nm * noise
         hp_hz = float(np.clip(patch.tone_hz * 0.6, 1500.0, sr * 0.44))
@@ -318,6 +326,8 @@ def _synth_drum_voice(
             sig[np.newaxis, :].astype(np.float32),
             lambda x: np.tanh(x * k) * inv_tanh_k,
             oversample=4,
+            frames_first=True,
+            chunk_size=65536,
         )[0].astype(np.float64)
 
     # Normalize with nominal per-voice headroom & scale by velocity + patch gain_db
@@ -584,6 +594,7 @@ class DrumSynth(ExpressiveInstrumentMixin):
         # Accumulate per-pad buffers so per-pad FX and multi-out stems work cleanly
         pad_buffers: dict[int, np.ndarray] = {}
         ds_cache: dict[str, AudioBuffer] = {}
+        metal_cache: dict[tuple[float, int], np.ndarray] = {}
 
         for order_i, (hit_idx, note) in enumerate(sorted_notes):
             start_idx = max(0, int(tl.beats_to_samples(float(note.start_beat))))
@@ -668,6 +679,7 @@ class DrumSynth(ExpressiveInstrumentMixin):
                     velocity=int(note.velocity),
                     sr=sr,
                     hit_index=hit_idx,
+                    _metal_cache=metal_cache,
                 )
                 seg_len = min(total_samples - start_idx, mono.shape[0])
                 if seg_len <= 0:
@@ -739,7 +751,11 @@ class DrumSynth(ExpressiveInstrumentMixin):
             peak = float(np.max(np.abs(arr))) if arr.size else 0.0
             if peak > 0.8:
                 arr = oversampled_process(
-                    arr, _soft_knee_bus_ceiling, oversample=4, frames_first=True
+                    arr,
+                    _soft_knee_bus_ceiling,
+                    oversample=4,
+                    frames_first=True,
+                    chunk_size=65536,
                 ).astype(np.float32)
                 post_peak = float(np.max(np.abs(arr)))
                 if post_peak > 1.0:

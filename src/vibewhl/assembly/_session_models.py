@@ -25,6 +25,7 @@ from vibewhl.core.buffer import (
 )
 from vibewhl.core.errors import (
     ParameterValidationError,
+    VibewhlDeprecationWarning,
     validate_finite_float,
     validate_optional_finite_float,
 )
@@ -233,6 +234,7 @@ class Track:
     articulation_map: ArticulationMap | None = None
     tuning: TuningProtocol | Callable[[int], float] | None = None
     overlap_mode: OverlapMode = "crossfade"
+    folder: str | None = None
     gain_db: InitVar[float | None] = None
     _playlist: Playlist | None = field(
         default=None, init=False, repr=False, compare=False
@@ -305,7 +307,7 @@ class Track:
             warnings.warn(
                 "Track 'gain_db' is deprecated and applies pre-FX (input trim). "
                 "Use 'trim_db' for pre-FX input trim or 'fader_db' for post-FX level.",
-                DeprecationWarning,
+                VibewhlDeprecationWarning,
                 stacklevel=3,
             )
             gain_val = validate_finite_float("Track.gain_db", gain_db)
@@ -373,8 +375,8 @@ def _track_set_gain_db(self: Track, value: float) -> None:
     warnings.warn(
         "Track.gain_db is deprecated and applies pre-FX (input trim). "
         "Use 'trim_db' for pre-FX input trim or 'fader_db' for post-FX level.",
-        DeprecationWarning,
-        stacklevel=2,
+        VibewhlDeprecationWarning,
+        stacklevel=3,
     )
     self.trim_db = validate_finite_float("Track.gain_db", value)
 
@@ -422,6 +424,7 @@ class MixLinkGroup:
     link_solo: bool = True
     link_sends: bool = True
     link_comping: bool = False
+    link_warp: bool = False
     enabled: bool = True
 
     def __post_init__(self) -> None:
@@ -438,7 +441,58 @@ class MixLinkGroup:
         self.link_solo = bool(self.link_solo)
         self.link_sends = bool(self.link_sends)
         self.link_comping = bool(self.link_comping)
+        self.link_warp = bool(self.link_warp)
         self.enabled = bool(self.enabled)
+
+
+@dataclass
+class FolderTrack:
+    """Hierarchical folder container organizing Tracks (organizational or summing).
+
+    - ``kind="organizational"`` groups tracks visually/logically and enables
+      phase-locked multitrack warp quantization without changing audio routing.
+    - ``kind="summing"`` additionally routes child tracks through a backing
+      submix :class:`Bus` (stored in ``bus``) with collective gain, pan, and FX.
+    """
+
+    name: str
+    kind: Literal["organizational", "summing"] = "organizational"
+    parent: str | None = None
+    children: list[str] = field(default_factory=list)
+    bus: str | None = None
+    gain_db: float = 0.0
+    pan: float = 0.0
+    fx: FXChain | None = None
+    muted: bool = False
+    solo: bool = False
+    color: str | None = None
+
+    def __post_init__(self) -> None:
+        self.name = str(self.name).strip()
+        if not self.name:
+            raise ParameterValidationError("FolderTrack name cannot be empty")
+        if self.kind not in ("organizational", "summing"):
+            raise ParameterValidationError(
+                f"FolderTrack.kind must be 'organizational' or 'summing', got {self.kind!r}",
+                parameter="kind",
+                value=self.kind,
+            )
+        if self.parent is not None:
+            parent_s = str(self.parent).strip()
+            self.parent = parent_s if parent_s else None
+        self.children = list(
+            dict.fromkeys(str(c).strip() for c in self.children if str(c).strip())
+        )
+        self.gain_db = validate_finite_float("FolderTrack.gain_db", self.gain_db)
+        self.pan = validate_finite_float(
+            "FolderTrack.pan", self.pan, min_value=-1.0, max_value=1.0
+        )
+        if self.fx is not None:
+            from vibewhl.fx.effect_rack import normalize_fx_chain
+
+            self.fx = normalize_fx_chain(self.fx)
+        self.muted = bool(self.muted)
+        self.solo = bool(self.solo)
 
 
 @dataclass
@@ -494,7 +548,7 @@ class Bus:
             warnings.warn(
                 "Bus 'gain_db' is deprecated and applies post-FX (output fader). "
                 "Use 'fader_db' for post-FX level or 'trim_db' for pre-FX input trim.",
-                DeprecationWarning,
+                VibewhlDeprecationWarning,
                 stacklevel=3,
             )
             gain_val = validate_finite_float("Bus.gain_db", gain_db)
@@ -528,7 +582,7 @@ def _bus_set_gain_db(self: Bus, value: float) -> None:
     warnings.warn(
         "Bus.gain_db is deprecated and applies post-FX (output fader). "
         "Use 'fader_db' for post-FX level or 'trim_db' for pre-FX input trim.",
-        DeprecationWarning,
+        VibewhlDeprecationWarning,
         stacklevel=2,
     )
     self.fader_db = validate_finite_float("Bus.gain_db", value)
@@ -547,7 +601,9 @@ class SidechainRoute:
     ratio: float = 6.0
     attack_ms: float = 5.0
     release_ms: float = 120.0
-    mode: Literal["fullband", "multiband", "dynamic_eq"] = "fullband"
+    mode: Literal["fullband", "multiband", "dynamic_eq", "spectral", "vocal_rider"] = (
+        "fullband"
+    )
     trigger_tap: Literal["pre_fx", "post_fx", "bus"] | None = None
     low_hz: float | None = None
     high_hz: float | None = None
@@ -557,15 +613,26 @@ class SidechainRoute:
     freq_hz: float = 3200.0
     q: float = 1.4
     max_cut_db: float = 5.0
+    target_db: float = -18.0
+    sensitivity: float = 0.7
+    max_boost_db: float = 6.0
+    speed_ms: float = 80.0
+    silence_threshold_db: float = -50.0
 
     def __post_init__(self) -> None:
-        if self.mode not in ("fullband", "multiband", "dynamic_eq"):
+        if self.mode not in (
+            "fullband",
+            "multiband",
+            "dynamic_eq",
+            "spectral",
+            "vocal_rider",
+        ):
             raise ParameterValidationError(
                 f"Unknown SidechainRoute mode '{self.mode}'. "
-                "Valid: fullband, multiband, dynamic_eq",
+                "Valid: fullband, multiband, dynamic_eq, spectral, vocal_rider",
                 parameter="SidechainRoute.mode",
                 value=self.mode,
-                valid_range="fullband, multiband, dynamic_eq",
+                valid_range="fullband, multiband, dynamic_eq, spectral, vocal_rider",
             )
         if self.trigger_tap is not None and self.trigger_tap not in (
             "pre_fx",

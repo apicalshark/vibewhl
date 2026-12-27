@@ -220,6 +220,21 @@ class _SessionRoutingMixin(_SessionMixinHost):
             if src_node is not None:
                 add_edge(src_node, dst_node)
 
+        # 5. Symbolic sidechain keys inside track/bus FXChains.
+        from vibewhl.fx._stage_ops import collect_fx_sidechain_keys
+
+        for kind_n, obj_map in (("track", self.tracks), ("bus", self.buses)):
+            for n_name, node_obj in obj_map.items():
+                fx_obj = getattr(node_obj, "fx", None)
+                if fx_obj is None:
+                    continue
+                for sc_key in collect_fx_sidechain_keys(fx_obj):
+                    src_node = _trigger_dep_node(
+                        sc_key, None, default_track_tap="post_fx"
+                    )
+                    if src_node is not None:
+                        add_edge(src_node, (kind_n, n_name))
+
         def _priority(node: tuple[str, str]) -> int:
             kind, name = node
             if kind == "track":
@@ -592,6 +607,50 @@ class _SessionRoutingMixin(_SessionMixinHost):
                         sc_changed = True
                         if _pull_bus_upstream(b_name):
                             sc_changed = True
+                from vibewhl.fx._stage_ops import collect_fx_sidechain_keys
+
+                for t_name in list(active_tracks):
+                    trk_fx = self.tracks[t_name].fx
+                    for sc_key in collect_fx_sidechain_keys(trk_fx):
+                        k_kind, k_val = self._parse_trigger_spec(
+                            sc_key, default_track_tap="post_fx"
+                        )
+                        if (
+                            k_kind in ("pre_fx", "post_fx")
+                            and str(k_val) in self.tracks
+                            and str(k_val) not in active_tracks
+                        ):
+                            active_tracks.add(str(k_val))
+                            sc_changed = True
+                        elif (
+                            k_kind == "bus"
+                            and str(k_val) in self.buses
+                            and str(k_val) not in active_buses
+                        ):
+                            active_buses.add(str(k_val))
+                            sc_changed = True
+                            _pull_bus_upstream(str(k_val))
+                for b_name in list(active_buses):
+                    bus_fx = self.buses[b_name].fx
+                    for sc_key in collect_fx_sidechain_keys(bus_fx):
+                        k_kind, k_val = self._parse_trigger_spec(
+                            sc_key, default_track_tap="post_fx"
+                        )
+                        if (
+                            k_kind in ("pre_fx", "post_fx")
+                            and str(k_val) in self.tracks
+                            and str(k_val) not in active_tracks
+                        ):
+                            active_tracks.add(str(k_val))
+                            sc_changed = True
+                        elif (
+                            k_kind == "bus"
+                            and str(k_val) in self.buses
+                            and str(k_val) not in active_buses
+                        ):
+                            active_buses.add(str(k_val))
+                            sc_changed = True
+                            _pull_bus_upstream(str(k_val))
 
         return (
             active_tracks,

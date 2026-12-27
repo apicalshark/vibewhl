@@ -312,6 +312,24 @@ class RandomSweep:
         self.bipolar: bool = bool(bipolar)
         self.seed: int = int(seed)
         self.sample_rate: int = _validate_sample_rate(sample_rate, owner="RandomSweep")
+        self._knot_seed: int = self.seed
+        self._knot_rng: np.random.Generator = np.random.default_rng(self.seed)
+        self._knots: np.ndarray = np.empty(0, dtype=np.float64)
+
+    def _ensure_knots(self, num_knots: int) -> np.ndarray:
+        """Incrementally grow the deterministic random knot table in O(N) total work."""
+        if self._knot_seed != self.seed:
+            self._knot_seed = self.seed
+            self._knot_rng = np.random.default_rng(self.seed)
+            self._knots = np.empty(0, dtype=np.float64)
+        cur_len = self._knots.size
+        if num_knots > cur_len:
+            target_len = max(num_knots, cur_len * 2 if cur_len > 0 else num_knots)
+            extra = self._knot_rng.uniform(-1.0, 1.0, size=target_len - cur_len)
+            self._knots = (
+                extra if cur_len == 0 else np.concatenate((self._knots, extra))
+            )
+        return self._knots
 
     def generate(self, num_samples: int, *, start_sample: int = 0) -> np.ndarray:
         """Evaluate ``num_samples`` of smooth deterministic random CV."""
@@ -321,8 +339,7 @@ class RandomSweep:
         total_span = n + max(0, int(start_sample))
         step_samples = max(1.0, float(self.sample_rate) / self.rate_hz)
         num_knots = math.ceil(total_span / step_samples) + 3
-        rng = np.random.default_rng(self.seed)
-        knots = rng.uniform(-1.0, 1.0, size=num_knots)
+        knots = self._ensure_knots(num_knots)
         pos = (np.arange(n, dtype=np.float64) + float(start_sample)) / step_samples
         i0 = np.floor(pos).astype(np.int64)
         i1 = np.minimum(i0 + 1, num_knots - 1)
@@ -806,20 +823,40 @@ class PitchQuantizer:
             sorted({(self.root + iv) % 12 for iv in _SCALE_INTERVALS[sc]}),
             dtype=np.float64,
         )
+        self._candidates: np.ndarray = np.concatenate(
+            [self._pcs - 12.0, self._pcs, self._pcs + 12.0]
+        )
+        self._midpoints: np.ndarray = 0.5 * (
+            self._candidates[:-1] + self._candidates[1:]
+        )
 
     def process(self, cv: np.ndarray) -> np.ndarray:
         """Quantize pitch CV values to nearest scale tone."""
-        arr = np.asarray(cv, dtype=np.float64)
-        semitones = arr * 12.0 if self.volts_per_octave else arr
-        octaves = np.floor(semitones / 12.0)
-        rem = semitones - octaves * 12.0
-        # Build candidate offsets across adjacent octaves to handle wraparound cleanly
-        candidates = np.concatenate([self._pcs - 12.0, self._pcs, self._pcs + 12.0])
-        diffs = np.abs(rem[..., np.newaxis] - candidates)
-        best_idx = np.argmin(diffs, axis=-1)
-        quant_semi = octaves * 12.0 + candidates[best_idx]
-        res = quant_semi / 12.0 if self.volts_per_octave else quant_semi
-        return res.astype(np.float32)
+        arr_in = np.asarray(cv)
+        orig_shape = arr_in.shape
+        n_total = arr_in.size
+        if n_total == 0:
+            return np.empty(orig_shape, dtype=np.float32)
+
+        flat_in = arr_in.reshape(-1)
+        out = np.empty(n_total, dtype=np.float32)
+        chunk_size = 65536
+        candidates = self._candidates
+        midpoints = self._midpoints
+        v_per_oct = self.volts_per_octave
+
+        for start in range(0, n_total, chunk_size):
+            end = min(start + chunk_size, n_total)
+            chunk = np.asarray(flat_in[start:end], dtype=np.float64)
+            semitones = chunk * 12.0 if v_per_oct else chunk
+            octaves = np.floor(semitones / 12.0)
+            rem = semitones - octaves * 12.0
+            best_idx = np.searchsorted(midpoints, rem, side="left")
+            quant_semi = octaves * 12.0 + candidates[best_idx]
+            if v_per_oct:
+                quant_semi = quant_semi / 12.0
+            out[start:end] = quant_semi.astype(np.float32)
+        return out.reshape(orig_shape)
 
     def evaluate(self, timeline: Any, num_samples: int, **kwargs: Any) -> np.ndarray:
         """Evaluate as a :class:`~vibewhl.core.modulation.ModulationGraph` modulator."""
@@ -1128,6 +1165,27 @@ def register_modular_processor(
     return processor
 
 
+def _eval_cv_block_instance(
+    block: Any,
+    inputs: Mapping[str, Any],
+    block_size: int,
+    pos: int,
+) -> np.ndarray:
+    """Evaluate a pre-instantiated CV block for one modular render block."""
+    if isinstance(block, (SkewLFO, DrawLFO, RandomSweep)):
+        return block.generate(block_size, start_sample=pos)
+    if isinstance(block, (DXEnvelope, DXPitchEG, AnalogEG, CurveCV)):
+        return block.generate(block_size)
+    if isinstance(block, (SlewLimiter, PitchQuantizer)):
+        cv_in = inputs.get("in", np.zeros(block_size, dtype=np.float32))
+        return block.process(cv_in)
+    if isinstance(block, SampleAndHold):
+        cv_in = inputs.get("in")
+        trig_in = inputs.get("trig")
+        return block.process(cv_in, num_samples=block_size, trigger=trig_in)
+    return np.zeros(block_size, dtype=np.float32)
+
+
 def _cv_block_node_processor(
     inputs: Mapping[str, Any],
     block_size: int,
@@ -1141,18 +1199,7 @@ def _cv_block_node_processor(
     if not isinstance(block_data, Mapping):
         return np.zeros(block_size, dtype=np.float32)
     block = _deserialize_local_cv(block_data)
-    if isinstance(block, (SkewLFO, DrawLFO, RandomSweep)):
-        return block.generate(block_size, start_sample=pos)
-    if isinstance(block, (DXEnvelope, DXPitchEG, AnalogEG, CurveCV)):
-        return block.generate(block_size)
-    if isinstance(block, (SlewLimiter, PitchQuantizer)):
-        cv_in = inputs.get("in", np.zeros(block_size, dtype=np.float32))
-        return block.process(cv_in)
-    if isinstance(block, SampleAndHold):
-        cv_in = inputs.get("in")
-        trig_in = inputs.get("trig")
-        return block.process(cv_in, num_samples=block_size, trigger=trig_in)
-    return np.zeros(block_size, dtype=np.float32)
+    return _eval_cv_block_instance(block, inputs, block_size, pos)
 
 
 def _gain_cv_processor(
@@ -1175,6 +1222,499 @@ def _gain_cv_processor(
 
 register_modular_processor("cv_block", _cv_block_node_processor)
 register_modular_processor("gain_cv", _gain_cv_processor)
+
+# Ephemeral per-render DSP state keyed by id(params) (reset at pos == 0) so
+# node.params remains 100% JSON-serializable for AquanodeModularPatch.to_dict().
+_MODULAR_DSP_STATE: dict[int, dict[str, Any]] = {}
+
+
+def _get_dsp_state(params: Mapping[str, Any], pos: int) -> dict[str, Any]:
+    key = id(params)
+    if pos == 0 or key not in _MODULAR_DSP_STATE:
+        _MODULAR_DSP_STATE[key] = {}
+    return _MODULAR_DSP_STATE[key]
+
+
+def _coerce_stereo_block(raw: Any, block_size: int) -> np.ndarray:
+    if raw is None:
+        return np.zeros((2, block_size), dtype=np.float32)
+    arr = np.asarray(raw, dtype=np.float32)
+    if arr.ndim == 0:
+        return np.full((2, block_size), float(arr), dtype=np.float32)
+    if arr.ndim == 1:
+        if arr.size < block_size:
+            arr = np.pad(arr, (0, block_size - arr.size))
+        mono = arr[:block_size]
+        return np.vstack([mono, mono]).astype(np.float32, copy=False)
+    if arr.shape[0] == 1:
+        row = arr[0]
+        if row.size < block_size:
+            row = np.pad(row, (0, block_size - row.size))
+        row = row[:block_size]
+        return np.vstack([row, row]).astype(np.float32, copy=False)
+    out = arr[:2, :block_size]
+    if out.shape[1] < block_size:
+        out = np.pad(out, ((0, 0), (0, block_size - out.shape[1])))
+    return out.astype(np.float32, copy=False)
+
+
+def _coerce_cv_block(raw: Any, block_size: int, default: float = 0.0) -> np.ndarray:
+    if raw is None:
+        return np.full(block_size, float(default), dtype=np.float32)
+    arr = np.asarray(raw, dtype=np.float32)
+    if arr.ndim == 0:
+        return np.full(block_size, float(arr), dtype=np.float32)
+    if arr.ndim == 2:
+        arr = 0.5 * (arr[0] + arr[min(1, arr.shape[0] - 1)])
+    arr = arr.reshape(-1)
+    if arr.size < block_size:
+        arr = np.pad(arr, (0, block_size - arr.size), constant_values=float(default))
+    return arr[:block_size].astype(np.float32, copy=False)
+
+
+def _polyblep_residual(t: np.ndarray, dt: np.ndarray) -> np.ndarray:
+    res = np.zeros_like(t, dtype=np.float64)
+    safe_dt = np.maximum(dt, 1e-9)
+    m1 = t < safe_dt
+    if np.any(m1):
+        u = t[m1] / safe_dt[m1]
+        res[m1] = u + u - u * u - 1.0
+    m2 = t > (1.0 - safe_dt)
+    if np.any(m2):
+        u = (t[m2] - 1.0) / safe_dt[m2]
+        res[m2] = u * u + u + u + 1.0
+    return res
+
+
+def _osc_polyblep_processor(
+    inputs: Mapping[str, Any],
+    block_size: int,
+    pos: int,
+    sr: int,
+    params: Mapping[str, Any],
+) -> np.ndarray:
+    """PolyBLEP band-limited oscillator (saw, square, pulse, triangle, sine)."""
+    state = _get_dsp_state(params, pos)
+    phase0 = float(state.get("phase", float(params.get("phase", 0.0))))
+    waveform = str(params.get("waveform", "saw")).strip().lower()
+    base_freq = float(params.get("freq_hz", 220.0))
+    detune_cents = float(params.get("detune_cents", 0.0))
+    pw = float(np.clip(float(params.get("pw", 0.5)), 0.05, 0.95))
+    gain = float(params.get("gain", 0.5))
+    fm_depth = float(params.get("fm_depth", 0.0))
+    oct_scale = float(params.get("pitch_cv_oct_per_unit", 1.0))
+
+    pitch_cv = _coerce_cv_block(inputs.get("pitch"), block_size, default=0.0).astype(
+        np.float64
+    )
+    freq = (
+        base_freq
+        * (2.0 ** (detune_cents / 1200.0))
+        * np.power(2.0, np.clip(pitch_cv * oct_scale, -8.0, 8.0))
+    )
+    if "fm" in inputs and inputs["fm"] is not None:
+        fm_sig = _coerce_cv_block(inputs.get("fm"), block_size, default=0.0).astype(
+            np.float64
+        )
+        eff_fm = fm_depth if abs(fm_depth) > 1e-9 else 1.0
+        freq = freq * (1.0 + eff_fm * fm_sig)
+    freq = np.clip(freq, 1.0, 0.45 * float(sr))
+
+    dt = freq / float(sr)
+    phase_acc = phase0 + np.cumsum(dt)
+    t = np.mod(phase_acc, 1.0)
+    state["phase"] = float(phase_acc[-1] % 1.0) if block_size > 0 else phase0
+
+    if waveform == "sine":
+        sig = np.sin(2.0 * np.pi * t)
+    elif waveform == "saw":
+        sig = 2.0 * t - 1.0 - _polyblep_residual(t, dt)
+    elif waveform in ("square", "pulse"):
+        pw_arr = np.full(block_size, pw, dtype=np.float64)
+        if "pw" in inputs and inputs["pw"] is not None:
+            pw_cv = _coerce_cv_block(inputs.get("pw"), block_size, default=0.0).astype(
+                np.float64
+            )
+            pw_arr = np.clip(pw_arr + 0.4 * pw_cv, 0.05, 0.95)
+        sig = np.where(t < pw_arr, 1.0, -1.0)
+        sig = sig + _polyblep_residual(t, dt)
+        sig = sig - _polyblep_residual(np.mod(t - pw_arr, 1.0), dt)
+    elif waveform == "triangle":
+        sig = 4.0 * np.abs(t - 0.5) - 1.0
+    else:
+        sig = 2.0 * t - 1.0 - _polyblep_residual(t, dt)
+
+    out = (sig * gain).astype(np.float32)
+    return np.vstack([out, out])
+
+
+def _noise_gen_processor(
+    inputs: Mapping[str, Any],
+    block_size: int,
+    pos: int,
+    sr: int,
+    params: Mapping[str, Any],
+) -> np.ndarray:
+    """Deterministic white / pink / brown stereo noise generator."""
+    del inputs, sr
+    color = str(params.get("color", "white")).strip().lower()
+    gain = float(params.get("gain", 0.25))
+    seed = int(params.get("seed", 0))
+    rng = np.random.default_rng(seed + pos * 7919 + 17)
+    white = rng.standard_normal((2, block_size)).astype(np.float64)
+    if color == "brown":
+        state = _get_dsp_state(params, pos)
+        prev = state.get("brown", np.zeros(2, dtype=np.float64))
+        out = np.empty_like(white)
+        for ch in range(2):
+            v = float(prev[ch])
+            for i in range(block_size):
+                v = 0.98 * v + 0.12 * float(white[ch, i])
+                out[ch, i] = v
+            prev[ch] = v
+        state["brown"] = prev
+        sig = np.clip(out, -1.5, 1.5)
+    elif color == "pink":
+        state = _get_dsp_state(params, pos)
+        b = state.get("pink", np.zeros((2, 3), dtype=np.float64))
+        out = np.empty_like(white)
+        for ch in range(2):
+            b0, b1, b2 = float(b[ch, 0]), float(b[ch, 1]), float(b[ch, 2])
+            for i in range(block_size):
+                w = float(white[ch, i])
+                b0 = 0.997 * b0 + 0.029 * w
+                b1 = 0.985 * b1 + 0.032 * w
+                b2 = 0.950 * b2 + 0.048 * w
+                out[ch, i] = (b0 + b1 + b2 + 0.18 * w) * 1.4
+            b[ch] = (b0, b1, b2)
+        state["pink"] = b
+        sig = out
+    else:
+        sig = white
+    return (sig * gain).astype(np.float32)
+
+
+def _svf_filter_processor(
+    inputs: Mapping[str, Any],
+    block_size: int,
+    pos: int,
+    sr: int,
+    params: Mapping[str, Any],
+) -> np.ndarray:
+    """Cytomic stereo State Variable Filter (lp, hp, bp, notch)."""
+    audio = _coerce_stereo_block(inputs.get("in"), block_size).astype(np.float64)
+    mode = str(params.get("mode", "lp")).strip().lower()
+    base_cutoff = float(params.get("cutoff_hz", 2000.0))
+    resonance = float(np.clip(float(params.get("resonance", 0.2)), 0.0, 0.98))
+    drive = float(max(0.1, float(params.get("drive", 1.0))))
+    oct_scale = float(params.get("cutoff_cv_oct", 4.0))
+
+    cutoff_cv = _coerce_cv_block(inputs.get("cutoff"), block_size, default=0.0).astype(
+        np.float64
+    )
+    cutoff = np.clip(
+        base_cutoff * np.power(2.0, np.clip(cutoff_cv * oct_scale, -6.0, 6.0)),
+        20.0,
+        0.45 * float(sr),
+    )
+
+    k = 2.0 - 1.96 * resonance
+    state = _get_dsp_state(params, pos)
+    ic1 = state.get("ic1", np.zeros(2, dtype=np.float64))
+    ic2 = state.get("ic2", np.zeros(2, dtype=np.float64))
+    out = np.empty_like(audio)
+
+    g_arr = np.tan(np.pi * cutoff / float(sr))
+    a1_arr = 1.0 / (1.0 + g_arr * (g_arr + k))
+    a2_arr = g_arr * a1_arr
+    a3_arr = g_arr * a2_arr
+
+    if drive != 1.0:
+        audio = np.tanh(audio * drive) / math.tanh(drive)
+
+    for ch in range(2):
+        s1 = float(ic1[ch])
+        s2 = float(ic2[ch])
+        x_ch = audio[ch]
+        y_ch = out[ch]
+        for i in range(block_size):
+            v0 = float(x_ch[i])
+            v3 = v0 - s2
+            v1 = float(a1_arr[i]) * s1 + float(a2_arr[i]) * v3
+            v2 = s2 + float(a2_arr[i]) * s1 + float(a3_arr[i]) * v3
+            s1 = 2.0 * v1 - s1
+            s2 = 2.0 * v2 - s2
+            if mode == "hp":
+                y_ch[i] = v0 - k * v1 - v2
+            elif mode == "bp":
+                y_ch[i] = v1
+            elif mode == "notch":
+                y_ch[i] = v0 - k * v1
+            else:
+                y_ch[i] = v2
+        ic1[ch] = s1
+        ic2[ch] = s2
+
+    state["ic1"] = ic1
+    state["ic2"] = ic2
+    return out.astype(np.float32)
+
+
+def _biquad_filter_processor(
+    inputs: Mapping[str, Any],
+    block_size: int,
+    pos: int,
+    sr: int,
+    params: Mapping[str, Any],
+) -> np.ndarray:
+    """RBJ stereo biquad filter (lp, hp, bp, notch, peak, lowshelf, highshelf)."""
+    audio = _coerce_stereo_block(inputs.get("in"), block_size).astype(np.float64)
+    mode = str(params.get("mode", "lp")).strip().lower()
+    freq = float(params.get("freq_hz", 1500.0))
+    if "cutoff" in inputs and inputs["cutoff"] is not None:
+        cv_mean = float(
+            np.mean(_coerce_cv_block(inputs.get("cutoff"), block_size, default=0.0))
+        )
+        freq = freq * (2.0 ** np.clip(cv_mean * 3.0, -5.0, 5.0))
+    freq = float(np.clip(freq, 20.0, 0.45 * float(sr)))
+    q = float(np.clip(float(params.get("q", 0.707)), 0.1, 20.0))
+    gain_db = float(params.get("gain_db", 0.0))
+
+    w0 = 2.0 * math.pi * freq / float(sr)
+    cos_w0 = math.cos(w0)
+    sin_w0 = math.sin(w0)
+    alpha = sin_w0 / (2.0 * q)
+    a_amp = 10.0 ** (gain_db / 40.0)
+
+    if mode == "hp":
+        b0, b1, b2 = (1.0 + cos_w0) * 0.5, -(1.0 + cos_w0), (1.0 + cos_w0) * 0.5
+        a0, a1, a2 = 1.0 + alpha, -2.0 * cos_w0, 1.0 - alpha
+    elif mode == "bp":
+        b0, b1, b2 = alpha, 0.0, -alpha
+        a0, a1, a2 = 1.0 + alpha, -2.0 * cos_w0, 1.0 - alpha
+    elif mode == "notch":
+        b0, b1, b2 = 1.0, -2.0 * cos_w0, 1.0
+        a0, a1, a2 = 1.0 + alpha, -2.0 * cos_w0, 1.0 - alpha
+    elif mode == "peak":
+        b0, b1, b2 = 1.0 + alpha * a_amp, -2.0 * cos_w0, 1.0 - alpha * a_amp
+        a0, a1, a2 = 1.0 + alpha / a_amp, -2.0 * cos_w0, 1.0 - alpha / a_amp
+    elif mode == "lowshelf":
+        sq = 2.0 * math.sqrt(a_amp) * alpha
+        b0 = a_amp * ((a_amp + 1.0) - (a_amp - 1.0) * cos_w0 + sq)
+        b1 = 2.0 * a_amp * ((a_amp - 1.0) - (a_amp + 1.0) * cos_w0)
+        b2 = a_amp * ((a_amp + 1.0) - (a_amp - 1.0) * cos_w0 - sq)
+        a0 = (a_amp + 1.0) + (a_amp - 1.0) * cos_w0 + sq
+        a1 = -2.0 * ((a_amp - 1.0) + (a_amp + 1.0) * cos_w0)
+        a2 = (a_amp + 1.0) + (a_amp - 1.0) * cos_w0 - sq
+    elif mode == "highshelf":
+        sq = 2.0 * math.sqrt(a_amp) * alpha
+        b0 = a_amp * ((a_amp + 1.0) + (a_amp - 1.0) * cos_w0 + sq)
+        b1 = -2.0 * a_amp * ((a_amp - 1.0) + (a_amp + 1.0) * cos_w0)
+        b2 = a_amp * ((a_amp + 1.0) + (a_amp - 1.0) * cos_w0 - sq)
+        a0 = (a_amp + 1.0) - (a_amp - 1.0) * cos_w0 + sq
+        a1 = 2.0 * ((a_amp - 1.0) - (a_amp + 1.0) * cos_w0)
+        a2 = (a_amp + 1.0) - (a_amp - 1.0) * cos_w0 - sq
+    else:  # lp
+        b0, b1, b2 = (1.0 - cos_w0) * 0.5, 1.0 - cos_w0, (1.0 - cos_w0) * 0.5
+        a0, a1, a2 = 1.0 + alpha, -2.0 * cos_w0, 1.0 - alpha
+
+    b0 /= a0
+    b1 /= a0
+    b2 /= a0
+    a1 /= a0
+    a2 /= a0
+
+    state = _get_dsp_state(params, pos)
+    z1 = state.get("z1", np.zeros(2, dtype=np.float64))
+    z2 = state.get("z2", np.zeros(2, dtype=np.float64))
+    out = np.empty_like(audio)
+    for ch in range(2):
+        s1 = float(z1[ch])
+        s2 = float(z2[ch])
+        x_ch = audio[ch]
+        y_ch = out[ch]
+        for i in range(block_size):
+            x = float(x_ch[i])
+            y = b0 * x + s1
+            s1 = b1 * x - a1 * y + s2
+            s2 = b2 * x - a2 * y
+            y_ch[i] = y
+        z1[ch] = s1
+        z2[ch] = s2
+    state["z1"] = z1
+    state["z2"] = z2
+    return out.astype(np.float32)
+
+
+def _vca_processor(
+    inputs: Mapping[str, Any],
+    block_size: int,
+    pos: int,
+    sr: int,
+    params: Mapping[str, Any],
+) -> np.ndarray:
+    """Voltage-controlled amplifier (linear or exponential curve)."""
+    del pos, sr
+    audio = _coerce_stereo_block(inputs.get("in"), block_size)
+    gain = float(params.get("gain", 1.0))
+    bias = float(params.get("bias", 0.0))
+    curve = str(params.get("curve", "linear")).strip().lower()
+    default_cv = 1.0 if "cv" not in inputs or inputs["cv"] is None else 0.0
+    cv = _coerce_cv_block(inputs.get("cv"), block_size, default=default_cv) + bias
+    if curve == "exp":
+        cv = np.sign(cv) * (cv * cv)
+    return (audio * (cv * gain)[np.newaxis, :]).astype(np.float32)
+
+
+def _wavefolder_processor(
+    inputs: Mapping[str, Any],
+    block_size: int,
+    pos: int,
+    sr: int,
+    params: Mapping[str, Any],
+) -> np.ndarray:
+    """West-Coast sinusoidal wavefolder with symmetry and CV drive modulation."""
+    del pos, sr
+    audio = _coerce_stereo_block(inputs.get("in"), block_size)
+    drive = float(max(0.5, float(params.get("drive", 2.5))))
+    symmetry = float(params.get("symmetry", 0.0))
+    mix = float(np.clip(float(params.get("mix", 1.0)), 0.0, 1.0))
+    cv_depth = float(params.get("drive_cv_depth", 2.0))
+    drive_arr = np.full(block_size, drive, dtype=np.float32)
+    if "cv" in inputs and inputs["cv"] is not None:
+        cv = _coerce_cv_block(inputs.get("cv"), block_size, default=0.0)
+        drive_arr = np.maximum(0.5, drive_arr + cv * cv_depth)
+    folded = np.sin(drive_arr[np.newaxis, :] * (audio + symmetry))
+    return ((1.0 - mix) * audio + mix * folded).astype(np.float32)
+
+
+def _mixer_audio_processor(
+    inputs: Mapping[str, Any],
+    block_size: int,
+    pos: int,
+    sr: int,
+    params: Mapping[str, Any],
+) -> np.ndarray:
+    """Multi-input stereo audio mixer (ports: in, a, b, c, d)."""
+    del pos, sr
+    acc = np.zeros((2, block_size), dtype=np.float32)
+    port_gains = (
+        ("in", float(params.get("gain_in", 1.0))),
+        ("a", float(params.get("gain_a", 1.0))),
+        ("b", float(params.get("gain_b", 1.0))),
+        ("c", float(params.get("gain_c", 1.0))),
+        ("d", float(params.get("gain_d", 1.0))),
+    )
+    for port, g in port_gains:
+        if port in inputs and inputs[port] is not None:
+            acc += _coerce_stereo_block(inputs[port], block_size) * np.float32(g)
+    acc *= np.float32(float(params.get("master_gain", 1.0)))
+    if bool(params.get("soft_clip", False)):
+        acc = np.tanh(acc).astype(np.float32)
+    return acc
+
+
+def _pan_stereo_processor(
+    inputs: Mapping[str, Any],
+    block_size: int,
+    pos: int,
+    sr: int,
+    params: Mapping[str, Any],
+) -> np.ndarray:
+    """Constant-power stereo panner with CV pan modulation."""
+    del pos, sr
+    audio = _coerce_stereo_block(inputs.get("in"), block_size)
+    base_pan = float(params.get("pan", 0.0))
+    cv_depth = float(params.get("pan_cv_depth", 1.0))
+    pan_arr = np.full(block_size, base_pan, dtype=np.float32)
+    if "pan" in inputs and inputs["pan"] is not None:
+        pan_arr = (
+            pan_arr + _coerce_cv_block(inputs.get("pan"), block_size, 0.0) * cv_depth
+        )
+    pan_arr = np.clip(pan_arr, -1.0, 1.0)
+    angle = (pan_arr + 1.0) * (0.25 * math.pi)
+    g_l = np.cos(angle).astype(np.float32)
+    g_r = np.sin(angle).astype(np.float32)
+    return np.vstack([audio[0] * g_l, audio[1] * g_r])
+
+
+def _delay_line_processor(
+    inputs: Mapping[str, Any],
+    block_size: int,
+    pos: int,
+    sr: int,
+    params: Mapping[str, Any],
+) -> np.ndarray:
+    """Stereo feedback delay line with damping and dry/wet mix."""
+    audio = _coerce_stereo_block(inputs.get("in"), block_size).astype(np.float64)
+    delay_ms = float(np.clip(float(params.get("delay_ms", 180.0)), 1.0, 2000.0))
+    feedback = float(np.clip(float(params.get("feedback", 0.35)), 0.0, 0.95))
+    mix = float(np.clip(float(params.get("mix", 0.25)), 0.0, 1.0))
+    damping = float(np.clip(float(params.get("damping", 0.2)), 0.0, 0.95))
+    max_delay_ms = max(delay_ms + 10.0, float(params.get("max_delay_ms", 2000.0)))
+
+    buf_len = max(64, round(max_delay_ms * 0.001 * float(sr)) + 2)
+    state = _get_dsp_state(params, pos)
+    ring = state.get("ring")
+    if ring is None or ring.shape[1] != buf_len:
+        ring = np.zeros((2, buf_len), dtype=np.float64)
+        state["ring"] = ring
+        state["wp"] = 0
+        state["lp"] = np.zeros(2, dtype=np.float64)
+
+    wp = int(state["wp"])
+    lp = state["lp"]
+    d_samps = max(1, min(buf_len - 1, round(delay_ms * 0.001 * float(sr))))
+    out = np.empty_like(audio)
+    for i in range(block_size):
+        rp = (wp - d_samps) % buf_len
+        for ch in range(2):
+            delayed = float(ring[ch, rp])
+            lp[ch] = (1.0 - damping) * delayed + damping * float(lp[ch])
+            x = float(audio[ch, i])
+            ring[ch, wp] = x + feedback * float(lp[ch])
+            out[ch, i] = (1.0 - mix) * x + mix * delayed
+        wp = (wp + 1) % buf_len
+    state["wp"] = wp
+    return out.astype(np.float32)
+
+
+def _midi_to_cv_processor(
+    inputs: Mapping[str, Any],
+    block_size: int,
+    pos: int,
+    sr: int,
+    params: Mapping[str, Any],
+) -> np.ndarray:
+    """Convert MIDI voice parameters or NoteEvents to pitch (V/oct), gate, or velocity CV."""
+    del inputs
+    output = str(params.get("output", "pitch")).strip().lower()
+    base_midi = float(params.get("base_midi", 60.0))
+    pitch = float(params.get("pitch", base_midi))
+    velocity = float(np.clip(float(params.get("velocity", 100.0)) / 127.0, 0.0, 1.0))
+    gate_start = int(params.get("gate_start", 0))
+    gate_end = int(params.get("gate_end", pos + block_size))
+    del sr
+    if output == "gate":
+        idx = np.arange(pos, pos + block_size, dtype=np.int64)
+        return np.where((idx >= gate_start) & (idx < gate_end), 1.0, 0.0).astype(
+            np.float32
+        )
+    if output == "velocity":
+        return np.full(block_size, velocity, dtype=np.float32)
+    return np.full(block_size, (pitch - base_midi) / 12.0, dtype=np.float32)
+
+
+register_modular_processor("osc_polyblep", _osc_polyblep_processor)
+register_modular_processor("noise_gen", _noise_gen_processor)
+register_modular_processor("svf_filter", _svf_filter_processor)
+register_modular_processor("biquad_filter", _biquad_filter_processor)
+register_modular_processor("vca", _vca_processor)
+register_modular_processor("wavefolder", _wavefolder_processor)
+register_modular_processor("mixer_audio", _mixer_audio_processor)
+register_modular_processor("pan_stereo", _pan_stereo_processor)
+register_modular_processor("delay_line", _delay_line_processor)
+register_modular_processor("midi_to_cv", _midi_to_cv_processor)
 
 
 @dataclass
@@ -1223,6 +1763,62 @@ class ModularCable:
             )
 
 
+def _feedback_stabilizer_1d_kernel(
+    arr: np.ndarray,
+    r: float,
+    ceiling: float,
+    x_prev: float,
+    y_prev: float,
+) -> tuple[np.ndarray, float, float]:
+    n = arr.shape[0]
+    out = np.empty(n, dtype=np.float32)
+    inv_ceil = 1.0 / ceiling
+    xp = x_prev
+    yp = y_prev
+    for i in range(n):
+        x = float(arr[i])
+        y = x - xp + r * yp
+        xp = x
+        yp = y
+        out[i] = math.tanh(y * inv_ceil) * ceiling
+    return out, xp, yp
+
+
+def _feedback_stabilizer_2d_kernel(
+    arr: np.ndarray,
+    r: float,
+    ceiling: float,
+    x_prev: np.ndarray,
+    y_prev: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    ch = arr.shape[0]
+    n = arr.shape[1]
+    out = np.empty((ch, n), dtype=np.float32)
+    xp_out = np.empty(ch, dtype=np.float64)
+    yp_out = np.empty(ch, dtype=np.float64)
+    inv_ceil = 1.0 / ceiling
+    for c in range(ch):
+        xp = float(x_prev[c])
+        yp = float(y_prev[c])
+        for i in range(n):
+            x = float(arr[c, i])
+            y = x - xp + r * yp
+            xp = x
+            yp = y
+            out[c, i] = math.tanh(y * inv_ceil) * ceiling
+        xp_out[c] = xp
+        yp_out[c] = yp
+    return out, xp_out, yp_out
+
+
+def _ensure_finite_f32(arr: np.ndarray) -> np.ndarray:
+    """Return float32 array, skipping nan_to_num copy when all samples are finite."""
+    a = np.asarray(arr, dtype=np.float32)
+    if not np.all(np.isfinite(a)):
+        return np.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0)
+    return a
+
+
 class _FeedbackStabilizer:
     """1-pole DC-blocker + soft tanh limiter for feedback-loop cables."""
 
@@ -1233,37 +1829,45 @@ class _FeedbackStabilizer:
         self._y_prev: np.ndarray | None = None
 
     def process(self, sig: np.ndarray) -> np.ndarray:
-        from scipy.signal import lfilter
+        from vibewhl.core.dsp import _get_jit_kernel
 
-        arr = np.nan_to_num(
-            np.asarray(sig, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0
-        )
+        arr = np.asarray(sig, dtype=np.float64)
         if arr.size == 0:
             return arr.astype(np.float32)
-
-        b = np.array([1.0, -1.0], dtype=np.float64)
-        a = np.array([1.0, -self.r], dtype=np.float64)
-        inv_ceil = 1.0 / self.ceiling
+        if not np.all(np.isfinite(arr)):
+            arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
 
         if arr.ndim == 1:
             x_prev = 0.0 if self._x_prev is None else float(self._x_prev[0])
             y_prev = 0.0 if self._y_prev is None else float(self._y_prev[0])
-            zi = np.array([self.r * y_prev - x_prev], dtype=np.float64)
-            y, _ = lfilter(b, a, arr, zi=zi)
-            self._x_prev = np.array([float(arr[-1])], dtype=np.float64)
-            self._y_prev = np.array([float(y[-1])], dtype=np.float64)
-            return (np.tanh(y * inv_ceil) * self.ceiling).astype(np.float32)
+            kernel_1d = _get_jit_kernel(_feedback_stabilizer_1d_kernel)
+            out, xp, yp = kernel_1d(
+                np.ascontiguousarray(arr, dtype=np.float64),
+                self.r,
+                self.ceiling,
+                x_prev,
+                y_prev,
+            )
+            self._x_prev = np.array([float(xp)], dtype=np.float64)
+            self._y_prev = np.array([float(yp)], dtype=np.float64)
+            return np.asarray(out, dtype=np.float32)
 
         ch, _n = arr.shape
         if self._x_prev is None or self._x_prev.size != ch:
             self._x_prev = np.zeros(ch, dtype=np.float64)
             self._y_prev = np.zeros(ch, dtype=np.float64)
         assert self._y_prev is not None
-        zi = (self.r * self._y_prev - self._x_prev)[:, np.newaxis]
-        y, _ = lfilter(b, a, arr, axis=1, zi=zi)
-        self._x_prev = arr[:, -1].copy()
-        self._y_prev = y[:, -1].copy()
-        return (np.tanh(y * inv_ceil) * self.ceiling).astype(np.float32)
+        kernel_2d = _get_jit_kernel(_feedback_stabilizer_2d_kernel)
+        out, xp_arr, yp_arr = kernel_2d(
+            np.ascontiguousarray(arr, dtype=np.float64),
+            self.r,
+            self.ceiling,
+            self._x_prev,
+            self._y_prev,
+        )
+        self._x_prev = np.asarray(xp_arr, dtype=np.float64)
+        self._y_prev = np.asarray(yp_arr, dtype=np.float64)
+        return np.asarray(out, dtype=np.float32)
 
 
 class AquanodeModularPatch:
@@ -1448,19 +2052,32 @@ class AquanodeModularPatch:
         stabilizers: dict[int, _FeedbackStabilizer] = {
             idx: _FeedbackStabilizer() for idx in feedback_indices
         }
+        # Per-render compiled CV block session: instantiate each cv_block once per process() call
+        compiled_cv_blocks: dict[str, Any] = {}
+        for nid in order:
+            node = self._nodes[nid]
+            if node.processor is _cv_block_node_processor:
+                block_data = node.params.get("block")
+                if isinstance(block_data, Mapping):
+                    compiled_cv_blocks[nid] = _deserialize_local_cv(block_data)
+
         prev_block: dict[str, Any] = {}
-        full_audio_cv: dict[str, list[np.ndarray]] = {
-            nid: [] for nid in order if self._nodes[nid].signal_kind in ("audio", "cv")
-        }
-        midi_outputs: dict[str, list[NoteEvent]] = {
-            nid: [] for nid in order if self._nodes[nid].signal_kind == "midi"
-        }
+        outputs: dict[str, Any] = {}
+        for nid in order:
+            kind = self._nodes[nid].signal_kind
+            if kind == "audio":
+                outputs[nid] = np.empty((2, total), dtype=np.float32)
+            elif kind == "cv":
+                outputs[nid] = np.empty(total, dtype=np.float32)
+            else:
+                outputs[nid] = []
 
         base_midi = list(midi_notes or ())
         bs = self.block_size
         pos = 0
         while pos < total:
             cur_bs = min(bs, total - pos)
+            end_pos = pos + cur_bs
             cur_block: dict[str, Any] = {}
             for nid in order:
                 node = self._nodes[nid]
@@ -1515,49 +2132,38 @@ class AquanodeModularPatch:
                 if node.signal_kind == "midi" and "in" not in inputs:
                     inputs["in"] = base_midi
 
-                res = node.processor(
-                    inputs,
-                    cur_bs,
-                    pos,
-                    self.sample_rate,
-                    node.params,
-                )
-                if node.signal_kind == "audio":
-                    arr = np.nan_to_num(
-                        np.asarray(res, dtype=np.float32),
-                        nan=0.0,
-                        posinf=0.0,
-                        neginf=0.0,
+                compiled_blk = compiled_cv_blocks.get(nid)
+                if compiled_blk is not None:
+                    res = _eval_cv_block_instance(compiled_blk, inputs, cur_bs, pos)
+                else:
+                    res = node.processor(
+                        inputs,
+                        cur_bs,
+                        pos,
+                        self.sample_rate,
+                        node.params,
                     )
+                if node.signal_kind == "audio":
+                    arr = _ensure_finite_f32(res)
                     if arr.ndim == 1:
                         arr = np.vstack([arr, arr])
-                    cur_block[nid] = arr[:, :cur_bs]
-                    full_audio_cv[nid].append(cur_block[nid])
+                    blk_view = arr[:, :cur_bs]
+                    outputs[nid][:, pos:end_pos] = blk_view
+                    cur_block[nid] = outputs[nid][:, pos:end_pos]
                 elif node.signal_kind == "cv":
-                    arr = np.nan_to_num(
-                        np.asarray(res, dtype=np.float32).reshape(-1),
-                        nan=0.0,
-                        posinf=0.0,
-                        neginf=0.0,
+                    arr = _ensure_finite_f32(
+                        np.asarray(res, dtype=np.float32).reshape(-1)
                     )
-                    cur_block[nid] = arr[:cur_bs]
-                    full_audio_cv[nid].append(cur_block[nid])
+                    blk_view = arr[:cur_bs]
+                    outputs[nid][pos:end_pos] = blk_view
+                    cur_block[nid] = outputs[nid][pos:end_pos]
                 else:
                     cur_block[nid] = list(res) if res is not None else []
                     if pos == 0:
-                        midi_outputs[nid] = list(cur_block[nid])
+                        outputs[nid] = list(cur_block[nid])
             prev_block = cur_block
-            pos += cur_bs
+            pos = end_pos
 
-        outputs: dict[str, Any] = {}
-        for nid in order:
-            kind = self._nodes[nid].signal_kind
-            if kind == "audio":
-                outputs[nid] = np.concatenate(full_audio_cv[nid], axis=1)
-            elif kind == "cv":
-                outputs[nid] = np.concatenate(full_audio_cv[nid], axis=0)
-            else:
-                outputs[nid] = midi_outputs[nid]
         return outputs
 
     def render(

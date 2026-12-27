@@ -1387,6 +1387,21 @@ def import_rpp(
             pan_automation=pan_env,
         )
         bus_obj.is_aux = not is_folder[idx]
+        if is_folder[idx]:
+            from vibewhl.assembly._session_models import FolderTrack
+
+            session.folders[bname] = FolderTrack(
+                name=bname,
+                kind="summing",
+                parent=parent_folder_name[idx]
+                if parent_folder_name[idx] in session.folders
+                else None,
+                bus=bname,
+                gain_db=fader_db,
+                pan=pan,
+                muted=mute,
+                solo=solo,
+            )
         report.add_converted(f"bus:{bname}")
 
     # Create Tracks & parse items

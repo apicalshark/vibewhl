@@ -48,6 +48,7 @@ from vibewhl.core._rack_primitives import (
 from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.errors import ParameterValidationError, TypeValidationError
 from vibewhl.core.midi_fx import MidiFXChain
+from vibewhl.core.midi_fx_rack import MidiFXRack
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments.protocol import (
     ExpressiveInstrumentMixin,
@@ -84,7 +85,7 @@ class RackLayer:
     key_fade: tuple[float, float] = (0.0, 0.0)
     velocity_fade: tuple[float, float] = (0.0, 0.0)
     selector_fade: tuple[float, float] = (0.0, 0.0)
-    midi_fx: MidiFXChain | None = None
+    midi_fx: MidiFXChain | MidiFXRack | None = None
     fx: FXChain | None = None
     gain_db: float = 0.0
     pan: float = 0.0
@@ -115,8 +116,8 @@ class RackLayer:
             key_fade: tuple[float, float] | float = (0.0, 0.0),
             velocity_fade: tuple[float, float] | float = (0.0, 0.0),
             selector_fade: tuple[float, float] | float = (0.0, 0.0),
-            midi_fx: MidiFXChain | None = None,
-            fx: FXChain | None = None,
+            midi_fx: MidiFXChain | MidiFXRack | None = None,
+            fx: Any | None = None,
             gain_db: float = 0.0,
             pan: float = 0.0,
             mute: bool = False,
@@ -142,16 +143,21 @@ class RackLayer:
         self.key_fade = _normalize_fade_margin(self.key_fade, "key_fade")
         self.velocity_fade = _normalize_fade_margin(self.velocity_fade, "velocity_fade")
         self.selector_fade = _normalize_fade_margin(self.selector_fade, "selector_fade")
-        if self.midi_fx is not None and not isinstance(self.midi_fx, MidiFXChain):
+        if self.midi_fx is not None and not isinstance(
+            self.midi_fx, (MidiFXChain, MidiFXRack)
+        ):
             raise TypeValidationError(
-                f"RackLayer.midi_fx must be a MidiFXChain or None, got {type(self.midi_fx).__name__}"
+                f"RackLayer.midi_fx must be a MidiFXChain, MidiFXRack, or None, got {type(self.midi_fx).__name__}"
             )
         if self.fx is not None:
             from vibewhl.fx.chain import FXChain
+            from vibewhl.fx.effect_rack import AudioEffectRack
 
-            if not isinstance(self.fx, FXChain):
+            if isinstance(self.fx, AudioEffectRack):
+                self.fx = FXChain().effect_rack(self.fx)
+            elif not isinstance(self.fx, FXChain):
                 raise TypeValidationError(
-                    f"RackLayer.fx must be an FXChain or None, got {type(self.fx).__name__}"
+                    f"RackLayer.fx must be an FXChain, AudioEffectRack, or None, got {type(self.fx).__name__}"
                 )
         self.gain_db = float(self.gain_db)
         if not math.isfinite(self.gain_db):
@@ -194,6 +200,8 @@ def _render_child_instrument(
     duration_seconds: float,
     cc_events: list[CCEvent] | None,
     pitch_bends: list[PitchBendEvent] | None,
+    aftertouch_events: Sequence[Any] | None = None,
+    polytouch_events: Sequence[Any] | None = None,
     tuning: Any | None,
     param_automation: dict[str, np.ndarray] | None,
 ) -> AudioBuffer:
@@ -214,12 +222,33 @@ def _render_child_instrument(
         kwargs["cc_events"] = list(cc_events)
     if pitch_bends and ("pitch_bends" in params or accepts_any):
         kwargs["pitch_bends"] = list(pitch_bends)
+    eff_notes = notes
+    unhandled_at: Sequence[Any] | None = None
+    unhandled_poly: Sequence[Any] | None = None
+    if aftertouch_events:
+        if "aftertouch_events" in params or accepts_any:
+            kwargs["aftertouch_events"] = list(aftertouch_events)
+        else:
+            unhandled_at = aftertouch_events
+    if polytouch_events:
+        if "polytouch_events" in params or accepts_any:
+            kwargs["polytouch_events"] = list(polytouch_events)
+        else:
+            unhandled_poly = polytouch_events
+    if unhandled_at or unhandled_poly:
+        from vibewhl.core.playlist import project_aftertouch_to_notes
+
+        eff_notes = project_aftertouch_to_notes(
+            eff_notes,
+            aftertouch_events=unhandled_at,
+            polytouch_events=unhandled_poly,
+        )
     if tuning is not None and ("tuning" in params or accepts_any):
         kwargs["tuning"] = tuning
     if param_automation and ("param_automation" in params or accepts_any):
         kwargs["param_automation"] = dict(param_automation)
 
-    buf = render_fn(notes, **kwargs)
+    buf = render_fn(eff_notes, **kwargs)
     if not isinstance(buf, AudioBuffer):
         raise TypeValidationError(
             f"{type(instrument).__name__}.render() returned {type(buf).__name__}, expected AudioBuffer"
@@ -747,6 +776,8 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         default_bus: str = "master",
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        aftertouch_events: Sequence[Any] | None = None,
+        polytouch_events: Sequence[Any] | None = None,
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> dict[str, AudioBuffer]:
@@ -998,6 +1029,8 @@ class InstrumentRack(ExpressiveInstrumentMixin):
                     duration_seconds=total_sec,
                     cc_events=group_cc,
                     pitch_bends=group_bends,
+                    aftertouch_events=aftertouch_events,
+                    polytouch_events=polytouch_events,
                     tuning=tuning,
                     param_automation=inst_auto,
                 ).pad_or_trim(total_samples)
@@ -1080,6 +1113,8 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         tail_seconds: float = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        aftertouch_events: Sequence[Any] | None = None,
+        polytouch_events: Sequence[Any] | None = None,
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
@@ -1093,6 +1128,8 @@ class InstrumentRack(ExpressiveInstrumentMixin):
             collect_stems=False,
             cc_events=cc_events,
             pitch_bends=pitch_bends,
+            aftertouch_events=aftertouch_events,
+            polytouch_events=polytouch_events,
             tuning=tuning,
             param_automation=param_automation,
         )["mix"]
@@ -1108,6 +1145,8 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         default_bus: str = "master",
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        aftertouch_events: Sequence[Any] | None = None,
+        polytouch_events: Sequence[Any] | None = None,
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> dict[str, AudioBuffer]:
@@ -1122,6 +1161,8 @@ class InstrumentRack(ExpressiveInstrumentMixin):
             default_bus=default_bus,
             cc_events=cc_events,
             pitch_bends=pitch_bends,
+            aftertouch_events=aftertouch_events,
+            polytouch_events=polytouch_events,
             tuning=tuning,
             param_automation=param_automation,
         )
@@ -1186,12 +1227,17 @@ class InstrumentRack(ExpressiveInstrumentMixin):
                     selector_fade=layer.selector_fade,
                     midi_fx=(
                         _midi_fx_chain_to_specs(layer.midi_fx)
-                        if layer.midi_fx is not None
+                        if isinstance(layer.midi_fx, MidiFXChain)
                         else []
                     ),
                     midi_fx_seed=int(layer.midi_fx.seed)
-                    if layer.midi_fx is not None
+                    if isinstance(layer.midi_fx, MidiFXChain)
                     else 0,
+                    midi_fx_rack=(
+                        layer.midi_fx.to_preset(name=f"{layer.name}_midi_fx_rack")
+                        if isinstance(layer.midi_fx, MidiFXRack)
+                        else None
+                    ),
                     effects=fx_chain_to_specs(layer.fx) if layer.fx is not None else [],
                     gain_db=layer.gain_db,
                     pan=layer.pan,
@@ -1265,13 +1311,15 @@ class InstrumentRack(ExpressiveInstrumentMixin):
                 allowed_root=allowed_root,
                 allow_ffmpeg=allow_ffmpeg,
             )
-            layer_midi_fx = (
-                _build_midi_fx_chain_from_specs(
+            layer_midi_fx: MidiFXChain | MidiFXRack | None
+            if lspec.midi_fx_rack is not None:
+                layer_midi_fx = MidiFXRack.from_preset(lspec.midi_fx_rack)
+            elif lspec.midi_fx:
+                layer_midi_fx = _build_midi_fx_chain_from_specs(
                     lspec.midi_fx, preset.name, seed=lspec.midi_fx_seed
                 )
-                if lspec.midi_fx
-                else None
-            )
+            else:
+                layer_midi_fx = None
             layer_fx = (
                 build_fx_chain_from_preset(
                     Preset(name=preset.name, kind="fx_chain", effects=lspec.effects)

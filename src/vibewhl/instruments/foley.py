@@ -14,7 +14,7 @@ import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import _rbj_section_coeffs, _timevarying_biquad_run
-from vibewhl.core.errors import ParameterValidationError
+from vibewhl.core.errors import ParameterValidationError, VibewhlDeprecationWarning
 from vibewhl.fx.reverb import convolve_reverb
 from vibewhl.instruments.drum_kit import synth_cymbal
 
@@ -49,16 +49,25 @@ def _fade_edges(
     return out
 
 
+_HOP_UNSET: Any = object()
+
+
 def _sweep_bandpass_noise(
     noise: np.ndarray,
     f_start: float,
     f_end: float,
     *,
     q: float = 2.0,
-    hop: int = 512,
+    hop: int | None = _HOP_UNSET,
 ) -> np.ndarray:
     """Click-free continuous per-sample RBJ biquad sweeping bandpass filter on stereo (2, N) noise."""
-    _ = hop
+    if hop is not _HOP_UNSET:
+        warnings.warn(
+            "_sweep_bandpass_noise() argument 'hop' is deprecated and ignored "
+            "(coefficients are evaluated per-sample); omit 'hop'.",
+            VibewhlDeprecationWarning,
+            stacklevel=2,
+        )
     n = noise.shape[1]
     if n == 0:
         return np.empty((2, 0), dtype=np.float64)
@@ -113,7 +122,7 @@ def metal_friction_riser(
     acc = np.zeros((2, n), dtype=np.float64)
     src = np.vstack([raw_l * chatter, raw_r * chatter])
     for f0, f1, q_val, weight in modes:
-        acc += _sweep_bandpass_noise(src, f0, f1, q=q_val, hop=256) * weight
+        acc += _sweep_bandpass_noise(src, f0, f1, q=q_val) * weight
 
     # Subtle warm bowed metallic body (360 -> 880 Hz, zero piercing upper partials)
     f_body = 360.0 * np.power(2.45, ramp**1.2)
@@ -143,7 +152,7 @@ def white_noise_riser(
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     rng = np.random.default_rng(seed)
     nz = rng.uniform(-1.0, 1.0, size=(2, n))
-    swept = _sweep_bandpass_noise(nz, f_start, f_end, q=q, hop=512)
+    swept = _sweep_bandpass_noise(nz, f_start, f_end, q=q)
     sos_lp = signal.butter(2, 6800.0, btype="lowpass", fs=SAMPLE_RATE, output="sos")
     swept = signal.sosfilt(sos_lp, swept, axis=1)
     ramp = np.linspace(0.0, 1.0, n, dtype=np.float64)
@@ -166,7 +175,7 @@ def white_noise_downlifter(
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     rng = np.random.default_rng(seed)
     nz = rng.uniform(-1.0, 1.0, size=(2, n))
-    swept = _sweep_bandpass_noise(nz, f_start, f_end, q=q, hop=512)
+    swept = _sweep_bandpass_noise(nz, f_start, f_end, q=q)
     sos_lp = signal.butter(2, 6800.0, btype="lowpass", fs=SAMPLE_RATE, output="sos")
     swept = signal.sosfilt(sos_lp, swept, axis=1)
     ramp = np.linspace(0.0, 1.0, n, dtype=np.float64)
@@ -698,7 +707,7 @@ def _resolve_foley_duration(
     warnings.warn(
         f"{func_name}(duration=...) is deprecated and will be removed in v0.4.0; "
         "use duration_seconds=... instead.",
-        DeprecationWarning,
+        VibewhlDeprecationWarning,
         stacklevel=3,
     )
     if duration_seconds is not _UNSET_DURATION and float(duration_seconds) != float(

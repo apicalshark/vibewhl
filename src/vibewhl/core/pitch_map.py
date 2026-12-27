@@ -12,7 +12,7 @@ import bisect
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from scipy import fft as sp_fft
@@ -38,6 +38,7 @@ class PitchNote:
     duration_scale: float = 1.0
     confidence: float = 1.0
     muted: bool = False
+    voice_id: int = 0
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.start_sec) or self.start_sec < 0.0:
@@ -75,6 +76,7 @@ class PitchNote:
             "duration_scale": round(float(self.duration_scale), 4),
             "confidence": round(float(self.confidence), 4),
             "muted": bool(self.muted),
+            "voice_id": int(self.voice_id),
         }
 
     @classmethod
@@ -92,6 +94,7 @@ class PitchNote:
             duration_scale=float(data.get("duration_scale", 1.0)),
             confidence=float(data.get("confidence", 1.0)),
             muted=bool(data.get("muted", False)),
+            voice_id=int(data.get("voice_id", 0)),
         )
 
 
@@ -224,12 +227,213 @@ def _estimate_chunk_f0_autocorr(
     return hz_out, conf_out
 
 
+def _analyze_polyphonic_harmonic_comb(
+    mono: np.ndarray,
+    sr: int,
+    *,
+    fmin_hz: float,
+    fmax_hz: float,
+    min_note_sec: float,
+    pitch_change_semitones: float,
+    rms_thresh: float,
+    max_polyphony: int,
+) -> list[PitchNote]:
+    """Iterative harmonic-comb multi-F0 tracker returning polyphonic PitchNote list."""
+    from scipy import signal
+
+    n = len(mono)
+    n_fft = 4096
+    hop = 512
+    _freqs, times, zxx = signal.stft(
+        mono.astype(np.float64, copy=False),
+        fs=sr,
+        window="hann",
+        nperseg=n_fft,
+        noverlap=n_fft - hop,
+        boundary="zeros",
+        padded=True,
+    )
+    mag = np.abs(zxx)  # (F, T)
+    n_bins, n_frames = mag.shape
+    if n_frames == 0:
+        return []
+
+    df = float(sr) / float(n_fft)
+    midi_lo = max(21, math.floor(69.0 + 12.0 * math.log2(max(20.0, fmin_hz) / 440.0)))
+    midi_hi = min(
+        108, math.ceil(69.0 + 12.0 * math.log2(max(fmin_hz + 1.0, fmax_hz) / 440.0))
+    )
+    if midi_hi < midi_lo:
+        return []
+
+    cand_midis = np.arange(midi_lo, midi_hi + 1, dtype=np.float64)
+    cand_hz = 440.0 * (2.0 ** ((cand_midis - 69.0) / 12.0))
+    n_cand = len(cand_midis)
+    n_harm = 8
+    harm_weights = np.array(
+        [1.0 / (h**0.7) for h in range(1, n_harm + 1)], dtype=np.float64
+    )
+
+    comb = np.zeros((n_cand, n_bins), dtype=np.float64)
+    fund_bins = np.zeros(n_cand, dtype=np.int32)
+    nyq = 0.5 * float(sr)
+    for ci, f0 in enumerate(cand_hz):
+        fund_bins[ci] = min(n_bins - 1, max(1, round(f0 / df)))
+        w_sum = 0.0
+        for h_idx in range(n_harm):
+            h = h_idx + 1
+            fh = f0 * h
+            if fh >= nyq * 0.95:
+                break
+            b_center = fh / df
+            sigma = max(0.85, 0.015 * fh / df)
+            b0 = max(1, math.floor(b_center - 3.0 * sigma))
+            b1 = min(n_bins - 1, math.ceil(b_center + 3.0 * sigma))
+            bins_slice = np.arange(b0, b1 + 1, dtype=np.float64)
+            lobe = np.exp(-0.5 * ((bins_slice - b_center) / sigma) ** 2)
+            comb[ci, b0 : b1 + 1] = np.maximum(
+                comb[ci, b0 : b1 + 1], harm_weights[h_idx] * lobe
+            )
+            w_sum += harm_weights[h_idx]
+        if w_sum > 0.0:
+            comb[ci] /= w_sum
+
+    # Compute per-frame RMS to skip silent frames
+    frame_dets: list[list[tuple[float, float]]] = []
+    max_voices = max(1, int(max_polyphony))
+    for t_idx in range(n_frames):
+        col = mag[:, t_idx]
+        frame_rms = float(np.sqrt(np.mean(col * col))) / math.sqrt(float(n_fft))
+        if frame_rms < rms_thresh * 0.25 or float(np.max(col)) <= 1e-8:
+            frame_dets.append([])
+            continue
+        res = col.copy()
+        dets: list[tuple[float, float]] = []
+        first_score = 0.0
+        for _ in range(max_voices):
+            scores = comb @ res
+            best_ci = int(np.argmax(scores))
+            best_score = float(scores[best_ci])
+            if best_score <= 1e-6:
+                break
+            if not dets:
+                first_score = best_score
+            elif best_score < first_score * 0.18:
+                break
+            # Verify fundamental has non-negligible energy to reject phantom subharmonics
+            fb = int(fund_bins[best_ci])
+            f_lo = max(1, fb - 2)
+            f_hi = min(n_bins, fb + 3)
+            fund_peak = float(np.max(res[f_lo:f_hi]))
+            if fund_peak < best_score * 0.15:
+                # Suppress candidate and continue
+                res[f_lo:f_hi] *= 0.2
+                continue
+            cand_m = float(cand_midis[best_ci])
+            # Reject near-duplicate within 0.9 semitones of already selected pitch in this frame
+            if any(abs(cand_m - prev_m) < 0.9 for prev_m, _ in dets):
+                break
+            conf = float(min(1.0, best_score / max(first_score, 1e-9)))
+            dets.append((cand_m, conf))
+            # Iterative harmonic cancellation on residual magnitude
+            f0 = float(cand_hz[best_ci])
+            for h in range(1, n_harm + 1):
+                fh = f0 * h
+                if fh >= nyq * 0.95:
+                    break
+                bc = fh / df
+                sig = max(1.0, 0.018 * fh / df)
+                b0 = max(1, math.floor(bc - 2.5 * sig))
+                b1 = min(n_bins - 1, math.ceil(bc + 2.5 * sig))
+                lobe = np.exp(
+                    -0.5 * ((np.arange(b0, b1 + 1, dtype=np.float64) - bc) / sig) ** 2
+                )
+                res[b0 : b1 + 1] *= np.maximum(0.0, 1.0 - lobe)
+        frame_dets.append(dets)
+
+    # Track active polyphonic voices across frames
+    # Active track: [voice_id, start_frame, last_frame, midi_list, conf_sum, conf_cnt]
+    active_tracks: list[list[Any]] = []
+    finished: list[list[Any]] = []
+    next_voice_id = 0
+    pitch_tol = max(0.5, float(pitch_change_semitones))
+
+    for t_idx, dets in enumerate(frame_dets):
+        used_tracks: set[int] = set()
+        used_dets: set[int] = set()
+        # Greedy nearest-pitch assignment
+        pairs: list[tuple[float, int, int]] = []
+        for ti, trk in enumerate(active_tracks):
+            cur_med = float(np.median(trk[3]))
+            for di, (m_val, _) in enumerate(dets):
+                dist = abs(m_val - cur_med)
+                if dist <= pitch_tol:
+                    pairs.append((dist, ti, di))
+        pairs.sort(key=lambda p: p[0])
+        for _, ti, di in pairs:
+            if ti in used_tracks or di in used_dets:
+                continue
+            used_tracks.add(ti)
+            used_dets.add(di)
+            m_val, c_val = dets[di]
+            active_tracks[ti][2] = t_idx
+            active_tracks[ti][3].append(m_val)
+            active_tracks[ti][4] += c_val
+            active_tracks[ti][5] += 1
+
+        # Retire unmatched tracks that have been silent for > 1 frame
+        still_active: list[list[Any]] = []
+        for ti, trk in enumerate(active_tracks):
+            if ti in used_tracks or (t_idx - int(trk[2])) <= 1:
+                still_active.append(trk)
+            else:
+                finished.append(trk)
+        active_tracks = still_active
+
+        # Spawn new tracks for unmatched detections
+        for di, (m_val, c_val) in enumerate(dets):
+            if di in used_dets:
+                continue
+            active_tracks.append([next_voice_id, t_idx, t_idx, [m_val], c_val, 1])
+            next_voice_id += 1
+
+    finished.extend(active_tracks)
+
+    notes: list[PitchNote] = []
+    total_sec = float(n) / float(sr)
+    for trk in finished:
+        vid, f0_i, f1_i, m_list, c_sum, c_cnt = trk
+        t0 = max(0.0, float(times[f0_i]) - 0.5 * hop / float(sr))
+        t1 = min(total_sec, float(times[f1_i]) + 0.5 * hop / float(sr))
+        if t1 - t0 >= float(min_note_sec):
+            notes.append(
+                PitchNote(
+                    start_sec=round(t0, 6),
+                    end_sec=round(t1, 6),
+                    detected_midi=round(float(np.median(m_list)), 4),
+                    confidence=round(float(c_sum) / max(1, int(c_cnt)), 4),
+                    voice_id=int(vid),
+                )
+            )
+    notes.sort(key=lambda pn: (pn.start_sec, pn.detected_midi, pn.voice_id))
+    return notes
+
+
 @dataclass
 class AudioPitchMap:
-    """Non-destructive monophonic pitch-map attached to an :class:`AudioClip`."""
+    """Non-destructive monophonic or polyphonic pitch-map attached to an :class:`AudioClip`."""
 
     notes: list[PitchNote] = field(default_factory=list)
     sample_rate: int = SAMPLE_RATE
+    mode: Literal["monophonic", "polyphonic"] = "monophonic"
+
+    def __post_init__(self) -> None:
+        m = str(self.mode).strip().lower()
+        if m not in ("monophonic", "polyphonic"):
+            raise ParameterValidationError(
+                f"AudioPitchMap.mode must be 'monophonic' or 'polyphonic', got {self.mode!r}"
+            )
+        self.mode = m  # type: ignore[assignment]
 
     @classmethod
     def analyze(
@@ -241,24 +445,45 @@ class AudioPitchMap:
         min_note_sec: float = 0.05,
         pitch_change_semitones: float = 0.75,
         rms_threshold_db: float = -45.0,
+        mode: Literal["monophonic", "polyphonic"] = "monophonic",
+        max_polyphony: int = 6,
     ) -> AudioPitchMap:
-        """Segment monophonic ``buf`` into editable :class:`PitchNote` blobs."""
+        """Segment monophonic or polyphonic ``buf`` into editable :class:`PitchNote` blobs."""
+        mode_norm = str(mode).strip().lower()
+        if mode_norm not in ("monophonic", "polyphonic"):
+            raise ParameterValidationError(
+                f"AudioPitchMap.analyze mode must be 'monophonic' or 'polyphonic', got {mode!r}"
+            )
         sr = int(buf.sample_rate)
         n = buf.num_samples
         if n < 512:
-            return cls(notes=[], sample_rate=sr)
-        win = 2048
-        hop = 512
-        min_lag = max(2, int(sr / max(fmax_hz, 20.0)))
-        max_lag = min(win - 2, int(sr / max(fmin_hz, 20.0)))
-        if max_lag <= min_lag:
-            return cls(notes=[], sample_rate=sr)
+            return cls(notes=[], sample_rate=sr, mode=mode_norm)  # type: ignore[arg-type]
 
         mono = np.float32(0.5) * (
             buf.data[0].astype(np.float32, copy=False)
             + buf.data[1].astype(np.float32, copy=False)
         )
         rms_thresh = 10.0 ** (float(rms_threshold_db) / 20.0)
+
+        if mode_norm == "polyphonic":
+            poly_notes = _analyze_polyphonic_harmonic_comb(
+                mono,
+                sr,
+                fmin_hz=fmin_hz,
+                fmax_hz=fmax_hz,
+                min_note_sec=min_note_sec,
+                pitch_change_semitones=pitch_change_semitones,
+                rms_thresh=rms_thresh,
+                max_polyphony=max_polyphony,
+            )
+            return cls(notes=poly_notes, sample_rate=sr, mode="polyphonic")
+
+        win = 2048
+        hop = 512
+        min_lag = max(2, int(sr / max(fmax_hz, 20.0)))
+        max_lag = min(win - 2, int(sr / max(fmin_hz, 20.0)))
+        if max_lag <= min_lag:
+            return cls(notes=[], sample_rate=sr, mode="monophonic")
         if n < win:
             padded = np.zeros(win, dtype=np.float32)
             padded[:n] = mono
@@ -344,7 +569,9 @@ class AudioPitchMap:
             )
         updated = list(self.notes)
         updated[index] = replace(updated[index], **kwargs)
-        return AudioPitchMap(notes=updated, sample_rate=self.sample_rate)
+        return AudioPitchMap(
+            notes=updated, sample_rate=self.sample_rate, mode=self.mode
+        )
 
     def quantize_pitch(
         self,
@@ -377,7 +604,183 @@ class AudioPitchMap:
                     pitch_shift_semitones=note.pitch_shift_semitones + delta,
                 )
             )
-        return AudioPitchMap(notes=out, sample_rate=self.sample_rate)
+        return AudioPitchMap(notes=out, sample_rate=self.sample_rate, mode=self.mode)
+
+    def _render_polyphonic(
+        self,
+        buf: AudioBuffer,
+        *,
+        high_quality: bool | None = None,
+    ) -> AudioBuffer:
+        """Stereo-coherent STFT soft harmonic-comb Wiener-masked polyphonic resynthesis."""
+        from scipy import signal
+
+        from vibewhl.core.warp import pitch_shift_buffer, time_stretch_buffer
+
+        sr = int(buf.sample_rate)
+        n = buf.num_samples
+        if n == 0 or not self.notes:
+            return buf
+
+        def _is_noop(pn: PitchNote) -> bool:
+            return (
+                not pn.muted
+                and abs(pn.pitch_shift_semitones) < 1e-5
+                and abs(pn.formant_shift_semitones) < 1e-5
+                and abs(pn.gain_db) < 1e-5
+                and abs(pn.time_offset_sec) < 1e-6
+                and abs(pn.duration_scale - 1.0) < 1e-5
+            )
+
+        if all(_is_noop(pn) for pn in self.notes):
+            return AudioBuffer(buf.data.copy(), sample_rate=sr)
+
+        n_fft = min(4096, max(256, 1 << math.floor(math.log2(max(256, n)))))
+        hop = max(64, n_fft // 8)
+        _freqs, times, z_l = signal.stft(
+            buf.data[0].astype(np.float64, copy=False),
+            fs=sr,
+            window="hann",
+            nperseg=n_fft,
+            noverlap=n_fft - hop,
+            boundary="zeros",
+            padded=True,
+        )
+        _, _, z_r = signal.stft(
+            buf.data[1].astype(np.float64, copy=False),
+            fs=sr,
+            window="hann",
+            nperseg=n_fft,
+            noverlap=n_fft - hop,
+            boundary="zeros",
+            padded=True,
+        )
+        n_bins, n_frames = z_l.shape
+        df = float(sr) / float(n_fft)
+        nyq = 0.5 * float(sr)
+
+        # Build soft harmonic-comb power template for each note
+        note_powers: list[np.ndarray] = []
+        power_sum = np.full((n_bins, n_frames), 1e-4, dtype=np.float64)
+        for pn in self.notes:
+            p_k = np.zeros((n_bins, n_frames), dtype=np.float64)
+            f_start = int(np.searchsorted(times, pn.start_sec, side="left"))
+            f_end = int(np.searchsorted(times, pn.end_sec, side="right"))
+            f_start = max(0, min(n_frames, f_start))
+            f_end = max(f_start, min(n_frames, f_end))
+            if f_end > f_start:
+                f0 = 440.0 * (2.0 ** ((float(pn.detected_midi) - 69.0) / 12.0))
+                comb_col = np.zeros(n_bins, dtype=np.float64)
+                for h in range(1, 13):
+                    fh = f0 * h
+                    if fh >= nyq * 0.95:
+                        break
+                    bc = fh / df
+                    sigma = max(1.0, 0.02 * fh / df)
+                    b0 = max(1, math.floor(bc - 3.0 * sigma))
+                    b1 = min(n_bins - 1, math.ceil(bc + 3.0 * sigma))
+                    lobe = np.exp(
+                        -0.5
+                        * ((np.arange(b0, b1 + 1, dtype=np.float64) - bc) / sigma) ** 2
+                    )
+                    comb_col[b0 : b1 + 1] = np.maximum(
+                        comb_col[b0 : b1 + 1], (1.0 / (h**0.6)) * lobe
+                    )
+                p_k[:, f_start:f_end] = comb_col[:, np.newaxis]
+                power_sum += p_k
+            note_powers.append(p_k)
+
+        # Residual + unedited notes stay in stereo-coherent untouched mask
+        untouched_power = np.full((n_bins, n_frames), 1e-4, dtype=np.float64)
+        edited_entries: list[tuple[PitchNote, np.ndarray]] = []
+        for pn, p_k in zip(self.notes, note_powers, strict=False):
+            if _is_noop(pn):
+                untouched_power += p_k
+            else:
+                edited_entries.append((pn, p_k))
+
+        m_untouched = untouched_power / power_sum
+        _, rec_l = signal.istft(
+            z_l * m_untouched,
+            fs=sr,
+            window="hann",
+            nperseg=n_fft,
+            noverlap=n_fft - hop,
+            boundary=True,
+        )
+        _, rec_r = signal.istft(
+            z_r * m_untouched,
+            fs=sr,
+            window="hann",
+            nperseg=n_fft,
+            noverlap=n_fft - hop,
+            boundary=True,
+        )
+        out = np.zeros((2, n), dtype=np.float64)
+        cnt_u = min(n, len(rec_l))
+        out[0, :cnt_u] = rec_l[:cnt_u]
+        out[1, :cnt_u] = rec_r[:cnt_u]
+
+        for pn, p_k in edited_entries:
+            if pn.muted:
+                continue
+            m_k = p_k / power_sum
+            _, v_l = signal.istft(
+                z_l * m_k,
+                fs=sr,
+                window="hann",
+                nperseg=n_fft,
+                noverlap=n_fft - hop,
+                boundary=True,
+            )
+            _, v_r = signal.istft(
+                z_r * m_k,
+                fs=sr,
+                window="hann",
+                nperseg=n_fft,
+                noverlap=n_fft - hop,
+                boundary=True,
+            )
+            s0 = max(0, min(n, round(pn.start_sec * sr)))
+            s1 = max(s0, min(n, round(pn.end_sec * sr)))
+            if s1 <= s0:
+                continue
+            v_arr = np.vstack([v_l[:n], v_r[:n]])[:, s0:s1].astype(np.float32)
+            seg_buf = AudioBuffer(np.ascontiguousarray(v_arr), sample_rate=sr)
+            if (
+                abs(pn.pitch_shift_semitones) >= 1e-5
+                or abs(pn.formant_shift_semitones) >= 1e-5
+            ):
+                seg_buf = pitch_shift_buffer(
+                    seg_buf,
+                    semitones=float(pn.pitch_shift_semitones),
+                    formant_shift=float(pn.formant_shift_semitones)
+                    if abs(pn.formant_shift_semitones) >= 1e-5
+                    else None,
+                    high_quality=high_quality,
+                )
+            if abs(pn.duration_scale - 1.0) >= 1e-5:
+                rate = 1.0 / max(0.25, min(4.0, float(pn.duration_scale)))
+                seg_buf = time_stretch_buffer(
+                    seg_buf, rate=rate, mode="tones", high_quality=high_quality
+                )
+            if abs(pn.gain_db) >= 1e-5:
+                seg_buf = seg_buf.apply_gain_db(float(pn.gain_db))
+
+            dst0 = s0 + round(pn.time_offset_sec * sr)
+            seg_arr = seg_buf.data.astype(np.float64, copy=False)
+            slen = seg_arr.shape[1]
+            src_start = max(0, -dst0)
+            out_start = max(0, dst0)
+            count = min(slen - src_start, n - out_start)
+            if count > 0:
+                out[:, out_start : out_start + count] += seg_arr[
+                    :, src_start : src_start + count
+                ]
+
+        return AudioBuffer(
+            np.ascontiguousarray(out[:CHANNELS], dtype=np.float32), sample_rate=sr
+        )
 
     def render(
         self,
@@ -388,6 +791,8 @@ class AudioPitchMap:
         """Non-destructively render pitch, formant, gain, and timing edits onto ``buf``."""
         if not self.notes or buf.num_samples == 0:
             return buf
+        if self.mode == "polyphonic":
+            return self._render_polyphonic(buf, high_quality=high_quality)
         from vibewhl.core.warp import (
             _pad_or_trim_array,
             _rubberband_process,
@@ -581,6 +986,7 @@ class AudioPitchMap:
     def to_dict(self) -> dict[str, Any]:
         return {
             "sample_rate": int(self.sample_rate),
+            "mode": str(self.mode),
             "notes": [n.to_dict() for n in self.notes],
         }
 
@@ -588,6 +994,7 @@ class AudioPitchMap:
     def from_dict(cls, data: Mapping[str, Any]) -> AudioPitchMap:
         return cls(
             sample_rate=int(data.get("sample_rate", SAMPLE_RATE)),
+            mode=str(data.get("mode", "monophonic")),  # type: ignore[arg-type]
             notes=[PitchNote.from_dict(n) for n in data.get("notes", ())],
         )
 

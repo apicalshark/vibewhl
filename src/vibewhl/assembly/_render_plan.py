@@ -14,7 +14,8 @@ import soundfile as sf
 from vibewhl.assembly._session_models import MixVariant
 from vibewhl.core.buffer import ClipGuard
 from vibewhl.core.dither import DitherMode, normalize_dither_mode
-from vibewhl.core.errors import ParameterValidationError
+from vibewhl.core.dsp import validate_tail_sec
+from vibewhl.core.errors import ParameterValidationError, VibewhlDeprecationWarning
 from vibewhl.core.validation import ValidationReport
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.master import (
@@ -23,7 +24,6 @@ from vibewhl.fx.master import (
     resolve_delivery_preset,
     resolve_master_look,
 )
-from vibewhl.fx.reverb import _validate_tail_sec
 
 _SAFE_VARIANT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 TailMode = Literal["cut", "leave", "wrap"]
@@ -71,7 +71,7 @@ def resolve_mix_subtype_alias(
     warnings.warn(
         "wav_subtype is deprecated and will be removed in v0.4.0; "
         "use mix_subtype instead.",
-        DeprecationWarning,
+        VibewhlDeprecationWarning,
         stacklevel=stacklevel,
     )
     if (
@@ -259,7 +259,7 @@ def validate_session_preflight_fields(
     # 7. tail_sec & tail_mode
     if tail_sec is not None:
         try:
-            _validate_tail_sec(tail_sec)
+            validate_tail_sec(tail_sec)
         except (ValueError, TypeError) as exc:
             report.add_error(
                 code="invalid_tail_sec",
@@ -501,7 +501,7 @@ def resolve_render_plan(
         norm_bus_stems = tuple(str(b) for b in save_bus_stems)
     else:
         norm_bus_stems = bool(save_bus_stems)
-    val_tail = _validate_tail_sec(tail_sec)
+    val_tail = validate_tail_sec(tail_sec)
     resolved_tail_mode: TailMode
     if tail_mode is not None:
         if tail_mode not in _VALID_TAIL_MODES:

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Annotated, Any
 
+from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.catalog import Param
 
 if TYPE_CHECKING:
@@ -664,10 +665,11 @@ class _FXBuilders5Mixin:
             "hop_length", hop_length, min_value=64, max_value=min(256, fft_size // 2)
         )
         validate_range("mix", mix, min_value=0.0, max_value=1.0)
+        eff_sc = sidechain if isinstance(sidechain, AudioBuffer) else None
         return self.add_stage(  # type: ignore[attr-defined, no-any-return]
             lambda b: _sd.spectral_sidechain_duck(
                 b,
-                sidechain=sidechain,
+                sidechain=eff_sc,
                 threshold_db=threshold_db,
                 ratio=ratio,
                 max_reduction_db=max_reduction_db,
@@ -749,10 +751,11 @@ class _FXBuilders5Mixin:
             unit="dB",
         )
         validate_range("mix", mix, min_value=0.0, max_value=1.0)
+        eff_sc = sidechain if isinstance(sidechain, AudioBuffer) else None
         return self.add_stage(  # type: ignore[attr-defined, no-any-return]
             lambda b: _sd.vocal_rider(
                 b,
-                sidechain=sidechain,
+                sidechain=eff_sc,
                 target_db=target_db,
                 sensitivity=sensitivity,
                 max_boost_db=max_boost_db,

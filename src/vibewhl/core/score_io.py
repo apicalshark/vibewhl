@@ -30,7 +30,7 @@ from vibewhl.core.errors import (
 from vibewhl.core.interchange import InterchangeReport
 from vibewhl.core.midi_io import KeySignatureEvent, MidiData
 from vibewhl.core.pattern import Pattern
-from vibewhl.core.timeline import NoteEvent, Timeline
+from vibewhl.core.timeline import NoteEvent, Timeline, _build_timeline
 from vibewhl.theory.harmony import Key
 from vibewhl.theory.meter import VALID_DENOMINATORS, MeterChange, MeterMap
 
@@ -197,6 +197,50 @@ _BEAT_UNIT_QUARTERS: dict[str, float] = {
 }
 
 _SORTED_VALID_DENOMINATORS = tuple(sorted(VALID_DENOMINATORS))
+_UNSET_COPY_ARG: Any = object()
+
+
+def _assemble_imported_score(
+    *,
+    parts: dict[str, list[NoteEvent]],
+    bpm: float,
+    meter_changes: dict[int, MeterChange] | None = None,
+    default_meter: tuple[int, int] = (4, 4),
+    tempo_points: list[tuple[float, float]] | None = None,
+    key_signatures: list[tuple[float, Key]] | None = None,
+    title: str = "",
+    composer: str = "",
+    lyrics: list[dict[str, Any]] | None = None,
+    part_transpositions: dict[str, dict[str, int]] | None = None,
+    is_sounding_pitch: bool = True,
+) -> ScoreData:
+    """Assemble a ``ScoreData`` from parsed importer artifacts and meter changes."""
+    meter_map: MeterMap | None = None
+    beats_per_bar = int(default_meter[0])
+    if meter_changes:
+        mc = dict(meter_changes)
+        if 0 not in mc:
+            mc[0] = MeterChange(
+                bar=0,
+                numerator=int(default_meter[0]),
+                denominator=int(default_meter[1]),
+            )
+        ordered_mc = tuple(mc[b] for b in sorted(mc))
+        meter_map = MeterMap(changes=ordered_mc)
+        beats_per_bar = ordered_mc[0].numerator
+    return ScoreData(
+        parts=parts,
+        bpm=bpm,
+        beats_per_bar=beats_per_bar,
+        tempo_points=list(tempo_points) if tempo_points else [],
+        key_signatures=list(key_signatures) if key_signatures else [],
+        meter_map=meter_map,
+        title=title,
+        composer=composer,
+        lyrics=list(lyrics) if lyrics else [],
+        part_transpositions=(dict(part_transpositions) if part_transpositions else {}),
+        is_sounding_pitch=is_sounding_pitch,
+    )
 
 
 @dataclass(frozen=True)
@@ -243,26 +287,66 @@ class ScoreData:
                     cp.pitch = max(0, min(127, int(cp.pitch) + semitones))
                     shifted.append(cp)
                 new_parts[part_name] = shifted
+        return self._copy_with(parts=new_parts, is_sounding_pitch=to_sounding)
+
+    def _copy_with(
+        self,
+        *,
+        parts: dict[str, list[NoteEvent]] | None = None,
+        bpm: float | None = None,
+        beats_per_bar: int | None = None,
+        tempo_points: list[tuple[float, float]] | None = None,
+        key_signatures: list[tuple[float, Key]] | None = None,
+        meter_map: Any = _UNSET_COPY_ARG,
+        title: str | None = None,
+        composer: str | None = None,
+        repeats: list[Any] | None = None,
+        voltas: list[Any] | None = None,
+        chord_symbols: list[Any] | None = None,
+        articulations: list[Any] | None = None,
+        hairpins: list[Any] | None = None,
+        ornaments: list[Any] | None = None,
+        lyrics: list[dict[str, Any]] | None = None,
+        part_transpositions: dict[str, dict[str, int]] | None = None,
+        is_sounding_pitch: bool | None = None,
+    ) -> ScoreData:
+        """Return a new ``ScoreData`` cloning mutable metadata with selective overrides."""
         return ScoreData(
-            parts=new_parts,
-            bpm=self.bpm,
-            beats_per_bar=self.beats_per_bar,
-            tempo_points=list(self.tempo_points),
-            key_signatures=list(self.key_signatures),
-            meter_map=self.meter_map,
-            title=self.title,
-            composer=self.composer,
-            repeats=list(self.repeats),
-            voltas=list(self.voltas),
-            chord_symbols=list(self.chord_symbols),
-            articulations=list(self.articulations),
-            hairpins=list(self.hairpins),
-            ornaments=list(self.ornaments),
-            lyrics=[dict(ly) for ly in self.lyrics],
-            part_transpositions={
-                k: dict(v) for k, v in self.part_transpositions.items()
-            },
-            is_sounding_pitch=to_sounding,
+            parts=self.parts if parts is None else parts,
+            bpm=self.bpm if bpm is None else bpm,
+            beats_per_bar=(
+                self.beats_per_bar if beats_per_bar is None else beats_per_bar
+            ),
+            tempo_points=(
+                list(self.tempo_points) if tempo_points is None else tempo_points
+            ),
+            key_signatures=(
+                list(self.key_signatures) if key_signatures is None else key_signatures
+            ),
+            meter_map=(self.meter_map if meter_map is _UNSET_COPY_ARG else meter_map),
+            title=self.title if title is None else title,
+            composer=self.composer if composer is None else composer,
+            repeats=list(self.repeats) if repeats is None else repeats,
+            voltas=list(self.voltas) if voltas is None else voltas,
+            chord_symbols=(
+                list(self.chord_symbols) if chord_symbols is None else chord_symbols
+            ),
+            articulations=(
+                list(self.articulations) if articulations is None else articulations
+            ),
+            hairpins=list(self.hairpins) if hairpins is None else hairpins,
+            ornaments=list(self.ornaments) if ornaments is None else ornaments,
+            lyrics=[dict(ly) for ly in self.lyrics] if lyrics is None else lyrics,
+            part_transpositions=(
+                {k: dict(v) for k, v in self.part_transpositions.items()}
+                if part_transpositions is None
+                else part_transpositions
+            ),
+            is_sounding_pitch=(
+                self.is_sounding_pitch
+                if is_sounding_pitch is None
+                else is_sounding_pitch
+            ),
         )
 
     def to_sounding_pitch(self) -> ScoreData:
@@ -391,24 +475,11 @@ class ScoreData:
                 )
             )
 
-        return ScoreData(
+        return self._copy_with(
             parts=new_parts,
-            bpm=self.bpm,
-            beats_per_bar=self.beats_per_bar,
-            tempo_points=list(self.tempo_points),
-            key_signatures=list(self.key_signatures),
-            meter_map=self.meter_map,
-            title=self.title,
-            composer=self.composer,
-            chord_symbols=list(self.chord_symbols),
-            articulations=list(self.articulations),
-            hairpins=list(self.hairpins),
-            ornaments=list(self.ornaments),
+            repeats=[],
+            voltas=[],
             lyrics=new_lyrics,
-            part_transpositions={
-                k: dict(v) for k, v in self.part_transpositions.items()
-            },
-            is_sounding_pitch=self.is_sounding_pitch,
         )
 
     def realize_expression(
@@ -473,34 +544,14 @@ class ScoreData:
             if articulation_map is not None:
                 realized, _ = articulation_map.realize_events(realized)
             new_parts[part_name] = realized
-        return ScoreData(
-            parts=new_parts,
-            bpm=self.bpm,
-            beats_per_bar=self.beats_per_bar,
-            tempo_points=list(self.tempo_points),
-            key_signatures=list(self.key_signatures),
-            meter_map=self.meter_map,
-            title=self.title,
-            composer=self.composer,
-            repeats=list(self.repeats),
-            voltas=list(self.voltas),
-            chord_symbols=list(self.chord_symbols),
-            articulations=list(self.articulations),
-            hairpins=list(self.hairpins),
-            ornaments=list(self.ornaments),
-            lyrics=[dict(ly) for ly in self.lyrics],
-            part_transpositions={
-                k: dict(v) for k, v in self.part_transpositions.items()
-            },
-            is_sounding_pitch=self.is_sounding_pitch,
-        )
+        return self._copy_with(parts=new_parts)
 
     def to_timeline(self) -> Timeline:
         """Build a ``Timeline`` preserving tempo marks and ``MeterMap`` changes."""
-        return Timeline(
+        return _build_timeline(
             bpm=self.bpm,
             beats_per_bar=self.beats_per_bar,
-            tempo_points=list(self.tempo_points),
+            tempo_points=self.tempo_points,
             meter_map=self.meter_map,
         )
 
@@ -663,28 +714,16 @@ def _coerce_score_data(
             eff_keys.append(
                 (0.0, key if isinstance(key, Key) else _parse_key_string(key))
             )
-        return ScoreData(
-            parts=source.parts,
+        return source._copy_with(
             bpm=eff_bpm,
-            beats_per_bar=timeline.beats_per_bar
-            if timeline is not None
-            else source.beats_per_bar,
+            beats_per_bar=(
+                timeline.beats_per_bar if timeline is not None else source.beats_per_bar
+            ),
             tempo_points=eff_tempo,
             key_signatures=eff_keys,
             meter_map=eff_meter,
             title=title or source.title,
             composer=composer or source.composer,
-            repeats=list(source.repeats),
-            voltas=list(source.voltas),
-            chord_symbols=list(source.chord_symbols),
-            articulations=list(source.articulations),
-            hairpins=list(source.hairpins),
-            ornaments=list(source.ornaments),
-            lyrics=[dict(ly) for ly in source.lyrics],
-            part_transpositions={
-                k: dict(v) for k, v in source.part_transpositions.items()
-            },
-            is_sounding_pitch=source.is_sounding_pitch,
         )
     if isinstance(source, MidiData):
         sd = ScoreData.from_midi_data(source, title=title, composer=composer)
@@ -1747,22 +1786,12 @@ def parse_musicxml(
         report.add_converted(f"part:{pname} ({len(part_notes)} notes)")
 
     initial_bpm, tempo_points = _tempo_steps_to_timeline_points(tempo_marks)
-    meter_map: MeterMap | None = None
-    beats_per_bar = 4
-    if meter_changes:
-        if 0 not in meter_changes:
-            meter_changes[0] = MeterChange(bar=0, numerator=4, denominator=4)
-        ordered_mc = tuple(meter_changes[b] for b in sorted(meter_changes))
-        meter_map = MeterMap(changes=ordered_mc)
-        beats_per_bar = ordered_mc[0].numerator
-
-    score = ScoreData(
+    score = _assemble_imported_score(
         parts=parts_out,
         bpm=initial_bpm,
-        beats_per_bar=beats_per_bar,
+        meter_changes=meter_changes,
         tempo_points=tempo_points,
         key_signatures=key_sigs,
-        meter_map=meter_map,
         title=title,
         composer=composer,
         lyrics=lyrics_out,
@@ -2795,24 +2824,13 @@ def parse_abc(abc_text: str) -> tuple[ScoreData, InterchangeReport]:
         report.add_converted(f"part:{pname} ({len(vstate.notes)} notes)")
 
     initial_bpm, tempo_points = _tempo_steps_to_timeline_points(tempo_marks)
-    meter_map: MeterMap | None = None
-    beats_per_bar = cur_meter[0]
-    if meter_changes:
-        if 0 not in meter_changes:
-            meter_changes[0] = MeterChange(
-                bar=0, numerator=cur_meter[0], denominator=cur_meter[1]
-            )
-        ordered_mc = tuple(meter_changes[b] for b in sorted(meter_changes))
-        meter_map = MeterMap(changes=ordered_mc)
-        beats_per_bar = ordered_mc[0].numerator
-
-    score = ScoreData(
+    score = _assemble_imported_score(
         parts=parts_out,
         bpm=initial_bpm,
-        beats_per_bar=beats_per_bar,
+        meter_changes=meter_changes,
+        default_meter=cur_meter,
         tempo_points=tempo_points,
         key_signatures=key_sigs,
-        meter_map=meter_map,
         title=title,
         composer=composer,
         lyrics=lyrics_out,
@@ -3745,22 +3763,12 @@ def parse_musescore(
         report.add_converted(f"part:{pname} ({len(notes_list)} notes)")
 
     initial_bpm, tempo_points = _tempo_steps_to_timeline_points(tempo_marks)
-    meter_map: MeterMap | None = None
-    beats_per_bar = 4
-    if meter_changes:
-        if 0 not in meter_changes:
-            meter_changes[0] = MeterChange(bar=0, numerator=4, denominator=4)
-        ordered_mc = tuple(meter_changes[b] for b in sorted(meter_changes))
-        meter_map = MeterMap(changes=ordered_mc)
-        beats_per_bar = ordered_mc[0].numerator
-
-    score = ScoreData(
+    score = _assemble_imported_score(
         parts=parts_out,
         bpm=initial_bpm,
-        beats_per_bar=beats_per_bar,
+        meter_changes=meter_changes,
         tempo_points=tempo_points,
         key_signatures=key_sigs,
-        meter_map=meter_map,
         title=title,
         composer=composer,
         lyrics=lyrics_out,
