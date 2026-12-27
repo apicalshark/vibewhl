@@ -10,12 +10,13 @@ from typing import Any
 import numpy as np
 
 from vibewhl.core._denormal import safe_sosfilt
-from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer, validate_audio_buffer
 from vibewhl.core.errors import ParameterValidationError, validate_finite_float
 from vibewhl.core.multichannel import (
     ChannelLayout,
     MultichannelBuffer,
     resolve_channel_layout,
+    validate_multichannel_buffer,
 )
 
 _SQRT2 = math.sqrt(2.0)
@@ -45,6 +46,7 @@ def encode_foa_ambix(
     Convention: ``azimuth_deg`` is clockwise-positive (``+90°`` = right, ``-90°`` = left,
     ``0°`` = front), matching ``binaural_pan`` and surround speaker layouts.
     """
+    buf = validate_audio_buffer(buf, parameter="buf")
     az_deg = validate_finite_float("azimuth_deg", azimuth_deg)
     el_deg = validate_finite_float("elevation_deg", elevation_deg)
     dist = validate_finite_float("distance_m", distance_m)
@@ -80,6 +82,7 @@ def encode_foa_ambix(
 
 def fuma_to_ambix(buf: MultichannelBuffer) -> MultichannelBuffer:
     """Convert FOA FuMa ``(W, X, Y, Z)`` to FOA AmbiX ``(W, Y, Z, X)`` (SN3D/ACN)."""
+    buf = validate_multichannel_buffer(buf, parameter="buf")
     if buf.layout == ChannelLayout.FOA_AMBIX:
         return MultichannelBuffer(buf.data.copy(), layout=ChannelLayout.FOA_AMBIX)
     if buf.layout != ChannelLayout.FOA_FUMA:
@@ -107,6 +110,7 @@ def rotate_foa_ambix(
 
     Preserves W (omnidirectional) and total dipole energy ``X^2 + Y^2 + Z^2``.
     """
+    buf = validate_multichannel_buffer(buf, parameter="buf")
     if buf.layout == ChannelLayout.FOA_FUMA:
         buf = fuma_to_ambix(buf)
     elif buf.layout != ChannelLayout.FOA_AMBIX:
@@ -155,6 +159,8 @@ def convolve_foa_bformat(
     mix: float = 1.0,
 ) -> MultichannelBuffer:
     """Apply 4-channel B-format FFT convolution to an FOA buffer."""
+    buf = validate_multichannel_buffer(buf, parameter="buf")
+    ir = validate_multichannel_buffer(ir, parameter="ir")
     m = validate_finite_float("mix", mix)
     if not (0.0 <= m <= 1.0):
         raise ParameterValidationError(
@@ -270,6 +276,7 @@ def decode_foa_binaural(
     sofa_path: str | Path | None = None,
 ) -> AudioBuffer:
     """Decode FOA AmbiX/FuMa to binaural stereo via measured SOFA/KEMAR HRTF or Woodworth fallback."""
+    buf = validate_multichannel_buffer(buf, parameter="buf")
     src = fuma_to_ambix(buf) if buf.layout == ChannelLayout.FOA_FUMA else buf
     if src.layout != ChannelLayout.FOA_AMBIX:
         raise ParameterValidationError(
@@ -346,6 +353,7 @@ def decode_foa_surround(
     lfe_gain_db: float = 0.0,
 ) -> MultichannelBuffer:
     """Decode FOA AmbiX/FuMa to 5.1 or 7.1 surround with causal LR4 LFE bass management."""
+    buf = validate_multichannel_buffer(buf, parameter="buf")
     target_layout = resolve_channel_layout(layout)
     if target_layout not in (ChannelLayout.SURROUND_5_1, ChannelLayout.SURROUND_7_1):
         raise ParameterValidationError(
@@ -410,6 +418,7 @@ def decode_foa_surround(
 
 def downmix_surround_to_stereo(buf: MultichannelBuffer) -> AudioBuffer:
     """Apply ITU-R BS.775 stereo downmix from 5.1 or 7.1 surround to canonical stereo ``AudioBuffer``."""
+    buf = validate_multichannel_buffer(buf, parameter="buf")
     if buf.layout not in (ChannelLayout.SURROUND_5_1, ChannelLayout.SURROUND_7_1):
         raise ParameterValidationError(
             f"downmix_surround_to_stereo requires SURROUND_5_1 or SURROUND_7_1, "

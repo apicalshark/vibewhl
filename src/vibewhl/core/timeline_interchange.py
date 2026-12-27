@@ -939,12 +939,13 @@ def apply_cues_to_lanes(
     )
     for idx, cue in enumerate(sorted(cues, key=lambda c: c.start_seconds), start=1):
         start_b = max(0.0, float(timeline.seconds_to_beats(cue.start_seconds)))
-        if (
-            sections is not None
-            and cue.kind == "section"
+        is_ranged = (
+            cue.kind in ("section", "subtitle")
             and cue.end_seconds is not None
             and cue.end_seconds > cue.start_seconds
-        ):
+        )
+        if sections is not None and is_ranged:
+            assert cue.end_seconds is not None
             end_b = float(timeline.seconds_to_beats(cue.end_seconds))
             length_b = max(0.01, end_b - start_b)
             base_name = cue.label.strip() or f"Section {idx}"
@@ -957,13 +958,26 @@ def apply_cues_to_lanes(
             existing_sec_names.add(unique_name)
             active_report.add_converted(f"section:{unique_name}@{start_b:.3f}b")
         elif markers is not None:
+            label = cue.label.strip() or f"Cue {idx}"
             markers.add(
                 start_b,
-                cue.label.strip() or f"Cue {idx}",
+                label,
                 color=cue.color,
                 comment=cue.notes,
             )
-            active_report.add_converted(
-                f"marker:{cue.label.strip() or f'Cue {idx}'}@{start_b:.3f}b"
+            if is_ranged:
+                active_report.add_approximated(
+                    "cue",
+                    f"{cue.kind}:{label}@{start_b:.3f}b",
+                    f"Ranged {cue.kind} cue collapsed to point marker because no SectionsLane was provided.",
+                )
+            else:
+                active_report.add_converted(f"marker:{label}@{start_b:.3f}b")
+        else:
+            label = cue.label.strip() or f"Cue {idx}"
+            active_report.add_dropped(
+                "cue",
+                f"{cue.kind}:{label}@{start_b:.3f}b",
+                f"Cue dropped because no compatible target lane was provided for kind={cue.kind!r}.",
             )
     return active_report

@@ -2,18 +2,26 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
-from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.buffer import AudioBuffer, validate_audio_buffer
 from vibewhl.core.errors import (
     LookupValidationError,
     ParameterValidationError,
+    TypeValidationError,
     validate_finite_float,
 )
-from vibewhl.core.multichannel import ChannelLayout, MultichannelBuffer
+from vibewhl.core.multichannel import (
+    ChannelLayout,
+    MultichannelBuffer,
+    validate_multichannel_buffer,
+)
+from vibewhl.core.validation import ValidationReport
 from vibewhl.fx.ambisonics import (
     convolve_foa_bformat,
     decode_foa_binaural,
@@ -44,6 +52,7 @@ class SpatialSource:
                 parameter="name",
                 value=self.name,
             )
+        self.audio = validate_audio_buffer(self.audio, parameter="audio")
         self.azimuth_deg = validate_finite_float("azimuth_deg", self.azimuth_deg)
         self.elevation_deg = validate_finite_float("elevation_deg", self.elevation_deg)
         self.distance_m = validate_finite_float("distance_m", self.distance_m)
@@ -73,8 +82,16 @@ class SpatialScene:
         self.yaw_deg: float = validate_finite_float("yaw_deg", yaw_deg)
         self.pitch_deg: float = validate_finite_float("pitch_deg", pitch_deg)
         self.roll_deg: float = validate_finite_float("roll_deg", roll_deg)
+        if room_ir is not None:
+            room_ir = validate_multichannel_buffer(room_ir, parameter="room_ir")
         self.room_ir: MultichannelBuffer | None = room_ir
         self.room_mix: float = validate_finite_float("room_mix", room_mix)
+        if not (0.0 <= self.room_mix <= 1.0):
+            raise ParameterValidationError(
+                f"SpatialScene.room_mix must be in [0.0, 1.0], got {self.room_mix}",
+                parameter="room_mix",
+                value=self.room_mix,
+            )
 
     @property
     def sources(self) -> dict[str, SpatialSource]:
@@ -90,8 +107,9 @@ class SpatialScene:
         distance_m: float = 1.0,
         gain_db: float = 0.0,
         muted: bool = False,
+        overwrite: bool = False,
     ) -> SpatialSource:
-        """Add or replace a positioned source in the scene."""
+        """Add a positioned source in the scene (raises on duplicate name unless ``overwrite=True``)."""
         src = SpatialSource(
             name=name,
             audio=audio,
@@ -101,6 +119,12 @@ class SpatialScene:
             gain_db=gain_db,
             muted=muted,
         )
+        if src.name in self._sources and not overwrite:
+            raise ParameterValidationError(
+                f"Spatial source {src.name!r} already exists; pass overwrite=True to replace it.",
+                parameter="name",
+                value=src.name,
+            )
         self._sources[src.name] = src
         return src
 
@@ -182,6 +206,170 @@ class SpatialScene:
             layout=layout, lfe_cutoff_hz=lfe_cutoff_hz, lfe_gain_db=lfe_gain_db
         )
         return downmix_surround_to_stereo(surr)
+
+    def inspect(self) -> dict[str, Any]:
+        """Return a read-only JSON-safe dictionary snapshot of this SpatialScene."""
+        return {
+            "yaw_deg": float(self.yaw_deg),
+            "pitch_deg": float(self.pitch_deg),
+            "roll_deg": float(self.roll_deg),
+            "room_mix": float(self.room_mix),
+            "has_room_ir": self.room_ir is not None,
+            "room_ir_layout": (
+                self.room_ir.layout.value if self.room_ir is not None else None
+            ),
+            "room_ir_samples": (
+                int(self.room_ir.num_samples) if self.room_ir is not None else 0
+            ),
+            "source_count": len(self._sources),
+            "sources": {
+                name: {
+                    "name": s.name,
+                    "azimuth_deg": float(s.azimuth_deg),
+                    "elevation_deg": float(s.elevation_deg),
+                    "distance_m": float(s.distance_m),
+                    "gain_db": float(s.gain_db),
+                    "muted": bool(s.muted),
+                    "num_samples": int(s.audio.num_samples),
+                }
+                for name, s in self._sources.items()
+            },
+        }
+
+    def validate(self, *, location: str = "spatial_scene") -> ValidationReport:
+        """Preflight-validate scene orientation, room IR, and positioned sources."""
+        report = ValidationReport()
+        for fname in ("yaw_deg", "pitch_deg", "roll_deg"):
+            val = getattr(self, fname)
+            try:
+                validate_finite_float(fname, val)
+            except ParameterValidationError as exc:
+                report.add_error(
+                    code="invalid_spatial_orientation",
+                    location=f"{location}.{fname}",
+                    message=str(exc),
+                    hint=f"Set SpatialScene.{fname} to a finite angle in degrees.",
+                )
+        try:
+            rm = validate_finite_float("room_mix", self.room_mix)
+            if not (0.0 <= rm <= 1.0):
+                report.add_error(
+                    code="invalid_room_mix",
+                    location=f"{location}.room_mix",
+                    message=f"SpatialScene.room_mix must be in [0.0, 1.0], got {rm}.",
+                    hint="Set room_mix to a float between 0.0 and 1.0.",
+                )
+        except ParameterValidationError as exc:
+            report.add_error(
+                code="invalid_room_mix",
+                location=f"{location}.room_mix",
+                message=str(exc),
+                hint="Set room_mix to a finite float in [0.0, 1.0].",
+            )
+        if self.room_ir is not None:
+            if not isinstance(self.room_ir, MultichannelBuffer):
+                report.add_error(
+                    code="invalid_room_ir",
+                    location=f"{location}.room_ir",
+                    message=f"SpatialScene.room_ir must be a MultichannelBuffer, got {type(self.room_ir).__name__}.",
+                    hint="Pass a 4-channel FOA AmbiX/FuMa MultichannelBuffer or None.",
+                )
+            elif self.room_ir.layout not in (
+                ChannelLayout.FOA_AMBIX,
+                ChannelLayout.FOA_FUMA,
+            ):
+                report.add_error(
+                    code="invalid_room_ir_layout",
+                    location=f"{location}.room_ir",
+                    message=f"SpatialScene.room_ir requires FOA_AMBIX or FOA_FUMA layout, got {self.room_ir.layout.value}.",
+                    hint="Convert or load room_ir with ChannelLayout.FOA_AMBIX or FOA_FUMA.",
+                )
+        for sname, src in self._sources.items():
+            sloc = f"{location}.sources[{sname!r}]"
+            if not isinstance(src.audio, AudioBuffer):
+                report.add_error(
+                    code="invalid_source_audio",
+                    location=f"{sloc}.audio",
+                    message=f"SpatialSource '{sname}' audio must be an AudioBuffer, got {type(src.audio).__name__}.",
+                    hint="Wrap raw NumPy arrays with AudioBuffer(arr).",
+                )
+            if not np.isfinite(src.distance_m) or src.distance_m < 0.1:
+                report.add_error(
+                    code="invalid_source_distance",
+                    location=f"{sloc}.distance_m",
+                    message=f"SpatialSource '{sname}' distance_m must be >= 0.1, got {src.distance_m}.",
+                    hint="Set distance_m >= 0.1 meters.",
+                )
+        return report
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize SpatialScene geometry and source metadata to a JSON-safe dictionary."""
+        return {
+            "yaw_deg": float(self.yaw_deg),
+            "pitch_deg": float(self.pitch_deg),
+            "roll_deg": float(self.roll_deg),
+            "room_mix": float(self.room_mix),
+            "sources": [
+                {
+                    "name": s.name,
+                    "azimuth_deg": float(s.azimuth_deg),
+                    "elevation_deg": float(s.elevation_deg),
+                    "distance_m": float(s.distance_m),
+                    "gain_db": float(s.gain_db),
+                    "muted": bool(s.muted),
+                    "num_samples": int(s.audio.num_samples),
+                }
+                for s in self._sources.values()
+            ],
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        sources_audio: Mapping[str, AudioBuffer] | None = None,
+        room_ir: MultichannelBuffer | None = None,
+    ) -> SpatialScene:
+        """Reconstruct a :class:`SpatialScene` from :meth:`to_dict` output."""
+        if not isinstance(data, Mapping):
+            raise TypeValidationError(
+                f"SpatialScene.from_dict expects a mapping, got {type(data).__name__}."
+            )
+        scene = cls(
+            yaw_deg=float(data.get("yaw_deg", 0.0)),
+            pitch_deg=float(data.get("pitch_deg", 0.0)),
+            roll_deg=float(data.get("roll_deg", 0.0)),
+            room_ir=room_ir,
+            room_mix=float(data.get("room_mix", 0.35)),
+        )
+        raw_sources = data.get("sources", [])
+        if isinstance(raw_sources, Mapping):
+            src_entries = list(raw_sources.values())
+        elif isinstance(raw_sources, list):
+            src_entries = raw_sources
+        else:
+            raise TypeValidationError("SpatialScene.sources must be a list or mapping.")
+        for entry in src_entries:
+            if not isinstance(entry, Mapping):
+                raise TypeValidationError(
+                    "SpatialScene source entry must be a mapping."
+                )
+            sname = str(entry.get("name", ""))
+            if sources_audio is not None and sname in sources_audio:
+                audio = sources_audio[sname]
+            else:
+                audio = AudioBuffer.silence(max(0, int(entry.get("num_samples", 0))))
+            scene.add_source(
+                sname,
+                audio,
+                azimuth_deg=float(entry.get("azimuth_deg", 0.0)),
+                elevation_deg=float(entry.get("elevation_deg", 0.0)),
+                distance_m=float(entry.get("distance_m", 1.0)),
+                gain_db=float(entry.get("gain_db", 0.0)),
+                muted=bool(entry.get("muted", False)),
+            )
+        return scene
 
 
 __all__ = ["SpatialScene", "SpatialSource"]

@@ -403,6 +403,15 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 "tuning": self._tuning_for_inspect(t.tuning)["name"]
                 if t.tuning is not None
                 else None,
+                "articulation_map": (
+                    {
+                        "name": t.articulation_map.name,
+                        "default_articulation": t.articulation_map.default_articulation,
+                        "rules": sorted(t.articulation_map.rules.keys()),
+                    }
+                    if t.articulation_map is not None
+                    else None
+                ),
                 "is_frozen": t.is_frozen,
                 "freeze_include_fx": t.freeze_include_fx if t.is_frozen else None,
                 "freeze_hash": t.freeze_hash,
@@ -601,9 +610,50 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 "enabled": bool(self.control_room.enabled),
                 "dim_db": self._json_safe(self.control_room.dim_db),
                 "mono": bool(self.control_room.mono),
+                "speaker_profile": self.control_room.speaker_profile,
+                "channel_mode": self.control_room.channel_mode,
+                "crossfeed": bool(self.control_room.crossfeed),
+                "crossfeed_cutoff_hz": self._json_safe(
+                    self.control_room.crossfeed_cutoff_hz
+                ),
+                "crossfeed_feed_db": self._json_safe(
+                    self.control_room.crossfeed_feed_db
+                ),
+                "headphone_cal": (
+                    [
+                        {
+                            "freq_hz": self._json_safe(b.freq_hz),
+                            "gain_db": self._json_safe(b.gain_db),
+                            "q": self._json_safe(b.q),
+                        }
+                        for b in self.control_room.headphone_cal
+                    ]
+                    if self.control_room.headphone_cal is not None
+                    else None
+                ),
                 "fx_stages": self._fx_stage_names(self.control_room.fx),
                 "fx_stage_details": self._fx_stage_details(self.control_room.fx),
             },
+            "cue_mixes": {
+                cname: {
+                    "name": cm.name,
+                    "fader_db": self._json_safe(cm.fader_db),
+                    "muted": bool(cm.muted),
+                    "sends": self._json_safe(self._sends_for_inspect(cm.sends)),
+                    "fx_stages": self._fx_stage_names(cm.fx),
+                    "fx_stage_details": self._fx_stage_details(cm.fx),
+                }
+                for cname, cm in getattr(self, "_cue_mixes", {}).items()
+            },
+            "listen_config": (
+                {
+                    "target": lc.target,
+                    "mode": lc.mode,
+                    "dim_others_db": self._json_safe(lc.dim_others_db),
+                }
+                if (lc := getattr(self, "_listen_config", None)) is not None
+                else None
+            ),
             "reference": {
                 "loaded": self.reference_audio is not None,
                 "name": self.reference_name,

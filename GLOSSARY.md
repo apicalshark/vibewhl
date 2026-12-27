@@ -275,7 +275,7 @@ Offline, non-destructive multi-take selection and editing (`TakeLane`, `CompRegi
 _Avoid_: Manual slice paste, destructive take trim
 
 **Pan Mode**:
-Stereo positioning law (`PanMode`: `balance`, `stereo_combined`, `dual_pan` on **Tracks** and **Buses**) controlling constant-power balance versus independent left/right stereo placement.
+Stereo positioning law (`PanMode`: `balance`, `stereo`, `dual` on **Tracks** and **Buses**) controlling constant-power balance versus independent left/right stereo placement.
 _Avoid_: Stereo hack, pan array
 
 **VCA Group**:
@@ -313,7 +313,7 @@ A read-only preflight inspection structure (`RenderPlan` in `vibewhl.assembly._r
 _Avoid_: Dry-run dict, render preview blob
 
 **Delivery Preset**:
-Named platform loudness and true-peak mastering profiles (`vibewhl.core._loudness`, `--delivery-preset`) targeting Spotify, Apple Music, YouTube, Club, and EBU R128 compliance.
+Named platform loudness and true-peak mastering profiles (`DELIVERY_PRESETS`, `DeliveryPreset` in `vibewhl.fx.master`, `--delivery-preset`) targeting Spotify, Apple Music, YouTube, Club, and EBU R128 compliance.
 _Avoid_: Loudness magic numbers, platform limiter hack
 
 **Export Wildcards**:

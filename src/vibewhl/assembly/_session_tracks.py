@@ -232,16 +232,23 @@ class _SessionTracksMixin(_SessionMixinHost):
         clips: list[Clip] | None = None,
         pattern: Pattern | list[NoteEvent] | None = None,
         follow_chords: bool = False,
+        follow_key: bool = False,
+        key_mode: KeyMode = "snap",
         trim_db: float = 0.0,
         fader_db: float = 0.0,
         gain_db: float | None = None,
         pan: float = 0.0,
+        pan_mode: PanMode = "balance",
+        pan_law: PanLaw | None = None,
+        pan_l: float = -1.0,
+        pan_r: float = 1.0,
         width: float = 1.0,
         phase_invert: bool = False,
         offset_beats: float = 0.0,
         delay_ms: float = 0.0,
         fx: FXChain | None = None,
         midi_fx: MidiFXChain | None = None,
+        articulation_map: ArticulationMap | None = None,
         tuning: TuningProtocol | Callable[[int], float] | None = None,
         bus: str = "master",
         sends: SendsSpec = None,
@@ -252,7 +259,9 @@ class _SessionTracksMixin(_SessionMixinHost):
         modulations: Sequence[ModulationRoute] | None = None,
         mute: bool = False,
         solo: bool = False,
+        solo_safe: bool = False,
         overlap_mode: OverlapMode = "crossfade",
+        isolate: bool = True,
     ) -> Track:
         """Replace an existing Track in place and prune stale modulation targets."""
         if name not in self.tracks:
@@ -264,16 +273,23 @@ class _SessionTracksMixin(_SessionMixinHost):
             clips=clips,
             pattern=pattern,
             follow_chords=follow_chords,
+            follow_key=follow_key,
+            key_mode=key_mode,
             trim_db=trim_db,
             fader_db=fader_db,
             gain_db=gain_db,
             pan=pan,
+            pan_mode=pan_mode,
+            pan_law=pan_law,
+            pan_l=pan_l,
+            pan_r=pan_r,
             width=width,
             phase_invert=phase_invert,
             offset_beats=offset_beats,
             delay_ms=delay_ms,
             fx=fx,
             midi_fx=midi_fx,
+            articulation_map=articulation_map,
             tuning=tuning,
             bus=bus,
             sends=sends,
@@ -284,8 +300,10 @@ class _SessionTracksMixin(_SessionMixinHost):
             modulations=modulations,
             mute=mute,
             solo=solo,
+            solo_safe=solo_safe,
             overlap_mode=overlap_mode,
             overwrite=True,
+            isolate=isolate,
         )
 
     def remove_track(self, name: str) -> Track:
@@ -360,6 +378,16 @@ class _SessionTracksMixin(_SessionMixinHost):
             ]
         for vca in self.vca_groups.values():
             vca.members = [m for m in vca.members if m not in (name, f"track:{name}")]
+        if name not in self.buses:
+            for cm in getattr(self, "_cue_mixes", {}).values():
+                if name in cm.sends:
+                    cm.sends.pop(name, None)
+        lc = getattr(self, "_listen_config", None)
+        if lc is not None and (
+            lc.target == f"track:{name}"
+            or (lc.target == name and name not in self.buses)
+        ):
+            lc.target = None
         return removed
 
     def rename_track(self, old_name: str, new_name: str) -> Track:
@@ -459,6 +487,24 @@ class _SessionTracksMixin(_SessionMixinHost):
                 )
                 for m in vca.members
             ]
+        if old_name not in self.buses:
+            for cm in getattr(self, "_cue_mixes", {}).values():
+                if old_name in cm.sends:
+                    rebuilt_sends = {}
+                    for k, send_route in cm.sends.items():
+                        if k == old_name:
+                            if getattr(send_route, "target", None) == old_name:
+                                send_route.target = new_name
+                            rebuilt_sends[new_name] = send_route
+                        else:
+                            rebuilt_sends[k] = send_route
+                    cm.sends = rebuilt_sends
+        lc = getattr(self, "_listen_config", None)
+        if lc is not None:
+            if lc.target == f"track:{old_name}":
+                lc.target = f"track:{new_name}"
+            elif lc.target == old_name and old_name not in self.buses:
+                lc.target = new_name
         return track
 
     def add_instrument_track(

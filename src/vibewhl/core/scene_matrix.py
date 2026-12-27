@@ -8,13 +8,18 @@ Compiles an Ableton/Bitwig-style matrix of ``Scene`` rows and per-track
 from __future__ import annotations
 
 import copy
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 
-from vibewhl.core.errors import ParameterValidationError
+from vibewhl.core.errors import (
+    ParameterValidationError,
+    TypeValidationError,
+    validate_finite_float,
+)
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.playlist import (
     AudioClip,
@@ -22,6 +27,8 @@ from vibewhl.core.playlist import (
     Playlist,
     SectionsLane,
 )
+from vibewhl.core.validation import ValidationReport
+from vibewhl.theory.events import NoteEvent
 from vibewhl.theory.meter import MeterChange, MeterMap
 
 FollowActionKind = Literal[
@@ -74,6 +81,18 @@ class ClipSlot:
     length_bars: float | None = None
     follow_action: FollowAction | None = None
     mute: bool = False
+
+    def __post_init__(self) -> None:
+        if self.length_bars is not None:
+            lb = validate_finite_float("ClipSlot.length_bars", self.length_bars)
+            if lb <= 0.0:
+                raise ParameterValidationError(
+                    f"ClipSlot.length_bars must be > 0, got {self.length_bars}",
+                    parameter="length_bars",
+                    value=self.length_bars,
+                )
+            self.length_bars = lb
+        self.mute = bool(self.mute)
 
 
 @dataclass
@@ -488,6 +507,279 @@ class SceneMatrix:
             total_beats=cur_beat,
             scene_sequence=scene_sequence,
         )
+
+    def inspect(self) -> dict[str, Any]:
+        """Return a read-only JSON-safe summary of this SceneMatrix."""
+        track_names = sorted({t for sc in self.scenes for t in sc.slots})
+        return {
+            "beats_per_bar": float(self.beats_per_bar),
+            "scene_count": len(self.scenes),
+            "tracks": track_names,
+            "scenes": [
+                {
+                    "name": sc.name,
+                    "length_bars": float(sc.length_bars),
+                    "tempo": float(sc.tempo) if sc.tempo is not None else None,
+                    "meter": list(sc.meter) if sc.meter is not None else None,
+                    "follow_action": (
+                        {
+                            "action": sc.follow_action.action,
+                            "after_bars": float(sc.follow_action.after_bars),
+                            "chance": float(sc.follow_action.chance),
+                            "alt_action": sc.follow_action.alt_action,
+                        }
+                        if sc.follow_action is not None
+                        else None
+                    ),
+                    "slots": {
+                        tname: {
+                            "clip_type": (
+                                type(slot.clip).__name__
+                                if slot.clip is not None
+                                else None
+                            ),
+                            "length_bars": (
+                                float(slot.length_bars)
+                                if slot.length_bars is not None
+                                else None
+                            ),
+                            "mute": bool(slot.mute),
+                            "follow_action": (
+                                {
+                                    "action": slot.follow_action.action,
+                                    "after_bars": float(slot.follow_action.after_bars),
+                                    "chance": float(slot.follow_action.chance),
+                                    "alt_action": slot.follow_action.alt_action,
+                                }
+                                if slot.follow_action is not None
+                                else None
+                            ),
+                        }
+                        for tname, slot in sc.slots.items()
+                    },
+                }
+                for sc in self.scenes
+            ],
+        }
+
+    def validate(self, *, location: str = "scene_matrix") -> ValidationReport:
+        """Preflight-validate SceneMatrix structure, meters, tempos, and follow-action targets."""
+        report = ValidationReport()
+        if (
+            not math.isfinite(float(self.beats_per_bar))
+            or float(self.beats_per_bar) <= 0.0
+        ):
+            report.add_error(
+                code="invalid_beats_per_bar",
+                location=f"{location}.beats_per_bar",
+                message=f"SceneMatrix.beats_per_bar must be > 0, got {self.beats_per_bar}.",
+                hint="Set beats_per_bar to a positive finite number (e.g. 4.0).",
+            )
+        total = len(self.scenes)
+
+        def _check_fa(fa: FollowAction | None, loc: str) -> None:
+            if fa is None:
+                return
+            for act in (fa.action, fa.alt_action):
+                if str(act).startswith("scene:"):
+                    raw_idx = str(act).split(":", 1)[1].strip()
+                    try:
+                        idx_val = int(raw_idx)
+                    except ValueError:
+                        report.add_error(
+                            code="invalid_follow_action_target",
+                            location=loc,
+                            message=f"FollowAction target {act!r} is not a valid integer scene index.",
+                            hint="Use 'scene:<int>' where 0 <= index < len(scenes).",
+                        )
+                        continue
+                    if not (0 <= idx_val < total):
+                        report.add_error(
+                            code="follow_action_target_out_of_range",
+                            location=loc,
+                            message=f"FollowAction target {act!r} out of range for {total} scene(s).",
+                            hint=f"Choose a scene index in 0..{max(0, total - 1)}.",
+                        )
+
+        for idx, sc in enumerate(self.scenes):
+            sloc = f"{location}.scenes[{idx}]"
+            if not math.isfinite(float(sc.length_bars)) or float(sc.length_bars) <= 0.0:
+                report.add_error(
+                    code="invalid_scene_length",
+                    location=f"{sloc}.length_bars",
+                    message=f"Scene '{sc.name}' length_bars must be > 0, got {sc.length_bars}.",
+                    hint="Set Scene.length_bars to a positive finite number.",
+                )
+            if sc.tempo is not None and (
+                not math.isfinite(float(sc.tempo)) or float(sc.tempo) <= 0.0
+            ):
+                report.add_error(
+                    code="invalid_scene_tempo",
+                    location=f"{sloc}.tempo",
+                    message=f"Scene '{sc.name}' tempo must be > 0, got {sc.tempo}.",
+                    hint="Set Scene.tempo to a positive BPM or None.",
+                )
+            if sc.meter is not None and (
+                len(sc.meter) != 2
+                or int(sc.meter[0]) < 1
+                or int(sc.meter[1]) not in (1, 2, 4, 8, 16, 32)
+            ):
+                report.add_error(
+                    code="invalid_scene_meter",
+                    location=f"{sloc}.meter",
+                    message=f"Scene '{sc.name}' meter must be (numerator >= 1, power-of-2 denominator), got {sc.meter!r}.",
+                    hint="Use a valid time signature tuple like (4, 4) or (3, 4).",
+                )
+            _check_fa(sc.follow_action, f"{sloc}.follow_action")
+            for tname, slot in sc.slots.items():
+                slot_loc = f"{sloc}.slots[{tname!r}]"
+                if slot.length_bars is not None and (
+                    not math.isfinite(float(slot.length_bars))
+                    or float(slot.length_bars) <= 0.0
+                ):
+                    report.add_error(
+                        code="invalid_slot_length",
+                        location=f"{slot_loc}.length_bars",
+                        message=f"ClipSlot '{tname}' length_bars must be > 0, got {slot.length_bars}.",
+                        hint="Set ClipSlot.length_bars > 0 or None.",
+                    )
+                _check_fa(slot.follow_action, f"{slot_loc}.follow_action")
+        return report
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this SceneMatrix (including Pattern notes and follow-actions) to a JSON-safe dict."""
+
+        def _ser_fa(fa: FollowAction | None) -> dict[str, Any] | None:
+            if fa is None:
+                return None
+            return {
+                "action": fa.action,
+                "after_bars": float(fa.after_bars),
+                "chance": float(fa.chance),
+                "alt_action": fa.alt_action,
+            }
+
+        def _ser_slot(slot: ClipSlot) -> dict[str, Any]:
+            clip_data: dict[str, Any] | None = None
+            if isinstance(slot.clip, Pattern):
+                clip_data = {
+                    "type": "Pattern",
+                    "length_beats": slot.clip.length_beats,
+                    "notes": [n.model_dump() for n in slot.clip.notes],
+                }
+            elif isinstance(slot.clip, PatternClip):
+                clip_data = {
+                    "type": "PatternClip",
+                    "start_beat": float(slot.clip.start_beat),
+                    "length_beats": slot.clip.length_beats,
+                    "notes": [n.model_dump() for n in slot.clip.pattern.notes],
+                }
+            return {
+                "clip": clip_data,
+                "length_bars": (
+                    float(slot.length_bars) if slot.length_bars is not None else None
+                ),
+                "follow_action": _ser_fa(slot.follow_action),
+                "mute": bool(slot.mute),
+            }
+
+        return {
+            "beats_per_bar": float(self.beats_per_bar),
+            "scenes": [
+                {
+                    "name": sc.name,
+                    "length_bars": float(sc.length_bars),
+                    "tempo": float(sc.tempo) if sc.tempo is not None else None,
+                    "meter": list(sc.meter) if sc.meter is not None else None,
+                    "follow_action": _ser_fa(sc.follow_action),
+                    "slots": {
+                        tname: _ser_slot(slot) for tname, slot in sc.slots.items()
+                    },
+                }
+                for sc in self.scenes
+            ],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SceneMatrix:
+        """Reconstruct a :class:`SceneMatrix` from :meth:`to_dict` output."""
+        if not isinstance(data, Mapping):
+            raise TypeValidationError(
+                f"SceneMatrix.from_dict expects a mapping, got {type(data).__name__}."
+            )
+
+        def _deser_fa(raw: Any) -> FollowAction | None:
+            if raw is None:
+                return None
+            if not isinstance(raw, Mapping):
+                raise TypeValidationError("FollowAction entry must be a mapping.")
+            return FollowAction(
+                action=str(raw.get("action", "next")),
+                after_bars=float(raw.get("after_bars", 4.0)),
+                chance=float(raw.get("chance", 1.0)),
+                alt_action=str(raw.get("alt_action", "play_again")),
+            )
+
+        matrix = cls(beats_per_bar=float(data.get("beats_per_bar", 4.0)))
+        raw_scenes = data.get("scenes", [])
+        if not isinstance(raw_scenes, list):
+            raise TypeValidationError("SceneMatrix.scenes must be a list.")
+        for sc_raw in raw_scenes:
+            if not isinstance(sc_raw, Mapping):
+                raise TypeValidationError("Scene entry must be a mapping.")
+            raw_meter = sc_raw.get("meter")
+            meter: tuple[int, int] | None = None
+            if raw_meter is not None:
+                if not isinstance(raw_meter, (list, tuple)) or len(raw_meter) != 2:
+                    raise ParameterValidationError(
+                        f"Scene meter must be a 2-element sequence, got {raw_meter!r}."
+                    )
+                meter = (int(raw_meter[0]), int(raw_meter[1]))
+            raw_slots = sc_raw.get("slots", {})
+            if not isinstance(raw_slots, Mapping):
+                raise TypeValidationError("Scene.slots must be a mapping.")
+            slots: dict[str, ClipSlot] = {}
+            for tname, slot_raw in raw_slots.items():
+                if not isinstance(slot_raw, Mapping):
+                    raise TypeValidationError("ClipSlot entry must be a mapping.")
+                clip_obj: Pattern | PatternClip | AudioClip | None = None
+                clip_raw = slot_raw.get("clip")
+                if isinstance(clip_raw, Mapping):
+                    ctype = clip_raw.get("type")
+                    notes = [
+                        NoteEvent.model_validate(n) for n in clip_raw.get("notes", [])
+                    ]
+                    if ctype == "Pattern":
+                        clip_obj = Pattern(
+                            notes=notes,
+                            length_beats=clip_raw.get("length_beats"),
+                        )
+                    elif ctype == "PatternClip":
+                        clip_obj = PatternClip(
+                            pattern=Pattern(
+                                notes=notes,
+                                length_beats=clip_raw.get("length_beats"),
+                            ),
+                            start_beat=float(clip_raw.get("start_beat", 0.0)),
+                            length_beats=clip_raw.get("length_beats"),
+                        )
+                slots[str(tname)] = ClipSlot(
+                    clip=clip_obj,
+                    length_bars=slot_raw.get("length_bars"),
+                    follow_action=_deser_fa(slot_raw.get("follow_action")),
+                    mute=bool(slot_raw.get("mute", False)),
+                )
+            matrix.add_scene(
+                name=str(sc_raw.get("name", "Scene")),
+                slots=slots,
+                length_bars=float(sc_raw.get("length_bars", 4.0)),
+                tempo=(
+                    float(sc_raw["tempo"]) if sc_raw.get("tempo") is not None else None
+                ),
+                meter=meter,
+                follow_action=_deser_fa(sc_raw.get("follow_action")),
+            )
+        return matrix
 
 
 __all__ = [

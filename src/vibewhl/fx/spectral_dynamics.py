@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from vibewhl.core.automation import AutomationLane, AutomationPoint
-from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer, validate_audio_buffer
 from vibewhl.core.errors import ParameterValidationError, validate_finite_float
 
 if TYPE_CHECKING:
@@ -59,6 +59,9 @@ def spectral_sidechain_duck(
     where the sidechain exceeds ``threshold_db`` within ``[min_hz, max_hz]``.
     When ``sidechain`` is ``None``, self-keys on ``buf`` cleanly.
     """
+    buf = validate_audio_buffer(buf, parameter="buf")
+    if sidechain is not None:
+        sidechain = validate_audio_buffer(sidechain, parameter="sidechain")
     thresh = _validate_range("threshold_db", threshold_db, -80.0, 0.0)
     rat = _validate_range("ratio", ratio, 1.0, 20.0)
     max_red = _validate_range("max_reduction_db", max_reduction_db, 0.0, 48.0)
@@ -70,7 +73,11 @@ def spectral_sidechain_duck(
     fft = int(_validate_range("n_fft", float(n_fft), 256.0, 8192.0))
     hop = int(_validate_range("hop_length", float(hop_length), 64.0, float(fft // 2)))
     if hi_hz < lo_hz:
-        lo_hz, hi_hz = hi_hz, lo_hz
+        raise ParameterValidationError(
+            f"max_hz ({hi_hz}) must be >= min_hz ({lo_hz})",
+            parameter="max_hz",
+            value=hi_hz,
+        )
 
     if buf.num_samples == 0 or m <= 0.0 or max_red <= 0.0 or rat <= 1.0 + 1e-6:
         return AudioBuffer(buf.data.copy())
@@ -145,6 +152,9 @@ def _compute_vocal_rider_gain_db_frames(
     hop_ms: float = 20.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute ``(frame_times_sec, gain_db_per_frame)`` for the vocal rider."""
+    buf = validate_audio_buffer(buf, parameter="buf")
+    if sidechain is not None:
+        sidechain = validate_audio_buffer(sidechain, parameter="sidechain")
     tgt = _validate_range("target_db", target_db, -48.0, 0.0)
     sens = _validate_range("sensitivity", sensitivity, 0.0, 1.0)
     boost = _validate_range("max_boost_db", max_boost_db, 0.0, 24.0)
@@ -267,6 +277,9 @@ def vocal_rider(
     mix: float = 1.0,
 ) -> AudioBuffer:
     """Automatic vocal fader rider maintaining consistent level with optional backing sidechain."""
+    buf = validate_audio_buffer(buf, parameter="buf")
+    if sidechain is not None:
+        sidechain = validate_audio_buffer(sidechain, parameter="sidechain")
     m = _validate_range("mix", mix, 0.0, 1.0)
     if buf.num_samples == 0 or m <= 0.0:
         return AudioBuffer(buf.data.copy())

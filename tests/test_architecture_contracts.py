@@ -1298,3 +1298,37 @@ def test_dawproject_interchange_field_coverage_contract() -> None:
         assert not invalid, (
             f"Invalid DAWproject coverage modes for {model_name}: {invalid}"
         )
+
+
+def test_docs_canonical_symbols_and_cli_flags_no_drift() -> None:
+    """Verify GLOSSARY.md, SPEC.md, AGENTS.md, README.md, and SKILL.md stay in sync with live CLI/API contracts."""
+    glossary = (REPO_ROOT / "GLOSSARY.md").read_text(encoding="utf-8")
+    spec = (REPO_ROOT / "SPEC.md").read_text(encoding="utf-8")
+    agents = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    skill = (REPO_ROOT / ".agents" / "skills" / "vibe-producer" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+
+    # GLOSSARY.md PanMode & Delivery Preset canonical refs
+    assert "stereo_combined" not in glossary
+    assert "dual_pan" not in glossary
+    assert "`PanMode`: `balance`, `stereo`, `dual`" in glossary
+    assert "vibewhl.core._loudness" not in glossary
+    assert "vibewhl.fx.master" in glossary
+
+    # SPEC.md CLI flags & catalog counts
+    assert "warp <input> <output> [--speed" not in spec
+    assert "separate-stems <wav> --out <dir>" not in spec
+    assert "separate-stems <wav> --out-dir <dir>" in spec
+    assert "modulator_catalog()" in spec
+    assert "59 entries" in spec
+
+    # AGENTS.md, README.md, and SKILL.md document modulators catalog
+    assert "modulator_catalog" in agents
+    assert (
+        "--kind all|instruments|effects|midi_fx|modulators|export|subsystems" in agents
+    )
+    assert "vibewhl catalog --kind modulators" in readme
+    assert "59 MIDI FX" in skill
+    assert "--kind modulators" in skill

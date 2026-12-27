@@ -1612,9 +1612,11 @@ def _serialize_sidecar_modulations(
     from vibewhl.core._modulator_registry import serialize_modulator
 
     modulators_out: dict[str, Any] = {}
+    dropped_mod_names: set[str] = set()
     for mod_name, mod_obj in getattr(session, "modulators", {}).items():
         ser = serialize_modulator(mod_obj)
         if ser is None:
+            dropped_mod_names.add(str(mod_name))
             if report is not None:
                 report.add_dropped(
                     "modulator",
@@ -1624,9 +1626,20 @@ def _serialize_sidecar_modulations(
             continue
         modulators_out[str(mod_name)] = ser
 
+    def _serialize_route_checked(route: Any, label: str) -> dict[str, Any] | None:
+        if isinstance(route.source, str) and route.source in dropped_mod_names:
+            if report is not None:
+                report.add_dropped(
+                    "modulation",
+                    f"{label}:{route.target}",
+                    f"Modulation route referencing dropped modulator {route.source!r} pruned from sidecar.",
+                )
+            return None
+        return _serialize_sidecar_modulation_route(route, label=label, report=report)
+
     session_mods_out: list[dict[str, Any]] = []
     for route in getattr(session, "modulations", []):
-        enc = _serialize_sidecar_modulation_route(route, label="session", report=report)
+        enc = _serialize_route_checked(route, "session")
         if enc is not None:
             session_mods_out.append(enc)
 
@@ -1634,9 +1647,7 @@ def _serialize_sidecar_modulations(
     for t_name, trk in session.tracks.items():
         t_routes: list[dict[str, Any]] = []
         for route in getattr(trk, "modulations", []):
-            enc = _serialize_sidecar_modulation_route(
-                route, label=f"track:{t_name}", report=report
-            )
+            enc = _serialize_route_checked(route, f"track:{t_name}")
             if enc is not None:
                 t_routes.append(enc)
         if t_routes:
@@ -1646,9 +1657,7 @@ def _serialize_sidecar_modulations(
     for b_name, bus in session.buses.items():
         b_routes: list[dict[str, Any]] = []
         for route in getattr(bus, "modulations", []):
-            enc = _serialize_sidecar_modulation_route(
-                route, label=f"bus:{b_name}", report=report
-            )
+            enc = _serialize_route_checked(route, f"bus:{b_name}")
             if enc is not None:
                 b_routes.append(enc)
         if b_routes:
@@ -2262,16 +2271,81 @@ def _parse_sidecar_modulations_block(data: Mapping[str, Any]) -> dict[str, Any]:
     from vibewhl.core._modulator_registry import deserialize_modulator
 
     parsed_modulators: dict[str, Any] = {}
+    dropped_modulators: list[tuple[str, str]] = []
+    dropped_mod_names: set[str] = set()
+    dropped_routes: list[tuple[str, str]] = []
+
     raw_mods = data.get("modulators")
     if raw_mods is not None:
         if not isinstance(raw_mods, dict):
             raise TypeValidationError("Sidecar 'modulators' field must be an object.")
         for mod_name, mod_spec in raw_mods.items():
             if not isinstance(mod_name, str) or not mod_name:
-                raise ParameterValidationError(
-                    "Sidecar modulator name must be a non-empty string."
+                dropped_modulators.append(
+                    (
+                        str(mod_name),
+                        "Sidecar modulator name must be a non-empty string.",
+                    )
                 )
-            parsed_modulators[mod_name] = deserialize_modulator(mod_spec)
+                continue
+            if (
+                isinstance(mod_spec, Mapping)
+                and mod_spec.get("class") == "AquanodeModularPatchModulator"
+            ):
+                dropped_mod_names.add(mod_name)
+                dropped_modulators.append(
+                    (
+                        mod_name,
+                        "AquanodeModularPatchModulator cannot be deserialized from sidecar.",
+                    )
+                )
+                continue
+            try:
+                parsed_modulators[mod_name] = deserialize_modulator(mod_spec)
+            except (
+                ParameterValidationError,
+                TypeValidationError,
+                ValueError,
+                TypeError,
+                KeyError,
+            ) as exc:
+                dropped_mod_names.add(mod_name)
+                dropped_modulators.append(
+                    (
+                        mod_name,
+                        f"Failed to deserialize sidecar modulator '{mod_name}': {exc}",
+                    )
+                )
+
+    def _parse_route_isolated(item: Any, label: str) -> Any | None:
+        try:
+            route = _parse_sidecar_modulation_route(item, label)
+        except (
+            ParameterValidationError,
+            TypeValidationError,
+            ValueError,
+            TypeError,
+            KeyError,
+        ) as exc:
+            dropped_routes.append(
+                (
+                    label,
+                    f"Failed to deserialize sidecar modulation route {label}: {exc}",
+                )
+            )
+            return None
+        if isinstance(route.source, str) and (
+            route.source in dropped_mod_names
+            or (raw_mods is not None and route.source not in parsed_modulators)
+        ):
+            dropped_routes.append(
+                (
+                    f"{label}:{route.target}",
+                    f"Pruned orphaned modulation route referencing unavailable modulator {route.source!r}.",
+                )
+            )
+            return None
+        return route
 
     parsed_modulations: list[Any] = []
     raw_routes = data.get("modulations")
@@ -2279,9 +2353,9 @@ def _parse_sidecar_modulations_block(data: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(raw_routes, list):
             raise TypeValidationError("Sidecar 'modulations' field must be a list.")
         for idx, item in enumerate(raw_routes):
-            parsed_modulations.append(
-                _parse_sidecar_modulation_route(item, f"modulations[{idx}]")
-            )
+            route = _parse_route_isolated(item, f"modulations[{idx}]")
+            if route is not None:
+                parsed_modulations.append(route)
 
     parsed_track_mods: dict[str, list[Any]] = {}
     raw_tmods = data.get("track_modulations")
@@ -2295,12 +2369,14 @@ def _parse_sidecar_modulations_block(data: Mapping[str, Any]) -> dict[str, Any]:
                 raise TypeValidationError(
                     f"Sidecar track_modulations[{t_name!r}] must be a list."
                 )
-            parsed_track_mods[str(t_name)] = [
-                _parse_sidecar_modulation_route(
+            kept: list[Any] = []
+            for idx, item in enumerate(r_list):
+                route = _parse_route_isolated(
                     item, f"track_modulations[{t_name!r}][{idx}]"
                 )
-                for idx, item in enumerate(r_list)
-            ]
+                if route is not None:
+                    kept.append(route)
+            parsed_track_mods[str(t_name)] = kept
 
     parsed_bus_mods: dict[str, list[Any]] = {}
     raw_bmods = data.get("bus_modulations")
@@ -2314,18 +2390,22 @@ def _parse_sidecar_modulations_block(data: Mapping[str, Any]) -> dict[str, Any]:
                 raise TypeValidationError(
                     f"Sidecar bus_modulations[{b_name!r}] must be a list."
                 )
-            parsed_bus_mods[str(b_name)] = [
-                _parse_sidecar_modulation_route(
+            kept = []
+            for idx, item in enumerate(r_list):
+                route = _parse_route_isolated(
                     item, f"bus_modulations[{b_name!r}][{idx}]"
                 )
-                for idx, item in enumerate(r_list)
-            ]
+                if route is not None:
+                    kept.append(route)
+            parsed_bus_mods[str(b_name)] = kept
 
     return {
         "modulators": parsed_modulators,
         "modulations": parsed_modulations,
         "track_modulations": parsed_track_mods,
         "bus_modulations": parsed_bus_mods,
+        "dropped_modulators": dropped_modulators,
+        "dropped_modulation_routes": dropped_routes,
     }
 
 
@@ -5486,6 +5566,12 @@ def import_dawproject(
                 for mod_name, mod_obj in parsed_sidecar.get("modulators", {}).items():
                     session.modulators[str(mod_name)] = mod_obj
                     report.add_converted(f"sidecar:modulator:{mod_name}")
+                for mod_name, reason in parsed_sidecar.get("dropped_modulators", []):
+                    report.add_dropped("modulator", str(mod_name), str(reason))
+                for route_label, reason in parsed_sidecar.get(
+                    "dropped_modulation_routes", []
+                ):
+                    report.add_dropped("modulation", str(route_label), str(reason))
                 sidecar_mod_routes = parsed_sidecar.get("modulations", [])
                 if sidecar_mod_routes:
                     session.modulations.extend(sidecar_mod_routes)

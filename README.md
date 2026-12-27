@@ -139,6 +139,7 @@ vibewhl genres
 
 # Inspect built-in instrument engines (190) and FXChain stages (298)
 vibewhl catalog
+vibewhl catalog --kind modulators
 vibewhl catalog reverb
 vibewhl catalog --summary --limit 10 --offset 0 --compact
 

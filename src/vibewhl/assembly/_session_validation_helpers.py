@@ -350,37 +350,87 @@ def validate_channel_delays_and_offsets_helper(session: Any, report: Any) -> Non
 
 
 def validate_control_room_helper(session: Any, report: Any) -> None:
-    """Validate Session.control_room dim_db finiteness and FXChain."""
+    """Validate Session.control_room, cue_mixes, and listen_config."""
     from vibewhl.fx.chain import FXChain
 
     cr = getattr(session, "_control_room", None)
-    if cr is None:
-        return
-    try:
-        validate_finite_float(
-            "ControlRoomConfig.dim_db",
-            cr.dim_db,
-            location="control_room.dim_db",
-        )
-    except ParameterValidationError as exc:
-        report.add_error(
-            code="invalid_control_room_dim_db",
-            location="control_room.dim_db",
-            message=str(exc),
-            hint="Set control_room.dim_db to a finite dB value (e.g. -12.0 or 0.0).",
-        )
-    if cr.fx is not None:
-        if isinstance(cr.fx, FXChain):
-            report.extend(cr.fx.validate(location="control_room.fx"))
-        else:
+    if cr is not None:
+        try:
+            validate_finite_float(
+                "ControlRoomConfig.dim_db",
+                cr.dim_db,
+                location="control_room.dim_db",
+            )
+        except ParameterValidationError as exc:
             report.add_error(
-                code="invalid_control_room_fx",
-                location="control_room.fx",
-                message=(
-                    "ControlRoomConfig.fx must be an FXChain or None, "
-                    f"got {type(cr.fx).__name__}."
-                ),
-                hint="Pass an FXChain instance or None for control_room.fx.",
+                code="invalid_control_room_dim_db",
+                location="control_room.dim_db",
+                message=str(exc),
+                hint="Set control_room.dim_db to a finite dB value (e.g. -12.0 or 0.0).",
+            )
+        if cr.fx is not None:
+            if isinstance(cr.fx, FXChain):
+                report.extend(cr.fx.validate(location="control_room.fx"))
+            else:
+                report.add_error(
+                    code="invalid_control_room_fx",
+                    location="control_room.fx",
+                    message=(
+                        "ControlRoomConfig.fx must be an FXChain or None, "
+                        f"got {type(cr.fx).__name__}."
+                    ),
+                    hint="Pass an FXChain instance or None for control_room.fx.",
+                )
+
+    # Validate Cue Mixes (send targets and FX chains)
+    cue_mixes = getattr(session, "_cue_mixes", None)
+    if isinstance(cue_mixes, dict):
+        all_sources = sorted(set(session.tracks.keys()) | set(session.buses.keys()))
+        for cname, cm in cue_mixes.items():
+            for src_name in cm.sends:
+                if src_name not in session.tracks and src_name not in session.buses:
+                    avail = ", ".join(all_sources) or "(none)"
+                    report.add_error(
+                        code="unknown_cue_send_target",
+                        location=f"cue_mix:{cname}.sends.{src_name}",
+                        message=(
+                            f"CueMix '{cname}' references unknown track/bus '{src_name}'."
+                        ),
+                        hint=f"Choose an existing track or bus: {avail}.",
+                    )
+            if cm.fx is not None:
+                if isinstance(cm.fx, FXChain):
+                    report.extend(cm.fx.validate(location=f"cue_mix:{cname}.fx"))
+                else:
+                    report.add_error(
+                        code="invalid_cue_mix_fx",
+                        location=f"cue_mix:{cname}.fx",
+                        message=(
+                            f"CueMix '{cname}' fx must be an FXChain or None, "
+                            f"got {type(cm.fx).__name__}."
+                        ),
+                        hint="Pass an FXChain instance or None for CueMix.fx.",
+                    )
+
+    # Validate ListenConfig target
+    lc = getattr(session, "_listen_config", None)
+    if lc is not None and lc.target is not None:
+        tgt = str(lc.target)
+        valid_target = False
+        if tgt.startswith("track:"):
+            valid_target = tgt[6:] in session.tracks
+        elif tgt.startswith("bus:"):
+            valid_target = tgt[4:] in session.buses
+        else:
+            valid_target = tgt in session.tracks or tgt in session.buses
+        if not valid_target:
+            avail_list = sorted(set(session.tracks.keys()) | set(session.buses.keys()))
+            avail = ", ".join(avail_list) or "(none)"
+            report.add_error(
+                code="unknown_listen_target",
+                location="listen_config.target",
+                message=f"ListenConfig target '{tgt}' does not match any track or bus.",
+                hint=f"Set listen target to an existing track or bus ({avail}) or None.",
             )
 
 

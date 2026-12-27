@@ -423,6 +423,53 @@ class ArticulationMap:
             "rules": {k: rule.to_dict() for k, rule in sorted(self.rules.items())},
         }
 
+    def inspect(self) -> dict[str, Any]:
+        """Return a read-only JSON-safe summary of this ArticulationMap."""
+        return {
+            "name": str(self.name),
+            "default_articulation": self.default_articulation,
+            "rule_count": len(self.rules),
+            "rules": {k: rule.to_dict() for k, rule in sorted(self.rules.items())},
+        }
+
+    def validate(self, *, location: str = "articulation_map") -> Any:
+        """Preflight-validate rules and default articulation reference."""
+        from vibewhl.core.validation import ValidationReport
+
+        report = ValidationReport()
+        if not str(self.name).strip():
+            report.add_error(
+                code="invalid_articulation_map_name",
+                location=f"{location}.name",
+                message="ArticulationMap.name must be a non-empty string.",
+                hint="Provide a non-empty name for ArticulationMap.",
+            )
+        if (
+            self.default_articulation is not None
+            and self.default_articulation not in self.rules
+        ):
+            report.add_error(
+                code="unknown_default_articulation",
+                location=f"{location}.default_articulation",
+                message=(
+                    f"ArticulationMap default_articulation {self.default_articulation!r} "
+                    f"is not in rules ({sorted(self.rules)})."
+                ),
+                hint="Register a matching ArticulationRule or set default_articulation=None.",
+            )
+        for key, rule in sorted(self.rules.items()):
+            if not isinstance(rule, ArticulationRule):
+                report.add_error(
+                    code="invalid_articulation_rule",
+                    location=f"{location}.rules[{key!r}]",
+                    message=(
+                        f"ArticulationMap rule {key!r} must be an ArticulationRule, "
+                        f"got {type(rule).__name__}."
+                    ),
+                    hint="Use ArticulationRule instances in ArticulationMap.rules.",
+                )
+        return report
+
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ArticulationMap:
         """Reconstruct and validate an :class:`ArticulationMap` from a dictionary."""

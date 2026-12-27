@@ -589,6 +589,11 @@ def _build_effect_catalog_snapshot(
             "render_parameters": [],
             "dispatch": {
                 "mode": desc.dispatch_mode,
+                "factory_mode": (
+                    "studio_fx"
+                    if desc.dispatch_mode == "studio_fx"
+                    else "fx_chain_method"
+                ),
                 "chain_method": (
                     "studio_fx" if desc.dispatch_mode == "studio_fx" else name
                 ),
@@ -903,18 +908,31 @@ def _build_effect_catalog_snapshot(
                     and stage_p.get("description") is not None
                 ):
                     item["description"] = stage_p["description"]
+        entry_kind = (
+            "standalone"
+            if is_duplicate_stage
+            else _NON_PROCESSOR_CATALOG_KINDS.get(name, "standalone")
+        )
+        extra_factory_mode = "callable"
+        if entry_kind == "standalone" and not inspect.isclass(fn):
+            try:
+                sig_params = list(inspect.signature(fn).parameters.values())
+            except (TypeError, ValueError):
+                sig_params = []
+            if sig_params and sig_params[0].name in ("buf", "buffer", "audio"):
+                extra_factory_mode = "standalone_buffer_fn"
         entries[key] = {
             "name": key,
-            "kind": (
-                "standalone"
-                if is_duplicate_stage
-                else _NON_PROCESSOR_CATALOG_KINDS.get(name, "standalone")
-            ),
+            "kind": entry_kind,
             "category": category,
             "tags": [category],
             "presets": presets,
             "parameters": params,
             "render_parameters": [],
+            "dispatch": {
+                "factory_mode": extra_factory_mode,
+                "chain_method": None,
+            },
             "description": doc[0] if doc else "",
         }
     entries["goal_knob"] = {
@@ -925,6 +943,7 @@ def _build_effect_catalog_snapshot(
         "presets": list(GOAL_KNOB_NAMES),
         "parameters": _param_meta(goal_knob),
         "render_parameters": [],
+        "dispatch": {"factory_mode": "callable", "chain_method": None},
         "description": "One-knob LYNX-inspired mixing macro returning a declarative FXChain.",
     }
     entries["get_track_chain"] = {
@@ -935,6 +954,7 @@ def _build_effect_catalog_snapshot(
         "presets": sorted(TRACK_CHAIN_PRESETS),
         "parameters": _param_meta(get_track_chain),
         "render_parameters": [],
+        "dispatch": {"factory_mode": "callable", "chain_method": None},
         "description": "Named anti-harshness Track/Bus FXChain preset builder.",
     }
     entries["TRACK_CHAIN_PRESETS"] = {
@@ -945,6 +965,7 @@ def _build_effect_catalog_snapshot(
         "presets": sorted(TRACK_CHAIN_PRESETS),
         "parameters": _param_meta(get_track_chain),
         "render_parameters": [],
+        "dispatch": {"factory_mode": "constant", "chain_method": None},
         "description": "Named anti-harshness Track/Bus FX chain presets for get_track_chain(name, bpm=...).",
     }
     if include_deprecated:
@@ -956,6 +977,7 @@ def _build_effect_catalog_snapshot(
             "presets": sorted(TRACK_CHAIN_PRESETS),
             "parameters": _param_meta(get_track_chain),
             "render_parameters": [],
+            "dispatch": {"factory_mode": "callable", "chain_method": None},
             "deprecated": True,
             "description": "Deprecated alias for get_track_chain(name, bpm=...).",
         }
@@ -967,6 +989,7 @@ def _build_effect_catalog_snapshot(
             "presets": sorted(TRACK_CHAIN_PRESETS),
             "parameters": _param_meta(get_track_chain),
             "render_parameters": [],
+            "dispatch": {"factory_mode": "constant", "chain_method": None},
             "deprecated": True,
             "description": "Deprecated alias for TRACK_CHAIN_PRESETS.",
         }
@@ -978,6 +1001,7 @@ def _build_effect_catalog_snapshot(
         "presets": sorted(MASTER_LOOKS),
         "parameters": _param_meta(MasterLook),
         "render_parameters": [],
+        "dispatch": {"factory_mode": "constant", "chain_method": None},
         "description": "Named mastering looks for Session.render(master_look=...).",
     }
     import vibewhl.fx as _fx_pkg
@@ -1402,6 +1426,11 @@ def _build_midi_fx_catalog_snapshot() -> dict[str, dict[str, Any]]:
             "presets": list(presets),
             "parameters": _param_meta(fn),
             "description": doc[0] if doc else "",
+            "import_path": f"vibewhl.core.midi_fx.MidiFXChain.{name}",
+            "dispatch": {
+                "factory_mode": "midi_fx_chain_method",
+                "chain_method": name,
+            },
         }
 
     from vibewhl.core.midi_fx_rack import MidiFXRack
@@ -1417,6 +1446,10 @@ def _build_midi_fx_catalog_snapshot() -> dict[str, dict[str, Any]]:
         "parameters": _param_meta(MidiFXRack),
         "description": rack_doc[0] if rack_doc else "",
         "import_path": "vibewhl.core.midi_fx_rack.MidiFXRack",
+        "dispatch": {
+            "factory_mode": "callable",
+            "chain_method": None,
+        },
     }
 
     _enrich_catalog_choices(entries)
@@ -1458,6 +1491,10 @@ def _build_modulator_catalog_snapshot() -> dict[str, dict[str, Any]]:
             "parameters": _param_meta(cls.__init__),
             "description": doc[0] if doc else "",
             "import_path": f"{spec.module_path}.{cls_name}",
+            "dispatch": {
+                "factory_mode": "callable",
+                "chain_method": None,
+            },
         }
     return entries
 
@@ -1995,6 +2032,138 @@ def _build_subsystem_catalog_snapshot() -> dict[str, dict[str, Any]]:
             ),
             description="Pure-Python generative MIDI sequencers, harmonizers, and rhythmic processors.",
         ),
+        SubsystemSpec(
+            name="spatial_ambisonics",
+            category="spatial",
+            tags=(
+                "spatial",
+                "ambisonics",
+                "foa",
+                "binaural",
+                "surround",
+                "multichannel",
+            ),
+            symbol_refs=(
+                ("vibewhl.core.multichannel", "MultichannelBuffer"),
+                ("vibewhl.core.multichannel", "ChannelLayout"),
+                ("vibewhl.fx.ambisonics", "encode_foa_ambix"),
+                ("vibewhl.fx.ambisonics", "decode_foa_binaural"),
+                ("vibewhl.fx.ambisonics", "rotate_foa_ambix"),
+                ("vibewhl.assembly.spatial_scene", "SpatialScene"),
+                ("vibewhl.assembly.spatial_scene", "SpatialSource"),
+            ),
+            description="Multichannel layouts, First-Order Ambisonics (AmbiX/FuMa) encoding/decoding/rotation, and 3D SpatialScene rendering.",
+        ),
+        SubsystemSpec(
+            name="audio_alignment",
+            category="audio",
+            tags=("alignment", "phase", "multi-mic", "vocal-double", "warp", "timing"),
+            symbol_refs=(
+                ("vibewhl.core.alignment", "AlignmentReport"),
+                ("vibewhl.core.alignment", "align_clip_to_guide"),
+                ("vibewhl.core.alignment", "align_audio_warp_markers"),
+                ("vibewhl.core.alignment", "align_audio_pitch_map"),
+            ),
+            description="Phase-coherent multi-mic time alignment and vocal double/harmony timing alignment.",
+        ),
+        SubsystemSpec(
+            name="control_room_dsp",
+            category="mixing",
+            tags=(
+                "control-room",
+                "monitor",
+                "speaker-profile",
+                "crossfeed",
+                "headphone-cal",
+            ),
+            symbol_refs=(
+                ("vibewhl.fx.control_room", "SPEAKER_PROFILES"),
+                ("vibewhl.fx.control_room", "CHANNEL_MODES"),
+                ("vibewhl.fx.control_room", "HeadphoneCalBand"),
+                ("vibewhl.fx.control_room", "apply_binaural_crossfeed"),
+                ("vibewhl.fx.control_room", "apply_headphone_cal"),
+                ("vibewhl.fx.control_room", "apply_control_room_dsp"),
+            ),
+            description="Control Room monitoring DSP: speaker translation profiles, binaural crossfeed, headphone calibration, and channel audition modes.",
+        ),
+        SubsystemSpec(
+            name="spectral_dynamics",
+            category="dynamics",
+            tags=("spectral", "dynamics", "sidechain", "ducking", "vocal-rider"),
+            symbol_refs=(
+                ("vibewhl.fx.spectral_dynamics", "spectral_sidechain_duck"),
+                ("vibewhl.fx.spectral_dynamics", "vocal_rider"),
+                ("vibewhl.fx.spectral_dynamics", "analyze_vocal_rider_lane"),
+            ),
+            description="Frequency-selective STFT spectral sidechain ducking and automated vocal level riding.",
+        ),
+        SubsystemSpec(
+            name="scene_matrix",
+            category="workflow",
+            tags=("scene", "matrix", "clip", "launcher", "follow-action", "session"),
+            symbol_refs=(
+                ("vibewhl.core.scene_matrix", "SceneMatrix"),
+                ("vibewhl.core.scene_matrix", "Scene"),
+                ("vibewhl.core.scene_matrix", "ClipSlot"),
+                ("vibewhl.core.scene_matrix", "FollowAction"),
+            ),
+            description="Non-linear clip-launching scene matrix with follow actions compiling to deterministic playlists.",
+        ),
+        SubsystemSpec(
+            name="articulation_maps",
+            category="midi",
+            tags=("articulation", "keyswitch", "expression", "orchestral", "midi"),
+            symbol_refs=(
+                ("vibewhl.core.articulation", "ArticulationMap"),
+                ("vibewhl.core.articulation", "ArticulationRule"),
+            ),
+            description="Declarative orchestral articulation maps translating symbolic note articulations to keyswitches, CC, and program changes.",
+        ),
+        SubsystemSpec(
+            name="album_mastering",
+            category="mastering",
+            tags=("album", "montage", "ddp", "cue-sheet", "mastering", "crossfade"),
+            symbol_refs=(
+                ("vibewhl.assembly.album", "AlbumTrack"),
+                ("vibewhl.assembly.album", "AlbumMontage"),
+                ("vibewhl.assembly.album", "AlbumMasterReport"),
+            ),
+            description="Multi-track album mastering montage with loudness normalization, gap/crossfade sequencing, and CUE sheet generation.",
+        ),
+        SubsystemSpec(
+            name="timeline_interchange",
+            category="interchange",
+            tags=("timeline", "cues", "markers", "srt", "vtt", "edl", "fcpxml", "csv"),
+            presets=("csv", "edl", "fcpxml", "srt", "vtt"),
+            symbol_refs=(
+                ("vibewhl.core.timeline_interchange", "TimelineCue"),
+                ("vibewhl.core.timeline_interchange", "export_timeline_cues"),
+                ("vibewhl.core.timeline_interchange", "import_timeline_cues"),
+                ("vibewhl.core.timeline_interchange", "apply_cues_to_lanes"),
+            ),
+            description="Timeline marker, section, and subtitle cue interchange across CSV, CMX3600 EDL, FCPXML, SRT, and WebVTT.",
+        ),
+        SubsystemSpec(
+            name="reaper_rpp",
+            category="interchange",
+            tags=("reaper", "rpp", "interchange", "export", "import", "daw"),
+            symbol_refs=(
+                ("vibewhl.assembly.rpp", "export_rpp"),
+                ("vibewhl.assembly.rpp", "import_rpp"),
+            ),
+            description="REAPER (.rpp) project interchange for tracks, tempo maps, regions, markers, and MIDI items.",
+        ),
+        SubsystemSpec(
+            name="autosampler",
+            category="instruments",
+            tags=("autosampler", "sfz", "sampling", "multisample", "instrument"),
+            symbol_refs=(
+                ("vibewhl.instruments.autosampler", "AutoSampleConfig"),
+                ("vibewhl.instruments.autosampler", "AutoSampleResult"),
+                ("vibewhl.instruments.autosampler", "auto_sample"),
+            ),
+            description="Automated instrument multi-sampling and SFZ bank generation across pitch and velocity layers.",
+        ),
     )
 
     return {spec.name: spec.to_entry() for spec in specs}
@@ -2007,6 +2176,7 @@ class CatalogRegistry:
         "instruments",
         "effects",
         "midi_fx",
+        "modulators",
         "export",
         "subsystems",
     )
@@ -2017,6 +2187,8 @@ class CatalogRegistry:
         "effect": "effects",
         "effects": "effects",
         "midi_fx": "midi_fx",
+        "modulator": "modulators",
+        "modulators": "modulators",
         "export": "export",
         "subsystem": "subsystems",
         "subsystems": "subsystems",
@@ -2026,6 +2198,7 @@ class CatalogRegistry:
         "instruments": ("instrument", "generator"),
         "effects": CATALOG_EFFECT_KINDS,
         "midi_fx": ("midi_fx_stage", "midi_fx_rack"),
+        "modulators": ("modulator",),
         "export": (
             "export_format",
             "export_config",
@@ -2096,6 +2269,7 @@ class CatalogRegistry:
                 else {}
             ),
             "midi_fx": midi_fx_catalog(query) if _want("midi_fx") else {},
+            "modulators": modulator_catalog(query) if _want("modulators") else {},
             "export": export_catalog(query) if _want("export") else {},
             "subsystems": subsystem_catalog(query) if _want("subsystems") else {},
         }
@@ -2109,6 +2283,43 @@ class CatalogRegistry:
 
         return out
 
+    @staticmethod
+    def _resolve_import_path(import_path: str) -> Any:
+        import importlib
+
+        parts = import_path.split(".")
+        for split_idx in range(len(parts) - 1, 0, -1):
+            try:
+                obj: Any = importlib.import_module(".".join(parts[:split_idx]))
+            except ModuleNotFoundError:
+                continue
+            for attr in parts[split_idx:]:
+                obj = getattr(obj, attr)
+            return obj
+        from vibewhl.core.errors import LookupValidationError
+
+        raise LookupValidationError(f"Could not resolve import path '{import_path}'.")
+
+    @staticmethod
+    def _bind_or_raise(
+        target: Any,
+        name: str,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> None:
+        from vibewhl.core.errors import ParameterValidationError
+
+        try:
+            sig = inspect.signature(target)
+        except (TypeError, ValueError):
+            return
+        try:
+            sig.bind(*args, **kwargs)
+        except TypeError as exc:
+            raise ParameterValidationError(
+                f"Invalid arguments for catalog entry '{name}': {exc}"
+            ) from exc
+
     def create(
         self,
         name: str,
@@ -2116,9 +2327,9 @@ class CatalogRegistry:
         kind: str | None = None,
         **kwargs: Any,
     ) -> Any:
-        """Lazily instantiate a cataloged instrument, effect, or MIDI FX stage by name."""
+        """Lazily instantiate a cataloged instrument, effect, MIDI FX, or modulator by name."""
         from vibewhl.assembly.registry import get_instrument_registry
-        from vibewhl.core.errors import LookupValidationError
+        from vibewhl.core.errors import LookupValidationError, ParameterValidationError
 
         kind_norm = (
             kind.strip().lower() if isinstance(kind, str) and kind.strip() else None
@@ -2128,7 +2339,12 @@ class CatalogRegistry:
             inst_reg = get_instrument_registry()
             inst_cat, _ = inst_reg._get_catalog_snapshot()
             if name in inst_cat:
-                return inst_reg.create(name, **kwargs)
+                try:
+                    return inst_reg.create(name, **kwargs)
+                except TypeError as exc:
+                    raise ParameterValidationError(
+                        f"Invalid arguments for instrument '{name}': {exc}"
+                    ) from exc
             if kind_norm is not None:
                 raise LookupValidationError(
                     f"Unknown instrument '{name}'.",
@@ -2139,23 +2355,58 @@ class CatalogRegistry:
             fx_cat, _ = _get_effect_catalog_snapshot(
                 include_standalone=True, include_deprecated=True
             )
-            if name in fx_cat:
-                entry = fx_cat[name]
+            lookup_name = (
+                f"standalone:{name}"
+                if kind_norm == "standalone" and f"standalone:{name}" in fx_cat
+                else name
+            )
+            if lookup_name in fx_cat:
+                entry = fx_cat[lookup_name]
+                dispatch = entry.get("dispatch") or {}
+                factory_mode = str(dispatch.get("factory_mode") or "callable")
+                chain_method = dispatch.get("chain_method")
                 import_path = str(entry.get("import_path") or f"vibewhl.fx.{name}")
-                attr_name = import_path.rsplit(".", 1)[-1]
-                if import_path.startswith("vibewhl.fx.FXChain."):
+
+                if factory_mode == "studio_fx":
                     from vibewhl.fx.chain import FXChain
 
-                    return getattr(FXChain(), attr_name)(**kwargs)
-                if import_path.startswith("vibewhl.fx.studio_chains."):
-                    import vibewhl.fx.studio_chains as _studio_chains_mod
+                    return FXChain().studio_fx(name, **kwargs)
+                if factory_mode == "fx_chain_method":
+                    from vibewhl.fx.chain import FXChain
 
-                    target = getattr(_studio_chains_mod, attr_name)
-                else:
-                    import vibewhl.fx as _fx_pkg
+                    method_name = str(chain_method or name)
+                    method = getattr(FXChain(), method_name)
+                    self._bind_or_raise(method, name, (), kwargs)
+                    return method(**kwargs)
 
-                    target = getattr(_fx_pkg, attr_name)
+                target = self._resolve_import_path(import_path)
+                if factory_mode == "constant":
+                    if kwargs:
+                        raise ParameterValidationError(
+                            f"Catalog entry '{name}' is a constant and does not accept keyword arguments."
+                        )
+                    return target
+                if factory_mode == "standalone_buffer_fn":
+                    sig = inspect.signature(target)
+                    sig_params = list(sig.parameters.values())
+                    buf_param = sig_params[0].name if sig_params else "buf"
+                    if buf_param in kwargs:
+                        self._bind_or_raise(target, name, (), kwargs)
+                        return target(**kwargs)
+                    self._bind_or_raise(target, name, (None,), kwargs)
+                    from vibewhl.fx.chain import FXChain
+
+                    bound_kwargs = dict(kwargs)
+                    stage_name = name.split(":", 1)[-1]
+
+                    def _standalone_stage(buf: Any) -> Any:
+                        return target(buf, **bound_kwargs)
+
+                    _standalone_stage.__name__ = stage_name
+                    return FXChain().add_stage(_standalone_stage, name=stage_name)
+
                 if callable(target):
+                    self._bind_or_raise(target, name, (), kwargs)
                     return target(**kwargs)
                 return target
             if kind_norm is not None:
@@ -2164,16 +2415,43 @@ class CatalogRegistry:
                     valid_values=sorted(fx_cat),
                 )
 
-        if kind_norm in (None, "midi_fx", "midi_fx_stage"):
+        if kind_norm in (None, "midi_fx", "midi_fx_stage", "midi_fx_rack"):
             mfx_cat, _ = _get_midi_fx_catalog_snapshot()
             if name in mfx_cat:
-                from vibewhl.core.midi_fx import MidiFXChain
+                entry = mfx_cat[name]
+                dispatch = entry.get("dispatch") or {}
+                factory_mode = str(
+                    dispatch.get("factory_mode") or "midi_fx_chain_method"
+                )
+                chain_method = dispatch.get("chain_method")
+                if factory_mode == "midi_fx_chain_method":
+                    from vibewhl.core.midi_fx import MidiFXChain
 
-                return getattr(MidiFXChain(), name)(**kwargs)
+                    method = getattr(MidiFXChain(), str(chain_method or name))
+                    self._bind_or_raise(method, name, (), kwargs)
+                    return method(**kwargs)
+                import_path = str(entry.get("import_path") or "")
+                target = self._resolve_import_path(import_path)
+                self._bind_or_raise(target, name, (), kwargs)
+                return target(**kwargs)
             if kind_norm is not None:
                 raise LookupValidationError(
-                    f"Unknown MIDI FX stage '{name}'.",
+                    f"Unknown MIDI FX entry '{name}'.",
                     valid_values=sorted(mfx_cat),
+                )
+
+        if kind_norm in (None, "modulator", "modulators"):
+            mod_cat, _ = _get_modulator_catalog_snapshot()
+            if name in mod_cat:
+                from vibewhl.core._modulator_registry import load_modulator_class
+
+                mod_cls = load_modulator_class(name)
+                self._bind_or_raise(mod_cls, name, (), kwargs)
+                return mod_cls(**kwargs)
+            if kind_norm is not None:
+                raise LookupValidationError(
+                    f"Unknown modulator '{name}'.",
+                    valid_values=sorted(mod_cat),
                 )
 
         raise LookupValidationError(

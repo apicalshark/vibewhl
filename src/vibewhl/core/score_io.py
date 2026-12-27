@@ -3251,7 +3251,7 @@ def _parse_lily_pitch(tok: str) -> int | None:
         return None
     step, acc, oct_str = m.group(1), m.group(2) or "", m.group(3) or ""
     octave = 4 + oct_str.count("'") - oct_str.count(",")
-    midi = (octave - 1) * 12 + _LY_STEP_PC[step] + _LY_ACC_SEMI.get(acc, 0)
+    midi = octave * 12 + _LY_STEP_PC[step] + _LY_ACC_SEMI.get(acc, 0)
     return max(0, min(127, midi))
 
 

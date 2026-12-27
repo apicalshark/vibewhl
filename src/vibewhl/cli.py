@@ -3521,7 +3521,7 @@ def catalog(
         typer.Option(
             "--kind",
             help=(
-                "Filter by kind (all, instruments, effects, midi_fx, export, subsystems, "
+                "Filter by kind (all, instruments, effects, midi_fx, modulators, export, subsystems, "
                 "or any concrete catalog entry kind)."
             ),
         ),
@@ -3561,7 +3561,7 @@ def catalog(
         ),
     ] = False,
 ) -> None:
-    """List built-in instrument engines, FXChain stages, MIDI FX stages, export/dither APIs, and subsystems."""
+    """List built-in instrument engines, FXChain stages, MIDI FX stages, modulators, export/dither APIs, and subsystems."""
     use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
     kind_norm = kind.strip().lower() if kind is not None else "all"
     registry = get_catalog_registry()
@@ -3645,6 +3645,7 @@ def catalog(
     instruments = _slice_group(groups["instruments"])
     effects = _slice_group(groups["effects"])
     midi_fx = _slice_group(groups["midi_fx"])
+    modulators = _slice_group(groups["modulators"])
     exports = _slice_group(groups["export"])
     subsystems = _slice_group(groups["subsystems"])
 
@@ -3653,6 +3654,7 @@ def catalog(
             "instruments": {k: _project_entry(v) for k, v in instruments.items()},
             "effects": {k: _project_entry(v) for k, v in effects.items()},
             "midi_fx": {k: _project_entry(v) for k, v in midi_fx.items()},
+            "modulators": {k: _project_entry(v) for k, v in modulators.items()},
             "export": {k: _project_entry(v) for k, v in exports.items()},
             "subsystems": {k: _project_entry(v) for k, v in subsystems.items()},
         }
@@ -3661,6 +3663,7 @@ def catalog(
                 "instruments": instruments,
                 "effects": effects,
                 "midi_fx": midi_fx,
+                "modulators": modulators,
                 "export": exports,
                 "subsystems": subsystems,
             }
@@ -3676,6 +3679,7 @@ def catalog(
                     "instruments",
                     "effects",
                     "midi_fx",
+                    "modulators",
                     "export",
                     "subsystems",
                 )
@@ -3695,7 +3699,17 @@ def catalog(
         "effects",
         *_CATALOG_EFFECT_KINDS,
     )
-    include_midi_fx = bool(midi_fx) or kind_norm in ("all", "midi_fx", "midi_fx_stage")
+    include_midi_fx = bool(midi_fx) or kind_norm in (
+        "all",
+        "midi_fx",
+        "midi_fx_stage",
+        "midi_fx_rack",
+    )
+    include_modulators = bool(modulators) or kind_norm in (
+        "all",
+        "modulator",
+        "modulators",
+    )
     include_export = bool(exports) or kind_norm in (
         "all",
         "export",
@@ -3797,6 +3811,23 @@ def catalog(
                 )
                 typer.echo(
                     f"  {name:24s} [{entry.get('kind', '?')}]{alias_txt} {entry.get('description', '')}{preset_txt}"
+                )
+
+    if include_modulators:
+        typer.echo(f"Modulators ({len(modulators)}):")
+        for name, entry in modulators.items():
+            if full:
+                typer.echo(
+                    f"  {name:28s} [{entry.get('category', '?')}] {entry.get('description', '')}"
+                )
+                params = entry.get("parameters") or []
+                if params:
+                    typer.echo(
+                        f"    parameters: {', '.join(_format_param(p) for p in params)}"
+                    )
+            else:
+                typer.echo(
+                    f"  {name:28s} [{entry.get('category', '?')}] {entry.get('description', '')}"
                 )
 
     if include_export:
@@ -4203,6 +4234,19 @@ def export_dawproject_cmd(
         Path,
         typer.Argument(help="Destination .dawproject file path."),
     ],
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Validate inputs and session without writing the .dawproject file.",
+        ),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "-f", "--force", help="Overwrite existing output file if present."
+        ),
+    ] = False,
     json_out: Annotated[
         bool,
         typer.Option("--json", help="Print structured JSON output."),
@@ -4222,6 +4266,10 @@ def export_dawproject_cmd(
     debug_active = state.debug or _env_debug_enabled()
     if not source.exists():
         raise AssetNotFoundError(f"Source file not found: {source}", path=str(source))
+    if output.exists() and not force:
+        raise CLIInvalidArgumentError(
+            f"Output file already exists: {output}. Pass --force to overwrite."
+        )
 
     captured_stdout = ""
     if source.suffix.lower() == ".dawproject":
@@ -4230,6 +4278,25 @@ def export_dawproject_cmd(
         session, captured_stdout = _load_session_from_script_with_stdout(
             source, capture_stdout=use_json, debug=debug_active
         )
+    if dry_run:
+        if use_json:
+            dry_payload: dict[str, Any] = {
+                "dry_run": True,
+                "source": str(source),
+                "output": str(output),
+                "title": session.title,
+                "track_count": len(session.tracks),
+                "bus_count": len(session.buses),
+            }
+            if captured_stdout:
+                dry_payload["script_stdout"] = captured_stdout
+            _emit_json(dry_payload)
+            return
+        typer.echo(
+            f"[dry-run] Would export '{session.title}' ({len(session.tracks)} tracks, "
+            f"{len(session.buses)} buses) to {output}"
+        )
+        return
     report = export_dawproject(session, output)
 
     if use_json:
@@ -4320,10 +4387,19 @@ def import_dawproject_cmd(
             help="Optional directory to scaffold a runnable offline Session script referencing the archive.",
         ),
     ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Validate archive and preflight checks without writing output or scaffold files.",
+        ),
+    ] = False,
     force: Annotated[
         bool,
         typer.Option(
-            "-f", "--force", help="Overwrite existing scaffold files if present."
+            "-f",
+            "--force",
+            help="Overwrite existing output or scaffold files if present.",
         ),
     ] = False,
     json_out: Annotated[
@@ -4343,8 +4419,38 @@ def import_dawproject_cmd(
     use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
     if not archive.exists():
         raise AssetNotFoundError(f"Archive not found: {archive}", path=str(archive))
+    if output is not None and output.exists() and not force:
+        raise CLIInvalidArgumentError(
+            f"Output file already exists: {output}. Pass --force to overwrite."
+        )
+    if scaffold is not None and (scaffold / "song.py").exists() and not force:
+        raise CLIInvalidArgumentError(
+            f"Scaffold file already exists: {scaffold / 'song.py'}. Pass --force to overwrite."
+        )
 
     session, report = import_dawproject(archive)
+
+    if dry_run:
+        if use_json:
+            dry_imp_payload: dict[str, Any] = {
+                "dry_run": True,
+                "archive": str(archive),
+                "output": str(output) if output is not None else None,
+                "scaffold": str(scaffold) if scaffold is not None else None,
+                "title": session.title,
+                "bpm": session.bpm,
+                "bars": session.bars,
+                "track_count": len(session.tracks),
+                "bus_count": len(session.buses),
+                "report": _serialize_interchange_report(report),
+            }
+            _emit_json(dry_imp_payload)
+            return
+        typer.echo(
+            f"[dry-run] Would import '{session.title}': {len(session.tracks)} tracks, "
+            f"{len(session.buses)} buses, {session.bpm:g} BPM, {session.bars:g} bars"
+        )
+        return
 
     scaffold_info: dict[str, Any] | None = None
     if scaffold is not None:

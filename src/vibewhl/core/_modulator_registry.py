@@ -313,6 +313,9 @@ def serialize_modulator(obj: Any, *, _depth: int = 0) -> dict[str, Any] | None:
             inspect.Parameter.VAR_KEYWORD,
         ):
             continue
+        # Skip alias properties (e.g. StepModulator.values, LFO.shape/freq_hz/unipolar)
+        if isinstance(getattr(cls, pname, None), property):
+            continue
         # Skip alias-only kwargs that are not stored as instance attributes
         if not hasattr(obj, pname):
             continue

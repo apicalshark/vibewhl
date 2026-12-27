@@ -73,6 +73,7 @@ def test_cli_catalog_json() -> None:
         "instruments",
         "effects",
         "midi_fx",
+        "modulators",
         "export",
         "subsystems",
     }

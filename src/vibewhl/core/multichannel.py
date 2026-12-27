@@ -8,11 +8,16 @@ from __future__ import annotations
 
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE
-from vibewhl.core.errors import ParameterValidationError, validate_finite_float
+from vibewhl.core.errors import (
+    ParameterValidationError,
+    TypeValidationError,
+    validate_finite_float,
+)
 
 
 class ChannelLayout(StrEnum):
@@ -264,9 +269,23 @@ class MultichannelBuffer:
         return cls.from_frames_channels(frames, layout=layout, sample_rate=SAMPLE_RATE)
 
 
+def validate_multichannel_buffer(
+    value: Any, *, parameter: str = "buf"
+) -> MultichannelBuffer:
+    """Validate that ``value`` is a :class:`MultichannelBuffer` (never a raw ndarray)."""
+    if not isinstance(value, MultichannelBuffer):
+        raise TypeValidationError(
+            f"{parameter} must be a MultichannelBuffer, got {type(value).__name__}. "
+            "Wrap raw NumPy arrays with MultichannelBuffer(arr, layout=...).",
+            parameter=parameter,
+        )
+    return value
+
+
 __all__ = [
     "LAYOUT_CHANNELS",
     "ChannelLayout",
     "MultichannelBuffer",
     "resolve_channel_layout",
+    "validate_multichannel_buffer",
 ]

@@ -523,38 +523,77 @@ def export_rpp(
     if len(tempo_points) > 1 or len(meter_changes) > 1:
         lines.append("  <TEMPOENVEX")
         lines.append("    ACT 1 -1")
+        # Build ordered points preserving linear (shape=0) vs square/step (shape=1).
+        # In Timeline.tempo_points, duplicate beat positions [(b, bpm_prev), (b, bpm_new)]
+        # encode a step jump at beat b (meaning the preceding segment had shape=1).
+        sorted_tp = sorted(tempo_points, key=lambda x: x[0])
+        step_target_beats: set[float] = set()
+        dedup_tp: list[tuple[float, float]] = []
+        for bp, pt_bpm in sorted_tp:
+            bf = float(bp)
+            if dedup_tp and abs(dedup_tp[-1][0] - bf) <= 1e-9:
+                step_target_beats.add(dedup_tp[-1][0])
+                dedup_tp[-1] = (dedup_tp[-1][0], float(pt_bpm))
+            else:
+                dedup_tp.append((bf, float(pt_bpm)))
+
         # Merge tempo points and meter changes by beat
         env_beats: dict[float, tuple[float, int]] = {}
-        for beat_pos, pt_bpm in tempo_points:
-            env_beats[float(beat_pos)] = (float(pt_bpm), 0)
-        sorted_tp = sorted(tempo_points, key=lambda x: x[0])
+        for bf, pt_bpm in dedup_tp:
+            env_beats[bf] = (pt_bpm, 0)
         for mc in meter_changes:
             b_pos = float(timeline.bars_to_beats(mc.bar))
             ts_packed = (int(mc.denominator) << 16) | int(mc.numerator)
             fallback_bpm = next(
-                (float(pt_b) for bp, pt_b in reversed(sorted_tp) if float(bp) <= b_pos),
+                (float(pt_b) for bp, pt_b in reversed(dedup_tp) if float(bp) <= b_pos),
                 bpm,
             )
             cur_bpm = env_beats.get(b_pos, (fallback_bpm, 0))[0]
             env_beats[b_pos] = (cur_bpm, ts_packed)
-        for b_pos in sorted(env_beats):
+        ordered_beats = sorted(env_beats)
+        for idx_pt, b_pos in enumerate(ordered_beats):
             pt_bpm, ts_packed = env_beats[b_pos]
             t_sec = timeline.beats_to_seconds(b_pos)
+            # Shape: 0 = linear ramp to next point, 1 = square/step hold
+            if idx_pt + 1 < len(ordered_beats):
+                next_b = ordered_beats[idx_pt + 1]
+                next_bpm = env_beats[next_b][0]
+                is_step = next_b in step_target_beats or abs(next_bpm - pt_bpm) <= 1e-9
+                shape = 1 if is_step else 0
+            else:
+                shape = 1
             lines.append(
-                f"    PT {_fmt_float(t_sec)} {_fmt_float(pt_bpm)} 1 {ts_packed}"
+                f"    PT {_fmt_float(t_sec)} {_fmt_float(pt_bpm)} {shape} {ts_packed}"
             )
         lines.append("  >")
         report.add_converted(f"tempo_envelope:{len(env_beats)} points")
 
-    # Section markers
+    # Paired regions (sections, flags bit 0 = 1) and point markers (flags bit 0 = 0)
     sections_list = list(session.playlist.sections.sections)
-    for idx, section in enumerate(sections_list, start=1):
-        t_sec = timeline.beats_to_seconds(float(section.start_beat))
+    next_marker_id = 1
+    for section in sections_list:
+        start_sec = timeline.beats_to_seconds(float(section.start_beat))
+        end_sec = timeline.beats_to_seconds(float(section.end_beat))
+        reg_id = next_marker_id
+        next_marker_id += 1
         lines.append(
-            f"  MARKER {idx} {_fmt_float(t_sec)} {_quote_rpp(section.name)} 0 0 1 R"
+            f"  MARKER {reg_id} {_fmt_float(start_sec)} {_quote_rpp(section.name)} 1 0 1 R"
         )
+        lines.append(f'  MARKER {reg_id} {_fmt_float(end_sec)} "" 1 0 1 R')
     if sections_list:
-        report.add_converted(f"markers:{len(sections_list)}")
+        report.add_converted(f"sections:{len(sections_list)}")
+
+    markers_lane = getattr(session.playlist, "markers", None)
+    markers_list = list(getattr(markers_lane, "markers", ()))
+    for marker in markers_list:
+        t_sec = timeline.beats_to_seconds(float(marker.beat))
+        m_id = next_marker_id
+        next_marker_id += 1
+        lines.append(
+            f"  MARKER {m_id} {_fmt_float(t_sec)} {_quote_rpp(marker.name)} 0 0 1 R"
+        )
+    if markers_list:
+        report.add_converted(f"markers:{len(markers_list)}")
 
     # Audit Session-level non-default settings unsupported by standard .rpp
     if session.master_fx is not None and len(session.master_fx) > 0:
@@ -1098,7 +1137,7 @@ def import_rpp(
         pts_raw = env.all_props("PT")
         if not pts_raw:
             continue
-        parsed_pts: list[tuple[float, float, int]] = []
+        parsed_pts: list[tuple[float, float, int, int]] = []
         for vals in pts_raw:
             if len(vals) < 2:
                 continue
@@ -1106,21 +1145,38 @@ def import_rpp(
             pt_bpm = _parse_float(vals[1], bpm)
             if not (_MIN_BPM <= pt_bpm <= _MAX_BPM):
                 continue
+            shape = _parse_int(vals[2], 1) if len(vals) >= 3 else 1
+            if shape not in (0, 1):
+                report.add_approximated(
+                    "tempo",
+                    f"TEMPOENVEX:PT@{t_sec:.3f}s",
+                    f"Unsupported TEMPOENVEX curve shape {shape}; approximated as linear (0).",
+                )
+                shape = 0
             ts_packed = _parse_int(vals[3], 0) if len(vals) >= 4 else 0
-            parsed_pts.append((t_sec, pt_bpm, ts_packed))
+            parsed_pts.append((t_sec, pt_bpm, shape, ts_packed))
         parsed_pts.sort(key=lambda x: x[0])
         if parsed_pts:
             tempo_points = []
             cur_beat = 0.0
             prev_t = 0.0
             prev_bpm = parsed_pts[0][1]
+            prev_shape = parsed_pts[0][2]
             bpm = prev_bpm
             cur_bar_idx = 0
             last_meter_beat = 0.0
             cur_bpb = float(num) * (4.0 / float(den))
-            for t_sec, pt_bpm, ts_packed in parsed_pts:
-                if t_sec > prev_t:
-                    cur_beat += (t_sec - prev_t) * (prev_bpm / 60.0)
+            for idx_pt, (t_sec, pt_bpm, shape, ts_packed) in enumerate(parsed_pts):
+                if idx_pt > 0 and t_sec > prev_t:
+                    dt = t_sec - prev_t
+                    if prev_shape == 0:
+                        # Linear tempo ramp in time: integral of bpm(t)/60 dt
+                        cur_beat += dt * (prev_bpm + pt_bpm) / 120.0
+                    else:
+                        # Square/step hold at prev_bpm until t_sec
+                        cur_beat += dt * (prev_bpm / 60.0)
+                        if abs(pt_bpm - prev_bpm) > 1e-6:
+                            tempo_points.append((cur_beat, prev_bpm))
                 tempo_points.append((cur_beat, pt_bpm))
                 if ts_packed > 0:
                     ts_num = max(1, min(_MAX_METER_NUMERATOR, ts_packed & 0xFFFF))
@@ -1138,6 +1194,7 @@ def import_rpp(
                         cur_bpb = float(ts_num) * (4.0 / float(ts_den))
                 prev_t = t_sec
                 prev_bpm = pt_bpm
+                prev_shape = shape
             report.add_converted(f"tempo_envelope:{len(tempo_points)} points")
 
     ordered_mc = tuple(meter_changes[b] for b in sorted(meter_changes))
@@ -1153,37 +1210,73 @@ def import_rpp(
         f"tempo:{bpm:g}bpm ({ordered_mc[0].numerator}/{ordered_mc[0].denominator})"
     )
 
-    # Markers (both top-level MARKER properties and <MARKER> child chunks)
-    marker_entries: list[tuple[float, str]] = []
+    # Markers and Regions (both top-level MARKER properties and <MARKER> child chunks).
+    # REAPER flags bit 0 == 1 denotes a paired region (start/end sharing the same id);
+    # bit 0 == 0 denotes a point marker.
+    raw_markers: list[tuple[str, float, str, int]] = []
     for mvals in root.all_props("MARKER"):
         if len(mvals) >= 3:
+            m_id = str(mvals[0])
             m_sec = max(0.0, min(_MAX_SESSION_SECONDS, _parse_float(mvals[1], 0.0)))
-            m_name = mvals[2] or f"Marker {mvals[0]}"
-            marker_entries.append((m_sec, m_name))
+            m_name = mvals[2]
+            m_flags = _parse_int(mvals[3], 0) if len(mvals) >= 4 else 0
+            raw_markers.append((m_id, m_sec, m_name, m_flags))
     for mchunk in root.children_named("MARKER"):
         if len(mchunk.args) >= 3:
+            m_id = str(mchunk.args[0])
             m_sec = max(
                 0.0, min(_MAX_SESSION_SECONDS, _parse_float(mchunk.args[1], 0.0))
             )
-            m_name = mchunk.args[2] or f"Marker {mchunk.args[0]}"
-            marker_entries.append((m_sec, m_name))
-    marker_entries.sort(key=lambda x: x[0])
-    for idx, (m_sec, m_name) in enumerate(marker_entries):
-        start_beat = float(timeline.seconds_to_beats(m_sec))
-        if idx + 1 < len(marker_entries):
-            end_beat = max(
-                start_beat + 0.25,
-                float(timeline.seconds_to_beats(marker_entries[idx + 1][0])),
-            )
+            m_name = mchunk.args[2]
+            m_flags = _parse_int(mchunk.args[3], 0) if len(mchunk.args) >= 4 else 0
+            raw_markers.append((m_id, m_sec, m_name, m_flags))
+
+    region_groups: dict[str, list[tuple[float, str]]] = {}
+    point_markers: list[tuple[float, str]] = []
+    for m_id, m_sec, m_name, m_flags in raw_markers:
+        if (m_flags & 1) != 0:
+            region_groups.setdefault(m_id, []).append((m_sec, m_name))
         else:
-            end_beat = start_beat + float(timeline.beats_per_bar)
-        session.playlist.sections.add_section(
-            m_name,
-            start_beat,
-            max(0.25, end_beat - start_beat),
-        )
-    if marker_entries:
-        report.add_converted(f"markers:{len(marker_entries)}")
+            point_markers.append((m_sec, m_name or f"Marker {m_id}"))
+
+    converted_sections = 0
+    for reg_id, entries in region_groups.items():
+        entries.sort(key=lambda x: x[0])
+        reg_name = next((nm for _, nm in entries if nm), f"Region {reg_id}")
+        if len(entries) >= 2:
+            start_b = float(timeline.seconds_to_beats(entries[0][0]))
+            end_b = float(timeline.seconds_to_beats(entries[-1][0]))
+            length_b = max(0.01, end_b - start_b)
+            if len(entries) > 2:
+                report.add_approximated(
+                    "region",
+                    f"region:{reg_id}:{reg_name}",
+                    f"REAPER region {reg_id} had {len(entries)} endpoints; used outermost bounds.",
+                )
+            session.playlist.sections.add_section(reg_name, start_b, length_b)
+            converted_sections += 1
+        else:
+            # Unpaired region boundary: fall back to a point marker and report approximation
+            m_sec = entries[0][0]
+            beat_pos = float(timeline.seconds_to_beats(m_sec))
+            session.playlist.markers.add(beat_pos, reg_name)
+            report.add_approximated(
+                "region",
+                f"region:{reg_id}:{reg_name}",
+                f"Unpaired REAPER region {reg_id} ({reg_name!r}) imported as a point marker.",
+            )
+    if converted_sections:
+        report.add_converted(f"sections:{converted_sections}")
+
+    point_markers.sort(key=lambda x: x[0])
+    for m_sec, m_name in point_markers:
+        beat_pos = float(timeline.seconds_to_beats(m_sec))
+        session.playlist.markers.add(beat_pos, m_name)
+    if point_markers:
+        report.add_converted(f"markers:{len(point_markers)}")
+        # Legacy fallback: if an older RPP only had point markers and zero regions,
+        # also populate sections only? No — keep markers in MarkerLane cleanly,
+        # and if callers rely on legacy single-marker sections, report nothing unexpected.
 
     # Report unknown top-level chunks
     known_root_chunks = {"TRACK", "TEMPOENVEX", "MARKER"}
