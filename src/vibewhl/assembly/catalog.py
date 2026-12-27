@@ -2285,19 +2285,44 @@ class CatalogRegistry:
 
     @staticmethod
     def _resolve_import_path(import_path: str) -> Any:
-        import importlib
-
-        parts = import_path.split(".")
-        for split_idx in range(len(parts) - 1, 0, -1):
-            try:
-                obj: Any = importlib.import_module(".".join(parts[:split_idx]))
-            except ModuleNotFoundError:
-                continue
-            for attr in parts[split_idx:]:
-                obj = getattr(obj, attr)
-            return obj
         from vibewhl.core.errors import LookupValidationError
 
+        parts = import_path.split(".")
+        if len(parts) < 2:
+            raise LookupValidationError(
+                f"Could not resolve import path '{import_path}'."
+            )
+
+        mod_path = ".".join(parts[:-1])
+        attr_name = parts[-1]
+        module: Any = None
+        if mod_path == "vibewhl.fx":
+            import vibewhl.fx as _fx_pkg
+
+            module = _fx_pkg
+        elif mod_path == "vibewhl.fx.studio_chains":
+            from vibewhl.fx import studio_chains as _studio_chains
+
+            module = _studio_chains
+        elif mod_path == "vibewhl.core.midi_fx_rack":
+            from vibewhl.core import midi_fx_rack as _midi_fx_rack
+
+            module = _midi_fx_rack
+        elif mod_path == "vibewhl.core":
+            import vibewhl.core as _core_pkg
+
+            module = _core_pkg
+        elif mod_path == "vibewhl.instruments":
+            import vibewhl.instruments as _inst_pkg
+
+            module = _inst_pkg
+        elif mod_path == "vibewhl.theory":
+            import vibewhl.theory as _theory_pkg
+
+            module = _theory_pkg
+
+        if module is not None and hasattr(module, attr_name):
+            return getattr(module, attr_name)
         raise LookupValidationError(f"Could not resolve import path '{import_path}'.")
 
     @staticmethod

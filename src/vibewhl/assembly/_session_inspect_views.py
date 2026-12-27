@@ -759,78 +759,14 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
         *,
         include_aliases: bool,
     ) -> list[dict[str, Any]]:
-        if chain is None:
-            return []
-        stages = getattr(chain, "stages", None)
-        if stages is None:
-            return []
-        from vibewhl.assembly._session_targets import _midi_fx_numeric_params
+        from vibewhl.assembly._session_inspect_text import collect_midi_fx_targets
 
-        prefix = self._canonical_owner_prefix("track", owner)
-        sep = "" if prefix.endswith(":") else "."
-        midi_fx_prefix = f"{prefix}{sep}midi_fx:"
-        midi_fx_dot_prefix = f"{prefix}{sep}midi_fx."
-        stage_list = list(stages)
-        entries: list[dict[str, Any]] = []
-        for stage_idx, stage in enumerate(stage_list):
-            numeric_params = _midi_fx_numeric_params(stage)
-            stage_name = str(getattr(stage, "name", f"stage_{stage_idx}"))
-            method_name = getattr(stage, "method_name", None)
-            first_for_name = next(
-                (
-                    i
-                    for i, st in enumerate(stage_list)
-                    if st.name == stage_name or st.method_name == stage_name
-                ),
-                None,
-            )
-            first_for_method = (
-                next(
-                    (
-                        i
-                        for i, st in enumerate(stage_list)
-                        if st.name == method_name or st.method_name == method_name
-                    ),
-                    None,
-                )
-                if isinstance(method_name, str) and method_name
-                else None
-            )
-            for param, base_val in numeric_params.items():
-                target_str = f"{midi_fx_prefix}{stage_idx}.{param}"
-                entry: dict[str, Any] = {
-                    "target": target_str,
-                    "owner_kind": "track",
-                    "owner": owner,
-                    "category": "midi_fx",
-                    "param": param,
-                    "stage_index": int(stage_idx),
-                    "stage_name": stage_name,
-                    "base": base_val,
-                }
-                if include_aliases:
-                    target_aliases: list[str] = [
-                        f"{midi_fx_dot_prefix}{stage_idx}.{param}",
-                    ]
-                    if first_for_name == stage_idx and stage_name:
-                        target_aliases.append(f"{midi_fx_prefix}{stage_name}.{param}")
-                        target_aliases.append(
-                            f"{midi_fx_dot_prefix}{stage_name}.{param}"
-                        )
-                    if (
-                        isinstance(method_name, str)
-                        and method_name
-                        and method_name != stage_name
-                        and first_for_method == stage_idx
-                    ):
-                        target_aliases.append(f"{midi_fx_prefix}{method_name}.{param}")
-                        target_aliases.append(
-                            f"{midi_fx_dot_prefix}{method_name}.{param}"
-                        )
-                    entry["aliases"] = []
-                    entry["target_aliases"] = list(dict.fromkeys(target_aliases))
-                entries.append(entry)
-        return entries
+        return collect_midi_fx_targets(
+            self._canonical_owner_prefix("track", owner),
+            owner,
+            chain,
+            include_aliases=include_aliases,
+        )
 
     def inspect_text(self) -> str:
         """Return a compact, human-readable text summary of ``self.inspect()``."""

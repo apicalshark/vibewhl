@@ -206,8 +206,8 @@ vibewhl/
 │   └── assembly/                   # Layer 3: multi-backend orchestration, discovery catalogs, registry, workflow, and `.dawproject` interchange
 │       ├── session.py              # Session (`trim_db`/`fader_db`, `replace_track`, `remove_track`, `Session.validate()`, `Session.inspect()`, `Session.inspect_text()`, `list_targets()`), Track, Bus -> Render Bundle
 │       ├── dawproject.py           # Pure-Python `.dawproject` v1.0 XML/ZIP import and export
-│       ├── rpp.py                  # Pure-Python bidirectional REAPER `.rpp` ASCII project import and export
-│       ├── catalog.py              # `instrument_catalog()` (190 instruments), `effect_catalog()` (298 FX stages), `midi_fx_catalog()` (59 entries: 58 stages + `MidiFXRack`), `modulator_catalog()` (29 modulators), `subsystem_catalog()`, `studio_catalog()`, `CatalogRegistry`
+│       ├── rpp.py                  # Pure-Python bidirectional REAPER `.rpp` ASCII project import and export (`export_rpp`, `import_rpp`)
+│       ├── catalog.py              # `instrument_catalog()` (190 instruments), `effect_catalog()` (298 FX stages), `midi_fx_catalog()` (59 entries: 58 stages + MidiFXRack), `modulator_catalog()` (29 modulators), `subsystem_catalog()`, `studio_catalog()`, `CatalogRegistry`
 │       ├── spatial_scene.py        # 3D object-based `SpatialScene` / `SpatialSource` Ambisonic bed & binaural/surround/ADM renderer
 │       ├── aquanode_palettes.py    # Curated Aquatic, Ambient, Dub & Colorbass studio palettes (`AQUANODE_PALETTES`, `AquanodePalette`, `get_aquanode_palette`, `list_aquanode_palettes`)
 │       ├── registry.py             # `InstrumentRegistry` & `get_instrument_registry()`

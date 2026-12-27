@@ -3,7 +3,6 @@
 import copy
 import warnings
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -15,7 +14,7 @@ from vibewhl.assembly._session_models import (
     Track,
     _snapshot_sends,
 )
-from vibewhl.assembly._session_scene import apply_track_midi_post
+from vibewhl.assembly._session_scene import resolve_track_midi_events
 from vibewhl.core.articulation import ArticulationMap
 from vibewhl.core.automation import AutomationLane
 from vibewhl.core.buffer import AudioBuffer, PanLaw, PanMode
@@ -34,8 +33,6 @@ from vibewhl.core.playlist import (
     PatternClip,
     _resolve_add_clip_args,
     assemble_audio_clips,
-    expand_pattern_clip,
-    filter_events_for_muted_sections,
     mask_audio_for_muted_sections,
     render_instrument_notes,
 )
@@ -676,68 +673,13 @@ class _SessionTracksMixin(_SessionMixinHost):
         clip_controllers: bool = False,
     ) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
         """Resolve post-MIDI-FX note, CC, and pitch-bend events for ``track``."""
-        limit = float(
-            total_beats if total_beats is not None else tl.bars_to_beats(self.bars)
+        return resolve_track_midi_events(
+            self,
+            track,
+            tl,
+            total_beats=total_beats,
+            clip_controllers=clip_controllers,
         )
-        clip_ctrl = bool(clip_controllers)
-        cache = getattr(self, "_render_midi_cache", None)
-        cache_lock = getattr(self, "_render_midi_cache_lock", None) or nullcontext()
-        cache_key = (track.name, round(limit, 9), clip_ctrl)
-        if cache is not None:
-            with cache_lock:
-                if (hit := cache.get(cache_key)) is not None:
-                    return hit
-
-        sections = self.playlist.sections
-        notes: list[NoteEvent] = []
-        cc_events: list[CCEvent] = []
-        pitch_bends: list[PitchBendEvent] = []
-        for pc in _mix_h.collect_track_pattern_clips(
-            self._merged_clips(track), self.playlist, track.name, tl
-        ):
-            if (
-                pc.mute
-                or float(pc.start_beat) >= limit
-                or not sections.has_unmuted_overlap(
-                    float(pc.start_beat), min(float(pc.end_beat), limit)
-                )
-            ):
-                continue
-            follow = bool(pc.follow_chords or track.follow_chords)
-            n, cc, bends = expand_pattern_clip(
-                pc,
-                chord_lane=self.playlist.chord_lane if follow else None,
-                follow_chords=follow,
-                key_map=self.playlist.key_map,
-                follow_key=bool(pc.follow_key or track.follow_key),
-                key_mode=pc.key_mode if pc.follow_key else track.key_mode,
-                track_name=track.name,
-                meter_map=tl.meter_map,
-            )
-            n, cc, bends = filter_events_for_muted_sections(n, cc, bends, sections)
-            notes.extend(e for e in n if float(e.start_beat) < limit)
-            cc_events.extend(e for e in cc if not clip_ctrl or float(e.beat) < limit)
-            pitch_bends.extend(
-                e for e in bends if not clip_ctrl or float(e.beat) < limit
-            )
-        if notes:
-            notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
-        if track.midi_fx is not None or track.articulation_map is not None:
-            notes, cc_events, pitch_bends = apply_track_midi_post(
-                track,
-                notes,
-                cc_events,
-                pitch_bends,
-                sections,
-                self.playlist.key_map.key_at,
-                limit,
-                clip_ctrl,
-            )
-        result = (notes, cc_events, pitch_bends)
-        if cache is not None:
-            with cache_lock:
-                cache[cache_key] = result
-        return result
 
     def _assemble_track_source(
         self,

@@ -368,3 +368,24 @@ _Avoid_: Monitor EQ hack, speaker mock
 Frequency-selective dynamic sidechain ducking and adaptive vocal level riding (`spectral_sidechain_duck`, `vocal_rider`, `analyze_vocal_rider_lane` in `vibewhl.fx.spectral_dynamics`).
 _Avoid_: Static EQ duck hack, manual gain ride
 
+**Album Mastering**:
+Multi-track album sequencing, crossfade assembly, loudness alignment, and DDP 2.00 / CUE master image generation (`AlbumMontage`, `AlbumTrack`, `AlbumMasterReport` in `vibewhl.assembly.album`).
+_Avoid_: Track concat script, manual album stitch
+
+**Articulation Map**:
+Per-track keyswitch, CC, and velocity articulation routing rules (`ArticulationMap`, `ArticulationRule` in `vibewhl.core.articulation`) translating expressive **Note Event** metadata into instrument switching instructions.
+_Avoid_: Keyswitch hack, hard-coded CC map
+
+**Auto-Sampler**:
+Automated chromatic/velocity multi-sampling engine (`auto_sample`, `AutoSampleConfig`, `AutoSampleResult` in `vibewhl.instruments.autosampler`) that captures any playable **Instrument** into a portable **SFZ Bank** and WAV set.
+_Avoid_: Manual note dump, ad-hoc sample recorder
+
+**REAPER RPP Interchange**:
+Pure-Python bidirectional REAPER `.rpp` ASCII session serializer and importer (`export_rpp`, `import_rpp` in `vibewhl.assembly.rpp`) preserving tracks, tempo envelopes, and paired regions/markers.
+_Avoid_: Raw RPP text hack, unparsed REAPER dump
+
+**Timeline Cue Interchange**:
+Bidirectional subtitle, marker, and section cue sheet import/export (`TimelineCue`, `export_timeline_cues`, `import_timeline_cues`, `apply_cues_to_lanes` in `vibewhl.core.timeline_interchange`) mapping cues onto **Session** marker and section lanes.
+_Avoid_: Raw SRT parser hack, ad-hoc cue list
+
+
