@@ -1750,6 +1750,84 @@ def smooth_stft_gain(
     )
 
 
+def condition_stft_mask(
+    mask: np.ndarray,
+    *,
+    max_ir_half_len: int | None = None,
+    n_fft: int | None = None,
+) -> np.ndarray:
+    """Time-limit a frequency-domain STFT mask ``(..., n_bins)`` to prevent circular wrap-around.
+
+    Transforms ``mask`` into the time domain via ``irfft``, applies a symmetric raised-cosine
+    taper truncating the impulse response to ``|n| <= max_ir_half_len`` (default ``nfft // 4``),
+    and transforms back via ``rfft``. Supports both real and complex Hermitian masks.
+    """
+    from scipy import fft as sp_fft
+
+    is_complex = np.iscomplexobj(mask)
+    arr = np.asarray(mask, dtype=np.complex128 if is_complex else np.float64)
+    n_bins = arr.shape[-1]
+    if n_bins <= 2:
+        return mask.copy()
+    nfft = int(n_fft) if n_fft is not None else (n_bins - 1) * 2
+    half = (
+        max(4, min(nfft // 2 - 1, int(max_ir_half_len)))
+        if max_ir_half_len is not None
+        else max(4, nfft // 4)
+    )
+    ir = sp_fft.irfft(arr, n=nfft, axis=-1)
+    win = np.zeros(nfft, dtype=np.float64)
+    win[0] = 1.0
+    if half > 1:
+        k = np.arange(1, half, dtype=np.float64)
+        taper = 0.5 * (1.0 + np.cos(math.pi * k / float(half)))
+        win[1:half] = taper
+        win[nfft - half + 1 :] = taper[::-1]
+    ir *= win
+    cond = sp_fft.rfft(ir, n=nfft, axis=-1)
+    if is_complex:
+        return cond.astype(np.complex64, copy=False)
+    return cond.real.astype(np.float32, copy=False)
+
+
+def smooth_stft_gain(
+    gain: np.ndarray,
+    *,
+    attack_ms: float = 5.0,
+    release_ms: float = 40.0,
+    hop: int = 256,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Per-bin asymmetric temporal attack/release smoother along the STFT frame axis.
+
+    Supports 2-D ``(n_frames, n_bins)`` and 3-D ``(C, n_frames, n_bins)`` gain masks.
+    Decreasing gain transitions (gain reduction attack) use ``attack_ms``; increasing
+    gain transitions (release/recovery) use ``release_ms``.
+    """
+    arr = np.asarray(gain, dtype=np.float64)
+    if arr.ndim not in (2, 3):
+        raise ParameterValidationError(
+            f"smooth_stft_gain expects 2-D or 3-D array, got {arr.ndim}-D"
+        )
+    n_frames = arr.shape[-2]
+    if n_frames <= 1:
+        return arr.astype(np.float32, copy=True)
+    frame_sr = float(sample_rate) / float(max(1, int(hop)))
+    a_att = math.exp(-1.0 / max(1e-3, (max(0.0, float(attack_ms)) * 0.001) * frame_sr))
+    a_rel = math.exp(-1.0 / max(1e-3, (max(0.0, float(release_ms)) * 0.001) * frame_sr))
+    if arr.ndim == 2:
+        # Transpose to (n_bins, n_frames); in asymmetric_smooth_axis1, curr > prev uses first coeff
+        smoothed = asymmetric_smooth_axis1(arr.T, a_rel, a_att).T
+        return smoothed.astype(np.float32, copy=False)
+    # 3-D: (C, n_frames, n_bins) -> reshape to (C * n_bins, n_frames)
+    c, f, b = arr.shape
+    flat = np.ascontiguousarray(np.transpose(arr, (0, 2, 1)).reshape(c * b, f))
+    smoothed_flat = asymmetric_smooth_axis1(flat, a_rel, a_att)
+    return np.transpose(smoothed_flat.reshape(c, b, f), (0, 2, 1)).astype(
+        np.float32, copy=False
+    )
+
+
 def _decaying_modal_bank_kernel(
     n_samples: int,
     freqs_hz: np.ndarray,
