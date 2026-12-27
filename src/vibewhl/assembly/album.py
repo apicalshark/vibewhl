@@ -14,7 +14,8 @@ import soxr
 
 from vibewhl.core._cue_sheet import CueTrack, write_album_cue_sheet
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.dither import DitherMode
+from vibewhl.core.dither import DitherMode, dither_for_subtype
+from vibewhl.core.dsp import _measure_integrated_lufs, measure_true_peak_dbtp
 from vibewhl.core.errors import ParameterValidationError, TypeValidationError
 from vibewhl.core.export import (
     ChapterMarker,
@@ -29,6 +30,7 @@ from vibewhl.fx.master import (
     DeliveryPreset,
     MasterLook,
     master_album,
+    resolve_delivery_preset,
 )
 
 __all__ = [
@@ -178,7 +180,39 @@ def _sequence_buffers(
                 seg[:, :overlap] *= fade_in
         out[:, s0 : s0 + n] += seg
 
-    return AudioBuffer(np.clip(out, -1.0, 1.0).astype(np.float32)), starts, pregaps
+    return AudioBuffer(out.astype(np.float32)), starts, pregaps
+
+
+def _apply_montage_true_peak_guard(
+    continuous: AudioBuffer,
+    ceiling_dbtp: float,
+) -> AudioBuffer:
+    """Enforce ADR 0003 BrickwallLimiter + 8x VHQ true-peak ceiling on sequenced montage."""
+    if continuous.num_samples == 0:
+        return continuous
+    peak = float(np.max(np.abs(continuous.data)))
+    if peak <= 1e-12:
+        return continuous
+
+    import pedalboard
+
+    lim = pedalboard.BrickwallLimiter(
+        ceiling_db=float(ceiling_dbtp),
+        release_ms=50.0,
+        true_peak=True,
+    )
+    limited = lim(
+        np.ascontiguousarray(continuous.data, dtype=np.float32),
+        float(continuous.sample_rate),
+    )
+    buf = AudioBuffer(np.ascontiguousarray(limited, dtype=np.float32))
+    for _ in range(4):
+        tp = float(measure_true_peak_dbtp(buf, oversample=8, quality="VHQ"))
+        if not math.isfinite(tp) or tp <= float(ceiling_dbtp) + 1e-3:
+            break
+        trim_db = float(ceiling_dbtp) - tp - 0.05
+        buf = buf.apply_gain_db(trim_db)
+    return buf
 
 
 def _write_ddp_200(
@@ -189,6 +223,8 @@ def _write_ddp_200(
     title: str,
     artist: str,
     catalog: str | None = None,
+    dither: DitherMode = "none",
+    dither_seed: int | None = 0,
 ) -> Path:
     """Write a pure-Python DDP 2.00 image directory (DDPID, DDPMS, DDPPQ, IMAGE.DAT, manifest.json)."""
     ddp_dir.mkdir(parents=True, exist_ok=True)
@@ -198,13 +234,23 @@ def _write_ddp_200(
         float(continuous.sample_rate),
         float(_CDDA_RATE),
         quality="VHQ",
-    )
+    ).astype(np.float64, copy=False)
+    # Resampling peak guard to prevent inter-sample overshoot clipping in 16-bit PCM
+    peak_44 = float(np.max(np.abs(fc44))) if fc44.size > 0 else 0.0
+    if peak_44 > 1.0:
+        fc44 = fc44 * (0.9999 / peak_44)
     n_frames = fc44.shape[0]
     rem = n_frames % _CDDA_SECTOR_FRAMES
     if rem != 0:
         pad = _CDDA_SECTOR_FRAMES - rem
-        fc44 = np.vstack([fc44, np.zeros((pad, 2), dtype=np.float32)])
-    pcm16 = np.clip(np.round(fc44 * 32767.0), -32768, 32767).astype("<i2")
+        fc44 = np.vstack([fc44, np.zeros((pad, 2), dtype=np.float64)])
+    fc44_dithered = dither_for_subtype(
+        fc44,
+        subtype="PCM_16",
+        mode=dither,
+        seed=dither_seed,
+    )
+    pcm16 = np.clip(np.round(fc44_dithered * 32767.0), -32768, 32767).astype("<i2")
     image_path = ddp_dir / "IMAGE.DAT"
     image_path.write_bytes(pcm16.tobytes())
     total_sectors = pcm16.shape[0] // _CDDA_SECTOR_FRAMES
@@ -345,6 +391,37 @@ class AlbumMontage:
             tolerance_lufs=tolerance_lufs,
         )
         continuous, starts, pregaps = _sequence_buffers(result.tracks, self.tracks)
+        eff_ceiling = (
+            float(resolve_delivery_preset(delivery_preset).ceiling_dbtp)
+            if delivery_preset is not None
+            else float(ceiling_dbtp)
+        )
+        continuous = _apply_montage_true_peak_guard(continuous, eff_ceiling)
+
+        # Re-measure continuous buffer for accurate AlbumMasterResult / ReplayGain metadata
+        if continuous.num_samples > 0:
+            cont_lufs = float(_measure_integrated_lufs(continuous))
+            cont_tp = float(
+                measure_true_peak_dbtp(continuous, oversample=8, quality="VHQ")
+            )
+            cont_lin_peak = float(np.max(np.abs(continuous.data)))
+            rg_gain = (
+                f"{(-18.0 - cont_lufs):+.2f} dB"
+                if math.isfinite(cont_lufs)
+                else "+0.00 dB"
+            )
+            result = AlbumMasterResult(
+                tracks=result.tracks,
+                track_lufs=result.track_lufs,
+                track_true_peaks_dbtp=result.track_true_peaks_dbtp,
+                album_lufs=cont_lufs,
+                album_true_peak_dbtp=cont_tp,
+                replaygain_album_gain=rg_gain,
+                replaygain_album_peak=f"{cont_lin_peak:.6f}",
+                replaygain_track_gains=result.replaygain_track_gains,
+                replaygain_track_peaks=result.replaygain_track_peaks,
+                applied_gain_db=result.applied_gain_db,
+            )
 
         chapters: list[ChapterMarker] = []
         cue_tracks: list[CueTrack] = []
@@ -392,6 +469,7 @@ class AlbumMontage:
         write_ddp: bool = False,
         write_replaygain: bool = True,
         dither: DitherMode = "none",
+        dither_seed: int | None = 0,
     ) -> AlbumMasterReport:
         """Master, sequence, and export individual tracks, continuous album master, CUE sheet, chapters, and optional DDP."""
         out_root = Path(output_dir)
@@ -539,6 +617,8 @@ class AlbumMontage:
                 title=self.title,
                 artist=self.artist,
                 catalog=self.catalog,
+                dither=dither,
+                dither_seed=dither_seed,
             )
             ddp_dir_str = str(ddp_p)
 

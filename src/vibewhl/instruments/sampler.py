@@ -185,77 +185,15 @@ def _loop_with_crossfade(
     crossfade_samples: int = 0,
 ) -> np.ndarray:
     """Loop stereo `(2, N)` array to `target_len` with equal-power sine/cosine boundary crossfades."""
-    src_len = src.shape[1]
-    if src_len == 0 or target_len <= 0:
-        return np.zeros((2, max(0, target_len)), dtype=np.float32)
+    from vibewhl.core.dsp import loop_with_crossfade
 
-    ls = max(0, min(int(loop_start), src_len - 2))
-    le_raw = src_len if loop_end is None or loop_end <= ls else int(loop_end)
-    le = max(ls + 2, min(le_raw, src_len))
-    if target_len <= le:
-        return src[:, :target_len].copy()
-
-    loop_seg = src[:, ls:le]
-    loop_len = loop_seg.shape[1]
-
-    max_xf = loop_len // 4 if loop_len >= 8 else loop_len // 2
-    xf = max(0, min(int(crossfade_samples), max_xf))
-    out = np.zeros((2, target_len), dtype=np.float32)
-    head = min(le, target_len)
-    out[:, :head] = src[:, :head]
-    pos = head
-
-    if xf > 1:
-        pre_c = min(xf, ls)
-        use_pre_loop = False
-        if pre_c >= 2:
-            boundary_jump = float(np.max(np.abs(src[:, ls] - src[:, ls - 1])))
-            local_diffs = np.abs(np.diff(loop_seg[:, : min(loop_len, 64)], axis=1))
-            local_step = float(np.median(local_diffs)) if local_diffs.size > 0 else 0.0
-            local_max = float(np.max(local_diffs)) if local_diffs.size > 0 else 0.0
-            use_pre_loop = boundary_jump <= max(4.0 * local_max, 8.0 * local_step, 1e-4)
-
-        if use_pre_loop:
-            pre_loop = src[:, ls - pre_c : ls]
-            fade_in = (
-                0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, pre_c, dtype=np.float32)))
-            )[np.newaxis, :]
-            fade_out = 1.0 - fade_in
-            while pos < target_len:
-                if pos >= pre_c:
-                    out[:, pos - pre_c : pos] = (
-                        out[:, pos - pre_c : pos] * fade_out + pre_loop * fade_in
-                    )
-                take = min(loop_len, target_len - pos)
-                if take <= 0:
-                    break
-                out[:, pos : pos + take] = loop_seg[:, :take]
-                pos += take
-        else:
-            fade_in = (
-                0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, xf, dtype=np.float32)))
-            )[np.newaxis, :]
-            fade_out = 1.0 - fade_in
-            stride = max(1, loop_len - xf)
-            while pos < target_len:
-                c = min(xf, pos)
-                if c > 0:
-                    out[:, pos - c : pos] = (
-                        out[:, pos - c : pos] * fade_out[:, :c]
-                        + loop_seg[:, :c] * fade_in[:, :c]
-                    )
-                rem_need = target_len - pos
-                copy_n = min(stride, rem_need)
-                if copy_n > 0:
-                    out[:, pos : pos + copy_n] = loop_seg[:, xf : xf + copy_n]
-                pos += max(1, copy_n)
-    else:
-        while pos < target_len:
-            take = min(loop_len, target_len - pos)
-            out[:, pos : pos + take] = loop_seg[:, :take]
-            pos += take
-
-    return out
+    return loop_with_crossfade(
+        src,
+        target_len,
+        loop_start=loop_start,
+        loop_end=loop_end,
+        crossfade_samples=crossfade_samples,
+    )
 
 
 def _eval_note_expression_curve(

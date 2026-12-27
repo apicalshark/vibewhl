@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import inspect
+import math
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import numpy as np
+import soundfile as sf
 
-from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer, prepare_export_frames
 from vibewhl.core.errors import ParameterValidationError, TypeValidationError
 from vibewhl.core.timeline import NoteEvent, Timeline
 from vibewhl.instruments.sfz import SFZRegion, write_sfz
@@ -78,6 +80,8 @@ class AutoSampleConfig:
     sample_rate: int = SAMPLE_RATE
     subtype: str = "PCM_24"
     normalize_peak_db: float | None = None
+    amp_veltrack: float | None = None
+    tail_fade_ms: float = 15.0
     ampeg_release: float = 0.25
     samples_subdir: str = "samples"
     name: str = "autosampled"
@@ -147,6 +151,34 @@ class AutoSampleConfig:
                 f"AutoSampleConfig.bpm must be > 0, got {self.bpm}",
                 parameter="bpm",
                 value=self.bpm,
+            )
+        if (
+            type(self.sample_rate) is bool
+            or not isinstance(self.sample_rate, (int, np.integer))
+            or not (8000 <= int(self.sample_rate) <= 384000)
+        ):
+            raise ParameterValidationError(
+                f"AutoSampleConfig.sample_rate must be an integer in 8000..384000, got {self.sample_rate!r}",
+                parameter="sample_rate",
+                value=self.sample_rate,
+                valid_range="8000..384000",
+            )
+        if self.amp_veltrack is not None:
+            vt = float(self.amp_veltrack)
+            if not math.isfinite(vt) or not (-100.0 <= vt <= 100.0):
+                raise ParameterValidationError(
+                    f"AutoSampleConfig.amp_veltrack must be in -100..100, got {self.amp_veltrack}",
+                    parameter="amp_veltrack",
+                    value=self.amp_veltrack,
+                    valid_range="-100..100",
+                )
+        tf = float(self.tail_fade_ms)
+        if not math.isfinite(tf) or tf < 0.0:
+            raise ParameterValidationError(
+                f"AutoSampleConfig.tail_fade_ms must be finite and >= 0, got {self.tail_fade_ms}",
+                parameter="tail_fade_ms",
+                value=self.tail_fade_ms,
+                valid_range=">= 0",
             )
 
 
@@ -305,14 +337,31 @@ def auto_sample(
                             sample_rate=buf.sample_rate,
                         )
 
+                if float(cfg.tail_fade_ms) > 0.0 and buf.num_samples > 0:
+                    buf = buf.fade_out(float(cfg.tail_fade_ms) / 1000.0, curve="cosine")
+
                 rr_suffix = f"_rr{rr_idx}" if rr_count > 1 else ""
                 wav_name = (
                     f"{safe_prefix}_n{root_note:03d}_v{sample_vel:03d}{rr_suffix}.wav"
                 )
                 wav_path = samples_dir / wav_name
-                buf.save_wav(wav_path, subtype=cfg.subtype)
+                export_sr = int(cfg.sample_rate)
+                frames = prepare_export_frames(
+                    buf,
+                    sample_rate=export_sr,
+                    subtype=cfg.subtype,
+                    clip_guard="warn",
+                    dither="none",
+                    context="auto_sample",
+                )
+                sf.write(str(wav_path), frames, export_sr, subtype=cfg.subtype)
                 sample_paths.append(wav_path)
 
+                eff_veltrack = (
+                    float(cfg.amp_veltrack)
+                    if cfg.amp_veltrack is not None
+                    else (0.0 if cfg.normalize_peak_db is None else 100.0)
+                )
                 regions.append(
                     SFZRegion(
                         sample=wav_path,
@@ -324,6 +373,8 @@ def auto_sample(
                         seq_length=rr_count,
                         seq_position=rr_idx,
                         ampeg_release=float(cfg.ampeg_release),
+                        amp_veltrack=eff_veltrack,
+                        amp_veltrack_explicit=True,
                     )
                 )
 

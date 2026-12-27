@@ -330,12 +330,16 @@ def test_task11_multichannel_ambisonics_surround_and_spatial_scene(
     e_after = float(np.sum(rotated.data.astype(np.float64) ** 2))
     assert math.isclose(e_before, e_after, rel_tol=1e-3)
 
-    # 4-ch B-format convolution with unit impulse IR preserves signal
+    # 4-ch B-format convolution: default bformat_rir excites all 4 RIR channels from W,
+    # while mode="diagonal" preserves legacy channel-wise identity.
     ir_data = np.zeros((4, 64), dtype=np.float32)
     ir_data[:, 0] = 1.0
     ir_buf = MultichannelBuffer(ir_data, layout=ChannelLayout.FOA_AMBIX)
-    conv = convolve_foa_bformat(foa, ir_buf)
-    assert np.allclose(conv.data[:, : foa.num_samples], foa.data, atol=1e-4)
+    conv_rir = convolve_foa_bformat(foa, ir_buf)
+    for ch in range(4):
+        assert np.allclose(conv_rir.data[ch, : foa.num_samples], foa.data[0], atol=1e-4)
+    conv_diag = convolve_foa_bformat(foa, ir_buf, mode="diagonal")
+    assert np.allclose(conv_diag.data[:, : foa.num_samples], foa.data, atol=1e-4)
 
     # Binaural decode: Woodworth fallback (left-encoded source louder in left ear)
     left_foa = encode_foa_ambix(src, azimuth_deg=-60.0, elevation_deg=0.0)

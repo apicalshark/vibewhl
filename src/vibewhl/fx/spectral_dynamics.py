@@ -82,6 +82,7 @@ def spectral_sidechain_duck(
     if buf.num_samples == 0 or m <= 0.0 or max_red <= 0.0 or rat <= 1.0 + 1e-6:
         return AudioBuffer(buf.data.copy())
 
+    from scipy import fft as sp_fft
     from scipy import signal
 
     n = buf.num_samples
@@ -89,47 +90,131 @@ def spectral_sidechain_duck(
     dry = buf.data.astype(np.float32, copy=False)
     key_arr = _align_sidechain(sidechain, n) if sidechain is not None else dry
     nperseg = min(fft, max(64, n))
+    nfft = 2 * nperseg
     noverlap = min(nperseg - 1, max(0, nperseg - min(hop, max(16, nperseg // 2))))
     eff_hop = max(1, nperseg - noverlap)
 
     freqs, _, z_buf_l = signal.stft(
-        dry[0], fs=sr, nperseg=nperseg, noverlap=noverlap, window="hann"
+        dry[0], fs=sr, nperseg=nperseg, noverlap=noverlap, nfft=nfft, window="hann"
     )
     _, _, z_buf_r = signal.stft(
-        dry[1], fs=sr, nperseg=nperseg, noverlap=noverlap, window="hann"
+        dry[1], fs=sr, nperseg=nperseg, noverlap=noverlap, nfft=nfft, window="hann"
     )
     key_mono = 0.5 * (key_arr[0] + key_arr[1])
     _, _, z_key = signal.stft(
-        key_mono, fs=sr, nperseg=nperseg, noverlap=noverlap, window="hann"
+        key_mono, fs=sr, nperseg=nperseg, noverlap=noverlap, nfft=nfft, window="hann"
     )
 
-    mag_key = np.abs(z_key).astype(np.float64)  # (n_bins, n_frames)
-    # Normalize STFT magnitude relative to full-scale sine (~0.5 for Hann window)
-    key_db = 20.0 * np.log10(np.maximum(mag_key * 2.0, 1e-7))
-    over = np.maximum(0.0, key_db - thresh)
-    raw_red_db = np.minimum(max_red, over * (1.0 - 1.0 / rat))
+    # Parseval calibration for Hann window at nfft = 2 * nperseg so a 0 dBFS sine
+    # or broadband signal registers accurately in dBFS inside its perceptual band.
+    win = signal.get_window("hann", nperseg, fftbins=True).astype(np.float64)
+    parseval_scale = (float(np.sum(win)) ** 2) / max(
+        float(0.25 * nfft * np.sum(win * win)), 1e-12
+    )
+    power_key = (np.abs(z_key).astype(np.float64) ** 2) * parseval_scale
 
-    band_mask = ((freqs >= lo_hz) & (freqs <= hi_hz)).astype(np.float64)[:, np.newaxis]
-    raw_red_db *= band_mask
+    # Overlapping perceptual ERB triangular filterbank
+    nyq = 0.5 * float(sr)
 
-    # Frame-rate attack/release smoothing per bin
+    def _hz_to_erb(f_hz: float) -> float:
+        return 21.4 * math.log10(1.0 + 0.00437 * max(0.0, f_hz))
+
+    def _erb_to_hz(erb_val: float) -> float:
+        return (10.0 ** (erb_val / 21.4) - 1.0) / 0.00437
+
+    n_bands = 20
+    erb_edges = np.linspace(_hz_to_erb(20.0), _hz_to_erb(nyq), n_bands + 2)
+    hz_edges = np.array([_erb_to_hz(float(e)) for e in erb_edges], dtype=np.float64)
+    n_bins = freqs.size
+    fb = np.zeros((n_bands, n_bins), dtype=np.float64)
+    for b in range(n_bands):
+        f_lo_b, f_mid_b, f_hi_b = hz_edges[b], hz_edges[b + 1], hz_edges[b + 2]
+        up = (freqs - f_lo_b) / max(f_mid_b - f_lo_b, 1e-6)
+        dn = (f_hi_b - freqs) / max(f_hi_b - f_mid_b, 1e-6)
+        tri = np.maximum(0.0, np.minimum(up, dn))
+        if np.sum(tri) <= 1e-12:
+            nearest = int(np.argmin(np.abs(freqs - f_mid_b)))
+            tri[nearest] = 1.0
+        fb[b] = tri
+
+    # Aggregate sidechain power per perceptual band with perceptual band-density
+    # calibration so broadband signals (e.g. -14 dBFS stems) trigger at -24 dB.
+    band_power = (fb @ power_key) * math.sqrt(float(n_bands))  # (n_bands, n_frames)
+    band_db = 10.0 * np.log10(np.maximum(band_power, 1e-12))
+    # Soft-knee (3 dB) gain reduction per perceptual band
+    knee_db = 3.0
+    diff_db = band_db - thresh
+    over = np.where(
+        diff_db <= -0.5 * knee_db,
+        0.0,
+        np.where(
+            diff_db >= 0.5 * knee_db,
+            diff_db,
+            ((diff_db + 0.5 * knee_db) ** 2) / (2.0 * knee_db),
+        ),
+    )
+    raw_band_red_db = np.minimum(max_red, over * (1.0 - 1.0 / rat))
+
+    # Frame-rate attack/release smoothing per perceptual band
     frame_sr = float(sr) / float(eff_hop)
     a_att = math.exp(-1.0 / max(1e-3, (att_ms / 1000.0) * frame_sr))
     a_rel = math.exp(-1.0 / max(1e-3, (rel_ms / 1000.0) * frame_sr))
-    smooth_red = np.empty_like(raw_red_db)
-    prev = np.zeros(raw_red_db.shape[0], dtype=np.float64)
-    for t_idx in range(raw_red_db.shape[1]):
-        cur = raw_red_db[:, t_idx]
+    smooth_band_red = np.empty_like(raw_band_red_db)
+    prev = np.zeros(n_bands, dtype=np.float64)
+    for t_idx in range(raw_band_red_db.shape[1]):
+        cur = raw_band_red_db[:, t_idx]
         coeff = np.where(cur > prev, a_att, a_rel)
         prev = coeff * prev + (1.0 - coeff) * cur
-        smooth_red[:, t_idx] = prev
+        smooth_band_red[:, t_idx] = prev
 
-    gain_lin = (10.0 ** (-smooth_red / 20.0)).astype(np.float32)
+    # Smoothly project per-band reduction back to STFT bins
+    fb_col_sum = np.sum(fb, axis=0, keepdims=True)
+    fb_proj = np.where(fb_col_sum > 1e-12, fb / np.maximum(fb_col_sum, 1e-12), 0.0)
+    bin_red_db = fb_proj.T @ smooth_band_red  # (n_bins, n_frames)
+
+    # Taper [min_hz, max_hz] band mask with raised-cosine rolloff (no brickwall Gibbs ringing)
+    lo_trans = max(20.0, 0.20 * lo_hz)
+    hi_trans = max(40.0, 0.20 * hi_hz)
+    lo_edge = np.clip((freqs - (lo_hz - lo_trans)) / (2.0 * lo_trans), 0.0, 1.0)
+    hi_edge = np.clip(((hi_hz + hi_trans) - freqs) / (2.0 * hi_trans), 0.0, 1.0)
+    lo_taper = 0.5 * (1.0 - np.cos(math.pi * lo_edge))
+    hi_taper = 0.5 * (1.0 - np.cos(math.pi * hi_edge))
+    band_mask = (lo_taper * hi_taper)[:, np.newaxis]
+    bin_red_db *= band_mask
+
+    # Convert per-frame log-magnitude gain to causal minimum-phase complex filter via real cepstrum
+    log_mag_gain = -bin_red_db * (math.log(10.0) / 20.0)
+    ceps = sp_fft.irfft(log_mag_gain, n=nfft, axis=0)
+    w_mp = np.zeros(nfft, dtype=np.float64)
+    w_mp[0] = 1.0
+    half_nfft = nfft // 2
+    w_mp[1:half_nfft] = 2.0
+    w_mp[half_nfft] = 1.0
+    # Smoothly taper upper causal quefrencies so IR stays strictly inside zero-pad guard band
+    taper_start = max(2, nperseg // 2)
+    taper_end = min(half_nfft, nperseg)
+    if taper_end > taper_start:
+        u_t = np.linspace(0.0, math.pi, taper_end - taper_start, dtype=np.float64)
+        w_mp[taper_start:taper_end] *= 0.5 * (1.0 + np.cos(u_t))
+        w_mp[taper_end : half_nfft + 1] = 0.0
+    ceps *= w_mp[:, np.newaxis]
+    gain_mp = np.exp(sp_fft.rfft(ceps, n=nfft, axis=0)).astype(np.complex64)
+
     _, wet_l = signal.istft(
-        z_buf_l * gain_lin, fs=sr, nperseg=nperseg, noverlap=noverlap, window="hann"
+        z_buf_l * gain_mp,
+        fs=sr,
+        nperseg=nperseg,
+        noverlap=noverlap,
+        nfft=nfft,
+        window="hann",
     )
     _, wet_r = signal.istft(
-        z_buf_r * gain_lin, fs=sr, nperseg=nperseg, noverlap=noverlap, window="hann"
+        z_buf_r * gain_mp,
+        fs=sr,
+        nperseg=nperseg,
+        noverlap=noverlap,
+        nfft=nfft,
+        window="hann",
     )
     wet = np.vstack([wet_l[:n], wet_r[:n]]).astype(np.float32)
     if wet.shape[1] < n:

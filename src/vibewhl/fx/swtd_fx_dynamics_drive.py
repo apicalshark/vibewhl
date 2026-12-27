@@ -432,20 +432,33 @@ class DreckschleuderFX(_CallableFX):
             )
         )
 
-        from vibewhl.core.dsp import oversampled_process
+        from vibewhl.core.dsp import (
+            adaa1_asym_tanh,
+            adaa1_hard_clip,
+            adaa1_tanh,
+            oversampled_process,
+        )
 
-        # 1. Tape front-end: linear head bump (1x) + oversampled saturation + age LP (1x)
+        # 1. Tape front-end: linear head bump (1x) + ADAA1 oversampled saturation + age LP (1x)
         y = _biquad_peak(x, 85.0, 0.9, 3.0 * self.tape, sr)
         t_gain = 1.0 + 3.2 * self.tape
         if t_gain > 1.01:
             t_gain32 = np.float32(t_gain)
             inv_t_norm = np.float32(1.0 / math.tanh(t_gain))
+
+            def _tape_fn(up: np.ndarray, st: Any) -> tuple[np.ndarray, Any]:
+                shaped, st_new = adaa1_tanh(
+                    up * t_gain32, axis=0, x_prev=st, return_state=True
+                )
+                return shaped * inv_t_norm, st_new
+
             y = oversampled_process(
                 y,
-                lambda up: np.tanh(up * t_gain32) * inv_t_norm,
+                _tape_fn,
                 oversample=self.oversample,
                 frames_first=True,
                 chunk_size=65536,
+                stateful=True,
             )
         if self.age > 1e-4:
             y = _lp1(y, 16500.0 * (0.2**self.age), sr)
@@ -458,7 +471,7 @@ class DreckschleuderFX(_CallableFX):
         web_f = 1.8 + 8.0 * (1.0 - self.mass)
         web_mod = (eff_chaos * 0.35) * env * np.sin(2.0 * np.pi * web_f * t)
 
-        # 3. Five overdrive topologies (nonlinearities inside oversampled_process)
+        # 3. Five overdrive topologies (ADAA1 nonlinearities inside oversampled_process)
         # Pack bias_1x as channel 2 of a (3, N) buffer so soxr upsamples it alongside stereo audio.
         gain = 1.2 + 12.0 * (eff_drive**1.6)
         bias_row = (0.08 * web_mod).astype(np.float32)[np.newaxis, :]
@@ -469,11 +482,14 @@ class DreckschleuderFX(_CallableFX):
             g32 = np.float32(gain)
             inv_g = np.float32(1.0 / math.tanh(gain))
 
-            def _scream_fn(up: np.ndarray) -> np.ndarray:
+            def _scream_fn(up: np.ndarray, st: Any) -> tuple[np.ndarray, Any]:
                 out = np.empty_like(up)
-                out[:, :2] = np.tanh(up[:, :2] * g32 + up[:, 2:3]) * inv_g
+                shaped, st_new = adaa1_tanh(
+                    up[:, :2] * g32 + up[:, 2:3], axis=0, x_prev=st, return_state=True
+                )
+                out[:, :2] = shaped * inv_g
                 out[:, 2] = np.float32(0.0)
-                return out
+                return out, st_new
 
             hi_sat = oversampled_process(
                 np.vstack([hi, bias_row]),
@@ -481,22 +497,27 @@ class DreckschleuderFX(_CallableFX):
                 oversample=self.oversample,
                 frames_first=True,
                 chunk_size=65536,
+                stateful=True,
             )[:2]
             d = lo + hi_sat
         elif self.drive_type == "od":
             hp = _hp1(y, 180.0, sr)
             g32 = np.float32(gain)
 
-            def _od_fn(up: np.ndarray) -> np.ndarray:
+            def _od_fn(up: np.ndarray, st: Any) -> tuple[np.ndarray, Any]:
                 out = np.empty_like(up)
                 u = up[:, :2] * g32 + np.float32(0.18) + up[:, 2:3]
-                out[:, :2] = np.where(
-                    u >= np.float32(0.0),
-                    np.tanh(u * np.float32(1.15)),
-                    np.tanh(u * np.float32(0.85)),
+                shaped, st_new = adaa1_asym_tanh(
+                    u,
+                    pos_gain=1.15,
+                    neg_gain=0.85,
+                    axis=0,
+                    x_prev=st,
+                    return_state=True,
                 )
+                out[:, :2] = shaped
                 out[:, 2] = np.float32(0.0)
-                return out
+                return out, st_new
 
             d = oversampled_process(
                 np.vstack([hp, bias_row]),
@@ -504,16 +525,23 @@ class DreckschleuderFX(_CallableFX):
                 oversample=self.oversample,
                 frames_first=True,
                 chunk_size=65536,
+                stateful=True,
             )[:2]
         elif self.drive_type == "blues":
             g_b = np.float32(1.0 + 4.0 * eff_drive)
 
-            def _blues_fn(up: np.ndarray) -> np.ndarray:
+            def _blues_fn(up: np.ndarray, st: Any) -> tuple[np.ndarray, Any]:
+                st1, st2 = st if st is not None else (None, None)
                 out = np.empty_like(up)
-                s1 = np.tanh(up[:, :2] * g_b)
-                out[:, :2] = np.tanh(s1 * g_b + up[:, 2:3])
+                s1, st1_new = adaa1_tanh(
+                    up[:, :2] * g_b, axis=0, x_prev=st1, return_state=True
+                )
+                s2, st2_new = adaa1_tanh(
+                    s1 * g_b + up[:, 2:3], axis=0, x_prev=st2, return_state=True
+                )
+                out[:, :2] = s2
                 out[:, 2] = np.float32(0.0)
-                return out
+                return out, (st1_new, st2_new)
 
             d = oversampled_process(
                 np.vstack([y, bias_row]),
@@ -521,16 +549,20 @@ class DreckschleuderFX(_CallableFX):
                 oversample=self.oversample,
                 frames_first=True,
                 chunk_size=65536,
+                stateful=True,
             )[:2]
         elif self.drive_type == "gold":
             clean = y
             g_gd = np.float32(1.0 + 6.0 * eff_drive)
 
-            def _gold_fn(up: np.ndarray) -> np.ndarray:
+            def _gold_fn(up: np.ndarray, st: Any) -> tuple[np.ndarray, Any]:
                 out = np.empty_like(up)
-                out[:, :2] = np.tanh(up[:, :2] * g_gd + up[:, 2:3]) * np.float32(0.9)
+                shaped, st_new = adaa1_tanh(
+                    up[:, :2] * g_gd + up[:, 2:3], axis=0, x_prev=st, return_state=True
+                )
+                out[:, :2] = shaped * np.float32(0.9)
                 out[:, 2] = np.float32(0.0)
-                return out
+                return out, st_new
 
             dirty = oversampled_process(
                 np.vstack([y, bias_row]),
@@ -538,21 +570,25 @@ class DreckschleuderFX(_CallableFX):
                 oversample=self.oversample,
                 frames_first=True,
                 chunk_size=65536,
+                stateful=True,
             )[:2]
             d = (1.0 - eff_drive) * clean + eff_drive * dirty
         else:
-            # rodent: hard symmetric clipping (oversampled) + 1x filter
+            # rodent: ADAA1 hard symmetric clipping (oversampled) + 1x filter
             g_r = np.float32(gain * 1.35)
 
-            def _rodent_fn(up: np.ndarray) -> np.ndarray:
+            def _rodent_fn(up: np.ndarray, st: Any) -> tuple[np.ndarray, Any]:
                 out = np.empty_like(up)
-                out[:, :2] = np.clip(
+                shaped, st_new = adaa1_hard_clip(
                     up[:, :2] * g_r + up[:, 2:3],
-                    np.float32(-0.85),
-                    np.float32(0.85),
+                    limit=0.85,
+                    axis=0,
+                    x_prev=st,
+                    return_state=True,
                 )
+                out[:, :2] = shaped
                 out[:, 2] = np.float32(0.0)
-                return out
+                return out, st_new
 
             d = oversampled_process(
                 np.vstack([y, bias_row]),
@@ -560,6 +596,7 @@ class DreckschleuderFX(_CallableFX):
                 oversample=self.oversample,
                 frames_first=True,
                 chunk_size=65536,
+                stateful=True,
             )[:2]
             d = _lp1(d, 900.0 + 12000.0 * self.tone, sr)
 
@@ -1427,6 +1464,7 @@ class ZahnarztFX(_CallableFX):
         if n < 64 or self.mix <= 0.0:
             return AudioBuffer(x.copy())
         nperseg = min(1024, max(64, 1 << (n.bit_length() - 1)))
+        nfft = 2 * nperseg
         noverlap = (3 * nperseg) // 4
         hop = nperseg - noverlap
         f, _, z_lr = stft(
@@ -1434,6 +1472,7 @@ class ZahnarztFX(_CallableFX):
             fs=sr,
             nperseg=nperseg,
             noverlap=noverlap,
+            nfft=nfft,
             axis=1,
         )
         z_l = z_lr[0].astype(np.complex64, copy=False)
@@ -1443,7 +1482,8 @@ class ZahnarztFX(_CallableFX):
             np.float32, copy=False
         )
         db = (np.float32(20.0) * np.log10(mag)).astype(np.float32, copy=False)
-        win = max(5, round(15 - 10 * self.sharpness)) | 1
+        # Scale median window for 2x zero-padded bin density
+        win = max(9, round(29 - 18 * self.sharpness)) | 1
         baseline = median_filter(db, size=(win, 1))
         in_band = ((f >= self.flow_hz) & (f <= self.fhigh_hz))[:, np.newaxis]
         excess = np.maximum(db - baseline - np.float32(2.5), np.float32(0.0)) * in_band
@@ -1470,7 +1510,7 @@ class ZahnarztFX(_CallableFX):
         dt = float(hop) / float(sr)
         ka = math.exp(-dt / max(1e-4, self.attack_ms * 0.001))
         kr = math.exp(-dt / max(1e-4, self.release_ms * 0.001))
-        from vibewhl.core.dsp import _get_jit_kernel
+        from vibewhl.core.dsp import _get_jit_kernel, condition_stft_mask
 
         smooth_kernel = _get_jit_kernel(_zahnarzt_smooth_cut_kernel)
         if smooth_kernel is not _zahnarzt_smooth_cut_kernel:
@@ -1489,12 +1529,14 @@ class ZahnarztFX(_CallableFX):
         gain = np.power(np.float32(10.0), smoothed_cut * np.float32(-0.05)).astype(
             np.float32, copy=False
         )
+        gain = condition_stft_mask(gain.T, max_ir_half_len=nperseg // 2, n_fft=nfft).T
         z_out = np.stack([z_l * gain, z_r * gain], axis=0)
         _, y_lr = istft(
             z_out,
             fs=sr,
             nperseg=nperseg,
             noverlap=noverlap,
+            nfft=nfft,
             time_axis=-1,
             freq_axis=-2,
         )

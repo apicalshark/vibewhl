@@ -157,14 +157,29 @@ def convolve_foa_bformat(
     ir: MultichannelBuffer,
     *,
     mix: float = 1.0,
+    mode: str = "bformat_rir",
 ) -> MultichannelBuffer:
-    """Apply 4-channel B-format FFT convolution to an FOA buffer."""
+    """Apply 4-channel B-format FFT convolution to an FOA buffer.
+
+    - ``mode="bformat_rir"`` (default): excites all 4 B-format RIR channels
+      ``(W, Y, Z, X)`` from the omnidirectional pressure channel ``W`` of ``buf``,
+      producing physically accurate directional room reflections for a B-format RIR.
+    - ``mode="diagonal"``: legacy channel-by-channel diagonal convolution
+      (``buf[ch] * ir[ch]``).
+    """
     buf = validate_multichannel_buffer(buf, parameter="buf")
     ir = validate_multichannel_buffer(ir, parameter="ir")
     m = validate_finite_float("mix", mix)
     if not (0.0 <= m <= 1.0):
         raise ParameterValidationError(
             f"mix must be in [0.0, 1.0], got {m}", parameter="mix", value=m
+        )
+    conv_mode = str(mode).strip().lower()
+    if conv_mode not in ("bformat_rir", "diagonal"):
+        raise ParameterValidationError(
+            f"mode must be 'bformat_rir' or 'diagonal', got {mode!r}",
+            parameter="mode",
+            value=mode,
         )
     src = fuma_to_ambix(buf) if buf.layout == ChannelLayout.FOA_FUMA else buf
     ir_ambix = fuma_to_ambix(ir) if ir.layout == ChannelLayout.FOA_FUMA else ir
@@ -184,9 +199,11 @@ def convolve_foa_bformat(
 
     n_out = src.num_samples + ir_ambix.num_samples - 1
     wet = np.empty((4, n_out), dtype=np.float32)
+    w_src = src.data[0].astype(np.float64)
     for ch in range(4):
+        in_ch = w_src if conv_mode == "bformat_rir" else src.data[ch].astype(np.float64)
         wet[ch] = signal.fftconvolve(
-            src.data[ch].astype(np.float64),
+            in_ch,
             ir_ambix.data[ch].astype(np.float64),
             mode="full",
         ).astype(np.float32)
@@ -296,16 +313,17 @@ def decode_foa_binaural(
 
     n_spk = len(_OCTAHEDRAL_SPEAKERS)
     spk_scale = 1.0 / float(n_spk)
+    # Exact 3D SN3D dipole factor (2*l + 1 = 3 for l=1) * 3D max-rE (1/sqrt(3)) = sqrt(3)
+    re_3d = 1.0 / math.sqrt(3.0)
+    dipole_gain = 3.0 * re_3d
     spk_signals: list[np.ndarray] = []
     for az_deg, el_deg in _OCTAHEDRAL_SPEAKERS:
         az = -math.radians(az_deg)
         el = math.radians(el_deg)
         cos_el = math.cos(el)
-        # Max-rE weighting (0.577 on first-order terms) for smooth spatial localization
-        re = 0.577350269
         sig = spk_scale * (
             w_sig
-            + re
+            + dipole_gain
             * (
                 math.sin(az) * cos_el * y_sig
                 + math.sin(el) * z_sig
@@ -338,11 +356,72 @@ def decode_foa_binaural(
             sig,
             azimuth_deg=float(az_deg),
             elevation_deg=float(el_deg),
-            distance_m=1.5,
+            distance_m=1.0,
             head_radius_m=0.0875,
         )
         acc += rendered
     return AudioBuffer(acc.astype(np.float32))
+
+
+def _compute_2d_allrad_matrix(main_az_deg: list[float]) -> np.ndarray:
+    """Compute energy-normalized 2D AllRAD FOA decoding matrix ``(n_main, 3)`` for ``(W, Y, X)``."""
+    n_main = len(main_az_deg)
+    # Sort real speakers by angle in [0, 360) clockwise (+right)
+    angles_mod = np.array([a % 360.0 for a in main_az_deg], dtype=np.float64)
+    order = np.argsort(angles_mod)
+    sorted_ang = angles_mod[order]
+
+    n_virt = 36
+    re_2d = 1.0 / math.sqrt(2.0)  # 2D max-rE weight
+    dipole_2d = 2.0 * re_2d  # Exact 2D dipole factor (2) * max-rE
+    dec = np.zeros((n_main, 3), dtype=np.float64)
+
+    for v in range(n_virt):
+        theta_deg = (360.0 * v) / float(n_virt)
+        az_ccw = -math.radians(theta_deg)
+        # 2D FOA sampling row on uniform virtual ring
+        d_v = np.array(
+            [1.0, dipole_2d * math.sin(az_ccw), dipole_2d * math.cos(az_ccw)],
+            dtype=np.float64,
+        ) / float(n_virt)
+
+        # Find bracketing real speaker pair on circle
+        hi_pos = int(np.searchsorted(sorted_ang, theta_deg, side="right")) % n_main
+        lo_pos = (hi_pos - 1) % n_main
+        a_lo = float(sorted_ang[lo_pos])
+        a_hi = float(sorted_ang[hi_pos])
+        span = (a_hi - a_lo) % 360.0
+        rel = (theta_deg - a_lo) % 360.0
+        if span <= 1e-9 or rel <= 1e-9:
+            g_lo, g_hi = 1.0, 0.0
+        elif rel >= span - 1e-9:
+            g_lo, g_hi = 0.0, 1.0
+        else:
+            # 2D VBAP tangent/sine panning gains
+            half_span = math.radians(0.5 * span)
+            phi = math.radians(rel - 0.5 * span)
+            s_lo = math.sin(half_span - phi)
+            s_hi = math.sin(half_span + phi)
+            norm_g = math.hypot(s_lo, s_hi)
+            if norm_g > 1e-12:
+                g_lo = s_lo / norm_g
+                g_hi = s_hi / norm_g
+            else:
+                g_lo = g_hi = _INV_SQRT2
+        dec[order[lo_pos]] += g_lo * d_v
+        dec[order[hi_pos]] += g_hi * d_v
+
+    # Energy-normalize across a uniform azimuth sweep so total speaker energy ~= 1.0
+    energies = []
+    for v in range(n_virt):
+        az_ccw = -math.radians((360.0 * v) / float(n_virt))
+        enc = np.array([1.0, math.sin(az_ccw), math.cos(az_ccw)], dtype=np.float64)
+        spk_g = dec @ enc
+        energies.append(float(np.dot(spk_g, spk_g)))
+    mean_e = float(np.mean(energies)) if energies else 1.0
+    if mean_e > 1e-12:
+        dec /= math.sqrt(mean_e)
+    return dec
 
 
 def decode_foa_surround(
@@ -351,8 +430,9 @@ def decode_foa_surround(
     layout: ChannelLayout | str = ChannelLayout.SURROUND_5_1,
     lfe_cutoff_hz: float = 80.0,
     lfe_gain_db: float = 0.0,
+    highpass_mains: bool = True,
 ) -> MultichannelBuffer:
-    """Decode FOA AmbiX/FuMa to 5.1 or 7.1 surround with causal LR4 LFE bass management."""
+    """Decode FOA AmbiX/FuMa to 5.1 or 7.1 surround via 2D AllRAD with causal LR4 bass management."""
     buf = validate_multichannel_buffer(buf, parameter="buf")
     target_layout = resolve_channel_layout(layout)
     if target_layout not in (ChannelLayout.SURROUND_5_1, ChannelLayout.SURROUND_7_1):
@@ -394,24 +474,32 @@ def decode_foa_surround(
     y_sig = src.data[1].astype(np.float64)
     x_sig = src.data[3].astype(np.float64)
 
-    n_main = sum(1 for a in speaker_az if a is not None)
-    norm = 1.0 / math.sqrt(float(n_main))
-    re = 0.70710678  # 2D max-rE weight
+    main_az = [float(a) for a in speaker_az if a is not None]
+    allrad_mat = _compute_2d_allrad_matrix(main_az)
 
-    # Causal LR4 LFE lowpass on omnidirectional W channel
+    # Causal LR4 LFE lowpass on omnidirectional W channel + complementary LR4 HP on mains
     sos_lp2 = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
     sos_lr4_lp = np.vstack((sos_lp2, sos_lp2))
     lfe_sig = safe_sosfilt(sos_lr4_lp, w_sig) * (10.0 ** (lfe_db / 20.0))
 
+    sos_lr4_hp: np.ndarray | None = None
+    if highpass_mains:
+        sos_hp2 = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
+        sos_lr4_hp = np.vstack((sos_hp2, sos_hp2))
+
+    wyx = np.vstack((w_sig, y_sig, x_sig))
+    mains_decoded = allrad_mat @ wyx
+
     out = np.empty((len(speaker_az), n), dtype=np.float32)
+    main_pos = 0
     for ch_idx, az_deg in enumerate(speaker_az):
         if az_deg is None:
             out[ch_idx] = lfe_sig.astype(np.float32)
         else:
-            az_ccw = -math.radians(az_deg)
-            ch_sig = norm * (
-                w_sig + re * (math.cos(az_ccw) * x_sig + math.sin(az_ccw) * y_sig)
-            )
+            ch_sig = mains_decoded[main_pos]
+            main_pos += 1
+            if sos_lr4_hp is not None:
+                ch_sig = safe_sosfilt(sos_lr4_hp, ch_sig)
             out[ch_idx] = ch_sig.astype(np.float32)
     return MultichannelBuffer(out, layout=target_layout)
 

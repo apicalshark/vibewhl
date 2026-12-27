@@ -759,6 +759,12 @@ class CoveGrooveSynth(_UnpitchedStudioDrumBase):
                     sig = _synth_drum_hit(
                         eng, n_len, decay_scale=0.85, tone=0.6, rng=rng
                     )
+                    if n_len < hit_len:
+                        from vibewhl.core.dsp import apply_tail_fade_out
+
+                        sig = apply_tail_fade_out(
+                            sig, fade_ms=5.0, sample_rate=SAMPLE_RATE
+                        )
                     _mix_voice(
                         out,
                         (sig * level * 0.45 * self.output_gain).astype(np.float32),
@@ -774,6 +780,9 @@ class CoveGrooveSynth(_UnpitchedStudioDrumBase):
             sample_rate=SAMPLE_RATE,
             linear_threshold=0.05,
         ).astype(np.float32)
+        from vibewhl.core.dsp import apply_tail_fade_out
+
+        out = apply_tail_fade_out(out, fade_ms=5.0, sample_rate=SAMPLE_RATE)
         return self._finalize(out, cc_events, tl, total)
 
 
@@ -973,16 +982,28 @@ class DrumMorpherSynth(_UnpitchedStudioDrumBase):
         )
         morphed = np.fft.irfft(np.exp(log_mag) * np.exp(1j * np.angle(ph_vec)), n=n_hit)
         morphed /= max(float(np.max(np.abs(morphed))), 1e-6)
+        from vibewhl.core.dsp import apply_tail_fade_out
+
+        morphed = apply_onset_micro_ramp(
+            morphed, ramp_ms=0.8, sample_rate=SAMPLE_RATE
+        ).astype(np.float64)
+        morphed = apply_tail_fade_out(
+            morphed, fade_ms=5.0, sample_rate=SAMPLE_RATE
+        ).astype(np.float64)
         for note in notes:
             s0 = max(0, int(tl.beats_to_samples(float(note.start_beat))))
             if s0 >= total:
                 continue
             vel = float(note.velocity) / 127.0
+            n_rem = total - s0
+            hit = morphed[:n_rem].copy()
+            if n_rem < n_hit:
+                hit = apply_tail_fade_out(
+                    hit, fade_ms=5.0, sample_rate=SAMPLE_RATE
+                ).astype(np.float64)
             _mix_voice(
                 out,
-                (morphed[: total - s0] * vel * 0.36 * self.output_gain).astype(
-                    np.float32
-                ),
+                (hit * vel * 0.36 * self.output_gain).astype(np.float32),
                 s0,
             )
         return self._finalize(out, cc_events, tl, total)

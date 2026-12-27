@@ -2180,10 +2180,11 @@ def formant_shift(
     # Pad very short buffers to at least one full FFT window.
     padded = np.pad(dry, ((0, 0), (0, max(0, fft_size - n)))) if n < fft_size else dry
 
-    lifter = _cepstral_lifter(fft_size, cepstral_order)
+    nfft = 2 * fft_size
+    lifter = _cepstral_lifter(nfft, cepstral_order)
 
     ratio = 2.0 ** (semi / 12.0)
-    n_bins = fft_size // 2 + 1
+    n_bins = nfft // 2 + 1
     dst_bins = np.arange(n_bins, dtype=np.float64)
     src_bins = dst_bins / ratio
     # Clamp source bin coordinates into valid range; attenuate extrapolated top gently.
@@ -2199,10 +2200,12 @@ def formant_shift(
             np.maximum(0.0, src_bins[out_of_range] - float(n_bins - 1)).astype(
                 np.float32
             )[:, np.newaxis]
-            * np.float32(0.05),
+            * np.float32(0.025),
         )
     else:
         excess_rolloff = None
+
+    from vibewhl.core.dsp import condition_stft_mask
 
     wet_channels: list[np.ndarray] = []
     for ch in range(2):
@@ -2212,6 +2215,7 @@ def formant_shift(
             window="hann",
             nperseg=fft_size,
             noverlap=fft_size - hop,
+            nfft=nfft,
             boundary="zeros",
             padded=True,
         )
@@ -2220,7 +2224,7 @@ def formant_shift(
         del mag
 
         # Extract smooth spectral envelope via real cepstrum
-        env_log = _cepstral_envelope(log_mag, lifter, fft_size, axis=0)
+        env_log = _cepstral_envelope(log_mag, lifter, nfft, axis=0)
         del log_mag
 
         # Vectorized linear interpolation of spectral envelope along frequency axis
@@ -2229,11 +2233,14 @@ def formant_shift(
             # Gentle roll-off for frequencies mapped above Nyquist when shifting down
             warped_env[out_of_range, :] -= excess_rolloff
 
-        # Apply warped cepstral gain directly in complex64 without phase decomposition
+        # Apply time-limited warped cepstral gain directly in complex64
         delta_env = np.clip(warped_env - env_log, np.float32(-3.5), np.float32(3.5))
         del warped_env, env_log
-        z_new = (z * np.exp(delta_env)).astype(np.complex64, copy=False)
-        del z, delta_env
+        gain_mask = condition_stft_mask(
+            np.exp(delta_env).T, max_ir_half_len=fft_size // 2, n_fft=nfft
+        ).T
+        z_new = (z * gain_mask).astype(np.complex64, copy=False)
+        del z, delta_env, gain_mask
 
         _, recon = signal.istft(
             z_new,
@@ -2241,6 +2248,7 @@ def formant_shift(
             window="hann",
             nperseg=fft_size,
             noverlap=fft_size - hop,
+            nfft=nfft,
             input_onesided=True,
             boundary=True,
         )

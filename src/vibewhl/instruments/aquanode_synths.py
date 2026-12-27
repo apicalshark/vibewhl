@@ -2585,11 +2585,11 @@ class SampleFieldSynth(_AquanodeBaseSynth):
 
     @staticmethod
     def _resample_rate(mono: np.ndarray, rate: float) -> np.ndarray:
-        n_in = mono.size
-        n_out = max(8, round(float(n_in) / max(0.15, rate)))
-        x_old = np.linspace(0.0, 1.0, n_in, endpoint=False)
-        x_new = np.linspace(0.0, 1.0, n_out, endpoint=False)
-        return np.interp(x_new, x_old, mono).astype(np.float32)
+        from vibewhl.core.dsp import resample_mono_bandlimited
+
+        return resample_mono_bandlimited(
+            mono, max(0.15, float(rate)), sample_rate=SAMPLE_RATE, quality="HQ"
+        )
 
     def render(
         self,
@@ -2604,6 +2604,8 @@ class SampleFieldSynth(_AquanodeBaseSynth):
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
+        from vibewhl.core.dsp import apply_onset_micro_ramp, apply_tail_fade_out
+
         echo_tail = (self.echo_ms * 0.001) * 3.0 if self.echo_mix > 0.0 else 0.0
         tl, out, total_samples = self._prepare_buffer(
             notes,
@@ -2636,6 +2638,10 @@ class SampleFieldSynth(_AquanodeBaseSynth):
                     rng.uniform(1.0 - self.rate_jitter, 1.0 + self.rate_jitter)
                 )
                 grain = self._resample_rate(buf, rate)
+                grain = apply_onset_micro_ramp(
+                    grain, ramp_ms=1.0, sample_rate=SAMPLE_RATE
+                )
+                grain = apply_tail_fade_out(grain, fade_ms=3.0, sample_rate=SAMPLE_RATE)
                 lvl = (
                     self.output_gain
                     * (0.4 + 0.6 * vel)

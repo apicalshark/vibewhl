@@ -14,7 +14,12 @@ from typing import Any
 import numpy as np
 
 from vibewhl.core.buffer import AudioBuffer
-from vibewhl.core.dsp import istft_stereo_f32, stft_stereo_f32
+from vibewhl.core.dsp import (
+    condition_stft_mask,
+    istft_stereo_f32,
+    smooth_stft_gain,
+    stft_stereo_f32,
+)
 from vibewhl.core.errors import ParameterValidationError
 from vibewhl.fx._ecosystem_base import (
     _blend,
@@ -135,25 +140,55 @@ class SpectralCompress(_CallableFX):
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
-        spec, fft = stft_stereo_f32(dry, self.n_fft, self.hop_length)
+        spec, fft = stft_stereo_f32(dry, self.n_fft, self.hop_length, zero_pad=2)
+        h = min(self.hop_length, max(16, fft // 4))
         sc = sidechain if sidechain is not None else self.sidechain
         if sc is not None and sc.num_samples > 0:
             sc_aligned = sc.pad_or_trim(buf.num_samples).data.astype(
                 np.float32, copy=False
             )
-            sc_spec, _ = stft_stereo_f32(sc_aligned, self.n_fft, self.hop_length)
+            sc_spec, _ = stft_stereo_f32(
+                sc_aligned, self.n_fft, self.hop_length, zero_pad=2
+            )
             mag = np.abs(sc_spec)
         else:
             mag = np.abs(spec)
         ref = float(np.max(mag)) + 1e-8
         db = 20.0 * np.log10(np.maximum(mag / ref, 1e-6))
-        over = np.maximum(0.0, db - self.threshold_db)
-        under = np.maximum(0.0, self.threshold_db - db)
+        # Soft-knee (6 dB) downward/upward spectral compression
+        knee = 6.0
+        diff = db - self.threshold_db
+        over = np.where(
+            diff <= -0.5 * knee,
+            0.0,
+            np.where(
+                diff >= 0.5 * knee,
+                diff,
+                ((diff + 0.5 * knee) ** 2) / (2.0 * knee),
+            ),
+        )
+        under = np.where(
+            -diff <= -0.5 * knee,
+            0.0,
+            np.where(
+                -diff >= 0.5 * knee,
+                -diff,
+                ((-diff + 0.5 * knee) ** 2) / (2.0 * knee),
+            ),
+        )
         gain_db = (
             -over * (1.0 - 1.0 / self.ratio)
             + self.upward_amount * np.minimum(under, 18.0) * 0.4
         )
         gain = (10.0 ** (gain_db / 20.0)).astype(np.float32)
+        gain = smooth_stft_gain(
+            gain,
+            attack_ms=8.0,
+            release_ms=60.0,
+            hop=h,
+            sample_rate=buf.sample_rate,
+        )
+        gain = condition_stft_mask(gain, max_ir_half_len=fft // 2)
         wet = istft_stereo_f32(spec * gain, buf.num_samples, fft, self.hop_length)
         return _blend(dry, wet, self.mix)
 
@@ -326,13 +361,26 @@ class SpectralGate(_CallableFX):
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
-        spec, fft = stft_stereo_f32(dry, self.n_fft, self.hop_length)
+        spec, fft = stft_stereo_f32(dry, self.n_fft, self.hop_length, zero_pad=2)
+        h = min(self.hop_length, max(16, fft // 4))
         mag = np.abs(spec)
         ref = float(np.max(mag)) + 1e-8
         db = 20.0 * np.log10(np.maximum(mag / ref, 1e-6))
         floor_lin = 10.0 ** (self.floor_db / 20.0)
-        cond = (db < self.threshold_db) if self.invert else (db >= self.threshold_db)
-        gain = np.where(cond, 1.0, floor_lin)
+        # Smooth soft-knee gate transition (6 dB knee) instead of hard per-bin step
+        knee = 6.0
+        signed = (self.threshold_db - db) if self.invert else (db - self.threshold_db)
+        t = np.clip((signed + 0.5 * knee) / knee, 0.0, 1.0)
+        open_prob = 0.5 * (1.0 - np.cos(math.pi * t))
+        gain = (floor_lin + (1.0 - floor_lin) * open_prob).astype(np.float32)
+        gain = smooth_stft_gain(
+            gain,
+            attack_ms=6.0,
+            release_ms=50.0,
+            hop=h,
+            sample_rate=buf.sample_rate,
+        )
+        gain = condition_stft_mask(gain, max_ir_half_len=fft // 2)
         wet = istft_stereo_f32(spec * gain, buf.num_samples, fft, self.hop_length)
         return _blend(dry, wet, self.mix)
 
@@ -400,15 +448,16 @@ class SpectralLock(_CallableFX):
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
-        spec, fft = stft_stereo_f32(dry, self.n_fft, self.hop_length)
+        spec, fft = stft_stereo_f32(dry, self.n_fft, self.hop_length, zero_pad=2)
         _, n_frames, n_bins = spec.shape
+        nfft = (n_bins - 1) * 2
         idx = min(n_frames - 1, max(0, round(self.position * (n_frames - 1))))
         mag = np.abs(spec[:, idx : idx + 1, :]).astype(np.float64)
         # Zero DC bin to prevent frozen DC offset
         mag[:, :, 0] = 0.0
         base_phase = np.angle(spec[:, idx : idx + 1, :]).astype(np.float64)
         h = min(self.hop_length, max(16, fft // 4))
-        omega = 2.0 * math.pi * np.arange(n_bins, dtype=np.float64) * h / float(fft)
+        omega = 2.0 * math.pi * np.arange(n_bins, dtype=np.float64) * h / float(nfft)
 
         # Estimate true per-bin phase advance from adjacent frame (if available)
         if idx > 0:
@@ -447,7 +496,7 @@ class SpectralLock(_CallableFX):
         rng = np.random.default_rng(int(self.seed))
         if self.phase_drift > 0.0:
             drift_rate = (
-                rng.uniform(-0.08, 0.08, size=(2, 1, n_bins)) * self.phase_drift
+                rng.uniform(-0.04, 0.04, size=(2, 1, n_bins)) * self.phase_drift
             )
             phase = phase + steps * drift_rate
         wet = istft_stereo_f32(
@@ -609,7 +658,8 @@ class SpectralSmoothe(_CallableFX):
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
-        spec, fft = stft_stereo_f32(dry, self.n_fft, self.hop_length)
+        spec, fft = stft_stereo_f32(dry, self.n_fft, self.hop_length, zero_pad=2)
+        h = min(self.hop_length, max(16, fft // 4))
         orig_mag = np.abs(spec)
         mag = orig_mag.copy()
         # Temporal IIR smoothing
@@ -618,9 +668,10 @@ class SpectralSmoothe(_CallableFX):
             one_minus_a = np.float32(1.0 - self.time_smooth)
             for i in range(1, mag.shape[1]):
                 mag[:, i, :] = a * mag[:, i - 1, :] + one_minus_a * mag[:, i, :]
-        # Frequency-axis normalized Hann smoothing
+        # Frequency-axis normalized Hann smoothing (scaled for 2x zero-padded bin density)
         if self.freq_smooth_bins > 1:
-            k = np.hanning(self.freq_smooth_bins + 2)[1:-1].astype(np.float32)
+            k_len = self.freq_smooth_bins * 2 - 1
+            k = np.hanning(k_len + 2)[1:-1].astype(np.float32)
             k /= np.float32(np.sum(k) + 1e-12)
             for ch in range(2):
                 for i in range(mag.shape[1]):
@@ -634,7 +685,17 @@ class SpectralSmoothe(_CallableFX):
             np.float32(1.0),
         ).astype(np.float32)
         mag = mag * e_comp
-        scale = (mag / np.maximum(orig_mag, np.float32(1e-8))).astype(np.float32)
+        scale = np.clip(mag / np.maximum(orig_mag, np.float32(1e-6)), 0.0, 4.0).astype(
+            np.float32
+        )
+        scale = smooth_stft_gain(
+            scale,
+            attack_ms=8.0,
+            release_ms=40.0,
+            hop=h,
+            sample_rate=buf.sample_rate,
+        )
+        scale = condition_stft_mask(scale, max_ir_half_len=fft // 2)
         wet = istft_stereo_f32(spec * scale, buf.num_samples, fft, self.hop_length)
         return _blend(dry, wet, self.mix)
 
@@ -661,11 +722,12 @@ class SpectralResolve(_CallableFX):
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
-        spec, fft = stft_stereo_f32(dry, self.n_fft, self.hop_length)
+        spec, fft = stft_stereo_f32(dry, self.n_fft, self.hop_length, zero_pad=2)
+        h = min(self.hop_length, max(16, fft // 4))
         mag = np.abs(spec)
-        # Local peak prominence along frequency axis
-        left = np.pad(mag[:, :, :-1], ((0, 0), (0, 0), (1, 0)))
-        right = np.pad(mag[:, :, 1:], ((0, 0), (0, 0), (0, 1)))
+        # Local peak prominence along frequency axis (step=2 for 2x zero-padded bins)
+        left = np.pad(mag[:, :, :-2], ((0, 0), (0, 0), (2, 0)))
+        right = np.pad(mag[:, :, 2:], ((0, 0), (0, 0), (0, 2)))
         local_avg = np.float32(0.5) * (left + right) + np.float32(1e-8)
         peak_weight = np.clip(mag / local_avg, 0.5, 2.5)
         sharp_gain = (1.0 - self.sharpness) + self.sharpness * (peak_weight**0.65)
@@ -674,6 +736,14 @@ class SpectralResolve(_CallableFX):
         flux = np.abs(mag - prev) / (mag + prev + np.float32(1e-8))
         tonal_gain = 1.0 + (self.tonal_balance - 0.5) * 0.6 * (1.0 - 2.0 * flux)
         scale = (sharp_gain * np.clip(tonal_gain, 0.3, 1.8)).astype(np.float32)
+        scale = smooth_stft_gain(
+            scale,
+            attack_ms=8.0,
+            release_ms=45.0,
+            hop=h,
+            sample_rate=buf.sample_rate,
+        )
+        scale = condition_stft_mask(scale, max_ir_half_len=fft // 2)
         wet = istft_stereo_f32(
             spec * scale,
             buf.num_samples,
@@ -704,10 +774,14 @@ class SpectralStereoize(_CallableFX):
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
-        spec, fft = stft_stereo_f32(dry, self.n_fft, self.hop_length)
-        freqs = np.fft.rfftfreq(fft, d=1.0 / float(buf.sample_rate))
-        n_bins = freqs.size
-        active = (freqs >= self.min_hz).astype(np.float64)
+        spec, fft = stft_stereo_f32(dry, self.n_fft, self.hop_length, zero_pad=2)
+        n_bins = spec.shape[-1]
+        nfft = (n_bins - 1) * 2
+        freqs = np.fft.rfftfreq(nfft, d=1.0 / float(buf.sample_rate))
+        # Raised-cosine transition around min_hz to avoid sharp spectral step
+        trans = max(20.0, 0.2 * self.min_hz)
+        edge = np.clip((freqs - (self.min_hz - trans)) / (2.0 * trans), 0.0, 1.0)
+        active = 0.5 * (1.0 - np.cos(math.pi * edge))
         rng = np.random.default_rng(int(self.seed))
         # Mono-safe phase decorrelation bounded to [-pi/2, +pi/2] (cos(phi/2) >= 0.707)
         phi_offset = (
@@ -716,18 +790,24 @@ class SpectralStereoize(_CallableFX):
             * active
         )
         alt = (
-            np.where((np.arange(n_bins) % 2) == 0, 1.0, -1.0)
+            np.where(((np.arange(n_bins) // 2) % 2) == 0, 1.0, -1.0)
             * 0.25
             * self.width
             * active
         )
+        h_l = ((1.0 + alt) * np.exp(0.5j * phi_offset)).astype(np.complex128)
+        h_r = ((1.0 - alt) * np.exp(-0.5j * phi_offset)).astype(np.complex128)
+        # Keep DC and Nyquist strictly real for Hermitian symmetry
+        h_l[0] = h_l[0].real
+        h_l[-1] = h_l[-1].real
+        h_r[0] = h_r[0].real
+        h_r[-1] = h_r[-1].real
+        # Time-limit L/R complex filter masks to eliminate circular-convolution chatter
+        h_l_cond = condition_stft_mask(h_l, max_ir_half_len=fft // 2, n_fft=nfft)
+        h_r_cond = condition_stft_mask(h_r, max_ir_half_len=fft // 2, n_fft=nfft)
         spec_out = spec.copy()
-        spec_out[0] *= (1.0 + alt)[np.newaxis, :] * np.exp(
-            0.5j * phi_offset[np.newaxis, :]
-        )
-        spec_out[1] *= (1.0 - alt)[np.newaxis, :] * np.exp(
-            -0.5j * phi_offset[np.newaxis, :]
-        )
+        spec_out[0] *= h_l_cond[np.newaxis, :]
+        spec_out[1] *= h_r_cond[np.newaxis, :]
         wet = istft_stereo_f32(spec_out, buf.num_samples, fft, self.hop_length)
         return _blend(dry, wet, self.mix)
 
@@ -750,13 +830,24 @@ class SpecDiff(_CallableFX):
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
-        spec, fft = stft_stereo_f32(dry, self.n_fft, self.hop_length)
+        spec, fft = stft_stereo_f32(dry, self.n_fft, self.hop_length, zero_pad=2)
+        h = min(self.hop_length, max(16, fft // 4))
         mag = np.abs(spec)
         prev = np.pad(mag[:, :-1, :], ((0, 0), (1, 0), (0, 0)))
         diff_mag = np.maximum(np.float32(0.0), mag - prev) * np.float32(
             self.sensitivity
         )
-        scale = (diff_mag / np.maximum(mag, np.float32(1e-8))).astype(np.float32)
+        scale = np.clip(
+            diff_mag / np.maximum(mag, np.float32(1e-6)), 0.0, float(self.sensitivity)
+        ).astype(np.float32)
+        scale = smooth_stft_gain(
+            scale,
+            attack_ms=4.0,
+            release_ms=35.0,
+            hop=h,
+            sample_rate=buf.sample_rate,
+        )
+        scale = condition_stft_mask(scale, max_ir_half_len=fft // 2)
         wet = istft_stereo_f32(spec * scale, buf.num_samples, fft, self.hop_length)
         return _blend(dry, wet, self.mix)
 

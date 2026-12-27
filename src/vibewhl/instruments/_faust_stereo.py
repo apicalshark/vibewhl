@@ -44,3 +44,23 @@ FAUST_TRUE_STEREO_WIDTH_DEF = (
     "    s = raw_s * (2.0 * w) + decor * (0.25 * w);\n"
     "};"
 )
+
+
+FAUST_MASTER_BUS_DEF = (
+    "_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0)"
+    " * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));\n"
+    "_master_bus(l0, r0) = (l * gr : _soft_lim), (r * gr : _soft_lim)\n"
+    "with {\n"
+    "    l = l0 : fi.dcblocker;\n"
+    "    r = r0 : fi.dcblocker;\n"
+    "    pk = max(abs(l), abs(r)) : an.amp_follower_ud(0.002, 0.08);\n"
+    "    gr = select2(pk > 0.78, 1.0,"
+    " (0.78 + 0.14 * ma.tanh((pk - 0.78) / 0.14)) / max(1e-6, pk));\n"
+    "};\n"
+    "effect = _master_bus;"
+)
+
+
+def with_master_bus(dsp_code: str) -> str:
+    """Append the shared DC-blocking, stereo-linked dynamic master bus effect to a DSP string."""
+    return dsp_code.rstrip() + "\n" + FAUST_MASTER_BUS_DEF + "\n"
