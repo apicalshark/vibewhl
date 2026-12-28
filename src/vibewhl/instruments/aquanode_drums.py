@@ -359,6 +359,7 @@ class Acid303Synth(_AquanodeBaseSynth):
                     _sat_303,
                     oversample=4,
                     sample_rate=SAMPLE_RATE,
+                    quality="MQ",
                     frames_first=True,
                     chunk_size=65536,
                 )[0].astype(np.float64)

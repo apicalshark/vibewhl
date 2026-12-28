@@ -372,6 +372,84 @@ def upward_compressor(
     return AudioBuffer(out.astype(np.float32))
 
 
+def _maximizer_apply_gain_interp_kernel(
+    x_ch: np.ndarray,
+    g_blk: np.ndarray,
+    hop: int,
+    ceil_lin: float,
+) -> np.ndarray:
+    """O(1) uniform-grid float32 linear gain interpolation fused with instantaneous ceiling cap."""
+    n = x_ch.shape[0]
+    n_blk = g_blk.shape[0]
+    out = np.empty(n, dtype=np.float32)
+    if n == 0:
+        return out
+    inv_hop = 1.0 / float(hop)
+    half_hop = 0.5 * float(hop)
+    last_blk = n_blk - 1
+    ceil_f = np.float32(ceil_lin)
+    for i in range(n):
+        pos = (float(i) - half_hop) * inv_hop
+        if pos <= 0.0:
+            g = float(g_blk[0])
+        elif pos >= float(last_blk):
+            g = float(g_blk[last_blk])
+        else:
+            idx = int(pos)
+            frac = pos - float(idx)
+            g = float(g_blk[idx]) * (1.0 - frac) + float(g_blk[idx + 1]) * frac
+        v = x_ch[i]
+        av = -v if v < np.float32(0.0) else v
+        if av > np.float32(1e-12):
+            cap = ceil_f / av
+            if cap < np.float32(g):
+                g_f = cap
+            else:
+                g_f = np.float32(g)
+        else:
+            g_f = np.float32(g)
+        out[i] = v * g_f
+    return out
+
+
+def _maximizer_apply_gain_interp_stereo_kernel(
+    x_f32: np.ndarray,
+    g_blk: np.ndarray,
+    hop: int,
+    ceil_lin: float,
+) -> np.ndarray:
+    """Stereo-linked O(1) uniform-grid float32 gain interpolation fused with per-channel cap."""
+    n = x_f32.shape[1]
+    n_blk = g_blk.shape[0]
+    out = np.empty((2, n), dtype=np.float32)
+    if n == 0:
+        return out
+    inv_hop = 1.0 / float(hop)
+    half_hop = 0.5 * float(hop)
+    last_blk = n_blk - 1
+    ceil_f = np.float32(ceil_lin)
+    for i in range(n):
+        pos = (float(i) - half_hop) * inv_hop
+        if pos <= 0.0:
+            g = float(g_blk[0])
+        elif pos >= float(last_blk):
+            g = float(g_blk[last_blk])
+        else:
+            idx = int(pos)
+            frac = pos - float(idx)
+            g = float(g_blk[idx]) * (1.0 - frac) + float(g_blk[idx + 1]) * frac
+        g_f = np.float32(g)
+        for ch in range(2):
+            v = x_f32[ch, i]
+            av = -v if v < np.float32(0.0) else v
+            if av > np.float32(1e-12):
+                cap = ceil_f / av
+                out[ch, i] = v * (min(g_f, cap))
+            else:
+                out[ch, i] = v * g_f
+    return out
+
+
 def _maximizer_limit_core(
     x: np.ndarray,
     *,
@@ -385,7 +463,7 @@ def _maximizer_limit_core(
     """Stereo lookahead dual-stage release brickwall limiter core at sample rate ``sr``."""
     from scipy.ndimage import maximum_filter1d
 
-    x_f32 = np.asarray(x, dtype=np.float32)
+    x_f32 = np.ascontiguousarray(x, dtype=np.float32)
     n = x_f32.shape[1]
     if n == 0:
         return x_f32.copy()
@@ -421,35 +499,36 @@ def _maximizer_limit_core(
     att_c = float(np.exp(-dt / max(1e-5, la_samples / float(sr) * 0.5)))
 
     release_fn = _get_jit_kernel(_maximizer_release_loop_impl)
-
-    out = np.empty_like(x_f32)
-    centers = (np.arange(n_blocks, dtype=np.float32) + np.float32(0.5)) * np.float32(
-        hop
-    )
-    idx_arr = np.arange(n, dtype=np.float32)
     ceil32 = np.float32(ceil_lin)
     eps32 = np.float32(1e-12)
     one32 = np.float32(1.0)
 
-    gain_ch: np.ndarray | None = None
+    if link >= 1.0 - 1e-6:
+        p_pad = np.pad(peak_l, (0, pad), mode="edge") if pad else peak_l
+        p_blk = p_pad.reshape(n_blocks, hop).max(axis=1)
+        req_gr = np.ascontiguousarray(
+            np.minimum(one32, ceil32 / np.maximum(p_blk, eps32)), dtype=np.float32
+        )
+        g_blk = np.ascontiguousarray(
+            release_fn(req_gr, att_c, fast_rel, slow_rel), dtype=np.float32
+        )
+        stereo_interp = _get_jit_kernel(_maximizer_apply_gain_interp_stereo_kernel)
+        return np.asarray(
+            stereo_interp(x_f32, g_blk, int(hop), float(ceil_lin)), dtype=np.float32
+        )
+
+    out = np.empty_like(x_f32)
+    ch_interp = _get_jit_kernel(_maximizer_apply_gain_interp_kernel)
     for ch_idx, peak_ch in ((0, peak_l), (1, peak_r)):
-        if ch_idx == 1 and link >= 1.0 - 1e-6 and gain_ch is not None:
-            inst_cap_1 = np.minimum(one32, ceil32 / np.maximum(ar, eps32))
-            out[1] = x_f32[1] * np.minimum(gain_ch, inst_cap_1)
-            continue
         p_pad = np.pad(peak_ch, (0, pad), mode="edge") if pad else peak_ch
         p_blk = p_pad.reshape(n_blocks, hop).max(axis=1)
         req_gr = np.ascontiguousarray(
             np.minimum(one32, ceil32 / np.maximum(p_blk, eps32)), dtype=np.float32
         )
-
-        g_blk = release_fn(req_gr, att_c, fast_rel, slow_rel)
-        gain_ch = np.interp(idx_arr, centers, g_blk).astype(np.float32, copy=False)
-        # Hard instantaneous safety cap at the active processing rate
-        abs_ch = al if ch_idx == 0 else ar
-        inst_cap = np.minimum(one32, ceil32 / np.maximum(abs_ch, eps32))
-        gain_ch = np.minimum(gain_ch, inst_cap)
-        out[ch_idx] = x_f32[ch_idx] * gain_ch
+        g_blk = np.ascontiguousarray(
+            release_fn(req_gr, att_c, fast_rel, slow_rel), dtype=np.float32
+        )
+        out[ch_idx] = ch_interp(x_f32[ch_idx], g_blk, int(hop), float(ceil_lin))
     return out
 
 
@@ -505,11 +584,13 @@ def adaptive_maximizer(
         from vibewhl.core.dsp import measure_true_peak_dbtp, oversampled_process
 
         os_factor = 4
-        # Small 0.05 dB margin absorbs decimation-filter Gibbs ripple so 4x VHQ true
+        # Small 0.08 dB margin absorbs decimation-filter Gibbs ripple so 4x VHQ true
         # peak stays at or below ceiling_db without mix-wide post-hoc attenuation.
-        ceil_os = ceil_lin * float(10.0 ** (-0.05 / 20.0))
+        ceil_os = ceil_lin * float(10.0 ** (-0.08 / 20.0))
+        tracked_os_peak = 0.0
 
         def _os_limit(frames_os: np.ndarray) -> np.ndarray:
+            nonlocal tracked_os_peak
             # frames_os is (N_os, 2) float32; keep oversampled buffer in float32
             limited_os = _maximizer_limit_core(
                 frames_os.T,
@@ -520,6 +601,9 @@ def adaptive_maximizer(
                 char=char,
                 link=link,
             )
+            if limited_os.size:
+                c_pk = max(float(limited_os.max()), float(-limited_os.min()))
+                tracked_os_peak = max(tracked_os_peak, c_pk)
             return np.ascontiguousarray(limited_os.T, dtype=np.float32)
 
         out_f32 = oversampled_process(
@@ -530,9 +614,14 @@ def adaptive_maximizer(
         )
         res = AudioBuffer(np.ascontiguousarray(out_f32, dtype=np.float32))
         if verify_true_peak:
-            tp = measure_true_peak_dbtp(res, oversample=4, quality="VHQ")
-            if np.isfinite(tp) and tp > float(ceiling_db):
-                res = res.apply_gain_db((float(ceiling_db) - 0.01) - tp)
+            # Reuse tracked 4x oversampled peak: only run a second 4x VHQ verification
+            # resample if sample peak or oversampled peak is close to ceiling_db.
+            sample_pk = max(float(res.data.max()), float(-res.data.min()))
+            safe_margin_lin = ceil_lin * float(10.0 ** (-0.06 / 20.0))
+            if sample_pk > safe_margin_lin or tracked_os_peak > ceil_lin * 0.995:
+                tp = measure_true_peak_dbtp(res, oversample=4, quality="VHQ")
+                if np.isfinite(tp) and tp > float(ceiling_db):
+                    res = res.apply_gain_db((float(ceiling_db) - 0.01) - tp)
         return res
 
     out = _maximizer_limit_core(

@@ -1180,9 +1180,9 @@ class Problem12Synth(_SwtdSynthBase):
                     2.0 * math.pi * freq * t_os
                     + (self.fm_amount * 2.4 * nyq_s1) * o2_os
                 )
-                o1 = _decimate_4x(o1_os.astype(np.float32), n)
-                o2 = _decimate_4x(o2_os.astype(np.float32), n)
-                o4 = _decimate_4x(o4_os.astype(np.float32), n)
+                mix_124 = _decimate_4x(
+                    (0.34 * o1_os + 0.32 * o2_os + 0.2 * o4_os).astype(np.float32), n
+                )
             else:
                 o4 = (
                     np.sin(2.0 * math.pi * freq * 2.0 * t)
@@ -1191,7 +1191,8 @@ class Problem12Synth(_SwtdSynthBase):
                 )
                 o2 = _polyblep_saw(freq * 1.004 * t, freq * 1.004 / SAMPLE_RATE)
                 o1 = np.sin(2.0 * math.pi * freq * t)
-            mix = 0.34 * o1 + 0.32 * o2 + (0.22 + 0.25 * self.girth) * o3 + 0.2 * o4
+                mix_124 = 0.34 * o1 + 0.32 * o2 + 0.2 * o4
+            mix = mix_124 + (0.22 + 0.25 * self.girth) * o3
             if self.hack > 0.05:
                 mix = _bitcrush(mix, bits=13.0 - 8.5 * self.hack)
             env = _adsr(

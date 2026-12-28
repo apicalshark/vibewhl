@@ -457,10 +457,13 @@ def _decimate_4x(out_os: np.ndarray, n: int) -> np.ndarray:
         np.ascontiguousarray(out_os, dtype=np.float32),
         SAMPLE_RATE * 4,
         SAMPLE_RATE,
-        quality="HQ",
+        quality="MQ",
     ).astype(np.float64)
     if down.shape[0] < n:
-        down = np.pad(down, (0, n - down.shape[0]))
+        if down.ndim == 1:
+            down = np.pad(down, (0, n - down.shape[0]))
+        else:
+            down = np.pad(down, ((0, n - down.shape[0]), (0, 0)))
     return down[:n]
 
 
@@ -614,9 +617,11 @@ def _xmod_morph_pair_4x(
     ph1_os = freq_hz * t_os + (pm_depth * nyq_scale) * o2_os
     inc1_os = np.diff(ph1_os, prepend=ph1_os[0] - freq_hz / sr_os)
     o1_os = _morph_wave_1x(ph1_os, inc1_os, carrier_shape)
-    o1 = _decimate_4x(o1_os.astype(np.float32), n)
-    o2 = _decimate_4x(o2_os.astype(np.float32), n)
-    return o1, o2
+    pair_os = np.empty((n_os, 2), dtype=np.float32)
+    pair_os[:, 0] = o1_os
+    pair_os[:, 1] = o2_os
+    pair = _decimate_4x(pair_os, n)
+    return pair[:, 0], pair[:, 1]
 
 
 def _pm_sine_4x(
@@ -761,7 +766,12 @@ def _wavefold(sig: np.ndarray, amount: float) -> np.ndarray:
         return np.sin(up * drive) * scale
 
     out_2d = oversampled_process(
-        arr_2d, _fold_fn, oversample=4, frames_first=True, chunk_size=65536
+        arr_2d,
+        _fold_fn,
+        oversample=4,
+        quality="MQ",
+        frames_first=True,
+        chunk_size=65536,
     )
     out = out_2d[0] if is_1d else out_2d
     return out.astype(np.float64, copy=False)

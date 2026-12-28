@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 
@@ -146,6 +147,72 @@ def _biquad_shelf_or_peak_sos(
     )
 
 
+def _binaural_static_spec(
+    azimuth_deg: float,
+    elevation_deg: float,
+    distance_m: float,
+    head_radius_m: float,
+) -> tuple[float, float, np.ndarray | None, np.ndarray | None, int, float, float]:
+    """Return ``(delay_l, delay_r, sos_common, sos_sh, sh_side, scale_l, scale_r)``."""
+    az_rad = math.radians(azimuth_deg)
+    el_rad = math.radians(elevation_deg)
+    sin_lat = math.sin(az_rad) * math.cos(el_rad)
+    cos_az = math.cos(az_rad) * math.cos(el_rad)
+    sin_el = math.sin(el_rad)
+    dist = max(0.1, float(distance_m))
+    dist_gain = 1.0 / max(1.0, dist)
+
+    sos_list: list[np.ndarray] = []
+    if dist > 1.5:
+        air_fc = float(
+            np.clip(20000.0 * math.exp(-0.045 * (dist - 1.0)), 1800.0, 20000.0)
+        )
+        sos_list.append(_biquad_shelf_or_peak_sos("lowpass", air_fc, 0.0, q=0.70710678))
+    if cos_az < 0.0:
+        sos_list.append(
+            _biquad_shelf_or_peak_sos("highshelf", 3800.0, -4.5 * (-cos_az), q=0.707)
+        )
+    notch_hz = 7500.0 + 2500.0 * sin_el
+    notch_db = -5.0 * (1.0 - 0.5 * abs(sin_el))
+    if abs(elevation_deg) > 1.0 or cos_az < 0.0:
+        sos_list.append(_biquad_shelf_or_peak_sos("peak", notch_hz, notch_db, q=3.5))
+    if sin_el > 0.05:
+        sos_list.append(_biquad_shelf_or_peak_sos("peak", 8200.0, 3.5 * sin_el, q=2.2))
+    sos_common = np.vstack(sos_list) if sos_list else None
+
+    itd = float(_woodworth_itd_samples(az_rad, el_rad, head_radius_m))
+    ild_db = 6.0 * abs(sin_lat)
+    hf_shadow_db = -8.5 * abs(sin_lat)
+    sos_sh = (
+        _biquad_shelf_or_peak_sos("highshelf", 1200.0, hf_shadow_db, q=0.707)
+        if abs(sin_lat) > 1e-4
+        else None
+    )
+    if sin_lat > 1e-4:
+        g_l, g_r, sh_side = (
+            10.0 ** (-ild_db / 20.0),
+            10.0 ** (min(2.5, 0.25 * ild_db) / 20.0),
+            0,
+        )
+    elif sin_lat < -1e-4:
+        g_l, g_r, sh_side = (
+            10.0 ** (min(2.5, 0.25 * ild_db) / 20.0),
+            10.0 ** (-ild_db / 20.0),
+            1,
+        )
+    else:
+        g_l, g_r, sh_side = 1.0, 1.0, -1
+    return (
+        max(0.0, itd),
+        max(0.0, -itd),
+        sos_common,
+        sos_sh,
+        sh_side,
+        dist_gain * g_l,
+        dist_gain * g_r,
+    )
+
+
 def _apply_binaural_static(
     mono: np.ndarray,
     *,
@@ -155,63 +222,20 @@ def _apply_binaural_static(
     head_radius_m: float,
 ) -> np.ndarray:
     """Spatialize a 1-D mono float64 signal at a static 3D position -> (2, N) float64."""
-    az_rad = math.radians(azimuth_deg)
-    el_rad = math.radians(elevation_deg)
-    sin_lat = math.sin(az_rad) * math.cos(el_rad)  # -1 (left) .. +1 (right)
-    cos_az = math.cos(az_rad) * math.cos(el_rad)  # +1 (front) .. -1 (back)
-    sin_el = math.sin(el_rad)  # -1 (below) .. +1 (above)
-
-    # 1. Inverse-distance attenuation + merged air absorption & pinna cue SOS pass
-    dist = max(0.1, float(distance_m))
-    dist_gain = 1.0 / max(1.0, dist)
-    src = mono * dist_gain
-    sos_list: list[np.ndarray] = []
-    if dist > 1.5:
-        air_fc = float(
-            np.clip(20000.0 * math.exp(-0.045 * (dist - 1.0)), 1800.0, 20000.0)
-        )
-        sos_list.append(_biquad_shelf_or_peak_sos("lowpass", air_fc, 0.0, q=0.70710678))
-
-    # 2. Parametric pinna cues (front/back + elevation notches/peaks)
-    # Front/back cue: subtle presence reduction behind the head (~4-6 kHz)
-    if cos_az < 0.0:
-        back_amount = -cos_az
-        sos_list.append(
-            _biquad_shelf_or_peak_sos("highshelf", 3800.0, -4.5 * back_amount, q=0.707)
-        )
-    # Elevation cue: pinna notch shifts upward with elevation (6.5 kHz .. 10.5 kHz) + 8 kHz overhead boost
-    notch_hz = 7500.0 + 2500.0 * sin_el
-    notch_db = -5.0 * (1.0 - 0.5 * abs(sin_el))
-    if abs(elevation_deg) > 1.0 or cos_az < 0.0:
-        sos_list.append(_biquad_shelf_or_peak_sos("peak", notch_hz, notch_db, q=3.5))
-    if sin_el > 0.05:
-        sos_list.append(_biquad_shelf_or_peak_sos("peak", 8200.0, 3.5 * sin_el, q=2.2))
-    if sos_list:
-        src = safe_sosfilt(np.vstack(sos_list), src, axis=0)
-
-    # 3. ITD (Woodworth spherical-head fractional delay)
-    itd = float(_woodworth_itd_samples(az_rad, el_rad, head_radius_m))
-    delay_l = max(0.0, itd)
-    delay_r = max(0.0, -itd)
-    sig_l = _fractional_delay_1d(src, delay_l) if delay_l > 1e-6 else src.copy()
-    sig_r = _fractional_delay_1d(src, delay_r) if delay_r > 1e-6 else src.copy()
-
-    # 4. Spherical head-shadow ILD (broadband + HF shelving on contralateral ear)
-    ild_db = 6.0 * abs(sin_lat)
-    hf_shadow_db = -8.5 * abs(sin_lat)
-    if sin_lat > 1e-4:
-        # Source on right -> left ear shadowed
-        sig_l = sig_l * (10.0 ** (-ild_db / 20.0))
-        sos_sh = _biquad_shelf_or_peak_sos("highshelf", 1200.0, hf_shadow_db, q=0.707)
+    delay_l, delay_r, sos_common, sos_sh, sh_side, scale_l, scale_r = (
+        _binaural_static_spec(azimuth_deg, elevation_deg, distance_m, head_radius_m)
+    )
+    src = safe_sosfilt(sos_common, mono, axis=0) if sos_common is not None else mono
+    sig_l = (
+        _fractional_delay_1d(src, delay_l) if delay_l > 1e-6 else src.copy()
+    ) * scale_l
+    sig_r = (
+        _fractional_delay_1d(src, delay_r) if delay_r > 1e-6 else src.copy()
+    ) * scale_r
+    if sh_side == 0 and sos_sh is not None:
         sig_l = safe_sosfilt(sos_sh, sig_l, axis=0)
-        sig_r = sig_r * (10.0 ** (min(2.5, 0.25 * ild_db) / 20.0))
-    elif sin_lat < -1e-4:
-        # Source on left -> right ear shadowed
-        sig_r = sig_r * (10.0 ** (-ild_db / 20.0))
-        sos_sh = _biquad_shelf_or_peak_sos("highshelf", 1200.0, hf_shadow_db, q=0.707)
+    elif sh_side == 1 and sos_sh is not None:
         sig_r = safe_sosfilt(sos_sh, sig_r, axis=0)
-        sig_l = sig_l * (10.0 ** (min(2.5, 0.25 * ild_db) / 20.0))
-
     return np.vstack([sig_l, sig_r])
 
 
@@ -592,8 +616,8 @@ def spatial_room(
     if m <= 0.0:
         return AudioBuffer(buf.data.copy())
 
-    dry = buf.data.astype(np.float64)
-    mono = 0.5 * (dry[0] + dry[1])
+    dry = np.ascontiguousarray(buf.data, dtype=np.float32)
+    mono = np.float32(0.5) * (dry[0] + dry[1])
     n = buf.num_samples
     lx, ly, lz = dims
     sx, sy, sz = src_p
@@ -615,53 +639,126 @@ def spatial_room(
     direct_gain = 1.0 / max(1.0, direct_dist)
     direct_mid_delay = 0.0
     total_energy = 0.0
-    accum = np.zeros((2, n), dtype=np.float64)
+
+    # Precompute static per-image-source geometry, delays, gains, and SOS filters
+    src_specs: list[dict[str, Any]] = []
     for idx_src, (pos, gain) in enumerate(sources):
-        dx = pos[0] - rx
-        dy = pos[1] - ry
-        dz = pos[2] - rz
+        dx, dy, dz = pos[0] - rx, pos[1] - ry, pos[2] - rz
         dist = max(0.1, math.sqrt(dx * dx + dy * dy + dz * dz))
         horiz = math.sqrt(dx * dx + dy * dy)
-        # Convention: +y is forward, +x is right, +z is up
         az_deg = math.degrees(math.atan2(dx, dy))
         el_deg = math.degrees(math.atan2(dz, max(1e-9, horiz)))
+        itd_l, itd_r, sos_common, sos_sh, sh_side, sl, sr_g = _binaural_static_spec(
+            az_deg, el_deg, dist, hr
+        )
         if idx_src == 0:
-            direct_itd = float(
-                _woodworth_itd_samples(math.radians(az_deg), math.radians(el_deg), hr)
-            )
-            direct_mid_delay = 0.5 * abs(direct_itd)
+            direct_mid_delay = 0.5 * max(itd_l, itd_r)
         eff_g = gain / max(1.0, dist)
         total_energy += eff_g * eff_g
         delay_samps = max(
             0.0, (dist - direct_dist) / _SPEED_OF_SOUND_MPS * float(SAMPLE_RATE)
         )
-        delayed_mono = (
-            _fractional_delay_1d(mono, delay_samps) if delay_samps > 1e-6 else mono
+        src_specs.append(
+            {
+                "delay_l": delay_samps + itd_l,
+                "delay_r": delay_samps + itd_r,
+                "sos_common": sos_common,
+                "zi_lr": np.zeros((sos_common.shape[0], 2, 2), dtype=np.float64)
+                if sos_common is not None
+                else None,
+                "sos_sh": sos_sh,
+                "zi_sh": np.zeros((1, 2), dtype=np.float64)
+                if sos_sh is not None
+                else None,
+                "sh_side": sh_side,
+                "scale_l": gain * sl,
+                "scale_r": gain * sr_g,
+            }
         )
-        img = _apply_binaural_static(
-            delayed_mono,
-            azimuth_deg=az_deg,
-            elevation_deg=el_deg,
-            distance_m=dist,
-            head_radius_m=hr,
-        )
-        accum += img * gain
 
-    # RMS energy normalization: preserve direct-path distance level without
-    # inflating total room RMS as mirror images accumulate.
-    if total_energy > 1e-12:
-        rms_norm = direct_gain / math.sqrt(total_energy)
-        accum *= rms_norm
+    rms_norm = direct_gain / math.sqrt(total_energy) if total_energy > 1e-12 else 1.0
 
-    wet = _apply_mono_below_split(
-        dry,
-        accum,
-        mb,
-        dist_gain=direct_gain,
-        midpoint_delay_samples=direct_mid_delay,
+    def _read_delayed_chunk(
+        c0: int, c_len: int, delay: float, buf_out: np.ndarray
+    ) -> None:
+        buf_out.fill(0.0)
+        d_int = math.floor(delay)
+        d_frac = delay - d_int
+        s1_src = max(0, c0 - d_int)
+        s1_dst = max(0, d_int - c0)
+        copy_len = min(c_len - s1_dst, n - s1_src)
+        if copy_len > 0:
+            if d_frac == 0.0:
+                buf_out[s1_dst : s1_dst + copy_len] = mono[s1_src : s1_src + copy_len]
+                return
+            buf_out[s1_dst : s1_dst + copy_len] = (
+                np.float32(1.0 - d_frac) * mono[s1_src : s1_src + copy_len]
+            )
+        k0 = d_int + 1
+        s0_src = max(0, c0 - k0)
+        s0_dst = max(0, k0 - c0)
+        copy_len0 = min(c_len - s0_dst, n - s0_src)
+        if copy_len0 > 0:
+            buf_out[s0_dst : s0_dst + copy_len0] += (
+                np.float32(d_frac) * mono[s0_src : s0_src + copy_len0]
+            )
+
+    # Chunked float32 accumulation with batched stereo SOS filtering across chunks
+    chunk_sz = 32768
+    accum = np.zeros((2, n), dtype=np.float32)
+    pair_buf = np.empty((2, chunk_sz), dtype=np.float32)
+    for c0 in range(0, n, chunk_sz):
+        c1 = min(n, c0 + chunk_sz)
+        c_len = c1 - c0
+        pair = pair_buf[:, :c_len]
+        acc_c = np.zeros((2, c_len), dtype=np.float32)
+        for sp in src_specs:
+            _read_delayed_chunk(c0, c_len, sp["delay_l"], pair[0])
+            _read_delayed_chunk(c0, c_len, sp["delay_r"], pair[1])
+            sig_lr = pair.astype(np.float64)
+            if sp["sos_common"] is not None:
+                sig_lr, sp["zi_lr"] = safe_sosfilt(
+                    sp["sos_common"], sig_lr, axis=1, zi=sp["zi_lr"]
+                )
+            sh_side = sp["sh_side"]
+            if sh_side >= 0 and sp["sos_sh"] is not None:
+                sig_lr[sh_side], sp["zi_sh"] = safe_sosfilt(
+                    sp["sos_sh"], sig_lr[sh_side], axis=0, zi=sp["zi_sh"]
+                )
+            acc_c[0] += (sig_lr[0] * (sp["scale_l"] * rms_norm)).astype(np.float32)
+            acc_c[1] += (sig_lr[1] * (sp["scale_r"] * rms_norm)).astype(np.float32)
+        accum[:, c0:c1] = acc_c
+
+    if mb > 0.0 and n >= 16:
+        from scipy import signal
+
+        fc = float(np.clip(mb, 20.0, 500.0))
+        sos_lp = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+        sos_hp = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
+        lr4_lp = np.vstack((sos_lp, sos_lp))
+        lr4_hp = np.vstack((sos_hp, sos_hp))
+        zi_lp = np.zeros((lr4_lp.shape[0], 2), dtype=np.float64)
+        zi_hp = np.zeros((lr4_hp.shape[0], 2, 2), dtype=np.float64)
+        for c0 in range(0, n, chunk_sz):
+            c1 = min(n, c0 + chunk_sz)
+            c_len = c1 - c0
+            if direct_mid_delay > 1e-6:
+                _read_delayed_chunk(c0, c_len, direct_mid_delay, pair_buf[0, :c_len])
+                dm = pair_buf[0, :c_len].astype(np.float64) * float(direct_gain)
+            else:
+                dm = mono[c0:c1].astype(np.float64) * float(direct_gain)
+            low_c, zi_lp = safe_sosfilt(lr4_lp, dm, axis=0, zi=zi_lp)
+            high_c, zi_hp = safe_sosfilt(
+                lr4_hp, accum[:, c0:c1].astype(np.float64), axis=1, zi=zi_hp
+            )
+            accum[:, c0:c1] = (high_c + low_c[None, :]).astype(np.float32)
+
+    if m >= 1.0 - 1e-6:
+        return AudioBuffer(accum)
+    out = (np.float32(1.0 - m) * dry + np.float32(m) * accum).astype(
+        np.float32, copy=False
     )
-    out = (1.0 - m) * dry + m * wet
-    return AudioBuffer(out.astype(np.float32))
+    return AudioBuffer(out)
 
 
 def binaural_orbit(

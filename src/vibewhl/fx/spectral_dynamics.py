@@ -107,7 +107,8 @@ def spectral_sidechain_duck(
         scipy_scaling=True,
     )
     z_buf = z_all[:2]  # (2, n_frames, n_bins) complex64
-    z_key = z_all[2].T  # (n_bins, n_frames) complex64
+    z_key = z_all[2]  # (n_frames, n_bins) complex64 — keep contiguous!
+    n_frames, n_bins = z_key.shape
     freqs = np.linspace(0.0, 0.5 * float(sr), nfft // 2 + 1, dtype=np.float64)
 
     # Parseval calibration for periodic Hann window at nfft = 2 * nperseg so a 0 dBFS sine
@@ -115,12 +116,9 @@ def spectral_sidechain_duck(
     win = 0.5 - 0.5 * np.cos(
         2.0 * np.pi * np.arange(nperseg, dtype=np.float64) / float(nperseg)
     )
-    parseval_scale = (float(np.sum(win)) ** 2) / max(
-        float(0.25 * nfft * np.sum(win * win)), 1e-12
+    parseval_scale = np.float32(
+        (float(np.sum(win)) ** 2) / max(float(0.25 * nfft * np.sum(win * win)), 1e-12)
     )
-    power_key = (
-        z_key.real.astype(np.float64) ** 2 + z_key.imag.astype(np.float64) ** 2
-    ) * parseval_scale
 
     # Overlapping perceptual ERB triangular filterbank
     nyq = 0.5 * float(sr)
@@ -134,8 +132,7 @@ def spectral_sidechain_duck(
     n_bands = 20
     erb_edges = np.linspace(_hz_to_erb(20.0), _hz_to_erb(nyq), n_bands + 2)
     hz_edges = np.array([_erb_to_hz(float(e)) for e in erb_edges], dtype=np.float64)
-    n_bins = freqs.size
-    fb = np.zeros((n_bands, n_bins), dtype=np.float64)
+    fb = np.zeros((n_bands, n_bins), dtype=np.float32)
     for b in range(n_bands):
         f_lo_b, f_mid_b, f_hi_b = hz_edges[b], hz_edges[b + 1], hz_edges[b + 2]
         up = (freqs - f_lo_b) / max(f_mid_b - f_lo_b, 1e-6)
@@ -144,11 +141,19 @@ def spectral_sidechain_duck(
         if np.sum(tri) <= 1e-12:
             nearest = int(np.argmin(np.abs(freqs - f_mid_b)))
             tri[nearest] = 1.0
-        fb[b] = tri
+        fb[b] = tri.astype(np.float32)
 
-    # Aggregate sidechain power per perceptual band with perceptual band-density
-    # calibration so broadband signals (e.g. -14 dBFS stems) trigger at -24 dB.
-    band_power = (fb @ power_key) * math.sqrt(float(n_bands))  # (n_bands, n_frames)
+    # Chunked float32 ERB band power aggregation (no full (n_frames, n_bins) float64 temp)
+    fb_t = np.ascontiguousarray(fb.T, dtype=np.float32)  # (n_bins, n_bands)
+    band_scale = np.float32(math.sqrt(float(n_bands)) * float(parseval_scale))
+    band_power = np.empty((n_bands, n_frames), dtype=np.float64)
+    frame_chunk = 256
+    for f0 in range(0, n_frames, frame_chunk):
+        f1 = min(n_frames, f0 + frame_chunk)
+        zk = z_key[f0:f1]
+        pwr = zk.real * zk.real + zk.imag * zk.imag  # (chunk, n_bins) float32
+        band_power[:, f0:f1] = (pwr @ fb_t).T * band_scale
+
     band_db = 10.0 * np.log10(np.maximum(band_power, 1e-12))
     # Soft-knee (3 dB) gain reduction per perceptual band
     knee_db = 3.0
@@ -172,44 +177,56 @@ def spectral_sidechain_duck(
         padded_red = np.empty((n_bands, raw_band_red_db.shape[1] + 1), dtype=np.float64)
         padded_red[:, 0] = 0.0
         padded_red[:, 1:] = raw_band_red_db
-        smooth_band_red = asymmetric_smooth_axis1(padded_red, a_att, a_rel)[:, 1:]
+        smooth_band_red = asymmetric_smooth_axis1(padded_red, a_att, a_rel)[
+            :, 1:
+        ].astype(np.float32)
     else:
-        smooth_band_red = raw_band_red_db
+        smooth_band_red = raw_band_red_db.astype(np.float32)
 
-    # Smoothly project per-band reduction back to STFT bins
+    # Smoothly project per-band reduction back to STFT bins with raised-cosine band taper
     fb_col_sum = np.sum(fb, axis=0, keepdims=True)
-    fb_proj = np.where(fb_col_sum > 1e-12, fb / np.maximum(fb_col_sum, 1e-12), 0.0)
-    bin_red_db = fb_proj.T @ smooth_band_red  # (n_bins, n_frames)
-
-    # Taper [min_hz, max_hz] band mask with raised-cosine rolloff (no brickwall Gibbs ringing)
+    fb_proj = np.ascontiguousarray(
+        np.where(fb_col_sum > 1e-12, fb / np.maximum(fb_col_sum, 1e-12), 0.0),
+        dtype=np.float32,
+    )
     lo_trans = max(20.0, 0.20 * lo_hz)
     hi_trans = max(40.0, 0.20 * hi_hz)
     lo_edge = np.clip((freqs - (lo_hz - lo_trans)) / (2.0 * lo_trans), 0.0, 1.0)
     hi_edge = np.clip(((hi_hz + hi_trans) - freqs) / (2.0 * hi_trans), 0.0, 1.0)
     lo_taper = 0.5 * (1.0 - np.cos(math.pi * lo_edge))
     hi_taper = 0.5 * (1.0 - np.cos(math.pi * hi_edge))
-    band_mask = (lo_taper * hi_taper)[:, np.newaxis]
-    bin_red_db *= band_mask
+    band_mask_f32 = (lo_taper * hi_taper).astype(np.float32)
+    # Pre-fold band_mask and log-dB conversion into projection matrix (n_bands, n_bins)
+    fb_proj_log = np.ascontiguousarray(
+        fb_proj * (band_mask_f32 * np.float32(-math.log(10.0) / 20.0))[np.newaxis, :],
+        dtype=np.float32,
+    )
 
-    # Convert per-frame log-magnitude gain to causal minimum-phase complex filter via real cepstrum
-    log_mag_gain = -bin_red_db * (math.log(10.0) / 20.0)
-    ceps = sp_fft.irfft(log_mag_gain, n=nfft, axis=0)
-    w_mp = np.zeros(nfft, dtype=np.float64)
+    # Minimum-phase causal cepstral lifter window in float32
+    w_mp = np.zeros(nfft, dtype=np.float32)
     w_mp[0] = 1.0
     half_nfft = nfft // 2
     w_mp[1:half_nfft] = 2.0
     w_mp[half_nfft] = 1.0
-    # Smoothly taper upper causal quefrencies so IR stays strictly inside zero-pad guard band
     taper_start = max(2, nperseg // 2)
     taper_end = min(half_nfft, nperseg)
     if taper_end > taper_start:
         u_t = np.linspace(0.0, math.pi, taper_end - taper_start, dtype=np.float64)
-        w_mp[taper_start:taper_end] *= 0.5 * (1.0 + np.cos(u_t))
+        w_mp[taper_start:taper_end] *= (0.5 * (1.0 + np.cos(u_t))).astype(np.float32)
         w_mp[taper_end : half_nfft + 1] = 0.0
-    ceps *= w_mp[:, np.newaxis]
-    gain_mp = np.exp(sp_fft.rfft(ceps, n=nfft, axis=0)).astype(np.complex64)
 
-    z_buf *= gain_mp.T[np.newaxis, :, :]
+    # Chunked float32/complex64 minimum-phase filter synthesis along contiguous last axis
+    for f0 in range(0, n_frames, frame_chunk):
+        f1 = min(n_frames, f0 + frame_chunk)
+        log_mag_chunk = (
+            smooth_band_red[:, f0:f1].T @ fb_proj_log
+        )  # (chunk, n_bins) float32
+        ceps = sp_fft.irfft(log_mag_chunk, n=nfft, axis=-1)
+        ceps *= w_mp
+        gain_mp = sp_fft.rfft(ceps, n=nfft, axis=-1, overwrite_x=True)
+        np.exp(gain_mp, out=gain_mp)
+        z_buf[:, f0:f1, :] *= gain_mp[np.newaxis, :, :]
+
     wet = istft_f32(z_buf, n, nperseg, eff_hop, scipy_scaling=True)
     if m >= 1.0 - 1e-6:
         return AudioBuffer(wet)

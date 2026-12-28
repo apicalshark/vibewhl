@@ -655,7 +655,7 @@ def _master_bus_with_true_peak(
     _work_peak_dbfs = (
         20.0 * float(np.log10(_work_peak_lin)) if _work_peak_lin > 1e-12 else -240.0
     )
-    _low_peak_bypass_margin_db = 6.0
+    _low_peak_bypass_margin_db = 3.5
 
     use_coarse_clipper = (
         trailing_clipper is not None

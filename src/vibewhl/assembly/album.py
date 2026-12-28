@@ -188,21 +188,66 @@ def _sequence_buffers(
     return AudioBuffer._from_trusted(out), starts, pregaps
 
 
-def _apply_montage_true_peak_guard(
+def _apply_montage_true_peak_guard_with_tp(
     continuous: AudioBuffer,
     ceiling_dbtp: float,
-) -> AudioBuffer:
-    """Enforce ADR 0003 BrickwallLimiter + 8x VHQ true-peak ceiling on sequenced montage."""
+    *,
+    track_true_peaks_dbtp: Sequence[float] | None = None,
+    overlap_windows: Sequence[tuple[int, int]] | None = None,
+) -> tuple[AudioBuffer, float]:
+    """Enforce ADR 0003 BrickwallLimiter + 8x VHQ true-peak ceiling and return ``(buf, tp_8x)``.
+
+    When tracks are already mastered to ``ceiling_dbtp`` (``track_true_peaks_dbtp`` provided)
+    and no crossfade overlap regions exceed the ceiling, skips the redundant full-album
+    serial limiter and full-album 8x VHQ scan.
+    """
     if continuous.num_samples == 0:
-        return continuous
+        return continuous, -math.inf
     peak = float(np.max(np.abs(continuous.data)))
     if peak <= 1e-12:
-        return continuous
+        return continuous, -120.0
+
+    ceil = float(ceiling_dbtp)
+    finite_track_tps = [
+        float(tp) for tp in (track_true_peaks_dbtp or ()) if math.isfinite(float(tp))
+    ]
+    tracks_ok = bool(finite_track_tps) and max(finite_track_tps) <= ceil + 1e-3
+
+    # Fast path 1: tracks already mastered with 8x VHQ <= ceiling and zero crossfade overlaps
+    if tracks_ok and overlap_windows is not None and len(overlap_windows) == 0:
+        peak_db = 20.0 * math.log10(peak)
+        if peak_db <= ceil + 1e-3:
+            return continuous, max(finite_track_tps)
+
+    # Fast path 2: tracks already mastered <= ceiling, check only crossfade transition windows
+    if tracks_ok and overlap_windows:
+        n_total = continuous.num_samples
+        pad = 4096
+        max_xf_tp = -math.inf
+        any_exceed = False
+        for s0, s1 in overlap_windows:
+            w0 = max(0, s0 - pad)
+            w1 = min(n_total, s1 + pad)
+            if w1 <= w0:
+                continue
+            win_tp = float(
+                measure_true_peak_dbtp(
+                    AudioBuffer._from_trusted(continuous.data[:, w0:w1]),
+                    oversample=8,
+                    quality="VHQ",
+                )
+            )
+            if math.isfinite(win_tp):
+                max_xf_tp = max(max_xf_tp, win_tp)
+                if win_tp > ceil + 1e-3:
+                    any_exceed = True
+        if not any_exceed:
+            return continuous, max(max(finite_track_tps), max_xf_tp)
 
     import pedalboard
 
     lim = pedalboard.BrickwallLimiter(
-        ceiling_db=float(ceiling_dbtp),
+        ceiling_db=ceil,
         release_ms=50.0,
         true_peak=True,
     )
@@ -211,12 +256,23 @@ def _apply_montage_true_peak_guard(
         float(continuous.sample_rate),
     )
     buf = AudioBuffer(np.ascontiguousarray(limited, dtype=np.float32))
+    tp = -120.0
     for _ in range(4):
         tp = float(measure_true_peak_dbtp(buf, oversample=8, quality="VHQ"))
-        if not math.isfinite(tp) or tp <= float(ceiling_dbtp) + 1e-3:
+        if not math.isfinite(tp) or tp <= ceil + 1e-3:
             break
-        trim_db = float(ceiling_dbtp) - tp - 0.05
+        trim_db = ceil - tp - 0.05
         buf = buf.apply_gain_db(trim_db)
+        tp = ceil - 0.05
+    return buf, tp
+
+
+def _apply_montage_true_peak_guard(
+    continuous: AudioBuffer,
+    ceiling_dbtp: float,
+) -> AudioBuffer:
+    """Enforce ADR 0003 BrickwallLimiter + 8x VHQ true-peak ceiling on sequenced montage."""
+    buf, _ = _apply_montage_true_peak_guard_with_tp(continuous, ceiling_dbtp)
     return buf
 
 
@@ -397,19 +453,26 @@ class AlbumMontage:
             tolerance_lufs=tolerance_lufs,
         )
         continuous, starts, pregaps = _sequence_buffers(result.tracks, self.tracks)
+        overlap_windows: list[tuple[int, int]] = []
+        for i in range(1, len(result.tracks)):
+            prev_end = starts[i - 1] + result.tracks[i - 1].num_samples
+            if prev_end > starts[i]:
+                overlap_windows.append((starts[i], prev_end))
         eff_ceiling = (
             float(resolve_delivery_preset(delivery_preset).ceiling_dbtp)
             if delivery_preset is not None
             else float(ceiling_dbtp)
         )
-        continuous = _apply_montage_true_peak_guard(continuous, eff_ceiling)
+        continuous, cont_tp = _apply_montage_true_peak_guard_with_tp(
+            continuous,
+            eff_ceiling,
+            track_true_peaks_dbtp=result.track_true_peaks_dbtp,
+            overlap_windows=overlap_windows,
+        )
 
         # Re-measure continuous buffer for accurate AlbumMasterResult / ReplayGain metadata
         if continuous.num_samples > 0:
             cont_lufs = float(_measure_integrated_lufs(continuous))
-            cont_tp = float(
-                measure_true_peak_dbtp(continuous, oversample=8, quality="VHQ")
-            )
             cont_lin_peak = float(np.max(np.abs(continuous.data)))
             rg_gain = (
                 f"{(-18.0 - cont_lufs):+.2f} dB"

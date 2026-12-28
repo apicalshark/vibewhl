@@ -458,8 +458,19 @@ def measure_true_peak_dbtp_array(
     else:
         peak = 0.0
         chunk_sz = _TRUE_PEAK_CHUNK_SAMPLES
+        # Pre-screen chunks by local sample peak (descending) so the loudest chunks establish
+        # the global true peak immediately; any chunk whose sample peak * 3.0 (+9.5 dB margin,
+        # far above worst-case BS.1770 inter-sample overshoot) cannot beat `peak` is skipped.
+        chunk_bounds: list[tuple[float, int, int]] = []
         for start in range(0, n, chunk_sz):
             end = min(start + chunk_sz, n)
+            c_slice = raw[:, start:end]
+            c_smax = max(float(c_slice.max()), float(-c_slice.min()))
+            chunk_bounds.append((c_smax, start, end))
+        chunk_bounds.sort(key=lambda item: item[0], reverse=True)
+        for c_smax, start, end in chunk_bounds:
+            if peak > 0.0 and c_smax * 3.0 <= peak:
+                break
             c_len = end - start
             # Left context: real audio samples if available, else reflection pad at start
             if start >= pad:
