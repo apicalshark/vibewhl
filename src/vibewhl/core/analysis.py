@@ -157,6 +157,35 @@ def _midi_to_note_name(midi: int) -> str:
     return f"{_NOTE_NAMES_SHARP[midi % 12]}{octave}"
 
 
+def _mono_sum_loss_db(e_l: float, e_r: float, dot_lr: float) -> float:
+    """Compute stereo-to-mono RMS level loss in dB (>= 0.0) from L/R energies and dot product."""
+    p_stereo = 0.5 * (e_l + e_r)
+    if p_stereo <= 1e-18:
+        return 0.0
+    p_mono = max(0.0, 0.25 * (e_l + e_r + 2.0 * dot_lr))
+    if p_mono <= 1e-18:
+        return 60.0
+    return round(float(np.clip(10.0 * math.log10(p_stereo / p_mono), 0.0, 60.0)), 3)
+
+
+def measure_mono_sum_loss(buf: AudioBuffer) -> tuple[float, dict[str, float]]:
+    """Measure broadband and 6-band stereo-to-mono RMS level loss in dB."""
+    if not isinstance(buf, AudioBuffer):
+        raise TypeValidationError(
+            f"measure_mono_sum_loss expects AudioBuffer, got {type(buf).__name__}"
+        )
+    if buf.num_samples == 0:
+        return 0.0, {name: 0.0 for name, _, _ in _SPECTRAL_BANDS}
+    data = np.nan_to_num(
+        buf.data.astype(np.float32, copy=False), nan=0.0, posinf=0.0, neginf=0.0
+    )
+    stft_summary = AudioAnalyzer._stream_lr_stft_summary(data)
+    _, _, _, _, _, _, mono_loss_db, band_mono_loss = AudioAnalyzer._compute_stereo(
+        data, _stft_summary=stft_summary
+    )
+    return mono_loss_db, band_mono_loss
+
+
 @dataclass(frozen=True)
 class PhaseHotspot:
     """Contiguous time interval where 100 ms windowed stereo phase correlation drops negative."""
@@ -330,6 +359,8 @@ class AudioAnalysisReport:
     third_octave_mean_db: list[float] = field(default_factory=list)
     third_octave_peak_db: list[float] = field(default_factory=list)
     band_phase_correlation: dict[str, float] = field(default_factory=dict)
+    band_mono_sum_loss_db: dict[str, float] = field(default_factory=dict)
+    mono_sum_loss_db: float = 0.0
     phase_hotspots: list[PhaseHotspot] = field(default_factory=list)
 
     # Opt-in Pitch, Tuner, Key, and Tempo Diagnostics (populated when include_pitch=True)
@@ -415,6 +446,7 @@ class AudioAnalysisReport:
             data.pop("third_octave_mean_db", None)
             data.pop("third_octave_peak_db", None)
             data.pop("band_phase_correlation", None)
+            data.pop("band_mono_sum_loss_db", None)
             _cap_phase_hotspots(data, max_phase_hotspots)
             for k in (
                 "f0_hz",
@@ -435,6 +467,7 @@ class AudioAnalysisReport:
             data.pop("third_octave_mean_db", None)
             data.pop("third_octave_peak_db", None)
             data.pop("band_phase_correlation", None)
+            data.pop("band_mono_sum_loss_db", None)
             _cap_phase_hotspots(data, max_phase_hotspots)
             for k in (
                 "f0_hz",
@@ -559,6 +592,7 @@ class AudioAnalyzer:
         *,
         true_peak_dbtp: float | None = None,
         include_pitch: bool = False,
+        include_dialogue_lkfs: bool = True,
     ) -> AudioAnalysisReport:
         buf = (
             AudioBuffer.load_wav(source) if isinstance(source, (str, Path)) else source
@@ -584,9 +618,8 @@ class AudioAnalyzer:
             clean_f32 = raw
             clean_buf = buf
 
-        # 1. Level & Dynamics
-        abs_data = np.abs(clean_f32)
-        sample_peak = float(np.max(abs_data))
+        # 1. Level & Dynamics (chunked peak scan avoids full-track abs_data copy)
+        sample_peak = self._chunked_peak(clean_f32)
         sample_peak_dbfs = _lin_to_db(sample_peak)
         e_l = float(np.dot(clean_f32[0], clean_f32[0]))
         e_r = float(np.dot(clean_f32[1], clean_f32[1]))
@@ -615,13 +648,35 @@ class AudioAnalyzer:
             lra_lu,
         ) = self._compute_loudness(clean_f32)
 
-        # Shared L/R STFT and single-pass power reduction for stereo & spectral metrics
-        stft_cache = self._compute_lr_stft(clean_f32)
-        stft_power_cache = (
-            self._reduce_lr_stft_power(stft_cache) if stft_cache is not None else None
-        )
+        # Stream STFT summary in bounded 256-frame chunks unless include_pitch needs full STFT
+        stft_cache: tuple[np.ndarray, np.ndarray, np.ndarray, int, float] | None = None
+        stft_power_cache: (
+            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None
+        ) = None
+        stft_summary: (
+            tuple[
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                int,
+            ]
+            | None
+        ) = None
+        if include_pitch:
+            stft_cache = self._compute_lr_stft(clean_f32)
+            stft_power_cache = (
+                self._reduce_lr_stft_power(stft_cache)
+                if stft_cache is not None
+                else None
+            )
+        else:
+            stft_summary = self._stream_lr_stft_summary(clean_f32)
 
-        # 3. Stereo Metrics (whole-file, sub-bass, 100 ms phase hotspots, 6-band correlation)
+        # 3. Stereo Metrics (whole-file, sub-bass, 100 ms phase hotspots, 6-band correlation & mono loss)
         (
             phase_corr,
             sm_ratio_db,
@@ -629,12 +684,15 @@ class AudioAnalyzer:
             sub_corr,
             phase_hotspots,
             band_phase_corr,
+            mono_sum_loss_db,
+            band_mono_sum_loss_db,
         ) = self._compute_stereo(
             clean_f32,
             e_l=e_l,
             e_r=e_r,
             _stft_cache=stft_cache,
             _stft_power=stft_power_cache,
+            _stft_summary=stft_summary,
         )
 
         # 4. Spectral Metrics (6-band + 31-band ISO 1/3-octave mean & peak-hold)
@@ -650,15 +708,17 @@ class AudioAnalyzer:
             clean_f32,
             _stft_cache=stft_cache,
             _stft_power=stft_power_cache,
+            _stft_summary=stft_summary,
         )
         stft_power_cache = None
+        stft_summary = None
 
         # 5. Artifact Detectors
         dc_l = float(np.mean(clean_f32[0], dtype=np.float64))
         dc_r = float(np.mean(clean_f32[1], dtype=np.float64))
         dc_max = float(max(abs(dc_l), abs(dc_r)))
         max_jump, click_count = self._detect_clicks(clean_f32)
-        lead_sil, trail_sil, tail_len, is_silent = self._detect_silence(abs_data)
+        lead_sil, trail_sil, tail_len, is_silent = self._detect_silence(clean_f32)
 
         # 6. Opt-in Pitch, Tuner, Key, and Tempo Diagnostics
         f0_hz: float | None = None
@@ -688,10 +748,12 @@ class AudioAnalyzer:
             measure_noise_floor_dbfs_array,
         )
 
-        raw_dlg = measure_dialogue_gated_lkfs_array(clean_f32, SAMPLE_RATE)
-        dialogue_gated_lkfs = (
-            round(float(raw_dlg), 3) if math.isfinite(raw_dlg) else _FLOOR_DB
-        )
+        dialogue_gated_lkfs: float | None = None
+        if include_dialogue_lkfs:
+            raw_dlg = measure_dialogue_gated_lkfs_array(clean_f32, SAMPLE_RATE)
+            dialogue_gated_lkfs = (
+                round(float(raw_dlg), 3) if math.isfinite(raw_dlg) else _FLOOR_DB
+            )
         noise_floor_dbfs = round(
             float(measure_noise_floor_dbfs_array(clean_f32, SAMPLE_RATE)), 3
         )
@@ -732,6 +794,8 @@ class AudioAnalyzer:
             third_octave_mean_db=third_oct_mean,
             third_octave_peak_db=third_oct_peak,
             band_phase_correlation=band_phase_corr,
+            band_mono_sum_loss_db=band_mono_sum_loss_db,
+            mono_sum_loss_db=mono_sum_loss_db,
             phase_hotspots=phase_hotspots,
             f0_hz=f0_hz,
             nearest_midi_note=nearest_midi_note,
@@ -783,6 +847,8 @@ class AudioAnalyzer:
             third_octave_mean_db=[_FLOOR_DB] * len(ISO_THIRD_OCTAVE_CENTERS_HZ),
             third_octave_peak_db=[_FLOOR_DB] * len(ISO_THIRD_OCTAVE_CENTERS_HZ),
             band_phase_correlation=zero_band_corr,
+            band_mono_sum_loss_db=dict(zero_band_corr),
+            mono_sum_loss_db=0.0,
             phase_hotspots=[],
         )
 
@@ -968,6 +1034,117 @@ class AudioAnalyzer:
         return s_ll, s_rr, s_lr_re, frame_power, pxx
 
     @staticmethod
+    def _chunked_peak(data: np.ndarray, chunk_size: int = 65536) -> float:
+        """Compute global peak amplitude without allocating a full-track abs() copy."""
+        n = data.shape[1]
+        peak = 0.0
+        for s0 in range(0, n, chunk_size):
+            c = data[:, s0 : min(n, s0 + chunk_size)]
+            hi = float(np.max(c))
+            lo = float(np.min(c))
+            cp = max(hi, -lo)
+            peak = max(peak, cp)
+        return peak
+
+    @staticmethod
+    def _stream_lr_stft_summary(
+        data: np.ndarray,
+        chunk_frames: int = 256,
+    ) -> (
+        tuple[
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            int,
+        ]
+        | None
+    ):
+        """Stream L/R STFT in bounded chunks, returning (s_ll, s_rr, s_lr_re, pxx, third_mean, third_peak, freqs, nperseg)."""
+        n = data.shape[1]
+        nperseg = min(4096, n)
+        if nperseg < 16:
+            return None
+        hop = max(1, nperseg // 2)
+        n_frames = 1 + (n - nperseg) // hop
+        if nperseg == 4096:
+            win = _HANN_WIN_4096
+            scale = _HANN_SCALE_4096
+            freqs = _RFFT_FREQS_4096
+            slices = _THIRD_OCTAVE_SLICES_4096
+        else:
+            win = signal.windows.hann(nperseg, sym=False).astype(np.float32)
+            scale = 1.0 / float(np.sum(win) ** 2)
+            freqs = np.fft.rfftfreq(nperseg, d=1.0 / SAMPLE_RATE)
+            slices = _build_third_octave_slices(freqs)
+
+        n_bins = nperseg // 2 + 1
+        s_ll_sum = np.zeros(n_bins, dtype=np.float64)
+        s_rr_sum = np.zeros(n_bins, dtype=np.float64)
+        s_lr_sum = np.zeros(n_bins, dtype=np.float64)
+        n_bands = len(slices)
+        third_sum = np.zeros(n_bands, dtype=np.float64)
+        third_peak = np.zeros(n_bands, dtype=np.float64)
+
+        l_c = np.ascontiguousarray(data[0], dtype=np.float32)
+        r_c = np.ascontiguousarray(data[1], dtype=np.float32)
+        l_frames = np.lib.stride_tricks.as_strided(
+            l_c,
+            shape=(n_frames, nperseg),
+            strides=(l_c.strides[0] * hop, l_c.strides[0]),
+        )
+        r_frames = np.lib.stride_tricks.as_strided(
+            r_c,
+            shape=(n_frames, nperseg),
+            strides=(r_c.strides[0] * hop, r_c.strides[0]),
+        )
+        two_f32 = np.float32(2.0)
+        qscale_f32 = np.float32(0.25 * scale)
+        even_n = (nperseg % 2) == 0
+
+        for f0 in range(0, n_frames, chunk_frames):
+            f1 = min(n_frames, f0 + chunk_frames)
+            sl = sp_fft.rfft(l_frames[f0:f1] * win, axis=1, overwrite_x=True)
+            sr = sp_fft.rfft(r_frames[f0:f1] * win, axis=1, overwrite_x=True)
+            p_ll = sl.real * sl.real + sl.imag * sl.imag
+            p_rr = sr.real * sr.real + sr.imag * sr.imag
+            p_lr = sl.real * sr.real + sl.imag * sr.imag
+
+            s_ll_sum += np.sum(p_ll, axis=0, dtype=np.float64)
+            s_rr_sum += np.sum(p_rr, axis=0, dtype=np.float64)
+            s_lr_sum += np.sum(p_lr, axis=0, dtype=np.float64)
+
+            fp = p_ll
+            fp += p_rr
+            fp += two_f32 * p_lr
+            fp *= qscale_f32
+            if even_n:
+                fp[:, 1:-1] *= two_f32
+            else:
+                fp[:, 1:] *= two_f32
+
+            for b_i, (i0, i1) in enumerate(slices):
+                bf = np.sum(fp[:, i0:i1], axis=1, dtype=np.float64)
+                third_sum[b_i] += float(np.sum(bf))
+                b_max = float(np.max(bf))
+                third_peak[b_i] = max(third_peak[b_i], b_max)
+
+        inv_f = 1.0 / float(n_frames)
+        s_ll = s_ll_sum * inv_f
+        s_rr = s_rr_sum * inv_f
+        s_lr_re = s_lr_sum * inv_f
+        pxx = np.maximum(0.25 * scale * (s_ll + s_rr + 2.0 * s_lr_re), 0.0)
+        if even_n:
+            pxx[1:-1] *= 2.0
+        else:
+            pxx[1:] *= 2.0
+        third_mean = third_sum * inv_f
+        return s_ll, s_rr, s_lr_re, pxx, third_mean, third_peak, freqs, nperseg
+
+    @staticmethod
     def _compute_windowed_phase_hotspots(
         left: np.ndarray,
         right: np.ndarray,
@@ -1067,7 +1244,27 @@ class AudioAnalyzer:
         | None = None,
         _stft_power: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
         | None = None,
-    ) -> tuple[float, float, float, float, list[PhaseHotspot], dict[str, float]]:
+        _stft_summary: tuple[
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            int,
+        ]
+        | None = None,
+    ) -> tuple[
+        float,
+        float,
+        float,
+        float,
+        list[PhaseHotspot],
+        dict[str, float],
+        float,
+        dict[str, float],
+    ]:
         left, right = data[0], data[1]
         n_int = left.size
         n = float(n_int)
@@ -1078,6 +1275,7 @@ class AudioAnalyzer:
         dot_lr = float(np.dot(left, right))
         denom = float(np.sqrt(e_l * e_r))
         phase_corr = float(np.clip(dot_lr / denom, -1.0, 1.0)) if denom > 1e-18 else 0.0
+        mono_loss_db = _mono_sum_loss_db(e_l, e_r, dot_lr)
 
         mid_rms = float(np.sqrt(max(0.0, 0.25 * (e_l + e_r + 2.0 * dot_lr)) / n))
         side_rms = float(np.sqrt(max(0.0, 0.25 * (e_l + e_r - 2.0 * dot_lr)) / n))
@@ -1124,35 +1322,13 @@ class AudioAnalyzer:
         # 100 ms windowed phase correlation hotspots
         phase_hotspots = AudioAnalyzer._compute_windowed_phase_hotspots(left, right)
 
-        # Per-band stereo correlation across the 6 spectral bands via cross-spectral density
-        stft_res = (
-            _stft_cache
-            if _stft_cache is not None
-            else AudioAnalyzer._compute_lr_stft(data)
-        )
+        # Per-band stereo correlation & mono-sum level loss across the 6 spectral bands
         band_phase_corr: dict[str, float] = {
             name: 0.0 for name, _, _ in _SPECTRAL_BANDS
         }
-        if stft_res is not None:
-            spec_l, spec_r, freqs, _, _ = stft_res
-            if _stft_power is not None:
-                s_ll, s_rr, s_lr_re = _stft_power[0], _stft_power[1], _stft_power[2]
-            else:
-                s_ll = np.mean(
-                    spec_l.real * spec_l.real + spec_l.imag * spec_l.imag,
-                    axis=0,
-                    dtype=np.float64,
-                )
-                s_rr = np.mean(
-                    spec_r.real * spec_r.real + spec_r.imag * spec_r.imag,
-                    axis=0,
-                    dtype=np.float64,
-                )
-                s_lr_re = np.mean(
-                    spec_l.real * spec_r.real + spec_l.imag * spec_r.imag,
-                    axis=0,
-                    dtype=np.float64,
-                )
+        band_mono_loss: dict[str, float] = {name: 0.0 for name, _, _ in _SPECTRAL_BANDS}
+        if _stft_summary is not None:
+            s_ll, s_rr, s_lr_re, _, _, _, freqs, _ = _stft_summary
             for name, lo, hi in _SPECTRAL_BANDS:
                 mask = (freqs >= lo) & (freqs < hi)
                 el_b = float(np.sum(s_ll[mask]))
@@ -1164,6 +1340,49 @@ class AudioAnalyzer:
                     if denom_b > 1e-18
                     else 0.0
                 )
+                band_mono_loss[name] = _mono_sum_loss_db(el_b, er_b, dot_b)
+        else:
+            stft_res = (
+                _stft_cache
+                if _stft_cache is not None
+                else AudioAnalyzer._compute_lr_stft(data)
+            )
+            if stft_res is not None:
+                spec_l, spec_r, freqs, _, _ = stft_res
+                if _stft_power is not None:
+                    s_ll, s_rr, s_lr_re = (
+                        _stft_power[0],
+                        _stft_power[1],
+                        _stft_power[2],
+                    )
+                else:
+                    s_ll = np.mean(
+                        spec_l.real * spec_l.real + spec_l.imag * spec_l.imag,
+                        axis=0,
+                        dtype=np.float64,
+                    )
+                    s_rr = np.mean(
+                        spec_r.real * spec_r.real + spec_r.imag * spec_r.imag,
+                        axis=0,
+                        dtype=np.float64,
+                    )
+                    s_lr_re = np.mean(
+                        spec_l.real * spec_r.real + spec_l.imag * spec_r.imag,
+                        axis=0,
+                        dtype=np.float64,
+                    )
+                for name, lo, hi in _SPECTRAL_BANDS:
+                    mask = (freqs >= lo) & (freqs < hi)
+                    el_b = float(np.sum(s_ll[mask]))
+                    er_b = float(np.sum(s_rr[mask]))
+                    dot_b = float(np.sum(s_lr_re[mask]))
+                    denom_b = float(np.sqrt(max(el_b * er_b, 0.0)))
+                    band_phase_corr[name] = (
+                        round(float(np.clip(dot_b / denom_b, -1.0, 1.0)), 4)
+                        if denom_b > 1e-18
+                        else 0.0
+                    )
+                    band_mono_loss[name] = _mono_sum_loss_db(el_b, er_b, dot_b)
 
         return (
             phase_corr,
@@ -1172,6 +1391,8 @@ class AudioAnalyzer:
             sub_corr,
             phase_hotspots,
             band_phase_corr,
+            mono_loss_db,
+            band_mono_loss,
         )
 
     @staticmethod
@@ -1182,6 +1403,17 @@ class AudioAnalyzer:
         | None = None,
         _stft_power: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
         | None = None,
+        _stft_summary: tuple[
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            int,
+        ]
+        | None = None,
     ) -> tuple[
         dict[str, float],
         dict[str, float],
@@ -1191,39 +1423,57 @@ class AudioAnalyzer:
         list[float],
         list[float],
     ]:
-        stft_res = (
-            _stft_cache
-            if _stft_cache is not None
-            else AudioAnalyzer._compute_lr_stft(data)
-        )
-        if stft_res is None:
-            return (
-                {name: _FLOOR_DB for name, _, _ in _SPECTRAL_BANDS},
-                {name: 0.0 for name, _, _ in _SPECTRAL_BANDS},
-                0.0,
-                0.0,
-                _FLOOR_DB,
-                [_FLOOR_DB] * len(ISO_THIRD_OCTAVE_CENTERS_HZ),
-                [_FLOOR_DB] * len(ISO_THIRD_OCTAVE_CENTERS_HZ),
-            )
-
-        spec_l, spec_r, freqs, nperseg, scale = stft_res
-        if _stft_power is not None:
-            frame_power = _stft_power[3]
-            pxx = _stft_power[4]
+        third_oct_mean: list[float] = []
+        third_oct_peak: list[float] = []
+        if _stft_summary is not None:
+            _, _, _, pxx, third_mean_arr, third_peak_arr, freqs, _ = _stft_summary
+            third_oct_mean = [round(_pow_to_db(float(v)), 2) for v in third_mean_arr]
+            third_oct_peak = [round(_pow_to_db(float(v)), 2) for v in third_peak_arr]
         else:
-            # RFFT is linear: RFFT(0.5 * (L + R)) == 0.5 * (RFFT(L) + RFFT(R))
-            spec = 0.5 * (spec_l + spec_r)
-            frame_power = (spec.real * spec.real + spec.imag * spec.imag) * np.float32(
-                scale
+            stft_res = (
+                _stft_cache
+                if _stft_cache is not None
+                else AudioAnalyzer._compute_lr_stft(data)
             )
-            if nperseg % 2 == 0:
-                frame_power[:, 1:-1] *= np.float32(2.0)
-            else:
-                frame_power[:, 1:] *= np.float32(2.0)
+            if stft_res is None:
+                return (
+                    {name: _FLOOR_DB for name, _, _ in _SPECTRAL_BANDS},
+                    {name: 0.0 for name, _, _ in _SPECTRAL_BANDS},
+                    0.0,
+                    0.0,
+                    _FLOOR_DB,
+                    [_FLOOR_DB] * len(ISO_THIRD_OCTAVE_CENTERS_HZ),
+                    [_FLOOR_DB] * len(ISO_THIRD_OCTAVE_CENTERS_HZ),
+                )
 
-            pxx = np.mean(frame_power, axis=0, dtype=np.float64)
-            pxx = np.maximum(pxx, 0.0)
+            spec_l, spec_r, freqs, nperseg, scale = stft_res
+            if _stft_power is not None:
+                frame_power = _stft_power[3]
+                pxx = _stft_power[4]
+            else:
+                spec = 0.5 * (spec_l + spec_r)
+                frame_power = (
+                    spec.real * spec.real + spec.imag * spec.imag
+                ) * np.float32(scale)
+                if nperseg % 2 == 0:
+                    frame_power[:, 1:-1] *= np.float32(2.0)
+                else:
+                    frame_power[:, 1:] *= np.float32(2.0)
+
+                pxx = np.mean(frame_power, axis=0, dtype=np.float64)
+                pxx = np.maximum(pxx, 0.0)
+            slices = (
+                _THIRD_OCTAVE_SLICES_4096
+                if nperseg == 4096
+                else _build_third_octave_slices(freqs)
+            )
+            for i0, i1 in slices:
+                band_frames = np.sum(frame_power[:, i0:i1], axis=1, dtype=np.float64)
+                mean_e = float(np.mean(band_frames))
+                peak_e = float(np.max(band_frames))
+                third_oct_mean.append(round(_pow_to_db(mean_e), 2))
+                third_oct_peak.append(round(_pow_to_db(peak_e), 2))
+
         broad_mask = (freqs >= 20.0) & (freqs <= 20000.0)
         total_energy = float(np.sum(pxx[broad_mask]))
 
@@ -1234,21 +1484,6 @@ class AudioAnalyzer:
             e = float(np.sum(pxx[mask]))
             band_db[name] = _pow_to_db(e)
             band_ratio[name] = float(e / total_energy) if total_energy > 1e-20 else 0.0
-
-        # 31-band ISO 1/3-octave mean and peak-hold dB arrays
-        slices = (
-            _THIRD_OCTAVE_SLICES_4096
-            if nperseg == 4096
-            else _build_third_octave_slices(freqs)
-        )
-        third_oct_mean: list[float] = []
-        third_oct_peak: list[float] = []
-        for i0, i1 in slices:
-            band_frames = np.sum(frame_power[:, i0:i1], axis=1, dtype=np.float64)
-            mean_e = float(np.mean(band_frames))
-            peak_e = float(np.max(band_frames))
-            third_oct_mean.append(round(_pow_to_db(mean_e), 2))
-            third_oct_peak.append(round(_pow_to_db(peak_e), 2))
 
         if total_energy > 1e-20:
             centroid_hz = float(
@@ -1297,10 +1532,18 @@ class AudioAnalyzer:
                 return float(np.max(np.abs(data[:, 1] - data[:, 0]))), 0
             return 0.0, 0
 
-        d1_signed = np.diff(data, axis=1)
-        d1 = np.abs(d1_signed)
-        max_ch = np.max(d1, axis=1)
-        max_jump = float(max(max_ch[0], max_ch[1]))
+        chunk = 65536
+        max_ch = [0.0, 0.0]
+        # Pass 1: chunked first-difference peak scan (bounded float32 scratch)
+        for s0 in range(0, n - 1, chunk):
+            s1 = min(n, s0 + chunk + 1)
+            d1_c = np.diff(data[:, s0:s1], axis=1)
+            for ch in range(2):
+                hi = float(np.max(d1_c[ch]))
+                lo = float(np.min(d1_c[ch]))
+                cp = max(hi, -lo)
+                max_ch[ch] = max(max_ch[ch], cp)
+        max_jump = max(max_ch[0], max_ch[1])
         # Fast gate: clean audio with no sample jump above threshold cannot contain any clicks.
         if max_jump <= self.click_jump_threshold:
             return max_jump, 0
@@ -1308,31 +1551,54 @@ class AudioAnalyzer:
         click_count = 0
         stride = max(1, (n - 2) // 32768)
         for ch in range(2):
-            if float(max_ch[ch]) <= self.click_jump_threshold:
+            if max_ch[ch] <= self.click_jump_threshold:
                 continue
-            # Second-order difference isolates sharp impulses/step clicks from smooth waveforms.
-            d2_ch = np.abs(np.diff(d1_signed[ch]))
-            med_d2 = float(np.median(d2_ch[::stride]))
-            # Threshold requires both an absolute jump floor and strong outlier status vs local signal
+            row = data[ch]
+            # Sample strided 2nd-order differences without allocating full-track d2
+            idx = np.arange(0, n - 2, stride, dtype=np.int64)
+            d2_sub = np.abs(row[idx + 2] - np.float32(2.0) * row[idx + 1] + row[idx])
+            med_d2 = float(np.median(d2_sub))
             thresh = max(self.click_jump_threshold * 1.5, 12.0 * med_d2)
-            hits = np.flatnonzero(
-                (d2_ch > thresh) & (d1[ch, :-1] > self.click_jump_threshold)
-            )
-            if hits.size > 0:
-                # Coalesce contiguous/nearby samples (within 32 samples = 0.67 ms) into one click event
-                click_count += 1 + int(np.sum(np.diff(hits) > 32))
+            last_hit = -100
+            for s0 in range(0, n - 2, chunk):
+                s1 = min(n, s0 + chunk + 2)
+                d1_s = np.diff(row[s0:s1])
+                d2_c = np.abs(np.diff(d1_s))
+                local_hits = np.flatnonzero(
+                    (d2_c > thresh) & (np.abs(d1_s[:-1]) > self.click_jump_threshold)
+                )
+                for lh in local_hits:
+                    g_pos = s0 + int(lh)
+                    if g_pos - last_hit > 32:
+                        click_count += 1
+                    last_hit = g_pos
         return max_jump, click_count
 
-    def _detect_silence(self, abs_data: np.ndarray) -> tuple[float, float, float, bool]:
-        n = abs_data.shape[1]
-        thresh = float(10.0 ** (self.silence_threshold_dbfs / 20.0))
-        peak_env = np.maximum(abs_data[0], abs_data[1])
-        active = peak_env >= thresh
-        if not np.any(active):
+    def _detect_silence(self, data: np.ndarray) -> tuple[float, float, float, bool]:
+        n = data.shape[1]
+        thresh = np.float32(10.0 ** (self.silence_threshold_dbfs / 20.0))
+        chunk = 65536
+        first_idx = -1
+        for s0 in range(0, n, chunk):
+            s1 = min(n, s0 + chunk)
+            act = (np.abs(data[0, s0:s1]) >= thresh) | (
+                np.abs(data[1, s0:s1]) >= thresh
+            )
+            if np.any(act):
+                first_idx = s0 + int(np.argmax(act))
+                break
+        if first_idx < 0:
             dur = float(n) / float(SAMPLE_RATE)
             return dur, dur, 0.0, True
-        first_idx = int(np.argmax(active))
-        last_idx = n - 1 - int(np.argmax(active[::-1]))
+        last_idx = first_idx
+        for s1 in range(n, first_idx, -chunk):
+            s0 = max(first_idx, s1 - chunk)
+            act = (np.abs(data[0, s0:s1]) >= thresh) | (
+                np.abs(data[1, s0:s1]) >= thresh
+            )
+            if np.any(act):
+                last_idx = s1 - 1 - int(np.argmax(act[::-1]))
+                break
         lead_sec = float(first_idx) / float(SAMPLE_RATE)
         trail_sec = float(n - 1 - last_idx) / float(SAMPLE_RATE)
         tail_len_sec = float(last_idx + 1 - first_idx) / float(SAMPLE_RATE)
@@ -2311,6 +2577,158 @@ def _third_octave_to_six_band_deltas(deltas_31: np.ndarray) -> dict[str, float]:
     return out
 
 
+_REF_AB_CACHE: dict[tuple[Any, ...], AudioAnalysisReport] = {}
+_REF_AB_CACHE_MAX = 32
+
+
+def _ab_cache_key(
+    source: AudioBuffer | str | Path,
+    include_phase_hotspots: bool,
+) -> tuple[Any, ...] | None:
+    import hashlib
+
+    if isinstance(source, (str, Path)):
+        try:
+            abs_p = Path(source).resolve()
+            st = abs_p.stat()
+            return (
+                "path",
+                str(abs_p),
+                st.st_mtime_ns,
+                st.st_size,
+                include_phase_hotspots,
+            )
+        except OSError:
+            return None
+    if isinstance(source, AudioBuffer):
+        h = hashlib.blake2b(source.data.tobytes(), digest_size=16).digest()
+        return (
+            "buf",
+            source.num_samples,
+            source.sample_rate,
+            h,
+            include_phase_hotspots,
+        )
+    return None
+
+
+def _analyze_ab_metrics(
+    source: AudioAnalysisReport | AudioBuffer | str | Path,
+    *,
+    include_phase_hotspots: bool = True,
+    use_cache: bool = False,
+) -> AudioAnalysisReport:
+    """Compute only the 6 metrics read by Reference A/B comparison, skipping 8x true-peak/clicks/dialogue/noise-floor."""
+    if isinstance(source, AudioAnalysisReport):
+        return source
+    cache_key = _ab_cache_key(source, include_phase_hotspots) if use_cache else None
+    if cache_key is not None:
+        cached = _REF_AB_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    buf = AudioBuffer.load_wav(source) if isinstance(source, (str, Path)) else source
+    if not isinstance(buf, AudioBuffer):
+        raise TypeValidationError(
+            f"compare_to_reference expected AudioAnalysisReport, AudioBuffer, or path, got {type(buf).__name__}"
+        )
+    analyzer = AudioAnalyzer()
+    n = buf.num_samples
+    if n == 0:
+        rep = analyzer._empty_report(has_nan_or_inf=False)
+    else:
+        raw = buf.data
+        has_nan = bool(not np.all(np.isfinite(raw)))
+        clean = (
+            np.nan_to_num(raw, nan=0.0, posinf=0.0, neginf=0.0).astype(
+                np.float32, copy=False
+            )
+            if has_nan
+            else raw
+        )
+        left, right = clean[0], clean[1]
+        e_l = float(np.dot(left, left))
+        e_r = float(np.dot(right, right))
+        dot_lr = float(np.dot(left, right))
+        rms = float(np.sqrt(max(0.0, e_l + e_r) / float(2 * n)))
+        rms_dbfs = _lin_to_db(rms)
+        mid_rms = float(np.sqrt(max(0.0, 0.25 * (e_l + e_r + 2.0 * dot_lr)) / float(n)))
+        side_rms = float(
+            np.sqrt(max(0.0, 0.25 * (e_l + e_r - 2.0 * dot_lr)) / float(n))
+        )
+        if mid_rms <= 1e-12 and side_rms <= 1e-12:
+            sm_ratio_db = _FLOOR_DB
+        elif mid_rms <= 1e-12:
+            sm_ratio_db = 60.0
+        elif side_rms <= 1e-12:
+            sm_ratio_db = _FLOOR_DB
+        else:
+            sm_ratio_db = float(
+                np.clip(20.0 * np.log10(side_rms / mid_rms), _FLOOR_DB, 60.0)
+            )
+        integrated_lufs, st_max, st_min, st_curve, mom_max, lra_lu = (
+            analyzer._compute_loudness(clean)
+        )
+        stft_summary = analyzer._stream_lr_stft_summary(clean)
+        (
+            band_db,
+            band_ratio,
+            centroid_hz,
+            tilt_db_oct,
+            harsh_db,
+            third_oct_mean,
+            third_oct_peak,
+        ) = analyzer._compute_spectral(clean, _stft_summary=stft_summary)
+        hotspots = (
+            analyzer._compute_windowed_phase_hotspots(left, right)
+            if include_phase_hotspots
+            else []
+        )
+        rep = AudioAnalysisReport(
+            sample_rate=SAMPLE_RATE,
+            num_samples=n,
+            duration_seconds=float(n) / float(SAMPLE_RATE),
+            integrated_lufs=integrated_lufs,
+            short_term_lufs_max=st_max,
+            short_term_lufs_min=st_min,
+            short_term_lufs_curve=st_curve,
+            momentary_lufs_max=mom_max,
+            lra_lu=lra_lu,
+            sample_peak_dbfs=_FLOOR_DB,
+            true_peak_dbtp=0.0,
+            rms_dbfs=rms_dbfs,
+            crest_factor_db=0.0,
+            phase_correlation=0.0,
+            side_to_mid_ratio_db=sm_ratio_db,
+            sub_bass_stereo_width=0.0,
+            sub_bass_correlation=0.0,
+            band_energy_db=band_db,
+            band_energy_ratio=band_ratio,
+            spectral_centroid_hz=centroid_hz,
+            spectral_tilt_db_per_oct=tilt_db_oct,
+            harshness_index_db=harsh_db,
+            dc_offset_l=0.0,
+            dc_offset_r=0.0,
+            dc_offset_max=0.0,
+            has_nan_or_inf=has_nan,
+            max_sample_jump=0.0,
+            click_count=0,
+            leading_silence_sec=0.0,
+            trailing_silence_sec=0.0,
+            tail_length_sec=0.0,
+            is_silent=False,
+            third_octave_mean_db=third_oct_mean,
+            third_octave_peak_db=third_oct_peak,
+            band_phase_correlation={},
+            phase_hotspots=hotspots,
+        )
+    if cache_key is not None:
+        if len(_REF_AB_CACHE) >= _REF_AB_CACHE_MAX:
+            _REF_AB_CACHE.pop(next(iter(_REF_AB_CACHE)))
+        _REF_AB_CACHE[cache_key] = rep
+    return rep
+
+
 def compare_to_reference(
     source: AudioAnalysisReport | AudioBuffer | str | Path,
     *,
@@ -2322,7 +2740,9 @@ def compare_to_reference(
         raise ParameterValidationError("Provide exactly one of 'reference' or 'genre'.")
 
     mix_rep = (
-        source if isinstance(source, AudioAnalysisReport) else analyze_audio(source)
+        source
+        if isinstance(source, AudioAnalysisReport)
+        else _analyze_ab_metrics(source, include_phase_hotspots=True, use_cache=False)
     )
     mix_31_rel = _normalize_third_octave_curve(mix_rep.third_octave_mean_db)
 
@@ -2334,7 +2754,9 @@ def compare_to_reference(
             ref_rep = reference
             target_label = "reference_report"
         else:
-            ref_rep = analyze_audio(reference)
+            ref_rep = _analyze_ab_metrics(
+                reference, include_phase_hotspots=False, use_cache=True
+            )
             target_label = (
                 str(reference)
                 if isinstance(reference, (str, Path))
@@ -2457,9 +2879,15 @@ def analyze_audio(
     click_jump_threshold: float = 0.25,
     true_peak_dbtp: float | None = None,
     include_pitch: bool = False,
+    include_dialogue_lkfs: bool = True,
 ) -> AudioAnalysisReport:
     """Run deterministic AudioAnalyzer metering on an AudioBuffer or WAV file."""
     return AudioAnalyzer(
         silence_threshold_dbfs=silence_threshold_dbfs,
         click_jump_threshold=click_jump_threshold,
-    ).analyze(source, true_peak_dbtp=true_peak_dbtp, include_pitch=include_pitch)
+    ).analyze(
+        source,
+        true_peak_dbtp=true_peak_dbtp,
+        include_pitch=include_pitch,
+        include_dialogue_lkfs=include_dialogue_lkfs,
+    )

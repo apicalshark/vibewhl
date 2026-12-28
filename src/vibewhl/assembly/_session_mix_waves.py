@@ -220,6 +220,7 @@ def compute_bus_node_helper(
     apply_width_pan: Any,
     resolve_sidechain_trigger: Any,
     bus_in_lat: int = 0,
+    bus_out_lat: int | None = None,
     sc_accum_lat: dict[str, int] | None = None,
     sidechain_resolver: Any = None,
 ) -> tuple[AudioBuffer, AudioBuffer, AudioBuffer | None, AudioBuffer]:
@@ -279,10 +280,11 @@ def compute_bus_node_helper(
         pan_l=bus.pan_l,
         pan_r=bus.pan_r,
     )
+    post_bus_lat = bus_out_lat if bus_out_lat is not None else bus_in_lat
     if bus.volume_automation is not None:
-        if bus_in_lat > 0:
+        if post_bus_lat > 0:
             vol_curve = shift_curve_right(
-                bus.volume_automation.evaluate(tl, total, default=0.0), bus_in_lat
+                bus.volume_automation.evaluate(tl, total, default=0.0), post_bus_lat
             )
             b_buf = apply_gain_db_curve(b_buf, vol_curve)
             if bus_post_fader_unp is not None:
@@ -294,9 +296,9 @@ def compute_bus_node_helper(
                     bus_post_fader_unp, bus.volume_automation, tl
                 )
     b_mute_c = param_curves.get(("bus", b_name, "mute", None))
-    if bus_in_lat > 0 and b_mute_c is None and bus.mute_automation is not None:
+    if post_bus_lat > 0 and b_mute_c is None and bus.mute_automation is not None:
         b_mute_c = shift_curve_right(
-            bus.mute_automation.evaluate(tl, total, default=0.0), bus_in_lat
+            bus.mute_automation.evaluate(tl, total, default=0.0), post_bus_lat
         )
         b_mute_lane = None
     else:
@@ -339,6 +341,8 @@ def apply_track_channel_strip_helper(
     apply_offset: bool = False,
     sc_accum_lat: dict[str, int] | None = None,
     sidechain_resolver: Any = None,
+    track_out_lat: int = 0,
+    capture_pre_fader: bool = False,
 ) -> tuple[
     AudioBuffer,
     AudioBuffer,
@@ -418,23 +422,47 @@ def apply_track_channel_strip_helper(
         pan_r=track.pan_r,
     )
     if track.volume_automation is not None:
-        aligned = apply_volume_automation(aligned, track.volume_automation, tl)
-        if post_fader_unpanned is not None:
-            post_fader_unpanned = apply_volume_automation(
-                post_fader_unpanned, track.volume_automation, tl
+        if track_out_lat > 0:
+            vol_curve = shift_curve_right(
+                track.volume_automation.evaluate(tl, total, default=0.0), track_out_lat
             )
+            aligned = apply_gain_db_curve(aligned, vol_curve)
+            if post_fader_unpanned is not None:
+                post_fader_unpanned = apply_gain_db_curve(
+                    post_fader_unpanned, vol_curve
+                )
+        else:
+            aligned = apply_volume_automation(aligned, track.volume_automation, tl)
+            if post_fader_unpanned is not None:
+                post_fader_unpanned = apply_volume_automation(
+                    post_fader_unpanned, track.volume_automation, tl
+                )
     aligned, post_fader_unpanned = apply_legacy_automation_clips_helper(
-        session, track, node_name, aligned, post_fader_unpanned, tl, eff_track_law
+        session,
+        track,
+        node_name,
+        aligned,
+        post_fader_unpanned,
+        tl,
+        eff_track_law,
+        pdc_offset=track_out_lat,
     )
     mute_curve = param_curves.get(("track", node_name, "mute", None))
-    aligned = apply_mute_gate_helper(
-        aligned, track.mute_automation, mute_curve, tl, total
-    )
+    if track_out_lat > 0 and mute_curve is None and track.mute_automation is not None:
+        mute_curve = shift_curve_right(
+            track.mute_automation.evaluate(tl, total, default=0.0), track_out_lat
+        )
+        t_mute_lane = None
+    else:
+        t_mute_lane = track.mute_automation
+    aligned = apply_mute_gate_helper(aligned, t_mute_lane, mute_curve, tl, total)
     if post_fader_unpanned is not None:
         post_fader_unpanned = apply_mute_gate_helper(
-            post_fader_unpanned, track.mute_automation, mute_curve, tl, total
+            post_fader_unpanned, t_mute_lane, mute_curve, tl, total
         )
-    has_pre_fader_send = any(send.pre_fader for send in track_sends.values())
+    has_pre_fader_send = capture_pre_fader or any(
+        send.pre_fader for send in track_sends.values()
+    )
     aligned = aligned.pad_or_trim(total)
     pre_fader_aligned = pre_fader.pad_or_trim(total) if has_pre_fader_send else None
     if post_fader_unpanned is not None:
@@ -453,3 +481,110 @@ def apply_track_channel_strip_helper(
         )
     )
     return aligned, post_fx, pre_fx_buf, pre_fader_aligned, post_fader_unpanned
+
+
+def record_tap_capture_helper(
+    tap_capture: dict[str, dict[str, AudioBuffer]] | None,
+    track_name: str,
+    *,
+    pre_fx: AudioBuffer | None,
+    pre_fader: AudioBuffer | None,
+    post_fader: AudioBuffer,
+    internal_total: int,
+) -> None:
+    """Record pre_fx, pre_fader, and post_fader tap buffers for a track when requested."""
+    if tap_capture is None:
+        return
+    tap_capture[track_name] = {
+        "pre_fx": (
+            pre_fx if pre_fx is not None else AudioBuffer.silence(internal_total)
+        ),
+        "pre_fader": pre_fader if pre_fader is not None else post_fader,
+        "post_fader": post_fader,
+    }
+
+
+def finalize_tap_capture_helper(
+    tap_capture: dict[str, dict[str, AudioBuffer]] | None,
+    pdc_plan: dict[str, Any],
+    max_pdc: int,
+    total: int,
+) -> None:
+    """Trim captured track tap buffers (pre_fx, pre_fader, post_fader) to output length."""
+    if tap_capture is None:
+        return
+    from vibewhl.assembly._session_pdc import trim_latency_buffer
+
+    for tn, tdict in list(tap_capture.items()):
+        t_lat = pdc_plan["track_out_lat"].get(tn, 0) if max_pdc > 0 else 0
+        tap_capture[tn] = {
+            "pre_fx": trim_latency_buffer(tdict["pre_fx"], 0, total),
+            "pre_fader": trim_latency_buffer(tdict["pre_fader"], t_lat, total),
+            "post_fader": trim_latency_buffer(tdict["post_fader"], t_lat, total),
+        }
+
+
+def commit_bus_wave_node_helper(
+    *,
+    nn: str,
+    mode: str,
+    meta: tuple[Any, ...],
+    computed: dict[tuple[str, str], Any],
+    audible_buses: set[str] | None,
+    cache: Any,
+    rendered_buses: dict[str, AudioBuffer],
+    route_sends: Any,
+    pdc_plan: dict[str, Any],
+    max_pdc: int,
+    buses_to_master: set[str],
+    active_buses: set[str],
+    mix_raw_arr: np.ndarray,
+    bus_accum: dict[str, np.ndarray],
+    accum_inplace: Any,
+) -> None:
+    """Commit a computed or reused bus wave node into stems, sends, and downstream accumulators."""
+    from vibewhl.assembly._session_pdc import pdc_bus_delta, pdc_master_delta
+
+    bus, bus_sends = meta[1], meta[2]
+    b_is_audible = audible_buses is None or nn in audible_buses
+    if mode == "reused":
+        cb = meta[3]
+        b_buf = cb["buf"]
+        bus_pre_fader = cb["pre_fader"]
+        bus_post_fader_unpanned = cb["post_fader_unpanned"]
+        bus_pre_fx = cb.get("pre_fx")
+    else:
+        b_buf, bus_pre_fader, bus_post_fader_unpanned, bus_pre_fx = computed[
+            ("bus", nn)
+        ]
+        cache.mark_changed("bus", nn)
+    cache.record_bus(
+        nn,
+        buf=b_buf,
+        pre_fader=bus_pre_fader,
+        post_fader_unpanned=bus_post_fader_unpanned,
+        pre_fx=bus_pre_fx,
+    )
+    rendered_buses[nn] = b_buf
+    route_sends(
+        "bus",
+        nn,
+        bus_sends,
+        b_buf,
+        bus_pre_fader,
+        bus_post_fader_unpanned,
+        bus_pre_fx,
+        b_is_audible,
+    )
+    out_target = bus.output_bus
+    b_lat = pdc_plan["bus_out_lat"].get(nn, 0) if max_pdc else 0
+    if out_target is None or out_target == "master":
+        if nn in buses_to_master:
+            accum_inplace(mix_raw_arr, b_buf, pdc_master_delta(pdc_plan, b_lat))
+    elif out_target in active_buses and (
+        b_is_audible or (audible_buses is not None and out_target not in audible_buses)
+    ):
+        accum_inplace(
+            bus_accum[out_target], b_buf, pdc_bus_delta(pdc_plan, out_target, b_lat)
+        )
+        cache.cur_bus_contributors[out_target].add(("bus", nn))

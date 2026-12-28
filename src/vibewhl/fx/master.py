@@ -567,6 +567,7 @@ def _master_bus_with_true_peak(
                 and not bool(gp.get("mid_side", False))
                 and not bool(gp.get("auto_release", False))
                 and not bool(gp.get("auto_gain", False))
+                and float(gp.get("stereo_link", 1.0)) <= 1e-6
                 and float(gp.get("knee_db", 0.0)) == 0.0
                 and float(gp.get("makeup_db", 0.0)) == 0.0
                 and float(gp.get("sc_hpf_hz", 0.0)) == 0.0
@@ -654,7 +655,7 @@ def _master_bus_with_true_peak(
     _work_peak_dbfs = (
         20.0 * float(np.log10(_work_peak_lin)) if _work_peak_lin > 1e-12 else -240.0
     )
-    _low_peak_bypass_margin_db = 6.0
+    _low_peak_bypass_margin_db = 3.5
 
     use_coarse_clipper = (
         trailing_clipper is not None
@@ -1189,6 +1190,7 @@ class MasterPipeline:
     limiter_backend: Literal["brickwall", "maximizer"] = "brickwall"
     maximizer_character: Literal["transparent", "punchy", "modern"] = "transparent"
     delivery_preset: str | DeliveryPreset | None = None
+    gain_match: bool = False
 
     def _effective_targets(self) -> tuple[float, float, float]:
         t_lufs = float(self.target_lufs)
@@ -1215,6 +1217,7 @@ class MasterPipeline:
         master_bus_fn: Callable[..., AudioBuffer] | None = None,
         warning_stacklevel: int = 3,
         lufs_measure_samples: int | None = None,
+        gain_match: bool | None = None,
     ) -> tuple[AudioBuffer, float | None]:
         """Run the full mastering pipeline and return ``(audio, verified_8x_true_peak)``."""
         from vibewhl.fx.chain import FXChain
@@ -1294,11 +1297,32 @@ class MasterPipeline:
             post_modified = True
 
         if self.post_master_fx is not None:
-            work = self.post_master_fx.process(
-                work,
-                param_curves=post_fx_curves,
-                timeline=timeline,
-            ).pad_or_trim(total)
+            raw_lat = getattr(self.post_master_fx, "latency_samples", 0)
+            if callable(raw_lat):
+                raw_lat = raw_lat()
+            post_lat = max(0, int(raw_lat or 0))
+            if post_lat > 0:
+                padded_len = total + post_lat
+                work_in = work.pad_or_trim(padded_len)
+                processed = self.post_master_fx.process(
+                    work_in,
+                    param_curves=post_fx_curves,
+                    timeline=timeline,
+                ).pad_or_trim(padded_len)
+                trimmed = np.zeros((2, total), dtype=np.float32)
+                if post_lat < processed.num_samples:
+                    n_copy = min(processed.num_samples - post_lat, total)
+                    if n_copy > 0:
+                        trimmed[:, :n_copy] = processed.data[
+                            :, post_lat : post_lat + n_copy
+                        ]
+                work = AudioBuffer._from_trusted(trimmed)
+            else:
+                work = self.post_master_fx.process(
+                    work,
+                    param_curves=post_fx_curves,
+                    timeline=timeline,
+                ).pad_or_trim(total)
             post_modified = True
 
         if post_modified:
@@ -1384,6 +1408,18 @@ class MasterPipeline:
                 measure_true_peak_dbtp(work, oversample=8, quality="VHQ")
             )
 
+        eff_gain_match = (
+            bool(self.gain_match) if gain_match is None else bool(gain_match)
+        )
+        if eff_gain_match:
+            from vibewhl.fx._gain_match import apply_gain_match
+
+            work = apply_gain_match(buf, work)
+            if master_true_peak is not None and np.any(work.data != 0.0):
+                master_true_peak = float(
+                    measure_true_peak_dbtp(work, oversample=8, quality="VHQ")
+                )
+
         return work, master_true_peak
 
     def process(
@@ -1396,6 +1432,7 @@ class MasterPipeline:
         timeline: Timeline | None = None,
         master_bus_fn: Callable[..., AudioBuffer] | None = None,
         lufs_measure_samples: int | None = None,
+        gain_match: bool | None = None,
     ) -> AudioBuffer:
         """Run the full mastering pipeline and return the mastered :class:`AudioBuffer`."""
         mastered, _ = self.process_with_true_peak(
@@ -1406,6 +1443,7 @@ class MasterPipeline:
             timeline=timeline,
             master_bus_fn=master_bus_fn,
             lufs_measure_samples=lufs_measure_samples,
+            gain_match=gain_match,
         )
         return mastered
 

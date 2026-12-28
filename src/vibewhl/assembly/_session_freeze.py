@@ -271,22 +271,37 @@ class _SessionFreezeMixin(_SessionMixinHost):
             if other.is_frozen and other.frozen_audio is not None:
                 source_cache[tname] = other.frozen_audio.pad_or_trim(render_samples)
 
+        from vibewhl.assembly._session_pdc import (
+            fx_latency_samples,
+            trim_latency_buffer,
+        )
+
+        own_lat = (
+            fx_latency_samples(track.fx)
+            if (
+                mode == "pre_fader"
+                and bool(getattr(self, "delay_compensation", True))
+                and track.fx is not None
+            )
+            else 0
+        )
+        internal_samples = render_samples + own_lat
         param_curves, fx_curves = self._build_curves(
             tl,
-            render_samples,
+            internal_samples,
             source_cache=source_cache,
             target_nodes={("track", track.name)},
         )
         aligned = self._assemble_track_source(
             track,
             tl,
-            render_samples,
+            internal_samples,
             param_curves,
             total_beats=render_beats,
-        ).pad_or_trim(render_samples)
+        ).pad_or_trim(internal_samples)
 
         if mode == "source_only":
-            return aligned
+            return aligned.pad_or_trim(render_samples)
 
         trim_curve = param_curves.get(("track", track.name, "trim_db", None))
         if trim_curve is None:
@@ -302,10 +317,10 @@ class _SessionFreezeMixin(_SessionMixinHost):
             )
 
             sc_trigger = assemble_freeze_sidechain_trigger(
-                self, track.name, tl, render_samples
+                self, track.name, tl, internal_samples
             )
             sc_resolver = make_freeze_sidechain_resolver(
-                self, track.name, tl, render_samples
+                self, track.name, tl, internal_samples
             )
             aligned = track.fx.process(
                 aligned,
@@ -313,7 +328,10 @@ class _SessionFreezeMixin(_SessionMixinHost):
                 timeline=tl,
                 sidechain_trigger=sc_trigger,
                 sidechain_resolver=sc_resolver,
-            ).pad_or_trim(render_samples)
+            ).pad_or_trim(internal_samples)
+
+        if own_lat > 0:
+            aligned = trim_latency_buffer(aligned, own_lat, render_samples)
 
         if track.phase_invert:
             aligned = AudioBuffer(-aligned.data)

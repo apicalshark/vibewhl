@@ -1119,3 +1119,86 @@ def test_agent_guides_cover_all_cli_commands_subsystems_and_canonical_imports() 
     assert not dep_hits, "Deprecated preset_for_role imports in guides:\n" + "\n".join(
         dep_hits
     )
+
+
+def test_aquanode_integration_guide_examples_and_counts_match_runtime(
+    tmp_path: Path,
+) -> None:
+    """Every Python block in docs/aquanode-downspout-swtd-integration.md executes and counts match live catalogs."""
+    from vibewhl.assembly.catalog import midi_fx_catalog
+
+    guide_path = REPO_ROOT / "docs" / "aquanode-downspout-swtd-integration.md"
+    text = guide_path.read_text(encoding="utf-8")
+
+    # 1. Documented live catalog totals match runtime registries
+    inst_doc = _parse_int(
+        r"`instrument_catalog\(\)`\s*\|\s*\*\*(\d+)\*\*", text, "instrument_catalog()"
+    )
+    fx_doc = _parse_int(
+        r"`effect_catalog\(\)`\s*\|\s*\*\*(\d+)\*\*", text, "effect_catalog()"
+    )
+    stage_doc = _parse_int(
+        r"Across\s+(\d+)\s+`FX_STAGE_REGISTRY`\s+stages", text, "FX_STAGE_REGISTRY"
+    )
+    midi_doc = _parse_int(
+        r"`midi_fx_catalog\(\)`\s*\|\s*\*\*(\d+)\*\*", text, "midi_fx_catalog()"
+    )
+    assert inst_doc == len(instrument_catalog())
+    assert fx_doc == len(effect_catalog())
+    assert stage_doc == len(FX_STAGE_REGISTRY)
+    assert midi_doc == len(midi_fx_catalog())
+
+    # 2. All Python code examples execute cleanly offline
+    blocks = re.findall(r"```python\n(.*?)```", text, flags=re.DOTALL)
+    assert len(blocks) >= 3, f"Expected >= 3 Python blocks in {guide_path.name}"
+    for idx, block in enumerate(blocks, start=1):
+        script_path = tmp_path / f"aquanode_block_{idx}.py"
+        script_path.write_text(block, encoding="utf-8")
+        runpy.run_path(str(script_path), run_name="__main__")
+
+
+def test_subsystem_catalog_modules_and_symbols_resolve() -> None:
+    """Every subsystem_catalog() entry points to real importable modules and live symbols."""
+    catalog = subsystem_catalog()
+    assert len(catalog) >= 40
+    broken: list[str] = []
+    for key, entry in sorted(catalog.items()):
+        for sym in entry.get("symbols") or []:
+            if not isinstance(sym, str):
+                continue
+            parts = sym.split(".")
+            # Find the longest importable module prefix
+            mod = None
+            attr_parts: list[str] = []
+            for split_idx in range(len(parts) - 1, 0, -1):
+                candidate = ".".join(parts[:split_idx])
+                try:
+                    mod = importlib.import_module(candidate)
+                except ImportError:
+                    mod = None
+                else:
+                    attr_parts = parts[split_idx:]
+                    break
+            if mod is None:
+                broken.append(f"{key}: could not import module for {sym!r}")
+                continue
+            obj: object = mod
+            for attr in attr_parts:
+                if not hasattr(obj, attr):
+                    broken.append(f"{key}: missing attribute {attr!r} in {sym!r}")
+                    break
+                obj = getattr(obj, attr)
+    assert not broken, "Broken subsystem_catalog() entries:\n" + "\n".join(broken)
+
+
+def test_readme_session_method_references_exist() -> None:
+    """Every `Session.<method>` reference in README.md exists on live vibewhl.Session."""
+    readme = README_PATH.read_text(encoding="utf-8")
+    missing: list[str] = []
+    for match in re.finditer(
+        r"`Session\.([a-zA-Z_][a-zA-Z0-9_]*)(?:\([^`]*\))?`", readme
+    ):
+        method_name = match.group(1)
+        if not hasattr(vibewhl.Session, method_name):
+            missing.append(f"Session.{method_name}")
+    assert not missing, f"Broken Session method references in README.md: {missing}"

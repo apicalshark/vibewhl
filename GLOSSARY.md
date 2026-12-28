@@ -388,4 +388,49 @@ _Avoid_: Raw RPP text hack, unparsed REAPER dump
 Bidirectional subtitle, marker, and section cue sheet import/export (`TimelineCue`, `export_timeline_cues`, `import_timeline_cues`, `apply_cues_to_lanes` in `vibewhl.core.timeline_interchange`) mapping cues onto **Session** marker and section lanes.
 _Avoid_: Raw SRT parser hack, ad-hoc cue list
 
+**OpenTimelineIO (OTIO) Interchange**:
+Pure-Python bidirectional `.otio` timeline import/export (`export_otio`, `import_otio` in `vibewhl.assembly.otio`) bridging **Sessions** with editorial video/audio timelines.
+_Avoid_: Raw OTIO JSON hack
+
+**Session Players**:
+Arrangement-aware accompaniment engines (`BassPlayer`, `KeyboardPlayer`, `GuitarPlayer`, `DrummerPlayer`, `ArrangementContext` in `vibewhl.core.session_players`) synthesizing groove-locked parts from **Section** and **ChordLane** structures.
+_Avoid_: Hardcoded loop generator
+
+**Audio Pitch Map**:
+Non-destructive note-level audio pitch, timing, and formant editing (`AudioPitchMap`, `PitchNote` in `vibewhl.core.pitch_map`) supporting selective pitch correction and rhythmic micro-alignment.
+_Avoid_: Destructive autotune pass
+
+**IR Capture & Deconvolution**:
+Logarithmic sine-sweep generation and impulse-response deconvolution (`generate_log_sine_sweep`, `deconvolve_ir` in `vibewhl.core.ir_capture`) for capturing room and hardware spaces into convolution IRs.
+_Avoid_: Raw sweep hack
+
+**Groove Pool**:
+Session-level shared groove library (`GroovePool`, `Session.add_groove`, `Session.quantize_track_to_groove` in `vibewhl.assembly._session_groove`) enabling non-destructive timing/velocity quantization across tracks.
+_Avoid_: Copy-pasted timing offsets
+
+**Pre-Flight Mix Check**:
+Unified pre-render diagnostic audit (`PreflightMixReport`, `Session.preflight_check`, `measure_mono_sum_loss` in `vibewhl.assembly._session_preflight` and `vibewhl.core.analysis`) combining session validation, hygiene warnings, broadband/per-band mono-sum level loss, loudness, true-peak, and stereo correlation checks.
+_Avoid_: Ad-hoc render checklist
+
+**Dialogue Post-Processing**:
+Multitrack Dugan-style loudness-balanced automixing (`dialogue_automix` in `vibewhl.fx.dialogue_automix`) paired with synchronized multitrack ripple pause tightening (`tighten_multitrack_pauses` in `vibewhl.core.dialogue`).
+_Avoid_: Destructive silence strip
+
+**PRO Music Cue Sheet**:
+Broadcast/film ASCAP/BMI RapidCue CSV and JSON cue sheet model and exporter (`ProCueSheet`, `ProCueEntry`, `CueCredit`, `PRO_USAGE_CODES`, `Session.export_pro_cue_sheet` in `vibewhl.core.pro_cue_sheet`) with SMPTE timecodes and IPI/CAE + ownership split validation.
+_Avoid_: Ad-hoc CSV cue dump
+
+**Render Matrix**:
+Persisted **Mix Variant** and region-by-variant render matrix specification (`Session.add_mix_variant`, `Session.set_render_matrix`, `Session.render_matrix_batch` in `vibewhl.assembly._session_render_matrix`) with DAWproject sidecar v5 round-tripping and CLI `--variants`/`--render-matrix` support.
+_Avoid_: Manual render loop
+
+**Batch Audio Processor**:
+Multi-file offline audio processing pipeline (`batch_process_audio`, `BatchProcessReport` in `vibewhl.assembly.batch_processor` and `vibewhl batch-process`) supporting directories/globs, FX chains, loudness targeting, format conversion, wildcard naming, and dry-run/overwrite guards.
+_Avoid_: Shell ffmpeg loop
+
+**Video Audio Extract & Mux**:
+Opt-in (`*, allow_ffmpeg: bool = False`) MP4/MOV video metadata probing, audio stream selection/extraction, and stream-copy video muxing (`probe_video_metadata`, `extract_audio_from_video`, `mux_audio_into_video` in `vibewhl.core.video`).
+_Avoid_: Implicit ffmpeg subprocess call
+
+
 

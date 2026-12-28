@@ -257,8 +257,30 @@ def render_loudness_svg(
     """Render a momentary loudness curve SVG (optionally saving to ``out_path``)."""
     validate_audio_buffer(buf, parameter="buf")
     w, h = _validate_dims(width, height)
-    if db_max <= db_min:
-        raise ParameterValidationError("db_max must be > db_min", parameter="db_max")
+    if not math.isfinite(float(window_s)) or float(window_s) <= 0.0:
+        raise ParameterValidationError(
+            f"window_s must be finite and > 0, got {window_s}",
+            parameter="window_s",
+            value=window_s,
+        )
+    if not math.isfinite(float(hop_s)) or float(hop_s) <= 0.0:
+        raise ParameterValidationError(
+            f"hop_s must be finite and > 0, got {hop_s}",
+            parameter="hop_s",
+            value=hop_s,
+        )
+    if not math.isfinite(float(db_min)):
+        raise ParameterValidationError(
+            f"db_min must be finite, got {db_min}",
+            parameter="db_min",
+            value=db_min,
+        )
+    if not math.isfinite(float(db_max)) or float(db_max) <= float(db_min):
+        raise ParameterValidationError(
+            f"db_max must be finite and > db_min ({db_min}), got {db_max}",
+            parameter="db_max",
+            value=db_max,
+        )
 
     win_n = max(64, round(float(window_s) * SAMPLE_RATE))
     hop_n = max(32, round(float(hop_s) * SAMPLE_RATE))

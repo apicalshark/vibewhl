@@ -219,6 +219,7 @@ def _apply_liquid_lowpass(
             lambda s: (np.tanh(s * drv) * inv_t).astype(np.float32),
             oversample=4,
             sample_rate=SAMPLE_RATE,
+            quality="MQ",
             frames_first=True,
             chunk_size=65536,
         ).astype(np.float64)
@@ -598,6 +599,7 @@ class _AquanodeBaseSynth(ExpressiveInstrumentMixin):
     _default_release_s: float = 0.35
     _source_ref: str | None = None
     _source_refs: list[str] | None = None
+    _thread_safe: bool = True
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -2186,10 +2188,46 @@ class FM12Synth(_AquanodeBaseSynth):
         carriers = [i for i in range(12) if not np.any(self.mod_matrix[:, i] > 0)]
         if not carriers:
             carriers = [0, 2, 4, 6]
+        carrier_set = set(carriers)
+
+        # Precompute active operators reachable from carriers via non-zero modulation edges
+        active_ops_set: set[int] = set(carriers)
+        for op in range(12):
+            if op in active_ops_set:
+                for src in range(op + 1, 12):
+                    if abs(float(self.mod_matrix[op, src])) > 1e-6:
+                        active_ops_set.add(src)
+        # Iterate once more in case of multi-hop chains (op -> mid -> src)
+        changed = True
+        while changed:
+            changed = False
+            for op in list(active_ops_set):
+                for src in range(op + 1, 12):
+                    if (
+                        src not in active_ops_set
+                        and abs(float(self.mod_matrix[op, src])) > 1e-6
+                    ):
+                        active_ops_set.add(src)
+                        changed = True
+        active_ops = sorted(active_ops_set, reverse=True)
+        op_sources: dict[int, list[tuple[int, float]]] = {
+            op: [
+                (src, float(self.mod_matrix[op, src]))
+                for src in range(op + 1, 12)
+                if abs(float(self.mod_matrix[op, src])) > 1e-6
+            ]
+            for op in active_ops
+        }
+        is_sine = self.waveform.lower() == "sine"
+        carrier_norm = np.float32(1.0 / max(1.0, math.sqrt(float(len(carriers)))))
 
         cc_cache = (
             ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
         )
+        nyq = 0.45 * float(SAMPLE_RATE)
+        max_ratio = float(np.max(self.ratios))
+        # Bus-level 4x stereo accumulation avoids per-voice soxr setup/teardown overhead
+        out_os: np.ndarray | None = None
         for note in notes:
             start_idx, gate_samp = note_gate_samples(
                 note,
@@ -2207,7 +2245,6 @@ class FM12Synth(_AquanodeBaseSynth):
 
             hz = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
             vel = float(np.clip(note.velocity, 1, 127)) / 127.0
-            t = np.arange(voice_n, dtype=np.float64) / float(SAMPLE_RATE)
             env_c = _adsr(
                 voice_n,
                 gate_samp,
@@ -2215,7 +2252,7 @@ class FM12Synth(_AquanodeBaseSynth):
                 self.decay_s,
                 self.sustain,
                 self.release_s,
-            ).astype(np.float64)
+            ).astype(np.float32, copy=False)
             env_m = _adsr(
                 voice_n,
                 gate_samp,
@@ -2223,27 +2260,84 @@ class FM12Synth(_AquanodeBaseSynth):
                 self.decay_s * 0.7,
                 self.sustain * 0.55,
                 self.release_s * 0.7,
-            ).astype(np.float64)
+            ).astype(np.float32, copy=False)
 
-            op_sigs = np.zeros((12, voice_n), dtype=np.float64)
-            # Evaluate from OP12 (11) down to OP1 (0) so higher-indexed modulators feed lower carriers
-            for op in range(11, -1, -1):
-                mod = np.zeros(voice_n, dtype=np.float64)
-                for src in range(op + 1, 12):
-                    w = self.mod_matrix[op, src]
-                    if abs(w) > 1e-6:
-                        mod += w * op_sigs[src]
-                phase = 2.0 * np.pi * (hz * self.ratios[op]) * t + self.fm_index * mod
-                sig = _osc_wave(phase, self.waveform)
-                op_sigs[op] = sig * (env_c if op in carriers else env_m)
+            use_os = voice_n >= 16 and (
+                hz * max_ratio > 0.10 * float(SAMPLE_RATE) or self.fm_index > 0.4
+            )
+            os_factor = 4 if use_os else 1
+            n_os = voice_n * os_factor
+            sr_os = float(SAMPLE_RATE * os_factor)
+            t_os = np.arange(n_os, dtype=np.float32) * np.float32(1.0 / sr_os)
+            if os_factor > 1:
+                env_c_os = np.repeat(env_c, os_factor)
+                env_m_os = np.repeat(env_m, os_factor)
+            else:
+                env_c_os = env_c
+                env_m_os = env_m
 
-            mix = np.sum(op_sigs[carriers], axis=0) / max(
-                1.0, math.sqrt(float(len(carriers)))
+            op_sigs: dict[int, np.ndarray] = {}
+            for op in active_ops:
+                op_hz = hz * float(self.ratios[op])
+                if op_hz >= nyq:
+                    continue
+                srcs = op_sources[op]
+                phase = t_os * np.float32(2.0 * math.pi * op_hz)
+                if srcs:
+                    mod = np.zeros(n_os, dtype=np.float32)
+                    max_mod_hz = 0.0
+                    for src, w in srcs:
+                        src_sig = op_sigs.get(src)
+                        if src_sig is not None:
+                            mod += np.float32(w) * src_sig
+                            max_mod_hz = max(max_mod_hz, hz * float(self.ratios[src]))
+                    eff_idx = float(self.fm_index)
+                    if eff_idx > 1e-6 and max_mod_hz > 1e-6:
+                        bw = op_hz + (eff_idx + 1.0) * max_mod_hz
+                        if bw > nyq:
+                            avail = max(0.0, nyq - op_hz)
+                            eff_idx = min(eff_idx, max(0.0, avail / max_mod_hz - 0.5))
+                    if eff_idx > 1e-6:
+                        phase += np.float32(eff_idx) * mod
+                if is_sine:
+                    sig = np.sin(phase, out=phase)
+                else:
+                    sig = _osc_wave(phase, self.waveform).astype(np.float32, copy=False)
+                sig *= env_c_os if op in carrier_set else env_m_os
+                op_sigs[op] = sig
+
+            mix_os = np.zeros(n_os, dtype=np.float32)
+            for c_op in carriers:
+                c_sig = op_sigs.get(c_op)
+                if c_sig is not None:
+                    mix_os += c_sig
+            scale = np.float32(
+                float(carrier_norm) * self.output_gain * (0.4 + 0.6 * vel) * 0.26
             )
-            voice = (mix * self.output_gain * (0.4 + 0.6 * vel) * 0.26).astype(
-                np.float32
+            mix_os *= scale
+            if os_factor > 1:
+                if out_os is None:
+                    out_os = np.zeros((2, total_samples * 4), dtype=np.float32)
+                gl, gr = _pan_gains(float(note.pan))
+                s0_os = start_idx * 4
+                e0_os = min(out_os.shape[1], s0_os + n_os)
+                seg_os = mix_os[: e0_os - s0_os]
+                out_os[0, s0_os:e0_os] += seg_os * np.float32(gl)
+                out_os[1, s0_os:e0_os] += seg_os * np.float32(gr)
+            else:
+                _mix_voice(out, mix_os, start_idx, pan=float(note.pan))
+
+        if out_os is not None:
+            import soxr
+
+            down = soxr.resample(
+                np.ascontiguousarray(out_os.T, dtype=np.float32),
+                float(SAMPLE_RATE * 4),
+                float(SAMPLE_RATE),
+                quality="MQ",
             )
-            _mix_voice(out, voice, start_idx, pan=float(note.pan))
+            m_dn = min(total_samples, down.shape[0])
+            out[:, :m_dn] += down[:m_dn].T
 
         if self.chorus_mix > 1e-4:
             out = _apply_stereo_chorus(

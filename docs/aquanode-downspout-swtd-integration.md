@@ -6,9 +6,9 @@ This document provides the complete 1:1 coverage matrix, license provenance, exp
 
 | Catalog | Count | Notes |
 | :--- | :---: | :--- |
-| `instrument_catalog()` | **190** | Zero Faust JIT on catalog enumeration |
-| `effect_catalog()` | **297** | Across 117 `FX_STAGE_REGISTRY` stages + Aquanode, Downspout & SWTD FX suites |
-| `midi_fx_catalog()` | **58** | Native + Aquanode (8) + Downspout (27) + SWTD `T0X1C` (1) |
+| `instrument_catalog()` | **191** | Zero Faust JIT on catalog enumeration |
+| `effect_catalog()` | **299** | Across 280 `FX_STAGE_REGISTRY` stages + Aquanode, Downspout & SWTD FX suites |
+| `midi_fx_catalog()` | **59** | Native + Aquanode (8) + Downspout (27) + SWTD `T0X1C` (1) |
 
 ---
 
@@ -90,44 +90,47 @@ This document provides the complete 1:1 coverage matrix, license provenance, exp
 
 ### Aquanode Soundscapes & Modular Patch
 ```python
-from vibewhl.core import AquanodeModularPatch, SkewLFO
-from vibewhl.instruments import DX7Synth, load_dx7_bank
+from vibewhl.core import AquanodeModularPatch, NoteEvent, SkewLFO, Timeline
+from vibewhl.instruments import DX7Synth
 from vibewhl.fx import ShimmerReverb
 
 # Clean-room DX7 synth + ShimmerReverb
-synth = DX7Synth(patch="electric_piano")
-buf = synth.render_note(pitch=60, duration_beats=2.0, bpm=120.0)
+synth = DX7Synth(patch="aquatic_epiano")
+buf = synth.render(
+    [NoteEvent(pitch=60, start_beat=0.0, duration_beats=2.0, velocity=100)],
+    timeline=Timeline(bpm=120.0),
+)
 wet = ShimmerReverb(decay_s=3.5, shimmer_amount=0.45)(buf)
 
 # Modular CV graph
 patch = AquanodeModularPatch()
 lfo = SkewLFO(rate_hz=1.2, shape="triangle")
-patch.add_node("lfo", lambda _ins, n: lfo.generate(n), output_kind="cv")
+patch.add_node("lfo", lambda _ins, n: lfo.generate(n), signal_kind="cv")
 ```
 
 ### Danja Downspout MIDI, Synths & FX
 ```python
-from vibewhl.core import MidiFXChain, NoteEvent
+from vibewhl.core import MidiFXChain, NoteEvent, Timeline
 from vibewhl.instruments import BubblesSynth
 from vibewhl.fx import HeavyverbFX, ScopeAnalyzer
 
-notes = MidiFXChain(seed=42).arpgen(pattern="up_down").cadence().process(
+notes, _cc, _pb = MidiFXChain(seed=42).arpgen(pattern="up_down").cadence().process(
     [NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100)]
 )
-buf = BubblesSynth(mode="stream").render(notes, bpm=120.0)
-wet = HeavyverbFX(decay=0.75, mix=0.4)(buf)
+buf = BubblesSynth(mode="stream").render(notes, timeline=Timeline(bpm=120.0))
+wet = HeavyverbFX(decay_s=4.5, mix=0.4)(buf)
 report = ScopeAnalyzer().analyze(wet)
 ```
 
 ### SWTD Audio Synths, FX, `T0X1C` & `V0LT`
 ```python
-from vibewhl.core import MidiFXChain, T0x1cSequencer, V0ltControl
-from vibewhl.instruments import Problem6Synth, DichtDrumSynth
-from vibewhl.fx import TimezoneFX, DreckschleuderFX, Pump3FX, EndstationFX
+from vibewhl.core import T0x1cSequencer, Timeline, V0ltControl
+from vibewhl.instruments import Problem6Synth
+from vibewhl.fx import EndstationFX, Pump3FX, TimezoneFX
 
 # T0X1C generative chord progression -> Problem6Synth -> TimezoneFX -> Pump3FX -> EndstationFX
 notes = T0x1cSequencer(mode="chord", progression="i_vi_iv_v", bars=2, seed=7).generate()
-pad = Problem6Synth().render(notes, bpm=124.0)
+pad = Problem6Synth().render(notes, timeline=Timeline(bpm=124.0))
 pad = TimezoneFX(era="sternstaub", x_amount=0.45)(pad)
 pad = Pump3FX(shape="pump", depth=0.75, bpm=124.0)(pad)
 master = EndstationFX(preset="streaming")(pad)

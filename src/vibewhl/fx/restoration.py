@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import Any, Literal
 
@@ -981,6 +982,47 @@ def spectral_repair(
     return _soft_ceiling(out)
 
 
+def _phase_rot_best_peak_kernel(
+    re: np.ndarray,
+    im: np.ndarray,
+    cos_vals: np.ndarray,
+    sin_vals: np.ndarray,
+) -> np.ndarray:
+    """Compute exact peak |re * cos(t) - im * sin(t)| for each angle without allocations."""
+    n_ang = cos_vals.shape[0]
+    n_pts = re.shape[0]
+    peaks = np.zeros(n_ang, dtype=np.float32)
+    for a in range(n_ang):
+        c = cos_vals[a]
+        s = sin_vals[a]
+        pk = np.float32(0.0)
+        for i in range(n_pts):
+            v = re[i] * c - im[i] * s
+            av = -v if v < np.float32(0.0) else v
+            pk = max(pk, av)
+        peaks[a] = pk
+    return peaks
+
+
+def _hilbert_imag_f32(dry_f32: np.ndarray) -> np.ndarray:
+    """Compute float32 Hilbert quadrature component using next_fast_len padded complex64 FFT."""
+    from scipy import fft as sp_fft
+
+    n = dry_f32.shape[1]
+    n_fft = int(sp_fft.next_fast_len(n))
+    spec = sp_fft.rfft(dry_f32, n=n_fft, axis=1)
+    # Imaginary part of analytic signal corresponds to multiplying positive freqs by -j
+    # (DC and Nyquist bins are zeroed in the quadrature component).
+    spec[:, 0] = 0.0
+    if n_fft % 2 == 0:
+        spec[:, -1] = 0.0
+        spec[:, 1:-1] *= np.complex64(-1j)
+    else:
+        spec[:, 1:] *= np.complex64(-1j)
+    im = sp_fft.irfft(spec, n=n_fft, axis=1, overwrite_x=True)
+    return np.ascontiguousarray(im[:, :n], dtype=np.float32)
+
+
 def phase_rotation(
     buf: AudioBuffer,
     *,
@@ -1009,37 +1051,69 @@ def phase_rotation(
     if m <= 0.0:
         return AudioBuffer(buf.data.copy())
 
-    dry = buf.data.astype(np.float64)
-    if float(np.sqrt(np.mean(dry**2))) <= 1e-12:
+    dry = np.ascontiguousarray(buf.data, dtype=np.float32)
+    if float(np.sqrt(np.mean(dry.astype(np.float64) ** 2))) <= 1e-12:
         return AudioBuffer(buf.data.copy())
 
-    # Compute analytic signal per channel via Hilbert transform (exact unit-magnitude allpass)
-    analytic = signal.hilbert(dry, axis=1)
+    # Compute quadrature (Hilbert imaginary) component in float32 with next_fast_len padding
+    im = _hilbert_imag_f32(dry)
 
     if mode == "static":
-        theta = np.deg2rad(ang_deg)
-        wet = np.real(analytic * np.exp(1j * theta))
+        theta = float(np.deg2rad(ang_deg))
+        c = np.float32(math.cos(theta))
+        s = np.float32(math.sin(theta))
+        wet = dry * c - im * s
     else:
-        # Coarse-to-fine search minimizing peak amplitude across stereo pair
-        # (shared angle preserves stereo phase coherence).
-        coarse_angles = np.linspace(0.0, np.pi, 36, endpoint=False)
-        best_theta = 0.0
-        best_peak = float(np.max(np.abs(dry)))
-        for theta in coarse_angles:
-            cand = np.real(analytic * np.exp(1j * theta))
-            pk = float(np.max(np.abs(cand)))
-            if pk < best_peak:
-                best_peak = pk
-                best_theta = float(theta)
-        # Fine search ±5 degrees around best_theta
-        fine_step = np.pi / 36.0
-        for theta in np.linspace(best_theta - fine_step, best_theta + fine_step, 17):
-            cand = np.real(analytic * np.exp(1j * theta))
-            pk = float(np.max(np.abs(cand)))
-            if pk < best_peak:
-                best_peak = pk
-                best_theta = float(theta)
-        wet = np.real(analytic * np.exp(1j * best_theta))
+        from vibewhl.core._denormal import _get_jit_kernel
 
-    out = dry * (1.0 - m) + wet * m
+        # Envelope pre-filter: |re*cos(t) - im*sin(t)| <= sqrt(re^2 + im^2), so samples
+        # with envelope <= 0.5 * init_peak cannot be the peak unless peak drops > 6 dB.
+        re_flat = dry.ravel()
+        im_flat = im.ravel()
+        init_peak = max(float(np.max(re_flat)), float(-np.min(re_flat)))
+        thresh_sq = np.float32((0.5 * init_peak) ** 2)
+        env_sq = re_flat * re_flat + im_flat * im_flat
+        mask = env_sq > thresh_sq
+        cand_re = np.ascontiguousarray(re_flat[mask], dtype=np.float32)
+        cand_im = np.ascontiguousarray(im_flat[mask], dtype=np.float32)
+        if cand_re.size == 0:
+            cand_re = re_flat
+            cand_im = im_flat
+
+        kernel = _get_jit_kernel(_phase_rot_best_peak_kernel)
+        coarse_angles = np.linspace(0.0, math.pi, 36, endpoint=False, dtype=np.float64)
+        c_coarse = np.cos(coarse_angles).astype(np.float32)
+        s_coarse = np.sin(coarse_angles).astype(np.float32)
+        coarse_peaks = np.asarray(
+            kernel(cand_re, cand_im, c_coarse, s_coarse), dtype=np.float32
+        )
+        best_idx = int(np.argmin(coarse_peaks))
+        best_peak = float(coarse_peaks[best_idx])
+        best_theta = float(coarse_angles[best_idx])
+        if init_peak <= best_peak:
+            best_peak = init_peak
+            best_theta = 0.0
+
+        # Fine search ±5 degrees around best_theta
+        fine_step = math.pi / 36.0
+        fine_angles = np.linspace(
+            best_theta - fine_step, best_theta + fine_step, 17, dtype=np.float64
+        )
+        c_fine = np.cos(fine_angles).astype(np.float32)
+        s_fine = np.sin(fine_angles).astype(np.float32)
+        fine_peaks = np.asarray(
+            kernel(cand_re, cand_im, c_fine, s_fine), dtype=np.float32
+        )
+        f_idx = int(np.argmin(fine_peaks))
+        if float(fine_peaks[f_idx]) < best_peak:
+            best_theta = float(fine_angles[f_idx])
+
+        c_opt = np.float32(math.cos(best_theta))
+        s_opt = np.float32(math.sin(best_theta))
+        wet = dry * c_opt - im * s_opt
+
+    if m >= 1.0 - 1e-6:
+        out = wet
+    else:
+        out = np.float32(1.0 - m) * dry + np.float32(m) * wet
     return _soft_ceiling(out)

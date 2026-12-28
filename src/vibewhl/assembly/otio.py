@@ -143,6 +143,38 @@ def export_otio(
         ]
         clips_sorted.sort(key=lambda pair: pair[0])
 
+        track_audio = track.audio
+        if (
+            not clips_sorted
+            and isinstance(track_audio, AudioBuffer)
+            and track_audio.num_samples > 0
+        ):
+            dur_s = float(track_audio.num_samples) / float(SAMPLE_RATE)
+            items.append(
+                {
+                    "OTIO_SCHEMA": "Clip.2",
+                    "name": tname,
+                    "media_reference": {
+                        "OTIO_SCHEMA": "MissingReference.1",
+                        "name": tname,
+                        "metadata": {},
+                    },
+                    "source_range": {
+                        "OTIO_SCHEMA": "TimeRange.1",
+                        "start_time": _rational_time(0.0, fps),
+                        "duration": _rational_time(dur_s, fps),
+                    },
+                    "markers": [],
+                    "metadata": {"vibewhl": {"clip_type": "track_audio"}},
+                }
+            )
+            cursor_s = dur_s
+            report.add_approximated(
+                "track_audio",
+                tname,
+                "In-memory Track.audio has no external file path; exported as MissingReference.1.",
+            )
+
         for start_beat, clip in clips_sorted:
             start_s = max(0.0, float(tl.beats_to_seconds(start_beat)))
             if start_s > cursor_s + 1e-6:
@@ -162,12 +194,22 @@ def export_otio(
                 cursor_s = start_s
 
             if isinstance(clip, AudioClip):
+                trim_start_s = max(
+                    0.0, float(getattr(clip, "trim_start_sec", 0.0) or 0.0)
+                )
+                trim_end_raw = getattr(clip, "trim_end_sec", None)
                 if isinstance(clip.source, AudioBuffer):
-                    dur_s = float(clip.source.num_samples) / float(SAMPLE_RATE)
+                    avail_dur_s = float(clip.source.num_samples) / float(SAMPLE_RATE)
                     clip_label = tname
                 else:
                     src_p = Path(clip.source)
                     clip_label = src_p.stem or tname
+                    avail_dur_s = 0.0
+                if trim_end_raw is not None:
+                    dur_s = max(0.0, float(trim_end_raw) - trim_start_s)
+                elif avail_dur_s > 0.0:
+                    dur_s = max(0.0, avail_dur_s - trim_start_s)
+                else:
                     dur_s = 0.0
                 if clip.length_beats is not None:
                     dur_s = max(
@@ -185,7 +227,12 @@ def export_otio(
                         "available_range": {
                             "OTIO_SCHEMA": "TimeRange.1",
                             "start_time": _rational_time(0.0, fps),
-                            "duration": _rational_time(dur_s, fps),
+                            "duration": _rational_time(
+                                avail_dur_s
+                                if avail_dur_s > 0.0
+                                else (trim_start_s + dur_s),
+                                fps,
+                            ),
                         },
                         "metadata": {},
                     }
@@ -200,6 +247,15 @@ def export_otio(
                         f"{tname}:{clip_label}",
                         "In-memory AudioClip has no source_path; exported as MissingReference.1.",
                     )
+                if bool(getattr(clip, "phase_invert", False)):
+                    report.add_dropped(
+                        "clips",
+                        f"{tname}:{clip_label}.phase_invert",
+                        "Per-clip phase_invert is not supported natively in OpenTimelineIO.",
+                    )
+                vw_clip_meta: dict[str, Any] = {"clip_type": "audio"}
+                if bool(getattr(clip, "phase_invert", False)):
+                    vw_clip_meta["phase_invert"] = True
                 items.append(
                     {
                         "OTIO_SCHEMA": "Clip.2",
@@ -208,13 +264,13 @@ def export_otio(
                         "source_range": {
                             "OTIO_SCHEMA": "TimeRange.1",
                             "start_time": _rational_time(
-                                float(clip.trim_start_sec),
+                                trim_start_s,
                                 fps,
                             ),
                             "duration": _rational_time(dur_s, fps),
                         },
                         "markers": [],
-                        "metadata": {"vibewhl": {"clip_type": "audio"}},
+                        "metadata": {"vibewhl": vw_clip_meta},
                     }
                 )
                 cursor_s = max(cursor_s, start_s + dur_s)
@@ -254,6 +310,46 @@ def export_otio(
                     f"{tname}:{getattr(clip, 'name', '') or 'pattern'}",
                     "MIDI PatternClip exported as OTIO Clip with MissingReference.1.",
                 )
+            else:
+                report.add_dropped(
+                    "clip",
+                    f"{tname}:{type(clip).__name__}",
+                    f"Clip type {type(clip).__name__} is not representable in OTIO.",
+                )
+
+        # ADR 0025: record track-level features omitted by OTIO
+        if track.fx is not None and bool(getattr(track.fx, "stages", None)):
+            report.add_dropped(
+                "effects",
+                f"{tname}.fx",
+                "Track insert FX chain is not representable in OTIO.",
+            )
+        if getattr(track, "sends", None):
+            report.add_dropped(
+                "sends",
+                f"{tname}.sends",
+                "Track sends are not representable in OTIO.",
+            )
+        if any(
+            getattr(track, attr, None) is not None
+            for attr in (
+                "volume_automation",
+                "pan_automation",
+                "width_automation",
+                "mute_automation",
+            )
+        ):
+            report.add_dropped(
+                "automation",
+                f"{tname}.automation",
+                "Track automation lanes are not representable in OTIO.",
+            )
+        if getattr(track, "modulations", None):
+            report.add_dropped(
+                "modulation",
+                f"{tname}.modulations",
+                "Track modulation routes are not representable in OTIO.",
+            )
 
         track_children.append(
             {
@@ -303,9 +399,55 @@ def export_otio(
             f"marker:{cue.label or 'unnamed'}@{cue.start_seconds:.3f}s"
         )
 
+    # ADR 0025: record session-level features omitted by OTIO
+    if getattr(session, "buses", None):
+        report.add_dropped(
+            "buses",
+            "session.buses",
+            f"Session buses ({len(session.buses)}) are not representable in OTIO.",
+        )
+    if getattr(session, "sidechains", None):
+        report.add_dropped(
+            "sidechains",
+            "session.sidechains",
+            f"Session sidechains ({len(session.sidechains)}) are not representable in OTIO.",
+        )
+    if getattr(session, "modulations", None) or getattr(session, "modulators", None):
+        report.add_dropped(
+            "modulation",
+            "session.modulations",
+            "Session modulators/modulations are not representable in OTIO.",
+        )
+    if getattr(session, "vca_groups", None):
+        report.add_dropped(
+            "mixer",
+            "session.vca_groups",
+            f"Session VCA groups ({len(session.vca_groups)}) are not representable in OTIO.",
+        )
+    if getattr(session, "link_groups", None):
+        report.add_dropped(
+            "mixer",
+            "session.link_groups",
+            f"Session link groups ({len(session.link_groups)}) are not representable in OTIO.",
+        )
+    if getattr(session, "folders", None):
+        report.add_dropped(
+            "folders",
+            "session.folders",
+            f"Session folders ({len(session.folders)}) are not representable in OTIO.",
+        )
+    if session.master_fx is not None and bool(
+        getattr(session.master_fx, "stages", None)
+    ):
+        report.add_dropped(
+            "effects",
+            "session.master_fx",
+            "Session master_fx chain is not representable in OTIO.",
+        )
+
     doc = {
         "OTIO_SCHEMA": "Timeline.1",
-        "name": getattr(session, "name", "vibewhl") or "vibewhl",
+        "name": getattr(session, "title", None) or "vibewhl",
         "global_start_time": _rational_time(0.0, fps),
         "tracks": {
             "OTIO_SCHEMA": "Stack.1",
@@ -318,6 +460,7 @@ def export_otio(
             "vibewhl": {
                 "bpm": float(session.bpm),
                 "bars": float(session.bars),
+                "beats_per_bar": int(getattr(session, "beats_per_bar", 4) or 4),
                 "sample_rate": SAMPLE_RATE,
                 "fps": float(fps),
             }
@@ -378,7 +521,14 @@ def import_otio(
     eff_bpm = float(bpm if bpm is not None else v_meta.get("bpm", 120.0))
     eff_fps = float(v_meta.get("fps", 24.0))
     eff_bars = float(v_meta.get("bars", 8.0))
-    session = Session(bpm=eff_bpm, bars=max(1.0, eff_bars))
+    eff_bpb = max(1, int(v_meta.get("beats_per_bar", 4)))
+    eff_title = str(doc.get("name") or "Untitled")
+    session = Session(
+        bpm=eff_bpm,
+        bars=max(1.0, eff_bars),
+        beats_per_bar=eff_bpb,
+        title=eff_title,
+    )
 
     root_dir = Path(base_dir) if base_dir is not None else p.parent
     max_end_beat = 0.0
@@ -437,10 +587,31 @@ def import_otio(
                         allow_external_paths=allow_external_paths,
                     )
                     if resolved is not None and resolved.is_file():
+                        trim_start_s = (
+                            max(
+                                0.0,
+                                _parse_rational_seconds(sr.get("start_time"), eff_fps),
+                            )
+                            if isinstance(sr, dict) and sr.get("start_time") is not None
+                            else 0.0
+                        )
+                        trim_end_s = trim_start_s + dur_s if dur_s > 0.0 else None
+                        vw_meta = (
+                            item.get("metadata", {}).get("vibewhl", {})
+                            if isinstance(item.get("metadata"), dict)
+                            else {}
+                        )
+                        clip_phase_inv = bool(
+                            isinstance(vw_meta, dict)
+                            and vw_meta.get("phase_invert", False)
+                        )
                         track_clips.append(
                             AudioClip(
                                 source=resolved,
                                 start_beat=start_beat,
+                                trim_start_sec=trim_start_s,
+                                trim_end_sec=trim_end_s,
+                                phase_invert=clip_phase_inv,
                             )
                         )
                         report.add_converted(f"audio_clip:{tname}:{resolved.name}")
@@ -457,6 +628,12 @@ def import_otio(
                         "Clip without ExternalReference.1 imported as empty placeholder.",
                     )
                 cursor_s += max(0.0, dur_s)
+            else:
+                report.add_dropped(
+                    "timeline_item",
+                    f"{tname}:{item.get('name', schema or 'unknown')}",
+                    f"Unsupported OTIO timeline item schema {schema!r} skipped.",
+                )
 
         t_meta = tnode.get("metadata")
         tv_meta = t_meta.get("vibewhl") if isinstance(t_meta, dict) else {}
@@ -483,7 +660,9 @@ def import_otio(
         report.add_converted(f"track:{tname}")
 
     if max_end_beat > 0.0:
-        needed_bars = max(eff_bars, math.ceil(max_end_beat / 4.0))
+        needed_bars = max(
+            eff_bars, math.ceil(max_end_beat / float(session.beats_per_bar))
+        )
         session.bars = float(needed_bars)
 
     cues, _ = parse_cues_otio(text, fps=eff_fps)

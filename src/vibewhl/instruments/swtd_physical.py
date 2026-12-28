@@ -39,7 +39,12 @@ from typing import Any
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.dsp import oversampled_saturate
+from vibewhl.core.dsp import (
+    oversampled_saturate,
+    synth_decaying_modal_bank,
+    synth_harmonic_series_attack_from_phase,
+    synth_harmonic_series_from_phase,
+)
 from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import resolve_note_hz
@@ -197,6 +202,27 @@ def _mono_lowpass(
 def _mono_sosfilt(sos: np.ndarray, sig: np.ndarray) -> np.ndarray:
     arr = np.asarray(sig, dtype=np.float64)
     return _sosfilt(sos, arr, axis=-1)
+
+
+def _apply_body_resonances_stereo(
+    stereo: np.ndarray,
+    modes: Sequence[tuple[float, float, float]],
+    *,
+    wet_mix: float = 0.45,
+) -> np.ndarray:
+    """Apply parallel bandpass body resonances ``(freq_hz, q, gain)`` to stereo ``(2, N)`` audio."""
+    if stereo.shape[1] < 16 or wet_mix <= 1e-4:
+        return stereo
+    x = np.asarray(stereo, dtype=np.float32)
+    res = np.zeros_like(x, dtype=np.float32)
+    for f_hz, q, g in modes:
+        res += _sosfilt(_biquad_bandpass_sos(f_hz, q), x, axis=-1).astype(
+            np.float32, copy=False
+        ) * np.float32(g)
+    m = float(np.clip(wet_mix, 0.0, 1.0))
+    return (np.float32(1.0 - 0.35 * m) * x + np.float32(m) * res).astype(
+        np.float32, copy=False
+    )
 
 
 def _apply_maqam_pitch(freq_hz: float, midi_pitch: int, maqam: str) -> float:
@@ -464,53 +490,68 @@ class PequodSynth(_SwtdPhysicalBase):
         )
         rng = np.random.default_rng(self.seed)
         nyq = SAMPLE_RATE * 0.44
+        flute_base_w = np.array([1.0, 0.48, 0.22, 0.10, 0.05], dtype=np.float64)
+        organ_ks = np.arange(1, 13, dtype=np.float64)
+        organ_base_w = 1.0 / np.power(organ_ks, 1.15)
+        organ_base_taus = 0.012 + 0.008 * organ_ks
         for s0, n_s, gate_s, f_hz, vel, pan, _ in spans:
-            t = np.arange(n_s, dtype=np.float64) / float(SAMPLE_RATE)
+            t32 = np.arange(n_s, dtype=np.float32) * np.float32(1.0 / SAMPLE_RATE)
             env = _adsr(
                 n_s, gate_s, attack_s=0.055, decay_s=0.18, sustain=0.84, release_s=0.42
+            ).astype(np.float32, copy=False)
+            vib = np.float32(1.0) + np.float32(0.0045) * np.sin(
+                np.float32(2.0 * math.pi * 4.6) * t32
+            ) * np.clip(t32 * np.float32(1.0 / 0.35), np.float32(0.0), np.float32(1.0))
+            phase = (2.0 * math.pi * f_hz / float(SAMPLE_RATE)) * np.cumsum(
+                vib.astype(np.float64)
             )
-            vib = 1.0 + 0.0045 * np.sin(2.0 * math.pi * 4.6 * t) * np.clip(
-                t / 0.35, 0.0, 1.0
-            )
-            phase = 2.0 * math.pi * np.cumsum(f_hz * vib) / float(SAMPLE_RATE)
 
             # Contrabass flute jet-delay waveguide harmonic profile + breath turbulence
-            flute = np.zeros(n_s, dtype=np.float64)
-            for k, a in ((1, 1.0), (2, 0.48), (3, 0.22), (4, 0.10), (5, 0.05)):
-                if f_hz * k < nyq:
-                    flute += a * np.sin(k * phase + 0.15 * k)
+            n_fl = min(5, int((nyq - 1e-6) / max(1.0, f_hz)))
+            if n_fl > 0:
+                flute = synth_harmonic_series_from_phase(
+                    phase + 0.15, flute_base_w[:n_fl]
+                )
+            else:
+                flute = np.zeros(n_s, dtype=np.float32)
             # Jet-coupled chiff & breath noise bandpassed around 1.8x fundamental
-            raw_noise = rng.standard_normal(n_s)
+            raw_noise = rng.standard_normal(n_s).astype(np.float32)
             bp_f = float(np.clip(f_hz * 2.2, 180.0, 4800.0))
-            breath_sig = _mono_sosfilt(_biquad_bandpass_sos(bp_f, 1.6), raw_noise)
-            chiff_env = np.exp(-t / 0.065)
-            flute = flute * 0.72 + breath_sig * (0.16 + 0.32 * chiff_env) * self.breath
+            breath_sig = _sosfilt(
+                _biquad_bandpass_sos(bp_f, 1.6), raw_noise, axis=-1
+            ).astype(np.float32, copy=False)
+            chiff_env = np.exp(t32 * np.float32(-1.0 / 0.065))
+            flute = flute * np.float32(0.72) + breath_sig * (
+                np.float32(0.16) + np.float32(0.32) * chiff_env
+            ) * np.float32(self.breath)
 
-            # Organ pipe rank (16-harmonic additive with chiff onset TA curve)
-            organ = np.zeros(n_s, dtype=np.float64)
-            for k in range(1, 13):
-                fk = f_hz * k
-                if fk >= nyq:
-                    break
-                atk_k = 0.012 + 0.008 * k
-                amp_k = (1.0 / (k**1.15)) * (1.0 - np.exp(-t / atk_k))
-                organ += amp_k * np.sin(k * phase)
-            organ *= 0.62
+            # Organ pipe rank (12-harmonic additive with chiff onset TA curve)
+            n_org = min(12, int((nyq - 1e-6) / max(1.0, f_hz)))
+            if n_org > 0:
+                organ = synth_harmonic_series_attack_from_phase(
+                    phase, organ_base_w[:n_org], organ_base_taus[:n_org]
+                ) * np.float32(0.62)
+            else:
+                organ = np.zeros(n_s, dtype=np.float32)
 
             # Hull sub-resonator (octave below + hull body formant)
             sub_f = max(24.0, f_hz * 0.5)
-            hull = np.sin(0.5 * phase) * 0.85 + 0.25 * np.sin(phase)
-            hull = _mono_lowpass(hull, cutoff_hz=max(90.0, sub_f * 3.5), resonance=0.22)
+            ph32 = np.remainder(phase, 4.0 * math.pi).astype(np.float32)
+            hull = np.sin(np.float32(0.5) * ph32) * np.float32(0.85) + np.float32(
+                0.25
+            ) * np.sin(ph32)
+            hull = _mono_lowpass(
+                hull, cutoff_hz=max(90.0, sub_f * 3.5), resonance=0.22
+            ).astype(np.float32, copy=False)
 
             voice = (
                 (
-                    self.flute_mix * flute
-                    + self.organ_mix * organ
-                    + self.hull_sub * 0.65 * hull
+                    np.float32(self.flute_mix) * flute
+                    + np.float32(self.organ_mix) * organ
+                    + np.float32(self.hull_sub * 0.65) * hull
                 )
                 * env
-                * vel
-                * 0.58
+                * np.float32(vel * 0.58)
             )
             _mix_voice(out, voice, s0, pan=pan)
 
@@ -609,12 +650,16 @@ class HeisseLuftSynth(_SwtdPhysicalBase):
             phase = 2.0 * math.pi * np.cumsum(f0 * scoop * vib) / float(SAMPLE_RATE)
 
             # Conical bore supports both even and odd harmonics with single-reed clipping
-            bore = np.zeros(n_s, dtype=np.float64)
             n_harm = min(18, int(nyq / max(30.0, f0)))
             roll = 0.95 + (1.0 - self.reed_stiffness) * 0.75
-            for k in range(1, n_harm + 1):
-                amp_k = (1.0 / (k**roll)) * (1.0 + 0.18 * (k == 2))
-                bore += amp_k * np.sin(k * phase + 0.12 * k)
+            if n_harm > 0:
+                ks = np.arange(1, n_harm + 1, dtype=np.float64)
+                weights = 1.0 / np.power(ks, roll)
+                if n_harm >= 2:
+                    weights[1] *= 1.18
+                bore = synth_harmonic_series_from_phase(phase + 0.12, weights)
+            else:
+                bore = np.zeros(n_s, dtype=np.float32)
 
             # Single-reed asymmetric nonlinear table + vocal growl AM (32 Hz flutter)
             drive = np.float32(
@@ -1045,6 +1090,8 @@ class FluegelschlagSynth(_SwtdPhysicalBase):
         gate_s: int,
         vel: float,
         rng: np.random.Generator,
+        *,
+        apply_body: bool = True,
     ) -> np.ndarray:
         from vibewhl.core.dsp import synth_decaying_modal_bank
 
@@ -1106,7 +1153,7 @@ class FluegelschlagSynth(_SwtdPhysicalBase):
         sig[:atk_n] *= np.linspace(0.0, 1.0, atk_n)
 
         # Soundboard BodySpec resonances (48 Hz .. 7000 Hz)
-        if self.body_resonance > 0.02:
+        if apply_body and self.body_resonance > 0.02:
             body = _apply_body_resonances(
                 sig,
                 (
@@ -1146,11 +1193,29 @@ class FluegelschlagSynth(_SwtdPhysicalBase):
         )
         rng = np.random.default_rng(self.seed)
         for s0, n_s, gate_s, f_hz, vel, pan, midi_key in spans:
-            voice = self._render_piano_note(f_hz, midi_key, n_s, gate_s, vel, rng)
+            voice = self._render_piano_note(
+                f_hz, midi_key, n_s, gate_s, vel, rng, apply_body=False
+            )
             key_pan = float(
                 np.clip(pan * 0.5 + ((midi_key - 60) / 48.0) * 0.45, -1.0, 1.0)
             )
             _mix_voice(out, voice, s0, pan=key_pan)
+
+        # Hoisted LTI soundboard resonances on stereo bus (mathematically identical to per-note)
+        if self.body_resonance > 0.02:
+            body_out = _apply_body_resonances_stereo(
+                out,
+                (
+                    (118.0, 3.0, 0.35),
+                    (275.0, 3.5, 0.28),
+                    (640.0, 4.0, 0.22),
+                    (1850.0, 4.5, 0.15),
+                ),
+            )
+            out = (
+                out * np.float32(1.0 - 0.35 * self.body_resonance)
+                + body_out * np.float32(0.55 * self.body_resonance)
+            ).astype(np.float32, copy=False)
 
         out = _church_room(out, mix=self.room_mix, decay_s=1.8, tone=0.58)
         return self._finalize(out * self.gain, cc_events, tl, total)
@@ -1405,7 +1470,6 @@ class NachteuleSynth(_SwtdPhysicalBase):
 
             # High-key softening above C5 (NACHTEULE 1.2)
             hi_soft = 1.0 - 0.35 * float(np.clip((midi_key - 72) / 28.0, 0.0, 1.0))
-            tine = np.zeros(n_s, dtype=np.float64)
             amps = (
                 1.0,
                 0.38 * (0.4 + 0.8 * vel),
@@ -1415,15 +1479,22 @@ class NachteuleSynth(_SwtdPhysicalBase):
                 0.05 * self.bell * vel * hi_soft,
             )
             taus = (base_tau, base_tau * 0.55, base_tau * 0.32, 0.085, 0.045, 0.025)
+            m_freqs: list[float] = []
+            m_amps: list[float] = []
+            m_taus: list[float] = []
             for r_m, a_m, tau_m in zip(mode_ratios, amps, taus, strict=True):
                 fm = f_hz * r_m
-                if fm >= nyq:
-                    continue
-                tine += (
-                    a_m
-                    * np.exp(-t / max(0.012, tau_m))
-                    * np.sin(2.0 * math.pi * fm * t)
-                )
+                if fm < nyq:
+                    m_freqs.append(fm)
+                    m_amps.append(a_m)
+                    m_taus.append(max(0.012, tau_m))
+            tine = synth_decaying_modal_bank(
+                n_s,
+                np.array(m_freqs, dtype=np.float64),
+                np.array(m_amps, dtype=np.float64),
+                np.array(m_taus, dtype=np.float64),
+                np.zeros(len(m_freqs), dtype=np.float64),
+            )
 
             # Magnetic pickup nonlinear asymmetry -> classic Rhodes bark on hard strikes
             bark = 0.85 + 2.6 * (vel**1.8) + 1.8 * self.drive
@@ -1761,21 +1832,24 @@ class SaitensprungSynth(_SwtdPhysicalBase):
                 pick_pos=self.pluck_position,
                 rng=rng,
             )
-            t = np.arange(n_s, dtype=np.float64) / float(SAMPLE_RATE)
-            sig *= np.exp(-t / max(0.2, self.decay_s))
-            body = _apply_body_resonances(
-                sig,
-                ((165.0, 3.2, 0.45), (390.0, 3.8, 0.35), (920.0, 4.2, 0.22)),
-            )
-            voice = (
-                (sig * (1.0 - 0.35 * self._body_mix) + body * self._body_mix)
-                * vel
-                * 0.82
+            t32 = np.arange(n_s, dtype=np.float32) * np.float32(1.0 / SAMPLE_RATE)
+            sig = sig.astype(np.float32, copy=False) * np.exp(
+                t32 * np.float32(-1.0 / max(0.2, self.decay_s))
             )
             str_pan = float(
                 np.clip(pan * 0.5 + ((midi_key - 60) / 36.0) * 0.4, -1.0, 1.0)
             )
-            _mix_voice(out, voice, s0, pan=str_pan)
+            _mix_voice(out, sig * np.float32(vel * 0.82), s0, pan=str_pan)
+
+        # Hoisted LTI body resonances on stereo bus (mathematically identical to per-note)
+        body_out = _apply_body_resonances_stereo(
+            out,
+            ((165.0, 3.2, 0.45), (390.0, 3.8, 0.35), (920.0, 4.2, 0.22)),
+        )
+        out = (
+            out * np.float32(1.0 - 0.35 * self._body_mix)
+            + body_out * np.float32(self._body_mix)
+        ).astype(np.float32, copy=False)
 
         out = _church_room(out, mix=self.room_mix, decay_s=1.5, tone=0.60)
         return self._finalize(out * self.gain, cc_events, tl, total)
@@ -1954,12 +2028,14 @@ class TrauerklossSynth(_SwtdPhysicalBase):
         ph = 2.0 * math.pi * np.cumsum(f0 * scoop * vib) / float(SAMPLE_RATE)
 
         # Cylindrical apricot-wood bore + wide double reed: warm odd-harmonic dominance
-        sig = np.zeros(n_s, dtype=np.float64)
         n_harm = min(14, int(nyq / max(28.0, f0)))
-        for k in range(1, n_harm + 1):
-            odd_boost = 1.25 if (k % 2 == 1) else 0.55
-            amp_k = odd_boost / (k**1.15)
-            sig += amp_k * np.sin(k * ph + 0.08 * k)
+        if n_harm > 0:
+            ks = np.arange(1, n_harm + 1, dtype=np.float64)
+            odd_boost = np.where((ks.astype(np.int64) % 2) == 1, 1.25, 0.55)
+            weights = odd_boost / np.power(ks, 1.15)
+            sig = synth_harmonic_series_from_phase(ph + 0.08, weights)
+        else:
+            sig = np.zeros(n_s, dtype=np.float32)
         sig = oversampled_saturate(
             sig,
             lambda s: np.tanh(s * np.float32(1.35)) * np.float32(0.82),
@@ -2104,44 +2180,60 @@ class SandmanSynth(_SwtdPhysicalBase):
         ratios, amps, base_dec = _SANDMAN_MODES[self.mode]
         nyq = SAMPLE_RATE * 0.44
         for s0, n_s, _, f_hz, vel, pan, midi_key in spans:
-            t = np.arange(n_s, dtype=np.float64) / float(SAMPLE_RATE)
-            sig = np.zeros(n_s, dtype=np.float64)
+            t32 = np.arange(n_s, dtype=np.float32) * np.float32(1.0 / SAMPLE_RATE)
             atk_s = 0.045 if self.mode == "glass_harp" else 0.004
-            atk_env = 1.0 - np.exp(-t / atk_s)
+            atk_env = np.float32(1.0) - np.exp(t32 * np.float32(-1.0 / atk_s))
+            m_freqs_s: list[float] = []
+            m_amps_s: list[float] = []
+            m_decs_s: list[float] = []
             for idx, (r_m, a_m) in enumerate(zip(ratios, amps, strict=True)):
                 fm = f_hz * r_m
-                if fm >= nyq:
-                    continue
-                dec_m = base_dec / (1.0 + 0.85 * idx)
-                sig += (
-                    a_m * np.exp(-t / max(0.06, dec_m)) * np.sin(2.0 * math.pi * fm * t)
-                )
+                if fm < nyq:
+                    dec_m = base_dec / (1.0 + 0.85 * idx)
+                    m_freqs_s.append(fm)
+                    m_amps_s.append(a_m)
+                    m_decs_s.append(max(0.06, dec_m))
+            sig = synth_decaying_modal_bank(
+                n_s,
+                np.array(m_freqs_s, dtype=np.float64),
+                np.array(m_amps_s, dtype=np.float64),
+                np.array(m_decs_s, dtype=np.float64),
+                np.zeros(len(m_freqs_s), dtype=np.float64),
+            )
             if self.shimmer > 1e-4 and f_hz * 2.0 < nyq:
-                shim_env = np.clip(t / 0.18, 0.0, 1.0) * np.exp(-t / (base_dec * 1.1))
+                shim_env = np.clip(
+                    t32 * np.float32(1.0 / 0.18), np.float32(0.0), np.float32(1.0)
+                ) * np.exp(t32 * np.float32(-1.0 / (base_dec * 1.1)))
                 sig += (
-                    0.30
-                    * self.shimmer
+                    np.float32(0.30 * self.shimmer)
                     * shim_env
-                    * np.sin(2.0 * math.pi * (f_hz * 2.0) * t)
+                    * np.sin(t32 * np.float32(2.0 * math.pi * (f_hz * 2.0)))
                 )
             if self.mode == "vibraphone":
-                sig *= 1.0 + 0.14 * np.sin(2.0 * math.pi * 5.2 * t)
+                sig *= np.float32(1.0) + np.float32(0.14) * np.sin(
+                    t32 * np.float32(2.0 * math.pi * 5.2)
+                )
             # Soft felt mallet strike
             mallet = _mono_lowpass(
-                rng.standard_normal(n_s) * np.exp(-t / 0.005),
+                rng.standard_normal(n_s).astype(np.float32)
+                * np.exp(t32 * np.float32(-1.0 / 0.005)),
                 cutoff_hz=1200.0 + 2200.0 * vel,
                 resonance=0.10,
-            )
-            sig = (sig * atk_env + mallet * 0.06 * vel) * vel * 0.68
-            sig = _mono_lowpass(
-                sig,
-                cutoff_hz=2200.0 + 9000.0 * (1.0 - 0.65 * self.warmth),
-                resonance=0.06,
+            ).astype(np.float32, copy=False)
+            sig = (sig * atk_env + mallet * np.float32(0.06 * vel)) * np.float32(
+                vel * 0.68
             )
             key_pan = float(
                 np.clip(pan * 0.5 + ((midi_key - 60) / 40.0) * 0.45, -1.0, 1.0)
             )
             _mix_voice(out, sig, s0, pan=key_pan)
+
+        # Hoisted static LTI warmth lowpass on stereo bus (mathematically identical)
+        out = _apply_liquid_lowpass(
+            out,
+            cutoff_hz=2200.0 + 9000.0 * (1.0 - 0.65 * self.warmth),
+            resonance=0.06,
+        )
 
         out = _tape_saturate(out, drive=0.15 * self.warmth, wobble=self.flutter * 0.45)
         out = _church_room(out, mix=self.room_mix, decay_s=2.4, tone=0.55)

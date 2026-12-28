@@ -1865,8 +1865,8 @@ class Synth(ExpressiveInstrumentMixin):
         param_automation: Mapping[str, Any] | None,
         pitch_bends: Sequence[PitchBendEvent] | None,
     ) -> int:
-        """Choose effective oversampling factor, stepping down only for provably low-aliasing cases."""
-        if requested_os <= 1 or not self.adaptive_oversample:
+        """Choose effective oversampling factor: step up for high-register aliasing or down for linear low notes."""
+        if not self.adaptive_oversample:
             return requested_os
         if not notes:
             return 1
@@ -1876,6 +1876,26 @@ class Synth(ExpressiveInstrumentMixin):
         has_auto = bool(param_automation)
 
         cls_name = type(self).__name__
+        if requested_os <= 1:
+            if cls_name == "PhysicalSynth":
+                if getattr(self, "exciter", "") == "bow" and max_midi >= 64:
+                    return 4 if max_midi >= 84 else 2
+                return 1
+            dsp_low = self.dsp_code.lower()
+            if "pm.ks(" in dsp_low or "pm.f2l(" in dsp_low:
+                return 1
+            is_aliasing_prone = (
+                _NONLINEAR_EFFECT_RE.search(self.dsp_code) is not None
+                or "saw" in dsp_low
+                or "square" in dsp_low
+                or "pulsetrain" in dsp_low
+            )
+            if is_aliasing_prone:
+                if max_midi >= 84:
+                    return 4
+                if max_midi >= 68:
+                    return 2
+            return 1
         if cls_name == "SubtractiveSynth":
             drive = float(self.params.get("drive", 1.0))
             sync = float(self.params.get("osc_sync", 0.0))
@@ -2001,10 +2021,14 @@ class Synth(ExpressiveInstrumentMixin):
         ) as pooled:
             params_desc = pooled.params_desc
 
+        from vibewhl.core.catalog import _INTERNAL_FAUST_PARAMS
+
         out: dict[str, ParameterSpec] = {}
         defaults: dict[str, float] = {}
         for desc in params_desc:
             short_name = str(desc["name"]).rsplit("/", 1)[-1]
+            if short_name in _INTERNAL_FAUST_PARAMS:
+                continue
             val = float(desc["value"])
             lo = float(desc["min"]) if desc.get("min") is not None else None
             hi = float(desc["max"]) if desc.get("max") is not None else None
@@ -3235,6 +3259,7 @@ class Synth(ExpressiveInstrumentMixin):
 
         preset_rel_sec = _preset_release_seconds(self.dsp_code, self.params)
         peak_poly = _estimate_peak_polyphony(notes, tl, preset_rel_sec)
+        poly_headroom = float(peak_poly) ** -0.5 if peak_poly > 1 else 1.0
         # Work-based high-SR mono-lane dispatch: at >96 kHz DawDreamer disables
         # dynamic_voices (evaluating all num_voices statically across the buffer).
         # Compare active voice-seconds of bitcode-cached mono voice lanes against
@@ -3262,6 +3287,7 @@ class Synth(ExpressiveInstrumentMixin):
             use_mono_lanes_for_high_sr = active_voice_sec <= static_poly_work * 0.95
         has_global_fx = _has_non_identity_effect(self.dsp_code)
         linear_global_fx = has_global_fx and _global_effect_is_linear(self.dsp_code)
+        has_poly_headroom_param = "poly_headroom" in self.dsp_code
         use_unified_engine = False
         if (
             has_global_fx
@@ -3385,11 +3411,26 @@ class Synth(ExpressiveInstrumentMixin):
 
                     descs = (
                         list(pooled.params_desc)
-                        if (self.params or param_automation or ch_cc)
+                        if (
+                            self.params
+                            or param_automation
+                            or ch_cc
+                            or (use_unified_engine and has_poly_headroom_param)
+                        )
                         else []
                     )
                     if descs:
                         voice_descs_inspected = True
+                    if use_unified_engine and has_poly_headroom_param:
+                        for desc in descs:
+                            name = str(desc["name"])
+                            if (
+                                name.endswith("/poly_headroom")
+                                or name == "poly_headroom"
+                            ):
+                                proc.set_parameter(
+                                    name, _clip_to_desc(desc, poly_headroom)
+                                )
                     if self.params:
                         for desc in descs:
                             name = str(desc["name"])
@@ -3559,6 +3600,10 @@ class Synth(ExpressiveInstrumentMixin):
 
         # Apply global Faust `effect` once to the summed mix across all channels
         if run_global_fx and mixed_render is not None:
+            if has_poly_headroom_param and poly_headroom < 1.0 - 1e-6:
+                mixed_render = (mixed_render * np.float32(poly_headroom)).astype(
+                    np.float32, copy=False
+                )
             fx_block = (
                 self.EXPRESSIVE_BLOCK_SIZE
                 if used_expressive

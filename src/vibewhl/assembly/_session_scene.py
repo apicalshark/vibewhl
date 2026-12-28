@@ -192,6 +192,7 @@ def resolve_track_midi_events(
             key_mode=pc.key_mode if pc.follow_key else t.key_mode,
             track_name=t.name,
             meter_map=timeline.meter_map,
+            groove_pool=getattr(s, "grooves", None),
         )
         n, cc, bends = filter_events_for_muted_sections(n, cc, bends, sections)
         notes.extend(e for e in n if float(e.start_beat) < limit)
@@ -199,6 +200,9 @@ def resolve_track_midi_events(
         pitch_bends.extend(e for e in bends if not clip_ctrl or float(e.beat) < limit)
     if notes:
         notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+        if hasattr(s, "_apply_track_groove_to_notes"):
+            notes = s._apply_track_groove_to_notes(t, notes, timeline)
+            notes = [e for e in notes if float(e.start_beat) < limit]
     if t.midi_fx is not None or t.articulation_map is not None:
         notes, cc_events, pitch_bends = apply_track_midi_post(
             t,

@@ -872,6 +872,76 @@ def oversampled_process(
         )
         return out_arr
 
+    # Automatic overlap-discard chunking for long buffers when chunk_size is omitted
+    # and callback is stateless: keeps peak RAM bounded (~15-30 MiB even at 8x stereo)
+    # while providing generous real-audio overlap so IIR filters and lookahead inside fn
+    # settle cleanly with exact phase alignment and zero boundary clicks.
+    if chunk_size is None and not stateful and n * factor * channels > 262_144:
+        auto_step = max(
+            16384, min(65536, 262_144 // max(1, factor * max(1, channels // 2)))
+        )
+        if n > auto_step:
+            ov = max(pad, min(2048, n - 1))
+            out_arr = np.empty((channels, n), dtype=np.float32)
+            for c0 in range(0, n, auto_step):
+                c1 = min(n, c0 + auto_step)
+                c_len = c1 - c0
+                # Build [left_ov | chunk | right_ov] in (frames, channels) float32
+                work_chunk = np.empty((ov + c_len + ov, channels), dtype=np.float32)
+                if c0 >= ov:
+                    work_chunk[:ov] = arr[:, c0 - ov : c0].T
+                else:
+                    if c0 > 0:
+                        work_chunk[ov - c0 : ov] = arr[:, :c0].T
+                    need = ov - c0
+                    head_src = arr[:, : min(n, need + 1)].T
+                    work_chunk[:need] = np.pad(
+                        head_src, ((need, 0), (0, 0)), mode="reflect"
+                    )[:need]
+                work_chunk[ov : ov + c_len] = arr[:, c0:c1].T
+                if c1 + ov <= n:
+                    work_chunk[ov + c_len :] = arr[:, c1 : c1 + ov].T
+                else:
+                    avail = n - c1
+                    if avail > 0:
+                        work_chunk[ov + c_len : ov + c_len + avail] = arr[:, c1:n].T
+                    need = ov - avail
+                    tail_src = arr[:, max(0, n - need - 1) :].T
+                    work_chunk[ov + c_len + avail :] = np.pad(
+                        tail_src, ((0, need), (0, 0)), mode="reflect"
+                    )[-need:]
+
+                up_chunk = soxr.resample(
+                    work_chunk,
+                    sample_rate,
+                    sample_rate * factor,
+                    quality=quality,
+                )
+                if frames_first:
+                    shaped_chunk = _invoke(up_chunk)
+                    if not shaped_chunk.flags.c_contiguous:
+                        shaped_chunk = np.ascontiguousarray(
+                            shaped_chunk, dtype=np.float32
+                        )
+                else:
+                    up_ch = np.ascontiguousarray(up_chunk.T, dtype=np.float32)
+                    shaped_ch = _invoke(up_ch)
+                    shaped_chunk = np.ascontiguousarray(shaped_ch.T, dtype=np.float32)
+
+                down_chunk = soxr.resample(
+                    shaped_chunk,
+                    sample_rate * factor,
+                    sample_rate,
+                    quality=quality,
+                )
+                if down_chunk.shape[0] < ov + c_len:
+                    down_chunk = np.pad(
+                        down_chunk,
+                        ((0, ov + c_len - down_chunk.shape[0]), (0, 0)),
+                    )
+                out_arr[:, c0:c1] = down_chunk[ov : ov + c_len].T
+            return out_arr
+
     if pad:
         work_frames = np.ascontiguousarray(
             np.pad(arr.T, ((pad, pad), (0, 0)), mode="reflect"),
@@ -1832,33 +1902,84 @@ def condition_stft_mask(
     Transforms ``mask`` into the time domain via ``irfft``, applies a symmetric raised-cosine
     taper truncating the impulse response to ``|n| <= max_ir_half_len`` (default ``nfft // 4``),
     and transforms back via ``rfft``. Supports both real and complex Hermitian masks.
+    Operates in bounded frame chunks in ``float32``/``complex64`` to avoid full-track
+    ``float64`` memory spikes.
     """
     from scipy import fft as sp_fft
 
     is_complex = np.iscomplexobj(mask)
-    arr = np.asarray(mask, dtype=np.complex128 if is_complex else np.float64)
+    arr = np.asarray(mask, dtype=np.complex64 if is_complex else np.float32)
     n_bins = arr.shape[-1]
     if n_bins <= 2:
-        return mask.copy()
+        return arr.copy()
     nfft = int(n_fft) if n_fft is not None else (n_bins - 1) * 2
     half = (
         max(4, min(nfft // 2 - 1, int(max_ir_half_len)))
         if max_ir_half_len is not None
         else max(4, nfft // 4)
     )
-    ir = sp_fft.irfft(arr, n=nfft, axis=-1)
-    win = np.zeros(nfft, dtype=np.float64)
+    win = np.zeros(nfft, dtype=np.float32)
     win[0] = 1.0
     if half > 1:
         k = np.arange(1, half, dtype=np.float64)
-        taper = 0.5 * (1.0 + np.cos(math.pi * k / float(half)))
+        taper = (0.5 * (1.0 + np.cos(math.pi * k / float(half)))).astype(np.float32)
         win[1:half] = taper
         win[nfft - half + 1 :] = taper[::-1]
-    ir *= win
-    cond = sp_fft.rfft(ir, n=nfft, axis=-1)
-    if is_complex:
-        return cond.astype(np.complex64, copy=False)
-    return cond.real.astype(np.float32, copy=False)
+
+    out_dtype = np.complex64 if is_complex else np.float32
+    if arr.ndim == 1:
+        ir = sp_fft.irfft(arr, n=nfft, axis=-1)
+        ir *= win
+        cond = sp_fft.rfft(ir, n=nfft, axis=-1, overwrite_x=True)
+        return (
+            cond.astype(out_dtype, copy=False)
+            if is_complex
+            else cond.real.astype(np.float32, copy=False)
+        )
+
+    # Chunk along the frame axis (axis -2) so peak RAM stays bounded on long clips
+    n_frames = arr.shape[-2]
+    step = 256
+    out = np.empty(arr.shape[:-1] + (nfft // 2 + 1,), dtype=out_dtype)
+    for start in range(0, n_frames, step):
+        end = min(start + step, n_frames)
+        ir = sp_fft.irfft(arr[..., start:end, :], n=nfft, axis=-1)
+        ir *= win
+        cond = sp_fft.rfft(ir, n=nfft, axis=-1, overwrite_x=True)
+        if is_complex:
+            out[..., start:end, :] = cond
+        else:
+            out[..., start:end, :] = cond.real
+    return out
+
+
+def _smooth_stft_gain_axis0_f32_kernel(
+    arr: np.ndarray,
+    a_att: float,
+    a_rel: float,
+) -> np.ndarray:
+    """Zero-transpose contiguous float32 asymmetric 1-pole smoother along axis 0."""
+    n_frames = arr.shape[0]
+    n_bins = arr.shape[1]
+    out = np.empty((n_frames, n_bins), dtype=np.float32)
+    if n_frames == 0:
+        return out
+    for b in range(n_bins):
+        out[0, b] = arr[0, b]
+    a_att_f = np.float32(a_att)
+    b_att_f = np.float32(1.0 - a_att)
+    a_rel_f = np.float32(a_rel)
+    b_rel_f = np.float32(1.0 - a_rel)
+    for t in range(1, n_frames):
+        for b in range(n_bins):
+            prev = out[t - 1, b]
+            curr = arr[t, b]
+            # curr > prev -> release (increasing gain); curr <= prev -> attack (decreasing gain)
+            if curr > prev:
+                out[t, b] = a_rel_f * prev + b_rel_f * curr
+            else:
+                out[t, b] = a_att_f * prev + b_att_f * curr
+    return out
 
 
 def smooth_stft_gain(
@@ -1874,29 +1995,27 @@ def smooth_stft_gain(
     Supports 2-D ``(n_frames, n_bins)`` and 3-D ``(C, n_frames, n_bins)`` gain masks.
     Decreasing gain transitions (gain reduction attack) use ``attack_ms``; increasing
     gain transitions (release/recovery) use ``release_ms``.
+    Operates directly in contiguous ``float32`` without transposes or ``float64`` copies.
     """
-    arr = np.asarray(gain, dtype=np.float64)
+    arr = np.ascontiguousarray(gain, dtype=np.float32)
     if arr.ndim not in (2, 3):
         raise ParameterValidationError(
             f"smooth_stft_gain expects 2-D or 3-D array, got {arr.ndim}-D"
         )
     n_frames = arr.shape[-2]
     if n_frames <= 1:
-        return arr.astype(np.float32, copy=True)
+        return arr.copy()
     frame_sr = float(sample_rate) / float(max(1, int(hop)))
     a_att = math.exp(-1.0 / max(1e-3, (max(0.0, float(attack_ms)) * 0.001) * frame_sr))
     a_rel = math.exp(-1.0 / max(1e-3, (max(0.0, float(release_ms)) * 0.001) * frame_sr))
+    kernel = _get_jit_kernel(_smooth_stft_gain_axis0_f32_kernel)
     if arr.ndim == 2:
-        # Transpose to (n_bins, n_frames); in asymmetric_smooth_axis1, curr > prev uses first coeff
-        smoothed = asymmetric_smooth_axis1(arr.T, a_rel, a_att).T
-        return smoothed.astype(np.float32, copy=False)
-    # 3-D: (C, n_frames, n_bins) -> reshape to (C * n_bins, n_frames)
-    c, f, b = arr.shape
-    flat = np.ascontiguousarray(np.transpose(arr, (0, 2, 1)).reshape(c * b, f))
-    smoothed_flat = asymmetric_smooth_axis1(flat, a_rel, a_att)
-    return np.transpose(smoothed_flat.reshape(c, b, f), (0, 2, 1)).astype(
-        np.float32, copy=False
-    )
+        return np.asarray(kernel(arr, a_att, a_rel), dtype=np.float32)
+    c = arr.shape[0]
+    out = np.empty_like(arr)
+    for ch in range(c):
+        out[ch] = kernel(arr[ch], a_att, a_rel)
+    return out
 
 
 def _decaying_modal_bank_kernel(
@@ -2256,6 +2375,365 @@ def synth_harmonic_series_power_weights(
     return np.asarray(kernel(ph, ex, sw), dtype=np.float32)
 
 
+def _harmonic_series_attack_from_phase_kernel(
+    phase: np.ndarray,
+    weights: np.ndarray,
+    tau_attack_s: np.ndarray,
+    sample_rate: float,
+) -> np.ndarray:
+    n = phase.shape[0]
+    n_h = weights.shape[0]
+    out = np.empty(n, dtype=np.float32)
+    att_step = np.empty(n_h, dtype=np.float64)
+    att_rem = np.empty(n_h, dtype=np.float64)
+    inv_sr = 1.0 / sample_rate
+    for h in range(n_h):
+        tau = tau_attack_s[h]
+        if tau > 0.0:
+            att_step[h] = np.exp(-inv_sr / tau)
+            att_rem[h] = 1.0
+        else:
+            att_step[h] = 0.0
+            att_rem[h] = 0.0
+    for i in range(n):
+        p = phase[i]
+        s0 = 0.0
+        s1 = np.sin(p)
+        two_c = 2.0 * np.cos(p)
+        acc = weights[0] * (1.0 - att_rem[0]) * s1
+        att_rem[0] *= att_step[0]
+        for h in range(1, n_h):
+            s2 = two_c * s1 - s0
+            acc += weights[h] * (1.0 - att_rem[h]) * s2
+            att_rem[h] *= att_step[h]
+            s0 = s1
+            s1 = s2
+        out[i] = np.float32(acc)
+    return out
+
+
+def synth_harmonic_series_attack_from_phase(
+    phase: np.ndarray,
+    weights: np.ndarray,
+    tau_attack_s: np.ndarray,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Evaluate sum_{k=1..H} weights[k-1] * (1 - exp(-t/tau[k-1])) * sin(k * phase) -> float32."""
+    ph = np.ascontiguousarray(phase, dtype=np.float64).reshape(-1)
+    w = np.ascontiguousarray(weights, dtype=np.float64).reshape(-1)
+    taus = np.ascontiguousarray(tau_attack_s, dtype=np.float64).reshape(-1)
+    if ph.size == 0 or w.size == 0:
+        return np.zeros(ph.size, dtype=np.float32)
+    kernel = _get_jit_kernel(_harmonic_series_attack_from_phase_kernel)
+    if kernel is _harmonic_series_attack_from_phase_kernel:
+        t = np.arange(ph.size, dtype=np.float64) / float(sample_rate)
+        acc = np.zeros(ph.size, dtype=np.float64)
+        for h in range(w.size):
+            env = (1.0 - np.exp(-t / taus[h])) if taus[h] > 0.0 else 1.0
+            acc += w[h] * env * np.sin((h + 1) * ph)
+        return acc.astype(np.float32)
+    return np.asarray(kernel(ph, w, taus, float(sample_rate)), dtype=np.float32)
+
+
+def _harmonic_series_env_power_from_phase_kernel(
+    phase: np.ndarray,
+    env: np.ndarray,
+    weights: np.ndarray,
+    base_exp: float,
+    step_exp: float,
+) -> np.ndarray:
+    n = phase.shape[0]
+    n_h = weights.shape[0]
+    out = np.empty(n, dtype=np.float32)
+    for i in range(n):
+        e = env[i]
+        if e <= 0.0:
+            out[i] = np.float32(0.0)
+            continue
+        e = min(e, 1.0)
+        p = phase[i]
+        e_cur = e**base_exp
+        e_mul = e**step_exp
+        s0 = 0.0
+        s1 = np.sin(p)
+        two_c = 2.0 * np.cos(p)
+        acc = weights[0] * e_cur * s1
+        for h in range(1, n_h):
+            e_cur *= e_mul
+            s2 = two_c * s1 - s0
+            acc += weights[h] * e_cur * s2
+            s0 = s1
+            s1 = s2
+        out[i] = np.float32(acc)
+    return out
+
+
+def synth_harmonic_series_env_power_from_phase(
+    phase: np.ndarray,
+    env: np.ndarray,
+    weights: np.ndarray,
+    *,
+    base_exp: float = 0.7,
+    step_exp: float = 0.22,
+) -> np.ndarray:
+    """Evaluate sum_{h=1..H} weights[h-1] * clip(env,0,1)^(base_exp+step_exp*(h-1)) * sin(h * phase) -> float32."""
+    ph = np.ascontiguousarray(phase, dtype=np.float64).reshape(-1)
+    ev = np.ascontiguousarray(env, dtype=np.float32).reshape(-1)
+    w = np.ascontiguousarray(weights, dtype=np.float64).reshape(-1)
+    if ph.size == 0 or w.size == 0:
+        return np.zeros(ph.size, dtype=np.float32)
+    kernel = _get_jit_kernel(_harmonic_series_env_power_from_phase_kernel)
+    if kernel is _harmonic_series_env_power_from_phase_kernel:
+        e_clip = np.clip(ev.astype(np.float64), 0.0, 1.0)
+        acc = np.zeros(ph.size, dtype=np.float64)
+        for h in range(w.size):
+            acc += (
+                w[h]
+                * np.power(e_clip, float(base_exp) + float(step_exp) * h)
+                * np.sin((h + 1) * ph)
+            )
+        return acc.astype(np.float32)
+    return np.asarray(
+        kernel(ph, ev, w, float(base_exp), float(step_exp)), dtype=np.float32
+    )
+
+
+def _warp_phase_f32_kernel(
+    frac: np.ndarray,
+    mode_id: int,
+    amt: float,
+) -> np.ndarray:
+    n = frac.shape[0]
+    out = np.empty(n, dtype=np.float32)
+    if mode_id == 0:  # bend
+        p = np.float32(0.5 + 3.5 * amt)
+        eps = np.float32(1e-7)
+        one = np.float32(1.0)
+        for i in range(n):
+            v = frac[i]
+            if v < eps:
+                v = eps
+            elif v > one:
+                v = one
+            out[i] = v**p
+    elif mode_id == 1:  # sync
+        mult = np.float32(1.0 + 5.0 * amt)
+        for i in range(n):
+            v = frac[i] * mult
+            out[i] = v - np.floor(v)
+    elif mode_id == 2:  # asym
+        pivot = 0.5 - 0.42 * amt
+        if pivot < 0.06:
+            pivot = 0.06
+        elif pivot > 0.94:
+            pivot = 0.94
+        piv32 = np.float32(pivot)
+        inv_l = np.float32(0.5 / pivot)
+        inv_r = np.float32(0.5 / (1.0 - pivot))
+        half = np.float32(0.5)
+        for i in range(n):
+            v = frac[i]
+            if v < piv32:
+                out[i] = v * inv_l
+            else:
+                out[i] = half + (v - piv32) * inv_r
+    elif mode_id == 3:  # quantize
+        steps = max(2.0, round(32.0 * (1.0 - 0.92 * amt)))
+        st32 = np.float32(steps)
+        inv_st = np.float32(1.0 / steps)
+        for i in range(n):
+            out[i] = np.floor(frac[i] * st32) * inv_st
+    elif mode_id == 4:  # fold
+        mult = np.float32((1.0 + 4.0 * amt) * 2.0)
+        one = np.float32(1.0)
+        two = np.float32(2.0)
+        for i in range(n):
+            v = frac[i] * mult
+            r = v - np.floor(v * np.float32(0.5)) * two
+            d = r - one
+            out[i] = -d if d < np.float32(0.0) else d
+    elif mode_id == 5:  # squeeze
+        p = np.float32(1.0 + 3.0 * amt)
+        half = np.float32(0.5)
+        two = np.float32(2.0)
+        for i in range(n):
+            c = frac[i] - half
+            if c < np.float32(0.0):
+                out[i] = half - ((-two * c) ** p) * half
+            elif c > np.float32(0.0):
+                out[i] = half + ((two * c) ** p) * half
+            else:
+                out[i] = half
+    elif mode_id == 6:  # pulse
+        pw = 0.5 - 0.44 * amt
+        if pw < 0.05:
+            pw = 0.05
+        elif pw > 0.95:
+            pw = 0.95
+        pw32 = np.float32(pw)
+        q1 = np.float32(0.25)
+        q3 = np.float32(0.75)
+        for i in range(n):
+            out[i] = q1 if frac[i] < pw32 else q3
+    else:
+        for i in range(n):
+            out[i] = frac[i]
+    return out
+
+
+_WARP_MODE_IDS: dict[str, int] = {
+    "bend": 0,
+    "sync": 1,
+    "asym": 2,
+    "quantize": 3,
+    "fold": 4,
+    "squeeze": 5,
+    "pulse": 6,
+}
+
+
+def warp_phase_f32(frac: np.ndarray, mode: str, amount: float) -> np.ndarray:
+    """Single-pass float32 phase warper for Aquanode WarpOsc/VitaSynth modes."""
+    f32 = np.ascontiguousarray(frac, dtype=np.float32).reshape(-1)
+    if f32.size == 0:
+        return f32.copy()
+    amt = float(np.clip(amount, 0.0, 1.0))
+    mode_id = _WARP_MODE_IDS.get(mode.lower(), -1)
+    if mode_id < 0:
+        return f32.copy()
+    kernel = _get_jit_kernel(_warp_phase_f32_kernel)
+    if kernel is _warp_phase_f32_kernel:
+        # Vectorized float32 fallback
+        if mode_id == 0:
+            return np.power(
+                np.clip(f32, np.float32(1e-7), np.float32(1.0)),
+                np.float32(0.5 + 3.5 * amt),
+            )
+        if mode_id == 1:
+            return np.remainder(f32 * np.float32(1.0 + 5.0 * amt), np.float32(1.0))
+        if mode_id == 2:
+            pivot = np.float32(np.clip(0.5 - 0.42 * amt, 0.06, 0.94))
+            return np.where(
+                f32 < pivot,
+                np.float32(0.5) * f32 / pivot,
+                np.float32(0.5)
+                + np.float32(0.5) * (f32 - pivot) / (np.float32(1.0) - pivot),
+            ).astype(np.float32, copy=False)
+        if mode_id == 3:
+            steps = np.float32(max(2.0, round(32.0 * (1.0 - 0.92 * amt))))
+            return np.floor(f32 * steps) / steps
+        if mode_id == 4:
+            return np.abs(
+                np.remainder(f32 * np.float32((1.0 + 4.0 * amt) * 2.0), np.float32(2.0))
+                - np.float32(1.0)
+            )
+        if mode_id == 5:
+            c = f32 - np.float32(0.5)
+            return np.float32(0.5) + np.sign(c) * np.power(
+                np.abs(np.float32(2.0) * c), np.float32(1.0 + 3.0 * amt)
+            ) * np.float32(0.5)
+        pw = np.float32(np.clip(0.5 - 0.44 * amt, 0.05, 0.95))
+        return np.where(f32 < pw, np.float32(0.25), np.float32(0.75))
+    return np.asarray(kernel(f32, mode_id, amt), dtype=np.float32)
+
+
+def _max_abs_diff_f64_kernel(x: np.ndarray) -> float:
+    n = x.shape[0]
+    mx = 0.0
+    for i in range(1, n):
+        d = abs(x[i] - x[i - 1])
+        mx = max(mx, d)
+    return mx
+
+
+def _max_abs_diff_f32_kernel(x: np.ndarray) -> float:
+    n = x.shape[0]
+    mx = 0.0
+    for i in range(1, n):
+        d = abs(float(x[i]) - float(x[i - 1]))
+        mx = max(mx, d)
+    return mx
+
+
+def _lookup_table_f32_kernel(
+    table: np.ndarray,
+    phase_cycles: np.ndarray,
+) -> np.ndarray:
+    n = phase_cycles.shape[0]
+    m = table.shape[0]
+    mf = float(m)
+    out = np.empty(n, dtype=np.float32)
+    for i in range(n):
+        ph = float(phase_cycles[i])
+        frac = ph - np.floor(ph)
+        pos = frac * mf
+        i0 = int(pos)
+        if i0 >= m:
+            i0 = m - 1
+        elif i0 < 0:
+            i0 = 0
+        i1 = i0 + 1
+        if i1 >= m:
+            i1 = 0
+        f = pos - float(i0)
+        out[i] = np.float32((1.0 - f) * float(table[i0]) + f * float(table[i1]))
+    return out
+
+
+def lookup_table_f32(table: np.ndarray, phase_cycles: np.ndarray) -> np.ndarray:
+    """Bandlimited mipmapped single-pass float32 wavetable lookup."""
+    m = int(table.size)
+    if phase_cycles.size == 0:
+        return np.zeros(0, dtype=np.float32)
+    use_tbl = table
+    ph_c: np.ndarray
+    if phase_cycles.size > 1 and m >= 16:
+        if phase_cycles.dtype == np.float32:
+            diff_k = _get_jit_kernel(_max_abs_diff_f32_kernel)
+            ph_c = np.ascontiguousarray(phase_cycles, dtype=np.float32).reshape(-1)
+            max_inc = (
+                float(np.max(np.abs(np.diff(ph_c))))
+                if diff_k is _max_abs_diff_f32_kernel
+                else float(diff_k(ph_c))
+            )
+        else:
+            diff_k = _get_jit_kernel(_max_abs_diff_f64_kernel)
+            ph_c = np.ascontiguousarray(phase_cycles, dtype=np.float64).reshape(-1)
+            max_inc = (
+                float(np.max(np.abs(np.diff(ph_c))))
+                if diff_k is _max_abs_diff_f64_kernel
+                else float(diff_k(ph_c))
+            )
+        if max_inc > 1e-6:
+            max_h = int(0.45 / max_inc)
+            nyq_h = m // 2
+            if max_h < nyq_h:
+                spec = np.fft.rfft(table.astype(np.float64))
+                if max_h < 1:
+                    spec[1:] = 0.0
+                else:
+                    spec[max_h + 1 :] = 0.0
+                use_tbl = np.fft.irfft(spec, n=m)
+    else:
+        ph_c = np.ascontiguousarray(
+            phase_cycles,
+            dtype=np.float32 if phase_cycles.dtype == np.float32 else np.float64,
+        ).reshape(-1)
+    tbl32 = np.ascontiguousarray(use_tbl, dtype=np.float32).reshape(-1)
+    kernel = _get_jit_kernel(_lookup_table_f32_kernel)
+    if kernel is _lookup_table_f32_kernel:
+        pos = np.remainder(ph_c, 1.0) * float(m)
+        fl = np.floor(pos)
+        i0 = fl.astype(np.int64) % m
+        i1 = (i0 + 1) % m
+        f = (pos - fl).astype(np.float32)
+        return ((np.float32(1.0) - f) * tbl32[i0] + f * tbl32[i1]).astype(
+            np.float32, copy=False
+        )
+    return np.asarray(kernel(tbl32, ph_c), dtype=np.float32)
+
+
 def _zdf_svf_bandpass_kernel(
     x: np.ndarray,
     fc: np.ndarray,
@@ -2441,38 +2919,69 @@ def _adaa1_eval(
     eps: float = _ADAA1_DELTA_EPS,
     return_state: bool = False,
 ) -> Any:
-    """Evaluate 1st-order Antiderivative Anti-Aliasing (ADAA1) in float64 along ``axis``."""
-    arr = np.asarray(x, dtype=np.float64)
-    if arr.size == 0:
-        empty = np.empty_like(arr, dtype=np.float32)
+    """Evaluate 1st-order Antiderivative Anti-Aliasing (ADAA1) along ``axis``.
+
+    Processes in bounded time chunks, computes ``f1_fn`` once per sample (reusing
+    the shifted slice), and evaluates the fallback ``f_fn`` only on masked near-zero
+    delta samples while preserving float64 antiderivative difference accuracy.
+    """
+    raw = np.asarray(x)
+    if raw.size == 0:
+        empty = np.empty_like(raw, dtype=np.float32)
         return (empty, x_prev) if return_state else empty
-    ax = axis % arr.ndim
-    n = arr.shape[ax]
+    ax = axis % raw.ndim
+    n = raw.shape[ax]
     if n == 0:
-        empty = np.empty_like(arr, dtype=np.float32)
+        empty = np.empty_like(raw, dtype=np.float32)
         return (empty, x_prev) if return_state else empty
 
-    # Move time axis to axis 0 for uniform indexing
-    x_t = np.moveaxis(arr, ax, 0)
-    x_p = np.empty_like(x_t)
-    if x_prev is not None:
-        x_p[0] = np.asarray(x_prev, dtype=np.float64)
-    else:
-        x_p[0] = x_t[0]
-    if n > 1:
-        x_p[1:] = x_t[:-1]
+    # View with time axis moved to axis 0; allocate output directly in float32
+    x_view = np.moveaxis(raw, ax, 0)
+    out_t = np.empty(x_view.shape, dtype=np.float32)
 
-    dx = x_t - x_p
-    small = np.abs(dx) <= eps
-    safe_dx = np.where(small, 1.0, dx)
-    f1_curr = f1_fn(x_t)
-    f1_prev = f1_fn(x_p)
-    mid = 0.5 * (x_t + x_p)
-    y_t = np.where(small, f_fn(mid), (f1_curr - f1_prev) / safe_dx)
-    last_x = x_t[-1].copy()
-    y = np.ascontiguousarray(np.moveaxis(y_t, 0, ax), dtype=np.float32)
+    chunk_sz = 65536
+    if x_prev is not None:
+        prev_x = np.asarray(x_prev, dtype=np.float64)
+        prev_f1 = np.asarray(f1_fn(prev_x), dtype=np.float64)
+    else:
+        prev_x = np.asarray(x_view[0], dtype=np.float64)
+        prev_f1 = np.asarray(f1_fn(prev_x), dtype=np.float64)
+
+    for c0 in range(0, n, chunk_sz):
+        c1 = min(n, c0 + chunk_sz)
+        m = c1 - c0
+        xc = np.asarray(x_view[c0:c1], dtype=np.float64)
+        f1_c = np.asarray(f1_fn(xc), dtype=np.float64)
+
+        dx = np.empty_like(xc)
+        df1 = np.empty_like(f1_c)
+        dx[0] = xc[0] - prev_x
+        df1[0] = f1_c[0] - prev_f1
+        if m > 1:
+            dx[1:] = xc[1:] - xc[:-1]
+            df1[1:] = f1_c[1:] - f1_c[:-1]
+
+        small = np.abs(dx) <= eps
+        if np.any(small):
+            dx[small] = 1.0
+            y_c = df1 / dx
+            # Build midpoint only for masked near-zero-delta samples
+            xp_s = np.empty_like(xc)
+            xp_s[0] = prev_x
+            if m > 1:
+                xp_s[1:] = xc[:-1]
+            mid_small = 0.5 * (xc[small] + xp_s[small])
+            y_c[small] = f_fn(mid_small)
+        else:
+            y_c = df1 / dx
+
+        out_t[c0:c1] = y_c.astype(np.float32, copy=False)
+        prev_x = xc[-1].copy()
+        prev_f1 = f1_c[-1].copy()
+
+    y = np.ascontiguousarray(np.moveaxis(out_t, 0, ax), dtype=np.float32)
     if return_state:
-        return y, last_x
+        return y, prev_x
     return y
 
 
@@ -3553,6 +4062,57 @@ def fractional_delay_line(
     return out
 
 
+def _pitch_shift_ola_kernel(
+    arr: np.ndarray,
+    win: np.ndarray,
+    r: float,
+    grain: int,
+    hop: int,
+    min_chunk_len: int,
+    norm_floor: float,
+) -> np.ndarray:
+    """Compiled float32 overlap-add pitch-shift kernel with float64 index precision."""
+    n_ch = arr.shape[0]
+    n = arr.shape[1]
+    out = np.zeros((n_ch, n), dtype=np.float32)
+    norm = np.zeros(n, dtype=np.float32)
+    n_minus_1 = float(n - 1)
+    n_max = n - 1
+    pos = 0
+    while pos < n:
+        end = pos + grain
+        end = min(end, n)
+        length = end - pos
+        if min_chunk_len > 0 and length < min_chunk_len:
+            break
+        for k in range(length):
+            src = float(pos) + float(k) * r
+            if src < 0.0:
+                src = 0.0
+            elif src > n_minus_1:
+                src = n_minus_1
+            i0 = int(src)
+            i1 = i0 + 1
+            i1 = min(i1, n_max)
+            f = np.float32(src - float(i0))
+            one_m_f = np.float32(1.0) - f
+            w = win[k]
+            dst = pos + k
+            for ch in range(n_ch):
+                seg = one_m_f * arr[ch, i0] + f * arr[ch, i1]
+                out[ch, dst] += seg * w
+            norm[dst] += w
+        pos += hop
+    nf = np.float32(norm_floor)
+    for i in range(n):
+        d = norm[i]
+        d = max(d, nf)
+        inv_d = np.float32(1.0) / d
+        for ch in range(n_ch):
+            out[ch, i] *= inv_d
+    return out
+
+
 def pitch_shift_overlap_add(
     x: np.ndarray,
     *,
@@ -3562,7 +4122,7 @@ def pitch_shift_overlap_add(
     min_grain: int = 256,
     min_samples: int = 16,
     norm_floor: float = 1e-6,
-    work_dtype: Any = np.float64,
+    work_dtype: Any = np.float32,
     min_chunk_len: int = 0,
     power_of_two_grain: bool = True,
     ratio_tol: float = 1e-4,
@@ -3587,11 +4147,29 @@ def pitch_shift_overlap_add(
     else:
         grain = min(int(grain_size), max(int(min_grain), n // 4))
     hop = max(32, grain // 4)
-    win = np.hanning(grain).astype(work_dtype)
     is_1d = x.ndim == 1
-    arr = x[np.newaxis, :] if is_1d else x
-    out = np.zeros_like(arr, dtype=work_dtype)
-    norm = np.zeros(n, dtype=work_dtype)
+    arr = np.ascontiguousarray(x[np.newaxis, :] if is_1d else x, dtype=np.float32)
+    win = np.hanning(grain).astype(np.float32)
+
+    kernel = _get_jit_kernel(_pitch_shift_ola_kernel)
+    if kernel is not _pitch_shift_ola_kernel:
+        res = np.asarray(
+            kernel(
+                arr,
+                win,
+                float(r),
+                int(grain),
+                int(hop),
+                int(min_chunk_len),
+                float(norm_floor),
+            ),
+            dtype=np.float32,
+        )
+        return res[0] if is_1d else res
+
+    # Vectorized NumPy fallback when Numba is unavailable
+    out = np.zeros_like(arr, dtype=np.float32)
+    norm = np.zeros(n, dtype=np.float32)
     grid = np.arange(grain, dtype=np.float64) * r
     for pos in range(0, n, hop):
         end = min(n, pos + grain)
@@ -3601,14 +4179,13 @@ def pitch_shift_overlap_add(
         src_idx = np.clip(pos + grid[:length], 0.0, float(n - 1))
         i0 = np.floor(src_idx).astype(np.int64)
         i1 = np.minimum(i0 + 1, n - 1)
-        f = (src_idx - i0).astype(work_dtype, copy=False)
+        f = (src_idx - i0).astype(np.float32, copy=False)
         w = win[:length]
-        for ch in range(arr.shape[0]):
-            seg = (1.0 - f) * arr[ch, i0] + f * arr[ch, i1]
-            out[ch, pos:end] += seg * w
+        seg = (np.float32(1.0) - f) * arr[:, i0] + f * arr[:, i1]
+        out[:, pos:end] += seg * w[np.newaxis, :]
         norm[pos:end] += w
-    norm = np.maximum(norm, work_dtype(norm_floor))
-    res = (out / norm[np.newaxis, :]).astype(np.float32)
+    norm = np.maximum(norm, np.float32(norm_floor))
+    res = (out / norm[np.newaxis, :]).astype(np.float32, copy=False)
     return res[0] if is_1d else res
 
 

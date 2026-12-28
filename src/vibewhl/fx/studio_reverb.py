@@ -162,7 +162,7 @@ def _run_faust_reverb(
     with acquire_faust_engine(
         dsp_code,
         sample_rate=SAMPLE_RATE,
-        block_size=512,
+        block_size=4096,
         num_voices=0,
         playback_names=("in",),
         processor_name=processor_name,

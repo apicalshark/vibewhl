@@ -1661,6 +1661,7 @@ def subsystem_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
 
 
 def _build_subsystem_catalog_snapshot() -> dict[str, dict[str, Any]]:
+    from vibewhl.core.pro_cue_sheet import PRO_USAGE_CODES
     from vibewhl.fx.master import DELIVERY_PRESETS
 
     specs: tuple[SubsystemSpec, ...] = (
@@ -2088,6 +2089,176 @@ def _build_subsystem_catalog_snapshot() -> dict[str, dict[str, Any]]:
                 ("vibewhl.instruments.autosampler", "auto_sample"),
             ),
             description="Automated instrument multi-sampling and SFZ bank generation across pitch and velocity layers.",
+        ),
+        SubsystemSpec(
+            name="otio_interchange",
+            category="interchange",
+            tags=(
+                "otio",
+                "opentimelineio",
+                "timeline",
+                "interchange",
+                "export",
+                "import",
+            ),
+            symbol_refs=(
+                ("vibewhl.assembly.otio", "export_otio"),
+                ("vibewhl.assembly.otio", "import_otio"),
+            ),
+            description="OpenTimelineIO (.otio) timeline interchange with clip trim/polarity metadata and ADR 0025 drop reporting.",
+        ),
+        SubsystemSpec(
+            name="session_players",
+            category="midi",
+            tags=(
+                "session-player",
+                "bass",
+                "drums",
+                "keyboard",
+                "generative",
+                "arrangement",
+            ),
+            symbol_refs=(
+                ("vibewhl.core.session_players", "SessionPlayer"),
+                ("vibewhl.core.session_players", "BassPlayer"),
+                ("vibewhl.core.session_players", "DrummerPlayer"),
+                ("vibewhl.core.session_players", "KeyboardPlayer"),
+                ("vibewhl.core.session_players", "ArrangementContext"),
+            ),
+            description="Arrangement-aware generative MIDI session players following chord and section timelines.",
+        ),
+        SubsystemSpec(
+            name="pitch_map",
+            category="audio",
+            tags=("pitch", "melodyne", "tuning", "formant", "notes", "audio"),
+            symbol_refs=(
+                ("vibewhl.core.pitch_map", "AudioPitchMap"),
+                ("vibewhl.core.pitch_map", "PitchNote"),
+            ),
+            description="Note-level audio pitch analysis, editing, and resynthesis map.",
+        ),
+        SubsystemSpec(
+            name="ir_capture",
+            category="audio",
+            tags=("ir", "impulse-response", "sine-sweep", "deconvolution", "reverb"),
+            symbol_refs=(
+                ("vibewhl.core.ir_capture", "generate_log_sine_sweep"),
+                ("vibewhl.core.ir_capture", "deconvolve_sine_sweep"),
+            ),
+            description="Logarithmic sine-sweep generation and FFT deconvolution for room/cabinet impulse response capture.",
+        ),
+        SubsystemSpec(
+            name="reverse_engineer",
+            category="analysis",
+            tags=("reverse-engineer", "reference", "timbre", "eq-match", "analysis"),
+            symbol_refs=(
+                ("vibewhl.core.reverse_engineer", "reverse_engineer_mix"),
+                ("vibewhl.core.reverse_engineer", "analyze_reference_timbre"),
+            ),
+            description="Reference-track timbre, stereo, and mix reverse-engineering analysis.",
+        ),
+        SubsystemSpec(
+            name="groove_pool",
+            category="workflow",
+            tags=("groove", "quantize", "swing", "groove-track", "warp", "midi"),
+            symbol_refs=(
+                ("vibewhl.theory.groove", "GrooveTemplate"),
+                ("vibewhl.theory.groove", "apply_groove"),
+                ("vibewhl.core.warp", "quantize_audio_warp_markers"),
+                ("vibewhl.assembly", "Session.add_groove"),
+                ("vibewhl.assembly", "Session.set_groove_track"),
+            ),
+            description="Session Groove Pool, Groove Track leader sync, and non-destructive audio/MIDI groove quantization.",
+        ),
+        SubsystemSpec(
+            name="preflight_mix_check",
+            category="analysis",
+            tags=(
+                "preflight",
+                "mono-loss",
+                "hygiene",
+                "masking",
+                "tonal-balance",
+                "delivery",
+            ),
+            symbol_refs=(
+                ("vibewhl.assembly", "PreflightMixReport"),
+                ("vibewhl.assembly", "PreflightCheckItem"),
+                ("vibewhl.assembly", "run_session_preflight"),
+                ("vibewhl.core.analysis", "measure_mono_sum_loss"),
+                ("vibewhl.assembly", "Session.preflight_check"),
+            ),
+            description="Unified pre-flight mix diagnostics combining session hygiene, per-band mono-sum level loss, stem masking, tonal balance, and delivery compliance.",
+        ),
+        SubsystemSpec(
+            name="dialogue_post",
+            category="mixing",
+            tags=(
+                "dialogue",
+                "automix",
+                "dugan",
+                "podcast",
+                "ripple",
+                "pause-tightening",
+            ),
+            symbol_refs=(
+                ("vibewhl.fx.dialogue_automix", "dialogue_automix"),
+                ("vibewhl.fx.dialogue_automix", "DialogueAutomixResult"),
+                ("vibewhl.core.dialogue", "tighten_multitrack_pauses"),
+                ("vibewhl.core.dialogue", "TightenPausesResult"),
+            ),
+            description="Multitrack Dugan-style dialogue automixing and synchronized ripple pause tightening.",
+        ),
+        SubsystemSpec(
+            name="pro_cue_sheet",
+            category="interchange",
+            tags=("pro", "cue-sheet", "ascap", "bmi", "rapidcue", "ipi", "royalties"),
+            presets=tuple(sorted(PRO_USAGE_CODES)),
+            symbol_refs=(
+                ("vibewhl.core.pro_cue_sheet", "ProCueSheet"),
+                ("vibewhl.core.pro_cue_sheet", "ProCueEntry"),
+                ("vibewhl.core.pro_cue_sheet", "CueCredit"),
+                ("vibewhl.core.pro_cue_sheet", "PRO_USAGE_CODES"),
+                ("vibewhl.assembly", "Session.export_pro_cue_sheet"),
+            ),
+            description="ASCAP/BMI RapidCue CSV and JSON PRO music cue sheet model with usage codes, IPI/CAE validation, and ownership split checks.",
+        ),
+        SubsystemSpec(
+            name="render_matrix",
+            category="workflow",
+            tags=("render-matrix", "variants", "regions", "batch", "session"),
+            symbol_refs=(
+                ("vibewhl.assembly", "Session.add_mix_variant"),
+                ("vibewhl.assembly", "Session.set_render_matrix"),
+                ("vibewhl.assembly", "Session.render_matrix_batch"),
+                ("vibewhl.assembly.render_queue", "RenderJob"),
+            ),
+            description="Persisted named MixVariants and region x variant render matrix with DAWproject sidecar v5 persistence and CLI execution.",
+        ),
+        SubsystemSpec(
+            name="batch_processor",
+            category="workflow",
+            tags=("batch", "audio", "loudness", "wildcards", "convert", "fx"),
+            symbol_refs=(
+                ("vibewhl.assembly.batch_processor", "batch_process_audio"),
+                ("vibewhl.assembly.batch_processor", "BatchProcessReport"),
+                ("vibewhl.assembly.batch_processor", "expand_batch_inputs"),
+                ("vibewhl.assembly.batch_processor", "format_batch_output_name"),
+            ),
+            description="Multi-file batch audio processor with FXChain, loudness targeting, format conversion, wildcard naming, and dry-run/overwrite guards.",
+        ),
+        SubsystemSpec(
+            name="video_audio_io",
+            category="io",
+            tags=("video", "mp4", "mov", "ffmpeg", "extract", "mux", "timecode"),
+            symbol_refs=(
+                ("vibewhl.core.video", "probe_video_metadata"),
+                ("vibewhl.core.video", "extract_audio_from_video"),
+                ("vibewhl.core.video", "mux_audio_into_video"),
+                ("vibewhl.core.video", "VideoMetadata"),
+                ("vibewhl.core.video", "VideoMuxResult"),
+            ),
+            description="Opt-in FFmpeg MP4/MOV video metadata probing, audio stream selection/extraction, and stream-copy video muxing with timecode sync.",
         ),
     )
 

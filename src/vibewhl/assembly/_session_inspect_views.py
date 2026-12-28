@@ -5,16 +5,14 @@ import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
-from vibewhl.assembly._session_models import (
-    _normalize_sends,
-)
+from vibewhl.assembly._session_groove import serialize_grooves_view
+from vibewhl.assembly._session_inspect_text import serialize_control_room_view
+from vibewhl.assembly._session_models import _normalize_sends
+from vibewhl.assembly._session_render_matrix import inspect_render_matrix_view
+from vibewhl.assembly._session_spatial import serialize_spatial_placements_view
 from vibewhl.core.midi_fx_rack import MidiFXRack
-from vibewhl.core.modulation import (
-    _modulator_params,
-)
-from vibewhl.core.playlist import (
-    clip_summary,
-)
+from vibewhl.core.modulation import _modulator_params
+from vibewhl.core.playlist import clip_summary
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 
 if TYPE_CHECKING:
@@ -399,6 +397,10 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 "follow_chords": t.follow_chords,
                 "follow_key": t.follow_key,
                 "key_mode": t.key_mode,
+                "groove": t.groove
+                if isinstance(t.groove, str)
+                else (t.groove.name if t.groove is not None else None),
+                "groove_sync": bool(t.groove_sync),
                 "overlap_mode": t.overlap_mode,
                 "tuning": self._tuning_for_inspect(t.tuning)["name"]
                 if t.tuning is not None
@@ -602,38 +604,23 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
             ],
             "master_gain_db": self._json_safe(self.master_gain_db),
             "master_width": self._json_safe(self.master_width),
+            "delay_compensation": bool(self.delay_compensation),
             "master_fx_stages": self._fx_stage_names(self.master_fx),
             "master_fx_stage_details": self._fx_stage_details(self.master_fx),
             "post_master_fx_stages": self._fx_stage_names(self.post_master_fx),
             "post_master_fx_stage_details": self._fx_stage_details(self.post_master_fx),
-            "control_room": {
-                "enabled": bool(self.control_room.enabled),
-                "dim_db": self._json_safe(self.control_room.dim_db),
-                "mono": bool(self.control_room.mono),
-                "speaker_profile": self.control_room.speaker_profile,
-                "channel_mode": self.control_room.channel_mode,
-                "crossfeed": bool(self.control_room.crossfeed),
-                "crossfeed_cutoff_hz": self._json_safe(
-                    self.control_room.crossfeed_cutoff_hz
-                ),
-                "crossfeed_feed_db": self._json_safe(
-                    self.control_room.crossfeed_feed_db
-                ),
-                "headphone_cal": (
-                    [
-                        {
-                            "freq_hz": self._json_safe(b.freq_hz),
-                            "gain_db": self._json_safe(b.gain_db),
-                            "q": self._json_safe(b.q),
-                        }
-                        for b in self.control_room.headphone_cal
-                    ]
-                    if self.control_room.headphone_cal is not None
-                    else None
-                ),
-                "fx_stages": self._fx_stage_names(self.control_room.fx),
-                "fx_stage_details": self._fx_stage_details(self.control_room.fx),
-            },
+            "control_room": serialize_control_room_view(
+                self.control_room,
+                json_safe=self._json_safe,
+                fx_stage_names=self._fx_stage_names,
+                fx_stage_details=self._fx_stage_details,
+            ),
+            "spatial_placements": serialize_spatial_placements_view(
+                self, self._json_safe
+            ),
+            "grooves": serialize_grooves_view(self),
+            "groove_track": self.groove_track,
+            **inspect_render_matrix_view(self),
             "cue_mixes": {
                 cname: {
                     "name": cm.name,

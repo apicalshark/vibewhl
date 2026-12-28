@@ -14,7 +14,7 @@ import dataclasses
 import inspect
 import math
 import warnings
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -25,6 +25,7 @@ from vibewhl.assembly._session_buses import _SessionBusesMixin
 from vibewhl.assembly._session_export import _SessionExportMixin
 from vibewhl.assembly._session_folders import _SessionFoldersMixin
 from vibewhl.assembly._session_freeze import _SessionFreezeMixin
+from vibewhl.assembly._session_groove import _SessionGrooveMixin
 from vibewhl.assembly._session_inspect import _SessionInspectMixin
 from vibewhl.assembly._session_inspect_views import _SessionInspectViewsMixin
 from vibewhl.assembly._session_mix_graph import _SessionMixGraphMixin
@@ -81,6 +82,7 @@ from vibewhl.core.timeline import Timeline
 from vibewhl.core.validation import ValidationIssue, ValidationReport
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.master import master_bus
+from vibewhl.theory.groove import GrooveTemplate
 from vibewhl.theory.meter import MeterMap
 
 if TYPE_CHECKING:
@@ -111,6 +113,7 @@ class Session(
     _SessionRoutingMixin,
     _SessionMonitorMixin,
     _SessionSpatialMixin,
+    _SessionGrooveMixin,
     _SessionFoldersMixin,
     _SessionInspectMixin,
     _SessionInspectViewsMixin,
@@ -147,6 +150,10 @@ class Session(
     playlist: Playlist = field(default_factory=Playlist)
     cache_dir: str | Path | None = None
     delay_compensation: bool = True
+    grooves: dict[str, GrooveTemplate] = field(default_factory=dict)
+    groove_track: str | None = None
+    mix_variants: dict[str, MixVariant] = field(default_factory=dict)
+    render_matrix: dict[str, list[str]] = field(default_factory=dict)
     tuning_system: InitVar[Any | None] = None
     _render_midi_cache: (
         dict[tuple[str, float], tuple[list[Any], list[Any], list[Any]]] | None
@@ -178,6 +185,9 @@ class Session(
         default=None, init=False, repr=False, compare=False
     )
     _last_validated_freeze_fingerprints: dict[str, str] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _spatial_placements: dict[str, dict[str, Any]] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
 
@@ -245,6 +255,86 @@ class Session(
             update_bars=update_bars,
             apply_tempo=apply_tempo,
             apply_meter=apply_meter,
+        )
+
+    def preflight_check(self, **kwargs: Any) -> Any:
+        """Run unified pre-flight mix diagnostics (hygiene, mono-sum loss, masking, tonal balance, delivery)."""
+        from vibewhl.assembly._session_preflight import run_session_preflight
+
+        return run_session_preflight(self, **kwargs)
+
+    def export_pro_cue_sheet(
+        self,
+        *,
+        credits: Any,
+        cues: Any | None = None,
+        production_title: str | None = None,
+        episode_title: str = "",
+        production_company: str = "",
+        fps: float = 24.0,
+        default_usage: str = "BI",
+        csv_path: str | Path | None = None,
+        json_path: str | Path | None = None,
+    ) -> Any:
+        """Build (and optionally write RapidCue CSV / JSON) a PRO music cue sheet for this Session."""
+        from vibewhl.core.pro_cue_sheet import build_pro_cue_sheet_from_session
+
+        sheet = build_pro_cue_sheet_from_session(
+            self,
+            credits=credits,
+            cues=cues,
+            production_title=production_title,
+            episode_title=episode_title,
+            production_company=production_company,
+            fps=fps,
+            default_usage=default_usage,
+        )
+        if csv_path is not None:
+            sheet.to_rapidcue_csv(csv_path)
+        if json_path is not None:
+            sheet.to_json(json_path)
+        return sheet
+
+    def add_mix_variant(self, variant: MixVariant) -> MixVariant:
+        """Persist a named :class:`MixVariant` on this Session."""
+        from vibewhl.assembly._session_render_matrix import add_session_mix_variant
+
+        return add_session_mix_variant(self, variant)
+
+    def remove_mix_variant(self, name: str) -> MixVariant:
+        """Remove a persisted :class:`MixVariant` and scrub it from ``render_matrix``."""
+        from vibewhl.assembly._session_render_matrix import remove_session_mix_variant
+
+        return remove_session_mix_variant(self, name)
+
+    def set_render_matrix(
+        self,
+        selections: Mapping[str, Sequence[str]] | Sequence[tuple[str, str]],
+        *,
+        replace: bool = True,
+    ) -> dict[str, list[str]]:
+        """Persist region x variant render matrix selections on this Session."""
+        from vibewhl.assembly._session_render_matrix import set_session_render_matrix
+
+        return set_session_render_matrix(self, selections, replace=replace)
+
+    def render_matrix_batch(
+        self,
+        out_dir: str | Path,
+        *,
+        regions: Sequence[str] | None = None,
+        variants: Sequence[str] | None = None,
+        **render_kwargs: Any,
+    ) -> dict[str, RenderBundle]:
+        """Render selected region x variant cells from ``session.render_matrix``."""
+        from vibewhl.assembly._session_render_matrix import render_session_matrix
+
+        return render_session_matrix(
+            self,
+            out_dir,
+            regions=regions,
+            variants=variants,
+            **render_kwargs,
         )
 
     def clone(self) -> Session:

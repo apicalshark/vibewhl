@@ -58,6 +58,24 @@ def _make_sweep_and_inverse(
     sample_rate: int,
 ) -> tuple[np.ndarray, np.ndarray]:
     dur, f1, f2 = _validate_sweep_params(duration_s, f_start, f_end, sample_rate)
+    if not math.isfinite(float(amplitude_db)):
+        raise ParameterValidationError(
+            f"amplitude_db must be finite, got {amplitude_db}",
+            parameter="amplitude_db",
+            value=amplitude_db,
+        )
+    if not math.isfinite(float(fade_in_ms)) or float(fade_in_ms) < 0.0:
+        raise ParameterValidationError(
+            f"fade_in_ms must be finite and >= 0, got {fade_in_ms}",
+            parameter="fade_in_ms",
+            value=fade_in_ms,
+        )
+    if not math.isfinite(float(fade_out_ms)) or float(fade_out_ms) < 0.0:
+        raise ParameterValidationError(
+            f"fade_out_ms must be finite and >= 0, got {fade_out_ms}",
+            parameter="fade_out_ms",
+            value=fade_out_ms,
+        )
     n = max(16, round(dur * sample_rate))
     t = np.arange(n, dtype=np.float64) / float(sample_rate)
     ln_ratio = math.log(f2 / f1)
@@ -135,12 +153,12 @@ def _deconvolve_stereo_array(
 
     n_rec = rec_data.shape[1]
     n_inv = inv.size
-    nfft = int(next_fast_len(n_rec + n_inv - 1))
+    linear_start = n_inv - 1
+    raw_len = max(1, n_rec + n_inv - 1 - linear_start)
+    nfft = int(next_fast_len(max(n_rec + n_inv - 1, linear_start + raw_len)))
     inv_fft = rfft(inv, n=nfft)
 
     # Linear IR starts at index (n_inv - 1); nonlinear harmonics appear before it.
-    linear_start = n_inv - 1
-    raw_len = max(1, n_rec + n_inv - 1 - linear_start)
     out_len = raw_len if ir_samples is None else max(1, min(raw_len, int(ir_samples)))
 
     full_ir = np.empty((2, raw_len), dtype=np.float64)
@@ -204,11 +222,29 @@ def deconvolve_sine_sweep(
     packed in true-stereo order ``[LL, LR, RL, RR]``.
     """
     validate_audio_buffer(recorded, parameter="recorded")
+    if recorded.num_samples == 0:
+        raise ParameterValidationError(
+            "recorded audio buffer must not be empty.",
+            parameter="recorded",
+            value=recorded.num_samples,
+        )
     if normalize not in ("none", "peak", "l2"):
         raise ParameterValidationError(
             f"normalize must be 'none', 'peak', or 'l2', got {normalize!r}",
             parameter="normalize",
             value=normalize,
+        )
+    if not math.isfinite(float(trim_fade_out_ms)) or float(trim_fade_out_ms) < 0.0:
+        raise ParameterValidationError(
+            f"trim_fade_out_ms must be finite and >= 0, got {trim_fade_out_ms}",
+            parameter="trim_fade_out_ms",
+            value=trim_fade_out_ms,
+        )
+    if not math.isfinite(float(target_peak_db)):
+        raise ParameterValidationError(
+            f"target_peak_db must be finite, got {target_peak_db}",
+            parameter="target_peak_db",
+            value=target_peak_db,
         )
     if ir_duration_s is not None and (
         not math.isfinite(ir_duration_s) or ir_duration_s <= 0.0
@@ -220,6 +256,12 @@ def deconvolve_sine_sweep(
         )
     if recorded_right is not None:
         validate_audio_buffer(recorded_right, parameter="recorded_right")
+        if recorded_right.num_samples == 0:
+            raise ParameterValidationError(
+                "recorded_right audio buffer must not be empty.",
+                parameter="recorded_right",
+                value=recorded_right.num_samples,
+            )
 
     _, inv = _make_sweep_and_inverse(
         duration_s,

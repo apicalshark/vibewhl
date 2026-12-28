@@ -342,7 +342,7 @@ def test_all_registered_cli_commands_expose_ctx_and_json_option() -> None:
     import typer
 
     commands = cli.app.registered_commands
-    assert len(commands) == 46
+    assert len(commands) == 47
     for cmd_info in commands:
         fn = cmd_info.callback
         assert fn is not None

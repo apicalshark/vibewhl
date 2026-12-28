@@ -19,7 +19,6 @@ from vibewhl.core.dsp import (
     ANTI_DENORMAL_OFFSET,
     SILENCE_FLUSH_THRESHOLD,
     oversampled_process,
-    safe_lfilter,
     safe_sosfilt,
     validate_oversample,
 )
@@ -303,9 +302,9 @@ def _fused_lr4_3band_ms_kernel(
     full_frames = n // frame_len
     rem = n - full_frames * frame_len
     n_frames = full_frames + (1 if rem > 0 else 0)
-    ms_lo = np.empty(n_frames, dtype=np.float64)
-    ms_mid = np.empty(n_frames, dtype=np.float64)
-    ms_hi = np.empty(n_frames, dtype=np.float64)
+    ms_lo = np.zeros(n_frames, dtype=np.float64)
+    ms_mid = np.zeros(n_frames, dtype=np.float64)
+    ms_hi = np.zeros(n_frames, dtype=np.float64)
 
     # Extract SOS coefficients into local scalars for register allocation
     l0_b0, l0_b1, l0_b2, _, l0_a1, l0_a2 = sos_lo_ap[0]
@@ -317,58 +316,47 @@ def _fused_lr4_3band_ms_kernel(
     m1_b0, m1_b1, m1_b2, _, m1_a1, m1_a2 = sos_lp_hi[1]
     h0_b0, h0_b1, h0_b2, _, h0_a1, h0_a2 = sos_hp_hi[0]
     h1_b0, h1_b1, h1_b2, _, h1_a1, h1_a2 = sos_hp_hi[1]
+    tot_lo = tot_mid = tot_hi = 0.0
+    for ch in range(2):
+        z00 = z01 = z10 = z11 = z20 = z21 = 0.0
+        z30 = z31 = z40 = z41 = 0.0
+        z50 = z51 = z60 = z61 = 0.0
+        z70 = z71 = z80 = z81 = 0.0
+        f_idx = f_cnt = 0
+        acc_lo = acc_mid = acc_hi = 0.0
+        for i in range(n):
+            x = float(data[ch, i]) + (1e-200 if (i & 31) == 0 else 0.0)
 
-    # Filter states for L and R (9 biquads x 2 states x 2 channels)
-    z = np.zeros((2, 9, 2), dtype=np.float64)
+            y = l0_b0 * x + z00
+            z00 = l0_b1 * x - l0_a1 * y + z01
+            z01 = l0_b2 * x - l0_a2 * y
+            y2 = l1_b0 * y + z10
+            z10 = l1_b1 * y - l1_a1 * y2 + z11
+            z11 = l1_b2 * y - l1_a2 * y2
+            ylo = l2_b0 * y2 + z20
+            z20 = l2_b1 * y2 - l2_a1 * ylo + z21
+            z21 = l2_b2 * y2 - l2_a2 * ylo
 
-    tot_lo = 0.0
-    tot_mid = 0.0
-    tot_hi = 0.0
-    f_idx = 0
-    f_cnt = 0
-    acc_lo = 0.0
-    acc_mid = 0.0
-    acc_hi = 0.0
+            r1 = hl0_b0 * x + z30
+            z30 = hl0_b1 * x - hl0_a1 * r1 + z31
+            z31 = hl0_b2 * x - hl0_a2 * r1
+            rest = hl1_b0 * r1 + z40
+            z40 = hl1_b1 * r1 - hl1_a1 * rest + z41
+            z41 = hl1_b2 * r1 - hl1_a2 * rest
 
-    for i in range(n):
-        dither = 1e-200 if (i & 31) == 0 else 0.0
-        for ch in range(2):
-            x = float(data[ch, i]) + dither
+            m1 = m0_b0 * rest + z50
+            z50 = m0_b1 * rest - m0_a1 * m1 + z51
+            z51 = m0_b2 * rest - m0_a2 * m1
+            ymid = m1_b0 * m1 + z60
+            z60 = m1_b1 * m1 - m1_a1 * ymid + z61
+            z61 = m1_b2 * m1 - m1_a2 * ymid
 
-            # Low band (3 sections: LR4 LP + allpass)
-            y = l0_b0 * x + z[ch, 0, 0]
-            z[ch, 0, 0] = l0_b1 * x - l0_a1 * y + z[ch, 0, 1]
-            z[ch, 0, 1] = l0_b2 * x - l0_a2 * y
-            y2 = l1_b0 * y + z[ch, 1, 0]
-            z[ch, 1, 0] = l1_b1 * y - l1_a1 * y2 + z[ch, 1, 1]
-            z[ch, 1, 1] = l1_b2 * y - l1_a2 * y2
-            ylo = l2_b0 * y2 + z[ch, 2, 0]
-            z[ch, 2, 0] = l2_b1 * y2 - l2_a1 * ylo + z[ch, 2, 1]
-            z[ch, 2, 1] = l2_b2 * y2 - l2_a2 * ylo
-
-            # HP at lo_cut -> rest
-            r1 = hl0_b0 * x + z[ch, 3, 0]
-            z[ch, 3, 0] = hl0_b1 * x - hl0_a1 * r1 + z[ch, 3, 1]
-            z[ch, 3, 1] = hl0_b2 * x - hl0_a2 * r1
-            rest = hl1_b0 * r1 + z[ch, 4, 0]
-            z[ch, 4, 0] = hl1_b1 * r1 - hl1_a1 * rest + z[ch, 4, 1]
-            z[ch, 4, 1] = hl1_b2 * r1 - hl1_a2 * rest
-
-            # Mid band (LP at hi_cut on rest)
-            m1 = m0_b0 * rest + z[ch, 5, 0]
-            z[ch, 5, 0] = m0_b1 * rest - m0_a1 * m1 + z[ch, 5, 1]
-            z[ch, 5, 1] = m0_b2 * rest - m0_a2 * m1
-            ymid = m1_b0 * m1 + z[ch, 6, 0]
-            z[ch, 6, 0] = m1_b1 * m1 - m1_a1 * ymid + z[ch, 6, 1]
-            z[ch, 6, 1] = m1_b2 * m1 - m1_a2 * ymid
-
-            # Hi band (HP at hi_cut on rest)
-            h1 = h0_b0 * rest + z[ch, 7, 0]
-            z[ch, 7, 0] = h0_b1 * rest - h0_a1 * h1 + z[ch, 7, 1]
-            z[ch, 7, 1] = h0_b2 * rest - h0_a2 * h1
-            yhi = h1_b0 * h1 + z[ch, 8, 0]
-            z[ch, 8, 0] = h1_b1 * h1 - h1_a1 * yhi + z[ch, 8, 1]
-            z[ch, 8, 1] = h1_b2 * h1 - h1_a2 * yhi
+            h1 = h0_b0 * rest + z70
+            z70 = h0_b1 * rest - h0_a1 * h1 + z71
+            z71 = h0_b2 * rest - h0_a2 * h1
+            yhi = h1_b0 * h1 + z80
+            z80 = h1_b1 * h1 - h1_a1 * yhi + z81
+            z81 = h1_b2 * h1 - h1_a2 * yhi
 
             flo = np.float32(ylo)
             fmid = np.float32(ymid)
@@ -384,29 +372,29 @@ def _fused_lr4_3band_ms_kernel(
             acc_mid += dmid * dmid
             acc_hi += dhi * dhi
 
-        f_cnt += 1
-        if f_cnt == frame_len:
-            inv_denom = 1.0 / (2.0 * frame_len)
-            ms_lo[f_idx] = acc_lo * inv_denom
-            ms_mid[f_idx] = acc_mid * inv_denom
-            ms_hi[f_idx] = acc_hi * inv_denom
+            f_cnt += 1
+            if f_cnt == frame_len:
+                inv_denom = 1.0 / (2.0 * frame_len)
+                ms_lo[f_idx] += acc_lo * inv_denom
+                ms_mid[f_idx] += acc_mid * inv_denom
+                ms_hi[f_idx] += acc_hi * inv_denom
+                tot_lo += acc_lo
+                tot_mid += acc_mid
+                tot_hi += acc_hi
+                acc_lo = 0.0
+                acc_mid = 0.0
+                acc_hi = 0.0
+                f_cnt = 0
+                f_idx += 1
+
+        if f_cnt > 0:
+            inv_denom = 1.0 / (2.0 * f_cnt)
+            ms_lo[f_idx] += acc_lo * inv_denom
+            ms_mid[f_idx] += acc_mid * inv_denom
+            ms_hi[f_idx] += acc_hi * inv_denom
             tot_lo += acc_lo
             tot_mid += acc_mid
             tot_hi += acc_hi
-            acc_lo = 0.0
-            acc_mid = 0.0
-            acc_hi = 0.0
-            f_cnt = 0
-            f_idx += 1
-
-    if f_cnt > 0:
-        inv_denom = 1.0 / (2.0 * f_cnt)
-        ms_lo[f_idx] = acc_lo * inv_denom
-        ms_mid[f_idx] = acc_mid * inv_denom
-        ms_hi[f_idx] = acc_hi * inv_denom
-        tot_lo += acc_lo
-        tot_mid += acc_mid
-        tot_hi += acc_hi
 
     inv_tot = 1.0 / (2.0 * n) if n > 0 else 0.0
     return (
@@ -432,7 +420,7 @@ def _fused_comp_band_kernel(
     b_rel: float,
     hop: int,
 ) -> None:
-    """Single-pass fused linked detector, block-rate causal AR envelope, and gain."""
+    """Single-pass fused linked detector, block-rate causal AR envelope, and knot-interpolated gain."""
     n = band.shape[1]
     if n == 0:
         return
@@ -440,8 +428,9 @@ def _fused_comp_band_kernel(
     inv_hop = 1.0 / float(hop)
     y1 = 0.0
     yl = 0.0
-    k0 = 0.0
     k1 = 0.0
+    g0 = 1.0
+    g1 = 1.0
 
     start = 0
     while start < n:
@@ -454,22 +443,21 @@ def _fused_comp_band_kernel(
             s += 0.5 * (abs(float(band[0, i])) + abs(float(band[1, i])))
         v = s / float(c_len)
 
-        # Apply strictly causal ramp from previous knots (k0 -> k1)
-        dk = (k1 - k0) * inv_hop
-        if k0 > thresh or k1 > thresh:
+        # Apply strictly causal linear gain ramp between block knots (g0 -> g1)
+        if g0 < 1.0 or g1 < 1.0:
+            dg = (g1 - g0) * inv_hop
             for j in range(c_len):
-                env = k0 + dk * j
-                if env > thresh:
-                    g = np.float32(np.exp(np.log(env * inv_thresh) * ratio_exp))
-                    band[0, start + j] = np.float32(band[0, start + j] * g)
-                    band[1, start + j] = np.float32(band[1, start + j] * g)
+                g = np.float32(g0 + dg * j)
+                band[0, start + j] = np.float32(band[0, start + j] * g)
+                band[1, start + j] = np.float32(band[1, start + j] * g)
 
-        # Advance decoupled AR peak detector for subsequent blocks
+        # Advance decoupled AR peak detector and compute next knot gain once per block
         y1_rel = a_rel * y1 + b_rel * v
         y1 = max(y1_rel, v)
         yl = a_att * yl + b_att * y1
-        k0 = k1
         k1 = yl
+        g0 = g1
+        g1 = np.exp(np.log(k1 * inv_thresh) * ratio_exp) if k1 > thresh else 1.0
         start = end
 
 
@@ -631,11 +619,45 @@ def apply_3band_mbc(
     return AudioBuffer(out).pad_or_trim(buf.num_samples)
 
 
+def _tape_blend_lp_dc_kernel(
+    dry: np.ndarray,
+    sat: np.ndarray,
+    dry_w: float,
+    wet_w: float,
+    b0: float,
+    b1: float,
+    b2: float,
+    a1: float,
+    a2: float,
+    a_dc: float,
+) -> np.ndarray:
+    """Fused float32 blend + 2nd-order Butterworth LP + 5 Hz DC blocker."""
+    n = dry.shape[1]
+    out = np.empty((2, n), dtype=np.float32)
+    b_dc = 1.0 - a_dc
+    for ch in range(2):
+        z0 = 0.0
+        z1 = 0.0
+        # Initialize DC tracker from first post-LP sample (matching lfilter_zi * y[0])
+        x0 = dry_w * float(dry[ch, 0]) + wet_w * float(sat[ch, 0])
+        lp_dc = b0 * x0
+        for i in range(n):
+            x = dry_w * float(dry[ch, i]) + wet_w * float(sat[ch, i])
+            y = b0 * x + z0
+            z0 = b1 * x - a1 * y + z1
+            z1 = b2 * x - a2 * y
+            lp_dc = a_dc * lp_dc + b_dc * y
+            out[ch, i] = np.float32(y - lp_dc)
+    return out
+
+
 def apply_tape_warmth(
     buf: AudioBuffer, *, warmth: float = 0.0, oversample: int = 4
 ) -> AudioBuffer:
     """Apply oversampled even-harmonic warm tape saturation with HF roll-off and DC blocker."""
     from scipy import signal
+
+    from vibewhl.core._denormal import _get_jit_kernel
 
     factor = validate_oversample(oversample)
     if buf.num_samples == 0:
@@ -660,26 +682,27 @@ def apply_tape_warmth(
             sl[...] = d
         return sig
 
-    sat = oversampled_process(buf.data, _tape_sat, oversample=factor, frames_first=True)
-    blended = (1.0 - 0.45 * w) * buf.data.astype(np.float64) + (0.45 * w) * sat.astype(
-        np.float64
+    sat = oversampled_process(
+        buf.data,
+        _tape_sat,
+        oversample=factor,
+        quality="MQ",
+        frames_first=True,
+        chunk_size=65536,
     )
-
     sos_lp = signal.butter(
         2, 15500.0 - 2000.0 * w, btype="lowpass", fs=SAMPLE_RATE, output="sos"
     )
-    blended = safe_sosfilt(sos_lp, blended, axis=1)
+    b0, b1, b2, _, a1, a2 = (float(v) for v in sos_lp[0])
     a_dc = float(np.exp(-2.0 * np.pi * 5.0 / SAMPLE_RATE))
-    zi_dc = signal.lfilter_zi([1.0 - a_dc], [1.0, -a_dc])
-    lp_dc, _ = safe_lfilter(
-        [1.0 - a_dc],
-        [1.0, -a_dc],
-        blended,
-        axis=1,
-        zi=zi_dc[:, np.newaxis] * blended[:, :1],
+    dry_w = 1.0 - 0.45 * w
+    wet_w = 0.45 * w
+    kernel = _get_jit_kernel(_tape_blend_lp_dc_kernel)
+    out = np.asarray(
+        kernel(buf.data, sat, dry_w, wet_w, b0, b1, b2, a1, a2, a_dc),
+        dtype=np.float32,
     )
-    blended = blended - lp_dc
-    return AudioBuffer(blended.astype(np.float32)).pad_or_trim(buf.num_samples)
+    return AudioBuffer(out).pad_or_trim(buf.num_samples)
 
 
 def apply_ultrasonic_lowpass(

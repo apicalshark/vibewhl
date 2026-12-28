@@ -1523,6 +1523,7 @@ def _build_vibewhl_sidecar_bundle(
                 "link_solo": bool(lg.link_solo),
                 "link_sends": bool(lg.link_sends),
                 "link_comping": bool(lg.link_comping),
+                "link_warp": bool(lg.link_warp),
                 "enabled": bool(lg.enabled),
             }
             for lg in session.link_groups.values()
@@ -1817,7 +1818,20 @@ def _serialize_sidecar_audio_clips(
                 "pan": float(clip.pan),
                 "fade_curve": str(clip.fade_curve),
                 "fx_tail_sec": float(clip.fx_tail_sec),
+                "phase_invert": bool(clip.phase_invert),
+                "groove_timing_amount": float(clip.groove_timing_amount),
+                "groove_velocity_amount": float(clip.groove_velocity_amount),
+                "groove_quantize_amount": float(clip.groove_quantize_amount),
             }
+            if clip.groove is not None:
+                if isinstance(clip.groove, str):
+                    entry["groove"] = clip.groove
+                else:
+                    from vibewhl.assembly._session_groove import (
+                        serialize_groove_template,
+                    )
+
+                    entry["groove"] = serialize_groove_template(clip.groove)
             if clip.pitch_map is not None and hasattr(clip.pitch_map, "to_dict"):
                 entry["pitch_map"] = clip.pitch_map.to_dict()
             if isinstance(clip.fx, FXChain) and len(clip.fx) > 0:
@@ -3236,6 +3250,18 @@ def export_dawproject(
                             "clips",
                             f"{track_name}:AudioClip@{clip.start_beat}.reverse",
                             "AudioClip reverse flag is not supported in .dawproject v1.0.",
+                        )
+                    if bool(clip.phase_invert):
+                        report.add_dropped(
+                            "clips",
+                            f"{track_name}:AudioClip@{clip.start_beat}.phase_invert",
+                            "AudioClip phase_invert flag is not supported in .dawproject v1.0 XML.",
+                        )
+                    if clip.groove is not None:
+                        report.add_dropped(
+                            "groove",
+                            f"{track_name}:AudioClip@{clip.start_beat}.groove",
+                            "AudioClip non-destructive groove is not supported in .dawproject v1.0 XML.",
                         )
                     if abs(float(clip.gain_db)) > 1e-6 or abs(float(clip.pan)) > 1e-6:
                         report.add_dropped(
@@ -5478,6 +5504,33 @@ def import_dawproject(
                                     target_ac.fade_curve = raw_fc  # type: ignore[assignment]
                             if "fx_tail_sec" in ac_info:
                                 target_ac.fx_tail_sec = float(ac_info["fx_tail_sec"])
+                            if "phase_invert" in ac_info:
+                                target_ac.phase_invert = bool(ac_info["phase_invert"])
+                            if "groove" in ac_info:
+                                raw_cg = ac_info["groove"]
+                                if raw_cg is None or isinstance(raw_cg, str):
+                                    target_ac.groove = raw_cg
+                                elif isinstance(raw_cg, dict):
+                                    from vibewhl.assembly._session_groove import (
+                                        deserialize_groove_template,
+                                    )
+
+                                    target_ac.groove = deserialize_groove_template(
+                                        raw_cg,
+                                        f"audio_clips[{t_name!r}].groove",
+                                    )
+                            if "groove_timing_amount" in ac_info:
+                                target_ac.groove_timing_amount = float(
+                                    ac_info["groove_timing_amount"]
+                                )
+                            if "groove_velocity_amount" in ac_info:
+                                target_ac.groove_velocity_amount = float(
+                                    ac_info["groove_velocity_amount"]
+                                )
+                            if "groove_quantize_amount" in ac_info:
+                                target_ac.groove_quantize_amount = float(
+                                    ac_info["groove_quantize_amount"]
+                                )
                             if isinstance(ac_info.get("pitch_map"), dict):
                                 target_ac.pitch_map = AudioPitchMap.from_dict(
                                     ac_info["pitch_map"]
@@ -5546,6 +5599,7 @@ def import_dawproject(
                             link_solo=bool(lg_entry.get("link_solo", True)),
                             link_sends=bool(lg_entry.get("link_sends", True)),
                             link_comping=bool(lg_entry.get("link_comping", False)),
+                            link_warp=bool(lg_entry.get("link_warp", False)),
                             enabled=bool(lg_entry.get("enabled", True)),
                         )
                         session.link_groups[lg_obj.name] = lg_obj

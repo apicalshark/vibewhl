@@ -83,6 +83,24 @@ def _biquad_bandpass(x: np.ndarray, freq_hz: float, q: float, sr: int) -> np.nda
     return lfilter(b / a[0], a / a[0], x.astype(np.float64), axis=-1).astype(np.float32)
 
 
+def _lr4_split(
+    x: np.ndarray, cutoff_hz: float, sr: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """4th-order Linkwitz-Riley complementary low/high crossover (flat mono sum)."""
+    from scipy.signal import butter
+
+    from vibewhl.core.dsp import safe_sosfilt
+
+    nyq = 0.5 * float(sr)
+    wn = float(np.clip(cutoff_hz / nyq, 1e-4, 0.98))
+    sos_lp = butter(2, wn, btype="low", output="sos")
+    sos_hp = butter(2, wn, btype="high", output="sos")
+    xd = x.astype(np.float64, copy=False)
+    lo = safe_sosfilt(sos_lp, safe_sosfilt(sos_lp, xd, axis=-1), axis=-1)
+    hi = safe_sosfilt(sos_hp, safe_sosfilt(sos_hp, xd, axis=-1), axis=-1)
+    return lo.astype(np.float32), hi.astype(np.float32)
+
+
 def _allpass_1d(x: np.ndarray, delay_samples: int, gain: float) -> np.ndarray:
     from vibewhl.core.dsp import schroeder_allpass_1d
 
@@ -1030,14 +1048,16 @@ class SpenseFX(_CallableFX):
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
-        low = _one_pole_lowpass(dry, self.mono_below_hz, sr)
-        high = dry - low
+        low, high = _lr4_split(dry, self.mono_below_hz, sr)
         low_mono = 0.5 * (low[0] + low[1])
         g = 0.6 * self.diffusion
-        hl = _allpass_1d(_allpass_1d(high[0], 53, g), 137, g * 0.85)
-        hr = _allpass_1d(_allpass_1d(high[1], 71, -g), 173, -g * 0.85)
-        mid = 0.5 * (hl + hr)
-        side = 0.5 * (hl - hr) * self.width
+        # Mono-safe M/S widening: keep mid untouched so mono sum has zero comb filtering
+        mid = 0.5 * (high[0] + high[1])
+        raw_side = 0.5 * (high[0] - high[1])
+        diff_side = _allpass_1d(_allpass_1d(mid, 53, g), 137, g * 0.85) - _allpass_1d(
+            _allpass_1d(mid, 71, -g), 173, -g * 0.85
+        )
+        side = raw_side * self.width + 0.35 * self.diffusion * self.width * diff_side
         wet = np.vstack([low_mono + mid + side, low_mono + mid - side]).astype(
             np.float32
         )
@@ -1159,21 +1179,26 @@ class SplayFX(_CallableFX):
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
         n = buf.num_samples
-        low = _one_pole_lowpass(dry, self.low_crossover_hz, sr)
+        low, rest = _lr4_split(dry, self.low_crossover_hz, sr)
         low_m = 0.5 * (low[0] + low[1])
-        rest = dry - low
-        mid = _one_pole_lowpass(rest, self.high_crossover_hz, sr)
-        high = rest - mid
-        # Mid band: Haas delay on right channel
+        mid, high = _lr4_split(rest, self.high_crossover_hz, sr)
+        # Mid band: mono-preserving Haas decorrelation in Side only (0 dB mono comb notches)
+        mid_m = 0.5 * (mid[0] + mid[1])
+        mid_s_raw = 0.5 * (mid[0] - mid[1])
         haas_samps = np.full(
             n, self.haas_ms * self.splay * 0.001 * sr, dtype=np.float64
         )
-        mid_l = mid[0]
-        mid_r = _fractional_delay_1d(mid[1], haas_samps)
-        # High band: complementary allpass phase splay
-        hi_l = _allpass_1d(high[0], 31, 0.55 * min(1.0, self.splay))
-        hi_r = _allpass_1d(high[1], 47, -0.55 * min(1.0, self.splay))
-        wet = np.vstack([low_m + mid_l + hi_l, low_m + mid_r + hi_r]).astype(np.float32)
+        mid_delayed = _fractional_delay_1d(mid_m, haas_samps)
+        mid_s = mid_s_raw + 0.35 * min(1.5, self.splay) * (mid_m - mid_delayed)
+        # High band: mono-preserving allpass phase splay in Side only
+        hi_m = 0.5 * (high[0] + high[1])
+        hi_s_raw = 0.5 * (high[0] - high[1])
+        ap_g = 0.55 * min(1.0, self.splay)
+        hi_diff = 0.5 * (_allpass_1d(hi_m, 31, ap_g) - _allpass_1d(hi_m, 47, -ap_g))
+        hi_s = hi_s_raw + 0.55 * min(1.5, self.splay) * hi_diff
+        total_m = low_m + mid_m + hi_m
+        total_s = mid_s + hi_s
+        wet = np.vstack([total_m + total_s, total_m - total_s]).astype(np.float32)
         return _blend(dry, wet, self.mix)
 
 

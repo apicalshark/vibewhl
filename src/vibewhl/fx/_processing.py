@@ -536,6 +536,9 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         reset: bool = True,
         allow_stateful_callables: bool = False,
         sample_offset: int = 0,
+        gain_match: bool = False,
+        gain_match_method: Literal["lufs", "rms"] = "lufs",
+        gain_match_max_db: float = 24.0,
     ) -> AudioBuffer:
         """Process ``buf`` through all active stages in order.
 
@@ -584,6 +587,33 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                     current = buf_out.pad_or_trim(orig_len) if reset else buf_out
                 pb_batch, pb_tail_samples, pb_tail_fade = [], 0, False
 
+        def _shift_curve(arr: Any, off: int) -> np.ndarray:
+            a = np.asarray(arr)
+            if off <= 0 or a.size == 0:
+                return a
+            n = a.size
+            out = np.empty_like(a)
+            if off >= n:
+                out[:] = a[0]
+            else:
+                out[:off] = a[0]
+                out[off:] = a[: n - off]
+            return out
+
+        def _delay_buf(
+            b: AudioBuffer | None, off: int, length: int
+        ) -> AudioBuffer | None:
+            if b is None or off <= 0:
+                return b
+            out = np.zeros((2, length), dtype=np.float32)
+            if off < length:
+                n = min(b.num_samples, length - off)
+                if n > 0:
+                    out[:, off : off + n] = b.data[:, :n]
+            return AudioBuffer._from_trusted(out)
+
+        cum_lat = 0
+
         for idx, stage in enumerate(self._stages):
             stage_curves = compiled.get(idx)
             has_enabled_mod = bool(
@@ -598,18 +628,46 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
             )
             if not stage.enabled and not has_enabled_mod:
                 continue
+            eff_sc_trig = (
+                _delay_buf(sidechain_trigger, cum_lat, current.num_samples)
+                if cum_lat > 0 and sidechain_trigger is not None
+                else sidechain_trigger
+            )
+            if cum_lat > 0 and sidechain_resolver is not None:
+                _lat_c = cum_lat
+                _cur_len = current.num_samples
+                _base_res = sidechain_resolver
+
+                def _shifted_res(
+                    key: str,
+                    _off: int = _lat_c,
+                    _ln: int = _cur_len,
+                    _fn: Callable[[str], AudioBuffer | None] = _base_res,
+                ) -> AudioBuffer | None:
+                    return _delay_buf(_fn(key), _off, _ln)
+
+                eff_sc_res: Callable[[str], AudioBuffer | None] | None = _shifted_res
+            else:
+                eff_sc_res = sidechain_resolver
+
             if stage_curves:
                 if stage.mix <= 0.0 and not has_mix_mod:
                     continue
                 _flush_pb()
+                eff_curves = (
+                    {k: _shift_curve(v, cum_lat) for k, v in stage_curves.items()}
+                    if cum_lat > 0
+                    else stage_curves
+                )
                 current = self._process_stage_modulated(
                     stage,
                     current,
-                    stage_curves,  # type: ignore[arg-type]
+                    eff_curves,  # type: ignore[arg-type]
                     timeline=timeline,
-                    sidechain_trigger=sidechain_trigger,
-                    sidechain_resolver=sidechain_resolver,
+                    sidechain_trigger=eff_sc_trig,
+                    sidechain_resolver=eff_sc_res,
                 )
+                cum_lat += max(0, int(stage.latency_samples))
                 continue
             if stage.mix <= 0.0:
                 continue
@@ -633,6 +691,7 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                 if t_samps > pb_tail_samples:
                     pb_tail_samples, pb_tail_fade = t_samps, t_fade
                 pb_batch.append(stage.processor)
+                cum_lat += max(0, int(stage.latency_samples))
             else:
                 _flush_pb()
                 t_samps, t_fade = (
@@ -649,8 +708,8 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                     stage,
                     stage_in,
                     timeline=timeline,
-                    sidechain_trigger=sidechain_trigger,
-                    sidechain_resolver=sidechain_resolver,
+                    sidechain_trigger=eff_sc_trig,
+                    sidechain_resolver=eff_sc_res,
                     reset=reset,
                 )
                 if t_samps > 0 and t_fade:
@@ -659,8 +718,19 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                     arr = apply_tail_fade_out(res.data.astype(np.float64, copy=True))
                     res = AudioBuffer(arr.astype(np.float32))
                 current = res
+                cum_lat += max(0, int(stage.latency_samples))
 
         _flush_pb()
+        if gain_match:
+            from vibewhl.fx._gain_match import apply_gain_match
+
+            current = apply_gain_match(
+                buf,
+                current,
+                method=gain_match_method,
+                max_boost_db=float(gain_match_max_db),
+                max_cut_db=float(gain_match_max_db),
+            )
         return current
 
     def process_file(

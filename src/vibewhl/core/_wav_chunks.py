@@ -307,11 +307,12 @@ class BwfMetadata:
 
 @dataclass(frozen=True)
 class CueMarker:
-    """WAV ``cue `` + ``LIST adtl`` (``labl``) timeline marker."""
+    """WAV ``cue `` + ``LIST adtl`` (``labl`` / ``note``) timeline marker."""
 
     position_samples: int
     label: str = ""
     cue_id: int | None = None
+    note: str = ""
 
     def __post_init__(self) -> None:
         if isinstance(self.position_samples, bool) or not isinstance(
@@ -329,6 +330,74 @@ class CueMarker:
                 value=self.position_samples,
                 valid_range=">= 0",
             )
+        if not isinstance(self.note, str):
+            raise ParameterValidationError(
+                f"CueMarker.note must be a str, got {type(self.note).__name__}",
+                parameter="CueMarker.note",
+                value=self.note,
+            )
+
+
+@dataclass(frozen=True)
+class AcidMetadata:
+    """Sony ACID WAV ``acid`` chunk metadata (tempo, beats, meter, root note, loop flags)."""
+
+    tempo: float = 120.0
+    num_beats: int = 4
+    root_note: int = 60
+    meter_numerator: int = 4
+    meter_denominator: int = 4
+    flags: int = (
+        0x02  # bit 0=one-shot, bit 1=root note set, bit 2=stretch, bit 3=disk-based
+    )
+
+    def __post_init__(self) -> None:
+        for name in (
+            "num_beats",
+            "root_note",
+            "meter_numerator",
+            "meter_denominator",
+            "flags",
+        ):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ParameterValidationError(
+                    f"AcidMetadata.{name} must be an int, got {val!r}",
+                    parameter=f"AcidMetadata.{name}",
+                    value=val,
+                )
+        if not (0 <= self.root_note <= 127):
+            raise ParameterValidationError(
+                f"AcidMetadata.root_note must be in [0, 127], got {self.root_note}",
+                parameter="AcidMetadata.root_note",
+                value=self.root_note,
+                valid_range="[0, 127]",
+            )
+        if self.num_beats < 0:
+            raise ParameterValidationError(
+                f"AcidMetadata.num_beats must be >= 0, got {self.num_beats}",
+                parameter="AcidMetadata.num_beats",
+                value=self.num_beats,
+                valid_range=">= 0",
+            )
+        if self.meter_numerator < 1 or self.meter_denominator < 1:
+            raise ParameterValidationError(
+                f"AcidMetadata meter must be positive, got {self.meter_numerator}/{self.meter_denominator}",
+                parameter="AcidMetadata.meter",
+                value=(self.meter_numerator, self.meter_denominator),
+            )
+        if (
+            isinstance(self.tempo, bool)
+            or not isinstance(self.tempo, (int, float))
+            or float(self.tempo) < 0.0
+        ):
+            raise ParameterValidationError(
+                f"AcidMetadata.tempo must be a non-negative number, got {self.tempo!r}",
+                parameter="AcidMetadata.tempo",
+                value=self.tempo,
+                valid_range=">= 0",
+            )
+        object.__setattr__(self, "tempo", float(self.tempo))
 
 
 @dataclass(frozen=True)
@@ -552,11 +621,11 @@ def build_bext_chunk(bwf: BwfMetadata) -> bytes:
 
 
 def build_cue_and_adtl_chunks(markers: Sequence[CueMarker]) -> bytes:
-    """Serialize ``CueMarker`` items into ``cue `` and optional ``LIST adtl`` chunks."""
+    """Serialize ``CueMarker`` items into ``cue `` and optional ``LIST adtl`` (``labl``/``note``) chunks."""
     if not markers:
         return b""
     cue_body = bytearray(struct.pack("<I", len(markers)))
-    labl_chunks = bytearray()
+    adtl_subchunks = bytearray()
     for idx, marker in enumerate(markers, start=1):
         cid = marker.cue_id if marker.cue_id is not None else idx
         pos = int(marker.position_samples)
@@ -574,13 +643,69 @@ def build_cue_and_adtl_chunks(markers: Sequence[CueMarker]) -> bytes:
         if marker.label:
             label_bytes = marker.label.encode("utf-8", errors="replace") + b"\x00"
             labl_payload = struct.pack("<I", cid) + label_bytes
-            labl_chunks.extend(_wrap_riff_chunk(b"labl", labl_payload))
+            adtl_subchunks.extend(_wrap_riff_chunk(b"labl", labl_payload))
+        if marker.note:
+            note_bytes = marker.note.encode("utf-8", errors="replace") + b"\x00"
+            note_payload = struct.pack("<I", cid) + note_bytes
+            adtl_subchunks.extend(_wrap_riff_chunk(b"note", note_payload))
 
     out = bytearray(_wrap_riff_chunk(b"cue ", bytes(cue_body)))
-    if labl_chunks:
-        adtl_payload = b"adtl" + bytes(labl_chunks)
+    if adtl_subchunks:
+        adtl_payload = b"adtl" + bytes(adtl_subchunks)
         out.extend(_wrap_riff_chunk(b"LIST", adtl_payload))
     return bytes(out)
+
+
+def build_smpl_unity_chunk(
+    midi_unity_note: int,
+    *,
+    sample_rate: int = 48000,
+    midi_pitch_fraction: int = 0,
+) -> bytes:
+    """Serialize a loop-free RIFF ``smpl`` chunk carrying ``midi_unity_note``."""
+    if isinstance(midi_unity_note, bool) or not isinstance(midi_unity_note, int):
+        raise ParameterValidationError(
+            f"midi_unity_note must be an int, got {midi_unity_note!r}",
+            parameter="midi_unity_note",
+            value=midi_unity_note,
+        )
+    if not (0 <= midi_unity_note <= 127):
+        raise ParameterValidationError(
+            f"midi_unity_note must be in [0, 127], got {midi_unity_note}",
+            parameter="midi_unity_note",
+            value=midi_unity_note,
+            valid_range="[0, 127]",
+        )
+    sample_period_ns = round(1_000_000_000 / max(1, int(sample_rate)))
+    header = struct.pack(
+        "<9I",
+        0,  # manufacturer
+        0,  # product
+        sample_period_ns,
+        int(midi_unity_note),
+        int(midi_pitch_fraction),
+        0,  # smpte_format
+        0,  # smpte_offset
+        0,  # num_sample_loops
+        0,  # sampler_data
+    )
+    return _wrap_riff_chunk(b"smpl", header)
+
+
+def build_acid_chunk(acid: AcidMetadata) -> bytes:
+    """Serialize ``AcidMetadata`` into a 24-byte RIFF ``acid`` chunk."""
+    payload = struct.pack(
+        "<IHHfIHHf",
+        int(acid.flags) & 0xFFFFFFFF,
+        int(acid.root_note) & 0xFFFF,
+        0x8000,
+        0.0,
+        int(acid.num_beats) & 0xFFFFFFFF,
+        int(acid.meter_denominator) & 0xFFFF,
+        int(acid.meter_numerator) & 0xFFFF,
+        float(acid.tempo),
+    )
+    return _wrap_riff_chunk(b"acid", payload)
 
 
 def build_smpl_chunk(loop: SamplerLoop, *, sample_rate: int = 48000) -> bytes:
@@ -641,6 +766,8 @@ def append_wav_riff_chunks(
     bwf: BwfMetadata | None = None,
     cue_markers: Sequence[CueMarker] = (),
     sampler_loop: SamplerLoop | None = None,
+    sampler_unity_note: int | None = None,
+    acid: AcidMetadata | None = None,
     ixml: IxmlMetadata | None = None,
     adm: AdmMetadata | None = None,
     sample_rate: int = 48000,
@@ -652,7 +779,8 @@ def append_wav_riff_chunks(
     frames into memory.
 
     Returns the tuple of logical metadata keys written
-    (``'bwf'``, ``'cue_markers'``, ``'sampler_loop'``, ``'ixml'``, ``'adm'``).
+    (``'bwf'``, ``'cue_markers'``, ``'sampler_loop'``, ``'sampler_unity_note'``,
+    ``'acid'``, ``'ixml'``, ``'adm'``).
     """
     chunks = bytearray()
     written: list[str] = []
@@ -665,6 +793,14 @@ def append_wav_riff_chunks(
     if sampler_loop is not None:
         chunks.extend(build_smpl_chunk(sampler_loop, sample_rate=sample_rate))
         written.append("sampler_loop")
+    elif sampler_unity_note is not None:
+        chunks.extend(
+            build_smpl_unity_chunk(sampler_unity_note, sample_rate=sample_rate)
+        )
+        written.append("sampler_unity_note")
+    if acid is not None:
+        chunks.extend(build_acid_chunk(acid))
+        written.append("acid")
     if ixml is not None:
         chunks.extend(build_ixml_chunk(ixml))
         written.append("ixml")
@@ -719,11 +855,12 @@ def append_wav_riff_chunks(
 
 
 def read_wav_riff_chunks(wav_path: str | Path) -> dict[str, Any]:
-    """Parse ``bext``, ``cue ``, ``LIST adtl`` (``labl``), ``smpl``, ``iXML``, and ``ds64`` chunks from a WAV or RF64 file."""
+    """Parse ``bext``, ``cue ``, ``LIST adtl`` (``labl``/``note``), ``smpl``, ``acid``, ``iXML``, and ``ds64`` chunks from a WAV or RF64 file."""
     p = Path(wav_path)
     out: dict[str, Any] = {}
     cue_positions: dict[int, int] = {}
     cue_labels: dict[int, str] = {}
+    cue_notes: dict[int, str] = {}
 
     with p.open("rb") as fh:
         fh.seek(0, 2)
@@ -785,6 +922,7 @@ def read_wav_riff_chunks(wav_path: str | Path) -> dict[str, Any]:
                 b"cue ",
                 b"LIST",
                 b"smpl",
+                b"acid",
                 b"iXML",
                 b"axml",
                 b"chna",
@@ -869,6 +1007,36 @@ def read_wav_riff_chunks(wav_path: str | Path) -> dict[str, Any]:
                             .decode("utf-8", errors="replace")
                         )
                         cue_labels[cue_id] = lbl
+                    elif sub_id == b"note" and len(sub_data) >= 4:
+                        cue_id = struct.unpack_from("<I", sub_data, 0)[0]
+                        note_txt = (
+                            sub_data[4:]
+                            .split(b"\x00", 1)[0]
+                            .decode("utf-8", errors="replace")
+                        )
+                        cue_notes[cue_id] = note_txt
+            elif cid == b"acid" and len(payload) >= 24:
+                (
+                    a_flags,
+                    a_root,
+                    _unk1,
+                    _unk2,
+                    a_beats,
+                    a_den,
+                    a_num,
+                    a_tempo,
+                ) = struct.unpack_from("<IHHfIHHf", payload, 0)
+                out["acid"] = {
+                    "flags": int(a_flags),
+                    "root_note": int(a_root),
+                    "num_beats": int(a_beats),
+                    "meter_denominator": int(a_den),
+                    "meter_numerator": int(a_num),
+                    "tempo": float(a_tempo),
+                    "one_shot": bool(a_flags & 0x01),
+                    "root_note_set": bool(a_flags & 0x02),
+                    "stretch": bool(a_flags & 0x04),
+                }
             elif cid == b"smpl" and len(payload) >= 36:
                 fields = struct.unpack_from("<9I", payload, 0)
                 num_loops = fields[7]
@@ -1051,6 +1219,7 @@ def read_wav_riff_chunks(wav_path: str | Path) -> dict[str, Any]:
                 "cue_id": cid,
                 "position_samples": pos_val,
                 "label": cue_labels.get(cid, ""),
+                "note": cue_notes.get(cid, ""),
             }
             for cid, pos_val in sorted(cue_positions.items())
         ]

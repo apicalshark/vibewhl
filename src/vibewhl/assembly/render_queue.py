@@ -38,6 +38,8 @@ _ALLOWED_RENDER_JOB_KEYS: frozenset[str] = frozenset(
         "section",
         "bars",
         "tracks",
+        "variants",
+        "render_matrix",
         "click_track",
         "click_gain_db",
         "count_in_bars",
@@ -68,6 +70,8 @@ class RenderJob:
     section: str | None = None
     bars: str | None = None
     tracks: tuple[str, ...] | None = None
+    variants: tuple[str, ...] | None = None
+    render_matrix: bool = False
     click_track: bool | None = None
     click_gain_db: float | None = None
     count_in_bars: int | None = None
@@ -86,6 +90,10 @@ class RenderJob:
             self.tracks, (str, bytes)
         ):
             object.__setattr__(self, "tracks", tuple(str(t) for t in self.tracks))
+        if isinstance(self.variants, Sequence) and not isinstance(
+            self.variants, (str, bytes)
+        ):
+            object.__setattr__(self, "variants", tuple(str(v) for v in self.variants))
         if self.section is not None and self.bars is not None:
             raise ParameterValidationError(
                 "RenderJob cannot combine 'section' and 'bars'.",
@@ -230,6 +238,16 @@ class RenderJob:
                     else None
                 )
             ),
+            variants=(
+                tuple(str(v).strip() for v in data["variants"].split(",") if v.strip())
+                if isinstance(data.get("variants"), str)
+                else (
+                    tuple(str(v) for v in data["variants"])
+                    if isinstance(data.get("variants"), Sequence)
+                    else None
+                )
+            ),
+            render_matrix=bool(data.get("render_matrix", False)),
             click_track=(
                 bool(data["click_track"])
                 if data.get("click_track") is not None
@@ -351,6 +369,10 @@ def _build_render_cli_args(job: RenderJob, *, force_dry_run: bool) -> list[str]:
         cmd.extend(["--bars", job.bars])
     if job.tracks:
         cmd.extend(["--tracks", ",".join(job.tracks)])
+    if job.variants:
+        cmd.extend(["--variants", ",".join(job.variants)])
+    if job.render_matrix:
+        cmd.append("--render-matrix")
     if job.click_track is True:
         cmd.append("--click-track")
     elif job.click_track is False:

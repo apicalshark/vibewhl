@@ -36,10 +36,11 @@ def format_session_inspect_text(
         if info.get("pan_law") and info["pan_law"] != "-3db_compensated"
         else ""
     )
+    pdc_s = " | PDC=off" if info.get("delay_compensation") is False else ""
     lines = [
         (
             f"Session '{info['title']}' | {info['bpm']:.1f} BPM | {info['bars']} bars "
-            f"({meter_s}, {info['duration_seconds']:.2f}s){pan_law_s}"
+            f"({meter_s}, {info['duration_seconds']:.2f}s){pan_law_s}{pdc_s}"
         )
     ]
     tuning_info = info["tuning_system"]
@@ -187,6 +188,12 @@ def format_session_inspect_text(
         or abs(float(cr.get("dim_db") or 0.0)) > 1e-9
         or cr.get("mono")
         or cr.get("fx_stages")
+        or (cr.get("speaker_profile") and cr.get("speaker_profile") != "nearfield")
+        or (cr.get("channel_mode") and cr.get("channel_mode") != "stereo")
+        or cr.get("crossfeed")
+        or cr.get("codec_preview")
+        or cr.get("loudness_target")
+        or (cr.get("spatial_folddown") and cr.get("spatial_folddown") != "none")
     ):
         cr_parts = [
             f"enabled={cr.get('enabled', True)}",
@@ -194,12 +201,36 @@ def format_session_inspect_text(
         ]
         if cr.get("mono"):
             cr_parts.append("mono")
+        if cr.get("speaker_profile") and cr.get("speaker_profile") != "nearfield":
+            cr_parts.append(f"speaker={cr['speaker_profile']}")
+        if cr.get("channel_mode") and cr.get("channel_mode") != "stereo":
+            cr_parts.append(f"channel={cr['channel_mode']}")
+        if cr.get("crossfeed"):
+            cr_parts.append("crossfeed")
+        if cr.get("codec_preview"):
+            art_s = " (artifacts)" if cr.get("codec_artifacts_only") else ""
+            cr_parts.append(
+                f"codec={cr['codec_preview']}@{cr.get('codec_bitrate', '128k')}{art_s}"
+            )
+        if cr.get("loudness_target"):
+            cr_parts.append(f"loudness={cr['loudness_target']}")
+        if cr.get("spatial_folddown") and cr.get("spatial_folddown") != "none":
+            cr_parts.append(f"folddown={cr['spatial_folddown']}")
         if cr.get("fx_stages"):
             cr_labels = format_fx_stages(
                 cr["fx_stages"], cr.get("fx_stage_details", [])
             )
             cr_parts.append(f"fx={cr_labels}")
         lines.append("Control Room: " + ", ".join(cr_parts))
+    sp_map = info.get("spatial_placements") or {}
+    if sp_map:
+        lines.append(
+            "Spatial Placements: "
+            + ", ".join(
+                f"{tn}(az={float(sp['azimuth_deg']):+.0f}deg, el={float(sp['elevation_deg']):+.0f}deg, d={float(sp['distance_m']):.1f}m, {sp['role']})"
+                for tn, sp in sp_map.items()
+            )
+        )
     ref = info.get("reference", {})
     if ref.get("loaded"):
         ref_name = ref.get("name") or "reference"
@@ -334,3 +365,49 @@ def collect_midi_fx_targets(
                 entry["target_aliases"] = list(dict.fromkeys(target_aliases))
             entries.append(entry)
     return entries
+
+
+def serialize_control_room_view(
+    control_room: Any,
+    *,
+    json_safe: Callable[[Any], Any],
+    fx_stage_names: Callable[[Any], list[str]],
+    fx_stage_details: Callable[[Any], list[dict[str, Any]]],
+) -> dict[str, Any]:
+    """Serialize ``Session.control_room`` for ``Session.inspect()``."""
+    return {
+        "enabled": bool(control_room.enabled),
+        "dim_db": json_safe(control_room.dim_db),
+        "mono": bool(control_room.mono),
+        "speaker_profile": control_room.speaker_profile,
+        "channel_mode": control_room.channel_mode,
+        "crossfeed": bool(control_room.crossfeed),
+        "crossfeed_cutoff_hz": json_safe(control_room.crossfeed_cutoff_hz),
+        "crossfeed_feed_db": json_safe(control_room.crossfeed_feed_db),
+        "codec_preview": control_room.codec_preview,
+        "codec_bitrate": control_room.codec_bitrate,
+        "codec_artifacts_only": bool(control_room.codec_artifacts_only),
+        "loudness_target": (
+            control_room.loudness_target.name
+            if control_room.loudness_target is not None
+            and not isinstance(control_room.loudness_target, str)
+            else control_room.loudness_target
+        ),
+        "loudness_allow_boost": bool(control_room.loudness_allow_boost),
+        "spatial_folddown": str(control_room.spatial_folddown),
+        "gain_match": bool(control_room.gain_match),
+        "headphone_cal": (
+            [
+                {
+                    "freq_hz": json_safe(b.freq_hz),
+                    "gain_db": json_safe(b.gain_db),
+                    "q": json_safe(b.q),
+                }
+                for b in control_room.headphone_cal
+            ]
+            if control_room.headphone_cal is not None
+            else None
+        ),
+        "fx_stages": fx_stage_names(control_room.fx),
+        "fx_stage_details": fx_stage_details(control_room.fx),
+    }

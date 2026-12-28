@@ -59,6 +59,10 @@ TRACK_FREEZE_FIELD_CLASSIFICATION: dict[str, str] = {
     "tuning": "source_only",
     "overlap_mode": "source_only",
     "folder": "post_strip_live",
+    "groove": "source_only",
+    "groove_sync": "source_only",
+    "groove_timing_amount": "source_only",
+    "groove_velocity_amount": "source_only",
     "_playlist": "internal_state",
     "freeze_state": "internal_state",
 }
@@ -335,6 +339,9 @@ def track_freeze_fingerprint(
             {
                 "trim_db": _serialize_value(track.trim_db),
                 "phase_invert": bool(track.phase_invert),
+                "delay_compensation": bool(
+                    getattr(session, "delay_compensation", True)
+                ),
                 "fx": fx_payload,
                 "automation_clips": relevant_auto_clips,
                 "incoming_sidechain_sends": sc_sends_payload,

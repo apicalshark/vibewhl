@@ -301,22 +301,35 @@ class _SessionFoldersMixin(_SessionMixinHost):
         if name not in self.folders:
             raise LookupValidationError(f"Unknown folder '{name}'")
         folder = self.folders.pop(name)
+        parent_folder = (
+            self.folders.get(folder.parent) if folder.parent is not None else None
+        )
+        parent_summing_bus = (
+            parent_folder.bus
+            if (
+                parent_folder is not None
+                and parent_folder.kind == "summing"
+                and parent_folder.bus
+            )
+            else None
+        )
         for track in self.tracks.values():
             if track.folder == name:
                 track.folder = folder.parent
                 if (
-                    folder.parent is not None
-                    and folder.parent in self.folders
-                    and track.name not in self.folders[folder.parent].children
+                    parent_folder is not None
+                    and track.name not in parent_folder.children
                 ):
-                    self.folders[folder.parent].children.append(track.name)
+                    parent_folder.children.append(track.name)
                 if folder.kind == "summing" and folder.bus and track.bus == folder.bus:
-                    track.bus = "master"
+                    track.bus = parent_summing_bus or "master"
+                elif parent_summing_bus is not None and track.bus == "master":
+                    track.bus = parent_summing_bus
         for sub in self.folders.values():
             if sub.parent == name:
                 sub.parent = folder.parent
         if remove_bus and folder.bus and folder.bus in self.buses:
-            self.buses.pop(folder.bus, None)
+            self.remove_bus(folder.bus)
         return folder
 
     def assign_to_folder(
@@ -328,6 +341,7 @@ class _SessionFoldersMixin(_SessionMixinHost):
         if track_name not in self.tracks:
             raise LookupValidationError(f"Unknown track '{track_name}'")
         track = self.tracks[track_name]
+        prev: FolderTrack | None = None
         # Remove from previous folder
         if track.folder is not None and track.folder in self.folders:
             prev = self.folders[track.folder]
@@ -335,6 +349,13 @@ class _SessionFoldersMixin(_SessionMixinHost):
                 prev.children.remove(track_name)
         if folder_name is None:
             track.folder = None
+            if (
+                prev is not None
+                and prev.kind == "summing"
+                and prev.bus
+                and track.bus == prev.bus
+            ):
+                track.bus = "master"
             return track
         if folder_name not in self.folders:
             raise LookupValidationError(f"Unknown folder '{folder_name}'")
@@ -344,6 +365,13 @@ class _SessionFoldersMixin(_SessionMixinHost):
             folder.children.append(track_name)
         if folder.kind == "summing" and folder.bus is not None:
             track.bus = folder.bus
+        elif (
+            prev is not None
+            and prev.kind == "summing"
+            and prev.bus
+            and track.bus == prev.bus
+        ):
+            track.bus = "master"
         return track
 
     def get_folder_tree(self) -> list[dict[str, Any]]:
@@ -448,3 +476,19 @@ class _SessionFoldersMixin(_SessionMixinHost):
             min_gap_ms=min_gap_ms,
             sensitivity=sensitivity,
         )
+
+
+def cascade_group_members(
+    session: Any, old_name: str, new_name: str | None, *, prefix: str
+) -> None:
+    """Remove or rename ``old_name`` / ``{prefix}:{old_name}`` across VCA and link groups."""
+    old_qual = f"{prefix}:{old_name}"
+    for grp in (*session.vca_groups.values(), *session.link_groups.values()):
+        if new_name is None:
+            grp.members = [m for m in grp.members if m not in (old_name, old_qual)]
+        else:
+            new_qual = f"{prefix}:{new_name}"
+            grp.members = [
+                new_name if m == old_name else (new_qual if m == old_qual else m)
+                for m in grp.members
+            ]

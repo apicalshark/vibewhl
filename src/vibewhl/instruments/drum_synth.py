@@ -4,13 +4,18 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.dsp import oversampled_process, polyblep_square_bank_os
+from vibewhl.core.dsp import (
+    oversampled_process,
+    oversampled_saturate,
+    polyblep_square_bank_os,
+)
 from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments.protocol import (
@@ -209,6 +214,21 @@ def ds_patch(model: DrumSynthModel = "kick", **overrides: Any) -> DrumSynthPatch
     return DrumSynthPatch.from_dict(params)
 
 
+@lru_cache(maxsize=256)
+def _cached_butter_sos(
+    order: int,
+    cutoffs: tuple[float, ...],
+    btype: str,
+    sr: int,
+) -> np.ndarray:
+    from scipy.signal import butter
+
+    wn: float | list[float] = cutoffs[0] if len(cutoffs) == 1 else list(cutoffs)
+    return np.asarray(
+        butter(order, wn, btype=btype, fs=sr, output="sos"), dtype=np.float64
+    )
+
+
 def _synth_drum_voice(
     patch: DrumSynthPatch,
     *,
@@ -218,7 +238,7 @@ def _synth_drum_voice(
     _metal_cache: dict[tuple[float, int], np.ndarray] | None = None,
 ) -> np.ndarray:
     """Synthesize one mono float32 drum hit for ``patch``."""
-    from scipy.signal import butter, sosfilt
+    from scipy.signal import sosfilt
 
     vel_norm = float(np.clip(velocity, 1, 127)) / 127.0
     decay_s = max(0.015, float(patch.decay_ms) * 1e-3 * (0.75 + 0.35 * vel_norm))
@@ -250,8 +270,8 @@ def _synth_drum_voice(
         )
         phase = 2.0 * np.pi * np.cumsum(freq) / float(sr)
         body = np.sin(phase) * np.exp(-t / max(0.01, decay_s * 0.3))
-        hp_hz = float(np.clip(patch.tone_hz * 0.25, 200.0, sr * 0.4))
-        sos_hp = butter(2, hp_hz, btype="highpass", fs=sr, output="sos")
+        hp_hz = round(float(np.clip(patch.tone_hz * 0.25, 200.0, sr * 0.4)), 2)
+        sos_hp = _cached_butter_sos(2, (hp_hz,), "highpass", sr)
         snare_noise = sosfilt(sos_hp, noise) * amp_env
         nm = float(np.clip(patch.noise_mix, 0.0, 1.0))
         sig = (1.0 - nm * 0.65) * body + nm * snare_noise
@@ -269,9 +289,9 @@ def _synth_drum_voice(
             env_c[tail_s0:] += 0.7 * np.exp(
                 -np.arange(rem) / max(1.0, decay_s * 0.5 * sr)
             )
-        bp_lo = float(np.clip(patch.tone_hz * 0.45, 200.0, sr * 0.4))
-        bp_hi = float(np.clip(patch.tone_hz * 1.4, bp_lo + 100.0, sr * 0.45))
-        sos_bp = butter(2, [bp_lo, bp_hi], btype="bandpass", fs=sr, output="sos")
+        bp_lo = round(float(np.clip(patch.tone_hz * 0.45, 200.0, sr * 0.4)), 2)
+        bp_hi = round(float(np.clip(patch.tone_hz * 1.4, bp_lo + 100.0, sr * 0.45)), 2)
+        sos_bp = _cached_butter_sos(2, (bp_lo, bp_hi), "bandpass", sr)
         sig = sosfilt(sos_bp, noise) * env_c
     elif model in ("hat", "cymbal"):
         # 6 inharmonic metallic band-limited PolyBLEP square oscillators + high-passed noise
@@ -294,8 +314,8 @@ def _synth_drum_voice(
                 _metal_cache[cache_key] = metal
         nm = float(np.clip(patch.noise_mix, 0.0, 1.0))
         raw = (1.0 - nm) * metal + nm * noise
-        hp_hz = float(np.clip(patch.tone_hz * 0.6, 1500.0, sr * 0.44))
-        sos_hp = butter(2, hp_hz, btype="highpass", fs=sr, output="sos")
+        hp_hz = round(float(np.clip(patch.tone_hz * 0.6, 1500.0, sr * 0.44)), 2)
+        sos_hp = _cached_butter_sos(2, (hp_hz,), "highpass", sr)
         sig = sosfilt(sos_hp, raw) * amp_env
     else:  # fm_perc
         p_tau = max(0.002, float(patch.pitch_decay_ms) * 1e-3)
@@ -312,23 +332,25 @@ def _synth_drum_voice(
         )
 
     # Tone lowpass filter (velocity-brightened)
-    cut_hz = float(np.clip(patch.tone_hz * (0.65 + 0.55 * vel_norm), 80.0, sr * 0.45))
+    cut_hz = round(
+        float(np.clip(patch.tone_hz * (0.65 + 0.55 * vel_norm), 80.0, sr * 0.45)), 2
+    )
     if cut_hz < sr * 0.44 and model not in ("hat", "cymbal"):
-        sos_lp = butter(2, cut_hz, btype="lowpass", fs=sr, output="sos")
+        sos_lp = _cached_butter_sos(2, (cut_hz,), "lowpass", sr)
         sig = sosfilt(sos_lp, sig)
 
     # Soft saturation drive (4x oversampled to suppress harmonic aliasing)
     drv = max(0.0, float(patch.drive))
     if drv > 1e-4:
-        k = 1.0 + drv * 8.0
-        inv_tanh_k = 1.0 / float(np.tanh(k))
-        sig = oversampled_process(
-            sig[np.newaxis, :].astype(np.float32),
-            lambda x: np.tanh(x * k) * inv_tanh_k,
+        k32 = np.float32(1.0 + drv * 8.0)
+        inv_tanh_k32 = np.float32(1.0 / float(np.tanh(float(k32))))
+        sig = oversampled_saturate(
+            sig.astype(np.float32, copy=False),
+            lambda x: np.tanh(x * k32) * inv_tanh_k32,
             oversample=4,
-            frames_first=True,
-            chunk_size=65536,
-        )[0].astype(np.float64)
+            sample_rate=sr,
+            linear_threshold=0.05,
+        ).astype(np.float64, copy=False)
 
     # Normalize with nominal per-voice headroom & scale by velocity + patch gain_db
     peak = float(np.max(np.abs(sig)))
@@ -356,6 +378,7 @@ def _soft_knee_bus_ceiling(arr: np.ndarray) -> np.ndarray:
 class DrumSynth(ExpressiveInstrumentMixin):
     """Modular pure-Python DrumSynth conforming to ``InstrumentProtocol``."""
 
+    _thread_safe: bool = field(default=True, init=False, repr=False, compare=False)
     model: DrumSynthModel | None = None
     patches: dict[int, DrumSynthPatch] = field(default_factory=dict)
     gain_db: float = 0.0
@@ -591,10 +614,13 @@ class DrumSynth(ExpressiveInstrumentMixin):
                         )
                     last_in_group[grp] = order_i
 
-        # Accumulate per-pad buffers so per-pad FX and multi-out stems work cleanly
+        # Only allocate per-pad buffers for pads with per-pad FX; otherwise mix
+        # directly into destination stem/mix buffers to avoid N_pads full-song copies.
         pad_buffers: dict[int, np.ndarray] = {}
+        stems: dict[str, np.ndarray] = {}
         ds_cache: dict[str, AudioBuffer] = {}
         metal_cache: dict[tuple[float, int], np.ndarray] = {}
+        hit_cache: dict[tuple[Any, ...], np.ndarray] = {}
 
         for order_i, (hit_idx, note) in enumerate(sorted_notes):
             start_idx = max(0, int(tl.beats_to_samples(float(note.start_beat))))
@@ -674,13 +700,38 @@ class DrumSynth(ExpressiveInstrumentMixin):
                     d.update(overrides)
                     patch = DrumSynthPatch.from_dict(d)
 
-                mono = _synth_drum_voice(
-                    patch,
-                    velocity=int(note.velocity),
-                    sr=sr,
-                    hit_index=hit_idx,
-                    _metal_cache=metal_cache,
+                uses_noise = patch.model in ("snare", "clap", "hat", "cymbal") or (
+                    patch.model in ("kick", "tom") and float(patch.snap) > 1e-6
                 )
+                rr_slot = (hit_idx & 3) if uses_noise else 0
+                hit_key = (
+                    patch.model,
+                    round(float(patch.pitch_hz), 3),
+                    round(float(patch.pitch_env_st), 3),
+                    round(float(patch.pitch_decay_ms), 3),
+                    round(float(patch.decay_ms), 3),
+                    round(float(patch.tone_hz), 2),
+                    round(float(patch.snap), 4),
+                    round(float(patch.noise_mix), 4),
+                    round(float(patch.fm_ratio), 4),
+                    round(float(patch.fm_index), 4),
+                    round(float(patch.drive), 4),
+                    round(float(patch.gain_db), 3),
+                    int(patch.seed),
+                    int(note.velocity),
+                    sr,
+                    rr_slot,
+                )
+                mono = hit_cache.get(hit_key)
+                if mono is None:
+                    mono = _synth_drum_voice(
+                        patch,
+                        velocity=int(note.velocity),
+                        sr=sr,
+                        hit_index=rr_slot,
+                        _metal_cache=metal_cache,
+                    )
+                    hit_cache[hit_key] = mono
                 seg_len = min(total_samples - start_idx, mono.shape[0])
                 if seg_len <= 0:
                     continue
@@ -717,14 +768,24 @@ class DrumSynth(ExpressiveInstrumentMixin):
             ang = (pan + 1.0) * (np.pi / 4.0)
             seg[0] *= float(np.cos(ang)) * np.sqrt(2.0)
             seg[1] *= float(np.sin(ang)) * np.sqrt(2.0)
-            pbuf = pad_buffers.get(pitch)
-            if pbuf is None:
-                pbuf = np.zeros((2, total_samples), dtype=np.float32)
-                pad_buffers[pitch] = pbuf
-            pbuf[:, start_idx : start_idx + seg_len] += seg
+            if pitch in self.pad_fx:
+                target_buf = pad_buffers.get(pitch)
+                if target_buf is None:
+                    target_buf = np.zeros((2, total_samples), dtype=np.float32)
+                    pad_buffers[pitch] = target_buf
+            else:
+                bus_key = (
+                    self.pad_output_bus.get(pitch, default_bus)
+                    if collect_stems
+                    else "mix"
+                )
+                target_buf = stems.get(bus_key)
+                if target_buf is None:
+                    target_buf = np.zeros((2, total_samples), dtype=np.float32)
+                    stems[bus_key] = target_buf
+            target_buf[:, start_idx : start_idx + seg_len] += seg
 
-        # Apply per-pad FX and sum into master or per-bus stems
-        stems: dict[str, np.ndarray] = {}
+        # Apply per-pad FX (only for pads that have pad_fx) and sum into stems
         for pitch, pbuf in pad_buffers.items():
             buf = AudioBuffer(pbuf, sr)
             fx_stage = self.pad_fx.get(pitch)

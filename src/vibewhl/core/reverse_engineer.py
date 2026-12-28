@@ -13,6 +13,7 @@ Implements:
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -115,24 +116,27 @@ def analyze_reference_timbre(
     else:
         seg_padded = seg
     try:
-        y_h, y_p = librosa.effects.hpss(seg_padded, n_fft=n_fft_feat)
-        y_h = y_h[: seg.size]
-        y_p = y_p[: seg.size]
-        h_rms = float(np.sqrt(np.mean(y_h**2)) + 1e-12)
-        p_rms = float(np.sqrt(np.mean(y_p**2)) + 1e-12)
+        from vibewhl.core._hpss import hpss_spectrogram_f32
+
+        stft_mag = np.abs(librosa.stft(seg_padded, n_fft=n_fft_feat)).astype(
+            np.float32, copy=False
+        )
+        s_harm, s_perc = hpss_spectrogram_f32(stft_mag)
+        h_rms = float(np.sqrt(np.mean(s_harm.astype(np.float64) ** 2)) + 1e-12)
+        p_rms = float(np.sqrt(np.mean(s_perc.astype(np.float64) ** 2)) + 1e-12)
         hp_ratio_db = float(20.0 * np.log10(h_rms / p_rms))
 
         cent = float(
             np.mean(
                 librosa.feature.spectral_centroid(
-                    y=seg_padded, sr=sample_rate, n_fft=n_fft_feat
+                    S=stft_mag, sr=sample_rate, n_fft=n_fft_feat
                 )
             )
         )
         rolloff = float(
             np.mean(
                 librosa.feature.spectral_rolloff(
-                    y=seg_padded, sr=sample_rate, n_fft=n_fft_feat, roll_percent=0.85
+                    S=stft_mag, sr=sample_rate, n_fft=n_fft_feat, roll_percent=0.85
                 )
             )
         )
@@ -388,6 +392,23 @@ def mrstft_mel_loss(
     alpha_s: float = 0.25,
 ) -> dict[str, float]:
     """Compute paper Eq. (20-21) A-weighted MRSTFT Mel loss across L/R, Mid, and Side."""
+    if int(n_mels) < 1:
+        raise ParameterValidationError(
+            f"n_mels must be >= 1, got {n_mels}",
+            parameter="n_mels",
+            value=n_mels,
+        )
+    for _name, _val in (
+        ("alpha_lr", alpha_lr),
+        ("alpha_m", alpha_m),
+        ("alpha_s", alpha_s),
+    ):
+        if not math.isfinite(float(_val)) or float(_val) < 0.0:
+            raise ParameterValidationError(
+                f"{_name} must be finite and >= 0, got {_val}",
+                parameter=_name,
+                value=_val,
+            )
     p = normalize_stereo_array(pred, dtype=np.float32)
     t = normalize_stereo_array(target, dtype=np.float32)
     n = min(p.shape[1], t.shape[1])
@@ -715,8 +736,29 @@ def reverse_engineer_mix(
     max_opt_seconds: float = 2.5,
 ) -> ReverseEngineerResult:
     """Estimate & iteratively prune a mixing graph matching `stems` to `target` (arXiv:2509.15948)."""
-    if not stems:
-        raise ValueError("stems must be non-empty.")
+    if not isinstance(stems, Mapping) or not stems:
+        raise ParameterValidationError(
+            "stems must be a non-empty mapping of stem names to AudioBuffers.",
+            parameter="stems",
+        )
+    if not math.isfinite(float(tolerance)) or float(tolerance) < 0.0:
+        raise ParameterValidationError(
+            f"tolerance must be finite and >= 0, got {tolerance}",
+            parameter="tolerance",
+            value=tolerance,
+        )
+    if not math.isfinite(float(sm_penalty_weight)) or float(sm_penalty_weight) < 0.0:
+        raise ParameterValidationError(
+            f"sm_penalty_weight must be finite and >= 0, got {sm_penalty_weight}",
+            parameter="sm_penalty_weight",
+            value=sm_penalty_weight,
+        )
+    if not math.isfinite(float(max_opt_seconds)) or float(max_opt_seconds) <= 0.0:
+        raise ParameterValidationError(
+            f"max_opt_seconds must be finite and > 0, got {max_opt_seconds}",
+            parameter="max_opt_seconds",
+            value=max_opt_seconds,
+        )
 
     tgt_full = normalize_stereo_array(target, dtype=np.float64)
     stems_norm = {

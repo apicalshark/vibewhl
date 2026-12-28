@@ -32,7 +32,11 @@ from vibewhl.cli_common import (
     finalize_import_outputs,
     require_source_exists,
 )
-from vibewhl.core.errors import AssetNotFoundError, VibewhlDeprecationWarning
+from vibewhl.core.errors import (
+    AssetNotFoundError,
+    ParameterValidationError,
+    VibewhlDeprecationWarning,
+)
 
 _AUDIO_EXTS: frozenset[str] = frozenset(
     {".wav", ".flac", ".mp3", ".ogg", ".opus", ".aiff", ".aif", ".m4a", ".rf64", ".w64"}
@@ -69,6 +73,16 @@ def _guard_overwrite(cli: Any, output: Path, *, force: bool, dry_run: bool) -> N
         raise cli.CLIInvalidArgumentError(
             f"Output file already exists: {output}. Pass --force to overwrite."
         )
+
+
+def _validate_readable_audio(path: Path, *, label: str = "Audio file") -> None:
+    """Verify ``path`` exists and has a valid readable audio header."""
+    if not path.is_file():
+        raise AssetNotFoundError(f"{label} not found: {path}", path=str(path))
+    from vibewhl.core.stream import AudioStreamReader
+
+    with AudioStreamReader(path):
+        pass
 
 
 def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
@@ -1706,18 +1720,18 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
     ) -> None:
         """Master and sequence multiple audio files into an album with CUE, chapters, ReplayGain, and optional DDP."""
         from vibewhl.assembly.album import AlbumMontage
-        from vibewhl.core.errors import AssetNotFoundError
         from vibewhl.core.export import ExportFormat
         from vibewhl.fx.master import resolve_delivery_preset
 
-        use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
+        use_json = cli._enable_json_if_requested(
+            ctx, json_out or compact, compact=compact
+        )
         if not sources:
             raise cli.CLIInvalidArgumentError(
                 "master-album requires at least one audio source file."
             )
         for src in sources:
-            if not src.is_file():
-                raise AssetNotFoundError(f"Audio file not found: {src}", path=str(src))
+            _validate_readable_audio(src, label="Audio file")
 
         if legacy_formats:
             import warnings
@@ -1874,14 +1888,19 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
         """Run a pure-core audio null test (A - B) with optional alignment and gain matching."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
         for lbl, p in (("file_a", file_a), ("file_b", file_b)):
-            if not p.exists():
-                raise AssetNotFoundError(
-                    f"Audio file not found ({lbl}): {p}", path=str(p)
-                )
+            _validate_readable_audio(p, label=f"Audio file ({lbl})")
         gm = gain_match.strip().lower()
         if gm not in ("none", "rms", "lufs"):
             raise cli.CLIInvalidArgumentError(
                 f"Invalid --gain-match {gain_match!r}; expected none, rms, or lufs."
+            )
+        if max_rms_db is not None and not math.isfinite(float(max_rms_db)):
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --max-rms-db {max_rms_db!r}; expected a finite number."
+            )
+        if max_peak_db is not None and not math.isfinite(float(max_peak_db)):
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --max-peak-db {max_peak_db!r}; expected a finite number."
             )
         if residual_out is not None:
             _guard_overwrite(cli, residual_out, force=force, dry_run=dry_run)
@@ -1918,6 +1937,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             passed = False
         rep_dict = rep.to_dict()
         rep_dict["passed"] = passed
+        rep_dict["ok"] = passed
         if use_json:
             cli._emit_json(rep_dict)
         else:
@@ -1963,7 +1983,31 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
     ) -> None:
         """Trim leading/trailing silence or slice an audio file by time range."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
-        require_source_exists(source, label="Source file")
+        _validate_readable_audio(source, label="Source file")
+        if not math.isfinite(float(threshold_db)):
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --threshold-db {threshold_db!r}; expected a finite number."
+            )
+        if start_sec is not None and (
+            not math.isfinite(float(start_sec)) or float(start_sec) < 0.0
+        ):
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --start {start_sec!r}; expected a finite number >= 0."
+            )
+        if end_sec is not None and (
+            not math.isfinite(float(end_sec)) or float(end_sec) < 0.0
+        ):
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --end {end_sec!r}; expected a finite number >= 0."
+            )
+        if (
+            start_sec is not None
+            and end_sec is not None
+            and float(end_sec) <= float(start_sec)
+        ):
+            raise cli.CLIInvalidArgumentError(
+                f"--end ({end_sec}) must be greater than --start ({start_sec})."
+            )
         _guard_overwrite(cli, output, force=force, dry_run=dry_run)
         if dry_run:
             payload: dict[str, Any] = {
@@ -2066,8 +2110,34 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
     ) -> None:
         """Split an audio file on silence into numbered WAV segments."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
-        require_source_exists(source, label="Source file")
+        _validate_readable_audio(source, label="Source file")
+        if not math.isfinite(float(threshold_db)):
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --threshold-db {threshold_db!r}; expected a finite number."
+            )
+        if not math.isfinite(float(min_silence_ms)) or float(min_silence_ms) <= 0.0:
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --min-silence-ms {min_silence_ms!r}; expected a finite number > 0."
+            )
+        if not math.isfinite(float(min_clip_ms)) or float(min_clip_ms) <= 0.0:
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --min-clip-ms {min_clip_ms!r}; expected a finite number > 0."
+            )
+        if not math.isfinite(float(keep_silence_ms)) or float(keep_silence_ms) < 0.0:
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --keep-silence-ms {keep_silence_ms!r}; expected a finite number >= 0."
+            )
+        if output_dir.exists() and not output_dir.is_dir():
+            raise cli.CLIInvalidArgumentError(
+                f"Output path exists and is not a directory: {output_dir}"
+            )
         stem = prefix or source.stem
+        if not force and output_dir.is_dir():
+            existing = sorted(output_dir.glob(f"{stem}_[0-9][0-9][0-9].wav"))
+            if existing:
+                raise cli.CLIInvalidArgumentError(
+                    f"Output file already exists: {existing[0]}. Pass --force to overwrite."
+                )
         if dry_run:
             payload: dict[str, Any] = {
                 "dry_run": True,
@@ -2093,11 +2163,15 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             min_clip_ms=float(min_clip_ms),
             keep_silence_ms=float(keep_silence_ms),
         )
+        planned_dests = [
+            output_dir / f"{stem}_{idx:03d}.wav" for idx in range(1, len(segments) + 1)
+        ]
+        # Pre-check all planned output paths before writing any file (no partial writes).
+        for dest in planned_dests:
+            _guard_overwrite(cli, dest, force=force, dry_run=False)
         output_dir.mkdir(parents=True, exist_ok=True)
         written: list[str] = []
-        for idx, seg in enumerate(segments, start=1):
-            dest = output_dir / f"{stem}_{idx:03d}.wav"
-            _guard_overwrite(cli, dest, force=force, dry_run=False)
+        for dest, seg in zip(planned_dests, segments, strict=True):
             seg.save_wav(dest)
             written.append(str(dest))
         out_payload = {
@@ -2153,9 +2227,16 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
         if not sources:
             raise cli.CLIInvalidArgumentError("At least one input file is required.")
+        if not math.isfinite(float(crossfade_ms)) or float(crossfade_ms) < 0.0:
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --crossfade-ms {crossfade_ms!r}; expected a finite number >= 0."
+            )
+        if not math.isfinite(float(gap_ms)) or float(gap_ms) < 0.0:
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --gap-ms {gap_ms!r}; expected a finite number >= 0."
+            )
         for s in sources:
-            if not s.exists():
-                raise AssetNotFoundError(f"Source file not found: {s}", path=str(s))
+            _validate_readable_audio(s, label="Source file")
         _guard_overwrite(cli, output, force=force, dry_run=dry_run)
         if dry_run:
             payload: dict[str, Any] = {
@@ -2251,11 +2332,19 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
     ) -> None:
         """Normalize an audio file by peak, RMS, integrated LUFS, or 8x true peak."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
-        require_source_exists(source, label="Source file")
+        _validate_readable_audio(source, label="Source file")
         m_norm = mode.strip().lower()
         if m_norm not in ("peak", "lufs", "rms", "true_peak"):
             raise cli.CLIInvalidArgumentError(
                 f"Invalid --mode {mode!r}; expected peak, lufs, rms, or true_peak."
+            )
+        if not math.isfinite(float(target)):
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --target {target!r}; expected a finite number."
+            )
+        if max_true_peak is not None and not math.isfinite(float(max_true_peak)):
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --max-true-peak {max_true_peak!r}; expected a finite number."
             )
         _guard_overwrite(cli, output, force=force, dry_run=dry_run)
         if dry_run:
@@ -2326,6 +2415,12 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
         if not script.exists():
             raise AssetNotFoundError(f"Script not found: {script}", path=str(script))
+        if not math.isfinite(float(fps)) or float(fps) <= 0.0:
+            raise ParameterValidationError(
+                f"fps must be finite and > 0, got {fps}",
+                parameter="fps",
+                value=fps,
+            )
         _guard_overwrite(cli, output, force=force, dry_run=dry_run)
         if dry_run:
             payload: dict[str, Any] = {
@@ -2344,7 +2439,11 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
 
         session, _captured = cli._load_session_from_script_with_stdout(script)
         rep = export_otio(session, output, fps=float(fps))
-        out_payload = {"output": str(output), "report": rep.model_dump(mode="json")}
+        out_payload = {
+            "output": str(output),
+            "lossless": bool(rep.is_lossless),
+            "report": rep.model_dump(mode="json"),
+        }
         if use_json:
             cli._emit_json(out_payload)
         else:
@@ -2357,6 +2456,13 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
         bpm: Annotated[
             float | None, typer.Option("--bpm", help="Optional BPM override.")
         ] = None,
+        allow_external_paths: Annotated[
+            bool,
+            typer.Option(
+                "--allow-external-paths",
+                help="Allow media references outside the .otio parent directory.",
+            ),
+        ] = False,
         json_out: Annotated[
             bool, typer.Option("--json", help="Print structured JSON output.")
         ] = False,
@@ -2370,14 +2476,19 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             raise AssetNotFoundError(f"OTIO file not found: {source}", path=str(source))
         from vibewhl.assembly.otio import import_otio
 
-        session, rep = import_otio(source, bpm=bpm)
+        session, rep = import_otio(
+            source, bpm=bpm, allow_external_paths=allow_external_paths
+        )
         payload = {
             "source": str(source),
+            "title": str(session.title),
             "bpm": float(session.bpm),
             "bars": float(session.bars),
+            "beats_per_bar": int(session.beats_per_bar),
             "tracks": list(session.tracks.keys()),
             "marker_count": len(session.playlist.markers.markers),
             "section_count": len(session.playlist.sections.sections),
+            "lossless": bool(rep.is_lossless),
             "report": rep.model_dump(mode="json"),
         }
         if use_json:
@@ -2428,11 +2539,36 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
     ) -> None:
         """Render a zero-dependency PNG or SVG audio plot."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
-        require_source_exists(source, label="Source file")
+        _validate_readable_audio(source, label="Source file")
         k_norm = kind.strip().lower()
         if k_norm not in ("spectrogram", "waveform", "loudness", "spectrum"):
             raise cli.CLIInvalidArgumentError(
                 f"Invalid --kind {kind!r}; expected spectrogram, waveform, loudness, or spectrum."
+            )
+        if not (16 <= int(width) <= 8192):
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --width {width!r}; expected an integer in 16..8192."
+            )
+        if not (16 <= int(height) <= 4096):
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --height {height!r}; expected an integer in 16..4096."
+            )
+        if not math.isfinite(float(db_range)) or float(db_range) <= 0.0:
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --db-range {db_range!r}; expected a finite number > 0."
+            )
+        _allowed_plot_exts: dict[str, tuple[str, ...]] = {
+            "spectrogram": (".png",),
+            "waveform": (".png", ".svg"),
+            "loudness": (".svg",),
+            "spectrum": (".svg",),
+        }
+        out_ext = output.suffix.lower()
+        allowed_exts = _allowed_plot_exts[k_norm]
+        if out_ext and out_ext not in allowed_exts:
+            raise cli.CLIInvalidArgumentError(
+                f"Plot kind '{k_norm}' does not support extension '{out_ext}' (output: {output}). "
+                f"Expected one of: {', '.join(allowed_exts)}."
             )
         _guard_overwrite(cli, output, force=force, dry_run=dry_run)
         if dry_run:
@@ -2562,19 +2698,38 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             raise cli.CLIInvalidArgumentError(
                 f"Unknown ir-capture action {action!r}; expected 'sweep' or 'deconvolve'."
             )
+        if not math.isfinite(float(duration_s)) or float(duration_s) <= 0.0:
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --duration {duration_s!r}; expected a finite number > 0."
+            )
+        if not math.isfinite(float(f_start)) or float(f_start) <= 0.0:
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --f-start {f_start!r}; expected a finite number > 0."
+            )
+        if not math.isfinite(float(f_end)) or float(f_end) <= float(f_start):
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --f-end {f_end!r}; expected a finite number > --f-start ({f_start})."
+            )
+        if ir_duration_s is not None and (
+            not math.isfinite(float(ir_duration_s)) or float(ir_duration_s) <= 0.0
+        ):
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --ir-duration {ir_duration_s!r}; expected a finite number > 0."
+            )
+        norm_mode = normalize.strip().lower()
+        if norm_mode not in ("peak", "l2", "none"):
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --normalize {normalize!r}; expected peak, l2, or none."
+            )
         if act == "deconvolve":
             if recorded is None:
                 raise cli.CLIInvalidArgumentError(
                     "--recorded is required for 'ir-capture deconvolve'."
                 )
-            if not recorded.exists():
-                raise AssetNotFoundError(
-                    f"Recorded sweep file not found: {recorded}", path=str(recorded)
-                )
-            if recorded_right is not None and not recorded_right.exists():
-                raise AssetNotFoundError(
-                    f"Recorded right sweep file not found: {recorded_right}",
-                    path=str(recorded_right),
+            _validate_readable_audio(recorded, label="Recorded sweep file")
+            if recorded_right is not None:
+                _validate_readable_audio(
+                    recorded_right, label="Recorded right sweep file"
                 )
         _guard_overwrite(cli, output, force=force, dry_run=dry_run)
         if dry_run:
@@ -2636,3 +2791,136 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             cli._emit_json(out_payload)
         else:
             typer.echo(f"ir-capture {act} complete -> {output}")
+
+    @app.command("batch-process")
+    def batch_process_cmd(
+        ctx: typer.Context,
+        inputs: Annotated[
+            list[str],
+            typer.Argument(
+                help="Input audio files, directories, or glob patterns to batch process."
+            ),
+        ],
+        output_dir: Annotated[
+            Path,
+            typer.Option(
+                "-o",
+                "--output-dir",
+                "--out-dir",
+                help="Destination directory for processed audio files.",
+            ),
+        ],
+        fx_preset: Annotated[
+            str | None,
+            typer.Option(
+                "--fx-preset",
+                help="Optional studio track FXChain preset name (e.g. 'lead_vocal', 'drum_bus').",
+            ),
+        ] = None,
+        master_look: Annotated[
+            str | None,
+            typer.Option(
+                "--master-look",
+                help="Optional mastering look preset (e.g. 'transparent', 'warm', 'punchy').",
+            ),
+        ] = None,
+        target_lufs: Annotated[
+            float | None,
+            typer.Option(
+                "--target-lufs",
+                help="Optional integrated loudness target in LUFS (e.g. -14.0).",
+            ),
+        ] = None,
+        ceiling_dbtp: Annotated[
+            float,
+            typer.Option(
+                "--ceiling-dbtp",
+                help="True-peak ceiling in dBTP when mastering/normalizing (default -1.0).",
+            ),
+        ] = -1.0,
+        fmt: Annotated[
+            str,
+            typer.Option(
+                "--format",
+                help="Output format: wav, flac, aiff, mp3, ogg, or m4a (default wav).",
+            ),
+        ] = "wav",
+        subtype: Annotated[
+            str | None,
+            typer.Option(
+                "--subtype",
+                help="Optional soundfile subtype (e.g. PCM_16, PCM_24, FLOAT).",
+            ),
+        ] = None,
+        name_template: Annotated[
+            str,
+            typer.Option(
+                "--name-template",
+                help="Output filename template supporting {stem}, {ext}, {index}, {lufs}, {sr}.",
+            ),
+        ] = "{stem}.{ext}",
+        recursive: Annotated[
+            bool,
+            typer.Option(
+                "--recursive",
+                "-r",
+                help="Recurse into subdirectories when an input is a directory.",
+            ),
+        ] = False,
+        dry_run: Annotated[
+            bool,
+            typer.Option(
+                "--dry-run", help="Validate and plan outputs without writing files."
+            ),
+        ] = False,
+        force: Annotated[
+            bool,
+            typer.Option("-f", "--force", help="Overwrite existing output files."),
+        ] = False,
+        json_out: Annotated[
+            bool, typer.Option("--json", help="Emit JSON summary.")
+        ] = False,
+        compact: Annotated[
+            bool, typer.Option("--compact", help="Emit compact JSON (implies --json).")
+        ] = False,
+    ) -> None:
+        """Batch-process multiple audio files with FXChain, loudness targeting, and format conversion."""
+        use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
+        from vibewhl.assembly.batch_processor import batch_process_audio
+
+        chain = None
+        if fx_preset is not None:
+            from vibewhl.fx.studio_chains import get_track_chain
+
+            chain = get_track_chain(fx_preset)
+
+        report = batch_process_audio(
+            inputs,
+            output_dir,
+            fx=chain,
+            master_look=master_look,
+            target_lufs=target_lufs,
+            ceiling_dbtp=ceiling_dbtp,
+            output_format=fmt,
+            subtype=subtype,
+            name_template=name_template,
+            recursive=recursive,
+            dry_run=dry_run,
+            force=force,
+        )
+        if use_json:
+            if compact:
+                typer.echo(report.to_json(compact=True))
+            else:
+                cli._emit_json(report.to_dict())
+        elif dry_run:
+            typer.echo(
+                f"[dry-run] Would batch-process {report.total} file(s) -> {output_dir} ({report.output_format})"
+            )
+        else:
+            typer.echo(
+                f"Batch processed {report.processed}/{report.total} file(s) -> {output_dir} "
+                f"(failed={report.failed})"
+            )
+        if not report.ok:
+            raise typer.Exit(code=1)

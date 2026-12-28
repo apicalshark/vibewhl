@@ -457,10 +457,13 @@ def _decimate_4x(out_os: np.ndarray, n: int) -> np.ndarray:
         np.ascontiguousarray(out_os, dtype=np.float32),
         SAMPLE_RATE * 4,
         SAMPLE_RATE,
-        quality="HQ",
+        quality="MQ",
     ).astype(np.float64)
     if down.shape[0] < n:
-        down = np.pad(down, (0, n - down.shape[0]))
+        if down.ndim == 1:
+            down = np.pad(down, (0, n - down.shape[0]))
+        else:
+            down = np.pad(down, ((0, n - down.shape[0]), (0, 0)))
     return down[:n]
 
 
@@ -547,6 +550,105 @@ def _polyblep_pulse(
 def _triangle_wave(phase_01: np.ndarray) -> np.ndarray:
     t = np.remainder(phase_01, 1.0)
     return 1.0 - 4.0 * np.abs(t - 0.5)
+
+
+def _morph_wave_1x(
+    phase_01: np.ndarray,
+    inc: np.ndarray | float,
+    shape: float,
+    pw: np.ndarray | float = 0.5,
+) -> np.ndarray:
+    """Evaluate continuous VCO morph directly at the caller's sample rate."""
+    s = float(np.clip(shape, 0.0, 1.0))
+    if s <= 0.5:
+        a = s * 2.0
+        if a <= 1e-6:
+            return _triangle_wave(phase_01)
+        if a >= 1.0 - 1e-6:
+            return _polyblep_saw_1x(phase_01, inc)
+        return (1.0 - a) * _triangle_wave(phase_01) + a * _polyblep_saw_1x(
+            phase_01, inc
+        )
+    a = (s - 0.5) * 2.0
+    if a <= 1e-6:
+        return _polyblep_saw_1x(phase_01, inc)
+    if a >= 1.0 - 1e-6:
+        return _polyblep_pulse_1x(phase_01, inc, pw)
+    return (1.0 - a) * _polyblep_saw_1x(phase_01, inc) + a * _polyblep_pulse_1x(
+        phase_01, inc, pw
+    )
+
+
+def _nyquist_pm_scale(carrier_hz: float, mod_hz: float, depth: float) -> float:
+    """Smoothly roll off PM depth as Carson bandwidth approaches Nyquist."""
+    nyq = 0.45 * float(SAMPLE_RATE)
+    bw = abs(carrier_hz) + (abs(depth) + 1.0) * abs(mod_hz)
+    if bw <= nyq or abs(depth) <= 1e-9 or abs(mod_hz) <= 1e-9:
+        return 1.0
+    avail = max(0.0, nyq - abs(carrier_hz))
+    max_depth = max(0.0, avail / abs(mod_hz) - 0.5)
+    return float(np.clip(max_depth / abs(depth), 0.0, 1.0))
+
+
+def _xmod_morph_pair_4x(
+    freq_hz: float,
+    n: int,
+    *,
+    mod_freq_hz: float,
+    mod_shape: float,
+    carrier_shape: float,
+    pm_depth: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Synthesize modulator and phase-modulated carrier at 4x with instantaneous phase increment."""
+    if n <= 0:
+        empty = np.zeros(0, dtype=np.float64)
+        return empty, empty
+    if abs(pm_depth) <= 1e-6:
+        t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
+        o2 = _morph_wave(mod_freq_hz * t, mod_freq_hz / SAMPLE_RATE, mod_shape)
+        o1 = _morph_wave(freq_hz * t, freq_hz / SAMPLE_RATE, carrier_shape)
+        return o1, o2
+    os_factor = 4
+    sr_os = float(SAMPLE_RATE * os_factor)
+    n_os = n * os_factor
+    t_os = np.arange(n_os, dtype=np.float64) / sr_os
+    o2_os = _morph_wave_1x(mod_freq_hz * t_os, mod_freq_hz / sr_os, mod_shape)
+    nyq_scale = _nyquist_pm_scale(freq_hz, mod_freq_hz, pm_depth * 2.0 * math.pi)
+    ph1_os = freq_hz * t_os + (pm_depth * nyq_scale) * o2_os
+    inc1_os = np.diff(ph1_os, prepend=ph1_os[0] - freq_hz / sr_os)
+    o1_os = _morph_wave_1x(ph1_os, inc1_os, carrier_shape)
+    pair_os = np.empty((n_os, 2), dtype=np.float32)
+    pair_os[:, 0] = o1_os
+    pair_os[:, 1] = o2_os
+    pair = _decimate_4x(pair_os, n)
+    return pair[:, 0], pair[:, 1]
+
+
+def _pm_sine_4x(
+    freq_hz: float,
+    n: int,
+    *,
+    mod_ratio: float,
+    fm_depth: float,
+    mod_env_decay: float,
+    env_floor: float = 0.25,
+) -> np.ndarray:
+    """Synthesize 4x-oversampled phase-modulated sine with Nyquist bandwidth rolloff."""
+    if n <= 0:
+        return np.zeros(0, dtype=np.float64)
+    os_factor = 4
+    sr_os = float(SAMPLE_RATE * os_factor)
+    t_os = np.arange(n * os_factor, dtype=np.float64) / sr_os
+    mod_hz = freq_hz * mod_ratio
+    eff_depth = fm_depth * _nyquist_pm_scale(freq_hz, mod_hz, fm_depth)
+    mod_env = np.exp(-t_os * mod_env_decay)
+    mod = (
+        np.sin(2.0 * math.pi * mod_hz * t_os)
+        * eff_depth
+        * (env_floor + (1.0 - env_floor) * mod_env)
+    )
+    sig_os = np.sin(2.0 * math.pi * freq_hz * t_os + mod)
+    return _decimate_4x(sig_os.astype(np.float32), n)
 
 
 def _morph_wave(
@@ -664,7 +766,12 @@ def _wavefold(sig: np.ndarray, amount: float) -> np.ndarray:
         return np.sin(up * drive) * scale
 
     out_2d = oversampled_process(
-        arr_2d, _fold_fn, oversample=4, frames_first=True, chunk_size=65536
+        arr_2d,
+        _fold_fn,
+        oversample=4,
+        quality="MQ",
+        frames_first=True,
+        chunk_size=65536,
     )
     out = out_2d[0] if is_1d else out_2d
     return out.astype(np.float64, copy=False)
@@ -1298,13 +1405,14 @@ class VorspielSynth(_SwtdSynthBase):
                     rng.standard_normal(n), cutoff_hz=min(12000.0, freq * 8.0)
                 )
             elif self.multi_mode == "vpm":
-                mod_env = np.exp(-t * 4.5)
-                mod = (
-                    np.sin(2.0 * math.pi * freq * self.vpm_ratio * t)
-                    * self.vpm_depth
-                    * (0.35 + 0.65 * mod_env)
+                multi = _pm_sine_4x(
+                    freq,
+                    n,
+                    mod_ratio=self.vpm_ratio,
+                    fm_depth=self.vpm_depth,
+                    mod_env_decay=4.5,
+                    env_floor=0.35,
                 )
-                multi = np.sin(2.0 * math.pi * freq * t + mod)
             else:
                 multi = (
                     np.sin(2.0 * math.pi * freq * t)
@@ -1479,11 +1587,14 @@ class Ar5chSynth(_SwtdSynthBase):
             freq = self._note_hz(note, tuning)
             vel = max(0.08, note.velocity / 127.0)
             t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
-            o2 = _morph_wave(
-                freq * 1.005 * t, freq / SAMPLE_RATE, min(1.0, self.osc_shape + 0.15)
+            o1, o2 = _xmod_morph_pair_4x(
+                freq,
+                n,
+                mod_freq_hz=freq * 1.005,
+                mod_shape=min(1.0, self.osc_shape + 0.15),
+                carrier_shape=self.osc_shape,
+                pm_depth=self.poly_mod * 0.14,
             )
-            pm_phase = freq * t + self.poly_mod * 0.14 * o2
-            o1 = _morph_wave(pm_phase, freq / SAMPLE_RATE, self.osc_shape)
             sub = _triangle_wave(0.5 * freq * t)
             mix = 0.5 * o1 + 0.4 * o2 + self.sub_level * 0.5 * sub
             env = _adsr(
@@ -2229,9 +2340,13 @@ class OberbuergermeisterSynth(_SwtdSynthBase):
             )
             vel = max(0.08, note.velocity / 127.0)
             t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
-            o2 = _morph_wave(freq * 1.005 * t, freq / SAMPLE_RATE, self.vco2_shape)
-            o1 = _morph_wave(
-                freq * t + self.xmod * 0.16 * o2, freq / SAMPLE_RATE, self.vco1_shape
+            o1, o2 = _xmod_morph_pair_4x(
+                freq,
+                n,
+                mod_freq_hz=freq * 1.005,
+                mod_shape=self.vco2_shape,
+                carrier_shape=self.vco1_shape,
+                pm_depth=self.xmod * 0.16,
             )
             sub = _polyblep_pulse(0.5 * freq * t, 0.5 * freq / SAMPLE_RATE, 0.5)
             mix = 0.48 * o1 + 0.44 * o2 + self.sub_level * 0.36 * sub
@@ -2390,17 +2505,36 @@ class DoppelkopfSynth(_SwtdSynthBase):
                 if self.mode == "unison"
                 else ((i % 2 * 2, i % 2 * 2 + 1) if self.mode == "duo" else (i % 4,))
             )
-            prev_sig = np.zeros(n, dtype=np.float64)
+            prev_sig_os: np.ndarray | None = None
             scale = 0.55 / math.sqrt(float(len(channels)))
-            for ch in channels:
-                f_ch = freq * (2.0 ** (ch_det[ch] * self.detune_cents / 1200.0))
-                if len(channels) == 1 and self.fm_amount > 1e-6:
-                    fm_mod = np.sin(2.0 * math.pi * f_ch * 2.0 * t)
+            use_os_pm = self.fm_amount > 1e-6
+            sr_os = float(SAMPLE_RATE * 4)
+            t_os = np.arange(n * 4, dtype=np.float64) / sr_os if use_os_pm else t
+            for idx_in_ch, ch in enumerate(channels):
+                if len(channels) == 1:
+                    det_mult = 0.0
+                elif len(channels) == 2:
+                    det_mult = -0.5 if idx_in_ch == 0 else 0.5
                 else:
-                    fm_mod = prev_sig
-                ph = f_ch * t + self.fm_amount * 0.15 * fm_mod
-                raw = _morph_wave(ph, f_ch / SAMPLE_RATE, ch_shapes[ch])
-                prev_sig = raw
+                    det_mult = ch_det[ch]
+                f_ch = freq * (2.0 ** (det_mult * self.detune_cents / 1200.0))
+                if use_os_pm:
+                    if len(channels) == 1 or prev_sig_os is None:
+                        mod_hz = f_ch * 2.0
+                        fm_mod_os = np.sin(2.0 * math.pi * mod_hz * t_os)
+                    else:
+                        mod_hz = f_ch
+                        fm_mod_os = prev_sig_os
+                    nyq_s = _nyquist_pm_scale(
+                        f_ch, mod_hz, self.fm_amount * 0.15 * 2.0 * math.pi
+                    )
+                    ph_os = f_ch * t_os + (self.fm_amount * 0.15 * nyq_s) * fm_mod_os
+                    inc_os = np.diff(ph_os, prepend=ph_os[0] - f_ch / sr_os)
+                    raw_os = _morph_wave_1x(ph_os, inc_os, ch_shapes[ch])
+                    prev_sig_os = raw_os
+                    raw = _decimate_4x(raw_os.astype(np.float32), n)
+                else:
+                    raw = _morph_wave(f_ch * t, f_ch / SAMPLE_RATE, ch_shapes[ch])
                 fc = _filter_env_cutoff(
                     self.cutoff_hz * (0.85 + 0.12 * ch), 0.45, env, 0.35, f_ch
                 )
@@ -3022,26 +3156,35 @@ class DiggatoniSynth(_SwtdSynthBase):
             vel = max(0.08, note.velocity / 127.0)
             t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
             if self.machine == "fm_tone":
-                mod_env = np.exp(-t * 5.0)
-                m1 = (
-                    np.sin(2.0 * math.pi * freq * self.ratio * t)
-                    * self.fm_depth
-                    * (0.25 + 0.75 * mod_env)
+                sig = _pm_sine_4x(
+                    freq,
+                    n,
+                    mod_ratio=self.ratio,
+                    fm_depth=self.fm_depth,
+                    mod_env_decay=5.0,
+                    env_floor=0.25,
                 )
-                sig = np.sin(
-                    2.0 * math.pi * freq * t + m1
-                ) + self.harmonics * 0.4 * np.sin(4.0 * math.pi * freq * t)
+                if 2.0 * freq < 0.45 * float(SAMPLE_RATE):
+                    sig = sig + self.harmonics * 0.4 * np.sin(4.0 * math.pi * freq * t)
             elif self.machine == "fm_drum":
-                sweep = freq * (1.0 + 3.2 * np.exp(-t * 42.0))
-                ph = np.cumsum(sweep) / float(SAMPLE_RATE)
-                mod = (
-                    np.sin(2.0 * math.pi * ph * self.ratio)
-                    * self.fm_depth
-                    * np.exp(-t * 18.0)
+                sr_os = float(SAMPLE_RATE * 4)
+                t_os = np.arange(n * 4, dtype=np.float64) / sr_os
+                sweep_os = np.minimum(
+                    0.42 * float(SAMPLE_RATE), freq * (1.0 + 3.2 * np.exp(-t_os * 42.0))
                 )
-                sig = np.sin(2.0 * math.pi * ph + mod) + 0.25 * rng.standard_normal(
-                    n
-                ) * np.exp(-t * 65.0)
+                ph_os = np.cumsum(sweep_os) / sr_os
+                eff_d = self.fm_depth * _nyquist_pm_scale(
+                    freq, freq * self.ratio, self.fm_depth
+                )
+                mod_os = (
+                    np.sin(2.0 * math.pi * ph_os * self.ratio)
+                    * eff_d
+                    * np.exp(-t_os * 18.0)
+                )
+                sig_os = np.sin(2.0 * math.pi * ph_os + mod_os)
+                sig = _decimate_4x(sig_os.astype(np.float32), n) + (
+                    0.25 * rng.standard_normal(n) * np.exp(-t * 65.0)
+                )
             elif self.machine == "wavetone":
                 w1 = _morph_wave(freq * t, freq / SAMPLE_RATE, self.harmonics)
                 w2 = _morph_wave(
@@ -3935,11 +4078,13 @@ class Problem6Synth(_SwtdSynthBase):
             )
             vel = max(0.08, note.velocity / 127.0)
             t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
-            o2 = _morph_wave(freq * 1.004 * t, freq / SAMPLE_RATE, self.osc2_shape)
-            o1 = _morph_wave(
-                freq * t + self.poly_mod * 0.22 * o2,
-                freq / SAMPLE_RATE,
-                self.osc1_shape,
+            o1, o2 = _xmod_morph_pair_4x(
+                freq,
+                n,
+                mod_freq_hz=freq * 1.004,
+                mod_shape=self.osc2_shape,
+                carrier_shape=self.osc1_shape,
+                pm_depth=self.poly_mod * 0.22,
             )
             sub = _triangle_wave(0.5 * freq * t)
             mix = 0.48 * o1 + 0.44 * o2 + self.sub_level * 0.36 * sub

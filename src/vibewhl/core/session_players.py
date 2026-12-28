@@ -30,12 +30,29 @@ class SectionProfile:
     fill_at_end: bool = True
 
     def __post_init__(self) -> None:
-        if self.duration_beats <= 0.0:
+        if not math.isfinite(float(self.start_beat)) or float(self.start_beat) < 0.0:
             raise ParameterValidationError(
-                f"SectionProfile.duration_beats must be > 0, got {self.duration_beats}",
+                f"SectionProfile.start_beat must be finite and >= 0, got {self.start_beat}",
+                parameter="start_beat",
+                value=self.start_beat,
+            )
+        if (
+            not math.isfinite(float(self.duration_beats))
+            or float(self.duration_beats) <= 0.0
+        ):
+            raise ParameterValidationError(
+                f"SectionProfile.duration_beats must be finite and > 0, got {self.duration_beats}",
                 parameter="duration_beats",
                 value=self.duration_beats,
             )
+        for _fname in ("energy", "density", "complexity"):
+            _fval = float(getattr(self, _fname))
+            if not math.isfinite(_fval):
+                raise ParameterValidationError(
+                    f"SectionProfile.{_fname} must be finite, got {_fval}",
+                    parameter=_fname,
+                    value=_fval,
+                )
         object.__setattr__(self, "energy", float(np.clip(self.energy, 0.0, 1.0)))
         object.__setattr__(self, "density", float(np.clip(self.density, 0.0, 1.0)))
         object.__setattr__(
@@ -71,6 +88,46 @@ class ArrangementContext:
     groove_swing: float = 0.0
     key_root: int = 60  # MIDI C4
     scale_intervals: tuple[int, ...] = (0, 2, 4, 5, 7, 9, 11)
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(float(self.tempo_bpm)) or float(self.tempo_bpm) <= 0.0:
+            raise ParameterValidationError(
+                f"ArrangementContext.tempo_bpm must be finite and > 0, got {self.tempo_bpm}",
+                parameter="tempo_bpm",
+                value=self.tempo_bpm,
+            )
+        if (
+            not math.isfinite(float(self.beats_per_bar))
+            or float(self.beats_per_bar) <= 0.0
+        ):
+            raise ParameterValidationError(
+                f"ArrangementContext.beats_per_bar must be finite and > 0, got {self.beats_per_bar}",
+                parameter="beats_per_bar",
+                value=self.beats_per_bar,
+            )
+        if self.total_beats is not None and (
+            not math.isfinite(float(self.total_beats)) or float(self.total_beats) <= 0.0
+        ):
+            raise ParameterValidationError(
+                f"ArrangementContext.total_beats must be finite and > 0, got {self.total_beats}",
+                parameter="total_beats",
+                value=self.total_beats,
+            )
+        if not math.isfinite(float(self.groove_swing)) or not (
+            0.0 <= float(self.groove_swing) <= 1.0
+        ):
+            raise ParameterValidationError(
+                f"ArrangementContext.groove_swing must be finite and in [0, 1], got {self.groove_swing}",
+                parameter="groove_swing",
+                value=self.groove_swing,
+            )
+        if not (0 <= int(self.key_root) <= 127):
+            raise ParameterValidationError(
+                f"ArrangementContext.key_root must be in 0..127, got {self.key_root}",
+                parameter="key_root",
+                value=self.key_root,
+                valid_range="0..127",
+            )
 
     @classmethod
     def from_playlist(
@@ -181,6 +238,12 @@ class ArrangementContext:
                     if raw:
                         shift = (base_octave - (raw[0] // 12 - 1)) * 12
                         return sorted(int(np.clip(p + shift, 24, 108)) for p in raw)
+                if hasattr(chord, "root_pc") and hasattr(chord, "intervals"):
+                    r_pc = int(chord.root_pc) % 12
+                    base = (base_octave + 1) * 12 + r_pc
+                    return sorted(
+                        int(np.clip(base + int(iv), 24, 108)) for iv in chord.intervals
+                    )
                 if hasattr(chord, "root") and hasattr(chord, "intervals"):
                     r_pc = int(chord.root) % 12
                     base = (base_octave + 1) * 12 + r_pc

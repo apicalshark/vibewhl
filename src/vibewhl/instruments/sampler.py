@@ -92,6 +92,196 @@ def reverse_buffer(buf: AudioBuffer) -> AudioBuffer:
     return buf.reverse()
 
 
+def _resolve_audio_path_if_exists(source: str | Path | AudioBuffer) -> Path | None:
+    """Resolve `source` to an existing local file path when possible, else return None."""
+    if isinstance(source, AudioBuffer):
+        return None
+    from vibewhl.core._hooks import get_asset_resolver_handlers
+
+    resolve_asset, _, _ = get_asset_resolver_handlers()
+    resolved = resolve_asset(
+        source,
+        asset_type="audio",
+        source_surface="SampleInstrument",
+        must_exist=False,
+    )
+    if resolved is not None and resolved.is_file():
+        return resolved
+    return None
+
+
+def _read_wav_sampler_metadata(
+    path: Path | None,
+) -> tuple[int | None, tuple[int, int] | None]:
+    """Read `(root_note, (loop_start, loop_end))` from WAV `smpl`/`acid` chunks if present."""
+    if path is None or path.suffix.lower() not in (".wav", ".wave", ".rf64"):
+        return None, None
+    from vibewhl.core._wav_chunks import read_wav_riff_chunks
+
+    try:
+        chunks = read_wav_riff_chunks(path)
+    except OSError:
+        return None, None
+    if not chunks:
+        return None, None
+
+    root_note: int | None = None
+    loop_pts: tuple[int, int] | None = None
+
+    smpl = chunks.get("smpl")
+    if isinstance(smpl, dict):
+        unity = smpl.get("midi_unity_note")
+        if isinstance(unity, int) and 0 <= unity <= 127:
+            root_note = unity
+        loops = smpl.get("loops")
+        if isinstance(loops, list) and loops:
+            first = loops[0]
+            ls = first.get("start_sample")
+            le = first.get("end_sample")
+            if isinstance(ls, int) and isinstance(le, int) and 0 <= ls < le:
+                src_sr = SAMPLE_RATE
+                period_ns = smpl.get("sample_period_ns")
+                if isinstance(period_ns, int) and period_ns > 0:
+                    est_sr = round(1_000_000_000 / period_ns)
+                    if 8000 <= est_sr <= 384000:
+                        src_sr = est_sr
+                else:
+                    try:
+                        import soundfile as sf
+
+                        src_sr = int(sf.info(str(path)).samplerate)
+                    except (OSError, RuntimeError, ValueError):
+                        src_sr = SAMPLE_RATE
+                if src_sr != SAMPLE_RATE and src_sr > 0:
+                    ratio = float(SAMPLE_RATE) / float(src_sr)
+                    ls = max(0, round(ls * ratio))
+                    le = max(ls + 1, round(le * ratio))
+                loop_pts = (ls, le)
+
+    if root_note is None:
+        acid = chunks.get("acid")
+        if isinstance(acid, dict) and acid.get("root_note_set", True):
+            a_root = acid.get("root_note")
+            if isinstance(a_root, int) and 0 <= a_root <= 127:
+                root_note = a_root
+
+    return root_note, loop_pts
+
+
+_FILENAME_NOTE_PCS: dict[str, int] = {
+    "C": 0,
+    "D": 2,
+    "E": 4,
+    "F": 5,
+    "G": 7,
+    "A": 9,
+    "B": 11,
+}
+
+
+def _parse_note_from_filename(stem: str) -> int | None:
+    """Parse a MIDI note number from a sample filename stem (e.g. `piano_C#3`, `pad_n060`)."""
+    import re
+
+    m = re.search(r"(?<![A-Za-z])([A-Ga-g])([#b]?)(-?[0-9])(?![A-Za-z0-9])", stem)
+    if m is not None:
+        letter = m.group(1).upper()
+        acc = m.group(2)
+        octave = int(m.group(3))
+        pc = _FILENAME_NOTE_PCS[letter] + (
+            1 if acc == "#" else (-1 if acc == "b" else 0)
+        )
+        midi = (octave + 1) * 12 + pc
+        if 0 <= midi <= 127:
+            return midi
+
+    m_num = re.search(r"(?<![A-Za-z])n(\d{2,3})(?![A-Za-z0-9])", stem)
+    if m_num is not None:
+        midi = int(m_num.group(1))
+        if 0 <= midi <= 127:
+            return midi
+    return None
+
+
+def _detect_pitch_yin(
+    buf: AudioBuffer,
+    *,
+    fmin_hz: float = 32.7,
+    fmax_hz: float = 2093.0,
+) -> int | None:
+    """Estimate fundamental MIDI pitch using lazy-imported ``librosa.yin``."""
+    import librosa
+
+    if buf.num_samples < 64:
+        return None
+    mono = (0.5 * (buf.data[0] + buf.data[1])).astype(np.float32, copy=False)
+    peak = float(np.max(np.abs(mono)))
+    if peak < 1e-6:
+        return None
+
+    # Trim leading near-silence so YIN locks onto the steady pitched body
+    above = np.flatnonzero(np.abs(mono) >= peak * 0.05)
+    if above.size > 0:
+        mono = mono[int(above[0]) :]
+    if mono.size < 64:
+        return None
+
+    min_win = max(
+        256, math.ceil(2.0 * float(buf.sample_rate) / max(1.0, float(fmin_hz)))
+    )
+    pow2 = 1 << (min_win - 1).bit_length()
+    frame_length = min(4096, max(pow2, 2048))
+    if mono.size < frame_length:
+        mono = np.pad(mono, (0, frame_length - mono.size))
+    hop_length = max(64, frame_length // 4)
+    f0 = librosa.yin(
+        mono,
+        fmin=float(fmin_hz),
+        fmax=float(fmax_hz),
+        sr=int(buf.sample_rate),
+        frame_length=frame_length,
+        hop_length=hop_length,
+    )
+    valid = f0[
+        np.isfinite(f0) & (f0 > float(fmin_hz) * 1.02) & (f0 < float(fmax_hz) * 0.98)
+    ]
+    if valid.size == 0:
+        valid = f0[np.isfinite(f0) & (f0 > 0.0)]
+    if valid.size == 0:
+        return None
+    med_hz = float(np.median(valid))
+    if med_hz <= 0.0:
+        return None
+    midi = round(69.0 + 12.0 * math.log2(med_hz / 440.0))
+    return int(np.clip(midi, 0, 127))
+
+
+def _detect_sample_pitch(
+    buf: AudioBuffer,
+    path: Path | None = None,
+    *,
+    parse_filename: bool = True,
+    use_wav_chunks: bool = True,
+    fmin_hz: float = 32.7,
+    fmax_hz: float = 2093.0,
+) -> tuple[int, tuple[int, int] | None]:
+    """Detect `(root_note, loop_points)` via WAV `smpl`/`acid` -> filename -> `librosa.yin`."""
+    chunk_root: int | None = None
+    loop_pts: tuple[int, int] | None = None
+    if use_wav_chunks and path is not None:
+        chunk_root, loop_pts = _read_wav_sampler_metadata(path)
+    if chunk_root is not None:
+        return chunk_root, loop_pts
+    if parse_filename and path is not None:
+        fn_note = _parse_note_from_filename(path.stem)
+        if fn_note is not None:
+            return fn_note, loop_pts
+    yin_note = _detect_pitch_yin(buf, fmin_hz=fmin_hz, fmax_hz=fmax_hz)
+    if yin_note is not None:
+        return yin_note, loop_pts
+    return 60, loop_pts
+
+
 def _resolve_audio_source(
     source: str | Path | AudioBuffer,
     *,
@@ -566,14 +756,14 @@ class SampleInstrument(ExpressiveInstrumentMixin):
         source: str | Path | AudioBuffer,
         *,
         root_note: Annotated[
-            int,
+            int | None,
             Param(
                 min=0,
                 max=127,
                 unit="MIDI note",
-                description="Unity-pitch MIDI root note",
+                description="Unity-pitch MIDI root note (auto-read from WAV smpl/acid chunks when None, defaulting to 60)",
             ),
-        ] = 60,
+        ] = None,
         start_frac: Annotated[
             float,
             Param(
@@ -593,7 +783,7 @@ class SampleInstrument(ExpressiveInstrumentMixin):
             ),
         ] = 1.0,
         reverse: bool = False,
-        loop: bool = False,
+        loop: bool | None = None,
         loop_start: Annotated[
             int | None,
             Param(
@@ -694,7 +884,16 @@ class SampleInstrument(ExpressiveInstrumentMixin):
         preserve_duration: bool = False,
         formant_shift: float | None = None,
         warp_mode: str = "complex",
+        read_wav_metadata: bool = True,
     ) -> None:
+        resolved_path = (
+            _resolve_audio_path_if_exists(source) if read_wav_metadata else None
+        )
+        wav_root: int | None = None
+        wav_loop: tuple[int, int] | None = None
+        if resolved_path is not None:
+            wav_root, wav_loop = _read_wav_sampler_metadata(resolved_path)
+
         buf = _resolve_audio_source(source)
         self.source: str | None = (
             str(source) if isinstance(source, (str, Path)) else None
@@ -707,10 +906,33 @@ class SampleInstrument(ExpressiveInstrumentMixin):
         e_idx = max(s_idx + 1, min(buf.num_samples, e_idx))
         trimmed = AudioBuffer(buf.data[:, s_idx:e_idx].copy())
         self.buffer: AudioBuffer = reverse_buffer(trimmed) if self.reverse else trimmed
-        self.root_note = int(root_note)
-        self.loop = bool(loop)
-        self.loop_start = int(loop_start) if loop_start is not None else None
-        self.loop_end = int(loop_end) if loop_end is not None else None
+
+        eff_root = (
+            int(root_note)
+            if root_note is not None
+            else (wav_root if wav_root is not None else 60)
+        )
+        self.root_note = int(np.clip(eff_root, 0, 127))
+
+        eff_loop_start = int(loop_start) if loop_start is not None else None
+        eff_loop_end = int(loop_end) if loop_end is not None else None
+        has_wav_loop = False
+        if (
+            eff_loop_start is None
+            and eff_loop_end is None
+            and wav_loop is not None
+            and not self.reverse
+        ):
+            w_ls = max(0, wav_loop[0] - s_idx)
+            w_le = min(self.buffer.num_samples, wav_loop[1] - s_idx)
+            if w_le > w_ls:
+                eff_loop_start = w_ls
+                eff_loop_end = w_le
+                has_wav_loop = True
+
+        self.loop = bool(loop) if loop is not None else has_wav_loop
+        self.loop_start = eff_loop_start
+        self.loop_end = eff_loop_end
         self.loop_crossfade_ms = max(0.0, float(loop_crossfade_ms))
         self.loop_crossfade_samples: int | None = (
             max(0, int(loop_crossfade_samples))
@@ -2318,6 +2540,278 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
         return write_dspreset_zones(
             self.zones, path, samples_dir=samples_dir, name=name
         )
+
+    @classmethod
+    def auto_map(
+        cls,
+        sources: Sequence[str | Path | AudioBuffer],
+        *,
+        parse_filename: bool = True,
+        detect_velocity_layers: bool = True,
+        use_smpl_loops: bool = True,
+        lokey: int = 0,
+        hikey: int = 127,
+        fmin_hz: float = 32.7,
+        fmax_hz: float = 2093.0,
+        **sampler_kwargs: Any,
+    ) -> MultiZoneSampler:
+        """Auto-map audio files or buffers into contiguous pitch/velocity ``SampleZone``s.
+
+        Pitch detection follows ``WAV smpl/acid chunk -> filename note -> librosa.yin``.
+        When multiple samples share the same detected root note and
+        ``detect_velocity_layers=True``, they are ordered by RMS loudness and
+        partitioned into contiguous non-overlapping velocity layers across ``0..127``.
+        """
+        from vibewhl.core.errors import ParameterValidationError
+
+        if not sources:
+            raise ParameterValidationError(
+                "MultiZoneSampler.auto_map() requires at least one audio source.",
+                parameter="sources",
+                value=sources,
+            )
+        lo_k = int(lokey)
+        hi_k = int(hikey)
+        if not (0 <= lo_k <= hi_k <= 127):
+            raise ParameterValidationError(
+                f"MultiZoneSampler.auto_map() requires 0 <= lokey ({lo_k}) <= hikey ({hi_k}) <= 127.",
+                parameter="lokey",
+                value=(lo_k, hi_k),
+                valid_range="0..127",
+            )
+
+        analyzed: list[
+            tuple[int, float, str | Path | AudioBuffer, tuple[int, int] | None]
+        ] = []
+        for src in sources:
+            path = _resolve_audio_path_if_exists(src)
+            buf = _resolve_audio_source(src)
+            root_note, loop_pts = _detect_sample_pitch(
+                buf,
+                path,
+                parse_filename=parse_filename,
+                use_wav_chunks=True,
+                fmin_hz=fmin_hz,
+                fmax_hz=fmax_hz,
+            )
+            rms = float(np.sqrt(np.mean(np.square(buf.data, dtype=np.float64))))
+            analyzed.append((root_note, rms, src, loop_pts))
+
+        by_note: dict[
+            int, list[tuple[float, str | Path | AudioBuffer, tuple[int, int] | None]]
+        ] = {}
+        for root_note, rms, src, loop_pts in analyzed:
+            by_note.setdefault(root_note, []).append((rms, src, loop_pts))
+
+        sorted_roots = sorted(by_note.keys())
+        key_ranges: list[tuple[int, int, int]] = []
+        for i, root in enumerate(sorted_roots):
+            if i == 0:
+                z_lo = lo_k
+            else:
+                prev = sorted_roots[i - 1]
+                z_lo = max(lo_k, prev + (root - prev) // 2 + 1)
+            if i == len(sorted_roots) - 1:
+                z_hi = hi_k
+            else:
+                nxt = sorted_roots[i + 1]
+                z_hi = min(hi_k, root + (nxt - root) // 2)
+            z_lo = max(lo_k, min(hi_k, z_lo))
+            z_hi = max(z_lo, min(hi_k, z_hi))
+            key_ranges.append((z_lo, z_hi, root))
+
+        zones: list[SampleZone] = []
+        for z_lo, z_hi, root in key_ranges:
+            group = by_note[root]
+            if len(group) == 1:
+                _rms, src, loop_pts = group[0]
+                has_loop = bool(use_smpl_loops and loop_pts is not None)
+                zones.append(
+                    SampleZone(
+                        source=src,
+                        lokey=z_lo,
+                        hikey=z_hi,
+                        root_note=root,
+                        lovel=0,
+                        hivel=127,
+                        loop=has_loop,
+                        loop_start=loop_pts[0] if has_loop and loop_pts else None,
+                        loop_end=loop_pts[1] if has_loop and loop_pts else None,
+                    )
+                )
+            elif detect_velocity_layers:
+                group_sorted = sorted(group, key=lambda item: item[0])
+                n_layers = len(group_sorted)
+                prev_hi = -1
+                for idx, (_rms, src, loop_pts) in enumerate(group_sorted):
+                    v_lo = 0 if idx == 0 else prev_hi + 1
+                    v_hi = (
+                        127
+                        if idx == n_layers - 1
+                        else max(v_lo, round((idx + 1) * 128.0 / n_layers) - 1)
+                    )
+                    v_hi = min(127, v_hi)
+                    prev_hi = v_hi
+                    has_loop = bool(use_smpl_loops and loop_pts is not None)
+                    zones.append(
+                        SampleZone(
+                            source=src,
+                            lokey=z_lo,
+                            hikey=z_hi,
+                            root_note=root,
+                            lovel=v_lo,
+                            hivel=v_hi,
+                            loop=has_loop,
+                            loop_start=loop_pts[0] if has_loop and loop_pts else None,
+                            loop_end=loop_pts[1] if has_loop and loop_pts else None,
+                        )
+                    )
+            else:
+                for rr_idx, (_rms, src, loop_pts) in enumerate(group, start=1):
+                    has_loop = bool(use_smpl_loops and loop_pts is not None)
+                    zones.append(
+                        SampleZone(
+                            source=src,
+                            lokey=z_lo,
+                            hikey=z_hi,
+                            root_note=root,
+                            lovel=0,
+                            hivel=127,
+                            rr_group=rr_idx,
+                            loop=has_loop,
+                            loop_start=loop_pts[0] if has_loop and loop_pts else None,
+                            loop_end=loop_pts[1] if has_loop and loop_pts else None,
+                        )
+                    )
+        return cls(zones=zones, **sampler_kwargs)
+
+    @classmethod
+    def from_folder(
+        cls,
+        folder: str | Path,
+        *,
+        pattern: str = "*.wav",
+        recursive: bool = False,
+        **kwargs: Any,
+    ) -> MultiZoneSampler:
+        """Scan ``folder`` for matching audio files and build an auto-mapped ``MultiZoneSampler``."""
+        from vibewhl.core.errors import AssetNotFoundError, ParameterValidationError
+
+        root = Path(folder)
+        if not root.exists() or not root.is_dir():
+            raise AssetNotFoundError(
+                f"MultiZoneSampler.from_folder() directory not found: '{folder}'",
+                path=str(folder),
+                location="MultiZoneSampler.from_folder",
+            )
+        paths = sorted(
+            p
+            for p in (root.rglob(pattern) if recursive else root.glob(pattern))
+            if p.is_file()
+        )
+        if not paths:
+            raise ParameterValidationError(
+                f"No files matching {pattern!r} found in '{folder}'.",
+                parameter="pattern",
+                value=pattern,
+            )
+        return cls.auto_map(paths, **kwargs)
+
+    @classmethod
+    def from_recording(
+        cls,
+        source: str | Path | AudioBuffer,
+        *,
+        threshold_db: float = -36.0,
+        min_note_sec: float = 0.08,
+        min_gap_ms: float = 60.0,
+        trim_silence: bool = True,
+        **kwargs: Any,
+    ) -> MultiZoneSampler:
+        """Segment a single multi-note recording into isolated samples and auto-map them."""
+        from vibewhl.core.errors import ParameterValidationError
+
+        buf = _resolve_audio_source(source)
+        sr = int(buf.sample_rate)
+        if buf.num_samples == 0:
+            raise ParameterValidationError(
+                "MultiZoneSampler.from_recording() received an empty audio buffer.",
+                parameter="source",
+            )
+        thresh_lin = float(10.0 ** (float(threshold_db) / 20.0))
+        win = max(16, round(0.01 * sr))  # 10 ms RMS window
+        hop = max(8, win // 2)
+        mono = 0.5 * (buf.data[0] + buf.data[1])
+        n = mono.size
+        n_frames = max(1, (n - win) // hop + 1)
+        rms_env = np.empty(n_frames, dtype=np.float32)
+        for i in range(n_frames):
+            seg = mono[i * hop : i * hop + win]
+            rms_env[i] = float(np.sqrt(np.mean(seg * seg)))
+
+        active = rms_env >= thresh_lin
+        min_gap_frames = max(1, round((float(min_gap_ms) / 1000.0) * sr / hop))
+        min_note_samples = max(64, round(float(min_note_sec) * sr))
+
+        # Close brief dips shorter than min_gap_frames
+        closed = active.copy()
+        gap_start: int | None = None
+        for i in range(n_frames):
+            if not closed[i]:
+                if gap_start is None:
+                    gap_start = i
+            else:
+                if gap_start is not None:
+                    if i - gap_start < min_gap_frames and gap_start > 0:
+                        closed[gap_start:i] = True
+                    gap_start = None
+
+        segments: list[AudioBuffer] = []
+        in_seg = False
+        seg_start = 0
+        for i in range(n_frames):
+            if closed[i] and not in_seg:
+                in_seg = True
+                seg_start = i * hop
+            elif not closed[i] and in_seg:
+                in_seg = False
+                seg_end = min(n, i * hop + win)
+                if seg_end - seg_start >= min_note_samples:
+                    segments.append(
+                        AudioBuffer(
+                            buf.data[:, seg_start:seg_end].copy(), sample_rate=sr
+                        )
+                    )
+        if in_seg:
+            seg_end = n
+            if seg_end - seg_start >= min_note_samples:
+                segments.append(
+                    AudioBuffer(buf.data[:, seg_start:seg_end].copy(), sample_rate=sr)
+                )
+
+        if trim_silence and segments:
+            trimmed: list[AudioBuffer] = []
+            trim_thresh = thresh_lin * 0.5
+            for sbuf in segments:
+                env = np.max(np.abs(sbuf.data), axis=0)
+                idx = np.flatnonzero(env >= trim_thresh)
+                if idx.size >= min_note_samples:
+                    s0 = int(idx[0])
+                    s1 = int(idx[-1]) + 1
+                    trimmed.append(
+                        AudioBuffer(sbuf.data[:, s0:s1].copy(), sample_rate=sr)
+                    )
+                else:
+                    trimmed.append(sbuf)
+            segments = trimmed
+
+        if not segments:
+            raise ParameterValidationError(
+                f"MultiZoneSampler.from_recording() detected no note segments above {threshold_db} dBFS.",
+                parameter="threshold_db",
+                value=threshold_db,
+            )
+        return cls.auto_map(segments, parse_filename=False, **kwargs)
 
 
 @dataclass

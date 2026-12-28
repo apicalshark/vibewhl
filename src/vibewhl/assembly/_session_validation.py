@@ -10,17 +10,21 @@ import vibewhl.assembly._session_validation_helpers as _val_h
 from vibewhl.assembly._render_plan import (
     _UNSET_MIX_SUBTYPE,
     resolve_mix_subtype_alias,
+    validate_session_exports,
     validate_session_preflight_fields,
 )
 from vibewhl.assembly._session_freeze import (
     timeline_signature,
     track_freeze_fingerprint,
 )
+from vibewhl.assembly._session_groove import validate_session_grooves
 from vibewhl.assembly._session_models import (
     MixVariant,
     ModulationRoute,
     _normalize_sends,
 )
+from vibewhl.assembly._session_preflight import validate_session_hygiene_helper
+from vibewhl.assembly._session_spatial import validate_spatial_placements
 from vibewhl.core._dag import topological_sort_with_cycle
 from vibewhl.core.analysis import CurveMode
 from vibewhl.core.buffer import AudioBuffer, ClipGuard
@@ -31,18 +35,11 @@ from vibewhl.core.modulation import (
     MacroKnob,
     MacroRouteDisabledError,
 )
-from vibewhl.core.playlist import (
-    AutomationClip,
-    PatternClip,
-)
+from vibewhl.core.playlist import AutomationClip, PatternClip
 from vibewhl.core.timeline import Timeline
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
-from vibewhl.fx.master import (
-    DeliveryPreset,
-    MasterLook,
-    resolve_master_look,
-)
+from vibewhl.fx.master import DeliveryPreset, MasterLook, resolve_master_look
 from vibewhl.theory._suggestions import format_unknown_name_error
 
 if TYPE_CHECKING:
@@ -773,16 +770,16 @@ class _SessionValidationMixin(_SessionMixinHost):
                         hint="Break the cycle across tracks, buses, sidechains, or modulator triggers.",
                     )
 
-        # 7. Export, WAV, curve, metadata, and M4A / ffmpeg preflight
+        # 6c. Validate 3D spatial placements, grooves, hygiene & 7. Export/WAV/M4A preflight
+        validate_spatial_placements(self, report)
+        validate_session_grooves(self, report)
+        validate_session_hygiene_helper(self, report)
         _val_h.validate_export_options_helper(
             report,
             clip_guard=clip_guard,
             dither=dither,
             report_curve_mode=report_curve_mode,
         )
-
-        from vibewhl.assembly._render_plan import validate_session_exports
-
         validate_session_exports(
             self,
             report,
@@ -794,5 +791,4 @@ class _SessionValidationMixin(_SessionMixinHost):
             metadata=metadata,
             include_metadata=include_metadata,
         )
-
         return report

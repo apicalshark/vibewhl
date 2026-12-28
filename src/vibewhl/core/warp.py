@@ -1157,6 +1157,7 @@ def quantize_audio_warp_markers(
     timeline: Timeline | None = None,
     amount: float = 1.0,
     groove: object | None = None,
+    timing_amount: float = 1.0,
     swing: float = 0.0,
     sensitivity: float = 0.5,
     min_gap_ms: float = 45.0,
@@ -1167,15 +1168,21 @@ def quantize_audio_warp_markers(
 
     Supports straight and triplet grid divisions (e.g. ``0.25``, ``'1/16'``, ``'1/8T'``),
     quantization ``amount`` in ``[0.0, 1.0]``, ``swing`` in ``[-1.0, 1.0]``, and optional
-    :class:`~vibewhl.theory.groove.GrooveTemplate` timing offsets.
+    :class:`~vibewhl.theory.groove.GrooveTemplate` (or preset name) timing offsets scaled by
+    ``timing_amount``.
     """
-    from vibewhl.core.errors import ParameterValidationError
+    from vibewhl.core.errors import LookupValidationError, ParameterValidationError
     from vibewhl.core.stems import analyze_drum_transients
 
     grid_beats = parse_quantize_grid(grid)
     amt = float(amount)
     if not math.isfinite(amt) or amt < 0.0 or amt > 1.0:
         raise ParameterValidationError(f"amount must be in [0.0, 1.0], got {amount!r}")
+    t_amt = float(timing_amount)
+    if not math.isfinite(t_amt) or t_amt < 0.0:
+        raise ParameterValidationError(
+            f"timing_amount must be finite and >= 0.0, got {timing_amount!r}"
+        )
     sw = float(swing)
     if not math.isfinite(sw) or sw < -1.0 or sw > 1.0:
         raise ParameterValidationError(f"swing must be in [-1.0, 1.0], got {swing!r}")
@@ -1203,17 +1210,35 @@ def quantize_audio_warp_markers(
         sensitivity=sensitivity,
     )
 
+    resolved_groove = groove
+    if isinstance(groove, str):
+        from vibewhl.theory.groove import GROOVE_PRESETS
+
+        if groove not in GROOVE_PRESETS:
+            raise LookupValidationError(
+                f"Unknown groove preset {groove!r}. Available presets: {sorted(GROOVE_PRESETS)}"
+            )
+        resolved_groove = GROOVE_PRESETS[groove]
+
     groove_offsets: Sequence[float] | None = None
     groove_grid = grid_beats
-    if groove is not None:
-        raw_offs = getattr(groove, "timing_offsets", None) or getattr(
-            groove, "offsets", None
-        )
+    groove_swing_8th = 0.0
+    groove_swing_16th = 0.0
+    if resolved_groove is not None:
+        raw_offs = getattr(resolved_groove, "timing_offsets_beats", None)
+        if raw_offs is None:
+            raw_offs = getattr(resolved_groove, "timing_offsets", None) or getattr(
+                resolved_groove, "offsets", None
+            )
         if raw_offs is not None:
             groove_offsets = [float(x) for x in raw_offs]
-        g_grid = getattr(groove, "grid_beats", None) or getattr(groove, "grid", None)
+        g_grid = getattr(resolved_groove, "grid_beats", None) or getattr(
+            resolved_groove, "grid", None
+        )
         if g_grid is not None and float(g_grid) > 0:
             groove_grid = float(g_grid)
+        groove_swing_8th = float(getattr(resolved_groove, "swing_8th", 0.0) or 0.0)
+        groove_swing_16th = float(getattr(resolved_groove, "swing_16th", 0.0) or 0.0)
 
     markers: list[WarpMarker] = [WarpMarker(0.0, 0.0)]
     min_step_sec = 0.005
@@ -1233,7 +1258,18 @@ def quantize_audio_warp_markers(
             snapped += sw * (grid_beats * 0.5)
         if groove_offsets:
             g_idx = round(snapped / groove_grid) % len(groove_offsets)
-            snapped += groove_offsets[g_idx]
+            snapped += groove_offsets[g_idx] * t_amt
+        elif resolved_groove is not None and t_amt > 0.0:
+            g_shift = 0.0
+            if groove_swing_8th > 0.0:
+                frac_8 = (snapped * 2.0) % 2.0
+                if abs(frac_8 - 1.0) < 0.15:
+                    g_shift += 0.5 * groove_swing_8th
+            if groove_swing_16th > 0.0:
+                frac_16 = (snapped * 4.0) % 2.0
+                if abs(frac_16 - 1.0) < 0.15:
+                    g_shift += 0.25 * groove_swing_16th
+            snapped += g_shift * t_amt
         target_beat = cur_beat + amt * (snapped - cur_beat)
         target_beat = max(
             markers[-1].dest_beat + min_step_beat,

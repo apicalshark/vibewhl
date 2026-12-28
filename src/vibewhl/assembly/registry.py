@@ -290,6 +290,16 @@ _ENGINE_CAPABILITY_DETAILS: dict[str, dict[str, Any]] = {
         "supports_round_robin": False,
         "supports_layering": True,
     },
+    "ModularSynth": {
+        "polyphonic": True,
+        "jit_compiled": False,
+        "external_assets": False,
+        "per_note_expression": True,
+        "supports_microtuning": True,
+        "supports_velocity_layers": False,
+        "supports_round_robin": False,
+        "supports_layering": False,
+    },
     "SFX": {
         "polyphonic": False,
         "jit_compiled": True,
@@ -591,6 +601,53 @@ def _serialize_specs(specs: Mapping[str, ParameterSpec]) -> dict[str, dict[str, 
         }
     return out
 
+
+_PRESET_PARAM_MAP: dict[str, str] = {
+    "Acid303Synth": "waveform",
+    "AquaDrumkitSynth": "engine",
+    "BubblesSynth": "mode",
+    "CanticleSynth": "vowel",
+    "CelloSynth": "articulation",
+    "ChordRunSynth": "sound",
+    "CombWeaveSynth": "spacing",
+    "DX7Synth": "patch",
+    "DauerwelleDrumSynth": "kit",
+    "DropletsSynth": "mode",
+    "DrumSynth": "name",
+    "DrumfruitSynth": "kit",
+    "FM12Synth": "topology",
+    "FikhStSynth": "algorithm",
+    "GargoyleSynth": "chip_a",
+    "HeilandzackSynth": "pull",
+    "HeiligsBlechleSynth": "voice",
+    "HeisseLuftSynth": "voice",
+    "HexenkesselDrumSynth": "kit",
+    "HexerDrumSynth": "engine",
+    "InsertCoinSynth": "sound",
+    "ModularSynth": "starter_patch",
+    "PhaseDistortSynth": "shape",
+    "PhizmOscSynth": "archetype",
+    "PianoModelSynth": "voicing",
+    "PustekuchenSynth": "instrument",
+    "SFZInstrument": "sfz_path",
+    "SaitensprungSynth": "mode",
+    "SampleFoundrySynth": "warp_mode",
+    "SandmanSynth": "mode",
+    "SixMachinesDrumSynth": "sat_mode",
+    "SoundFont": "sf2_path",
+    "T000RDrumSynth": "mode",
+    "TablaSynth": "default_bol",
+    "TidebreezeSynth": "layer_a",
+    "TrauerklossSynth": "maqam",
+    "TuneySynth": "waveform",
+    "WarpOscSynth": "warp_mode",
+    "WavetableMorphSynth": "morph_mode",
+    "WavetableSynth": "wavetable",
+    "WindSynth": "model",
+    "WuestenwindSynth": "maqam",
+    "design_sound": "kind",
+    "render_drumsynth": "path_or_id",
+}
 
 _matches = matches_catalog_entry
 _clone_catalog_value = clone_catalog_value
@@ -3317,9 +3374,47 @@ class InstrumentRegistry:
                 "render_kind": "notes",
                 "description": aq_desc,
             }
+        from vibewhl.instruments.modular_synth import (
+            MODULAR_SYNTH_PRESETS,
+            ModularSynth,
+        )
+
+        mod_pspecs = ModularSynth().parameter_specs()
+        entries["ModularSynth"] = {
+            "name": "ModularSynth",
+            "kind": "instrument",
+            "engine": "python",
+            "category": "modular",
+            "tags": ["modular", "synth", "patch", "cv", "poly", "aquanode"],
+            "presets": list(MODULAR_SYNTH_PRESETS),
+            "capabilities": _derive_capabilities(ModularSynth.render),
+            "parameters": param_meta(
+                ModularSynth.__init__,
+                specs=mod_pspecs,
+                extra_choices={"starter_patch": MODULAR_SYNTH_PRESETS},
+            ),
+            "render_parameters": param_meta(
+                ModularSynth.render,
+                specs=mod_pspecs,
+                extra_ranges={
+                    "duration_beats": (0.0, None),
+                    "duration_seconds": (0.0, None),
+                    "tail_seconds": (0.0, None),
+                },
+            ),
+            "parameter_specs": _serialize_specs(mod_pspecs),
+            "render_kind": "notes",
+            "description": (
+                "Playable polyphonic/monophonic modular synthesizer wrapping "
+                "AquanodeModularPatch with starter patches and 8 macro bindings."
+            ),
+        }
+
         for key, entry in entries.items():
             entry["capability_details"] = dict(_ENGINE_CAPABILITY_DETAILS.get(key, {}))
             entry.setdefault("import_path", f"vibewhl.instruments.{key}")
+            if key in _PRESET_PARAM_MAP:
+                entry["preset_param"] = _PRESET_PARAM_MAP[key]
         from vibewhl.assembly._catalog_choices import _enrich_catalog_choices
 
         _enrich_catalog_choices(entries)
@@ -3336,12 +3431,73 @@ class InstrumentRegistry:
                 f"Unknown instrument/generator '{name}'. Available: {', '.join(sorted(cat))}",
                 valid_values=sorted(cat),
             )
-        import_path = str(cat[name].get("import_path") or f"vibewhl.instruments.{name}")
+        entry = cat[name]
+        import_path = str(entry.get("import_path") or f"vibewhl.instruments.{name}")
         attr_name = import_path.rsplit(".", 1)[-1]
         target = getattr(_instruments_pkg, attr_name)
-        if name == "Foley" and kwargs:
-            return target.render(**kwargs)
-        return target(**kwargs)
+
+        call_kwargs = dict(kwargs)
+        if name == "Foley":
+            if "preset" in call_kwargs and "kind" not in call_kwargs:
+                call_kwargs["kind"] = call_kwargs.pop("preset")
+            if call_kwargs:
+                return target.render(**call_kwargs)
+            return target()
+
+        if name == "SFX":
+            if "preset" in call_kwargs and "kind" not in call_kwargs:
+                call_kwargs["kind"] = call_kwargs.pop("preset")
+            if call_kwargs:
+                return target.render(**call_kwargs)
+            return target()
+
+        if name == "DrumKit" and "preset" in call_kwargs and "pads" not in call_kwargs:
+            preset_val = call_kwargs.pop("preset")
+            return target(pads={36: preset_val}, **call_kwargs)
+
+        if name == "StudioBundle" and "preset" in call_kwargs:
+            preset_val = str(call_kwargs.pop("preset"))
+            bundle = target(**call_kwargs)
+            if hasattr(bundle, preset_val):
+                return getattr(bundle, preset_val)
+            return bundle
+
+        if name == "sms_synth" and "preset" in call_kwargs:
+            from vibewhl.core import sms_synth as _sms_mod
+
+            preset_val = str(call_kwargs.pop("preset"))
+            fn = getattr(_sms_mod, preset_val, None)
+            if fn is None:
+                raise LookupValidationError(
+                    f"Unknown sms_synth preset '{preset_val}'.",
+                    valid_values=list(entry.get("presets") or ()),
+                )
+            return fn(**call_kwargs) if call_kwargs else fn
+
+        if (
+            name == "SFZInstrument"
+            and "preset" in call_kwargs
+            and "sfz_path" not in call_kwargs
+        ):
+            from vibewhl.assets import get_starter_sfz, list_starter_sfz
+
+            preset_val = str(call_kwargs.pop("preset"))
+            starter_key = preset_val.strip().lower().removesuffix(".sfz")
+            if starter_key in list_starter_sfz():
+                call_kwargs["sfz_path"] = get_starter_sfz(starter_key)
+            else:
+                call_kwargs["sfz_path"] = preset_val
+
+        if "preset" in call_kwargs:
+            mapped_param = _PRESET_PARAM_MAP.get(name) or entry.get("preset_param")
+            if (
+                mapped_param
+                and mapped_param != "preset"
+                and mapped_param not in call_kwargs
+            ):
+                call_kwargs[mapped_param] = call_kwargs.pop("preset")
+
+        return target(**call_kwargs)
 
     def get(self, name: str) -> dict[str, Any]:
         """Return catalog metadata for a single registered instrument/generator."""

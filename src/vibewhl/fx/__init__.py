@@ -211,6 +211,10 @@ if TYPE_CHECKING:
         vinyl_emulator,
         wah_wah,
     )
+    from vibewhl.fx.dialogue_automix import (
+        DialogueAutomixResult,
+        dialogue_automix,
+    )
     from vibewhl.fx.downspout_dynamics_mix import (
         ChipperFX,
         EMixFX,
@@ -822,6 +826,8 @@ _LAZY_IMPORTS: dict[str, str] = {
     "rotate_foa_ambix": "vibewhl.fx.ambisonics",
     "spectral_sidechain_duck": "vibewhl.fx.spectral_dynamics",
     "vocal_rider": "vibewhl.fx.spectral_dynamics",
+    "DialogueAutomixResult": "vibewhl.fx.dialogue_automix",
+    "dialogue_automix": "vibewhl.fx.dialogue_automix",
 }
 
 __all__ = [
@@ -898,6 +904,7 @@ __all__ = [
     "ContainerStageProtocol",
     "DamianoFX",
     "DeliveryPreset",
+    "DialogueAutomixResult",
     "DoppelgaengerFX",
     "DreckschleuderFX",
     "DubEcho",
@@ -1081,6 +1088,7 @@ __all__ = [
     "de_reverb",
     "decode_foa_binaural",
     "decode_foa_surround",
+    "dialogue_automix",
     "dispersion",
     "downmix_surround_to_stereo",
     "ducked_dark_echo",

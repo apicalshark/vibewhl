@@ -121,6 +121,45 @@ def compute_pdc_latency_plan(
                     and own > bus_in_lat.get(track.bus, 0)
                 ):
                     bus_in_lat[track.bus] = own
+                from vibewhl.instruments.protocol import MultiOutInstrumentProtocol
+
+                inst = getattr(track, "instrument", None)
+                if isinstance(inst, MultiOutInstrumentProtocol) and (
+                    inst.multiout_targets() or inst.multiout_sends()
+                ):
+                    for mo_target in inst.multiout_targets():
+                        if mo_target == "master":
+                            if nn in tracks_to_master and own > master_in_lat:
+                                master_in_lat = own
+                        elif (
+                            mo_target in active_buses
+                            and (
+                                is_aud
+                                or (
+                                    audible_buses is not None
+                                    and mo_target not in audible_buses
+                                )
+                            )
+                            and own > bus_in_lat.get(mo_target, 0)
+                        ):
+                            bus_in_lat[mo_target] = own
+                    for mo_send_map in inst.multiout_sends().values():
+                        for mo_send_target in mo_send_map:
+                            if (
+                                mo_send_target in active_buses
+                                and not session._is_effectively_muted(
+                                    "bus", mo_send_target
+                                )
+                                and (
+                                    is_aud
+                                    or (
+                                        audible_buses is not None
+                                        and mo_send_target not in audible_buses
+                                    )
+                                )
+                                and own > bus_in_lat.get(mo_send_target, 0)
+                            ):
+                                bus_in_lat[mo_send_target] = own
             else:
                 if nn not in active_buses:
                     continue
@@ -248,20 +287,62 @@ def trim_latency_buffer(
     return AudioBuffer._from_trusted(out)
 
 
+_POST_FX_PARAM_CATEGORIES = frozenset(
+    {"fader_db", "pan", "pan_l", "pan_r", "width", "mute"}
+)
+
+
 def shift_pdc_curves(
     p_c: dict[tuple[Any, ...], np.ndarray],
     f_c: dict[tuple[str, str, int], dict[str, np.ndarray]],
     pdc_plan: dict[str, Any],
+    *,
+    session: Any | None = None,
 ) -> None:
-    """Shift bus/master control curves in place by their PDC arrival offsets."""
+    """Shift track/bus/master control curves in place by their PDC arrival offsets."""
     if pdc_plan["max_graph_lat"] <= 0:
         return
+    track_out_lat_map: dict[str, int] = pdc_plan["track_out_lat"]
     bus_in_lat_map: dict[str, int] = pdc_plan["bus_in_lat"]
+    bus_out_lat_map: dict[str, int] = pdc_plan["bus_out_lat"]
+
+    def _is_pre_fx_send(okind: str, owner: str, target: Any) -> bool:
+        if session is None or target is None:
+            return False
+        node = (
+            session.tracks.get(owner) if okind == "track" else session.buses.get(owner)
+        )
+        if node is None:
+            return False
+        sends = _normalize_sends(getattr(node, "sends", None))
+        route = sends.get(str(target))
+        return route is not None and getattr(route, "tap", None) == "pre_fx"
+
     for k, arr in list(p_c.items()):
-        if len(k) >= 2 and k[0] == "bus":
-            off = bus_in_lat_map.get(k[1], 0)
-            if off > 0:
-                p_c[k] = shift_curve_right(arr, off)
+        if len(k) < 3:
+            continue
+        okind, owner, cat = k[0], k[1], k[2]
+        extra = k[3] if len(k) > 3 else None
+        off = 0
+        if okind == "track":
+            if cat in _POST_FX_PARAM_CATEGORIES or (
+                cat in ("send", "send_pan")
+                and not _is_pre_fx_send("track", owner, extra)
+            ):
+                off = track_out_lat_map.get(owner, 0)
+        elif okind == "bus":
+            if cat in _POST_FX_PARAM_CATEGORIES or cat == "gain_db":
+                off = bus_out_lat_map.get(owner, bus_in_lat_map.get(owner, 0))
+            elif cat in ("send", "send_pan"):
+                off = (
+                    bus_in_lat_map.get(owner, 0)
+                    if _is_pre_fx_send("bus", owner, extra)
+                    else bus_out_lat_map.get(owner, bus_in_lat_map.get(owner, 0))
+                )
+            else:
+                off = bus_in_lat_map.get(owner, 0)
+        if off > 0:
+            p_c[k] = shift_curve_right(arr, off)
     master_in_off = int(pdc_plan["master_in_lat"])
     for fk, pmap in list(f_c.items()):
         off = (
@@ -283,14 +364,16 @@ def resolve_shifted_bus_lane(
     default: float,
     pdc_plan: dict[str, Any],
 ) -> tuple[np.ndarray | None, Any]:
-    """Shift an unmodulated bus AutomationLane by the bus's PDC input offset."""
-    if (
-        pdc_plan["max_graph_lat"] > 0
-        and owner_kind == "bus"
-        and curve is None
-        and lane is not None
-    ):
-        off = pdc_plan["bus_in_lat"].get(owner, 0)
+    """Shift an unmodulated track/bus post-FX AutomationLane by its PDC output offset."""
+    if pdc_plan["max_graph_lat"] > 0 and curve is None and lane is not None:
+        if owner_kind == "track":
+            off = pdc_plan["track_out_lat"].get(owner, 0)
+        elif owner_kind == "bus":
+            off = pdc_plan["bus_out_lat"].get(
+                owner, pdc_plan["bus_in_lat"].get(owner, 0)
+            )
+        else:
+            off = 0
         if off > 0:
             return (
                 shift_curve_right(
@@ -314,10 +397,12 @@ def finalize_pdc_outputs(
     """Trim leading PDC latency from outputs and slice exported curves back to `total`."""
     if pdc_plan["max_graph_lat"] > 0:
         mix_raw = trim_latency_buffer(mix_raw, pdc_plan["master_out_lat"], total)
+        track_out_lat = pdc_plan["track_out_lat"]
         for tn, sbuf in list(rendered_stems.items()):
-            rendered_stems[tn] = trim_latency_buffer(
-                sbuf, pdc_plan["track_out_lat"].get(tn, 0), total
-            )
+            lat = track_out_lat.get(tn)
+            if lat is None and ":" in tn:
+                lat = track_out_lat.get(tn.split(":", 1)[0], 0)
+            rendered_stems[tn] = trim_latency_buffer(sbuf, int(lat or 0), total)
         for bn, bbuf in list(rendered_buses.items()):
             rendered_buses[bn] = trim_latency_buffer(
                 bbuf, pdc_plan["bus_out_lat"].get(bn, 0), total

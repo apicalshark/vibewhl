@@ -235,6 +235,10 @@ class Track:
     tuning: TuningProtocol | Callable[[int], float] | None = None
     overlap_mode: OverlapMode = "crossfade"
     folder: str | None = None
+    groove: str | Any | None = None
+    groove_sync: bool = False
+    groove_timing_amount: float = 1.0
+    groove_velocity_amount: float = 1.0
     gain_db: InitVar[float | None] = None
     _playlist: Playlist | None = field(
         default=None, init=False, repr=False, compare=False
@@ -295,6 +299,19 @@ class Track:
         self.fader_db = validate_finite_float("Track.fader_db", self.fader_db)
         self.width = validate_finite_float("Track.width", self.width, min_value=0.0)
         self.delay_ms = validate_finite_float("Track.delay_ms", self.delay_ms)
+        self.groove_sync = bool(self.groove_sync)
+        self.groove_timing_amount = validate_finite_float(
+            "Track.groove_timing_amount",
+            self.groove_timing_amount,
+            min_value=0.0,
+            max_value=1.3,
+        )
+        self.groove_velocity_amount = validate_finite_float(
+            "Track.groove_velocity_amount",
+            self.groove_velocity_amount,
+            min_value=0.0,
+            max_value=1.3,
+        )
         for attr in ("pan", "pan_l", "pan_r"):
             val = validate_finite_float(
                 f"Track.{attr}",

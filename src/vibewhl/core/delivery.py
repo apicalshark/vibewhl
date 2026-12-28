@@ -7,6 +7,7 @@ so both mastering (`vibewhl.fx.master`) and Control Room monitoring
 
 from __future__ import annotations
 
+import json
 import math
 import shutil
 import tempfile
@@ -21,15 +22,28 @@ if TYPE_CHECKING:
 import numpy as np
 
 from vibewhl.core._loudness import (
+    measure_dialogue_gated_lkfs_array,
     measure_integrated_lufs_array,
     measure_true_peak_dbtp_array,
 )
-from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.buffer import AudioBuffer, validate_audio_buffer
 from vibewhl.core.errors import (
+    DSPExecutionError,
     MissingDependencyError,
     ParameterValidationError,
     TypeValidationError,
 )
+
+
+def _json_safe_float(val: float | None, *, ndigits: int = 4) -> float | None:
+    """Return a rounded finite float or ``None`` for NaN/Inf/None (RFC 8259 JSON-safe)."""
+    if val is None:
+        return None
+    f = float(val)
+    if not math.isfinite(f):
+        return None
+    return round(f, ndigits)
+
 
 LOSSY_PREVIEW_CODECS: tuple[str, ...] = ("mp3", "ogg", "opus", "m4a")
 LossyPreviewCodec = Literal["mp3", "ogg", "opus", "m4a"]
@@ -52,6 +66,26 @@ class DeliveryPreset:
     max_rms_dbfs: float | None = None
     max_short_term_lufs: float | None = None
     max_momentary_lufs: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "target_lufs": _json_safe_float(self.target_lufs),
+            "ceiling_dbtp": _json_safe_float(self.ceiling_dbtp),
+            "tolerance_lufs": _json_safe_float(self.tolerance_lufs),
+            "description": self.description,
+            "dialogue_gated": bool(self.dialogue_gated),
+            "max_lra_lu": _json_safe_float(self.max_lra_lu),
+            "min_lra_lu": _json_safe_float(self.min_lra_lu),
+            "max_noise_floor_dbfs": _json_safe_float(self.max_noise_floor_dbfs),
+            "min_rms_dbfs": _json_safe_float(self.min_rms_dbfs),
+            "max_rms_dbfs": _json_safe_float(self.max_rms_dbfs),
+            "max_short_term_lufs": _json_safe_float(self.max_short_term_lufs),
+            "max_momentary_lufs": _json_safe_float(self.max_momentary_lufs),
+        }
+
+    def to_json(self, *, indent: int | None = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
 
 
 DELIVERY_PRESETS: dict[str, DeliveryPreset] = {
@@ -178,6 +212,24 @@ class LoudnessPenaltyReport:
     exceeds_ceiling: bool
     within_tolerance: bool
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "preset": self.preset.to_dict(),
+            "integrated_lufs": _json_safe_float(self.integrated_lufs),
+            "true_peak_dbtp": _json_safe_float(self.true_peak_dbtp),
+            "target_lufs": _json_safe_float(self.target_lufs),
+            "ceiling_dbtp": _json_safe_float(self.ceiling_dbtp),
+            "gain_db": _json_safe_float(self.gain_db),
+            "penalty_db": _json_safe_float(self.penalty_db),
+            "post_lufs": _json_safe_float(self.post_lufs),
+            "post_true_peak_dbtp": _json_safe_float(self.post_true_peak_dbtp),
+            "exceeds_ceiling": bool(self.exceeds_ceiling),
+            "within_tolerance": bool(self.within_tolerance),
+        }
+
+    def to_json(self, *, indent: int | None = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
+
 
 def analyze_loudness_penalty(
     buf: AudioBuffer,
@@ -185,7 +237,8 @@ def analyze_loudness_penalty(
     *,
     allow_boost: bool = False,
 ) -> LoudnessPenaltyReport:
-    """Measure integrated LUFS / 8x true peak and compute streaming normalization gain."""
+    """Measure integrated LUFS (or dialogue-gated LKFS) / 8x true peak and compute streaming normalization gain."""
+    validate_audio_buffer(buf, parameter="buf")
     dp = resolve_delivery_preset(preset)
     if buf.num_samples == 0:
         return LoudnessPenaltyReport(
@@ -202,7 +255,10 @@ def analyze_loudness_penalty(
             within_tolerance=False,
         )
 
-    lufs = float(measure_integrated_lufs_array(buf.data, buf.sample_rate))
+    if dp.dialogue_gated:
+        lufs = float(measure_dialogue_gated_lkfs_array(buf.data, buf.sample_rate))
+    else:
+        lufs = float(measure_integrated_lufs_array(buf.data, buf.sample_rate))
     tp = float(measure_true_peak_dbtp_array(buf.data, buf.sample_rate))
 
     if not math.isfinite(lufs):
@@ -258,6 +314,7 @@ def analyze_all_loudness_penalties(
     allow_boost: bool = False,
 ) -> dict[str, LoudnessPenaltyReport]:
     """Analyze loudness normalization penalties across multiple delivery presets."""
+    validate_audio_buffer(buf, parameter="buf")
     targets: Sequence[str | DeliveryPreset] = (
         tuple(DELIVERY_PRESETS.keys()) if presets is None else presets
     )
@@ -275,6 +332,7 @@ def apply_streaming_normalization(
     allow_boost: bool = False,
 ) -> AudioBuffer:
     """Apply streaming loudness normalization gain for monitoring preview."""
+    validate_audio_buffer(buf, parameter="buf")
     rep = analyze_loudness_penalty(buf, preset, allow_boost=allow_boost)
     if buf.num_samples == 0 or abs(rep.gain_db) <= 1e-9:
         return AudioBuffer(buf.data.copy())
@@ -295,6 +353,23 @@ class CodecRoundtripReport:
     overshoot_db: float
     clipped_samples: int
     artifact_rms_db: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "codec": self.codec,
+            "bitrate": self.bitrate,
+            "num_samples": int(self.decoded.num_samples),
+            "sample_rate": int(self.decoded.sample_rate),
+            "lag_samples": int(self.lag_samples),
+            "pre_true_peak_dbtp": _json_safe_float(self.pre_true_peak_dbtp),
+            "post_true_peak_dbtp": _json_safe_float(self.post_true_peak_dbtp),
+            "overshoot_db": _json_safe_float(self.overshoot_db),
+            "clipped_samples": int(self.clipped_samples),
+            "artifact_rms_db": _json_safe_float(self.artifact_rms_db),
+        }
+
+    def to_json(self, *, indent: int | None = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
 
 
 def _estimate_lag_samples(ref: np.ndarray, dec: np.ndarray, max_lag: int) -> int:
@@ -354,17 +429,26 @@ def roundtrip_lossy_codec(
     codec: str = "mp3",
     *,
     bitrate: str | int = "128k",
+    allow_ffmpeg: bool = False,
 ) -> CodecRoundtripReport:
     """Encode and decode ``buf`` through a lossy codec, aligning codec delay and measuring artifacts."""
+    validate_audio_buffer(buf, parameter="buf")
     fmt = validate_lossy_codec(codec)
     bitrate_str = f"{bitrate}k" if isinstance(bitrate, int) else str(bitrate).strip()
     if not bitrate_str:
         bitrate_str = "128k"
 
-    if fmt == "m4a" and shutil.which("ffmpeg") is None:
-        raise MissingDependencyError(
-            "Lossy M4A/AAC codec preview requires 'ffmpeg' on PATH, which is not installed."
-        )
+    if fmt == "m4a":
+        if not allow_ffmpeg:
+            raise DSPExecutionError(
+                "Lossy M4A/AAC codec preview requires optional host 'ffmpeg', which is "
+                "disabled by default (ADR 0012). Pass allow_ffmpeg=True to opt into host "
+                "ffmpeg encoding/decoding, or use a native codec ('mp3', 'ogg', 'opus')."
+            )
+        if shutil.which("ffmpeg") is None:
+            raise MissingDependencyError(
+                "Lossy M4A/AAC codec preview requires 'ffmpeg' on PATH, which is not installed."
+            )
 
     if buf.num_samples == 0:
         empty = AudioBuffer.silence(0)
@@ -395,7 +479,7 @@ def roundtrip_lossy_codec(
             sample_rate=buf.sample_rate,
             bitrate=bitrate_str,
         )
-        raw_decoded = read_audio_file(tmp_path, allow_ffmpeg=(fmt == "m4a"))
+        raw_decoded = read_audio_file(tmp_path, allow_ffmpeg=allow_ffmpeg)
 
     max_lag = min(
         max(1, buf.num_samples - 1),
@@ -449,6 +533,18 @@ class ComplianceRule:
     unit: str = ""
     description: str = ""
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "metric": self.metric,
+            "min_value": _json_safe_float(self.min_value),
+            "max_value": _json_safe_float(self.max_value),
+            "unit": self.unit,
+            "description": self.description,
+        }
+
+    def to_json(self, *, indent: int | None = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
+
 
 @dataclass(frozen=True)
 class ComplianceCheck:
@@ -465,15 +561,16 @@ class ComplianceCheck:
     def to_dict(self) -> dict[str, Any]:
         return {
             "metric": self.metric,
-            "measured": round(float(self.measured), 4)
-            if math.isfinite(self.measured)
-            else None,
-            "passed": self.passed,
-            "min_value": self.min_value,
-            "max_value": self.max_value,
+            "measured": _json_safe_float(self.measured),
+            "passed": bool(self.passed),
+            "min_value": _json_safe_float(self.min_value),
+            "max_value": _json_safe_float(self.max_value),
             "unit": self.unit,
             "message": self.message,
         }
+
+    def to_json(self, *, indent: int | None = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
 
 
 @dataclass(frozen=True)
@@ -488,16 +585,25 @@ class ComplianceReport:
     def to_dict(self) -> dict[str, Any]:
         return {
             "preset": self.preset.name,
-            "passed": self.passed,
+            "passed": bool(self.passed),
             "summary": self.summary,
             "checks": [c.to_dict() for c in self.checks],
         }
+
+    def to_json(self, *, indent: int | None = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
 
 
 def _evaluate_rule(
     report: AudioAnalysisReport, rule: ComplianceRule
 ) -> ComplianceCheck:
-    raw = getattr(report, rule.metric, None)
+    if not hasattr(report, rule.metric):
+        raise ParameterValidationError(
+            f"Unknown compliance metric {rule.metric!r} on AudioAnalysisReport.",
+            parameter="metric",
+            value=rule.metric,
+        )
+    raw = getattr(report, rule.metric)
     measured = float(raw) if raw is not None else float("nan")
     ok = math.isfinite(measured)
     if ok and rule.min_value is not None and measured < rule.min_value - 1e-6:

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
-from vibewhl.core.analysis import analyze_audio, compare_to_reference
+from vibewhl.core.analysis import compare_to_reference
 from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.delivery import (
     DeliveryPreset,
@@ -64,6 +64,7 @@ class ControlRoomConfig:
     loudness_target: str | DeliveryPreset | None = None
     loudness_allow_boost: bool = False
     spatial_folddown: SpatialFolddownMode = "none"
+    gain_match: bool = False
 
     def __post_init__(self) -> None:
         self.dim_db = validate_finite_float("ControlRoomConfig.dim_db", self.dim_db)
@@ -94,6 +95,7 @@ class ControlRoomConfig:
                 value=self.spatial_folddown,
             )
         self.spatial_folddown = sf_norm  # type: ignore[assignment]
+        self.gain_match = bool(self.gain_match)
 
 
 @dataclass
@@ -233,6 +235,7 @@ class _SessionMonitorMixin(_SessionMixinHost):
         loudness_target: str | DeliveryPreset | None = None,
         loudness_allow_boost: bool | None = None,
         spatial_folddown: str | None = None,
+        gain_match: bool | None = None,
     ) -> Any:
         """Configure the non-printing Control Room monitoring bus."""
         if config is not None:
@@ -300,11 +303,16 @@ class _SessionMonitorMixin(_SessionMixinHost):
                     value=spatial_folddown,
                 )
             cfg.spatial_folddown = sf_norm  # type: ignore[assignment]
+        if gain_match is not None:
+            cfg.gain_match = bool(gain_match)
         return self
 
     def monitor(
         self,
         buf: Any = None,
+        *,
+        allow_ffmpeg: bool = False,
+        gain_match: bool | None = None,
         **render_kwargs: Any,
     ) -> AudioBuffer:
         """Audition a rendered mix (or multichannel spatial buffer) through the non-printing Control Room bus."""
@@ -366,6 +374,8 @@ class _SessionMonitorMixin(_SessionMixinHost):
             codec_preview=cfg.codec_preview,
             codec_bitrate=cfg.codec_bitrate,
             codec_artifacts_only=cfg.codec_artifacts_only,
+            allow_ffmpeg=allow_ffmpeg,
+            gain_match=cfg.gain_match if gain_match is None else bool(gain_match),
         )
 
     # ------------------------------------------------------------------
@@ -407,80 +417,57 @@ class _SessionMonitorMixin(_SessionMixinHost):
         del cues[name]
         return self
 
+    def _resolve_monitor_duration(
+        self, duration_beats: float | None = None
+    ) -> tuple[float, int]:
+        """Resolve monitoring/cue render duration from explicit beats or session bars."""
+        tl = self.timeline
+        if duration_beats is not None:
+            total_beats = float(duration_beats)
+        else:
+            bars = getattr(self, "bars", None)
+            if bars is not None:
+                total_beats = float(tl.bars_to_beats(bars))
+            else:
+                total_beats = float(getattr(self, "duration_beats", None) or 4.0)
+        total_samples = max(1, tl.beats_to_samples(total_beats))
+        return total_beats, total_samples
+
+    def _capture_mix_graph_taps(
+        self,
+        track_names: set[str],
+        *,
+        total_samples: int,
+    ) -> dict[str, dict[str, AudioBuffer]]:
+        """Render requested tracks through the core mix graph and return PDC-aligned taps."""
+        tracks = getattr(self, "tracks", {})
+        for tn in track_names:
+            if tn not in tracks:
+                raise LookupValidationError(
+                    f"Unknown track {tn!r}; available: {sorted(tracks)}"
+                )
+        if not track_names:
+            return {}
+        taps: dict[str, dict[str, AudioBuffer]] = {}
+        self._render_mix_graph(
+            self.timeline,
+            total_samples,
+            bus_order=list(getattr(self, "buses", {}).keys()),
+            audible_tracks=set(track_names),
+            tap_capture=taps,
+        )
+        return taps
+
     def _tap_track_audio(
         self, track_name: str, tap: str, *, duration_beats: float | None = None
     ) -> AudioBuffer:
         """Render a single track tapped at ``pre_fx``, ``pre_fader``, or ``post_fader``."""
-        tracks = getattr(self, "tracks", {})
-        if track_name not in tracks:
-            raise LookupValidationError(
-                f"Unknown track {track_name!r}; available: {sorted(tracks)}"
-            )
-        trk = tracks[track_name]
-        tl = self.timeline
-        total_beats = (
-            float(duration_beats)
-            if duration_beats is not None
-            else float(getattr(self, "duration_beats", None) or 4.0)
-        )
-        total_samples = max(1, tl.beats_to_samples(total_beats))
-
-        # Render raw track clips/instrument audio (pre-FX)
-        raw = self._render_single_track_raw(trk, total_beats, total_samples)
-        if abs(float(trk.trim_db)) > 1e-9:
-            raw = raw.apply_gain_db(float(trk.trim_db))
-        if tap == "pre_fx":
-            return raw.pad_or_trim(total_samples)
-
-        post_fx = raw
-        if trk.fx is not None:
-            post_fx = trk.fx.process(post_fx, timeline=tl)
-        if tap == "pre_fader":
-            return post_fx.pad_or_trim(total_samples)
-
-        # post_fader: apply width, pan, and fader_db
-        out = post_fx
-        if abs(float(trk.width) - 1.0) > 1e-6:
-            out = out.apply_width(float(trk.width))
-        if abs(float(trk.pan)) > 1e-6:
-            out = out.apply_pan(float(trk.pan))
-        if abs(float(trk.fader_db)) > 1e-9:
-            out = out.apply_gain_db(float(trk.fader_db))
-        return out.pad_or_trim(total_samples)
-
-    def _render_single_track_raw(
-        self, trk: Any, total_beats: float, total_samples: int
-    ) -> AudioBuffer:
-        """Render a track's dry instrument/clips/audio without mutating session state."""
-        tl = self.timeline
-        acc = np.zeros((2, total_samples), dtype=np.float32)
-        if isinstance(getattr(trk, "audio", None), AudioBuffer):
-            take = min(trk.audio.num_samples, total_samples)
-            if take > 0:
-                acc[:, :take] += trk.audio.data[:, :take]
-        if trk.instrument is not None and getattr(trk, "notes", None):
-            buf = trk.instrument.render(
-                trk.notes, timeline=tl, duration_beats=total_beats
-            )
-            take = min(buf.num_samples, total_samples)
-            if take > 0:
-                acc[:, :take] += buf.data[:, :take]
-        for clip in getattr(trk, "clips", ()):
-            if hasattr(clip, "render") and callable(clip.render):
-                c_buf = clip.render(tl)
-            elif isinstance(getattr(clip, "source", None), AudioBuffer):
-                c_buf = clip.source
-            elif getattr(clip, "source", None) is not None:
-                from vibewhl.core.stream import read_audio_file
-
-                c_buf = read_audio_file(clip.source)
-            else:
-                continue
-            start_samp = max(0, tl.beats_to_samples(float(clip.start_beat)))
-            take = min(c_buf.num_samples, total_samples - start_samp)
-            if take > 0:
-                acc[:, start_samp : start_samp + take] += c_buf.data[:, :take]
-        return AudioBuffer(acc)
+        _, total_samples = self._resolve_monitor_duration(duration_beats)
+        taps = self._capture_mix_graph_taps({track_name}, total_samples=total_samples)
+        tdict = taps.get(track_name)
+        if not tdict or tap not in tdict:
+            return AudioBuffer.silence(total_samples)
+        return tdict[tap].pad_or_trim(total_samples)
 
     def render_cue(
         self,
@@ -496,22 +483,28 @@ class _SessionMonitorMixin(_SessionMixinHost):
             )
         cue = cues[name]
         tl = self.timeline
-        total_beats = (
-            float(duration_beats)
-            if duration_beats is not None
-            else float(getattr(self, "duration_beats", None) or 4.0)
-        )
-        total_samples = max(1, tl.beats_to_samples(total_beats))
+        _, total_samples = self._resolve_monitor_duration(duration_beats)
         if cue.muted or not cue.sends:
             return AudioBuffer.silence(total_samples)
 
+        active_sends = [
+            (src_name, route) for src_name, route in cue.sends.items() if not route.mute
+        ]
+        if not active_sends:
+            return AudioBuffer.silence(total_samples)
+
+        taps = self._capture_mix_graph_taps(
+            {src_name for src_name, _ in active_sends},
+            total_samples=total_samples,
+        )
         acc = np.zeros((2, total_samples), dtype=np.float32)
-        for src_name, route in cue.sends.items():
-            if route.mute:
-                continue
+        for src_name, route in active_sends:
             tap_mode = str(route.tap or "post_fader")
-            tapped = self._tap_track_audio(
-                src_name, tap_mode, duration_beats=total_beats
+            tdict = taps.get(src_name)
+            tapped = (
+                tdict[tap_mode]
+                if tdict and tap_mode in tdict
+                else AudioBuffer.silence(total_samples)
             )
             if abs(float(route.gain_db)) > 1e-9:
                 tapped = tapped.apply_gain_db(float(route.gain_db))
@@ -521,7 +514,23 @@ class _SessionMonitorMixin(_SessionMixinHost):
 
         out = AudioBuffer(acc)
         if cue.fx is not None:
-            out = cue.fx.process(out, timeline=tl).pad_or_trim(total_samples)
+            from vibewhl.assembly._session_pdc import (
+                fx_latency_samples,
+                trim_latency_buffer,
+            )
+
+            cue_lat = (
+                fx_latency_samples(cue.fx)
+                if getattr(self, "delay_compensation", True)
+                else 0
+            )
+            if cue_lat > 0:
+                padded = out.pad_or_trim(total_samples + cue_lat)
+                out = trim_latency_buffer(
+                    cue.fx.process(padded, timeline=tl), cue_lat, total_samples
+                )
+            else:
+                out = cue.fx.process(out, timeline=tl).pad_or_trim(total_samples)
         if abs(float(cue.fader_db)) > 1e-9:
             out = out.apply_gain_db(float(cue.fader_db))
         return out
@@ -582,18 +591,32 @@ class _SessionMonitorMixin(_SessionMixinHost):
                 value=None,
             )
         tap = "pre_fader" if eff_mode == "pfl" else "post_fader"
-        solo_buf = self._tap_track_audio(eff_target, tap, duration_beats=duration_beats)
+        _, total_samples = self._resolve_monitor_duration(duration_beats)
+        tracks = getattr(self, "tracks", {})
+        if eff_target not in tracks:
+            raise LookupValidationError(
+                f"Unknown track {eff_target!r}; available: {sorted(tracks)}"
+            )
+        need_dim = cfg.dim_others_db > -100.0
+        requested = set(tracks.keys()) if need_dim else {eff_target}
+        taps = self._capture_mix_graph_taps(requested, total_samples=total_samples)
+        tdict = taps.get(eff_target)
+        solo_buf = (
+            tdict[tap].pad_or_trim(total_samples)
+            if tdict and tap in tdict
+            else AudioBuffer.silence(total_samples)
+        )
         out = solo_buf
-        if cfg.dim_others_db > -100.0:
+        if need_dim:
             # Blend dimmed full mix behind the listened track (SIP / Listen Dim)
-            tracks = getattr(self, "tracks", {})
             dim_acc = np.zeros_like(solo_buf.data)
             for other_name in tracks:
                 if other_name == eff_target:
                     continue
-                other_buf = self._tap_track_audio(
-                    other_name, "post_fader", duration_beats=duration_beats
-                )
+                odict = taps.get(other_name)
+                if not odict or "post_fader" not in odict:
+                    continue
+                other_buf = odict["post_fader"]
                 take = min(other_buf.num_samples, dim_acc.shape[1])
                 if take > 0:
                     dim_acc[:, :take] += other_buf.data[:, :take]
@@ -658,8 +681,14 @@ class _SessionMonitorMixin(_SessionMixinHost):
                 hint="Pass reference=AudioBuffer/path to compare_ab() or call session.set_reference(...).",
             )
 
-        mix_rep = analyze_audio(mix_buf, true_peak_dbtp=0.0)
-        ref_rep = analyze_audio(ref_buf, true_peak_dbtp=0.0)
+        from vibewhl.core.analysis import _analyze_ab_metrics
+
+        mix_rep = _analyze_ab_metrics(
+            mix_buf, include_phase_hotspots=True, use_cache=False
+        )
+        ref_rep = _analyze_ab_metrics(
+            ref_buf, include_phase_hotspots=False, use_cache=True
+        )
         mix_lufs = float(mix_rep.integrated_lufs)
         ref_lufs = float(ref_rep.integrated_lufs)
 
