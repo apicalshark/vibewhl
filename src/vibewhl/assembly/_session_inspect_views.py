@@ -5,6 +5,7 @@ import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
+from vibewhl.assembly._session_groove import serialize_grooves_view
 from vibewhl.assembly._session_models import _normalize_sends
 from vibewhl.assembly._session_spatial import serialize_spatial_placements_view
 from vibewhl.core.midi_fx_rack import MidiFXRack
@@ -394,6 +395,10 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 "follow_chords": t.follow_chords,
                 "follow_key": t.follow_key,
                 "key_mode": t.key_mode,
+                "groove": t.groove
+                if isinstance(t.groove, str)
+                else (t.groove.name if t.groove is not None else None),
+                "groove_sync": bool(t.groove_sync),
                 "overlap_mode": t.overlap_mode,
                 "tuning": self._tuning_for_inspect(t.tuning)["name"]
                 if t.tuning is not None
@@ -626,6 +631,7 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 ),
                 "loudness_allow_boost": bool(self.control_room.loudness_allow_boost),
                 "spatial_folddown": str(self.control_room.spatial_folddown),
+                "gain_match": bool(self.control_room.gain_match),
                 "headphone_cal": (
                     [
                         {
@@ -644,6 +650,8 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
             "spatial_placements": serialize_spatial_placements_view(
                 self, self._json_safe
             ),
+            "grooves": serialize_grooves_view(self),
+            "groove_track": self.groove_track,
             "cue_mixes": {
                 cname: {
                     "name": cm.name,

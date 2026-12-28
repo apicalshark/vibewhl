@@ -521,6 +521,11 @@ class AudioClip(Clip):
     pitch_envelope: AutomationLane | None = None
     fx_envelopes: dict[int | str, dict[str, AutomationLane]] | None = None
     pitch_map: Any | None = None
+    phase_invert: bool = False
+    groove: str | GrooveTemplate | None = None
+    groove_timing_amount: float = 1.0
+    groove_velocity_amount: float = 0.0
+    groove_quantize_amount: float = 1.0
     source_path: str | None = field(default=None, init=False, repr=False)
 
     if TYPE_CHECKING:
@@ -563,6 +568,11 @@ class AudioClip(Clip):
             pitch_envelope: AutomationLane | None = None,
             fx_envelopes: dict[int | str, dict[str, AutomationLane]] | None = None,
             pitch_map: Any | None = None,
+            phase_invert: bool = False,
+            groove: str | GrooveTemplate | None = None,
+            groove_timing_amount: float = 1.0,
+            groove_velocity_amount: float = 0.0,
+            groove_quantize_amount: float = 1.0,
         ) -> None: ...
 
     def __post_init__(self) -> None:
@@ -745,6 +755,41 @@ class AudioClip(Clip):
                             f"AudioClip.fx_envelopes[{stage_key!r}][{param_name!r}] must be an AutomationLane, "
                             f"got {type(lane).__name__}"
                         )
+        if not isinstance(self.phase_invert, bool):
+            raise ParameterValidationError(
+                f"AudioClip.phase_invert must be a bool, got {self.phase_invert!r}",
+                parameter="AudioClip.phase_invert",
+                value=self.phase_invert,
+            )
+        if self.groove is not None and not isinstance(
+            self.groove, (str, GrooveTemplate)
+        ):
+            raise TypeValidationError(
+                f"AudioClip.groove must be a groove name (str), GrooveTemplate, or None, "
+                f"got {type(self.groove).__name__}"
+            )
+        if isinstance(self.groove, str) and not self.groove.strip():
+            raise ParameterValidationError(
+                "AudioClip.groove string name must be non-empty"
+            )
+        self.groove_timing_amount = _validate_finite_float(
+            "AudioClip.groove_timing_amount",
+            self.groove_timing_amount,
+            min_value=0.0,
+            max_value=1.3,
+        )
+        self.groove_velocity_amount = _validate_finite_float(
+            "AudioClip.groove_velocity_amount",
+            self.groove_velocity_amount,
+            min_value=0.0,
+            max_value=1.3,
+        )
+        self.groove_quantize_amount = _validate_finite_float(
+            "AudioClip.groove_quantize_amount",
+            self.groove_quantize_amount,
+            min_value=0.0,
+            max_value=1.0,
+        )
 
     def _effective_source_bpm(self) -> float | None:
         """Return effective source BPM for tempo_sync, inferring from length_beats if needed."""
@@ -867,8 +912,16 @@ class AudioClip(Clip):
             timeline, start_sec + self.segment_duration_seconds(timeline)
         )
 
-    def render_segment(self, timeline: Timeline | None = None) -> AudioBuffer:
-        """Render this clip's audio (trim/reverse/elastic-warp/loop/pitch/gain/pan/fades), pre-placement."""
+    def render_segment(
+        self,
+        timeline: Timeline | None = None,
+        *,
+        groove_pool: Mapping[str, GrooveTemplate] | None = None,
+        override_groove: str | GrooveTemplate | None = None,
+        override_groove_timing: float | None = None,
+        override_groove_velocity: float | None = None,
+    ) -> AudioBuffer:
+        """Render this clip's audio (trim/reverse/polarity/elastic-warp/groove/loop/pitch/gain/pan/fades), pre-placement."""
         assert isinstance(self.source, AudioBuffer)
         tl = timeline or Timeline()
         start = round(float(self.trim_start_sec) * SAMPLE_RATE)
@@ -882,6 +935,8 @@ class AudioClip(Clip):
         seg = AudioBuffer(self.source.data[:, start:end].copy())
         if self.reverse:
             seg = seg.reverse()
+        if self.phase_invert and seg.num_samples > 0:
+            seg = AudioBuffer((-seg.data).astype(np.float32, copy=False))
 
         _tempo_loop_handled = False
         loop_cycle_samples: int | None = None
@@ -1188,6 +1243,87 @@ class AudioClip(Clip):
             seg = seg.apply_gain_db(float(self.gain_db))
         if abs(float(self.pan)) > 1e-12:
             seg = seg.apply_pan(float(self.pan))
+        eff_groove_spec = self.groove if self.groove is not None else override_groove
+        if eff_groove_spec is not None and seg.num_samples > 0:
+            from vibewhl.core.errors import LookupValidationError
+            from vibewhl.core.warp import quantize_audio_warp_markers
+            from vibewhl.theory.groove import GROOVE_PRESETS
+
+            if isinstance(eff_groove_spec, str):
+                if groove_pool is not None and eff_groove_spec in groove_pool:
+                    resolved_gtpl: GrooveTemplate = groove_pool[eff_groove_spec]
+                elif eff_groove_spec in GROOVE_PRESETS:
+                    resolved_gtpl = GROOVE_PRESETS[eff_groove_spec]
+                else:
+                    raise LookupValidationError(
+                        f"Unknown groove {eff_groove_spec!r} on AudioClip; "
+                        f"not found in Session Groove Pool or built-in presets."
+                    )
+            else:
+                resolved_gtpl = eff_groove_spec
+            eff_t_amt = (
+                float(self.groove_timing_amount)
+                if self.groove is not None or override_groove_timing is None
+                else float(override_groove_timing)
+            )
+            eff_v_amt = (
+                float(self.groove_velocity_amount)
+                if self.groove is not None or override_groove_velocity is None
+                else float(override_groove_velocity)
+            )
+            eff_q_amt = float(self.groove_quantize_amount)
+            if eff_t_amt > 0.0 and eff_q_amt > 0.0:
+                g_markers = quantize_audio_warp_markers(
+                    seg,
+                    grid=float(resolved_gtpl.grid_beats),
+                    timeline=tl,
+                    amount=eff_q_amt,
+                    groove=resolved_gtpl,
+                    timing_amount=eff_t_amt,
+                    start_beat=float(self.start_beat),
+                )
+                if len(g_markers) > 2:
+                    pre_len = seg.num_samples
+                    seg = _apply_beat_warp(
+                        seg,
+                        [(m.source_sec, m.dest_beat) for m in g_markers],
+                        start_beat=float(self.start_beat),
+                        timeline=tl,
+                        warp_mode=self.warp_mode,
+                    ).pad_or_trim(pre_len)
+            if eff_v_amt > 0.0 and seg.num_samples > 0:
+                step_grid = max(1e-4, float(resolved_gtpl.grid_beats))
+                step_cycle = max(1, int(resolved_gtpl.steps_per_cycle))
+                n_samps = seg.num_samples
+                sample_t = np.arange(n_samps, dtype=np.float64) / float(SAMPLE_RATE)
+                beats_arr = sample_t * (float(tl.bpm) / 60.0)
+                step_idx_arr = (
+                    np.floor(beats_arr / step_grid).astype(np.int64) % step_cycle
+                )
+                if (
+                    resolved_gtpl.velocity_scales is not None
+                    and len(resolved_gtpl.velocity_scales) > 0
+                ):
+                    v_tbl = np.asarray(resolved_gtpl.velocity_scales, dtype=np.float64)
+                    raw_acc = v_tbl[step_idx_arr % len(v_tbl)]
+                else:
+                    bpb = max(1, int(tl.beats_per_bar))
+                    bar_pos = np.mod(beats_arr, float(bpb))
+                    raw_acc = np.ones(n_samps, dtype=np.float64)
+                    raw_acc[bar_pos < step_grid] = float(resolved_gtpl.downbeat_accent)
+                    if bpb >= 4:
+                        bb_mask = (np.abs(bar_pos - 1.0) < step_grid) | (
+                            np.abs(bar_pos - 3.0) < step_grid
+                        )
+                        raw_acc[bb_mask] = float(resolved_gtpl.backbeat_accent)
+                    off_mask = (step_idx_arr % 2) == 1
+                    raw_acc[off_mask] = float(resolved_gtpl.offbeat_soften)
+                gain_env = np.clip(1.0 + (raw_acc - 1.0) * eff_v_amt, 0.25, 2.0).astype(
+                    np.float32
+                )
+                seg = AudioBuffer._from_trusted(
+                    (seg.data * gain_env[np.newaxis, :]).astype(np.float32, copy=False)
+                )
         if seg.num_samples > 0 and (
             self.gain_envelope is not None or self.pan_envelope is not None
         ):
@@ -1305,6 +1441,85 @@ class AudioClip(Clip):
             for b in lane.blocks
         ]
         return ChordLane(blocks=shifted)
+
+    def slip(
+        self,
+        offset_sec: float | None = None,
+        *,
+        offset_beats: float | None = None,
+        timeline: Timeline | None = None,
+        bpm: float | None = None,
+        clamp: bool = False,
+    ) -> AudioClip:
+        """Return a new :class:`AudioClip` with its source window slipped inside fixed timeline bounds.
+
+        Shifts ``trim_start_sec`` and ``trim_end_sec`` by ``offset_sec`` (or
+        ``offset_beats`` converted via ``timeline`` / ``bpm``) without moving
+        ``start_beat`` or changing ``length_beats``.
+        """
+        assert isinstance(self.source, AudioBuffer)
+        if (offset_sec is None) == (offset_beats is None):
+            raise ParameterValidationError(
+                "AudioClip.slip() requires exactly one of offset_sec or offset_beats"
+            )
+        if offset_sec is not None:
+            delta_sec = _validate_finite_float("offset_sec", offset_sec)
+        else:
+            assert offset_beats is not None
+            delta_beats = _validate_finite_float("offset_beats", offset_beats)
+            if timeline is not None:
+                sb = float(self.start_beat)
+                delta_sec = float(
+                    timeline.beats_to_seconds(max(0.0, sb + delta_beats))
+                    - timeline.beats_to_seconds(sb)
+                )
+                if sb + delta_beats < 0.0:
+                    eff_bpm = float(timeline.bpm)
+                    delta_sec = delta_beats * 60.0 / eff_bpm
+            else:
+                eff_bpm = (
+                    _validate_finite_float("bpm", bpm, min_value=1e-6)
+                    if bpm is not None
+                    else float(self.source_bpm or 120.0)
+                )
+                delta_sec = delta_beats * 60.0 / eff_bpm
+
+        src_dur = self.source.num_samples / float(SAMPLE_RATE)
+        cur_start = float(self.trim_start_sec)
+        cur_end = src_dur if self.trim_end_sec is None else float(self.trim_end_sec)
+        win_sec = cur_end - cur_start
+        if win_sec <= 0.0:
+            raise ParameterValidationError(
+                "AudioClip.slip() requires a positive trimmed source window"
+            )
+
+        new_start = cur_start + delta_sec
+        new_end = cur_end + delta_sec
+        if clamp:
+            max_start = max(0.0, src_dur - win_sec)
+            new_start = min(max(0.0, new_start), max_start)
+            new_end = min(src_dur, new_start + win_sec)
+        else:
+            if new_start < -1e-9 or new_end > src_dur + 1e-9:
+                raise ParameterValidationError(
+                    f"AudioClip.slip({delta_sec:+.6f}s) shifts window to "
+                    f"[{new_start:.6f}s, {new_end:.6f}s], outside source bounds "
+                    f"[0.000000s, {src_dur:.6f}s]. Pass clamp=True to clamp."
+                )
+            new_start = max(0.0, new_start)
+            new_end = min(src_dur, new_end)
+            if new_end <= new_start:
+                raise ParameterValidationError(
+                    "AudioClip.slip() produced an empty source window"
+                )
+
+        out = dataclasses.replace(
+            self,
+            trim_start_sec=float(new_start),
+            trim_end_sec=float(new_end),
+        )
+        out.source_path = self.source_path
+        return out
 
     def normalize_gain(
         self,
@@ -1670,6 +1885,10 @@ def assemble_audio_clips(
     *,
     overlap_mode: OverlapMode = "crossfade",
     section_muted: Callable[[AudioClip], bool] | None = None,
+    groove_pool: Mapping[str, GrooveTemplate] | None = None,
+    default_groove: str | GrooveTemplate | None = None,
+    default_groove_timing: float | None = None,
+    default_groove_velocity: float | None = None,
 ) -> AudioBuffer:
     """Assemble active AudioClips onto a fixed-size stereo buffer.
 
@@ -1694,7 +1913,13 @@ def assemble_audio_clips(
         start_sample = timeline.beats_to_samples(float(clip.start_beat))
         if start_sample >= total_samples:
             continue
-        seg = clip.render_segment(timeline)
+        seg = clip.render_segment(
+            timeline,
+            groove_pool=groove_pool,
+            override_groove=default_groove,
+            override_groove_timing=default_groove_timing,
+            override_groove_velocity=default_groove_velocity,
+        )
         if seg.num_samples <= 0:
             continue
         src_start = max(0, -start_sample)
@@ -2261,6 +2486,7 @@ def expand_pattern_clip(
     key_mode: KeyMode | None = None,
     track_name: str | None = None,
     meter_map: MeterMap | None = None,
+    groove_pool: Mapping[str, GrooveTemplate] | None = None,
 ) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
     """Absolute-beat notes/CC/bends for a PatternClip (transpose/gain/chance/follow applied)."""
     if clip.mute:
@@ -2348,9 +2574,16 @@ def expand_pattern_clip(
             key_resolver=key_map.key_at if key_map is not None else None,
         )
     if clip.groove is not None and out:
+        resolved_clip_groove: str | GrooveTemplate = (
+            groove_pool[clip.groove]
+            if isinstance(clip.groove, str)
+            and groove_pool is not None
+            and clip.groove in groove_pool
+            else clip.groove
+        )
         out = apply_groove(
             out,
-            clip.groove,
+            resolved_clip_groove,
             meter_map=meter_map,
             quantize=clip.groove_quantize,
             global_amount=clip.groove_amount,
@@ -4255,6 +4488,10 @@ class Playlist:
         *,
         clips: list[Clip] | None = None,
         overlap_mode: OverlapMode = "crossfade",
+        groove_pool: Mapping[str, GrooveTemplate] | None = None,
+        default_groove: str | GrooveTemplate | None = None,
+        default_groove_timing: float | None = None,
+        default_groove_velocity: float | None = None,
     ) -> AudioBuffer:
         """Assemble a track's AudioClips into a placed buffer (standalone Playlist use)."""
         use = [
@@ -4272,6 +4509,10 @@ class Playlist:
                     float(c.start_beat), float(c.end_beat_for(timeline))
                 )
             ),
+            groove_pool=groove_pool,
+            default_groove=default_groove,
+            default_groove_timing=default_groove_timing,
+            default_groove_velocity=default_groove_velocity,
         )
         return mask_audio_for_muted_sections(
             buf,

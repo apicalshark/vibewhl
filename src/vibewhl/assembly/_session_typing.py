@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from vibewhl.core.validation import ValidationReport
     from vibewhl.fx.chain import FXChain
     from vibewhl.instruments._tuning import TuningProtocol
+    from vibewhl.theory.groove import GrooveTemplate
     from vibewhl.theory.meter import MeterMap
 
 
@@ -58,6 +59,8 @@ class _SessionMixinHost:
     playlist: Playlist
     cache_dir: str | Path | None
     delay_compensation: bool
+    grooves: dict[str, GrooveTemplate]
+    groove_track: str | None
     _render_midi_cache: (
         dict[tuple[str, float], tuple[list[Any], list[Any], list[Any]]] | None
     )

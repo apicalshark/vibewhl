@@ -536,6 +536,9 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         reset: bool = True,
         allow_stateful_callables: bool = False,
         sample_offset: int = 0,
+        gain_match: bool = False,
+        gain_match_method: Literal["lufs", "rms"] = "lufs",
+        gain_match_max_db: float = 24.0,
     ) -> AudioBuffer:
         """Process ``buf`` through all active stages in order.
 
@@ -718,6 +721,16 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                 cum_lat += max(0, int(stage.latency_samples))
 
         _flush_pb()
+        if gain_match:
+            from vibewhl.fx._gain_match import apply_gain_match
+
+            current = apply_gain_match(
+                buf,
+                current,
+                method=gain_match_method,
+                max_boost_db=float(gain_match_max_db),
+                max_cut_db=float(gain_match_max_db),
+            )
         return current
 
     def process_file(

@@ -59,6 +59,10 @@ TRACK_FREEZE_FIELD_CLASSIFICATION: dict[str, str] = {
     "tuning": "source_only",
     "overlap_mode": "source_only",
     "folder": "post_strip_live",
+    "groove": "source_only",
+    "groove_sync": "source_only",
+    "groove_timing_amount": "source_only",
+    "groove_velocity_amount": "source_only",
     "_playlist": "internal_state",
     "freeze_state": "internal_state",
 }

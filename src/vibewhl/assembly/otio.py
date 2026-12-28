@@ -247,6 +247,15 @@ def export_otio(
                         f"{tname}:{clip_label}",
                         "In-memory AudioClip has no source_path; exported as MissingReference.1.",
                     )
+                if bool(getattr(clip, "phase_invert", False)):
+                    report.add_dropped(
+                        "clips",
+                        f"{tname}:{clip_label}.phase_invert",
+                        "Per-clip phase_invert is not supported natively in OpenTimelineIO.",
+                    )
+                vw_clip_meta: dict[str, Any] = {"clip_type": "audio"}
+                if bool(getattr(clip, "phase_invert", False)):
+                    vw_clip_meta["phase_invert"] = True
                 items.append(
                     {
                         "OTIO_SCHEMA": "Clip.2",
@@ -261,7 +270,7 @@ def export_otio(
                             "duration": _rational_time(dur_s, fps),
                         },
                         "markers": [],
-                        "metadata": {"vibewhl": {"clip_type": "audio"}},
+                        "metadata": {"vibewhl": vw_clip_meta},
                     }
                 )
                 cursor_s = max(cursor_s, start_s + dur_s)
@@ -587,12 +596,22 @@ def import_otio(
                             else 0.0
                         )
                         trim_end_s = trim_start_s + dur_s if dur_s > 0.0 else None
+                        vw_meta = (
+                            item.get("metadata", {}).get("vibewhl", {})
+                            if isinstance(item.get("metadata"), dict)
+                            else {}
+                        )
+                        clip_phase_inv = bool(
+                            isinstance(vw_meta, dict)
+                            and vw_meta.get("phase_invert", False)
+                        )
                         track_clips.append(
                             AudioClip(
                                 source=resolved,
                                 start_beat=start_beat,
                                 trim_start_sec=trim_start_s,
                                 trim_end_sec=trim_end_s,
+                                phase_invert=clip_phase_inv,
                             )
                         )
                         report.add_converted(f"audio_clip:{tname}:{resolved.name}")

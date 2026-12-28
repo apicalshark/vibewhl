@@ -2720,6 +2720,106 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         )
         return self
 
+    def when(
+        self,
+        predicate: Callable[[NoteEvent], bool],
+        transform: MidiFXChain | Callable[..., Any],
+        *,
+        name: str | None = None,
+        enabled: bool = True,
+        seed: int | None = None,
+    ) -> MidiFXChain:
+        """Append a conditional stage that applies ``transform`` only to notes matching ``predicate``.
+
+        Unmatched notes pass through unchanged, and the combined note stream is
+        returned sorted by ``(start_beat, pitch, channel)``. ``transform`` may be
+        another :class:`MidiFXChain` or any callable accepting a list of
+        :class:`NoteEvent` (and optional ``seed`` keyword argument).
+        """
+        if not callable(predicate):
+            raise TypeValidationError(
+                f"when() requires a callable predicate, got {type(predicate).__name__}",
+                expected_type="Callable[[NoteEvent], bool]",
+                actual_type=type(predicate).__name__,
+            )
+        is_chain = isinstance(transform, MidiFXChain)
+        if not is_chain and not callable(transform):
+            raise TypeValidationError(
+                f"when() requires a MidiFXChain or callable transform, got {type(transform).__name__}",
+                expected_type="MidiFXChain | Callable",
+                actual_type=type(transform).__name__,
+            )
+
+        def _conditional_processor(
+            notes: list[NoteEvent],
+            cc_events: list[CCEvent],
+            pitch_bends: list[PitchBendEvent],
+            *,
+            seed: int = 0,
+        ) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
+            matched: list[NoteEvent] = []
+            unmatched: list[NoteEvent] = []
+            for note in notes:
+                if predicate(note):
+                    matched.append(note)
+                else:
+                    unmatched.append(note)
+            if not matched:
+                return list(notes), list(cc_events), list(pitch_bends)
+
+            if isinstance(transform, MidiFXChain):
+                t_notes, out_cc, out_bends = transform.process(
+                    matched,
+                    cc_events,
+                    pitch_bends,
+                    seed=seed,
+                )
+            else:
+                t_notes, out_cc, out_bends = _invoke_custom_processor(
+                    transform,
+                    matched,
+                    cc_events,
+                    pitch_bends,
+                    seed,
+                )
+            combined = list(unmatched) + list(t_notes)
+            combined.sort(key=lambda n: (n.start_beat, n.pitch, n.channel))
+            return combined, out_cc, out_bends
+
+        stage_name = name or (
+            f"when({getattr(transform, '__name__', type(transform).__name__)})"
+        )
+        self._stages.append(
+            MidiFXStage(
+                processor=_conditional_processor,
+                name=stage_name,
+                enabled=enabled,
+                seed=seed,
+                method_name=None,
+                params={},
+                _is_builtin=False,
+            )
+        )
+        return self
+
+    def conditional(
+        self,
+        predicate: Callable[[NoteEvent], bool],
+        transform: MidiFXChain | Callable[..., Any],
+        *,
+        name: str | None = None,
+        enabled: bool = True,
+        seed: int | None = None,
+    ) -> MidiFXChain:
+        """Alias for :meth:`when`."""
+        return self.when(
+            predicate,
+            transform,
+            name=name,
+            enabled=enabled,
+            seed=seed,
+        )
+
     def _add_builtin(
         self,
         fn: Callable[..., Any],

@@ -64,6 +64,7 @@ class ControlRoomConfig:
     loudness_target: str | DeliveryPreset | None = None
     loudness_allow_boost: bool = False
     spatial_folddown: SpatialFolddownMode = "none"
+    gain_match: bool = False
 
     def __post_init__(self) -> None:
         self.dim_db = validate_finite_float("ControlRoomConfig.dim_db", self.dim_db)
@@ -94,6 +95,7 @@ class ControlRoomConfig:
                 value=self.spatial_folddown,
             )
         self.spatial_folddown = sf_norm  # type: ignore[assignment]
+        self.gain_match = bool(self.gain_match)
 
 
 @dataclass
@@ -233,6 +235,7 @@ class _SessionMonitorMixin(_SessionMixinHost):
         loudness_target: str | DeliveryPreset | None = None,
         loudness_allow_boost: bool | None = None,
         spatial_folddown: str | None = None,
+        gain_match: bool | None = None,
     ) -> Any:
         """Configure the non-printing Control Room monitoring bus."""
         if config is not None:
@@ -300,6 +303,8 @@ class _SessionMonitorMixin(_SessionMixinHost):
                     value=spatial_folddown,
                 )
             cfg.spatial_folddown = sf_norm  # type: ignore[assignment]
+        if gain_match is not None:
+            cfg.gain_match = bool(gain_match)
         return self
 
     def monitor(
@@ -307,6 +312,7 @@ class _SessionMonitorMixin(_SessionMixinHost):
         buf: Any = None,
         *,
         allow_ffmpeg: bool = False,
+        gain_match: bool | None = None,
         **render_kwargs: Any,
     ) -> AudioBuffer:
         """Audition a rendered mix (or multichannel spatial buffer) through the non-printing Control Room bus."""
@@ -369,6 +375,7 @@ class _SessionMonitorMixin(_SessionMixinHost):
             codec_bitrate=cfg.codec_bitrate,
             codec_artifacts_only=cfg.codec_artifacts_only,
             allow_ffmpeg=allow_ffmpeg,
+            gain_match=cfg.gain_match if gain_match is None else bool(gain_match),
         )
 
     # ------------------------------------------------------------------

@@ -9,6 +9,10 @@ import numpy as np
 
 import vibewhl.assembly._session_mix_helpers as _mix_h
 from vibewhl.assembly._session_folders import cascade_group_members
+from vibewhl.assembly._session_groove import (
+    assemble_track_audio_clips,
+    cascade_groove_track_edit,
+)
 from vibewhl.assembly._session_models import (
     ModulationRoute,
     SendsSpec,
@@ -42,7 +46,6 @@ from vibewhl.core.playlist import (
     OverlapMode,
     PatternClip,
     _resolve_add_clip_args,
-    assemble_audio_clips,
     mask_audio_for_muted_sections,
     render_instrument_notes,
 )
@@ -98,6 +101,10 @@ class _SessionTracksMixin(_SessionMixinHost):
         solo: bool = False,
         solo_safe: bool = False,
         overlap_mode: OverlapMode = "crossfade",
+        groove: str | Any | None = None,
+        groove_sync: bool = False,
+        groove_timing_amount: float = 1.0,
+        groove_velocity_amount: float = 1.0,
         overwrite: bool = False,
         isolate: bool = True,
     ) -> Track:
@@ -165,22 +172,14 @@ class _SessionTracksMixin(_SessionMixinHost):
             trim_db = float(gain_db)
         offset_samples = self.timeline.beats_to_samples(offset_beats)
         if isolate:
-            if fx is not None:
-                fx = fx.clone() if hasattr(fx, "clone") else copy.deepcopy(fx)
-            if midi_fx is not None:
-                midi_fx = (
-                    midi_fx.clone()
-                    if hasattr(midi_fx, "clone")
-                    else copy.deepcopy(midi_fx)
-                )
-            if volume_automation is not None:
-                volume_automation = copy.deepcopy(volume_automation)
-            if pan_automation is not None:
-                pan_automation = copy.deepcopy(pan_automation)
-            if width_automation is not None:
-                width_automation = copy.deepcopy(width_automation)
-            if mute_automation is not None:
-                mute_automation = copy.deepcopy(mute_automation)
+            fx = fx.clone() if hasattr(fx, "clone") else copy.deepcopy(fx)
+            midi_fx = (
+                midi_fx.clone() if hasattr(midi_fx, "clone") else copy.deepcopy(midi_fx)
+            )
+            volume_automation = copy.deepcopy(volume_automation)
+            pan_automation = copy.deepcopy(pan_automation)
+            width_automation = copy.deepcopy(width_automation)
+            mute_automation = copy.deepcopy(mute_automation)
         track = Track(
             name=name,
             audio=audio,
@@ -215,6 +214,10 @@ class _SessionTracksMixin(_SessionMixinHost):
             articulation_map=articulation_map,
             tuning=tuning,
             overlap_mode=overlap_mode,
+            groove=groove,
+            groove_sync=groove_sync,
+            groove_timing_amount=groove_timing_amount,
+            groove_velocity_amount=groove_velocity_amount,
         )
         if existed:
             old_track = self.tracks[name]
@@ -389,6 +392,7 @@ class _SessionTracksMixin(_SessionMixinHost):
             if name in fld.children:
                 fld.children = [c for c in fld.children if c != name]
         remove_spatial_placement(self, name)
+        cascade_groove_track_edit(self, name, None)
         if name not in self.buses:
             for cm in getattr(self, "_cue_mixes", {}).values():
                 if name in cm.sends:
@@ -495,6 +499,7 @@ class _SessionTracksMixin(_SessionMixinHost):
             if old_name in fld.children:
                 fld.children = [new_name if c == old_name else c for c in fld.children]
         rename_spatial_placement(self, old_name, new_name)
+        cascade_groove_track_edit(self, old_name, new_name)
         if old_name not in self.buses:
             for cm in getattr(self, "_cue_mixes", {}).values():
                 if old_name in cm.sends:
@@ -774,17 +779,8 @@ class _SessionTracksMixin(_SessionMixinHost):
                     )
 
         if audio_clips:
-            clips_buf = assemble_audio_clips(
-                audio_clips,
-                tl,
-                total,
-                overlap_mode=track.overlap_mode,
-                section_muted=lambda c: (
-                    not sections.has_unmuted_overlap(
-                        float(c.start_beat),
-                        min(float(c.end_beat_for(tl)), total_beats_eff),
-                    )
-                ),
+            clips_buf = assemble_track_audio_clips(
+                self, track, audio_clips, tl, total, total_beats_eff, sections
             )
             _mix_h.accumulate_buffer_into(
                 acc,

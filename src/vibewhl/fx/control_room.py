@@ -342,6 +342,8 @@ def apply_control_room_dsp(
     codec_bitrate: str | int = "128k",
     codec_artifacts_only: bool = False,
     allow_ffmpeg: bool = False,
+    gain_match: bool = False,
+    dry_reference: AudioBuffer | None = None,
 ) -> AudioBuffer:
     """Run the full non-printing Control Room monitoring DSP chain on ``buf``."""
     cur = buf
@@ -371,10 +373,16 @@ def apply_control_room_dsp(
     eff_mode = "mono" if (mono and channel_mode == "stereo") else channel_mode
     if eff_mode != "stereo":
         cur = apply_channel_mode(cur, eff_mode)
+    if gain_match:
+        from vibewhl.fx._gain_match import apply_gain_match
+
+        cur = apply_gain_match(dry_reference if dry_reference is not None else buf, cur)
     if abs(dim_db) > 1e-9:
         cur = cur.apply_gain_db(dim_db)
     return cur
 
+
+from vibewhl.fx._gain_match import apply_gain_match, compute_gain_match_db
 
 __all__ = [
     "CHANNEL_MODES",
@@ -383,8 +391,10 @@ __all__ = [
     "apply_binaural_crossfeed",
     "apply_channel_mode",
     "apply_control_room_dsp",
+    "apply_gain_match",
     "apply_headphone_cal",
     "apply_speaker_profile",
+    "compute_gain_match_db",
     "validate_channel_mode",
     "validate_speaker_profile",
 ]

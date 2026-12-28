@@ -28,6 +28,7 @@ from vibewhl.core._tagging import (
     write_container_tags as _write_container_tags,
 )
 from vibewhl.core._wav_chunks import (
+    AcidMetadata,
     AdmMetadata,
     BwfMetadata,
     CueMarker,
@@ -392,6 +393,7 @@ class ExportMetadata:
     bwf: BwfMetadata | None = None
     cue_markers: tuple[CueMarker, ...] = ()
     sampler_loop: SamplerLoop | None = None
+    acid: AcidMetadata | None = None
     ixml: IxmlMetadata | None = None
     replaygain_track_gain: Annotated[
         float | str | None,
@@ -526,6 +528,13 @@ class ExportMetadata:
                 parameter="sampler_loop",
                 expected="SamplerLoop | None",
                 actual=type(self.sampler_loop).__name__,
+            )
+        if self.acid is not None and not isinstance(self.acid, AcidMetadata):
+            raise TypeValidationError(
+                f"Metadata field 'acid' must be AcidMetadata or None, got {type(self.acid).__name__}",
+                parameter="acid",
+                expected_type="AcidMetadata | None",
+                actual_type=type(self.acid).__name__,
             )
         if self.ixml is not None and not isinstance(self.ixml, IxmlMetadata):
             raise TypeValidationError(
@@ -1800,6 +1809,7 @@ def _encode_prepared_frames(
                 bwf=eff_meta.bwf,
                 cue_markers=eff_meta.cue_markers,
                 sampler_loop=eff_meta.sampler_loop,
+                acid=eff_meta.acid,
                 ixml=eff_meta.ixml,
                 sample_rate=eff_sr,
             )

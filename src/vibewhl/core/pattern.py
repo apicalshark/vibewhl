@@ -514,8 +514,72 @@ class Pattern:
             else tracks,
         )
 
-    def transpose(self, semitones: int = 0, **kwargs: Any) -> Pattern:
-        """Shift every pitch by `semitones` (aliases: semitone/amount/steps)."""
+    @staticmethod
+    def _apply_where(
+        src: list[NoteEvent],
+        where: Callable[[NoteEvent], bool] | None,
+        fn: Callable[[list[NoteEvent]], list[NoteEvent]],
+    ) -> list[NoteEvent]:
+        if where is None:
+            return fn(src)
+        if not callable(where):
+            raise TypeValidationError(
+                f"where predicate must be callable or None, got {type(where).__name__}"
+            )
+        matched = [n for n in src if where(n)]
+        unmatched = [n.model_copy(deep=True) for n in src if not where(n)]
+        transformed = fn(matched) if matched else []
+        out = transformed + unmatched
+        out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+        return out
+
+    def transform(
+        self,
+        fn: Callable[[NoteEvent], NoteEvent | Sequence[NoteEvent] | None],
+        *,
+        where: Callable[[NoteEvent], bool] | None = None,
+    ) -> Pattern:
+        """Apply ``fn`` to each matching note (or all notes if ``where`` is None).
+
+        ``fn`` may return a single ``NoteEvent``, a sequence of ``NoteEvent``s,
+        or ``None`` (to drop the note). Non-matching notes pass through untouched.
+        """
+        if not callable(fn):
+            raise TypeValidationError(
+                f"transform() fn must be callable, got {type(fn).__name__}"
+            )
+        if where is not None and not callable(where):
+            raise TypeValidationError(
+                f"where predicate must be callable or None, got {type(where).__name__}"
+            )
+
+        def _tx_one(src: list[NoteEvent]) -> list[NoteEvent]:
+            out: list[NoteEvent] = []
+            for n in src:
+                res = fn(n)
+                if res is None:
+                    continue
+                if isinstance(res, NoteEvent):
+                    out.append(res.model_copy(deep=True))
+                else:
+                    out.extend(e.model_copy(deep=True) for e in res)
+            return out
+
+        return self._spawn(
+            notes=self._apply_where(self.notes, where, _tx_one),
+            tracks={
+                k: self._apply_where(v, where, _tx_one) for k, v in self.tracks.items()
+            },
+        )
+
+    def transpose(
+        self,
+        semitones: int = 0,
+        *,
+        where: Callable[[NoteEvent], bool] | None = None,
+        **kwargs: Any,
+    ) -> Pattern:
+        """Shift matching (or all) pitches by `semitones` (aliases: semitone/amount/steps)."""
         if kwargs:
             unknown = set(kwargs) - {"semitone", "amount", "steps"}
             if unknown:
@@ -536,23 +600,34 @@ class Pattern:
                 out.append(n.model_copy(deep=True, update={"pitch": new_pitch}))
             return out
 
-        poly: list[PolyAftertouchEvent] = []
-        for pe in self.polytouch_events:
-            new_pitch = pe.note + semis
-            if not 0 <= new_pitch <= 127:
-                raise ParameterValidationError(
-                    f"transpose({semis:+d}) pushes polytouch pitch {pe.note} out of 0..127"
-                )
-            poly.append(pe.model_copy(deep=True, update={"note": new_pitch}))
+        if where is None:
+            poly: list[PolyAftertouchEvent] = []
+            for pe in self.polytouch_events:
+                new_pitch = pe.note + semis
+                if not 0 <= new_pitch <= 127:
+                    raise ParameterValidationError(
+                        f"transpose({semis:+d}) pushes polytouch pitch {pe.note} out of 0..127"
+                    )
+                poly.append(pe.model_copy(deep=True, update={"note": new_pitch}))
+        else:
+            poly = [pe.model_copy(deep=True) for pe in self.polytouch_events]
 
         return self._spawn(
-            notes=_tx(self.notes),
-            tracks={k: _tx(v) for k, v in self.tracks.items()},
+            notes=self._apply_where(self.notes, where, _tx),
+            tracks={
+                k: self._apply_where(v, where, _tx) for k, v in self.tracks.items()
+            },
             polytouch_events=poly,
         )
 
-    def shift(self, beats: float = 0.0, **kwargs: Any) -> Pattern:
-        """Move every event by `beats` (alias: offset_beats). Notes landing < 0 raise."""
+    def shift(
+        self,
+        beats: float = 0.0,
+        *,
+        where: Callable[[NoteEvent], bool] | None = None,
+        **kwargs: Any,
+    ) -> Pattern:
+        """Move matching notes (or all events when ``where`` is None) by `beats`."""
         if kwargs:
             unknown = set(kwargs) - {"offset_beats", "offset"}
             if unknown:
@@ -573,8 +648,10 @@ class Pattern:
                 out.append(n.model_copy(deep=True, update={"start_beat": new_start}))
             return out
 
-        notes = _sh(self.notes)
-        tracks = {k: _sh(v) for k, v in self.tracks.items()}
+        notes = self._apply_where(self.notes, where, _sh)
+        tracks = {k: self._apply_where(v, where, _sh) for k, v in self.tracks.items()}
+        if where is not None:
+            return self._spawn(notes=notes, tracks=tracks)
         cc: list[CCEvent] = []
         for e in self.cc_events:
             new_beat = e.beat + delta
@@ -775,6 +852,7 @@ class Pattern:
         duration_jitter_beats: float = 0.0,
         preserve_chords: bool = False,
         chord_window_beats: float = 0.02,
+        where: Callable[[NoteEvent], bool] | None = None,
         **kwargs: Any,
     ) -> Pattern:
         """Deterministic micro-timing/velocity humanization (expression fields preserved).
@@ -826,10 +904,17 @@ class Pattern:
                 seed=int(seed) + s_off,
             )
 
+        def _make_hum(s_off: int) -> Callable[[list[NoteEvent]], list[NoteEvent]]:
+            def _fn(src: list[NoteEvent]) -> list[NoteEvent]:
+                return _hum(src, s_off)
+
+            return _fn
+
         return self._spawn(
-            notes=_hum(self.notes, 0),
+            notes=self._apply_where(self.notes, where, _make_hum(0)),
             tracks={
-                k: _hum(v, idx + 1) for idx, (k, v) in enumerate(self.tracks.items())
+                k: self._apply_where(v, where, _make_hum(idx + 1))
+                for idx, (k, v) in enumerate(self.tracks.items())
             },
         )
 
@@ -843,6 +928,7 @@ class Pattern:
         swing: float = 0.0,
         quantize_end: bool = False,
         sensitivity: float = 1.0,
+        where: Callable[[NoteEvent], bool] | None = None,
     ) -> Pattern:
         """Snap note onsets (and optionally ends) to the nearest `step_beats` grid with swing and sensitivity."""
         step = float(
@@ -868,8 +954,8 @@ class Pattern:
             )
 
         return self._spawn(
-            notes=_q(self.notes),
-            tracks={k: _q(v) for k, v in self.tracks.items()},
+            notes=self._apply_where(self.notes, where, _q),
+            tracks={k: self._apply_where(v, where, _q) for k, v in self.tracks.items()},
         )
 
     def resolve_chance(self, seed: int = 0) -> Pattern:
@@ -936,6 +1022,7 @@ class Pattern:
         key: Key | str,
         *,
         mode: str = "major",
+        where: Callable[[NoteEvent], bool] | None = None,
     ) -> Pattern:
         """Shift note pitches by ``steps`` scale degrees within ``key``."""
         if isinstance(steps, bool) or not isinstance(steps, int):
@@ -959,8 +1046,10 @@ class Pattern:
             ]
 
         return self._spawn(
-            notes=_shift(self.notes),
-            tracks={k: _shift(v) for k, v in self.tracks.items()},
+            notes=self._apply_where(self.notes, where, _shift),
+            tracks={
+                k: self._apply_where(v, where, _shift) for k, v in self.tracks.items()
+            },
         )
 
     def invert(
@@ -969,6 +1058,7 @@ class Pattern:
         *,
         key: Key | str | None = None,
         mode: str = "major",
+        where: Callable[[NoteEvent], bool] | None = None,
     ) -> Pattern:
         """Reflect note pitches around ``axis`` (chromatically, or diatonically if ``key`` is given)."""
         if axis is not None and (
@@ -1025,8 +1115,10 @@ class Pattern:
             return out
 
         return self._spawn(
-            notes=_inv(self.notes),
-            tracks={k: _inv(v) for k, v in self.tracks.items()},
+            notes=self._apply_where(self.notes, where, _inv),
+            tracks={
+                k: self._apply_where(v, where, _inv) for k, v in self.tracks.items()
+            },
         )
 
     def reverse(self, *, include_cc: bool = True) -> Pattern:
@@ -1104,6 +1196,7 @@ class Pattern:
         *,
         overlap_beats: float = 0.0,
         max_gap_beats: float | None = None,
+        where: Callable[[NoteEvent], bool] | None = None,
     ) -> Pattern:
         """Extend each note's duration to the next note onset (plus ``overlap_beats``)."""
         ov = float(overlap_beats)
@@ -1148,11 +1241,19 @@ class Pattern:
             return out
 
         return self._spawn(
-            notes=_leg(self.notes),
-            tracks={k: _leg(v) for k, v in self.tracks.items()},
+            notes=self._apply_where(self.notes, where, _leg),
+            tracks={
+                k: self._apply_where(v, where, _leg) for k, v in self.tracks.items()
+            },
         )
 
-    def stretch(self, factor: float, *, include_cc: bool = True) -> Pattern:
+    def stretch(
+        self,
+        factor: float,
+        *,
+        include_cc: bool = True,
+        where: Callable[[NoteEvent], bool] | None = None,
+    ) -> Pattern:
         """Linearly scale note start times, durations, and pattern length by ``factor``."""
         f = float(factor)
         if not math.isfinite(f) or f <= 0.0:
@@ -1207,6 +1308,13 @@ class Pattern:
         new_len = (
             float(self.length_beats) * f if self.length_beats is not None else None
         )
+        if where is not None:
+            return self._spawn(
+                notes=self._apply_where(self.notes, where, _st),
+                tracks={
+                    k: self._apply_where(v, where, _st) for k, v in self.tracks.items()
+                },
+            )
         return self._spawn(
             notes=_st(self.notes),
             tracks={k: _st(v) for k, v in self.tracks.items()},
@@ -1215,6 +1323,360 @@ class Pattern:
             pitch_bends=bends,
             aftertouch_events=at_events,
             polytouch_events=poly_events,
+        )
+
+    def ramp(
+        self,
+        *,
+        target: Literal["velocity", "duration", "cc"] = "velocity",
+        start_value: float,
+        end_value: float,
+        start_beat: float | None = None,
+        end_beat: float | None = None,
+        curve: Literal["linear", "exp", "log", "sine"] = "linear",
+        cc: int | None = None,
+        steps: int | None = None,
+        channel: int = 0,
+        where: Callable[[NoteEvent], bool] | None = None,
+    ) -> Pattern:
+        """Apply a crescendo/decrescendo ramp to note velocities, durations, or CC events."""
+        t_norm = str(target).strip().lower()
+        if t_norm not in ("velocity", "duration", "cc"):
+            raise ParameterValidationError(
+                f"ramp() target must be 'velocity', 'duration', or 'cc', got {target!r}"
+            )
+        c_norm = str(curve).strip().lower()
+        if c_norm not in ("linear", "exp", "log", "sine"):
+            raise ParameterValidationError(
+                f"ramp() curve must be 'linear', 'exp', 'log', or 'sine', got {curve!r}"
+            )
+        sv = float(start_value)
+        ev = float(end_value)
+        if not (math.isfinite(sv) and math.isfinite(ev)):
+            raise ParameterValidationError(
+                f"ramp() start_value and end_value must be finite, got ({start_value!r}, {end_value!r})"
+            )
+        sb = 0.0 if start_beat is None else float(start_beat)
+        eb = float(self.end_beat) if end_beat is None else float(end_beat)
+        if not (math.isfinite(sb) and math.isfinite(eb)) or sb < 0.0:
+            raise ParameterValidationError(
+                f"ramp() beat bounds must be finite and >= 0, got [{sb}, {eb}]"
+            )
+        if end_beat is not None and eb < sb:
+            raise ParameterValidationError(
+                f"ramp() end_beat ({eb}) must be >= start_beat ({sb})"
+            )
+        span = max(1e-9, eb - sb)
+
+        def _eval_curve(u: float) -> float:
+            u_c = max(0.0, min(1.0, u))
+            if c_norm == "exp":
+                shaped = u_c * u_c
+            elif c_norm == "log":
+                shaped = math.sqrt(u_c)
+            elif c_norm == "sine":
+                shaped = 0.5 - 0.5 * math.cos(math.pi * u_c)
+            else:
+                shaped = u_c
+            return sv + shaped * (ev - sv)
+
+        if t_norm == "cc":
+            if cc is None or isinstance(cc, bool) or not (0 <= int(cc) <= 127):
+                raise ParameterValidationError(
+                    f"ramp(target='cc') requires cc in 0..127, got {cc!r}"
+                )
+            ch = int(channel)
+            if isinstance(channel, bool) or not (0 <= ch <= 15):
+                raise ParameterValidationError(
+                    f"ramp() channel must be in 0..15, got {channel!r}"
+                )
+            n_steps = 16 if steps is None else int(steps)
+            if isinstance(steps, bool) or n_steps < 2:
+                raise ParameterValidationError(
+                    f"ramp(target='cc') steps must be >= 2, got {steps!r}"
+                )
+            new_cc = [e.model_copy(deep=True) for e in self.cc_events]
+            for i in range(n_steps):
+                u = i / float(n_steps - 1)
+                beat_pos = sb + u * (eb - sb)
+                val = int(max(0, min(127, round(_eval_curve(u)))))
+                new_cc.append(
+                    CCEvent(
+                        controller=int(cc),
+                        value=val,
+                        beat=float(beat_pos),
+                        channel=ch,
+                    )
+                )
+            new_cc.sort(key=lambda e: (e.beat, e.channel, e.controller))
+            return self._spawn(cc_events=new_cc)
+
+        def _ramp_notes(src: list[NoteEvent]) -> list[NoteEvent]:
+            out: list[NoteEvent] = []
+            for n in src:
+                b = float(n.start_beat)
+                if sb - 1e-9 <= b <= eb + 1e-9:
+                    u = (b - sb) / span if eb > sb + 1e-9 else 0.0
+                    val = _eval_curve(u)
+                    if t_norm == "velocity":
+                        out.append(
+                            n.model_copy(
+                                deep=True,
+                                update={"velocity": int(max(1, min(127, round(val))))},
+                            )
+                        )
+                    else:
+                        out.append(
+                            n.model_copy(
+                                deep=True,
+                                update={"duration_beats": float(max(1e-4, val))},
+                            )
+                        )
+                else:
+                    out.append(n.model_copy(deep=True))
+            return out
+
+        return self._spawn(
+            notes=self._apply_where(self.notes, where, _ramp_notes),
+            tracks={
+                k: self._apply_where(v, where, _ramp_notes)
+                for k, v in self.tracks.items()
+            },
+        )
+
+    def flam(
+        self,
+        *,
+        offset_beats: float = 0.0625,
+        velocity_ratio: float = 0.65,
+        duration_beats: float | None = None,
+        pitch_offset: int = 0,
+        before: bool = True,
+        where: Callable[[NoteEvent], bool] | None = None,
+    ) -> Pattern:
+        """Add grace notes (flams) before or after each matching note."""
+        off = float(offset_beats)
+        if not math.isfinite(off) or off <= 0.0:
+            raise ParameterValidationError(
+                f"flam() offset_beats must be > 0, got {offset_beats!r}"
+            )
+        vr = float(velocity_ratio)
+        if not math.isfinite(vr) or vr <= 0.0 or vr > 2.0:
+            raise ParameterValidationError(
+                f"flam() velocity_ratio must be in (0, 2.0], got {velocity_ratio!r}"
+            )
+        if duration_beats is not None:
+            gdur = float(duration_beats)
+            if not math.isfinite(gdur) or gdur <= 0.0:
+                raise ParameterValidationError(
+                    f"flam() duration_beats must be > 0, got {duration_beats!r}"
+                )
+        else:
+            gdur = None
+        if isinstance(pitch_offset, bool) or not isinstance(pitch_offset, int):
+            raise TypeValidationError(
+                f"flam() pitch_offset must be int, got {pitch_offset!r}"
+            )
+
+        def _flam_notes(src: list[NoteEvent]) -> list[NoteEvent]:
+            out: list[NoteEvent] = []
+            for n in src:
+                grace_start = (
+                    max(0.0, float(n.start_beat) - off)
+                    if before
+                    else float(n.start_beat) + off
+                )
+                grace_vel = int(max(1, min(127, round(n.velocity * vr))))
+                grace_pitch = int(max(0, min(127, n.pitch + pitch_offset)))
+                grace_dur = (
+                    gdur
+                    if gdur is not None
+                    else max(1e-4, min(off, float(n.duration_beats)))
+                )
+                out.append(
+                    n.model_copy(
+                        deep=True,
+                        update={
+                            "pitch": grace_pitch,
+                            "start_beat": float(grace_start),
+                            "duration_beats": float(grace_dur),
+                            "velocity": grace_vel,
+                        },
+                    )
+                )
+                out.append(n.model_copy(deep=True))
+            out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+            return out
+
+        return self._spawn(
+            notes=self._apply_where(self.notes, where, _flam_notes),
+            tracks={
+                k: self._apply_where(v, where, _flam_notes)
+                for k, v in self.tracks.items()
+            },
+        )
+
+    def chop(
+        self,
+        *,
+        divisions: int | None = None,
+        step_beats: float | None = None,
+        gate: float = 1.0,
+        where: Callable[[NoteEvent], bool] | None = None,
+    ) -> Pattern:
+        """Subdivide each matching note into equal rhythmic slices by ``divisions`` or ``step_beats``."""
+        if (divisions is None) == (step_beats is None):
+            raise ParameterValidationError(
+                "chop() requires exactly one of divisions or step_beats"
+            )
+        if divisions is not None and (
+            isinstance(divisions, bool)
+            or not isinstance(divisions, int)
+            or divisions < 1
+        ):
+            raise ParameterValidationError(
+                f"chop() divisions must be an int >= 1, got {divisions!r}"
+            )
+        if step_beats is not None:
+            sb_val = float(step_beats)
+            if not math.isfinite(sb_val) or sb_val <= 0.0:
+                raise ParameterValidationError(
+                    f"chop() step_beats must be > 0, got {step_beats!r}"
+                )
+        else:
+            sb_val = 0.0
+        g_val = float(gate)
+        if not math.isfinite(g_val) or g_val <= 0.0 or g_val > 1.0:
+            raise ParameterValidationError(
+                f"chop() gate must be in (0.0, 1.0], got {gate!r}"
+            )
+
+        def _chop_notes(src: list[NoteEvent]) -> list[NoteEvent]:
+            out: list[NoteEvent] = []
+            for n in src:
+                dur = float(n.duration_beats)
+                start = float(n.start_beat)
+                if divisions is not None:
+                    piece = dur / float(divisions)
+                    slice_dur = max(1e-4, piece * g_val)
+                    for i in range(divisions):
+                        out.append(
+                            n.model_copy(
+                                deep=True,
+                                update={
+                                    "start_beat": start + i * piece,
+                                    "duration_beats": slice_dur,
+                                },
+                            )
+                        )
+                else:
+                    cursor = 0.0
+                    while cursor < dur - 1e-9:
+                        rem = min(sb_val, dur - cursor)
+                        out.append(
+                            n.model_copy(
+                                deep=True,
+                                update={
+                                    "start_beat": start + cursor,
+                                    "duration_beats": max(1e-4, rem * g_val),
+                                },
+                            )
+                        )
+                        cursor += sb_val
+            out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+            return out
+
+        return self._spawn(
+            notes=self._apply_where(self.notes, where, _chop_notes),
+            tracks={
+                k: self._apply_where(v, where, _chop_notes)
+                for k, v in self.tracks.items()
+            },
+        )
+
+    def overlap_trim(
+        self,
+        *,
+        mode: Literal["same_pitch", "polyphonic"] = "same_pitch",
+        min_duration_beats: float = 0.01,
+        gap_beats: float = 0.0,
+        where: Callable[[NoteEvent], bool] | None = None,
+    ) -> Pattern:
+        """Trim overlapping notes cleanly (per-pitch or polyphonic voice-stealing cleanup)."""
+        m_norm = str(mode).strip().lower()
+        if m_norm not in ("same_pitch", "polyphonic"):
+            raise ParameterValidationError(
+                f"overlap_trim() mode must be 'same_pitch' or 'polyphonic', got {mode!r}"
+            )
+        min_d = float(min_duration_beats)
+        if not math.isfinite(min_d) or min_d <= 0.0:
+            raise ParameterValidationError(
+                f"overlap_trim() min_duration_beats must be > 0, got {min_duration_beats!r}"
+            )
+        gap = float(gap_beats)
+        if not math.isfinite(gap) or gap < 0.0:
+            raise ParameterValidationError(
+                f"overlap_trim() gap_beats must be >= 0, got {gap_beats!r}"
+            )
+
+        def _trim_notes(src: list[NoteEvent]) -> list[NoteEvent]:
+            if not src:
+                return []
+            ordered = sorted(src, key=lambda e: (e.start_beat, e.pitch, e.channel))
+            if m_norm == "same_pitch":
+                groups: dict[tuple[int, int], list[NoteEvent]] = {}
+                for n in ordered:
+                    groups.setdefault((n.channel, n.pitch), []).append(n)
+                out: list[NoteEvent] = []
+                for grp in groups.values():
+                    for idx, n in enumerate(grp):
+                        if idx + 1 < len(grp):
+                            next_start = float(grp[idx + 1].start_beat)
+                            cur_end = float(n.start_beat) + float(n.duration_beats)
+                            limit_end = next_start - gap
+                            if cur_end > limit_end:
+                                new_dur = max(min_d, limit_end - float(n.start_beat))
+                                out.append(
+                                    n.model_copy(
+                                        deep=True,
+                                        update={"duration_beats": float(new_dur)},
+                                    )
+                                )
+                                continue
+                        out.append(n.model_copy(deep=True))
+                out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+                return out
+
+            # polyphonic: trim any note extending past the next distinct onset
+            onsets = sorted({float(n.start_beat) for n in ordered})
+            out = []
+            for n in ordered:
+                cur_start = float(n.start_beat)
+                next_onset: float | None = None
+                for t in onsets:
+                    if t > cur_start + 1e-9:
+                        next_onset = t
+                        break
+                if next_onset is not None:
+                    limit_end = next_onset - gap
+                    if cur_start + float(n.duration_beats) > limit_end:
+                        new_dur = max(min_d, limit_end - cur_start)
+                        out.append(
+                            n.model_copy(
+                                deep=True, update={"duration_beats": float(new_dur)}
+                            )
+                        )
+                        continue
+                out.append(n.model_copy(deep=True))
+            out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+            return out
+
+        return self._spawn(
+            notes=self._apply_where(self.notes, where, _trim_notes),
+            tracks={
+                k: self._apply_where(v, where, _trim_notes)
+                for k, v in self.tracks.items()
+            },
         )
 
     def time_warp(

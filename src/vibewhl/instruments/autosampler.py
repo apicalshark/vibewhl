@@ -648,7 +648,14 @@ def auto_sample(
             buf = buf.fade_out(tail_fade_s, curve="cosine")
         return buf
 
-    def _encode_and_write(buf: AudioBuffer, wav_path: Path) -> None:
+    def _encode_and_write(
+        buf: AudioBuffer,
+        wav_path: Path,
+        *,
+        midi_unity_note: int | None = None,
+        loop_start: int | None = None,
+        loop_end: int | None = None,
+    ) -> None:
         frames = prepare_export_frames(
             buf,
             sample_rate=export_sr,
@@ -658,8 +665,33 @@ def auto_sample(
             context="auto_sample",
         )
         sf.write(str(wav_path), frames, export_sr, subtype=cfg.subtype)
+        if midi_unity_note is not None:
+            from vibewhl.core._wav_chunks import SamplerLoop, append_wav_riff_chunks
 
-    def _process_and_write(buf: AudioBuffer, wav_path: Path) -> None:
+            if (
+                loop_start is not None
+                and loop_end is not None
+                and int(loop_end) > int(loop_start) >= 0
+            ):
+                append_wav_riff_chunks(
+                    wav_path,
+                    sampler_loop=SamplerLoop(
+                        start_sample=int(loop_start),
+                        end_sample=int(loop_end),
+                        midi_unity_note=int(midi_unity_note),
+                    ),
+                    sample_rate=export_sr,
+                )
+            else:
+                append_wav_riff_chunks(
+                    wav_path,
+                    sampler_unity_note=int(midi_unity_note),
+                    sample_rate=export_sr,
+                )
+
+    def _process_and_write(
+        buf: AudioBuffer, wav_path: Path, *, root_note: int | None = None
+    ) -> None:
         # Optional release capture from post-note-off tail before trimming
         if cfg.capture_release and buf.num_samples > note_samples + 32:
             rel_data = buf.data[:, note_samples:].copy()
@@ -675,7 +707,7 @@ def auto_sample(
                     min(tail_fade_s, rel_buf.duration_seconds * 0.5), curve="cosine"
                 )
             rel_path = wav_path.with_name(f"{wav_path.stem}_rel.wav")
-            _encode_and_write(rel_buf, rel_path)
+            _encode_and_write(rel_buf, rel_path, midi_unity_note=root_note)
             with meta_lock:
                 release_wavs[wav_path] = rel_path
 
@@ -703,7 +735,13 @@ def auto_sample(
                     round(loop_e * float(buf.sample_rate) / float(export_sr)) + 16,
                 )
             buf = _trim_trailing_silence(buf, float(cfg.trim_silence_db), min_keep)
-        _encode_and_write(buf, wav_path)
+        _encode_and_write(
+            buf,
+            wav_path,
+            midi_unity_note=root_note,
+            loop_start=loop_s,
+            loop_end=loop_e,
+        )
 
     def _render_and_write(
         job: tuple[int, int, int, int, int, int, int, int, int, int, int, Path],
@@ -718,7 +756,7 @@ def auto_sample(
             velocity=sample_vel,
         )
         buf = _render_note(note_evt)
-        _process_and_write(buf, wav_path)
+        _process_and_write(buf, wav_path, root_note=root_note)
 
     n_workers = (
         int(cfg.max_workers)
@@ -765,7 +803,11 @@ def auto_sample(
                         velocity=sample_vel,
                     )
                     buf = _render_note(note_evt)
-                    write_queue.append(pool.submit(_process_and_write, buf, wav_path))
+                    write_queue.append(
+                        pool.submit(
+                            _process_and_write, buf, wav_path, root_note=root_note
+                        )
+                    )
                 while write_queue:
                     write_queue.popleft().result()
     else:

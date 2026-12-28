@@ -25,6 +25,7 @@ from vibewhl.assembly._session_buses import _SessionBusesMixin
 from vibewhl.assembly._session_export import _SessionExportMixin
 from vibewhl.assembly._session_folders import _SessionFoldersMixin
 from vibewhl.assembly._session_freeze import _SessionFreezeMixin
+from vibewhl.assembly._session_groove import _SessionGrooveMixin
 from vibewhl.assembly._session_inspect import _SessionInspectMixin
 from vibewhl.assembly._session_inspect_views import _SessionInspectViewsMixin
 from vibewhl.assembly._session_mix_graph import _SessionMixGraphMixin
@@ -81,6 +82,7 @@ from vibewhl.core.timeline import Timeline
 from vibewhl.core.validation import ValidationIssue, ValidationReport
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.master import master_bus
+from vibewhl.theory.groove import GrooveTemplate
 from vibewhl.theory.meter import MeterMap
 
 if TYPE_CHECKING:
@@ -111,6 +113,7 @@ class Session(
     _SessionRoutingMixin,
     _SessionMonitorMixin,
     _SessionSpatialMixin,
+    _SessionGrooveMixin,
     _SessionFoldersMixin,
     _SessionInspectMixin,
     _SessionInspectViewsMixin,
@@ -147,6 +150,8 @@ class Session(
     playlist: Playlist = field(default_factory=Playlist)
     cache_dir: str | Path | None = None
     delay_compensation: bool = True
+    grooves: dict[str, GrooveTemplate] = field(default_factory=dict)
+    groove_track: str | None = None
     tuning_system: InitVar[Any | None] = None
     _render_midi_cache: (
         dict[tuple[str, float], tuple[list[Any], list[Any], list[Any]]] | None

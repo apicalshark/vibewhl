@@ -1190,6 +1190,7 @@ class MasterPipeline:
     limiter_backend: Literal["brickwall", "maximizer"] = "brickwall"
     maximizer_character: Literal["transparent", "punchy", "modern"] = "transparent"
     delivery_preset: str | DeliveryPreset | None = None
+    gain_match: bool = False
 
     def _effective_targets(self) -> tuple[float, float, float]:
         t_lufs = float(self.target_lufs)
@@ -1216,6 +1217,7 @@ class MasterPipeline:
         master_bus_fn: Callable[..., AudioBuffer] | None = None,
         warning_stacklevel: int = 3,
         lufs_measure_samples: int | None = None,
+        gain_match: bool | None = None,
     ) -> tuple[AudioBuffer, float | None]:
         """Run the full mastering pipeline and return ``(audio, verified_8x_true_peak)``."""
         from vibewhl.fx.chain import FXChain
@@ -1406,6 +1408,18 @@ class MasterPipeline:
                 measure_true_peak_dbtp(work, oversample=8, quality="VHQ")
             )
 
+        eff_gain_match = (
+            bool(self.gain_match) if gain_match is None else bool(gain_match)
+        )
+        if eff_gain_match:
+            from vibewhl.fx._gain_match import apply_gain_match
+
+            work = apply_gain_match(buf, work)
+            if master_true_peak is not None and np.any(work.data != 0.0):
+                master_true_peak = float(
+                    measure_true_peak_dbtp(work, oversample=8, quality="VHQ")
+                )
+
         return work, master_true_peak
 
     def process(
@@ -1418,6 +1432,7 @@ class MasterPipeline:
         timeline: Timeline | None = None,
         master_bus_fn: Callable[..., AudioBuffer] | None = None,
         lufs_measure_samples: int | None = None,
+        gain_match: bool | None = None,
     ) -> AudioBuffer:
         """Run the full mastering pipeline and return the mastered :class:`AudioBuffer`."""
         mastered, _ = self.process_with_true_peak(
@@ -1428,6 +1443,7 @@ class MasterPipeline:
             timeline=timeline,
             master_bus_fn=master_bus_fn,
             lufs_measure_samples=lufs_measure_samples,
+            gain_match=gain_match,
         )
         return mastered
 

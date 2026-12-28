@@ -39,6 +39,8 @@ DAWPROJECT_SESSION_FIELD_COVERAGE: dict[str, str] = {
     "vca_groups": "sidecar",
     "link_groups": "sidecar",
     "folders": "sidecar",
+    "grooves": "sidecar",
+    "groove_track": "sidecar",
     "sidechains": "dropped",
     "master_fx": "xml+sidecar",
     "master_gain_db": "xml",
@@ -98,6 +100,10 @@ DAWPROJECT_TRACK_FIELD_COVERAGE: dict[str, str] = {
     "tuning": "sidecar",
     "overlap_mode": "sidecar",
     "folder": "sidecar",
+    "groove": "sidecar",
+    "groove_sync": "sidecar",
+    "groove_timing_amount": "sidecar",
+    "groove_velocity_amount": "sidecar",
     "_playlist": "transient",
     "freeze_state": "transient",
 }
@@ -429,6 +435,7 @@ def _is_non_default_control_room(cfg: ControlRoomConfig | None) -> bool:
         or cfg.loudness_target is not None
         or bool(cfg.loudness_allow_boost)
         or str(cfg.spatial_folddown) != "none"
+        or bool(cfg.gain_match)
     )
 
 
@@ -488,6 +495,7 @@ def serialize_sidecar_v5_session_fields(
             "loudness_target": _serialize_delivery_preset(cr.loudness_target),
             "loudness_allow_boost": bool(cr.loudness_allow_boost),
             "spatial_folddown": str(cr.spatial_folddown),
+            "gain_match": bool(cr.gain_match),
             "fx": _serialize_fx_chain_for_monitor(
                 cr.fx, label="session.control_room.fx", report=report
             ),
@@ -574,6 +582,17 @@ def serialize_sidecar_v5_session_fields(
             if callable(getattr(grp, "to_dict", None))
         }
 
+    grooves = getattr(session, "grooves", None)
+    if isinstance(grooves, Mapping) and grooves:
+        from vibewhl.assembly._session_groove import serialize_groove_template
+
+        out["grooves"] = {
+            str(gname): serialize_groove_template(g) for gname, g in grooves.items()
+        }
+    groove_track = getattr(session, "groove_track", None)
+    if groove_track is not None:
+        out["groove_track"] = str(groove_track)
+
     return out
 
 
@@ -597,7 +616,17 @@ def serialize_sidecar_v5_track_fields(
             "follow_key": bool(track.follow_key),
             "key_mode": str(track.key_mode),
             "folder": track.folder,
+            "groove_sync": bool(track.groove_sync),
+            "groove_timing_amount": float(track.groove_timing_amount),
+            "groove_velocity_amount": float(track.groove_velocity_amount),
         }
+        if track.groove is not None:
+            if isinstance(track.groove, str):
+                entry["groove"] = track.groove
+            else:
+                from vibewhl.assembly._session_groove import serialize_groove_template
+
+                entry["groove"] = serialize_groove_template(track.groove)
         if track.articulation_map is not None:
             entry["articulation_map"] = track.articulation_map.to_dict()
         tuning_payload = _serialize_tuning(
@@ -746,6 +775,10 @@ def parse_sidecar_v5_extensions(data: Mapping[str, Any]) -> dict[str, Any]:
                     "session.control_room.loudness_allow_boost",
                 ),
                 spatial_folddown=str(raw_cr.get("spatial_folddown", "none")),  # type: ignore[arg-type]
+                gain_match=_req_bool(
+                    raw_cr.get("gain_match", False),
+                    "session.control_room.gain_match",
+                ),
             )
         if "cue_mixes" in session_meta and session_meta["cue_mixes"] is not None:
             raw_cues = session_meta["cue_mixes"]
@@ -933,6 +966,25 @@ def parse_sidecar_v5_extensions(data: Mapping[str, Any]) -> dict[str, Any]:
                     )
                 parsed_cg[str(gname)] = PhaseLockedCompGroup.from_dict(gdata)
             session_v5["comp_groups"] = parsed_cg
+        if "grooves" in session_meta and session_meta["grooves"] is not None:
+            from vibewhl.assembly._session_groove import deserialize_groove_template
+
+            raw_grooves = session_meta["grooves"]
+            if not isinstance(raw_grooves, Mapping):
+                raise TypeValidationError("Sidecar session.grooves must be an object.")
+            session_v5["grooves"] = {
+                str(gname): deserialize_groove_template(
+                    gdata, f"session.grooves[{gname!r}]"
+                )
+                for gname, gdata in raw_grooves.items()
+            }
+        if "groove_track" in session_meta:
+            raw_gt = session_meta["groove_track"]
+            if raw_gt is not None and not isinstance(raw_gt, str):
+                raise TypeValidationError(
+                    "Sidecar session.groove_track must be a string or None."
+                )
+            session_v5["groove_track"] = raw_gt
 
     track_v5: dict[str, dict[str, Any]] = {}
     raw_tracks = data.get("tracks")
@@ -1009,6 +1061,36 @@ def parse_sidecar_v5_extensions(data: Mapping[str, Any]) -> dict[str, Any]:
                         f"Sidecar tracks[{t_name!r}].folder must be a string or None."
                     )
                 extras["folder"] = raw_fld
+            if "groove" in entry:
+                raw_g = entry["groove"]
+                if raw_g is None or isinstance(raw_g, str):
+                    extras["groove"] = raw_g
+                elif isinstance(raw_g, Mapping):
+                    from vibewhl.assembly._session_groove import (
+                        deserialize_groove_template,
+                    )
+
+                    extras["groove"] = deserialize_groove_template(
+                        raw_g, f"tracks[{t_name!r}].groove"
+                    )
+                else:
+                    raise TypeValidationError(
+                        f"Sidecar tracks[{t_name!r}].groove must be a string, object, or None."
+                    )
+            if "groove_sync" in entry:
+                extras["groove_sync"] = _req_bool(
+                    entry["groove_sync"], f"tracks[{t_name!r}].groove_sync"
+                )
+            if "groove_timing_amount" in entry:
+                extras["groove_timing_amount"] = _req_finite(
+                    entry["groove_timing_amount"],
+                    f"tracks[{t_name!r}].groove_timing_amount",
+                )
+            if "groove_velocity_amount" in entry:
+                extras["groove_velocity_amount"] = _req_finite(
+                    entry["groove_velocity_amount"],
+                    f"tracks[{t_name!r}].groove_velocity_amount",
+                )
             if extras:
                 track_v5[t_name] = extras
 
@@ -1124,6 +1206,15 @@ def apply_sidecar_v5_extensions(
             report.add_converted(
                 f"sidecar:session:comp_groups:{len(session_v5['comp_groups'])}"
             )
+        if session_v5.get("grooves"):
+            session.grooves = dict(session_v5["grooves"])
+            report.add_converted(
+                f"sidecar:session:grooves:{len(session_v5['grooves'])}"
+            )
+        if "groove_track" in session_v5:
+            session.groove_track = session_v5["groove_track"]
+            if session.groove_track is not None:
+                report.add_converted("sidecar:session:groove_track")
 
     track_v5 = parsed_sidecar.get("track_v5", {})
     if isinstance(track_v5, Mapping):
@@ -1143,6 +1234,10 @@ def apply_sidecar_v5_extensions(
                 "articulation_map",
                 "tuning",
                 "folder",
+                "groove",
+                "groove_sync",
+                "groove_timing_amount",
+                "groove_velocity_amount",
             ):
                 if attr in extras:
                     setattr(trk, attr, extras[attr])
@@ -1267,6 +1362,18 @@ def report_sidecar_v5_dropped_fields(
             "session.playlist.comp_groups",
             f"PhaseLockedCompGroup entries ({len(pl_drop.comp_groups)}) require include_vibewhl_sidecar=True to round-trip.",
         )
+    if getattr(session, "grooves", None):
+        report.add_dropped(
+            "groove",
+            "session.grooves",
+            f"Session Groove Pool ({len(session.grooves)}) requires include_vibewhl_sidecar=True to round-trip.",
+        )
+    if getattr(session, "groove_track", None) is not None:
+        report.add_dropped(
+            "groove",
+            "session.groove_track",
+            f"Session groove_track ({session.groove_track!r}) requires include_vibewhl_sidecar=True to round-trip.",
+        )
 
     for track_name, track in session.tracks.items():
         if track.articulation_map is not None:
@@ -1334,6 +1441,18 @@ def report_sidecar_v5_dropped_fields(
                 "folders",
                 f"{track_name}.folder",
                 f"Track folder assignment ({track.folder!r}) requires include_vibewhl_sidecar=True to round-trip.",
+            )
+        if track.groove is not None:
+            report.add_dropped(
+                "groove",
+                f"{track_name}.groove",
+                "Track groove assignment requires include_vibewhl_sidecar=True to round-trip.",
+            )
+        if bool(track.groove_sync):
+            report.add_dropped(
+                "groove",
+                f"{track_name}.groove_sync",
+                "Track groove_sync flag requires include_vibewhl_sidecar=True to round-trip.",
             )
         for clip in session._merged_clips(track):
             if not isinstance(clip, PatternClip):
