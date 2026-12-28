@@ -17,6 +17,7 @@ from vibewhl.assembly._session_freeze import (
     timeline_signature,
     track_freeze_fingerprint,
 )
+from vibewhl.assembly._session_groove import validate_session_grooves
 from vibewhl.assembly._session_models import (
     MixVariant,
     ModulationRoute,
@@ -33,18 +34,11 @@ from vibewhl.core.modulation import (
     MacroKnob,
     MacroRouteDisabledError,
 )
-from vibewhl.core.playlist import (
-    AutomationClip,
-    PatternClip,
-)
+from vibewhl.core.playlist import AutomationClip, PatternClip
 from vibewhl.core.timeline import Timeline
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
-from vibewhl.fx.master import (
-    DeliveryPreset,
-    MasterLook,
-    resolve_master_look,
-)
+from vibewhl.fx.master import DeliveryPreset, MasterLook, resolve_master_look
 from vibewhl.theory._suggestions import format_unknown_name_error
 
 if TYPE_CHECKING:
@@ -776,8 +770,6 @@ class _SessionValidationMixin(_SessionMixinHost):
                     )
 
         # 6c. Validate 3D spatial placements, grooves & 7. Export/WAV/M4A preflight
-        from vibewhl.assembly._session_groove import validate_session_grooves
-
         validate_spatial_placements(self, report)
         validate_session_grooves(self, report)
         _val_h.validate_export_options_helper(

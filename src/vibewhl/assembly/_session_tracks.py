@@ -172,10 +172,14 @@ class _SessionTracksMixin(_SessionMixinHost):
             trim_db = float(gain_db)
         offset_samples = self.timeline.beats_to_samples(offset_beats)
         if isolate:
-            fx = fx.clone() if hasattr(fx, "clone") else copy.deepcopy(fx)
-            midi_fx = (
-                midi_fx.clone() if hasattr(midi_fx, "clone") else copy.deepcopy(midi_fx)
-            )
+            if fx is not None:
+                fx = fx.clone() if hasattr(fx, "clone") else copy.deepcopy(fx)
+            if midi_fx is not None:
+                midi_fx = (
+                    midi_fx.clone()
+                    if hasattr(midi_fx, "clone")
+                    else copy.deepcopy(midi_fx)
+                )
             volume_automation = copy.deepcopy(volume_automation)
             pan_automation = copy.deepcopy(pan_automation)
             width_automation = copy.deepcopy(width_automation)

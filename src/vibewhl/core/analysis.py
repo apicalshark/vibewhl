@@ -2685,7 +2685,11 @@ def compare_to_reference(
     if (reference is None) == (genre is None):
         raise ParameterValidationError("Provide exactly one of 'reference' or 'genre'.")
 
-    mix_rep = _analyze_ab_metrics(source, include_phase_hotspots=True, use_cache=False)
+    mix_rep = (
+        source
+        if isinstance(source, AudioAnalysisReport)
+        else _analyze_ab_metrics(source, include_phase_hotspots=True, use_cache=False)
+    )
     mix_31_rel = _normalize_third_octave_curve(mix_rep.third_octave_mean_db)
 
     checks: dict[str, Literal["pass", "warn"]] = {}

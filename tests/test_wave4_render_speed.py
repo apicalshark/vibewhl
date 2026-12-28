@@ -478,7 +478,6 @@ def test_task10_creative_media_octaver_and_bbd_delay_low_memory() -> None:
 
 
 def test_task11_session_compare_ab_reuses_reports_and_skips_true_peak() -> None:
-    from vibewhl.assembly import _session_monitor as mon_mod
     from vibewhl.assembly.session import Session
     from vibewhl.core import analysis as analysis_mod
     from vibewhl.core import dsp as dsp_mod
@@ -486,6 +485,14 @@ def test_task11_session_compare_ab_reuses_reports_and_skips_true_peak() -> None:
     mix = _make_sine_buf(440.0, dur_s=1.0, amp=0.4)
     ref = _make_sine_buf(440.0, dur_s=1.0, amp=0.2)
     sess = Session(bpm=120.0)
+
+    ab_calls = 0
+    orig_ab = analysis_mod._analyze_ab_metrics
+
+    def _count_ab(*args: object, **kwargs: object) -> object:
+        nonlocal ab_calls
+        ab_calls += 1
+        return orig_ab(*args, **kwargs)  # type: ignore[arg-type]
 
     analyze_calls = 0
     orig_analyze = analysis_mod.analyze_audio
@@ -504,13 +511,16 @@ def test_task11_session_compare_ab_reuses_reports_and_skips_true_peak() -> None:
         return orig_tp(*args, **kwargs)  # type: ignore[arg-type]
 
     with (
-        patch.object(mon_mod, "analyze_audio", side_effect=_count_analyze),
+        patch.object(analysis_mod, "_analyze_ab_metrics", side_effect=_count_ab),
         patch.object(analysis_mod, "analyze_audio", side_effect=_count_analyze),
         patch.object(dsp_mod, "measure_true_peak_dbtp", side_effect=_count_tp),
     ):
         ab = sess.compare_ab(mix, reference=ref, match_loudness=True)
 
-    assert analyze_calls == 2, f"Expected 2 analyze_audio calls, got {analyze_calls}"
+    assert ab_calls == 2, f"Expected 2 _analyze_ab_metrics calls, got {ab_calls}"
+    assert analyze_calls == 0, (
+        f"Expected 0 full analyze_audio calls, got {analyze_calls}"
+    )
     assert tp_calls == 0, f"Expected 0 true-peak scans in compare_ab, got {tp_calls}"
     assert ab.loudness_matched is True
     assert abs(ab.gain_offset_db - 6.02) < 0.2
