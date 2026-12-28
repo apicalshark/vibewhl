@@ -2021,10 +2021,14 @@ class Synth(ExpressiveInstrumentMixin):
         ) as pooled:
             params_desc = pooled.params_desc
 
+        from vibewhl.core.catalog import _INTERNAL_FAUST_PARAMS
+
         out: dict[str, ParameterSpec] = {}
         defaults: dict[str, float] = {}
         for desc in params_desc:
             short_name = str(desc["name"]).rsplit("/", 1)[-1]
+            if short_name in _INTERNAL_FAUST_PARAMS:
+                continue
             val = float(desc["value"])
             lo = float(desc["min"]) if desc.get("min") is not None else None
             hi = float(desc["max"]) if desc.get("max") is not None else None
@@ -3287,7 +3291,6 @@ class Synth(ExpressiveInstrumentMixin):
         use_unified_engine = False
         if (
             has_global_fx
-            and (peak_poly <= 1 or has_poly_headroom_param)
             and len(channels_present) == 1
             and not use_mono_lanes_for_high_sr
             and not (os_factor > 1 and linear_global_fx)
@@ -3597,7 +3600,7 @@ class Synth(ExpressiveInstrumentMixin):
 
         # Apply global Faust `effect` once to the summed mix across all channels
         if run_global_fx and mixed_render is not None:
-            if poly_headroom < 1.0 - 1e-6:
+            if has_poly_headroom_param and poly_headroom < 1.0 - 1e-6:
                 mixed_render = (mixed_render * np.float32(poly_headroom)).astype(
                     np.float32, copy=False
                 )

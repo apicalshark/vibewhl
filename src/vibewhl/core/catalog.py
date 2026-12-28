@@ -24,6 +24,7 @@ from vibewhl.core.params import Param, infer_param_metadata
 
 _LITERAL_RE = re.compile(r"Literal\[(.+)\]")
 _POLY_VOICE_PARAMS = frozenset({"freq", "gain", "gate"})
+_INTERNAL_FAUST_PARAMS = frozenset({"poly_headroom"})
 
 _FAUST_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 _FAUST_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
@@ -34,6 +35,7 @@ _FAUST_HSLIDER_RE = re.compile(
 )
 
 __all__ = [
+    "_INTERNAL_FAUST_PARAMS",
     "_POLY_VOICE_PARAMS",
     "Param",
     "_derive_capabilities",
@@ -50,7 +52,7 @@ def parse_faust_hsliders(
     """Statically parse Faust ``hslider`` declarations without compiling via DawDreamer."""
     cleaned = _FAUST_BLOCK_COMMENT_RE.sub("", dsp_code)
     cleaned = _FAUST_LINE_COMMENT_RE.sub("", cleaned)
-    excluded = set(exclude)
+    excluded = set(exclude) | _INTERNAL_FAUST_PARAMS
     out: dict[str, dict[str, float]] = {}
     for m in _FAUST_HSLIDER_RE.finditer(cleaned):
         raw_label = m.group(1)
