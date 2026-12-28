@@ -2207,7 +2207,6 @@ class FM12Synth(_AquanodeBaseSynth):
 
             hz = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
             vel = float(np.clip(note.velocity, 1, 127)) / 127.0
-            t = np.arange(voice_n, dtype=np.float64) / float(SAMPLE_RATE)
             env_c = _adsr(
                 voice_n,
                 gate_samp,
@@ -2225,21 +2224,63 @@ class FM12Synth(_AquanodeBaseSynth):
                 self.release_s * 0.7,
             ).astype(np.float64)
 
-            op_sigs = np.zeros((12, voice_n), dtype=np.float64)
+            nyq = 0.45 * float(SAMPLE_RATE)
+            max_ratio = float(np.max(self.ratios))
+            use_os = voice_n >= 16 and (
+                hz * max_ratio > 0.10 * float(SAMPLE_RATE) or self.fm_index > 0.4
+            )
+            os_factor = 4 if use_os else 1
+            n_os = voice_n * os_factor
+            sr_os = float(SAMPLE_RATE * os_factor)
+            t_os = np.arange(n_os, dtype=np.float64) / sr_os
+            if os_factor > 1:
+                env_c_os = np.repeat(env_c, os_factor)
+                env_m_os = np.repeat(env_m, os_factor)
+            else:
+                env_c_os = env_c
+                env_m_os = env_m
+
+            op_sigs = np.zeros((12, n_os), dtype=np.float64)
             # Evaluate from OP12 (11) down to OP1 (0) so higher-indexed modulators feed lower carriers
             for op in range(11, -1, -1):
-                mod = np.zeros(voice_n, dtype=np.float64)
+                op_hz = hz * float(self.ratios[op])
+                if op_hz >= nyq:
+                    continue
+                mod = np.zeros(n_os, dtype=np.float64)
+                max_mod_hz = 0.0
                 for src in range(op + 1, 12):
                     w = self.mod_matrix[op, src]
                     if abs(w) > 1e-6:
                         mod += w * op_sigs[src]
-                phase = 2.0 * np.pi * (hz * self.ratios[op]) * t + self.fm_index * mod
+                        max_mod_hz = max(max_mod_hz, hz * float(self.ratios[src]))
+                eff_idx = float(self.fm_index)
+                if eff_idx > 1e-6 and max_mod_hz > 1e-6:
+                    bw = op_hz + (eff_idx + 1.0) * max_mod_hz
+                    if bw > nyq:
+                        avail = max(0.0, nyq - op_hz)
+                        eff_idx = min(eff_idx, max(0.0, avail / max_mod_hz - 0.5))
+                phase = 2.0 * np.pi * op_hz * t_os + eff_idx * mod
                 sig = _osc_wave(phase, self.waveform)
-                op_sigs[op] = sig * (env_c if op in carriers else env_m)
+                op_sigs[op] = sig * (env_c_os if op in carriers else env_m_os)
 
-            mix = np.sum(op_sigs[carriers], axis=0) / max(
+            mix_os = np.sum(op_sigs[carriers], axis=0) / max(
                 1.0, math.sqrt(float(len(carriers)))
             )
+            if os_factor > 1:
+                import soxr
+
+                mix = soxr.resample(
+                    mix_os.astype(np.float32),
+                    sr_os,
+                    float(SAMPLE_RATE),
+                    quality="HQ",
+                ).astype(np.float64)
+                if mix.size < voice_n:
+                    mix = np.pad(mix, (0, voice_n - mix.size))
+                else:
+                    mix = mix[:voice_n]
+            else:
+                mix = mix_os
             voice = (mix * self.output_gain * (0.4 + 0.6 * vel) * 0.26).astype(
                 np.float32
             )

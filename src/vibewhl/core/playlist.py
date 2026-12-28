@@ -883,7 +883,162 @@ class AudioClip(Clip):
         if self.reverse:
             seg = seg.reverse()
 
-        if self._is_beat_warped:
+        _tempo_loop_handled = False
+        loop_cycle_samples: int | None = None
+        if (
+            self.loop
+            and self.length_beats is not None
+            and (self._is_beat_warped or self.tempo_sync)
+            and bool(tl.tempo_points)
+            and seg.num_samples > 0
+        ):
+            clip_start_b = float(self.start_beat)
+            clip_start_samp = tl.beats_to_samples(clip_start_b)
+            target_samples = (
+                tl.beats_to_samples(clip_start_b + float(self.length_beats))
+                - clip_start_samp
+            )
+            chunks: list[np.ndarray] = []
+            if self._is_beat_warped:
+                bw_markers = self._resolved_beat_warp_markers()
+                loop_beats = float(bw_markers[-1][1])
+                if loop_beats > 1e-9:
+                    iter_offset = 0.0
+                    while iter_offset < float(self.length_beats) - 1e-9:
+                        warped_iter = _apply_beat_warp(
+                            seg,
+                            bw_markers,
+                            start_beat=clip_start_b + iter_offset,
+                            timeline=tl,
+                            warp_mode=self.warp_mode,
+                        )
+                        if warped_iter.num_samples > 0:
+                            chunks.append(warped_iter.data)
+                        iter_offset += loop_beats
+                    _tempo_loop_handled = True
+            elif self.tempo_sync:
+                src_bpm = self._effective_source_bpm()
+                if src_bpm is None:
+                    raise ParameterValidationError(
+                        "AudioClip with tempo_sync=True requires source_bpm "
+                        "(or a BPM-tagged bundled sample or length_beats)"
+                    )
+                trimmed_sec = seg.num_samples / float(SAMPLE_RATE)
+                natural_beats = trimmed_sec * (src_bpm / 60.0)
+                if self.loop_start_beats is not None or self.loop_end_beats is not None:
+                    lb0 = (
+                        0.0
+                        if self.loop_start_beats is None
+                        else float(self.loop_start_beats)
+                    )
+                    lb1 = (
+                        natural_beats
+                        if self.loop_end_beats is None
+                        else float(self.loop_end_beats)
+                    )
+                    ls0 = round(lb0 * (60.0 / src_bpm) * SAMPLE_RATE)
+                    ls1 = round(lb1 * (60.0 / src_bpm) * SAMPLE_RATE)
+                    if ls1 == seg.num_samples + 1:
+                        ls1 = seg.num_samples
+                    if (
+                        ls0 < 0
+                        or ls0 >= seg.num_samples
+                        or ls1 <= ls0
+                        or ls1 > seg.num_samples
+                    ):
+                        raise ParameterValidationError(
+                            f"AudioClip loop bounds [{self.loop_start_beats}, "
+                            f"{self.loop_end_beats}] beats (samples [{ls0}, {ls1})) "
+                            f"are out of range for segment of {seg.num_samples} samples"
+                        )
+                    loop_src = AudioBuffer._from_trusted(seg.data[:, ls0:ls1].copy())
+                    loop_beats = lb1 - lb0
+                else:
+                    loop_src = seg
+                    loop_beats = natural_beats
+                if loop_beats > 1e-9 and loop_src.num_samples > 0:
+                    iter_offset = 0.0
+                    while iter_offset < float(self.length_beats) - 1e-9:
+                        iter_beats = min(
+                            loop_beats, float(self.length_beats) - iter_offset
+                        )
+                        iter_start_b = clip_start_b + iter_offset
+                        if iter_beats < loop_beats - 1e-9:
+                            part_samps = max(
+                                1,
+                                min(
+                                    loop_src.num_samples,
+                                    round(
+                                        loop_src.num_samples * (iter_beats / loop_beats)
+                                    ),
+                                ),
+                            )
+                            iter_src = AudioBuffer._from_trusted(
+                                loop_src.data[:, :part_samps].copy()
+                            )
+                        else:
+                            iter_src = loop_src
+                        iter_src_sec = iter_src.num_samples / float(SAMPLE_RATE)
+                        iter_markers = build_tempo_sync_markers(
+                            iter_src_sec, src_bpm, iter_start_b, tl
+                        )
+                        iter_target = max(
+                            0,
+                            tl.beats_to_samples(iter_start_b + iter_beats)
+                            - tl.beats_to_samples(iter_start_b),
+                        )
+                        if iter_target > 0:
+                            if len(iter_markers) == 2:
+                                rate = iter_src.num_samples / float(iter_target)
+                                warped_iter = time_stretch_buffer(
+                                    iter_src,
+                                    rate=rate,
+                                    mode=self.warp_mode,
+                                    target_samples=iter_target,
+                                )
+                            else:
+                                warped_iter = _apply_warp(
+                                    iter_src, iter_markers, mode=self.warp_mode
+                                ).pad_or_trim(iter_target)
+                            chunks.append(warped_iter.data)
+                        iter_offset += loop_beats
+                    _tempo_loop_handled = True
+
+            if _tempo_loop_handled:
+                if chunks:
+                    loop_cycle_samples = int(chunks[0].shape[1])
+                    assembled = np.concatenate(chunks, axis=1).astype(
+                        np.float32, copy=False
+                    )
+                    xfade = round(
+                        max(0.0, float(self.loop_crossfade_ms)) * SAMPLE_RATE / 1000.0
+                    )
+                    if xfade > 0 and len(chunks) > 1:
+                        pos = 0
+                        for ch_idx in range(len(chunks) - 1):
+                            pos += int(chunks[ch_idx].shape[1])
+                            half = min(
+                                xfade // 2,
+                                int(chunks[ch_idx].shape[1]) // 2,
+                                int(chunks[ch_idx + 1].shape[1]) // 2,
+                            )
+                            if (
+                                half > 0
+                                and pos - half >= 0
+                                and pos + half <= assembled.shape[1]
+                            ):
+                                ramp = np.linspace(1.0, 0.0, half, dtype=np.float32)
+                                assembled[:, pos - half : pos] *= ramp
+                                assembled[:, pos : pos + half] *= 1.0 - ramp
+                    seg = AudioBuffer._from_trusted(assembled).pad_or_trim(
+                        max(0, target_samples)
+                    )
+                else:
+                    seg = AudioBuffer.silence(max(0, target_samples))
+
+        if _tempo_loop_handled:
+            pass
+        elif self._is_beat_warped:
             markers = self._resolved_beat_warp_markers()
             if markers[-1][1] > 0.0 and seg.num_samples > 0:
                 seg = _apply_beat_warp(
@@ -945,8 +1100,7 @@ class AudioClip(Clip):
                 warp_mode=self.warp_mode,
             )
 
-        loop_cycle_samples: int | None = None
-        if self.length_beats is not None:
+        if self.length_beats is not None and not _tempo_loop_handled:
             clip_start_samp = tl.beats_to_samples(float(self.start_beat))
             target_samples = (
                 tl.beats_to_samples(float(self.start_beat) + float(self.length_beats))

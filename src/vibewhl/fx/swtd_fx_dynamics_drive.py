@@ -1625,13 +1625,26 @@ class FettnapfFX(_CallableFX):
             y = _hp1(y, self.cut_hz, sr)
 
         factor = int(self.oversample)
-        sr_os = sr * factor
+        eff_factor = max(factor, 8) if factor >= 2 else factor
+        sr_os = sr * eff_factor
         t_drive = 1.0 + 4.0 * self.tube * (0.4 + 0.8 * self.fat)
         bias = 0.12 * self.tube * self.fat
         i_drive = 1.0 + 3.0 * self.iron * (0.4 + 0.8 * self.fat)
         t_norm = float(math.tanh(t_drive))
         b_tanh = float(math.tanh(bias))
         i_norm = float(math.tanh(i_drive))
+        inter_sos = None
+        if eff_factor >= 2:
+            from scipy import signal
+
+            inter_sos = signal.butter(
+                4,
+                min(0.45, (0.42 * float(sr)) / (0.5 * float(sr_os))),
+                btype="lowpass",
+                output="sos",
+            )
+
+        from vibewhl.core.dsp import safe_sosfilt
 
         def _tube_iron_os(up: np.ndarray) -> np.ndarray:
             # Split at 110 Hz inside oversampled domain: lowest octave bypasses tube
@@ -1641,9 +1654,13 @@ class FettnapfFX(_CallableFX):
                 - np.float32(b_tanh)
             ) / np.float32(t_norm)
             comb = lo + hi_tube
+            if inter_sos is not None:
+                comb = safe_sosfilt(inter_sos, comb.astype(np.float64), axis=-1).astype(
+                    np.float32
+                )
             return np.tanh(comb * np.float32(i_drive)) / np.float32(i_norm)
 
-        out = oversampled_process(y, _tube_iron_os, oversample=factor)
+        out = oversampled_process(y, _tube_iron_os, oversample=eff_factor)
         if self.bump > 1e-4:
             out = _biquad_peak(
                 out, 75.0, 0.9, 4.5 * self.bump * (0.5 + 0.7 * self.fat), sr

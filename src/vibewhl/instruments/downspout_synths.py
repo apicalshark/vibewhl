@@ -501,12 +501,35 @@ class GenieSynth(_DownspoutBaseSynth):
         )
         fm_ratio, fm_index, cutoff_hz, resonance, chorus_mix = self._derive_patch()
         for s0, n_s, gate_s, f_hz, vel, pan, _mp in spans:
-            t = np.arange(n_s, dtype=np.float64) / float(SAMPLE_RATE)
             env = _adsr(n_s, gate_s, self.attack_s, 0.2, 0.72, self.release_s).astype(
                 np.float64
             )
-            mod = fm_index * np.sin(2.0 * np.pi * f_hz * fm_ratio * t) * env
-            sig = np.sin(2.0 * np.pi * f_hz * t + mod) * env
+            nyq = 0.45 * float(SAMPLE_RATE)
+            mod_hz = f_hz * fm_ratio
+            eff_idx = float(fm_index)
+            if eff_idx > 1e-6 and mod_hz > 1e-6:
+                bw = f_hz + (eff_idx + 1.0) * mod_hz
+                if bw > nyq:
+                    avail = max(0.0, nyq - f_hz)
+                    eff_idx = min(eff_idx, max(0.0, avail / mod_hz - 0.5))
+            os_factor = 4 if (n_s >= 16 and (f_hz > 350.0 or eff_idx > 0.5)) else 1
+            sr_os = float(SAMPLE_RATE * os_factor)
+            t_os = np.arange(n_s * os_factor, dtype=np.float64) / sr_os
+            env_os = np.repeat(env, os_factor) if os_factor > 1 else env
+            mod_os = eff_idx * np.sin(2.0 * np.pi * mod_hz * t_os) * env_os
+            sig_os = np.sin(2.0 * np.pi * f_hz * t_os + mod_os) * env_os
+            if os_factor > 1:
+                import soxr
+
+                sig = soxr.resample(
+                    sig_os.astype(np.float32),
+                    sr_os,
+                    float(SAMPLE_RATE),
+                    quality="HQ",
+                ).astype(np.float64)
+                sig = np.pad(sig, (0, n_s - sig.size)) if sig.size < n_s else sig[:n_s]
+            else:
+                sig = sig_os
             _mix_mono(out, s0, sig * vel * 0.65 * self.gain, pan=pan)
         out = _apply_liquid_lowpass(out, cutoff_hz, resonance, poles=2)
         out = _apply_stereo_chorus(out, mix=chorus_mix)

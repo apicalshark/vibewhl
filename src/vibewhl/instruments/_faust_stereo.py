@@ -51,11 +51,13 @@ FAUST_MASTER_BUS_DEF = (
     " * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));\n"
     "_master_bus(l0, r0) = (l * gr : _soft_lim), (r * gr : _soft_lim)\n"
     "with {\n"
-    "    l = l0 : fi.dcblocker;\n"
-    "    r = r0 : fi.dcblocker;\n"
-    "    pk = max(abs(l), abs(r)) : an.amp_follower_ud(0.002, 0.08);\n"
-    "    gr = select2(pk > 0.78, 1.0,"
-    " (0.78 + 0.14 * ma.tanh((pk - 0.78) / 0.14)) / max(1e-6, pk));\n"
+    '    _ph = hslider("poly_headroom", 1.0, 0.05, 1.0, 0.001);\n'
+    "    l = (l0 * _ph) : fi.dcblocker;\n"
+    "    r = (r0 * _ph) : fi.dcblocker;\n"
+    "    pk_env = max(abs(l), abs(r)) : an.amp_follower_ud(0.001, 0.08);\n"
+    "    pk = max(max(abs(l), abs(r)), pk_env);\n"
+    "    gr = select2(pk > 0.72, 1.0,"
+    " (0.72 + 0.16 * ma.tanh((pk - 0.72) / 0.16)) / max(1e-6, pk));\n"
     "};\n"
     "effect = _master_bus;"
 )

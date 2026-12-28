@@ -377,12 +377,20 @@ class InterleaverFX(_CallableFX):
             np.pad(even_raw, 1, mode="edge"), taper_kernel, mode="valid"
         )
         odd_mask = 1.0 - even_mask
-        att = 1.0 - self.depth
-        h_l = _min_phase_spectrum(even_mask + att * odd_mask)
-        h_r = _min_phase_spectrum(odd_mask + att * even_mask)
+        # Sub-bass mono protection below ~140 Hz (smooth cosine ramp 100..180 Hz)
+        freqs = np.linspace(0.0, 0.5 * float(buf.sample_rate), n_bins, dtype=np.float64)
+        sub_guard = np.clip((freqs - 100.0) / 80.0, 0.0, 1.0)
+        sub_guard = 0.5 - 0.5 * np.cos(math.pi * sub_guard)
+        # Mono-preserving M/S spectral interleaving: M is untouched, alternating bins pan into S
+        spec_m = 0.5 * (spec[0] + spec[1])
+        spec_s = 0.5 * (spec[0] - spec[1])
+        pan_mask = (self.depth * sub_guard * (even_mask - odd_mask)).astype(np.float32)
+        side_out = (spec_s * sub_guard.astype(np.float32)[np.newaxis, :]) + (
+            spec_m * pan_mask[np.newaxis, :]
+        )
         out_spec = np.empty_like(spec)
-        out_spec[0] = spec[0] * h_l[np.newaxis, :]
-        out_spec[1] = spec[1] * h_r[np.newaxis, :]
+        out_spec[0] = spec_m + side_out
+        out_spec[1] = spec_m - side_out
         wet = _istft_stereo_zp(out_spec, buf.num_samples, win_len, hop_len)
         return _blend(dry, wet, self.mix)
 
@@ -667,18 +675,31 @@ class PrismFX(_CallableFX):
         u = np.linspace(0.0, 1.0, n_bins, dtype=np.float64)
         omega = math.pi * u
         z_inv = np.exp(-1j * omega)
-        # Strictly causal cascaded 1st-order allpass dispersion (opposite stereo poles)
+        # Strictly causal cascaded 1st-order allpass dispersion routed into Side only
+        # so mono sum (L+R)/2 preserves exact tilt spectrum with zero comb-filter notches.
         a_l = 0.68 * self.dispersion
         a_r = -0.68 * self.dispersion
         ap_l = ((a_l + z_inv) / (1.0 + a_l * z_inv)) ** 4
         ap_r = ((a_r + z_inv) / (1.0 + a_r * z_inv)) ** 4
         gain_curve = 10.0 ** ((self.tilt_db * (u - 0.5)) / 20.0)
         tilt_min_phase = _min_phase_spectrum(gain_curve)
-        h_l = (ap_l * tilt_min_phase).astype(np.complex64)
-        h_r = (ap_r * tilt_min_phase).astype(np.complex64)
+        freqs = np.linspace(0.0, 0.5 * float(buf.sample_rate), n_bins, dtype=np.float64)
+        sub_guard = np.clip((freqs - 100.0) / 80.0, 0.0, 1.0)
+        sub_guard = 0.5 - 0.5 * np.cos(math.pi * sub_guard)
+        diff_ap = (0.5 * (ap_l - ap_r) * tilt_min_phase * sub_guard).astype(
+            np.complex64
+        )
+        tilt_c = tilt_min_phase.astype(np.complex64)
+        spec_m = 0.5 * (spec[0] + spec[1])
+        spec_s = 0.5 * (spec[0] - spec[1])
+        out_m = spec_m * tilt_c[np.newaxis, :]
+        out_s = (
+            spec_s * (tilt_min_phase * sub_guard).astype(np.complex64)[np.newaxis, :]
+            + spec_m * diff_ap[np.newaxis, :]
+        )
         out_spec = np.empty_like(spec)
-        out_spec[0] = spec[0] * h_l[np.newaxis, :]
-        out_spec[1] = spec[1] * h_r[np.newaxis, :]
+        out_spec[0] = out_m + out_s
+        out_spec[1] = out_m - out_s
         wet = _istft_stereo_zp(out_spec, buf.num_samples, win_len, hop_len)
         return _blend(dry, wet, self.mix)
 

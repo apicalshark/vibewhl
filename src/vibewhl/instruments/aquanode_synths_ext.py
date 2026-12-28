@@ -175,13 +175,54 @@ def _build_wavetable(recipe: str, size: int = 256) -> np.ndarray:
     return arr / max(peak, 1e-6)
 
 
+def _nyquist_fm_scale(carrier_hz: float, mod_hz: float, index: float) -> float:
+    """Smoothly roll off FM/PM index as Carson bandwidth approaches Nyquist."""
+    nyq = 0.45 * float(SAMPLE_RATE)
+    bw = abs(carrier_hz) + (abs(index) + 1.0) * abs(mod_hz)
+    if bw <= nyq or abs(index) <= 1e-9 or abs(mod_hz) <= 1e-9:
+        return 1.0
+    avail = max(0.0, nyq - abs(carrier_hz))
+    max_idx = max(0.0, avail / abs(mod_hz) - 0.5)
+    return float(np.clip(max_idx / abs(index), 0.0, 1.0))
+
+
+def _decimate_os(sig_os: np.ndarray, n_out: int, os_factor: int) -> np.ndarray:
+    """Downsample a 1D oversampled signal back to SAMPLE_RATE via soxr HQ."""
+    if os_factor <= 1:
+        return sig_os[:n_out].astype(np.float64, copy=False)
+    import soxr
+
+    y = soxr.resample(
+        sig_os.astype(np.float32, copy=False),
+        float(SAMPLE_RATE * os_factor),
+        float(SAMPLE_RATE),
+        quality="HQ",
+    ).astype(np.float64)
+    if y.size < n_out:
+        return np.pad(y, (0, n_out - y.size))
+    return y[:n_out]
+
+
 def _lookup_table(table: np.ndarray, phase_cycles: np.ndarray) -> np.ndarray:
     m = table.size
+    use_tbl = table
+    if phase_cycles.size > 1 and m >= 16:
+        max_inc = float(np.max(np.abs(np.diff(phase_cycles))))
+        if max_inc > 1e-6:
+            max_h = int(0.45 / max_inc)
+            nyq_h = m // 2
+            if max_h < nyq_h:
+                spec = np.fft.rfft(table.astype(np.float64))
+                if max_h < 1:
+                    spec[1:] = 0.0
+                else:
+                    spec[max_h + 1 :] = 0.0
+                use_tbl = np.fft.irfft(spec, n=m)
     pos = np.remainder(phase_cycles, 1.0) * float(m)
     i0 = np.floor(pos).astype(np.int64) % m
     i1 = (i0 + 1) % m
     f = pos - np.floor(pos)
-    return (1.0 - f) * table[i0] + f * table[i1]
+    return (1.0 - f) * use_tbl[i0] + f * use_tbl[i1]
 
 
 def _render_note_spans(
@@ -1510,32 +1551,20 @@ class GrowlSynth(_AquanodeBaseSynth):
         for note, s0, gate, n_len, freq in _render_note_spans(
             notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):
-            t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
-            lfo = 0.5 * (1.0 + np.sin(2.0 * np.pi * self.wobble_rate_hz * t))
-            fm_idx = 1.5 + 4.5 * lfo
-            carrier = np.sin(
-                2.0 * np.pi * freq * t + fm_idx * np.sin(2.0 * np.pi * (freq * 3.0) * t)
+            os_factor = 4 if n_len >= 16 else 1
+            sr_os = float(SAMPLE_RATE * os_factor)
+            t_os = np.arange(n_len * os_factor, dtype=np.float64) / sr_os
+            lfo_os = 0.5 * (1.0 + np.sin(2.0 * np.pi * self.wobble_rate_hz * t_os))
+            fm_scale = _nyquist_fm_scale(freq, freq * 3.0, 6.0)
+            fm_idx = (1.5 + 4.5 * lfo_os) * fm_scale
+            carrier_os = np.sin(
+                2.0 * np.pi * freq * t_os
+                + fm_idx * np.sin(2.0 * np.pi * (freq * 3.0) * t_os)
             )
-            sub = np.sin(2.0 * np.pi * (freq * 0.5) * t) * 0.55
-            pre = (carrier + sub).astype(np.float32)
-            if self.drive > 1.01:
-                from vibewhl.core.dsp import oversampled_process
-
-                drv = np.float32(self.drive)
-
-                def _sat_growl(x: np.ndarray, d: np.float32 = drv) -> np.ndarray:
-                    return np.tanh(x * d).astype(np.float32)
-
-                raw = oversampled_process(
-                    pre[np.newaxis, :],
-                    _sat_growl,
-                    oversample=4,
-                    sample_rate=SAMPLE_RATE,
-                    frames_first=True,
-                    chunk_size=65536,
-                )[0].astype(np.float64)
-            else:
-                raw = np.tanh(pre * self.drive).astype(np.float64)
+            sub_os = np.sin(2.0 * np.pi * (freq * 0.5) * t_os) * 0.55
+            pre_os = carrier_os + sub_os
+            raw_os = np.tanh(pre_os * self.drive)
+            raw = _decimate_os(raw_os, n_len, os_factor)
             env = _adsr(
                 n_len, gate, self.attack_s, self.decay_s, self.sustain, self.release_s
             )
@@ -2332,15 +2361,24 @@ class WavefoldSynth(_AquanodeBaseSynth):
         for note, s0, gate, n_len, freq in _render_note_spans(
             notes, tl, total, self.release_s, tuning=tuning, cc_events=cc_events
         ):
-            t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
-            lpg = np.exp(-t / self.lpg_decay_s)
-            raw = np.sin(
-                2.0 * np.pi * freq * t
-                + self.fm_index * lpg * np.sin(2.0 * np.pi * freq * self.fm_ratio * t)
+            os_factor = 4 if (n_len >= 16 and freq > 350.0) else 1
+            sr_os = float(SAMPLE_RATE * os_factor)
+            t_os = np.arange(n_len * os_factor, dtype=np.float64) / sr_os
+            lpg_os = np.exp(-t_os / self.lpg_decay_s)
+            fm_s = _nyquist_fm_scale(freq, freq * self.fm_ratio, self.fm_index)
+            raw_os = np.sin(
+                2.0 * np.pi * freq * t_os
+                + (self.fm_index * fm_s)
+                * lpg_os
+                * np.sin(2.0 * np.pi * freq * self.fm_ratio * t_os)
             )
-            folded = np.sin(
-                raw * (1.0 + (self.fold_amount - 1.0) * lpg) * (0.5 * math.pi)
+            fold_eff = 1.0 + (self.fold_amount - 1.0) * _nyquist_fm_scale(
+                freq, freq, self.fold_amount * 1.5
             )
+            folded_os = np.sin(
+                raw_os * (1.0 + (fold_eff - 1.0) * lpg_os) * (0.5 * math.pi)
+            )
+            folded = _decimate_os(folded_os, n_len, os_factor)
             env = _adsr(
                 n_len, gate, self.attack_s, self.lpg_decay_s, 0.25, self.release_s
             )

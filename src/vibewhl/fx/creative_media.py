@@ -481,11 +481,7 @@ def stompbox_drive(
         )
     )
 
-    eff_factor = (
-        max(factor, 8)
-        if (model_key in ("distortion", "fuzz") and factor >= 2)
-        else factor
-    )
+    eff_factor = max(factor, 8) if factor >= 2 else factor
     os_sr = float(SAMPLE_RATE * eff_factor)
     inter_sos = (
         signal.butter(
@@ -494,7 +490,7 @@ def stompbox_drive(
             btype="lowpass",
             output="sos",
         )
-        if (model_key in ("distortion", "fuzz") and eff_factor >= 2)
+        if eff_factor >= 2
         else None
     )
 
@@ -504,9 +500,17 @@ def stompbox_drive(
         g = np.float32(gain)
         x = sig * g
         if model_key == "overdrive":
-            # ADAA1 tanh + smooth even-harmonic asymmetry
+            # Two-stage inter-stage-filtered ADAA1 tanh + smooth even-harmonic asymmetry
             s1 = adaa1_tanh(x, axis=0)
+            if inter_sos is not None:
+                s1 = safe_sosfilt(inter_sos, s1.astype(np.float64), axis=0).astype(
+                    np.float32
+                )
             asym = np.float32(0.18) * adaa1_tanh(s1 * s1, axis=0)
+            if inter_sos is not None:
+                asym = safe_sosfilt(inter_sos, asym.astype(np.float64), axis=0).astype(
+                    np.float32
+                )
             return adaa1_tanh(s1 + asym, axis=0)
         if model_key == "distortion":
             # Two-stage inter-stage-filtered ADAA1 saturation in 8x

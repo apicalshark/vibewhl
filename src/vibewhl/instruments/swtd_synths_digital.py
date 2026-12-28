@@ -69,12 +69,15 @@ from vibewhl.instruments.swtd_physical import (
 from vibewhl.instruments.swtd_synths_analog import (
     _bitcrush,
     _comb_filter,
+    _decimate_4x,
     _filter_env_cutoff,
     _highpass_12db,
     _ladder_filter,
     _morph_wave,
+    _nyquist_pm_scale,
     _polyblep_pulse,
     _polyblep_saw,
+    _polyblep_saw_1x,
     _sem_filter,
     _soft_clip,
     _stereo_delay,
@@ -1157,12 +1160,37 @@ class Problem12Synth(_SwtdSynthBase):
             vel = max(0.08, note.velocity / 127.0)
             t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
             # 4 digital oscillators with linear FM + Character (Girth sub shelf + Hack bitcrush)
-            o4 = np.sin(2.0 * math.pi * freq * 2.0 * t)
             o3 = _polyblep_pulse(freq * 0.5 * t, freq * 0.5 / SAMPLE_RATE, 0.5)
-            o2 = _polyblep_saw(
-                freq * 1.004 * t + self.fm_amount * 0.25 * o4, freq / SAMPLE_RATE
-            )
-            o1 = np.sin(2.0 * math.pi * freq * t + self.fm_amount * 2.4 * o2)
+            if self.fm_amount > 1e-6 and n >= 8:
+                sr_os = float(SAMPLE_RATE * 4)
+                t_os = np.arange(n * 4, dtype=np.float64) / sr_os
+                o4_os = (
+                    np.sin(2.0 * math.pi * freq * 2.0 * t_os)
+                    if freq * 2.0 < 0.45 * float(SAMPLE_RATE)
+                    else np.zeros_like(t_os)
+                )
+                nyq_s2 = _nyquist_pm_scale(
+                    freq * 1.004, freq * 2.0, self.fm_amount * 0.25 * 2.0 * math.pi
+                )
+                ph2_os = freq * 1.004 * t_os + (self.fm_amount * 0.25 * nyq_s2) * o4_os
+                inc2_os = np.diff(ph2_os, prepend=ph2_os[0] - freq * 1.004 / sr_os)
+                o2_os = _polyblep_saw_1x(ph2_os, inc2_os)
+                nyq_s1 = _nyquist_pm_scale(freq, freq * 2.5, self.fm_amount * 2.4)
+                o1_os = np.sin(
+                    2.0 * math.pi * freq * t_os
+                    + (self.fm_amount * 2.4 * nyq_s1) * o2_os
+                )
+                o1 = _decimate_4x(o1_os.astype(np.float32), n)
+                o2 = _decimate_4x(o2_os.astype(np.float32), n)
+                o4 = _decimate_4x(o4_os.astype(np.float32), n)
+            else:
+                o4 = (
+                    np.sin(2.0 * math.pi * freq * 2.0 * t)
+                    if freq * 2.0 < 0.45 * float(SAMPLE_RATE)
+                    else np.zeros(n, dtype=np.float64)
+                )
+                o2 = _polyblep_saw(freq * 1.004 * t, freq * 1.004 / SAMPLE_RATE)
+                o1 = np.sin(2.0 * math.pi * freq * t)
             mix = 0.34 * o1 + 0.32 * o2 + (0.22 + 0.25 * self.girth) * o3 + 0.2 * o4
             if self.hack > 0.05:
                 mix = _bitcrush(mix, bits=13.0 - 8.5 * self.hack)

@@ -228,7 +228,7 @@ def _write_ddp_200(
     title: str,
     artist: str,
     catalog: str | None = None,
-    dither: DitherMode = "none",
+    dither: DitherMode = "auto",
     dither_seed: int | None = 0,
 ) -> Path:
     """Write a pure-Python DDP 2.00 image directory (DDPID, DDPMS, DDPPQ, IMAGE.DAT, manifest.json)."""
@@ -255,7 +255,7 @@ def _write_ddp_200(
         mode=dither,
         seed=dither_seed,
     )
-    pcm16 = np.clip(np.round(fc44_dithered * 32767.0), -32768, 32767).astype("<i2")
+    pcm16 = np.clip(np.round(fc44_dithered * 32768.0), -32768, 32767).astype("<i2")
     image_path = ddp_dir / "IMAGE.DAT"
     image_path.write_bytes(pcm16.tobytes())
     total_sectors = pcm16.shape[0] // _CDDA_SECTOR_FRAMES
@@ -263,13 +263,6 @@ def _write_ddp_200(
     # DDPID (128 bytes fixed record)
     ddpid_str = f"DDP 2.00{' ' * 8}{title[:64]:<64}{' ' * 48}"[:128]
     (ddp_dir / "DDPID").write_bytes(ddpid_str.encode("ascii", errors="replace"))
-
-    # DDPMS (Map Stream — 128-byte descriptors for IMAGE.DAT and DDPPQ)
-    ms_image = f"VVVM00000000{total_sectors:08d}00000000IMAGE.DAT".ljust(128)[:128]
-    ms_pq = f"VVVP00000000{len(cue_tracks):08d}00000000DDPPQ".ljust(128)[:128]
-    (ddp_dir / "DDPMS").write_bytes(
-        (ms_image + ms_pq).encode("ascii", errors="replace")
-    )
 
     # DDPPQ (PQ subcode table — 64-byte descriptors per track + lead-out)
     pq_records: list[str] = []
@@ -287,6 +280,14 @@ def _write_ddp_200(
     pq_records.append(f"VVV AA01{out_mm:02d}{out_ss:02d}{out_ff:02d}00".ljust(64)[:64])
     (ddp_dir / "DDPPQ").write_bytes(
         "".join(pq_records).encode("ascii", errors="replace")
+    )
+
+    # DDPMS (Map Stream — 128-byte descriptors for IMAGE.DAT and DDPPQ)
+    # Per DDP 2.00 spec, PQ record count includes all track entries plus lead-out.
+    ms_image = f"VVVM00000000{total_sectors:08d}00000000IMAGE.DAT".ljust(128)[:128]
+    ms_pq = f"VVVP00000000{len(pq_records):08d}00000000DDPPQ".ljust(128)[:128]
+    (ddp_dir / "DDPMS").write_bytes(
+        (ms_image + ms_pq).encode("ascii", errors="replace")
     )
 
     manifest = {
@@ -473,7 +474,7 @@ class AlbumMontage:
         write_cue: bool = True,
         write_ddp: bool = False,
         write_replaygain: bool = True,
-        dither: DitherMode = "none",
+        dither: DitherMode = "auto",
         dither_seed: int | None = 0,
         max_workers: int | None = None,
     ) -> AlbumMasterReport:

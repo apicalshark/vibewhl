@@ -693,11 +693,11 @@ hp_hz    = hslider("hp_hz", 180.0, 20.0, 2000.0, 1.0);
 lp_hz    = hslider("lp_hz", 8500.0, 500.0, 20000.0, 10.0);
 size     = hslider("size", 1.4, 0.5, 5.0, 0.05);
 
-fb_ch    = ef.transpose(2048, 512, shift) : fi.highpass(2, hp_hz) : fi.lowpass(2, lp_hz) : *(fb) : ma.tanh;
-rev      = re.jpverb(t60, 0.25, size, 0.85, 0.25, 1.4, 0.9, 1.0, 0.75, 400.0, 4500.0);
+fb_mono  = + : *(0.5) : ef.transpose(1024, 256, shift) : fi.highpass(1, hp_hz) : fi.lowpass(1, lp_hz) : *(fb) : ma.tanh <: (_, _);
+rev      = re.zita_rev1_stereo(20.0, 300.0, 6000.0, t60, t60 * 0.72, ma.SR);
 band     = fi.highpass(2, hp_hz) : fi.lowpass(2, lp_hz);
 
-process  = (((+, +) : rev) ~ (fb_ch, fb_ch)) : (band, band);
+process  = (((+, +) : rev) ~ fb_mono) : (band, band);
 """
 
 _FAUST_SUPERMASSIVE_DSP = """
@@ -713,11 +713,11 @@ shift    = hslider("shift", 12.0, -24.0, 24.0, 0.1);
 hp_hz    = hslider("hp_hz", 180.0, 20.0, 2000.0, 1.0);
 lp_hz    = hslider("lp_hz", 8500.0, 500.0, 20000.0, 10.0);
 
-fb_ch    = ef.transpose(2048, 512, shift) : fi.highpass(2, hp_hz) : fi.lowpass(2, lp_hz) : *(fb * 0.65) : ma.tanh;
+fb_mono  = + : *(0.5) : ef.transpose(1024, 256, shift) : fi.highpass(1, hp_hz) : fi.lowpass(1, lp_hz) : *(fb * 0.65) : ma.tanh <: (_, _);
 rev      = re.greyhole(dt, damp, size, diff, fb, 0.35, 1.6);
 band     = fi.highpass(2, hp_hz) : fi.lowpass(2, lp_hz);
 
-process  = (((+, +) : rev) ~ (fb_ch, fb_ch)) : (band, band);
+process  = (((+, +) : rev) ~ fb_mono) : (band, band);
 """
 
 
@@ -769,7 +769,7 @@ def _run_faust_shimmer_reverb(
     with acquire_faust_engine(
         dsp_code,
         sample_rate=SAMPLE_RATE,
-        block_size=512,
+        block_size=4096,
         num_voices=0,
         playback_names=("in",),
         processor_name=proc_name,
@@ -1134,3 +1134,11 @@ def analog_saturate(
     )
     out = blended - lp_out
     return AudioBuffer(out.astype(np.float32))
+
+
+# Mark pure-NumPy/SciPy processors in this module as worker-thread safe so
+# object_uses_dawdreamer() only serializes actual Faust processors (shimmer/supermassive).
+convolve_reverb._worker_safe = True  # type: ignore[attr-defined]
+mono_below_hz._worker_safe = True  # type: ignore[attr-defined]
+ping_pong_delay._worker_safe = True  # type: ignore[attr-defined]
+analog_saturate._worker_safe = True  # type: ignore[attr-defined]

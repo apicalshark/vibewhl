@@ -430,7 +430,7 @@ class GristFX(_CallableFX):
         """Apply asymmetric bias saturation and high-order grit waveshaping."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
-        from vibewhl.core.dsp import oversampled_process
+        from vibewhl.core.dsp import oversampled_process, safe_sosfilt
 
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
@@ -439,17 +439,34 @@ class GristFX(_CallableFX):
         grit = float(self.grit)
         drive = float(self.drive)
         norm = float(1.0 + 0.25 * grit)
+        eff_os = (
+            max(int(self.oversample), 8)
+            if self.oversample >= 2
+            else int(self.oversample)
+        )
+        inter_sos = None
+        if eff_os >= 2 and grit > 0.0:
+            from scipy import signal
+
+            inter_sos = signal.butter(
+                4,
+                min(0.45, (0.42 * float(sr)) / (0.5 * float(sr * eff_os))),
+                btype="lowpass",
+                output="sos",
+            )
 
         def _grist_nl(x: np.ndarray) -> np.ndarray:
             shaped = np.tanh(x.astype(np.float64) * drive + bias) - bias_tanh
             if grit > 0.0:
+                if inter_sos is not None:
+                    shaped = safe_sosfilt(inter_sos, shaped, axis=0)
                 shaped = shaped + 0.25 * grit * np.sin(shaped * math.pi * 2.5)
             return (shaped / norm).astype(np.float32)
 
         shaped = oversampled_process(
             dry,
             _grist_nl,
-            oversample=self.oversample,
+            oversample=eff_os,
             sample_rate=sr,
             frames_first=True,
         )
@@ -750,7 +767,7 @@ class NamFX(_CallableFX):
         """Run pure-NumPy residual neural amp model, 3-band tone stack, and cabinet."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
-        from vibewhl.core.dsp import oversampled_process
+        from vibewhl.core.dsp import oversampled_process, safe_sosfilt
 
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
@@ -761,6 +778,21 @@ class NamFX(_CallableFX):
         w2_s = [np.float32(w2[i]) for i in range(h_size)]
         b2_0 = np.float32(b2[0])
         drive = np.float32(self.drive)
+        eff_os = (
+            max(int(self.oversample), 8)
+            if self.oversample >= 2
+            else int(self.oversample)
+        )
+        inter_sos = None
+        if eff_os >= 2:
+            from scipy import signal
+
+            inter_sos = signal.butter(
+                4,
+                min(0.45, (0.42 * float(sr)) / (0.5 * float(sr * eff_os))),
+                btype="lowpass",
+                output="sos",
+            )
 
         def _mlp_nl(x_in: np.ndarray) -> np.ndarray:
             x = x_in * drive
@@ -772,13 +804,17 @@ class NamFX(_CallableFX):
                 np.tanh(tmp, out=tmp)
                 tmp *= w2_s[i]
                 acc += tmp
+            if inter_sos is not None:
+                acc = safe_sosfilt(inter_sos, acc.astype(np.float64), axis=0).astype(
+                    np.float32
+                )
             np.tanh(acc, out=acc)
             return acc
 
         amp = oversampled_process(
             dry,
             _mlp_nl,
-            oversample=self.oversample,
+            oversample=eff_os,
             sample_rate=sr,
             frames_first=True,
             chunk_size=65536,
@@ -897,7 +933,7 @@ class PrimefoldFX(_CallableFX):
         """Apply prime-harmonic (3rd, 5th, 7th) sinusoidal wavefolding."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
-        from vibewhl.core.dsp import oversampled_process
+        from vibewhl.core.dsp import oversampled_process, safe_sosfilt
 
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
@@ -910,10 +946,29 @@ class PrimefoldFX(_CallableFX):
         w_b = np.float32(0.30)
         w_c = np.float32(0.15)
         g_out = np.float32(1.15)
+        eff_os = (
+            max(int(self.oversample), 8)
+            if self.oversample >= 2
+            else int(self.oversample)
+        )
+        inter_sos = None
+        if eff_os >= 2:
+            from scipy import signal
+
+            inter_sos = signal.butter(
+                4,
+                min(0.45, (0.42 * float(sr)) / (0.5 * float(sr * eff_os))),
+                btype="lowpass",
+                output="sos",
+            )
 
         def _fold_nl(x_in: np.ndarray) -> np.ndarray:
             x = x_in * drive + bias
             y = w_a * np.sin(x * k1) + w_b * np.sin(x * k2) + w_c * np.sin(x * k3)
+            if inter_sos is not None:
+                y = safe_sosfilt(inter_sos, y.astype(np.float64), axis=0).astype(
+                    np.float32
+                )
             y *= g_out
             np.tanh(y, out=y)
             return y
@@ -921,7 +976,7 @@ class PrimefoldFX(_CallableFX):
         wet = oversampled_process(
             dry,
             _fold_nl,
-            oversample=self.oversample,
+            oversample=eff_os,
             sample_rate=sr,
             frames_first=True,
             chunk_size=65536,

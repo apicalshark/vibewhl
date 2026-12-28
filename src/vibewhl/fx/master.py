@@ -567,6 +567,7 @@ def _master_bus_with_true_peak(
                 and not bool(gp.get("mid_side", False))
                 and not bool(gp.get("auto_release", False))
                 and not bool(gp.get("auto_gain", False))
+                and float(gp.get("stereo_link", 1.0)) <= 1e-6
                 and float(gp.get("knee_db", 0.0)) == 0.0
                 and float(gp.get("makeup_db", 0.0)) == 0.0
                 and float(gp.get("sc_hpf_hz", 0.0)) == 0.0
