@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from vibewhl.assembly._session_models import _normalize_sends
 from vibewhl.core.analysis import (
     AudioAnalysisReport,
     ReferenceComparison,
@@ -381,9 +382,95 @@ def run_session_preflight(
     )
 
 
+def validate_session_hygiene_helper(session: Any, report: Any) -> None:
+    """Emit non-breaking warnings for unused/empty tracks and orphan buses."""
+    playlist = getattr(session, "playlist", None)
+    take_lanes = getattr(playlist, "take_lanes", None)
+    take_lane_names = (
+        set(take_lanes.keys()) if isinstance(take_lanes, Mapping) else set()
+    )
+
+    # 1. Unused / empty tracks
+    for t_name, track in session.tracks.items():
+        has_audio = getattr(track, "audio", None) is not None
+        has_clips = bool(getattr(track, "clips", None))
+        has_freeze = getattr(track, "freeze_state", None) is not None
+        has_take_lane = t_name in take_lane_names
+        if not (has_audio or has_clips or has_freeze or has_take_lane):
+            report.add_warning(
+                code="empty_track",
+                location=f"track:{t_name}",
+                message=(
+                    f"Track '{t_name}' has no audio buffer, clips, take lane, or frozen audio."
+                ),
+                hint=(
+                    f"Add audio/clips to track '{t_name}' or remove it via "
+                    f"session.remove_track({t_name!r})."
+                ),
+            )
+
+    # 2. Orphan buses (buses with zero incoming track/bus/send/multi-out/folder-child routes)
+    if not session.buses:
+        return
+    used_buses: set[str] = set()
+    for track in session.tracks.values():
+        t_bus = getattr(track, "bus", "master")
+        if t_bus in session.buses:
+            used_buses.add(t_bus)
+        for send_target in _normalize_sends(getattr(track, "sends", None)):
+            if send_target in session.buses:
+                used_buses.add(send_target)
+        inst = getattr(track, "instrument", None)
+        if inst is not None:
+            targets_fn = getattr(inst, "multiout_targets", None)
+            if callable(targets_fn):
+                for tgt in targets_fn() or ():
+                    if tgt in session.buses:
+                        used_buses.add(tgt)
+            sends_fn = getattr(inst, "multiout_sends", None)
+            if callable(sends_fn):
+                for s_tgt in sends_fn() or ():
+                    if s_tgt in session.buses:
+                        used_buses.add(s_tgt)
+    for bus in session.buses.values():
+        out_bus = getattr(bus, "output_bus", "master")
+        if out_bus in session.buses:
+            used_buses.add(out_bus)
+        for send_target in _normalize_sends(getattr(bus, "sends", None)):
+            if send_target in session.buses:
+                used_buses.add(send_target)
+    for folder in getattr(session, "folders", {}).values():
+        f_bus = getattr(folder, "bus", None)
+        if (
+            isinstance(f_bus, str)
+            and f_bus in session.buses
+            and getattr(folder, "children", None)
+        ):
+            used_buses.add(f_bus)
+
+    for b_name in session.buses:
+        if b_name not in used_buses:
+            report.add_warning(
+                code="orphan_bus",
+                location=f"bus:{b_name}",
+                message=(
+                    f"Bus '{b_name}' has no tracks, buses, or sends routed into it."
+                ),
+                hint=(
+                    f"Route a track or send to bus '{b_name}' or remove it via "
+                    f"session.remove_bus({b_name!r})."
+                ),
+            )
+
+    from vibewhl.assembly._session_render_matrix import validate_session_render_matrix
+
+    validate_session_render_matrix(session, report)
+
+
 __all__ = [
     "PreflightCheckItem",
     "PreflightMixReport",
     "PreflightStatus",
     "run_session_preflight",
+    "validate_session_hygiene_helper",
 ]

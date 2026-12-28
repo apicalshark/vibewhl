@@ -365,3 +365,49 @@ def collect_midi_fx_targets(
                 entry["target_aliases"] = list(dict.fromkeys(target_aliases))
             entries.append(entry)
     return entries
+
+
+def serialize_control_room_view(
+    control_room: Any,
+    *,
+    json_safe: Callable[[Any], Any],
+    fx_stage_names: Callable[[Any], list[str]],
+    fx_stage_details: Callable[[Any], list[dict[str, Any]]],
+) -> dict[str, Any]:
+    """Serialize ``Session.control_room`` for ``Session.inspect()``."""
+    return {
+        "enabled": bool(control_room.enabled),
+        "dim_db": json_safe(control_room.dim_db),
+        "mono": bool(control_room.mono),
+        "speaker_profile": control_room.speaker_profile,
+        "channel_mode": control_room.channel_mode,
+        "crossfeed": bool(control_room.crossfeed),
+        "crossfeed_cutoff_hz": json_safe(control_room.crossfeed_cutoff_hz),
+        "crossfeed_feed_db": json_safe(control_room.crossfeed_feed_db),
+        "codec_preview": control_room.codec_preview,
+        "codec_bitrate": control_room.codec_bitrate,
+        "codec_artifacts_only": bool(control_room.codec_artifacts_only),
+        "loudness_target": (
+            control_room.loudness_target.name
+            if control_room.loudness_target is not None
+            and not isinstance(control_room.loudness_target, str)
+            else control_room.loudness_target
+        ),
+        "loudness_allow_boost": bool(control_room.loudness_allow_boost),
+        "spatial_folddown": str(control_room.spatial_folddown),
+        "gain_match": bool(control_room.gain_match),
+        "headphone_cal": (
+            [
+                {
+                    "freq_hz": json_safe(b.freq_hz),
+                    "gain_db": json_safe(b.gain_db),
+                    "q": json_safe(b.q),
+                }
+                for b in control_room.headphone_cal
+            ]
+            if control_room.headphone_cal is not None
+            else None
+        ),
+        "fx_stages": fx_stage_names(control_room.fx),
+        "fx_stage_details": fx_stage_details(control_room.fx),
+    }

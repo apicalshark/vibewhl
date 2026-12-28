@@ -410,6 +410,9 @@ def test_transcribe_melody_yin_accuracy_and_noise_rejection() -> None:
     mono = np.concatenate(segs)
     buf = AudioBuffer(np.vstack([mono, mono]))
 
+    # Warm up one-time librosa/Numba import + JIT compilation before timing steady-state runtime.
+    audio_to_midi(buf, mode="melody", bpm=120.0)
+
     t0 = time.perf_counter()
     res = audio_to_midi(buf, mode="melody", bpm=120.0)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0

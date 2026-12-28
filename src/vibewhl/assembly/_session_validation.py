@@ -23,6 +23,7 @@ from vibewhl.assembly._session_models import (
     ModulationRoute,
     _normalize_sends,
 )
+from vibewhl.assembly._session_preflight import validate_session_hygiene_helper
 from vibewhl.assembly._session_spatial import validate_spatial_placements
 from vibewhl.core._dag import topological_sort_with_cycle
 from vibewhl.core.analysis import CurveMode
@@ -772,7 +773,7 @@ class _SessionValidationMixin(_SessionMixinHost):
         # 6c. Validate 3D spatial placements, grooves, hygiene & 7. Export/WAV/M4A preflight
         validate_spatial_placements(self, report)
         validate_session_grooves(self, report)
-        _val_h.validate_session_hygiene_helper(self, report)
+        validate_session_hygiene_helper(self, report)
         _val_h.validate_export_options_helper(
             report,
             clip_guard=clip_guard,

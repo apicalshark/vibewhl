@@ -393,7 +393,7 @@ Pure-Python bidirectional `.otio` timeline import/export (`export_otio`, `import
 _Avoid_: Raw OTIO JSON hack
 
 **Session Players**:
-Arrangement-aware accompaniment generators (`BassPlayer`, `KeyboardPlayer`, `GuitarPlayer`, `DrummerPlayer`, `ArrangementContext` in `vibewhl.core.session_players`) synthesizing groove-locked parts from **Section** and **ChordLane** structures.
+Arrangement-aware accompaniment engines (`BassPlayer`, `KeyboardPlayer`, `GuitarPlayer`, `DrummerPlayer`, `ArrangementContext` in `vibewhl.core.session_players`) synthesizing groove-locked parts from **Section** and **ChordLane** structures.
 _Avoid_: Hardcoded loop generator
 
 **Audio Pitch Map**:

@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from vibewhl.assembly._session_groove import serialize_grooves_view
+from vibewhl.assembly._session_inspect_text import serialize_control_room_view
 from vibewhl.assembly._session_models import _normalize_sends
 from vibewhl.assembly._session_render_matrix import inspect_render_matrix_view
 from vibewhl.assembly._session_spatial import serialize_spatial_placements_view
@@ -608,46 +609,12 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
             "master_fx_stage_details": self._fx_stage_details(self.master_fx),
             "post_master_fx_stages": self._fx_stage_names(self.post_master_fx),
             "post_master_fx_stage_details": self._fx_stage_details(self.post_master_fx),
-            "control_room": {
-                "enabled": bool(self.control_room.enabled),
-                "dim_db": self._json_safe(self.control_room.dim_db),
-                "mono": bool(self.control_room.mono),
-                "speaker_profile": self.control_room.speaker_profile,
-                "channel_mode": self.control_room.channel_mode,
-                "crossfeed": bool(self.control_room.crossfeed),
-                "crossfeed_cutoff_hz": self._json_safe(
-                    self.control_room.crossfeed_cutoff_hz
-                ),
-                "crossfeed_feed_db": self._json_safe(
-                    self.control_room.crossfeed_feed_db
-                ),
-                "codec_preview": self.control_room.codec_preview,
-                "codec_bitrate": self.control_room.codec_bitrate,
-                "codec_artifacts_only": bool(self.control_room.codec_artifacts_only),
-                "loudness_target": (
-                    self.control_room.loudness_target.name
-                    if self.control_room.loudness_target is not None
-                    and not isinstance(self.control_room.loudness_target, str)
-                    else self.control_room.loudness_target
-                ),
-                "loudness_allow_boost": bool(self.control_room.loudness_allow_boost),
-                "spatial_folddown": str(self.control_room.spatial_folddown),
-                "gain_match": bool(self.control_room.gain_match),
-                "headphone_cal": (
-                    [
-                        {
-                            "freq_hz": self._json_safe(b.freq_hz),
-                            "gain_db": self._json_safe(b.gain_db),
-                            "q": self._json_safe(b.q),
-                        }
-                        for b in self.control_room.headphone_cal
-                    ]
-                    if self.control_room.headphone_cal is not None
-                    else None
-                ),
-                "fx_stages": self._fx_stage_names(self.control_room.fx),
-                "fx_stage_details": self._fx_stage_details(self.control_room.fx),
-            },
+            "control_room": serialize_control_room_view(
+                self.control_room,
+                json_safe=self._json_safe,
+                fx_stage_names=self._fx_stage_names,
+                fx_stage_details=self._fx_stage_details,
+            ),
             "spatial_placements": serialize_spatial_placements_view(
                 self, self._json_safe
             ),
