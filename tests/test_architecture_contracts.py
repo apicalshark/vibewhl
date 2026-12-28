@@ -751,7 +751,6 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/core/params.py": 1,
     "vibewhl/core/playback.py": 1,
     "vibewhl/core/presets.py": 13,
-    "vibewhl/core/reverse_engineer.py": 1,
     "vibewhl/core/sms_synth.py": 2,
     "vibewhl/core/timeline.py": 2,
     "vibewhl/core/transcription.py": 12,
@@ -1394,3 +1393,58 @@ def test_deprecation_policy_ast_compliance() -> None:
         .get("filterwarnings", [])
     )
     assert "error::vibewhl.theory._errors.VibewhlDeprecationWarning" in filters
+
+
+def test_ast_all_ffmpeg_opt_in_parameters_are_keyword_only_false() -> None:
+    """AST contract: every allow_ffmpeg parameter under src/vibewhl/ must be keyword-only and default to False,
+    and no function may silently hardcode allow_ffmpeg=True or a non-parameter truthy expression."""
+    signature_violations: list[str] = []
+    callsite_violations: list[str] = []
+
+    for py_path in _non_vendor_python_files():
+        rel = py_path.relative_to(REPO_ROOT)
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            # 1. Check parameter declarations named allow_ffmpeg on public entry points and __init__
+            if not node.name.startswith("_") or node.name == "__init__":
+                pos_names = [a.arg for a in node.args.posonlyargs] + [
+                    a.arg for a in node.args.args
+                ]
+                if "allow_ffmpeg" in pos_names:
+                    signature_violations.append(
+                        f"{rel}:{node.lineno} ({node.name}): allow_ffmpeg must be keyword-only"
+                    )
+                for kw_arg, kw_def in zip(
+                    node.args.kwonlyargs, node.args.kw_defaults, strict=True
+                ):
+                    if kw_arg.arg == "allow_ffmpeg" and not (
+                        isinstance(kw_def, ast.Constant) and kw_def.value is False
+                    ):
+                        signature_violations.append(
+                            f"{rel}:{node.lineno} ({node.name}): allow_ffmpeg must default to False"
+                        )
+            # 2. Check call sites passing allow_ffmpeg=... inside this function
+            for sub in ast.walk(node):
+                if not isinstance(sub, ast.Call):
+                    continue
+                for kw in sub.keywords:
+                    if kw.arg != "allow_ffmpeg":
+                        continue
+                    if isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                        callsite_violations.append(
+                            f"{rel}:{sub.lineno} ({node.name}): hardcoded allow_ffmpeg=True"
+                        )
+                    elif isinstance(kw.value, ast.Compare):
+                        callsite_violations.append(
+                            f"{rel}:{sub.lineno} ({node.name}): implicit allow_ffmpeg comparison bypasses opt-in"
+                        )
+
+    assert not signature_violations, (
+        "FFmpeg opt-in signature contract violation(s):\n"
+        + "\n".join(signature_violations)
+    )
+    assert not callsite_violations, (
+        "FFmpeg opt-in call-site violation(s):\n" + "\n".join(callsite_violations)
+    )

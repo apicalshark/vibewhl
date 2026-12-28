@@ -12,6 +12,7 @@ Provides:
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import math
 from collections import deque
@@ -22,7 +23,12 @@ from typing import Any, Literal
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.errors import LookupValidationError, ParameterValidationError
+from vibewhl.core.errors import (
+    LookupValidationError,
+    ParameterValidationError,
+    TypeValidationError,
+    validate_finite_float,
+)
 from vibewhl.core.timeline import NoteEvent
 
 SignalKind = Literal["audio", "cv", "midi"]
@@ -1151,6 +1157,31 @@ class StateMorphModulator:
 
 _MODULAR_PROCESSOR_REGISTRY: dict[str, Callable[..., Any]] = {}
 
+MODULAR_AUDIO_PROCESSORS: tuple[str, ...] = (
+    "osc_polyblep",
+    "noise_gen",
+    "svf_filter",
+    "biquad_filter",
+    "vca",
+    "wavefolder",
+    "mixer_audio",
+    "pan_stereo",
+    "delay_line",
+    "midi_to_cv",
+)
+
+_VALID_OSC_WAVEFORMS: tuple[str, ...] = ("sine", "saw", "square", "pulse", "triangle")
+_VALID_SVF_MODES: tuple[str, ...] = ("lp", "hp", "bp", "notch")
+_VALID_BIQUAD_MODES: tuple[str, ...] = (
+    "lp",
+    "hp",
+    "bp",
+    "notch",
+    "peak",
+    "lowshelf",
+    "highshelf",
+)
+
 
 def register_modular_processor(
     name: str, processor: Callable[..., Any]
@@ -1165,17 +1196,41 @@ def register_modular_processor(
     return processor
 
 
+def list_modular_processors(*, audio_only: bool = False) -> tuple[str, ...]:
+    """Return sorted names of registered modular DSP processors."""
+    if audio_only:
+        return MODULAR_AUDIO_PROCESSORS
+    return tuple(sorted(_MODULAR_PROCESSOR_REGISTRY))
+
+
+def get_modular_processor(name: str) -> Callable[..., Any]:
+    """Look up a registered modular DSP processor by name."""
+    key = str(name).strip()
+    if key not in _MODULAR_PROCESSOR_REGISTRY:
+        raise LookupValidationError(
+            f"Unknown modular processor {name!r}; available: {', '.join(sorted(_MODULAR_PROCESSOR_REGISTRY))}",
+            valid_values=sorted(_MODULAR_PROCESSOR_REGISTRY),
+        )
+    return _MODULAR_PROCESSOR_REGISTRY[key]
+
+
 def _eval_cv_block_instance(
     block: Any,
     inputs: Mapping[str, Any],
     block_size: int,
     pos: int,
+    *,
+    gate_samples: int | None = None,
 ) -> np.ndarray:
     """Evaluate a pre-instantiated CV block for one modular render block."""
     if isinstance(block, (SkewLFO, DrawLFO, RandomSweep)):
         return block.generate(block_size, start_sample=pos)
-    if isinstance(block, (DXEnvelope, DXPitchEG, AnalogEG, CurveCV)):
-        return block.generate(block_size)
+    if isinstance(block, (DXEnvelope, DXPitchEG, AnalogEG)):
+        full = block.generate(pos + block_size, gate_samples=gate_samples)
+        return full[pos : pos + block_size]
+    if isinstance(block, CurveCV):
+        full = block.generate(pos + block_size)
+        return full[pos : pos + block_size]
     if isinstance(block, (SlewLimiter, PitchQuantizer)):
         cv_in = inputs.get("in", np.zeros(block_size, dtype=np.float32))
         return block.process(cv_in)
@@ -1199,7 +1254,14 @@ def _cv_block_node_processor(
     if not isinstance(block_data, Mapping):
         return np.zeros(block_size, dtype=np.float32)
     block = _deserialize_local_cv(block_data)
-    return _eval_cv_block_instance(block, inputs, block_size, pos)
+    gate_samples = params.get("gate_samples")
+    return _eval_cv_block_instance(
+        block,
+        inputs,
+        block_size,
+        pos,
+        gate_samples=int(gate_samples) if gate_samples is not None else None,
+    )
 
 
 def _gain_cv_processor(
@@ -1223,16 +1285,34 @@ def _gain_cv_processor(
 register_modular_processor("cv_block", _cv_block_node_processor)
 register_modular_processor("gain_cv", _gain_cv_processor)
 
-# Ephemeral per-render DSP state keyed by id(params) (reset at pos == 0) so
-# node.params remains 100% JSON-serializable for AquanodeModularPatch.to_dict().
-_MODULAR_DSP_STATE: dict[int, dict[str, Any]] = {}
+# Per-render context-local DSP state (isolated per process() call and thread-safe)
+# so node.params remains 100% JSON-serializable without leaking global state.
+_ACTIVE_RENDER_DSP_STATE: contextvars.ContextVar[dict[int, dict[str, Any]] | None] = (
+    contextvars.ContextVar("_ACTIVE_RENDER_DSP_STATE", default=None)
+)
+_STANDALONE_DSP_STATE: contextvars.ContextVar[dict[int, dict[str, Any]] | None] = (
+    contextvars.ContextVar("_STANDALONE_DSP_STATE", default=None)
+)
 
 
 def _get_dsp_state(params: Mapping[str, Any], pos: int) -> dict[str, Any]:
+    active = _ACTIVE_RENDER_DSP_STATE.get()
+    if active is not None:
+        key = id(params)
+        if pos == 0 or key not in active:
+            active[key] = {}
+        return active[key]
+    # Fallback for direct standalone processor calls outside patch.process()
+    standalone = _STANDALONE_DSP_STATE.get()
+    if standalone is None:
+        standalone = {}
+        _STANDALONE_DSP_STATE.set(standalone)
     key = id(params)
-    if pos == 0 or key not in _MODULAR_DSP_STATE:
-        _MODULAR_DSP_STATE[key] = {}
-    return _MODULAR_DSP_STATE[key]
+    if pos == 0 or key not in standalone:
+        if len(standalone) > 64:
+            standalone.clear()
+        standalone[key] = {}
+    return standalone[key]
 
 
 def _coerce_stereo_block(raw: Any, block_size: int) -> np.ndarray:
@@ -1297,12 +1377,22 @@ def _osc_polyblep_processor(
     state = _get_dsp_state(params, pos)
     phase0 = float(state.get("phase", float(params.get("phase", 0.0))))
     waveform = str(params.get("waveform", "saw")).strip().lower()
-    base_freq = float(params.get("freq_hz", 220.0))
-    detune_cents = float(params.get("detune_cents", 0.0))
-    pw = float(np.clip(float(params.get("pw", 0.5)), 0.05, 0.95))
-    gain = float(params.get("gain", 0.5))
-    fm_depth = float(params.get("fm_depth", 0.0))
-    oct_scale = float(params.get("pitch_cv_oct_per_unit", 1.0))
+    if waveform not in _VALID_OSC_WAVEFORMS:
+        raise ParameterValidationError(
+            f"Unknown osc_polyblep waveform {params.get('waveform')!r}; expected one of {_VALID_OSC_WAVEFORMS}",
+            parameter="waveform",
+            value=params.get("waveform"),
+        )
+    base_freq = validate_finite_float("freq_hz", params.get("freq_hz", 220.0))
+    detune_cents = validate_finite_float(
+        "detune_cents", params.get("detune_cents", 0.0)
+    )
+    pw = float(np.clip(validate_finite_float("pw", params.get("pw", 0.5)), 0.05, 0.95))
+    gain = validate_finite_float("gain", params.get("gain", 0.5))
+    fm_depth = validate_finite_float("fm_depth", params.get("fm_depth", 0.0))
+    oct_scale = validate_finite_float(
+        "pitch_cv_oct_per_unit", params.get("pitch_cv_oct_per_unit", 1.0)
+    )
 
     pitch_cv = _coerce_cv_block(inputs.get("pitch"), block_size, default=0.0).astype(
         np.float64
@@ -1363,35 +1453,81 @@ def _noise_gen_processor(
     rng = np.random.default_rng(seed + pos * 7919 + 17)
     white = rng.standard_normal((2, block_size)).astype(np.float64)
     if color == "brown":
+        from scipy.signal import lfilter
+
         state = _get_dsp_state(params, pos)
-        prev = state.get("brown", np.zeros(2, dtype=np.float64))
-        out = np.empty_like(white)
-        for ch in range(2):
-            v = float(prev[ch])
-            for i in range(block_size):
-                v = 0.98 * v + 0.12 * float(white[ch, i])
-                out[ch, i] = v
-            prev[ch] = v
-        state["brown"] = prev
+        zi = state.get("brown_zi")
+        if zi is None:
+            zi = np.zeros((2, 1), dtype=np.float64)
+        out, zf = lfilter(
+            np.array([0.12], dtype=np.float64),
+            np.array([1.0, -0.98], dtype=np.float64),
+            white,
+            axis=1,
+            zi=zi,
+        )
+        state["brown_zi"] = zf
         sig = np.clip(out, -1.5, 1.5)
     elif color == "pink":
+        from scipy.signal import lfilter
+
         state = _get_dsp_state(params, pos)
-        b = state.get("pink", np.zeros((2, 3), dtype=np.float64))
-        out = np.empty_like(white)
-        for ch in range(2):
-            b0, b1, b2 = float(b[ch, 0]), float(b[ch, 1]), float(b[ch, 2])
-            for i in range(block_size):
-                w = float(white[ch, i])
-                b0 = 0.997 * b0 + 0.029 * w
-                b1 = 0.985 * b1 + 0.032 * w
-                b2 = 0.950 * b2 + 0.048 * w
-                out[ch, i] = (b0 + b1 + b2 + 0.18 * w) * 1.4
-            b[ch] = (b0, b1, b2)
-        state["pink"] = b
-        sig = out
-    else:
+        zi0 = state.get("pink_zi0", np.zeros((2, 1), dtype=np.float64))
+        zi1 = state.get("pink_zi1", np.zeros((2, 1), dtype=np.float64))
+        zi2 = state.get("pink_zi2", np.zeros((2, 1), dtype=np.float64))
+        b0, zf0 = lfilter([0.029], [1.0, -0.997], white, axis=1, zi=zi0)
+        b1, zf1 = lfilter([0.032], [1.0, -0.985], white, axis=1, zi=zi1)
+        b2, zf2 = lfilter([0.048], [1.0, -0.950], white, axis=1, zi=zi2)
+        state["pink_zi0"] = zf0
+        state["pink_zi1"] = zf1
+        state["pink_zi2"] = zf2
+        sig = (b0 + b1 + b2 + 0.18 * white) * 1.4
+    elif color == "white":
         sig = white
+    else:
+        raise ParameterValidationError(
+            f"Unknown noise_gen color {params.get('color')!r}; expected one of ('white', 'pink', 'brown')",
+            parameter="color",
+            value=params.get("color"),
+        )
     return (sig * gain).astype(np.float32)
+
+
+def _svf_filter_2d_kernel(
+    audio: np.ndarray,
+    a1_arr: np.ndarray,
+    a2_arr: np.ndarray,
+    a3_arr: np.ndarray,
+    k: float,
+    mode_id: int,
+    ic1: np.ndarray,
+    ic2: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    n = audio.shape[1]
+    out = np.empty((2, n), dtype=np.float64)
+    ic1_out = np.empty(2, dtype=np.float64)
+    ic2_out = np.empty(2, dtype=np.float64)
+    for ch in range(2):
+        s1 = float(ic1[ch])
+        s2 = float(ic2[ch])
+        for i in range(n):
+            v0 = float(audio[ch, i])
+            v3 = v0 - s2
+            v1 = float(a1_arr[i]) * s1 + float(a2_arr[i]) * v3
+            v2 = s2 + float(a2_arr[i]) * s1 + float(a3_arr[i]) * v3
+            s1 = 2.0 * v1 - s1
+            s2 = 2.0 * v2 - s2
+            if mode_id == 1:
+                out[ch, i] = v0 - k * v1 - v2
+            elif mode_id == 2:
+                out[ch, i] = v1
+            elif mode_id == 3:
+                out[ch, i] = v0 - k * v1
+            else:
+                out[ch, i] = v2
+        ic1_out[ch] = s1
+        ic2_out[ch] = s2
+    return out, ic1_out, ic2_out
 
 
 def _svf_filter_processor(
@@ -1404,60 +1540,131 @@ def _svf_filter_processor(
     """Cytomic stereo State Variable Filter (lp, hp, bp, notch)."""
     audio = _coerce_stereo_block(inputs.get("in"), block_size).astype(np.float64)
     mode = str(params.get("mode", "lp")).strip().lower()
-    base_cutoff = float(params.get("cutoff_hz", 2000.0))
-    resonance = float(np.clip(float(params.get("resonance", 0.2)), 0.0, 0.98))
-    drive = float(max(0.1, float(params.get("drive", 1.0))))
-    oct_scale = float(params.get("cutoff_cv_oct", 4.0))
-
-    cutoff_cv = _coerce_cv_block(inputs.get("cutoff"), block_size, default=0.0).astype(
-        np.float64
+    if mode not in _VALID_SVF_MODES:
+        raise ParameterValidationError(
+            f"Unknown svf_filter mode {params.get('mode')!r}; expected one of {_VALID_SVF_MODES}",
+            parameter="mode",
+            value=params.get("mode"),
+        )
+    base_cutoff = validate_finite_float("cutoff_hz", params.get("cutoff_hz", 2000.0))
+    resonance = float(
+        np.clip(
+            validate_finite_float("resonance", params.get("resonance", 0.2)), 0.0, 0.98
+        )
     )
+    drive = float(max(0.1, validate_finite_float("drive", params.get("drive", 1.0))))
+    oct_scale = validate_finite_float("cutoff_cv_oct", params.get("cutoff_cv_oct", 4.0))
+
+    if drive != 1.0:
+        audio = np.tanh(audio * drive) / math.tanh(drive)
+
+    if block_size == 0:
+        return np.zeros((2, 0), dtype=np.float32)
+
+    k = 2.0 - 1.96 * resonance
+    state = _get_dsp_state(params, pos)
+    cutoff_raw = inputs.get("cutoff")
+
+    if cutoff_raw is None:
+        fc = float(np.clip(base_cutoff, 20.0, 0.45 * float(sr)))
+        g = math.tan(math.pi * fc / float(sr))
+        # Exact Cytomic SVF transfer function as a constant-coefficient biquad
+        d0 = 1.0 + g * (g + k)
+        a1_c = (2.0 * (g * g - 1.0)) / d0
+        a2_c = (1.0 - g * (g - k)) / d0
+        if mode == "hp":
+            b0_c, b1_c, b2_c = 1.0 / d0, -2.0 / d0, 1.0 / d0
+        elif mode == "bp":
+            b0_c, b1_c, b2_c = g / d0, 0.0, -g / d0
+        elif mode == "notch":
+            b0_c, b1_c, b2_c = (
+                (1.0 + g * g) / d0,
+                (2.0 * (g * g - 1.0)) / d0,
+                (1.0 + g * g) / d0,
+            )
+        else:
+            b0_c, b1_c, b2_c = (g * g) / d0, (2.0 * g * g) / d0, (g * g) / d0
+        from scipy.signal import lfilter
+
+        zi = state.get("svf_zi")
+        if zi is None:
+            zi = np.zeros((2, 2), dtype=np.float64)
+        out, zf = lfilter(
+            np.array([b0_c, b1_c, b2_c], dtype=np.float64),
+            np.array([1.0, a1_c, a2_c], dtype=np.float64),
+            audio,
+            axis=1,
+            zi=zi,
+        )
+        state["svf_zi"] = zf
+        return out.astype(np.float32)
+
+    cutoff_cv = _coerce_cv_block(cutoff_raw, block_size, default=0.0).astype(np.float64)
     cutoff = np.clip(
         base_cutoff * np.power(2.0, np.clip(cutoff_cv * oct_scale, -6.0, 6.0)),
         20.0,
         0.45 * float(sr),
     )
 
-    k = 2.0 - 1.96 * resonance
-    state = _get_dsp_state(params, pos)
+    # Fast constant-block C path if cutoff CV is flat across this block
+    c_min = float(np.min(cutoff))
+    c_max = float(np.max(cutoff))
+    if abs(c_max - c_min) <= 1e-6 * max(1.0, c_max):
+        from scipy.signal import lfilter
+
+        g = math.tan(math.pi * c_min / float(sr))
+        d0 = 1.0 + g * (g + k)
+        a1_c = (2.0 * (g * g - 1.0)) / d0
+        a2_c = (1.0 - g * (g - k)) / d0
+        if mode == "hp":
+            b0_c, b1_c, b2_c = 1.0 / d0, -2.0 / d0, 1.0 / d0
+        elif mode == "bp":
+            b0_c, b1_c, b2_c = g / d0, 0.0, -g / d0
+        elif mode == "notch":
+            b0_c, b1_c, b2_c = (
+                (1.0 + g * g) / d0,
+                (2.0 * (g * g - 1.0)) / d0,
+                (1.0 + g * g) / d0,
+            )
+        else:
+            b0_c, b1_c, b2_c = (g * g) / d0, (2.0 * g * g) / d0, (g * g) / d0
+        zi = state.get("svf_zi")
+        if zi is None:
+            zi = np.zeros((2, 2), dtype=np.float64)
+        out, zf = lfilter(
+            np.array([b0_c, b1_c, b2_c], dtype=np.float64),
+            np.array([1.0, a1_c, a2_c], dtype=np.float64),
+            audio,
+            axis=1,
+            zi=zi,
+        )
+        state["svf_zi"] = zf
+        return out.astype(np.float32)
+
     ic1 = state.get("ic1", np.zeros(2, dtype=np.float64))
     ic2 = state.get("ic2", np.zeros(2, dtype=np.float64))
-    out = np.empty_like(audio)
-
     g_arr = np.tan(np.pi * cutoff / float(sr))
     a1_arr = 1.0 / (1.0 + g_arr * (g_arr + k))
     a2_arr = g_arr * a1_arr
     a3_arr = g_arr * a2_arr
 
-    if drive != 1.0:
-        audio = np.tanh(audio * drive) / math.tanh(drive)
+    mode_id = {"lp": 0, "hp": 1, "bp": 2, "notch": 3}[mode]
+    from vibewhl.core.dsp import _get_jit_kernel
 
-    for ch in range(2):
-        s1 = float(ic1[ch])
-        s2 = float(ic2[ch])
-        x_ch = audio[ch]
-        y_ch = out[ch]
-        for i in range(block_size):
-            v0 = float(x_ch[i])
-            v3 = v0 - s2
-            v1 = float(a1_arr[i]) * s1 + float(a2_arr[i]) * v3
-            v2 = s2 + float(a2_arr[i]) * s1 + float(a3_arr[i]) * v3
-            s1 = 2.0 * v1 - s1
-            s2 = 2.0 * v2 - s2
-            if mode == "hp":
-                y_ch[i] = v0 - k * v1 - v2
-            elif mode == "bp":
-                y_ch[i] = v1
-            elif mode == "notch":
-                y_ch[i] = v0 - k * v1
-            else:
-                y_ch[i] = v2
-        ic1[ch] = s1
-        ic2[ch] = s2
-
-    state["ic1"] = ic1
-    state["ic2"] = ic2
-    return out.astype(np.float32)
+    svf_kernel = _get_jit_kernel(_svf_filter_2d_kernel)
+    out, ic1_new, ic2_new = svf_kernel(
+        np.ascontiguousarray(audio, dtype=np.float64),
+        np.ascontiguousarray(a1_arr, dtype=np.float64),
+        np.ascontiguousarray(a2_arr, dtype=np.float64),
+        np.ascontiguousarray(a3_arr, dtype=np.float64),
+        float(k),
+        int(mode_id),
+        np.ascontiguousarray(ic1, dtype=np.float64),
+        np.ascontiguousarray(ic2, dtype=np.float64),
+    )
+    state["ic1"] = np.asarray(ic1_new, dtype=np.float64)
+    state["ic2"] = np.asarray(ic2_new, dtype=np.float64)
+    return np.asarray(out, dtype=np.float32)
 
 
 def _biquad_filter_processor(
@@ -1470,15 +1677,24 @@ def _biquad_filter_processor(
     """RBJ stereo biquad filter (lp, hp, bp, notch, peak, lowshelf, highshelf)."""
     audio = _coerce_stereo_block(inputs.get("in"), block_size).astype(np.float64)
     mode = str(params.get("mode", "lp")).strip().lower()
-    freq = float(params.get("freq_hz", 1500.0))
+    if mode not in _VALID_BIQUAD_MODES:
+        raise ParameterValidationError(
+            f"Unknown biquad_filter mode {params.get('mode')!r}; expected one of {_VALID_BIQUAD_MODES}",
+            parameter="mode",
+            value=params.get("mode"),
+        )
+    freq = validate_finite_float("freq_hz", params.get("freq_hz", 1500.0))
     if "cutoff" in inputs and inputs["cutoff"] is not None:
         cv_mean = float(
             np.mean(_coerce_cv_block(inputs.get("cutoff"), block_size, default=0.0))
         )
         freq = freq * (2.0 ** np.clip(cv_mean * 3.0, -5.0, 5.0))
     freq = float(np.clip(freq, 20.0, 0.45 * float(sr)))
-    q = float(np.clip(float(params.get("q", 0.707)), 0.1, 20.0))
-    gain_db = float(params.get("gain_db", 0.0))
+    q = float(np.clip(validate_finite_float("q", params.get("q", 0.707)), 0.1, 20.0))
+    gain_db = validate_finite_float("gain_db", params.get("gain_db", 0.0))
+
+    if block_size == 0:
+        return np.zeros((2, 0), dtype=np.float32)
 
     w0 = 2.0 * math.pi * freq / float(sr)
     cos_w0 = math.cos(w0)
@@ -1524,25 +1740,20 @@ def _biquad_filter_processor(
     a1 /= a0
     a2 /= a0
 
+    from scipy.signal import lfilter
+
     state = _get_dsp_state(params, pos)
-    z1 = state.get("z1", np.zeros(2, dtype=np.float64))
-    z2 = state.get("z2", np.zeros(2, dtype=np.float64))
-    out = np.empty_like(audio)
-    for ch in range(2):
-        s1 = float(z1[ch])
-        s2 = float(z2[ch])
-        x_ch = audio[ch]
-        y_ch = out[ch]
-        for i in range(block_size):
-            x = float(x_ch[i])
-            y = b0 * x + s1
-            s1 = b1 * x - a1 * y + s2
-            s2 = b2 * x - a2 * y
-            y_ch[i] = y
-        z1[ch] = s1
-        z2[ch] = s2
-    state["z1"] = z1
-    state["z2"] = z2
+    zi = state.get("zi")
+    if zi is None:
+        zi = np.zeros((2, 2), dtype=np.float64)
+    out, zf = lfilter(
+        np.array([b0, b1, b2], dtype=np.float64),
+        np.array([1.0, a1, a2], dtype=np.float64),
+        audio,
+        axis=1,
+        zi=zi,
+    )
+    state["zi"] = zf
     return out.astype(np.float32)
 
 
@@ -1647,11 +1858,40 @@ def _delay_line_processor(
 ) -> np.ndarray:
     """Stereo feedback delay line with damping and dry/wet mix."""
     audio = _coerce_stereo_block(inputs.get("in"), block_size).astype(np.float64)
-    delay_ms = float(np.clip(float(params.get("delay_ms", 180.0)), 1.0, 2000.0))
-    feedback = float(np.clip(float(params.get("feedback", 0.35)), 0.0, 0.95))
-    mix = float(np.clip(float(params.get("mix", 0.25)), 0.0, 1.0))
-    damping = float(np.clip(float(params.get("damping", 0.2)), 0.0, 0.95))
-    max_delay_ms = max(delay_ms + 10.0, float(params.get("max_delay_ms", 2000.0)))
+    raw_delay_ms = validate_finite_float("delay_ms", params.get("delay_ms", 180.0))
+    if raw_delay_ms < 0.0:
+        raise ParameterValidationError(
+            f"delay_line delay_ms must be >= 0, got {raw_delay_ms}",
+            parameter="delay_ms",
+            value=raw_delay_ms,
+        )
+    raw_max_delay_ms = validate_finite_float(
+        "max_delay_ms", params.get("max_delay_ms", 2000.0)
+    )
+    if raw_max_delay_ms < 0.0:
+        raise ParameterValidationError(
+            f"delay_line max_delay_ms must be >= 0, got {raw_max_delay_ms}",
+            parameter="max_delay_ms",
+            value=raw_max_delay_ms,
+        )
+    delay_ms = float(min(raw_delay_ms, 2000.0))
+    feedback = float(
+        np.clip(
+            validate_finite_float("feedback", params.get("feedback", 0.35)), 0.0, 0.95
+        )
+    )
+    mix = float(
+        np.clip(validate_finite_float("mix", params.get("mix", 0.25)), 0.0, 1.0)
+    )
+    damping = float(
+        np.clip(validate_finite_float("damping", params.get("damping", 0.2)), 0.0, 0.95)
+    )
+    max_delay_ms = max(delay_ms + 10.0, raw_max_delay_ms)
+
+    if block_size == 0:
+        return np.zeros((2, 0), dtype=np.float32)
+    if delay_ms <= 0.0:
+        return audio.astype(np.float32)
 
     buf_len = max(64, round(max_delay_ms * 0.001 * float(sr)) + 2)
     state = _get_dsp_state(params, pos)
@@ -1660,22 +1900,48 @@ def _delay_line_processor(
         ring = np.zeros((2, buf_len), dtype=np.float64)
         state["ring"] = ring
         state["wp"] = 0
-        state["lp"] = np.zeros(2, dtype=np.float64)
+        state["lp_zi"] = np.zeros((2, 1), dtype=np.float64)
 
     wp = int(state["wp"])
-    lp = state["lp"]
+    lp_zi = state["lp_zi"]
     d_samps = max(1, min(buf_len - 1, round(delay_ms * 0.001 * float(sr))))
+
+    from scipy.signal import lfilter
+
+    b_lp = np.array([1.0 - damping], dtype=np.float64)
+    a_lp = np.array([1.0, -damping], dtype=np.float64)
+
     out = np.empty_like(audio)
-    for i in range(block_size):
+    offset = 0
+    while offset < block_size:
+        step = min(d_samps, block_size - offset)
         rp = (wp - d_samps) % buf_len
-        for ch in range(2):
-            delayed = float(ring[ch, rp])
-            lp[ch] = (1.0 - damping) * delayed + damping * float(lp[ch])
-            x = float(audio[ch, i])
-            ring[ch, wp] = x + feedback * float(lp[ch])
-            out[ch, i] = (1.0 - mix) * x + mix * delayed
-        wp = (wp + 1) % buf_len
+        if rp + step <= buf_len:
+            delayed = ring[:, rp : rp + step].copy()
+        else:
+            first = buf_len - rp
+            delayed = np.concatenate([ring[:, rp:], ring[:, : step - first]], axis=1)
+
+        if damping > 0.0:
+            lp_out, lp_zi = lfilter(b_lp, a_lp, delayed, axis=1, zi=lp_zi)
+        else:
+            lp_out = delayed
+
+        x_chunk = audio[:, offset : offset + step]
+        fb_write = x_chunk + feedback * lp_out
+        if wp + step <= buf_len:
+            ring[:, wp : wp + step] = fb_write
+        else:
+            first = buf_len - wp
+            ring[:, wp:] = fb_write[:, :first]
+            ring[:, : step - first] = fb_write[:, first:]
+
+        out[:, offset : offset + step] = (1.0 - mix) * x_chunk + mix * delayed
+        wp = (wp + step) % buf_len
+        offset += step
+
     state["wp"] = wp
+    state["lp_zi"] = lp_zi
     return out.astype(np.float32)
 
 
@@ -1929,6 +2195,41 @@ class AquanodeModularPatch:
             self.output_node = node_id
         return self
 
+    @classmethod
+    def list_processors(cls, *, audio_only: bool = False) -> tuple[str, ...]:
+        """Return registered modular processor names."""
+        return list_modular_processors(audio_only=audio_only)
+
+    @classmethod
+    def get_processor(cls, name: str) -> Callable[..., Any]:
+        """Look up a registered modular DSP processor callable by name."""
+        return get_modular_processor(name)
+
+    def add_processor_node(
+        self,
+        node_id: str,
+        processor_name: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        signal_kind: SignalKind | None = None,
+    ) -> AquanodeModularPatch:
+        """Add a built-in or registered modular DSP node by processor name."""
+        proc = get_modular_processor(processor_name)
+        key = str(processor_name).strip()
+        if signal_kind is None:
+            eff_kind: SignalKind = (
+                "cv" if key in ("cv_block", "gain_cv", "midi_to_cv") else "audio"
+            )
+        else:
+            eff_kind = signal_kind
+        return self.add_node(
+            node_id,
+            proc,
+            params=params,
+            signal_kind=eff_kind,
+            processor_name=key,
+        )
+
     def add_cv_block(
         self,
         node_id: str,
@@ -2054,12 +2355,22 @@ class AquanodeModularPatch:
         }
         # Per-render compiled CV block session: instantiate each cv_block once per process() call
         compiled_cv_blocks: dict[str, Any] = {}
+        precomputed_cv_blocks: dict[str, np.ndarray] = {}
         for nid in order:
             node = self._nodes[nid]
             if node.processor is _cv_block_node_processor:
                 block_data = node.params.get("block")
                 if isinstance(block_data, Mapping):
-                    compiled_cv_blocks[nid] = _deserialize_local_cv(block_data)
+                    blk = _deserialize_local_cv(block_data)
+                    compiled_cv_blocks[nid] = blk
+                    if isinstance(blk, (DXEnvelope, DXPitchEG, AnalogEG)):
+                        gs = node.params.get("gate_samples")
+                        precomputed_cv_blocks[nid] = blk.generate(
+                            total,
+                            gate_samples=int(gs) if gs is not None else None,
+                        )
+                    elif isinstance(blk, CurveCV):
+                        precomputed_cv_blocks[nid] = blk.generate(total)
 
         prev_block: dict[str, Any] = {}
         outputs: dict[str, Any] = {}
@@ -2073,96 +2384,137 @@ class AquanodeModularPatch:
                 outputs[nid] = []
 
         base_midi = list(midi_notes or ())
-        bs = self.block_size
-        pos = 0
-        while pos < total:
-            cur_bs = min(bs, total - pos)
-            end_pos = pos + cur_bs
-            cur_block: dict[str, Any] = {}
-            for nid in order:
-                node = self._nodes[nid]
-                inputs: dict[str, Any] = {}
-                for idx, cab in incoming[nid]:
-                    if idx in feedback_indices:
-                        raw_src = prev_block.get(cab.src_node)
-                        if raw_src is None:
-                            if cab.signal_kind == "audio":
-                                val: Any = np.zeros((2, cur_bs), dtype=np.float32)
-                            elif cab.signal_kind == "cv":
-                                val = np.zeros(cur_bs, dtype=np.float32)
-                            else:
-                                val = []
-                        elif cab.signal_kind in ("audio", "cv"):
-                            arr = np.asarray(raw_src, dtype=np.float32)
-                            if arr.ndim == 2 and arr.shape[1] != cur_bs:
-                                arr = (
-                                    arr[:, :cur_bs]
-                                    if arr.shape[1] > cur_bs
-                                    else np.pad(
-                                        arr, ((0, 0), (0, cur_bs - arr.shape[1]))
+        _SAMPLE_EXACT_PROCS = {
+            "osc_polyblep",
+            "svf_filter",
+            "vca",
+            "wavefolder",
+            "mixer_audio",
+            "pan_stereo",
+            "delay_line",
+            "midi_to_cv",
+            "cv_block",
+            "gain_cv",
+        }
+        can_single_pass = (not feedback_indices) and all(
+            (
+                self._nodes[nid].processor_name in _SAMPLE_EXACT_PROCS
+                or (
+                    self._nodes[nid].processor_name == "biquad_filter"
+                    and not any(cab.dst_port == "cutoff" for _, cab in incoming[nid])
+                )
+            )
+            for nid in order
+        )
+        bs = total if can_single_pass else self.block_size
+        render_state: dict[int, dict[str, Any]] = {}
+        token = _ACTIVE_RENDER_DSP_STATE.set(render_state)
+        try:
+            pos = 0
+            while pos < total:
+                cur_bs = min(bs, total - pos)
+                end_pos = pos + cur_bs
+                cur_block: dict[str, Any] = {}
+                for nid in order:
+                    node = self._nodes[nid]
+                    inputs: dict[str, Any] = {}
+                    for idx, cab in incoming[nid]:
+                        if idx in feedback_indices:
+                            raw_src = prev_block.get(cab.src_node)
+                            if raw_src is None:
+                                if cab.signal_kind == "audio":
+                                    val: Any = np.zeros((2, cur_bs), dtype=np.float32)
+                                elif cab.signal_kind == "cv":
+                                    val = np.zeros(cur_bs, dtype=np.float32)
+                                else:
+                                    val = []
+                            elif cab.signal_kind in ("audio", "cv"):
+                                arr = np.asarray(raw_src, dtype=np.float32)
+                                if arr.ndim == 2 and arr.shape[1] != cur_bs:
+                                    arr = (
+                                        arr[:, :cur_bs]
+                                        if arr.shape[1] > cur_bs
+                                        else np.pad(
+                                            arr, ((0, 0), (0, cur_bs - arr.shape[1]))
+                                        )
                                     )
+                                elif arr.ndim == 1 and arr.size != cur_bs:
+                                    arr = (
+                                        arr[:cur_bs]
+                                        if arr.size > cur_bs
+                                        else np.pad(arr, (0, cur_bs - arr.size))
+                                    )
+                                val = stabilizers[idx].process(
+                                    arr * np.float32(cab.gain)
                                 )
-                            elif arr.ndim == 1 and arr.size != cur_bs:
-                                arr = (
-                                    arr[:cur_bs]
-                                    if arr.size > cur_bs
-                                    else np.pad(arr, (0, cur_bs - arr.size))
-                                )
-                            val = stabilizers[idx].process(arr * np.float32(cab.gain))
+                            else:
+                                val = list(raw_src)
                         else:
-                            val = list(raw_src)
-                    else:
-                        raw_src = cur_block.get(cab.src_node)
-                        if cab.signal_kind in ("audio", "cv") and raw_src is not None:
-                            val = np.asarray(raw_src, dtype=np.float32) * np.float32(
-                                cab.gain
+                            raw_src = cur_block.get(cab.src_node)
+                            if (
+                                cab.signal_kind in ("audio", "cv")
+                                and raw_src is not None
+                            ):
+                                val = np.asarray(
+                                    raw_src, dtype=np.float32
+                                ) * np.float32(cab.gain)
+                            else:
+                                val = raw_src
+
+                        if cab.dst_port in inputs and cab.signal_kind in (
+                            "audio",
+                            "cv",
+                        ):
+                            inputs[cab.dst_port] = inputs[cab.dst_port] + val
+                        elif cab.dst_port in inputs and cab.signal_kind == "midi":
+                            inputs[cab.dst_port] = list(inputs[cab.dst_port]) + list(
+                                val or ()
                             )
                         else:
-                            val = raw_src
+                            inputs[cab.dst_port] = val
 
-                    if cab.dst_port in inputs and cab.signal_kind in ("audio", "cv"):
-                        inputs[cab.dst_port] = inputs[cab.dst_port] + val
-                    elif cab.dst_port in inputs and cab.signal_kind == "midi":
-                        inputs[cab.dst_port] = list(inputs[cab.dst_port]) + list(
-                            val or ()
-                        )
+                    if node.signal_kind == "midi" and "in" not in inputs:
+                        inputs["in"] = base_midi
+
+                    precomp = precomputed_cv_blocks.get(nid)
+                    if precomp is not None:
+                        res: Any = precomp[pos:end_pos]
                     else:
-                        inputs[cab.dst_port] = val
-
-                if node.signal_kind == "midi" and "in" not in inputs:
-                    inputs["in"] = base_midi
-
-                compiled_blk = compiled_cv_blocks.get(nid)
-                if compiled_blk is not None:
-                    res = _eval_cv_block_instance(compiled_blk, inputs, cur_bs, pos)
-                else:
-                    res = node.processor(
-                        inputs,
-                        cur_bs,
-                        pos,
-                        self.sample_rate,
-                        node.params,
-                    )
-                if node.signal_kind == "audio":
-                    arr = _ensure_finite_f32(res)
-                    if arr.ndim == 1:
-                        arr = np.vstack([arr, arr])
-                    blk_view = arr[:, :cur_bs]
-                    outputs[nid][:, pos:end_pos] = blk_view
-                    cur_block[nid] = outputs[nid][:, pos:end_pos]
-                elif node.signal_kind == "cv":
-                    arr = _ensure_finite_f32(
-                        np.asarray(res, dtype=np.float32).reshape(-1)
-                    )
-                    blk_view = arr[:cur_bs]
-                    outputs[nid][pos:end_pos] = blk_view
-                    cur_block[nid] = outputs[nid][pos:end_pos]
-                else:
-                    cur_block[nid] = list(res) if res is not None else []
-                    if pos == 0:
-                        outputs[nid] = list(cur_block[nid])
-            prev_block = cur_block
-            pos = end_pos
+                        compiled_blk = compiled_cv_blocks.get(nid)
+                        if compiled_blk is not None:
+                            res = _eval_cv_block_instance(
+                                compiled_blk, inputs, cur_bs, pos
+                            )
+                        else:
+                            res = node.processor(
+                                inputs,
+                                cur_bs,
+                                pos,
+                                self.sample_rate,
+                                node.params,
+                            )
+                    if node.signal_kind == "audio":
+                        arr = _ensure_finite_f32(res)
+                        if arr.ndim == 1:
+                            arr = np.vstack([arr, arr])
+                        blk_view = arr[:, :cur_bs]
+                        outputs[nid][:, pos:end_pos] = blk_view
+                        cur_block[nid] = outputs[nid][:, pos:end_pos]
+                    elif node.signal_kind == "cv":
+                        arr = _ensure_finite_f32(
+                            np.asarray(res, dtype=np.float32).reshape(-1)
+                        )
+                        blk_view = arr[:cur_bs]
+                        outputs[nid][pos:end_pos] = blk_view
+                        cur_block[nid] = outputs[nid][pos:end_pos]
+                    else:
+                        cur_block[nid] = list(res) if res is not None else []
+                        if pos == 0:
+                            outputs[nid] = list(cur_block[nid])
+                prev_block = cur_block
+                pos = end_pos
+        finally:
+            _ACTIVE_RENDER_DSP_STATE.reset(token)
 
         return outputs
 
@@ -2189,6 +2541,25 @@ class AquanodeModularPatch:
         if peak > ceiling:
             raw = (np.tanh(raw / float(ceiling)) * float(ceiling)).astype(np.float32)
         return AudioBuffer(raw, sample_rate=self.sample_rate)
+
+    def _shallow_clone(self) -> AquanodeModularPatch:
+        """Fast shallow copy of node param dicts for per-voice rendering (no deep copy of cables/nested CV dicts)."""
+        cloned = AquanodeModularPatch(
+            name=self.name,
+            block_size=self.block_size,
+            sample_rate=self.sample_rate,
+            output_node=self.output_node,
+        )
+        for nid, node in self._nodes.items():
+            cloned._nodes[nid] = ModularNode(
+                node_id=node.node_id,
+                processor=node.processor,
+                params=dict(node.params),
+                signal_kind=node.signal_kind,
+                processor_name=node.processor_name,
+            )
+        cloned._cables = list(self._cables)
+        return cloned
 
     def clone(self) -> AquanodeModularPatch:
         """Return an independent copy of this patch."""
@@ -2268,33 +2639,98 @@ class AquanodeModularPatch:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> AquanodeModularPatch:
         """Reconstruct an :class:`AquanodeModularPatch` from a serialized dictionary."""
+        if not isinstance(data, Mapping):
+            raise TypeValidationError(
+                f"AquanodeModularPatch.from_dict expects a mapping, got {type(data).__name__}",
+                parameter="data",
+                expected_type="Mapping",
+                actual_type=type(data).__name__,
+            )
+        try:
+            block_size = int(data.get("block_size", 256))
+            sample_rate = int(data.get("sample_rate", SAMPLE_RATE))
+        except (TypeError, ValueError) as exc:
+            raise ParameterValidationError(
+                f"Invalid AquanodeModularPatch header fields: {exc}"
+            ) from exc
+        raw_out = data.get("output_node")
+        if raw_out is not None and not isinstance(raw_out, str):
+            raise TypeValidationError(
+                f"AquanodeModularPatch output_node must be a string or None, got {type(raw_out).__name__}",
+                parameter="output_node",
+            )
         patch = cls(
             name=str(data.get("name", "aquanode_patch")),
-            block_size=int(data.get("block_size", 256)),
-            sample_rate=int(data.get("sample_rate", SAMPLE_RATE)),
-            output_node=data.get("output_node"),
+            block_size=block_size,
+            sample_rate=sample_rate,
+            output_node=raw_out,
         )
-        for nd in data.get("nodes", ()):
+        raw_nodes = data.get("nodes", ())
+        if not isinstance(raw_nodes, Sequence) or isinstance(raw_nodes, (str, bytes)):
+            raise TypeValidationError(
+                f"AquanodeModularPatch 'nodes' must be a sequence, got {type(raw_nodes).__name__}",
+                parameter="nodes",
+            )
+        for idx, nd in enumerate(raw_nodes):
+            if not isinstance(nd, Mapping):
+                raise TypeValidationError(
+                    f"AquanodeModularPatch node entry at index {idx} must be a mapping, got {type(nd).__name__}",
+                    parameter="nodes",
+                )
+            if "node_id" not in nd or not isinstance(nd["node_id"], str):
+                raise ParameterValidationError(
+                    f"AquanodeModularPatch node entry at index {idx} is missing a valid string 'node_id'.",
+                    parameter="nodes",
+                )
             proc_name = str(nd.get("processor_name", "")).strip()
             if proc_name not in _MODULAR_PROCESSOR_REGISTRY:
                 raise ParameterValidationError(
-                    f"Unknown AquanodeModularPatch processor '{proc_name}'."
+                    f"Unknown AquanodeModularPatch processor '{proc_name}'.",
+                    parameter="processor_name",
+                    value=proc_name,
+                )
+            raw_params = nd.get("params")
+            if raw_params is None:
+                node_params: dict[str, Any] = {}
+            elif isinstance(raw_params, Mapping):
+                node_params = dict(raw_params)
+            else:
+                raise TypeValidationError(
+                    f"AquanodeModularPatch node '{nd['node_id']}' params must be a mapping, got {type(raw_params).__name__}",
+                    parameter="params",
                 )
             patch.add_node(
-                str(nd["node_id"]),
+                nd["node_id"],
                 _MODULAR_PROCESSOR_REGISTRY[proc_name],
-                params=dict(nd.get("params") or {}),
+                params=node_params,
                 signal_kind=nd.get("signal_kind", "audio"),
                 processor_name=proc_name,
             )
-        for cab in data.get("cables", ()):
+        raw_cables = data.get("cables", ())
+        if not isinstance(raw_cables, Sequence) or isinstance(raw_cables, (str, bytes)):
+            raise TypeValidationError(
+                f"AquanodeModularPatch 'cables' must be a sequence, got {type(raw_cables).__name__}",
+                parameter="cables",
+            )
+        for idx, cab in enumerate(raw_cables):
+            if not isinstance(cab, Mapping):
+                raise TypeValidationError(
+                    f"AquanodeModularPatch cable entry at index {idx} must be a mapping, got {type(cab).__name__}",
+                    parameter="cables",
+                )
+            if "src_node" not in cab or "dst_node" not in cab:
+                raise ParameterValidationError(
+                    f"AquanodeModularPatch cable entry at index {idx} must include 'src_node' and 'dst_node'.",
+                    parameter="cables",
+                )
+            gain_val = validate_finite_float("gain", cab.get("gain", 1.0))
             patch.connect(
                 str(cab["src_node"]),
                 str(cab["dst_node"]),
                 src_port=str(cab.get("src_port", "out")),
                 dst_port=str(cab.get("dst_port", "in")),
                 signal_kind=cab.get("signal_kind"),
-                gain=float(cab.get("gain", 1.0)),
+                gain=gain_val,
             )
         return patch
 
@@ -2431,6 +2867,7 @@ class AquanodeModularPatchModulator:
 
 
 __all__ = [
+    "MODULAR_AUDIO_PROCESSORS",
     "AnalogEG",
     "AquanodeModularPatch",
     "AquanodeModularPatchModulator",
@@ -2448,5 +2885,7 @@ __all__ = [
     "SlewLimiter",
     "StateMorph",
     "StateMorphModulator",
+    "get_modular_processor",
+    "list_modular_processors",
     "register_modular_processor",
 ]

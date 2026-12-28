@@ -313,6 +313,9 @@ def test_catalog_counts_and_roadmap_consistency() -> None:
 def test_ffmpeg_opt_in_default_and_no_package_manager_strings() -> None:
     """FFmpeg fallback must default to keyword-only allow_ffmpeg=False with no apt/brew strings."""
     from vibewhl.assembly.presets import build_instrument_from_preset
+    from vibewhl.assembly.session import Session
+    from vibewhl.core.delivery import roundtrip_lossy_codec
+    from vibewhl.fx.control_room import apply_control_room_dsp
     from vibewhl.instruments.sfz import SFZInstrument
 
     for fn, label in (
@@ -321,6 +324,9 @@ def test_ffmpeg_opt_in_default_and_no_package_manager_strings() -> None:
         (AudioBuffer.load_wav, "AudioBuffer.load_wav"),
         (SFZInstrument.from_preset, "SFZInstrument.from_preset"),
         (build_instrument_from_preset, "build_instrument_from_preset"),
+        (roundtrip_lossy_codec, "roundtrip_lossy_codec"),
+        (apply_control_room_dsp, "apply_control_room_dsp"),
+        (Session.monitor, "Session.monitor"),
     ):
         sig = inspect.signature(fn)
         assert "allow_ffmpeg" in sig.parameters, (

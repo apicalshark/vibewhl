@@ -6,6 +6,7 @@ import contextlib
 import inspect
 import io
 import json
+import math
 import os
 import platform
 import re
@@ -3914,6 +3915,12 @@ def analyze(
             help="Optional SVG output path for a zero-dependency loudness curve plot.",
         ),
     ] = None,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "-f", "--force", help="Overwrite existing plot output files if present."
+        ),
+    ] = False,
 ) -> None:
     """Run deterministic AudioAnalyzer metering on a WAV file."""
     from vibewhl.core.analysis import (
@@ -3961,6 +3968,25 @@ def analyze(
         raise AssetNotFoundError(
             f"Reference file not found: {reference}", path=str(reference)
         )
+
+    for _plot_path, _allowed_exts, _plot_kind in (
+        (plot_spectrogram, (".png",), "spectrogram"),
+        (plot_waveform, (".png", ".svg"), "waveform"),
+        (plot_loudness, (".svg",), "loudness"),
+    ):
+        if _plot_path is None:
+            continue
+        _ext = _plot_path.suffix.lower()
+        if _ext and _ext not in _allowed_exts:
+            raise CLIInvalidArgumentError(
+                f"Plot output '{_plot_path}' has unsupported extension '{_ext}' for {_plot_kind}.",
+                hint=f"Use one of: {', '.join(_allowed_exts)}.",
+                valid_values=list(_allowed_exts),
+            )
+        if _plot_path.exists() and not force:
+            raise FileExistsError(
+                f"Plot output file already exists: {_plot_path}. Pass --force to overwrite."
+            )
 
     with _suppress_native_stderr(use_json):
         report = analyze_audio(wav_path, include_pitch=pitch)
@@ -4634,6 +4660,16 @@ def relink_cmd(
         typer.echo(f"  [missing] {item['original_path']}")
 
 
+def _validate_readable_audio_file(path: Path) -> None:
+    """Verify ``path`` exists and has a valid readable audio header."""
+    if not path.is_file():
+        raise AssetNotFoundError(f"Audio file not found: {path}", path=str(path))
+    from vibewhl.core.stream import AudioStreamReader
+
+    with AudioStreamReader(path):
+        pass
+
+
 @app.command(name="separate-stems")
 def separate_stems_cmd(
     ctx: typer.Context,
@@ -4686,12 +4722,15 @@ def separate_stems_cmd(
         )
     # Validate backend early before reading/writing files.
     get_stem_backend(backend)
+    _validate_readable_audio_file(audio_path)
     planned_stems = {s: str(out_dir / f"{s}.wav") for s in STEM_MODES[mode]}
-    if dry_run:
-        if not audio_path.is_file():
-            raise AssetNotFoundError(
-                f"Audio file not found: {audio_path}", path=str(audio_path)
+    if not force:
+        existing = [Path(p) for p in planned_stems.values() if Path(p).exists()]
+        if existing:
+            raise FileExistsError(
+                f"Output stem file already exists: {existing[0]}. Pass --force to overwrite."
             )
+    if dry_run:
         payload: dict[str, Any] = {
             "dry_run": True,
             "input": str(audio_path),
@@ -4707,13 +4746,6 @@ def separate_stems_cmd(
             f"[dry-run] Would separate {len(planned_stems)} stems ({mode}, backend={backend}) into {out_dir}"
         )
         return
-
-    if not force:
-        existing = [Path(p) for p in planned_stems.values() if Path(p).exists()]
-        if existing:
-            raise FileExistsError(
-                f"Output stem file already exists: {existing[0]}. Pass --force to overwrite."
-            )
 
     with _suppress_native_stderr(use_json):
         buf = AudioBuffer.load_wav(audio_path)
@@ -4790,12 +4822,23 @@ def replace_drums_cmd(
     from vibewhl.instruments.drum_synth import DrumSynth
 
     use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
+    if not math.isfinite(float(bpm)) or float(bpm) <= 0.0:
+        raise CLIInvalidArgumentError(
+            f"BPM must be finite and > 0, got {bpm}.",
+            hint="Pass a positive --bpm value such as 120.0.",
+        )
+    if not math.isfinite(float(dry_wet)) or not (0.0 <= float(dry_wet) <= 1.0):
+        raise CLIInvalidArgumentError(
+            f"dry_wet must be finite and in [0.0, 1.0], got {dry_wet}.",
+            hint="Pass a --dry-wet value between 0.0 and 1.0.",
+        )
+    _validate_readable_audio_file(audio_path)
+    inst = DrumSynth(name=kit)
+    if out_path.exists() and not force:
+        raise FileExistsError(
+            f"Output file already exists: {out_path}. Pass --force to overwrite."
+        )
     if dry_run:
-        if not audio_path.is_file():
-            raise AssetNotFoundError(
-                f"Audio file not found: {audio_path}", path=str(audio_path)
-            )
-        DrumSynth(name=kit)
         dry_payload: dict[str, Any] = {
             "dry_run": True,
             "input": str(audio_path),
@@ -4814,14 +4857,8 @@ def replace_drums_cmd(
         )
         return
 
-    if out_path.exists() and not force:
-        raise FileExistsError(
-            f"Output file already exists: {out_path}. Pass --force to overwrite."
-        )
-
     with _suppress_native_stderr(use_json):
         buf = AudioBuffer.load_wav(audio_path)
-    inst = DrumSynth(name=kit)
     res = replace_drums(
         buf,
         inst,
@@ -4895,12 +4932,12 @@ def extract_groove_cmd(
 ) -> None:
     """Extract a reusable GrooveTemplate from an audio drum loop or MIDI file."""
     use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
-    if bpm <= 0:
+    if not math.isfinite(float(bpm)) or float(bpm) <= 0.0:
         raise CLIInvalidArgumentError(
             f"BPM must be positive, got {bpm}.",
             hint="Pass a positive --bpm value such as 120.0.",
         )
-    if grid_beats <= 0:
+    if not math.isfinite(float(grid_beats)) or float(grid_beats) <= 0.0:
         raise CLIInvalidArgumentError(
             f"grid_beats must be positive, got {grid_beats}.",
             hint="Pass a positive --grid-beats value such as 0.25.",
@@ -4908,6 +4945,12 @@ def extract_groove_cmd(
     if not source_path.is_file():
         raise AssetNotFoundError(
             f"Source file not found: {source_path}", path=str(source_path)
+        )
+    if source_path.suffix.lower() not in (".mid", ".midi"):
+        _validate_readable_audio_file(source_path)
+    if out_path is not None and out_path.exists() and not force:
+        raise FileExistsError(
+            f"Output file already exists: {out_path}. Pass --force to overwrite."
         )
     groove_name = name or source_path.stem
     if dry_run:
@@ -4927,11 +4970,6 @@ def extract_groove_cmd(
             f"[dry-run] Would extract groove '{groove_name}' from {source_path} -> {out_path or 'stdout'}"
         )
         return
-
-    if out_path is not None and out_path.exists() and not force:
-        raise FileExistsError(
-            f"Output file already exists: {out_path}. Pass --force to overwrite."
-        )
 
     from vibewhl.theory.events import NoteEvent
     from vibewhl.theory.groove import extract_groove
@@ -5039,10 +5077,20 @@ def warp_cmd(
     )
 
     use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
-    if source_bpm <= 0 or target_bpm <= 0:
+    if (
+        not math.isfinite(float(source_bpm))
+        or float(source_bpm) <= 0.0
+        or not math.isfinite(float(target_bpm))
+        or float(target_bpm) <= 0.0
+    ):
         raise CLIInvalidArgumentError(
             f"source_bpm and target_bpm must be positive (got {source_bpm}, {target_bpm}).",
             hint="Pass positive BPM values such as --source-bpm 120 --target-bpm 128.",
+        )
+    if not math.isfinite(float(pitch_semitones)):
+        raise CLIInvalidArgumentError(
+            f"pitch_semitones must be finite, got {pitch_semitones}.",
+            hint="Pass a finite --pitch-semitones value.",
         )
     try:
         warp_mode = validate_warp_mode(mode)
@@ -5052,9 +5100,10 @@ def warp_cmd(
             hint="Choose one of the valid warp modes.",
             valid_values=list(VALID_WARP_MODES),
         ) from exc
-    if not audio_path.is_file():
-        raise AssetNotFoundError(
-            f"Audio file not found: {audio_path}", path=str(audio_path)
+    _validate_readable_audio_file(audio_path)
+    if out_path.exists() and not force:
+        raise FileExistsError(
+            f"Output file already exists: {out_path}. Pass --force to overwrite."
         )
     rate = float(target_bpm) / float(source_bpm)
     if dry_run:
@@ -5076,11 +5125,6 @@ def warp_cmd(
             f"[dry-run] Would warp {audio_path} ({source_bpm} -> {target_bpm} BPM, mode={warp_mode}) -> {out_path}"
         )
         return
-
-    if out_path.exists() and not force:
-        raise FileExistsError(
-            f"Output file already exists: {out_path}. Pass --force to overwrite."
-        )
 
     from vibewhl.core.buffer import AudioBuffer
 
@@ -5145,13 +5189,19 @@ def reverse_engineer_cmd(
 ) -> None:
     """Analyze reference timbre/stereo metrics or reverse-engineer a stem mix graph."""
     use_json = _enable_json_if_requested(ctx, json_out, compact=compact)
-    if not audio_path.is_file():
-        raise AssetNotFoundError(
-            f"Audio file not found: {audio_path}", path=str(audio_path)
-        )
-    if stems_dir is not None and not stems_dir.is_dir():
-        raise AssetNotFoundError(
-            f"Stems directory not found: {stems_dir}", path=str(stems_dir)
+    _validate_readable_audio_file(audio_path)
+    if stems_dir is not None:
+        if not stems_dir.is_dir():
+            raise AssetNotFoundError(
+                f"Stems directory not found: {stems_dir}", path=str(stems_dir)
+            )
+        if not list(stems_dir.glob("*.wav")):
+            raise AssetNotFoundError(
+                f"No .wav stem files found in {stems_dir}", path=str(stems_dir)
+            )
+    if out_path is not None and out_path.exists() and not force:
+        raise FileExistsError(
+            f"Output file already exists: {out_path}. Pass --force to overwrite."
         )
     if dry_run:
         dry_payload: dict[str, Any] = {
@@ -5169,11 +5219,6 @@ def reverse_engineer_cmd(
             f"[dry-run] Would reverse-engineer {audio_path} ({dry_payload['mode']})"
         )
         return
-
-    if out_path is not None and out_path.exists() and not force:
-        raise FileExistsError(
-            f"Output file already exists: {out_path}. Pass --force to overwrite."
-        )
 
     from vibewhl.core.buffer import AudioBuffer
     from vibewhl.core.reverse_engineer import (

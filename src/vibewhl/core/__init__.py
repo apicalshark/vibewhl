@@ -230,6 +230,7 @@ if TYPE_CHECKING:
         estimate_pitch_key_tempo,
     )
     from vibewhl.core.aquanode_modular import (
+        MODULAR_AUDIO_PROCESSORS,
         AnalogEG,
         AquanodeModularPatch,
         CurveCV,
@@ -245,6 +246,8 @@ if TYPE_CHECKING:
         SkewLFO,
         SlewLimiter,
         StateMorph,
+        get_modular_processor,
+        list_modular_processors,
     )
     from vibewhl.core.articulation import (
         ArticulationMap,
@@ -1022,8 +1025,11 @@ _LAZY_IMPORTS: dict[str, str] = {
     "MidiBloom": "vibewhl.core.midi_fx",
     "MidiRain": "vibewhl.core.midi_fx",
     "MidiStamp": "vibewhl.core.midi_fx",
+    "MODULAR_AUDIO_PROCESSORS": "vibewhl.core.aquanode_modular",
     "ModularCable": "vibewhl.core.aquanode_modular",
     "ModularNode": "vibewhl.core.aquanode_modular",
+    "get_modular_processor": "vibewhl.core.aquanode_modular",
+    "list_modular_processors": "vibewhl.core.aquanode_modular",
     "NoteRandom": "vibewhl.core.midi_fx",
     "PitchQuantizer": "vibewhl.core.aquanode_modular",
     "RandomSweep": "vibewhl.core.aquanode_modular",
@@ -1228,6 +1234,7 @@ __all__ = [
     "LOSSY_PREVIEW_CODECS",
     "MANIFEST_FILENAME",
     "MAX_AUTO_TAIL_SEC",
+    "MODULAR_AUDIO_PROCESSORS",
     "SAMPLE_RATE",
     "SILENCE_FLUSH_THRESHOLD",
     "T0X1C_CHORD_TYPES",
@@ -1562,6 +1569,7 @@ __all__ = [
     "gcc_phat_align",
     "generate_log_sine_sweep",
     "get_active_asset_resolver",
+    "get_modular_processor",
     "get_stem_backend",
     "has_wildcards",
     "import_abc",
@@ -1576,6 +1584,7 @@ __all__ = [
     "istft_stereo_f32",
     "istft_stereo_zp_f32",
     "karplus_strong_waveguide",
+    "list_modular_processors",
     "load_asset_manifest",
     "load_preset",
     "looks_like_filesystem_path",

@@ -305,6 +305,8 @@ class _SessionMonitorMixin(_SessionMixinHost):
     def monitor(
         self,
         buf: Any = None,
+        *,
+        allow_ffmpeg: bool = False,
         **render_kwargs: Any,
     ) -> AudioBuffer:
         """Audition a rendered mix (or multichannel spatial buffer) through the non-printing Control Room bus."""
@@ -366,6 +368,7 @@ class _SessionMonitorMixin(_SessionMixinHost):
             codec_preview=cfg.codec_preview,
             codec_bitrate=cfg.codec_bitrate,
             codec_artifacts_only=cfg.codec_artifacts_only,
+            allow_ffmpeg=allow_ffmpeg,
         )
 
     # ------------------------------------------------------------------

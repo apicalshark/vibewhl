@@ -18,7 +18,7 @@ from typing import Any
 import numpy as np
 from scipy import signal as sp_signal
 
-from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.buffer import AudioBuffer, validate_audio_buffer
 from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.pitch_map import AudioPitchMap, PitchNote
 from vibewhl.core.playlist import AudioClip, _seconds_to_beats
@@ -278,6 +278,8 @@ def align_audio_warp_markers(
     scaled linearly by ``timing_tightness`` (``0.0`` = identity, ``1.0`` = full
     alignment to the guide).
     """
+    validate_audio_buffer(guide, parameter="guide")
+    validate_audio_buffer(target, parameter="target")
     if not math.isfinite(max_shift_ms) or max_shift_ms <= 0.0:
         raise ParameterValidationError(
             f"max_shift_ms must be finite and > 0, got {max_shift_ms}"
@@ -420,9 +422,23 @@ def align_audio_pitch_map(
 
     Returns ``(aligned_pitch_map, num_notes_aligned, mean_abs_pitch_shift_st)``.
     """
+    validate_audio_buffer(guide, parameter="guide")
+    validate_audio_buffer(target, parameter="target")
     if not math.isfinite(pitch_tightness) or not (0.0 <= pitch_tightness <= 1.0):
         raise ParameterValidationError(
             f"pitch_tightness must be in [0.0, 1.0], got {pitch_tightness}"
+        )
+    if not math.isfinite(fmin_hz) or fmin_hz <= 0.0:
+        raise ParameterValidationError(
+            f"fmin_hz must be finite and > 0, got {fmin_hz}",
+            parameter="fmin_hz",
+            value=fmin_hz,
+        )
+    if not math.isfinite(fmax_hz) or fmax_hz <= fmin_hz:
+        raise ParameterValidationError(
+            f"fmax_hz must be finite and > fmin_hz ({fmin_hz}), got {fmax_hz}",
+            parameter="fmax_hz",
+            value=fmax_hz,
         )
 
     guide_map = AudioPitchMap.analyze(guide, fmin_hz=fmin_hz, fmax_hz=fmax_hz)
@@ -509,8 +525,24 @@ def align_clip_to_guide(
     alongside an :class:`AlignmentReport`. The input ``target`` clip is never
     mutated.
     """
+    if not math.isfinite(pitch_tightness) or not (0.0 <= pitch_tightness <= 1.0):
+        raise ParameterValidationError(
+            f"pitch_tightness must be in [0.0, 1.0], got {pitch_tightness}",
+            parameter="pitch_tightness",
+            value=pitch_tightness,
+        )
+    if start_beat is not None and (
+        not math.isfinite(float(start_beat)) or float(start_beat) < 0.0
+    ):
+        raise ParameterValidationError(
+            f"start_beat must be finite and >= 0, got {start_beat}",
+            parameter="start_beat",
+            value=start_beat,
+        )
     guide_buf = _resolve_alignment_buffer(guide, "guide")
     target_buf = _resolve_alignment_buffer(target, "target")
+    validate_audio_buffer(guide_buf, parameter="guide")
+    validate_audio_buffer(target_buf, parameter="target")
 
     markers, base_report = align_audio_warp_markers(
         guide_buf,

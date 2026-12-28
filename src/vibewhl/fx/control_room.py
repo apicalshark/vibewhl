@@ -341,6 +341,7 @@ def apply_control_room_dsp(
     codec_preview: str | None = None,
     codec_bitrate: str | int = "128k",
     codec_artifacts_only: bool = False,
+    allow_ffmpeg: bool = False,
 ) -> AudioBuffer:
     """Run the full non-printing Control Room monitoring DSP chain on ``buf``."""
     cur = buf
@@ -355,7 +356,9 @@ def apply_control_room_dsp(
     if codec_preview is not None:
         from vibewhl.core.delivery import roundtrip_lossy_codec
 
-        report = roundtrip_lossy_codec(cur, codec_preview, bitrate=codec_bitrate)
+        report = roundtrip_lossy_codec(
+            cur, codec_preview, bitrate=codec_bitrate, allow_ffmpeg=allow_ffmpeg
+        )
         cur = report.artifact_delta if codec_artifacts_only else report.decoded
     if speaker_profile != "nearfield":
         cur = apply_speaker_profile(cur, speaker_profile)

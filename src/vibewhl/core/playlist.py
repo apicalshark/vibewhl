@@ -3241,21 +3241,84 @@ class Playlist:
                 f"Playlist.add_session_player expects a SessionPlayer with generate(), "
                 f"got {type(player).__name__}"
             )
+        sb = float(start_beat)
+        if not math.isfinite(sb) or sb < 0.0:
+            raise ParameterValidationError(
+                f"start_beat must be finite and >= 0, got {start_beat}",
+                parameter="start_beat",
+                value=start_beat,
+            )
+        if duration_beats is not None and (
+            not math.isfinite(float(duration_beats)) or float(duration_beats) <= 0.0
+        ):
+            raise ParameterValidationError(
+                f"duration_beats must be finite and > 0, got {duration_beats}",
+                parameter="duration_beats",
+                value=duration_beats,
+            )
         ctx = context
         if ctx is None:
+            ctx_total = (
+                sb + float(duration_beats) if duration_beats is not None else None
+            )
             ctx = ArrangementContext.from_playlist(
                 self,
                 tempo_bpm=float(tempo_bpm),
                 beats_per_bar=float(beats_per_bar),
-                total_beats=duration_beats,
+                total_beats=ctx_total,
                 groove_swing=float(groove_swing),
                 key_root=int(key_root),
                 scale_intervals=tuple(int(i) for i in scale_intervals),
             )
-        pattern = player.generate(ctx, start_beat=0.0, duration_beats=duration_beats)
+        pattern = player.generate(ctx, start_beat=sb, duration_beats=duration_beats)
+        if sb > 0.0:
+            # Shift generated pattern events back to clip-relative beat 0 so PatternClip
+            # places them at `start_beat` without double-offsetting while preserving
+            # harmonic/section lookups performed at `start_beat`.
+            shifted_notes = [
+                n.model_copy(
+                    deep=True, update={"start_beat": max(0.0, n.start_beat - sb)}
+                )
+                for n in pattern.notes
+            ]
+            shifted_tracks = {
+                k: [
+                    n.model_copy(
+                        deep=True, update={"start_beat": max(0.0, n.start_beat - sb)}
+                    )
+                    for n in v
+                ]
+                for k, v in pattern.tracks.items()
+            }
+            shifted_cc = [
+                e.model_copy(deep=True, update={"beat": max(0.0, e.beat - sb)})
+                for e in pattern.cc_events
+            ]
+            shifted_bends = [
+                pb.model_copy(deep=True, update={"beat": max(0.0, pb.beat - sb)})
+                for pb in pattern.pitch_bends
+            ]
+            shifted_at = [
+                at.model_copy(deep=True, update={"beat": max(0.0, at.beat - sb)})
+                for at in pattern.aftertouch_events
+            ]
+            shifted_poly = [
+                pt.model_copy(deep=True, update={"beat": max(0.0, pt.beat - sb)})
+                for pt in pattern.polytouch_events
+            ]
+            pattern = Pattern(
+                notes=shifted_notes,
+                name=pattern.name,
+                cc_events=shifted_cc,
+                pitch_bends=shifted_bends,
+                aftertouch_events=shifted_at,
+                polytouch_events=shifted_poly,
+                length_beats=pattern.length_beats,
+                tracks=shifted_tracks,
+            )
         clip = PatternClip(
             pattern=pattern,
-            start_beat=float(start_beat),
+            start_beat=sb,
             track_lane=name,
         )
         if replace_existing:

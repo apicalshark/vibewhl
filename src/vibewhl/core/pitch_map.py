@@ -17,8 +17,17 @@ from typing import Any, Literal
 import numpy as np
 from scipy import fft as sp_fft
 
-from vibewhl.core.buffer import CHANNELS, SAMPLE_RATE, AudioBuffer
-from vibewhl.core.errors import LookupValidationError, ParameterValidationError
+from vibewhl.core.buffer import (
+    CHANNELS,
+    SAMPLE_RATE,
+    AudioBuffer,
+    validate_audio_buffer,
+)
+from vibewhl.core.errors import (
+    LookupValidationError,
+    ParameterValidationError,
+    TypeValidationError,
+)
 from vibewhl.core.timeline import NoteEvent, NoteExpression, Timeline
 
 
@@ -49,6 +58,30 @@ class PitchNote:
             raise ParameterValidationError(
                 f"PitchNote.end_sec ({self.end_sec}) must be > start_sec ({self.start_sec})"
             )
+        if not math.isfinite(self.detected_midi) or not (
+            0.0 <= self.detected_midi <= 127.0
+        ):
+            raise ParameterValidationError(
+                f"PitchNote.detected_midi must be finite and in [0, 127], got {self.detected_midi}",
+                parameter="detected_midi",
+                value=self.detected_midi,
+                valid_range="0..127",
+            )
+        for _fname, _fval in (
+            ("pitch_shift_semitones", self.pitch_shift_semitones),
+            ("drift_scale", self.drift_scale),
+            ("vibrato_depth", self.vibrato_depth),
+            ("formant_shift_semitones", self.formant_shift_semitones),
+            ("gain_db", self.gain_db),
+            ("time_offset_sec", self.time_offset_sec),
+            ("confidence", self.confidence),
+        ):
+            if not math.isfinite(_fval):
+                raise ParameterValidationError(
+                    f"PitchNote.{_fname} must be finite, got {_fval}",
+                    parameter=_fname,
+                    value=_fval,
+                )
         if not math.isfinite(self.duration_scale) or self.duration_scale <= 0.0:
             raise ParameterValidationError(
                 f"PitchNote.duration_scale must be > 0, got {self.duration_scale}"
@@ -81,21 +114,30 @@ class PitchNote:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PitchNote:
-        return cls(
-            start_sec=float(data["start_sec"]),
-            end_sec=float(data["end_sec"]),
-            detected_midi=float(data["detected_midi"]),
-            pitch_shift_semitones=float(data.get("pitch_shift_semitones", 0.0)),
-            drift_scale=float(data.get("drift_scale", 1.0)),
-            vibrato_depth=float(data.get("vibrato_depth", 1.0)),
-            formant_shift_semitones=float(data.get("formant_shift_semitones", 0.0)),
-            gain_db=float(data.get("gain_db", 0.0)),
-            time_offset_sec=float(data.get("time_offset_sec", 0.0)),
-            duration_scale=float(data.get("duration_scale", 1.0)),
-            confidence=float(data.get("confidence", 1.0)),
-            muted=bool(data.get("muted", False)),
-            voice_id=int(data.get("voice_id", 0)),
-        )
+        if not isinstance(data, Mapping):
+            raise TypeValidationError(
+                f"PitchNote.from_dict expects a mapping, got {type(data).__name__}"
+            )
+        try:
+            return cls(
+                start_sec=float(data["start_sec"]),
+                end_sec=float(data["end_sec"]),
+                detected_midi=float(data["detected_midi"]),
+                pitch_shift_semitones=float(data.get("pitch_shift_semitones", 0.0)),
+                drift_scale=float(data.get("drift_scale", 1.0)),
+                vibrato_depth=float(data.get("vibrato_depth", 1.0)),
+                formant_shift_semitones=float(data.get("formant_shift_semitones", 0.0)),
+                gain_db=float(data.get("gain_db", 0.0)),
+                time_offset_sec=float(data.get("time_offset_sec", 0.0)),
+                duration_scale=float(data.get("duration_scale", 1.0)),
+                confidence=float(data.get("confidence", 1.0)),
+                muted=bool(data.get("muted", False)),
+                voice_id=int(data.get("voice_id", 0)),
+            )
+        except ParameterValidationError:
+            raise
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ParameterValidationError(f"Invalid PitchNote payload: {exc}") from exc
 
 
 def _estimate_frame_f0_autocorr(
@@ -449,6 +491,46 @@ class AudioPitchMap:
         max_polyphony: int = 6,
     ) -> AudioPitchMap:
         """Segment monophonic or polyphonic ``buf`` into editable :class:`PitchNote` blobs."""
+        validate_audio_buffer(buf, parameter="buf")
+        if not math.isfinite(float(fmin_hz)) or float(fmin_hz) <= 0.0:
+            raise ParameterValidationError(
+                f"fmin_hz must be finite and > 0, got {fmin_hz}",
+                parameter="fmin_hz",
+                value=fmin_hz,
+            )
+        if not math.isfinite(float(fmax_hz)) or float(fmax_hz) <= float(fmin_hz):
+            raise ParameterValidationError(
+                f"fmax_hz must be finite and > fmin_hz ({fmin_hz}), got {fmax_hz}",
+                parameter="fmax_hz",
+                value=fmax_hz,
+            )
+        if not math.isfinite(float(min_note_sec)) or float(min_note_sec) <= 0.0:
+            raise ParameterValidationError(
+                f"min_note_sec must be finite and > 0, got {min_note_sec}",
+                parameter="min_note_sec",
+                value=min_note_sec,
+            )
+        if (
+            not math.isfinite(float(pitch_change_semitones))
+            or float(pitch_change_semitones) <= 0.0
+        ):
+            raise ParameterValidationError(
+                f"pitch_change_semitones must be finite and > 0, got {pitch_change_semitones}",
+                parameter="pitch_change_semitones",
+                value=pitch_change_semitones,
+            )
+        if not math.isfinite(float(rms_threshold_db)):
+            raise ParameterValidationError(
+                f"rms_threshold_db must be finite, got {rms_threshold_db}",
+                parameter="rms_threshold_db",
+                value=rms_threshold_db,
+            )
+        if int(max_polyphony) < 1:
+            raise ParameterValidationError(
+                f"max_polyphony must be >= 1, got {max_polyphony}",
+                parameter="max_polyphony",
+                value=max_polyphony,
+            )
         mode_norm = str(mode).strip().lower()
         if mode_norm not in ("monophonic", "polyphonic"):
             raise ParameterValidationError(
@@ -789,6 +871,7 @@ class AudioPitchMap:
         high_quality: bool | None = None,
     ) -> AudioBuffer:
         """Non-destructively render pitch, formant, gain, and timing edits onto ``buf``."""
+        validate_audio_buffer(buf, parameter="buf")
         if not self.notes or buf.num_samples == 0:
             return buf
         if self.mode == "polyphonic":

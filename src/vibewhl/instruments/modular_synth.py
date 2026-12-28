@@ -372,6 +372,13 @@ class ModularSynth(ExpressiveInstrumentMixin):
         """Instantiate a :class:`ModularSynth` from a built-in starter patch name."""
         return cls(starter_patch=starter_patch, **kwargs)
 
+    def parameter_defaults(self) -> dict[str, float]:
+        defaults: dict[str, float] = {
+            f"macro_{i}": float(getattr(self, f"macro_{i}")) for i in range(1, 9)
+        }
+        defaults["gain_db"] = float(self.gain_db)
+        return defaults
+
     def parameter_specs(self) -> dict[str, ParameterSpec]:
         specs: dict[str, ParameterSpec] = {
             f"macro_{i}": ParameterSpec(
@@ -408,35 +415,62 @@ class ModularSynth(ExpressiveInstrumentMixin):
     def render(
         self,
         notes: Sequence[NoteEvent],
-        timeline: Timeline,
+        timeline: Timeline | None = None,
         *,
+        duration_beats: float | None = None,
+        duration_seconds: float | None = None,
+        tail_seconds: float = 0.0,
+        tail_sec: float | None = None,
         total_samples: int | None = None,
         cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
         pitch_bend_events: Sequence[PitchBendEvent] | None = None,
         aftertouch_events: Sequence[AftertouchEvent] | None = None,
         polytouch_events: Sequence[PolyAftertouchEvent] | None = None,
-        param_overrides: Mapping[str, float | np.ndarray] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        param_overrides: Mapping[str, float | np.ndarray] | None = None,
     ) -> AudioBuffer:
         assert self.patch is not None
+        tl = timeline if timeline is not None else Timeline(bpm=120.0)
+        eff_tail_s = max(
+            0.0,
+            float(tail_sec if tail_sec is not None else tail_seconds),
+        )
+        tail_samps = round(eff_tail_s * SAMPLE_RATE)
+
         allocated = allocate_voices(
             notes,
             voice_mode=self.voice_mode,
             glide_ms=self.glide_ms,
         )
+
+        # Compute explicit requested length from total_samples / duration_seconds / duration_beats
+        explicit_len = 0
+        if total_samples is not None:
+            explicit_len = max(explicit_len, int(total_samples))
+        if duration_seconds is not None:
+            explicit_len = max(
+                explicit_len, round(max(0.0, float(duration_seconds)) * SAMPLE_RATE)
+            )
+        if duration_beats is not None:
+            explicit_len = max(
+                explicit_len, int(tl.beats_to_samples(max(0.0, float(duration_beats))))
+            )
+
         if not allocated:
-            n_out = int(total_samples) if total_samples is not None else 0
+            n_out = explicit_len + (tail_samps if explicit_len > 0 else 0)
             return AudioBuffer.silence(max(0, n_out))
 
         rel_samples = max(64, round(max(0.01, float(self.release_sec)) * SAMPLE_RATE))
         max_end = 0
         voice_spans: list[tuple[NoteEvent, int, int, float | None, bool]] = []
         for note, prev_pitch, is_tie in allocated:
-            s_on = max(0, int(timeline.beats_to_samples(float(note.start_beat))))
+            s_on = max(0, int(tl.beats_to_samples(float(note.start_beat))))
             s_off = max(
                 s_on + 1,
                 int(
-                    timeline.beats_to_samples(
+                    tl.beats_to_samples(
                         float(note.start_beat) + float(note.duration_beats)
                     )
                 ),
@@ -444,22 +478,39 @@ class ModularSynth(ExpressiveInstrumentMixin):
             max_end = max(max_end, s_off + rel_samples)
             voice_spans.append((note, s_on, s_off, prev_pitch, is_tie))
 
-        n_total = max(int(total_samples or 0), max_end)
+        if explicit_len > 0:
+            n_total = explicit_len + tail_samps
+        else:
+            n_total = max_end + tail_samps
         if n_total <= 0:
             return AudioBuffer.silence(0)
 
-        # Resolve macro values (including scalar or array param_overrides)
+        # Merge param_automation and legacy param_overrides
+        merged_overrides: dict[str, Any] = {}
+        if param_automation:
+            merged_overrides.update(param_automation)
+        if param_overrides:
+            merged_overrides.update(param_overrides)
+
+        def _eval_param_scalar(key: str, default_val: float) -> float:
+            if key not in merged_overrides:
+                return default_val
+            ov = merged_overrides[key]
+            if hasattr(ov, "evaluate"):
+                arr = np.asarray(ov.evaluate(tl, n_total), dtype=np.float64)
+                return float(np.mean(arr)) if arr.size > 0 else default_val
+            if isinstance(ov, np.ndarray):
+                return float(np.mean(ov)) if ov.size > 0 else default_val
+            return float(ov)
+
+        # Resolve macro values (including scalar, array, or AutomationLane overrides)
         macro_vals: list[float] = []
         for i in range(1, 9):
             key = f"macro_{i}"
-            base_m = float(getattr(self, key))
-            if param_overrides and key in param_overrides:
-                ov = param_overrides[key]
-                if isinstance(ov, np.ndarray) and ov.size > 0:
-                    base_m = float(np.mean(ov))
-                else:
-                    base_m = float(ov)
+            base_m = _eval_param_scalar(key, float(getattr(self, key)))
             macro_vals.append(float(np.clip(base_m, 0.0, 1.0)))
+
+        eff_gain_db = _eval_param_scalar("gain_db", float(self.gain_db))
 
         # Optional aftertouch modulation boost for macro_1
         at_boost = 0.0
@@ -474,24 +525,27 @@ class ModularSynth(ExpressiveInstrumentMixin):
         if at_boost > 0.0:
             macro_vals[0] = float(np.clip(macro_vals[0] + 0.35 * at_boost, 0.0, 1.0))
 
-        # Pitch bend curve (mean per note window)
+        # Pitch bend curve (supports both InstrumentProtocol pitch_bends and legacy pitch_bend_events)
+        eff_pb_events = pitch_bends if pitch_bends is not None else pitch_bend_events
         pb_curve = (
             self._build_pitch_bend_curve(
-                pitch_bend_events,
-                timeline,
+                eff_pb_events,
+                tl,
                 n_total,
             )
             * float(self.pitch_bend_range)
-            if pitch_bend_events
+            if eff_pb_events
             else None
         )
 
         # Sustain pedal extension
         sustain_downs, sustain_ups = (
-            self._extract_sustain_windows(cc_events, timeline)
-            if cc_events
-            else ([], [])
+            self._extract_sustain_windows(cc_events, tl) if cc_events else ([], [])
         )
+
+        # Pre-apply macros once on a lightweight shallow template clone
+        template_patch = self.patch._shallow_clone()
+        self._apply_macros_to_patch(template_patch, macro_vals)
 
         mix = np.zeros((2, n_total), dtype=np.float64)
         for note, s_on, s_off, _prev_pitch, _is_tie in voice_spans:
@@ -503,8 +557,7 @@ class ModularSynth(ExpressiveInstrumentMixin):
                 continue
             v_len = min(v_len, n_total - s_on)
 
-            voice_patch = self.patch.clone()
-            self._apply_macros_to_patch(voice_patch, macro_vals)
+            voice_patch = template_patch._shallow_clone()
 
             # Set oscillator pitch(es) from MIDI note + tuning + pitch bend
             pb_semi = (
@@ -517,6 +570,7 @@ class ModularSynth(ExpressiveInstrumentMixin):
                 float(note.fine_pitch_cents) + pb_semi * 100.0,
                 tuning,
             )
+            gate_samps = max(1, eff_off - s_on)
             for node in voice_patch._nodes.values():
                 if node.processor_name == "osc_polyblep":
                     node.params["freq_hz"] = float(note_hz)
@@ -524,13 +578,23 @@ class ModularSynth(ExpressiveInstrumentMixin):
                     node.params["pitch"] = float(note.pitch) + pb_semi
                     node.params["velocity"] = float(note.velocity)
                     node.params["gate_start"] = 0
-                    node.params["gate_end"] = max(1, eff_off - s_on)
+                    node.params["gate_end"] = gate_samps
+                elif (
+                    node.processor_name == "cv_block"
+                    and "gate_samples" not in node.params
+                ):
+                    blk_data = node.params.get("block")
+                    if isinstance(blk_data, Mapping) and blk_data.get("type") in (
+                        "AnalogEG",
+                        "DXEnvelope",
+                        "DXPitchEG",
+                    ):
+                        node.params["gate_samples"] = gate_samps
 
             v_buf = voice_patch.render(v_len)
             vel_gain = max(0.05, float(note.velocity) / 127.0)
             # Smooth voice release fade over the last rel_samples
             v_arr = v_buf.data.astype(np.float64) * vel_gain
-            gate_samps = max(1, eff_off - s_on)
             if v_len > gate_samps:
                 tail_n = v_len - gate_samps
                 fade = np.linspace(1.0, 0.0, tail_n, dtype=np.float64)
@@ -538,7 +602,7 @@ class ModularSynth(ExpressiveInstrumentMixin):
             mix[:, s_on : s_on + v_len] += v_arr
 
         # Apply gain_db and gentle headroom scaling
-        gain_lin = float(10.0 ** (float(self.gain_db) / 20.0))
+        gain_lin = float(10.0 ** (eff_gain_db / 20.0))
         mix *= gain_lin
         peak = float(np.max(np.abs(mix))) if mix.size else 0.0
         if peak > 0.98:

@@ -7,11 +7,12 @@ pure-NumPy woodblock synthesis fallback.
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import numpy as np
 
-from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer, validate_audio_buffer
 from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.timeline import Timeline
 from vibewhl.theory.meter import MeterMap
@@ -137,6 +138,24 @@ def render_click_track(
     the exact sample offset by which the song audio should be delayed when
     ``count_in_bars > 0``.
     """
+    if not math.isfinite(float(total_beats)) or float(total_beats) < 0.0:
+        raise ParameterValidationError(
+            f"total_beats must be finite and >= 0, got {total_beats}",
+            parameter="total_beats",
+            value=total_beats,
+        )
+    if not math.isfinite(float(gain_db)):
+        raise ParameterValidationError(
+            f"gain_db must be finite, got {gain_db}",
+            parameter="gain_db",
+            value=gain_db,
+        )
+    if total_samples is not None and int(total_samples) < 0:
+        raise ParameterValidationError(
+            f"total_samples must be >= 0, got {total_samples}",
+            parameter="total_samples",
+            value=total_samples,
+        )
     tb = max(0.0, float(total_beats))
     mm = meter_map if meter_map is not None else getattr(timeline, "meter_map", None)
     events, count_in_beats = _beat_events(
@@ -185,7 +204,20 @@ def prepend_count_in(
     count_in_samples: int,
 ) -> AudioBuffer:
     """Prepend ``count_in_samples`` of silence to ``buf``."""
-    if count_in_samples <= 0:
+    validate_audio_buffer(buf, parameter="buf")
+    if isinstance(count_in_samples, bool) or not isinstance(count_in_samples, int):
+        raise ParameterValidationError(
+            f"count_in_samples must be an integer, got {count_in_samples!r}",
+            parameter="count_in_samples",
+            value=count_in_samples,
+        )
+    if count_in_samples < 0:
+        raise ParameterValidationError(
+            f"count_in_samples must be >= 0, got {count_in_samples}",
+            parameter="count_in_samples",
+            value=count_in_samples,
+        )
+    if count_in_samples == 0:
         return buf
     pad = np.zeros((2, int(count_in_samples)), dtype=np.float32)
     return AudioBuffer(np.concatenate([pad, buf.data], axis=1), buf.sample_rate)
@@ -202,6 +234,25 @@ def mix_click_track_into_audio(
     count_in_bars: int = 0,
 ) -> tuple[AudioBuffer, int]:
     """Mix a tempo/meter-aware click track and/or prepend count-in onto ``buf``."""
+    validate_audio_buffer(buf, parameter="buf")
+    if not math.isfinite(float(total_beats)) or float(total_beats) < 0.0:
+        raise ParameterValidationError(
+            f"total_beats must be finite and >= 0, got {total_beats}",
+            parameter="total_beats",
+            value=total_beats,
+        )
+    if not math.isfinite(float(click_gain_db)):
+        raise ParameterValidationError(
+            f"click_gain_db must be finite, got {click_gain_db}",
+            parameter="click_gain_db",
+            value=click_gain_db,
+        )
+    if int(count_in_bars) < 0:
+        raise ParameterValidationError(
+            f"count_in_bars must be >= 0, got {count_in_bars}",
+            parameter="count_in_bars",
+            value=count_in_bars,
+        )
     if not click_track and int(count_in_bars) <= 0:
         return buf, 0
     click_buf, ci_samples = render_click_track(
