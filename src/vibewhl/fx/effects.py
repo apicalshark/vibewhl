@@ -2303,6 +2303,40 @@ def tape_delay(
     return _wet_dry(x, wet, m)
 
 
+def _linear_read_1d_f32(
+    src: np.ndarray, read_pos: np.ndarray, min_pos: float
+) -> np.ndarray:
+    """O(1) uniform-grid linear interpolation on a 1D float32 delay window."""
+    last = float(src.shape[0] - 1)
+    pos = np.clip(read_pos, np.float32(min_pos), np.float32(last))
+    i0 = np.floor(pos).astype(np.int32)
+    frac = pos - i0.astype(np.float32)
+    i1 = np.minimum(i0 + 1, src.shape[0] - 1)
+    return ((np.float32(1.0) - frac) * src[i0] + frac * src[i1]).astype(
+        np.float32, copy=False
+    )
+
+
+def _cubic_hermite_read_1d_f32(src: np.ndarray, read_pos: np.ndarray) -> np.ndarray:
+    """O(1) 4-point cubic Hermite interpolation on a 1D float32 delay window."""
+    n = src.shape[0]
+    pos = np.clip(read_pos, np.float32(0.0), np.float32(n - 1))
+    i1 = np.floor(pos).astype(np.int32)
+    frac = pos - i1.astype(np.float32)
+    i0 = np.maximum(i1 - 1, 0)
+    i2 = np.minimum(i1 + 1, n - 1)
+    i3 = np.minimum(i1 + 2, n - 1)
+    p0 = src[i0]
+    p1 = src[i1]
+    p2 = src[i2]
+    p3 = src[i3]
+    c0 = p1
+    c1 = np.float32(0.5) * (p2 - p0)
+    c2 = p0 - np.float32(2.5) * p1 + np.float32(2.0) * p2 - np.float32(0.5) * p3
+    c3 = np.float32(0.5) * (p3 - p0) + np.float32(1.5) * (p1 - p2)
+    return (((c3 * frac + c2) * frac + c1) * frac + c0).astype(np.float32, copy=False)
+
+
 def rotary_speaker(
     buf: AudioBuffer,
     *,
@@ -2363,56 +2397,93 @@ def rotary_speaker(
     width = float(np.clip(stereo_width, 0.0, 1.0))
 
     n = buf.num_samples
-    x = buf.data.astype(np.float64)
-    idx = np.arange(n, dtype=np.float64)
-    t = idx / SAMPLE_RATE
+    x32 = buf.data
 
-    # Split into low (drum) and high (horn) bands
+    # Split into low (drum) and high (horn) bands with streaming SOS state across chunks
     sos_lp = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
     sos_hp = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
-    drum_band = safe_sosfilt(sos_lp, x, axis=1)
-    horn_band = safe_sosfilt(sos_hp, x, axis=1)
+    zi_lp = np.zeros((sos_lp.shape[0], 2, 2), dtype=np.float64)
+    zi_hp = np.zeros((sos_hp.shape[0], 2, 2), dtype=np.float64)
 
-    phase_offset = np.pi * 0.5 * width
+    phase_offset = float(np.pi * 0.5 * width)
+    horn_base_s = np.float32(0.0025 * SAMPLE_RATE)
+    horn_amp_s = np.float32(dopp * 0.0012 * SAMPLE_RATE)
+    drum_base_s = np.float32(0.0018 * SAMPLE_RATE)
+    drum_amp_s = np.float32(dopp * 0.0006 * SAMPLE_RATE)
+    horn_am_half = np.float32(am * 0.5)
+    drum_am_half = np.float32(am * 0.7 * 0.5)
+    dry_g = np.float32(1.0 - m)
+    wet_g = np.float32(m)
 
-    # Horn rotor: wider Doppler delay excursion + directional AM panning
-    horn_ph_l = 2.0 * np.pi * h_rate * t
-    horn_ph_r = horn_ph_l + phase_offset
-    horn_base_s = 0.0025 * SAMPLE_RATE
-    horn_amp_s = dopp * 0.0012 * SAMPLE_RATE
-    horn_rp_l = idx - (horn_base_s + horn_amp_s * np.sin(horn_ph_l))
-    horn_rp_r = idx - (horn_base_s + horn_amp_s * np.sin(horn_ph_r))
-    horn_wet = np.vstack(
-        [
-            np.interp(np.clip(horn_rp_l, 0.0, float(n - 1)), idx, horn_band[0]),
-            np.interp(np.clip(horn_rp_r, 0.0, float(n - 1)), idx, horn_band[1]),
-        ]
-    )
-    horn_am_l = 1.0 - am * 0.5 * (1.0 - np.cos(horn_ph_l))
-    horn_am_r = 1.0 - am * 0.5 * (1.0 - np.cos(horn_ph_r))
-    horn_wet[0] *= horn_am_l
-    horn_wet[1] *= horn_am_r
+    max_delay = int(np.ceil(float(horn_base_s) + float(horn_amp_s))) + 4
+    pad = max(16, max_delay)
+    chunk_size = 65536
 
-    # Drum rotor: gentler Doppler excursion + counter-rotating stereo AM
-    drum_ph_l = 2.0 * np.pi * d_rate * t + 0.7
-    drum_ph_r = drum_ph_l - phase_offset
-    drum_base_s = 0.0018 * SAMPLE_RATE
-    drum_amp_s = dopp * 0.0006 * SAMPLE_RATE
-    drum_rp_l = idx - (drum_base_s + drum_amp_s * np.sin(drum_ph_l))
-    drum_rp_r = idx - (drum_base_s + drum_amp_s * np.sin(drum_ph_r))
-    drum_wet = np.vstack(
-        [
-            np.interp(np.clip(drum_rp_l, 0.0, float(n - 1)), idx, drum_band[0]),
-            np.interp(np.clip(drum_rp_r, 0.0, float(n - 1)), idx, drum_band[1]),
-        ]
-    )
-    drum_am_l = 1.0 - (am * 0.7) * 0.5 * (1.0 - np.cos(drum_ph_l))
-    drum_am_r = 1.0 - (am * 0.7) * 0.5 * (1.0 - np.cos(drum_ph_r))
-    drum_wet[0] *= drum_am_l
-    drum_wet[1] *= drum_am_r
+    out = np.empty((2, n), dtype=np.float32)
+    horn_hist: np.ndarray | None = None
+    drum_hist: np.ndarray | None = None
+    two_pi_h = 2.0 * np.pi * h_rate / float(SAMPLE_RATE)
+    two_pi_d = 2.0 * np.pi * d_rate / float(SAMPLE_RATE)
 
-    wet = horn_wet + drum_wet
-    return _wet_dry(x, wet, m)
+    for s0 in range(0, n, chunk_size):
+        s1 = min(n, s0 + chunk_size)
+        clen = s1 - s0
+        xc = x32[:, s0:s1]
+        drum_c64, zi_lp = signal.sosfilt(
+            sos_lp, xc.astype(np.float64), axis=1, zi=zi_lp
+        )
+        horn_c64, zi_hp = signal.sosfilt(
+            sos_hp, xc.astype(np.float64), axis=1, zi=zi_hp
+        )
+        drum_c = drum_c64.astype(np.float32, copy=False)
+        horn_c = horn_c64.astype(np.float32, copy=False)
+
+        if horn_hist is None or drum_hist is None:
+            horn_win = horn_c
+            drum_win = drum_c
+            offset = 0
+            min_pos = 0.0
+        else:
+            horn_win = np.concatenate((horn_hist, horn_c), axis=1)
+            drum_win = np.concatenate((drum_hist, drum_c), axis=1)
+            offset = horn_hist.shape[1]
+            min_pos = 0.0
+
+        g_idx = np.arange(s0, s1, dtype=np.float64)
+        local_idx = np.arange(offset, offset + clen, dtype=np.float32)
+
+        # Horn rotor: wider Doppler delay excursion + directional AM panning
+        horn_ph_l = np.remainder(two_pi_h * g_idx, 2.0 * np.pi).astype(np.float32)
+        horn_ph_r = horn_ph_l + np.float32(phase_offset)
+        horn_rp_l = local_idx - (horn_base_s + horn_amp_s * np.sin(horn_ph_l))
+        horn_rp_r = local_idx - (horn_base_s + horn_amp_s * np.sin(horn_ph_r))
+        hw_l = _linear_read_1d_f32(horn_win[0], horn_rp_l, min_pos) * (
+            np.float32(1.0) - horn_am_half * (np.float32(1.0) - np.cos(horn_ph_l))
+        )
+        hw_r = _linear_read_1d_f32(horn_win[1], horn_rp_r, min_pos) * (
+            np.float32(1.0) - horn_am_half * (np.float32(1.0) - np.cos(horn_ph_r))
+        )
+
+        # Drum rotor: gentler Doppler excursion + counter-rotating stereo AM
+        drum_ph_l = np.remainder(two_pi_d * g_idx + 0.7, 2.0 * np.pi).astype(np.float32)
+        drum_ph_r = drum_ph_l - np.float32(phase_offset)
+        drum_rp_l = local_idx - (drum_base_s + drum_amp_s * np.sin(drum_ph_l))
+        drum_rp_r = local_idx - (drum_base_s + drum_amp_s * np.sin(drum_ph_r))
+        dw_l = _linear_read_1d_f32(drum_win[0], drum_rp_l, min_pos) * (
+            np.float32(1.0) - drum_am_half * (np.float32(1.0) - np.cos(drum_ph_l))
+        )
+        dw_r = _linear_read_1d_f32(drum_win[1], drum_rp_r, min_pos) * (
+            np.float32(1.0) - drum_am_half * (np.float32(1.0) - np.cos(drum_ph_r))
+        )
+
+        out[0, s0:s1] = dry_g * xc[0] + wet_g * (hw_l + dw_l)
+        out[1, s0:s1] = dry_g * xc[1] + wet_g * (hw_r + dw_r)
+
+        keep = min(pad, horn_win.shape[1])
+        horn_hist = horn_win[:, -keep:].copy()
+        drum_hist = drum_win[:, -keep:].copy()
+
+    return AudioBuffer(out, sample_rate=buf.sample_rate)
 
 
 def vibrato(
@@ -2441,21 +2512,41 @@ def vibrato(
         return AudioBuffer(buf.data.copy())
 
     n = buf.num_samples
-    x = buf.data.astype(np.float64)
+    x32 = buf.data
     rate = float(np.clip(rate_hz, 0.05, 25.0))
-    idx = np.arange(n, dtype=np.float64)
-    t = idx / SAMPLE_RATE
 
     # Peak fractional pitch deviation delta = 2^(cents/1200) - 1 = 2*pi*rate*A
     delta = (2.0 ** (cents / 1200.0)) - 1.0
     amp_sec = min(0.020, delta / (2.0 * np.pi * rate))
     base_sec = amp_sec + 0.002
+    base_s = np.float32(base_sec * SAMPLE_RATE)
+    amp_s = np.float32(amp_sec * SAMPLE_RATE)
+    ph_r = np.float32(np.deg2rad(float(stereo_phase_deg)))
+    two_pi_rate = 2.0 * np.pi * rate / float(SAMPLE_RATE)
+    dry_g = np.float32(1.0 - m)
+    wet_g = np.float32(m)
 
-    ph_r = np.deg2rad(float(stereo_phase_deg))
-    dly_l = (base_sec + amp_sec * np.sin(2.0 * np.pi * rate * t)) * SAMPLE_RATE
-    dly_r = (base_sec + amp_sec * np.sin(2.0 * np.pi * rate * t + ph_r)) * SAMPLE_RATE
+    pad = int(np.ceil((base_sec + amp_sec) * SAMPLE_RATE)) + 4
+    chunk_size = 65536
+    out = np.empty((2, n), dtype=np.float32)
 
-    wet_l = _cubic_hermite_read(np.vstack([x[0], x[0]]), idx - dly_l)[0]
-    wet_r = _cubic_hermite_read(np.vstack([x[1], x[1]]), idx - dly_r)[1]
-    wet = np.vstack([wet_l, wet_r])
-    return _wet_dry(x, wet, m)
+    for s0 in range(0, n, chunk_size):
+        s1 = min(n, s0 + chunk_size)
+        win_start = max(0, s0 - pad)
+        offset = s0 - win_start
+        clen = s1 - s0
+
+        g_idx = np.arange(s0, s1, dtype=np.float64)
+        ph_l = np.remainder(two_pi_rate * g_idx, 2.0 * np.pi).astype(np.float32)
+        local_idx = np.arange(offset, offset + clen, dtype=np.float32)
+
+        rp_l = local_idx - (base_s + amp_s * np.sin(ph_l))
+        rp_r = local_idx - (base_s + amp_s * np.sin(ph_l + ph_r))
+
+        wet_l = _cubic_hermite_read_1d_f32(x32[0, win_start:s1], rp_l)
+        wet_r = _cubic_hermite_read_1d_f32(x32[1, win_start:s1], rp_r)
+
+        out[0, s0:s1] = dry_g * x32[0, s0:s1] + wet_g * wet_l
+        out[1, s0:s1] = dry_g * x32[1, s0:s1] + wet_g * wet_r
+
+    return AudioBuffer(out, sample_rate=buf.sample_rate)

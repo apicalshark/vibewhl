@@ -116,24 +116,27 @@ def analyze_reference_timbre(
     else:
         seg_padded = seg
     try:
-        y_h, y_p = librosa.effects.hpss(seg_padded, n_fft=n_fft_feat)
-        y_h = y_h[: seg.size]
-        y_p = y_p[: seg.size]
-        h_rms = float(np.sqrt(np.mean(y_h**2)) + 1e-12)
-        p_rms = float(np.sqrt(np.mean(y_p**2)) + 1e-12)
+        from vibewhl.core._hpss import hpss_spectrogram_f32
+
+        stft_mag = np.abs(librosa.stft(seg_padded, n_fft=n_fft_feat)).astype(
+            np.float32, copy=False
+        )
+        s_harm, s_perc = hpss_spectrogram_f32(stft_mag)
+        h_rms = float(np.sqrt(np.mean(s_harm.astype(np.float64) ** 2)) + 1e-12)
+        p_rms = float(np.sqrt(np.mean(s_perc.astype(np.float64) ** 2)) + 1e-12)
         hp_ratio_db = float(20.0 * np.log10(h_rms / p_rms))
 
         cent = float(
             np.mean(
                 librosa.feature.spectral_centroid(
-                    y=seg_padded, sr=sample_rate, n_fft=n_fft_feat
+                    S=stft_mag, sr=sample_rate, n_fft=n_fft_feat
                 )
             )
         )
         rolloff = float(
             np.mean(
                 librosa.feature.spectral_rolloff(
-                    y=seg_padded, sr=sample_rate, n_fft=n_fft_feat, roll_percent=0.85
+                    S=stft_mag, sr=sample_rate, n_fft=n_fft_feat, roll_percent=0.85
                 )
             )
         )

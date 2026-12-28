@@ -599,6 +599,7 @@ class _AquanodeBaseSynth(ExpressiveInstrumentMixin):
     _default_release_s: float = 0.35
     _source_ref: str | None = None
     _source_refs: list[str] | None = None
+    _thread_safe: bool = True
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)

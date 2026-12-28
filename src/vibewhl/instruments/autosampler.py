@@ -5,8 +5,10 @@ from __future__ import annotations
 import inspect
 import math
 import os
+import threading
+from collections import deque
 from collections.abc import Callable, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
@@ -608,6 +610,7 @@ def auto_sample(
 
     loop_points_by_wav: dict[Path, tuple[int | None, int | None]] = {}
     release_wavs: dict[Path, Path] = {}
+    meta_lock = threading.Lock()
 
     def _render_note(note_evt: NoteEvent) -> AudioBuffer:
         if renderer is not None:
@@ -673,7 +676,8 @@ def auto_sample(
                 )
             rel_path = wav_path.with_name(f"{wav_path.stem}_rel.wav")
             _encode_and_write(rel_buf, rel_path)
-            release_wavs[wav_path] = rel_path
+            with meta_lock:
+                release_wavs[wav_path] = rel_path
 
         loop_s: int | None = None
         loop_e: int | None = None
@@ -687,7 +691,8 @@ def auto_sample(
                 crossfade_ms=float(cfg.loop_crossfade_ms),
                 export_sr=export_sr,
             )
-            loop_points_by_wav[wav_path] = (loop_s, loop_e)
+            with meta_lock:
+                loop_points_by_wav[wav_path] = (loop_s, loop_e)
 
         buf = _postprocess(buf)
         if cfg.trim_silence_db is not None:
@@ -720,18 +725,36 @@ def auto_sample(
         if cfg.max_workers is not None
         else min(4, max(1, os.cpu_count() or 1))
     )
-    thread_safe_inst = renderer is None and bool(
-        getattr(instrument, "_thread_safe", False)
+    from vibewhl.core.faust_util import object_uses_dawdreamer
+
+    thread_safe_inst = (
+        renderer is None
+        and not object_uses_dawdreamer(instrument)
+        and bool(
+            getattr(instrument, "_thread_safe", False)
+            or getattr(instrument, "_worker_safe", False)
+        )
     )
+    max_in_flight = max(2, n_workers * 2)
 
     if n_workers > 1 and len(jobs) > 1:
         if thread_safe_inst:
-            with ThreadPoolExecutor(max_workers=n_workers) as pool:
-                list(pool.map(_render_and_write, jobs))
-        else:
-            write_futures: list[Future[None]] = []
+            in_flight: set[Future[None]] = set()
             with ThreadPoolExecutor(max_workers=n_workers) as pool:
                 for job in jobs:
+                    while len(in_flight) >= max_in_flight:
+                        done, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+                        for fut in done:
+                            fut.result()
+                    in_flight.add(pool.submit(_render_and_write, job))
+                for fut in in_flight:
+                    fut.result()
+        else:
+            write_queue: deque[Future[None]] = deque()
+            with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                for job in jobs:
+                    while len(write_queue) >= max_in_flight:
+                        write_queue.popleft().result()
                     root_note = job[2]
                     sample_vel = job[5]
                     wav_path = job[11]
@@ -742,9 +765,9 @@ def auto_sample(
                         velocity=sample_vel,
                     )
                     buf = _render_note(note_evt)
-                    write_futures.append(pool.submit(_process_and_write, buf, wav_path))
-                for fut in write_futures:
-                    fut.result()
+                    write_queue.append(pool.submit(_process_and_write, buf, wav_path))
+                while write_queue:
+                    write_queue.popleft().result()
     else:
         for job in jobs:
             _render_and_write(job)

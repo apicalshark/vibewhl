@@ -632,17 +632,16 @@ def measure_dialogue_gated_lkfs_array(
 ) -> float:
     """Measure speech-activity dialogue-gated LKFS (ITU-R BS.1770-4 K-weighted).
 
-    Filters 400 ms overlapping blocks (100 ms hop) by speech-band (300–3400 Hz)
-    energy ratio and applies the standard -70 LKFS absolute gate + -10 LU
-    relative gate over speech-active blocks.
+    Streams audio in bounded chunks with denormal protection, accumulating
+    400 ms overlapping blocks (100 ms hop) by speech-band (300–3400 Hz) energy
+    ratio and applying the -70 LKFS absolute gate + -10 LU relative gate.
     """
     if data.size == 0 or data.shape[-1] == 0:
         return float("-inf")
     sr = int(sample_rate)
-    arr = np.asarray(data, dtype=np.float64)
-    if arr.ndim == 1:
-        arr = np.stack([arr, arr], axis=0)
-    n = arr.shape[1]
+    arr_in = np.asarray(data)
+    is_mono = arr_in.ndim == 1
+    n = arr_in.shape[0] if is_mono else arr_in.shape[1]
     win = max(64, round(0.4 * sr))
     hop = max(32, round(0.1 * sr))
     if n < win:
@@ -650,32 +649,60 @@ def measure_dialogue_gated_lkfs_array(
 
     from scipy import signal as _sig
 
-    # K-weighting stage 1 (high shelf) + stage 2 (high-pass) approximated cleanly
-    # using standard BS.1770-4 48kHz / bilinear design via pyloudnorm or scipy
-    mono = 0.5 * (arr[0] + arr[1])
     nyq = 0.5 * sr
     lo = max(20.0, min(float(speech_band_hz[0]), nyq * 0.9))
     hi = max(lo + 50.0, min(float(speech_band_hz[1]), nyq * 0.95))
     sos_sp = _sig.butter(2, [lo, hi], btype="bandpass", fs=sr, output="sos")
     sos_hp = _sig.butter(2, 38.0, btype="highpass", fs=sr, output="sos")
 
-    sp_mono = _sig.sosfilt(sos_sp, mono)
-    kw_l = _sig.sosfilt(sos_hp, arr[0])
-    kw_r = _sig.sosfilt(sos_hp, arr[1])
+    n_hops = n // hop
+    hop_kw = np.empty(n_hops, dtype=np.float64)
+    hop_tot = np.empty(n_hops, dtype=np.float64)
+    hop_sp = np.empty(n_hops, dtype=np.float64)
 
-    # Cumulative sums for O(N) block energy calculation
-    kw_pow = kw_l * kw_l + kw_r * kw_r
-    tot_pow = mono * mono
-    sp_pow = sp_mono * sp_mono
+    zi_sp = np.zeros((sos_sp.shape[0], 2), dtype=np.float64)
+    zi_hp = np.zeros((sos_hp.shape[0], 2, 2), dtype=np.float64)
+    anti_denorm = 1e-24
+    hops_per_chunk = 16
+    chunk_len = hops_per_chunk * hop
+    h_out = 0
 
-    cs_kw = np.concatenate(([0.0], np.cumsum(kw_pow)))
-    cs_tot = np.concatenate(([0.0], np.cumsum(tot_pow)))
-    cs_sp = np.concatenate(([0.0], np.cumsum(sp_pow)))
+    for s0 in range(0, n_hops * hop, chunk_len):
+        h_cnt = min(hops_per_chunk, n_hops - h_out)
+        s1 = s0 + h_cnt * hop
+        if is_mono:
+            ch0 = np.asarray(arr_in[s0:s1], dtype=np.float64)
+            stereo_c = np.stack((ch0, ch0), axis=0)
+            mono_c = ch0
+        else:
+            stereo_c = np.asarray(arr_in[:, s0:s1], dtype=np.float64)
+            mono_c = 0.5 * (stereo_c[0] + stereo_c[1])
 
-    starts = np.arange(0, n - win + 1, hop)
-    e_kw = (cs_kw[starts + win] - cs_kw[starts]) / float(win)
-    e_tot = (cs_tot[starts + win] - cs_tot[starts]) / float(win)
-    e_sp = (cs_sp[starts + win] - cs_sp[starts]) / float(win)
+        sp_c, zi_sp = _sig.sosfilt(sos_sp, mono_c + anti_denorm, zi=zi_sp)
+        kw_c, zi_hp = _sig.sosfilt(sos_hp, stereo_c + anti_denorm, axis=1, zi=zi_hp)
+        # Flush subnormal filter states between chunks to prevent x86 stalls on silent tails
+        zi_sp = np.where(np.abs(zi_sp) < 1e-20, 0.0, zi_sp)
+        zi_hp = np.where(np.abs(zi_hp) < 1e-20, 0.0, zi_hp)
+
+        kw_2d = (kw_c[0] * kw_c[0] + kw_c[1] * kw_c[1]).reshape(h_cnt, hop)
+        tot_2d = (mono_c * mono_c).reshape(h_cnt, hop)
+        sp_2d = (sp_c * sp_c).reshape(h_cnt, hop)
+
+        hop_kw[h_out : h_out + h_cnt] = np.sum(kw_2d, axis=1)
+        hop_tot[h_out : h_out + h_cnt] = np.sum(tot_2d, axis=1)
+        hop_sp[h_out : h_out + h_cnt] = np.sum(sp_2d, axis=1)
+        h_out += h_cnt
+
+    win_hops = max(1, round(win / hop))
+    if n_hops < win_hops:
+        return measure_integrated_lufs_array(data, sr)
+    cs_kw = np.concatenate(([0.0], np.cumsum(hop_kw)))
+    cs_tot = np.concatenate(([0.0], np.cumsum(hop_tot)))
+    cs_sp = np.concatenate(([0.0], np.cumsum(hop_sp)))
+    denom = float(win_hops * hop)
+    e_kw = (cs_kw[win_hops:] - cs_kw[:-win_hops]) / denom
+    e_tot = (cs_tot[win_hops:] - cs_tot[:-win_hops]) / denom
+    e_sp = (cs_sp[win_hops:] - cs_sp[:-win_hops]) / denom
 
     lkfs_blocks = -0.691 + 10.0 * np.log10(np.maximum(e_kw, 1e-18))
     sp_ratio = e_sp / np.maximum(e_tot, 1e-18)
@@ -684,7 +711,6 @@ def measure_dialogue_gated_lkfs_array(
         sp_ratio >= float(speech_ratio_threshold)
     )
     if not np.any(abs_mask):
-        # Fall back to standard absolute-gated blocks if no speech-dominant blocks found
         abs_mask = lkfs_blocks > float(absolute_gate_db)
         if not np.any(abs_mask):
             return float("-inf")
@@ -708,23 +734,49 @@ def measure_noise_floor_dbfs_array(
     window_ms: float = 200.0,
     percentile: float = 10.0,
 ) -> float:
-    """Estimate quiet-window RMS noise floor (dBFS) for ACX/broadcast QC."""
+    """Estimate quiet-window RMS noise floor (dBFS) for ACX/broadcast QC (chunked float32)."""
     if data.size == 0 or data.shape[-1] == 0:
         return -120.0
-    arr = np.asarray(data, dtype=np.float64)
-    if arr.ndim == 1:
-        arr = np.stack([arr, arr], axis=0)
-    n = arr.shape[1]
+    arr_in = np.asarray(data)
+    is_mono = arr_in.ndim == 1
+    n = arr_in.shape[0] if is_mono else arr_in.shape[1]
     win = max(32, round(float(window_ms) * 1e-3 * int(sample_rate)))
     hop = max(16, win // 2)
-    pow_stereo = 0.5 * (arr[0] * arr[0] + arr[1] * arr[1])
     if n <= win:
-        rms = math.sqrt(max(float(np.mean(pow_stereo)), 1e-12))
+        if is_mono:
+            c = np.asarray(arr_in, dtype=np.float32)
+            mean_p = float(np.dot(c, c)) / float(n)
+        else:
+            c0 = np.asarray(arr_in[0], dtype=np.float32)
+            c1 = np.asarray(arr_in[1], dtype=np.float32)
+            mean_p = 0.5 * (float(np.dot(c0, c0)) + float(np.dot(c1, c1))) / float(n)
+        rms = math.sqrt(max(mean_p, 1e-12))
         return max(-120.0, float(20.0 * math.log10(rms)))
 
-    cs = np.concatenate(([0.0], np.cumsum(pow_stereo)))
-    starts = np.arange(0, n - win + 1, hop)
-    means = (cs[starts + win] - cs[starts]) / float(win)
+    n_hops = n // hop
+    hop_sums = np.empty(n_hops, dtype=np.float64)
+    hops_per_chunk = max(1, 65536 // hop)
+    chunk_len = hops_per_chunk * hop
+    h_out = 0
+    for s0 in range(0, n_hops * hop, chunk_len):
+        h_cnt = min(hops_per_chunk, n_hops - h_out)
+        s1 = s0 + h_cnt * hop
+        if is_mono:
+            c = np.asarray(arr_in[s0:s1], dtype=np.float32).reshape(h_cnt, hop)
+            hop_sums[h_out : h_out + h_cnt] = np.sum(c * c, axis=1, dtype=np.float64)
+        else:
+            c0 = np.asarray(arr_in[0, s0:s1], dtype=np.float32).reshape(h_cnt, hop)
+            c1 = np.asarray(arr_in[1, s0:s1], dtype=np.float32).reshape(h_cnt, hop)
+            hop_sums[h_out : h_out + h_cnt] = 0.5 * (
+                np.sum(c0 * c0, axis=1, dtype=np.float64)
+                + np.sum(c1 * c1, axis=1, dtype=np.float64)
+            )
+        h_out += h_cnt
+
+    if n_hops < 2:
+        rms = math.sqrt(max(float(hop_sums[0]) / float(hop), 1e-12))
+        return max(-120.0, float(20.0 * math.log10(rms)))
+    means = (hop_sums[:-1] + hop_sums[1:]) / float(2 * hop)
     rms_blocks = np.sqrt(np.maximum(means, 1e-12))
     q_rms = float(np.percentile(rms_blocks, float(np.clip(percentile, 0.0, 100.0))))
     if q_rms <= 1e-6:

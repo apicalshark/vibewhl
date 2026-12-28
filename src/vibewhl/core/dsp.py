@@ -2375,6 +2375,365 @@ def synth_harmonic_series_power_weights(
     return np.asarray(kernel(ph, ex, sw), dtype=np.float32)
 
 
+def _harmonic_series_attack_from_phase_kernel(
+    phase: np.ndarray,
+    weights: np.ndarray,
+    tau_attack_s: np.ndarray,
+    sample_rate: float,
+) -> np.ndarray:
+    n = phase.shape[0]
+    n_h = weights.shape[0]
+    out = np.empty(n, dtype=np.float32)
+    att_step = np.empty(n_h, dtype=np.float64)
+    att_rem = np.empty(n_h, dtype=np.float64)
+    inv_sr = 1.0 / sample_rate
+    for h in range(n_h):
+        tau = tau_attack_s[h]
+        if tau > 0.0:
+            att_step[h] = np.exp(-inv_sr / tau)
+            att_rem[h] = 1.0
+        else:
+            att_step[h] = 0.0
+            att_rem[h] = 0.0
+    for i in range(n):
+        p = phase[i]
+        s0 = 0.0
+        s1 = np.sin(p)
+        two_c = 2.0 * np.cos(p)
+        acc = weights[0] * (1.0 - att_rem[0]) * s1
+        att_rem[0] *= att_step[0]
+        for h in range(1, n_h):
+            s2 = two_c * s1 - s0
+            acc += weights[h] * (1.0 - att_rem[h]) * s2
+            att_rem[h] *= att_step[h]
+            s0 = s1
+            s1 = s2
+        out[i] = np.float32(acc)
+    return out
+
+
+def synth_harmonic_series_attack_from_phase(
+    phase: np.ndarray,
+    weights: np.ndarray,
+    tau_attack_s: np.ndarray,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Evaluate sum_{k=1..H} weights[k-1] * (1 - exp(-t/tau[k-1])) * sin(k * phase) -> float32."""
+    ph = np.ascontiguousarray(phase, dtype=np.float64).reshape(-1)
+    w = np.ascontiguousarray(weights, dtype=np.float64).reshape(-1)
+    taus = np.ascontiguousarray(tau_attack_s, dtype=np.float64).reshape(-1)
+    if ph.size == 0 or w.size == 0:
+        return np.zeros(ph.size, dtype=np.float32)
+    kernel = _get_jit_kernel(_harmonic_series_attack_from_phase_kernel)
+    if kernel is _harmonic_series_attack_from_phase_kernel:
+        t = np.arange(ph.size, dtype=np.float64) / float(sample_rate)
+        acc = np.zeros(ph.size, dtype=np.float64)
+        for h in range(w.size):
+            env = (1.0 - np.exp(-t / taus[h])) if taus[h] > 0.0 else 1.0
+            acc += w[h] * env * np.sin((h + 1) * ph)
+        return acc.astype(np.float32)
+    return np.asarray(kernel(ph, w, taus, float(sample_rate)), dtype=np.float32)
+
+
+def _harmonic_series_env_power_from_phase_kernel(
+    phase: np.ndarray,
+    env: np.ndarray,
+    weights: np.ndarray,
+    base_exp: float,
+    step_exp: float,
+) -> np.ndarray:
+    n = phase.shape[0]
+    n_h = weights.shape[0]
+    out = np.empty(n, dtype=np.float32)
+    for i in range(n):
+        e = env[i]
+        if e <= 0.0:
+            out[i] = np.float32(0.0)
+            continue
+        e = min(e, 1.0)
+        p = phase[i]
+        e_cur = e**base_exp
+        e_mul = e**step_exp
+        s0 = 0.0
+        s1 = np.sin(p)
+        two_c = 2.0 * np.cos(p)
+        acc = weights[0] * e_cur * s1
+        for h in range(1, n_h):
+            e_cur *= e_mul
+            s2 = two_c * s1 - s0
+            acc += weights[h] * e_cur * s2
+            s0 = s1
+            s1 = s2
+        out[i] = np.float32(acc)
+    return out
+
+
+def synth_harmonic_series_env_power_from_phase(
+    phase: np.ndarray,
+    env: np.ndarray,
+    weights: np.ndarray,
+    *,
+    base_exp: float = 0.7,
+    step_exp: float = 0.22,
+) -> np.ndarray:
+    """Evaluate sum_{h=1..H} weights[h-1] * clip(env,0,1)^(base_exp+step_exp*(h-1)) * sin(h * phase) -> float32."""
+    ph = np.ascontiguousarray(phase, dtype=np.float64).reshape(-1)
+    ev = np.ascontiguousarray(env, dtype=np.float32).reshape(-1)
+    w = np.ascontiguousarray(weights, dtype=np.float64).reshape(-1)
+    if ph.size == 0 or w.size == 0:
+        return np.zeros(ph.size, dtype=np.float32)
+    kernel = _get_jit_kernel(_harmonic_series_env_power_from_phase_kernel)
+    if kernel is _harmonic_series_env_power_from_phase_kernel:
+        e_clip = np.clip(ev.astype(np.float64), 0.0, 1.0)
+        acc = np.zeros(ph.size, dtype=np.float64)
+        for h in range(w.size):
+            acc += (
+                w[h]
+                * np.power(e_clip, float(base_exp) + float(step_exp) * h)
+                * np.sin((h + 1) * ph)
+            )
+        return acc.astype(np.float32)
+    return np.asarray(
+        kernel(ph, ev, w, float(base_exp), float(step_exp)), dtype=np.float32
+    )
+
+
+def _warp_phase_f32_kernel(
+    frac: np.ndarray,
+    mode_id: int,
+    amt: float,
+) -> np.ndarray:
+    n = frac.shape[0]
+    out = np.empty(n, dtype=np.float32)
+    if mode_id == 0:  # bend
+        p = np.float32(0.5 + 3.5 * amt)
+        eps = np.float32(1e-7)
+        one = np.float32(1.0)
+        for i in range(n):
+            v = frac[i]
+            if v < eps:
+                v = eps
+            elif v > one:
+                v = one
+            out[i] = v**p
+    elif mode_id == 1:  # sync
+        mult = np.float32(1.0 + 5.0 * amt)
+        for i in range(n):
+            v = frac[i] * mult
+            out[i] = v - np.floor(v)
+    elif mode_id == 2:  # asym
+        pivot = 0.5 - 0.42 * amt
+        if pivot < 0.06:
+            pivot = 0.06
+        elif pivot > 0.94:
+            pivot = 0.94
+        piv32 = np.float32(pivot)
+        inv_l = np.float32(0.5 / pivot)
+        inv_r = np.float32(0.5 / (1.0 - pivot))
+        half = np.float32(0.5)
+        for i in range(n):
+            v = frac[i]
+            if v < piv32:
+                out[i] = v * inv_l
+            else:
+                out[i] = half + (v - piv32) * inv_r
+    elif mode_id == 3:  # quantize
+        steps = max(2.0, round(32.0 * (1.0 - 0.92 * amt)))
+        st32 = np.float32(steps)
+        inv_st = np.float32(1.0 / steps)
+        for i in range(n):
+            out[i] = np.floor(frac[i] * st32) * inv_st
+    elif mode_id == 4:  # fold
+        mult = np.float32((1.0 + 4.0 * amt) * 2.0)
+        one = np.float32(1.0)
+        two = np.float32(2.0)
+        for i in range(n):
+            v = frac[i] * mult
+            r = v - np.floor(v * np.float32(0.5)) * two
+            d = r - one
+            out[i] = -d if d < np.float32(0.0) else d
+    elif mode_id == 5:  # squeeze
+        p = np.float32(1.0 + 3.0 * amt)
+        half = np.float32(0.5)
+        two = np.float32(2.0)
+        for i in range(n):
+            c = frac[i] - half
+            if c < np.float32(0.0):
+                out[i] = half - ((-two * c) ** p) * half
+            elif c > np.float32(0.0):
+                out[i] = half + ((two * c) ** p) * half
+            else:
+                out[i] = half
+    elif mode_id == 6:  # pulse
+        pw = 0.5 - 0.44 * amt
+        if pw < 0.05:
+            pw = 0.05
+        elif pw > 0.95:
+            pw = 0.95
+        pw32 = np.float32(pw)
+        q1 = np.float32(0.25)
+        q3 = np.float32(0.75)
+        for i in range(n):
+            out[i] = q1 if frac[i] < pw32 else q3
+    else:
+        for i in range(n):
+            out[i] = frac[i]
+    return out
+
+
+_WARP_MODE_IDS: dict[str, int] = {
+    "bend": 0,
+    "sync": 1,
+    "asym": 2,
+    "quantize": 3,
+    "fold": 4,
+    "squeeze": 5,
+    "pulse": 6,
+}
+
+
+def warp_phase_f32(frac: np.ndarray, mode: str, amount: float) -> np.ndarray:
+    """Single-pass float32 phase warper for Aquanode WarpOsc/VitaSynth modes."""
+    f32 = np.ascontiguousarray(frac, dtype=np.float32).reshape(-1)
+    if f32.size == 0:
+        return f32.copy()
+    amt = float(np.clip(amount, 0.0, 1.0))
+    mode_id = _WARP_MODE_IDS.get(mode.lower(), -1)
+    if mode_id < 0:
+        return f32.copy()
+    kernel = _get_jit_kernel(_warp_phase_f32_kernel)
+    if kernel is _warp_phase_f32_kernel:
+        # Vectorized float32 fallback
+        if mode_id == 0:
+            return np.power(
+                np.clip(f32, np.float32(1e-7), np.float32(1.0)),
+                np.float32(0.5 + 3.5 * amt),
+            )
+        if mode_id == 1:
+            return np.remainder(f32 * np.float32(1.0 + 5.0 * amt), np.float32(1.0))
+        if mode_id == 2:
+            pivot = np.float32(np.clip(0.5 - 0.42 * amt, 0.06, 0.94))
+            return np.where(
+                f32 < pivot,
+                np.float32(0.5) * f32 / pivot,
+                np.float32(0.5)
+                + np.float32(0.5) * (f32 - pivot) / (np.float32(1.0) - pivot),
+            ).astype(np.float32, copy=False)
+        if mode_id == 3:
+            steps = np.float32(max(2.0, round(32.0 * (1.0 - 0.92 * amt))))
+            return np.floor(f32 * steps) / steps
+        if mode_id == 4:
+            return np.abs(
+                np.remainder(f32 * np.float32((1.0 + 4.0 * amt) * 2.0), np.float32(2.0))
+                - np.float32(1.0)
+            )
+        if mode_id == 5:
+            c = f32 - np.float32(0.5)
+            return np.float32(0.5) + np.sign(c) * np.power(
+                np.abs(np.float32(2.0) * c), np.float32(1.0 + 3.0 * amt)
+            ) * np.float32(0.5)
+        pw = np.float32(np.clip(0.5 - 0.44 * amt, 0.05, 0.95))
+        return np.where(f32 < pw, np.float32(0.25), np.float32(0.75))
+    return np.asarray(kernel(f32, mode_id, amt), dtype=np.float32)
+
+
+def _max_abs_diff_f64_kernel(x: np.ndarray) -> float:
+    n = x.shape[0]
+    mx = 0.0
+    for i in range(1, n):
+        d = abs(x[i] - x[i - 1])
+        mx = max(mx, d)
+    return mx
+
+
+def _max_abs_diff_f32_kernel(x: np.ndarray) -> float:
+    n = x.shape[0]
+    mx = 0.0
+    for i in range(1, n):
+        d = abs(float(x[i]) - float(x[i - 1]))
+        mx = max(mx, d)
+    return mx
+
+
+def _lookup_table_f32_kernel(
+    table: np.ndarray,
+    phase_cycles: np.ndarray,
+) -> np.ndarray:
+    n = phase_cycles.shape[0]
+    m = table.shape[0]
+    mf = float(m)
+    out = np.empty(n, dtype=np.float32)
+    for i in range(n):
+        ph = float(phase_cycles[i])
+        frac = ph - np.floor(ph)
+        pos = frac * mf
+        i0 = int(pos)
+        if i0 >= m:
+            i0 = m - 1
+        elif i0 < 0:
+            i0 = 0
+        i1 = i0 + 1
+        if i1 >= m:
+            i1 = 0
+        f = pos - float(i0)
+        out[i] = np.float32((1.0 - f) * float(table[i0]) + f * float(table[i1]))
+    return out
+
+
+def lookup_table_f32(table: np.ndarray, phase_cycles: np.ndarray) -> np.ndarray:
+    """Bandlimited mipmapped single-pass float32 wavetable lookup."""
+    m = int(table.size)
+    if phase_cycles.size == 0:
+        return np.zeros(0, dtype=np.float32)
+    use_tbl = table
+    ph_c: np.ndarray
+    if phase_cycles.size > 1 and m >= 16:
+        if phase_cycles.dtype == np.float32:
+            diff_k = _get_jit_kernel(_max_abs_diff_f32_kernel)
+            ph_c = np.ascontiguousarray(phase_cycles, dtype=np.float32).reshape(-1)
+            max_inc = (
+                float(np.max(np.abs(np.diff(ph_c))))
+                if diff_k is _max_abs_diff_f32_kernel
+                else float(diff_k(ph_c))
+            )
+        else:
+            diff_k = _get_jit_kernel(_max_abs_diff_f64_kernel)
+            ph_c = np.ascontiguousarray(phase_cycles, dtype=np.float64).reshape(-1)
+            max_inc = (
+                float(np.max(np.abs(np.diff(ph_c))))
+                if diff_k is _max_abs_diff_f64_kernel
+                else float(diff_k(ph_c))
+            )
+        if max_inc > 1e-6:
+            max_h = int(0.45 / max_inc)
+            nyq_h = m // 2
+            if max_h < nyq_h:
+                spec = np.fft.rfft(table.astype(np.float64))
+                if max_h < 1:
+                    spec[1:] = 0.0
+                else:
+                    spec[max_h + 1 :] = 0.0
+                use_tbl = np.fft.irfft(spec, n=m)
+    else:
+        ph_c = np.ascontiguousarray(
+            phase_cycles,
+            dtype=np.float32 if phase_cycles.dtype == np.float32 else np.float64,
+        ).reshape(-1)
+    tbl32 = np.ascontiguousarray(use_tbl, dtype=np.float32).reshape(-1)
+    kernel = _get_jit_kernel(_lookup_table_f32_kernel)
+    if kernel is _lookup_table_f32_kernel:
+        pos = np.remainder(ph_c, 1.0) * float(m)
+        fl = np.floor(pos)
+        i0 = fl.astype(np.int64) % m
+        i1 = (i0 + 1) % m
+        f = (pos - fl).astype(np.float32)
+        return ((np.float32(1.0) - f) * tbl32[i0] + f * tbl32[i1]).astype(
+            np.float32, copy=False
+        )
+    return np.asarray(kernel(tbl32, ph_c), dtype=np.float32)
+
+
 def _zdf_svf_bandpass_kernel(
     x: np.ndarray,
     fc: np.ndarray,

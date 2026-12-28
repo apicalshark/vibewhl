@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
-from vibewhl.core.analysis import analyze_audio, compare_to_reference
+from vibewhl.core.analysis import compare_to_reference
 from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.delivery import (
     DeliveryPreset,
@@ -674,8 +674,14 @@ class _SessionMonitorMixin(_SessionMixinHost):
                 hint="Pass reference=AudioBuffer/path to compare_ab() or call session.set_reference(...).",
             )
 
-        mix_rep = analyze_audio(mix_buf, true_peak_dbtp=0.0)
-        ref_rep = analyze_audio(ref_buf, true_peak_dbtp=0.0)
+        from vibewhl.core.analysis import _analyze_ab_metrics
+
+        mix_rep = _analyze_ab_metrics(
+            mix_buf, include_phase_hotspots=True, use_cache=False
+        )
+        ref_rep = _analyze_ab_metrics(
+            ref_buf, include_phase_hotspots=False, use_cache=True
+        )
         mix_lufs = float(mix_rep.integrated_lufs)
         ref_lufs = float(ref_rep.integrated_lufs)
 

@@ -500,11 +500,15 @@ def _detect_key_from_resampled(
     import librosa
 
     if use_hpss and y.size >= 4096:
-        # Spectrogram-domain HPSS + direct harmonic chroma_stft avoids full-waveform ISTFT + CQT.
+        # Spectrogram-domain float32 HPSS + direct harmonic chroma_stft avoids ISTFT + CQT.
+        from vibewhl.core._hpss import hpss_spectrogram_f32
+
         n_fft = 2048
         eff_hop = max(int(hop_length), n_fft // 4)
-        stft_mag = np.abs(librosa.stft(y, n_fft=n_fft, hop_length=eff_hop))
-        s_harm, _ = librosa.decompose.hpss(stft_mag)
+        stft_mag = np.abs(librosa.stft(y, n_fft=n_fft, hop_length=eff_hop)).astype(
+            np.float32, copy=False
+        )
+        s_harm, _ = hpss_spectrogram_f32(stft_mag)
         s_use = (
             s_harm
             if float(np.sqrt(np.mean(s_harm.astype(np.float64) ** 2)))

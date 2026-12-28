@@ -261,20 +261,49 @@ def _transcribe_melody(
 
     import librosa
 
-    f0, voiced_flag, _ = librosa.pyin(
+    fmin_eff = float(max(30.0, fmin))
+    fmax_eff = float(min(sample_rate * 0.4, fmax))
+    fmin_yin = float(max(25.0, fmin_eff * 0.92))
+    fmax_yin = float(min(sample_rate * 0.45, fmax_eff * 1.08))
+
+    f0 = librosa.yin(
         mono,
-        fmin=float(max(30.0, fmin)),
-        fmax=float(min(sample_rate * 0.4, fmax)),
+        fmin=fmin_yin,
+        fmax=fmax_yin,
         sr=sample_rate,
         frame_length=frame_length,
         hop_length=hop_length,
-        resolution=0.5,
+        trough_threshold=0.15,
     )
     n_frames = int(f0.size)
     if n_frames == 0:
         return []
 
-    voiced = np.asarray(voiced_flag, dtype=bool) & np.isfinite(f0) & (f0 > 0.0)
+    rms = librosa.feature.rms(y=mono, frame_length=frame_length, hop_length=hop_length)[
+        0
+    ]
+    if rms.size < n_frames:
+        rms = np.pad(rms, (0, n_frames - rms.size), mode="edge")
+    rms = rms[:n_frames]
+    peak_rms = float(np.max(rms)) if rms.size > 0 else 0.0
+    if peak_rms <= 1e-6:
+        return []
+
+    flatness = librosa.feature.spectral_flatness(
+        y=mono, n_fft=frame_length, hop_length=hop_length
+    )[0]
+    if flatness.size < n_frames:
+        flatness = np.pad(flatness, (0, n_frames - flatness.size), mode="edge")
+    flatness = flatness[:n_frames]
+
+    rms_gate = max(1e-5, peak_rms * 0.08)
+    voiced = (
+        np.isfinite(f0)
+        & (f0 >= fmin_eff * 0.97)
+        & (f0 <= fmax_eff * 1.03)
+        & (rms >= rms_gate)
+        & (flatness < 0.35)
+    )
     if not np.any(voiced):
         return []
 
@@ -300,12 +329,6 @@ def _transcribe_melody(
                 )
             idx = end
 
-    rms = librosa.feature.rms(y=mono, frame_length=frame_length, hop_length=hop_length)[
-        0
-    ]
-    if rms.size < n_frames:
-        rms = np.pad(rms, (0, n_frames - rms.size), mode="edge")
-    rms = rms[:n_frames]
     voiced_rms = rms[pitches >= 0]
     ref_rms = (
         float(np.percentile(voiced_rms, 95))

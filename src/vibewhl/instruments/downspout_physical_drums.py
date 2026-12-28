@@ -31,6 +31,8 @@ from vibewhl.core.dsp import (
     apply_onset_micro_ramp,
     oversampled_saturate,
     polyblep_square_bank_os,
+    synth_decaying_modal_bank,
+    synth_harmonic_series_env_power_from_phase,
 )
 from vibewhl.core.errors import ParameterValidationError
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
@@ -174,24 +176,32 @@ def _modal_strike(
     rng: np.random.Generator,
 ) -> np.ndarray:
     """Synthesize a damped modal resonator bar/plate/membrane strike."""
-    out = np.zeros(n_samples, dtype=np.float32)
     if n_samples <= 0:
-        return out
-    t_full = np.arange(n_samples, dtype=np.float32) * np.float32(1.0 / SAMPLE_RATE)
+        return np.zeros(0, dtype=np.float32)
     nyq = SAMPLE_RATE * 0.44
+    m_freqs: list[float] = []
+    m_amps: list[float] = []
+    m_decays: list[float] = []
     for r, d_s, a in zip(ratios, decays_s, amps, strict=True):
         f = freq_hz * r
         if f >= nyq or f <= 15.0:
             continue
-        d_eff = max(0.005, float(d_s))
-        # -120 dB decay horizon: exp(-13.82) ~= 1e-6
-        n_mode = min(n_samples, max(1, int(np.ceil(13.82 * d_eff * SAMPLE_RATE))))
-        t_m = t_full[:n_mode]
-        env = np.exp(t_m * np.float32(-1.0 / d_eff))
-        out[:n_mode] += np.float32(a) * np.sin(t_m * np.float32(2.0 * np.pi * f)) * env
+        m_freqs.append(f)
+        m_amps.append(float(a))
+        m_decays.append(max(0.005, float(d_s)))
+    if m_freqs:
+        out = synth_decaying_modal_bank(
+            n_samples,
+            np.array(m_freqs, dtype=np.float64),
+            np.array(m_amps, dtype=np.float64),
+            np.array(m_decays, dtype=np.float64),
+            np.zeros(len(m_freqs), dtype=np.float64),
+        )
+    else:
+        out = np.zeros(n_samples, dtype=np.float32)
     if strike_noise > 1e-4:
         n_click = min(n_samples, max(1, round(0.080 * SAMPLE_RATE)))
-        t_c = t_full[:n_click]
+        t_c = np.arange(n_click, dtype=np.float32) * np.float32(1.0 / SAMPLE_RATE)
         click_env = np.exp(t_c * np.float32(-1.0 / 0.004))
         noise = (
             rng.standard_normal(n_click).astype(np.float32)
@@ -270,22 +280,28 @@ class BoreSynth(_DownspoutBaseSynth):
             tuning=tuning,
         )
         rng = np.random.default_rng(self.seed)
+        slope = 1.65 - 0.85 * self.breath_pressure * self.bell_flare
+        all_h_weights = 1.0 / np.power(np.arange(1, 15, dtype=np.float64), slope)
+        drive = np.float32(1.2 + 2.0 * self.lip_tension * self.breath_pressure)
         for idx, (s0, n_s, gate_s, f_hz, vel, pan, _mp) in enumerate(spans):
-            t = np.arange(n_s, dtype=np.float64) / float(SAMPLE_RATE)
+            t32 = np.arange(n_s, dtype=np.float32) * np.float32(1.0 / SAMPLE_RATE)
             env = _adsr(n_s, gate_s, self.attack_s, 0.12, 0.86, self.release_s).astype(
-                np.float64
+                np.float32, copy=False
             )
-            vib = 1.0 + 0.004 * np.sin(2.0 * np.pi * self.vibrato_hz * t) * np.minimum(
-                1.0, t / 0.25
+            vib = np.float32(1.0) + np.float32(0.004) * np.sin(
+                t32 * np.float32(2.0 * np.pi * self.vibrato_hz)
+            ) * np.minimum(np.float32(1.0), t32 * np.float32(4.0))
+            ph = (2.0 * np.pi * f_hz / float(SAMPLE_RATE)) * np.cumsum(
+                vib.astype(np.float64)
             )
-            ph = 2.0 * np.pi * np.cumsum(f_hz * vib) / float(SAMPLE_RATE)
-            brassy = np.zeros(n_s, dtype=np.float64)
-            max_h = min(14, int((SAMPLE_RATE * 0.42) / max(20.0, f_hz)))
-            slope = 1.65 - 0.85 * self.breath_pressure * self.bell_flare
-            for h in range(1, max(2, max_h) + 1):
-                h_env = np.power(np.clip(env, 0.0, 1.0), 0.7 + 0.22 * (h - 1))
-                brassy += (1.0 / (h**slope)) * np.sin(h * ph + 0.1 * h) * h_env
-            drive = 1.2 + 2.0 * self.lip_tension * self.breath_pressure
+            n_h = max(2, min(14, int((SAMPLE_RATE * 0.42) / max(20.0, f_hz))))
+            brassy = synth_harmonic_series_env_power_from_phase(
+                ph + 0.1,
+                env,
+                all_h_weights[:n_h],
+                base_exp=0.7,
+                step_exp=0.22,
+            )
             voice = (
                 oversampled_saturate(
                     brassy * drive,
@@ -293,18 +309,21 @@ class BoreSynth(_DownspoutBaseSynth):
                     oversample=4,
                     sample_rate=SAMPLE_RATE,
                     linear_threshold=0.05,
-                ).astype(np.float64)
+                ).astype(np.float32, copy=False)
                 * env
             )
             breath = _sosfilt(
                 _biquad_bandpass_sos(min(3200.0, f_hz * 3.5), 1.4),
-                rng.standard_normal(n_s),
+                rng.standard_normal(n_s).astype(np.float32),
                 axis=0,
-            ) * (0.04 * self.breath_pressure * np.exp(-t / 0.06))
+            ).astype(np.float32, copy=False) * (
+                np.float32(0.04 * self.breath_pressure)
+                * np.exp(t32 * np.float32(-1.0 / 0.06))
+            )
             _mix_mono(
                 out,
                 s0,
-                (voice + breath) * vel * 0.55 * self.gain,
+                (voice + breath) * np.float32(vel * 0.55 * self.gain),
                 pan=pan + ((idx % 2) - 0.5) * 0.08,
             )
         return self._finalize(out, cc_events, tl, total)
