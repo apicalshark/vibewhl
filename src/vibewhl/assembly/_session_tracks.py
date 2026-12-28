@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 
 import vibewhl.assembly._session_mix_helpers as _mix_h
+from vibewhl.assembly._session_folders import cascade_group_members
 from vibewhl.assembly._session_models import (
     ModulationRoute,
     SendsSpec,
@@ -18,6 +19,10 @@ from vibewhl.assembly._session_pdc import rewrite_session_fx_sidechain_keys
 from vibewhl.assembly._session_scene import (
     resolve_track_aftertouch_events,
     resolve_track_midi_events,
+)
+from vibewhl.assembly._session_spatial import (
+    remove_spatial_placement,
+    rename_spatial_placement,
 )
 from vibewhl.core.articulation import ArticulationMap
 from vibewhl.core.automation import AutomationLane
@@ -379,16 +384,11 @@ class _SessionTracksMixin(_SessionMixinHost):
                 sc for sc in self.sidechains if sc.target != name and sc.trigger != name
             ]
         rewrite_session_fx_sidechain_keys(self, name, None, kind="track")
-        for vca in self.vca_groups.values():
-            vca.members = [m for m in vca.members if m not in (name, f"track:{name}")]
-        for lg in self.link_groups.values():
-            lg.members = [m for m in lg.members if m not in (name, f"track:{name}")]
+        cascade_group_members(self, name, None, prefix="track")
         for fld in self.folders.values():
             if name in fld.children:
                 fld.children = [c for c in fld.children if c != name]
-        spatial = getattr(self, "_spatial_placements", None)
-        if isinstance(spatial, dict):
-            spatial.pop(name, None)
+        remove_spatial_placement(self, name)
         if name not in self.buses:
             for cm in getattr(self, "_cue_mixes", {}).values():
                 if name in cm.sends:
@@ -490,33 +490,11 @@ class _SessionTracksMixin(_SessionMixinHost):
                 if sc.trigger == old_name:
                     sc.trigger = new_name
         rewrite_session_fx_sidechain_keys(self, old_name, new_name, kind="track")
-        for vca in self.vca_groups.values():
-            vca.members = [
-                (
-                    new_name
-                    if m == old_name
-                    else (f"track:{new_name}" if m == f"track:{old_name}" else m)
-                )
-                for m in vca.members
-            ]
-        for lg in self.link_groups.values():
-            lg.members = [
-                (
-                    new_name
-                    if m == old_name
-                    else (f"track:{new_name}" if m == f"track:{old_name}" else m)
-                )
-                for m in lg.members
-            ]
+        cascade_group_members(self, old_name, new_name, prefix="track")
         for fld in self.folders.values():
             if old_name in fld.children:
                 fld.children = [new_name if c == old_name else c for c in fld.children]
-        spatial = getattr(self, "_spatial_placements", None)
-        if isinstance(spatial, dict) and old_name in spatial:
-            rebuilt_spatial: dict[str, dict[str, Any]] = {}
-            for sk, sv in spatial.items():
-                rebuilt_spatial[new_name if sk == old_name else sk] = sv
-            object.__setattr__(self, "_spatial_placements", rebuilt_spatial)
+        rename_spatial_placement(self, old_name, new_name)
         if old_name not in self.buses:
             for cm in getattr(self, "_cue_mixes", {}).values():
                 if old_name in cm.sends:

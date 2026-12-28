@@ -137,7 +137,7 @@ vibewhl banks
 # List curated genre production palettes (orchestral, rock, jazz_lofi, electronic, etc.)
 vibewhl genres
 
-# Inspect built-in instrument engines (190) and FXChain stages (299)
+# Inspect built-in instrument engines (191) and FXChain stages (299)
 vibewhl catalog
 vibewhl catalog --kind modulators
 vibewhl catalog reverb

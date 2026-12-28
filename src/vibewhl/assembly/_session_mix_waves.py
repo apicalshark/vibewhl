@@ -481,3 +481,110 @@ def apply_track_channel_strip_helper(
         )
     )
     return aligned, post_fx, pre_fx_buf, pre_fader_aligned, post_fader_unpanned
+
+
+def record_tap_capture_helper(
+    tap_capture: dict[str, dict[str, AudioBuffer]] | None,
+    track_name: str,
+    *,
+    pre_fx: AudioBuffer | None,
+    pre_fader: AudioBuffer | None,
+    post_fader: AudioBuffer,
+    internal_total: int,
+) -> None:
+    """Record pre_fx, pre_fader, and post_fader tap buffers for a track when requested."""
+    if tap_capture is None:
+        return
+    tap_capture[track_name] = {
+        "pre_fx": (
+            pre_fx if pre_fx is not None else AudioBuffer.silence(internal_total)
+        ),
+        "pre_fader": pre_fader if pre_fader is not None else post_fader,
+        "post_fader": post_fader,
+    }
+
+
+def finalize_tap_capture_helper(
+    tap_capture: dict[str, dict[str, AudioBuffer]] | None,
+    pdc_plan: dict[str, Any],
+    max_pdc: int,
+    total: int,
+) -> None:
+    """Trim captured track tap buffers (pre_fx, pre_fader, post_fader) to output length."""
+    if tap_capture is None:
+        return
+    from vibewhl.assembly._session_pdc import trim_latency_buffer
+
+    for tn, tdict in list(tap_capture.items()):
+        t_lat = pdc_plan["track_out_lat"].get(tn, 0) if max_pdc > 0 else 0
+        tap_capture[tn] = {
+            "pre_fx": trim_latency_buffer(tdict["pre_fx"], 0, total),
+            "pre_fader": trim_latency_buffer(tdict["pre_fader"], t_lat, total),
+            "post_fader": trim_latency_buffer(tdict["post_fader"], t_lat, total),
+        }
+
+
+def commit_bus_wave_node_helper(
+    *,
+    nn: str,
+    mode: str,
+    meta: tuple[Any, ...],
+    computed: dict[tuple[str, str], Any],
+    audible_buses: set[str] | None,
+    cache: Any,
+    rendered_buses: dict[str, AudioBuffer],
+    route_sends: Any,
+    pdc_plan: dict[str, Any],
+    max_pdc: int,
+    buses_to_master: set[str],
+    active_buses: set[str],
+    mix_raw_arr: np.ndarray,
+    bus_accum: dict[str, np.ndarray],
+    accum_inplace: Any,
+) -> None:
+    """Commit a computed or reused bus wave node into stems, sends, and downstream accumulators."""
+    from vibewhl.assembly._session_pdc import pdc_bus_delta, pdc_master_delta
+
+    bus, bus_sends = meta[1], meta[2]
+    b_is_audible = audible_buses is None or nn in audible_buses
+    if mode == "reused":
+        cb = meta[3]
+        b_buf = cb["buf"]
+        bus_pre_fader = cb["pre_fader"]
+        bus_post_fader_unpanned = cb["post_fader_unpanned"]
+        bus_pre_fx = cb.get("pre_fx")
+    else:
+        b_buf, bus_pre_fader, bus_post_fader_unpanned, bus_pre_fx = computed[
+            ("bus", nn)
+        ]
+        cache.mark_changed("bus", nn)
+    cache.record_bus(
+        nn,
+        buf=b_buf,
+        pre_fader=bus_pre_fader,
+        post_fader_unpanned=bus_post_fader_unpanned,
+        pre_fx=bus_pre_fx,
+    )
+    rendered_buses[nn] = b_buf
+    route_sends(
+        "bus",
+        nn,
+        bus_sends,
+        b_buf,
+        bus_pre_fader,
+        bus_post_fader_unpanned,
+        bus_pre_fx,
+        b_is_audible,
+    )
+    out_target = bus.output_bus
+    b_lat = pdc_plan["bus_out_lat"].get(nn, 0) if max_pdc else 0
+    if out_target is None or out_target == "master":
+        if nn in buses_to_master:
+            accum_inplace(mix_raw_arr, b_buf, pdc_master_delta(pdc_plan, b_lat))
+    elif out_target in active_buses and (
+        b_is_audible or (audible_buses is not None and out_target not in audible_buses)
+    ):
+        accum_inplace(
+            bus_accum[out_target], b_buf, pdc_bus_delta(pdc_plan, out_target, b_lat)
+        )
+        cache.cur_bus_contributors[out_target].add(("bus", nn))

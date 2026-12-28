@@ -10,6 +10,7 @@ import vibewhl.assembly._session_validation_helpers as _val_h
 from vibewhl.assembly._render_plan import (
     _UNSET_MIX_SUBTYPE,
     resolve_mix_subtype_alias,
+    validate_session_exports,
     validate_session_preflight_fields,
 )
 from vibewhl.assembly._session_freeze import (
@@ -21,6 +22,7 @@ from vibewhl.assembly._session_models import (
     ModulationRoute,
     _normalize_sends,
 )
+from vibewhl.assembly._session_spatial import validate_spatial_placements
 from vibewhl.core._dag import topological_sort_with_cycle
 from vibewhl.core.analysis import CurveMode
 from vibewhl.core.buffer import AudioBuffer, ClipGuard
@@ -773,75 +775,14 @@ class _SessionValidationMixin(_SessionMixinHost):
                         hint="Break the cycle across tracks, buses, sidechains, or modulator triggers.",
                     )
 
-        # 6c. Validate 3D spatial placements
-        spatial_map = getattr(self, "_spatial_placements", None)
-        if isinstance(spatial_map, Mapping):
-            for sp_track, sp_cfg in spatial_map.items():
-                if sp_track not in self.tracks:
-                    report.add_error(
-                        code="unknown_spatial_track",
-                        location=f"spatial_placements.{sp_track}",
-                        message=f"Spatial placement references unknown track '{sp_track}'.",
-                        hint="Remove the stale spatial placement or add the track first.",
-                    )
-                    continue
-                if not isinstance(sp_cfg, Mapping):
-                    report.add_error(
-                        code="invalid_spatial_placement",
-                        location=f"spatial_placements.{sp_track}",
-                        message=f"Spatial placement for track '{sp_track}' must be a mapping.",
-                    )
-                    continue
-                role_val = str(sp_cfg.get("role", "object")).strip().lower()
-                if role_val not in ("bed", "object"):
-                    report.add_error(
-                        code="invalid_spatial_role",
-                        location=f"spatial_placements.{sp_track}.role",
-                        message=f"Invalid spatial role {sp_cfg.get('role')!r} for track '{sp_track}'.",
-                        hint="Use 'object' or 'bed'.",
-                    )
-                for coord_key in (
-                    "azimuth_deg",
-                    "elevation_deg",
-                    "distance_m",
-                    "lfe_send",
-                ):
-                    raw_v = sp_cfg.get(
-                        coord_key, 0.0 if coord_key != "distance_m" else 1.0
-                    )
-                    try:
-                        fv = float(raw_v)
-                    except (TypeError, ValueError):
-                        fv = float("nan")
-                    if not math.isfinite(fv):
-                        report.add_error(
-                            code="invalid_spatial_coordinate",
-                            location=f"spatial_placements.{sp_track}.{coord_key}",
-                            message=f"Spatial {coord_key} for track '{sp_track}' must be finite, got {raw_v!r}.",
-                        )
-                    elif coord_key == "distance_m" and fv <= 0.0:
-                        report.add_error(
-                            code="invalid_spatial_distance",
-                            location=f"spatial_placements.{sp_track}.distance_m",
-                            message=f"Spatial distance_m for track '{sp_track}' must be > 0, got {fv}.",
-                        )
-                    elif coord_key == "lfe_send" and not (0.0 <= fv <= 1.0):
-                        report.add_error(
-                            code="invalid_spatial_lfe_send",
-                            location=f"spatial_placements.{sp_track}.lfe_send",
-                            message=f"Spatial lfe_send for track '{sp_track}' must be in [0.0, 1.0], got {fv}.",
-                        )
-
-        # 7. Export, WAV, curve, metadata, and M4A / ffmpeg preflight
+        # 6c. Validate 3D spatial placements & 7. Export/WAV/M4A preflight
+        validate_spatial_placements(self, report)
         _val_h.validate_export_options_helper(
             report,
             clip_guard=clip_guard,
             dither=dither,
             report_curve_mode=report_curve_mode,
         )
-
-        from vibewhl.assembly._render_plan import validate_session_exports
-
         validate_session_exports(
             self,
             report,
@@ -853,5 +794,4 @@ class _SessionValidationMixin(_SessionMixinHost):
             metadata=metadata,
             include_metadata=include_metadata,
         )
-
         return report

@@ -498,9 +498,9 @@ class AudioPitchMap:
                 parameter="fmin_hz",
                 value=fmin_hz,
             )
-        if not math.isfinite(float(fmax_hz)) or float(fmax_hz) <= float(fmin_hz):
+        if not math.isfinite(float(fmax_hz)) or float(fmax_hz) <= 0.0:
             raise ParameterValidationError(
-                f"fmax_hz must be finite and > fmin_hz ({fmin_hz}), got {fmax_hz}",
+                f"fmax_hz must be finite and > 0, got {fmax_hz}",
                 parameter="fmax_hz",
                 value=fmax_hz,
             )

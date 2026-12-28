@@ -290,6 +290,16 @@ _ENGINE_CAPABILITY_DETAILS: dict[str, dict[str, Any]] = {
         "supports_round_robin": False,
         "supports_layering": True,
     },
+    "ModularSynth": {
+        "polyphonic": True,
+        "jit_compiled": False,
+        "external_assets": False,
+        "per_note_expression": True,
+        "supports_microtuning": True,
+        "supports_velocity_layers": False,
+        "supports_round_robin": False,
+        "supports_layering": False,
+    },
     "SFX": {
         "polyphonic": False,
         "jit_compiled": True,

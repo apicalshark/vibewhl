@@ -13,7 +13,6 @@ from vibewhl.core.automation import (
     apply_gain_db_curve,
     apply_pan_automation,
     apply_pan_curve,
-    apply_volume_automation,
     apply_width_automation,
     apply_width_curve,
 )
@@ -549,44 +548,24 @@ def apply_legacy_automation_clips_helper(
             if not lane.points:
                 continue
             if legacy_cat == "volume":
+                vc = lane.evaluate(tl, aligned.num_samples, default=0.0)
                 if pdc_offset > 0:
-                    vc = shift_curve_right(
-                        lane.evaluate(tl, aligned.num_samples, default=0.0), pdc_offset
-                    )
-                    aligned = apply_gain_db_curve(aligned, vc)
-                    if post_fader_unpanned is not None:
-                        post_fader_unpanned = apply_gain_db_curve(
-                            post_fader_unpanned, vc
-                        )
-                else:
-                    aligned = apply_volume_automation(aligned, lane, tl)
-                    if post_fader_unpanned is not None:
-                        post_fader_unpanned = apply_volume_automation(
-                            post_fader_unpanned, lane, tl
-                        )
+                    vc = shift_curve_right(vc, pdc_offset)
+                aligned = apply_gain_db_curve(aligned, vc)
+                if post_fader_unpanned is not None:
+                    post_fader_unpanned = apply_gain_db_curve(post_fader_unpanned, vc)
             elif legacy_cat == "pan":
+                pc = lane.evaluate(tl, aligned.num_samples, default=0.0)
                 if pdc_offset > 0:
-                    pc = shift_curve_right(
-                        lane.evaluate(tl, aligned.num_samples, default=0.0), pdc_offset
-                    )
-                    aligned = apply_pan_curve(
-                        aligned,
-                        pc,
-                        mode=track.pan_mode,
-                        pan_law=eff_track_law,
-                        pan_l=track.pan_l,
-                        pan_r=track.pan_r,
-                    )
-                else:
-                    aligned = apply_pan_automation(
-                        aligned,
-                        lane,
-                        tl,
-                        mode=track.pan_mode,
-                        pan_law=eff_track_law,
-                        pan_l=track.pan_l,
-                        pan_r=track.pan_r,
-                    )
+                    pc = shift_curve_right(pc, pdc_offset)
+                aligned = apply_pan_curve(
+                    aligned,
+                    pc,
+                    mode=track.pan_mode,
+                    pan_law=eff_track_law,
+                    pan_l=track.pan_l,
+                    pan_r=track.pan_r,
+                )
         else:
             out_data = aligned.data.copy()
             unpanned_data = (

@@ -5,6 +5,7 @@ import warnings
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
+from vibewhl.assembly._session_folders import cascade_group_members
 from vibewhl.assembly._session_models import (
     Bus,
     MixLinkGroup,
@@ -15,18 +16,14 @@ from vibewhl.assembly._session_models import (
     _rename_send_target,
     _snapshot_sends,
 )
-from vibewhl.core.automation import (
-    AutomationLane,
-)
+from vibewhl.core.automation import AutomationLane
 from vibewhl.core.buffer import PanLaw, PanMode
 from vibewhl.core.errors import (
     LookupValidationError,
     ParameterValidationError,
     VibewhlDeprecationWarning,
 )
-from vibewhl.core.playlist import (
-    AutomationClip,
-)
+from vibewhl.core.playlist import AutomationClip
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
 
@@ -321,10 +318,7 @@ class _SessionBusesMixin(_SessionMixinHost):
             if other.output_bus == name:
                 other.output_bus = None
             other.sends = _remove_send_target(other.sends, name)
-        for vca in self.vca_groups.values():
-            vca.members = [m for m in vca.members if m not in (name, f"bus:{name}")]
-        for lg in self.link_groups.values():
-            lg.members = [m for m in lg.members if m not in (name, f"bus:{name}")]
+        cascade_group_members(self, name, None, prefix="bus")
         for fld in self.folders.values():
             if fld.bus == name:
                 fld.bus = None
@@ -439,24 +433,7 @@ class _SessionBusesMixin(_SessionMixinHost):
             if other.output_bus == old_name:
                 other.output_bus = new_name
             other.sends = _rename_send_target(other.sends, old_name, new_name)
-        for vca in self.vca_groups.values():
-            vca.members = [
-                (
-                    new_name
-                    if m == old_name
-                    else (f"bus:{new_name}" if m == f"bus:{old_name}" else m)
-                )
-                for m in vca.members
-            ]
-        for lg in self.link_groups.values():
-            lg.members = [
-                (
-                    new_name
-                    if m == old_name
-                    else (f"bus:{new_name}" if m == f"bus:{old_name}" else m)
-                )
-                for m in lg.members
-            ]
+        cascade_group_members(self, old_name, new_name, prefix="bus")
         for fld in self.folders.values():
             if fld.bus == old_name:
                 fld.bus = new_name
@@ -777,39 +754,35 @@ class _SessionBusesMixin(_SessionMixinHost):
                 obj.sends = _snapshot_sends(sends)  # type: ignore[attr-defined]
         return group
 
-    def _is_effectively_muted(self, owner_kind: str, owner: str) -> bool:
-        overrides = getattr(self, "_mute_overrides", None)
-        if overrides is not None:
-            key = (owner_kind, owner)
-            if key in overrides:
-                if overrides[key]:
-                    return True
-                return any(vca.mute for vca in self._vca_groups_for(owner_kind, owner))
-        obj = self.tracks[owner] if owner_kind == "track" else self.buses[owner]
-        if obj.mute:
-            return True
-        if any(vca.mute for vca in self._vca_groups_for(owner_kind, owner)):
-            return True
+    def _any_linked_flag(
+        self, owner_kind: str, owner: str, link_attr: str, flag_attr: str
+    ) -> bool:
         for grp in self._link_groups_for(owner_kind, owner):
-            if not grp.link_mute:
+            if not getattr(grp, link_attr, False):
                 continue
             for member in grp.members:
                 res = self._resolve_link_member_obj(member)
-                if res is not None and bool(getattr(res[2], "mute", False)):
+                if res is not None and bool(getattr(res[2], flag_attr, False)):
                     return True
         return False
 
+    def _is_effectively_muted(self, owner_kind: str, owner: str) -> bool:
+        overrides = getattr(self, "_mute_overrides", None)
+        if overrides is not None and (owner_kind, owner) in overrides:
+            return bool(overrides[(owner_kind, owner)]) or any(
+                vca.mute for vca in self._vca_groups_for(owner_kind, owner)
+            )
+        obj = self.tracks[owner] if owner_kind == "track" else self.buses[owner]
+        return (
+            bool(obj.mute)
+            or any(vca.mute for vca in self._vca_groups_for(owner_kind, owner))
+            or self._any_linked_flag(owner_kind, owner, "link_mute", "mute")
+        )
+
     def _is_effectively_soloed(self, owner_kind: str, owner: str) -> bool:
         obj = self.tracks[owner] if owner_kind == "track" else self.buses[owner]
-        if obj.solo:
-            return True
-        if any(vca.solo for vca in self._vca_groups_for(owner_kind, owner)):
-            return True
-        for grp in self._link_groups_for(owner_kind, owner):
-            if not grp.link_solo:
-                continue
-            for member in grp.members:
-                res = self._resolve_link_member_obj(member)
-                if res is not None and bool(getattr(res[2], "solo", False)):
-                    return True
-        return False
+        return (
+            bool(obj.solo)
+            or any(vca.solo for vca in self._vca_groups_for(owner_kind, owner))
+            or self._any_linked_flag(owner_kind, owner, "link_solo", "solo")
+        )

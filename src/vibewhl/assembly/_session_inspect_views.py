@@ -5,16 +5,11 @@ import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
-from vibewhl.assembly._session_models import (
-    _normalize_sends,
-)
+from vibewhl.assembly._session_models import _normalize_sends
+from vibewhl.assembly._session_spatial import serialize_spatial_placements_view
 from vibewhl.core.midi_fx_rack import MidiFXRack
-from vibewhl.core.modulation import (
-    _modulator_params,
-)
-from vibewhl.core.playlist import (
-    clip_summary,
-)
+from vibewhl.core.modulation import _modulator_params
+from vibewhl.core.playlist import clip_summary
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 
 if TYPE_CHECKING:
@@ -646,20 +641,9 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 "fx_stages": self._fx_stage_names(self.control_room.fx),
                 "fx_stage_details": self._fx_stage_details(self.control_room.fx),
             },
-            "spatial_placements": {
-                str(tname): {
-                    "azimuth_deg": self._json_safe(sp.get("azimuth_deg", 0.0)),
-                    "elevation_deg": self._json_safe(sp.get("elevation_deg", 0.0)),
-                    "distance_m": self._json_safe(sp.get("distance_m", 1.0)),
-                    "role": str(sp.get("role", "object")),
-                    "lfe_send": self._json_safe(sp.get("lfe_send", 0.0)),
-                    "has_azimuth_lane": sp.get("azimuth_lane") is not None,
-                    "has_elevation_lane": sp.get("elevation_lane") is not None,
-                    "has_distance_lane": sp.get("distance_lane") is not None,
-                }
-                for tname, sp in getattr(self, "_spatial_placements", {}).items()
-                if isinstance(sp, dict)
-            },
+            "spatial_placements": serialize_spatial_placements_view(
+                self, self._json_safe
+            ),
             "cue_mixes": {
                 cname: {
                     "name": cm.name,

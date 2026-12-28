@@ -26,22 +26,22 @@ from vibewhl.assembly._session_mix_helpers import (
 )
 from vibewhl.assembly._session_mix_waves import (
     apply_track_channel_strip_helper,
+    commit_bus_wave_node_helper,
     compute_bus_node_helper,
     compute_track_node_helper,
     execute_wave_jobs,
+    finalize_tap_capture_helper,
     node_uses_dawdreamer,
+    record_tap_capture_helper,
 )
-from vibewhl.assembly._session_models import (
-    ModulationRoute,
-    SendRoute,
-    Track,
-)
+from vibewhl.assembly._session_models import ModulationRoute, SendRoute, Track
 from vibewhl.assembly._session_multiout import (
     is_live_multiout_track,
     try_render_and_route_multiout,
 )
 from vibewhl.assembly._session_pdc import (
     finalize_pdc_outputs,
+    make_mix_graph_sidechain_resolvers,
     pdc_bus_delta,
     pdc_master_delta,
     resolve_shifted_bus_lane,
@@ -305,14 +305,13 @@ class _SessionMixGraphMixin(_SessionMixinHost):
         def _apply_fader_param(
             buf: AudioBuffer, owner_kind: str, owner: str, static_fader_db: float
         ) -> AudioBuffer:
-            pdc_off = 0
-            if max_pdc > 0:
-                if owner_kind == "track":
-                    pdc_off = pdc_plan["track_out_lat"].get(owner, 0)
-                elif owner_kind == "bus":
-                    pdc_off = pdc_plan["bus_out_lat"].get(
-                        owner, pdc_plan["bus_in_lat"].get(owner, 0)
-                    )
+            pdc_off = (
+                pdc_plan["track_out_lat"].get(owner, 0)
+                if owner_kind == "track"
+                else pdc_plan["bus_out_lat"].get(
+                    owner, pdc_plan["bus_in_lat"].get(owner, 0)
+                )
+            )
             return apply_fader_param_helper(
                 buf,
                 param_curves,
@@ -322,13 +321,10 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                 self._vca_groups_for(owner_kind, owner),
                 tl,
                 internal_total,
-                pdc_offset=pdc_off,
+                pdc_offset=pdc_off if max_pdc > 0 else 0,
             )
 
         _accum_inplace = accum_inplace_helper
-
-        from vibewhl.assembly._session_pdc import make_mix_graph_sidechain_resolvers
-
         _resolve_sidechain_trigger, _make_fx_sc_res = (
             make_mix_graph_sidechain_resolvers(
                 self,
@@ -620,18 +616,16 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                                 route_track_sends=_route_mo_sends,
                                 pdc_plan=pdc_plan if max_pdc > 0 else None,
                             ):
-                                if tap_capture is not None:
-                                    tap_capture[nn] = {
-                                        "pre_fx": rendered_stems.get(
-                                            nn, AudioBuffer.silence(internal_total)
-                                        ),
-                                        "pre_fader": rendered_post_fx.get(
-                                            nn, AudioBuffer.silence(internal_total)
-                                        ),
-                                        "post_fader": rendered_stems.get(
-                                            nn, AudioBuffer.silence(internal_total)
-                                        ),
-                                    }
+                                record_tap_capture_helper(
+                                    tap_capture,
+                                    nn,
+                                    pre_fx=rendered_stems.get(nn),
+                                    pre_fader=rendered_post_fx.get(nn),
+                                    post_fader=rendered_stems.get(
+                                        nn, AudioBuffer.silence(internal_total)
+                                    ),
+                                    internal_total=internal_total,
+                                )
                                 cache.mark_changed("track", nn)
                                 continue
                         if mode == "reused":
@@ -672,20 +666,14 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                         )
                         if is_audible:
                             rendered_stems[nn] = aligned
-                        if tap_capture is not None:
-                            tap_capture[nn] = {
-                                "pre_fx": (
-                                    pre_fx_for_sends
-                                    if pre_fx_for_sends is not None
-                                    else AudioBuffer.silence(internal_total)
-                                ),
-                                "pre_fader": (
-                                    pre_fader_aligned
-                                    if pre_fader_aligned is not None
-                                    else aligned
-                                ),
-                                "post_fader": aligned,
-                            }
+                        record_tap_capture_helper(
+                            tap_capture,
+                            nn,
+                            pre_fx=pre_fx_for_sends,
+                            pre_fader=pre_fader_aligned,
+                            post_fader=aligned,
+                            internal_total=internal_total,
+                        )
                         _route_sends(
                             "track",
                             nn,
@@ -740,62 +728,23 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                                 )
                                 cache.cur_bus_contributors[track.bus].add(("track", nn))
                     else:
-                        bus, bus_sends = meta[1], meta[2]
-                        b_is_audible = audible_buses is None or nn in audible_buses
-                        if mode == "reused":
-                            cb = meta[3]
-                            b_buf = cb["buf"]
-                            bus_pre_fader = cb["pre_fader"]
-                            bus_post_fader_unpanned = cb["post_fader_unpanned"]
-                            bus_pre_fx = cb.get("pre_fx")
-                        else:
-                            (
-                                b_buf,
-                                bus_pre_fader,
-                                bus_post_fader_unpanned,
-                                bus_pre_fx,
-                            ) = computed[(nk, nn)]
-                            cache.mark_changed("bus", nn)
-                        cache.record_bus(
-                            nn,
-                            buf=b_buf,
-                            pre_fader=bus_pre_fader,
-                            post_fader_unpanned=bus_post_fader_unpanned,
-                            pre_fx=bus_pre_fx,
+                        commit_bus_wave_node_helper(
+                            nn=nn,
+                            mode=mode,
+                            meta=meta,
+                            computed=computed,
+                            audible_buses=audible_buses,
+                            cache=cache,
+                            rendered_buses=rendered_buses,
+                            route_sends=_route_sends,
+                            pdc_plan=pdc_plan,
+                            max_pdc=max_pdc,
+                            buses_to_master=buses_to_master,
+                            active_buses=active_buses,
+                            mix_raw_arr=mix_raw_arr,
+                            bus_accum=bus_accum,
+                            accum_inplace=_accum_inplace,
                         )
-                        rendered_buses[nn] = b_buf
-                        _route_sends(
-                            "bus",
-                            nn,
-                            bus_sends,
-                            b_buf,
-                            bus_pre_fader,
-                            bus_post_fader_unpanned,
-                            bus_pre_fx,
-                            b_is_audible,
-                        )
-                        out_target = bus.output_bus
-                        b_lat = pdc_plan["bus_out_lat"].get(nn, 0) if max_pdc else 0
-                        if out_target is None or out_target == "master":
-                            if nn in buses_to_master:
-                                _accum_inplace(
-                                    mix_raw_arr,
-                                    b_buf,
-                                    pdc_master_delta(pdc_plan, b_lat),
-                                )
-                        elif out_target in active_buses and (
-                            b_is_audible
-                            or (
-                                audible_buses is not None
-                                and out_target not in audible_buses
-                            )
-                        ):
-                            _accum_inplace(
-                                bus_accum[out_target],
-                                b_buf,
-                                pdc_bus_delta(pdc_plan, out_target, b_lat),
-                            )
-                            cache.cur_bus_contributors[out_target].add(("bus", nn))
                 reclaimed_bytes += estimate_reclaimed_buffer_bytes(computed)
                 computed.clear()
                 if reclaimed_bytes >= gc_threshold_bytes:
@@ -825,18 +774,7 @@ class _SessionMixGraphMixin(_SessionMixinHost):
             total,
             out_curves,
         )
-        if tap_capture is not None:
-            from vibewhl.assembly._session_pdc import trim_latency_buffer
-
-            for tn, tdict in list(tap_capture.items()):
-                t_lat = pdc_plan["track_out_lat"].get(tn, 0) if max_pdc > 0 else 0
-                tap_capture[tn] = {
-                    "pre_fx": trim_latency_buffer(tdict["pre_fx"], 0, total),
-                    "pre_fader": trim_latency_buffer(tdict["pre_fader"], t_lat, total),
-                    "post_fader": trim_latency_buffer(
-                        tdict["post_fader"], t_lat, total
-                    ),
-                }
+        finalize_tap_capture_helper(tap_capture, pdc_plan, max_pdc, total)
 
         cache.finalize_out_cache(
             active_tracks=active_tracks,

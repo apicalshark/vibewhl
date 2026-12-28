@@ -207,4 +207,106 @@ class _SessionSpatialMixin(_SessionMixinHost):
         )
 
 
-__all__ = ["SpatialRenderFormat", "_SessionSpatialMixin"]
+def validate_spatial_placements(session: Any, report: Any) -> None:
+    """Validate 3D spatial placements attached to a Session."""
+    import math
+    from collections.abc import Mapping
+
+    spatial_map = getattr(session, "_spatial_placements", None)
+    if not isinstance(spatial_map, Mapping):
+        return
+    for sp_track, sp_cfg in spatial_map.items():
+        if sp_track not in session.tracks:
+            report.add_error(
+                code="unknown_spatial_track",
+                location=f"spatial_placements.{sp_track}",
+                message=f"Spatial placement references unknown track '{sp_track}'.",
+                hint="Remove the stale spatial placement or add the track first.",
+            )
+            continue
+        if not isinstance(sp_cfg, Mapping):
+            report.add_error(
+                code="invalid_spatial_placement",
+                location=f"spatial_placements.{sp_track}",
+                message=f"Spatial placement for track '{sp_track}' must be a mapping.",
+            )
+            continue
+        role_val = str(sp_cfg.get("role", "object")).strip().lower()
+        if role_val not in ("bed", "object"):
+            report.add_error(
+                code="invalid_spatial_role",
+                location=f"spatial_placements.{sp_track}.role",
+                message=f"Invalid spatial role {sp_cfg.get('role')!r} for track '{sp_track}'.",
+                hint="Use 'object' or 'bed'.",
+            )
+        for coord_key in ("azimuth_deg", "elevation_deg", "distance_m", "lfe_send"):
+            raw_v = sp_cfg.get(coord_key, 0.0 if coord_key != "distance_m" else 1.0)
+            try:
+                fv = float(raw_v)
+            except (TypeError, ValueError):
+                fv = float("nan")
+            if not math.isfinite(fv):
+                report.add_error(
+                    code="invalid_spatial_coordinate",
+                    location=f"spatial_placements.{sp_track}.{coord_key}",
+                    message=f"Spatial {coord_key} for track '{sp_track}' must be finite, got {raw_v!r}.",
+                )
+            elif coord_key == "distance_m" and fv <= 0.0:
+                report.add_error(
+                    code="invalid_spatial_distance",
+                    location=f"spatial_placements.{sp_track}.distance_m",
+                    message=f"Spatial distance_m for track '{sp_track}' must be > 0, got {fv}.",
+                )
+            elif coord_key == "lfe_send" and not (0.0 <= fv <= 1.0):
+                report.add_error(
+                    code="invalid_spatial_lfe_send",
+                    location=f"spatial_placements.{sp_track}.lfe_send",
+                    message=f"Spatial lfe_send for track '{sp_track}' must be in [0.0, 1.0], got {fv}.",
+                )
+
+
+def serialize_spatial_placements_view(
+    session: Any, json_safe: Any
+) -> dict[str, dict[str, Any]]:
+    """Serialize Session._spatial_placements for Session.inspect()."""
+    return {
+        str(tname): {
+            "azimuth_deg": json_safe(sp.get("azimuth_deg", 0.0)),
+            "elevation_deg": json_safe(sp.get("elevation_deg", 0.0)),
+            "distance_m": json_safe(sp.get("distance_m", 1.0)),
+            "role": str(sp.get("role", "object")),
+            "lfe_send": json_safe(sp.get("lfe_send", 0.0)),
+            "has_azimuth_lane": sp.get("azimuth_lane") is not None,
+            "has_elevation_lane": sp.get("elevation_lane") is not None,
+            "has_distance_lane": sp.get("distance_lane") is not None,
+        }
+        for tname, sp in getattr(session, "_spatial_placements", {}).items()
+        if isinstance(sp, dict)
+    }
+
+
+def remove_spatial_placement(session: Any, track_name: str) -> None:
+    """Remove any spatial placement entry for ``track_name``."""
+    spatial = getattr(session, "_spatial_placements", None)
+    if isinstance(spatial, dict):
+        spatial.pop(track_name, None)
+
+
+def rename_spatial_placement(session: Any, old_name: str, new_name: str) -> None:
+    """Rename any spatial placement entry from ``old_name`` to ``new_name``."""
+    spatial = getattr(session, "_spatial_placements", None)
+    if isinstance(spatial, dict) and old_name in spatial:
+        rebuilt: dict[str, dict[str, Any]] = {}
+        for sk, sv in spatial.items():
+            rebuilt[new_name if sk == old_name else sk] = sv
+        object.__setattr__(session, "_spatial_placements", rebuilt)
+
+
+__all__ = [
+    "SpatialRenderFormat",
+    "_SessionSpatialMixin",
+    "remove_spatial_placement",
+    "rename_spatial_placement",
+    "serialize_spatial_placements_view",
+    "validate_spatial_placements",
+]

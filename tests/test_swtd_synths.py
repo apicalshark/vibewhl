@@ -482,7 +482,7 @@ def test_swtd_synths_parameter_validation() -> None:
 
 def test_swtd_synths_catalog_registration() -> None:
     catalog = instrument_catalog()
-    assert len(catalog) == 190
+    assert len(catalog) == 191
     for cls in ALL_51_CLASSES:
         name = cls.__name__
         assert name in catalog, f"{name} missing from instrument_catalog()"

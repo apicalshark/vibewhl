@@ -476,3 +476,19 @@ class _SessionFoldersMixin(_SessionMixinHost):
             min_gap_ms=min_gap_ms,
             sensitivity=sensitivity,
         )
+
+
+def cascade_group_members(
+    session: Any, old_name: str, new_name: str | None, *, prefix: str
+) -> None:
+    """Remove or rename ``old_name`` / ``{prefix}:{old_name}`` across VCA and link groups."""
+    old_qual = f"{prefix}:{old_name}"
+    for grp in (*session.vca_groups.values(), *session.link_groups.values()):
+        if new_name is None:
+            grp.members = [m for m in grp.members if m not in (old_name, old_qual)]
+        else:
+            new_qual = f"{prefix}:{new_name}"
+            grp.members = [
+                new_name if m == old_name else (new_qual if m == old_qual else m)
+                for m in grp.members
+            ]
