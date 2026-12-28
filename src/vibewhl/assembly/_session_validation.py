@@ -769,9 +769,10 @@ class _SessionValidationMixin(_SessionMixinHost):
                         hint="Break the cycle across tracks, buses, sidechains, or modulator triggers.",
                     )
 
-        # 6c. Validate 3D spatial placements, grooves & 7. Export/WAV/M4A preflight
+        # 6c. Validate 3D spatial placements, grooves, hygiene & 7. Export/WAV/M4A preflight
         validate_spatial_placements(self, report)
         validate_session_grooves(self, report)
+        _val_h.validate_session_hygiene_helper(self, report)
         _val_h.validate_export_options_helper(
             report,
             clip_guard=clip_guard,

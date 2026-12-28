@@ -41,6 +41,8 @@ DAWPROJECT_SESSION_FIELD_COVERAGE: dict[str, str] = {
     "folders": "sidecar",
     "grooves": "sidecar",
     "groove_track": "sidecar",
+    "mix_variants": "sidecar",
+    "render_matrix": "sidecar",
     "sidechains": "dropped",
     "master_fx": "xml+sidecar",
     "master_gain_db": "xml",
@@ -593,6 +595,12 @@ def serialize_sidecar_v5_session_fields(
     if groove_track is not None:
         out["groove_track"] = str(groove_track)
 
+    from vibewhl.assembly._session_render_matrix import serialize_render_matrix_sidecar
+
+    rm_payload = serialize_render_matrix_sidecar(session)
+    if rm_payload:
+        out.update(rm_payload)
+
     return out
 
 
@@ -985,6 +993,20 @@ def parse_sidecar_v5_extensions(data: Mapping[str, Any]) -> dict[str, Any]:
                     "Sidecar session.groove_track must be a string or None."
                 )
             session_v5["groove_track"] = raw_gt
+        if "mix_variants" in session_meta:
+            raw_mv = session_meta["mix_variants"]
+            if not isinstance(raw_mv, Mapping):
+                raise TypeValidationError(
+                    "Sidecar session.mix_variants must be an object."
+                )
+            session_v5["mix_variants"] = dict(raw_mv)
+        if "render_matrix" in session_meta:
+            raw_rm = session_meta["render_matrix"]
+            if not isinstance(raw_rm, Mapping):
+                raise TypeValidationError(
+                    "Sidecar session.render_matrix must be an object."
+                )
+            session_v5["render_matrix"] = dict(raw_rm)
 
     track_v5: dict[str, dict[str, Any]] = {}
     raw_tracks = data.get("tracks")
@@ -1215,6 +1237,20 @@ def apply_sidecar_v5_extensions(
             session.groove_track = session_v5["groove_track"]
             if session.groove_track is not None:
                 report.add_converted("sidecar:session:groove_track")
+        if session_v5.get("mix_variants") or session_v5.get("render_matrix"):
+            from vibewhl.assembly._session_render_matrix import (
+                deserialize_render_matrix_sidecar,
+            )
+
+            deserialize_render_matrix_sidecar(session_v5, session)
+            if session.mix_variants:
+                report.add_converted(
+                    f"sidecar:session:mix_variants:{len(session.mix_variants)}"
+                )
+            if session.render_matrix:
+                report.add_converted(
+                    f"sidecar:session:render_matrix:{len(session.render_matrix)}"
+                )
 
     track_v5 = parsed_sidecar.get("track_v5", {})
     if isinstance(track_v5, Mapping):
@@ -1373,6 +1409,18 @@ def report_sidecar_v5_dropped_fields(
             "groove",
             "session.groove_track",
             f"Session groove_track ({session.groove_track!r}) requires include_vibewhl_sidecar=True to round-trip.",
+        )
+    if getattr(session, "mix_variants", None):
+        report.add_dropped(
+            "render_matrix",
+            "session.mix_variants",
+            f"Session mix_variants ({len(session.mix_variants)}) require include_vibewhl_sidecar=True to round-trip.",
+        )
+    if getattr(session, "render_matrix", None):
+        report.add_dropped(
+            "render_matrix",
+            "session.render_matrix",
+            f"Session render_matrix ({len(session.render_matrix)} regions) requires include_vibewhl_sidecar=True to round-trip.",
         )
 
     for track_name, track in session.tracks.items():

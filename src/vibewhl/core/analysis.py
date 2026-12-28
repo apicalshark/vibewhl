@@ -157,6 +157,35 @@ def _midi_to_note_name(midi: int) -> str:
     return f"{_NOTE_NAMES_SHARP[midi % 12]}{octave}"
 
 
+def _mono_sum_loss_db(e_l: float, e_r: float, dot_lr: float) -> float:
+    """Compute stereo-to-mono RMS level loss in dB (>= 0.0) from L/R energies and dot product."""
+    p_stereo = 0.5 * (e_l + e_r)
+    if p_stereo <= 1e-18:
+        return 0.0
+    p_mono = max(0.0, 0.25 * (e_l + e_r + 2.0 * dot_lr))
+    if p_mono <= 1e-18:
+        return 60.0
+    return round(float(np.clip(10.0 * math.log10(p_stereo / p_mono), 0.0, 60.0)), 3)
+
+
+def measure_mono_sum_loss(buf: AudioBuffer) -> tuple[float, dict[str, float]]:
+    """Measure broadband and 6-band stereo-to-mono RMS level loss in dB."""
+    if not isinstance(buf, AudioBuffer):
+        raise TypeValidationError(
+            f"measure_mono_sum_loss expects AudioBuffer, got {type(buf).__name__}"
+        )
+    if buf.num_samples == 0:
+        return 0.0, {name: 0.0 for name, _, _ in _SPECTRAL_BANDS}
+    data = np.nan_to_num(
+        buf.data.astype(np.float32, copy=False), nan=0.0, posinf=0.0, neginf=0.0
+    )
+    stft_summary = AudioAnalyzer._stream_lr_stft_summary(data)
+    _, _, _, _, _, _, mono_loss_db, band_mono_loss = AudioAnalyzer._compute_stereo(
+        data, _stft_summary=stft_summary
+    )
+    return mono_loss_db, band_mono_loss
+
+
 @dataclass(frozen=True)
 class PhaseHotspot:
     """Contiguous time interval where 100 ms windowed stereo phase correlation drops negative."""
@@ -330,6 +359,8 @@ class AudioAnalysisReport:
     third_octave_mean_db: list[float] = field(default_factory=list)
     third_octave_peak_db: list[float] = field(default_factory=list)
     band_phase_correlation: dict[str, float] = field(default_factory=dict)
+    band_mono_sum_loss_db: dict[str, float] = field(default_factory=dict)
+    mono_sum_loss_db: float = 0.0
     phase_hotspots: list[PhaseHotspot] = field(default_factory=list)
 
     # Opt-in Pitch, Tuner, Key, and Tempo Diagnostics (populated when include_pitch=True)
@@ -415,6 +446,7 @@ class AudioAnalysisReport:
             data.pop("third_octave_mean_db", None)
             data.pop("third_octave_peak_db", None)
             data.pop("band_phase_correlation", None)
+            data.pop("band_mono_sum_loss_db", None)
             _cap_phase_hotspots(data, max_phase_hotspots)
             for k in (
                 "f0_hz",
@@ -435,6 +467,7 @@ class AudioAnalysisReport:
             data.pop("third_octave_mean_db", None)
             data.pop("third_octave_peak_db", None)
             data.pop("band_phase_correlation", None)
+            data.pop("band_mono_sum_loss_db", None)
             _cap_phase_hotspots(data, max_phase_hotspots)
             for k in (
                 "f0_hz",
@@ -643,7 +676,7 @@ class AudioAnalyzer:
         else:
             stft_summary = self._stream_lr_stft_summary(clean_f32)
 
-        # 3. Stereo Metrics (whole-file, sub-bass, 100 ms phase hotspots, 6-band correlation)
+        # 3. Stereo Metrics (whole-file, sub-bass, 100 ms phase hotspots, 6-band correlation & mono loss)
         (
             phase_corr,
             sm_ratio_db,
@@ -651,6 +684,8 @@ class AudioAnalyzer:
             sub_corr,
             phase_hotspots,
             band_phase_corr,
+            mono_sum_loss_db,
+            band_mono_sum_loss_db,
         ) = self._compute_stereo(
             clean_f32,
             e_l=e_l,
@@ -759,6 +794,8 @@ class AudioAnalyzer:
             third_octave_mean_db=third_oct_mean,
             third_octave_peak_db=third_oct_peak,
             band_phase_correlation=band_phase_corr,
+            band_mono_sum_loss_db=band_mono_sum_loss_db,
+            mono_sum_loss_db=mono_sum_loss_db,
             phase_hotspots=phase_hotspots,
             f0_hz=f0_hz,
             nearest_midi_note=nearest_midi_note,
@@ -810,6 +847,8 @@ class AudioAnalyzer:
             third_octave_mean_db=[_FLOOR_DB] * len(ISO_THIRD_OCTAVE_CENTERS_HZ),
             third_octave_peak_db=[_FLOOR_DB] * len(ISO_THIRD_OCTAVE_CENTERS_HZ),
             band_phase_correlation=zero_band_corr,
+            band_mono_sum_loss_db=dict(zero_band_corr),
+            mono_sum_loss_db=0.0,
             phase_hotspots=[],
         )
 
@@ -1216,7 +1255,16 @@ class AudioAnalyzer:
             int,
         ]
         | None = None,
-    ) -> tuple[float, float, float, float, list[PhaseHotspot], dict[str, float]]:
+    ) -> tuple[
+        float,
+        float,
+        float,
+        float,
+        list[PhaseHotspot],
+        dict[str, float],
+        float,
+        dict[str, float],
+    ]:
         left, right = data[0], data[1]
         n_int = left.size
         n = float(n_int)
@@ -1227,6 +1275,7 @@ class AudioAnalyzer:
         dot_lr = float(np.dot(left, right))
         denom = float(np.sqrt(e_l * e_r))
         phase_corr = float(np.clip(dot_lr / denom, -1.0, 1.0)) if denom > 1e-18 else 0.0
+        mono_loss_db = _mono_sum_loss_db(e_l, e_r, dot_lr)
 
         mid_rms = float(np.sqrt(max(0.0, 0.25 * (e_l + e_r + 2.0 * dot_lr)) / n))
         side_rms = float(np.sqrt(max(0.0, 0.25 * (e_l + e_r - 2.0 * dot_lr)) / n))
@@ -1273,10 +1322,11 @@ class AudioAnalyzer:
         # 100 ms windowed phase correlation hotspots
         phase_hotspots = AudioAnalyzer._compute_windowed_phase_hotspots(left, right)
 
-        # Per-band stereo correlation across the 6 spectral bands via cross-spectral density
+        # Per-band stereo correlation & mono-sum level loss across the 6 spectral bands
         band_phase_corr: dict[str, float] = {
             name: 0.0 for name, _, _ in _SPECTRAL_BANDS
         }
+        band_mono_loss: dict[str, float] = {name: 0.0 for name, _, _ in _SPECTRAL_BANDS}
         if _stft_summary is not None:
             s_ll, s_rr, s_lr_re, _, _, _, freqs, _ = _stft_summary
             for name, lo, hi in _SPECTRAL_BANDS:
@@ -1290,6 +1340,7 @@ class AudioAnalyzer:
                     if denom_b > 1e-18
                     else 0.0
                 )
+                band_mono_loss[name] = _mono_sum_loss_db(el_b, er_b, dot_b)
         else:
             stft_res = (
                 _stft_cache
@@ -1331,6 +1382,7 @@ class AudioAnalyzer:
                         if denom_b > 1e-18
                         else 0.0
                     )
+                    band_mono_loss[name] = _mono_sum_loss_db(el_b, er_b, dot_b)
 
         return (
             phase_corr,
@@ -1339,6 +1391,8 @@ class AudioAnalyzer:
             sub_corr,
             phase_hotspots,
             band_phase_corr,
+            mono_loss_db,
+            band_mono_loss,
         )
 
     @staticmethod

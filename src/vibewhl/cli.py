@@ -1804,6 +1804,20 @@ def render(
             help="Comma-separated track names to render (e.g. 'drums,bass').",
         ),
     ] = None,
+    variants: Annotated[
+        str | None,
+        typer.Option(
+            "--variants",
+            help="Comma-separated persisted MixVariant names from session.mix_variants.",
+        ),
+    ] = None,
+    render_matrix: Annotated[
+        bool,
+        typer.Option(
+            "--render-matrix",
+            help="Execute persisted region x variant cells from session.render_matrix.",
+        ),
+    ] = False,
     delivery_preset: Annotated[
         str | None,
         typer.Option(
@@ -2319,6 +2333,45 @@ def render(
 
         dest_dir: str | Path = out if out is not None else target_dir
         kwargs_copy = _apply_cli_overrides(render_kwargs)
+        parsed_variants: list[str] | None = (
+            [v.strip() for v in variants.split(",") if v.strip()]
+            if variants is not None
+            else None
+        )
+        if parsed_variants is not None:
+            missing_v = [
+                v for v in parsed_variants if v not in session_obj.mix_variants
+            ]
+            if missing_v:
+                raise CLIInvalidArgumentError(
+                    f"Unknown mix variant(s) in --variants: {', '.join(missing_v)}. "
+                    f"Registered: {', '.join(sorted(session_obj.mix_variants)) or '(none)'}."
+                )
+        if render_matrix:
+            matrix_regions: list[str] | None = None
+            if sections is not None:
+                matrix_regions = [s.strip() for s in sections.split(",") if s.strip()]
+            elif section is not None:
+                matrix_regions = [section]
+            prev_render = Session.render
+            Session.render = original_render  # type: ignore[method-assign]
+            try:
+                matrix_bundles = session_obj.render_matrix_batch(
+                    dest_dir,
+                    regions=matrix_regions,
+                    variants=parsed_variants,
+                    **kwargs_copy,
+                )
+            finally:
+                Session.render = prev_render  # type: ignore[method-assign]
+            first_bundle = next(iter(matrix_bundles.values()))
+            first_bundle.variants.update(matrix_bundles)
+            captured_bundles.append(first_bundle)
+            return first_bundle
+        if parsed_variants is not None:
+            kwargs_copy["variants"] = [
+                session_obj.mix_variants[v] for v in parsed_variants
+            ]
         if norm_fmt == ExportFormat.M4A:
             kwargs_copy["export_m4a"] = True
         bundle = original_render(session_obj, dest_dir, **kwargs_copy)

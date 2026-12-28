@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from vibewhl.assembly._session_groove import serialize_grooves_view
 from vibewhl.assembly._session_models import _normalize_sends
+from vibewhl.assembly._session_render_matrix import inspect_render_matrix_view
 from vibewhl.assembly._session_spatial import serialize_spatial_placements_view
 from vibewhl.core.midi_fx_rack import MidiFXRack
 from vibewhl.core.modulation import _modulator_params
@@ -652,6 +653,7 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
             ),
             "grooves": serialize_grooves_view(self),
             "groove_track": self.groove_track,
+            **inspect_render_matrix_view(self),
             "cue_mixes": {
                 cname: {
                     "name": cm.name,

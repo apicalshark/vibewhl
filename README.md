@@ -176,6 +176,7 @@ vibewhl validate my_track/song.py --strict
 vibewhl restore my_track/outputs/mix.wav my_track/outputs/restored.wav --mode denoise
 vibewhl tag my_track/outputs/mix.flac --title "Demo" --replaygain
 vibewhl master-album my_track/outputs/mix.wav my_track/outputs/restored.wav --out my_track/outputs/album_out --title "Demo EP" --preset spotify --dry-run
+vibewhl batch-process my_track/outputs/mix.wav --out-dir my_track/outputs/batch_out --dry-run
 
 # Collect portable asset bundles, relink moved assets, and run batch render queues (`vibewhl render-queue queue.yaml --json`)
 vibewhl collect my_track/song.py --out my_track_bundle

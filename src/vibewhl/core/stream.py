@@ -44,7 +44,9 @@ _VALID_CLIP_GUARDS: frozenset[str] = frozenset({"warn", "raise", "none"})
 _NATIVE_AUDIO_EXTENSIONS: frozenset[str] = frozenset(
     {".wav", ".mp3", ".flac", ".ogg", ".aiff", ".aif"}
 )
-_FFMPEG_FALLBACK_EXTENSIONS: frozenset[str] = frozenset({".m4a", ".aac", ".mp4"})
+_FFMPEG_FALLBACK_EXTENSIONS: frozenset[str] = frozenset(
+    {".m4a", ".aac", ".mp4", ".mov", ".m4v"}
+)
 _BYTES_PER_F32_STEREO_FRAME: int = CHANNELS * 4
 
 
@@ -106,6 +108,7 @@ class AudioStreamReader:
         *,
         target_sample_rate: int = SAMPLE_RATE,
         resampling_quality: Any | None = None,
+        audio_stream_index: int | None = None,
         allow_ffmpeg: bool = False,
     ) -> None:
         if (
@@ -122,6 +125,15 @@ class AudioStreamReader:
             raise AssetNotFoundError(f"Audio file not found: {self._path}")
 
         self._target_sample_rate = int(target_sample_rate)
+        if audio_stream_index is not None and (
+            isinstance(audio_stream_index, bool)
+            or not isinstance(audio_stream_index, int)
+            or audio_stream_index < 0
+        ):
+            raise ParameterValidationError(
+                f"audio_stream_index must be a non-negative integer, got {audio_stream_index!r}"
+            )
+        self._audio_stream_index: int | None = audio_stream_index
         self._allow_ffmpeg = bool(allow_ffmpeg)
         self._frames_read: int = 0
         self._closed: bool = False
@@ -237,16 +249,23 @@ class AudioStreamReader:
             "error",
             "-i",
             _safe_ffmpeg_file_arg(self._path),
-            "-f",
-            "f32le",
-            "-acodec",
-            "pcm_f32le",
-            "-ar",
-            str(self._target_sample_rate),
-            "-ac",
-            str(CHANNELS),
-            "pipe:1",
         ]
+        if self._audio_stream_index is not None:
+            cmd.extend(["-map", f"0:a:{self._audio_stream_index}"])
+        cmd.extend(
+            [
+                "-vn",
+                "-f",
+                "f32le",
+                "-acodec",
+                "pcm_f32le",
+                "-ar",
+                str(self._target_sample_rate),
+                "-ac",
+                str(CHANNELS),
+                "pipe:1",
+            ]
+        )
         self._proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,

@@ -2791,3 +2791,136 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             cli._emit_json(out_payload)
         else:
             typer.echo(f"ir-capture {act} complete -> {output}")
+
+    @app.command("batch-process")
+    def batch_process_cmd(
+        ctx: typer.Context,
+        inputs: Annotated[
+            list[str],
+            typer.Argument(
+                help="Input audio files, directories, or glob patterns to batch process."
+            ),
+        ],
+        output_dir: Annotated[
+            Path,
+            typer.Option(
+                "-o",
+                "--output-dir",
+                "--out-dir",
+                help="Destination directory for processed audio files.",
+            ),
+        ],
+        fx_preset: Annotated[
+            str | None,
+            typer.Option(
+                "--fx-preset",
+                help="Optional studio track FXChain preset name (e.g. 'lead_vocal', 'drum_bus').",
+            ),
+        ] = None,
+        master_look: Annotated[
+            str | None,
+            typer.Option(
+                "--master-look",
+                help="Optional mastering look preset (e.g. 'transparent', 'warm', 'punchy').",
+            ),
+        ] = None,
+        target_lufs: Annotated[
+            float | None,
+            typer.Option(
+                "--target-lufs",
+                help="Optional integrated loudness target in LUFS (e.g. -14.0).",
+            ),
+        ] = None,
+        ceiling_dbtp: Annotated[
+            float,
+            typer.Option(
+                "--ceiling-dbtp",
+                help="True-peak ceiling in dBTP when mastering/normalizing (default -1.0).",
+            ),
+        ] = -1.0,
+        fmt: Annotated[
+            str,
+            typer.Option(
+                "--format",
+                help="Output format: wav, flac, aiff, mp3, ogg, or m4a (default wav).",
+            ),
+        ] = "wav",
+        subtype: Annotated[
+            str | None,
+            typer.Option(
+                "--subtype",
+                help="Optional soundfile subtype (e.g. PCM_16, PCM_24, FLOAT).",
+            ),
+        ] = None,
+        name_template: Annotated[
+            str,
+            typer.Option(
+                "--name-template",
+                help="Output filename template supporting {stem}, {ext}, {index}, {lufs}, {sr}.",
+            ),
+        ] = "{stem}.{ext}",
+        recursive: Annotated[
+            bool,
+            typer.Option(
+                "--recursive",
+                "-r",
+                help="Recurse into subdirectories when an input is a directory.",
+            ),
+        ] = False,
+        dry_run: Annotated[
+            bool,
+            typer.Option(
+                "--dry-run", help="Validate and plan outputs without writing files."
+            ),
+        ] = False,
+        force: Annotated[
+            bool,
+            typer.Option("-f", "--force", help="Overwrite existing output files."),
+        ] = False,
+        json_out: Annotated[
+            bool, typer.Option("--json", help="Emit JSON summary.")
+        ] = False,
+        compact: Annotated[
+            bool, typer.Option("--compact", help="Emit compact JSON (implies --json).")
+        ] = False,
+    ) -> None:
+        """Batch-process multiple audio files with FXChain, loudness targeting, and format conversion."""
+        use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
+        from vibewhl.assembly.batch_processor import batch_process_audio
+
+        chain = None
+        if fx_preset is not None:
+            from vibewhl.fx.studio_chains import get_track_chain
+
+            chain = get_track_chain(fx_preset)
+
+        report = batch_process_audio(
+            inputs,
+            output_dir,
+            fx=chain,
+            master_look=master_look,
+            target_lufs=target_lufs,
+            ceiling_dbtp=ceiling_dbtp,
+            output_format=fmt,
+            subtype=subtype,
+            name_template=name_template,
+            recursive=recursive,
+            dry_run=dry_run,
+            force=force,
+        )
+        if use_json:
+            if compact:
+                typer.echo(report.to_json(compact=True))
+            else:
+                cli._emit_json(report.to_dict())
+        elif dry_run:
+            typer.echo(
+                f"[dry-run] Would batch-process {report.total} file(s) -> {output_dir} ({report.output_format})"
+            )
+        else:
+            typer.echo(
+                f"Batch processed {report.processed}/{report.total} file(s) -> {output_dir} "
+                f"(failed={report.failed})"
+            )
+        if not report.ok:
+            raise typer.Exit(code=1)

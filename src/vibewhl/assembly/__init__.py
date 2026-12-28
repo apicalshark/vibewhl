@@ -22,6 +22,11 @@ if TYPE_CHECKING:
         render_tasks_parallel,
         resolve_render_workers,
     )
+    from vibewhl.assembly._session_preflight import (
+        PreflightCheckItem,
+        PreflightMixReport,
+        run_session_preflight,
+    )
     from vibewhl.assembly.album import (
         AlbumMasterReport,
         AlbumMontage,
@@ -37,6 +42,13 @@ if TYPE_CHECKING:
         collect_session_assets,
         discover_session_assets,
         relink_session_assets,
+    )
+    from vibewhl.assembly.batch_processor import (
+        BatchProcessItemResult,
+        BatchProcessReport,
+        batch_process_audio,
+        expand_batch_inputs,
+        format_batch_output_name,
     )
     from vibewhl.assembly.catalog import (
         CatalogRegistry,
@@ -229,6 +241,14 @@ _LAZY_IMPORTS: dict[str, str] = {
     "soundbank_catalog": "vibewhl.assembly.catalog",
     "studio_catalog": "vibewhl.assembly.catalog",
     "subsystem_catalog": "vibewhl.assembly.catalog",
+    "PreflightCheckItem": "vibewhl.assembly._session_preflight",
+    "PreflightMixReport": "vibewhl.assembly._session_preflight",
+    "run_session_preflight": "vibewhl.assembly._session_preflight",
+    "BatchProcessItemResult": "vibewhl.assembly.batch_processor",
+    "BatchProcessReport": "vibewhl.assembly.batch_processor",
+    "batch_process_audio": "vibewhl.assembly.batch_processor",
+    "expand_batch_inputs": "vibewhl.assembly.batch_processor",
+    "format_batch_output_name": "vibewhl.assembly.batch_processor",
 }
 
 __all__ = [
@@ -237,6 +257,8 @@ __all__ = [
     "AlbumMontage",
     "AlbumTrack",
     "AquanodePalette",
+    "BatchProcessItemResult",
+    "BatchProcessReport",
     "Bus",
     "CatalogRegistry",
     "ControlRoomConfig",
@@ -249,6 +271,8 @@ __all__ = [
     "MixSnapshot",
     "MixVariant",
     "ModulationRoute",
+    "PreflightCheckItem",
+    "PreflightMixReport",
     "PreviewResult",
     "ReferenceABResult",
     "RenderBundle",
@@ -270,6 +294,7 @@ __all__ = [
     "VCAGroup",
     "ValidationIssue",
     "ValidationReport",
+    "batch_process_audio",
     "build_effect_rack_from_preset",
     "build_fx_chain_from_preset",
     "build_instrument_from_preset",
@@ -279,10 +304,12 @@ __all__ = [
     "create_studio_session",
     "discover_session_assets",
     "effect_catalog",
+    "expand_batch_inputs",
     "export_catalog",
     "export_dawproject",
     "export_otio",
     "export_rpp",
+    "format_batch_output_name",
     "get_aquanode_palette",
     "get_catalog_registry",
     "get_instrument_registry",
@@ -303,6 +330,7 @@ __all__ = [
     "replace_drums",
     "replace_session_drums",
     "resolve_render_workers",
+    "run_session_preflight",
     "separate_session_stems",
     "soundbank_catalog",
     "studio_catalog",
