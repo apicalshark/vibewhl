@@ -99,6 +99,9 @@ class _SessionMixinHost:
     def get_track(self, name: str) -> Track:
         raise NotImplementedError
 
+    def remove_bus(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
     def get_folder_tree(self) -> list[dict[str, Any]]:
         raise NotImplementedError
 

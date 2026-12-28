@@ -32,7 +32,11 @@ from vibewhl.cli_common import (
     finalize_import_outputs,
     require_source_exists,
 )
-from vibewhl.core.errors import AssetNotFoundError, VibewhlDeprecationWarning
+from vibewhl.core.errors import (
+    AssetNotFoundError,
+    ParameterValidationError,
+    VibewhlDeprecationWarning,
+)
 
 _AUDIO_EXTS: frozenset[str] = frozenset(
     {".wav", ".flac", ".mp3", ".ogg", ".opus", ".aiff", ".aif", ".m4a", ".rf64", ".w64"}
@@ -2326,6 +2330,12 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
         if not script.exists():
             raise AssetNotFoundError(f"Script not found: {script}", path=str(script))
+        if not math.isfinite(float(fps)) or float(fps) <= 0.0:
+            raise ParameterValidationError(
+                f"fps must be finite and > 0, got {fps}",
+                parameter="fps",
+                value=fps,
+            )
         _guard_overwrite(cli, output, force=force, dry_run=dry_run)
         if dry_run:
             payload: dict[str, Any] = {
@@ -2344,7 +2354,11 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
 
         session, _captured = cli._load_session_from_script_with_stdout(script)
         rep = export_otio(session, output, fps=float(fps))
-        out_payload = {"output": str(output), "report": rep.model_dump(mode="json")}
+        out_payload = {
+            "output": str(output),
+            "lossless": bool(rep.is_lossless),
+            "report": rep.model_dump(mode="json"),
+        }
         if use_json:
             cli._emit_json(out_payload)
         else:
@@ -2357,6 +2371,13 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
         bpm: Annotated[
             float | None, typer.Option("--bpm", help="Optional BPM override.")
         ] = None,
+        allow_external_paths: Annotated[
+            bool,
+            typer.Option(
+                "--allow-external-paths",
+                help="Allow media references outside the .otio parent directory.",
+            ),
+        ] = False,
         json_out: Annotated[
             bool, typer.Option("--json", help="Print structured JSON output.")
         ] = False,
@@ -2370,14 +2391,19 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             raise AssetNotFoundError(f"OTIO file not found: {source}", path=str(source))
         from vibewhl.assembly.otio import import_otio
 
-        session, rep = import_otio(source, bpm=bpm)
+        session, rep = import_otio(
+            source, bpm=bpm, allow_external_paths=allow_external_paths
+        )
         payload = {
             "source": str(source),
+            "title": str(session.title),
             "bpm": float(session.bpm),
             "bars": float(session.bars),
+            "beats_per_bar": int(session.beats_per_bar),
             "tracks": list(session.tracks.keys()),
             "marker_count": len(session.playlist.markers.markers),
             "section_count": len(session.playlist.sections.sections),
+            "lossless": bool(rep.is_lossless),
             "report": rep.model_dump(mode="json"),
         }
         if use_json:

@@ -180,6 +180,9 @@ class Session(
     _last_validated_freeze_fingerprints: dict[str, str] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
+    _spatial_placements: dict[str, dict[str, Any]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name in ("master_fx", "post_master_fx") and value is not None:

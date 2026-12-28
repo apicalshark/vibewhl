@@ -458,8 +458,12 @@ def apply_fader_param_helper(
     vcas: list[Any],
     tl: Timeline,
     total: int,
+    *,
+    pdc_offset: int = 0,
 ) -> AudioBuffer:
     """Apply post-insert fader_db plus any assigned VCA group fader/automation offsets."""
+    from vibewhl.assembly._session_pdc import shift_curve_right
+
     curve = param_curves.get((owner_kind, owner, "fader_db", None))
     if curve is None and owner_kind == "bus":
         curve = param_curves.get(("bus", owner, "gain_db", None))
@@ -475,15 +479,20 @@ def apply_fader_param_helper(
     )
     for vca in vcas:
         v_curve = param_curves.get(("vca", vca.name, "fader_db", None))
-        v_val: float | np.ndarray = (
-            v_curve.astype(np.float64)
-            if v_curve is not None
-            else validate_finite_float(f"vca:{vca.name}.fader_db", vca.fader_db)
-        )
+        if v_curve is not None:
+            vc_arr = v_curve.astype(np.float64)
+            v_val: float | np.ndarray = (
+                shift_curve_right(vc_arr, pdc_offset) if pdc_offset > 0 else vc_arr
+            )
+        else:
+            v_val = validate_finite_float(f"vca:{vca.name}.fader_db", vca.fader_db)
         if vca.volume_automation is not None and vca.volume_automation.points:
-            v_val = v_val + vca.volume_automation.evaluate(
-                tl, total, default=0.0
-            ).astype(np.float64)
+            auto_arr = vca.volume_automation.evaluate(tl, total, default=0.0).astype(
+                np.float64
+            )
+            if pdc_offset > 0:
+                auto_arr = shift_curve_right(auto_arr, pdc_offset)
+            v_val = v_val + auto_arr
         combined = combined + v_val
     if isinstance(combined, np.ndarray):
         return apply_gain_db_curve(buf, combined)
@@ -514,8 +523,11 @@ def apply_legacy_automation_clips_helper(
     post_fader_unpanned: AudioBuffer | None,
     tl: Timeline,
     eff_track_law: PanLaw,
+    *,
+    pdc_offset: int = 0,
 ) -> tuple[AudioBuffer, AudioBuffer | None]:
     """Apply legacy track-local volume/pan AutomationClips respecting muted sections."""
+    from vibewhl.assembly._session_pdc import shift_curve_right
     from vibewhl.core.buffer import apply_stereo_pan_array
     from vibewhl.core.playlist import AutomationClip
 
@@ -537,21 +549,44 @@ def apply_legacy_automation_clips_helper(
             if not lane.points:
                 continue
             if legacy_cat == "volume":
-                aligned = apply_volume_automation(aligned, lane, tl)
-                if post_fader_unpanned is not None:
-                    post_fader_unpanned = apply_volume_automation(
-                        post_fader_unpanned, lane, tl
+                if pdc_offset > 0:
+                    vc = shift_curve_right(
+                        lane.evaluate(tl, aligned.num_samples, default=0.0), pdc_offset
                     )
+                    aligned = apply_gain_db_curve(aligned, vc)
+                    if post_fader_unpanned is not None:
+                        post_fader_unpanned = apply_gain_db_curve(
+                            post_fader_unpanned, vc
+                        )
+                else:
+                    aligned = apply_volume_automation(aligned, lane, tl)
+                    if post_fader_unpanned is not None:
+                        post_fader_unpanned = apply_volume_automation(
+                            post_fader_unpanned, lane, tl
+                        )
             elif legacy_cat == "pan":
-                aligned = apply_pan_automation(
-                    aligned,
-                    lane,
-                    tl,
-                    mode=track.pan_mode,
-                    pan_law=eff_track_law,
-                    pan_l=track.pan_l,
-                    pan_r=track.pan_r,
-                )
+                if pdc_offset > 0:
+                    pc = shift_curve_right(
+                        lane.evaluate(tl, aligned.num_samples, default=0.0), pdc_offset
+                    )
+                    aligned = apply_pan_curve(
+                        aligned,
+                        pc,
+                        mode=track.pan_mode,
+                        pan_law=eff_track_law,
+                        pan_l=track.pan_l,
+                        pan_r=track.pan_r,
+                    )
+                else:
+                    aligned = apply_pan_automation(
+                        aligned,
+                        lane,
+                        tl,
+                        mode=track.pan_mode,
+                        pan_law=eff_track_law,
+                        pan_l=track.pan_l,
+                        pan_r=track.pan_r,
+                    )
         else:
             out_data = aligned.data.copy()
             unpanned_data = (
@@ -561,8 +596,8 @@ def apply_legacy_automation_clips_helper(
             )
             n_samp = aligned.num_samples
             for span_lo, span_hi in spans:
-                s0 = max(0, min(n_samp, tl.beats_to_samples(span_lo)))
-                s1 = max(s0, min(n_samp, tl.beats_to_samples(span_hi)))
+                s0 = max(0, min(n_samp, tl.beats_to_samples(span_lo) + pdc_offset))
+                s1 = max(s0, min(n_samp, tl.beats_to_samples(span_hi) + pdc_offset))
                 if s1 <= s0:
                     continue
                 span_lane = ac.resolve_lane(
@@ -574,14 +609,17 @@ def apply_legacy_automation_clips_helper(
                     continue
                 if legacy_cat == "volume":
                     db_curve = span_lane.evaluate(tl, n_samp, default=0.0)
+                    if pdc_offset > 0:
+                        db_curve = shift_curve_right(db_curve, pdc_offset)
                     lin = (10.0 ** (db_curve[s0:s1] / 20.0)).astype(np.float32)
                     out_data[:, s0:s1] *= lin[np.newaxis, :]
                     if unpanned_data is not None:
                         unpanned_data[:, s0:s1] *= lin[np.newaxis, :]
                 elif legacy_cat == "pan":
-                    pan_curve = np.clip(
-                        span_lane.evaluate(tl, n_samp, default=0.0), -1.0, 1.0
-                    )[s0:s1]
+                    pan_curve_full = span_lane.evaluate(tl, n_samp, default=0.0)
+                    if pdc_offset > 0:
+                        pan_curve_full = shift_curve_right(pan_curve_full, pdc_offset)
+                    pan_curve = np.clip(pan_curve_full, -1.0, 1.0)[s0:s1]
                     out_data[:, s0:s1] = apply_stereo_pan_array(
                         out_data[:, s0:s1],
                         pan_curve,

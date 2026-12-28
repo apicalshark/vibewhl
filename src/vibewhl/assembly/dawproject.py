@@ -1523,6 +1523,7 @@ def _build_vibewhl_sidecar_bundle(
                 "link_solo": bool(lg.link_solo),
                 "link_sends": bool(lg.link_sends),
                 "link_comping": bool(lg.link_comping),
+                "link_warp": bool(lg.link_warp),
                 "enabled": bool(lg.enabled),
             }
             for lg in session.link_groups.values()
@@ -5546,6 +5547,7 @@ def import_dawproject(
                             link_solo=bool(lg_entry.get("link_solo", True)),
                             link_sends=bool(lg_entry.get("link_sends", True)),
                             link_comping=bool(lg_entry.get("link_comping", False)),
+                            link_warp=bool(lg_entry.get("link_warp", False)),
                             enabled=bool(lg_entry.get("enabled", True)),
                         )
                         session.link_groups[lg_obj.name] = lg_obj

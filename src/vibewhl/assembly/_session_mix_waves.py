@@ -220,6 +220,7 @@ def compute_bus_node_helper(
     apply_width_pan: Any,
     resolve_sidechain_trigger: Any,
     bus_in_lat: int = 0,
+    bus_out_lat: int | None = None,
     sc_accum_lat: dict[str, int] | None = None,
     sidechain_resolver: Any = None,
 ) -> tuple[AudioBuffer, AudioBuffer, AudioBuffer | None, AudioBuffer]:
@@ -279,10 +280,11 @@ def compute_bus_node_helper(
         pan_l=bus.pan_l,
         pan_r=bus.pan_r,
     )
+    post_bus_lat = bus_out_lat if bus_out_lat is not None else bus_in_lat
     if bus.volume_automation is not None:
-        if bus_in_lat > 0:
+        if post_bus_lat > 0:
             vol_curve = shift_curve_right(
-                bus.volume_automation.evaluate(tl, total, default=0.0), bus_in_lat
+                bus.volume_automation.evaluate(tl, total, default=0.0), post_bus_lat
             )
             b_buf = apply_gain_db_curve(b_buf, vol_curve)
             if bus_post_fader_unp is not None:
@@ -294,9 +296,9 @@ def compute_bus_node_helper(
                     bus_post_fader_unp, bus.volume_automation, tl
                 )
     b_mute_c = param_curves.get(("bus", b_name, "mute", None))
-    if bus_in_lat > 0 and b_mute_c is None and bus.mute_automation is not None:
+    if post_bus_lat > 0 and b_mute_c is None and bus.mute_automation is not None:
         b_mute_c = shift_curve_right(
-            bus.mute_automation.evaluate(tl, total, default=0.0), bus_in_lat
+            bus.mute_automation.evaluate(tl, total, default=0.0), post_bus_lat
         )
         b_mute_lane = None
     else:
@@ -339,6 +341,8 @@ def apply_track_channel_strip_helper(
     apply_offset: bool = False,
     sc_accum_lat: dict[str, int] | None = None,
     sidechain_resolver: Any = None,
+    track_out_lat: int = 0,
+    capture_pre_fader: bool = False,
 ) -> tuple[
     AudioBuffer,
     AudioBuffer,
@@ -418,23 +422,47 @@ def apply_track_channel_strip_helper(
         pan_r=track.pan_r,
     )
     if track.volume_automation is not None:
-        aligned = apply_volume_automation(aligned, track.volume_automation, tl)
-        if post_fader_unpanned is not None:
-            post_fader_unpanned = apply_volume_automation(
-                post_fader_unpanned, track.volume_automation, tl
+        if track_out_lat > 0:
+            vol_curve = shift_curve_right(
+                track.volume_automation.evaluate(tl, total, default=0.0), track_out_lat
             )
+            aligned = apply_gain_db_curve(aligned, vol_curve)
+            if post_fader_unpanned is not None:
+                post_fader_unpanned = apply_gain_db_curve(
+                    post_fader_unpanned, vol_curve
+                )
+        else:
+            aligned = apply_volume_automation(aligned, track.volume_automation, tl)
+            if post_fader_unpanned is not None:
+                post_fader_unpanned = apply_volume_automation(
+                    post_fader_unpanned, track.volume_automation, tl
+                )
     aligned, post_fader_unpanned = apply_legacy_automation_clips_helper(
-        session, track, node_name, aligned, post_fader_unpanned, tl, eff_track_law
+        session,
+        track,
+        node_name,
+        aligned,
+        post_fader_unpanned,
+        tl,
+        eff_track_law,
+        pdc_offset=track_out_lat,
     )
     mute_curve = param_curves.get(("track", node_name, "mute", None))
-    aligned = apply_mute_gate_helper(
-        aligned, track.mute_automation, mute_curve, tl, total
-    )
+    if track_out_lat > 0 and mute_curve is None and track.mute_automation is not None:
+        mute_curve = shift_curve_right(
+            track.mute_automation.evaluate(tl, total, default=0.0), track_out_lat
+        )
+        t_mute_lane = None
+    else:
+        t_mute_lane = track.mute_automation
+    aligned = apply_mute_gate_helper(aligned, t_mute_lane, mute_curve, tl, total)
     if post_fader_unpanned is not None:
         post_fader_unpanned = apply_mute_gate_helper(
-            post_fader_unpanned, track.mute_automation, mute_curve, tl, total
+            post_fader_unpanned, t_mute_lane, mute_curve, tl, total
         )
-    has_pre_fader_send = any(send.pre_fader for send in track_sends.values())
+    has_pre_fader_send = capture_pre_fader or any(
+        send.pre_fader for send in track_sends.values()
+    )
     aligned = aligned.pad_or_trim(total)
     pre_fader_aligned = pre_fader.pad_or_trim(total) if has_pre_fader_send else None
     if post_fader_unpanned is not None:

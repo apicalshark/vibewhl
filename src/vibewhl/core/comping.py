@@ -356,7 +356,7 @@ class TakeLane:
         ] = []
         for region in active:
             if not (0 <= region.take_index < len(self.takes)):
-                raise IndexError(
+                raise ParameterValidationError(
                     f"CompRegion.take_index={region.take_index} out of range "
                     f"(TakeLane has {len(self.takes)} takes)"
                 )
@@ -844,6 +844,10 @@ class PhaseLockedCompGroup:
                 parameter="name",
                 value=self.name,
             )
+        if isinstance(self.track_names, (str, bytes)):
+            raise TypeValidationError(
+                "PhaseLockedCompGroup.track_names must be a sequence of track names, not a string."
+            )
         cleaned = [str(t).strip() for t in self.track_names if str(t).strip()]
         if not cleaned:
             raise ParameterValidationError(
@@ -882,6 +886,7 @@ class PhaseLockedCompGroup:
         *,
         crossfade_ms: float | None = None,
         gain_db: float = 0.0,
+        mute: bool = False,
     ) -> CompRegion:
         """Add a shared :class:`CompRegion` synchronized across all member tracks."""
         reg = CompRegion(
@@ -894,10 +899,103 @@ class PhaseLockedCompGroup:
                 else float(crossfade_ms)
             ),
             gain_db=float(gain_db),
+            mute=bool(mute),
         )
         self.comp_regions.append(reg)
-        self.comp_regions.sort(key=lambda r: float(r.start_beat))
+        self.comp_regions.sort(key=lambda r: (float(r.start_beat), float(r.end_beat)))
         return reg
+
+    def add_comp_region(
+        self,
+        start_beat: float,
+        end_beat: float,
+        take_index: int,
+        *,
+        crossfade_ms: float | None = None,
+        gain_db: float = 0.0,
+        mute: bool = False,
+    ) -> CompRegion:
+        """Alias for :meth:`add_region` aligned with :meth:`TakeLane.add_comp_region`."""
+        return self.add_region(
+            start_beat,
+            end_beat,
+            take_index,
+            crossfade_ms=crossfade_ms,
+            gain_db=gain_db,
+            mute=mute,
+        )
+
+    def validate(
+        self,
+        take_lanes: Mapping[str, TakeLane],
+        *,
+        location: str | None = None,
+    ) -> list[ValidationIssue]:
+        """Return structured :class:`ValidationIssue` entries aligned with :meth:`TakeLane.validate`."""
+        loc = location or f"comp_group:{self.name}"
+        issues: list[ValidationIssue] = []
+        counts: dict[str, int] = {}
+        for tname in self.track_names:
+            lane = take_lanes.get(tname)
+            if lane is None:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="missing_comp_group_lane",
+                        location=f"{loc}.tracks.{tname}",
+                        message=f"Missing TakeLane for group member track {tname!r}.",
+                        hint=f"Attach a TakeLane for track {tname!r} before flattening.",
+                    )
+                )
+                continue
+            counts[tname] = len(lane.takes)
+            for idx, reg in enumerate(self.comp_regions):
+                if reg.take_index < 0 or reg.take_index >= len(lane.takes):
+                    issues.append(
+                        ValidationIssue(
+                            severity="error",
+                            code="invalid_comp_take_index",
+                            location=f"{loc}.comp_regions[{idx}]",
+                            message=(
+                                f"Track {tname!r} has {len(lane.takes)} take(s); "
+                                f"comp region references take_index={reg.take_index}."
+                            ),
+                            hint="Add the missing take or update CompRegion.take_index.",
+                        )
+                    )
+        if self.phase_locked and len(set(counts.values())) > 1:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="mismatched_phase_locked_takes",
+                    location=loc,
+                    message=(
+                        f"Phase-locked comp group {self.name!r} has mismatched take counts: {counts}."
+                    ),
+                    hint="Ensure all tracks in a phase-locked comp group have the same number of takes.",
+                )
+            )
+        active = sorted(
+            [r for r in self.comp_regions if not r.mute],
+            key=lambda r: (r.start_beat, r.end_beat),
+        )
+        for idx in range(1, len(active)):
+            prev = active[idx - 1]
+            curr = active[idx]
+            if curr.start_beat < prev.end_beat - 1e-9:
+                issues.append(
+                    ValidationIssue(
+                        severity="warning",
+                        code="overlapping_comp_regions",
+                        location=f"{loc}.comp_regions[{idx}]",
+                        message=(
+                            f"CompRegion [{curr.start_beat}, {curr.end_beat}) overlaps "
+                            f"previous region [{prev.start_beat}, {prev.end_beat})."
+                        ),
+                        hint="Adjust comp region boundaries so active regions are contiguous.",
+                    )
+                )
+        return issues
 
     def validate_take_lanes(
         self,
@@ -1027,6 +1125,7 @@ class PhaseLockedCompGroup:
                         float(r.crossfade_ms) if r.crossfade_ms is not None else None
                     ),
                     "gain_db": float(r.gain_db),
+                    "mute": bool(r.mute),
                 }
                 for r in self.comp_regions
             ],
@@ -1041,26 +1140,84 @@ class PhaseLockedCompGroup:
             raise TypeValidationError(
                 f"PhaseLockedCompGroup.from_dict expects a mapping, got {type(data).__name__}."
             )
-        regions = [
-            CompRegion(
-                start_beat=float(r["start_beat"]),
-                end_beat=float(r["end_beat"]),
-                take_index=int(r["take_index"]),
-                crossfade_ms=(
+        if "name" not in data or data["name"] is None:
+            raise ParameterValidationError(
+                "PhaseLockedCompGroup.from_dict requires a non-empty 'name' field.",
+                parameter="name",
+                value=None,
+            )
+        if not isinstance(data["name"], str):
+            raise TypeValidationError(
+                f"PhaseLockedCompGroup 'name' must be a string, got {type(data['name']).__name__}."
+            )
+        raw_tracks = data.get("track_names", [])
+        if isinstance(raw_tracks, (str, bytes)) or not isinstance(
+            raw_tracks, (list, tuple)
+        ):
+            raise TypeValidationError(
+                "PhaseLockedCompGroup 'track_names' must be a list of track names."
+            )
+        raw_regions = data.get("comp_regions", [])
+        if not isinstance(raw_regions, (list, tuple)):
+            raise TypeValidationError(
+                "PhaseLockedCompGroup 'comp_regions' must be a list of region mappings."
+            )
+        regions: list[CompRegion] = []
+        for idx, r in enumerate(raw_regions):
+            if not isinstance(r, Mapping):
+                raise TypeValidationError(
+                    f"PhaseLockedCompGroup comp_regions[{idx}] must be a mapping."
+                )
+            for req_key in ("start_beat", "end_beat", "take_index"):
+                if req_key not in r or r[req_key] is None:
+                    raise ParameterValidationError(
+                        f"PhaseLockedCompGroup comp_regions[{idx}] missing required field {req_key!r}.",
+                        parameter=req_key,
+                        value=None,
+                    )
+            try:
+                sb = float(r["start_beat"])
+                eb = float(r["end_beat"])
+                raw_ti = r["take_index"]
+                if isinstance(raw_ti, bool) or not isinstance(raw_ti, int):
+                    raise TypeValidationError(
+                        f"comp_regions[{idx}].take_index must be an int, got {type(raw_ti).__name__}."
+                    )
+                cf = (
                     float(r["crossfade_ms"])
                     if r.get("crossfade_ms") is not None
                     else None
-                ),
-                gain_db=float(r.get("gain_db", 0.0)),
+                )
+                gdb = float(r.get("gain_db", 0.0))
+            except (TypeError, ValueError) as exc:
+                raise ParameterValidationError(
+                    f"Invalid numeric value in comp_regions[{idx}]: {exc}",
+                    parameter="comp_regions",
+                    value=r,
+                ) from exc
+            regions.append(
+                CompRegion(
+                    start_beat=sb,
+                    end_beat=eb,
+                    take_index=raw_ti,
+                    crossfade_ms=cf,
+                    gain_db=gdb,
+                    mute=bool(r.get("mute", False)),
+                )
             )
-            for r in data.get("comp_regions", [])
-            if isinstance(r, Mapping)
-        ]
+        try:
+            def_cf = float(data.get("default_crossfade_ms", 15.0))
+        except (TypeError, ValueError) as exc:
+            raise ParameterValidationError(
+                f"Invalid default_crossfade_ms: {exc}",
+                parameter="default_crossfade_ms",
+                value=data.get("default_crossfade_ms"),
+            ) from exc
         return cls(
-            name=str(data["name"]),
-            track_names=[str(t) for t in data.get("track_names", [])],
+            name=data["name"],
+            track_names=[str(t) for t in raw_tracks],
             comp_regions=regions,
-            default_crossfade_ms=float(data.get("default_crossfade_ms", 15.0)),
+            default_crossfade_ms=def_cf,
             phase_locked=bool(data.get("phase_locked", True)),
             q_reference_track=(
                 str(data["q_reference_track"])

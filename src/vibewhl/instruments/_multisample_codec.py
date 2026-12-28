@@ -53,17 +53,45 @@ class MultisampleZoneData:
     loop_end: int | None = None
 
 
-def _decode_audio_bytes(data: bytes) -> AudioBuffer:
-    frames, sr = sf.read(io.BytesIO(data), dtype="float32", always_2d=True)
+_DETERMINISTIC_ZIP_DT = (2020, 1, 1, 0, 0, 0)
+
+
+def _decode_audio_bytes_with_sr(
+    data: bytes, *, label: str = "audio"
+) -> tuple[AudioBuffer, int]:
+    try:
+        frames, sr = sf.read(io.BytesIO(data), dtype="float32", always_2d=True)
+    except (sf.LibsndfileError, RuntimeError, ValueError, OSError) as exc:
+        raise ParameterValidationError(
+            f"Failed to decode audio sample {label!r}: {exc}",
+            parameter="path",
+            value=label,
+        ) from exc
+    orig_sr = int(sr)
     if frames.shape[1] == 1:
         frames = np.repeat(frames, 2, axis=1)
     elif frames.shape[1] > 2:
         frames = frames[:, :2]
-    if int(sr) != SAMPLE_RATE:
-        frames = soxr.resample(frames, int(sr), SAMPLE_RATE, quality="VHQ").astype(
+    if orig_sr != SAMPLE_RATE:
+        frames = soxr.resample(frames, orig_sr, SAMPLE_RATE, quality="VHQ").astype(
             np.float32
         )
-    return AudioBuffer.from_frames_channels(frames, sample_rate=SAMPLE_RATE)
+    return AudioBuffer.from_frames_channels(frames, sample_rate=SAMPLE_RATE), orig_sr
+
+
+def _decode_audio_bytes(data: bytes) -> AudioBuffer:
+    buf, _ = _decode_audio_bytes_with_sr(data)
+    return buf
+
+
+def _rescale_loop_point(point: int | None, orig_sr: int, max_idx: int) -> int | None:
+    if point is None:
+        return None
+    if orig_sr > 0 and orig_sr != SAMPLE_RATE:
+        scaled = round(float(point) * (float(SAMPLE_RATE) / float(orig_sr)))
+    else:
+        scaled = int(point)
+    return max(0, min(max_idx, scaled))
 
 
 def _encode_wav_bytes(buf: AudioBuffer) -> bytes:
@@ -208,14 +236,24 @@ def write_multisample_zones(
             ),
         }
         ET.SubElement(s_el, "loop", loop_attrs)
+        if zone.rr_group is not None:
+            report.add_approximated(
+                "zone",
+                f"zone:{idx}",
+                f"Bitwig .multisample has no explicit round-robin group index (rr_group={zone.rr_group}); exported as zone-logic='round-robin'.",
+            )
         report.add_converted(f"zone:{idx}:root={zone.root_note}")
 
     xml_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("multisample.xml", xml_bytes)
-        for rel_wav, wav_bytes in wav_entries:
-            zf.writestr(rel_wav, wav_bytes)
+        xml_info = zipfile.ZipInfo("multisample.xml", date_time=_DETERMINISTIC_ZIP_DT)
+        xml_info.compress_type = zipfile.ZIP_DEFLATED
+        zf.writestr(xml_info, xml_bytes)
+        for rel_wav, wav_bytes in sorted(wav_entries, key=lambda item: item[0]):
+            wav_info = zipfile.ZipInfo(rel_wav, date_time=_DETERMINISTIC_ZIP_DT)
+            wav_info.compress_type = zipfile.ZIP_DEFLATED
+            zf.writestr(wav_info, wav_bytes)
     return report
 
 
@@ -315,7 +353,7 @@ def read_multisample_zones(
                 archive_label="multisample",
             )
             budget -= len(audio_bytes)
-            buf = _decode_audio_bytes(audio_bytes)
+            buf, orig_sr = _decode_audio_bytes_with_sr(audio_bytes, label=canon_file)
 
             key_el = s_el.find("key")
             vel_el = s_el.find("velocity")
@@ -334,12 +372,27 @@ def read_multisample_zones(
                 .lower()
             )
             loop_enabled = loop_mode in ("loop", "ping-pong", "sustain", "true", "1")
-            loop_start = _parse_int_attr(loop_el, "start", 0) if loop_enabled else None
-            loop_end = (
-                _parse_int_attr(loop_el, "stop", max(0, buf.num_samples - 1))
-                if loop_enabled
-                else None
+            max_idx = max(0, buf.num_samples - 1)
+            raw_loop_start = (
+                _parse_int_attr(loop_el, "start", 0) if loop_enabled else None
             )
+            raw_loop_end = (
+                _parse_int_attr(loop_el, "stop", max_idx)
+                if loop_enabled and loop_el is not None and "stop" in loop_el.attrib
+                else (max_idx if loop_enabled else None)
+            )
+            loop_start = _rescale_loop_point(raw_loop_start, orig_sr, max_idx)
+            loop_end = (
+                _rescale_loop_point(raw_loop_end, orig_sr, max_idx)
+                if (loop_enabled and loop_el is not None and "stop" in loop_el.attrib)
+                else raw_loop_end
+            )
+            if loop_mode == "ping-pong":
+                report.add_approximated(
+                    "loop",
+                    f"zone:{idx}:{canon_file}",
+                    "Bitwig ping-pong loop mode approximated as forward loop.",
+                )
             zones.append(
                 MultisampleZoneData(
                     buffer=buf,
@@ -451,8 +504,23 @@ def read_dspreset_zones(
     )
 
     report = InterchangeReport(format="dspreset", direction="import")
+    for unsupported_tag in ("effects", "modulators", "midi", "ui"):
+        if root.find(f".//{unsupported_tag}") is not None:
+            report.add_dropped(
+                unsupported_tag,
+                f"dspreset:{unsupported_tag}",
+                f"DecentSampler <{unsupported_tag}> block is not supported by MultiZoneSampler.",
+            )
     zones: list[MultisampleZoneData] = []
-    for idx, s_el in enumerate(root.findall(".//sample")):
+    sample_elems = list(root.findall(".//sample"))
+    if len(sample_elems) > _MAX_ARCHIVE_FILES:
+        raise ParameterValidationError(
+            f"DecentSampler preset references too many samples ({len(sample_elems)} > {_MAX_ARCHIVE_FILES}).",
+            parameter="path",
+            value=str(p),
+        )
+    total_sample_bytes = 0
+    for idx, s_el in enumerate(sample_elems):
         raw_ref = s_el.attrib.get("path", "")
         if not raw_ref:
             report.add_dropped("sample", f"sample[{idx}]", "Missing 'path' attribute.")
@@ -469,7 +537,23 @@ def read_dspreset_zones(
                 f"Referenced sample file not found: {resolved}",
             )
             continue
-        buf = AudioBuffer.load_wav(resolved)
+        fsize = resolved.stat().st_size
+        if fsize > _MAX_SAMPLE_BYTES:
+            raise ParameterValidationError(
+                f"DecentSampler sample exceeds {_MAX_SAMPLE_BYTES} bytes: {resolved}",
+                parameter="path",
+                value=str(resolved),
+            )
+        total_sample_bytes += fsize
+        if total_sample_bytes > _MAX_ARCHIVE_BYTES:
+            raise ParameterValidationError(
+                f"DecentSampler total sample bytes exceed {_MAX_ARCHIVE_BYTES} bytes.",
+                parameter="path",
+                value=str(p),
+            )
+        buf, orig_sr = _decode_audio_bytes_with_sr(
+            resolved.read_bytes(), label=str(resolved)
+        )
         root_note = _parse_int_attr(s_el, "rootNote", 60)
         lokey = _parse_int_attr(s_el, "loNote", 0)
         hikey = _parse_int_attr(s_el, "hiNote", 127)
@@ -482,11 +566,18 @@ def read_dspreset_zones(
             "1",
             "yes",
         )
-        loop_start = _parse_int_attr(s_el, "loopStart", 0) if loop_enabled else None
+        max_idx = max(0, buf.num_samples - 1)
+        raw_loop_start = _parse_int_attr(s_el, "loopStart", 0) if loop_enabled else None
+        raw_loop_end = (
+            _parse_int_attr(s_el, "loopEnd", max_idx)
+            if loop_enabled and "loopEnd" in s_el.attrib
+            else (max_idx if loop_enabled else None)
+        )
+        loop_start = _rescale_loop_point(raw_loop_start, orig_sr, max_idx)
         loop_end = (
-            _parse_int_attr(s_el, "loopEnd", max(0, buf.num_samples - 1))
-            if loop_enabled
-            else None
+            _rescale_loop_point(raw_loop_end, orig_sr, max_idx)
+            if (loop_enabled and "loopEnd" in s_el.attrib)
+            else raw_loop_end
         )
         seq_pos = s_el.attrib.get("seqPosition")
         rr_group = int(seq_pos) if seq_pos and seq_pos.isdigit() else None

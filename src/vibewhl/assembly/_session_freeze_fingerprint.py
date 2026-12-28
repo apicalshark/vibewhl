@@ -335,6 +335,9 @@ def track_freeze_fingerprint(
             {
                 "trim_db": _serialize_value(track.trim_db),
                 "phase_invert": bool(track.phase_invert),
+                "delay_compensation": bool(
+                    getattr(session, "delay_compensation", True)
+                ),
                 "fx": fx_payload,
                 "automation_clips": relevant_auto_clips,
                 "incoming_sidechain_sends": sc_sends_payload,

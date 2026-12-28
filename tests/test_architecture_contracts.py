@@ -744,7 +744,6 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/core/_hooks.py": 7,
     "vibewhl/core/_m4a.py": 8,
     "vibewhl/core/automation.py": 1,
-    "vibewhl/core/comping.py": 1,
     "vibewhl/core/dither.py": 3,
     "vibewhl/core/dsp.py": 9,
     "vibewhl/core/faust_util.py": 1,

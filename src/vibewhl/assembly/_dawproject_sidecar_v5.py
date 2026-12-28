@@ -60,6 +60,7 @@ DAWPROJECT_SESSION_FIELD_COVERAGE: dict[str, str] = {
     "_reference_name": "transient",
     "_mute_overrides": "transient",
     "_last_validated_freeze_fingerprints": "transient",
+    "_spatial_placements": "sidecar",
 }
 
 DAWPROJECT_TRACK_FIELD_COVERAGE: dict[str, str] = {
@@ -269,6 +270,145 @@ def _deserialize_fx_chain_for_monitor(raw: Any, label: str) -> Any:
     return build_fx_chain_from_preset(Preset.model_validate(dict(raw)))
 
 
+def _serialize_delivery_preset(preset: Any) -> dict[str, Any] | str | None:
+    if preset is None:
+        return None
+    if isinstance(preset, str):
+        return preset
+    from vibewhl.core.delivery import DELIVERY_PRESETS, DeliveryPreset
+
+    if isinstance(preset, DeliveryPreset):
+        if preset.name in DELIVERY_PRESETS and DELIVERY_PRESETS[preset.name] == preset:
+            return str(preset.name)
+        return {
+            "name": str(preset.name),
+            "target_lufs": float(preset.target_lufs),
+            "ceiling_dbtp": float(preset.ceiling_dbtp),
+            "tolerance_lufs": float(preset.tolerance_lufs),
+            "description": str(preset.description),
+            "dialogue_gated": bool(preset.dialogue_gated),
+            "max_lra_lu": preset.max_lra_lu,
+            "min_lra_lu": preset.min_lra_lu,
+            "max_noise_floor_dbfs": preset.max_noise_floor_dbfs,
+            "min_rms_dbfs": preset.min_rms_dbfs,
+            "max_rms_dbfs": preset.max_rms_dbfs,
+            "max_short_term_lufs": preset.max_short_term_lufs,
+            "max_momentary_lufs": preset.max_momentary_lufs,
+        }
+    return str(preset)
+
+
+def _deserialize_delivery_preset(raw: Any, label: str) -> Any:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        from vibewhl.core.delivery import resolve_delivery_preset
+
+        return resolve_delivery_preset(raw)
+    if isinstance(raw, Mapping):
+        from vibewhl.core.delivery import DeliveryPreset
+
+        return DeliveryPreset(
+            name=str(raw.get("name", "custom")),
+            target_lufs=_req_finite(raw.get("target_lufs"), f"{label}.target_lufs"),
+            ceiling_dbtp=_req_finite(raw.get("ceiling_dbtp"), f"{label}.ceiling_dbtp"),
+            tolerance_lufs=_req_finite(
+                raw.get("tolerance_lufs", 0.5), f"{label}.tolerance_lufs"
+            ),
+            description=str(raw.get("description", "")),
+            dialogue_gated=_req_bool(
+                raw.get("dialogue_gated", False), f"{label}.dialogue_gated"
+            ),
+            max_lra_lu=(
+                None
+                if raw.get("max_lra_lu") is None
+                else _req_finite(raw.get("max_lra_lu"), f"{label}.max_lra_lu")
+            ),
+            min_lra_lu=(
+                None
+                if raw.get("min_lra_lu") is None
+                else _req_finite(raw.get("min_lra_lu"), f"{label}.min_lra_lu")
+            ),
+            max_noise_floor_dbfs=(
+                None
+                if raw.get("max_noise_floor_dbfs") is None
+                else _req_finite(
+                    raw.get("max_noise_floor_dbfs"), f"{label}.max_noise_floor_dbfs"
+                )
+            ),
+            min_rms_dbfs=(
+                None
+                if raw.get("min_rms_dbfs") is None
+                else _req_finite(raw.get("min_rms_dbfs"), f"{label}.min_rms_dbfs")
+            ),
+            max_rms_dbfs=(
+                None
+                if raw.get("max_rms_dbfs") is None
+                else _req_finite(raw.get("max_rms_dbfs"), f"{label}.max_rms_dbfs")
+            ),
+            max_short_term_lufs=(
+                None
+                if raw.get("max_short_term_lufs") is None
+                else _req_finite(
+                    raw.get("max_short_term_lufs"), f"{label}.max_short_term_lufs"
+                )
+            ),
+            max_momentary_lufs=(
+                None
+                if raw.get("max_momentary_lufs") is None
+                else _req_finite(
+                    raw.get("max_momentary_lufs"), f"{label}.max_momentary_lufs"
+                )
+            ),
+        )
+    raise TypeValidationError(
+        f"Sidecar {label} must be a preset name, object, or None."
+    )
+
+
+def _serialize_spatial_lane(lane: Any) -> dict[str, Any] | None:
+    if lane is None:
+        return None
+    return {
+        "curve": str(getattr(lane, "curve", "smooth")),
+        "points": [
+            {
+                "beat": float(p.beat),
+                "value": float(p.value),
+                "curve": None if p.curve is None else str(p.curve),
+                "tension": float(getattr(p, "tension", 0.0)),
+            }
+            for p in lane.points
+        ],
+    }
+
+
+def _deserialize_spatial_lane(raw: Any, label: str) -> Any:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise TypeValidationError(f"Sidecar {label} must be an object or None.")
+    from vibewhl.core.automation import AutomationLane, AutomationPoint
+
+    raw_pts = raw.get("points", [])
+    if not isinstance(raw_pts, list):
+        raise TypeValidationError(f"Sidecar {label}.points must be a list.")
+    pts = [
+        AutomationPoint(
+            beat=_req_finite(p.get("beat"), f"{label}.points[{i}].beat"),
+            value=_req_finite(p.get("value"), f"{label}.points[{i}].value"),
+            curve=None if p.get("curve") is None else str(p["curve"]),  # type: ignore[arg-type]
+            tension=_req_finite(p.get("tension", 0.0), f"{label}.points[{i}].tension"),
+        )
+        for i, p in enumerate(raw_pts)
+        if isinstance(p, Mapping)
+    ]
+    return AutomationLane(
+        points=pts,
+        curve=str(raw.get("curve", "smooth")),  # type: ignore[arg-type]
+    )
+
+
 def _is_non_default_control_room(cfg: ControlRoomConfig | None) -> bool:
     if cfg is None:
         return False
@@ -283,6 +423,12 @@ def _is_non_default_control_room(cfg: ControlRoomConfig | None) -> bool:
         or abs(float(cfg.crossfeed_cutoff_hz) - 700.0) > 1e-9
         or abs(float(cfg.crossfeed_feed_db) - (-4.5)) > 1e-9
         or str(cfg.channel_mode) != "stereo"
+        or cfg.codec_preview is not None
+        or str(cfg.codec_bitrate) != "128k"
+        or bool(cfg.codec_artifacts_only)
+        or cfg.loudness_target is not None
+        or bool(cfg.loudness_allow_boost)
+        or str(cfg.spatial_folddown) != "none"
     )
 
 
@@ -336,6 +482,12 @@ def serialize_sidecar_v5_session_fields(
             "crossfeed_cutoff_hz": float(cr.crossfeed_cutoff_hz),
             "crossfeed_feed_db": float(cr.crossfeed_feed_db),
             "channel_mode": str(cr.channel_mode),
+            "codec_preview": cr.codec_preview,
+            "codec_bitrate": cr.codec_bitrate,
+            "codec_artifacts_only": bool(cr.codec_artifacts_only),
+            "loudness_target": _serialize_delivery_preset(cr.loudness_target),
+            "loudness_allow_boost": bool(cr.loudness_allow_boost),
+            "spatial_folddown": str(cr.spatial_folddown),
             "fx": _serialize_fx_chain_for_monitor(
                 cr.fx, label="session.control_room.fx", report=report
             ),
@@ -389,8 +541,28 @@ def serialize_sidecar_v5_session_fields(
                 "muted": bool(f.muted),
                 "solo": bool(f.solo),
                 "color": f.color,
+                "fx": _serialize_fx_chain_for_monitor(
+                    f.fx, label=f"session.folders[{fname!r}].fx", report=report
+                ),
             }
             for fname, f in folders.items()
+        }
+
+    spatial = getattr(session, "_spatial_placements", None)
+    if isinstance(spatial, Mapping) and spatial:
+        out["spatial_placements"] = {
+            str(tname): {
+                "azimuth_deg": float(pl_cfg.get("azimuth_deg", 0.0)),
+                "elevation_deg": float(pl_cfg.get("elevation_deg", 0.0)),
+                "distance_m": float(pl_cfg.get("distance_m", 1.0)),
+                "role": str(pl_cfg.get("role", "object")),
+                "lfe_send": float(pl_cfg.get("lfe_send", 0.0)),
+                "azimuth_lane": _serialize_spatial_lane(pl_cfg.get("azimuth_lane")),
+                "elevation_lane": _serialize_spatial_lane(pl_cfg.get("elevation_lane")),
+                "distance_lane": _serialize_spatial_lane(pl_cfg.get("distance_lane")),
+            }
+            for tname, pl_cfg in spatial.items()
+            if isinstance(pl_cfg, Mapping)
         }
 
     pl = getattr(session, "playlist", None)
@@ -555,6 +727,25 @@ def parse_sidecar_v5_extensions(data: Mapping[str, Any]) -> dict[str, Any]:
                     "session.control_room.crossfeed_feed_db",
                 ),
                 channel_mode=str(raw_cr.get("channel_mode", "stereo")),
+                codec_preview=(
+                    None
+                    if raw_cr.get("codec_preview") is None
+                    else str(raw_cr.get("codec_preview"))
+                ),
+                codec_bitrate=raw_cr.get("codec_bitrate", "128k"),
+                codec_artifacts_only=_req_bool(
+                    raw_cr.get("codec_artifacts_only", False),
+                    "session.control_room.codec_artifacts_only",
+                ),
+                loudness_target=_deserialize_delivery_preset(
+                    raw_cr.get("loudness_target"),
+                    "session.control_room.loudness_target",
+                ),
+                loudness_allow_boost=_req_bool(
+                    raw_cr.get("loudness_allow_boost", False),
+                    "session.control_room.loudness_allow_boost",
+                ),
+                spatial_folddown=str(raw_cr.get("spatial_folddown", "none")),  # type: ignore[arg-type]
             )
         if "cue_mixes" in session_meta and session_meta["cue_mixes"] is not None:
             raw_cues = session_meta["cue_mixes"]
@@ -664,8 +855,68 @@ def parse_sidecar_v5_extensions(data: Mapping[str, Any]) -> dict[str, Any]:
                         f"session.folders[{fname!r}].solo",
                     ),
                     color=fdata.get("color"),
+                    fx=_deserialize_fx_chain_for_monitor(
+                        fdata.get("fx"), f"session.folders[{fname!r}].fx"
+                    ),
                 )
             session_v5["folders"] = parsed_folders
+        if (
+            "spatial_placements" in session_meta
+            and session_meta["spatial_placements"] is not None
+        ):
+            raw_sp = session_meta["spatial_placements"]
+            if not isinstance(raw_sp, Mapping):
+                raise TypeValidationError(
+                    "Sidecar session.spatial_placements must be an object."
+                )
+            parsed_sp: dict[str, dict[str, Any]] = {}
+            for tname, sp_data in raw_sp.items():
+                if not isinstance(tname, str) or not isinstance(sp_data, Mapping):
+                    raise TypeValidationError(
+                        f"Sidecar session.spatial_placements[{tname!r}] must be an object."
+                    )
+                role_norm = str(sp_data.get("role", "object")).strip().lower()
+                if role_norm not in ("bed", "object"):
+                    raise ParameterValidationError(
+                        f"Invalid sidecar spatial role {role_norm!r} for track {tname!r}."
+                    )
+                lfe_val = _req_finite(
+                    sp_data.get("lfe_send", 0.0),
+                    f"session.spatial_placements[{tname!r}].lfe_send",
+                )
+                if not (0.0 <= lfe_val <= 1.0):
+                    raise ParameterValidationError(
+                        f"Sidecar session.spatial_placements[{tname!r}].lfe_send must be in [0, 1], got {lfe_val}."
+                    )
+                parsed_sp[tname] = {
+                    "azimuth_deg": _req_finite(
+                        sp_data.get("azimuth_deg", 0.0),
+                        f"session.spatial_placements[{tname!r}].azimuth_deg",
+                    ),
+                    "elevation_deg": _req_finite(
+                        sp_data.get("elevation_deg", 0.0),
+                        f"session.spatial_placements[{tname!r}].elevation_deg",
+                    ),
+                    "distance_m": _req_finite(
+                        sp_data.get("distance_m", 1.0),
+                        f"session.spatial_placements[{tname!r}].distance_m",
+                    ),
+                    "role": role_norm,
+                    "lfe_send": lfe_val,
+                    "azimuth_lane": _deserialize_spatial_lane(
+                        sp_data.get("azimuth_lane"),
+                        f"session.spatial_placements[{tname!r}].azimuth_lane",
+                    ),
+                    "elevation_lane": _deserialize_spatial_lane(
+                        sp_data.get("elevation_lane"),
+                        f"session.spatial_placements[{tname!r}].elevation_lane",
+                    ),
+                    "distance_lane": _deserialize_spatial_lane(
+                        sp_data.get("distance_lane"),
+                        f"session.spatial_placements[{tname!r}].distance_lane",
+                    ),
+                }
+            session_v5["spatial_placements"] = parsed_sp
         if "comp_groups" in session_meta and session_meta["comp_groups"] is not None:
             from vibewhl.core.comping import PhaseLockedCompGroup
 
@@ -853,6 +1104,15 @@ def apply_sidecar_v5_extensions(
             report.add_converted(
                 f"sidecar:session:folders:{len(session_v5['folders'])}"
             )
+        if session_v5.get("spatial_placements"):
+            object.__setattr__(
+                session,
+                "_spatial_placements",
+                dict(session_v5["spatial_placements"]),
+            )
+            report.add_converted(
+                f"sidecar:session:spatial_placements:{len(session_v5['spatial_placements'])}"
+            )
         if session_v5.get("comp_groups"):
             from vibewhl.core.playlist import Playlist
 
@@ -986,6 +1246,19 @@ def report_sidecar_v5_dropped_fields(
             "folders",
             "session.folders",
             f"FolderTrack hierarchy ({len(session.folders)}) requires include_vibewhl_sidecar=True to round-trip.",
+        )
+    if getattr(session, "link_groups", None):
+        report.add_dropped(
+            "mixer",
+            "session.link_groups",
+            f"MixLinkGroup entries ({len(session.link_groups)}) require include_vibewhl_sidecar=True to round-trip.",
+        )
+    spatial_drop = getattr(session, "_spatial_placements", None)
+    if isinstance(spatial_drop, Mapping) and spatial_drop:
+        report.add_dropped(
+            "spatial",
+            "session._spatial_placements",
+            f"3D spatial track placements ({len(spatial_drop)}) require include_vibewhl_sidecar=True to round-trip.",
         )
     pl_drop = getattr(session, "playlist", None)
     if pl_drop is not None and getattr(pl_drop, "comp_groups", None):

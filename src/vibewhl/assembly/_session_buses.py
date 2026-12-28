@@ -323,6 +323,13 @@ class _SessionBusesMixin(_SessionMixinHost):
             other.sends = _remove_send_target(other.sends, name)
         for vca in self.vca_groups.values():
             vca.members = [m for m in vca.members if m not in (name, f"bus:{name}")]
+        for lg in self.link_groups.values():
+            lg.members = [m for m in lg.members if m not in (name, f"bus:{name}")]
+        for fld in self.folders.values():
+            if fld.bus == name:
+                fld.bus = None
+                if fld.kind == "summing":
+                    fld.kind = "organizational"
 
         if drop_auto_clips:
             for tname, clip_ids in drop_auto_clips.items():
@@ -441,6 +448,18 @@ class _SessionBusesMixin(_SessionMixinHost):
                 )
                 for m in vca.members
             ]
+        for lg in self.link_groups.values():
+            lg.members = [
+                (
+                    new_name
+                    if m == old_name
+                    else (f"bus:{new_name}" if m == f"bus:{old_name}" else m)
+                )
+                for m in lg.members
+            ]
+        for fld in self.folders.values():
+            if fld.bus == old_name:
+                fld.bus = new_name
 
         def _rewrite_bus_routes(
             routes: list[ModulationRoute], owner_hits: set[int], send_hits: set[int]

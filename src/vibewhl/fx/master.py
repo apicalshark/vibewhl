@@ -1294,11 +1294,32 @@ class MasterPipeline:
             post_modified = True
 
         if self.post_master_fx is not None:
-            work = self.post_master_fx.process(
-                work,
-                param_curves=post_fx_curves,
-                timeline=timeline,
-            ).pad_or_trim(total)
+            raw_lat = getattr(self.post_master_fx, "latency_samples", 0)
+            if callable(raw_lat):
+                raw_lat = raw_lat()
+            post_lat = max(0, int(raw_lat or 0))
+            if post_lat > 0:
+                padded_len = total + post_lat
+                work_in = work.pad_or_trim(padded_len)
+                processed = self.post_master_fx.process(
+                    work_in,
+                    param_curves=post_fx_curves,
+                    timeline=timeline,
+                ).pad_or_trim(padded_len)
+                trimmed = np.zeros((2, total), dtype=np.float32)
+                if post_lat < processed.num_samples:
+                    n_copy = min(processed.num_samples - post_lat, total)
+                    if n_copy > 0:
+                        trimmed[:, :n_copy] = processed.data[
+                            :, post_lat : post_lat + n_copy
+                        ]
+                work = AudioBuffer._from_trusted(trimmed)
+            else:
+                work = self.post_master_fx.process(
+                    work,
+                    param_curves=post_fx_curves,
+                    timeline=timeline,
+                ).pad_or_trim(total)
             post_modified = True
 
         if post_modified:

@@ -36,10 +36,11 @@ def format_session_inspect_text(
         if info.get("pan_law") and info["pan_law"] != "-3db_compensated"
         else ""
     )
+    pdc_s = " | PDC=off" if info.get("delay_compensation") is False else ""
     lines = [
         (
             f"Session '{info['title']}' | {info['bpm']:.1f} BPM | {info['bars']} bars "
-            f"({meter_s}, {info['duration_seconds']:.2f}s){pan_law_s}"
+            f"({meter_s}, {info['duration_seconds']:.2f}s){pan_law_s}{pdc_s}"
         )
     ]
     tuning_info = info["tuning_system"]
@@ -187,6 +188,12 @@ def format_session_inspect_text(
         or abs(float(cr.get("dim_db") or 0.0)) > 1e-9
         or cr.get("mono")
         or cr.get("fx_stages")
+        or (cr.get("speaker_profile") and cr.get("speaker_profile") != "nearfield")
+        or (cr.get("channel_mode") and cr.get("channel_mode") != "stereo")
+        or cr.get("crossfeed")
+        or cr.get("codec_preview")
+        or cr.get("loudness_target")
+        or (cr.get("spatial_folddown") and cr.get("spatial_folddown") != "none")
     ):
         cr_parts = [
             f"enabled={cr.get('enabled', True)}",
@@ -194,12 +201,36 @@ def format_session_inspect_text(
         ]
         if cr.get("mono"):
             cr_parts.append("mono")
+        if cr.get("speaker_profile") and cr.get("speaker_profile") != "nearfield":
+            cr_parts.append(f"speaker={cr['speaker_profile']}")
+        if cr.get("channel_mode") and cr.get("channel_mode") != "stereo":
+            cr_parts.append(f"channel={cr['channel_mode']}")
+        if cr.get("crossfeed"):
+            cr_parts.append("crossfeed")
+        if cr.get("codec_preview"):
+            art_s = " (artifacts)" if cr.get("codec_artifacts_only") else ""
+            cr_parts.append(
+                f"codec={cr['codec_preview']}@{cr.get('codec_bitrate', '128k')}{art_s}"
+            )
+        if cr.get("loudness_target"):
+            cr_parts.append(f"loudness={cr['loudness_target']}")
+        if cr.get("spatial_folddown") and cr.get("spatial_folddown") != "none":
+            cr_parts.append(f"folddown={cr['spatial_folddown']}")
         if cr.get("fx_stages"):
             cr_labels = format_fx_stages(
                 cr["fx_stages"], cr.get("fx_stage_details", [])
             )
             cr_parts.append(f"fx={cr_labels}")
         lines.append("Control Room: " + ", ".join(cr_parts))
+    sp_map = info.get("spatial_placements") or {}
+    if sp_map:
+        lines.append(
+            "Spatial Placements: "
+            + ", ".join(
+                f"{tn}(az={float(sp['azimuth_deg']):+.0f}deg, el={float(sp['elevation_deg']):+.0f}deg, d={float(sp['distance_m']):.1f}m, {sp['role']})"
+                for tn, sp in sp_map.items()
+            )
+        )
     ref = info.get("reference", {})
     if ref.get("loaded"):
         ref_name = ref.get("name") or "reference"

@@ -381,6 +381,14 @@ class _SessionTracksMixin(_SessionMixinHost):
         rewrite_session_fx_sidechain_keys(self, name, None, kind="track")
         for vca in self.vca_groups.values():
             vca.members = [m for m in vca.members if m not in (name, f"track:{name}")]
+        for lg in self.link_groups.values():
+            lg.members = [m for m in lg.members if m not in (name, f"track:{name}")]
+        for fld in self.folders.values():
+            if name in fld.children:
+                fld.children = [c for c in fld.children if c != name]
+        spatial = getattr(self, "_spatial_placements", None)
+        if isinstance(spatial, dict):
+            spatial.pop(name, None)
         if name not in self.buses:
             for cm in getattr(self, "_cue_mixes", {}).values():
                 if name in cm.sends:
@@ -491,6 +499,24 @@ class _SessionTracksMixin(_SessionMixinHost):
                 )
                 for m in vca.members
             ]
+        for lg in self.link_groups.values():
+            lg.members = [
+                (
+                    new_name
+                    if m == old_name
+                    else (f"track:{new_name}" if m == f"track:{old_name}" else m)
+                )
+                for m in lg.members
+            ]
+        for fld in self.folders.values():
+            if old_name in fld.children:
+                fld.children = [new_name if c == old_name else c for c in fld.children]
+        spatial = getattr(self, "_spatial_placements", None)
+        if isinstance(spatial, dict) and old_name in spatial:
+            rebuilt_spatial: dict[str, dict[str, Any]] = {}
+            for sk, sv in spatial.items():
+                rebuilt_spatial[new_name if sk == old_name else sk] = sv
+            object.__setattr__(self, "_spatial_placements", rebuilt_spatial)
         if old_name not in self.buses:
             for cm in getattr(self, "_cue_mixes", {}).values():
                 if old_name in cm.sends:

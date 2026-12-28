@@ -602,6 +602,7 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
             ],
             "master_gain_db": self._json_safe(self.master_gain_db),
             "master_width": self._json_safe(self.master_width),
+            "delay_compensation": bool(self.delay_compensation),
             "master_fx_stages": self._fx_stage_names(self.master_fx),
             "master_fx_stage_details": self._fx_stage_details(self.master_fx),
             "post_master_fx_stages": self._fx_stage_names(self.post_master_fx),
@@ -619,6 +620,17 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 "crossfeed_feed_db": self._json_safe(
                     self.control_room.crossfeed_feed_db
                 ),
+                "codec_preview": self.control_room.codec_preview,
+                "codec_bitrate": self.control_room.codec_bitrate,
+                "codec_artifacts_only": bool(self.control_room.codec_artifacts_only),
+                "loudness_target": (
+                    self.control_room.loudness_target.name
+                    if self.control_room.loudness_target is not None
+                    and not isinstance(self.control_room.loudness_target, str)
+                    else self.control_room.loudness_target
+                ),
+                "loudness_allow_boost": bool(self.control_room.loudness_allow_boost),
+                "spatial_folddown": str(self.control_room.spatial_folddown),
                 "headphone_cal": (
                     [
                         {
@@ -633,6 +645,20 @@ class _SessionInspectViewsMixin(_SessionMixinHost):
                 ),
                 "fx_stages": self._fx_stage_names(self.control_room.fx),
                 "fx_stage_details": self._fx_stage_details(self.control_room.fx),
+            },
+            "spatial_placements": {
+                str(tname): {
+                    "azimuth_deg": self._json_safe(sp.get("azimuth_deg", 0.0)),
+                    "elevation_deg": self._json_safe(sp.get("elevation_deg", 0.0)),
+                    "distance_m": self._json_safe(sp.get("distance_m", 1.0)),
+                    "role": str(sp.get("role", "object")),
+                    "lfe_send": self._json_safe(sp.get("lfe_send", 0.0)),
+                    "has_azimuth_lane": sp.get("azimuth_lane") is not None,
+                    "has_elevation_lane": sp.get("elevation_lane") is not None,
+                    "has_distance_lane": sp.get("distance_lane") is not None,
+                }
+                for tname, sp in getattr(self, "_spatial_placements", {}).items()
+                if isinstance(sp, dict)
             },
             "cue_mixes": {
                 cname: {

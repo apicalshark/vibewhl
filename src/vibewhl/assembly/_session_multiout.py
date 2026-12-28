@@ -173,12 +173,20 @@ def route_live_multiout_stems(
     bus_accum: dict[str, np.ndarray],
     mix_raw_arr: np.ndarray,
     rendered_stems: dict[str, AudioBuffer],
-    accum_inplace: Callable[[np.ndarray, AudioBuffer], None],
+    accum_inplace: Callable[..., None],
+    pdc_plan: dict[str, Any] | None = None,
 ) -> None:
     """Accumulate live multi-out stems and per-stem sends into Session buses/master."""
+    from vibewhl.assembly._session_pdc import pdc_bus_delta, pdc_master_delta
+
     inst = track.instrument
     sends_map = (
         inst.multiout_sends() if isinstance(inst, MultiOutInstrumentProtocol) else {}
+    )
+    t_lat = (
+        int(pdc_plan["track_out_lat"].get(node_name, 0))
+        if pdc_plan is not None and pdc_plan.get("max_graph_lat", 0) > 0
+        else 0
     )
     for target_bus, stem_buf in stems.items():
         aligned_stem = stem_buf.pad_or_trim(total)
@@ -195,11 +203,23 @@ def route_live_multiout_stems(
                 or (audible_buses is not None and send_target not in audible_buses)
             ):
                 scaled = aligned_stem.apply_gain_db(float(gain_db))
-                accum_inplace(bus_accum[send_target], scaled)
+                off = (
+                    pdc_bus_delta(pdc_plan, send_target, t_lat)
+                    if pdc_plan is not None
+                    else 0
+                )
+                if off > 0:
+                    accum_inplace(bus_accum[send_target], scaled, off)
+                else:
+                    accum_inplace(bus_accum[send_target], scaled)
 
         if target_bus == "master":
             if node_name in tracks_to_master:
-                accum_inplace(mix_raw_arr, aligned_stem)
+                off = pdc_master_delta(pdc_plan, t_lat) if pdc_plan is not None else 0
+                if off > 0:
+                    accum_inplace(mix_raw_arr, aligned_stem, off)
+                else:
+                    accum_inplace(mix_raw_arr, aligned_stem)
         elif target_bus in session.buses:
             if session.buses[target_bus].is_aux:
                 raise ParameterValidationError(
@@ -209,7 +229,15 @@ def route_live_multiout_stems(
                 is_audible
                 or (audible_buses is not None and target_bus not in audible_buses)
             ):
-                accum_inplace(bus_accum[target_bus], aligned_stem)
+                off = (
+                    pdc_bus_delta(pdc_plan, target_bus, t_lat)
+                    if pdc_plan is not None
+                    else 0
+                )
+                if off > 0:
+                    accum_inplace(bus_accum[target_bus], aligned_stem, off)
+                else:
+                    accum_inplace(bus_accum[target_bus], aligned_stem)
         else:
             raise ParameterValidationError(
                 f"Multi-out track '{node_name}' routes a stem to unknown Bus '{target_bus}'."
@@ -232,7 +260,7 @@ def try_render_and_route_multiout(
     mix_raw_arr: np.ndarray,
     rendered_post_fx: dict[str, AudioBuffer],
     rendered_stems: dict[str, AudioBuffer],
-    accum_inplace: Callable[[np.ndarray, AudioBuffer], None],
+    accum_inplace: Callable[..., None],
     apply_channel_strip: Callable[
         [AudioBuffer],
         tuple[
@@ -248,6 +276,7 @@ def try_render_and_route_multiout(
         [AudioBuffer, AudioBuffer | None, AudioBuffer | None, AudioBuffer], None
     ]
     | None = None,
+    pdc_plan: dict[str, Any] | None = None,
 ) -> bool:
     """If ``track`` is a live multi-out instrument, render & route its stems and return True."""
     stems = render_live_multiout_stems(session, track, tl, total, param_curves)
@@ -294,6 +323,7 @@ def try_render_and_route_multiout(
         mix_raw_arr=mix_raw_arr,
         rendered_stems=rendered_stems,
         accum_inplace=accum_inplace,
+        pdc_plan=pdc_plan,
     )
     return True
 
