@@ -2239,7 +2239,44 @@ def render(
     ) -> RenderBundle | ValidationReport:
         if dry_run or render_kwargs.get("dry_run"):
             _preflight_render_options(session_obj)
+            parsed_dry_variants: list[str] | None = (
+                [v.strip() for v in variants.split(",") if v.strip()]
+                if variants is not None
+                else None
+            )
+            if parsed_dry_variants is not None:
+                missing_v = [
+                    v for v in parsed_dry_variants if v not in session_obj.mix_variants
+                ]
+                if missing_v:
+                    raise CLIInvalidArgumentError(
+                        f"Unknown mix variant(s) in --variants: {', '.join(missing_v)}. "
+                        f"Registered: {', '.join(sorted(session_obj.mix_variants)) or '(none)'}."
+                    )
+            dry_matrix_cells: list[tuple[str, str]] = []
+            if render_matrix:
+                from vibewhl.assembly._session_render_matrix import (
+                    FULL_TIMELINE_REGION,
+                    resolve_render_matrix_cells,
+                )
+
+                matrix_regions_dry: list[str] | None = None
+                if sections is not None:
+                    matrix_regions_dry = [
+                        s.strip() for s in sections.split(",") if s.strip()
+                    ]
+                elif section is not None:
+                    matrix_regions_dry = [section]
+                dry_matrix_cells, _ = resolve_render_matrix_cells(
+                    session_obj,
+                    regions=matrix_regions_dry,
+                    variants=parsed_dry_variants,
+                )
             dry_kwargs = _apply_cli_overrides(render_kwargs)
+            if parsed_dry_variants is not None and not render_matrix:
+                dry_kwargs["variants"] = [
+                    session_obj.mix_variants[v] for v in parsed_dry_variants
+                ]
             if norm_fmt == ExportFormat.M4A:
                 dry_kwargs["export_m4a"] = True
             dry_kwargs["dry_run"] = True
@@ -2249,7 +2286,13 @@ def render(
             captured_reports.append(report_obj)
             # Compute resolved output paths for --dry-run preview (#41 / G7)
             dest_root = Path(out) if out is not None else Path(target_dir)
-            if is_partial:
+            if render_matrix and dry_matrix_cells:
+                for reg_name, var_name in dry_matrix_cells:
+                    dir_reg = FULL_TIMELINE_REGION if reg_name == "*" else reg_name
+                    captured_dry_paths.append(
+                        str(dest_root / f"{dir_reg}__{var_name}" / "mix.wav")
+                    )
+            elif is_partial:
                 if out is not None and out_is_file:
                     captured_dry_paths.append(str(out))
                 else:

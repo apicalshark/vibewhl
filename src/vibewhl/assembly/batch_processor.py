@@ -2,26 +2,45 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
+import os
 import re
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+import soundfile as sf
+import soxr
+
+from vibewhl.assembly._session_render import (
+    _estimate_chain_tail_sec,
+    _trim_tail_silence,
+)
+from vibewhl.core._loudness import (
+    measure_integrated_lufs_array,
+    measure_true_peak_dbtp_array,
+)
 from vibewhl.core._wildcards import sanitize_token_value
-from vibewhl.core.analysis import analyze_audio
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.errors import (
     AssetNotFoundError,
     ParameterValidationError,
     validate_optional_finite_float,
 )
-from vibewhl.core.export import ExportConfig, ExportFormat, export_buffer
-from vibewhl.core.stream import read_audio_file
+from vibewhl.core.export import (
+    ExportConfig,
+    ExportFormat,
+    _resolve_bit_depth_subtype,
+    export_buffer,
+)
+from vibewhl.core.stream import AudioStreamReader, read_audio_file
 from vibewhl.fx.chain import FXChain
-from vibewhl.fx.master import MasterLook, master_bus
+from vibewhl.fx.master import MasterLook, master_bus, resolve_master_look
 
 _DEFAULT_AUDIO_EXTENSIONS: frozenset[str] = frozenset(
     {".wav", ".flac", ".aiff", ".aif", ".mp3", ".ogg", ".opus"}
@@ -30,6 +49,19 @@ _WILDCARD_BRACE_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)(?::([^}]*))?\}")
 _ALLOWED_BATCH_TOKENS: frozenset[str] = frozenset(
     {"stem", "ext", "index", "lufs", "sr"}
 )
+_INTEGER_PCM_SUBTYPES: frozenset[str] = frozenset(
+    {"PCM_U8", "PCM_S8", "PCM_16", "PCM_24", "PCM_32"}
+)
+_LOSSLESS_SF_FORMATS: frozenset[ExportFormat] = frozenset(
+    {
+        ExportFormat.WAV,
+        ExportFormat.RF64,
+        ExportFormat.W64,
+        ExportFormat.FLAC,
+        ExportFormat.AIFF,
+    }
+)
+_UNMASTERED_PCM_CEILING_LIN: float = float(10.0 ** (-0.1 / 20.0))
 
 
 def _sanitize_json(value: Any) -> Any:
@@ -40,6 +72,63 @@ def _sanitize_json(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_sanitize_json(v) for v in value]
     return value
+
+
+def _measure_lufs_and_true_peak(
+    data: np.ndarray,
+    sample_rate: int,
+    *,
+    need_true_peak: bool = True,
+) -> tuple[float, float | None]:
+    """Lightweight BS.1770 loudness and optional oversampled true-peak metering."""
+    lufs = float(measure_integrated_lufs_array(data, sample_rate=sample_rate))
+    tp: float | None = None
+    if need_true_peak:
+        tp = float(
+            measure_true_peak_dbtp_array(
+                data, sample_rate=sample_rate, oversample=4, quality="HQ"
+            )
+        )
+    return lufs, tp
+
+
+def _probe_audio_source(src: Path, *, allow_ffmpeg: bool) -> int:
+    """Validate that ``src`` is a readable audio file and return its native sample rate."""
+    with AudioStreamReader(
+        src,
+        target_sample_rate=SAMPLE_RATE,
+        allow_ffmpeg=allow_ffmpeg,
+    ) as reader:
+        return int(reader.source_sample_rate)
+
+
+def _apply_unmastered_pcm_headroom_guard(
+    data: np.ndarray,
+    *,
+    sf_subtype: str | None,
+) -> tuple[np.ndarray, bool]:
+    """Prevent hard-clipping on unmastered integer PCM exports when peak exceeds 0 dBFS."""
+    if sf_subtype not in _INTEGER_PCM_SUBTYPES or data.size == 0:
+        return data, False
+    peak = float(np.max(np.abs(data)))
+    if not math.isfinite(peak) or peak <= 1.0:
+        return data, False
+    scale = np.float32(_UNMASTERED_PCM_CEILING_LIN / peak)
+    return np.ascontiguousarray(data * scale, dtype=np.float32), True
+
+
+def _resolve_batch_bit_depth(
+    subtype: str | None, fmt: ExportFormat
+) -> int | str | None:
+    """Normalize optional ``subtype`` for ``ExportConfig`` while preserving ``PCM_32``."""
+    if subtype is None:
+        return None if fmt not in _LOSSLESS_SF_FORMATS else 24
+    norm = str(subtype).strip().upper()
+    if not norm:
+        return None if fmt not in _LOSSLESS_SF_FORMATS else 24
+    # Validate upfront using ExportConfig's canonical subtype resolver
+    _resolve_bit_depth_subtype(norm, fmt)
+    return norm
 
 
 @dataclass(frozen=True)
@@ -234,6 +323,7 @@ def batch_process_audio(
     dry_run: bool = False,
     force: bool = False,
     allow_ffmpeg: bool = False,
+    max_workers: int | None = None,
 ) -> BatchProcessReport:
     """Process multiple audio files with optional FXChain, loudness target, and format conversion."""
     fmt = ExportFormat.parse(output_format)
@@ -244,27 +334,66 @@ def batch_process_audio(
         "ceiling_dbtp", ceiling_dbtp, min_value=-12.0, max_value=0.0
     )
     assert c_dbtp is not None
-    out_sr = SAMPLE_RATE if sample_rate is None else int(sample_rate)
-    if out_sr <= 0:
+
+    resolved_look: MasterLook | None = None
+    if master_look is not None:
+        try:
+            resolved_look = resolve_master_look(master_look)
+        except ValueError as exc:
+            raise ParameterValidationError(
+                str(exc),
+                parameter="master_look",
+                value=master_look,
+            ) from exc
+    resolved_bit_depth = _resolve_batch_bit_depth(subtype, fmt)
+    sf_subtype = _resolve_bit_depth_subtype(resolved_bit_depth, fmt)
+
+    explicit_sr: int | None = None
+    if sample_rate is not None:
+        if isinstance(sample_rate, bool) or not isinstance(sample_rate, int):
+            raise ParameterValidationError(
+                f"sample_rate must be a positive integer, got {sample_rate!r}",
+                parameter="sample_rate",
+            )
+        explicit_sr = int(sample_rate)
+        if explicit_sr <= 0:
+            raise ParameterValidationError(
+                f"sample_rate must be > 0, got {explicit_sr}",
+                parameter="sample_rate",
+            )
+
+    if max_workers is not None and (
+        isinstance(max_workers, bool)
+        or not isinstance(max_workers, int)
+        or max_workers < 1
+    ):
         raise ParameterValidationError(
-            f"sample_rate must be > 0, got {out_sr}",
-            parameter="sample_rate",
+            f"max_workers must be a positive integer, got {max_workers!r}",
+            parameter="max_workers",
         )
 
     files = expand_batch_inputs(inputs, recursive=recursive)
     out_root = Path(output_dir)
 
-    # Validate template & pre-check output collisions before writing any files
-    planned_paths: list[tuple[Path, Path]] = []
+    # Probe every input file upfront (validates readability even during --dry-run and captures native SR)
+    planned_jobs: list[tuple[int, Path, Path, int, int]] = []
     seen_outputs: set[Path] = set()
     for idx, src in enumerate(files, start=1):
+        src_sr = _probe_audio_source(src, allow_ffmpeg=allow_ffmpeg)
+        file_out_sr = explicit_sr if explicit_sr is not None else src_sr
+        # Validate ExportConfig upfront (catches invalid SR/format/subtype combinations on dry-run)
+        ExportConfig(
+            format=fmt,
+            sample_rate=file_out_sr,
+            bit_depth=resolved_bit_depth,
+        )
         rel_name = format_batch_output_name(
             name_template,
             stem=src.stem,
             ext=fmt.value,
             index=idx,
             lufs=t_lufs,
-            sr=out_sr,
+            sr=file_out_sr,
         )
         dest = (out_root / rel_name).resolve()
         if dest in seen_outputs:
@@ -274,12 +403,11 @@ def batch_process_audio(
                 hint="Include '{index}' or '{stem}' in name_template so each output is unique.",
             )
         if dest.exists() and not force:
-            raise ParameterValidationError(
-                f"Output file already exists: {dest} (pass force=True or --force to overwrite).",
-                parameter="output_dir",
+            raise FileExistsError(
+                f"Output file already exists: {dest} (pass force=True or --force to overwrite)."
             )
         seen_outputs.add(dest)
-        planned_paths.append((src, dest))
+        planned_jobs.append((idx, src, dest, src_sr, file_out_sr))
 
     if dry_run:
         items = [
@@ -288,7 +416,7 @@ def batch_process_audio(
                 output=str(dest),
                 status="dry_run",
             )
-            for src, dest in planned_paths
+            for _, src, dest, _, _ in planned_jobs
         ]
         return BatchProcessReport(
             ok=True,
@@ -303,29 +431,152 @@ def batch_process_audio(
         )
 
     out_root.mkdir(parents=True, exist_ok=True)
-    items = []
-    processed = 0
-    failed = 0
+    is_passthrough = fx is None and t_lufs is None and resolved_look is None
+    fx_tail_sec = _estimate_chain_tail_sec(fx) if fx is not None else 0.0
+    worker_count = (
+        min(len(planned_jobs), max_workers)
+        if max_workers is not None
+        else min(len(planned_jobs), max(1, os.cpu_count() or 1), 4)
+    )
+    if len(planned_jobs) <= 1:
+        worker_count = 1
 
-    for idx, (src, planned_dest) in enumerate(planned_paths, start=1):
+    def _process_one(
+        job: tuple[int, Path, Path, int, int],
+    ) -> BatchProcessItemResult:
+        idx, src, planned_dest, src_sr, file_out_sr = job
         try:
+            if is_passthrough:
+                # Preserve native hi-res sample rate without downsampling through 48 kHz
+                with AudioStreamReader(
+                    src,
+                    target_sample_rate=src_sr,
+                    allow_ffmpeg=allow_ffmpeg,
+                ) as reader:
+                    work_data = reader.read_all_arrays()
+                in_lufs, out_tp = _measure_lufs_and_true_peak(
+                    work_data, src_sr, need_true_peak=True
+                )
+                work_data, was_scaled = _apply_unmastered_pcm_headroom_guard(
+                    work_data, sf_subtype=sf_subtype
+                )
+                if was_scaled:
+                    out_lufs, out_tp = _measure_lufs_and_true_peak(
+                        work_data, src_sr, need_true_peak=True
+                    )
+                else:
+                    out_lufs = in_lufs
+
+                dest = planned_dest
+                if "{lufs" in name_template and t_lufs is None:
+                    rel_name = format_batch_output_name(
+                        name_template,
+                        stem=src.stem,
+                        ext=fmt.value,
+                        index=idx,
+                        lufs=out_lufs,
+                        sr=file_out_sr,
+                    )
+                    dest = (out_root / rel_name).resolve()
+                    if dest.exists() and not force:
+                        raise FileExistsError(
+                            f"Output file already exists: {dest} (pass force=True to overwrite)."
+                        )
+
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if fmt in _LOSSLESS_SF_FORMATS and (
+                    src_sr != SAMPLE_RATE or file_out_sr != SAMPLE_RATE
+                ):
+                    export_arr = work_data
+                    if file_out_sr != src_sr and export_arr.shape[1] > 0:
+                        export_arr = np.ascontiguousarray(
+                            soxr.resample(
+                                export_arr.T, src_sr, file_out_sr, quality="VHQ"
+                            ).T,
+                            dtype=np.float32,
+                        )
+                        export_arr, _ = _apply_unmastered_pcm_headroom_guard(
+                            export_arr, sf_subtype=sf_subtype
+                        )
+                    sf.write(
+                        str(dest),
+                        export_arr.T,
+                        file_out_sr,
+                        format=fmt.value.upper(),
+                        subtype=sf_subtype,
+                    )
+                    dur_sec = export_arr.shape[1] / float(file_out_sr)
+                else:
+                    buf_for_export = (
+                        AudioBuffer(work_data)
+                        if src_sr == SAMPLE_RATE
+                        else AudioBuffer(
+                            np.ascontiguousarray(
+                                soxr.resample(
+                                    work_data.T, src_sr, SAMPLE_RATE, quality="VHQ"
+                                ).T,
+                                dtype=np.float32,
+                            )
+                        )
+                    )
+                    cfg = ExportConfig(
+                        format=fmt,
+                        sample_rate=file_out_sr,
+                        bit_depth=resolved_bit_depth,
+                    )
+                    export_buffer(buf_for_export, dest, config=cfg)
+                    dur_sec = work_data.shape[1] / float(src_sr)
+
+                return BatchProcessItemResult(
+                    source=str(src),
+                    output=str(dest),
+                    status="processed",
+                    input_lufs=in_lufs,
+                    output_lufs=out_lufs,
+                    true_peak_dbtp=out_tp,
+                    duration_seconds=dur_sec,
+                )
+
+            # DSP / mastering path (canonical 48 kHz internal processing)
             buf: AudioBuffer = read_audio_file(src, allow_ffmpeg=allow_ffmpeg)
-            in_rep = analyze_audio(buf, include_dialogue_lkfs=False)
+            in_lufs, _ = _measure_lufs_and_true_peak(
+                buf.data, buf.sample_rate, need_true_peak=False
+            )
             work = buf
             if fx is not None:
-                work = fx.process(work)
-            if t_lufs is not None or master_look is not None:
+                local_fx = copy.deepcopy(fx) if worker_count > 1 else fx
+                orig_samples = work.num_samples
+                tail_samples = (
+                    math.ceil(fx_tail_sec * SAMPLE_RATE) if fx_tail_sec > 0.0 else 0
+                )
+                if tail_samples > 0:
+                    work = work.pad_or_trim(orig_samples + tail_samples)
+                work = local_fx.process(work)
+                if tail_samples > 0:
+                    trimmed_len = _trim_tail_silence(
+                        work, orig_samples, threshold_db=-80.0
+                    )
+                    if trimmed_len < work.num_samples:
+                        work = work.pad_or_trim(trimmed_len)
+
+            if t_lufs is not None or resolved_look is not None:
                 work = master_bus(
                     work,
-                    target_lufs=t_lufs
-                    if t_lufs is not None
-                    else in_rep.integrated_lufs,
+                    target_lufs=t_lufs if t_lufs is not None else in_lufs,
                     ceiling_dbtp=c_dbtp,
-                    look=master_look,
+                    look=resolved_look,
                 )
-            out_rep = analyze_audio(work, include_dialogue_lkfs=False)
+            else:
+                guarded_data, was_scaled = _apply_unmastered_pcm_headroom_guard(
+                    work.data, sf_subtype=sf_subtype
+                )
+                if was_scaled:
+                    work = AudioBuffer(guarded_data)
 
-            # Re-resolve destination if {lufs} token was used without explicit target_lufs
+            out_lufs, out_tp = _measure_lufs_and_true_peak(
+                work.data, work.sample_rate, need_true_peak=True
+            )
+
             dest = planned_dest
             if "{lufs" in name_template and t_lufs is None:
                 rel_name = format_batch_output_name(
@@ -333,51 +584,47 @@ def batch_process_audio(
                     stem=src.stem,
                     ext=fmt.value,
                     index=idx,
-                    lufs=out_rep.integrated_lufs,
-                    sr=out_sr,
+                    lufs=out_lufs,
+                    sr=file_out_sr,
                 )
                 dest = (out_root / rel_name).resolve()
                 if dest.exists() and not force:
-                    raise ParameterValidationError(
+                    raise FileExistsError(
                         f"Output file already exists: {dest} (pass force=True to overwrite)."
                     )
 
             dest.parent.mkdir(parents=True, exist_ok=True)
-            bit_depth = 24
-            if subtype:
-                st_upper = subtype.upper()
-                if "16" in st_upper:
-                    bit_depth = 16
-                elif "32" in st_upper or "FLOAT" in st_upper:
-                    bit_depth = 32
             cfg = ExportConfig(
                 format=fmt,
-                sample_rate=out_sr,
-                bit_depth=bit_depth,
+                sample_rate=file_out_sr,
+                bit_depth=resolved_bit_depth,
             )
             export_buffer(work, dest, config=cfg)
-            items.append(
-                BatchProcessItemResult(
-                    source=str(src),
-                    output=str(dest),
-                    status="processed",
-                    input_lufs=in_rep.integrated_lufs,
-                    output_lufs=out_rep.integrated_lufs,
-                    true_peak_dbtp=out_rep.true_peak_dbtp,
-                    duration_seconds=work.duration_seconds,
-                )
+            return BatchProcessItemResult(
+                source=str(src),
+                output=str(dest),
+                status="processed",
+                input_lufs=in_lufs,
+                output_lufs=out_lufs,
+                true_peak_dbtp=out_tp,
+                duration_seconds=work.duration_seconds,
             )
-            processed += 1
         except Exception as exc:  # noqa: BLE001
-            failed += 1
-            items.append(
-                BatchProcessItemResult(
-                    source=str(src),
-                    output=str(planned_dest),
-                    status="error",
-                    error=str(exc),
-                )
+            return BatchProcessItemResult(
+                source=str(src),
+                output=str(planned_dest),
+                status="error",
+                error=str(exc),
             )
+
+    if worker_count > 1:
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            items = list(pool.map(_process_one, planned_jobs))
+    else:
+        items = [_process_one(job) for job in planned_jobs]
+
+    processed = sum(1 for item in items if item.status == "processed")
+    failed = sum(1 for item in items if item.status == "error")
 
     return BatchProcessReport(
         ok=(failed == 0),

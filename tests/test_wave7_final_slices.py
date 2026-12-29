@@ -471,8 +471,8 @@ def test_batch_process_audio_and_cli(tmp_path: Path) -> None:
     assert (out_dir / "01_kick.flac").is_file()
     assert (out_dir / "02_snare.flac").is_file()
 
-    # Overwrite guard without force=True fails fast with ParameterValidationError
-    with pytest.raises(ParameterValidationError):
+    # Overwrite guard without force=True fails fast with FileExistsError
+    with pytest.raises(FileExistsError):
         batch_process_audio(
             [in_dir],
             out_dir,

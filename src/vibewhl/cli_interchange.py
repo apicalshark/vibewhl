@@ -2869,7 +2869,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             str | None,
             typer.Option(
                 "--master-look",
-                help="Optional mastering look preset (e.g. 'transparent', 'warm', 'punchy').",
+                help="Optional mastering look preset (e.g. 'balanced', 'warm_tape', 'punchy').",
             ),
         ] = None,
         target_lufs: Annotated[
@@ -2933,7 +2933,9 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
         ] = False,
     ) -> None:
         """Batch-process multiple audio files with FXChain, loudness targeting, and format conversion."""
-        use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
+        use_json = cli._enable_json_if_requested(
+            ctx, json_out or compact, compact=compact
+        )
         from vibewhl.assembly.batch_processor import batch_process_audio
 
         chain = None
