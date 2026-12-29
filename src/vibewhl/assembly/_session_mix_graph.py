@@ -56,7 +56,6 @@ from vibewhl.core.buffer import (
     PanMode,
 )
 from vibewhl.core.timeline import Timeline
-from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
 
 if TYPE_CHECKING:
@@ -90,14 +89,19 @@ class _SessionMixGraphMixin(_SessionMixinHost):
     ) -> tuple[AudioBuffer, dict[str, AudioBuffer], dict[str, AudioBuffer]]:
         """Render tracks, sidechains, buses/auxes, and pre-master FX into ``mix_raw``."""
         del bus_order
-        prev_midi_cache = getattr(self, "_render_midi_cache", None)
-        prev_midi_cache_lock = getattr(self, "_render_midi_cache_lock", None)
-        prev_mute_overrides: Any = getattr(self, "_mute_overrides", None)
-        self._render_midi_cache = {}
-        self._render_midi_cache_lock: Any = threading.Lock()
-        self._mute_overrides: Any = (
-            mute_overrides if mute_overrides is not None else prev_mute_overrides
+        cache_attrs = (
+            "_render_midi_cache",
+            "_render_midi_cache_lock",
+            "_render_groove_cache",
+            "_render_groove_cache_lock",
         )
+        prev_caches = {k: getattr(self, k, None) for k in cache_attrs}
+        prev_mute_overrides: Any = getattr(self, "_mute_overrides", None)
+        self._render_midi_cache, self._render_midi_cache_lock = {}, threading.Lock()
+        self._render_groove_cache: Any = {}
+        self._render_groove_cache_lock: Any = threading.Lock()
+        if mute_overrides is not None:
+            self._mute_overrides: Any = mute_overrides
         try:
             return self._render_mix_graph_impl(
                 tl,
@@ -115,8 +119,8 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                 tap_capture=tap_capture,
             )
         finally:
-            self._render_midi_cache = prev_midi_cache
-            self._render_midi_cache_lock = prev_midi_cache_lock
+            for k, v in prev_caches.items():
+                setattr(self, k, v)
             if mute_overrides is not None:
                 self._mute_overrides = prev_mute_overrides
 

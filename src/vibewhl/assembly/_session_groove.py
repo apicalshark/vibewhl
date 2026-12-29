@@ -168,7 +168,14 @@ class _SessionGrooveMixin(_SessionMixinHost):
         overwrite: bool = True,
     ) -> GrooveTemplate:
         """Register a named :class:`GrooveTemplate` in the Session Groove Pool."""
-        key = str(name).strip()
+        if not isinstance(name, str):
+            raise TypeValidationError(
+                f"Groove name must be a string, got {type(name).__name__}",
+                parameter="name",
+                expected_type="str",
+                actual_type=type(name).__name__,
+            )
+        key = name.strip()
         if not key:
             raise ParameterValidationError(
                 "Groove name must be a non-empty string",
@@ -196,21 +203,47 @@ class _SessionGrooveMixin(_SessionMixinHost):
             raise TypeValidationError(
                 f"groove must be a GrooveTemplate or preset name (str), got {type(groove).__name__}",
                 parameter="groove",
-                value=groove,
+                expected_type="GrooveTemplate | str",
+                actual_type=type(groove).__name__,
             )
         self.grooves[key] = tpl
         return tpl
 
     def remove_groove(self, name: str) -> GrooveTemplate:
-        """Remove and return a named groove from the Session Groove Pool."""
+        """Remove and return a named groove from the Session Groove Pool, clearing dangling references."""
+        if not isinstance(name, str):
+            raise TypeValidationError(
+                f"Groove name must be a string, got {type(name).__name__}",
+                parameter="name",
+                expected_type="str",
+                actual_type=type(name).__name__,
+            )
         if name not in self.grooves:
             raise LookupValidationError(
                 f"Unknown groove '{name}' in Session Groove Pool"
             )
-        return self.grooves.pop(name)
+        removed = self.grooves.pop(name)
+        for track in self.tracks.values():
+            if isinstance(getattr(track, "groove", None), str) and track.groove == name:
+                track.groove = None
+            for clip in self._merged_clips(track):
+                if (
+                    isinstance(clip, (PatternClip, AudioClip))
+                    and isinstance(clip.groove, str)
+                    and clip.groove == name
+                ):
+                    clip.groove = None
+        return removed
 
     def get_groove(self, name: str) -> GrooveTemplate:
         """Look up a groove by name in the Session Groove Pool, falling back to ``GROOVE_PRESETS``."""
+        if not isinstance(name, str):
+            raise TypeValidationError(
+                f"Groove name must be a string, got {type(name).__name__}",
+                parameter="name",
+                expected_type="str",
+                actual_type=type(name).__name__,
+            )
         if name in self.grooves:
             return self.grooves[name]
         if name in GROOVE_PRESETS:
@@ -228,9 +261,16 @@ class _SessionGrooveMixin(_SessionMixinHost):
         if track_name is None:
             self.groove_track = None
             return self
+        if not isinstance(track_name, str):
+            raise TypeValidationError(
+                f"track_name must be a string or None, got {type(track_name).__name__}",
+                parameter="track_name",
+                expected_type="str | None",
+                actual_type=type(track_name).__name__,
+            )
         if track_name not in self.tracks:
             raise LookupValidationError(f"Unknown track '{track_name}'")
-        self.groove_track = str(track_name)
+        self.groove_track = track_name
         return self
 
     def extract_groove_from_track(
@@ -242,11 +282,33 @@ class _SessionGrooveMixin(_SessionMixinHost):
         add_to_pool: bool = False,
     ) -> GrooveTemplate:
         """Extract a :class:`GrooveTemplate` from a track's MIDI clips or audio content."""
+        if not isinstance(track_name, str):
+            raise TypeValidationError(
+                f"track_name must be a string, got {type(track_name).__name__}",
+                parameter="track_name",
+                expected_type="str",
+                actual_type=type(track_name).__name__,
+            )
         if track_name not in self.tracks:
             raise LookupValidationError(f"Unknown track '{track_name}'")
         gb = validate_finite_float("grid_beats", grid_beats, min_value=1e-4)
-        track = self.tracks[track_name]
         gname = name or f"track:{track_name}"
+
+        render_cache: dict[tuple[str, float, str], GrooveTemplate] | None = getattr(
+            self, "_render_groove_cache", None
+        )
+        render_lock: Any = getattr(self, "_render_groove_cache_lock", None)
+        cache_key = (track_name, float(gb), gname)
+        if render_cache is not None and not add_to_pool:
+            if render_lock is not None:
+                with render_lock:
+                    cached = render_cache.get(cache_key)
+            else:
+                cached = render_cache.get(cache_key)
+            if cached is not None:
+                return cached
+
+        track = self.tracks[track_name]
         tl = self.timeline
         merged = self._merged_clips(track)
 
@@ -316,6 +378,12 @@ class _SessionGrooveMixin(_SessionMixinHost):
                     beats_per_bar=int(self.beats_per_bar),
                 )
 
+        if render_cache is not None:
+            if render_lock is not None:
+                with render_lock:
+                    render_cache[cache_key] = tpl
+            else:
+                render_cache[cache_key] = tpl
         if add_to_pool:
             self.add_groove(gname, tpl)
         return tpl
@@ -406,7 +474,11 @@ def serialize_grooves_view(session: Any) -> dict[str, Any]:
         str(name): {
             "name": str(g.name),
             "grid_beats": float(g.grid_beats),
-            "steps": len(g.timing_offsets_beats),
+            "steps": (
+                len(g.timing_offsets_beats)
+                if g.timing_offsets_beats is not None
+                else int(getattr(g, "steps_per_cycle", 16))
+            ),
             "swing_8th": float(getattr(g, "swing_8th", 0.0)),
             "swing_16th": float(getattr(g, "swing_16th", 0.0)),
         }

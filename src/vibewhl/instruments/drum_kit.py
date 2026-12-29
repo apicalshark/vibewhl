@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -983,16 +984,18 @@ class DrumPadLayer:
         return self.generator is not None
 
     def velocity_xfade_gain(self, velocity: int) -> float:
-        """Compute linear velocity crossfade gain in ``[0.0, 1.0]`` for ``velocity``."""
+        """Compute equal-power velocity crossfade gain in ``[0.0, 1.0]`` for ``velocity``."""
         gain = 1.0
         if self.lo_vel_xfade > 0 and velocity < self.lovel + self.lo_vel_xfade:
-            gain *= float(
+            t_lo = float(
                 np.clip((velocity - self.lovel) / float(self.lo_vel_xfade), 0.0, 1.0)
             )
+            gain *= math.sin(t_lo * (0.5 * math.pi))
         if self.hi_vel_xfade > 0 and velocity > self.hivel - self.hi_vel_xfade:
-            gain *= float(
+            t_hi = float(
                 np.clip((self.hivel - velocity) / float(self.hi_vel_xfade), 0.0, 1.0)
             )
+            gain *= math.sin(t_hi * (0.5 * math.pi))
         return gain
 
     def uses_dawdreamer(self, _seen: set[int] | None = None) -> bool:
@@ -1242,8 +1245,8 @@ def _process_pad_buffer(
     if abs(pan) > 1e-3:
         p_norm = float(np.clip(pan, -1.0, 1.0))
         angle = (p_norm + 1.0) * (np.pi / 4.0)
-        data[0] *= float(np.cos(angle)) * np.sqrt(2.0)
-        data[1] *= float(np.sin(angle)) * np.sqrt(2.0)
+        data[0] *= float(np.cos(angle))
+        data[1] *= float(np.sin(angle))
     return AudioBuffer(data)
 
 
@@ -2378,15 +2381,24 @@ class DrumKit(ExpressiveInstrumentMixin):
             if not matching_indices:
                 matching_indices = tuple(range(len(pad_cfg.layers)))
 
+            # Exclude zero-gain crossfade boundary layers from round-robin pools
+            # so overlapping velocity splits never silently drop hits.
+            nonzero_matching = tuple(
+                i
+                for i in matching_indices
+                if pad_cfg.layers[i].velocity_xfade_gain(vel) > 1e-6
+            )
+            rr_candidates = nonzero_matching if nonzero_matching else matching_indices
+
             # Select active layers: support simultaneous stacking + per-rr_group round-robin
             has_rr_groups = any(
-                pad_cfg.layers[i].rr_group is not None for i in matching_indices
+                pad_cfg.layers[i].rr_group is not None for i in rr_candidates
             )
             if pad_cfg.layer_mode == "stack" or has_rr_groups:
                 selected_indices: list[int] = []
                 grouped: dict[Any, list[int]] = {}
                 ungrouped: list[int] = []
-                for idx_i in matching_indices:
+                for idx_i in rr_candidates:
                     grp = pad_cfg.layers[idx_i].rr_group
                     if grp is None:
                         ungrouped.append(idx_i)
@@ -2414,9 +2426,7 @@ class DrumKit(ExpressiveInstrumentMixin):
                     )
             else:
                 selected_indices = [
-                    _pick_rr(
-                        (pitch, matching_indices), matching_indices, pad_cfg, pitch
-                    )
+                    _pick_rr((pitch, rr_candidates), rr_candidates, pad_cfg, pitch)
                 ]
 
             for layer_idx in selected_indices:
@@ -2630,8 +2640,8 @@ class DrumKit(ExpressiveInstrumentMixin):
                 if abs(eff_pan) > 1e-3:
                     p_norm = float(np.clip(eff_pan, -1.0, 1.0))
                     angle = (p_norm + 1.0) * (np.pi / 4.0)
-                    seg[0] *= float(np.cos(angle)) * np.sqrt(2.0)
-                    seg[1] *= float(np.sin(angle)) * np.sqrt(2.0)
+                    seg[0] *= float(np.cos(angle))
+                    seg[1] *= float(np.sin(angle))
 
                 expr_gain = expr_gain_by_ch.get(int(note.channel))
                 if expr_gain is not None:
@@ -2697,8 +2707,8 @@ class DrumKit(ExpressiveInstrumentMixin):
                 if abs(mb.pan) > 1e-3:
                     p_norm = float(np.clip(mb.pan, -1.0, 1.0))
                     angle = (p_norm + 1.0) * (np.pi / 4.0)
-                    m_data[0] *= float(np.cos(angle)) * np.sqrt(2.0)
-                    m_data[1] *= float(np.sin(angle)) * np.sqrt(2.0)
+                    m_data[0] *= float(np.cos(angle))
+                    m_data[1] *= float(np.sin(angle))
             else:
                 m_data = m_buf.data
             target_bus = (

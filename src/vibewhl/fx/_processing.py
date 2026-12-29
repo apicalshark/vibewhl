@@ -547,6 +547,20 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         block overlap-add parameter modulation. Pass ``reset=False`` to preserve
         Pedalboard plugin DSP state across consecutive chunks.
         """
+        if not isinstance(gain_match, bool):
+            from vibewhl.core.errors import TypeValidationError
+
+            raise TypeValidationError(
+                f"gain_match must be a bool, got {type(gain_match).__name__}.",
+                parameter="gain_match",
+                expected_type="bool",
+                actual_type=type(gain_match).__name__,
+            )
+        from vibewhl.core.errors import validate_finite_float
+
+        max_db = validate_finite_float(
+            "gain_match_max_db", gain_match_max_db, min_value=0.0
+        )
         if not reset:
             self.validate_streaming(allow_stateful_callables=allow_stateful_callables)
         if buf.num_samples == 0:
@@ -728,8 +742,8 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                 buf,
                 current,
                 method=gain_match_method,
-                max_boost_db=float(gain_match_max_db),
-                max_cut_db=float(gain_match_max_db),
+                max_boost_db=max_db,
+                max_cut_db=max_db,
             )
         return current
 

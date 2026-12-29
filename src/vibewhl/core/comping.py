@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -539,6 +539,103 @@ def _slice_optional_fx_envelopes(
     return out
 
 
+def _slice_clip_or_buffer_regions(
+    clip_or_buf: AudioClip | AudioBuffer,
+    *,
+    caller_name: str,
+    timeline: Timeline | None,
+    region_finder: Callable[[AudioBuffer], list[tuple[int, int]]],
+    fade_in_ms: float,
+    fade_out_ms: float,
+    declick: bool | None = None,
+) -> list[AudioClip]:
+    """Normalize an ``AudioClip`` or ``AudioBuffer``, detect sample regions, and emit sliced ``AudioClip`` views."""
+    tl = timeline or Timeline()
+    if isinstance(clip_or_buf, AudioClip):
+        clip = clip_or_buf
+        src_buf = clip.source
+        assert isinstance(src_buf, AudioBuffer)
+        base_trim_start = float(clip.trim_start_sec)
+        base_trim_end = (
+            src_buf.duration_seconds
+            if clip.trim_end_sec is None
+            else float(clip.trim_end_sec)
+        )
+        base_start_beat = float(clip.start_beat)
+        seg = clip.render_segment(tl)
+        extra_kwargs: dict[str, Any] = {
+            "gain_db": float(clip.gain_db),
+            "pan": float(clip.pan),
+            "fx": clip.fx,
+            "fx_tail_sec": float(clip.fx_tail_sec),
+            "gain_envelope": clip.gain_envelope,
+            "pan_envelope": clip.pan_envelope,
+        }
+    elif isinstance(clip_or_buf, AudioBuffer):
+        src_buf = clip_or_buf
+        base_trim_start = 0.0
+        base_trim_end = src_buf.duration_seconds
+        base_start_beat = 0.0
+        seg = src_buf
+        extra_kwargs = {}
+    else:
+        raise TypeValidationError(
+            f"{caller_name} expects AudioClip or AudioBuffer, got {type(clip_or_buf).__name__}"
+        )
+
+    if seg.num_samples == 0:
+        return []
+
+    sample_regions = region_finder(seg)
+    if not sample_regions:
+        return []
+
+    base_start_sec = tl.beats_to_seconds(base_start_beat)
+    out_clips: list[AudioClip] = []
+    for s0, s1 in sample_regions:
+        t0 = s0 / float(SAMPLE_RATE)
+        t1 = s1 / float(SAMPLE_RATE)
+        trim_s = min(base_trim_end, base_trim_start + t0)
+        trim_e = min(base_trim_end, base_trim_start + t1)
+        if trim_e <= trim_s + 1e-6:
+            continue
+        clip_beat = base_start_beat + (t0 / tl.seconds_per_beat)
+        if tl.tempo_points:
+            from vibewhl.core.playlist import _seconds_to_beats
+
+            clip_beat = _seconds_to_beats(tl, base_start_sec + t0)
+        rel_b0 = t0 / tl.seconds_per_beat
+        rel_b1 = t1 / tl.seconds_per_beat
+        slice_kwargs = dict(extra_kwargs)
+        if isinstance(clip_or_buf, AudioClip):
+            slice_kwargs["gain_envelope"] = _slice_optional_lane(
+                clip_or_buf.gain_envelope, rel_b0, rel_b1, tl
+            )
+            slice_kwargs["pan_envelope"] = _slice_optional_lane(
+                clip_or_buf.pan_envelope, rel_b0, rel_b1, tl
+            )
+            slice_kwargs["pitch_envelope"] = _slice_optional_lane(
+                clip_or_buf.pitch_envelope, rel_b0, rel_b1, tl
+            )
+            slice_kwargs["fx_envelopes"] = _slice_optional_fx_envelopes(
+                clip_or_buf.fx_envelopes, rel_b0, rel_b1, tl
+            )
+        if declick is not None:
+            slice_kwargs["declick"] = bool(declick)
+        out_clips.append(
+            AudioClip(
+                source=src_buf,
+                start_beat=clip_beat,
+                trim_start_sec=trim_s,
+                trim_end_sec=trim_e,
+                fade_in_ms=float(fade_in_ms),
+                fade_out_ms=float(fade_out_ms),
+                **slice_kwargs,
+            )
+        )
+    return out_clips
+
+
 def strip_silence(
     clip_or_buf: AudioClip | AudioBuffer,
     *,
@@ -559,153 +656,86 @@ def strip_silence(
     than ``min_region_ms``, applies ``pre_roll_ms``/``post_roll_ms``, and returns trimmed
     :class:`AudioClip` views referencing the original source buffer.
     """
-    tl = timeline or Timeline()
-    if isinstance(clip_or_buf, AudioClip):
-        clip = clip_or_buf
-        src_buf = clip.source
-        assert isinstance(src_buf, AudioBuffer)
-        base_trim_start = float(clip.trim_start_sec)
-        base_trim_end = (
-            src_buf.duration_seconds
-            if clip.trim_end_sec is None
-            else float(clip.trim_end_sec)
-        )
-        base_start_beat = float(clip.start_beat)
-        seg = clip.render_segment(tl)
-        extra_kwargs: dict[str, Any] = {
-            "gain_db": float(clip.gain_db),
-            "pan": float(clip.pan),
-            "fx": clip.fx,
-            "fx_tail_sec": float(clip.fx_tail_sec),
-            "gain_envelope": clip.gain_envelope,
-            "pan_envelope": clip.pan_envelope,
-        }
-    elif isinstance(clip_or_buf, AudioBuffer):
-        src_buf = clip_or_buf
-        base_trim_start = 0.0
-        base_trim_end = src_buf.duration_seconds
-        base_start_beat = 0.0
-        seg = src_buf
-        extra_kwargs = {}
-    else:
-        raise TypeValidationError(
-            f"strip_silence expects AudioClip or AudioBuffer, got {type(clip_or_buf).__name__}"
-        )
-
-    if seg.num_samples == 0:
-        return []
     open_db = float(open_threshold_db)
     close_db = min(open_db, float(close_threshold_db))
     open_lin = 10.0 ** (open_db / 20.0)
     close_lin = 10.0 ** (close_db / 20.0)
 
-    # 5 ms RMS analysis frames
-    frame_len = max(64, round(0.005 * SAMPLE_RATE))
-    n = seg.num_samples
-    n_frames = (n + frame_len - 1) // frame_len
-    mono_sq = 0.5 * (
-        seg.data[0].astype(np.float64) ** 2 + seg.data[1].astype(np.float64) ** 2
-    )
-    if n_frames * frame_len > n:
-        mono_sq = np.pad(mono_sq, (0, n_frames * frame_len - n), mode="constant")
-    rms_frames = np.sqrt(mono_sq.reshape(n_frames, frame_len).mean(axis=1))
-
-    min_sil_frames = max(
-        1, round((float(min_silence_ms) / 1000.0) * SAMPLE_RATE / frame_len)
-    )
-    min_reg_samps = max(1, round((float(min_region_ms) / 1000.0) * SAMPLE_RATE))
-    pre_samps = max(0, round((float(pre_roll_ms) / 1000.0) * SAMPLE_RATE))
-    post_samps = max(0, round((float(post_roll_ms) / 1000.0) * SAMPLE_RATE))
-
-    regions: list[tuple[int, int]] = []
-    in_region = False
-    reg_start_frame = 0
-    below_count = 0
-    last_active_frame = 0
-
-    for fi in range(n_frames):
-        val = float(rms_frames[fi])
-        if not in_region:
-            if val >= open_lin:
-                in_region = True
-                reg_start_frame = fi
-                last_active_frame = fi
-                below_count = 0
-        else:
-            if val >= close_lin:
-                last_active_frame = fi
-                below_count = 0
-            else:
-                below_count += 1
-                if below_count >= min_sil_frames:
-                    s0 = reg_start_frame * frame_len
-                    s1 = min(n, (last_active_frame + 1) * frame_len)
-                    if s1 - s0 >= min_reg_samps:
-                        regions.append((s0, s1))
-                    in_region = False
-                    below_count = 0
-
-    if in_region:
-        s0 = reg_start_frame * frame_len
-        s1 = min(n, (last_active_frame + 1) * frame_len)
-        if s1 - s0 >= min_reg_samps:
-            regions.append((s0, s1))
-
-    if not regions:
-        return []
-
-    # Expand with pre/post roll and merge any newly overlapping regions
-    expanded: list[tuple[int, int]] = []
-    for s0, s1 in regions:
-        e0 = max(0, s0 - pre_samps)
-        e1 = min(n, s1 + post_samps)
-        if expanded and e0 <= expanded[-1][1]:
-            expanded[-1] = (expanded[-1][0], max(expanded[-1][1], e1))
-        else:
-            expanded.append((e0, e1))
-
-    base_start_sec = tl.beats_to_seconds(base_start_beat)
-    out_clips: list[AudioClip] = []
-    for s0, s1 in expanded:
-        t0 = s0 / float(SAMPLE_RATE)
-        t1 = s1 / float(SAMPLE_RATE)
-        trim_s = min(base_trim_end, base_trim_start + t0)
-        trim_e = min(base_trim_end, base_trim_start + t1)
-        if trim_e <= trim_s + 1e-6:
-            continue
-        clip_beat = base_start_beat + (t0 / tl.seconds_per_beat)
-        if tl.tempo_points:
-            from vibewhl.core.playlist import _seconds_to_beats
-
-            clip_beat = _seconds_to_beats(tl, base_start_sec + t0)
-        rel_b0 = t0 / tl.seconds_per_beat
-        rel_b1 = t1 / tl.seconds_per_beat
-        slice_kwargs = dict(extra_kwargs)
-        if isinstance(clip_or_buf, AudioClip):
-            slice_kwargs["gain_envelope"] = _slice_optional_lane(
-                clip_or_buf.gain_envelope, rel_b0, rel_b1, tl
-            )
-            slice_kwargs["pan_envelope"] = _slice_optional_lane(
-                clip_or_buf.pan_envelope, rel_b0, rel_b1, tl
-            )
-            slice_kwargs["pitch_envelope"] = _slice_optional_lane(
-                clip_or_buf.pitch_envelope, rel_b0, rel_b1, tl
-            )
-            slice_kwargs["fx_envelopes"] = _slice_optional_fx_envelopes(
-                clip_or_buf.fx_envelopes, rel_b0, rel_b1, tl
-            )
-        out_clips.append(
-            AudioClip(
-                source=src_buf,
-                start_beat=clip_beat,
-                trim_start_sec=trim_s,
-                trim_end_sec=trim_e,
-                fade_in_ms=float(fade_in_ms),
-                fade_out_ms=float(fade_out_ms),
-                **slice_kwargs,
-            )
+    def _find_active_regions(seg: AudioBuffer) -> list[tuple[int, int]]:
+        # 5 ms RMS analysis frames
+        frame_len = max(64, round(0.005 * SAMPLE_RATE))
+        n = seg.num_samples
+        n_frames = (n + frame_len - 1) // frame_len
+        mono_sq = 0.5 * (
+            seg.data[0].astype(np.float64) ** 2 + seg.data[1].astype(np.float64) ** 2
         )
-    return out_clips
+        if n_frames * frame_len > n:
+            mono_sq = np.pad(mono_sq, (0, n_frames * frame_len - n), mode="constant")
+        rms_frames = np.sqrt(mono_sq.reshape(n_frames, frame_len).mean(axis=1))
+
+        min_sil_frames = max(
+            1, round((float(min_silence_ms) / 1000.0) * SAMPLE_RATE / frame_len)
+        )
+        min_reg_samps = max(1, round((float(min_region_ms) / 1000.0) * SAMPLE_RATE))
+        pre_samps = max(0, round((float(pre_roll_ms) / 1000.0) * SAMPLE_RATE))
+        post_samps = max(0, round((float(post_roll_ms) / 1000.0) * SAMPLE_RATE))
+
+        regions: list[tuple[int, int]] = []
+        in_region = False
+        reg_start_frame = 0
+        below_count = 0
+        last_active_frame = 0
+
+        for fi in range(n_frames):
+            val = float(rms_frames[fi])
+            if not in_region:
+                if val >= open_lin:
+                    in_region = True
+                    reg_start_frame = fi
+                    last_active_frame = fi
+                    below_count = 0
+            else:
+                if val >= close_lin:
+                    last_active_frame = fi
+                    below_count = 0
+                else:
+                    below_count += 1
+                    if below_count >= min_sil_frames:
+                        s0 = reg_start_frame * frame_len
+                        s1 = min(n, (last_active_frame + 1) * frame_len)
+                        if s1 - s0 >= min_reg_samps:
+                            regions.append((s0, s1))
+                        in_region = False
+                        below_count = 0
+
+        if in_region:
+            s0 = reg_start_frame * frame_len
+            s1 = min(n, (last_active_frame + 1) * frame_len)
+            if s1 - s0 >= min_reg_samps:
+                regions.append((s0, s1))
+
+        if not regions:
+            return []
+
+        # Expand with pre/post roll and merge any newly overlapping regions
+        expanded: list[tuple[int, int]] = []
+        for s0, s1 in regions:
+            e0 = max(0, s0 - pre_samps)
+            e1 = min(n, s1 + post_samps)
+            if expanded and e0 <= expanded[-1][1]:
+                expanded[-1] = (expanded[-1][0], max(expanded[-1][1], e1))
+            else:
+                expanded.append((e0, e1))
+        return expanded
+
+    return _slice_clip_or_buffer_regions(
+        clip_or_buf,
+        caller_name="strip_silence",
+        timeline=timeline,
+        region_finder=_find_active_regions,
+        fade_in_ms=fade_in_ms,
+        fade_out_ms=fade_out_ms,
+    )
 
 
 def split_on_transients(
@@ -724,100 +754,32 @@ def split_on_transients(
     Reuses :func:`vibewhl.core.warp.detect_onsets_cached` and returns trimmed
     :class:`AudioClip` views positioned at their original timeline offsets.
     """
-    tl = timeline or Timeline()
-    if isinstance(clip_or_buf, AudioClip):
-        clip = clip_or_buf
-        src_buf = clip.source
-        assert isinstance(src_buf, AudioBuffer)
-        base_trim_start = float(clip.trim_start_sec)
-        base_trim_end = (
-            src_buf.duration_seconds
-            if clip.trim_end_sec is None
-            else float(clip.trim_end_sec)
-        )
-        base_start_beat = float(clip.start_beat)
-        seg = clip.render_segment(tl)
-        extra_kwargs: dict[str, Any] = {
-            "gain_db": float(clip.gain_db),
-            "pan": float(clip.pan),
-            "fx": clip.fx,
-            "fx_tail_sec": float(clip.fx_tail_sec),
-            "gain_envelope": clip.gain_envelope,
-            "pan_envelope": clip.pan_envelope,
-        }
-    elif isinstance(clip_or_buf, AudioBuffer):
-        src_buf = clip_or_buf
-        base_trim_start = 0.0
-        base_trim_end = src_buf.duration_seconds
-        base_start_beat = 0.0
-        seg = src_buf
-        extra_kwargs = {}
-    else:
-        raise TypeValidationError(
-            f"split_on_transients expects AudioClip or AudioBuffer, got {type(clip_or_buf).__name__}"
-        )
 
-    n = seg.num_samples
-    if n == 0:
-        return []
+    def _find_transient_regions(seg: AudioBuffer) -> list[tuple[int, int]]:
+        n = seg.num_samples
+        onsets = detect_onsets_cached(
+            seg.data,
+            sample_rate=SAMPLE_RATE,
+            backtrack=backtrack,
+            hop_length=hop_length,
+        )
+        min_slice_samps = max(1, round((float(min_slice_ms) / 1000.0) * SAMPLE_RATE))
+        boundaries: list[int] = [0]
+        for pt in onsets:
+            if pt - boundaries[-1] >= min_slice_samps and (n - pt) >= min_slice_samps:
+                boundaries.append(pt)
+        boundaries.append(n)
+        return [(boundaries[i], boundaries[i + 1]) for i in range(len(boundaries) - 1)]
 
-    onsets = detect_onsets_cached(
-        seg.data,
-        sample_rate=SAMPLE_RATE,
-        backtrack=backtrack,
-        hop_length=hop_length,
+    return _slice_clip_or_buffer_regions(
+        clip_or_buf,
+        caller_name="split_on_transients",
+        timeline=timeline,
+        region_finder=_find_transient_regions,
+        fade_in_ms=fade_in_ms,
+        fade_out_ms=fade_out_ms,
+        declick=declick,
     )
-    min_slice_samps = max(1, round((float(min_slice_ms) / 1000.0) * SAMPLE_RATE))
-    boundaries: list[int] = [0]
-    for pt in onsets:
-        if pt - boundaries[-1] >= min_slice_samps and (n - pt) >= min_slice_samps:
-            boundaries.append(pt)
-    boundaries.append(n)
-
-    base_start_sec = tl.beats_to_seconds(base_start_beat)
-    slices: list[AudioClip] = []
-    for i in range(len(boundaries) - 1):
-        s0, s1 = boundaries[i], boundaries[i + 1]
-        t0 = s0 / float(SAMPLE_RATE)
-        t1 = s1 / float(SAMPLE_RATE)
-        trim_s = min(base_trim_end, base_trim_start + t0)
-        trim_e = min(base_trim_end, base_trim_start + t1)
-        if trim_e <= trim_s + 1e-6:
-            continue
-        clip_beat = base_start_beat + (t0 / tl.seconds_per_beat)
-        if tl.tempo_points:
-            from vibewhl.core.playlist import _seconds_to_beats
-
-            clip_beat = _seconds_to_beats(tl, base_start_sec + t0)
-        rel_b0 = t0 / tl.seconds_per_beat
-        rel_b1 = t1 / tl.seconds_per_beat
-        slice_kwargs = dict(extra_kwargs)
-        if isinstance(clip_or_buf, AudioClip):
-            slice_kwargs["gain_envelope"] = _slice_optional_lane(
-                clip_or_buf.gain_envelope, rel_b0, rel_b1, tl
-            )
-            slice_kwargs["pan_envelope"] = _slice_optional_lane(
-                clip_or_buf.pan_envelope, rel_b0, rel_b1, tl
-            )
-            slice_kwargs["pitch_envelope"] = _slice_optional_lane(
-                clip_or_buf.pitch_envelope, rel_b0, rel_b1, tl
-            )
-            slice_kwargs["fx_envelopes"] = _slice_optional_fx_envelopes(
-                clip_or_buf.fx_envelopes, rel_b0, rel_b1, tl
-            )
-        slices.append(
-            AudioClip(
-                source=src_buf,
-                start_beat=clip_beat,
-                trim_start_sec=trim_s,
-                trim_end_sec=trim_e,
-                fade_in_ms=float(fade_in_ms),
-                fade_out_ms=float(fade_out_ms),
-                declick=bool(declick),
-                **slice_kwargs,
-            )
-        )
-    return slices
 
 
 @dataclass

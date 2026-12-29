@@ -36,9 +36,6 @@ from vibewhl.fx.presets import (
     preset_from_fx_chain,
 )
 from vibewhl.instruments._preset_validation import (
-    _FALLBACK_PATH_KEYS,  # noqa: F401
-    _is_known_bundled_source,  # noqa: F401
-    _looks_like_filesystem_path,  # noqa: F401
     _validate_preset_paths,
     _validate_preset_source,
 )
@@ -169,23 +166,6 @@ def _wrap_sfz_builder(
         allowed_root=allowed_root,
         allow_ffmpeg=allow_ffmpeg,
     )
-
-
-_STUDIO_INSTRUMENT_MODULE_NAMES: frozenset[str] = frozenset(
-    {
-        "vibewhl.instruments.aquanode_synths",
-        "vibewhl.instruments.aquanode_synths_ext",
-        "vibewhl.instruments.aquanode_physical",
-        "vibewhl.instruments.aquanode_drums",
-        "vibewhl.instruments.downspout_physical_drums",
-        "vibewhl.instruments.downspout_synths",
-        "vibewhl.instruments.swtd_physical",
-        "vibewhl.instruments.swtd_drums",
-        "vibewhl.instruments.swtd_synths_analog",
-        "vibewhl.instruments.swtd_synths_poly",
-        "vibewhl.instruments.swtd_synths_digital",
-    }
-)
 
 
 def _ensure_studio_instruments_loaded() -> None:

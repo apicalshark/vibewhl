@@ -16,9 +16,6 @@ from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.dsp import validate_oversample
 from vibewhl.core.params import Param
 from vibewhl.fx import effects as _ext_fx
-from vibewhl.fx.reverb import (
-    validate_shimmer_reverb_preset,
-)
 from vibewhl.fx.validation import (
     MAX_THRESHOLD_DB,
     MIN_THRESHOLD_DB,
@@ -316,11 +313,21 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
         preset: str = "shimmer",
         wet: Annotated[
             float | None,
-            Param(min=0.0, unit="ratio", description="Wet shimmer reverb level"),
+            Param(
+                min=0.0,
+                unit="ratio",
+                description="Wet shimmer reverb level",
+                deprecated=True,
+            ),
         ] = None,
         dry: Annotated[
             float | None,
-            Param(min=0.0, unit="ratio", description="Dry pass-through level"),
+            Param(
+                min=0.0,
+                unit="ratio",
+                description="Dry pass-through level",
+                deprecated=True,
+            ),
         ] = None,
         mix: Annotated[
             float | None,
@@ -375,54 +382,48 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
         ] = None,
     ) -> FXChain:
         """Shimmer / supermassive lush pitch-shifted feedback reverb."""
-        from vibewhl.core.dsp import validate_tail_sec
-        from vibewhl.fx.reverb import shimmer_reverb
+        from vibewhl.fx.reverb import _build_shimmer_stage_fn, shimmer_reverb
 
-        if mix is not None and (wet is not None or dry is not None):
-            raise ValueError(
-                "FXChain.shimmer_reverb: cannot specify both 'mix' and legacy 'wet'/'dry' parameters"
-            )
-        has_legacy_blend = wet is not None or dry is not None
-        if has_legacy_blend:
-            warnings.warn(
-                "FXChain.shimmer_reverb: 'wet'/'dry' parameters are deprecated; use 'mix' instead.",
-                VibewhlDeprecationWarning,
-                stacklevel=2,
-            )
-        validate_shimmer_reverb_preset(preset)
-        validate_tail_sec(tail_sec)
-
-        def _apply_shimmer(b: AudioBuffer) -> AudioBuffer:
-            with warnings.catch_warnings():
-                if has_legacy_blend:
-                    warnings.simplefilter("ignore", VibewhlDeprecationWarning)
-                return shimmer_reverb(
-                    b,
-                    preset=preset,
-                    wet=wet,
-                    dry=dry,
-                    mix=mix,
-                    rt60_sec=rt60_sec,
-                    shift_semitones=shift_semitones,
-                    feedback=feedback,
-                    hp_hz=hp_hz,
-                    lp_hz=lp_hz,
-                    preserve_tail=preserve_tail,
-                    tail_sec=tail_sec,
-                )
-
-        return self.add_stage(_apply_shimmer, name="shimmer_reverb")
+        return self.add_stage(
+            _build_shimmer_stage_fn(
+                stage_name="shimmer_reverb",
+                fn=shimmer_reverb,
+                preset=preset,
+                wet=wet,
+                dry=dry,
+                mix=mix,
+                rt60_sec=rt60_sec,
+                shift_semitones=shift_semitones,
+                feedback=feedback,
+                hp_hz=hp_hz,
+                lp_hz=lp_hz,
+                preserve_tail=preserve_tail,
+                tail_sec=tail_sec,
+            ),
+            name="shimmer_reverb",
+        )
 
     def supermassive_reverb(
         self,
         *,
         preset: str = "supermassive",
         wet: Annotated[
-            float | None, Param(min=0.0, unit="ratio", description="Wet reverb level")
+            float | None,
+            Param(
+                min=0.0,
+                unit="ratio",
+                description="Wet reverb level",
+                deprecated=True,
+            ),
         ] = None,
         dry: Annotated[
             float | None,
-            Param(min=0.0, unit="ratio", description="Dry pass-through level"),
+            Param(
+                min=0.0,
+                unit="ratio",
+                description="Dry pass-through level",
+                deprecated=True,
+            ),
         ] = None,
         mix: Annotated[
             float | None,
@@ -477,43 +478,27 @@ class _FXBuilders2Mixin(_FXChainMixinHost):
         ] = None,
     ) -> FXChain:
         """Supermassive wall-of-sound shimmer reverb."""
-        from vibewhl.core.dsp import validate_tail_sec
+        from vibewhl.fx.reverb import _build_shimmer_stage_fn
         from vibewhl.fx.reverb import supermassive_reverb as _supermassive_reverb
 
-        if mix is not None and (wet is not None or dry is not None):
-            raise ValueError(
-                "FXChain.supermassive_reverb: cannot specify both 'mix' and legacy 'wet'/'dry' parameters"
-            )
-        has_legacy_blend = wet is not None or dry is not None
-        if has_legacy_blend:
-            warnings.warn(
-                "FXChain.supermassive_reverb: 'wet'/'dry' parameters are deprecated; use 'mix' instead.",
-                VibewhlDeprecationWarning,
-                stacklevel=2,
-            )
-        validate_shimmer_reverb_preset(preset)
-        validate_tail_sec(tail_sec)
-
-        def _apply_supermassive(b: AudioBuffer) -> AudioBuffer:
-            with warnings.catch_warnings():
-                if has_legacy_blend:
-                    warnings.simplefilter("ignore", VibewhlDeprecationWarning)
-                return _supermassive_reverb(
-                    b,
-                    preset=preset,
-                    wet=wet,
-                    dry=dry,
-                    mix=mix,
-                    rt60_sec=rt60_sec,
-                    shift_semitones=shift_semitones,
-                    feedback=feedback,
-                    hp_hz=hp_hz,
-                    lp_hz=lp_hz,
-                    preserve_tail=preserve_tail,
-                    tail_sec=tail_sec,
-                )
-
-        return self.add_stage(_apply_supermassive, name="supermassive_reverb")
+        return self.add_stage(
+            _build_shimmer_stage_fn(
+                stage_name="supermassive_reverb",
+                fn=_supermassive_reverb,
+                preset=preset,
+                wet=wet,
+                dry=dry,
+                mix=mix,
+                rt60_sec=rt60_sec,
+                shift_semitones=shift_semitones,
+                feedback=feedback,
+                hp_hz=hp_hz,
+                lp_hz=lp_hz,
+                preserve_tail=preserve_tail,
+                tail_sec=tail_sec,
+            ),
+            name="supermassive_reverb",
+        )
 
     def future_bass_wobble(
         self,

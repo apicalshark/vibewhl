@@ -695,8 +695,7 @@ class AudioPitchMap:
         high_quality: bool | None = None,
     ) -> AudioBuffer:
         """Stereo-coherent STFT soft harmonic-comb Wiener-masked polyphonic resynthesis."""
-        from scipy import signal
-
+        from vibewhl.core.dsp import istft_f32, stft_f32
         from vibewhl.core.warp import pitch_shift_buffer, time_stretch_buffer
 
         sr = int(buf.sample_rate)
@@ -719,116 +718,124 @@ class AudioPitchMap:
 
         n_fft = min(4096, max(256, 1 << math.floor(math.log2(max(256, n)))))
         hop = max(64, n_fft // 8)
-        _freqs, times, z_l = signal.stft(
-            buf.data[0].astype(np.float64, copy=False),
-            fs=sr,
-            window="hann",
-            nperseg=n_fft,
-            noverlap=n_fft - hop,
-            boundary="zeros",
-            padded=True,
+        spec, _ = stft_f32(
+            buf.data.astype(np.float32, copy=False),
+            n_fft=n_fft,
+            hop=hop,
+            chunk_frames=256,
+            zero_pad=1,
+            scipy_scaling=True,
+            clamp_fft=False,
         )
-        _, _, z_r = signal.stft(
-            buf.data[1].astype(np.float64, copy=False),
-            fs=sr,
-            window="hann",
-            nperseg=n_fft,
-            noverlap=n_fft - hop,
-            boundary="zeros",
-            padded=True,
-        )
-        n_bins, n_frames = z_l.shape
+        # spec has shape (2, n_frames, n_bins), complex64
+        _, n_frames, n_bins = spec.shape
+        times = np.arange(n_frames, dtype=np.float64) * (float(hop) / float(sr))
         df = float(sr) / float(n_fft)
         nyq = 0.5 * float(sr)
 
-        # Build soft harmonic-comb power template for each note
-        note_powers: list[np.ndarray] = []
-        power_sum = np.full((n_bins, n_frames), 1e-4, dtype=np.float64)
+        # Accumulate power sums directly from 1-D harmonic comb vectors (~8 KiB/note)
+        # without ever materializing full-clip 2-D power matrices per note.
+        power_sum = np.full((n_frames, n_bins), np.float32(1e-4), dtype=np.float32)
+        untouched_power = np.full(
+            (n_frames, n_bins), np.float32(1e-4), dtype=np.float32
+        )
+        edited_entries: list[tuple[PitchNote, int, int, np.ndarray]] = []
+
         for pn in self.notes:
-            p_k = np.zeros((n_bins, n_frames), dtype=np.float64)
             f_start = int(np.searchsorted(times, pn.start_sec, side="left"))
             f_end = int(np.searchsorted(times, pn.end_sec, side="right"))
             f_start = max(0, min(n_frames, f_start))
             f_end = max(f_start, min(n_frames, f_end))
-            if f_end > f_start:
-                f0 = 440.0 * (2.0 ** ((float(pn.detected_midi) - 69.0) / 12.0))
-                comb_col = np.zeros(n_bins, dtype=np.float64)
-                for h in range(1, 13):
-                    fh = f0 * h
-                    if fh >= nyq * 0.95:
-                        break
-                    bc = fh / df
-                    sigma = max(1.0, 0.02 * fh / df)
-                    b0 = max(1, math.floor(bc - 3.0 * sigma))
-                    b1 = min(n_bins - 1, math.ceil(bc + 3.0 * sigma))
-                    lobe = np.exp(
-                        -0.5
-                        * ((np.arange(b0, b1 + 1, dtype=np.float64) - bc) / sigma) ** 2
-                    )
-                    comb_col[b0 : b1 + 1] = np.maximum(
-                        comb_col[b0 : b1 + 1], (1.0 / (h**0.6)) * lobe
-                    )
-                p_k[:, f_start:f_end] = comb_col[:, np.newaxis]
-                power_sum += p_k
-            note_powers.append(p_k)
-
-        # Residual + unedited notes stay in stereo-coherent untouched mask
-        untouched_power = np.full((n_bins, n_frames), 1e-4, dtype=np.float64)
-        edited_entries: list[tuple[PitchNote, np.ndarray]] = []
-        for pn, p_k in zip(self.notes, note_powers, strict=False):
-            if _is_noop(pn):
-                untouched_power += p_k
-            else:
-                edited_entries.append((pn, p_k))
-
-        m_untouched = untouched_power / power_sum
-        _, rec_l = signal.istft(
-            z_l * m_untouched,
-            fs=sr,
-            window="hann",
-            nperseg=n_fft,
-            noverlap=n_fft - hop,
-            boundary=True,
-        )
-        _, rec_r = signal.istft(
-            z_r * m_untouched,
-            fs=sr,
-            window="hann",
-            nperseg=n_fft,
-            noverlap=n_fft - hop,
-            boundary=True,
-        )
-        out = np.zeros((2, n), dtype=np.float64)
-        cnt_u = min(n, len(rec_l))
-        out[0, :cnt_u] = rec_l[:cnt_u]
-        out[1, :cnt_u] = rec_r[:cnt_u]
-
-        for pn, p_k in edited_entries:
-            if pn.muted:
+            if f_end <= f_start:
                 continue
-            m_k = p_k / power_sum
-            _, v_l = signal.istft(
-                z_l * m_k,
-                fs=sr,
-                window="hann",
-                nperseg=n_fft,
-                noverlap=n_fft - hop,
-                boundary=True,
+            f0 = 440.0 * (2.0 ** ((float(pn.detected_midi) - 69.0) / 12.0))
+            comb_col = np.zeros(n_bins, dtype=np.float32)
+            for h in range(1, 13):
+                fh = f0 * h
+                if fh >= nyq * 0.95:
+                    break
+                bc = fh / df
+                sigma = max(1.0, 0.02 * fh / df)
+                b0 = max(1, math.floor(bc - 3.0 * sigma))
+                b1 = min(n_bins - 1, math.ceil(bc + 3.0 * sigma))
+                lobe = np.exp(
+                    -0.5 * ((np.arange(b0, b1 + 1, dtype=np.float64) - bc) / sigma) ** 2
+                ).astype(np.float32)
+                np.maximum(
+                    comb_col[b0 : b1 + 1],
+                    np.float32(1.0 / (h**0.6)) * lobe,
+                    out=comb_col[b0 : b1 + 1],
+                )
+            power_sum[f_start:f_end, :] += comb_col[np.newaxis, :]
+            if _is_noop(pn):
+                untouched_power[f_start:f_end, :] += comb_col[np.newaxis, :]
+            elif not pn.muted:
+                edited_entries.append((pn, f_start, f_end, comb_col))
+
+        # Reconstruct untouched residual + unedited notes in place per channel
+        untouched_power /= power_sum
+        out = np.zeros((2, n), dtype=np.float32)
+        for ch in range(2):
+            ch_masked = spec[ch] * untouched_power
+            rec_ch = istft_f32(
+                ch_masked,
+                n_samples=n,
+                fft=n_fft,
+                hop=hop,
+                chunk_frames=256,
+                scipy_scaling=True,
+                clamp_hop=False,
             )
-            _, v_r = signal.istft(
-                z_r * m_k,
-                fs=sr,
-                window="hann",
-                nperseg=n_fft,
-                noverlap=n_fft - hop,
-                boundary=True,
-            )
+            del ch_masked
+            out[ch, :] = rec_ch[0, :n]
+        del untouched_power
+
+        # Windowed ISTFT only over each edited note's local span + COLA overlap padding
+        pad_frames = max(2, n_fft // hop)
+        for pn, f_start, f_end, comb_col in edited_entries:
             s0 = max(0, min(n, round(pn.start_sec * sr)))
             s1 = max(s0, min(n, round(pn.end_sec * sr)))
             if s1 <= s0:
                 continue
-            v_arr = np.vstack([v_l[:n], v_r[:n]])[:, s0:s1].astype(np.float32)
-            seg_buf = AudioBuffer(np.ascontiguousarray(v_arr), sample_rate=sr)
+            w_f0 = max(0, min(f_start, s0 // hop) - pad_frames)
+            w_f1 = min(n_frames, max(f_end, (s1 + hop - 1) // hop + 1) + pad_frames)
+            w_frames = w_f1 - w_f0
+            if w_frames <= 0:
+                continue
+
+            m_local = np.zeros((w_frames, n_bins), dtype=np.float32)
+            rel_f0 = f_start - w_f0
+            rel_f1 = f_end - w_f0
+            m_local[rel_f0:rel_f1, :] = (
+                comb_col[np.newaxis, :] / power_sum[f_start:f_end, :]
+            )
+
+            z_local = spec[:, w_f0:w_f1, :] * m_local[np.newaxis, :, :]
+            del m_local
+            local_n = (w_frames - 1) * hop + n_fft
+            v_local = istft_f32(
+                z_local,
+                n_samples=local_n,
+                fft=n_fft,
+                hop=hop,
+                chunk_frames=256,
+                scipy_scaling=True,
+                clamp_hop=False,
+            )
+            del z_local
+
+            base_sample = w_f0 * hop
+            loc_s0 = max(0, s0 - base_sample)
+            loc_s1 = min(v_local.shape[1], s1 - base_sample)
+            if loc_s1 <= loc_s0:
+                continue
+            v_arr = v_local[:, loc_s0:loc_s1]
+            expected_len = s1 - s0
+            if v_arr.shape[1] < expected_len:
+                v_arr = np.pad(v_arr, ((0, 0), (0, expected_len - v_arr.shape[1])))
+            seg_buf = AudioBuffer(
+                np.ascontiguousarray(v_arr, dtype=np.float32), sample_rate=sr
+            )
             if (
                 abs(pn.pitch_shift_semitones) >= 1e-5
                 or abs(pn.formant_shift_semitones) >= 1e-5
@@ -850,7 +857,7 @@ class AudioPitchMap:
                 seg_buf = seg_buf.apply_gain_db(float(pn.gain_db))
 
             dst0 = s0 + round(pn.time_offset_sec * sr)
-            seg_arr = seg_buf.data.astype(np.float64, copy=False)
+            seg_arr = seg_buf.data.astype(np.float32, copy=False)
             slen = seg_arr.shape[1]
             src_start = max(0, -dst0)
             out_start = max(0, dst0)

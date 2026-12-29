@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import math
-from fractions import Fraction
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -21,6 +20,10 @@ from vibewhl.core.playlist import AudioClip, Clip, PatternClip
 from vibewhl.core.timeline_interchange import (
     apply_cues_to_lanes,
     cues_from_lanes,
+    otio_check_depth,
+    otio_parse_rational_seconds,
+    otio_rational_time,
+    otio_serialize_cues_markers,
     parse_cues_otio,
 )
 
@@ -32,47 +35,13 @@ __all__ = [
 _MAX_OTIO_BYTES = 16 * 1024 * 1024
 _MAX_OTIO_DEPTH = 64
 
-
-def _rational_time(seconds: float, fps: float) -> dict[str, Any]:
-    frac_rate = Fraction(fps).limit_denominator(1001)
-    frac_val = Fraction(seconds).limit_denominator(1000000) * frac_rate
-    return {
-        "OTIO_SCHEMA": "RationalTime.1",
-        "rate": float(frac_rate),
-        "value": float(frac_val),
-    }
+# Backward-compatible aliases delegating to shared Layer 1 core OTIO helpers
+_rational_time = otio_rational_time
+_parse_rational_seconds = otio_parse_rational_seconds
 
 
-def _parse_rational_seconds(rt: Any, default_fps: float = 24.0) -> float:
-    if not isinstance(rt, dict):
-        return 0.0
-    try:
-        v = Fraction(float(rt.get("value", 0.0))).limit_denominator(1000000)
-        r = Fraction(float(rt.get("rate", default_fps))).limit_denominator(1000000)
-        if r <= 0:
-            return 0.0
-        return float(v / r)
-    except (TypeError, ValueError, ZeroDivisionError):
-        return 0.0
-
-
-def _validate_otio_depth(obj: Any, *, max_depth: int) -> None:
-    stack: list[tuple[Any, int]] = [(obj, 0)]
-    while stack:
-        cur, depth = stack.pop()
-        if depth > max_depth:
-            raise ParameterValidationError(
-                f"OTIO JSON nesting depth exceeds maximum allowed ({max_depth}).",
-                parameter="path",
-            )
-        if isinstance(cur, dict):
-            for v in cur.values():
-                if isinstance(v, (dict, list)):
-                    stack.append((v, depth + 1))
-        elif isinstance(cur, list):
-            for item in cur:
-                if isinstance(item, (dict, list)):
-                    stack.append((item, depth + 1))
+def _validate_otio_depth(obj: Any, *, max_depth: int = _MAX_OTIO_DEPTH) -> None:
+    otio_check_depth(obj, max_depth=max_depth, parameter="path")
 
 
 def _resolve_media_url(
@@ -374,30 +343,13 @@ def export_otio(
         markers=session.playlist.markers if include_markers else None,
         sections=session.playlist.sections if include_sections else None,
     )
-    markers_json: list[dict[str, Any]] = []
-    for cue in cues:
-        dur_s = (
-            max(0.0, cue.end_seconds - cue.start_seconds)
-            if cue.end_seconds is not None
-            else 0.0
-        )
-        markers_json.append(
-            {
-                "OTIO_SCHEMA": "Marker.2",
-                "name": cue.label,
-                "color": (cue.color or "GREEN").upper(),
-                "comment": cue.notes,
-                "marked_range": {
-                    "OTIO_SCHEMA": "TimeRange.1",
-                    "start_time": _rational_time(cue.start_seconds, fps),
-                    "duration": _rational_time(dur_s, fps),
-                },
-                "metadata": {"vibewhl": {"kind": cue.kind, "color": cue.color}},
-            }
-        )
-        report.add_converted(
-            f"marker:{cue.label or 'unnamed'}@{cue.start_seconds:.3f}s"
-        )
+    markers_json = otio_serialize_cues_markers(
+        cues,
+        fps=fps,
+        report=report,
+        report_prefix="marker",
+        sort_by_start=False,
+    )
 
     # ADR 0025: record session-level features omitted by OTIO
     if getattr(session, "buses", None):
@@ -512,6 +464,13 @@ def import_otio(
             value=str(p),
         )
     _validate_otio_depth(doc, max_depth=max_depth)
+    schema = doc.get("OTIO_SCHEMA")
+    if not isinstance(schema, str) or not schema.startswith("Timeline."):
+        raise ParameterValidationError(
+            f"Unsupported OTIO root OTIO_SCHEMA {schema!r}; expected 'Timeline.*'.",
+            parameter="OTIO_SCHEMA",
+            value=schema,
+        )
 
     report = InterchangeReport(format="otio", direction="import")
     meta = doc.get("metadata")

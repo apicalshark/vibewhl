@@ -893,29 +893,42 @@ def _audit_unsupported_note_fields(
     target_format: str,
 ) -> None:
     """Record explicit InterchangeReport issues for any NoteEvent fields not representable in target_format."""
-    fmt_label = "MusicXML" if target_format == "musicxml" else "ABC"
+    _fmt_labels = {
+        "musicxml": "MusicXML",
+        "abc": "ABC",
+        "lilypond": "LilyPond",
+        "musescore": "MuseScore",
+    }
+    fmt_label = _fmt_labels.get(target_format, target_format)
+    _default_vel = {"abc": 90, "lilypond": 96, "musescore": 85}
     for n in notes:
-        if target_format == "abc":
-            if n.velocity != 90 and "velocity" not in seen_issues:
+        if target_format in ("abc", "lilypond", "musescore"):
+            dvel = _default_vel[target_format]
+            if n.velocity != dvel and "velocity" not in seen_issues:
                 seen_issues.add("velocity")
                 report.add_dropped(
                     "dynamics",
                     "velocity",
-                    "Per-note MIDI velocity is not encoded in ABC export.",
+                    f"Per-note MIDI velocity is not encoded in {fmt_label} export.",
                 )
-            if n.channel != 0 and "channel" not in seen_issues:
+            ch_unsupported = (
+                n.channel not in (0, 9)
+                if target_format == "musescore"
+                else n.channel != 0
+            )
+            if ch_unsupported and "channel" not in seen_issues:
                 seen_issues.add("channel")
                 report.add_dropped(
                     "channel",
                     "channel",
-                    "Non-zero MIDI channel is not encoded in ABC export.",
+                    f"Non-zero MIDI channel is not encoded in {fmt_label} export.",
                 )
             if abs(n.fine_pitch_cents) > 1e-6 and "fine_pitch_cents" not in seen_issues:
                 seen_issues.add("fine_pitch_cents")
                 report.add_dropped(
                     "expression",
                     "fine_pitch_cents",
-                    "Microtonal fine_pitch_cents is omitted in ABC export.",
+                    f"Microtonal fine_pitch_cents is omitted in {fmt_label} export.",
                 )
         if abs(n.pan) > 1e-6 and "pan" not in seen_issues:
             seen_issues.add("pan")
@@ -972,6 +985,130 @@ def _audit_unsupported_note_fields(
                 "expression",
                 "NoteExpression",
                 f"Per-note MPE expression curves are omitted in {fmt_label} export.",
+            )
+        if n.articulation is not None and "note_articulation" not in seen_issues:
+            seen_issues.add("note_articulation")
+            report.add_dropped(
+                "articulations",
+                "NoteEvent.articulation",
+                f"Per-note articulation ({n.articulation!r}) is omitted in {fmt_label} export.",
+            )
+
+
+def _audit_dropped_score_metadata(
+    score: ScoreData,
+    report: InterchangeReport,
+    *,
+    target_format: str,
+) -> None:
+    """Record explicit InterchangeReport drops for unsupported ScoreData metadata fields."""
+    _fmt_labels = {
+        "musicxml": "MusicXML",
+        "abc": "ABC",
+        "lilypond": "LilyPond",
+        "musescore": "MuseScore",
+    }
+    fmt_label = _fmt_labels.get(target_format, target_format)
+
+    # Tempo maps (mid-score tempo changes)
+    if target_format in ("abc", "lilypond") and score.tempo_points:
+        has_mid_tempo = any(
+            float(b) > 1e-6 or abs(float(t) - float(score.bpm)) > 1e-4
+            for b, t in score.tempo_points
+        )
+        if has_mid_tempo:
+            report.add_dropped(
+                "tempo",
+                "tempo_points",
+                f"Score tempo map ({len(score.tempo_points)} point(s)) is not encoded in {fmt_label} export.",
+            )
+
+    # Key signatures
+    if target_format == "lilypond" and score.key_signatures:
+        report.add_dropped(
+            "key",
+            "key_signatures",
+            f"Key signature metadata ({len(score.key_signatures)} entry(s)) is not encoded in LilyPond export.",
+        )
+    elif (
+        target_format == "abc"
+        and score.key_signatures
+        and (
+            len(score.key_signatures) > 1
+            or any(float(b) > 1e-6 for b, _ in score.key_signatures)
+        )
+    ):
+        report.add_dropped(
+            "key",
+            "key_signatures",
+            f"Mid-score key signature changes ({len(score.key_signatures)} entry(s)) are not encoded in ABC export.",
+        )
+
+    # Meter map changes
+    if target_format == "lilypond" and score.meter_map is not None:
+        changes = score.meter_map.changes
+        if any(
+            int(mc.bar) > 0
+            or int(mc.denominator) != 4
+            or int(mc.numerator) != int(score.beats_per_bar)
+            for mc in changes
+        ):
+            report.add_dropped(
+                "meter",
+                "meter_map",
+                f"MeterMap changes ({len(changes)} entry(s)) are not encoded in LilyPond export.",
+            )
+
+    # Lyrics
+    if target_format == "lilypond" and score.lyrics:
+        report.add_dropped(
+            "lyrics",
+            "lyrics",
+            f"Score lyrics ({len(score.lyrics)} syllable(s)) are not encoded in LilyPond export.",
+        )
+
+    # Part transpositions & sounding pitch metadata
+    if target_format in ("abc", "lilypond") and score.part_transpositions:
+        report.add_dropped(
+            "transposition",
+            "part_transpositions",
+            f"Part transposition metadata ({len(score.part_transpositions)} part(s)) is not encoded in {fmt_label} export.",
+        )
+    elif (
+        target_format == "musescore"
+        and score.part_transpositions
+        and any(
+            int(tr.get("octave_change", 0)) != 0
+            for tr in score.part_transpositions.values()
+        )
+    ):
+        report.add_dropped(
+            "transposition",
+            "part_transpositions.octave_change",
+            "Part transposition octave_change is omitted in MuseScore export.",
+        )
+    if target_format in ("abc", "lilypond") and not score.is_sounding_pitch:
+        report.add_dropped(
+            "transposition",
+            "is_sounding_pitch",
+            f"Written-pitch score flag (is_sounding_pitch=False) is not encoded in {fmt_label} export.",
+        )
+
+    # Score-level markings not emitted by pure-Python score exporters
+    for attr, category, label in (
+        ("repeats", "repeats", "Repeat barlines"),
+        ("voltas", "repeats", "Volta endings"),
+        ("chord_symbols", "harmony", "Chord symbols"),
+        ("articulations", "articulations", "Score articulations"),
+        ("hairpins", "dynamics", "Dynamic hairpins"),
+        ("ornaments", "ornaments", "Score ornaments"),
+    ):
+        items = getattr(score, attr, None)
+        if items:
+            report.add_dropped(
+                category,
+                attr,
+                f"{label} ({len(items)} entry(s)) are not encoded in {fmt_label} export.",
             )
 
 
@@ -1872,6 +2009,7 @@ def format_musicxml(
     key_by_bar = _extract_key_changes(score)
     seen_export_issues: set[str] = set()
 
+    _audit_dropped_score_metadata(score, report, target_format="musicxml")
     for p_idx, (pname, raw_notes) in enumerate(part_items, start=1):
         part_el = ET.SubElement(root, "part", {"id": f"P{p_idx}"})
         part_ch = part_dominant_channels[p_idx - 1]
@@ -2167,9 +2305,15 @@ def export_musicxml(
             "  </rootfiles>\n"
             "</container>\n"
         )
-        with zipfile.ZipFile(p, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("META-INF/container.xml", container_xml.encode())
-            zf.writestr("score.musicxml", xml_str.encode())
+        from vibewhl.core._archive_security import write_deterministic_zip
+
+        write_deterministic_zip(
+            p,
+            [
+                ("META-INF/container.xml", container_xml.encode("utf-8")),
+                ("score.musicxml", xml_str.encode("utf-8")),
+            ],
+        )
     else:
         p.write_text(xml_str, encoding="utf-8")
     return report
@@ -2931,6 +3075,7 @@ def format_abc(
             f"Non-diatonic mode {first_key.mode!r} approximated to diatonic key signature in ABC export.",
         )
 
+    _audit_dropped_score_metadata(score, report, target_format="abc")
     for p_idx, (pname, raw_notes) in enumerate(part_items, start=1):
         if multi_voice:
             safe_name = pname.replace('"', "'")
@@ -3186,6 +3331,8 @@ def format_lilypond(
         source, timeline=timeline, bpm=bpm, key=key, title=title, composer=composer
     )
     report = InterchangeReport(format="lilypond", direction="export")
+    _audit_dropped_score_metadata(score, report, target_format="lilypond")
+    seen_export_issues: set[str] = set()
     lines: list[str] = ['\\version "2.24.0"', ""]
     if score.title or score.composer:
         lines.append("\\header {")
@@ -3198,6 +3345,9 @@ def format_lilypond(
     lines.append("\\score {")
     lines.append("  <<")
     for part_name, notes in score.parts.items():
+        _audit_unsupported_note_fields(
+            notes, report, seen_export_issues, target_format="lilypond"
+        )
         tokens: list[str] = [
             f"\\tempo 4 = {round(score.bpm)}",
             f"\\time {int(score.beats_per_bar)}/4",
@@ -3980,6 +4130,8 @@ def format_musescore(
         composer=composer,
     )
     report = InterchangeReport(format="mscx", direction="export")
+    _audit_dropped_score_metadata(score, report, target_format="musescore")
+    seen_export_issues: set[str] = set()
 
     root = ET.Element("museScore", {"version": "4.00"})
     score_el = ET.SubElement(root, "Score")
@@ -4071,6 +4223,9 @@ def format_musescore(
 
     # Emit <Staff> content
     for idx, (pname, pnotes) in enumerate(part_items, start=1):
+        _audit_unsupported_note_fields(
+            pnotes, report, seen_export_issues, target_format="musescore"
+        )
         staff_el = ET.SubElement(score_el, "Staff", {"id": str(idx)})
         sorted_notes = sorted(pnotes, key=lambda n: (float(n.start_beat), int(n.pitch)))
         emitted_notes = 0
@@ -4271,9 +4426,15 @@ def export_musescore(
         "  </rootfiles>\n"
         "</container>\n"
     )
-    with zipfile.ZipFile(p, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("META-INF/container.xml", container_xml.encode("utf-8"))
-        zf.writestr(inner_name, xml_text.encode("utf-8"))
+    from vibewhl.core._archive_security import write_deterministic_zip
+
+    write_deterministic_zip(
+        p,
+        [
+            ("META-INF/container.xml", container_xml.encode("utf-8")),
+            (inner_name, xml_text.encode("utf-8")),
+        ],
+    )
     return report
 
 

@@ -19,6 +19,7 @@ from vibewhl.core.errors import (
     AssetNotFoundError,
     ParameterValidationError,
     TypeValidationError,
+    validate_finite_float,
 )
 from vibewhl.core.timeline import CCEvent, NoteEvent
 from vibewhl.theory.harmony import note_to_midi
@@ -81,64 +82,120 @@ class ArticulationRule:
     transpose: int = 0
 
     def __post_init__(self) -> None:
-        if not self.name or not str(self.name).strip():
+        if not isinstance(self.name, str) or not self.name.strip():
             raise ParameterValidationError(
                 "ArticulationRule.name must be a non-empty string",
                 parameter="name",
                 value=self.name,
+                hint="Provide a non-empty articulation name such as 'staccato' or 'legato'.",
             )
-        if self.keyswitch is not None and not (0 <= int(self.keyswitch) <= 127):
-            raise ParameterValidationError(
-                f"ArticulationRule.keyswitch must be in 0..127, got {self.keyswitch}",
-                parameter="keyswitch",
-                value=self.keyswitch,
-                valid_range="0..127",
+        if self.keyswitch is not None:
+            if isinstance(self.keyswitch, bool) or not isinstance(self.keyswitch, int):
+                raise TypeValidationError(
+                    f"ArticulationRule.keyswitch must be an int or None, got {type(self.keyswitch).__name__}",
+                    parameter="keyswitch",
+                    expected_type="int | None",
+                    actual_type=type(self.keyswitch).__name__,
+                )
+            if not (0 <= self.keyswitch <= 127):
+                raise ParameterValidationError(
+                    f"ArticulationRule.keyswitch must be in 0..127, got {self.keyswitch}",
+                    parameter="keyswitch",
+                    value=self.keyswitch,
+                    valid_range="0..127",
+                )
+        if isinstance(self.keyswitch_velocity, bool) or not isinstance(
+            self.keyswitch_velocity, int
+        ):
+            raise TypeValidationError(
+                f"ArticulationRule.keyswitch_velocity must be an int, got {type(self.keyswitch_velocity).__name__}",
+                parameter="keyswitch_velocity",
+                expected_type="int",
+                actual_type=type(self.keyswitch_velocity).__name__,
             )
-        if not (1 <= int(self.keyswitch_velocity) <= 127):
+        if not (1 <= self.keyswitch_velocity <= 127):
             raise ParameterValidationError(
                 f"ArticulationRule.keyswitch_velocity must be in 1..127, got {self.keyswitch_velocity}",
                 parameter="keyswitch_velocity",
                 value=self.keyswitch_velocity,
                 valid_range="1..127",
             )
-        if float(self.keyswitch_lead_beats) < 0.0:
-            raise ParameterValidationError(
-                f"ArticulationRule.keyswitch_lead_beats must be >= 0, got {self.keyswitch_lead_beats}",
-                parameter="keyswitch_lead_beats",
-                value=self.keyswitch_lead_beats,
-            )
-        if float(self.keyswitch_duration_beats) <= 0.0:
-            raise ParameterValidationError(
-                f"ArticulationRule.keyswitch_duration_beats must be > 0, got {self.keyswitch_duration_beats}",
-                parameter="keyswitch_duration_beats",
-                value=self.keyswitch_duration_beats,
+        lead = validate_finite_float(
+            "keyswitch_lead_beats", self.keyswitch_lead_beats, min_value=0.0
+        )
+        dur = validate_finite_float(
+            "keyswitch_duration_beats",
+            self.keyswitch_duration_beats,
+            strictly_positive=True,
+        )
+        object.__setattr__(self, "keyswitch_lead_beats", lead)
+        object.__setattr__(self, "keyswitch_duration_beats", dur)
+        if not isinstance(self.cc, Mapping):
+            raise TypeValidationError(
+                f"ArticulationRule.cc must be a mapping of int -> int, got {type(self.cc).__name__}",
+                parameter="cc",
+                expected_type="Mapping[int, int]",
+                actual_type=type(self.cc).__name__,
             )
         for cc_num, cc_val in self.cc.items():
-            if not (0 <= int(cc_num) <= 127) or not (0 <= int(cc_val) <= 127):
+            if (
+                isinstance(cc_num, bool)
+                or not isinstance(cc_num, int)
+                or isinstance(cc_val, bool)
+                or not isinstance(cc_val, int)
+            ):
+                raise TypeValidationError(
+                    f"ArticulationRule.cc entries must be int -> int, got ({cc_num!r}: {cc_val!r})",
+                    parameter="cc",
+                    expected_type="int",
+                    actual_type=f"({type(cc_num).__name__}, {type(cc_val).__name__})",
+                )
+            if not (0 <= cc_num <= 127) or not (0 <= cc_val <= 127):
                 raise ParameterValidationError(
                     f"ArticulationRule.cc entries must be in 0..127, got ({cc_num}: {cc_val})",
                     parameter="cc",
                     value=(cc_num, cc_val),
+                    valid_range="0..127",
                 )
-        if self.channel is not None and not (0 <= int(self.channel) <= 15):
-            raise ParameterValidationError(
-                f"ArticulationRule.channel must be in 0..15, got {self.channel}",
-                parameter="channel",
-                value=self.channel,
-                valid_range="0..15",
-            )
-        if float(self.velocity_scale) <= 0.0:
-            raise ParameterValidationError(
-                f"ArticulationRule.velocity_scale must be > 0, got {self.velocity_scale}",
-                parameter="velocity_scale",
-                value=self.velocity_scale,
-            )
-        if float(self.duration_scale) <= 0.0:
-            raise ParameterValidationError(
-                f"ArticulationRule.duration_scale must be > 0, got {self.duration_scale}",
-                parameter="duration_scale",
-                value=self.duration_scale,
-            )
+        if self.program is not None:
+            if isinstance(self.program, bool) or not isinstance(self.program, int):
+                raise TypeValidationError(
+                    f"ArticulationRule.program must be an int or None, got {type(self.program).__name__}",
+                    parameter="program",
+                    expected_type="int | None",
+                    actual_type=type(self.program).__name__,
+                )
+            if not (0 <= self.program <= 127):
+                raise ParameterValidationError(
+                    f"ArticulationRule.program must be in 0..127, got {self.program}",
+                    parameter="program",
+                    value=self.program,
+                    valid_range="0..127",
+                    hint="Use a MIDI General MIDI program number between 0 and 127.",
+                )
+        if self.channel is not None:
+            if isinstance(self.channel, bool) or not isinstance(self.channel, int):
+                raise TypeValidationError(
+                    f"ArticulationRule.channel must be an int or None, got {type(self.channel).__name__}",
+                    parameter="channel",
+                    expected_type="int | None",
+                    actual_type=type(self.channel).__name__,
+                )
+            if not (0 <= self.channel <= 15):
+                raise ParameterValidationError(
+                    f"ArticulationRule.channel must be in 0..15, got {self.channel}",
+                    parameter="channel",
+                    value=self.channel,
+                    valid_range="0..15",
+                )
+        vel_scale = validate_finite_float(
+            "velocity_scale", self.velocity_scale, strictly_positive=True
+        )
+        dur_scale = validate_finite_float(
+            "duration_scale", self.duration_scale, strictly_positive=True
+        )
+        object.__setattr__(self, "velocity_scale", vel_scale)
+        object.__setattr__(self, "duration_scale", dur_scale)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this rule to a deterministic JSON-safe dictionary."""

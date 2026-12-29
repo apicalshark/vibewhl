@@ -102,6 +102,7 @@ __all__ = [
     "adaa1_asym_tanh",
     "adaa1_hard_clip",
     "adaa1_sin_fold",
+    "adaa1_spline_fold",
     "adaa1_tanh",
     "adsr_envelope",
     "apply_onset_micro_ramp",
@@ -137,6 +138,7 @@ __all__ = [
     "polyblep_saw_os",
     "polyblep_square_os",
     "prepare_loudness_frames",
+    "process_stft_chunks_f32",
     "rbj_section_coeffs",
     "resample_grain_kaiser_sinc",
     "resample_mono_bandlimited",
@@ -146,7 +148,9 @@ __all__ = [
     "safe_sosfiltfilt",
     "schroeder_allpass_1d",
     "smooth_stft_gain",
+    "smooth_stft_gain_inplace",
     "stft_f32",
+    "stft_peak_mag_f32",
     "stft_stereo_f32",
     "stft_stereo_zp_f32",
     "synth_decaying_modal_bank",
@@ -192,11 +196,17 @@ def normalize_stereo_array(
         if arr.shape[1] == 1:
             mono = arr[:, 0]
             return np.vstack([mono, mono])
-        raise ValueError(
-            f"Expected mono or stereo 2-D audio array, got shape {arr.shape}"
+        raise ParameterValidationError(
+            f"Expected mono or stereo 2-D audio array, got shape {arr.shape}",
+            parameter="audio",
+            value=arr.shape,
+            hint="Pass a 1-D mono or 2-D stereo audio array of shape (2, N) or (N, 2).",
         )
-    raise ValueError(
-        f"Expected 1-D or 2-D audio array, got {arr.ndim}-D array with shape {arr.shape}"
+    raise ParameterValidationError(
+        f"Expected 1-D or 2-D audio array, got {arr.ndim}-D array with shape {arr.shape}",
+        parameter="audio",
+        value=arr.shape,
+        hint="Pass a 1-D mono or 2-D stereo audio array.",
     )
 
 
@@ -643,18 +653,31 @@ def time_stretch(
         mode = "complex"
 
     if mode not in VALID_WARP_MODES:
-        raise ValueError(f"mode must be one of {VALID_WARP_MODES}, got {mode!r}")
+        raise ParameterValidationError(
+            f"mode must be one of {VALID_WARP_MODES}, got {mode!r}",
+            parameter="mode",
+            value=mode,
+            hint=f"Choose a valid warp mode from: {', '.join(VALID_WARP_MODES)}.",
+        )
 
     if isinstance(rate, np.ndarray):
         rate_arr = np.asarray(rate, dtype=np.float64)
         if rate_arr.ndim != 1 or rate_arr.shape[0] != buf.num_samples:
-            raise ValueError(
-                f"rate array must be 1-D with length {buf.num_samples}, got shape {rate_arr.shape}"
+            raise ParameterValidationError(
+                f"rate array must be 1-D with length {buf.num_samples}, got shape {rate_arr.shape}",
+                parameter="rate",
+                value=rate_arr.shape,
+                hint="Provide a 1-D rate curve matching buf.num_samples.",
             )
         if buf.num_samples == 0:
             return AudioBuffer(buf.data.copy())
         if not np.all(np.isfinite(rate_arr)) or np.any(rate_arr <= 0.0):
-            raise ValueError("rate array values must be finite and > 0")
+            raise ParameterValidationError(
+                "rate array values must be finite and > 0",
+                parameter="rate",
+                valid_range="> 0 (finite)",
+                hint="Ensure every sample in the rate curve is finite and strictly positive.",
+            )
         if bool(np.all(np.abs(rate_arr - 1.0) < 1e-4)):
             return AudioBuffer(buf.data.copy())
         stretch_arg: float | np.ndarray = (
@@ -663,9 +686,22 @@ def time_stretch(
             else rate_arr
         )
     else:
+        if isinstance(rate, bool):
+            raise ParameterValidationError(
+                f"rate must be a finite number > 0, got bool {rate!r}",
+                parameter="rate",
+                value=rate,
+                valid_range="> 0 (finite)",
+            )
         scalar_rate = float(rate)
         if not math.isfinite(scalar_rate) or scalar_rate <= 0.0:
-            raise ValueError(f"rate must be > 0, got {rate}")
+            raise ParameterValidationError(
+                f"rate must be > 0, got {rate}",
+                parameter="rate",
+                value=rate,
+                valid_range="> 0 (finite)",
+                hint="Pass a finite positive stretch rate (e.g., 0.5 for half-speed, 2.0 for double-speed).",
+            )
         if buf.num_samples == 0 or abs(scalar_rate - 1.0) < 1e-4:
             return AudioBuffer(buf.data.copy())
         stretch_arg = scalar_rate
@@ -706,13 +742,19 @@ _DEFAULT_MAX_PAD_SAMPLES: int = 1024
 def validate_oversample(oversample: int) -> int:
     """Validate that `oversample` is one of the supported integer factors (1, 2, 4, 8)."""
     if type(oversample) is bool or not np.issubdtype(type(oversample), np.integer):
-        raise ValueError(
-            f"oversample must be one of {VALID_OVERSAMPLE_FACTORS}, got {oversample!r}"
+        raise ParameterValidationError(
+            f"oversample must be one of {VALID_OVERSAMPLE_FACTORS}, got {oversample!r}",
+            parameter="oversample",
+            value=oversample,
+            hint=f"Pass one of the supported integer oversample factors: {VALID_OVERSAMPLE_FACTORS}.",
         )
     factor = int(oversample)
     if factor not in VALID_OVERSAMPLE_FACTORS:
-        raise ValueError(
-            f"oversample must be one of {VALID_OVERSAMPLE_FACTORS}, got {oversample!r}"
+        raise ParameterValidationError(
+            f"oversample must be one of {VALID_OVERSAMPLE_FACTORS}, got {oversample!r}",
+            parameter="oversample",
+            value=oversample,
+            hint=f"Pass one of the supported integer oversample factors: {VALID_OVERSAMPLE_FACTORS}.",
         )
     return factor
 
@@ -768,7 +810,12 @@ def oversampled_process(
     factor = validate_oversample(oversample)
     arr = np.asarray(x, dtype=np.float32)
     if arr.ndim != 2:
-        raise ValueError(f"Expected 2D (channels, frames) array, got shape {arr.shape}")
+        raise ParameterValidationError(
+            f"Expected 2D (channels, frames) array, got shape {arr.shape}",
+            parameter="x",
+            value=arr.shape,
+            hint="Pass a 2-D audio array of shape (channels, frames).",
+        )
     channels, n = arr.shape
     if arr.size == 0:
         return np.empty_like(arr, dtype=np.float32)
@@ -1855,6 +1902,194 @@ def istft_stereo_zp_f32(
     )
 
 
+def stft_peak_mag_f32(
+    x: np.ndarray,
+    n_fft: int = 1024,
+    hop: int = 256,
+    *,
+    chunk_frames: int = 256,
+    zero_pad: int = 1,
+    scipy_scaling: bool = False,
+    clamp_fft: bool = True,
+) -> float:
+    """Compute global peak STFT magnitude in bounded float32/complex64 chunks."""
+    from scipy import fft as sp_fft
+
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr[np.newaxis, :]
+    elif arr.ndim != 2:
+        raise ParameterValidationError(
+            f"stft_peak_mag_f32 expects a 1-D or 2-D (C, N) array, got {arr.ndim}-D"
+        )
+    n_ch, n = arr.shape
+    if n == 0:
+        return 0.0
+    if clamp_fft:
+        fft = min(int(n_fft), max(64, 1 << int(math.log2(max(64, n)))))
+        h = min(int(hop), max(16, fft // 4))
+    else:
+        fft = max(2, int(n_fft))
+        h = max(1, min(int(hop), fft))
+    zp = max(1, int(zero_pad))
+    nfft = fft * zp
+    pad = fft // 2
+    padded = np.pad(arr, ((0, 0), (pad, pad)))
+    if scipy_scaling:
+        n_frames = max(1, 1 + (padded.shape[1] - fft + h - 1) // h)
+    else:
+        n_frames = max(1, 1 + (padded.shape[1] - fft) // h)
+    need = (n_frames - 1) * h + fft
+    if padded.shape[1] < need:
+        padded = np.pad(padded, ((0, 0), (0, need - padded.shape[1])))
+    win = _hann_window_f32(fft, periodic=scipy_scaling)
+    if scipy_scaling:
+        win_sum = float(np.sum(win, dtype=np.float64))
+        if win_sum > 0.0:
+            win = (win * np.float32(1.0 / win_sum)).astype(np.float32)
+    frames_view = np.lib.stride_tricks.sliding_window_view(padded, fft, axis=1)[
+        :, ::h, :
+    ]
+    step = max(1, int(chunk_frames))
+    win_buf = np.empty((n_ch, min(step, n_frames), fft), dtype=np.float32)
+    peak = 0.0
+    for start in range(0, n_frames, step):
+        end = min(start + step, n_frames)
+        m_chunk = end - start
+        buf_slice = win_buf[:, :m_chunk, :]
+        np.multiply(frames_view[:, start:end, :], win, out=buf_slice)
+        spec_chunk = sp_fft.rfft(buf_slice, n=nfft, axis=-1, overwrite_x=True)
+        c_max = float(np.max(np.abs(spec_chunk)))
+        peak = max(peak, c_max)
+    return peak
+
+
+def process_stft_chunks_f32(
+    x: np.ndarray,
+    chunk_fn: Callable[[np.ndarray, int, int, int, int], np.ndarray],
+    n_fft: int = 1024,
+    hop: int = 256,
+    *,
+    chunk_frames: int = 256,
+    zero_pad: int = 1,
+    scipy_scaling: bool = False,
+    clamp_fft: bool = True,
+    clamp_hop: bool = True,
+) -> np.ndarray:
+    """Streaming bounded-memory float32/complex64 STFT -> ``chunk_fn`` -> COLA ISTFT.
+
+    Processes ``chunk_frames`` frames at a time while maintaining continuous overlap-add
+    framing and COLA normalization across the full signal, eliminating block-boundary
+    seams and keeping peak spectral memory bounded regardless of buffer duration.
+
+    ``chunk_fn(spec_chunk, start_frame, n_frames, fft, hop)`` receives a contiguous
+    ``(C, m_chunk, n_bins)`` ``complex64`` slice and may mutate and return it in place.
+    """
+    from scipy import fft as sp_fft
+
+    arr = np.asarray(x, dtype=np.float32)
+    was_1d = arr.ndim == 1
+    if was_1d:
+        arr = arr[np.newaxis, :]
+    elif arr.ndim != 2:
+        raise ParameterValidationError(
+            f"process_stft_chunks_f32 expects a 1-D or 2-D (C, N) array, got {arr.ndim}-D"
+        )
+    n_ch, n = arr.shape
+    if n == 0:
+        return np.zeros((0,) if was_1d else (n_ch, 0), dtype=np.float32)
+    if clamp_fft:
+        fft = min(int(n_fft), max(64, 1 << int(math.log2(max(64, n)))))
+    else:
+        fft = max(2, int(n_fft))
+    if clamp_hop:
+        h = min(int(hop), max(16, fft // 4))
+    else:
+        h = max(1, min(int(hop), fft))
+    zp = max(1, int(zero_pad))
+    nfft = fft * zp
+    pad = fft // 2
+    padded = np.pad(arr, ((0, 0), (pad, pad)))
+    if scipy_scaling:
+        n_frames = max(1, 1 + (padded.shape[1] - fft + h - 1) // h)
+    else:
+        n_frames = max(1, 1 + (padded.shape[1] - fft) // h)
+    total = (n_frames - 1) * h + fft
+    if padded.shape[1] < total:
+        padded = np.pad(padded, ((0, 0), (0, total - padded.shape[1])))
+
+    win = _hann_window_f32(fft, periodic=scipy_scaling)
+    win2 = win * win
+    if scipy_scaling:
+        win_sum = float(np.sum(win, dtype=np.float64))
+        if win_sum > 0.0:
+            an_win = (win * np.float32(1.0 / win_sum)).astype(np.float32)
+            synth_win = (win * np.float32(win_sum)).astype(np.float32)
+        else:
+            an_win = win
+            synth_win = win
+    else:
+        an_win = win
+        synth_win = win
+
+    out = np.zeros((n_ch, total), dtype=np.float32)
+    norm = np.zeros(total, dtype=np.float32)
+    frames_view = np.lib.stride_tricks.sliding_window_view(padded, fft, axis=1)[
+        :, ::h, :
+    ]
+    step = max(1, int(chunk_frames))
+    win_buf = np.empty((n_ch, min(step, n_frames), fft), dtype=np.float32)
+
+    even_phases = fft % h == 0
+    if even_phases:
+        n_phases = fft // h
+        for p in range(n_phases):
+            cnt = (n_frames - p + n_phases - 1) // n_phases
+            if cnt > 0:
+                s0 = p * h
+                norm_view = norm[s0 : s0 + cnt * fft].reshape(cnt, fft)
+                norm_view += win2
+
+    for start in range(0, n_frames, step):
+        end = min(start + step, n_frames)
+        m_chunk = end - start
+        buf_slice = win_buf[:, :m_chunk, :]
+        np.multiply(frames_view[:, start:end, :], an_win, out=buf_slice)
+        spec_chunk = np.asarray(
+            sp_fft.rfft(buf_slice, n=nfft, axis=-1, overwrite_x=True),
+            dtype=np.complex64,
+        )
+        spec_out = np.asarray(
+            chunk_fn(spec_chunk, start, n_frames, fft, h),
+            dtype=np.complex64,
+        )
+        frames = sp_fft.irfft(spec_out, n=nfft, axis=-1, overwrite_x=True)[:, :, :fft]
+        frames *= synth_win
+        if even_phases:
+            n_phases = fft // h
+            for p in range(min(n_phases, m_chunk)):
+                sub = frames[:, p::n_phases, :]
+                cnt = sub.shape[1]
+                s0 = (start + p) * h
+                out_view = out[:, s0 : s0 + cnt * fft].reshape(n_ch, cnt, fft)
+                out_view += sub
+        else:
+            for j in range(m_chunk):
+                s = (start + j) * h
+                out[:, s : s + fft] += frames[:, j, :]
+                norm[s : s + fft] += win2
+
+    del frames_view, padded, win_buf
+    np.maximum(norm, np.float32(1e-8), out=norm)
+    out /= norm[np.newaxis, :]
+    del norm
+    cropped = out[:, pad : pad + n]
+    if cropped.shape[1] < n:
+        cropped = np.pad(cropped, ((0, 0), (0, n - cropped.shape[1])))
+    res = np.ascontiguousarray(cropped, dtype=np.float32)
+    return res[0] if was_1d else res
+
+
 def cepstral_lifter_f32(
     log_mag: np.ndarray,
     lifter: np.ndarray,
@@ -1980,6 +2215,81 @@ def _smooth_stft_gain_axis0_f32_kernel(
             else:
                 out[t, b] = a_att_f * prev + b_att_f * curr
     return out
+
+
+def _smooth_stft_gain_axis0_stateful_f32_kernel(
+    arr: np.ndarray,
+    state: np.ndarray,
+    initialized: bool,
+    a_att: float,
+    a_rel: float,
+) -> None:
+    """In-place contiguous float32 asymmetric 1-pole smoother along axis 0 with state carry."""
+    n_frames = arr.shape[0]
+    n_bins = arr.shape[1]
+    if n_frames == 0:
+        return
+    a_att_f = np.float32(a_att)
+    b_att_f = np.float32(1.0 - a_att)
+    a_rel_f = np.float32(a_rel)
+    b_rel_f = np.float32(1.0 - a_rel)
+    start_t = 0
+    if not initialized:
+        for b in range(n_bins):
+            state[b] = arr[0, b]
+        start_t = 1
+    for t in range(start_t, n_frames):
+        for b in range(n_bins):
+            prev = state[b]
+            curr = arr[t, b]
+            if curr > prev:
+                val = a_rel_f * prev + b_rel_f * curr
+            else:
+                val = a_att_f * prev + b_att_f * curr
+            arr[t, b] = val
+            state[b] = val
+
+
+def smooth_stft_gain_inplace(
+    gain: np.ndarray,
+    state: np.ndarray | None,
+    *,
+    attack_ms: float = 5.0,
+    release_ms: float = 40.0,
+    hop: int = 256,
+    sample_rate: int = SAMPLE_RATE,
+) -> tuple[np.ndarray, np.ndarray]:
+    """In-place stateful per-bin asymmetric temporal attack/release smoother across chunks.
+
+    Mutates ``gain`` (2-D ``(n_frames, n_bins)`` or 3-D ``(C, n_frames, n_bins)`` float32)
+    in place and returns ``(gain, next_state)`` where ``next_state`` has shape ``(n_bins,)``
+    or ``(C, n_bins)`` for seamless state carry across STFT chunks.
+    """
+    arr = np.ascontiguousarray(gain, dtype=np.float32)
+    if arr.ndim not in (2, 3):
+        raise ParameterValidationError(
+            f"smooth_stft_gain_inplace expects 2-D or 3-D array, got {arr.ndim}-D"
+        )
+    initialized = state is not None
+    if state is None:
+        state_arr = np.zeros(
+            (arr.shape[-1],) if arr.ndim == 2 else (arr.shape[0], arr.shape[-1]),
+            dtype=np.float32,
+        )
+    else:
+        state_arr = np.ascontiguousarray(state, dtype=np.float32)
+    if arr.shape[-2] == 0:
+        return arr, state_arr
+    frame_sr = float(sample_rate) / float(max(1, int(hop)))
+    a_att = math.exp(-1.0 / max(1e-3, (max(0.0, float(attack_ms)) * 0.001) * frame_sr))
+    a_rel = math.exp(-1.0 / max(1e-3, (max(0.0, float(release_ms)) * 0.001) * frame_sr))
+    kernel = _get_jit_kernel(_smooth_stft_gain_axis0_stateful_f32_kernel)
+    if arr.ndim == 2:
+        kernel(arr, state_arr, initialized, a_att, a_rel)
+        return arr, state_arr
+    for ch in range(arr.shape[0]):
+        kernel(arr[ch], state_arr[ch], initialized, a_att, a_rel)
+    return arr, state_arr
 
 
 def smooth_stft_gain(
@@ -2908,6 +3218,213 @@ def oversampled_saturate(
 _ADAA1_DELTA_EPS: float = 1e-5
 _LN2: float = math.log(2.0)
 
+_ADAA1_KIND_HARD_CLIP: int = 0
+_ADAA1_KIND_TANH: int = 1
+_ADAA1_KIND_ASYM_TANH: int = 2
+_ADAA1_KIND_SIN_FOLD: int = 3
+_ADAA1_KIND_ABS: int = 4
+_ADAA1_KIND_SPLINE_FOLD: int = 5
+
+
+def _adaa1_builtin_2d_kernel(
+    x: np.ndarray,
+    out: np.ndarray,
+    prev_x: np.ndarray,
+    kind: int,
+    p1: float,
+    p2: float,
+    eps: float,
+    axis0: bool,
+) -> None:
+    """Fused single-pass ADAA1 kernel operating directly on float32 arrays with float64 registers."""
+    ln2 = 0.6931471805599453
+    if axis0:
+        n_time = x.shape[0]
+        n_ch = x.shape[1]
+    else:
+        n_ch = x.shape[0]
+        n_time = x.shape[1]
+
+    for c in range(n_ch):
+        px = float(prev_x[c])
+        # Compute initial antiderivative F1(px)
+        if kind == 0:  # hard_clip: p1=lim, p2=0.5*lim^2
+            ap = abs(px)
+            pf1 = 0.5 * px * px if ap <= p1 else p1 * ap - p2
+        elif kind == 1:  # tanh
+            ap = abs(px)
+            pf1 = ap + math.log1p(math.exp(-2.0 * ap)) - ln2
+        elif kind == 2:  # asym_tanh: p1=pg, p2=ng
+            if px >= 0.0:
+                u = px * p1
+                au = abs(u)
+                pf1 = (au + math.log1p(math.exp(-2.0 * au)) - ln2) / p1
+            else:
+                u = px * p2
+                au = abs(u)
+                pf1 = (au + math.log1p(math.exp(-2.0 * au)) - ln2) / p2
+        elif kind == 3:  # sin_fold
+            pf1 = -math.cos(px)
+        elif kind == 4:  # abs
+            pf1 = 0.5 * px * abs(px)
+        else:  # spline_fold (period-4 triangle + cubic polynomial)
+            r = (px + 1.0) - 4.0 * math.floor((px + 1.0) * 0.25) - 1.0
+            if r <= 1.0:
+                t2 = r * r
+                pf1 = 0.75 * t2 - 0.125 * t2 * t2
+            else:
+                tr = 2.0 - r
+                t2 = tr * tr
+                pf1 = 1.25 - (0.75 * t2 - 0.125 * t2 * t2)
+
+        for i in range(n_time):
+            xi = float(x[i, c]) if axis0 else float(x[c, i])
+            if kind == 0:
+                ax_v = abs(xi)
+                f1 = 0.5 * xi * xi if ax_v <= p1 else p1 * ax_v - p2
+            elif kind == 1:
+                ax_v = abs(xi)
+                f1 = ax_v + math.log1p(math.exp(-2.0 * ax_v)) - ln2
+            elif kind == 2:
+                if xi >= 0.0:
+                    u = xi * p1
+                    au = abs(u)
+                    f1 = (au + math.log1p(math.exp(-2.0 * au)) - ln2) / p1
+                else:
+                    u = xi * p2
+                    au = abs(u)
+                    f1 = (au + math.log1p(math.exp(-2.0 * au)) - ln2) / p2
+            elif kind == 3:
+                f1 = -math.cos(xi)
+            elif kind == 4:
+                f1 = 0.5 * xi * abs(xi)
+            else:
+                r = (xi + 1.0) - 4.0 * math.floor((xi + 1.0) * 0.25) - 1.0
+                if r <= 1.0:
+                    t2 = r * r
+                    f1 = 0.75 * t2 - 0.125 * t2 * t2
+                else:
+                    tr = 2.0 - r
+                    t2 = tr * tr
+                    f1 = 1.25 - (0.75 * t2 - 0.125 * t2 * t2)
+
+            dx = xi - px
+            if abs(dx) <= eps:
+                mid = 0.5 * (xi + px)
+                if kind == 0:
+                    if mid > p1:
+                        y_val = p1
+                    elif mid < -p1:
+                        y_val = -p1
+                    else:
+                        y_val = mid
+                elif kind == 1:
+                    y_val = math.tanh(mid)
+                elif kind == 2:
+                    y_val = math.tanh(mid * p1) if mid >= 0.0 else math.tanh(mid * p2)
+                elif kind == 3:
+                    y_val = math.sin(mid)
+                elif kind == 4:
+                    y_val = abs(mid)
+                else:
+                    rm = (mid + 1.0) - 4.0 * math.floor((mid + 1.0) * 0.25) - 1.0
+                    tm = rm if rm <= 1.0 else (2.0 - rm)
+                    y_val = 1.5 * tm - 0.5 * tm * tm * tm
+            else:
+                y_val = (f1 - pf1) / dx
+
+            if axis0:
+                out[i, c] = y_val
+            else:
+                out[c, i] = y_val
+            px = xi
+            pf1 = f1
+
+        prev_x[c] = px
+
+
+def _adaa1_builtin_dispatch(
+    x: np.ndarray,
+    kind: int,
+    p1: float,
+    p2: float,
+    *,
+    axis: int = -1,
+    x_prev: np.ndarray | None = None,
+    eps: float = _ADAA1_DELTA_EPS,
+    return_state: bool = False,
+) -> Any:
+    """Dispatch built-in ADAA1 nonlinearities through the fused Numba single-pass kernel."""
+    raw = np.asarray(x)
+    if raw.size == 0:
+        empty = np.empty_like(raw, dtype=np.float32)
+        return (empty, x_prev) if return_state else empty
+    ax = axis % raw.ndim
+    n = raw.shape[ax]
+    if n == 0:
+        empty = np.empty_like(raw, dtype=np.float32)
+        return (empty, x_prev) if return_state else empty
+
+    if raw.ndim == 1:
+        x_in = np.ascontiguousarray(raw, dtype=np.float32).reshape(n, 1)
+        out_2d = np.empty((n, 1), dtype=np.float32)
+        if x_prev is not None:
+            px_arr = np.array(
+                [float(np.asarray(x_prev).reshape(-1)[0])], dtype=np.float64
+            )
+        else:
+            px_arr = np.array([float(x_in[0, 0])], dtype=np.float64)
+        kernel = _get_jit_kernel(_adaa1_builtin_2d_kernel)
+        kernel(x_in, out_2d, px_arr, kind, p1, p2, float(eps), True)
+        y = out_2d.reshape(n)
+        if return_state:
+            return y, np.float64(px_arr[0])
+        return y
+
+    if raw.ndim == 2:
+        axis0 = ax == 0
+        x_in = np.ascontiguousarray(raw, dtype=np.float32)
+        out_2d = np.empty_like(x_in, dtype=np.float32)
+        n_ch = x_in.shape[1] if axis0 else x_in.shape[0]
+        if x_prev is not None:
+            px_arr = np.broadcast_to(
+                np.asarray(x_prev, dtype=np.float64), (n_ch,)
+            ).copy()
+        else:
+            px_arr = (
+                x_in[0, :].astype(np.float64, copy=True)
+                if axis0
+                else x_in[:, 0].astype(np.float64, copy=True)
+            )
+        kernel = _get_jit_kernel(_adaa1_builtin_2d_kernel)
+        kernel(x_in, out_2d, px_arr, kind, p1, p2, float(eps), axis0)
+        if return_state:
+            return out_2d, px_arr
+        return out_2d
+
+    # General N-D fallback: move time axis to 0 and flatten trailing channels
+    x_view = np.moveaxis(raw, ax, 0)
+    orig_trail = x_view.shape[1:]
+    n_ch = int(np.prod(orig_trail))
+    x_in = np.ascontiguousarray(x_view, dtype=np.float32).reshape(n, n_ch)
+    out_2d = np.empty((n, n_ch), dtype=np.float32)
+    if x_prev is not None:
+        px_arr = (
+            np.broadcast_to(np.asarray(x_prev, dtype=np.float64), orig_trail)
+            .reshape(n_ch)
+            .copy()
+        )
+    else:
+        px_arr = x_in[0, :].astype(np.float64, copy=True)
+    kernel = _get_jit_kernel(_adaa1_builtin_2d_kernel)
+    kernel(x_in, out_2d, px_arr, kind, p1, p2, float(eps), True)
+    y = np.ascontiguousarray(
+        np.moveaxis(out_2d.reshape(x_view.shape), 0, ax), dtype=np.float32
+    )
+    if return_state:
+        return y, px_arr.reshape(orig_trail)
+    return y
+
 
 def _adaa1_eval(
     x: np.ndarray,
@@ -2921,9 +3438,10 @@ def _adaa1_eval(
 ) -> Any:
     """Evaluate 1st-order Antiderivative Anti-Aliasing (ADAA1) along ``axis``.
 
-    Processes in bounded time chunks, computes ``f1_fn`` once per sample (reusing
-    the shifted slice), and evaluates the fallback ``f_fn`` only on masked near-zero
-    delta samples while preserving float64 antiderivative difference accuracy.
+    Processes in bounded time chunks with reusable scratch buffers, computes
+    ``f1_fn`` once per sample, and evaluates the fallback ``f_fn`` only on
+    masked near-zero delta samples while preserving float64 antiderivative
+    difference accuracy.
     """
     raw = np.asarray(x)
     if raw.size == 0:
@@ -2939,7 +3457,7 @@ def _adaa1_eval(
     x_view = np.moveaxis(raw, ax, 0)
     out_t = np.empty(x_view.shape, dtype=np.float32)
 
-    chunk_sz = 65536
+    chunk_sz = min(65536, n)
     if x_prev is not None:
         prev_x = np.asarray(x_prev, dtype=np.float64)
         prev_f1 = np.asarray(f1_fn(prev_x), dtype=np.float64)
@@ -2947,35 +3465,36 @@ def _adaa1_eval(
         prev_x = np.asarray(x_view[0], dtype=np.float64)
         prev_f1 = np.asarray(f1_fn(prev_x), dtype=np.float64)
 
+    # Pre-allocate reusable chunk scratch buffers to avoid per-chunk allocations.
+    buf_shape = (chunk_sz, *x_view.shape[1:])
+    dx_buf = np.empty(buf_shape, dtype=np.float64)
+    df1_buf = np.empty(buf_shape, dtype=np.float64)
+
     for c0 in range(0, n, chunk_sz):
         c1 = min(n, c0 + chunk_sz)
         m = c1 - c0
         xc = np.asarray(x_view[c0:c1], dtype=np.float64)
         f1_c = np.asarray(f1_fn(xc), dtype=np.float64)
 
-        dx = np.empty_like(xc)
-        df1 = np.empty_like(f1_c)
+        dx = dx_buf[:m]
+        df1 = df1_buf[:m]
         dx[0] = xc[0] - prev_x
         df1[0] = f1_c[0] - prev_f1
         if m > 1:
-            dx[1:] = xc[1:] - xc[:-1]
-            df1[1:] = f1_c[1:] - f1_c[:-1]
+            np.subtract(xc[1:], xc[:-1], out=dx[1:])
+            np.subtract(f1_c[1:], f1_c[:-1], out=df1[1:])
 
         small = np.abs(dx) <= eps
         if np.any(small):
+            # 0.5 * (xc + x_prev) == xc - 0.5 * dx (zero xp_s buffer allocation)
+            mid_small = xc[small] - 0.5 * dx[small]
             dx[small] = 1.0
-            y_c = df1 / dx
-            # Build midpoint only for masked near-zero-delta samples
-            xp_s = np.empty_like(xc)
-            xp_s[0] = prev_x
-            if m > 1:
-                xp_s[1:] = xc[:-1]
-            mid_small = 0.5 * (xc[small] + xp_s[small])
-            y_c[small] = f_fn(mid_small)
+            np.divide(df1, dx, out=df1)
+            df1[small] = f_fn(mid_small)
         else:
-            y_c = df1 / dx
+            np.divide(df1, dx, out=df1)
 
-        out_t[c0:c1] = y_c.astype(np.float32, copy=False)
+        out_t[c0:c1] = df1
         prev_x = xc[-1].copy()
         prev_f1 = f1_c[-1].copy()
 
@@ -3002,15 +3521,15 @@ def adaa1_hard_clip(
     """First-order ADAA symmetric hard clipper ``clip(x, -limit, limit)``."""
     lim = max(1e-6, float(limit))
     half_lim2 = 0.5 * lim * lim
-
-    def _f(u: np.ndarray) -> np.ndarray:
-        return np.clip(u, -lim, lim)
-
-    def _f1(u: np.ndarray) -> np.ndarray:
-        au = np.abs(u)
-        return np.where(au <= lim, 0.5 * u * u, lim * au - half_lim2)
-
-    return _adaa1_eval(x, _f, _f1, axis=axis, x_prev=x_prev, return_state=return_state)
+    return _adaa1_builtin_dispatch(
+        x,
+        _ADAA1_KIND_HARD_CLIP,
+        lim,
+        half_lim2,
+        axis=axis,
+        x_prev=x_prev,
+        return_state=return_state,
+    )
 
 
 def adaa1_tanh(
@@ -3021,8 +3540,14 @@ def adaa1_tanh(
     return_state: bool = False,
 ) -> Any:
     """First-order ADAA hyperbolic tangent soft clipper ``tanh(x)``."""
-    return _adaa1_eval(
-        x, np.tanh, _f1_log_cosh, axis=axis, x_prev=x_prev, return_state=return_state
+    return _adaa1_builtin_dispatch(
+        x,
+        _ADAA1_KIND_TANH,
+        0.0,
+        0.0,
+        axis=axis,
+        x_prev=x_prev,
+        return_state=return_state,
     )
 
 
@@ -3038,20 +3563,15 @@ def adaa1_asym_tanh(
     """First-order ADAA asymmetric hyperbolic tangent (``tanh(pos_gain*x)`` / ``tanh(neg_gain*x)``)."""
     pg = max(1e-6, float(pos_gain))
     ng = max(1e-6, float(neg_gain))
-    inv_pg = 1.0 / pg
-    inv_ng = 1.0 / ng
-
-    def _f(u: np.ndarray) -> np.ndarray:
-        return np.where(u >= 0.0, np.tanh(u * pg), np.tanh(u * ng))
-
-    def _f1(u: np.ndarray) -> np.ndarray:
-        return np.where(
-            u >= 0.0,
-            _f1_log_cosh(u * pg) * inv_pg,
-            _f1_log_cosh(u * ng) * inv_ng,
-        )
-
-    return _adaa1_eval(x, _f, _f1, axis=axis, x_prev=x_prev, return_state=return_state)
+    return _adaa1_builtin_dispatch(
+        x,
+        _ADAA1_KIND_ASYM_TANH,
+        pg,
+        ng,
+        axis=axis,
+        x_prev=x_prev,
+        return_state=return_state,
+    )
 
 
 def adaa1_sin_fold(
@@ -3062,10 +3582,11 @@ def adaa1_sin_fold(
     return_state: bool = False,
 ) -> Any:
     """First-order ADAA sinusoidal wavefolder ``sin(x)`` (antiderivative ``-cos(x)``)."""
-    return _adaa1_eval(
+    return _adaa1_builtin_dispatch(
         x,
-        np.sin,
-        lambda u: -np.cos(u),
+        _ADAA1_KIND_SIN_FOLD,
+        0.0,
+        0.0,
         axis=axis,
         x_prev=x_prev,
         return_state=return_state,
@@ -3080,10 +3601,34 @@ def adaa1_abs(
     return_state: bool = False,
 ) -> Any:
     """First-order ADAA full-wave rectifier ``|x|`` (antiderivative ``0.5 * x * |x|``)."""
-    return _adaa1_eval(
+    return _adaa1_builtin_dispatch(
         x,
-        np.abs,
-        lambda u: 0.5 * u * np.abs(u),
+        _ADAA1_KIND_ABS,
+        0.0,
+        0.0,
+        axis=axis,
+        x_prev=x_prev,
+        return_state=return_state,
+    )
+
+
+def adaa1_spline_fold(
+    x: np.ndarray,
+    *,
+    axis: int = -1,
+    x_prev: np.ndarray | None = None,
+    return_state: bool = False,
+) -> Any:
+    """First-order ADAA cubic-spline triangle wavefolder ``1.5*tri(x) - 0.5*tri(x)^3``.
+
+    Uses the exact period-4 analytic antiderivative of the unit-amplitude
+    triangle wave composed with the smooth cubic spline ``1.5*t - 0.5*t^3``.
+    """
+    return _adaa1_builtin_dispatch(
+        x,
+        _ADAA1_KIND_SPLINE_FOLD,
+        0.0,
+        0.0,
         axis=axis,
         x_prev=x_prev,
         return_state=return_state,
@@ -4214,3 +4759,307 @@ def convolve_stereo_ir(
     if apply_fade and target_n < full_n:
         out = apply_tail_fade_out(out, sample_rate=sr, fade_ms=fade_ms)
     return out
+
+
+def _supersaw_7voice_f32_kernel(
+    freqs: np.ndarray,
+    phases_a: np.ndarray,
+    phases_b: np.ndarray,
+    pan_l: np.ndarray,
+    pan_r: np.ndarray,
+    morph_b: float,
+    inv_sr: float,
+    n_samples: int,
+) -> np.ndarray:
+    out = np.zeros((2, n_samples), dtype=np.float32)
+    n_v = freqs.shape[0]
+    w_a = 1.0 - morph_b
+    w_b = morph_b
+    for v in range(n_v):
+        f = float(freqs[v])
+        dt_a = f * inv_sr
+        if dt_a < 1e-6:
+            dt_a = 1e-6
+        elif dt_a > 0.49:
+            dt_a = 0.49
+        dt_b = 2.0 * f * inv_sr
+        if dt_b < 1e-6:
+            dt_b = 1e-6
+        elif dt_b > 0.49:
+            dt_b = 0.49
+        inv_dt_a = 1.0 / dt_a
+        inv_dt_b = 1.0 / dt_b
+        pa = float(phases_a[v])
+        pb = float(phases_b[v])
+        gl = float(pan_l[v])
+        gr = float(pan_r[v])
+        for i in range(n_samples):
+            # 2nd-order PolyBLEP saw A
+            blep_a = 0.0
+            if pa < dt_a:
+                x = pa * inv_dt_a
+                blep_a = x + x - x * x - 1.0
+            elif pa > 1.0 - dt_a:
+                x = (pa - 1.0) * inv_dt_a
+                blep_a = x * x + x + x + 1.0
+            saw_a = (2.0 * pa - 1.0) - blep_a
+
+            # 2nd-order PolyBLEP saw B (octave up)
+            blep_b = 0.0
+            if pb < dt_b:
+                x = pb * inv_dt_b
+                blep_b = x + x - x * x - 1.0
+            elif pb > 1.0 - dt_b:
+                x = (pb - 1.0) * inv_dt_b
+                blep_b = x * x + x + x + 1.0
+            saw_b = (2.0 * pb - 1.0) - blep_b
+
+            s = w_a * saw_a + w_b * saw_b
+            out[0, i] += np.float32(s * gl)
+            out[1, i] += np.float32(s * gr)
+
+            pa += dt_a
+            if pa >= 1.0:
+                pa -= math.floor(pa)
+            pb += dt_b
+            if pb >= 1.0:
+                pb -= math.floor(pb)
+    return out
+
+
+def supersaw_7voice_f32(
+    freq_hz: float,
+    detune_cents: float,
+    morph_ab: float,
+    stereo_spread: float,
+    n_samples: int,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Fused float32 7-voice JP-8000 PolyBLEP supersaw stereo synthesizer."""
+    n = max(0, int(n_samples))
+    if n == 0:
+        return np.zeros((2, 0), dtype=np.float32)
+    ratios = (-1.0, -0.62, -0.28, 0.0, 0.28, 0.62, 1.0)
+    freqs = np.empty(7, dtype=np.float64)
+    phases_a = np.empty(7, dtype=np.float64)
+    phases_b = np.empty(7, dtype=np.float64)
+    pan_l = np.empty(7, dtype=np.float64)
+    pan_r = np.empty(7, dtype=np.float64)
+    inv_2pi = 1.0 / (2.0 * math.pi)
+    for idx, r in enumerate(ratios):
+        freqs[idx] = float(freq_hz) * (2.0 ** (r * float(detune_cents) / 1200.0))
+        phases_a[idx] = (idx * 0.9 * inv_2pi) % 1.0
+        phases_b[idx] = (idx * 0.4 * inv_2pi) % 1.0
+        pan = r * float(stereo_spread)
+        ang = (pan + 1.0) * 0.25 * math.pi
+        pan_l[idx] = math.cos(ang)
+        pan_r[idx] = math.sin(ang)
+    kernel = _get_jit_kernel(_supersaw_7voice_f32_kernel)
+    return np.asarray(
+        kernel(
+            freqs,
+            phases_a,
+            phases_b,
+            pan_l,
+            pan_r,
+            float(morph_ab) * 0.45,
+            1.0 / float(sample_rate),
+            n,
+        ),
+        dtype=np.float32,
+    )
+
+
+def _strings_ensemble_f32_kernel(
+    freqs: np.ndarray,
+    vib_rates: np.ndarray,
+    pan_l: np.ndarray,
+    pan_r: np.ndarray,
+    w0: float,
+    w1: float,
+    w2: float,
+    w3: float,
+    inv_sr: float,
+    n_samples: int,
+) -> np.ndarray:
+    out = np.zeros((2, n_samples), dtype=np.float32)
+    n_p = freqs.shape[0]
+    two_pi = 2.0 * math.pi
+    for p_idx in range(n_p):
+        w_f = two_pi * float(freqs[p_idx]) * inv_sr
+        w_v = two_pi * float(vib_rates[p_idx]) * inv_sr
+        v_off = float(p_idx)
+        gl = float(pan_l[p_idx])
+        gr = float(pan_r[p_idx])
+        for i in range(n_samples):
+            ph = w_f * i + 0.008 * math.sin(w_v * i + v_off)
+            s1 = math.sin(ph)
+            c1 = math.cos(ph)
+            s2 = 2.0 * s1 * c1
+            c2 = 2.0 * c1 * c1 - 1.0
+            s3 = s2 * c1 + c2 * s1
+            s4 = 2.0 * s2 * c2
+            s = w0 * s1 + w1 * s2 + w2 * s3 + w3 * s4
+            out[0, i] += np.float32(s * gl)
+            out[1, i] += np.float32(s * gr)
+    return out
+
+
+def strings_ensemble_f32(
+    freq_hz: float,
+    detunes_cents: np.ndarray,
+    pans: np.ndarray,
+    bow_pressure: float,
+    n_samples: int,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Fused float32 multi-player vibrato harmonic string ensemble stereo synthesizer."""
+    n = max(0, int(n_samples))
+    if n == 0:
+        return np.zeros((2, 0), dtype=np.float32)
+    n_p = len(detunes_cents)
+    freqs = np.empty(n_p, dtype=np.float64)
+    vib_rates = np.empty(n_p, dtype=np.float64)
+    pan_l = np.empty(n_p, dtype=np.float64)
+    pan_r = np.empty(n_p, dtype=np.float64)
+    for p_idx in range(n_p):
+        freqs[p_idx] = float(freq_hz) * (2.0 ** (float(detunes_cents[p_idx]) / 1200.0))
+        vib_rates[p_idx] = 4.6 + 0.35 * p_idx
+        ang = (float(pans[p_idx]) + 1.0) * 0.25 * math.pi
+        pan_l[p_idx] = math.cos(ang)
+        pan_r[p_idx] = math.sin(ang)
+    bp = float(bow_pressure)
+    kernel = _get_jit_kernel(_strings_ensemble_f32_kernel)
+    return np.asarray(
+        kernel(
+            freqs,
+            vib_rates,
+            pan_l,
+            pan_r,
+            1.0,
+            0.45,
+            0.25 * bp,
+            0.14 * bp,
+            1.0 / float(sample_rate),
+            n,
+        ),
+        dtype=np.float32,
+    )
+
+
+def _vita_unison_warp_sample_f32_kernel(
+    padded_table: np.ndarray,
+    freqs: np.ndarray,
+    pan_l: np.ndarray,
+    pan_r: np.ndarray,
+    mode_id: int,
+    amt: float,
+    fm_mod: np.ndarray,
+    has_fm: int,
+    inv_sr: float,
+    n_samples: int,
+) -> np.ndarray:
+    out = np.zeros((2, n_samples), dtype=np.float32)
+    tbl_n = padded_table.shape[0] - 1
+    n_v = freqs.shape[0]
+    p_exp = 0.5 + 3.5 * amt
+    sync_mult = 1.0 + 5.0 * amt
+    pivot = 0.5 - 0.42 * amt
+    if pivot < 0.06:
+        pivot = 0.06
+    elif pivot > 0.94:
+        pivot = 0.94
+    inv_pivot = 0.5 / pivot
+    inv_1m_pivot = 0.5 / (1.0 - pivot)
+    steps = max(2.0, round(32.0 * (1.0 - 0.92 * amt)))
+    inv_steps = 1.0 / steps
+    fold_mult = (1.0 + 4.0 * amt) * 2.0
+    sq_exp = 1.0 + 3.0 * amt
+    pw = 0.5 - 0.44 * amt
+    if pw < 0.05:
+        pw = 0.05
+    elif pw > 0.95:
+        pw = 0.95
+
+    for v in range(n_v):
+        dt = float(freqs[v]) * inv_sr
+        gl = float(pan_l[v])
+        gr = float(pan_r[v])
+        for i in range(n_samples):
+            ph = dt * i
+            if has_fm != 0:
+                ph += float(fm_mod[i])
+            f = ph - math.floor(ph)
+            if mode_id == 0:
+                w = max(1e-7, f) ** p_exp
+            elif mode_id == 1:
+                x = f * sync_mult
+                w = x - math.floor(x)
+            elif mode_id == 2:
+                if f < pivot:
+                    w = f * inv_pivot
+                else:
+                    w = 0.5 + (f - pivot) * inv_1m_pivot
+            elif mode_id == 3:
+                w = math.floor(f * steps) * inv_steps
+            elif mode_id == 4:
+                x = f * fold_mult
+                x = x - 2.0 * math.floor(x * 0.5)
+                w = abs(x - 1.0)
+            elif mode_id == 5:
+                c = f - 0.5
+                sgn = 1.0 if c > 0.0 else (-1.0 if c < 0.0 else 0.0)
+                w = 0.5 + sgn * ((abs(2.0 * c)) ** sq_exp) * 0.5
+            elif mode_id == 6:
+                w = 0.25 if f < pw else 0.75
+            else:
+                w = f
+            pos = (w - math.floor(w)) * tbl_n
+            idx = int(pos)
+            if idx >= tbl_n:
+                idx = 0
+            frac = pos - idx
+            s0 = float(padded_table[idx])
+            s1 = float(padded_table[idx + 1])
+            val = s0 + (s1 - s0) * frac
+            out[0, i] += np.float32(val * gl)
+            out[1, i] += np.float32(val * gr)
+    return out
+
+
+def vita_unison_warp_sample_f32(
+    padded_table: np.ndarray,
+    freqs: np.ndarray,
+    pan_l: np.ndarray,
+    pan_r: np.ndarray,
+    warp_mode: str,
+    warp_amount: float,
+    fm_mod: np.ndarray | None,
+    n_samples: int,
+    sr_os: float,
+) -> np.ndarray:
+    """Fused float32 unison phase-warp + periodic wavetable interpolation + stereo pan kernel."""
+    n = max(0, int(n_samples))
+    if n == 0:
+        return np.zeros((2, 0), dtype=np.float32)
+    tbl = np.ascontiguousarray(padded_table, dtype=np.float32)
+    f_arr = np.ascontiguousarray(freqs, dtype=np.float64)
+    pl_arr = np.ascontiguousarray(pan_l, dtype=np.float64)
+    pr_arr = np.ascontiguousarray(pan_r, dtype=np.float64)
+    mode_id = _WARP_MODE_IDS.get(warp_mode.lower(), -1)
+    amt = float(np.clip(warp_amount, 0.0, 1.0))
+    has_fm = 1 if fm_mod is not None else 0
+    fm_arr = (
+        np.ascontiguousarray(fm_mod, dtype=np.float32)
+        if fm_mod is not None
+        else np.zeros(1, dtype=np.float32)
+    )
+    kernel = _get_jit_kernel(_vita_unison_warp_sample_f32_kernel)
+    return np.asarray(
+        kernel(
+            tbl, f_arr, pl_arr, pr_arr, mode_id, amt, fm_arr, has_fm, 1.0 / sr_os, n
+        ),
+        dtype=np.float32,
+    )

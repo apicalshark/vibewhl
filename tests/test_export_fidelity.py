@@ -146,6 +146,17 @@ def test_save_wav_pcm16_tpdf_dither_improves_thd_and_sfdr(tmp_path: Path) -> Non
     assert np.array_equal(buf.data, original)
 
 
+def _strip_wav_peak_timestamp(raw: bytes) -> bytes:
+    """Zero the 4-byte Unix epoch timestamp inside a WAV PEAK chunk (if present)."""
+    idx = raw.find(b"PEAK")
+    if idx < 0 or idx + 16 > len(raw):
+        return raw
+    # RIFF PEAK chunk layout: b"PEAK" (4) + size (4) + version (4) + timestamp (4)
+    buf = bytearray(raw)
+    buf[idx + 12 : idx + 16] = b"\x00\x00\x00\x00"
+    return bytes(buf)
+
+
 def test_save_wav_dither_auto_skips_pcm24_and_float(tmp_path: Path) -> None:
     buf = _sine_buffer(seconds=0.1, freq_hz=1000.0, amplitude=0.25)
 
@@ -159,7 +170,12 @@ def test_save_wav_dither_auto_skips_pcm24_and_float(tmp_path: Path) -> None:
     flt_none = tmp_path / "flt_none.wav"
     buf.save_wav(flt_tpdf, subtype="FLOAT", dither="tpdf", dither_seed=1)
     buf.save_wav(flt_none, subtype="FLOAT", dither="none")
-    assert flt_tpdf.read_bytes() == flt_none.read_bytes()
+    assert _strip_wav_peak_timestamp(
+        flt_tpdf.read_bytes()
+    ) == _strip_wav_peak_timestamp(flt_none.read_bytes())
+    assert np.array_equal(
+        AudioBuffer.load_wav(flt_tpdf).data, AudioBuffer.load_wav(flt_none).data
+    )
 
 
 def test_save_wav_and_session_render_validate_options(tmp_path: Path) -> None:

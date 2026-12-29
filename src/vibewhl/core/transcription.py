@@ -22,6 +22,11 @@ import soxr
 from scipy.ndimage import median_filter
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.errors import (
+    ParameterValidationError,
+    TypeValidationError,
+    validate_finite_float,
+)
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.timeline import NoteEvent, Timeline
 from vibewhl.theory.groove import GrooveTemplate, extract_groove
@@ -68,8 +73,11 @@ def resolve_audio_source(source: AudioBuffer | str | Path) -> tuple[AudioBuffer,
     if isinstance(source, AudioBuffer):
         return source, ""
     if not isinstance(source, (str, Path)):
-        raise TypeError(
-            f"source must be an AudioBuffer, str, or Path, got {type(source).__name__}"
+        raise TypeValidationError(
+            f"source must be an AudioBuffer, str, or Path, got {type(source).__name__}",
+            parameter="source",
+            expected_type="AudioBuffer | str | Path",
+            actual_type=type(source).__name__,
         )
     from vibewhl.core._hooks import (
         get_drumsynth_renderer,
@@ -108,14 +116,21 @@ def _normalize_mono_audio(
     handling (``0.0`` duration, zero warnings) and optional ``max_duration_sec``
     truncation applied after resolving paths/sample keys.
     """
-    sr_in = int(sample_rate)
-    if sr_in <= 0:
-        raise ValueError(f"sample_rate must be positive, got {sample_rate!r}")
-    if max_duration_sec is not None and (
-        not math.isfinite(float(max_duration_sec)) or float(max_duration_sec) <= 0.0
+    if (
+        isinstance(sample_rate, bool)
+        or not isinstance(sample_rate, int)
+        or sample_rate <= 0
     ):
-        raise ValueError(
-            f"max_duration_sec must be finite and > 0, got {max_duration_sec!r}"
+        raise ParameterValidationError(
+            f"sample_rate must be positive, got {sample_rate!r}",
+            parameter="sample_rate",
+            value=sample_rate,
+            valid_range="> 0 (int)",
+        )
+    sr_in = int(sample_rate)
+    if max_duration_sec is not None:
+        validate_finite_float(
+            "max_duration_sec", max_duration_sec, strictly_positive=True
         )
 
     label = ""
@@ -131,8 +146,10 @@ def _normalize_mono_audio(
         arr = np.asarray(source, dtype=np.float32)
         if arr.size == 0:
             if arr.ndim not in (1, 2):
-                raise ValueError(
-                    f"Expected 1D or 2D audio array, got shape {arr.shape}"
+                raise ParameterValidationError(
+                    f"Expected 1D or 2D audio array, got shape {arr.shape}",
+                    parameter="source",
+                    value=arr.shape,
                 )
             mono = np.empty(0, dtype=np.float32)
         elif arr.ndim == 1:
@@ -143,10 +160,17 @@ def _normalize_mono_audio(
             else:
                 mono = np.mean(arr, axis=1, dtype=np.float32)
         else:
-            raise ValueError(f"Expected 1D or 2D audio array, got shape {arr.shape}")
+            raise ParameterValidationError(
+                f"Expected 1D or 2D audio array, got shape {arr.shape}",
+                parameter="source",
+                value=arr.shape,
+            )
     else:
-        raise TypeError(
-            f"source must be an AudioBuffer, ndarray, str, or Path, got {type(source).__name__}"
+        raise TypeValidationError(
+            f"source must be an AudioBuffer, ndarray, str, or Path, got {type(source).__name__}",
+            parameter="source",
+            expected_type="AudioBuffer | np.ndarray | str | Path",
+            actual_type=type(source).__name__,
         )
 
     if mono.size == 0:
@@ -199,6 +223,19 @@ def _compute_safe_chroma(
     )
 
 
+def _validate_positive_bpm(bpm: float) -> float:
+    """Validate that ``bpm`` is a finite strictly positive float."""
+    try:
+        return validate_finite_float("bpm", bpm, strictly_positive=True)
+    except ParameterValidationError as exc:
+        raise ParameterValidationError(
+            f"bpm must be finite and > 0, got {bpm}",
+            parameter="bpm",
+            value=bpm,
+            valid_range="> 0 (finite)",
+        ) from exc
+
+
 def resolve_analysis_timeline(
     mono: np.ndarray,
     *,
@@ -210,9 +247,7 @@ def resolve_analysis_timeline(
     if timeline is not None:
         return timeline
     if bpm is not None:
-        bpm_val = float(bpm)
-        if not np.isfinite(bpm_val) or bpm_val <= 0.0:
-            raise ValueError(f"bpm must be finite and > 0, got {bpm}")
+        bpm_val = _validate_positive_bpm(bpm)
         return Timeline(bpm=bpm_val)
 
     if (
@@ -653,7 +688,10 @@ def _transcribe_harmony(
         )
         boundaries_beats = pts if len(pts) >= 2 else [0.0, float(total_beats)]
     else:
-        step = max(0.25, float(step_beats))
+        step_val = validate_finite_float(
+            "step_beats", step_beats, strictly_positive=True
+        )
+        step = max(0.25, step_val)
         cur = 0.0
         while cur < total_beats - 1e-6:
             boundaries_beats.append(cur)
@@ -741,17 +779,17 @@ def transcribe_audio(
     mode_norm = str(mode).strip().lower()
     if mode_norm not in _VALID_MODES:
         valid = ", ".join(sorted(_VALID_MODES))
-        raise ValueError(
-            f"Invalid transcription mode {mode!r}; expected one of: {valid}"
+        raise ParameterValidationError(
+            f"Invalid transcription mode {mode!r}; expected one of: {valid}",
+            parameter="mode",
+            value=mode,
+            hint=f"Choose one of: {valid}.",
         )
     if bpm is not None:
-        bpm_val = float(bpm)
-        if not math.isfinite(bpm_val) or bpm_val <= 0.0:
-            raise ValueError(f"bpm must be finite and > 0, got {bpm}")
-    if quantize_beats is not None and (
-        not math.isfinite(float(quantize_beats)) or float(quantize_beats) <= 0.0
-    ):
-        raise ValueError(f"quantize_beats must be finite and > 0, got {quantize_beats}")
+        _validate_positive_bpm(bpm)
+    if quantize_beats is not None:
+        validate_finite_float("quantize_beats", quantize_beats, strictly_positive=True)
+    validate_finite_float("step_beats", step_beats, strictly_positive=True)
 
     tempo_detected = timeline is None and bpm is None
     mono, sr, _total_sec, analyzed_sec, default_label = _normalize_mono_audio(
@@ -910,10 +948,18 @@ def extract_groove_from_audio(
     ``bpm``, or ``librosa.beat.beat_track``, and delegates statistical swing/accent
     estimation to :func:`vibewhl.theory.groove.extract_groove`.
     """
-    if grid_beats <= 0.0:
-        raise ValueError(f"grid_beats must be > 0, got {grid_beats}")
-    if beats_per_bar <= 0:
-        raise ValueError(f"beats_per_bar must be > 0, got {beats_per_bar}")
+    validate_finite_float("grid_beats", grid_beats, strictly_positive=True)
+    if (
+        isinstance(beats_per_bar, bool)
+        or not isinstance(beats_per_bar, int)
+        or beats_per_bar <= 0
+    ):
+        raise ParameterValidationError(
+            f"beats_per_bar must be > 0, got {beats_per_bar}",
+            parameter="beats_per_bar",
+            value=beats_per_bar,
+            valid_range="> 0 (int)",
+        )
 
     buf, _ = resolve_audio_source(source)
     mono = to_mono_float32(buf)

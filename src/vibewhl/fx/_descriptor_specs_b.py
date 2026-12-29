@@ -37,6 +37,7 @@ _BUILTIN_STAGE_SPECS_B: tuple[dict[str, Any], ...] = (
         "category": "dynamics",
         "tags": ("loudness", "multiband"),
         "description": "3-band upward/downward multiband dynamics (OTT-style).",
+        "has_internal_mix": True,
     },
     {
         "name": "dispersion",
@@ -49,6 +50,7 @@ _BUILTIN_STAGE_SPECS_B: tuple[dict[str, Any], ...] = (
         "category": "filter",
         "tags": ("allpass",),
         "description": "Cascaded allpass phase disperser.",
+        "has_internal_mix": True,
     },
     {
         "name": "frequency_shifter",
@@ -410,6 +412,7 @@ _BUILTIN_STAGE_SPECS_B: tuple[dict[str, Any], ...] = (
         "category": "reverb",
         "tags": ("reverb", "shimmer", "supermassive", "pitch-shifted"),
         "description": "Shimmer / supermassive lush pitch-shifted feedback reverb.",
+        "has_internal_mix": True,
     },
     {
         "name": "supermassive_reverb",
@@ -442,6 +445,7 @@ _BUILTIN_STAGE_SPECS_B: tuple[dict[str, Any], ...] = (
         "category": "reverb",
         "tags": ("reverb", "supermassive", "shimmer"),
         "description": "Supermassive wall-of-sound shimmer reverb.",
+        "has_internal_mix": True,
     },
     {
         "name": "future_bass_wobble",

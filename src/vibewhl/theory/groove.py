@@ -9,6 +9,11 @@ from typing import Any
 
 import numpy as np
 
+from vibewhl.theory._errors import (
+    LookupValidationError,
+    ParameterValidationError,
+    TypeValidationError,
+)
 from vibewhl.theory.events import NoteEvent
 from vibewhl.theory.meter import MeterMap
 
@@ -58,27 +63,109 @@ class GrooveTemplate:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> GrooveTemplate:
         """Reconstruct a :class:`GrooveTemplate` from a serialized dictionary."""
-        raw_offsets = data.get("timing_offsets_beats")
-        raw_vels = data.get("velocity_scales")
+        if not isinstance(data, Mapping):
+            raise TypeValidationError(
+                f"GrooveTemplate.from_dict expected a mapping, got {type(data).__name__}.",
+                expected_type="Mapping",
+                actual_type=type(data).__name__,
+            )
+        if "name" not in data:
+            raise ParameterValidationError(
+                "GrooveTemplate dictionary is missing required key 'name'.",
+                parameter="name",
+            )
+        raw_name = data["name"]
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise ParameterValidationError(
+                f"GrooveTemplate 'name' must be a non-empty string, got {raw_name!r}.",
+                parameter="name",
+                value=raw_name,
+            )
+
+        def _as_float(key: str, default: float) -> float:
+            val = data.get(key, default)
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise TypeValidationError(
+                    f"GrooveTemplate '{key}' must be a finite number, got {type(val).__name__}.",
+                    expected_type="float",
+                    actual_type=type(val).__name__,
+                )
+            fval = float(val)
+            if not np.isfinite(fval):
+                raise ParameterValidationError(
+                    f"GrooveTemplate '{key}' must be finite, got {val!r}.",
+                    parameter=key,
+                    value=val,
+                )
+            return fval
+
+        def _as_int(key: str, default: int) -> int:
+            val = data.get(key, default)
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise TypeValidationError(
+                    f"GrooveTemplate '{key}' must be an int, got {type(val).__name__}.",
+                    expected_type="int",
+                    actual_type=type(val).__name__,
+                )
+            return int(val)
+
+        def _as_float_tuple(key: str) -> tuple[float, ...] | None:
+            raw = data.get(key)
+            if raw is None:
+                return None
+            if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+                raise TypeValidationError(
+                    f"GrooveTemplate '{key}' must be a sequence of numbers or None, "
+                    f"got {type(raw).__name__}.",
+                    expected_type="Sequence[float] | None",
+                    actual_type=type(raw).__name__,
+                )
+            out_vals: list[float] = []
+            for idx, item in enumerate(raw):
+                if isinstance(item, bool) or not isinstance(item, (int, float)):
+                    raise TypeValidationError(
+                        f"GrooveTemplate '{key}[{idx}]' must be a finite number, "
+                        f"got {type(item).__name__}.",
+                        expected_type="float",
+                        actual_type=type(item).__name__,
+                    )
+                fitem = float(item)
+                if not np.isfinite(fitem):
+                    raise ParameterValidationError(
+                        f"GrooveTemplate '{key}[{idx}]' must be finite, got {item!r}.",
+                        parameter=f"{key}[{idx}]",
+                        value=item,
+                    )
+                out_vals.append(fitem)
+            return tuple(out_vals)
+
+        grid_beats = _as_float("grid_beats", 0.25)
+        if grid_beats <= 0.0:
+            raise ParameterValidationError(
+                f"GrooveTemplate 'grid_beats' must be > 0, got {grid_beats}.",
+                parameter="grid_beats",
+                value=grid_beats,
+            )
+        steps_per_cycle = _as_int("steps_per_cycle", 16)
+        if steps_per_cycle < 1:
+            raise ParameterValidationError(
+                f"GrooveTemplate 'steps_per_cycle' must be >= 1, got {steps_per_cycle}.",
+                parameter="steps_per_cycle",
+                value=steps_per_cycle,
+            )
         return cls(
-            name=str(data["name"]),
-            swing_16th=float(data.get("swing_16th", 0.0)),
-            swing_8th=float(data.get("swing_8th", 0.0)),
-            timing_jitter_beats=float(data.get("timing_jitter_beats", 0.008)),
-            velocity_jitter=int(data.get("velocity_jitter", 5)),
-            downbeat_accent=float(data.get("downbeat_accent", 1.08)),
-            backbeat_accent=float(data.get("backbeat_accent", 1.04)),
-            offbeat_soften=float(data.get("offbeat_soften", 0.86)),
-            grid_beats=float(data.get("grid_beats", 0.25)),
-            steps_per_cycle=int(data.get("steps_per_cycle", 16)),
-            timing_offsets_beats=(
-                tuple(float(v) for v in raw_offsets)
-                if raw_offsets is not None
-                else None
-            ),
-            velocity_scales=(
-                tuple(float(v) for v in raw_vels) if raw_vels is not None else None
-            ),
+            name=raw_name,
+            swing_16th=_as_float("swing_16th", 0.0),
+            swing_8th=_as_float("swing_8th", 0.0),
+            timing_jitter_beats=_as_float("timing_jitter_beats", 0.008),
+            velocity_jitter=_as_int("velocity_jitter", 5),
+            downbeat_accent=_as_float("downbeat_accent", 1.08),
+            backbeat_accent=_as_float("backbeat_accent", 1.04),
+            offbeat_soften=_as_float("offbeat_soften", 0.86),
+            grid_beats=grid_beats,
+            steps_per_cycle=steps_per_cycle,
+            timing_offsets_beats=_as_float_tuple("timing_offsets_beats"),
+            velocity_scales=_as_float_tuple("velocity_scales"),
         )
 
     def to_json(self, *, compact: bool = False) -> str:
@@ -212,7 +299,33 @@ def apply_groove(
     ``velocity_amount``, and ``global_amount`` in ``0.0..1.3``) while preserving exact
     default behavior when omitted.
     """
-    tpl = GROOVE_PRESETS[groove] if isinstance(groove, str) else groove
+    if isinstance(groove, str):
+        if groove not in GROOVE_PRESETS:
+            raise LookupValidationError(
+                f"Unknown groove preset {groove!r}. Available: {sorted(GROOVE_PRESETS)}"
+            )
+        tpl = GROOVE_PRESETS[groove]
+    elif isinstance(groove, GrooveTemplate):
+        tpl = groove
+    else:
+        raise TypeValidationError(
+            f"apply_groove expected a preset name (str) or GrooveTemplate, "
+            f"got {type(groove).__name__}.",
+            expected_type="str | GrooveTemplate",
+            actual_type=type(groove).__name__,
+        )
+    if beats_per_bar <= 0:
+        raise ParameterValidationError(
+            f"beats_per_bar must be > 0, got {beats_per_bar}",
+            parameter="beats_per_bar",
+            value=beats_per_bar,
+        )
+    if quantize_grid_beats <= 0.0:
+        raise ParameterValidationError(
+            f"quantize_grid_beats must be > 0, got {quantize_grid_beats}",
+            parameter="quantize_grid_beats",
+            value=quantize_grid_beats,
+        )
     rng = np.random.default_rng(seed)
     q_amt = float(np.clip(quantize, 0.0, 1.0))
     g_amt = float(np.clip(global_amount, 0.0, 1.3))

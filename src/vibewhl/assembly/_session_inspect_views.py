@@ -13,7 +13,6 @@ from vibewhl.assembly._session_spatial import serialize_spatial_placements_view
 from vibewhl.core.midi_fx_rack import MidiFXRack
 from vibewhl.core.modulation import _modulator_params
 from vibewhl.core.playlist import clip_summary
-from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 
 if TYPE_CHECKING:
     from vibewhl.assembly._session_typing import _SessionMixinHost

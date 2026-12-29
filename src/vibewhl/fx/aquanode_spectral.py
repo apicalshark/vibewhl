@@ -17,7 +17,10 @@ from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.dsp import (
     condition_stft_mask,
     istft_stereo_f32,
+    process_stft_chunks_f32,
     smooth_stft_gain,
+    smooth_stft_gain_inplace,
+    stft_peak_mag_f32,
     stft_stereo_f32,
 )
 from vibewhl.core.errors import ParameterValidationError
@@ -140,56 +143,146 @@ class SpectralCompress(_CallableFX):
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
-        spec, fft = stft_stereo_f32(dry, self.n_fft, self.hop_length, zero_pad=2)
-        h = min(self.hop_length, max(16, fft // 4))
         sc = sidechain if sidechain is not None else self.sidechain
-        if sc is not None and sc.num_samples > 0:
+        has_sc = sc is not None and sc.num_samples > 0
+        sc_aligned: np.ndarray | None = None
+        if has_sc and sc is not None:
             sc_aligned = sc.pad_or_trim(buf.num_samples).data.astype(
                 np.float32, copy=False
             )
-            sc_spec, _ = stft_stereo_f32(
-                sc_aligned, self.n_fft, self.hop_length, zero_pad=2
+            ref = (
+                stft_peak_mag_f32(
+                    sc_aligned,
+                    self.n_fft,
+                    self.hop_length,
+                    chunk_frames=256,
+                    zero_pad=2,
+                )
+                + 1e-8
             )
-            mag = np.abs(sc_spec)
         else:
-            mag = np.abs(spec)
-        ref = float(np.max(mag)) + 1e-8
-        db = 20.0 * np.log10(np.maximum(mag / ref, 1e-6))
-        # Soft-knee (6 dB) downward/upward spectral compression
-        knee = 6.0
-        diff = db - self.threshold_db
-        over = np.where(
-            diff <= -0.5 * knee,
-            0.0,
-            np.where(
-                diff >= 0.5 * knee,
-                diff,
-                ((diff + 0.5 * knee) ** 2) / (2.0 * knee),
-            ),
+            ref = (
+                stft_peak_mag_f32(
+                    dry, self.n_fft, self.hop_length, chunk_frames=256, zero_pad=2
+                )
+                + 1e-8
+            )
+
+        sc_frames_view: np.ndarray | None = None
+        sc_win: np.ndarray | None = None
+        sc_win_buf: np.ndarray | None = None
+        if sc_aligned is not None:
+            fft_sc = min(
+                int(self.n_fft),
+                max(64, 1 << int(math.log2(max(64, buf.num_samples)))),
+            )
+            h_sc = min(int(self.hop_length), max(16, fft_sc // 4))
+            pad_sc = fft_sc // 2
+            sc_padded = np.pad(sc_aligned, ((0, 0), (pad_sc, pad_sc)))
+            n_frames_sc = max(1, 1 + (sc_padded.shape[1] - fft_sc) // h_sc)
+            need_sc = (n_frames_sc - 1) * h_sc + fft_sc
+            if sc_padded.shape[1] < need_sc:
+                sc_padded = np.pad(
+                    sc_padded, ((0, 0), (0, need_sc - sc_padded.shape[1]))
+                )
+            sc_frames_view = np.lib.stride_tricks.sliding_window_view(
+                sc_padded, fft_sc, axis=1
+            )[:, ::h_sc, :]
+            sc_win = np.hanning(fft_sc).astype(np.float32)
+            sc_win_buf = np.empty((2, min(256, n_frames_sc), fft_sc), dtype=np.float32)
+
+        inv_ref = np.float32(1.0 / ref)
+        thresh_db = np.float32(self.threshold_db)
+        half_knee = np.float32(3.0)
+        inv_2k = np.float32(1.0 / 12.0)
+        down_slope = np.float32(-(1.0 - 1.0 / self.ratio))
+        up_slope = np.float32(self.upward_amount * 0.4)
+        smooth_state: np.ndarray | None = None
+        sr = buf.sample_rate
+
+        def _compress_chunk(
+            spec_chunk: np.ndarray,
+            start_frame: int,
+            _n_frames: int,
+            fft: int,
+            h: int,
+        ) -> np.ndarray:
+            nonlocal smooth_state
+            if (
+                sc_frames_view is not None
+                and sc_win is not None
+                and sc_win_buf is not None
+            ):
+                from scipy import fft as sp_fft
+
+                m_chunk = spec_chunk.shape[1]
+                buf_slice = sc_win_buf[:, :m_chunk, :]
+                np.multiply(
+                    sc_frames_view[:, start_frame : start_frame + m_chunk, :],
+                    sc_win,
+                    out=buf_slice,
+                )
+                sc_spec = sp_fft.rfft(buf_slice, n=fft * 2, axis=-1, overwrite_x=True)
+                mag = np.abs(sc_spec).astype(np.float32, copy=False)
+                del sc_spec
+            else:
+                mag = np.abs(spec_chunk)
+
+            # In-place float32 dB & soft-knee (6 dB) compression curve
+            mag *= inv_ref
+            np.maximum(mag, np.float32(1e-6), out=mag)
+            np.log10(mag, out=mag)
+            mag *= np.float32(20.0)
+            mag -= thresh_db  # mag now holds diff
+
+            over = np.where(
+                mag <= -half_knee,
+                np.float32(0.0),
+                np.where(
+                    mag >= half_knee,
+                    mag,
+                    (mag + half_knee) * (mag + half_knee) * inv_2k,
+                ),
+            )
+            np.negative(mag, out=mag)  # mag now holds -diff
+            under = np.where(
+                mag <= -half_knee,
+                np.float32(0.0),
+                np.where(
+                    mag >= half_knee,
+                    mag,
+                    (mag + half_knee) * (mag + half_knee) * inv_2k,
+                ),
+            )
+            del mag
+            np.minimum(under, np.float32(18.0), out=under)
+            over *= down_slope
+            under *= up_slope
+            over += under
+            del under
+            over *= np.float32(0.05)
+            np.power(np.float32(10.0), over, out=over)
+
+            gain, smooth_state = smooth_stft_gain_inplace(
+                over,
+                smooth_state,
+                attack_ms=8.0,
+                release_ms=60.0,
+                hop=h,
+                sample_rate=sr,
+            )
+            gain = condition_stft_mask(gain, max_ir_half_len=fft // 2)
+            spec_chunk *= gain
+            return spec_chunk
+
+        wet = process_stft_chunks_f32(
+            dry,
+            _compress_chunk,
+            n_fft=self.n_fft,
+            hop=self.hop_length,
+            chunk_frames=256,
+            zero_pad=2,
         )
-        under = np.where(
-            -diff <= -0.5 * knee,
-            0.0,
-            np.where(
-                -diff >= 0.5 * knee,
-                -diff,
-                ((-diff + 0.5 * knee) ** 2) / (2.0 * knee),
-            ),
-        )
-        gain_db = (
-            -over * (1.0 - 1.0 / self.ratio)
-            + self.upward_amount * np.minimum(under, 18.0) * 0.4
-        )
-        gain = (10.0 ** (gain_db / 20.0)).astype(np.float32)
-        gain = smooth_stft_gain(
-            gain,
-            attack_ms=8.0,
-            release_ms=60.0,
-            hop=h,
-            sample_rate=buf.sample_rate,
-        )
-        gain = condition_stft_mask(gain, max_ir_half_len=fft // 2)
-        wet = istft_stereo_f32(spec * gain, buf.num_samples, fft, self.hop_length)
         return _blend(dry, wet, self.mix)
 
 
@@ -724,33 +817,77 @@ class SpectralResolve(_CallableFX):
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
-        spec, fft = stft_stereo_f32(dry, self.n_fft, self.hop_length, zero_pad=2)
-        h = min(self.hop_length, max(16, fft // 4))
-        mag = np.abs(spec)
-        # Local peak prominence along frequency axis (step=2 for 2x zero-padded bins)
-        left = np.pad(mag[:, :, :-2], ((0, 0), (0, 0), (2, 0)))
-        right = np.pad(mag[:, :, 2:], ((0, 0), (0, 0), (0, 2)))
-        local_avg = np.float32(0.5) * (left + right) + np.float32(1e-8)
-        peak_weight = np.clip(mag / local_avg, 0.5, 2.5)
-        sharp_gain = (1.0 - self.sharpness) + self.sharpness * (peak_weight**0.65)
-        # Subtle tonal/transient weighting via frame flux
-        prev = np.pad(mag[:, :-1, :], ((0, 0), (1, 0), (0, 0)))
-        flux = np.abs(mag - prev) / (mag + prev + np.float32(1e-8))
-        tonal_gain = 1.0 + (self.tonal_balance - 0.5) * 0.6 * (1.0 - 2.0 * flux)
-        scale = (sharp_gain * np.clip(tonal_gain, 0.3, 1.8)).astype(np.float32)
-        scale = smooth_stft_gain(
-            scale,
-            attack_ms=8.0,
-            release_ms=45.0,
-            hop=h,
-            sample_rate=buf.sample_rate,
-        )
-        scale = condition_stft_mask(scale, max_ir_half_len=fft // 2)
-        wet = istft_stereo_f32(
-            spec * scale,
-            buf.num_samples,
-            fft,
-            self.hop_length,
+        sharp_w = np.float32(self.sharpness)
+        sharp_base = np.float32(1.0 - self.sharpness)
+        tonal_coeff = np.float32((self.tonal_balance - 0.5) * 0.6)
+        prev_mag: np.ndarray | None = None
+        smooth_state: np.ndarray | None = None
+        sr = buf.sample_rate
+
+        def _resolve_chunk(
+            spec_chunk: np.ndarray,
+            _start_frame: int,
+            _n_frames: int,
+            fft: int,
+            h: int,
+        ) -> np.ndarray:
+            nonlocal prev_mag, smooth_state
+            mag = np.abs(spec_chunk)
+            # Local peak prominence along frequency axis (step=2 for 2x zero-padded bins)
+            local_avg = np.zeros_like(mag)
+            local_avg[:, :, 2:] += mag[:, :, :-2]
+            local_avg[:, :, :-2] += mag[:, :, 2:]
+            local_avg *= np.float32(0.5)
+            local_avg += np.float32(1e-8)
+            np.divide(mag, local_avg, out=local_avg)
+            np.clip(local_avg, np.float32(0.5), np.float32(2.5), out=local_avg)
+            np.power(local_avg, np.float32(0.65), out=local_avg)
+            local_avg *= sharp_w
+            local_avg += sharp_base  # local_avg now holds sharp_gain
+
+            # Subtle tonal/transient weighting via frame flux with state carry
+            prev = np.empty_like(mag)
+            if prev_mag is None:
+                prev[:, 0, :] = np.float32(0.0)
+            else:
+                prev[:, 0, :] = prev_mag
+            if mag.shape[1] > 1:
+                prev[:, 1:, :] = mag[:, :-1, :]
+            prev_mag = mag[:, -1, :].copy()
+
+            denom = mag + prev
+            denom += np.float32(1e-8)
+            np.subtract(mag, prev, out=prev)
+            np.abs(prev, out=prev)
+            prev /= denom
+            del denom, mag
+            prev *= np.float32(-2.0)
+            prev += np.float32(1.0)
+            prev *= tonal_coeff
+            prev += np.float32(1.0)
+            np.clip(prev, np.float32(0.3), np.float32(1.8), out=prev)
+            local_avg *= prev
+            del prev
+
+            scale, smooth_state = smooth_stft_gain_inplace(
+                local_avg,
+                smooth_state,
+                attack_ms=8.0,
+                release_ms=45.0,
+                hop=h,
+                sample_rate=sr,
+            )
+            scale = condition_stft_mask(scale, max_ir_half_len=fft // 2)
+            spec_chunk *= scale
+            return spec_chunk
+
+        wet = process_stft_chunks_f32(
+            dry,
+            _resolve_chunk,
+            n_fft=self.n_fft,
+            hop=self.hop_length,
+            chunk_frames=256,
+            zero_pad=2,
         )
         return _blend(dry, wet, self.mix)
 
@@ -832,25 +969,57 @@ class SpecDiff(_CallableFX):
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
-        spec, fft = stft_stereo_f32(dry, self.n_fft, self.hop_length, zero_pad=2)
-        h = min(self.hop_length, max(16, fft // 4))
-        mag = np.abs(spec)
-        prev = np.pad(mag[:, :-1, :], ((0, 0), (1, 0), (0, 0)))
-        diff_mag = np.maximum(np.float32(0.0), mag - prev) * np.float32(
-            self.sensitivity
+        sens = np.float32(self.sensitivity)
+        prev_mag: np.ndarray | None = None
+        smooth_state: np.ndarray | None = None
+        sr = buf.sample_rate
+
+        def _specdiff_chunk(
+            spec_chunk: np.ndarray,
+            _start_frame: int,
+            _n_frames: int,
+            fft: int,
+            h: int,
+        ) -> np.ndarray:
+            nonlocal prev_mag, smooth_state
+            mag = np.abs(spec_chunk)
+            prev = np.empty_like(mag)
+            if prev_mag is None:
+                prev[:, 0, :] = np.float32(0.0)
+            else:
+                prev[:, 0, :] = prev_mag
+            if mag.shape[1] > 1:
+                prev[:, 1:, :] = mag[:, :-1, :]
+            prev_mag = mag[:, -1, :].copy()
+
+            np.subtract(mag, prev, out=prev)
+            np.maximum(prev, np.float32(0.0), out=prev)
+            prev *= sens
+            np.maximum(mag, np.float32(1e-6), out=mag)
+            prev /= mag
+            del mag
+            np.clip(prev, np.float32(0.0), sens, out=prev)
+
+            scale, smooth_state = smooth_stft_gain_inplace(
+                prev,
+                smooth_state,
+                attack_ms=4.0,
+                release_ms=35.0,
+                hop=h,
+                sample_rate=sr,
+            )
+            scale = condition_stft_mask(scale, max_ir_half_len=fft // 2)
+            spec_chunk *= scale
+            return spec_chunk
+
+        wet = process_stft_chunks_f32(
+            dry,
+            _specdiff_chunk,
+            n_fft=self.n_fft,
+            hop=self.hop_length,
+            chunk_frames=256,
+            zero_pad=2,
         )
-        scale = np.clip(
-            diff_mag / np.maximum(mag, np.float32(1e-6)), 0.0, float(self.sensitivity)
-        ).astype(np.float32)
-        scale = smooth_stft_gain(
-            scale,
-            attack_ms=4.0,
-            release_ms=35.0,
-            hop=h,
-            sample_rate=buf.sample_rate,
-        )
-        scale = condition_stft_mask(scale, max_ir_half_len=fft // 2)
-        wet = istft_stereo_f32(spec * scale, buf.num_samples, fft, self.hop_length)
         return _blend(dry, wet, self.mix)
 
 

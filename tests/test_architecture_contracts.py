@@ -151,6 +151,8 @@ _DEPRECATED_DYNAMIC_CORE_SHIMS: frozenset[tuple[str, str]] = frozenset(
         ("vibewhl.core.catalog", "vibewhl.assembly.catalog"),
         ("vibewhl.core.dawproject", "vibewhl.assembly.dawproject"),
         ("vibewhl.core.presets", "vibewhl.assembly.presets"),
+        ("vibewhl.core.presets", "vibewhl.fx.presets"),
+        ("vibewhl.core.presets", "vibewhl.instruments._preset_validation"),
         ("vibewhl.core.registry", "vibewhl.assembly.registry"),
         ("vibewhl.core.session", "vibewhl.assembly.session"),
         ("vibewhl.core.workflow", "vibewhl.assembly.workflow"),
@@ -744,24 +746,17 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/core/_hooks.py": 7,
     "vibewhl/core/_m4a.py": 8,
     "vibewhl/core/automation.py": 1,
-    "vibewhl/core/dither.py": 3,
-    "vibewhl/core/dsp.py": 9,
     "vibewhl/core/faust_util.py": 1,
     "vibewhl/core/freeze.py": 1,
     "vibewhl/core/params.py": 1,
     "vibewhl/core/playback.py": 1,
-    "vibewhl/core/presets.py": 13,
     "vibewhl/core/sms_synth.py": 2,
-    "vibewhl/core/timeline.py": 2,
-    "vibewhl/core/transcription.py": 12,
-    "vibewhl/core/warp.py": 14,
     "vibewhl/fx/__init__.py": 1,
     "vibewhl/fx/_builders_core.py": 3,
     "vibewhl/fx/_builders_creative.py": 3,
     "vibewhl/fx/_builders_phase3.py": 2,
     "vibewhl/fx/_builders_phase3_b.py": 4,
     "vibewhl/fx/_builders_phase4.py": 3,
-    "vibewhl/fx/_builders_studio.py": 2,
     "vibewhl/fx/_builders_temporal.py": 1,
     "vibewhl/fx/_descriptors.py": 14,
     "vibewhl/fx/_dynamics.py": 2,
@@ -798,7 +793,6 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/instruments/genres.py": 2,
     "vibewhl/instruments/granular.py": 3,
     "vibewhl/instruments/protocol.py": 1,
-    "vibewhl/instruments/sampler.py": 8,
     "vibewhl/instruments/soundfont.py": 1,
     "vibewhl/instruments/studio.py": 5,
     "vibewhl/instruments/wavetable.py": 8,
@@ -1295,6 +1289,117 @@ def test_dawproject_interchange_field_coverage_contract() -> None:
         assert not invalid, (
             f"Invalid DAWproject coverage modes for {model_name}: {invalid}"
         )
+
+
+@pytest.mark.runtime
+def test_rpp_interchange_field_coverage_contract() -> None:
+    """Every Session, Track, and NoteEvent field has an explicit REAPER .rpp coverage classification (ADR 0025)."""
+    import dataclasses
+
+    from vibewhl.assembly._session_models import Track
+    from vibewhl.assembly.rpp import (
+        RPP_NOTE_FIELD_COVERAGE,
+        RPP_SESSION_FIELD_COVERAGE,
+        RPP_TRACK_FIELD_COVERAGE,
+    )
+    from vibewhl.assembly.session import Session
+    from vibewhl.theory.events import NoteEvent
+
+    valid_modes = frozenset({"rpp", "dropped", "transient"})
+
+    for model_name, actual_fields, manifest in (
+        (
+            "Session",
+            {f.name for f in dataclasses.fields(Session)},
+            RPP_SESSION_FIELD_COVERAGE,
+        ),
+        (
+            "Track",
+            {f.name for f in dataclasses.fields(Track)},
+            RPP_TRACK_FIELD_COVERAGE,
+        ),
+        (
+            "NoteEvent",
+            set(NoteEvent.model_fields.keys()),
+            RPP_NOTE_FIELD_COVERAGE,
+        ),
+    ):
+        missing = sorted(actual_fields - set(manifest))
+        extra = sorted(set(manifest) - actual_fields)
+        invalid = {k: v for k, v in manifest.items() if v not in valid_modes}
+        assert not missing, (
+            f"Unclassified {model_name} field(s) missing from RPP coverage manifest: {missing}"
+        )
+        assert not extra, (
+            f"Stale {model_name} field(s) in RPP coverage manifest: {extra}"
+        )
+        assert not invalid, f"Invalid RPP coverage modes for {model_name}: {invalid}"
+
+
+@pytest.mark.runtime
+def test_deterministic_zip_exports_contract(tmp_path: Path) -> None:
+    """ZIP-based exporters (.dawproject, .mxl, .mscz) produce byte-identical SHA-256 hashes with fixed timestamps."""
+    import hashlib
+    import zipfile
+
+    from vibewhl.assembly.dawproject import export_dawproject
+    from vibewhl.assembly.session import Session
+    from vibewhl.core._archive_security import DETERMINISTIC_ZIP_DATE_TIME
+    from vibewhl.core.pattern import Pattern
+    from vibewhl.core.score_io import export_musescore, export_musicxml
+    from vibewhl.instruments import Synth
+    from vibewhl.theory.events import NoteEvent
+
+    notes = [
+        NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=96),
+        NoteEvent(pitch=64, start_beat=1.0, duration_beats=1.0, velocity=92),
+    ]
+    pat = Pattern(notes=notes, length_beats=4.0, name="Lead")
+    session = Session(bpm=120.0, bars=2.0, title="DetZipTest")
+    session.add_track("Lead", instrument=Synth("epiano"), pattern=pat)
+
+    # 1. .dawproject
+    dp1 = tmp_path / "a.dawproject"
+    dp2 = tmp_path / "b.dawproject"
+    export_dawproject(session, dp1)
+    export_dawproject(session, dp2)
+    assert (
+        hashlib.sha256(dp1.read_bytes()).hexdigest()
+        == hashlib.sha256(dp2.read_bytes()).hexdigest()
+    )
+
+    # 2. .mxl
+    mxl1 = tmp_path / "a.mxl"
+    mxl2 = tmp_path / "b.mxl"
+    export_musicxml(pat, mxl1, bpm=120.0, title="DetZipTest")
+    export_musicxml(pat, mxl2, bpm=120.0, title="DetZipTest")
+    assert (
+        hashlib.sha256(mxl1.read_bytes()).hexdigest()
+        == hashlib.sha256(mxl2.read_bytes()).hexdigest()
+    )
+
+    # 3. .mscz (uses stem as internal .mscx filename, so compare same filename across runs)
+    mscz1 = tmp_path / "run1" / "det_score.mscz"
+    mscz2 = tmp_path / "run2" / "det_score.mscz"
+    export_musescore(pat, mscz1, bpm=120.0, title="DetZipTest")
+    export_musescore(pat, mscz2, bpm=120.0, title="DetZipTest")
+    assert (
+        hashlib.sha256(mscz1.read_bytes()).hexdigest()
+        == hashlib.sha256(mscz2.read_bytes()).hexdigest()
+    )
+
+    # Verify fixed DOS epoch timestamp and sorted member order on all three archives
+    for archive_path in (dp1, mxl1, mscz1):
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            infos = zf.infolist()
+            names = [info.filename for info in infos]
+            assert names == sorted(names), (
+                f"Unsorted ZIP entries in {archive_path.name}: {names}"
+            )
+            for info in infos:
+                assert info.date_time == DETERMINISTIC_ZIP_DATE_TIME, (
+                    f"Non-deterministic timestamp {info.date_time} for {info.filename} in {archive_path.name}"
+                )
 
 
 def test_docs_canonical_symbols_and_cli_flags_no_drift() -> None:

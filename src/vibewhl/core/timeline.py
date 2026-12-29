@@ -237,8 +237,13 @@ class Timeline(BaseModel):
     @classmethod
     def _validate_sample_rate(cls, v: int) -> int:
         if v != SAMPLE_RATE:
-            raise ValueError(
-                f"Timeline requires canonical sample_rate={SAMPLE_RATE}, got {v}."
+            from vibewhl.core.errors import ParameterValidationError
+
+            raise ParameterValidationError(
+                f"Timeline requires canonical sample_rate={SAMPLE_RATE}, got {v}.",
+                parameter="sample_rate",
+                value=v,
+                hint=f"Use canonical sample_rate={SAMPLE_RATE}.",
             )
         return v
 
@@ -463,10 +468,25 @@ class Timeline(BaseModel):
 
     def bars_to_beats(self, bars: float) -> float:
         """Convert bar count (supports fractional bars) to cumulative quarter-note beats."""
+        from vibewhl.core.errors import ParameterValidationError
+
+        if isinstance(bars, bool) or not math.isfinite(float(bars)):
+            raise ParameterValidationError(
+                f"bars must be a finite number, got {bars!r}",
+                parameter="bars",
+                value=bars,
+                hint="Provide a finite bar count >= 0.",
+            )
         if self.meter_map is None:
             return float(bars) * self.beats_per_bar
         if bars < 0:
-            raise ValueError(f"bars must be >= 0, got {bars}")
+            raise ParameterValidationError(
+                f"bars must be >= 0, got {bars}",
+                parameter="bars",
+                value=bars,
+                valid_range=">= 0",
+                hint="Provide a non-negative bar count.",
+            )
         whole_bar = int(bars)
         frac = float(bars) - whole_bar
         start = self.meter_map.bar_start_beat(whole_bar)

@@ -229,6 +229,8 @@ class _SessionTracksMixin(_SessionMixinHost):
             old_track.__dict__["clips"] = list(
                 self.playlist.clips_by_track.get(name, [])
             )
+            if old_track.folder and (old_fld := self.folders.get(old_track.folder)):
+                old_fld.children = [c for c in old_fld.children if c != name]
         self.tracks[name] = track
         # Playlist.clips_by_track is the single canonical clip store for session-managed tracks.
         self.playlist.clips_by_track[name] = list(clip_list)
@@ -750,19 +752,14 @@ class _SessionTracksMixin(_SessionMixinHost):
                 self, track, tl, total_beats=total_beats_eff
             )
             if notes:
-                synth_automation: dict[str, Any] = (
-                    {
-                        str(extra): arr
-                        for (kind, owner, cat, extra), arr in param_curves.items()
-                        if kind == "track" and owner == track.name and cat == "synth"
-                    }
-                    if param_curves
-                    else {}
-                )
-                session_tuning = self.tuning
+                synth_automation: dict[str, Any] = {
+                    str(extra): arr
+                    for (kind, owner, cat, extra), arr in (param_curves or {}).items()
+                    if kind == "track" and owner == track.name and cat == "synth"
+                }
 
                 for span_tuning, span_notes in _mix_h.split_notes_by_keymap_tuning(
-                    notes, track.tuning, session_tuning, self.playlist.key_map
+                    notes, track.tuning, self.tuning, self.playlist.key_map
                 ):
                     _mix_h.accumulate_buffer_into(
                         acc,

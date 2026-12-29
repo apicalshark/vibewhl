@@ -115,30 +115,161 @@ def _polyblamp(t: np.ndarray, dt: np.ndarray) -> np.ndarray:
     return out
 
 
-def _osc_wave_raw(
-    phase_f: np.ndarray,
+def _polyblep_f32(t: np.ndarray, dt: np.ndarray) -> np.ndarray:
+    """2-point PolyBLEP residual in float32 for a step discontinuity at `t = 0`."""
+    out = np.zeros_like(t, dtype=np.float32)
+    m1 = t < dt
+    if np.any(m1):
+        u = t[m1] / dt[m1]
+        out[m1] = u + u - u * u - np.float32(1.0)
+    m2 = t > (np.float32(1.0) - dt)
+    if np.any(m2):
+        u = (t[m2] - np.float32(1.0)) / dt[m2]
+        out[m2] = u * u + u + u + np.float32(1.0)
+    return out
+
+
+def _polyblamp_f32(t: np.ndarray, dt: np.ndarray) -> np.ndarray:
+    """2-point PolyBLAMP residual in float32 for a unit slope discontinuity at `t = 0`."""
+    out = np.zeros_like(t, dtype=np.float32)
+    m1 = t < dt
+    if np.any(m1):
+        v = np.float32(1.0) - t[m1] / dt[m1]
+        out[m1] = (v * v * v) * np.float32(1.0 / 6.0)
+    m2 = t > (np.float32(1.0) - dt)
+    if np.any(m2):
+        v = (t[m2] - np.float32(1.0)) / dt[m2] + np.float32(1.0)
+        out[m2] = (v * v * v) * np.float32(1.0 / 6.0)
+    return out
+
+
+def _osc_wave_raw_f32(
+    frac: np.ndarray,
+    phase_rad: np.ndarray,
     wave_type: int,
     dt_clamped: np.ndarray,
 ) -> np.ndarray:
-    """Evaluate 1x DrumSynth overtone waveform (1=|sin|*sin, 2=tri, 3=saw, 4=square)."""
+    """Fast band-limited 1x float32 DrumSynth overtone waveform."""
     if wave_type == 1:
-        s = np.sin(phase_f)
-        return np.abs(s) * s
-    frac = (phase_f / (2.0 * np.pi)) % 1.0
+        # Band-limited Fourier series for |sin(x)|*sin(x):
+        # b_k = -8 / (pi * k * (k^2 - 4)) for odd k = 1, 3, 5, 7, 9
+        # Computed with a single sin() + Chebyshev recurrence.
+        s1 = np.sin(phase_rad)
+        c2 = np.float32(1.0) - np.float32(2.0) * s1 * s1
+        out = np.float32(8.0 / (3.0 * np.pi)) * s1
+        s_prev = s1
+        s_cur = np.float32(2.0) * c2 * s1 + s1  # sin(3x)
+        for k, coeff in (
+            (3, -8.0 / (15.0 * np.pi)),
+            (5, -8.0 / (105.0 * np.pi)),
+            (7, -8.0 / (315.0 * np.pi)),
+            (9, -8.0 / (693.0 * np.pi)),
+        ):
+            gate = np.clip(
+                (np.float32(0.48) - np.float32(k) * dt_clamped) * np.float32(25.0),
+                np.float32(0.0),
+                np.float32(1.0),
+            )
+            out = out + np.float32(coeff) * gate * s_cur
+            if k < 9:
+                s_next = np.float32(2.0) * c2 * s_cur - s_prev
+                s_prev = s_cur
+                s_cur = s_next
+        return out
     if wave_type == 2:
-        tri = 1.0 - 4.0 * np.abs(frac - 0.5)
-        frac_half = (frac + 0.5) % 1.0
-        return tri + 8.0 * dt_clamped * (
-            _polyblamp(frac, dt_clamped) - _polyblamp(frac_half, dt_clamped)
+        tri = np.float32(1.0) - np.float32(4.0) * np.abs(frac - np.float32(0.5))
+        frac_half = np.remainder(frac + np.float32(0.5), np.float32(1.0))
+        out = tri + np.float32(8.0) * dt_clamped * (
+            _polyblamp_f32(frac, dt_clamped) - _polyblamp_f32(frac_half, dt_clamped)
         )
+        hi_mask = dt_clamped > np.float32(0.04)
+        if np.any(hi_mask):
+            ph_hi = phase_rad[hi_mask]
+            dt_hi = dt_clamped[hi_mask]
+            max_k = min(11, max(1, int(0.48 / float(np.min(dt_hi)))))
+            c1 = np.cos(ph_hi)
+            c2 = np.float32(2.0) * c1 * c1 - np.float32(1.0)
+            acc = np.zeros_like(c1, dtype=np.float32)
+            neg_eight_over_pi2 = np.float32(-8.0 / (np.pi * np.pi))
+            c_prev = c1
+            c_cur = c1
+            for k in range(1, max_k + 1, 2):
+                gate = np.clip(
+                    (np.float32(0.48) - np.float32(k) * dt_hi) * np.float32(25.0),
+                    np.float32(0.0),
+                    np.float32(1.0),
+                )
+                acc = acc + (neg_eight_over_pi2 / np.float32(k * k)) * gate * c_cur
+                if k + 2 <= max_k:
+                    c_next = np.float32(2.0) * c2 * c_cur - c_prev
+                    c_prev = c_cur
+                    c_cur = c_next
+            out[hi_mask] = acc
+        return out
     if wave_type == 3:
-        return (2.0 * frac - 1.0) - _polyblep(frac, dt_clamped)
-    frac_half = (frac + 0.5) % 1.0
-    return (
-        np.where(frac < 0.5, 1.0, -1.0)
-        + _polyblep(frac, dt_clamped)
-        - _polyblep(frac_half, dt_clamped)
+        # Band-limited sawtooth: exact PolyBLEP at low/mid dt, exact harmonic sum at high dt
+        out = (np.float32(2.0) * frac - np.float32(1.0)) - _polyblep_f32(
+            frac, dt_clamped
+        )
+        hi_mask = dt_clamped > np.float32(0.04)
+        if np.any(hi_mask):
+            ph_hi = phase_rad[hi_mask]
+            dt_hi = dt_clamped[hi_mask]
+            max_k = min(12, max(1, int(0.48 / float(np.min(dt_hi)))))
+            s1 = np.sin(ph_hi)
+            c1 = np.cos(ph_hi)
+            acc = np.zeros_like(s1, dtype=np.float32)
+            sk = s1
+            ck = c1
+            two_over_pi = np.float32(2.0 / np.pi)
+            for k in range(1, max_k + 1):
+                gate = np.clip(
+                    (np.float32(0.48) - np.float32(k) * dt_hi) * np.float32(25.0),
+                    np.float32(0.0),
+                    np.float32(1.0),
+                )
+                # Standard upward sawtooth (2*frac - 1) has Fourier series -(2/pi)*sum(sin(k*x)/k)
+                acc = acc - (two_over_pi / np.float32(k)) * gate * sk
+                if k < max_k:
+                    sk_next = sk * c1 + ck * s1
+                    ck = ck * c1 - sk * s1
+                    sk = sk_next
+            out[hi_mask] = acc
+        return out
+    # wave_type == 4 (square)
+    frac_half = np.remainder(frac + np.float32(0.5), np.float32(1.0))
+    out = (
+        np.where(frac < np.float32(0.5), np.float32(1.0), np.float32(-1.0))
+        + _polyblep_f32(frac, dt_clamped)
+        - _polyblep_f32(frac_half, dt_clamped)
     )
+    hi_mask = dt_clamped > np.float32(0.04)
+    if np.any(hi_mask):
+        ph_hi = phase_rad[hi_mask]
+        dt_hi = dt_clamped[hi_mask]
+        max_k = min(11, max(1, int(0.48 / float(np.min(dt_hi)))))
+        s1 = np.sin(ph_hi)
+        c2 = np.float32(1.0) - np.float32(2.0) * s1 * s1
+        acc = np.zeros_like(s1, dtype=np.float32)
+        four_over_pi = np.float32(4.0 / np.pi)
+        s_prev = s1
+        s_cur = s1
+        for k in range(1, max_k + 1, 2):
+            gate = np.clip(
+                (np.float32(0.48) - np.float32(k) * dt_hi) * np.float32(25.0),
+                np.float32(0.0),
+                np.float32(1.0),
+            )
+            acc = acc + (four_over_pi / np.float32(k)) * gate * s_cur
+            if k + 2 <= max_k:
+                if k == 1:
+                    s_next = np.float32(2.0) * c2 * s1 + s1
+                else:
+                    s_next = np.float32(2.0) * c2 * s_cur - s_prev
+                s_prev = s_cur
+                s_cur = s_next
+        out[hi_mask] = acc
+    return out
 
 
 def _osc_wave(
@@ -148,76 +279,43 @@ def _osc_wave(
 ) -> np.ndarray:
     """Evaluate DrumSynth overtone waveform (0=sine, 1=|sin|*sin, 2=tri, 3=saw, 4=square).
 
-    Non-sine waveforms run at 4x oversampling with `soxr` HQ decimation so
-    aliasing stays well below -50 dBc across high overtone frequencies.
+    Uses fast band-limited float32 synthesis (PolyBLEP / PolyBLAMP + Chebyshev
+    Nyquist-gated harmonics for high-frequency regimes) to keep aliasing well
+    below -45 dBc without 4x oversampling or resampling overhead.
     """
     if wave_type == 0:
         return np.sin(phase)
-    phase_f = np.asarray(phase, dtype=np.float64)
-    if phase_f.size == 0:
-        return np.empty_like(phase_f, dtype=np.float64)
-    dt_is_scalar = dt is not None and np.ndim(dt) == 0
+    phase_f64 = np.asarray(phase, dtype=np.float64)
+    if phase_f64.size == 0:
+        return np.empty_like(phase_f64, dtype=np.float64)
+    # Wrap phase in float64 for exact cycle precision even at long durations, then work in float32
+    inv_2pi = 1.0 / (2.0 * np.pi)
+    frac = np.remainder(phase_f64 * inv_2pi, 1.0).astype(np.float32)
+    phase_rad = frac * np.float32(2.0 * np.pi)
     if dt is None:
-        if phase_f.size >= 2:
-            dphi = np.empty_like(phase_f, dtype=np.float64)
-            dphi[1:] = np.diff(phase_f)
+        if phase_f64.size >= 2:
+            dphi = np.empty_like(phase_f64, dtype=np.float64)
+            dphi[1:] = np.diff(phase_f64)
             dphi[0] = dphi[1]
-            dt_arr = np.abs(dphi) / (2.0 * np.pi)
-        else:
-            dt_arr = np.full_like(phase_f, 1e-9, dtype=np.float64)
-    elif dt_is_scalar:
-        dt_arr = np.empty(0, dtype=np.float64)
-    else:
-        dt_arr = np.broadcast_to(np.asarray(dt, dtype=np.float64), phase_f.shape)
-    if phase_f.size == 1:
-        if dt_is_scalar:
-            dt_clamped = np.full(
-                phase_f.shape,
-                float(np.clip(abs(float(dt)), 1e-9, 0.49)),  # type: ignore[arg-type]
-                dtype=np.float64,
+            dt_f32 = np.clip(
+                (np.abs(dphi) * inv_2pi).astype(np.float32),
+                np.float32(1e-6),
+                np.float32(0.49),
             )
         else:
-            dt_clamped = np.clip(np.abs(dt_arr), 1e-9, 0.49)
-        return _osc_wave_raw(phase_f, wave_type, dt_clamped)
-
-    os_factor = 4
-    pad = 64
-    n = phase_f.size
-    n_pad = n + 2 * pad
-
-    # Linearly extrapolate phase by `pad` samples at start and `pad + 1` at end so
-    # all `n_pad * os_factor` sub-samples interpolate cleanly without end clamping.
-    d0 = phase_f[1] - phase_f[0]
-    d1 = phase_f[-1] - phase_f[-2]
-    pre = phase_f[0] + d0 * np.arange(-pad, 0, dtype=np.float64)
-    post = phase_f[-1] + d1 * np.arange(1, pad + 2, dtype=np.float64)
-    phase_ext = np.concatenate((pre, phase_f, post))
-
-    x_1x = np.arange(n_pad + 1, dtype=np.float64)
-    x_os = np.arange(n_pad * os_factor, dtype=np.float64) / os_factor
-    phase_os = np.interp(x_os, x_1x, phase_ext)
-    if dt_is_scalar:
-        dt_os_clamped = np.broadcast_to(
-            np.float64(
-                np.clip(abs(float(dt)) / os_factor, 1e-9, 0.49)  # type: ignore[arg-type]
-            ),
-            phase_os.shape,
-        )
+            dt_f32 = np.full(phase_f64.shape, np.float32(1e-6), dtype=np.float32)
+    elif np.ndim(dt) == 0:
+        dt_val = np.float32(np.clip(abs(float(dt)), 1e-6, 0.49))  # type: ignore[arg-type]
+        dt_f32 = np.broadcast_to(dt_val, phase_f64.shape)
     else:
-        dt_ext = np.pad(dt_arr, (pad, pad + 1), mode="edge")
-        dt_os = np.interp(x_os, x_1x, dt_ext) / os_factor
-        dt_os_clamped = np.clip(np.abs(dt_os), 1e-9, 0.49)
-
-    y_os = _osc_wave_raw(phase_os, wave_type, dt_os_clamped)
-    down = soxr.resample(
-        np.ascontiguousarray(y_os, dtype=np.float32),
-        SAMPLE_RATE * os_factor,
-        SAMPLE_RATE,
-        quality="HQ",
-    ).astype(np.float64, copy=False)
-    if down.size < pad + n:
-        down = np.pad(down, (0, pad + n - down.size))
-    return down[pad : pad + n]
+        dt_f32 = np.clip(
+            np.abs(np.broadcast_to(np.asarray(dt, dtype=np.float32), phase_f64.shape)),
+            np.float32(1e-6),
+            np.float32(0.49),
+        )
+    return _osc_wave_raw_f32(frac, phase_rad, wave_type, dt_f32).astype(
+        np.float64, copy=False
+    )
 
 
 def _pan_gains(pan: float) -> tuple[float, float]:

@@ -46,7 +46,6 @@ from vibewhl.core.routing_types import (
     SendTap,  # noqa: F401
     _normalize_sends,  # noqa: F401
 )
-from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.master import master_bus
 from vibewhl.instruments._tuning import TuningProtocol, validate_tuning
@@ -299,6 +298,25 @@ class Track:
         self.fader_db = validate_finite_float("Track.fader_db", self.fader_db)
         self.width = validate_finite_float("Track.width", self.width, min_value=0.0)
         self.delay_ms = validate_finite_float("Track.delay_ms", self.delay_ms)
+        if self.groove is not None:
+            from vibewhl.theory.groove import GrooveTemplate
+
+            if not isinstance(self.groove, (str, GrooveTemplate)):
+                from vibewhl.core.errors import TypeValidationError
+
+                raise TypeValidationError(
+                    f"Track.groove must be a groove name (str), GrooveTemplate, or None, "
+                    f"got {type(self.groove).__name__}",
+                    parameter="Track.groove",
+                    expected_type="str | GrooveTemplate | None",
+                    actual_type=type(self.groove).__name__,
+                )
+            if isinstance(self.groove, str) and not self.groove.strip():
+                raise ParameterValidationError(
+                    "Track.groove string name must be non-empty",
+                    parameter="Track.groove",
+                    value=self.groove,
+                )
         self.groove_sync = bool(self.groove_sync)
         self.groove_timing_amount = validate_finite_float(
             "Track.groove_timing_amount",
@@ -483,6 +501,9 @@ class FolderTrack:
     muted: bool = False
     solo: bool = False
     color: str | None = None
+    _synced_bus_state: tuple[Any, ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         self.name = str(self.name).strip()

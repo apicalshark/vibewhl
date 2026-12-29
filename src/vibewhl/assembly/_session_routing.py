@@ -16,7 +16,6 @@ from vibewhl.core.modulation import (
     evaluate_modulation_graph,
 )
 from vibewhl.core.timeline import Timeline
-from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.theory._suggestions import format_unknown_name_error
 
 if TYPE_CHECKING:
@@ -59,6 +58,9 @@ class _SessionRoutingMixin(_SessionMixinHost):
         Callable[[tuple[str, str]], str],
     ]:
         """Build unified DAG across Tracks, Buses, Sidechains, and Modulators."""
+        from vibewhl.assembly._session_folders import sync_summing_folders
+
+        sync_summing_folders(self)
         tl_eff = tl or self.timeline
         bus_names = list(self.buses)
         nodes: list[tuple[str, str]] = [
@@ -321,6 +323,9 @@ class _SessionRoutingMixin(_SessionMixinHost):
         mod_entries: list[tuple[str | None, str | None, ModulationRoute]] | None = None,
     ) -> tuple[set[str], set[str], set[str], set[str], set[str], set[str]]:
         """Resolve rendered (active) vs audible vs master-routed tracks and buses."""
+        from vibewhl.assembly._session_folders import sync_summing_folders
+
+        sync_summing_folders(self)
         solo_tracks = {
             name for name in self.tracks if self._is_effectively_soloed("track", name)
         }

@@ -264,9 +264,13 @@ def apply_binaural_crossfeed(
     n = buf.num_samples
     x = buf.data.astype(np.float64, copy=False)
 
-    # Lowpass filter for acoustic head-shadow crossfeed bleed
+    # Complementary M/S-neutral BS2B crossfeed:
+    # Mid (L+R)/2 passes through untouched (0.00 dB comb notch and 0.00 dB HF drop),
+    # while Side (L-R)/2 receives low-passed, ITD-delayed contralateral head-shadow
+    # bleed so hard-panned signals get exact feed_db LF bleed with HF head shadow.
+    diff = x[1] - x[0]
     sos_lp = signal.butter(1, fc, btype="lowpass", fs=sr, output="sos")
-    bleed = safe_sosfilt(sos_lp, x, axis=1)
+    bleed = safe_sosfilt(sos_lp, diff[np.newaxis, :], axis=1)[0]
 
     # Interaural time delay (ITD) in samples via linear interpolation
     delay_samps = (dus * 1e-6) * float(sr)
@@ -276,19 +280,18 @@ def apply_binaural_crossfeed(
         delayed = np.zeros_like(bleed)
         if d_int < n:
             if frac <= 1e-6:
-                delayed[:, d_int:] = bleed[:, : n - d_int]
+                delayed[d_int:] = bleed[: n - d_int]
             else:
-                delayed[:, d_int:] = (1.0 - frac) * bleed[:, : n - d_int]
+                delayed[d_int:] = (1.0 - frac) * bleed[: n - d_int]
                 if d_int + 1 < n:
-                    delayed[:, d_int + 1 :] += frac * bleed[:, : n - d_int - 1]
+                    delayed[d_int + 1 :] += frac * bleed[: n - d_int - 1]
         bleed = delayed
 
     feed_gain = 10.0 ** (fdb / 20.0)
-    # Energy-preserving normalization so mono low-frequency level stays unity
-    norm = 1.0 / (1.0 + feed_gain)
+    cross_scale = feed_gain / (1.0 + feed_gain)
     out = np.empty_like(x)
-    out[0] = (x[0] + feed_gain * bleed[1]) * norm
-    out[1] = (x[1] + feed_gain * bleed[0]) * norm
+    out[0] = x[0] + cross_scale * bleed
+    out[1] = x[1] - cross_scale * bleed
     return AudioBuffer(out.astype(np.float32))
 
 
@@ -373,6 +376,15 @@ def apply_control_room_dsp(
     eff_mode = "mono" if (mono and channel_mode == "stereo") else channel_mode
     if eff_mode != "stereo":
         cur = apply_channel_mode(cur, eff_mode)
+    if not isinstance(gain_match, bool):
+        from vibewhl.core.errors import TypeValidationError
+
+        raise TypeValidationError(
+            f"gain_match must be a bool, got {type(gain_match).__name__}",
+            parameter="gain_match",
+            expected_type="bool",
+            actual_type=type(gain_match).__name__,
+        )
     if gain_match:
         from vibewhl.fx._gain_match import apply_gain_match
 

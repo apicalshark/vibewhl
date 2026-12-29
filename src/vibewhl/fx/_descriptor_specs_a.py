@@ -203,6 +203,7 @@ _BUILTIN_STAGE_SPECS_A: tuple[dict[str, Any], ...] = (
         "category": "reverb",
         "tags": ("reverb", "space"),
         "description": "Algorithmic Freeverb-style stereo reverb.",
+        "has_internal_mix": True,
         "stream_safe": True,
     },
     {
@@ -294,6 +295,7 @@ _BUILTIN_STAGE_SPECS_A: tuple[dict[str, Any], ...] = (
         "category": "reverb",
         "tags": ("reverb", "space", "convolution"),
         "description": "True stereo convolution reverb with Abbey Road wet-return filtering.",
+        "has_internal_mix": True,
     },
     {
         "name": "mono_below",

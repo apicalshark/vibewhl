@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import warnings
+from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated
@@ -23,7 +24,7 @@ from vibewhl.core.dsp import (
     validate_oversample,
     validate_tail_sec,
 )
-from vibewhl.core.errors import VibewhlDeprecationWarning
+from vibewhl.core.errors import ParameterValidationError, VibewhlDeprecationWarning
 from vibewhl.core.params import Param
 from vibewhl.fx.validation import (
     validate_drive_db,
@@ -550,15 +551,110 @@ def _resolve_wet_dry_mix(
     )
 
 
+def _resolve_legacy_reverb_mix(
+    mix: float | None,
+    wet: float | None,
+    dry: float | None,
+    *,
+    default_wet: float,
+    default_dry: float,
+) -> tuple[float | None, float]:
+    """Convert optional legacy ``wet``/``dry`` into canonical ``(mix, output_scale)`` without mutating warning filters."""
+    if wet is None and dry is None:
+        return mix, 1.0
+    eff_wet = default_wet if wet is None else float(wet)
+    eff_dry = default_dry if dry is None else float(dry)
+    if eff_wet >= 0.0 and eff_dry >= 0.0:
+        total = eff_wet + eff_dry
+        if total <= 1e-12:
+            return 0.0, 0.0
+        return eff_wet / total, total
+    return float(np.clip(eff_wet, 0.0, 1.0)), 1.0
+
+
+def _apply_legacy_reverb_scale(buf: AudioBuffer, scale: float) -> AudioBuffer:
+    """Apply legacy wet+dry output scale when non-unit."""
+    if abs(scale - 1.0) > 1e-6:
+        return AudioBuffer(
+            (buf.data * np.float32(scale)).astype(np.float32, copy=False)
+        )
+    return buf
+
+
+def _build_shimmer_stage_fn(
+    *,
+    stage_name: str,
+    fn: Callable[..., AudioBuffer],
+    preset: str,
+    wet: float | None,
+    dry: float | None,
+    mix: float | None,
+    rt60_sec: float,
+    shift_semitones: float,
+    feedback: float,
+    hp_hz: float,
+    lp_hz: float,
+    preserve_tail: bool,
+    tail_sec: float | None,
+) -> Callable[[AudioBuffer], AudioBuffer]:
+    """Validate and build a thread-safe render stage for shimmer/supermassive reverb."""
+    if mix is not None and (wet is not None or dry is not None):
+        raise ParameterValidationError(
+            f"FXChain.{stage_name}: cannot specify both 'mix' and legacy 'wet'/'dry' parameters"
+        )
+    if wet is not None or dry is not None:
+        warnings.warn(
+            f"FXChain.{stage_name}: 'wet'/'dry' parameters are deprecated; use 'mix' instead.",
+            VibewhlDeprecationWarning,
+            stacklevel=3,
+        )
+    validate_shimmer_reverb_preset(preset)
+    validate_tail_sec(tail_sec)
+    eff_mix, legacy_scale = _resolve_legacy_reverb_mix(
+        mix, wet, dry, default_wet=0.35, default_dry=1.0
+    )
+
+    def _apply(b: AudioBuffer) -> AudioBuffer:
+        return _apply_legacy_reverb_scale(
+            fn(
+                b,
+                preset=preset,
+                mix=eff_mix,
+                rt60_sec=rt60_sec,
+                shift_semitones=shift_semitones,
+                feedback=feedback,
+                hp_hz=hp_hz,
+                lp_hz=lp_hz,
+                preserve_tail=preserve_tail,
+                tail_sec=tail_sec,
+            ),
+            legacy_scale,
+        )
+
+    return _apply
+
+
 def convolve_reverb(
     buf: AudioBuffer,
     *,
     preset: str = "concert_hall",
     wet: Annotated[
-        float | None, Param(min=0.0, unit="ratio", description="Wet reverb send level")
+        float | None,
+        Param(
+            min=0.0,
+            unit="ratio",
+            description="Wet reverb send level",
+            deprecated=True,
+        ),
     ] = None,
     dry: Annotated[
-        float | None, Param(min=0.0, unit="ratio", description="Dry pass-through level")
+        float | None,
+        Param(
+            min=0.0,
+            unit="ratio",
+            description="Dry pass-through level",
+            deprecated=True,
+        ),
     ] = None,
     mix: Annotated[
         float | None,
@@ -796,10 +892,21 @@ def shimmer_reverb(
     preset: str = "shimmer",
     wet: Annotated[
         float | None,
-        Param(min=0.0, unit="ratio", description="Wet shimmer reverb level"),
+        Param(
+            min=0.0,
+            unit="ratio",
+            description="Wet shimmer reverb level",
+            deprecated=True,
+        ),
     ] = None,
     dry: Annotated[
-        float | None, Param(min=0.0, unit="ratio", description="Dry pass-through level")
+        float | None,
+        Param(
+            min=0.0,
+            unit="ratio",
+            description="Dry pass-through level",
+            deprecated=True,
+        ),
     ] = None,
     mix: Annotated[
         float | None,
@@ -914,10 +1021,22 @@ def supermassive_reverb(
     *,
     preset: str = "supermassive",
     wet: Annotated[
-        float | None, Param(min=0.0, unit="ratio", description="Wet reverb level")
+        float | None,
+        Param(
+            min=0.0,
+            unit="ratio",
+            description="Wet reverb level",
+            deprecated=True,
+        ),
     ] = None,
     dry: Annotated[
-        float | None, Param(min=0.0, unit="ratio", description="Dry pass-through level")
+        float | None,
+        Param(
+            min=0.0,
+            unit="ratio",
+            description="Dry pass-through level",
+            deprecated=True,
+        ),
     ] = None,
     mix: Annotated[
         float | None,

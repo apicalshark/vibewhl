@@ -28,7 +28,6 @@ from vibewhl.core.freeze import (
     validate_freeze_mode,
 )
 from vibewhl.core.playlist import AudioClip, AutomationClip
-from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 
 if TYPE_CHECKING:
     from vibewhl.assembly._session_typing import _SessionMixinHost

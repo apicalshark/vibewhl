@@ -488,8 +488,8 @@ class ExportMetadata:
             raise TypeValidationError(
                 f"Metadata field 'cover_art' must be bytes or Path, got {type(self.cover_art).__name__}",
                 parameter="cover_art",
-                expected="bytes | Path",
-                actual=type(self.cover_art).__name__,
+                expected_type="bytes | Path",
+                actual_type=type(self.cover_art).__name__,
             )
         if isinstance(self.cover_art, str):
             object.__setattr__(self, "cover_art", Path(self.cover_art))
@@ -499,15 +499,15 @@ class ExportMetadata:
             raise TypeValidationError(
                 f"Metadata field 'cover_art_mime' must be a string, got {type(self.cover_art_mime).__name__}",
                 parameter="cover_art_mime",
-                expected="str",
-                actual=type(self.cover_art_mime).__name__,
+                expected_type="str",
+                actual_type=type(self.cover_art_mime).__name__,
             )
         if self.bwf is not None and not isinstance(self.bwf, BwfMetadata):
             raise TypeValidationError(
                 f"Metadata field 'bwf' must be BwfMetadata or None, got {type(self.bwf).__name__}",
                 parameter="bwf",
-                expected="BwfMetadata | None",
-                actual=type(self.bwf).__name__,
+                expected_type="BwfMetadata | None",
+                actual_type=type(self.bwf).__name__,
             )
         if self.cue_markers:
             norm_cues = tuple(self.cue_markers)
@@ -516,8 +516,8 @@ class ExportMetadata:
                     raise TypeValidationError(
                         f"cue_markers entries must be CueMarker instances, got {type(cm).__name__}",
                         parameter="cue_markers",
-                        expected="CueMarker",
-                        actual=type(cm).__name__,
+                        expected_type="CueMarker",
+                        actual_type=type(cm).__name__,
                     )
             object.__setattr__(self, "cue_markers", norm_cues)
         if self.sampler_loop is not None and not isinstance(
@@ -526,8 +526,8 @@ class ExportMetadata:
             raise TypeValidationError(
                 f"Metadata field 'sampler_loop' must be SamplerLoop or None, got {type(self.sampler_loop).__name__}",
                 parameter="sampler_loop",
-                expected="SamplerLoop | None",
-                actual=type(self.sampler_loop).__name__,
+                expected_type="SamplerLoop | None",
+                actual_type=type(self.sampler_loop).__name__,
             )
         if self.acid is not None and not isinstance(self.acid, AcidMetadata):
             raise TypeValidationError(

@@ -44,6 +44,10 @@ __all__ = [
     "format_cues_srt",
     "format_cues_vtt",
     "import_timeline_cues",
+    "otio_check_depth",
+    "otio_parse_rational_seconds",
+    "otio_rational_time",
+    "otio_serialize_cues_markers",
     "parse_cues_csv",
     "parse_cues_edl",
     "parse_cues_fcpxml",
@@ -813,14 +817,20 @@ def parse_cues_vtt(
 # ---------------------------------------------------------------------------
 
 
-def _otio_check_depth(obj: Any, *, max_depth: int = _MAX_OTIO_DEPTH) -> None:
+def otio_check_depth(
+    obj: Any,
+    *,
+    max_depth: int = _MAX_OTIO_DEPTH,
+    parameter: str = "raw",
+) -> None:
+    """Validate that a parsed OTIO JSON tree does not exceed ``max_depth``."""
     stack: list[tuple[Any, int]] = [(obj, 0)]
     while stack:
         cur, depth = stack.pop()
         if depth > max_depth:
             raise ParameterValidationError(
                 f"OTIO JSON nesting depth exceeds maximum allowed ({max_depth}).",
-                parameter="raw",
+                parameter=parameter,
             )
         if isinstance(cur, dict):
             for v in cur.values():
@@ -832,7 +842,8 @@ def _otio_check_depth(obj: Any, *, max_depth: int = _MAX_OTIO_DEPTH) -> None:
                     stack.append((item, depth + 1))
 
 
-def _otio_rational_time(seconds: float, fps: float) -> dict[str, Any]:
+def otio_rational_time(seconds: float, fps: float) -> dict[str, Any]:
+    """Serialize ``seconds`` at ``fps`` as an OpenTimelineIO ``RationalTime.1`` dict."""
     frac_rate = Fraction(fps).limit_denominator(1001)
     frac_val = Fraction(seconds).limit_denominator(1000000) * frac_rate
     return {
@@ -842,7 +853,8 @@ def _otio_rational_time(seconds: float, fps: float) -> dict[str, Any]:
     }
 
 
-def _otio_parse_rational_seconds(rt: Any, default_fps: float = 24.0) -> float:
+def otio_parse_rational_seconds(rt: Any, default_fps: float = 24.0) -> float:
+    """Parse an OpenTimelineIO ``RationalTime.1`` dict into floating-point seconds."""
     if not isinstance(rt, dict):
         return 0.0
     val = rt.get("value", 0.0)
@@ -855,6 +867,56 @@ def _otio_parse_rational_seconds(rt: Any, default_fps: float = 24.0) -> float:
         return float(v_frac / r_frac)
     except (TypeError, ValueError, ZeroDivisionError):
         return 0.0
+
+
+def otio_serialize_cues_markers(
+    cues: Sequence[TimelineCue],
+    *,
+    fps: float = 24.0,
+    report: InterchangeReport | None = None,
+    report_prefix: str = "otio",
+    sort_by_start: bool = True,
+) -> list[dict[str, Any]]:
+    """Serialize ``TimelineCue`` entries into OpenTimelineIO ``Marker.2`` dicts."""
+    ordered = (
+        sorted(cues, key=lambda c: c.start_seconds) if sort_by_start else list(cues)
+    )
+    markers_json: list[dict[str, Any]] = []
+    for cue in ordered:
+        dur_s = (
+            max(0.0, cue.end_seconds - cue.start_seconds)
+            if cue.end_seconds is not None
+            else 0.0
+        )
+        markers_json.append(
+            {
+                "OTIO_SCHEMA": "Marker.2",
+                "name": cue.label,
+                "color": (cue.color or "GREEN").upper(),
+                "comment": cue.notes,
+                "marked_range": {
+                    "OTIO_SCHEMA": "TimeRange.1",
+                    "start_time": otio_rational_time(cue.start_seconds, fps),
+                    "duration": otio_rational_time(dur_s, fps),
+                },
+                "metadata": {
+                    "vibewhl": {
+                        "kind": cue.kind,
+                        "color": cue.color,
+                    }
+                },
+            }
+        )
+        if report is not None:
+            report.add_converted(
+                f"{report_prefix}:{cue.label or 'unnamed'}@{cue.start_seconds:.3f}s"
+            )
+    return markers_json
+
+
+_otio_check_depth = otio_check_depth
+_otio_rational_time = otio_rational_time
+_otio_parse_rational_seconds = otio_parse_rational_seconds
 
 
 def format_cues_otio(
@@ -874,35 +936,13 @@ def format_cues_otio(
         if report is not None
         else InterchangeReport(format="otio", direction="export")
     )
-    markers_json: list[dict[str, Any]] = []
-    for cue in sorted(cues, key=lambda c: c.start_seconds):
-        dur_s = (
-            max(0.0, cue.end_seconds - cue.start_seconds)
-            if cue.end_seconds is not None
-            else 0.0
-        )
-        markers_json.append(
-            {
-                "OTIO_SCHEMA": "Marker.2",
-                "name": cue.label,
-                "color": (cue.color or "GREEN").upper(),
-                "comment": cue.notes,
-                "marked_range": {
-                    "OTIO_SCHEMA": "TimeRange.1",
-                    "start_time": _otio_rational_time(cue.start_seconds, fps),
-                    "duration": _otio_rational_time(dur_s, fps),
-                },
-                "metadata": {
-                    "vibewhl": {
-                        "kind": cue.kind,
-                        "color": cue.color,
-                    }
-                },
-            }
-        )
-        active_report.add_converted(
-            f"otio:{cue.label or 'unnamed'}@{cue.start_seconds:.3f}s"
-        )
+    markers_json = otio_serialize_cues_markers(
+        cues,
+        fps=fps,
+        report=active_report,
+        report_prefix="otio",
+        sort_by_start=True,
+    )
     doc = {
         "OTIO_SCHEMA": "Timeline.1",
         "name": title or "vibewhl",

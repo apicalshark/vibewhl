@@ -20,6 +20,10 @@ import numpy as np
 import soxr
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.errors import (
+    ParameterValidationError,
+    validate_finite_float,
+)
 
 if TYPE_CHECKING:
     from vibewhl.core.timeline import Timeline
@@ -51,16 +55,10 @@ class WarpMarker:
     dest_beat: float
 
     def __post_init__(self) -> None:
-        src = float(self.source_sec)
-        dst = float(self.dest_beat)
-        if not math.isfinite(src) or src < 0.0:
-            raise ValueError(
-                f"WarpMarker.source_sec must be finite and >= 0, got {self.source_sec}"
-            )
-        if not math.isfinite(dst) or dst < 0.0:
-            raise ValueError(
-                f"WarpMarker.dest_beat must be finite and >= 0, got {self.dest_beat}"
-            )
+        src = validate_finite_float("source_sec", self.source_sec, min_value=0.0)
+        dst = validate_finite_float("dest_beat", self.dest_beat, min_value=0.0)
+        object.__setattr__(self, "source_sec", src)
+        object.__setattr__(self, "dest_beat", dst)
 
     def to_dict(self) -> dict[str, float]:
         """Serialize this warp marker to a JSON-safe dictionary."""
@@ -91,7 +89,12 @@ def validate_warp_mode(mode: str) -> WarpMode:
     norm = str(mode).strip().lower()
     if norm not in VALID_WARP_MODES:
         valid = ", ".join(VALID_WARP_MODES)
-        raise ValueError(f"Unknown warp_mode {mode!r}; expected one of: {valid}")
+        raise ParameterValidationError(
+            f"Unknown warp_mode {mode!r}; expected one of: {valid}",
+            parameter="warp_mode",
+            value=mode,
+            hint=f"Choose a valid warp mode from: {valid}.",
+        )
     return norm  # type: ignore[return-value]
 
 
@@ -651,9 +654,7 @@ def time_stretch_buffer(
     Pitch-preserving modes use bundled ``pedalboard.time_stretch`` (Rubber Band) with
     safe sub-256-sample fallbacks; ``'repitch'`` stays on ``soxr`` VHQ varispeed.
     """
-    r = float(rate)
-    if r <= 0.0 or not math.isfinite(r):
-        raise ValueError(f"rate must be a finite value > 0, got {rate}")
+    r = validate_finite_float("rate", rate, strictly_positive=True)
     warp_mode = validate_warp_mode(mode)
     if buf.num_samples == 0:
         return AudioBuffer.silence(
@@ -752,11 +753,17 @@ def pitch_shift_buffer(
     - ``formant_shift=0.0`` preserves the original vocal/melodic formant envelope.
     - Non-zero ``formant_shift`` shifts formants independently in semitones.
     """
-    total_semis = float(semitones) + float(detune_cents) / 100.0
+    semi = validate_finite_float("semitones", semitones)
+    cents = validate_finite_float("detune_cents", detune_cents)
+    total_semis = semi + cents / 100.0
     if not math.isfinite(total_semis):
-        raise ValueError(f"Pitch shift must be finite, got {total_semis}")
-    if formant_shift is not None and not math.isfinite(float(formant_shift)):
-        raise ValueError(f"formant_shift must be finite, got {formant_shift}")
+        raise ParameterValidationError(
+            f"Pitch shift must be finite, got {total_semis}",
+            parameter="semitones",
+            value=total_semis,
+        )
+    if formant_shift is not None:
+        validate_finite_float("formant_shift", formant_shift)
 
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
@@ -843,23 +850,32 @@ def apply_warp_markers(
     and strictly increasing destination time.
     """
     if len(markers) < 2:
-        raise ValueError(
-            "AudioClip warp_markers requires at least 2 (source_sec, dest_sec) points"
+        raise ParameterValidationError(
+            "AudioClip warp_markers requires at least 2 (source_sec, dest_sec) points",
+            parameter="markers",
+            value=len(markers),
+            hint="Provide at least two (source_sec, dest_sec) warp markers.",
         )
     warp_mode = validate_warp_mode(mode)
 
     src_times = np.array([float(m[0]) for m in markers], dtype=np.float64)
     dst_times = np.array([float(m[1]) for m in markers], dtype=np.float64)
     if not np.all(np.isfinite(src_times)) or not np.all(np.isfinite(dst_times)):
-        raise ValueError("AudioClip warp_markers values must be finite")
+        raise ParameterValidationError(
+            "AudioClip warp_markers values must be finite",
+            parameter="markers",
+            hint="Ensure all marker timestamps are finite numbers.",
+        )
     if (
         src_times[0] < 0.0
         or dst_times[0] < 0.0
         or np.any(np.diff(dst_times) <= 0.0)
         or np.any(np.diff(src_times) < 0.0)
     ):
-        raise ValueError(
-            "AudioClip warp_markers must be non-negative and increasing in source and dest time"
+        raise ParameterValidationError(
+            "AudioClip warp_markers must be non-negative and increasing in source and dest time",
+            parameter="markers",
+            hint="Sort markers with non-decreasing source_sec >= 0 and strictly increasing dest_sec >= 0.",
         )
 
     out_len = round(float(dst_times[-1]) * SAMPLE_RATE)
@@ -1009,20 +1025,21 @@ def build_tempo_sync_markers(
     beat span, subdivides ramps at ``step_beats`` resolution and pins every tempo knot
     and integer beat boundary so rendered audio aligns within 1 sample of beat boundaries.
     """
-    if trimmed_seconds <= 0.0:
+    trimmed_s = validate_finite_float("trimmed_seconds", trimmed_seconds)
+    if trimmed_s <= 0.0:
         return [(0.0, 0.0)]
-    if source_bpm <= 0.0:
-        raise ValueError(f"source_bpm must be > 0, got {source_bpm}")
+    src_bpm = validate_finite_float("source_bpm", source_bpm, strictly_positive=True)
+    start_b = validate_finite_float("start_beat", start_beat)
+    step_b = validate_finite_float("step_beats", step_beats, strictly_positive=True)
 
-    total_beats = float(trimmed_seconds) * (float(source_bpm) / 60.0)
-    start_b = float(start_beat)
+    total_beats = trimmed_s * (src_bpm / 60.0)
     end_b = start_b + total_beats
     start_sec = timeline.beats_to_seconds(start_b)
 
     # Fast check: no tempo_points -> single segment
     if not timeline.tempo_points:
         dst_sec = timeline.beats_to_seconds(end_b) - start_sec
-        return [(0.0, 0.0), (float(trimmed_seconds), float(dst_sec))]
+        return [(0.0, 0.0), (trimmed_s, float(dst_sec))]
 
     # Collect critical beat offsets inside [0, total_beats]
     knots: set[float] = {0.0, total_beats}
@@ -1032,7 +1049,7 @@ def build_tempo_sync_markers(
             knots.add(rel)
 
     # Also include integer beat boundaries and subdivide tempo-ramp intervals
-    step = max(0.0625, float(step_beats))
+    step = max(0.0625, step_b)
     sorted_knots = sorted(knots)
     all_beats: set[float] = set(sorted_knots)
 
@@ -1080,20 +1097,28 @@ def rebase_warp_markers(
     source and destination coordinates in ``rebased_markers`` start at ``0.0``.
     """
     if len(markers) < 2:
-        raise ValueError("rebase_warp_markers requires at least 2 markers")
-    if not math.isfinite(float(window_start_dst)) or not math.isfinite(
-        float(window_end_dst)
-    ):
-        raise ValueError("window_start_dst and window_end_dst must be finite")
-    if window_end_dst <= window_start_dst:
-        raise ValueError(
-            f"window_end_dst ({window_end_dst}) must be > window_start_dst ({window_start_dst})"
+        raise ParameterValidationError(
+            "rebase_warp_markers requires at least 2 markers",
+            parameter="markers",
+            value=len(markers),
+            hint="Provide at least two (source_sec, dest) warp markers.",
+        )
+    w_start = validate_finite_float("window_start_dst", window_start_dst)
+    w_end = validate_finite_float("window_end_dst", window_end_dst)
+    if w_end <= w_start:
+        raise ParameterValidationError(
+            f"window_end_dst ({window_end_dst}) must be > window_start_dst ({window_start_dst})",
+            parameter="window_end_dst",
+            value=window_end_dst,
         )
 
     src_arr = np.array([float(m[0]) for m in markers], dtype=np.float64)
     dst_arr = np.array([float(m[1]) for m in markers], dtype=np.float64)
     if not np.all(np.isfinite(src_arr)) or not np.all(np.isfinite(dst_arr)):
-        raise ValueError("rebase_warp_markers marker coordinates must be finite")
+        raise ParameterValidationError(
+            "rebase_warp_markers marker coordinates must be finite",
+            parameter="markers",
+        )
 
     lo = max(float(window_start_dst), float(dst_arr[0]))
     hi = min(float(window_end_dst), float(dst_arr[-1]))

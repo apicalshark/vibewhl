@@ -25,6 +25,7 @@ import typer
 
 from vibewhl.cli_common import (
     CompactOption,
+    DryRunOption,
     ForceOutputOption,
     ForceScaffoldOption,
     JsonOutOption,
@@ -117,13 +118,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 help="Optional target bit depth (16, 24, 32) for PCM audio.",
             ),
         ] = None,
-        dry_run: Annotated[
-            bool,
-            typer.Option(
-                "--dry-run",
-                help="Validate inputs and report planned conversion without writing files.",
-            ),
-        ] = False,
+        dry_run: DryRunOption = False,
         force: ForceOutputOption = False,
         json_out: JsonOutOption = False,
         compact: CompactOption = False,
@@ -137,7 +132,16 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
         _guard_overwrite(cli, output, force=force, dry_run=dry_run)
 
         if src_ext in _AUDIO_EXTS and dst_ext in _AUDIO_EXTS:
+            from vibewhl.core.export import ExportConfig, export_buffer
+
             target_fmt = _AUDIO_EXT_TO_FORMAT[dst_ext]
+            cfg_kwargs: dict[str, Any] = {"format": target_fmt}
+            if sample_rate is not None:
+                cfg_kwargs["sample_rate"] = sample_rate
+            if bit_depth is not None:
+                cfg_kwargs["bit_depth"] = bit_depth
+            export_cfg = ExportConfig(**cfg_kwargs)
+            _validate_readable_audio(source, label="Source audio file")
             if dry_run:
                 payload: dict[str, Any] = {
                     "dry_run": True,
@@ -155,17 +159,11 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                     )
                 return
 
-            from vibewhl.core.export import ExportConfig, export_buffer
             from vibewhl.core.stream import read_audio_file
 
             buf = read_audio_file(source)
-            cfg_kwargs: dict[str, Any] = {"format": target_fmt}
-            if sample_rate is not None:
-                cfg_kwargs["sample_rate"] = sample_rate
-            if bit_depth is not None:
-                cfg_kwargs["bit_depth"] = bit_depth
             output.parent.mkdir(parents=True, exist_ok=True)
-            result = export_buffer(buf, output, config=ExportConfig(**cfg_kwargs))
+            result = export_buffer(buf, output, config=export_cfg)
             payload = {
                 "kind": "audio",
                 "source": str(source),
@@ -183,20 +181,6 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             return
 
         if src_ext in _SYMBOLIC_IN_EXTS and dst_ext in _SYMBOLIC_OUT_EXTS:
-            if dry_run:
-                payload = {
-                    "dry_run": True,
-                    "kind": "symbolic",
-                    "source": str(source),
-                    "output": str(output),
-                    "would_overwrite": output.exists(),
-                }
-                if use_json:
-                    cli._emit_json(payload)
-                else:
-                    typer.echo(f"[dry-run] Would convert symbolic {source} -> {output}")
-                return
-
             from vibewhl.core.midi_io import export_midi, import_midi
             from vibewhl.core.score_io import ScoreData, export_score, import_score
 
@@ -206,6 +190,22 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 score = ScoreData.from_midi_data(midi_data, title=source.stem)
             else:
                 score, in_report = import_score(source)
+
+            if dry_run:
+                payload = {
+                    "dry_run": True,
+                    "kind": "symbolic",
+                    "source": str(source),
+                    "output": str(output),
+                    "parts": list(score.parts.keys()),
+                    "bpm": score.bpm,
+                    "would_overwrite": output.exists(),
+                }
+                if use_json:
+                    cli._emit_json(payload)
+                else:
+                    typer.echo(f"[dry-run] Would convert symbolic {source} -> {output}")
+                return
 
             output.parent.mkdir(parents=True, exist_ok=True)
             out_report: Any | None = None
@@ -285,19 +285,13 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 help="Match EQ blend strength in [0.0, 1.0] when --reference is provided.",
             ),
         ] = 0.5,
-        dry_run: Annotated[
-            bool,
-            typer.Option(
-                "--dry-run",
-                help="Validate mastering parameters without writing output.",
-            ),
-        ] = False,
+        dry_run: DryRunOption = False,
         force: ForceOutputOption = False,
         json_out: JsonOutOption = False,
         compact: CompactOption = False,
     ) -> None:
         """Master an audio file using master_bus and DELIVERY_PRESETS."""
-        from vibewhl.fx.master import DELIVERY_PRESETS, master_bus
+        from vibewhl.fx.master import DELIVERY_PRESETS, master_bus, resolve_master_look
 
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
         require_source_exists(source, label="Source file")
@@ -305,9 +299,11 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             raise AssetNotFoundError(
                 f"Reference file not found: {reference}", path=str(reference)
             )
-        if not (0.0 <= float(match_amount) <= 1.0):
+        if not math.isfinite(float(match_amount)) or not (
+            0.0 <= float(match_amount) <= 1.0
+        ):
             raise cli.CLIInvalidArgumentError(
-                f"--match-amount must be in [0.0, 1.0]; got {match_amount!r}."
+                f"--match-amount must be a finite number in [0.0, 1.0]; got {match_amount!r}."
             )
         _guard_overwrite(cli, output, force=force, dry_run=dry_run)
 
@@ -316,6 +312,8 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             raise cli.CLIInvalidArgumentError(
                 f"Unknown delivery preset '{preset}'. Available presets: {valid}"
             )
+        if look is not None:
+            resolve_master_look(look)
 
         resolved_lufs = target_lufs
         resolved_ceil = ceiling_dbtp
@@ -329,6 +327,18 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             resolved_lufs = -14.0
         if resolved_ceil is None:
             resolved_ceil = -1.0
+        if not math.isfinite(float(resolved_lufs)):
+            raise cli.CLIInvalidArgumentError(
+                f"--target-lufs must be a finite number; got {resolved_lufs!r}."
+            )
+        if not math.isfinite(float(resolved_ceil)):
+            raise cli.CLIInvalidArgumentError(
+                f"--ceiling-dbtp must be a finite number; got {resolved_ceil!r}."
+            )
+
+        _validate_readable_audio(source, label="Source audio file")
+        if reference is not None:
+            _validate_readable_audio(reference, label="Reference audio file")
 
         if dry_run:
             payload: dict[str, Any] = {
@@ -901,13 +911,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             ),
         ] = None,
         scaffold: ScaffoldOption = None,
-        dry_run: Annotated[
-            bool,
-            typer.Option(
-                "--dry-run",
-                help="Import and inspect without writing output or scaffold files.",
-            ),
-        ] = False,
+        dry_run: DryRunOption = False,
         force: ForceScaffoldOption = False,
         json_out: JsonOutOption = False,
         compact: CompactOption = False,
@@ -919,6 +923,8 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
         require_source_exists(source, label="RPP file")
         if output is not None:
             _guard_overwrite(cli, output, force=force, dry_run=dry_run)
+        if scaffold is not None:
+            _guard_overwrite(cli, scaffold / "song.py", force=force, dry_run=dry_run)
 
         session, report = import_rpp(source)
         payload: dict[str, Any] = {
@@ -1347,12 +1353,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 help="Static phase rotation angle in degrees (default 0.0).",
             ),
         ] = 0.0,
-        dry_run: Annotated[
-            bool,
-            typer.Option(
-                "--dry-run", help="Validate restoration options without writing output."
-            ),
-        ] = False,
+        dry_run: DryRunOption = False,
         force: ForceOutputOption = False,
         json_out: JsonOutOption = False,
         compact: CompactOption = False,
@@ -1360,10 +1361,61 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
         """Apply pure-Python audio restoration DSP stages to an audio file."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
         require_source_exists(source, label="Source file")
-        if not (0.0 <= float(mix) <= 1.0):
+        if not math.isfinite(float(mix)) or not (0.0 <= float(mix) <= 1.0):
             raise cli.CLIInvalidArgumentError(
-                f"--mix must be in [0.0, 1.0]; got {mix!r}."
+                f"--mix must be a finite number in [0.0, 1.0]; got {mix!r}."
             )
+        if not math.isfinite(float(reduction_db)) or float(reduction_db) < 0.0:
+            raise cli.CLIInvalidArgumentError(
+                f"--reduction-db must be a finite non-negative number; got {reduction_db!r}."
+            )
+        if not math.isfinite(float(hum_hz)) or float(hum_hz) <= 0.0:
+            raise cli.CLIInvalidArgumentError(
+                f"--hum-hz must be a finite positive number; got {hum_hz!r}."
+            )
+        if not math.isfinite(float(angle_deg)):
+            raise cli.CLIInvalidArgumentError(
+                f"--angle-deg must be a finite number; got {angle_deg!r}."
+            )
+        norm_repair_mode = repair_mode.strip().lower()
+        if norm_repair_mode not in {"attenuate", "replace"}:
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --repair-mode {repair_mode!r}; expected 'attenuate' or 'replace'."
+            )
+        norm_phase_mode = phase_mode.strip().lower()
+        if norm_phase_mode not in {"adaptive", "static"}:
+            raise cli.CLIInvalidArgumentError(
+                f"Invalid --phase-mode {phase_mode!r}; expected 'adaptive' or 'static'."
+            )
+        parsed_regions: list[tuple[float, float, float, float]] = []
+        for raw_reg in region or []:
+            parts = [p.strip() for p in raw_reg.split(",")]
+            if len(parts) != 4:
+                raise cli.CLIInvalidArgumentError(
+                    f"Invalid --region {raw_reg!r}; expected 'start_s,end_s,low_hz,high_hz'."
+                )
+            try:
+                r_start, r_end, r_lo, r_hi = (
+                    float(parts[0]),
+                    float(parts[1]),
+                    float(parts[2]),
+                    float(parts[3]),
+                )
+            except ValueError as exc:
+                raise cli.CLIInvalidArgumentError(
+                    f"Invalid numeric value in --region {raw_reg!r}: {exc}"
+                ) from exc
+            if (
+                not all(math.isfinite(v) for v in (r_start, r_end, r_lo, r_hi))
+                or r_start < 0.0
+                or r_end <= r_start
+                or r_lo < 0.0
+                or r_hi <= r_lo
+            ):
+                raise cli.CLIInvalidArgumentError(
+                    f"Invalid --region {raw_reg!r}; require 0 <= start_s < end_s and 0 <= low_hz < high_hz."
+                )
+            parsed_regions.append((r_start, r_end, r_lo, r_hi))
         valid_modes = {
             "denoise",
             "de_hum",
@@ -1382,6 +1434,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 f"Expected comma-separated stages from: {', '.join(sorted(valid_modes))}"
             )
         _guard_overwrite(cli, output, force=force, dry_run=dry_run)
+        _validate_readable_audio(source, label="Source audio file")
 
         if dry_run:
             payload: dict[str, Any] = {
@@ -1423,32 +1476,17 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             elif stage == "de_breath":
                 buf = _rest.de_breath(buf, mix=float(mix))
             elif stage == "spectral_repair":
-                parsed_regions: list[tuple[float, float, float, float]] = []
-                for raw_reg in region or []:
-                    parts = [p.strip() for p in raw_reg.split(",")]
-                    if len(parts) != 4:
-                        raise cli.CLIInvalidArgumentError(
-                            f"Invalid --region {raw_reg!r}; expected 'start_s,end_s,low_hz,high_hz'."
-                        )
-                    parsed_regions.append(
-                        (
-                            float(parts[0]),
-                            float(parts[1]),
-                            float(parts[2]),
-                            float(parts[3]),
-                        )
-                    )
                 buf = _rest.spectral_repair(
                     buf,
                     regions=parsed_regions,
-                    mode=repair_mode.strip().lower(),  # type: ignore[arg-type]
+                    mode=norm_repair_mode,  # type: ignore[arg-type]
                     attenuation_db=float(reduction_db),
                     mix=float(mix),
                 )
             elif stage == "phase_rotation":
                 buf = _rest.phase_rotation(
                     buf,
-                    mode=phase_mode.strip().lower(),  # type: ignore[arg-type]
+                    mode=norm_phase_mode,  # type: ignore[arg-type]
                     angle_deg=float(angle_deg),
                     mix=float(mix),
                 )
@@ -1697,26 +1735,14 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             "--no-cue",
             help="Skip generating the multi-track .cue sidecar sheet.",
         ),
-        dry_run: bool = typer.Option(
-            False,
-            "--dry-run",
-            help="Preview album mastering plan without writing output files.",
-        ),
+        dry_run: DryRunOption = False,
         force: bool = typer.Option(
             False,
             "--force",
             help="Overwrite existing files in the output directory.",
         ),
-        json_out: bool = typer.Option(
-            False,
-            "--json",
-            help="Emit machine-readable JSON output.",
-        ),
-        compact: bool = typer.Option(
-            False,
-            "--compact",
-            help="Emit compact JSON summary (implies --json).",
-        ),
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Master and sequence multiple audio files into an album with CUE, chapters, ReplayGain, and optional DDP."""
         from vibewhl.assembly.album import AlbumMontage
@@ -1865,24 +1891,9 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 help="Fail with exit code 1 if residual peak dBFS exceeds this threshold.",
             ),
         ] = None,
-        dry_run: Annotated[
-            bool,
-            typer.Option(
-                "--dry-run",
-                help="Validate inputs without running diff or writing files.",
-            ),
-        ] = False,
-        force: Annotated[
-            bool,
-            typer.Option(
-                "-f",
-                "--force",
-                help="Overwrite existing residual output file if present.",
-            ),
-        ] = False,
-        json_out: Annotated[
-            bool, typer.Option("--json", help="Print structured JSON output.")
-        ] = False,
+        dry_run: DryRunOption = False,
+        force: ForceOutputOption = False,
+        json_out: JsonOutOption = False,
         compact: CompactOption = False,
     ) -> None:
         """Run a pure-core audio null test (A - B) with optional alignment and gain matching."""
@@ -1968,18 +1979,10 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             float | None,
             typer.Option("--end", help="Optional explicit end time in seconds."),
         ] = None,
-        dry_run: Annotated[
-            bool, typer.Option("--dry-run", help="Validate without writing output.")
-        ] = False,
-        force: Annotated[
-            bool, typer.Option("-f", "--force", help="Overwrite existing output.")
-        ] = False,
-        json_out: Annotated[
-            bool, typer.Option("--json", help="Print structured JSON output.")
-        ] = False,
-        compact: Annotated[
-            bool, typer.Option("--compact", help="Emit single-line compact JSON.")
-        ] = False,
+        dry_run: DryRunOption = False,
+        force: ForceOutputOption = False,
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Trim leading/trailing silence or slice an audio file by time range."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
@@ -2095,18 +2098,10 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 "--prefix", help="Output filename prefix (default source stem)."
             ),
         ] = "",
-        dry_run: Annotated[
-            bool, typer.Option("--dry-run", help="Validate without writing files.")
-        ] = False,
-        force: Annotated[
-            bool, typer.Option("-f", "--force", help="Overwrite existing output files.")
-        ] = False,
-        json_out: Annotated[
-            bool, typer.Option("--json", help="Print structured JSON output.")
-        ] = False,
-        compact: Annotated[
-            bool, typer.Option("--compact", help="Emit single-line compact JSON.")
-        ] = False,
+        dry_run: DryRunOption = False,
+        force: ForceOutputOption = False,
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Split an audio file on silence into numbered WAV segments."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
@@ -2210,18 +2205,10 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 help="Optional silence gap in ms between clips (default 0.0).",
             ),
         ] = 0.0,
-        dry_run: Annotated[
-            bool, typer.Option("--dry-run", help="Validate without writing output.")
-        ] = False,
-        force: Annotated[
-            bool, typer.Option("-f", "--force", help="Overwrite existing output.")
-        ] = False,
-        json_out: Annotated[
-            bool, typer.Option("--json", help="Print structured JSON output.")
-        ] = False,
-        compact: Annotated[
-            bool, typer.Option("--compact", help="Emit single-line compact JSON.")
-        ] = False,
+        dry_run: DryRunOption = False,
+        force: ForceOutputOption = False,
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Concatenate multiple audio files with optional silence gap or crossfade."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
@@ -2317,18 +2304,10 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 "--max-true-peak", help="Optional 8x VHQ true-peak ceiling in dBTP."
             ),
         ] = None,
-        dry_run: Annotated[
-            bool, typer.Option("--dry-run", help="Validate without writing output.")
-        ] = False,
-        force: Annotated[
-            bool, typer.Option("-f", "--force", help="Overwrite existing output.")
-        ] = False,
-        json_out: Annotated[
-            bool, typer.Option("--json", help="Print structured JSON output.")
-        ] = False,
-        compact: Annotated[
-            bool, typer.Option("--compact", help="Emit single-line compact JSON.")
-        ] = False,
+        dry_run: DryRunOption = False,
+        force: ForceOutputOption = False,
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Normalize an audio file by peak, RMS, integrated LUFS, or 8x true peak."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
@@ -2398,21 +2377,15 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
         fps: Annotated[
             float, typer.Option("--fps", help="Timeline frame rate (default 24.0).")
         ] = 24.0,
-        dry_run: Annotated[
-            bool, typer.Option("--dry-run", help="Validate without writing output.")
-        ] = False,
-        force: Annotated[
-            bool, typer.Option("-f", "--force", help="Overwrite existing output.")
-        ] = False,
-        json_out: Annotated[
-            bool, typer.Option("--json", help="Print structured JSON output.")
-        ] = False,
-        compact: Annotated[
-            bool, typer.Option("--compact", help="Emit single-line compact JSON.")
-        ] = False,
+        dry_run: DryRunOption = False,
+        force: ForceOutputOption = False,
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Export a Session script to OpenTimelineIO (.otio)."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
+        state = cli._get_cli_state(ctx)
+        debug_active = state.debug or cli._env_debug_enabled()
         if not script.exists():
             raise AssetNotFoundError(f"Script not found: {script}", path=str(script))
         if not math.isfinite(float(fps)) or float(fps) <= 0.0:
@@ -2422,14 +2395,21 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 value=fps,
             )
         _guard_overwrite(cli, output, force=force, dry_run=dry_run)
+
+        session, captured_stdout = cli._load_session_from_script_with_stdout(
+            script, capture_stdout=use_json, debug=debug_active
+        )
         if dry_run:
             payload: dict[str, Any] = {
                 "dry_run": True,
                 "script": str(script),
                 "output": str(output),
                 "fps": float(fps),
+                "tracks": list(session.tracks.keys()),
             }
             if use_json:
+                if captured_stdout:
+                    sys.stderr.write(captured_stdout)
                 cli._emit_json(payload)
             else:
                 typer.echo(f"[dry-run] Would export {script} -> {output} (fps={fps})")
@@ -2437,14 +2417,15 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
 
         from vibewhl.assembly.otio import export_otio
 
-        session, _captured = cli._load_session_from_script_with_stdout(script)
         rep = export_otio(session, output, fps=float(fps))
         out_payload = {
             "output": str(output),
             "lossless": bool(rep.is_lossless),
-            "report": rep.model_dump(mode="json"),
+            "report": cli._serialize_interchange_report(rep),
         }
         if use_json:
+            if captured_stdout:
+                sys.stderr.write(captured_stdout)
             cli._emit_json(out_payload)
         else:
             typer.echo(f"Exported OTIO timeline -> {output}")
@@ -2453,6 +2434,13 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
     def import_otio_cmd(
         ctx: typer.Context,
         source: Annotated[Path, typer.Argument(help="Input .otio file.")],
+        output: Annotated[
+            Path | None,
+            typer.Option(
+                "-o", "--output", help="Optional path to write Session inspect JSON."
+            ),
+        ] = None,
+        scaffold: ScaffoldOption = None,
         bpm: Annotated[
             float | None, typer.Option("--bpm", help="Optional BPM override.")
         ] = None,
@@ -2463,23 +2451,23 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 help="Allow media references outside the .otio parent directory.",
             ),
         ] = False,
-        json_out: Annotated[
-            bool, typer.Option("--json", help="Print structured JSON output.")
-        ] = False,
-        compact: Annotated[
-            bool, typer.Option("--compact", help="Emit single-line compact JSON.")
-        ] = False,
+        dry_run: DryRunOption = False,
+        force: ForceOutputOption = False,
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Inspect and validate importing an OpenTimelineIO (.otio) timeline."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
         if not source.exists():
             raise AssetNotFoundError(f"OTIO file not found: {source}", path=str(source))
+        if output is not None:
+            _guard_overwrite(cli, output, force=force, dry_run=dry_run)
         from vibewhl.assembly.otio import import_otio
 
         session, rep = import_otio(
             source, bpm=bpm, allow_external_paths=allow_external_paths
         )
-        payload = {
+        payload: dict[str, Any] = {
             "source": str(source),
             "title": str(session.title),
             "bpm": float(session.bpm),
@@ -2489,8 +2477,22 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             "marker_count": len(session.playlist.markers.markers),
             "section_count": len(session.playlist.sections.sections),
             "lossless": bool(rep.is_lossless),
-            "report": rep.model_dump(mode="json"),
+            "report": cli._serialize_interchange_report(rep),
+            "dry_run": dry_run,
         }
+        if not dry_run:
+            if scaffold is not None:
+                from vibewhl.cli_templates import scaffold_from_source
+
+                payload["scaffold"] = scaffold_from_source(
+                    source, scaffold, force=force, filename="song.py"
+                )
+            if output is not None:
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_text(
+                    json.dumps(session.inspect(), indent=2) + "\n", encoding="utf-8"
+                )
+                payload["output"] = str(output)
         if use_json:
             cli._emit_json(payload)
         else:
@@ -2524,18 +2526,10 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             float,
             typer.Option("--db-range", help="Dynamic range in dB (default 80.0)."),
         ] = 80.0,
-        dry_run: Annotated[
-            bool, typer.Option("--dry-run", help="Validate without writing output.")
-        ] = False,
-        force: Annotated[
-            bool, typer.Option("-f", "--force", help="Overwrite existing output.")
-        ] = False,
-        json_out: Annotated[
-            bool, typer.Option("--json", help="Print structured JSON output.")
-        ] = False,
-        compact: Annotated[
-            bool, typer.Option("--compact", help="Emit single-line compact JSON.")
-        ] = False,
+        dry_run: DryRunOption = False,
+        force: ForceOutputOption = False,
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Render a zero-dependency PNG or SVG audio plot."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
@@ -2678,18 +2672,10 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             str,
             typer.Option("--normalize", help="IR normalization: peak, l2, or none."),
         ] = "peak",
-        dry_run: Annotated[
-            bool, typer.Option("--dry-run", help="Validate without writing output.")
-        ] = False,
-        force: Annotated[
-            bool, typer.Option("-f", "--force", help="Overwrite existing output.")
-        ] = False,
-        json_out: Annotated[
-            bool, typer.Option("--json", help="Print structured JSON output.")
-        ] = False,
-        compact: Annotated[
-            bool, typer.Option("--compact", help="Emit single-line compact JSON.")
-        ] = False,
+        dry_run: DryRunOption = False,
+        force: ForceOutputOption = False,
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Generate Farina log-sine sweeps or deconvolve recorded sweeps into impulse responses."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
@@ -2821,7 +2807,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             str | None,
             typer.Option(
                 "--master-look",
-                help="Optional mastering look preset (e.g. 'transparent', 'warm', 'punchy').",
+                help="Optional mastering look preset (e.g. 'balanced', 'warm_tape', 'punchy').",
             ),
         ] = None,
         target_lufs: Annotated[
@@ -2867,25 +2853,15 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 help="Recurse into subdirectories when an input is a directory.",
             ),
         ] = False,
-        dry_run: Annotated[
-            bool,
-            typer.Option(
-                "--dry-run", help="Validate and plan outputs without writing files."
-            ),
-        ] = False,
-        force: Annotated[
-            bool,
-            typer.Option("-f", "--force", help="Overwrite existing output files."),
-        ] = False,
-        json_out: Annotated[
-            bool, typer.Option("--json", help="Emit JSON summary.")
-        ] = False,
-        compact: Annotated[
-            bool, typer.Option("--compact", help="Emit compact JSON (implies --json).")
-        ] = False,
+        dry_run: DryRunOption = False,
+        force: ForceOutputOption = False,
+        json_out: JsonOutOption = False,
+        compact: CompactOption = False,
     ) -> None:
         """Batch-process multiple audio files with FXChain, loudness targeting, and format conversion."""
-        use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
+        use_json = cli._enable_json_if_requested(
+            ctx, json_out or compact, compact=compact
+        )
         from vibewhl.assembly.batch_processor import batch_process_audio
 
         chain = None

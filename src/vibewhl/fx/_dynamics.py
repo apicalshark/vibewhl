@@ -27,8 +27,10 @@ def _compressor_kernel(
     one_minus_att = 1.0 - att_coeff
     one_minus_rel = 1.0 - rel_coeff
     unlinked = 1.0 - stereo_link
-    inv_ln10_20 = 20.0 / math.log(10.0)
     ln10_20 = math.log(10.0) / 20.0
+    log_thresh = threshold_db * ln10_20
+    thresh_lin = math.exp(log_thresh)
+    thresh_guard = max(1e-12, thresh_lin)
 
     for i in range(n):
         xl = float(left[i])
@@ -57,21 +59,15 @@ def _compressor_kernel(
                 env_r = 0.0
 
         gl = 1.0
-        if env_l > 1e-12:
-            env_l_db = math.log(env_l) * inv_ln10_20
-            if env_l_db > threshold_db:
-                gr_db = (threshold_db - env_l_db) * inv_ratio_slope
-                gl = math.exp(gr_db * ln10_20)
+        if env_l > thresh_guard:
+            gl = math.exp((log_thresh - math.log(env_l)) * inv_ratio_slope)
 
         if stereo_link >= 1.0:
             gr = gl
         else:
             gr = 1.0
-            if env_r > 1e-12:
-                env_r_db = math.log(env_r) * inv_ln10_20
-                if env_r_db > threshold_db:
-                    gr_db = (threshold_db - env_r_db) * inv_ratio_slope
-                    gr = math.exp(gr_db * ln10_20)
+            if env_r > thresh_guard:
+                gr = math.exp((log_thresh - math.log(env_r)) * inv_ratio_slope)
 
         out_l[i] = xl * gl
         out_r[i] = xr * gr
@@ -291,10 +287,9 @@ class StereoCompressor:
         if self.mix <= 0.0:
             return AudioBuffer(buf.data.copy())
 
-        x = np.ascontiguousarray(buf.data, dtype=np.float64)
+        x32 = np.ascontiguousarray(buf.data, dtype=np.float32)
         if self._is_fast_clean_path():
-            out_l = np.empty(buf.num_samples, dtype=np.float64)
-            out_r = np.empty(buf.num_samples, dtype=np.float64)
+            out32 = np.empty_like(x32, dtype=np.float32)
             att_s = max(1e-6, self.attack_ms * 1e-3)
             rel_s = max(1e-6, self.release_ms * 1e-3)
             att_coeff = math.exp(-1.0 / (att_s * SAMPLE_RATE))
@@ -302,10 +297,10 @@ class StereoCompressor:
             inv_ratio_slope = 1.0 - (1.0 / max(1.0, self.ratio))
             kernel = _get_jit_kernel(_compressor_kernel)
             self._env_l, self._env_r = kernel(
-                x[0],
-                x[1],
-                out_l,
-                out_r,
+                x32[0],
+                x32[1],
+                out32[0],
+                out32[1],
                 self.threshold_db,
                 inv_ratio_slope,
                 att_coeff,
@@ -314,27 +309,39 @@ class StereoCompressor:
                 self._env_l,
                 self._env_r,
             )
-            return AudioBuffer(np.vstack([out_l, out_r]).astype(np.float32))
+            return AudioBuffer._from_trusted(out32)
 
-        dry = x
+        dry = x32
         if self.mid_side:
-            inv_s2 = 1.0 / math.sqrt(2.0)
-            proc_in = np.vstack([(x[0] + x[1]) * inv_s2, (x[0] - x[1]) * inv_s2])
+            inv_s2 = np.float32(1.0 / math.sqrt(2.0))
+            proc_in = np.empty_like(x32, dtype=np.float32)
+            proc_in[0] = (x32[0] + x32[1]) * inv_s2
+            proc_in[1] = (x32[0] - x32[1]) * inv_s2
         else:
-            proc_in = x
+            proc_in = x32
 
         if self.sidechain is not None:
-            sc_raw = self.sidechain.pad_or_trim(buf.num_samples).data.astype(np.float64)
+            sc_raw = np.ascontiguousarray(
+                self.sidechain.pad_or_trim(buf.num_samples).data, dtype=np.float32
+            )
             if self.mid_side:
-                inv_s2 = 1.0 / math.sqrt(2.0)
-                sc_in = np.vstack(
-                    [(sc_raw[0] + sc_raw[1]) * inv_s2, (sc_raw[0] - sc_raw[1]) * inv_s2]
-                )
+                inv_s2 = np.float32(1.0 / math.sqrt(2.0))
+                sc_in = np.empty_like(sc_raw, dtype=np.float32)
+                sc_in[0] = (sc_raw[0] + sc_raw[1]) * inv_s2
+                sc_in[1] = (sc_raw[0] - sc_raw[1]) * inv_s2
             else:
                 sc_in = sc_raw
-            sc = _apply_sc_filter(sc_in, hpf_hz=self.sc_hpf_hz)
+            sc = (
+                _apply_sc_filter(sc_in.astype(np.float64), hpf_hz=self.sc_hpf_hz)
+                if self.sc_hpf_hz > 0.0
+                else sc_in
+            )
         else:
-            sc = _apply_sc_filter(proc_in, hpf_hz=self.sc_hpf_hz)
+            sc = (
+                _apply_sc_filter(proc_in.astype(np.float64), hpf_hz=self.sc_hpf_hz)
+                if self.sc_hpf_hz > 0.0
+                else proc_in
+            )
 
         # Character-model defaults for knee, ballistics, and harmonic color
         eff_knee = self.knee_db
@@ -390,6 +397,7 @@ class StereoCompressor:
         env_l, env_r = self._env_l, self._env_r
         slow_l, slow_r = self._slow_l, self._slow_r
         gr_db = np.zeros((2, n_blocks), dtype=np.float64)
+        knee_low_lin = max(1e-12, 10.0 ** ((self.threshold_db - half_k) / 20.0))
 
         for i in range(n_blocks):
             al = float(det_blk[0, i])
@@ -434,13 +442,11 @@ class StereoCompressor:
                     eff_env_r = env_r
 
             for ch_idx, e_val in ((0, eff_env_l), (1, eff_env_r)):
-                if e_val > 1e-12:
+                if e_val > knee_low_lin:
                     lvl_db = 20.0 * math.log10(e_val)
                     over = lvl_db - self.threshold_db
                     if eff_knee > 1e-9:
-                        if over <= -half_k:
-                            g_db = 0.0
-                        elif over < half_k:
+                        if over < half_k:
                             g_db = -slope * ((over + half_k) ** 2) / (2.0 * eff_knee)
                         else:
                             g_db = -slope * over
@@ -461,27 +467,36 @@ class StereoCompressor:
         )
         gain_l = np.power(
             10.0, (np.interp(idx_arr, centers, gr_db[0]) + total_makeup) / 20.0
-        )
+        ).astype(np.float32)
         gain_r = np.power(
             10.0, (np.interp(idx_arr, centers, gr_db[1]) + total_makeup) / 20.0
-        )
+        ).astype(np.float32)
 
-        wet = np.empty_like(proc_in)
-        wet[0] = proc_in[0] * gain_l
-        wet[1] = proc_in[1] * gain_r
+        wet = np.empty_like(proc_in, dtype=np.float32)
+        np.multiply(proc_in[0], gain_l, out=wet[0])
+        np.multiply(proc_in[1], gain_r, out=wet[1])
 
         if harm_drive > 0.0:
-            wet = (1.0 - harm_drive) * wet + harm_drive * np.tanh(
-                wet * (1.0 + harm_drive) + harm_asym * wet * wet
-            )
+            hd32 = np.float32(harm_drive)
+            ha32 = np.float32(harm_asym)
+            wet = (
+                np.float32(1.0 - harm_drive) * wet
+                + hd32 * np.tanh(wet * np.float32(1.0 + harm_drive) + ha32 * wet * wet)
+            ).astype(np.float32, copy=False)
 
         if self.mid_side:
-            inv_s2 = 1.0 / math.sqrt(2.0)
-            wet = np.vstack([(wet[0] + wet[1]) * inv_s2, (wet[0] - wet[1]) * inv_s2])
+            inv_s2 = np.float32(1.0 / math.sqrt(2.0))
+            out_ms = np.empty_like(wet, dtype=np.float32)
+            out_ms[0] = (wet[0] + wet[1]) * inv_s2
+            out_ms[1] = (wet[0] - wet[1]) * inv_s2
+            wet = out_ms
 
         if self.mix < 1.0:
-            wet = (1.0 - self.mix) * dry + self.mix * wet
-        return AudioBuffer(wet.astype(np.float32))
+            m32 = np.float32(self.mix)
+            wet = (np.float32(1.0 - self.mix) * dry + m32 * wet).astype(
+                np.float32, copy=False
+            )
+        return AudioBuffer._from_trusted(wet)
 
     def __call__(self, buf: AudioBuffer, *, reset: bool = True) -> AudioBuffer:
         return self.process(buf, reset=reset)

@@ -520,7 +520,13 @@ class _FXBuilders1Mixin(_FXChainMixinHost):
         self,
         depth: Annotated[
             float | None,
-            Param(min=0.0, max=1.0, unit="ratio", description="Multiband OTT depth"),
+            Param(
+                min=0.0,
+                max=1.0,
+                unit="ratio",
+                description="Multiband OTT depth",
+                deprecated=True,
+            ),
         ] = None,
         low_hz: Annotated[
             float,
@@ -565,23 +571,12 @@ class _FXBuilders1Mixin(_FXChainMixinHost):
                 stacklevel=2,
             )
 
+        eff_mix = mix if mix is not None else depth
+
         def _apply_lomm(b: AudioBuffer) -> AudioBuffer:
-            if depth is not None:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", VibewhlDeprecationWarning)
-                    return _ext_fx.lomm(
-                        b,
-                        depth=depth,
-                        mix=mix,
-                        low_hz=low_hz,
-                        high_hz=high_hz,
-                        up_ratio=up_ratio,
-                        down_ratio=down_ratio,
-                    )
             return _ext_fx.lomm(
                 b,
-                depth=depth,
-                mix=mix,
+                mix=eff_mix,
                 low_hz=low_hz,
                 high_hz=high_hz,
                 up_ratio=up_ratio,
@@ -611,6 +606,7 @@ class _FXBuilders1Mixin(_FXChainMixinHost):
                 max=0.99,
                 unit="ratio",
                 description="Allpass feedback/dispersion amount",
+                deprecated=True,
             ),
         ] = None,
         *,
@@ -631,16 +627,10 @@ class _FXBuilders1Mixin(_FXChainMixinHost):
                 stacklevel=2,
             )
 
+        eff_mix = mix if mix is not None else amount
+
         def _apply_dispersion(b: AudioBuffer) -> AudioBuffer:
-            if amount is not None:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", VibewhlDeprecationWarning)
-                    return _ext_fx.dispersion(
-                        b, freq_hz=freq_hz, stages=stages, amount=amount, mix=mix
-                    )
-            return _ext_fx.dispersion(
-                b, freq_hz=freq_hz, stages=stages, amount=amount, mix=mix
-            )
+            return _ext_fx.dispersion(b, freq_hz=freq_hz, stages=stages, mix=eff_mix)
 
         return self.add_stage(_apply_dispersion)
 

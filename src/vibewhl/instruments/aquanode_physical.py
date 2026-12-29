@@ -544,43 +544,30 @@ class StringsSectionSynth(_AquanodeBaseSynth):
             tail_seconds=tail_seconds,
             cc_events=cc_events,
         )
+        from vibewhl.core.dsp import strings_ensemble_f32
+
         pans = np.linspace(-self.room_width, self.room_width, self.players)
         detunes = np.linspace(-self.detune_cents, self.detune_cents, self.players)
+        inv_sqrt_p = 1.0 / math.sqrt(self.players)
         for note, s0, gate, n_len, freq in _render_note_spans(
             notes, tl, total, self.release_s, tuning=tuning
         ):
-            t = np.arange(n_len, dtype=np.float64) / float(SAMPLE_RATE)
             env = _adsr(n_len, gate, self.attack_s, 0.25, 0.86, self.release_s).astype(
-                np.float64
+                np.float32, copy=False
             )
             vel = float(note.velocity) / 127.0
-            from vibewhl.core.dsp import synth_harmonic_series_from_phase
-
-            str_weights = np.array(
-                [1.0, 0.45, 0.25 * self.bow_pressure, 0.14 * self.bow_pressure],
-                dtype=np.float64,
+            stereo = strings_ensemble_f32(
+                freq,
+                detunes,
+                pans,
+                self.bow_pressure,
+                n_len,
+                sample_rate=SAMPLE_RATE,
             )
-            stereo = np.zeros((2, n_len), dtype=np.float64)
-            for p_idx in range(self.players):
-                f = freq * (2.0 ** (detunes[p_idx] / 1200.0))
-                vib_rate = 4.6 + 0.35 * p_idx
-                ph = 2.0 * np.pi * f * t + 0.008 * np.sin(
-                    2.0 * np.pi * vib_rate * t + p_idx
-                )
-                s = synth_harmonic_series_from_phase(ph, str_weights).astype(np.float64)
-                pan = float(pans[p_idx])
-                stereo[0] += s * math.cos((pan + 1.0) * 0.25 * math.pi)
-                stereo[1] += s * math.sin((pan + 1.0) * 0.25 * math.pi)
-            _mix_voice(
-                out,
-                (
-                    stereo
-                    / math.sqrt(self.players)
-                    * env[np.newaxis, :]
-                    * (vel * 0.32 * self.output_gain)
-                ).astype(np.float32),
-                s0,
+            stereo *= env[np.newaxis, :] * np.float32(
+                inv_sqrt_p * vel * 0.32 * self.output_gain
             )
+            _mix_voice(out, stereo, s0)
         out = _apply_liquid_lowpass(out, 4600.0, 0.12, poles=2)
         return self._finalize(out, cc_events, tl, total)
 

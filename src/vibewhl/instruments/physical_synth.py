@@ -393,7 +393,8 @@ class PhysicalSynth(_ParameterizedFaustSynth):
         level: float = _UNSET,
         mod_routes: Sequence[SynthModRoute | Mapping[str, Any]] | None = _UNSET,
         num_voices: int = 8,
-        oversample: int = 1,
+        oversample: int | None = None,
+        adaptive_oversample: bool | None = None,
         voice_mode: str = "poly",
         glide_ms: float = 0.0,
     ) -> None:
@@ -479,6 +480,7 @@ class PhysicalSynth(_ParameterizedFaustSynth):
             num_voices=num_voices,
             params=params,
             oversample=oversample,
+            adaptive_oversample=adaptive_oversample,
             voice_mode=voice_mode,
             glide_ms=glide_ms,
         )

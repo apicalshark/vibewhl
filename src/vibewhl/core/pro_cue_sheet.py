@@ -7,12 +7,16 @@ import io
 import json
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from vibewhl.core.errors import ParameterValidationError, validate_finite_float
+from vibewhl.core.errors import (
+    ParameterValidationError,
+    TypeValidationError,
+    validate_finite_float,
+)
 
 PRO_USAGE_CODES: dict[str, str] = {
     "BI": "Background Instrumental",
@@ -113,6 +117,49 @@ class CueCredit:
             "share_pct": self.share_pct,
         }
 
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CueCredit:
+        """Deserialize a :class:`CueCredit` from a dictionary."""
+        if not isinstance(data, Mapping):
+            raise TypeValidationError(
+                f"CueCredit.from_dict() expected a mapping, got {type(data).__name__}",
+                parameter="data",
+                expected_type="Mapping[str, Any]",
+                actual_type=type(data).__name__,
+            )
+        missing = [k for k in ("name", "role") if k not in data]
+        if missing:
+            raise ParameterValidationError(
+                f"CueCredit.from_dict() missing required field(s): {', '.join(missing)}",
+                parameter=missing[0],
+            )
+        return cls(
+            name=data["name"],
+            role=data["role"],
+            pro=data.get("pro", "NS"),
+            ipi=data.get("ipi"),
+            share_pct=data.get("share_pct", 100.0),
+        )
+
+    @classmethod
+    def from_json(cls, text: str) -> CueCredit:
+        """Deserialize a :class:`CueCredit` from a JSON string."""
+        if not isinstance(text, str):
+            raise TypeValidationError(
+                f"CueCredit.from_json() expected a JSON string, got {type(text).__name__}",
+                parameter="text",
+                expected_type="str",
+                actual_type=type(text).__name__,
+            )
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ParameterValidationError(
+                f"Invalid JSON for CueCredit: {exc}",
+                parameter="text",
+            ) from exc
+        return cls.from_dict(payload)
+
 
 @dataclass(frozen=True)
 class ProCueEntry:
@@ -129,11 +176,16 @@ class ProCueEntry:
     notes: str = ""
 
     def __post_init__(self) -> None:
-        if not isinstance(self.cue_number, int) or self.cue_number < 1:
+        if (
+            isinstance(self.cue_number, bool)
+            or not isinstance(self.cue_number, int)
+            or self.cue_number < 1
+        ):
             raise ParameterValidationError(
                 f"ProCueEntry.cue_number must be an integer >= 1, got {self.cue_number!r}",
                 parameter="cue_number",
                 value=self.cue_number,
+                valid_range=">= 1 (int)",
             )
         if not isinstance(self.title, str) or not self.title.strip():
             raise ParameterValidationError(
@@ -141,7 +193,14 @@ class ProCueEntry:
                 parameter="title",
                 value=self.title,
             )
-        usage_norm = str(self.usage).strip().upper()
+        if not isinstance(self.usage, str):
+            raise TypeValidationError(
+                f"ProCueEntry.usage must be a string, got {type(self.usage).__name__}",
+                parameter="usage",
+                expected_type="str",
+                actual_type=type(self.usage).__name__,
+            )
+        usage_norm = self.usage.strip().upper()
         if usage_norm not in PRO_USAGE_CODES:
             raise ParameterValidationError(
                 f"Unknown PRO usage code {self.usage!r}. Valid codes: {sorted(PRO_USAGE_CODES)}",
@@ -159,12 +218,29 @@ class ProCueEntry:
             )
         object.__setattr__(self, "start_sec", round(s_sec, 6))
         object.__setattr__(self, "end_sec", round(e_sec, 6))
+        if isinstance(self.credits, (str, bytes)) or not isinstance(
+            self.credits, Sequence
+        ):
+            raise TypeValidationError(
+                f"ProCueEntry.credits must be a sequence of CueCredit, got {type(self.credits).__name__}",
+                parameter="credits",
+                expected_type="Sequence[CueCredit]",
+                actual_type=type(self.credits).__name__,
+            )
         credits_tuple = tuple(self.credits)
         if not credits_tuple:
             raise ParameterValidationError(
                 f"ProCueEntry '{self.title}' must include at least one CueCredit.",
                 parameter="credits",
             )
+        for idx, c in enumerate(credits_tuple):
+            if not isinstance(c, CueCredit):
+                raise TypeValidationError(
+                    f"ProCueEntry.credits[{idx}] must be a CueCredit, got {type(c).__name__}",
+                    parameter=f"credits[{idx}]",
+                    expected_type="CueCredit",
+                    actual_type=type(c).__name__,
+                )
         object.__setattr__(self, "credits", credits_tuple)
 
         # Validate writer and publisher ownership splits sum to 100% each when present
@@ -207,6 +283,68 @@ class ProCueEntry:
             "notes": self.notes,
         }
 
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ProCueEntry:
+        """Deserialize a :class:`ProCueEntry` from a dictionary."""
+        if not isinstance(data, Mapping):
+            raise TypeValidationError(
+                f"ProCueEntry.from_dict() expected a mapping, got {type(data).__name__}",
+                parameter="data",
+                expected_type="Mapping[str, Any]",
+                actual_type=type(data).__name__,
+            )
+        required = ("cue_number", "title", "usage", "start_sec", "end_sec", "credits")
+        missing = [k for k in required if k not in data]
+        if missing:
+            raise ParameterValidationError(
+                f"ProCueEntry.from_dict() missing required field(s): {', '.join(missing)}",
+                parameter=missing[0],
+            )
+        raw_credits = data["credits"]
+        if isinstance(raw_credits, (str, bytes)) or not isinstance(
+            raw_credits, Sequence
+        ):
+            raise TypeValidationError(
+                f"ProCueEntry.credits must be a sequence, got {type(raw_credits).__name__}",
+                parameter="credits",
+                expected_type="Sequence[CueCredit | Mapping]",
+                actual_type=type(raw_credits).__name__,
+            )
+        parsed_credits = tuple(
+            c if isinstance(c, CueCredit) else CueCredit.from_dict(c)
+            for c in raw_credits
+        )
+        return cls(
+            cue_number=data["cue_number"],
+            title=data["title"],
+            usage=data["usage"],
+            start_sec=data["start_sec"],
+            end_sec=data["end_sec"],
+            credits=parsed_credits,
+            isrc=data.get("isrc"),
+            iswc=data.get("iswc"),
+            notes=str(data.get("notes", "") or ""),
+        )
+
+    @classmethod
+    def from_json(cls, text: str) -> ProCueEntry:
+        """Deserialize a :class:`ProCueEntry` from a JSON string."""
+        if not isinstance(text, str):
+            raise TypeValidationError(
+                f"ProCueEntry.from_json() expected a JSON string, got {type(text).__name__}",
+                parameter="text",
+                expected_type="str",
+                actual_type=type(text).__name__,
+            )
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ParameterValidationError(
+                f"Invalid JSON for ProCueEntry: {exc}",
+                parameter="text",
+            ) from exc
+        return cls.from_dict(payload)
+
 
 @dataclass
 class ProCueSheet:
@@ -229,7 +367,33 @@ class ProCueSheet:
                 value=self.production_title,
             )
         self.fps = validate_finite_float("fps", self.fps, strictly_positive=True)
-        self.cues = sorted(self.cues, key=lambda c: (c.start_sec, c.cue_number))
+        if isinstance(self.cues, (str, bytes)) or not isinstance(self.cues, Sequence):
+            raise TypeValidationError(
+                f"ProCueSheet.cues must be a sequence of ProCueEntry, got {type(self.cues).__name__}",
+                parameter="cues",
+                expected_type="Sequence[ProCueEntry]",
+                actual_type=type(self.cues).__name__,
+            )
+        seen_cue_numbers: set[int] = set()
+        validated_cues: list[ProCueEntry] = []
+        for idx, cue in enumerate(self.cues):
+            if not isinstance(cue, ProCueEntry):
+                raise TypeValidationError(
+                    f"ProCueSheet.cues[{idx}] must be a ProCueEntry, got {type(cue).__name__}",
+                    parameter=f"cues[{idx}]",
+                    expected_type="ProCueEntry",
+                    actual_type=type(cue).__name__,
+                )
+            if cue.cue_number in seen_cue_numbers:
+                raise ParameterValidationError(
+                    f"Duplicate cue_number {cue.cue_number} in ProCueSheet '{self.production_title}'.",
+                    parameter="cues",
+                    value=cue.cue_number,
+                    hint="Assign a unique positive integer cue_number to each ProCueEntry.",
+                )
+            seen_cue_numbers.add(cue.cue_number)
+            validated_cues.append(cue)
+        self.cues = sorted(validated_cues, key=lambda c: (c.start_sec, c.cue_number))
 
     @property
     def total_music_duration_sec(self) -> float:
@@ -255,6 +419,8 @@ class ProCueSheet:
         path: str | Path | None = None,
         *,
         compact: bool = False,
+        overwrite: bool = False,
+        dry_run: bool = False,
     ) -> str:
         payload = self.to_dict()
         text = (
@@ -264,11 +430,87 @@ class ProCueSheet:
         )
         if path is not None:
             dest = Path(path)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(text + "\n", encoding="utf-8")
+            if dest.exists() and not overwrite:
+                raise FileExistsError(
+                    f"PRO cue sheet JSON already exists: {dest} (pass overwrite=True to replace)."
+                )
+            if not dry_run:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(text + "\n", encoding="utf-8")
         return text
 
-    def to_rapidcue_csv(self, path: str | Path | None = None) -> str:
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ProCueSheet:
+        """Deserialize a :class:`ProCueSheet` from a dictionary."""
+        if not isinstance(data, Mapping):
+            raise TypeValidationError(
+                f"ProCueSheet.from_dict() expected a mapping, got {type(data).__name__}",
+                parameter="data",
+                expected_type="Mapping[str, Any]",
+                actual_type=type(data).__name__,
+            )
+        if "production_title" not in data:
+            raise ParameterValidationError(
+                "ProCueSheet.from_dict() missing required field: production_title",
+                parameter="production_title",
+            )
+        raw_cues = data.get("cues", [])
+        if isinstance(raw_cues, (str, bytes)) or not isinstance(raw_cues, Sequence):
+            raise TypeValidationError(
+                f"ProCueSheet.cues must be a sequence, got {type(raw_cues).__name__}",
+                parameter="cues",
+                expected_type="Sequence[ProCueEntry | Mapping]",
+                actual_type=type(raw_cues).__name__,
+            )
+        parsed_cues = [
+            c if isinstance(c, ProCueEntry) else ProCueEntry.from_dict(c)
+            for c in raw_cues
+        ]
+        return cls(
+            production_title=data["production_title"],
+            cues=parsed_cues,
+            episode_title=str(data.get("episode_title", "") or ""),
+            production_company=str(data.get("production_company", "") or ""),
+            fps=data.get("fps", 24.0),
+        )
+
+    @classmethod
+    def from_json(cls, source: str | Path) -> ProCueSheet:
+        """Deserialize a :class:`ProCueSheet` from a JSON string or file path."""
+        if isinstance(source, Path):
+            if not source.is_file():
+                from vibewhl.core.errors import AssetNotFoundError
+
+                raise AssetNotFoundError(
+                    f"PRO cue sheet JSON file not found: {source}",
+                    path=str(source),
+                )
+            text = source.read_text(encoding="utf-8")
+        elif isinstance(source, str):
+            text = source
+        else:
+            raise TypeValidationError(
+                f"ProCueSheet.from_json() expected str or Path, got {type(source).__name__}",
+                parameter="source",
+                expected_type="str | Path",
+                actual_type=type(source).__name__,
+            )
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ParameterValidationError(
+                f"Invalid JSON for ProCueSheet: {exc}",
+                parameter="source",
+            ) from exc
+        return cls.from_dict(payload)
+
+    def to_rapidcue_csv(
+        self,
+        path: str | Path | None = None,
+        *,
+        overwrite: bool = False,
+        dry_run: bool = False,
+    ) -> str:
         """Export ASCAP/BMI RapidCue-compatible CSV (one row per credit per cue)."""
         buf = io.StringIO()
         writer = csv.writer(buf)
@@ -322,8 +564,13 @@ class ProCueSheet:
         csv_text = buf.getvalue()
         if path is not None:
             dest = Path(path)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(csv_text, encoding="utf-8")
+            if dest.exists() and not overwrite:
+                raise FileExistsError(
+                    f"PRO cue sheet CSV already exists: {dest} (pass overwrite=True to replace)."
+                )
+            if not dry_run:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(csv_text, encoding="utf-8")
         return csv_text
 
 
@@ -339,6 +586,63 @@ def build_pro_cue_sheet_from_session(
     default_usage: str = "BI",
 ) -> ProCueSheet:
     """Build a :class:`ProCueSheet` from a ``Session``'s sections (or full timeline)."""
+    if session is None or not hasattr(session, "timeline"):
+        raise TypeValidationError(
+            f"build_pro_cue_sheet_from_session() requires a Session with a timeline, got {type(session).__name__}",
+            parameter="session",
+            expected_type="Session",
+            actual_type=type(session).__name__,
+        )
+    if production_title is not None and (
+        not isinstance(production_title, str) or not production_title.strip()
+    ):
+        raise ParameterValidationError(
+            "production_title must be a non-empty string or None.",
+            parameter="production_title",
+            value=production_title,
+        )
+    if not isinstance(default_usage, str):
+        raise TypeValidationError(
+            f"default_usage must be a string, got {type(default_usage).__name__}",
+            parameter="default_usage",
+            expected_type="str",
+            actual_type=type(default_usage).__name__,
+        )
+    if default_usage.strip().upper() not in PRO_USAGE_CODES:
+        raise ParameterValidationError(
+            f"Unknown PRO usage code {default_usage!r}. Valid codes: {sorted(PRO_USAGE_CODES)}",
+            parameter="default_usage",
+            value=default_usage,
+        )
+    if cues is not None:
+        if isinstance(cues, (str, bytes)) or not isinstance(cues, Sequence):
+            raise TypeValidationError(
+                f"cues must be a sequence of ProCueEntry, got {type(cues).__name__}",
+                parameter="cues",
+                expected_type="Sequence[ProCueEntry]",
+                actual_type=type(cues).__name__,
+            )
+    else:
+        if isinstance(credits, (str, bytes)) or not isinstance(credits, Sequence):
+            raise TypeValidationError(
+                f"credits must be a sequence of CueCredit, got {type(credits).__name__}",
+                parameter="credits",
+                expected_type="Sequence[CueCredit]",
+                actual_type=type(credits).__name__,
+            )
+        if not credits:
+            raise ParameterValidationError(
+                "build_pro_cue_sheet_from_session() requires at least one CueCredit when cues is None.",
+                parameter="credits",
+            )
+        for idx, cr in enumerate(credits):
+            if not isinstance(cr, CueCredit):
+                raise TypeValidationError(
+                    f"credits[{idx}] must be a CueCredit, got {type(cr).__name__}",
+                    parameter=f"credits[{idx}]",
+                    expected_type="CueCredit",
+                    actual_type=type(cr).__name__,
+                )
     title = production_title or getattr(session, "title", None) or "Untitled Production"
     if cues is not None:
         return ProCueSheet(

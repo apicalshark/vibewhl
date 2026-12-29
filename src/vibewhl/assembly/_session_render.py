@@ -34,7 +34,7 @@ from vibewhl.core.buffer import (
 from vibewhl.core.dither import DitherMode
 from vibewhl.core.dsp import MAX_AUTO_TAIL_SEC, estimate_delay_tail_sec
 from vibewhl.core.export import ExportConfig, ExportFormat, ExportMetadata
-from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
+from vibewhl.core.validation import ValidationReport
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.master import (
     DeliveryPreset,

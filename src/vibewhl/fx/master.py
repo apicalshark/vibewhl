@@ -549,6 +549,7 @@ def _master_bus_with_true_peak(
         )
 
     fused_glue_plugin: Any | None = None
+    use_glue_final_board = False
     if (
         not use_maximizer
         and trailing_clipper is None
@@ -557,17 +558,21 @@ def _master_bus_with_true_peak(
     ):
         if trailing_glue.is_plugin:
             fused_glue_plugin = trailing_glue.processor
+            use_glue_final_board = True
         elif (
             trailing_glue.name == "glue_compressor"
             and trailing_glue.method_name == "compressor"
         ):
             gp = trailing_glue.params
+            slink = float(gp.get("stereo_link", 1.0))
             if (
                 gp.get("sidechain") is None
                 and not bool(gp.get("mid_side", False))
                 and not bool(gp.get("auto_release", False))
                 and not bool(gp.get("auto_gain", False))
-                and float(gp.get("stereo_link", 1.0)) <= 1e-6
+                and str(gp.get("model", "clean")).strip().lower() == "clean"
+                and str(gp.get("detector", "peak")).strip().lower() == "peak"
+                and (slink <= 1e-6 or slink >= 1.0 - 1e-6)
                 and float(gp.get("knee_db", 0.0)) == 0.0
                 and float(gp.get("makeup_db", 0.0)) == 0.0
                 and float(gp.get("sc_hpf_hz", 0.0)) == 0.0
@@ -580,11 +585,29 @@ def _master_bus_with_true_peak(
                     attack_ms=float(gp.get("attack_ms", 10.0)),
                     release_ms=float(gp.get("release_ms", 80.0)),
                 )
+                if slink <= 1e-6:
+                    use_glue_final_board = True
+                else:
+                    # Pedalboard Compressor is dual-mono; fuse on final pass for
+                    # balanced stereo mixes, and keep StereoCompressor on the final
+                    # pass when L/R RMS imbalance exceeds 1.0 dB to preserve stereo link.
+                    _l_rms = float(
+                        np.sqrt(np.mean(np.square(work_buf.data[0], dtype=np.float64)))
+                    )
+                    _r_rms = float(
+                        np.sqrt(np.mean(np.square(work_buf.data[1], dtype=np.float64)))
+                    )
+                    _is_lr_asymmetric = (
+                        _l_rms > 1e-9
+                        and _r_rms > 1e-9
+                        and abs(20.0 * float(np.log10(_l_rms / _r_rms))) > 1.0
+                    ) or ((_l_rms > 1e-6) != (_r_rms > 1e-6))
+                    use_glue_final_board = not _is_lr_asymmetric
 
     use_glue_board = fused_glue_plugin is not None
     use_lim_only_board = not use_maximizer and (
         trailing_clipper is not None
-        or (trailing_glue is not None and not use_glue_board)
+        or (trailing_glue is not None and not use_glue_final_board)
     )
     use_plain_board = (
         not use_maximizer and trailing_clipper is None and trailing_glue is None
@@ -759,7 +782,12 @@ def _master_bus_with_true_peak(
                 clipped = trailing_clipper.process(driven).pad_or_trim(buf.num_samples)
             out, limiter_active = _run_limiter(clipped, fast_limiter=fast_limiter)
         elif trailing_glue is not None:
-            if glue_board is not None and not use_maximizer:
+            can_use_fused_glue = (
+                glue_board is not None
+                and not use_maximizer
+                and (fast_limiter or use_glue_final_board)
+            )
+            if can_use_fused_glue:
                 if (
                     _work_peak_dbfs + float(gain_db)
                     <= limiter_ceiling - _low_peak_bypass_margin_db
@@ -1045,6 +1073,20 @@ def _master_bus_with_true_peak(
     # fast-to-true-peak limiter switch, or coarse-to-final clipper switch moved
     # integrated loudness outside tolerance.
     if needs_refine and best_err > tolerance_lufs:
+        # Fast analytical linear gain shortcut: when attenuating (rem_err < 0) or
+        # boosting within remaining true-peak headroom, linear gain shifts both LUFS
+        # and true peak analytically with zero extra limiter passes or 8x TP scans.
+        rem_err_init = target_lufs - best_lufs
+        if (rem_err_init < 0.0) or (
+            rem_err_init > 0.0 and final_tp + rem_err_init <= ceiling_dbtp - 0.01
+        ):
+            best_buf = best_buf.apply_gain_db(rem_err_init)
+            best_lufs = _lufs_after_trim(best_buf, best_lufs, rem_err_init)
+            final_tp = float(final_tp + rem_err_init)
+            best_err = abs(target_lufs - best_lufs)
+            needs_refine = best_err > tolerance_lufs
+
+    if needs_refine and best_err > tolerance_lufs:
         cur_g = best_g
         cur_lufs = best_lufs
         for _ in range(2):
@@ -1075,14 +1117,15 @@ def _master_bus_with_true_peak(
                     last_slope = new_slope
             cur_g = refine_g
             cur_lufs = r_lufs
-            if r_err < best_err:
+            improved = r_err < best_err
+            if improved:
                 best_buf = r_cand
                 best_lufs = r_lufs
                 best_err = r_err
                 best_g = refine_g
                 final_tp = r_final_tp
                 final_tp_is_8x = r_tp_is_8x
-            if best_err <= tolerance_lufs:
+            if best_err <= tolerance_lufs or not improved:
                 break
 
     if best_err > tolerance_lufs:
@@ -1191,6 +1234,17 @@ class MasterPipeline:
     maximizer_character: Literal["transparent", "punchy", "modern"] = "transparent"
     delivery_preset: str | DeliveryPreset | None = None
     gain_match: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.gain_match, bool):
+            from vibewhl.core.errors import TypeValidationError
+
+            raise TypeValidationError(
+                f"gain_match must be a bool, got {type(self.gain_match).__name__}.",
+                parameter="gain_match",
+                expected_type="bool",
+                actual_type=type(self.gain_match).__name__,
+            )
 
     def _effective_targets(self) -> tuple[float, float, float]:
         t_lufs = float(self.target_lufs)
@@ -1408,9 +1462,25 @@ class MasterPipeline:
                 measure_true_peak_dbtp(work, oversample=8, quality="VHQ")
             )
 
-        eff_gain_match = (
-            bool(self.gain_match) if gain_match is None else bool(gain_match)
-        )
+        if gain_match is not None and not isinstance(gain_match, bool):
+            from vibewhl.core.errors import TypeValidationError
+
+            raise TypeValidationError(
+                f"gain_match must be a bool or None, got {type(gain_match).__name__}.",
+                parameter="gain_match",
+                expected_type="bool | None",
+                actual_type=type(gain_match).__name__,
+            )
+        if not isinstance(self.gain_match, bool):
+            from vibewhl.core.errors import TypeValidationError
+
+            raise TypeValidationError(
+                f"gain_match must be a bool, got {type(self.gain_match).__name__}.",
+                parameter="gain_match",
+                expected_type="bool",
+                actual_type=type(self.gain_match).__name__,
+            )
+        eff_gain_match = self.gain_match if gain_match is None else gain_match
         if eff_gain_match:
             from vibewhl.fx._gain_match import apply_gain_match
 
@@ -1468,11 +1538,6 @@ def _format_rg_gain(lufs: float) -> str:
     if not np.isfinite(lufs):
         return "+0.00 dB"
     return f"{(-18.0 - float(lufs)):+.2f} dB"
-
-
-def _format_rg_peak(buf: AudioBuffer) -> str:
-    peak = float(np.max(np.abs(buf.data))) if buf.num_samples > 0 else 0.0
-    return f"{peak:.6f}"
 
 
 def master_album(

@@ -15,10 +15,20 @@ import re
 import stat
 import xml.etree.ElementTree as ET
 import zipfile
-from pathlib import PurePosixPath
+from collections.abc import Sequence
+from pathlib import Path, PurePosixPath
 from xml.parsers import expat
 
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+DETERMINISTIC_ZIP_DATE_TIME: tuple[int, int, int, int, int, int] = (
+    1980,
+    1,
+    1,
+    0,
+    0,
+    0,
+)
+_DETERMINISTIC_ZIP_EXTERNAL_ATTR: int = 0o644 << 16
 
 
 def validate_zip_member_path(
@@ -160,8 +170,60 @@ def parse_xml_bytes_safe(
         raise
 
 
+def make_deterministic_zip_info(
+    arcname: str,
+    *,
+    compress_type: int = zipfile.ZIP_DEFLATED,
+    external_attr: int = _DETERMINISTIC_ZIP_EXTERNAL_ATTR,
+) -> zipfile.ZipInfo:
+    """Create a :class:`zipfile.ZipInfo` with fixed DOS epoch timestamp and permissions."""
+    canon = arcname.replace("\\", "/")
+    info = zipfile.ZipInfo(filename=canon, date_time=DETERMINISTIC_ZIP_DATE_TIME)
+    info.compress_type = int(compress_type)
+    info.external_attr = int(external_attr)
+    return info
+
+
+def writestr_deterministic(
+    zf: zipfile.ZipFile,
+    arcname: str,
+    data: bytes | str,
+    *,
+    compress_type: int = zipfile.ZIP_DEFLATED,
+) -> None:
+    """Write ``data`` into ``zf`` under ``arcname`` using deterministic ZIP metadata."""
+    info = make_deterministic_zip_info(arcname, compress_type=compress_type)
+    payload = data.encode("utf-8") if isinstance(data, str) else data
+    zf.writestr(info, payload, compress_type=int(compress_type))
+
+
+def write_deterministic_zip(
+    out_path: str | Path,
+    entries: Sequence[tuple[str, bytes | str] | tuple[str, bytes | str, int]],
+    *,
+    default_compress_type: int = zipfile.ZIP_DEFLATED,
+) -> None:
+    """Write a deterministic ZIP archive with sorted member names and fixed timestamps."""
+    normalized: list[tuple[str, bytes | str, int]] = []
+    for entry in entries:
+        if len(entry) == 2:
+            arcname, data = entry
+            ctype = default_compress_type
+        else:
+            arcname, data, ctype = entry
+        normalized.append((arcname.replace("\\", "/"), data, int(ctype)))
+    normalized.sort(key=lambda item: item[0])
+    with zipfile.ZipFile(out_path, "w", compression=default_compress_type) as zf:
+        for arcname, data, ctype in normalized:
+            writestr_deterministic(zf, arcname, data, compress_type=ctype)
+
+
 __all__ = [
+    "DETERMINISTIC_ZIP_DATE_TIME",
+    "make_deterministic_zip_info",
     "parse_xml_bytes_safe",
     "read_zip_member_bounded",
     "validate_zip_member_path",
+    "write_deterministic_zip",
+    "writestr_deterministic",
 ]

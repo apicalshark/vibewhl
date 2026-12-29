@@ -32,9 +32,116 @@ if TYPE_CHECKING:
     from vibewhl.assembly.session import Bus, Session, Track
 
 __all__ = [
+    "RPP_NOTE_FIELD_COVERAGE",
+    "RPP_SESSION_FIELD_COVERAGE",
+    "RPP_TRACK_FIELD_COVERAGE",
     "export_rpp",
     "import_rpp",
 ]
+
+# Explicit ADR 0025 interchange field-coverage manifests for REAPER .rpp export.
+# Enforced by automated contract tests in tests/test_architecture_contracts.py.
+RPP_SESSION_FIELD_COVERAGE: dict[str, str] = {
+    "bpm": "rpp",
+    "bars": "rpp",
+    "beats_per_bar": "rpp",
+    "title": "rpp",
+    "tempo_points": "rpp",
+    "meter_map": "rpp",
+    "tuning": "dropped",
+    "tracks": "rpp",
+    "buses": "rpp",
+    "vca_groups": "dropped",
+    "link_groups": "dropped",
+    "folders": "rpp",
+    "grooves": "dropped",
+    "groove_track": "dropped",
+    "mix_variants": "dropped",
+    "render_matrix": "dropped",
+    "sidechains": "dropped",
+    "master_fx": "dropped",
+    "master_gain_db": "dropped",
+    "master_width": "dropped",
+    "pan_law": "dropped",
+    "modulations": "dropped",
+    "modulators": "dropped",
+    "post_master_fx": "dropped",
+    "playlist": "rpp",
+    "cache_dir": "transient",
+    "delay_compensation": "dropped",
+    "_render_midi_cache": "transient",
+    "_render_trim_leading_samples": "transient",
+    "_mix_snapshots": "dropped",
+    "_control_room": "dropped",
+    "_cue_mixes": "dropped",
+    "_listen_config": "dropped",
+    "_reference_audio": "transient",
+    "_reference_name": "transient",
+    "_mute_overrides": "transient",
+    "_last_validated_freeze_fingerprints": "transient",
+    "_spatial_placements": "dropped",
+}
+
+RPP_TRACK_FIELD_COVERAGE: dict[str, str] = {
+    "name": "rpp",
+    "audio": "rpp",
+    "trim_db": "rpp",
+    "pan": "rpp",
+    "pan_mode": "dropped",
+    "pan_law": "dropped",
+    "pan_l": "dropped",
+    "pan_r": "dropped",
+    "width": "dropped",
+    "phase_invert": "dropped",
+    "offset_samples": "rpp",
+    "delay_ms": "dropped",
+    "fx": "dropped",
+    "bus": "rpp",
+    "sends": "rpp",
+    "volume_automation": "rpp",
+    "pan_automation": "rpp",
+    "mute": "rpp",
+    "solo": "rpp",
+    "solo_safe": "dropped",
+    "width_automation": "dropped",
+    "mute_automation": "dropped",
+    "modulations": "dropped",
+    "instrument": "dropped",
+    "clips": "rpp",
+    "follow_chords": "dropped",
+    "follow_key": "dropped",
+    "key_mode": "dropped",
+    "fader_db": "rpp",
+    "midi_fx": "dropped",
+    "articulation_map": "dropped",
+    "tuning": "dropped",
+    "overlap_mode": "dropped",
+    "folder": "rpp",
+    "groove": "dropped",
+    "groove_sync": "dropped",
+    "groove_timing_amount": "dropped",
+    "groove_velocity_amount": "dropped",
+    "_playlist": "transient",
+    "freeze_state": "transient",
+}
+
+RPP_NOTE_FIELD_COVERAGE: dict[str, str] = {
+    "pitch": "rpp",
+    "start_beat": "rpp",
+    "duration_beats": "rpp",
+    "velocity": "rpp",
+    "channel": "rpp",
+    "fine_pitch_cents": "dropped",
+    "pan": "dropped",
+    "slide": "dropped",
+    "porta": "dropped",
+    "chance": "dropped",
+    "velocity_range": "dropped",
+    "mod_x": "dropped",
+    "mod_y": "dropped",
+    "expression": "dropped",
+    "articulation": "dropped",
+}
 
 # Security limits matching dawproject.py
 _MAX_RPP_BYTES = 16 * 1024 * 1024  # 16 MiB
@@ -656,6 +763,99 @@ def export_rpp(
             "session:tuning",
             "Microtonal session tuning is not serialized to .rpp.",
         )
+    if session.grooves:
+        report.add_dropped(
+            "groove",
+            "session:grooves",
+            f"Session Groove Pool ({len(session.grooves)} template(s)) is not serialized to .rpp.",
+        )
+    if session.groove_track is not None:
+        report.add_dropped(
+            "groove",
+            "session:groove_track",
+            f"Session groove_track ({session.groove_track!r}) is not serialized to .rpp.",
+        )
+    if session.mix_variants:
+        report.add_dropped(
+            "mix",
+            "session:mix_variants",
+            f"{len(session.mix_variants)} mix variant(s) are not serialized to .rpp.",
+        )
+    if session.render_matrix:
+        report.add_dropped(
+            "render",
+            "session:render_matrix",
+            f"{len(session.render_matrix)} render matrix entry(s) are not serialized to .rpp.",
+        )
+    if session.modulators:
+        report.add_dropped(
+            "modulation",
+            "session:modulators",
+            f"{len(session.modulators)} session modulator(s) are not serialized to .rpp.",
+        )
+    if not session.delay_compensation:
+        report.add_dropped(
+            "mix",
+            "session:delay_compensation",
+            "delay_compensation=False setting is not serialized to .rpp.",
+        )
+    if getattr(session, "_mix_snapshots", None):
+        report.add_dropped(
+            "mix",
+            "session:mix_snapshots",
+            f"{len(session._mix_snapshots)} mix snapshot(s) are not serialized to .rpp.",
+        )
+    ctrl_room = getattr(session, "_control_room", None)
+    if ctrl_room is not None and (
+        getattr(ctrl_room, "enabled", False)
+        or getattr(ctrl_room, "dim_enabled", False)
+        or getattr(ctrl_room, "mono_check", False)
+        or getattr(ctrl_room, "monitor_level_db", 0.0) != 0.0
+    ):
+        report.add_dropped(
+            "monitor",
+            "session:control_room",
+            "Control room monitoring settings are not serialized to .rpp.",
+        )
+    if getattr(session, "_cue_mixes", None):
+        report.add_dropped(
+            "monitor",
+            "session:cue_mixes",
+            f"{len(session._cue_mixes)} cue mix(es) are not serialized to .rpp.",
+        )
+    listen_cfg = getattr(session, "_listen_config", None)
+    if listen_cfg is not None and (
+        getattr(listen_cfg, "active_targets", None)
+        or getattr(listen_cfg, "mode", "afl") != "afl"
+        or abs(float(getattr(listen_cfg, "dim_db", -20.0)) + 20.0) > 1e-6
+    ):
+        report.add_dropped(
+            "monitor",
+            "session:listen_config",
+            "Listen bus configuration is not serialized to .rpp.",
+        )
+    if getattr(session, "_spatial_placements", None):
+        report.add_dropped(
+            "spatial",
+            "session:spatial_placements",
+            f"{len(session._spatial_placements)} spatial placement(s) are not serialized to .rpp.",
+        )
+    if session.playlist.chord_lane.blocks:
+        report.add_dropped(
+            "harmony",
+            "session:chord_lane",
+            f"Playlist chord_lane ({len(session.playlist.chord_lane.blocks)} block(s)) is not serialized to .rpp.",
+        )
+    if session.playlist.key_map.markers:
+        report.add_dropped(
+            "harmony",
+            "session:key_map",
+            f"Playlist key_map ({len(session.playlist.key_map.markers)} marker(s)) is not serialized to .rpp.",
+        )
+
+    from vibewhl.assembly._session_folders import sync_summing_folders
+
+    sync_summing_folders(session)
 
     # Partition buses into submix folders (tracks route into them via track.bus)
     # and aux/return buses (tracks send to them via sends, or is_aux=True).
@@ -675,6 +875,26 @@ def export_rpp(
         else:
             aux_buses.append(bus)
 
+    # Group root tracks that belong to organizational FolderTracks (kind == "organizational")
+    org_folder_children: dict[str, list[Track]] = {}
+    ungrouped_root_tracks: list[Track] = []
+    for rt in root_tracks:
+        fname = getattr(rt, "folder", None)
+        fld = session.folders.get(fname) if fname else None
+        if fld is not None and fld.kind == "organizational":
+            org_folder_children.setdefault(fld.name, []).append(rt)
+        else:
+            ungrouped_root_tracks.append(rt)
+
+    # Report organizational folders that could not be represented directly as REAPER folders
+    for fname, fld in session.folders.items():
+        if fld.kind == "organizational" and fname not in org_folder_children:
+            report.add_dropped(
+                "folders",
+                f"folder:{fname}",
+                f"Organizational folder {fname!r} has no master-routed child tracks to emit as a REAPER folder.",
+            )
+
     # Build ordered RPP track list so we know 0-based track indices for AUXRECV.
     # Each entry: (kind, obj, isbus_code, isbus_delta)
     ordered_entries: list[tuple[str, Any, int, int]] = []
@@ -686,7 +906,15 @@ def export_rpp(
             ordered_entries.append(
                 ("track", child, 2 if is_last else 0, -1 if is_last else 0)
             )
-    for rt in root_tracks:
+    for fname, children in org_folder_children.items():
+        fld = session.folders[fname]
+        ordered_entries.append(("folder", fld, 1, 1))
+        for c_idx, child in enumerate(children):
+            is_last = c_idx == len(children) - 1
+            ordered_entries.append(
+                ("track", child, 2 if is_last else 0, -1 if is_last else 0)
+            )
+    for rt in ungrouped_root_tracks:
         ordered_entries.append(("track", rt, 0, 0))
     for ab in aux_buses:
         ordered_entries.append(("bus", ab, 0, 0))
@@ -696,12 +924,16 @@ def export_rpp(
     for rpp_idx, (kind, obj, _ib, _delta) in enumerate(ordered_entries):
         if kind == "track":
             name_to_rpp_idx[f"track:{obj.name}"] = rpp_idx
-        else:
+        elif kind == "bus":
             name_to_rpp_idx[f"bus:{obj.name}"] = rpp_idx
+        else:
+            name_to_rpp_idx[f"folder:{obj.name}"] = rpp_idx
 
     # Collect AUXRECV lines keyed by destination bus name
     auxrecvs_by_bus: dict[str, list[tuple[int, SendRoute]]] = {}
     for kind, obj, _ib, _delta in ordered_entries:
+        if kind == "folder":
+            continue
         src_key = f"{kind}:{obj.name}"
         src_idx = name_to_rpp_idx[src_key]
         routes = _normalize_sends(obj.sends)
@@ -724,6 +956,24 @@ def export_rpp(
     for kind, obj, isbus_code, isbus_delta in ordered_entries:
         lines.append("  <TRACK")
         lines.append(f"    NAME {_quote_rpp(obj.name)}")
+        if kind == "folder":
+            vol_lin = _db_to_linear(float(obj.gain_db))
+            lines.append(
+                f"    VOLPAN {_fmt_float(vol_lin)} {_fmt_float(obj.pan)} -1 -1 1"
+            )
+            mute_i = 1 if obj.muted else 0
+            solo_i = 1 if obj.solo else 0
+            lines.append(f"    MUTESOLO {mute_i} {solo_i} 0")
+            lines.append(f"    ISBUS {isbus_code} {isbus_delta}")
+            if obj.fx is not None and len(obj.fx) > 0:
+                report.add_dropped(
+                    "fx",
+                    f"folder:{obj.name}.fx",
+                    "Folder FX chains are not serialized into REAPER <FXCHAIN> chunks.",
+                )
+            report.add_converted(f"folder:{obj.name}")
+            lines.append("  >")
+            continue
         vol_lin = _db_to_linear(float(obj.fader_db) + float(obj.trim_db))
         lines.append(f"    VOLPAN {_fmt_float(vol_lin)} {_fmt_float(obj.pan)} -1 -1 1")
         mute_i = 1 if obj.mute else 0
@@ -837,11 +1087,23 @@ def export_rpp(
                 f"{len(obj.modulations)} modulation route(s) are not serialized to .rpp.",
             )
         if kind == "track":
+            if obj.instrument is not None:
+                report.add_dropped(
+                    "instrument",
+                    f"track:{obj.name}.instrument",
+                    f"Track instrument ({type(obj.instrument).__name__}) is not serialized to .rpp.",
+                )
             if obj.midi_fx is not None and len(getattr(obj.midi_fx, "stages", ())) > 0:
                 report.add_dropped(
                     "midi_fx",
                     f"track:{obj.name}.midi_fx",
                     "Track MIDI FX chain is not serialized to .rpp.",
+                )
+            if obj.articulation_map is not None:
+                report.add_dropped(
+                    "articulations",
+                    f"track:{obj.name}.articulation_map",
+                    "Track articulation_map is not serialized to .rpp.",
                 )
             if obj.tuning is not None:
                 report.add_dropped(
@@ -849,11 +1111,28 @@ def export_rpp(
                     f"track:{obj.name}.tuning",
                     "Track microtonal tuning is not serialized to .rpp.",
                 )
-            if obj.follow_chords or obj.follow_key:
+            if obj.follow_chords or obj.follow_key or obj.key_mode != "snap":
                 report.add_dropped(
                     "harmony",
                     f"track:{obj.name}.follow",
-                    "Track follow_chords/follow_key settings are not serialized to .rpp.",
+                    "Track follow_chords/follow_key/key_mode settings are not serialized to .rpp.",
+                )
+            if obj.overlap_mode != "crossfade":
+                report.add_dropped(
+                    "clips",
+                    f"track:{obj.name}.overlap_mode",
+                    f"Track overlap_mode ({obj.overlap_mode!r}) is not serialized to .rpp.",
+                )
+            if (
+                obj.groove is not None
+                or bool(obj.groove_sync)
+                or abs(float(obj.groove_timing_amount) - 1.0) > 1e-6
+                or abs(float(obj.groove_velocity_amount) - 1.0) > 1e-6
+            ):
+                report.add_dropped(
+                    "groove",
+                    f"track:{obj.name}.groove",
+                    "Track groove settings are not serialized to .rpp.",
                 )
 
         if kind == "track":
@@ -1000,6 +1279,15 @@ def _audit_audio_clip_rpp_losses(
         or clip.pitch_map is not None
     ):
         dropped.append("clip_envelopes")
+    if clip.phase_invert:
+        dropped.append("phase_invert=True")
+    if (
+        clip.groove is not None
+        or abs(float(clip.groove_timing_amount) - 1.0) > 1e-6
+        or abs(float(clip.groove_velocity_amount) - 1.0) > 1e-6
+        or abs(float(clip.groove_quantize_amount) - 1.0) > 1e-6
+    ):
+        dropped.append("groove")
     if dropped:
         report.add_dropped(
             "clip_dsp",
@@ -1023,7 +1311,11 @@ def _audit_pattern_clip_rpp_losses(
         dropped.append("mute=True")
     if clip.follow_chords or clip.follow_key:
         dropped.append("follow_chords/follow_key")
-    if clip.groove is not None:
+    if (
+        clip.groove is not None
+        or abs(float(clip.groove_amount) - 1.0) > 1e-6
+        or abs(float(clip.groove_quantize)) > 1e-6
+    ):
         dropped.append("groove")
     if clip.midi_fx is not None and len(getattr(clip.midi_fx, "stages", ())) > 0:
         dropped.append("midi_fx")
@@ -1032,6 +1324,35 @@ def _audit_pattern_clip_rpp_losses(
             "clip_dsp",
             f"midi_clip:{label}",
             f"PatternClip transform/DSP settings not serialized to .rpp: {', '.join(dropped)}.",
+        )
+    # Audit per-note expressive fields not representable in standard MIDI chunks
+    note_dropped: set[str] = set()
+    for n in clip.pattern.notes:
+        if abs(float(n.fine_pitch_cents)) > 1e-6:
+            note_dropped.add("fine_pitch_cents")
+        if abs(float(n.pan)) > 1e-6:
+            note_dropped.add("pan")
+        if n.slide:
+            note_dropped.add("slide")
+        if n.porta:
+            note_dropped.add("porta")
+        if abs(float(n.chance) - 1.0) > 1e-6:
+            note_dropped.add("chance")
+        if int(n.velocity_range) != 0:
+            note_dropped.add("velocity_range")
+        if abs(float(n.mod_x) - 0.5) > 1e-6:
+            note_dropped.add("mod_x")
+        if abs(float(n.mod_y) - 0.5) > 1e-6:
+            note_dropped.add("mod_y")
+        if n.expression is not None:
+            note_dropped.add("expression")
+        if n.articulation is not None:
+            note_dropped.add("articulation")
+    if note_dropped:
+        report.add_dropped(
+            "notes",
+            f"midi_clip:{label}.notes",
+            f"Per-note expressive fields not serialized to .rpp MIDI: {', '.join(sorted(note_dropped))}.",
         )
 
 

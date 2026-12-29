@@ -9,7 +9,11 @@ import numpy as np
 
 from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.dsp import _measure_integrated_lufs
-from vibewhl.core.errors import ParameterValidationError
+from vibewhl.core.errors import (
+    ParameterValidationError,
+    TypeValidationError,
+    validate_finite_float,
+)
 
 GainMatchMethod = Literal["lufs", "rms"]
 _VALID_GAIN_MATCH_METHODS: frozenset[str] = frozenset({"lufs", "rms"})
@@ -39,13 +43,38 @@ def compute_gain_match_db(
     falls back to RMS for short buffers where gated LUFS is undefined. Returns
     ``0.0`` when either signal is silent (below ``silence_floor_db``).
     """
-    m = str(method).strip().lower()
+    if not isinstance(dry, AudioBuffer):
+        raise TypeValidationError(
+            f"dry must be an AudioBuffer, got {type(dry).__name__}",
+            parameter="dry",
+            expected_type="AudioBuffer",
+            actual_type=type(dry).__name__,
+        )
+    if not isinstance(wet, AudioBuffer):
+        raise TypeValidationError(
+            f"wet must be an AudioBuffer, got {type(wet).__name__}",
+            parameter="wet",
+            expected_type="AudioBuffer",
+            actual_type=type(wet).__name__,
+        )
+    if not isinstance(method, str):
+        raise TypeValidationError(
+            f"gain_match method must be a string ('lufs' or 'rms'), got {type(method).__name__}",
+            parameter="method",
+            expected_type="str",
+            actual_type=type(method).__name__,
+        )
+    m = method.strip().lower()
     if m not in _VALID_GAIN_MATCH_METHODS:
         raise ParameterValidationError(
             f"gain_match method must be 'lufs' or 'rms', got {method!r}",
             parameter="method",
             value=method,
         )
+    floor = validate_finite_float("silence_floor_db", silence_floor_db)
+    boost_lim = validate_finite_float("max_boost_db", max_boost_db, min_value=0.0)
+    cut_lim = validate_finite_float("max_cut_db", max_cut_db, min_value=0.0)
+
     if dry.num_samples == 0 or wet.num_samples == 0:
         return 0.0
 
@@ -61,7 +90,6 @@ def compute_gain_match_db(
         else AudioBuffer(wet.data[:, :n].copy(), sample_rate=wet.sample_rate)
     )
 
-    floor = float(silence_floor_db)
     delta_db: float | None = None
     if m == "lufs":
         dry_lufs = float(_measure_integrated_lufs(dry_ref))
@@ -86,8 +114,8 @@ def compute_gain_match_db(
             return 0.0
         delta_db = dry_rms - wet_rms
 
-    lo = -abs(float(max_cut_db))
-    hi = abs(float(max_boost_db))
+    lo = -cut_lim
+    hi = boost_lim
     return float(max(lo, min(hi, delta_db)))
 
 

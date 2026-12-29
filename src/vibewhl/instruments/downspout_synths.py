@@ -1208,54 +1208,50 @@ class TrajectorySynth(_DownspoutBaseSynth):
             tuning=tuning,
         )
         for s0, n_s, gate_s, f_hz, vel, pan, _mp in spans:
-            t = np.arange(n_s, dtype=np.float64) / float(SAMPLE_RATE)
             env = _adsr(n_s, gate_s, self.attack_s, 0.2, 0.8, self.release_s).astype(
-                np.float64
+                np.float32, copy=False
             )
             base_f = f_hz * self.speed
             phase_off = 0.18 * math.sin(self.angle_rad)
-            ph_x = (base_f * t) % 1.0
-            ph_y = (base_f * t + phase_off) % 1.0
+            os_factor = 1 if n_s < 8 else (8 if base_f >= 1000.0 else 4)
+            n_os = n_s * os_factor
+            sr_os = float(SAMPLE_RATE * os_factor)
+            t_os = np.arange(n_os, dtype=np.float64) / sr_os
+            ph_x = (base_f * t_os) % 1.0
+            ph_y = (base_f * t_os + phase_off) % 1.0
             px = 2.0 * np.abs(2.0 * ph_x - 1.0) - 1.0
             py = 2.0 * np.abs(2.0 * ph_y - 1.0) - 1.0
             theta = np.arctan2(py, px) + self.angle_rad
+            sector = 2.0 * math.pi / self.sides
             poly_r = np.cos(math.pi / self.sides) / np.maximum(
                 0.35,
-                np.cos((theta % (2.0 * math.pi / self.sides)) - math.pi / self.sides),
+                np.cos((theta % sector) - math.pi / self.sides),
             )
-            sig_l = (
-                oversampled_saturate(
-                    px * poly_r,
-                    np.tanh,
-                    oversample=4,
-                    sample_rate=SAMPLE_RATE,
-                    linear_threshold=0.05,
-                ).astype(np.float64)
-                * env
-                * vel
-                * 0.55
-                * self.gain
-            )
-            sig_r = (
-                oversampled_saturate(
-                    py * poly_r,
-                    np.tanh,
-                    oversample=4,
-                    sample_rate=SAMPLE_RATE,
-                    linear_threshold=0.05,
-                ).astype(np.float64)
-                * env
-                * vel
-                * 0.55
-                * self.gain
-            )
+            stereo_os = np.empty((2, n_os), dtype=np.float32)
+            stereo_os[0] = np.tanh(px * poly_r).astype(np.float32)
+            stereo_os[1] = np.tanh(py * poly_r).astype(np.float32)
+            if os_factor > 1:
+                import soxr
+
+                down = soxr.resample(
+                    np.ascontiguousarray(stereo_os.T, dtype=np.float32),
+                    sr_os,
+                    float(SAMPLE_RATE),
+                    quality="HQ",
+                ).T.astype(np.float32, copy=False)
+                if down.shape[1] < n_s:
+                    down = np.pad(down, ((0, 0), (0, n_s - down.shape[1])))
+                stereo = down[:, :n_s]
+            else:
+                stereo = stereo_os
+            scale = env * np.float32(vel * 0.55 * self.gain)
             s1 = min(total, s0 + n_s)
             m = s1 - s0
             if m > 0:
-                gl = math.cos((pan + 1.0) * 0.25 * math.pi)
-                gr = math.sin((pan + 1.0) * 0.25 * math.pi)
-                out[0, s0:s1] += (sig_l[:m] * gl).astype(np.float32)
-                out[1, s0:s1] += (sig_r[:m] * gr).astype(np.float32)
+                gl = np.float32(math.cos((pan + 1.0) * 0.25 * math.pi))
+                gr = np.float32(math.sin((pan + 1.0) * 0.25 * math.pi))
+                out[0, s0:s1] += stereo[0, :m] * scale[:m] * gl
+                out[1, s0:s1] += stereo[1, :m] * scale[:m] * gr
         return self._finalize(out, cc_events, tl, total)
 
 

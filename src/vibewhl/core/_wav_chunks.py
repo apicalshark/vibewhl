@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import struct
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
@@ -10,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from vibewhl.core._archive_security import parse_xml_bytes_safe
-from vibewhl.core.errors import ParameterValidationError
+from vibewhl.core.errors import AssetNotFoundError, ParameterValidationError
 
 _MAX_IXML_BYTES = 2 * 1024 * 1024  # 2 MiB safety cap for iXML RIFF chunks
 _MAX_AXML_BYTES = 8 * 1024 * 1024  # 8 MiB safety cap for ADM axml RIFF chunks
@@ -389,13 +390,14 @@ class AcidMetadata:
         if (
             isinstance(self.tempo, bool)
             or not isinstance(self.tempo, (int, float))
+            or not math.isfinite(float(self.tempo))
             or float(self.tempo) < 0.0
         ):
             raise ParameterValidationError(
-                f"AcidMetadata.tempo must be a non-negative number, got {self.tempo!r}",
+                f"AcidMetadata.tempo must be a finite non-negative number, got {self.tempo!r}",
                 parameter="AcidMetadata.tempo",
                 value=self.tempo,
-                valid_range=">= 0",
+                valid_range=">= 0 (finite)",
             )
         object.__setattr__(self, "tempo", float(self.tempo))
 
@@ -431,6 +433,20 @@ class SamplerLoop:
                 f"SamplerLoop requires 0 <= start_sample < end_sample, got ({self.start_sample}, {self.end_sample})",
                 parameter="SamplerLoop",
                 value=(self.start_sample, self.end_sample),
+            )
+        if self.loop_type not in (0, 1, 2):
+            raise ParameterValidationError(
+                f"SamplerLoop.loop_type must be 0 (forward), 1 (ping-pong), or 2 (reverse), got {self.loop_type!r}",
+                parameter="SamplerLoop.loop_type",
+                value=self.loop_type,
+                valid_range="0, 1, or 2",
+            )
+        if self.play_count < 0:
+            raise ParameterValidationError(
+                f"SamplerLoop.play_count must be >= 0, got {self.play_count!r}",
+                parameter="SamplerLoop.play_count",
+                value=self.play_count,
+                valid_range=">= 0",
             )
         if not (0 <= self.midi_unity_note <= 127):
             raise ParameterValidationError(
@@ -812,6 +828,13 @@ def append_wav_riff_chunks(
     if not chunks:
         return ()
 
+    if not wav_path.is_file():
+        raise AssetNotFoundError(
+            f"WAV file not found: {wav_path}",
+            path=str(wav_path),
+            hint="Ensure the WAV/RF64 file exists before writing RIFF metadata chunks.",
+        )
+
     with wav_path.open("r+b") as fh:
         header = fh.read(12)
         if len(header) < 12 or header[8:12] != b"WAVE":
@@ -857,6 +880,12 @@ def append_wav_riff_chunks(
 def read_wav_riff_chunks(wav_path: str | Path) -> dict[str, Any]:
     """Parse ``bext``, ``cue ``, ``LIST adtl`` (``labl``/``note``), ``smpl``, ``acid``, ``iXML``, and ``ds64`` chunks from a WAV or RF64 file."""
     p = Path(wav_path)
+    if not p.is_file():
+        raise AssetNotFoundError(
+            f"WAV file not found: {p}",
+            path=str(p),
+            hint="Provide a path to an existing WAV or RF64 file.",
+        )
     out: dict[str, Any] = {}
     cue_positions: dict[int, int] = {}
     cue_labels: dict[int, str] = {}

@@ -7,6 +7,10 @@ from typing import Annotated, Literal
 
 import numpy as np
 
+from vibewhl.core.errors import (
+    ParameterValidationError,
+    TypeValidationError,
+)
 from vibewhl.core.params import Param
 
 DitherMode = Literal["none", "auto", "tpdf", "noise_shaped"]
@@ -44,13 +48,22 @@ def normalize_dither_mode(mode: DitherMode | bool | str | None) -> DitherMode:
     if isinstance(mode, bool):
         return "auto" if mode else "none"
     if not isinstance(mode, str):
-        raise TypeError(
-            f"dither must be a str, bool, or None; got {type(mode).__name__}"
+        raise TypeValidationError(
+            f"dither must be a str, bool, or None; got {type(mode).__name__}",
+            parameter="mode",
+            expected_type="str | bool | None",
+            actual_type=type(mode).__name__,
+            hint="Pass one of 'none', 'auto', 'tpdf', or 'noise_shaped' (or a bool/None).",
         )
     key = mode.strip().lower()
     if key not in _VALID_DITHER_MODES:
         valid = ", ".join(sorted(_VALID_DITHER_MODES))
-        raise ValueError(f"Unknown dither mode '{mode}'. Valid modes: {valid}")
+        raise ParameterValidationError(
+            f"Unknown dither mode '{mode}'. Valid modes: {valid}",
+            parameter="mode",
+            value=mode,
+            hint=f"Choose one of: {valid}.",
+        )
     return key  # type: ignore[return-value]
 
 
@@ -173,8 +186,22 @@ def apply_dither(
     norm_mode = normalize_dither_mode(mode)
     if norm_mode == "auto":
         norm_mode = "tpdf" if bit_depth == 16 else "none"
+    if isinstance(bit_depth, bool) or not isinstance(bit_depth, int):
+        raise TypeValidationError(
+            f"bit_depth must be an integer between 2 and 32, got {bit_depth!r}",
+            parameter="bit_depth",
+            expected_type="int",
+            actual_type=type(bit_depth).__name__,
+            hint="Pass an integer PCM bit depth such as 16, 24, or 32.",
+        )
     if bit_depth < 2 or bit_depth > 32:
-        raise ValueError(f"bit_depth must be between 2 and 32, got {bit_depth}")
+        raise ParameterValidationError(
+            f"bit_depth must be between 2 and 32, got {bit_depth}",
+            parameter="bit_depth",
+            value=bit_depth,
+            valid_range="2..32",
+            hint="Pass an integer PCM bit depth between 2 and 32 (e.g., 16 or 24).",
+        )
 
     arr = np.asarray(data, dtype=np.float64)
     if norm_mode == "none" or arr.size == 0:
