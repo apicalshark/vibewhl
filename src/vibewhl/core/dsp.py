@@ -138,6 +138,7 @@ __all__ = [
     "polyblep_saw_os",
     "polyblep_square_os",
     "prepare_loudness_frames",
+    "process_stft_chunks_f32",
     "rbj_section_coeffs",
     "resample_grain_kaiser_sinc",
     "resample_mono_bandlimited",
@@ -147,7 +148,9 @@ __all__ = [
     "safe_sosfiltfilt",
     "schroeder_allpass_1d",
     "smooth_stft_gain",
+    "smooth_stft_gain_inplace",
     "stft_f32",
+    "stft_peak_mag_f32",
     "stft_stereo_f32",
     "stft_stereo_zp_f32",
     "synth_decaying_modal_bank",
@@ -1899,6 +1902,194 @@ def istft_stereo_zp_f32(
     )
 
 
+def stft_peak_mag_f32(
+    x: np.ndarray,
+    n_fft: int = 1024,
+    hop: int = 256,
+    *,
+    chunk_frames: int = 256,
+    zero_pad: int = 1,
+    scipy_scaling: bool = False,
+    clamp_fft: bool = True,
+) -> float:
+    """Compute global peak STFT magnitude in bounded float32/complex64 chunks."""
+    from scipy import fft as sp_fft
+
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr[np.newaxis, :]
+    elif arr.ndim != 2:
+        raise ParameterValidationError(
+            f"stft_peak_mag_f32 expects a 1-D or 2-D (C, N) array, got {arr.ndim}-D"
+        )
+    n_ch, n = arr.shape
+    if n == 0:
+        return 0.0
+    if clamp_fft:
+        fft = min(int(n_fft), max(64, 1 << int(math.log2(max(64, n)))))
+        h = min(int(hop), max(16, fft // 4))
+    else:
+        fft = max(2, int(n_fft))
+        h = max(1, min(int(hop), fft))
+    zp = max(1, int(zero_pad))
+    nfft = fft * zp
+    pad = fft // 2
+    padded = np.pad(arr, ((0, 0), (pad, pad)))
+    if scipy_scaling:
+        n_frames = max(1, 1 + (padded.shape[1] - fft + h - 1) // h)
+    else:
+        n_frames = max(1, 1 + (padded.shape[1] - fft) // h)
+    need = (n_frames - 1) * h + fft
+    if padded.shape[1] < need:
+        padded = np.pad(padded, ((0, 0), (0, need - padded.shape[1])))
+    win = _hann_window_f32(fft, periodic=scipy_scaling)
+    if scipy_scaling:
+        win_sum = float(np.sum(win, dtype=np.float64))
+        if win_sum > 0.0:
+            win = (win * np.float32(1.0 / win_sum)).astype(np.float32)
+    frames_view = np.lib.stride_tricks.sliding_window_view(padded, fft, axis=1)[
+        :, ::h, :
+    ]
+    step = max(1, int(chunk_frames))
+    win_buf = np.empty((n_ch, min(step, n_frames), fft), dtype=np.float32)
+    peak = 0.0
+    for start in range(0, n_frames, step):
+        end = min(start + step, n_frames)
+        m_chunk = end - start
+        buf_slice = win_buf[:, :m_chunk, :]
+        np.multiply(frames_view[:, start:end, :], win, out=buf_slice)
+        spec_chunk = sp_fft.rfft(buf_slice, n=nfft, axis=-1, overwrite_x=True)
+        c_max = float(np.max(np.abs(spec_chunk)))
+        peak = max(peak, c_max)
+    return peak
+
+
+def process_stft_chunks_f32(
+    x: np.ndarray,
+    chunk_fn: Callable[[np.ndarray, int, int, int, int], np.ndarray],
+    n_fft: int = 1024,
+    hop: int = 256,
+    *,
+    chunk_frames: int = 256,
+    zero_pad: int = 1,
+    scipy_scaling: bool = False,
+    clamp_fft: bool = True,
+    clamp_hop: bool = True,
+) -> np.ndarray:
+    """Streaming bounded-memory float32/complex64 STFT -> ``chunk_fn`` -> COLA ISTFT.
+
+    Processes ``chunk_frames`` frames at a time while maintaining continuous overlap-add
+    framing and COLA normalization across the full signal, eliminating block-boundary
+    seams and keeping peak spectral memory bounded regardless of buffer duration.
+
+    ``chunk_fn(spec_chunk, start_frame, n_frames, fft, hop)`` receives a contiguous
+    ``(C, m_chunk, n_bins)`` ``complex64`` slice and may mutate and return it in place.
+    """
+    from scipy import fft as sp_fft
+
+    arr = np.asarray(x, dtype=np.float32)
+    was_1d = arr.ndim == 1
+    if was_1d:
+        arr = arr[np.newaxis, :]
+    elif arr.ndim != 2:
+        raise ParameterValidationError(
+            f"process_stft_chunks_f32 expects a 1-D or 2-D (C, N) array, got {arr.ndim}-D"
+        )
+    n_ch, n = arr.shape
+    if n == 0:
+        return np.zeros((0,) if was_1d else (n_ch, 0), dtype=np.float32)
+    if clamp_fft:
+        fft = min(int(n_fft), max(64, 1 << int(math.log2(max(64, n)))))
+    else:
+        fft = max(2, int(n_fft))
+    if clamp_hop:
+        h = min(int(hop), max(16, fft // 4))
+    else:
+        h = max(1, min(int(hop), fft))
+    zp = max(1, int(zero_pad))
+    nfft = fft * zp
+    pad = fft // 2
+    padded = np.pad(arr, ((0, 0), (pad, pad)))
+    if scipy_scaling:
+        n_frames = max(1, 1 + (padded.shape[1] - fft + h - 1) // h)
+    else:
+        n_frames = max(1, 1 + (padded.shape[1] - fft) // h)
+    total = (n_frames - 1) * h + fft
+    if padded.shape[1] < total:
+        padded = np.pad(padded, ((0, 0), (0, total - padded.shape[1])))
+
+    win = _hann_window_f32(fft, periodic=scipy_scaling)
+    win2 = win * win
+    if scipy_scaling:
+        win_sum = float(np.sum(win, dtype=np.float64))
+        if win_sum > 0.0:
+            an_win = (win * np.float32(1.0 / win_sum)).astype(np.float32)
+            synth_win = (win * np.float32(win_sum)).astype(np.float32)
+        else:
+            an_win = win
+            synth_win = win
+    else:
+        an_win = win
+        synth_win = win
+
+    out = np.zeros((n_ch, total), dtype=np.float32)
+    norm = np.zeros(total, dtype=np.float32)
+    frames_view = np.lib.stride_tricks.sliding_window_view(padded, fft, axis=1)[
+        :, ::h, :
+    ]
+    step = max(1, int(chunk_frames))
+    win_buf = np.empty((n_ch, min(step, n_frames), fft), dtype=np.float32)
+
+    even_phases = fft % h == 0
+    if even_phases:
+        n_phases = fft // h
+        for p in range(n_phases):
+            cnt = (n_frames - p + n_phases - 1) // n_phases
+            if cnt > 0:
+                s0 = p * h
+                norm_view = norm[s0 : s0 + cnt * fft].reshape(cnt, fft)
+                norm_view += win2
+
+    for start in range(0, n_frames, step):
+        end = min(start + step, n_frames)
+        m_chunk = end - start
+        buf_slice = win_buf[:, :m_chunk, :]
+        np.multiply(frames_view[:, start:end, :], an_win, out=buf_slice)
+        spec_chunk = np.asarray(
+            sp_fft.rfft(buf_slice, n=nfft, axis=-1, overwrite_x=True),
+            dtype=np.complex64,
+        )
+        spec_out = np.asarray(
+            chunk_fn(spec_chunk, start, n_frames, fft, h),
+            dtype=np.complex64,
+        )
+        frames = sp_fft.irfft(spec_out, n=nfft, axis=-1, overwrite_x=True)[:, :, :fft]
+        frames *= synth_win
+        if even_phases:
+            n_phases = fft // h
+            for p in range(min(n_phases, m_chunk)):
+                sub = frames[:, p::n_phases, :]
+                cnt = sub.shape[1]
+                s0 = (start + p) * h
+                out_view = out[:, s0 : s0 + cnt * fft].reshape(n_ch, cnt, fft)
+                out_view += sub
+        else:
+            for j in range(m_chunk):
+                s = (start + j) * h
+                out[:, s : s + fft] += frames[:, j, :]
+                norm[s : s + fft] += win2
+
+    del frames_view, padded, win_buf
+    np.maximum(norm, np.float32(1e-8), out=norm)
+    out /= norm[np.newaxis, :]
+    del norm
+    cropped = out[:, pad : pad + n]
+    if cropped.shape[1] < n:
+        cropped = np.pad(cropped, ((0, 0), (0, n - cropped.shape[1])))
+    res = np.ascontiguousarray(cropped, dtype=np.float32)
+    return res[0] if was_1d else res
+
+
 def cepstral_lifter_f32(
     log_mag: np.ndarray,
     lifter: np.ndarray,
@@ -2024,6 +2215,81 @@ def _smooth_stft_gain_axis0_f32_kernel(
             else:
                 out[t, b] = a_att_f * prev + b_att_f * curr
     return out
+
+
+def _smooth_stft_gain_axis0_stateful_f32_kernel(
+    arr: np.ndarray,
+    state: np.ndarray,
+    initialized: bool,
+    a_att: float,
+    a_rel: float,
+) -> None:
+    """In-place contiguous float32 asymmetric 1-pole smoother along axis 0 with state carry."""
+    n_frames = arr.shape[0]
+    n_bins = arr.shape[1]
+    if n_frames == 0:
+        return
+    a_att_f = np.float32(a_att)
+    b_att_f = np.float32(1.0 - a_att)
+    a_rel_f = np.float32(a_rel)
+    b_rel_f = np.float32(1.0 - a_rel)
+    start_t = 0
+    if not initialized:
+        for b in range(n_bins):
+            state[b] = arr[0, b]
+        start_t = 1
+    for t in range(start_t, n_frames):
+        for b in range(n_bins):
+            prev = state[b]
+            curr = arr[t, b]
+            if curr > prev:
+                val = a_rel_f * prev + b_rel_f * curr
+            else:
+                val = a_att_f * prev + b_att_f * curr
+            arr[t, b] = val
+            state[b] = val
+
+
+def smooth_stft_gain_inplace(
+    gain: np.ndarray,
+    state: np.ndarray | None,
+    *,
+    attack_ms: float = 5.0,
+    release_ms: float = 40.0,
+    hop: int = 256,
+    sample_rate: int = SAMPLE_RATE,
+) -> tuple[np.ndarray, np.ndarray]:
+    """In-place stateful per-bin asymmetric temporal attack/release smoother across chunks.
+
+    Mutates ``gain`` (2-D ``(n_frames, n_bins)`` or 3-D ``(C, n_frames, n_bins)`` float32)
+    in place and returns ``(gain, next_state)`` where ``next_state`` has shape ``(n_bins,)``
+    or ``(C, n_bins)`` for seamless state carry across STFT chunks.
+    """
+    arr = np.ascontiguousarray(gain, dtype=np.float32)
+    if arr.ndim not in (2, 3):
+        raise ParameterValidationError(
+            f"smooth_stft_gain_inplace expects 2-D or 3-D array, got {arr.ndim}-D"
+        )
+    initialized = state is not None
+    if state is None:
+        state_arr = np.zeros(
+            (arr.shape[-1],) if arr.ndim == 2 else (arr.shape[0], arr.shape[-1]),
+            dtype=np.float32,
+        )
+    else:
+        state_arr = np.ascontiguousarray(state, dtype=np.float32)
+    if arr.shape[-2] == 0:
+        return arr, state_arr
+    frame_sr = float(sample_rate) / float(max(1, int(hop)))
+    a_att = math.exp(-1.0 / max(1e-3, (max(0.0, float(attack_ms)) * 0.001) * frame_sr))
+    a_rel = math.exp(-1.0 / max(1e-3, (max(0.0, float(release_ms)) * 0.001) * frame_sr))
+    kernel = _get_jit_kernel(_smooth_stft_gain_axis0_stateful_f32_kernel)
+    if arr.ndim == 2:
+        kernel(arr, state_arr, initialized, a_att, a_rel)
+        return arr, state_arr
+    for ch in range(arr.shape[0]):
+        kernel(arr[ch], state_arr[ch], initialized, a_att, a_rel)
+    return arr, state_arr
 
 
 def smooth_stft_gain(

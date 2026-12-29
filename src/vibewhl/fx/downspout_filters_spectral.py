@@ -39,6 +39,8 @@ from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.dsp import fractional_delay_line as _fractional_delay_1d
 from vibewhl.core.dsp import (
     istft_stereo_f32,
+    process_stft_chunks_f32,
+    stft_peak_mag_f32,
     stft_stereo_f32,
 )
 from vibewhl.core.dsp import one_pole_highpass as _one_pole_highpass
@@ -365,33 +367,58 @@ class InterleaverFX(_CallableFX):
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
-        spec, win_len, hop_len = _stft_stereo_zp(dry, self.n_fft, self.n_fft // 4)
-        n_bins = spec.shape[2]
-        # Account for 2x zero-padded bin density so group_size stays musically consistent
-        eff_group = max(1, self.group_size * 2)
-        groups = (np.arange(n_bins) // eff_group) % 2
-        even_raw = (groups == 0).astype(np.float64)
-        # Raised-cosine edge taper across adjacent bins to suppress ringing/pre-echo
-        taper_kernel = np.array([0.25, 0.5, 0.25], dtype=np.float64)
-        even_mask = np.convolve(
-            np.pad(even_raw, 1, mode="edge"), taper_kernel, mode="valid"
+        win_len = max(int(self.n_fft), 64)
+        hop_len = max(1, win_len // 4)
+        sr_f = float(buf.sample_rate)
+        sub_guard_f32: np.ndarray | None = None
+        pan_mask: np.ndarray | None = None
+
+        def _interleave_chunk(
+            spec_chunk: np.ndarray,
+            _start_frame: int,
+            _n_frames: int,
+            _fft: int,
+            _h: int,
+        ) -> np.ndarray:
+            nonlocal sub_guard_f32, pan_mask
+            if sub_guard_f32 is None or pan_mask is None:
+                n_bins = spec_chunk.shape[2]
+                # Account for 2x zero-padded bin density so group_size stays musically consistent
+                eff_group = max(1, self.group_size * 2)
+                groups = (np.arange(n_bins) // eff_group) % 2
+                even_raw = (groups == 0).astype(np.float64)
+                # Raised-cosine edge taper across adjacent bins to suppress ringing/pre-echo
+                taper_kernel = np.array([0.25, 0.5, 0.25], dtype=np.float64)
+                even_mask = np.convolve(
+                    np.pad(even_raw, 1, mode="edge"), taper_kernel, mode="valid"
+                )
+                odd_mask = 1.0 - even_mask
+                # Sub-bass mono protection below ~140 Hz (smooth cosine ramp 100..180 Hz)
+                freqs = np.linspace(0.0, 0.5 * sr_f, n_bins, dtype=np.float64)
+                sub_guard = np.clip((freqs - 100.0) / 80.0, 0.0, 1.0)
+                sub_guard = 0.5 - 0.5 * np.cos(math.pi * sub_guard)
+                sub_guard_f32 = sub_guard.astype(np.float32)[np.newaxis, :]
+                pan_mask = (self.depth * sub_guard * (even_mask - odd_mask)).astype(
+                    np.float32
+                )[np.newaxis, :]
+
+            # Mono-preserving M/S spectral interleaving: M is untouched, alternating bins pan into S
+            spec_m = np.float32(0.5) * (spec_chunk[0] + spec_chunk[1])
+            spec_s = np.float32(0.5) * (spec_chunk[0] - spec_chunk[1])
+            spec_s *= sub_guard_f32
+            spec_s += spec_m * pan_mask
+            np.add(spec_m, spec_s, out=spec_chunk[0])
+            np.subtract(spec_m, spec_s, out=spec_chunk[1])
+            return spec_chunk
+
+        wet = process_stft_chunks_f32(
+            dry,
+            _interleave_chunk,
+            n_fft=win_len,
+            hop=hop_len,
+            chunk_frames=256,
+            zero_pad=2,
         )
-        odd_mask = 1.0 - even_mask
-        # Sub-bass mono protection below ~140 Hz (smooth cosine ramp 100..180 Hz)
-        freqs = np.linspace(0.0, 0.5 * float(buf.sample_rate), n_bins, dtype=np.float64)
-        sub_guard = np.clip((freqs - 100.0) / 80.0, 0.0, 1.0)
-        sub_guard = 0.5 - 0.5 * np.cos(math.pi * sub_guard)
-        # Mono-preserving M/S spectral interleaving: M is untouched, alternating bins pan into S
-        spec_m = 0.5 * (spec[0] + spec[1])
-        spec_s = 0.5 * (spec[0] - spec[1])
-        pan_mask = (self.depth * sub_guard * (even_mask - odd_mask)).astype(np.float32)
-        side_out = (spec_s * sub_guard.astype(np.float32)[np.newaxis, :]) + (
-            spec_m * pan_mask[np.newaxis, :]
-        )
-        out_spec = np.empty_like(spec)
-        out_spec[0] = spec_m + side_out
-        out_spec[1] = spec_m - side_out
-        wet = _istft_stereo_zp(out_spec, buf.num_samples, win_len, hop_len)
         return _blend(dry, wet, self.mix)
 
 
@@ -670,37 +697,62 @@ class PrismFX(_CallableFX):
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         dry = buf.data.astype(np.float32, copy=False)
-        spec, win_len, hop_len = _stft_stereo_zp(dry, self.n_fft, self.n_fft // 4)
-        n_bins = spec.shape[2]
-        u = np.linspace(0.0, 1.0, n_bins, dtype=np.float64)
-        omega = math.pi * u
-        z_inv = np.exp(-1j * omega)
-        # Strictly causal cascaded 1st-order allpass dispersion routed into Side only
-        # so mono sum (L+R)/2 preserves exact tilt spectrum with zero comb-filter notches.
-        a_l = 0.68 * self.dispersion
-        a_r = -0.68 * self.dispersion
-        ap_l = ((a_l + z_inv) / (1.0 + a_l * z_inv)) ** 4
-        ap_r = ((a_r + z_inv) / (1.0 + a_r * z_inv)) ** 4
-        gain_curve = 10.0 ** ((self.tilt_db * (u - 0.5)) / 20.0)
-        tilt_min_phase = _min_phase_spectrum(gain_curve)
-        freqs = np.linspace(0.0, 0.5 * float(buf.sample_rate), n_bins, dtype=np.float64)
-        sub_guard = np.clip((freqs - 100.0) / 80.0, 0.0, 1.0)
-        sub_guard = 0.5 - 0.5 * np.cos(math.pi * sub_guard)
-        diff_ap = (0.5 * (ap_l - ap_r) * tilt_min_phase * sub_guard).astype(
-            np.complex64
+        win_len = max(int(self.n_fft), 64)
+        hop_len = max(1, win_len // 4)
+        sr_f = float(buf.sample_rate)
+        tilt_c: np.ndarray | None = None
+        tilt_sub_c: np.ndarray | None = None
+        diff_ap: np.ndarray | None = None
+
+        def _prism_chunk(
+            spec_chunk: np.ndarray,
+            _start_frame: int,
+            _n_frames: int,
+            _fft: int,
+            _h: int,
+        ) -> np.ndarray:
+            nonlocal tilt_c, tilt_sub_c, diff_ap
+            if tilt_c is None or tilt_sub_c is None or diff_ap is None:
+                n_bins = spec_chunk.shape[2]
+                u = np.linspace(0.0, 1.0, n_bins, dtype=np.float64)
+                omega = math.pi * u
+                z_inv = np.exp(-1j * omega)
+                # Strictly causal cascaded 1st-order allpass dispersion routed into Side only
+                # so mono sum (L+R)/2 preserves exact tilt spectrum with zero comb-filter notches.
+                a_l = 0.68 * self.dispersion
+                a_r = -0.68 * self.dispersion
+                ap_l = ((a_l + z_inv) / (1.0 + a_l * z_inv)) ** 4
+                ap_r = ((a_r + z_inv) / (1.0 + a_r * z_inv)) ** 4
+                gain_curve = 10.0 ** ((self.tilt_db * (u - 0.5)) / 20.0)
+                tilt_min_phase = _min_phase_spectrum(gain_curve)
+                freqs = np.linspace(0.0, 0.5 * sr_f, n_bins, dtype=np.float64)
+                sub_guard = np.clip((freqs - 100.0) / 80.0, 0.0, 1.0)
+                sub_guard = 0.5 - 0.5 * np.cos(math.pi * sub_guard)
+                diff_ap = (0.5 * (ap_l - ap_r) * tilt_min_phase * sub_guard).astype(
+                    np.complex64
+                )[np.newaxis, :]
+                tilt_c = tilt_min_phase.astype(np.complex64)[np.newaxis, :]
+                tilt_sub_c = (tilt_min_phase * sub_guard).astype(np.complex64)[
+                    np.newaxis, :
+                ]
+
+            spec_m = np.float32(0.5) * (spec_chunk[0] + spec_chunk[1])
+            spec_s = np.float32(0.5) * (spec_chunk[0] - spec_chunk[1])
+            out_m = spec_m * tilt_c
+            spec_s *= tilt_sub_c
+            spec_s += spec_m * diff_ap
+            np.add(out_m, spec_s, out=spec_chunk[0])
+            np.subtract(out_m, spec_s, out=spec_chunk[1])
+            return spec_chunk
+
+        wet = process_stft_chunks_f32(
+            dry,
+            _prism_chunk,
+            n_fft=win_len,
+            hop=hop_len,
+            chunk_frames=256,
+            zero_pad=2,
         )
-        tilt_c = tilt_min_phase.astype(np.complex64)
-        spec_m = 0.5 * (spec[0] + spec[1])
-        spec_s = 0.5 * (spec[0] - spec[1])
-        out_m = spec_m * tilt_c[np.newaxis, :]
-        out_s = (
-            spec_s * (tilt_min_phase * sub_guard).astype(np.complex64)[np.newaxis, :]
-            + spec_m * diff_ap[np.newaxis, :]
-        )
-        out_spec = np.empty_like(spec)
-        out_spec[0] = out_m + out_s
-        out_spec[1] = out_m - out_s
-        wet = _istft_stereo_zp(out_spec, buf.num_samples, win_len, hop_len)
         return _blend(dry, wet, self.mix)
 
 
@@ -913,6 +965,28 @@ def _sinevox_causal_smooth_kernel(raw_mask: np.ndarray) -> np.ndarray:
     return out
 
 
+def _sinevox_causal_smooth_stateful_kernel(
+    raw_mask: np.ndarray,
+    prev_state: np.ndarray,
+) -> None:
+    n_ch = raw_mask.shape[0]
+    n_frames = raw_mask.shape[1]
+    n_bins = raw_mask.shape[2]
+    a_up = np.float32(0.65)
+    b_up = np.float32(0.35)
+    for ch in range(n_ch):
+        for bi in range(n_bins):
+            prev_m = prev_state[ch, bi]
+            for fi in range(n_frames):
+                cur = raw_mask[ch, fi, bi]
+                if cur >= prev_m:
+                    prev_m = a_up * cur + b_up * prev_m
+                else:
+                    prev_m = b_up * cur + a_up * prev_m
+                raw_mask[ch, fi, bi] = prev_m
+            prev_state[ch, bi] = prev_m
+
+
 @dataclass
 class SinevoxFX(_CallableFX):
     """Sinusoidal partial resynthesis / vocoder-like sine bank (``danja/downspout`` ``sinevox``, MIT)."""
@@ -946,54 +1020,83 @@ class SinevoxFX(_CallableFX):
         dry = buf.data.astype(np.float32, copy=False)
         if self.mix <= 0.0:
             return AudioBuffer(dry.copy())
-        spec, win_len, hop_len = _stft_stereo_zp(dry, self.n_fft, self.n_fft // 4)
-        mag = np.abs(spec).astype(np.float32, copy=False)
-        peak_ref = float(np.max(mag)) + 1e-9
-        thresh = np.float32(peak_ref * (10.0 ** (self.threshold_db / 20.0)))
-        n_frames = spec.shape[1]
-        n_bins = spec.shape[2]
-        k = min(self.partials, n_bins)
-
-        # Vectorized top-K selection + raised-cosine bin-neighborhood taper
-        raw_mask = np.zeros((2, n_frames, n_bins), dtype=np.float32)
-        if k >= n_bins:
-            sel = mag >= thresh
-            raw_mask[sel] = np.float32(1.0)
-        else:
-            top_idx = np.argpartition(mag, -k, axis=2)[:, :, -k:]
-            top_vals = np.take_along_axis(mag, top_idx, axis=2)
-            valid = (top_vals >= thresh).astype(np.float32)
-            np.put_along_axis(raw_mask, top_idx, valid, axis=2)
-        if n_bins > 1:
-            half = np.float32(0.5)
-            for ch in range(2):
-                for start in range(0, n_frames, 256):
-                    end = min(start + 256, n_frames)
-                    blk = raw_mask[ch, start:end]
-                    orig = blk.copy()
-                    np.maximum(blk[:, :-1], orig[:, 1:] * half, out=blk[:, :-1])
-                    np.maximum(blk[:, 1:], orig[:, :-1] * half, out=blk[:, 1:])
 
         from vibewhl.core.dsp import _get_jit_kernel
 
-        smooth_kernel = _get_jit_kernel(_sinevox_causal_smooth_kernel)
-        if smooth_kernel is not _sinevox_causal_smooth_kernel:
-            mask = smooth_kernel(np.ascontiguousarray(raw_mask, dtype=np.float32))
-        else:
-            mask = np.empty_like(raw_mask)
-            for ch in range(2):
-                prev_m = np.zeros(n_bins, dtype=np.float32)
-                for fi in range(n_frames):
-                    cur = raw_mask[ch, fi]
-                    smoothed = np.where(
-                        cur >= prev_m,
-                        np.float32(0.65) * cur + np.float32(0.35) * prev_m,
-                        np.float32(0.35) * cur + np.float32(0.65) * prev_m,
-                    )
-                    mask[ch, fi] = smoothed
-                    prev_m = smoothed
-        spec *= mask
-        wet = _istft_stereo_zp(spec, buf.num_samples, win_len, hop_len)
+        win_len = max(int(self.n_fft), 64)
+        hop_len = max(1, win_len // 4)
+        peak_ref = (
+            stft_peak_mag_f32(
+                dry, n_fft=win_len, hop=hop_len, chunk_frames=256, zero_pad=2
+            )
+            + 1e-9
+        )
+        thresh = np.float32(peak_ref * (10.0 ** (self.threshold_db / 20.0)))
+        smooth_kernel = _get_jit_kernel(_sinevox_causal_smooth_stateful_kernel)
+        prev_state: np.ndarray | None = None
+        half = np.float32(0.5)
+
+        def _sinevox_chunk(
+            spec_chunk: np.ndarray,
+            _start_frame: int,
+            _n_frames: int,
+            _fft: int,
+            _h: int,
+        ) -> np.ndarray:
+            nonlocal prev_state
+            mag = np.abs(spec_chunk)
+            m_frames = spec_chunk.shape[1]
+            n_bins = spec_chunk.shape[2]
+            if prev_state is None:
+                prev_state = np.zeros((2, n_bins), dtype=np.float32)
+            k = min(self.partials, n_bins)
+
+            raw_mask = np.zeros((2, m_frames, n_bins), dtype=np.float32)
+            if k >= n_bins:
+                raw_mask[mag >= thresh] = np.float32(1.0)
+            else:
+                top_idx = np.argpartition(mag, -k, axis=2)[:, :, -k:]
+                top_vals = np.take_along_axis(mag, top_idx, axis=2)
+                valid = (top_vals >= thresh).astype(np.float32)
+                np.put_along_axis(raw_mask, top_idx, valid, axis=2)
+            del mag
+
+            if n_bins > 1:
+                orig = raw_mask.copy()
+                np.maximum(
+                    raw_mask[:, :, :-1], orig[:, :, 1:] * half, out=raw_mask[:, :, :-1]
+                )
+                np.maximum(
+                    raw_mask[:, :, 1:], orig[:, :, :-1] * half, out=raw_mask[:, :, 1:]
+                )
+                del orig
+
+            if smooth_kernel is not _sinevox_causal_smooth_stateful_kernel:
+                smooth_kernel(raw_mask, prev_state)
+            else:
+                for ch in range(2):
+                    pm = prev_state[ch]
+                    for fi in range(m_frames):
+                        cur = raw_mask[ch, fi]
+                        pm = np.where(
+                            cur >= pm,
+                            np.float32(0.65) * cur + np.float32(0.35) * pm,
+                            np.float32(0.35) * cur + np.float32(0.65) * pm,
+                        )
+                        raw_mask[ch, fi] = pm
+                    prev_state[ch] = pm
+
+            spec_chunk *= raw_mask
+            return spec_chunk
+
+        wet = process_stft_chunks_f32(
+            dry,
+            _sinevox_chunk,
+            n_fft=win_len,
+            hop=hop_len,
+            chunk_frames=256,
+            zero_pad=2,
+        )
         return _blend(dry, wet, self.mix)
 
 

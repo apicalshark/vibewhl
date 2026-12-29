@@ -2429,8 +2429,6 @@ def formant_shift(
             (defaults to ~2.08 ms quefrency, 100 samples at 48 kHz).
         mix: Dry/wet blend in `0.0..1.0`.
     """
-    from scipy import signal
-
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
 
@@ -2451,7 +2449,7 @@ def formant_shift(
     padded = np.pad(dry, ((0, 0), (0, max(0, fft_size - n)))) if n < fft_size else dry
 
     nfft = 2 * fft_size
-    lifter = _cepstral_lifter(nfft, cepstral_order)
+    lifter_f32 = _cepstral_lifter(nfft, cepstral_order).astype(np.float32)
 
     ratio = 2.0 ** (semi / 12.0)
     n_bins = nfft // 2 + 1
@@ -2462,73 +2460,70 @@ def formant_shift(
     out_of_range = src_bins > float(n_bins - 1)
     idx0 = np.floor(src_clamped).astype(np.int64)
     idx1 = np.minimum(idx0 + 1, n_bins - 1)
-    frac = (src_clamped - idx0).astype(np.float32)[:, np.newaxis]
+    frac = (src_clamped - idx0).astype(np.float32)[np.newaxis, np.newaxis, :]
     one_minus_frac = np.float32(1.0) - frac
     if np.any(out_of_range):
-        excess_rolloff = np.minimum(
+        excess_rolloff: np.ndarray | None = np.minimum(
             np.float32(6.0),
             np.maximum(0.0, src_bins[out_of_range] - float(n_bins - 1)).astype(
                 np.float32
-            )[:, np.newaxis]
+            )[np.newaxis, np.newaxis, :]
             * np.float32(0.025),
         )
     else:
         excess_rolloff = None
 
-    from vibewhl.core.dsp import condition_stft_mask
+    from vibewhl.core.dsp import (
+        cepstral_lifter_f32,
+        condition_stft_mask,
+        process_stft_chunks_f32,
+    )
 
-    wet_channels: list[np.ndarray] = []
-    for ch in range(2):
-        _, _, z = signal.stft(
-            padded[ch],
-            fs=SAMPLE_RATE,
-            window="hann",
-            nperseg=fft_size,
-            noverlap=fft_size - hop,
-            nfft=nfft,
-            boundary="zeros",
-            padded=True,
-        )
-        mag = np.abs(z)
-        log_mag = np.log(np.maximum(mag, np.float32(1e-7)))
-        del mag
+    def _formant_chunk(
+        spec_chunk: np.ndarray,
+        _start_frame: int,
+        _n_frames: int,
+        _fft: int,
+        _h: int,
+    ) -> np.ndarray:
+        log_mag = np.abs(spec_chunk)
+        np.maximum(log_mag, np.float32(1e-7), out=log_mag)
+        np.log(log_mag, out=log_mag)
 
-        # Extract smooth spectral envelope via real cepstrum
-        env_log = _cepstral_envelope(log_mag, lifter, nfft, axis=0)
+        # Extract smooth spectral envelope via real cepstrum along frequency axis (-1)
+        env_log = cepstral_lifter_f32(log_mag, lifter_f32, n=nfft)
         del log_mag
 
         # Vectorized linear interpolation of spectral envelope along frequency axis
-        warped_env = one_minus_frac * env_log[idx0, :] + frac * env_log[idx1, :]
+        warped_env = one_minus_frac * env_log[..., idx0] + frac * env_log[..., idx1]
         if excess_rolloff is not None:
             # Gentle roll-off for frequencies mapped above Nyquist when shifting down
-            warped_env[out_of_range, :] -= excess_rolloff
+            warped_env[..., out_of_range] -= excess_rolloff
 
         # Apply time-limited warped cepstral gain directly in complex64
-        delta_env = np.clip(warped_env - env_log, np.float32(-3.5), np.float32(3.5))
-        del warped_env, env_log
+        warped_env -= env_log
+        del env_log
+        np.clip(warped_env, np.float32(-3.5), np.float32(3.5), out=warped_env)
+        np.exp(warped_env, out=warped_env)
         gain_mask = condition_stft_mask(
-            np.exp(delta_env).T, max_ir_half_len=fft_size // 2, n_fft=nfft
-        ).T
-        z_new = (z * gain_mask).astype(np.complex64, copy=False)
-        del z, delta_env, gain_mask
-
-        _, recon = signal.istft(
-            z_new,
-            fs=SAMPLE_RATE,
-            window="hann",
-            nperseg=fft_size,
-            noverlap=fft_size - hop,
-            nfft=nfft,
-            input_onesided=True,
-            boundary=True,
+            warped_env, max_ir_half_len=fft_size // 2, n_fft=nfft
         )
-        del z_new
-        recon = recon.astype(np.float32, copy=False)
-        if recon.size < n:
-            recon = np.pad(recon, (0, n - recon.size))
-        wet_channels.append(recon[:n])
+        del warped_env
+        spec_chunk *= gain_mask
+        return spec_chunk
 
-    wet = np.vstack(wet_channels)
+    wet_padded = process_stft_chunks_f32(
+        padded,
+        _formant_chunk,
+        n_fft=fft_size,
+        hop=hop,
+        chunk_frames=128,
+        zero_pad=2,
+        scipy_scaling=True,
+        clamp_fft=False,
+        clamp_hop=False,
+    )
+    wet = wet_padded[:, :n]
     return _soft_ceiling(dry * np.float32(1.0 - m) + wet * np.float32(m))
 
 
@@ -2889,24 +2884,20 @@ def vocal_doubler(
         return AudioBuffer(buf.data.copy())
 
     n = buf.num_samples
-    dry = buf.data.astype(np.float64)
-    mono = 0.5 * (dry[0] + dry[1])
+    dry = buf.data.astype(np.float32, copy=False)
+    mono = np.float32(0.5) * (dry[0] + dry[1])
 
     # Optional formant offset applied once to wet source
     if abs(float(formant_offset)) > 1e-3 and n >= 256:
         fmt_buf = formant_shift(
-            AudioBuffer(np.vstack([mono, mono]).astype(np.float32)),
+            AudioBuffer(np.vstack([mono, mono])),
             semitones=float(np.clip(formant_offset, -12.0, 12.0)),
             mix=1.0,
         )
-        wet_src = 0.5 * (
-            fmt_buf.data[0].astype(np.float64) + fmt_buf.data[1].astype(np.float64)
-        )
+        wet_src = np.float32(0.5) * (fmt_buf.data[0] + fmt_buf.data[1])
+        del fmt_buf
     else:
         wet_src = mono
-
-    t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
-    idx = np.arange(n, dtype=np.float64)
 
     delay_mults: tuple[float, ...]
     pans: tuple[float, ...]
@@ -2926,9 +2917,11 @@ def vocal_doubler(
     # Convert detune_cents into sinusoidal delay modulation amplitude:
     # df/f = -d(delay)/dt = 2*pi*f_mod*A_sec => A_sec = (2^(cents/1200) - 1) / (2*pi*f_mod)
     det_ratio = (2.0 ** (det_c / 1200.0)) - 1.0
-    wet = np.zeros((2, n), dtype=np.float64)
+    wet = np.zeros((2, n), dtype=np.float32)
     norm_gain = 1.0 / math.sqrt(float(n_voices))
 
+    # Process modulated fractional delays in bounded blocks to keep peak memory low
+    block_size = 65536
     for dm, pan_v, ph, rm in zip(delay_mults, pans, phases, rate_mults, strict=True):
         f_v = rate * rm
         base_delay_samps = np.clip(d_ms * dm, 5.0, 45.0) * 1e-3 * SAMPLE_RATE
@@ -2936,28 +2929,36 @@ def vocal_doubler(
             base_delay_samps * 0.45,
             (det_ratio / max(1e-4, 2.0 * math.pi * f_v)) * SAMPLE_RATE,
         )
-        d_samps = base_delay_samps + mod_amp_samps * np.sin(
-            2.0 * math.pi * f_v * t + ph
-        )
-        pos = idx - d_samps
-        i0 = np.floor(pos).astype(np.int64)
-        frac = pos - i0
-        v0 = np.where((i0 >= 0) & (i0 < n), wet_src[np.clip(i0, 0, n - 1)], 0.0)
-        v1 = np.where(
-            (i0 + 1 >= 0) & (i0 + 1 < n), wet_src[np.clip(i0 + 1, 0, n - 1)], 0.0
-        )
-        voice_sig = (1.0 - frac) * v0 + frac * v1
-
         angle = (pan_v + 1.0) * (math.pi * 0.25)
-        wet[0] += voice_sig * (norm_gain * math.cos(angle))
-        wet[1] += voice_sig * (norm_gain * math.sin(angle))
+        gain_l = np.float32(norm_gain * math.cos(angle))
+        gain_r = np.float32(norm_gain * math.sin(angle))
+        omega = 2.0 * math.pi * f_v / float(SAMPLE_RATE)
+
+        for b0 in range(0, n, block_size):
+            b1 = min(n, b0 + block_size)
+            idx_b = np.arange(b0, b1, dtype=np.float64)
+            d_samps = base_delay_samps + mod_amp_samps * np.sin(omega * idx_b + ph)
+            pos = idx_b - d_samps
+            i0 = np.floor(pos).astype(np.int64)
+            frac = (pos - i0).astype(np.float32)
+            v0 = np.where(
+                (i0 >= 0) & (i0 < n), wet_src[np.clip(i0, 0, n - 1)], np.float32(0.0)
+            )
+            v1 = np.where(
+                (i0 + 1 >= 0) & (i0 + 1 < n),
+                wet_src[np.clip(i0 + 1, 0, n - 1)],
+                np.float32(0.0),
+            )
+            voice_sig = (np.float32(1.0) - frac) * v0 + frac * v1
+            wet[0, b0:b1] += voice_sig * gain_l
+            wet[1, b0:b1] += voice_sig * gain_r
 
     # Wet HP/LP filtering
     hp = float(np.clip(wet_hp_hz, 20.0, 4000.0))
     lp = float(np.clip(wet_lp_hz, max(hp * 1.5, 500.0), SAMPLE_RATE * 0.45))
     sos_hp = signal.butter(2, hp, btype="highpass", fs=SAMPLE_RATE, output="sos")
     sos_lp = signal.butter(2, lp, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-    wet = signal.sosfilt(sos_hp, wet, axis=1)
-    wet = signal.sosfilt(sos_lp, wet, axis=1)
+    wet = signal.sosfilt(sos_hp, wet, axis=1).astype(np.float32, copy=False)
+    wet = signal.sosfilt(sos_lp, wet, axis=1).astype(np.float32, copy=False)
 
-    return _soft_ceiling(dry * (1.0 - m) + wet * m)
+    return _soft_ceiling(dry * np.float32(1.0 - m) + wet * np.float32(m))
