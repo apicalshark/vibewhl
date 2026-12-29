@@ -102,6 +102,7 @@ __all__ = [
     "adaa1_asym_tanh",
     "adaa1_hard_clip",
     "adaa1_sin_fold",
+    "adaa1_spline_fold",
     "adaa1_tanh",
     "adsr_envelope",
     "apply_onset_micro_ramp",
@@ -2951,6 +2952,213 @@ def oversampled_saturate(
 _ADAA1_DELTA_EPS: float = 1e-5
 _LN2: float = math.log(2.0)
 
+_ADAA1_KIND_HARD_CLIP: int = 0
+_ADAA1_KIND_TANH: int = 1
+_ADAA1_KIND_ASYM_TANH: int = 2
+_ADAA1_KIND_SIN_FOLD: int = 3
+_ADAA1_KIND_ABS: int = 4
+_ADAA1_KIND_SPLINE_FOLD: int = 5
+
+
+def _adaa1_builtin_2d_kernel(
+    x: np.ndarray,
+    out: np.ndarray,
+    prev_x: np.ndarray,
+    kind: int,
+    p1: float,
+    p2: float,
+    eps: float,
+    axis0: bool,
+) -> None:
+    """Fused single-pass ADAA1 kernel operating directly on float32 arrays with float64 registers."""
+    ln2 = 0.6931471805599453
+    if axis0:
+        n_time = x.shape[0]
+        n_ch = x.shape[1]
+    else:
+        n_ch = x.shape[0]
+        n_time = x.shape[1]
+
+    for c in range(n_ch):
+        px = float(prev_x[c])
+        # Compute initial antiderivative F1(px)
+        if kind == 0:  # hard_clip: p1=lim, p2=0.5*lim^2
+            ap = abs(px)
+            pf1 = 0.5 * px * px if ap <= p1 else p1 * ap - p2
+        elif kind == 1:  # tanh
+            ap = abs(px)
+            pf1 = ap + math.log1p(math.exp(-2.0 * ap)) - ln2
+        elif kind == 2:  # asym_tanh: p1=pg, p2=ng
+            if px >= 0.0:
+                u = px * p1
+                au = abs(u)
+                pf1 = (au + math.log1p(math.exp(-2.0 * au)) - ln2) / p1
+            else:
+                u = px * p2
+                au = abs(u)
+                pf1 = (au + math.log1p(math.exp(-2.0 * au)) - ln2) / p2
+        elif kind == 3:  # sin_fold
+            pf1 = -math.cos(px)
+        elif kind == 4:  # abs
+            pf1 = 0.5 * px * abs(px)
+        else:  # spline_fold (period-4 triangle + cubic polynomial)
+            r = (px + 1.0) - 4.0 * math.floor((px + 1.0) * 0.25) - 1.0
+            if r <= 1.0:
+                t2 = r * r
+                pf1 = 0.75 * t2 - 0.125 * t2 * t2
+            else:
+                tr = 2.0 - r
+                t2 = tr * tr
+                pf1 = 1.25 - (0.75 * t2 - 0.125 * t2 * t2)
+
+        for i in range(n_time):
+            xi = float(x[i, c]) if axis0 else float(x[c, i])
+            if kind == 0:
+                ax_v = abs(xi)
+                f1 = 0.5 * xi * xi if ax_v <= p1 else p1 * ax_v - p2
+            elif kind == 1:
+                ax_v = abs(xi)
+                f1 = ax_v + math.log1p(math.exp(-2.0 * ax_v)) - ln2
+            elif kind == 2:
+                if xi >= 0.0:
+                    u = xi * p1
+                    au = abs(u)
+                    f1 = (au + math.log1p(math.exp(-2.0 * au)) - ln2) / p1
+                else:
+                    u = xi * p2
+                    au = abs(u)
+                    f1 = (au + math.log1p(math.exp(-2.0 * au)) - ln2) / p2
+            elif kind == 3:
+                f1 = -math.cos(xi)
+            elif kind == 4:
+                f1 = 0.5 * xi * abs(xi)
+            else:
+                r = (xi + 1.0) - 4.0 * math.floor((xi + 1.0) * 0.25) - 1.0
+                if r <= 1.0:
+                    t2 = r * r
+                    f1 = 0.75 * t2 - 0.125 * t2 * t2
+                else:
+                    tr = 2.0 - r
+                    t2 = tr * tr
+                    f1 = 1.25 - (0.75 * t2 - 0.125 * t2 * t2)
+
+            dx = xi - px
+            if abs(dx) <= eps:
+                mid = 0.5 * (xi + px)
+                if kind == 0:
+                    if mid > p1:
+                        y_val = p1
+                    elif mid < -p1:
+                        y_val = -p1
+                    else:
+                        y_val = mid
+                elif kind == 1:
+                    y_val = math.tanh(mid)
+                elif kind == 2:
+                    y_val = math.tanh(mid * p1) if mid >= 0.0 else math.tanh(mid * p2)
+                elif kind == 3:
+                    y_val = math.sin(mid)
+                elif kind == 4:
+                    y_val = abs(mid)
+                else:
+                    rm = (mid + 1.0) - 4.0 * math.floor((mid + 1.0) * 0.25) - 1.0
+                    tm = rm if rm <= 1.0 else (2.0 - rm)
+                    y_val = 1.5 * tm - 0.5 * tm * tm * tm
+            else:
+                y_val = (f1 - pf1) / dx
+
+            if axis0:
+                out[i, c] = y_val
+            else:
+                out[c, i] = y_val
+            px = xi
+            pf1 = f1
+
+        prev_x[c] = px
+
+
+def _adaa1_builtin_dispatch(
+    x: np.ndarray,
+    kind: int,
+    p1: float,
+    p2: float,
+    *,
+    axis: int = -1,
+    x_prev: np.ndarray | None = None,
+    eps: float = _ADAA1_DELTA_EPS,
+    return_state: bool = False,
+) -> Any:
+    """Dispatch built-in ADAA1 nonlinearities through the fused Numba single-pass kernel."""
+    raw = np.asarray(x)
+    if raw.size == 0:
+        empty = np.empty_like(raw, dtype=np.float32)
+        return (empty, x_prev) if return_state else empty
+    ax = axis % raw.ndim
+    n = raw.shape[ax]
+    if n == 0:
+        empty = np.empty_like(raw, dtype=np.float32)
+        return (empty, x_prev) if return_state else empty
+
+    if raw.ndim == 1:
+        x_in = np.ascontiguousarray(raw, dtype=np.float32).reshape(n, 1)
+        out_2d = np.empty((n, 1), dtype=np.float32)
+        if x_prev is not None:
+            px_arr = np.array(
+                [float(np.asarray(x_prev).reshape(-1)[0])], dtype=np.float64
+            )
+        else:
+            px_arr = np.array([float(x_in[0, 0])], dtype=np.float64)
+        kernel = _get_jit_kernel(_adaa1_builtin_2d_kernel)
+        kernel(x_in, out_2d, px_arr, kind, p1, p2, float(eps), True)
+        y = out_2d.reshape(n)
+        if return_state:
+            return y, np.float64(px_arr[0])
+        return y
+
+    if raw.ndim == 2:
+        axis0 = ax == 0
+        x_in = np.ascontiguousarray(raw, dtype=np.float32)
+        out_2d = np.empty_like(x_in, dtype=np.float32)
+        n_ch = x_in.shape[1] if axis0 else x_in.shape[0]
+        if x_prev is not None:
+            px_arr = np.broadcast_to(
+                np.asarray(x_prev, dtype=np.float64), (n_ch,)
+            ).copy()
+        else:
+            px_arr = (
+                x_in[0, :].astype(np.float64, copy=True)
+                if axis0
+                else x_in[:, 0].astype(np.float64, copy=True)
+            )
+        kernel = _get_jit_kernel(_adaa1_builtin_2d_kernel)
+        kernel(x_in, out_2d, px_arr, kind, p1, p2, float(eps), axis0)
+        if return_state:
+            return out_2d, px_arr
+        return out_2d
+
+    # General N-D fallback: move time axis to 0 and flatten trailing channels
+    x_view = np.moveaxis(raw, ax, 0)
+    orig_trail = x_view.shape[1:]
+    n_ch = int(np.prod(orig_trail))
+    x_in = np.ascontiguousarray(x_view, dtype=np.float32).reshape(n, n_ch)
+    out_2d = np.empty((n, n_ch), dtype=np.float32)
+    if x_prev is not None:
+        px_arr = (
+            np.broadcast_to(np.asarray(x_prev, dtype=np.float64), orig_trail)
+            .reshape(n_ch)
+            .copy()
+        )
+    else:
+        px_arr = x_in[0, :].astype(np.float64, copy=True)
+    kernel = _get_jit_kernel(_adaa1_builtin_2d_kernel)
+    kernel(x_in, out_2d, px_arr, kind, p1, p2, float(eps), True)
+    y = np.ascontiguousarray(
+        np.moveaxis(out_2d.reshape(x_view.shape), 0, ax), dtype=np.float32
+    )
+    if return_state:
+        return y, px_arr.reshape(orig_trail)
+    return y
+
 
 def _adaa1_eval(
     x: np.ndarray,
@@ -2964,9 +3172,10 @@ def _adaa1_eval(
 ) -> Any:
     """Evaluate 1st-order Antiderivative Anti-Aliasing (ADAA1) along ``axis``.
 
-    Processes in bounded time chunks, computes ``f1_fn`` once per sample (reusing
-    the shifted slice), and evaluates the fallback ``f_fn`` only on masked near-zero
-    delta samples while preserving float64 antiderivative difference accuracy.
+    Processes in bounded time chunks with reusable scratch buffers, computes
+    ``f1_fn`` once per sample, and evaluates the fallback ``f_fn`` only on
+    masked near-zero delta samples while preserving float64 antiderivative
+    difference accuracy.
     """
     raw = np.asarray(x)
     if raw.size == 0:
@@ -2982,7 +3191,7 @@ def _adaa1_eval(
     x_view = np.moveaxis(raw, ax, 0)
     out_t = np.empty(x_view.shape, dtype=np.float32)
 
-    chunk_sz = 65536
+    chunk_sz = min(65536, n)
     if x_prev is not None:
         prev_x = np.asarray(x_prev, dtype=np.float64)
         prev_f1 = np.asarray(f1_fn(prev_x), dtype=np.float64)
@@ -2990,35 +3199,36 @@ def _adaa1_eval(
         prev_x = np.asarray(x_view[0], dtype=np.float64)
         prev_f1 = np.asarray(f1_fn(prev_x), dtype=np.float64)
 
+    # Pre-allocate reusable chunk scratch buffers to avoid per-chunk allocations.
+    buf_shape = (chunk_sz, *x_view.shape[1:])
+    dx_buf = np.empty(buf_shape, dtype=np.float64)
+    df1_buf = np.empty(buf_shape, dtype=np.float64)
+
     for c0 in range(0, n, chunk_sz):
         c1 = min(n, c0 + chunk_sz)
         m = c1 - c0
         xc = np.asarray(x_view[c0:c1], dtype=np.float64)
         f1_c = np.asarray(f1_fn(xc), dtype=np.float64)
 
-        dx = np.empty_like(xc)
-        df1 = np.empty_like(f1_c)
+        dx = dx_buf[:m]
+        df1 = df1_buf[:m]
         dx[0] = xc[0] - prev_x
         df1[0] = f1_c[0] - prev_f1
         if m > 1:
-            dx[1:] = xc[1:] - xc[:-1]
-            df1[1:] = f1_c[1:] - f1_c[:-1]
+            np.subtract(xc[1:], xc[:-1], out=dx[1:])
+            np.subtract(f1_c[1:], f1_c[:-1], out=df1[1:])
 
         small = np.abs(dx) <= eps
         if np.any(small):
+            # 0.5 * (xc + x_prev) == xc - 0.5 * dx (zero xp_s buffer allocation)
+            mid_small = xc[small] - 0.5 * dx[small]
             dx[small] = 1.0
-            y_c = df1 / dx
-            # Build midpoint only for masked near-zero-delta samples
-            xp_s = np.empty_like(xc)
-            xp_s[0] = prev_x
-            if m > 1:
-                xp_s[1:] = xc[:-1]
-            mid_small = 0.5 * (xc[small] + xp_s[small])
-            y_c[small] = f_fn(mid_small)
+            np.divide(df1, dx, out=df1)
+            df1[small] = f_fn(mid_small)
         else:
-            y_c = df1 / dx
+            np.divide(df1, dx, out=df1)
 
-        out_t[c0:c1] = y_c.astype(np.float32, copy=False)
+        out_t[c0:c1] = df1
         prev_x = xc[-1].copy()
         prev_f1 = f1_c[-1].copy()
 
@@ -3045,15 +3255,15 @@ def adaa1_hard_clip(
     """First-order ADAA symmetric hard clipper ``clip(x, -limit, limit)``."""
     lim = max(1e-6, float(limit))
     half_lim2 = 0.5 * lim * lim
-
-    def _f(u: np.ndarray) -> np.ndarray:
-        return np.clip(u, -lim, lim)
-
-    def _f1(u: np.ndarray) -> np.ndarray:
-        au = np.abs(u)
-        return np.where(au <= lim, 0.5 * u * u, lim * au - half_lim2)
-
-    return _adaa1_eval(x, _f, _f1, axis=axis, x_prev=x_prev, return_state=return_state)
+    return _adaa1_builtin_dispatch(
+        x,
+        _ADAA1_KIND_HARD_CLIP,
+        lim,
+        half_lim2,
+        axis=axis,
+        x_prev=x_prev,
+        return_state=return_state,
+    )
 
 
 def adaa1_tanh(
@@ -3064,8 +3274,14 @@ def adaa1_tanh(
     return_state: bool = False,
 ) -> Any:
     """First-order ADAA hyperbolic tangent soft clipper ``tanh(x)``."""
-    return _adaa1_eval(
-        x, np.tanh, _f1_log_cosh, axis=axis, x_prev=x_prev, return_state=return_state
+    return _adaa1_builtin_dispatch(
+        x,
+        _ADAA1_KIND_TANH,
+        0.0,
+        0.0,
+        axis=axis,
+        x_prev=x_prev,
+        return_state=return_state,
     )
 
 
@@ -3081,20 +3297,15 @@ def adaa1_asym_tanh(
     """First-order ADAA asymmetric hyperbolic tangent (``tanh(pos_gain*x)`` / ``tanh(neg_gain*x)``)."""
     pg = max(1e-6, float(pos_gain))
     ng = max(1e-6, float(neg_gain))
-    inv_pg = 1.0 / pg
-    inv_ng = 1.0 / ng
-
-    def _f(u: np.ndarray) -> np.ndarray:
-        return np.where(u >= 0.0, np.tanh(u * pg), np.tanh(u * ng))
-
-    def _f1(u: np.ndarray) -> np.ndarray:
-        return np.where(
-            u >= 0.0,
-            _f1_log_cosh(u * pg) * inv_pg,
-            _f1_log_cosh(u * ng) * inv_ng,
-        )
-
-    return _adaa1_eval(x, _f, _f1, axis=axis, x_prev=x_prev, return_state=return_state)
+    return _adaa1_builtin_dispatch(
+        x,
+        _ADAA1_KIND_ASYM_TANH,
+        pg,
+        ng,
+        axis=axis,
+        x_prev=x_prev,
+        return_state=return_state,
+    )
 
 
 def adaa1_sin_fold(
@@ -3105,10 +3316,11 @@ def adaa1_sin_fold(
     return_state: bool = False,
 ) -> Any:
     """First-order ADAA sinusoidal wavefolder ``sin(x)`` (antiderivative ``-cos(x)``)."""
-    return _adaa1_eval(
+    return _adaa1_builtin_dispatch(
         x,
-        np.sin,
-        lambda u: -np.cos(u),
+        _ADAA1_KIND_SIN_FOLD,
+        0.0,
+        0.0,
         axis=axis,
         x_prev=x_prev,
         return_state=return_state,
@@ -3123,10 +3335,34 @@ def adaa1_abs(
     return_state: bool = False,
 ) -> Any:
     """First-order ADAA full-wave rectifier ``|x|`` (antiderivative ``0.5 * x * |x|``)."""
-    return _adaa1_eval(
+    return _adaa1_builtin_dispatch(
         x,
-        np.abs,
-        lambda u: 0.5 * u * np.abs(u),
+        _ADAA1_KIND_ABS,
+        0.0,
+        0.0,
+        axis=axis,
+        x_prev=x_prev,
+        return_state=return_state,
+    )
+
+
+def adaa1_spline_fold(
+    x: np.ndarray,
+    *,
+    axis: int = -1,
+    x_prev: np.ndarray | None = None,
+    return_state: bool = False,
+) -> Any:
+    """First-order ADAA cubic-spline triangle wavefolder ``1.5*tri(x) - 0.5*tri(x)^3``.
+
+    Uses the exact period-4 analytic antiderivative of the unit-amplitude
+    triangle wave composed with the smooth cubic spline ``1.5*t - 0.5*t^3``.
+    """
+    return _adaa1_builtin_dispatch(
+        x,
+        _ADAA1_KIND_SPLINE_FOLD,
+        0.0,
+        0.0,
         axis=axis,
         x_prev=x_prev,
         return_state=return_state,

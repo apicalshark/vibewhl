@@ -913,11 +913,20 @@ def tape_stop(
     stopped_dark = safe_sosfilt(dark_sos, stopped_raw, axis=1)
     darken = np.clip(1.0 - speed, 0.0, 1.0)[np.newaxis, :]
     stopped = stopped_raw * (1.0 - darken) + stopped_dark * darken
-    # Click-free fade-out at the final halt
-    fade_n = min(dur_n // 3, max(16, round(0.012 * SAMPLE_RATE)))
-    stopped[:, -fade_n:] *= np.linspace(1.0, 0.0, fade_n, dtype=np.float64)[
-        np.newaxis, :
-    ]
+    # Smooth speed-coupled magnetic-head voltage decay prevents stalling on a
+    # non-zero DC sample plateau as tape speed approaches zero.
+    speed_knee = 0.15
+    head_env = 0.5 - 0.5 * np.cos(np.pi * np.clip(speed / speed_knee, 0.0, 1.0))
+    stopped *= head_env[np.newaxis, :]
+    # Click-free raised-cosine fade-out at the final halt
+    fade_n = min(dur_n // 3, max(16, round(0.015 * SAMPLE_RATE)))
+    if fade_n > 1:
+        halt_fade = 0.5 + 0.5 * np.cos(
+            np.linspace(0.0, np.pi, fade_n, dtype=np.float64)
+        )
+        stopped[:, -fade_n:] *= halt_fade[np.newaxis, :]
+    else:
+        stopped[:, -1] = 0.0
     # Click-free raised entry crossfade from dry (src_aa differs by its AA lowpass)
     in_fade = min(dur_n // 4, 64)
     if in_fade > 1:

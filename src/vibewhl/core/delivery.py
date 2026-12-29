@@ -231,36 +231,14 @@ class LoudnessPenaltyReport:
         return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
 
 
-def analyze_loudness_penalty(
-    buf: AudioBuffer,
-    preset: str | DeliveryPreset = "spotify",
+def _build_loudness_penalty_report(
+    dp: DeliveryPreset,
+    lufs: float,
+    tp: float,
     *,
     allow_boost: bool = False,
 ) -> LoudnessPenaltyReport:
-    """Measure integrated LUFS (or dialogue-gated LKFS) / 8x true peak and compute streaming normalization gain."""
-    validate_audio_buffer(buf, parameter="buf")
-    dp = resolve_delivery_preset(preset)
-    if buf.num_samples == 0:
-        return LoudnessPenaltyReport(
-            preset=dp,
-            integrated_lufs=float("-inf"),
-            true_peak_dbtp=float("-inf"),
-            target_lufs=dp.target_lufs,
-            ceiling_dbtp=dp.ceiling_dbtp,
-            gain_db=0.0,
-            penalty_db=0.0,
-            post_lufs=float("-inf"),
-            post_true_peak_dbtp=float("-inf"),
-            exceeds_ceiling=False,
-            within_tolerance=False,
-        )
-
-    if dp.dialogue_gated:
-        lufs = float(measure_dialogue_gated_lkfs_array(buf.data, buf.sample_rate))
-    else:
-        lufs = float(measure_integrated_lufs_array(buf.data, buf.sample_rate))
-    tp = float(measure_true_peak_dbtp_array(buf.data, buf.sample_rate))
-
+    """Compute a :class:`LoudnessPenaltyReport` from pre-measured LUFS and true-peak values."""
     if not math.isfinite(lufs):
         return LoudnessPenaltyReport(
             preset=dp,
@@ -307,6 +285,38 @@ def analyze_loudness_penalty(
     )
 
 
+def analyze_loudness_penalty(
+    buf: AudioBuffer,
+    preset: str | DeliveryPreset = "spotify",
+    *,
+    allow_boost: bool = False,
+) -> LoudnessPenaltyReport:
+    """Measure integrated LUFS (or dialogue-gated LKFS) / 8x true peak and compute streaming normalization gain."""
+    validate_audio_buffer(buf, parameter="buf")
+    dp = resolve_delivery_preset(preset)
+    if buf.num_samples == 0:
+        return LoudnessPenaltyReport(
+            preset=dp,
+            integrated_lufs=float("-inf"),
+            true_peak_dbtp=float("-inf"),
+            target_lufs=dp.target_lufs,
+            ceiling_dbtp=dp.ceiling_dbtp,
+            gain_db=0.0,
+            penalty_db=0.0,
+            post_lufs=float("-inf"),
+            post_true_peak_dbtp=float("-inf"),
+            exceeds_ceiling=False,
+            within_tolerance=False,
+        )
+
+    if dp.dialogue_gated:
+        lufs = float(measure_dialogue_gated_lkfs_array(buf.data, buf.sample_rate))
+    else:
+        lufs = float(measure_integrated_lufs_array(buf.data, buf.sample_rate))
+    tp = float(measure_true_peak_dbtp_array(buf.data, buf.sample_rate))
+    return _build_loudness_penalty_report(dp, lufs, tp, allow_boost=allow_boost)
+
+
 def analyze_all_loudness_penalties(
     buf: AudioBuffer,
     presets: Sequence[str | DeliveryPreset] | None = None,
@@ -318,10 +328,47 @@ def analyze_all_loudness_penalties(
     targets: Sequence[str | DeliveryPreset] = (
         tuple(DELIVERY_PRESETS.keys()) if presets is None else presets
     )
+    resolved = [resolve_delivery_preset(p) for p in targets]
     reports: dict[str, LoudnessPenaltyReport] = {}
-    for p in targets:
-        rep = analyze_loudness_penalty(buf, p, allow_boost=allow_boost)
-        reports[rep.preset.name] = rep
+    if not resolved:
+        return reports
+    if buf.num_samples == 0:
+        for dp in resolved:
+            reports[dp.name] = LoudnessPenaltyReport(
+                preset=dp,
+                integrated_lufs=float("-inf"),
+                true_peak_dbtp=float("-inf"),
+                target_lufs=dp.target_lufs,
+                ceiling_dbtp=dp.ceiling_dbtp,
+                gain_db=0.0,
+                penalty_db=0.0,
+                post_lufs=float("-inf"),
+                post_true_peak_dbtp=float("-inf"),
+                exceeds_ceiling=False,
+                within_tolerance=False,
+            )
+        return reports
+
+    # Measure 8x true peak once and integrated / dialogue-gated loudness at most once
+    # each, sharing the results across all target presets.
+    tp = float(measure_true_peak_dbtp_array(buf.data, buf.sample_rate))
+    integrated_lufs: float | None = None
+    dialogue_lkfs: float | None = None
+    if any(not dp.dialogue_gated for dp in resolved):
+        integrated_lufs = float(
+            measure_integrated_lufs_array(buf.data, buf.sample_rate)
+        )
+    if any(dp.dialogue_gated for dp in resolved):
+        dialogue_lkfs = float(
+            measure_dialogue_gated_lkfs_array(buf.data, buf.sample_rate)
+        )
+
+    for dp in resolved:
+        lufs = dialogue_lkfs if dp.dialogue_gated else integrated_lufs
+        assert lufs is not None
+        reports[dp.name] = _build_loudness_penalty_report(
+            dp, lufs, tp, allow_boost=allow_boost
+        )
     return reports
 
 

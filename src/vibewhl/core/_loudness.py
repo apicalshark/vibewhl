@@ -456,11 +456,13 @@ def measure_true_peak_dbtp_array(
             os_audio = os_audio[pad * oversample : len(os_audio) - pad * oversample]
         peak = max(float(os_audio.max()), float(-os_audio.min()))
     else:
-        peak = 0.0
+        import os
+        from concurrent.futures import ThreadPoolExecutor
+
         chunk_sz = _TRUE_PEAK_CHUNK_SAMPLES
-        # Pre-screen chunks by local sample peak (descending) so the loudest chunks establish
+        # Pre-screen chunks by local sample peak (descending) so the loudest chunk establishes
         # the global true peak immediately; any chunk whose sample peak * 3.0 (+9.5 dB margin,
-        # far above worst-case BS.1770 inter-sample overshoot) cannot beat `peak` is skipped.
+        # above the 2.86x worst-case L1 norm of soxr 8x VHQ) cannot beat `peak` is skipped.
         chunk_bounds: list[tuple[float, int, int]] = []
         for start in range(0, n, chunk_sz):
             end = min(start + chunk_sz, n)
@@ -468,9 +470,8 @@ def measure_true_peak_dbtp_array(
             c_smax = max(float(c_slice.max()), float(-c_slice.min()))
             chunk_bounds.append((c_smax, start, end))
         chunk_bounds.sort(key=lambda item: item[0], reverse=True)
-        for c_smax, start, end in chunk_bounds:
-            if peak > 0.0 and c_smax * 3.0 <= peak:
-                break
+
+        def _measure_chunk(start: int, end: int) -> float:
             c_len = end - start
             # Left context: real audio samples if available, else reflection pad at start
             if start >= pad:
@@ -521,8 +522,32 @@ def measure_true_peak_dbtp_array(
             os_valid = os_chunk[
                 left_pad * oversample : len(os_chunk) - right_pad * oversample
             ]
-            c_peak = max(float(os_valid.max()), float(-os_valid.min()))
-            peak = max(peak, c_peak)
+            return max(float(os_valid.max()), float(-os_valid.min()))
+
+        # Measure the loudest chunk first to establish a tight pruning bound immediately.
+        _, first_start, first_end = chunk_bounds[0]
+        peak = _measure_chunk(first_start, first_end)
+
+        remaining = [
+            (start, end)
+            for c_smax, start, end in chunk_bounds[1:]
+            if c_smax * 3.0 > peak
+        ]
+        if len(remaining) == 1:
+            peak = max(peak, _measure_chunk(remaining[0][0], remaining[0][1]))
+        elif len(remaining) > 1:
+            workers = min(4, os.cpu_count() or 1, len(remaining))
+            if workers > 1:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    for c_peak in pool.map(
+                        lambda bounds: _measure_chunk(bounds[0], bounds[1]),
+                        remaining,
+                    ):
+                        peak = max(peak, c_peak)
+            else:
+                for start, end in remaining:
+                    c_peak = _measure_chunk(start, end)
+                    peak = max(peak, c_peak)
 
     if peak <= 1e-12:
         return -120.0

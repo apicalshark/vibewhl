@@ -183,6 +183,22 @@ class ClipPreserve(_CallableFX):
             frames_first=True,
             stateful=True,
         )
+        # Enforce configured threshold_db ceiling after downsampling so decimation
+        # filter ringing / inter-sample peaks cannot overshoot the ceiling on bright
+        # audio, using a linear true-peak trim that adds zero post-decimation aliasing.
+        wet_peak = max(float(wet.max()), float(-wet.min()))
+        if wet_peak * 3.0 > thresh_f:
+            from vibewhl.core.dsp import measure_true_peak_dbtp
+
+            tp_db = measure_true_peak_dbtp(
+                AudioBuffer._from_trusted(wet), oversample=8, quality="VHQ"
+            )
+            if tp_db > self.threshold_db:
+                trim = np.float32(10.0 ** ((self.threshold_db - tp_db - 0.01) / 20.0))
+                wet = (wet * trim).astype(np.float32, copy=False)
+            elif wet_peak > thresh_f:
+                trim = np.float32((thresh_f / wet_peak) * 0.999)
+                wet = (wet * trim).astype(np.float32, copy=False)
         return _blend(dry, wet, self.mix)
 
 
@@ -211,21 +227,21 @@ class SplineFolder(_CallableFX):
             return AudioBuffer.silence(0)
         from scipy.signal import butter
 
-        from vibewhl.core.dsp import oversampled_process, safe_sosfilt
+        from vibewhl.core.dsp import (
+            adaa1_spline_fold,
+            oversampled_process,
+            safe_sosfilt,
+        )
 
         dry = buf.data.astype(np.float32, copy=False)
         sr = buf.sample_rate
         drv = np.float32(self.drive)
         sym = np.float32(self.symmetry)
-        half_pi_folds = np.float32(0.5 * math.pi * float(self.folds))
-        two_over_pi = np.float32(2.0 / math.pi)
-        c1 = np.float32(1.5)
-        c2 = np.float32(0.5)
+        folds_f32 = np.float32(self.folds)
 
-        def _fold_stage(sig: np.ndarray) -> np.ndarray:
-            x = sig * drv + sym
-            tri = two_over_pi * np.arcsin(np.sin(half_pi_folds * x))
-            return c1 * tri - c2 * (tri * tri * tri)
+        def _fold_stage(sig: np.ndarray, st: Any) -> tuple[np.ndarray, Any]:
+            u = (sig * drv + sym) * folds_f32
+            return adaa1_spline_fold(u, axis=0, x_prev=st, return_state=True)
 
         wet = oversampled_process(
             dry,
@@ -233,6 +249,7 @@ class SplineFolder(_CallableFX):
             oversample=self.oversample,
             sample_rate=sr,
             frames_first=True,
+            stateful=True,
             chunk_size=65536,
         )
         # 20 Hz 2nd-order Butterworth HPF DC blocker (removes symmetry/asymmetry DC)
@@ -839,6 +856,21 @@ class TapeStop(_CallableFX):
         i1 = np.minimum(i0 + 1, n - 1)
         f = (pos - i0).astype(np.float32)
         wet = ((1.0 - f) * dry[:, i0] + f * dry[:, i1]).astype(np.float32)
+        # Smooth speed-coupled magnetic-head voltage decay prevents stalling on a
+        # non-zero DC sample plateau as playback speed approaches zero and eliminates
+        # audible halt/start clicks.
+        speed_knee = 0.15
+        head_env = 0.5 - 0.5 * np.cos(np.pi * np.clip(speed / speed_knee, 0.0, 1.0))
+        fade_n = min(n // 4, max(16, round(0.015 * buf.sample_rate)))
+        if fade_n > 1:
+            edge_ramp = 0.5 - 0.5 * np.cos(
+                np.linspace(0.0, np.pi, fade_n, dtype=np.float64)
+            )
+            if self.mode == "stop":
+                head_env[-fade_n:] *= edge_ramp[::-1]
+            else:
+                head_env[:fade_n] *= edge_ramp
+        wet = (wet * head_env.astype(np.float32)[np.newaxis, :]).astype(np.float32)
         return _blend(dry, wet, self.mix)
 
 
