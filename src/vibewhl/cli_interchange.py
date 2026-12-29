@@ -2469,13 +2469,7 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 "-o", "--output", help="Optional path to write Session inspect JSON."
             ),
         ] = None,
-        scaffold: Annotated[
-            Path | None,
-            typer.Option(
-                "--scaffold",
-                help="Optional directory to scaffold a starter song.py importing this .otio file.",
-            ),
-        ] = None,
+        scaffold: ScaffoldOption = None,
         bpm: Annotated[
             float | None, typer.Option("--bpm", help="Optional BPM override.")
         ] = None,

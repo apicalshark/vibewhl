@@ -24,7 +24,7 @@ Build **`vibewhl`**, a self-contained, pure-Python headless Digital Audio Workst
 ## 2. Verified Dependency Contract (`pyproject.toml`)
 
 - Python: `>=3.11,<3.13` (pinned to `3.12` in `.python-version`).
-- Core runtime (15): `numpy>=1.26.0`, `scipy>=1.12.0`, `soxr>=1.0.0`, `soundfile>=0.12.1`, `pydantic>=2.7.0`, `pyyaml>=6.0.1`, `pedalboard>=0.9.20`, `dawdreamer>=0.9.0`, `librosa>=0.11.0,<1.0`, `pyloudnorm>=0.2.0`, `typer>=0.12.0`, `httpx>=0.27.0`, `platformdirs>=4.2.0`, `mido>=1.3.3`, `mutagen>=1.47.0`.
+- Core runtime (16): `numpy>=1.26.0`, `scipy>=1.12.0`, `soxr>=1.0.0`, `soundfile>=0.12.1`, `pydantic>=2.7.0`, `pyyaml>=6.0.1`, `pedalboard>=0.9.20`, `dawdreamer>=0.9.0`, `librosa>=0.11.0,<1.0`, `numba>=0.59.0`, `pyloudnorm>=0.2.0`, `typer>=0.12.0`, `httpx>=0.27.0`, `platformdirs>=4.2.0`, `mido>=1.3.3`, `mutagen>=1.47.0`.
 - Optional extras:
   - `fluidsynth`: `pyfluidsynth>=1.4.0` (explicit opt-in host FluidSynth acceleration; ADR 0012)
 - Dev group (7): `import-linter>=2.0`, `mypy>=1.15.0`, `pre-commit>=4.0.0`, `pytest>=8.0.0`, `pytest-xdist>=3.6.0`, `ruff>=0.8.0`, `twine>=6.0.0`.
@@ -246,7 +246,7 @@ vibewhl/
 │       ├── _session_spatial.py     # Opt-in spatial Session mixin (`set_track_spatial`, `get_track_spatial`, `build_spatial_scene`, `render_spatial`, `export_adm_bwf`)
 │       ├── _session_multiout.py    # Per-pad DrumKit and per-layer InstrumentRack multi-out routing (`render_live_multiout_stems`, `route_live_multiout_stems`, `validate_multiout_tracks`)
 │       ├── _session_scene.py       # Scene matrix session application & track articulation post-processing (`apply_scene_matrix_to_session`, `apply_track_midi_post`)
-│       └── _session_{buses,export,freeze,freeze_fingerprint,freeze_sidechain,groove,inspect,inspect_text,inspect_views,mix_graph,mix_helpers,mix_waves,mod_routes,models,modulation,pdc,preflight,preview,preview_window,render,render_export,render_matrix,ripple,routing,sections,snapshots,strips,targets,tracks,typing,validation,validation_helpers,variants}.py  # Modular Session mixin decomposition (33 additional internal modules; dual-pan `PanMode`, `VCAGroup`, `MixLinkGroup`, `MixSnapshot`, `MixVariant`, forward PDC, groove pool `add_groove`, pre-flight mix check `preflight_check`, persisted render matrix `render_matrix_batch`)
+│       └── _session_{buses,export,freeze,freeze_fingerprint,freeze_sidechain,groove,inspect,inspect_text,inspect_views,mix_graph,mix_helpers,mix_waves,mod_routes,models,modulation,pdc,preflight,preview,preview_window,render,render_export,render_matrix,render_matrix_io,ripple,routing,sections,snapshots,strips,targets,tracks,typing,validation,validation_helpers,variants}.py  # Modular Session mixin decomposition (34 additional internal modules; dual-pan `PanMode`, `VCAGroup`, `MixLinkGroup`, `MixSnapshot`, `MixVariant`, forward PDC, groove pool `add_groove`, pre-flight mix check `preflight_check`, persisted render matrix `render_matrix_batch`)
 └── tests/
     ├── test_core_fx.py
     ├── test_instruments.py
