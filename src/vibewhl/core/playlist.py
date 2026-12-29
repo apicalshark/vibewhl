@@ -211,6 +211,33 @@ class PatternClip(Clip):
             raise ParameterValidationError(
                 f"PatternClip.offset_beats must be >= 0, got {self.offset_beats}"
             )
+        if self.groove is not None and not isinstance(
+            self.groove, (str, GrooveTemplate)
+        ):
+            raise TypeValidationError(
+                f"PatternClip.groove must be a groove name (str), GrooveTemplate, or None, "
+                f"got {type(self.groove).__name__}",
+                expected_type="str | GrooveTemplate | None",
+                actual_type=type(self.groove).__name__,
+            )
+        if isinstance(self.groove, str) and not self.groove.strip():
+            raise ParameterValidationError(
+                "PatternClip.groove string name must be non-empty",
+                parameter="PatternClip.groove",
+                value=self.groove,
+            )
+        self.groove_amount = _validate_finite_float(
+            "PatternClip.groove_amount",
+            self.groove_amount,
+            min_value=0.0,
+            max_value=1.3,
+        )
+        self.groove_quantize = _validate_finite_float(
+            "PatternClip.groove_quantize",
+            self.groove_quantize,
+            min_value=0.0,
+            max_value=1.0,
+        )
 
     @property
     def effective_length_beats(self) -> float:
@@ -1296,7 +1323,39 @@ class AudioClip(Clip):
                 step_cycle = max(1, int(resolved_gtpl.steps_per_cycle))
                 n_samps = seg.num_samples
                 sample_t = np.arange(n_samps, dtype=np.float64) / float(SAMPLE_RATE)
-                beats_arr = sample_t * (float(tl.bpm) / 60.0)
+                start_b = float(self.start_beat)
+                if not tl.tempo_points:
+                    beats_arr = start_b + sample_t * (float(tl.bpm) / 60.0)
+                else:
+                    clip_start_sec = float(tl.beats_to_seconds(start_b))
+                    dur_sec = float(n_samps) / float(SAMPLE_RATE)
+                    clip_end_beat = max(
+                        start_b + 1e-6,
+                        float(_seconds_to_beats(tl, clip_start_sec + dur_sec)),
+                    )
+                    # Build a monotonic (sec -> beat) lookup grid including all tempo breakpoints
+                    n_grid = max(16, int(np.ceil((clip_end_beat - start_b) * 8.0)) + 1)
+                    base_beats = np.linspace(start_b, clip_end_beat, n_grid)
+                    tp_beats = [
+                        float(b)
+                        for b, _ in tl.tempo_points
+                        if start_b <= float(b) <= clip_end_beat
+                    ]
+                    if tp_beats:
+                        grid_beats = np.unique(
+                            np.concatenate(
+                                [base_beats, np.asarray(tp_beats, dtype=np.float64)]
+                            )
+                        )
+                    else:
+                        grid_beats = base_beats
+                    grid_secs = np.array(
+                        [float(tl.beats_to_seconds(float(b))) for b in grid_beats],
+                        dtype=np.float64,
+                    )
+                    beats_arr = np.interp(
+                        clip_start_sec + sample_t, grid_secs, grid_beats
+                    )
                 step_idx_arr = (
                     np.floor(beats_arr / step_grid).astype(np.int64) % step_cycle
                 )
@@ -1318,11 +1377,30 @@ class AudioClip(Clip):
                         raw_acc[bb_mask] = float(resolved_gtpl.backbeat_accent)
                     off_mask = (step_idx_arr % 2) == 1
                     raw_acc[off_mask] = float(resolved_gtpl.offbeat_soften)
-                gain_env = np.clip(1.0 + (raw_acc - 1.0) * eff_v_amt, 0.25, 2.0).astype(
-                    np.float32
-                )
+                gain_env = np.clip(1.0 + (raw_acc - 1.0) * eff_v_amt, 0.25, 2.0)
+                # Smooth step transitions (~6 ms Hann FIR) to eliminate rectangular click artifacts
+                smooth_len = round(0.006 * SAMPLE_RATE)
+                if smooth_len % 2 == 0:
+                    smooth_len += 1
+                if smooth_len >= 3 and n_samps >= 3:
+                    win = np.hanning(smooth_len + 2)[1:-1]
+                    win_sum = float(np.sum(win))
+                    if win_sum > 0.0:
+                        win = win / win_sum
+                        pad = smooth_len // 2
+                        padded = np.pad(gain_env, (pad, pad), mode="edge")
+                        gain_env = np.convolve(padded, win, mode="valid")[:n_samps]
+                # Headroom guard: prevent unbounded positive groove boosts from clipping hot audio
+                peak_pre = float(np.max(np.abs(seg.data)))
+                max_gain = float(np.max(gain_env))
+                ceiling = max(1.0, peak_pre)
+                if peak_pre > 0.0 and peak_pre * max_gain > ceiling:
+                    gain_env = gain_env * (ceiling / (peak_pre * max_gain))
+                gain_env_f32 = gain_env.astype(np.float32)
                 seg = AudioBuffer._from_trusted(
-                    (seg.data * gain_env[np.newaxis, :]).astype(np.float32, copy=False)
+                    (seg.data * gain_env_f32[np.newaxis, :]).astype(
+                        np.float32, copy=False
+                    )
                 )
         if seg.num_samples > 0 and (
             self.gain_envelope is not None or self.pan_envelope is not None
@@ -3042,6 +3120,15 @@ def clip_summary(clip: Clip, timeline: Timeline | None = None) -> dict[str, Any]
                 "formant_shift": float(clip.formant_shift)
                 if clip.formant_shift is not None
                 else None,
+                "phase_invert": bool(clip.phase_invert),
+                "groove": (
+                    clip.groove.name
+                    if isinstance(clip.groove, GrooveTemplate)
+                    else clip.groove
+                ),
+                "groove_timing_amount": float(clip.groove_timing_amount),
+                "groove_velocity_amount": float(clip.groove_velocity_amount),
+                "groove_quantize_amount": float(clip.groove_quantize_amount),
             }
         )
     elif isinstance(clip, AutomationClip):

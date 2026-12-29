@@ -229,6 +229,10 @@ class _SessionTracksMixin(_SessionMixinHost):
             old_track.__dict__["clips"] = list(
                 self.playlist.clips_by_track.get(name, [])
             )
+            if old_track.folder and old_track.folder in self.folders:
+                old_fld = self.folders[old_track.folder]
+                if name in old_fld.children:
+                    old_fld.children = [c for c in old_fld.children if c != name]
         self.tracks[name] = track
         # Playlist.clips_by_track is the single canonical clip store for session-managed tracks.
         self.playlist.clips_by_track[name] = list(clip_list)

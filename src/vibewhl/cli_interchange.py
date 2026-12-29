@@ -2413,6 +2413,8 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
     ) -> None:
         """Export a Session script to OpenTimelineIO (.otio)."""
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
+        state = cli._get_cli_state(ctx)
+        debug_active = state.debug or cli._env_debug_enabled()
         if not script.exists():
             raise AssetNotFoundError(f"Script not found: {script}", path=str(script))
         if not math.isfinite(float(fps)) or float(fps) <= 0.0:
@@ -2422,14 +2424,21 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 value=fps,
             )
         _guard_overwrite(cli, output, force=force, dry_run=dry_run)
+
+        session, captured_stdout = cli._load_session_from_script_with_stdout(
+            script, capture_stdout=use_json, debug=debug_active
+        )
         if dry_run:
             payload: dict[str, Any] = {
                 "dry_run": True,
                 "script": str(script),
                 "output": str(output),
                 "fps": float(fps),
+                "tracks": list(session.tracks.keys()),
             }
             if use_json:
+                if captured_stdout:
+                    sys.stderr.write(captured_stdout)
                 cli._emit_json(payload)
             else:
                 typer.echo(f"[dry-run] Would export {script} -> {output} (fps={fps})")
@@ -2437,14 +2446,15 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
 
         from vibewhl.assembly.otio import export_otio
 
-        session, _captured = cli._load_session_from_script_with_stdout(script)
         rep = export_otio(session, output, fps=float(fps))
         out_payload = {
             "output": str(output),
             "lossless": bool(rep.is_lossless),
-            "report": rep.model_dump(mode="json"),
+            "report": cli._serialize_interchange_report(rep),
         }
         if use_json:
+            if captured_stdout:
+                sys.stderr.write(captured_stdout)
             cli._emit_json(out_payload)
         else:
             typer.echo(f"Exported OTIO timeline -> {output}")
@@ -2453,6 +2463,19 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
     def import_otio_cmd(
         ctx: typer.Context,
         source: Annotated[Path, typer.Argument(help="Input .otio file.")],
+        output: Annotated[
+            Path | None,
+            typer.Option(
+                "-o", "--output", help="Optional path to write Session inspect JSON."
+            ),
+        ] = None,
+        scaffold: Annotated[
+            Path | None,
+            typer.Option(
+                "--scaffold",
+                help="Optional directory to scaffold a starter song.py importing this .otio file.",
+            ),
+        ] = None,
         bpm: Annotated[
             float | None, typer.Option("--bpm", help="Optional BPM override.")
         ] = None,
@@ -2462,6 +2485,15 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
                 "--allow-external-paths",
                 help="Allow media references outside the .otio parent directory.",
             ),
+        ] = False,
+        dry_run: Annotated[
+            bool,
+            typer.Option(
+                "--dry-run", help="Validate and inspect without writing files."
+            ),
+        ] = False,
+        force: Annotated[
+            bool, typer.Option("-f", "--force", help="Overwrite existing output.")
         ] = False,
         json_out: Annotated[
             bool, typer.Option("--json", help="Print structured JSON output.")
@@ -2474,12 +2506,14 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
         use_json = cli._enable_json_if_requested(ctx, json_out, compact=compact)
         if not source.exists():
             raise AssetNotFoundError(f"OTIO file not found: {source}", path=str(source))
+        if output is not None:
+            _guard_overwrite(cli, output, force=force, dry_run=dry_run)
         from vibewhl.assembly.otio import import_otio
 
         session, rep = import_otio(
             source, bpm=bpm, allow_external_paths=allow_external_paths
         )
-        payload = {
+        payload: dict[str, Any] = {
             "source": str(source),
             "title": str(session.title),
             "bpm": float(session.bpm),
@@ -2489,8 +2523,22 @@ def register_interchange_commands(app: typer.Typer, *, cli: Any) -> None:
             "marker_count": len(session.playlist.markers.markers),
             "section_count": len(session.playlist.sections.sections),
             "lossless": bool(rep.is_lossless),
-            "report": rep.model_dump(mode="json"),
+            "report": cli._serialize_interchange_report(rep),
+            "dry_run": dry_run,
         }
+        if not dry_run:
+            if scaffold is not None:
+                from vibewhl.cli_templates import scaffold_from_source
+
+                payload["scaffold"] = scaffold_from_source(
+                    source, scaffold, force=force, filename="song.py"
+                )
+            if output is not None:
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_text(
+                    json.dumps(session.inspect(), indent=2) + "\n", encoding="utf-8"
+                )
+                payload["output"] = str(output)
         if use_json:
             cli._emit_json(payload)
         else:

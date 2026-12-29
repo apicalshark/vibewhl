@@ -92,9 +92,13 @@ class _SessionMixGraphMixin(_SessionMixinHost):
         del bus_order
         prev_midi_cache = getattr(self, "_render_midi_cache", None)
         prev_midi_cache_lock = getattr(self, "_render_midi_cache_lock", None)
+        prev_groove_cache = getattr(self, "_render_groove_cache", None)
+        prev_groove_cache_lock = getattr(self, "_render_groove_cache_lock", None)
         prev_mute_overrides: Any = getattr(self, "_mute_overrides", None)
         self._render_midi_cache = {}
         self._render_midi_cache_lock: Any = threading.Lock()
+        self._render_groove_cache: Any = {}
+        self._render_groove_cache_lock: Any = threading.Lock()
         self._mute_overrides: Any = (
             mute_overrides if mute_overrides is not None else prev_mute_overrides
         )
@@ -117,6 +121,8 @@ class _SessionMixGraphMixin(_SessionMixinHost):
         finally:
             self._render_midi_cache = prev_midi_cache
             self._render_midi_cache_lock = prev_midi_cache_lock
+            self._render_groove_cache = prev_groove_cache
+            self._render_groove_cache_lock = prev_groove_cache_lock
             if mute_overrides is not None:
                 self._mute_overrides = prev_mute_overrides
 

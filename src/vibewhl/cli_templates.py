@@ -1365,10 +1365,49 @@ if __name__ == "__main__":
 """
         script_path.write_text(script_text, encoding="utf-8")
 
+    elif src.suffix.lower() == ".otio":
+        from vibewhl.assembly.otio import import_otio
+
+        _sess, report = import_otio(src)
+        warnings_out = _extract_interchange_warnings(report)
+        source_kind = "otio"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        dest_asset = assets_dir / src.name
+        shutil.copy2(src, dest_asset)
+        copied_assets.append(f"assets/{src.name}")
+
+        doc_literal = _format_module_docstring(
+            f"OTIO Session scaffolded by ``vibewhl init --from {src.name}``."
+        )
+        script_text = f"""{doc_literal}
+
+from pathlib import Path
+
+from vibewhl.assembly.otio import import_otio
+
+
+def build_session():
+    assets_dir = Path(__file__).resolve().parent / "assets"
+    session, _report = import_otio(assets_dir / {src.name!r})
+    return session
+
+
+def main() -> None:
+    out_dir = Path(__file__).resolve().parent / "outputs"
+    bundle = build_session().render(out_dir, target_lufs=-14.0, ceiling_dbtp=-1.0)
+    print(f"Mastered mix: {{bundle.mix_path}}")
+
+
+if __name__ == "__main__":
+    main()
+"""
+        script_path.write_text(script_text, encoding="utf-8")
+
     else:
         raise ParameterValidationError(
             f"Unsupported --from source '{src}'. Expected a .mid/.midi, score "
-            "(.musicxml/.xml/.mxl/.abc/.ly/.mscz/.mscx), .dawproject, .rpp, "
+            "(.musicxml/.xml/.mxl/.abc/.ly/.mscz/.mscx), .dawproject, .rpp, .otio, "
             "or audio stem directory.",
             parameter="source",
             value=str(src),

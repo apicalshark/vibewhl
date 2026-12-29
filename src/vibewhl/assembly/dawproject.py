@@ -846,6 +846,7 @@ def _export_pattern_clip(
     report: InterchangeReport,
     *,
     start_beat_offset: float = 0.0,
+    include_vibewhl_sidecar: bool = False,
 ) -> None:
     pat = clip.pattern
     if clip.track_lane is not None and pat.tracks and clip.track_lane in pat.tracks:
@@ -894,11 +895,21 @@ def _export_pattern_clip(
     export_bends: list[PitchBendEvent] = list(pat.pitch_bends)
 
     if clip.groove is not None:
-        report.add_dropped(
-            "clips",
-            f"{track_name}:PatternClip@{clip.start_beat}",
-            "Clip groove template is not exported to .dawproject.",
-        )
+        if include_vibewhl_sidecar:
+            report.add_approximated(
+                "clips",
+                f"{track_name}:PatternClip@{clip.start_beat}",
+                (
+                    "Clip groove template has no .dawproject v1.0 representation for "
+                    f"external DAWs; preserved in {_VIBEWHL_SIDECAR_PATH}."
+                ),
+            )
+        else:
+            report.add_dropped(
+                "clips",
+                f"{track_name}:PatternClip@{clip.start_beat}",
+                "Clip groove template is not exported to .dawproject.",
+            )
     if clip.follow_chords:
         report.add_dropped(
             "clips",
@@ -1512,6 +1523,7 @@ def _build_vibewhl_sidecar_bundle(
         "drum_kit_multi_out": _serialize_sidecar_drum_kit_multi_out(session),
         "midi_fx": _serialize_sidecar_midi_fx(session, report=report),
         "audio_clips": _serialize_sidecar_audio_clips(session, report=report),
+        "pattern_clips": _serialize_sidecar_pattern_clips(session),
         "link_groups": [
             {
                 "name": str(lg.name),
@@ -1793,6 +1805,45 @@ def _deserialize_sidecar_automation_lane(data: Mapping[str, Any]) -> Any:
         points=pts,
         curve=str(data.get("curve", "smooth")),  # type: ignore[arg-type]
     )
+
+
+def _serialize_sidecar_pattern_clips(
+    session: Session,
+) -> dict[str, list[dict[str, Any]]]:
+    """Serialize PatternClip groove metadata for lossless sidecar round-trip."""
+    out: dict[str, list[dict[str, Any]]] = {}
+    for t_name, trk in session.tracks.items():
+        entries: list[dict[str, Any]] = []
+        pat_idx = 0
+        for clip in session._merged_clips(trk):
+            if not isinstance(clip, PatternClip):
+                continue
+            has_groove = (
+                clip.groove is not None
+                or abs(float(clip.groove_amount) - 1.0) > 1e-6
+                or abs(float(clip.groove_quantize)) > 1e-6
+            )
+            if has_groove:
+                entry: dict[str, Any] = {
+                    "clip_index": pat_idx,
+                    "start_beat": float(clip.start_beat),
+                    "groove_amount": float(clip.groove_amount),
+                    "groove_quantize": float(clip.groove_quantize),
+                }
+                if clip.groove is not None:
+                    if isinstance(clip.groove, str):
+                        entry["groove"] = clip.groove
+                    else:
+                        from vibewhl.assembly._session_groove import (
+                            serialize_groove_template,
+                        )
+
+                        entry["groove"] = serialize_groove_template(clip.groove)
+                entries.append(entry)
+            pat_idx += 1
+        if entries:
+            out[t_name] = entries
+    return out
 
 
 def _serialize_sidecar_audio_clips(
@@ -2269,6 +2320,9 @@ def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
         else {},
         "audio_clips": data.get("audio_clips", {})
         if isinstance(data.get("audio_clips"), dict)
+        else {},
+        "pattern_clips": data.get("pattern_clips", {})
+        if isinstance(data.get("pattern_clips"), dict)
         else {},
         "link_groups": data.get("link_groups", [])
         if isinstance(data.get("link_groups"), list)
@@ -3167,6 +3221,7 @@ def export_dawproject(
                         ids,
                         report,
                         start_beat_offset=track_offset_beats,
+                        include_vibewhl_sidecar=include_vibewhl_sidecar,
                     )
                 elif isinstance(clip, AudioClip):
                     assert isinstance(clip.source, AudioBuffer)
@@ -3543,61 +3598,56 @@ def export_dawproject(
 
     metadata_el = _build_metadata_xml(session, metadata)
 
-    # Package ZIP archive directly in memory via AudioBuffer.save_wav_file (zero temp WAV files)
-    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("metadata.xml", _xml_to_bytes(metadata_el))
-        zf.writestr("project.xml", _xml_to_bytes(project_el))
-        if include_vibewhl_sidecar:
-            sidecar_bytes, sidecar_media = _build_vibewhl_sidecar_bundle(
-                session, report=report
-            )
-            zf.writestr(_VIBEWHL_SIDECAR_PATH, sidecar_bytes)
-            for media_rel, media_buf in sidecar_media:
-                wav_io = io.BytesIO()
-                media_buf.save_wav_file(
-                    wav_io, subtype="FLOAT", name=Path(media_rel).name
-                )
-                zf.writestr(
-                    media_rel,
-                    wav_io.getvalue(),
-                    compress_type=zipfile.ZIP_STORED,
-                )
-            report.add_converted(f"sidecar:{_VIBEWHL_SIDECAR_PATH}")
-        else:
-            from vibewhl.assembly._dawproject_sidecar_v5 import (
-                report_sidecar_v5_dropped_fields,
-            )
+    # Package ZIP archive deterministically in memory via AudioBuffer.save_wav_file
+    from vibewhl.core._archive_security import write_deterministic_zip
 
-            report_sidecar_v5_dropped_fields(session, report)
-            if session.modulators or session.modulations:
+    zip_entries: list[tuple[str, bytes, int]] = [
+        ("metadata.xml", _xml_to_bytes(metadata_el), zipfile.ZIP_DEFLATED),
+        ("project.xml", _xml_to_bytes(project_el), zipfile.ZIP_DEFLATED),
+    ]
+    if include_vibewhl_sidecar:
+        sidecar_bytes, sidecar_media = _build_vibewhl_sidecar_bundle(
+            session, report=report
+        )
+        zip_entries.append((_VIBEWHL_SIDECAR_PATH, sidecar_bytes, zipfile.ZIP_DEFLATED))
+        for media_rel, media_buf in sidecar_media:
+            wav_io = io.BytesIO()
+            media_buf.save_wav_file(wav_io, subtype="FLOAT", name=Path(media_rel).name)
+            zip_entries.append((media_rel, wav_io.getvalue(), zipfile.ZIP_STORED))
+        report.add_converted(f"sidecar:{_VIBEWHL_SIDECAR_PATH}")
+    else:
+        from vibewhl.assembly._dawproject_sidecar_v5 import (
+            report_sidecar_v5_dropped_fields,
+        )
+
+        report_sidecar_v5_dropped_fields(session, report)
+        if session.modulators or session.modulations:
+            report.add_dropped(
+                "modulations",
+                "session",
+                "Session modulators/modulations require include_vibewhl_sidecar=True to round-trip.",
+            )
+        for track in session.tracks.values():
+            if getattr(track, "modulations", None):
                 report.add_dropped(
                     "modulations",
-                    "session",
-                    "Session modulators/modulations require include_vibewhl_sidecar=True to round-trip.",
+                    f"track:{track.name}",
+                    "Track modulations require include_vibewhl_sidecar=True to round-trip.",
                 )
-            for track in session.tracks.values():
-                if getattr(track, "modulations", None):
-                    report.add_dropped(
-                        "modulations",
-                        f"track:{track.name}",
-                        "Track modulations require include_vibewhl_sidecar=True to round-trip.",
-                    )
-            for bus_name, bus in session.buses.items():
-                if getattr(bus, "modulations", None):
-                    report.add_dropped(
-                        "modulations",
-                        f"bus:{bus_name}",
-                        "Bus modulations require include_vibewhl_sidecar=True to round-trip.",
-                    )
-        for arc_path, buf in audio_entries:
-            subtype = "FLOAT" if buf.peak_dbfs() > 0.0 else "PCM_24"
-            wav_io = io.BytesIO()
-            buf.save_wav_file(wav_io, subtype=subtype, name=Path(arc_path).name)
-            zf.writestr(
-                arc_path,
-                wav_io.getvalue(),
-                compress_type=zipfile.ZIP_STORED,
-            )
+        for bus_name, bus in session.buses.items():
+            if getattr(bus, "modulations", None):
+                report.add_dropped(
+                    "modulations",
+                    f"bus:{bus_name}",
+                    "Bus modulations require include_vibewhl_sidecar=True to round-trip.",
+                )
+    for arc_path, buf in audio_entries:
+        subtype = "FLOAT" if buf.peak_dbfs() > 0.0 else "PCM_24"
+        wav_io = io.BytesIO()
+        buf.save_wav_file(wav_io, subtype=subtype, name=Path(arc_path).name)
+        zip_entries.append((arc_path, wav_io.getvalue(), zipfile.ZIP_STORED))
+
+    write_deterministic_zip(out_path, zip_entries)
 
     return report
 
@@ -5452,6 +5502,68 @@ def import_dawproject(
                                         f"sidecar:midi_fx:clip:{t_name}"
                                     )
                 # Restore v4 AudioClip extensions, link_groups, and mix_snapshots
+                pattern_clips_sidecar = parsed_sidecar.get("pattern_clips", {})
+                if isinstance(pattern_clips_sidecar, dict) and pattern_clips_sidecar:
+                    for t_name, pc_list in pattern_clips_sidecar.items():
+                        if t_name not in session.tracks or not isinstance(
+                            pc_list, list
+                        ):
+                            continue
+                        trk_pat_clips = [
+                            c
+                            for c in session.playlist.clips_by_track.get(t_name, [])
+                            if isinstance(c, PatternClip)
+                        ]
+                        for pc_info in pc_list:
+                            if not isinstance(pc_info, dict):
+                                continue
+                            start_b = float(pc_info.get("start_beat", -1.0))
+                            c_idx = pc_info.get("clip_index")
+                            target_pc = None
+                            if (
+                                isinstance(c_idx, int)
+                                and 0 <= c_idx < len(trk_pat_clips)
+                                and abs(
+                                    float(trk_pat_clips[c_idx].start_beat) - start_b
+                                )
+                                < 1e-4
+                            ):
+                                target_pc = trk_pat_clips[c_idx]
+                            else:
+                                target_pc = next(
+                                    (
+                                        c
+                                        for c in trk_pat_clips
+                                        if abs(float(c.start_beat) - start_b) < 1e-4
+                                    ),
+                                    None,
+                                )
+                            if target_pc is None:
+                                continue
+                            if "groove" in pc_info:
+                                raw_pg = pc_info["groove"]
+                                if raw_pg is None or isinstance(raw_pg, str):
+                                    target_pc.groove = raw_pg
+                                elif isinstance(raw_pg, dict):
+                                    from vibewhl.assembly._session_groove import (
+                                        deserialize_groove_template,
+                                    )
+
+                                    target_pc.groove = deserialize_groove_template(
+                                        raw_pg,
+                                        f"pattern_clips[{t_name!r}].groove",
+                                    )
+                            if "groove_amount" in pc_info:
+                                target_pc.groove_amount = float(
+                                    pc_info["groove_amount"]
+                                )
+                            if "groove_quantize" in pc_info:
+                                target_pc.groove_quantize = float(
+                                    pc_info["groove_quantize"]
+                                )
+                            report.add_converted(
+                                f"sidecar:pattern_clip_groove:{t_name}"
+                            )
                 audio_clips_sidecar = parsed_sidecar.get("audio_clips", {})
                 if isinstance(audio_clips_sidecar, dict) and audio_clips_sidecar:
                     from vibewhl.core.pitch_map import AudioPitchMap

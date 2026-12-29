@@ -5,7 +5,10 @@ import warnings
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
-from vibewhl.assembly._session_folders import cascade_group_members
+from vibewhl.assembly._session_folders import (
+    cascade_group_members,
+    folder_effective_flag,
+)
 from vibewhl.assembly._session_models import (
     Bus,
     MixLinkGroup,
@@ -769,14 +772,17 @@ class _SessionBusesMixin(_SessionMixinHost):
     def _is_effectively_muted(self, owner_kind: str, owner: str) -> bool:
         overrides = getattr(self, "_mute_overrides", None)
         if overrides is not None and (owner_kind, owner) in overrides:
-            return bool(overrides[(owner_kind, owner)]) or any(
-                vca.mute for vca in self._vca_groups_for(owner_kind, owner)
+            return (
+                bool(overrides[(owner_kind, owner)])
+                or any(vca.mute for vca in self._vca_groups_for(owner_kind, owner))
+                or folder_effective_flag(self, owner_kind, owner, "muted")
             )
         obj = self.tracks[owner] if owner_kind == "track" else self.buses[owner]
         return (
             bool(obj.mute)
             or any(vca.mute for vca in self._vca_groups_for(owner_kind, owner))
             or self._any_linked_flag(owner_kind, owner, "link_mute", "mute")
+            or folder_effective_flag(self, owner_kind, owner, "muted")
         )
 
     def _is_effectively_soloed(self, owner_kind: str, owner: str) -> bool:
@@ -785,4 +791,5 @@ class _SessionBusesMixin(_SessionMixinHost):
             bool(obj.solo)
             or any(vca.solo for vca in self._vca_groups_for(owner_kind, owner))
             or self._any_linked_flag(owner_kind, owner, "link_solo", "solo")
+            or folder_effective_flag(self, owner_kind, owner, "solo")
         )
