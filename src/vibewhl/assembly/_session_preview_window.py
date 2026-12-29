@@ -99,7 +99,6 @@ def _filter_preview_sidechains(
 
 
 from vibewhl.core.timeline import Timeline
-from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
 
 if TYPE_CHECKING:

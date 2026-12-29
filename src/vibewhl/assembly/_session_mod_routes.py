@@ -21,7 +21,6 @@ from vibewhl.core.modulation import MacroKnob, MacroRouteDisabledError
 from vibewhl.core.playlist import (
     AutomationClip,
 )
-from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 
 if TYPE_CHECKING:
     from vibewhl.assembly._session_typing import _SessionMixinHost

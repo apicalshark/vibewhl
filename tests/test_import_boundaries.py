@@ -43,6 +43,8 @@ DEPRECATED_DYNAMIC_CORE_SHIMS: frozenset[tuple[str, str]] = frozenset(
         ("vibewhl.core.catalog", "vibewhl.assembly.catalog"),
         ("vibewhl.core.dawproject", "vibewhl.assembly.dawproject"),
         ("vibewhl.core.presets", "vibewhl.assembly.presets"),
+        ("vibewhl.core.presets", "vibewhl.fx.presets"),
+        ("vibewhl.core.presets", "vibewhl.instruments._preset_validation"),
         ("vibewhl.core.registry", "vibewhl.assembly.registry"),
         ("vibewhl.core.session", "vibewhl.assembly.session"),
         ("vibewhl.core.workflow", "vibewhl.assembly.workflow"),

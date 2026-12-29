@@ -131,7 +131,100 @@ def _deserialize_local_cv(
 # ------------------------------------------------------------------ Control / LFO / EG / CV Blocks
 
 
-class SkewLFO:
+class _CVBlockBase:
+    """Shared evaluation, zero-length guard, and serialization helpers for Aquanode CV blocks."""
+
+    @staticmethod
+    def _normalize_num_samples(num_samples: int) -> int:
+        return max(0, int(num_samples))
+
+    @staticmethod
+    def _empty_cv() -> np.ndarray:
+        return np.zeros(0, dtype=np.float32)
+
+    @staticmethod
+    def _resolve_gate_samples(kwargs: Mapping[str, Any]) -> int | None:
+        gate_samples = kwargs.get("gate_samples")
+        if gate_samples is None and kwargs.get("gate") is not None:
+            gate_arr = np.asarray(kwargs["gate"], dtype=np.float32).reshape(-1)
+            active = np.flatnonzero(gate_arr >= 0.5)
+            if active.size > 0:
+                gate_samples = int(active[-1]) + 1
+        return gate_samples
+
+    def _serialize_fields(self, **fields: Any) -> dict[str, Any]:
+        return {"type": type(self).__name__, **fields}
+
+    @staticmethod
+    def _deserialize_optional_source(
+        data: Mapping[str, Any],
+        _deserialize: Callable[[Mapping[str, Any]], Any] | None = None,
+    ) -> Any:
+        raw_src = data.get("source")
+        if raw_src is None:
+            return None
+        return _deserialize_local_cv(raw_src, _deserialize)
+
+
+class _TimedCVGeneratorBase(_CVBlockBase):
+    """Shared ModulationGraph adapter for time-indexed CV generators."""
+
+    def generate(self, num_samples: int, *, start_sample: int = 0) -> np.ndarray:
+        raise NotImplementedError
+
+    def evaluate(self, timeline: Any, num_samples: int, **kwargs: Any) -> np.ndarray:
+        """Evaluate as a :class:`~vibewhl.core.modulation.ModulationGraph` modulator."""
+        del timeline
+        return self.generate(
+            num_samples, start_sample=int(kwargs.get("start_sample", 0))
+        )
+
+
+class _EnvelopeCVBase(_CVBlockBase):
+    """Shared ModulationGraph adapter for gate-driven envelope generators."""
+
+    def generate(
+        self, num_samples: int, *, gate_samples: int | None = None
+    ) -> np.ndarray:
+        raise NotImplementedError
+
+    def evaluate(self, timeline: Any, num_samples: int, **kwargs: Any) -> np.ndarray:
+        """Evaluate as a :class:`~vibewhl.core.modulation.ModulationGraph` modulator."""
+        del timeline
+        return self.generate(
+            num_samples, gate_samples=self._resolve_gate_samples(kwargs)
+        )
+
+
+class _SourceCVProcessorBase(_CVBlockBase):
+    """Shared optional-source resolution and serialization for CV processors."""
+
+    source: Any
+
+    def _resolve_source_cv(
+        self,
+        timeline: Any,
+        num_samples: int,
+        kwargs: Mapping[str, Any],
+        *,
+        default_zero: bool = True,
+    ) -> tuple[int, np.ndarray | None]:
+        n = self._normalize_num_samples(num_samples)
+        if n == 0:
+            return 0, None
+        cv = _eval_optional_source(self.source, timeline, n, kwargs)
+        if cv is None and default_zero:
+            cv = np.zeros(n, dtype=np.float32)
+        return n, cv
+
+    def _serialize_with_source(self, **fields: Any) -> dict[str, Any]:
+        payload = self._serialize_fields(**fields)
+        if self.source is not None:
+            payload["source"] = _serialize_nested_mod(self.source)
+        return payload
+
+
+class SkewLFO(_TimedCVGeneratorBase):
     """Skewed-symmetry LFO supporting ``triangle``, ``sine``, ``saw``, and ``square`` shapes."""
 
     def __init__(
@@ -164,9 +257,9 @@ class SkewLFO:
 
     def generate(self, num_samples: int, *, start_sample: int = 0) -> np.ndarray:
         """Evaluate ``num_samples`` of float32 CV."""
-        n = max(0, int(num_samples))
+        n = self._normalize_num_samples(num_samples)
         if n == 0:
-            return np.zeros(0, dtype=np.float32)
+            return self._empty_cv()
         t = (np.arange(n, dtype=np.float64) + float(start_sample)) / float(
             self.sample_rate
         )
@@ -189,24 +282,16 @@ class SkewLFO:
             sig = 0.5 * (sig + 1.0)
         return (sig * self.depth).astype(np.float32)
 
-    def evaluate(self, timeline: Any, num_samples: int, **kwargs: Any) -> np.ndarray:
-        """Evaluate as a :class:`~vibewhl.core.modulation.ModulationGraph` modulator."""
-        del timeline
-        return self.generate(
-            num_samples, start_sample=int(kwargs.get("start_sample", 0))
-        )
-
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "type": "SkewLFO",
-            "rate_hz": self.rate_hz,
-            "skew": self.skew,
-            "shape": self.shape,
-            "phase": self.phase,
-            "depth": self.depth,
-            "bipolar": self.bipolar,
-            "sample_rate": self.sample_rate,
-        }
+        return self._serialize_fields(
+            rate_hz=self.rate_hz,
+            skew=self.skew,
+            shape=self.shape,
+            phase=self.phase,
+            depth=self.depth,
+            bipolar=self.bipolar,
+            sample_rate=self.sample_rate,
+        )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SkewLFO:
@@ -221,7 +306,7 @@ class SkewLFO:
         )
 
 
-class DrawLFO:
+class DrawLFO(_TimedCVGeneratorBase):
     """User-drawn multi-point wavetable LFO with linear or cosine smoothing."""
 
     def __init__(
@@ -248,9 +333,9 @@ class DrawLFO:
 
     def generate(self, num_samples: int, *, start_sample: int = 0) -> np.ndarray:
         """Evaluate ``num_samples`` of float32 CV."""
-        n = max(0, int(num_samples))
+        n = self._normalize_num_samples(num_samples)
         if n == 0:
-            return np.zeros(0, dtype=np.float32)
+            return self._empty_cv()
         t = (np.arange(n, dtype=np.float64) + float(start_sample)) / float(
             self.sample_rate
         )
@@ -267,24 +352,16 @@ class DrawLFO:
             sig = np.clip(0.5 * (sig + 1.0), 0.0, 1.0)
         return (sig * self.depth).astype(np.float32)
 
-    def evaluate(self, timeline: Any, num_samples: int, **kwargs: Any) -> np.ndarray:
-        """Evaluate as a :class:`~vibewhl.core.modulation.ModulationGraph` modulator."""
-        del timeline
-        return self.generate(
-            num_samples, start_sample=int(kwargs.get("start_sample", 0))
-        )
-
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "type": "DrawLFO",
-            "points": [float(v) for v in self.points],
-            "rate_hz": self.rate_hz,
-            "phase": self.phase,
-            "depth": self.depth,
-            "bipolar": self.bipolar,
-            "smooth": self.smooth,
-            "sample_rate": self.sample_rate,
-        }
+        return self._serialize_fields(
+            points=[float(v) for v in self.points],
+            rate_hz=self.rate_hz,
+            phase=self.phase,
+            depth=self.depth,
+            bipolar=self.bipolar,
+            smooth=self.smooth,
+            sample_rate=self.sample_rate,
+        )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DrawLFO:
@@ -299,7 +376,7 @@ class DrawLFO:
         )
 
 
-class RandomSweep:
+class RandomSweep(_TimedCVGeneratorBase):
     """Deterministic smooth random wandering CV generator."""
 
     def __init__(
@@ -339,9 +416,9 @@ class RandomSweep:
 
     def generate(self, num_samples: int, *, start_sample: int = 0) -> np.ndarray:
         """Evaluate ``num_samples`` of smooth deterministic random CV."""
-        n = max(0, int(num_samples))
+        n = self._normalize_num_samples(num_samples)
         if n == 0:
-            return np.zeros(0, dtype=np.float32)
+            return self._empty_cv()
         total_span = n + max(0, int(start_sample))
         step_samples = max(1.0, float(self.sample_rate) / self.rate_hz)
         num_knots = math.ceil(total_span / step_samples) + 3
@@ -357,23 +434,15 @@ class RandomSweep:
             sig = 0.5 * (sig + 1.0)
         return (sig * self.depth).astype(np.float32)
 
-    def evaluate(self, timeline: Any, num_samples: int, **kwargs: Any) -> np.ndarray:
-        """Evaluate as a :class:`~vibewhl.core.modulation.ModulationGraph` modulator."""
-        del timeline
-        return self.generate(
-            num_samples, start_sample=int(kwargs.get("start_sample", 0))
-        )
-
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "type": "RandomSweep",
-            "rate_hz": self.rate_hz,
-            "smoothness": self.smoothness,
-            "depth": self.depth,
-            "bipolar": self.bipolar,
-            "seed": self.seed,
-            "sample_rate": self.sample_rate,
-        }
+        return self._serialize_fields(
+            rate_hz=self.rate_hz,
+            smoothness=self.smoothness,
+            depth=self.depth,
+            bipolar=self.bipolar,
+            seed=self.seed,
+            sample_rate=self.sample_rate,
+        )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RandomSweep:
@@ -387,7 +456,7 @@ class RandomSweep:
         )
 
 
-class DXEnvelope:
+class DXEnvelope(_EnvelopeCVBase):
     """4-stage DX7-style rate/level envelope generator (rates & levels in ``0..99``)."""
 
     def __init__(
@@ -426,9 +495,9 @@ class DXEnvelope:
         self, num_samples: int, *, gate_samples: int | None = None
     ) -> np.ndarray:
         """Generate a 4-stage DX envelope in ``[0, 1]``."""
-        n = max(0, int(num_samples))
+        n = self._normalize_num_samples(num_samples)
         if n == 0:
-            return np.zeros(0, dtype=np.float32)
+            return self._empty_cv()
         gate = n if gate_samples is None else int(np.clip(gate_samples, 1, n))
         lv = [x / 99.0 for x in self.levels]
         d1 = max(1, int(self._rate_to_seconds(self.rates[0]) * self.sample_rate))
@@ -460,24 +529,12 @@ class DXEnvelope:
                 env[gate + rel_seg :] = lv[3]
         return env.astype(np.float32)
 
-    def evaluate(self, timeline: Any, num_samples: int, **kwargs: Any) -> np.ndarray:
-        """Evaluate as a :class:`~vibewhl.core.modulation.ModulationGraph` modulator."""
-        del timeline
-        gate_samples = kwargs.get("gate_samples")
-        if gate_samples is None and kwargs.get("gate") is not None:
-            gate_arr = np.asarray(kwargs["gate"], dtype=np.float32).reshape(-1)
-            active = np.flatnonzero(gate_arr >= 0.5)
-            if active.size > 0:
-                gate_samples = int(active[-1]) + 1
-        return self.generate(num_samples, gate_samples=gate_samples)
-
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "type": "DXEnvelope",
-            "rates": list(self.rates),
-            "levels": list(self.levels),
-            "sample_rate": self.sample_rate,
-        }
+        return self._serialize_fields(
+            rates=list(self.rates),
+            levels=list(self.levels),
+            sample_rate=self.sample_rate,
+        )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DXEnvelope:
@@ -511,13 +568,12 @@ class DXPitchEG(DXEnvelope):
         return (centered * self.range_semitones).astype(np.float32)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "type": "DXPitchEG",
-            "rates": list(self.rates),
-            "levels": list(self.levels),
-            "range_semitones": self.range_semitones,
-            "sample_rate": self.sample_rate,
-        }
+        return self._serialize_fields(
+            rates=list(self.rates),
+            levels=list(self.levels),
+            range_semitones=self.range_semitones,
+            sample_rate=self.sample_rate,
+        )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DXPitchEG:
@@ -529,7 +585,7 @@ class DXPitchEG(DXEnvelope):
         )
 
 
-class AnalogEG:
+class AnalogEG(_EnvelopeCVBase):
     """Analog-modeled ADSR envelope generator with exponential RC curvature."""
 
     def __init__(
@@ -553,9 +609,9 @@ class AnalogEG:
         self, num_samples: int, *, gate_samples: int | None = None
     ) -> np.ndarray:
         """Generate an exponential ADSR envelope in ``[0, 1]``."""
-        n = max(0, int(num_samples))
+        n = self._normalize_num_samples(num_samples)
         if n == 0:
-            return np.zeros(0, dtype=np.float32)
+            return self._empty_cv()
         gate = n if gate_samples is None else int(np.clip(gate_samples, 1, n))
         a_n = max(1, int(self.attack_s * self.sample_rate))
         d_n = max(1, int(self.decay_s * self.sample_rate))
@@ -590,27 +646,15 @@ class AnalogEG:
             env[gate:r_end] = cur * rel
         return env.astype(np.float32)
 
-    def evaluate(self, timeline: Any, num_samples: int, **kwargs: Any) -> np.ndarray:
-        """Evaluate as a :class:`~vibewhl.core.modulation.ModulationGraph` modulator."""
-        del timeline
-        gate_samples = kwargs.get("gate_samples")
-        if gate_samples is None and kwargs.get("gate") is not None:
-            gate_arr = np.asarray(kwargs["gate"], dtype=np.float32).reshape(-1)
-            active = np.flatnonzero(gate_arr >= 0.5)
-            if active.size > 0:
-                gate_samples = int(active[-1]) + 1
-        return self.generate(num_samples, gate_samples=gate_samples)
-
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "type": "AnalogEG",
-            "attack_s": self.attack_s,
-            "decay_s": self.decay_s,
-            "sustain": self.sustain,
-            "release_s": self.release_s,
-            "curve": self.curve,
-            "sample_rate": self.sample_rate,
-        }
+        return self._serialize_fields(
+            attack_s=self.attack_s,
+            decay_s=self.decay_s,
+            sustain=self.sustain,
+            release_s=self.release_s,
+            curve=self.curve,
+            sample_rate=self.sample_rate,
+        )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> AnalogEG:
@@ -624,7 +668,7 @@ class AnalogEG:
         )
 
 
-class CurveCV:
+class CurveCV(_CVBlockBase):
     """Multi-segment breakpoint CV generator with per-segment curve tension."""
 
     def __init__(
@@ -650,9 +694,9 @@ class CurveCV:
 
     def generate(self, num_samples: int) -> np.ndarray:
         """Render the normalized ``[0, 1]`` curve across ``num_samples``."""
-        n = max(0, int(num_samples))
+        n = self._normalize_num_samples(num_samples)
         if n == 0:
-            return np.zeros(0, dtype=np.float32)
+            return self._empty_cv()
         t_axis = np.linspace(0.0, 1.0, n, endpoint=False, dtype=np.float64)
         out = np.full(n, self.points[-1][1], dtype=np.float64)
         for seg_idx in range(len(self.points) - 1):
@@ -679,12 +723,11 @@ class CurveCV:
         return self.generate(num_samples)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "type": "CurveCV",
-            "points": [[float(t), float(v)] for t, v in self.points],
-            "curves": list(self.curves),
-            "sample_rate": self.sample_rate,
-        }
+        return self._serialize_fields(
+            points=[[float(t), float(v)] for t, v in self.points],
+            curves=list(self.curves),
+            sample_rate=self.sample_rate,
+        )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> CurveCV:
@@ -712,7 +755,7 @@ def _slew_limiter_kernel(
     return out, y
 
 
-class SlewLimiter:
+class SlewLimiter(_SourceCVProcessorBase):
     """Asymmetric rise/fall portamento and slew-rate limiter for 1D CV signals."""
 
     def __init__(
@@ -762,12 +805,9 @@ class SlewLimiter:
 
     def evaluate(self, timeline: Any, num_samples: int, **kwargs: Any) -> np.ndarray:
         """Evaluate as a :class:`~vibewhl.core.modulation.ModulationGraph` modulator."""
-        n = max(0, int(num_samples))
-        if n == 0:
-            return np.zeros(0, dtype=np.float32)
-        cv = _eval_optional_source(self.source, timeline, n, kwargs)
-        if cv is None:
-            cv = np.zeros(n, dtype=np.float32)
+        n, cv = self._resolve_source_cv(timeline, num_samples, kwargs)
+        if n == 0 or cv is None:
+            return self._empty_cv()
         prev_state = self._state
         try:
             self._state = 0.0
@@ -776,15 +816,11 @@ class SlewLimiter:
             self._state = prev_state
 
     def to_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "type": "SlewLimiter",
-            "rise_s": self.rise_s,
-            "fall_s": self.fall_s,
-            "sample_rate": self.sample_rate,
-        }
-        if self.source is not None:
-            payload["source"] = _serialize_nested_mod(self.source)
-        return payload
+        return self._serialize_with_source(
+            rise_s=self.rise_s,
+            fall_s=self.fall_s,
+            sample_rate=self.sample_rate,
+        )
 
     @classmethod
     def from_dict(
@@ -793,9 +829,7 @@ class SlewLimiter:
         *,
         _deserialize: Callable[[Mapping[str, Any]], Any] | None = None,
     ) -> SlewLimiter:
-        src = None
-        if data.get("source") is not None:
-            src = _deserialize_local_cv(data["source"], _deserialize)
+        src = cls._deserialize_optional_source(data, _deserialize)
         return cls(
             rise_s=float(data.get("rise_s", 0.02)),
             fall_s=float(data.get("fall_s", 0.05)),
@@ -804,7 +838,7 @@ class SlewLimiter:
         )
 
 
-class PitchQuantizer:
+class PitchQuantizer(_SourceCVProcessorBase):
     """Quantizes continuous semitone or 1V/oct CV signals to a musical scale."""
 
     def __init__(
@@ -866,24 +900,17 @@ class PitchQuantizer:
 
     def evaluate(self, timeline: Any, num_samples: int, **kwargs: Any) -> np.ndarray:
         """Evaluate as a :class:`~vibewhl.core.modulation.ModulationGraph` modulator."""
-        n = max(0, int(num_samples))
-        if n == 0:
-            return np.zeros(0, dtype=np.float32)
-        cv = _eval_optional_source(self.source, timeline, n, kwargs)
-        if cv is None:
-            cv = np.zeros(n, dtype=np.float32)
+        n, cv = self._resolve_source_cv(timeline, num_samples, kwargs)
+        if n == 0 or cv is None:
+            return self._empty_cv()
         return self.process(cv)
 
     def to_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "type": "PitchQuantizer",
-            "root": self.root,
-            "scale": self.scale,
-            "volts_per_octave": self.volts_per_octave,
-        }
-        if self.source is not None:
-            payload["source"] = _serialize_nested_mod(self.source)
-        return payload
+        return self._serialize_with_source(
+            root=self.root,
+            scale=self.scale,
+            volts_per_octave=self.volts_per_octave,
+        )
 
     @classmethod
     def from_dict(
@@ -892,9 +919,7 @@ class PitchQuantizer:
         *,
         _deserialize: Callable[[Mapping[str, Any]], Any] | None = None,
     ) -> PitchQuantizer:
-        src = None
-        if data.get("source") is not None:
-            src = _deserialize_local_cv(data["source"], _deserialize)
+        src = cls._deserialize_optional_source(data, _deserialize)
         return cls(
             root=int(data.get("root", 0)),
             scale=str(data.get("scale", "minor")),
@@ -903,7 +928,7 @@ class PitchQuantizer:
         )
 
 
-class SampleAndHold:
+class SampleAndHold(_SourceCVProcessorBase):
     """Clocked or trigger-driven Sample-and-Hold CV processor."""
 
     def __init__(
@@ -960,10 +985,11 @@ class SampleAndHold:
 
     def evaluate(self, timeline: Any, num_samples: int, **kwargs: Any) -> np.ndarray:
         """Evaluate as a :class:`~vibewhl.core.modulation.ModulationGraph` modulator."""
-        n = max(0, int(num_samples))
+        n, cv = self._resolve_source_cv(
+            timeline, num_samples, kwargs, default_zero=False
+        )
         if n == 0:
-            return np.zeros(0, dtype=np.float32)
-        cv = _eval_optional_source(self.source, timeline, n, kwargs)
+            return self._empty_cv()
         trig = kwargs.get("trigger")
         trig_arr = (
             np.asarray(trig, dtype=np.float64).reshape(-1)
@@ -973,15 +999,11 @@ class SampleAndHold:
         return self.process(cv, num_samples=n, trigger=trig_arr)
 
     def to_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "type": "SampleAndHold",
-            "rate_hz": self.rate_hz,
-            "seed": self.seed,
-            "sample_rate": self.sample_rate,
-        }
-        if self.source is not None:
-            payload["source"] = _serialize_nested_mod(self.source)
-        return payload
+        return self._serialize_with_source(
+            rate_hz=self.rate_hz,
+            seed=self.seed,
+            sample_rate=self.sample_rate,
+        )
 
     @classmethod
     def from_dict(
@@ -990,9 +1012,7 @@ class SampleAndHold:
         *,
         _deserialize: Callable[[Mapping[str, Any]], Any] | None = None,
     ) -> SampleAndHold:
-        src = None
-        if data.get("source") is not None:
-            src = _deserialize_local_cv(data["source"], _deserialize)
+        src = cls._deserialize_optional_source(data, _deserialize)
         return cls(
             rate_hz=float(data.get("rate_hz", 8.0)),
             seed=int(data.get("seed", 42)),
@@ -1001,7 +1021,7 @@ class SampleAndHold:
         )
 
 
-class StateMorph:
+class StateMorph(_CVBlockBase):
     """Interpolates smoothly across N named/indexed parameter state dictionaries."""
 
     def __init__(
@@ -1044,12 +1064,11 @@ class StateMorph:
         return StateMorphModulator(self, param=param, morph=morph)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "type": "StateMorph",
-            "states": [dict(st) for st in self.states],
-            "morph": self.morph,
-            "smoothstep": self.smoothstep,
-        }
+        return self._serialize_fields(
+            states=[dict(st) for st in self.states],
+            morph=self.morph,
+            smoothstep=self.smoothstep,
+        )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> StateMorph:
@@ -1061,7 +1080,7 @@ class StateMorph:
         )
 
 
-class StateMorphModulator:
+class StateMorphModulator(_CVBlockBase):
     """ModulationGraph adapter exposing one parameter key of a :class:`StateMorph`."""
 
     def __init__(
@@ -1088,9 +1107,9 @@ class StateMorphModulator:
 
     def evaluate(self, timeline: Any, num_samples: int, **kwargs: Any) -> np.ndarray:
         """Evaluate the morphed parameter curve as a ``(num_samples,)`` float32 array."""
-        n = max(0, int(num_samples))
+        n = self._normalize_num_samples(num_samples)
         if n == 0:
-            return np.zeros(0, dtype=np.float32)
+            return self._empty_cv()
         m_src = kwargs.get("morph", self.morph)
         if m_src is None:
             val = self.state_morph.evaluate()[self.param]
@@ -1123,11 +1142,10 @@ class StateMorphModulator:
         return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
     def to_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "type": "StateMorphModulator",
-            "state_morph": self.state_morph.to_dict(),
-            "param": self.param,
-        }
+        payload = self._serialize_fields(
+            state_morph=self.state_morph.to_dict(),
+            param=self.param,
+        )
         if self.morph is not None:
             if isinstance(self.morph, (int, float, np.integer, np.floating)):
                 payload["morph"] = float(self.morph)
@@ -2976,7 +2994,7 @@ class AquanodeModularPatch:
         return child
 
 
-class AquanodeModularPatchModulator:
+class AquanodeModularPatchModulator(_CVBlockBase):
     """ModulationGraph adapter exposing an :class:`AquanodeModularPatch` node as CV."""
 
     def __init__(
@@ -3010,9 +3028,9 @@ class AquanodeModularPatchModulator:
     ) -> np.ndarray:
         """Evaluate the target patch node as a 1D float32 control curve."""
         del timeline, kwargs
-        n = max(0, int(num_samples))
+        n = self._normalize_num_samples(num_samples)
         if n == 0:
-            return np.zeros(0, dtype=np.float32)
+            return self._empty_cv()
         active_notes = notes if notes is not None else self.midi_notes
         outputs = self.patch.process(n, midi_notes=active_notes)
         raw = outputs[self.node_id]
@@ -3027,11 +3045,10 @@ class AquanodeModularPatchModulator:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "type": "AquanodeModularPatchModulator",
-            "patch": self.patch.to_dict(),
-            "node_id": self.node_id,
-        }
+        return self._serialize_fields(
+            patch=self.patch.to_dict(),
+            node_id=self.node_id,
+        )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> AquanodeModularPatchModulator:

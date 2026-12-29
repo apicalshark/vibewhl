@@ -1540,11 +1540,6 @@ def _format_rg_gain(lufs: float) -> str:
     return f"{(-18.0 - float(lufs)):+.2f} dB"
 
 
-def _format_rg_peak(buf: AudioBuffer) -> str:
-    peak = float(np.max(np.abs(buf.data))) if buf.num_samples > 0 else 0.0
-    return f"{peak:.6f}"
-
-
 def master_album(
     tracks: Sequence[AudioBuffer],
     *,

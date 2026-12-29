@@ -27,7 +27,6 @@ from vibewhl.core.errors import (
     VibewhlDeprecationWarning,
 )
 from vibewhl.core.playlist import AutomationClip
-from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
 
 if TYPE_CHECKING:

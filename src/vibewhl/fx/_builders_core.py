@@ -29,6 +29,8 @@ from vibewhl.core.faust_util import acquire_faust_engine
 from vibewhl.core.params import Param
 from vibewhl.fx import effects as _ext_fx
 from vibewhl.fx.reverb import (
+    _apply_legacy_reverb_scale,
+    _resolve_legacy_reverb_mix,
     convolve_reverb,
     validate_convolution_reverb_params,
 )
@@ -428,7 +430,11 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
         wet_level: Annotated[
             float | None,
             Param(
-                min=0.0, max=1.0, unit="ratio", description="Wet reverb signal level"
+                min=0.0,
+                max=1.0,
+                unit="ratio",
+                description="Wet reverb signal level",
+                deprecated=True,
             ),
         ] = None,
         dry_level: Annotated[
@@ -438,6 +444,7 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
                 max=1.0,
                 unit="ratio",
                 description="Dry pass-through signal level",
+                deprecated=True,
             ),
         ] = None,
         width: Annotated[
@@ -676,10 +683,21 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
         *,
         wet: Annotated[
             float | None,
-            Param(min=0.0, unit="ratio", description="Wet reverb send level"),
+            Param(
+                min=0.0,
+                unit="ratio",
+                description="Wet reverb send level",
+                deprecated=True,
+            ),
         ] = None,
         dry: Annotated[
-            float | None, Param(min=0.0, unit="ratio", description="Dry signal level")
+            float | None,
+            Param(
+                min=0.0,
+                unit="ratio",
+                description="Dry signal level",
+                deprecated=True,
+            ),
         ] = None,
         mix: Annotated[
             float | None,
@@ -724,8 +742,7 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
             raise ValueError(
                 "FXChain.convolution_reverb: cannot specify both 'mix' and legacy 'wet'/'dry' parameters"
             )
-        has_legacy_blend = wet is not None or dry is not None
-        if has_legacy_blend:
+        if wet is not None or dry is not None:
             warnings.warn(
                 "FXChain.convolution_reverb: 'wet'/'dry' parameters are deprecated; use 'mix' instead.",
                 VibewhlDeprecationWarning,
@@ -757,25 +774,22 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
             ir_name=ir_name,
         )
 
-        def _apply_conv(b: AudioBuffer) -> AudioBuffer:
-            with warnings.catch_warnings():
-                if has_legacy_blend:
-                    warnings.simplefilter("ignore", VibewhlDeprecationWarning)
-                return convolve_reverb(
-                    b,
-                    preset=preset,
-                    wet=wet,
-                    dry=dry,
-                    mix=mix,
-                    rt60_sec=rt60_sec,
-                    pre_delay_ms=pre_delay_ms,
-                    true_stereo=true_stereo,
-                    hp_hz=hp_hz,
-                    lp_hz=lp_hz,
-                    ir_path=ir_path,
-                    ir_name=ir_name,
-                    preserve_tail=preserve_tail,
-                    tail_sec=tail_sec,
-                )
-
-        return self.add_stage(_apply_conv)
+        eff_mix, legacy_scale = _resolve_legacy_reverb_mix(
+            mix, wet, dry, default_wet=0.28, default_dry=1.0
+        )
+        kw: dict[str, Any] = {
+            "preset": preset,
+            "mix": eff_mix,
+            "rt60_sec": rt60_sec,
+            "pre_delay_ms": pre_delay_ms,
+            "true_stereo": true_stereo,
+            "hp_hz": hp_hz,
+            "lp_hz": lp_hz,
+            "ir_path": ir_path,
+            "ir_name": ir_name,
+            "preserve_tail": preserve_tail,
+            "tail_sec": tail_sec,
+        }
+        return self.add_stage(
+            lambda b: _apply_legacy_reverb_scale(convolve_reverb(b, **kw), legacy_scale)
+        )

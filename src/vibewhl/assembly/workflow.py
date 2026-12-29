@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, Any
 from vibewhl.assembly.session import Session
 from vibewhl.core.midi_fx import chop_notes, flam_notes
 from vibewhl.core.workflow import (
-    _ROLE_MAP,  # noqa: F401
     RoleSpec,
     preset_for_role,
 )

@@ -37,7 +37,7 @@ from vibewhl.core.modulation import (
 )
 from vibewhl.core.playlist import AutomationClip, PatternClip
 from vibewhl.core.timeline import Timeline
-from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
+from vibewhl.core.validation import ValidationReport
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.master import DeliveryPreset, MasterLook, resolve_master_look
 from vibewhl.theory._suggestions import format_unknown_name_error

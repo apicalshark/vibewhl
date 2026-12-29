@@ -86,17 +86,6 @@ def release_process_memory() -> None:
                 _LIBC.malloc_trim(0)
 
 
-_FAUST_MODULES = frozenset(
-    {
-        "vibewhl.instruments.faust_synths",
-        "vibewhl.instruments.faust_sfx",
-        "vibewhl.instruments.parameterized_synths",
-        "vibewhl.instruments.electric_piano",
-        "vibewhl.instruments.physical_synth",
-    }
-)
-
-
 def resolve_render_workers(max_workers: int | None = None) -> int:
     """Resolve safe parallel render worker count from arg, env, and CPU count."""
     if max_workers is not None:

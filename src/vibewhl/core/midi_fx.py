@@ -2820,6 +2820,149 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             seed=seed,
         )
 
+    @staticmethod
+    def _coerce_builtin_params(
+        method_name: str, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        if method_name == "note_echo":
+            return {
+                "delay_beats": float(params["delay_beats"]),
+                "repeats": int(params["repeats"]),
+                "velocity_decay": float(params["velocity_decay"]),
+                "pitch_step": int(params["pitch_step"]),
+                "include_original": bool(params["include_original"]),
+                "min_velocity": int(params["min_velocity"]),
+            }
+        if method_name == "pitch_transpose":
+            return {
+                "semitones": int(params["semitones"]),
+                "octaves": int(params["octaves"]),
+                "min_pitch": int(params["min_pitch"]),
+                "max_pitch": int(params["max_pitch"]),
+                "out_of_range": params["out_of_range"],
+            }
+        if method_name == "note_filter":
+            channels = params["channels"]
+            return {
+                "min_pitch": int(params["min_pitch"]),
+                "max_pitch": int(params["max_pitch"]),
+                "min_velocity": int(params["min_velocity"]),
+                "max_velocity": int(params["max_velocity"]),
+                "channels": None
+                if channels is None
+                else tuple(int(c) for c in channels),
+                "invert": bool(params["invert"]),
+            }
+        if method_name == "cc_mapper":
+            channel = params["channel"]
+            return {
+                "source_cc": int(params["source_cc"]),
+                "target_cc": int(params["target_cc"]),
+                "scale": float(params["scale"]),
+                "offset": int(params["offset"]),
+                "min_value": int(params["min_value"]),
+                "max_value": int(params["max_value"]),
+                "invert": bool(params["invert"]),
+                "curve": float(params["curve"]),
+                "keep_source": bool(params["keep_source"]),
+                "channel": None if channel is None else int(channel),
+            }
+        if method_name == "euclidean_generator":
+            return {
+                "pulses": int(params["pulses"]),
+                "steps": int(params["steps"]),
+                "rotation": int(params["rotation"]),
+                "step_beats": float(params["step_beats"]),
+                "pitch": int(params["pitch"]),
+                "velocity": int(params["velocity"]),
+                "gate": float(params["gate"]),
+                "bars": float(params["bars"]),
+                "beats_per_bar": float(params["beats_per_bar"]),
+                "channel": int(params["channel"]),
+                "merge": bool(params["merge"]),
+            }
+        if method_name == "strum":
+            return {
+                "spread_beats": float(params["spread_beats"]),
+                "direction": str(params["direction"]).strip().lower(),
+                "velocity_ramp": float(params["velocity_ramp"]),
+                "chord_window_beats": float(params["chord_window_beats"]),
+                "preserve_end": bool(params["preserve_end"]),
+            }
+        if method_name == "melody_generator":
+            return {
+                "key": params["key"],
+                "mode": str(params["mode"]),
+                "bars": float(params["bars"]),
+                "beats_per_bar": float(params["beats_per_bar"]),
+                "step_beats": float(params["step_beats"]),
+                "density": float(params["density"]),
+                "low_pitch": int(params["low_pitch"]),
+                "high_pitch": int(params["high_pitch"]),
+                "max_leap": int(params["max_leap"]),
+                "velocity": int(params["velocity"]),
+                "gate": float(params["gate"]),
+                "channel": int(params["channel"]),
+                "merge": bool(params["merge"]),
+            }
+        if method_name == "chord_stacks":
+            intervals = params["intervals"]
+            scale_degrees = params["scale_degrees"]
+            return {
+                "intervals": None if intervals is None else [int(i) for i in intervals],
+                "scale_degrees": None
+                if scale_degrees is None
+                else [int(d) for d in scale_degrees],
+                "key": params["key"],
+                "mode": str(params["mode"]),
+                "spread_octaves": int(params["spread_octaves"]),
+                "drop_voicing": int(params["drop_voicing"]),
+                "velocity_scale": float(params["velocity_scale"]),
+                "include_root": bool(params["include_root"]),
+            }
+        if method_name == "rhythm_generator":
+            pattern = params["pattern"]
+            pat_val: list[int] | str | None
+            if isinstance(pattern, str):
+                pat_val = pattern
+            elif pattern is not None:
+                pat_val = [int(v) for v in pattern]
+            else:
+                pat_val = None
+            return {
+                "pattern": pat_val,
+                "steps": int(params["steps"]),
+                "pulses": int(params["pulses"]),
+                "step_beats": float(params["step_beats"]),
+                "bars": float(params["bars"]),
+                "beats_per_bar": float(params["beats_per_bar"]),
+                "pitch": int(params["pitch"]),
+                "velocity": int(params["velocity"]),
+                "accent_velocity": int(params["accent_velocity"]),
+                "gate": float(params["gate"]),
+                "density": float(params["density"]),
+                "channel": int(params["channel"]),
+                "merge": bool(params["merge"]),
+            }
+        if method_name == "cc_modulator":
+            end_beat = params["end_beat"]
+            return {
+                "controller": int(params["controller"]),
+                "waveform": str(params["waveform"]).strip().lower(),
+                "rate_beats": float(params["rate_beats"]),
+                "min_value": int(params["min_value"]),
+                "max_value": int(params["max_value"]),
+                "step_beats": float(params["step_beats"]),
+                "start_beat": float(params["start_beat"]),
+                "end_beat": None if end_beat is None else float(end_beat),
+                "phase": float(params["phase"]),
+                "channel": int(params["channel"]),
+                "emit_pitch_bend": bool(params["emit_pitch_bend"]),
+                "semitone_range": float(params["semitone_range"]),
+                "merge": bool(params["merge"]),
+            }
+        return params
+
     def _add_builtin(
         self,
         fn: Callable[..., Any],
@@ -2830,7 +2973,11 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         name: str | None = None,
         seed: int | None = None,
         stream_aware: bool = False,
+        validate: bool = False,
     ) -> MidiFXChain:
+        if validate and method_name in _BUILTIN_MIDI_FX_VALIDATORS:
+            _raise_if_invalid(method_name, **params)
+            params = self._coerce_builtin_params(method_name, params)
         self._stages.append(
             MidiFXStage(
                 processor=fn,
@@ -3349,28 +3496,20 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         name: str | None = None,
     ) -> MidiFXChain:
         """Repeat notes at ``delay_beats`` intervals with velocity decay and optional pitch stepping."""
-        _raise_if_invalid(
-            "note_echo",
-            delay_beats=delay_beats,
-            repeats=repeats,
-            velocity_decay=velocity_decay,
-            pitch_step=pitch_step,
-            include_original=include_original,
-            min_velocity=min_velocity,
-        )
         return self._add_builtin(
             _apply_note_echo,
             "note_echo",
             {
-                "delay_beats": float(delay_beats),
-                "repeats": int(repeats),
-                "velocity_decay": float(velocity_decay),
-                "pitch_step": int(pitch_step),
-                "include_original": bool(include_original),
-                "min_velocity": int(min_velocity),
+                "delay_beats": delay_beats,
+                "repeats": repeats,
+                "velocity_decay": velocity_decay,
+                "pitch_step": pitch_step,
+                "include_original": include_original,
+                "min_velocity": min_velocity,
             },
             enabled=enabled,
             name=name,
+            validate=True,
         )
 
     echo = note_echo
@@ -3424,26 +3563,19 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         name: str | None = None,
     ) -> MidiFXChain:
         """Transpose notes by ``semitones`` and ``octaves`` with clamp, drop, or wrap bounds."""
-        _raise_if_invalid(
-            "pitch_transpose",
-            semitones=semitones,
-            octaves=octaves,
-            min_pitch=min_pitch,
-            max_pitch=max_pitch,
-            out_of_range=out_of_range,
-        )
         return self._add_builtin(
             _apply_pitch_transpose,
             "pitch_transpose",
             {
-                "semitones": int(semitones),
-                "octaves": int(octaves),
-                "min_pitch": int(min_pitch),
-                "max_pitch": int(max_pitch),
+                "semitones": semitones,
+                "octaves": octaves,
+                "min_pitch": min_pitch,
+                "max_pitch": max_pitch,
                 "out_of_range": out_of_range,
             },
             enabled=enabled,
             name=name,
+            validate=True,
         )
 
     transpose = pitch_transpose
@@ -3495,30 +3627,20 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         name: str | None = None,
     ) -> MidiFXChain:
         """Filter notes by pitch range, velocity range, and MIDI channel allowlist."""
-        _raise_if_invalid(
-            "note_filter",
-            min_pitch=min_pitch,
-            max_pitch=max_pitch,
-            min_velocity=min_velocity,
-            max_velocity=max_velocity,
-            channels=channels,
-            invert=invert,
-        )
         return self._add_builtin(
             _apply_note_filter,
             "note_filter",
             {
-                "min_pitch": int(min_pitch),
-                "max_pitch": int(max_pitch),
-                "min_velocity": int(min_velocity),
-                "max_velocity": int(max_velocity),
-                "channels": None
-                if channels is None
-                else tuple(int(c) for c in channels),
-                "invert": bool(invert),
+                "min_pitch": min_pitch,
+                "max_pitch": max_pitch,
+                "min_velocity": min_velocity,
+                "max_velocity": max_velocity,
+                "channels": channels,
+                "invert": invert,
             },
             enabled=enabled,
             name=name,
+            validate=True,
         )
 
     filter_notes = note_filter
@@ -3596,37 +3718,25 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         name: str | None = None,
     ) -> MidiFXChain:
         """Remap, scale, curve-shape, invert, and clamp MIDI CC event streams."""
-        _raise_if_invalid(
-            "cc_mapper",
-            source_cc=source_cc,
-            target_cc=target_cc,
-            scale=scale,
-            offset=offset,
-            min_value=min_value,
-            max_value=max_value,
-            invert=invert,
-            curve=curve,
-            keep_source=keep_source,
-            channel=channel,
-        )
         return self._add_builtin(
             _apply_cc_mapper,
             "cc_mapper",
             {
-                "source_cc": int(source_cc),
-                "target_cc": int(target_cc),
-                "scale": float(scale),
-                "offset": int(offset),
-                "min_value": int(min_value),
-                "max_value": int(max_value),
-                "invert": bool(invert),
-                "curve": float(curve),
-                "keep_source": bool(keep_source),
-                "channel": None if channel is None else int(channel),
+                "source_cc": source_cc,
+                "target_cc": target_cc,
+                "scale": scale,
+                "offset": offset,
+                "min_value": min_value,
+                "max_value": max_value,
+                "invert": invert,
+                "curve": curve,
+                "keep_source": keep_source,
+                "channel": channel,
             },
             enabled=enabled,
             name=name,
             stream_aware=True,
+            validate=True,
         )
 
     cc_map = cc_mapper
@@ -3717,38 +3827,25 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         name: str | None = None,
     ) -> MidiFXChain:
         """Generate a deterministic Bjorklund Euclidean rhythm note pattern."""
-        _raise_if_invalid(
-            "euclidean_generator",
-            pulses=pulses,
-            steps=steps,
-            rotation=rotation,
-            step_beats=step_beats,
-            pitch=pitch,
-            velocity=velocity,
-            gate=gate,
-            bars=bars,
-            beats_per_bar=beats_per_bar,
-            channel=channel,
-            merge=merge,
-        )
         return self._add_builtin(
             _apply_euclidean_generator,
             "euclidean_generator",
             {
-                "pulses": int(pulses),
-                "steps": int(steps),
-                "rotation": int(rotation),
-                "step_beats": float(step_beats),
-                "pitch": int(pitch),
-                "velocity": int(velocity),
-                "gate": float(gate),
-                "bars": float(bars),
-                "beats_per_bar": float(beats_per_bar),
-                "channel": int(channel),
-                "merge": bool(merge),
+                "pulses": pulses,
+                "steps": steps,
+                "rotation": rotation,
+                "step_beats": step_beats,
+                "pitch": pitch,
+                "velocity": velocity,
+                "gate": gate,
+                "bars": bars,
+                "beats_per_bar": beats_per_bar,
+                "channel": channel,
+                "merge": merge,
             },
             enabled=enabled,
             name=name,
+            validate=True,
         )
 
     euclidean = euclidean_generator
@@ -3768,27 +3865,20 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         name: str | None = None,
     ) -> MidiFXChain:
         """Stagger simultaneous chord notes into realistic strums."""
-        _raise_if_invalid(
-            "strum",
-            spread_beats=spread_beats,
-            direction=direction,
-            velocity_ramp=velocity_ramp,
-            chord_window_beats=chord_window_beats,
-            preserve_end=preserve_end,
-        )
         return self._add_builtin(
             _apply_strum,
             "strum",
             {
-                "spread_beats": float(spread_beats),
-                "direction": str(direction).strip().lower(),
-                "velocity_ramp": float(velocity_ramp),
-                "chord_window_beats": float(chord_window_beats),
-                "preserve_end": bool(preserve_end),
+                "spread_beats": spread_beats,
+                "direction": direction,
+                "velocity_ramp": velocity_ramp,
+                "chord_window_beats": chord_window_beats,
+                "preserve_end": preserve_end,
             },
             enabled=enabled,
             name=name,
             seed=seed,
+            validate=True,
         )
 
     def melody_generator(
@@ -3812,43 +3902,28 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         name: str | None = None,
     ) -> MidiFXChain:
         """Generate a deterministic scale-aware melodic phrase."""
-        _raise_if_invalid(
-            "melody_generator",
-            key=key,
-            mode=mode,
-            bars=bars,
-            beats_per_bar=beats_per_bar,
-            step_beats=step_beats,
-            density=density,
-            low_pitch=low_pitch,
-            high_pitch=high_pitch,
-            max_leap=max_leap,
-            velocity=velocity,
-            gate=gate,
-            channel=channel,
-            merge=merge,
-        )
         return self._add_builtin(
             _apply_melody_generator,
             "melody_generator",
             {
                 "key": key,
-                "mode": str(mode),
-                "bars": float(bars),
-                "beats_per_bar": float(beats_per_bar),
-                "step_beats": float(step_beats),
-                "density": float(density),
-                "low_pitch": int(low_pitch),
-                "high_pitch": int(high_pitch),
-                "max_leap": int(max_leap),
-                "velocity": int(velocity),
-                "gate": float(gate),
-                "channel": int(channel),
-                "merge": bool(merge),
+                "mode": mode,
+                "bars": bars,
+                "beats_per_bar": beats_per_bar,
+                "step_beats": step_beats,
+                "density": density,
+                "low_pitch": low_pitch,
+                "high_pitch": high_pitch,
+                "max_leap": max_leap,
+                "velocity": velocity,
+                "gate": gate,
+                "channel": channel,
+                "merge": merge,
             },
             enabled=enabled,
             name=name,
             seed=seed,
+            validate=True,
         )
 
     def chord_stacks(
@@ -3866,34 +3941,22 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         name: str | None = None,
     ) -> MidiFXChain:
         """Stack chromatic intervals or diatonic scale degrees onto incoming notes."""
-        _raise_if_invalid(
-            "chord_stacks",
-            intervals=intervals,
-            scale_degrees=scale_degrees,
-            key=key,
-            mode=mode,
-            spread_octaves=spread_octaves,
-            drop_voicing=drop_voicing,
-            velocity_scale=velocity_scale,
-            include_root=include_root,
-        )
         return self._add_builtin(
             _apply_chord_stacks,
             "chord_stacks",
             {
-                "intervals": None if intervals is None else [int(i) for i in intervals],
-                "scale_degrees": None
-                if scale_degrees is None
-                else [int(d) for d in scale_degrees],
+                "intervals": intervals,
+                "scale_degrees": scale_degrees,
                 "key": key,
-                "mode": str(mode),
-                "spread_octaves": int(spread_octaves),
-                "drop_voicing": int(drop_voicing),
-                "velocity_scale": float(velocity_scale),
-                "include_root": bool(include_root),
+                "mode": mode,
+                "spread_octaves": spread_octaves,
+                "drop_voicing": drop_voicing,
+                "velocity_scale": velocity_scale,
+                "include_root": include_root,
             },
             enabled=enabled,
             name=name,
+            validate=True,
         )
 
     def rhythm_generator(
@@ -3917,50 +3980,28 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         name: str | None = None,
     ) -> MidiFXChain:
         """Generate a deterministic rhythmic grid or accented Euclidean pattern."""
-        _raise_if_invalid(
-            "rhythm_generator",
-            pattern=pattern,
-            steps=steps,
-            pulses=pulses,
-            step_beats=step_beats,
-            bars=bars,
-            beats_per_bar=beats_per_bar,
-            pitch=pitch,
-            velocity=velocity,
-            accent_velocity=accent_velocity,
-            gate=gate,
-            density=density,
-            channel=channel,
-            merge=merge,
-        )
-        pat_val: list[int] | str | None
-        if isinstance(pattern, str):
-            pat_val = pattern
-        elif pattern is not None:
-            pat_val = [int(v) for v in pattern]
-        else:
-            pat_val = None
         return self._add_builtin(
             _apply_rhythm_generator,
             "rhythm_generator",
             {
-                "pattern": pat_val,
-                "steps": int(steps),
-                "pulses": int(pulses),
-                "step_beats": float(step_beats),
-                "bars": float(bars),
-                "beats_per_bar": float(beats_per_bar),
-                "pitch": int(pitch),
-                "velocity": int(velocity),
-                "accent_velocity": int(accent_velocity),
-                "gate": float(gate),
-                "density": float(density),
-                "channel": int(channel),
-                "merge": bool(merge),
+                "pattern": pattern,
+                "steps": steps,
+                "pulses": pulses,
+                "step_beats": step_beats,
+                "bars": bars,
+                "beats_per_bar": beats_per_bar,
+                "pitch": pitch,
+                "velocity": velocity,
+                "accent_velocity": accent_velocity,
+                "gate": gate,
+                "density": density,
+                "channel": channel,
+                "merge": merge,
             },
             enabled=enabled,
             name=name,
             seed=seed,
+            validate=True,
         )
 
     def cc_modulator(
@@ -3984,44 +4025,29 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         name: str | None = None,
     ) -> MidiFXChain:
         """Emit beat-grid MIDI CC or pitch-bend modulation events from an LFO."""
-        _raise_if_invalid(
-            "cc_modulator",
-            controller=controller,
-            waveform=waveform,
-            rate_beats=rate_beats,
-            min_value=min_value,
-            max_value=max_value,
-            step_beats=step_beats,
-            start_beat=start_beat,
-            end_beat=end_beat,
-            phase=phase,
-            channel=channel,
-            emit_pitch_bend=emit_pitch_bend,
-            semitone_range=semitone_range,
-            merge=merge,
-        )
         return self._add_builtin(
             _apply_cc_modulator,
             "cc_modulator",
             {
-                "controller": int(controller),
-                "waveform": str(waveform).strip().lower(),
-                "rate_beats": float(rate_beats),
-                "min_value": int(min_value),
-                "max_value": int(max_value),
-                "step_beats": float(step_beats),
-                "start_beat": float(start_beat),
-                "end_beat": None if end_beat is None else float(end_beat),
-                "phase": float(phase),
-                "channel": int(channel),
-                "emit_pitch_bend": bool(emit_pitch_bend),
-                "semitone_range": float(semitone_range),
-                "merge": bool(merge),
+                "controller": controller,
+                "waveform": waveform,
+                "rate_beats": rate_beats,
+                "min_value": min_value,
+                "max_value": max_value,
+                "step_beats": step_beats,
+                "start_beat": start_beat,
+                "end_beat": end_beat,
+                "phase": phase,
+                "channel": channel,
+                "emit_pitch_bend": emit_pitch_bend,
+                "semitone_range": semitone_range,
+                "merge": merge,
             },
             enabled=enabled,
             name=name,
             seed=seed,
             stream_aware=True,
+            validate=True,
         )
 
     # -------------------------------------------------------------- Execution

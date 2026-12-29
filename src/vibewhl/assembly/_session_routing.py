@@ -16,7 +16,6 @@ from vibewhl.core.modulation import (
     evaluate_modulation_graph,
 )
 from vibewhl.core.timeline import Timeline
-from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.theory._suggestions import format_unknown_name_error
 
 if TYPE_CHECKING:

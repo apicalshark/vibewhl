@@ -1095,20 +1095,6 @@ def vocoder(
     )
 
 
-def _nearest_scale_midi(midi_val: float, allowed_pcs: set[int]) -> float:
-    """Return the nearest integer MIDI pitch whose pitch class is in `allowed_pcs`."""
-    center = round(midi_val)
-    best_note = float(center)
-    best_dist = 1e9
-    for cand in range(center - 12, center + 13):
-        if (cand % 12) in allowed_pcs:
-            dist = abs(cand - midi_val)
-            if dist < best_dist:
-                best_dist = dist
-                best_note = float(cand)
-    return best_note
-
-
 def _hann_lobe(u: np.ndarray | float) -> np.ndarray:
     """Normalized zero-phase DTFT main-lobe response of a periodic Hann window: ``sinc(u) / (1 - u^2)``."""
     u_arr = np.asarray(u, dtype=np.float64)

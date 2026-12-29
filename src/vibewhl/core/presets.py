@@ -688,6 +688,11 @@ def __getattr__(name: str) -> Any:
             VibewhlDeprecationWarning,
             stacklevel=2,
         )
-        mod = importlib.import_module("vibewhl.assembly.presets")
+        if target_mod == "vibewhl.fx.presets":
+            mod = importlib.import_module("vibewhl.fx.presets")
+        elif target_mod == "vibewhl.instruments._preset_validation":
+            mod = importlib.import_module("vibewhl.instruments._preset_validation")
+        else:
+            mod = importlib.import_module("vibewhl.assembly.presets")
         return getattr(mod, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

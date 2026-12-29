@@ -15,13 +15,9 @@ from vibewhl.core.buffer import (
     AudioBuffer,
 )
 from vibewhl.core.modulation import (
-    ExpressionModulator,
-    KeytrackModulator,
     MacroKnob,
     MacroRouteDisabledError,
     ModulatorRoute,
-    NoteRandomModulator,
-    VelocityModulator,
     evaluate_modulation_graph_with_params,
     evaluate_modulator,
     modulator_context_needs,
@@ -31,21 +27,12 @@ from vibewhl.core.playlist import (
     AutomationClip,
 )
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
-from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
 
 if TYPE_CHECKING:
     from vibewhl.assembly._session_typing import _SessionMixinHost
 else:
     _SessionMixinHost = object
-
-
-_NOTE_MOD_TYPES = (
-    VelocityModulator,
-    KeytrackModulator,
-    NoteRandomModulator,
-    ExpressionModulator,
-)
 
 
 class _SessionModulationMixin(_SessionMixinHost):

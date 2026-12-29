@@ -21,13 +21,6 @@ from vibewhl.assembly._session_models import (
 )
 from vibewhl.assembly._session_render_export import _stage_and_publish_render_outputs
 from vibewhl.assembly._session_render_matrix_io import (
-    _deserialize_delivery_preset_field,  # noqa: F401
-    _deserialize_fx_chain_field,  # noqa: F401
-    _deserialize_master_look_field,  # noqa: F401
-    _serialize_delivery_preset_field,  # noqa: F401
-    _serialize_fx_chain_field,  # noqa: F401
-    _serialize_master_look_field,  # noqa: F401
-    _serialize_mix_variant_fields,  # noqa: F401
     _validate_safe_matrix_name,
     deserialize_render_matrix_sidecar,
     inspect_render_matrix_view,

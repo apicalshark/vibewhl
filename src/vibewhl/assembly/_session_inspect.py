@@ -15,7 +15,6 @@ from vibewhl.assembly._session_models import (
 )
 from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.midi_fx_rack import MidiFXRack
-from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import _PARAM_ALIASES, FXChain
 from vibewhl.fx.modular import _is_chain_like_param
 
