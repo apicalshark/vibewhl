@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import math
 import warnings
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -18,7 +19,12 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-from vibewhl.core.errors import VibewhlDeprecationWarning
+from vibewhl.core.errors import (
+    LookupValidationError,
+    ParameterValidationError,
+    TypeValidationError,
+    VibewhlDeprecationWarning,
+)
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.timeline import CCEvent, NoteEvent, NoteExpression, PitchBendEvent
 
@@ -216,12 +222,17 @@ class MidiFXStageSpec(BaseModel):
     def _validate_stage_and_params(self) -> MidiFXStageSpec:
         if self.type not in ALLOWED_MIDI_FX_STAGES:
             valid = ", ".join(sorted(ALLOWED_MIDI_FX_STAGES))
-            raise ValueError(
-                f"Unknown or disallowed MidiFXChain stage '{self.type}'. Supported stages: {valid}"
+            raise LookupValidationError(
+                f"Unknown or disallowed MidiFXChain stage '{self.type}'. Supported stages: {valid}",
+                key=self.type,
+                valid_values=sorted(ALLOWED_MIDI_FX_STAGES),
+                hint=f"Use a supported MidiFXChain stage: {valid}.",
             )
         if not _is_json_safe(self.params):
-            raise ValueError(
-                f"Non-JSON-safe parameters for MidiFXChain stage '{self.type}'."
+            raise ParameterValidationError(
+                f"Non-JSON-safe parameters for MidiFXChain stage '{self.type}'.",
+                parameter="params",
+                hint="Ensure all parameter values are JSON-serializable finite scalars, lists, or dicts.",
             )
         from vibewhl.core._hooks import get_midi_fx_factory
 
@@ -237,8 +248,11 @@ class MidiFXStageSpec(BaseModel):
         try:
             method(**kwargs)
         except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"Invalid parameters for MidiFXChain stage '{self.type}': {exc}"
+            raise ParameterValidationError(
+                f"Invalid parameters for MidiFXChain stage '{self.type}': {exc}",
+                parameter="params",
+                value=self.params,
+                hint=f"Check parameter names and ranges for MidiFXChain.{self.type}().",
             ) from exc
         return self
 
@@ -257,11 +271,19 @@ class MacroBindingSpec(BaseModel):
     @model_validator(mode="after")
     def _validate_macro(self) -> MacroBindingSpec:
         if self.macro not in MACRO_NAMES:
-            raise ValueError(
-                f"Unknown macro slot '{self.macro}'. Expected one of: {', '.join(MACRO_NAMES)}"
+            raise LookupValidationError(
+                f"Unknown macro slot '{self.macro}'. Expected one of: {', '.join(MACRO_NAMES)}",
+                key=self.macro,
+                valid_values=list(MACRO_NAMES),
+                hint=f"Choose a macro slot from: {', '.join(MACRO_NAMES)}.",
             )
         if not self.target.strip():
-            raise ValueError("MacroBindingSpec.target must be non-empty")
+            raise ParameterValidationError(
+                "MacroBindingSpec.target must be non-empty",
+                parameter="target",
+                value=self.target,
+                hint="Provide a non-empty parameter target path.",
+            )
         return self
 
 
@@ -292,14 +314,25 @@ class RackLayerSpec(BaseModel):
         for field_name in ("key_range", "velocity_range", "selector_range"):
             lo, hi = getattr(self, field_name)
             if not (0 <= lo <= hi <= 127):
-                raise ValueError(
-                    f"RackLayerSpec.{field_name} must satisfy 0 <= low <= high <= 127, got ({lo}, {hi})"
+                raise ParameterValidationError(
+                    f"RackLayerSpec.{field_name} must satisfy 0 <= low <= high <= 127, got ({lo}, {hi})",
+                    parameter=field_name,
+                    value=(lo, hi),
+                    valid_range="0 <= low <= high <= 127",
                 )
         for field_name in ("key_fade", "velocity_fade", "selector_fade"):
             lo_f, hi_f = getattr(self, field_name)
-            if lo_f < 0.0 or hi_f < 0.0:
-                raise ValueError(
-                    f"RackLayerSpec.{field_name} values must be >= 0.0, got ({lo_f}, {hi_f})"
+            if (
+                not math.isfinite(lo_f)
+                or not math.isfinite(hi_f)
+                or lo_f < 0.0
+                or hi_f < 0.0
+            ):
+                raise ParameterValidationError(
+                    f"RackLayerSpec.{field_name} values must be finite and >= 0.0, got ({lo_f}, {hi_f})",
+                    parameter=field_name,
+                    value=(lo_f, hi_f),
+                    valid_range=">= 0.0 (finite)",
                 )
         return self
 
@@ -430,9 +463,12 @@ def _serialize_midi_fx_value(value: Any, stage_name: str, key: str) -> Any:
         return f"{value.tonic} {value.mode}"
     if hasattr(value, "root") and hasattr(value, "mode"):
         return f"{value.root} {value.mode}"
-    raise ValueError(
+    raise ParameterValidationError(
         f"Cannot serialize parameter '{key}' of MidiFXChain stage '{stage_name}' "
-        f"(unsupported type {type(value).__name__}) to JSON preset."
+        f"(unsupported type {type(value).__name__}) to JSON preset.",
+        parameter=key,
+        value=value,
+        hint="Use JSON-serializable primitives, lists, dicts, or Key objects.",
     )
 
 
@@ -445,9 +481,12 @@ def _midi_fx_chain_to_specs(chain: MidiFXChain) -> list[MidiFXStageSpec]:
             or not stage_type
             or stage_type not in ALLOWED_MIDI_FX_STAGES
         ):
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Cannot serialize custom or unregistered MidiFXChain stage '{stage.name}' to Preset. "
-                "Use built-in declarative MidiFXChain stage methods."
+                "Use built-in declarative MidiFXChain stage methods.",
+                parameter="stage",
+                value=stage.name,
+                hint="Replace custom Python callbacks with built-in MidiFXChain stage methods.",
             )
         serialized_params = {
             k: _serialize_midi_fx_value(v, stage_type, k)
@@ -482,13 +521,16 @@ def _build_midi_fx_chain_from_specs(
             or stage_type not in ALLOWED_MIDI_FX_STAGES
         ):
             valid = ", ".join(sorted(ALLOWED_MIDI_FX_STAGES))
-            raise ValueError(
+            raise LookupValidationError(
                 f"Unknown or disallowed MidiFXChain stage '{stage_type}' in preset '{preset_name}'. "
-                f"Supported stages: {valid}"
+                f"Supported stages: {valid}",
+                key=stage_type,
+                valid_values=sorted(ALLOWED_MIDI_FX_STAGES),
             )
         if not _is_json_safe(stage.params):
-            raise ValueError(
-                f"Non-JSON-safe parameters for MidiFXChain stage '{stage_type}' in preset '{preset_name}'."
+            raise ParameterValidationError(
+                f"Non-JSON-safe parameters for MidiFXChain stage '{stage_type}' in preset '{preset_name}'.",
+                parameter="params",
             )
         method = getattr(chain, stage_type)
         sig = inspect.signature(method)
@@ -501,9 +543,11 @@ def _build_midi_fx_chain_from_specs(
         try:
             method(**kwargs)
         except (TypeError, ValueError) as exc:
-            raise ValueError(
+            raise ParameterValidationError(
                 f"Invalid parameters for MidiFXChain stage '{stage_type}' "
-                f"in preset '{preset_name}': {exc}"
+                f"in preset '{preset_name}': {exc}",
+                parameter="params",
+                value=stage.params,
             ) from exc
     return chain
 
@@ -571,8 +615,12 @@ def preset_from_instrument(
     """Serialize any playable vibewhl instrument into a lossless JSON-serializable `Preset`."""
     to_preset_fn = getattr(instrument, "to_preset", None)
     if not callable(to_preset_fn):
-        raise TypeError(
-            f"Instrument {type(instrument).__name__} does not implement to_preset()"
+        raise TypeValidationError(
+            f"Instrument {type(instrument).__name__} does not implement to_preset()",
+            parameter="instrument",
+            expected_type="instrument with to_preset()",
+            actual_type=type(instrument).__name__,
+            hint="Pass a playable vibewhl instrument that implements to_preset().",
         )
     return to_preset_fn(name=name, tags=tags)
 

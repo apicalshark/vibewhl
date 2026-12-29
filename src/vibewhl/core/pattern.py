@@ -561,8 +561,25 @@ class Pattern:
                     continue
                 if isinstance(res, NoteEvent):
                     out.append(res.model_copy(deep=True))
+                elif isinstance(res, Sequence) and not isinstance(res, (str, bytes)):
+                    for idx, e in enumerate(res):
+                        if not isinstance(e, NoteEvent):
+                            raise TypeValidationError(
+                                f"transform() callback sequence element [{idx}] must be NoteEvent, "
+                                f"got {type(e).__name__}",
+                                parameter="fn",
+                                expected_type="NoteEvent | Sequence[NoteEvent] | None",
+                                actual_type=type(e).__name__,
+                            )
+                        out.append(e.model_copy(deep=True))
                 else:
-                    out.extend(e.model_copy(deep=True) for e in res)
+                    raise TypeValidationError(
+                        f"transform() callback must return NoteEvent, Sequence[NoteEvent], or None, "
+                        f"got {type(res).__name__}",
+                        parameter="fn",
+                        expected_type="NoteEvent | Sequence[NoteEvent] | None",
+                        actual_type=type(res).__name__,
+                    )
             return out
 
         return self._spawn(

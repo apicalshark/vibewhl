@@ -19,10 +19,17 @@ from vibewhl.core.analysis import (
     compare_to_reference,
 )
 from vibewhl.core.buffer import AudioBuffer
-from vibewhl.core.delivery import ComplianceReport, DeliveryPreset, validate_delivery
+from vibewhl.core.delivery import (
+    ComplianceReport,
+    DeliveryPreset,
+    resolve_delivery_preset,
+    validate_delivery,
+)
 from vibewhl.core.errors import (
+    LookupValidationError,
     ParameterValidationError,
     TypeValidationError,
+    VibewhlError,
     validate_finite_float,
 )
 from vibewhl.core.validation import ValidationReport
@@ -185,13 +192,84 @@ def run_session_preflight(
             "Provide either 'genre' or 'reference', not both.",
             parameter="genre",
         )
+    if stem_buffers is not None:
+        if not isinstance(stem_buffers, Mapping):
+            raise TypeValidationError(
+                f"stem_buffers must be a mapping of stem name -> AudioBuffer, got {type(stem_buffers).__name__}",
+                parameter="stem_buffers",
+                expected_type="Mapping[str, AudioBuffer] | None",
+                actual_type=type(stem_buffers).__name__,
+            )
+        for s_key, s_buf in stem_buffers.items():
+            if not isinstance(s_key, str) or not s_key.strip():
+                raise ParameterValidationError(
+                    f"stem_buffers keys must be non-empty strings, got {s_key!r}",
+                    parameter="stem_buffers",
+                    value=s_key,
+                )
+            if not isinstance(s_buf, AudioBuffer):
+                raise TypeValidationError(
+                    f"stem_buffers[{s_key!r}] must be an AudioBuffer, got {type(s_buf).__name__}",
+                    parameter=f"stem_buffers[{s_key!r}]",
+                    expected_type="AudioBuffer",
+                    actual_type=type(s_buf).__name__,
+                )
+    if genre is not None:
+        if not isinstance(genre, str) or not genre.strip():
+            raise TypeValidationError(
+                f"genre must be a non-empty string or None, got {genre!r}",
+                parameter="genre",
+                expected_type="str | None",
+                actual_type=type(genre).__name__,
+            )
+        from vibewhl.core._hooks import get_genre_palette_resolver
+
+        try:
+            get_genre_palette_resolver()(genre)
+        except VibewhlError:
+            raise
+        except KeyError as exc:
+            raise LookupValidationError(
+                f"Unknown genre palette {genre!r}: {exc}",
+                key=genre,
+            ) from exc
+        except ValueError as exc:
+            raise ParameterValidationError(
+                f"Invalid genre palette {genre!r}: {exc}",
+                parameter="genre",
+                value=genre,
+            ) from exc
+    resolved_delivery_preset: DeliveryPreset | None = None
+    if delivery_preset is not None:
+        if not isinstance(delivery_preset, (str, DeliveryPreset)):
+            raise TypeValidationError(
+                f"delivery_preset must be a preset name (str), DeliveryPreset, or None, got {type(delivery_preset).__name__}",
+                parameter="delivery_preset",
+                expected_type="str | DeliveryPreset | None",
+                actual_type=type(delivery_preset).__name__,
+            )
+        try:
+            resolved_delivery_preset = resolve_delivery_preset(delivery_preset)
+        except VibewhlError:
+            raise
+        except KeyError as exc:
+            raise LookupValidationError(
+                f"Unknown delivery preset {delivery_preset!r}: {exc}",
+                key=delivery_preset,
+            ) from exc
+        except ValueError as exc:
+            raise ParameterValidationError(
+                f"Invalid delivery preset {delivery_preset!r}: {exc}",
+                parameter="delivery_preset",
+                value=delivery_preset,
+            ) from exc
 
     checks: list[PreflightCheckItem] = []
     warnings_list: list[str] = []
     errors_list: list[str] = []
 
     # 1. Session hygiene & structural validation
-    val_report = session.validate(delivery_preset=delivery_preset)
+    val_report = session.validate(delivery_preset=resolved_delivery_preset)
     if val_report.errors:
         hyg_status: PreflightStatus = "fail"
         hyg_msg = f"{len(val_report.errors)} validation error(s), {len(val_report.warnings)} warning(s)."
@@ -343,8 +421,8 @@ def run_session_preflight(
 
     # 5. Delivery compliance check
     compliance: ComplianceReport | None = None
-    if audio_report is not None and delivery_preset is not None:
-        compliance = validate_delivery(audio_report, delivery_preset)
+    if audio_report is not None and resolved_delivery_preset is not None:
+        compliance = validate_delivery(audio_report, resolved_delivery_preset)
         if not compliance.passed:
             dl_status: PreflightStatus = "fail"
             failed_names = [c.metric for c in compliance.checks if not c.passed]
@@ -389,11 +467,20 @@ def validate_session_hygiene_helper(session: Any, report: Any) -> None:
     take_lane_names = (
         set(take_lanes.keys()) if isinstance(take_lanes, Mapping) else set()
     )
+    clips_by_track = getattr(playlist, "clips_by_track", None)
+    merged_clips_fn = getattr(session, "_merged_track_clips", None)
 
     # 1. Unused / empty tracks
     for t_name, track in session.tracks.items():
         has_audio = getattr(track, "audio", None) is not None
         has_clips = bool(getattr(track, "clips", None))
+        if not has_clips and callable(merged_clips_fn):
+            try:
+                has_clips = bool(merged_clips_fn(track))
+            except (AttributeError, TypeError, ValueError):
+                has_clips = False
+        if not has_clips and isinstance(clips_by_track, Mapping):
+            has_clips = bool(clips_by_track.get(t_name))
         has_freeze = getattr(track, "freeze_state", None) is not None
         has_take_lane = t_name in take_lane_names
         if not (has_audio or has_clips or has_freeze or has_take_lane):

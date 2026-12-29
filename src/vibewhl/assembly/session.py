@@ -275,6 +275,8 @@ class Session(
         default_usage: str = "BI",
         csv_path: str | Path | None = None,
         json_path: str | Path | None = None,
+        overwrite: bool = False,
+        dry_run: bool = False,
     ) -> Any:
         """Build (and optionally write RapidCue CSV / JSON) a PRO music cue sheet for this Session."""
         from vibewhl.core.pro_cue_sheet import build_pro_cue_sheet_from_session
@@ -290,9 +292,9 @@ class Session(
             default_usage=default_usage,
         )
         if csv_path is not None:
-            sheet.to_rapidcue_csv(csv_path)
+            sheet.to_rapidcue_csv(csv_path, overwrite=overwrite, dry_run=dry_run)
         if json_path is not None:
-            sheet.to_json(json_path)
+            sheet.to_json(json_path, overwrite=overwrite, dry_run=dry_run)
         return sheet
 
     def add_mix_variant(self, variant: MixVariant) -> MixVariant:

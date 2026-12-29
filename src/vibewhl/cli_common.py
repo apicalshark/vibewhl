@@ -16,6 +16,7 @@ from vibewhl.core.errors import AssetNotFoundError
 
 __all__ = [
     "CompactOption",
+    "DryRunOption",
     "ForceOutputOption",
     "ForceScaffoldOption",
     "JsonOutOption",
@@ -24,6 +25,14 @@ __all__ = [
     "finalize_import_outputs",
     "load_session_for_cli",
     "require_source_exists",
+]
+
+DryRunOption = Annotated[
+    bool,
+    typer.Option(
+        "--dry-run",
+        help="Validate inputs and preview the planned action without writing files.",
+    ),
 ]
 
 JsonOutOption = Annotated[

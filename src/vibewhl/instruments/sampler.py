@@ -234,14 +234,50 @@ def _detect_pitch_yin(
     if mono.size < frame_length:
         mono = np.pad(mono, (0, frame_length - mono.size))
     hop_length = max(64, frame_length // 4)
-    f0 = librosa.yin(
-        mono,
-        fmin=float(fmin_hz),
-        fmax=float(fmax_hz),
-        sr=int(buf.sample_rate),
-        frame_length=frame_length,
-        hop_length=hop_length,
-    )
+    if (
+        isinstance(fmin_hz, bool)
+        or not isinstance(fmin_hz, (int, float))
+        or not math.isfinite(float(fmin_hz))
+        or float(fmin_hz) <= 0.0
+    ):
+        from vibewhl.core.errors import ParameterValidationError
+
+        raise ParameterValidationError(
+            f"fmin_hz must be finite and > 0, got {fmin_hz!r}",
+            parameter="fmin_hz",
+            value=fmin_hz,
+        )
+    if (
+        isinstance(fmax_hz, bool)
+        or not isinstance(fmax_hz, (int, float))
+        or not math.isfinite(float(fmax_hz))
+        or float(fmax_hz) <= float(fmin_hz)
+    ):
+        from vibewhl.core.errors import ParameterValidationError
+
+        raise ParameterValidationError(
+            f"fmax_hz must be finite and > fmin_hz ({fmin_hz}), got {fmax_hz!r}",
+            parameter="fmax_hz",
+            value=fmax_hz,
+        )
+    try:
+        f0 = librosa.yin(
+            mono,
+            fmin=float(fmin_hz),
+            fmax=float(fmax_hz),
+            sr=int(buf.sample_rate),
+            frame_length=frame_length,
+            hop_length=hop_length,
+        )
+    except Exception as exc:
+        from vibewhl.core.errors import DSPExecutionError, VibewhlError
+
+        if isinstance(exc, VibewhlError):
+            raise
+        raise DSPExecutionError(
+            f"Pitch estimation via librosa.yin failed: {exc}",
+            hint="Verify fmin_hz < fmax_hz < sample_rate/2 and that audio is valid float32 PCM.",
+        ) from exc
     valid = f0[
         np.isfinite(f0) & (f0 > float(fmin_hz) * 1.02) & (f0 < float(fmax_hz) * 0.98)
     ]
@@ -1060,8 +1096,11 @@ class SampleInstrument(ExpressiveInstrumentMixin):
         from vibewhl.core.presets import Preset
 
         if self.source is None:
-            raise ValueError(
-                "Cannot serialize SampleInstrument constructed from an in-memory AudioBuffer without a source path/ID."
+            from vibewhl.core.errors import ParameterValidationError
+
+            raise ParameterValidationError(
+                "Cannot serialize SampleInstrument constructed from an in-memory AudioBuffer without a source path/ID.",
+                parameter="source",
             )
         params: dict[str, Any] = {
             "root_note": self.root_note,
@@ -1483,8 +1522,12 @@ class SampleZone:
         self.hi_vel_xfade = max(0, int(self.hi_vel_xfade))
         self.trigger_mode = str(self.trigger_mode).strip().lower()
         if self.trigger_mode not in ("attack", "release"):
-            raise ValueError(
-                f"SampleZone.trigger_mode must be 'attack' or 'release', got {self.trigger_mode!r}"
+            from vibewhl.core.errors import ParameterValidationError
+
+            raise ParameterValidationError(
+                f"SampleZone.trigger_mode must be 'attack' or 'release', got {self.trigger_mode!r}",
+                parameter="trigger_mode",
+                value=self.trigger_mode,
             )
         wm = str(self.warp_mode).strip().lower()
         self.warp_mode = "repitch" if wm == "repitch" else validate_warp_mode(wm)
@@ -1778,9 +1821,12 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
         for idx, z in enumerate(self.zones):
             source_ref = str(z.source) if isinstance(z.source, (str, Path)) else None
             if source_ref is None:
-                raise ValueError(
+                from vibewhl.core.errors import ParameterValidationError
+
+                raise ParameterValidationError(
                     f"Cannot serialize MultiZoneSampler zone {idx} constructed from an in-memory "
-                    "AudioBuffer without a source path/ID."
+                    "AudioBuffer without a source path/ID.",
+                    parameter=f"zones[{idx}].source",
                 )
             z_dict: dict[str, Any] = {
                 "source": source_ref,
@@ -1880,9 +1926,13 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
         allowed_root: str | Path | None = None,
     ) -> MultiZoneSampler:
         """Reconstruct a ``MultiZoneSampler`` from a ``Preset`` preserving all zones and settings."""
+        from vibewhl.core.errors import ParameterValidationError, TypeValidationError
+
         if preset.kind != "multi_zone_sampler":
-            raise ValueError(
-                f"MultiZoneSampler.from_preset() requires kind='multi_zone_sampler', got '{preset.kind}'."
+            raise ParameterValidationError(
+                f"MultiZoneSampler.from_preset() requires kind='multi_zone_sampler', got '{preset.kind}'.",
+                parameter="preset.kind",
+                value=preset.kind,
             )
         from vibewhl.instruments._preset_validation import (
             _validate_preset_paths,
@@ -1897,14 +1947,20 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
         raw = dict(preset.params)
         zones_raw = raw.pop("zones", [])
         if not isinstance(zones_raw, list):
-            raise TypeError(
-                f"MultiZoneSampler preset '{preset.name}' field 'zones' must be a list."
+            raise TypeValidationError(
+                f"MultiZoneSampler preset '{preset.name}' field 'zones' must be a list.",
+                parameter="zones",
+                expected_type="list",
+                actual_type=type(zones_raw).__name__,
             )
         zones: list[SampleZone] = []
         for idx, item in enumerate(zones_raw):
             if not isinstance(item, Mapping):
-                raise TypeError(
-                    f"MultiZoneSampler preset '{preset.name}' zone {idx} must be a mapping."
+                raise TypeValidationError(
+                    f"MultiZoneSampler preset '{preset.name}' zone {idx} must be a mapping.",
+                    parameter=f"zones[{idx}]",
+                    expected_type="Mapping",
+                    actual_type=type(item).__name__,
                 )
             zone_kwargs = dict(item)
             src = zone_kwargs.get("source")
@@ -2562,13 +2618,50 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
         ``detect_velocity_layers=True``, they are ordered by RMS loudness and
         partitioned into contiguous non-overlapping velocity layers across ``0..127``.
         """
-        from vibewhl.core.errors import ParameterValidationError
+        from vibewhl.core.errors import (
+            ParameterValidationError,
+            TypeValidationError,
+            VibewhlError,
+        )
 
+        if isinstance(sources, (str, bytes, Path)) or not isinstance(sources, Sequence):
+            raise TypeValidationError(
+                f"MultiZoneSampler.auto_map() requires a sequence of audio sources, got {type(sources).__name__}.",
+                parameter="sources",
+                expected_type="Sequence[str | Path | AudioBuffer]",
+                actual_type=type(sources).__name__,
+            )
         if not sources:
             raise ParameterValidationError(
                 "MultiZoneSampler.auto_map() requires at least one audio source.",
                 parameter="sources",
                 value=sources,
+            )
+        for flag_name, flag_val in (
+            ("parse_filename", parse_filename),
+            ("detect_velocity_layers", detect_velocity_layers),
+            ("use_smpl_loops", use_smpl_loops),
+        ):
+            if not isinstance(flag_val, bool):
+                raise TypeValidationError(
+                    f"{flag_name} must be a bool, got {type(flag_val).__name__}.",
+                    parameter=flag_name,
+                    expected_type="bool",
+                    actual_type=type(flag_val).__name__,
+                )
+        if isinstance(lokey, bool) or not isinstance(lokey, int):
+            raise TypeValidationError(
+                f"lokey must be an integer, got {type(lokey).__name__}.",
+                parameter="lokey",
+                expected_type="int",
+                actual_type=type(lokey).__name__,
+            )
+        if isinstance(hikey, bool) or not isinstance(hikey, int):
+            raise TypeValidationError(
+                f"hikey must be an integer, got {type(hikey).__name__}.",
+                parameter="hikey",
+                expected_type="int",
+                actual_type=type(hikey).__name__,
             )
         lo_k = int(lokey)
         hi_k = int(hikey)
@@ -2583,9 +2676,32 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
         analyzed: list[
             tuple[int, float, str | Path | AudioBuffer, tuple[int, int] | None]
         ] = []
-        for src in sources:
-            path = _resolve_audio_path_if_exists(src)
-            buf = _resolve_audio_source(src)
+        for idx, src in enumerate(sources):
+            if not isinstance(src, (str, Path, AudioBuffer)):
+                raise TypeValidationError(
+                    f"sources[{idx}] must be a path, sample ID string, or AudioBuffer, got {type(src).__name__}.",
+                    parameter=f"sources[{idx}]",
+                    expected_type="str | Path | AudioBuffer",
+                    actual_type=type(src).__name__,
+                )
+            try:
+                path = _resolve_audio_path_if_exists(src)
+                buf = _resolve_audio_source(src)
+            except VibewhlError:
+                raise
+            except (TypeError, AttributeError) as exc:
+                raise TypeValidationError(
+                    f"Invalid audio source at sources[{idx}]: {exc}",
+                    parameter=f"sources[{idx}]",
+                    expected_type="str | Path | AudioBuffer",
+                    actual_type=type(src).__name__,
+                ) from exc
+            except ValueError as exc:
+                raise ParameterValidationError(
+                    f"Invalid audio source at sources[{idx}]: {exc}",
+                    parameter=f"sources[{idx}]",
+                    value=src,
+                ) from exc
             root_note, loop_pts = _detect_sample_pitch(
                 buf,
                 path,
@@ -2729,7 +2845,24 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
         **kwargs: Any,
     ) -> MultiZoneSampler:
         """Segment a single multi-note recording into isolated samples and auto-map them."""
-        from vibewhl.core.errors import ParameterValidationError
+        from vibewhl.core.errors import (
+            ParameterValidationError,
+            TypeValidationError,
+            validate_finite_float,
+        )
+
+        if not isinstance(trim_silence, bool):
+            raise TypeValidationError(
+                f"trim_silence must be a bool, got {type(trim_silence).__name__}",
+                parameter="trim_silence",
+                expected_type="bool",
+                actual_type=type(trim_silence).__name__,
+            )
+        thresh_db_val = validate_finite_float("threshold_db", threshold_db)
+        min_note_val = validate_finite_float(
+            "min_note_sec", min_note_sec, strictly_positive=True
+        )
+        min_gap_val = validate_finite_float("min_gap_ms", min_gap_ms, min_value=0.0)
 
         buf = _resolve_audio_source(source)
         sr = int(buf.sample_rate)
@@ -2738,7 +2871,7 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                 "MultiZoneSampler.from_recording() received an empty audio buffer.",
                 parameter="source",
             )
-        thresh_lin = float(10.0 ** (float(threshold_db) / 20.0))
+        thresh_lin = float(10.0 ** (thresh_db_val / 20.0))
         win = max(16, round(0.01 * sr))  # 10 ms RMS window
         hop = max(8, win // 2)
         mono = 0.5 * (buf.data[0] + buf.data[1])
@@ -2750,8 +2883,8 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
             rms_env[i] = float(np.sqrt(np.mean(seg * seg)))
 
         active = rms_env >= thresh_lin
-        min_gap_frames = max(1, round((float(min_gap_ms) / 1000.0) * sr / hop))
-        min_note_samples = max(64, round(float(min_note_sec) * sr))
+        min_gap_frames = max(1, round((min_gap_val / 1000.0) * sr / hop))
+        min_note_samples = max(64, round(min_note_val * sr))
 
         # Close brief dips shorter than min_gap_frames
         closed = active.copy()
@@ -2910,8 +3043,16 @@ class BeatSlicer(ExpressiveInstrumentMixin):
         resolved_bpm: float | None = (
             float(source_bpm) if source_bpm is not None else None
         )
-        if resolved_bpm is not None and resolved_bpm <= 0.0:
-            raise ValueError(f"BeatSlicer.source_bpm must be > 0, got {source_bpm}")
+        if resolved_bpm is not None and (
+            not math.isfinite(resolved_bpm) or resolved_bpm <= 0.0
+        ):
+            from vibewhl.core.errors import ParameterValidationError
+
+            raise ParameterValidationError(
+                f"BeatSlicer.source_bpm must be finite and > 0, got {source_bpm}",
+                parameter="source_bpm",
+                value=source_bpm,
+            )
         if resolved_bpm is None and isinstance(source, (str, Path)):
             from vibewhl.instruments.sample_library import (
                 parse_bpm_from_name,
@@ -2985,8 +3126,11 @@ class BeatSlicer(ExpressiveInstrumentMixin):
         from vibewhl.core.presets import Preset
 
         if self.source is None:
-            raise ValueError(
-                "Cannot serialize BeatSlicer constructed from an in-memory AudioBuffer without a source path/ID."
+            from vibewhl.core.errors import ParameterValidationError
+
+            raise ParameterValidationError(
+                "Cannot serialize BeatSlicer constructed from an in-memory AudioBuffer without a source path/ID.",
+                parameter="source",
             )
         params: dict[str, Any] = {
             "base_note": self.base_note,

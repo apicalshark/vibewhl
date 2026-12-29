@@ -373,6 +373,15 @@ def apply_control_room_dsp(
     eff_mode = "mono" if (mono and channel_mode == "stereo") else channel_mode
     if eff_mode != "stereo":
         cur = apply_channel_mode(cur, eff_mode)
+    if not isinstance(gain_match, bool):
+        from vibewhl.core.errors import TypeValidationError
+
+        raise TypeValidationError(
+            f"gain_match must be a bool, got {type(gain_match).__name__}",
+            parameter="gain_match",
+            expected_type="bool",
+            actual_type=type(gain_match).__name__,
+        )
     if gain_match:
         from vibewhl.fx._gain_match import apply_gain_match
 

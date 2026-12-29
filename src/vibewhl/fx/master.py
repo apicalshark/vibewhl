@@ -1192,6 +1192,17 @@ class MasterPipeline:
     delivery_preset: str | DeliveryPreset | None = None
     gain_match: bool = False
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.gain_match, bool):
+            from vibewhl.core.errors import TypeValidationError
+
+            raise TypeValidationError(
+                f"gain_match must be a bool, got {type(self.gain_match).__name__}.",
+                parameter="gain_match",
+                expected_type="bool",
+                actual_type=type(self.gain_match).__name__,
+            )
+
     def _effective_targets(self) -> tuple[float, float, float]:
         t_lufs = float(self.target_lufs)
         c_dbtp = float(self.ceiling_dbtp)
@@ -1408,9 +1419,25 @@ class MasterPipeline:
                 measure_true_peak_dbtp(work, oversample=8, quality="VHQ")
             )
 
-        eff_gain_match = (
-            bool(self.gain_match) if gain_match is None else bool(gain_match)
-        )
+        if gain_match is not None and not isinstance(gain_match, bool):
+            from vibewhl.core.errors import TypeValidationError
+
+            raise TypeValidationError(
+                f"gain_match must be a bool or None, got {type(gain_match).__name__}.",
+                parameter="gain_match",
+                expected_type="bool | None",
+                actual_type=type(gain_match).__name__,
+            )
+        if not isinstance(self.gain_match, bool):
+            from vibewhl.core.errors import TypeValidationError
+
+            raise TypeValidationError(
+                f"gain_match must be a bool, got {type(self.gain_match).__name__}.",
+                parameter="gain_match",
+                expected_type="bool",
+                actual_type=type(self.gain_match).__name__,
+            )
+        eff_gain_match = self.gain_match if gain_match is None else gain_match
         if eff_gain_match:
             from vibewhl.fx._gain_match import apply_gain_match
 

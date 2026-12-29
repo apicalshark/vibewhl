@@ -192,11 +192,17 @@ def normalize_stereo_array(
         if arr.shape[1] == 1:
             mono = arr[:, 0]
             return np.vstack([mono, mono])
-        raise ValueError(
-            f"Expected mono or stereo 2-D audio array, got shape {arr.shape}"
+        raise ParameterValidationError(
+            f"Expected mono or stereo 2-D audio array, got shape {arr.shape}",
+            parameter="audio",
+            value=arr.shape,
+            hint="Pass a 1-D mono or 2-D stereo audio array of shape (2, N) or (N, 2).",
         )
-    raise ValueError(
-        f"Expected 1-D or 2-D audio array, got {arr.ndim}-D array with shape {arr.shape}"
+    raise ParameterValidationError(
+        f"Expected 1-D or 2-D audio array, got {arr.ndim}-D array with shape {arr.shape}",
+        parameter="audio",
+        value=arr.shape,
+        hint="Pass a 1-D mono or 2-D stereo audio array.",
     )
 
 
@@ -643,18 +649,31 @@ def time_stretch(
         mode = "complex"
 
     if mode not in VALID_WARP_MODES:
-        raise ValueError(f"mode must be one of {VALID_WARP_MODES}, got {mode!r}")
+        raise ParameterValidationError(
+            f"mode must be one of {VALID_WARP_MODES}, got {mode!r}",
+            parameter="mode",
+            value=mode,
+            hint=f"Choose a valid warp mode from: {', '.join(VALID_WARP_MODES)}.",
+        )
 
     if isinstance(rate, np.ndarray):
         rate_arr = np.asarray(rate, dtype=np.float64)
         if rate_arr.ndim != 1 or rate_arr.shape[0] != buf.num_samples:
-            raise ValueError(
-                f"rate array must be 1-D with length {buf.num_samples}, got shape {rate_arr.shape}"
+            raise ParameterValidationError(
+                f"rate array must be 1-D with length {buf.num_samples}, got shape {rate_arr.shape}",
+                parameter="rate",
+                value=rate_arr.shape,
+                hint="Provide a 1-D rate curve matching buf.num_samples.",
             )
         if buf.num_samples == 0:
             return AudioBuffer(buf.data.copy())
         if not np.all(np.isfinite(rate_arr)) or np.any(rate_arr <= 0.0):
-            raise ValueError("rate array values must be finite and > 0")
+            raise ParameterValidationError(
+                "rate array values must be finite and > 0",
+                parameter="rate",
+                valid_range="> 0 (finite)",
+                hint="Ensure every sample in the rate curve is finite and strictly positive.",
+            )
         if bool(np.all(np.abs(rate_arr - 1.0) < 1e-4)):
             return AudioBuffer(buf.data.copy())
         stretch_arg: float | np.ndarray = (
@@ -663,9 +682,22 @@ def time_stretch(
             else rate_arr
         )
     else:
+        if isinstance(rate, bool):
+            raise ParameterValidationError(
+                f"rate must be a finite number > 0, got bool {rate!r}",
+                parameter="rate",
+                value=rate,
+                valid_range="> 0 (finite)",
+            )
         scalar_rate = float(rate)
         if not math.isfinite(scalar_rate) or scalar_rate <= 0.0:
-            raise ValueError(f"rate must be > 0, got {rate}")
+            raise ParameterValidationError(
+                f"rate must be > 0, got {rate}",
+                parameter="rate",
+                value=rate,
+                valid_range="> 0 (finite)",
+                hint="Pass a finite positive stretch rate (e.g., 0.5 for half-speed, 2.0 for double-speed).",
+            )
         if buf.num_samples == 0 or abs(scalar_rate - 1.0) < 1e-4:
             return AudioBuffer(buf.data.copy())
         stretch_arg = scalar_rate
@@ -706,13 +738,19 @@ _DEFAULT_MAX_PAD_SAMPLES: int = 1024
 def validate_oversample(oversample: int) -> int:
     """Validate that `oversample` is one of the supported integer factors (1, 2, 4, 8)."""
     if type(oversample) is bool or not np.issubdtype(type(oversample), np.integer):
-        raise ValueError(
-            f"oversample must be one of {VALID_OVERSAMPLE_FACTORS}, got {oversample!r}"
+        raise ParameterValidationError(
+            f"oversample must be one of {VALID_OVERSAMPLE_FACTORS}, got {oversample!r}",
+            parameter="oversample",
+            value=oversample,
+            hint=f"Pass one of the supported integer oversample factors: {VALID_OVERSAMPLE_FACTORS}.",
         )
     factor = int(oversample)
     if factor not in VALID_OVERSAMPLE_FACTORS:
-        raise ValueError(
-            f"oversample must be one of {VALID_OVERSAMPLE_FACTORS}, got {oversample!r}"
+        raise ParameterValidationError(
+            f"oversample must be one of {VALID_OVERSAMPLE_FACTORS}, got {oversample!r}",
+            parameter="oversample",
+            value=oversample,
+            hint=f"Pass one of the supported integer oversample factors: {VALID_OVERSAMPLE_FACTORS}.",
         )
     return factor
 
@@ -768,7 +806,12 @@ def oversampled_process(
     factor = validate_oversample(oversample)
     arr = np.asarray(x, dtype=np.float32)
     if arr.ndim != 2:
-        raise ValueError(f"Expected 2D (channels, frames) array, got shape {arr.shape}")
+        raise ParameterValidationError(
+            f"Expected 2D (channels, frames) array, got shape {arr.shape}",
+            parameter="x",
+            value=arr.shape,
+            hint="Pass a 2-D audio array of shape (channels, frames).",
+        )
     channels, n = arr.shape
     if arr.size == 0:
         return np.empty_like(arr, dtype=np.float32)

@@ -7,6 +7,7 @@ import math
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ from vibewhl.core.errors import (
     AssetNotFoundError,
     DSPExecutionError,
     ParameterValidationError,
+    TypeValidationError,
     validate_finite_float,
 )
 from vibewhl.core.export import ExportConfig, ExportFormat, export_buffer
@@ -42,6 +44,57 @@ def _require_binary(name: str) -> str:
             hint=f"Install ffmpeg/ffprobe and ensure '{name}' is available on PATH.",
         )
     return exe
+
+
+def _validate_ffmpeg_token(name: str, value: Any) -> str:
+    """Validate a string option passed to FFmpeg against leading-dash flag injection."""
+    if not isinstance(value, str):
+        raise TypeValidationError(
+            f"{name} must be a string, got {type(value).__name__}",
+            parameter=name,
+            expected_type="str",
+            actual_type=type(value).__name__,
+        )
+    token = value.strip()
+    if not token:
+        raise ParameterValidationError(
+            f"{name} must be a non-empty string.",
+            parameter=name,
+            value=value,
+        )
+    if token.startswith("-"):
+        raise ParameterValidationError(
+            f"{name} must not start with '-' (flag injection rejected): {value!r}",
+            parameter=name,
+            value=value,
+            hint=f"Pass a plain value for {name} without a leading '-'.",
+        )
+    if any(ord(ch) < 32 or ch == "\x7f" for ch in token):
+        raise ParameterValidationError(
+            f"{name} contains disallowed control characters: {value!r}",
+            parameter=name,
+            value=value,
+        )
+    return token
+
+
+def _parse_finite_nonneg_float(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) and val >= 0.0 else None
+
+
+def _parse_optional_int(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
 
 
 def _parse_fps(rate_str: str | None) -> float | None:
@@ -163,16 +216,46 @@ def parse_ffprobe_metadata(
     video_path: str | Path, payload: dict[str, Any]
 ) -> VideoMetadata:
     """Parse raw ``ffprobe -show_format -show_streams`` JSON into :class:`VideoMetadata`."""
-    fmt = payload.get("format") or {}
-    streams = payload.get("streams") or []
-    fmt_tags = fmt.get("tags") or {}
-    timecode: str | None = fmt_tags.get("timecode")
+    if not isinstance(payload, Mapping):
+        raise TypeValidationError(
+            f"ffprobe payload must be a JSON object/mapping, got {type(payload).__name__}",
+            parameter="payload",
+            expected_type="Mapping[str, Any]",
+            actual_type=type(payload).__name__,
+            hint="Pass the decoded dict returned by ffprobe -print_format json.",
+        )
+    fmt_raw = payload.get("format")
+    if fmt_raw is not None and not isinstance(fmt_raw, Mapping):
+        raise ParameterValidationError(
+            f"Malformed ffprobe payload: 'format' must be a mapping, got {type(fmt_raw).__name__}",
+            parameter="payload.format",
+            value=fmt_raw,
+        )
+    fmt: Mapping[str, Any] = fmt_raw or {}
 
-    dur_raw = fmt.get("duration")
-    try:
-        duration_sec = float(dur_raw) if dur_raw is not None else None
-    except (TypeError, ValueError):
-        duration_sec = None
+    streams_raw = payload.get("streams")
+    if streams_raw is not None and not isinstance(streams_raw, list):
+        raise ParameterValidationError(
+            f"Malformed ffprobe payload: 'streams' must be a list, got {type(streams_raw).__name__}",
+            parameter="payload.streams",
+            value=streams_raw,
+        )
+    streams: list[Any] = streams_raw or []
+
+    fmt_tags_raw = fmt.get("tags")
+    if fmt_tags_raw is not None and not isinstance(fmt_tags_raw, Mapping):
+        raise ParameterValidationError(
+            f"Malformed ffprobe payload: 'format.tags' must be a mapping, got {type(fmt_tags_raw).__name__}",
+            parameter="payload.format.tags",
+            value=fmt_tags_raw,
+        )
+    fmt_tags: Mapping[str, Any] = fmt_tags_raw or {}
+    tc_raw = fmt_tags.get("timecode")
+    timecode: str | None = (
+        str(tc_raw) if tc_raw is not None and str(tc_raw).strip() else None
+    )
+
+    duration_sec = _parse_finite_nonneg_float(fmt.get("duration"))
 
     width: int | None = None
     height: int | None = None
@@ -181,36 +264,32 @@ def parse_ffprobe_metadata(
     audio_streams: list[AudioStreamInfo] = []
 
     for st in streams:
-        if not isinstance(st, dict):
+        if not isinstance(st, Mapping):
             continue
         ctype = st.get("codec_type")
-        tags = st.get("tags") or {}
-        if timecode is None and isinstance(tags, dict) and tags.get("timecode"):
+        tags_raw = st.get("tags")
+        tags: Mapping[str, Any] = tags_raw if isinstance(tags_raw, Mapping) else {}
+        if timecode is None and tags.get("timecode"):
             timecode = str(tags["timecode"])
         if ctype == "video" and video_codec is None:
             video_codec = str(st.get("codec_name") or "") or None
-            width = int(st["width"]) if st.get("width") is not None else None
-            height = int(st["height"]) if st.get("height") is not None else None
-            fps = _parse_fps(st.get("avg_frame_rate") or st.get("r_frame_rate"))
+            width = _parse_optional_int(st.get("width"))
+            height = _parse_optional_int(st.get("height"))
+            rate_raw = st.get("avg_frame_rate") or st.get("r_frame_rate")
+            fps = _parse_fps(str(rate_raw) if rate_raw is not None else None)
         elif ctype == "audio":
-            sr_raw = st.get("sample_rate")
-            try:
-                sr_val = int(sr_raw) if sr_raw is not None else None
-            except (TypeError, ValueError):
-                sr_val = None
-            ch_raw = st.get("channels")
-            try:
-                ch_val = int(ch_raw) if ch_raw is not None else None
-            except (TypeError, ValueError):
-                ch_val = None
+            sr_val = _parse_optional_int(st.get("sample_rate"))
+            ch_val = _parse_optional_int(st.get("channels"))
             sdur_raw = st.get("duration")
-            try:
-                sdur_val = float(sdur_raw) if sdur_raw is not None else duration_sec
-            except (TypeError, ValueError):
-                sdur_val = duration_sec
+            sdur_val = (
+                _parse_finite_nonneg_float(sdur_raw)
+                if sdur_raw is not None
+                else duration_sec
+            )
+            idx_val = _parse_optional_int(st.get("index"))
             audio_streams.append(
                 AudioStreamInfo(
-                    index=int(st.get("index", len(audio_streams))),
+                    index=idx_val if idx_val is not None else len(audio_streams),
                     stream_order=len(audio_streams),
                     codec_name=str(st.get("codec_name") or "unknown"),
                     sample_rate=sr_val,
@@ -290,10 +369,23 @@ def build_extract_audio_command(
             f"audio_stream_index must be an integer >= 0, got {audio_stream_index!r}",
             parameter="audio_stream_index",
         )
-    if sample_rate <= 0:
+    if (
+        isinstance(sample_rate, bool)
+        or not isinstance(sample_rate, int)
+        or sample_rate <= 0
+    ):
         raise ParameterValidationError(
-            f"sample_rate must be > 0, got {sample_rate}",
+            f"sample_rate must be a positive integer, got {sample_rate!r}",
             parameter="sample_rate",
+            value=sample_rate,
+            valid_range="> 0 (int)",
+        )
+    if isinstance(channels, bool) or not isinstance(channels, int) or channels <= 0:
+        raise ParameterValidationError(
+            f"channels must be a positive integer, got {channels!r}",
+            parameter="channels",
+            value=channels,
+            valid_range="> 0 (int)",
         )
     return [
         ffmpeg_bin,
@@ -321,11 +413,13 @@ def extract_audio_from_video(
     target_sample_rate: int = SAMPLE_RATE,
     probe_metadata: bool = True,
     allow_ffmpeg: bool = False,
+    dry_run: bool = False,
 ) -> tuple[AudioBuffer, VideoMetadata | None]:
     """Extract a selected audio stream from an MP4/MOV video into a canonical ``AudioBuffer``."""
-    _require_allow_ffmpeg(
-        allow_ffmpeg=allow_ffmpeg, operation="extract_audio_from_video"
-    )
+    if not dry_run:
+        _require_allow_ffmpeg(
+            allow_ffmpeg=allow_ffmpeg, operation="extract_audio_from_video"
+        )
     vp = Path(video_path)
     if not vp.is_file():
         raise AssetNotFoundError(f"Video file not found: {vp}")
@@ -344,6 +438,25 @@ def extract_audio_from_video(
             f"audio_stream_index must be an integer >= 0, got {audio_stream_index!r}",
             parameter="audio_stream_index",
         )
+    if (
+        isinstance(target_sample_rate, bool)
+        or not isinstance(target_sample_rate, int)
+        or target_sample_rate <= 0
+    ):
+        raise ParameterValidationError(
+            f"target_sample_rate must be a positive integer, got {target_sample_rate!r}",
+            parameter="target_sample_rate",
+            value=target_sample_rate,
+            valid_range="> 0 (int)",
+        )
+    if dry_run:
+        build_extract_audio_command(
+            vp,
+            audio_stream_index=audio_stream_index,
+            sample_rate=target_sample_rate,
+            channels=CHANNELS,
+        )
+        return AudioBuffer.silence(0), None
 
     meta: VideoMetadata | None = None
     if probe_metadata and shutil.which("ffprobe") is not None:
@@ -398,11 +511,19 @@ def build_mux_video_command(
 ) -> list[str]:
     """Build deterministic ``ffmpeg`` command to stream-copy video and mux rendered audio."""
     off = validate_finite_float("offset_sec", offset_sec)
-    if not audio_codec or not isinstance(audio_codec, str):
-        raise ParameterValidationError(
-            "audio_codec must be a non-empty string (e.g. 'aac', 'pcm_s24le').",
-            parameter="audio_codec",
-        )
+    codec_tok = _validate_ffmpeg_token("audio_codec", audio_codec)
+    bitrate_tok = _validate_ffmpeg_token("audio_bitrate", audio_bitrate)
+    tc_tok: str | None = None
+    if timecode is not None:
+        if not isinstance(timecode, str):
+            raise TypeValidationError(
+                f"timecode must be a string or None, got {type(timecode).__name__}",
+                parameter="timecode",
+                expected_type="str | None",
+                actual_type=type(timecode).__name__,
+            )
+        if timecode.strip():
+            tc_tok = _validate_ffmpeg_token("timecode", timecode)
     cmd = [ffmpeg_bin, "-v", "error", "-y" if force else "-n"]
     cmd.extend(["-i", _safe_ffmpeg_file_arg(Path(video_path))])
     if abs(off) > 1e-9:
@@ -412,17 +533,17 @@ def build_mux_video_command(
         cmd.extend(["-map", "0:v:0", "-map", "1:a:0"])
     else:
         cmd.extend(["-map", "0:v:0", "-map", "0:a?", "-map", "1:a:0"])
-    cmd.extend(["-c:v", "copy", "-c:a", audio_codec])
-    if audio_codec.lower() not in (
+    cmd.extend(["-c:v", "copy", "-c:a", codec_tok])
+    if codec_tok.lower() not in (
         "copy",
         "pcm_s16le",
         "pcm_s24le",
         "pcm_f32le",
         "flac",
     ):
-        cmd.extend(["-b:a", audio_bitrate])
-    if timecode is not None and str(timecode).strip():
-        cmd.extend(["-timecode", str(timecode).strip()])
+        cmd.extend(["-b:a", bitrate_tok])
+    if tc_tok is not None:
+        cmd.extend(["-timecode", tc_tok])
     if shortest:
         cmd.append("-shortest")
     if Path(output_path).suffix.lower() in (".mp4", ".m4v"):
@@ -447,7 +568,10 @@ def mux_audio_into_video(
     allow_ffmpeg: bool = False,
 ) -> VideoMuxResult:
     """Mux an ``AudioBuffer`` or audio file into an MP4/MOV video with lossless ``-c:v copy``."""
-    _require_allow_ffmpeg(allow_ffmpeg=allow_ffmpeg, operation="mux_audio_into_video")
+    if not dry_run:
+        _require_allow_ffmpeg(
+            allow_ffmpeg=allow_ffmpeg, operation="mux_audio_into_video"
+        )
     vp = Path(video_path)
     if not vp.is_file():
         raise AssetNotFoundError(f"Video file not found: {vp}")
