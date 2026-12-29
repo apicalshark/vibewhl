@@ -223,6 +223,19 @@ def _compute_safe_chroma(
     )
 
 
+def _validate_positive_bpm(bpm: float) -> float:
+    """Validate that ``bpm`` is a finite strictly positive float."""
+    try:
+        return validate_finite_float("bpm", bpm, strictly_positive=True)
+    except ParameterValidationError as exc:
+        raise ParameterValidationError(
+            f"bpm must be finite and > 0, got {bpm}",
+            parameter="bpm",
+            value=bpm,
+            valid_range="> 0 (finite)",
+        ) from exc
+
+
 def resolve_analysis_timeline(
     mono: np.ndarray,
     *,
@@ -234,7 +247,7 @@ def resolve_analysis_timeline(
     if timeline is not None:
         return timeline
     if bpm is not None:
-        bpm_val = validate_finite_float("bpm", bpm, strictly_positive=True)
+        bpm_val = _validate_positive_bpm(bpm)
         return Timeline(bpm=bpm_val)
 
     if (
@@ -773,7 +786,7 @@ def transcribe_audio(
             hint=f"Choose one of: {valid}.",
         )
     if bpm is not None:
-        validate_finite_float("bpm", bpm, strictly_positive=True)
+        _validate_positive_bpm(bpm)
     if quantize_beats is not None:
         validate_finite_float("quantize_beats", quantize_beats, strictly_positive=True)
     validate_finite_float("step_beats", step_beats, strictly_positive=True)

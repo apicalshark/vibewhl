@@ -222,10 +222,10 @@ class MidiFXStageSpec(BaseModel):
     def _validate_stage_and_params(self) -> MidiFXStageSpec:
         if self.type not in ALLOWED_MIDI_FX_STAGES:
             valid = ", ".join(sorted(ALLOWED_MIDI_FX_STAGES))
-            raise LookupValidationError(
+            raise ParameterValidationError(
                 f"Unknown or disallowed MidiFXChain stage '{self.type}'. Supported stages: {valid}",
-                key=self.type,
-                valid_values=sorted(ALLOWED_MIDI_FX_STAGES),
+                parameter="type",
+                value=self.type,
                 hint=f"Use a supported MidiFXChain stage: {valid}.",
             )
         if not _is_json_safe(self.params):
@@ -521,11 +521,12 @@ def _build_midi_fx_chain_from_specs(
             or stage_type not in ALLOWED_MIDI_FX_STAGES
         ):
             valid = ", ".join(sorted(ALLOWED_MIDI_FX_STAGES))
-            raise LookupValidationError(
+            raise ParameterValidationError(
                 f"Unknown or disallowed MidiFXChain stage '{stage_type}' in preset '{preset_name}'. "
                 f"Supported stages: {valid}",
-                key=stage_type,
-                valid_values=sorted(ALLOWED_MIDI_FX_STAGES),
+                parameter="type",
+                value=stage_type,
+                hint=f"Use a supported MidiFXChain stage: {valid}.",
             )
         if not _is_json_safe(stage.params):
             raise ParameterValidationError(
