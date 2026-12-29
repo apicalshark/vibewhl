@@ -5,6 +5,7 @@ Render Matrix, Batch Audio Processor, and Dialogue Post-Production.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -363,10 +364,15 @@ def test_batch_processor_dry_run_validation_errors_and_cli_contracts(
     assert "\n" not in res_compact.output.strip()
 
     # --help must not advertise invalid mastering look names
-    res_help = runner.invoke(cli_app, ["batch-process", "--help"])
+    res_help = runner.invoke(
+        cli_app,
+        ["batch-process", "--help"],
+        env={"NO_COLOR": "1", "FORCE_COLOR": "0", "TERM": "dumb"},
+    )
+    clean_help = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", res_help.output)
     assert res_help.exit_code == 0
-    assert "'transparent'" not in res_help.output
-    assert "'warm'" not in res_help.output
+    assert "'transparent'" not in clean_help
+    assert "'warm'" not in clean_help
     for valid_hint in ("balanced", "warm_tape", "punchy"):
         assert valid_hint in MASTER_LOOKS
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -608,6 +609,8 @@ class TestTask7CliOptionDeduplication:
 
         assert DryRunOption is not None
         runner = CliRunner()
+        ansi_re = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+        no_color_env = {"NO_COLOR": "1", "FORCE_COLOR": "0", "TERM": "dumb"}
         for cmd in (
             "convert",
             "master",
@@ -625,9 +628,10 @@ class TestTask7CliOptionDeduplication:
             "ir-capture",
             "batch-process",
         ):
-            res = runner.invoke(app, [cmd, "--help"])
-            assert res.exit_code == 0, f"{cmd} --help failed: {res.output}"
-            assert "--dry-run" in res.output
-            assert "--force" in res.output
-            assert "--json" in res.output
-            assert "--compact" in res.output
+            res = runner.invoke(app, [cmd, "--help"], env=no_color_env)
+            clean_output = ansi_re.sub("", res.output)
+            assert res.exit_code == 0, f"{cmd} --help failed: {clean_output}"
+            assert "--dry-run" in clean_output
+            assert "--force" in clean_output
+            assert "--json" in clean_output
+            assert "--compact" in clean_output
