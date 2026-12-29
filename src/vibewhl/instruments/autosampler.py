@@ -573,7 +573,6 @@ def auto_sample(
         if cfg.normalize_peak_db is not None
         else None
     )
-    tail_fade_s = float(cfg.tail_fade_ms) / 1000.0
 
     jobs: list[tuple[int, int, int, int, int, int, int, int, int, int, int, Path]] = []
     for lokey, hikey, root_note in note_zones:
@@ -632,7 +631,7 @@ def auto_sample(
             _resolved_render=resolved_render,
         )
 
-    def _postprocess(buf: AudioBuffer) -> AudioBuffer:
+    def _normalize_peak(buf: AudioBuffer) -> AudioBuffer:
         if target_lin is not None and buf.num_samples > 0:
             data = buf.data
             peak = max(float(data.max()), float(-data.min()))
@@ -644,8 +643,14 @@ def auto_sample(
                     ),
                     sample_rate=buf.sample_rate,
                 )
-        if tail_fade_s > 0.0 and buf.num_samples > 0:
-            buf = buf.fade_out(tail_fade_s, curve="cosine")
+        return buf
+
+    def _apply_tail_fade(buf: AudioBuffer) -> AudioBuffer:
+        fade_ms = float(cfg.tail_fade_ms)
+        if fade_ms > 0.0 and buf.num_samples > 0:
+            buf = buf.fade_out(
+                min(fade_ms, buf.duration_seconds * 500.0), curve="cosine"
+            )
         return buf
 
     def _encode_and_write(
@@ -692,6 +697,10 @@ def auto_sample(
     def _process_and_write(
         buf: AudioBuffer, wav_path: Path, *, root_note: int | None = None
     ) -> None:
+        # Normalize full rendered buffer BEFORE slicing release tail so release gain
+        # matches the sustain sample seamlessly.
+        buf = _normalize_peak(buf)
+
         # Optional release capture from post-note-off tail before trimming
         if cfg.capture_release and buf.num_samples > note_samples + 32:
             rel_data = buf.data[:, note_samples:].copy()
@@ -702,10 +711,7 @@ def auto_sample(
                     float(cfg.trim_silence_db),
                     min_samples=min(256, rel_buf.num_samples),
                 )
-            if tail_fade_s > 0.0 and rel_buf.num_samples > 0:
-                rel_buf = rel_buf.fade_out(
-                    min(tail_fade_s, rel_buf.duration_seconds * 0.5), curve="cosine"
-                )
+            rel_buf = _apply_tail_fade(rel_buf)
             rel_path = wav_path.with_name(f"{wav_path.stem}_rel.wav")
             _encode_and_write(rel_buf, rel_path, midi_unity_note=root_note)
             with meta_lock:
@@ -726,7 +732,8 @@ def auto_sample(
             with meta_lock:
                 loop_points_by_wav[wav_path] = (loop_s, loop_e)
 
-        buf = _postprocess(buf)
+        # Trim trailing silence BEFORE applying the end-of-sample fade-out so the
+        # fade is preserved at the true end of the written sample.
         if cfg.trim_silence_db is not None:
             min_keep = note_samples
             if loop_e is not None:
@@ -735,6 +742,7 @@ def auto_sample(
                     round(loop_e * float(buf.sample_rate) / float(export_sr)) + 16,
                 )
             buf = _trim_trailing_silence(buf, float(cfg.trim_silence_db), min_keep)
+        buf = _apply_tail_fade(buf)
         _encode_and_write(
             buf,
             wav_path,

@@ -4493,3 +4493,307 @@ def convolve_stereo_ir(
     if apply_fade and target_n < full_n:
         out = apply_tail_fade_out(out, sample_rate=sr, fade_ms=fade_ms)
     return out
+
+
+def _supersaw_7voice_f32_kernel(
+    freqs: np.ndarray,
+    phases_a: np.ndarray,
+    phases_b: np.ndarray,
+    pan_l: np.ndarray,
+    pan_r: np.ndarray,
+    morph_b: float,
+    inv_sr: float,
+    n_samples: int,
+) -> np.ndarray:
+    out = np.zeros((2, n_samples), dtype=np.float32)
+    n_v = freqs.shape[0]
+    w_a = 1.0 - morph_b
+    w_b = morph_b
+    for v in range(n_v):
+        f = float(freqs[v])
+        dt_a = f * inv_sr
+        if dt_a < 1e-6:
+            dt_a = 1e-6
+        elif dt_a > 0.49:
+            dt_a = 0.49
+        dt_b = 2.0 * f * inv_sr
+        if dt_b < 1e-6:
+            dt_b = 1e-6
+        elif dt_b > 0.49:
+            dt_b = 0.49
+        inv_dt_a = 1.0 / dt_a
+        inv_dt_b = 1.0 / dt_b
+        pa = float(phases_a[v])
+        pb = float(phases_b[v])
+        gl = float(pan_l[v])
+        gr = float(pan_r[v])
+        for i in range(n_samples):
+            # 2nd-order PolyBLEP saw A
+            blep_a = 0.0
+            if pa < dt_a:
+                x = pa * inv_dt_a
+                blep_a = x + x - x * x - 1.0
+            elif pa > 1.0 - dt_a:
+                x = (pa - 1.0) * inv_dt_a
+                blep_a = x * x + x + x + 1.0
+            saw_a = (2.0 * pa - 1.0) - blep_a
+
+            # 2nd-order PolyBLEP saw B (octave up)
+            blep_b = 0.0
+            if pb < dt_b:
+                x = pb * inv_dt_b
+                blep_b = x + x - x * x - 1.0
+            elif pb > 1.0 - dt_b:
+                x = (pb - 1.0) * inv_dt_b
+                blep_b = x * x + x + x + 1.0
+            saw_b = (2.0 * pb - 1.0) - blep_b
+
+            s = w_a * saw_a + w_b * saw_b
+            out[0, i] += np.float32(s * gl)
+            out[1, i] += np.float32(s * gr)
+
+            pa += dt_a
+            if pa >= 1.0:
+                pa -= math.floor(pa)
+            pb += dt_b
+            if pb >= 1.0:
+                pb -= math.floor(pb)
+    return out
+
+
+def supersaw_7voice_f32(
+    freq_hz: float,
+    detune_cents: float,
+    morph_ab: float,
+    stereo_spread: float,
+    n_samples: int,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Fused float32 7-voice JP-8000 PolyBLEP supersaw stereo synthesizer."""
+    n = max(0, int(n_samples))
+    if n == 0:
+        return np.zeros((2, 0), dtype=np.float32)
+    ratios = (-1.0, -0.62, -0.28, 0.0, 0.28, 0.62, 1.0)
+    freqs = np.empty(7, dtype=np.float64)
+    phases_a = np.empty(7, dtype=np.float64)
+    phases_b = np.empty(7, dtype=np.float64)
+    pan_l = np.empty(7, dtype=np.float64)
+    pan_r = np.empty(7, dtype=np.float64)
+    inv_2pi = 1.0 / (2.0 * math.pi)
+    for idx, r in enumerate(ratios):
+        freqs[idx] = float(freq_hz) * (2.0 ** (r * float(detune_cents) / 1200.0))
+        phases_a[idx] = (idx * 0.9 * inv_2pi) % 1.0
+        phases_b[idx] = (idx * 0.4 * inv_2pi) % 1.0
+        pan = r * float(stereo_spread)
+        ang = (pan + 1.0) * 0.25 * math.pi
+        pan_l[idx] = math.cos(ang)
+        pan_r[idx] = math.sin(ang)
+    kernel = _get_jit_kernel(_supersaw_7voice_f32_kernel)
+    return np.asarray(
+        kernel(
+            freqs,
+            phases_a,
+            phases_b,
+            pan_l,
+            pan_r,
+            float(morph_ab) * 0.45,
+            1.0 / float(sample_rate),
+            n,
+        ),
+        dtype=np.float32,
+    )
+
+
+def _strings_ensemble_f32_kernel(
+    freqs: np.ndarray,
+    vib_rates: np.ndarray,
+    pan_l: np.ndarray,
+    pan_r: np.ndarray,
+    w0: float,
+    w1: float,
+    w2: float,
+    w3: float,
+    inv_sr: float,
+    n_samples: int,
+) -> np.ndarray:
+    out = np.zeros((2, n_samples), dtype=np.float32)
+    n_p = freqs.shape[0]
+    two_pi = 2.0 * math.pi
+    for p_idx in range(n_p):
+        w_f = two_pi * float(freqs[p_idx]) * inv_sr
+        w_v = two_pi * float(vib_rates[p_idx]) * inv_sr
+        v_off = float(p_idx)
+        gl = float(pan_l[p_idx])
+        gr = float(pan_r[p_idx])
+        for i in range(n_samples):
+            ph = w_f * i + 0.008 * math.sin(w_v * i + v_off)
+            s1 = math.sin(ph)
+            c1 = math.cos(ph)
+            s2 = 2.0 * s1 * c1
+            c2 = 2.0 * c1 * c1 - 1.0
+            s3 = s2 * c1 + c2 * s1
+            s4 = 2.0 * s2 * c2
+            s = w0 * s1 + w1 * s2 + w2 * s3 + w3 * s4
+            out[0, i] += np.float32(s * gl)
+            out[1, i] += np.float32(s * gr)
+    return out
+
+
+def strings_ensemble_f32(
+    freq_hz: float,
+    detunes_cents: np.ndarray,
+    pans: np.ndarray,
+    bow_pressure: float,
+    n_samples: int,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Fused float32 multi-player vibrato harmonic string ensemble stereo synthesizer."""
+    n = max(0, int(n_samples))
+    if n == 0:
+        return np.zeros((2, 0), dtype=np.float32)
+    n_p = len(detunes_cents)
+    freqs = np.empty(n_p, dtype=np.float64)
+    vib_rates = np.empty(n_p, dtype=np.float64)
+    pan_l = np.empty(n_p, dtype=np.float64)
+    pan_r = np.empty(n_p, dtype=np.float64)
+    for p_idx in range(n_p):
+        freqs[p_idx] = float(freq_hz) * (2.0 ** (float(detunes_cents[p_idx]) / 1200.0))
+        vib_rates[p_idx] = 4.6 + 0.35 * p_idx
+        ang = (float(pans[p_idx]) + 1.0) * 0.25 * math.pi
+        pan_l[p_idx] = math.cos(ang)
+        pan_r[p_idx] = math.sin(ang)
+    bp = float(bow_pressure)
+    kernel = _get_jit_kernel(_strings_ensemble_f32_kernel)
+    return np.asarray(
+        kernel(
+            freqs,
+            vib_rates,
+            pan_l,
+            pan_r,
+            1.0,
+            0.45,
+            0.25 * bp,
+            0.14 * bp,
+            1.0 / float(sample_rate),
+            n,
+        ),
+        dtype=np.float32,
+    )
+
+
+def _vita_unison_warp_sample_f32_kernel(
+    padded_table: np.ndarray,
+    freqs: np.ndarray,
+    pan_l: np.ndarray,
+    pan_r: np.ndarray,
+    mode_id: int,
+    amt: float,
+    fm_mod: np.ndarray,
+    has_fm: int,
+    inv_sr: float,
+    n_samples: int,
+) -> np.ndarray:
+    out = np.zeros((2, n_samples), dtype=np.float32)
+    tbl_n = padded_table.shape[0] - 1
+    n_v = freqs.shape[0]
+    p_exp = 0.5 + 3.5 * amt
+    sync_mult = 1.0 + 5.0 * amt
+    pivot = 0.5 - 0.42 * amt
+    if pivot < 0.06:
+        pivot = 0.06
+    elif pivot > 0.94:
+        pivot = 0.94
+    inv_pivot = 0.5 / pivot
+    inv_1m_pivot = 0.5 / (1.0 - pivot)
+    steps = max(2.0, round(32.0 * (1.0 - 0.92 * amt)))
+    inv_steps = 1.0 / steps
+    fold_mult = (1.0 + 4.0 * amt) * 2.0
+    sq_exp = 1.0 + 3.0 * amt
+    pw = 0.5 - 0.44 * amt
+    if pw < 0.05:
+        pw = 0.05
+    elif pw > 0.95:
+        pw = 0.95
+
+    for v in range(n_v):
+        dt = float(freqs[v]) * inv_sr
+        gl = float(pan_l[v])
+        gr = float(pan_r[v])
+        for i in range(n_samples):
+            ph = dt * i
+            if has_fm != 0:
+                ph += float(fm_mod[i])
+            f = ph - math.floor(ph)
+            if mode_id == 0:
+                w = max(1e-7, f) ** p_exp
+            elif mode_id == 1:
+                x = f * sync_mult
+                w = x - math.floor(x)
+            elif mode_id == 2:
+                if f < pivot:
+                    w = f * inv_pivot
+                else:
+                    w = 0.5 + (f - pivot) * inv_1m_pivot
+            elif mode_id == 3:
+                w = math.floor(f * steps) * inv_steps
+            elif mode_id == 4:
+                x = f * fold_mult
+                x = x - 2.0 * math.floor(x * 0.5)
+                w = abs(x - 1.0)
+            elif mode_id == 5:
+                c = f - 0.5
+                sgn = 1.0 if c > 0.0 else (-1.0 if c < 0.0 else 0.0)
+                w = 0.5 + sgn * ((abs(2.0 * c)) ** sq_exp) * 0.5
+            elif mode_id == 6:
+                w = 0.25 if f < pw else 0.75
+            else:
+                w = f
+            pos = (w - math.floor(w)) * tbl_n
+            idx = int(pos)
+            if idx >= tbl_n:
+                idx = 0
+            frac = pos - idx
+            s0 = float(padded_table[idx])
+            s1 = float(padded_table[idx + 1])
+            val = s0 + (s1 - s0) * frac
+            out[0, i] += np.float32(val * gl)
+            out[1, i] += np.float32(val * gr)
+    return out
+
+
+def vita_unison_warp_sample_f32(
+    padded_table: np.ndarray,
+    freqs: np.ndarray,
+    pan_l: np.ndarray,
+    pan_r: np.ndarray,
+    warp_mode: str,
+    warp_amount: float,
+    fm_mod: np.ndarray | None,
+    n_samples: int,
+    sr_os: float,
+) -> np.ndarray:
+    """Fused float32 unison phase-warp + periodic wavetable interpolation + stereo pan kernel."""
+    n = max(0, int(n_samples))
+    if n == 0:
+        return np.zeros((2, 0), dtype=np.float32)
+    tbl = np.ascontiguousarray(padded_table, dtype=np.float32)
+    f_arr = np.ascontiguousarray(freqs, dtype=np.float64)
+    pl_arr = np.ascontiguousarray(pan_l, dtype=np.float64)
+    pr_arr = np.ascontiguousarray(pan_r, dtype=np.float64)
+    mode_id = _WARP_MODE_IDS.get(warp_mode.lower(), -1)
+    amt = float(np.clip(warp_amount, 0.0, 1.0))
+    has_fm = 1 if fm_mod is not None else 0
+    fm_arr = (
+        np.ascontiguousarray(fm_mod, dtype=np.float32)
+        if fm_mod is not None
+        else np.zeros(1, dtype=np.float32)
+    )
+    kernel = _get_jit_kernel(_vita_unison_warp_sample_f32_kernel)
+    return np.asarray(
+        kernel(
+            tbl, f_arr, pl_arr, pr_arr, mode_id, amt, fm_arr, has_fm, 1.0 / sr_os, n
+        ),
+        dtype=np.float32,
+    )

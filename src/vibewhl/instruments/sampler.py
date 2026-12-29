@@ -231,6 +231,11 @@ def _detect_pitch_yin(
     )
     pow2 = 1 << (min_win - 1).bit_length()
     frame_length = min(4096, max(pow2, 2048))
+    # Cap analysis window to ~1.0s (at least 2*frame_length) so long stems don't
+    # spend seconds running YIN across the entire file.
+    max_analysis_samples = max(frame_length * 2, round(1.0 * float(buf.sample_rate)))
+    if mono.size > max_analysis_samples:
+        mono = mono[:max_analysis_samples]
     if mono.size < frame_length:
         mono = np.pad(mono, (0, frame_length - mono.size))
     hop_length = max(64, frame_length // 4)
@@ -1501,10 +1506,18 @@ class SampleZone:
     hi_vel_xfade: int = 0
     choke_group: int | None = None
     trigger_mode: str = "attack"
+    _preloaded_buffer: AudioBuffer | None = field(
+        default=None, repr=False, compare=False
+    )
     buffer: AudioBuffer = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        buf = _resolve_audio_source(self.source)
+        buf = (
+            self._preloaded_buffer
+            if self._preloaded_buffer is not None
+            else _resolve_audio_source(self.source)
+        )
+        self._preloaded_buffer = None
         s_idx = round(float(np.clip(self.start_frac, 0.0, 0.99)) * buf.num_samples)
         e_idx = round(float(np.clip(self.end_frac, 0.01, 1.0)) * buf.num_samples)
         e_idx = max(s_idx + 1, min(buf.num_samples, e_idx))
@@ -2674,7 +2687,13 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
             )
 
         analyzed: list[
-            tuple[int, float, str | Path | AudioBuffer, tuple[int, int] | None]
+            tuple[
+                int,
+                float,
+                str | Path | AudioBuffer,
+                AudioBuffer,
+                tuple[int, int] | None,
+            ]
         ] = []
         for idx, src in enumerate(sources):
             if not isinstance(src, (str, Path, AudioBuffer)):
@@ -2711,13 +2730,21 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                 fmax_hz=fmax_hz,
             )
             rms = float(np.sqrt(np.mean(np.square(buf.data, dtype=np.float64))))
-            analyzed.append((root_note, rms, src, loop_pts))
+            analyzed.append((root_note, rms, src, buf, loop_pts))
 
         by_note: dict[
-            int, list[tuple[float, str | Path | AudioBuffer, tuple[int, int] | None]]
+            int,
+            list[
+                tuple[
+                    float,
+                    str | Path | AudioBuffer,
+                    AudioBuffer,
+                    tuple[int, int] | None,
+                ]
+            ],
         ] = {}
-        for root_note, rms, src, loop_pts in analyzed:
-            by_note.setdefault(root_note, []).append((rms, src, loop_pts))
+        for root_note, rms, src, buf, loop_pts in analyzed:
+            by_note.setdefault(root_note, []).append((rms, src, buf, loop_pts))
 
         sorted_roots = sorted(by_note.keys())
         key_ranges: list[tuple[int, int, int]] = []
@@ -2740,7 +2767,7 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
         for z_lo, z_hi, root in key_ranges:
             group = by_note[root]
             if len(group) == 1:
-                _rms, src, loop_pts = group[0]
+                _rms, src, buf, loop_pts = group[0]
                 has_loop = bool(use_smpl_loops and loop_pts is not None)
                 zones.append(
                     SampleZone(
@@ -2753,13 +2780,14 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                         loop=has_loop,
                         loop_start=loop_pts[0] if has_loop and loop_pts else None,
                         loop_end=loop_pts[1] if has_loop and loop_pts else None,
+                        _preloaded_buffer=buf,
                     )
                 )
             elif detect_velocity_layers:
                 group_sorted = sorted(group, key=lambda item: item[0])
                 n_layers = len(group_sorted)
                 prev_hi = -1
-                for idx, (_rms, src, loop_pts) in enumerate(group_sorted):
+                for idx, (_rms, src, buf, loop_pts) in enumerate(group_sorted):
                     v_lo = 0 if idx == 0 else prev_hi + 1
                     v_hi = (
                         127
@@ -2780,10 +2808,11 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                             loop=has_loop,
                             loop_start=loop_pts[0] if has_loop and loop_pts else None,
                             loop_end=loop_pts[1] if has_loop and loop_pts else None,
+                            _preloaded_buffer=buf,
                         )
                     )
             else:
-                for rr_idx, (_rms, src, loop_pts) in enumerate(group, start=1):
+                for rr_idx, (_rms, src, buf, loop_pts) in enumerate(group, start=1):
                     has_loop = bool(use_smpl_loops and loop_pts is not None)
                     zones.append(
                         SampleZone(
@@ -2797,6 +2826,7 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                             loop=has_loop,
                             loop_start=loop_pts[0] if has_loop and loop_pts else None,
                             loop_end=loop_pts[1] if has_loop and loop_pts else None,
+                            _preloaded_buffer=buf,
                         )
                     )
         return cls(zones=zones, **sampler_kwargs)

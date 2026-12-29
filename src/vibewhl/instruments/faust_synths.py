@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import functools
 import re
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import numpy as np
 import soxr
@@ -1561,6 +1562,7 @@ def _rewrite_dsp_bypass_effect(dsp_code: str) -> str:
     )
 
 
+@functools.lru_cache(maxsize=256)
 def _has_non_identity_effect(dsp_code: str) -> bool:
     defs = _find_top_level_defs(dsp_code, "effect")
     if not defs:
@@ -1714,6 +1716,7 @@ _NONLINEAR_EFFECT_RE = re.compile(
 )
 
 
+@functools.lru_cache(maxsize=256)
 def _global_effect_is_linear(dsp_code: str) -> bool:
     """Return True if the Faust ``effect = ...;`` clause contains only linear DSP."""
     m = re.search(r"^\s*effect\s*=(.+?);", dsp_code, re.MULTILINE | re.DOTALL)
@@ -1822,7 +1825,7 @@ class Synth(ExpressiveInstrumentMixin):
             Param(min=1, unit="voices", description="Maximum polyphonic voice count"),
         ] = 12,
         oversample: Annotated[
-            int,
+            int | Literal["auto"] | None,
             Param(
                 min=1,
                 max=4,
@@ -1830,15 +1833,27 @@ class Synth(ExpressiveInstrumentMixin):
                 unit="x",
                 description="Python-side oversampling factor (1, 2, or 4)",
             ),
-        ] = 1,
+        ] = None,
         voice_mode: str = "poly",
         glide_ms: float = 0.0,
-        adaptive_oversample: bool = True,
+        adaptive_oversample: bool | None = None,
     ) -> None:
         from vibewhl.instruments._voice_mod import validate_voice_mode
 
-        if oversample not in (1, 2, 4):
-            raise ValueError(f"oversample must be 1, 2, or 4, got {oversample}")
+        explicit_os_1 = False
+        if oversample is None or (
+            isinstance(oversample, str) and oversample.strip().lower() == "auto"
+        ):
+            resolved_os = 1
+        elif (
+            isinstance(oversample, int)
+            and not isinstance(oversample, bool)
+            and oversample in (1, 2, 4)
+        ):
+            resolved_os = int(oversample)
+            explicit_os_1 = resolved_os == 1
+        else:
+            raise ValueError(f"oversample must be 1, 2, 4, or 'auto', got {oversample}")
         if dsp_code is not None:
             self.preset = preset
             self.dsp_code = dsp_code
@@ -1853,10 +1868,13 @@ class Synth(ExpressiveInstrumentMixin):
             self.dsp_code = SYNTH_PRESETS[preset]
         self.params: dict[str, float] = dict(params or {})
         self.num_voices = int(num_voices)
-        self.oversample = int(oversample)
+        self.oversample = resolved_os
         self.voice_mode = validate_voice_mode(voice_mode)
         self.glide_ms = max(0.0, float(glide_ms))
-        self.adaptive_oversample = bool(adaptive_oversample)
+        if adaptive_oversample is None:
+            self.adaptive_oversample = not explicit_os_1
+        else:
+            self.adaptive_oversample = bool(adaptive_oversample)
 
     def _resolve_effective_oversample(
         self,
@@ -1891,9 +1909,9 @@ class Synth(ExpressiveInstrumentMixin):
                 or "pulsetrain" in dsp_low
             )
             if is_aliasing_prone:
-                if max_midi >= 84:
+                if max_midi >= 96:
                     return 4
-                if max_midi >= 68:
+                if max_midi >= 84:
                     return 2
             return 1
         if cls_name == "SubtractiveSynth":

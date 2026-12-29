@@ -12,6 +12,8 @@ Phase 4C capabilities:
 
 from __future__ import annotations
 
+import hashlib
+from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
@@ -105,11 +107,26 @@ _MIPMAP_MAX_HARMONICS: tuple[int, ...] = (
 _BUILTIN_OVERSAMPLED_CACHE: dict[str, tuple[np.ndarray, ...]] = {}
 
 
+_MIPMAP_CACHE_MAX: int = 128
+_MIPMAP_CONTENT_CACHE: OrderedDict[
+    tuple[tuple[int, ...], bytes], tuple[np.ndarray, ...]
+] = OrderedDict()
+
+
 def build_bandlimited_mipmaps(waveform: np.ndarray) -> tuple[np.ndarray, ...]:
     """Build a fixed-size 2048-sample FFT-bandlimited mipmap bank from any 1D single-cycle waveform."""
     arr = np.asarray(waveform, dtype=np.float64).reshape(-1)
     if arr.size < 2:
         raise ValueError("Custom wavetable array must contain at least 2 samples.")
+    raw_f32 = np.ascontiguousarray(arr, dtype=np.float32)
+    cache_key = (
+        raw_f32.shape,
+        hashlib.blake2b(raw_f32.tobytes(), digest_size=16).digest(),
+    )
+    cached = _MIPMAP_CONTENT_CACHE.get(cache_key)
+    if cached is not None:
+        _MIPMAP_CONTENT_CACHE.move_to_end(cache_key)
+        return cached
     # Remove DC offset and normalize peak to 1.0
     arr = arr - float(np.mean(arr))
     peak = float(np.max(np.abs(arr)))
@@ -141,7 +158,11 @@ def build_bandlimited_mipmaps(waveform: np.ndarray) -> tuple[np.ndarray, ...]:
         if t_peak > 1e-8:
             tbl /= np.float32(t_peak)
         mipmaps.append(tbl)
-    return tuple(mipmaps)
+    result = tuple(mipmaps)
+    _MIPMAP_CONTENT_CACHE[cache_key] = result
+    if len(_MIPMAP_CONTENT_CACHE) > _MIPMAP_CACHE_MAX:
+        _MIPMAP_CONTENT_CACHE.popitem(last=False)
+    return result
 
 
 def _load_builtin_oversampled(name: str) -> tuple[np.ndarray, ...]:

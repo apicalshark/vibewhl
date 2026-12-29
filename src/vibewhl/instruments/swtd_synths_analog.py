@@ -765,11 +765,12 @@ def _wavefold(sig: np.ndarray, amount: float) -> np.ndarray:
     def _fold_fn(up: np.ndarray) -> np.ndarray:
         return np.sin(up * drive) * scale
 
+    os_factor = 8 if amt > 0.35 else 4
     out_2d = oversampled_process(
         arr_2d,
         _fold_fn,
-        oversample=4,
-        quality="MQ",
+        oversample=os_factor,
+        quality="HQ",
         frames_first=True,
         chunk_size=65536,
     )
@@ -1072,12 +1073,15 @@ class _SwtdSynthBase(_AquanodeBaseSynth):
         cc_events: Sequence[CCEvent] | None = None,
         release_s: float = 0.35,
     ) -> tuple[Timeline, int]:
+        eff_tail = float(tail_seconds)
+        if duration_seconds is None and duration_beats is None and eff_tail >= 0.4:
+            eff_tail = max(eff_tail, float(release_s) + 0.65)
         tl, _out, total = self._prepare_buffer(
             notes,
             timeline=timeline,
             duration_beats=duration_beats,
             duration_seconds=duration_seconds,
-            tail_seconds=tail_seconds,
+            tail_seconds=eff_tail,
             cc_events=cc_events,
             release_seconds=release_s,
         )
@@ -1113,11 +1117,21 @@ class _SwtdSynthBase(_AquanodeBaseSynth):
         tl: Timeline,
         total_samples: int,
     ) -> AudioBuffer:
-        scaled = out * self.gain
-        if scaled.shape[1] > 0:
-            dc_sos = _biquad_highpass_sos(20.0, 0.707)
-            scaled = _sosfilt(dc_sos, scaled)
-        return self._finalize(scaled.astype(np.float32), cc_events, tl, total_samples)
+        scaled = (out * self.gain).astype(np.float32)
+        if total_samples >= 128 and scaled.shape[1] >= 128:
+            tail_peak = float(np.max(np.abs(scaled[:, -64:])))
+            if tail_peak > 1e-3:
+                fade_n = min(round(0.035 * float(SAMPLE_RATE)), total_samples // 3)
+                if fade_n >= 16:
+                    ramp = (
+                        0.5
+                        * (
+                            1.0
+                            + np.cos(np.linspace(0.0, np.pi, fade_n, dtype=np.float32))
+                        )
+                    ).astype(np.float32)
+                    scaled[:, -fade_n:] *= ramp[np.newaxis, :]
+        return self._finalize(scaled, cc_events, tl, total_samples)
 
 
 class PapageiSynth(_SwtdSynthBase):

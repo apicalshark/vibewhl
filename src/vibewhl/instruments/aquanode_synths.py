@@ -834,6 +834,12 @@ class _AquanodeBaseSynth(ExpressiveInstrumentMixin):
             out = safe_sosfilt(
                 _get_dc_block_sos_20hz(), out.astype(np.float64), axis=1
             ).astype(np.float32)
+        if total_samples >= 32:
+            fade_n = min(240, total_samples // 4)
+            ramp = (
+                0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fade_n, dtype=np.float32)))
+            ).astype(np.float32)
+            out[:, -fade_n:] *= ramp[np.newaxis, :]
         return _soft_limit_stereo(out)
 
 
@@ -1365,9 +1371,30 @@ class DX7Synth(_AquanodeBaseSynth):
                 tuning,
             )
             vel_norm = float(np.clip(note.velocity, 1, 127)) / 127.0
-            t = np.arange(voice_n, dtype=np.float64) / float(SAMPLE_RATE)
+            max_op_hz = max(
+                (
+                    op.frequency_ratio
+                    if op.osc_mode == 1
+                    else base_hz * op.frequency_ratio
+                )
+                for op in self.patch.operators
+            )
+            if voice_n < 8:
+                os_factor = 1
+            elif base_hz >= 900.0 or max_op_hz >= 4500.0:
+                os_factor = 4
+            elif base_hz >= 380.0 or max_op_hz >= 2000.0:
+                os_factor = 2
+            else:
+                os_factor = 1
+            voice_os_n = voice_n * os_factor
+            sr_os = float(SAMPLE_RATE * os_factor)
+            nyq_os = 0.45 * sr_os
+            t = np.arange(voice_os_n, dtype=np.float64) / sr_os
+            gate_os = gate_samp * os_factor
 
             op_outputs: dict[int, np.ndarray] = {}
+            op_freqs: dict[int, float] = {}
             for op_idx in eval_order:
                 op = self.patch.operators[op_idx]
                 if op.osc_mode == 1:
@@ -1375,27 +1402,63 @@ class DX7Synth(_AquanodeBaseSynth):
                 else:
                     detune_mult = 2.0 ** (float(op.detune) * 1.5 / 1200.0)
                     freq_hz = base_hz * op.frequency_ratio * detune_mult
+                op_freqs[op_idx] = freq_hz
 
                 att_s = _dx7_rate_to_seconds(op.eg_rates[0], min_s=0.002, max_s=1.8)
                 dec_s = _dx7_rate_to_seconds(op.eg_rates[1], min_s=0.015, max_s=2.4)
                 sus = float(np.clip(op.eg_levels[2], 0, 99)) / 99.0
                 rel_s = _dx7_rate_to_seconds(op.eg_rates[3], min_s=0.015, max_s=2.2)
-                env = _adsr(voice_n, gate_samp, att_s, dec_s, sus, rel_s).astype(
-                    np.float64
-                )
+                if os_factor == 1:
+                    env = _adsr(voice_n, gate_samp, att_s, dec_s, sus, rel_s).astype(
+                        np.float64
+                    )
+                else:
+                    env = _adsr(
+                        voice_os_n,
+                        gate_os,
+                        att_s * os_factor,
+                        dec_s * os_factor,
+                        sus,
+                        rel_s * os_factor,
+                    ).astype(np.float64)
 
                 vel_curve = 1.0 - (float(op.key_vel_sens) / 7.0) * (1.0 - vel_norm)
                 level = _dx7_level_to_gain(op.output_level) * vel_curve
+                # Smoothly attenuate operators whose fundamental approaches oversampled Nyquist
+                if freq_hz >= 0.48 * sr_os:
+                    op_outputs[op_idx] = np.zeros(voice_os_n, dtype=np.float64)
+                    continue
 
                 phase = 2.0 * np.pi * freq_hz * t
-                mod_sig = np.zeros(voice_n, dtype=np.float64)
+                mod_sig = np.zeros(voice_os_n, dtype=np.float64)
                 for src in mod_map.get(op_idx, ()):
-                    mod_sig += op_outputs[src]
+                    src_out = op_outputs[src]
+                    src_hz = op_freqs.get(src, base_hz)
+                    # Carson bandwidth rolloff against oversampled Nyquist
+                    peak_idx = float(np.max(np.abs(src_out))) if src_out.size else 0.0
+                    bw = abs(freq_hz) + (peak_idx + 1.0) * abs(src_hz)
+                    if bw > nyq_os and peak_idx > 1e-6 and src_hz > 1e-6:
+                        avail = max(0.0, nyq_os - abs(freq_hz))
+                        max_idx = max(0.0, avail / abs(src_hz) - 0.5)
+                        roll = float(np.clip(max_idx / peak_idx, 0.0, 1.0))
+                        mod_sig += src_out * roll
+                    else:
+                        mod_sig += src_out
 
                 if op_idx == fb_op and fb_amount > 0.0:
+                    fb_bw = abs(freq_hz) * (fb_amount + 2.0)
+                    fb_eff = fb_amount
+                    if fb_bw > nyq_os and freq_hz > 1e-6:
+                        fb_eff *= float(
+                            np.clip(
+                                (nyq_os / abs(freq_hz) - 1.5) / max(fb_amount, 1e-6),
+                                0.0,
+                                1.0,
+                            )
+                        )
                     # 2-pass self-phase-modulation approximation (stable & fast)
                     pre = np.sin(phase + mod_sig)
-                    sig = np.sin(phase + mod_sig + fb_amount * pre)
+                    sig = np.sin(phase + mod_sig + fb_eff * pre)
                 else:
                     sig = np.sin(phase + mod_sig)
 
@@ -1406,12 +1469,26 @@ class DX7Synth(_AquanodeBaseSynth):
                         sig * env * level * (3.8 * self.mod_depth * self.brightness)
                     )
 
-            mix = np.zeros(voice_n, dtype=np.float64)
+            mix = np.zeros(voice_os_n, dtype=np.float64)
             for c in carriers:
                 mix += op_outputs[c]
             mix /= max(1.0, math.sqrt(float(len(carriers))))
             mix *= self.output_gain * (0.45 + 0.55 * vel_norm) * 0.40
-            _mix_voice(out, mix.astype(np.float32), start_idx, pan=float(note.pan))
+            if os_factor > 1:
+                import soxr
+
+                mix_f32 = soxr.resample(
+                    mix.astype(np.float32),
+                    sr_os,
+                    float(SAMPLE_RATE),
+                    quality="HQ",
+                ).astype(np.float32, copy=False)
+                if mix_f32.size < voice_n:
+                    mix_f32 = np.pad(mix_f32, (0, voice_n - mix_f32.size))
+                mix_f32 = mix_f32[:voice_n]
+            else:
+                mix_f32 = mix.astype(np.float32)
+            _mix_voice(out, mix_f32, start_idx, pan=float(note.pan))
 
         if self.chorus_mix > 1e-4:
             out = _apply_stereo_chorus(
@@ -2444,17 +2521,31 @@ class PhizmOscSynth(_AquanodeBaseSynth):
         self.release_s = float(np.clip(release_s, 0.005, 8.0))
         self.output_gain = float(np.clip(output_gain, 0.05, 2.0))
 
+        from vibewhl.instruments.wavetable import build_bandlimited_mipmaps
+
         if isinstance(wavetable_bank, WavetableBank) and wavetable_bank.frames:
             # Extract finest mipmap from each WavetableBank frame
             self._frames_a = np.stack(
                 [f[-1] for f in wavetable_bank.frames], axis=0
             ).astype(np.float32)
+            self._mipmaps_a: tuple[tuple[np.ndarray, ...], ...] = tuple(
+                wavetable_bank.frames
+            )
         elif isinstance(wavetable_bank, np.ndarray) and wavetable_bank.size >= 4:
             arr = np.asarray(wavetable_bank, dtype=np.float32)
             self._frames_a = arr if arr.ndim == 2 else arr.reshape(1, -1)
+            self._mipmaps_a = tuple(
+                build_bandlimited_mipmaps(row) for row in self._frames_a
+            )
         else:
             self._frames_a = _generate_phizm_frames(arch)
+            self._mipmaps_a = tuple(
+                build_bandlimited_mipmaps(row) for row in self._frames_a
+            )
         self._frames_b = _generate_phizm_frames(arch_b)
+        self._mipmaps_b: tuple[tuple[np.ndarray, ...], ...] = tuple(
+            build_bandlimited_mipmaps(row) for row in self._frames_b
+        )
 
     @classmethod
     def from_vital(cls, path: str | Path, **kwargs: Any) -> PhizmOscSynth:
@@ -2554,6 +2645,8 @@ class PhizmOscSynth(_AquanodeBaseSynth):
         if total_samples == 0 or not notes:
             return self._finalize(out, cc_events, tl, total_samples)
 
+        from vibewhl.instruments.wavetable import _select_mipmap
+
         detune_ratio = 2.0 ** (self.detune_cents / 1200.0)
         cc_cache = (
             ChannelMidiCache(cc_events, None, tl, total_samples) if cc_events else None
@@ -2579,9 +2672,15 @@ class PhizmOscSynth(_AquanodeBaseSynth):
             pos_curve = self.pos_start + (self.pos_end - self.pos_start) * np.clip(
                 t / self.pos_env_s, 0.0, 1.0
             )
-            s_a = self._eval_transwave(self._frames_a, hz * t, pos_curve)
+            frames_a = np.stack(
+                [_select_mipmap(m, hz) for m in self._mipmaps_a], axis=0
+            )
+            frames_b = np.stack(
+                [_select_mipmap(m, hz * detune_ratio) for m in self._mipmaps_b], axis=0
+            )
+            s_a = self._eval_transwave(frames_a, hz * t, pos_curve)
             s_b = self._eval_transwave(
-                self._frames_b, hz * detune_ratio * t + 0.17, 1.0 - pos_curve
+                frames_b, hz * detune_ratio * t + 0.17, 1.0 - pos_curve
             )
             mix = (1.0 - self.osc_mix) * s_a + self.osc_mix * s_b
             env = _adsr(

@@ -2396,123 +2396,296 @@ class AquanodeModularPatch:
             "cv_block",
             "gain_cv",
         }
-        can_single_pass = (not feedback_indices) and all(
-            (
-                self._nodes[nid].processor_name in _SAMPLE_EXACT_PROCS
-                or (
-                    self._nodes[nid].processor_name == "biquad_filter"
-                    and not any(cab.dst_port == "cutoff" for _, cab in incoming[nid])
-                )
+        feedback_srcs = {self._cables[idx].src_node for idx in feedback_indices}
+        acyclic_pre_set: set[str] = set()
+        acyclic_order: list[str] = []
+        cyclic_order: list[str] = []
+        for nid in order:
+            node = self._nodes[nid]
+            is_sample_exact = node.processor_name in _SAMPLE_EXACT_PROCS or (
+                node.processor_name == "biquad_filter"
+                and not any(cab.dst_port == "cutoff" for _, cab in incoming[nid])
             )
-            for nid in order
-        )
-        bs = total if can_single_pass else self.block_size
+            if (
+                is_sample_exact
+                and nid not in feedback_srcs
+                and all(
+                    (idx not in feedback_indices) and (cab.src_node in acyclic_pre_set)
+                    for idx, cab in incoming[nid]
+                )
+            ):
+                acyclic_pre_set.add(nid)
+                acyclic_order.append(nid)
+            else:
+                cyclic_order.append(nid)
+
         render_state: dict[int, dict[str, Any]] = {}
         token = _ACTIVE_RENDER_DSP_STATE.set(render_state)
         try:
-            pos = 0
-            while pos < total:
-                cur_bs = min(bs, total - pos)
-                end_pos = pos + cur_bs
-                cur_block: dict[str, Any] = {}
-                for nid in order:
+            # 1. Single-pass evaluation for the maximal upstream acyclic sample-exact subgraph
+            for nid in acyclic_order:
+                node = self._nodes[nid]
+                inputs: dict[str, Any] = {}
+                for _, cab in incoming[nid]:
+                    raw_src = outputs[cab.src_node]
+                    if cab.signal_kind in ("audio", "cv") and raw_src is not None:
+                        gain_f = float(cab.gain)
+                        if gain_f == 1.0:
+                            val: Any = raw_src
+                        else:
+                            val = raw_src * np.float32(gain_f)
+                    else:
+                        val = raw_src
+
+                    if cab.dst_port in inputs and cab.signal_kind in ("audio", "cv"):
+                        inputs[cab.dst_port] = inputs[cab.dst_port] + val
+                    elif cab.dst_port in inputs and cab.signal_kind == "midi":
+                        inputs[cab.dst_port] = list(inputs[cab.dst_port]) + list(
+                            val or ()
+                        )
+                    else:
+                        inputs[cab.dst_port] = val
+
+                if node.signal_kind == "midi" and "in" not in inputs:
+                    inputs["in"] = base_midi
+
+                precomp = precomputed_cv_blocks.get(nid)
+                if precomp is not None:
+                    res: Any = precomp
+                else:
+                    compiled_blk = compiled_cv_blocks.get(nid)
+                    if compiled_blk is not None:
+                        res = _eval_cv_block_instance(compiled_blk, inputs, total, 0)
+                    else:
+                        res = node.processor(
+                            inputs,
+                            total,
+                            0,
+                            self.sample_rate,
+                            node.params,
+                        )
+                if node.signal_kind == "audio":
+                    arr = _ensure_finite_f32(res)
+                    if arr.ndim == 1:
+                        arr = np.vstack([arr, arr])
+                    outputs[nid][:, :total] = arr[:, :total]
+                elif node.signal_kind == "cv":
+                    arr = _ensure_finite_f32(
+                        np.asarray(res, dtype=np.float32).reshape(-1)
+                    )
+                    outputs[nid][:total] = arr[:total]
+                else:
+                    outputs[nid] = list(res) if res is not None else []
+
+            # 2. Block-rate loop only for cyclic / non-sample-exact nodes, with hoisted metadata
+            if cyclic_order:
+                bs = self.block_size
+                sr = self.sample_rate
+                cyclic_plan: list[
+                    tuple[
+                        str,
+                        str,
+                        Any,
+                        dict[str, Any],
+                        np.ndarray | None,
+                        Any,
+                        Any,
+                        list[
+                            tuple[
+                                bool,
+                                str,
+                                str,
+                                str,
+                                np.float32,
+                                bool,
+                                _FeedbackStabilizer | None,
+                                bool,
+                                Any,
+                            ]
+                        ],
+                    ]
+                ] = []
+                for nid in cyclic_order:
                     node = self._nodes[nid]
-                    inputs: dict[str, Any] = {}
+                    cab_specs: list[
+                        tuple[
+                            bool,
+                            str,
+                            str,
+                            str,
+                            np.float32,
+                            bool,
+                            _FeedbackStabilizer | None,
+                            bool,
+                            Any,
+                        ]
+                    ] = []
                     for idx, cab in incoming[nid]:
-                        if idx in feedback_indices:
-                            raw_src = prev_block.get(cab.src_node)
-                            if raw_src is None:
-                                if cab.signal_kind == "audio":
-                                    val: Any = np.zeros((2, cur_bs), dtype=np.float32)
-                                elif cab.signal_kind == "cv":
-                                    val = np.zeros(cur_bs, dtype=np.float32)
-                                else:
-                                    val = []
-                            elif cab.signal_kind in ("audio", "cv"):
-                                arr = np.asarray(raw_src, dtype=np.float32)
-                                if arr.ndim == 2 and arr.shape[1] != cur_bs:
+                        is_fb = idx in feedback_indices
+                        gain_f = float(cab.gain)
+                        src_is_acyclic = (not is_fb) and (
+                            cab.src_node in acyclic_pre_set
+                        )
+                        cab_specs.append(
+                            (
+                                is_fb,
+                                cab.src_node,
+                                cab.dst_port,
+                                str(cab.signal_kind),
+                                np.float32(gain_f),
+                                gain_f == 1.0,
+                                stabilizers[idx] if is_fb else None,
+                                src_is_acyclic,
+                                outputs[cab.src_node] if src_is_acyclic else None,
+                            )
+                        )
+                    cyclic_plan.append(
+                        (
+                            nid,
+                            str(node.signal_kind),
+                            node.processor,
+                            node.params,
+                            precomputed_cv_blocks.get(nid),
+                            compiled_cv_blocks.get(nid),
+                            outputs[nid],
+                            cab_specs,
+                        )
+                    )
+
+                pos = 0
+                while pos < total:
+                    cur_bs = min(bs, total - pos)
+                    end_pos = pos + cur_bs
+                    cur_block: dict[str, Any] = {}
+                    for (
+                        nid,
+                        node_kind,
+                        node_proc,
+                        node_params,
+                        precomp,
+                        compiled_blk,
+                        out_arr,
+                        cab_specs,
+                    ) in cyclic_plan:
+                        inputs = {}
+                        for (
+                            is_fb,
+                            src_node,
+                            dst_port,
+                            sig_kind,
+                            gain_f32,
+                            gain_is_one,
+                            stab,
+                            src_is_acyclic,
+                            src_out_arr,
+                        ) in cab_specs:
+                            if is_fb:
+                                raw_src = prev_block.get(src_node)
+                                if raw_src is None:
+                                    if sig_kind == "audio":
+                                        val = np.zeros((2, cur_bs), dtype=np.float32)
+                                    elif sig_kind == "cv":
+                                        val = np.zeros(cur_bs, dtype=np.float32)
+                                    else:
+                                        val = []
+                                elif sig_kind in ("audio", "cv"):
                                     arr = (
-                                        arr[:, :cur_bs]
-                                        if arr.shape[1] > cur_bs
-                                        else np.pad(
-                                            arr, ((0, 0), (0, cur_bs - arr.shape[1]))
+                                        raw_src
+                                        if (
+                                            isinstance(raw_src, np.ndarray)
+                                            and raw_src.dtype == np.float32
                                         )
+                                        else np.asarray(raw_src, dtype=np.float32)
                                     )
-                                elif arr.ndim == 1 and arr.size != cur_bs:
+                                    if arr.ndim == 2 and arr.shape[1] != cur_bs:
+                                        arr = (
+                                            arr[:, :cur_bs]
+                                            if arr.shape[1] > cur_bs
+                                            else np.pad(
+                                                arr,
+                                                ((0, 0), (0, cur_bs - arr.shape[1])),
+                                            )
+                                        )
+                                    elif arr.ndim == 1 and arr.size != cur_bs:
+                                        arr = (
+                                            arr[:cur_bs]
+                                            if arr.size > cur_bs
+                                            else np.pad(arr, (0, cur_bs - arr.size))
+                                        )
+                                    assert stab is not None
+                                    val = stab.process(
+                                        arr if gain_is_one else arr * gain_f32
+                                    )
+                                else:
+                                    val = list(raw_src)
+                            else:
+                                if src_is_acyclic:
+                                    if sig_kind == "audio":
+                                        raw_src = src_out_arr[:, pos:end_pos]
+                                    elif sig_kind == "cv":
+                                        raw_src = src_out_arr[pos:end_pos]
+                                    else:
+                                        raw_src = src_out_arr
+                                else:
+                                    raw_src = cur_block.get(src_node)
+                                if sig_kind in ("audio", "cv") and raw_src is not None:
                                     arr = (
-                                        arr[:cur_bs]
-                                        if arr.size > cur_bs
-                                        else np.pad(arr, (0, cur_bs - arr.size))
+                                        raw_src
+                                        if (
+                                            isinstance(raw_src, np.ndarray)
+                                            and raw_src.dtype == np.float32
+                                        )
+                                        else np.asarray(raw_src, dtype=np.float32)
                                     )
-                                val = stabilizers[idx].process(
-                                    arr * np.float32(cab.gain)
+                                    val = arr if gain_is_one else arr * gain_f32
+                                else:
+                                    val = raw_src
+
+                            if dst_port in inputs and sig_kind in ("audio", "cv"):
+                                inputs[dst_port] = inputs[dst_port] + val
+                            elif dst_port in inputs and sig_kind == "midi":
+                                inputs[dst_port] = list(inputs[dst_port]) + list(
+                                    val or ()
                                 )
                             else:
-                                val = list(raw_src)
-                        else:
-                            raw_src = cur_block.get(cab.src_node)
-                            if (
-                                cab.signal_kind in ("audio", "cv")
-                                and raw_src is not None
-                            ):
-                                val = np.asarray(
-                                    raw_src, dtype=np.float32
-                                ) * np.float32(cab.gain)
-                            else:
-                                val = raw_src
+                                inputs[dst_port] = val
 
-                        if cab.dst_port in inputs and cab.signal_kind in (
-                            "audio",
-                            "cv",
-                        ):
-                            inputs[cab.dst_port] = inputs[cab.dst_port] + val
-                        elif cab.dst_port in inputs and cab.signal_kind == "midi":
-                            inputs[cab.dst_port] = list(inputs[cab.dst_port]) + list(
-                                val or ()
-                            )
-                        else:
-                            inputs[cab.dst_port] = val
+                        if node_kind == "midi" and "in" not in inputs:
+                            inputs["in"] = base_midi
 
-                    if node.signal_kind == "midi" and "in" not in inputs:
-                        inputs["in"] = base_midi
-
-                    precomp = precomputed_cv_blocks.get(nid)
-                    if precomp is not None:
-                        res: Any = precomp[pos:end_pos]
-                    else:
-                        compiled_blk = compiled_cv_blocks.get(nid)
-                        if compiled_blk is not None:
+                        if precomp is not None:
+                            res = precomp[pos:end_pos]
+                        elif compiled_blk is not None:
                             res = _eval_cv_block_instance(
                                 compiled_blk, inputs, cur_bs, pos
                             )
                         else:
-                            res = node.processor(
-                                inputs,
-                                cur_bs,
-                                pos,
-                                self.sample_rate,
-                                node.params,
+                            res = node_proc(inputs, cur_bs, pos, sr, node_params)
+
+                        if node_kind == "audio":
+                            arr = _ensure_finite_f32(res)
+                            if arr.ndim == 1:
+                                arr = np.vstack([arr, arr])
+                            out_arr[:, pos:end_pos] = arr[:, :cur_bs]
+                            cur_block[nid] = out_arr[:, pos:end_pos]
+                        elif node_kind == "cv":
+                            arr_in = (
+                                res.reshape(-1)
+                                if (
+                                    isinstance(res, np.ndarray)
+                                    and res.dtype == np.float32
+                                )
+                                else np.asarray(res, dtype=np.float32).reshape(-1)
                             )
-                    if node.signal_kind == "audio":
-                        arr = _ensure_finite_f32(res)
-                        if arr.ndim == 1:
-                            arr = np.vstack([arr, arr])
-                        blk_view = arr[:, :cur_bs]
-                        outputs[nid][:, pos:end_pos] = blk_view
-                        cur_block[nid] = outputs[nid][:, pos:end_pos]
-                    elif node.signal_kind == "cv":
-                        arr = _ensure_finite_f32(
-                            np.asarray(res, dtype=np.float32).reshape(-1)
-                        )
-                        blk_view = arr[:cur_bs]
-                        outputs[nid][pos:end_pos] = blk_view
-                        cur_block[nid] = outputs[nid][pos:end_pos]
-                    else:
-                        cur_block[nid] = list(res) if res is not None else []
-                        if pos == 0:
-                            outputs[nid] = list(cur_block[nid])
-                prev_block = cur_block
-                pos = end_pos
+                            arr = _ensure_finite_f32(arr_in)
+                            out_arr[pos:end_pos] = arr[:cur_bs]
+                            cur_block[nid] = out_arr[pos:end_pos]
+                        else:
+                            cur_block[nid] = list(res) if res is not None else []
+                            if pos == 0:
+                                outputs[nid] = list(cur_block[nid])
+                    prev_block = cur_block
+                    pos = end_pos
         finally:
             _ACTIVE_RENDER_DSP_STATE.reset(token)
 

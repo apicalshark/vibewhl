@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -20,7 +21,28 @@ import numpy as np
 
 from vibewhl.core.errors import DSPExecutionError
 
-DEFAULT_POOL_MAX_SIZE: int = 8
+DEFAULT_POOL_MAX_SIZE: int = 24
+_POOL_MAX_SIZE_ENV = "VIBEWHL_FAUST_POOL_MAX_SIZE"
+
+
+def _resolve_default_pool_max_size() -> int:
+    raw = os.environ.get(_POOL_MAX_SIZE_ENV, "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 1:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_POOL_MAX_SIZE
+
+
+@functools.lru_cache(maxsize=256)
+def _hash_dsp_code(dsp_code: str) -> str:
+    """Bounded cache for SHA-256 hashing of Faust DSP source strings."""
+    return hashlib.sha256(dsp_code.encode("utf-8")).hexdigest()
+
+
 _EMPTY_STEREO: np.ndarray = np.zeros((2, 1), dtype=np.float32)
 _SILENCE_FAUST_STDERR_ENV = "VIBEWHL_SILENCE_FAUST_STDERR"
 _STDERR_REDIRECT_LOCK = threading.RLock()
@@ -368,7 +390,7 @@ class FaustEnginePool:
     ) -> FaustEngineKey:
         voices = int(num_voices)
         norm_group = bool(group_voices) if voices > 0 else False
-        dsp_hash = hashlib.sha256(dsp_code.encode("utf-8")).hexdigest()
+        dsp_hash = _hash_dsp_code(dsp_code)
         return FaustEngineKey(
             dsp_hash=dsp_hash,
             sample_rate=int(sample_rate),
@@ -550,7 +572,7 @@ class FaustEnginePool:
                 self._checkin(entry)
 
 
-_DEFAULT_POOL = FaustEnginePool(max_size=DEFAULT_POOL_MAX_SIZE)
+_DEFAULT_POOL = FaustEnginePool(max_size=_resolve_default_pool_max_size())
 
 
 @contextmanager
